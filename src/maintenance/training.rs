@@ -121,7 +121,7 @@ impl fmt::Debug for SplitCentroids {
 /// The source Header's level selects the training input: a level-1 (leaf)
 /// source trains from its Vector Records, each preprocessed with the metric's
 /// routing normalization and the persisted rotation; a higher-level source
-/// trains from the full-f32 centroids in its Child Entries and reads no
+/// trains from the dequantized centroid codes of its Child Entries and reads no
 /// Vector Records. The transaction is only read from; training holds no KV
 /// locks and changes nothing, so any failure leaves the searchable source
 /// intact. The transaction is consumed and closed after loading, before the

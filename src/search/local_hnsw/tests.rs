@@ -221,7 +221,7 @@ fn oracle(
     beam: usize,
 ) -> Vec<Candidate> {
     let quantized = crate::search::rabitq::CentroidCode::quantize(query).unwrap();
-    let query_scale = f64::from(quantized.scale());
+    let query_scale = f64::from(quantized.code_ref().scale);
     let query_norm_sq: f64 = query.iter().map(|&q| f64::from(q) * f64::from(q)).sum();
     let mut hits: Vec<_> = rows
         .iter()
@@ -230,7 +230,8 @@ fn oracle(
             let code = child.model().code().code_ref();
             let scale = f64::from(code.scale);
             let dot: f64 = quantized
-                .codes()
+                .code_ref()
+                .codes
                 .iter()
                 .zip(code.codes)
                 .map(|(&a, &c)| query_scale * f64::from(a) * scale * f64::from(c))

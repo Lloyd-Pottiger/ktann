@@ -254,14 +254,14 @@ impl RoutingExecution<'_> {
     /// member and parent.
     #[expect(
         clippy::too_many_arguments,
-        reason = "batched write routing binds cache, dimension, prefetched read, query slices, member indices, beam, workspace, and hit callback"
+        reason = "batched write routing binds cache, dimension, prefetched read, queries, member indices, beam, workspace, and hit callback"
     )]
     pub(crate) async fn route_write_graph_read(
         &self,
         cache: &PartitionCache,
         dimension: usize,
         read: GraphRead,
-        routings: &[&[f32]],
+        queries: &[CentroidQuery],
         members: &[usize],
         beam: usize,
         workspace: QueryWorkspace,
@@ -285,9 +285,8 @@ impl RoutingExecution<'_> {
                 },
                 |(), graph, mut workspace, check| {
                     for &member in members {
-                        let query = CentroidQuery::new(routings[member])?;
                         graph.search_with_workspace(
-                            &query,
+                            &queries[member],
                             beam,
                             WRITE_HNSW_EF,
                             SearchMode::Write,
@@ -302,18 +301,13 @@ impl RoutingExecution<'_> {
                 },
                 |()| {
                     let limit = || Error::new(ErrorKind::LimitExceeded);
-                    let mut packed_queries = Vec::new();
-                    packed_queries
-                        .try_reserve_exact(members.len().checked_mul(dimension).ok_or_else(limit)?)
-                        .map_err(|_| limit())?;
-                    for &member in members {
-                        packed_queries.extend_from_slice(routings[member]);
-                    }
-                    let mut member_ids = Vec::new();
-                    member_ids
+                    let mut member_queries = Vec::new();
+                    member_queries
                         .try_reserve_exact(members.len())
                         .map_err(|_| limit())?;
-                    member_ids.extend_from_slice(members);
+                    for &member in members {
+                        member_queries.push((member, queries[member].clone()));
+                    }
                     Ok(
                         move |graph: RoutingGraph,
                               mut scratch: QueryWorkspace,
@@ -321,15 +315,12 @@ impl RoutingExecution<'_> {
                             let mut flat_hits = Vec::new();
                             let mut hit_counts = Vec::new();
                             hit_counts
-                                .try_reserve_exact(member_ids.len())
+                                .try_reserve_exact(member_queries.len())
                                 .map_err(|_| limit())?;
-                            for (&member, query) in member_ids
-                                .iter()
-                                .zip(packed_queries.chunks_exact(dimension))
-                            {
-                                let query = CentroidQuery::new(query)?;
+                            for (member, query) in &member_queries {
+                                let member = *member;
                                 let _stats = graph.search_with_workspace(
-                                    &query,
+                                    query,
                                     beam,
                                     WRITE_HNSW_EF,
                                     SearchMode::Write,

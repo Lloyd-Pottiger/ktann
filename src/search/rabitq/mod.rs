@@ -172,16 +172,6 @@ impl CentroidCode {
         self.norm_sq
     }
 
-    /// Dequantization scale.
-    pub(crate) const fn scale(&self) -> f32 {
-        self.scale
-    }
-
-    /// Signed codes in `[-127, 127]`.
-    pub(crate) fn codes(&self) -> &[i8] {
-        &self.codes
-    }
-
     /// Borrows the code and its norm for routing distances.
     pub(crate) fn code_ref(&self) -> CodeRef<'_> {
         CodeRef {
@@ -194,10 +184,9 @@ impl CentroidCode {
     /// Dequantized components `scale * code_i` as `f32`, for training over
     /// persisted centroids.
     pub(crate) fn dequantize(&self) -> Box<[f32]> {
-        self.codes
-            .iter()
-            .map(|&c| (f64::from(self.scale) * f64::from(c)) as f32)
-            .collect()
+        let mut out = Vec::with_capacity(self.codes.len());
+        self.code_ref().dequantize_into(&mut out);
+        out.into_boxed_slice()
     }
 
     /// Heap bytes owned by this decoded center.

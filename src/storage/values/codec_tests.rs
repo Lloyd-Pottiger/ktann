@@ -971,7 +971,8 @@ fn dimensional_count_identity_and_size_invariants_fail_closed() {
     same_targets[22..30].copy_from_slice(&left);
     assert_corrupt(decode_value(codec, id(1), &draining, &same_targets));
 
-    // PartitionCentroid: no u32 dimension prefix; LE f32 component at bytes 1..5.
+    // PartitionCentroid / ChildEntry: no dimension prefix; the code's LE `f32`
+    // scale is at bytes 1..5 and must be finite and non-negative.
     let centroid = PersistentValue::PartitionCentroid(PartitionCentroid::new(&[0.0_f32]).unwrap());
     let mut bytes = codec.encode(&centroid).expect("encode");
     bytes[1..5].copy_from_slice(&f32::INFINITY.to_bits().to_le_bytes());

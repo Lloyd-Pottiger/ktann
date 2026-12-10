@@ -49,14 +49,19 @@ impl CodeRef<'_> {
         }
         sink(&last[..tail.len()]);
     }
+
+    /// Appends the dequantized components `t * c_i` as `f32` to `out`, for
+    /// training and placement over persisted centroids.
+    pub(crate) fn dequantize_into(&self, out: &mut Vec<f32>) {
+        let scale = f64::from(self.scale);
+        out.extend(self.codes.iter().map(|&c| (scale * f64::from(c)) as f32));
+    }
 }
 
 /// One preprocessed vector quantized for routing against centroid codes.
 #[derive(Clone)]
 pub(crate) struct CentroidQuery {
     code: CentroidCode,
-    /// Exact `sum(a_i)`.
-    sum: i32,
     /// Exact `||x||^2` of the unquantized vector.
     norm_sq: f64,
     kernel: CodeDot,
@@ -66,11 +71,9 @@ impl CentroidQuery {
     /// Quantizes a finite preprocessed vector.
     pub(crate) fn new(vector: &[f32]) -> crate::api::Result<Self> {
         let code = CentroidCode::quantize(vector)?;
-        let sum = code.codes().iter().map(|&c| i32::from(c)).sum();
         let norm_sq = vector.iter().map(|&v| f64::from(v) * f64::from(v)).sum();
         Ok(Self {
             code,
-            sum,
             norm_sq,
             kernel: CodeDot::detect(),
         })
@@ -93,22 +96,12 @@ impl CentroidQuery {
         self.code.heap_bytes()
     }
 
-    /// `<x̂, ĉ>` for each of `N` (1 or 4) codes of this dimension.
-    #[inline(always)]
-    pub(crate) fn dots<const N: usize>(&self, codes: [CodeRef<'_>; N]) -> [f64; N] {
-        let query = self.code.codes();
-        let scale = f64::from(self.code.scale());
-        let sums = self
-            .kernel
-            .dot(query, self.sum, codes.map(|code| code.codes));
-        std::array::from_fn(|lane| scale * f64::from(codes[lane].scale) * f64::from(sums[lane]))
-    }
-
-    /// Routing distance to one code: squared Euclidean distance
-    /// `max(0, ||x||^2 - 2 <x̂, ĉ> + ||ĉ||^2)` when `l2`, else `-<x̂, ĉ>`.
+    /// Routing distance to one code of this dimension: squared Euclidean
+    /// distance `max(0, ||x||^2 - 2 <x̂, ĉ> + ||ĉ||^2)` when `l2`, else
+    /// `-<x̂, ĉ>`.
     #[inline(always)]
     pub(crate) fn distance(&self, l2: bool, code: CodeRef<'_>) -> f64 {
-        let [dot] = self.dots([code]);
+        let dot = scaled_dot(self.kernel, self.code.code_ref(), code);
         finish(l2, self.norm_sq, dot, code.norm_sq())
     }
 }
@@ -122,10 +115,14 @@ impl fmt::Debug for CentroidQuery {
 /// Distance between two centroid codes of one dimension, with the same
 /// metric convention as [`CentroidQuery::distance`] (both norms exact).
 pub(crate) fn code_distance(l2: bool, left: CodeRef<'_>, right: CodeRef<'_>) -> f64 {
-    let sum = left.codes.iter().map(|&c| i32::from(c)).sum();
-    let [dot] = CodeDot::detect().dot(left.codes, sum, [right.codes]);
-    let dot = f64::from(left.scale) * f64::from(right.scale) * f64::from(dot);
+    let dot = scaled_dot(CodeDot::detect(), left, right);
     finish(l2, left.norm_sq(), dot, right.norm_sq())
+}
+
+/// `<l̂, r̂> = t_l * t_r * sum(l_i r_i)` from the exact integer dot.
+#[inline(always)]
+fn scaled_dot(kernel: CodeDot, left: CodeRef<'_>, right: CodeRef<'_>) -> f64 {
+    f64::from(left.scale) * f64::from(right.scale) * f64::from(kernel.dot(left.codes, right.codes))
 }
 
 #[inline(always)]
@@ -140,6 +137,7 @@ fn finish(l2: bool, left_norm_sq: f64, dot: f64, right_norm_sq: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::api::MAX_DIMENSION;
     use crate::search::rabitq::dot::CodeDot;
 
     /// Deterministic `[-1, 1)` components from a SplitMix64 stream.
@@ -158,32 +156,36 @@ mod tests {
 
     #[test]
     fn every_kernel_returns_the_exact_integer_dot() {
-        for dimension in [1, 3, 31, 32, 33, 63, 64, 65, 768, 1_000] {
-            let query = CentroidCode::quantize(&vector(1, dimension)).unwrap();
-            let codes: Vec<_> = (0..4)
-                .map(|seed| CentroidCode::quantize(&vector(seed + 2, dimension)).unwrap())
-                .collect();
-            let sum = query.codes().iter().map(|&c| i32::from(c)).sum();
-            let expected: Vec<i32> = codes
-                .iter()
-                .map(|code| {
-                    query
-                        .codes()
-                        .iter()
-                        .zip(code.codes())
-                        .map(|(&q, &c)| i32::from(q) * i32::from(c))
-                        .sum()
-                })
-                .collect();
-            for kernel in CodeDot::supported() {
-                let four: [i32; 4] = kernel.dot(
-                    query.codes(),
-                    sum,
-                    std::array::from_fn(|lane| codes[lane].codes()),
-                );
-                assert_eq!(four.to_vec(), expected, "{kernel:?} dimension={dimension}");
-                for (code, &want) in codes.iter().zip(&expected) {
-                    assert_eq!(kernel.dot(query.codes(), sum, [code.codes()]), [want]);
+        let extreme = |sign: i8, dimension: usize| vec![127 * sign; dimension];
+        for dimension in [1, 3, 31, 32, 33, 63, 64, 65, 768, 1_000, MAX_DIMENSION] {
+            let left = CentroidCode::quantize(&vector(1, dimension)).unwrap();
+            let right = CentroidCode::quantize(&vector(2, dimension)).unwrap();
+            let mut pairs = vec![
+                (
+                    left.code_ref().codes.to_vec(),
+                    right.code_ref().codes.to_vec(),
+                ),
+                // Extreme magnitudes exercise the largest accumulator and bias.
+                (extreme(1, dimension), extreme(1, dimension)),
+                (extreme(-1, dimension), extreme(1, dimension)),
+                (extreme(-1, dimension), extreme(-1, dimension)),
+            ];
+            pairs.push((
+                right.code_ref().codes.to_vec(),
+                left.code_ref().codes.to_vec(),
+            ));
+            for (l, r) in &pairs {
+                let expected: i32 = l
+                    .iter()
+                    .zip(r)
+                    .map(|(&a, &b)| i32::from(a) * i32::from(b))
+                    .sum();
+                for kernel in CodeDot::supported() {
+                    assert_eq!(
+                        kernel.dot(l, r),
+                        expected,
+                        "{kernel:?} dimension={dimension}"
+                    );
                 }
             }
         }

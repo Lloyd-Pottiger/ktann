@@ -11,6 +11,7 @@
 //! accounting ([`checked_remaining`]), and `remaining == 0` completion chaining
 //! ([`finish_drain_step`]).
 
+use crate::search::rabitq::CodeRef;
 use std::collections::BTreeSet;
 use std::future::Future;
 
@@ -387,9 +388,13 @@ pub(super) fn parse_raw_child_entry(
     let child = PartitionKey::new(u64::from_be_bytes(bytes))
         .map_err(|_| Error::new(ErrorKind::Corruption))?;
     let mut codes = Vec::new();
-    let (scale, _, _) = codec.decode_child_entry_into(raw_value, &mut codes)?;
-    let scale = f64::from(scale);
-    flat_centroids.extend(codes.iter().map(|&c| (scale * f64::from(c)) as f32));
+    let (scale, code_norm_squared, _) = codec.decode_child_entry_into(raw_value, &mut codes)?;
+    CodeRef {
+        scale,
+        code_norm_squared,
+        codes: &codes,
+    }
+    .dequantize_into(flat_centroids);
     Ok(child)
 }
 
@@ -876,8 +881,8 @@ mod tests {
         let tk = TreeKey::encode(&[], &[]).unwrap();
         let cost = DrainCostModel::new(&manifest, &tk, false, DrainMode::Split, fdb_budget())
             .expect("cost model");
-        // ChildEntry value length = 1 + 1536 * 4 + 8 = 6153 bytes; key len = 34 bytes.
-        let child_charge = cost.child_entry_charge(34, 1 + 1536 * 4 + 8).unwrap();
+        // ChildEntry value length = 1 + (8 + 1536) + 8 = 1553 bytes; key len = 34 bytes.
+        let child_charge = cost.child_entry_charge(34, 1 + (8 + 1536) + 8).unwrap();
         let mut running = super::TxnCharge::default();
         let mut count = 0_usize;
         while count < MAX_INTERNAL_DRAIN_ITEMS {

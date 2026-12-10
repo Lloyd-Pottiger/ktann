@@ -1121,6 +1121,11 @@ async fn score_wave_bodies<R: LogicalReader>(
     // `child == PartitionKey::ROOT || child == body` skips populating the
     // `incoming_owners` HashMap for up to 1,023 children per write.
     let skip_owners = bodies.len() == 1 && incoming_owners.is_empty();
+    // Quantize every routing vector once for all bodies of this wave.
+    let queries = routings
+        .iter()
+        .map(|routing| CentroidQuery::new(routing))
+        .collect::<Result<Vec<_>>>()?;
     let graph_route = cache.zip(control).filter(|_| {
         manifest.config().local_graph().is_some()
             && bodies.iter().any(|(_, header)| {
@@ -1245,7 +1250,7 @@ async fn score_wave_bodies<R: LogicalReader>(
                     cache,
                     dimension,
                     read,
-                    routings,
+                    &queries,
                     members,
                     beam,
                     std::mem::take(write_workspace),
@@ -1274,10 +1279,6 @@ async fn score_wave_bodies<R: LogicalReader>(
     let scan = exact_bodies.as_deref().unwrap_or(bodies);
     if !scan.is_empty() {
         let check = || control.map_or(Ok(()), RoutingExecution::checkpoint);
-        let queries = routings
-            .iter()
-            .map(|routing| CentroidQuery::new(routing))
-            .collect::<Result<Vec<_>>>()?;
         visit_internal_bodies(
             reader,
             manifest,
@@ -1602,13 +1603,12 @@ async fn resolve_merge_fallback<R: LogicalReader>(
 /// Builds the page bounds for a Child Entry scan during descent.
 ///
 /// The byte limit covers one page of worst-case entries at the index
-/// dimension — 28 fixed key bytes plus the canonical Tree Key, and 8 + 4
-/// payload bytes plus value framing per entry — so a legal page is never
-/// byte-truncated before its item limit.
+/// dimension — 28 fixed key bytes plus the canonical Tree Key, and the
+/// `8 + dimension` centroid code plus the dispersion and value framing per
+/// entry — so a legal page is never byte-truncated before its item limit.
 fn child_scan_limits(dimension: usize) -> Result<ScanLimits> {
-    let vector_bytes = dimension
-        .checked_mul(4)
-        .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
+    let vector_bytes = crate::search::rabitq::center_encoded_len(dimension)
+        .map_err(|_| Error::new(ErrorKind::LimitExceeded))?;
     let per_item = 28_usize
         .checked_add(MAX_TREE_KEY_BYTES)
         .and_then(|bytes| bytes.checked_add(32))
@@ -1875,7 +1875,7 @@ mod tests {
             let limits = child_scan_limits(dimension).expect("valid scan limits");
             assert_eq!(limits.item_limit, CHILD_SCAN_PAGE);
             assert_eq!(CHILD_SCAN_PAGE, 256);
-            let min_per_item = 28 + MAX_TREE_KEY_BYTES + 32 + 4 * dimension;
+            let min_per_item = 28 + MAX_TREE_KEY_BYTES + 32 + 8 + dimension;
             assert_eq!(limits.byte_limit, min_per_item * CHILD_SCAN_PAGE);
         }
     }

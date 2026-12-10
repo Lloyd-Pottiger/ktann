@@ -243,76 +243,29 @@ impl CodeDot {
             .collect()
     }
 
-    /// Returns the exact dot of `query` with each of the `N` (1 or 4) codes.
-    ///
-    /// `query_sum` must equal `sum(query)`, and every code must have
-    /// `query.len()` components (kernels stay memory-safe for shorter codes,
-    /// but the result is then unspecified).
+    /// Returns the exact dot of two codes of equal length (kernels stay
+    /// memory-safe for unequal lengths, reading only the shorter prefix).
     #[inline(always)]
-    pub(super) fn dot<const N: usize>(
-        self,
-        query: &[i8],
-        query_sum: i32,
-        codes: [&[i8]; N],
-    ) -> [i32; N] {
-        debug_assert!(codes.iter().all(|code| code.len() == query.len()));
-        debug_assert_eq!(query_sum, query.iter().map(|&q| i32::from(q)).sum::<i32>());
+    pub(super) fn dot(self, left: &[i8], right: &[i8]) -> i32 {
+        debug_assert_eq!(left.len(), right.len());
         match self.0 {
-            CodeIsa::Portable => code_portable::dot(query, codes),
+            CodeIsa::Portable => left
+                .iter()
+                .zip(right)
+                .map(|(&l, &r)| i32::from(l) * i32::from(r))
+                .sum(),
             // SAFETY: `detect` or `supported` confirmed AVX2.
             #[cfg(target_arch = "x86_64")]
-            CodeIsa::Avx2 => unsafe { code_x86::dot_avx2(query, codes) },
+            CodeIsa::Avx2 => unsafe { code_x86::dot_avx2(left, right) },
             // SAFETY: `detect` or `supported` confirmed AVX-512F/BW/VNNI.
             #[cfg(target_arch = "x86_64")]
-            CodeIsa::Avx512Vnni => unsafe { code_x86::dot_avx512_vnni(query, query_sum, codes) },
+            CodeIsa::Avx512Vnni => unsafe { code_x86::dot_avx512_vnni(left, right) },
         }
-    }
-}
-
-mod code_portable {
-    /// Dispatches to the one- and four-code shapes LLVM vectorizes well.
-    #[inline(always)]
-    pub(super) fn dot<const N: usize>(query: &[i8], codes: [&[i8]; N]) -> [i32; N] {
-        if let Ok(codes) = <[&[i8]; 4]>::try_from(codes.as_slice()) {
-            let sums = dot4(query, codes);
-            return std::array::from_fn(|lane| sums[lane]);
-        }
-        codes.map(|code| dot1(query, code))
-    }
-
-    /// One contiguous reduction so LLVM vectorizes it without inner-loop
-    /// horizontal reductions.
-    #[inline]
-    fn dot1(query: &[i8], code: &[i8]) -> i32 {
-        query
-            .iter()
-            .zip(code)
-            .map(|(&q, &c)| i32::from(q) * i32::from(c))
-            .sum()
-    }
-
-    /// Four independent reductions sharing query loads.
-    #[inline]
-    fn dot4(query: &[i8], codes: [&[i8]; 4]) -> [i32; 4] {
-        let len = codes
-            .iter()
-            .fold(query.len(), |len, code| len.min(code.len()));
-        let query = &query[..len];
-        let [c0, c1, c2, c3] = codes.map(|code| &code[..len]);
-        let mut sums = [0_i32; 4];
-        for i in 0..len {
-            let q = i32::from(query[i]);
-            sums[0] += q * i32::from(c0[i]);
-            sums[1] += q * i32::from(c1[i]);
-            sums[2] += q * i32::from(c2[i]);
-            sums[3] += q * i32::from(c3[i]);
-        }
-        sums
     }
 }
 
 /// x86 centroid-code kernels; each requires its target features at runtime
-/// (callers must check) and reads only within the shortest slice.
+/// (callers must check) and reads only within the shorter slice.
 #[cfg(target_arch = "x86_64")]
 mod code_x86 {
     use std::arch::x86_64::{
@@ -323,13 +276,6 @@ mod code_x86 {
         _mm512_xor_si512,
     };
 
-    #[inline(always)]
-    fn common_len<const N: usize>(query: &[i8], codes: &[&[i8]; N]) -> usize {
-        codes
-            .iter()
-            .fold(query.len(), |len, code| len.min(code.len()))
-    }
-
     /// Sign-extends to `i16` and multiply-adds adjacent pairs (each pair sum
     /// is at most `2 * 127 * 127`, so `vpmaddwd` is exact); a scalar tail
     /// covers `len % 32`.
@@ -338,85 +284,91 @@ mod code_x86 {
     ///
     /// The CPU must support AVX2.
     #[target_feature(enable = "avx2")]
-    pub(super) unsafe fn dot_avx2<const N: usize>(query: &[i8], codes: [&[i8]; N]) -> [i32; N] {
+    pub(super) unsafe fn dot_avx2(left: &[i8], right: &[i8]) -> i32 {
         const LANES: usize = 32;
-        let len = common_len(query, &codes);
-        let mut acc = [_mm256_setzero_si256(); N];
+        let len = left.len().min(right.len());
+        let mut acc = _mm256_setzero_si256();
         let mut offset = 0;
         while offset + LANES <= len {
             // SAFETY: `offset + 32 <= len` keeps both 32-byte reads in bounds.
-            let q = unsafe { _mm256_loadu_si256(query.as_ptr().add(offset).cast::<__m256i>()) };
-            let q_lo = _mm256_cvtepi8_epi16(_mm256_castsi256_si128(q));
-            let q_hi = _mm256_cvtepi8_epi16(_mm256_extracti128_si256::<1>(q));
-            for (acc, code) in acc.iter_mut().zip(codes) {
-                // SAFETY: as above.
-                let c = unsafe { _mm256_loadu_si256(code.as_ptr().add(offset).cast::<__m256i>()) };
-                let c_lo = _mm256_cvtepi8_epi16(_mm256_castsi256_si128(c));
-                let c_hi = _mm256_cvtepi8_epi16(_mm256_extracti128_si256::<1>(c));
-                *acc = _mm256_add_epi32(*acc, _mm256_madd_epi16(q_lo, c_lo));
-                *acc = _mm256_add_epi32(*acc, _mm256_madd_epi16(q_hi, c_hi));
+            let (l, r) = unsafe {
+                (
+                    _mm256_loadu_si256(left.as_ptr().add(offset).cast::<__m256i>()),
+                    _mm256_loadu_si256(right.as_ptr().add(offset).cast::<__m256i>()),
+                )
+            };
+            let products = [
+                (_mm256_castsi256_si128(l), _mm256_castsi256_si128(r)),
+                (
+                    _mm256_extracti128_si256::<1>(l),
+                    _mm256_extracti128_si256::<1>(r),
+                ),
+            ];
+            for (l, r) in products {
+                acc = _mm256_add_epi32(
+                    acc,
+                    _mm256_madd_epi16(_mm256_cvtepi8_epi16(l), _mm256_cvtepi8_epi16(r)),
+                );
             }
             offset += LANES;
         }
-        std::array::from_fn(|lane| {
-            let acc = acc[lane];
-            let half = _mm_add_epi32(
-                _mm256_castsi256_si128(acc),
-                _mm256_extracti128_si256::<1>(acc),
-            );
-            let quad = _mm_add_epi32(half, _mm_shuffle_epi32::<0b01_00_11_10>(half));
-            let pair = _mm_add_epi32(quad, _mm_shuffle_epi32::<0b10_11_00_01>(quad));
-            let tail: i32 = query[offset..len]
-                .iter()
-                .zip(&codes[lane][offset..len])
-                .map(|(&q, &c)| i32::from(q) * i32::from(c))
-                .sum();
-            _mm_cvtsi128_si32(pair) + tail
-        })
+        let half = _mm_add_epi32(
+            _mm256_castsi256_si128(acc),
+            _mm256_extracti128_si256::<1>(acc),
+        );
+        let quad = _mm_add_epi32(half, _mm_shuffle_epi32::<0b01_00_11_10>(half));
+        let pair = _mm_add_epi32(quad, _mm_shuffle_epi32::<0b10_11_00_01>(quad));
+        let tail: i32 = left[offset..len]
+            .iter()
+            .zip(&right[offset..len])
+            .map(|(&l, &r)| i32::from(l) * i32::from(r))
+            .sum();
+        _mm_cvtsi128_si32(pair) + tail
     }
 
-    /// `vpdpbusd` multiplies unsigned by signed bytes, so codes are biased to
-    /// `c + 128 ∈ [1, 255]` by flipping the sign bit and the exact dot is
-    /// `sum((c + 128) * q) - 128 * sum(q)`. Partial sums stay below
+    /// `vpdpbusd` multiplies unsigned by signed bytes, so `right` is biased to
+    /// `r + 128 ∈ [1, 255]` by flipping the sign bit; a second `vpdpbusd`
+    /// against all-ones accumulates `sum(left)`, and the exact dot is
+    /// `sum((r + 128) * l) - 128 * sum(l)`. Partial sums stay below
     /// `255 * 127 * MAX_DIMENSION < i32::MAX`. The tail uses zero-masked
-    /// loads: a zeroed query byte contributes nothing.
+    /// loads: a zeroed `left` byte contributes nothing to either sum.
     ///
     /// # Safety
     ///
     /// The CPU must support AVX-512F, AVX-512BW, and AVX-512 VNNI.
     #[target_feature(enable = "avx512f,avx512bw,avx512vnni")]
-    pub(super) unsafe fn dot_avx512_vnni<const N: usize>(
-        query: &[i8],
-        query_sum: i32,
-        codes: [&[i8]; N],
-    ) -> [i32; N] {
+    pub(super) unsafe fn dot_avx512_vnni(left: &[i8], right: &[i8]) -> i32 {
         const LANES: usize = 64;
-        let len = common_len(query, &codes);
+        let len = left.len().min(right.len());
         let sign_bit = _mm512_set1_epi8(i8::MIN);
-        let mut acc = [_mm512_setzero_si512(); N];
+        let ones = _mm512_set1_epi8(1);
+        let mut acc = _mm512_setzero_si512();
+        let mut sum = _mm512_setzero_si512();
         let mut offset = 0;
-        while offset + LANES <= len {
-            // SAFETY: `offset + 64 <= len` keeps both 64-byte reads in bounds.
-            let q = unsafe { _mm512_loadu_si512(query.as_ptr().add(offset).cast::<__m512i>()) };
-            for (acc, code) in acc.iter_mut().zip(codes) {
-                // SAFETY: as above.
-                let c = unsafe { _mm512_loadu_si512(code.as_ptr().add(offset).cast::<__m512i>()) };
-                *acc = _mm512_dpbusd_epi32(*acc, _mm512_xor_si512(c, sign_bit), q);
-            }
+        while offset < len {
+            let (l, r) = if offset + LANES <= len {
+                // SAFETY: `offset + 64 <= len` keeps both 64-byte reads in bounds.
+                unsafe {
+                    (
+                        _mm512_loadu_si512(left.as_ptr().add(offset).cast::<__m512i>()),
+                        _mm512_loadu_si512(right.as_ptr().add(offset).cast::<__m512i>()),
+                    )
+                }
+            } else {
+                let mask = u64::MAX >> (LANES - (len - offset));
+                // SAFETY: masked-off bytes are neither read nor faulted; the
+                // mask covers exactly `offset..len`.
+                unsafe {
+                    (
+                        _mm512_maskz_loadu_epi8(mask, left.as_ptr().add(offset)),
+                        _mm512_maskz_loadu_epi8(mask, right.as_ptr().add(offset)),
+                    )
+                }
+            };
+            acc = _mm512_dpbusd_epi32(acc, _mm512_xor_si512(r, sign_bit), l);
+            sum = _mm512_dpbusd_epi32(sum, ones, l);
             offset += LANES;
         }
-        if offset < len {
-            let mask = u64::MAX >> (LANES - (len - offset));
-            // SAFETY: masked-off bytes are neither read nor faulted; the mask
-            // covers exactly `offset..len`.
-            let q = unsafe { _mm512_maskz_loadu_epi8(mask, query.as_ptr().add(offset)) };
-            for (acc, code) in acc.iter_mut().zip(codes) {
-                // SAFETY: as above.
-                let c = unsafe { _mm512_maskz_loadu_epi8(mask, code.as_ptr().add(offset)) };
-                *acc = _mm512_dpbusd_epi32(*acc, _mm512_xor_si512(c, sign_bit), q);
-            }
-        }
-        let bias = 128 * query_sum;
-        acc.map(|acc| _mm512_reduce_add_epi32(acc) - bias)
+        _mm512_reduce_add_epi32(acc) - 128 * _mm512_reduce_add_epi32(sum)
     }
 }
