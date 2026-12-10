@@ -190,29 +190,6 @@ impl Operation {
     }
 }
 
-const _: () = {
-    let mut i = 0;
-    while i < Operation::FOREGROUND.len() {
-        assert!(matches!(Operation::FOREGROUND[i].foreground_index(), Some(idx) if idx == i));
-        i += 1;
-    }
-    let mut j = Operation::FOREGROUND.len();
-    while j < Operation::ALL.len() {
-        assert!(Operation::ALL[j].foreground_index().is_none());
-        j += 1;
-    }
-    let mut k = 0;
-    while k < Operation::WRITE_OFFSET {
-        assert!(Operation::ALL[k].write_index().is_none());
-        k += 1;
-    }
-    let mut m = 0;
-    while m < Operation::WRITE.len() {
-        assert!(matches!(Operation::WRITE[m].write_index(), Some(idx) if idx == m));
-        m += 1;
-    }
-};
-
 define_label_enum! {
     /// The terminal result of one whole write attempt (key `outcome`).
     pub(crate) enum WriteAttemptOutcome {

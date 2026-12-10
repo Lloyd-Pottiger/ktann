@@ -12,13 +12,13 @@
 //! owning state machine and returns one flat `StepOutcome` observed uniformly
 //! in `crate::runtime::fixup`.
 
-use crate::api::{Error, IndexConfig, PartitionKey, Result, RuntimeConfig};
+use crate::api::{IndexConfig, PartitionKey, Result, RuntimeConfig};
 use crate::observe::labels::FixupKind;
 use crate::runtime::RetryPolicy;
 use crate::runtime::reads;
 use crate::storage::backend::Backend;
 use crate::storage::keys::TreeKey;
-use crate::storage::maintenance_hints::{self, MaintenanceAction};
+use crate::storage::maintenance_hints;
 use crate::storage::topology;
 use crate::storage::values::{IndexManifest, PartitionHeader, PartitionState};
 
@@ -33,7 +33,7 @@ pub(crate) enum Preflight<'m, T> {
     /// The partition is actionable in the validated read snapshot.
     Ready {
         authority: reads::PartitionRead<'m, T>,
-        action: MaintenanceAction,
+        action: FixupKind,
     },
 }
 
@@ -61,37 +61,34 @@ pub(crate) enum StepStatus {
     Stalled,
 }
 
+impl StepStatus {
+    /// No work was needed and no completion is awaited.
+    pub(crate) const IDLE: Self = Self::Idle {
+        wait_for_completion: false,
+    };
+}
+
 /// Flat outcome returned by one directly dispatched Fixup step.
 #[derive(Debug)]
 pub(crate) struct StepOutcome {
-    /// The state machine that ran (for tracing and metric labels).
-    pub(crate) kind: FixupKind,
     /// The bounded progress of the step.
     pub(crate) status: StepStatus,
     /// Newly actionable follow-up partitions (targets and/or parent) to admit.
     pub(crate) followups: Vec<PartitionKey>,
 }
 
-/// Failure returned by one Fixup step, preserving any already-committed drain
-/// batch `(moved, followups)` that succeeded before a chained finalization
-/// failed.
-#[derive(Debug)]
-pub(crate) struct StepError {
-    pub(crate) error: Error,
-    pub(crate) committed_drain: Option<(usize, Vec<PartitionKey>)>,
-}
-
-impl From<Error> for StepError {
-    fn from(error: Error) -> Self {
+impl StepOutcome {
+    /// An outcome without follow-up partitions.
+    pub(crate) const fn status(status: StepStatus) -> Self {
         Self {
-            error,
-            committed_drain: None,
+            status,
+            followups: Vec::new(),
         }
     }
 }
 
 /// Result of one directly dispatched Fixup step.
-pub(crate) type StepResult = std::result::Result<StepOutcome, StepError>;
+pub(crate) type StepResult = Result<StepOutcome>;
 
 /// Returns whether a parent Header transition crossed into split eligibility
 /// (`before <= max && after > max`) or crossed from non-actionable into
@@ -274,22 +271,20 @@ pub(crate) async fn execute<'a, B: Backend>(
     manifest: &IndexManifest,
     tree_key: &TreeKey,
     partition: PartitionKey,
-    selected: MaintenanceAction,
+    selected: FixupKind,
     authority: reads::PartitionRead<'_, B::ReadTxn<'a>>,
     policy: StepPolicy<'_, B>,
 ) -> StepResult {
     let ctx = policy.context();
     match selected {
-        MaintenanceAction::Split => {
+        FixupKind::Split => {
             split::advance_observed(backend, manifest, tree_key, partition, ctx, authority).await
         }
-        MaintenanceAction::Merge => {
+        FixupKind::Merge => {
             merge::advance_observed(backend, manifest, tree_key, partition, ctx, authority).await
         }
-        MaintenanceAction::Graph => {
-            graph::advance_observed(backend, manifest, tree_key, partition, ctx, authority)
-                .await
-                .map_err(StepError::from)
+        FixupKind::Graph => {
+            graph::advance_observed(backend, manifest, tree_key, partition, ctx, authority).await
         }
     }
 }
@@ -324,8 +319,7 @@ pub async fn advance_partition<B: Backend>(
         },
     )
     .await
-    .map(|_| ())
-    .map_err(|step_err| step_err.error)
+    .map(drop)
 }
 
 #[cfg(test)]
@@ -389,10 +383,10 @@ mod tests {
         let child = PartitionKey::new(2).unwrap();
         for (level, minimum, maximum) in [(1, 2, 4), (2, 8, 16), (4, 8, 16)] {
             for (count, expected) in [
-                (minimum - 1, Some(MaintenanceAction::Merge)),
+                (minimum - 1, Some(FixupKind::Merge)),
                 (minimum, None),
                 (maximum, None),
-                (maximum + 1, Some(MaintenanceAction::Split)),
+                (maximum + 1, Some(FixupKind::Split)),
             ] {
                 let child_header =
                     PartitionHeader::new(level, count, 0, Some(root), PartitionTransition::Ready)
@@ -406,7 +400,7 @@ mod tests {
                 );
                 assert_eq!(
                     maintenance_hints::classify(&config, root, root_header),
-                    if expected == Some(MaintenanceAction::Merge) {
+                    if expected == Some(FixupKind::Merge) {
                         None
                     } else {
                         expected

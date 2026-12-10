@@ -1751,7 +1751,7 @@ async fn drive<B: Backend>(inner: &Arc<RuntimeInner<B>>, offer: &FixupOffer) -> 
         let preflight =
             maintenance_fixup::preflight(&*backend, &offer.manifest, &key.tree_key, key.partition)
                 .await;
-        let (mut authority, action) = match preflight {
+        let (mut authority, kind) = match preflight {
             Ok(maintenance_fixup::Preflight::Stale { hint_present }) => {
                 if hint_present && !inner.maintenance_cancel.is_cancelled() {
                     clear_stale_hint(
@@ -1821,13 +1821,12 @@ async fn drive<B: Backend>(inner: &Arc<RuntimeInner<B>>, offer: &FixupOffer) -> 
         }
 
         out.attempted_write = true;
-        let kind = action.fixup_kind();
         let step = maintenance_fixup::execute(
             &*backend,
             &offer.manifest,
             &key.tree_key,
             key.partition,
-            action,
+            kind,
             authority,
             maintenance_fixup::StepPolicy {
                 runtime: Some(inner.as_ref()),
@@ -1839,19 +1838,9 @@ async fn drive<B: Backend>(inner: &Arc<RuntimeInner<B>>, offer: &FixupOffer) -> 
         observe_step(kind, &step);
         trace::fixup_kind(&Span::current(), kind);
         let outcome = match step {
-            Ok(outcome) => {
-                debug_assert_eq!(outcome.kind, kind);
-                outcome
-            }
-            Err(step_error) => {
-                if let Some((_, followups)) = step_error.committed_drain {
-                    out.made_progress = true;
-                    out.followups.extend(followups);
-                }
-                return out.finish(
-                    FixupExecution::Retired,
-                    RecoveryAction::Error(step_error.error.kind()),
-                );
+            Ok(outcome) => outcome,
+            Err(error) => {
+                return out.finish(FixupExecution::Retired, RecoveryAction::Error(error.kind()));
             }
         };
         out.followups.extend(outcome.followups);
@@ -1938,12 +1927,7 @@ fn observe_step(kind: FixupKind, step: &maintenance_fixup::StepResult) {
             }
             StepStatus::Stalled => metrics::fixup_step(kind, FixupStepResult::Stalled),
         },
-        Err(step_error) => {
-            if let Some((moved, _)) = &step_error.committed_drain {
-                metrics::fixup_drain_step(kind, *moved);
-            }
-            metrics::fixup_step(kind, FixupStepResult::Failed);
-        }
+        Err(_) => metrics::fixup_step(kind, FixupStepResult::Failed),
     }
 }
 

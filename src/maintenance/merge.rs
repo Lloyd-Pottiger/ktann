@@ -21,7 +21,7 @@ use std::collections::BTreeMap;
 use bytes::Bytes;
 
 use crate::api::{Error, ErrorKind, PartitionKey, Result};
-use crate::observe::labels::{FixupKind, Operation};
+use crate::observe::labels::Operation;
 #[cfg(feature = "test-support")]
 use crate::runtime::RetryPolicy;
 use crate::runtime::{reads, writes};
@@ -328,7 +328,6 @@ async fn drain_observed<'b, B: Backend>(
         return Ok(DrainOutcome::Drained {
             moved: 0,
             remaining: 0,
-            committed_txn: false,
             followups: Vec::new(),
         });
     };
@@ -617,13 +616,7 @@ pub(crate) async fn advance_observed<'b, B: Backend>(
             if partition == PartitionKey::ROOT
                 || header.entry_count() >= manifest.config().min_partition_entries(header.level())
             {
-                return Ok(StepOutcome {
-                    kind: FixupKind::Merge,
-                    status: StepStatus::Idle {
-                        wait_for_completion: false,
-                    },
-                    followups: Vec::new(),
-                });
+                return Ok(StepOutcome::status(StepStatus::IDLE));
             }
             let started = if header.level() == 1 {
                 merge_leaf_start(backend, manifest, tree_key, partition, ctx, authority).await?
@@ -647,7 +640,6 @@ pub(crate) async fn advance_observed<'b, B: Backend>(
                         target_followups.push(parent);
                     }
                     StepOutcome {
-                        kind: FixupKind::Merge,
                         status: StepStatus::TopologyCompleted {
                             drained_entries: None,
                         },
@@ -659,15 +651,12 @@ pub(crate) async fn advance_observed<'b, B: Backend>(
                         topology::MergeStart::Started | topology::MergeStart::AlreadyMerging => {
                             StepStatus::Began
                         }
-                        topology::MergeStart::NotEligible => StepStatus::Idle {
-                            wait_for_completion: false,
-                        },
+                        topology::MergeStart::NotEligible => StepStatus::IDLE,
                         topology::MergeStart::NoReadyTarget => StepStatus::Idle {
                             wait_for_completion: true,
                         },
                     };
                     StepOutcome {
-                        kind: FixupKind::Merge,
                         status,
                         followups: Vec::new(),
                     }
@@ -677,7 +666,7 @@ pub(crate) async fn advance_observed<'b, B: Backend>(
         PartitionTransition::Merging => {
             let drain =
                 drain_observed(backend, manifest, tree_key, partition, ctx, authority).await?;
-            drain::finish_drain_step(FixupKind::Merge, drain, Vec::new, || async {
+            drain::finish_drain_step(drain, Vec::new, || async {
                 match complete_merge_txn(backend, manifest, tree_key, partition, ctx).await? {
                     topology::FinalizeMergeOutcome::Finalized {
                         updated_parent: (parent, parent_header),
@@ -702,13 +691,7 @@ pub(crate) async fn advance_observed<'b, B: Backend>(
             })
             .await
         }
-        _ => Ok(StepOutcome {
-            kind: FixupKind::Merge,
-            status: StepStatus::Idle {
-                wait_for_completion: false,
-            },
-            followups: Vec::new(),
-        }),
+        _ => Ok(StepOutcome::status(StepStatus::IDLE)),
     }
 }
 
@@ -869,7 +852,6 @@ async fn drain_attempt<T: WriteTxn>(
     Ok(Attempt::Done(DrainOutcome::Drained {
         moved,
         remaining,
-        committed_txn: true,
         followups,
     }))
 }

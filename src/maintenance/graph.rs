@@ -24,7 +24,7 @@ use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
 use crate::api::{Error, ErrorKind, LogicalIndexId, PartitionKey, Result};
-use crate::observe::labels::{FixupKind, Operation};
+use crate::observe::labels::Operation;
 use crate::runtime::{reads, writes};
 use crate::search::cache;
 use crate::search::local_hnsw::{
@@ -84,15 +84,11 @@ pub(crate) async fn advance_observed<B: Backend>(
         || header.level() <= 1
         || !matches!(header.transition(), PartitionTransition::Ready)
     {
-        StepStatus::Idle {
-            wait_for_completion: false,
-        }
+        StepStatus::IDLE
     } else if header.entry_count() < GRAPH_MIN_NODES {
         drop(authority);
         if header.graph_epoch() == 0 {
-            StepStatus::Idle {
-                wait_for_completion: false,
-            }
+            StepStatus::IDLE
         } else {
             drop_stale_graph(backend, manifest, tree_key, partition, ctx).await?
         }
@@ -109,7 +105,6 @@ pub(crate) async fn advance_observed<B: Backend>(
         .await?
     };
     Ok(StepOutcome {
-        kind: FixupKind::Graph,
         status,
         followups: Vec::new(),
     })
@@ -177,9 +172,7 @@ async fn build_and_publish<B: Backend>(
     authority: reads::PartitionRead<'_, B::ReadTxn<'_>>,
 ) -> Result<StepStatus> {
     let Some(graph_config) = manifest.config().local_graph() else {
-        return Ok(StepStatus::Idle {
-            wait_for_completion: false,
-        });
+        return Ok(StepStatus::IDLE);
     };
     let build_header = authority.header;
     let max_build_nodes = manifest
@@ -193,9 +186,7 @@ async fn build_and_publish<B: Backend>(
         BuildTarget::ReceivingSplit => true,
     };
     if !needs_build || build_header.entry_count() > max_build_nodes {
-        return Ok(StepStatus::Idle {
-            wait_for_completion: false,
-        });
+        return Ok(StepStatus::IDLE);
     }
     let build_epoch = build_header.cache_epoch();
     let build_edits = build_header.child_edits();
@@ -208,9 +199,7 @@ async fn build_and_publish<B: Backend>(
         Some(graph_maint) => match graph_maint.try_begin_rebuild(index, tree_key, partition)? {
             Some(guard) => Some(guard),
             None => {
-                return Ok(StepStatus::Idle {
-                    wait_for_completion: false,
-                });
+                return Ok(StepStatus::IDLE);
             }
         },
         None => {
@@ -318,11 +307,7 @@ async fn commit_built_graph<T: WriteTxn>(
     target: BuildTarget,
     records: &persistence::GraphRecords,
 ) -> Result<writes::StepControl<StepStatus>> {
-    let idle = || {
-        writes::StepControl::Noop(StepStatus::Idle {
-            wait_for_completion: false,
-        })
-    };
+    let idle = || writes::StepControl::Noop(StepStatus::IDLE);
     let index = manifest.logical_index_id();
     let keys = vec![
         LogicalKey::Header {
@@ -453,11 +438,7 @@ async fn drop_stale_graph_txn<T: WriteTxn>(
     partition: PartitionKey,
     index: LogicalIndexId,
 ) -> Result<writes::StepControl<StepStatus>> {
-    let idle = || {
-        writes::StepControl::Noop(StepStatus::Idle {
-            wait_for_completion: false,
-        })
-    };
+    let idle = || writes::StepControl::Noop(StepStatus::IDLE);
     let keys = vec![
         LogicalKey::Header {
             index,

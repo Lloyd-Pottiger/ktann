@@ -17,7 +17,6 @@ use std::future::Future;
 use bytes::Bytes;
 
 use crate::api::{Error, ErrorKind, PartitionKey, Result};
-use crate::observe::labels::FixupKind;
 use crate::search::numeric::decode_canonical_le_f32s_into;
 use crate::storage::backend::{AdmissionBudget, ReadOps, ScanLimits, WriteTxn};
 use crate::storage::keys::{self, LogicalKey, TreeKey};
@@ -29,7 +28,7 @@ use crate::storage::{
     LogicalRange, MAX_TXN_AFFECTED_BYTES, ReadLogicalTxn, WriteLogicalTxn, mutation_affected_bytes,
 };
 
-use super::fixup::{StepError, StepOutcome, StepResult, StepStatus};
+use super::fixup::{StepOutcome, StepResult, StepStatus};
 
 /// Target physical mutation byte ceiling for one internal drain batch (`4 MiB`),
 /// further capped by `AdmissionBudget::max_mutation_bytes` and
@@ -755,12 +754,11 @@ pub(super) fn checked_remaining(source_count: u32, moved: usize) -> Result<u32> 
 
 /// Unified drain phase outcome consumed by [`finish_drain_step`].
 pub(super) enum DrainOutcome {
-    /// A drain write transaction committed (`committed_txn == true`) or the
-    /// source was already at exact count zero (`committed_txn == false`).
+    /// A drain batch committed `moved > 0` entries, or the source was already
+    /// at exact count zero (`moved == 0`).
     Drained {
         moved: usize,
         remaining: u32,
-        committed_txn: bool,
         followups: Vec<PartitionKey>,
     },
     /// The source left its draining state concurrently (e.g., finalized by a peer).
@@ -781,8 +779,12 @@ pub(super) enum FinalizeStep {
 
 /// Shared `DrainOutcome -> remaining == 0 -> finalize -> StepOutcome` chaining
 /// used by both the split and merge state machines.
+///
+/// When finalization chained after a committed batch fails, the step still
+/// reports the committed batch as `Drained`: finalization is idempotent and
+/// the next step re-drives it from the durable state, surfacing any
+/// persistent error there.
 pub(super) async fn finish_drain_step<F, Fut>(
-    kind: FixupKind,
     drain: DrainOutcome,
     on_source_advanced: impl FnOnce() -> Vec<PartitionKey>,
     finalize: F,
@@ -795,55 +797,41 @@ where
         DrainOutcome::Drained {
             moved,
             remaining: 0,
-            committed_txn,
             mut followups,
         } => match finalize().await {
             Ok(FinalizeStep::Completed(extra)) => {
                 followups.extend(extra);
                 Ok(StepOutcome {
-                    kind,
                     status: StepStatus::TopologyCompleted {
-                        drained_entries: committed_txn.then_some(moved),
+                        drained_entries: (moved > 0).then_some(moved),
                     },
                     followups,
                 })
             }
             Ok(FinalizeStep::NotDrained) => Ok(StepOutcome {
-                kind,
                 status: StepStatus::Drained { moved },
                 followups,
             }),
-            Err(error) => Err(StepError {
-                error,
-                committed_drain: committed_txn.then_some((moved, followups)),
+            Err(_) if moved > 0 => Ok(StepOutcome {
+                status: StepStatus::Drained { moved },
+                followups,
             }),
+            Err(error) => Err(error),
         },
         DrainOutcome::Drained {
             moved, followups, ..
         } => Ok(StepOutcome {
-            kind,
             status: StepStatus::Drained { moved },
             followups,
         }),
         DrainOutcome::SourceAdvanced => Ok(StepOutcome {
-            kind,
             status: StepStatus::TopologyCompleted {
                 drained_entries: None,
             },
             followups: on_source_advanced(),
         }),
-        DrainOutcome::NotDraining => Ok(StepOutcome {
-            kind,
-            status: StepStatus::Idle {
-                wait_for_completion: false,
-            },
-            followups: Vec::new(),
-        }),
-        DrainOutcome::NoReadyTarget => Ok(StepOutcome {
-            kind,
-            status: StepStatus::Stalled,
-            followups: Vec::new(),
-        }),
+        DrainOutcome::NotDraining => Ok(StepOutcome::status(StepStatus::IDLE)),
+        DrainOutcome::NoReadyTarget => Ok(StepOutcome::status(StepStatus::Stalled)),
     }
 }
 
@@ -986,31 +974,27 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn finish_drain_step_preserves_committed_drain_on_chained_finalize_error() {
-        let err = super::finish_drain_step(
-            super::FixupKind::Merge,
+    async fn finish_drain_step_reports_committed_drain_when_chained_finalize_fails() {
+        let outcome = super::finish_drain_step(
             super::DrainOutcome::Drained {
                 moved: 5,
                 remaining: 0,
-                committed_txn: true,
                 followups: vec![pk(9)],
             },
             Vec::new,
-            || async { Err(super::Error::new(ErrorKind::Cancelled)) },
+            || async { Err(super::Error::new(ErrorKind::ContentionExhausted)) },
         )
         .await
-        .expect_err("chained finalize error");
-        assert_eq!(err.error.kind(), ErrorKind::Cancelled);
-        assert_eq!(err.committed_drain, Some((5, vec![pk(9)])));
+        .expect("committed drain batch is reported");
+        assert_eq!(outcome.status, super::StepStatus::Drained { moved: 5 });
+        assert_eq!(outcome.followups, vec![pk(9)]);
 
-        // When no drain transaction committed (source was already at count 0),
-        // a chained finalize failure carries no committed drain batch.
-        let err_uncommitted = super::finish_drain_step(
-            super::FixupKind::Split,
+        // Without a committed batch (source already at count 0), the
+        // finalization error surfaces.
+        let error = super::finish_drain_step(
             super::DrainOutcome::Drained {
                 moved: 0,
                 remaining: 0,
-                committed_txn: false,
                 followups: Vec::new(),
             },
             Vec::new,
@@ -1018,7 +1002,6 @@ mod tests {
         )
         .await
         .expect_err("chained finalize error");
-        assert_eq!(err_uncommitted.error.kind(), ErrorKind::ContentionExhausted);
-        assert_eq!(err_uncommitted.committed_drain, None);
+        assert_eq!(error.kind(), ErrorKind::ContentionExhausted);
     }
 }

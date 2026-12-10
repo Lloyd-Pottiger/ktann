@@ -18,7 +18,7 @@
 use bytes::Bytes;
 
 use crate::api::{Error, ErrorKind, PartitionKey, Result};
-use crate::observe::labels::{FixupKind, Operation};
+use crate::observe::labels::Operation;
 #[cfg(feature = "test-support")]
 use crate::runtime::RetryPolicy;
 use crate::runtime::{reads, writes};
@@ -325,7 +325,6 @@ async fn drain_observed<B: Backend>(
         return Ok(DrainOutcome::Drained {
             moved: 0,
             remaining: 0,
-            committed_txn: false,
             followups: Vec::new(),
         });
     };
@@ -619,7 +618,6 @@ async fn drain_attempt<T: WriteTxn>(
     Ok(DrainOutcome::Drained {
         moved,
         remaining,
-        committed_txn: true,
         followups: Vec::new(),
     })
 }
@@ -829,13 +827,7 @@ pub(crate) async fn advance_observed<B: Backend>(
     match header.transition() {
         PartitionTransition::Ready => {
             if header.entry_count() <= manifest.config().max_partition_entries(header.level()) {
-                return Ok(StepOutcome {
-                    kind: FixupKind::Split,
-                    status: StepStatus::Idle {
-                        wait_for_completion: false,
-                    },
-                    followups: Vec::new(),
-                });
+                return Ok(StepOutcome::status(StepStatus::IDLE));
             }
             let started = if header.level() == 1 {
                 split_leaf_start(backend, manifest, tree_key, partition, ctx, authority).await?
@@ -862,7 +854,6 @@ pub(crate) async fn advance_observed<B: Backend>(
                     updated_parent,
                     ..
                 } => StepOutcome {
-                    kind: FixupKind::Split,
                     status: StepStatus::TopologyCompleted {
                         drained_entries: None,
                     },
@@ -890,32 +881,20 @@ pub(crate) async fn advance_observed<B: Backend>(
                         })
                         .collect();
                     StepOutcome {
-                        kind: FixupKind::Split,
                         status: StepStatus::Exposed,
                         followups,
                     }
                 }
                 topology::SplitStart::Exposure(topology::ExposeOutcome::AlreadyExposed {
                     ..
-                }) => StepOutcome {
-                    kind: FixupKind::Split,
-                    status: StepStatus::Exposed,
-                    followups: Vec::new(),
-                },
-                topology::SplitStart::Exposure(_) => StepOutcome {
-                    kind: FixupKind::Split,
-                    status: StepStatus::Idle {
-                        wait_for_completion: false,
-                    },
-                    followups: Vec::new(),
-                },
+                }) => StepOutcome::status(StepStatus::Exposed),
+                topology::SplitStart::Exposure(_) => StepOutcome::status(StepStatus::IDLE),
             })
         }
         PartitionTransition::DrainingSplit { left, right } => {
             let drain =
                 drain_observed(backend, manifest, tree_key, partition, ctx, authority).await?;
             drain::finish_drain_step(
-                FixupKind::Split,
                 drain,
                 || super::fixup::split_followups(manifest.config(), left, right, None),
                 || async {
@@ -950,13 +929,7 @@ pub(crate) async fn advance_observed<B: Backend>(
             .await
         }
         PartitionTransition::ReceivingSplit { .. } | PartitionTransition::Merging => {
-            Ok(StepOutcome {
-                kind: FixupKind::Split,
-                status: StepStatus::Idle {
-                    wait_for_completion: false,
-                },
-                followups: Vec::new(),
-            })
+            Ok(StepOutcome::status(StepStatus::IDLE))
         }
     }
 }

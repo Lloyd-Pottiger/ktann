@@ -46,26 +46,6 @@ pub(crate) fn needs_graph_maintenance(config: &IndexConfig, header: PartitionHea
     }
 }
 
-/// The Structure Maintenance state machine selected by one committed Header.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum MaintenanceAction {
-    Split,
-    Merge,
-    Graph,
-}
-
-impl MaintenanceAction {
-    /// Returns the observability label kind for this action.
-    #[must_use]
-    pub(crate) const fn fixup_kind(self) -> FixupKind {
-        match self {
-            Self::Split => FixupKind::Split,
-            Self::Merge => FixupKind::Merge,
-            Self::Graph => FixupKind::Graph,
-        }
-    }
-}
-
 /// Classifies one committed Header into its actionable Structure Maintenance
 /// state machine without reading any additional persistent state.
 ///
@@ -80,24 +60,22 @@ pub(crate) fn classify(
     config: &IndexConfig,
     partition: PartitionKey,
     header: PartitionHeader,
-) -> Option<MaintenanceAction> {
+) -> Option<FixupKind> {
     match header.state() {
         PartitionState::Ready
             if header.entry_count() > config.max_partition_entries(header.level()) =>
         {
-            Some(MaintenanceAction::Split)
+            Some(FixupKind::Split)
         }
         PartitionState::Ready
             if partition != PartitionKey::ROOT
                 && header.entry_count() < config.min_partition_entries(header.level()) =>
         {
-            Some(MaintenanceAction::Merge)
+            Some(FixupKind::Merge)
         }
-        PartitionState::Ready if needs_graph_maintenance(config, header) => {
-            Some(MaintenanceAction::Graph)
-        }
-        PartitionState::DrainingSplit => Some(MaintenanceAction::Split),
-        PartitionState::Merging => Some(MaintenanceAction::Merge),
+        PartitionState::Ready if needs_graph_maintenance(config, header) => Some(FixupKind::Graph),
+        PartitionState::DrainingSplit => Some(FixupKind::Split),
+        PartitionState::Merging => Some(FixupKind::Merge),
         PartitionState::Ready | PartitionState::ReceivingSplit => None,
     }
 }
