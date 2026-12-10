@@ -4,18 +4,20 @@
 
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use bytes::Bytes;
 
 use crate::api::{Error, ErrorKind, IndexConfig, LogicalIndexId, PartitionKey, Result};
+use crate::search::rabitq::{self, LeafCenter, ValidatedRaBitQ};
 use crate::storage::backend::WriteTxn;
 use crate::storage::keys::{LogicalKey, TreeKey};
 use crate::storage::maintenance_hints;
 use crate::storage::membership::{added_entry, removed_entry};
 use crate::storage::values::{
-    ChildEntry, DrainHeader, PartitionHeader, PartitionState, PartitionTransition, PersistentValue,
-    RecordLocation, ValueCodec, child_entry_digest_u128, expect_child_entry, expect_header,
-    expect_synopsis,
+    ChildEntry, DrainHeader, IndexManifest, PartitionHeader, PartitionState, PartitionTransition,
+    PersistentValue, RecordLocation, ValueCodec, child_entry_digest_u128, expect_child_entry,
+    expect_header, expect_leaf_center, expect_synopsis,
 };
 use crate::storage::{MutationBuilder, WriteLogicalTxn};
 
@@ -44,16 +46,21 @@ pub enum LockedChildTargets {
     Merge(BTreeMap<PartitionKey, PartitionHeader>),
 }
 
-/// One verified raw leaf drain entry ready for verbatim relocation without
-/// reading `VectorRecord`s or decoding/re-encoding `LeafEntry` RaBitQ payloads.
-#[derive(Clone, Eq, PartialEq)]
+/// One verified raw leaf drain entry ready for relocation without reading
+/// `VectorRecord`s.
+#[derive(Clone, PartialEq)]
 pub struct RawLeafDrainEntry {
     /// The Record ID moved from `source` to `target`.
     pub record_id: Bytes,
-    /// Validated canonical `LeafEntry` wire bytes copied verbatim to `target`.
+    /// Validated canonical `LeafEntry` wire bytes.
     pub raw_leaf_entry: Bytes,
     /// The destination Leaf Partition chosen during snapshot routing.
     pub target: PartitionKey,
+    /// The record's preprocessed routing vector from the planning snapshot,
+    /// used to re-encode its code against the target's `LeafCenter`. A
+    /// draining source only loses entries, so a still-present entry's
+    /// snapshot vector is current.
+    pub routing: Arc<[f32]>,
 }
 
 impl std::fmt::Debug for RawLeafDrainEntry {
@@ -66,16 +73,121 @@ impl std::fmt::Debug for RawLeafDrainEntry {
     }
 }
 
-/// Stages one verbatim raw leaf entry move without re-encoding the `LeafEntry`
-/// payload: writes `raw_leaf_entry` directly to `target`, repoints
-/// `RecordLocation`, and deletes the source entry unless the caller clears the
-/// whole retiring source prefix instead.
+/// Reads one record's stored vector and returns its preprocessed routing
+/// vector, for fixtures that stage drain moves by hand.
+#[cfg(any(test, feature = "test-support"))]
+pub async fn read_routing_vector<T: WriteTxn>(
+    txn: &mut WriteLogicalTxn<'_, T>,
+    id: &Bytes,
+) -> Result<Arc<[f32]>> {
+    let manifest = txn.require_manifest()?;
+    let value = txn
+        .get(LogicalKey::Record {
+            index: manifest.logical_index_id(),
+            id: id.clone(),
+        })
+        .await?;
+    let Some(PersistentValue::VectorRecord(record)) = value else {
+        return Err(corrupt());
+    };
+    Ok(Arc::from(
+        manifest.vector_kernel()?.preprocess(record.vector())?,
+    ))
+}
+
+/// Builds the Leaf Entry a foreground write would store for `vector` in
+/// `leaf`, encoded against that leaf's `LeafCenter`, for fixtures that stage
+/// membership by hand.
+#[cfg(any(test, feature = "test-support"))]
+pub async fn leaf_entry_for<T: WriteTxn>(
+    txn: &mut WriteLogicalTxn<'_, T>,
+    tree_key: &TreeKey,
+    leaf: PartitionKey,
+    fields: Vec<crate::api::Value>,
+    vector: &[f32],
+) -> Result<crate::storage::values::LeafEntry> {
+    let manifest = txn.require_manifest()?;
+    let center = read_leaf_centers(
+        txn,
+        manifest.logical_index_id(),
+        tree_key,
+        std::iter::once(leaf),
+    )
+    .await?
+    .remove(&leaf)
+    .ok_or_else(corrupt)?;
+    let routing = manifest.vector_kernel()?.preprocess(vector)?;
+    Ok(crate::storage::values::LeafEntry::new_validated(
+        fields,
+        ValidatedRaBitQ::encode(&routing, &center)?,
+    ))
+}
+
+/// Rewrites a validated raw `LeafEntry` for a new leaf: keeps its field bytes
+/// and replaces its code with `routing` encoded against `center`.
+pub(super) fn reencode_leaf_entry(
+    manifest: &IndexManifest,
+    raw_leaf_entry: &[u8],
+    routing: &[f32],
+    center: &LeafCenter,
+) -> Result<Bytes> {
+    let code = ValidatedRaBitQ::encode(routing, center).map_err(|_| corrupt())?;
+    let prefix = raw_leaf_entry
+        .len()
+        .checked_sub(rabitq::encoded_len(manifest.config().dimension())?)
+        .ok_or_else(corrupt)?;
+    let mut encoded = Vec::with_capacity(raw_leaf_entry.len());
+    encoded.extend_from_slice(&raw_leaf_entry[..prefix]);
+    encoded.extend_from_slice(code.as_bytes());
+    Ok(Bytes::from(encoded))
+}
+
+/// Reads the decoded `LeafCenter` of every `target`, served from the
+/// transaction cache when the caller warmed them.
+async fn read_leaf_centers<T: WriteTxn>(
+    txn: &mut WriteLogicalTxn<'_, T>,
+    index: LogicalIndexId,
+    tree_key: &TreeKey,
+    targets: impl Iterator<Item = PartitionKey>,
+) -> Result<BTreeMap<PartitionKey, LeafCenter>> {
+    let targets: Vec<PartitionKey> = targets.collect();
+    let keys = targets
+        .iter()
+        .map(|&partition| LogicalKey::LeafCenter {
+            index,
+            tree_key: tree_key.clone(),
+            partition,
+        })
+        .collect();
+    let values = txn.batch_get(keys).await?;
+    if values.len() != targets.len() {
+        return Err(Error::new(ErrorKind::Backend));
+    }
+    targets
+        .into_iter()
+        .zip(values)
+        .map(|(target, value)| {
+            Ok((
+                target,
+                expect_leaf_center(value)?
+                    .ok_or_else(corrupt)?
+                    .into_center(),
+            ))
+        })
+        .collect()
+}
+
+/// Stages one raw leaf entry move: writes `encoded` (the entry re-encoded for
+/// its target) to `target`, repoints `RecordLocation`, and deletes the
+/// source entry unless the caller clears the whole retiring source prefix
+/// instead.
 pub(super) fn stage_raw_leaf_move(
     mutations: &mut MutationBuilder<'_>,
     index: LogicalIndexId,
     tree_key: &TreeKey,
     source: PartitionKey,
     entry: &RawLeafDrainEntry,
+    encoded: Bytes,
     delete_source_entry: bool,
 ) -> Result<()> {
     let id = &entry.record_id;
@@ -86,7 +198,7 @@ pub(super) fn stage_raw_leaf_move(
             partition: entry.target,
             id: id.clone(),
         },
-        entry.raw_leaf_entry.clone(),
+        encoded,
     )?;
     if delete_source_entry {
         mutations.delete(LogicalKey::LeafEntry {
@@ -238,6 +350,9 @@ pub(super) async fn stage_merge_leaf_moves<T: WriteTxn>(
         }
     }
 
+    // Every moved code is re-encoded against its target's `LeafCenter`.
+    let centers = read_leaf_centers(txn, index, tree_key, target_states.keys().copied()).await?;
+
     let codec = ValueCodec::for_index(manifest);
     let mut fields_buf = Vec::new();
     for entry in moves {
@@ -247,12 +362,15 @@ pub(super) async fn stage_merge_leaf_moves<T: WriteTxn>(
             codec.decode_leaf_fields_into(&entry.raw_leaf_entry, &mut fields_buf)?;
             *changed |= synopsis.expand_validated(manifest, &fields_buf);
         }
+        let center = centers.get(&entry.target).ok_or_else(corrupt)?;
+        let encoded = reencode_leaf_entry(manifest, &entry.raw_leaf_entry, &entry.routing, center)?;
         stage_raw_leaf_move(
             mutations,
             index,
             tree_key,
             source,
             entry,
+            encoded,
             delete_source_entries,
         )?;
     }
@@ -442,6 +560,16 @@ pub async fn relocate_raw_leaf_entries<T: WriteTxn>(
                 }
             }
 
+            let centers = read_leaf_centers(
+                txn,
+                index,
+                tree_key,
+                target_keys
+                    .iter()
+                    .zip(touched)
+                    .filter_map(|(&target, is_touched)| is_touched.then_some(target)),
+            )
+            .await?;
             let mut drain_headers = [left_drain, right_drain];
             let mut mutations = txn.mutations();
             for entry in moves {
@@ -452,7 +580,18 @@ pub async fn relocate_raw_leaf_entries<T: WriteTxn>(
                     codec.decode_leaf_fields_into(&entry.raw_leaf_entry, &mut fields_buf)?;
                     *changed |= synopsis.expand_validated(manifest, &fields_buf);
                 }
-                stage_raw_leaf_move(&mut mutations, index, tree_key, source, &entry, true)?;
+                let center = centers.get(&entry.target).ok_or_else(corrupt)?;
+                let encoded =
+                    reencode_leaf_entry(manifest, &entry.raw_leaf_entry, &entry.routing, center)?;
+                stage_raw_leaf_move(
+                    &mut mutations,
+                    index,
+                    tree_key,
+                    source,
+                    &entry,
+                    encoded,
+                    true,
+                )?;
             }
 
             mutations.put(
@@ -734,14 +873,14 @@ mod tests {
     use bytes::Bytes;
 
     use crate::api::{DataType, ErrorKind, FieldSchema, IndexConfig, Metric, Value};
-    use crate::search::rabitq::ValidatedRaBitQ;
+    use crate::search::rabitq::{LeafCenter, ValidatedRaBitQ};
     use crate::storage::WriteLogicalTxn;
     use crate::storage::backend::{AdmissionBudget, HardLimits};
     use crate::storage::keys::{self, LogicalKey, TreeKey};
     use crate::storage::test_support::{id, pk};
     use crate::storage::values::{
-        DrainHeader, IndexLifecycle, IndexManifest, LeafEntry, PartitionHeader, PartitionSynopsis,
-        PartitionTransition, PersistentValue, RecordLocation, ValueCodec,
+        DrainHeader, IndexLifecycle, IndexManifest, LeafCenterValue, LeafEntry, PartitionHeader,
+        PartitionSynopsis, PartitionTransition, PersistentValue, RecordLocation, ValueCodec,
     };
 
     use super::{
@@ -843,7 +982,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn raw_leaf_relocation_moves_split_and_merge_entries_verbatim_without_redundant_reads() {
+    async fn raw_leaf_relocation_copies_split_entries_and_reencodes_merges_without_redundant_reads()
+    {
         let tk = TreeKey::encode(&[], &[]).expect("empty Tree Key");
         let limits = HardLimits {
             max_key_bytes: 1_024,
@@ -874,7 +1014,7 @@ mod tests {
                 } else {
                     Vec::new()
                 };
-                let code = ValidatedRaBitQ::quantize(&[1.0_f32, 0.5_f32])
+                let code = ValidatedRaBitQ::encode_origin(&[1.0_f32, 0.5_f32])
                     .unwrap()
                     .into_bytes();
                 let entry = LeafEntry::new(fields, code);
@@ -934,6 +1074,20 @@ mod tests {
                     &PersistentValue::RecordLocation(RecordLocation::new(tk.clone(), pk(1))),
                 );
             }
+            // Split targets carry their own LeafCenters for re-encoding.
+            for target in [pk(2), pk(3)] {
+                put_kv(
+                    &mut raw,
+                    &LogicalKey::LeafCenter {
+                        index: id(7),
+                        tree_key: tk.clone(),
+                        partition: target,
+                    },
+                    &PersistentValue::LeafCenter(LeafCenterValue::new(
+                        LeafCenter::quantize(&[0.5, 0.5]).unwrap(),
+                    )),
+                );
+            }
             // Deliberately omit VectorRecord, source Header, and DrainHeader rows
             // from `raw.data` to prove relocation never re-reads locked headers.
             let mut txn = WriteLogicalTxn::for_index(raw, &manifest, limits, bud);
@@ -955,6 +1109,7 @@ mod tests {
                         record_id: record_id.clone(),
                         raw_leaf_entry,
                         target,
+                        routing: std::sync::Arc::from([1.0_f32, 0.5]),
                     })
                 })
                 .collect();
@@ -973,7 +1128,15 @@ mod tests {
             assert!(followups.is_empty());
 
             let after = txn.into_raw();
-            assert!(after.plain_reads.is_empty());
+            // Only the targets' immutable `LeafCenter`s are read to re-encode
+            // (callers warm them in production).
+            assert_eq!(
+                after.plain_reads,
+                vec![
+                    Bytes::from(keys::leaf_center_key(id(7), &tk, pk(2))),
+                    Bytes::from(keys::leaf_center_key(id(7), &tk, pk(3))),
+                ]
+            );
             for (rid, target) in [(&r1, pk(2)), (&r2, pk(3))] {
                 let rec_k = Bytes::from(keys::record_key(id(7), rid).unwrap());
                 let target_leaf_k =
@@ -988,18 +1151,27 @@ mod tests {
                     keys::leaf_entry_key(id(7), &tk, pk(1), rid).unwrap()
                 )));
             }
+            let moved = after
+                .data
+                .get(&Bytes::from(
+                    keys::leaf_entry_key(id(7), &tk, pk(2), &r1).unwrap(),
+                ))
+                .unwrap();
+            assert_eq!(moved[..moved.len() - 28], raw_e1[..raw_e1.len() - 28]);
             assert_eq!(
-                after.data.get(&Bytes::from(
-                    keys::leaf_entry_key(id(7), &tk, pk(2), &r1).unwrap()
-                )),
-                Some(&raw_e1)
+                &moved[moved.len() - 28..],
+                ValidatedRaBitQ::encode(&[1.0, 0.5], &LeafCenter::quantize(&[0.5, 0.5]).unwrap())
+                    .unwrap()
+                    .as_bytes()
+                    .as_ref()
             );
-            assert_eq!(
-                after.data.get(&Bytes::from(
-                    keys::leaf_entry_key(id(7), &tk, pk(3), &r2).unwrap()
-                )),
-                Some(&raw_e2)
-            );
+            let moved = after
+                .data
+                .get(&Bytes::from(
+                    keys::leaf_entry_key(id(7), &tk, pk(3), &r2).unwrap(),
+                ))
+                .unwrap();
+            assert_eq!(moved[..moved.len() - 28], raw_e2[..raw_e2.len() - 28]);
             if with_synopsis {
                 let syn = codec
                     .decode(
@@ -1052,11 +1224,23 @@ mod tests {
                 &PersistentValue::RecordLocation(RecordLocation::new(tk.clone(), pk(4))),
             );
 
+            put_kv(
+                &mut merge_raw,
+                &LogicalKey::LeafCenter {
+                    index: id(7),
+                    tree_key: tk.clone(),
+                    partition: pk(5),
+                },
+                &PersistentValue::LeafCenter(LeafCenterValue::new(
+                    LeafCenter::quantize(&[0.5, 0.5]).unwrap(),
+                )),
+            );
             let mut merge_txn = WriteLogicalTxn::for_index(merge_raw, &manifest, limits, bud);
             let moves = vec![RawLeafDrainEntry {
                 record_id: r1.clone(),
                 raw_leaf_entry: raw_e1.clone(),
                 target: pk(5),
+                routing: std::sync::Arc::from([1.0_f32, 0.5]),
             }];
             let (moved, followups) = relocate_raw_leaf_entries(
                 &mut merge_txn,
@@ -1072,7 +1256,11 @@ mod tests {
             assert_eq!(followups, vec![pk(5)]);
 
             let after_merge = merge_txn.into_raw();
-            assert!(after_merge.plain_reads.is_empty());
+            // Merges read only the targets' immutable `LeafCenter`s to re-encode.
+            assert_eq!(
+                after_merge.plain_reads,
+                vec![Bytes::from(keys::leaf_center_key(id(7), &tk, pk(5)))]
+            );
             assert!(!after_merge.protected.contains(&Bytes::from(
                 keys::leaf_entry_key(id(7), &tk, pk(5), &r1).unwrap()
             )));
@@ -1081,12 +1269,17 @@ mod tests {
                     .protected
                     .contains(&Bytes::from(keys::header_key(id(7), &tk, pk(5))))
             );
-            assert_eq!(
-                after_merge.data.get(&Bytes::from(
-                    keys::leaf_entry_key(id(7), &tk, pk(5), &r1).unwrap()
-                )),
-                Some(&raw_e1)
-            );
+            let merged = after_merge
+                .data
+                .get(&Bytes::from(
+                    keys::leaf_entry_key(id(7), &tk, pk(5), &r1).unwrap(),
+                ))
+                .unwrap();
+            let expected =
+                ValidatedRaBitQ::encode(&[1.0, 0.5], &LeafCenter::quantize(&[0.5, 0.5]).unwrap())
+                    .unwrap();
+            assert_eq!(&merged[merged.len() - 28..], expected.as_bytes().as_ref());
+            assert_eq!(merged[..merged.len() - 28], raw_e1[..raw_e1.len() - 28]);
             assert!(
                 after_merge
                     .data

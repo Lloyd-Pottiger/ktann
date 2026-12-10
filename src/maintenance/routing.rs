@@ -224,7 +224,7 @@ pub async fn route_leaf_for_write_with_beam<T: WriteTxn>(
     let manifest = txn.require_manifest()?;
     let kernel = manifest.vector_kernel()?;
     let routing = kernel.preprocess(vector)?;
-    let root = ensure_tree(txn, tree_key).await?;
+    let root = ensure_tree(txn, tree_key, &routing).await?;
     let route = descend_one(
         txn,
         manifest,
@@ -284,7 +284,7 @@ pub(crate) async fn descend_leaves_for_write_preprocessed<T: WriteTxn>(
     if routings.is_empty() {
         return Ok(GroupedDescent::Routed(Vec::new()));
     }
-    let root = ensure_tree(txn, tree_key).await?;
+    let root = ensure_tree(txn, tree_key, routings[0]).await?;
     descend_grouped_with_beam(
         txn,
         manifest,
@@ -306,10 +306,12 @@ pub(crate) async fn descend_leaves_for_write_preprocessed<T: WriteTxn>(
 /// `TreeManifest` completely so steady-state writes never touch the directory
 /// key); absent trees install the tree via [`tree_manifest::create_tree`] and
 /// fail closed as `Corruption` if a `TreeManifest` already existed without a
-/// root Header.
+/// root Header. A new root leaf is centered on `first`, the first vector the
+/// creating write routes into the tree.
 async fn ensure_tree<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
     tree_key: &TreeKey,
+    first: &[f32],
 ) -> Result<PartitionKey> {
     let index = txn.require_manifest()?.logical_index_id();
     let root = PartitionKey::ROOT;
@@ -324,7 +326,7 @@ async fn ensure_tree<T: WriteTxn>(
     if root_header.is_some() {
         return Ok(root);
     }
-    match tree_manifest::create_tree(txn, tree_key).await? {
+    match tree_manifest::create_tree(txn, tree_key, first).await? {
         tree_manifest::TreeCreation::Created => Ok(root),
         // `Header(ROOT)` was absent in the same snapshot, so a pre-existing
         // `TreeManifest` contradicts the atomic tree-creation invariant.

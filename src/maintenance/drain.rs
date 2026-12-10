@@ -615,8 +615,10 @@ pub(super) async fn warm_drain_keys<T: WriteTxn>(
     let has_synopsis = manifest.has_synopsis();
     let is_leaf = matches!(candidates, WarmCandidates::Leaf(_));
     let target_count = match targets {
-        WarmTargets::SplitLeaf(_) => 2 * (1 + usize::from(has_synopsis)),
-        WarmTargets::Primary(keys) => keys.len() * (1 + usize::from(is_leaf && has_synopsis)),
+        WarmTargets::SplitLeaf(_) => 2 * (2 + usize::from(has_synopsis)),
+        WarmTargets::Primary(keys) => {
+            keys.len() * (1 + usize::from(is_leaf) + usize::from(is_leaf && has_synopsis))
+        }
     };
     let candidate_count = match candidates {
         WarmCandidates::Leaf(ids) => ids.len() * 2,
@@ -632,6 +634,12 @@ pub(super) async fn warm_drain_keys<T: WriteTxn>(
         WarmTargets::SplitLeaf(pair) => {
             for target in pair {
                 warm_keys.push(LogicalKey::DrainHeader {
+                    index,
+                    tree_key: tree_key.clone(),
+                    partition: target,
+                });
+                // Moved entries are re-encoded against the target's center.
+                warm_keys.push(LogicalKey::LeafCenter {
                     index,
                     tree_key: tree_key.clone(),
                     partition: target,
@@ -652,6 +660,13 @@ pub(super) async fn warm_drain_keys<T: WriteTxn>(
                     tree_key: tree_key.clone(),
                     partition: target,
                 });
+                if is_leaf {
+                    warm_keys.push(LogicalKey::LeafCenter {
+                        index,
+                        tree_key: tree_key.clone(),
+                        partition: target,
+                    });
+                }
                 if is_leaf && has_synopsis {
                     warm_keys.push(LogicalKey::Synopsis {
                         index,

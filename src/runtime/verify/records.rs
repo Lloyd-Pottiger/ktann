@@ -23,21 +23,38 @@ use bytes::Bytes;
 
 use crate::api::{Error, ErrorKind, PartitionKey, Result, VerifyIssueKind};
 use crate::search::numeric::VectorKernel;
-use crate::search::rabitq::ValidatedRaBitQ;
+use crate::search::rabitq::{self, LeafCenter};
 use crate::storage::keys::TreeKey;
-use crate::storage::values::{
-    IndexManifest, LeafEntry, PersistentValue, RecordLocation, VectorRecord, source,
-};
+use crate::storage::values::{IndexManifest, LeafEntry, RecordLocation, VectorRecord, source};
 
 use super::{Context, entry_fingerprint};
 
+/// The projection a Leaf Entry must match: fingerprints of its canonical
+/// non-Tree-Key field bytes and of its Tree Key, plus `||x||^2` of the
+/// preprocessed vector, which every center-relative code reproduces as
+/// `||ĉ||^2 + 2 <ĉ, r> + ||r||^2`.
+#[derive(Clone, Copy)]
+struct ExpectedEntry {
+    fields: [u8; 16],
+    tree_key: [u8; 16],
+    norm_sq: f64,
+    /// The first `SAMPLED_SIGNS` preprocessed components, whose residual signs
+    /// against the leaf's center the code must reproduce exactly.
+    sampled: [f32; SAMPLED_SIGNS],
+}
+
+/// Leading routing components retained per record to check code sign bits.
+const SAMPLED_SIGNS: usize = 8;
+
+/// A record's canonical field bytes, Tree Key fingerprint, `||x||^2`, and
+/// sampled routing components, before fingerprinting the fields.
+type Projection = (Vec<u8>, [u8; 16], f64, [f32; SAMPLED_SIGNS]);
+
 /// The per-record join facts retained for the Leaf Entry cross-check.
 struct RecordFacts {
-    /// Expected `(leaf_entry_fingerprint, tree_key_fingerprint)` derived from
-    /// the Vector Record; `None` when the record cannot be re-projected
-    /// (already reported).
-    expected: Option<([u8; 16], [u8; 16])>,
-    /// The authoritative location, when a Record Location exists.
+    /// The expected projection derived from the Vector Record; `None` when
+    /// the record cannot be re-projected (already reported).
+    expected: Option<ExpectedEntry>,
     location: Option<(TreeKey, PartitionKey)>,
     has_record: bool,
     has_payload: bool,
@@ -136,26 +153,33 @@ impl RecordLedger {
         }
     }
 
-    /// The canonical `(LeafEntry, TreeKey)` fingerprints the mutation path would
-    /// have written for this record, recomputed from the stored body. Keep
-    /// the projection formula in sync with `PreparedRecord::new`
-    /// (`src/maintenance/mutation.rs`).
+    /// The projection the mutation path would have written for this record,
+    /// recomputed from the stored body. Keep the projection formula in sync
+    /// with `PreparedRecord::new` (`src/maintenance/mutation.rs`).
     fn expected_entry(
         &self,
         cx: &mut Context<'_>,
         id: &Bytes,
         record: &VectorRecord,
-    ) -> Option<([u8; 16], [u8; 16])> {
-        let expected = || -> Result<(Vec<u8>, [u8; 16])> {
+    ) -> Option<ExpectedEntry> {
+        let expected = || -> Result<Projection> {
             let tree_key = source::project_tree_key(cx.manifest, record.fields())?;
             let leaf_fields = cx.manifest.project_leaf_fields(record.fields())?;
             let routing = self.kernel.preprocess(record.vector())?;
-            let rabitq = ValidatedRaBitQ::quantize(&routing)?;
-            let entry = LeafEntry::new_validated(leaf_fields, rabitq);
-            let encoded = cx.codec.encode(&PersistentValue::LeafEntry(entry))?;
-            Ok((encoded, entry_fingerprint(tree_key.as_bytes())))
+            let norm_sq = routing.iter().map(|&v| f64::from(v) * f64::from(v)).sum();
+            let mut sampled = [0.0_f32; SAMPLED_SIGNS];
+            for (slot, &value) in sampled.iter_mut().zip(routing.iter()) {
+                *slot = value;
+            }
+            let fields = cx.codec.encode_leaf_fields(&leaf_fields)?;
+            Ok((
+                fields,
+                entry_fingerprint(tree_key.as_bytes()),
+                norm_sq,
+                sampled,
+            ))
         }();
-        let (canonical, tree_key_fingerprint) = match expected {
+        let (canonical, tree_key_fingerprint, norm_sq, sampled) = match expected {
             Ok(pair) => pair,
             // A stored record that cannot be re-projected could never have
             // committed through the mutation path; no Leaf Entry can agree
@@ -178,7 +202,12 @@ impl RecordLedger {
         }
         let fingerprint = entry_fingerprint(&canonical);
         cx.release_memory(bytes);
-        Some((fingerprint, tree_key_fingerprint))
+        Some(ExpectedEntry {
+            fields: fingerprint,
+            tree_key: tree_key_fingerprint,
+            norm_sq,
+            sampled,
+        })
     }
 
     /// Reports group-internal membership findings once the record-group key
@@ -225,6 +254,7 @@ impl RecordLedger {
         partition: PartitionKey,
         id: &Bytes,
         raw_value: &Bytes,
+        center: Option<&LeafCenter>,
     ) {
         let Some(facts) = self.facts.get(id) else {
             // No Vector Record names this entry (a partial group was already
@@ -251,9 +281,9 @@ impl RecordLedger {
             );
             return;
         }
-        if facts.expected.is_some_and(|(expected_entry, expected_tk)| {
-            entry_fingerprint(raw_value) != expected_entry
-                || entry_fingerprint(tree_key.as_bytes()) != expected_tk
+        if facts.expected.is_some_and(|expected| {
+            !entry_matches(cx.manifest, raw_value, center, expected)
+                || entry_fingerprint(tree_key.as_bytes()) != expected.tree_key
         }) {
             cx.issue(
                 VerifyIssueKind::RecordProjectionMismatch,
@@ -286,4 +316,54 @@ impl RecordLedger {
             }
         }
     }
+}
+
+/// Whether a stored Leaf Entry matches its record's projection: identical
+/// canonical field bytes, sign bits that reproduce the record's leading
+/// residual signs against the leaf's center, and (for screenable codes) an
+/// implied `||x||^2` that agrees with the record's within `f32` factor
+/// rounding. A missing leaf center fails here and is also reported by the
+/// partition's `LeafCenter` check.
+fn entry_matches(
+    manifest: &IndexManifest,
+    raw_value: &[u8],
+    center: Option<&LeafCenter>,
+    expected: ExpectedEntry,
+) -> bool {
+    let dimension = manifest.config().dimension();
+    let Ok(code_len) = rabitq::encoded_len(dimension) else {
+        return false;
+    };
+    let Ok(fields) = LeafEntry::encoded_fields_slice(raw_value, code_len) else {
+        return false;
+    };
+    let Some(center) = center else {
+        return false;
+    };
+    let code = &raw_value[raw_value.len() - code_len..];
+    let mut bits = Vec::new();
+    let Ok(factors) = rabitq::decode_into(code, dimension, &mut bits) else {
+        return false;
+    };
+    let view = center.view();
+    let signs_match = expected
+        .sampled
+        .iter()
+        .take(dimension)
+        .enumerate()
+        .all(|(i, &value)| {
+            let nonnegative = !(f64::from(value) - view.component(i)).is_sign_negative();
+            (bits[i / 64] >> (i % 64) & 1 == 1) == nonnegative
+        });
+    let norm_matches = factors.error_unit.is_infinite() || {
+        let center_residual = f64::from(factors.center_residual);
+        let residual_norm = f64::from(factors.residual_norm);
+        let implied = center.norm_sq() + 2.0 * center_residual + residual_norm * residual_norm;
+        let scale = expected
+            .norm_sq
+            .max(center.norm_sq())
+            .max(f64::MIN_POSITIVE);
+        (implied - expected.norm_sq).abs() <= 1e-5 * scale
+    };
+    entry_fingerprint(fields) == expected.fields && signs_match && norm_matches
 }

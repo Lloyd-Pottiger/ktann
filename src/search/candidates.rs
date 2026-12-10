@@ -1,11 +1,11 @@
-//! Global rough-distance top-budget selection across every visited leaf.
+//! Certified candidate selection across every visited leaf.
 //!
-//! A bounded max heap retains only the `<= capacity` most competitive
-//! candidates (Record ID and rough score), without pinning source leaf arrays
-//! or tracking rejected/evicted Record IDs across the scan (ADR 0019).
-//! Duplicate Record IDs naturally encountered among the surviving candidates or
-//! colliding with the heap root fail closed with `Corruption`; whole-index
-//! membership auditing belongs to `Index::verify`.
+//! Sign-code distance bounds certify which entries may be among the
+//! `M = exact_rerank_capacity(k)` nearest; only those are reranked exactly.
+//! The pool retains Record IDs and optimistic bounds without pinning source
+//! leaf arrays or tracking rejected Record IDs across the scan (ADR 0019).
+//! Duplicate Record IDs among the surviving candidates fail closed with
+//! `Corruption`; whole-index membership auditing belongs to `Index::verify`.
 
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
@@ -13,13 +13,12 @@ use std::fmt;
 
 use bytes::Bytes;
 
-use crate::api::{Error, ErrorKind, MAX_K, Metric, PartitionKey, Result};
+use crate::api::{Error, ErrorKind, MAX_K, PartitionKey, Result};
 use crate::storage::keys::MAX_RECORD_ID_BYTES;
 
 use super::CoopBudget;
 use super::cache::LeafBody;
-use super::numeric::compare_finite;
-use super::rabitq::{RaBitQQuery, score_rough, score_rough_batch4};
+use super::rabitq::{DistanceBounds, RaBitQQuery, bounds4};
 
 /// Small-query floor for the engine-sized exact-rerank candidate pool:
 /// `M = max(16, k + ceil(k / 4))`.
@@ -27,21 +26,6 @@ const DEFAULT_EXACT_RERANK_FLOOR: usize = 16;
 
 /// Entries scored between cooperative async budget checkpoints during leaf scans.
 const COOP_QUANTUM: usize = 64;
-
-/// Compile-time metric tags hoisting `Metric` dispatch and L2-only
-/// `recon_norm_sq` loads out of per-chunk leaf scoring loops.
-const METRIC_L2: u8 = 0;
-const METRIC_COSINE: u8 = 1;
-const METRIC_IP: u8 = 2;
-
-#[inline(always)]
-const fn metric_from_tag(tag: u8) -> Metric {
-    match tag {
-        METRIC_L2 => Metric::L2,
-        METRIC_COSINE => Metric::Cosine,
-        _ => Metric::InnerProduct,
-    }
-}
 
 /// Returns the engine-sized exact-rerank candidate pool capacity for `k`.
 ///
@@ -64,11 +48,8 @@ pub(crate) struct ReadyLeafRef {
     pub(crate) epoch: u64,
 }
 
-/// One globally retained candidate with its rough approximate distance.
-///
-/// The worst candidate is greatest under [`Ord`] (largest rough distance, then
-/// largest unsigned lexicographic Record ID) so `BinaryHeap<LeafCandidate>`
-/// keeps the eviction cutoff at its root.
+/// One certified candidate with its optimistic distance bound (`-inf` for
+/// entries whose code cannot be screened).
 pub(crate) struct LeafCandidate {
     record_id: Bytes,
     rough: f64,
@@ -79,6 +60,11 @@ impl LeafCandidate {
     /// Returns the candidate's Record ID.
     pub(crate) fn record_id(&self) -> &Bytes {
         &self.record_id
+    }
+
+    /// Returns the optimistic (lower) bound of the candidate's distance.
+    pub(crate) const fn optimistic(&self) -> f64 {
+        self.rough
     }
 
     /// Takes ownership of the candidate's Record ID without cloning.
@@ -96,7 +82,7 @@ impl LeafCandidate {
     /// rerank and selection tests.
     #[cfg(test)]
     pub(crate) fn from_test(record_id: Bytes, rough: f64) -> Self {
-        debug_assert!(rough.is_finite());
+        debug_assert!(!rough.is_nan());
         Self {
             record_id,
             rough,
@@ -108,7 +94,7 @@ impl LeafCandidate {
     /// record-cache rerank tests.
     #[cfg(test)]
     pub(crate) fn from_test_ready(record_id: Bytes, rough: f64, ready_leaf: ReadyLeafRef) -> Self {
-        debug_assert!(rough.is_finite());
+        debug_assert!(!rough.is_nan());
         Self {
             record_id,
             rough,
@@ -117,27 +103,15 @@ impl LeafCandidate {
     }
 }
 
-impl Ord for LeafCandidate {
-    fn cmp(&self, other: &Self) -> Ordering {
-        // Every admitted rough distance is validated finite, so IEEE
-        // comparison with -0.0/+0.0 falling through to Record ID is total.
-        compare_finite(self.rough, other.rough).then_with(|| self.record_id.cmp(&other.record_id))
+impl LeafCandidate {
+    /// Orders candidates by optimistic bound, then unsigned Record ID bytes,
+    /// for deterministic trimming.
+    fn cmp_bound(&self, other: &Self) -> Ordering {
+        self.rough
+            .total_cmp(&other.rough)
+            .then_with(|| self.record_id.cmp(&other.record_id))
     }
 }
-
-impl PartialOrd for LeafCandidate {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl PartialEq for LeafCandidate {
-    fn eq(&self, other: &Self) -> bool {
-        self.cmp(other) == Ordering::Equal
-    }
-}
-
-impl Eq for LeafCandidate {}
 
 impl fmt::Debug for LeafCandidate {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -145,56 +119,133 @@ impl fmt::Debug for LeafCandidate {
     }
 }
 
-/// Retains only globally competitive candidates up to the exact-rerank capacity.
+/// Retains the certified candidate set across every visited leaf.
+///
+/// Each scanned entry contributes optimistic and pessimistic distance bounds
+/// from its sign code. The certification threshold `T` is the `rank`-th
+/// smallest pessimistic bound seen so far, so at least `rank` entries are
+/// truly no farther than `T` (with the estimator's confidence). An entry whose
+/// optimistic bound exceeds `T` cannot be among the `rank` nearest and is
+/// dropped; every other entry is reranked exactly. `T` only decreases, so
+/// earlier admissions are re-filtered when the pool compacts and at
+/// [`Self::select`]. At most `cap` candidates survive; trimming beyond it
+/// keeps the smallest optimistic bounds and is reported as truncation.
 pub(crate) struct GlobalCandidatePool {
-    capacity: usize,
-    candidates: BinaryHeap<LeafCandidate>,
+    rank: usize,
+    cap: usize,
+    /// Max-heap of the `rank` smallest pessimistic bounds seen so far.
+    pessimistic: BinaryHeap<Distance>,
+    /// Cached certification threshold: the heap's top once it holds `rank`
+    /// bounds, `+inf` before.
+    threshold: f64,
+    candidates: Vec<LeafCandidate>,
+    /// Smallest optimistic bound among candidates the cap trimmed; the result
+    /// is truncated only if it still reaches the final threshold.
+    trimmed_min: f64,
+}
+
+/// A finite distance bound ordered by `f64::total_cmp`.
+#[derive(Clone, Copy, PartialEq)]
+struct Distance(f64);
+
+impl Eq for Distance {}
+
+impl Ord for Distance {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.0.total_cmp(&other.0)
+    }
+}
+
+impl PartialOrd for Distance {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// Vector dimension at which the cap allows `16 * rank` candidates; lower
+/// dimensions allow proportionally more (up to `MAX_LOW_DIMENSION_SCALE`
+/// times), since their 1-bit estimates are looser while their record vectors
+/// are cheaper to rerank.
+const CAP_REFERENCE_DIMENSION: usize = 768;
+
+/// Largest low-dimension multiplier on the per-rank candidate allowance.
+const MAX_LOW_DIMENSION_SCALE: usize = 8;
+
+/// Upper bound on any search's certified candidate count.
+const MAX_CERTIFIED_CANDIDATES: usize = 65_536;
+
+/// Returns the most candidates one search reranks exactly for certification
+/// rank `rank` over `dimension`-wide vectors.
+///
+/// At high dimensions the certified set typically holds about 2% of scanned
+/// entries (about 5x `rank` at k = 100 and beam 384); the cap bounds memory
+/// and rerank IO by roughly constant vector bytes per rank.
+pub(crate) fn certified_candidate_cap(rank: usize, dimension: usize) -> usize {
+    let scale = CAP_REFERENCE_DIMENSION
+        .div_ceil(dimension.max(1))
+        .clamp(1, MAX_LOW_DIMENSION_SCALE);
+    let per_rank = 15 * scale;
+    rank.saturating_add(rank.saturating_mul(per_rank))
+        .min(MAX_CERTIFIED_CANDIDATES.max(rank))
 }
 
 impl GlobalCandidatePool {
-    /// Owns the global retention limit for one search, reserving the whole
-    /// heap up front so admission never reallocates.
-    pub(crate) fn new(capacity: usize) -> Result<Self> {
-        let mut candidates = BinaryHeap::new();
+    /// Owns the certification rank (`M`) and dimension-scaled candidate cap
+    /// for one search.
+    pub(crate) fn new(rank: usize, dimension: usize) -> Result<Self> {
+        let cap = certified_candidate_cap(rank, dimension);
+        let mut pessimistic = BinaryHeap::new();
+        pessimistic
+            .try_reserve_exact(rank)
+            .map_err(|_| Error::new(ErrorKind::LimitExceeded))?;
+        // Typical certified sets hold a few times `rank`; the buffer grows on
+        // demand within the working-memory bound charged by `max_heap_bytes`.
+        let mut candidates = Vec::new();
         candidates
-            .try_reserve_exact(capacity)
+            .try_reserve_exact((4 * rank).min(cap))
             .map_err(|_| Error::new(ErrorKind::LimitExceeded))?;
         Ok(Self {
-            capacity,
+            rank,
+            cap,
+            pessimistic,
             candidates,
+            threshold: f64::INFINITY,
+            trimmed_min: f64::INFINITY,
         })
     }
 
-    /// Bounds the reserved heap plus retained Record ID payloads of a pool
-    /// with `capacity`, charged to routing working memory once per search.
-    pub(crate) fn max_heap_bytes(capacity: usize) -> Option<usize> {
-        capacity.checked_mul(size_of::<LeafCandidate>() + MAX_RECORD_ID_BYTES)
+    /// Bounds the reserved buffers plus retained Record ID payloads of a pool
+    /// with certification rank `rank`, charged to routing working memory once
+    /// per search.
+    pub(crate) fn max_heap_bytes(rank: usize, dimension: usize) -> Option<usize> {
+        let cap = certified_candidate_cap(rank, dimension);
+        (cap + cap.div_ceil(4))
+            .checked_mul(size_of::<LeafCandidate>() + MAX_RECORD_ID_BYTES)?
+            .checked_add(rank.checked_mul(size_of::<Distance>())?)
     }
 
-    /// Returns how many candidates are currently retained in the bounded pool.
+    /// Returns how many candidates are currently retained.
     pub(crate) fn len(&self) -> usize {
         self.candidates.len()
     }
 
-    /// Exposes the bounded pool for unit tests, without guaranteeing order.
+    /// Exposes the retained candidates for unit tests, without guaranteeing order.
     #[cfg(test)]
     pub(crate) fn candidates(&self) -> &[LeafCandidate] {
-        self.candidates.as_slice()
+        &self.candidates
     }
 
-    /// An upper cutoff for screening; a partially filled pool cannot reject.
+    /// The current certification threshold `T` (`+inf` until `rank` finite
+    /// pessimistic bounds were seen).
     #[inline]
-    fn rough_cutoff(&self) -> Option<f64> {
-        if self.candidates.len() == self.capacity {
-            self.candidates.peek().map(|candidate| candidate.rough)
-        } else {
-            None
-        }
+    fn threshold(&self) -> f64 {
+        self.threshold
     }
 
-    /// Scores eligible ordinals in 4-way batches and admits only globally competitive entries.
-    /// `None` means the whole leaf; predicate matches preserve original ordinals.
-    /// `ready_leaf` is `Some(...)` only when the scanned leaf's snapshot state is `Ready`.
+    /// Scores eligible ordinals in 4-way batches and admits every entry that
+    /// may be among the certification-rank nearest. `None` means the whole
+    /// leaf; predicate matches preserve original ordinals. `ready_leaf` is
+    /// `Some(...)` only when the scanned leaf's snapshot state is `Ready`.
     pub(crate) async fn push_leaf(
         &mut self,
         leaf: &LeafBody,
@@ -205,206 +256,101 @@ impl GlobalCandidatePool {
         check: &(impl Fn() -> Result<()> + Sync),
     ) -> Result<()> {
         check()?;
-        let dim = query.dimension();
-        if dim == 0
-            || leaf.dimension() != dim
-            || leaf.codes().len() != leaf.len().saturating_mul(dim)
-        {
+        if leaf.dimension() != query.dimension() {
             return Err(Error::new(ErrorKind::Corruption));
         }
-        let len = eligible.map_or(leaf.len(), <[usize]>::len);
-        if len == 0 {
+        let total = eligible.map_or(leaf.len(), <[usize]>::len);
+        if total == 0 {
             return Ok(());
         }
-        match query.metric() {
-            Metric::L2 => {
-                self.push_leaf_metric::<METRIC_L2>(leaf, query, eligible, ready_leaf, coop, check)
-                    .await
-            }
-            Metric::Cosine => {
-                self.push_leaf_metric::<METRIC_COSINE>(
-                    leaf, query, eligible, ready_leaf, coop, check,
-                )
-                .await
-            }
-            Metric::InnerProduct => {
-                self.push_leaf_metric::<METRIC_IP>(leaf, query, eligible, ready_leaf, coop, check)
-                    .await
-            }
-        }
-    }
-
-    /// Runs cooperative 64-entry scoring quanta for a leaf under a hoisted
-    /// compile-time metric tag.
-    async fn push_leaf_metric<const METRIC: u8>(
-        &mut self,
-        leaf: &LeafBody,
-        query: &RaBitQQuery,
-        eligible: Option<&[usize]>,
-        ready_leaf: Option<ReadyLeafRef>,
-        coop: &mut CoopBudget,
-        check: &(impl Fn() -> Result<()> + Sync),
-    ) -> Result<()> {
-        let entry_work = 64 + query.dimension();
-        let mut cutoff = self.rough_cutoff().unwrap_or(f64::INFINITY);
-        let total = eligible.map_or(leaf.len(), <[usize]>::len);
+        let metric = query.metric();
+        let probe = query.probe(leaf.center().view(), leaf.center().norm_sq());
+        let entry_work = 64 + query.dimension() / 8;
         let mut offset = 0;
         while offset < total {
             let end = (offset + COOP_QUANTUM).min(total);
-            self.score_window::<METRIC>(
-                leaf,
-                query,
-                eligible.map(|ordinals| &ordinals[offset..end]),
-                offset..end,
-                ready_leaf,
-                &mut cutoff,
-            )?;
+            for batch in (offset..end).step_by(4) {
+                let lanes = (end - batch).min(4);
+                let rows: [usize; 4] = std::array::from_fn(|lane| {
+                    let position = batch + lane.min(lanes - 1);
+                    eligible.map_or(position, |ordinals| ordinals[position])
+                });
+                let bounds = bounds4(
+                    metric,
+                    query,
+                    probe,
+                    rows.map(|row| leaf.bits(row)),
+                    rows.map(|row| leaf.factors(row)),
+                );
+                for lane in 0..lanes {
+                    self.admit(leaf.record_id(rows[lane]), bounds[lane], ready_leaf);
+                }
+            }
             coop.consume((end - offset) * entry_work, check).await?;
             offset = end;
         }
         Ok(())
     }
 
-    /// Synchronous leaf scoring kernel for one cooperative window; keeps the
-    /// unfiltered hot path on contiguous `4 * dim` code slabs without filter
-    /// checks or `row * dim` multiplications.
-    fn score_window<const METRIC: u8>(
-        &mut self,
-        leaf: &LeafBody,
-        query: &RaBitQQuery,
-        ordinals: Option<&[usize]>,
-        range: std::ops::Range<usize>,
-        ready_leaf: Option<ReadyLeafRef>,
-        cutoff: &mut f64,
-    ) -> Result<()> {
-        if let Some(ordinals) = ordinals {
-            let (batches, remainder) = ordinals.as_chunks::<4>();
-            for &rows in batches {
-                self.score_batch4::<METRIC>(
-                    leaf,
-                    query,
-                    rows,
-                    rows.map(|row| leaf.code(row)),
-                    ready_leaf,
-                    cutoff,
-                )?;
-            }
-            for &row in remainder {
-                self.score_one::<METRIC>(leaf, query, row, leaf.code(row), ready_leaf, cutoff)?;
-            }
-        } else {
-            let dim = query.dimension();
-            let (d2, d3) = (dim * 2, dim * 3);
-            let mut chunks = leaf.codes()[range.start * dim..range.end * dim].chunks_exact(4 * dim);
-            let mut row = range.start;
-            for chunk in &mut chunks {
-                self.score_batch4::<METRIC>(
-                    leaf,
-                    query,
-                    [row, row + 1, row + 2, row + 3],
-                    [&chunk[..dim], &chunk[dim..d2], &chunk[d2..d3], &chunk[d3..]],
-                    ready_leaf,
-                    cutoff,
-                )?;
-                row += 4;
-            }
-            for code in chunks.remainder().chunks_exact(dim) {
-                self.score_one::<METRIC>(leaf, query, row, code, ready_leaf, cutoff)?;
-                row += 1;
-            }
-        }
-        Ok(())
-    }
-
+    /// Records one entry's bounds, copying its Record ID only when its
+    /// optimistic bound still reaches the threshold.
     #[inline(always)]
-    fn score_batch4<const METRIC: u8>(
-        &mut self,
-        leaf: &LeafBody,
-        query: &RaBitQQuery,
-        rows: [usize; 4],
-        codes: [&[i8]; 4],
-        ready_leaf: Option<ReadyLeafRef>,
-        cutoff: &mut f64,
-    ) -> Result<()> {
-        let scales = rows.map(|row| leaf.scale(row));
-        let recon = if METRIC == METRIC_L2 {
-            rows.map(|row| leaf.recon_norm_sq(row))
-        } else {
-            [0.0; 4]
-        };
-        for (lane, score) in
-            score_rough_batch4(metric_from_tag(METRIC), scales, recon, codes, query)
-                .into_iter()
-                .enumerate()
-        {
-            if score <= *cutoff && self.admit(leaf.record_id(rows[lane]), score, ready_leaf)? {
-                *cutoff = self.rough_cutoff().unwrap_or(f64::INFINITY);
-            }
-        }
-        Ok(())
-    }
-
-    #[inline(always)]
-    fn score_one<const METRIC: u8>(
-        &mut self,
-        leaf: &LeafBody,
-        query: &RaBitQQuery,
-        row: usize,
-        code: &[i8],
-        ready_leaf: Option<ReadyLeafRef>,
-        cutoff: &mut f64,
-    ) -> Result<()> {
-        let recon = if METRIC == METRIC_L2 {
-            leaf.recon_norm_sq(row)
-        } else {
-            0.0
-        };
-        let score = score_rough(leaf.scale(row), recon, code, query);
-        if score <= *cutoff && self.admit(leaf.record_id(row), score, ready_leaf)? {
-            *cutoff = self.rough_cutoff().unwrap_or(f64::INFINITY);
-        }
-        Ok(())
-    }
-
-    /// Admits one candidate against the bounded max heap without pinning leaf
-    /// storage, copying `id` into `Bytes` only when it actually enters the
-    /// top-capacity heap. Rejects an immediate duplicate collision at the full
-    /// heap root. Returns `true` if the heap root cutoff may have tightened.
-    fn admit(&mut self, id: &[u8], rough: f64, ready_leaf: Option<ReadyLeafRef>) -> Result<bool> {
-        if self.candidates.len() == self.capacity {
-            let Some(mut worst) = self.candidates.peek_mut() else {
-                return Ok(false);
-            };
-            match compare_finite(rough, worst.rough).then_with(|| id.cmp(worst.record_id.as_ref()))
-            {
-                Ordering::Greater => return Ok(false),
-                Ordering::Equal => return Err(Error::new(ErrorKind::Corruption)),
-                Ordering::Less => {
-                    if worst.record_id.as_ref() == id {
-                        return Err(Error::new(ErrorKind::Corruption));
-                    }
-                    *worst = LeafCandidate {
-                        record_id: Bytes::copy_from_slice(id),
-                        rough,
-                        ready_leaf,
-                    };
-                    return Ok(true);
+    fn admit(&mut self, id: &[u8], bounds: DistanceBounds, ready_leaf: Option<ReadyLeafRef>) {
+        // Only a pessimistic bound below the threshold changes the heap.
+        if bounds.pessimistic < self.threshold {
+            if self.pessimistic.len() < self.rank {
+                self.pessimistic.push(Distance(bounds.pessimistic));
+                if self.pessimistic.len() == self.rank {
+                    self.threshold = self.pessimistic.peek().map_or(f64::INFINITY, |top| top.0);
                 }
+            } else {
+                if let Some(mut top) = self.pessimistic.peek_mut() {
+                    *top = Distance(bounds.pessimistic);
+                }
+                self.threshold = self.pessimistic.peek().map_or(f64::INFINITY, |top| top.0);
             }
+        }
+        if bounds.optimistic > self.threshold {
+            return;
         }
         self.candidates.push(LeafCandidate {
             record_id: Bytes::copy_from_slice(id),
-            rough,
+            rough: bounds.optimistic,
             ready_leaf,
         });
-        Ok(self.candidates.len() == self.capacity)
+        if self.candidates.len() >= self.compaction_len() {
+            self.compact();
+        }
     }
 
-    /// Checks uniqueness over the `<= capacity` surviving candidates and orders
-    /// exact rerank work by ascending unsigned Record ID bytes for KV batch
-    /// locality.
-    pub(crate) fn select(self) -> Result<Vec<LeafCandidate>> {
-        let mut candidates = self.candidates.into_vec();
+    /// Retained length that triggers compaction: `cap` plus a quarter of
+    /// slack so compaction runs O(1) amortized times per admitted entry.
+    fn compaction_len(&self) -> usize {
+        self.cap + self.cap.div_ceil(4)
+    }
+
+    /// Drops candidates the current threshold excludes, then trims to `cap`
+    /// by `(optimistic, Record ID)`, remembering the smallest trimmed bound.
+    fn compact(&mut self) {
+        let threshold = self.threshold();
+        self.candidates
+            .retain(|candidate| candidate.rough <= threshold);
+        if self.candidates.len() > self.cap {
+            self.candidates
+                .select_nth_unstable_by(self.cap, LeafCandidate::cmp_bound);
+            self.trimmed_min = self.trimmed_min.min(self.candidates[self.cap].rough);
+            self.candidates.truncate(self.cap);
+        }
+    }
+
+    /// Finalizes the certified set: re-filters it by the final threshold,
+    /// trims it to the cap, checks Record ID uniqueness, and orders exact
+    /// rerank work by ascending `(optimistic bound, Record ID)` so reranking
+    /// can stop once no remaining bound can beat its `k`-th exact distance.
+    /// Returns the candidates and whether the cap truncated them.
+    pub(crate) fn select(mut self) -> Result<(Vec<LeafCandidate>, bool)> {
+        self.compact();
+        let mut candidates = self.candidates;
         candidates.sort_unstable_by(|left, right| left.record_id.cmp(&right.record_id));
         if candidates
             .windows(2)
@@ -412,7 +358,9 @@ impl GlobalCandidatePool {
         {
             return Err(Error::new(ErrorKind::Corruption));
         }
-        Ok(candidates)
+        candidates.sort_unstable_by(LeafCandidate::cmp_bound);
+        // A trim matters only if a trimmed bound still reaches the final threshold.
+        Ok((candidates, self.trimmed_min <= self.threshold))
     }
 }
 
@@ -420,114 +368,140 @@ impl GlobalCandidatePool {
 mod tests {
     use std::sync::Arc;
 
-    use super::super::rabitq::ValidatedRaBitQ;
+    use super::super::rabitq::{LeafCenter, ValidatedRaBitQ};
     use super::*;
     use crate::api::{DataType, FieldSchema, Metric, Value};
     use crate::storage::values::LeafEntry;
 
+    /// A 20-entry leaf of 4-dimensional vectors `[i; 4]` with a string field.
     fn leaf(n: u8) -> Arc<LeafBody> {
         let schemas = [FieldSchema::new("label", DataType::String).unwrap()];
+        let center = LeafCenter::quantize(&[5.0; 4]).unwrap();
         let entries = (0..20)
             .map(|i| {
+                let code = ValidatedRaBitQ::encode(&[f32::from(i); 4], &center).unwrap();
                 (
                     Bytes::copy_from_slice(&[n, i]),
-                    LeafEntry::new(
-                        vec![Value::String(format!("{n}-{i}"))],
-                        ValidatedRaBitQ::quantize(&[f32::from(i); 4])
-                            .map(ValidatedRaBitQ::into_bytes)
-                            .unwrap(),
-                    ),
+                    LeafEntry::new(vec![Value::String(format!("{n}-{i}"))], code.into_bytes()),
                 )
             })
             .collect();
-        Arc::new(LeafBody::from_test_entries(
-            4,
-            Metric::L2,
-            &schemas,
-            entries,
-        ))
+        Arc::new(LeafBody::from_test_entries(center, &schemas, entries))
     }
 
-    fn push_scored(
-        pool: &mut GlobalCandidatePool,
-        leaf: &LeafBody,
-        scored: &[(usize, f64)],
-    ) -> Result<()> {
-        for &(entry, rough) in scored {
-            pool.admit(leaf.record_id(entry), rough, None)?;
+    fn exact(distance: f64) -> DistanceBounds {
+        DistanceBounds {
+            optimistic: distance,
+            pessimistic: distance,
         }
-        Ok(())
     }
 
     #[test]
-    fn bounded_heap_matches_global_sort_and_does_not_pin_leaves() {
-        for budget in [0, 1, 7, 125, 180, 1000] {
-            for reverse in [false, true] {
-                let mut pool = GlobalCandidatePool::new(budget).unwrap();
-                let mut expected = Vec::new();
-                for n in if reverse {
-                    (0..30).rev().collect::<Vec<_>>()
-                } else {
-                    (0..30).collect()
-                } {
-                    let entries = leaf(n);
-                    let weak = Arc::downgrade(&entries);
-                    let scored = [1, 4, 7, 10, 13, 19].map(|i| {
-                        let rough = f64::from((n + i as u8) % 9);
-                        expected.push((rough, Bytes::copy_from_slice(entries.record_id(i))));
-                        (i, rough)
-                    });
-                    push_scored(&mut pool, &entries, &scored).unwrap();
-                    drop(entries);
-                    // Candidates never pin the source leaf body.
-                    assert!(weak.upgrade().is_none());
-                    assert!(pool.candidates.len() <= budget);
-                    assert_eq!(pool.candidates.capacity(), budget);
+    fn exact_bounds_certify_the_global_top_rank_without_pinning_leaves() {
+        for rank in [1, 7, 125] {
+            let mut pool = GlobalCandidatePool::new(rank, 768).unwrap();
+            let mut expected = Vec::new();
+            for n in 0..30 {
+                let entries = leaf(n);
+                let weak = Arc::downgrade(&entries);
+                for i in [1, 4, 7, 10, 13, 19] {
+                    // Distinct distances so the certified set is exactly the top rank.
+                    let distance = f64::from(u32::from(n) * 20 + i as u32) * 0.5;
+                    expected.push((distance, Bytes::copy_from_slice(entries.record_id(i))));
+                    pool.admit(entries.record_id(i), exact(distance), None);
                 }
-                expected.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
-                expected.truncate(budget);
-                expected.sort_by(|a, b| a.1.cmp(&b.1));
-                let actual = pool.select().unwrap();
-                assert_eq!(actual.len(), expected.len());
-                for (actual, expected) in actual.iter().zip(&expected) {
-                    assert_eq!(actual.record_id(), &expected.1);
-                    assert_eq!(actual.rough.to_bits(), expected.0.to_bits());
-                }
+                drop(entries);
+                assert!(weak.upgrade().is_none(), "candidates never pin leaf bodies");
             }
+            expected.sort_by(|a, b| a.0.total_cmp(&b.0));
+            expected.truncate(rank);
+            expected.sort_by(|a, b| a.1.cmp(&b.1));
+            let (actual, truncated) = pool.select().unwrap();
+            assert!(!truncated);
+            let actual: Vec<_> = actual.iter().map(|c| c.record_id().clone()).collect();
+            let expected: Vec<_> = expected.into_iter().map(|e| e.1).collect();
+            assert_eq!(actual, expected);
         }
     }
 
     #[test]
-    fn signed_zero_distances_use_record_id_ties() {
-        let mut pool = GlobalCandidatePool::new(1).unwrap();
+    fn overlapping_bounds_keep_every_possible_neighbor() {
         let entries = leaf(0);
-        let scored = [(0, 0.0), (1, -0.0)];
-        push_scored(&mut pool, &entries, &scored).unwrap();
-        let selected = pool.select().unwrap();
-        assert_eq!(selected[0].record_id().as_ref(), entries.record_id(0));
+        let mut pool = GlobalCandidatePool::new(2, 768).unwrap();
+        // Two certain neighbors fix the threshold at 2.0; an entry whose
+        // optimistic bound reaches it survives, one beyond it does not.
+        pool.admit(entries.record_id(0), exact(1.0), None);
+        pool.admit(entries.record_id(1), exact(2.0), None);
+        let maybe = DistanceBounds {
+            optimistic: 1.5,
+            pessimistic: 9.0,
+        };
+        pool.admit(entries.record_id(2), maybe, None);
+        let never = DistanceBounds {
+            optimistic: 2.5,
+            pessimistic: 3.0,
+        };
+        pool.admit(entries.record_id(3), never, None);
+        let unscreenable = DistanceBounds {
+            optimistic: f64::NEG_INFINITY,
+            pessimistic: f64::INFINITY,
+        };
+        pool.admit(entries.record_id(4), unscreenable, None);
+        let (selected, truncated) = pool.select().unwrap();
+        assert!(!truncated);
+        // `select` orders by optimistic bound: -inf, 1.0, 1.5, 2.0.
+        let ids: Vec<_> = selected.iter().map(|c| c.record_id().as_ref()).collect();
+        assert_eq!(ids, [4, 0, 2, 1].map(|i| entries.record_id(i)).to_vec());
     }
 
-    /// Cancellation is checked during a leaf, including entries screened out
-    /// by a full heap. No partial search result is returned to the caller.
+    #[test]
+    fn the_cap_truncates_by_optimistic_bound_and_reports_it() {
+        let rank = 1;
+        let cap = certified_candidate_cap(rank, 768);
+        let mut pool = GlobalCandidatePool::new(rank, 768).unwrap();
+        let unbounded = |optimistic: f64| DistanceBounds {
+            optimistic,
+            pessimistic: f64::INFINITY,
+        };
+        for id in 0..(3 * cap) as u32 {
+            let optimistic = f64::from(3 * cap as u32 - id);
+            pool.admit(&id.to_be_bytes(), unbounded(optimistic), None);
+            assert!(pool.len() < cap + cap.div_ceil(4));
+        }
+        let (selected, truncated) = pool.select().unwrap();
+        assert!(truncated);
+        assert_eq!(selected.len(), cap);
+        assert!(selected.iter().all(|c| c.rough <= cap as f64));
+    }
+
+    #[test]
+    fn duplicate_surviving_candidates_are_corruption() {
+        let entries = leaf(0);
+        let mut pool = GlobalCandidatePool::new(4, 768).unwrap();
+        pool.admit(entries.record_id(0), exact(1.0), None);
+        pool.admit(entries.record_id(0), exact(2.0), None);
+        assert_eq!(
+            pool.select().err().map(|e| e.kind()),
+            Some(ErrorKind::Corruption)
+        );
+    }
+
+    /// Cancellation is checked during a leaf; no partial result is returned.
     #[tokio::test]
-    async fn scoring_checks_cancellation_before_finishing_a_leaf() {
+    async fn scanning_checks_cancellation_before_finishing_a_leaf() {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         let query = RaBitQQuery::new(&[0.0; 4], Metric::L2).unwrap();
+        let center = LeafCenter::quantize(&[0.0; 4]).unwrap();
         let entries = LeafBody::from_test_entries(
-            4,
-            Metric::L2,
+            center.clone(),
             &[],
             (0_u32..512)
                 .map(|id| {
+                    let code = ValidatedRaBitQ::encode(&[id as f32; 4], &center).unwrap();
                     (
                         Bytes::copy_from_slice(&id.to_be_bytes()),
-                        LeafEntry::new(
-                            vec![],
-                            ValidatedRaBitQ::quantize(&[id as f32; 4])
-                                .map(ValidatedRaBitQ::into_bytes)
-                                .unwrap(),
-                        ),
+                        LeafEntry::new(vec![], code.into_bytes()),
                     )
                 })
                 .collect(),
@@ -540,7 +514,7 @@ mod tests {
                 Ok(())
             }
         };
-        let mut pool = GlobalCandidatePool::new(1).unwrap();
+        let mut pool = GlobalCandidatePool::new(1, 768).unwrap();
         let mut coop = CoopBudget::new();
         let error = pool
             .push_leaf(&entries, &query, None, None, &mut coop, &check)
@@ -549,217 +523,73 @@ mod tests {
         assert_eq!(error.kind(), ErrorKind::Cancelled);
     }
 
+    /// A scanned leaf's certified set contains its exact nearest entries and,
+    /// for ordinal scans, only eligible ones.
     #[tokio::test]
-    async fn screened_entries_do_not_grow_pool_memory() {
-        let query = RaBitQQuery::new(&[0.0; 4], Metric::L2).unwrap();
+    async fn scanned_leaves_certify_their_exact_nearest_entries() {
+        let dimension = 96;
+        let query_vector: Vec<f32> = (0..dimension).map(|d| (d as f32 * 0.21).sin()).collect();
+        // Entries spread from near the query to far from it.
+        let vectors: Vec<Vec<f32>> = (0..200_u32)
+            .map(|id| {
+                let spread = 0.1 + id as f32 * 0.02;
+                (0..dimension)
+                    .map(|d| {
+                        let noise = ((id * 31 + d as u32 * 17) % 97) as f32 / 97.0 - 0.5;
+                        query_vector[d] + spread * noise
+                    })
+                    .collect()
+            })
+            .collect();
+        let mean: Vec<f32> = (0..dimension)
+            .map(|d| vectors.iter().map(|v| v[d]).sum::<f32>() / vectors.len() as f32)
+            .collect();
+        let center = LeafCenter::quantize(&mean).unwrap();
         let entries = LeafBody::from_test_entries(
-            4,
-            Metric::L2,
+            center.clone(),
             &[],
-            [0.0, 10.0, 10.0]
-                .into_iter()
+            vectors
+                .iter()
                 .enumerate()
-                .map(|(i, value)| {
+                .map(|(id, v)| {
+                    let code = ValidatedRaBitQ::encode(v, &center).unwrap();
                     (
-                        Bytes::from(format!("r{i}")),
-                        LeafEntry::new(
-                            Vec::new(),
-                            ValidatedRaBitQ::quantize(&[value; 4])
-                                .map(ValidatedRaBitQ::into_bytes)
-                                .unwrap(),
-                        ),
+                        Bytes::copy_from_slice(&(id as u32).to_be_bytes()),
+                        LeafEntry::new(vec![], code.into_bytes()),
                     )
                 })
                 .collect(),
         );
-        let mut pool = GlobalCandidatePool::new(1).unwrap();
-        let mut coop = CoopBudget::new();
-        assert_eq!(pool.rough_cutoff(), None);
-        pool.push_leaf(&entries, &query, Some(&[0]), None, &mut coop, &|| Ok(()))
-            .await
-            .unwrap();
-        let cutoff = pool.rough_cutoff().unwrap();
-        assert!(
-            score_rough(
-                entries.scale(1),
-                entries.recon_norm_sq(1),
-                entries.code(1),
-                &query
-            ) > cutoff
-        );
-        pool.push_leaf(&entries, &query, Some(&[1, 2]), None, &mut coop, &|| Ok(()))
-            .await
-            .unwrap();
-        let selected = pool.select().unwrap();
-        assert_eq!(selected.len(), 1);
-        assert_eq!(selected[0].record_id().as_ref(), b"r0");
-    }
-
-    #[test]
-    fn duplicate_surviving_candidates_are_corruption() {
-        let ids = [
-            vec![0],
-            vec![0, 0],
-            vec![0, 1],
-            vec![255; 16],
-            vec![255; 17],
-            vec![255; 255],
-            vec![255; 256],
-        ];
-        for duplicate in std::iter::once(None).chain((0..ids.len()).map(Some)) {
-            let mut pool = GlobalCandidatePool::new(64).unwrap();
-            for (ordinal, id) in (0..ids.len()).chain(duplicate).enumerate() {
-                let entries = LeafBody::from_test_entries(
-                    4,
-                    Metric::L2,
-                    &[],
-                    vec![(
-                        Bytes::copy_from_slice(&ids[id]),
-                        LeafEntry::new(
-                            vec![],
-                            ValidatedRaBitQ::quantize(&[0.0; 4])
-                                .map(ValidatedRaBitQ::into_bytes)
-                                .unwrap(),
-                        ),
-                    )],
-                );
-                push_scored(&mut pool, &entries, &[(0, ordinal as f64)]).unwrap();
-            }
-            let result = pool.select();
-            if duplicate.is_some() {
-                assert_eq!(result.err().unwrap().kind(), ErrorKind::Corruption);
-            } else {
-                assert_eq!(result.unwrap().len(), ids.len());
-            }
-        }
-    }
-
-    #[test]
-    fn duplicate_at_full_heap_root_fails_closed() {
-        let entries = leaf(0);
-
-        // Identical rough score and Record ID colliding with the full root.
-        let mut pool = GlobalCandidatePool::new(1).unwrap();
-        push_scored(&mut pool, &entries, &[(0, 5.0)]).unwrap();
-        let error = push_scored(&mut pool, &entries, &[(0, 5.0)]).unwrap_err();
-        assert_eq!(error.kind(), ErrorKind::Corruption);
-
-        // Better rough score for the same Record ID replacing the full root.
-        let mut pool = GlobalCandidatePool::new(1).unwrap();
-        push_scored(&mut pool, &entries, &[(0, 5.0)]).unwrap();
-        let error = push_scored(&mut pool, &entries, &[(0, 1.0)]).unwrap_err();
-        assert_eq!(error.kind(), ErrorKind::Corruption);
-    }
-
-    #[tokio::test]
-    async fn screened_leaf_scores_preserve_the_entire_global_pool() {
-        for dimension in [1, 3, 7, 64, 768] {
-            let query_components: Vec<f32> = (0..dimension)
-                .map(|i| ((i * 31 % 97) as f32 - 48.0) / 48.0)
+        let query = RaBitQQuery::new(&query_vector, Metric::L2).unwrap();
+        let distance = |v: &[f32]| -> f64 {
+            v.iter()
+                .zip(&query_vector)
+                .map(|(&x, &q)| (f64::from(x) - f64::from(q)).powi(2))
+                .sum()
+        };
+        let eligible: Vec<usize> = (0..vectors.len()).filter(|i| i % 3 != 0).collect();
+        for ordinals in [None, Some(eligible.as_slice())] {
+            let mut pool = GlobalCandidatePool::new(10, 768).unwrap();
+            let mut coop = CoopBudget::new();
+            pool.push_leaf(&entries, &query, ordinals, None, &mut coop, &|| Ok(()))
+                .await
+                .unwrap();
+            let (selected, _) = pool.select().unwrap();
+            let mut nearest: Vec<usize> =
+                ordinals.map_or_else(|| (0..vectors.len()).collect(), <[usize]>::to_vec);
+            nearest.sort_by(|&a, &b| distance(&vectors[a]).total_cmp(&distance(&vectors[b])));
+            let ids: Vec<u32> = selected
+                .iter()
+                .map(|c| u32::from_be_bytes(c.record_id().as_ref().try_into().unwrap()))
                 .collect();
-            for metric in [Metric::L2, Metric::Cosine, Metric::InnerProduct] {
-                let leaves: Vec<LeafBody> = (0..8_u32)
-                    .map(|leaf| {
-                        LeafBody::from_test_entries(
-                            dimension,
-                            metric,
-                            &[],
-                            (0..(9 + leaf * 11))
-                                .map(|ordinal| {
-                                    let vector: Vec<f32> = (0..dimension)
-                                        .map(|i| {
-                                            ((i * 47 + ordinal as usize * 19 + leaf as usize * 23)
-                                                % 127)
-                                                as f32
-                                                / 63.0
-                                                - 1.0
-                                        })
-                                        .collect();
-                                    (
-                                        Bytes::from(
-                                            ((u64::from(leaf) << 32) | u64::from(ordinal))
-                                                .to_be_bytes()
-                                                .to_vec(),
-                                        ),
-                                        LeafEntry::new(
-                                            Vec::new(),
-                                            ValidatedRaBitQ::quantize(&vector)
-                                                .map(ValidatedRaBitQ::into_bytes)
-                                                .unwrap(),
-                                        ),
-                                    )
-                                })
-                                .collect(),
-                        )
-                    })
-                    .collect();
-                let query = RaBitQQuery::new(&query_components, metric).unwrap();
-                for budget in [0, 1, 7, 125] {
-                    for filtered in [false, true] {
-                        let mut reference = GlobalCandidatePool::new(budget).unwrap();
-                        let mut screened = GlobalCandidatePool::new(budget).unwrap();
-                        let mut coop = CoopBudget::new();
-                        for (leaf_idx, leaf) in leaves.iter().enumerate() {
-                            let indices: Vec<_> = (0..leaf.len())
-                                .filter(|i| !filtered || i % 3 == 0)
-                                .collect();
-                            let scored: Vec<_> = indices
-                                .iter()
-                                .map(|&entry| {
-                                    let score = score_rough(
-                                        leaf.scale(entry),
-                                        leaf.recon_norm_sq(entry),
-                                        leaf.code(entry),
-                                        &query,
-                                    );
-                                    (entry, score)
-                                })
-                                .collect();
-                            push_scored(&mut reference, leaf, &scored).unwrap();
-                            screened
-                                .push_leaf(
-                                    leaf,
-                                    &query,
-                                    if filtered { Some(&indices) } else { None },
-                                    None,
-                                    &mut coop,
-                                    &|| Ok(()),
-                                )
-                                .await
-                                .unwrap();
-                            let ordered = |pool: &GlobalCandidatePool| {
-                                let mut values: Vec<_> = pool
-                                    .candidates()
-                                    .iter()
-                                    .map(|candidate| {
-                                        (candidate.record_id().clone(), candidate.rough.to_bits())
-                                    })
-                                    .collect();
-                                values.sort_unstable();
-                                values
-                            };
-                            assert_eq!(
-                                ordered(&reference),
-                                ordered(&screened),
-                                "dim={dimension}, metric={metric:?}, budget={budget}, filtered={filtered}, leaf={leaf_idx}"
-                            );
-                        }
-                        let ref_selected = reference.select().unwrap();
-                        let scr_selected = screened.select().unwrap();
-                        assert_eq!(
-                            ref_selected
-                                .iter()
-                                .map(|c| (c.record_id().clone(), c.rough.to_bits()))
-                                .collect::<Vec<_>>(),
-                            scr_selected
-                                .iter()
-                                .map(|c| (c.record_id().clone(), c.rough.to_bits()))
-                                .collect::<Vec<_>>(),
-                            "select() mismatch dim={dimension}, metric={metric:?}, budget={budget}, filtered={filtered}"
-                        );
-                    }
-                }
+            for &row in &nearest[..10] {
+                assert!(ids.contains(&(row as u32)), "nearest row {row} certified");
             }
+            assert!(ids.iter().all(|id| ordinals.is_none() || id % 3 != 0));
+            assert!(
+                selected.len() < nearest.len() / 2,
+                "bounds screen most entries"
+            );
         }
     }
 }

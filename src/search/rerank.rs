@@ -75,13 +75,16 @@ impl ExactRerankOutcome {
 /// using an [`ExactQuery`] already validated and normalized during search
 /// preparation.
 ///
-/// `candidates` are the filtered, globally selected candidates in deterministic
-/// ascending unsigned Record ID order; `exact_query` borrows the original
-/// unrotated caller vector. Every load reads only `LogicalKey::Record` from
-/// `txn`'s one consistent snapshot in bounded batches.
+/// `candidates` are the certified candidates in ascending `(optimistic bound,
+/// Record ID)` order; `exact_query` borrows the original unrotated caller
+/// vector. Every load reads only `LogicalKey::Record` from `txn`'s one
+/// consistent snapshot in bounded batches.
 ///
-/// Global candidate admission has already bounded this work by the rerank
-/// budget. Every supplied candidate is loaded exactly once.
+/// Candidates are reranked in chunks of that order, stopping before a chunk
+/// whose smallest optimistic bound exceeds the `k`-th exact ranking so far:
+/// no later candidate can then enter the top `k` (within the bounds'
+/// confidence). Each evaluated candidate is loaded exactly once and counted
+/// in `exact_rerank_candidates`.
 ///
 /// The stage fails closed. A missing `VectorRecord` or any malformed or
 /// noncanonical `VectorRecord` bytes (including trailing filter fields) are
@@ -108,9 +111,9 @@ pub(crate) async fn exact_rerank_validated<T: ReadOps>(
     coop: &mut CoopBudget,
     check: &(impl Fn() -> Result<()> + Sync),
 ) -> Result<ExactRerankOutcome> {
-    let load_count = candidates.len();
-    let mut scored: Vec<(Bytes, f64)> = Vec::with_capacity(load_count);
-    if load_count != 0 {
+    let mut scored: Vec<(Bytes, f64)> = Vec::with_capacity(candidates.len().min(4 * k));
+    let mut kth_scratch: Vec<f64> = Vec::new();
+    if !candidates.is_empty() {
         let manifest = txn.require_manifest()?;
         let index = manifest.logical_index_id();
         let dimension = manifest.config().dimension();
@@ -121,11 +124,31 @@ pub(crate) async fn exact_rerank_validated<T: ReadOps>(
         let mut ready_slots = Vec::new();
         let mut cached = Vec::new();
         let mut miss_indices = Vec::new();
-        for (batch_index, batch) in candidates.chunks_mut(batch_size).enumerate() {
+        // Rerank in ascending optimistic-bound order and stop once the next
+        // chunk's smallest bound cannot beat the current `k`-th exact
+        // distance; each chunk is reordered by Record ID for KV locality.
+        // The first chunk must hold `k` candidates to establish a `k`-th
+        // ranking; later chunks start at half that and double, bounding
+        // sequential record reads logarithmically on remote backends.
+        let mut chunk_size = batch_size.min(k.max(MIN_RERANK_CHUNK));
+        let mut next_chunk = batch_size.min((k / 2).max(MIN_RERANK_CHUNK));
+        let mut start = 0;
+        while start < candidates.len() {
             check()?;
-            if batch_index > 0 {
+            if start > 0 {
+                if scored.len() >= k
+                    && candidates[start].optimistic() > kth_ranking(&mut kth_scratch, &scored, k)
+                {
+                    break;
+                }
                 coop.yield_now(check).await?;
             }
+            let end = (start + chunk_size).min(candidates.len());
+            chunk_size = next_chunk;
+            next_chunk = batch_size.min(next_chunk.saturating_mul(2));
+            let batch = &mut candidates[start..end];
+            batch.sort_unstable_by(|left, right| left.record_id().cmp(right.record_id()));
+            start = end;
 
             if cache_enabled {
                 probe_batch_cache(cache, index, trees, batch, &mut ready_slots, &mut cached);
@@ -210,6 +233,7 @@ pub(crate) async fn exact_rerank_validated<T: ReadOps>(
         }
     }
 
+    let evaluated = scored.len();
     let cmp_scored = |left: &(Bytes, f64), right: &(Bytes, f64)| {
         compare_finite(left.1, right.1).then_with(|| left.0.cmp(&right.0))
     };
@@ -229,9 +253,21 @@ pub(crate) async fn exact_rerank_validated<T: ReadOps>(
 
     Ok(ExactRerankOutcome {
         hits,
-        exact_rerank_candidates: u32::try_from(load_count)
+        exact_rerank_candidates: u32::try_from(evaluated)
             .map_err(|_| Error::new(ErrorKind::LimitExceeded))?,
     })
+}
+
+/// Smallest rerank chunk, so early stopping rarely costs an extra round trip.
+const MIN_RERANK_CHUNK: usize = 32;
+
+/// Returns the `k`-th smallest exact ranking among `scored` (`k <= len`).
+fn kth_ranking(scratch: &mut Vec<f64>, scored: &[(Bytes, f64)], k: usize) -> f64 {
+    scratch.clear();
+    scratch.extend(scored.iter().map(|(_, ranking)| *ranking));
+    *scratch
+        .select_nth_unstable_by(k - 1, |left, right| compare_finite(*left, *right))
+        .1
 }
 
 /// Resolves a candidate's `Ready`-leaf provenance against `trees`.
@@ -501,11 +537,11 @@ mod tests {
         }
     }
 
+    /// Unscreenable candidates (`-inf` bounds) that reranking always evaluates.
     fn candidates(records: &[TestRecord]) -> Vec<LeafCandidate> {
         records
             .iter()
-            .enumerate()
-            .map(|(index, record)| candidate(record, index as f64))
+            .map(|record| candidate(record, f64::NEG_INFINITY))
             .collect()
     }
 
@@ -632,6 +668,40 @@ mod tests {
         let expected = oracle_topk(Metric::L2, &records.iter().collect::<Vec<_>>(), 5);
         assert_hits(&outcome, &expected);
         assert_eq!(outcome.exact_rerank_candidates(), records.len() as u32);
+    }
+
+    /// With valid lower bounds in ascending order, reranking stops once the
+    /// next chunk cannot beat the `k`-th exact distance, yet returns the
+    /// exact top `k`.
+    #[tokio::test]
+    async fn reranking_stops_once_bounds_exceed_the_kth_exact_distance() {
+        let manifest = manifest(Metric::L2);
+        let records = fixture_records(300);
+        let data = record_data(&manifest, &records);
+        let mut bounded: Vec<(f64, LeafCandidate)> = records
+            .iter()
+            .map(|record| {
+                let exact =
+                    crate::search::test_support::exact_distance(Metric::L2, &QUERY, &record.vector);
+                (exact, candidate(record, exact * 0.999))
+            })
+            .collect();
+        bounded.sort_by(|left, right| left.0.total_cmp(&right.0));
+        let ordered = bounded
+            .into_iter()
+            .map(|(_, candidate)| candidate)
+            .collect();
+        let outcome = rerank(&manifest, mock_txn(data), ordered, 5)
+            .await
+            .expect("rerank succeeds");
+        let expected = oracle_topk(Metric::L2, &records.iter().collect::<Vec<_>>(), 5);
+        assert_hits(&outcome, &expected);
+        // The first chunk holds `max(k, MIN_RERANK_CHUNK)` candidates; the
+        // next chunk's bounds already exceed the 5th exact distance.
+        assert_eq!(
+            outcome.exact_rerank_candidates(),
+            super::MIN_RERANK_CHUNK as u32
+        );
     }
 
     #[tokio::test]

@@ -78,7 +78,8 @@ fn leaf_entry(
         partition,
         id: record_id.clone(),
     };
-    let value = PersistentValue::LeafEntry(LeafEntry::new(Vec::new(), Bytes::from_static(&[0; 9])));
+    let value =
+        PersistentValue::LeafEntry(LeafEntry::new(Vec::new(), Bytes::from_static(&[0; 28])));
     (key, value)
 }
 

@@ -210,6 +210,7 @@ async fn read_raw_drain_candidate<T: WriteTxn>(
     leaf: PartitionKey,
     id: Bytes,
     target: PartitionKey,
+    dimension: usize,
 ) -> topology::RawLeafDrainEntry {
     let raw_leaf_entry =
         topology::read_raw_leaf_drain_candidates(txn, key, leaf, std::slice::from_ref(&id))
@@ -218,10 +219,15 @@ async fn read_raw_drain_candidate<T: WriteTxn>(
             .pop()
             .flatten()
             .expect("candidate exists");
+    let routing = topology::read_routing_vector(txn, &id)
+        .await
+        .expect("routing vector");
+    debug_assert_eq!(routing.len(), dimension);
     topology::RawLeafDrainEntry {
         record_id: id,
         raw_leaf_entry,
         target,
+        routing,
     }
 }
 
@@ -592,7 +598,7 @@ async fn drain_moves_bounded_batches_to_per_entry_reselected_targets() {
     assert_eq!(used.len(), 2, "both Ready targets received entries");
 
     // Each target's exact count, cache epoch, synopsis, and verbatim Leaf Entry
-    // payloads reflect exactly the entries it received.
+    // fields reflect exactly the entries it received.
     for (target, _) in targets {
         let (header_before, synopsis_before) =
             target_before.get(&target).expect("snapshotted target");
@@ -602,10 +608,11 @@ async fn drain_moves_bounded_batches_to_per_entry_reselected_targets() {
                 let entry = leaf_entry_of(&backend, &manifest, &key, target, id)
                     .await
                     .expect("moved entry");
+                // Fields move verbatim; the code is re-encoded for the target.
                 assert_eq!(
-                    &entry,
-                    before.get(id).expect("snapshotted entry"),
-                    "RaBitQ payload copied verbatim"
+                    entry.fields(),
+                    before.get(id).expect("snapshotted entry").fields(),
+                    "fields moved verbatim"
                 );
                 entries.push(entry);
             }
@@ -830,13 +837,13 @@ async fn completion_removes_exactly_the_source_prefix_with_and_without_range_cle
             completed,
             topology::FinalizeMergeOutcome::Finalized { .. }
         ));
-        // Exactly the source's two fixed metadata keys — Header and Synopsis —
-        // plus its incoming Child Entry and retired MaintenanceHint are removed
-        // (-4), while the parent records one `ChildDelta` epoch entry for the
-        // removed child (+1) => net -3 keys.
+        // Exactly the source's three fixed metadata keys — Header, Synopsis,
+        // and LeafCenter — plus its incoming Child Entry and retired
+        // MaintenanceHint are removed (-5), while the parent records one
+        // `ChildDelta` epoch entry for the removed child (+1) => net -4 keys.
         assert_eq!(
             backend.db_key_count(),
-            keys_before - 3,
+            keys_before - 4,
             "source prefix, incoming edge, and hint are removed while parent appends one ChildDelta"
         );
         assert_eq!(edge_of(&backend, &manifest, &key, pk(1), pk(2)).await, None);
@@ -1181,8 +1188,15 @@ async fn a_concurrent_delete_conflicts_with_a_drain_batch_and_the_retry_skips_it
         .pop_first()
         .expect("a first entry");
     let mut attempt = write_txn(&backend, &manifest).await;
-    let candidate =
-        read_raw_drain_candidate(&mut attempt, &key, source, victim.clone(), target).await;
+    let candidate = read_raw_drain_candidate(
+        &mut attempt,
+        &key,
+        source,
+        victim.clone(),
+        target,
+        manifest.config().dimension(),
+    )
+    .await;
     assert!(index.delete(victim.clone()).await.expect("delete"));
     records.retain(|(id, _)| id != &victim);
     relocate_merge_leaf(&mut attempt, &manifest, &key, source, vec![candidate])
@@ -1250,8 +1264,15 @@ async fn a_concurrent_target_transition_aborts_the_relocate_and_the_next_batch_r
     // A drain attempt relocating to the chosen target conflicts with the
     // target's concurrent transition out of Ready.
     let mut attempt = write_txn(&backend, &manifest).await;
-    let candidate =
-        read_raw_drain_candidate(&mut attempt, &key, pk(3), kept[0].0.clone(), split_target).await;
+    let candidate = read_raw_drain_candidate(
+        &mut attempt,
+        &key,
+        pk(3),
+        kept[0].0.clone(),
+        split_target,
+        manifest.config().dimension(),
+    )
+    .await;
     relocate_merge_leaf(&mut attempt, &manifest, &key, pk(3), vec![candidate])
         .await
         .expect("relocate op");

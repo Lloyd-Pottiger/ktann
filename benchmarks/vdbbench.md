@@ -104,6 +104,10 @@ JSON` ([routing experiments](routing-experiments.md)) at startup.
 
 ### Reusing a frozen index
 
+`--partition-cache-bytes N` overrides the Runtime's `PartitionCache` budget
+(RocksDB still gives one eighth of it to the row cache), for measuring serving
+with a cache smaller than the working set.
+
 Start the bridge with `--preserve-index true` so shutdown closes `Runtime`
 without dropping the Logical Index. Restart with the same database path and
 routing configuration, then send operation `resume` with `dataset`, `records`,

@@ -284,10 +284,14 @@ ranges before conservative widening; it is not a public Runtime knob.
 optional `Predicate`, and resolves effective `SearchBudgets` by shared
 reference without mutating the request.
 
-`SearchBudgets` and `SearchBudgetExhaustion` cover only the two caller-controlled
-dimensions (`scanned_tree_keys` and `visited_partitions`); exact-rerank
-candidate capacity is engine-owned (`min(max(16, k + ceil(k / 4)), 65,536)`)
-and reported observationally in `SearchBudgetUsage::exact_rerank_candidates`.
+`SearchBudgets` cover only the two caller-controlled dimensions
+(`scanned_tree_keys` and `visited_partitions`). Exact reranking is engine-owned:
+search reranks every certified candidate (see
+[Search](search.md#63-candidate-selection)) up to a cap derived from
+`M = min(max(16, k + ceil(k / 4)), 65,536)` and the vector dimension, reports
+the count in `SearchBudgetUsage::exact_rerank_candidates`, and sets
+`SearchBudgetExhaustion::exact_rerank_candidates` when the cap trimmed
+candidates.
 `SearchOptions` may override `scanned_tree_keys`, `visited_partitions`,
 `leaf_beam_size`, `routing_mode`, and `ef_search` per request (`leaf_beam_size`
 controls traversal width while `visited_partitions` still bounds total work).
@@ -310,7 +314,7 @@ considered and counted in a 64-bit counter with no exhaustion flag.
 `distance()`, with no public constructor), `SearchBudgetUsage`
 (`scanned_tree_keys`, `visited_partitions`, `visited_leaf_entries`, and
 observational `exact_rerank_candidates`), and `SearchBudgetExhaustion`
-(`scanned_tree_keys` and `visited_partitions`). Payload and stored fields are
+(`scanned_tree_keys`, `visited_partitions`, and `exact_rerank_candidates`). Payload and stored fields are
 loaded through `get`/`batch_get` rather than search.
 
 Search success means all returned hits are valid and exactly reranked; it does

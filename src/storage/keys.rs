@@ -36,7 +36,7 @@
 //!   adjacent by Record ID.
 //! - `0x03` `TreeManifest`: ends with the canonical Tree Key.
 //! - `0x04` `Partition`: canonical Tree Key, big-endian Partition Key, subkind
-//!   byte (`Header`, `Synopsis`, `Centroid`, `LeafEntry`, `ChildEntry`,
+//!   byte (`Header`, `Synopsis`, `Centroid`, `LeafCenter`, `LeafEntry`, `ChildEntry`,
 //!   `GraphDescriptor`, `GraphChunk`, `DrainHeader`, `DrainSynopsis`,
 //!   `ChildDelta`), and — only for `LeafEntry`, `ChildEntry`, `GraphChunk`, and
 //!   `ChildDelta` — a terminal Record ID, child Partition Key, chunk ordinal,
@@ -109,7 +109,10 @@ const RECORD_PAYLOAD: u8 = 0x02;
 
 const SUB_HEADER: u8 = 0x00;
 const SUB_SYNOPSIS: u8 = 0x01;
-const SUB_CENTROID: u8 = 0x03;
+// `LeafCenter` sorts directly before `LeafEntry` so one range read returns
+// a leaf's center followed by its entries.
+const SUB_CENTROID: u8 = 0x02;
+const SUB_LEAF_CENTER: u8 = 0x03;
 const SUB_LEAF_ENTRY: u8 = 0x04;
 const SUB_CHILD_ENTRY: u8 = 0x05;
 const SUB_GRAPH_DESCRIPTOR: u8 = 0x06;
@@ -222,6 +225,15 @@ pub enum LogicalKey {
         /// The Partition Key.
         partition: PartitionKey,
     },
+    /// A leaf's immutable encoding center, present iff the partition is a leaf.
+    LeafCenter {
+        /// The owning Logical Index ID.
+        index: LogicalIndexId,
+        /// The canonical Tree Key.
+        tree_key: TreeKey,
+        /// The Partition Key.
+        partition: PartitionKey,
+    },
     /// A Leaf Entry.
     LeafEntry {
         /// The owning Logical Index ID.
@@ -303,6 +315,7 @@ impl LogicalKey {
             | Self::DrainHeader { index, .. }
             | Self::DrainSynopsis { index, .. }
             | Self::Centroid { index, .. }
+            | Self::LeafCenter { index, .. }
             | Self::LeafEntry { index, .. }
             | Self::GraphDescriptor { index, .. }
             | Self::GraphChunk { index, .. }
@@ -321,6 +334,7 @@ impl LogicalKey {
             | Self::DrainHeader { tree_key, .. }
             | Self::DrainSynopsis { tree_key, .. }
             | Self::Centroid { tree_key, .. }
+            | Self::LeafCenter { tree_key, .. }
             | Self::LeafEntry { tree_key, .. }
             | Self::GraphDescriptor { tree_key, .. }
             | Self::GraphChunk { tree_key, .. }
@@ -413,6 +427,14 @@ impl fmt::Debug for LogicalKey {
                 index, partition, ..
             } => formatter
                 .debug_struct("Centroid")
+                .field("index", index)
+                .field("tree_key", &"[REDACTED]")
+                .field("partition", partition)
+                .finish(),
+            Self::LeafCenter {
+                index, partition, ..
+            } => formatter
+                .debug_struct("LeafCenter")
                 .field("index", index)
                 .field("tree_key", &"[REDACTED]")
                 .field("partition", partition)
@@ -960,6 +982,16 @@ pub fn centroid_key(index: LogicalIndexId, tree_key: &TreeKey, partition: Partit
     partition_subkind_key(index, tree_key, partition, SUB_CENTROID)
 }
 
+/// A leaf's encoding-center key.
+#[must_use]
+pub fn leaf_center_key(
+    index: LogicalIndexId,
+    tree_key: &TreeKey,
+    partition: PartitionKey,
+) -> Vec<u8> {
+    partition_subkind_key(index, tree_key, partition, SUB_LEAF_CENTER)
+}
+
 /// The partition-local graph descriptor key.
 #[must_use]
 pub fn graph_descriptor_key(
@@ -1157,6 +1189,11 @@ pub(crate) fn encode_key(key: &LogicalKey) -> Result<Vec<u8>> {
             tree_key,
             partition,
         } => Ok(centroid_key(*index, tree_key, *partition)),
+        LogicalKey::LeafCenter {
+            index,
+            tree_key,
+            partition,
+        } => Ok(leaf_center_key(*index, tree_key, *partition)),
         LogicalKey::LeafEntry {
             index,
             tree_key,
@@ -1340,6 +1377,11 @@ fn decode_partition_key(
             tree_key,
             partition,
         }),
+        SUB_LEAF_CENTER if terminal.is_empty() => Ok(LogicalKey::LeafCenter {
+            index,
+            tree_key,
+            partition,
+        }),
         SUB_LEAF_ENTRY => Ok(LogicalKey::LeafEntry {
             index,
             tree_key,
@@ -1493,6 +1535,18 @@ pub(crate) fn leaf_entry_range(
     partition: PartitionKey,
 ) -> KeyRange {
     partition_subkind_range(index, tree_key, partition, SUB_LEAF_ENTRY)
+}
+
+/// The contiguous range of a leaf's `LeafCenter` followed by every Leaf
+/// Entry: `[.. pk | LeafCenter, .. pk | LeafEntry + 1)`.
+pub(crate) fn leaf_body_range(
+    index: LogicalIndexId,
+    tree_key: &TreeKey,
+    partition: PartitionKey,
+) -> KeyRange {
+    let start = partition_subkind_key(index, tree_key, partition, SUB_LEAF_CENTER);
+    let end = partition_subkind_key(index, tree_key, partition, SUB_LEAF_ENTRY + 1);
+    KeyRange::new(start, end)
 }
 
 /// The contiguous range of every Child Entry in one partition.

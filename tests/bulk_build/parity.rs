@@ -12,7 +12,9 @@ use ktann::bulk::InputSnapshot;
 use ktann::storage::ReadLogicalTxn;
 use ktann::storage::backend::{Backend, ReadOps, ScanLimits, WriteTxn};
 use ktann::storage::keys::{self, LogicalKey};
-use ktann::storage::values::{IndexLifecycle, IndexManifest, PersistentValue, ValueCodec};
+use ktann::storage::values::{
+    IndexLifecycle, IndexManifest, LeafEntry, PersistentValue, ValueCodec,
+};
 use ktann_memory::MemoryBackend;
 
 use crate::common::{assert_verified, config, construction_options, record, runtime};
@@ -32,7 +34,8 @@ async fn put_manifest(backend: &MemoryBackend, manifest: &IndexManifest) {
     txn.commit().await.unwrap();
 }
 
-async fn encoded_leaf(backend: &MemoryBackend, manifest: &IndexManifest, id: u64) -> Vec<u8> {
+/// Returns one record's stored Leaf Entry.
+async fn stored_leaf(backend: &MemoryBackend, manifest: &IndexManifest, id: u64) -> LeafEntry {
     let mut txn = ReadLogicalTxn::for_index(backend.begin_read().await.unwrap(), manifest);
     let record_id = record(id).id().clone();
     let Some(PersistentValue::RecordLocation(location)) = txn
@@ -57,9 +60,7 @@ async fn encoded_leaf(backend: &MemoryBackend, manifest: &IndexManifest, id: u64
     else {
         panic!("entry")
     };
-    ValueCodec::for_index(manifest)
-        .encode(&PersistentValue::LeafEntry(entry))
-        .unwrap()
+    entry
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -275,7 +276,9 @@ async fn in_memory_and_disk_modes_match_each_other_and_online_leaf_values() {
         assert_eq!(rep_again.records(), 0);
         assert_eq!(rep_again.rotation_seed(), rep_mem.rotation_seed());
 
-        // Compare LeafEntry encoding bit-for-bit against online inserts sharing rotation_seed.
+        // Compare Leaf Entry field projections against online inserts sharing
+        // rotation_seed; codes differ because Bulk Build centers each leaf on
+        // its centroid while an online root leaf centers on its first vector.
         let mut rtxn = ReadLogicalTxn::bootstrap(backend.begin_read().await.unwrap());
         let Some(PersistentValue::IndexManifest(manifest)) = rtxn
             .get(LogicalKey::Manifest(idx_mem.logical_index_id()))
@@ -301,8 +304,8 @@ async fn in_memory_and_disk_modes_match_each_other_and_online_leaf_values() {
             .unwrap();
         for id in 0..73 {
             assert_eq!(
-                encoded_leaf(&backend, &manifest, id).await,
-                encoded_leaf(&backend, &online_manifest, id).await
+                stored_leaf(&backend, &manifest, id).await.fields(),
+                stored_leaf(&backend, &online_manifest, id).await.fields()
             );
         }
         rt.shutdown().await.unwrap();

@@ -303,9 +303,9 @@ async fn search_attempt<B: Backend>(
     let visited_leaf_entries = traversal.visited_leaf_entries();
     let partition_budget_exhausted = traversal.partition_budget_exhausted();
 
-    // Traversal already retains global rough top-M candidates; finalize
-    // uniqueness and deterministic ordering before exact reranking.
-    let selected = traversal.into_candidates().select()?;
+    // Traversal retains every certified candidate; finalize the set,
+    // uniqueness, and deterministic ordering before exact reranking.
+    let (selected, rerank_truncated) = traversal.into_candidates().select()?;
     #[cfg(feature = "benchmark")]
     if let Some(obs) = observer {
         obs.on_rerank_candidates(&selected);
@@ -344,6 +344,7 @@ async fn search_attempt<B: Backend>(
         exhausted: SearchBudgetExhaustion {
             scanned_tree_keys: enumeration.scanned_tree_key_budget_exhausted(),
             visited_partitions: partition_budget_exhausted,
+            exact_rerank_candidates: rerank_truncated,
         },
     };
     metrics::search_budget(&outcome.usage, &outcome.exhausted);

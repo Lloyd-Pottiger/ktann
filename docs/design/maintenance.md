@@ -13,10 +13,12 @@ Foreground writes execute along a single atomic pipeline across
 
 1. **Validate, preprocess, & pre-encode (`prepare_all`)**: Before opening any
    transaction, validate record IDs, vector finiteness/dimension, field schemas,
-   optional payload sizes, and batch ID uniqueness; preprocess/rotate vectors,
-   precompute absolute `i8` RaBitQ codes, and pre-encode canonical
-   `VectorRecord`, `OpaquePayload`, and `LeafEntry` bytes once so retries
-   perform zero cloning or re-encoding.
+   optional payload sizes, and batch ID uniqueness; preprocess/rotate vectors
+   and pre-encode canonical `VectorRecord` and `OpaquePayload` bytes and leaf
+   fields once so retries perform zero cloning or re-encoding. Leaf Entry
+   codes are encoded per attempt after routing, against the target leaf's
+   `LeafCenter` (prefetched with the target `Synopsis`); a write that creates a
+   tree centers its root leaf on the first routed vector.
 2. **Transaction & Manifest check**: Open a fresh `WriteTxn` and update-protect
    + validate the `Active` `IndexManifest`.
 3. **Hoisted Record/Location reads**: For batches containing upserts or deletes,
@@ -151,9 +153,12 @@ When `split::advance_observed` observes an over-maximum `Ready` leaf
    unchanged epoch proves all snapshot `LeafEntry`s and `RecordLocation`s remain
    untouched. One `MutationBuilder` atomically creates `Ready` `left` and
    `right` (`level=1`, exact counts, `cache_epoch=1`, exact `parent_hint`, exact
-   `Synopsis`es if enabled, zero `DrainHeader`/`DrainSynopsis`/`Centroid`
-   sidecars, and `MaintenanceHint` only if still actionable), copies raw
-   `LeafEntry` bytes verbatim, repoints `RecordLocation`s (write-conflicting any
+   `Synopsis`es if enabled, `LeafCenter`s quantized from the trained
+   centroids, zero `DrainHeader`/`DrainSynopsis`/`Centroid` sidecars, and
+   `MaintenanceHint` only if still actionable), moves each `LeafEntry` with its
+   field bytes intact and its code re-encoded against the target's center from
+   the snapshot routing vector (current because `cache_epoch` is unchanged),
+   repoints `RecordLocation`s (write-conflicting any
    racing remote delete/upsert for strict serializability), deletes
    `MaintenanceHint(L)`, and switches topology:
    - **Non-root (`L != PartitionKey(1)`)**: deletes `ChildEntry(P, L)`, installs
@@ -164,10 +169,11 @@ When `split::advance_observed` observes an over-maximum `Ready` leaf
      rolling-window expiry delete), updates `MaintenanceHint(P)` on actionable
      or graph-drift boundary crossings, and retires `L` via `TransactionalClear`
      (`txn.apply` + `txn.clear_range(partition_prefix(L))`) or `PointDeletes`
-     (`Header(L)`, optional `Synopsis(L)`, and all `LeafEntry(L, id)`).
+     (`Header(L)`, optional `Synopsis(L)`, `LeafCenter(L)`, and all
+     `LeafEntry(L, id)`).
    - **Root (`L == PartitionKey(1)`)**: promotes `ROOT` in place from level 1 to
      level 2 using point deletes only (never `clear_range(ROOT)`) for all
-     `LeafEntry(ROOT, id)` and optional `Synopsis(ROOT)`, installs
+     `LeafEntry(ROOT, id)`, `LeafCenter(ROOT)`, and optional `Synopsis(ROOT)`, installs
      `ChildEntry(ROOT, left/right)`, updates `Header(ROOT)` (`level=2`,
      `entry_count=2`, `cache_epoch + 1`, `parent_hint=None`, `Ready`,
      `child_edits=2`, `graph_epoch=0`, `graph_edits=0`,
@@ -226,9 +232,12 @@ revalidates raw `LeafEntry` + `RecordLocation` (or `ChildEntry`) keys without
 reading `VectorRecord`s or running FWHT inside the write transaction. The driver
 passes its already-locked source and target headers/sidecars directly into
 `storage::topology::relocation`, avoiding redundant header reads and decodes.
-Each still-present entry copies its validated raw `LeafEntry` bytes verbatim to
-its chosen target (skipping concurrently deleted entries; any remaining
-inconsistency is `Corruption`):
+Each still-present entry keeps its field bytes and re-encodes its code from the
+planning snapshot's routing vector against its target's `LeafCenter` (split
+targets are exposed with `LeafCenter`s quantized from their trained centroids),
+so no `VectorRecord` is read in the write transaction; a draining source only
+loses entries, so a still-present entry's snapshot vector is current (skipping
+concurrently deleted entries; any remaining inconsistency is `Corruption`):
 
 - Leaf drain batches cut dynamically from actual scanned entry byte lengths and
   distinct targets (for merge, cutting the scanned prefix via
@@ -301,8 +310,9 @@ For an undersized non-root `Ready` leaf (`level == 1`,
    to remain `Ready` at level 1. An empty leaf instead locks its incoming edge
    and update-protects one legal same-level `Ready` witness peer, so concurrent
    empty-leaf merges cannot retire a tree's last leaf; with no such peer it
-   reports `NoReadyTarget`. The transaction then copies raw `LeafEntry` bytes
-   verbatim, repoints `RecordLocation`s (write-conflicting any racing remote
+   reports `NoReadyTarget`. The transaction then moves each `LeafEntry`,
+   re-encoding its code against the target's `LeafCenter` from the planning
+   snapshot's routing vector, repoints `RecordLocation`s (write-conflicting any racing remote
    mutation), updates target `Header`s, `Synopsis`es, and `MaintenanceHint`s,
    removes `ChildEntry(P, L)` with one parent membership commit (one
    `ChildDelta(P) = { added: [], removed: [L] }`), and retires `L` via

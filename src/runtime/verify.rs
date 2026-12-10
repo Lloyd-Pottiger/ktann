@@ -244,7 +244,8 @@ impl<'m> Context<'m> {
             }
             PersistentValue::DrainHeader(_)
             | PersistentValue::PartitionSynopsis(_)
-            | PersistentValue::PartitionCentroid(_) => {
+            | PersistentValue::PartitionCentroid(_)
+            | PersistentValue::LeafCenter(_) => {
                 self.counts.partitions = self.counts.partitions.saturating_add(1);
             }
             PersistentValue::LeafEntry(_) | PersistentValue::ChildEntry(_) => {
@@ -423,6 +424,7 @@ async fn process_item<B: Backend>(
             | LogicalKey::DrainHeader { .. }
             | LogicalKey::DrainSynopsis { .. }
             | LogicalKey::Centroid { .. }
+            | LogicalKey::LeafCenter { .. }
             | LogicalKey::LeafEntry { .. }
             | LogicalKey::ChildEntry { .. }
             | LogicalKey::ChildDelta { .. }
@@ -494,6 +496,16 @@ async fn process_item<B: Backend>(
             PersistentValue::PartitionCentroid(centroid),
         ) => {
             topology.absorb_centroid(cx, tree_key, *partition, &centroid);
+        }
+        (
+            LogicalKey::LeafCenter {
+                tree_key,
+                partition,
+                ..
+            },
+            PersistentValue::LeafCenter(center),
+        ) => {
+            topology.absorb_leaf_center(cx, tree_key, *partition, center.into_center());
         }
         (
             LogicalKey::LeafEntry {
@@ -578,6 +590,7 @@ fn partition_key(key: &LogicalKey) -> Option<PartitionKey> {
         | LogicalKey::DrainHeader { partition, .. }
         | LogicalKey::DrainSynopsis { partition, .. }
         | LogicalKey::Centroid { partition, .. }
+        | LogicalKey::LeafCenter { partition, .. }
         | LogicalKey::LeafEntry { partition, .. }
         | LogicalKey::ChildEntry { partition, .. }
         | LogicalKey::GraphDescriptor { partition, .. }

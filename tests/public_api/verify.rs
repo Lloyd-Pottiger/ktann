@@ -222,11 +222,12 @@ async fn healthy_index_verifies_complete_and_writes_nothing() {
     assert_eq!(report.objects.vector_records, 6);
     assert_eq!(report.objects.record_locations, 6);
     assert_eq!(report.objects.entries, 6);
-    // Three root leaves, each with a Header and a Synopsis (transition state is inline).
-    assert_eq!(report.objects.partitions, 6);
+    // Three root leaves, each with a Header, a Synopsis, and a LeafCenter
+    // (transition state is inline).
+    assert_eq!(report.objects.partitions, 9);
     // The allocator, the Manifest, six Record/Location pairs, three Tree
-    // Manifests, six partition bodies, and six Leaf Entries.
-    assert_eq!(report.objects.total, 29);
+    // Manifests, nine partition bodies, and six Leaf Entries.
+    assert_eq!(report.objects.total, 32);
     assert_eq!(report.topology.trees, 3);
     assert_eq!(report.topology.partitions, 3);
     assert_eq!(report.topology.max_level, Some(1));
@@ -898,13 +899,24 @@ async fn allocator_below_index_is_count_mismatch() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn object_and_memory_limits_truncate() {
-    // The two-record index owns exactly eleven logical objects: the
+    // The two-record index owns exactly twelve logical objects: the
     // allocator, the Manifest, two Record/Location pairs, one Tree Manifest,
-    // two partition bodies (Header and Synopsis), and two Leaf Entries.
+    // three partition bodies (Header, Synopsis, and LeafCenter), and two Leaf
+    // Entries.
     let (_backend, runtime, index, _manifest) = two_record_setup().await;
 
     // The exact object boundary still completes; one less truncates.
     let exact = index
+        .verify(
+            VerifyOptions::default()
+                .with_object_limit(12)
+                .expect("valid limit"),
+        )
+        .await
+        .expect("verify");
+    assert!(exact.complete);
+    assert_eq!(exact.objects.total, 12);
+    let truncated = index
         .verify(
             VerifyOptions::default()
                 .with_object_limit(11)
@@ -912,18 +924,8 @@ async fn object_and_memory_limits_truncate() {
         )
         .await
         .expect("verify");
-    assert!(exact.complete);
-    assert_eq!(exact.objects.total, 11);
-    let truncated = index
-        .verify(
-            VerifyOptions::default()
-                .with_object_limit(10)
-                .expect("valid limit"),
-        )
-        .await
-        .expect("verify");
     assert!(!truncated.complete);
-    assert_eq!(truncated.objects.total, 10);
+    assert_eq!(truncated.objects.total, 11);
 
     // A tiny memory limit cannot hold the first scan page.
     let truncated = index

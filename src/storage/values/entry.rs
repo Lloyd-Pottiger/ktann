@@ -6,7 +6,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 
 use crate::api::{Error, Result, Value};
-use crate::search::rabitq::{self, ValidatedRaBitQ};
+use crate::search::rabitq::{self, LeafCenter, ValidatedRaBitQ};
 
 use super::authority::{PartitionCentroid, decode_partition_centroid, encode_partition_centroid};
 use super::corrupt;
@@ -119,7 +119,7 @@ impl PartialEq for LeafRaBitQ {
 /// A leaf-partition entry envelope (its Record ID is carried solely by the
 /// logical key).
 ///
-/// The RaBitQ payload length (`8 + dimension`) is fixed by `IndexManifest`;
+/// The sign-code payload length (`20 + 8 * ceil(dimension / 64)`) is fixed by `IndexManifest`;
 /// its canonicality (including rejecting `-128` code bytes) is owned by the
 /// `rabitq` module.
 #[derive(Clone, PartialEq)]
@@ -189,6 +189,61 @@ impl fmt::Debug for LeafEntry {
     }
 }
 
+/// A leaf's persistent, immutable encoding center: canonical absolute `i8`
+/// RaBitQ bytes anchoring every Leaf Entry code of that leaf.
+#[derive(Clone, PartialEq)]
+pub struct LeafCenterValue {
+    center: LeafCenter,
+}
+
+impl LeafCenterValue {
+    /// Wraps a decoded or freshly quantized center.
+    pub(crate) const fn new(center: LeafCenter) -> Self {
+        Self { center }
+    }
+
+    /// Quantizes a preprocessed rotated vector into a center, for fixtures
+    /// that stage leaf partitions by hand.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn quantize(vector: &[f32]) -> Result<Self> {
+        LeafCenter::quantize(vector).map(Self::new)
+    }
+
+    /// Consumes the value and returns the decoded center.
+    pub(crate) fn into_center(self) -> LeafCenter {
+        self.center
+    }
+}
+
+impl fmt::Debug for LeafCenterValue {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("LeafCenterValue([REDACTED])")
+    }
+}
+
+pub(super) fn encode_leaf_center(
+    encoder: &mut Encoder,
+    manifest: &IndexManifest,
+    value: &LeafCenterValue,
+) -> Result<()> {
+    if value.center.dimension() != manifest.config().dimension() {
+        return Err(Error::invalid_argument());
+    }
+    encoder.bytes(value.center.as_bytes());
+    Ok(())
+}
+
+pub(super) fn decode_leaf_center(
+    decoder: &mut Decoder,
+    manifest: &IndexManifest,
+) -> Result<LeafCenterValue> {
+    let dimension = manifest.config().dimension();
+    let expected = rabitq::center_encoded_len(dimension).map_err(|_| corrupt())?;
+    let bytes = decoder.take_bytes(expected)?;
+    let center = LeafCenter::decode(bytes, dimension).map_err(|_| corrupt())?;
+    Ok(LeafCenterValue::new(center))
+}
+
 pub(super) fn encode_child_entry(
     encoder: &mut Encoder,
     manifest: &IndexManifest,
@@ -236,6 +291,14 @@ pub(super) fn encode_leaf_entry_parts(
         return Err(Error::invalid_argument());
     }
     encode_leaf_entry_raw(encoder, manifest, fields, rabitq.as_bytes())
+}
+
+pub(super) fn encode_fields_only(
+    encoder: &mut Encoder,
+    manifest: &IndexManifest,
+    fields: &[Value],
+) -> Result<()> {
+    encode_fields(encoder, manifest.leaf_field_schemas(), fields)
 }
 
 fn encode_leaf_entry_raw(
@@ -289,7 +352,7 @@ mod tests {
         .unwrap();
         let codec = ValueCodec::for_index(&manifest);
         let fields = [Value::I64(42), Value::String("alpha".to_owned())];
-        let rabitq = ValidatedRaBitQ::quantize(&[1.0, 2.0, 3.0, 4.0])
+        let rabitq = ValidatedRaBitQ::encode_origin(&[1.0, 2.0, 3.0, 4.0])
             .unwrap()
             .into_bytes();
         let encoded_leaf = codec
@@ -363,7 +426,7 @@ mod tests {
         )
         .unwrap();
         let codec = ValueCodec::for_index(&manifest);
-        let validated = ValidatedRaBitQ::quantize(&[1.0, 2.0, 3.0, 4.0]).unwrap();
+        let validated = ValidatedRaBitQ::encode_origin(&[1.0, 2.0, 3.0, 4.0]).unwrap();
         let raw_entry = LeafEntry::new(Vec::<Value>::new(), validated.as_bytes().clone());
         let trusted_entry = LeafEntry::new_validated(Vec::<Value>::new(), validated);
         assert_eq!(raw_entry, trusted_entry);
@@ -371,10 +434,10 @@ mod tests {
         let raw_bytes = codec
             .encode(&PersistentValue::LeafEntry(raw_entry.clone()))
             .unwrap();
-        // Pure-vector LeafEntry has 0 field bytes and no embedded Record ID: [tag 1B][rabitq 12B].
-        assert_eq!(raw_bytes.len(), 1 + (8 + 4));
+        // Pure-vector LeafEntry has 0 field bytes and no embedded Record ID: [tag 1B][code 28B].
+        assert_eq!(raw_bytes.len(), 1 + 28);
         assert!(
-            LeafEntry::encoded_fields_slice(&raw_bytes, 8 + 4)
+            LeafEntry::encoded_fields_slice(&raw_bytes, 28)
                 .unwrap()
                 .is_empty()
         );
@@ -394,7 +457,7 @@ mod tests {
             raw_bytes
         );
 
-        let wrong_dim = ValidatedRaBitQ::quantize(&[1.0, 2.0, 3.0]).unwrap();
+        let wrong_dim = ValidatedRaBitQ::encode_origin(&[1.0, 2.0, 3.0]).unwrap();
         let mismatched = LeafEntry::new_validated(Vec::<Value>::new(), wrong_dim);
         assert_eq!(
             codec

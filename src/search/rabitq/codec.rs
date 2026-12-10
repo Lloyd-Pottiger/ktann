@@ -1,4 +1,5 @@
-//! Canonical absolute contiguous `i8` RaBitQ encoding.
+//! Canonical absolute contiguous `i8` RaBitQ encoding, used for leaf
+//! encoding centers.
 //!
 //! Layout:
 //! - bytes `0..4`: `scale` (`f32` little-endian, finite, non-negative, `+0.0` canonical)
@@ -13,7 +14,12 @@ use bytes::Bytes;
 
 use crate::api::{Error, ErrorKind, MAX_DIMENSION, Result};
 
-use super::CodeHeader;
+/// Numeric header of one `i8` code.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct CodeHeader {
+    pub(super) scale: f32,
+    pub(super) code_norm_squared: u32,
+}
 
 const HEADER_BYTES: usize = 8;
 const MAX_MAGNITUDE: u8 = 127;

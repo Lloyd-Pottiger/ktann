@@ -14,7 +14,7 @@
 //! references, and duplicate candidate Record IDs are Corruption.
 //!
 //! Synopses prune only proven NoMatch leaves. Exact predicates admit entries;
-//! RaBitQ rough distances feed a global bounded candidate heap.
+//! RaBitQ distance bounds feed one global certified candidate pool.
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -477,6 +477,7 @@ pub(crate) async fn traverse<T: ReadOps>(
             .and_then(|bytes| {
                 bytes.checked_add(GlobalCandidatePool::max_heap_bytes(
                     request.rerank_capacity,
+                    request.routing.len(),
                 )?)
             })
             .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?,
@@ -495,8 +496,11 @@ pub(crate) async fn traverse<T: ReadOps>(
         query: &query,
         request,
     };
-    let capacity = context.request.rerank_capacity;
-    let mut state = Traversal::seed(context.request.trees, capacity, prefetched_root_header)?;
+    let candidates = GlobalCandidatePool::new(
+        context.request.rerank_capacity,
+        context.request.routing.len(),
+    )?;
+    let mut state = Traversal::seed(context.request.trees, candidates, prefetched_root_header)?;
     state._on_leaf = on_leaf;
     if enable_continuation {
         state.frontier.enable_continuation(
@@ -553,13 +557,13 @@ impl Traversal<'_> {
     /// Seeds all eligible roots without charging visits before metadata is read.
     fn seed(
         trees: &[TreeKey],
-        capacity: usize,
+        candidates: GlobalCandidatePool,
         prefetched_root_header: Option<PartitionHeader>,
     ) -> Result<Self> {
         Ok(Self {
             frontier: Frontier::seed(trees)?,
             visited_partitions: 0,
-            candidates: GlobalCandidatePool::new(capacity)?,
+            candidates,
             visited_leaf_entries: 0,
             prefetched_root_header,
             prefetched_roots: VecDeque::new(),

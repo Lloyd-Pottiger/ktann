@@ -40,6 +40,8 @@ pub use relocation::{
     relocate_raw_leaf_entries,
 };
 #[cfg(any(test, feature = "test-support"))]
+pub use relocation::{leaf_entry_for, read_routing_vector};
+#[cfg(any(test, feature = "test-support"))]
 pub use transitions::begin_merge;
 pub use transitions::{
     AtomicLeafMergePlan, AtomicLeafSplitPlan, ExposeOutcome, FinalizeMergeOutcome, FinalizeOutcome,

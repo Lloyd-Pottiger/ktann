@@ -43,8 +43,9 @@
 //!                        bytes16 child_digest when level > 1]
 //! 08 PartitionCentroid  [f32 LE; dim], f64 dispersion
 //! 09 ChildEntry         [f32 LE; dim], f64 dispersion
-//! 0a LeafEntry          [TypedValue; leaf_fields], [u8; 8 + dim] RaBitQ
+//! 0a LeafEntry          [TypedValue; leaf_fields], [u8; 20 + 8 * ceil(dim / 64)] sign code
 //! 0b PartitionSynopsis  sized16<FieldSynopsis>   (non-Tree-Key fields only)
+//! 0c LeafCenter         [u8; 8 + dim] absolute i8 RaBitQ encoding center
 //! 0d BuildState         sized<u8 source>, sized<u8 input_manifest>,
 //!                       u64 sample_items, u8 refinement_rounds,
 //!                       u8 phase, u64 epoch, bytes32 writer_token,
@@ -124,7 +125,7 @@ pub(crate) use data::TypedScalarRef;
 #[cfg(test)]
 pub(crate) use data::canonical_f64;
 #[doc(inline)]
-pub use entry::{ChildEntry, LeafEntry};
+pub use entry::{ChildEntry, LeafCenterValue, LeafEntry};
 #[doc(inline)]
 pub use manifest::{
     BloomParameters, IndexIdAllocator, IndexLifecycle, IndexManifest, IndexNameEntry,
@@ -182,6 +183,7 @@ const TAG_PARTITION_CENTROID: u8 = 0x08;
 const TAG_CHILD_ENTRY: u8 = 0x09;
 const TAG_LEAF_ENTRY: u8 = 0x0a;
 const TAG_PARTITION_SYNOPSIS: u8 = 0x0b;
+const TAG_LEAF_CENTER: u8 = 0x0c;
 const TAG_BUILD_STATE: u8 = 0x0d;
 const TAG_BUILD_WORKSPACE: u8 = 0x0f;
 const TAG_BUILD_UNIT: u8 = 0x10;
@@ -230,6 +232,8 @@ pub enum ValueKind {
     ChildDelta,
     /// A Leaf Entry envelope.
     LeafEntry,
+    /// A leaf's immutable encoding center.
+    LeafCenter,
     /// A Partition Synopsis.
     PartitionSynopsis,
     /// An empty persistent Structure Maintenance hint marker.
@@ -257,6 +261,7 @@ impl ValueKind {
             Self::ChildEntry => Some(TAG_CHILD_ENTRY),
             Self::ChildDelta => Some(TAG_CHILD_DELTA),
             Self::LeafEntry => Some(TAG_LEAF_ENTRY),
+            Self::LeafCenter => Some(TAG_LEAF_CENTER),
             Self::PartitionSynopsis => Some(TAG_PARTITION_SYNOPSIS),
             // Maintenance hints encode as a 0-byte empty payload with no tag byte.
             Self::MaintenanceHint => None,
@@ -304,6 +309,8 @@ pub enum PersistentValue {
     ChildDelta(ChildDelta),
     /// A Leaf Entry envelope.
     LeafEntry(LeafEntry),
+    /// A leaf's immutable encoding center.
+    LeafCenter(LeafCenterValue),
     /// A Partition Synopsis.
     PartitionSynopsis(PartitionSynopsis),
     /// An empty persistent Structure Maintenance hint marker (0-byte wire value).
@@ -333,6 +340,7 @@ impl PersistentValue {
             Self::ChildEntry(_) => ValueKind::ChildEntry,
             Self::ChildDelta(_) => ValueKind::ChildDelta,
             Self::LeafEntry(_) => ValueKind::LeafEntry,
+            Self::LeafCenter(_) => ValueKind::LeafCenter,
             Self::PartitionSynopsis(_) => ValueKind::PartitionSynopsis,
             Self::MaintenanceHint => ValueKind::MaintenanceHint,
         }
@@ -364,6 +372,7 @@ expect_variant!(expect_centroid, PartitionCentroid, PartitionCentroid);
 expect_variant!(expect_child_entry, ChildEntry, ChildEntry);
 expect_variant!(expect_graph_descriptor, GraphDescriptor, GraphDescriptor);
 expect_variant!(expect_synopsis, PartitionSynopsis, PartitionSynopsis);
+expect_variant!(expect_leaf_center, LeafCenter, LeafCenterValue);
 
 /// A canonical value codec, optionally bound to one supported Index Manifest.
 #[derive(Clone, Copy, Debug)]
@@ -455,6 +464,9 @@ impl<'a> ValueCodec<'a> {
             PersistentValue::LeafEntry(value) => {
                 entry::encode_leaf_entry(&mut encoder, self.require_manifest()?, value)?;
             }
+            PersistentValue::LeafCenter(value) => {
+                entry::encode_leaf_center(&mut encoder, self.require_manifest()?, value)?;
+            }
             PersistentValue::PartitionSynopsis(value) => {
                 synopsis::encode_partition_synopsis(&mut encoder, self.require_manifest()?, value)?;
             }
@@ -513,6 +525,17 @@ impl<'a> ValueCodec<'a> {
         let mut encoder = Encoder::new(ValueKind::LeafEntry);
         entry::encode_leaf_entry_parts(&mut encoder, manifest, leaf_fields, rabitq)?;
         Ok(Bytes::from(encoder.finish()?))
+    }
+
+    /// Encodes the canonical non-Tree-Key field bytes of a Leaf Entry, exactly
+    /// as [`LeafEntry::encoded_fields_slice`] returns them from a stored entry.
+    pub(crate) fn encode_leaf_fields(self, leaf_fields: &[Value]) -> Result<Vec<u8>> {
+        let manifest = self.require_manifest()?;
+        let mut encoder = Encoder::new(ValueKind::LeafEntry);
+        entry::encode_fields_only(&mut encoder, manifest, leaf_fields)?;
+        let mut bytes = encoder.finish()?;
+        bytes.remove(0);
+        Ok(bytes)
     }
 
     /// Decodes owned backend bytes and rejects every noncanonical byte.
@@ -595,6 +618,10 @@ impl<'a> ValueCodec<'a> {
                 PersistentValue::ChildDelta(authority::decode_child_delta(&mut decoder)?)
             }
             ValueKind::LeafEntry => PersistentValue::LeafEntry(entry::decode_leaf_entry(
+                &mut decoder,
+                self.require_manifest()?,
+            )?),
+            ValueKind::LeafCenter => PersistentValue::LeafCenter(entry::decode_leaf_center(
                 &mut decoder,
                 self.require_manifest()?,
             )?),
@@ -717,9 +744,9 @@ impl<'a> ValueCodec<'a> {
     }
 
     /// Decodes a canonical `LeafEntry` from a borrowed slice directly into
-    /// columnar non-Tree-Key buffers (`columns_out`) and `codes_out` in a
+    /// columnar non-Tree-Key buffers (`columns_out`) and `bits_out` in a
     /// single fused pass, validating its frame, non-Tree-Key typed fields,
-    /// canonical contiguous `i8` RaBitQ payload, and exact byte exhaustion
+    /// canonical sign-code payload (words appended to `bits_out`), and exact byte exhaustion
     /// without allocating intermediate `LeafEntry`, `Value`, or `String`
     /// buffers.
     pub(crate) fn decode_leaf_entry_into(
@@ -727,8 +754,8 @@ impl<'a> ValueCodec<'a> {
         bytes: impl AsRef<[u8]>,
         row: usize,
         columns_out: &mut crate::search::cache::LeafColumnsBuilder,
-        codes_out: &mut Vec<i8>,
-    ) -> Result<crate::search::rabitq::CodeHeader> {
+        bits_out: &mut Vec<u64>,
+    ) -> Result<crate::search::rabitq::SignFactors> {
         let manifest = self.require_manifest()?;
         let bytes = bytes.as_ref();
         let mut decoder = Decoder::framed(ValueKind::LeafEntry, bytes)?;
@@ -749,9 +776,21 @@ impl<'a> ValueCodec<'a> {
             return Err(corrupt());
         }
         let payload = decoder.take(expected_len)?;
-        let header = crate::search::rabitq::decode_into(payload, dimension, codes_out)?;
+        let factors = crate::search::rabitq::decode_into(payload, dimension, bits_out)?;
         decoder.finish()?;
-        Ok(header)
+        Ok(factors)
+    }
+
+    /// Decodes a canonical `LeafCenter` value read from a leaf-body range.
+    pub(crate) fn decode_leaf_center(
+        self,
+        bytes: Bytes,
+    ) -> Result<crate::search::rabitq::LeafCenter> {
+        let manifest = self.require_manifest()?;
+        let mut decoder = Decoder::framed(ValueKind::LeafCenter, bytes)?;
+        let value = entry::decode_leaf_center(&mut decoder, manifest)?;
+        decoder.finish()?;
+        Ok(value.into_center())
     }
 
     fn require_manifest(self) -> Result<&'a IndexManifest> {
@@ -780,6 +819,7 @@ const fn value_kind_for_key(key: &LogicalKey) -> ValueKind {
         LogicalKey::DrainHeader { .. } => ValueKind::DrainHeader,
         LogicalKey::Centroid { .. } => ValueKind::PartitionCentroid,
         LogicalKey::LeafEntry { .. } => ValueKind::LeafEntry,
+        LogicalKey::LeafCenter { .. } => ValueKind::LeafCenter,
         LogicalKey::ChildEntry { .. } => ValueKind::ChildEntry,
         LogicalKey::ChildDelta { .. } => ValueKind::ChildDelta,
         LogicalKey::MaintenanceHint { .. } => ValueKind::MaintenanceHint,
@@ -878,19 +918,19 @@ mod tests {
         assert_eq!(err.kind(), crate::api::ErrorKind::Corruption);
         assert_eq!(centroid_out, [0.25_f32, 0.75_f32]);
 
-        let code = crate::search::rabitq::ValidatedRaBitQ::quantize(&[1.0_f32, 0.5_f32])
+        let code = crate::search::rabitq::ValidatedRaBitQ::encode_origin(&[1.0_f32, 0.5_f32])
             .map(crate::search::rabitq::ValidatedRaBitQ::into_bytes)
             .unwrap();
         let leaf = LeafEntry::new([Value::Bool(false), Value::String("leaf".to_owned())], code);
         let encoded_leaf = codec.encode(&PersistentValue::LeafEntry(leaf)).unwrap();
         let mut columns =
             crate::search::cache::LeafColumnsBuilder::new(manifest.leaf_field_schemas(), 1);
-        let mut codes = Vec::new();
-        let header = codec
-            .decode_leaf_entry_into(encoded_leaf.as_slice(), 0, &mut columns, &mut codes)
+        let mut bits = Vec::new();
+        let factors = codec
+            .decode_leaf_entry_into(encoded_leaf.as_slice(), 0, &mut columns, &mut bits)
             .unwrap();
-        assert_eq!(codes.len(), 2);
-        assert!(header.scale > 0.0);
+        assert_eq!(bits.len(), 1);
+        assert!(factors.residual_norm > 0.0);
 
         // Zero-alloc validators match full decode and fail closed on corruption.
         codec

@@ -353,9 +353,10 @@ async fn every_budget_dimension_reports_exactly_its_own_exhaustion() {
     );
     runtime.shutdown().await.expect("shutdown");
 
-    // Exact rerank candidates are engine-sized (`max(16, k + ceil(k / 4))`)
-    // and reported observationally: with 80 tied vectors across two trees,
-    // search deterministically reranks 16 candidates for `k = 2`.
+    // Exact rerank candidates are the certified set and reported
+    // observationally: 80 tied vectors across two trees all tie with the
+    // certification threshold, so search deterministically reranks all 80
+    // for `k = 2`.
     let (_backend, runtime, index) = setup().await;
     let mut rows: Vec<Row> = Vec::new();
     for i in 0..40_u8 {
@@ -364,7 +365,8 @@ async fn every_budget_dimension_reports_exactly_its_own_exhaustion() {
     }
     insert_all(&index, &rows).await;
     let outcome = index.search(search_request(2)).await.expect("search");
-    assert_eq!(outcome.usage.exact_rerank_candidates, 16);
+    assert_eq!(outcome.usage.exact_rerank_candidates, 80);
+    assert!(!outcome.exhausted.exact_rerank_candidates);
     assert!(!outcome.exhausted.scanned_tree_keys);
     assert!(!outcome.exhausted.visited_partitions);
     assert_eq!(outcome.hits.len(), 2);
@@ -518,6 +520,28 @@ async fn a_draining_root_split_stays_searchable_with_exact_membership() {
     ];
     for (key, value) in writes {
         txn.put(key, value).await.expect("write topology");
+    }
+    // Split targets inherit the source's `LeafCenter`, so moved entries stay valid.
+    let root_center = txn
+        .get(LogicalKey::LeafCenter {
+            index: iid,
+            tree_key: key.clone(),
+            partition: pk(1),
+        })
+        .await
+        .expect("read root center")
+        .expect("root center exists");
+    for target in [pk(2), pk(3)] {
+        txn.put(
+            LogicalKey::LeafCenter {
+                index: iid,
+                tree_key: key.clone(),
+                partition: target,
+            },
+            root_center.clone(),
+        )
+        .await
+        .expect("inherit center");
     }
     for (row, target) in [(&rows[0], pk(2)), (&rows[2], pk(3))] {
         let id = Bytes::copy_from_slice(&row.0);
@@ -1807,7 +1831,8 @@ async fn warm_record_cache_skips_kv_record_reads_and_invalidates_on_mutations() 
     let query = || SearchRequest::new([1.0_f32, 0.0], 5).expect("request");
 
     // Cold search: 1 startup batch_get (Manifest + root Header), 1 leaf scan,
-    // 1 rerank record batch_get (16 candidates for k = 5).
+    // 1 rerank record batch_get (every certified candidate: the 1-bit bounds
+    // of these 2-dimensional vectors certify 16 of 20 for k = 5).
     backend.reset_operation_counts();
     let cold = index.search(query()).await.expect("cold search");
     let cold_ops = backend.operation_counts();
@@ -1982,7 +2007,28 @@ async fn receiving_split_and_draining_split_leaves_bypass_record_cache() {
         backend.hard_limits(),
         backend.admission_budget(),
     );
+    let root_center = write
+        .get(LogicalKey::LeafCenter {
+            index: iid,
+            tree_key: key.clone(),
+            partition: pk(1),
+        })
+        .await
+        .expect("read root center")
+        .expect("root center exists");
     let mut mutations = write.mutations();
+    for target in [pk(2), pk(3)] {
+        mutations
+            .put(
+                LogicalKey::LeafCenter {
+                    index: iid,
+                    tree_key: key.clone(),
+                    partition: target,
+                },
+                root_center.clone(),
+            )
+            .expect("inherit center");
+    }
     let entry_c = entries.pop().expect("c");
     let entry_b = entries.pop().expect("b");
     let _entry_a = entries.pop().expect("a");

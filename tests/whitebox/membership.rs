@@ -44,7 +44,7 @@ fn record(field: i64) -> VectorRecord {
 /// encoding of the zero vector (`8 + 1 = 9` bytes). Leaf Entries omit
 /// Tree Key fields (`k`) and store only non-Tree-Key fields (`a`).
 fn entry(field: i64) -> LeafEntry {
-    LeafEntry::new(vec![Value::I64(field)], Bytes::from_static(&[0; 9]))
+    LeafEntry::new(vec![Value::I64(field)], Bytes::from_static(&[0; 28]))
 }
 
 fn location(tree_key: &TreeKey, leaf: u64) -> RecordLocation {

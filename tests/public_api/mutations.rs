@@ -14,8 +14,8 @@ use ktann::runtime::Runtime;
 use ktann::storage::backend::{AdmissionBudget, Backend};
 use ktann::storage::keys::{LogicalKey, TreeKey};
 use ktann::storage::values::{
-    ChildDelta, ChildEntry, IndexLifecycle, IndexManifest, PartitionHeader, PartitionSynopsis,
-    PartitionTransition, PersistentValue,
+    ChildDelta, ChildEntry, IndexLifecycle, IndexManifest, LeafCenterValue, PartitionHeader,
+    PartitionSynopsis, PartitionTransition, PersistentValue,
 };
 use ktann::storage::{WriteLogicalTxn, tree_manifest};
 use tokio_util::sync::CancellationToken;
@@ -580,9 +580,47 @@ async fn seed_topology(
         backend.admission_budget(),
     );
     for (key, value) in entries {
+        stage_leaf_center(&mut txn, manifest, &key, &value).await;
         txn.put(key, value).await.expect("seed topology");
     }
     txn.commit().await.expect("commit topology");
+}
+
+/// Keeps a hand-staged partition's `LeafCenter` consistent with its Header:
+/// a level-1 Header gets an origin center; a higher level removes any stale one.
+async fn stage_leaf_center<T: ktann::storage::backend::WriteTxn>(
+    txn: &mut WriteLogicalTxn<'_, T>,
+    manifest: &IndexManifest,
+    key: &LogicalKey,
+    value: &PersistentValue,
+) {
+    let (
+        LogicalKey::Header {
+            index,
+            tree_key,
+            partition,
+        },
+        PersistentValue::PartitionHeader(header),
+    ) = (key, value)
+    else {
+        return;
+    };
+    let center_key = LogicalKey::LeafCenter {
+        index: *index,
+        tree_key: tree_key.clone(),
+        partition: *partition,
+    };
+    if header.level() == 1 {
+        let origin = vec![0.0; manifest.config().dimension()];
+        txn.put(
+            center_key,
+            PersistentValue::LeafCenter(LeafCenterValue::quantize(&origin).expect("center")),
+        )
+        .await
+        .expect("seed leaf center");
+    } else {
+        txn.delete(center_key).await.expect("drop leaf center");
+    }
 }
 
 /// Seeds the grown root shape for `bucket`: root PK 1 at level 2 with leaf
@@ -599,7 +637,7 @@ async fn seed_grown_tree(backend: &MemoryBackend, manifest: &IndexManifest, buck
         backend.hard_limits(),
         backend.admission_budget(),
     );
-    tree_manifest::create_tree(&mut txn, &key)
+    tree_manifest::create_tree(&mut txn, &key, &vec![0.0; manifest.config().dimension()])
         .await
         .expect("create tree");
     let mut seeded = vec![
@@ -611,6 +649,7 @@ async fn seed_grown_tree(backend: &MemoryBackend, manifest: &IndexManifest, buck
     ];
     populate_internal_digests(&mut seeded);
     for (key, value) in seeded {
+        stage_leaf_center(&mut txn, manifest, &key, &value).await;
         txn.put(key, value).await.expect("seed topology");
     }
     if manifest.has_synopsis() {

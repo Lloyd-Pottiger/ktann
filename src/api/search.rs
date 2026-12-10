@@ -437,6 +437,9 @@ pub struct SearchBudgetExhaustion {
     pub scanned_tree_keys: bool,
     /// Visited partition budget prevented eligible work.
     pub visited_partitions: bool,
+    /// The exact-rerank candidate cap dropped candidates that the approximate
+    /// bounds could not exclude from the nearest set.
+    pub exact_rerank_candidates: bool,
 }
 
 /// The bounded, deterministic result of approximate Search.

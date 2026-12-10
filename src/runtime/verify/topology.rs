@@ -26,6 +26,7 @@ use bytes::Bytes;
 use xxhash_rust::xxh3::Xxh3;
 
 use crate::api::{PartitionKey, VerifyIssueKind, typed_order};
+use crate::search::rabitq::LeafCenter;
 use crate::storage::keys::TreeKey;
 use crate::storage::values::{
     CHILD_DELTA_WINDOW, ChildEntry, DrainHeader, FieldSynopsis, IndexManifest, LeafEntry,
@@ -55,6 +56,8 @@ struct PartitionFacts {
     header: Option<PartitionHeader>,
     /// Transient `LogicalKey::Centroid` fingerprint, valid iff `ReceivingSplit`.
     centroid_fingerprint: Option<[u8; 16]>,
+    /// The decoded `LeafCenter`, present iff the partition is a leaf.
+    center: Option<LeafCenter>,
     /// The stored Synopsis, retained for the leaf conservatism check.
     synopsis: Option<PartitionSynopsis>,
     /// The split-drain sidecar Header, valid iff level-1 `ReceivingSplit`.
@@ -82,6 +85,7 @@ impl PartitionFacts {
             partition,
             header: None,
             centroid_fingerprint: None,
+            center: None,
             synopsis: None,
             drain_header: None,
             drain_synopsis: None,
@@ -243,6 +247,20 @@ impl TopologyLedger {
         }
     }
 
+    /// Notes one decoded `LeafCenter`, which must precede the leaf's entries.
+    pub(super) fn absorb_leaf_center(
+        &mut self,
+        cx: &mut Context<'_>,
+        tree_key: &TreeKey,
+        partition: PartitionKey,
+        center: LeafCenter,
+    ) {
+        self.open_partition(cx, tree_key, partition);
+        if let Some(facts) = self.current_facts() {
+            facts.center = Some(center);
+        }
+    }
+
     /// Notes one decoded Leaf Entry: counts it, expands the recomputed
     /// Synopsis lower bound, and joins it against the record ledger.
     pub(super) fn absorb_leaf_entry(
@@ -281,7 +299,8 @@ impl TopologyLedger {
                 );
             }
         }
-        records.join_leaf_entry(cx, tree_key, partition, id, item.raw_value);
+        let center = self.current_facts().and_then(|facts| facts.center.as_ref());
+        records.join_leaf_entry(cx, tree_key, partition, id, item.raw_value, center);
     }
 
     /// Notes one decoded Child Entry: counts it, folds its homomorphic digest,
@@ -471,6 +490,15 @@ impl TreeWalk {
             if header.validate_for_partition(partition).is_err() {
                 cx.issue(
                     VerifyIssueKind::InvalidEncoding,
+                    Some(&self.tree_key),
+                    Some(partition),
+                    None,
+                );
+            }
+            // `LeafCenter` exists if and only if the partition is a leaf.
+            if facts.center.is_some() != (header.level() == 1) {
+                cx.issue(
+                    VerifyIssueKind::Reachability,
                     Some(&self.tree_key),
                     Some(partition),
                     None,
