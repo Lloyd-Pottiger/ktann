@@ -15,12 +15,12 @@ use ktann::storage::backend::{AdmissionBudget, Backend};
 use ktann::storage::keys::{LogicalKey, TreeKey};
 use ktann::storage::values::{
     ChildDelta, ChildEntry, IndexLifecycle, IndexManifest, LeafCenterValue, PartitionHeader,
-    PartitionSynopsis, PartitionTransition, PersistentValue,
+    PartitionSynopsis, PartitionTransition, PersistentValue, StoredHeader,
 };
 use ktann::storage::{WriteLogicalTxn, tree_manifest};
 use tokio_util::sync::CancellationToken;
 
-use crate::support::builders::{pk, tree_key};
+use crate::support::builders::{header_entries, pk, put_seed, tree_key};
 use crate::support::topology_probe::{
     header_of, leaf_member_ids, location_of, populate_internal_digests, sync_internal_digests,
 };
@@ -516,18 +516,14 @@ fn header_entry(
     partition: PartitionKey,
     level: u32,
     count: u32,
-) -> (LogicalKey, PersistentValue) {
+) -> Vec<(LogicalKey, PersistentValue)> {
     let parent_hint = (partition.get() != 1).then_some(pk(1));
-    (
-        LogicalKey::Header {
-            index,
-            tree_key: tree_key.clone(),
-            partition,
-        },
-        PersistentValue::PartitionHeader(
-            PartitionHeader::new(level, count, 0, parent_hint, PartitionTransition::Ready)
-                .expect("header"),
-        ),
+    header_entries(
+        index,
+        tree_key,
+        partition,
+        PartitionHeader::new(level, count, 0, parent_hint, PartitionTransition::Ready)
+            .expect("header"),
     )
 }
 
@@ -581,7 +577,7 @@ async fn seed_topology(
     );
     for (key, value) in entries {
         stage_leaf_center(&mut txn, manifest, &key, &value).await;
-        txn.put(key, value).await.expect("seed topology");
+        put_seed(&mut txn, key, value).await;
     }
     txn.commit().await.expect("commit topology");
 }
@@ -640,17 +636,20 @@ async fn seed_grown_tree(backend: &MemoryBackend, manifest: &IndexManifest, buck
     tree_manifest::create_tree(&mut txn, &key, &vec![0.0; manifest.config().dimension()])
         .await
         .expect("create tree");
-    let mut seeded = vec![
+    let mut seeded: Vec<_> = [
         header_entry(index, &key, pk(1), 2, 2),
         header_entry(index, &key, pk(2), 1, 0),
         header_entry(index, &key, pk(3), 1, 0),
-        edge_entry(index, &key, pk(1), pk(2), 0.0),
-        edge_entry(index, &key, pk(1), pk(3), 10.0),
-    ];
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    seeded.push(edge_entry(index, &key, pk(1), pk(2), 0.0));
+    seeded.push(edge_entry(index, &key, pk(1), pk(3), 10.0));
     populate_internal_digests(&mut seeded);
     for (key, value) in seeded {
         stage_leaf_center(&mut txn, manifest, &key, &value).await;
-        txn.put(key, value).await.expect("seed topology");
+        put_seed(&mut txn, key, value).await;
     }
     if manifest.has_synopsis() {
         for partition in [pk(2), pk(3)] {
@@ -667,7 +666,7 @@ async fn deepen_tree(backend: &MemoryBackend, manifest: &IndexManifest, bucket: 
     let key = tree_key(bucket);
     let index = manifest.logical_index_id();
     let pk = |value: u64| PartitionKey::new(value).expect("valid partition key");
-    let mut entries = vec![
+    let mut entries: Vec<_> = [
         header_entry(index, &key, pk(1), 3, 2),
         header_entry(index, &key, pk(2), 2, 2),
         header_entry(index, &key, pk(3), 2, 2),
@@ -675,11 +674,16 @@ async fn deepen_tree(backend: &MemoryBackend, manifest: &IndexManifest, bucket: 
         header_entry(index, &key, pk(5), 1, 0),
         header_entry(index, &key, pk(6), 1, 0),
         header_entry(index, &key, pk(7), 1, 0),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    entries.extend([
         edge_entry(index, &key, pk(2), pk(4), 0.0),
         edge_entry(index, &key, pk(2), pk(5), 1.0),
         edge_entry(index, &key, pk(3), pk(6), 10.0),
         edge_entry(index, &key, pk(3), pk(7), 11.0),
-    ];
+    ]);
     if manifest.has_synopsis() {
         for partition in [pk(4), pk(5), pk(6), pk(7)] {
             entries.push(synopsis_entry(manifest, &key, partition));
@@ -701,13 +705,16 @@ async fn widen_tree(backend: &MemoryBackend, manifest: &IndexManifest, bucket: i
     let key = tree_key(bucket);
     let index = manifest.logical_index_id();
     let pk = |value: u64| PartitionKey::new(value).expect("valid partition key");
-    let mut entries = vec![
+    let mut entries: Vec<_> = [
         header_entry(index, &key, pk(1), 3, 2),
         header_entry(index, &key, pk(2), 2, BODY_CHILDREN as u32),
         header_entry(index, &key, pk(3), 2, BODY_CHILDREN as u32),
-        edge_entry(index, &key, pk(1), pk(2), 0.0),
-        edge_entry(index, &key, pk(1), pk(3), 1_000.0),
-    ];
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    entries.push(edge_entry(index, &key, pk(1), pk(2), 0.0));
+    entries.push(edge_entry(index, &key, pk(1), pk(3), 1_000.0));
     for i in 0..BODY_CHILDREN {
         entries.push(edge_entry(index, &key, pk(2), pk(1_000 + i), i as f32));
         entries.push(edge_entry(
@@ -722,7 +729,7 @@ async fn widen_tree(backend: &MemoryBackend, manifest: &IndexManifest, bucket: i
     // those need the full write-accepting seed.
     for i in 0..=8_u64 {
         for leaf in [pk(1_000 + i), pk(2_000 + i)] {
-            entries.push(header_entry(index, &key, leaf, 1, 0));
+            entries.extend(header_entry(index, &key, leaf, 1, 0));
             if manifest.has_synopsis() {
                 entries.push(synopsis_entry(manifest, &key, leaf));
             }
@@ -766,31 +773,29 @@ async fn batched_inserts_share_routing_and_apply_writes_once() {
     assert_eq!(outcomes.len(), N);
 
     let counts = backend.operation_counts();
-    // One grouped descent for the whole batch: one point read for the steady-state
-    // root Header (skipping Tree Manifest), one plain batched Header read for both
-    // Ready leaves (skipping State reads under ADR 0019 and keeping all descent
-    // authority reads unlocked), and one standalone Child Entry scan for the
-    // single root body, independent of the batch size.
-    assert_eq!(counts.get, 1, "steady-state root Header read: {counts:?}");
-    assert_eq!(counts.batch_get, 1, "batched leaf Header read: {counts:?}");
+    // One point read validates the Manifest. One grouped descent for the
+    // whole batch reads the steady-state root view (Header and Leaf Counter,
+    // skipping Tree Manifest), one batched view read for both Ready leaves
+    // (keeping all descent authority reads unprotected), and one standalone
+    // Child Entry scan for the single root body; one coalesced snapshot batch
+    // then warms validation and membership keys. All are independent of the
+    // batch size.
+    assert_eq!(counts.get, 1, "Manifest read: {counts:?}");
+    assert_eq!(
+        counts.batch_get, 3,
+        "root, leaf, and warm batches: {counts:?}"
+    );
     assert_eq!(counts.scan, 1, "single-body root scan: {counts:?}");
     assert_eq!(counts.batch_scan, 0, "batched scan rounds: {counts:?}");
     // The whole attempt lands in one backend write call: every record-group
     // write plus one Header and one changed Synopsis per touched leaf join
     // the single deferred apply.
     assert_eq!(counts.batch_mutate, 1, "one write call: {counts:?}");
-    // The Manifest validation is the only update-protected point read: every
-    // membership read rides one coalesced batch — routed leaf Headers, incoming
-    // edges, record-group checks, Leaf Entries, and leaf Synopses — and is
-    // re-read from the transaction-local cache.
-    assert_eq!(
-        counts.get_for_update, 1,
-        "point reads independent of N: {counts:?}"
-    );
-    assert_eq!(
-        counts.batch_get_for_update, 1,
-        "single coalesced validation + membership prefetch batch: {counts:?}"
-    );
+    // Conflicts are established by I/O-free protection of exactly the keys
+    // the outcome depends on (the Manifest, routed leaf structure, incoming
+    // edges, and Record IDs), never by additional reads; leaf counts change
+    // through commutative adds.
+    assert!(counts.protect >= 1, "protected keys: {counts:?}");
 
     // All records, including a partial routing group, land in the correct leaf.
     assert_eq!(
@@ -861,14 +866,13 @@ async fn batched_routing_reads_authority_once_per_tree_level() {
         .expect("batch insert");
 
     let counts = backend.operation_counts();
-    // The route reads the root Header in one point read (skipping steady-state
-    // Tree Manifest) and both level-two and level-one candidates as two batched
+    // The route reads the root view in one batch (skipping steady-state Tree
+    // Manifest) and both level-two and level-one candidates as two batched
     // authority waves, followed by one coalesced validation + membership batch.
-    assert_eq!(counts.get, 1, "root Header read: {counts:?}");
-    assert_eq!(counts.batch_get, 2, "authority waves: {counts:?}");
+    assert_eq!(counts.get, 1, "Manifest read: {counts:?}");
     assert_eq!(
-        counts.batch_get_for_update, 1,
-        "coalesced validation + membership batch: {counts:?}"
+        counts.batch_get, 4,
+        "root view, two authority waves, and warm batch: {counts:?}"
     );
     // The single-body root wave uses one standalone scan, and the two-body
     // level-two wave scans both bodies in one batched lockstep round instead
@@ -975,12 +979,13 @@ async fn batched_upserts_read_locations_in_one_call() {
         vec![MutationOutcome::Upserted { replaced: true }; N]
     );
 
-    // One hoisted batched update-protected read loads every item's Record and
-    // Location pair to decide insert versus replace, and a second coalesced
-    // batch warms routed leaf validation and every remaining membership key;
-    // the membership operations re-read from the transaction-local cache.
+    // One hoisted batched read loads every item's Record and Location pair to
+    // decide insert versus replace, the descent reads the leaf root's view,
+    // and a coalesced batch warms routed leaf validation and every remaining
+    // membership key; the membership operations re-read from the
+    // transaction-local cache.
     let counts = backend.operation_counts();
-    assert_eq!(counts.batch_get_for_update, 2, "batched reads: {counts:?}");
+    assert_eq!(counts.batch_get, 3, "batched reads: {counts:?}");
 
     for i in 0..N as u8 {
         let stored = index
@@ -1034,12 +1039,12 @@ async fn batched_deletes_read_membership_in_bounded_calls() {
 
     let counts = backend.operation_counts();
     // One prefetch batch warms every Record/Location pair and a second warms
-    // the Leaf Entries and leaf Headers of the records that exist (the absent
+    // the Leaf Entries and leaf views of the records that exist (the absent
     // Record ID contributes no leaf key); the per-item delete checks are then
     // cache hits.
-    assert_eq!(counts.batch_get_for_update, 2, "batched reads: {counts:?}");
+    assert_eq!(counts.batch_get, 2, "batched reads: {counts:?}");
     // The Manifest validation is the only remaining point read.
-    assert_eq!(counts.get_for_update, 1, "point reads: {counts:?}");
+    assert_eq!(counts.get, 1, "point reads: {counts:?}");
     for i in 0..N as u8 {
         assert_record_absent(&index, &rid(i)).await;
     }
@@ -1145,10 +1150,8 @@ async fn batched_routing_scans_each_split_family_body_once() {
         let key = tree_key(1);
         let id = manifest.logical_index_id();
         let pk = |value| PartitionKey::new(value).expect("partition");
-        let mut entries = vec![
-            header_entry(id, &key, pk(1), 3, 3),
-            edge_entry(id, &key, pk(1), pk(8), 20.0),
-        ];
+        let mut entries = header_entry(id, &key, pk(1), 3, 3);
+        entries.push(edge_entry(id, &key, pk(1), pk(8), 20.0));
         for (partition, count, transition) in [
             (
                 pk(2),
@@ -1175,9 +1178,9 @@ async fn batched_routing_scans_each_split_family_body_once() {
                     tree_key: key.clone(),
                     partition,
                 },
-                PersistentValue::PartitionHeader(
+                PersistentValue::PartitionHeader(StoredHeader::from(
                     PartitionHeader::new(2, count, 0, Some(pk(1)), transition).expect("header"),
-                ),
+                )),
             ));
         }
         // Faraway children force three scan pages without changing the
@@ -1188,10 +1191,8 @@ async fn batched_routing_scans_each_split_family_body_once() {
                 (pk(2), pk(1_000 + u64::from(offset))),
                 (pk(3), pk(2_000 + u64::from(offset))),
             ] {
-                entries.extend([
-                    edge_entry(id, &key, parent, child, 1_000.0 + offset as f32),
-                    header_entry(id, &key, child, 1, 0),
-                ]);
+                entries.push(edge_entry(id, &key, parent, child, 1_000.0 + offset as f32));
+                entries.extend(header_entry(id, &key, child, 1, 0));
                 if manifest.has_synopsis() {
                     entries.push(synopsis_entry(&manifest, &key, child));
                 }
@@ -1316,10 +1317,10 @@ async fn write_routing_cache_reuses_only_matching_committed_bodies() {
                     tree_key: key.clone(),
                     partition: pk(1),
                 },
-                PersistentValue::PartitionHeader(
+                PersistentValue::PartitionHeader(StoredHeader::from(
                     PartitionHeader::new(2, 3, 1, None, PartitionTransition::Ready)
                         .expect("header"),
-                ),
+                )),
             ),
             (
                 LogicalKey::ChildDelta {
@@ -1332,9 +1333,9 @@ async fn write_routing_cache_reuses_only_matching_committed_bodies() {
                     ChildDelta::new(vec![pk(4)], Vec::new()).expect("child delta"),
                 ),
             ),
-            header_entry(id, &key, pk(4), 1, 0),
             edge_entry(id, &key, pk(1), pk(4), 20.0),
         ];
+        update_entries.extend(header_entry(id, &key, pk(4), 1, 0));
         if manifest.has_synopsis() {
             update_entries.push(synopsis_entry(&manifest, &key, pk(4)));
         }

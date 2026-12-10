@@ -570,6 +570,7 @@ async fn scan_validation_slice<B: Backend>(
                             | LogicalKey::Payload { .. }
                             | LogicalKey::TreeManifest { .. }
                             | LogicalKey::Header { .. }
+                            | LogicalKey::LeafCounter { .. }
                             | LogicalKey::Synopsis { .. }
                             | LogicalKey::LeafCenter { .. }
                             | LogicalKey::LeafEntry { .. }

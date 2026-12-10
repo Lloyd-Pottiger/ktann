@@ -53,11 +53,94 @@ use crate::api::{Error, ErrorKind, LogicalIndexId, PartitionKey, Result};
 use crate::storage::backend::WriteTxn;
 use crate::storage::keys::{LogicalKey, TreeKey};
 use crate::storage::values::{
-    CHILD_DELTA_WINDOW, ChildDelta, PartitionHeader, PersistentValue, expect_header,
+    CHILD_DELTA_WINDOW, ChildDelta, LeafCounterDelta, PartitionHeader, PersistentValue,
+    expect_leaf_counter, expect_stored_header,
 };
 use crate::storage::{LogicalReader, MutationBuilder, WriteLogicalTxn};
 
-/// Reads one partition's single-key [`PartitionHeader`] authority from `reader`,
+/// How a write transaction's Header read fences concurrent writers.
+///
+/// The two differ only for leaves, whose membership count and cache epoch live
+/// in a separate `LeafCounter` that membership changes update commutatively.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Fence {
+    /// Protects the `Header` only: aborts on a concurrent topology transition
+    /// of the partition, but not on a concurrent membership change.
+    Structure,
+    /// Also protects a leaf's `LeafCounter`: aborts on any concurrent
+    /// membership change, so the returned count and epoch stay exact.
+    Exact,
+}
+
+/// The `Header` and `LeafCounter` keys of one partition, in key order.
+pub fn header_keys(
+    index: LogicalIndexId,
+    tree_key: &TreeKey,
+    partition: PartitionKey,
+) -> [LogicalKey; 2] {
+    [
+        LogicalKey::Header {
+            index,
+            tree_key: tree_key.clone(),
+            partition,
+        },
+        LogicalKey::LeafCounter {
+            index,
+            tree_key: tree_key.clone(),
+            partition,
+        },
+    ]
+}
+
+/// The `LeafCounter` key of one leaf.
+pub(crate) fn leaf_counter_key(
+    index: LogicalIndexId,
+    tree_key: &TreeKey,
+    partition: PartitionKey,
+) -> LogicalKey {
+    LogicalKey::LeafCounter {
+        index,
+        tree_key: tree_key.clone(),
+        partition,
+    }
+}
+
+/// Fixture rows persisting `header` as one partition's complete authority
+/// view: its `Header` and, for a leaf, its `LeafCounter`.
+#[cfg(test)]
+pub(crate) fn header_entries(
+    index: LogicalIndexId,
+    tree_key: &TreeKey,
+    partition: PartitionKey,
+    header: PartitionHeader,
+) -> Vec<(LogicalKey, PersistentValue)> {
+    let [header_key, counter_key] = header_keys(index, tree_key, partition);
+    let (stored, counter) = header.into_stored();
+    let mut entries = vec![(header_key, PersistentValue::PartitionHeader(stored))];
+    if let Some(counter) = counter {
+        entries.push((counter_key, PersistentValue::LeafCounter(counter)));
+    }
+    entries
+}
+
+/// Combines one partition's typed `Header` and `LeafCounter` reads into its
+/// complete authority view, `None` when the partition does not exist.
+///
+/// A leaf without its counter, a counter without a leaf `Header`, or an
+/// internal partition with a counter is Corruption.
+pub fn compose_header(
+    header: Option<PersistentValue>,
+    counter: Option<PersistentValue>,
+) -> Result<Option<PartitionHeader>> {
+    let counter = expect_leaf_counter(counter)?;
+    match expect_stored_header(header)? {
+        Some(header) => header.with_counter(counter).map(Some),
+        None if counter.is_none() => Ok(None),
+        None => Err(corrupt()),
+    }
+}
+
+/// Reads one partition's complete [`PartitionHeader`] view from `reader`,
 /// returning `None` when the partition does not exist.
 pub(crate) async fn read_header_opt<R: LogicalReader>(
     reader: &mut R,
@@ -65,18 +148,65 @@ pub(crate) async fn read_header_opt<R: LogicalReader>(
     tree_key: &TreeKey,
     partition: PartitionKey,
 ) -> Result<Option<PartitionHeader>> {
-    expect_header(
-        reader
-            .get(LogicalKey::Header {
-                index,
-                tree_key: tree_key.clone(),
-                partition,
-            })
-            .await?,
-    )
+    let mut values = reader
+        .batch_get(header_keys(index, tree_key, partition).into())
+        .await?
+        .into_iter();
+    let (Some(header), Some(counter)) = (values.next(), values.next()) else {
+        return Err(Error::new(ErrorKind::Backend));
+    };
+    compose_header(header, counter)
 }
 
-/// Reads one partition's single-key [`PartitionHeader`] authority from `reader`,
+/// Reads the complete [`PartitionHeader`] views of `partitions` from `reader`
+/// in one batch (each `Header` with its adjacent `LeafCounter`), `None` for
+/// absent partitions.
+pub(crate) async fn read_headers<R: LogicalReader>(
+    reader: &mut R,
+    index: LogicalIndexId,
+    tree_key: &TreeKey,
+    partitions: &[PartitionKey],
+) -> Result<Vec<Option<PartitionHeader>>> {
+    let keys: Vec<LogicalKey> = partitions
+        .iter()
+        .flat_map(|&partition| header_keys(index, tree_key, partition))
+        .collect();
+    let values = reader.batch_get(keys).await?;
+    if values.len() != partitions.len() * 2 {
+        return Err(Error::new(ErrorKind::Backend));
+    }
+    let mut values = values.into_iter();
+    let mut headers = Vec::with_capacity(partitions.len());
+    while let (Some(header), Some(counter)) = (values.next(), values.next()) {
+        headers.push(compose_header(header, counter)?);
+    }
+    Ok(headers)
+}
+
+/// Reads the complete [`PartitionHeader`] views of `partitions` across any
+/// trees from `reader` in one batch, `None` for absent partitions.
+pub(crate) async fn read_views<R: LogicalReader>(
+    reader: &mut R,
+    index: LogicalIndexId,
+    partitions: &[(TreeKey, PartitionKey)],
+) -> Result<Vec<Option<PartitionHeader>>> {
+    let keys: Vec<LogicalKey> = partitions
+        .iter()
+        .flat_map(|(tree_key, partition)| header_keys(index, tree_key, *partition))
+        .collect();
+    let values = reader.batch_get(keys).await?;
+    if values.len() != partitions.len() * 2 {
+        return Err(Error::new(ErrorKind::Backend));
+    }
+    let mut values = values.into_iter();
+    let mut views = Vec::with_capacity(partitions.len());
+    while let (Some(header), Some(counter)) = (values.next(), values.next()) {
+        views.push(compose_header(header, counter)?);
+    }
+    Ok(views)
+}
+
+/// Reads one partition's complete [`PartitionHeader`] view from `reader`,
 /// failing closed with [`ErrorKind::Corruption`] when absent.
 pub(crate) async fn read_header<R: LogicalReader>(
     reader: &mut R,
@@ -89,22 +219,125 @@ pub(crate) async fn read_header<R: LogicalReader>(
         .ok_or_else(corrupt)
 }
 
-/// Reads one partition's single-key [`PartitionHeader`] authority with update
-/// protection, returning `None` when the partition does not exist.
+/// Reads one partition's complete [`PartitionHeader`] view and protects it
+/// per `fence`, returning `None` when the partition does not exist (its
+/// `Header` stays protected, so a concurrent creation aborts the commit).
 pub async fn header_for_update<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
     index: LogicalIndexId,
     tree_key: &TreeKey,
     partition: PartitionKey,
+    fence: Fence,
 ) -> Result<Option<PartitionHeader>> {
-    expect_header(
-        txn.get_for_update(LogicalKey::Header {
+    let [header_key, counter_key] = header_keys(index, tree_key, partition);
+    let mut values = txn
+        .batch_get(vec![header_key.clone(), counter_key.clone()])
+        .await?
+        .into_iter();
+    let (Some(header), Some(counter)) = (values.next(), values.next()) else {
+        return Err(Error::new(ErrorKind::Backend));
+    };
+    let header = compose_header(header, counter)?;
+    let exact_leaf = fence == Fence::Exact && header.is_some_and(|header| header.level() == 1);
+    if exact_leaf {
+        txn.protect(&[header_key, counter_key])?;
+    } else {
+        txn.protect(&[header_key])?;
+    }
+    Ok(header)
+}
+
+/// Stages a newly created partition's complete authority: its `Header` and,
+/// for a leaf, its initial `LeafCounter`.
+pub(crate) fn stage_created_header(
+    mutations: &mut MutationBuilder<'_>,
+    index: LogicalIndexId,
+    tree_key: &TreeKey,
+    partition: PartitionKey,
+    header: PartitionHeader,
+) -> Result<()> {
+    let (stored, counter) = header.into_stored();
+    let [header_key, counter_key] = header_keys(index, tree_key, partition);
+    mutations.put(header_key, PersistentValue::PartitionHeader(stored))?;
+    if let Some(counter) = counter {
+        mutations.put(counter_key, PersistentValue::LeafCounter(counter))?;
+    }
+    Ok(())
+}
+
+/// Stages an existing partition's updated `Header`.
+///
+/// For a leaf only the structure is written, never its `LeafCounter`, so
+/// concurrent commutative membership changes are preserved; an internal
+/// partition's `Header` carries its complete authority.
+pub(crate) fn stage_header(
+    mutations: &mut MutationBuilder<'_>,
+    index: LogicalIndexId,
+    tree_key: &TreeKey,
+    partition: PartitionKey,
+    header: PartitionHeader,
+) -> Result<()> {
+    let (stored, _) = header.into_stored();
+    mutations.put(
+        LogicalKey::Header {
             index,
             tree_key: tree_key.clone(),
             partition,
-        })
-        .await?,
+        },
+        PersistentValue::PartitionHeader(stored),
     )
+}
+
+/// Stages one commutative membership change of a leaf's `LeafCounter`
+/// without marking its `MaintenanceHint`.
+///
+/// Only for leaves whose actionability no concurrent writer can hide: a
+/// split or merge source (hinted for its whole transition) and a split target
+/// (whose promotion fences the source count every drain batch changes).
+/// Every other counter change uses [`stage_marked_leaf_delta`].
+pub(crate) fn stage_leaf_delta(
+    mutations: &mut MutationBuilder<'_>,
+    index: LogicalIndexId,
+    tree_key: &TreeKey,
+    partition: PartitionKey,
+    delta: LeafCounterDelta,
+) -> Result<()> {
+    mutations.add_leaf_counter(leaf_counter_key(index, tree_key, partition), delta)
+}
+
+/// Stages one commutative membership change of a leaf's `LeafCounter`
+/// together with the leaf's `MaintenanceHint`.
+///
+/// The writer does not protect the counter, so concurrent changes may make
+/// the leaf actionable without any writer observing it. Marking every such
+/// change keeps the hint set a superset of the actionable leaves at every
+/// commit; hint scans confirm marked leaves against their exact counts and
+/// clear stale hints in batches.
+pub(crate) fn stage_marked_leaf_delta(
+    mutations: &mut MutationBuilder<'_>,
+    index: LogicalIndexId,
+    tree_key: &TreeKey,
+    partition: PartitionKey,
+    delta: LeafCounterDelta,
+) -> Result<()> {
+    if delta.is_empty() {
+        return Ok(());
+    }
+    stage_leaf_delta(mutations, index, tree_key, partition, delta)?;
+    crate::storage::maintenance_hints::stage_put(mutations, index, tree_key, partition)
+}
+
+/// Stages point deletes of a partition's `Header` and `LeafCounter`.
+pub(crate) fn stage_header_delete(
+    mutations: &mut MutationBuilder<'_>,
+    index: LogicalIndexId,
+    tree_key: &TreeKey,
+    partition: PartitionKey,
+) -> Result<()> {
+    for key in header_keys(index, tree_key, partition) {
+        mutations.delete(key)?;
+    }
+    Ok(())
 }
 
 /// Stages one internal partition's key-only `ChildDelta` at `epoch` (`>= 1`)

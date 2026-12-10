@@ -125,8 +125,12 @@ A conservative leaf-level summary over synopsis-tracked non-Tree-Key fields that
 _Avoid_: Exact filter, statistics hint
 
 **Partition Header**:
-Small mutable operational metadata recording a partition's level, exact entry count, monotonic cache epoch, advisory parent hint, inline transition state, and internal child-membership and graph-freshness metadata.
+Small mutable operational metadata recording a partition's structure (level, advisory parent hint, inline transition state), exact entry count, and monotonic cache epoch, plus internal child-membership and graph-freshness metadata. Only Structure Maintenance changes a partition's structure; a Leaf Partition's count and epoch live in its Leaf Counter.
 _Avoid_: Weak count hint, separate state key
+
+**Leaf Counter**:
+The part of a Leaf Partition's Partition Header holding its exact entry count and cache epoch, changed only by commutative additions so concurrent membership changes to one leaf never conflict.
+_Avoid_: Approximate count, sharded counter
 
 **Partition Cache**:
 A runtime-owned, byte-bounded cache of snapshot-epoch-validated decoded partition bodies, persisted synopses, and validated `Ready`-leaf record vectors.
@@ -137,7 +141,7 @@ A background worker that advances Structure Maintenance.
 _Avoid_: Maintenance owner, leader
 
 **Maintenance Hint**:
-An advisory index-scoped key maintained atomically with actionable Header transitions so Fixup Workers recover pending maintenance without search-time writes.
+An advisory index-scoped key present on every actionable partition: topology transitions maintain it, every membership change that does not fence the exact count marks it, and Structure Maintenance clears it only after revalidating exact state, so Fixup Workers recover pending maintenance without search-time writes.
 _Avoid_: Durable job queue, lease
 
 **Demand-Driven Maintenance**:

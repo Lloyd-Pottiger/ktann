@@ -29,8 +29,8 @@
 //! - [`VerifyIssueKind::InvalidEncoding`]: a key or value fails canonical
 //!   decoding, or a complete graph fails source/topology validation.
 //! - [`VerifyIssueKind::Reachability`]: a required object is missing (a
-//!   partition Header, a leaf's Synopsis, a `ReceivingSplit` target's
-//!   transient Centroid or DrainHeader, a tree root, an edge target, the
+//!   partition Header, a leaf's Leaf Counter or Synopsis, a `ReceivingSplit`
+//!   target's transient Centroid, a tree root, an edge target, the
 //!   allocator) or an unowned object exists (a partition without a Tree
 //!   Manifest, an unreachable partition, an internal partition's Synopsis, a
 //!   stray Centroid outside `ReceivingSplit`, an illegal transition reference).
@@ -59,7 +59,9 @@ use crate::observe::metrics;
 use crate::storage::backend::{Backend, ReadOps, ScanItem, ScanLimits};
 use crate::storage::keys::{self, KeyRange, LogicalKey, TreeKey, tree_key_hash};
 use crate::storage::maintenance_hints;
-use crate::storage::values::{IndexManifest, PartitionState, PersistentValue, ValueCodec};
+use crate::storage::values::{
+    IndexManifest, PartitionState, PersistentValue, StoredHeader, ValueCodec,
+};
 
 use super::OperationContext;
 use super::reads::open_validated_read;
@@ -221,18 +223,10 @@ impl<'m> Context<'m> {
                     .entry(header.level())
                     .or_default();
                 *count = count.saturating_add(1);
-                let entries = self
-                    .topology
-                    .entries_by_level
-                    .entry(header.level())
-                    .or_default();
-                *entries = entries.saturating_add(u64::from(header.entry_count()));
-                let maximum = self
-                    .topology
-                    .max_entries_by_level
-                    .entry(header.level())
-                    .or_default();
-                *maximum = (*maximum).max(header.entry_count());
+                // A leaf's count arrives with its Leaf Counter.
+                if let StoredHeader::Internal(header) = header {
+                    self.note_entries(header.level(), header.entry_count());
+                }
                 let states = &mut self.topology.partition_states;
                 let count = match header.state() {
                     PartitionState::Ready => &mut states.ready,
@@ -242,8 +236,11 @@ impl<'m> Context<'m> {
                 };
                 *count = count.saturating_add(1);
             }
-            PersistentValue::DrainHeader(_)
-            | PersistentValue::PartitionSynopsis(_)
+            PersistentValue::LeafCounter(counter) => {
+                self.counts.partitions = self.counts.partitions.saturating_add(1);
+                self.note_entries(1, u32::try_from(counter.entry_count()).unwrap_or(u32::MAX));
+            }
+            PersistentValue::PartitionSynopsis(_)
             | PersistentValue::PartitionCentroid(_)
             | PersistentValue::LeafCenter(_) => {
                 self.counts.partitions = self.counts.partitions.saturating_add(1);
@@ -255,18 +252,12 @@ impl<'m> Context<'m> {
         }
     }
 
-    /// Adds a level-1 `ReceivingSplit` leaf's Drain Header entry count into
-    /// the per-level topology totals once both Header and Drain Header are read.
-    pub(super) fn note_drain_entries(
-        &mut self,
-        level: u32,
-        header_entries: u32,
-        drain_entries: u32,
-    ) {
-        let entries = self.topology.entries_by_level.entry(level).or_default();
-        *entries = entries.saturating_add(u64::from(drain_entries));
+    /// Adds one partition's entry count into the per-level topology totals.
+    fn note_entries(&mut self, level: u32, entries: u32) {
+        let total = self.topology.entries_by_level.entry(level).or_default();
+        *total = total.saturating_add(u64::from(entries));
         let maximum = self.topology.max_entries_by_level.entry(level).or_default();
-        *maximum = (*maximum).max(header_entries.saturating_add(drain_entries));
+        *maximum = (*maximum).max(entries);
     }
 
     /// Counts a Header whose durable state can advance Structure Maintenance.
@@ -420,9 +411,8 @@ async fn process_item<B: Backend>(
         key,
         LogicalKey::TreeManifest { .. }
             | LogicalKey::Header { .. }
+            | LogicalKey::LeafCounter { .. }
             | LogicalKey::Synopsis { .. }
-            | LogicalKey::DrainHeader { .. }
-            | LogicalKey::DrainSynopsis { .. }
             | LogicalKey::Centroid { .. }
             | LogicalKey::LeafCenter { .. }
             | LogicalKey::LeafEntry { .. }
@@ -468,24 +458,14 @@ async fn process_item<B: Backend>(
             topology.absorb_synopsis(cx, tree_key, *partition, synopsis);
         }
         (
-            LogicalKey::DrainHeader {
+            LogicalKey::LeafCounter {
                 tree_key,
                 partition,
                 ..
             },
-            PersistentValue::DrainHeader(drain_header),
+            PersistentValue::LeafCounter(counter),
         ) => {
-            topology.absorb_drain_header(cx, tree_key, *partition, drain_header);
-        }
-        (
-            LogicalKey::DrainSynopsis {
-                tree_key,
-                partition,
-                ..
-            },
-            PersistentValue::PartitionSynopsis(drain_synopsis),
-        ) => {
-            topology.absorb_drain_synopsis(cx, tree_key, *partition, drain_synopsis);
+            topology.absorb_leaf_counter(cx, tree_key, *partition, counter);
         }
         (
             LogicalKey::Centroid {
@@ -587,8 +567,7 @@ fn partition_key(key: &LogicalKey) -> Option<PartitionKey> {
     match key {
         LogicalKey::Header { partition, .. }
         | LogicalKey::Synopsis { partition, .. }
-        | LogicalKey::DrainHeader { partition, .. }
-        | LogicalKey::DrainSynopsis { partition, .. }
+        | LogicalKey::LeafCounter { partition, .. }
         | LogicalKey::Centroid { partition, .. }
         | LogicalKey::LeafCenter { partition, .. }
         | LogicalKey::LeafEntry { partition, .. }

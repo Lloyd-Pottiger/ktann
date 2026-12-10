@@ -10,9 +10,9 @@ Each leaf maintains an optional conservative Partition Synopsis over
 synopsis-tracked non-Tree-Key fields (`MinMax`, `MinMaxBloom`, or opt-out
 `None`) and propagates SQL three-valued truth sets (`TRUE`, `FALSE`, `UNKNOWN`)
 to prove `NoMatch` or `AllMatch` without breaking arbitrary `Not` over NULLs.
-Level-1 `ReceivingSplit` targets keep a separate `DrainSynopsis` sidecar so
-split draining does not contend with foreground writes on primary `Synopsis`,
-folding atomically on completion.
+Synopses only grow outside topology transitions, so a writer protects a
+`Synopsis` only when it expands it; split draining and foreground writes share
+one `Synopsis` per leaf and conflict only when both expand it.
 
 See [Filtering](../design/filtering.md) for predicate compilation and synopsis
 classification, and [Storage](../design/storage.md#62-deterministic-persistent-algorithms)

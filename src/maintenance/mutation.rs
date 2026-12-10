@@ -7,8 +7,8 @@
 //! update-protects and validates the Active Index Manifest, hoists any
 //! upsert/delete Record/Location reads into the earliest round trip, routes
 //! every insert/upsert through the current searchable topology, merges route
-//! validation and membership prefetch into one combined `warm_for_update` round
-//! trip, and applies the typed atomic membership operations in input order. One
+//! validation and membership prefetch into one combined snapshot read, and
+//! applies the typed atomic membership operations in input order. One
 //! commit either installs every mutation or none; there is no record revision,
 //! no partial outcome, and no repair branch.
 //!
@@ -18,19 +18,19 @@
 //!   read only `Header(ROOT)` (never `TreeManifest`), every visited internal
 //!   partition is read once per attempt, and all descent authority reads stay
 //!   plain (`Snapshot`) regardless of `write_beam_size` so unchosen siblings
-//!   and `DrainingSplit` / `Merging` sources are never locked before redirect
-//!   (preserving ADR 0014 `DrainHeader` conflict isolation); only the final
-//!   chosen target `Header`s are locked in the combined `warm_for_update`
-//!   batch. A descent that meets a `Merging` partition reselects a current
+//!   and `DrainingSplit` / `Merging` sources are never protected; only the
+//!   final chosen target leaves' structural `Header`s are protected after the
+//!   combined prefetch. A descent that meets a `Merging` partition reselects a current
 //!   same-level `Ready` target via bounded O(log N) descent (ADR 0008); when
 //!   no `Ready` target exists the attempt rolls back and retries under the
 //!   shared [`RetryPolicy`], surfacing `ContentionExhausted` on exhaustion.
 //! - **Writes.** Immutable `VectorRecord`, `OpaquePayload`, and `LeafEntry`
 //!   bytes are pre-encoded once per operation in `PreparedRecord` and queued
 //!   via `put_raw_validated` without cloning or re-encoding across retries.
-//!   Exact Header counts, `MaintenanceHint` transitions, and Synopsis
+//!   Commutative `LeafCounter` adds, `MaintenanceHint` puts, and Synopsis
 //!   expansions accumulate per leaf in `LeafAccumulator::flush_actionable` and
-//!   commit via `apply_final` in canonical key order.
+//!   commit via `apply_final` in canonical key order, so concurrent batches
+//!   writing the same leaf do not conflict on its count.
 //! - **Retry.** A definite backend abort or `NoReadyMergeTarget` discards every
 //!   route and replays the complete operation from a fresh snapshot under one
 //!   bounded contention policy (`writes::run_write_step`). A commit of unknown
@@ -58,7 +58,7 @@ use crate::storage::keys::{LogicalKey, TreeKey};
 use crate::storage::values::{
     IndexManifest, RecordLocation, ValueCodec, expect_leaf_center, source,
 };
-use crate::storage::{WriteLogicalTxn, membership};
+use crate::storage::{WriteLogicalTxn, membership, topology};
 
 use super::routing;
 
@@ -165,14 +165,14 @@ async fn apply_all<T: WriteTxn>(
         };
     drop(routing_timer);
 
-    // Combined single `warm_for_update` RTT merging ALL route validation keys
-    // (`Header(target)` plus optional `ChildEntry(parent, target)`) and
-    // ALL remaining membership read keys (`Record(id)` on Insert-only batches,
-    // target `Synopsis`, source `LeafEntry`, cross-leaf / delete source
-    // `Header`). Keys already locked earlier (e.g. hoisted `Record(id)` /
-    // `Location(id)`) are filtered out by `WriteLogicalTxn::read_cache` with
-    // zero duplicate backend fetches.
-    warm_combined_for_update(
+    // One combined snapshot read of ALL route validation keys
+    // (`Header(target)` plus optional `ChildEntry(parent, target)`) and ALL
+    // remaining membership keys (`Record(id)` on Insert-only batches, target
+    // and source `LeafCounter` and `Synopsis`, source `LeafEntry`, cross-leaf /
+    // delete source `Header`). The checked paths below then protect exactly
+    // the keys their outcome depends on, served from `read_cache` without
+    // another backend read.
+    warm_combined(
         txn,
         manifest,
         mutations,
@@ -370,18 +370,16 @@ async fn route_all<'a, T: WriteTxn>(
     }
     if groups.len() > 1 {
         let index = txn.require_manifest()?.logical_index_id();
+        // Each root's complete view (Header and Leaf Counter) in one batch;
+        // every descent then reuses it from the transaction-local cache.
         let root_keys: Vec<LogicalKey> = groups
             .iter()
-            .map(|group| LogicalKey::Header {
-                index,
-                tree_key: group.tree_key.clone(),
-                partition: PartitionKey::ROOT,
-            })
+            .flat_map(|group| topology::header_keys(index, group.tree_key, PartitionKey::ROOT))
             .collect();
         let root_values = txn.batch_get_raw_plain(root_keys).await?;
         let missing_manifests: Vec<LogicalKey> = groups
             .iter()
-            .zip(root_values)
+            .zip(root_values.into_iter().step_by(2))
             .filter_map(|(group, value)| {
                 value.is_none().then(|| LogicalKey::TreeManifest {
                     index,
@@ -429,13 +427,13 @@ async fn route_all<'a, T: WriteTxn>(
 }
 
 /// Merges all route validation keys and all remaining membership read keys
-/// across every Tree Key and mutation item into one combined `warm_for_update`
-/// round trip.
+/// across every Tree Key and mutation item into one combined snapshot read,
+/// warming `read_cache` without protecting any key.
 #[expect(
     clippy::too_many_arguments,
-    reason = "coalesces route validation and remaining membership keys into one update-protected batch"
+    reason = "coalesces route validation and remaining membership keys into one batch"
 )]
-async fn warm_combined_for_update<T: WriteTxn>(
+async fn warm_combined<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
     manifest: &IndexManifest,
     mutations: &[Mutation],
@@ -453,9 +451,10 @@ async fn warm_combined_for_update<T: WriteTxn>(
         routing::collect_write_validation_keys(manifest, tree_key, routes, &mut keys);
     }
 
-    let mut warmed_synopses: BTreeSet<(&TreeKey, PartitionKey)> = BTreeSet::new();
-    let mut warmed_centers: BTreeSet<(&TreeKey, PartitionKey)> = BTreeSet::new();
-    let mut warmed_headers: BTreeSet<(&TreeKey, PartitionKey)> = BTreeSet::new();
+    // Leaves whose `LeafCounter` (and, for targets, `Synopsis`) the batch
+    // reads; sources also need their structural `Header` for the view.
+    let mut target_leaves: BTreeSet<(&TreeKey, PartitionKey)> = BTreeSet::new();
+    let mut source_leaves: BTreeSet<(&TreeKey, PartitionKey)> = BTreeSet::new();
     for (position, mutation) in mutations.iter().enumerate() {
         match mutation {
             Mutation::Insert(record) => {
@@ -468,39 +467,13 @@ async fn warm_combined_for_update<T: WriteTxn>(
                         id: record.id().clone(),
                     });
                 }
-                if warmed_centers.insert((target.tree_key(), target.leaf())) {
-                    keys.push(LogicalKey::LeafCenter {
-                        index,
-                        tree_key: target.tree_key().clone(),
-                        partition: target.leaf(),
-                    });
-                }
-                if has_synopsis && warmed_synopses.insert((target.tree_key(), target.leaf())) {
-                    keys.push(LogicalKey::Synopsis {
-                        index,
-                        tree_key: target.tree_key().clone(),
-                        partition: target.leaf(),
-                    });
-                }
+                target_leaves.insert((target.tree_key(), target.leaf()));
             }
             Mutation::Upsert(record) => {
                 let Some(target) = targets[position].as_ref() else {
                     continue;
                 };
-                if warmed_centers.insert((target.tree_key(), target.leaf())) {
-                    keys.push(LogicalKey::LeafCenter {
-                        index,
-                        tree_key: target.tree_key().clone(),
-                        partition: target.leaf(),
-                    });
-                }
-                if has_synopsis && warmed_synopses.insert((target.tree_key(), target.leaf())) {
-                    keys.push(LogicalKey::Synopsis {
-                        index,
-                        tree_key: target.tree_key().clone(),
-                        partition: target.leaf(),
-                    });
-                }
+                target_leaves.insert((target.tree_key(), target.leaf()));
                 if let Ok(Some(exp)) = expected[position].as_ref() {
                     keys.push(LogicalKey::LeafEntry {
                         index,
@@ -508,12 +481,8 @@ async fn warm_combined_for_update<T: WriteTxn>(
                         partition: exp.leaf(),
                         id: record.id().clone(),
                     });
-                    if exp != target && warmed_headers.insert((exp.tree_key(), exp.leaf())) {
-                        keys.push(LogicalKey::Header {
-                            index,
-                            tree_key: exp.tree_key().clone(),
-                            partition: exp.leaf(),
-                        });
+                    if exp != target {
+                        source_leaves.insert((exp.tree_key(), exp.leaf()));
                     }
                 }
             }
@@ -525,21 +494,34 @@ async fn warm_combined_for_update<T: WriteTxn>(
                         partition: loc.leaf(),
                         id: id.clone(),
                     });
-                    if warmed_headers.insert((loc.tree_key(), loc.leaf())) {
-                        keys.push(LogicalKey::Header {
-                            index,
-                            tree_key: loc.tree_key().clone(),
-                            partition: loc.leaf(),
-                        });
-                    }
+                    source_leaves.insert((loc.tree_key(), loc.leaf()));
                 }
             }
         }
     }
+    for &(tree_key, partition) in &target_leaves {
+        keys.push(topology::leaf_counter_key(index, tree_key, partition));
+        // Written entries are encoded against the target's center.
+        keys.push(LogicalKey::LeafCenter {
+            index,
+            tree_key: tree_key.clone(),
+            partition,
+        });
+        if has_synopsis {
+            keys.push(LogicalKey::Synopsis {
+                index,
+                tree_key: tree_key.clone(),
+                partition,
+            });
+        }
+    }
+    for &(tree_key, partition) in source_leaves.difference(&target_leaves) {
+        keys.extend(topology::header_keys(index, tree_key, partition));
+    }
 
     if !keys.is_empty() {
         prefetch_timer.start();
-        membership::warm_keys_for_update(txn, &keys).await;
+        membership::warm_keys(txn, &keys).await;
         prefetch_timer.pause();
     }
 }

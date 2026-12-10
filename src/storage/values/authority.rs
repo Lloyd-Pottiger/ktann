@@ -15,13 +15,18 @@ use super::wire::{Decoder, Encoder};
 
 /// The maximum encoded length of any level-1 (leaf) Partition Header
 /// (`DrainingSplit` carries two 8-byte target Partition Keys:
-/// `1 tag + 4 level + 4 count + 8 epoch + 8 parent_hint + 1 state + 16 targets`).
-pub(super) const MAX_LEAF_PARTITION_HEADER_ENCODED_LEN: usize = 1 + 4 + 4 + 8 + 8 + 1 + 16;
+/// `1 tag + 4 level + 8 parent_hint + 1 state + 16 targets`).
+pub(super) const MAX_LEAF_PARTITION_HEADER_ENCODED_LEN: usize = 1 + 4 + 8 + 1 + 16;
 
 /// The maximum encoded length of any internal Partition Header: the leaf
-/// maximum plus `8 child_edits + 8 graph_epoch + 8 graph_edits + 16 child_digest`.
+/// maximum plus `4 count + 8 epoch + 8 child_edits + 8 graph_epoch +
+/// 8 graph_edits + 16 child_digest`.
 pub(super) const MAX_INTERNAL_PARTITION_HEADER_ENCODED_LEN: usize =
-    MAX_LEAF_PARTITION_HEADER_ENCODED_LEN + 8 + 8 + 8 + 16;
+    MAX_LEAF_PARTITION_HEADER_ENCODED_LEN + 4 + 8 + 8 + 8 + 8 + 16;
+
+/// The exact encoded length of every Leaf Counter
+/// (`1 tag + 8 entry_count LE + 8 cache_epoch LE`).
+pub(super) const LEAF_COUNTER_ENCODED_LEN: usize = 1 + 8 + 8;
 
 /// The encoded length of an empty `ChildDelta` (`1 tag + 4 added_len +
 /// 4 removed_len`).
@@ -106,10 +111,6 @@ pub fn compute_child_digest<'a>(
     sum.to_be_bytes()
 }
 
-/// The exact encoded length of every Drain Header
-/// (`1 tag + 8 source + 4 entry_count + 8 cache_epoch`).
-pub(super) const DRAIN_HEADER_ENCODED_LEN: usize = 1 + 8 + 4 + 8;
-
 /// The directory and Partition Key allocator state for one Tree Key.
 ///
 /// Every tree's root is fixed at `PartitionKey(1)`, so only the monotonically
@@ -170,13 +171,17 @@ impl PartitionState {
     }
 }
 
-/// Single-key operational and topology-state authority for one partition.
+/// The complete authority view of one partition: structure plus exact
+/// membership count and cache epoch.
 ///
-/// Common wire fields for all partitions: `level`, `entry_count`, `cache_epoch`,
-/// advisory `parent_hint` (`0` = root, `>= 1` = advisory parent `PartitionKey`),
-/// and inline [`PartitionTransition`] (`state_tag` plus state-specific keys).
-/// Internal partitions (`level > 1`) extend the wire layout with `child_edits`,
-/// `graph_epoch`, `graph_edits`, and the 16-byte homomorphic `child_digest`.
+/// Structure — `level`, advisory `parent_hint` (`None` = root), and inline
+/// [`PartitionTransition`] — persists in the partition's `Header`
+/// ([`StoredHeader`]), written only by Structure Maintenance. An internal
+/// partition's `Header` also carries its `entry_count`, `cache_epoch`,
+/// `child_edits`, `graph_epoch`, `graph_edits`, and 16-byte homomorphic
+/// `child_digest`. A leaf's `entry_count` and `cache_epoch` instead persist in
+/// its adjacent [`LeafCounter`], which concurrent membership changes update
+/// with commutative adds; a leaf view is the combination of both values.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PartitionHeader {
     level: u32,
@@ -482,16 +487,104 @@ impl PartitionHeader {
         .map_err(|_| corrupt())
     }
 
-    /// Whether this partition owns `DrainHeader` and `DrainSynopsis` sidecars.
-    ///
-    /// Sidecars exist if and only if a partition is a level-1 `ReceivingSplit`
-    /// leaf target (ADR 0014).
+    /// Splits this view into its persisted `Header` value and, for a leaf,
+    /// its Leaf Counter.
     #[must_use]
-    pub(crate) const fn has_drain_sidecar(self) -> bool {
-        self.level == 1 && matches!(self.transition, PartitionTransition::ReceivingSplit { .. })
+    pub fn into_stored(self) -> (StoredHeader, Option<LeafCounter>) {
+        if self.level == 1 {
+            (
+                StoredHeader::Leaf(LeafHeader {
+                    parent_hint: self.parent_hint,
+                    transition: self.transition,
+                }),
+                Some(LeafCounter::new(
+                    u64::from(self.entry_count),
+                    self.cache_epoch,
+                )),
+            )
+        } else {
+            (StoredHeader::Internal(self), None)
+        }
     }
 
-    /// Decodes a canonical framed `PartitionHeader` directly from raw KV bytes
+    /// Returns this leaf view's structural `Header` value.
+    pub(crate) fn leaf_header(self) -> Result<LeafHeader> {
+        match self.into_stored() {
+            (StoredHeader::Leaf(header), _) => Ok(header),
+            (StoredHeader::Internal(_), _) => Err(corrupt()),
+        }
+    }
+}
+
+/// The persisted `Header` value of one partition: a leaf's structure, or an
+/// internal partition's complete authority.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StoredHeader {
+    /// A level-1 leaf's structure; its count and epoch live in its [`LeafCounter`].
+    Leaf(LeafHeader),
+    /// An internal (`level > 1`) partition's complete authority.
+    Internal(PartitionHeader),
+}
+
+impl StoredHeader {
+    /// Returns the tree level; leaves are level one.
+    #[must_use]
+    pub const fn level(self) -> u32 {
+        match self {
+            Self::Leaf(_) => 1,
+            Self::Internal(header) => header.level,
+        }
+    }
+
+    /// Returns the inline durable lifecycle transition.
+    #[must_use]
+    pub const fn transition(self) -> PartitionTransition {
+        match self {
+            Self::Leaf(header) => header.transition,
+            Self::Internal(header) => header.transition,
+        }
+    }
+
+    /// Returns the lifecycle state discriminator.
+    #[must_use]
+    pub const fn state(self) -> PartitionState {
+        self.transition().state()
+    }
+
+    /// Returns the advisory parent Partition Key (`None` for the tree root).
+    #[must_use]
+    pub const fn parent_hint(self) -> Option<PartitionKey> {
+        match self {
+            Self::Leaf(header) => header.parent_hint,
+            Self::Internal(header) => header.parent_hint,
+        }
+    }
+
+    /// Combines this `Header` with the partition's Leaf Counter into the
+    /// complete authority view.
+    ///
+    /// A leaf requires its counter and an internal partition has none; any
+    /// other combination, or a leaf count beyond `u32`, is Corruption.
+    pub fn with_counter(self, counter: Option<LeafCounter>) -> Result<PartitionHeader> {
+        match (self, counter) {
+            (Self::Leaf(header), Some(counter)) => header.with_counter(counter),
+            (Self::Internal(header), None) => Ok(header),
+            _ => Err(corrupt()),
+        }
+    }
+
+    /// Validates key-vs-header identity for `partition`; see
+    /// [`PartitionHeader::validate_for_partition`].
+    pub(crate) fn validate_for_partition(self, partition: PartitionKey) -> Result<()> {
+        match self {
+            Self::Leaf(header) => header
+                .with_counter(LeafCounter::new(0, 0))?
+                .validate_for_partition(partition),
+            Self::Internal(header) => header.validate_for_partition(partition),
+        }
+    }
+
+    /// Decodes a canonical framed `Header` value directly from raw KV bytes
     /// without constructing `LogicalKey` or `PersistentValue` wrappers.
     pub(crate) fn decode_raw(bytes: bytes::Bytes) -> Result<Self> {
         let mut decoder = Decoder::framed(ValueKind::PartitionHeader, bytes)?;
@@ -500,8 +593,8 @@ impl PartitionHeader {
         Ok(header)
     }
 
-    /// Decodes a canonical framed `PartitionHeader` and validates its key-vs-header
-    /// invariants against `partition`.
+    /// Decodes a canonical framed `Header` value and validates its
+    /// key-vs-header invariants against `partition`.
     pub(crate) fn decode_raw_for_partition(
         partition: PartitionKey,
         bytes: bytes::Bytes,
@@ -510,131 +603,181 @@ impl PartitionHeader {
         header.validate_for_partition(partition)?;
         Ok(header)
     }
+}
 
-    /// Combines this primary Header with its `DrainHeader` sidecar for
-    /// read-time entry counts, cache validation, and verification, validating
-    /// that `drain.source()` agrees with this target's `ReceivingSplit` source.
-    pub fn with_drain(self, drain: DrainHeader) -> Result<Self> {
-        let PartitionTransition::ReceivingSplit { source } = self.transition else {
-            return Err(corrupt());
-        };
-        if self.level != 1 || drain.source != source {
-            return Err(corrupt());
-        }
-        let entry_count = self
-            .entry_count
-            .checked_add(drain.entry_count)
-            .ok_or_else(corrupt)?;
-        let cache_epoch = self
-            .cache_epoch
-            .checked_add(drain.cache_epoch)
-            .ok_or_else(corrupt)?;
-        Self::new(
-            self.level,
+impl From<PartitionHeader> for StoredHeader {
+    /// The persisted `Header` of `view`, dropping a leaf's count and epoch
+    /// (which persist in its [`LeafCounter`]).
+    fn from(view: PartitionHeader) -> Self {
+        view.into_stored().0
+    }
+}
+
+/// A level-1 leaf's persisted structure: advisory parent and inline transition.
+///
+/// Written only by Structure Maintenance, so a membership change protects it
+/// to fence concurrent topology transitions without conflicting with other
+/// membership changes to the same leaf.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LeafHeader {
+    parent_hint: Option<PartitionKey>,
+    transition: PartitionTransition,
+}
+
+impl LeafHeader {
+    /// Creates a leaf structure value.
+    pub fn new(parent_hint: Option<PartitionKey>, transition: PartitionTransition) -> Result<Self> {
+        validate_transition(transition)?;
+        Ok(Self {
+            parent_hint,
+            transition,
+        })
+    }
+
+    /// Returns the inline durable lifecycle transition.
+    #[must_use]
+    pub const fn transition(self) -> PartitionTransition {
+        self.transition
+    }
+
+    /// Combines this structure with its Leaf Counter into the complete view.
+    pub fn with_counter(self, counter: LeafCounter) -> Result<PartitionHeader> {
+        let entry_count = u32::try_from(counter.entry_count).map_err(|_| corrupt())?;
+        PartitionHeader::new(
+            1,
             entry_count,
-            cache_epoch,
+            counter.cache_epoch,
             self.parent_hint,
             self.transition,
         )
         .map_err(|_| corrupt())
     }
-
-    /// Folds `drain` into this primary Header and promotes the leaf to `Ready`.
-    ///
-    /// Advances `cache_epoch` by one past the combined epoch so the promoted
-    /// `Ready` leaf strictly supersedes any pre-finalize Partition Cache entry.
-    pub(crate) fn fold_drain_to_ready(self, drain: DrainHeader) -> Result<Self> {
-        let effective = self.with_drain(drain)?;
-        let cache_epoch = effective.cache_epoch.checked_add(1).ok_or_else(corrupt)?;
-        Self::new(
-            effective.level,
-            effective.entry_count,
-            cache_epoch,
-            effective.parent_hint,
-            PartitionTransition::Ready,
-        )
-        .map_err(|_| corrupt())
-    }
 }
 
-/// Split-drain sidecar source binding, count, and cache epoch for a level-1
-/// `ReceivingSplit` leaf.
+/// A leaf's exact entry count and monotonic cache epoch, persisted in the
+/// `LeafCounter` key adjacent to its `Header`.
 ///
-/// Exists if and only if the partition is a level-1 `ReceivingSplit` target.
-/// Isolates split-drain entry counts and cache epochs from the primary
-/// [`PartitionHeader`] updated by concurrent foreground writes, binds the
-/// sidecar directly to `source` so leaf split drain never reads target
-/// `PartitionHeader`, and folds back into the primary Header when the split
-/// completes.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct DrainHeader {
-    source: PartitionKey,
-    entry_count: u32,
+/// Membership changes update it only through commutative little-endian adds
+/// ([`LeafCounterDelta`]), so concurrent writers to one leaf never conflict on
+/// it; exact readers that must fence concurrent changes (drain completion,
+/// atomic split or merge) protect it. Every membership change adds at least
+/// one to the epoch, so an unchanged epoch proves unchanged membership.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct LeafCounter {
+    entry_count: u64,
     cache_epoch: u64,
 }
 
-impl DrainHeader {
-    /// Creates a Drain Header bound to `source` with the given count and cache epoch.
+impl LeafCounter {
+    /// Creates a Leaf Counter.
     #[must_use]
-    pub const fn new(source: PartitionKey, entry_count: u32, cache_epoch: u64) -> Self {
+    pub const fn new(entry_count: u64, cache_epoch: u64) -> Self {
         Self {
-            source,
             entry_count,
             cache_epoch,
         }
     }
 
-    /// Creates an empty Drain Header bound to `source` for a newly exposed split target.
+    /// Returns the exact number of entries.
     #[must_use]
-    pub const fn empty(source: PartitionKey) -> Self {
-        Self {
-            source,
-            entry_count: 0,
-            cache_epoch: 0,
-        }
-    }
-
-    /// Returns the split source partition bound to this drain sidecar.
-    #[must_use]
-    pub const fn source(self) -> PartitionKey {
-        self.source
-    }
-
-    /// Returns the exact count of entries tracked by this drain sidecar.
-    #[must_use]
-    pub const fn entry_count(self) -> u32 {
+    pub const fn entry_count(self) -> u64 {
         self.entry_count
     }
 
-    /// Returns the persistent cache-validation epoch of this drain sidecar.
+    /// Returns the cache-validation epoch.
     #[must_use]
     pub const fn cache_epoch(self) -> u64 {
         self.cache_epoch
     }
 
-    /// Decodes a canonical framed `DrainHeader` directly from raw KV bytes
-    /// without constructing `LogicalKey` or `PersistentValue` wrappers.
+    /// Decodes a canonical framed Leaf Counter from raw KV bytes.
     pub(crate) fn decode_raw(bytes: bytes::Bytes) -> Result<Self> {
-        let mut decoder = Decoder::framed(ValueKind::DrainHeader, bytes)?;
-        let header = decode_drain_header(&mut decoder)?;
+        let mut decoder = Decoder::framed(ValueKind::LeafCounter, bytes)?;
+        let counter = decode_leaf_counter(&mut decoder)?;
         decoder.finish()?;
-        Ok(header)
+        Ok(counter)
     }
 
-    /// Returns this Drain Header with its exact count increased by one and
-    /// cache epoch bumped, failing closed on overflow.
-    pub(crate) fn added_entry(self) -> Result<Self> {
-        let entry_count = self.entry_count.checked_add(1).ok_or_else(corrupt)?;
-        let cache_epoch = self.cache_epoch.checked_add(1).ok_or_else(corrupt)?;
-        Ok(Self::new(self.source, entry_count, cache_epoch))
+    /// Returns the membership view of a leaf reached through its parent's
+    /// Child Entry, built from this counter alone.
+    ///
+    /// Search reads only the counter for such leaves: a leaf's structure never
+    /// affects its visit, so the structural `Header` read is skipped. The
+    /// view's structure (no parent hint, `Ready`) carries no information and
+    /// its readers consult only level, count, and epoch. A count beyond `u32`
+    /// is Corruption.
+    pub(crate) fn visit_view(self) -> Result<PartitionHeader> {
+        LeafHeader::new(None, PartitionTransition::Ready)?.with_counter(self)
     }
 
-    /// Returns this Drain Header with its exact count decreased by one and
-    /// cache epoch bumped, failing closed on underflow or epoch overflow.
-    pub(crate) fn removed_entry(self) -> Result<Self> {
-        let entry_count = self.entry_count.checked_sub(1).ok_or_else(corrupt)?;
-        let cache_epoch = self.cache_epoch.checked_add(1).ok_or_else(corrupt)?;
-        Ok(Self::new(self.source, entry_count, cache_epoch))
+    /// Returns this counter after `delta`, failing closed on count underflow
+    /// or overflow.
+    pub(crate) fn apply(self, delta: LeafCounterDelta) -> Result<Self> {
+        let entry_count = self
+            .entry_count
+            .checked_add(delta.added)
+            .and_then(|count| count.checked_sub(delta.removed))
+            .ok_or_else(corrupt)?;
+        let cache_epoch = self
+            .cache_epoch
+            .checked_add(delta.epoch)
+            .ok_or_else(corrupt)?;
+        Ok(Self::new(entry_count, cache_epoch))
+    }
+}
+
+/// One commutative change to a [`LeafCounter`]: entries added and removed and
+/// the epoch advance, applied as one little-endian add.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct LeafCounterDelta {
+    added: u64,
+    removed: u64,
+    epoch: u64,
+}
+
+impl LeafCounterDelta {
+    /// The delta of `added` new and `removed` departed entries plus a
+    /// replacement of `touched` entries in place, advancing the epoch by one
+    /// per changed entry.
+    #[must_use]
+    pub const fn membership(added: u64, removed: u64, touched: u64) -> Self {
+        Self {
+            added,
+            removed,
+            epoch: added.saturating_add(removed).saturating_add(touched),
+        }
+    }
+
+    /// Returns whether this delta changes nothing.
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.added == 0 && self.removed == 0 && self.epoch == 0
+    }
+
+    /// Accumulates `other` into this delta.
+    pub(crate) fn merge(&mut self, other: Self) -> Result<()> {
+        self.added = self.added.checked_add(other.added).ok_or_else(corrupt)?;
+        self.removed = self
+            .removed
+            .checked_add(other.removed)
+            .ok_or_else(corrupt)?;
+        self.epoch = self.epoch.checked_add(other.epoch).ok_or_else(corrupt)?;
+        Ok(())
+    }
+
+    /// Returns the little-endian add operand applying this delta to an encoded
+    /// Leaf Counter: a zero tag byte, then `added - removed + epoch * 2^64` as
+    /// one wrapping `u128`, so a decrement borrows nothing from the epoch
+    /// whenever the stored count stays non-negative.
+    #[must_use]
+    pub(crate) fn operand(self) -> bytes::Bytes {
+        let delta = (u128::from(self.epoch) << 64)
+            .wrapping_add(u128::from(self.added))
+            .wrapping_sub(u128::from(self.removed));
+        let mut operand = Vec::with_capacity(LEAF_COUNTER_ENCODED_LEN);
+        operand.push(0);
+        operand.extend_from_slice(&delta.to_le_bytes());
+        bytes::Bytes::from(operand)
     }
 }
 
@@ -840,17 +983,18 @@ pub(super) fn decode_tree_manifest(decoder: &mut Decoder) -> Result<TreeManifest
     Ok(TreeManifest::new(high_water))
 }
 
-pub(super) fn encode_partition_header(
-    encoder: &mut Encoder,
-    header: PartitionHeader,
-) -> Result<()> {
-    validate_transition(header.transition)?;
-    encoder.u32(header.level);
-    encoder.u32(header.entry_count);
-    encoder.u64(header.cache_epoch);
-    encoder.u64(header.parent_hint.map_or(0, PartitionKey::get));
-    encoder.u8(encode_state_kind(header.transition.state()));
-    match header.transition {
+pub(super) fn encode_partition_header(encoder: &mut Encoder, header: StoredHeader) -> Result<()> {
+    let transition = header.transition();
+    validate_transition(transition)?;
+    if let StoredHeader::Internal(internal) = header
+        && internal.level <= 1
+    {
+        return Err(Error::invalid_argument());
+    }
+    encoder.u32(header.level());
+    encoder.u64(header.parent_hint().map_or(0, PartitionKey::get));
+    encoder.u8(encode_state_kind(transition.state()));
+    match transition {
         PartitionTransition::Ready | PartitionTransition::Merging => {}
         PartitionTransition::ReceivingSplit { source } => encoder.u64(source.get()),
         PartitionTransition::DrainingSplit { left, right } => {
@@ -858,7 +1002,9 @@ pub(super) fn encode_partition_header(
             encoder.u64(right.get());
         }
     }
-    if header.level > 1 {
+    if let StoredHeader::Internal(header) = header {
+        encoder.u32(header.entry_count);
+        encoder.u64(header.cache_epoch);
         encoder.u64(header.child_edits);
         encoder.u64(header.graph_epoch);
         encoder.u64(header.graph_edits);
@@ -867,10 +1013,8 @@ pub(super) fn encode_partition_header(
     Ok(())
 }
 
-pub(super) fn decode_partition_header(decoder: &mut Decoder) -> Result<PartitionHeader> {
+pub(super) fn decode_partition_header(decoder: &mut Decoder) -> Result<StoredHeader> {
     let level = decoder.u32()?;
-    let entry_count = decoder.u32()?;
-    let cache_epoch = decoder.u64()?;
     let raw_parent_hint = decoder.u64()?;
     let parent_hint = if raw_parent_hint == 0 {
         None
@@ -890,42 +1034,45 @@ pub(super) fn decode_partition_header(decoder: &mut Decoder) -> Result<Partition
         PartitionState::Merging => PartitionTransition::Merging,
     };
     validate_transition(transition).map_err(|_| corrupt())?;
-    if level == 0 {
-        return Err(corrupt());
+    match level {
+        0 => Err(corrupt()),
+        1 => Ok(StoredHeader::Leaf(
+            LeafHeader::new(parent_hint, transition).map_err(|_| corrupt())?,
+        )),
+        _ => {
+            let entry_count = decoder.u32()?;
+            let cache_epoch = decoder.u64()?;
+            let child_edits = decoder.u64()?;
+            let graph_epoch = decoder.u64()?;
+            let graph_edits = decoder.u64()?;
+            let child_digest = decoder.array::<16>()?;
+            PartitionHeader::new_internal(
+                level,
+                entry_count,
+                cache_epoch,
+                parent_hint,
+                transition,
+                child_edits,
+                graph_epoch,
+                graph_edits,
+                child_digest,
+            )
+            .map(StoredHeader::Internal)
+            .map_err(|_| corrupt())
+        }
     }
-    if level == 1 {
-        return PartitionHeader::new(1, entry_count, cache_epoch, parent_hint, transition)
-            .map_err(|_| corrupt());
-    }
-    let child_edits = decoder.u64()?;
-    let graph_epoch = decoder.u64()?;
-    let graph_edits = decoder.u64()?;
-    let child_digest = decoder.array::<16>()?;
-    PartitionHeader::new_internal(
-        level,
-        entry_count,
-        cache_epoch,
-        parent_hint,
-        transition,
-        child_edits,
-        graph_epoch,
-        graph_edits,
-        child_digest,
-    )
-    .map_err(|_| corrupt())
 }
 
-pub(super) fn encode_drain_header(encoder: &mut Encoder, header: DrainHeader) {
-    encoder.u64(header.source.get());
-    encoder.u32(header.entry_count);
-    encoder.u64(header.cache_epoch);
+/// Encodes a Leaf Counter little-endian so commutative adds update it in place.
+pub(super) fn encode_leaf_counter(encoder: &mut Encoder, counter: LeafCounter) {
+    encoder.bytes(&counter.entry_count.to_le_bytes());
+    encoder.bytes(&counter.cache_epoch.to_le_bytes());
 }
 
-pub(super) fn decode_drain_header(decoder: &mut Decoder) -> Result<DrainHeader> {
-    let source = decoder.partition_key()?;
-    let entry_count = decoder.u32()?;
-    let cache_epoch = decoder.u64()?;
-    Ok(DrainHeader::new(source, entry_count, cache_epoch))
+pub(super) fn decode_leaf_counter(decoder: &mut Decoder) -> Result<LeafCounter> {
+    let entry_count = u64::from_le_bytes(decoder.array::<8>()?);
+    let cache_epoch = u64::from_le_bytes(decoder.array::<8>()?);
+    Ok(LeafCounter::new(entry_count, cache_epoch))
 }
 
 pub(super) fn encode_partition_centroid(

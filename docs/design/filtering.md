@@ -127,12 +127,11 @@ budget, preserving deterministic budget accounting and bounded materialization.
 (`MinMax` or `MinMaxBloom`, excluding `SynopsisConfig::None` and Tree Key
 fields) in ascending schema order; Tree Key fields are folded away per tree
 before leaf traversal and cannot configure `MinMaxBloom`. Indexes with zero
-synopsis-tracked non-Tree-Key fields persist neither `Synopsis` nor
-`DrainSynopsis` keys and incur zero synopsis reads, writes, or locks; stray
+synopsis-tracked non-Tree-Key fields persist no `Synopsis` keys and incur zero synopsis reads, writes, or locks; stray
 synopsis keys on such an index fail closed as `Corruption`.
 
-- `SynopsisConfig::None` omits the field from persisted `PartitionSynopsis` and
-  `DrainSynopsis` rows while keeping its exact value in `LeafEntry` for exact
+- `SynopsisConfig::None` omits the field from persisted `PartitionSynopsis`
+  rows while keeping its exact value in `LeafEntry` for exact
   filtering. Terms referencing a `None` field bind to
   `SynopsisSlot::Unindexed { nullable }` and contribute conservative truth sets
   without pruning.
@@ -158,9 +157,10 @@ lower-bound recomputation from all Leaf Entries.
 
 Insertion expands extrema, presence flags, and Bloom bits; deletion and
 replacement never shrink source summaries. New split targets start from empty
-synopses, and level-1 `ReceivingSplit` targets maintain a `DrainSynopsis`
-sidecar for split-target isolation that folds into primary `Synopsis` atomically
-on split completion.
+synopses that drain batches and foreground writes both expand. Because
+summaries only grow outside topology transitions, a writer protects a
+`Synopsis` only when it expands it: a projection the snapshot already covers
+stays covered under any concurrent commit.
 
 ## 6. Search integration and resource behavior
 

@@ -312,6 +312,7 @@ async fn exercise_decoupled_graph_updates<B: Backend>(
     use ktann::runtime::{GraphMaintenance, RetryPolicy};
     use ktann::storage::ReadLogicalTxn;
     use ktann::storage::keys::{LogicalKey, TreeKey};
+    use ktann::storage::topology;
     use ktann::storage::values::{PartitionState, PersistentValue, graph_drift_soft};
 
     let mut read = ReadLogicalTxn::bootstrap(backend.begin_read().await.unwrap());
@@ -331,18 +332,10 @@ async fn exercise_decoupled_graph_updates<B: Backend>(
         async move {
             let mut read =
                 ReadLogicalTxn::for_index(backend.begin_read().await.unwrap(), &manifest);
-            match read
-                .get(LogicalKey::Header {
-                    index: index_id,
-                    tree_key: tree,
-                    partition: pk,
-                })
-                .await
-                .unwrap()
-            {
-                Some(PersistentValue::PartitionHeader(h)) => Some(h),
-                _ => None,
-            }
+            let [header_key, counter_key] = topology::header_keys(index_id, &tree, pk);
+            let header = read.get(header_key).await.unwrap();
+            let counter = read.get(counter_key).await.unwrap();
+            topology::compose_header(header, counter).unwrap()
         }
     };
     let root_before = header_of(root).await.expect("root header");

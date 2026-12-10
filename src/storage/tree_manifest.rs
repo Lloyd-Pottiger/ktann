@@ -13,6 +13,7 @@ use crate::storage::WriteLogicalTxn;
 use crate::storage::backend::ReadOps;
 use crate::storage::backend::WriteTxn;
 use crate::storage::keys::{LogicalKey, TreeKey};
+use crate::storage::topology;
 use crate::storage::values::{
     IndexManifest, LeafCenterValue, PartitionHeader, PartitionSynopsis, PartitionTransition,
     PersistentValue, TreeManifest, expect_tree_manifest,
@@ -104,19 +105,12 @@ pub async fn create_tree<T: WriteTxn>(
         manifest_key,
         PersistentValue::TreeManifest(TreeManifest::new(root)),
     )?;
-    mutations.put(
-        LogicalKey::Header {
-            index,
-            tree_key: tree_key.clone(),
-            partition: root,
-        },
-        PersistentValue::PartitionHeader(PartitionHeader::new(
-            1,
-            0,
-            0,
-            None,
-            PartitionTransition::Ready,
-        )?),
+    topology::stage_created_header(
+        &mut mutations,
+        index,
+        tree_key,
+        root,
+        PartitionHeader::new(1, 0, 0, None, PartitionTransition::Ready)?,
     )?;
     mutations.put(
         LogicalKey::LeafCenter {

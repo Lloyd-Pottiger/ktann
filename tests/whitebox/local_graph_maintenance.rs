@@ -18,7 +18,7 @@ use ktann::storage::keys::{
 };
 use ktann::storage::values::{
     CHILD_DELTA_WINDOW, GRAPH_MIN_NODES, IndexManifest, PartitionHeader, PartitionState,
-    PartitionTransition, PersistentValue, ValueCodec, graph_drift_soft,
+    PartitionTransition, PersistentValue, StoredHeader, ValueCodec, graph_drift_soft,
 };
 
 use crate::support::builders::pk;
@@ -1101,7 +1101,9 @@ async fn child_delta_rolling_window_eviction_corruption_and_graph_epoch_upgrade(
         root_hkey.clone(),
         Bytes::from(
             codec
-                .encode(&PersistentValue::PartitionHeader(corrupted_hdr))
+                .encode(&PersistentValue::PartitionHeader(StoredHeader::from(
+                    corrupted_hdr,
+                )))
                 .unwrap(),
         ),
     )

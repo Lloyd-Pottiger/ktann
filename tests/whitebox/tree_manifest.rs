@@ -8,7 +8,7 @@ use ktann::storage::keys::{self, LogicalKey, TreeKey};
 use ktann::storage::tree_manifest::{self, PartitionKeyReservation, TreeCreation};
 use ktann::storage::values::{
     IndexLifecycle, IndexManifest, PartitionHeader, PartitionSynopsis, PartitionTransition,
-    PersistentValue, TreeManifest,
+    PersistentValue, StoredHeader, TreeManifest,
 };
 
 use crate::support::MemoryBackend;
@@ -86,9 +86,9 @@ async fn creation_installs_the_manifest_and_the_initial_leaf_root() {
     .expect("root header");
     assert_eq!(
         header,
-        PersistentValue::PartitionHeader(
+        PersistentValue::PartitionHeader(StoredHeader::from(
             PartitionHeader::new(1, 0, 0, None, PartitionTransition::Ready).expect("header")
-        )
+        ))
     );
     assert_eq!(
         read_value(
@@ -105,8 +105,8 @@ async fn creation_installs_the_manifest_and_the_initial_leaf_root() {
         "Tree-Key-only schema must not persist a Synopsis row"
     );
 
-    // The directory holds exactly one entry and the root prefix holds only
-    // Header and LeafCenter.
+    // The directory holds exactly one entry and the root prefix holds only the
+    // Header, Leaf Counter, and LeafCenter.
     let mut txn = read_txn(&backend, &manifest).await;
     let directory = txn
         .scan(
@@ -131,10 +131,9 @@ async fn creation_installs_the_manifest_and_the_initial_leaf_root() {
         )
         .await
         .expect("scan root");
-    assert_eq!(root.items().len(), 2);
+    assert_eq!(root.items().len(), 3);
 
-    // Schema with a non-Tree-Key field persists Header, Synopsis, and
-    // LeafCenter (3 keys).
+    // Schema with a non-Tree-Key field also persists a Synopsis (4 keys).
     let with_non_tk = IndexManifest::new(
         IndexLifecycle::Active,
         id(8),
@@ -184,7 +183,7 @@ async fn creation_installs_the_manifest_and_the_initial_leaf_root() {
         )
         .await
         .expect("scan root");
-    assert_eq!(root.items().len(), 3);
+    assert_eq!(root.items().len(), 4);
 }
 
 #[tokio::test]
@@ -214,9 +213,9 @@ async fn duplicate_creation_is_idempotent_and_changes_nothing() {
         )
         .await
         .expect("root header"),
-        PersistentValue::PartitionHeader(
+        PersistentValue::PartitionHeader(StoredHeader::from(
             PartitionHeader::new(1, 0, 0, None, PartitionTransition::Ready).expect("header")
-        )
+        ))
     );
 }
 
@@ -477,9 +476,9 @@ async fn a_wrong_value_kind_at_the_directory_key_is_corruption() {
     // The typed layer rejects a wrong-kind value on the encode path, so the
     // test injects one through the raw backend seam with a canonical encoding.
     let encoded = ktann::storage::values::ValueCodec::for_index(&manifest)
-        .encode(&PersistentValue::PartitionHeader(
+        .encode(&PersistentValue::PartitionHeader(StoredHeader::from(
             PartitionHeader::new(1, 0, 0, None, PartitionTransition::Ready).expect("header"),
-        ))
+        )))
         .expect("encode header");
     let mut raw = backend.begin_write().await.expect("begin write");
     raw.put(

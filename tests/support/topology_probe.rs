@@ -14,13 +14,13 @@ use ktann::runtime::{RetryPolicy, Runtime};
 use ktann::storage::backend::{Backend, Capabilities, ScanLimits, WriteTxn};
 use ktann::storage::keys::{LogicalKey, TreeKey};
 use ktann::storage::values::{
-    ChildEntry, DrainHeader, IndexManifest, LeafEntry, PartitionCentroid, PartitionHeader,
-    PartitionState, PartitionSynopsis, PartitionTransition, PersistentValue, RecordLocation,
+    ChildEntry, IndexManifest, LeafEntry, PartitionCentroid, PartitionHeader, PartitionState,
+    PartitionSynopsis, PartitionTransition, PersistentValue, RecordLocation, StoredHeader,
     child_entry_digest_u128,
 };
-use ktann::storage::{LogicalRange, WriteLogicalTxn};
+use ktann::storage::{LogicalRange, WriteLogicalTxn, topology};
 
-use super::builders::{pk, read_txn};
+use super::builders::{header_entries, pk, put_seed, read_txn};
 use super::{CommitFault, MemoryBackend, TestConfig};
 
 pub fn backend() -> MemoryBackend {
@@ -79,26 +79,25 @@ pub fn record(id: &[u8], x: f32, bucket: i64) -> Record {
     .expect("valid record")
 }
 
+/// Reads one partition's complete view: its `Header` with, for a leaf, its
+/// `LeafCounter`.
 pub async fn header_of(
     backend: &MemoryBackend,
     manifest: &IndexManifest,
     key: &TreeKey,
     partition: PartitionKey,
 ) -> Option<PartitionHeader> {
-    match read_txn(backend, manifest)
+    let mut values = read_txn(backend, manifest)
         .await
-        .get(LogicalKey::Header {
-            index: manifest.logical_index_id(),
-            tree_key: key.clone(),
-            partition,
-        })
+        .batch_get(topology::header_keys(manifest.logical_index_id(), key, partition).into())
         .await
         .expect("read header")
-    {
-        Some(PersistentValue::PartitionHeader(header)) => Some(header),
-        None => None,
-        other => panic!("wrong header kind: {other:?}"),
-    }
+        .into_iter();
+    topology::compose_header(
+        values.next().expect("header"),
+        values.next().expect("counter"),
+    )
+    .expect("header view")
 }
 
 pub async fn state_of(
@@ -153,50 +152,6 @@ pub async fn synopsis_of(
         Some(PersistentValue::PartitionSynopsis(synopsis)) => Some(synopsis),
         None => None,
         other => panic!("wrong synopsis kind: {other:?}"),
-    }
-}
-
-pub async fn drain_header_of(
-    backend: &MemoryBackend,
-    manifest: &IndexManifest,
-    key: &TreeKey,
-    partition: PartitionKey,
-) -> Option<DrainHeader> {
-    match read_txn(backend, manifest)
-        .await
-        .get(LogicalKey::DrainHeader {
-            index: manifest.logical_index_id(),
-            tree_key: key.clone(),
-            partition,
-        })
-        .await
-        .expect("read drain header")
-    {
-        Some(PersistentValue::DrainHeader(header)) => Some(header),
-        None => None,
-        other => panic!("wrong drain header kind: {other:?}"),
-    }
-}
-
-pub async fn drain_synopsis_of(
-    backend: &MemoryBackend,
-    manifest: &IndexManifest,
-    key: &TreeKey,
-    partition: PartitionKey,
-) -> Option<PartitionSynopsis> {
-    match read_txn(backend, manifest)
-        .await
-        .get(LogicalKey::DrainSynopsis {
-            index: manifest.logical_index_id(),
-            tree_key: key.clone(),
-            partition,
-        })
-        .await
-        .expect("read drain synopsis")
-    {
-        Some(PersistentValue::PartitionSynopsis(synopsis)) => Some(synopsis),
-        None => None,
-        other => panic!("wrong drain synopsis kind: {other:?}"),
     }
 }
 
@@ -388,28 +343,12 @@ pub async fn reachable_leaves(
         }
         if header.level() == 1 {
             let entries = scan_leaf_entries(backend, manifest, key, partition).await;
-            let effective = if header.state() == PartitionState::ReceivingSplit {
-                let drain = drain_header_of(backend, manifest, key, partition)
-                    .await
-                    .unwrap_or_else(|| {
-                        panic!("ReceivingSplit leaf {partition:?} must have a DrainHeader")
-                    });
-                header.with_drain(drain).expect("effective header")
-            } else {
-                assert!(
-                    drain_header_of(backend, manifest, key, partition)
-                        .await
-                        .is_none(),
-                    "non-ReceivingSplit leaf {partition:?} must not have a DrainHeader"
-                );
-                header
-            };
             assert_eq!(
-                effective.entry_count() as usize,
+                header.entry_count() as usize,
                 entries.len(),
                 "exact leaf entry count"
             );
-            leaves.insert(partition, effective);
+            leaves.insert(partition, header);
         } else {
             let children = scan_child_entries(backend, manifest, key, partition).await;
             assert_eq!(
@@ -674,45 +613,28 @@ pub async fn stage_drained_branch<T: WriteTxn>(
     let root_digest = child_entry_digest_u128(pk(2), &[0.0], 0.0)
         .wrapping_add(child_entry_digest_u128(pk(3), &[10.0], 0.0))
         .to_be_bytes();
-    txn.put(
-        LogicalKey::Header {
-            index,
-            tree_key: key.clone(),
-            partition: pk(1),
-        },
-        PersistentValue::PartitionHeader(
-            PartitionHeader::new_internal(
-                2,
-                2,
-                0,
-                None,
-                PartitionTransition::Ready,
-                2,
-                0,
-                0,
-                root_digest,
-            )
-            .unwrap(),
-        ),
+    let root = PartitionHeader::new_internal(
+        2,
+        2,
+        0,
+        None,
+        PartitionTransition::Ready,
+        2,
+        0,
+        0,
+        root_digest,
     )
-    .await
     .unwrap();
+    let mut entries = header_entries(index, key, pk(1), root);
     for (partition, epoch, transition) in [
         (pk(2), 3, source_state),
         (pk(3), 0, PartitionTransition::Ready),
     ] {
-        txn.put(
-            LogicalKey::Header {
-                index,
-                tree_key: key.clone(),
-                partition,
-            },
-            PersistentValue::PartitionHeader(
-                PartitionHeader::new(1, 0, epoch, Some(pk(1)), transition).unwrap(),
-            ),
-        )
-        .await
-        .unwrap();
+        let leaf = PartitionHeader::new(1, 0, epoch, Some(pk(1)), transition).unwrap();
+        entries.extend(header_entries(index, key, partition, leaf));
+    }
+    for (entry_key, value) in entries {
+        txn.put(entry_key, value).await.unwrap();
     }
     for (child, centroid) in [(pk(2), 0.0), (pk(3), 10.0)] {
         txn.put(
@@ -759,13 +681,13 @@ impl<'a> TreeKeys<'a> {
         count: u32,
         epoch: u64,
         transition: PartitionTransition,
-    ) -> (LogicalKey, PersistentValue) {
+    ) -> Vec<(LogicalKey, PersistentValue)> {
         let parent_hint = (partition != pk(1)).then_some(pk(1));
-        (
-            self.header_key(partition),
-            PersistentValue::PartitionHeader(
-                PartitionHeader::new(level, count, epoch, parent_hint, transition).expect("header"),
-            ),
+        header_entries(
+            self.index,
+            self.key,
+            partition,
+            PartitionHeader::new(level, count, epoch, parent_hint, transition).expect("header"),
         )
     }
 
@@ -774,7 +696,7 @@ impl<'a> TreeKeys<'a> {
         partition: PartitionKey,
         level: u32,
         count: u32,
-    ) -> (LogicalKey, PersistentValue) {
+    ) -> Vec<(LogicalKey, PersistentValue)> {
         self.header(partition, level, count, 0, PartitionTransition::Ready)
     }
 
@@ -792,26 +714,26 @@ impl<'a> TreeKeys<'a> {
         parent: PartitionKey,
         child: PartitionKey,
         centroid: f32,
-    ) -> (LogicalKey, PersistentValue) {
-        (
+    ) -> Vec<(LogicalKey, PersistentValue)> {
+        vec![(
             self.edge_key(parent, child),
             PersistentValue::ChildEntry(ChildEntry::new(vec![centroid])),
-        )
+        )]
     }
 
     pub fn centroid(
         &self,
         partition: PartitionKey,
         centroid: f32,
-    ) -> (LogicalKey, PersistentValue) {
-        (
+    ) -> Vec<(LogicalKey, PersistentValue)> {
+        vec![(
             LogicalKey::Centroid {
                 index: self.index,
                 tree_key: self.key.clone(),
                 partition,
             },
             PersistentValue::PartitionCentroid(PartitionCentroid::new(vec![centroid])),
-        )
+        )]
     }
 }
 
@@ -847,7 +769,7 @@ pub fn populate_internal_digests(entries: &mut [(LogicalKey, PersistentValue)]) 
                 tree_key,
                 partition,
             },
-            PersistentValue::PartitionHeader(hdr),
+            PersistentValue::PartitionHeader(StoredHeader::Internal(hdr)),
         ) = (key, value)
             && hdr.level() > 1
             && hdr.child_digest() == [0; 16]
@@ -916,7 +838,7 @@ pub async fn sync_internal_digests(
                 tree_key: tree_key.clone(),
                 partition,
             },
-            PersistentValue::PartitionHeader(updated),
+            PersistentValue::PartitionHeader(StoredHeader::Internal(updated)),
         )
         .await
         .expect("put synced header");
@@ -928,11 +850,11 @@ pub async fn sync_internal_digests(
 /// populating canonical `child_digest` on staged internal headers.
 pub async fn put_entries<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
-    entries: impl IntoIterator<Item = (LogicalKey, PersistentValue)>,
+    entries: impl IntoIterator<Item = Vec<(LogicalKey, PersistentValue)>>,
 ) {
-    let mut entries: Vec<_> = entries.into_iter().collect();
+    let mut entries: Vec<_> = entries.into_iter().flatten().collect();
     populate_internal_digests(&mut entries);
     for (key, value) in entries {
-        txn.put(key, value).await.expect("put fixture entry");
+        put_seed(txn, key, value).await;
     }
 }

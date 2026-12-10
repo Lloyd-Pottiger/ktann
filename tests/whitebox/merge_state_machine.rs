@@ -19,9 +19,9 @@ use ktann::api::{
 use ktann::maintenance::{merge, split};
 use ktann::runtime::Runtime;
 use ktann::storage::backend::{AdmissionBudget, Backend, Capabilities, HardLimits, WriteTxn};
-use ktann::storage::keys::{self, LogicalKey, TreeKey};
+use ktann::storage::keys::{self, TreeKey};
 use ktann::storage::values::{
-    IndexManifest, LeafEntry, PartitionHeader, PartitionState, PartitionTransition, PersistentValue,
+    IndexManifest, LeafEntry, PartitionHeader, PartitionState, PartitionTransition,
 };
 use ktann::storage::{WriteLogicalTxn, topology};
 
@@ -168,28 +168,19 @@ async fn relocate_merge_leaf<T: WriteTxn>(
     moves: Vec<topology::RawLeafDrainEntry>,
 ) -> ktann::api::Result<(usize, Vec<PartitionKey>)> {
     let index = manifest.logical_index_id();
-    let source_header = topology::header_for_update(txn, index, key, source)
-        .await?
-        .expect("source header");
+    let source_header =
+        topology::header_for_update(txn, index, key, source, topology::Fence::Structure)
+            .await?
+            .expect("source header");
     let mut distinct: Vec<PartitionKey> = moves.iter().map(|entry| entry.target).collect();
     distinct.sort_unstable();
     distinct.dedup();
-    let keys: Vec<LogicalKey> = distinct
-        .iter()
-        .map(|&partition| LogicalKey::Header {
-            index,
-            tree_key: key.clone(),
-            partition,
-        })
-        .collect();
     let mut locked_targets: BTreeMap<PartitionKey, PartitionHeader> = BTreeMap::new();
-    for (target, value) in distinct
-        .into_iter()
-        .zip(txn.batch_get_for_update(keys).await?)
-    {
-        let Some(PersistentValue::PartitionHeader(header)) = value else {
-            panic!("expected target header for {target:?}");
-        };
+    for target in distinct {
+        let header =
+            topology::header_for_update(txn, index, key, target, topology::Fence::Structure)
+                .await?
+                .unwrap_or_else(|| panic!("expected target header for {target:?}"));
         locked_targets.insert(target, header);
     }
     topology::relocate_raw_leaf_entries(
@@ -837,13 +828,13 @@ async fn completion_removes_exactly_the_source_prefix_with_and_without_range_cle
             completed,
             topology::FinalizeMergeOutcome::Finalized { .. }
         ));
-        // Exactly the source's three fixed metadata keys — Header, Synopsis,
-        // and LeafCenter — plus its incoming Child Entry and retired
-        // MaintenanceHint are removed (-5), while the parent records one
-        // `ChildDelta` epoch entry for the removed child (+1) => net -4 keys.
+        // Exactly the source's four fixed metadata keys — Header, Leaf
+        // Counter, Synopsis, and LeafCenter — plus its incoming Child Entry and
+        // retired MaintenanceHint are removed (-6), while the parent records
+        // one `ChildDelta` epoch entry for the removed child (+1) => net -5 keys.
         assert_eq!(
             backend.db_key_count(),
-            keys_before - 4,
+            keys_before - 5,
             "source prefix, incoming edge, and hint are removed while parent appends one ChildDelta"
         );
         assert_eq!(edge_of(&backend, &manifest, &key, pk(1), pk(2)).await, None);

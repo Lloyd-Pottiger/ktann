@@ -494,31 +494,16 @@ impl MemoryWriteTxn<'_> {
 }
 
 impl WriteTxn for MemoryWriteTxn<'_> {
-    async fn get_for_update(&mut self, key: Bytes) -> Result<Option<Bytes>> {
+    fn protect(&mut self, keys: &[Bytes]) -> Result<()> {
         #[cfg(feature = "test-support")]
         {
-            self.backend.control.count(|c| c.get_for_update += 1);
-            self.backend
-                .check_write_fault(WriteFaultPoint::GetForUpdate)?;
+            self.backend.control.count(|c| c.protect += 1);
+            self.backend.check_write_fault(WriteFaultPoint::Protect)?;
         }
-        let value = self.view.lookup(&key)?;
-        self.protect_keys(std::slice::from_ref(&key))?;
-        Ok(value)
-    }
-
-    fn protect(&mut self, keys: &[Bytes]) -> Result<()> {
         for key in keys {
             self.view.validate_key(key)?;
         }
         self.protect_keys(keys)
-    }
-
-    async fn batch_get_for_update(&mut self, keys: Vec<Bytes>) -> Result<Vec<Option<Bytes>>> {
-        #[cfg(feature = "test-support")]
-        self.backend.control.count(|c| c.batch_get_for_update += 1);
-        let values = self.view.lookup_batch(&keys)?;
-        self.protect_keys(&keys)?;
-        Ok(values)
     }
 
     async fn put(&mut self, key: Bytes, value: Bytes) -> Result<()> {

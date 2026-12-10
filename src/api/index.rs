@@ -212,7 +212,7 @@ impl<B: Backend> Index<B> {
     /// capacity from `k` (`min(max(16, k + ceil(k / 4)), 65_536)`). Manifest
     /// validation, Tree Key enumeration, traversal, filtering, Vector Record
     /// loading, and exact reranking then read from one consistent backend
-    /// snapshot, while partition bodies, persisted synopses, and `Ready`-leaf
+    /// snapshot, while partition bodies, persisted synopses, and leaf
     /// validated record vectors are served by the Runtime's snapshot-validated
     /// Partition Cache.
     ///
@@ -411,6 +411,9 @@ impl<B: Backend> Index<B> {
                 .inner
                 .offer_fixups(&self.manifest, report.maintenance);
         }
+        self.runtime
+            .inner
+            .request_hint_confirmation(self.manifest.logical_index_id());
         Ok(report.outcomes)
     }
 

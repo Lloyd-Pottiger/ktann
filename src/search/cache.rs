@@ -1,15 +1,15 @@
 //! Byte-bounded sharded cache of snapshot-validated, immutable Partition search
-//! bodies, persisted Partition Synopses, and `Ready`-leaf canonical record
+//! bodies, persisted Partition Synopses, and leaf canonical record
 //! vectors.
 //!
 //! Bodies contain Child Entries or Leaf Entries, including empty partitions.
 //! Explicit graph-index reads can attach a restored graph sharing the Child
-//! Entries (`Arc<InternalBody>`). Persisted Partition Synopses for non-draining
+//! Entries (`Arc<InternalBody>`). Persisted Partition Synopses of
 //! leaves are cached under [`PartitionKind::Synopsis`] and are never
 //! synthesized from cached `LeafEntry`s (ADR 0010). Validated canonical `f32`
-//! vectors from `Ready` leaves are cached under [`PartitionKind::Record`] keyed
+//! vectors from leaves are cached under [`PartitionKind::Record`] keyed
 //! by `(index, tree_key, partition, record_id)` and validated against the
-//! leaf's monotonic `Ready` `cache_epoch`; `OpaquePayload` and filter fields
+//! leaf's monotonic `cache_epoch`; `OpaquePayload` and filter fields
 //! are never cached.
 //!
 //! An entry is reusable only when its kind and epoch match the snapshot Header.
@@ -160,7 +160,7 @@ impl<'a> CacheKeyRef<'a> {
         }
     }
 
-    /// Creates a borrowed cache key for a `Ready`-leaf record vector without
+    /// Creates a borrowed cache key for a leaf record vector without
     /// cloning `tree_key` or `record_id`.
     #[must_use]
     pub(crate) const fn record(
@@ -237,7 +237,7 @@ impl CacheKey {
         }
     }
 
-    /// Creates the cache key for one `Ready`-leaf record vector.
+    /// Creates the cache key for one leaf record vector.
     #[must_use]
     pub(crate) const fn record(
         index: LogicalIndexId,
@@ -1797,9 +1797,8 @@ impl PartitionCache {
 
     /// Looks up a batch of epoch-validated persisted `PartitionSynopsis` values.
     ///
-    /// Callers MUST supply the snapshot `PartitionHeader::cache_epoch()` for
-    /// non-`ReceivingSplit` leaves (`ReceivingSplit` leaves bypass synopsis
-    /// caching and are evaluated conservatively on search).
+    /// Callers MUST supply each leaf's snapshot `PartitionHeader::cache_epoch()`
+    /// (its Leaf Counter epoch), which advances with every Synopsis expansion.
     #[must_use]
     pub(crate) fn peek_synopsis_batch(
         &self,
@@ -1869,7 +1868,7 @@ impl PartitionCache {
     }
 
     /// Publishes a batch of snapshot-validated canonical `f32` record vectors
-    /// from `Ready` leaves, sharing the global byte capacity and 16-way S3-FIFO
+    /// from leaves, sharing the global byte capacity and 16-way S3-FIFO
     /// shards with partition bodies and synopses.
     pub(crate) fn install_record_batch(&self, items: Vec<CachedRecordInstall>) {
         self.install_payload_batch(items.into_iter().map(|item| {
@@ -3850,14 +3849,13 @@ mod tests {
     };
     use crate::observe::test_support::{counter_sum, snapshot_counters};
     use crate::storage::ReadLogicalTxn;
-    use crate::storage::keys::{self, LogicalKey, TreeKey};
+    use crate::storage::keys::{self, TreeKey};
     use crate::storage::test_support::{
         MockReadTxn, TestRng, empty_tree_key, id, pk, test_manifest,
     };
     use crate::storage::values::{
-        ChildEntry, DrainHeader, IndexManifest, LeafCenterValue, LeafEntry, PartitionCentroid,
-        PartitionHeader, PartitionSynopsis, PartitionTransition, PersistentValue, ValueCodec,
-        expect_header,
+        ChildEntry, IndexManifest, LeafCenterValue, LeafEntry, PartitionCentroid, PartitionHeader,
+        PartitionSynopsis, PartitionTransition, PersistentValue, ValueCodec,
     };
 
     use super::super::rabitq::{LeafCenter, ValidatedRaBitQ};
@@ -4216,27 +4214,15 @@ mod tests {
         assert!(probed[1].is_none());
         assert!(probed[2].is_none());
 
-        // ReceivingSplit uses effective combined epoch `header.with_drain(drain_header).cache_epoch()`.
-        let receiving = PartitionHeader::new(
-            1,
-            1,
-            5,
-            Some(pk(2)),
-            PartitionTransition::ReceivingSplit { source: pk(9) },
-        )
-        .expect("receiving");
-        let drain_header = DrainHeader::new(pk(9), 2, 3);
-        let combined = receiving.with_drain(drain_header).expect("combined");
-        assert_eq!(combined.cache_epoch(), 8);
-
+        // A later membership change (epoch 8) supersedes the epoch-5 synopsis.
         let mut merged = base.clone();
-        let mut drain_syn = PartitionSynopsis::empty(&m);
-        drain_syn
+        let mut expansion = PartitionSynopsis::empty(&m);
+        expansion
             .expand(&m, &[Value::I64(50)])
-            .expect("expand drain");
-        merged.merge(&m, &drain_syn).expect("merge");
+            .expect("expand synopsis");
+        merged.merge(&m, &expansion).expect("merge");
 
-        cache.install_synopsis_batch(vec![syn_install(combined.cache_epoch(), merged.clone())]);
+        cache.install_synopsis_batch(vec![syn_install(8, merged.clone())]);
         // Newer epoch 8 is not downgraded by racing install of epoch 5.
         cache.install_synopsis_batch(vec![syn_install(ready.cache_epoch(), base)]);
 
@@ -4409,14 +4395,15 @@ mod tests {
             .expect("encode test value")
     }
 
-    fn header_item(
+    /// Encoded rows of one partition's complete view (`Header` and, for a
+    /// leaf, `LeafCounter`).
+    fn header_items(
         manifest: &IndexManifest,
         partition: u64,
         level: u32,
         entry_count: u32,
         epoch: u64,
-    ) -> (Vec<u8>, Vec<u8>) {
-        let key = keys::header_key(index(), &tree_key(), pk(partition));
+    ) -> Vec<(Vec<u8>, Vec<u8>)> {
         let parent_hint = (partition != 1).then_some(pk(1));
         let header = PartitionHeader::new(
             level,
@@ -4426,10 +4413,10 @@ mod tests {
             PartitionTransition::Ready,
         )
         .expect("valid header");
-        (
-            key,
-            encode(manifest, &PersistentValue::PartitionHeader(header)),
-        )
+        crate::storage::topology::header_entries(index(), &tree_key(), pk(partition), header)
+            .into_iter()
+            .map(|(key, value)| (keys::encode_key(&key).unwrap(), encode(manifest, &value)))
+            .collect()
     }
 
     /// The origin `LeafCenter` every fixture leaf body starts with.
@@ -4472,8 +4459,7 @@ mod tests {
         epoch: u64,
     ) -> BTreeMap<Vec<u8>, Vec<u8>> {
         let mut data = BTreeMap::new();
-        let (key, value) = header_item(manifest, 1, 1, ids.len() as u32, epoch);
-        data.insert(key, value);
+        data.extend(header_items(manifest, 1, 1, ids.len() as u32, epoch));
         let (key, value) = center_item(manifest, 1);
         data.insert(key, value);
         for id in ids {
@@ -4491,13 +4477,16 @@ mod tests {
     ) -> Result<(Arc<CachedBody>, MockReadTxn)> {
         let mut txn = ReadLogicalTxn::for_index(mock, manifest);
         let tree = tree_key();
-        let header = expect_header(
-            txn.get(LogicalKey::Header {
-                index: manifest.logical_index_id(),
-                tree_key: tree.clone(),
-                partition: pk(partition),
-            })
-            .await?,
+        // Two point reads (the mock fails batch reads so body loading is
+        // proven scan-only).
+        let [header_key, counter_key] = crate::storage::topology::header_keys(
+            manifest.logical_index_id(),
+            &tree,
+            pk(partition),
+        );
+        let header = crate::storage::topology::compose_header(
+            txn.get(header_key).await?,
+            txn.get(counter_key).await?,
         )?
         .ok_or_else(|| Error::new(ErrorKind::Corruption))?;
         let kind = PartitionKind::from_level(header.level());
@@ -4570,14 +4559,14 @@ mod tests {
 
         // Miss scans once and caches; equal-epoch hit skips scan.
         let (first, mock) = load(&cache, &manifest, mock, 1).await.expect("load");
-        assert_eq!(mock.gets, 1);
+        assert_eq!(mock.gets, 2);
         assert_eq!(mock.scans, 1);
         assert_eq!(
             leaf_ids(&first),
             vec![Bytes::from_static(b"a"), Bytes::from_static(b"b")]
         );
         let (second, mut mock) = load(&cache, &manifest, mock, 1).await.expect("hit");
-        assert_eq!(mock.gets, 2);
+        assert_eq!(mock.gets, 4);
         assert_eq!(mock.scans, 1);
         assert!(Arc::ptr_eq(&first, &second));
 
@@ -4649,9 +4638,10 @@ mod tests {
             expected_body.child_digest(),
         )
         .unwrap();
-        data.insert(
-            keys::header_key(index(), &tree_key(), pk(1)),
-            encode(&manifest, &PersistentValue::PartitionHeader(header)),
+        data.extend(
+            crate::storage::topology::header_entries(index(), &tree_key(), pk(1), header)
+                .into_iter()
+                .map(|(key, value)| (keys::encode_key(&key).unwrap(), encode(&manifest, &value))),
         );
 
         let (body, _) = load(&cache, &manifest, mock_txn(data), 1)
@@ -4708,8 +4698,7 @@ mod tests {
 
         for (partition, level, entry_key, entry_val) in single_entry_cases {
             let mut data = BTreeMap::new();
-            let (hkey, hval) = header_item(&manifest, partition, level, 1, 1);
-            data.insert(hkey, hval);
+            data.extend(header_items(&manifest, partition, level, 1, 1));
             if level == 1 {
                 let (ckey, cval) = center_item(&manifest, partition);
                 data.insert(ckey, cval);
@@ -4738,9 +4727,8 @@ mod tests {
 
         // Divergent Header count fails closed.
         let mut count_mismatch = BTreeMap::new();
-        let (hk, hv) = header_item(&manifest, 1, 1, 2, 11);
+        count_mismatch.extend(header_items(&manifest, 1, 1, 2, 11));
         let (ek, ev) = leaf_item(&manifest, 1, b"a");
-        count_mismatch.insert(hk, hv);
         let (ck, cv) = center_item(&manifest, 1);
         count_mismatch.insert(ck, cv);
         count_mismatch.insert(ek.clone(), ev.clone());

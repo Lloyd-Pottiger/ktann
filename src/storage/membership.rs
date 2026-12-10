@@ -1,15 +1,24 @@
 //! Atomic Foreground Mutations of exact record membership (ADR 0001).
 //!
 //! Each mutation updates the Vector Record, Record Location, Opaque Payload,
-//! Leaf Entry, exact Header count, cache epoch, and Synopsis in one transaction.
-//! Routing and retries belong to maintenance; these operations use the supplied
-//! expected and target locations.
+//! Leaf Entry, leaf `LeafCounter`, and Synopsis in one transaction. Routing and
+//! retries belong to maintenance; these operations use the supplied expected
+//! and target locations.
 //!
-//! Record-group writes are queued in a [`MutationBuilder`]. Header and Synopsis
-//! changes accumulate per leaf so a batch reads and writes each authority once.
-//! Callers must validate that each Record ID appears at most once in the batch.
+//! Record-group writes are queued in a [`MutationBuilder`]. Leaf counter and
+//! Synopsis changes accumulate per leaf so a batch reads and writes each leaf's
+//! metadata once. Callers must validate that each Record ID appears at most
+//! once in the batch.
 //!
-//! Authoritative reads are update-protected. Invariant mismatches fail with
+//! Every counter add also marks the leaf's Maintenance Hint, so a leaf that
+//! concurrent writers jointly make actionable is never left unhinted.
+//!
+//! Conflicts are established only where the outcome depends on the value read:
+//! Record, Location, and Leaf Entry existence, a target leaf's structural
+//! `Header` (so a concurrent topology transition aborts the write), and a
+//! Synopsis this batch expands. Leaf counts and cache epochs change through
+//! commutative adds, so concurrent membership changes to one leaf never
+//! conflict with each other. Invariant mismatches fail with
 //! [`ErrorKind::Corruption`]; callers must roll back on any error.
 
 use std::collections::{BTreeMap, btree_map::Entry};
@@ -20,10 +29,11 @@ use crate::api::{Error, ErrorKind, LogicalIndexId, PartitionKey, Result, Value};
 use crate::storage::backend::WriteTxn;
 use crate::storage::keys::{LogicalKey, TreeKey};
 use crate::storage::maintenance_hints;
+use crate::storage::topology;
 use crate::storage::values::{
-    DrainHeader, IndexManifest, PartitionHeader, PartitionState, PartitionSynopsis,
-    PersistentValue, RecordLocation, ValueCodec, expect_drain_header, expect_header,
-    expect_location, expect_synopsis,
+    IndexManifest, LeafCounter, LeafCounterDelta, PartitionHeader, PartitionState,
+    PartitionSynopsis, PersistentValue, RecordLocation, ValueCodec, expect_location,
+    expect_synopsis,
 };
 use crate::storage::{MutationBuilder, WriteLogicalTxn};
 
@@ -38,33 +48,38 @@ pub struct PreparedWrite<'a> {
     pub synopsis_fields: &'a [Value],
 }
 
-/// Per-leaf Header and Synopsis write state for one mutation batch.
+/// Per-leaf counter and Synopsis write state for one mutation batch.
 ///
-/// The membership operations adjust exact Header counts and expand Synopses
-/// against this accumulator instead of writing each adjustment straight to
-/// the transaction: a leaf touched by N items is read once, adjusted once per
-/// item in input order with the same checked arithmetic, and written back
-/// once at [`flush_actionable`](Self::flush_actionable), so a batch's Header
-/// and Synopsis writes collapse from two puts per item to one per touched
-/// leaf. The first access
-/// to one leaf reads its Header or Synopsis update-protected through the
-/// transaction, establishing the same commit-time conflict the unbatched
-/// sequence establishes; later items observe their batch-mates' adjustments
-/// through the accumulator rather than through read-your-writes. The
-/// committed values and every per-item error are identical to the unbatched
-/// sequence.
+/// The first access to one leaf reads its snapshot view (structure plus
+/// counter) once; later items accumulate one [`LeafCounterDelta`] and one
+/// Synopsis expansion per leaf, which [`flush_actionable`](Self::flush_actionable)
+/// queues as one commutative counter add and at most one Synopsis put. A
+/// target leaf's structural `Header` is protected on first access; a source
+/// leaf's is not, because its exact Record Location and Leaf Entry are
+/// protected instead.
 #[derive(Default)]
 pub struct LeafAccumulator {
-    headers: BTreeMap<(TreeKey, PartitionKey), HeaderUpdate>,
-    drain_headers: BTreeMap<(TreeKey, PartitionKey), DrainHeader>,
+    leaves: BTreeMap<(TreeKey, PartitionKey), LeafUpdate>,
     synopses: BTreeMap<(TreeKey, PartitionKey), SynopsisExpansion>,
 }
 
-/// One leaf's accumulated Header state and whether it changed in this batch.
-struct HeaderUpdate {
-    initial: PartitionHeader,
-    header: PartitionHeader,
-    dirty: bool,
+/// One leaf's snapshot view and the batch's accumulated counter change.
+struct LeafUpdate {
+    snapshot: PartitionHeader,
+    delta: LeafCounterDelta,
+}
+
+impl LeafUpdate {
+    /// The leaf view after this batch, as observed from the snapshot; a
+    /// count driven negative is [`ErrorKind::Corruption`].
+    fn current(&self) -> Result<PartitionHeader> {
+        let counter = LeafCounter::new(
+            u64::from(self.snapshot.entry_count()),
+            self.snapshot.cache_epoch(),
+        )
+        .apply(self.delta)?;
+        self.snapshot.leaf_header()?.with_counter(counter)
+    }
 }
 
 /// One leaf's accumulated Synopsis state: the current expansion and whether
@@ -81,95 +96,86 @@ impl LeafAccumulator {
         Self::default()
     }
 
-    /// Returns one leaf's current Header: the accumulated adjustments when
-    /// the batch already touched the leaf, otherwise its stored Header read
-    /// update-protected. A missing Header is [`ErrorKind::Corruption`].
-    async fn header<T: WriteTxn>(
+    /// Returns one leaf's accumulated state, reading its snapshot view on
+    /// first access and protecting its structural `Header` when
+    /// `fence_structure`. A missing leaf or a non-leaf partition is
+    /// [`ErrorKind::Corruption`].
+    async fn leaf<T: WriteTxn>(
         &mut self,
         txn: &mut WriteLogicalTxn<'_, T>,
         index: LogicalIndexId,
         location: &RecordLocation,
-    ) -> Result<PartitionHeader> {
+        fence_structure: bool,
+    ) -> Result<&mut LeafUpdate> {
         let key = (location.tree_key().clone(), location.leaf());
-        if let Some(entry) = self.headers.get(&key) {
-            return Ok(entry.header);
+        if !self.leaves.contains_key(&key) {
+            let snapshot =
+                topology::read_header_opt(txn, index, location.tree_key(), location.leaf())
+                    .await?
+                    .ok_or_else(corrupt)?;
+            if snapshot.level() != 1 {
+                return Err(corrupt());
+            }
+            self.leaves.insert(
+                key.clone(),
+                LeafUpdate {
+                    snapshot,
+                    delta: LeafCounterDelta::default(),
+                },
+            );
         }
-        let header = expect_header(txn.get_for_update(header_key(index, location)).await?)?
-            .ok_or_else(|| Error::new(ErrorKind::Corruption))?;
-        self.headers.insert(
-            key,
-            HeaderUpdate {
-                initial: header,
-                header,
-                dirty: false,
-            },
-        );
-        Ok(header)
+        if fence_structure {
+            txn.protect(&[header_key(index, location)])?;
+        }
+        self.leaves.get_mut(&key).ok_or_else(corrupt)
     }
 
-    /// Stores one item's adjusted Header as the leaf's current state.
-    fn adjust_header(&mut self, location: &RecordLocation, header: PartitionHeader) {
-        let key = (location.tree_key().clone(), location.leaf());
-        match self.headers.entry(key) {
-            Entry::Occupied(mut entry) => {
-                let update = entry.get_mut();
-                update.header = header;
-                update.dirty = true;
-            }
-            Entry::Vacant(entry) => {
-                entry.insert(HeaderUpdate {
-                    initial: header,
-                    header,
-                    dirty: true,
-                });
-            }
-        }
+    /// Records one entry added to a write-accepting target leaf.
+    async fn add_entry<T: WriteTxn>(
+        &mut self,
+        txn: &mut WriteLogicalTxn<'_, T>,
+        index: LogicalIndexId,
+        target: &RecordLocation,
+    ) -> Result<()> {
+        let update = self.leaf(txn, index, target, true).await?;
+        expect_write_target(update.snapshot)?;
+        update.delta.merge(LeafCounterDelta::membership(1, 0, 0))
     }
 
-    /// Decrements one leaf's exact entry count on delete or cross-leaf move-out.
-    ///
-    /// Ordinarily decrements the primary Header (including on `ReceivingSplit`
-    /// leaves while `Header.entry_count > 0`, avoiding contention with split
-    /// draining). Only when a `ReceivingSplit` leaf's primary count is already
-    /// zero does it read and decrement the `DrainHeader` sidecar instead.
+    /// Records one entry replaced in place in a write-accepting target leaf.
+    async fn touch_entry<T: WriteTxn>(
+        &mut self,
+        txn: &mut WriteLogicalTxn<'_, T>,
+        index: LogicalIndexId,
+        target: &RecordLocation,
+    ) -> Result<()> {
+        let update = self.leaf(txn, index, target, true).await?;
+        expect_write_target(update.snapshot)?;
+        update.delta.merge(LeafCounterDelta::membership(0, 0, 1))
+    }
+
+    /// Records one entry removed from `source` on delete or cross-leaf
+    /// move-out. The source follows the exact stored Record Location, so any
+    /// state is legal; the removal must leave the snapshot count
+    /// non-negative.
     async fn remove_entry<T: WriteTxn>(
         &mut self,
         txn: &mut WriteLogicalTxn<'_, T>,
         index: LogicalIndexId,
-        location: &RecordLocation,
-    ) -> Result<PartitionHeader> {
-        let header = self.header(txn, index, location).await?;
-        if header.level() != 1 {
-            return Err(Error::new(ErrorKind::Corruption));
-        }
-        if header.entry_count() > 0 {
-            let adjusted = removed_entry(header)?;
-            self.adjust_header(location, adjusted);
-            return Ok(adjusted);
-        }
-        if !header.has_drain_sidecar() {
-            return Err(Error::new(ErrorKind::Corruption));
-        }
-        let key = (location.tree_key().clone(), location.leaf());
-        let drain_header = match self.drain_headers.get(&key) {
-            Some(drain_header) => *drain_header,
-            None => expect_drain_header(
-                txn.get_for_update(drain_header_key(index, location))
-                    .await?,
-            )?
-            .ok_or_else(|| Error::new(ErrorKind::Corruption))?,
-        };
-        self.drain_headers
-            .insert(key, drain_header.removed_entry()?);
-        Ok(header)
+        source: &RecordLocation,
+    ) -> Result<()> {
+        let update = self.leaf(txn, index, source, false).await?;
+        update.delta.merge(LeafCounterDelta::membership(0, 1, 0))?;
+        update.current().map(drop)
     }
 
     /// Expands one leaf's Synopsis with one exact Leaf projection.
     ///
     /// The stored Synopsis was fully validated at decode, so a projection
     /// mismatch here is caller input; a missing Synopsis is corruption. The
-    /// update-protected read on the first access already establishes the
-    /// commit-time conflict, so an unchanged expansion is never written.
+    /// Synopsis is read at the snapshot and protected only once this batch
+    /// changes it: synopses only grow outside topology transitions, so a
+    /// projection the snapshot already covers stays covered.
     async fn expand_synopsis<T: WriteTxn>(
         &mut self,
         txn: &mut WriteLogicalTxn<'_, T>,
@@ -180,30 +186,33 @@ impl LeafAccumulator {
         if !manifest.has_synopsis() {
             return Ok(());
         }
+        let index = manifest.logical_index_id();
         let key = (target.tree_key().clone(), target.leaf());
         let expansion = match self.synopses.entry(key) {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => {
-                let stored = expect_synopsis(
-                    txn.get_for_update(synopsis_key(manifest.logical_index_id(), target))
-                        .await?,
-                )?
-                .ok_or_else(|| Error::new(ErrorKind::Corruption))?;
+                let stored = expect_synopsis(txn.get(synopsis_key(index, target)).await?)?
+                    .ok_or_else(corrupt)?;
                 entry.insert(SynopsisExpansion {
                     synopsis: stored,
                     changed: false,
                 })
             }
         };
-        expansion.changed |= expansion.synopsis.expand_validated(manifest, projection);
+        if expansion.synopsis.expand_validated(manifest, projection) && !expansion.changed {
+            expansion.changed = true;
+            txn.protect(&[synopsis_key(index, target)])?;
+        }
         Ok(())
     }
 
-    /// Queues every accumulated Header and each changed Synopsis into the
-    /// caller's builder and returns the `(TreeKey, PartitionKey)` pairs that
-    /// should be offered to demand-driven maintenance.
+    /// Queues every accumulated counter add (each marking its leaf's
+    /// Maintenance Hint) and each changed Synopsis, returning the
+    /// `(TreeKey, PartitionKey)` pairs to offer to demand-driven maintenance.
     ///
-    /// A touched leaf is returned when it crossed the actionable boundary
+    /// Offers are a best-effort fast path judged from the snapshot view plus
+    /// this batch's own delta; the hint covers changes no writer observed. A
+    /// leaf is offered when it crossed the actionable boundary
     /// (`false -> true`) or when an already-oversized `Ready` leaf grows
     /// across a multiple of its configured split threshold
     /// (`entry_count > max && entry_count / max > initial.entry_count / max`).
@@ -216,44 +225,26 @@ impl LeafAccumulator {
         let index = manifest.logical_index_id();
         let config = manifest.config();
         let mut actionable = Vec::new();
-        for ((tree_key, partition), update) in self.headers {
-            if update.dirty {
-                deferred.put(
-                    LogicalKey::Header {
-                        index,
-                        tree_key: tree_key.clone(),
-                        partition,
-                    },
-                    PersistentValue::PartitionHeader(update.header),
-                )?;
-                let crossed = maintenance_hints::stage_transition(
-                    deferred,
-                    config,
-                    index,
-                    &tree_key,
-                    partition,
-                    update.initial,
-                    update.header,
-                )?;
-                let max = config.max_partition_entries(update.header.level());
-                let periodic_nudge = update.header.state() == PartitionState::Ready
-                    && update.header.entry_count() > max
-                    && max > 0
-                    && update.header.entry_count() / max > update.initial.entry_count() / max;
-                if crossed || periodic_nudge {
-                    actionable.push((tree_key, partition));
-                }
+        for ((tree_key, partition), update) in self.leaves {
+            if update.delta.is_empty() {
+                continue;
             }
-        }
-        for ((tree_key, partition), drain_header) in self.drain_headers {
-            deferred.put(
-                LogicalKey::DrainHeader {
-                    index,
-                    tree_key,
-                    partition,
-                },
-                PersistentValue::DrainHeader(drain_header),
-            )?;
+            topology::stage_marked_leaf_delta(deferred, index, &tree_key, partition, update.delta)?;
+            let before = update.snapshot;
+            let after = update.current()?;
+            if after.state() != PartitionState::Ready
+                || !maintenance_hints::is_actionable(config, partition, after)
+            {
+                continue;
+            }
+            let max = config.max_partition_entries(after.level());
+            let crossed = !maintenance_hints::is_actionable(config, partition, before);
+            let periodic_nudge = after.entry_count() > max
+                && max > 0
+                && after.entry_count() / max > before.entry_count() / max;
+            if crossed || periodic_nudge {
+                actionable.push((tree_key, partition));
+            }
         }
         for ((tree_key, partition), expansion) in self.synopses {
             if expansion.changed {
@@ -328,9 +319,7 @@ pub async fn insert_prepared_record<T: WriteTxn>(
             .deferred
             .put_raw_validated(payload_key(index, id), encoded_payload.clone())?;
     }
-    let header = writes.leaves.header(txn, index, target).await?;
-    let adjusted = added_entry(expect_write_target(header)?)?;
-    writes.leaves.adjust_header(target, adjusted);
+    writes.leaves.add_entry(txn, index, target).await?;
     writes
         .leaves
         .expand_synopsis(txn, manifest, target, prepared.synopsis_fields)
@@ -402,16 +391,14 @@ pub async fn replace_prepared_record<T: WriteTxn>(
 
         // The source follows the exact stored location, so any state is legal
         // for it; only the target must be a write-accepting leaf.
-        let _ = writes.leaves.remove_entry(txn, index, expected).await?;
+        writes.leaves.remove_entry(txn, index, expected).await?;
     }
 
-    let target_header = expect_write_target(writes.leaves.header(txn, index, target).await?)?;
-    let adjusted = if expected == target {
-        touched_entry(target_header)?
+    if expected == target {
+        writes.leaves.touch_entry(txn, index, target).await?;
     } else {
-        added_entry(target_header)?
-    };
-    writes.leaves.adjust_header(target, adjusted);
+        writes.leaves.add_entry(txn, index, target).await?;
+    }
     writes
         .leaves
         .expand_synopsis(txn, manifest, target, prepared.synopsis_fields)
@@ -454,7 +441,7 @@ pub async fn delete_record_in_batch<T: WriteTxn>(
     writes.deferred.delete(location_key)?;
     writes.deferred.delete(entry_key)?;
     writes.deferred.delete(payload_key(index, id))?;
-    let _ = writes.leaves.remove_entry(txn, index, &location).await?;
+    writes.leaves.remove_entry(txn, index, &location).await?;
     Ok(Some(location))
 }
 
@@ -482,15 +469,14 @@ pub(crate) fn classify_raw_location_pair(
 /// batch limit regardless of the caller's batch size.
 pub(crate) const MEMBERSHIP_READ_CHUNK: usize = 1_024;
 
-/// Warms `keys` in bounded update-protected batches. Advisory only: any error
-/// leaves remaining keys unwarmed so the caller's checked validation and apply
-/// path reproduces the error with exact input-position attribution.
-pub(crate) async fn warm_keys_for_update<T: WriteTxn>(
-    txn: &mut WriteLogicalTxn<'_, T>,
-    keys: &[LogicalKey],
-) {
+/// Warms the read cache for `keys` in bounded snapshot batches without
+/// protecting them; the checked validation and apply path protects exactly
+/// the keys its outcome depends on, served from the cache. Advisory only: any
+/// error leaves remaining keys unwarmed so that path reproduces the error with
+/// exact input-position attribution.
+pub(crate) async fn warm_keys<T: WriteTxn>(txn: &mut WriteLogicalTxn<'_, T>, keys: &[LogicalKey]) {
     for chunk in keys.chunks(MEMBERSHIP_READ_CHUNK) {
-        if txn.warm_for_update(chunk.to_vec()).await.is_err() {
+        if txn.batch_get_raw_plain(chunk.to_vec()).await.is_err() {
             return;
         }
     }
@@ -505,57 +491,8 @@ fn expect_write_target(header: PartitionHeader) -> Result<PartitionHeader> {
     }
 }
 
-/// Returns `header` with its exact count increased by one and epoch bumped.
-pub(crate) fn added_entry(header: PartitionHeader) -> Result<PartitionHeader> {
-    adjust_header(
-        header,
-        header
-            .entry_count()
-            .checked_add(1)
-            .ok_or_else(|| Error::new(ErrorKind::Corruption))?,
-    )
-}
-
-/// Returns `header` with its exact count decreased by one and epoch bumped.
-///
-/// A zero count on decrement is an impossible count and fails closed.
-pub(crate) fn removed_entry(header: PartitionHeader) -> Result<PartitionHeader> {
-    adjust_header(
-        header,
-        header
-            .entry_count()
-            .checked_sub(1)
-            .ok_or_else(|| Error::new(ErrorKind::Corruption))?,
-    )
-}
-
-/// Returns `header` with its count unchanged and epoch bumped.
-pub(crate) fn touched_entry(header: PartitionHeader) -> Result<PartitionHeader> {
-    adjust_header(header, header.entry_count())
-}
-
-/// Rebuilds a leaf `header` with `entry_count` and the next cache epoch,
-/// preserving `parent_hint` and inline `transition`.
-///
-/// Internal (`level > 1`) membership commits must use
-/// `PartitionHeader::apply_internal_membership_commit` so `child_edits`,
-/// `child_digest`, and `ChildDelta` stay atomic and consistent.
-fn adjust_header(header: PartitionHeader, entry_count: u32) -> Result<PartitionHeader> {
-    if header.level() != 1 {
-        return Err(Error::new(ErrorKind::Corruption));
-    }
-    let cache_epoch = header
-        .cache_epoch()
-        .checked_add(1)
-        .ok_or_else(|| Error::new(ErrorKind::Corruption))?;
-    PartitionHeader::new(
-        1,
-        entry_count,
-        cache_epoch,
-        header.parent_hint(),
-        header.transition(),
-    )
-    .map_err(|_| Error::new(ErrorKind::Corruption))
+fn corrupt() -> Error {
+    Error::new(ErrorKind::Corruption)
 }
 
 fn record_key(index: LogicalIndexId, id: &Bytes) -> LogicalKey {
@@ -587,14 +524,6 @@ fn header_key(index: LogicalIndexId, location: &RecordLocation) -> LogicalKey {
     }
 }
 
-fn drain_header_key(index: LogicalIndexId, location: &RecordLocation) -> LogicalKey {
-    LogicalKey::DrainHeader {
-        index,
-        tree_key: location.tree_key().clone(),
-        partition: location.leaf(),
-    }
-}
-
 fn synopsis_key(index: LogicalIndexId, location: &RecordLocation) -> LogicalKey {
     LogicalKey::Synopsis {
         index,
@@ -618,10 +547,10 @@ mod tests {
     use crate::storage::backend::{AdmissionBudget, HardLimits};
     use crate::storage::test_support::{FailingTxn, empty_tree_key, id, pk};
     use crate::storage::values::{
-        IndexLifecycle, IndexManifest, PartitionHeader, PartitionTransition,
+        IndexLifecycle, IndexManifest, LeafCounterDelta, PartitionHeader, PartitionTransition,
     };
 
-    use super::{HeaderUpdate, LeafAccumulator, WriteLogicalTxn};
+    use super::{LeafAccumulator, LeafUpdate, WriteLogicalTxn};
 
     #[test]
     fn flush_actionable_returns_boundary_crossings_and_periodic_oversize_nudges() {
@@ -645,39 +574,41 @@ mod tests {
         );
         let tk = empty_tree_key();
         let mut leaves = LeafAccumulator::new();
+        // (partition, parent hint, transition, snapshot count, added, removed, touched)
         let cases = [
             // Root staying healthy (3 -> 4): not actionable.
-            (pk(1), None, PartitionTransition::Ready, 3, 4),
+            (pk(1), None, PartitionTransition::Ready, 3, 1, 0, 0),
             // Leaf crossing max (4 -> 5): crossed false -> true => actionable.
-            (pk(2), Some(pk(1)), PartitionTransition::Ready, 4, 5),
+            (pk(2), Some(pk(1)), PartitionTransition::Ready, 4, 1, 0, 0),
             // Already-oversized leaf (5 -> 6, 6 % 4 != 0): not re-offered.
-            (pk(3), Some(pk(1)), PartitionTransition::Ready, 5, 6),
+            (pk(3), Some(pk(1)), PartitionTransition::Ready, 5, 1, 0, 0),
             // Already-oversized leaf hitting 2 * max (7 -> 8): periodic nudge.
-            (pk(4), Some(pk(1)), PartitionTransition::Ready, 7, 8),
+            (pk(4), Some(pk(1)), PartitionTransition::Ready, 7, 1, 0, 0),
             // Non-root leaf crossing below min (2 -> 1): crossed false -> true => actionable.
-            (pk(5), Some(pk(1)), PartitionTransition::Ready, 2, 1),
+            (pk(5), Some(pk(1)), PartitionTransition::Ready, 2, 0, 1, 0),
             // ReceivingSplit target (4 -> 8): not Ready => not actionable.
             (
                 pk(7),
                 Some(pk(1)),
                 PartitionTransition::ReceivingSplit { source: pk(6) },
                 4,
-                8,
+                4,
+                0,
+                0,
             ),
             // Multi-item batch jumping across 2 * max (6 -> 9): periodic nudge.
-            (pk(8), Some(pk(1)), PartitionTransition::Ready, 6, 9),
+            (pk(8), Some(pk(1)), PartitionTransition::Ready, 6, 3, 0, 0),
             // Delete batch shrinking an oversized leaf onto 2 * max (9 -> 8): not nudged.
-            (pk(9), Some(pk(1)), PartitionTransition::Ready, 9, 8),
+            (pk(9), Some(pk(1)), PartitionTransition::Ready, 9, 0, 1, 0),
             // Same-leaf upsert at 2 * max (8 -> 8): not nudged.
-            (pk(10), Some(pk(1)), PartitionTransition::Ready, 8, 8),
+            (pk(10), Some(pk(1)), PartitionTransition::Ready, 8, 0, 0, 1),
         ];
-        for (partition, parent_hint, transition, before, after) in cases {
-            leaves.headers.insert(
+        for (partition, parent_hint, transition, before, added, removed, touched) in cases {
+            leaves.leaves.insert(
                 (tk.clone(), partition),
-                HeaderUpdate {
-                    initial: PartitionHeader::new(1, before, 1, parent_hint, transition).unwrap(),
-                    header: PartitionHeader::new(1, after, 2, parent_hint, transition).unwrap(),
-                    dirty: true,
+                LeafUpdate {
+                    snapshot: PartitionHeader::new(1, before, 1, parent_hint, transition).unwrap(),
+                    delta: LeafCounterDelta::membership(added, removed, touched),
                 },
             );
         }

@@ -37,9 +37,10 @@
 //! 04 VectorRecord       [f32 LE; dim], [TypedValue; fields]
 //! 05 OpaquePayload      sized<u8>
 //! 06 RecordLocation     sized<u8 tree_key>, u64 leaf
-//! 07 PartitionHeader    u32 level, u32 count, u64 epoch, u64 parent_hint,
+//! 07 PartitionHeader    u32 level, u64 parent_hint,
 //!                       u8 state_tag, state-specific u64 keys
-//!                       [, u64 child_edits, u64 graph_epoch, u64 graph_edits,
+//!                       [, u32 count, u64 epoch, u64 child_edits,
+//!                        u64 graph_epoch, u64 graph_edits,
 //!                        bytes16 child_digest when level > 1]
 //! 08 PartitionCentroid  [f32 LE; dim], f64 dispersion
 //! 09 ChildEntry         [f32 LE; dim], f64 dispersion
@@ -62,7 +63,8 @@
 //! 12 GraphDescriptor    u32 nodes, u64 bytes,
 //!                       bytes16 binding, bytes16 checksum
 //! 13 GraphChunk         sized<u8>
-//! 14 DrainHeader        u64 source, u32 count, u64 epoch
+//! 16 LeafCounter        u64 LE count, u64 LE epoch (little-endian so
+//!                       commutative adds update it in place)
 //! 15 ChildDelta         sized<u64 added>, sized<u64 removed>
 //! -- MaintenanceHint    (0-byte empty payload, no tag byte)
 //! ```
@@ -82,7 +84,7 @@
 //! NULL/non-NULL flags, optional typed extrema, and the schema-governed
 //! fixed-size multi-probe Bloom byte string for synopsis-tracked non-Tree-Key
 //! fields only; indexes with zero synopsis-tracked fields persist no `Synopsis`
-//! or `DrainSynopsis` keys. The nested RaBitQ payload is an 8-byte
+//! keys. The nested RaBitQ payload is an 8-byte
 //! little-endian header followed by `dim` contiguous `i8` codes in
 //! `[-127, 127]` (`-128` is rejected fail-closed).
 
@@ -114,9 +116,9 @@ mod workspace;
 pub(crate) use authority::child_entry_digest_from_raw;
 #[doc(inline)]
 pub use authority::{
-    CHILD_DELTA_WINDOW, ChildDelta, DrainHeader, PartitionCentroid, PartitionHeader,
-    PartitionState, PartitionTransition, TreeManifest, child_entry_digest_u128,
-    compute_child_digest,
+    CHILD_DELTA_WINDOW, ChildDelta, LeafCounter, LeafCounterDelta, LeafHeader, PartitionCentroid,
+    PartitionHeader, PartitionState, PartitionTransition, StoredHeader, TreeManifest,
+    child_entry_digest_u128, compute_child_digest,
 };
 pub(crate) use build::MAX_SPLIT_KEYS;
 #[doc(inline)]
@@ -146,12 +148,8 @@ pub const MAX_PAYLOAD_BYTES: usize = crate::api::MAX_PAYLOAD_BYTES;
 /// The maximum encoded Partition Synopsis size.
 pub const MAX_SYNOPSIS_BYTES: usize = MAX_ENCODED_SYNOPSIS_BYTES;
 
-/// Exact encoded byte length of a `DrainHeader` sidecar value.
-pub(crate) const DRAIN_HEADER_ENCODED_LEN: usize = authority::DRAIN_HEADER_ENCODED_LEN;
-
-/// Maximum encoded byte length of any level-1 (leaf) `PartitionHeader` value.
-pub(crate) const MAX_LEAF_PARTITION_HEADER_ENCODED_LEN: usize =
-    authority::MAX_LEAF_PARTITION_HEADER_ENCODED_LEN;
+/// Exact encoded byte length of a `LeafCounter` value.
+pub(crate) const LEAF_COUNTER_ENCODED_LEN: usize = authority::LEAF_COUNTER_ENCODED_LEN;
 
 /// Maximum encoded byte length of any internal `PartitionHeader` value.
 pub(crate) const MAX_INTERNAL_PARTITION_HEADER_ENCODED_LEN: usize =
@@ -189,8 +187,8 @@ const TAG_BUILD_WORKSPACE: u8 = 0x0f;
 const TAG_BUILD_UNIT: u8 = 0x10;
 const TAG_GRAPH_DESCRIPTOR: u8 = 0x12;
 const TAG_GRAPH_CHUNK: u8 = 0x13;
-const TAG_DRAIN_HEADER: u8 = 0x14;
 const TAG_CHILD_DELTA: u8 = 0x15;
+const TAG_LEAF_COUNTER: u8 = 0x16;
 
 /// The persistent value family expected at a logical key.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -222,8 +220,8 @@ pub enum ValueKind {
     RecordLocation,
     /// A Partition Header.
     PartitionHeader,
-    /// A split-drain sidecar Header for a level-1 `ReceivingSplit` leaf.
-    DrainHeader,
+    /// A leaf's commutative entry count and cache epoch.
+    LeafCounter,
     /// A partition's immutable centroid.
     PartitionCentroid,
     /// A Child Entry envelope.
@@ -256,7 +254,7 @@ impl ValueKind {
             Self::OpaquePayload => Some(TAG_OPAQUE_PAYLOAD),
             Self::RecordLocation => Some(TAG_RECORD_LOCATION),
             Self::PartitionHeader => Some(TAG_PARTITION_HEADER),
-            Self::DrainHeader => Some(TAG_DRAIN_HEADER),
+            Self::LeafCounter => Some(TAG_LEAF_COUNTER),
             Self::PartitionCentroid => Some(TAG_PARTITION_CENTROID),
             Self::ChildEntry => Some(TAG_CHILD_ENTRY),
             Self::ChildDelta => Some(TAG_CHILD_DELTA),
@@ -298,9 +296,9 @@ pub enum PersistentValue {
     /// A Record Location.
     RecordLocation(RecordLocation),
     /// A Partition Header.
-    PartitionHeader(PartitionHeader),
-    /// A split-drain sidecar Header for a level-1 `ReceivingSplit` leaf.
-    DrainHeader(DrainHeader),
+    PartitionHeader(StoredHeader),
+    /// A leaf's commutative entry count and cache epoch.
+    LeafCounter(LeafCounter),
     /// A partition centroid.
     PartitionCentroid(PartitionCentroid),
     /// A Child Entry envelope.
@@ -335,7 +333,7 @@ impl PersistentValue {
             Self::OpaquePayload(_) => ValueKind::OpaquePayload,
             Self::RecordLocation(_) => ValueKind::RecordLocation,
             Self::PartitionHeader(_) => ValueKind::PartitionHeader,
-            Self::DrainHeader(_) => ValueKind::DrainHeader,
+            Self::LeafCounter(_) => ValueKind::LeafCounter,
             Self::PartitionCentroid(_) => ValueKind::PartitionCentroid,
             Self::ChildEntry(_) => ValueKind::ChildEntry,
             Self::ChildDelta(_) => ValueKind::ChildDelta,
@@ -366,8 +364,8 @@ macro_rules! expect_variant {
 
 expect_variant!(expect_tree_manifest, TreeManifest, TreeManifest);
 expect_variant!(expect_location, RecordLocation, RecordLocation);
-expect_variant!(expect_header, PartitionHeader, PartitionHeader);
-expect_variant!(expect_drain_header, DrainHeader, DrainHeader);
+expect_variant!(expect_stored_header, PartitionHeader, StoredHeader);
+expect_variant!(expect_leaf_counter, LeafCounter, LeafCounter);
 expect_variant!(expect_centroid, PartitionCentroid, PartitionCentroid);
 expect_variant!(expect_child_entry, ChildEntry, ChildEntry);
 expect_variant!(expect_graph_descriptor, GraphDescriptor, GraphDescriptor);
@@ -443,9 +441,9 @@ impl<'a> ValueCodec<'a> {
                 self.require_manifest()?;
                 authority::encode_partition_header(&mut encoder, *value)?;
             }
-            PersistentValue::DrainHeader(value) => {
+            PersistentValue::LeafCounter(value) => {
                 self.require_manifest()?;
-                authority::encode_drain_header(&mut encoder, *value);
+                authority::encode_leaf_counter(&mut encoder, *value);
             }
             PersistentValue::PartitionCentroid(value) => {
                 authority::encode_partition_centroid(
@@ -602,9 +600,9 @@ impl<'a> ValueCodec<'a> {
                 self.require_manifest()?;
                 PersistentValue::PartitionHeader(authority::decode_partition_header(&mut decoder)?)
             }
-            ValueKind::DrainHeader => {
+            ValueKind::LeafCounter => {
                 self.require_manifest()?;
-                PersistentValue::DrainHeader(authority::decode_drain_header(&mut decoder)?)
+                PersistentValue::LeafCounter(authority::decode_leaf_counter(&mut decoder)?)
             }
             ValueKind::PartitionCentroid => PersistentValue::PartitionCentroid(
                 authority::decode_partition_centroid(&mut decoder, self.require_manifest()?)?,
@@ -813,10 +811,8 @@ const fn value_kind_for_key(key: &LogicalKey) -> ValueKind {
         LogicalKey::Payload { .. } => ValueKind::OpaquePayload,
         LogicalKey::TreeManifest { .. } => ValueKind::TreeManifest,
         LogicalKey::Header { .. } => ValueKind::PartitionHeader,
-        LogicalKey::Synopsis { .. } | LogicalKey::DrainSynopsis { .. } => {
-            ValueKind::PartitionSynopsis
-        }
-        LogicalKey::DrainHeader { .. } => ValueKind::DrainHeader,
+        LogicalKey::Synopsis { .. } => ValueKind::PartitionSynopsis,
+        LogicalKey::LeafCounter { .. } => ValueKind::LeafCounter,
         LogicalKey::Centroid { .. } => ValueKind::PartitionCentroid,
         LogicalKey::LeafEntry { .. } => ValueKind::LeafEntry,
         LogicalKey::LeafCenter { .. } => ValueKind::LeafCenter,

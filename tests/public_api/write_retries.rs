@@ -60,7 +60,7 @@ fn record() -> Record {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn foreground_retries_open_and_manifest_aborts() {
-    for stage in [WriteFaultPoint::BeginWrite, WriteFaultPoint::GetForUpdate] {
+    for stage in [WriteFaultPoint::BeginWrite, WriteFaultPoint::Protect] {
         let backend = backend();
         let runtime = runtime(&backend);
         let index = runtime.create_index("index", config()).await.unwrap();
@@ -79,7 +79,7 @@ async fn foreground_retries_open_and_manifest_aborts() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn foreground_precommit_aborts_exhaust_and_other_errors_are_not_replayed() {
-    for stage in [WriteFaultPoint::BeginWrite, WriteFaultPoint::GetForUpdate] {
+    for stage in [WriteFaultPoint::BeginWrite, WriteFaultPoint::Protect] {
         for (kind, expected, attempts) in [
             (ErrorKind::RetryableAbort, ErrorKind::ContentionExhausted, 3),
             (ErrorKind::Backend, ErrorKind::Backend, 1),
@@ -110,7 +110,7 @@ async fn unknown_commit_after_precommit_retry_is_not_replayed() {
         let index = runtime.create_index("index", config()).await.unwrap();
         arm(
             &backend,
-            WriteFaultPoint::GetForUpdate,
+            WriteFaultPoint::Protect,
             1,
             ErrorKind::RetryableAbort,
         );
@@ -125,7 +125,7 @@ async fn unknown_commit_after_precommit_retry_is_not_replayed() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cancellation_and_deadline_interrupt_precommit_backoff() {
-    for stage in [WriteFaultPoint::BeginWrite, WriteFaultPoint::GetForUpdate] {
+    for stage in [WriteFaultPoint::BeginWrite, WriteFaultPoint::Protect] {
         for deadline in [false, true] {
             let backend = backend();
             let runtime = Runtime::new(
@@ -178,7 +178,7 @@ async fn cancellation_and_deadline_interrupt_precommit_backoff() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn maintenance_retries_manifest_and_open_with_its_own_budget() {
-    for stage in [WriteFaultPoint::BeginWrite, WriteFaultPoint::GetForUpdate] {
+    for stage in [WriteFaultPoint::BeginWrite, WriteFaultPoint::Protect] {
         for aborts in [1, 10] {
             let backend = backend();
             let runtime = runtime(&backend);
@@ -230,7 +230,7 @@ async fn maintenance_retries_manifest_and_open_with_its_own_budget() {
 async fn lifecycle_retries_complete_precommit_attempts() {
     for stage in [
         WriteFaultPoint::BeginWrite,
-        WriteFaultPoint::GetForUpdate,
+        WriteFaultPoint::Protect,
         WriteFaultPoint::BatchMutate,
     ] {
         let backend = backend();
@@ -257,7 +257,7 @@ async fn lifecycle_retries_complete_precommit_attempts() {
 async fn lifecycle_precommit_errors_are_bounded_and_classified() {
     for stage in [
         WriteFaultPoint::BeginWrite,
-        WriteFaultPoint::GetForUpdate,
+        WriteFaultPoint::Protect,
         WriteFaultPoint::BatchMutate,
     ] {
         for (kind, expected, attempts) in [

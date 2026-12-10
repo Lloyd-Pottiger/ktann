@@ -9,11 +9,11 @@ use crate::storage::backend::{ScanLimits, WriteTxn};
 use crate::storage::keys::{LogicalKey, TreeKey};
 use crate::storage::values::{
     ChildEntry, IndexManifest, PartitionHeader, PartitionState, PartitionTransition, ValueCodec,
-    expect_child_entry, expect_header,
+    expect_child_entry, expect_stored_header,
 };
 use crate::storage::{LogicalRange, LogicalReader, WriteLogicalTxn};
 
-use super::{corrupt, read_header};
+use super::{corrupt, read_header, read_headers};
 
 /// Maximum concurrent discovery pages, independent of the tree's fanout.
 /// Each leg retains the ordinary page bound; at most eight pages are live.
@@ -133,11 +133,14 @@ async fn try_lock_parent_hint<T: WriteTxn>(
         ])
         .await?
         .into_iter();
-    let parent_header = expect_header(
+    // A parent is internal, so its `Header` alone is its complete view.
+    let parent_header = expect_stored_header(
         protected
             .next()
             .ok_or_else(|| Error::new(ErrorKind::Backend))?,
-    )?;
+    )?
+    .map(|header| header.with_counter(None))
+    .transpose()?;
     let edge = expect_child_entry(
         protected
             .next()
@@ -318,16 +321,11 @@ async fn find_first_ready_peer_in_body<R: LogicalReader>(
             }
         }
         for chunk in siblings.chunks(MERGE_PEER_HEADER_CHUNK) {
-            let keys = chunk
-                .iter()
-                .map(|(partition, _)| LogicalKey::Header {
-                    index,
-                    tree_key: tree_key.clone(),
-                    partition: *partition,
-                })
-                .collect();
-            for ((child, raw_value), value) in chunk.iter().zip(reader.batch_get(keys).await?) {
-                let header = expect_header(value)?.ok_or_else(corrupt)?;
+            let partitions: Vec<PartitionKey> =
+                chunk.iter().map(|(partition, _)| *partition).collect();
+            let headers = read_headers(reader, index, tree_key, &partitions).await?;
+            for ((child, raw_value), header) in chunk.iter().zip(headers) {
+                let header = header.ok_or_else(corrupt)?;
                 if header.level() != level {
                     return Err(corrupt());
                 }
@@ -412,25 +410,9 @@ async fn level_bodies<R: LogicalReader>(
             if left == right || left == root || right == root {
                 return Err(corrupt());
             }
-            let values = reader
-                .batch_get(vec![
-                    LogicalKey::Header {
-                        index,
-                        tree_key: tree_key.clone(),
-                        partition: left,
-                    },
-                    LogicalKey::Header {
-                        index,
-                        tree_key: tree_key.clone(),
-                        partition: right,
-                    },
-                ])
-                .await?;
-            if values.len() != 2 {
-                return Err(Error::new(ErrorKind::Backend));
-            }
-            for (target, value) in [left, right].into_iter().zip(values) {
-                let header = expect_header(value)?.ok_or_else(corrupt)?;
+            let headers = read_headers(reader, index, tree_key, &[left, right]).await?;
+            for (target, header) in [left, right].into_iter().zip(headers) {
+                let header = header.ok_or_else(corrupt)?;
                 if header.level() != root_header.level() {
                     return Err(corrupt());
                 }
@@ -462,8 +444,9 @@ async fn level_bodies<R: LogicalReader>(
                         partition,
                     })
                     .collect();
+                // Only the level is checked, so the structural `Header` suffices.
                 for value in reader.batch_get(header_keys).await? {
-                    let header = expect_header(value)?.ok_or_else(corrupt)?;
+                    let header = expect_stored_header(value)?.ok_or_else(corrupt)?;
                     if header.level() != current_level {
                         return Err(corrupt());
                     }

@@ -51,40 +51,44 @@ Foreground writes execute along a single atomic pipeline across
      ([ADR 0019](../adr/0019-fail-closed-and-verify-offline.md)).
    - All descent authority reads stay plain (`Snapshot`) regardless of
      `write_beam_size` or wave size so unchosen sibling leaves and
-     `DrainingSplit` / `Merging` sources are never locked before redirect
-     (preserving [ADR 0014](../adr/0014-expose-then-drain-splits.md)
-     `DrainHeader` conflict isolation); only the final chosen target `Header`s
-     are update-protected in the combined `warm_for_update` batch below.
+     `DrainingSplit` / `Merging` sources are never protected; only the final
+     chosen targets' structural `Header`s are protected below.
    - Encountering `DrainingSplit` redirects to the nearer transient target
-     `Centroid`, and write validation locks ONLY `Header(target)` (verifying
-     its inline `ReceivingSplit { source }` — never locking `Header(source)` so
-     redirected foreground inserts never conflict with background split drain
-     batches updating `Header(source)`). Encountering `Merging` selects a
-     current same-level `Ready` target via bounded O(log N) top-`K` (`K = 16`)
+     `Centroid`, and write validation protects only the structural
+     `Header(target)` (verifying its inline `ReceivingSplit { source }`). Drain
+     batches change only the targets' `LeafCounter`s and the moved entries, so
+     redirected foreground inserts and concurrent drains never conflict
+     ([ADR 0014](../adr/0014-expose-then-drain-splits.md)). Encountering
+     `Merging` selects a current same-level `Ready` target via bounded O(log N) top-`K` (`K = 16`)
      descent with a stop-on-first-`Ready` fallback (retrying under the shared
      `RetryPolicy` and returning `ContentionExhausted` if none exists).
-5. **Combined conflict protection & `LeafAccumulator` commit**: Merge route
-   validation keys (`Header(target)` and, for ordinary non-redirected non-root
-   leaves, incoming `ChildEntry`) and remaining membership reads (`VectorRecord`,
-   `LeafEntry`, source `Header`, target `Synopsis`) into one `warm_for_update`
-   round trip.
+5. **Read-set protection & `LeafAccumulator` commit**: One plain snapshot
+   round trip warms route validation keys (`Header(target)` and, for ordinary
+   non-redirected non-root leaves, incoming `ChildEntry`) and the remaining
+   membership reads (`VectorRecord`, `LeafEntry`, target `LeafCounter` and
+   `Synopsis`, source `Header` and `LeafCounter`). The attempt then protects
+   exactly the keys its outcome depends on: Record, Location, and Leaf Entry
+   existence, each target's structural `Header` and incoming `ChildEntry` (so
+   a concurrent split, merge, or retirement aborts it), and a target
+   `Synopsis` only when this batch expands it. A source leaf's `Header` is not
+   protected, because its exact `LeafEntry` and `RecordLocation` are.
    `LeafAccumulator` coalesces all batch changes per touched leaf (staging
    pre-encoded `VectorRecord`, `OpaquePayload`, and `LeafEntry` bytes alongside
-   `RecordLocation`, primary `Header` counts/epochs, primary `Synopsis`
-   expansions, and atomic `MaintenanceHint` boundary transitions) and flushes
-   in canonical key order via `flush_actionable` + `apply_final`. On a level-1
-   `ReceivingSplit` leaf, inserts/same-leaf upserts touch only primary `Header`
-   and `Synopsis`; deletes/cross-leaf move-outs decrement primary `Header` while
-   positive and fall through to `DrainHeader` only when primary count is already
-   zero.
+   `RecordLocation`, one commutative `LeafCounter` add with its
+   `MaintenanceHint` mark, and one `Synopsis` put when expanded) and flushes in
+   canonical
+   key order via `flush_actionable` + `apply_final`. Concurrent foreground
+   writes to one leaf therefore never conflict on its count or epoch, and a
+   `ReceivingSplit` target needs no separate drain accounting.
 6. **Retry vs unknown outcome & post-commit offers**: Definite
    `RetryableAbort` or `NoReadyMergeTarget` discards all routes and replays the
    complete attempt from a fresh snapshot under one shared `RetryPolicy`
    (`ContentionExhausted` on exhaustion); `CommitOutcomeUnknown` returns
-   immediately without retry. After commit, `LeafAccumulator::flush_actionable`
-   emits only leaves that crossed the actionable boundary (`false -> true`) or
-   periodic oversize multiples (`entry_count / max > initial / max`) for
-   best-effort offering to the Runtime's `FixupQueue`.
+   immediately without retry. After commit, leaves whose snapshot view plus
+   the batch's own delta crossed the actionable boundary (`false -> true`) or
+   a periodic oversize multiple (`entry_count / max > initial / max`) are
+   offered best-effort to the Runtime's `FixupQueue`; the hint marks cover
+   crossings that concurrent writers made without observing them.
 
 ## 2. Tree shape
 
@@ -104,14 +108,14 @@ persisted.
 
 ## 3. State-machine rules
 
-Every durable transition is stored inline inside single-key `PartitionHeader`
-(no separate `State` key and no wall-clock timestamps). All four states remain
+Every durable transition is stored inline in the structural `Header` (no
+separate `State` key and no wall-clock timestamps). All four states remain
 searchable:
 
-| `PartitionTransition` | Entry trigger | Search traversal | Foreground Insert / Upsert / Delete | Level-1 sidecars | `MaintenanceHint` |
+| `PartitionTransition` | Entry trigger | Search traversal | Foreground Insert / Upsert / Delete | Transient keys | `MaintenanceHint` |
 | --- | --- | --- | --- | --- | --- |
-| `Ready` | Initial root, 1-txn atomic leaf split targets, split target promotion | Visited via root or incoming `ChildEntry` | Accepts all; updates primary `Header` + `Synopsis` | None | Present iff oversized, undersized non-root, or graph-actionable internal |
-| `ReceivingSplit { source }` | Atomic split exposure | Visited via own incoming `ChildEntry` (root-split targets injected by root's inline `Header`) | Accepts inserts/relocations on primary `Header`/`Synopsis`; deletes/move-outs decrement primary `Header`, then `DrainHeader` if primary is 0 | Transient `Centroid`; level-1 also `DrainHeader { source }` (+ `DrainSynopsis` if synopsis-tracked) | Absent (owned by draining source) |
+| `Ready` | Initial root, 1-txn atomic leaf split targets, split target promotion | Visited via root or incoming `ChildEntry` | Accepts all; adds to `LeafCounter`, expands `Synopsis` | None | Present when oversized, undersized non-root, or graph-actionable internal; also marks unconfirmed leaf count changes |
+| `ReceivingSplit { source }` | Atomic split exposure | Visited via own incoming `ChildEntry` (root-split targets injected by root's inline `Header`) | Accepts all, exactly as `Ready` | `Centroid` | Only unconfirmed foreground marks (the draining source owns maintenance) |
 | `DrainingSplit { left, right }` | Atomic split exposure from over-max `Ready` | Non-root via `ChildEntry`; root injects `left`/`right` directly from root `Header` | Redirects inserts/upserts to nearer target; deletes follow `RecordLocation` | None | Present on source |
 | `Merging` | Undersized non-root `Ready` with `>= 1` `Ready` peer | Visited normally | Rejects inserts; relocates upserts to `Ready` peer; deletes follow `RecordLocation` | None | Present on source |
 
@@ -132,7 +136,7 @@ When `split::advance_observed` observes an over-maximum `Ready` leaf
 
 1. **Snapshot plan outside write locks (`train_leaf_split_snapshot`)**: Reusing
    the caller's validated read snapshot at
-   `snapshot_epoch = Header(L).cache_epoch()`, load all validated raw
+   `snapshot_epoch = LeafCounter(L).cache_epoch`, load all validated raw
    `LeafEntry` bytes and preprocessed `VectorRecord` routing vectors, close the
    read snapshot, and run deterministic balanced Lloyd training
    ([ADR 0015](../adr/0015-incremental-binary-kmeans-tree.md)) to
@@ -144,21 +148,22 @@ When `split::advance_observed` observes an over-maximum `Ready` leaf
 2. **Reserve target keys & minimal lock set**: Reserve `(left, right)` from the
    Runtime's ADR 0013 `PartitionKeyPool` before opening the write transaction
    (or inline from `TreeManifest` for standalone callers). The write transaction
-   update-protects only 4 conflict keys for non-root splits (`Manifest` via
-   `open_validated_write`, `Header(L)`, and O(1) `resolve_and_lock_parent` ->
-   `[Header(P), ChildEntry(P, L)]`) and only 2 conflict keys for root splits
-   (`Manifest`, `Header(ROOT)`), revalidating `Ready && level == 1 && entry_count > max_leaf`.
-3. **Atomic commit (`cache_epoch == snapshot_epoch`)**: Because every mutation
-   to a `Ready` leaf unconditionally increments `Header(L).cache_epoch()`, an
+   protects only 5 keys for non-root splits (`Manifest` via
+   `open_validated_write`, `Header(L)`, `LeafCounter(L)`, and O(1)
+   `resolve_and_lock_parent` -> `[Header(P), ChildEntry(P, L)]`) and only 3
+   keys for root splits (`Manifest`, `Header(ROOT)`, `LeafCounter(ROOT)`),
+   revalidating `Ready && level == 1 && entry_count > max_leaf`.
+3. **Atomic commit (`cache_epoch == snapshot_epoch`)**: Because every
+   membership change to a leaf advances `LeafCounter(L).cache_epoch`, an
    unchanged epoch proves all snapshot `LeafEntry`s and `RecordLocation`s remain
-   untouched. One `MutationBuilder` atomically creates `Ready` `left` and
+   untouched; protecting `LeafCounter(L)` keeps that proof valid at commit. One `MutationBuilder` atomically creates `Ready` `left` and
    `right` (`level=1`, exact counts, `cache_epoch=1`, exact `parent_hint`, exact
    `Synopsis`es if enabled, `LeafCenter`s quantized from the trained
-   centroids, zero `DrainHeader`/`DrainSynopsis`/`Centroid` sidecars, and
-   `MaintenanceHint` only if still actionable), moves each `LeafEntry` with its
-   field bytes intact and its code re-encoded against the target's center from
-   the snapshot routing vector (current because `cache_epoch` is unchanged),
-   repoints `RecordLocation`s (write-conflicting any
+   centroids, no `Centroid`, and `MaintenanceHint` only if still actionable),
+   moves each `LeafEntry` with its field bytes intact and its code re-encoded
+   against the target's center from the snapshot routing vector (current
+   because `cache_epoch` is unchanged), repoints `RecordLocation`s
+   (write-conflicting any
    racing remote delete/upsert for strict serializability), deletes
    `MaintenanceHint(L)`, and switches topology:
    - **Non-root (`L != PartitionKey(1)`)**: deletes `ChildEntry(P, L)`, installs
@@ -169,11 +174,12 @@ When `split::advance_observed` observes an over-maximum `Ready` leaf
      rolling-window expiry delete), updates `MaintenanceHint(P)` on actionable
      or graph-drift boundary crossings, and retires `L` via `TransactionalClear`
      (`txn.apply` + `txn.clear_range(partition_prefix(L))`) or `PointDeletes`
-     (`Header(L)`, optional `Synopsis(L)`, `LeafCenter(L)`, and all
-     `LeafEntry(L, id)`).
+     (`Header(L)`, `LeafCounter(L)`, optional `Synopsis(L)`, `LeafCenter(L)`,
+     and all `LeafEntry(L, id)`).
    - **Root (`L == PartitionKey(1)`)**: promotes `ROOT` in place from level 1 to
      level 2 using point deletes only (never `clear_range(ROOT)`) for all
-     `LeafEntry(ROOT, id)`, `LeafCenter(ROOT)`, and optional `Synopsis(ROOT)`, installs
+     `LeafEntry(ROOT, id)`, `LeafCounter(ROOT)`, `LeafCenter(ROOT)`, and
+     optional `Synopsis(ROOT)`, installs
      `ChildEntry(ROOT, left/right)`, updates `Header(ROOT)` (`level=2`,
      `entry_count=2`, `cache_epoch + 1`, `parent_hint=None`, `Ready`,
      `child_edits=2`, `graph_epoch=0`, `graph_edits=0`,
@@ -181,7 +187,7 @@ When `split::advance_observed` observes an over-maximum `Ready` leaf
      `ChildDelta(ROOT, new_epoch) = { added: [left, right], removed: [] }`, and
      clears `MaintenanceHint(ROOT)`.
 4. **Same-transaction `expose_split` fallback**: If
-   `Header(L).cache_epoch() != snapshot_epoch` (concurrent mutation) or if
+   `LeafCounter(L).cache_epoch != snapshot_epoch` (concurrent mutation) or if
    staging the mutation set exceeds `AdmissionBudget` or
    `MAX_TXN_AFFECTED_BYTES` (`LimitExceeded` from `MutationBuilder` or a failed
    `can_apply_with_clear` check), the exact same write transaction reuses the already-trained `(left_centroid, right_centroid)`
@@ -204,13 +210,17 @@ protocol (`Ready -> DrainingSplit -> completed`):
 2. **Reserve target keys & atomically expose (`expose_split`)**: Before opening
    the write transaction, reserve two never-reused target Partition Keys from
    the Runtime's ADR 0013 `PartitionKeyPool` (or inline from `TreeManifest` for
-   standalone callers). One atomic write transaction update-protects
-   `Header(source)` (revalidating `Ready && entry_count > max`), resolves and
+   standalone callers). One atomic write transaction protects the structural
+   `Header(source)` (revalidating `Ready && entry_count > max` from the
+   snapshot count; concurrent membership changes do not abort exposure,
+   because exposure redirects later writes and the drain moves whatever the
+   counter accounts for), resolves and
    update-protects the non-root parent via O(1) advisory `parent_hint`
    (`resolve_and_lock_parent`, falling back to bounded root-down edge discovery
    only on hint miss), creates both `ReceivingSplit { source }` targets
-   (without reading their never-reused keys) with exact `parent_hint`, transient `LogicalKey::Centroid`, and level-1
-   `DrainHeader { source }` / optional `DrainSynopsis`, installs both
+   (without reading their never-reused keys) with exact `parent_hint`,
+   transient `LogicalKey::Centroid`, and for leaves a zero `LeafCounter` and
+   empty `Synopsis` when synopsis-tracked, installs both
    `ChildEntry` edges into the parent (for non-root splits), transitions
    `source` directly to `DrainingSplit { left, right }`, and stages
    `MaintenanceHint` updates. On non-root exposure, the parent is offered as a
@@ -230,8 +240,12 @@ entry cannot fit), loads `VectorRecord`s and computes routing vectors/distances
 in that read snapshot, closes the snapshot, opens a short write transaction, and
 revalidates raw `LeafEntry` + `RecordLocation` (or `ChildEntry`) keys without
 reading `VectorRecord`s or running FWHT inside the write transaction. The driver
-passes its already-locked source and target headers/sidecars directly into
-`storage::topology::relocation`, avoiding redundant header reads and decodes.
+protects only the source's and targets' structural `Header`s and passes their
+views directly into `storage::topology::relocation`, avoiding redundant header
+reads and decodes. Leaf counts move through commutative `LeafCounter` adds
+(negative on the source), so a drain batch conflicts with a concurrent
+foreground write only when both touch the same moved entry, a topology
+transition, or the same `Synopsis` expansion.
 Each still-present entry keeps its field bytes and re-encodes its code from the
 planning snapshot's routing vector against its target's `LeafCenter` (split
 targets are exposed with `LeafCenter`s quantized from their trained centroids),
@@ -250,24 +264,21 @@ concurrently deleted entries; any remaining inconsistency is `Corruption`):
   `AdmissionBudget`, `MAX_TXN_AFFECTED_BYTES`, and `1,024` Child Entries per
   transaction), reducing internal drain transactions and `ChildDelta` epoch
   bumps on high-dimensional indexes.
-- Level-1 split draining writes target `DrainHeader` (and `DrainSynopsis` when
-  present) and validates `drain.source() == source` directly from `DrainHeader`
-  without ever reading or locking `Header(target)` — keeping primary `Header`
-  and `Synopsis` completely uncontended with concurrent foreground writes.
+- Target `Synopsis`es are read at the snapshot and protected only when a
+  batch expands them; split targets accept foreground writes exactly like
+  `Ready` leaves while draining.
 - Drain placement normally chooses the nearer transient target centroid under
   `clustering_metric`, reserving remaining entries when needed so each target can
-  reach the level minimum (reading level-1 target primary `Header`s once in the
-  read snapshot without update protection plus protected `DrainHeader` counts).
+  reach the level minimum (using the target counts in the write snapshot).
 
 ### 4.3 Complete
 
-Exact source `Header` count `0` is the sole proof that draining is complete; no
-entry rescan runs. Completion deletes both targets' transient
-`LogicalKey::Centroid` keys as both targets promote to `Ready`. For a level-1
-split, completion also atomically folds each target's `DrainHeader` into primary
-`Header` (`entry_count = header + drain`, `cache_epoch = header + drain + 1`),
-unions `DrainSynopsis` into `Synopsis` when present, and deletes both sidecar
-keys. Every internal membership commit (`split_leaf_atomic`, `expose_split`,
+Exact source count `0`, read with the source's `LeafCounter` protected for a
+leaf, is the sole proof that draining is complete; no entry rescan runs.
+Completion deletes both targets' transient `LogicalKey::Centroid` keys as both
+targets promote to `Ready`, protecting and rewriting only their structural
+`Header`s so their counters keep accepting concurrent writes. Every internal
+membership commit (`split_leaf_atomic`, `expose_split`,
 `relocate_child_entries`, `finalize_split`, `merge_leaf_atomic`,
 `finalize_merge`, and root split promotion) increments the touched internal
 partition's `Header::cache_epoch` by `+1`, increments `child_edits` by
@@ -298,22 +309,25 @@ For an undersized non-root `Ready` leaf (`level == 1`,
 `entry_count < min_leaf_partition_entries`):
 
 1. **Snapshot plan outside write locks**: In the dispatch read snapshot at
-   `snapshot_epoch = Header(L).cache_epoch()`, a non-empty leaf scans all
+   `snapshot_epoch = LeafCounter(L).cache_epoch`, a non-empty leaf scans all
    validated raw `LeafEntry` pairs (failing closed if the count disagrees with
-   `Header(L).entry_count()`), loads routing vectors, and selects a per-entry
+   `LeafCounter(L).entry_count`), loads routing vectors, and selects a per-entry
    `Ready` target `T_i` by the same bounded routing as a merge drain batch,
    reporting `NoReadyTarget` when none exists. An empty leaf plans no moves.
-2. **Atomic commit**: The write transaction update-protects `Header(L)` and
-   revalidates eligibility. When `cache_epoch == snapshot_epoch`, it warms the
-   advisory parent edge and every `Header(T_i)`/`Synopsis(T_i)` in one
-   `warm_for_update` round trip and update-protects every `T_i`, requiring each
-   to remain `Ready` at level 1. An empty leaf instead locks its incoming edge
+2. **Atomic commit**: The write transaction protects the structural
+   `Header(L)` and revalidates eligibility. When `cache_epoch == snapshot_epoch`,
+   it warms the advisory parent edge and every `T_i` view and `Synopsis` in one
+   snapshot round trip and protects every structural `Header(T_i)`, requiring
+   each to remain `Ready` at level 1; a `Synopsis(T_i)` is protected only when
+   the merge expands it, and the commit protects `LeafCounter(L)` so any
+   concurrent membership change of `L` aborts it. An empty leaf instead locks its incoming edge
    and update-protects one legal same-level `Ready` witness peer, so concurrent
    empty-leaf merges cannot retire a tree's last leaf; with no such peer it
    reports `NoReadyTarget`. The transaction then moves each `LeafEntry`,
    re-encoding its code against the target's `LeafCenter` from the planning
-   snapshot's routing vector, repoints `RecordLocation`s (write-conflicting any racing remote
-   mutation), updates target `Header`s, `Synopsis`es, and `MaintenanceHint`s,
+   snapshot's routing vector, repoints `RecordLocation`s (write-conflicting any
+   racing remote mutation), adds to target `LeafCounter`s, updates `Synopsis`es
+   and `MaintenanceHint`s,
    removes `ChildEntry(P, L)` with one parent membership commit (one
    `ChildDelta(P) = { added: [], removed: [L] }`), and retires `L` via
    `TransactionalClear` or `PointDeletes`.
@@ -335,7 +349,10 @@ stop-on-first-`Ready` peer scan only when all top-`K` candidates are
 non-`Ready`) and moves entries atomically using the raw zero-`VectorRecord`
 relocation path. If no `Ready` target exists, the searchable `Merging` source
 remains and reports `FixupExecution::Stalled`; it never creates a target or
-reverts to `Ready`. Once exact count hits `0`, completion resolves and validates
+reverts to `Ready`. `begin_merge` and drain batches protect only the
+source's structural `Header`, so concurrent deletes from a `Merging` source
+never conflict with them. Once the exact count (read with the source's
+`LeafCounter` protected for a leaf) hits `0`, completion resolves and validates
 the incoming edge via `resolve_and_lock_parent` and removes the source prefix or
 fixed metadata keys atomically without changing target state.
 
@@ -347,10 +364,33 @@ whole mutation from a fresh snapshot. Externally rediscovered `DrainingSplit` or
 [progress-probe check](runtime-operations.md#32-clock-free-progress-probe-recovery)
 before takeover; same-process work and retries continue without delay.
 
+Conflicts come only from protected keys ([Storage](storage.md#1-backend-contract)).
+Structure is protected; aggregates change commutatively. Two foreground writes
+therefore conflict only on the same Record ID or a `Synopsis` both expand, and
+a foreground write conflicts with maintenance only on an entry a drain moves, a
+topology transition of a leaf it targets, a `Synopsis` both expand, or the
+`LeafCounter` that an atomic split or merge, or a completion's zero-count
+proof, protects. Exposure, `begin_merge`, and drain batches protect only
+structure, so a continuously written leaf still starts and finishes its split
+or merge.
+
 All transitions update hash-sharded `MaintenanceHint` keys atomically in the
 same transaction (`split_leaf_atomic`, `expose_split`, `merge_leaf_atomic`,
 `begin_merge`, merge relocations, and completion/retirement across both
-clear-range and point-delete branches).
+clear-range and point-delete branches). Because writers do not protect leaf
+counts, concurrent writers can jointly push a leaf across a threshold without
+any of them observing it. Every `LeafCounter` change whose writer does not
+protect the counter therefore also marks the leaf's hint, so the hint set is a
+superset of the actionable partitions at every commit, crash-safe and without
+any foreground read. Only split drains skip the marks: the source is hinted for
+its whole transition, and `finalize_split` protects the source count that every
+drain batch changes, so promotion always sees the targets' drained counts;
+foreground writes to a `ReceivingSplit` target still mark it. Hint scans
+([Runtime operations](runtime-operations.md#31-queue-and-worker-lifecycle))
+confirm marked partitions against their exact views in batches; stale-hint
+cleanup deletes a hint only with its `Header` and `LeafCounter` protected, so a
+concurrent change that makes the partition actionable again aborts the
+cleanup.
 Natural invariant violations fail closed as `Corruption` without automatic
 repair.
 

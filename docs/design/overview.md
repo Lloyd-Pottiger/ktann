@@ -62,8 +62,10 @@ mutually compatible.
    Location and one corresponding Leaf Entry in each committed state. Building
    data remains inaccessible until sealed validation and publication.
 2. A foreground mutation atomically changes the Vector Record, Record Location,
-   Leaf Entry, exact Partition Header counts, affected Partition Synopses, and
-   `MaintenanceHint` actionable-boundary transitions.
+   Leaf Entry, exact Partition Header counts (commutative Leaf Counter
+   additions with their `MaintenanceHint` marks), and affected Partition
+   Synopses. Partition structure is protected; aggregates change
+   commutatively, so concurrent membership changes to one leaf never conflict.
 3. Every ordinary non-root partition has exactly one incoming Child Entry. The
    only exception is a root-split target held exclusively by the root's inline
    `DrainingSplit` transition until root completion.
@@ -71,10 +73,12 @@ mutually compatible.
    exact counts and cache epochs, and, for a leaf entry, changes Record Location.
 5. Partition Header count is exact. A zero count is sufficient to complete
    structural removal; completion does not rescan to prove emptiness.
-6. Every committed Active topology state is searchable. Pending Structure
-   Maintenance is tracked atomically via advisory index-scoped `MaintenanceHint`
-   keys so search remains strictly read-only while restarts and queue overflows
-   recover via bounded hint scans.
+6. Every committed Active topology state is searchable. Advisory index-scoped
+   `MaintenanceHint` keys cover every actionable partition at every commit:
+   topology transitions maintain them, every unprotected Leaf Counter change
+   marks its leaf, and maintenance clears a hint only after exact
+   revalidation. Search remains strictly read-only while restarts and queue
+   overflows recover via bounded hint scans.
 7. A Partition Synopsis is conservative: `NoMatch` proves no entry can satisfy
    the predicate, and `AllMatch` proves every entry does. Non-Tree-Key fields
    maintain their configured synopsis policy (default `MinMax`, `MinMaxBloom`,
@@ -158,7 +162,7 @@ or mutex operations. It plans Tree Key ranges, enumerates at most the Tree Key
 budget, traverses candidate partitions with a global deterministic budget, and
 uses persisted leaf synopses only for safe pruning. Exact typed evaluation
 precedes RaBitQ rough candidate selection, followed by exact `f64` reranking over
-an engine-sized candidate set from original vectors (via `Ready`-leaf
+an engine-sized candidate set from original vectors (via leaf
 epoch-validated cache hits or batched record reads). See
 [Search](search.md#6-search-algorithm) for traversal, routing, and rerank
 details.
@@ -227,7 +231,7 @@ Bulk Build does not replace an existing Active index.
   Tree Key budget before traversal, so tree count cannot create unbounded query
   memory.
 - Caches are process-local and byte-bounded. Persistent `cache_epoch` counters
-  make cached decoded partition bodies, persisted synopses, and `Ready`-leaf
+  make cached decoded partition bodies, persisted synopses, and leaf
   validated `Arc<[f32]>` record vectors snapshot-safe; eviction policy is an
   internal, benchmark-driven choice rather than a stable contract.
 - Logs and metrics never contain raw Index Names, Tree Keys, Record IDs, field

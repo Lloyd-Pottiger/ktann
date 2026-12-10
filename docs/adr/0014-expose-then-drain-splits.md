@@ -6,16 +6,17 @@ target identities from the process-local key pool before opening a write
 transaction.
 
 For cold and warm level-1 leaves (`level == 1`), `split_leaf_atomic` commits the
-entire split in a single write transaction whenever `Header(source).cache_epoch()`
-is unchanged since the read snapshot and the full mutation set fits the
-transaction's admission budget. Because every mutation to a `Ready` leaf bumps
-`cache_epoch`, an unchanged epoch proves all snapshot `LeafEntry`s and
-`RecordLocation`s remain current under a strict 4-key read-conflict set
-(`Manifest`, `Header(L)`, `Header(P)`, `ChildEntry(P, L)`; or 2 keys for root).
+entire split in a single write transaction whenever the source's Leaf Counter
+`cache_epoch` is unchanged since the read snapshot and the full mutation set
+fits the transaction's admission budget. Because every membership change to a
+leaf advances that epoch, an unchanged epoch proves all snapshot `LeafEntry`s
+and `RecordLocation`s remain current under a strict 5-key conflict set
+(`Manifest`, `Header(L)`, `LeafCounter(L)`, `Header(P)`, `ChildEntry(P, L)`;
+or 3 keys for root).
 The single transaction creates both `Ready` targets with exact counts, exact
 `PartitionSynopsis`es, `LeafCenter`s quantized from the trained centroids,
 re-encoded `LeafEntry` codes, repointed `RecordLocation`s,
-and zero sidecars or transient centroids; emits one `+2/-1` parent `ChildDelta`
+and no transient centroids; emits one `+2/-1` parent `ChildDelta`
 (or promotes root `PartitionKey(1)` in place using point deletes only); deletes
 `MaintenanceHint(L)`; and retires a non-root source via transactional range
 clear or point deletes.
@@ -31,14 +32,14 @@ Because concurrent foreground writes may commit while training runs, exposed
 centroids are routing models rather than exact snapshots of later membership,
 and exact atomic moves during draining preserve membership correctness.
 
-To eliminate write-write contention between redirected foreground inserts and
-background split draining on hot level-1 targets, `ReceivingSplit` leaves carry
-`DrainHeader { source }` and `DrainSynopsis` sidecars updated exclusively by
-draining (validating `drain.source() == source` without reading `Header(target)`),
-while redirected foreground writes validate only `Header(target)`'s inline
-`ReceivingSplit { source }` without locking `Header(source)`. Exact source
-`Header` count zero is the sole proof of emptiness; completion deletes both
-targets' transient `Centroid` keys, folds level-1 `DrainHeader`/`DrainSynopsis`
-into primary `Header`/`Synopsis`, promotes both targets to `Ready`, and removes
-a non-root source or converts root `PartitionKey(1)` in place without entry
-rescans. See [Maintenance](../design/maintenance.md#4-split).
+Exposure and drain batches protect only partition structure, and leaf counts
+move through commutative Leaf Counter adds
+([ADR 0032](0032-protect-structure-add-aggregates.md)). Redirected foreground
+writes validate only `Header(target)`'s inline `ReceivingSplit { source }`, so
+they never conflict with draining except on the same moved entry or a shared
+`Synopsis` expansion, and a continuously written source still exposes and
+drains. Exact source count zero, read with the source's Leaf Counter protected,
+is the sole proof of emptiness; completion deletes both targets' transient
+`Centroid` keys, promotes both targets to `Ready` by rewriting only their
+structure, and removes a non-root source or converts root `PartitionKey(1)` in
+place without entry rescans. See [Maintenance](../design/maintenance.md#4-split).

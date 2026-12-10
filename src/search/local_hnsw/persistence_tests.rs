@@ -12,7 +12,7 @@ use crate::storage::keys::LogicalKey;
 use crate::storage::values::GraphDescriptor;
 use crate::storage::values::{
     GRAPH_CHUNK_BYTES, GraphChunk, MAX_GRAPH_VALUE_BYTES, PartitionHeader, PartitionTransition,
-    PersistentValue, ValueCodec,
+    PersistentValue, StoredHeader, ValueCodec,
 };
 use bytes::Bytes;
 
@@ -476,7 +476,10 @@ async fn typed_snapshot_scan_restores_a_usable_body() {
             codec.encode_for_key(&key, &value).unwrap(),
         ));
     };
-    push(header_key.clone(), PersistentValue::PartitionHeader(hdr));
+    push(
+        header_key.clone(),
+        PersistentValue::PartitionHeader(StoredHeader::from(hdr)),
+    );
     push(
         descriptor_key.clone(),
         PersistentValue::GraphDescriptor(encoded.descriptor.clone()),
@@ -509,7 +512,8 @@ async fn typed_snapshot_scan_restores_a_usable_body() {
     else {
         panic!()
     };
-    let PersistentValue::PartitionHeader(read_hdr) = txn.get(header_key).await.unwrap().unwrap()
+    let PersistentValue::PartitionHeader(StoredHeader::Internal(read_hdr)) =
+        txn.get(header_key).await.unwrap().unwrap()
     else {
         panic!()
     };

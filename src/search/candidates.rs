@@ -37,12 +37,12 @@ pub(crate) fn exact_rerank_capacity(k: usize) -> usize {
     (k + k.div_ceil(4)).clamp(DEFAULT_EXACT_RERANK_FLOOR, MAX_K)
 }
 
-/// Snapshot-validated `Ready` leaf provenance carried by admitted candidates so
+/// Snapshot-validated leaf provenance carried by admitted candidates so
 /// exact reranking can look up and install epoch-validated canonical record
 /// vector bytes in [`PartitionCache`](super::cache::PartitionCache) without
 /// cloning `TreeKey`s during leaf scans.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct ReadyLeafRef {
+pub(crate) struct LeafRef {
     pub(crate) tree: u32,
     pub(crate) partition: PartitionKey,
     pub(crate) epoch: u64,
@@ -53,7 +53,7 @@ pub(crate) struct ReadyLeafRef {
 pub(crate) struct LeafCandidate {
     record_id: Bytes,
     rough: f64,
-    ready_leaf: Option<ReadyLeafRef>,
+    leaf_ref: Option<LeafRef>,
 }
 
 impl LeafCandidate {
@@ -72,13 +72,13 @@ impl LeafCandidate {
         std::mem::take(&mut self.record_id)
     }
 
-    /// Returns the `Ready` leaf `(tree, partition, cache_epoch)` provenance
-    /// when this candidate was scanned from a `PartitionState::Ready` leaf.
-    pub(crate) const fn ready_leaf(&self) -> Option<ReadyLeafRef> {
-        self.ready_leaf
+    /// Returns the leaf `(tree, partition, cache_epoch)` provenance of a
+    /// candidate scanned from a leaf.
+    pub(crate) const fn leaf_ref(&self) -> Option<LeafRef> {
+        self.leaf_ref
     }
 
-    /// Constructs a standalone candidate without `Ready`-leaf provenance for
+    /// Constructs a standalone candidate without leaf provenance for
     /// rerank and selection tests.
     #[cfg(test)]
     pub(crate) fn from_test(record_id: Bytes, rough: f64) -> Self {
@@ -86,19 +86,19 @@ impl LeafCandidate {
         Self {
             record_id,
             rough,
-            ready_leaf: None,
+            leaf_ref: None,
         }
     }
 
-    /// Constructs a standalone candidate carrying `Ready`-leaf provenance for
+    /// Constructs a standalone candidate carrying leaf provenance for
     /// record-cache rerank tests.
     #[cfg(test)]
-    pub(crate) fn from_test_ready(record_id: Bytes, rough: f64, ready_leaf: ReadyLeafRef) -> Self {
+    pub(crate) fn from_test_leaf(record_id: Bytes, rough: f64, leaf_ref: LeafRef) -> Self {
         debug_assert!(!rough.is_nan());
         Self {
             record_id,
             rough,
-            ready_leaf: Some(ready_leaf),
+            leaf_ref: Some(leaf_ref),
         }
     }
 }
@@ -244,14 +244,14 @@ impl GlobalCandidatePool {
 
     /// Scores eligible ordinals in 4-way batches and admits every entry that
     /// may be among the certification-rank nearest. `None` means the whole
-    /// leaf; predicate matches preserve original ordinals. `ready_leaf` is
-    /// `Some(...)` only when the scanned leaf's snapshot state is `Ready`.
+    /// leaf; predicate matches preserve original ordinals. `leaf_ref` is the
+    /// scanned leaf's snapshot provenance.
     pub(crate) async fn push_leaf(
         &mut self,
         leaf: &LeafBody,
         query: &RaBitQQuery,
         eligible: Option<&[usize]>,
-        ready_leaf: Option<ReadyLeafRef>,
+        leaf_ref: Option<LeafRef>,
         coop: &mut CoopBudget,
         check: &(impl Fn() -> Result<()> + Sync),
     ) -> Result<()> {
@@ -283,7 +283,7 @@ impl GlobalCandidatePool {
                     rows.map(|row| leaf.factors(row)),
                 );
                 for lane in 0..lanes {
-                    self.admit(leaf.record_id(rows[lane]), bounds[lane], ready_leaf);
+                    self.admit(leaf.record_id(rows[lane]), bounds[lane], leaf_ref);
                 }
             }
             coop.consume((end - offset) * entry_work, check).await?;
@@ -295,7 +295,7 @@ impl GlobalCandidatePool {
     /// Records one entry's bounds, copying its Record ID only when its
     /// optimistic bound still reaches the threshold.
     #[inline(always)]
-    fn admit(&mut self, id: &[u8], bounds: DistanceBounds, ready_leaf: Option<ReadyLeafRef>) {
+    fn admit(&mut self, id: &[u8], bounds: DistanceBounds, leaf_ref: Option<LeafRef>) {
         // Only a pessimistic bound below the threshold changes the heap.
         if bounds.pessimistic < self.threshold {
             if self.pessimistic.len() < self.rank {
@@ -316,7 +316,7 @@ impl GlobalCandidatePool {
         self.candidates.push(LeafCandidate {
             record_id: Bytes::copy_from_slice(id),
             rough: bounds.optimistic,
-            ready_leaf,
+            leaf_ref,
         });
         if self.candidates.len() >= self.compaction_len() {
             self.compact();

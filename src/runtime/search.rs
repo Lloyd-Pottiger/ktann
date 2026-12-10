@@ -6,7 +6,7 @@
 //! eligible tree is traversed under the partition budget with
 //! snapshot-validated cache reads, the global bounded rough-distance heap
 //! retains the top-M candidates, and the survivors' vectors are served from
-//! `Ready`-leaf validated cache entries or batch-loaded from `VectorRecord`
+//! leaf-validated cache entries or batch-loaded from `VectorRecord`
 //! keys and exactly reranked — all from the same snapshot.
 //!
 //! Request validation, query preprocessing, predicate NNF compilation, and Tree
@@ -51,7 +51,9 @@ use crate::search::traverse::{LeafObserver, TraversalRequest, traverse};
 use crate::storage::ReadLogicalTxn;
 use crate::storage::backend::{Backend, ReadOps, ScanLimits};
 use crate::storage::keys::{self, LogicalKey, TreeKey};
-use crate::storage::values::{IndexManifest, PartitionHeader, PersistentValue, ValueCodec};
+use crate::storage::values::{
+    IndexManifest, LeafCounter, PartitionHeader, PersistentValue, StoredHeader, ValueCodec,
+};
 
 use super::OperationContext;
 use super::lifecycle::RetryPolicy;
@@ -372,16 +374,17 @@ async fn open_coalesced_search<'b, 'm, 'f, B: Backend>(
     let mut raw = backend.begin_read().await?;
     let index = handle_manifest.logical_index_id();
     let keys = match exact_tree_key {
-        None => vec![
-            handle_manifest.manifest_key(),
-            handle_manifest
-                .zero_tree_root_header_key()
-                .ok_or_else(|| Error::new(ErrorKind::Backend))?,
-        ],
+        None => {
+            let [header_key, counter_key] = handle_manifest
+                .zero_tree_root_header_keys()
+                .ok_or_else(|| Error::new(ErrorKind::Backend))?;
+            vec![handle_manifest.manifest_key(), header_key, counter_key]
+        }
         Some(tree_key) => vec![
             handle_manifest.manifest_key(),
             keys::tree_manifest_key(index, tree_key).into(),
             keys::header_key(index, tree_key, PartitionKey::ROOT).into(),
+            keys::leaf_counter_key(index, tree_key, PartitionKey::ROOT).into(),
         ],
     };
     let expected_len = keys.len();
@@ -432,12 +435,12 @@ async fn open_coalesced_search<'b, 'm, 'f, B: Backend>(
     };
 
     let header_bytes = header_raw.ok_or_else(|| Error::new(ErrorKind::Corruption))?;
-    Ok((
-        txn,
-        enumeration,
-        Some(PartitionHeader::decode_raw_for_partition(
-            crate::api::PartitionKey::ROOT,
-            header_bytes,
-        )?),
-    ))
+    let counter = values
+        .next()
+        .flatten()
+        .map(LeafCounter::decode_raw)
+        .transpose()?;
+    let header = StoredHeader::decode_raw_for_partition(PartitionKey::ROOT, header_bytes)?
+        .with_counter(counter)?;
+    Ok((txn, enumeration, Some(header)))
 }

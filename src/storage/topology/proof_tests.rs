@@ -7,7 +7,8 @@ use crate::storage::backend::{
 };
 use crate::storage::keys;
 use crate::storage::test_support::{MockReadTxn, pk};
-use crate::storage::values::{IndexLifecycle, PersistentValue, ValueCodec};
+use crate::storage::topology::header_entries;
+use crate::storage::values::{IndexLifecycle, PersistentValue, StoredHeader, ValueCodec};
 use bytes::Bytes;
 use std::sync::{Arc, Mutex};
 
@@ -91,10 +92,10 @@ fn fixture() -> (IndexManifest, TreeKey, Vec<(LogicalKey, PersistentValue)>) {
                 tree_key: tree.clone(),
                 partition: pk(key),
             },
-            PersistentValue::PartitionHeader(
+            PersistentValue::PartitionHeader(StoredHeader::from(
                 PartitionHeader::new(level, count, 7, parent_hint, PartitionTransition::Ready)
                     .unwrap(),
-            ),
+            )),
         ));
     }
     for (parent, child) in [(1, 2), (1, 3), (2, 4), (3, 5)] {
@@ -151,15 +152,11 @@ async fn begin_merge_peer_check_short_circuits_on_own_parent_and_falls_back_when
         (6, pk(2), PartitionTransition::Ready),
         (7, pk(3), PartitionTransition::Ready),
     ] {
-        rows.push((
-            LogicalKey::Header {
-                index,
-                tree_key: tree.clone(),
-                partition: pk(leaf),
-            },
-            PersistentValue::PartitionHeader(
-                PartitionHeader::new(1, 1, 1, Some(parent_hint), transition).unwrap(),
-            ),
+        rows.extend(header_entries(
+            index,
+            &tree,
+            pk(leaf),
+            PartitionHeader::new(1, 1, 1, Some(parent_hint), transition).unwrap(),
         ));
     }
 
@@ -220,9 +217,9 @@ async fn begin_merge_peer_check_short_circuits_on_own_parent_and_falls_back_when
         .iter_mut()
         .find(|(key, _)| matches!(key, LogicalKey::Header { partition, .. } if *partition == pk(6)))
         .unwrap();
-    *value = PersistentValue::PartitionHeader(
+    *value = PersistentValue::PartitionHeader(StoredHeader::from(
         PartitionHeader::new(1, 1, 1, Some(pk(2)), PartitionTransition::Merging).unwrap(),
-    );
+    ));
     let (mut write, _) = make_write(&fallback_rows);
     assert_eq!(
         lock_incoming_edge_and_find_ready_peer(&mut write, &tree, pk(4), leaf4_header)
@@ -242,9 +239,9 @@ async fn begin_merge_peer_check_short_circuits_on_own_parent_and_falls_back_when
                 |(key, _)| matches!(key, LogicalKey::Header { partition, .. } if *partition == peer),
             )
             .unwrap();
-        *value = PersistentValue::PartitionHeader(
+        *value = PersistentValue::PartitionHeader(StoredHeader::from(
             PartitionHeader::new(1, 1, 1, Some(parent_hint), PartitionTransition::Merging).unwrap(),
-        );
+        ));
     }
     let (mut write, _) = make_write(&no_ready_rows);
     assert_eq!(
@@ -362,16 +359,16 @@ async fn find_first_ready_peer_short_circuits_filters_ceiling_and_reports_none()
     let (manifest, tree, _) = fixture();
     let index = manifest.logical_index_id();
     let codec = ValueCodec::for_index(&manifest);
-    let rows = vec![
+    let mut rows = vec![
         (
             LogicalKey::Header {
                 index,
                 tree_key: tree.clone(),
                 partition: pk(1),
             },
-            PersistentValue::PartitionHeader(
+            PersistentValue::PartitionHeader(StoredHeader::from(
                 PartitionHeader::new(3, 2, 1, None, PartitionTransition::Ready).unwrap(),
-            ),
+            )),
         ),
         (
             LogicalKey::ChildEntry {
@@ -397,9 +394,9 @@ async fn find_first_ready_peer_short_circuits_filters_ceiling_and_reports_none()
                 tree_key: tree.clone(),
                 partition: pk(2),
             },
-            PersistentValue::PartitionHeader(
+            PersistentValue::PartitionHeader(StoredHeader::from(
                 PartitionHeader::new(2, 2, 1, Some(pk(1)), PartitionTransition::Ready).unwrap(),
-            ),
+            )),
         ),
         (
             LogicalKey::Header {
@@ -407,9 +404,9 @@ async fn find_first_ready_peer_short_circuits_filters_ceiling_and_reports_none()
                 tree_key: tree.clone(),
                 partition: pk(3),
             },
-            PersistentValue::PartitionHeader(
+            PersistentValue::PartitionHeader(StoredHeader::from(
                 PartitionHeader::new(2, 1, 1, Some(pk(1)), PartitionTransition::Ready).unwrap(),
-            ),
+            )),
         ),
         (
             LogicalKey::ChildEntry {
@@ -438,37 +435,23 @@ async fn find_first_ready_peer_short_circuits_filters_ceiling_and_reports_none()
             },
             PersistentValue::ChildEntry(ChildEntry::new(vec![9.0, 4.0])),
         ),
-        (
-            LogicalKey::Header {
-                index,
-                tree_key: tree.clone(),
-                partition: pk(4),
-            },
-            PersistentValue::PartitionHeader(
-                PartitionHeader::new(1, 1, 1, Some(pk(2)), PartitionTransition::Merging).unwrap(),
-            ),
-        ),
-        (
-            LogicalKey::Header {
-                index,
-                tree_key: tree.clone(),
-                partition: pk(6),
-            },
-            PersistentValue::PartitionHeader(
-                PartitionHeader::new(1, 10, 1, Some(pk(2)), PartitionTransition::Ready).unwrap(),
-            ),
-        ),
-        (
-            LogicalKey::Header {
-                index,
-                tree_key: tree.clone(),
-                partition: pk(5),
-            },
-            PersistentValue::PartitionHeader(
-                PartitionHeader::new(1, 3, 1, Some(pk(3)), PartitionTransition::Ready).unwrap(),
-            ),
-        ),
     ];
+    for (leaf, header) in [
+        (
+            pk(4),
+            PartitionHeader::new(1, 1, 1, Some(pk(2)), PartitionTransition::Merging).unwrap(),
+        ),
+        (
+            pk(6),
+            PartitionHeader::new(1, 10, 1, Some(pk(2)), PartitionTransition::Ready).unwrap(),
+        ),
+        (
+            pk(5),
+            PartitionHeader::new(1, 3, 1, Some(pk(3)), PartitionTransition::Ready).unwrap(),
+        ),
+    ] {
+        rows.extend(header_entries(index, &tree, leaf, header));
+    }
 
     let make_read = |entries: &[(LogicalKey, PersistentValue)]| {
         let items: Vec<(Vec<u8>, Vec<u8>)> = entries
@@ -529,19 +512,12 @@ async fn discovery_fails_closed_on_invalid_root_state_and_malformed_child_entry_
             rows.retain(|(k, _)| *k != root_header_key);
             rows.push((
                 root_header_key.clone(),
-                PersistentValue::PartitionHeader(
+                PersistentValue::PartitionHeader(StoredHeader::from(
                     PartitionHeader::new(3, 2, 7, None, transition).unwrap(),
-                ),
+                )),
             ));
             for (part, hdr) in extra_headers {
-                rows.push((
-                    LogicalKey::Header {
-                        index,
-                        tree_key: tree.clone(),
-                        partition: part,
-                    },
-                    PersistentValue::PartitionHeader(hdr),
-                ));
+                rows.extend(header_entries(index, &tree, part, hdr));
             }
             let manifest = manifest.clone();
             let tree = tree.clone();

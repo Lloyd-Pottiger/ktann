@@ -10,7 +10,7 @@ use ktann::storage::backend::{Backend, WriteTxn};
 use ktann::storage::keys::{self, LogicalKey, TreeKey};
 use ktann::storage::values::{
     ChildEntry, IndexLifecycle, IndexManifest, LeafEntry, PartitionHeader, PartitionTransition,
-    PersistentValue, VectorRecord,
+    PersistentValue, StoredHeader, VectorRecord,
 };
 
 use crate::support::MemoryBackend;
@@ -93,7 +93,7 @@ async fn write_values(
     for chunk in values.chunks(800) {
         let mut txn = write_txn(backend, manifest).await;
         for (key, value) in chunk {
-            txn.put(key.clone(), value.clone()).await.expect("put");
+            crate::support::builders::put_seed(&mut txn, key.clone(), value.clone()).await;
         }
         txn.commit().await.expect("commit");
     }
@@ -178,9 +178,9 @@ async fn internal_training_reads_child_centroids_without_vector_records() {
             tree_key: key.clone(),
             partition: pk(1),
         },
-        PersistentValue::PartitionHeader(
+        PersistentValue::PartitionHeader(StoredHeader::from(
             PartitionHeader::new(2, 3, 0, None, PartitionTransition::Ready).expect("header"),
-        ),
+        )),
     )];
     // No Vector Records exist at all: internal training must read only the
     // Child Entry centroids.
@@ -291,10 +291,10 @@ async fn undersized_leaf_or_internal_source_fails_closed_as_corruption() {
                     tree_key: key.clone(),
                     partition: pk(1),
                 },
-                PersistentValue::PartitionHeader(
+                PersistentValue::PartitionHeader(StoredHeader::from(
                     PartitionHeader::new(2, 1, 0, None, PartitionTransition::Ready)
                         .expect("header"),
-                ),
+                )),
             ),
             (
                 LogicalKey::ChildEntry {

@@ -31,8 +31,9 @@ pub enum Durability {
 pub enum WriteFaultPoint {
     /// Before admitting a new write transaction.
     BeginWrite,
-    /// Before an update-protected point read.
-    GetForUpdate,
+    /// Before establishing conflicts on protected keys (`protect`, including
+    /// the read-and-protect conveniences).
+    Protect,
     /// Before staging a point mutation batch.
     BatchMutate,
 }
@@ -129,7 +130,7 @@ pub struct TestConfig {
     pub max_scan_page_items: usize,
     /// Backend ceiling on the byte total of one scan page.
     pub max_scan_page_bytes: usize,
-    /// Maximum input length of `batch_get`, `batch_get_for_update`,
+    /// Maximum input length of `batch_get`,
     /// `batch_scan`, and `batch_mutate`.
     pub max_batch_size: usize,
     /// Maximum number of distinct keys in one transaction's conflict set.
@@ -208,10 +209,9 @@ pub struct OperationCounts {
     pub get: usize,
     /// `batch_get` calls.
     pub batch_get: usize,
-    /// Update-protected `get_for_update` calls.
-    pub get_for_update: usize,
-    /// `batch_get_for_update` calls.
-    pub batch_get_for_update: usize,
+    /// `protect` calls, including those made by the read-and-protect
+    /// conveniences.
+    pub protect: usize,
     /// `put` calls.
     pub put: usize,
     /// `delete` calls.

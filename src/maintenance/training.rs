@@ -131,24 +131,15 @@ pub async fn train_split_centroids<T: ReadOps>(
     tree_key: &TreeKey,
     source: PartitionKey,
 ) -> Result<SplitCentroids> {
-    use crate::storage::keys::LogicalKey;
-    use crate::storage::values::PersistentValue;
-
     let manifest = txn.require_manifest()?;
-    let header = match txn
-        .get(LogicalKey::Header {
-            index: manifest.logical_index_id(),
-            tree_key: tree_key.clone(),
-            partition: source,
-        })
-        .await?
-    {
-        Some(PersistentValue::PartitionHeader(header)) => header,
-        // A Header key decodes only as a Partition Header, so a wrong kind is
-        // unreachable; a trained partition without a Header is Corruption
-        // either way.
-        _ => return Err(Error::new(ErrorKind::Corruption)),
-    };
+    // A trained partition without a Header is Corruption.
+    let header = crate::storage::topology::read_header(
+        &mut txn,
+        manifest.logical_index_id(),
+        tree_key,
+        source,
+    )
+    .await?;
     train_split_centroids_observed(txn, tree_key, source, header, None, None).await
 }
 
@@ -1329,13 +1320,16 @@ mod tests {
                 [-0.8, 0.2, 1.0, 0.1],
                 [-1.1, 0.0, 0.8, 0.2],
             ];
-            let mut rows = Vec::new();
-            rows.push((
-                keys::header_key(id(5), &tree, pk(1)),
-                codec
-                    .encode(&PersistentValue::PartitionHeader(header))
-                    .unwrap(),
-            ));
+            let mut rows: Vec<_> =
+                crate::storage::topology::header_entries(id(5), &tree, pk(1), header)
+                    .into_iter()
+                    .map(|(key, value)| {
+                        (
+                            keys::encode_key(&key).unwrap(),
+                            codec.encode(&value).unwrap(),
+                        )
+                    })
+                    .collect();
             for (idx, vector) in raw_vectors.iter().enumerate() {
                 let rec_id = Bytes::from(format!("id-{idx}"));
                 let code = ValidatedRaBitQ::encode_origin(vector).unwrap().into_bytes();

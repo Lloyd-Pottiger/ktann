@@ -40,9 +40,10 @@ async fn main() -> ktann::api::Result<()> {
   indexes while a backend handle remains alive. There is no namespace prefix.
 - Commits are atomic and immediately visible to new transactions. Existing
   snapshots remain unchanged. A write transaction sees its own staged writes.
-- Protected point reads detect concurrent changes, including insert/delete ABA
-  changes on absent keys. Conflicts return `RetryableAbort`; ordinary reads and
-  scans establish no conflicts.
+- Protected keys detect concurrent changes, including insert/delete ABA
+  changes on absent keys and commutative adds. Conflicts return
+  `RetryableAbort`; ordinary reads, scans, blind writes, and adds establish no
+  conflicts. Adds apply to the latest committed value at commit.
 - There is no persistence, export format, or eviction. Dropping all backend
   handles loses the keyspace; outstanding read snapshots retain their own data
   until dropped. Process restart always starts empty.
@@ -93,9 +94,9 @@ fault/history types.
 `push_fault` and `set_fault_plan` resolve commits as normal, definitely aborted,
 unknown-but-applied, or unknown-and-not-applied. An unknown-but-applied step
 still validates conflicts and capacity before publishing. `set_write_fault_plan`
-injects a bounded sequence of errors before write transaction opening,
-update-protected point reads, or point mutation batches; unrelated operations do not consume
-the plan. Operation counts and
+injects a bounded sequence of errors before write transaction opening, key
+protection (including the read-and-protect conveniences), or point mutation
+batches; unrelated operations do not consume the plan. Operation counts and
 bounded redacted commit history support work-amplification checks and replay.
 `reopen()` simulates ephemeral or durable restart; the durable mode copies a
 snapshot handle into a fresh instance and never writes to disk.

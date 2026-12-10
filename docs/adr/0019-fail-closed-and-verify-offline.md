@@ -10,10 +10,10 @@ naturally encountered malformed encoding or invariant mismatch fails closed as
   centroid `identity()` hashing, full layer-0 reachability DFS, Bloom-vs-extrema
   consistency (`validate_bloom_consistency`), zero-Tree-Key `TreeManifest`
   audits, and unselected-sibling edge audits to offline verification.
-- **Foreground write routing**: reads single-key `LogicalKey::Header` (with
-  inline transition state) and checks unique parent ownership only for
+- **Foreground write routing**: reads the structural `LogicalKey::Header`
+  (with inline transition state) and checks unique parent ownership only for
   HNSW-selected children, leaving tree-wide unique ownership and transient
-  `Centroid` / sidecar closure to offline verification.
+  `Centroid` closure to offline verification.
 
 `Index::verify` provides a single-snapshot, bounded, read-only audit of all
 persistent invariants (never joining cross-snapshot pages and returning

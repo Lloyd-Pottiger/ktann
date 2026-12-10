@@ -2,7 +2,7 @@
 //!
 //! `PartitionSynopsis` tracks ONLY non-Tree-Key fields with `MinMax` or
 //! `MinMaxBloom` configured, in ascending schema order. Indexes with zero
-//! synopsis-tracked fields persist no `Synopsis` or `DrainSynopsis` KV rows;
+//! synopsis-tracked fields persist no `Synopsis` KV rows;
 //! attempting to encode or decode a synopsis for such an index fails closed.
 //!
 //! `MinMaxBloom` uses compact enhanced double-hashed multi-probe
