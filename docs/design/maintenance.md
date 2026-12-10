@@ -340,9 +340,12 @@ For an undersized non-root `Ready` leaf (`level == 1`,
 ### 5.2 Multi-transaction reselect-then-drain (`Merging`)
 
 Fallback leaf merges and all internal merges (`level > 1`) lock `source`'s
-incoming edge and verify at least one legal same-level `Ready` target exists
+incoming edge and update-protect one legal same-level `Ready` witness peer
 before setting `Merging` (scanning raw `ChildEntry` keys in bounded chunks and
-short-circuiting on the first `Ready` peer). `Merging` stores no fixed target
+short-circuiting on the first `Ready` peer). The witness fence keeps a legal
+target at every level: two partitions that each see the other as their only
+peer cannot both start merging, so no level is left with only `Merging`
+partitions and a tree never retires its last partition at a level. `Merging` stores no fixed target
 and no drain cursor: each batch selects current `Ready` targets via bounded
 O(log N) cached/HNSW top-`K` (`K = 16`) descent under `clustering_metric`
 (reading `Header`s only for top-`K` peers, falling back to a

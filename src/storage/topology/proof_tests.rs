@@ -186,10 +186,11 @@ async fn begin_merge_peer_check_short_circuits_on_own_parent_and_falls_back_when
         PartitionHeader::new(1, 1, 1, Some(pk(2)), PartitionTransition::Ready).unwrap();
 
     // Fast path: pk(4)'s advisory parent_hint (pk(2)) hits in O(1) and has Ready
-    // sibling pk(6) -> returns true without scanning root or sibling parent pk(3).
+    // sibling pk(6) -> returns and protects it without scanning root or sibling
+    // parent pk(3).
     let (mut write, protected) = make_write(&rows);
     assert_eq!(
-        lock_incoming_edge_and_find_ready_peer(&mut write, &tree, pk(4), leaf4_header)
+        lock_incoming_edge_and_ready_witness(&mut write, &tree, pk(4), leaf4_header)
             .await
             .unwrap(),
         Some(pk(6))
@@ -201,6 +202,12 @@ async fn begin_merge_peer_check_short_circuits_on_own_parent_and_falls_back_when
         pk(2),
         pk(4),
     ))));
+    let witness_header = LogicalKey::Header {
+        index,
+        tree_key: tree.clone(),
+        partition: pk(6),
+    };
+    assert!(locked.contains(&Bytes::from(keys::encode_key(&witness_header).unwrap())));
     let root_prefix = keys::child_entry_range(index, &tree, pk(1))
         .start()
         .to_vec();
@@ -223,7 +230,7 @@ async fn begin_merge_peer_check_short_circuits_on_own_parent_and_falls_back_when
     ));
     let (mut write, _) = make_write(&fallback_rows);
     assert_eq!(
-        lock_incoming_edge_and_find_ready_peer(&mut write, &tree, pk(4), leaf4_header)
+        lock_incoming_edge_and_ready_witness(&mut write, &tree, pk(4), leaf4_header)
             .await
             .unwrap(),
         Some(pk(5))
@@ -231,7 +238,7 @@ async fn begin_merge_peer_check_short_circuits_on_own_parent_and_falls_back_when
     let read_mock = write.into_raw().read;
     assert_eq!(read_mock.scan_count_with_prefix(&sibling_parent_prefix), 1);
 
-    // Exhausted path: mark all peers (pk(5), pk(6), pk(7)) non-Ready -> false.
+    // Exhausted path: mark all peers (pk(5), pk(6), pk(7)) non-Ready -> None.
     let mut no_ready_rows = fallback_rows;
     for (peer, parent_hint) in [(pk(5), pk(3)), (pk(7), pk(3))] {
         let (_, value) = no_ready_rows
@@ -246,7 +253,7 @@ async fn begin_merge_peer_check_short_circuits_on_own_parent_and_falls_back_when
     }
     let (mut write, _) = make_write(&no_ready_rows);
     assert_eq!(
-        lock_incoming_edge_and_find_ready_peer(&mut write, &tree, pk(4), leaf4_header)
+        lock_incoming_edge_and_ready_witness(&mut write, &tree, pk(4), leaf4_header)
             .await
             .unwrap(),
         None

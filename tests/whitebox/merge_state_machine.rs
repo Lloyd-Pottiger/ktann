@@ -1163,6 +1163,56 @@ async fn a_concurrent_source_write_aborts_begin_merge() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_merge_starts_never_leave_a_level_without_a_ready_partition() {
+    let backend = backend();
+    let (runtime, index, manifest, key, mut records) = two_leaf_tree(&backend).await;
+    let kept_left = trim_leaf(&index, &backend, &manifest, &key, pk(2), 1, &mut records).await;
+    let kept_right = trim_leaf(&index, &backend, &manifest, &key, pk(3), 1, &mut records).await;
+
+    // Both undersized leaves observe the other as their only Ready peer in
+    // the same snapshot; only one may become Merging.
+    let mut left = write_txn(&backend, &manifest).await;
+    let mut right = write_txn(&backend, &manifest).await;
+    for (txn, source) in [(&mut left, pk(2)), (&mut right, pk(3))] {
+        assert_eq!(
+            topology::begin_merge(txn, &key, source)
+                .await
+                .expect("begin"),
+            topology::MergeStart::Started
+        );
+    }
+    left.commit().await.expect("first merge start commits");
+    let error = right.commit().await.expect_err("witness was taken");
+    assert_eq!(error.kind(), ErrorKind::RetryableAbort);
+    let mut retried = write_txn(&backend, &manifest).await;
+    assert_eq!(
+        topology::begin_merge(&mut retried, &key, pk(3))
+            .await
+            .expect("retried begin"),
+        topology::MergeStart::NoReadyTarget
+    );
+    retried.rollback().await;
+    assert_eq!(
+        state_of(&backend, &manifest, &key, pk(3)).await,
+        Some(PartitionTransition::Ready)
+    );
+
+    // Emptying both leaves retires only the Merging one; the survivor keeps
+    // accepting inserts.
+    delete_ids(
+        &index,
+        &mut records,
+        [kept_left[0].0.clone(), kept_right[0].0.clone()],
+    )
+    .await;
+    finish_merge(&backend, &manifest, &key, pk(2)).await;
+    insert_records(&index, &mut records, &[(40, 1.5)]).await;
+    assert_searchable_and_audited(&backend, &manifest, &key, &records).await;
+
+    runtime.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_concurrent_delete_conflicts_with_a_drain_batch_and_the_retry_skips_it() {
     let backend = backend();
     let (runtime, index, manifest, key, mut records) =

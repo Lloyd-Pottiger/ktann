@@ -16,7 +16,7 @@ use crate::storage::values::{
 };
 use crate::storage::{LogicalRange, MutationBuilder, WriteLogicalTxn};
 
-use super::discovery::{lock_incoming_edge_and_find_ready_peer, resolve_and_lock_parent};
+use super::discovery::{lock_incoming_edge_and_ready_witness, resolve_and_lock_parent};
 use super::relocation::{
     RawLeafDrainEntry, lock_ready_targets, reencode_leaf_entry, stage_merge_leaf_moves,
 };
@@ -1078,7 +1078,7 @@ async fn try_atomic_leaf_merge<T: WriteTxn>(
 
     if targets.is_empty() {
         let Some(witness) =
-            lock_incoming_edge_and_find_ready_peer(txn, tree_key, source, source_header).await?
+            lock_incoming_edge_and_ready_witness(txn, tree_key, source, source_header).await?
         else {
             return Ok(Some(MergeOrBegin::Begin(MergeStart::NoReadyTarget)));
         };
@@ -1151,7 +1151,8 @@ async fn apply_if_admitted<T: WriteTxn, O>(
 }
 
 /// Applies the durable `Ready -> Merging` transition for an already-locked and
-/// eligibility-checked non-root `source`.
+/// eligibility-checked non-root `source`, update-protecting its incoming edge
+/// and one `Ready` witness peer.
 async fn apply_begin_merge_locked<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
     manifest: &IndexManifest,
@@ -1159,7 +1160,7 @@ async fn apply_begin_merge_locked<T: WriteTxn>(
     source: PartitionKey,
     header: PartitionHeader,
 ) -> Result<MergeStart> {
-    if lock_incoming_edge_and_find_ready_peer(txn, tree_key, source, header)
+    if lock_incoming_edge_and_ready_witness(txn, tree_key, source, header)
         .await?
         .is_none()
     {
@@ -1196,10 +1197,11 @@ async fn apply_begin_merge_locked<T: WriteTxn>(
 /// `parent_hint` with bounded root-down fallback and update-protected
 /// (ADR 0007) — so a concurrent edge move aborts the commit instead of starting
 /// a merge against a stale parent observation. Before the transition it
-/// validates that at least one legal same-level `Ready` target exists; when
-/// none exists no state starts. The target validation reads the current
-/// snapshot without update protection on purpose: merging persists no target,
-/// and a target that disappears later stalls the drain, never corrupts it.
+/// update-protects one legal same-level `Ready` witness peer; when none exists
+/// no state starts. Merging persists no target, so a witness may later leave
+/// `Ready` and stall the drain, but a concurrent merge start cannot make it
+/// `Merging` too: a level always keeps a legal merge target, and a tree never
+/// retires its last partition at a level.
 ///
 /// Observing `Merging` reports [`MergeStart::AlreadyMerging`], so re-driving
 /// after an unknown commit outcome never restarts anything. A source with no
