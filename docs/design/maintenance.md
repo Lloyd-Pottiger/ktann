@@ -342,7 +342,10 @@ For an undersized non-root `Ready` leaf (`level == 1`,
 3. **Same-transaction `begin_merge` fallback**: If `cache_epoch` changed, a
    target or witness left `Ready`, or the staged mutations exceed
    `AdmissionBudget` / `MAX_TXN_AFFECTED_BYTES`, the same transaction runs
-   `begin_merge` instead (`Ready -> Merging`, or `NoReadyTarget`).
+   `begin_merge` instead (`Ready -> Merging`, or `NoReadyTarget`). The atomic
+   attempt stages from plain reads and protects its targets, expanded
+   `Synopsis`es, parent edge, and source counter only once admitted, so the
+   fallback commits with only `begin_merge`'s own conflict set.
 
 ### 5.2 Multi-transaction reselect-then-drain (`Merging`)
 
