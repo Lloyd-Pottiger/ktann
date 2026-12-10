@@ -19,7 +19,7 @@ use crate::storage::keys::MAX_RECORD_ID_BYTES;
 use super::CoopBudget;
 use super::cache::LeafBody;
 use super::numeric::compare_finite;
-use super::rabitq::{RaBitQQuery, score_rough, score_rough_batch4};
+use super::rabitq::{RaBitQQuery, SketchProbe, score_rough, score_rough_batch4};
 
 /// Small-query floor for the engine-sized exact-rerank candidate pool:
 /// `M = max(16, k + ceil(k / 4))`.
@@ -145,6 +145,14 @@ impl fmt::Debug for LeafCandidate {
     }
 }
 
+/// Per-leaf scan context shared by every scoring window of one leaf.
+#[derive(Clone, Copy)]
+struct LeafScan {
+    ready_leaf: Option<ReadyLeafRef>,
+    /// Query terms for the leaf's sketch (if any), computed once per leaf.
+    probe: Option<SketchProbe>,
+}
+
 /// Retains only globally competitive candidates up to the exact-rerank capacity.
 pub(crate) struct GlobalCandidatePool {
     capacity: usize,
@@ -247,6 +255,10 @@ impl GlobalCandidatePool {
     ) -> Result<()> {
         let entry_work = 64 + query.dimension();
         let mut cutoff = self.rough_cutoff().unwrap_or(f64::INFINITY);
+        let scan = LeafScan {
+            ready_leaf,
+            probe: leaf.sketch().map(|sketch| sketch.probe(query)),
+        };
         let total = eligible.map_or(leaf.len(), <[usize]>::len);
         let mut offset = 0;
         while offset < total {
@@ -256,7 +268,7 @@ impl GlobalCandidatePool {
                 query,
                 eligible.map(|ordinals| &ordinals[offset..end]),
                 offset..end,
-                ready_leaf,
+                scan,
                 &mut cutoff,
             )?;
             coop.consume((end - offset) * entry_work, check).await?;
@@ -274,7 +286,7 @@ impl GlobalCandidatePool {
         query: &RaBitQQuery,
         ordinals: Option<&[usize]>,
         range: std::ops::Range<usize>,
-        ready_leaf: Option<ReadyLeafRef>,
+        scan: LeafScan,
         cutoff: &mut f64,
     ) -> Result<()> {
         if let Some(ordinals) = ordinals {
@@ -285,12 +297,19 @@ impl GlobalCandidatePool {
                     query,
                     rows,
                     rows.map(|row| leaf.code(row)),
-                    ready_leaf,
+                    scan,
                     cutoff,
                 )?;
             }
             for &row in remainder {
-                self.score_one::<METRIC>(leaf, query, row, leaf.code(row), ready_leaf, cutoff)?;
+                self.score_one::<METRIC>(
+                    leaf,
+                    query,
+                    row,
+                    leaf.code(row),
+                    scan.ready_leaf,
+                    cutoff,
+                )?;
             }
         } else {
             let dim = query.dimension();
@@ -303,19 +322,22 @@ impl GlobalCandidatePool {
                     query,
                     [row, row + 1, row + 2, row + 3],
                     [&chunk[..dim], &chunk[dim..d2], &chunk[d2..d3], &chunk[d3..]],
-                    ready_leaf,
+                    scan,
                     cutoff,
                 )?;
                 row += 4;
             }
             for code in chunks.remainder().chunks_exact(dim) {
-                self.score_one::<METRIC>(leaf, query, row, code, ready_leaf, cutoff)?;
+                self.score_one::<METRIC>(leaf, query, row, code, scan.ready_leaf, cutoff)?;
                 row += 1;
             }
         }
         Ok(())
     }
 
+    /// Scores four entries, first screening them with the leaf sketch (when
+    /// the body has one) once the pool is full: an entry whose optimistic
+    /// sketch estimate already loses to the cutoff skips exact `i8` scoring.
     #[inline(always)]
     fn score_batch4<const METRIC: u8>(
         &mut self,
@@ -323,21 +345,48 @@ impl GlobalCandidatePool {
         query: &RaBitQQuery,
         rows: [usize; 4],
         codes: [&[i8]; 4],
-        ready_leaf: Option<ReadyLeafRef>,
+        scan: LeafScan,
         cutoff: &mut f64,
     ) -> Result<()> {
-        let scales = rows.map(|row| leaf.scale(row));
         let recon = if METRIC == METRIC_L2 {
             rows.map(|row| leaf.recon_norm_sq(row))
         } else {
             [0.0; 4]
         };
+        if let (Some(sketch), Some(probe)) = (leaf.sketch(), scan.probe)
+            && cutoff.is_finite()
+        {
+            let optimistic =
+                sketch.optimistic_rough4(metric_from_tag(METRIC), query, probe, rows, recon);
+            // NaN passes: only a bound strictly worse than the cutoff skips.
+            let passing =
+                optimistic.map(|rough| rough.partial_cmp(cutoff) != Some(Ordering::Greater));
+            if passing.iter().all(|&pass| !pass) {
+                return Ok(());
+            }
+            if !passing.iter().all(|&pass| pass) {
+                for lane in 0..4 {
+                    if passing[lane] {
+                        self.score_one::<METRIC>(
+                            leaf,
+                            query,
+                            rows[lane],
+                            codes[lane],
+                            scan.ready_leaf,
+                            cutoff,
+                        )?;
+                    }
+                }
+                return Ok(());
+            }
+        }
+        let scales = rows.map(|row| leaf.scale(row));
         for (lane, score) in
             score_rough_batch4(metric_from_tag(METRIC), scales, recon, codes, query)
                 .into_iter()
                 .enumerate()
         {
-            if score <= *cutoff && self.admit(leaf.record_id(rows[lane]), score, ready_leaf)? {
+            if score <= *cutoff && self.admit(leaf.record_id(rows[lane]), score, scan.ready_leaf)? {
                 *cutoff = self.rough_cutoff().unwrap_or(f64::INFINITY);
             }
         }

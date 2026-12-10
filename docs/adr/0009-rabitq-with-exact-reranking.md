@@ -11,6 +11,9 @@ without `unsafe` or large pair tables.
 Approximate search quantizes the rotated query once into signed `i8` components
 and scores leaf entries with exact overflow-free `i32` dot accumulation (no
 conservative-interval pass), retaining an engine-sized global candidate heap for
-original-vector `f64` exact reranking. See
+original-vector `f64` exact reranking. Lower-bit screening stays out of the
+persistent format: cached leaf bodies derive a leaf-centered 1-bit sketch from
+the `i8` codes, so entries whose bounded estimate cannot enter the heap skip
+`i8` scoring without centroid-relative persistent codes. See
 [Search](../design/search.md#2-absolute-rabitq-format) and
 [Storage](../design/storage.md#62-deterministic-persistent-algorithms).

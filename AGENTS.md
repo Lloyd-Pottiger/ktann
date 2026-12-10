@@ -174,9 +174,9 @@ Production code uses no nightly features.
   payloads, filter values, and raw Tree Keys out of logs and error messages.
 - Avoid `unwrap`, `expect`, and `panic!` in production paths unless an
   invariant is statically guaranteed and documented. Production libraries
-  forbid `unsafe`, except the runtime-dispatched x86 SIMD dot kernels in
-  `src/search/rabitq/dot.rs`, which must stay bit-identical to the portable
-  kernel; keep any test-only FFI exceptions narrowly scoped.
+  forbid `unsafe`, except the runtime-dispatched x86 SIMD dot and sketch
+  bit-sum kernels in `src/search/rabitq/dot.rs`, which must stay bit-identical
+  to the portable kernels; keep any test-only FFI exceptions narrowly scoped.
 - Document public APIs in backend-neutral terms. Use `rustfmt` defaults and
   keep Clippy clean under the repository command above.
 

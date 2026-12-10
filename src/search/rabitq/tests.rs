@@ -4,8 +4,8 @@ use crate::api::{ErrorKind, MAX_DIMENSION, Metric};
 
 use bytes::Bytes;
 
-use super::dot::DotKernel;
-use super::{RaBitQQuery, ValidatedRaBitQ, score_rough, score_rough_batch4};
+use super::dot::{DotKernel, bit_planes};
+use super::{LeafSketch, RaBitQQuery, ValidatedRaBitQ, score_rough, score_rough_batch4};
 
 #[test]
 fn zero_vector_has_the_canonical_all_zero_payload() {
@@ -328,7 +328,8 @@ fn i8_query_quantization_bounds_memory_and_is_exact_at_max_dimension() {
     let query = RaBitQQuery::new(&query_vec, Metric::InnerProduct).expect("valid query");
     assert_eq!(query.dimension(), MAX_DIMENSION);
     assert!(query.heap_bytes() >= MAX_DIMENSION * size_of::<i8>());
-    assert!(query.heap_bytes() < MAX_DIMENSION * size_of::<i16>());
+    // `i8` components plus, for popcount kernels, eight bit planes.
+    assert!(query.heap_bytes() <= 2 * MAX_DIMENSION * size_of::<i8>());
 
     // Extreme same-sign and alternating-sign dots hit +/- 127 * 127 * MAX_DIMENSION
     // = +/- 264_257_536, well within i32::MIN..=i32::MAX without overflow.
@@ -412,7 +413,184 @@ fn assert_kernels_agree(query: &[i8], codes: [&[i8]; 4]) {
     }
 }
 
+/// Builds a deterministic leaf of `len` quantized pseudo-random vectors
+/// sharing a common offset (like real embeddings), returning its codes and
+/// scales.
+fn seeded_leaf(dimension: usize, len: usize, seed: u64) -> (Vec<i8>, Vec<f32>) {
+    seeded_leaf_scaled(dimension, len, seed, 1.0)
+}
+
+/// [`seeded_leaf`] with every component multiplied by `magnitude`.
+fn seeded_leaf_scaled(
+    dimension: usize,
+    len: usize,
+    seed: u64,
+    magnitude: f32,
+) -> (Vec<i8>, Vec<f32>) {
+    let mut state = seed;
+    let mut next = move || {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        ((state >> 33) as f32 / (1_u64 << 31) as f32) - 0.5
+    };
+    let offset: Vec<f32> = (0..dimension).map(|_| next()).collect();
+    let mut codes = Vec::new();
+    let mut scales = Vec::new();
+    for _ in 0..len {
+        let vector: Vec<f32> = offset
+            .iter()
+            .map(|&o| magnitude * (o + 0.5 * next()))
+            .collect();
+        let encoded = quantize(&vector).expect("finite vector is encodable");
+        scales.push(f32::from_le_bytes(
+            encoded[0..4].try_into().expect("4 bytes"),
+        ));
+        codes.extend(independently_decode_codes(&encoded, dimension));
+    }
+    (codes, scales)
+}
+
+/// Exact `i8` rough score of entry `row` and its optimistic sketch bound.
+fn sketch_and_exact(
+    sketch: &LeafSketch,
+    query: &RaBitQQuery,
+    codes: &[i8],
+    scales: &[f32],
+    row: usize,
+) -> (f64, f64) {
+    let dimension = query.dimension();
+    let code = &codes[row * dimension..(row + 1) * dimension];
+    let norm: i64 = code.iter().map(|&c| i64::from(c) * i64::from(c)).sum();
+    let recon = if query.metric() == Metric::L2 {
+        f64::from(scales[row]).powi(2) * norm as f64
+    } else {
+        0.0
+    };
+    let exact = score_rough(scales[row], recon, code, query);
+    let probe = sketch.probe(query);
+    let [optimistic, ..] =
+        sketch.optimistic_rough4(query.metric(), query, probe, [row; 4], [recon; 4]);
+    (optimistic, exact)
+}
+
+#[test]
+fn sketch_bounds_hold_for_nearly_every_entry_and_screen_most() {
+    let dimension = 256;
+    let (codes, scales) = seeded_leaf(dimension, 512, 11);
+    let sketch = LeafSketch::build(dimension, &codes, &scales).expect("leaf is large enough");
+    let (query_codes, query_scales) = seeded_leaf(dimension, 1, 12);
+    let components: Vec<f32> = query_codes
+        .iter()
+        .map(|&c| f32::from(c) * query_scales[0])
+        .collect();
+    for metric in [Metric::L2, Metric::Cosine, Metric::InnerProduct] {
+        let query = RaBitQQuery::new(&components, metric).expect("valid query");
+        let mut scored: Vec<(f64, f64)> = (0..scales.len())
+            .map(|row| sketch_and_exact(&sketch, &query, &codes, &scales, row))
+            .collect();
+        let violations = scored.iter().filter(|(opt, exact)| opt > exact).count();
+        assert!(
+            violations <= scales.len() / 100,
+            "{metric:?}: {violations} violations"
+        );
+        // Screening against the 10th-best exact score discards most of the leaf.
+        scored.sort_by(|a, b| a.1.total_cmp(&b.1));
+        let cutoff = scored[9].1;
+        let kept = scored.iter().filter(|(opt, _)| *opt <= cutoff).count();
+        assert!(kept < scales.len() / 2, "{metric:?}: kept {kept}");
+    }
+}
+
+/// Asserts that no entry of the leaf would be wrongly screened: every
+/// optimistic bound is at least as good as (or not comparable to) its exact
+/// rough score.
+fn assert_never_screened(codes: &[i8], scales: &[f32], components: &[f32]) {
+    let dimension = components.len();
+    let sketch = LeafSketch::build(dimension, codes, scales).expect("leaf is large enough");
+    for metric in [Metric::L2, Metric::Cosine, Metric::InnerProduct] {
+        let query = RaBitQQuery::new(components, metric).expect("valid query");
+        for row in 0..scales.len() {
+            let (optimistic, exact) = sketch_and_exact(&sketch, &query, codes, scales, row);
+            assert_ne!(
+                optimistic.partial_cmp(&exact),
+                Some(std::cmp::Ordering::Greater),
+                "{metric:?} row {row}"
+            );
+        }
+    }
+}
+
+#[test]
+fn small_leaves_derive_no_sketch() {
+    let (codes, scales) = seeded_leaf(64, 15, 4);
+    assert!(LeafSketch::build(64, &codes, &scales).is_none());
+}
+
+#[test]
+fn entries_equal_to_their_center_are_never_screened() {
+    let dimension = 70;
+    let (one_code, one_scale) = seeded_leaf(dimension, 1, 5);
+    // Identical entries all equal the leaf mean, so every residual is zero.
+    let codes = one_code.repeat(16);
+    let scales = [one_scale[0]; 16];
+    let (query_codes, _) = seeded_leaf(dimension, 1, 6);
+    let components: Vec<f32> = query_codes.iter().map(|&c| f32::from(c)).collect();
+    assert_never_screened(&codes, &scales, &components);
+}
+
+#[test]
+fn extreme_magnitudes_are_never_wrongly_screened() {
+    for magnitude in [1e30_f32, 1e-30] {
+        let (codes, scales) = seeded_leaf_scaled(128, 32, 7, magnitude);
+        let (query_codes, query_scales) = seeded_leaf_scaled(128, 1, 8, magnitude);
+        let components: Vec<f32> = query_codes
+            .iter()
+            .map(|&c| f32::from(c) * query_scales[0])
+            .collect();
+        assert_never_screened(&codes, &scales, &components);
+    }
+}
+
 proptest! {
+    /// Every supported kernel returns the exact masked query sum.
+    #[test]
+    fn bit_sum_kernels_agree_with_reference(
+        (query, rows) in (1_usize..=300).prop_flat_map(|dimension| (
+            prop::collection::vec(-127_i8..=127, dimension),
+            prop::collection::vec(prop::collection::vec(any::<u64>(), dimension.div_ceil(64)), 4),
+        )),
+    ) {
+        let dimension = query.len();
+        let words = dimension.div_ceil(64);
+        let mut padded = query.clone();
+        padded.resize(words * 64, 0);
+        let planes = bit_planes(&padded);
+        let rows: Vec<Vec<u64>> = rows
+            .into_iter()
+            .map(|mut row| {
+                if dimension % 64 != 0 {
+                    row[words - 1] &= (1_u64 << (dimension % 64)) - 1;
+                }
+                row
+            })
+            .collect();
+        let expected: Vec<i32> = rows
+            .iter()
+            .map(|row| {
+                (0..dimension)
+                    .filter(|&i| row[i / 64] >> (i % 64) & 1 == 1)
+                    .map(|i| i32::from(query[i]))
+                    .sum()
+            })
+            .collect();
+        let bits: [&[u64]; 4] = std::array::from_fn(|lane| rows[lane].as_slice());
+        for kernel in DotKernel::supported() {
+            prop_assert_eq!(kernel.bit_sums(&padded, &planes, bits).to_vec(), expected.clone());
+            prop_assert_eq!(kernel.bit_sums(&padded, &planes, [bits[1]]), [expected[1]]);
+        }
+    }
+
     #[test]
     fn dot_kernels_agree_on_generated_codes(
         rows in (1_usize..=300).prop_flat_map(|dimension| {

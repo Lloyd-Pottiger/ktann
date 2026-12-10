@@ -14,7 +14,7 @@ use bytes::Bytes;
 #[cfg(test)]
 use crate::api::Value;
 use crate::api::{DataType, Error, ErrorKind, FieldSchema, Metric, Result};
-use crate::search::rabitq::CodeHeader;
+use crate::search::rabitq::{CodeHeader, LeafSketch};
 #[cfg(test)]
 use crate::storage::values::LeafEntry;
 use crate::storage::values::{IndexManifest, ValueCodec};
@@ -355,6 +355,10 @@ pub(crate) struct LeafBody {
     /// empty (`Box::new([])`, 0 bytes) for `Cosine` and `InnerProduct`.
     recon_norm_sq: Box<[f64]>,
     codes: Box<[i8]>,
+    /// Centered 1-bit pre-screen derived from `codes` and `scales`; built
+    /// only for bodies of at least `MIN_SKETCH_ENTRIES` decoded with the
+    /// partition cache enabled, since building costs more than one scan saves.
+    sketch: Option<LeafSketch>,
     columns: LeafColumns,
 }
 
@@ -416,6 +420,13 @@ impl LeafBody {
         &self.codes
     }
 
+    /// Borrows the centered 1-bit sketch that pre-screens rough scoring.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn sketch(&self) -> Option<&LeafSketch> {
+        self.sketch.as_ref()
+    }
+
     /// Borrows the compact columnar non-Tree-Key fields of this leaf.
     #[inline]
     #[must_use]
@@ -432,6 +443,7 @@ impl LeafBody {
             .saturating_add(size_of_val(self.scales.as_ref()) as u64)
             .saturating_add(size_of_val(self.recon_norm_sq.as_ref()) as u64)
             .saturating_add(size_of_val(self.codes.as_ref()) as u64)
+            .saturating_add(self.sketch.as_ref().map_or(0, LeafSketch::heap_bytes))
             .saturating_add(self.columns.heap_bytes())
     }
 
@@ -471,7 +483,7 @@ impl LeafBody {
                 }
             }
         }
-        builder.finish()
+        builder.finish(true)
     }
 }
 
@@ -544,9 +556,13 @@ impl LeafBodyBuilder {
         Ok(())
     }
 
-    pub(super) fn finish(self) -> LeafBody {
+    /// Freezes the decoded body, deriving its [`LeafSketch`] when `sketch`.
+    pub(super) fn finish(self, sketch: bool) -> LeafBody {
         let count = self.scales.len();
         let (id_bytes, id_offsets) = self.ids.finish(count);
+        let sketch = sketch
+            .then(|| LeafSketch::build(self.dimension, &self.codes, &self.scales))
+            .flatten();
         LeafBody {
             dimension: self.dimension,
             id_bytes,
@@ -554,6 +570,7 @@ impl LeafBodyBuilder {
             scales: self.scales.into_boxed_slice(),
             recon_norm_sq: self.recon_norm_sq.into_boxed_slice(),
             codes: self.codes.into_boxed_slice(),
+            sketch,
             columns: self.columns.finish(count),
         }
     }

@@ -5,10 +5,14 @@
 //! kernels and hosts; only throughput differs. [`DotKernel::detect`] selects
 //! the fastest kernel the running CPU supports once per prepared query.
 //!
+//! It also owns the exact sketch bit sums (`sum(a_i)` over set bits), which
+//! are dots with a 0/1 vector and follow the same exactness rule.
+//!
 //! The portable kernels are safe Rust shaped for auto-vectorization (ARM64
-//! emits NEON `sdot`). x86 baseline codegen has no 8-bit dot instruction, so
-//! on `x86_64` this module also holds the crate's only `unsafe` code: AVX2
-//! and AVX-512 VNNI kernels behind runtime CPU feature detection.
+//! emits NEON `sdot` and `cnt`). x86 baseline codegen has no 8-bit dot
+//! instruction, so on `x86_64` this module also holds the crate's only
+//! `unsafe` code: AVX2 and AVX-512 VNNI dot kernels and an AVX-512 VNNI
+//! bit-sum kernel behind runtime CPU feature detection.
 
 /// One exact dot implementation, selected once per prepared query.
 ///
@@ -106,7 +110,86 @@ impl DotKernel {
     }
 }
 
+impl DotKernel {
+    /// Whether [`Self::bit_sums`] reads query bit planes instead of bytes.
+    pub(super) fn bit_sums_use_planes(self) -> bool {
+        match self.0 {
+            Isa::Portable => true,
+            #[cfg(target_arch = "x86_64")]
+            Isa::Avx2 => true,
+            #[cfg(target_arch = "x86_64")]
+            Isa::Avx512Vnni => false,
+        }
+    }
+
+    /// Returns `sum(query[i] for every set bit i)` for each of the `N` (1 or
+    /// 4) packed sign-bit rows.
+    ///
+    /// `query` is zero-padded to `64 * bits.len()` components, `planes` holds
+    /// its eight bit planes of `query[i] + 128` (see [`bit_planes`]), and
+    /// every row has the same word count. Results are exact, so every kernel
+    /// returns identical sums.
+    #[inline(always)]
+    pub(super) fn bit_sums<const N: usize>(
+        self,
+        query: &[i8],
+        planes: &[u64],
+        bits: [&[u64]; N],
+    ) -> [i32; N] {
+        debug_assert!(bits.iter().all(|row| query.len() == row.len() * 64));
+        debug_assert!(!self.bit_sums_use_planes() || planes.len() == 8 * query.len() / 64);
+        match self.0 {
+            // Safe SWAR popcounts auto-vectorize well (ARM64 NEON `cnt`); on
+            // x86 they measured faster than hardware `popcnt` loops.
+            Isa::Portable => portable::bit_sums(planes, bits),
+            #[cfg(target_arch = "x86_64")]
+            Isa::Avx2 => portable::bit_sums(planes, bits),
+            // SAFETY: `detect` or `supported` confirmed AVX-512F/BW/VNNI.
+            #[cfg(target_arch = "x86_64")]
+            Isa::Avx512Vnni => unsafe { x86::bit_sums_avx512_vnni(query, bits) },
+        }
+    }
+}
+
+/// Packs the eight bit planes of `query[i] + 128` (`0..=254`) into
+/// `planes[plane * words + word]`, `words = query.len() / 64`.
+pub(super) fn bit_planes(query: &[i8]) -> Vec<u64> {
+    debug_assert_eq!(query.len() % 64, 0);
+    let words = query.len() / 64;
+    let mut planes = vec![0_u64; 8 * words];
+    for (i, &q) in query.iter().enumerate() {
+        let biased = (i32::from(q) + 128) as u32;
+        for plane in 0..8 {
+            planes[plane * words + i / 64] |= u64::from((biased >> plane) & 1) << (i % 64);
+        }
+    }
+    planes
+}
+
 mod portable {
+    /// Bit-plane popcounts: `sum((q + 128) * b) = sum_j 2^j popcount(P_j & b)`,
+    /// minus `128 * popcount(b)`. Portable `count_ones` lowers to NEON `cnt`.
+    #[inline(always)]
+    pub(super) fn bit_sums<const N: usize>(planes: &[u64], bits: [&[u64]; N]) -> [i32; N] {
+        bits.map(|row| bit_sum(planes, row))
+    }
+
+    #[inline(always)]
+    fn bit_sum(planes: &[u64], row: &[u64]) -> i32 {
+        let words = row.len();
+        let ones: u32 = row.iter().map(|word| word.count_ones()).sum();
+        let mut biased = 0_u32;
+        for (plane, plane_words) in planes.chunks_exact(words).enumerate() {
+            let count: u32 = plane_words
+                .iter()
+                .zip(row)
+                .map(|(p, b)| (p & b).count_ones())
+                .sum();
+            biased += count << plane;
+        }
+        biased as i32 - 128 * ones as i32
+    }
+
     /// Dispatches to the one- and four-code shapes LLVM vectorizes well.
     #[inline(always)]
     pub(super) fn dot<const N: usize>(query: &[i8], codes: [&[i8]; N]) -> [i32; N] {
@@ -168,9 +251,38 @@ mod x86 {
         __m256i, __m512i, _mm_add_epi32, _mm_cvtsi128_si32, _mm_shuffle_epi32, _mm256_add_epi32,
         _mm256_castsi256_si128, _mm256_cvtepi8_epi16, _mm256_extracti128_si256, _mm256_loadu_si256,
         _mm256_madd_epi16, _mm256_setzero_si256, _mm512_dpbusd_epi32, _mm512_loadu_si512,
-        _mm512_maskz_loadu_epi8, _mm512_reduce_add_epi32, _mm512_set1_epi8, _mm512_setzero_si512,
-        _mm512_xor_si512,
+        _mm512_maskz_loadu_epi8, _mm512_maskz_mov_epi8, _mm512_reduce_add_epi32, _mm512_set1_epi8,
+        _mm512_setzero_si512, _mm512_xor_si512,
     };
+
+    /// Expands each 64-bit sign word into a zero-masked byte vector of ones
+    /// and accumulates `vpdpbusd(ones & mask, query)`, i.e. the sum of the
+    /// selected signed query bytes. Every partial sum is bounded by
+    /// `127 * MAX_DIMENSION`, so accumulation is exact.
+    ///
+    /// # Safety
+    ///
+    /// The CPU must support AVX-512F, AVX-512BW, and AVX-512 VNNI.
+    #[target_feature(enable = "avx512f,avx512bw,avx512vnni")]
+    pub(super) unsafe fn bit_sums_avx512_vnni<const N: usize>(
+        query: &[i8],
+        bits: [&[u64]; N],
+    ) -> [i32; N] {
+        let words = bits
+            .iter()
+            .fold(query.len() / 64, |words, row| words.min(row.len()));
+        let ones = _mm512_set1_epi8(1);
+        let mut acc = [_mm512_setzero_si512(); N];
+        for word in 0..words {
+            // SAFETY: `word < query.len() / 64` keeps the 64-byte read in bounds.
+            let q = unsafe { _mm512_loadu_si512(query.as_ptr().add(word * 64).cast::<__m512i>()) };
+            for (acc, row) in acc.iter_mut().zip(bits) {
+                let selected = _mm512_maskz_mov_epi8(row[word], ones);
+                *acc = _mm512_dpbusd_epi32(*acc, selected, q);
+            }
+        }
+        acc.map(|acc| _mm512_reduce_add_epi32(acc))
+    }
 
     /// Shortest common length; every load stays within it.
     #[inline(always)]

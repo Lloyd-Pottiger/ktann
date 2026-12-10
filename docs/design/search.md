@@ -105,6 +105,36 @@ same exact `S`, so scores are bit-identical across hosts. With
 | Cosine | `1.0 - D` |
 | Squared L2 | `max(0.0, norm(q)^2 + recon_norm_sq - 2.0 * D)` |
 
+### 3.1 Leaf sketch pre-screening
+
+Leaf bodies of at least `MIN_SKETCH_ENTRIES = 16` entries decoded for a
+`PartitionCache` with nonzero capacity also derive a `LeafSketch`: a centered
+1-bit RaBitQ code of each entry, never persisted. Building one costs more than
+one scan saves, so cache-disabled runtimes and tiny leaves scan without it. With
+reconstruction `x̂ = scale * c_i` and the leaf's mean reconstruction `m`
+(zero-padded `f32`), each entry keeps the sign bits of `r = x̂ - m` (`1` iff the
+`f32` sign bit is clear, zero-padded to 64-bit words) and four `f32` factors:
+`<m, r>`, `alpha = ||r||^2 / sum(|r_i|)`, `<m, 2b - 1>`, and the error scale
+`eps * ||r|| * sqrt(1 - f^2) / (f * sqrt(D - 1))` with
+`f = sum(|r_i|) / (sqrt(D) * ||r||)` and `eps = 2.5`. Entries with `r = 0`,
+`f >= 1`, or non-finite `f32` factors (extreme magnitudes) get an infinite
+error scale and are never screened.
+Centering on the leaf itself keeps persistent codes centroid-independent
+([ADR 0009](../adr/0009-rabitq-with-exact-reranking.md)); absolute sign codes
+needed over ten times more exact fallbacks in a Cohere 1M simulation.
+
+Per leaf, search computes `<q̂, m>` and `||q̂ - m||` for the dequantized query
+`q̂ = s * a`. Per entry, the exact integer `sum(a_i)` over set bits `B` (AVX-512
+VNNI masked `vpdpbusd`, else bit-plane popcounts; all kernels return the same
+integer) yields the estimate
+`<q̂, m> + <m, r> + alpha * (s * (2B - sum(a)) - <m, 2b - 1>)` of the `i8` dot
+`D`, and adding `error_scale * ||q̂ - m||` gives an optimistic dot. Once the
+candidate pool is full, an entry whose optimistic rough distance is worse than
+the pool cutoff is skipped (a NaN bound never skips); every other entry is
+scored exactly as above.
+Screening therefore changes only which entries reach exact `i8` scoring, never
+a score, and its loss is bounded by the estimator's tail probability.
+
 ## 4. Tree Key enumeration
 
 [Filtering](filtering.md#4-conservative-tree-key-planning) derives exact Tree Key
@@ -229,7 +259,8 @@ offload) is governed by [Runtime ownership](runtime-operations.md#1-runtime-owne
 
 Every SQL `TRUE` entry of every visited leaf is scored against the quantized
 `i8` `RaBitQQuery` in 4-way batches (`score_rough_batch4`) over flat SoA
-`LeafBody` codes. One global max-heap (`GlobalCandidatePool`) owns the
+`LeafBody` codes, unless a full pool lets the leaf's sketch skip it
+([§3.1](#31-leaf-sketch-pre-screening)). One global max-heap (`GlobalCandidatePool`) owns the
 engine-sized capacity `M = min(max(16, k + ceil(k / 4)), 65_536)` with no
 per-leaf quota:
 
@@ -275,8 +306,9 @@ Caller-controllable ceilings and exhaustion flags cover `scanned_tree_keys` and
 observationally (identical cold vs warm).
 
 The API exposes no `complete` boolean, quality score, continuation token, or
-estimate-only mode. Identical snapshot, codec, request, and budgets produce
-deterministic selection.
+estimate-only mode. Identical snapshot, codec, request, budgets, and partition-cache
+enablement produce deterministic selection; enablement matters because only
+cache-enabled runtimes screen with leaf sketches ([§3.1](#31-leaf-sketch-pre-screening)).
 
 ## 8. Partition cache
 
@@ -287,7 +319,7 @@ digests:
 
 | `PartitionKind` | `level` label | Cached payload | Epoch validation / scope |
 | --- | --- | --- | --- |
-| `Leaf` | `"leaf"` | Columnar SoA `LeafBody` (packed IDs, flat `i8` RaBitQ, `scales`, L2-only `recon_norm_sq`, columnar `LeafColumns`) | Validated against snapshot `Header::cache_epoch`; body counts verified before install |
+| `Leaf` | `"leaf"` | Columnar SoA `LeafBody` (packed IDs, flat `i8` RaBitQ, `scales`, L2-only `recon_norm_sq`, derived `LeafSketch`, columnar `LeafColumns`) | Validated against snapshot `Header::cache_epoch`; body counts verified before install |
 | `Internal` / `InternalGraph` | `"internal"` | Shared `Arc<InternalBody>` (child keys, centroids, optional dispersions) or `InternalGraphBody` (`Arc<InternalBody>` anchor + `Arc<Graph>` with embedded `base_keys` + lightweight catch-up overlay) | Validated against snapshot `(Header::cache_epoch, Header::graph_epoch, Header::child_digest)`; supports O(delta) `ChildDelta` catch-up via `lookup_latest_internal` and sharing across `Internal -> InternalGraph` upgrades and maintenance ([ADR 0023](../adr/0023-committed-internal-routing-cache.md), [ADR 0029](../adr/0029-asynchronous-local-graph-maintenance.md)) |
 | `Synopsis` | `"synopsis"` | Decoded `PartitionSynopsis` | Non-draining leaves (`state != ReceivingSplit`) keyed by `Header::cache_epoch`; never synthesized from `LeafBody` |
 | `Record` | `"record"` | Validated `Arc<[f32]>` canonical vector (`dim` floats; no payload/fields) | `Ready` leaves only, keyed by `(index_id, tree_key, pk, record_id)` + `Header::cache_epoch` |
@@ -359,7 +391,8 @@ partition visits.
 ## 9. Validation
 
 - Property and golden tests cover 8-byte signed `i8` RaBitQ codes, `i8` query
-  quantization, `i32` dot accumulation, zero vectors, malformed inputs, ADR 0031
+  quantization, `i32` dot and sketch bit-sum kernel parity, sketch bound
+  coverage, zero vectors, malformed inputs, ADR 0031
   routing bit-determinism, and exact `f64` rerank distances.
 - Predicate tests verify NNF evaluation and synopsis truth sets against a SQL
   three-valued oracle.

@@ -7,7 +7,7 @@
 
 use std::fmt;
 
-use super::dot::DotKernel;
+use super::dot::{DotKernel, bit_planes};
 
 #[cfg(test)]
 use crate::api::{Error, Result};
@@ -27,22 +27,30 @@ const QUERY_QUANT_MAX: f64 = 127.0;
 pub(crate) struct RaBitQQuery {
     metric: Metric,
     norm_squared: f64,
+    dimension: usize,
+    /// Quantized components zero-padded to a multiple of 64 so sketch bit
+    /// sums read whole words; dots use the first `dimension`.
     components: Vec<i8>,
     /// Exact `sum(components)`, consumed by biased dot kernels.
     component_sum: i32,
     scale: f64,
+    /// `||q̂||²` of the dequantized query `scale * components`.
+    quantized_norm_sq: f64,
+    /// Bit planes of `components` when the kernel computes sketch bit sums
+    /// by popcount; empty otherwise.
+    planes: Vec<u64>,
     kernel: DotKernel,
 }
 
 impl RaBitQQuery {
     /// Query-owned components charged to routing working memory.
     pub(crate) fn heap_bytes(&self) -> usize {
-        self.components.capacity() * size_of::<i8>()
+        self.components.capacity() * size_of::<i8>() + self.planes.capacity() * size_of::<u64>()
     }
 
     /// Returns the configured query vector dimension.
     pub(crate) fn dimension(&self) -> usize {
-        self.components.len()
+        self.dimension
     }
 
     /// Returns the metric configured for this query.
@@ -83,7 +91,7 @@ impl RaBitQQuery {
         } else {
             max_component / QUERY_QUANT_MAX
         };
-        let mut quantized_components = Vec::with_capacity(components.len());
+        let mut quantized_components = Vec::with_capacity(components.len().div_ceil(64) * 64);
         let mut component_sum = 0_i32;
         for &component in components {
             let quantized = (f64::from(component) / scale)
@@ -92,27 +100,83 @@ impl RaBitQQuery {
             quantized_components.push(quantized);
             component_sum += i32::from(quantized);
         }
+        let quantized_norm_sq = scale
+            * scale
+            * quantized_components
+                .iter()
+                .map(|&a| f64::from(i32::from(a) * i32::from(a)))
+                .sum::<f64>();
+        quantized_components.resize(components.len().div_ceil(64) * 64, 0);
+        let kernel = DotKernel::detect();
+        let planes = if kernel.bit_sums_use_planes() {
+            bit_planes(&quantized_components)
+        } else {
+            Vec::new()
+        };
         Self {
             metric,
             norm_squared,
+            dimension: components.len(),
             components: quantized_components,
             component_sum,
             scale,
-            kernel: DotKernel::detect(),
+            quantized_norm_sq,
+            planes,
+            kernel,
         }
+    }
+
+    /// Quantized `i8` components `a` (`q̂ = scale * a`).
+    pub(super) fn components(&self) -> &[i8] {
+        &self.components[..self.dimension]
+    }
+
+    /// Exact `sum(a)`.
+    pub(super) const fn component_sum(&self) -> i32 {
+        self.component_sum
+    }
+
+    /// Dequantization scale of `components`.
+    pub(super) const fn scale(&self) -> f64 {
+        self.scale
+    }
+
+    /// `||q||²` of the unquantized rotated query.
+    pub(super) const fn norm_squared(&self) -> f64 {
+        self.norm_squared
+    }
+
+    /// `||q̂||²` of the dequantized query.
+    pub(super) const fn quantized_norm_sq(&self) -> f64 {
+        self.quantized_norm_sq
+    }
+
+    /// Exact `sum(a_i)` over the set bits of each sketch row.
+    #[inline(always)]
+    pub(super) fn bit_sums<const N: usize>(&self, bits: [&[u64]; N]) -> [i32; N] {
+        self.kernel.bit_sums(&self.components, &self.planes, bits)
     }
 
     /// Replaces the detected dot kernel, for cross-kernel parity tests.
     #[cfg(test)]
     pub(super) fn with_kernel(mut self, kernel: DotKernel) -> Self {
         self.kernel = kernel;
+        self.planes = if kernel.bit_sums_use_planes() {
+            bit_planes(&self.components)
+        } else {
+            Vec::new()
+        };
         self
     }
 
     /// Exact integer dots of the quantized query with `N` codes.
     #[inline(always)]
     fn dot<const N: usize>(&self, codes: [&[i8]; N]) -> [i32; N] {
-        self.kernel.dot(&self.components, self.component_sum, codes)
+        self.kernel.dot(
+            &self.components[..self.dimension],
+            self.component_sum,
+            codes,
+        )
     }
 }
 
@@ -130,7 +194,7 @@ impl fmt::Debug for RaBitQQuery {
 /// guaranteed finite.
 #[inline]
 pub(crate) fn score_rough(scale: f32, recon_norm_sq: f64, code: &[i8], query: &RaBitQQuery) -> f64 {
-    debug_assert_eq!(code.len(), query.components.len());
+    debug_assert_eq!(code.len(), query.dimension);
     let [sum] = query.dot([code]);
     let dot = f64::from(sum) * query.scale * f64::from(scale);
     rough_distance(query.metric, query.norm_squared, recon_norm_sq, dot)
@@ -152,11 +216,7 @@ pub(crate) fn score_rough_batch4(
     query: &RaBitQQuery,
 ) -> [f64; 4] {
     debug_assert_eq!(metric, query.metric);
-    debug_assert!(
-        codes
-            .iter()
-            .all(|code| code.len() == query.components.len())
-    );
+    debug_assert!(codes.iter().all(|code| code.len() == query.dimension));
     let sums = query.dot(codes);
     let query_scale = query.scale;
     let norm_sq = query.norm_squared;
@@ -168,7 +228,12 @@ pub(crate) fn score_rough_batch4(
 
 /// Metric-specific rough score shared by single-code and 4-way batch scoring.
 #[inline(always)]
-fn rough_distance(metric: Metric, query_norm_sq: f64, recon_norm_sq: f64, dot: f64) -> f64 {
+pub(super) fn rough_distance(
+    metric: Metric,
+    query_norm_sq: f64,
+    recon_norm_sq: f64,
+    dot: f64,
+) -> f64 {
     match metric {
         Metric::InnerProduct => -dot,
         Metric::Cosine => 1.0 - dot,

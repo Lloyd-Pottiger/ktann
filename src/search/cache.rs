@@ -38,6 +38,7 @@ use xxhash_rust::xxh3::{Xxh3, xxh3_64};
 use crate::api::{Error, ErrorKind, LogicalIndexId, PartitionKey, Result};
 use crate::observe::labels::{CacheInstallResult, CacheLookupResult};
 use crate::observe::metrics;
+use crate::search::rabitq::LeafSketch;
 use crate::storage::backend::{ReadOps, ScanLimits};
 use crate::storage::keys::{self, LogicalKey, MAX_RECORD_ID_BYTES, TreeKey};
 #[cfg(test)]
@@ -2906,7 +2907,10 @@ pub(super) fn estimated_body_bytes(header: &PartitionHeader, dimension: usize) -
                 bytes.saturating_add(size_of::<CachedBody>())
             })
     } else {
-        (header.entry_count() as usize).saturating_mul(dimension.saturating_add(64))
+        let entries = header.entry_count() as usize;
+        entries
+            .saturating_mul(dimension.saturating_add(64))
+            .saturating_add(LeafSketch::estimated_bytes(entries, dimension))
     }
 }
 
@@ -3017,10 +3021,17 @@ struct BodyDecoder {
     cursor: Option<LogicalScanCursor>,
     done: bool,
     body: DecoderBody,
+    /// Whether a decoded leaf derives its [`LeafSketch`](crate::search::rabitq::LeafSketch).
+    sketch_leaves: bool,
 }
 
 impl BodyDecoder {
-    fn new(scan: BodyScan, manifest: &IndexManifest, limits: ScanLimits) -> Self {
+    fn new(
+        scan: BodyScan,
+        manifest: &IndexManifest,
+        limits: ScanLimits,
+        sketch_leaves: bool,
+    ) -> Self {
         let dimension = manifest.config().dimension();
         // Do not trust an unchecked Header to request an unbounded allocation.
         // Multi-page bodies grow only as actual validated entries arrive.
@@ -3038,6 +3049,7 @@ impl BodyDecoder {
             cursor: None,
             done: false,
             body,
+            sketch_leaves,
         }
     }
 
@@ -3049,7 +3061,7 @@ impl BodyDecoder {
                 if builder.len() != expected {
                     return Err(Error::new(ErrorKind::Corruption));
                 }
-                CachedBody::from_leaf_body(epoch, builder.finish())
+                CachedBody::from_leaf_body(epoch, builder.finish(self.sketch_leaves))
             }
             DecoderBody::Internal(builder) => CachedBody::from_internal_body(
                 epoch,
@@ -3181,11 +3193,12 @@ async fn scan_bodies_lockstep<R: LogicalReader>(
     manifest: &IndexManifest,
     scans: Vec<BodyScan>,
     limits: ScanLimits,
+    sketch_leaves: bool,
     check: &(impl Fn() -> Result<()> + Sync),
 ) -> Result<Vec<(CacheKey, Arc<CachedBody>)>> {
     let mut decoders: Vec<BodyDecoder> = scans
         .into_iter()
-        .map(|scan| BodyDecoder::new(scan, manifest, limits))
+        .map(|scan| BodyDecoder::new(scan, manifest, limits, sketch_leaves))
         .collect();
     scan_lockstep(reader, manifest, &mut decoders, limits, check).await?;
     decoders.into_iter().map(BodyDecoder::finish).collect()
@@ -3581,7 +3594,16 @@ pub(super) async fn load_bodies_lockstep<T: ReadOps>(
 
     if !cold_scans.is_empty() {
         let completed =
-            scan_bodies_lockstep(txn, manifest, cold_scans, BODY_SCAN_LIMITS, check).await?;
+            // Only cached leaves are rescanned often enough to repay their sketch.
+            scan_bodies_lockstep(
+                txn,
+                manifest,
+                cold_scans,
+                BODY_SCAN_LIMITS,
+                cache.capacity_bytes() > 0,
+                check,
+            )
+            .await?;
         for (idx, (key, body)) in cold_indices.into_iter().zip(completed) {
             results[idx] = Some(Arc::clone(&body));
             to_install.push((key, body));
@@ -3659,7 +3681,7 @@ pub(crate) async fn load_internal_body<R: LogicalReader>(
                 header: &header,
             };
             let scan = BodyScan::new(manifest, &request, BodyKind::Internal)?;
-            scan_bodies_lockstep(reader, manifest, vec![scan], limits, check)
+            scan_bodies_lockstep(reader, manifest, vec![scan], limits, false, check)
                 .await?
                 .pop()
                 .ok_or_else(|| Error::new(ErrorKind::Backend))?
@@ -3758,7 +3780,8 @@ pub(crate) async fn visit_internal_bodies<R: LogicalReader>(
     }
 
     if !miss_scans.is_empty() {
-        let completed = scan_bodies_lockstep(reader, manifest, miss_scans, limits, check).await?;
+        let completed =
+            scan_bodies_lockstep(reader, manifest, miss_scans, limits, false, check).await?;
         for (index, (key, body)) in miss_indices.into_iter().zip(completed) {
             visit_cached_internal_body(index, bodies[index].1, &body, check, visit)?;
             to_install.push((key, body));

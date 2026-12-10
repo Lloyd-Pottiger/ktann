@@ -1,8 +1,9 @@
 //! Canonical contiguous `i8` RaBitQ encoding and integer approximate scoring.
 //!
 //! This module is the single seam for the persistent signed `i8`
-//! (`[-127, 127]`) code and its exact-`i32` approximate dot scoring. Callers
-//! do not need to know the wire layout or query quantization details.
+//! (`[-127, 127]`) code, its exact-`i32` approximate dot scoring, and the
+//! derived leaf-centered 1-bit sketch that pre-screens it. Callers do not need
+//! to know the wire layout or query quantization details.
 
 mod codec;
 #[cfg_attr(
@@ -11,6 +12,7 @@ mod codec;
 )]
 mod dot;
 mod score;
+mod sketch;
 
 #[cfg(test)]
 mod tests;
@@ -22,6 +24,7 @@ use bytes::Bytes;
 use crate::api::{Error, ErrorKind, MAX_DIMENSION, Result};
 
 pub(crate) use score::{RaBitQQuery, score_rough, score_rough_batch4};
+pub(crate) use sketch::{LeafSketch, SketchProbe};
 
 // ValidatedRaBitQ packs the proven vector dimension in a compact u16.
 const _: () = assert!(MAX_DIMENSION <= u16::MAX as usize);
