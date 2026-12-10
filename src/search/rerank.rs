@@ -215,7 +215,9 @@ pub(crate) async fn exact_rerank_validated<T: ReadOps>(
                             index,
                             tree_key: tree_key.clone(),
                             partition: ready.partition,
-                            record_id: id.clone(),
+                            // Own the key: candidate IDs share the
+                            // per-search arena, which a cache entry must not pin.
+                            record_id: Bytes::copy_from_slice(&id),
                             epoch: ready.epoch,
                             vector,
                         });
@@ -245,8 +247,9 @@ pub(crate) async fn exact_rerank_validated<T: ReadOps>(
 
     let mut hits = Vec::with_capacity(scored.len());
     for (id, ranking) in scored {
+        // Detach the `<= k` returned IDs from the per-search candidate arena.
         hits.push(SearchHit::from_validated(
-            id,
+            Bytes::copy_from_slice(&id),
             exact_query.public_distance(ranking),
         ));
     }

@@ -4,6 +4,10 @@
 //! `M = exact_rerank_capacity(k)` nearest; only those are reranked exactly.
 //! The pool retains Record IDs and optimistic bounds without pinning source
 //! leaf arrays or tracking rejected Record IDs across the scan (ADR 0019).
+//! Admitted Record IDs are appended to one per-search byte arena rather than
+//! allocated individually, so admission costs no heap allocation in the scan
+//! loop; [`GlobalCandidatePool::select`] hands survivors out as zero-copy
+//! slices of that arena.
 //! Duplicate Record IDs among the surviving candidates fail closed with
 //! `Corruption`; whole-index membership auditing belongs to `Index::verify`.
 
@@ -138,10 +142,34 @@ pub(crate) struct GlobalCandidatePool {
     /// Cached certification threshold: the heap's top once it holds `rank`
     /// bounds, `+inf` before.
     threshold: f64,
-    candidates: Vec<LeafCandidate>,
+    candidates: Vec<Pending>,
+    /// Record ID bytes of `candidates`, addressed by [`Pending::id`]. Compaction
+    /// rewrites it to the survivors, so it never exceeds the bytes of
+    /// `compaction_len()` maximum-length Record IDs.
+    ids: Vec<u8>,
     /// Smallest optimistic bound among candidates the cap trimmed; the result
     /// is truncated only if it still reaches the final threshold.
     trimmed_min: f64,
+}
+
+/// One admitted entry whose Record ID lives in the pool's byte arena.
+#[derive(Clone, Copy)]
+struct Pending {
+    /// Arena byte offset of the Record ID. The arena holds at most
+    /// `compaction_len()` IDs of at most `MAX_RECORD_ID_BYTES` each
+    /// (`< 2^25` bytes), so `u32` cannot overflow.
+    id_start: u32,
+    id_len: u16,
+    rough: f64,
+    leaf_ref: Option<LeafRef>,
+}
+
+impl Pending {
+    /// The arena byte range holding this entry's Record ID.
+    fn id(&self) -> std::ops::Range<usize> {
+        let start = self.id_start as usize;
+        start..start + usize::from(self.id_len)
+    }
 }
 
 /// A finite distance bound ordered by `f64::total_cmp`.
@@ -209,6 +237,7 @@ impl GlobalCandidatePool {
             cap,
             pessimistic,
             candidates,
+            ids: Vec::new(),
             threshold: f64::INFINITY,
             trimmed_min: f64::INFINITY,
         })
@@ -216,11 +245,14 @@ impl GlobalCandidatePool {
 
     /// Bounds the reserved buffers plus retained Record ID payloads of a pool
     /// with certification rank `rank`, charged to routing working memory once
-    /// per search.
+    /// per search: up to `compaction_len()` pending entries whose arena may be
+    /// transiently doubled while compaction rewrites it, plus the `cap`
+    /// selected candidates.
     pub(crate) fn max_heap_bytes(rank: usize, dimension: usize) -> Option<usize> {
         let cap = certified_candidate_cap(rank, dimension);
         (cap + cap.div_ceil(4))
-            .checked_mul(size_of::<LeafCandidate>() + MAX_RECORD_ID_BYTES)?
+            .checked_mul(size_of::<Pending>() + 2 * MAX_RECORD_ID_BYTES)?
+            .checked_add(cap.checked_mul(size_of::<LeafCandidate>())?)?
             .checked_add(rank.checked_mul(size_of::<Distance>())?)
     }
 
@@ -231,8 +263,15 @@ impl GlobalCandidatePool {
 
     /// Exposes the retained candidates for unit tests, without guaranteeing order.
     #[cfg(test)]
-    pub(crate) fn candidates(&self) -> &[LeafCandidate] {
-        &self.candidates
+    pub(crate) fn candidates(&self) -> Vec<LeafCandidate> {
+        self.candidates
+            .iter()
+            .map(|pending| LeafCandidate {
+                record_id: Bytes::copy_from_slice(&self.ids[pending.id()]),
+                rough: pending.rough,
+                leaf_ref: pending.leaf_ref,
+            })
+            .collect()
     }
 
     /// The current certification threshold `T` (`+inf` until `rank` finite
@@ -292,8 +331,8 @@ impl GlobalCandidatePool {
         Ok(())
     }
 
-    /// Records one entry's bounds, copying its Record ID only when its
-    /// optimistic bound still reaches the threshold.
+    /// Records one entry's bounds, copying its Record ID into the arena only
+    /// when its optimistic bound still reaches the threshold.
     #[inline(always)]
     fn admit(&mut self, id: &[u8], bounds: DistanceBounds, leaf_ref: Option<LeafRef>) {
         // Only a pessimistic bound below the threshold changes the heap.
@@ -313,11 +352,16 @@ impl GlobalCandidatePool {
         if bounds.optimistic > self.threshold {
             return;
         }
-        self.candidates.push(LeafCandidate {
-            record_id: Bytes::copy_from_slice(id),
+        // Leaf bodies hold validated Record IDs of at most
+        // `MAX_RECORD_ID_BYTES`, and the arena stays below `2^25` bytes.
+        debug_assert!(id.len() <= MAX_RECORD_ID_BYTES);
+        self.candidates.push(Pending {
+            id_start: self.ids.len() as u32,
+            id_len: id.len() as u16,
             rough: bounds.optimistic,
             leaf_ref,
         });
+        self.ids.extend_from_slice(id);
         if self.candidates.len() >= self.compaction_len() {
             self.compact();
         }
@@ -330,17 +374,30 @@ impl GlobalCandidatePool {
     }
 
     /// Drops candidates the current threshold excludes, then trims to `cap`
-    /// by `(optimistic, Record ID)`, remembering the smallest trimmed bound.
+    /// by `(optimistic, Record ID)`, remembering the smallest trimmed bound,
+    /// and rewrites the arena to the survivors' Record IDs.
     fn compact(&mut self) {
         let threshold = self.threshold();
         self.candidates
             .retain(|candidate| candidate.rough <= threshold);
         if self.candidates.len() > self.cap {
+            let ids = &self.ids;
             self.candidates
-                .select_nth_unstable_by(self.cap, LeafCandidate::cmp_bound);
+                .select_nth_unstable_by(self.cap, |left, right| {
+                    left.rough
+                        .total_cmp(&right.rough)
+                        .then_with(|| ids[left.id()].cmp(&ids[right.id()]))
+                });
             self.trimmed_min = self.trimmed_min.min(self.candidates[self.cap].rough);
             self.candidates.truncate(self.cap);
         }
+        let mut ids = Vec::with_capacity(self.ids.capacity());
+        for pending in &mut self.candidates {
+            let range = pending.id();
+            pending.id_start = ids.len() as u32;
+            ids.extend_from_slice(&self.ids[range]);
+        }
+        self.ids = ids;
     }
 
     /// Finalizes the certified set: re-filters it by the final threshold,
@@ -350,7 +407,16 @@ impl GlobalCandidatePool {
     /// Returns the candidates and whether the cap truncated them.
     pub(crate) fn select(mut self) -> Result<(Vec<LeafCandidate>, bool)> {
         self.compact();
-        let mut candidates = self.candidates;
+        let arena = Bytes::from(std::mem::take(&mut self.ids));
+        let mut candidates: Vec<LeafCandidate> = self
+            .candidates
+            .iter()
+            .map(|pending| LeafCandidate {
+                record_id: arena.slice(pending.id()),
+                rough: pending.rough,
+                leaf_ref: pending.leaf_ref,
+            })
+            .collect();
         candidates.sort_unstable_by(|left, right| left.record_id.cmp(&right.record_id));
         if candidates
             .windows(2)
@@ -472,6 +538,42 @@ mod tests {
         assert!(truncated);
         assert_eq!(selected.len(), cap);
         assert!(selected.iter().all(|c| c.rough <= cap as f64));
+    }
+
+    #[test]
+    fn compaction_keeps_variable_length_record_ids_intact() {
+        let rank = 1;
+        let cap = certified_candidate_cap(rank, 768);
+        let mut pool = GlobalCandidatePool::new(rank, 768).unwrap();
+        let unbounded = |optimistic: f64| DistanceBounds {
+            optimistic,
+            pessimistic: f64::INFINITY,
+        };
+        // Lengths 4..=MAX cycle so arena offsets shift on every compaction.
+        let id_of = |n: u32| -> Vec<u8> {
+            let len = 4 + n as usize % (MAX_RECORD_ID_BYTES - 3);
+            let mut id = n.to_be_bytes().to_vec();
+            id.resize(len, n as u8);
+            id
+        };
+        let total = (5 * cap) as u32;
+        for n in 0..total {
+            // Interleave far and near bounds so every compaction trims some.
+            let optimistic = f64::from((n * 7919) % total);
+            pool.admit(&id_of(n), unbounded(optimistic), None);
+        }
+        let (selected, truncated) = pool.select().unwrap();
+        assert!(truncated);
+        let mut expected: Vec<(f64, Vec<u8>)> = (0..total)
+            .map(|n| (f64::from((n * 7919) % total), id_of(n)))
+            .collect();
+        expected.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        expected.truncate(cap);
+        let actual: Vec<(f64, Vec<u8>)> = selected
+            .iter()
+            .map(|c| (c.optimistic(), c.record_id().to_vec()))
+            .collect();
+        assert_eq!(actual, expected);
     }
 
     #[test]

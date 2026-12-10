@@ -267,9 +267,12 @@ among the rank `M = min(max(16, k + ceil(k / 4)), 65_536)` nearest:
 
 - **Certification**: the threshold `T` is the `M`-th smallest pessimistic bound
   seen so far (`+inf` before `M` finite ones); an entry is retained iff its
-  optimistic bound is `<= T`, copying its Record ID only then. `T` only
-  decreases, so retained entries are re-filtered whenever the buffer reaches
-  `1.25 * cap` and once more after the scan. Ties with `T` stay certified, so
+  optimistic bound is `<= T`, appending its Record ID to one per-search byte
+  arena only then (no per-entry allocation). `T` only decreases, so retained
+  entries are re-filtered, and the arena rewritten to the survivors, whenever
+  the buffer reaches `1.25 * cap` and once more after the scan; survivors leave
+  the pool as zero-copy arena slices, and only cache keys and the `<= k`
+  returned hits copy their IDs out. Ties with `T` stay certified, so
   exact reranking breaks them by Record ID.
 - **Cap and truncation**: at most `cap = min(M + 15 M scale, max(65_536, M))`
   candidates survive, where `scale = clamp(ceil(768 / D), 1, 8)` admits more
@@ -277,8 +280,9 @@ among the rank `M = min(max(16, k + ceil(k / 4)), 65_536)` nearest:
   record vectors are cheaper. Trimming beyond the cap keeps the smallest
   `(optimistic bound, Record ID)` and sets
   `SearchBudgetExhaustion::exact_rerank_candidates` when a trimmed bound still
-  reaches the final threshold. Working memory charges
-  `1.25 * cap` candidates with maximum-length Record IDs.
+  reaches the final threshold. Working memory charges `1.25 * cap` pending
+  entries with twice their maximum-length Record IDs (the arena during a
+  compaction rewrite) plus `cap` selected candidates.
 - **Uniqueness**: duplicate Record IDs among the surviving candidates fail
   closed as `Corruption`; dropped IDs are not retained for whole-scan auditing
   ([ADR 0019](../adr/0019-fail-closed-and-verify-offline.md)).
