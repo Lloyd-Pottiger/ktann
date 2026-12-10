@@ -60,9 +60,16 @@ Foreground writes execute along a single atomic pipeline across
      batches change only the targets' `LeafCounter`s and the moved entries, so
      redirected foreground inserts and concurrent drains never conflict
      ([ADR 0014](../adr/0014-expose-then-drain-splits.md)). Encountering
-     `Merging` selects a current same-level `Ready` target via bounded O(log N) top-`K` (`K = 16`)
-     descent with a stop-on-first-`Ready` fallback (retrying under the shared
-     `RetryPolicy` and returning `ContentionExhausted` if none exists).
+     `Merging`, or a non-root internal hop whose bodies hold no Child Entry (a
+     `Ready` partition whose last child merged away, until a merge drain fills
+     it or its own merge retires it), selects a current same-level `Ready`
+     target via bounded O(log N) top-`K` (`K = 16`) descent with a
+     stop-on-first-match fallback (retrying under the shared `RetryPolicy` and
+     returning `ContentionExhausted` if none exists). A write reroute admits
+     only a `Ready` leaf or a `Ready` internal partition holding a Child
+     Entry, so it always has a child to descend into and two childless peers
+     never reroute to each other; merge witnesses and drains admit any `Ready`
+     peer, because filling a childless peer is how its level recovers.
 5. **Read-set protection & `LeafAccumulator` commit**: One plain snapshot
    round trip warms route validation keys (`Header(target)` and, for ordinary
    non-redirected non-root leaves, incoming `ChildEntry`) and the remaining
@@ -342,10 +349,10 @@ For an undersized non-root `Ready` leaf (`level == 1`,
 Fallback leaf merges and all internal merges (`level > 1`) lock `source`'s
 incoming edge and update-protect one legal same-level `Ready` witness peer
 before setting `Merging` (scanning raw `ChildEntry` keys in bounded chunks and
-short-circuiting on the first `Ready` peer). The witness fence keeps a legal
-target at every level: two partitions that each see the other as their only
-peer cannot both start merging, so no level is left with only `Merging`
-partitions and a tree never retires its last partition at a level. `Merging` stores no fixed target
+short-circuiting on the first `Ready` peer). The witness fence keeps a
+`Ready` partition at every level: two partitions that each see the other as
+their only peer cannot both start merging, so no level is left with only
+`Merging` partitions and a tree never retires its last partition at a level. `Merging` stores no fixed target
 and no drain cursor: each batch selects current `Ready` targets via bounded
 O(log N) cached/HNSW top-`K` (`K = 16`) descent under `clustering_metric`
 (reading `Header`s only for top-`K` peers, falling back to a

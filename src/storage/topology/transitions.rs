@@ -1197,10 +1197,10 @@ async fn apply_begin_merge_locked<T: WriteTxn>(
 /// `parent_hint` with bounded root-down fallback and update-protected
 /// (ADR 0007) — so a concurrent edge move aborts the commit instead of starting
 /// a merge against a stale parent observation. Before the transition it
-/// update-protects one legal same-level `Ready` witness peer; when none exists
-/// no state starts. Merging persists no target, so a witness may later leave
+/// update-protects one same-level `Ready` witness peer; when none exists no
+/// state starts. Merging persists no target, so a witness may later leave
 /// `Ready` and stall the drain, but a concurrent merge start cannot make it
-/// `Merging` too: a level always keeps a legal merge target, and a tree never
+/// `Merging` too: a level always keeps a `Ready` partition, and a tree never
 /// retires its last partition at a level.
 ///
 /// Observing `Merging` reports [`MergeStart::AlreadyMerging`], so re-driving

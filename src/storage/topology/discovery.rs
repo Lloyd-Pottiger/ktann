@@ -187,19 +187,19 @@ pub(super) async fn resolve_and_lock_parent<T: WriteTxn>(
         .ok_or_else(corrupt)
 }
 
-/// Locks `source`'s unique incoming Child Entry and one legal same-level
-/// `Ready` witness peer, returning the witness if any exists.
+/// Locks `source`'s unique incoming Child Entry and one same-level `Ready`
+/// witness peer, returning the witness if any exists.
 ///
 /// The incoming edge is resolved via `source_header.parent_hint()` in O(1)
 /// (update-protecting `ChildEntry(hint, source)` without a root walk or parent
 /// `Header` lock), falling back to root-down level discovery on a stale hint.
-/// The witness search short-circuits on the first legal sibling under the
+/// The witness search short-circuits on the first `Ready` sibling under the
 /// owning parent before scanning the rest of the level, decoding no centroid.
 ///
-/// Protecting the witness `Header` keeps one legal peer at the level across
-/// concurrent merge starts: two partitions that each observe the other as
-/// their only peer cannot both commit, so no level is left without a legal
-/// merge target and a tree never retires its last partition at a level.
+/// Protecting the witness `Header` keeps one `Ready` partition at the level
+/// across concurrent merge starts: two partitions that each observe the other
+/// as their only peer cannot both commit, so no level is left with only
+/// `Merging` partitions and a tree never retires its last partition at a level.
 pub(super) async fn lock_incoming_edge_and_ready_witness<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
     tree_key: &TreeKey,
@@ -231,10 +231,17 @@ pub(super) async fn lock_incoming_edge_and_ready_witness<T: WriteTxn>(
         }
     };
 
-    let mut witness =
-        find_first_ready_peer_in_body(txn, manifest, tree_key, parent, source, level, None)
-            .await?
-            .map(|(peer, _, _)| peer);
+    let mut witness = find_first_ready_peer_in_body(
+        txn,
+        manifest,
+        tree_key,
+        parent,
+        source,
+        level,
+        TargetUse::Merge,
+    )
+    .await?
+    .map(|(peer, _, _)| peer);
     if witness.is_none() {
         let bodies = match parent_bodies.take() {
             Some(bodies) => bodies,
@@ -248,7 +255,7 @@ pub(super) async fn lock_incoming_edge_and_ready_witness<T: WriteTxn>(
                 other_parent,
                 source,
                 level,
-                None,
+                TargetUse::Merge,
             )
             .await?
             .map(|(peer, _, _)| peer);
@@ -267,9 +274,35 @@ pub(super) async fn lock_incoming_edge_and_ready_witness<T: WriteTxn>(
     Ok(witness)
 }
 
+/// What a selected same-level peer receives, which decides the peers that
+/// qualify.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum TargetUse {
+    /// Merged entries or Child Entries: any `Ready` peer. Filling a childless
+    /// internal peer is how its level recovers, so it qualifies.
+    Merge,
+    /// A foreground write rerouted away from a `Merging` or childless
+    /// partition: a `Ready` leaf, or a `Ready` internal partition holding a
+    /// Child Entry to descend into. Admitting a childless peer would let two
+    /// childless peers reroute to each other forever.
+    Write,
+}
+
+impl TargetUse {
+    /// Returns whether a same-level peer view qualifies for this use.
+    #[must_use]
+    pub(crate) fn admits(self, header: PartitionHeader) -> bool {
+        header.state() == PartitionState::Ready
+            && match self {
+                Self::Merge => true,
+                Self::Write => header.level() == 1 || header.entry_count() > 0,
+            }
+    }
+}
+
 /// Scans one parent body's `ChildEntry` keys raw-only in small pages and
 /// batch-reads sibling `Header`s in chunks, short-circuiting on the first
-/// `Ready` peer (`!= source`) at `level` satisfying `max_entries_exclusive`.
+/// peer (`!= source`) at `level` that `target_use` admits.
 ///
 /// Returns `(child_key, raw_child_entry_bytes, header)` without decoding any
 /// unselected `ChildEntry` centroid.
@@ -280,7 +313,7 @@ async fn find_first_ready_peer_in_body<R: LogicalReader>(
     parent: PartitionKey,
     source: PartitionKey,
     level: u32,
-    max_entries_exclusive: Option<u32>,
+    target_use: TargetUse,
 ) -> Result<Option<(PartitionKey, Bytes, PartitionHeader)>> {
     let dimension = manifest.config().dimension();
     let index = manifest.logical_index_id();
@@ -311,9 +344,7 @@ async fn find_first_ready_peer_in_body<R: LogicalReader>(
                 if header.level() != level {
                     return Err(corrupt());
                 }
-                if header.state() == PartitionState::Ready
-                    && max_entries_exclusive.is_none_or(|ceiling| header.entry_count() < ceiling)
-                {
+                if target_use.admits(header) {
                     return Ok(Some((*child, raw_value.clone(), header)));
                 }
             }
@@ -478,10 +509,9 @@ impl LevelCandidate {
     }
 }
 
-/// Finds the first legal same-level `Ready` merge peer (`!= exclude_source`,
-/// optionally with `entry_count < max_entries_exclusive`), scanning raw
-/// `ChildEntry` keys in small chunks and decoding only the winning `ChildEntry`
-/// centroid.
+/// Finds the first same-level peer (`!= exclude_source`) that `target_use`
+/// admits, scanning raw `ChildEntry` keys in small chunks and decoding only
+/// the winning `ChildEntry` centroid.
 ///
 /// Used strictly as the fallback path when bounded top-`K` merge target
 /// descent finds zero legal `Ready` targets among its top-`K` candidates.
@@ -494,7 +524,7 @@ pub(crate) async fn find_first_ready_peer<R: LogicalReader>(
     tree_key: &TreeKey,
     level: u32,
     exclude_source: PartitionKey,
-    max_entries_exclusive: Option<u32>,
+    target_use: TargetUse,
 ) -> Result<Option<LevelCandidate>> {
     let index = manifest.logical_index_id();
     let parent_level = level.checked_add(1).ok_or_else(corrupt)?;
@@ -508,7 +538,7 @@ pub(crate) async fn find_first_ready_peer<R: LogicalReader>(
             parent,
             exclude_source,
             level,
-            max_entries_exclusive,
+            target_use,
         )
         .await?
         {

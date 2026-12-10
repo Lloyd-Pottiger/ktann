@@ -33,7 +33,7 @@ mod discovery;
 mod relocation;
 mod transitions;
 
-pub(crate) use discovery::find_first_ready_peer;
+pub(crate) use discovery::{TargetUse, find_first_ready_peer};
 pub use relocation::{
     LockedChildTargets, LockedLeafTargets, RawLeafDrainEntry, lock_ready_targets,
     read_child_drain_candidates, read_raw_leaf_drain_candidates, relocate_child_entries,
