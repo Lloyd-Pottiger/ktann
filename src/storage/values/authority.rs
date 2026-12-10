@@ -727,6 +727,12 @@ impl LeafCounterDelta {
         }
     }
 
+    /// Returns whether this delta changes the leaf's entry count.
+    #[must_use]
+    pub const fn changes_count(self) -> bool {
+        self.added != self.removed
+    }
+
     /// Returns whether this delta changes nothing.
     #[must_use]
     pub const fn is_empty(self) -> bool {

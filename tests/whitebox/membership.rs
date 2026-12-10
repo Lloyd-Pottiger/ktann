@@ -293,8 +293,10 @@ async fn read_group(
         .expect("read group")
 }
 
+/// An in-place replacement changes the leaf's epoch but not its count, so it
+/// cannot cross a threshold and leaves no Maintenance Hint mark.
 #[tokio::test]
-async fn same_leaf_replace_rewrites_entry_payload_and_epoch() {
+async fn same_leaf_replace_rewrites_entry_payload_and_epoch_without_a_hint_mark() {
     let backend = MemoryBackend::new();
     let manifest = manifest();
     let key = tree_key(1);
@@ -310,6 +312,14 @@ async fn same_leaf_replace_rewrites_entry_payload_and_epoch() {
         &entry(5),
     )
     .await;
+    let hint = LogicalKey::MaintenanceHint {
+        index: manifest.logical_index_id(),
+        tree_key: key.clone(),
+        partition: pk(1),
+    };
+    let mut clear = write_txn(&backend, &manifest).await;
+    clear.delete(hint.clone()).await.expect("clear hint");
+    clear.commit().await.expect("commit clear");
 
     // A payload-carrying replacement updates the entry and swaps the payload.
     {
@@ -377,6 +387,8 @@ async fn same_leaf_replace_rewrites_entry_payload_and_epoch() {
         header_of(&backend, &manifest, &key, pk(1)).await.unwrap(),
         PartitionHeader::new(1, 1, 3, None, PartitionTransition::Ready).expect("header")
     );
+    let mut read = read_txn(&backend, &manifest).await;
+    assert_eq!(read.get(hint).await.expect("read hint"), None);
 }
 
 #[tokio::test]

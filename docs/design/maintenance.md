@@ -83,7 +83,8 @@ Foreground writes execute along a single atomic pipeline across
    `LeafAccumulator` coalesces all batch changes per touched leaf (staging
    pre-encoded `VectorRecord`, `OpaquePayload`, and `LeafEntry` bytes alongside
    `RecordLocation`, one commutative `LeafCounter` add with its
-   `MaintenanceHint` mark, and one `Synopsis` put when expanded) and flushes in
+   `MaintenanceHint` mark when the count changes, and one `Synopsis` put when
+   expanded) and flushes in
    canonical
    key order via `flush_actionable` + `apply_final`. Concurrent foreground
    writes to one leaf therefore never conflict on its count or epoch, and a
@@ -393,10 +394,11 @@ same transaction (`split_leaf_atomic`, `expose_split`, `merge_leaf_atomic`,
 `begin_merge`, merge relocations, and completion/retirement across both
 clear-range and point-delete branches). Because writers do not protect leaf
 counts, concurrent writers can jointly push a leaf across a threshold without
-any of them observing it. Every `LeafCounter` change whose writer does not
-protect the counter therefore also marks the leaf's hint, so the hint set is a
-superset of the actionable partitions at every commit, crash-safe and without
-any foreground read. For the same reason a transition that rewrites a leaf's
+any of them observing it. Every `LeafCounter` count change whose writer does
+not protect the counter therefore also marks the leaf's hint, so the hint set
+is a superset of the actionable partitions at every commit, crash-safe and
+without any foreground read; an in-place replacement or balanced batch cannot
+cross a threshold and skips the mark. For the same reason a transition that rewrites a leaf's
 structure without protecting its counter (exposure, `begin_merge`, and split
 target promotion) marks the leaf's hint unconditionally and never deletes it:
 its count may be stale, and a stale-hint cleanup may delete the hint between

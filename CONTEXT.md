@@ -141,7 +141,7 @@ A background worker that advances Structure Maintenance.
 _Avoid_: Maintenance owner, leader
 
 **Maintenance Hint**:
-An advisory index-scoped key present on every actionable partition: topology transitions maintain it, every membership change that does not fence the exact count marks it, and Structure Maintenance clears it only after revalidating exact state, so Fixup Workers recover pending maintenance without search-time writes.
+An advisory index-scoped key present on every actionable partition: topology transitions maintain it, every leaf count change that does not fence the exact count marks it, and Structure Maintenance clears it only after revalidating exact state, so Fixup Workers recover pending maintenance without search-time writes.
 _Avoid_: Durable job queue, lease
 
 **Demand-Driven Maintenance**:

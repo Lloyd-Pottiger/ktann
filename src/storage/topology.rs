@@ -306,13 +306,15 @@ pub(crate) fn stage_leaf_delta(
 }
 
 /// Stages one commutative membership change of a leaf's `LeafCounter`
-/// together with the leaf's `MaintenanceHint`.
+/// together with, when it changes the count, the leaf's `MaintenanceHint`.
 ///
 /// The writer does not protect the counter, so concurrent changes may make
-/// the leaf actionable without any writer observing it. Marking every such
+/// the leaf actionable without any writer observing it. Marking every count
 /// change keeps the hint set a superset of the actionable leaves at every
 /// commit; hint scans confirm marked leaves against their exact counts and
-/// clear stale hints in batches.
+/// clear stale hints in batches. A delta that leaves the count unchanged
+/// (in-place replacements, or balanced adds and removes) cannot move the leaf
+/// across a threshold, so it needs no mark.
 pub(crate) fn stage_marked_leaf_delta(
     mutations: &mut MutationBuilder<'_>,
     index: LogicalIndexId,
@@ -324,7 +326,10 @@ pub(crate) fn stage_marked_leaf_delta(
         return Ok(());
     }
     stage_leaf_delta(mutations, index, tree_key, partition, delta)?;
-    crate::storage::maintenance_hints::stage_put(mutations, index, tree_key, partition)
+    if delta.changes_count() {
+        crate::storage::maintenance_hints::stage_put(mutations, index, tree_key, partition)?;
+    }
+    Ok(())
 }
 
 /// Stages point deletes of a partition's `Header` and `LeafCounter`.

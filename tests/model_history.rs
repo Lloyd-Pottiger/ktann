@@ -637,11 +637,10 @@ impl Driver {
     /// Verifies that every actionable partition in the committed snapshot
     /// carries a persisted `MaintenanceHint`.
     ///
-    /// Hints are conservative scheduling pointers: a Foreground Mutation never
-    /// deletes one (it judges actionability from its snapshot plus its own
-    /// commutative count change), so a hint may outlive its partition's
-    /// actionability until maintenance clears it. In this serial history every
-    /// actionable partition must still be covered.
+    /// Hints are conservative scheduling pointers: a Foreground Mutation marks
+    /// every leaf whose count it changes and never deletes a hint, so a hint
+    /// may outlive its partition's actionability until maintenance clears it.
+    /// Every actionable partition must still be covered (ADR 0032).
     async fn check_maintenance_hints(&self, n: usize) {
         let manifest = support::read_manifest(&self.backend, self.current_id).await;
         let config = manifest.config();

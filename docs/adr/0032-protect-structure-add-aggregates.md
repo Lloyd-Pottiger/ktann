@@ -31,7 +31,7 @@ Storage follows one rule: structure is protected, aggregates are commutative.
   split and merge, which move a snapshot's exact entries, and completion,
   which needs an exact zero, additionally protect the source's counter.
 - Writers no longer see exact counts, so concurrent writers can jointly push
-  a leaf across a threshold without any of them observing it. Every counter
+  a leaf across a threshold without any of them observing it. Every count
   change whose writer does not protect the counter therefore also marks the
   leaf's Maintenance Hint, keeping the hint set a superset of the actionable
   partitions at every commit without a read. Transitions that rewrite a leaf's

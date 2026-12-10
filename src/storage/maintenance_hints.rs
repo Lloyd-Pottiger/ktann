@@ -5,14 +5,15 @@
 //! maintenance, or a `DrainingSplit` or `Merging` source — carries a
 //! zero-value [`LogicalKey::MaintenanceHint`] under the owning Logical Index's
 //! hash-sharded hint prefix (`0x07`). Topology transactions update hints
-//! atomically with the Header transitions they commit. A Foreground Mutation
-//! judges a leaf's actionability from its snapshot count plus its own
-//! commutative change, so it only ever writes a hint (idempotently, whenever
-//! the resulting `Ready` leaf is actionable) and never deletes one: a stale
-//! hint costs one cleanup, while concurrent writers whose snapshots each miss
-//! a crossing leave the hint to the leaf's next mutation. Search never writes
-//! hints; process restarts and queue overflows recover pending maintenance via
-//! a bounded wraparound scan of the hint prefix.
+//! atomically with the Header transitions they commit. Writers never see a
+//! leaf's exact count, so concurrent writers can jointly push a leaf across a
+//! threshold without any of them observing it: every leaf count change and
+//! every leaf transition made without the counter protected therefore marks
+//! the leaf's hint, and never deletes one, keeping the hint set a superset of
+//! the actionable partitions at every commit (ADR 0032). A stale mark costs
+//! one batched cleanup. Search never writes hints; process restarts and queue
+//! overflows recover pending maintenance via a bounded wraparound scan of the
+//! hint prefix.
 //!
 //! Hints are advisory scheduling pointers, never topology authority: workers
 //! always re-read the partition's Header before acting, and delete a stale
