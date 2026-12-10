@@ -21,7 +21,8 @@ use crate::search::numeric::decode_canonical_le_f32s_into;
 use crate::storage::backend::{AdmissionBudget, ReadOps, ScanLimits, WriteTxn};
 use crate::storage::keys::{self, LogicalKey, TreeKey};
 use crate::storage::values::{
-    DRAIN_HEADER_ENCODED_LEN, IndexManifest, MAX_LEAF_PARTITION_HEADER_ENCODED_LEN,
+    DRAIN_HEADER_ENCODED_LEN, EMPTY_CHILD_DELTA_ENCODED_LEN, IndexManifest,
+    MAX_INTERNAL_PARTITION_HEADER_ENCODED_LEN, MAX_LEAF_PARTITION_HEADER_ENCODED_LEN,
     PartitionHeader, ValueCodec, record_location_encoded_len,
 };
 use crate::storage::{
@@ -43,33 +44,6 @@ const MAX_INTERNAL_DRAIN_ITEMS: usize = 1_024;
 /// Maximum encoded bytes requested per backend scan page while assembling one
 /// drain batch.
 const DRAIN_SCAN_PAGE_BYTES: usize = 1_048_576;
-
-/// Encoded byte length of a `Manifest(index)` logical key (`1 scope + 8 index + 1 kind`).
-const MANIFEST_KEY_LEN: usize = 10;
-
-/// Exact encoded length of a `Ready` or `Merging` leaf `PartitionHeader`
-/// (`1 tag + 4 level + 4 count + 8 epoch + 8 parent_hint + 1 state`).
-const LEAF_SIMPLE_HEADER_ENCODED_LEN: usize = 26;
-
-/// Trailing internal `PartitionHeader` fields (`8 child_edits + 8 graph_epoch
-/// + 8 graph_edits + 16 child_digest`).
-const INTERNAL_HEADER_EXTRA_LEN: usize = 40;
-
-const INTERNAL_SIMPLE_HEADER_ENCODED_LEN: usize =
-    LEAF_SIMPLE_HEADER_ENCODED_LEN + INTERNAL_HEADER_EXTRA_LEN;
-const INTERNAL_RECEIVING_SPLIT_HEADER_ENCODED_LEN: usize =
-    LEAF_SIMPLE_HEADER_ENCODED_LEN + 8 + INTERNAL_HEADER_EXTRA_LEN;
-const INTERNAL_DRAINING_SPLIT_HEADER_ENCODED_LEN: usize =
-    MAX_LEAF_PARTITION_HEADER_ENCODED_LEN + INTERNAL_HEADER_EXTRA_LEN;
-
-/// Fixed `ChildDelta` framing (`1 tag + 4 added_len + 4 removed_len`); each
-/// moved child appends 8 bytes to the source delta and 8 bytes to its target delta.
-const CHILD_DELTA_BASE_ENCODED_LEN: usize = 9;
-const CHILD_DELTA_PER_ENTRY_BYTES: usize = 16;
-
-/// Encoded `PartitionKey` width appended to partition-metadata keys for
-/// `ChildEntry` and `ChildDelta` keys.
-const PARTITION_KEY_BYTES: usize = 8;
 
 /// Which structural drain protocol is assembling a batch.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -136,13 +110,6 @@ fn point_write_charge(key_len: usize, value_len: usize, overhead: usize) -> Opti
     })
 }
 
-/// Exact encoded byte length of `LogicalKey::Location { index, id }` without
-/// allocating the key bytes (`1 scope + 8 index + 1 kind + escaped_id + 1 subkind`).
-fn location_key_len(id: &[u8]) -> usize {
-    let zeros = id.iter().filter(|&&b| b == 0x00).count();
-    13 + id.len() + zeros
-}
-
 /// Exact per-transaction cost model for one drain batch, parameterized by
 /// schema, Tree Key, partition level, drain mode, and Backend `AdmissionBudget`.
 #[derive(Clone, Copy, Debug)]
@@ -167,24 +134,19 @@ impl DrainCostModel {
         let overhead = budget.mutation_key_overhead_bytes;
         let meta_k = keys::partition_metadata_key_len(tree_key);
         let hint_k = keys::maintenance_hint_key_len(tree_key);
-        let child_k = meta_k.checked_add(PARTITION_KEY_BYTES).ok_or_else(limit)?;
+        let child_k = keys::partition_child_key_len(tree_key);
         let is_split = mode == DrainMode::Split;
         let has_synopsis = manifest.has_synopsis();
 
-        let manifest_read = read_only_charge(MANIFEST_KEY_LEN, overhead).ok_or_else(limit)?;
+        let manifest_read = read_only_charge(keys::MANIFEST_KEY_LEN, overhead).ok_or_else(limit)?;
         let source_header_read = read_only_charge(meta_k, overhead).ok_or_else(limit)?;
 
+        // Header writes are charged at the level's maximum encoded length.
         let (base, per_target, max_phys_bytes) = if is_leaf {
-            let source_header_len = if is_split {
-                MAX_LEAF_PARTITION_HEADER_ENCODED_LEN
-            } else {
-                LEAF_SIMPLE_HEADER_ENCODED_LEN
-            };
+            let header_len = MAX_LEAF_PARTITION_HEADER_ENCODED_LEN;
             let mut base = manifest_read
                 .checked_add(source_header_read)
-                .and_then(|c| {
-                    c.checked_add(point_write_charge(meta_k, source_header_len, overhead)?)
-                })
+                .and_then(|c| c.checked_add(point_write_charge(meta_k, header_len, overhead)?))
                 .ok_or_else(limit)?;
 
             let synopsis_write = if has_synopsis {
@@ -215,40 +177,23 @@ impl DrainCostModel {
                 // optional Synopsis, and up to one MaintenanceHint transition.
                 read_only_charge(meta_k, overhead)
                     .and_then(|c| c.checked_add(synopsis_read))
-                    .and_then(|c| {
-                        c.checked_add(point_write_charge(
-                            meta_k,
-                            LEAF_SIMPLE_HEADER_ENCODED_LEN,
-                            overhead,
-                        )?)
-                    })
+                    .and_then(|c| c.checked_add(point_write_charge(meta_k, header_len, overhead)?))
                     .and_then(|c| c.checked_add(synopsis_write))
                     .and_then(|c| c.checked_add(point_write_charge(hint_k, 0, overhead)?))
                     .ok_or_else(limit)?
             };
             (base, per_target, budget.max_mutation_bytes)
         } else {
-            let source_header_len = if is_split {
-                INTERNAL_DRAINING_SPLIT_HEADER_ENCODED_LEN
-            } else {
-                INTERNAL_SIMPLE_HEADER_ENCODED_LEN
-            };
-            let target_header_len = if is_split {
-                INTERNAL_RECEIVING_SPLIT_HEADER_ENCODED_LEN
-            } else {
-                INTERNAL_SIMPLE_HEADER_ENCODED_LEN
-            };
+            let header_len = MAX_INTERNAL_PARTITION_HEADER_ENCODED_LEN;
             // Each touched internal partition writes one ChildDelta and may
             // delete one expired rolling-window ChildDelta.
             let child_delta_fixed =
-                point_write_charge(child_k, CHILD_DELTA_BASE_ENCODED_LEN, overhead)
+                point_write_charge(child_k, EMPTY_CHILD_DELTA_ENCODED_LEN, overhead)
                     .and_then(|c| c.checked_add(point_write_charge(child_k, 0, overhead)?))
                     .ok_or_else(limit)?;
             let mut base = manifest_read
                 .checked_add(source_header_read)
-                .and_then(|c| {
-                    c.checked_add(point_write_charge(meta_k, source_header_len, overhead)?)
-                })
+                .and_then(|c| c.checked_add(point_write_charge(meta_k, header_len, overhead)?))
                 .and_then(|c| c.checked_add(child_delta_fixed))
                 .ok_or_else(limit)?;
 
@@ -257,14 +202,12 @@ impl DrainCostModel {
                     .and_then(|c| c.checked_mul(2))
                     .ok_or_else(limit)?;
                 base = base.checked_add(warm_both).ok_or_else(limit)?;
-                point_write_charge(meta_k, target_header_len, overhead)
+                point_write_charge(meta_k, header_len, overhead)
                     .and_then(|c| c.checked_add(child_delta_fixed))
                     .ok_or_else(limit)?
             } else {
                 read_only_charge(meta_k, overhead)
-                    .and_then(|c| {
-                        c.checked_add(point_write_charge(meta_k, target_header_len, overhead)?)
-                    })
+                    .and_then(|c| c.checked_add(point_write_charge(meta_k, header_len, overhead)?))
                     .and_then(|c| c.checked_add(child_delta_fixed))
                     .and_then(|c| c.checked_add(point_write_charge(hint_k, 0, overhead)?))
                     .ok_or_else(limit)?
@@ -292,7 +235,7 @@ impl DrainCostModel {
         raw_val_len: usize,
         id: &[u8],
     ) -> Result<TxnCharge> {
-        let loc_k = location_key_len(id);
+        let loc_k = keys::location_key_len(id);
         let charge = read_only_charge(raw_key_len, self.overhead)
             .and_then(|c| c.checked_add(read_only_charge(loc_k, self.overhead)?))
             .and_then(|c| {
@@ -310,10 +253,11 @@ impl DrainCostModel {
     }
 
     fn child_entry_charge(&self, raw_key_len: usize, raw_val_len: usize) -> Result<TxnCharge> {
+        // Each moved child is listed in both the source and target ChildDelta.
         let delta_growth = TxnCharge {
             mutations: 0,
-            phys_bytes: CHILD_DELTA_PER_ENTRY_BYTES,
-            affected_bytes: CHILD_DELTA_PER_ENTRY_BYTES,
+            phys_bytes: 2 * keys::PARTITION_KEY_BYTES,
+            affected_bytes: 2 * keys::PARTITION_KEY_BYTES,
         };
         let charge = read_only_charge(raw_key_len, self.overhead)
             .and_then(|c| {

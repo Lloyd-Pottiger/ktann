@@ -152,6 +152,13 @@ pub(crate) const DRAIN_HEADER_ENCODED_LEN: usize = authority::DRAIN_HEADER_ENCOD
 pub(crate) const MAX_LEAF_PARTITION_HEADER_ENCODED_LEN: usize =
     authority::MAX_LEAF_PARTITION_HEADER_ENCODED_LEN;
 
+/// Maximum encoded byte length of any internal `PartitionHeader` value.
+pub(crate) const MAX_INTERNAL_PARTITION_HEADER_ENCODED_LEN: usize =
+    authority::MAX_INTERNAL_PARTITION_HEADER_ENCODED_LEN;
+
+/// Encoded byte length of an empty `ChildDelta` value.
+pub(crate) const EMPTY_CHILD_DELTA_ENCODED_LEN: usize = authority::EMPTY_CHILD_DELTA_ENCODED_LEN;
+
 /// Exact encoded byte length of a `RecordLocation` value for `tree_key`.
 pub(crate) fn record_location_encoded_len(tree_key: &TreeKey) -> usize {
     record::record_location_encoded_len(tree_key)
