@@ -12,9 +12,7 @@ use crate::api::{Error, ErrorKind, PartitionKey, Result};
 use crate::search::cache::CachedSynopsisInstall;
 use crate::search::predicate::{CompiledPredicate, SynopsisClassification};
 use crate::storage::keys::TreeKey;
-use crate::storage::values::{
-    DrainHeader, PartitionHeader, PartitionSynopsis, PartitionTransition,
-};
+use crate::storage::values::{PartitionHeader, PartitionSynopsis, PartitionTransition};
 
 use super::VisitContext;
 use super::frontier::{Frontier, FrontierEntry};
@@ -31,7 +29,6 @@ pub(super) enum PrefetchedSynopsis {
 pub(super) struct PrefetchedMetadata {
     pub(super) header: PartitionHeader,
     pub(super) synopsis: Option<PrefetchedSynopsis>,
-    pub(super) drain_header: Option<DrainHeader>,
 }
 
 /// A funded, metadata-validated visit whose body survived Synopsis pruning.
@@ -41,9 +38,8 @@ pub(super) struct PreparedVisit<'a> {
     pub(super) predicate: Option<&'a CompiledPredicate>,
 }
 
-/// Validates one charged visit's metadata, applies root transitions, folds
-/// `DrainHeader` on level-1 `ReceivingSplit` leaves, and evaluates
-/// conservative `PartitionSynopsis` pruning before any body load.
+/// Validates one charged visit's metadata, applies root transitions, and
+/// evaluates conservative `PartitionSynopsis` pruning before any body load.
 pub(super) fn prepare<'a>(
     context: &VisitContext<'a>,
     frontier: &mut Frontier,
@@ -53,11 +49,7 @@ pub(super) fn prepare<'a>(
 ) -> Result<Option<PreparedVisit<'a>>> {
     let tree_key = &context.request.trees[entry.tree as usize];
     let predicate = context.predicate_for_tree(entry.tree);
-    let PrefetchedMetadata {
-        header,
-        synopsis,
-        drain_header,
-    } = prefetched;
+    let PrefetchedMetadata { header, synopsis } = prefetched;
 
     // Every Child Entry descends exactly one level, so a referenced
     // partition's Header must agree with the level its edge established;
@@ -88,43 +80,32 @@ pub(super) fn prepare<'a>(
     }
 
     frontier.record_leaf_visit(entry.tree);
-    let (header, predicate) = if header.has_drain_sidecar() {
-        // Level-1 ReceivingSplit leaves are treated as conservative
-        // MayMatch on search (skipping DrainSynopsis reads and merged
-        // synopsis caching) while DrainHeader still supplies exact
-        // emptiness and a strictly monotonic body cache epoch.
-        let drain = drain_header.ok_or_else(|| Error::new(ErrorKind::Corruption))?;
-        (header.with_drain(drain)?, predicate)
-    } else {
-        let predicate = match predicate {
-            Some(predicate) if predicate.uses_synopsis() => {
-                let resolved = synopsis.ok_or_else(|| Error::new(ErrorKind::Corruption))?;
-                match classify_and_cache_synopsis(
-                    context,
-                    tree_key,
-                    entry.partition,
-                    header,
-                    predicate,
-                    resolved,
-                    synopses_to_install,
-                )? {
-                    // The synopsis proves no entry can satisfy the
-                    // predicate: prune the leaf without charging entries.
-                    SynopsisClassification::NoMatch => return Ok(None),
-                    // Every entry provably matches: skip per-entry
-                    // evaluation but still charge every entry read.
-                    SynopsisClassification::AllMatch => None,
-                    SynopsisClassification::MayMatch => Some(predicate),
-                }
+    let predicate = match predicate {
+        Some(predicate) if predicate.uses_synopsis() => {
+            let resolved = synopsis.ok_or_else(|| Error::new(ErrorKind::Corruption))?;
+            match classify_and_cache_synopsis(
+                context,
+                tree_key,
+                entry.partition,
+                header,
+                predicate,
+                resolved,
+                synopses_to_install,
+            )? {
+                // The synopsis proves no entry can satisfy the predicate:
+                // prune the leaf without charging entries.
+                SynopsisClassification::NoMatch => return Ok(None),
+                // Every entry provably matches: skip per-entry evaluation but
+                // still charge every entry read.
+                SynopsisClassification::AllMatch => None,
+                SynopsisClassification::MayMatch => Some(predicate),
             }
-            // Predicates referencing only `SynopsisConfig::None` fields
-            // skip synopsis reads and evaluate directly as `MayMatch`.
-            other => other,
-        };
-        (header, predicate)
+        }
+        // Predicates referencing only `SynopsisConfig::None` fields skip
+        // synopsis reads and evaluate directly as `MayMatch`.
+        other => other,
     };
-    // The exact Header count (plus DrainHeader on ReceivingSplit)
-    // authoritatively proves emptiness.
+    // The exact Leaf Counter count authoritatively proves emptiness.
     if header.entry_count() == 0 {
         return Ok(None);
     }

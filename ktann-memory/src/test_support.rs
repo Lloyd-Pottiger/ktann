@@ -31,8 +31,9 @@ pub enum Durability {
 pub enum WriteFaultPoint {
     /// Before admitting a new write transaction.
     BeginWrite,
-    /// Before an update-protected point read.
-    GetForUpdate,
+    /// Before establishing conflicts on protected keys (`protect`, including
+    /// the read-and-protect conveniences).
+    Protect,
     /// Before staging a point mutation batch.
     BatchMutate,
 }
@@ -129,7 +130,7 @@ pub struct TestConfig {
     pub max_scan_page_items: usize,
     /// Backend ceiling on the byte total of one scan page.
     pub max_scan_page_bytes: usize,
-    /// Maximum input length of `batch_get`, `batch_get_for_update`,
+    /// Maximum input length of `batch_get`,
     /// `batch_scan`, and `batch_mutate`.
     pub max_batch_size: usize,
     /// Maximum number of distinct keys in one transaction's conflict set.
@@ -208,10 +209,9 @@ pub struct OperationCounts {
     pub get: usize,
     /// `batch_get` calls.
     pub batch_get: usize,
-    /// Update-protected `get_for_update` calls.
-    pub get_for_update: usize,
-    /// `batch_get_for_update` calls.
-    pub batch_get_for_update: usize,
+    /// `protect` calls, including those made by the read-and-protect
+    /// conveniences.
+    pub protect: usize,
     /// `put` calls.
     pub put: usize,
     /// `delete` calls.
@@ -540,6 +540,7 @@ impl Fnv1a {
 pub(crate) fn fingerprint(
     clear_ranges: &[KeyRange],
     pending: &BTreeMap<Bytes, Option<Bytes>>,
+    adds: &BTreeMap<Bytes, Vec<Bytes>>,
 ) -> u64 {
     let mut hasher = Fnv1a::new();
     hasher.write(b"ktann-deterministic-history-v1");
@@ -559,6 +560,13 @@ pub(crate) fn fingerprint(
                 hasher.write(&[2]);
                 hasher.write_field(key);
             }
+        }
+    }
+    for (key, operands) in adds {
+        for operand in operands {
+            hasher.write(&[4]);
+            hasher.write_field(key);
+            hasher.write_field(operand);
         }
     }
     hasher.finish()

@@ -9,7 +9,8 @@ use ktann::storage::ReadLogicalTxn;
 use ktann::storage::backend::{Backend, ReadOps, ScanLimits, WriteTxn};
 use ktann::storage::keys::{self, LogicalKey, TreeKey};
 use ktann::storage::values::{
-    ChildEntry, GRAPH_MIN_NODES, GraphChunk, PartitionCentroid, PersistentValue, ValueCodec,
+    ChildEntry, GRAPH_MIN_NODES, GraphChunk, PartitionCentroid, PersistentValue, StoredHeader,
+    ValueCodec,
 };
 use ktann_memory::MemoryBackend;
 
@@ -85,10 +86,12 @@ async fn every_graph_partition_is_audited_even_after_warming_search() {
                     codec.decode(&key, item.value().clone()).unwrap()
                 {
                     header_parent_hints.insert(partition, h.parent_hint());
-                    if h.level() == 1 {
-                        leaf = Some(partition);
-                    } else if h.entry_count() < GRAPH_MIN_NODES {
-                        small_internal = Some(partition);
+                    match h {
+                        StoredHeader::Leaf(_) => leaf = Some(partition),
+                        StoredHeader::Internal(h) if h.entry_count() < GRAPH_MIN_NODES => {
+                            small_internal = Some(partition);
+                        }
+                        StoredHeader::Internal(_) => {}
                     }
                 }
             }

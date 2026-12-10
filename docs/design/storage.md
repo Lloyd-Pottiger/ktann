@@ -8,15 +8,25 @@ logical key/value codecs, and typed atomic storage operations.
 `Backend` uses GAT transaction types and stable RPITIT futures. A `ReadTxn`
 offers snapshot `get`, same-order `batch_get`, bounded forward `scan`, and
 same-order multi-range `batch_scan` — one independently paginated page per range
-from one backend interaction. A `WriteTxn` adds `get_for_update`,
-`batch_get_for_update`, `put`, `delete`, bounded `batch_mutate`, optional
-transactional `clear_range`, and consuming `commit`/`rollback`.
+from one backend interaction. A `WriteTxn` adds I/O-free `protect`, the
+read-and-protect conveniences `get_for_update` and `batch_get_for_update`,
+`put`, `delete`, bounded `batch_mutate` (puts, deletes, and commutative
+little-endian `Add`s), optional transactional `clear_range`, and consuming
+`commit`/`rollback`.
+
+Conflicts come only from protected keys: a commit aborts with
+`RetryableAbort` exactly when another transaction committed a put, delete, add,
+or range clear over one of its protected keys after its snapshot. Writes never
+conflict with each other; concurrent puts resolve to the later commit and
+concurrent adds accumulate. An add treats its operand and the stored value as
+unsigned little-endian integers of the operand's width (an absent value reads
+as zero) and wraps on overflow; callers use one width per key.
 
 Every adapter provides:
 
 - one consistent read snapshot and atomic multi-key writes;
-- read-your-writes behavior;
-- update-protected point reads for conflict establishment;
+- read-your-writes behavior, including adds;
+- protected keys as the only source of conflicts;
 - ordered, half-open forward scans with explicit item/byte bounds;
 - hard limits, conservative admission budgets, and declared capabilities;
 - an asynchronous native-resource shutdown hook invoked after Runtime drain;
@@ -65,8 +75,9 @@ omit transactional range clear. See the
 
 ### 3.2 FoundationDB
 
-FoundationDB (`ktann-foundationdb`) maps update-protected reads to
-conflict-establishing reads and supports transactional range clear. `ReadTxn`
+FoundationDB (`ktann-foundationdb`) reads at the snapshot, maps `protect` to
+native point read-conflict ranges and `Add` to the native `ADD` atomic
+operation, and supports transactional range clear. `ReadTxn`
 disables native read-your-writes bookkeeping (preserving its pinned snapshot) and
 may coalesce two adjacent equal-length keys (notably `Record`/`Location`) into
 one bounded range request; `WriteTxn` retains read-your-writes. Snapshot expiry
@@ -79,7 +90,13 @@ transactions to `TransactionTooLarge`. See the
 
 RocksDB (`ktann-rocksdb`) wraps `OptimisticTransactionDB` with a shared
 `BlockingPool` (`RocksDbConfig::blocking_resource_limit`), WAL enabled,
-`sync=true`, and no transactional range clear. The caller-opened database must
+`sync=true`, and no transactional range clear. Its native optimistic
+transaction is only the snapshot read-your-writes buffer: RocksDB would also
+validate written keys, so the adapter validates protected keys against its own
+bounded in-process conflict history and publishes the buffered write batch
+under one per-instance commit lock. Adds are merge operands applied by the
+merge operator `configure_column_family` installs on the default column
+family. The caller-opened database must
 expose the default column family handle; construction rejects it otherwise
 (`InvalidArgument`). `ReadTxn` owns an immutable native snapshot directly,
 serves `batch_get` through RocksDB's batched `MultiGet` on that handle, and
@@ -134,17 +151,16 @@ without a second escaping pass.
 | `0x01 / 0x01` `RecordGroup` | `0x01` `Location` | `[escaped_id][0x01]` | Authoritative `RecordLocation` (adjacent to `Record`) |
 | `0x01 / 0x01` `RecordGroup` | `0x02` `Payload` | `[escaped_id][0x02]` | Optional `OpaquePayload` |
 | `0x01 / 0x03` `TreeManifest` | — | `[tree_key]` | Per-tree directory entry & Partition Key allocator (`0x02` unused) |
-| `0x01 / 0x04` `Partition` | `0x00` `Header` | `[tree_key][pk: u64 BE][0x00]` | Single-key `PartitionHeader` (level, count, cache epoch, advisory `parent_hint`, inline transition, internal graph/digest metadata) |
-| `0x01 / 0x04` `Partition` | `0x01` `Synopsis` | `[tree_key][pk: u64 BE][0x01]` | `PartitionSynopsis` (only when schema has tracked non-TK fields) |
-| `0x01 / 0x04` `Partition` | `0x02` `Centroid` | `[tree_key][pk: u64 BE][0x02]` | Transient `PartitionCentroid` (exists **iff** `state == ReceivingSplit`) |
+| `0x01 / 0x04` `Partition` | `0x00` `Header` | `[tree_key][pk: u64 BE][0x00]` | Partition structure (level, advisory `parent_hint`, inline transition); internal partitions also hold count, cache epoch, and graph/digest metadata |
+| `0x01 / 0x04` `Partition` | `0x01` `LeafCounter` | `[tree_key][pk: u64 BE][0x01]` | Level-1 exact entry count and cache epoch, updated by commutative adds |
+| `0x01 / 0x04` `Partition` | `0x02` `Synopsis` | `[tree_key][pk: u64 BE][0x02]` | `PartitionSynopsis` (only when schema has tracked non-TK fields) |
 | `0x01 / 0x04` `Partition` | `0x03` `LeafCenter` | `[tree_key][pk: u64 BE][0x03]` | Immutable leaf encoding center (exists **iff** `level == 1`); sorts directly before the leaf's entries so one range read returns a whole leaf body |
 | `0x01 / 0x04` `Partition` | `0x04` `LeafEntry` | `[tree_key][pk: u64 BE][0x04][escaped_id]` | Searchable leaf entry (non-Tree-Key fields + center-relative RaBitQ code; ID in key) |
 | `0x01 / 0x04` `Partition` | `0x05` `ChildEntry` | `[tree_key][pk: u64 BE][0x05][child_pk: u64 BE]` | Child centroid & dispersion (`child_pk` in key) |
 | `0x01 / 0x04` `Partition` | `0x06` `GraphDescriptor` | `[tree_key][pk: u64 BE][0x06]` | Local HNSW node count, length, offline binding & checksum |
 | `0x01 / 0x04` `Partition` | `0x07` `GraphChunk` | `[tree_key][pk: u64 BE][0x07][ordinal: u32 BE]` | Contiguous flat-CSR graph payload chunk (includes `base_keys`) |
-| `0x01 / 0x04` `Partition` | `0x08` `DrainHeader` | `[tree_key][pk: u64 BE][0x08]` | Level-1 `ReceivingSplit` drain `source`, count, and epoch sidecar |
-| `0x01 / 0x04` `Partition` | `0x09` `DrainSynopsis` | `[tree_key][pk: u64 BE][0x09]` | Level-1 `ReceivingSplit` drain synopsis sidecar |
-| `0x01 / 0x04` `Partition` | `0x0A` `ChildDelta` | `[tree_key][pk: u64 BE][0x0A][epoch: u64 BE]` | Internal membership commit delta (`added`/`removed` keys, rolling window `256`) |
+| `0x01 / 0x04` `Partition` | `0x08` `Centroid` | `[tree_key][pk: u64 BE][0x08]` | Transient `PartitionCentroid` (exists **iff** `state == ReceivingSplit`) |
+| `0x01 / 0x04` `Partition` | `0x0A` `ChildDelta` | `[tree_key][pk: u64 BE][0x0A][epoch: u64 BE]` | Internal membership commit delta (`added`/`removed` keys, rolling window `256`; `0x09` unused) |
 | `0x01 / 0x05` `BuildState` | — | `—` | Authoritative Bulk Build request identity, phase, fence, digests |
 | `0x01 / 0x06` `BuildUnit` | — | `[stage: u8][unit: u32 BE]` | Per-unit collaborative lease or completion digests |
 | `0x01 / 0x07` `MaintenanceHint` | — | `[bucket: u16 BE][tree_key][pk: u64 BE]` | Hash-sharded advisory zero-value key (`bucket = xxh3_64(tree_key \|\| pk_be) as u16`; mismatched bucket is `Corruption`) |
@@ -185,19 +201,19 @@ encodings return `Corruption`.
 | `0x04` | `VectorRecord` | `[f32 LE; dim]`, `[TypedValue; schema.fields().len()]` (Record ID is in the key; field count comes from `IndexManifest`) |
 | `0x05` | `OpaquePayload` | `sized32` raw bytes |
 | `0x06` | `RecordLocation` | `sized32` `TreeKey`, `u64 BE` leaf `PartitionKey` |
-| `0x07` | `PartitionHeader` | Common (26B + transition): `u32` level, `u32` count, `u64` `cache_epoch`, `u64` advisory `parent_hint` (`0` iff root), `u8` state (`0=Ready` +0B, `1=ReceivingSplit` +`u64 source`, `2=DrainingSplit` +`u64 left, right`, `3=Merging` +0B); internal (`level > 1`): +40B (`u64` `child_edits`, `u64` `graph_epoch`, `u64` `graph_edits`, 16B big-endian homomorphic `child_digest`) |
+| `0x07` | `PartitionHeader` | Structure (13B + transition): `u32` level, `u64` advisory `parent_hint` (`0` iff root), `u8` state (`0=Ready` +0B, `1=ReceivingSplit` +`u64 source`, `2=DrainingSplit` +`u64 left, right`, `3=Merging` +0B); internal (`level > 1`): +52B (`u32` count, `u64` `cache_epoch`, `u64` `child_edits`, `u64` `graph_epoch`, `u64` `graph_edits`, 16B big-endian homomorphic `child_digest`) |
 | `0x08` | `PartitionCentroid` | `[f32 LE; dim]`, `f64 BE` dispersion in `[0, 1]` (`-0.0` rejected); transient `ReceivingSplit`-only |
 | `0x09` | `ChildEntry` | `[f32 LE; dim]`, `f64 BE` dispersion (child `PartitionKey` is in the key) |
 | `0x0a` | `LeafEntry` | `[TypedValue; non_tree_key_fields]` (no count prefix; 0B on pure-vector/TK-only), `[u8; 20 + 8 * ceil(dim / 64)]` center-relative 1-bit RaBitQ code ([Search](search.md#22-leaf-entry-code); Record ID is in the key) |
-| `0x0b` | `PartitionSynopsis` | `sized16<FieldSynopsis>` for synopsis-tracked non-Tree-Key fields only (used for both `Synopsis` and `DrainSynopsis`) |
+| `0x0b` | `PartitionSynopsis` | `sized16<FieldSynopsis>` for synopsis-tracked non-Tree-Key fields only |
 | `0x0c` | `LeafCenter` | `[u8; 8 + dim]` absolute `i8` RaBitQ code of the leaf's encoding center ([Search](search.md#21-leaf-encoding-center)) |
 | `0x0d` | `BuildState` | Immutable `BuildDescriptor` + phase, epoch, `writer_token`, failure, counts, optional `expected_kv_lthash`, split keys |
 | `0x0f` | `BuildWorkspace` | `sized32` root path, 32B token, `u8` collaborative flag (`0x0e` unused) |
 | `0x10` | `BuildUnit` | `0=Leased` (`~50 B`) or `1=Complete` with counts & 3x 64B `LtHash` (`~266 B`) (`0x11` unused) |
 | `0x12` | `GraphDescriptor` | `u32` nodes (`1_024..=16_386`), `u64` payload bytes, 16B offline binding (covers the Header `graph_epoch`), 16B checksum |
 | `0x13` | `GraphChunk` | `sized32` chunk bytes (complete KV value `<= 100,000` bytes; embeds `base_keys`) |
-| `0x14` | `DrainHeader` | `u64 BE` `source`, `u32 BE` entry count, `u64 BE` `cache_epoch` (21B total) |
-| `0x15` | `ChildDelta` | `sized32<u64 BE>` `added`, `sized32<u64 BE>` `removed` (strictly ascending, disjoint, non-empty) |
+| `0x15` | `ChildDelta` | `sized32<u64 BE>` `added`, `sized32<u64 BE>` `removed` (strictly ascending, disjoint, non-empty; `0x14` unused) |
+| `0x16` | `LeafCounter` | `u64 LE` entry count, `u64 LE` `cache_epoch` (17B with tag) |
 | `—` | `MaintenanceHint` | Tagless 0-byte empty slice `b""` |
 
 Key structural invariants on serving values:
@@ -212,21 +228,32 @@ Key structural invariants on serving values:
   `LeafEntry`, `ChildEntry`, `PartitionCentroid`, and Input Snapshot frames omit
   redundant vector dimension prefixes, field counts, and key-carried identities
   (`record_id` / `child_pk`); `IndexManifest` and the key provide them.
-  `PartitionHeader` is the single-key partition authority: `level == 0` is
-  rejected fail-closed, `parent_hint == 0` iff `pk == PartitionKey::ROOT`, and
-  non-root `parent_hint` is an advisory hint set on partition creation / Bulk
-  Build and never rewritten when an ancestor splits or merges.
-- **Transient `Centroid` & level-1 sidecar invariants**: `LogicalKey::Centroid`
+  `level == 0` is rejected fail-closed, `parent_hint == 0` iff
+  `pk == PartitionKey::ROOT`, and non-root `parent_hint` is an advisory hint
+  set on partition creation / Bulk Build and never rewritten when an ancestor
+  splits or merges.
+- **Structure and Leaf Counter**: `Header` holds partition structure and is
+  written only by Structure Maintenance, Bulk Build, and tree creation. A
+  level-1 partition's exact count and cache epoch live in its adjacent
+  `LeafCounter`, which exists if and only if `Header` is level 1; an internal
+  `Header` carries its own count and epoch. A partition view composes both
+  keys, and a missing or stray `LeafCounter` is `Corruption`. Membership
+  changes update a `LeafCounter` only with one 17-byte little-endian `Add`
+  whose first byte is `0` (preserving the tag) and whose remaining 16 bytes
+  add `added - removed + epoch_delta * 2^64` as one wrapping `u128`; every
+  membership change advances the epoch by at least the number of entries it
+  adds, removes, or replaces, so an unchanged epoch proves unchanged
+  membership. Foreground writes therefore never conflict on a leaf's count.
+  Readers decode the composed value and fail closed if the count leaves the
+  `u32` range that `PartitionHeader` exposes.
+- **Transient `Centroid` & level-1 `Synopsis` invariants**: `LogicalKey::Centroid`
   is transient and exists **if and only if** `state == ReceivingSplit` (written
   at split exposure, deleted at split completion, never written by Bulk Build);
   steady-state routing centroids live solely in parent `ChildEntry` values.
-  `Synopsis` and `DrainSynopsis` exist if and only if the schema declares at
-  least one synopsis-tracked non-Tree-Key field (`MinMax` or `MinMaxBloom`,
-  excluding `SynopsisConfig::None` and Tree Key fields). `DrainHeader` (embedding
-  `source: PartitionKey` so split draining validates target ownership without
-  reading `Header(target)`) and `DrainSynopsis` (when synopsis-tracked) exist if
-  and only if `level == 1` and `state == ReceivingSplit`. Missing required keys
-  or stray sidecars/centroids/synopses fail closed as `Corruption`.
+  A level-1 `Synopsis` exists if and only if the schema declares at least one
+  synopsis-tracked non-Tree-Key field (`MinMax` or `MinMaxBloom`, excluding
+  `SynopsisConfig::None` and Tree Key fields). Missing required keys or stray
+  centroids/synopses fail closed as `Corruption`.
 - **Internal `PartitionHeader`, `child_digest`, and `ChildDelta` epoch log**:
   Internal (`level > 1`) headers increment `cache_epoch` by exactly `+1` per
   membership commit (never `+1` per child) and increment `child_edits` by
@@ -338,10 +365,10 @@ typed operations via `ReadLogicalTxn` and `WriteLogicalTxn` for:
 - reading records, locations, single-key headers, synopses, and entries (including
   raw slab batched reads `batch_get_raw` / `batch_get_raw_records` and validated
   multi-range scans `batch_scan_raw_validated`);
-- atomically changing record membership, exact metadata, and `MaintenanceHint`
-  actionable-boundary transitions;
+- atomically changing record membership with commutative `LeafCounter` adds,
+  their `MaintenanceHint` marks, and Synopsis expansion;
 - installing and advancing split/merge states, `ChildDelta` epoch logs, and
-  update-protected stale `MaintenanceHint` cleanup;
+  batched, exactly fenced stale `MaintenanceHint` cleanup;
 - single-partition decoupled graph publication and stale-graph deletion;
 - applying pre-encoded, strictly key-sorted Bulk Build serving KV batches via
   `WriteLogicalTxn::apply_sorted_blind_puts`, enforcing strict ascending key
@@ -355,7 +382,8 @@ keys/values, range endpoints, and physical key overhead.
 ## 8. Partition deletion
 
 Split and merge drain a source while its committed transition state remains
-searchable. The exact zero Header count proves that all entries have drained;
+searchable. The exact zero source count (read with its `LeafCounter` protected
+for a leaf) proves that all entries have drained;
 only fixed source metadata (plus any `ChildDelta` window and persisted graph
 keys on an internal source) remains. One final transaction validates that proof,
 changes topology, and removes the source:

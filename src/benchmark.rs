@@ -18,7 +18,8 @@ use crate::search::candidates::LeafCandidate;
 use crate::storage::backend::{Backend, ReadOps, ScanLimits};
 use crate::storage::keys::{self, KeyRange, LogicalKey, TreeKey};
 use crate::storage::values::{
-    ChildEntry, PartitionState, PartitionTransition, PersistentValue, ValueCodec,
+    ChildEntry, LeafCounter, PartitionState, PartitionTransition, PersistentValue, StoredHeader,
+    ValueCodec,
 };
 use crate::storage::{LogicalRange, ReadLogicalTxn};
 
@@ -283,35 +284,23 @@ async fn truth_leaves_from_backend<B: Backend>(
         }
     }
 
-    // Batch-fetch each unique leaf's Header once to obtain its exact count.
+    // Batch-fetch each unique leaf's Leaf Counter once to obtain its exact count.
     let leaf_list: Vec<(PartitionKey, TreeKey)> = unique_leaves.into_iter().collect();
     let mut counts: BTreeMap<PartitionKey, u32> = BTreeMap::new();
     for chunk in leaf_list.chunks(DIAGNOSTIC_BATCH) {
         let mut keys = Vec::with_capacity(chunk.len());
         for (leaf, tree_key) in chunk {
-            keys.push(keys::header_key(index, tree_key, *leaf).into());
+            keys.push(keys::leaf_counter_key(index, tree_key, *leaf).into());
         }
         let values = txn.batch_get(keys).await?;
         if values.len() != chunk.len() {
             return Err(Error::new(ErrorKind::Backend));
         }
-        for ((leaf, tree_key), raw) in chunk.iter().zip(values) {
-            let raw = raw.ok_or_else(corrupt)?;
-            let PersistentValue::PartitionHeader(header) = codec.decode(
-                &LogicalKey::Header {
-                    index,
-                    tree_key: tree_key.clone(),
-                    partition: *leaf,
-                },
-                raw,
-            )?
-            else {
-                return Err(corrupt());
-            };
-            if header.level() != 1 {
-                return Err(corrupt());
-            }
-            counts.insert(*leaf, header.entry_count());
+        for ((leaf, _), raw) in chunk.iter().zip(values) {
+            // Only leaves carry a Leaf Counter, so its presence proves level 1.
+            let counter = LeafCounter::decode_raw(raw.ok_or_else(corrupt)?)?;
+            let count = u32::try_from(counter.entry_count()).map_err(|_| corrupt())?;
+            counts.insert(*leaf, count);
         }
     }
 
@@ -381,27 +370,24 @@ async fn leaf_layout_fingerprint_from_backend<B: Backend>(
             let partition = PartitionKey::new(id)?;
             partitions.push(partition);
             header_keys.push(keys::header_key(index, &tree_key, partition).into());
+            header_keys.push(keys::leaf_counter_key(index, &tree_key, partition).into());
         }
         let header_values = txn.batch_get(header_keys).await?;
-        if header_values.len() != partitions.len() {
+        if header_values.len() != 2 * partitions.len() {
             return Err(Error::new(ErrorKind::Backend));
         }
 
-        for (partition, raw) in partitions.into_iter().zip(header_values) {
+        let mut header_values = header_values.into_iter();
+        for partition in partitions {
+            let (Some(raw), Some(raw_counter)) = (header_values.next(), header_values.next())
+            else {
+                return Err(Error::new(ErrorKind::Backend));
+            };
             let Some(raw) = raw else {
                 continue;
             };
-            let PersistentValue::PartitionHeader(header) = codec.decode(
-                &LogicalKey::Header {
-                    index,
-                    tree_key: tree_key.clone(),
-                    partition,
-                },
-                raw,
-            )?
-            else {
-                return Err(corrupt());
-            };
+            let counter = raw_counter.map(LeafCounter::decode_raw).transpose()?;
+            let header = StoredHeader::decode_raw(raw)?.with_counter(counter)?;
             if header.level() == 1 {
                 all_leaves.push((partition, header.entry_count()));
             } else if header.level() == 2 {
@@ -531,16 +517,9 @@ async fn partition_settlement_from_backend<B: Backend>(
         let mut stack = vec![root];
         seen.insert(root);
         while let Some(partition) = stack.pop() {
-            let Some(PersistentValue::PartitionHeader(header)) = txn
-                .get(LogicalKey::Header {
-                    index,
-                    tree_key: tree_key.clone(),
-                    partition,
-                })
-                .await?
-            else {
-                return Err(corrupt());
-            };
+            let header =
+                crate::storage::topology::read_header(&mut txn, index, &tree_key, partition)
+                    .await?;
             partitions += 1;
             if header.state() != PartitionState::Ready
                 || header.entry_count() > config.max_partition_entries(header.level())

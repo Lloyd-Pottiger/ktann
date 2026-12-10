@@ -28,7 +28,9 @@ use crate::observe::labels::{FixupAdmission, FixupExecution, FixupKind, FixupSte
 use crate::observe::{metrics, trace};
 use crate::storage::backend::{Backend, ReadOps, ScanLimits};
 use crate::storage::keys::{LogicalKey, TreeKey};
-use crate::storage::values::{IndexManifest, PartitionState, PartitionTransition, expect_header};
+use crate::storage::values::{
+    IndexManifest, PartitionState, PartitionTransition, expect_stored_header,
+};
 use crate::storage::{LogicalRange, LogicalScanCursor, ReadLogicalTxn, maintenance_hints};
 
 use super::RuntimeInner;
@@ -37,6 +39,11 @@ use super::{reads, writes};
 
 /// Maximum active Logical Indexes tracked for persistent hint recovery.
 const MAX_TRACKED_INDEXES: usize = 1_024;
+
+/// Delay before a hint scan confirms the Maintenance Hints that recent Leaf
+/// Counter changes marked. Requests within the delay coalesce into one scan,
+/// so confirmation runs at most about once per delay per index.
+const HINT_CONFIRMATION_DELAY: Duration = Duration::from_secs(1);
 
 /// Maximum persistent hint keys read per bounded recovery scan page.
 const HINT_SCAN_PAGE_ITEMS: usize = 64;
@@ -156,6 +163,12 @@ impl TrackedIndex {
             && (self.ring_scan.is_some()
                 || matches!(self.scan_need, ScanNeed::Now)
                 || matches!(self.scan_need, ScanNeed::At(at) if at <= now))
+    }
+
+    /// Schedules a scan confirming recently marked hints, never delaying an
+    /// earlier pending scan.
+    fn request_confirmation(&mut self, now: Instant) {
+        self.schedule_at(now + HINT_CONFIRMATION_DELAY);
     }
 
     fn request_immediate(&mut self) {
@@ -1254,6 +1267,31 @@ impl<B: Backend> RuntimeInner<B> {
         }
     }
 
+    /// Schedules a hint scan confirming the Maintenance Hints that a committed
+    /// foreground write marked.
+    pub(crate) fn request_hint_confirmation(&self, index: LogicalIndexId) {
+        let Some(fixups) = &self.fixups else {
+            return;
+        };
+        if !self.is_accepting() {
+            return;
+        }
+        let should_wake = {
+            let mut queue = lock_queue(fixups);
+            let now = Instant::now();
+            match queue.tracked_indexes.get_mut(&index) {
+                Some(entry) => {
+                    entry.request_confirmation(now);
+                    queue.needs_timer_owner(now)
+                }
+                None => false,
+            }
+        };
+        if should_wake {
+            self.fixup_available.notify_one();
+        }
+    }
+
     /// Returns the cumulative Fixup queue statistics.
     pub(crate) fn fixup_stats(&self) -> FixupStats {
         self.fixups
@@ -1386,20 +1424,29 @@ impl<B: Backend> RuntimeInner<B> {
             byte_limit: HINT_SCAN_PAGE_BYTES,
         };
         let range = job.range();
+        // Most hints only mark leaves whose counts changed without an exact
+        // read; confirm the page against one snapshot so only actionable
+        // partitions take queue slots, and clear the rest in one batch.
         let scanned = async {
             let mut txn = reads::open_validated_read(backend.as_ref(), &job.manifest).await?;
-            maintenance_hints::scan_range_page(
+            let (hints, next_cursor) = maintenance_hints::scan_range_page(
                 &mut txn,
                 &job.manifest,
                 &range,
                 job.cursor.as_ref(),
                 limits,
             )
-            .await
+            .await?;
+            let hinted =
+                maintenance_hints::partition_hinted(&mut txn, &job.manifest, hints).await?;
+            Ok::<_, Error>((hinted, next_cursor))
         }
         .await;
 
-        let scanned = scanned.map(|(mut hints, next_cursor)| {
+        let mut stale = Vec::new();
+        let scanned = scanned.map(|(hinted, next_cursor)| {
+            let mut hints = hinted.actionable;
+            stale = hinted.stale;
             shuffle_hints(&mut hints);
             (hints, next_cursor)
         });
@@ -1493,6 +1540,15 @@ impl<B: Backend> RuntimeInner<B> {
         if batch.enqueued > 0 {
             metrics::fixup_backlog_delta(delta);
             self.wake_workers(batch.enqueued.saturating_sub(1));
+        }
+        if !stale.is_empty() {
+            clear_stale_hints(
+                backend.as_ref(),
+                &job.manifest,
+                &stale,
+                &self.maintenance_cancel,
+            )
+            .await;
         }
     }
 
@@ -1615,6 +1671,11 @@ impl<B: Backend> Drop for RunningFixup<'_, B> {
             }
             let mut batch = AdmissionBatch::default();
             let effect = if accepting && let Some(out) = outcome {
+                if out.attempted_write
+                    && let Some(entry) = queue.tracked_indexes.get_mut(&self.offer.key.index)
+                {
+                    entry.request_confirmation(now);
+                }
                 batch = queue.offer_batch(
                     &self.offer.manifest,
                     out.followups
@@ -1726,7 +1787,10 @@ async fn count_built_target_graphs<T: ReadOps>(
     }
     let mut built = 0_u8;
     for value in values {
-        let header = expect_header(value)?.ok_or_else(|| Error::new(ErrorKind::Corruption))?;
+        // Internal split targets keep their complete view in the `Header`.
+        let header = expect_stored_header(value)?
+            .ok_or_else(|| Error::new(ErrorKind::Corruption))?
+            .with_counter(None)?;
         if header.graph_epoch() > 0 {
             built += 1;
         }
@@ -1880,6 +1944,28 @@ async fn drive<B: Backend>(inner: &Arc<RuntimeInner<B>>, offer: &FixupOffer) -> 
 ///
 /// Advisory cleanup runs a single cancellation-aware write attempt and drops on
 /// conflict or error; any remaining hint is harmlessly re-checked later.
+/// Best-effort batched cleanup of scanned stale hints; any conflict or error
+/// leaves them for a later scan.
+async fn clear_stale_hints<B: Backend>(
+    backend: &B,
+    manifest: &IndexManifest,
+    candidates: &[(TreeKey, PartitionKey)],
+    cancel: &tokio_util::sync::CancellationToken,
+) {
+    if cancel.is_cancelled() {
+        return;
+    }
+    let Ok(mut txn) = writes::open_validated_write(backend, manifest).await else {
+        return;
+    };
+    match maintenance_hints::delete_stale_batch(&mut txn, candidates).await {
+        Ok(true) if !cancel.is_cancelled() => {
+            let _ = txn.commit().await;
+        }
+        Ok(_) | Err(_) => txn.rollback().await,
+    }
+}
+
 async fn clear_stale_hint<B: Backend>(
     backend: &B,
     manifest: &IndexManifest,

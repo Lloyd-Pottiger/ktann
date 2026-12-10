@@ -163,7 +163,8 @@ shard boundaries regardless of local `memory_bytes`.
      `Centroid` keys).
    - *Leaves (`32`)*: computes contiguous `i8` `RaBitQ` codes inline (and
      non-Tree-Key `PartitionSynopsis` when tracked), emits leaf `Header` (with
-     exact `parent_hint`), optional `Synopsis`, and `LeafEntry` keys in
+     exact `parent_hint`), `LeafCounter` (exact count), optional `Synopsis`,
+     and `LeafEntry` keys in
      ascending `(tree_key, partition_key)` order, and reclaims final shard
      state.
 

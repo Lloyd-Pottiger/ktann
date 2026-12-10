@@ -5,9 +5,10 @@ The restriction of in-memory implementations to tests below is superseded by
 persistent-adapter decisions remain in force.
 
 KTANN supports FoundationDB and RocksDB through adapters that provide consistent
-snapshots, atomic multi-key transactions, ordered range scans, update-protected
-reads, transaction limits, and explicit commit-outcome
-classification. This is a Rust behavioral interface, not a cross-backend
+snapshots, atomic multi-key transactions, ordered range scans, conflicts
+established only by explicitly protected keys, commutative little-endian adds,
+transaction limits, and explicit commit-outcome classification (see
+[ADR 0032](0032-protect-structure-add-aggregates.md)). This is a Rust behavioral interface, not a cross-backend
 storage protocol. Each adapter owns its physical keyspace and transaction
 mapping. Adapters do not implement index algorithms; the typed index-storage
 module owns logical key/value types, canonical value codecs, algorithmic
@@ -25,7 +26,11 @@ public production backend nor a persistent-format commitment.
 The Rust interface uses static backend polymorphism: `Runtime<B: Backend>` and `Index<B: Backend>`, with transaction handles represented by generic associated types rather than trait objects or a closed adapter enum. `ReadTxn<'backend>` and `WriteTxn<'backend>` are Send but not required to be Sync and borrow their Backend, accurately matching libraries such as `rust-rocksdb`, whose transaction lifetime is tied to its TransactionDB. Runtime tasks clone the owning `Arc<B>` and only then begin transactions within their own async stack; a transaction may cross awaits but cannot escape that backend borrow. This exposes the backend type and transaction lifetime in internal signatures in exchange for an extensible, safe seam with no per-operation virtual dispatch, boxed futures, self-referential handles, or lifetime-erasing unsafe code.
 
 RocksDB uses OptimisticTransactionDB with explicit snapshots for every read,
-point-key conflict fencing, WAL enabled, and synchronous commits. Synchronous
+WAL enabled, and synchronous commits. Its native optimistic validation also
+aborts blind write-write overlap, so the adapter uses the native transaction
+only as its read-your-writes buffer, validates protected keys against its own
+bounded commit history, and publishes the buffered batch itself; adds are
+merge operands. Synchronous
 FFI calls run on permit-bounded dedicated native transaction actors;
 no native object, iterator, or borrowed value crosses into an async task and no
 unsafe lifetime erasure is introduced. Transactional DeleteRange is

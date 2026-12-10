@@ -168,6 +168,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let mut options = rocksdb::Options::default();
         options.create_if_missing(true);
+        ktann_rocksdb::configure_column_family(&mut options);
         let database = Arc::new(
             rocksdb::OptimisticTransactionDB::open_cf(
                 &options,

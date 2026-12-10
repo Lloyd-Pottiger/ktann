@@ -24,13 +24,14 @@ use ktann::runtime::{RetryPolicy, Runtime};
 use ktann::storage::backend::{Backend, ReadOps, ScanLimits, WriteTxn};
 use ktann::storage::keys::{self, LogicalKey, TreeKey};
 use ktann::storage::values::{
-    ChildEntry, DrainHeader, IndexIdAllocator, IndexManifest, LeafEntry, OpaquePayload,
+    ChildEntry, IndexIdAllocator, IndexManifest, LeafCounter, LeafEntry, OpaquePayload,
     PartitionHeader, PartitionState, PartitionSynopsis, PartitionTransition, PersistentValue,
     RecordLocation, ValueCodec,
 };
 use ktann::storage::{ReadLogicalTxn, WriteLogicalTxn};
 use tokio_util::sync::CancellationToken;
 
+use crate::support::builders::header_entries;
 use crate::support::{MemoryBackend, TestConfig, audit};
 
 fn pk(value: u64) -> PartitionKey {
@@ -222,12 +223,13 @@ async fn healthy_index_verifies_complete_and_writes_nothing() {
     assert_eq!(report.objects.vector_records, 6);
     assert_eq!(report.objects.record_locations, 6);
     assert_eq!(report.objects.entries, 6);
-    // Three root leaves, each with a Header, a Synopsis, and a LeafCenter
-    // (transition state is inline).
-    assert_eq!(report.objects.partitions, 9);
+    // Three root leaves, each with a Header, a Leaf Counter, a Synopsis, and a
+    // LeafCenter (transition state is inline).
+    assert_eq!(report.objects.partitions, 12);
     // The allocator, the Manifest, six Record/Location pairs, three Tree
-    // Manifests, nine partition bodies, and six Leaf Entries.
-    assert_eq!(report.objects.total, 32);
+    // Manifests, twelve partition bodies, six Leaf Entries, and the three
+    // Maintenance Hints the inserts marked (not yet confirmed by a sweep).
+    assert_eq!(report.objects.total, 38);
     assert_eq!(report.topology.trees, 3);
     assert_eq!(report.topology.partitions, 3);
     assert_eq!(report.topology.max_level, Some(1));
@@ -533,19 +535,14 @@ async fn divergent_location_is_membership_on_both_sides() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn wrong_header_count_is_count_mismatch() {
     let (backend, runtime, index, manifest) = two_record_setup().await;
-    typed_put(
-        &backend,
-        &manifest,
-        LogicalKey::Header {
-            index: index.logical_index_id(),
-            tree_key: tree_key(1),
-            partition: pk(1),
-        },
-        PersistentValue::PartitionHeader(
-            PartitionHeader::new(1, 3, 9, None, PartitionTransition::Ready).expect("header"),
-        ),
-    )
-    .await;
+    for (entry_key, value) in header_entries(
+        index.logical_index_id(),
+        &tree_key(1),
+        pk(1),
+        PartitionHeader::new(1, 3, 9, None, PartitionTransition::Ready).expect("header"),
+    ) {
+        typed_put(&backend, &manifest, entry_key, value).await;
+    }
     let report = index
         .verify(VerifyOptions::default())
         .await
@@ -587,7 +584,10 @@ async fn invalid_parent_hint_and_stray_ready_centroid_are_verified() {
     // Non-zero parent_hint on root fails closed on decode as InvalidEncoding.
     let bad_root = ktann::storage::values::ValueCodec::for_index(&manifest)
         .encode(&PersistentValue::PartitionHeader(
-            PartitionHeader::new(1, 2, 1, Some(pk(2)), PartitionTransition::Ready).expect("header"),
+            ktann::storage::values::StoredHeader::from(
+                PartitionHeader::new(1, 2, 1, Some(pk(2)), PartitionTransition::Ready)
+                    .expect("header"),
+            ),
         ))
         .expect("encode bad root header");
     let mut raw = backend.begin_write().await.expect("begin write");
@@ -617,7 +617,9 @@ async fn invalid_parent_hint_and_stray_ready_centroid_are_verified() {
     // Root in Merging (even with legal parent_hint = None) fails closed as InvalidEncoding.
     let merging_root = ktann::storage::values::ValueCodec::for_index(&manifest)
         .encode(&PersistentValue::PartitionHeader(
-            PartitionHeader::new(1, 2, 1, None, PartitionTransition::Merging).expect("header"),
+            ktann::storage::values::StoredHeader::from(
+                PartitionHeader::new(1, 2, 1, None, PartitionTransition::Merging).expect("header"),
+            ),
         ))
         .expect("encode merging root header");
     let mut raw = backend.begin_write().await.expect("begin write");
@@ -681,7 +683,7 @@ async fn duplicate_incoming_child_reference_is_membership() {
             ));
         }
         let parent_hint = (partition != pk(1)).then_some(pk(1));
-        PersistentValue::PartitionHeader(
+        PersistentValue::PartitionHeader(ktann::storage::values::StoredHeader::from(
             PartitionHeader::new_internal(
                 level,
                 count,
@@ -694,7 +696,7 @@ async fn duplicate_incoming_child_reference_is_membership() {
                 digest.to_be_bytes(),
             )
             .expect("header"),
-        )
+        ))
     };
     let edge = |centroid| PersistentValue::ChildEntry(ChildEntry::new(vec![centroid]));
     // Remove root's direct edges to leaves pk(2) and pk(3) and any prior
@@ -899,33 +901,33 @@ async fn allocator_below_index_is_count_mismatch() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn object_and_memory_limits_truncate() {
-    // The two-record index owns exactly twelve logical objects: the
+    // The two-record index owns exactly fourteen logical objects: the
     // allocator, the Manifest, two Record/Location pairs, one Tree Manifest,
-    // three partition bodies (Header, Synopsis, and LeafCenter), and two Leaf
-    // Entries.
+    // four partition bodies (Header, Leaf Counter, Synopsis, and LeafCenter),
+    // two Leaf Entries, and the root's not-yet-confirmed Maintenance Hint.
     let (_backend, runtime, index, _manifest) = two_record_setup().await;
 
     // The exact object boundary still completes; one less truncates.
     let exact = index
         .verify(
             VerifyOptions::default()
-                .with_object_limit(12)
+                .with_object_limit(14)
                 .expect("valid limit"),
         )
         .await
         .expect("verify");
     assert!(exact.complete);
-    assert_eq!(exact.objects.total, 12);
+    assert_eq!(exact.objects.total, 14);
     let truncated = index
         .verify(
             VerifyOptions::default()
-                .with_object_limit(11)
+                .with_object_limit(13)
                 .expect("valid limit"),
         )
         .await
         .expect("verify");
     assert!(!truncated.complete);
-    assert_eq!(truncated.objects.total, 11);
+    assert_eq!(truncated.objects.total, 13);
 
     // A tiny memory limit cannot hold the first scan page.
     let truncated = index
@@ -1101,41 +1103,28 @@ async fn corruption_in_one_index_does_not_leak_into_another() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn receiving_split_sidecar_invariants_are_verified() {
+async fn leaf_counter_and_receiving_split_invariants_are_verified() {
     let retry = RetryPolicy::for_fixup(&RuntimeConfig::default());
 
-    // Stray DrainHeader / DrainSynopsis on a Ready leaf fail closed as Reachability.
+    // A leaf without its Leaf Counter, or with a counter that disagrees with
+    // its entries, fails closed.
     let (backend, runtime, index, manifest) = two_record_setup().await;
-    typed_put(
-        &backend,
-        &manifest,
-        LogicalKey::DrainHeader {
-            index: index.logical_index_id(),
-            tree_key: tree_key(1),
-            partition: pk(1),
-        },
-        PersistentValue::DrainHeader(DrainHeader::empty(pk(99))),
-    )
-    .await;
-    let report = index
-        .verify(VerifyOptions::default())
-        .await
-        .expect("verify");
-    assert_eq!(kinds(&report), vec![VerifyIssueKind::Reachability]);
+    let counter_key = LogicalKey::LeafCounter {
+        index: index.logical_index_id(),
+        tree_key: tree_key(1),
+        partition: pk(1),
+    };
+    let orig_counter = {
+        let raw = backend.begin_read().await.expect("read");
+        let mut txn = ReadLogicalTxn::for_index(raw, &manifest);
+        match txn.get(counter_key.clone()).await.expect("get counter") {
+            Some(PersistentValue::LeafCounter(counter)) => counter,
+            other => panic!("expected leaf counter, got {other:?}"),
+        }
+    };
     raw_delete(
         &backend,
-        keys::drain_header_key(index.logical_index_id(), &tree_key(1), pk(1)),
-    )
-    .await;
-    typed_put(
-        &backend,
-        &manifest,
-        LogicalKey::DrainSynopsis {
-            index: index.logical_index_id(),
-            tree_key: tree_key(1),
-            partition: pk(1),
-        },
-        PersistentValue::PartitionSynopsis(PartitionSynopsis::empty(&manifest)),
+        keys::leaf_counter_key(index.logical_index_id(), &tree_key(1), pk(1)),
     )
     .await;
     let report = index
@@ -1143,10 +1132,25 @@ async fn receiving_split_sidecar_invariants_are_verified() {
         .await
         .expect("verify");
     assert_eq!(kinds(&report), vec![VerifyIssueKind::Reachability]);
+    typed_put(
+        &backend,
+        &manifest,
+        counter_key.clone(),
+        PersistentValue::LeafCounter(LeafCounter::new(
+            orig_counter.entry_count() + 1,
+            orig_counter.cache_epoch(),
+        )),
+    )
+    .await;
+    let report = index
+        .verify(VerifyOptions::default())
+        .await
+        .expect("verify");
+    assert_eq!(kinds(&report), vec![VerifyIssueKind::CountMismatch]);
     runtime.shutdown().await.expect("shutdown");
 
     // Expose and drain a root split into ReceivingSplit targets, then inject
-    // sidecar defects one at a time.
+    // defects one at a time.
     let (backend, runtime, index) = setup(config_with(1, Some((1, 2)))).await;
     insert_all(
         &index,
@@ -1161,7 +1165,7 @@ async fn receiving_split_sidecar_invariants_are_verified() {
         .await
         .expect("drain");
 
-    // Healthy mid-drain ReceivingSplit verifies clean and reports combined entry totals.
+    // Healthy mid-drain ReceivingSplit verifies clean and reports entry totals.
     let clean = index
         .verify(VerifyOptions::default())
         .await
@@ -1173,95 +1177,8 @@ async fn receiving_split_sidecar_invariants_are_verified() {
     );
     assert_eq!(clean.topology.entries_by_level.get(&1), Some(&4));
 
-    // Combined count mismatch on DrainHeader surfaces CountMismatch.
+    // Deleting a target's transient Centroid surfaces Reachability.
     let target = pk(2);
-    let orig_drain = {
-        let raw = backend.begin_read().await.expect("read");
-        let mut txn = ReadLogicalTxn::for_index(raw, &manifest);
-        match txn
-            .get(LogicalKey::DrainHeader {
-                index: index.logical_index_id(),
-                tree_key: tree_key(1),
-                partition: target,
-            })
-            .await
-            .expect("get drain header")
-        {
-            Some(PersistentValue::DrainHeader(h)) => h,
-            other => panic!("expected drain header, got {other:?}"),
-        }
-    };
-    typed_put(
-        &backend,
-        &manifest,
-        LogicalKey::DrainHeader {
-            index: index.logical_index_id(),
-            tree_key: tree_key(1),
-            partition: target,
-        },
-        PersistentValue::DrainHeader(DrainHeader::new(
-            orig_drain.source(),
-            orig_drain.entry_count() + 1,
-            orig_drain.cache_epoch(),
-        )),
-    )
-    .await;
-    let mismatch = index
-        .verify(VerifyOptions::default())
-        .await
-        .expect("verify");
-    assert_eq!(kinds(&mismatch), vec![VerifyIssueKind::CountMismatch]);
-
-    // Mismatched DrainHeader.source surfaces Reachability.
-    typed_put(
-        &backend,
-        &manifest,
-        LogicalKey::DrainHeader {
-            index: index.logical_index_id(),
-            tree_key: tree_key(1),
-            partition: target,
-        },
-        PersistentValue::DrainHeader(DrainHeader::new(
-            pk(999),
-            orig_drain.entry_count(),
-            orig_drain.cache_epoch(),
-        )),
-    )
-    .await;
-    let bad_source = index
-        .verify(VerifyOptions::default())
-        .await
-        .expect("verify");
-    assert_eq!(kinds(&bad_source), vec![VerifyIssueKind::Reachability]);
-
-    // Restore DrainHeader, then delete transient Centroid -> Reachability.
-    typed_put(
-        &backend,
-        &manifest,
-        LogicalKey::DrainHeader {
-            index: index.logical_index_id(),
-            tree_key: tree_key(1),
-            partition: target,
-        },
-        PersistentValue::DrainHeader(orig_drain),
-    )
-    .await;
-    let orig_centroid = {
-        let raw = backend.begin_read().await.expect("read");
-        let mut txn = ReadLogicalTxn::for_index(raw, &manifest);
-        match txn
-            .get(LogicalKey::Centroid {
-                index: index.logical_index_id(),
-                tree_key: tree_key(1),
-                partition: target,
-            })
-            .await
-            .expect("get centroid")
-        {
-            Some(PersistentValue::PartitionCentroid(c)) => c,
-            other => panic!("expected transient centroid on ReceivingSplit, got {other:?}"),
-        }
-    };
     raw_delete(
         &backend,
         keys::centroid_key(index.logical_index_id(), &tree_key(1), target),
@@ -1275,52 +1192,6 @@ async fn receiving_split_sidecar_invariants_are_verified() {
         kinds(&missing_centroid),
         vec![VerifyIssueKind::Reachability]
     );
-    typed_put(
-        &backend,
-        &manifest,
-        LogicalKey::Centroid {
-            index: index.logical_index_id(),
-            tree_key: tree_key(1),
-            partition: target,
-        },
-        PersistentValue::PartitionCentroid(orig_centroid),
-    )
-    .await;
-
-    // Delete DrainSynopsis -> Reachability.
-    raw_delete(
-        &backend,
-        keys::drain_synopsis_key(index.logical_index_id(), &tree_key(1), target),
-    )
-    .await;
-    let missing_syn = index
-        .verify(VerifyOptions::default())
-        .await
-        .expect("verify");
-    assert_eq!(kinds(&missing_syn), vec![VerifyIssueKind::Reachability]);
-
-    // Missing DrainHeader -> Reachability.
-    typed_put(
-        &backend,
-        &manifest,
-        LogicalKey::DrainSynopsis {
-            index: index.logical_index_id(),
-            tree_key: tree_key(1),
-            partition: target,
-        },
-        PersistentValue::PartitionSynopsis(PartitionSynopsis::empty(&manifest)),
-    )
-    .await;
-    raw_delete(
-        &backend,
-        keys::drain_header_key(index.logical_index_id(), &tree_key(1), target),
-    )
-    .await;
-    let missing_hdr = index
-        .verify(VerifyOptions::default())
-        .await
-        .expect("verify");
-    assert!(kinds(&missing_hdr).contains(&VerifyIssueKind::Reachability));
     runtime.shutdown().await.expect("shutdown");
 }
 
@@ -1481,7 +1352,7 @@ async fn empty_and_tree_key_only_schemas_omit_synopses_and_reject_stray_synopsis
             assert_eq!(filtered.hits.len(), expected_remaining, "{name}");
         }
 
-        // Zero Synopsis or DrainSynopsis KV keys exist anywhere in the index after
+        // Zero Synopsis KV keys exist anywhere in the index after
         // insert, split, drain, upsert, delete, merge, and search.
         let mut raw = backend.begin_read().await.expect("read");
         let page = raw
@@ -1497,10 +1368,7 @@ async fn empty_and_tree_key_only_schemas_omit_synopses_and_reject_stray_synopsis
         for item in page.items() {
             let decoded = keys::decode_key(&tk_types, item.key()).expect("canonical key");
             assert!(
-                !matches!(
-                    decoded,
-                    LogicalKey::Synopsis { .. } | LogicalKey::DrainSynopsis { .. }
-                ),
+                !matches!(decoded, LogicalKey::Synopsis { .. }),
                 "{name}: unexpected synopsis key {decoded:?}"
             );
         }
@@ -1515,12 +1383,13 @@ async fn empty_and_tree_key_only_schemas_omit_synopses_and_reject_stray_synopsis
             "{name}: {clean:?}"
         );
 
-        // Injecting a stray Synopsis or DrainSynopsis key on the surviving leaf must fail closed in verify.
+        // Injecting a stray Synopsis key on the surviving leaf must fail closed in verify.
         let stray_leaf = pk(3);
-        for stray_key in [
-            keys::synopsis_key(index.logical_index_id(), &tk, stray_leaf),
-            keys::drain_synopsis_key(index.logical_index_id(), &tk, stray_leaf),
-        ] {
+        for stray_key in [keys::synopsis_key(
+            index.logical_index_id(),
+            &tk,
+            stray_leaf,
+        )] {
             raw_put(
                 &backend,
                 stray_key.clone(),

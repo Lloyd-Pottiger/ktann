@@ -66,22 +66,17 @@ async fn seed_grown_root(backend: &MemoryBackend, manifest: &IndexManifest, key:
         tree_key: key.clone(),
         partition,
     };
-    let header = |partition, level| {
+    let _ = header_key;
+    for (partition, level) in [(pk(1), 2), (pk(2), 1), (pk(3), 1)] {
         let parent_hint = (partition != pk(1)).then_some(pk(1));
-        PersistentValue::PartitionHeader(
-            PartitionHeader::new(level, 0, 0, parent_hint, PartitionTransition::Ready)
-                .expect("header"),
-        )
-    };
-    txn.put(header_key(pk(1)), header(pk(1), 2))
-        .await
-        .expect("root header");
-    txn.put(header_key(pk(2)), header(pk(2), 1))
-        .await
-        .expect("left header");
-    txn.put(header_key(pk(3)), header(pk(3), 1))
-        .await
-        .expect("right header");
+        let header = PartitionHeader::new(level, 0, 0, parent_hint, PartitionTransition::Ready)
+            .expect("header");
+        for (entry_key, value) in
+            crate::support::builders::header_entries(id(7), key, partition, header)
+        {
+            crate::support::builders::put_seed(&mut txn, entry_key, value).await;
+        }
+    }
     for (partition, centroid) in [(pk(2), 0.0_f32), (pk(3), 10.0_f32)] {
         txn.put(
             LogicalKey::ChildEntry {
@@ -620,7 +615,7 @@ async fn concurrent_leaf_mutations_conflict_and_retry_cleanly() {
     create_committed_tree(&backend, &manifest, &key).await;
     let target = location(&key, 1);
 
-    // Both transactions update-protect the same leaf Header.
+    // Both transactions expand, and so protect, the same leaf Synopsis.
     let mut first = write_txn(&backend, &manifest).await;
     let mut first_deferred = first.mutations();
     insert_one(
@@ -653,7 +648,7 @@ async fn concurrent_leaf_mutations_conflict_and_retry_cleanly() {
     first.apply(first_deferred).await.expect("apply deferred");
     first.commit().await.expect("first commit wins");
     second.apply(second_deferred).await.expect("apply deferred");
-    let error = second.commit().await.expect_err("header conflict");
+    let error = second.commit().await.expect_err("synopsis conflict");
     assert_eq!(error.kind(), ErrorKind::RetryableAbort);
 
     // Exactly the winner's membership is committed, with the exact count.
@@ -688,6 +683,83 @@ async fn concurrent_leaf_mutations_conflict_and_retry_cleanly() {
     assert_eq!(
         header_of(&backend, &manifest, &key, pk(1)).await.unwrap(),
         PartitionHeader::new(1, 2, 2, None, PartitionTransition::Ready).expect("header")
+    );
+}
+
+/// Concurrent inserts into one leaf whose Synopsis already covers them commit
+/// without conflict, and the leaf they jointly push past its Split Threshold
+/// carries a Maintenance Hint although neither snapshot observed the crossing.
+#[tokio::test]
+async fn concurrent_inserts_commute_and_mark_an_unobserved_crossing() {
+    let backend = MemoryBackend::new();
+    let config = manifest()
+        .config()
+        .clone()
+        .with_leaf_partition_entries(1, 2)
+        .expect("leaf bounds");
+    let manifest =
+        IndexManifest::new(IndexLifecycle::Active, id(7), config, [7; 32]).expect("manifest");
+    let key = tree_key(1);
+    create_committed_tree(&backend, &manifest, &key).await;
+    let target = location(&key, 1);
+    insert_committed(
+        &backend,
+        &manifest,
+        &rid(1),
+        &record(1),
+        None,
+        &target,
+        &entry(1),
+    )
+    .await;
+    let hint = LogicalKey::MaintenanceHint {
+        index: manifest.logical_index_id(),
+        tree_key: key.clone(),
+        partition: pk(1),
+    };
+    let mut clear = write_txn(&backend, &manifest).await;
+    clear.delete(hint.clone()).await.expect("clear hint");
+    clear.commit().await.expect("commit clear");
+
+    // Each snapshot sees one entry, so each sees two after its own insert:
+    // within the Split Threshold of 2.
+    let mut first = write_txn(&backend, &manifest).await;
+    let mut second = write_txn(&backend, &manifest).await;
+    let mut first_deferred = first.mutations();
+    let mut second_deferred = second.mutations();
+    for (txn, deferred, id) in [
+        (&mut first, &mut first_deferred, rid(2)),
+        (&mut second, &mut second_deferred, rid(3)),
+    ] {
+        insert_one(
+            txn,
+            &manifest,
+            deferred,
+            &id,
+            &record(1),
+            None,
+            &target,
+            &entry(1),
+        )
+        .await
+        .expect("insert");
+    }
+    first.apply(first_deferred).await.expect("apply");
+    second.apply(second_deferred).await.expect("apply");
+    first.commit().await.expect("first commits");
+    second
+        .commit()
+        .await
+        .expect("second commits without conflict");
+
+    assert_eq!(
+        header_of(&backend, &manifest, &key, pk(1)).await.unwrap(),
+        PartitionHeader::new(1, 3, 3, None, PartitionTransition::Ready).expect("header")
+    );
+    let mut read = read_txn(&backend, &manifest).await;
+    assert_eq!(
+        read.get(hint).await.expect("read hint"),
+        Some(PersistentValue::MaintenanceHint)
     );
 }
 
@@ -816,19 +888,14 @@ async fn a_target_that_no_longer_accepts_writes_is_corruption() {
 
     // A Merging non-root leaf is stale topology for a foreground write target.
     let mut txn = write_txn(&backend, &manifest).await;
-    txn.put(
-        LogicalKey::Header {
-            index: id(7),
-            tree_key: key.clone(),
-            partition: pk(2),
-        },
-        PersistentValue::PartitionHeader(
-            PartitionHeader::new(1, 0, 0, Some(pk(1)), PartitionTransition::Merging)
-                .expect("header"),
-        ),
-    )
-    .await
-    .expect("put merging header");
+    for (entry_key, value) in crate::support::builders::header_entries(
+        id(7),
+        &key,
+        pk(2),
+        PartitionHeader::new(1, 0, 0, Some(pk(1)), PartitionTransition::Merging).expect("header"),
+    ) {
+        txn.put(entry_key, value).await.expect("put merging header");
+    }
     txn.commit().await.expect("commit header");
 
     let mut txn = write_txn(&backend, &manifest).await;

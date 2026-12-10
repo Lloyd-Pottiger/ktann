@@ -8,23 +8,25 @@
 //! [`FoundationDbReadTxn`] disables native read-your-writes bookkeeping while
 //! retaining its pinned snapshot, and may coalesce adjacent equal-length
 //! `batch_get` keys (such as `Record` and `Location`) into one bounded range
-//! read. [`FoundationDbWriteTxn`] retains read-your-writes and establishes
-//! conflict ranges via point reads (`get_for_update`), surfacing native error
+//! read. [`FoundationDbWriteTxn`] retains read-your-writes, reads at the
+//! snapshot, establishes conflicts only through explicit point read-conflict
+//! ranges ([`WriteTxn::protect`]), applies adds with the native `ADD` atomic
+//! operation, and surfaces native error
 //! `1007` (`transaction_too_old`) as `ErrorKind::Backend` and `2101`
 //! (`transaction_too_large`) as `ErrorKind::TransactionTooLarge`.
 
 use std::fmt;
 
 use bytes::{Bytes, BytesMut};
-use foundationdb::options::{StreamingMode, TransactionOption};
+use foundationdb::options::{ConflictRangeType, MutationType, StreamingMode, TransactionOption};
 use foundationdb::{Database, FdbError, RangeOption, Transaction};
 use futures_util::TryStreamExt;
 use futures_util::future::try_join_all;
 use ktann::api::{Error, ErrorKind, Result};
 use ktann::storage::TransactionSize;
 use ktann::storage::backend::{
-    AdmissionBudget, Backend, Capabilities, CommitStart, HardLimits, Mutation, PreparedMutation,
-    ReadOps, ReadTxn, ScanLimits, ScanPage, ScanPageBuilder, WriteTxn,
+    AdmissionBudget, Backend, Capabilities, CommitStart, HardLimits, Mutation, MutationOp,
+    PreparedMutation, ReadOps, ReadTxn, ScanLimits, ScanPage, ScanPageBuilder, WriteTxn,
 };
 use ktann::storage::keys::KeyRange;
 
@@ -255,11 +257,11 @@ macro_rules! impl_read_ops {
     ($txn:ident) => {
         impl ReadOps for $txn<'_> {
             async fn get(&mut self, key: Bytes) -> Result<Option<Bytes>> {
-                get(&self.transaction, self.prefix, key, ReadMode::Snapshot).await
+                get(&self.transaction, self.prefix, key).await
             }
 
             async fn batch_get(&mut self, keys: Vec<Bytes>) -> Result<Vec<Option<Bytes>>> {
-                batch_get(&self.transaction, self.prefix, keys, ReadMode::Snapshot).await
+                batch_get(&self.transaction, self.prefix, keys).await
             }
 
             async fn scan(&mut self, range: &KeyRange, limits: ScanLimits) -> Result<ScanPage> {
@@ -300,12 +302,19 @@ impl FoundationDbWriteTxn<'_> {
 }
 
 impl WriteTxn for FoundationDbWriteTxn<'_> {
-    async fn get_for_update(&mut self, key: Bytes) -> Result<Option<Bytes>> {
-        get(&self.transaction, self.prefix, key, ReadMode::ForUpdate).await
-    }
-
-    async fn batch_get_for_update(&mut self, keys: Vec<Bytes>) -> Result<Vec<Option<Bytes>>> {
-        batch_get(&self.transaction, self.prefix, keys, ReadMode::ForUpdate).await
+    /// Adds one native point read-conflict range per key at the pinned read
+    /// version, which is exactly the conflict a serializable read would add.
+    fn protect(&mut self, keys: &[Bytes]) -> Result<()> {
+        for key in keys {
+            let begin = self.prefix.encode_key(key)?;
+            let mut end = Vec::with_capacity(begin.len() + 1);
+            end.extend_from_slice(&begin);
+            end.push(0x00);
+            self.transaction
+                .add_conflict_range(&begin, &end, ConflictRangeType::Read)
+                .map_err(map_operation_error)?;
+        }
+        Ok(())
     }
 
     async fn put(&mut self, key: Bytes, value: Bytes) -> Result<()> {
@@ -366,24 +375,15 @@ impl WriteTxn for FoundationDbWriteTxn<'_> {
     async fn rollback(self) {}
 }
 
-/// Selects snapshot reads or reads that establish conflict protection for a write transaction.
-#[derive(Clone, Copy)]
-enum ReadMode {
-    Snapshot,
-    ForUpdate,
-}
-
-impl ReadMode {
-    fn is_snapshot(self) -> bool {
-        matches!(self, Self::Snapshot)
-    }
-}
-
-/// Stages a prevalidated point mutation in the native transaction.
+/// Stages a prevalidated point mutation in the native transaction. Adds use
+/// the native `ADD` atomic operation, which establishes no read conflict.
 fn apply(transaction: &Transaction, mutation: PreparedMutation) {
-    match mutation.value() {
-        Some(value) => transaction.set(mutation.key(), value),
-        None => transaction.clear(mutation.key()),
+    match mutation.op() {
+        MutationOp::Put(value) => transaction.set(mutation.key(), value),
+        MutationOp::Delete => transaction.clear(mutation.key()),
+        MutationOp::Add(operand) => {
+            transaction.atomic_op(mutation.key(), operand, MutationType::Add);
+        }
     }
 }
 
@@ -391,23 +391,22 @@ async fn get(
     transaction: &Transaction,
     prefix: &PhysicalPrefix,
     key: Bytes,
-    mode: ReadMode,
 ) -> Result<Option<Bytes>> {
     let key = prefix.encode_key(&key)?;
     transaction
-        .get(&key, mode.is_snapshot())
+        .get(&key, true)
         .await
         .map(|value| value.map(Bytes::from_owner))
         .map_err(map_operation_error)
 }
 
-/// Performs bounded batches of point reads, coalescing consecutive snapshot keys when possible.
-/// Update-protected reads retain point-read conflict semantics.
+/// Performs bounded batches of snapshot point reads, coalescing consecutive
+/// keys when possible. Reads never add conflict ranges; write transactions
+/// protect keys explicitly.
 async fn batch_get(
     transaction: &Transaction,
     prefix: &PhysicalPrefix,
     keys: Vec<Bytes>,
-    mode: ReadMode,
 ) -> Result<Vec<Option<Bytes>>> {
     if keys.is_empty() {
         return Ok(Vec::new());
@@ -419,17 +418,15 @@ async fn batch_get(
         prefix.encode_keys_slab(chunk, &mut slab, &mut spans)?;
         let slab_bytes = slab.as_ref();
         let key_slice = |span: (usize, usize)| &slab_bytes[span.0..span.1];
-        // Keep native point futures small when no range coalescing applies,
-        // especially on the update-protected path used by foreground writes.
-        if !mode.is_snapshot()
-            || !spans
-                .windows(2)
-                .any(|pair| consecutive_keys(key_slice(pair[0]), key_slice(pair[1])))
+        // Keep native point futures small when no range coalescing applies.
+        if !spans
+            .windows(2)
+            .any(|pair| consecutive_keys(key_slice(pair[0]), key_slice(pair[1])))
         {
             let reads = spans
                 .iter()
                 .copied()
-                .map(|span| transaction.get(key_slice(span), mode.is_snapshot()));
+                .map(|span| transaction.get(key_slice(span), true));
             values.extend(
                 try_join_all(reads)
                     .await

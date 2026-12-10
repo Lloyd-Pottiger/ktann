@@ -17,7 +17,7 @@ use crate::observe::test_support::{counter_sum, snapshot_counters};
 use crate::search::cache::{
     CacheKey, CachedBody, CachedSynopsisInstall, InternalBody, PartitionCache, PartitionKind,
 };
-use crate::search::candidates::ReadyLeafRef;
+use crate::search::candidates::LeafRef;
 use crate::search::local_hnsw::persistence::{self, GraphSource};
 use crate::search::numeric::VectorKernel;
 use crate::search::plan::TreePredicates;
@@ -27,9 +27,9 @@ use crate::storage::ReadLogicalTxn;
 use crate::storage::keys::{self, TreeKey};
 use crate::storage::test_support::{MockReadTxn, id, pk};
 use crate::storage::values::{
-    ChildEntry, DrainHeader, GRAPH_MIN_NODES, IndexLifecycle, IndexManifest, LeafCenterValue,
-    LeafEntry, PartitionHeader, PartitionState, PartitionSynopsis, PartitionTransition,
-    PersistentValue, TreeManifest, ValueCodec,
+    ChildEntry, GRAPH_MIN_NODES, IndexLifecycle, IndexManifest, LeafCenterValue, LeafEntry,
+    PartitionHeader, PartitionState, PartitionSynopsis, PartitionTransition, PersistentValue,
+    StoredHeader, TreeManifest, ValueCodec,
 };
 
 use super::{
@@ -267,8 +267,8 @@ impl Fixture {
         key
     }
 
-    /// Writes only the Partition Header with an explicit transition (without auto-populating
-    /// drain sidecars).
+    /// Writes one partition's complete view with an explicit transition: its
+    /// Header and, for a leaf, its Leaf Counter.
     fn header_transition(
         &mut self,
         tree: &TreeKey,
@@ -279,14 +279,18 @@ impl Fixture {
         transition: PartitionTransition,
     ) {
         let parent_hint = (partition != 1).then_some(pk(1));
+        let (stored, counter) = PartitionHeader::new(level, count, epoch, parent_hint, transition)
+            .expect("valid header")
+            .into_stored();
         self.upsert(
             keys::header_key(self.index(), tree, pk(partition)),
-            PersistentValue::PartitionHeader(
-                PartitionHeader::new(level, count, epoch, parent_hint, transition)
-                    .expect("valid header"),
-            ),
+            PersistentValue::PartitionHeader(stored),
         );
-        if level == 1 {
+        if let Some(counter) = counter {
+            self.upsert(
+                keys::leaf_counter_key(self.index(), tree, pk(partition)),
+                PersistentValue::LeafCounter(counter),
+            );
             let dimension = self.manifest.config().dimension();
             self.upsert(
                 keys::leaf_center_key(self.index(), tree, pk(partition)),
@@ -297,7 +301,7 @@ impl Fixture {
         }
     }
 
-    /// Writes only the Partition Header (without auto-populating drain sidecars).
+    /// Writes one partition's complete view in `state`.
     fn header_only(
         &mut self,
         tree: &TreeKey,
@@ -321,8 +325,7 @@ impl Fixture {
         self.header_transition(tree, partition, level, count, epoch, transition);
     }
 
-    /// Writes a Partition Header at epoch 0, adding empty drain sidecars for level-1
-    /// `ReceivingSplit` leaves.
+    /// Writes one partition's complete view at epoch 0.
     fn header(
         &mut self,
         tree: &TreeKey,
@@ -332,18 +335,6 @@ impl Fixture {
         state: PartitionState,
     ) {
         self.header_only(tree, partition, level, count, 0, state);
-        if level == 1 && state == PartitionState::ReceivingSplit {
-            self.push(
-                keys::drain_header_key(self.index(), tree, pk(partition)),
-                PersistentValue::DrainHeader(DrainHeader::empty(pk(999))),
-            );
-            if self.manifest.has_synopsis() {
-                self.push(
-                    keys::drain_synopsis_key(self.index(), tree, pk(partition)),
-                    PersistentValue::PartitionSynopsis(PartitionSynopsis::empty(&self.manifest)),
-                );
-            }
-        }
     }
 
     fn synopsis(&mut self, tree: &TreeKey, partition: u64, xs: &[i64]) {
@@ -386,9 +377,8 @@ impl Fixture {
                 tree_key: tree.clone(),
                 partition: pk(parent),
             };
-            if let Ok(PersistentValue::PartitionHeader(header)) =
+            if let Ok(PersistentValue::PartitionHeader(StoredHeader::Internal(header))) =
                 codec.decode(&lkey, Bytes::copy_from_slice(raw_val))
-                && header.level() > 1
             {
                 let digest = u128::from_be_bytes(header.child_digest())
                     .wrapping_add(crate::storage::values::child_entry_digest_u128(
@@ -409,7 +399,10 @@ impl Fixture {
                     digest,
                 )
                 .expect("valid updated internal header");
-                self.upsert(hkey, PersistentValue::PartitionHeader(updated));
+                self.upsert(
+                    hkey,
+                    PersistentValue::PartitionHeader(StoredHeader::from(updated)),
+                );
             }
         }
     }
@@ -484,16 +477,6 @@ impl Fixture {
                 0,
                 PartitionTransition::ReceivingSplit { source: pk(1) },
             );
-            self.push(
-                keys::drain_header_key(self.index(), tree, pk(leaf)),
-                PersistentValue::DrainHeader(DrainHeader::empty(pk(1))),
-            );
-            if self.manifest.has_synopsis() {
-                self.push(
-                    keys::drain_synopsis_key(self.index(), tree, pk(leaf)),
-                    PersistentValue::PartitionSynopsis(PartitionSynopsis::empty(&self.manifest)),
-                );
-            }
             self.synopsis(tree, leaf, &[val]);
             self.entry(tree, leaf, rid, val, [dist, 0.0]);
         }
@@ -526,7 +509,7 @@ impl Fixture {
         .expect("valid header");
         self.upsert(
             keys::header_key(index, tree, pk(parent)),
-            PersistentValue::PartitionHeader(header),
+            PersistentValue::PartitionHeader(StoredHeader::from(header)),
         );
         let records = persistence::build_records(
             &body,
@@ -605,23 +588,6 @@ impl Fixture {
 
     fn query<'a>(&'a self, trees: &'a [TreeKey], visits: u32, beam: u32) -> Query<'a> {
         self.query_items(&self.items, trees, visits, beam)
-    }
-
-    /// Links a level-1 `ReceivingSplit` leaf with an explicit `DrainHeader` and NO `DrainSynopsis`.
-    fn receiving_leaf_no_drain_syn(
-        &mut self,
-        tree: &TreeKey,
-        leaf: u64,
-        epoch: u64,
-        drain: DrainHeader,
-        dist: f32,
-    ) {
-        self.child(tree, 1, leaf, [dist, 0.0]);
-        self.header_only(tree, leaf, 1, 0, epoch, PartitionState::ReceivingSplit);
-        self.push(
-            keys::drain_header_key(self.index(), tree, pk(leaf)),
-            PersistentValue::DrainHeader(drain),
-        );
     }
 
     fn query_items<'a>(
@@ -1092,10 +1058,13 @@ async fn traversal_reads_each_header_once_across_cache_modes() {
         for pass in 0..2 {
             let (out, raw) = f.query(&trees, 8, LEAF_BEAM).cache(&cache).run().await;
             let out = out.expect("traverse");
+            // Each visited partition's view is read once: the root's as its
+            // `Header` and `LeafCounter` pair (its level is unknown before
+            // reading), each edge-proven leaf's as its `LeafCounter` alone.
             assert_eq!(
                 raw.gets + raw.batch_sizes.iter().sum::<usize>(),
-                3,
-                "one Header read per visited partition: capacity={capacity}, pass={pass}"
+                4,
+                "one view read per visited partition: capacity={capacity}, pass={pass}"
             );
             let expected_scans = if capacity > 1 && pass == 1 { 0 } else { 3 };
             assert_eq!(
@@ -1143,22 +1112,24 @@ async fn metadata_batches_are_bounded_and_read_each_key_once() {
                         .iter()
                         .all(|&s| s <= BODY_PREFETCH_BATCH)
                 );
-                assert_eq!(raw.gets, 1, "only the root needs an individual Header read");
-                let keys_per = if pred.is_some() && (capacity == 0 || pass == 0) {
-                    2
-                } else {
-                    1
-                };
+                assert_eq!(raw.gets, 0, "the root view is one Header/LeafCounter batch");
+                // Each child reads one view key (an internal `Header`, a leaf
+                // `LeafCounter`), and a cold filtered leaf also its `Synopsis`.
+                let keys_per = 1 + usize::from(pred.is_some() && (capacity == 0 || pass == 0));
                 assert_eq!(
                     raw.batch_sizes.iter().sum::<usize>(),
-                    children as usize * keys_per
+                    2 + children as usize * keys_per
                 );
                 assert!(
                     raw.batch_sizes
                         .iter()
                         .all(|&s| s <= PARTITION_METADATA_BATCH * keys_per)
                 );
-                assert_eq!(raw.batch_sizes.len(), 2, "metadata requests are coalesced");
+                assert_eq!(
+                    raw.batch_sizes.len(),
+                    3,
+                    "one root batch, then coalesced child metadata batches"
+                );
             }
         }
     }
@@ -1245,12 +1216,17 @@ async fn prefetched_root_header_and_empty_internal_skip_redundant_kv_reads() {
         vec![b"a".as_slice(), b"b".as_slice()]
     );
     assert_eq!(raw.gets, 0, "root Header should not trigger a point get");
-    assert_eq!(raw.batch_sizes, vec![2], "only the two leaf Headers fetch");
+    assert_eq!(
+        raw.batch_sizes,
+        vec![2],
+        "only the two edge-proven leaf counters fetch"
+    );
 }
 
 #[tokio::test]
 async fn multi_tree_root_batching_coalesces_scans_and_respects_draining_budget() {
-    // 1. 16 Ready level-1 roots coalesce into one Header batch_get and one body batch_scan.
+    // 1. 16 Ready level-1 roots coalesce into one Header/LeafCounter batch_get
+    //    and one body batch_scan.
     let mut ready = Fixture::graphless();
     let ready_trees: Vec<_> = (1..=16_i64)
         .map(|t| {
@@ -1265,7 +1241,7 @@ async fn multi_tree_root_batching_coalesces_scans_and_respects_draining_budget()
     assert_eq!(out.visited_partitions(), 16);
     assert_eq!(out.candidates().len(), 16);
     assert_eq!(raw.gets, 0, "all 16 root Headers must batch");
-    assert_eq!(raw.batch_sizes, vec![16]);
+    assert_eq!(raw.batch_sizes, vec![32]);
     assert_eq!(raw.batch_scan_sizes, vec![16]);
     assert_eq!(raw.scans, 16);
 
@@ -1304,9 +1280,9 @@ async fn multi_tree_root_batching_coalesces_scans_and_respects_draining_budget()
 }
 
 #[tokio::test]
-async fn receiving_split_drain_sidecars_batch_skip_drain_synopsis_and_use_two_rtts_when_single() {
-    // 1. Beam batching: mixed ReceivingSplit, Ready, and non-root DrainingSplit leaves batch
-    //    DrainHeaders in one batch_get (skipping DrainSynopsis) for both unfiltered and filtered.
+async fn receiving_split_leaves_batch_counters_and_prune_with_their_synopses() {
+    // 1. Beam batching: mixed ReceivingSplit, Ready, and non-root DrainingSplit
+    //    leaves read their Header and adjacent Leaf Counter together.
     let mut beam = Fixture::graphless();
     let tree = beam.tree(1);
     beam.header(&tree, 1, 2, 4, PartitionState::Ready);
@@ -1333,24 +1309,14 @@ async fn receiving_split_drain_sidecars_batch_skip_drain_synopsis_and_use_two_rt
     ] {
         beam.child(&tree, 1, leaf, [dist, 0.0]);
         beam.header_transition(&tree, leaf, 1, 1, 0, transition);
-        if matches!(transition, PartitionTransition::ReceivingSplit { .. }) {
-            beam.push(
-                keys::drain_header_key(beam.index(), &tree, pk(leaf)),
-                PersistentValue::DrainHeader(DrainHeader::empty(pk(5))),
-            );
-            if beam.manifest.has_synopsis() {
-                beam.push(
-                    keys::drain_synopsis_key(beam.index(), &tree, pk(leaf)),
-                    PersistentValue::PartitionSynopsis(PartitionSynopsis::empty(&beam.manifest)),
-                );
-            }
-        }
         beam.synopsis(&tree, leaf, &[100]);
         beam.entry(&tree, leaf, &format!("r{leaf}"), 100, [dist, 0.0]);
     }
     let pred = beam.eq_x(100);
     let trees = [tree];
-    for (opt_p, expected_batches) in [(None, vec![4, 2]), (Some(&pred), vec![8, 2])] {
+    // The root view batch precedes the leaf wave's (LeafCounter[, Synopsis])
+    // batch: a leaf's transition never affects its visit.
+    for (opt_p, expected_batches) in [(None, vec![2, 4]), (Some(&pred), vec![2, 8])] {
         let (out, raw) = beam
             .query(&trees, 16, LEAF_BEAM)
             .opt_pred(opt_p)
@@ -1363,75 +1329,49 @@ async fn receiving_split_drain_sidecars_batch_skip_drain_synopsis_and_use_two_rt
         );
         assert_eq!(out.visited_partitions(), 5);
         assert_eq!(out.visited_leaf_entries(), 4);
-        assert_eq!(raw.gets, 1);
+        assert_eq!(raw.gets, 0);
         assert_eq!(raw.batch_sizes, expected_batches);
     }
 
-    // 2. ReceivingSplit is conservative MayMatch without DrainSynopsis, empty ReceivingSplit
-    //    skips body scan, and neither installs a merged synopsis in PartitionCache.
-    let mut sidecar = Fixture::graphless();
-    let tree = sidecar.tree(1);
-    sidecar.header(&tree, 1, 2, 2, PartitionState::Ready);
-    // Leaf 2: 0 primary + 1 drained match, primary Synopsis says x=10, NO DrainSynopsis key.
-    sidecar.receiving_leaf_no_drain_syn(&tree, 2, 5, DrainHeader::new(pk(999), 1, 2), 1.0);
-    sidecar.synopsis(&tree, 2, &[10]);
-    sidecar.entry(&tree, 2, "drained_match", 100, [1.0, 0.0]);
-    // Leaf 3: 0 primary + 0 drained -> must skip body scan.
-    sidecar.receiving_leaf_no_drain_syn(&tree, 3, 1, DrainHeader::empty(pk(999)), 2.0);
-    sidecar.synopsis(&tree, 3, &[100]);
-
+    // 2. A ReceivingSplit leaf prunes and caches with its own Synopsis exactly
+    //    like a Ready leaf: a synopsis that excludes the predicate skips the
+    //    body scan.
+    let mut pruning = Fixture::graphless();
+    let tree = pruning.tree(1);
+    pruning.header(&tree, 1, 2, 2, PartitionState::Ready);
+    for (leaf, rid, x, dist) in [(2_u64, "match", 100, 1.0), (3, "miss", 10, 2.0)] {
+        pruning.child(&tree, 1, leaf, [dist, 0.0]);
+        pruning.header_transition(
+            &tree,
+            leaf,
+            1,
+            1,
+            0,
+            PartitionTransition::ReceivingSplit { source: pk(5) },
+        );
+        pruning.synopsis(&tree, leaf, &[x]);
+        pruning.entry(&tree, leaf, rid, x, [dist, 0.0]);
+    }
+    let pred = pruning.eq_x(100);
     let cache = PartitionCache::new(DEFAULT_CACHE_BYTES);
-    let (out, raw) = sidecar
+    let (out, raw) = pruning
         .one(&tree, 16, LEAF_BEAM)
         .pred(&pred)
         .cache(&cache)
         .record_keys()
         .run()
         .await;
-    let out = out.expect("ReceivingSplit must not read DrainSynopsis");
-    assert_eq!(candidate_ids(&out), vec![b"drained_match".as_slice()]);
-    assert_eq!(out.visited_partitions(), 3);
-    assert_eq!(out.visited_leaf_entries(), 1);
+    let out = out.expect("ReceivingSplit search succeeds");
+    assert_eq!(candidate_ids(&out), vec![b"match".as_slice()]);
     assert_eq!(
         raw.scan_count_with_prefix(keys::leaf_entry_range(id(1), &tree, pk(3)).start()),
         0,
-        "empty ReceivingSplit leaf skips body scan after folding DrainHeader"
+        "a synopsis-pruned ReceivingSplit leaf skips its body scan"
     );
     assert_eq!(
         cache.has_synopsis_batch(id(1), &[(&tree, pk(2)), (&tree, pk(3))]),
-        vec![false, false],
-        "ReceivingSplit leaves never install merged synopses"
-    );
-
-    // 3. Single warm-synopsis ReceivingSplit leaf uses exact 2 single gets (Header, DrainHeader)
-    //    with zero batch_gets and zero Synopsis/DrainSynopsis reads.
-    let mut single = Fixture::graphless();
-    let single_tree = single.tree(1);
-    single.header(&single_tree, 1, 2, 1, PartitionState::Ready);
-    single.receiving_leaf_no_drain_syn(&single_tree, 2, 5, DrainHeader::new(pk(999), 1, 2), 1.0);
-    single.entry(&single_tree, 2, "single_match", 100, [1.0, 0.0]);
-
-    let warm_cache = PartitionCache::new(DEFAULT_CACHE_BYTES);
-    single.install_synopses(&warm_cache, &[(&single_tree, 2, 4, &[10])]);
-    let (single_out, single_raw) = single
-        .one(&single_tree, 16, LEAF_BEAM)
-        .pred(&pred)
-        .cache(&warm_cache)
-        .record_keys()
-        .run()
-        .await;
-    assert_eq!(
-        candidate_ids(&single_out.expect("single warm ReceivingSplit succeeds")),
-        vec![b"single_match".as_slice()]
-    );
-    assert!(single_raw.batch_keys.is_empty());
-    assert_eq!(
-        single_raw.get_keys,
-        vec![
-            keys::header_key(id(1), &single_tree, pk(1)),
-            keys::header_key(id(1), &single_tree, pk(2)),
-            keys::drain_header_key(id(1), &single_tree, pk(2)),
-        ]
+        vec![true, true],
+        "ReceivingSplit leaves cache their synopses"
     );
 }
 
@@ -1627,9 +1567,9 @@ async fn corrupt_topology_headers_states_synopses_and_entries_fail_closed() {
         let tree = f.tree(1);
         f.upsert(
             keys::header_key(f.index(), &tree, pk(1)),
-            PersistentValue::PartitionHeader(
+            PersistentValue::PartitionHeader(StoredHeader::from(
                 PartitionHeader::new(1, 0, 0, Some(pk(2)), PartitionTransition::Ready).unwrap(),
-            ),
+            )),
         );
         f.assert_corrupt(&[tree]).await;
     }
@@ -1640,9 +1580,9 @@ async fn corrupt_topology_headers_states_synopses_and_entries_fail_closed() {
         f.child(&tree, 1, 2, [0.0, 0.0]);
         f.upsert(
             keys::header_key(f.index(), &tree, pk(2)),
-            PersistentValue::PartitionHeader(
+            PersistentValue::PartitionHeader(StoredHeader::from(
                 PartitionHeader::new(1, 0, 0, None, PartitionTransition::Ready).unwrap(),
-            ),
+            )),
         );
         f.assert_corrupt(&[tree]).await;
     }
@@ -1915,9 +1855,12 @@ async fn effective_leaves_wave_floor_anti_starvation_and_level_three_expansion()
         assert_eq!(out.visited_partitions(), 81);
         assert_eq!(out.visited_leaf_entries(), 80);
         assert!(!out.partition_budget_exhausted());
+        // After the root view batch, the leaf waves finish in at most two
+        // metadata batches.
+        assert_eq!(raw.batch_sizes[0], 2, "root view batch");
         assert!(
-            raw.batch_sizes.len() <= 2,
-            "adaptive wave floor finishes in <= 2 metadata batches, got {:?}",
+            raw.batch_sizes.len() <= 3,
+            "adaptive wave floor finishes in <= 2 leaf metadata batches, got {:?}",
             raw.batch_sizes
         );
     }
@@ -1989,7 +1932,9 @@ async fn per_tree_predicates_skip_synopsis_reads_on_match_all_trees() {
         vec![b"a1".as_slice(), b"b1"]
     );
     assert_eq!(raw.gets, 0);
-    assert!(raw.batch_sizes.iter().sum::<usize>() <= 5);
+    // Two root views (Header and LeafCounter each), two edge-proven leaf
+    // counters, and only tree B's leaf Synopsis.
+    assert_eq!(raw.batch_sizes.iter().sum::<usize>(), 7);
 }
 
 #[test]
@@ -2167,22 +2112,28 @@ async fn synopsis_cache_hit_stale_epoch_and_cold_fdb_coalescing_parity() {
         (out.unwrap(), raw)
     }
 
-    // 1. Uncached cold baseline interleaves (Header, Synopsis) adjacently for FDB coalescing.
+    let view_keys = |partition: u64| {
+        vec![
+            keys::header_key(id(1), &tree, pk(partition)),
+            keys::leaf_counter_key(id(1), &tree, pk(partition)),
+        ]
+    };
+
+    // 1. Uncached cold baseline: after the root view batch, each edge-proven
+    //    leaf reads (LeafCounter, Synopsis) adjacently for FDB coalescing.
     let (uncached, uncached_raw) = run_pass(&f, &tree, &pred, &PartitionCache::new(0)).await;
     assert_eq!(candidate_ids(&uncached), vec![b"r3".as_slice(), b"r5"]);
     assert_eq!(uncached.visited_partitions(), 5);
     assert_eq!(uncached.visited_leaf_entries(), 2);
-    assert_eq!(uncached_raw.batch_keys.len(), 1);
-    assert_eq!(uncached_raw.batch_keys[0].len(), 8);
+    assert_eq!(uncached_raw.batch_keys.len(), 2);
+    assert_eq!(uncached_raw.batch_keys[0], view_keys(1));
+    assert_eq!(uncached_raw.batch_keys[1].len(), 8);
     for (idx, leaf) in [2_u64, 3, 4, 5].into_iter().enumerate() {
-        assert_eq!(
-            uncached_raw.batch_keys[0][idx * 2],
-            keys::header_key(id(1), &tree, pk(leaf))
-        );
-        assert_eq!(
-            uncached_raw.batch_keys[0][idx * 2 + 1],
-            keys::synopsis_key(id(1), &tree, pk(leaf))
-        );
+        let expected = [
+            keys::leaf_counter_key(id(1), &tree, pk(leaf)),
+            keys::synopsis_key(id(1), &tree, pk(leaf)),
+        ];
+        assert_eq!(uncached_raw.batch_keys[1][idx * 2..idx * 2 + 2], expected);
     }
 
     // 2. Cold caching pass installs all 4 synopses (including NoMatch leaves).
@@ -2191,7 +2142,7 @@ async fn synopsis_cache_hit_stale_epoch_and_cold_fdb_coalescing_parity() {
     assert_eq!(candidate_ids(&cold), candidate_ids(&uncached));
     assert_eq!(cold.visited_partitions(), uncached.visited_partitions());
     assert_eq!(cold.visited_leaf_entries(), uncached.visited_leaf_entries());
-    assert_eq!(cold_raw.batch_keys[0].len(), 8);
+    assert_eq!(cold_raw.batch_keys[1].len(), 8);
 
     // 3. Warm pass skips all KV Synopsis reads and body scans.
     let (warm, warm_raw) = run_pass(&f, &tree, &pred, &cache).await;
@@ -2201,40 +2152,35 @@ async fn synopsis_cache_hit_stale_epoch_and_cold_fdb_coalescing_parity() {
     assert_eq!(
         warm_raw.batch_keys,
         vec![
+            view_keys(1),
             [2_u64, 3, 4, 5]
                 .into_iter()
-                .map(|leaf| keys::header_key(id(1), &tree, pk(leaf)))
-                .collect::<Vec<_>>()
+                .map(|leaf| keys::leaf_counter_key(id(1), &tree, pk(leaf)))
+                .collect(),
         ]
     );
     assert_eq!(warm_raw.scans, 0);
     assert!(warm_raw.batch_scan_sizes.is_empty());
 
     // 4. Stale epoch on leaf 2: bump epoch to 1 and make it match; only leaf 2's Synopsis
-    //    follows up via a single `get_raw`.
+    //    follows up via a single point read.
     f.header_only(&tree, 2, 1, 1, 1, PartitionState::Ready);
     f.synopsis(&tree, 2, &[100]);
     f.entry(&tree, 2, "r2", 100, [1.0, 0.0]);
     let (stale, stale_raw) = run_pass(&f, &tree, &pred, &cache).await;
     assert_eq!(candidate_ids(&stale), vec![b"r2".as_slice(), b"r3", b"r5"]);
-    assert_eq!(stale_raw.batch_keys.len(), 1);
-    assert_eq!(stale_raw.batch_keys[0].len(), 4);
+    assert_eq!(stale_raw.batch_keys.len(), 2);
+    assert_eq!(stale_raw.batch_keys[1].len(), 4);
     assert_eq!(
         stale_raw.get_keys,
-        vec![
-            keys::header_key(id(1), &tree, pk(1)),
-            keys::synopsis_key(id(1), &tree, pk(2)),
-        ]
+        vec![keys::synopsis_key(id(1), &tree, pk(2))]
     );
 
     // 5. Subsequent search hits the refreshed epoch-1 synopsis with zero KV Synopsis reads.
     let (refreshed, refreshed_raw) = run_pass(&f, &tree, &pred, &cache).await;
     assert_eq!(candidate_ids(&refreshed), candidate_ids(&stale));
-    assert_eq!(refreshed_raw.batch_keys.len(), 1);
-    assert_eq!(
-        refreshed_raw.get_keys,
-        vec![keys::header_key(id(1), &tree, pk(1))]
-    );
+    assert_eq!(refreshed_raw.batch_keys.len(), 2);
+    assert!(refreshed_raw.get_keys.is_empty());
 }
 
 #[test]
@@ -2587,7 +2533,10 @@ async fn hnsw_non_root_internal_headers_batch_and_warm_beam_shortcut() {
         .await;
     let cold = cold.unwrap();
     assert_eq!(cold.visited_partitions(), 1 + 4 + 8);
-    assert_eq!(cold_raw.gets, 1, "only root Header uses point get");
+    assert_eq!(
+        cold_raw.gets, 0,
+        "the root view and all Headers are batch reads"
+    );
     assert!(cold_raw.batch_sizes.contains(&4));
 
     // Warm HNSW search performs 0 scans and matches cold candidates identically.
@@ -2599,7 +2548,7 @@ async fn hnsw_non_root_internal_headers_batch_and_warm_beam_shortcut() {
         .run()
         .await;
     assert_eq!(candidate_ids(&warm.unwrap()), candidate_ids(&cold));
-    assert_eq!(warm_raw.gets, 1);
+    assert_eq!(warm_raw.gets, 0);
     assert_eq!(warm_raw.scans, 0);
 
     // Warm `beam >= n` reuses warm graphs/leaves and still enforces `routing_working_bytes`.
@@ -2611,7 +2560,7 @@ async fn hnsw_non_root_internal_headers_batch_and_warm_beam_shortcut() {
         .run()
         .await;
     assert_eq!(wide.unwrap().visited_partitions(), 1 + 4 + 128);
-    assert_eq!(wide_raw.gets, 1);
+    assert_eq!(wide_raw.gets, 0);
     assert_eq!(wide_raw.scans, 120);
 
     let err = f
@@ -2626,7 +2575,7 @@ async fn hnsw_non_root_internal_headers_batch_and_warm_beam_shortcut() {
 }
 
 #[tokio::test]
-async fn traversal_tags_ready_leaf_provenance_only_for_ready_leaves() {
+async fn traversal_tags_leaf_provenance_in_every_leaf_state() {
     let mut f = Fixture::graphless();
     let tree = f.tree(1);
     f.header(&tree, 1, 2, 2, PartitionState::Ready);
@@ -2646,10 +2595,19 @@ async fn traversal_tags_ready_leaf_provenance_only_for_ready_leaves() {
         .iter()
         .find(|c| c.record_id().as_ref() == b"m2")
         .unwrap();
-    assert_eq!(m1.ready_leaf(), None, "Merging leaf bypasses record cache");
+    // Every membership change advances the leaf epoch, so a `Merging` leaf's
+    // records share the epoch-validated record cache like a `Ready` leaf's.
     assert_eq!(
-        m2.ready_leaf(),
-        Some(ReadyLeafRef {
+        m1.leaf_ref(),
+        Some(LeafRef {
+            tree: 0,
+            partition: pk(2),
+            epoch: 0,
+        })
+    );
+    assert_eq!(
+        m2.leaf_ref(),
+        Some(LeafRef {
             tree: 0,
             partition: pk(3),
             epoch: 0,
@@ -2686,7 +2644,7 @@ fn multi_parent_cold_graph_wave_batches_descriptors_scans_and_respects_bounds() 
     let ((mixed_res, mixed_raw), rec) = with_metrics(|| run_wave(&f.items, &mixed_cache, 32 << 20));
     let mixed_out = mixed_res.expect("mixed cold graph batch succeeds");
     let expected_ids = candidate_ids(&mixed_out);
-    assert_eq!(mixed_raw.gets, 1);
+    assert_eq!(mixed_raw.gets, 0);
     assert!(mixed_raw.batch_scan_sizes.iter().any(|&legs| legs >= 7));
     let (hits, _, misses) = cache_lookup_counts(&rec, "internal");
     assert_eq!((hits, misses), (1, 4));
@@ -2701,7 +2659,7 @@ fn multi_parent_cold_graph_wave_batches_descriptors_scans_and_respects_bounds() 
     }));
     let (tight_res, tight_raw) = run_wave(&f.items, &PartitionCache::new(32 << 20), lo);
     assert_eq!(candidate_ids(&tight_res.unwrap()), expected_ids);
-    assert_eq!(tight_raw.gets, 1);
+    assert_eq!(tight_raw.gets, 0);
     assert_eq!(
         run_wave(&f.items, &PartitionCache::new(32 << 20), lo - 1)
             .0

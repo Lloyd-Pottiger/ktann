@@ -303,6 +303,10 @@ impl ReadOps for FailingTxn {
 impl ReadTxn for FailingTxn {}
 
 impl WriteTxn for FailingTxn {
+    fn protect(&mut self, _keys: &[Bytes]) -> Result<()> {
+        Err(Error::new(ErrorKind::Backend))
+    }
+
     async fn get_for_update(&mut self, _key: Bytes) -> Result<Option<Bytes>> {
         Err(Error::new(ErrorKind::Backend))
     }

@@ -248,7 +248,7 @@ resolves the physical-memory default lazily on first call to
 via `OnceLock`), computed as 25% of machine total physical memory so
 constructing default configs incurs no system probe. Each Runtime owns its
 budget and shares it across its Logical Indexes (covering partition bodies,
-persisted synopses, and `Ready`-leaf validated `Arc<[f32]>` vectors); an
+persisted synopses, and leaf-validated `Arc<[f32]>` vectors); an
 explicit `with_partition_cache_bytes` value takes precedence, including zero
 (cache disabled).
 

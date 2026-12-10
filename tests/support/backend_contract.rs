@@ -119,6 +119,9 @@ pub async fn run_suite<H: BackendHarness>(harness: &H) {
     case_scan_pagination(harness, "scan_pagination").await;
     case_update_protected_conflict(harness, "update_protected_conflict").await;
     case_aba_conflict(harness, "aba_conflict").await;
+    case_blind_writes_never_conflict(harness, "blind_writes_never_conflict").await;
+    case_protect_without_read(harness, "protect_without_read").await;
+    case_adds_commute(harness, "adds_commute").await;
     case_rollback_and_drop(harness, "rollback_and_drop").await;
     case_range_clear_capability(harness, "range_clear_capability").await;
     case_commit_definite_abort(harness, "commit_definite_abort").await;
@@ -804,6 +807,142 @@ async fn case_update_protected_conflict<H: BackendHarness>(harness: &H, ctx: &st
     let mut read = backend.begin_read().await.expect("read winner");
     let winner = read.get(key).await.expect("get");
     check_value(ctx, "winner value persists", winner.as_deref(), Some(b"1"));
+}
+
+/// Writes establish no conflicts: overlapping blind writers both commit and
+/// the later commit's value wins.
+async fn case_blind_writes_never_conflict<H: BackendHarness>(harness: &H, ctx: &str) {
+    let backend = harness.backend();
+    let key = case_key(ctx, "k");
+    let mut first = backend.begin_write().await.expect("begin first");
+    let mut second = backend.begin_write().await.expect("begin second");
+    first
+        .put(key.clone(), value(b"1"))
+        .await
+        .expect("first put");
+    second
+        .put(key.clone(), value(b"2"))
+        .await
+        .expect("second put");
+    first.commit().await.expect("first blind commit");
+    second.commit().await.expect("second blind commit");
+
+    let mut read = backend.begin_read().await.expect("read");
+    let winner = read.get(key).await.expect("get");
+    check_value(ctx, "later blind write wins", winner.as_deref(), Some(b"2"));
+}
+
+/// `protect` establishes a conflict on a key that was never read.
+async fn case_protect_without_read<H: BackendHarness>(harness: &H, ctx: &str) {
+    let backend = harness.backend();
+    let key = case_key(ctx, "k");
+    let other = case_key(ctx, "other");
+    let mut guarded = backend.begin_write().await.expect("begin guarded");
+    guarded
+        .protect(std::slice::from_ref(&key))
+        .expect("protect");
+
+    let mut writer = backend.begin_write().await.expect("begin writer");
+    writer.put(key, value(b"1")).await.expect("put");
+    writer.commit().await.expect("writer commit");
+
+    guarded.put(other, value(b"2")).await.expect("guarded put");
+    let error = guarded.commit().await.expect_err("guarded conflicts");
+    assert_eq!(
+        error.kind(),
+        ErrorKind::RetryableAbort,
+        "case `{ctx}`: protected key conflict maps to RetryableAbort"
+    );
+}
+
+/// Concurrent adds to one key commit without conflict and accumulate, reads in
+/// the adding transaction observe its sum, and an add conflicts with a
+/// transaction that protected the key.
+async fn case_adds_commute<H: BackendHarness>(harness: &H, ctx: &str) {
+    let backend = harness.backend();
+    let key = case_key(ctx, "counter");
+    let operand = |delta: u64| Bytes::copy_from_slice(&delta.to_le_bytes());
+    let mut seed = backend.begin_write().await.expect("begin seed");
+    seed.put(key.clone(), operand(u64::MAX - 1))
+        .await
+        .expect("seed put");
+    seed.commit().await.expect("seed commit");
+
+    let mut guarded = backend.begin_write().await.expect("begin guarded");
+    guarded
+        .get_for_update(key.clone())
+        .await
+        .expect("guarded read");
+    let mut first = backend.begin_write().await.expect("begin first");
+    let mut second = backend.begin_write().await.expect("begin second");
+    first
+        .batch_mutate(vec![Mutation::Add {
+            key: key.clone(),
+            operand: operand(2),
+        }])
+        .await
+        .expect("first add");
+    let own = first.get(key.clone()).await.expect("read own add");
+    check_value(
+        ctx,
+        "add is read-your-writes",
+        own.as_deref(),
+        Some(&0_u64.to_le_bytes()),
+    );
+    second
+        .batch_mutate(vec![
+            Mutation::Add {
+                key: key.clone(),
+                operand: operand(3),
+            },
+            Mutation::Add {
+                key: key.clone(),
+                operand: operand(4),
+            },
+        ])
+        .await
+        .expect("second adds");
+    first.commit().await.expect("first add commits");
+    second.commit().await.expect("second add commits");
+
+    guarded
+        .put(case_key(ctx, "other"), value(b"x"))
+        .await
+        .expect("guarded put");
+    let error = guarded.commit().await.expect_err("guarded conflicts");
+    assert_eq!(
+        error.kind(),
+        ErrorKind::RetryableAbort,
+        "case `{ctx}`: an add conflicts with a protected reader"
+    );
+
+    let mut read = backend.begin_read().await.expect("read");
+    let sum = read.get(key.clone()).await.expect("get sum");
+    check_value(
+        ctx,
+        "adds wrap and accumulate",
+        sum.as_deref(),
+        Some(&7_u64.to_le_bytes()),
+    );
+
+    let mut absent = backend.begin_write().await.expect("begin absent");
+    let fresh = case_key(ctx, "fresh");
+    absent
+        .batch_mutate(vec![Mutation::Add {
+            key: fresh.clone(),
+            operand: operand(5),
+        }])
+        .await
+        .expect("add to absent key");
+    absent.commit().await.expect("absent add commits");
+    let mut read = backend.begin_read().await.expect("read fresh");
+    let fresh = read.get(fresh).await.expect("get fresh");
+    check_value(
+        ctx,
+        "absent value reads as zero",
+        fresh.as_deref(),
+        Some(&5_u64.to_le_bytes()),
+    );
 }
 
 /// Restoring a key to its original value still conflicts with a stale writer.

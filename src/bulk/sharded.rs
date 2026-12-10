@@ -24,9 +24,9 @@ use crate::search::rabitq::{LeafCenter, ValidatedRaBitQ};
 use crate::storage::backend::HardLimits;
 use crate::storage::keys::{self, LogicalKey, MAX_TREE_KEY_BYTES, TreeKey};
 use crate::storage::values::{
-    ChildEntry, IndexManifest, LeafCenterValue, LeafEntry, MAX_VALUE_BYTES, PartitionCentroid,
-    PartitionHeader, PartitionSynopsis, PartitionTransition, PersistentValue, RecordLocation,
-    TreeManifest, ValueCodec, source,
+    ChildEntry, IndexManifest, LeafCenterValue, LeafCounter, LeafEntry, LeafHeader,
+    MAX_VALUE_BYTES, PartitionCentroid, PartitionHeader, PartitionSynopsis, PartitionTransition,
+    PersistentValue, RecordLocation, StoredHeader, TreeManifest, ValueCodec, source,
 };
 
 use super::clustering::{self, DistScalar, dispatch_clustering_metric, max_abs_finite};
@@ -2055,13 +2055,20 @@ pub(crate) fn encode_leaf_shard(
                 tree_key: tk.clone(),
                 partition: pk,
             },
-            PersistentValue::PartitionHeader(PartitionHeader::new(
-                1,
-                count,
-                1,
+            PersistentValue::PartitionHeader(StoredHeader::Leaf(LeafHeader::new(
                 parent_hint,
                 PartitionTransition::Ready,
-            )?),
+            )?)),
+        )?;
+        acc.push_encoded(
+            codec,
+            hard_limits,
+            LogicalKey::LeafCounter {
+                index: index_id,
+                tree_key: tk.clone(),
+                partition: pk,
+            },
+            PersistentValue::LeafCounter(LeafCounter::new(u64::from(count), 1)),
         )?;
         if let Some(synopsis) = synopsis {
             acc.push_encoded(
@@ -2440,7 +2447,7 @@ pub(crate) fn encode_upper_tree_nodes(
                         tree_key: tree_key.clone(),
                         partition: pk,
                     },
-                    PersistentValue::PartitionHeader(header),
+                    PersistentValue::PartitionHeader(StoredHeader::Internal(header)),
                 )?;
                 if pk != PartitionKey::ROOT {
                     // Preserve exact 512-bit tree-closure (`edge_def_lthash == edge_ref_lthash`)

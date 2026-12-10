@@ -26,7 +26,7 @@ use ktann::storage::keys::{LogicalKey, TreeKey};
 use ktann::storage::values::{
     IndexManifest, PartitionHeader, PartitionState, PartitionTransition, PersistentValue,
 };
-use ktann::storage::{LogicalRange, LogicalScanItem, ReadLogicalTxn};
+use ktann::storage::{LogicalRange, LogicalScanItem, ReadLogicalTxn, topology};
 
 use super::oracle::Model;
 
@@ -140,58 +140,26 @@ async fn enumerate_trees<T: ReadOps>(
     Ok(trees)
 }
 
-/// Reads one partition Header (including its inline transition), folding
-/// `DrainHeader` for level-1 `ReceivingSplit` leaves.
+/// Reads one partition's complete view (its `Header` with, for a leaf, its
+/// `LeafCounter`) and inline transition.
 async fn read_partition_header<T: ReadOps>(
     txn: &mut ReadLogicalTxn<'_, T>,
     manifest: &IndexManifest,
     tree_key: &TreeKey,
     partition: PartitionKey,
 ) -> Result<(PartitionHeader, PartitionTransition), String> {
-    let header = match txn
-        .get(LogicalKey::Header {
-            index: manifest.logical_index_id(),
-            tree_key: tree_key.clone(),
-            partition,
-        })
+    let mut values = txn
+        .batch_get(topology::header_keys(manifest.logical_index_id(), tree_key, partition).into())
         .await
         .map_err(|error| format!("read header: {error:?}"))?
-    {
-        Some(PersistentValue::PartitionHeader(header)) => header,
-        other => {
-            return Err(format!(
-                "partition {} header must exist, got {other:?}",
-                partition.get()
-            ));
-        }
+        .into_iter();
+    let (Some(header), Some(counter)) = (values.next(), values.next()) else {
+        return Err("header batch must return two values".into());
     };
-    let transition = header.transition();
-    let effective_header =
-        if header.level() == 1 && header.state() == PartitionState::ReceivingSplit {
-            let drain = match txn
-                .get(LogicalKey::DrainHeader {
-                    index: manifest.logical_index_id(),
-                    tree_key: tree_key.clone(),
-                    partition,
-                })
-                .await
-                .map_err(|error| format!("read drain header: {error:?}"))?
-            {
-                Some(PersistentValue::DrainHeader(drain)) => drain,
-                other => {
-                    return Err(format!(
-                        "ReceivingSplit leaf {} drain header must exist, got {other:?}",
-                        partition.get()
-                    ));
-                }
-            };
-            header
-                .with_drain(drain)
-                .map_err(|error| format!("effective header: {error:?}"))?
-        } else {
-            header
-        };
-    Ok((effective_header, transition))
+    let header = topology::compose_header(header, counter)
+        .map_err(|error| format!("header view: {error:?}"))?
+        .ok_or_else(|| format!("partition {} header must exist", partition.get()))?;
+    Ok((header, header.transition()))
 }
 
 /// Whether `partition` currently has a persisted Header.

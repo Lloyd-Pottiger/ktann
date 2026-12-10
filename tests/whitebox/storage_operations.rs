@@ -11,8 +11,8 @@ use ktann::storage::backend::{
 use ktann::storage::keys::{self, LogicalKey, TreeKey};
 use ktann::storage::values::{
     IndexIdAllocator, IndexLifecycle, IndexManifest, IndexNameEntry, LeafEntry, PartitionCentroid,
-    PartitionHeader, PartitionSynopsis, PartitionTransition, PersistentValue, TreeManifest,
-    ValueCodec, ValueKind, VectorRecord,
+    PartitionHeader, PartitionSynopsis, PartitionTransition, PersistentValue, StoredHeader,
+    TreeManifest, ValueCodec, ValueKind, VectorRecord,
 };
 use ktann::storage::{
     LogicalRange, MutationBuilder, ReadLogicalTxn, TransactionSize, WriteLogicalTxn,
@@ -199,19 +199,14 @@ async fn partition_scans_decode_mixed_families_and_page_without_read_ahead() {
             PersistentValue::PartitionSynopsis(PartitionSynopsis::empty(&manifest)),
         )
         .expect("queue synopsis");
-    mutations
-        .put(
-            LogicalKey::Header {
-                index: id(7),
-                tree_key: tree_key.clone(),
-                partition,
-            },
-            PersistentValue::PartitionHeader(
-                PartitionHeader::new(1, 2, 9, None, PartitionTransition::Ready)
-                    .expect("valid header"),
-            ),
-        )
-        .expect("queue header");
+    for (entry_key, value) in crate::support::builders::header_entries(
+        id(7),
+        &tree_key,
+        partition,
+        PartitionHeader::new(1, 2, 9, None, PartitionTransition::Ready).expect("valid header"),
+    ) {
+        mutations.put(entry_key, value).expect("queue header");
+    }
     mutations
         .put(
             LogicalKey::TreeManifest {
@@ -253,10 +248,11 @@ async fn partition_scans_decode_mixed_families_and_page_without_read_ahead() {
         kinds,
         vec![
             ValueKind::PartitionHeader,
+            ValueKind::LeafCounter,
             ValueKind::PartitionSynopsis,
+            ValueKind::LeafEntry,
+            ValueKind::LeafEntry,
             ValueKind::PartitionCentroid,
-            ValueKind::LeafEntry,
-            ValueKind::LeafEntry,
         ]
     );
 
@@ -501,10 +497,10 @@ fn mutation_builder_rejects_wrong_value_family_and_hard_limits() {
     let error = builder
         .put(
             record_key(b"a"),
-            PersistentValue::PartitionHeader(
+            PersistentValue::PartitionHeader(StoredHeader::from(
                 PartitionHeader::new(1, 0, 0, None, PartitionTransition::Ready)
                     .expect("valid header"),
-            ),
+            )),
         )
         .expect_err("wrong value family");
     assert_eq!(error.kind(), ErrorKind::InvalidArgument);
@@ -912,18 +908,21 @@ async fn batch_reads_deduplicate_misses_and_preserve_positions() {
         expected
     );
     assert_eq!(backend.operation_counts().batch_get, 1);
+    // Protecting cached keys reads nothing more and protects them once.
     assert_eq!(
         txn.batch_get_for_update(keys.clone())
             .await
             .expect("two conflict keys"),
         expected,
     );
-    assert_eq!(backend.operation_counts().batch_get_for_update, 1);
+    assert_eq!(backend.operation_counts().batch_get, 1);
+    assert_eq!(backend.operation_counts().protect, 1);
     assert_eq!(
         txn.batch_get_for_update(keys).await.expect("cached batch"),
         expected
     );
-    assert_eq!(backend.operation_counts().batch_get_for_update, 1);
+    assert_eq!(backend.operation_counts().batch_get, 1);
+    assert_eq!(backend.operation_counts().protect, 1);
     txn.rollback().await;
 }
 
@@ -940,16 +939,17 @@ async fn repeat_reads_reuse_the_transaction_cache() {
     assert_eq!(first, second);
     assert_eq!(backend.operation_counts().get, 1);
 
-    // An update-protected read of a key cached by a plain read must go to the
-    // backend anyway: the conflict is established only by a native
-    // update-protected read. A later update-protected read reuses the cache.
+    // An update-protected read of a key cached by a plain read only protects
+    // it: the snapshot value is unchanged, and protection needs no read. A
+    // later update-protected read is already protected.
     txn.get_for_update(record_key(b"cached"))
         .await
         .expect("update read");
     txn.get_for_update(record_key(b"cached"))
         .await
         .expect("cached update read");
-    assert_eq!(backend.operation_counts().get_for_update, 1);
+    assert_eq!(backend.operation_counts().get, 1);
+    assert_eq!(backend.operation_counts().protect, 1);
 
     // A batch read merges cached keys with one native call for the rest, in
     // input order and with duplicates preserved.
@@ -963,12 +963,13 @@ async fn repeat_reads_reuse_the_transaction_cache() {
         .expect("batch get");
     assert_eq!(values, vec![first.clone(), None, first]);
     assert_eq!(backend.operation_counts().batch_get, 1);
-    // The update-protected batch reuses the conflict-established entry and
-    // fetches only the remaining key.
+    // The update-protected batch is served from the cache and protects only
+    // the not-yet-protected key.
     txn.batch_get_for_update(vec![record_key(b"cached"), record_key(b"other")])
         .await
         .expect("batch update read");
-    assert_eq!(backend.operation_counts().batch_get_for_update, 1);
+    assert_eq!(backend.operation_counts().batch_get, 1);
+    assert_eq!(backend.operation_counts().protect, 2);
     txn.rollback().await;
 }
 
@@ -979,15 +980,16 @@ async fn cached_update_protected_reads_still_conflict() {
     seed_record(&backend, b"cached").await;
 
     let mut txn = index_write_txn(&backend, &manifest).await;
-    // The second read is served from the cache, so the transaction establishes
-    // exactly one native conflict on the key.
+    // The second read is served from the cache, so the transaction reads and
+    // protects the key exactly once.
     txn.get_for_update(record_key(b"cached"))
         .await
         .expect("update read");
     txn.get_for_update(record_key(b"cached"))
         .await
         .expect("cached update read");
-    assert_eq!(backend.operation_counts().get_for_update, 1);
+    assert_eq!(backend.operation_counts().get, 1);
+    assert_eq!(backend.operation_counts().protect, 1);
     txn.put(record_key(b"other"), record())
         .await
         .expect("write something");

@@ -2,12 +2,13 @@
 //! Centroid, and Synopsis checks.
 //!
 //! Partition bodies sort by Tree Key, Partition Key, then subkind — Header,
-//! Synopsis, Centroid (transient `ReceivingSplit` only), Leaf Entries, Child
-//! Entries — so the ordered scan accumulates at most one partition and one
-//! tree at a time. Closing a partition checks its authoritative Header,
-//! transient `Centroid` presence (`iff state == ReceivingSplit`), `DrainHeader`
-//! binding, exact entry count, and — for a leaf — the conservative Synopsis
-//! recomputed streaming from its Leaf Entries. Closing a tree checks the
+//! Leaf Counter (leaves only), Synopsis, Centroid (transient `ReceivingSplit`
+//! only), Leaf Entries, Child Entries — so the ordered scan accumulates at most
+//! one partition and one tree at a time. Closing a partition checks its
+//! authoritative Header, Leaf Counter presence (`iff level == 1`), transient
+//! `Centroid` presence (`iff state == ReceivingSplit`), exact entry count, and
+//! — for a leaf — the conservative Synopsis recomputed streaming from its Leaf
+//! Entries. Closing a tree checks the
 //! allocator high-water mark, the unique incoming Child Entry of every
 //! non-root partition (a root being split owns its two targets without edges),
 //! transient `Centroid` agreement with parent `ChildEntry.model()`, legal
@@ -29,8 +30,8 @@ use crate::api::{PartitionKey, VerifyIssueKind, typed_order};
 use crate::search::rabitq::LeafCenter;
 use crate::storage::keys::TreeKey;
 use crate::storage::values::{
-    CHILD_DELTA_WINDOW, ChildEntry, DrainHeader, FieldSynopsis, IndexManifest, LeafEntry,
-    PartitionCentroid, PartitionHeader, PartitionState, PartitionSynopsis, PartitionTransition,
+    CHILD_DELTA_WINDOW, ChildEntry, FieldSynopsis, IndexManifest, LeafCounter, LeafEntry,
+    PartitionCentroid, PartitionState, PartitionSynopsis, PartitionTransition, StoredHeader,
     TreeManifest, child_entry_digest_from_raw,
 };
 
@@ -53,17 +54,15 @@ pub(super) struct LeafEntryItem<'a> {
 /// The accumulated bodies of the partition currently being scanned.
 struct PartitionFacts {
     partition: PartitionKey,
-    header: Option<PartitionHeader>,
+    header: Option<StoredHeader>,
+    /// The Leaf Counter, valid iff the partition is a leaf.
+    counter: Option<LeafCounter>,
     /// Transient `LogicalKey::Centroid` fingerprint, valid iff `ReceivingSplit`.
     centroid_fingerprint: Option<[u8; 16]>,
     /// The decoded `LeafCenter`, present iff the partition is a leaf.
     center: Option<LeafCenter>,
     /// The stored Synopsis, retained for the leaf conservatism check.
     synopsis: Option<PartitionSynopsis>,
-    /// The split-drain sidecar Header, valid iff level-1 `ReceivingSplit`.
-    drain_header: Option<DrainHeader>,
-    /// The split-drain sidecar Synopsis, valid iff level-1 `ReceivingSplit`.
-    drain_synopsis: Option<PartitionSynopsis>,
     /// The conservative lower bound expanded per scanned Leaf Entry.
     recomputed: PartitionSynopsis,
     leaf_entries: u64,
@@ -84,11 +83,10 @@ impl PartitionFacts {
         Self {
             partition,
             header: None,
+            counter: None,
             centroid_fingerprint: None,
             center: None,
             synopsis: None,
-            drain_header: None,
-            drain_synopsis: None,
             recomputed: PartitionSynopsis::empty(manifest),
             leaf_entries: 0,
             child_entries: 0,
@@ -169,11 +167,25 @@ impl TopologyLedger {
         cx: &mut Context<'_>,
         tree_key: &TreeKey,
         partition: PartitionKey,
-        header: PartitionHeader,
+        header: StoredHeader,
     ) {
         self.open_partition(cx, tree_key, partition);
         if let Some(facts) = self.current_facts() {
             facts.header = Some(header);
+        }
+    }
+
+    /// Notes one decoded Leaf Counter.
+    pub(super) fn absorb_leaf_counter(
+        &mut self,
+        cx: &mut Context<'_>,
+        tree_key: &TreeKey,
+        partition: PartitionKey,
+        counter: LeafCounter,
+    ) {
+        self.open_partition(cx, tree_key, partition);
+        if let Some(facts) = self.current_facts() {
+            facts.counter = Some(counter);
         }
     }
 
@@ -194,40 +206,6 @@ impl TopologyLedger {
         if let Some(facts) = self.current_facts() {
             facts.charged = facts.charged.saturating_add(estimate);
             facts.synopsis = Some(synopsis);
-        }
-    }
-
-    /// Notes one decoded split-drain sidecar Header.
-    pub(super) fn absorb_drain_header(
-        &mut self,
-        cx: &mut Context<'_>,
-        tree_key: &TreeKey,
-        partition: PartitionKey,
-        drain_header: DrainHeader,
-    ) {
-        self.open_partition(cx, tree_key, partition);
-        if let Some(facts) = self.current_facts() {
-            facts.drain_header = Some(drain_header);
-        }
-    }
-
-    /// Notes one decoded split-drain sidecar Synopsis.
-    pub(super) fn absorb_drain_synopsis(
-        &mut self,
-        cx: &mut Context<'_>,
-        tree_key: &TreeKey,
-        partition: PartitionKey,
-        drain_synopsis: PartitionSynopsis,
-    ) {
-        self.open_partition(cx, tree_key, partition);
-        let estimate = self.synopsis_estimate;
-        cx.charge_memory(estimate);
-        if cx.truncated() {
-            return;
-        }
-        if let Some(facts) = self.current_facts() {
-            facts.charged = facts.charged.saturating_add(estimate);
-            facts.drain_synopsis = Some(drain_synopsis);
         }
     }
 
@@ -485,7 +463,31 @@ impl TreeWalk {
                 None,
             );
         }
-        if let Some(header) = facts.header {
+        // A leaf's view needs its Leaf Counter, and an internal partition has
+        // none; either mismatch leaves no exact view to check.
+        let header = facts
+            .header
+            .and_then(|stored| match stored.with_counter(facts.counter) {
+                Ok(header) => Some(header),
+                Err(_) => {
+                    cx.issue(
+                        VerifyIssueKind::Reachability,
+                        Some(&self.tree_key),
+                        Some(partition),
+                        None,
+                    );
+                    None
+                }
+            });
+        if facts.header.is_none() && facts.counter.is_some() {
+            cx.issue(
+                VerifyIssueKind::Reachability,
+                Some(&self.tree_key),
+                Some(partition),
+                None,
+            );
+        }
+        if let Some(header) = header {
             cx.note_actionable_partition(partition, header);
             if header.validate_for_partition(partition).is_err() {
                 cx.issue(
@@ -516,60 +518,9 @@ impl TreeWalk {
                 );
             }
             let has_synopsis = cx.manifest.has_synopsis();
-            let expects_drain_sidecar = header.has_drain_sidecar();
-            let expects_drain_synopsis = expects_drain_sidecar && has_synopsis;
-            if facts.drain_header.is_some() != expects_drain_sidecar {
-                cx.issue(
-                    VerifyIssueKind::Reachability,
-                    Some(&self.tree_key),
-                    Some(partition),
-                    None,
-                );
-            }
-            if facts.drain_synopsis.is_some() != expects_drain_synopsis {
-                cx.issue(
-                    VerifyIssueKind::Reachability,
-                    Some(&self.tree_key),
-                    Some(partition),
-                    None,
-                );
-            }
 
             if header.level() == 1 {
-                if expects_drain_sidecar {
-                    if let Some(drain_header) = facts.drain_header {
-                        cx.note_drain_entries(
-                            header.level(),
-                            header.entry_count(),
-                            drain_header.entry_count(),
-                        );
-                        let source_matches = matches!(
-                            header.transition(),
-                            PartitionTransition::ReceivingSplit { source }
-                                if drain_header.source() == source
-                        );
-                        if !source_matches {
-                            cx.issue(
-                                VerifyIssueKind::Reachability,
-                                Some(&self.tree_key),
-                                Some(partition),
-                                None,
-                            );
-                        } else {
-                            match header.with_drain(drain_header) {
-                                Ok(effective)
-                                    if facts.leaf_entries == u64::from(effective.entry_count()) => {
-                                }
-                                _ => cx.issue(
-                                    VerifyIssueKind::CountMismatch,
-                                    Some(&self.tree_key),
-                                    Some(partition),
-                                    None,
-                                ),
-                            }
-                        }
-                    }
-                } else if facts.leaf_entries != u64::from(header.entry_count()) {
+                if facts.leaf_entries != u64::from(header.entry_count()) {
                     cx.issue(
                         VerifyIssueKind::CountMismatch,
                         Some(&self.tree_key),
@@ -579,13 +530,9 @@ impl TreeWalk {
                 }
 
                 if has_synopsis {
-                    match (
-                        &facts.synopsis,
-                        expects_drain_synopsis,
-                        &facts.drain_synopsis,
-                    ) {
-                        // A leaf requires its primary Synopsis when non-Tree-Key fields exist.
-                        (None, _, _) => {
+                    match &facts.synopsis {
+                        // A leaf requires its Synopsis when non-Tree-Key fields exist.
+                        None => {
                             cx.issue(
                                 VerifyIssueKind::Reachability,
                                 Some(&self.tree_key),
@@ -593,22 +540,7 @@ impl TreeWalk {
                                 None,
                             );
                         }
-                        (Some(stored), true, Some(drain)) => {
-                            let mut combined = stored.clone();
-                            if combined.merge(cx.manifest, drain).is_err()
-                                || !conservative(&combined, &facts.recomputed, cx.manifest)
-                            {
-                                cx.issue(
-                                    VerifyIssueKind::SynopsisNotConservative,
-                                    Some(&self.tree_key),
-                                    Some(partition),
-                                    None,
-                                );
-                            }
-                        }
-                        // Missing DrainSynopsis was already reported above.
-                        (Some(_), true, None) => {}
-                        (Some(stored), false, _) => {
+                        Some(stored) => {
                             if !conservative(stored, &facts.recomputed, cx.manifest) {
                                 cx.issue(
                                     VerifyIssueKind::SynopsisNotConservative,

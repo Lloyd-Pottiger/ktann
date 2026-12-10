@@ -1155,10 +1155,12 @@ async fn stale_maintenance_hints_are_cleaned_without_touching_actionable_state()
             .expect("insert bucket 2");
         model.insert(key, model_record_in_bucket(f32::from(offset), 2));
     }
-    assert_eq!(maintenance_hint_count(&backend, index_id).await, 1);
+    // Every insert marks its root; the seed Runtime has no workers to confirm
+    // them, so the healthy bucket-1 root keeps a stale hint.
+    assert_eq!(maintenance_hint_count(&backend, index_id).await, 2);
 
-    // Inject two stale empty hints: one for the healthy Ready root in bucket 1,
-    // and one for a non-existent partition in bucket 1.
+    // Inject stale empty hints: an idempotent one for the healthy Ready root
+    // in bucket 1, and one for a non-existent partition in bucket 1.
     raw_put(
         &backend,
         keys::maintenance_hint_key(

@@ -138,8 +138,8 @@ entries get `(-inf, +inf)`.
 [Filtering](filtering.md#4-conservative-tree-key-planning) derives exact Tree Key
 sets (`TreeKeyPlan::ExactKeys`) or conservative disjoint directory ranges
 (`MAX_TREE_KEY_SCAN_RANGES = 1_024`). For zero-Tree-Key indexes, search batches
-only `Manifest` and speculative root `Header` (`PartitionKey::ROOT`) in one
-two-key `batch_get`, validating `Manifest` via zero-allocation
+only `Manifest` and the speculative root view (`Header` and `LeafCounter` of
+`PartitionKey::ROOT`) in one three-key `batch_get`, validating `Manifest` via zero-allocation
 `expected_active_manifest_bytes` `memcmp` (and falling back to full decode on
 mismatch); the empty `TreeManifest` read is skipped on startup and audited
 offline by `Index::verify` ([ADR 0019](../adr/0019-fail-closed-and-verify-offline.md)).
@@ -201,7 +201,7 @@ End-to-end search critical path (`src/runtime/search.rs` -> `src/search/plan.rs`
    0 body reads/entries), decode/validate non-pruned leaf bodies, filter, and
    score via `GlobalCandidatePool` (§6.3).
 6. **Exact Reranking**: Load original vectors for the `<= M` global candidates
-   via `Ready`-leaf cache hits + batched `LogicalKey::Record` reads and compute
+   via leaf record cache hits + batched `LogicalKey::Record` reads and compute
    exact `f64` distances (§6.3).
 7. **Top-k Selection**: Select top `k` via `select_nth_unstable_by` + sort on
    `(ranking, RecordId)` (deferring L2 square root to final winners) and build
@@ -226,18 +226,22 @@ Traversal batches snapshot metadata reads via `ReadLogicalTxn::batch_get_raw`
 non-root partitions (`BatchKind::Beam`), coalescing leaves and non-root internals
 together. For filtered leaf visits on schemas with synopsis-tracked fields:
 
+- A leaf proven by its referencing edge reads only its `LeafCounter = 0x01`:
+  its structure never affects a visit, and one point read per leaf keeps
+  metadata reads as cheap as a single-key header. Roots, whose level is
+  unknown before reading, read the adjacent `(Header = 0x00, LeafCounter)`
+  pair; entries proven internal read `Header` only.
 - Before `batch_get_raw`, traversal probes `PartitionCache::has_synopsis_batch`;
   warm leaves omit `Synopsis` from round #1 and validate by epoch via
-  `peek_synopsis_batch`, while cold leaves fetch `(Header = 0x00, Synopsis = 0x01)`
-  adjacent so FoundationDB coalesces each pair into one range read.
+  `peek_synopsis_batch`, while cold leaves also fetch the adjacent
+  `Synopsis = 0x02`, which FoundationDB coalesces with the counter into one
+  range read.
 - Cold synopses decode via `PartitionSynopsis::decode_raw` and batch-install into
   `PartitionCache` when caching is enabled.
-- Stale synopsis misses, filtered level-1 roots (resolved after round-#1
-  Headers), and level-1 `ReceivingSplit` `DrainHeader` (`0x08`) sidecars coalesce
-  into at most one follow-up `batch_get_raw` per wave. Level-1 `ReceivingSplit`
-  leaves fold `DrainHeader` (`header.entry_count + drain.entry_count`,
-  `header.cache_epoch + drain.cache_epoch`), treat predicates conservatively as
-  `MayMatch`, and neither read `DrainSynopsis` nor cache merged synopses.
+- Stale synopsis misses and filtered level-1 roots (resolved after round-#1
+  Headers) coalesce into at most one follow-up `batch_get_raw` per wave.
+  `ReceivingSplit` leaves prune and cache like `Ready` leaves: drain batches and
+  foreground writes both expand the target `Synopsis` and advance its epoch.
 
 Zero-synopsis schemas perform zero synopsis reads. During multi-tree fan-out,
 guaranteed-funded roots (`BatchKind::Roots`) batch root Headers in round #1,
@@ -287,21 +291,22 @@ among the rank `M = min(max(16, k + ceil(k / 4)), 65_536)` nearest:
   exact ranking so far; `exact_rerank_candidates` counts the evaluated
   candidates.
 - **Provenance & exact reranking (`exact_rerank_validated`)**: Certified
-  `LeafCandidate`s retain only Record ID, optimistic bound, and optional `Ready`-leaf
-  `(tree_index, partition_key, ready_epoch)` provenance (`ReadyLeafRef`), never
+  `LeafCandidate`s retain only Record ID, optimistic bound, and their leaf's
+  `(tree_index, partition_key, cache_epoch)` provenance (`LeafRef`), never
   pinning leaf bodies or reading `RecordLocation`:
-  1. `ReadyLeafRef` candidates batch-probe `PartitionCache::lookup_record_batch`
-     by `(index_id, tree_key, partition_key, record_id)` validated against
-     `ready_epoch`; hits score via `ExactQuery::distance_validated` over cached
-     `Arc<[f32]>` with zero KV read.
-  2. Cache misses and non-`Ready` leaves (`ReceivingSplit`, `DrainingSplit`,
-     `Merging`) batch-read `LogicalKey::Record` from the same
+  1. Candidates batch-probe `PartitionCache::lookup_record_batch` by
+     `(index_id, tree_key, partition_key, record_id)` validated against the
+     leaf's `cache_epoch`; hits score via `ExactQuery::distance_validated` over
+     cached `Arc<[f32]>` with zero KV read. Every membership change, including
+     a drain move or an in-place replacement, advances the leaf's epoch, so
+     leaves in every state share the record cache.
+  2. Cache misses batch-read `LogicalKey::Record` from the same
      snapshot via `batch_get_raw_records` (`record_load_batch`: `32..=1_024`
      records targeting `4 MiB`), running full fail-closed
      `decode_vector_record_with` (fused little-endian `f32` validation +
      eight-chain `f64` ranking, plus trailing field validation). Missing
      or corrupt records fail closed as `Corruption` and are never cached;
-     validated `Ready`-leaf misses allocate `Arc<[f32]>` (`dim` floats; no
+     validated misses allocate `Arc<[f32]>` (`dim` floats; no
      payload or filter fields) and batch-install via `install_record_batch`.
 
 ### 6.4 Intermediate topology
@@ -335,10 +340,10 @@ digests:
 
 | `PartitionKind` | `level` label | Cached payload | Epoch validation / scope |
 | --- | --- | --- | --- |
-| `Leaf` | `"leaf"` | Columnar SoA `LeafBody` (packed IDs, decoded `LeafCenter`, flat sign words, per-entry `SignFactors`, columnar `LeafColumns`), read in one range from the `LeafCenter` key through every Leaf Entry | Validated against snapshot `Header::cache_epoch`; body counts verified before install |
+| `Leaf` | `"leaf"` | Columnar SoA `LeafBody` (packed IDs, decoded `LeafCenter`, flat sign words, per-entry `SignFactors`, columnar `LeafColumns`), read in one range from the `LeafCenter` key through every Leaf Entry | Validated against the snapshot `LeafCounter` `cache_epoch`; body counts verified before install |
 | `Internal` / `InternalGraph` | `"internal"` | Shared `Arc<InternalBody>` (child keys, centroids, optional dispersions) or `InternalGraphBody` (`Arc<InternalBody>` anchor + `Arc<Graph>` with embedded `base_keys` + lightweight catch-up overlay) | Validated against snapshot `(Header::cache_epoch, Header::graph_epoch, Header::child_digest)`; supports O(delta) `ChildDelta` catch-up via `lookup_latest_internal` and sharing across `Internal -> InternalGraph` upgrades and maintenance ([ADR 0023](../adr/0023-committed-internal-routing-cache.md), [ADR 0029](../adr/0029-asynchronous-local-graph-maintenance.md)) |
-| `Synopsis` | `"synopsis"` | Decoded `PartitionSynopsis` | Non-draining leaves (`state != ReceivingSplit`) keyed by `Header::cache_epoch`; never synthesized from `LeafBody` |
-| `Record` | `"record"` | Validated `Arc<[f32]>` canonical vector (`dim` floats; no payload/fields) | `Ready` leaves only, keyed by `(index_id, tree_key, pk, record_id)` + `Header::cache_epoch` |
+| `Synopsis` | `"synopsis"` | Decoded `PartitionSynopsis` | Leaves keyed by their snapshot `LeafCounter` `cache_epoch`; never synthesized from `LeafBody` |
+| `Record` | `"record"` | Validated `Arc<[f32]>` canonical vector (`dim` floats; no payload/fields) | Keyed by `(index_id, tree_key, pk, record_id)` + the leaf's `LeafCounter` `cache_epoch` |
 
 Entries are immutable and never pinned. Lookups take only the shard read lock
 with saturating 2-bit atomic frequency counters (reporting older epochs lazily as
@@ -418,7 +423,7 @@ partition visits.
   `EffectiveLeaves` wave floor/anti-starvation, lazy HNSW->Exact fallback, all
   exhaustion flags, and intermediate topology traversal.
 - Cache tests prove snapshot-epoch validation across `leaf`, `internal`,
-  `synopsis`, and `Ready`-leaf `record` levels, invalidation across upserts and
+  `synopsis`, and leaf `record` levels, invalidation across upserts and
   deletes, cold-vs-warm parity, and fail-closed corruption handling.
 - Benchmarks measure recall, latency, and budget usage on public and synthetic
   datasets without claiming an unsupported SLA.

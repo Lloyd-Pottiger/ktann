@@ -22,7 +22,7 @@ use ktann::api::{Error, ErrorKind, Result};
 use ktann::storage::TransactionSize;
 use ktann::storage::backend::{
     AdmissionBudget, Backend, Capabilities, CommitStart, HardLimits, Mutation, ReadOps, ReadTxn,
-    ScanLimits, ScanPage, ScanPageBuilder, WriteTxn,
+    ScanLimits, ScanPage, ScanPageBuilder, WriteTxn, add_le,
 };
 use ktann::storage::keys::KeyRange;
 
@@ -226,6 +226,7 @@ impl Backend for MemoryBackend {
             },
             protected: BTreeSet::new(),
             writes: BTreeMap::new(),
+            adds: BTreeMap::new(),
             size: TransactionSize::default(),
             #[cfg(feature = "test-support")]
             clears: Vec::new(),
@@ -348,7 +349,12 @@ pub struct MemoryWriteTxn<'a> {
     revision: u64,
     view: MemoryReadTxn,
     protected: BTreeSet<Bytes>,
+    /// Pending puts (`Some`) and deletes (`None`); an add to one of these keys
+    /// folds into the pending put.
     writes: BTreeMap<Bytes, Option<Bytes>>,
+    /// Pending adds to keys without a pending put or delete, applied in order
+    /// to the latest committed value at commit so concurrent adds accumulate.
+    adds: BTreeMap<Bytes, Vec<Bytes>>,
     size: TransactionSize,
     #[cfg(feature = "test-support")]
     clears: Vec<KeyRange>,
@@ -365,10 +371,15 @@ impl MemoryWriteTxn<'_> {
     fn stage(&mut self, key: Bytes, value: Option<Bytes>) -> Result<()> {
         let size = self.admit_point(self.size, &key, value.as_ref().map_or(0, Bytes::len))?;
         #[cfg(feature = "test-support")]
-        self.check_buffer(usize::from(!self.writes.contains_key(&key)))?;
+        self.check_buffer(usize::from(!self.is_pending(&key)))?;
         self.size = size;
         self.apply_point(key, value);
         Ok(())
+    }
+
+    #[cfg(feature = "test-support")]
+    fn is_pending(&self, key: &Bytes) -> bool {
+        self.writes.contains_key(key) || self.adds.contains_key(key)
     }
 
     /// Checks one point mutation against hard limits and the cumulative write budget.
@@ -396,7 +407,21 @@ impl MemoryWriteTxn<'_> {
         } else {
             self.view.data.remove(&key);
         }
+        self.adds.remove(&key);
         self.writes.insert(key, value);
+    }
+
+    /// Applies one add to the private view and records it for commit: folded
+    /// into a pending put or delete, otherwise queued against the latest
+    /// committed value.
+    fn apply_add(&mut self, key: Bytes, operand: Bytes) {
+        let sum = add_le(self.view.data.get(&key).map(Bytes::as_ref), &operand);
+        self.view.data.insert(key.clone(), sum.clone());
+        if let Some(pending) = self.writes.get_mut(&key) {
+            *pending = Some(sum);
+        } else {
+            self.adds.entry(key).or_default().push(operand);
+        }
     }
 }
 
@@ -433,7 +458,7 @@ impl MemoryWriteTxn<'_> {
         Ok(())
     }
 
-    fn protect(&mut self, keys: &[Bytes]) -> Result<()> {
+    fn protect_keys(&mut self, keys: &[Bytes]) -> Result<()> {
         #[cfg(feature = "test-support")]
         {
             let remaining = self.backend.control.config.max_read_set - self.protected.len();
@@ -460,8 +485,8 @@ impl MemoryWriteTxn<'_> {
                 outcome,
                 mutations: self.size.mutations(),
                 mutation_bytes: self.size.bytes(),
-                distinct_keys: self.writes.len(),
-                fingerprint: test_support::fingerprint(&self.clears, &self.writes),
+                distinct_keys: self.writes.len() + self.adds.len(),
+                fingerprint: test_support::fingerprint(&self.clears, &self.writes, &self.adds),
             },
             self.backend.control.config.max_history_entries,
         );
@@ -469,24 +494,16 @@ impl MemoryWriteTxn<'_> {
 }
 
 impl WriteTxn for MemoryWriteTxn<'_> {
-    async fn get_for_update(&mut self, key: Bytes) -> Result<Option<Bytes>> {
+    fn protect(&mut self, keys: &[Bytes]) -> Result<()> {
         #[cfg(feature = "test-support")]
         {
-            self.backend.control.count(|c| c.get_for_update += 1);
-            self.backend
-                .check_write_fault(WriteFaultPoint::GetForUpdate)?;
+            self.backend.control.count(|c| c.protect += 1);
+            self.backend.check_write_fault(WriteFaultPoint::Protect)?;
         }
-        let value = self.view.lookup(&key)?;
-        self.protect(std::slice::from_ref(&key))?;
-        Ok(value)
-    }
-
-    async fn batch_get_for_update(&mut self, keys: Vec<Bytes>) -> Result<Vec<Option<Bytes>>> {
-        #[cfg(feature = "test-support")]
-        self.backend.control.count(|c| c.batch_get_for_update += 1);
-        let values = self.view.lookup_batch(&keys)?;
-        self.protect(&keys)?;
-        Ok(values)
+        for key in keys {
+            self.view.validate_key(key)?;
+        }
+        self.protect_keys(keys)
     }
 
     async fn put(&mut self, key: Bytes, value: Bytes) -> Result<()> {
@@ -521,11 +538,12 @@ impl WriteTxn for MemoryWriteTxn<'_> {
             let (key, value_bytes) = match mutation {
                 Mutation::Put { key, value } => (key, value.len()),
                 Mutation::Delete { key } => (key, 0),
+                Mutation::Add { key, operand } => (key, operand.len()),
                 _ => return Err(Error::new(ErrorKind::Unsupported)),
             };
             size = self.admit_point(size, key, value_bytes)?;
             #[cfg(feature = "test-support")]
-            if !self.writes.contains_key(key) {
+            if !self.is_pending(key) {
                 added.insert(key);
             }
         }
@@ -536,6 +554,7 @@ impl WriteTxn for MemoryWriteTxn<'_> {
             match mutation {
                 Mutation::Put { key, value } => self.apply_point(key, Some(value)),
                 Mutation::Delete { key } => self.apply_point(key, None),
+                Mutation::Add { key, operand } => self.apply_add(key, operand),
                 _ => unreachable!("prevalidated mutation"),
             }
         }
@@ -632,6 +651,24 @@ impl WriteTxn for MemoryWriteTxn<'_> {
                 data.remove(key);
             }
         }
+        for (key, operands) in &self.adds {
+            let previous = data.get(key).cloned();
+            #[cfg(feature = "test-support")]
+            if let Some(previous) = &previous {
+                db_bytes -= key.len() + previous.len();
+            }
+            let sum = operands
+                .iter()
+                .fold(previous, |value, operand| {
+                    Some(add_le(value.as_deref(), operand))
+                })
+                .unwrap_or_default();
+            #[cfg(feature = "test-support")]
+            {
+                db_bytes += key.len() + sum.len();
+            }
+            data.insert(key.clone(), sum);
+        }
         #[cfg(feature = "test-support")]
         {
             let config = &self.backend.control.config;
@@ -641,11 +678,12 @@ impl WriteTxn for MemoryWriteTxn<'_> {
             }
             state.diagnostics.db_bytes = db_bytes;
         }
-        for key in self.writes.keys() {
+        let written = || self.writes.keys().chain(self.adds.keys());
+        for key in written() {
             state.modified.insert(key.clone(), revision);
         }
-        state.history_keys += self.writes.len();
-        state.history_bytes += self.writes.keys().map(Bytes::len).sum::<usize>();
+        state.history_keys += self.writes.len() + self.adds.len();
+        state.history_bytes += written().map(Bytes::len).sum::<usize>();
         #[cfg(feature = "test-support")]
         for range in &self.clears {
             state.history_keys += 2;
@@ -653,7 +691,7 @@ impl WriteTxn for MemoryWriteTxn<'_> {
         }
         state.history.push_back(Revision {
             number: revision,
-            keys: self.writes.keys().cloned().collect(),
+            keys: written().cloned().collect(),
             #[cfg(feature = "test-support")]
             cleared: self.clears.clone(),
         });
@@ -687,6 +725,7 @@ impl MemoryWriteTxn<'_> {
         let retained = self
             .writes
             .keys()
+            .chain(self.adds.keys())
             .filter(|key| !range_contains(range, key))
             .count();
         let bytes = range.start().len() + range.end().len();
@@ -696,6 +735,7 @@ impl MemoryWriteTxn<'_> {
         }
         self.size = self.size.with_charge(1, bytes, budget)?;
         self.writes.retain(|key, _| !range_contains(range, key));
+        self.adds.retain(|key, _| !range_contains(range, key));
         let keys: Vec<_> = self
             .view
             .data

@@ -14,13 +14,14 @@ use ktann::storage::backend::{
 use ktann::storage::keys::{self, KeyRange, LogicalKey, TreeKey};
 use ktann::storage::values::{
     ChildEntry, IndexManifest, PartitionCentroid, PartitionHeader, PartitionTransition,
-    PersistentValue, TreeManifest,
+    PersistentValue, StoredHeader, TreeManifest,
 };
 use ktann::storage::{ReadLogicalTxn, WriteLogicalTxn, tree_manifest};
 
 use crate::support::MemoryBackend;
 use crate::support::builders::{
-    create_committed_tree, id, manifest, pk, read_txn, tree_key, write_txn,
+    complete_leaf_counters, create_committed_tree, id, manifest, pk, put_seed, read_txn, tree_key,
+    write_txn,
 };
 use crate::support::topology_probe::header_of;
 
@@ -52,9 +53,9 @@ fn header_with(
     transition: PartitionTransition,
 ) -> PersistentValue {
     let parent_hint = (partition != pk(1)).then_some(pk(1));
-    PersistentValue::PartitionHeader(
+    PersistentValue::PartitionHeader(StoredHeader::from(
         PartitionHeader::new(level, count, 0, parent_hint, transition).expect("header"),
-    )
+    ))
 }
 
 fn edge(centroid: f32) -> PersistentValue {
@@ -70,9 +71,10 @@ async fn write_topology(
     mut values: Vec<(LogicalKey, PersistentValue)>,
 ) {
     crate::support::topology_probe::populate_internal_digests(&mut values);
+    complete_leaf_counters(&mut values);
     let mut txn = write_txn(backend, manifest).await;
     for (key, value) in values {
-        txn.put(key, value).await.expect("put topology");
+        put_seed(&mut txn, key, value).await;
     }
     txn.commit().await.expect("commit topology");
 }
@@ -125,8 +127,9 @@ async fn move_edge_under_new_parent(
         (edge_key_at(key, pk(6), pk(7)), edge(12.0)),
     ];
     crate::support::topology_probe::populate_internal_digests(&mut entries);
+    complete_leaf_counters(&mut entries);
     for (key, value) in entries {
-        txn.put(key, value).await.expect("put moved topology");
+        put_seed(&mut txn, key, value).await;
     }
     txn.commit().await.expect("commit move");
 }
@@ -580,15 +583,16 @@ async fn a_concurrent_leaf_header_change_conflicts() {
         .await
         .expect("write route");
 
-    // A concurrent mutation commits a new count on the routed leaf.
+    // A concurrent topology transition rewrites the routed leaf's structure.
+    // (Membership changes only add to its Leaf Counter and never conflict.)
     let mut concurrent = write_txn(&backend, &manifest).await;
     concurrent
         .put(
             header_key_at(&key, pk(2)),
-            PersistentValue::PartitionHeader(
+            PersistentValue::PartitionHeader(StoredHeader::from(
                 PartitionHeader::new(1, 1, 1, Some(pk(1)), PartitionTransition::Ready)
                     .expect("header"),
-            ),
+            )),
         )
         .await
         .expect("put header");
@@ -847,6 +851,14 @@ impl<T: ReadOps> ReadOps for RecordingTxn<T> {
 impl<T: ReadTxn> ReadTxn for RecordingTxn<T> {}
 
 impl<T: WriteTxn> WriteTxn for RecordingTxn<T> {
+    fn protect(&mut self, keys: &[Bytes]) -> Result<()> {
+        self.locked_keys
+            .lock()
+            .expect("locked log lock")
+            .extend(keys.iter().cloned());
+        self.inner.protect(keys)
+    }
+
     async fn get_for_update(&mut self, key: Bytes) -> Result<Option<Bytes>> {
         self.read_keys
             .lock()
@@ -1290,7 +1302,7 @@ async fn a_drain_redirect_survives_edges_moved_to_different_parents() {
     drain_txn
         .put(
             header_key_at(&key, pk(3)),
-            PersistentValue::PartitionHeader(
+            PersistentValue::PartitionHeader(StoredHeader::from(
                 PartitionHeader::new(
                     1,
                     1,
@@ -1302,7 +1314,7 @@ async fn a_drain_redirect_survives_edges_moved_to_different_parents() {
                     },
                 )
                 .expect("updated draining header"),
-            ),
+            )),
         )
         .await
         .expect("update source header");
@@ -1334,9 +1346,10 @@ async fn multi_tree_batch_mutate_coalesces_root_and_tree_manifest_reads() {
         .await
         .expect("create");
 
-    // Cold-start batch creating 6 distinct trees: coalesces all 6 Header(ROOT)
-    // checks into 1 plain `batch_get` and all 6 absent TreeManifest locks into
-    // 1 `batch_get_for_update`, with zero per-tree sequential `get` calls.
+    // Cold-start batch creating 6 distinct trees: coalesces all 6 root views
+    // into 1 plain `batch_get`, all 6 absent Tree Manifests into 1 protected
+    // `batch_get`, and all Record/Location reads into 1 protected `batch_get`,
+    // with zero per-tree sequential `get` calls.
     let cold_batch: Vec<Mutation> = (0_i64..6)
         .map(|tenant| {
             Mutation::Insert(
@@ -1352,22 +1365,20 @@ async fn multi_tree_batch_mutate_coalesces_root_and_tree_manifest_reads() {
     backend.reset_operation_counts();
     index.batch_mutate(cold_batch).await.expect("cold batch");
     let cold_counts = backend.operation_counts();
+    // The only point read validates the Manifest.
     assert_eq!(
-        cold_counts.get, 0,
+        cold_counts.get, 1,
         "expected batched root reads, got {cold_counts:?}"
     );
     assert_eq!(
-        cold_counts.batch_get, 1,
-        "expected 1 batched root read, got {cold_counts:?}"
+        cold_counts.batch_get, 3,
+        "expected root, Tree Manifest, and record batches, got {cold_counts:?}"
     );
-    // Only the Manifest read uses individual `get_for_update`.
-    assert_eq!(
-        cold_counts.get_for_update, 1,
-        "expected coalesced TreeManifest locks, got {cold_counts:?}"
-    );
+    // Missing Tree Manifests are protected in one coalesced warm batch.
 
     // Steady-state batch across all 6 existing trees: 1 plain `batch_get` for
-    // all 6 root Headers and zero individual `get` calls.
+    // all 6 root views, 1 protected Record/Location `batch_get`, and zero
+    // individual `get` calls.
     let warm_batch: Vec<Mutation> = (0_i64..6)
         .map(|tenant| {
             Mutation::Insert(
@@ -1384,16 +1395,12 @@ async fn multi_tree_batch_mutate_coalesces_root_and_tree_manifest_reads() {
     index.batch_mutate(warm_batch).await.expect("warm batch");
     let warm_counts = backend.operation_counts();
     assert_eq!(
-        warm_counts.get, 0,
+        warm_counts.get, 1,
         "expected batched root reads, got {warm_counts:?}"
     );
     assert_eq!(
-        warm_counts.batch_get, 1,
-        "expected 1 batched root read, got {warm_counts:?}"
-    );
-    assert_eq!(
-        warm_counts.get_for_update, 1,
-        "expected only Manifest get_for_update, got {warm_counts:?}"
+        warm_counts.batch_get, 2,
+        "expected root and record batches, got {warm_counts:?}"
     );
 
     runtime.shutdown().await.expect("shutdown");

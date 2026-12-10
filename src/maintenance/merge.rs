@@ -701,7 +701,7 @@ enum Attempt {
 ///
 /// Warms source authority, distinct planned target metadata, and the active
 /// candidate prefix (`planned_targets.len()`) in one coalesced
-/// `warm_for_update` RTT so revalidation, candidate checks, and relocation
+/// snapshot RTT so revalidation, candidate checks, and relocation
 /// execute from `txn.read_cache` with zero `VectorRecord` reads, zero FWHT,
 /// and zero redundant header re-decoding.
 async fn drain_attempt<T: WriteTxn>(
@@ -726,7 +726,7 @@ async fn drain_attempt<T: WriteTxn>(
                 manifest,
                 tree_key,
                 source,
-                WarmTargets::Primary(&distinct_targets),
+                WarmTargets(&distinct_targets),
                 WarmCandidates::Leaf(&ids[..active_len]),
             )
             .await?;
@@ -737,7 +737,7 @@ async fn drain_attempt<T: WriteTxn>(
                 manifest,
                 tree_key,
                 source,
-                WarmTargets::Primary(&distinct_targets),
+                WarmTargets(&distinct_targets),
                 WarmCandidates::Child(&children[..active_len]),
             )
             .await?;
@@ -745,7 +745,11 @@ async fn drain_attempt<T: WriteTxn>(
     }
 
     // Revalidate the durable state before moving anything (served from cache).
-    let Some(source_header) = topology::header_for_update(txn, index, tree_key, source).await?
+    // Only structure is fenced: the batch protects every entry it moves, and
+    // counts move commutatively.
+    let Some(source_header) =
+        topology::header_for_update(txn, index, tree_key, source, topology::Fence::Structure)
+            .await?
     else {
         return Ok(Attempt::Done(DrainOutcome::SourceAdvanced));
     };

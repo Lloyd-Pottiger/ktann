@@ -19,12 +19,13 @@ use ktann::runtime::Runtime;
 use ktann::storage::backend::{Backend, ScanLimits, WriteTxn};
 use ktann::storage::keys::{self, LogicalKey, TreeKey};
 use ktann::storage::values::{
-    DrainHeader, IndexLifecycle, PartitionHeader, PartitionSynopsis, PartitionTransition,
-    PersistentValue, RecordLocation,
+    IndexLifecycle, PartitionHeader, PartitionSynopsis, PartitionTransition, PersistentValue,
+    RecordLocation,
 };
 use ktann::storage::{LogicalRange, ReadLogicalTxn, WriteLogicalTxn};
 use tokio_util::sync::CancellationToken;
 
+use crate::support::builders::header_entries;
 use crate::support::{MemoryBackend, TestConfig};
 
 fn shared_backend(config: TestConfig) -> MemoryBackend {
@@ -439,15 +440,11 @@ async fn a_draining_root_split_stays_searchable_with_exact_membership() {
     );
     let header = |partition, count, transition| {
         let parent_hint = (partition != pk(1)).then_some(pk(1));
-        (
-            LogicalKey::Header {
-                index: iid,
-                tree_key: key.clone(),
-                partition,
-            },
-            PersistentValue::PartitionHeader(
-                PartitionHeader::new(1, count, 7, parent_hint, transition).expect("header"),
-            ),
+        header_entries(
+            iid,
+            &key,
+            partition,
+            PartitionHeader::new(1, count, 7, parent_hint, transition).expect("header"),
         )
     };
     let synopsis = |partition, row: &Row| {
@@ -455,14 +452,14 @@ async fn a_draining_root_split_stays_searchable_with_exact_membership() {
         synopsis
             .expand(&manifest, &[row.3.map(Value::I64).unwrap_or(Value::Null)])
             .expect("expand synopsis");
-        (
+        vec![(
             LogicalKey::Synopsis {
                 index: iid,
                 tree_key: key.clone(),
                 partition,
             },
             PersistentValue::PartitionSynopsis(synopsis),
-        )
+        )]
     };
     let writes = [
         header(
@@ -479,46 +476,14 @@ async fn a_draining_root_split_stays_searchable_with_exact_membership() {
             PartitionTransition::ReceivingSplit { source: pk(1) },
         ),
         synopsis(pk(2), &rows[0]),
-        (
-            LogicalKey::DrainHeader {
-                index: iid,
-                tree_key: key.clone(),
-                partition: pk(2),
-            },
-            PersistentValue::DrainHeader(DrainHeader::empty(pk(1))),
-        ),
-        (
-            LogicalKey::DrainSynopsis {
-                index: iid,
-                tree_key: key.clone(),
-                partition: pk(2),
-            },
-            PersistentValue::PartitionSynopsis(PartitionSynopsis::empty(&manifest)),
-        ),
         header(
             pk(3),
             1,
             PartitionTransition::ReceivingSplit { source: pk(1) },
         ),
         synopsis(pk(3), &rows[2]),
-        (
-            LogicalKey::DrainHeader {
-                index: iid,
-                tree_key: key.clone(),
-                partition: pk(3),
-            },
-            PersistentValue::DrainHeader(DrainHeader::empty(pk(1))),
-        ),
-        (
-            LogicalKey::DrainSynopsis {
-                index: iid,
-                tree_key: key.clone(),
-                partition: pk(3),
-            },
-            PersistentValue::PartitionSynopsis(PartitionSynopsis::empty(&manifest)),
-        ),
     ];
-    for (key, value) in writes {
+    for (key, value) in writes.into_iter().flatten() {
         txn.put(key, value).await.expect("write topology");
     }
     // Split targets inherit the source's `LeafCenter`, so moved entries stay valid.
@@ -586,9 +551,9 @@ async fn a_draining_root_split_stays_searchable_with_exact_membership() {
     assert_eq!(outcome.usage.visited_leaf_entries, 3);
     assert_no_budget_exhaustion(&outcome);
 
-    // Level-1 ReceivingSplit targets are treated as conservative MayMatch on
-    // search (skipping DrainSynopsis reads) and filtered exactly via their leaf
-    // bodies; the DrainingSplit root still prunes via its PartitionSynopsis.
+    // Level-1 ReceivingSplit targets prune with their own Synopsis exactly
+    // like Ready leaves, and the DrainingSplit root prunes via its
+    // PartitionSynopsis, so only the target holding score 2 is scanned.
     let request = search_request(10).with_predicate(Predicate::Compare {
         field: FieldId(1),
         op: CompareOp::Eq,
@@ -600,12 +565,11 @@ async fn a_draining_root_split_stays_searchable_with_exact_membership() {
         brute_force(&rows, 0.0, 10, |row| row.3 == Some(2))
     );
     assert_eq!(outcome.usage.visited_partitions, 3);
-    assert_eq!(outcome.usage.visited_leaf_entries, 3);
+    assert_eq!(outcome.usage.visited_leaf_entries, 1);
     assert_no_budget_exhaustion(&outcome);
 
-    // Querying a score outside the DrainingSplit root's monotonic Synopsis
-    // (`[1, 3]`) still prunes the root without charging its entry (leaving
-    // only the two conservatively-scanned ReceivingSplit targets).
+    // Querying a score outside every Synopsis prunes the root and both
+    // targets without charging any entry.
     let root_pruned = index
         .search(search_request(10).with_predicate(Predicate::Compare {
             field: FieldId(1),
@@ -616,7 +580,7 @@ async fn a_draining_root_split_stays_searchable_with_exact_membership() {
         .expect("root pruned search");
     assert!(root_pruned.hits.is_empty());
     assert_eq!(root_pruned.usage.visited_partitions, 3);
-    assert_eq!(root_pruned.usage.visited_leaf_entries, 2);
+    assert_eq!(root_pruned.usage.visited_leaf_entries, 0);
     assert_no_budget_exhaustion(&root_pruned);
     runtime.shutdown().await.expect("shutdown");
 }
@@ -661,18 +625,16 @@ async fn inconsistent_persistent_state_fails_closed() {
             backend.hard_limits(),
             backend.admission_budget(),
         );
-        txn.put(
-            LogicalKey::Header {
-                index: iid,
-                tree_key: key.clone(),
-                partition: pk(1),
-            },
-            PersistentValue::PartitionHeader(
-                PartitionHeader::new(1, 3, 9, None, PartitionTransition::Ready).expect("header"),
-            ),
-        )
-        .await
-        .expect("write mismatched header");
+        for (entry_key, value) in crate::support::builders::header_entries(
+            iid,
+            &key,
+            pk(1),
+            PartitionHeader::new(1, 3, 9, None, PartitionTransition::Ready).expect("header"),
+        ) {
+            txn.put(entry_key, value)
+                .await
+                .expect("write mismatched header");
+        }
         txn.commit().await.expect("commit mismatch");
     }
     let error = index
@@ -829,15 +791,11 @@ async fn a_duplicate_record_id_across_partitions_fails_closed() {
     );
     let header = |partition, count, transition| {
         let parent_hint = (partition != pk(1)).then_some(pk(1));
-        (
-            LogicalKey::Header {
-                index: iid,
-                tree_key: key.clone(),
-                partition,
-            },
-            PersistentValue::PartitionHeader(
-                PartitionHeader::new(1, count, 7, parent_hint, transition).expect("header"),
-            ),
+        header_entries(
+            iid,
+            &key,
+            partition,
+            PartitionHeader::new(1, count, 7, parent_hint, transition).expect("header"),
         )
     };
     let synopsis = |partition, row: &Row| {
@@ -845,14 +803,14 @@ async fn a_duplicate_record_id_across_partitions_fails_closed() {
         synopsis
             .expand(&manifest, &[row.3.map(Value::I64).unwrap_or(Value::Null)])
             .expect("expand synopsis");
-        (
+        vec![(
             LogicalKey::Synopsis {
                 index: iid,
                 tree_key: key.clone(),
                 partition,
             },
             PersistentValue::PartitionSynopsis(synopsis),
-        )
+        )]
     };
     let writes = [
         header(
@@ -869,46 +827,14 @@ async fn a_duplicate_record_id_across_partitions_fails_closed() {
             PartitionTransition::ReceivingSplit { source: pk(1) },
         ),
         synopsis(pk(2), &rows[0]),
-        (
-            LogicalKey::DrainHeader {
-                index: iid,
-                tree_key: key.clone(),
-                partition: pk(2),
-            },
-            PersistentValue::DrainHeader(DrainHeader::empty(pk(1))),
-        ),
-        (
-            LogicalKey::DrainSynopsis {
-                index: iid,
-                tree_key: key.clone(),
-                partition: pk(2),
-            },
-            PersistentValue::PartitionSynopsis(PartitionSynopsis::empty(&manifest)),
-        ),
         header(
             pk(3),
             1,
             PartitionTransition::ReceivingSplit { source: pk(1) },
         ),
         synopsis(pk(3), &rows[2]),
-        (
-            LogicalKey::DrainHeader {
-                index: iid,
-                tree_key: key.clone(),
-                partition: pk(3),
-            },
-            PersistentValue::DrainHeader(DrainHeader::empty(pk(1))),
-        ),
-        (
-            LogicalKey::DrainSynopsis {
-                index: iid,
-                tree_key: key.clone(),
-                partition: pk(3),
-            },
-            PersistentValue::PartitionSynopsis(PartitionSynopsis::empty(&manifest)),
-        ),
     ];
-    for (key, value) in writes {
+    for (key, value) in writes.into_iter().flatten() {
         txn.put(key, value).await.expect("write topology");
     }
     // The stray copy of "a" in pk=2: no delete at the root, no Location
@@ -1231,12 +1157,12 @@ async fn compound_string_numeric_tree_key_insert_get_search() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn receiving_split_leaf_merges_drain_sidecars_for_search_and_cache() {
+async fn receiving_split_leaf_serves_drained_and_foreground_entries_without_stale_cache() {
     let backend = shared_backend(TestConfig::default());
     let runtime = make_runtime(backend.clone());
     let index = runtime
         .create_index(
-            "sidecar-search",
+            "receiving-split-search",
             config()
                 .without_local_graph()
                 .with_leaf_partition_entries(1, 2)
@@ -1262,9 +1188,9 @@ async fn receiving_split_leaf_merges_drain_sidecars_for_search_and_cache() {
         .expect("expose");
 
     // Warm the cache on the freshly exposed empty targets, then drain one batch
-    // (advancing DrainHeader/DrainSynopsis only) and insert a foreground record
-    // (advancing primary Header/Synopsis only). Every search must reflect both
-    // unfiltered and filtered results without stale cache hits.
+    // and insert a foreground record, each advancing the target's Leaf Counter
+    // and Synopsis. Every search must reflect both unfiltered and filtered
+    // results without stale cache hits.
     let exact = || {
         search_request(10).with_options(
             SearchOptions::default().with_routing_mode(ktann::api::RoutingMode::Exact),
@@ -1279,7 +1205,7 @@ async fn receiving_split_leaf_merges_drain_sidecars_for_search_and_cache() {
     let after_drain = index.search(exact()).await.expect("after drain");
     assert_eq!(after_drain.hits.len(), 4);
 
-    // Filtered search must find a record whose synopsis lives only in DrainSynopsis.
+    // Filtered search must find a record the drain added to the target Synopsis.
     let filtered = index
         .search(exact().with_predicate(Predicate::Compare {
             field: FieldId(1),
@@ -1291,8 +1217,8 @@ async fn receiving_split_leaf_merges_drain_sidecars_for_search_and_cache() {
     assert_eq!(filtered.hits.len(), 1);
     assert_eq!(filtered.hits[0].id().as_ref(), b"a");
 
-    // Foreground insert into a ReceivingSplit target updates primary Header/Synopsis
-    // and must invalidate the cached ReceivingSplit body too.
+    // Foreground insert into a ReceivingSplit target advances its Leaf Counter
+    // epoch and must invalidate the cached ReceivingSplit body and Synopsis.
     let extra = (b"e".to_vec(), 0.5, 1, Some(50));
     index
         .insert(record(&extra))
@@ -1310,7 +1236,7 @@ async fn receiving_split_leaf_merges_drain_sidecars_for_search_and_cache() {
     assert_eq!(after_insert.hits[0].id().as_ref(), b"e");
 
     // Finish draining and complete the split; promoted Ready leaves must serve
-    // all 5 records and honor filters after sidecar folding.
+    // all 5 records and honor filters after promotion.
     while matches!(
         ktann::maintenance::split::drain_batch(&backend, &manifest, &key, pk(1), &retry)
             .await
@@ -1970,7 +1896,7 @@ async fn warm_record_cache_skips_kv_record_reads_and_invalidates_on_mutations() 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn receiving_split_and_draining_split_leaves_bypass_record_cache() {
+async fn split_transition_leaves_serve_reranking_from_the_record_cache() {
     let (backend, runtime, index) = setup().await;
     let rows: Vec<Row> = vec![
         (b"a".to_vec(), 1.0, 7, Some(1)),
@@ -2000,7 +1926,7 @@ async fn receiving_split_and_draining_split_leaves_bypass_record_cache() {
     };
 
     // Place root (pk(1)) into DrainingSplit with ReceivingSplit targets pk(2)
-    // and pk(3): all 3 leaves are non-Ready and must bypass record caching.
+    // and pk(3): all 3 leaves are in transition states.
     let mut write = WriteLogicalTxn::for_index(
         backend.begin_write().await.expect("write"),
         &manifest,
@@ -2070,60 +1996,38 @@ async fn receiving_split_and_draining_split_leaves_bypass_record_cache() {
             entry_c.into_value(),
         )
         .expect("put c");
-    mutations
-        .put(
-            LogicalKey::Header {
-                index: iid,
-                tree_key: key.clone(),
-                partition: pk(1),
+    for (entry_key, value) in crate::support::builders::header_entries(
+        iid,
+        &key,
+        pk(1),
+        PartitionHeader::new(
+            1,
+            1,
+            10,
+            None,
+            PartitionTransition::DrainingSplit {
+                left: pk(2),
+                right: pk(3),
             },
-            PersistentValue::PartitionHeader(
-                PartitionHeader::new(
-                    1,
-                    1,
-                    10,
-                    None,
-                    PartitionTransition::DrainingSplit {
-                        left: pk(2),
-                        right: pk(3),
-                    },
-                )
-                .expect("header"),
-            ),
         )
-        .expect("root header");
+        .expect("header"),
+    ) {
+        mutations.put(entry_key, value).expect("root header");
+    }
     for (target, val) in [(pk(2), 2_i64), (pk(3), 3_i64)] {
         let mut syn = PartitionSynopsis::empty(&manifest);
         syn.expand(&manifest, &[Value::I64(val)]).expect("expand");
-        mutations
-            .put(
-                LogicalKey::Header {
-                    index: iid,
-                    tree_key: key.clone(),
-                    partition: target,
-                },
-                PersistentValue::PartitionHeader(
-                    PartitionHeader::new(
-                        1,
-                        0,
-                        1,
-                        Some(pk(1)),
-                        PartitionTransition::ReceivingSplit { source: pk(1) },
-                    )
-                    .expect("header"),
-                ),
-            )
-            .expect("target header");
-        mutations
-            .put(
-                LogicalKey::DrainHeader {
-                    index: iid,
-                    tree_key: key.clone(),
-                    partition: target,
-                },
-                PersistentValue::DrainHeader(DrainHeader::new(pk(1), 1, 1)),
-            )
-            .expect("drain header");
+        let header = PartitionHeader::new(
+            1,
+            1,
+            1,
+            Some(pk(1)),
+            PartitionTransition::ReceivingSplit { source: pk(1) },
+        )
+        .expect("header");
+        for (entry_key, value) in header_entries(iid, &key, target, header) {
+            mutations.put(entry_key, value).expect("target view");
+        }
         mutations
             .put(
                 LogicalKey::Synopsis {
@@ -2131,25 +2035,16 @@ async fn receiving_split_and_draining_split_leaves_bypass_record_cache() {
                     tree_key: key.clone(),
                     partition: target,
                 },
-                PersistentValue::PartitionSynopsis(PartitionSynopsis::empty(&manifest)),
-            )
-            .expect("target syn");
-        mutations
-            .put(
-                LogicalKey::DrainSynopsis {
-                    index: iid,
-                    tree_key: key.clone(),
-                    partition: target,
-                },
                 PersistentValue::PartitionSynopsis(syn),
             )
-            .expect("drain syn");
+            .expect("target syn");
     }
     write.apply(mutations).await.expect("apply");
     write.commit().await.expect("commit");
 
-    // Warm leaf bodies on first search, then assert second search STILL issues
-    // the rerank batch_get for all 3 records because every leaf is non-Ready.
+    // Warm leaf bodies and record vectors on the first search. Record vectors
+    // are validated against their leaf's epoch, which every membership change
+    // advances, so leaves in transition states share the record cache.
     let req = || {
         SearchRequest::new([0.0_f32], 3)
             .unwrap()
@@ -2165,13 +2060,13 @@ async fn receiving_split_and_draining_split_leaves_bypass_record_cache() {
     backend.reset_operation_counts();
     let second = index.search(req()).await.expect("second search");
     assert_eq!(hit_parts(&second), brute_force(&rows, 0.0, 3, |_| true));
-    // Startup [Manifest, TreeManifest, root Header](1 batch_get) + root State(1 get)
-    // + targets Header batch(1 batch_get) + targets DrainHeader batch(1 batch_get)
-    // + rerank Record batch(1 batch_get) => 4 batch_gets (the 4th is records).
+    // Startup [Manifest, TreeManifest, root Header, root Leaf Counter]
+    // (1 batch_get) + targets' Leaf Counter batch (1 batch_get); every rerank
+    // vector is a record cache hit.
     assert_eq!(
         backend.operation_counts().batch_get,
-        4,
-        "DrainingSplit and ReceivingSplit leaves must bypass record cache"
+        2,
+        "transition-state leaves serve reranking from the record cache"
     );
 
     runtime.shutdown().await.expect("shutdown");

@@ -83,7 +83,7 @@ use crate::storage::backend::{ScanLimits, WriteTxn};
 use crate::storage::keys::{LogicalKey, MAX_TREE_KEY_BYTES, TreeKey};
 use crate::storage::values::{
     GRAPH_MIN_NODES, IndexManifest, PartitionCentroid, PartitionHeader, PartitionState,
-    PartitionTransition, PersistentValue, expect_centroid, expect_header,
+    PartitionTransition, PersistentValue, expect_centroid, expect_stored_header,
 };
 use crate::storage::{LogicalReader, WriteLogicalTxn, topology, tree_manifest};
 
@@ -315,15 +315,12 @@ async fn ensure_tree<T: WriteTxn>(
 ) -> Result<PartitionKey> {
     let index = txn.require_manifest()?.logical_index_id();
     let root = PartitionKey::ROOT;
-    let root_header = expect_header(
-        txn.get(LogicalKey::Header {
-            index,
-            tree_key: tree_key.clone(),
-            partition: root,
-        })
-        .await?,
-    )?;
-    if root_header.is_some() {
+    // One batch reads the root's complete view; the descent then reuses it
+    // from the transaction-local cache.
+    if topology::read_header_opt(txn, index, tree_key, root)
+        .await?
+        .is_some()
+    {
         return Ok(root);
     }
     match tree_manifest::create_tree(txn, tree_key, first).await? {
@@ -584,11 +581,10 @@ async fn resolve_wave_hops<R: LogicalReader>(
     let mut child_level = None;
     let mut bodies = WaveBodies::default();
     // Read the complete current wave plain (`Snapshot`) before doing any
-    // routing work. Keeping all descent authority reads unlocked avoids
-    // locking unchosen beam siblings as well as `DrainingSplit` / `Merging`
-    // sources before redirect (preserving ADR 0014 `DrainHeader` conflict
-    // isolation); only the final chosen target `Header`s are locked later
-    // in the caller's combined `warm_for_update` batch.
+    // routing work. Keeping all descent authority reads unprotected avoids
+    // conflicting on unchosen beam siblings and on `DrainingSplit` / `Merging`
+    // sources before redirect; only the final chosen targets' structural
+    // `Header`s are protected later by write-route validation.
     let partitions: Vec<PartitionKey> = wave.keys().copied().collect();
     let mut headers: HashMap<PartitionKey, PartitionHeader> =
         read_routing_header_batch(reader, manifest.logical_index_id(), tree_key, &partitions)
@@ -975,7 +971,9 @@ async fn drain_redirect<R: LogicalReader>(
     let read_target = |partition, centroid, header| -> Result<DrainTarget> {
         let centroid =
             expect_centroid(centroid)?.ok_or_else(|| Error::new(ErrorKind::Corruption))?;
-        let header = expect_header(header)?.ok_or_else(|| Error::new(ErrorKind::Corruption))?;
+        // Only the structure is checked, so the `Header` alone suffices.
+        let header =
+            expect_stored_header(header)?.ok_or_else(|| Error::new(ErrorKind::Corruption))?;
         if header.level() != 1
             || !matches!(
                 header.transition(),
@@ -1047,26 +1045,11 @@ async fn split_family_bodies<R: LogicalReader>(
         return Err(Error::new(ErrorKind::Corruption));
     }
     let index = manifest.logical_index_id();
-    let mut values = reader
-        .batch_get(
-            targets
-                .map(|target| LogicalKey::Header {
-                    index,
-                    tree_key: tree_key.clone(),
-                    partition: target,
-                })
-                .into(),
-        )
-        .await?
-        .into_iter();
+    let headers = topology::read_headers(reader, index, tree_key, &targets).await?;
     let mut bodies = Vec::with_capacity(3);
     bodies.push((source, source_header));
-    for target in targets {
-        let Some(value) = values.next() else {
-            // The typed batch read returns exactly one value per input key.
-            return Err(Error::new(ErrorKind::Backend));
-        };
-        let header = expect_header(value)?.ok_or_else(|| Error::new(ErrorKind::Corruption))?;
+    for (target, header) in targets.into_iter().zip(headers) {
+        let header = header.ok_or_else(|| Error::new(ErrorKind::Corruption))?;
         if header.level() != level
             || !matches!(
                 header.transition(),
@@ -1479,21 +1462,9 @@ pub(crate) async fn select_merge_targets<R: LogicalReader>(
             let distinct: Vec<PartitionKey> = distinct_candidates.into_iter().collect();
             let mut headers = HashMap::with_capacity(distinct.len());
             for chunk in distinct.chunks(MERGE_HEADER_BATCH_LIMIT) {
-                let keys: Vec<LogicalKey> = chunk
-                    .iter()
-                    .map(|&partition| LogicalKey::Header {
-                        index,
-                        tree_key: tree_key.clone(),
-                        partition,
-                    })
-                    .collect();
-                let values = reader.batch_get(keys).await?;
-                if values.len() != chunk.len() {
-                    return Err(Error::new(ErrorKind::Backend));
-                }
-                for (&partition, value) in chunk.iter().zip(values) {
-                    let header =
-                        expect_header(value)?.ok_or_else(|| Error::new(ErrorKind::Corruption))?;
+                let values = topology::read_headers(reader, index, tree_key, chunk).await?;
+                for (&partition, header) in chunk.iter().zip(values) {
+                    let header = header.ok_or_else(|| Error::new(ErrorKind::Corruption))?;
                     if header.level() != target_level {
                         return Err(Error::new(ErrorKind::Corruption));
                     }
@@ -1839,56 +1810,28 @@ pub(crate) async fn validate_routes_for_write<T: WriteTxn>(
     Ok(())
 }
 
-/// Reads one visited partition's authoritative Header.
+/// Reads one visited partition's authoritative view (its `Header` with, for a
+/// leaf, its adjacent `LeafCounter`).
 async fn read_routing_header<R: LogicalReader>(
     reader: &mut R,
     index: LogicalIndexId,
     tree_key: &TreeKey,
     partition: PartitionKey,
 ) -> Result<PartitionHeader> {
-    expect_header(
-        reader
-            .get(LogicalKey::Header {
-                index,
-                tree_key: tree_key.clone(),
-                partition,
-            })
-            .await?,
-    )?
-    .ok_or_else(|| Error::new(ErrorKind::Corruption))
+    topology::read_header(reader, index, tree_key, partition).await
 }
 
-/// Reads authoritative Headers for one distinct partition wave in one batch.
+/// Reads authoritative views for one distinct partition wave in one batch.
 async fn read_routing_header_batch<R: LogicalReader>(
     reader: &mut R,
     index: LogicalIndexId,
     tree_key: &TreeKey,
     partitions: &[PartitionKey],
 ) -> Result<Vec<PartitionHeader>> {
-    match partitions {
-        [] => return Ok(Vec::new()),
-        &[partition] => {
-            return Ok(vec![
-                read_routing_header(reader, index, tree_key, partition).await?,
-            ]);
-        }
-        _ => {}
-    }
-    let header_keys: Vec<LogicalKey> = partitions
-        .iter()
-        .map(|&partition| LogicalKey::Header {
-            index,
-            tree_key: tree_key.clone(),
-            partition,
-        })
-        .collect();
-    let header_values = reader.batch_get(header_keys).await?;
-    if header_values.len() != partitions.len() {
-        return Err(Error::new(ErrorKind::Backend));
-    }
-    header_values
+    topology::read_headers(reader, index, tree_key, partitions)
+        .await?
         .into_iter()
-        .map(|value| expect_header(value)?.ok_or_else(|| Error::new(ErrorKind::Corruption)))
+        .map(|header| header.ok_or_else(|| Error::new(ErrorKind::Corruption)))
         .collect()
 }
 
@@ -2045,23 +1988,25 @@ mod tests {
         ];
         let root_body =
             InternalBody::try_from_child_entries(&root_children, 1, &|| Ok(())).expect("root body");
-        put(
-            keys::header_key(index, &tree, pk(1)),
-            PersistentValue::PartitionHeader(
-                PartitionHeader::new_internal(
-                    3,
-                    2,
-                    1,
-                    None,
-                    PartitionTransition::Ready,
-                    2,
-                    0,
-                    0,
-                    root_body.child_digest(),
-                )
-                .expect("root header"),
-            ),
-        );
+        for (key, value) in crate::storage::topology::header_entries(
+            index,
+            &tree,
+            pk(1),
+            PartitionHeader::new_internal(
+                3,
+                2,
+                1,
+                None,
+                PartitionTransition::Ready,
+                2,
+                0,
+                0,
+                root_body.child_digest(),
+            )
+            .expect("root header"),
+        ) {
+            put(keys::encode_key(&key).expect("key"), value);
+        }
         for (child, entry) in root_children {
             put(
                 keys::child_entry_key(index, &tree, pk(1), child),
@@ -2114,20 +2059,24 @@ mod tests {
             .expect("build graph")
             .records;
 
-            put(
-                keys::header_key(index, &tree, parent),
-                PersistentValue::PartitionHeader(header),
-            );
-            let leaf_header = PersistentValue::PartitionHeader(
+            for (key, value) in
+                crate::storage::topology::header_entries(index, &tree, parent, header)
+            {
+                put(keys::encode_key(&key).expect("key"), value);
+            }
+            let leaf_header =
                 PartitionHeader::new(1, 0, 1, Some(parent), PartitionTransition::Ready)
-                    .expect("leaf header"),
-            );
+                    .expect("leaf header");
             for (child, entry) in children {
                 put(
                     keys::child_entry_key(index, &tree, parent, child),
                     PersistentValue::ChildEntry(entry),
                 );
-                put(keys::header_key(index, &tree, child), leaf_header.clone());
+                for (key, value) in
+                    crate::storage::topology::header_entries(index, &tree, child, leaf_header)
+                {
+                    put(keys::encode_key(&key).expect("key"), value);
+                }
             }
             put(
                 keys::graph_descriptor_key(index, &tree, parent),
@@ -2242,12 +2191,14 @@ mod tests {
         let mut children = Vec::new();
         let source = pk(10);
         let root_header = PartitionHeader::new(2, 64, 4, None, PartitionTransition::Ready).unwrap();
-        data.insert(
-            keys::header_key(index, &tree, pk(1)),
-            codec
-                .encode(&PersistentValue::PartitionHeader(root_header))
-                .unwrap(),
-        );
+        for (key, value) in
+            crate::storage::topology::header_entries(index, &tree, pk(1), root_header)
+        {
+            data.insert(
+                keys::encode_key(&key).unwrap(),
+                codec.encode(&value).unwrap(),
+            );
+        }
         for i in 0..64_u64 {
             let leaf = pk(10 + i);
             let entry = ChildEntry::new(vec![i as f32]);
@@ -2261,36 +2212,42 @@ mod tests {
             } else {
                 PartitionTransition::Ready
             };
-            data.insert(
-                keys::header_key(index, &tree, leaf),
-                codec
-                    .encode(&PersistentValue::PartitionHeader(
-                        PartitionHeader::new(1, 2, 1, Some(pk(1)), transition).unwrap(),
-                    ))
-                    .unwrap(),
-            );
+            for (key, value) in crate::storage::topology::header_entries(
+                index,
+                &tree,
+                leaf,
+                PartitionHeader::new(1, 2, 1, Some(pk(1)), transition).unwrap(),
+            ) {
+                data.insert(
+                    keys::encode_key(&key).unwrap(),
+                    codec.encode(&value).unwrap(),
+                );
+            }
         }
 
         let root_body = InternalBody::try_from_child_entries(&children, 1, &|| Ok(())).unwrap();
-        data.insert(
-            keys::header_key(index, &tree, pk(1)),
-            codec
-                .encode(&PersistentValue::PartitionHeader(
-                    PartitionHeader::new_internal(
-                        2,
-                        children.len() as u32,
-                        4,
-                        None,
-                        PartitionTransition::Ready,
-                        children.len() as u64,
-                        0,
-                        0,
-                        root_body.child_digest(),
-                    )
-                    .unwrap(),
-                ))
-                .unwrap(),
-        );
+        for (key, value) in crate::storage::topology::header_entries(
+            index,
+            &tree,
+            pk(1),
+            PartitionHeader::new_internal(
+                2,
+                children.len() as u32,
+                4,
+                None,
+                PartitionTransition::Ready,
+                children.len() as u64,
+                0,
+                0,
+                root_body.child_digest(),
+            )
+            .unwrap(),
+        ) {
+            data.insert(
+                keys::encode_key(&key).unwrap(),
+                codec.encode(&value).unwrap(),
+            );
+        }
         let cache = PartitionCache::new(1 << 20);
         cache.install(
             CacheKey::new(index, tree.clone(), pk(1), PartitionKind::Internal),
@@ -2324,10 +2281,11 @@ mod tests {
         .expect("ready target found");
         assert_eq!(targets.len(), 1);
         assert_eq!(targets[0].partition, pk(11));
-        // Root header (1) + top-K (16) leaf headers = 17 total point reads.
+        // Root view (1) + top-K (16) leaf views = 17 views, each read as its
+        // `Header` and `LeafCounter` pair.
         assert_eq!(
             read_keys.lock().unwrap().len(),
-            1 + super::MERGE_TARGET_TOP_K
+            2 * (1 + super::MERGE_TARGET_TOP_K)
         );
 
         // Case 2: All top-16 nearest peers (pk(11)..=pk(26)) are non-Ready;
@@ -2335,15 +2293,17 @@ mod tests {
         let mut fallback_data = data.clone();
         for i in 1..=super::MERGE_TARGET_TOP_K as u64 {
             let leaf = pk(10 + i);
-            fallback_data.insert(
-                keys::header_key(index, &tree, leaf),
-                codec
-                    .encode(&PersistentValue::PartitionHeader(
-                        PartitionHeader::new(1, 2, 1, Some(pk(1)), PartitionTransition::Merging)
-                            .unwrap(),
-                    ))
-                    .unwrap(),
-            );
+            for (key, value) in crate::storage::topology::header_entries(
+                index,
+                &tree,
+                leaf,
+                PartitionHeader::new(1, 2, 1, Some(pk(1)), PartitionTransition::Merging).unwrap(),
+            ) {
+                fallback_data.insert(
+                    keys::encode_key(&key).unwrap(),
+                    codec.encode(&value).unwrap(),
+                );
+            }
         }
         let mut reader = ReadLogicalTxn::for_index(MockReadTxn::new(fallback_data), &manifest);
         let targets = super::select_merge_targets(
@@ -2370,15 +2330,17 @@ mod tests {
         let mut none_data = data;
         for i in 1..64_u64 {
             let leaf = pk(10 + i);
-            none_data.insert(
-                keys::header_key(index, &tree, leaf),
-                codec
-                    .encode(&PersistentValue::PartitionHeader(
-                        PartitionHeader::new(1, 2, 1, Some(pk(1)), PartitionTransition::Merging)
-                            .unwrap(),
-                    ))
-                    .unwrap(),
-            );
+            for (key, value) in crate::storage::topology::header_entries(
+                index,
+                &tree,
+                leaf,
+                PartitionHeader::new(1, 2, 1, Some(pk(1)), PartitionTransition::Merging).unwrap(),
+            ) {
+                none_data.insert(
+                    keys::encode_key(&key).unwrap(),
+                    codec.encode(&value).unwrap(),
+                );
+            }
         }
         let mut reader = ReadLogicalTxn::for_index(MockReadTxn::new(none_data), &manifest);
         assert!(
@@ -2447,6 +2409,14 @@ mod tests {
         }
 
         impl WriteTxn for TrackingWriteTxn {
+            fn protect(&mut self, keys: &[Bytes]) -> Result<()> {
+                self.locked_reads
+                    .lock()
+                    .unwrap()
+                    .extend(keys.iter().cloned());
+                Ok(())
+            }
+
             async fn get_for_update(&mut self, key: Bytes) -> Result<Option<Bytes>> {
                 self.locked_reads.lock().unwrap().push(key.clone());
                 self.inner.get(key).await
@@ -2499,39 +2469,44 @@ mod tests {
         let root_body =
             InternalBody::try_from_child_entries(&root_children, 1, &|| Ok(())).unwrap();
         let mut data = BTreeMap::new();
-        data.insert(
-            keys::header_key(index, &tree, pk(1)),
-            codec
-                .encode(&PersistentValue::PartitionHeader(
-                    PartitionHeader::new_internal(
-                        2,
-                        2,
-                        1,
-                        None,
-                        PartitionTransition::Ready,
-                        2,
-                        0,
-                        0,
-                        root_body.child_digest(),
-                    )
-                    .unwrap(),
-                ))
-                .unwrap(),
-        );
+        for (key, value) in crate::storage::topology::header_entries(
+            index,
+            &tree,
+            pk(1),
+            PartitionHeader::new_internal(
+                2,
+                2,
+                1,
+                None,
+                PartitionTransition::Ready,
+                2,
+                0,
+                0,
+                root_body.child_digest(),
+            )
+            .unwrap(),
+        ) {
+            data.insert(
+                keys::encode_key(&key).unwrap(),
+                codec.encode(&value).unwrap(),
+            );
+        }
         for (leaf, child) in root_children {
             data.insert(
                 keys::child_entry_key(index, &tree, pk(1), leaf),
                 codec.encode(&PersistentValue::ChildEntry(child)).unwrap(),
             );
-            data.insert(
-                keys::header_key(index, &tree, leaf),
-                codec
-                    .encode(&PersistentValue::PartitionHeader(
-                        PartitionHeader::new(1, 1, 1, Some(pk(1)), PartitionTransition::Ready)
-                            .unwrap(),
-                    ))
-                    .unwrap(),
-            );
+            for (key, value) in crate::storage::topology::header_entries(
+                index,
+                &tree,
+                leaf,
+                PartitionHeader::new(1, 1, 1, Some(pk(1)), PartitionTransition::Ready).unwrap(),
+            ) {
+                data.insert(
+                    keys::encode_key(&key).unwrap(),
+                    codec.encode(&value).unwrap(),
+                );
+            }
         }
         let cache = PartitionCache::new(0);
         let query = kernel.preprocess(&[0.1]).unwrap();
@@ -2592,40 +2567,46 @@ mod tests {
         // NEVER locks `Header(source)`, preserving conflict isolation against
         // concurrent `relocate_split_raw_leaf_entries` batches (ADR 0014).
         let mut draining_data = BTreeMap::new();
-        draining_data.insert(
-            keys::header_key(index, &tree, pk(1)),
-            codec
-                .encode(&PersistentValue::PartitionHeader(
-                    PartitionHeader::new(
-                        1,
-                        4,
-                        2,
-                        None,
-                        PartitionTransition::DrainingSplit {
-                            left: pk(2),
-                            right: pk(3),
-                        },
-                    )
-                    .unwrap(),
-                ))
-                .unwrap(),
-        );
-        for (target, centroid) in [(pk(2), 0.0_f32), (pk(3), 10.0_f32)] {
+        for (key, value) in crate::storage::topology::header_entries(
+            index,
+            &tree,
+            pk(1),
+            PartitionHeader::new(
+                1,
+                4,
+                2,
+                None,
+                PartitionTransition::DrainingSplit {
+                    left: pk(2),
+                    right: pk(3),
+                },
+            )
+            .unwrap(),
+        ) {
             draining_data.insert(
-                keys::header_key(index, &tree, target),
-                codec
-                    .encode(&PersistentValue::PartitionHeader(
-                        PartitionHeader::new(
-                            1,
-                            0,
-                            1,
-                            Some(pk(1)),
-                            PartitionTransition::ReceivingSplit { source: pk(1) },
-                        )
-                        .unwrap(),
-                    ))
-                    .unwrap(),
+                keys::encode_key(&key).unwrap(),
+                codec.encode(&value).unwrap(),
             );
+        }
+        for (target, centroid) in [(pk(2), 0.0_f32), (pk(3), 10.0_f32)] {
+            for (key, value) in crate::storage::topology::header_entries(
+                index,
+                &tree,
+                target,
+                PartitionHeader::new(
+                    1,
+                    0,
+                    1,
+                    Some(pk(1)),
+                    PartitionTransition::ReceivingSplit { source: pk(1) },
+                )
+                .unwrap(),
+            ) {
+                draining_data.insert(
+                    keys::encode_key(&key).unwrap(),
+                    codec.encode(&value).unwrap(),
+                );
+            }
             draining_data.insert(
                 keys::centroid_key(index, &tree, target),
                 codec
@@ -2843,17 +2824,14 @@ mod tests {
         .unwrap();
 
         let mut data = BTreeMap::new();
-        data.insert(
-            keys::header_key(index, &tree, pk(1)),
-            codec
-                .encode(&PersistentValue::PartitionHeader(header))
-                .unwrap(),
-        );
-        let leaf_header = codec
-            .encode(&PersistentValue::PartitionHeader(
-                PartitionHeader::new(1, 0, 1, Some(pk(1)), PartitionTransition::Ready).unwrap(),
-            ))
-            .unwrap();
+        for (key, value) in crate::storage::topology::header_entries(index, &tree, pk(1), header) {
+            data.insert(
+                keys::encode_key(&key).unwrap(),
+                codec.encode(&value).unwrap(),
+            );
+        }
+        let leaf_header =
+            PartitionHeader::new(1, 0, 1, Some(pk(1)), PartitionTransition::Ready).unwrap();
         for (child, entry) in &children {
             data.insert(
                 keys::child_entry_key(index, &tree, pk(1), *child),
@@ -2861,7 +2839,14 @@ mod tests {
                     .encode(&PersistentValue::ChildEntry(entry.clone()))
                     .unwrap(),
             );
-            data.insert(keys::header_key(index, &tree, *child), leaf_header.clone());
+            for (key, value) in
+                crate::storage::topology::header_entries(index, &tree, *child, leaf_header)
+            {
+                data.insert(
+                    keys::encode_key(&key).unwrap(),
+                    codec.encode(&value).unwrap(),
+                );
+            }
         }
         data.insert(
             keys::graph_descriptor_key(index, &tree, pk(1)),

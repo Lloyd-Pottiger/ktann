@@ -85,7 +85,8 @@ async fn scan_tree_state(memory: &MemoryBackend, index_id: LogicalIndexId) -> Pe
     let mut txn = ReadLogicalTxn::for_index(memory.begin_read().await.unwrap(), &manifest);
     let range = LogicalRange::index(&manifest);
     let mut cursor = None;
-    let mut headers = BTreeMap::new();
+    let mut stored_headers = BTreeMap::new();
+    let mut counters = BTreeMap::new();
     let mut child_entries: BTreeMap<PartitionKey, Vec<_>> = BTreeMap::new();
     let mut leaf_members: BTreeMap<PartitionKey, Vec<u64>> = BTreeMap::new();
     loop {
@@ -103,7 +104,10 @@ async fn scan_tree_state(memory: &MemoryBackend, index_id: LogicalIndexId) -> Pe
         for item in page.items() {
             match (item.key(), item.value()) {
                 (LogicalKey::Header { partition, .. }, PersistentValue::PartitionHeader(h)) => {
-                    headers.insert(*partition, *h);
+                    stored_headers.insert(*partition, *h);
+                }
+                (LogicalKey::LeafCounter { partition, .. }, PersistentValue::LeafCounter(c)) => {
+                    counters.insert(*partition, *c);
                 }
                 (LogicalKey::ChildEntry { partition, .. }, PersistentValue::ChildEntry(c)) => {
                     child_entries.entry(*partition).or_default().push(c.clone());
@@ -120,6 +124,15 @@ async fn scan_tree_state(memory: &MemoryBackend, index_id: LogicalIndexId) -> Pe
             break;
         }
     }
+    let headers = stored_headers
+        .into_iter()
+        .map(|(partition, header)| {
+            let view = header
+                .with_counter(counters.get(&partition).copied())
+                .expect("complete partition view");
+            (partition, view)
+        })
+        .collect();
     PersistedTreeState {
         headers,
         child_entries,

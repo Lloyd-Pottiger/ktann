@@ -243,6 +243,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut corpus: Corpus = data.ids.into_iter().zip(data.base).collect();
     let mut options = Options::default();
     options.create_if_missing(true);
+    ktann_rocksdb::configure_column_family(&mut options);
     let database = Arc::new(OptimisticTransactionDB::open_cf(
         &options,
         output.join("database"),

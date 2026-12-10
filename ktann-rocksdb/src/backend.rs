@@ -6,11 +6,16 @@
 //! pooled worker thread across `.await`, acquiring a [`BlockingPool`] permit
 //! only across each short `block_in_place` read call. [`RocksDbWriteTxn`]
 //! reserves one [`BlockingPool`] slot from admission through native cleanup on a
-//! lazily spawned reusable `write_actor` thread running `OptimisticTransaction`
-//! with `set_snapshot(true)`, WAL enabled, and `sync=true`. Transactional range
-//! clear is unsupported; native errors classify into `RetryableAbort`,
-//! `Corruption`, `LimitExceeded`, and `Backend`.
+//! lazily spawned reusable `write_actor` thread. Its `OptimisticTransaction`
+//! (`set_snapshot(true)`) serves only as the snapshot read-your-writes buffer:
+//! commit validates protected keys in the adapter's [`ConflictTracker`] and
+//! publishes the buffered batch with WAL enabled and `sync=true`, so writes
+//! never conflict with each other and adds apply through the
+//! [`configure_column_family`] merge operator. Transactional range clear is
+//! unsupported; native errors classify into `RetryableAbort`, `Corruption`,
+//! `LimitExceeded`, and `Backend`.
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -19,19 +24,21 @@ use bytes::{Bytes, BytesMut};
 use ktann::api::{Error, ErrorKind, Result};
 use ktann::storage::TransactionSize;
 use ktann::storage::backend::{
-    AdmissionBudget, Backend, Capabilities, CommitStart, HardLimits, Mutation, PreparedMutation,
-    ReadOps, ReadTxn, ScanLimits, ScanPage, ScanPageBuilder, WriteTxn,
+    AdmissionBudget, Backend, Capabilities, CommitStart, HardLimits, Mutation, MutationOp,
+    PreparedMutation, ReadOps, ReadTxn, ScanLimits, ScanPage, ScanPageBuilder, WriteTxn, add_le,
 };
 use ktann::storage::keys::KeyRange;
 use rocksdb::{
     ColumnFamily, DBAccess, DBRawIteratorWithThreadMode, DEFAULT_COLUMN_FAMILY_NAME,
-    Error as RocksError, ErrorKind as RocksErrorKind, OptimisticTransactionDB,
-    OptimisticTransactionOptions, ReadOptions, SnapshotWithThreadMode, Transaction, WriteOptions,
+    Error as RocksError, ErrorKind as RocksErrorKind, MergeOperands, OptimisticTransactionDB,
+    OptimisticTransactionOptions, Options, ReadOptions, SnapshotWithThreadMode, Transaction,
+    WriteOptions,
 };
 use tokio::sync::{mpsc, oneshot};
 
 use crate::blocking::{BlockingPool, NativeWorker};
 use crate::config::RocksDbConfig;
+use crate::conflicts::{ConflictTracker, WriterSnapshot};
 use crate::observe;
 
 pub use ktann::storage::backend::BackendNamespace;
@@ -43,6 +50,52 @@ const DEFAULT_MAX_MUTATION_BYTES: usize = 9_000_000;
 const MAX_SCAN_PAGE_BYTES: usize = 1 << 20;
 const MAX_BATCH_POINT_READS: usize = 1_024;
 const PHYSICAL_PREFIX_HEADER: &[u8] = b"\0ktann-rocksdb";
+/// The merge operator name [`configure_column_family`] installs.
+const ADD_MERGE_OPERATOR: &str = "ktann.add_le";
+
+/// Installs the merge operator that applies KTANN's commutative adds
+/// ([`Mutation::Add`]) on a column family's options.
+///
+/// RocksDB configures merge operators per column family from the options the
+/// database is opened with, so callers must apply this to the default column
+/// family's descriptor options (and keep it on every reopen) before passing
+/// the database to [`RocksDbBackend::new`]. Reading a key that holds an add
+/// without this operator fails with `ErrorKind::Unsupported`.
+pub fn configure_column_family(options: &mut Options) {
+    options.set_merge_operator(ADD_MERGE_OPERATOR, full_add_merge, partial_add_merge);
+}
+
+/// Folds `operands` into `existing` in order with [`add_le`].
+fn full_add_merge(
+    _key: &[u8],
+    existing: Option<&[u8]>,
+    operands: &MergeOperands,
+) -> Option<Vec<u8>> {
+    let mut value = existing.map(<[u8]>::to_vec);
+    for operand in operands {
+        value = Some(add_le(value.as_deref(), operand).to_vec());
+    }
+    value
+}
+
+/// Combines adjacent operands of one width; mixed widths stay unmerged so the
+/// full merge keeps exact sequential truncation semantics.
+fn partial_add_merge(
+    _key: &[u8],
+    _existing: Option<&[u8]>,
+    operands: &MergeOperands,
+) -> Option<Vec<u8>> {
+    let mut operands = operands.iter();
+    let first = operands.next()?;
+    let mut sum = first.to_vec();
+    for operand in operands {
+        if operand.len() != sum.len() {
+            return None;
+        }
+        sum = add_le(Some(&sum), operand).to_vec();
+    }
+    Some(sum)
+}
 
 /// Maps logical keys into one physical namespace and accounts for the prefix in key-size limits.
 #[derive(Clone, Debug)]
@@ -120,6 +173,7 @@ pub struct RocksDbBackend {
     prefix: PhysicalPrefix,
     config: RocksDbConfig,
     blocking: BlockingPool,
+    conflicts: Arc<ConflictTracker>,
 }
 
 impl RocksDbBackend {
@@ -145,7 +199,11 @@ impl RocksDbBackend {
     /// `OptimisticTransactionDB::open` and `open_default` do not expose.
     /// RocksDB configures the column family from the descriptor's options, not
     /// the database options, so table, memtable, and prefix-extractor settings
-    /// belong in the descriptor.
+    /// belong in the descriptor — as does the add merge operator, which
+    /// [`configure_column_family`] installs and which must be present.
+    ///
+    /// Every write to this adapter's Backend Namespace must go through this
+    /// adapter instance, which validates commit conflicts in process.
     ///
     /// # Errors
     ///
@@ -185,6 +243,7 @@ impl RocksDbBackend {
             prefix,
             config,
             blocking,
+            conflicts: Arc::default(),
         })
     }
 
@@ -245,6 +304,8 @@ impl fmt::Debug for RocksDbReadTxn<'_> {
 pub struct RocksDbWriteTxn<'backend> {
     worker: NativeWorker<WriteCommand>,
     prefix: &'backend PhysicalPrefix,
+    /// Physical keys whose later concurrent writes abort this commit.
+    protected: BTreeSet<Bytes>,
 }
 
 /// Requests serialized by the native worker that owns one write transaction.
@@ -267,14 +328,6 @@ enum WriteCommand {
         limits: ScanLimits,
         response: oneshot::Sender<Result<Vec<ScanPage>>>,
     },
-    GetForUpdate {
-        key: Bytes,
-        response: oneshot::Sender<Result<Option<Bytes>>>,
-    },
-    BatchGetForUpdate {
-        keys: Vec<Bytes>,
-        response: oneshot::Sender<Result<Vec<Option<Bytes>>>>,
-    },
     ApplyOne {
         mutation: PreparedMutation,
         response: oneshot::Sender<Result<()>>,
@@ -287,6 +340,7 @@ enum WriteCommand {
     Commit {
         start: CommitStart,
         ownership: CommitOwnership,
+        protected: BTreeSet<Bytes>,
         response: oneshot::Sender<Result<()>>,
     },
     Rollback {
@@ -377,13 +431,17 @@ impl Backend for RocksDbBackend {
     async fn begin_write(&self) -> Result<RocksDbWriteTxn<'_>> {
         let database = Arc::clone(&self.database);
         let prefix = self.prefix.clone();
+        let conflicts = Arc::clone(&self.conflicts);
         let worker = self
             .blocking
-            .start(move |commands, ready| write_actor(database, prefix, commands, ready))
+            .start(move |commands, ready| {
+                write_actor(database, prefix, conflicts, commands, ready);
+            })
             .await?;
         Ok(RocksDbWriteTxn {
             worker,
             prefix: &self.prefix,
+            protected: BTreeSet::new(),
         })
     }
 }
@@ -510,25 +568,13 @@ impl RocksDbWriteTxn<'_> {
 }
 
 impl WriteTxn for RocksDbWriteTxn<'_> {
-    async fn get_for_update(&mut self, key: Bytes) -> Result<Option<Bytes>> {
-        let key = self.prefix.encode_key(&key)?;
-        self.worker
-            .request(|response| WriteCommand::GetForUpdate { key, response })
-            .await
-    }
-
-    async fn batch_get_for_update(&mut self, keys: Vec<Bytes>) -> Result<Vec<Option<Bytes>>> {
-        if keys.is_empty() {
-            return Ok(Vec::new());
-        }
-        // Validate every key before acquiring any optimistic conflict locks in
-        // the write actor so an oversized later key leaves the transaction clean.
-        for key in &keys {
-            self.prefix.check_key_len(key)?;
-        }
-        self.worker
-            .request(|response| WriteCommand::BatchGetForUpdate { keys, response })
-            .await
+    fn protect(&mut self, keys: &[Bytes]) -> Result<()> {
+        let physical = keys
+            .iter()
+            .map(|key| self.prefix.encode_key(key))
+            .collect::<Result<Vec<_>>>()?;
+        self.protected.extend(physical);
+        Ok(())
     }
 
     async fn put(&mut self, key: Bytes, value: Bytes) -> Result<()> {
@@ -575,6 +621,7 @@ impl WriteTxn for RocksDbWriteTxn<'_> {
             .send(WriteCommand::Commit {
                 start,
                 ownership,
+                protected: self.protected,
                 response,
             })
             .await?;
@@ -599,11 +646,30 @@ impl WriteTxn for RocksDbWriteTxn<'_> {
     }
 }
 
+/// Releases a registered writer's conflict snapshot when its actor exits.
+struct WriterRegistration {
+    conflicts: Arc<ConflictTracker>,
+    writer: Option<WriterSnapshot>,
+}
+
+impl Drop for WriterRegistration {
+    fn drop(&mut self) {
+        if let Some(writer) = self.writer.take() {
+            self.conflicts.release(writer);
+        }
+    }
+}
+
 /// Owns a native write transaction, serializing reads, buffered mutations, and commit.
-/// Commit admission is claimed on this worker before invoking the native commit operation.
+///
+/// The native transaction is only a snapshot read-your-writes buffer and is
+/// never committed: commit validates protected keys in the [`ConflictTracker`]
+/// and publishes the buffered write batch directly. Commit admission is claimed
+/// on this worker immediately before that publication.
 fn write_actor(
     database: Arc<OptimisticTransactionDB>,
     prefix: PhysicalPrefix,
+    conflicts: Arc<ConflictTracker>,
     mut commands: mpsc::Receiver<WriteCommand>,
     ready: oneshot::Sender<()>,
 ) {
@@ -612,7 +678,17 @@ fn write_actor(
     write_options.set_sync(true);
     let mut transaction_options = OptimisticTransactionOptions::default();
     transaction_options.set_snapshot(true);
-    let transaction = database.transaction_opt(&write_options, &transaction_options);
+    let Ok((transaction, writer)) = conflicts.begin(
+        || database.latest_sequence_number(),
+        || database.transaction_opt(&write_options, &transaction_options),
+    ) else {
+        return;
+    };
+    let mut registration = WriterRegistration {
+        conflicts: Arc::clone(&conflicts),
+        writer: Some(writer),
+    };
+    let mut written = BTreeSet::new();
     let mut size = TransactionSize::default();
     let budget = prefix.admission_budget();
     if ready.send(()).is_err() {
@@ -645,26 +721,9 @@ fn write_actor(
                 let snapshot = transaction.snapshot();
                 batch_scan(&snapshot, &prefix, &ranges, limits, is_cancelled)
             }),
-            WriteCommand::GetForUpdate { key, response } => respond(response, || {
-                let snapshot = transaction.snapshot();
-                let mut read_options = ReadOptions::default();
-                read_options.set_snapshot(&snapshot);
-                get_for_update(&transaction, &key, &read_options)
-            }),
-            WriteCommand::BatchGetForUpdate { keys, response } => respond(response, || {
-                let snapshot = transaction.snapshot();
-                let mut read_options = ReadOptions::default();
-                read_options.set_snapshot(&snapshot);
-                let mut values = Vec::with_capacity(keys.len());
-                for key in keys {
-                    let key = prefix.encode_key(&key)?;
-                    values.push(get_for_update(&transaction, &key, &read_options)?);
-                }
-                Ok(values)
-            }),
             WriteCommand::ApplyOne { mutation, response } => respond(response, || {
                 let charge = size.with_charge(1, mutation.charged_bytes()?, budget)?;
-                apply(&transaction, mutation)?;
+                apply(&transaction, &mut written, mutation)?;
                 size = charge;
                 Ok(())
             }),
@@ -675,7 +734,7 @@ fn write_actor(
             } => respond(response, || {
                 let charge = size.with_charge(mutations.len(), charged_bytes, budget)?;
                 for mutation in mutations {
-                    apply(&transaction, mutation)?;
+                    apply(&transaction, &mut written, mutation)?;
                 }
                 size = charge;
                 Ok(())
@@ -683,19 +742,29 @@ fn write_actor(
             WriteCommand::Commit {
                 start,
                 ownership,
+                protected,
                 response,
             } => {
                 if !ownership.try_start() {
                     return;
                 }
-                let result = match start.begin() {
-                    Ok(()) => transaction.commit().map_err(map_commit_error),
-                    Err(error) => {
-                        drop(transaction);
-                        let _ = response.send(Err(error));
-                        return;
-                    }
+                let Some(writer) = registration.writer.take() else {
+                    return;
                 };
+                let batch = transaction.get_writebatch();
+                drop(transaction);
+                let result = conflicts.commit(
+                    writer,
+                    &protected,
+                    written,
+                    || database.latest_sequence_number(),
+                    || {
+                        start.begin()?;
+                        database
+                            .write_opt(batch, &write_options)
+                            .map_err(map_commit_error)
+                    },
+                );
                 let _ = response.send(result);
                 return;
             }
@@ -765,16 +834,22 @@ fn prepare_batch_scan_ranges(
     Ok(PreparedBatchScan::Execute(physical_ranges))
 }
 
-/// Applies a prevalidated point mutation inside the native write actor.
+/// Buffers a prevalidated point mutation inside the native write actor and
+/// records its key for commit-time conflict evidence. Adds buffer as merge
+/// operands, so reads in this transaction observe the sum.
 fn apply(
     transaction: &Transaction<'_, OptimisticTransactionDB>,
+    written: &mut BTreeSet<Bytes>,
     mutation: PreparedMutation,
 ) -> Result<()> {
-    match mutation.value() {
-        Some(value) => transaction.put(mutation.key(), value),
-        None => transaction.delete(mutation.key()),
+    match mutation.op() {
+        MutationOp::Put(value) => transaction.put(mutation.key(), value),
+        MutationOp::Delete => transaction.delete(mutation.key()),
+        MutationOp::Add(operand) => transaction.merge(mutation.key(), operand),
     }
-    .map_err(map_operation_error)
+    .map_err(map_operation_error)?;
+    written.insert(Bytes::copy_from_slice(mutation.key()));
+    Ok(())
 }
 
 /// Returns the default column family handle that snapshot batch reads use.
@@ -913,17 +988,6 @@ fn empty_scan_page(limits: ScanLimits) -> Result<ScanPage> {
         ..limits
     })?
     .terminal())
-}
-
-fn get_for_update(
-    transaction: &Transaction<'_, OptimisticTransactionDB>,
-    key: &[u8],
-    read_options: &ReadOptions,
-) -> Result<Option<Bytes>> {
-    transaction
-        .get_for_update_opt(key, true, read_options)
-        .map(|value| value.map(Bytes::from))
-        .map_err(map_operation_error)
 }
 
 fn scan<D: DBAccess>(

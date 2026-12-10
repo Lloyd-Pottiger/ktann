@@ -1,7 +1,7 @@
 //! Exact Vector Record reranking for globally selected Leaf Entries.
 //!
 //! Only SQL TRUE entries qualify. Following ADR 0019, reranking trusts
-//! atomically maintained projections: for candidates originating from a `Ready`
+//! atomically maintained projections: for candidates originating from a
 //! Leaf Partition, it first batch-probes [`PartitionCache`] for validated
 //! canonical `f32` vectors keyed by `(index, tree_key, partition, record_id,
 //! ready_epoch)` (zero KV reads on warm hits). Cache misses and candidates from
@@ -9,7 +9,7 @@
 //! snapshot and validate each `VectorRecord`'s frame, trailing filter fields,
 //! and exact exhaustion before validating canonical little-endian `f32` bits
 //! and exact eight-chain `f64` distance ranking — and only after full
-//! fail-closed validation succeeds are `Ready`-leaf vectors published to
+//! fail-closed validation succeeds are leaf vectors published to
 //! [`PartitionCache`]. Ties use unsigned lexicographic Record ID order, and L2
 //! square roots run only on the final `<= k` winners.
 
@@ -25,7 +25,7 @@ use crate::storage::values::ValueCodec;
 
 use super::CoopBudget;
 use super::cache::{CachedRecordInstall, PartitionCache};
-use super::candidates::{LeafCandidate, ReadyLeafRef};
+use super::candidates::{LeafCandidate, LeafRef};
 use super::numeric::{ExactQuery, compare_finite, decode_canonical_le_f32s};
 
 /// Target raw-record payload budget per backend rerank batch (4 MiB).
@@ -189,7 +189,7 @@ pub(crate) async fn exact_rerank_validated<T: ReadOps>(
                         .flatten()
                         .ok_or_else(|| Error::new(ErrorKind::Corruption))?;
                     // `cached` is non-empty iff caching is enabled and at least
-                    // one candidate in this batch carries valid `Ready` provenance.
+                    // one candidate in this batch carries valid leaf provenance.
                     let ready_to_cache = if !cached.is_empty() {
                         ready_provenance(candidate, trees)
                     } else {
@@ -270,20 +270,20 @@ fn kth_ranking(scratch: &mut Vec<f64>, scored: &[(Bytes, f64)], k: usize) -> f64
         .1
 }
 
-/// Resolves a candidate's `Ready`-leaf provenance against `trees`.
+/// Resolves a candidate's leaf provenance against `trees`.
 fn ready_provenance<'a>(
     candidate: &LeafCandidate,
     trees: &'a [TreeKey],
-) -> Option<(&'a TreeKey, ReadyLeafRef)> {
-    let ready = candidate.ready_leaf()?;
+) -> Option<(&'a TreeKey, LeafRef)> {
+    let ready = candidate.leaf_ref()?;
     let tree_key = trees.get(ready.tree as usize)?;
     Some((tree_key, ready))
 }
 
-/// Batch-probes `cache` for all candidates in `batch` carrying valid `Ready`
+/// Batch-probes `cache` for all candidates in `batch` carrying valid leaf
 /// provenance, reusing `ready_slots` and `cached` across chunks.
 ///
-/// Leaves `cached` empty when no candidate in `batch` has valid `Ready`
+/// Leaves `cached` empty when no candidate in `batch` has valid leaf
 /// provenance, and aligned 1:1 with `batch` otherwise.
 fn probe_batch_cache(
     cache: &PartitionCache,
@@ -353,7 +353,7 @@ mod tests {
 
     use super::super::CoopBudget;
     use super::super::cache::PartitionCache;
-    use super::super::candidates::ReadyLeafRef;
+    use super::super::candidates::LeafRef;
     use super::super::numeric::MetricKernel;
     use super::super::test_support::exact_query;
     use super::{ExactRerankOutcome, LeafCandidate, exact_rerank_validated};
@@ -746,10 +746,10 @@ mod tests {
             .iter()
             .enumerate()
             .map(|(index, record)| {
-                LeafCandidate::from_test_ready(
+                LeafCandidate::from_test_leaf(
                     Bytes::copy_from_slice(record.id.as_bytes()),
                     index as f64,
-                    ReadyLeafRef {
+                    LeafRef {
                         tree: 0,
                         partition: leaf(partition),
                         epoch,
@@ -760,7 +760,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn warm_ready_leaf_rerank_skips_kv_reads_and_is_bit_identical_across_metrics() {
+    async fn warm_leaf_ref_rerank_skips_kv_reads_and_is_bit_identical_across_metrics() {
         let records = fixture_records(24);
         let trees = [tree_key(0)];
         for metric in [Metric::L2, Metric::InnerProduct, Metric::Cosine] {
@@ -935,7 +935,7 @@ mod tests {
         let kernel = MetricKernel::new(DIMENSION, Metric::L2).expect("valid kernel");
         let mut coop = CoopBudget::new();
 
-        // 1. Non-Ready candidates (`ready_leaf == None`) always read from KV and never install.
+        // 1. Candidates without provenance (`leaf_ref == None`) always read from KV and never install.
         let cache = PartitionCache::new(1 << 20);
         for _ in 0..2 {
             let mut txn =

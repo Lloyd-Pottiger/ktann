@@ -7,8 +7,8 @@ use crate::search::local_hnsw::tests::{TestGraph, exact_search};
 use crate::storage::keys;
 use crate::storage::test_support::{MockReadTxn, pk};
 use crate::storage::values::{
-    ChildEntry, GRAPH_MIN_NODES, GraphChunk, IndexLifecycle, PartitionTransition, ValueCodec,
-    expect_header,
+    ChildEntry, GRAPH_MIN_NODES, GraphChunk, IndexLifecycle, PartitionTransition, StoredHeader,
+    ValueCodec,
 };
 
 const W: usize = 16 * 1024 * 1024;
@@ -204,7 +204,7 @@ impl Fixture {
         .records;
         self.put(
             keys::header_key(self.index(), &self.tree, parent),
-            PersistentValue::PartitionHeader(self.header),
+            PersistentValue::PartitionHeader(StoredHeader::from(self.header)),
         );
         for (child, entry) in self.children.clone() {
             self.put(
@@ -248,15 +248,9 @@ impl Fixture {
         retained: usize,
     ) -> Result<GraphRead> {
         let mut txn = self.txn();
-        let header = expect_header(
-            txn.get(LogicalKey::Header {
-                index: self.index(),
-                tree_key: self.tree.clone(),
-                partition: pk(1),
-            })
-            .await?,
-        )?
-        .ok_or_else(corrupt)?;
+        let header =
+            crate::storage::topology::read_header(&mut txn, self.index(), &self.tree, pk(1))
+                .await?;
         read_graph(
             &mut txn,
             cache,
@@ -661,9 +655,9 @@ async fn corrupt_or_cancelled_inputs_never_publish_partial_bodies() {
             }
             3 => fixture.put(
                 keys::header_key(fixture.index(), &fixture.tree, pk(1)),
-                PersistentValue::PartitionHeader(
+                PersistentValue::PartitionHeader(StoredHeader::from(
                     PartitionHeader::new(1, 64, 1, None, PartitionTransition::Ready).unwrap(),
-                ),
+                )),
             ),
             4 => fixture.put(
                 keys::graph_chunk_key(fixture.index(), &fixture.tree, pk(1), 1),

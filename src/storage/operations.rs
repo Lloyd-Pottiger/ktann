@@ -11,7 +11,7 @@
 //! tracking, and `apply_sorted_blind_puts` for pre-encoded Bulk Build serving
 //! KV batches.
 
-use std::collections::{BTreeMap, HashSet, btree_map::Entry};
+use std::collections::{BTreeMap, BTreeSet, HashSet, btree_map::Entry};
 use std::fmt;
 use std::future::Future;
 
@@ -21,12 +21,12 @@ use crate::api::{DataType, Error, ErrorKind, LogicalIndexId, MAX_FIELDS, Result}
 
 use super::backend::{
     AdmissionBudget, CommitStart, HardLimits, Mutation, ReadOps, ScanItem, ScanLimits, ScanPage,
-    TransactionSize, WriteTxn,
+    TransactionSize, WriteTxn, add_le,
 };
 use super::keys::{self, KeyRange, LogicalKey, TreeKey};
 use super::values::{
-    IndexLifecycle, IndexManifest, OpaquePayload, PersistentValue, RecordLocation, ValueCodec,
-    VectorRecord,
+    IndexLifecycle, IndexManifest, LeafCounterDelta, OpaquePayload, PersistentValue,
+    RecordLocation, ValueCodec, VectorRecord,
 };
 
 /// The ordered Tree Key field types of one Logical Index.
@@ -997,8 +997,8 @@ impl<T: ReadOps> ReadLogicalTxn<'_, T> {
         Ok(values)
     }
 
-    /// Reads raw partition-metadata values (`Header`, `Synopsis`, or
-    /// `DrainHeader`) in input order from this transaction's snapshot without
+    /// Reads raw partition-metadata values (`Header`, `LeafCounter`, or
+    /// `Synopsis`) in input order from this transaction's snapshot without
     /// allocating `LogicalKey` or `PersistentValue` wrappers.
     ///
     /// Dispatches 0 keys as a no-op, 1 key to point `get`, and 2+ keys packed
@@ -1190,12 +1190,35 @@ impl<T: ReadOps> ReadLogicalTxn<'_, T> {
     }
 }
 
+/// One buffered point write in a [`MutationBuilder`].
+#[derive(Clone)]
+enum PendingWrite {
+    Put(Bytes),
+    Delete,
+    /// A commutative little-endian add operand ([`Mutation::Add`]).
+    Add(Bytes),
+}
+
+impl PendingWrite {
+    /// The buffered value or operand bytes, `None` for a delete.
+    fn value(&self) -> Option<&Bytes> {
+        match self {
+            Self::Put(bytes) | Self::Add(bytes) => Some(bytes),
+            Self::Delete => None,
+        }
+    }
+
+    fn value_len(&self) -> usize {
+        self.value().map_or(0, Bytes::len)
+    }
+}
+
 /// A deterministic, bounded set of typed point mutations.
 pub struct MutationBuilder<'manifest> {
     binding: LogicalBinding<'manifest>,
     hard_limits: HardLimits,
     budget: AdmissionBudget,
-    entries: BTreeMap<Bytes, Option<Bytes>>,
+    entries: BTreeMap<Bytes, PendingWrite>,
     size: TransactionSize,
     last_validated_tree_key: Option<TreeKey>,
 }
@@ -1247,10 +1270,10 @@ impl<'manifest> MutationBuilder<'manifest> {
     pub(crate) fn affected_bytes(&self) -> Result<usize> {
         self.entries
             .iter()
-            .try_fold(0_usize, |total, (key, value)| {
+            .try_fold(0_usize, |total, (key, write)| {
                 let item = mutation_affected_bytes(
                     key.len(),
-                    value.as_ref().map_or(0, Bytes::len),
+                    write.value_len(),
                     self.budget.mutation_key_overhead_bytes,
                 )?;
                 total
@@ -1281,7 +1304,7 @@ impl<'manifest> MutationBuilder<'manifest> {
     pub fn put(&mut self, key: LogicalKey, value: PersistentValue) -> Result<()> {
         let encoded_key = self.encode_key(&key)?;
         let encoded_value = Bytes::from(self.binding.codec().encode_for_key(&key, &value)?);
-        self.queue(encoded_key, Some(encoded_value))
+        self.queue(encoded_key, PendingWrite::Put(encoded_value))
     }
 
     /// Queues pre-validated canonical value bytes verbatim for `key`,
@@ -1303,23 +1326,54 @@ impl<'manifest> MutationBuilder<'manifest> {
                 .is_ok(),
             "put_raw_validated requires canonical encoded value matching key and bound manifest"
         );
-        self.queue(encoded_key, Some(encoded_value))
+        self.queue(encoded_key, PendingWrite::Put(encoded_value))
     }
 
     /// Queues a typed delete, superseding an earlier mutation to the same key.
     pub fn delete(&mut self, key: LogicalKey) -> Result<()> {
         let encoded_key = self.encode_key(&key)?;
-        self.queue(encoded_key, None)
+        self.queue(encoded_key, PendingWrite::Delete)
+    }
+
+    /// Queues one commutative change to a leaf's `LeafCounter`, folding into an
+    /// earlier add or put of the same counter.
+    ///
+    /// The counter must exist when the add commits; adding to a counter this
+    /// builder deletes is Corruption.
+    pub(crate) fn add_leaf_counter(
+        &mut self,
+        key: LogicalKey,
+        delta: LeafCounterDelta,
+    ) -> Result<()> {
+        if !matches!(key, LogicalKey::LeafCounter { .. }) {
+            return Err(Error::invalid_argument());
+        }
+        if delta.is_empty() {
+            return Ok(());
+        }
+        let encoded_key = self.encode_key(&key)?;
+        let operand = delta.operand();
+        let write = match self.entries.get(&encoded_key) {
+            None => PendingWrite::Add(operand),
+            Some(PendingWrite::Add(previous)) => {
+                PendingWrite::Add(add_le(Some(previous), &operand))
+            }
+            Some(PendingWrite::Put(previous)) => {
+                PendingWrite::Put(add_le(Some(previous), &operand))
+            }
+            Some(PendingWrite::Delete) => return Err(Error::new(ErrorKind::Corruption)),
+        };
+        self.queue(encoded_key, write)
     }
 
     /// Coalesces mutations by key while charging only their final buffered footprint.
     /// Admission failure leaves both the previous mutation and its accounting unchanged.
-    fn queue(&mut self, key: Bytes, value: Option<Bytes>) -> Result<()> {
-        check_hard_limits(self.hard_limits, &key, value.as_ref())?;
-        let new_bytes = mutation_bytes(&key, value.as_ref())?;
+    fn queue(&mut self, key: Bytes, write: PendingWrite) -> Result<()> {
+        check_hard_limits(self.hard_limits, &key, write.value())?;
+        let new_bytes = mutation_bytes(&key, write.value())?;
         let next = match self.entries.entry(key) {
             Entry::Occupied(mut entry) => {
-                let old_bytes = mutation_bytes(entry.key(), entry.get().as_ref())?;
+                let old_bytes = mutation_bytes(entry.key(), entry.get().value())?;
                 let bytes = self
                     .size
                     .bytes
@@ -1331,12 +1385,12 @@ impl<'manifest> MutationBuilder<'manifest> {
                     bytes,
                 };
                 next.check_budget(self.budget)?;
-                entry.insert(value);
+                entry.insert(write);
                 next
             }
             Entry::Vacant(entry) => {
                 let next = self.size.with_charge(1, new_bytes, self.budget)?;
-                entry.insert(value);
+                entry.insert(write);
                 next
             }
         };
@@ -1347,9 +1401,10 @@ impl<'manifest> MutationBuilder<'manifest> {
     fn into_backend_mutations(self) -> Vec<Mutation> {
         self.entries
             .into_iter()
-            .map(|(key, value)| match value {
-                Some(value) => Mutation::Put { key, value },
-                None => Mutation::Delete { key },
+            .map(|(key, write)| match write {
+                PendingWrite::Put(value) => Mutation::Put { key, value },
+                PendingWrite::Delete => Mutation::Delete { key },
+                PendingWrite::Add(operand) => Mutation::Add { key, operand },
             })
             .collect()
     }
@@ -1426,14 +1481,16 @@ fn check_hard_limits(limits: HardLimits, key: &Bytes, value: Option<&Bytes>) -> 
 /// Point reads are served through a transaction-local cache: the first read
 /// of a key goes to the backend, and later reads of the same key reuse the
 /// cached value, which is always consistent with this transaction's snapshot
-/// and pending writes. A cached value serves an update-protected read only
-/// when the native read that populated it already established the conflict;
-/// otherwise the read goes to the backend so the conflict is established.
-/// Every mutation of a key refreshes its cache entry with the written value,
-/// so reads after a write observe this transaction's own write without
-/// another backend call; a range clear invalidates only cached entries inside
-/// the cleared range. The cache is bounded by the transaction's own read and
-/// write volume and is dropped when the transaction is.
+/// and pending writes. Conflict protection is tracked separately from reads:
+/// an update-protected read of a cached key only protects it, without a
+/// second backend read, and `protect` fences keys without
+/// reading them. Every put or delete of a key refreshes its cache entry with
+/// the written value, so reads after a write observe this transaction's own
+/// write without another backend call; an add invalidates the entry so a
+/// later read observes the backend's sum, and a range clear invalidates only
+/// cached entries inside the cleared range. The cache is bounded by the
+/// transaction's own read and write volume and is dropped when the
+/// transaction is.
 pub struct WriteLogicalTxn<'manifest, T> {
     raw: T,
     binding: LogicalBinding<'manifest>,
@@ -1441,15 +1498,9 @@ pub struct WriteLogicalTxn<'manifest, T> {
     budget: AdmissionBudget,
     size: TransactionSize,
     affected_bytes: usize,
-    read_cache: BTreeMap<Bytes, ReadCacheEntry>,
-}
-
-/// One cached point-read value.
-struct ReadCacheEntry {
-    value: Option<Bytes>,
-    /// Whether the native read that produced this entry established a
-    /// conflict on the key.
-    update_protected: bool,
+    read_cache: BTreeMap<Bytes, Option<Bytes>>,
+    /// Encoded keys already protected in the backend transaction.
+    protected: BTreeSet<Bytes>,
 }
 
 impl<T> WriteLogicalTxn<'static, T> {
@@ -1465,6 +1516,7 @@ impl<T> WriteLogicalTxn<'static, T> {
             size: TransactionSize::default(),
             affected_bytes: 0,
             read_cache: BTreeMap::new(),
+            protected: BTreeSet::new(),
         }
     }
 
@@ -1485,6 +1537,7 @@ impl<T> WriteLogicalTxn<'static, T> {
             size: self.size,
             affected_bytes: self.affected_bytes,
             read_cache: self.read_cache,
+            protected: self.protected,
         })
     }
 }
@@ -1506,6 +1559,7 @@ impl<'manifest, T> WriteLogicalTxn<'manifest, T> {
             size: TransactionSize::default(),
             affected_bytes: 0,
             read_cache: BTreeMap::new(),
+            protected: BTreeSet::new(),
         }
     }
 
@@ -1748,40 +1802,57 @@ impl<T: WriteTxn> WriteLogicalTxn<'_, T> {
         Ok(())
     }
 
-    /// Reads one raw value, serving repeats from the transaction-local cache.
-    ///
-    /// A cached entry serves the read when it is conflict-established or the
-    /// caller only needs a plain read; otherwise the read goes to the backend
-    /// so the conflict is established natively.
-    async fn get_raw(&mut self, key: Bytes, for_update: bool) -> Result<Option<Bytes>> {
-        if let Some(entry) = self.read_cache.get(&key)
-            && (entry.update_protected || !for_update)
-        {
-            return Ok(entry.value.clone());
+    /// Protects `keys` without reading them: this transaction's commit aborts
+    /// if another transaction committed a write to any of them after its
+    /// snapshot. Already protected keys cost nothing.
+    pub(crate) fn protect(&mut self, keys: &[LogicalKey]) -> Result<()> {
+        let encoded = encode_input_keys(&self.binding, keys)?;
+        self.protect_encoded(encoded)
+    }
+
+    /// Protects not-yet-protected encoded keys, charging their conflict
+    /// ranges to the affected-data budget before touching the backend.
+    fn protect_encoded(&mut self, keys: Vec<Bytes>) -> Result<()> {
+        let mut fresh: Vec<Bytes> = keys
+            .into_iter()
+            .filter(|key| !self.protected.contains(key))
+            .collect();
+        fresh.sort_unstable();
+        fresh.dedup();
+        if fresh.is_empty() {
+            return Ok(());
         }
-        let next_affected = if for_update {
-            self.add_affected(self.affected_key_bytes(&key, 2)?)?
-        } else {
-            self.affected_bytes
-        };
-        let value = if for_update {
-            self.raw.get_for_update(key.clone()).await?
-        } else {
-            self.raw.get(key.clone()).await?
-        };
+        let next_affected = fresh.iter().try_fold(self.affected_bytes, |total, key| {
+            total
+                .checked_add(self.affected_key_bytes(key, 2)?)
+                .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))
+        })?;
+        self.raw.protect(&fresh)?;
         self.affected_bytes = next_affected;
-        self.read_cache.insert(
-            key,
-            ReadCacheEntry {
-                value: value.clone(),
-                update_protected: for_update,
-            },
-        );
+        self.protected.extend(fresh);
+        Ok(())
+    }
+
+    /// Reads one raw value, serving repeats from the transaction-local cache
+    /// and protecting the key when `for_update`.
+    async fn get_raw(&mut self, key: Bytes, for_update: bool) -> Result<Option<Bytes>> {
+        let value = match self.read_cache.get(&key) {
+            Some(value) => value.clone(),
+            None => {
+                let value = self.raw.get(key.clone()).await?;
+                self.read_cache.insert(key.clone(), value.clone());
+                value
+            }
+        };
+        if for_update {
+            self.protect_encoded(vec![key])?;
+        }
         Ok(value)
     }
 
     /// Reads raw values in input order, fetching only keys the cache cannot
-    /// serve and merging cached and native values at their input positions.
+    /// serve, merging cached and native values at their input positions, and
+    /// protecting every key when `for_update`.
     async fn batch_get_raw(
         &mut self,
         keys: Vec<Bytes>,
@@ -1789,58 +1860,37 @@ impl<T: WriteTxn> WriteLogicalTxn<'_, T> {
     ) -> Result<Vec<Option<Bytes>>> {
         let mut values: Vec<Option<Bytes>> = Vec::with_capacity(keys.len());
         let mut missing = Vec::new();
-        for (index, key) in keys.into_iter().enumerate() {
-            match self.read_cache.get(&key) {
-                Some(entry) if entry.update_protected || !for_update => {
-                    values.push(entry.value.clone());
-                }
-                _ => {
-                    missing.push((index, key));
+        for (index, key) in keys.iter().enumerate() {
+            match self.read_cache.get(key) {
+                Some(value) => values.push(value.clone()),
+                None => {
+                    missing.push((index, key.clone()));
                     values.push(None);
                 }
             }
         }
-        if missing.is_empty() {
-            return Ok(values);
-        }
-        // Group repeated misses before the native read. Sorting the existing
-        // position buffer avoids a second lookup map and preserves caller order
-        // when the results are scattered back below.
-        missing.sort_unstable_by(|a, b| a.1.cmp(&b.1));
-        let mut missing_keys: Vec<_> = missing.iter().map(|(_, key)| key.clone()).collect();
-        missing_keys.dedup();
-        let missing_count = missing_keys.len();
-        let next_affected = if for_update {
-            missing_keys
-                .iter()
-                .try_fold(self.affected_bytes, |total, key| {
-                    total
-                        .checked_add(self.affected_key_bytes(key, 2)?)
-                        .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))
-                })?
-        } else {
-            self.affected_bytes
-        };
-        let fetched = if for_update {
-            self.raw.batch_get_for_update(missing_keys).await?
-        } else {
-            self.raw.batch_get(missing_keys).await?
-        };
-        if fetched.len() != missing_count {
-            return Err(Error::new(ErrorKind::Backend));
-        }
-        self.affected_bytes = next_affected;
-        for (positions, value) in missing.chunk_by(|a, b| a.1 == b.1).zip(fetched) {
-            self.read_cache.insert(
-                positions[0].1.clone(),
-                ReadCacheEntry {
-                    value: value.clone(),
-                    update_protected: for_update,
-                },
-            );
-            for (index, _) in positions {
-                values[*index] = value.clone();
+        if !missing.is_empty() {
+            // Group repeated misses before the native read. Sorting the
+            // existing position buffer avoids a second lookup map and
+            // preserves caller order when the results are scattered back.
+            missing.sort_unstable_by(|a, b| a.1.cmp(&b.1));
+            let mut missing_keys: Vec<_> = missing.iter().map(|(_, key)| key.clone()).collect();
+            missing_keys.dedup();
+            let missing_count = missing_keys.len();
+            let fetched = self.raw.batch_get(missing_keys).await?;
+            if fetched.len() != missing_count {
+                return Err(Error::new(ErrorKind::Backend));
             }
+            for (positions, value) in missing.chunk_by(|a, b| a.1 == b.1).zip(fetched) {
+                self.read_cache
+                    .insert(positions[0].1.clone(), value.clone());
+                for (index, _) in positions {
+                    values[*index] = value.clone();
+                }
+            }
+        }
+        if for_update {
+            self.protect_encoded(keys)?;
         }
         Ok(values)
     }
@@ -1900,8 +1950,8 @@ impl<T: WriteTxn> WriteLogicalTxn<'_, T> {
         if builder.hard_limits.max_key_bytes > self.hard_limits.max_key_bytes
             || builder.hard_limits.max_value_bytes > self.hard_limits.max_value_bytes
         {
-            for (key, value) in &builder.entries {
-                check_hard_limits(self.hard_limits, key, value.as_ref())?;
+            for (key, write) in &builder.entries {
+                check_hard_limits(self.hard_limits, key, write.value())?;
             }
         }
         let next =
@@ -1916,16 +1966,16 @@ impl<T: WriteTxn> WriteLogicalTxn<'_, T> {
         let Some((next, next_affected)) = self.prepare_apply(&builder)? else {
             return Ok(());
         };
-        let written: Vec<(Bytes, Option<Bytes>)> = builder
+        let written: Vec<(Bytes, PendingWrite)> = builder
             .entries
             .iter()
-            .map(|(key, value)| (key.clone(), value.clone()))
+            .map(|(key, write)| (key.clone(), write.clone()))
             .collect();
         self.raw
             .batch_mutate(builder.into_backend_mutations())
             .await?;
-        for (key, value) in written {
-            self.cache_write(key, value);
+        for (key, write) in written {
+            self.cache_write(key, &write);
         }
         self.size = next;
         self.affected_bytes = next_affected;
@@ -1999,20 +2049,20 @@ impl<T: WriteTxn> WriteLogicalTxn<'_, T> {
         Ok(())
     }
 
-    /// Records this transaction's own write in the read cache.
-    ///
-    /// A later read must observe exactly these bytes through the backend
-    /// overlay (read-your-writes), so re-fetching them would be redundant. A
-    /// key that was never conflict-read keeps `update_protected` unset, so a
-    /// later update-protected read still establishes the conflict natively.
-    fn cache_write(&mut self, key: Bytes, value: Option<Bytes>) {
-        match self.read_cache.entry(key) {
-            Entry::Occupied(mut entry) => entry.get_mut().value = value,
-            Entry::Vacant(entry) => {
-                entry.insert(ReadCacheEntry {
-                    value,
-                    update_protected: false,
-                });
+    /// Records this transaction's own put or delete in the read cache, so a
+    /// later read observes exactly these bytes (read-your-writes) without
+    /// another backend call; an add drops the entry so a later read observes
+    /// the backend's sum.
+    fn cache_write(&mut self, key: Bytes, write: &PendingWrite) {
+        match write {
+            PendingWrite::Put(value) => {
+                self.read_cache.insert(key, Some(value.clone()));
+            }
+            PendingWrite::Delete => {
+                self.read_cache.insert(key, None);
+            }
+            PendingWrite::Add(_) => {
+                self.read_cache.remove(&key);
             }
         }
     }
@@ -2074,12 +2124,6 @@ impl<T: WriteTxn> WriteLogicalTxn<'_, T> {
 /// transactions establish conflicts only through the `for_update` operations,
 /// which stay `WriteLogicalTxn`-only.
 pub(crate) trait LogicalReader {
-    /// Reads one typed value, returning `None` when the key is absent.
-    fn get(
-        &mut self,
-        key: LogicalKey,
-    ) -> impl Future<Output = Result<Option<PersistentValue>>> + Send;
-
     /// Reads typed values in input order while preserving duplicates and gaps.
     fn batch_get(
         &mut self,
@@ -2096,13 +2140,6 @@ pub(crate) trait LogicalReader {
 }
 
 impl<T: ReadOps> LogicalReader for ReadLogicalTxn<'_, T> {
-    fn get(
-        &mut self,
-        key: LogicalKey,
-    ) -> impl Future<Output = Result<Option<PersistentValue>>> + Send {
-        ReadLogicalTxn::get(self, key)
-    }
-
     fn batch_get(
         &mut self,
         keys: Vec<LogicalKey>,
@@ -2120,13 +2157,6 @@ impl<T: ReadOps> LogicalReader for ReadLogicalTxn<'_, T> {
 }
 
 impl<T: WriteTxn> LogicalReader for WriteLogicalTxn<'_, T> {
-    fn get(
-        &mut self,
-        key: LogicalKey,
-    ) -> impl Future<Output = Result<Option<PersistentValue>>> + Send {
-        WriteLogicalTxn::get(self, key)
-    }
-
     fn batch_get(
         &mut self,
         keys: Vec<LogicalKey>,
@@ -2177,7 +2207,9 @@ mod tests {
             .into_backend_mutations()
             .into_iter()
             .map(|mutation| match mutation {
-                Mutation::Put { key, .. } | Mutation::Delete { key } => key,
+                Mutation::Put { key, .. }
+                | Mutation::Delete { key }
+                | Mutation::Add { key, .. } => key,
             })
             .collect::<Vec<_>>();
         assert_eq!(
@@ -2196,12 +2228,13 @@ mod tests {
     #[derive(Default)]
     struct StubTxn {
         data: BTreeMap<Bytes, Bytes>,
-        get_for_update_calls: usize,
-        batch_get_for_update_calls: usize,
+        gets: usize,
+        protected: usize,
     }
 
     impl ReadOps for StubTxn {
         async fn get(&mut self, k: Bytes) -> Result<Option<Bytes>> {
+            self.gets += 1;
             Ok(self.data.get(&k).cloned())
         }
 
@@ -2219,14 +2252,9 @@ mod tests {
     }
 
     impl WriteTxn for StubTxn {
-        async fn get_for_update(&mut self, k: Bytes) -> Result<Option<Bytes>> {
-            self.get_for_update_calls += 1;
-            Ok(self.data.get(&k).cloned())
-        }
-
-        async fn batch_get_for_update(&mut self, keys: Vec<Bytes>) -> Result<Vec<Option<Bytes>>> {
-            self.batch_get_for_update_calls += 1;
-            Ok(keys.iter().map(|k| self.data.get(k).cloned()).collect())
+        fn protect(&mut self, keys: &[Bytes]) -> Result<()> {
+            self.protected += keys.len();
+            Ok(())
         }
 
         async fn put(&mut self, k: Bytes, v: Bytes) -> Result<()> {
@@ -2247,6 +2275,13 @@ mod tests {
                     }
                     Mutation::Delete { key } => {
                         self.data.remove(&key);
+                    }
+                    Mutation::Add { key, operand } => {
+                        let sum = crate::storage::backend::add_le(
+                            self.data.get(&key).map(Bytes::as_ref),
+                            &operand,
+                        );
+                        self.data.insert(key, sum);
                     }
                 }
             }
@@ -2281,13 +2316,7 @@ mod tests {
         let b = Bytes::from_static;
 
         for (k, v) in [(b(b"0_fence"), b(b"keep")), (b(b"b"), b(b"old"))] {
-            txn.read_cache.insert(
-                k,
-                ReadCacheEntry {
-                    value: Some(v),
-                    update_protected: true,
-                },
-            );
+            txn.read_cache.insert(k, Some(v));
         }
 
         for (batch, expected) in [
@@ -2352,13 +2381,8 @@ mod tests {
         let inside_b = Bytes::from(keys::synopsis_key(id(1), &tree_key, pk(2)));
         let after = Bytes::from(keys::header_key(id(1), &tree_key, pk(3)));
         for key in [&before, &inside_a, &inside_b, &after] {
-            txn.read_cache.insert(
-                key.clone(),
-                ReadCacheEntry {
-                    value: Some(Bytes::from_static(b"cached")),
-                    update_protected: true,
-                },
-            );
+            txn.read_cache
+                .insert(key.clone(), Some(Bytes::from_static(b"cached")));
         }
 
         let range = LogicalRange::partition(&manifest, &tree_key, pk(2)).expect("partition range");
@@ -2392,13 +2416,8 @@ mod tests {
 
         // Empty builder is a no-op and preserves existing read cache.
         let cached_key = Bytes::from(keys::header_key(id(1), &tree_key, pk(1)));
-        txn.read_cache.insert(
-            cached_key.clone(),
-            ReadCacheEntry {
-                value: Some(Bytes::from_static(b"old")),
-                update_protected: true,
-            },
-        );
+        txn.read_cache
+            .insert(cached_key.clone(), Some(Bytes::from_static(b"old")));
         let empty_builder = txn.mutations();
         txn.apply_final(empty_builder).await.expect("empty final");
         assert_eq!(txn.size().mutations, 0);
@@ -2419,7 +2438,12 @@ mod tests {
         };
         let mut builder = txn.mutations();
         builder
-            .put(key.clone(), PersistentValue::PartitionHeader(header))
+            .put(
+                key.clone(),
+                PersistentValue::PartitionHeader(crate::storage::values::StoredHeader::from(
+                    header,
+                )),
+            )
             .expect("stage header");
         let expected_size = builder.size();
         let expected_affected = builder.affected_bytes().unwrap();
@@ -2431,7 +2455,9 @@ mod tests {
         // Native read-your-writes still observes the written value on fallback.
         assert_eq!(
             txn.get(key).await.expect("read back"),
-            Some(PersistentValue::PartitionHeader(header))
+            Some(PersistentValue::PartitionHeader(
+                crate::storage::values::StoredHeader::from(header)
+            ))
         );
         txn.commit().await.expect("commit");
     }
@@ -2619,11 +2645,12 @@ mod tests {
                 .await
                 .unwrap()
         );
-        assert_eq!(txn.raw.get_for_update_calls, 2);
-        // Repeat calls hit the update-protected read cache with no extra backend call.
+        assert_eq!((txn.raw.gets, txn.raw.protected), (2, 2));
+        // Repeat calls hit the update-protected read cache with no extra
+        // backend read or protection.
         assert!(txn.exists_validated_for_update(rec_key).await.unwrap());
         assert!(txn.exists_validated_for_update(leaf_key).await.unwrap());
-        assert_eq!(txn.raw.get_for_update_calls, 2);
+        assert_eq!((txn.raw.gets, txn.raw.protected), (2, 2));
 
         assert!(
             !txn.exists_validated_for_update(LogicalKey::Record {

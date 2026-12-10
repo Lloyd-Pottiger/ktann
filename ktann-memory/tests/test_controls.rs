@@ -384,17 +384,11 @@ async fn test_config_hard_and_resource_limits_are_enforced() {
         ErrorKind::LimitExceeded
     );
     fault_capped
-        .set_write_fault_plan(
-            WriteFaultPoint::GetForUpdate,
-            vec![ErrorKind::RetryableAbort; 2],
-        )
+        .set_write_fault_plan(WriteFaultPoint::Protect, vec![ErrorKind::RetryableAbort; 2])
         .expect("write plan fits");
     assert_eq!(
         fault_capped
-            .set_write_fault_plan(
-                WriteFaultPoint::GetForUpdate,
-                vec![ErrorKind::RetryableAbort; 3],
-            )
+            .set_write_fault_plan(WriteFaultPoint::Protect, vec![ErrorKind::RetryableAbort; 3],)
             .unwrap_err()
             .kind(),
         ErrorKind::LimitExceeded

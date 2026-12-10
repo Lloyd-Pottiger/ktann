@@ -37,7 +37,8 @@ use crate::storage::keys::{LogicalKey, TreeKey};
 use crate::storage::maintenance_hints;
 use crate::storage::values::{
     GRAPH_MIN_NODES, IndexManifest, MAX_GRAPH_NODES, PartitionHeader, PartitionState,
-    PartitionTransition, PersistentValue, expect_graph_descriptor, expect_header,
+    PartitionTransition, PersistentValue, StoredHeader, expect_graph_descriptor,
+    expect_stored_header,
 };
 use crate::storage::{MutationBuilder, WriteLogicalTxn};
 
@@ -325,8 +326,12 @@ async fn commit_built_graph<T: WriteTxn>(
     let (Some(header_val), Some(desc_val)) = (values.next(), values.next()) else {
         return Err(Error::new(ErrorKind::Backend));
     };
-    let Some(header) = expect_header(header_val)? else {
+    let Some(header) = expect_stored_header(header_val)? else {
         return Ok(idle());
+    };
+    // A graph-bearing internal partition never becomes a leaf.
+    let StoredHeader::Internal(header) = header else {
+        return Err(Error::new(ErrorKind::Corruption));
     };
     if header.level() != build_header.level() {
         if partition == PartitionKey::ROOT && header.level() > build_header.level() {
@@ -386,7 +391,7 @@ async fn commit_built_graph<T: WriteTxn>(
             tree_key: tree_key.clone(),
             partition,
         },
-        PersistentValue::PartitionHeader(updated_header),
+        PersistentValue::PartitionHeader(StoredHeader::Internal(updated_header)),
     )?;
     maintenance_hints::stage_transition(
         &mut mutations,
@@ -455,11 +460,10 @@ async fn drop_stale_graph_txn<T: WriteTxn>(
     let (Some(header_val), Some(desc_val)) = (values.next(), values.next()) else {
         return Err(Error::new(ErrorKind::Backend));
     };
-    let Some(header) = expect_header(header_val)? else {
+    let Some(StoredHeader::Internal(header)) = expect_stored_header(header_val)? else {
         return Ok(idle());
     };
-    if header.level() <= 1
-        || header.state() != PartitionState::Ready
+    if header.state() != PartitionState::Ready
         || header.entry_count() >= GRAPH_MIN_NODES
         || header.graph_epoch() == 0
     {
@@ -483,7 +487,7 @@ async fn drop_stale_graph_txn<T: WriteTxn>(
             tree_key: tree_key.clone(),
             partition,
         },
-        PersistentValue::PartitionHeader(updated_header),
+        PersistentValue::PartitionHeader(StoredHeader::Internal(updated_header)),
     )?;
     maintenance_hints::stage_transition(
         &mut mutations,

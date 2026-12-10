@@ -79,8 +79,11 @@ targets are not. Queue full, duplicate admission, or worker loss is observable
 without affecting correctness.
 
 Every actionable partition carries an advisory zero-value `MaintenanceHint` key
-(`0x07`, hash-sharded by a `u16` `xxh3_64(tree_key || pk_be)` bucket prefix)
-maintained atomically with `PartitionHeader` transitions. When
+(`0x07`, hash-sharded by a `u16` `xxh3_64(tree_key || pk_be)` bucket prefix):
+topology transitions maintain hints atomically, and every Leaf Counter change
+whose writer does not protect the counter also marks the leaf's hint
+([Maintenance](maintenance.md#6-contention-and-recovery)). The hint set is
+therefore a superset of the actionable partitions at every commit. When
 `maintenance_workers > 0`, opening or idempotently reopening an `Active` index
 triggers a bounded, cursor-resuming 2-phase wraparound ring scan starting from
 a random `start_bucket: u16` (`[start_bucket..]` then `[0x0000..start_bucket)`)
@@ -102,10 +105,13 @@ low-frequency jittered background hint sweep
 (`RuntimeConfig::with_background_hint_sweep`, default `Some(30 s)` with
 `[interval / 2, interval]` jitter; `None` disables periodic sweeps so settled
 workers sleep indefinitely) recovers orphaned hints left by crashed peer
-writers without reopening indexes. Workers delete stale hints with one
-cancellation-aware, update-protected write attempt (dropping on conflict) after
-confirming absence or non-actionability, retaining hints for deferred or
-stalled intermediate states.
+writers without reopening indexes. Each committed foreground write and each
+maintenance step that wrote also schedules a confirmation scan of its index
+after `1 s`, coalescing with any pending scan. A scan page reads the views of
+its hinted partitions in its own snapshot and admits only actionable ones;
+the rest are deleted in one cancellation-aware write attempt that protects
+every candidate's `Header` and `LeafCounter`, revalidates them, and drops on
+conflict, leaving hints for deferred or stalled intermediate states.
 
 A fixup reads one single-key `PartitionHeader`, classifies it via
 `maintenance_hints::classify`, dispatches to the split, merge, or decoupled
@@ -198,8 +204,8 @@ Metric names and span nesting are internal observability details, not public API
 `Index::verify` runs one bounded, strictly read-only audit over one `ReadTxn`
 snapshot (`src/runtime/verify/`). Following the ordered index keyspace, one
 streaming merge pass processes `RecordGroup` -> `TreeManifest` -> `Partition`
-subkeys (`Header`, `Synopsis`, `Centroid`, `LeafEntry`, `ChildEntry`,
-`GraphDescriptor`, `GraphChunk`, `DrainHeader`, `DrainSynopsis`, `ChildDelta`)
+subkeys (`Header`, `LeafCounter`, `Synopsis`, `Centroid`, `LeafEntry`,
+`ChildEntry`, `GraphDescriptor`, `GraphChunk`, `ChildDelta`)
 while charging every visited object, issue, and resident buffer/map byte against
 `VerifyOptions` limits ([Public API](api.md#73-verification)):
 
@@ -209,17 +215,17 @@ while charging every visited object, issue, and resident buffer/map byte against
   presence and allocator high-water mark skipped on search startup per
   [ADR 0019](../adr/0019-fail-closed-and-verify-offline.md)) and unique
   incoming child edges;
-- exact `Header` counts, legal inline transition state references, transient
-  `LogicalKey::Centroid` presence **iff** `state == ReceivingSplit` (matching
-  non-root parent `ChildEntry` centroid/dispersion), and level-1
-  `ReceivingSplit` `DrainHeader { source }` / `DrainSynopsis` presence and
-  source-partition agreement;
+- exact counts (from `LeafCounter` for leaves, `Header` for internal
+  partitions), `LeafCounter` presence **iff** level 1, legal inline transition
+  state references, and transient `LogicalKey::Centroid` presence **iff**
+  `state == ReceivingSplit` (matching non-root parent `ChildEntry`
+  centroid/dispersion);
 - exact 1-to-1 `VectorRecord`–`RecordLocation`–`LeafEntry` membership, `LeafEntry`
   non-Tree-Key fields + RaBitQ agreement, and `LogicalKey::LeafEntry` Tree Key
   agreement against `VectorRecord`;
 - conservative recomputed non-Tree-Key leaf synopses, offline
   `validate_bloom_consistency` (deferred from read-path `decode_raw`), and
-  absence of stray `Synopsis`/`DrainSynopsis` keys on zero-synopsis schemas;
+  absence of stray `Synopsis` keys on zero-synopsis schemas;
 - absent leftover `BuildState` keys on `Active` indexes (tolerating deferred
   `BuildUnit` keys until cleanup), valid canonical `MaintenanceHint` framing and
   `b""` values (tolerating stale advisory hints);

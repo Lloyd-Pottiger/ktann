@@ -135,6 +135,10 @@ impl ReadOps for GatedTxn<'_> {
 }
 
 impl WriteTxn for GatedTxn<'_> {
+    fn protect(&mut self, keys: &[Bytes]) -> Result<()> {
+        self.inner.protect(keys)
+    }
+
     async fn get_for_update(&mut self, k: Bytes) -> Result<Option<Bytes>> {
         self.inner.get_for_update(k).await
     }

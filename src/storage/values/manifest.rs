@@ -115,7 +115,7 @@ struct DerivedManifest {
     maximum_synopsis_encoded_len: u32,
     expected_active_manifest_bytes: Bytes,
     manifest_key: Bytes,
-    zero_tree_root_header_key: Option<Bytes>,
+    zero_tree_root_header_keys: Option<[Bytes; 2]>,
     kernel: CachedKernel,
 }
 
@@ -199,13 +199,20 @@ impl IndexManifest {
         )?;
         let expected_active_manifest_bytes = Bytes::from(active_encoder.finish()?);
         let manifest_key = Bytes::from(keys::manifest_key(logical_index_id));
-        let zero_tree_root_header_key = if config.tree_key_fields().is_empty() {
+        let zero_tree_root_header_keys = if config.tree_key_fields().is_empty() {
             let empty_tree_key = TreeKey::encode(&[], &[])?;
-            Some(Bytes::from(keys::header_key(
-                logical_index_id,
-                &empty_tree_key,
-                PartitionKey::ROOT,
-            )))
+            Some([
+                Bytes::from(keys::header_key(
+                    logical_index_id,
+                    &empty_tree_key,
+                    PartitionKey::ROOT,
+                )),
+                Bytes::from(keys::leaf_counter_key(
+                    logical_index_id,
+                    &empty_tree_key,
+                    PartitionKey::ROOT,
+                )),
+            ])
         } else {
             None
         };
@@ -220,7 +227,7 @@ impl IndexManifest {
             maximum_synopsis_encoded_len,
             expected_active_manifest_bytes,
             manifest_key,
-            zero_tree_root_header_key,
+            zero_tree_root_header_keys,
             kernel: CachedKernel::default(),
         });
         Ok(Self {
@@ -305,8 +312,8 @@ impl IndexManifest {
         &self.derived.bloom_parameters
     }
 
-    /// Returns whether leaves in this Logical Index persist `Synopsis` and
-    /// `DrainSynopsis` KV rows (true iff at least one non-Tree-Key field enables a synopsis).
+    /// Returns whether leaves in this Logical Index persist `Synopsis` KV rows
+    /// (true iff at least one non-Tree-Key field enables a synopsis).
     #[must_use]
     pub fn has_synopsis(&self) -> bool {
         !self.derived.synopsis_fields.is_empty()
@@ -381,10 +388,11 @@ impl IndexManifest {
         self.derived.manifest_key.clone()
     }
 
-    /// Returns the precomputed canonical root `Header` key bytes for a
-    /// zero-Tree-Key index (`None` when the index declares Tree Key fields).
-    pub(crate) fn zero_tree_root_header_key(&self) -> Option<Bytes> {
-        self.derived.zero_tree_root_header_key.clone()
+    /// Returns the precomputed canonical root `Header` and `LeafCounter` key
+    /// bytes for a zero-Tree-Key index (`None` when the index declares Tree
+    /// Key fields).
+    pub(crate) fn zero_tree_root_header_keys(&self) -> Option<[Bytes; 2]> {
+        self.derived.zero_tree_root_header_keys.clone()
     }
 
     /// Returns the exact maximum encoded Synopsis length for this Manifest
@@ -709,7 +717,7 @@ mod tests {
         assert_eq!(building.expected_active_manifest_bytes(), encoded_active);
         assert_eq!(dropping.expected_active_manifest_bytes(), encoded_active);
         assert_eq!(active.manifest_key().as_ref(), keys::manifest_key(id));
-        assert_eq!(active.zero_tree_root_header_key(), None);
+        assert_eq!(active.zero_tree_root_header_keys(), None);
 
         let zero_tree = IndexManifest::new(
             IndexLifecycle::Active,
@@ -720,12 +728,16 @@ mod tests {
         .expect("zero-tree manifest");
         let empty_tree = TreeKey::encode(&[], &[]).expect("empty tree key");
         assert_eq!(zero_tree.manifest_key().as_ref(), keys::manifest_key(id));
+        let [header_key, counter_key] = zero_tree
+            .zero_tree_root_header_keys()
+            .expect("zero-tree root header keys");
         assert_eq!(
-            zero_tree
-                .zero_tree_root_header_key()
-                .expect("zero-tree root header key")
-                .as_ref(),
+            header_key.as_ref(),
             keys::header_key(id, &empty_tree, PartitionKey::ROOT)
+        );
+        assert_eq!(
+            counter_key.as_ref(),
+            keys::leaf_counter_key(id, &empty_tree, PartitionKey::ROOT)
         );
 
         let decoded = match ValueCodec::bootstrap()

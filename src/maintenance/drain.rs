@@ -21,13 +21,13 @@ use crate::search::numeric::decode_canonical_le_f32s_into;
 use crate::storage::backend::{AdmissionBudget, ReadOps, ScanLimits, WriteTxn};
 use crate::storage::keys::{self, LogicalKey, TreeKey};
 use crate::storage::values::{
-    CHILD_DELTA_CHILD_ENCODED_LEN, DRAIN_HEADER_ENCODED_LEN, EMPTY_CHILD_DELTA_ENCODED_LEN,
-    IndexManifest, MAX_INTERNAL_PARTITION_HEADER_ENCODED_LEN,
-    MAX_LEAF_PARTITION_HEADER_ENCODED_LEN, PartitionHeader, ValueCodec,
-    record_location_encoded_len,
+    CHILD_DELTA_CHILD_ENCODED_LEN, EMPTY_CHILD_DELTA_ENCODED_LEN, IndexManifest,
+    LEAF_COUNTER_ENCODED_LEN, MAX_INTERNAL_PARTITION_HEADER_ENCODED_LEN, PartitionHeader,
+    ValueCodec, record_location_encoded_len,
 };
 use crate::storage::{
     LogicalRange, MAX_TXN_AFFECTED_BYTES, ReadLogicalTxn, WriteLogicalTxn, mutation_affected_bytes,
+    topology,
 };
 
 use super::fixup::{StepOutcome, StepResult, StepStatus};
@@ -144,12 +144,18 @@ impl DrainCostModel {
         let manifest_read = read_only_charge(keys::MANIFEST_KEY_LEN, overhead).ok_or_else(limit)?;
         let source_header_read = read_only_charge(meta_k, overhead).ok_or_else(limit)?;
 
-        // Header writes are charged at the level's maximum encoded length.
+        // Leaf counts move through counter adds; internal Header writes are
+        // charged at the level's maximum encoded length.
         let (base, per_target, max_phys_bytes) = if is_leaf {
-            let header_len = MAX_LEAF_PARTITION_HEADER_ENCODED_LEN;
+            // Source: Header + counter reads and one counter add.
+            let view_read = read_only_charge(meta_k, overhead)
+                .and_then(|c| c.checked_mul(2))
+                .ok_or_else(limit)?;
+            let counter_add =
+                point_write_charge(meta_k, LEAF_COUNTER_ENCODED_LEN, overhead).ok_or_else(limit)?;
             let mut base = manifest_read
-                .checked_add(source_header_read)
-                .and_then(|c| c.checked_add(point_write_charge(meta_k, header_len, overhead)?))
+                .checked_add(view_read)
+                .and_then(|c| c.checked_add(counter_add))
                 .ok_or_else(limit)?;
 
             let synopsis_write = if has_synopsis {
@@ -163,24 +169,22 @@ impl DrainCostModel {
             } else {
                 TxnCharge::default()
             };
+            let target_reads = view_read.checked_add(synopsis_read).ok_or_else(limit)?;
 
             let per_target = if is_split {
-                // Split warms both target DrainHeaders (+ DrainSynopses) upfront
-                // even if a 1-entry batch only writes one target.
-                let warm_both = read_only_charge(meta_k, overhead)
-                    .and_then(|c| c.checked_add(synopsis_read))
-                    .and_then(|c| c.checked_mul(2))
+                // Split reads both targets' views (+ Synopses) upfront even if
+                // a 1-entry batch only writes one target.
+                base = target_reads
+                    .checked_mul(2)
+                    .and_then(|c| base.checked_add(c))
                     .ok_or_else(limit)?;
-                base = base.checked_add(warm_both).ok_or_else(limit)?;
-                point_write_charge(meta_k, DRAIN_HEADER_ENCODED_LEN, overhead)
-                    .and_then(|c| c.checked_add(synopsis_write))
-                    .ok_or_else(limit)?
+                counter_add.checked_add(synopsis_write).ok_or_else(limit)?
             } else {
-                // Each distinct Ready merge target reads + writes Header,
-                // optional Synopsis, and up to one MaintenanceHint transition.
-                read_only_charge(meta_k, overhead)
-                    .and_then(|c| c.checked_add(synopsis_read))
-                    .and_then(|c| c.checked_add(point_write_charge(meta_k, header_len, overhead)?))
+                // Each distinct Ready merge target reads its view and optional
+                // Synopsis, and writes a counter add with its MaintenanceHint
+                // mark and the optional Synopsis.
+                target_reads
+                    .checked_add(counter_add)
                     .and_then(|c| c.checked_add(synopsis_write))
                     .and_then(|c| c.checked_add(point_write_charge(hint_k, 0, overhead)?))
                     .ok_or_else(limit)?
@@ -584,15 +588,9 @@ pub(super) async fn next_drain_batch<T: ReadOps>(
     }))
 }
 
-/// Target metadata keys warmed before one drain write attempt.
-pub(super) enum WarmTargets<'a> {
-    /// Fixed `[left, right]` split leaf targets (`DrainHeader` + optional
-    /// `DrainSynopsis` only, avoiding conflicts with foreground target writes).
-    SplitLeaf([PartitionKey; 2]),
-    /// Primary `Header` (+ optional `Synopsis` when warming leaf candidates)
-    /// for internal split targets or merge targets.
-    Primary(&'a [PartitionKey]),
-}
+/// Target partitions whose views (+ optional `Synopsis` when warming leaf
+/// candidates) are warmed before one drain write attempt.
+pub(super) struct WarmTargets<'a>(pub(super) &'a [PartitionKey]);
 
 /// Source candidate keys warmed before one drain write attempt.
 pub(super) enum WarmCandidates<'a> {
@@ -600,81 +598,45 @@ pub(super) enum WarmCandidates<'a> {
     Child(&'a [PartitionKey]),
 }
 
-/// Warms source authority, target metadata, and all candidate entries/locations
-/// in one coalesced `warm_for_update` backend call so revalidation, candidate
-/// checks, and relocation execute from the transaction-local cache.
+/// Warms source and target views, target Synopses, and all candidate
+/// entries/locations in one coalesced snapshot read, so revalidation,
+/// candidate checks, and relocation execute from the transaction-local cache
+/// and protect only the keys their outcome depends on.
 pub(super) async fn warm_drain_keys<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
     manifest: &IndexManifest,
     tree_key: &TreeKey,
     source: PartitionKey,
-    targets: WarmTargets<'_>,
+    WarmTargets(targets): WarmTargets<'_>,
     candidates: WarmCandidates<'_>,
 ) -> Result<()> {
     let index = manifest.logical_index_id();
-    let has_synopsis = manifest.has_synopsis();
     let is_leaf = matches!(candidates, WarmCandidates::Leaf(_));
-    let target_count = match targets {
-        WarmTargets::SplitLeaf(_) => 2 * (2 + usize::from(has_synopsis)),
-        WarmTargets::Primary(keys) => {
-            keys.len() * (1 + usize::from(is_leaf) + usize::from(is_leaf && has_synopsis))
-        }
-    };
+    let synopsis = is_leaf && manifest.has_synopsis();
     let candidate_count = match candidates {
         WarmCandidates::Leaf(ids) => ids.len() * 2,
         WarmCandidates::Child(children) => children.len(),
     };
-    let mut warm_keys = Vec::with_capacity(1 + target_count + candidate_count);
-    warm_keys.push(LogicalKey::Header {
-        index,
-        tree_key: tree_key.clone(),
-        partition: source,
-    });
-    match targets {
-        WarmTargets::SplitLeaf(pair) => {
-            for target in pair {
-                warm_keys.push(LogicalKey::DrainHeader {
-                    index,
-                    tree_key: tree_key.clone(),
-                    partition: target,
-                });
-                // Moved entries are re-encoded against the target's center.
-                warm_keys.push(LogicalKey::LeafCenter {
-                    index,
-                    tree_key: tree_key.clone(),
-                    partition: target,
-                });
-                if has_synopsis {
-                    warm_keys.push(LogicalKey::DrainSynopsis {
-                        index,
-                        tree_key: tree_key.clone(),
-                        partition: target,
-                    });
-                }
-            }
+    let mut warm_keys = Vec::with_capacity(
+        2 + targets.len() * (2 + usize::from(is_leaf) + usize::from(synopsis)) + candidate_count,
+    );
+    warm_keys.extend(topology::header_keys(index, tree_key, source));
+    for &target in targets {
+        warm_keys.extend(topology::header_keys(index, tree_key, target));
+        if is_leaf {
+            // Moved entries are re-encoded against the target's center.
+            warm_keys.push(LogicalKey::LeafCenter {
+                index,
+                tree_key: tree_key.clone(),
+                partition: target,
+            });
         }
-        WarmTargets::Primary(keys) => {
-            for &target in keys {
-                warm_keys.push(LogicalKey::Header {
-                    index,
-                    tree_key: tree_key.clone(),
-                    partition: target,
-                });
-                if is_leaf {
-                    warm_keys.push(LogicalKey::LeafCenter {
-                        index,
-                        tree_key: tree_key.clone(),
-                        partition: target,
-                    });
-                }
-                if is_leaf && has_synopsis {
-                    warm_keys.push(LogicalKey::Synopsis {
-                        index,
-                        tree_key: tree_key.clone(),
-                        partition: target,
-                    });
-                }
-            }
+        if synopsis {
+            warm_keys.push(LogicalKey::Synopsis {
+                index,
+                tree_key: tree_key.clone(),
+                partition: target,
+            });
         }
     }
     match candidates {
@@ -703,7 +665,7 @@ pub(super) async fn warm_drain_keys<T: WriteTxn>(
             }
         }
     }
-    txn.warm_for_update(warm_keys).await
+    txn.batch_get_raw_plain(warm_keys).await.map(drop)
 }
 
 /// Computes the exact remaining source entry count after moving `moved` entries.

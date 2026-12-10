@@ -35,6 +35,8 @@ pub fn open_database(path: &Path) -> OptimisticTransactionDB {
 /// Opens one database at `path` with an explicit default column family
 /// configured by `options`, as `RocksDbBackend` requires.
 pub fn open_database_with(path: &Path, options: &Options) -> OptimisticTransactionDB {
-    let default_cf = ColumnFamilyDescriptor::new(DEFAULT_COLUMN_FAMILY_NAME, options.clone());
+    let mut cf_options = options.clone();
+    ktann_rocksdb::configure_column_family(&mut cf_options);
+    let default_cf = ColumnFamilyDescriptor::new(DEFAULT_COLUMN_FAMILY_NAME, cf_options);
     OptimisticTransactionDB::open_cf_descriptors(options, path, [default_cf]).expect("open RocksDB")
 }

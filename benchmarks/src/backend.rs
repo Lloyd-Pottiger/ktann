@@ -266,6 +266,10 @@ impl<T: ReadOps> ReadOps for MeasuredTxn<T> {
 impl<T: ReadTxn> ReadTxn for MeasuredTxn<T> {}
 
 impl<T: WriteTxn> WriteTxn for MeasuredTxn<T> {
+    fn protect(&mut self, keys: &[Bytes]) -> Result<()> {
+        self.inner.protect(keys)
+    }
+
     fn get_for_update(&mut self, key: Bytes) -> impl Future<Output = Result<Option<Bytes>>> + Send {
         let key_bytes = key.len();
         add(&self.counters.point_read_keys, 1);

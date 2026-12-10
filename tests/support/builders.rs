@@ -7,11 +7,117 @@ use ktann::api::{
 use ktann::storage::backend::Backend;
 use ktann::storage::keys::{LogicalKey, TreeKey};
 use ktann::storage::values::{
-    IndexIdAllocator, IndexLifecycle, IndexManifest, IndexNameEntry, PersistentValue,
+    IndexIdAllocator, IndexLifecycle, IndexManifest, IndexNameEntry, PartitionHeader,
+    PersistentValue, StoredHeader,
 };
-use ktann::storage::{ReadLogicalTxn, WriteLogicalTxn, tree_manifest};
+use ktann::storage::{ReadLogicalTxn, WriteLogicalTxn, topology, tree_manifest};
 
 use super::MemoryBackend;
+
+/// The persisted entries of one complete partition view: its `Header` and,
+/// for a leaf, its `LeafCounter`.
+pub fn header_entries(
+    index: LogicalIndexId,
+    key: &TreeKey,
+    partition: PartitionKey,
+    header: PartitionHeader,
+) -> Vec<(LogicalKey, PersistentValue)> {
+    let [header_key, counter_key] = topology::header_keys(index, key, partition);
+    let (stored, counter) = header.into_stored();
+    let mut entries = vec![(header_key, PersistentValue::PartitionHeader(stored))];
+    if let Some(counter) = counter {
+        entries.push((counter_key, PersistentValue::LeafCounter(counter)));
+    }
+    entries
+}
+
+/// Adds a `LeafCounter` for every leaf `Header` in `entries` that lacks one,
+/// counting the fixture's own Leaf Entries for that partition (epoch 0).
+///
+/// Hand-built topologies seed leaf structure through `StoredHeader`; this
+/// keeps their exact count consistent with the entries they also seed.
+pub fn complete_leaf_counters(entries: &mut Vec<(LogicalKey, PersistentValue)>) {
+    use std::collections::BTreeMap;
+    let mut leaves = BTreeMap::new();
+    let mut counters = std::collections::BTreeSet::new();
+    let mut counts: BTreeMap<_, u64> = BTreeMap::new();
+    for (key, value) in entries.iter() {
+        match (key, value) {
+            (
+                LogicalKey::Header {
+                    index,
+                    tree_key,
+                    partition,
+                },
+                PersistentValue::PartitionHeader(StoredHeader::Leaf(_)),
+            ) => {
+                leaves.insert((*index, tree_key.clone(), *partition), ());
+            }
+            (
+                LogicalKey::LeafCounter {
+                    index,
+                    tree_key,
+                    partition,
+                },
+                _,
+            ) => {
+                counters.insert((*index, tree_key.clone(), *partition));
+            }
+            (
+                LogicalKey::LeafEntry {
+                    index,
+                    tree_key,
+                    partition,
+                    ..
+                },
+                _,
+            ) => {
+                *counts
+                    .entry((*index, tree_key.clone(), *partition))
+                    .or_default() += 1;
+            }
+            _ => {}
+        }
+    }
+    for (leaf, ()) in leaves {
+        if counters.contains(&leaf) {
+            continue;
+        }
+        let count = counts.get(&leaf).copied().unwrap_or(0);
+        let (index, tree_key, partition) = leaf;
+        entries.push((
+            LogicalKey::LeafCounter {
+                index,
+                tree_key,
+                partition,
+            },
+            PersistentValue::LeafCounter(ktann::storage::values::LeafCounter::new(count, 0)),
+        ));
+    }
+}
+
+/// Puts one fixture entry; putting an internal `Header` also deletes the
+/// partition's `LeafCounter`, so a fixture can deepen a leaf into an internal
+/// partition.
+pub async fn put_seed<T: ktann::storage::backend::WriteTxn>(
+    txn: &mut WriteLogicalTxn<'_, T>,
+    key: LogicalKey,
+    value: PersistentValue,
+) {
+    if let (
+        LogicalKey::Header {
+            index,
+            tree_key,
+            partition,
+        },
+        PersistentValue::PartitionHeader(StoredHeader::Internal(_)),
+    ) = (&key, &value)
+    {
+        let [_, counter_key] = topology::header_keys(*index, tree_key, *partition);
+        txn.delete(counter_key).await.expect("delete leaf counter");
+    }
+    txn.put(key, value).await.expect("put fixture entry");
+}
 
 /// A nonzero Logical Index ID for fixtures.
 pub fn id(value: u64) -> LogicalIndexId {

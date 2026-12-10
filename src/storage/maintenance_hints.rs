@@ -1,19 +1,24 @@
 //! Persistent lightweight Structure Maintenance hints.
 //!
-//! Every actionable partition — an oversized `Ready` partition, an undersized
+//! An actionable partition — an oversized `Ready` partition, an undersized
 //! non-root `Ready` partition, an internal `Ready` partition needing graph
 //! maintenance, or a `DrainingSplit` or `Merging` source — carries a
 //! zero-value [`LogicalKey::MaintenanceHint`] under the owning Logical Index's
-//! hash-sharded hint prefix (`0x07`). Hints are updated atomically inside the
-//! same Foreground Mutation or topology transaction that changes the
-//! partition's Header. Search never writes hints; process restarts and queue
-//! overflows recover pending maintenance via a bounded wraparound scan of the
-//! hint prefix.
+//! hash-sharded hint prefix (`0x07`). Topology transactions update hints
+//! atomically with the Header transitions they commit. A Foreground Mutation
+//! judges a leaf's actionability from its snapshot count plus its own
+//! commutative change, so it only ever writes a hint (idempotently, whenever
+//! the resulting `Ready` leaf is actionable) and never deletes one: a stale
+//! hint costs one cleanup, while concurrent writers whose snapshots each miss
+//! a crossing leave the hint to the leaf's next mutation. Search never writes
+//! hints; process restarts and queue overflows recover pending maintenance via
+//! a bounded wraparound scan of the hint prefix.
 //!
 //! Hints are advisory scheduling pointers, never topology authority: workers
 //! always re-read the partition's Header before acting, and delete a stale
-//! hint only after update-protecting `Header` so a concurrent transition back
-//! into an actionable state aborts the cleanup instead of losing the new hint.
+//! hint only after protecting the exact partition view so a concurrent change
+//! back into an actionable state aborts the cleanup instead of losing the new
+//! hint.
 
 use crate::api::{Error, ErrorKind, IndexConfig, LogicalIndexId, PartitionKey, Result};
 use crate::observe::labels::FixupKind;
@@ -105,7 +110,7 @@ pub(crate) fn hint_key(
 }
 
 /// Stages an idempotent persistent hint put into `mutations`.
-fn stage_put(
+pub(crate) fn stage_put(
     mutations: &mut MutationBuilder<'_>,
     index: LogicalIndexId,
     tree_key: &TreeKey,
@@ -218,8 +223,74 @@ pub(crate) async fn scan_range_page<T: ReadOps>(
     Ok((hints, next_cursor))
 }
 
-/// Deletes a stale hint inside `txn` only after update-protecting the
-/// partition's Header and confirming it is absent or non-actionable.
+/// Splits one scanned page of hinted partitions by their views in `txn`'s
+/// snapshot into `(actionable, stale)`: partitions to offer to maintenance,
+/// and absent or non-actionable partitions whose hints only
+/// [`delete_stale_batch`] may clear.
+pub(crate) async fn partition_hinted<T: ReadOps>(
+    txn: &mut ReadLogicalTxn<'_, T>,
+    manifest: &IndexManifest,
+    hinted: Vec<(TreeKey, PartitionKey)>,
+) -> Result<HintedPartitions> {
+    let mut partitioned = HintedPartitions::default();
+    if hinted.is_empty() {
+        return Ok(partitioned);
+    }
+    let views = topology::read_views(txn, manifest.logical_index_id(), &hinted).await?;
+    for (hint, view) in hinted.into_iter().zip(views) {
+        if view.is_some_and(|view| is_actionable(manifest.config(), hint.1, view)) {
+            partitioned.actionable.push(hint);
+        } else {
+            partitioned.stale.push(hint);
+        }
+    }
+    Ok(partitioned)
+}
+
+/// One scanned hint page split by snapshot actionability.
+#[derive(Debug, Default)]
+pub(crate) struct HintedPartitions {
+    /// Partitions whose snapshot view is actionable.
+    pub(crate) actionable: Vec<(TreeKey, PartitionKey)>,
+    /// Absent or non-actionable partitions, candidates for hint cleanup.
+    pub(crate) stale: Vec<(TreeKey, PartitionKey)>,
+}
+
+/// Deletes the hints of every candidate whose exact view in `txn` is absent
+/// or non-actionable, after protecting all candidate views.
+///
+/// Protection makes the cleanup abort when any concurrent membership change
+/// or transition touches a candidate, because that commit may have made it
+/// actionable (and re-marked its hint). Returns whether a delete was staged.
+pub(crate) async fn delete_stale_batch<T: WriteTxn>(
+    txn: &mut WriteLogicalTxn<'_, T>,
+    candidates: &[(TreeKey, PartitionKey)],
+) -> Result<bool> {
+    let manifest = txn.require_manifest()?;
+    let index = manifest.logical_index_id();
+    let keys: Vec<LogicalKey> = candidates
+        .iter()
+        .flat_map(|(tree_key, partition)| topology::header_keys(index, tree_key, *partition))
+        .collect();
+    txn.protect(&keys)?;
+    let views = topology::read_views(txn, index, candidates).await?;
+    let mut mutations = txn.mutations();
+    let mut staged = false;
+    for ((tree_key, partition), view) in candidates.iter().zip(views) {
+        if !view.is_some_and(|view| is_actionable(manifest.config(), *partition, view)) {
+            stage_delete(&mut mutations, index, tree_key, *partition)?;
+            staged = true;
+        }
+    }
+    if staged {
+        txn.apply_final(mutations).await?;
+    }
+    Ok(staged)
+}
+
+/// Deletes a stale hint inside `txn` only after protecting the partition's
+/// exact view (`Header` and, for a leaf, `LeafCounter`) and confirming it is
+/// absent or non-actionable.
 ///
 /// Returns `Ok(true)` when a delete was staged and `txn` should be committed,
 /// or `Ok(false)` when no write is needed (the partition is still actionable or
@@ -231,10 +302,11 @@ pub(crate) async fn delete_if_stale<T: WriteTxn>(
 ) -> Result<bool> {
     let manifest = txn.require_manifest()?;
     let index = manifest.logical_index_id();
-    // Update-protecting `Header` ensures any concurrent mutation or transition
+    // Protecting the exact view ensures any concurrent mutation or transition
     // that makes this partition actionable aborts this cleanup commit rather
     // than deleting the freshly written hint.
-    if let Some(header) = topology::header_for_update(txn, index, tree_key, partition).await?
+    if let Some(header) =
+        topology::header_for_update(txn, index, tree_key, partition, topology::Fence::Exact).await?
         && is_actionable(manifest.config(), partition, header)
     {
         return Ok(false);

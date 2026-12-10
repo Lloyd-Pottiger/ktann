@@ -26,9 +26,10 @@ use crate::runtime::RetryPolicy;
 use crate::runtime::{reads, writes};
 use crate::storage::backend::{Backend, WriteTxn};
 use crate::storage::keys::{LogicalKey, TreeKey};
+use crate::storage::topology::Fence;
 use crate::storage::values::{
     IndexManifest, PartitionSynopsis, PartitionTransition, PersistentValue, ValueCodec,
-    expect_centroid, expect_drain_header, expect_header,
+    expect_centroid,
 };
 use crate::storage::{WriteLogicalTxn, topology};
 
@@ -332,29 +333,16 @@ async fn drain_observed<B: Backend>(
         });
     };
     // Target centroids are immutable once exposed (ADR 0014): read them once
-    // from this snapshot (plus target foreground Headers for leaf balance
-    // hints, saving a write-txn RTT) and precompute exact left/right routing
-    // distances so the write transaction reads zero `VectorRecord`s and runs
-    // zero FWHT.
+    // from this snapshot and precompute exact left/right routing distances so
+    // the write transaction reads zero `VectorRecord`s and runs zero FWHT.
     let index = manifest.logical_index_id();
-    let is_leaf = matches!(scanned.kind, DrainBatch::Leaf(_));
-    let mut meta_keys = Vec::with_capacity(if is_leaf { 4 } else { 2 });
-    for partition in [left, right] {
-        meta_keys.push(LogicalKey::Centroid {
+    let meta_keys = [left, right]
+        .map(|partition| LogicalKey::Centroid {
             index,
             tree_key: tree_key.clone(),
             partition,
-        });
-    }
-    if is_leaf {
-        for partition in [left, right] {
-            meta_keys.push(LogicalKey::Header {
-                index,
-                tree_key: tree_key.clone(),
-                partition,
-            });
-        }
-    }
+        })
+        .into();
     let mut meta_values = read.batch_get(meta_keys).await?.into_iter();
     let (left_centroid, right_centroid) = take_required_pair(&mut meta_values, expect_centroid)?;
     let kernel = manifest.vector_kernel()?;
@@ -365,7 +353,6 @@ async fn drain_observed<B: Backend>(
 
     let scored_batch = match scanned.kind {
         DrainBatch::Leaf(ids) => {
-            let (left_header, right_header) = take_required_pair(&mut meta_values, expect_header)?;
             let mut distances = Vec::with_capacity(ids.len());
             let mut routings = Vec::with_capacity(ids.len() * dim);
             drain::for_each_leaf_routing_vector(&mut read, manifest, ids.iter(), |_, routing| {
@@ -382,7 +369,6 @@ async fn drain_observed<B: Backend>(
                 ids,
                 distances,
                 routings,
-                fg_counts: [left_header.entry_count(), right_header.entry_count()],
             }
         }
         DrainBatch::Child {
@@ -445,9 +431,6 @@ enum SplitDrainBatch {
         /// Row-major snapshot routing vectors aligned with `ids`, used to
         /// re-encode each moved entry against its target's `LeafCenter`.
         routings: Vec<f32>,
-        /// Snapshot foreground `Header` counts for `SplitBalance` hints
-        /// (avoiding an extra plain `Header` RTT inside the write txn).
-        fg_counts: [u32; 2],
     },
     Child(Vec<SplitChildCandidate>),
 }
@@ -476,7 +459,7 @@ async fn drain_attempt<T: WriteTxn>(
                 manifest,
                 tree_key,
                 source,
-                WarmTargets::SplitLeaf([plan.left, plan.right]),
+                WarmTargets(&[plan.left, plan.right]),
                 WarmCandidates::Leaf(ids),
             )
             .await?;
@@ -488,7 +471,7 @@ async fn drain_attempt<T: WriteTxn>(
                 manifest,
                 tree_key,
                 source,
-                WarmTargets::Primary(&[plan.left, plan.right]),
+                WarmTargets(&[plan.left, plan.right]),
                 WarmCandidates::Child(&child_keys),
             )
             .await?;
@@ -496,8 +479,10 @@ async fn drain_attempt<T: WriteTxn>(
     }
 
     // Revalidate the durable state before touching target metadata; served
-    // from the warmed transaction-local cache.
-    let Some(source_header) = topology::header_for_update(txn, index, tree_key, source).await?
+    // from the warmed transaction-local cache. Only structure is fenced: the
+    // batch protects every entry it moves, and counts move commutatively.
+    let Some(source_header) =
+        topology::header_for_update(txn, index, tree_key, source, Fence::Structure).await?
     else {
         return Ok(DrainOutcome::SourceAdvanced);
     };
@@ -515,36 +500,34 @@ async fn drain_attempt<T: WriteTxn>(
     let minimum = manifest
         .config()
         .min_partition_entries(source_header.level());
+    // Both targets' structure is fenced; their views carry the counts used as
+    // balance hints. A target whose structure contradicts the persisted
+    // `DrainingSplit` pair is Corruption.
+    let mut target_headers = [source_header; 2];
+    for (slot, target) in [plan.left, plan.right].into_iter().enumerate() {
+        let header = topology::header_for_update(txn, index, tree_key, target, Fence::Structure)
+            .await?
+            .ok_or_else(|| Error::new(ErrorKind::Corruption))?;
+        if header.level() != source_header.level()
+            || header.transition() != (PartitionTransition::ReceivingSplit { source })
+        {
+            return Err(Error::new(ErrorKind::Corruption));
+        }
+        target_headers[slot] = header;
+    }
+    let [left_header, right_header] = target_headers;
+    let mut balance = SplitBalance::new(
+        source_header.entry_count(),
+        left_header.entry_count(),
+        right_header.entry_count(),
+        minimum,
+    );
     let moved = match &plan.batch {
         SplitDrainBatch::Leaf {
             ids,
             distances,
             routings,
-            fg_counts,
         } => {
-            let mut drain_values = txn
-                .batch_get_for_update(
-                    [plan.left, plan.right]
-                        .map(|partition| LogicalKey::DrainHeader {
-                            index,
-                            tree_key: tree_key.clone(),
-                            partition,
-                        })
-                        .into(),
-                )
-                .await?
-                .into_iter();
-            let (left_drain, right_drain) =
-                take_required_pair(&mut drain_values, expect_drain_header)?;
-            if left_drain.source() != source || right_drain.source() != source {
-                return Err(Error::new(ErrorKind::Corruption));
-            }
-            let mut balance = SplitBalance::new(
-                source_header.entry_count(),
-                fg_counts[0].saturating_add(left_drain.entry_count()),
-                fg_counts[1].saturating_add(right_drain.entry_count()),
-                minimum,
-            );
             let raw_entries =
                 topology::read_raw_leaf_drain_candidates(txn, tree_key, source, ids).await?;
             let mut entries = Vec::with_capacity(ids.len());
@@ -572,8 +555,8 @@ async fn drain_attempt<T: WriteTxn>(
                 source,
                 source_header,
                 topology::LockedLeafTargets::Split([
-                    (plan.left, left_drain),
-                    (plan.right, right_drain),
+                    (plan.left, left_header),
+                    (plan.right, right_header),
                 ]),
                 entries,
             )
@@ -581,26 +564,6 @@ async fn drain_attempt<T: WriteTxn>(
             .0
         }
         SplitDrainBatch::Child(candidates) => {
-            let mut header_values = txn
-                .batch_get_for_update(
-                    [plan.left, plan.right]
-                        .map(|partition| LogicalKey::Header {
-                            index,
-                            tree_key: tree_key.clone(),
-                            partition,
-                        })
-                        .into(),
-                )
-                .await?
-                .into_iter();
-            let (left_header, right_header) =
-                take_required_pair(&mut header_values, expect_header)?;
-            let mut balance = SplitBalance::new(
-                source_header.entry_count(),
-                left_header.entry_count(),
-                right_header.entry_count(),
-                minimum,
-            );
             let child_keys: Vec<PartitionKey> = candidates.iter().map(|c| c.child).collect();
             let entries =
                 topology::read_child_drain_candidates(txn, tree_key, source, &child_keys).await?;

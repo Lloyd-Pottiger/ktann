@@ -17,7 +17,7 @@ to [Bulk Build](bulk-build.md) and [Runtime and operations](runtime-operations.m
 
 ## Model and configuration
 
-The graph is a derived routing structure. Single-key Headers, Child Entries,
+The graph is a derived routing structure. Internal Headers, Child Entries,
 and record membership remain authoritative. A persisted graph is
 bound to the exact sorted Child Entry snapshot (`base_keys`) captured at its
 `Header::graph_epoch` (`0 < graph_epoch <= cache_epoch`); edges never cross

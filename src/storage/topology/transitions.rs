@@ -10,10 +10,9 @@ use crate::storage::keys::{self, LogicalKey, TreeKey};
 use crate::storage::maintenance_hints;
 use crate::storage::tree_manifest::reserve_partition_keys;
 use crate::storage::values::{
-    CHILD_DELTA_WINDOW, ChildEntry, DrainHeader, IndexManifest, LeafCenterValue, PartitionCentroid,
+    CHILD_DELTA_WINDOW, ChildEntry, IndexManifest, LeafCenterValue, PartitionCentroid,
     PartitionHeader, PartitionState, PartitionSynopsis, PartitionTransition, PersistentValue,
-    RecordLocation, child_entry_digest_u128, expect_centroid, expect_drain_header,
-    expect_graph_descriptor, expect_header, expect_synopsis,
+    RecordLocation, child_entry_digest_u128, expect_centroid, expect_graph_descriptor,
 };
 use crate::storage::{LogicalRange, MutationBuilder, WriteLogicalTxn};
 
@@ -21,7 +20,10 @@ use super::discovery::{lock_incoming_edge_and_find_ready_peer, resolve_and_lock_
 use super::relocation::{
     RawLeafDrainEntry, lock_ready_targets, reencode_leaf_entry, stage_merge_leaf_moves,
 };
-use super::{corrupt, header_for_update, stage_child_delta};
+use super::{
+    Fence, corrupt, header_for_update, header_keys, leaf_counter_key, stage_child_delta,
+    stage_created_header, stage_header, stage_header_delete,
+};
 
 /// The number of split targets one split reserves and exposes; binary fanout
 /// is a fixed persistent format protocol choice.
@@ -166,8 +168,15 @@ pub async fn split_or_expose<T: WriteTxn>(
     {
         let manifest = txn.require_manifest()?;
         let staged = stage_atomic_leaf_split(txn, manifest, tree_key, &split, plan);
-        // An over-budget complete split exposes in the same transaction.
-        if let Some(outcome) = apply_if_admitted(txn, staged).await? {
+        // The atomic split moves exactly the snapshot entries, so it fences the
+        // source's counter: any concurrent membership change aborts it. An
+        // over-budget complete split exposes in the same transaction instead.
+        let fence = [leaf_counter_key(
+            manifest.logical_index_id(),
+            tree_key,
+            source,
+        )];
+        if let Some(outcome) = apply_if_admitted(txn, staged, &fence).await? {
             return Ok(outcome);
         }
     }
@@ -191,9 +200,13 @@ async fn lock_split_source<'c, T: WriteTxn>(
     let manifest = txn.require_manifest()?;
     let index = manifest.logical_index_id();
 
-    // Update-protect `Header(source)` so concurrent splits or foreground writes
-    // serialize cleanly; its absence means a completed split/merge retired it.
-    let Some(source_header) = header_for_update(txn, index, tree_key, source).await? else {
+    // Protect the source's structure so concurrent transitions serialize; its
+    // absence means a completed split/merge retired it. Concurrent membership
+    // changes do not conflict: exposure redirects later writes, and the drain
+    // moves every entry the counter accounts for.
+    let Some(source_header) =
+        header_for_update(txn, index, tree_key, source, Fence::Structure).await?
+    else {
         return Ok(Err(ExposeOutcome::SourceAdvanced));
     };
     match source_header.transition() {
@@ -359,14 +372,7 @@ fn stage_membership_edit(
         added_keys,
         removed.into_iter().collect(),
     )?;
-    mutations.put(
-        LogicalKey::Header {
-            index,
-            tree_key: tree_key.clone(),
-            partition: parent,
-        },
-        PersistentValue::PartitionHeader(after),
-    )?;
+    stage_header(mutations, index, tree_key, parent, after)?;
     maintenance_hints::stage_transition(
         mutations,
         manifest.config(),
@@ -425,9 +431,9 @@ fn stage_atomic_leaf_split<'manifest, T: WriteTxn>(
     let mut mutations = txn.mutations();
     let centers = split.leaf_centers()?;
 
-    // Create two Ready leaf targets with exact counts, cache_epoch = 1, exact
-    // Synopses (if enabled), their trained-centroid LeafCenters, and no
-    // transient centroid or drain sidecars.
+    // Create two Ready leaf targets with exact counters (cache_epoch = 1),
+    // exact Synopses (if enabled), their trained-centroid LeafCenters, and no
+    // transient centroid.
     let target_parent_hint = Some(parent.map_or(PartitionKey::ROOT, |(pk, _, _)| pk));
     let mut target_headers = [source_header; 2];
     for (slot, (target, count)) in [(left, left_count), (right, right_count)]
@@ -437,14 +443,7 @@ fn stage_atomic_leaf_split<'manifest, T: WriteTxn>(
         let target_header =
             PartitionHeader::new(1, count, 1, target_parent_hint, PartitionTransition::Ready)
                 .map_err(|_| corrupt())?;
-        mutations.put(
-            LogicalKey::Header {
-                index,
-                tree_key: tree_key.clone(),
-                partition: target,
-            },
-            PersistentValue::PartitionHeader(target_header),
-        )?;
+        stage_created_header(&mut mutations, index, tree_key, target, target_header)?;
         if let Some(synopses) = plan.target_synopses {
             mutations.put(
                 LogicalKey::Synopsis {
@@ -556,6 +555,8 @@ fn stage_atomic_leaf_split<'manifest, T: WriteTxn>(
                 tree_key: tree_key.clone(),
                 partition: source,
             })?;
+            // The promoted internal root keeps its count in its `Header`.
+            mutations.delete(leaf_counter_key(index, tree_key, source))?;
             let promoted = source_header.promote_root(digest_added.to_be_bytes())?;
             stage_membership_edit(
                 &mut mutations,
@@ -582,8 +583,8 @@ fn stage_atomic_leaf_split<'manifest, T: WriteTxn>(
 }
 
 /// Creates both `ReceivingSplit` targets (with transient centroids and, for
-/// leaves, empty drain sidecars), installs their Child Entries in a non-root
-/// `parent`, and advances the locked source to `DrainingSplit`.
+/// leaves, zero counters and empty Synopses), installs their Child Entries in a
+/// non-root `parent`, and advances the locked source to `DrainingSplit`.
 ///
 /// Target keys come from the never-reused Partition Key allocator (ADR 0013),
 /// so no target key can already exist and none is read.
@@ -614,22 +615,19 @@ async fn apply_expose_split_locked<T: WriteTxn>(
     };
     let mut mutations = txn.mutations();
     for (slot, (target, centroid)) in split.pairs().into_iter().enumerate() {
-        mutations.put(
-            LogicalKey::Header {
-                index,
-                tree_key: tree_key.clone(),
-                partition: target,
-            },
-            PersistentValue::PartitionHeader(
-                PartitionHeader::new(
-                    level,
-                    0,
-                    0,
-                    target_parent_hint,
-                    PartitionTransition::ReceivingSplit { source },
-                )
-                .map_err(|_| corrupt())?,
-            ),
+        stage_created_header(
+            &mut mutations,
+            index,
+            tree_key,
+            target,
+            PartitionHeader::new(
+                level,
+                0,
+                0,
+                target_parent_hint,
+                PartitionTransition::ReceivingSplit { source },
+            )
+            .map_err(|_| corrupt())?,
         )?;
         // Transient `ReceivingSplit`-only centroid (deleted in `finalize_split`).
         mutations.put(
@@ -651,25 +649,9 @@ async fn apply_expose_split_locked<T: WriteTxn>(
                     centers.as_ref().ok_or_else(corrupt)?[slot].clone(),
                 )),
             )?;
-            mutations.put(
-                LogicalKey::DrainHeader {
-                    index,
-                    tree_key: tree_key.clone(),
-                    partition: target,
-                },
-                PersistentValue::DrainHeader(DrainHeader::empty(source)),
-            )?;
             if has_synopsis {
                 mutations.put(
                     LogicalKey::Synopsis {
-                        index,
-                        tree_key: tree_key.clone(),
-                        partition: target,
-                    },
-                    PersistentValue::PartitionSynopsis(PartitionSynopsis::empty(manifest)),
-                )?;
-                mutations.put(
-                    LogicalKey::DrainSynopsis {
                         index,
                         tree_key: tree_key.clone(),
                         partition: target,
@@ -702,13 +684,12 @@ async fn apply_expose_split_locked<T: WriteTxn>(
     let updated_source_header = source_header
         .with_transition(PartitionTransition::DrainingSplit { left, right })
         .map_err(|_| corrupt())?;
-    mutations.put(
-        LogicalKey::Header {
-            index,
-            tree_key: tree_key.clone(),
-            partition: source,
-        },
-        PersistentValue::PartitionHeader(updated_source_header),
+    stage_header(
+        &mut mutations,
+        index,
+        tree_key,
+        source,
+        updated_source_header,
     )?;
     maintenance_hints::stage_transition(
         &mut mutations,
@@ -758,12 +739,11 @@ impl SourceRemoval {
 /// promoted target Headers and the updated parent's before/after Headers for
 /// follow-up maintenance admission.
 ///
-/// The exact update-protected source Header count is the sole proof of
-/// emptiness; no entry scan is repeated (ADR 0014). The transaction
-/// revalidates the `DrainingSplit { left, right }` state, promotes both
-/// targets from `ReceivingSplit` to `Ready` (folding level-1 target
-/// `DrainHeader` and `DrainSynopsis` sidecars into their primary keys and
-/// deleting both sidecars), and switches the topology:
+/// The exact source count, read with the source's counter protected, is the
+/// sole proof of emptiness; no entry scan is repeated (ADR 0014). The
+/// transaction revalidates the `DrainingSplit { left, right }` state, promotes
+/// both targets from `ReceivingSplit` to `Ready` by rewriting only their
+/// structure, and switches the topology:
 ///
 /// - **Non-root**: the source's unique incoming Child Entry — resolved via the
 ///   advisory `parent_hint` with bounded root-down fallback and
@@ -782,7 +762,8 @@ pub async fn finalize_split<T: WriteTxn>(
 ) -> Result<FinalizeOutcome> {
     let manifest = txn.require_manifest()?;
     let index = manifest.logical_index_id();
-    let Some(header) = header_for_update(txn, index, tree_key, source).await? else {
+    // The exact source count fences every concurrent removal from the source.
+    let Some(header) = header_for_update(txn, index, tree_key, source, Fence::Exact).await? else {
         // Header is gone: a previous committed finalize completed this split.
         return Ok(FinalizeOutcome::AlreadyCompleted);
     };
@@ -793,55 +774,17 @@ pub async fn finalize_split<T: WriteTxn>(
         return Ok(FinalizeOutcome::NotDrained);
     }
     let level = header.level();
-    let has_synopsis = manifest.has_synopsis();
 
     // Promote both targets; a target in any other state contradicts the
-    // committed DrainingSplit source and is Corruption. One update-protected
-    // batch reads both targets' Headers and, for level-1 leaves, their
-    // DrainHeader (plus Synopsis and DrainSynopsis when synopsis-tracked).
-    let mut target_read_keys = Vec::with_capacity(if level == 1 { 8 } else { 2 });
-    for target in [left, right] {
-        target_read_keys.push(LogicalKey::Header {
-            index,
-            tree_key: tree_key.clone(),
-            partition: target,
-        });
-        if level == 1 {
-            target_read_keys.push(LogicalKey::DrainHeader {
-                index,
-                tree_key: tree_key.clone(),
-                partition: target,
-            });
-            if has_synopsis {
-                target_read_keys.push(LogicalKey::Synopsis {
-                    index,
-                    tree_key: tree_key.clone(),
-                    partition: target,
-                });
-                target_read_keys.push(LogicalKey::DrainSynopsis {
-                    index,
-                    tree_key: tree_key.clone(),
-                    partition: target,
-                });
-            }
-        }
-    }
-    let mut target_values = txn
-        .batch_get_for_update(target_read_keys)
-        .await?
-        .into_iter();
+    // committed DrainingSplit source and is Corruption. Only their structure
+    // changes, so it alone is protected and their counters keep accumulating
+    // concurrent membership changes.
     let mut mutations = txn.mutations();
     let mut promoted_targets = [header; 2];
     for (slot, target) in [left, right].into_iter().enumerate() {
-        let target_header_key = LogicalKey::Header {
-            index,
-            tree_key: tree_key.clone(),
-            partition: target,
-        };
-        let Some(header_value) = target_values.next() else {
-            return Err(Error::new(ErrorKind::Backend));
-        };
-        let target_header = expect_header(header_value)?.ok_or_else(corrupt)?;
+        let target_header = header_for_update(txn, index, tree_key, target, Fence::Structure)
+            .await?
+            .ok_or_else(corrupt)?;
         match target_header.transition() {
             PartitionTransition::ReceivingSplit { source: s } if s == source => {}
             _ => return Err(corrupt()),
@@ -849,58 +792,21 @@ pub async fn finalize_split<T: WriteTxn>(
         if target_header.level() != level {
             return Err(corrupt());
         }
-        let promoted_target_header = if level == 1 {
-            let Some(drain_header_value) = target_values.next() else {
-                return Err(Error::new(ErrorKind::Backend));
-            };
-            let drain_header = expect_drain_header(drain_header_value)?.ok_or_else(corrupt)?;
-            if has_synopsis {
-                let (Some(synopsis_value), Some(drain_synopsis_value)) =
-                    (target_values.next(), target_values.next())
-                else {
-                    return Err(Error::new(ErrorKind::Backend));
-                };
-                let mut synopsis = expect_synopsis(synopsis_value)?.ok_or_else(corrupt)?;
-                let drain_synopsis = expect_synopsis(drain_synopsis_value)?.ok_or_else(corrupt)?;
-                if synopsis
-                    .merge(manifest, &drain_synopsis)
-                    .map_err(|_| corrupt())?
-                {
-                    mutations.put(
-                        LogicalKey::Synopsis {
-                            index,
-                            tree_key: tree_key.clone(),
-                            partition: target,
-                        },
-                        PersistentValue::PartitionSynopsis(synopsis),
-                    )?;
-                }
-                mutations.delete(LogicalKey::DrainSynopsis {
-                    index,
-                    tree_key: tree_key.clone(),
-                    partition: target,
-                })?;
-            }
-            mutations.delete(LogicalKey::DrainHeader {
-                index,
-                tree_key: tree_key.clone(),
-                partition: target,
-            })?;
-            target_header.fold_drain_to_ready(drain_header)?
-        } else {
-            target_header
-                .with_transition(PartitionTransition::Ready)
-                .map_err(|_| corrupt())?
-        };
+        let promoted_target_header = target_header
+            .with_transition(PartitionTransition::Ready)
+            .map_err(|_| corrupt())?;
         // Delete transient `ReceivingSplit`-only Centroid upon promotion to `Ready`.
         mutations.delete(LogicalKey::Centroid {
             index,
             tree_key: tree_key.clone(),
             partition: target,
         })?;
-        mutations.put(
-            target_header_key,
-            PersistentValue::PartitionHeader(promoted_target_header),
+        stage_header(
+            &mut mutations,
+            index,
+            tree_key,
+            target,
+            promoted_target_header,
         )?;
         maintenance_hints::stage_transition(
             &mut mutations,
@@ -947,12 +853,16 @@ pub async fn finalize_split<T: WriteTxn>(
         };
         let left_centroid = expect_centroid(left_centroid)?.ok_or_else(corrupt)?;
         let right_centroid = expect_centroid(right_centroid)?.ok_or_else(corrupt)?;
-        if level == 1 && has_synopsis {
-            mutations.delete(LogicalKey::Synopsis {
-                index,
-                tree_key: tree_key.clone(),
-                partition: PartitionKey::ROOT,
-            })?;
+        if level == 1 {
+            if manifest.has_synopsis() {
+                mutations.delete(LogicalKey::Synopsis {
+                    index,
+                    tree_key: tree_key.clone(),
+                    partition: PartitionKey::ROOT,
+                })?;
+            }
+            // The promoted internal root keeps its count in its `Header`.
+            mutations.delete(leaf_counter_key(index, tree_key, PartitionKey::ROOT))?;
         }
         if level == 1 {
             mutations.delete(LogicalKey::LeafCenter {
@@ -1078,7 +988,10 @@ pub async fn merge_or_begin<T: WriteTxn>(
 ) -> Result<MergeOrBegin> {
     let manifest = txn.require_manifest()?;
     let index = manifest.logical_index_id();
-    let Some(header) = header_for_update(txn, index, tree_key, source).await? else {
+    // The structure fence serializes transitions; `Ready -> Merging` then
+    // redirects later inserts and the drain moves every counted entry.
+    let Some(header) = header_for_update(txn, index, tree_key, source, Fence::Structure).await?
+    else {
         return Ok(MergeOrBegin::Begin(MergeStart::NotEligible));
     };
 
@@ -1136,9 +1049,9 @@ async fn try_atomic_leaf_merge<T: WriteTxn>(
     targets.sort_unstable();
     targets.dedup();
 
-    // Coalesce the advisory incoming edge and target Headers/Synopses into one
-    // update-protected round trip.
-    let mut warm_keys = Vec::with_capacity(2 + 3 * targets.len());
+    // Coalesce the advisory incoming edge and target views/Synopses into one
+    // snapshot round trip; the checked paths below protect what they depend on.
+    let mut warm_keys = Vec::with_capacity(2 + 4 * targets.len());
     if let Some(hint) = source_header.parent_hint() {
         warm_keys.push(LogicalKey::Header {
             index,
@@ -1153,11 +1066,7 @@ async fn try_atomic_leaf_merge<T: WriteTxn>(
         });
     }
     for &partition in &targets {
-        warm_keys.push(LogicalKey::Header {
-            index,
-            tree_key: tree_key.clone(),
-            partition,
-        });
+        warm_keys.extend(header_keys(index, tree_key, partition));
         warm_keys.push(LogicalKey::LeafCenter {
             index,
             tree_key: tree_key.clone(),
@@ -1172,7 +1081,7 @@ async fn try_atomic_leaf_merge<T: WriteTxn>(
         }
     }
     if !warm_keys.is_empty() {
-        txn.warm_for_update(warm_keys).await?;
+        txn.batch_get_raw_plain(warm_keys).await?;
     }
 
     if targets.is_empty() {
@@ -1220,7 +1129,9 @@ async fn try_atomic_leaf_merge<T: WriteTxn>(
         ))
     }
     .await;
-    apply_if_admitted(txn, staged).await
+    // The atomic merge moves exactly the snapshot entries, so it fences the
+    // source's counter: any concurrent membership change aborts it.
+    apply_if_admitted(txn, staged, &[leaf_counter_key(index, tree_key, source)]).await
 }
 
 /// Applies one staged atomic transition when it fits the transaction's
@@ -1230,9 +1141,11 @@ async fn try_atomic_leaf_merge<T: WriteTxn>(
 async fn apply_if_admitted<T: WriteTxn, O>(
     txn: &mut WriteLogicalTxn<'_, T>,
     staged: Result<(MutationBuilder<'_>, Option<LogicalRange>, O)>,
+    fence: &[LogicalKey],
 ) -> Result<Option<O>> {
     match staged {
         Ok((mutations, clear, outcome)) if txn.can_apply_with_clear(&mutations, clear.as_ref()) => {
+            txn.protect(fence)?;
             txn.apply_final(mutations).await?;
             if let Some(range) = clear {
                 txn.clear_range(&range).await?;
@@ -1266,14 +1179,7 @@ async fn apply_begin_merge_locked<T: WriteTxn>(
         .with_transition(PartitionTransition::Merging)
         .map_err(|_| corrupt())?;
     let mut mutations = txn.mutations();
-    mutations.put(
-        LogicalKey::Header {
-            index,
-            tree_key: tree_key.clone(),
-            partition: source,
-        },
-        PersistentValue::PartitionHeader(updated_header),
-    )?;
+    stage_header(&mut mutations, index, tree_key, source, updated_header)?;
     maintenance_hints::stage_transition(
         &mut mutations,
         manifest.config(),
@@ -1354,7 +1260,8 @@ pub async fn finalize_merge<T: WriteTxn>(
 ) -> Result<FinalizeMergeOutcome> {
     let manifest = txn.require_manifest()?;
     let index = manifest.logical_index_id();
-    let Some(header) = header_for_update(txn, index, tree_key, source).await? else {
+    // The exact source count fences every concurrent removal from the source.
+    let Some(header) = header_for_update(txn, index, tree_key, source, Fence::Exact).await? else {
         return Ok(FinalizeMergeOutcome::AlreadyCompleted);
     };
     if !matches!(header.transition(), PartitionTransition::Merging) {
@@ -1511,7 +1418,8 @@ async fn apply_remove_source_prefix<T: WriteTxn>(
 /// Stages retirement of one non-root source whose entries are gone or staged
 /// for relocation: deletes its `MaintenanceHint` (outside the partition
 /// prefix) and, under [`SourceRemoval::PointDeletes`], its leaf `Synopsis`,
-/// `LeafCenter`, and `Header`. Internal auxiliary keys are the caller's responsibility.
+/// `LeafCenter`, `Header`, and `LeafCounter`. Internal auxiliary keys are the
+/// caller's responsibility.
 ///
 /// Returns the partition range the caller must clear after applying
 /// `mutations` under [`SourceRemoval::TransactionalClear`].
@@ -1546,11 +1454,7 @@ fn stage_source_retirement(
                     partition: source,
                 })?;
             }
-            mutations.delete(LogicalKey::Header {
-                index,
-                tree_key: tree_key.clone(),
-                partition: source,
-            })?;
+            stage_header_delete(mutations, index, tree_key, source)?;
             Ok(None)
         }
     }
@@ -1677,6 +1581,11 @@ mod tests {
     }
 
     impl WriteTxn for MapWriteTxn {
+        fn protect(&mut self, keys: &[Bytes]) -> crate::api::Result<()> {
+            self.protected_keys.extend(keys.iter().cloned());
+            Ok(())
+        }
+
         async fn get_for_update(&mut self, key: Bytes) -> crate::api::Result<Option<Bytes>> {
             self.protected_keys.push(key.clone());
             Ok(self.data.get(&key).cloned())
@@ -1712,6 +1621,14 @@ mod tests {
                     Mutation::Delete { key } => {
                         self.written_keys.push(key.clone());
                         self.data.remove(&key);
+                    }
+                    Mutation::Add { key, operand } => {
+                        self.written_keys.push(key.clone());
+                        let sum = crate::storage::backend::add_le(
+                            self.data.get(&key).map(Bytes::as_ref),
+                            &operand,
+                        );
+                        self.data.insert(key, sum);
                     }
                 }
             }
@@ -1755,21 +1672,17 @@ mod tests {
         // `TreeManifest` to prove `expose_split_with_reserved_keys` never reads
         // or writes it.
         let mut raw = MapWriteTxn::default();
-        let header_key = LogicalKey::Header {
-            index: id(1),
-            tree_key: tree_key.clone(),
-            partition: pk(1),
-        };
-        raw.data.insert(
-            Bytes::from(keys::encode_key(&header_key).unwrap()),
-            Bytes::from(
-                codec
-                    .encode(&PersistentValue::PartitionHeader(
-                        PartitionHeader::new(1, 5, 1, None, PartitionTransition::Ready).unwrap(),
-                    ))
-                    .unwrap(),
-            ),
-        );
+        for (key, value) in crate::storage::topology::header_entries(
+            id(1),
+            &tree_key,
+            pk(1),
+            PartitionHeader::new(1, 5, 1, None, PartitionTransition::Ready).unwrap(),
+        ) {
+            raw.data.insert(
+                Bytes::from(keys::encode_key(&key).unwrap()),
+                Bytes::from(codec.encode(&value).unwrap()),
+            );
+        }
 
         seed_origin_centers(&mut raw, &manifest, &tree_key, &[pk(1)]);
         let left_c = PartitionCentroid::new([0.0_f32, 0.0]);
@@ -1819,7 +1732,7 @@ mod tests {
         assert!(!raw_after.protected_keys.contains(&tree_manifest_raw));
         assert!(!raw_after.written_keys.contains(&tree_manifest_raw));
         assert!(!raw_after.written_keys.contains(&hint_raw));
-        // 2 targets * (Header + Centroid + LeafCenter + DrainHeader) + 1 source
+        // 2 targets * (Header + LeafCounter + Centroid + LeafCenter) + 1 source
         // Header = 9 writes.
         assert_eq!(raw_after.written_keys.len(), 9);
 
@@ -1932,15 +1845,11 @@ mod tests {
                 parent_digest,
             )
             .unwrap();
-            put_kv(
-                &mut raw,
-                &LogicalKey::Header {
-                    index: id(1),
-                    tree_key: tree_key.clone(),
-                    partition: pk(1),
-                },
-                &PersistentValue::PartitionHeader(parent_before),
-            );
+            for (key, value) in
+                crate::storage::topology::header_entries(id(1), &tree_key, pk(1), parent_before)
+            {
+                put_kv(&mut raw, &key, &value);
+            }
             put_kv(
                 &mut raw,
                 &LogicalKey::ChildEntry {
@@ -1961,17 +1870,14 @@ mod tests {
                 },
                 &PersistentValue::ChildEntry(peer_edge.clone()),
             );
-            put_kv(
-                &mut raw,
-                &LogicalKey::Header {
-                    index: id(1),
-                    tree_key: tree_key.clone(),
-                    partition: pk(2),
-                },
-                &PersistentValue::PartitionHeader(
-                    PartitionHeader::new(1, 5, 7, Some(pk(1)), PartitionTransition::Ready).unwrap(),
-                ),
-            );
+            for (key, value) in crate::storage::topology::header_entries(
+                id(1),
+                &tree_key,
+                pk(2),
+                PartitionHeader::new(1, 5, 7, Some(pk(1)), PartitionTransition::Ready).unwrap(),
+            ) {
+                put_kv(&mut raw, &key, &value);
+            }
             seed_origin_centers(&mut raw, &manifest, &tree_key, &[pk(2)]);
             put_kv(
                 &mut raw,
@@ -2048,13 +1954,16 @@ mod tests {
             assert_eq!(updated_parent.2.child_edits(), 5);
 
             let after = txn.into_raw();
-            // Strictly 3 topology read-conflict keys (Manifest is the 4th in open_validated_write).
+            // Strictly 4 topology conflict keys (Manifest is the 5th in
+            // open_validated_write): the source's structure, the parent edge,
+            // and the source counter fencing its exact membership.
             assert_eq!(
                 after.protected_keys,
                 vec![
                     Bytes::from(keys::header_key(id(1), &tree_key, pk(2))),
                     Bytes::from(keys::header_key(id(1), &tree_key, pk(1))),
                     Bytes::from(keys::child_entry_key(id(1), &tree_key, pk(1), pk(2))),
+                    Bytes::from(keys::leaf_counter_key(id(1), &tree_key, pk(2))),
                 ]
             );
             assert_eq!(
@@ -2077,24 +1986,8 @@ mod tests {
                         pk(2)
                     )))
             );
-            // Zero transient sidecars or centroids on targets.
+            // Zero transient centroids on targets.
             for target in [pk(10), pk(11)] {
-                assert!(
-                    !after.data.contains_key(&Bytes::from(keys::drain_header_key(
-                        id(1),
-                        &tree_key,
-                        target
-                    )))
-                );
-                assert!(
-                    !after
-                        .data
-                        .contains_key(&Bytes::from(keys::drain_synopsis_key(
-                            id(1),
-                            &tree_key,
-                            target
-                        )))
-                );
                 assert!(!after.data.contains_key(&Bytes::from(keys::centroid_key(
                     id(1),
                     &tree_key,
@@ -2155,15 +2048,11 @@ mod tests {
                 Bytes::from(codec.encode(value).unwrap()),
             );
         };
-        put_kv(
-            &mut raw,
-            &LogicalKey::Header {
-                index: id(1),
-                tree_key: tree_key.clone(),
-                partition: pk(1),
-            },
-            &PersistentValue::PartitionHeader(parent_before),
-        );
+        for (key, value) in
+            crate::storage::topology::header_entries(id(1), tree_key, pk(1), parent_before)
+        {
+            put_kv(&mut raw, &key, &value);
+        }
         put_kv(
             &mut raw,
             &LogicalKey::ChildEntry {
@@ -2184,35 +2073,29 @@ mod tests {
             },
             &PersistentValue::ChildEntry(peer_edge),
         );
-        put_kv(
-            &mut raw,
-            &LogicalKey::Header {
-                index: id(1),
-                tree_key: tree_key.clone(),
-                partition: pk(2),
-            },
-            &PersistentValue::PartitionHeader(
-                PartitionHeader::new(
-                    1,
-                    u32::try_from(source_entries.len()).unwrap(),
-                    source_epoch,
-                    Some(pk(1)),
-                    PartitionTransition::Ready,
-                )
-                .unwrap(),
-            ),
-        );
-        put_kv(
-            &mut raw,
-            &LogicalKey::Header {
-                index: id(1),
-                tree_key: tree_key.clone(),
-                partition: pk(3),
-            },
-            &PersistentValue::PartitionHeader(
-                PartitionHeader::new(1, peer_count, 2, Some(pk(1)), peer_transition).unwrap(),
-            ),
-        );
+        for (key, value) in crate::storage::topology::header_entries(
+            id(1),
+            tree_key,
+            pk(2),
+            PartitionHeader::new(
+                1,
+                u32::try_from(source_entries.len()).unwrap(),
+                source_epoch,
+                Some(pk(1)),
+                PartitionTransition::Ready,
+            )
+            .unwrap(),
+        ) {
+            put_kv(&mut raw, &key, &value);
+        }
+        for (key, value) in crate::storage::topology::header_entries(
+            id(1),
+            tree_key,
+            pk(3),
+            PartitionHeader::new(1, peer_count, 2, Some(pk(1)), peer_transition).unwrap(),
+        ) {
+            put_kv(&mut raw, &key, &value);
+        }
         seed_origin_centers(&mut raw, manifest, tree_key, &[pk(2), pk(3)]);
         if manifest.has_synopsis() {
             for part in [pk(2), pk(3)] {
@@ -2360,21 +2243,21 @@ mod tests {
                 tree_key: tree_key.clone(),
                 partition: pk(3),
             };
-            let PersistentValue::PartitionHeader(peer_header) = codec
-                .decode(
-                    &peer_key,
-                    after
-                        .data
-                        .get(&Bytes::from(keys::encode_key(&peer_key).unwrap()))
-                        .unwrap()
-                        .clone(),
-                )
-                .unwrap()
-            else {
-                panic!("expected peer header");
-            };
-            assert_eq!(peer_header.entry_count(), 7);
-            assert_eq!(peer_header.cache_epoch(), 4);
+            let peer_counter = crate::storage::values::LeafCounter::decode_raw(
+                after
+                    .data
+                    .get(&Bytes::from(keys::leaf_counter_key(
+                        id(1),
+                        &tree_key,
+                        pk(3),
+                    )))
+                    .unwrap()
+                    .clone(),
+            )
+            .unwrap();
+            let _ = &peer_key;
+            assert_eq!(peer_counter.entry_count(), 7);
+            assert_eq!(peer_counter.cache_epoch(), 4);
             // Both records moved to pk(3), re-encoded against its center, with
             // updated RecordLocations.
             let reencoded = crate::search::rabitq::ValidatedRaBitQ::encode(

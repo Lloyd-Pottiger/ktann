@@ -15,20 +15,20 @@ use ktann::maintenance::training::train_split_centroids;
 use ktann::runtime::Runtime;
 use ktann::storage::backend::{Backend, WriteTxn};
 use ktann::storage::keys::{self, LogicalKey, TreeKey};
+use ktann::storage::topology::Fence;
 use ktann::storage::values::{
-    ChildEntry, DrainHeader, IndexManifest, LeafEntry, PartitionHeader, PartitionState,
-    PartitionSynopsis, PartitionTransition, PersistentValue, RecordLocation, ValueCodec,
-    VectorRecord,
+    ChildEntry, IndexManifest, LeafEntry, PartitionHeader, PartitionState, PartitionSynopsis,
+    PartitionTransition, PersistentValue, RecordLocation, ValueCodec, VectorRecord,
 };
 use ktann::storage::{MutationBuilder, WriteLogicalTxn, membership, topology, tree_manifest};
 
 use crate::support::builders::{create_committed_tree, pk, read_txn, tree_key, write_txn};
 use crate::support::topology_probe::{
     TreeKeys, all_partitions, assert_exact_membership, assert_fault_kind, assert_searchable,
-    backend, backend_with_clear, centroid_of, config, drain_header_of, drain_synopsis_of,
-    drive_split_to_completion, edge_of, header_of, leaf_entry_of, location_of, make_runtime,
-    put_entries, reachable_leaves, record, retry, rid, scan_child_entries, scan_leaf_entries,
-    seed_records, stage_drained_branch, state_of, synopsis_of,
+    backend, backend_with_clear, centroid_of, config, drive_split_to_completion, edge_of,
+    header_of, leaf_entry_of, location_of, make_runtime, put_entries, reachable_leaves, record,
+    retry, rid, scan_child_entries, scan_leaf_entries, seed_records, stage_drained_branch,
+    state_of, synopsis_of,
 };
 use crate::support::{CommitFault, MemoryBackend, read_manifest};
 
@@ -135,8 +135,8 @@ async fn read_raw_drain_candidate<T: WriteTxn>(
     }
 }
 
-/// Locks `source`'s `DrainingSplit` Header and both targets' `DrainHeader`s in
-/// `txn` and delegates to [`topology::relocate_raw_leaf_entries`].
+/// Fences `source`'s `DrainingSplit` structure and both targets' structure
+/// in `txn` and delegates to [`topology::relocate_raw_leaf_entries`].
 async fn relocate_split_leaf<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
     manifest: &IndexManifest,
@@ -145,36 +145,24 @@ async fn relocate_split_leaf<T: WriteTxn>(
     moves: Vec<topology::RawLeafDrainEntry>,
 ) -> ktann::api::Result<usize> {
     let index = manifest.logical_index_id();
-    let source_header = topology::header_for_update(txn, index, key, source)
+    let source_header = topology::header_for_update(txn, index, key, source, Fence::Structure)
         .await?
         .expect("source header");
     let PartitionTransition::DrainingSplit { left, right } = source_header.transition() else {
         panic!("expected DrainingSplit source, got {source_header:?}");
     };
-    let mut vals = txn
-        .batch_get_for_update(
-            [left, right]
-                .map(|partition| LogicalKey::DrainHeader {
-                    index,
-                    tree_key: key.clone(),
-                    partition,
-                })
-                .into(),
-        )
+    let left_header = topology::header_for_update(txn, index, key, left, Fence::Structure)
         .await?
-        .into_iter();
-    let Some(PersistentValue::DrainHeader(left_dh)) = vals.next().expect("left slot") else {
-        panic!("expected left drain header");
-    };
-    let Some(PersistentValue::DrainHeader(right_dh)) = vals.next().expect("right slot") else {
-        panic!("expected right drain header");
-    };
+        .expect("left header");
+    let right_header = topology::header_for_update(txn, index, key, right, Fence::Structure)
+        .await?
+        .expect("right header");
     topology::relocate_raw_leaf_entries(
         txn,
         key,
         source,
         source_header,
-        topology::LockedLeafTargets::Split([(left, left_dh), (right, right_dh)]),
+        topology::LockedLeafTargets::Split([(left, left_header), (right, right_header)]),
         moves,
     )
     .await
@@ -191,31 +179,17 @@ async fn relocate_children<T: WriteTxn>(
     moves: Vec<(PartitionKey, ChildEntry, PartitionKey)>,
 ) -> ktann::api::Result<usize> {
     let index = manifest.logical_index_id();
-    let source_header = topology::header_for_update(txn, index, key, source)
+    let source_header = topology::header_for_update(txn, index, key, source, Fence::Structure)
         .await?
         .expect("source header");
     let targets = match source_header.transition() {
         PartitionTransition::DrainingSplit { left, right } => {
-            let mut vals = txn
-                .batch_get_for_update(
-                    [left, right]
-                        .map(|partition| LogicalKey::Header {
-                            index,
-                            tree_key: key.clone(),
-                            partition,
-                        })
-                        .into(),
-                )
+            let left_h = topology::header_for_update(txn, index, key, left, Fence::Structure)
                 .await?
-                .into_iter();
-            let Some(PersistentValue::PartitionHeader(left_h)) = vals.next().expect("left slot")
-            else {
-                panic!("expected left header");
-            };
-            let Some(PersistentValue::PartitionHeader(right_h)) = vals.next().expect("right slot")
-            else {
-                panic!("expected right header");
-            };
+                .expect("left header");
+            let right_h = topology::header_for_update(txn, index, key, right, Fence::Structure)
+                .await?
+                .expect("right header");
             topology::LockedChildTargets::Split([(left, left_h), (right, right_h)])
         }
         PartitionTransition::Merging => {
@@ -238,7 +212,7 @@ async fn relocate_children<T: WriteTxn>(
                 let Some(PersistentValue::PartitionHeader(header)) = value else {
                     panic!("expected target header for {target:?}");
                 };
-                locked.insert(target, header);
+                locked.insert(target, header.with_counter(None).expect("internal target"));
             }
             topology::LockedChildTargets::Merge(locked)
         }
@@ -339,30 +313,14 @@ async fn seed_completable_non_root_split(
                     PartitionTransition::ReceivingSplit { source: pk(2) },
                 ),
                 k.centroid(target, 1.0),
-                (
+                vec![(
                     LogicalKey::Synopsis {
                         index,
                         tree_key: key.clone(),
                         partition: target,
                     },
                     PersistentValue::PartitionSynopsis(PartitionSynopsis::empty(manifest)),
-                ),
-                (
-                    LogicalKey::DrainHeader {
-                        index,
-                        tree_key: key.clone(),
-                        partition: target,
-                    },
-                    PersistentValue::DrainHeader(DrainHeader::empty(pk(2))),
-                ),
-                (
-                    LogicalKey::DrainSynopsis {
-                        index,
-                        tree_key: key.clone(),
-                        partition: target,
-                    },
-                    PersistentValue::PartitionSynopsis(PartitionSynopsis::empty(manifest)),
-                ),
+                )],
             ],
         )
         .await;
@@ -995,13 +953,14 @@ async fn drain_recovers_from_unknown_outcomes_without_losing_membership() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_concurrent_source_write_aborts_exposure() {
+async fn a_concurrent_source_write_commits_alongside_exposure() {
     let backend = backend();
     let (manifest, key) = seed_over_max_root(&backend).await;
 
-    // Exposure update-protects and rewrites the source Header, so an insert
-    // into the Ready source conflicts with it; the whole-step retry absorbs
-    // the abort (ADR 0014).
+    // Exposure fences only the source's structure, and an insert into the
+    // Ready source only adds to its Leaf Counter, so neither aborts the
+    // other: the insert stays in the source and drains like every other
+    // entry the counter accounts for (ADR 0014).
     let trained = train_split_centroids(read_txn(&backend, &manifest).await, &key, pk(1))
         .await
         .expect("train");
@@ -1030,24 +989,10 @@ async fn a_concurrent_source_write_aborts_exposure() {
         .insert(record(&rid(20), 2.5, 1))
         .await
         .expect("insert");
-    let error = attempt
+    attempt
         .commit()
         .await
-        .expect_err("exposure conflicts with a concurrent source write");
-    assert_eq!(error.kind(), ErrorKind::RetryableAbort);
-
-    // The retried exposure commits from a fresh snapshot; the concurrent
-    // insert stayed in the source until draining.
-    let redriven = split::expose_targets(&backend, &manifest, &key, pk(1), &retry())
-        .await
-        .expect("redriven expose");
-    assert_eq!(
-        redriven,
-        split::TargetExposure::Exposed {
-            left: pk(2),
-            right: pk(3)
-        }
-    );
+        .expect("exposure commits alongside a concurrent source write");
     assert_eq!(
         location_of(&backend, &manifest, &rid(20))
             .await
@@ -1055,6 +1000,16 @@ async fn a_concurrent_source_write_aborts_exposure() {
             .leaf(),
         pk(1)
     );
+
+    drive_split_to_completion(&backend, &manifest, &key, pk(1)).await;
+    let leaf = location_of(&backend, &manifest, &rid(20))
+        .await
+        .expect("location")
+        .leaf();
+    assert!(leaf == pk(2) || leaf == pk(3), "drained into a target");
+    // Every reachable leaf's exact count matches its scanned entries.
+    let leaves = reachable_leaves(&backend, &manifest, &key).await;
+    assert!(leaves.contains_key(&leaf));
     runtime.shutdown().await.expect("shutdown");
 }
 
@@ -1386,9 +1341,8 @@ async fn drain_moves_bounded_batches_and_refreshes_target_authority() {
         );
     }
 
-    // During ReceivingSplit, drained entries update the DrainHeader and
-    // DrainSynopsis sidecars while leaving the primary Header and Synopsis
-    // untouched (avoiding conflicts with concurrent foreground writes).
+    // During ReceivingSplit, drained entries advance each target's Leaf
+    // Counter (one epoch per moved entry) and widen its Synopsis.
     let mut expected_synopses = BTreeMap::new();
     let mut expected_counts = BTreeMap::new();
     for target in [pk(2), pk(3)] {
@@ -1396,17 +1350,15 @@ async fn drain_moves_bounded_batches_and_refreshes_target_authority() {
         let header = header_of(&backend, &manifest, &key, target)
             .await
             .expect("target header");
-        assert_eq!(header.entry_count(), 0);
-        assert_eq!(header.cache_epoch(), 0);
-        let drain_header = drain_header_of(&backend, &manifest, &key, target)
-            .await
-            .expect("target drain header");
-        assert_eq!(drain_header.source(), pk(1));
-        assert_eq!(drain_header.entry_count() as usize, entries.len());
         assert_eq!(
-            drain_header.cache_epoch(),
-            u64::from(drain_header.entry_count()),
-            "one drain epoch bump per moved entry"
+            header.transition(),
+            PartitionTransition::ReceivingSplit { source: pk(1) }
+        );
+        assert_eq!(header.entry_count() as usize, entries.len());
+        assert_eq!(
+            header.cache_epoch(),
+            u64::from(header.entry_count()),
+            "one epoch bump per moved entry"
         );
         let mut expected = PartitionSynopsis::empty(&manifest);
         for (_, entry) in &entries {
@@ -1414,13 +1366,8 @@ async fn drain_moves_bounded_batches_and_refreshes_target_authority() {
         }
         assert_eq!(
             synopsis_of(&backend, &manifest, &key, target).await,
-            Some(PartitionSynopsis::empty(&manifest)),
-            "primary synopsis stays untouched by drain"
-        );
-        assert_eq!(
-            drain_synopsis_of(&backend, &manifest, &key, target).await,
             Some(expected.clone()),
-            "drain synopsis is exactly the moved entries' expansion"
+            "the target synopsis is exactly the moved entries' expansion"
         );
         expected_counts.insert(target, entries.len());
         expected_synopses.insert(target, expected);
@@ -1434,10 +1381,10 @@ async fn drain_moves_bounded_batches_and_refreshes_target_authority() {
         topology::FinalizeOutcome::Finalized { .. }
     ));
 
-    // Root conversion deletes the obsolete leaf root Synopsis, installs target
-    // Child Entries matching persisted centroids, folds DrainHeader/DrainSynopsis
-    // into primary authority, bumps the epoch past the combined epoch, and
-    // deletes DrainHeader, DrainSynopsis, and transient Centroid keys.
+    // Root conversion deletes the obsolete leaf root Synopsis and Leaf
+    // Counter, installs target Child Entries matching persisted centroids,
+    // promotes both targets' structure without touching their counters, and
+    // deletes the transient Centroid keys.
     assert_eq!(synopsis_of(&backend, &manifest, &key, pk(1)).await, None);
     for target in [pk(2), pk(3)] {
         let count = expected_counts[&target];
@@ -1446,18 +1393,10 @@ async fn drain_moves_bounded_batches_and_refreshes_target_authority() {
             .expect("promoted header");
         assert_eq!(header.state(), PartitionState::Ready);
         assert_eq!(header.entry_count() as usize, count);
-        assert_eq!(header.cache_epoch(), count as u64 + 1);
+        assert_eq!(header.cache_epoch(), count as u64);
         assert_eq!(
             synopsis_of(&backend, &manifest, &key, target).await,
             Some(expected_synopses[&target].clone())
-        );
-        assert_eq!(
-            drain_header_of(&backend, &manifest, &key, target).await,
-            None
-        );
-        assert_eq!(
-            drain_synopsis_of(&backend, &manifest, &key, target).await,
-            None
         );
         assert_eq!(
             centroid_of(&backend, &manifest, &key, target).await,
@@ -1586,7 +1525,6 @@ async fn exposure_validates_the_source_before_reporting_targets() {
     let backend = backend();
     let (runtime, _index, manifest, key) = open_index(&backend, config(1, 4)).await;
     create_committed_tree(&backend, &manifest, &key).await;
-    let k = TreeKeys::new(&manifest, &key);
 
     // Malformed Header bytes fail closed as Corruption.
     let mut raw = backend.begin_write().await.expect("begin write");
@@ -1604,11 +1542,11 @@ async fn exposure_validates_the_source_before_reporting_targets() {
         ErrorKind::Corruption
     );
 
-    // A missing source Header means the source was retired -> SourceAdvanced.
+    // A missing source view means the source was retired -> SourceAdvanced.
     let mut txn = write_txn(&backend, &manifest).await;
-    txn.delete(k.header_key(pk(1)))
-        .await
-        .expect("delete header");
+    for key in topology::header_keys(manifest.logical_index_id(), &key, pk(1)) {
+        txn.delete(key).await.expect("delete view");
+    }
     txn.commit().await.expect("commit");
     assert_eq!(
         expose().await.expect("missing header"),
@@ -1751,8 +1689,9 @@ async fn concurrent_foreground_insert_and_split_drain_commit_without_conflict() 
     let mut records = seed_records(&index, 1, 6).await;
     expose_split_targets(&backend, &manifest, &key, pk(1)).await;
 
-    // Read a sample vector before opening the drain transaction.
-    let sample_vec = {
+    // Read a sample vector and its non-Tree-Key fields before opening the
+    // drain transaction.
+    let (sample_vec, sample_fields) = {
         let mut read = read_txn(&backend, &manifest).await;
         let record = match read
             .get(LogicalKey::Record {
@@ -1765,8 +1704,30 @@ async fn concurrent_foreground_insert_and_split_drain_commit_without_conflict() 
             Some(PersistentValue::VectorRecord(record)) => record,
             other => panic!("expected vector record, got {other:?}"),
         };
-        record.vector().to_vec()
+        (record.vector().to_vec(), record.fields()[1..].to_vec())
     };
+
+    // The target Synopsis already covers both entries' fields, so neither
+    // commit expands it; what remains shared is the target's Leaf Counter,
+    // which both update commutatively.
+    {
+        let mut synopsis = PartitionSynopsis::empty(&manifest);
+        for fields in [&sample_fields[..], &[Value::I64(99)][..]] {
+            synopsis.expand(&manifest, fields).expect("expand synopsis");
+        }
+        let mut txn = write_txn(&backend, &manifest).await;
+        txn.put(
+            LogicalKey::Synopsis {
+                index: manifest.logical_index_id(),
+                tree_key: key.clone(),
+                partition: pk(2),
+            },
+            PersistentValue::PartitionSynopsis(synopsis),
+        )
+        .await
+        .expect("seed covering synopsis");
+        txn.commit().await.expect("commit synopsis");
+    }
 
     // Open a drain transaction moving record 0 from pk(1) to pk(2).
     let mut drain_txn = write_txn(&backend, &manifest).await;
@@ -1807,22 +1768,16 @@ async fn concurrent_foreground_insert_and_split_drain_commit_without_conflict() 
     drain_txn
         .commit()
         .await
-        .expect("drain commits without conflicting on target Header/Synopsis");
+        .expect("drain commits without conflicting on the target Leaf Counter");
 
     records.push((new_id, sample_vec[0]));
+    // Both commits' commutative adds land on the target's Leaf Counter.
     assert_eq!(
         header_of(&backend, &manifest, &key, pk(2))
             .await
-            .expect("primary header")
+            .expect("target header")
             .entry_count(),
-        1
-    );
-    assert_eq!(
-        drain_header_of(&backend, &manifest, &key, pk(2))
-            .await
-            .expect("drain header")
-            .entry_count(),
-        1
+        2
     );
     assert_searchable(&backend, &manifest, &key, &records).await;
     assert_verify_clean(&index).await;
@@ -1833,71 +1788,56 @@ async fn concurrent_foreground_insert_and_split_drain_commit_without_conflict() 
 }
 
 /// Deleting or cross-leaf replacing a drained record from a `ReceivingSplit`
-/// leaf whose primary `Header.entry_count == 0` falls through to `DrainHeader`
-/// and preserves exact membership through split completion.
+/// leaf decrements its Leaf Counter and preserves exact membership through
+/// split completion.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn foreground_delete_and_cross_leaf_replace_fall_through_to_drain_header() {
+async fn foreground_delete_and_cross_leaf_replace_decrement_receiving_split_counters() {
     let backend = backend();
     let (runtime, index, manifest, key) = open_index(&backend, config(1, 4)).await;
     let mut records = seed_records(&index, 1, 6).await;
     expose_split_targets(&backend, &manifest, &key, pk(1)).await;
     drain_to_zero(&backend, &manifest, &key, pk(1)).await;
 
-    // All 6 entries sit in DrainHeader (primary Header count is 0 on both targets).
     let target = location_of(&backend, &manifest, &rid(0))
         .await
         .expect("loc")
         .leaf();
     assert!(target == pk(2) || target == pk(3));
-    assert_eq!(
-        header_of(&backend, &manifest, &key, target)
-            .await
-            .expect("header")
-            .entry_count(),
-        0
-    );
-    let drain_before = drain_header_of(&backend, &manifest, &key, target)
+    let before = header_of(&backend, &manifest, &key, target)
         .await
-        .expect("drain header");
-    assert!(drain_before.entry_count() >= 1);
+        .expect("header");
+    assert!(before.entry_count() >= 1);
 
-    // Delete rid(0) from the ReceivingSplit target with primary count == 0.
+    // Delete rid(0) from the ReceivingSplit target.
     index.delete(rid(0)).await.expect("delete drained record");
     records.retain(|(id, _)| id != &rid(0));
-    let drain_after = drain_header_of(&backend, &manifest, &key, target)
+    let after = header_of(&backend, &manifest, &key, target)
         .await
-        .expect("drain header after delete");
-    assert_eq!(drain_after.entry_count(), drain_before.entry_count() - 1);
-    assert_eq!(drain_after.cache_epoch(), drain_before.cache_epoch() + 1);
-    assert_eq!(
-        header_of(&backend, &manifest, &key, target)
-            .await
-            .expect("header stays zero")
-            .entry_count(),
-        0
-    );
+        .expect("header after delete");
+    assert_eq!(after.entry_count(), before.entry_count() - 1);
+    assert_eq!(after.cache_epoch(), before.cache_epoch() + 1);
     assert_searchable(&backend, &manifest, &key, &records).await;
 
-    // Cross-leaf upsert moving a record from its drained ReceivingSplit target
-    // to another tree (bucket 2) also falls through to DrainHeader cleanly.
+    // Cross-leaf upsert moving a record from its ReceivingSplit target to
+    // another tree (bucket 2) decrements the old leaf the same way.
     let moved_id = rid(1);
     let old_leaf = location_of(&backend, &manifest, &moved_id)
         .await
         .expect("loc")
         .leaf();
-    let old_drain = drain_header_of(&backend, &manifest, &key, old_leaf)
+    let old = header_of(&backend, &manifest, &key, old_leaf)
         .await
-        .expect("old drain header");
+        .expect("old header");
     index
         .upsert(record(&moved_id, 1.0, 2))
         .await
         .expect("cross-tree upsert");
     records.retain(|(id, _)| id != &moved_id);
-    let new_drain = drain_header_of(&backend, &manifest, &key, old_leaf)
+    let new = header_of(&backend, &manifest, &key, old_leaf)
         .await
-        .expect("new drain header");
-    assert_eq!(new_drain.entry_count(), old_drain.entry_count() - 1);
-    assert_eq!(new_drain.cache_epoch(), old_drain.cache_epoch() + 1);
+        .expect("new header");
+    assert_eq!(new.entry_count(), old.entry_count() - 1);
+    assert_eq!(new.cache_epoch(), old.cache_epoch() + 1);
 
     assert_verify_clean(&index).await;
 
@@ -1979,7 +1919,7 @@ async fn batched_exposure_and_leaf_relocation_bound_backend_calls() {
     assert_eq!(relocate_counts.delete, 0, "no per-entry deletes");
     assert_eq!(
         relocate_counts.batch_mutate, 1,
-        "all 8 moves and sidecar updates land in one batch_mutate"
+        "all 8 moves and counter updates land in one batch_mutate"
     );
     runtime.shutdown().await.expect("shutdown");
 }
@@ -2018,10 +1958,10 @@ async fn relocate_child_entries_accumulates_multiple_target_headers_directly() {
             ));
         }
         for (child, entry, _) in &moved_children {
-            puts.push((
+            puts.push(vec![(
                 k.edge_key(source, *child),
                 PersistentValue::ChildEntry(entry.clone()),
-            ));
+            )]);
         }
         put_entries(&mut txn, puts).await;
         txn.commit().await.expect("commit setup");
@@ -2203,16 +2143,6 @@ async fn atomic_leaf_split_root_and_non_root_commit_in_one_write_txn() {
             assert_eq!(hdr.cache_epoch(), 1);
             assert_eq!(hdr.parent_hint(), Some(pk(1)));
             assert!(
-                drain_header_of(&backend, &manifest, &key, target)
-                    .await
-                    .is_none()
-            );
-            assert!(
-                drain_synopsis_of(&backend, &manifest, &key, target)
-                    .await
-                    .is_none()
-            );
-            assert!(
                 centroid_of(&backend, &manifest, &key, target)
                     .await
                     .is_none()
@@ -2323,16 +2253,6 @@ async fn atomic_leaf_split_root_and_non_root_commit_in_one_write_txn() {
             assert_eq!(hdr.state(), PartitionState::Ready);
             assert_eq!(hdr.cache_epoch(), 1);
             assert_eq!(hdr.parent_hint(), Some(pk(1)));
-            assert!(
-                drain_header_of(&backend, &manifest, &key, target)
-                    .await
-                    .is_none()
-            );
-            assert!(
-                drain_synopsis_of(&backend, &manifest, &key, target)
-                    .await
-                    .is_none()
-            );
             assert!(
                 centroid_of(&backend, &manifest, &key, target)
                     .await
@@ -2455,16 +2375,6 @@ async fn atomic_leaf_split_falls_back_to_expose_on_concurrent_epoch_bump() {
             .as_ref(),
         Some(expected_centroids.right()),
         "fallback must reuse already-trained right centroid"
-    );
-    assert!(
-        drain_header_of(&raw_backend, &manifest, &key, left)
-            .await
-            .is_some()
-    );
-    assert!(
-        drain_header_of(&raw_backend, &manifest, &key, right)
-            .await
-            .is_some()
     );
 
     // Drain and complete cleanly, preserving the concurrent insert.

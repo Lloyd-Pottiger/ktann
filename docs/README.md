@@ -58,6 +58,7 @@ are the single source of truth for current contracts and constants.
 | 0029 | [Decouple asynchronous local graph maintenance and epoch-log catch-up](adr/0029-asynchronous-local-graph-maintenance.md) |
 | 0030 | [Sharded, direct-loading, and collaborative Bulk Build](adr/0030-sharded-collaborative-bulk-build.md) |
 | 0031 | [Intra-shard Bulk Build refinement and fixed-order f32 clustering](adr/0031-intra-shard-bulk-refinement-and-fixed-f32-clustering.md) |
+| 0032 | [Protect structure, update aggregates commutatively](adr/0032-protect-structure-add-aggregates.md) |
 
 ## Development and validation
 

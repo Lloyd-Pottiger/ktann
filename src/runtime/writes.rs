@@ -414,6 +414,7 @@ pub(super) mod test_backend {
     enum StagedOp {
         Put { key: Bytes, value: Bytes },
         Delete { key: Bytes },
+        Add { key: Bytes, operand: Bytes },
         ClearRange { range: KeyRange },
     }
 
@@ -422,6 +423,7 @@ pub(super) mod test_backend {
             match mutation {
                 Mutation::Put { key, value } => Self::Put { key, value },
                 Mutation::Delete { key } => Self::Delete { key },
+                Mutation::Add { key, operand } => Self::Add { key, operand },
             }
         }
     }
@@ -456,6 +458,13 @@ pub(super) mod test_backend {
                 }
                 StagedOp::Delete { key } => {
                     map.remove(key.as_ref());
+                }
+                StagedOp::Add { key, operand } => {
+                    let sum = crate::storage::backend::add_le(
+                        map.get(key.as_ref()).map(Vec::as_slice),
+                        operand,
+                    );
+                    map.insert(key.to_vec(), sum.to_vec());
                 }
                 StagedOp::ClearRange { range } => {
                     let keys: Vec<Vec<u8>> = map
@@ -502,6 +511,10 @@ pub(super) mod test_backend {
     }
 
     impl WriteTxn for MiniWriteTxn {
+        fn protect(&mut self, _keys: &[Bytes]) -> Result<()> {
+            Ok(())
+        }
+
         async fn get_for_update(&mut self, key: Bytes) -> Result<Option<Bytes>> {
             if let Some(kind) = self.state.lock().unwrap().get_for_update_faults.pop_front() {
                 return Err(Error::new(kind));

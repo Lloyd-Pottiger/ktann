@@ -36,11 +36,11 @@
 //!   adjacent by Record ID.
 //! - `0x03` `TreeManifest`: ends with the canonical Tree Key.
 //! - `0x04` `Partition`: canonical Tree Key, big-endian Partition Key, subkind
-//!   byte (`Header`, `Synopsis`, `Centroid`, `LeafCenter`, `LeafEntry`, `ChildEntry`,
-//!   `GraphDescriptor`, `GraphChunk`, `DrainHeader`, `DrainSynopsis`,
-//!   `ChildDelta`), and — only for `LeafEntry`, `ChildEntry`, `GraphChunk`, and
-//!   `ChildDelta` — a terminal Record ID, child Partition Key, chunk ordinal,
-//!   or cache epoch.
+//!   byte (`Header`, `LeafCounter`, `Synopsis`, `LeafCenter`, `LeafEntry`,
+//!   `ChildEntry`, `GraphDescriptor`, `GraphChunk`, `Centroid`, `ChildDelta`),
+//!   and — only for `LeafEntry`, `ChildEntry`, `GraphChunk`, and `ChildDelta`
+//!   — a terminal Record ID, child Partition Key, chunk ordinal, or cache
+//!   epoch.
 //! - `0x05` `BuildState`: unified Bulk Build request identity, phase, writer
 //!   fence, failure state, and sealed validation inventory.
 //! - `0x06` `BuildUnit`: `[stage: u8][unit: u32 BE]` per-unit lease and digests.
@@ -108,17 +108,17 @@ const RECORD_LOCATION: u8 = 0x01;
 const RECORD_PAYLOAD: u8 = 0x02;
 
 const SUB_HEADER: u8 = 0x00;
-const SUB_SYNOPSIS: u8 = 0x01;
+const SUB_LEAF_COUNTER: u8 = 0x01;
+const SUB_SYNOPSIS: u8 = 0x02;
 // `LeafCenter` sorts directly before `LeafEntry` so one range read returns
 // a leaf's center followed by its entries.
-const SUB_CENTROID: u8 = 0x02;
 const SUB_LEAF_CENTER: u8 = 0x03;
 const SUB_LEAF_ENTRY: u8 = 0x04;
 const SUB_CHILD_ENTRY: u8 = 0x05;
 const SUB_GRAPH_DESCRIPTOR: u8 = 0x06;
 const SUB_GRAPH_CHUNK: u8 = 0x07;
-const SUB_DRAIN_HEADER: u8 = 0x08;
-const SUB_DRAIN_SYNOPSIS: u8 = 0x09;
+// The transient split-target `Centroid` sorts after every steady-state family.
+const SUB_CENTROID: u8 = 0x08;
 const SUB_CHILD_DELTA: u8 = 0x0A;
 
 /// A storage-corruption error for a malformed or noncanonical decoded key.
@@ -198,17 +198,9 @@ pub enum LogicalKey {
         /// The Partition Key.
         partition: PartitionKey,
     },
-    /// A split-drain sidecar Header for a level-1 `ReceivingSplit` leaf.
-    DrainHeader {
-        /// The owning Logical Index ID.
-        index: LogicalIndexId,
-        /// The canonical Tree Key.
-        tree_key: TreeKey,
-        /// The Partition Key.
-        partition: PartitionKey,
-    },
-    /// A split-drain sidecar Synopsis for a level-1 `ReceivingSplit` leaf.
-    DrainSynopsis {
+    /// A leaf's commutative exact entry count and cache epoch, adjacent to
+    /// its Header.
+    LeafCounter {
         /// The owning Logical Index ID.
         index: LogicalIndexId,
         /// The canonical Tree Key.
@@ -312,8 +304,7 @@ impl LogicalKey {
             | Self::TreeManifest { index, .. }
             | Self::Header { index, .. }
             | Self::Synopsis { index, .. }
-            | Self::DrainHeader { index, .. }
-            | Self::DrainSynopsis { index, .. }
+            | Self::LeafCounter { index, .. }
             | Self::Centroid { index, .. }
             | Self::LeafCenter { index, .. }
             | Self::LeafEntry { index, .. }
@@ -331,8 +322,7 @@ impl LogicalKey {
             Self::TreeManifest { tree_key, .. }
             | Self::Header { tree_key, .. }
             | Self::Synopsis { tree_key, .. }
-            | Self::DrainHeader { tree_key, .. }
-            | Self::DrainSynopsis { tree_key, .. }
+            | Self::LeafCounter { tree_key, .. }
             | Self::Centroid { tree_key, .. }
             | Self::LeafCenter { tree_key, .. }
             | Self::LeafEntry { tree_key, .. }
@@ -407,18 +397,10 @@ impl fmt::Debug for LogicalKey {
                 .field("tree_key", &"[REDACTED]")
                 .field("partition", partition)
                 .finish(),
-            Self::DrainHeader {
+            Self::LeafCounter {
                 index, partition, ..
             } => formatter
-                .debug_struct("DrainHeader")
-                .field("index", index)
-                .field("tree_key", &"[REDACTED]")
-                .field("partition", partition)
-                .finish(),
-            Self::DrainSynopsis {
-                index, partition, ..
-            } => formatter
-                .debug_struct("DrainSynopsis")
+                .debug_struct("LeafCounter")
                 .field("index", index)
                 .field("tree_key", &"[REDACTED]")
                 .field("partition", partition)
@@ -848,40 +830,30 @@ pub fn synopsis_key(index: LogicalIndexId, tree_key: &TreeKey, partition: Partit
     partition_subkind_key(index, tree_key, partition, SUB_SYNOPSIS)
 }
 
-/// The split-drain sidecar Header key for a level-1 `ReceivingSplit` leaf.
+/// The leaf counter key, sorting immediately after the leaf's Header key.
 #[must_use]
-pub fn drain_header_key(
+pub fn leaf_counter_key(
     index: LogicalIndexId,
     tree_key: &TreeKey,
     partition: PartitionKey,
 ) -> Vec<u8> {
-    partition_subkind_key(index, tree_key, partition, SUB_DRAIN_HEADER)
-}
-
-/// The split-drain sidecar Synopsis key for a level-1 `ReceivingSplit` leaf.
-#[must_use]
-pub fn drain_synopsis_key(
-    index: LogicalIndexId,
-    tree_key: &TreeKey,
-    partition: PartitionKey,
-) -> Vec<u8> {
-    partition_subkind_key(index, tree_key, partition, SUB_DRAIN_SYNOPSIS)
+    partition_subkind_key(index, tree_key, partition, SUB_LEAF_COUNTER)
 }
 
 /// Terminal subkind of a partition metadata key read via zero-wrapper raw reads.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum PartitionMetaKind {
     Header,
+    LeafCounter,
     Synopsis,
-    DrainHeader,
 }
 
 impl PartitionMetaKind {
     const fn subkind_byte(self) -> u8 {
         match self {
             Self::Header => SUB_HEADER,
+            Self::LeafCounter => SUB_LEAF_COUNTER,
             Self::Synopsis => SUB_SYNOPSIS,
-            Self::DrainHeader => SUB_DRAIN_HEADER,
         }
     }
 }
@@ -1174,16 +1146,11 @@ pub(crate) fn encode_key(key: &LogicalKey) -> Result<Vec<u8>> {
             tree_key,
             partition,
         } => Ok(synopsis_key(*index, tree_key, *partition)),
-        LogicalKey::DrainHeader {
+        LogicalKey::LeafCounter {
             index,
             tree_key,
             partition,
-        } => Ok(drain_header_key(*index, tree_key, *partition)),
-        LogicalKey::DrainSynopsis {
-            index,
-            tree_key,
-            partition,
-        } => Ok(drain_synopsis_key(*index, tree_key, *partition)),
+        } => Ok(leaf_counter_key(*index, tree_key, *partition)),
         LogicalKey::Centroid {
             index,
             tree_key,
@@ -1351,12 +1318,7 @@ fn decode_partition_key(
             tree_key,
             partition,
         }),
-        SUB_DRAIN_HEADER if terminal.is_empty() => Ok(LogicalKey::DrainHeader {
-            index,
-            tree_key,
-            partition,
-        }),
-        SUB_DRAIN_SYNOPSIS if terminal.is_empty() => Ok(LogicalKey::DrainSynopsis {
+        SUB_LEAF_COUNTER if terminal.is_empty() => Ok(LogicalKey::LeafCounter {
             index,
             tree_key,
             partition,

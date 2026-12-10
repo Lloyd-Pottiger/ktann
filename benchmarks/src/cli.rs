@@ -634,6 +634,7 @@ async fn run_rocksdb(
     let mut table_options = BlockBasedOptions::default();
     table_options.set_block_cache(&cache);
     database_options.set_block_based_table_factory(&table_options);
+    ktann_rocksdb::configure_column_family(&mut database_options);
     // The default column family takes its block cache from the descriptor.
     let default_cf =
         ColumnFamilyDescriptor::new(DEFAULT_COLUMN_FAMILY_NAME, database_options.clone());

@@ -9,10 +9,10 @@ use crate::api::{DataType, ErrorKind, IndexName, LogicalIndexId, PartitionKey, V
 use crate::storage::keys::{
     LogicalKey, MAX_RECORD_ID_BYTES, MAX_STRING_BYTES, MAX_TREE_KEY_BYTES, TreeKey,
     build_state_key, build_unit_key, build_workspace_key, centroid_key, child_entry_key,
-    decode_key, drain_header_key, drain_synopsis_key, header_key, index_id_allocator_key,
-    index_range, leaf_center_key, leaf_entry_key, location_key, maintenance_hint_bucket,
-    maintenance_hint_bucket_range, maintenance_hint_key, maintenance_hint_range, manifest_key,
-    name_directory_key, partition_range, payload_key, record_key, synopsis_key, tree_manifest_key,
+    decode_key, header_key, index_id_allocator_key, index_range, leaf_center_key, leaf_counter_key,
+    leaf_entry_key, location_key, maintenance_hint_bucket, maintenance_hint_bucket_range,
+    maintenance_hint_key, maintenance_hint_range, manifest_key, name_directory_key,
+    partition_range, payload_key, record_key, synopsis_key, tree_manifest_key,
 };
 use bytes::Bytes;
 
@@ -146,11 +146,26 @@ fn partition_family_golden_bytes() {
     };
 
     assert_eq!(header_key(id(1), &tree_key, pk(1)), expected(&[0x00]));
-    assert_eq!(synopsis_key(id(1), &tree_key, pk(1)), expected(&[0x01]));
-    assert_eq!(centroid_key(id(1), &tree_key, pk(1)), expected(&[0x02]));
+    // The Leaf Counter sorts immediately after its Header.
+    assert_eq!(leaf_counter_key(id(1), &tree_key, pk(1)), expected(&[0x01]));
+    assert_eq!(
+        decode_key(
+            &types,
+            &Bytes::from(leaf_counter_key(id(1), &tree_key, pk(1)))
+        )
+        .expect("decode leaf counter"),
+        LogicalKey::LeafCounter {
+            index: id(1),
+            tree_key: tree_key.clone(),
+            partition: pk(1),
+        }
+    );
+    assert!(is_corrupt(&types, &expected(&[0x01, 0x00])));
+    assert_eq!(synopsis_key(id(1), &tree_key, pk(1)), expected(&[0x02]));
     assert_eq!(leaf_center_key(id(1), &tree_key, pk(1)), expected(&[0x03]));
     // A trailing byte after a fixed subkind is not a key.
     assert!(is_corrupt(&types, &expected(&[0x03, 0x00])));
+    assert_eq!(centroid_key(id(1), &tree_key, pk(1)), expected(&[0x08]));
     assert_eq!(
         leaf_entry_key(id(1), &tree_key, pk(1), &Bytes::from_static(b"x")).expect("valid id"),
         expected(&[0x04, b'x'])
@@ -159,40 +174,11 @@ fn partition_family_golden_bytes() {
         child_entry_key(id(1), &tree_key, pk(1), pk(2)),
         expected(&[0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02])
     );
-    assert_eq!(drain_header_key(id(1), &tree_key, pk(1)), expected(&[0x08]));
-    assert_eq!(
-        drain_synopsis_key(id(1), &tree_key, pk(1)),
-        expected(&[0x09])
-    );
-    assert_eq!(
-        decode_key(
-            &types,
-            &Bytes::from(drain_header_key(id(1), &tree_key, pk(1)))
-        )
-        .expect("decode drain header"),
-        LogicalKey::DrainHeader {
-            index: id(1),
-            tree_key: tree_key.clone(),
-            partition: pk(1),
-        }
-    );
-    assert_eq!(
-        decode_key(
-            &types,
-            &Bytes::from(drain_synopsis_key(id(1), &tree_key, pk(1)))
-        )
-        .expect("decode drain synopsis"),
-        LogicalKey::DrainSynopsis {
-            index: id(1),
-            tree_key: tree_key.clone(),
-            partition: pk(1),
-        }
-    );
-    assert!(is_corrupt(&types, &expected(&[0x08, 0x00])));
-    assert!(is_corrupt(&types, &expected(&[0x09, 0x00])));
+    // The unassigned subkind 0x09 must fail closed.
+    assert!(is_corrupt(&types, &expected(&[0x09])));
     let range = partition_range(id(1), &tree_key, pk(1));
-    assert!(range.start() <= drain_header_key(id(1), &tree_key, pk(1)).as_slice());
-    assert!(drain_synopsis_key(id(1), &tree_key, pk(1)).as_slice() < range.end());
+    assert!(range.start() <= header_key(id(1), &tree_key, pk(1)).as_slice());
+    assert!(leaf_counter_key(id(1), &tree_key, pk(1)).as_slice() < range.end());
 }
 
 // ---------------------------------------------------------------------------

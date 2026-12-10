@@ -634,8 +634,14 @@ impl Driver {
         }
     }
 
-    /// Verifies that the persisted `MaintenanceHint` prefix matches the exact
-    /// set of actionable partitions in the committed snapshot.
+    /// Verifies that every actionable partition in the committed snapshot
+    /// carries a persisted `MaintenanceHint`.
+    ///
+    /// Hints are conservative scheduling pointers: a Foreground Mutation never
+    /// deletes one (it judges actionability from its snapshot plus its own
+    /// commutative count change), so a hint may outlive its partition's
+    /// actionability until maintenance clears it. In this serial history every
+    /// actionable partition must still be covered.
     async fn check_maintenance_hints(&self, n: usize) {
         let manifest = support::read_manifest(&self.backend, self.current_id).await;
         let config = manifest.config();
@@ -680,9 +686,10 @@ impl Driver {
                 other => panic!("step {n}: unexpected maintenance hint item: {other:?}"),
             })
             .collect();
-        assert_eq!(
-            actual, expected,
-            "step {n}: persisted MaintenanceHint set disagrees with actionable partitions"
+        assert!(
+            expected.is_subset(&actual),
+            "step {n}: actionable partitions without a MaintenanceHint: {:?}",
+            expected.difference(&actual).collect::<Vec<_>>()
         );
     }
 

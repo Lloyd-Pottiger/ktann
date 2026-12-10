@@ -18,11 +18,16 @@ use crate::search::local_hnsw::persistence::{
 use crate::search::numeric::MetricKernel;
 use crate::storage::backend::Backend;
 use crate::storage::keys::{LogicalKey, TreeKey};
-use crate::storage::values::{CHILD_DELTA_WINDOW, ChildDelta, PartitionHeader, PersistentValue};
+use crate::storage::values::{
+    CHILD_DELTA_WINDOW, ChildDelta, PartitionHeader, PersistentValue, StoredHeader,
+};
 
 #[derive(Default)]
 struct Body {
+    /// The internal partition's Header; leaves carry no graph metadata.
     header: Option<PartitionHeader>,
+    /// Whether the partition's Header is a leaf's.
+    leaf: bool,
     keys: Vec<PartitionKey>,
     invalid_children: bool,
     saw_descriptor: bool,
@@ -70,7 +75,7 @@ impl GraphLedger {
                         None,
                     );
                 }
-                PersistentValue::PartitionHeader(header)
+                PersistentValue::PartitionHeader(StoredHeader::Internal(header))
                     if header.graph_epoch() != 0 || header.graph_edits() != 0 =>
                 {
                     cx.issue(
@@ -101,8 +106,12 @@ impl GraphLedger {
             return Ok(());
         }
         match value {
-            PersistentValue::PartitionHeader(header) => {
+            // Only internal partitions carry graph metadata.
+            PersistentValue::PartitionHeader(StoredHeader::Internal(header)) => {
                 self.body.header = Some(*header);
+            }
+            PersistentValue::PartitionHeader(StoredHeader::Leaf(_)) => {
+                self.body.leaf = true;
             }
             PersistentValue::ChildEntry(entry) => {
                 let LogicalKey::ChildEntry { child, .. } = key else {
@@ -220,6 +229,16 @@ impl GraphLedger {
             return Err(Error::new(ErrorKind::Corruption));
         };
         match body.header {
+            None if body.leaf => {
+                if body.saw_descriptor || body.saw_chunks {
+                    cx.issue(
+                        VerifyIssueKind::Membership,
+                        Some(tree),
+                        Some(partition),
+                        None,
+                    );
+                }
+            }
             Some(header) if header.level() == 1 || header.graph_epoch() == 0 => {
                 if header.graph_epoch() != 0
                     || header.graph_edits() != 0
