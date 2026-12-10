@@ -336,8 +336,10 @@ required) and `Header::cache_epoch` govern cache reuse and loading:
   `graph_epoch > 0` fail closed as `Corruption`), and aligns `graph.base_keys`
   against the scanned `InternalBody` in one `O(n)` merge (`base_to_anchor` +
   `anchor_extra_ordinals`). Full layer-0 reachability DFS remains deferred to
-  `Index::verify`. When `header.graph_epoch == 0`, routing falls back to exact
-  scan over `InternalBody`.
+  `Index::verify`. When `header.graph_epoch == 0`, or when the parent is too
+  small for the request's exploration width
+  ([Query execution](partition-local-hnsw.md#query-execution-and-cache)),
+  routing runs exact scan over `InternalBody` without graph reads.
 - **Cache-warmth determinism**: Both warm (`Base + Overlay`) and cold
   (`base_to_anchor`) `InternalGraphBody` views execute bit-identical
   tombstone-bridged HNSW search (never scoring tombstoned base nodes),

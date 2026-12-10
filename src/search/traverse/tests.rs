@@ -1022,6 +1022,39 @@ async fn mixed_depth_graph_prefetch_rejects_missing_descriptor_and_stale_epoch()
     }
 }
 
+#[tokio::test]
+async fn graph_parent_small_for_exploration_width_routes_exact_without_graph_reads() {
+    // Every graph-bearing parent has GRAPH_MIN_NODES children, and the search
+    // routes through a local graph only when it holds at least eight times
+    // max(beam, ef_search). Dropping all descriptors separates the two paths:
+    // only graph routing reads them.
+    let mut f = MixedDepthGraph::new();
+    let descriptors = [(0, 1), (1, 1), (1, 2)]
+        .map(|(tree, parent)| keys::graph_descriptor_key(id(1), &f.trees[tree], pk(parent)));
+    f.fixture.items.retain(|(k, _)| !descriptors.contains(k));
+    let width = (GRAPH_MIN_NODES / 8) as usize;
+    for (ef_search, graph_routed) in [(width, true), (width + 1, false)] {
+        let cache = PartitionCache::new(DEFAULT_CACHE_BYTES);
+        let (out, _) = f
+            .fixture
+            .query(&f.trees, 10, 1)
+            .mode(RoutingMode::PartitionLocalHnsw)
+            .ef_search(ef_search)
+            .cache(&cache)
+            .working_bytes(16 << 20)
+            .run()
+            .await;
+        if graph_routed {
+            assert_corruption(out);
+        } else {
+            assert_eq!(
+                candidate_ids(&out.unwrap()),
+                vec![b"a".as_slice(), b"b".as_slice()]
+            );
+        }
+    }
+}
+
 // =========================================================================
 // 2. Metadata batching, caching, KV call shapes, and root batching
 // =========================================================================
