@@ -94,51 +94,22 @@ pub(crate) async fn mutate<B: Backend>(
         .map(|_| context.write_routing_control());
     let cache = context.partition_cache();
     let backend = context.backend();
-    struct ApplyAllStep<'a> {
-        kernel: &'a VectorKernel,
-        mutations: &'a [Mutation],
-        prepared: &'a [Option<PreparedRecord>],
-        write_beam_size: u32,
-        cache: &'a crate::search::cache::PartitionCache,
-        routing_control: Option<&'a crate::runtime::routing_graph::RoutingExecution<'a>>,
-    }
-
-    impl<'m, T: WriteTxn> writes::WriteStep<'m, T, MutationReport> for ApplyAllStep<'_> {
-        async fn execute(
-            self,
-            mut txn: WriteLogicalTxn<'m, T>,
-        ) -> (
-            Self,
-            WriteLogicalTxn<'m, T>,
-            Result<writes::StepControl<MutationReport>>,
-        ) {
-            let outcome = apply_all(
-                &mut txn,
-                self.kernel,
-                self.mutations,
-                self.prepared,
-                self.write_beam_size,
-                self.cache,
-                self.routing_control,
-            )
-            .await;
-            (self, txn, outcome)
-        }
-    }
-
     writes::run_write_step(
         backend.as_ref(),
         writes::WriteControl::Foreground(&mut *context),
         handle_manifest,
         &retry,
         operation,
-        ApplyAllStep {
-            kernel,
-            mutations,
-            prepared: &prepared,
-            write_beam_size,
-            cache: &cache,
-            routing_control: routing_control.as_ref(),
+        |txn| {
+            writes::boxed_step(apply_all(
+                txn,
+                kernel,
+                mutations,
+                &prepared,
+                write_beam_size,
+                &cache,
+                routing_control.as_ref(),
+            ))
         },
     )
     .await

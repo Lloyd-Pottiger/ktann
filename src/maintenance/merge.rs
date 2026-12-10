@@ -116,49 +116,27 @@ async fn start_merge_txn<B: Backend>(
     ctx: StepContext<'_, B>,
     atomic_plan: Option<&topology::AtomicLeafMergePlan<'_>>,
 ) -> Result<topology::MergeOrBegin> {
-    struct StartMergeStep<'a> {
-        tree_key: &'a TreeKey,
-        source: PartitionKey,
-        atomic_plan: Option<&'a topology::AtomicLeafMergePlan<'a>>,
-    }
-
-    impl<'m, T: WriteTxn> writes::WriteStep<'m, T, topology::MergeOrBegin> for StartMergeStep<'_> {
-        async fn execute(
-            self,
-            mut txn: WriteLogicalTxn<'m, T>,
-        ) -> (
-            Self,
-            WriteLogicalTxn<'m, T>,
-            Result<writes::StepControl<topology::MergeOrBegin>>,
-        ) {
-            let outcome =
-                topology::merge_or_begin(&mut txn, self.tree_key, self.source, self.atomic_plan)
-                    .await
-                    .map(|outcome| match outcome {
-                        topology::MergeOrBegin::CompletedAtomic { .. }
-                        | topology::MergeOrBegin::Begin(topology::MergeStart::Started) => {
-                            writes::StepControl::Commit(outcome)
-                        }
-                        topology::MergeOrBegin::Begin(
-                            topology::MergeStart::AlreadyMerging
-                            | topology::MergeStart::NotEligible
-                            | topology::MergeStart::NoReadyTarget,
-                        ) => writes::StepControl::Noop(outcome),
-                    });
-            (self, txn, outcome)
-        }
-    }
-
     writes::run_write_step(
         backend,
         writes::WriteControl::Background(ctx.cancel),
         manifest,
         ctx.retry,
         Operation::MergeFixup,
-        StartMergeStep {
-            tree_key,
-            source,
-            atomic_plan,
+        |txn| {
+            writes::boxed_step(async move {
+                let outcome = topology::merge_or_begin(txn, tree_key, source, atomic_plan).await?;
+                Ok(match outcome {
+                    topology::MergeOrBegin::CompletedAtomic { .. }
+                    | topology::MergeOrBegin::Begin(topology::MergeStart::Started) => {
+                        writes::StepControl::Commit(outcome)
+                    }
+                    topology::MergeOrBegin::Begin(
+                        topology::MergeStart::AlreadyMerging
+                        | topology::MergeStart::NotEligible
+                        | topology::MergeStart::NoReadyTarget,
+                    ) => writes::StepControl::Noop(outcome),
+                })
+            })
         },
     )
     .await
@@ -420,51 +398,22 @@ async fn drain_observed<'b, B: Backend>(
     let mut failures = 0_u32;
     let mut control = writes::WriteControl::Background(ctx.cancel);
     loop {
-        struct DrainMergeStep<'a> {
-            manifest: &'a IndexManifest,
-            tree_key: &'a TreeKey,
-            source: PartitionKey,
-            plan: &'a MergeDrainPlan,
-            targets: &'a [PartitionKey],
-        }
-
-        impl<'m, T: WriteTxn> writes::WriteStep<'m, T, DrainOutcome> for DrainMergeStep<'_> {
-            async fn execute(
-                self,
-                mut txn: WriteLogicalTxn<'m, T>,
-            ) -> (
-                Self,
-                WriteLogicalTxn<'m, T>,
-                Result<writes::StepControl<DrainOutcome>>,
-            ) {
-                let outcome = drain_attempt(
-                    &mut txn,
-                    self.manifest,
-                    self.tree_key,
-                    self.source,
-                    self.plan,
-                    self.targets,
-                )
-                .await
-                .map(|attempt| match attempt {
-                    Attempt::Done(outcome) => writes::StepControl::Commit(outcome),
-                    Attempt::Reselect => writes::StepControl::Retry,
-                });
-                (self, txn, outcome)
-            }
-        }
-
         let attempt = writes::run_write_attempt(
             backend,
             &mut control,
             manifest,
             Operation::MergeFixup,
-            DrainMergeStep {
-                manifest,
-                tree_key,
-                source,
-                plan: &plan,
-                targets: &targets,
+            |txn| {
+                let plan = &plan;
+                let targets = &targets;
+                writes::boxed_step(async move {
+                    Ok(
+                        match drain_attempt(txn, manifest, tree_key, source, plan, targets).await? {
+                            Attempt::Done(outcome) => writes::StepControl::Commit(outcome),
+                            Attempt::Reselect => writes::StepControl::Retry,
+                        },
+                    )
+                })
             },
         )
         .await?;
@@ -561,41 +510,18 @@ async fn complete_merge_txn<B: Backend>(
     ctx: StepContext<'_, B>,
 ) -> Result<topology::FinalizeMergeOutcome> {
     let removal = topology::SourceRemoval::for_capabilities(backend.capabilities());
-    struct CompleteMergeStep<'a> {
-        tree_key: &'a TreeKey,
-        source: PartitionKey,
-        removal: topology::SourceRemoval,
-    }
-
-    impl<'m, T: WriteTxn> writes::WriteStep<'m, T, topology::FinalizeMergeOutcome>
-        for CompleteMergeStep<'_>
-    {
-        async fn execute(
-            self,
-            mut txn: WriteLogicalTxn<'m, T>,
-        ) -> (
-            Self,
-            WriteLogicalTxn<'m, T>,
-            Result<writes::StepControl<topology::FinalizeMergeOutcome>>,
-        ) {
-            let outcome =
-                topology::finalize_merge(&mut txn, self.tree_key, self.source, self.removal)
-                    .await
-                    .map(writes::StepControl::Commit);
-            (self, txn, outcome)
-        }
-    }
-
     writes::run_write_step(
         backend,
         writes::WriteControl::Background(ctx.cancel),
         manifest,
         ctx.retry,
         Operation::MergeFixup,
-        CompleteMergeStep {
-            tree_key,
-            source,
-            removal,
+        |txn| {
+            writes::boxed_step(async move {
+                topology::finalize_merge(txn, tree_key, source, removal)
+                    .await
+                    .map(writes::StepControl::Commit)
+            })
         },
     )
     .await

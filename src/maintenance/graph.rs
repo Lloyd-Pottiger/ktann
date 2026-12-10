@@ -259,42 +259,6 @@ async fn build_and_publish<B: Backend>(
 
     // Every `RetryableAbort` retry commits the same prepared records; fencing
     // requires only monotonic `graph_epoch < build_epoch`.
-    struct CommitGraphStep<'a> {
-        manifest: &'a IndexManifest,
-        tree_key: &'a TreeKey,
-        partition: PartitionKey,
-        build_header: PartitionHeader,
-        build_epoch: u64,
-        build_edits: u64,
-        target: BuildTarget,
-        records: &'a persistence::GraphRecords,
-    }
-
-    impl<'m, T: WriteTxn> writes::WriteStep<'m, T, StepStatus> for CommitGraphStep<'_> {
-        async fn execute(
-            self,
-            mut txn: WriteLogicalTxn<'m, T>,
-        ) -> (
-            Self,
-            WriteLogicalTxn<'m, T>,
-            Result<writes::StepControl<StepStatus>>,
-        ) {
-            let outcome = commit_built_graph(
-                &mut txn,
-                self.manifest,
-                self.tree_key,
-                self.partition,
-                self.build_header,
-                self.build_epoch,
-                self.build_edits,
-                self.target,
-                self.records,
-            )
-            .await;
-            (self, txn, outcome)
-        }
-    }
-
     let records = &prepared.records;
     let outcome = writes::run_write_step(
         backend,
@@ -302,15 +266,18 @@ async fn build_and_publish<B: Backend>(
         manifest,
         ctx.retry,
         Operation::GraphFixup,
-        CommitGraphStep {
-            manifest,
-            tree_key,
-            partition,
-            build_header,
-            build_epoch,
-            build_edits,
-            target,
-            records,
+        |txn| {
+            writes::boxed_step(commit_built_graph(
+                txn,
+                manifest,
+                tree_key,
+                partition,
+                build_header,
+                build_epoch,
+                build_edits,
+                target,
+                records,
+            ))
         },
     )
     .await?;
@@ -463,50 +430,22 @@ async fn drop_stale_graph<B: Backend>(
     ctx: StepContext<'_, B>,
 ) -> Result<StepStatus> {
     let index = manifest.logical_index_id();
-    struct DropStaleGraphStep<'a> {
-        manifest: &'a IndexManifest,
-        tree_key: &'a TreeKey,
-        partition: PartitionKey,
-        index: LogicalIndexId,
-    }
-
-    impl<'m, T: WriteTxn> writes::WriteStep<'m, T, StepStatus> for DropStaleGraphStep<'_> {
-        async fn execute(
-            self,
-            mut txn: WriteLogicalTxn<'m, T>,
-        ) -> (
-            Self,
-            WriteLogicalTxn<'m, T>,
-            Result<writes::StepControl<StepStatus>>,
-        ) {
-            let outcome = drop_stale_graph_txn(
-                &mut txn,
-                self.manifest,
-                self.tree_key,
-                self.partition,
-                self.index,
-            )
-            .await;
-            (self, txn, outcome)
-        }
-    }
-
     writes::run_write_step(
         backend,
         writes::WriteControl::Background(ctx.cancel),
         manifest,
         ctx.retry,
         Operation::GraphFixup,
-        DropStaleGraphStep {
-            manifest,
-            tree_key,
-            partition,
-            index,
+        |txn| {
+            writes::boxed_step(drop_stale_graph_txn(
+                txn, manifest, tree_key, partition, index,
+            ))
         },
     )
     .await
 }
 
+/// One write attempt of [`drop_stale_graph`].
 async fn drop_stale_graph_txn<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
     manifest: &IndexManifest,

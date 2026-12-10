@@ -223,63 +223,39 @@ async fn start_split_txn<B: Backend>(
         Some(runtime) => Some(runtime.reserve_split_keys(manifest, tree_key).await?),
         None => None,
     };
-    struct StartSplitStep<'a> {
-        tree_key: &'a TreeKey,
-        source: PartitionKey,
-        reserved: Option<(PartitionKey, PartitionKey)>,
-        centroids: &'a training::SplitCentroids,
-        atomic_plan: Option<&'a topology::AtomicLeafSplitPlan<'a>>,
-    }
-
-    impl<'m, T: WriteTxn> writes::WriteStep<'m, T, topology::SplitStart> for StartSplitStep<'_> {
-        async fn execute(
-            self,
-            mut txn: WriteLogicalTxn<'m, T>,
-        ) -> (
-            Self,
-            WriteLogicalTxn<'m, T>,
-            Result<writes::StepControl<topology::SplitStart>>,
-        ) {
-            let target_centroids = [self.centroids.left(), self.centroids.right()];
-            let outcome = topology::split_or_expose(
-                &mut txn,
-                self.tree_key,
-                self.source,
-                self.reserved,
-                target_centroids,
-                self.atomic_plan,
-            )
-            .await
-            .map(|outcome| match outcome {
-                topology::SplitStart::Exposure(topology::ExposeOutcome::ParentNotAccepting) => {
-                    writes::StepControl::Retry
-                }
-                topology::SplitStart::CompletedAtomic { .. }
-                | topology::SplitStart::Exposure(topology::ExposeOutcome::Exposed { .. }) => {
-                    writes::StepControl::Commit(outcome)
-                }
-                topology::SplitStart::Exposure(
-                    topology::ExposeOutcome::AlreadyExposed { .. }
-                    | topology::ExposeOutcome::NotEligible
-                    | topology::ExposeOutcome::SourceAdvanced,
-                ) => writes::StepControl::Noop(outcome),
-            });
-            (self, txn, outcome)
-        }
-    }
-
     writes::run_write_step(
         backend,
         writes::WriteControl::Background(ctx.cancel),
         manifest,
         ctx.retry,
         Operation::SplitFixup,
-        StartSplitStep {
-            tree_key,
-            source,
-            reserved,
-            centroids,
-            atomic_plan,
+        |txn| {
+            writes::boxed_step(async move {
+                let target_centroids = [centroids.left(), centroids.right()];
+                let outcome = topology::split_or_expose(
+                    txn,
+                    tree_key,
+                    source,
+                    reserved,
+                    target_centroids,
+                    atomic_plan,
+                )
+                .await?;
+                Ok(match outcome {
+                    topology::SplitStart::Exposure(topology::ExposeOutcome::ParentNotAccepting) => {
+                        writes::StepControl::Retry
+                    }
+                    topology::SplitStart::CompletedAtomic { .. }
+                    | topology::SplitStart::Exposure(topology::ExposeOutcome::Exposed { .. }) => {
+                        writes::StepControl::Commit(outcome)
+                    }
+                    topology::SplitStart::Exposure(
+                        topology::ExposeOutcome::AlreadyExposed { .. }
+                        | topology::ExposeOutcome::NotEligible
+                        | topology::ExposeOutcome::SourceAdvanced,
+                    ) => writes::StepControl::Noop(outcome),
+                })
+            })
         },
     )
     .await
@@ -430,46 +406,19 @@ async fn drain_observed<B: Backend>(
         left,
         right,
     };
-    struct DrainSplitStep<'a> {
-        manifest: &'a IndexManifest,
-        tree_key: &'a TreeKey,
-        source: PartitionKey,
-        plan: &'a DrainPlan,
-    }
-
-    impl<'m, T: WriteTxn> writes::WriteStep<'m, T, DrainOutcome> for DrainSplitStep<'_> {
-        async fn execute(
-            self,
-            mut txn: WriteLogicalTxn<'m, T>,
-        ) -> (
-            Self,
-            WriteLogicalTxn<'m, T>,
-            Result<writes::StepControl<DrainOutcome>>,
-        ) {
-            let outcome = drain_attempt(
-                &mut txn,
-                self.manifest,
-                self.tree_key,
-                self.source,
-                self.plan,
-            )
-            .await
-            .map(writes::StepControl::Commit);
-            (self, txn, outcome)
-        }
-    }
-
     writes::run_write_step(
         backend,
         writes::WriteControl::Background(ctx.cancel),
         manifest,
         ctx.retry,
         Operation::SplitFixup,
-        DrainSplitStep {
-            manifest,
-            tree_key,
-            source,
-            plan: &plan,
+        |txn| {
+            let plan = &plan;
+            writes::boxed_step(async move {
+                drain_attempt(txn, manifest, tree_key, source, plan)
+                    .await
+                    .map(writes::StepControl::Commit)
+            })
         },
     )
     .await
@@ -718,41 +667,18 @@ async fn complete_split_txn<B: Backend>(
     ctx: StepContext<'_, B>,
 ) -> Result<topology::FinalizeOutcome> {
     let removal = topology::SourceRemoval::for_capabilities(backend.capabilities());
-    struct CompleteSplitStep<'a> {
-        tree_key: &'a TreeKey,
-        source: PartitionKey,
-        removal: topology::SourceRemoval,
-    }
-
-    impl<'m, T: WriteTxn> writes::WriteStep<'m, T, topology::FinalizeOutcome>
-        for CompleteSplitStep<'_>
-    {
-        async fn execute(
-            self,
-            mut txn: WriteLogicalTxn<'m, T>,
-        ) -> (
-            Self,
-            WriteLogicalTxn<'m, T>,
-            Result<writes::StepControl<topology::FinalizeOutcome>>,
-        ) {
-            let outcome =
-                topology::finalize_split(&mut txn, self.tree_key, self.source, self.removal)
-                    .await
-                    .map(writes::StepControl::Commit);
-            (self, txn, outcome)
-        }
-    }
-
     writes::run_write_step(
         backend,
         writes::WriteControl::Background(ctx.cancel),
         manifest,
         ctx.retry,
         Operation::SplitFixup,
-        CompleteSplitStep {
-            tree_key,
-            source,
-            removal,
+        |txn| {
+            writes::boxed_step(async move {
+                topology::finalize_split(txn, tree_key, source, removal)
+                    .await
+                    .map(writes::StepControl::Commit)
+            })
         },
     )
     .await
