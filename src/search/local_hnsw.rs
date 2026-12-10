@@ -17,6 +17,7 @@ use xxhash_rust::xxh3::Xxh3;
 use crate::api::{Error, ErrorKind, Metric, PartitionKey, Result};
 use crate::search::cache::InternalBody;
 use crate::storage::keys::TreeKey;
+use crate::storage::values::GRAPH_MIN_NODES;
 
 use super::numeric::{MetricKernel, apply_cosine_dispersion, distance_validated};
 
@@ -397,6 +398,25 @@ impl<const IS_L2: bool, const HAS_DISPERSION: bool> graph::DistanceEval
         )
     }
 }
+
+/// Returns whether search routing over a graph-bearing parent with
+/// `live_children` live children runs its local graph rather than Exact scan.
+///
+/// HNSW explores `max(beam, ef_search)` candidates and pays a per-node
+/// overhead (visited set, adjacency, heaps, random centroid reads) that a
+/// sequential Exact scan does not, so it is cheaper only when the parent holds
+/// a large multiple of that width. Every input is fixed by the request and
+/// snapshot Header, so the choice is deterministic and independent of cache
+/// warmth.
+pub(crate) fn search_routes_by_graph(live_children: u32, beam: u32, ef_search: usize) -> bool {
+    let width = (beam as usize).max(ef_search);
+    live_children >= GRAPH_MIN_NODES
+        && live_children as usize >= width.saturating_mul(GRAPH_ROUTING_MIN_RATIO)
+}
+
+/// Minimum ratio of live children to HNSW exploration width at which search
+/// routes through a local graph.
+const GRAPH_ROUTING_MIN_RATIO: usize = 8;
 
 /// Immutable construction quality and graph identity parameters.
 #[derive(Clone, Copy, Debug)]

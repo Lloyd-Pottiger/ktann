@@ -33,7 +33,6 @@ use crate::storage::values::{
 };
 use crate::storage::{PartitionMetaKey, PartitionMetaKind, ReadLogicalTxn};
 
-use super::CoopBudget;
 use super::cache::graph::GraphBatch;
 use super::cache::{
     BODY_PREFETCH_BATCH, BODY_PREFETCH_MAX_BYTES, BodyEntries, BodyKind, BodyRequest, BodyScan,
@@ -43,10 +42,12 @@ use super::cache::{
 #[cfg(test)]
 use super::candidates::LeafCandidate;
 use super::candidates::{GlobalCandidatePool, ReadyLeafRef};
+use super::local_hnsw::search_routes_by_graph;
 use super::numeric::MetricKernel;
 use super::plan::TreePredicates;
 use super::predicate::CompiledPredicate;
 use super::rabitq::RaBitQQuery;
+use super::{CoopBudget, beam_width};
 
 mod frontier;
 mod partition;
@@ -814,11 +815,18 @@ impl Traversal<'_> {
         }
         let index = context.manifest.logical_index_id();
         let use_hnsw = context.request.routing_mode == RoutingMode::PartitionLocalHnsw;
+        // Graph-bearing parents too small for their beam route Exact through
+        // the ordinary body path, skipping graph descriptor and chunk reads.
         let is_graph_routed = |visit: &PreparedVisit<'_>| {
+            let level = visit.header.level();
             use_hnsw
-                && visit.header.level() > 1
+                && level > 1
                 && visit.header.graph_epoch() > 0
-                && visit.header.entry_count() > 0
+                && search_routes_by_graph(
+                    visit.header.entry_count(),
+                    beam_width(context.request.leaf_beam, level - 1),
+                    context.request.ef_search,
+                )
         };
         let lookup_keys: Vec<_> = prepared
             .iter()

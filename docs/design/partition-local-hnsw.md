@@ -185,11 +185,15 @@ writer lanes before `Active` publication.
 ## Query execution and cache
 
 For a parent with `live_n` live children at level `L`, let
-`B = beam_width(leaf_beam, L - 1)`. When `Header::graph_epoch == 0`, routing
-runs exact scan over `InternalBody`. When `Header::graph_epoch > 0`,
-`InternalGraphBody` returns `min(live_n, B)` distinct live children using
-`effective_ef = min(live_n, max(ef_search, B))` (or exact scan under `B >= live_n`
-or `Δ_hard`), without recomputing scores. Graph exploration consumes no logical
+`B = beam_width(leaf_beam, L - 1)`. Search routes the parent through its local
+graph only when `Header::graph_epoch > 0`, `live_n >= GRAPH_MIN_NODES`, and
+`live_n >= 8 * max(B, ef_search)`; otherwise it runs exact scan over the
+parent's children without reading `GraphDescriptor` or `GraphChunk` records
+(a warm cached `InternalGraphBody` is scanned in place). The rule uses only
+the request and the snapshot Header, so the choice is deterministic. A
+graph-routed `InternalGraphBody` returns `min(live_n, B)` distinct live
+children using `effective_ef = min(live_n, max(ef_search, B))` (or exact scan
+under `Δ_hard`), without recomputing scores. Graph exploration consumes no logical
 partition visits; selected child bodies consume visits when traversed.
 Warm/cold inline vs blocking-pool execution uses `should_run_hnsw_inline`
 ([Runtime ownership](runtime-operations.md#1-runtime-ownership)).
@@ -203,6 +207,12 @@ Cohere it cost more query CPU than Exact below `~600` children, saved at most
 `>= 128` it saved nothing until `~2.5k` children. On 128D SIFT it saved nothing
 below `~2.3k` children. Below the threshold a graph therefore adds build CPU,
 KV writes, and cold-load reads without a query benefit at the default beam.
+
+The query-side ratio `8` follows the same frozen-layout method with repeated
+same-host runs: HNSW exploration of width `max(B, ef_search)` broke even with
+Exact at about `8-10` children per unit of width on both 128D SIFT and 768D
+Cohere, and cost `7-14%` more query CPU at `2.5-6` in three-level trees whose
+level-2 parents hold `~1.3-1.5k` children at leaf beams `256-384`.
 
 ## Decoupled asynchronous graph maintenance
 
