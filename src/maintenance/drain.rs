@@ -21,9 +21,10 @@ use crate::search::numeric::decode_canonical_le_f32s_into;
 use crate::storage::backend::{AdmissionBudget, ReadOps, ScanLimits, WriteTxn};
 use crate::storage::keys::{self, LogicalKey, TreeKey};
 use crate::storage::values::{
-    DRAIN_HEADER_ENCODED_LEN, EMPTY_CHILD_DELTA_ENCODED_LEN, IndexManifest,
-    MAX_INTERNAL_PARTITION_HEADER_ENCODED_LEN, MAX_LEAF_PARTITION_HEADER_ENCODED_LEN,
-    PartitionHeader, ValueCodec, record_location_encoded_len,
+    CHILD_DELTA_CHILD_ENCODED_LEN, DRAIN_HEADER_ENCODED_LEN, EMPTY_CHILD_DELTA_ENCODED_LEN,
+    IndexManifest, MAX_INTERNAL_PARTITION_HEADER_ENCODED_LEN,
+    MAX_LEAF_PARTITION_HEADER_ENCODED_LEN, PartitionHeader, ValueCodec,
+    record_location_encoded_len,
 };
 use crate::storage::{
     LogicalRange, MAX_TXN_AFFECTED_BYTES, ReadLogicalTxn, WriteLogicalTxn, mutation_affected_bytes,
@@ -258,8 +259,8 @@ impl DrainCostModel {
         // Each moved child is listed in both the source and target ChildDelta.
         let delta_growth = TxnCharge {
             mutations: 0,
-            phys_bytes: 2 * keys::PARTITION_KEY_BYTES,
-            affected_bytes: 2 * keys::PARTITION_KEY_BYTES,
+            phys_bytes: 2 * CHILD_DELTA_CHILD_ENCODED_LEN,
+            affected_bytes: 2 * CHILD_DELTA_CHILD_ENCODED_LEN,
         };
         let charge = read_only_charge(raw_key_len, self.overhead)
             .and_then(|c| {

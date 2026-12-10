@@ -24,8 +24,11 @@ pub(super) const MAX_INTERNAL_PARTITION_HEADER_ENCODED_LEN: usize =
     MAX_LEAF_PARTITION_HEADER_ENCODED_LEN + 8 + 8 + 8 + 16;
 
 /// The encoded length of an empty `ChildDelta` (`1 tag + 4 added_len +
-/// 4 removed_len`); each listed child adds 8 bytes.
+/// 4 removed_len`).
 pub(super) const EMPTY_CHILD_DELTA_ENCODED_LEN: usize = 1 + 4 + 4;
+
+/// The encoded length each listed child adds to a `ChildDelta`.
+pub(super) const CHILD_DELTA_CHILD_ENCODED_LEN: usize = 8;
 
 /// Rolling window of retained key-only `ChildDelta` epochs per internal partition.
 ///
