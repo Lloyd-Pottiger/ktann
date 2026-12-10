@@ -1928,9 +1928,8 @@ async fn bloom_and_string_merge_drains_short_entries_without_batch_collapse() {
     );
     start_merge(&backend, &manifest, &key, pk(2)).await;
 
-    // Worst-case `LeafRelocationCharge` assumed one 20 KiB Bloom + 1 KiB String
-    // per entry and collapsed this batch; actual-byte dynamic batching charges
-    // one target Bloom and the actual short LeafEntry bytes, draining all 24 in 1 step.
+    // Charging one target Bloom and the actual short LeafEntry bytes drains
+    // all 24 entries in one step.
     let step = merge::drain_batch(&backend, &manifest, &key, pk(2), &retry())
         .await
         .expect("single-batch bloom+string merge drain");

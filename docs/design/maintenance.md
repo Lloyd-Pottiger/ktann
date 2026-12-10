@@ -285,44 +285,32 @@ for concurrently mutated leaves, leaves whose planned targets/witness leave
 
 ### 5.1 1-transaction atomic leaf merge (`merge_leaf_atomic`)
 
-When `merge::advance_observed` observes an undersized non-root `Ready` leaf
-(`level == 1`, `partition != PartitionKey(1)`,
+For an undersized non-root `Ready` leaf (`level == 1`,
 `entry_count < min_leaf_partition_entries`):
 
-1. **Snapshot plan outside write locks (`merge_leaf_start`)**: Reusing the
-   caller's validated read snapshot at `snapshot_epoch = Header(L).cache_epoch()`:
-   - **Empty leaf (`entry_count == 0`)**: locate one legal same-level `Ready`
-     witness peer (`!= L`) via O(1) advisory `parent_hint` lookup with
-     root-down fallback; if none exists, return `NoReadyTarget` without opening
-     a write transaction.
-   - **Non-empty leaf (`0 < entry_count < min_leaf`)**: if the minimum mutation
-     count alone exceeds `AdmissionBudget::max_mutations`, skip planning and go
-     straight to `begin_merge`. Otherwise scan all validated raw `LeafEntry`
-     pairs (`training::load_leaf_source`, failing closed if the count disagrees
-     with `Header(L).entry_count()`), load preprocessed routing vectors, select
-     per-entry `Ready` targets via bounded O(log N) top-`K` (`K = 16`) descent,
-     and close the read snapshot (returning `NoReadyTarget` if none exists).
-2. **Atomic commit (`cache_epoch == snapshot_epoch`)**: Inside `merge_or_begin`,
-   update-protect `Header(L)` (revalidating `Ready && level == 1 && entry_count
-   < min_leaf`). When `cache_epoch == snapshot_epoch`, coalesce
-   `[Header(parent_hint)?, ChildEntry(parent_hint, L)?, Header(witness | T_i)...,
-   Synopsis(T_i)...]` into one `warm_for_update` round trip, revalidate that the
-   witness or every distinct target `T_i` remains `Ready` at level 1, and
-   resolve/lock the parent via `resolve_and_lock_parent`. For non-empty leaves,
-   copy raw `LeafEntry` bytes verbatim, repoint `RecordLocation`s (write-conflicting
-   any racing remote mutation), increment target `Header`s/`Synopsis`es and
-   update target `MaintenanceHint`s. For both empty and non-empty leaves, delete
-   `ChildEntry(P, L)`, update `Header(P)` (`entry_count - 1`, `cache_epoch + 1`,
-   `child_edits + 1`, homomorphic `child_digest - H(L)`), stage ONE
-   `ChildDelta(P, new_epoch) = { added: [], removed: [L] }` (plus window expiry
-   delete), update `MaintenanceHint(P)`, delete `MaintenanceHint(L)`, and retire
-   `L` via `TransactionalClear` or `PointDeletes` whenever the staged mutations
-   fit `AdmissionBudget` and `MAX_TXN_AFFECTED_BYTES`.
-3. **Same-transaction `begin_merge` fallback**: If `cache_epoch` changed, any
-   target or witness left `Ready`, or staging exceeds `AdmissionBudget` /
-   `MAX_TXN_AFFECTED_BYTES`, the exact same transaction falls back to
-   `begin_merge` (`Ready -> Merging`, or `NoReadyTarget` if no legal `Ready`
-   peer remains).
+1. **Snapshot plan outside write locks**: In the dispatch read snapshot at
+   `snapshot_epoch = Header(L).cache_epoch()`, a non-empty leaf scans all
+   validated raw `LeafEntry` pairs (failing closed if the count disagrees with
+   `Header(L).entry_count()`), loads routing vectors, and selects a per-entry
+   `Ready` target `T_i` by the same bounded routing as a merge drain batch,
+   reporting `NoReadyTarget` when none exists. An empty leaf plans no moves.
+2. **Atomic commit**: The write transaction update-protects `Header(L)` and
+   revalidates eligibility. When `cache_epoch == snapshot_epoch`, it warms the
+   advisory parent edge and every `Header(T_i)`/`Synopsis(T_i)` in one
+   `warm_for_update` round trip and update-protects every `T_i`, requiring each
+   to remain `Ready` at level 1. An empty leaf instead locks its incoming edge
+   and update-protects one legal same-level `Ready` witness peer, so concurrent
+   empty-leaf merges cannot retire a tree's last leaf; with no such peer it
+   reports `NoReadyTarget`. The transaction then copies raw `LeafEntry` bytes
+   verbatim, repoints `RecordLocation`s (write-conflicting any racing remote
+   mutation), updates target `Header`s, `Synopsis`es, and `MaintenanceHint`s,
+   removes `ChildEntry(P, L)` with one parent membership commit (one
+   `ChildDelta(P) = { added: [], removed: [L] }`), and retires `L` via
+   `TransactionalClear` or `PointDeletes`.
+3. **Same-transaction `begin_merge` fallback**: If `cache_epoch` changed, a
+   target or witness left `Ready`, or the staged mutations exceed
+   `AdmissionBudget` / `MAX_TXN_AFFECTED_BYTES`, the same transaction runs
+   `begin_merge` instead (`Ready -> Merging`, or `NoReadyTarget`).
 
 ### 5.2 Multi-transaction reselect-then-drain (`Merging`)
 

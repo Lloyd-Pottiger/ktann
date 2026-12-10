@@ -376,8 +376,9 @@ Backend contract tests run unchanged against Memory, FoundationDB, and RocksDB.
 Core tests use Memory's optional `test-support` controls for faults, replay,
 resource ceilings, and simulated restart; default adapter builds omit this
 instrumentation. Tests cover snapshot consistency, read-your-writes, conflicts,
-gap-free scan pagination across item and byte boundaries, empty ranges, oversized values, exact-boundary exhaustion, batched multi-range
-scans, limits, rollback, commit outcome, range-clear capability, and durability.
+gap-free scan pagination across item and byte boundaries, empty ranges,
+oversized values, exact-boundary exhaustion, batched multi-range scans, limits,
+rollback, commit outcome, range-clear capability, and durability.
 
 Codec tests use golden bytes, ordering properties, malformed/noncanonical input,
 and cross-process deterministic vectors for rotation, Bloom, Tree Key, values,

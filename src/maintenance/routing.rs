@@ -2880,7 +2880,7 @@ mod tests {
         }
 
         // Pre-warm the graph in PartitionCache, then route with a working-byte
-        // ceiling strictly smaller than the old `128 * n` (131 KiB) + graph
+        // ceiling strictly smaller than a full `128 * n` (131 KiB) + graph
         // bookkeeping charge on a cached hit: the fixed selected-candidate /
         // single-body bookkeeping fits cleanly.
         let cache = PartitionCache::new(64 * 1024 * 1024);

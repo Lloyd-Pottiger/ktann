@@ -33,8 +33,7 @@ use super::fixup::{StepOutcome, StepResult, StepStatus};
 /// Target physical mutation byte ceiling for one internal drain batch (`4 MiB`),
 /// further capped by `AdmissionBudget::max_mutation_bytes` and
 /// [`MAX_TXN_AFFECTED_BYTES`]. At 1536d (~6.2 KiB/child), 4 MiB moves ~620–670
-/// children per transaction (4–5x fewer transactions and `ChildDelta` bumps than
-/// a fixed 128-child batch).
+/// children per transaction.
 const INTERNAL_DRAIN_TARGET_BYTES: usize = 4 * 1024 * 1024;
 
 /// Upper bound on Child Entries moved in one internal drain transaction so

@@ -27,24 +27,6 @@ pub fn backend() -> MemoryBackend {
     MemoryBackend::with_test_config(TestConfig::default())
 }
 
-/// A deterministic backend whose admission budget bounds a leaf merge drain
-/// batch to eight entries, so merge reselection is exercised across batches.
-///
-/// A merge leaf relocation charges three mutations per entry plus three per
-/// touched target (Header, Synopsis, and MaintenanceHint) and one for the
-/// source Header; a merge may touch one target per entry, so a batch of eight
-/// charges 49 mutations and a ninth entry would exceed the 49-mutation budget.
-pub fn backend_with_merge_drain_budget() -> MemoryBackend {
-    let config = TestConfig {
-        admission_budget: AdmissionBudget {
-            max_mutations: 49,
-            ..TestConfig::default().admission_budget
-        },
-        ..TestConfig::default()
-    };
-    MemoryBackend::with_test_config(config)
-}
-
 pub fn backend_with_clear() -> MemoryBackend {
     let config = TestConfig {
         capabilities: Capabilities {
