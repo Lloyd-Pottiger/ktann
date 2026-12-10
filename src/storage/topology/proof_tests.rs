@@ -8,6 +8,7 @@ use crate::storage::backend::{
 use crate::storage::keys;
 use crate::storage::test_support::{MockReadTxn, pk};
 use crate::storage::topology::header_entries;
+use crate::storage::values::PartitionCentroid;
 use crate::storage::values::{IndexLifecycle, PersistentValue, StoredHeader, ValueCodec};
 use bytes::Bytes;
 use std::sync::{Arc, Mutex};
@@ -472,7 +473,10 @@ async fn find_first_ready_peer_short_circuits_filters_ceiling_and_reports_none()
         .expect("peer found");
     assert_eq!(peer.partition(), pk(6));
     assert_eq!(peer.parent(), pk(2));
-    assert_eq!(peer.centroid(), &[1.0, 2.0]);
+    assert_eq!(
+        peer.centroid(),
+        &PartitionCentroid::new(&[1.0, 2.0]).unwrap()
+    );
     assert_eq!(read.into_raw().scan_count_with_prefix(&parent3_prefix), 0);
 
     // With ceiling 8, skips pk(6) (count 10) and finds pk(5) (count 3) under pk(3).
@@ -483,7 +487,10 @@ async fn find_first_ready_peer_short_circuits_filters_ceiling_and_reports_none()
         .expect("under-ceiling peer found");
     assert_eq!(peer.partition(), pk(5));
     assert_eq!(peer.parent(), pk(3));
-    assert_eq!(peer.centroid(), &[9.0, 4.0]);
+    assert_eq!(
+        peer.centroid(),
+        &PartitionCentroid::new(&[9.0, 4.0]).unwrap()
+    );
 
     // With ceiling 3, no legal Ready peer exists -> None.
     let mut read = make_read(&rows);

@@ -67,6 +67,7 @@
 //!   ownership only for selected children; tree-wide unique parent/child
 //!   ownership is audited offline by `Index::verify`.
 
+use crate::search::rabitq::CentroidQuery;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::api::{Error, ErrorKind, LogicalIndexId, PartitionKey, Result};
@@ -1006,14 +1007,13 @@ fn nearer_redirect_target<'a>(
     right: &'a DrainTarget,
 ) -> Result<(f64, &'a DrainTarget)> {
     let dim = kernel.dimension();
-    if routing.len() != dim
-        || left.centroid.components().len() != dim
-        || right.centroid.components().len() != dim
+    if routing.len() != dim || left.centroid.dimension() != dim || right.centroid.dimension() != dim
     {
         return Err(Error::new(ErrorKind::Corruption));
     }
-    let left_distance = kernel.placement_distance_validated(routing, left.centroid.components());
-    let right_distance = kernel.placement_distance_validated(routing, right.centroid.components());
+    let query = CentroidQuery::new(routing)?;
+    let left_distance = kernel.placement_distance_code(&query, left.centroid.code().code_ref());
+    let right_distance = kernel.placement_distance_code(&query, right.centroid.code().code_ref());
     Ok(
         if nearer_of_two(
             left.partition,
@@ -1274,6 +1274,10 @@ async fn score_wave_bodies<R: LogicalReader>(
     let scan = exact_bodies.as_deref().unwrap_or(bodies);
     if !scan.is_empty() {
         let check = || control.map_or(Ok(()), RoutingExecution::checkpoint);
+        let queries = routings
+            .iter()
+            .map(|routing| CentroidQuery::new(routing))
+            .collect::<Result<Vec<_>>>()?;
         visit_internal_bodies(
             reader,
             manifest,
@@ -1301,7 +1305,7 @@ async fn score_wave_bodies<R: LogicalReader>(
                     return Ok(());
                 }
                 for &member in &body_members[index] {
-                    let distance = kernel.placement_distance_validated(routings[member], centroid);
+                    let distance = kernel.placement_distance_code(&queries[member], centroid);
                     nearest[member].consider(distance, child, body);
                 }
                 Ok(())
@@ -1572,13 +1576,14 @@ async fn resolve_merge_fallback<R: LogicalReader>(
     else {
         return Ok(None);
     };
-    if fallback.centroid().len() != kernel.dimension() {
+    let fallback_code = fallback.centroid().code().code_ref();
+    if fallback_code.codes.len() != kernel.dimension() {
         return Err(Error::new(ErrorKind::Corruption));
     }
     for (member, slot) in selected.iter_mut().enumerate() {
         if slot.is_none() {
-            let distance =
-                kernel.placement_distance_validated(routings[member], fallback.centroid());
+            let query = CentroidQuery::new(routings[member])?;
+            let distance = kernel.placement_distance_code(&query, fallback_code);
             *slot = Some(MergeTarget {
                 partition: fallback.partition(),
                 parent: fallback.parent(),
@@ -2610,9 +2615,9 @@ mod tests {
             draining_data.insert(
                 keys::centroid_key(index, &tree, target),
                 codec
-                    .encode(&PersistentValue::PartitionCentroid(PartitionCentroid::new(
-                        vec![centroid].into_boxed_slice(),
-                    )))
+                    .encode(&PersistentValue::PartitionCentroid(
+                        PartitionCentroid::new(&[centroid]).unwrap(),
+                    ))
                     .unwrap(),
             );
         }

@@ -47,8 +47,9 @@ use tokio_util::sync::CancellationToken;
 use crate::api::{Error, ErrorKind, PartitionKey, Result};
 use crate::search::cache::PartitionCache;
 use crate::search::numeric::{
-    VectorKernel, add_to_centroid_sum, compare_finite, finish_centroid_mean_raw,
+    TrainedCentroid, VectorKernel, add_to_centroid_sum, compare_finite, finish_centroid_mean_raw,
 };
+use crate::search::rabitq::CentroidQuery;
 use crate::storage::backend::{ReadOps, ScanLimits};
 use crate::storage::keys::TreeKey;
 use crate::storage::values::{IndexManifest, PartitionCentroid, PartitionHeader, ValueCodec};
@@ -155,21 +156,22 @@ impl TrainingVectors {
     fn len(&self) -> Result<usize> {
         match self {
             Self::Owned(flat) => Ok(flat.len()),
-            Self::Cached(body) => Ok(body.centroids().len()),
+            Self::Cached(body) => body
+                .len()
+                .checked_mul(body.dimension())
+                .ok_or_else(|| Error::new(ErrorKind::LimitExceeded)),
         }
     }
 
-    fn as_slice(&self) -> Result<&[f32]> {
-        match self {
-            Self::Owned(flat) => Ok(flat.as_slice()),
-            Self::Cached(body) => Ok(body.centroids()),
-        }
-    }
-
+    /// Takes the owned matrix, dequantizing a cached body's centroid codes.
     fn into_owned_vec(self) -> Result<Vec<f32>> {
         match self {
             Self::Owned(flat) => Ok(flat),
-            Self::Cached(body) => Ok(body.centroids().to_vec()),
+            Self::Cached(body) => {
+                let mut flat = Vec::new();
+                body.dequantize_into(&mut flat)?;
+                Ok(flat)
+            }
         }
     }
 }
@@ -227,10 +229,7 @@ pub(crate) async fn train_leaf_split_snapshot<T: ReadOps>(
         (trained, assign_left, flat)
     };
     Ok(TrainedLeafSplit {
-        centroids: SplitCentroids {
-            left: trained.left,
-            right: trained.right,
-        },
+        centroids: trained,
         snapshot_epoch: header.cache_epoch(),
         entries,
         assign_left,
@@ -240,13 +239,13 @@ pub(crate) async fn train_leaf_split_snapshot<T: ReadOps>(
 
 /// Runs bit-identical leaf centroid training, then assigns every preprocessed
 /// routing vector in `flat` with the exact `SplitBalance` policy against the
-/// trained centroids.
+/// quantized (persisted) target centroids.
 fn train_and_partition_leaf(
     kernel: &VectorKernel,
     flat: &[f32],
     min_leaf: u32,
     cancel: Option<&CancellationToken>,
-) -> Result<(TrainedSplit, Vec<bool>)> {
+) -> Result<(SplitCentroids, Vec<bool>)> {
     let trained = if kernel.is_cosine() {
         let mut normalized = flat.to_vec();
         normalize_cosine_flat(kernel, &mut normalized, cancel)?;
@@ -256,19 +255,25 @@ fn train_and_partition_leaf(
         train_flat_sorted_prepared(kernel, 1, flat, cancel)?
     };
     check_cancel(cancel)?;
+    let centroids = trained.quantize()?;
     let total = u32::try_from(flat.len() / kernel.dimension())
         .map_err(|_| Error::new(ErrorKind::Corruption))?;
     let mut balance = super::split::SplitBalance::new(total, 0, 0, min_leaf);
+    let (left, right) = (
+        centroids.left.code().code_ref(),
+        centroids.right.code().code_ref(),
+    );
     let assign_left = flat
         .chunks_exact(kernel.dimension())
         .map(|routing| {
+            let query = CentroidQuery::new(routing)?;
             balance.choose_left(
-                kernel.placement_distance_validated(trained.left.components(), routing),
-                kernel.placement_distance_validated(trained.right.components(), routing),
+                kernel.placement_distance_code(&query, left),
+                kernel.placement_distance_code(&query, right),
             )
         })
         .collect::<Result<Vec<bool>>>()?;
-    Ok((trained, assign_left))
+    Ok((centroids, assign_left))
 }
 
 /// Trains the two split target centroids for `source` reusing the already
@@ -309,10 +314,7 @@ pub(crate) async fn train_split_centroids_observed<T: ReadOps>(
     } else {
         train_flat_sorted(&kernel_arc, level, vectors, cancel)?
     };
-    Ok(SplitCentroids {
-        left: trained.left,
-        right: trained.right,
-    })
+    trained.quantize()
 }
 
 #[inline]
@@ -420,11 +422,21 @@ async fn load_internal_source<T: ReadOps>(
 /// and the number of Lloyd rounds run.
 #[derive(Clone, Debug, PartialEq)]
 struct TrainedSplit {
-    left: PartitionCentroid,
-    right: PartitionCentroid,
+    left: TrainedCentroid,
+    right: TrainedCentroid,
     /// The rounds actually run; consumed by the in-module training tests.
     #[cfg(test)]
     rounds: usize,
+}
+
+impl TrainedSplit {
+    /// Quantizes both trained centroids into their persisted routing models.
+    fn quantize(&self) -> Result<SplitCentroids> {
+        Ok(SplitCentroids {
+            left: self.left.quantize()?,
+            right: self.right.quantize()?,
+        })
+    }
 }
 
 fn normalize_cosine_flat(
@@ -482,16 +494,13 @@ fn train_flat_sorted(
     cancel: Option<&CancellationToken>,
 ) -> Result<TrainedSplit> {
     check_cancel(cancel)?;
-    let dim = kernel.dimension();
+    let mut owned = vectors.into_owned_vec()?;
     if kernel.is_cosine() {
-        let mut owned = vectors.into_owned_vec()?;
         normalize_cosine_flat(kernel, &mut owned, cancel)?;
-        train_flat_sorted_prepared(kernel, level, &owned, cancel)
     } else {
-        let borrowed = vectors.as_slice()?;
-        validate_flat_vectors(borrowed, dim, cancel)?;
-        train_flat_sorted_prepared(kernel, level, borrowed, cancel)
+        validate_flat_vectors(&owned, kernel.dimension(), cancel)?;
     }
+    train_flat_sorted_prepared(kernel, level, &owned, cancel)
 }
 
 fn train_flat_sorted_prepared(
@@ -521,10 +530,8 @@ fn train_flat_sorted_prepared(
     let left_seed_slice = &flat[left_seed * dim..(left_seed + 1) * dim];
     let right_seed = farthest_flat(flat, dim, left_seed_slice, &distance);
 
-    let mut left = PartitionCentroid::new(Box::<[f32]>::from(left_seed_slice));
-    let mut right = PartitionCentroid::new(Box::<[f32]>::from(
-        &flat[right_seed * dim..(right_seed + 1) * dim],
-    ));
+    let mut left = TrainedCentroid::new(left_seed_slice, 0.0)?;
+    let mut right = TrainedCentroid::new(&flat[right_seed * dim..(right_seed + 1) * dim], 0.0)?;
     let half = count / 2;
     let mut differences = Vec::with_capacity(count);
     let mut order = Vec::with_capacity(count);
@@ -689,7 +696,7 @@ mod tests {
         entries: &[(I, Box<[f32]>)],
         assignment: &[bool],
         left: bool,
-    ) -> Result<PartitionCentroid> {
+    ) -> Result<TrainedCentroid> {
         kernel.centroid_mean(
             entries
                 .iter()
@@ -788,9 +795,11 @@ mod tests {
     fn seed_distance_ties_choose_the_smaller_id() {
         let kernel = kernel(1, Metric::L2);
         let distance = |vector: &[f32], centroid: &[f32]| {
-            kernel
-                .metric_kernel()
-                .routing_distance_validated(vector, centroid)
+            crate::search::numeric::distance_validated(
+                kernel.metric_kernel().metric(),
+                vector,
+                centroid,
+            )
         };
 
         // Entries 10.0 ("a") and 0.0 ("b") tie at distance 25 from 5.0; the
@@ -989,8 +998,8 @@ mod tests {
         let left_seed = farthest(&entries, &source, &distance);
         let right_seed = farthest(&entries, &entries[left_seed].1, &distance);
 
-        let mut left = PartitionCentroid::new(entries[left_seed].1.clone());
-        let mut right = PartitionCentroid::new(entries[right_seed].1.clone());
+        let mut left = TrainedCentroid::new(entries[left_seed].1.clone(), 0.0)?;
+        let mut right = TrainedCentroid::new(entries[right_seed].1.clone(), 0.0)?;
         let half = entries.len() / 2;
         let mut previous: Option<Vec<bool>> = None;
         let mut rounds = 0_usize;
@@ -1216,8 +1225,10 @@ mod tests {
             vec[i % dim] = 1.0;
             vec[(i * 7 + 3) % dim] += if i % 2 == 0 { 0.5 } else { -0.5 };
             let child = pk((i + 10) as u64);
-            entries.push((child, ChildEntry::new(vec.clone())));
-            ref_entries.push((child, vec.into_boxed_slice()));
+            let entry = ChildEntry::new(vec);
+            // Internal training runs on the persisted (dequantized) centroids.
+            ref_entries.push((child, entry.centroid()));
+            entries.push((child, entry));
         }
         let body = InternalBody::try_from_child_entries(&entries, dim, &|| Ok(())).unwrap();
         let header = PartitionHeader::new_internal(
@@ -1245,43 +1256,7 @@ mod tests {
         let actual = train_split_centroids_observed(read, &tree, pk(1), header, Some(&cache), None)
             .await
             .expect("offloaded training succeeds");
-        assert_eq!(
-            actual
-                .left()
-                .components()
-                .iter()
-                .map(|x| x.to_bits())
-                .collect::<Vec<_>>(),
-            expected
-                .left
-                .components()
-                .iter()
-                .map(|x| x.to_bits())
-                .collect::<Vec<_>>()
-        );
-        assert_eq!(
-            actual
-                .right()
-                .components()
-                .iter()
-                .map(|x| x.to_bits())
-                .collect::<Vec<_>>(),
-            expected
-                .right
-                .components()
-                .iter()
-                .map(|x| x.to_bits())
-                .collect::<Vec<_>>()
-        );
-        assert_eq!(
-            actual.left().dispersion().to_bits(),
-            expected.left.dispersion().to_bits()
-        );
-        assert_eq!(
-            actual.right().dispersion().to_bits(),
-            expected.right.dispersion().to_bits()
-        );
-
+        assert!(actual == expected.quantize().expect("quantize reference"));
         // Pre-cancelled token exits immediately with Cancelled.
         let cancel = CancellationToken::new();
         cancel.cancel();

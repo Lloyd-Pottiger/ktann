@@ -16,15 +16,17 @@ differences if naively switched to `f32`.
    (`refinement_rounds: u8` in `0..=5`, default `4`). Partition-local HNSW is
    used exclusively for serving internal routing graphs, never during leaf
    construction or refinement.
-2. **Unify Bulk Build clustering and online internal routing onto one
-   bit-deterministic fixed eight-chain non-FMA `f32` kernel with `f64`
-   fallback.** Structured as two contiguous `[f32; 4]` SIMD accumulators with
-   fail-closed eight-chain `f64` fallback on overflow or subnormal-risk
-   magnitudes, this kernel guarantees bit-identical results across x86 and ARM
-   ISAs for Bulk Build clustering, Exact/HNSW internal query routing, foreground
-   write routing, split training, drain placement, and merge target selection.
-   Cosine normalization, preprocessing, RaBitQ quantization, centroid means,
-   `leaf_dispersion`, and `ExactQuery` reranking remain strictly in `f64`.
+2. **Train on one bit-deterministic fixed eight-chain non-FMA `f32` kernel
+   with `f64` fallback.** Structured as two contiguous `[f32; 4]` SIMD
+   accumulators with fail-closed eight-chain `f64` fallback on overflow or
+   subnormal-risk magnitudes, this kernel guarantees bit-identical results
+   across x86 and ARM ISAs for Bulk Build clustering and split training over
+   `f32` centroids. Persisted routing centroids are quantized `i8` codes scored
+   with exact integer dots ([Search](../design/search.md#1-vector-and-distance-semantics)),
+   which are bit-identical by construction and 4x smaller to read, cache, and
+   scan than `f32` centroids. Cosine normalization, preprocessing, RaBitQ
+   quantization, centroid means, `leaf_dispersion`, and `ExactQuery` reranking
+   remain strictly in `f64`.
 
 See [Bulk Build](../design/bulk-build.md#3-sharded-pipeline) and
 [Search](../design/search.md#1-vector-and-distance-semantics).

@@ -19,6 +19,7 @@ use crate::api::{Error, ErrorKind, OperationOptions, PartitionKey, Result};
 use crate::search::cache::PartitionCache;
 use crate::search::cache::graph::{GraphRead, QueryWorkspace, RoutingGraph};
 use crate::search::local_hnsw::SearchMode;
+use crate::search::rabitq::CentroidQuery;
 use crate::storage::backend::Backend;
 
 /// Bounds inline float-comparison work on an async worker thread for warm
@@ -209,12 +210,12 @@ impl RoutingExecution<'_> {
         &self,
         cache: &PartitionCache,
         read: GraphRead,
-        query: &[f32],
+        query: &CentroidQuery,
         beam: usize,
         ef_search: usize,
         workspace: QueryWorkspace,
     ) -> Result<QueryWorkspace> {
-        let query_dim = query.len();
+        let query_dim = query.dimension();
         let workspace = self
             .execute_prefetched_graph(
                 cache,
@@ -235,7 +236,7 @@ impl RoutingExecution<'_> {
                     execute_graph_routing(graph, query, beam, ef_search, workspace, check)
                 },
                 |query| {
-                    let query: Arc<[f32]> = Arc::from(query);
+                    let query = query.clone();
                     Ok(
                         move |graph, scratch, check: &(dyn Fn() -> Result<()> + Sync)| {
                             execute_graph_routing(graph, &query, beam, ef_search, scratch, check)
@@ -284,8 +285,9 @@ impl RoutingExecution<'_> {
                 },
                 |(), graph, mut workspace, check| {
                     for &member in members {
+                        let query = CentroidQuery::new(routings[member])?;
                         graph.search_with_workspace(
-                            routings[member],
+                            &query,
                             beam,
                             WRITE_HNSW_EF,
                             SearchMode::Write,
@@ -325,8 +327,9 @@ impl RoutingExecution<'_> {
                                 .iter()
                                 .zip(packed_queries.chunks_exact(dimension))
                             {
+                                let query = CentroidQuery::new(query)?;
                                 let _stats = graph.search_with_workspace(
-                                    query,
+                                    &query,
                                     beam,
                                     WRITE_HNSW_EF,
                                     SearchMode::Write,
@@ -382,7 +385,7 @@ impl<B: Backend> OperationContext<B> {
 
 fn execute_graph_routing(
     graph: RoutingGraph,
-    query: &[f32],
+    query: &CentroidQuery,
     beam: usize,
     ef_search: usize,
     mut workspace: QueryWorkspace,

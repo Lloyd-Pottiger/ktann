@@ -19,7 +19,7 @@ use bytes::Bytes;
 use xxhash_rust::xxh3::{xxh3_64, xxh3_128_with_seed};
 
 use crate::api::{DataType, Error, ErrorKind, MAX_RECORD_ID_BYTES, PartitionKey, Result, Value};
-use crate::search::numeric::{VectorKernel, compare_finite};
+use crate::search::numeric::{TrainedCentroid, VectorKernel, compare_finite};
 use crate::search::rabitq::{LeafCenter, ValidatedRaBitQ};
 use crate::storage::backend::HardLimits;
 use crate::storage::keys::{self, LogicalKey, MAX_TREE_KEY_BYTES, TreeKey};
@@ -635,7 +635,7 @@ pub(crate) fn compute_shard_remap(
 /// One constructed Leaf Partition inside a Coarse Shard.
 pub(crate) struct ShardLeaf {
     pub tree_key: TreeKey,
-    pub centroid: PartitionCentroid,
+    pub centroid: TrainedCentroid,
     /// Indices into the owning `ShardState::rows`, strictly sorted by `Record ID`.
     pub members: Vec<usize>,
 }
@@ -676,7 +676,7 @@ impl PartitionItem for LeafMember<'_> {
     }
 }
 
-impl PartitionItem for (PartitionKey, PartitionCentroid) {
+impl PartitionItem for (PartitionKey, TrainedCentroid) {
     fn sample_key(&self) -> Bytes {
         Bytes::copy_from_slice(&self.0.get().to_be_bytes())
     }
@@ -971,7 +971,7 @@ pub(crate) fn compute_leaf_centroid(
     kernel: &VectorKernel,
     rows: &ShardRows,
     members: &[usize],
-) -> Result<PartitionCentroid> {
+) -> Result<TrainedCentroid> {
     kernel.centroid_mean(members.iter().map(|&idx| rows.vector(idx)), 1)
 }
 
@@ -1904,8 +1904,8 @@ pub(crate) struct InternalNodePlan {
     pub partition: PartitionKey,
     pub level: u32,
     pub parent_hint: Option<PartitionKey>,
-    pub centroid: PartitionCentroid,
-    pub children: Vec<(PartitionKey, PartitionCentroid)>,
+    pub centroid: TrainedCentroid,
+    pub children: Vec<(PartitionKey, TrainedCentroid)>,
 }
 
 type EncodedNodeBatch = (Vec<(Bytes, Bytes)>, LtHash, LtHash, LtHash);
@@ -2096,8 +2096,9 @@ pub(crate) fn encode_leaf_shard(
         if !ak.is_single_leaf_root {
             // Preserve exact 512-bit tree-closure (`edge_def_lthash == edge_ref_lthash`)
             // without persisting steady-state `LogicalKey::Centroid`.
-            let encoded_centroid =
-                codec.encode(&PersistentValue::PartitionCentroid(leaf.centroid.clone()))?;
+            let encoded_centroid = codec.encode(&PersistentValue::PartitionCentroid(
+                leaf.centroid.quantize()?,
+            ))?;
             edge_def_lthash.add_assign(LtHash::from_edge(
                 tk.as_bytes(),
                 pk,
@@ -2243,7 +2244,7 @@ pub(crate) fn plan_upper_tree_with_parallelism(
     kernel: &VectorKernel,
     tree_key: &TreeKey,
     total_leaves: u64,
-    mut children: Vec<(PartitionKey, PartitionCentroid)>,
+    mut children: Vec<(PartitionKey, TrainedCentroid)>,
     sample_items: usize,
     hard_limits: HardLimits,
     parallelism: usize,
@@ -2292,7 +2293,7 @@ pub(crate) fn plan_upper_tree_with_parallelism(
             });
             break;
         }
-        let mut tagged: Vec<(usize, (PartitionKey, PartitionCentroid))> =
+        let mut tagged: Vec<(usize, (PartitionKey, TrainedCentroid))> =
             children.into_iter().map(|item| (0, item)).collect();
         let groups = partition_recursively(
             kernel,
@@ -2411,14 +2412,16 @@ pub(crate) fn encode_upper_tree_nodes(
                 let node_level = node.level;
                 let count = u32::try_from(node.children.len())
                     .map_err(|_| Error::new(ErrorKind::LimitExceeded))?;
+                let children = node
+                    .children
+                    .iter()
+                    .map(|(child_pk, child_centroid)| Ok((*child_pk, child_centroid.quantize()?)))
+                    .collect::<Result<Vec<_>>>()?;
                 let mut digest_sum = 0_u128;
-                for (child_pk, child_centroid) in &node.children {
-                    digest_sum =
-                        digest_sum.wrapping_add(crate::storage::values::child_entry_digest_u128(
-                            *child_pk,
-                            child_centroid.components(),
-                            child_centroid.dispersion(),
-                        ));
+                for (child_pk, child_centroid) in &children {
+                    digest_sum = digest_sum.wrapping_add(
+                        crate::storage::values::child_entry_digest_u128(*child_pk, child_centroid),
+                    );
                 }
                 let child_digest = digest_sum.to_be_bytes();
                 let has_graph = manifest.config().local_graph().is_some()
@@ -2452,8 +2455,9 @@ pub(crate) fn encode_upper_tree_nodes(
                 if pk != PartitionKey::ROOT {
                     // Preserve exact 512-bit tree-closure (`edge_def_lthash == edge_ref_lthash`)
                     // without persisting steady-state `LogicalKey::Centroid`.
-                    let encoded_centroid =
-                        codec.encode(&PersistentValue::PartitionCentroid(node.centroid.clone()))?;
+                    let encoded_centroid = codec.encode(&PersistentValue::PartitionCentroid(
+                        node.centroid.quantize()?,
+                    ))?;
                     def_lt.add_assign(LtHash::from_edge(
                         tree_key.as_bytes(),
                         pk,
@@ -2461,7 +2465,7 @@ pub(crate) fn encode_upper_tree_nodes(
                     ));
                 }
 
-                for (child_pk, child_centroid) in &node.children {
+                for (child_pk, child_centroid) in &children {
                     let ce = ChildEntry::from_centroid(child_centroid.clone());
                     let ce_kv = encode_kv(
                         codec,
@@ -2487,7 +2491,7 @@ pub(crate) fn encode_upper_tree_nodes(
 
                 if has_graph {
                     let body = crate::search::cache::InternalBody::try_from_centroids(
-                        &node.children,
+                        &children,
                         manifest.config().dimension(),
                         check,
                     )?;
@@ -2675,7 +2679,7 @@ impl ScratchWriter {
         Ok(())
     }
 
-    fn centroid(&mut self, dim: usize, centroid: &PartitionCentroid) -> Result<()> {
+    fn centroid(&mut self, dim: usize, centroid: &TrainedCentroid) -> Result<()> {
         if centroid.components().len() != dim {
             return Err(corrupt());
         }
@@ -2773,10 +2777,10 @@ impl<'a> ScratchCursor<'a> {
         Ok(dst.into_boxed_slice())
     }
 
-    fn centroid(&mut self, dim: usize) -> Result<PartitionCentroid> {
+    fn centroid(&mut self, dim: usize) -> Result<TrainedCentroid> {
         let components = self.f32s(dim)?;
         let dispersion = self.canonical_f64()?;
-        PartitionCentroid::with_dispersion(components, dispersion).map_err(|_| corrupt())
+        TrainedCentroid::new(components, dispersion).map_err(|_| corrupt())
     }
 
     fn compact_row(
@@ -3249,7 +3253,7 @@ pub(crate) fn decode_shard_locations(raw: &[u8]) -> Result<Vec<ShardLocation>> {
 pub(crate) fn decode_shard_centers(
     raw: &[u8],
     manifest: &IndexManifest,
-) -> Result<Vec<(TreeKey, usize, PartitionCentroid)>> {
+) -> Result<Vec<(TreeKey, usize, TrainedCentroid)>> {
     let mut r = ScratchCursor::new(raw);
     let count = r.u32()? as usize;
     let (_, dim, min_entry_bytes) = row_codec_params(manifest, 16)?;
@@ -3554,7 +3558,7 @@ mod tests {
             rows: r2,
             leaves: vec![ShardLeaf {
                 tree_key: tk,
-                centroid: PartitionCentroid::with_dispersion(vec![1.0, 0.0], 0.125).unwrap(),
+                centroid: TrainedCentroid::new(vec![1.0, 0.0], 0.125).unwrap(),
                 members: vec![0],
             }],
         };
@@ -3596,12 +3600,12 @@ mod tests {
         let mut leaves = vec![
             ShardLeaf {
                 tree_key: tk.clone(),
-                centroid: PartitionCentroid::new(vec![4.5]),
+                centroid: TrainedCentroid::new(vec![4.5], 0.0).unwrap(),
                 members: vec![0, 2],
             },
             ShardLeaf {
                 tree_key: tk.clone(),
-                centroid: PartitionCentroid::new(vec![5.5]),
+                centroid: TrainedCentroid::new(vec![5.5], 0.0).unwrap(),
                 members: vec![1, 3],
             },
         ];
@@ -3646,17 +3650,17 @@ mod tests {
         let mut leaves_big = vec![
             ShardLeaf {
                 tree_key: tk.clone(),
-                centroid: PartitionCentroid::new(vec![0.0]),
+                centroid: TrainedCentroid::new(vec![0.0], 0.0).unwrap(),
                 members: vec![0, 1, 2],
             },
             ShardLeaf {
                 tree_key: tk.clone(),
-                centroid: PartitionCentroid::new(vec![5.0 * scale]),
+                centroid: TrainedCentroid::new(vec![5.0 * scale], 0.0).unwrap(),
                 members: vec![3, 4], // Full at `max_leaf = 2`.
             },
             ShardLeaf {
                 tree_key: tk,
-                centroid: PartitionCentroid::new(vec![3.0 * scale]),
+                centroid: TrainedCentroid::new(vec![3.0 * scale], 0.0).unwrap(),
                 members: vec![5], // Open fallback target (`d2`).
             },
         ];

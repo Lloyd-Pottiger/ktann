@@ -4,6 +4,7 @@ use super::*;
 use crate::api::{IndexConfig, LocalGraphConfig, LogicalIndexId, Metric};
 use crate::search::local_hnsw::persistence::build_records;
 use crate::search::local_hnsw::tests::{TestGraph, exact_search};
+use crate::search::rabitq::CentroidQuery;
 use crate::storage::keys;
 use crate::storage::test_support::{MockReadTxn, pk};
 use crate::storage::values::{
@@ -50,8 +51,14 @@ impl RoutingGraph {
         check: &(dyn Fn() -> Result<()> + Sync),
     ) -> Result<(Vec<(PartitionKey, f64)>, Stats)> {
         let mut workspace = QueryWorkspace::default();
-        let stats =
-            self.search_with_workspace(query, beam, ef, SearchMode::Query, &mut workspace, check)?;
+        let stats = self.search_with_workspace(
+            &CentroidQuery::new(query)?,
+            beam,
+            ef,
+            SearchMode::Query,
+            &mut workspace,
+            check,
+        )?;
         Ok((workspace.candidates, stats))
     }
 }
@@ -92,7 +99,14 @@ pub(crate) async fn exercise_runtime<B: crate::storage::backend::Backend>(
             .read(&cache, execution.working_byte_limit(), 1024)
             .await?;
         workspace = execution
-            .route_search_graph_read(&cache, read, &query, 7, 12, workspace)
+            .route_search_graph_read(
+                &cache,
+                read,
+                &CentroidQuery::new(&query).unwrap(),
+                7,
+                12,
+                workspace,
+            )
             .await?;
         let hits = workspace.candidates().to_vec();
         if let Some(expected) = &expected {
@@ -905,7 +919,7 @@ async fn query_workspace_reuses_and_grows_across_graphs_and_skips_exhaustive() {
     // `beam >= n` must short-circuit without allocating a Workspace.
     let stats = medium_graph
         .search_with_workspace(
-            &query,
+            &CentroidQuery::new(&query).unwrap(),
             MEDIUM,
             12,
             SearchMode::Query,
@@ -938,7 +952,14 @@ async fn query_workspace_reuses_and_grows_across_graphs_and_skips_exhaustive() {
 
     // First non-exhaustive visit allocates one workspace.
     medium_graph
-        .search_with_workspace(&query, 7, 12, SearchMode::Query, &mut workspace, &|| Ok(()))
+        .search_with_workspace(
+            &CentroidQuery::new(&query).unwrap(),
+            7,
+            12,
+            SearchMode::Query,
+            &mut workspace,
+            &|| Ok(()),
+        )
         .unwrap();
     let cap_n = workspace
         .inner
@@ -952,7 +973,14 @@ async fn query_workspace_reuses_and_grows_across_graphs_and_skips_exhaustive() {
     );
 
     small_graph
-        .search_with_workspace(&query, 5, 10, SearchMode::Query, &mut workspace, &|| Ok(()))
+        .search_with_workspace(
+            &CentroidQuery::new(&query).unwrap(),
+            5,
+            10,
+            SearchMode::Query,
+            &mut workspace,
+            &|| Ok(()),
+        )
         .unwrap();
     assert_eq!(
         workspace.candidates(),
@@ -974,7 +1002,7 @@ async fn query_workspace_reuses_and_grows_across_graphs_and_skips_exhaustive() {
     let mut inplace_ws = QueryWorkspace::default();
     mid70
         .search_with_workspace(
-            &query,
+            &CentroidQuery::new(&query).unwrap(),
             7,
             12,
             SearchMode::Query,
@@ -988,7 +1016,7 @@ async fn query_workspace_reuses_and_grows_across_graphs_and_skips_exhaustive() {
     );
     medium_graph
         .search_with_workspace(
-            &query,
+            &CentroidQuery::new(&query).unwrap(),
             7,
             12,
             SearchMode::Query,
@@ -1000,7 +1028,14 @@ async fn query_workspace_reuses_and_grows_across_graphs_and_skips_exhaustive() {
 
     // A larger graph grows cleanly in place and matches fresh-workspace search.
     large_graph
-        .search_with_workspace(&query, 7, 12, SearchMode::Query, &mut workspace, &|| Ok(()))
+        .search_with_workspace(
+            &CentroidQuery::new(&query).unwrap(),
+            7,
+            12,
+            SearchMode::Query,
+            &mut workspace,
+            &|| Ok(()),
+        )
         .unwrap();
     assert_eq!(
         workspace.candidates(),
@@ -1024,7 +1059,7 @@ async fn oversized_query_workspace_shrinks_cleanly_under_tight_admit_ceiling() {
     let mut workspace = QueryWorkspace::default();
     large_graph
         .search_with_workspace(
-            &query,
+            &CentroidQuery::new(&query).unwrap(),
             beam,
             8 * GRAPH_MIN_NODES as usize,
             SearchMode::Query,
@@ -1054,9 +1089,14 @@ async fn oversized_query_workspace_shrinks_cleanly_under_tight_admit_ceiling() {
     };
 
     tight_small
-        .search_with_workspace(&query, beam, ef, SearchMode::Query, &mut workspace, &|| {
-            Ok(())
-        })
+        .search_with_workspace(
+            &CentroidQuery::new(&query).unwrap(),
+            beam,
+            ef,
+            SearchMode::Query,
+            &mut workspace,
+            &|| Ok(()),
+        )
         .unwrap();
     assert_eq!(
         workspace.candidates(),
@@ -1071,7 +1111,7 @@ async fn oversized_query_workspace_shrinks_cleanly_under_tight_admit_ceiling() {
     let mut wide_cand_ws = QueryWorkspace::default();
     large_graph
         .search_with_workspace(
-            &query,
+            &CentroidQuery::new(&query).unwrap(),
             8 * GRAPH_MIN_NODES as usize,
             12,
             SearchMode::Query,
@@ -1087,7 +1127,7 @@ async fn oversized_query_workspace_shrinks_cleanly_under_tight_admit_ceiling() {
     };
     tight_for_cand
         .search_with_workspace(
-            &query,
+            &CentroidQuery::new(&query).unwrap(),
             beam,
             ef,
             SearchMode::Query,
@@ -1104,9 +1144,14 @@ async fn oversized_query_workspace_shrinks_cleanly_under_tight_admit_ceiling() {
     };
     assert_eq!(
         too_tight
-            .search_with_workspace(&query, beam, ef, SearchMode::Query, &mut workspace, &|| Ok(
-                ()
-            ))
+            .search_with_workspace(
+                &CentroidQuery::new(&query).unwrap(),
+                beam,
+                ef,
+                SearchMode::Query,
+                &mut workspace,
+                &|| Ok(())
+            )
             .unwrap_err()
             .kind(),
         ErrorKind::LimitExceeded
@@ -1114,7 +1159,7 @@ async fn oversized_query_workspace_shrinks_cleanly_under_tight_admit_ceiling() {
     assert_eq!(
         too_tight
             .search_with_workspace(
-                &query,
+                &CentroidQuery::new(&query).unwrap(),
                 beam,
                 ef,
                 SearchMode::Query,
@@ -1140,7 +1185,7 @@ async fn cold_restore_drops_workspace_only_when_it_exceeds_restore_headroom() {
         .load(&warm_cache)
         .await
         .search_with_workspace(
-            &query,
+            &CentroidQuery::new(&query).unwrap(),
             7,
             8 * GRAPH_MIN_NODES as usize,
             SearchMode::Query,
@@ -1161,9 +1206,16 @@ async fn cold_restore_drops_workspace_only_when_it_exceeds_restore_headroom() {
         let cold_cache = &cold_cache;
         async move {
             let read = small.read(cold_cache, working_bytes, 0).await.unwrap();
-            exec.route_search_graph_read(cold_cache, read, &query, 7, 12, ws)
-                .await
-                .unwrap()
+            exec.route_search_graph_read(
+                cold_cache,
+                read,
+                &CentroidQuery::new(&query).unwrap(),
+                7,
+                12,
+                ws,
+            )
+            .await
+            .unwrap()
         }
     };
 

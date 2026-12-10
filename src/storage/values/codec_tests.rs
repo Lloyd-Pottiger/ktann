@@ -337,21 +337,22 @@ fn index_value_family_golden_bytes() {
             .expect("encode"),
         draining
     );
-    // PartitionCentroid: no u32 dimension prefix; LE f32 components + BE f64 dispersion.
+    // PartitionCentroid: `i8` centroid code (LE `f32` scale, LE `u32` exact
+    // squared code norm, codes) + BE f64 dispersion; no dimension prefix.
     assert_eq!(
         codec
-            .encode(&PersistentValue::PartitionCentroid(PartitionCentroid::new(
-                vec![2.0_f32]
-            )))
+            .encode(&PersistentValue::PartitionCentroid(
+                PartitionCentroid::new(&[2.0_f32]).unwrap()
+            ))
             .expect("encode"),
-        b"\x08\x00\x00\x00\x40\x00\x00\x00\x00\x00\x00\x00\x00"
+        b"\x08\x04\x02\x81\x3c\x01\x3f\x00\x00\x7f\x00\x00\x00\x00\x00\x00\x00\x00"
     );
-    // ChildEntry: LE f32 components (no child PK, no u32 dim) + BE f64 dispersion.
+    // ChildEntry: the same payload (no child PK, no dimension prefix).
     assert_eq!(
         codec
-            .encode(&PersistentValue::ChildEntry(ChildEntry::new(vec![2.0_f32])))
+            .encode(&PersistentValue::ChildEntry(ChildEntry::new([2.0_f32])))
             .expect("encode"),
-        b"\x09\x00\x00\x00\x40\x00\x00\x00\x00\x00\x00\x00\x00"
+        b"\x09\x04\x02\x81\x3c\x01\x3f\x00\x00\x7f\x00\x00\x00\x00\x00\x00\x00\x00"
     );
 
     // LeafEntry: no embedded Record ID, 0 field bytes on pure-vector indexes, 9B RaBitQ at dim=1.
@@ -616,7 +617,7 @@ fn every_value_family_round_trips() {
             .expect("valid Header"),
         )),
         PersistentValue::LeafCounter(LeafCounter::new(7, 11)),
-        PersistentValue::PartitionCentroid(PartitionCentroid::new(vec![0.5_f32, -0.5])),
+        PersistentValue::PartitionCentroid(PartitionCentroid::new(&[0.5_f32, -0.5]).unwrap()),
         PersistentValue::ChildEntry(ChildEntry::new(vec![0.25_f32, -0.25])),
         PersistentValue::LeafEntry(LeafEntry::new(
             vec![Value::Null],
@@ -696,7 +697,7 @@ fn every_value_family_rejects_malformed_framing() {
             .expect("valid DrainingSplit Header"),
         )),
         PersistentValue::LeafCounter(LeafCounter::new(0, 0)),
-        PersistentValue::PartitionCentroid(PartitionCentroid::new(vec![0.0_f32])),
+        PersistentValue::PartitionCentroid(PartitionCentroid::new(&[0.0_f32]).unwrap()),
         PersistentValue::ChildEntry(ChildEntry::new(vec![0.0_f32])),
         PersistentValue::LeafEntry(LeafEntry::new(
             Vec::<Value>::new(),
@@ -971,7 +972,7 @@ fn dimensional_count_identity_and_size_invariants_fail_closed() {
     assert_corrupt(decode_value(codec, id(1), &draining, &same_targets));
 
     // PartitionCentroid: no u32 dimension prefix; LE f32 component at bytes 1..5.
-    let centroid = PersistentValue::PartitionCentroid(PartitionCentroid::new(vec![0.0_f32]));
+    let centroid = PersistentValue::PartitionCentroid(PartitionCentroid::new(&[0.0_f32]).unwrap());
     let mut bytes = codec.encode(&centroid).expect("encode");
     bytes[1..5].copy_from_slice(&f32::INFINITY.to_bits().to_le_bytes());
     assert_corrupt(decode_value(codec, id(1), &centroid, &bytes));
@@ -991,7 +992,7 @@ fn dimensional_count_identity_and_size_invariants_fail_closed() {
 }
 
 #[test]
-fn vector_components_preserve_bits_and_reject_noncanonical_lanes() {
+fn centroid_codes_round_trip_and_reject_noncanonical_bytes() {
     let finite = [
         0.0_f32,
         f32::from_bits(1),
@@ -1000,6 +1001,8 @@ fn vector_components_preserve_bits_and_reject_noncanonical_lanes() {
         -f32::MIN_POSITIVE,
         f32::MAX,
         -f32::MAX,
+        1.5,
+        -0.25,
     ];
     for dimension in [1, 3, 4, 5, 7, 8, 9, 17, 768, 16_384] {
         let manifest = IndexManifest::new(
@@ -1011,40 +1014,33 @@ fn vector_components_preserve_bits_and_reject_noncanonical_lanes() {
         .expect("valid manifest");
         let codec = index_codec(&manifest);
         let components: Vec<_> = (0..dimension)
-            .map(|index| finite[index % finite.len()])
+            .map(|index| finite[(index * 7 + dimension) % finite.len()])
             .collect();
-        let value = PersistentValue::PartitionCentroid(PartitionCentroid::new(components.clone()));
-        let bytes = codec.encode(&value).expect("encode finite components");
+        let centroid = PartitionCentroid::new(&components).expect("finite components");
+        let value = PersistentValue::PartitionCentroid(centroid.clone());
+        let bytes = codec.encode(&value).expect("encode");
+        // Tag, `8 + dimension` code bytes, and the `f64` dispersion.
+        assert_eq!(bytes.len(), 1 + 8 + dimension + 8);
         let PersistentValue::PartitionCentroid(decoded) =
-            decode_value(codec, id(1), &value, &bytes).expect("decode canonical vector")
+            decode_value(codec, id(1), &value, &bytes).expect("decode canonical code")
         else {
             panic!("expected centroid");
         };
-        assert_eq!(
-            decoded
-                .components()
-                .iter()
-                .map(|value| value.to_bits())
-                .collect::<Vec<_>>(),
-            components
-                .iter()
-                .map(|value| value.to_bits())
-                .collect::<Vec<_>>(),
-        );
+        assert!(decoded == centroid);
+
+        // Negative zero scale, a forbidden `-128` code, and a code that no
+        // longer matches the stored squared norm all fail closed.
+        let mut negative_scale = bytes.clone();
+        negative_scale[1..5].copy_from_slice(&(-0.0_f32).to_bits().to_le_bytes());
+        assert_corrupt(decode_value(codec, id(1), &value, &negative_scale));
         for component in [0, dimension / 2, dimension - 1] {
-            for invalid in [
-                0x8000_0000_u32,
-                0x7f80_0000,
-                0xff80_0000,
-                0x7fc0_0001,
-                0x7f80_0001,
-            ] {
-                let mut malformed = bytes.clone();
-                // Only the 1-byte kind tag precedes the LE f32 components.
-                let offset = 1 + 4 * component;
-                malformed[offset..offset + 4].copy_from_slice(&invalid.to_le_bytes());
-                assert_corrupt(decode_value(codec, id(1), &value, &malformed));
-            }
+            let offset = 1 + 8 + component;
+            let mut forbidden = bytes.clone();
+            forbidden[offset] = 0x80;
+            assert_corrupt(decode_value(codec, id(1), &value, &forbidden));
+            let mut wrong_norm = bytes.clone();
+            wrong_norm[offset] = if wrong_norm[offset] == 1 { 2 } else { 1 };
+            assert_corrupt(decode_value(codec, id(1), &value, &wrong_norm));
         }
     }
 }
@@ -1679,7 +1675,7 @@ fn routing_dispersion_roundtrips_and_rejects_noncanonical_values() {
     let manifest = minimal_manifest();
     let codec = index_codec(&manifest);
     for sigma in [0.0, 0.5, 1.0] {
-        let model = PartitionCentroid::with_dispersion(vec![0.0], sigma).unwrap();
+        let model = PartitionCentroid::with_dispersion(&[0.0], sigma).unwrap();
         for value in [
             PersistentValue::PartitionCentroid(model.clone()),
             PersistentValue::ChildEntry(ChildEntry::from_centroid(model.clone())),
@@ -1711,7 +1707,7 @@ fn routing_dispersion_roundtrips_and_rejects_noncanonical_values() {
         }
     }
     for bad in [-0.1, 1.1, f64::NAN, f64::INFINITY] {
-        assert!(PartitionCentroid::with_dispersion(vec![0.0], bad).is_err());
+        assert!(PartitionCentroid::with_dispersion(&[0.0], bad).is_err());
     }
 }
 

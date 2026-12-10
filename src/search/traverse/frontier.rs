@@ -476,7 +476,7 @@ impl Frontier {
             .route_search_graph_read(
                 context.cache,
                 read,
-                context.request.routing,
+                context.routing_query,
                 beam,
                 ef_search,
                 std::mem::take(&mut self.workspace),
@@ -573,7 +573,7 @@ impl Frontier {
             return Ok(());
         }
         debug_assert!(skip_sorted.windows(2).all(|pair| pair[0] <= pair[1]));
-        let query = context.request.routing;
+        let query = context.routing_query;
         let kernel = context.kernel;
         let child_work = 64 + kernel.dimension().saturating_mul(2);
         let Some((bucket, before)) = self.pending.open_bucket(child_level.get(), tree) else {
@@ -595,7 +595,7 @@ impl Frontier {
                 uncharged += 1;
                 continue;
             }
-            let distance = kernel.routing_distance_validated(centroid, query);
+            let distance = kernel.routing_distance_code(query, centroid);
             bucket.push_bounded(
                 FrontierEntry {
                     distance: kernel.leaf_routing_score(distance, dispersion),

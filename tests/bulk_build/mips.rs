@@ -397,8 +397,8 @@ async fn continuous_online_inserts_at_10x_max_norm_after_bulk_build_maintain_mip
     // Confirm an internal graph partition now holds both original-norm (<= 5) and
     // 10x-norm (>= 30) child centroids, proving M_p-growth graph rebuild ran.
     let mixed_parent = state.child_entries.values().any(|entries| {
-        let has_original = entries.iter().any(|c| vec_norm(c.centroid()) <= 5.0);
-        let has_ten_x = entries.iter().any(|c| vec_norm(c.centroid()) >= 30.0);
+        let has_original = entries.iter().any(|c| vec_norm(&c.centroid()) <= 5.0);
+        let has_ten_x = entries.iter().any(|c| vec_norm(&c.centroid()) >= 30.0);
         has_original && has_ten_x
     });
     assert!(

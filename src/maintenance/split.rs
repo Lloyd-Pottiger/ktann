@@ -15,6 +15,7 @@
 //! Two-phase dynamic draining, key warming, and `remaining == 0` finalization
 //! chaining are shared with [`super::merge`] via `super::drain`.
 
+use crate::search::rabitq::CentroidQuery;
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -347,19 +348,22 @@ async fn drain_observed<B: Backend>(
     let (left_centroid, right_centroid) = take_required_pair(&mut meta_values, expect_centroid)?;
     let kernel = manifest.vector_kernel()?;
     let dim = manifest.config().dimension();
-    if left_centroid.components().len() != dim || right_centroid.components().len() != dim {
+    if left_centroid.dimension() != dim || right_centroid.dimension() != dim {
         return Err(Error::new(ErrorKind::Corruption));
     }
+    let (left_code, right_code) = (
+        left_centroid.code().code_ref(),
+        right_centroid.code().code_ref(),
+    );
 
     let scored_batch = match scanned.kind {
         DrainBatch::Leaf(ids) => {
             let mut distances = Vec::with_capacity(ids.len());
             let mut routings = Vec::with_capacity(ids.len() * dim);
             drain::for_each_leaf_routing_vector(&mut read, manifest, ids.iter(), |_, routing| {
-                let left_distance =
-                    kernel.placement_distance_validated(left_centroid.components(), routing);
-                let right_distance =
-                    kernel.placement_distance_validated(right_centroid.components(), routing);
+                let query = CentroidQuery::new(routing)?;
+                let left_distance = kernel.placement_distance_code(&query, left_code);
+                let right_distance = kernel.placement_distance_code(&query, right_code);
                 distances.push((left_distance, right_distance));
                 routings.extend_from_slice(routing);
                 Ok(())
@@ -377,10 +381,9 @@ async fn drain_observed<B: Backend>(
         } => {
             let mut candidates = Vec::with_capacity(children.len());
             for (child, centroid) in children.into_iter().zip(flat_centroids.chunks_exact(dim)) {
-                let left_distance =
-                    kernel.placement_distance_validated(left_centroid.components(), centroid);
-                let right_distance =
-                    kernel.placement_distance_validated(right_centroid.components(), centroid);
+                let query = CentroidQuery::new(centroid)?;
+                let left_distance = kernel.placement_distance_code(&query, left_code);
+                let right_distance = kernel.placement_distance_code(&query, right_code);
                 candidates.push(SplitChildCandidate {
                     child,
                     left_distance,

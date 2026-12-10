@@ -118,7 +118,7 @@ impl GraphLedger {
                     return Err(Error::new(ErrorKind::Corruption));
                 };
                 let dim = cx.manifest.config().dimension();
-                if entry.centroid().len() != dim
+                if entry.model().dimension() != dim
                     || self.body.keys.last().is_some_and(|&prev| prev >= *child)
                 {
                     self.body.invalid_children = true;

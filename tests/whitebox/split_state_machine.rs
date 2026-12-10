@@ -17,8 +17,9 @@ use ktann::storage::backend::{Backend, WriteTxn};
 use ktann::storage::keys::{self, LogicalKey, TreeKey};
 use ktann::storage::topology::Fence;
 use ktann::storage::values::{
-    ChildEntry, IndexManifest, LeafEntry, PartitionHeader, PartitionState, PartitionSynopsis,
-    PartitionTransition, PersistentValue, RecordLocation, ValueCodec, VectorRecord,
+    ChildEntry, IndexManifest, LeafEntry, PartitionCentroid, PartitionHeader, PartitionState,
+    PartitionSynopsis, PartitionTransition, PersistentValue, RecordLocation, ValueCodec,
+    VectorRecord,
 };
 use ktann::storage::{MutationBuilder, WriteLogicalTxn, membership, topology, tree_manifest};
 
@@ -543,16 +544,14 @@ async fn non_root_internal_split_moves_child_entries() {
     assert_eq!(
         centroid_of(&backend, &manifest, &key, left)
             .await
-            .expect("left transient centroid")
-            .components(),
-        &[0.5]
+            .expect("left transient centroid"),
+        PartitionCentroid::new(&[0.5]).unwrap()
     );
     assert_eq!(
         centroid_of(&backend, &manifest, &key, right)
             .await
-            .expect("right transient centroid")
-            .components(),
-        &[3.0]
+            .expect("right transient centroid"),
+        PartitionCentroid::new(&[3.0]).unwrap()
     );
     // Both targets were installed into the source's parent with their
     // centroids and exact parent_hint, growing the root's exact count to four.
@@ -560,7 +559,10 @@ async fn non_root_internal_split_moves_child_entries() {
         let edge = edge_of(&backend, &manifest, &key, pk(1), target)
             .await
             .expect("target edge");
-        assert_eq!(edge.centroid(), expected_centroid);
+        assert_eq!(
+            edge.model(),
+            &PartitionCentroid::new(expected_centroid).unwrap()
+        );
         assert_eq!(
             header_of(&backend, &manifest, &key, target)
                 .await

@@ -752,8 +752,7 @@ pub async fn relocate_child_entries<T: WriteTxn>(
     let mut source_digest_removed = 0_u128;
     let mut target_deltas: BTreeMap<PartitionKey, (Vec<PartitionKey>, u128)> = BTreeMap::new();
     for (child, entry, target) in moves {
-        let entry_digest =
-            child_entry_digest_u128(child, entry.centroid(), entry.model().dispersion());
+        let entry_digest = child_entry_digest_u128(child, entry.model());
         source_removed.push(child);
         source_digest_removed = source_digest_removed.wrapping_add(entry_digest);
         let (added, digest_added) = target_deltas.entry(target).or_default();

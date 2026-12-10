@@ -46,7 +46,7 @@ use super::local_hnsw::search_routes_by_graph;
 use super::numeric::MetricKernel;
 use super::plan::TreePredicates;
 use super::predicate::CompiledPredicate;
-use super::rabitq::RaBitQQuery;
+use super::rabitq::{CentroidQuery, RaBitQQuery};
 use super::{CoopBudget, beam_width};
 
 mod frontier;
@@ -469,6 +469,7 @@ pub(crate) async fn traverse<T: ReadOps>(
     debug_assert!(kernel.validate_routing(request.routing).is_ok());
     let manifest = txn.require_manifest()?;
     let query = RaBitQQuery::from_validated(request.routing, manifest.config().metric());
+    let routing_query = CentroidQuery::new(request.routing)?;
     // Continuation (`EffectiveLeaves`) is strictly orthogonal to `RoutingMode`:
     // unfiltered searches use top-B, filtered searches use `EffectiveLeaves`
     // (with lazy per-parent Exact fallback when routing via HNSW).
@@ -481,6 +482,7 @@ pub(crate) async fn traverse<T: ReadOps>(
             .len()
             .checked_mul(size_of::<f32>())
             .and_then(|bytes| bytes.checked_add(query.heap_bytes()))
+            .and_then(|bytes| bytes.checked_add(routing_query.heap_bytes()))
             .and_then(|bytes| {
                 bytes.checked_add(GlobalCandidatePool::max_heap_bytes(
                     request.rerank_capacity,
@@ -501,6 +503,7 @@ pub(crate) async fn traverse<T: ReadOps>(
         cache,
         kernel,
         query: &query,
+        routing_query: &routing_query,
         request,
     };
     let candidates = GlobalCandidatePool::new(
@@ -529,6 +532,8 @@ struct VisitContext<'a> {
     cache: &'a PartitionCache,
     kernel: MetricKernel,
     query: &'a RaBitQQuery,
+    /// The routing vector quantized for centroid-code routing distances.
+    routing_query: &'a CentroidQuery,
     request: TraversalRequest<'a>,
 }
 

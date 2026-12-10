@@ -246,9 +246,9 @@ async fn every_graph_partition_is_audited_even_after_warming_search() {
         leaf.unwrap(),
     ));
     let stray_centroid = codec
-        .encode(&PersistentValue::PartitionCentroid(PartitionCentroid::new(
-            vec![900.0; 3],
-        )))
+        .encode(&PersistentValue::PartitionCentroid(
+            PartitionCentroid::new(&[900.0; 3]).unwrap(),
+        ))
         .unwrap();
     replace(
         &memory,

@@ -81,9 +81,8 @@ per-node heap allocations or runtime locks, shared via `Arc<Graph>` and wrapped
 with an immutable anchor `Arc<InternalBody>` plus lightweight catch-up overlay
 in [`InternalGraphBody`](../../src/search/local_hnsw/body.rs). Zero-branch
 specialized query and write scorers evaluate scalar `DistanceEval::distance`
-backed by `MetricKernel::routing_distance_validated` and
-`placement_distance_validated` ([ADR 0031](../adr/0031-intra-shard-bulk-refinement-and-fixed-f32-clustering.md)
-eight-chain non-FMA `f32` with `f64` fallback), writing mapped
+over `i8` centroid codes with exact integer dots
+([Search](search.md#1-vector-and-distance-semantics)), writing mapped
 `(PartitionKey, f64)` candidates directly with fused top-k peek admission.
 
 For `Metric::InnerProduct`, graph construction uses per-parent Local-$M_p$

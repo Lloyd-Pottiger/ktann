@@ -2,6 +2,7 @@ use std::cmp::Ordering;
 use std::sync::Arc;
 
 use super::super::numeric::{VectorKernel, compare_finite};
+use super::super::rabitq::CentroidQuery;
 use super::body::InternalGraphBody;
 use super::*;
 use crate::api::{DataType, Metric, Value};
@@ -96,9 +97,10 @@ impl TestGraph {
         check: &dyn Fn() -> Result<()>,
     ) -> Result<(Vec<Candidate>, Stats)> {
         let mut out = Vec::new();
+        let query = CentroidQuery::new(query)?;
         let stats =
             self.routed
-                .search_into(query, beam, ef, mode, Some(scratch), &mut out, check)?;
+                .search_into(&query, beam, ef, mode, Some(scratch), &mut out, check)?;
         let mut hits: Vec<Candidate> = out
             .into_iter()
             .map(|(key, distance)| Candidate {
@@ -135,9 +137,10 @@ pub(crate) fn exact_search(
     beam: usize,
 ) -> Vec<Candidate> {
     let has_dispersion = kernel.metric() == Metric::Cosine && body.has_dispersions();
+    let query = CentroidQuery::new(query).unwrap();
     let mut hits: Vec<Candidate> = (0..body.len())
         .map(|index| {
-            let raw = kernel.routing_distance_validated(query, body.centroid(index));
+            let raw = kernel.routing_distance_code(&query, body.centroid(index));
             let distance = if has_dispersion {
                 kernel.leaf_routing_score(raw, body.dispersion(index))
             } else {
@@ -209,30 +212,32 @@ fn build(
 }
 
 // Independent scalar oracle: no graph distance callback or production selector.
+// It mirrors the routing contract, scoring the `i8`-quantized query against
+// each persisted centroid code with plain `f64` sums.
 fn oracle(
     metric: Metric,
     rows: &[(PartitionKey, ChildEntry)],
     query: &[f32],
     beam: usize,
 ) -> Vec<Candidate> {
+    let quantized = crate::search::rabitq::CentroidCode::quantize(query).unwrap();
+    let query_scale = f64::from(quantized.scale());
+    let query_norm_sq: f64 = query.iter().map(|&q| f64::from(q) * f64::from(q)).sum();
     let mut hits: Vec<_> = rows
         .iter()
         .enumerate()
         .map(|(node, (_, child))| {
+            let code = child.model().code().code_ref();
+            let scale = f64::from(code.scale);
+            let dot: f64 = quantized
+                .codes()
+                .iter()
+                .zip(code.codes)
+                .map(|(&a, &c)| query_scale * f64::from(a) * scale * f64::from(c))
+                .sum();
             let distance = match metric {
-                Metric::L2 => query
-                    .iter()
-                    .zip(child.centroid())
-                    .map(|(&a, &b)| {
-                        let delta = a as f64 - b as f64;
-                        delta * delta
-                    })
-                    .sum(),
-                Metric::Cosine | Metric::InnerProduct => -query
-                    .iter()
-                    .zip(child.centroid())
-                    .map(|(&a, &b)| a as f64 * b as f64)
-                    .sum::<f64>(),
+                Metric::L2 => (query_norm_sq - 2.0 * dot + code.norm_sq()).max(0.0),
+                Metric::Cosine | Metric::InnerProduct => -dot,
             };
             Candidate {
                 node: node as u32,
@@ -279,9 +284,9 @@ fn rejects_invalid_inputs_and_admits_checked_resource_bounds() {
     let kernel = VectorKernel::new(2, Metric::L2, [0; 32]).unwrap();
     let mk = kernel.metric_kernel();
     for rows in [
+        // Centroid codes are finite by construction; only shape and key
+        // order remain invalid inputs.
         children(vec![vec![0.0]]),
-        children(vec![vec![f32::NAN, 0.0]]),
-        children(vec![vec![f32::INFINITY, 0.0]]),
         vec![
             (key(3), ChildEntry::new([0.0, 0.0])),
             (key(3), ChildEntry::new([1.0, 1.0])),
@@ -434,7 +439,10 @@ fn singleton_small_and_exhaustive_queries_match_independent_oracle() {
                     hit.distance.to_bits(),
                     kernel
                         .metric_kernel()
-                        .routing_distance_validated(&query, rows[hit.node as usize].1.centroid())
+                        .routing_distance_code(
+                            &CentroidQuery::new(&query).unwrap(),
+                            rows[hit.node as usize].1.model().code().code_ref()
+                        )
                         .to_bits()
                 );
                 assert_eq!(
@@ -469,7 +477,7 @@ fn numeric_range_zero_centroids_and_distance_ties_keep_kernel_semantics() {
                     .then(pair[0].node.cmp(&pair[1].node))
                     == Ordering::Less
             }));
-            // Overflowing 1e20 rows fall back to exact f64 and must match the f64 oracle bit-for-bit.
+            // Huge (1e20) and tiny rows stay finite and match the f64 oracle.
             let f64_oracle = oracle(metric, &rows, &query, rows.len());
             for hit in &hits {
                 assert!(hit.distance.is_finite());
@@ -477,7 +485,10 @@ fn numeric_range_zero_centroids_and_distance_ties_keep_kernel_semantics() {
                     hit.distance.to_bits(),
                     kernel
                         .metric_kernel()
-                        .routing_distance_validated(&query, rows[hit.node as usize].1.centroid())
+                        .routing_distance_code(
+                            &CentroidQuery::new(&query).unwrap(),
+                            rows[hit.node as usize].1.model().code().code_ref()
+                        )
                         .to_bits()
                 );
                 let oracle_hit = f64_oracle.iter().find(|h| h.node == hit.node).unwrap();
@@ -486,13 +497,6 @@ fn numeric_range_zero_centroids_and_distance_ties_keep_kernel_semantics() {
                     (hit.distance - oracle_hit.distance).abs()
                         <= 8.0 * f64::from(f32::EPSILON) * scale
                 );
-                if hit.node < 2 && query[0] != 0.0 {
-                    // For [1e20, 1e20] and [2e20, 2e20] under L2 (or query=[1e20,-1e20]),
-                    // f32 overflows and falls back to exact f64.
-                    if metric == Metric::L2 || query[0].abs() >= 1e20 {
-                        assert_eq!(hit.distance.to_bits(), oracle_hit.distance.to_bits());
-                    }
-                }
             }
         }
     }
@@ -638,9 +642,9 @@ fn independent_queries_have_good_coverage_for_all_metrics_and_seeds() {
                         hit.distance.to_bits(),
                         kernel
                             .metric_kernel()
-                            .routing_distance_validated(
-                                &query,
-                                rows[hit.node as usize].1.centroid(),
+                            .routing_distance_code(
+                                &CentroidQuery::new(&query).unwrap(),
+                                rows[hit.node as usize].1.model().code().code_ref()
                             )
                             .to_bits()
                     );
@@ -762,7 +766,7 @@ fn dispersion_changes_query_navigation_but_not_write_routing() {
         (
             key(2),
             ChildEntry::from_centroid(
-                PartitionCentroid::with_dispersion(vec![1.0, 0.0], 1.0).unwrap(),
+                PartitionCentroid::with_dispersion(&[1.0, 0.0], 1.0).unwrap(),
             ),
         ),
         (key(3), ChildEntry::new(vec![0.95, 0.3122499])),
@@ -785,7 +789,10 @@ fn dispersion_changes_query_navigation_but_not_write_routing() {
         assert_eq!(
             writes[0].distance.to_bits(),
             kernel
-                .placement_distance_validated(&query, rows[0].1.centroid())
+                .placement_distance_code(
+                    &CentroidQuery::new(&query).unwrap(),
+                    rows[0].1.model().code().code_ref()
+                )
                 .to_bits()
         );
     }
@@ -909,7 +916,10 @@ fn multi_shell_inner_product_hnsw_avoids_repair_collapse_and_preserves_query_and
                 hit.distance.to_bits(),
                 kernel
                     .metric_kernel()
-                    .routing_distance_validated(&query, rows[hit.node as usize].1.centroid())
+                    .routing_distance_code(
+                        &CentroidQuery::new(&query).unwrap(),
+                        rows[hit.node as usize].1.model().code().code_ref()
+                    )
                     .to_bits()
             );
             query_hits += usize::from(exact.iter().any(|e| e.node == hit.node));
@@ -943,7 +953,10 @@ fn multi_shell_inner_product_hnsw_avoids_repair_collapse_and_preserves_query_and
                 .enumerate()
                 .map(|(idx, (_, child))| {
                     (
-                        kernel.placement_distance_validated(&write_vec, child.centroid()),
+                        kernel.placement_distance_code(
+                            &CentroidQuery::new(&write_vec).unwrap(),
+                            child.model().code().code_ref(),
+                        ),
                         idx as u32,
                     )
                 })
@@ -966,9 +979,9 @@ fn multi_shell_inner_product_hnsw_avoids_repair_collapse_and_preserves_query_and
                 assert_eq!(
                     hit.distance.to_bits(),
                     kernel
-                        .placement_distance_validated(
-                            &write_vec,
-                            rows[hit.node as usize].1.centroid(),
+                        .placement_distance_code(
+                            &CentroidQuery::new(&write_vec).unwrap(),
+                            rows[hit.node as usize].1.model().code().code_ref()
                         )
                         .to_bits()
                 );
@@ -1353,7 +1366,7 @@ fn csr_graph_borrowed_retain_entry_delete_and_ef_workspace_preserve_invariants()
     struct GuardedDist<'a> {
         body: &'a InternalBody,
         kernel: MetricKernel,
-        query: &'a [f32],
+        query: &'a CentroidQuery,
         live: &'a [bool],
     }
 
@@ -1365,7 +1378,7 @@ fn csr_graph_borrowed_retain_entry_delete_and_ef_workspace_preserve_invariants()
                 "tombstoned base node {node} must NEVER be scored"
             );
             self.kernel
-                .routing_distance_validated(self.query, self.body.centroid(node))
+                .routing_distance_code(self.query, self.body.centroid(node))
         }
     }
 
@@ -1375,7 +1388,7 @@ fn csr_graph_borrowed_retain_entry_delete_and_ef_workspace_preserve_invariants()
         ws.allocated_bytes() < graph::workspace_bound(rows.len()).unwrap(),
         "Workspace::new must allocate ef-sized queues rather than n-sized buffers"
     );
-    let query = [0.25_f32, -0.5, 0.75, 0.1];
+    let query = CentroidQuery::new(&[0.25_f32, -0.5, 0.75, 0.1]).unwrap();
     let dist = GuardedDist {
         body: &built.body,
         kernel: mk,

@@ -1,6 +1,8 @@
 //! Traversal contracts spanning scheduling, snapshot reads, batching, caching,
 //! filtered `EffectiveLeaves`, local-HNSW routing, and fail-closed corruption.
 
+use crate::search::rabitq::CentroidQuery;
+use crate::storage::values::PartitionCentroid;
 use std::borrow::Cow;
 use std::future::Future;
 use std::sync::Arc;
@@ -383,8 +385,7 @@ impl Fixture {
                 let digest = u128::from_be_bytes(header.child_digest())
                     .wrapping_add(crate::storage::values::child_entry_digest_u128(
                         pk(child),
-                        &centroid,
-                        0.0,
+                        &PartitionCentroid::new(&centroid).unwrap(),
                     ))
                     .to_be_bytes();
                 let updated = PartitionHeader::new_internal(
@@ -933,6 +934,7 @@ async fn mixed_depth_graph_prefetch_preserves_routing_budgets_and_admission() {
                 ef_search: DEFAULT_EF_SEARCH,
             };
             let query = RaBitQQuery::new(&QUERY, Metric::L2).unwrap();
+            let routing_query = CentroidQuery::new(&QUERY).unwrap();
             let ctx = VisitContext {
                 input_bytes: 0,
                 execution: &tight,
@@ -940,6 +942,7 @@ async fn mixed_depth_graph_prefetch_preserves_routing_budgets_and_admission() {
                 cache: &cache,
                 kernel: g.fixture.kernel.metric_kernel(),
                 query: &query,
+                routing_query: &routing_query,
                 request: req,
             };
             let mut txn = ReadLogicalTxn::for_index(
@@ -1188,10 +1191,15 @@ async fn prefetched_root_header_and_empty_internal_skip_redundant_kv_reads() {
     // Prefetched root Header avoids reading the root Header from KV (omitted from KV to prove it).
     let mut f = Fixture::graphless();
     let tree = f.tree(1);
-    let root_digest = crate::storage::values::compute_child_digest([
-        (pk(2), [1.0_f32, 0.0].as_slice(), 0.0_f64),
-        (pk(3), [2.0_f32, 0.0].as_slice(), 0.0_f64),
-    ]);
+    let root_digest = [(pk(2), [1.0_f32, 0.0]), (pk(3), [2.0_f32, 0.0])]
+        .into_iter()
+        .fold(0_u128, |digest, (child, centroid)| {
+            digest.wrapping_add(crate::storage::values::child_entry_digest_u128(
+                child,
+                &PartitionCentroid::new(&centroid).unwrap(),
+            ))
+        })
+        .to_be_bytes();
     let root_header = PartitionHeader::new_internal(
         2,
         2,

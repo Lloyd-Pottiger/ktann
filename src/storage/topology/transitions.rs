@@ -265,10 +265,7 @@ impl SplitTargets<'_> {
     /// The `LeafCenter`s of leaf targets: their quantized trained centroids.
     fn leaf_centers(&self) -> Result<[LeafCenter; 2]> {
         let [left, right] = self.centroids;
-        Ok([
-            LeafCenter::quantize(left.components()).map_err(|_| corrupt())?,
-            LeafCenter::quantize(right.components()).map_err(|_| corrupt())?,
-        ])
+        Ok([left.code().clone(), right.code().clone()])
     }
 
     /// `[(left, left_centroid), (right, right_centroid)]`.
@@ -315,11 +312,7 @@ async fn resolve_split_targets<T: WriteTxn>(
 /// The homomorphic `child_digest` contribution of `children`' Child Entries.
 fn children_digest(children: &[(PartitionKey, &PartitionCentroid)]) -> u128 {
     children.iter().fold(0, |digest, (child, centroid)| {
-        digest.wrapping_add(child_entry_digest_u128(
-            *child,
-            centroid.components(),
-            centroid.dispersion(),
-        ))
+        digest.wrapping_add(child_entry_digest_u128(*child, centroid))
     })
 }
 
@@ -518,8 +511,7 @@ fn stage_atomic_leaf_split<'manifest, T: WriteTxn>(
     let mut clear_range = None;
     let updated_parent = match parent {
         Some((parent, before, edge)) => {
-            let digest_removed =
-                child_entry_digest_u128(source, edge.centroid(), edge.model().dispersion());
+            let digest_removed = child_entry_digest_u128(source, edge.model());
             let after =
                 before.apply_internal_membership_commit(2, 1, digest_added, digest_removed)?;
             stage_membership_edit(
@@ -1304,8 +1296,7 @@ async fn stage_remove_incoming_edge<T: WriteTxn>(
     let manifest = txn.require_manifest()?;
     let (parent, before, edge) =
         resolve_and_lock_parent(txn, tree_key, source, source_header).await?;
-    let digest_removed =
-        child_entry_digest_u128(source, edge.centroid(), edge.model().dispersion());
+    let digest_removed = child_entry_digest_u128(source, edge.model());
     let after = before.apply_internal_membership_commit(0, 1, 0, digest_removed)?;
     stage_membership_edit(
         mutations,
@@ -1685,8 +1676,8 @@ mod tests {
         }
 
         seed_origin_centers(&mut raw, &manifest, &tree_key, &[pk(1)]);
-        let left_c = PartitionCentroid::new([0.0_f32, 0.0]);
-        let right_c = PartitionCentroid::new([1.0_f32, 1.0]);
+        let left_c = PartitionCentroid::new(&[0.0_f32, 0.0]).unwrap();
+        let right_c = PartitionCentroid::new(&[1.0_f32, 1.0]).unwrap();
         let mut txn = WriteLogicalTxn::for_index(raw, &manifest, limits, budget);
 
         // Invalid reserved target pairs fail closed with InvalidArgument.
@@ -1793,10 +1784,12 @@ mod tests {
             max_mutation_bytes: 32_768,
             mutation_key_overhead_bytes: 0,
         };
-        let left_c = PartitionCentroid::new([0.0_f32, 0.0]);
-        let right_c = PartitionCentroid::new([10.0_f32, 10.0]);
-        let source_edge = ChildEntry::from_centroid(PartitionCentroid::new([5.0_f32, 5.0]));
-        let peer_edge = ChildEntry::from_centroid(PartitionCentroid::new([-10.0_f32, -10.0]));
+        let left_c = PartitionCentroid::new(&[0.0_f32, 0.0]).unwrap();
+        let right_c = PartitionCentroid::new(&[10.0_f32, 10.0]).unwrap();
+        let source_edge =
+            ChildEntry::from_centroid(PartitionCentroid::new(&[5.0_f32, 5.0]).unwrap());
+        let peer_edge =
+            ChildEntry::from_centroid(PartitionCentroid::new(&[-10.0_f32, -10.0]).unwrap());
 
         let mut entries = Vec::new();
         let mut left_syn = PartitionSynopsis::empty(&manifest);
@@ -1830,8 +1823,8 @@ mod tests {
                     Bytes::from(codec.encode(value).unwrap()),
                 );
             };
-            let parent_digest = child_entry_digest_u128(pk(2), source_edge.centroid(), 0.0)
-                .wrapping_add(child_entry_digest_u128(pk(3), peer_edge.centroid(), 0.0))
+            let parent_digest = child_entry_digest_u128(pk(2), source_edge.model())
+                .wrapping_add(child_entry_digest_u128(pk(3), peer_edge.model()))
                 .to_be_bytes();
             let parent_before = PartitionHeader::new_internal(
                 2,
@@ -2024,10 +2017,12 @@ mod tests {
         peer_transition: PartitionTransition,
     ) -> (MapWriteTxn, PartitionHeader, u128) {
         let codec = ValueCodec::for_index(manifest);
-        let source_edge = ChildEntry::from_centroid(PartitionCentroid::new([0.0_f32, 0.0]));
-        let peer_edge = ChildEntry::from_centroid(PartitionCentroid::new([10.0_f32, 10.0]));
-        let source_digest = child_entry_digest_u128(pk(2), source_edge.centroid(), 0.0);
-        let peer_digest = child_entry_digest_u128(pk(3), peer_edge.centroid(), 0.0);
+        let source_edge =
+            ChildEntry::from_centroid(PartitionCentroid::new(&[0.0_f32, 0.0]).unwrap());
+        let peer_edge =
+            ChildEntry::from_centroid(PartitionCentroid::new(&[10.0_f32, 10.0]).unwrap());
+        let source_digest = child_entry_digest_u128(pk(2), source_edge.model());
+        let peer_digest = child_entry_digest_u128(pk(3), peer_edge.model());
         let parent_before = PartitionHeader::new_internal(
             2,
             2,

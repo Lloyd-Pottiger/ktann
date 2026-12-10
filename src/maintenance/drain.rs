@@ -324,7 +324,8 @@ impl DrainCostModel {
 
 /// One drain batch fixed by the read snapshot: leaf Record IDs (extracted from
 /// raw keys without decoding `LeafEntry` payloads) or internal child Partition
-/// Keys with tightly packed row-major centroids (`children.len() * dim`).
+/// Keys with tightly packed row-major dequantized centroids
+/// (`children.len() * dim`).
 pub(super) enum DrainBatch {
     Leaf(Vec<Bytes>),
     Child {
@@ -367,8 +368,9 @@ fn extract_raw_leaf_id(prefix: &[u8], raw_key: Bytes) -> Result<Bytes> {
     Ok(id)
 }
 
-/// Validates and extracts one child Partition Key and appends its centroid
-/// components into `flat_centroids` from a raw scanned `ChildEntry` pair.
+/// Validates and extracts one child Partition Key and appends its dequantized
+/// centroid components into `flat_centroids` from a raw scanned `ChildEntry`
+/// pair.
 pub(super) fn parse_raw_child_entry(
     prefix: &[u8],
     raw_key: &[u8],
@@ -384,7 +386,10 @@ pub(super) fn parse_raw_child_entry(
         .map_err(|_| Error::new(ErrorKind::Corruption))?;
     let child = PartitionKey::new(u64::from_be_bytes(bytes))
         .map_err(|_| Error::new(ErrorKind::Corruption))?;
-    let _ = codec.decode_child_entry_into(raw_value, flat_centroids)?;
+    let mut codes = Vec::new();
+    let (scale, _, _) = codec.decode_child_entry_into(raw_value, &mut codes)?;
+    let scale = f64::from(scale);
+    flat_centroids.extend(codes.iter().map(|&c| (scale * f64::from(c)) as f32));
     Ok(child)
 }
 

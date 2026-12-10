@@ -1,7 +1,6 @@
 //! Persistent Child and Leaf Entry values.
 
 use std::fmt;
-use std::sync::Arc;
 
 use bytes::Bytes;
 
@@ -22,11 +21,17 @@ pub struct ChildEntry {
 }
 
 impl ChildEntry {
-    /// Creates a Child Entry envelope with zero dispersion.
+    /// Quantizes a finite fixture centroid into a Child Entry with zero
+    /// dispersion.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a component is not finite.
+    #[cfg(any(test, feature = "test-support"))]
     #[must_use]
-    pub fn new(centroid: impl Into<Arc<[f32]>>) -> Self {
+    pub fn new(centroid: impl AsRef<[f32]>) -> Self {
         Self {
-            model: PartitionCentroid::new(centroid),
+            model: PartitionCentroid::new(centroid.as_ref()).expect("finite fixture centroid"),
         }
     }
 
@@ -42,19 +47,19 @@ impl ChildEntry {
         &self.model
     }
 
-    /// Returns the child centroid projection.
+    /// Returns the dequantized child centroid projection.
     #[must_use]
-    pub fn centroid(&self) -> &[f32] {
+    pub fn centroid(&self) -> Box<[f32]> {
         self.model.components()
     }
 
     /// Returns the unframed `PartitionCentroid` payload slice inside a
     /// `ValueCodec`-encoded `ChildEntry`, checking tag and exact payload byte
-    /// length (`1 + dimension * 4 + 8`) fail-closed as `Corruption`.
+    /// length (`1 + (8 + dimension) + 8`) fail-closed as `Corruption`.
     pub(crate) fn encoded_centroid_slice(encoded: &[u8], dimension: usize) -> Result<&[u8]> {
-        // Layout: `[tag: 1B][centroid f32s: dimension * 4][dispersion: u64]`.
-        let expected_centroid_len = dimension
-            .checked_mul(4)
+        // Layout: `[tag: 1B][centroid code: 8 + dimension][dispersion: u64]`.
+        let expected_centroid_len = rabitq::center_encoded_len(dimension)
+            .ok()
             .and_then(|n| n.checked_add(8))
             .ok_or_else(corrupt)?;
         let centroid = encoded
@@ -376,7 +381,7 @@ mod tests {
             );
         }
 
-        let c = PartitionCentroid::with_dispersion(vec![1.0, 2.0, 3.0, 4.0], 0.25).unwrap();
+        let c = PartitionCentroid::with_dispersion(&[1.0, 2.0, 3.0, 4.0], 0.25).unwrap();
         let enc_c = codec
             .encode(&PersistentValue::PartitionCentroid(c.clone()))
             .unwrap();

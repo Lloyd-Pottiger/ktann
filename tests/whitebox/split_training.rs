@@ -9,8 +9,8 @@ use ktann::storage::ReadLogicalTxn;
 use ktann::storage::backend::{Backend, WriteTxn};
 use ktann::storage::keys::{self, LogicalKey, TreeKey};
 use ktann::storage::values::{
-    ChildEntry, IndexLifecycle, IndexManifest, LeafEntry, PartitionHeader, PartitionTransition,
-    PersistentValue, StoredHeader, VectorRecord,
+    ChildEntry, IndexLifecycle, IndexManifest, LeafEntry, PartitionCentroid, PartitionHeader,
+    PartitionTransition, PersistentValue, StoredHeader, VectorRecord,
 };
 
 use crate::support::MemoryBackend;
@@ -134,8 +134,8 @@ async fn leaf_training_trains_from_the_original_vector_records() {
     let trained = train(&backend, &manifest, &key, pk(1))
         .await
         .expect("trained");
-    assert_eq!(trained.left().components(), &[6.0]);
-    assert_eq!(trained.right().components(), &[0.5]);
+    assert_eq!(trained.left(), &PartitionCentroid::new(&[6.0]).unwrap());
+    assert_eq!(trained.right(), &PartitionCentroid::new(&[0.5]).unwrap());
 
     // Re-reading the same committed state reproduces the identical pair.
     let retrained = train(&backend, &manifest, &key, pk(1))
@@ -162,8 +162,8 @@ async fn cosine_leaf_training_applies_metric_preprocessing() {
     let trained = train(&backend, &manifest, &key, pk(1))
         .await
         .expect("trained");
-    assert_eq!(trained.left().components(), &[-1.0]);
-    assert_eq!(trained.right().components(), &[1.0]);
+    assert_eq!(trained.left(), &PartitionCentroid::new(&[-1.0]).unwrap());
+    assert_eq!(trained.right(), &PartitionCentroid::new(&[1.0]).unwrap());
 }
 
 #[tokio::test]
@@ -203,8 +203,8 @@ async fn internal_training_reads_child_centroids_without_vector_records() {
     let trained = train(&backend, &manifest, &key, pk(1))
         .await
         .expect("trained");
-    assert_eq!(trained.left().components(), &[10.0]);
-    assert_eq!(trained.right().components(), &[1.0]);
+    assert_eq!(trained.left(), &PartitionCentroid::new(&[10.0]).unwrap());
+    assert_eq!(trained.right(), &PartitionCentroid::new(&[1.0]).unwrap());
 }
 
 #[tokio::test]
@@ -371,8 +371,8 @@ async fn training_loads_the_complete_source_across_pages_and_batches() {
     let trained = train(&backend, &manifest, &key, pk(1))
         .await
         .expect("trained");
-    assert_eq!(trained.left().components(), &[274.5]);
-    assert_eq!(trained.right().components(), &[824.5]);
+    assert_eq!(trained.left(), &PartitionCentroid::new(&[274.5]).unwrap());
+    assert_eq!(trained.right(), &PartitionCentroid::new(&[824.5]).unwrap());
 }
 
 #[tokio::test]

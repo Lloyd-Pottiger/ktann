@@ -564,9 +564,9 @@ async fn invalid_parent_hint_and_stray_ready_centroid_are_verified() {
             tree_key: tree_key(1),
             partition: pk(1),
         },
-        PersistentValue::PartitionCentroid(ktann::storage::values::PartitionCentroid::new(vec![
-            0.0,
-        ])),
+        PersistentValue::PartitionCentroid(
+            ktann::storage::values::PartitionCentroid::new(&[0.0]).unwrap(),
+        ),
     )
     .await;
     let report = index
@@ -678,8 +678,7 @@ async fn duplicate_incoming_child_reference_is_membership() {
         for &(child, c) in children {
             digest = digest.wrapping_add(ktann::storage::values::child_entry_digest_u128(
                 child,
-                &[c],
-                0.0,
+                &ktann::storage::values::PartitionCentroid::new(&[c]).unwrap(),
             ));
         }
         let parent_hint = (partition != pk(1)).then_some(pk(1));

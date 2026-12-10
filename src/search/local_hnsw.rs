@@ -19,7 +19,8 @@ use crate::search::cache::InternalBody;
 use crate::storage::keys::TreeKey;
 use crate::storage::values::GRAPH_MIN_NODES;
 
-use super::numeric::{MetricKernel, apply_cosine_dispersion, distance_validated};
+use super::numeric::{MetricKernel, apply_cosine_dispersion};
+use super::rabitq::{CentroidQuery, CodeRef};
 
 /// Domain seed for deterministic per-partition HNSW level-sampler derivation.
 const PARTITION_SEED_DOMAIN: u64 = 0x4b54_414e_4e01_6700;
@@ -258,7 +259,6 @@ pub(crate) enum SearchMode {
 /// pruning and interior norm-shell shadowing while staying strictly rank-identical
 /// to `-dot(q, c)` for any lifted query `(q, 0)` without persisting `M_p`.
 fn prepare_inner_product_aug_z(
-    kernel: MetricKernel,
     body: &InternalBody,
     check: &dyn Fn() -> Result<()>,
 ) -> Result<Vec<f64>> {
@@ -270,7 +270,7 @@ fn prepare_inner_product_aug_z(
         if idx % 64 == 0 {
             check()?;
         }
-        let norm = kernel.norm_validated(body.centroid(idx));
+        let norm = body.centroid(idx).norm_sq().sqrt();
         if norm > max_norm {
             max_norm = norm;
         }
@@ -297,7 +297,7 @@ impl<const IS_L2: bool> graph::DistanceEval for BuildDirectDistance<'_, IS_L2> {
     #[inline]
     fn distance(&self, a: u32, b: u32) -> f64 {
         let metric = if IS_L2 { Metric::L2 } else { Metric::Cosine };
-        distance_validated(
+        MetricKernel::code_distance(
             metric,
             self.body.centroid(a as usize),
             self.body.centroid(b as usize),
@@ -316,7 +316,8 @@ impl graph::DistanceEval for BuildAugL2Distance<'_> {
     #[inline]
     fn distance(&self, a: u32, b: u32) -> f64 {
         let (a, b) = (a as usize, b as usize);
-        let l2 = distance_validated(Metric::L2, self.body.centroid(a), self.body.centroid(b));
+        let l2 =
+            MetricKernel::code_distance(Metric::L2, self.body.centroid(a), self.body.centroid(b));
         let dz = self.z[a] - self.z[b];
         l2 + dz * dz
     }
@@ -332,22 +333,17 @@ pub(super) const fn uses_l2_kernel(kernel: MetricKernel, mode: SearchMode) -> bo
     }
 }
 
-/// Evaluates one centroid against `query` using the compile-time specialized
-/// `(IS_L2, HAS_DISPERSION)` shared distance kernel.
+/// Evaluates one centroid code against `query` using the compile-time
+/// specialized `(IS_L2, HAS_DISPERSION)` routing distance.
 #[inline]
 pub(super) fn eval_centroid_soa<const IS_L2: bool, const HAS_DISPERSION: bool>(
-    query: &[f32],
-    centroid: &[f32],
+    query: &CentroidQuery,
+    centroid: CodeRef<'_>,
     dispersion: f64,
 ) -> f64 {
-    // A constant metric lets the shared kernel fold its dispatch away;
-    // `InnerProduct` is the negated dot product used by Cosine routing.
-    let metric = if IS_L2 {
-        Metric::L2
-    } else {
-        Metric::InnerProduct
-    };
-    let raw = distance_validated(metric, query, centroid);
+    // `IS_L2 == false` is the negated dot product used by Cosine and inner
+    // product routing.
+    let raw = query.distance(IS_L2, centroid);
     if HAS_DISPERSION {
         apply_cosine_dispersion(raw, dispersion)
     } else {
@@ -359,7 +355,7 @@ pub(super) fn eval_centroid_soa<const IS_L2: bool, const HAS_DISPERSION: bool>(
 /// kernel selection and Cosine leaf dispersion outside HNSW inner loops.
 pub(super) struct SoaDistance<'a, const IS_L2: bool, const HAS_DISPERSION: bool> {
     pub(super) body: &'a InternalBody,
-    pub(super) query: &'a [f32],
+    pub(super) query: &'a CentroidQuery,
 }
 
 impl<const IS_L2: bool, const HAS_DISPERSION: bool> graph::DistanceEval
@@ -381,7 +377,7 @@ impl<const IS_L2: bool, const HAS_DISPERSION: bool> graph::DistanceEval
 pub(super) struct MappedSoaDistance<'a, const IS_L2: bool, const HAS_DISPERSION: bool> {
     pub(super) body: &'a InternalBody,
     pub(super) base_to_anchor: &'a [u16],
-    pub(super) query: &'a [f32],
+    pub(super) query: &'a CentroidQuery,
 }
 
 impl<const IS_L2: bool, const HAS_DISPERSION: bool> graph::DistanceEval
@@ -456,7 +452,7 @@ fn build_mutable_for_body(
             check,
         ),
         Metric::InnerProduct => {
-            let z = prepare_inner_product_aug_z(kernel, body, check)?;
+            let z = prepare_inner_product_aug_z(body, check)?;
             let built = graph::MutableGraph::build(
                 body.len(),
                 parameters.m,
