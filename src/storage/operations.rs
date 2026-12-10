@@ -246,6 +246,23 @@ impl LogicalRange {
         )
     }
 
+    /// Selects one leaf's `LeafCenter` and then every Leaf Entry, so a single
+    /// range read returns a complete leaf body.
+    ///
+    /// Returns `InvalidArgument` when `tree_key` does not match the Manifest's
+    /// declared Tree Key schema.
+    pub(crate) fn leaf_body(
+        manifest: &IndexManifest,
+        tree_key: &TreeKey,
+        partition: crate::api::PartitionKey,
+    ) -> Result<Self> {
+        Self::bind_partition(
+            manifest,
+            tree_key,
+            keys::leaf_body_range(manifest.logical_index_id(), tree_key, partition),
+        )
+    }
+
     /// Selects every Child Entry owned by one partition.
     ///
     /// Returns `InvalidArgument` when `tree_key` does not match the Manifest's
@@ -2447,7 +2464,7 @@ mod tests {
             mutation_key_overhead_bytes: 0,
         };
 
-        let code = crate::search::rabitq::ValidatedRaBitQ::quantize(&[1.0_f32, 0.5_f32])
+        let code = crate::search::rabitq::ValidatedRaBitQ::encode_origin(&[1.0_f32, 0.5_f32])
             .unwrap()
             .into_bytes();
         let entry = LeafEntry::new(Vec::<Value>::new(), code);
@@ -2547,7 +2564,7 @@ mod tests {
         let tree_key = empty_tree_key();
         let rec_id = Bytes::from_static(b"rec-1");
         let rec = VectorRecord::new([1.0_f32, -2.0_f32], Vec::<Value>::new());
-        let code = crate::search::rabitq::ValidatedRaBitQ::quantize(&[1.0_f32, -2.0_f32])
+        let code = crate::search::rabitq::ValidatedRaBitQ::encode_origin(&[1.0_f32, -2.0_f32])
             .unwrap()
             .into_bytes();
         let leaf = LeafEntry::new(Vec::<Value>::new(), code);

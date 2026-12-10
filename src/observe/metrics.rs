@@ -593,6 +593,10 @@ pub(crate) fn search_budget(usage: &SearchBudgetUsage, exhausted: &SearchBudgetE
             BudgetDimension::VisitedPartitions,
             exhausted.visited_partitions,
         ),
+        (
+            BudgetDimension::ExactRerankCandidates,
+            exhausted.exact_rerank_candidates,
+        ),
     ] {
         if prevented {
             increment_counter(&keys::SEARCH_BUDGET_EXHAUSTED[dimension.index()], 1);

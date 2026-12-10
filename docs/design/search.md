@@ -1,8 +1,9 @@
 # Approximate Search and Partition Caching
 
-This module owns vector numeric semantics, contiguous `i8` RaBitQ codes,
-budgeted Tree Key enumeration, bounded traversal, candidate selection, exact
-reranking, and cache correctness.
+This module owns vector numeric semantics, center-relative 1-bit RaBitQ Leaf
+Entry codes and leaf encoding centers, budgeted Tree Key enumeration, bounded
+traversal, certified candidate selection, exact reranking, and cache
+correctness.
 
 Filter semantics, Tree Key range planning, and synopsis classification are
 defined by [Filtering](filtering.md). Public defaults and caps live in
@@ -62,48 +63,75 @@ non-finite or inconsistent decoded persistent numeric state is `Corruption`.
 Exact hits sort by the ranking value above, then unsigned lexicographic Record
 ID bytes.
 
-## 2. Absolute RaBitQ format
+## 2. Leaf codes
 
-Each Leaf Entry stores an absolute, centroid-independent code derived from the
-preprocessed rotated vector `x`:
+Leaves store 1-bit RaBitQ codes relative to a per-leaf encoding center, so a
+scan reads `20 + 8 * ceil(D / 64)` bytes per Leaf Entry (116 bytes at `D = 768`)
+instead of a byte per dimension.
 
-- **Wire layout (`8 + dimension` bytes)**: an 8-byte little-endian header
-  (`scale: f32`, `code_norm_squared: u32`) followed directly by `dimension`
-  contiguous signed two's-complement `i8` codes `c_i` in `-127..=127`. `-128`
-  (`0x80`) is forbidden and rejected fail-closed so magnitudes remain symmetric
-  (`0..=127`) and exact `i32` squared-norm/dot accumulation never overflows up to
-  `MAX_DIMENSION = 16,384` (`127^2 * 16,384 = 264,257,536 < i32::MAX`).
-  Dimension comes from the Manifest, so there is no redundant length prefix.
-- **Encoding**: initial quantization uses `max_abs / 127` with nearest rounding
-  (ties away from zero), clamping magnitude to `0..=127` and applying sign
-  (zero magnitude encodes as `0`). With integer codes fixed, `f64` computes the
-  nonnegative least-squares scale `scale = max(0, sum(x_i * c_i) / sum(c_i^2))`
-  stored as finite non-negative `f32` (`+0.0` canonical). Zero vectors use an
-  all-zero header and zero code bytes.
-- **Decoding**: `decode_into` performs single-pass fused validation directly
-  into flat SoA `LeafBody` buffers (precomputing `recon_norm_sq = scale^2 * code_norm_squared`
-  once on decode for `Metric::L2` only). Wrong length, any `-128` code byte,
-  inconsistent norm, negative/non-finite scale, or noncanonical zero is
-  `Corruption`.
+### 2.1 Leaf encoding center
 
-## 3. Query quantization and approximate scoring
+Every leaf partition owns exactly one immutable `LeafCenter` (see
+[Storage](storage.md)): an absolute `i8` RaBitQ code `8 + D` bytes long, an
+8-byte little-endian header (`scale: f32`, `code_norm_squared: u32`) followed by
+`D` signed codes in `-127..=127` (`-128` is rejected). Quantization uses
+`max_abs / 127` with nearest rounding (ties away from zero) and the
+least-squares `scale = max(0, sum(v_i * c_i) / sum(c_i^2))` computed in `f64`
+and stored as finite non-negative `f32` (`+0.0` canonical); a zero vector encodes
+as all zeros. The center is `ĉ_i = f64(scale) * c_i`, so
+`||ĉ||^2 = scale^2 * code_norm_squared` is exact.
 
-The rotated query is quantized once per search into signed `i8` components
-(`RaBitQQuery`): `s = max(abs(q_i)) / 127` (or `1.0` for a zero query) and
-`a_i = clamp(round(q_i / s), -127, 127)`. Both query and stored codes lie in
-`[-127, 127]`, so `S = sum(a_i * c_i)` is exact and overflow-free in `i32` up to
-`MAX_DIMENSION = 16,384`. Query preparation selects one exact dot kernel by
-runtime CPU detection: on `x86_64`, AVX-512 VNNI (`vpdpbusd` over codes biased
-to `c + 128`, minus `128 * sum(a_i)`) or AVX2 (`vpmaddwd`); otherwise portable
-safe Rust that auto-vectorizes (e.g., ARM64 NEON `sdot`). All kernels return the
-same exact `S`, so scores are bit-identical across hosts. With
-`D = f64(S) * query_scale * f64(code_scale)`:
+A center only needs to lie near its leaf's vectors: estimates stay valid for
+any center, and a distant one only widens bounds. Bulk Build and splits use the
+quantized (trained) leaf centroid, and a new root leaf uses the first vector
+routed into its tree. Every relocation (split or merge) keeps a Leaf Entry's
+field bytes and re-encodes its code against the target's center from the
+planning snapshot's routing vector ([Maintenance](maintenance.md)).
 
-| Metric | Rough distance |
+### 2.2 Leaf Entry code
+
+For the preprocessed rotated vector `x` and residual `r = x - ĉ` (`f64`), the
+code holds five little-endian `f32` factors followed by `ceil(D / 64)`
+little-endian `u64` sign words (bit `i % 64` of word `i / 64` is `1` iff
+`r_i`'s sign bit is clear; padding bits are zero). With
+`f = sum(|r_i|) / (sqrt(D) * ||r||)`:
+
+| Factor | Value |
 | --- | --- |
-| Inner product | `-D` |
-| Cosine | `1.0 - D` |
-| Squared L2 | `max(0.0, norm(q)^2 + recon_norm_sq - 2.0 * D)` |
+| `center_residual` | `<ĉ, r>` |
+| `residual_norm` | `‖r‖` |
+| `alpha` | `‖r‖² / sum(|r_i|)` |
+| `center_signs` | `<ĉ, 2b - 1>` |
+| `error_unit` | `‖r‖ sqrt(1 - f²) / (f sqrt(D - 1))` |
+
+The estimate is exact (`error_unit = 0`) when `r = 0` (all other factors zero)
+or every `|r_i|` is equal (`f >= 1`, including `D = 1`). An entry whose factors
+overflow or lose `f32` relative precision (subnormal, or flushed to zero from a
+nonzero value) is unscreenable: it stores zero factors and `error_unit = +inf`,
+so search always scores it exactly. Decoding rejects wrong lengths, NaN, `-0.0`,
+subnormals, other infinities, negative norms, `alpha`, or `error_unit`, factor
+combinations encoding never produces, and nonzero padding bits as
+`Corruption`.
+
+## 3. Distance bounds
+
+The rotated query `q` is kept in `f64` and quantized once per search into
+symmetric `i8` components `a_i = clamp(round(q_i / s), -127, 127)` with
+`s = max(|q_i|) / 127` (`1.0` for a zero query); `‖q - s a‖` is computed once.
+Per leaf, search computes `<q, ĉ>` exactly and `‖q - ĉ‖`. Per entry, the exact
+integer `B = sum(a_i)` over set bits (AVX-512 VNNI masked `vpdpbusd`, else
+bit-plane popcounts; every kernel returns the same integer, so bounds are
+bit-identical across hosts) yields the RaBitQ estimate
+
+`<q, x> ≈ <q, ĉ> + center_residual + alpha * (s (2B - sum(a)) - center_signs)`
+
+with statistical error `σ = ‖q - ĉ‖ * error_unit` and the deterministic slack
+`‖q - s a‖ * residual_norm` plus `4 f32::EPSILON` times the estimate terms'
+magnitudes. The optimistic bound adds `2 σ` (plus slack) to the dot and the
+pessimistic bound subtracts it. Each dot maps to a ranking distance (`-dot`,
+`1 - dot`, or `max(0, ‖q‖² + ‖x‖² - 2 dot)` with
+`‖x‖² = ‖ĉ‖² + 2 center_residual + residual_norm²`), and unscreenable
+entries get `(-inf, +inf)`.
 
 ## 4. Tree Key enumeration
 
@@ -227,19 +255,39 @@ offload) is governed by [Runtime ownership](runtime-operations.md#1-runtime-owne
 
 ### 6.3 Candidate selection
 
-Every SQL `TRUE` entry of every visited leaf is scored against the quantized
-`i8` `RaBitQQuery` in 4-way batches (`score_rough_batch4`) over flat SoA
-`LeafBody` codes. One global max-heap (`GlobalCandidatePool`) owns the
-engine-sized capacity `M = min(max(16, k + ceil(k / 4)), 65_536)` with no
-per-leaf quota:
+Every SQL `TRUE` entry of every visited leaf contributes probabilistic (`2 σ`)
+optimistic and pessimistic bounds ([§3](#3-distance-bounds)), computed in 4-way
+batches (`bounds4`) over flat SoA `LeafBody` sign words. One
+`GlobalCandidatePool` screens, across every visited leaf, which entries may be
+among the rank `M = min(max(16, k + ceil(k / 4)), 65_536)` nearest:
 
-- **Cutoff filtering**: A full heap rejects scores strictly worse than its root
-  before cloning the Record ID `Bytes`; equality remains eligible for Record ID
-  tie-breaking, and an identical Record ID colliding with the full heap root
-  fails closed as `Corruption`. Screened/evicted IDs are not retained for
-  whole-scan auditing ([ADR 0019](../adr/0019-fail-closed-and-verify-offline.md)).
-- **Provenance & exact reranking (`exact_rerank_validated`)**: Admitted
-  `LeafCandidate`s retain only Record ID, rough score, and optional `Ready`-leaf
+- **Certification**: the threshold `T` is the `M`-th smallest pessimistic bound
+  seen so far (`+inf` before `M` finite ones); an entry is retained iff its
+  optimistic bound is `<= T`, copying its Record ID only then. `T` only
+  decreases, so retained entries are re-filtered whenever the buffer reaches
+  `1.25 * cap` and once more after the scan. Ties with `T` stay certified, so
+  exact reranking breaks them by Record ID.
+- **Cap and truncation**: at most `cap = min(M + 15 M scale, max(65_536, M))`
+  candidates survive, where `scale = clamp(ceil(768 / D), 1, 8)` admits more
+  candidates for low dimensions, whose 1-bit estimates are looser and whose
+  record vectors are cheaper. Trimming beyond the cap keeps the smallest
+  `(optimistic bound, Record ID)` and sets
+  `SearchBudgetExhaustion::exact_rerank_candidates` when a trimmed bound still
+  reaches the final threshold. Working memory charges
+  `1.25 * cap` candidates with maximum-length Record IDs.
+- **Uniqueness**: duplicate Record IDs among the surviving candidates fail
+  closed as `Corruption`; dropped IDs are not retained for whole-scan auditing
+  ([ADR 0019](../adr/0019-fail-closed-and-verify-offline.md)).
+- **Early-stopping exact reranking**: certified candidates are reranked in
+  ascending `(optimistic bound, Record ID)` order, in chunks reordered by
+  Record ID for KV locality (the first `min(record_load_batch, max(k, 32))`,
+  later ones starting at `max(k / 2, 32)` and doubling up to
+  `record_load_batch`),
+  stopping before a chunk whose smallest optimistic bound exceeds the `k`-th
+  exact ranking so far; `exact_rerank_candidates` counts the evaluated
+  candidates.
+- **Provenance & exact reranking (`exact_rerank_validated`)**: Certified
+  `LeafCandidate`s retain only Record ID, optimistic bound, and optional `Ready`-leaf
   `(tree_index, partition_key, ready_epoch)` provenance (`ReadyLeafRef`), never
   pinning leaf bodies or reading `RecordLocation`:
   1. `ReadyLeafRef` candidates batch-probe `PartitionCache::lookup_record_batch`
@@ -287,7 +335,7 @@ digests:
 
 | `PartitionKind` | `level` label | Cached payload | Epoch validation / scope |
 | --- | --- | --- | --- |
-| `Leaf` | `"leaf"` | Columnar SoA `LeafBody` (packed IDs, flat `i8` RaBitQ, `scales`, L2-only `recon_norm_sq`, columnar `LeafColumns`) | Validated against snapshot `Header::cache_epoch`; body counts verified before install |
+| `Leaf` | `"leaf"` | Columnar SoA `LeafBody` (packed IDs, decoded `LeafCenter`, flat sign words, per-entry `SignFactors`, columnar `LeafColumns`), read in one range from the `LeafCenter` key through every Leaf Entry | Validated against snapshot `Header::cache_epoch`; body counts verified before install |
 | `Internal` / `InternalGraph` | `"internal"` | Shared `Arc<InternalBody>` (child keys, centroids, optional dispersions) or `InternalGraphBody` (`Arc<InternalBody>` anchor + `Arc<Graph>` with embedded `base_keys` + lightweight catch-up overlay) | Validated against snapshot `(Header::cache_epoch, Header::graph_epoch, Header::child_digest)`; supports O(delta) `ChildDelta` catch-up via `lookup_latest_internal` and sharing across `Internal -> InternalGraph` upgrades and maintenance ([ADR 0023](../adr/0023-committed-internal-routing-cache.md), [ADR 0029](../adr/0029-asynchronous-local-graph-maintenance.md)) |
 | `Synopsis` | `"synopsis"` | Decoded `PartitionSynopsis` | Non-draining leaves (`state != ReceivingSplit`) keyed by `Header::cache_epoch`; never synthesized from `LeafBody` |
 | `Record` | `"record"` | Validated `Arc<[f32]>` canonical vector (`dim` floats; no payload/fields) | `Ready` leaves only, keyed by `(index_id, tree_key, pk, record_id)` + `Header::cache_epoch` |
@@ -358,8 +406,9 @@ partition visits.
 
 ## 9. Validation
 
-- Property and golden tests cover 8-byte signed `i8` RaBitQ codes, `i8` query
-  quantization, `i32` dot accumulation, zero vectors, malformed inputs, ADR 0031
+- Property and golden tests cover `i8` leaf centers, sign-code canonicality,
+  unscreenable markers, bit-sum kernel parity, bound coverage across metrics
+  and extreme magnitudes, malformed inputs, ADR 0031
   routing bit-determinism, and exact `f64` rerank distances.
 - Predicate tests verify NNF evaluation and synopsis truth sets against a SQL
   three-valued oracle.

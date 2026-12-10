@@ -13,7 +13,8 @@ transaction's admission budget. Because every mutation to a `Ready` leaf bumps
 `RecordLocation`s remain current under a strict 4-key read-conflict set
 (`Manifest`, `Header(L)`, `Header(P)`, `ChildEntry(P, L)`; or 2 keys for root).
 The single transaction creates both `Ready` targets with exact counts, exact
-`PartitionSynopsis`es, verbatim `LeafEntry` bytes, repointed `RecordLocation`s,
+`PartitionSynopsis`es, `LeafCenter`s quantized from the trained centroids,
+re-encoded `LeafEntry` codes, repointed `RecordLocation`s,
 and zero sidecars or transient centroids; emits one `+2/-1` parent `ChildDelta`
 (or promotes root `PartitionKey(1)` in place using point deletes only); deletes
 `MaintenanceHint(L)`; and retires a non-root source via transactional range

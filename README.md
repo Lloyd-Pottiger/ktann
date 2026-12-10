@@ -66,8 +66,9 @@ updates, and search options. For initial datasets, see
   while unfiltered searches use level-scaled beam traversal.
 - **Combine partitioned storage with graph-accelerated routing.** Optional
   partition-local HNSW graphs make wider internal partitions practical to search
-  without maintaining a resident global graph. Compact signed `i8` RaBitQ codes
-  screen leaf candidates before exact `f64` reranking over original vectors,
+  without maintaining a resident global graph. Compact 1-bit RaBitQ codes,
+  relative to a per-leaf center, screen leaf candidates with probabilistic error bounds
+  before exact `f64` reranking over original vectors,
   backed by a runtime-owned **Partition Cache**. L2, cosine, and inner-product
   metrics are supported.
 - **Choose storage to fit the deployment.** Use FoundationDB for distributed

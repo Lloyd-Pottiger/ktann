@@ -40,7 +40,7 @@
 //!   checked before every attempt and before commit; once commit starts, the
 //!   real result wins.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use bytes::Bytes;
 
@@ -52,10 +52,12 @@ use crate::observe::metrics;
 use crate::runtime::lifecycle::RetryPolicy;
 use crate::runtime::{OperationContext, writes};
 use crate::search::numeric::VectorKernel;
-use crate::search::rabitq::ValidatedRaBitQ;
+use crate::search::rabitq::{LeafCenter, ValidatedRaBitQ};
 use crate::storage::backend::{Backend, WriteTxn};
 use crate::storage::keys::{LogicalKey, TreeKey};
-use crate::storage::values::{IndexManifest, RecordLocation, ValueCodec, source};
+use crate::storage::values::{
+    IndexManifest, RecordLocation, ValueCodec, expect_leaf_center, source,
+};
 use crate::storage::{WriteLogicalTxn, membership};
 
 use super::routing;
@@ -198,10 +200,11 @@ async fn apply_all<T: WriteTxn>(
         leaves: &mut leaves,
     };
     let mut outcomes = Vec::with_capacity(mutations.len());
+    let mut centers = LeafCenters::new();
     for (position, (mutation, expected)) in mutations.iter().zip(hoisted.expected).enumerate() {
         let expected = expected.map_err(|error| error.at_position(position))?;
         let routed = prepared[position].as_ref().zip(targets[position].as_ref());
-        let outcome = apply_one(txn, mutation, routed, expected, &mut writes)
+        let outcome = apply_one(txn, mutation, routed, expected, &mut writes, &mut centers)
             .await
             .map_err(|error| error.at_position(position))?;
         outcomes.push(outcome);
@@ -451,6 +454,7 @@ async fn warm_combined_for_update<T: WriteTxn>(
     }
 
     let mut warmed_synopses: BTreeSet<(&TreeKey, PartitionKey)> = BTreeSet::new();
+    let mut warmed_centers: BTreeSet<(&TreeKey, PartitionKey)> = BTreeSet::new();
     let mut warmed_headers: BTreeSet<(&TreeKey, PartitionKey)> = BTreeSet::new();
     for (position, mutation) in mutations.iter().enumerate() {
         match mutation {
@@ -462,6 +466,13 @@ async fn warm_combined_for_update<T: WriteTxn>(
                     keys.push(LogicalKey::Record {
                         index,
                         id: record.id().clone(),
+                    });
+                }
+                if warmed_centers.insert((target.tree_key(), target.leaf())) {
+                    keys.push(LogicalKey::LeafCenter {
+                        index,
+                        tree_key: target.tree_key().clone(),
+                        partition: target.leaf(),
                     });
                 }
                 if has_synopsis && warmed_synopses.insert((target.tree_key(), target.leaf())) {
@@ -476,6 +487,13 @@ async fn warm_combined_for_update<T: WriteTxn>(
                 let Some(target) = targets[position].as_ref() else {
                     continue;
                 };
+                if warmed_centers.insert((target.tree_key(), target.leaf())) {
+                    keys.push(LogicalKey::LeafCenter {
+                        index,
+                        tree_key: target.tree_key().clone(),
+                        partition: target.leaf(),
+                    });
+                }
                 if has_synopsis && warmed_synopses.insert((target.tree_key(), target.leaf())) {
                     keys.push(LogicalKey::Synopsis {
                         index,
@@ -526,6 +544,34 @@ async fn warm_combined_for_update<T: WriteTxn>(
     }
 }
 
+/// Decoded `LeafCenter`s of the attempt's target leaves, read once per leaf.
+type LeafCenters = HashMap<(TreeKey, PartitionKey), LeafCenter>;
+
+/// Encodes a routed record's Leaf Entry against its target leaf's
+/// `LeafCenter`, read through the attempt's warmed update-protected cache.
+async fn encode_routed_entry<T: WriteTxn>(
+    txn: &mut WriteLogicalTxn<'_, T>,
+    centers: &mut LeafCenters,
+    prepared: &PreparedRecord,
+    target: &RecordLocation,
+) -> Result<Bytes> {
+    let manifest = txn.require_manifest()?;
+    let slot = (target.tree_key().clone(), target.leaf());
+    if !centers.contains_key(&slot) {
+        let center = expect_leaf_center(
+            txn.get_for_update(LogicalKey::LeafCenter {
+                index: manifest.logical_index_id(),
+                tree_key: slot.0.clone(),
+                partition: slot.1,
+            })
+            .await?,
+        )?
+        .ok_or_else(|| Error::new(ErrorKind::Corruption))?;
+        centers.insert(slot.clone(), center.into_center());
+    }
+    prepared.encode_entry(manifest, &centers[&slot])
+}
+
 /// Applies one mutation item inside the attempt transaction, queueing every
 /// write into the shared `writes` sinks.
 async fn apply_one<T: WriteTxn>(
@@ -534,26 +580,35 @@ async fn apply_one<T: WriteTxn>(
     routed: Option<(&PreparedRecord, &RecordLocation)>,
     expected: Option<RecordLocation>,
     writes: &mut membership::WriteSinks<'_, '_>,
+    centers: &mut LeafCenters,
 ) -> Result<MutationOutcome> {
     match mutation {
         Mutation::Insert(_) => {
             let (prepared, target) = routed.ok_or_else(|| Error::new(ErrorKind::Backend))?;
-            membership::insert_prepared_record(txn, writes, prepared.as_write(), target).await?;
+            let entry = encode_routed_entry(txn, centers, prepared, target).await?;
+            membership::insert_prepared_record(txn, writes, prepared.as_write(&entry), target)
+                .await?;
             Ok(MutationOutcome::Inserted)
         }
         Mutation::Upsert(_) => {
             let (prepared, target) = routed.ok_or_else(|| Error::new(ErrorKind::Backend))?;
+            let entry = encode_routed_entry(txn, centers, prepared, target).await?;
             match expected.as_ref() {
                 None => {
-                    membership::insert_prepared_record(txn, writes, prepared.as_write(), target)
-                        .await?;
+                    membership::insert_prepared_record(
+                        txn,
+                        writes,
+                        prepared.as_write(&entry),
+                        target,
+                    )
+                    .await?;
                     Ok(MutationOutcome::Upserted { replaced: false })
                 }
                 Some(expected) => {
                     membership::replace_prepared_record(
                         txn,
                         writes,
-                        prepared.as_write(),
+                        prepared.as_write(&entry),
                         expected,
                         target,
                     )
@@ -572,8 +627,8 @@ async fn apply_one<T: WriteTxn>(
 }
 
 /// Derives and pre-encodes every routed item's persistent projection once per
-/// operation so retries perform zero cloning or re-encoding of vectors,
-/// payloads, or leaf entries.
+/// operation so retries perform zero cloning or re-encoding of vectors or
+/// payloads.
 fn prepare_all(
     manifest: &IndexManifest,
     kernel: &VectorKernel,
@@ -595,14 +650,17 @@ fn prepare_all(
 
 /// The snapshot-independent pre-encoded projection of one caller Record: its
 /// Tree Key, preprocessed routing vector, canonical wire bytes for immutable
-/// persistent values, and optional synopsis-tracked leaf fields.
+/// persistent values, and leaf fields. The Leaf Entry itself is encoded per
+/// attempt once routing fixes the target leaf, because its code is relative
+/// to that leaf's `LeafCenter`.
 struct PreparedRecord {
     id: Bytes,
     tree_key: TreeKey,
     routing: Box<[f32]>,
     encoded_record: Bytes,
     encoded_payload: Option<Bytes>,
-    encoded_entry: Bytes,
+    leaf_fields: Box<[Value]>,
+    /// `leaf_fields` when the schema tracks synopses; empty otherwise.
     synopsis_fields: Box<[Value]>,
 }
 
@@ -612,16 +670,14 @@ impl PreparedRecord {
         let tree_key = source::project_tree_key(manifest, record.fields())?;
         let leaf_fields = manifest.project_leaf_fields(record.fields())?;
         let routing = kernel.preprocess(record.vector())?;
-        let rabitq = ValidatedRaBitQ::quantize(&routing)?;
         let codec = ValueCodec::for_index(manifest);
         let encoded_record = codec.encode_vector_record_parts(record.vector(), record.fields())?;
         let encoded_payload = record
             .payload()
             .map(|payload| codec.encode_opaque_payload_bytes(payload))
             .transpose()?;
-        let encoded_entry = codec.encode_leaf_entry_parts(&leaf_fields, &rabitq)?;
         let synopsis_fields = if manifest.has_synopsis() {
-            leaf_fields
+            leaf_fields.clone()
         } else {
             Box::default()
         };
@@ -631,17 +687,23 @@ impl PreparedRecord {
             routing,
             encoded_record,
             encoded_payload,
-            encoded_entry,
+            leaf_fields,
             synopsis_fields,
         })
     }
 
-    fn as_write(&self) -> membership::PreparedWrite<'_> {
+    /// Encodes this record's Leaf Entry against the target leaf's center.
+    fn encode_entry(&self, manifest: &IndexManifest, center: &LeafCenter) -> Result<Bytes> {
+        let code = ValidatedRaBitQ::encode(&self.routing, center)?;
+        ValueCodec::for_index(manifest).encode_leaf_entry_parts(&self.leaf_fields, &code)
+    }
+
+    fn as_write<'a>(&'a self, encoded_entry: &'a Bytes) -> membership::PreparedWrite<'a> {
         membership::PreparedWrite {
             id: &self.id,
             encoded_record: &self.encoded_record,
             encoded_payload: self.encoded_payload.as_ref(),
-            encoded_entry: &self.encoded_entry,
+            encoded_entry,
             synopsis_fields: &self.synopsis_fields,
         }
     }

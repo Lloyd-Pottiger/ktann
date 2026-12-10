@@ -3,8 +3,8 @@
 //! Every entry lives in flat contiguous arrays rather than per-entry allocations:
 //! - Record IDs packed into `(id_bytes, id_offsets)` and cloned as `Bytes` only
 //!   for the small fraction admitted to `GlobalCandidatePool`.
-//! - Fixed-stride `i8` RaBitQ codes with `scales: Box<[f32]>` and optional L2
-//!   precomputed `recon_norm_sq: Box<[f64]>` (0 bytes for Cosine/InnerProduct).
+//! - The leaf's `LeafCenter` plus fixed-stride sign words and per-entry
+//!   `SignFactors` of the center-relative 1-bit codes.
 //! - Typed columnar non-Tree-Key fields (`LeafColumns`, 0 bytes on pure-vector
 //!   and Tree-Key-only indexes) with lazy per-column null bitmaps (0 bytes when
 //!   no NULLs occur in the leaf).
@@ -13,8 +13,8 @@ use bytes::Bytes;
 
 #[cfg(test)]
 use crate::api::Value;
-use crate::api::{DataType, Error, ErrorKind, FieldSchema, Metric, Result};
-use crate::search::rabitq::CodeHeader;
+use crate::api::{DataType, Error, ErrorKind, FieldSchema, Result};
+use crate::search::rabitq::{LeafCenter, SignFactors};
 #[cfg(test)]
 use crate::storage::values::LeafEntry;
 use crate::storage::values::{IndexManifest, ValueCodec};
@@ -347,30 +347,31 @@ impl LeafColumnsBuilder {
 /// Immutable after validation and shared inside `Arc<CachedBody>` without
 /// double-`Arc` indirection.
 pub(crate) struct LeafBody {
-    dimension: usize,
+    /// Sign words per entry: `dimension.div_ceil(64)`.
+    words: usize,
     id_bytes: Box<[u8]>,
     id_offsets: Box<[u32]>,
-    scales: Box<[f32]>,
-    /// Precomputed `scale^2 * code_norm_squared` in `f64` for `Metric::L2`;
-    /// empty (`Box::new([])`, 0 bytes) for `Cosine` and `InnerProduct`.
-    recon_norm_sq: Box<[f64]>,
-    codes: Box<[i8]>,
+    /// The leaf's encoding center shared by every entry code.
+    center: LeafCenter,
+    /// Sign words, `words` per entry.
+    bits: Box<[u64]>,
+    factors: Box<[SignFactors]>,
     columns: LeafColumns,
 }
 
 impl LeafBody {
-    /// Returns the fixed vector dimension of this leaf body.
-    #[inline]
-    #[must_use]
-    pub(crate) const fn dimension(&self) -> usize {
-        self.dimension
-    }
-
     /// Returns the number of entries in this leaf body.
     #[inline]
     #[must_use]
     pub(crate) fn len(&self) -> usize {
-        self.scales.len()
+        self.factors.len()
+    }
+
+    /// Returns the vector dimension of this leaf body.
+    #[inline]
+    #[must_use]
+    pub(crate) fn dimension(&self) -> usize {
+        self.center.dimension()
     }
 
     /// Borrows the Record ID bytes of entry `row` without allocation or refcount traffic.
@@ -382,38 +383,25 @@ impl LeafBody {
         &self.id_bytes[start..end]
     }
 
-    /// Returns the RaBitQ least-squares scale of entry `row`.
+    /// Borrows the leaf's encoding center.
     #[inline]
     #[must_use]
-    pub(crate) fn scale(&self, row: usize) -> f32 {
-        self.scales[row]
+    pub(crate) const fn center(&self) -> &LeafCenter {
+        &self.center
     }
 
-    /// Returns the precomputed L2 reconstructed squared norm of entry `row`
-    /// (`0.0` for non-L2 metrics where `recon_norm_sq` is omitted).
+    /// Borrows the sign words of entry `row`.
     #[inline]
     #[must_use]
-    pub(crate) fn recon_norm_sq(&self, row: usize) -> f64 {
-        if self.recon_norm_sq.is_empty() {
-            0.0
-        } else {
-            self.recon_norm_sq[row]
-        }
+    pub(crate) fn bits(&self, row: usize) -> &[u64] {
+        &self.bits[row * self.words..(row + 1) * self.words]
     }
 
-    /// Borrows the contiguous signed `i8` RaBitQ code slice of entry `row`.
+    /// Returns the sign-code factors of entry `row`.
     #[inline]
     #[must_use]
-    pub(crate) fn code(&self, row: usize) -> &[i8] {
-        let start = row * self.dimension;
-        &self.codes[start..start + self.dimension]
-    }
-
-    /// Borrows the flat expanded code slab (`len() * dimension()`).
-    #[inline]
-    #[must_use]
-    pub(crate) fn codes(&self) -> &[i8] {
-        &self.codes
+    pub(crate) fn factors(&self, row: usize) -> SignFactors {
+        self.factors[row]
     }
 
     /// Borrows the compact columnar non-Tree-Key fields of this leaf.
@@ -429,22 +417,23 @@ impl LeafBody {
         (size_of::<Self>() as u64)
             .saturating_add(size_of_val(self.id_bytes.as_ref()) as u64)
             .saturating_add(size_of_val(self.id_offsets.as_ref()) as u64)
-            .saturating_add(size_of_val(self.scales.as_ref()) as u64)
-            .saturating_add(size_of_val(self.recon_norm_sq.as_ref()) as u64)
-            .saturating_add(size_of_val(self.codes.as_ref()) as u64)
+            .saturating_add(self.center.heap_bytes() as u64)
+            .saturating_add(size_of_val(self.bits.as_ref()) as u64)
+            .saturating_add(size_of_val(self.factors.as_ref()) as u64)
             .saturating_add(self.columns.heap_bytes())
     }
 
-    /// Builds a `LeafBody` directly from validated `(record_id, LeafEntry)` fixtures in tests.
+    /// Builds a `LeafBody` directly from a center and validated
+    /// `(record_id, LeafEntry)` fixtures in tests.
     #[cfg(test)]
     pub(crate) fn from_test_entries(
-        dimension: usize,
-        metric: Metric,
+        center: LeafCenter,
         leaf_schemas: &[FieldSchema],
         entries: Vec<(Bytes, LeafEntry)>,
     ) -> Self {
-        let mut builder =
-            LeafBodyBuilder::with_parts(dimension, metric, leaf_schemas, entries.len());
+        let dimension = center.dimension();
+        let mut builder = LeafBodyBuilder::with_parts(dimension, leaf_schemas, entries.len());
+        builder.center = Some(center);
         for (row, (record_id, entry)) in entries.into_iter().enumerate() {
             let (fields, packed) = entry.into_parts();
             assert_eq!(fields.len(), leaf_schemas.len());
@@ -452,9 +441,9 @@ impl LeafBody {
                 .ids
                 .push(&record_id)
                 .expect("test leaf id bytes fit u32");
-            let header = crate::search::rabitq::decode_into(&packed, dimension, &mut builder.codes)
-                .expect("test leaf RaBitQ bytes are canonical");
-            builder.push_header(header);
+            let factors = crate::search::rabitq::decode_into(&packed, dimension, &mut builder.bits)
+                .expect("test leaf code bytes are canonical");
+            builder.factors.push(factors);
             for (col, value) in fields.iter().enumerate() {
                 match value {
                     Value::Null => builder.columns.push_null(col, row),
@@ -471,41 +460,29 @@ impl LeafBody {
                 }
             }
         }
-        builder.finish()
+        builder.finish().expect("test leaf has a center")
     }
 }
 
-/// Incremental SoA decoder accumulating one complete Leaf Partition body across
-/// bounded raw-scan pages.
+/// Incremental SoA decoder accumulating one complete Leaf Partition body
+/// (its `LeafCenter`, then every Leaf Entry) across bounded raw-scan pages.
 pub(super) struct LeafBodyBuilder {
     dimension: usize,
-    is_l2: bool,
     ids: PackedBytesBuilder,
-    scales: Vec<f32>,
-    recon_norm_sq: Vec<f64>,
-    codes: Vec<i8>,
+    center: Option<LeafCenter>,
+    bits: Vec<u64>,
+    factors: Vec<SignFactors>,
     columns: LeafColumnsBuilder,
 }
 
 impl LeafBodyBuilder {
-    fn with_parts(
-        dimension: usize,
-        metric: Metric,
-        leaf_schemas: &[FieldSchema],
-        initial_items: usize,
-    ) -> Self {
-        let is_l2 = metric == Metric::L2;
+    fn with_parts(dimension: usize, leaf_schemas: &[FieldSchema], initial_items: usize) -> Self {
         Self {
             dimension,
-            is_l2,
             ids: PackedBytesBuilder::new(initial_items, initial_items.saturating_mul(16)),
-            scales: Vec::with_capacity(initial_items),
-            recon_norm_sq: if is_l2 {
-                Vec::with_capacity(initial_items)
-            } else {
-                Vec::new()
-            },
-            codes: Vec::with_capacity(initial_items.saturating_mul(dimension)),
+            center: None,
+            bits: Vec::with_capacity(initial_items.saturating_mul(dimension.div_ceil(64))),
+            factors: Vec::with_capacity(initial_items),
             columns: LeafColumnsBuilder::new(leaf_schemas, initial_items),
         }
     }
@@ -513,21 +490,27 @@ impl LeafBodyBuilder {
     pub(super) fn new(manifest: &IndexManifest, initial_items: usize) -> Self {
         Self::with_parts(
             manifest.config().dimension(),
-            manifest.config().metric(),
             manifest.leaf_field_schemas(),
             initial_items,
         )
     }
 
     pub(super) fn len(&self) -> usize {
-        self.scales.len()
+        self.factors.len()
     }
 
-    fn push_header(&mut self, header: CodeHeader) {
-        self.scales.push(header.scale);
-        if self.is_l2 {
-            self.recon_norm_sq.push(header.recon_norm_sq());
+    /// Whether the leaf's `LeafCenter` has been decoded.
+    pub(super) const fn has_center(&self) -> bool {
+        self.center.is_some()
+    }
+
+    /// Records the leaf's decoded `LeafCenter`, which precedes every entry.
+    pub(super) fn set_center(&mut self, center: LeafCenter) -> Result<()> {
+        if self.center.is_some() || center.dimension() != self.dimension {
+            return Err(Error::new(ErrorKind::Corruption));
         }
+        self.center = Some(center);
+        Ok(())
     }
 
     pub(super) fn push_raw(
@@ -536,26 +519,34 @@ impl LeafBodyBuilder {
         raw_value: Bytes,
         codec: ValueCodec<'_>,
     ) -> Result<()> {
-        let row = self.scales.len();
+        if self.center.is_none() {
+            return Err(Error::new(ErrorKind::Corruption));
+        }
+        let row = self.factors.len();
         self.ids.push(id)?;
-        let header =
-            codec.decode_leaf_entry_into(raw_value, row, &mut self.columns, &mut self.codes)?;
-        self.push_header(header);
+        let factors =
+            codec.decode_leaf_entry_into(raw_value, row, &mut self.columns, &mut self.bits)?;
+        self.factors.push(factors);
         Ok(())
     }
 
-    pub(super) fn finish(self) -> LeafBody {
-        let count = self.scales.len();
+    /// Freezes the decoded body; a leaf without its `LeafCenter` is
+    /// `Corruption`.
+    pub(super) fn finish(self) -> Result<LeafBody> {
+        let count = self.factors.len();
+        let center = self
+            .center
+            .ok_or_else(|| Error::new(ErrorKind::Corruption))?;
         let (id_bytes, id_offsets) = self.ids.finish(count);
-        LeafBody {
-            dimension: self.dimension,
+        Ok(LeafBody {
+            words: self.dimension.div_ceil(64),
             id_bytes,
             id_offsets,
-            scales: self.scales.into_boxed_slice(),
-            recon_norm_sq: self.recon_norm_sq.into_boxed_slice(),
-            codes: self.codes.into_boxed_slice(),
+            center,
+            bits: self.bits.into_boxed_slice(),
+            factors: self.factors.into_boxed_slice(),
             columns: self.columns.finish(count),
-        }
+        })
     }
 }
 

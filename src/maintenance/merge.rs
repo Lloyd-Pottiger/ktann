@@ -16,6 +16,8 @@
 //! Two-phase dynamic actual-byte batching, key warming, and `remaining == 0`
 //! finalization chaining are shared with [`super::split`] via `super::drain`.
 
+use std::sync::Arc;
+
 use bytes::Bytes;
 
 use crate::api::{Error, ErrorKind, PartitionKey, Result};
@@ -208,11 +210,13 @@ async fn merge_leaf_start<B: Backend>(
         moves = entries
             .into_iter()
             .zip(selected)
+            .zip(slices)
             .map(
-                |((record_id, raw_leaf_entry), target)| topology::RawLeafDrainEntry {
+                |(((record_id, raw_leaf_entry), target), routing)| topology::RawLeafDrainEntry {
                     record_id,
                     raw_leaf_entry,
                     target: target.partition,
+                    routing: Arc::from(routing),
                 },
             )
             .collect();
@@ -760,13 +764,20 @@ async fn drain_attempt<T: WriteTxn>(
                 topology::read_raw_leaf_drain_candidates(txn, tree_key, source, ids).await?;
             let mut moves = Vec::with_capacity(slots.len());
             let mut used_targets = Vec::with_capacity(slots.len());
-            for ((record_id, &target), maybe_raw) in ids.iter().zip(planned_targets).zip(slots) {
+            let dim = manifest.config().dimension();
+            for (((record_id, &target), maybe_raw), routing) in ids
+                .iter()
+                .zip(planned_targets)
+                .zip(slots)
+                .zip(plan.flat_routings.chunks_exact(dim))
+            {
                 if let Some(raw_leaf_entry) = maybe_raw {
                     used_targets.push(target);
                     moves.push(topology::RawLeafDrainEntry {
                         record_id: record_id.clone(),
                         raw_leaf_entry,
                         target,
+                        routing: Arc::from(routing),
                     });
                 }
             }

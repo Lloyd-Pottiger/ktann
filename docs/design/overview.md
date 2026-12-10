@@ -79,7 +79,8 @@ mutually compatible.
    the predicate, and `AllMatch` proves every entry does. Non-Tree-Key fields
    maintain their configured synopsis policy (default `MinMax`, `MinMaxBloom`,
    or opt-out `None`); `LeafEntry` is keyed by Record ID and persists only
-   non-Tree-Key fields alongside its absolute RaBitQ code.
+   non-Tree-Key fields alongside a 1-bit RaBitQ code relative to its leaf's
+   immutable encoding center.
 8. One search uses one backend snapshot for Manifest validation, Tree Key
    enumeration, traversal, filtering, Vector Record loading, and exact rerank.
 9. Persistent Logical Index IDs and Partition Keys are never reused. Gaps are

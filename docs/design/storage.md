@@ -135,9 +135,10 @@ without a second escaping pass.
 | `0x01 / 0x01` `RecordGroup` | `0x02` `Payload` | `[escaped_id][0x02]` | Optional `OpaquePayload` |
 | `0x01 / 0x03` `TreeManifest` | — | `[tree_key]` | Per-tree directory entry & Partition Key allocator (`0x02` unused) |
 | `0x01 / 0x04` `Partition` | `0x00` `Header` | `[tree_key][pk: u64 BE][0x00]` | Single-key `PartitionHeader` (level, count, cache epoch, advisory `parent_hint`, inline transition, internal graph/digest metadata) |
-| `0x01 / 0x04` `Partition` | `0x01` `Synopsis` | `[tree_key][pk: u64 BE][0x01]` | `PartitionSynopsis` (only when schema has tracked non-TK fields; `0x02` unused) |
-| `0x01 / 0x04` `Partition` | `0x03` `Centroid` | `[tree_key][pk: u64 BE][0x03]` | Transient `PartitionCentroid` (exists **iff** `state == ReceivingSplit`) |
-| `0x01 / 0x04` `Partition` | `0x04` `LeafEntry` | `[tree_key][pk: u64 BE][0x04][escaped_id]` | Searchable leaf entry (non-Tree-Key fields + RaBitQ code; ID in key) |
+| `0x01 / 0x04` `Partition` | `0x01` `Synopsis` | `[tree_key][pk: u64 BE][0x01]` | `PartitionSynopsis` (only when schema has tracked non-TK fields) |
+| `0x01 / 0x04` `Partition` | `0x02` `Centroid` | `[tree_key][pk: u64 BE][0x02]` | Transient `PartitionCentroid` (exists **iff** `state == ReceivingSplit`) |
+| `0x01 / 0x04` `Partition` | `0x03` `LeafCenter` | `[tree_key][pk: u64 BE][0x03]` | Immutable leaf encoding center (exists **iff** `level == 1`); sorts directly before the leaf's entries so one range read returns a whole leaf body |
+| `0x01 / 0x04` `Partition` | `0x04` `LeafEntry` | `[tree_key][pk: u64 BE][0x04][escaped_id]` | Searchable leaf entry (non-Tree-Key fields + center-relative RaBitQ code; ID in key) |
 | `0x01 / 0x04` `Partition` | `0x05` `ChildEntry` | `[tree_key][pk: u64 BE][0x05][child_pk: u64 BE]` | Child centroid & dispersion (`child_pk` in key) |
 | `0x01 / 0x04` `Partition` | `0x06` `GraphDescriptor` | `[tree_key][pk: u64 BE][0x06]` | Local HNSW node count, length, offline binding & checksum |
 | `0x01 / 0x04` `Partition` | `0x07` `GraphChunk` | `[tree_key][pk: u64 BE][0x07][ordinal: u32 BE]` | Contiguous flat-CSR graph payload chunk (includes `base_keys`) |
@@ -187,8 +188,9 @@ encodings return `Corruption`.
 | `0x07` | `PartitionHeader` | Common (26B + transition): `u32` level, `u32` count, `u64` `cache_epoch`, `u64` advisory `parent_hint` (`0` iff root), `u8` state (`0=Ready` +0B, `1=ReceivingSplit` +`u64 source`, `2=DrainingSplit` +`u64 left, right`, `3=Merging` +0B); internal (`level > 1`): +40B (`u64` `child_edits`, `u64` `graph_epoch`, `u64` `graph_edits`, 16B big-endian homomorphic `child_digest`) |
 | `0x08` | `PartitionCentroid` | `[f32 LE; dim]`, `f64 BE` dispersion in `[0, 1]` (`-0.0` rejected); transient `ReceivingSplit`-only |
 | `0x09` | `ChildEntry` | `[f32 LE; dim]`, `f64 BE` dispersion (child `PartitionKey` is in the key) |
-| `0x0a` | `LeafEntry` | `[TypedValue; non_tree_key_fields]` (no count prefix; 0B on pure-vector/TK-only), `[u8; 8 + dim]` absolute RaBitQ (Record ID is in the key) |
-| `0x0b` | `PartitionSynopsis` | `sized16<FieldSynopsis>` for synopsis-tracked non-Tree-Key fields only (used for both `Synopsis` and `DrainSynopsis`; `0x0c` unused) |
+| `0x0a` | `LeafEntry` | `[TypedValue; non_tree_key_fields]` (no count prefix; 0B on pure-vector/TK-only), `[u8; 20 + 8 * ceil(dim / 64)]` center-relative 1-bit RaBitQ code ([Search](search.md#22-leaf-entry-code); Record ID is in the key) |
+| `0x0b` | `PartitionSynopsis` | `sized16<FieldSynopsis>` for synopsis-tracked non-Tree-Key fields only (used for both `Synopsis` and `DrainSynopsis`) |
+| `0x0c` | `LeafCenter` | `[u8; 8 + dim]` absolute `i8` RaBitQ code of the leaf's encoding center ([Search](search.md#21-leaf-encoding-center)) |
 | `0x0d` | `BuildState` | Immutable `BuildDescriptor` + phase, epoch, `writer_token`, failure, counts, optional `expected_kv_lthash`, split keys |
 | `0x0f` | `BuildWorkspace` | `sized32` root path, 32B token, `u8` collaborative flag (`0x0e` unused) |
 | `0x10` | `BuildUnit` | `0=Leased` (`~50 B`) or `1=Complete` with counts & 3x 64B `LtHash` (`~266 B`) (`0x11` unused) |
@@ -276,8 +278,8 @@ Persistent Format:
   `probe(i) = (h1 + i*h2 + i*(i+1)/2) mod m` (wrapping `u64`, `0 <= i < k`) with
   LSB-first bit numbering, `m = ceil(-n * ln(p) / (ln 2)^2)` clamped to
   `1..=u32::MAX`, and `k = round((m / n) * ln 2)` clamped to `1..=255`.
-- **RaBitQ**: uses the 8-byte-header contiguous `i8` layout defined in
-  [Search](search.md#2-absolute-rabitq-format).
+- **RaBitQ**: Leaf Entries use the center-relative 1-bit sign code and leaf
+  centers the absolute `i8` layout defined in [Search](search.md#2-leaf-codes).
 
 Codec golden vectors fix these constants and steps. Processes and restarts must
 produce equivalent summaries and codes; implementation-defined randomness or

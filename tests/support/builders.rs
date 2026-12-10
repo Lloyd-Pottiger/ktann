@@ -75,7 +75,7 @@ pub async fn create_committed_tree(
     key: &TreeKey,
 ) {
     let mut txn = write_txn(backend, manifest).await;
-    tree_manifest::create_tree(&mut txn, key)
+    tree_manifest::create_tree(&mut txn, key, &vec![0.0; manifest.config().dimension()])
         .await
         .expect("create tree");
     txn.commit().await.expect("commit tree");

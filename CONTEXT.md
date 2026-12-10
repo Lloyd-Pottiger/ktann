@@ -93,7 +93,7 @@ A lowest-level partition containing derived index entries for a bounded region o
 _Avoid_: Shard, bucket
 
 **Leaf Entry**:
-A searchable derived projection of one Vector Record within a Leaf Partition, keyed by Record ID and storing non-Tree-Key filter fields and an absolute RaBitQ code.
+A searchable derived projection of one Vector Record within a Leaf Partition, keyed by Record ID and storing non-Tree-Key filter fields and a RaBitQ code relative to its Leaf Partition's encoding center.
 _Avoid_: Vector Record, search result
 
 **Local Graph Index**:

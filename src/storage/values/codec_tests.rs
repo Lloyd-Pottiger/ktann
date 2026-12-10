@@ -15,6 +15,10 @@ use crate::storage::values::{
 };
 use bytes::Bytes;
 
+/// A canonical all-zero sign code for the 1-dimensional test manifest
+/// (20 factor bytes plus one sign word).
+const ZERO_CODE: [u8; 28] = [0; 28];
+
 fn id(value: u64) -> LogicalIndexId {
     LogicalIndexId::new(value).expect("test Logical Index ID is nonzero")
 }
@@ -184,37 +188,33 @@ fn leaf_entry_codec_rejects_noncanonical_nested_rabitq() {
     let manifest = minimal_manifest();
     let codec = index_codec(&manifest);
 
-    // Noncanonical -128 (0x80) code must be rejected on both encode and decode,
-    // even when the squared norm field matches 128^2 = 16384.
-    let mut min_i8 = [0_u8; 9];
-    min_i8[0..4].copy_from_slice(&1.0_f32.to_le_bytes());
-    min_i8[4..8].copy_from_slice(&(128_u32 * 128).to_le_bytes());
-    min_i8[8] = (-128_i8) as u8;
-    let malformed = PersistentValue::LeafEntry(LeafEntry::new(
-        Vec::<Value>::new(),
-        Bytes::copy_from_slice(&min_i8),
-    ));
-    assert_eq!(
-        codec
-            .encode(&malformed)
-            .expect_err("encode must reject -128 code")
-            .kind(),
-        ErrorKind::InvalidArgument
-    );
-
+    // A NaN factor and a set padding bit are noncanonical sign codes, rejected
+    // on encode as InvalidArgument and on decode as Corruption.
+    let mut nan_factor = ZERO_CODE;
+    nan_factor[0..4].copy_from_slice(&f32::NAN.to_le_bytes());
+    let mut padding_bit = ZERO_CODE;
+    padding_bit[27] = 0x80;
     let valid = PersistentValue::LeafEntry(LeafEntry::new(
         Vec::<Value>::new(),
-        Bytes::from_static(&[0; 9]),
+        Bytes::from_static(&ZERO_CODE),
     ));
-    let mut bytes = codec.encode(&valid).expect("encode valid Leaf Entry");
-    let payload_start = bytes.len() - 9;
-    bytes[payload_start..].copy_from_slice(&min_i8);
-    assert_corrupt(decode_value(codec, id(1), &valid, &bytes));
-
-    // Code/norm mismatch also fails closed as Corruption.
-    let mut wrong_norm = codec.encode(&valid).expect("encode valid Leaf Entry");
-    wrong_norm[payload_start + 8] = 1;
-    assert_corrupt(decode_value(codec, id(1), &valid, &wrong_norm));
+    for malformed_code in [nan_factor, padding_bit] {
+        let malformed = PersistentValue::LeafEntry(LeafEntry::new(
+            Vec::<Value>::new(),
+            Bytes::copy_from_slice(&malformed_code),
+        ));
+        assert_eq!(
+            codec
+                .encode(&malformed)
+                .expect_err("encode must reject a noncanonical code")
+                .kind(),
+            ErrorKind::InvalidArgument
+        );
+        let mut bytes = codec.encode(&valid).expect("encode valid Leaf Entry");
+        let payload_start = bytes.len() - ZERO_CODE.len();
+        bytes[payload_start..].copy_from_slice(&malformed_code);
+        assert_corrupt(decode_value(codec, id(1), &valid, &bytes));
+    }
 }
 
 #[test]
@@ -350,12 +350,12 @@ fn index_value_family_golden_bytes() {
 
     // LeafEntry: no embedded Record ID, 0 field bytes on pure-vector indexes, 9B RaBitQ at dim=1.
     let mut leaf = vec![0x0a];
-    leaf.extend_from_slice(&[0; 9]);
+    leaf.extend_from_slice(&ZERO_CODE);
     assert_eq!(
         codec
             .encode(&PersistentValue::LeafEntry(LeafEntry::new(
                 Vec::<Value>::new(),
-                Bytes::from_static(&[0; 9]),
+                Bytes::from_static(&ZERO_CODE),
             )))
             .expect("encode"),
         leaf
@@ -401,7 +401,7 @@ fn index_value_family_golden_bytes() {
     // Tree-Key-only index also emits 0 field bytes on LeafEntry.
     let tk_leaf = PersistentValue::LeafEntry(LeafEntry::new(
         Vec::<Value>::new(),
-        Bytes::from_static(&[0; 9]),
+        Bytes::from_static(&ZERO_CODE),
     ));
     assert_eq!(
         tk_codec.encode(&tk_leaf).expect("encode tk-only leaf"),
@@ -614,7 +614,7 @@ fn every_value_family_round_trips() {
         PersistentValue::ChildEntry(ChildEntry::new(vec![0.25_f32, -0.25])),
         PersistentValue::LeafEntry(LeafEntry::new(
             vec![Value::Null],
-            Bytes::from_static(&[0; 10]),
+            Bytes::from_static(&ZERO_CODE),
         )),
         PersistentValue::PartitionSynopsis(synopsis),
     ];
@@ -694,7 +694,7 @@ fn every_value_family_rejects_malformed_framing() {
         PersistentValue::ChildEntry(ChildEntry::new(vec![0.0_f32])),
         PersistentValue::LeafEntry(LeafEntry::new(
             Vec::<Value>::new(),
-            Bytes::from_static(&[0; 9]),
+            Bytes::from_static(&ZERO_CODE),
         )),
     ];
     for value in &values {
@@ -983,7 +983,7 @@ fn dimensional_count_identity_and_size_invariants_fail_closed() {
 
     let leaf = PersistentValue::LeafEntry(LeafEntry::new(
         Vec::<Value>::new(),
-        Bytes::from_static(&[0; 9]),
+        Bytes::from_static(&ZERO_CODE),
     ));
     let mut bytes = codec.encode(&leaf).expect("encode");
     bytes.pop();
@@ -1193,7 +1193,7 @@ fn reopened_manifest_reproduces_identical_index_value_bytes() {
     assert_eq!(reopened.bloom_parameters(), manifest.bloom_parameters());
     let value = PersistentValue::LeafEntry(LeafEntry::new(
         vec![Value::f64(2.5).expect("finite")],
-        Bytes::from_static(&[0; 10]),
+        Bytes::from_static(&ZERO_CODE),
     ));
     assert_eq!(
         ValueCodec::for_index(&manifest)

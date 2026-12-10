@@ -22,14 +22,14 @@ use crate::search::local_hnsw::persistence::{self, GraphSource};
 use crate::search::numeric::VectorKernel;
 use crate::search::plan::TreePredicates;
 use crate::search::predicate::{CompiledFilter, CompiledPredicate};
-use crate::search::rabitq::ValidatedRaBitQ;
+use crate::search::rabitq::{LeafCenter, ValidatedRaBitQ};
 use crate::storage::ReadLogicalTxn;
 use crate::storage::keys::{self, TreeKey};
 use crate::storage::test_support::{MockReadTxn, id, pk};
 use crate::storage::values::{
-    ChildEntry, DrainHeader, GRAPH_MIN_NODES, IndexLifecycle, IndexManifest, LeafEntry,
-    PartitionHeader, PartitionState, PartitionSynopsis, PartitionTransition, PersistentValue,
-    TreeManifest, ValueCodec,
+    ChildEntry, DrainHeader, GRAPH_MIN_NODES, IndexLifecycle, IndexManifest, LeafCenterValue,
+    LeafEntry, PartitionHeader, PartitionState, PartitionSynopsis, PartitionTransition,
+    PersistentValue, TreeManifest, ValueCodec,
 };
 
 use super::{
@@ -41,9 +41,8 @@ const DIMENSION: usize = 2;
 /// Leaf beam for traversal fixtures; equals the runtime default.
 const LEAF_BEAM: u32 = 384;
 const SEED: [u8; 32] = [9; 32];
-/// The test query: at the L2 origin a stored vector's rough distance is
-/// approximately its squared norm, so well-separated norms give a known
-/// deterministic candidate order.
+/// The test query: at the L2 origin a stored vector's distance is its squared
+/// norm, so well-separated norms give a known deterministic candidate set.
 const QUERY: [f32; DIMENSION] = [0.0, 0.0];
 const GRAPH_ROUTING_MODES: [RoutingMode; 2] = [RoutingMode::Exact, RoutingMode::PartitionLocalHnsw];
 const DEFAULT_CACHE_BYTES: u64 = 1 << 20;
@@ -101,14 +100,21 @@ fn compile_expr(predicate: Predicate, manifest: &IndexManifest) -> CompiledPredi
 }
 
 fn quantize(vector: [f32; DIMENSION]) -> Bytes {
-    ValidatedRaBitQ::quantize(&vector)
+    ValidatedRaBitQ::encode_origin(&vector)
         .map(ValidatedRaBitQ::into_bytes)
         .expect("quantize")
 }
 
+/// Sorts expected Record IDs into [`candidate_ids`] order.
+fn sorted(mut ids: Vec<&[u8]>) -> Vec<&[u8]> {
+    ids.sort_unstable();
+    ids
+}
+
+/// The certified candidates' Record IDs in ascending byte order.
 fn candidate_ids(outcome: &TraversalOutcome) -> Vec<&[u8]> {
     let mut candidates: Vec<_> = outcome.candidates().iter().collect();
-    candidates.sort_unstable();
+    candidates.sort_unstable_by(|left, right| left.record_id().cmp(right.record_id()));
     candidates
         .into_iter()
         .map(|candidate| candidate.record_id().as_ref())
@@ -161,7 +167,7 @@ where
     F: FnMut(usize) -> Fut,
     Fut: Future<Output = Result<TraversalOutcome>>,
 {
-    let (mut lo, mut hi) = (1_usize, 256 * 1024_usize);
+    let (mut lo, mut hi) = (1_usize, 8 << 20_usize);
     while lo < hi {
         let mid = (lo + hi) / 2;
         match probe(mid).await {
@@ -280,6 +286,15 @@ impl Fixture {
                     .expect("valid header"),
             ),
         );
+        if level == 1 {
+            let dimension = self.manifest.config().dimension();
+            self.upsert(
+                keys::leaf_center_key(self.index(), tree, pk(partition)),
+                PersistentValue::LeafCenter(LeafCenterValue::new(
+                    LeafCenter::origin(dimension).expect("origin center"),
+                )),
+            );
+        }
     }
 
     /// Writes only the Partition Header (without auto-populating drain sidecars).
@@ -645,7 +660,7 @@ impl Fixture {
         let pred = self.eq_x(100);
         self.query(trees, visits, beam)
             .pred(&pred)
-            .working_bytes(1 << 20)
+            .working_bytes(8 << 20)
             .outcome()
             .await
     }
@@ -931,7 +946,12 @@ async fn mixed_depth_graph_prefetch_preserves_routing_budgets_and_admission() {
             // leaf visits before the internal partition trips `routing_working_bytes = 1`.
             let cache = g.cache(mode, warm).await;
             let tight = RoutingExecution::for_tests(1);
-            let mut state = Traversal::seed(&[], 10, None).unwrap();
+            let mut state = Traversal::seed(
+                &[],
+                super::super::candidates::GlobalCandidatePool::new(10, 8).unwrap(),
+                None,
+            )
+            .unwrap();
             for (tree, level) in [(0, 1), (1, 2)] {
                 state.frontier.inject(tree, pk(2), level).unwrap();
             }
@@ -1410,7 +1430,7 @@ async fn trees_advance_fairly_under_one_shared_budget() {
 
     // Roots tie at distance 0, so enumeration order decides when budget funds 1 visit.
     let one = f.query(&trees, 1, LEAF_BEAM).ok().await;
-    assert_eq!(candidate_ids(&one), vec![b"a4".as_slice(), b"a16"]);
+    assert_eq!(candidate_ids(&one), vec![b"a16".as_slice(), b"a4"]);
     assert_eq!(one.visited_partitions(), 1);
     assert!(one.partition_budget_exhausted());
 }
@@ -1485,6 +1505,8 @@ async fn beam_selects_children_globally_and_prunes_without_exhaustion() {
         (1, 3, vec![b"a2".as_slice()]),
     ] {
         let out = f.query(&trees, 16, beam).ok().await;
+        let mut expected_ids = expected_ids;
+        expected_ids.sort_unstable();
         assert_eq!(candidate_ids(&out), expected_ids, "beam={beam}");
         assert_eq!(out.visited_partitions(), expected_visits, "beam={beam}");
         assert!(!out.partition_budget_exhausted(), "beam={beam}");
@@ -1492,7 +1514,7 @@ async fn beam_selects_children_globally_and_prunes_without_exhaustion() {
 }
 
 #[tokio::test]
-async fn candidate_cap_preserves_record_id_ties_and_reports_truncation() {
+async fn tied_entries_are_all_certified_for_exact_record_id_tie_breaking() {
     let mut f = Fixture::graphless();
     let tree = f.tree(1);
     f.header(&tree, 1, 1, 3, PartitionState::Ready);
@@ -1501,12 +1523,16 @@ async fn candidate_cap_preserves_record_id_ties_and_reports_truncation() {
     f.entry(&tree, 1, "a", 0, [1.0, 0.0]);
     f.entry(&tree, 1, "c", 0, [3.0, 0.0]);
 
+    // With certification rank 1, both entries tied at the nearest distance
+    // stay certified so exact reranking breaks the tie by Record ID; the
+    // farther "c" may remain only if its bounds overlap.
     let out = f.query(&[tree], 16, LEAF_BEAM).rerank_cap(1).ok().await;
-    assert_eq!(candidate_ids(&out), vec![b"a".as_slice()]);
+    let ids = candidate_ids(&out);
+    assert!(ids.starts_with(&[b"a".as_slice(), b"b"]), "{ids:?}");
     assert_eq!(out.visited_leaf_entries(), 3);
-    let selected = out.into_candidates().select().unwrap();
-    assert_eq!(selected.len(), 1);
-    assert_eq!(selected[0].record_id().as_ref(), b"a");
+    let (selected, truncated) = out.into_candidates().select().unwrap();
+    assert!(!truncated);
+    assert!(selected.len() >= 2);
 }
 
 // =========================================================================
@@ -2059,13 +2085,13 @@ fn synopsis_none_only_predicate_skips_synopsis_reads_and_scans_64_row_chunks() {
     let ((out, raw), rec) = with_metrics(|| run_pred(&none_only));
     assert_eq!(
         candidate_ids(&out),
-        vec![
+        sorted(vec![
             b"root_match".as_slice(),
             b"r_000",
             b"r_063",
             b"r_064",
             b"r_069"
-        ]
+        ])
     );
     assert_eq!(out.visited_leaf_entries(), 71);
     assert_eq!(count_syn_reads(&raw), 0);
@@ -2221,12 +2247,12 @@ fn root_batch_batches_stale_level1_synopses_without_double_miss_or_internal_syno
     });
     assert_eq!(
         candidate_ids(&out.unwrap()),
-        vec![
+        sorted(vec![
             b"int_match".as_slice(),
             b"warm_match",
             b"stale_a_match",
             b"stale_b_match",
-        ]
+        ])
     );
     assert!(raw.get_keys.is_empty());
     let internal_root_syn = keys::synopsis_key(id(1), &t_internal, pk(1));
@@ -2577,7 +2603,7 @@ async fn traversal_tags_ready_leaf_provenance_only_for_ready_leaves() {
     f.child_leaf(&tree, 1, 3, "m2", 1, 2.0);
 
     let out = f.query(&[tree], 16, LEAF_BEAM).ok().await;
-    let selected = out.into_candidates().select().unwrap();
+    let selected = out.into_candidates().select().unwrap().0;
     assert_eq!(selected.len(), 2);
     let m1 = selected
         .iter()

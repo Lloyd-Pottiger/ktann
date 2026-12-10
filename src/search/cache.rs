@@ -2906,7 +2906,10 @@ pub(super) fn estimated_body_bytes(header: &PartitionHeader, dimension: usize) -
                 bytes.saturating_add(size_of::<CachedBody>())
             })
     } else {
-        (header.entry_count() as usize).saturating_mul(dimension.saturating_add(64))
+        // Sign words, factors, and ID overhead per entry plus the center.
+        (header.entry_count() as usize)
+            .saturating_mul((dimension / 8).saturating_add(64))
+            .saturating_add(dimension.saturating_mul(2))
     }
 }
 
@@ -2958,7 +2961,7 @@ impl BodyScan {
     ) -> Result<Self> {
         let range = match body {
             BodyKind::Leaf => {
-                LogicalRange::leaf_entries(manifest, request.tree_key, request.partition)?
+                LogicalRange::leaf_body(manifest, request.tree_key, request.partition)?
             }
             BodyKind::Internal => {
                 LogicalRange::child_entries(manifest, request.tree_key, request.partition)?
@@ -2975,6 +2978,21 @@ impl BodyScan {
             range,
             body,
         })
+    }
+}
+
+/// Validates one raw Leaf Entry key of a leaf-body range starting at the
+/// leaf's `LeafCenter` key, returning the terminal Record ID bytes.
+fn parse_raw_leaf_entry_key<'a>(center_key: &[u8], raw_key: &'a [u8]) -> Result<&'a [u8]> {
+    let (subkind, partition_prefix) = center_key
+        .split_last()
+        .ok_or_else(|| Error::new(ErrorKind::Corruption))?;
+    let rest = raw_key
+        .strip_prefix(partition_prefix)
+        .ok_or_else(|| Error::new(ErrorKind::Corruption))?;
+    match rest.split_first() {
+        Some((&entry, id)) if entry == subkind + 1 => parse_raw_leaf_key(&[], id),
+        _ => Err(Error::new(ErrorKind::Corruption)),
     }
 }
 
@@ -3049,7 +3067,7 @@ impl BodyDecoder {
                 if builder.len() != expected {
                     return Err(Error::new(ErrorKind::Corruption));
                 }
-                CachedBody::from_leaf_body(epoch, builder.finish())
+                CachedBody::from_leaf_body(epoch, builder.finish()?)
             }
             DecoderBody::Internal(builder) => CachedBody::from_internal_body(
                 epoch,
@@ -3079,11 +3097,21 @@ impl LockstepDecoder for BodyDecoder {
         let expected_count = self.header.entry_count() as usize;
         match &mut self.body {
             DecoderBody::Leaf(builder) => {
+                // The range starts at the exact `LeafCenter` key; Leaf Entry
+                // keys replace its final subkind byte with `LeafEntry`.
+                let center_key = prefix;
                 for (raw_key, raw_value) in items {
+                    if !builder.has_center() {
+                        if raw_key.as_ref() != center_key {
+                            return Err(Error::new(ErrorKind::Corruption));
+                        }
+                        builder.set_center(codec.decode_leaf_center(raw_value)?)?;
+                        continue;
+                    }
                     if builder.len() >= expected_count {
                         return Err(Error::new(ErrorKind::Corruption));
                     }
-                    let id = parse_raw_leaf_key(prefix, &raw_key)?;
+                    let id = parse_raw_leaf_entry_key(center_key, &raw_key)?;
                     builder.push_raw(id, raw_value, codec)?;
                 }
             }
@@ -3827,11 +3855,12 @@ mod tests {
         MockReadTxn, TestRng, empty_tree_key, id, pk, test_manifest,
     };
     use crate::storage::values::{
-        ChildEntry, DrainHeader, IndexManifest, LeafEntry, PartitionCentroid, PartitionHeader,
-        PartitionSynopsis, PartitionTransition, PersistentValue, ValueCodec, expect_header,
+        ChildEntry, DrainHeader, IndexManifest, LeafCenterValue, LeafEntry, PartitionCentroid,
+        PartitionHeader, PartitionSynopsis, PartitionTransition, PersistentValue, ValueCodec,
+        expect_header,
     };
 
-    use super::super::rabitq::ValidatedRaBitQ;
+    use super::super::rabitq::{LeafCenter, ValidatedRaBitQ};
     use super::{
         BodyEntries, BodyKind, BodyRequest, BodyScan, CacheKey, CacheKeyRef, CachedBody,
         CachedRecordInstall, CachedSynopsisInstall, InternalBody, InternalBodyBuilder, LeafBody,
@@ -3867,7 +3896,7 @@ mod tests {
     fn leaf_entry() -> LeafEntry {
         LeafEntry::new(
             Vec::new(),
-            ValidatedRaBitQ::quantize(&[1.0])
+            ValidatedRaBitQ::encode_origin(&[1.0])
                 .map(ValidatedRaBitQ::into_bytes)
                 .expect("valid vector"),
         )
@@ -3882,7 +3911,7 @@ mod tests {
             .iter()
             .map(|id| (Bytes::copy_from_slice(id), leaf_entry()))
             .collect();
-        let leaf = LeafBody::from_test_entries(1, Metric::L2, &[], entries);
+        let leaf = LeafBody::from_test_entries(LeafCenter::origin(1).unwrap(), &[], entries);
         Arc::new(CachedBody::from_leaf_body(epoch, leaf))
     }
 
@@ -3953,7 +3982,7 @@ mod tests {
 
     #[test]
     fn expanded_leaf_body_does_not_retain_the_packed_wire_buffer_and_packs_ids() {
-        let packed = ValidatedRaBitQ::quantize(&[1.0; 768])
+        let packed = ValidatedRaBitQ::encode_origin(&[1.0; 768])
             .map(ValidatedRaBitQ::into_bytes)
             .expect("valid code");
         let mut wire = vec![b'i', b'd'];
@@ -3961,18 +3990,16 @@ mod tests {
         let wire = Bytes::from(wire);
         let entry = (wire.slice(..2), LeafEntry::new(Vec::new(), wire.slice(2..)));
         assert!(!wire.is_unique());
-        let leaf = LeafBody::from_test_entries(768, Metric::Cosine, &[], vec![entry]);
+        let leaf = LeafBody::from_test_entries(LeafCenter::origin(768).unwrap(), &[], vec![entry]);
         assert!(
             wire.is_unique(),
             "compact LeafBody must not retain the packed wire buffer"
         );
         assert_eq!(leaf.len(), 1);
         assert_eq!(leaf.record_id(0), b"id");
-        assert_eq!(leaf.codes().len(), 768);
+        assert_eq!(leaf.bits(0).len(), 12);
         assert_eq!(leaf.columns().len(), 0);
         assert_eq!(leaf.columns().heap_bytes(), 0);
-        // Cosine omits L2 recon_norm_sq completely.
-        assert_eq!(leaf.recon_norm_sq(0), 0.0);
     }
 
     #[test]
@@ -3999,7 +4026,7 @@ mod tests {
         assert_eq!(m.leaf_field_schemas().len(), 2);
         assert_eq!(m.synopsis_field_indices(), &[2]);
 
-        let code = ValidatedRaBitQ::quantize(&[1.0, 2.0])
+        let code = ValidatedRaBitQ::encode_origin(&[1.0, 2.0])
             .map(ValidatedRaBitQ::into_bytes)
             .expect("code");
         let e0 = (
@@ -4014,7 +4041,11 @@ mod tests {
             LeafEntry::new(vec![Value::Null, Value::Null], code),
         );
 
-        let leaf = LeafBody::from_test_entries(2, Metric::L2, m.leaf_field_schemas(), vec![e0, e1]);
+        let leaf = LeafBody::from_test_entries(
+            LeafCenter::origin(2).unwrap(),
+            m.leaf_field_schemas(),
+            vec![e0, e1],
+        );
         assert_eq!(leaf.len(), 2);
         assert_eq!(leaf.record_id(0), b"r0");
         assert_eq!(leaf.record_id(1), b"r1");
@@ -4401,6 +4432,18 @@ mod tests {
         )
     }
 
+    /// The origin `LeafCenter` every fixture leaf body starts with.
+    fn center_item(manifest: &IndexManifest, partition: u64) -> (Vec<u8>, Vec<u8>) {
+        let center = LeafCenter::origin(manifest.config().dimension()).expect("origin");
+        (
+            keys::leaf_center_key(index(), &tree_key(), pk(partition)),
+            encode(
+                manifest,
+                &PersistentValue::LeafCenter(LeafCenterValue::new(center)),
+            ),
+        )
+    }
+
     fn leaf_item(manifest: &IndexManifest, partition: u64, id: &[u8]) -> (Vec<u8>, Vec<u8>) {
         let key = keys::leaf_entry_key(
             index(),
@@ -4430,6 +4473,8 @@ mod tests {
     ) -> BTreeMap<Vec<u8>, Vec<u8>> {
         let mut data = BTreeMap::new();
         let (key, value) = header_item(manifest, 1, 1, ids.len() as u32, epoch);
+        data.insert(key, value);
+        let (key, value) = center_item(manifest, 1);
         data.insert(key, value);
         for id in ids {
             let (key, value) = leaf_item(manifest, 1, id);
@@ -4484,8 +4529,8 @@ mod tests {
 
         let manifest = manifest();
         let cache = PartitionCache::new(1 << 20);
-        let data = (0_u32..600)
-            .map(|id| leaf_item(&manifest, 1, &id.to_be_bytes()))
+        let data = std::iter::once(center_item(&manifest, 1))
+            .chain((0_u32..600).map(|id| leaf_item(&manifest, 1, &id.to_be_bytes())))
             .collect();
         let mut txn = ReadLogicalTxn::for_index(mock_txn(data), &manifest);
         let header = PartitionHeader::new(1, 600, 11, None, PartitionTransition::Ready).unwrap();
@@ -4665,6 +4710,10 @@ mod tests {
             let mut data = BTreeMap::new();
             let (hkey, hval) = header_item(&manifest, partition, level, 1, 1);
             data.insert(hkey, hval);
+            if level == 1 {
+                let (ckey, cval) = center_item(&manifest, partition);
+                data.insert(ckey, cval);
+            }
             data.insert(entry_key, entry_val);
             let err = load(&cache, &manifest, mock_txn(data), partition)
                 .await
@@ -4692,6 +4741,8 @@ mod tests {
         let (hk, hv) = header_item(&manifest, 1, 1, 2, 11);
         let (ek, ev) = leaf_item(&manifest, 1, b"a");
         count_mismatch.insert(hk, hv);
+        let (ck, cv) = center_item(&manifest, 1);
+        count_mismatch.insert(ck, cv);
         count_mismatch.insert(ek.clone(), ev.clone());
         let err = load(&cache, &manifest, mock_txn(count_mismatch), 1)
             .await
@@ -4722,6 +4773,10 @@ mod tests {
         let manifest = manifest();
         let cache = PartitionCache::new(1 << 20);
         let mut data = BTreeMap::new();
+        for partition in 1..=3 {
+            let (key, value) = center_item(&manifest, partition);
+            data.insert(key, value);
+        }
         let ids_a: Vec<_> = (0_u32..300).map(|id| id.to_be_bytes()).collect();
         let ids_b: Vec<_> = (300_u32..600).map(|id| id.to_be_bytes()).collect();
         for id in &ids_a {

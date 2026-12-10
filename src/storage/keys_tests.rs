@@ -10,7 +10,7 @@ use crate::storage::keys::{
     LogicalKey, MAX_RECORD_ID_BYTES, MAX_STRING_BYTES, MAX_TREE_KEY_BYTES, TreeKey,
     build_state_key, build_unit_key, build_workspace_key, centroid_key, child_entry_key,
     decode_key, drain_header_key, drain_synopsis_key, header_key, index_id_allocator_key,
-    index_range, leaf_entry_key, location_key, maintenance_hint_bucket,
+    index_range, leaf_center_key, leaf_entry_key, location_key, maintenance_hint_bucket,
     maintenance_hint_bucket_range, maintenance_hint_key, maintenance_hint_range, manifest_key,
     name_directory_key, partition_range, payload_key, record_key, synopsis_key, tree_manifest_key,
 };
@@ -147,9 +147,10 @@ fn partition_family_golden_bytes() {
 
     assert_eq!(header_key(id(1), &tree_key, pk(1)), expected(&[0x00]));
     assert_eq!(synopsis_key(id(1), &tree_key, pk(1)), expected(&[0x01]));
-    // Removed `SUB_STATE` (0x02) must fail closed as Corruption.
-    assert!(is_corrupt(&types, &expected(&[0x02])));
-    assert_eq!(centroid_key(id(1), &tree_key, pk(1)), expected(&[0x03]));
+    assert_eq!(centroid_key(id(1), &tree_key, pk(1)), expected(&[0x02]));
+    assert_eq!(leaf_center_key(id(1), &tree_key, pk(1)), expected(&[0x03]));
+    // A trailing byte after a fixed subkind is not a key.
+    assert!(is_corrupt(&types, &expected(&[0x03, 0x00])));
     assert_eq!(
         leaf_entry_key(id(1), &tree_key, pk(1), &Bytes::from_static(b"x")).expect("valid id"),
         expected(&[0x04, b'x'])
@@ -400,6 +401,11 @@ fn encode_key(key: &LogicalKey) -> Vec<u8> {
             tree_key,
             partition,
         } => centroid_key(*index, tree_key, *partition),
+        LogicalKey::LeafCenter {
+            index,
+            tree_key,
+            partition,
+        } => leaf_center_key(*index, tree_key, *partition),
         LogicalKey::LeafEntry {
             index,
             tree_key,
@@ -463,6 +469,11 @@ fn every_key_family_round_trips() {
             partition,
         },
         LogicalKey::Centroid {
+            index,
+            tree_key: tree_key.clone(),
+            partition,
+        },
+        LogicalKey::LeafCenter {
             index,
             tree_key: tree_key.clone(),
             partition,
@@ -559,6 +570,11 @@ fn partition_keys_round_trip_at_tree_key_ceiling() {
                 partition,
             },
             LogicalKey::Centroid {
+                index,
+                tree_key: tree_key.clone(),
+                partition,
+            },
+            LogicalKey::LeafCenter {
                 index,
                 tree_key: tree_key.clone(),
                 partition,

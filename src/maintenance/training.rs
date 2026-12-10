@@ -195,6 +195,9 @@ pub(crate) struct TrainedLeafSplit {
     pub entries: Vec<(Bytes, Bytes)>,
     /// Per-entry routing bit aligned with `entries` (`true` routes left).
     pub assign_left: Vec<bool>,
+    /// Row-major preprocessed routing vectors aligned with `entries`, used to
+    /// re-encode each entry against its target's `LeafCenter`.
+    pub routings: Vec<f32>,
 }
 
 /// Loads a level-1 `Ready` leaf from the caller's read snapshot, trains
@@ -219,15 +222,18 @@ pub(crate) async fn train_leaf_split_snapshot<T: ReadOps>(
     drop(txn);
 
     check_cancel(cancel)?;
-    let (trained, assign_left) = if flat.len() >= OFFLOAD_TRAINING_FLOATS {
+    let (trained, assign_left, flat) = if flat.len() >= OFFLOAD_TRAINING_FLOATS {
         let cancel_token = cancel.cloned();
         tokio::task::spawn_blocking(move || {
             train_and_partition_leaf(&kernel_arc, &flat, min_leaf, cancel_token.as_ref())
+                .map(|(trained, assign_left)| (trained, assign_left, flat))
         })
         .await
         .map_err(|source| Error::with_source(ErrorKind::Backend, source))??
     } else {
-        train_and_partition_leaf(&kernel_arc, &flat, min_leaf, cancel)?
+        let (trained, assign_left) =
+            train_and_partition_leaf(&kernel_arc, &flat, min_leaf, cancel)?;
+        (trained, assign_left, flat)
     };
     Ok(TrainedLeafSplit {
         centroids: SplitCentroids {
@@ -237,6 +243,7 @@ pub(crate) async fn train_leaf_split_snapshot<T: ReadOps>(
         snapshot_epoch: header.cache_epoch(),
         entries,
         assign_left,
+        routings: flat,
     })
 }
 
@@ -1331,7 +1338,7 @@ mod tests {
             ));
             for (idx, vector) in raw_vectors.iter().enumerate() {
                 let rec_id = Bytes::from(format!("id-{idx}"));
-                let code = ValidatedRaBitQ::quantize(vector).unwrap().into_bytes();
+                let code = ValidatedRaBitQ::encode_origin(vector).unwrap().into_bytes();
                 let leaf_entry = LeafEntry::new(Vec::new(), code);
                 rows.push((
                     keys::leaf_entry_key(id(5), &tree, pk(1), &rec_id).unwrap(),

@@ -20,7 +20,7 @@ async fn create_tree_on(
     key: &TreeKey,
 ) -> TreeCreation {
     let mut txn = write_txn(backend, manifest).await;
-    let outcome = tree_manifest::create_tree(&mut txn, key)
+    let outcome = tree_manifest::create_tree(&mut txn, key, &[0.0])
         .await
         .expect("create");
     txn.commit().await.expect("commit");
@@ -59,7 +59,7 @@ async fn creation_installs_the_manifest_and_the_initial_leaf_root() {
 
     let mut txn = write_txn(&backend, &manifest).await;
     assert_eq!(
-        tree_manifest::create_tree(&mut txn, &key)
+        tree_manifest::create_tree(&mut txn, &key, &[0.0])
             .await
             .expect("create"),
         TreeCreation::Created
@@ -105,7 +105,8 @@ async fn creation_installs_the_manifest_and_the_initial_leaf_root() {
         "Tree-Key-only schema must not persist a Synopsis row"
     );
 
-    // The directory holds exactly one entry and the root prefix holds only Header.
+    // The directory holds exactly one entry and the root prefix holds only
+    // Header and LeafCenter.
     let mut txn = read_txn(&backend, &manifest).await;
     let directory = txn
         .scan(
@@ -130,9 +131,10 @@ async fn creation_installs_the_manifest_and_the_initial_leaf_root() {
         )
         .await
         .expect("scan root");
-    assert_eq!(root.items().len(), 1);
+    assert_eq!(root.items().len(), 2);
 
-    // Schema with a non-Tree-Key field persists Header and Synopsis (2 keys).
+    // Schema with a non-Tree-Key field persists Header, Synopsis, and
+    // LeafCenter (3 keys).
     let with_non_tk = IndexManifest::new(
         IndexLifecycle::Active,
         id(8),
@@ -150,7 +152,7 @@ async fn creation_installs_the_manifest_and_the_initial_leaf_root() {
     .expect("valid manifest");
     let mut txn = write_txn(&backend, &with_non_tk).await;
     assert_eq!(
-        tree_manifest::create_tree(&mut txn, &key)
+        tree_manifest::create_tree(&mut txn, &key, &[0.0])
             .await
             .expect("create"),
         TreeCreation::Created
@@ -182,7 +184,7 @@ async fn creation_installs_the_manifest_and_the_initial_leaf_root() {
         )
         .await
         .expect("scan root");
-    assert_eq!(root.items().len(), 2);
+    assert_eq!(root.items().len(), 3);
 }
 
 #[tokio::test]
@@ -251,7 +253,7 @@ async fn near_exhaustion_reserves_the_final_suffix_then_reports_exhaustion() {
 
     {
         let mut txn = write_txn(&backend, &manifest).await;
-        tree_manifest::create_tree(&mut txn, &key)
+        tree_manifest::create_tree(&mut txn, &key, &[0.0])
             .await
             .expect("create");
         txn.put(
@@ -298,7 +300,7 @@ async fn reservation_rejects_missing_trees_and_zero_counts() {
 
     {
         let mut txn = write_txn(&backend, &manifest).await;
-        tree_manifest::create_tree(&mut txn, &key)
+        tree_manifest::create_tree(&mut txn, &key, &[0.0])
             .await
             .expect("create");
         txn.commit().await.expect("commit");
@@ -333,7 +335,7 @@ async fn concurrent_creation_installs_exactly_one_tree() {
             tokio::spawn(async move {
                 loop {
                     let mut txn = write_txn(&backend, &manifest).await;
-                    let outcome = tree_manifest::create_tree(&mut txn, &key)
+                    let outcome = tree_manifest::create_tree(&mut txn, &key, &[0.0])
                         .await
                         .expect("create");
                     match txn.commit().await {
@@ -372,7 +374,7 @@ async fn concurrent_reservations_partition_the_keyspace() {
 
     {
         let mut txn = write_txn(&backend, &manifest).await;
-        tree_manifest::create_tree(&mut txn, &key)
+        tree_manifest::create_tree(&mut txn, &key, &[0.0])
             .await
             .expect("create");
         txn.commit().await.expect("commit");
@@ -435,7 +437,7 @@ async fn corruption_fails_closed_on_directory_reads() {
 
     {
         let mut txn = write_txn(&backend, &manifest).await;
-        tree_manifest::create_tree(&mut txn, &key)
+        tree_manifest::create_tree(&mut txn, &key, &[0.0])
             .await
             .expect("create");
         txn.commit().await.expect("commit");
@@ -467,7 +469,7 @@ async fn a_wrong_value_kind_at_the_directory_key_is_corruption() {
     let key = tree_key(1);
 
     let mut txn = write_txn(&backend, &manifest).await;
-    tree_manifest::create_tree(&mut txn, &key)
+    tree_manifest::create_tree(&mut txn, &key, &[0.0])
         .await
         .expect("create");
     txn.commit().await.expect("commit");

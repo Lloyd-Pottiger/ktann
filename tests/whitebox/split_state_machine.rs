@@ -124,10 +124,14 @@ async fn read_raw_drain_candidate<T: WriteTxn>(
             .pop()
             .flatten()
             .expect("candidate exists");
+    let routing = topology::read_routing_vector(txn, &id)
+        .await
+        .expect("routing vector");
     topology::RawLeafDrainEntry {
         record_id: id,
         raw_leaf_entry,
         target,
+        routing,
     }
 }
 
@@ -533,7 +537,7 @@ async fn non_root_internal_split_moves_child_entries() {
     {
         let k = TreeKeys::new(&manifest, &key);
         let mut txn = write_txn(&backend, &manifest).await;
-        tree_manifest::create_tree(&mut txn, &key)
+        tree_manifest::create_tree(&mut txn, &key, &vec![0.0; manifest.config().dimension()])
             .await
             .expect("create tree");
         // Reserve the fixture's Partition Keys so the split allocates fresh
@@ -1483,7 +1487,9 @@ async fn drain_moves_bounded_batches_and_refreshes_target_authority() {
         let entry = leaf_entry_of(&backend, &manifest, &key, location.leaf(), id)
             .await
             .expect("entry");
-        assert_eq!(&entry, &before[id], "RaBitQ payload copied verbatim");
+        // Fields move verbatim; the code is re-encoded for the target's
+        // center (checked by `assert_searchable` and verify).
+        assert_eq!(entry.fields(), before[id].fields(), "fields moved verbatim");
     }
     assert_searchable(&backend, &manifest, &key, &records).await;
     runtime.shutdown().await.expect("shutdown");
@@ -1626,15 +1632,18 @@ async fn leaf_relocation_rejects_duplicate_batch_entries() {
     let slots = topology::read_raw_leaf_drain_candidates(&mut txn, &key, pk(1), &ids)
         .await
         .expect("read raw candidates");
-    let moves: Vec<_> = ids
-        .into_iter()
-        .zip(slots)
-        .map(|(record_id, raw)| topology::RawLeafDrainEntry {
+    let mut moves = Vec::new();
+    for (record_id, raw) in ids.into_iter().zip(slots) {
+        let routing = topology::read_routing_vector(&mut txn, &record_id)
+            .await
+            .expect("routing vector");
+        moves.push(topology::RawLeafDrainEntry {
             record_id,
             raw_leaf_entry: raw.expect("entry exists"),
             target: pk(3),
-        })
-        .collect();
+            routing,
+        });
+    }
     let error = relocate_split_leaf(&mut txn, &manifest, &key, pk(1), moves)
         .await
         .expect_err("duplicate batch record");
@@ -1742,26 +1751,12 @@ async fn concurrent_foreground_insert_and_split_drain_commit_without_conflict() 
     let mut records = seed_records(&index, 1, 6).await;
     expose_split_targets(&backend, &manifest, &key, pk(1)).await;
 
-    // Read sample vector and RaBitQ bytes before opening the drain transaction.
-    let (sample_entry, sample_vec) = {
+    // Read a sample vector before opening the drain transaction.
+    let sample_vec = {
         let mut read = read_txn(&backend, &manifest).await;
-        let index_id = manifest.logical_index_id();
-        let entry = match read
-            .get(LogicalKey::LeafEntry {
-                index: index_id,
-                tree_key: key.clone(),
-                partition: pk(1),
-                id: rid(0),
-            })
-            .await
-            .expect("get leaf entry")
-        {
-            Some(PersistentValue::LeafEntry(entry)) => entry,
-            other => panic!("expected leaf entry, got {other:?}"),
-        };
         let record = match read
             .get(LogicalKey::Record {
-                index: index_id,
+                index: manifest.logical_index_id(),
                 id: rid(0),
             })
             .await
@@ -1770,7 +1765,7 @@ async fn concurrent_foreground_insert_and_split_drain_commit_without_conflict() 
             Some(PersistentValue::VectorRecord(record)) => record,
             other => panic!("expected vector record, got {other:?}"),
         };
-        (entry, record.vector().to_vec())
+        record.vector().to_vec()
     };
 
     // Open a drain transaction moving record 0 from pk(1) to pk(2).
@@ -1784,10 +1779,14 @@ async fn concurrent_foreground_insert_and_split_drain_commit_without_conflict() 
     // directly into the same ReceivingSplit target pk(2).
     let new_id = rid(99);
     let new_record = VectorRecord::new(sample_vec.clone(), vec![Value::I64(1), Value::I64(99)]);
-    let new_entry = LeafEntry::new(vec![Value::I64(99)], sample_entry.rabitq().clone());
     let target_loc = RecordLocation::new(key.clone(), pk(2));
     {
         let mut fg_txn = write_txn(&backend, &manifest).await;
+        // Encode against the ReceivingSplit target's own center.
+        let new_entry =
+            topology::leaf_entry_for(&mut fg_txn, &key, pk(2), vec![Value::I64(99)], &sample_vec)
+                .await
+                .expect("target leaf entry");
         let mut deferred = fg_txn.mutations();
         insert_one_record(
             &mut fg_txn,
@@ -1957,16 +1956,18 @@ async fn batched_exposure_and_leaf_relocation_bound_backend_calls() {
         let slots = topology::read_raw_leaf_drain_candidates(&mut txn, &key, pk(1), &ids)
             .await
             .expect("read raw candidates");
-        let moves: Vec<_> = ids
-            .into_iter()
-            .enumerate()
-            .zip(slots)
-            .map(|((n, record_id), raw)| topology::RawLeafDrainEntry {
+        let mut moves = Vec::new();
+        for ((n, record_id), raw) in ids.into_iter().enumerate().zip(slots) {
+            let routing = topology::read_routing_vector(&mut txn, &record_id)
+                .await
+                .expect("routing vector");
+            moves.push(topology::RawLeafDrainEntry {
                 record_id,
                 raw_leaf_entry: raw.expect("entry exists"),
                 target: if n % 2 == 0 { pk(2) } else { pk(3) },
-            })
-            .collect();
+                routing,
+            });
+        }
         let moved = relocate_split_leaf(&mut txn, &manifest, &key, pk(1), moves)
             .await
             .expect("relocate");

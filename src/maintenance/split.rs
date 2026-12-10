@@ -15,6 +15,8 @@
 //! Two-phase dynamic draining, key warming, and `remaining == 0` finalization
 //! chaining are shared with [`super::merge`] via `super::drain`.
 
+use std::sync::Arc;
+
 use bytes::Bytes;
 
 use crate::api::{Error, ErrorKind, PartitionKey, Result};
@@ -190,6 +192,7 @@ async fn split_leaf_start<B: Backend>(
         snapshot_epoch: trained.snapshot_epoch,
         entries: &trained.entries,
         assign_left: &trained.assign_left,
+        routings: &trained.routings,
         target_synopses: target_synopses.as_ref(),
         source_removal: topology::SourceRemoval::for_capabilities(backend.capabilities()),
     };
@@ -364,18 +367,21 @@ async fn drain_observed<B: Backend>(
         DrainBatch::Leaf(ids) => {
             let (left_header, right_header) = take_required_pair(&mut meta_values, expect_header)?;
             let mut distances = Vec::with_capacity(ids.len());
+            let mut routings = Vec::with_capacity(ids.len() * dim);
             drain::for_each_leaf_routing_vector(&mut read, manifest, ids.iter(), |_, routing| {
                 let left_distance =
                     kernel.placement_distance_validated(left_centroid.components(), routing);
                 let right_distance =
                     kernel.placement_distance_validated(right_centroid.components(), routing);
                 distances.push((left_distance, right_distance));
+                routings.extend_from_slice(routing);
                 Ok(())
             })
             .await?;
             SplitDrainBatch::Leaf {
                 ids,
                 distances,
+                routings,
                 fg_counts: [left_header.entry_count(), right_header.entry_count()],
             }
         }
@@ -436,6 +442,9 @@ enum SplitDrainBatch {
     Leaf {
         ids: Vec<Bytes>,
         distances: Vec<(f64, f64)>,
+        /// Row-major snapshot routing vectors aligned with `ids`, used to
+        /// re-encode each moved entry against its target's `LeafCenter`.
+        routings: Vec<f32>,
         /// Snapshot foreground `Header` counts for `SplitBalance` hints
         /// (avoiding an extra plain `Header` RTT inside the write txn).
         fg_counts: [u32; 2],
@@ -510,6 +519,7 @@ async fn drain_attempt<T: WriteTxn>(
         SplitDrainBatch::Leaf {
             ids,
             distances,
+            routings,
             fg_counts,
         } => {
             let mut drain_values = txn
@@ -538,8 +548,12 @@ async fn drain_attempt<T: WriteTxn>(
             let raw_entries =
                 topology::read_raw_leaf_drain_candidates(txn, tree_key, source, ids).await?;
             let mut entries = Vec::with_capacity(ids.len());
-            for ((id, &(left_distance, right_distance)), maybe_raw) in
-                ids.iter().zip(distances).zip(raw_entries)
+            let dim = manifest.config().dimension();
+            for (((id, &(left_distance, right_distance)), maybe_raw), routing) in ids
+                .iter()
+                .zip(distances)
+                .zip(raw_entries)
+                .zip(routings.chunks_exact(dim))
             {
                 if let Some(raw_leaf_entry) = maybe_raw {
                     let target =
@@ -548,6 +562,7 @@ async fn drain_attempt<T: WriteTxn>(
                         record_id: id.clone(),
                         raw_leaf_entry,
                         target,
+                        routing: Arc::from(routing),
                     });
                 }
             }

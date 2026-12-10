@@ -5,6 +5,7 @@
 //! high-water mark; allocated Partition Keys are never shared or reused.
 
 use crate::api::{Error, ErrorKind, PartitionKey, Result};
+use crate::search::rabitq::LeafCenter;
 #[cfg(any(test, feature = "test-support"))]
 use crate::storage::ReadLogicalTxn;
 use crate::storage::WriteLogicalTxn;
@@ -13,8 +14,8 @@ use crate::storage::backend::ReadOps;
 use crate::storage::backend::WriteTxn;
 use crate::storage::keys::{LogicalKey, TreeKey};
 use crate::storage::values::{
-    IndexManifest, PartitionHeader, PartitionSynopsis, PartitionTransition, PersistentValue,
-    TreeManifest, expect_tree_manifest,
+    IndexManifest, LeafCenterValue, PartitionHeader, PartitionSynopsis, PartitionTransition,
+    PersistentValue, TreeManifest, expect_tree_manifest,
 };
 
 /// The outcome of lazily creating one Tree Key's tree.
@@ -72,15 +73,22 @@ pub async fn read_tree_manifest<T: ReadOps>(
 ///
 /// The commit installs the Tree Manifest with stable root Partition Key 1 and
 /// high-water mark 1, the root Header (level 1, zero entries, epoch zero,
-/// `parent_hint = None`, `Ready`), and the canonical empty Synopsis when the
-/// schema tracks synopses. When another transaction already created the tree
+/// `parent_hint = None`, `Ready`), the root leaf's immutable `LeafCenter`
+/// quantized from `center` (a preprocessed rotated vector, typically the
+/// first vector routed into the new tree), and the canonical empty Synopsis
+/// when the schema tracks synopses. When another transaction already created the tree
 /// this call returns [`TreeCreation::AlreadyExists`] without changing any
 /// committed value.
 pub async fn create_tree<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
     tree_key: &TreeKey,
+    center: &[f32],
 ) -> Result<TreeCreation> {
     let manifest = txn.require_manifest()?;
+    if center.len() != manifest.config().dimension() {
+        return Err(Error::invalid_argument());
+    }
+    let center = LeafCenter::quantize(center)?;
     let index = manifest.logical_index_id();
     let root = partition_key(1)?;
     let manifest_key = LogicalKey::TreeManifest {
@@ -109,6 +117,14 @@ pub async fn create_tree<T: WriteTxn>(
             None,
             PartitionTransition::Ready,
         )?),
+    )?;
+    mutations.put(
+        LogicalKey::LeafCenter {
+            index,
+            tree_key: tree_key.clone(),
+            partition: root,
+        },
+        PersistentValue::LeafCenter(LeafCenterValue::new(center)),
     )?;
     if manifest.has_synopsis() {
         mutations.put(
