@@ -70,7 +70,8 @@ pub(crate) fn child_code_digest_u128(
     hasher.digest128()
 }
 
-/// Computes [`child_code_digest_u128`] for one child's routing model.
+/// Computes the homomorphic `child_digest` contribution of one child's
+/// routing model (its Partition Key, centroid code bytes, and dispersion).
 #[must_use]
 pub fn child_entry_digest_u128(child: PartitionKey, model: &PartitionCentroid) -> u128 {
     child_code_digest_u128(child, model.code().code_ref(), model.dispersion())
