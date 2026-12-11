@@ -9,7 +9,7 @@ in shared `Arc<InternalBody>` (which also shares cleanly across
 Because grouped write routing runs before any internal body changes are staged,
 all scanned Child Entries reflect committed snapshot data even if the later
 mutation aborts. Each consumer still reads its own transaction's snapshot
-Headers (and update-protects each selected leaf Header and incoming edge) so
+Headers (and update-protects each selected leaf Header) so
 cache hits never substitute for commit conflict protection, and disabled or
 oversized bodies fall back cleanly to the same bounded lockstep scan without
 cache installation. See

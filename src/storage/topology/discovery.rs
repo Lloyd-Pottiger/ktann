@@ -512,7 +512,6 @@ async fn level_bodies<R: LogicalReader>(
 /// fallback scan when all top-`K` descent candidates are non-`Ready` or above
 /// an optional entry-count ceiling (ADR 0008).
 pub(crate) struct LevelCandidate {
-    parent: PartitionKey,
     partition: PartitionKey,
     entry: ChildEntry,
     header: PartitionHeader,
@@ -522,11 +521,6 @@ impl LevelCandidate {
     /// Returns the candidate's Partition Key.
     pub(crate) const fn partition(&self) -> PartitionKey {
         self.partition
-    }
-
-    /// Returns the partition holding the candidate's incoming Child Entry.
-    pub(crate) const fn parent(&self) -> PartitionKey {
-        self.parent
     }
 
     /// Returns the candidate's immutable routing model.
@@ -582,7 +576,6 @@ pub(crate) async fn find_first_ready_peer<R: LogicalReader>(
             let entry =
                 expect_child_entry(Some(codec.decode(&key, raw_value)?))?.ok_or_else(corrupt)?;
             return Ok(Some(LevelCandidate {
-                parent,
                 partition: child,
                 entry,
                 header,
