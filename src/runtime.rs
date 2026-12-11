@@ -1337,7 +1337,7 @@ impl<B: Backend> Drop for OwnedAdmission<B> {
     }
 }
 
-fn check_control(options: &OperationOptions) -> Result<()> {
+pub(crate) fn check_control(options: &OperationOptions) -> Result<()> {
     if options
         .cancellation()
         .is_some_and(CancellationToken::is_cancelled)

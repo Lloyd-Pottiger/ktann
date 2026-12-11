@@ -68,9 +68,7 @@ async fn build(
         .start_bulk_build("routing", &input, construction_options())
         .await
         .unwrap();
-    let worker = BulkWorkerOptions::new();
-    job.run_worker(worker.clone()).await.unwrap();
-    let index = job.complete(worker).await.unwrap();
+    let index = job.complete(BulkWorkerOptions::new()).await.unwrap();
     assert_verified(&index, None).await;
     runtime
 }
@@ -106,9 +104,7 @@ pub(crate) async fn build_graph_bearing(
         .start_bulk_build("routing", &input, construction_options())
         .await
         .unwrap();
-    let worker = BulkWorkerOptions::new();
-    job.run_worker(worker.clone()).await.unwrap();
-    let index = job.complete(worker).await.unwrap();
+    let index = job.complete(BulkWorkerOptions::new()).await.unwrap();
     assert_verified(&index, None).await;
     runtime
 }

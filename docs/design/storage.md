@@ -328,15 +328,16 @@ Bulk Build binary files use `storage::FORMAT_VERSION = 1`:
     Version mismatch returns `UnsupportedFormat`; unknown kinds, checksum
     mismatches, truncation, or trailing bytes return `Corruption`.
 - **Stage Artifacts**: `KTANNBF`, big-endian `FORMAT_VERSION`, kind byte
-  (`3..`), the 32-byte SHA-256 Build Plan digest (the Build Plan's own artifact
-  carries zeros), the canonical routing key, an opaque body, and a trailing
-  8-byte big-endian `xxh3_64` over everything before it. Bodies are
+  (`3..=15`, one per `ArtifactKey` variant), the 32-byte SHA-256 Build Plan
+  digest (the Build Plan's own artifact carries zeros), the routing key's
+  big-endian `u32` fields, an opaque body, and a trailing 8-byte big-endian
+  `xxh3_64` over everything before it. Bodies are
   internal and change with `FORMAT_VERSION`; decoding follows the
   [artifact rules](bulk-build.md#41-stage-artifacts). The local driver's
   spill files reuse the same codecs under one attempt's private
   `ktann-bulk-*` directory.
-- **Writer Grant and Unit Receipt**: canonical big-endian encodings with
-  `FORMAT_VERSION` and kind bytes; receipts sort partition spans by
+- **Writer Grant and Unit Receipt**: the same frame with kind bytes `17` and
+  `16` and canonical big-endian bodies; receipts sort partition spans by
   `(Tree Key, first)` and Tree Manifests by Tree Key, and decoding rejects
   unsorted or duplicate entries.
 - **Homomorphic multiset digest (`LtHash`)**: eight `u64` lanes combined by

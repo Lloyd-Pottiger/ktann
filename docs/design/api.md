@@ -403,7 +403,6 @@ impl<B: Backend> BulkBuildJob<B> {
         plan: &BuildPlan,
         input: &InputSnapshot,
         scatter_unit: u32,
-        options: &BulkWorkerOptions,
     ) -> Result<Vec<StageArtifact>>;
     pub async fn merge_summaries(
         &self,
@@ -428,6 +427,7 @@ impl<B: Backend> BulkBuildJob<B> {
         plan: &BuildPlan,
         shard_map: &ShardMap,
         shard_summaries: Vec<StageArtifact>,
+        options: &BulkWorkerOptions,
     ) -> Result<UnitPlan>;
 
     // Epoch, emission, and publication.
@@ -448,26 +448,29 @@ impl<B: Backend> BulkBuildJob<B> {
 pub struct StageArtifact { /* private */ }
 impl StageArtifact {
     pub fn key(&self) -> ArtifactKey;
-    pub fn as_bytes(&self) -> &[u8];
+    pub fn as_bytes(&self) -> &Bytes;
     pub fn from_bytes(bytes: Bytes) -> Result<Self>; // header and checksum only
 }
 
 #[non_exhaustive]
 pub enum ArtifactKey {
+    BuildPlan,
     ScatterRows { scatter: u32, shard: u32 },
     ScatterIds { scatter: u32, bucket: u32 },
     ScatterSummary,
+    ShardMap,
     ShardState { shard: u32 },
     ShardCenters { shard: u32 },
     ShardLocations { shard: u32, bucket: u32 },
     ShardSummary,
+    UnitPlan,
     LeafParents { shard: u32 },
     Level2 { tree: u32, group: u32 },
     Level2Parents { tree: u32 },
 }
 
-/// `BuildPlan`, `ShardMap`, and `UnitPlan` share this shape; each wraps one
-/// barrier artifact.
+/// `BuildPlan`, `ShardMap`, and `UnitPlan` each wrap one barrier artifact and are cheap
+/// to clone.
 impl BuildPlan {
     pub fn digest(&self) -> [u8; 32];
     pub fn scatter_units(&self) -> u32;
@@ -478,11 +481,16 @@ impl ShardMap {
     /// Destination shard whose `leaves` call consumes a `ScatterRows` key.
     pub fn route(&self, key: &ArtifactKey) -> Option<u32>;
     pub fn leaf_shards(&self) -> impl Iterator<Item = u32> + '_;
+    pub fn to_artifact(&self) -> StageArtifact;
+    pub fn from_artifact(artifact: StageArtifact) -> Result<Self>;
 }
 impl UnitPlan {
+    pub fn digest(&self) -> [u8; 32];
     pub fn units(&self) -> &[UnitSpec];
     /// Units that consume an artifact (scatter, leaves, or unit output).
-    pub fn consumers(&self, key: &ArtifactKey) -> impl Iterator<Item = u32> + '_;
+    pub fn consumers(&self, key: &ArtifactKey) -> Vec<u32>;
+    pub fn to_artifact(&self) -> StageArtifact;
+    pub fn from_artifact(artifact: StageArtifact) -> Result<Self>;
 }
 
 pub struct UnitSpec { pub id: u32, pub wave: u8, pub kind: UnitKind }
@@ -502,10 +510,12 @@ pub enum UnitKind {
 pub struct WriterGrant { /* epoch, writer_token, unit_plan digest */ }
 impl WriterGrant {
     pub fn epoch(&self) -> u64;
+    pub fn unit_plan(&self) -> [u8; 32];
     pub fn to_bytes(&self) -> Bytes;
     pub fn from_bytes(bytes: &[u8]) -> Result<Self>;
 }
 
+#[non_exhaustive]
 pub struct UnitOutput {
     pub receipt: UnitReceipt,
     pub artifacts: Vec<StageArtifact>,
@@ -520,22 +530,22 @@ pub struct UnitReceipt {
     pub records: u64,
     pub leaf_entries: u64,
     pub kvs: u64,
-    pub partitions: Vec<PartitionSpan>,
-    pub tree_manifests: Vec<(TreeKey, PartitionKey)>,
-    pub location_digest: MultisetDigest,
-    pub entry_digest: MultisetDigest,
-    pub partition_digest: MultisetDigest,
-    pub child_digest: MultisetDigest,
+    pub partitions: Vec<PartitionSpan>,          // sorted by (tree_key, first)
+    pub tree_manifests: Vec<(Bytes, PartitionKey)>, // sorted by encoded Tree Key
+    pub location_digest: LtHash,
+    pub entry_digest: LtHash,
+    pub partition_digest: LtHash,
+    pub child_digest: LtHash,
 }
 
 pub struct PartitionSpan {
-    pub tree_key: TreeKey,
+    pub tree_key: Bytes, // encoded Tree Key
     pub first: PartitionKey,
     pub last: PartitionKey,
 }
 
-/// 512-bit `LtHash` value (eight wrapping `u64` lanes).
-pub struct MultisetDigest(pub [u64; 8]);
+/// 512-bit multiset digest (eight wrapping `u64` lanes): `lanes()`, `from_lanes()`.
+pub struct LtHash { /* private */ }
 ```
 
 `start_bulk_build`, `open_bulk_build`, `status`, `complete`, and `abort` also
@@ -555,7 +565,8 @@ or plan's artifacts, a grant of another plan, an unknown unit or shard) return
 - **`BulkWorkerOptions`** (`new()` / `Default`): execution bounds for one
   driver or primitive call, with validated consuming builders and read-only
   getters. `plan` pins `memory_bytes` into the Build Plan; later calls use the
-  pinned value:
+  pinned value, and `run_unit` also uses `memory_bytes` to size Records
+  sub-batches:
 
 | Setting | Default | Validation / contract |
 | --- | --- | --- |

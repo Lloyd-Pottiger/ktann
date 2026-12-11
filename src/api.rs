@@ -17,7 +17,7 @@ mod search;
 mod verify;
 
 pub use bulk::{
-    BulkBuildJob, BulkBuildOptions, BulkBuildReport, BulkBuildStatus, BulkWorkerOptions,
+    BulkBuildJob, BulkBuildOptions, BulkBuildReport, BulkBuildStatus, BulkWorkerOptions, UnitOutput,
 };
 pub use config::{IndexConfig, LocalGraphConfig, RuntimeConfig};
 pub(crate) use config::{MAX_DIMENSION, MAX_PARTITION_ENTRIES};

@@ -227,11 +227,14 @@ any. `ShardMap::route` and `UnitPlan::consumers` map every artifact key to the
 calls that consume it, so an engine shuffles artifacts by key without knowing
 their content. A consumer orders its inputs by routing key, accepts exact
 duplicates once, rejects two different artifacts with one key as
-`Corruption`, and rejects missing inputs by checking the expected row, ID,
-leaf, or node counts recorded in `ShardMap`/`UnitPlan`.
+`Corruption`, and rejects missing inputs before any write: `leaves` and
+Records units compare row and Record-ID counts with the `ShardMap` and
+`UnitPlan`, and other units require every input key the `UnitPlan` routes to
+them.
 
 Workers open the `InputSnapshot` themselves (any mount path) and the primitive
 checks its `InputManifest` against the reservation. Scatter and Records read it.
+Scatter validates keys and values against the job backend's hard limits.
 
 ### 4.2 Deterministic Unit Plan
 
@@ -453,16 +456,22 @@ fragments that the engine moves.
 
 ## 7. Verification
 
+- `src/bulk/{artifact,receipt}.rs` unit tests: artifact and receipt codecs
+  (tamper, version, and noncanonical rejection) and every publication
+  equation against forged receipt sets.
 - `tests/bulk_build/artifacts.rs`: segmented `InputSnapshot` rollover, restart
-  reopen, quota enforcement, frame/segment digest tamper rejection, format
-  version checks, and Stage Artifact version, checksum, plan, and duplicate
-  rejection.
-- `tests/bulk_build/distributed.rs`: a reference driver of concurrent workers
-  with separate Runtimes over one backend that exchange only artifact bytes,
-  grants, and receipts. It builds the same KV bytes as `complete` with
-  different per-worker parallelism; survives duplicated, retried, and
-  cancelled units and lost receipts; fences an old-epoch writer; and rejects,
-  before `Active`, receipts with overlapping Record IDs (with matching
+  reopen, quota enforcement, frame/segment digest tamper rejection, and format
+  version checks.
+- `tests/bulk_build/distributed.rs` with the reference engine in
+  `tests/support/bulk_driver.rs` (concurrent workers with separate Runtimes
+  over one backend that exchange only artifact, grant, and receipt bytes):
+  byte-identical serving KVs to `complete` for light and grouped heavy trees
+  across workers of different parallelism with duplicated and interrupted
+  units; lost receipts blocking publication until units re-run; a new claim
+  clearing an old epoch and fencing its writers; a foreign Unit Plan refused
+  before writing; misrouted, missing, double-counted, conflicting, tampered,
+  and foreign-version artifacts rejected without failing the build; and, before
+  `Active`, receipts with a Record ID claimed twice (with balanced counts and
   digests), overlapping Partition Keys, missing or duplicate `ROOT`, stale
   `high_water`, another epoch or Unit Plan, conflicting duplicates, or missing
   units.
@@ -473,4 +482,5 @@ fragments that the engine moves.
   cancellation, graph publication and serving, MIPS geometry, filtered
   multi-level routing, and abort.
 - `tests/support/bulk_load_adapter.rs`: shared RocksDB and FoundationDB durable
-  reopen, completion, `Index::verify`, and spill-directory removal.
+  reopen of a claimed epoch, idempotent unit re-runs, receipt publication,
+  `Index::verify`, and spill-directory removal.

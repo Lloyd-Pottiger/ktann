@@ -1238,13 +1238,11 @@ fn building_manifest_and_reserved_build_state_have_canonical_bytes() {
     expected.extend_from_slice(&input_bytes);
     expected.extend_from_slice(&8_u64.to_be_bytes());
     expected.push(4); // default refinement_rounds = 4
-    expected.push(0); // phase = Preparing
     expected.extend_from_slice(&0_u64.to_be_bytes()); // epoch = 0 (reserved)
     expected.extend_from_slice(&[0_u8; 32]); // writer_token = zero
+    expected.extend_from_slice(&[0_u8; 32]); // unit_plan = zero
+    expected.extend_from_slice(&0_u32.to_be_bytes()); // units = 0
     expected.push(0); // failure = None
-    for n in [0_u64, 0, 0, 0] {
-        expected.extend_from_slice(&n.to_be_bytes());
-    }
     assert_eq!(bytes.as_slice(), expected.as_slice());
     assert_eq!(decode(codec, &key, &bytes).unwrap(), value);
     for end in 0..bytes.len() {
@@ -1256,11 +1254,13 @@ fn building_manifest_and_reserved_build_state_have_canonical_bytes() {
     let mut invalid = bytes.to_vec();
     invalid[5] = b'x'; // relative path must fail closed
     assert_corrupt(decode(codec, &key, &invalid));
-    // Reserved state (epoch = 0) must stay `Preparing` with a zero writer token.
-    let phase_offset = 1 + 4 + 7 + 4 + 90 + 8 + 1;
-    let mut reserved_loading = bytes.to_vec();
-    reserved_loading[phase_offset] = 1;
-    assert_corrupt(decode(codec, &key, &reserved_loading));
+    // Reserved state (epoch = 0) keeps a zero writer token, Unit Plan, and unit count.
+    let token_offset = 1 + 4 + 7 + 4 + 90 + 8 + 1 + 8;
+    for offset in [token_offset, token_offset + 32, token_offset + 64 + 3] {
+        let mut reserved_claimed = bytes.to_vec();
+        reserved_claimed[offset] = 1;
+        assert_corrupt(decode(codec, &key, &reserved_claimed));
+    }
     // All valid refinement_rounds (0..=5) round-trip canonically; >= 6 fails closed as Corruption.
     for rounds in 0..=5_u8 {
         let opts = BulkBuildOptions::new()
@@ -1299,17 +1299,14 @@ fn claimed_build_state_golden_and_malformed_values() {
     s_golden.extend_from_slice(&input_bytes);
     s_golden.extend_from_slice(&8_u64.to_be_bytes());
     s_golden.push(0); // refinement_rounds = 0 (disabled)
-    let phase_offset = s_golden.len();
-    s_golden.push(2); // Loaded
     let epoch_offset = s_golden.len();
     s_golden.extend_from_slice(&1_u64.to_be_bytes()); // epoch
     let writer_token_offset = s_golden.len();
     s_golden.extend_from_slice(&[2_u8; 32]); // writer_token
+    s_golden.extend_from_slice(&[3_u8; 32]); // unit_plan
+    s_golden.extend_from_slice(&19_u32.to_be_bytes()); // units
     let failure_offset = s_golden.len();
     s_golden.push(0); // failure = None
-    for n in [19_u64, 42, 1, 3] {
-        s_golden.extend_from_slice(&n.to_be_bytes());
-    }
     let svalue = codec.decode(&skey, Bytes::from(s_golden.clone())).unwrap();
     assert_eq!(codec.encode(&svalue).unwrap(), s_golden);
     for length in 0..s_golden.len() {
@@ -1319,24 +1316,22 @@ fn claimed_build_state_golden_and_malformed_values() {
                 .is_err()
         );
     }
-    let mut loading = s_golden.clone();
-    loading[phase_offset] = 1;
-    let loading_value = codec.decode(&skey, Bytes::from(loading.clone())).unwrap();
-    assert_eq!(codec.encode(&loading_value).unwrap(), loading);
-    // A claimed epoch is never `Preparing`, and phase `3` (retired) or above fails closed.
-    for phase in [0_u8, 3, 4] {
-        let mut bad_phase = s_golden.clone();
-        bad_phase[phase_offset] = phase;
-        assert!(codec.decode(&skey, Bytes::from(bad_phase)).is_err());
-    }
-    let mut zero_epoch_loaded = s_golden.clone();
-    zero_epoch_loaded[epoch_offset..epoch_offset + 8].fill(0);
-    assert!(codec.decode(&skey, Bytes::from(zero_epoch_loaded)).is_err());
-    let mut zero_writer_when_loaded = s_golden.clone();
-    zero_writer_when_loaded[writer_token_offset..writer_token_offset + 32].fill(0);
+    let mut failed = s_golden.clone();
+    failed[failure_offset] = 7;
+    let failed_value = codec.decode(&skey, Bytes::from(failed.clone())).unwrap();
+    assert_eq!(codec.encode(&failed_value).unwrap(), failed);
+    let mut zero_epoch_claimed = s_golden.clone();
+    zero_epoch_claimed[epoch_offset..epoch_offset + 8].fill(0);
     assert!(
         codec
-            .decode(&skey, Bytes::from(zero_writer_when_loaded))
+            .decode(&skey, Bytes::from(zero_epoch_claimed))
+            .is_err()
+    );
+    let mut zero_writer_when_claimed = s_golden.clone();
+    zero_writer_when_claimed[writer_token_offset..writer_token_offset + 32].fill(0);
+    assert!(
+        codec
+            .decode(&skey, Bytes::from(zero_writer_when_claimed))
             .is_err()
     );
     let mut bad_failure = s_golden.clone();

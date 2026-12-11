@@ -56,6 +56,18 @@ impl LtHash {
         Self::hash_fast(DOMAIN_EDGE, &[tree_key, &pk_bytes, centroid_bytes])
     }
 
+    /// Returns the eight wrapping `u64` lanes.
+    #[must_use]
+    pub const fn lanes(self) -> [u64; 8] {
+        self.0
+    }
+
+    /// Rebuilds a digest from [`Self::lanes`].
+    #[must_use]
+    pub const fn from_lanes(lanes: [u64; 8]) -> Self {
+        Self(lanes)
+    }
+
     /// Combines another multiset digest in-place.
     pub fn add_assign(&mut self, other: Self) {
         for (dst, src) in self.0.iter_mut().zip(other.0) {

@@ -8,8 +8,11 @@
 mod support;
 
 mod artifacts;
+#[path = "../support/bulk_driver.rs"]
+mod bulk_driver;
 mod common;
 mod complete;
+mod distributed;
 mod graphs;
 mod load;
 mod mips;

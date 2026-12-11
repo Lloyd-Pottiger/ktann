@@ -11,7 +11,7 @@ coverage even when their setup looks similar.
 | Binary | Responsibility |
 | --- | --- |
 | `tests/public_api/` | Public `Runtime` / `Index` contracts: API validation, lifecycle, reads, mutations, retries, search, `verify` |
-| `tests/bulk_build/` | `InputSnapshot` artifacts (`artifacts`) and sharded Bulk Build serving (`parity`, `complete`, `graphs`, `load`, `mips`, `routing`, `routing_verify`) |
+| `tests/bulk_build/` | `InputSnapshot` artifacts (`artifacts`), sharded Bulk Build serving (`parity`, `complete`, `graphs`, `load`, `mips`, `routing`, `routing_verify`), and the reference external-engine driver ([`support/bulk_driver.rs`](support/bulk_driver.rs)) with adversarial receipts (`distributed`) |
 | `tests/runtime_ops/` | Concurrency, demand-driven maintenance scheduling & `MaintenanceHint` recovery |
 | `tests/observability.rs` | Privacy-safe metrics/tracing redaction and metric contracts (isolated process for global recorder) |
 | `tests/whitebox/` | `MemoryBackend`-backed internal contracts: storage operations, manifests, membership, split/merge state machines, local graph maintenance |
