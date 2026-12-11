@@ -678,10 +678,9 @@ fn write_actor(
     write_options.set_sync(true);
     let mut transaction_options = OptimisticTransactionOptions::default();
     transaction_options.set_snapshot(true);
-    let Ok((transaction, writer)) = conflicts.begin(
-        || database.latest_sequence_number(),
-        || database.transaction_opt(&write_options, &transaction_options),
-    ) else {
+    let Ok((transaction, writer)) =
+        conflicts.begin(|| database.transaction_opt(&write_options, &transaction_options))
+    else {
         return;
     };
     let mut registration = WriterRegistration {
@@ -753,18 +752,12 @@ fn write_actor(
                 };
                 let batch = transaction.get_writebatch();
                 drop(transaction);
-                let result = conflicts.commit(
-                    writer,
-                    &protected,
-                    written,
-                    || database.latest_sequence_number(),
-                    || {
-                        start.begin()?;
-                        database
-                            .write_opt(batch, &write_options)
-                            .map_err(map_commit_error)
-                    },
-                );
+                let result = conflicts.commit(writer, &protected, written, || {
+                    start.begin()?;
+                    database
+                        .write_opt(batch, &write_options)
+                        .map_err(map_commit_error)
+                });
                 let _ = response.send(result);
                 return;
             }

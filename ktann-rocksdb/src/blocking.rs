@@ -262,9 +262,18 @@ impl BlockingPool {
     }
 
     /// Asynchronously waits until every admitted actor or blocking call finishes.
+    ///
+    /// Any number of callers may wait at once: the last release wakes every
+    /// registered waiter, and each waiter registers before checking the active
+    /// count so a release between the check and the wait is never missed.
     pub(crate) async fn wait_for_idle(&self) {
-        while self.state.active.load(Ordering::Acquire) != 0 {
-            self.state.idle.notified().await;
+        loop {
+            let mut notified = std::pin::pin!(self.state.idle.notified());
+            notified.as_mut().enable();
+            if self.state.active.load(Ordering::Acquire) == 0 {
+                return;
+            }
+            notified.await;
         }
     }
 }
@@ -296,7 +305,7 @@ impl Drop for ActivePermit {
     fn drop(&mut self) {
         observe::blocking_held(self.admitted_at.elapsed());
         if self.state.active.fetch_sub(1, Ordering::AcqRel) == 1 {
-            self.state.idle.notify_one();
+            self.state.idle.notify_waiters();
         }
     }
 }
@@ -317,7 +326,7 @@ impl Drop for ReadPermit<'_> {
     fn drop(&mut self) {
         observe::blocking_held(self.admitted_at.elapsed());
         if self.state.active.fetch_sub(1, Ordering::AcqRel) == 1 {
-            self.state.idle.notify_one();
+            self.state.idle.notify_waiters();
         }
     }
 }
@@ -600,16 +609,24 @@ mod tests {
         drop(worker);
         started.await.expect("cleanup starts");
 
-        let mut shutdown = Box::pin(pool.wait_for_idle());
-        poll_fn(|context| match shutdown.as_mut().poll(context) {
-            Poll::Pending => Poll::Ready(()),
-            Poll::Ready(()) => panic!("shutdown completed before native cleanup"),
-        })
-        .await;
+        // `Backend::shutdown(&self)` may run from several tasks at once.
+        let mut shutdowns = [
+            Box::pin(pool.wait_for_idle()),
+            Box::pin(pool.wait_for_idle()),
+        ];
+        for shutdown in &mut shutdowns {
+            poll_fn(|context| match shutdown.as_mut().poll(context) {
+                Poll::Pending => Poll::Ready(()),
+                Poll::Ready(()) => panic!("shutdown completed before native cleanup"),
+            })
+            .await;
+        }
         gate.open();
-        tokio::time::timeout(Duration::from_secs(1), shutdown)
-            .await
-            .expect("shutdown completes after native cleanup");
+        for shutdown in shutdowns {
+            tokio::time::timeout(Duration::from_secs(1), shutdown)
+                .await
+                .expect("every shutdown completes after native cleanup");
+        }
     }
 
     #[test]
