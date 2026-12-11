@@ -2516,15 +2516,18 @@ fn hnsw_internal_cache_lookup_records_single_metric_per_visit() {
         (hits, misses)
     };
 
+    // Each parent holds GRAPH_MIN_NODES = 1024 children. Beam 4 routes both
+    // parents through their graphs (1024 >= 8 * max(4, 8)); beam 256 routes them
+    // Exact through the body path (1024 < 8 * 256). The root has no graph.
     let warm = PartitionCache::new(16 << 20);
-    // Cold beam=4 < 64: 1 root + 2 HNSW internals -> 3 misses.
+    // Cold graph routing: 1 root + 2 graph parents -> 3 misses.
     assert_eq!(run_pass(&warm, 64, 4), (0, 3));
-    // Warm beam=4 < 64: 1 root + 2 HNSW internals -> 3 hits.
+    // Warm graph routing: 1 root + 2 graph parents -> 3 hits.
     assert_eq!(run_pass(&warm, 64, 4), (3, 0));
-    // Warm beam=128 >= 64 via route_search_graph -> 3 hits.
-    assert_eq!(run_pass(&warm, 256, 128), (3, 0));
-    // Cold beam=128 >= 64 fallthrough must not double-count internal cache misses.
-    assert_eq!(run_pass(&PartitionCache::new(16 << 20), 256, 128), (0, 3));
+    // Exact body path reuses the cached graph bodies -> 3 hits.
+    assert_eq!(run_pass(&warm, 512, 256), (3, 0));
+    // A cold Exact body path loads misses without a second cache probe.
+    assert_eq!(run_pass(&PartitionCache::new(16 << 20), 512, 256), (0, 3));
 }
 
 #[tokio::test]
@@ -2608,19 +2611,19 @@ async fn traversal_tags_leaf_provenance_in_every_leaf_state() {
     // records share the epoch-validated record cache like a `Ready` leaf's.
     assert_eq!(
         m1.leaf_ref(),
-        Some(LeafRef {
+        LeafRef {
             tree: 0,
             partition: pk(2),
             epoch: 0,
-        })
+        }
     );
     assert_eq!(
         m2.leaf_ref(),
-        Some(LeafRef {
+        LeafRef {
             tree: 0,
             partition: pk(3),
             epoch: 0,
-        })
+        }
     );
 }
 
@@ -2699,7 +2702,7 @@ fn multi_parent_cold_graph_wave_batches_descriptors_scans_and_respects_bounds() 
             let key = CacheKey::new(id(1), tree.clone(), pk(parent_pk), PartitionKind::Internal);
             assert!(
                 corrupt_cache
-                    .lookup_batch(&[(key.as_ref(), 0)])
+                    .lookup_batch(1, |_| (key.as_ref(), 0))
                     .pop()
                     .flatten()
                     .is_none()

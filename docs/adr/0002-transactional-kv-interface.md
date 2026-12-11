@@ -30,33 +30,37 @@ WAL enabled, and synchronous commits. Its native optimistic validation also
 aborts blind write-write overlap, so the adapter uses the native transaction
 only as its read-your-writes buffer, validates protected keys against its own
 bounded commit history, and publishes the buffered batch itself; adds are
-merge operands. Synchronous
-FFI calls run on permit-bounded dedicated native transaction actors;
-no native object, iterator, or borrowed value crosses into an async task and no
-unsafe lifetime erasure is introduced. Transactional DeleteRange is
+merge operands. Synchronous FFI calls are permit-bounded, and no unsafe
+lifetime erasure is introduced. Transactional DeleteRange is
 unavailable, so RocksDB uses paged point deletes. FoundationDB uses one native
 transactional range clear for an entire dropped index because its affected-data
 accounting charges the range boundaries rather than the data inside the cleared
 range.
 
-KTANN explicitly targets Tokio. The RocksDB adapter supports both current-thread
-and multi-thread runtimes because async tasks communicate with dedicated actors
-through capacity-one channels instead of calling `block_in_place`. One permit
-is acquired before a snapshot or write transaction actor starts and is released
-only after that actor destroys its native state. All ordinary calls, commit,
+KTANN explicitly targets Tokio, and the RocksDB adapter supports both
+current-thread and multi-thread runtimes. One public per-adapter limit bounds
+concurrent native work: live write transactions plus in-flight native read
+calls. A read transaction owns its immutable native snapshot directly, whose
+creation only records a sequence number, and acquires a permit only around
+each synchronous native read. That call runs under `block_in_place` on a
+multi-thread runtime and inline on a current-thread runtime, so no permit or
+thread is pinned across `.await`. A write transaction acquires one permit when
+it opens and releases it only after its native state is destroyed. Its native
+transaction lives in an actor on a lazily spawned, reusable worker thread; the
+pool never exceeds the limit, so that limit is the only native-thread
+authority, with no hidden dependency on Tokio's configurable blocking-pool
+capacity. The async handle talks to its actor through a capacity-one channel,
+which rejects unbounded work accumulation. All ordinary calls, commit,
 rollback, cancellation cleanup, and destruction reuse the same actor and never
 reacquire admission. Consequently, retaining the configured maximum number of
-transactions delays only another transaction open; it cannot prevent an
-existing transaction from making progress or releasing its permit. The actor
-model creates one dedicated OS thread per live transaction, bounded by public
-configuration, in exchange for safe lifetime ownership and nonblocking Drop on
-LocalSet, cancellation, panic, and runtime-shutdown paths. Dedicated threads
-avoid a hidden dependency on Tokio's configurable blocking-pool capacity; the
-public limit is the only actor-count authority. Each actor's bounded queue
-rejects unbounded work accumulation. Runtime calls the backend shutdown hook
-after foreground drain and waits for actor cleanup before releasing the
-adapter. Direct adapter users consume it with the same asynchronous barrier
-before orderly database reopen or teardown.
+write transactions delays only new write transactions and read calls; it
+cannot prevent an existing write transaction from making progress or releasing
+its permit. Dropping a write handle only closes its channel, which keeps Drop
+nonblocking on LocalSet, cancellation, panic, and runtime-shutdown paths.
+Runtime calls the backend shutdown hook after foreground drain and waits for
+in-flight reads and actor cleanup before releasing the adapter. Direct adapter
+users consume it with the same asynchronous barrier before orderly database
+reopen or teardown.
 
 Adapters distinguish backend hard limits from adapter admission budgets. Stable
 native key, value, and optional affected-data ceilings are facts; positive
@@ -89,7 +93,7 @@ WriteTxn may optionally expose an atomic logical range clear. A supported clear 
 
 Trait async methods return `impl Future + Send` directly, since static dispatch removes any object-safety need for `async_trait` boxing or explicit future GATs. Transaction operations uniformly take `&mut self`, serializing requests within one transaction; deliberate parallelism is exposed only through batch primitives with interface-defined semantics. A small `ReadOps` trait owns snapshot get/batch-get/ordered-scan, while independent ReadTxn and `WriteTxn: ReadOps` traits ensure read-only index paths never receive mutation capabilities.
 
-Dropping a mutation future before commit begins abandons its transaction. Once commit begins, cancellation cannot establish whether it committed; the operation is not cancellation-safe and is observationally equivalent to CommitOutcomeUnknown. Replaying a complete idempotent upsert or delete can recover, while insert-if-absent requires the caller to read the authoritative record before deciding whether to retry. A RocksDB actor claims commit ownership immediately before `CommitStart::begin`; cancellation before that claim abandons the actor, while an admitted synchronous commit runs to completion even if its caller then drops the future. Cancelling reads stops scheduling new work and drops the snapshot transaction; already-running RocksDB actor calls may finish with discarded results. A cancelled call on a write transaction — including a read issued through it — abandons that transaction, because the write actor retires once its response receiver closes rather than continuing with possibly-unknown mutation state. An explicitly cancelled Search returns Cancelled; an expired Search returns DeadlineExceeded. Neither returns partial hits.
+Dropping a mutation future before commit begins abandons its transaction. Once commit begins, cancellation cannot establish whether it committed; the operation is not cancellation-safe and is observationally equivalent to CommitOutcomeUnknown. Replaying a complete idempotent upsert or delete can recover, while insert-if-absent requires the caller to read the authoritative record before deciding whether to retry. A RocksDB actor claims commit ownership immediately before `CommitStart::begin`; cancellation before that claim abandons the actor, while an admitted synchronous commit runs to completion even if its caller then drops the future. Cancelling reads stops scheduling new work and drops the snapshot transaction; already-running RocksDB native calls finish and their results are discarded. A cancelled call on a write transaction — including a read issued through it — abandons that transaction, because the write actor retires once its response receiver closes rather than continuing with possibly-unknown mutation state. An explicitly cancelled Search returns Cancelled; an expired Search returns DeadlineExceeded. Neither returns partial hits.
 
 Runtime admission therefore installs an owned foreground in-flight guard before commit can begin. The completion path holds that guard until the backend commit finishes even if the caller drops its future. Shutdown stops new admission and waits for these guards; it never replaces an admitted operation's real result with RuntimeClosed.
 

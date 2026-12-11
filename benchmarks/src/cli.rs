@@ -596,10 +596,7 @@ async fn run_rocksdb(
     use std::sync::Arc;
 
     use ktann_rocksdb::{BackendNamespace, RocksDbBackend, RocksDbConfig};
-    use rocksdb::{
-        BlockBasedOptions, Cache, ColumnFamilyDescriptor, DEFAULT_COLUMN_FAMILY_NAME,
-        OptimisticTransactionDB, Options,
-    };
+    use rocksdb::{BlockBasedOptions, Cache, Options};
 
     let temporary = if options.execution.rocksdb_path.is_none() {
         Some(tempfile::tempdir().map_err(|error| format!("create RocksDB tempdir: {error}"))?)
@@ -634,17 +631,9 @@ async fn run_rocksdb(
     let mut table_options = BlockBasedOptions::default();
     table_options.set_block_cache(&cache);
     database_options.set_block_based_table_factory(&table_options);
-    ktann_rocksdb::configure_column_family(&mut database_options);
-    // The default column family takes its block cache from the descriptor.
-    let default_cf =
-        ColumnFamilyDescriptor::new(DEFAULT_COLUMN_FAMILY_NAME, database_options.clone());
     let database = Arc::new(
-        OptimisticTransactionDB::open_cf_descriptors(
-            &database_options,
-            &database_path,
-            [default_cf],
-        )
-        .map_err(|error| format!("open RocksDB: {error}"))?,
+        ktann_rocksdb::open_database(&database_options, &database_path)
+            .map_err(|error| format!("open RocksDB: {error}"))?,
     );
     let config = RocksDbConfig::default();
     let config = if let Some(limit) = scenario.blocking_resource_limit {

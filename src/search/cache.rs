@@ -14,8 +14,9 @@
 //!
 //! An entry is reusable only when its kind and epoch match the snapshot Header.
 //! Older cached epochs are reported as stale misses under the shard read lock
-//! and superseded naturally by installation or S3-FIFO eviction; newer epochs
-//! survive historical reads. Misses load and validate complete bodies in the
+//! and superseded naturally by installation or S3-FIFO eviction; a stale
+//! internal body is also returned so the caller can advance it through its
+//! `ChildDelta` window. Newer epochs survive historical reads. Misses load and validate complete bodies in the
 //! same transaction. Corrupt bodies are never cached; oversized entries are
 //! served without installation.
 //!
@@ -39,7 +40,7 @@ use crate::api::{Error, ErrorKind, LogicalIndexId, PartitionKey, Result};
 use crate::observe::labels::{CacheInstallResult, CacheLookupResult};
 use crate::observe::metrics;
 use crate::search::rabitq::CodeRef;
-use crate::storage::backend::{ReadOps, ScanLimits};
+use crate::storage::backend::ScanLimits;
 use crate::storage::keys::{self, LogicalKey, MAX_RECORD_ID_BYTES, TreeKey};
 #[cfg(test)]
 use crate::storage::values::ChildEntry;
@@ -48,7 +49,7 @@ use crate::storage::values::{
     PartitionSynopsis, ValueCodec, child_code_digest_u128, child_entry_digest_from_raw,
     expect_child_entry,
 };
-use crate::storage::{LogicalRange, LogicalReader, LogicalScanCursor, ReadLogicalTxn};
+use crate::storage::{LogicalRange, LogicalReader, LogicalScanCursor};
 
 use leaf::LeafBodyBuilder;
 pub(crate) use leaf::{LeafBody, LeafColumn, LeafColumns, LeafColumnsBuilder};
@@ -58,7 +59,7 @@ pub(crate) use leaf::{LeafBody, LeafColumn, LeafColumns, LeafColumnsBuilder};
 /// A body is decoded page by page so one huge partition cannot force one
 /// unbounded backend read; the decoded body itself is exactly what the cache
 /// accounts and bounds.
-const BODY_SCAN_LIMITS: ScanLimits = ScanLimits {
+pub(super) const BODY_SCAN_LIMITS: ScanLimits = ScanLimits {
     item_limit: 256,
     byte_limit: 1_024 * 1024,
 };
@@ -106,7 +107,7 @@ pub(crate) enum PartitionKind {
     /// A persisted `PartitionSynopsis` for a non-draining leaf partition.
     Synopsis = 2,
     /// Validated canonical `f32` vector for one `VectorRecord` belonging to a
-    /// `Ready` leaf epoch.
+    /// leaf epoch.
     Record = 3,
 }
 
@@ -129,6 +130,15 @@ impl PartitionKind {
     #[inline]
     pub(crate) const fn index(self) -> usize {
         self as usize
+    }
+
+    /// Whether a lookup returns an older cached epoch alongside `StaleMiss`.
+    ///
+    /// Only internal bodies advance incrementally (through their `ChildDelta`
+    /// window); every other kind is usable only at its exact epoch.
+    #[inline]
+    const fn returns_stale(self) -> bool {
+        matches!(self, Self::Internal)
     }
 }
 
@@ -654,13 +664,8 @@ impl InternalBody {
     pub(crate) fn dequantize_into(&self, out: &mut Vec<f32>) -> Result<()> {
         out.try_reserve(self.codes.len())
             .map_err(|_| Error::new(ErrorKind::LimitExceeded))?;
-        for (codes, &scale) in self
-            .codes
-            .chunks_exact(self.dimension.max(1))
-            .zip(&self.scales)
-        {
-            let scale = f64::from(scale);
-            out.extend(codes.iter().map(|&c| (scale * f64::from(c)) as f32));
+        for index in 0..self.len() {
+            self.centroid(index).dequantize_into(out);
         }
         Ok(())
     }
@@ -884,6 +889,7 @@ impl CachedBody {
     /// live membership (`level`, `cache_epoch`, `entry_count`, `child_digest`).
     #[must_use]
     pub(crate) fn matches_internal_header(&self, header: PartitionHeader) -> bool {
+        // A graph body's own `cache_epoch` is this entry's epoch by construction.
         if self.epoch != header.cache_epoch() {
             return false;
         }
@@ -895,7 +901,6 @@ impl CachedBody {
             }
             BodyEntries::InternalGraph(graph) => {
                 graph.level() == header.level()
-                    && graph.cache_epoch() == header.cache_epoch()
                     && graph.live_len() == header.entry_count() as usize
                     && graph.child_digest() == header.child_digest()
             }
@@ -995,7 +1000,7 @@ pub(crate) struct CachedSynopsisInstall {
     pub(crate) synopsis: Arc<PartitionSynopsis>,
 }
 
-/// One snapshot-validated canonical `f32` vector from a `Ready` leaf, ready for
+/// One snapshot-validated canonical `f32` vector from a leaf, ready for
 /// batch installation into [`PartitionCache`].
 ///
 /// Carries only the validated vector components (`dimension * 4` bytes) — never
@@ -1576,149 +1581,24 @@ impl PartitionCache {
             .unwrap_or_else(|| self.total_bytes.load(Ordering::Acquire))
     }
 
-    /// Looks up a single typed payload under its shard's read lock and emits
-    /// its `ktann.cache.lookup` metric outside the lock.
-    fn lookup_one<T>(
-        &self,
-        key: CacheKeyRef<'_>,
-        epoch: u64,
-        extract: fn(&CachePayload) -> Option<T>,
-    ) -> Option<T> {
-        if self.capacity_bytes == 0 {
-            metrics::cache_lookup(key.kind, CacheLookupResult::Miss);
-            return None;
-        }
-        let hash = key.hash_u64();
-        let (hit, result) = self
-            .read_shard(shard_index(hash))
-            .lookup_payload(hash, key, epoch, extract);
-        metrics::cache_lookup(key.kind, result);
-        hit
-    }
-
     /// Looks up a batch of bodies, locking each touched shard at most once and
     /// emitting one batched `ktann.cache.lookup` counter increment per observed
     /// `(level, result)` pair.
     ///
-    /// An equal epoch is a hit. A cached older epoch reports `StaleMiss` under
-    /// the shard read lock without taking the write lock; installation of the
-    /// newer body or natural S3-FIFO eviction replaces it. A cached newer epoch
-    /// means the caller holds a historical snapshot and reports `Miss`.
+    /// `req_at(i)` yields the key and snapshot `cache_epoch` of request `i`. An
+    /// equal epoch is a hit. A cached older epoch reports `StaleMiss` under the
+    /// shard read lock without taking the write lock; installation of the newer
+    /// body or natural S3-FIFO eviction replaces it. An older `Internal` body is
+    /// still returned so the caller can catch it up through `ChildDelta`;
+    /// callers tell it apart from a hit by [`CachedBody::epoch`]. A cached newer
+    /// epoch means the caller holds a historical snapshot and reports `Miss`.
     #[must_use]
-    pub(crate) fn lookup_batch(
-        &self,
-        requests: &[(CacheKeyRef<'_>, u64)],
-    ) -> Vec<Option<Arc<CachedBody>>> {
-        self.lookup_payload_batch(requests.len(), |i| requests[i], CachePayload::as_body)
-    }
-
-    /// Peeks one internal partition body at any `cached_epoch <= snap_epoch`
-    /// without recording a second `ktann.cache.lookup` metric, used by
-    /// `load_bodies_lockstep` after the caller's batch probe already recorded
-    /// `StaleMiss` / `Miss`.
-    #[must_use]
-    pub(crate) fn peek_latest_internal(
-        &self,
-        index: LogicalIndexId,
-        tree_key: &TreeKey,
-        partition: PartitionKey,
-        snap_epoch: u64,
-    ) -> Option<Arc<CachedBody>> {
-        if self.capacity_bytes == 0 {
-            return None;
-        }
-        let key = CacheKeyRef::new(index, tree_key, partition, PartitionKind::Internal);
-        let hash = key.hash_u64();
-        self.read_shard(shard_index(hash))
-            .lookup_latest_payload(hash, key, snap_epoch, CachePayload::as_body)
-            .0
-    }
-
-    /// Looks up one internal partition body at any `cached_epoch <= snap_epoch`
-    /// so callers can either reuse an exact epoch hit or catch up via the
-    /// bounded `ChildDelta` window without scanning `ChildEntry`s.
-    #[must_use]
-    pub(crate) fn lookup_latest_internal(
-        &self,
-        index: LogicalIndexId,
-        tree_key: &TreeKey,
-        partition: PartitionKey,
-        snap_epoch: u64,
-    ) -> Option<Arc<CachedBody>> {
-        let key = CacheKeyRef::new(index, tree_key, partition, PartitionKind::Internal);
-        if self.capacity_bytes == 0 {
-            metrics::cache_lookup(key.kind, CacheLookupResult::Miss);
-            return None;
-        }
-        let hash = key.hash_u64();
-        let (hit, result) = self.read_shard(shard_index(hash)).lookup_latest_payload(
-            hash,
-            key,
-            snap_epoch,
-            CachePayload::as_body,
-        );
-        metrics::cache_lookup(key.kind, result);
-        hit
-    }
-
-    /// Batched variant of [`Self::lookup_latest_internal`], locking each
-    /// touched shard at most once.
-    #[must_use]
-    pub(crate) fn lookup_latest_internal_batch<'a>(
+    pub(crate) fn lookup_batch<'a>(
         &self,
         len: usize,
         req_at: impl Fn(usize) -> (CacheKeyRef<'a>, u64),
     ) -> Vec<Option<Arc<CachedBody>>> {
-        match len {
-            0 => return Vec::new(),
-            1 => {
-                let (key, snap_epoch) = req_at(0);
-                if self.capacity_bytes == 0 {
-                    metrics::cache_lookup(key.kind, CacheLookupResult::Miss);
-                    return vec![None];
-                }
-                let hash = key.hash_u64();
-                let (hit, result) = self.read_shard(shard_index(hash)).lookup_latest_payload(
-                    hash,
-                    key,
-                    snap_epoch,
-                    CachePayload::as_body,
-                );
-                metrics::cache_lookup(key.kind, result);
-                return vec![hit];
-            }
-            _ => {}
-        }
-        let mut out: Vec<Option<Arc<CachedBody>>> =
-            std::iter::repeat_with(|| None).take(len).collect();
-        if self.capacity_bytes == 0 {
-            metrics::cache_lookup_batch(
-                PartitionKind::Internal,
-                CacheLookupResult::Miss,
-                len as u64,
-            );
-            return out;
-        }
-        let mut counts = [0_u64; CacheLookupResult::ALL.len()];
-        for_each_shard_group(
-            len,
-            &mut (),
-            |_, i| Some(req_at(i).0.hash_u64()),
-            |_, s, group| {
-                let shard = self.read_shard(s);
-                for (idx, hash) in group {
-                    let (key, snap_epoch) = req_at(idx);
-                    let (value, result) =
-                        shard.lookup_latest_payload(hash, key, snap_epoch, CachePayload::as_body);
-                    out[idx] = value;
-                    counts[result.index()] += 1;
-                }
-            },
-        );
-        for &result in CacheLookupResult::ALL {
-            metrics::cache_lookup_batch(PartitionKind::Internal, result, counts[result.index()]);
-        }
-        out
+        self.lookup_payload_batch(len, req_at, CachePayload::as_body)
     }
 
     /// Publishes one decoded body.
@@ -1828,12 +1708,11 @@ impl PartitionCache {
     }
 
     /// Looks up a batch of epoch-validated canonical `f32` `VectorRecord`
-    /// vectors for `Ready` leaf candidates, locking each touched shard at most
-    /// once and emitting batched `ktann.cache.lookup{level="record", ...}`
-    /// metrics.
+    /// vectors for leaf candidates, locking each touched shard at most once
+    /// and emitting batched `ktann.cache.lookup{level="record", ...}` metrics.
     ///
-    /// Callers MUST supply the `Ready` leaf's snapshot `PartitionHeader::cache_epoch()`.
-    /// Any Foreground Mutation touching that `Ready` leaf strictly increments its
+    /// Callers MUST supply the leaf's snapshot `PartitionHeader::cache_epoch()`.
+    /// Any membership change to that leaf, in every state, strictly increments its
     /// monotonic `cache_epoch`, so `(index, tree_key, partition, record_id, epoch)`
     /// uniquely identifies the exact validated vector across all snapshots and
     /// processes.
@@ -1883,13 +1762,8 @@ impl PartitionCache {
         req_at: impl Fn(usize) -> (CacheKeyRef<'a>, u64),
         extract: fn(&CachePayload) -> Option<T>,
     ) -> Vec<Option<T>> {
-        match len {
-            0 => return Vec::new(),
-            1 => {
-                let (key, epoch) = req_at(0);
-                return vec![self.lookup_one(key, epoch, extract)];
-            }
-            _ => {}
+        if len == 0 {
+            return Vec::new();
         }
         let mut out: Vec<Option<T>> = std::iter::repeat_with(|| None).take(len).collect();
         if self.capacity_bytes == 0 {
@@ -2314,37 +2188,12 @@ impl CacheShard {
         None
     }
 
-    /// Performs a read-locked typed payload lookup returning any cached entry
-    /// with `slot.epoch <= snap_epoch` (reporting `Hit` on equality and
-    /// `StaleMiss` when older so callers can catch up via `ChildDelta`).
-    fn lookup_latest_payload<T>(
-        &self,
-        hash: u64,
-        key: CacheKeyRef<'_>,
-        snap_epoch: u64,
-        extract: impl FnOnce(&CachePayload) -> Option<T>,
-    ) -> (Option<T>, CacheLookupResult) {
-        let Some(slot) = self.find_slot(hash, key).and_then(|idx| self.slot(idx)) else {
-            return (None, CacheLookupResult::Miss);
-        };
-        if slot.epoch == snap_epoch {
-            if let Some(value) = extract(&slot.payload) {
-                bump_frequency(&slot.frequency);
-                return (Some(value), CacheLookupResult::Hit);
-            }
-            return (None, CacheLookupResult::Miss);
-        }
-        if slot.epoch < snap_epoch {
-            if let Some(value) = extract(&slot.payload) {
-                return (Some(value), CacheLookupResult::StaleMiss);
-            }
-            return (None, CacheLookupResult::StaleMiss);
-        }
-        (None, CacheLookupResult::Miss)
-    }
-
-    /// Performs a read-locked typed payload lookup with saturating 2-bit
-    /// frequency bump on epoch match.
+    /// Performs a read-locked typed payload lookup at snapshot `epoch`.
+    ///
+    /// An equal epoch is a `Hit` and bumps the saturating 2-bit frequency. An
+    /// older epoch is a `StaleMiss`, returning the payload only for kinds that
+    /// catch up incrementally ([`PartitionKind::returns_stale`]). A newer epoch
+    /// belongs to a later snapshot and is a `Miss`.
     fn lookup_payload<T>(
         &self,
         hash: u64,
@@ -2362,12 +2211,15 @@ impl CacheShard {
             }
             return (None, CacheLookupResult::Miss);
         }
-        let result = if slot.epoch < epoch {
-            CacheLookupResult::StaleMiss
-        } else {
-            CacheLookupResult::Miss
-        };
-        (None, result)
+        if slot.epoch < epoch {
+            let stale = if key.kind.returns_stale() {
+                extract(&slot.payload)
+            } else {
+                None
+            };
+            return (stale, CacheLookupResult::StaleMiss);
+        }
+        (None, CacheLookupResult::Miss)
     }
 
     /// Ensures the hash bucket table stays below 0.75 load factor.
@@ -2887,7 +2739,7 @@ fn bump_frequency(frequency: &AtomicU8) {
 }
 
 /// Conservative decoded-size estimate used to bound in-flight prefetch waves.
-pub(super) fn estimated_body_bytes(header: &PartitionHeader, dimension: usize) -> usize {
+fn estimated_body_bytes(header: &PartitionHeader, dimension: usize) -> usize {
     if header.level() > 1 {
         InternalBody::checked_bytes(header.entry_count() as usize, dimension)
             .map_or(usize::MAX, |bytes| {
@@ -2911,64 +2763,53 @@ pub(crate) struct BodyRequest<'a> {
     pub(crate) header: &'a PartitionHeader,
 }
 
-/// Cold-read descriptor carrying only the cache key, snapshot Header, and raw scan range.
+/// Load descriptor for one exact-epoch cache miss: the cache key, snapshot
+/// Header, raw body range, and any older cached internal body to catch up.
+///
+/// The body kind follows the Header level: level one reads a leaf body, higher
+/// levels read Child Entries.
 pub(super) struct BodyScan {
     key: CacheKey,
     header: PartitionHeader,
     range: LogicalRange,
-    body: BodyKind,
-}
-
-/// The partition body kinds a [`BodyScan`] can decode.
-#[derive(Clone, Copy)]
-pub(super) enum BodyKind {
-    Leaf,
-    Internal,
-}
-
-impl BodyKind {
-    pub(super) const fn from_level(level: u32) -> Self {
-        if level > 1 {
-            Self::Internal
-        } else {
-            Self::Leaf
-        }
-    }
-
-    const fn partition_kind(self) -> PartitionKind {
-        match self {
-            Self::Leaf => PartitionKind::Leaf,
-            Self::Internal => PartitionKind::Internal,
-        }
-    }
+    estimated_bytes: usize,
+    stale: Option<Arc<CachedBody>>,
 }
 
 impl BodyScan {
-    /// Builds a cold scan descriptor for a known cache miss without re-probing `PartitionCache`.
+    /// Builds a load descriptor without re-probing `PartitionCache`.
+    ///
+    /// `stale` is the caller's probed older cached body, if any; it is used only
+    /// when it can catch up to `request.header` through `ChildDelta`.
     pub(super) fn new(
         manifest: &IndexManifest,
         request: &BodyRequest<'_>,
-        body: BodyKind,
+        stale: Option<Arc<CachedBody>>,
     ) -> Result<Self> {
-        let range = match body {
-            BodyKind::Leaf => {
-                LogicalRange::leaf_body(manifest, request.tree_key, request.partition)?
-            }
-            BodyKind::Internal => {
-                LogicalRange::child_entries(manifest, request.tree_key, request.partition)?
-            }
+        let header = *request.header;
+        let kind = PartitionKind::from_level(header.level());
+        let range = if kind == PartitionKind::Leaf {
+            LogicalRange::leaf_body(manifest, request.tree_key, request.partition)?
+        } else {
+            LogicalRange::child_entries(manifest, request.tree_key, request.partition)?
         };
         Ok(Self {
             key: CacheKey::new(
                 manifest.logical_index_id(),
                 request.tree_key.clone(),
                 request.partition,
-                body.partition_kind(),
+                kind,
             ),
-            header: *request.header,
+            header,
             range,
-            body,
+            estimated_bytes: estimated_body_bytes(&header, manifest.config().dimension()),
+            stale,
         })
+    }
+
+    /// Conservative decoded size of the body, bounding in-flight load waves.
+    pub(super) const fn estimated_bytes(&self) -> usize {
+        self.estimated_bytes
     }
 }
 
@@ -3034,11 +2875,10 @@ impl BodyDecoder {
         // Do not trust an unchecked Header to request an unbounded allocation.
         // Multi-page bodies grow only as actual validated entries arrive.
         let initial_items = (scan.header.entry_count() as usize).min(limits.item_limit);
-        let body = match scan.body {
-            BodyKind::Leaf => DecoderBody::Leaf(LeafBodyBuilder::new(manifest, initial_items)),
-            BodyKind::Internal => {
-                DecoderBody::Internal(InternalBodyBuilder::new(dimension, initial_items))
-            }
+        let body = if scan.key.kind == PartitionKind::Leaf {
+            DecoderBody::Leaf(LeafBodyBuilder::new(manifest, initial_items))
+        } else {
+            DecoderBody::Internal(InternalBodyBuilder::new(dimension, initial_items))
         };
         Self {
             key: scan.key,
@@ -3501,35 +3341,20 @@ fn apply_cached_internal_delta(
     }
 }
 
-/// How a probed cached internal body serves one snapshot Header.
-enum InternalProbe {
-    /// The cached body exactly matches the Header.
-    Hit(Arc<CachedBody>),
-    /// The cached body can be advanced through the `ChildDelta` window.
-    Stale(Arc<CachedBody>),
-    /// No usable cached body; a full `ChildEntry` scan is required.
-    Miss,
-}
-
-impl InternalProbe {
-    fn classify(cached: Option<Arc<CachedBody>>, header: PartitionHeader) -> Self {
-        match cached {
-            Some(body) if body.matches_internal_header(header) => Self::Hit(body),
-            Some(body) if body.can_catch_up_internal(header) => Self::Stale(body),
-            _ => Self::Miss,
-        }
-    }
-}
-
-/// Loads up to [`BODY_PREFETCH_BATCH`] cache misses in lockstep `batch_scan`
-/// rounds, catching up any warm-stale internal misses via `ChildDelta` when
-/// within `CHILD_DELTA_WINDOW`, and validating every body before batch-installing
-/// completed entries into `cache`.
-pub(super) async fn load_bodies_lockstep<T: ReadOps>(
-    txn: &mut ReadLogicalTxn<'_, T>,
-    cache: &PartitionCache,
+/// Loads the bodies of exact-epoch cache misses in request order.
+///
+/// A scan carrying an older cached internal body within `CHILD_DELTA_WINDOW`
+/// at the same level catches up in one batched `ChildDelta` wave; every other
+/// scan reads its complete body in lockstep `batch_scan_raw_validated` rounds
+/// under `limits`. Every body is validated against its snapshot Header before
+/// any is returned. Loaded bodies are batch-installed into `cache` when given;
+/// callers whose reads may observe uncommitted writes pass `None` (ADR 0023).
+pub(super) async fn load_bodies_lockstep<R: LogicalReader>(
+    reader: &mut R,
     manifest: &IndexManifest,
     scans: Vec<BodyScan>,
+    cache: Option<&PartitionCache>,
+    limits: ScanLimits,
     check: &(impl Fn() -> Result<()> + Sync),
 ) -> Result<Vec<Arc<CachedBody>>> {
     if scans.is_empty() {
@@ -3537,30 +3362,19 @@ pub(super) async fn load_bodies_lockstep<T: ReadOps>(
     }
     let total = scans.len();
     let mut results: Vec<Option<Arc<CachedBody>>> = vec![None; total];
-    let mut to_install: Vec<(CacheKey, Arc<CachedBody>)> = Vec::new();
+    let mut to_install: Vec<(CacheKey, Arc<CachedBody>)> = Vec::with_capacity(total);
     let mut stale_scans: Vec<(usize, BodyScan)> = Vec::new();
     let mut stale_bodies: Vec<Arc<CachedBody>> = Vec::new();
     let mut cold_indices: Vec<usize> = Vec::new();
     let mut cold_scans: Vec<BodyScan> = Vec::new();
 
-    for (idx, scan) in scans.into_iter().enumerate() {
-        let cached = (matches!(scan.body, BodyKind::Internal) && cache.capacity_bytes() > 0)
-            .then(|| {
-                cache.peek_latest_internal(
-                    scan.key.index,
-                    &scan.key.tree_key,
-                    scan.key.partition,
-                    scan.header.cache_epoch(),
-                )
-            })
-            .flatten();
-        match InternalProbe::classify(cached, scan.header) {
-            InternalProbe::Hit(body) => results[idx] = Some(body),
-            InternalProbe::Stale(body) => {
-                stale_bodies.push(body);
+    for (idx, mut scan) in scans.into_iter().enumerate() {
+        match scan.stale.take() {
+            Some(cached) if cached.can_catch_up_internal(scan.header) => {
+                stale_bodies.push(cached);
                 stale_scans.push((idx, scan));
             }
-            InternalProbe::Miss => {
+            _ => {
                 cold_indices.push(idx);
                 cold_scans.push(scan);
             }
@@ -3578,7 +3392,7 @@ pub(super) async fn load_bodies_lockstep<T: ReadOps>(
                 cached,
             })
             .collect();
-        let updated = catch_up_bodies(txn, manifest, &items, check).await?;
+        let updated = catch_up_bodies(reader, manifest, &items, check).await?;
         drop(items);
         for ((idx, scan), body) in stale_scans.into_iter().zip(updated) {
             results[idx] = Some(Arc::clone(&body));
@@ -3587,15 +3401,14 @@ pub(super) async fn load_bodies_lockstep<T: ReadOps>(
     }
 
     if !cold_scans.is_empty() {
-        let completed =
-            scan_bodies_lockstep(txn, manifest, cold_scans, BODY_SCAN_LIMITS, check).await?;
+        let completed = scan_bodies_lockstep(reader, manifest, cold_scans, limits, check).await?;
         for (idx, (key, body)) in cold_indices.into_iter().zip(completed) {
             results[idx] = Some(Arc::clone(&body));
             to_install.push((key, body));
         }
     }
 
-    if !to_install.is_empty() {
+    if let Some(cache) = cache {
         cache.install_batch(to_install);
     }
     results
@@ -3604,14 +3417,67 @@ pub(super) async fn load_bodies_lockstep<T: ReadOps>(
         .collect()
 }
 
-/// Loads one internal partition's contiguous `Arc<InternalBody>` for
-/// maintenance (training or asynchronous graph builds), reusing exact cache
-/// hits, catching up via `ChildDelta` when within `CHILD_DELTA_WINDOW`, and
-/// falling back to a full raw `ChildEntry` scan only on cold misses.
+/// Resolves the current bodies of internal partitions `bodies` of one tree in
+/// request order: exact cache hits are reused and the rest load through
+/// [`load_bodies_lockstep`] under `limits`, installing into `cache` when given.
 ///
-/// Every path validates the exact count and homomorphic `child_digest`
-/// against `header`; caught-up and scanned bodies are installed into `cache`
-/// when it is enabled.
+/// Every returned body matches its Header's level, `cache_epoch`, entry count,
+/// and `child_digest`; a leaf Header is `Corruption`.
+async fn resolve_internal_bodies<R: LogicalReader>(
+    reader: &mut R,
+    manifest: &IndexManifest,
+    tree_key: &TreeKey,
+    bodies: &[(PartitionKey, PartitionHeader)],
+    cache: Option<&PartitionCache>,
+    limits: ScanLimits,
+    check: &(impl Fn() -> Result<()> + Sync),
+) -> Result<Vec<Arc<CachedBody>>> {
+    if bodies.iter().any(|(_, header)| header.level() <= 1) {
+        return Err(Error::new(ErrorKind::Corruption));
+    }
+    let cache = cache.filter(|cache| cache.capacity_bytes() > 0);
+    let index = manifest.logical_index_id();
+    let cached = match cache {
+        Some(cache) => cache.lookup_batch(bodies.len(), |i| {
+            let (partition, header) = bodies[i];
+            (
+                CacheKeyRef::new(index, tree_key, partition, PartitionKind::Internal),
+                header.cache_epoch(),
+            )
+        }),
+        None => vec![None; bodies.len()],
+    };
+    let mut resolved = Vec::with_capacity(bodies.len());
+    let mut scans = Vec::new();
+    for (&(partition, header), cached) in bodies.iter().zip(cached) {
+        match cached {
+            Some(body) if body.matches_internal_header(header) => resolved.push(Some(body)),
+            stale => {
+                let request = BodyRequest {
+                    tree_key,
+                    partition,
+                    header: &header,
+                };
+                scans.push(BodyScan::new(manifest, &request, stale)?);
+                resolved.push(None);
+            }
+        }
+    }
+    let mut loaded = load_bodies_lockstep(reader, manifest, scans, cache, limits, check)
+        .await?
+        .into_iter();
+    resolved
+        .into_iter()
+        .map(|hit| {
+            hit.or_else(|| loaded.next())
+                .ok_or_else(|| Error::new(ErrorKind::Backend))
+        })
+        .collect()
+}
+
+/// Loads one internal partition's contiguous `Arc<InternalBody>` for
+/// maintenance (training or asynchronous graph builds) through
+/// [`resolve_internal_bodies`], compacting an overlaid graph body on demand.
 #[expect(
     clippy::too_many_arguments,
     reason = "shared single-partition internal body loader with cache catch-up and scan limits"
@@ -3626,63 +3492,21 @@ pub(crate) async fn load_internal_body<R: LogicalReader>(
     limits: ScanLimits,
     check: &(impl Fn() -> Result<()> + Sync),
 ) -> Result<Arc<InternalBody>> {
-    if header.level() <= 1 {
-        return Err(Error::new(ErrorKind::Corruption));
-    }
-    let cache = cache.filter(|c| c.capacity_bytes() > 0);
-    let cached = cache.and_then(|cache| {
-        cache.lookup_latest_internal(
-            manifest.logical_index_id(),
-            tree_key,
-            partition,
-            header.cache_epoch(),
-        )
-    });
-    let (key, loaded) = match InternalProbe::classify(cached, header) {
-        InternalProbe::Hit(cached) => return cached.compact_internal_body(),
-        InternalProbe::Stale(cached) => {
-            let item = [CatchUp {
-                tree_key,
-                partition,
-                header,
-                cached,
-            }];
-            let updated = catch_up_bodies(reader, manifest, &item, check)
-                .await?
-                .pop()
-                .ok_or_else(|| Error::new(ErrorKind::Backend))?;
-            let key = CacheKey::new(
-                manifest.logical_index_id(),
-                tree_key.clone(),
-                partition,
-                PartitionKind::Internal,
-            );
-            (key, updated)
-        }
-        InternalProbe::Miss => {
-            let request = BodyRequest {
-                tree_key,
-                partition,
-                header: &header,
-            };
-            let scan = BodyScan::new(manifest, &request, BodyKind::Internal)?;
-            scan_bodies_lockstep(reader, manifest, vec![scan], limits, check)
-                .await?
-                .pop()
-                .ok_or_else(|| Error::new(ErrorKind::Backend))?
-        }
-    };
-    let body = loaded.compact_internal_body()?;
-    if let Some(cache) = cache {
-        cache.install(key, loaded);
-    }
-    Ok(body)
+    let bodies = [(partition, header)];
+    resolve_internal_bodies(reader, manifest, tree_key, &bodies, cache, limits, check)
+        .await?
+        .pop()
+        .ok_or_else(|| Error::new(ErrorKind::Backend))?
+        .compact_internal_body()
 }
 
-/// Loads a wave of internal partition bodies in lockstep raw-scan rounds,
-/// reusing cached `Internal` or `InternalGraph` bodies on epoch match, catching
-/// up stale cached entries via `ChildDelta`, and batch-installing newly scanned
-/// bodies when `cache` is enabled (ADR 0023).
+/// Visits every live child `(PartitionKey, centroid)` of a wave of internal
+/// partition bodies resolved through [`resolve_internal_bodies`], passing each
+/// body's index in `bodies`.
+///
+/// Bodies are visited in `bodies` order, each in ascending `PartitionKey`
+/// order; `check` is polled before each body and every 64 children so cached
+/// and scanned loops stay cooperatively cancellable.
 #[expect(
     clippy::too_many_arguments,
     reason = "wave reader binds logical reader, manifest, tree key, body headers, optional cache, scan limits, control check, and visitor callback"
@@ -3697,120 +3521,18 @@ pub(crate) async fn visit_internal_bodies<R: LogicalReader>(
     check: &(impl Fn() -> Result<()> + Sync),
     visit: &mut impl FnMut(usize, PartitionKey, CodeRef<'_>) -> Result<()>,
 ) -> Result<()> {
-    if bodies.is_empty() {
-        return Ok(());
-    }
-    let cache = cache.filter(|cache| cache.capacity_bytes() > 0);
-    let cached = match cache {
-        Some(cache) => cache.lookup_latest_internal_batch(bodies.len(), |i| {
-            let (partition, header) = bodies[i];
-            (
-                CacheKeyRef::new(
-                    manifest.logical_index_id(),
-                    tree_key,
-                    partition,
-                    PartitionKind::Internal,
-                ),
-                header.cache_epoch(),
-            )
-        }),
-        None => vec![None; bodies.len()],
-    };
-
-    let mut stale_indices = Vec::new();
-    let mut stale: Vec<CatchUp<'_>> = Vec::new();
-    let mut miss_indices = Vec::new();
-    let mut miss_scans = Vec::new();
-    for (index, (&(partition, header), hit)) in bodies.iter().zip(cached).enumerate() {
-        match InternalProbe::classify(hit, header) {
-            InternalProbe::Hit(body) => {
-                visit_cached_internal_body(index, header, &body, check, visit)?
+    let resolved =
+        resolve_internal_bodies(reader, manifest, tree_key, bodies, cache, limits, check).await?;
+    let dimension = manifest.config().dimension();
+    for (index, (body, &(_, header))) in resolved.iter().zip(bodies).enumerate() {
+        let (_, children) = body.internal_live_iter(header, dimension)?;
+        check()?;
+        for (ordinal, (child, centroid, _)) in children.enumerate() {
+            if ordinal > 0 && ordinal % 64 == 0 {
+                check()?;
             }
-            InternalProbe::Stale(cached) => {
-                stale_indices.push(index);
-                stale.push(CatchUp {
-                    tree_key,
-                    partition,
-                    header,
-                    cached,
-                });
-            }
-            InternalProbe::Miss => {
-                let request = BodyRequest {
-                    tree_key,
-                    partition,
-                    header: &header,
-                };
-                miss_indices.push(index);
-                miss_scans.push(BodyScan::new(manifest, &request, BodyKind::Internal)?);
-            }
+            visit(index, child, centroid)?;
         }
-    }
-
-    let mut to_install: Vec<(CacheKey, Arc<CachedBody>)> = Vec::new();
-    if !stale.is_empty() {
-        let updated = catch_up_bodies(reader, manifest, &stale, check).await?;
-        for ((index, item), body) in stale_indices.into_iter().zip(&stale).zip(updated) {
-            visit_cached_internal_body(index, item.header, &body, check, visit)?;
-            to_install.push((
-                CacheKey::new(
-                    manifest.logical_index_id(),
-                    tree_key.clone(),
-                    item.partition,
-                    PartitionKind::Internal,
-                ),
-                body,
-            ));
-        }
-    }
-
-    if !miss_scans.is_empty() {
-        let completed = scan_bodies_lockstep(reader, manifest, miss_scans, limits, check).await?;
-        for (index, (key, body)) in miss_indices.into_iter().zip(completed) {
-            visit_cached_internal_body(index, bodies[index].1, &body, check, visit)?;
-            to_install.push((key, body));
-        }
-    }
-    if let Some(cache) = cache
-        && !to_install.is_empty()
-    {
-        cache.install_batch(to_install);
-    }
-    Ok(())
-}
-
-/// Validates and visits every live child entry of an internal `CachedBody`,
-/// polling `check` every 64 entries so warm-cache and post-scan loops stay
-/// cooperatively cancellable.
-fn visit_cached_internal_body(
-    index: usize,
-    header: PartitionHeader,
-    body: &CachedBody,
-    check: &(impl Fn() -> Result<()> + Sync),
-    visit: &mut impl FnMut(usize, PartitionKey, CodeRef<'_>) -> Result<()>,
-) -> Result<()> {
-    if !body.matches_internal_header(header) {
-        return Err(Error::new(ErrorKind::Corruption));
-    }
-    check()?;
-    match body.entries() {
-        BodyEntries::Internal { body: internal, .. } => {
-            for (ordinal, &child) in internal.keys().iter().enumerate() {
-                if ordinal > 0 && ordinal % 64 == 0 {
-                    check()?;
-                }
-                visit(index, child, internal.centroid(ordinal))?;
-            }
-        }
-        BodyEntries::InternalGraph(graph) => {
-            for (ordinal, (child, centroid, _)) in graph.live_children().enumerate() {
-                if ordinal > 0 && ordinal % 64 == 0 {
-                    check()?;
-                }
-                visit(index, child, centroid)?;
-            }
-        }
-        BodyEntries::Leaf { .. } => return Err(Error::new(ErrorKind::Corruption)),
     }
     Ok(())
 }
@@ -3852,7 +3574,7 @@ mod tests {
 
     use super::super::rabitq::{LeafCenter, ValidatedRaBitQ};
     use super::{
-        BodyEntries, BodyKind, BodyRequest, BodyScan, CacheKey, CacheKeyRef, CachedBody,
+        BODY_SCAN_LIMITS, BodyEntries, BodyRequest, BodyScan, CacheKey, CacheKeyRef, CachedBody,
         CachedRecordInstall, CachedSynopsisInstall, InternalBody, InternalBodyBuilder, LeafBody,
         NUM_SHARDS, PartitionCache, PartitionKind, body_entry_bytes, load_bodies_lockstep,
         record_entry_bytes,
@@ -3864,7 +3586,7 @@ mod tests {
 
     /// Looks up one body through the production batch path.
     fn lookup(cache: &PartitionCache, key: CacheKeyRef<'_>, epoch: u64) -> Option<Arc<CachedBody>> {
-        cache.lookup_batch(&[(key, epoch)]).pop().flatten()
+        cache.lookup_batch(1, |_| (key, epoch)).pop().flatten()
     }
 
     fn manifest() -> IndexManifest {
@@ -3965,7 +3687,7 @@ mod tests {
                     partition: pk(part),
                     header: &header,
                 };
-                BodyScan::new(manifest, &req, BodyKind::Leaf).expect("scan")
+                BodyScan::new(manifest, &req, None).expect("scan")
             })
             .collect()
     }
@@ -4150,23 +3872,32 @@ mod tests {
 
         let recorder = DebuggingRecorder::new();
         let snapshotter = recorder.snapshotter();
+        let requests = [
+            (k1.as_ref(), 5), // hit
+            (k1.as_ref(), 6), // stale leaf miss: not returned
+            (k2.as_ref(), 1), // miss
+            (k3.as_ref(), 7), // internal hit
+            (k3.as_ref(), 8), // stale internal miss: returned for catch-up
+            (k3.as_ref(), 6), // historical snapshot: newer entry is a miss
+        ];
         let results = metrics::with_local_recorder(&recorder, || {
-            cache.lookup_batch(&[
-                (k1.as_ref(), 5), // hit
-                (k1.as_ref(), 6), // stale miss
-                (k2.as_ref(), 1), // miss
-                (k3.as_ref(), 7), // internal hit
-            ])
+            cache.lookup_batch(requests.len(), |i| requests[i])
         });
         assert!(results[0].is_some());
         assert!(results[1].is_none());
         assert!(results[2].is_none());
-        assert!(results[3].is_some());
+        assert_eq!(results[3].as_ref().map(|body| body.epoch()), Some(7));
+        assert_eq!(results[4].as_ref().map(|body| body.epoch()), Some(7));
+        assert!(results[5].is_none());
         assert_eq!(cache.len(), 2);
         cache.assert_invariants();
 
         let counters = snapshot_counters(&snapshotter);
-        assert_eq!(counter_sum(&counters, "ktann.cache.lookup", &[]), 4);
+        assert_eq!(counter_sum(&counters, "ktann.cache.lookup", &[]), 6);
+        assert_eq!(
+            counter_sum(&counters, "ktann.cache.lookup", &[("result", "stale_miss")]),
+            2
+        );
     }
 
     #[test]
@@ -4309,7 +4040,7 @@ mod tests {
         disabled.install(leaf.clone(), cached_leaf_body(1, &[]));
         assert!(
             disabled
-                .lookup_batch(&[(leaf.as_ref(), 1)])
+                .lookup_batch(1, |_| (leaf.as_ref(), 1))
                 .pop()
                 .flatten()
                 .is_none()
@@ -4484,22 +4215,30 @@ mod tests {
         .ok_or_else(|| Error::new(ErrorKind::Corruption))?;
         let kind = PartitionKind::from_level(header.level());
         let key_ref = CacheKeyRef::new(manifest.logical_index_id(), &tree, pk(partition), kind);
-        let body = if let Some(hit) = lookup(cache, key_ref, header.cache_epoch()) {
-            hit
-        } else {
-            let scan = BodyScan::new(
-                manifest,
-                &BodyRequest {
-                    tree_key: &tree,
-                    partition: pk(partition),
-                    header: &header,
-                },
-                BodyKind::from_level(header.level()),
-            )?;
-            load_bodies_lockstep(&mut txn, cache, manifest, vec![scan], &|| Ok(()))
+        let body = match lookup(cache, key_ref, header.cache_epoch()) {
+            Some(hit) if hit.epoch() == header.cache_epoch() => hit,
+            stale => {
+                let scan = BodyScan::new(
+                    manifest,
+                    &BodyRequest {
+                        tree_key: &tree,
+                        partition: pk(partition),
+                        header: &header,
+                    },
+                    stale,
+                )?;
+                load_bodies_lockstep(
+                    &mut txn,
+                    manifest,
+                    vec![scan],
+                    Some(cache),
+                    BODY_SCAN_LIMITS,
+                    &|| Ok(()),
+                )
                 .await?
                 .pop()
                 .ok_or_else(|| Error::new(ErrorKind::Backend))?
+            }
         };
         Ok((body, txn.into_raw()))
     }
@@ -4532,13 +4271,20 @@ mod tests {
                 partition: pk(1),
                 header: &header,
             },
-            BodyKind::Leaf,
+            None,
         )
         .expect("scan");
-        let error = load_bodies_lockstep(&mut txn, &cache, &manifest, vec![scan], &check)
-            .await
-            .err()
-            .unwrap();
+        let error = load_bodies_lockstep(
+            &mut txn,
+            &manifest,
+            vec![scan],
+            Some(&cache),
+            BODY_SCAN_LIMITS,
+            &check,
+        )
+        .await
+        .err()
+        .unwrap();
         assert_eq!(error.kind(), ErrorKind::Cancelled);
         assert_eq!(txn.into_raw().scans, 1, "stop before the continuation read");
         assert_eq!(cache.len(), 0);
@@ -4773,9 +4519,16 @@ mod tests {
 
         let scans = leaf_scans(&manifest, &[300, 300, 1], 11);
         let mut txn = ReadLogicalTxn::for_index(mock_txn(data), &manifest);
-        let bodies = super::load_bodies_lockstep(&mut txn, &cache, &manifest, scans, &|| Ok(()))
-            .await
-            .expect("lockstep load");
+        let bodies = super::load_bodies_lockstep(
+            &mut txn,
+            &manifest,
+            scans,
+            Some(&cache),
+            BODY_SCAN_LIMITS,
+            &|| Ok(()),
+        )
+        .await
+        .expect("lockstep load");
         assert_eq!(bodies.len(), 3);
         assert_eq!(
             leaf_ids(&bodies[0]),
@@ -4819,10 +4572,17 @@ mod tests {
 
         let scans = leaf_scans(&manifest, &[257, 1], 11);
         let mut txn = ReadLogicalTxn::for_index(mock_txn(data), &manifest);
-        let error = super::load_bodies_lockstep(&mut txn, &cache, &manifest, scans, &|| Ok(()))
-            .await
-            .err()
-            .expect("corrupt continuation fails closed");
+        let error = super::load_bodies_lockstep(
+            &mut txn,
+            &manifest,
+            scans,
+            Some(&cache),
+            BODY_SCAN_LIMITS,
+            &|| Ok(()),
+        )
+        .await
+        .err()
+        .expect("corrupt continuation fails closed");
         assert_eq!(error.kind(), ErrorKind::Corruption);
         assert_eq!(cache.len(), 0);
     }

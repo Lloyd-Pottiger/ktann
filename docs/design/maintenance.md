@@ -130,7 +130,7 @@ searchable:
 
 ## 4. Split
 
-A split uses a 1-transaction atomic fast path (`split_leaf_atomic`) for cold
+A split uses a 1-transaction atomic fast path (`split_or_expose`) for cold
 and warm level-1 leaves, falling back within the same transaction to the
 multi-step expose-then-drain protocol (`Ready -> DrainingSplit -> completed`)
 for concurrently mutated hot leaves, over-budget leaves, and all internal
@@ -138,7 +138,7 @@ partitions (`level > 1`) ([ADR 0014](../adr/0014-expose-then-drain-splits.md)).
 
 ### 4.1 Train and atomically split or expose
 
-#### 1-transaction atomic leaf split (`split_leaf_atomic`)
+#### 1-transaction atomic leaf split (`split_or_expose`)
 
 When `split::advance_observed` observes an over-maximum `Ready` leaf
 (`level == 1`, `entry_count > max_leaf_partition_entries`):
@@ -156,7 +156,8 @@ When `split::advance_observed` observes an over-maximum `Ready` leaf
    transaction's `MutationBuilder` admission is the single budget authority.
 2. **Reserve target keys & minimal lock set**: Reserve `(left, right)` from the
    Runtime's ADR 0013 `PartitionKeyPool` before opening the write transaction
-   (or inline from `TreeManifest` for standalone callers). The write transaction
+   (standalone drivers without a Runtime reserve them in a preceding short
+   `TreeManifest` write; unused keys are valid gaps). The write transaction
    protects only 5 keys for non-root splits (`Manifest` via
    `open_validated_write`, `Header(L)`, `LeafCounter(L)`, and O(1)
    `resolve_and_lock_parent` -> `[Header(P), ChildEntry(P, L)]`) and only 3
@@ -195,16 +196,16 @@ When `split::advance_observed` observes an over-maximum `Ready` leaf
      `child_digest = H(left) + H(right)`), stages
      `ChildDelta(ROOT, new_epoch) = { added: [left, right], removed: [] }`, and
      clears `MaintenanceHint(ROOT)`.
-4. **Same-transaction `expose_split` fallback**: If
+4. **Same-transaction exposure fallback**: If
    `LeafCounter(L).cache_epoch != snapshot_epoch` (concurrent mutation) or if
    staging the mutation set exceeds `AdmissionBudget` or
    `MAX_TXN_AFFECTED_BYTES` (`LimitExceeded` from `MutationBuilder` or a failed
    `can_apply_with_clear` check), the exact same write transaction reuses the already-trained `(left_centroid, right_centroid)`
-   and reserved `(left, right)` keys to commit `expose_split`
+   and reserved `(left, right)` keys to commit the exposure
    (`Ready -> DrainingSplit` + `ReceivingSplit` targets) without returning
    `LimitExceeded` or repeating training.
 
-#### Expose-then-drain fallback and internal splits (`expose_split`)
+#### Expose-then-drain fallback and internal splits (`split_or_expose`)
 
 Internal splits (`level > 1`) and fallback leaf splits use a direct 2-state
 protocol (`Ready -> DrainingSplit -> completed`):
@@ -216,10 +217,11 @@ protocol (`Ready -> DrainingSplit -> completed`):
    difference under `clustering_metric`, assigning `floor(n/2)` to the left
    cluster with ID tie-breaking, normalizing Cosine centroids). Sources with
    fewer than two entries fail closed as `Corruption`.
-2. **Reserve target keys & atomically expose (`expose_split`)**: Before opening
+2. **Reserve target keys & atomically expose (`split_or_expose`)**: Before opening
    the write transaction, reserve two never-reused target Partition Keys from
-   the Runtime's ADR 0013 `PartitionKeyPool` (or inline from `TreeManifest` for
-   standalone callers). One atomic write transaction protects the structural
+   the Runtime's ADR 0013 `PartitionKeyPool` (or, for standalone drivers, a
+   preceding short `TreeManifest` write). One atomic write transaction protects
+   the structural
    `Header(source)` (revalidating `Ready && entry_count > max` from the
    snapshot count; concurrent membership changes do not abort exposure,
    because exposure redirects later writes and the drain moves whatever the
@@ -287,8 +289,8 @@ leaf, is the sole proof that draining is complete; no entry rescan runs.
 Completion deletes both targets' transient `LogicalKey::Centroid` keys as both
 targets promote to `Ready`, protecting and rewriting only their structural
 `Header`s so their counters keep accepting concurrent writes. Every internal
-membership commit (`split_leaf_atomic`, `expose_split`,
-`relocate_child_entries`, `finalize_split`, `merge_leaf_atomic`,
+membership commit (`split_or_expose`,
+`relocate_child_entries`, `finalize_split`, `merge_or_begin`,
 `finalize_merge`, and root split promotion) increments the touched internal
 partition's `Header::cache_epoch` by `+1`, increments `child_edits` by
 `added.len() + removed.len()`, updates `child_digest`, stages one `ChildDelta`
@@ -305,14 +307,14 @@ or bounded point deletes of its fixed metadata keys (plus any retained internal
 
 ## 5. Merge
 
-A merge uses a 1-transaction atomic fast path (`merge_leaf_atomic`) for quiet
+A merge uses a 1-transaction atomic fast path (`merge_or_begin`) for quiet
 undersized non-root level-1 leaves, falling back within the same transaction to
 the multi-step reselect-then-drain protocol (`Ready -> Merging -> completed`)
 for concurrently mutated leaves, leaves whose planned targets/witness leave
 `Ready`, over-budget leaves, and all internal partitions (`level > 1`)
 ([ADR 0008](../adr/0008-reselect-merge-targets.md)).
 
-### 5.1 1-transaction atomic leaf merge (`merge_leaf_atomic`)
+### 5.1 1-transaction atomic leaf merge (`merge_or_begin`)
 
 For an undersized non-root `Ready` leaf (`level == 1`,
 `entry_count < min_leaf_partition_entries`):
@@ -390,7 +392,7 @@ structure, so a continuously written leaf still starts and finishes its split
 or merge.
 
 All transitions update hash-sharded `MaintenanceHint` keys atomically in the
-same transaction (`split_leaf_atomic`, `expose_split`, `merge_leaf_atomic`,
+same transaction (`split_or_expose`, `merge_or_begin`,
 `begin_merge`, merge relocations, and completion/retirement across both
 clear-range and point-delete branches). Because writers do not protect leaf
 counts, concurrent writers can jointly push a leaf across a threshold without

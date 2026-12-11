@@ -244,7 +244,14 @@ pub(crate) async fn partition_hinted<T: ReadOps>(
     if hinted.is_empty() {
         return Ok(partitioned);
     }
-    let views = topology::read_views(txn, manifest.logical_index_id(), &hinted).await?;
+    let views = topology::read_views(
+        txn,
+        manifest.logical_index_id(),
+        hinted
+            .iter()
+            .map(|(tree_key, partition)| (tree_key, *partition)),
+    )
+    .await?;
     for (hint, view) in hinted.into_iter().zip(views) {
         if view.is_some_and(|view| is_actionable(manifest.config(), hint.1, view)) {
             partitioned.actionable.push(hint);
@@ -281,7 +288,14 @@ pub(crate) async fn delete_stale_batch<T: WriteTxn>(
         .flat_map(|(tree_key, partition)| topology::header_keys(index, tree_key, *partition))
         .collect();
     txn.protect(&keys)?;
-    let views = topology::read_views(txn, index, candidates).await?;
+    let views = topology::read_views(
+        txn,
+        index,
+        candidates
+            .iter()
+            .map(|(tree_key, partition)| (tree_key, *partition)),
+    )
+    .await?;
     let mut mutations = txn.mutations();
     let mut staged = false;
     for ((tree_key, partition), view) in candidates.iter().zip(views) {
@@ -294,38 +308,4 @@ pub(crate) async fn delete_stale_batch<T: WriteTxn>(
         txn.apply_final(mutations).await?;
     }
     Ok(staged)
-}
-
-/// Deletes a stale hint inside `txn` only after protecting the partition's
-/// exact view (`Header` and, for a leaf, `LeafCounter`) and confirming it is
-/// absent or non-actionable.
-///
-/// Returns `Ok(true)` when a delete was staged and `txn` should be committed,
-/// or `Ok(false)` when no write is needed (the partition is still actionable or
-/// the hint is already absent).
-pub(crate) async fn delete_if_stale<T: WriteTxn>(
-    txn: &mut WriteLogicalTxn<'_, T>,
-    tree_key: &TreeKey,
-    partition: PartitionKey,
-) -> Result<bool> {
-    let manifest = txn.require_manifest()?;
-    let index = manifest.logical_index_id();
-    // Protecting the exact view ensures any concurrent mutation or transition
-    // that makes this partition actionable aborts this cleanup commit rather
-    // than deleting the freshly written hint.
-    if let Some(header) =
-        topology::header_for_update(txn, index, tree_key, partition, topology::Fence::Exact).await?
-        && is_actionable(manifest.config(), partition, header)
-    {
-        return Ok(false);
-    }
-    let key = hint_key(index, tree_key, partition);
-    match txn.get(key.clone()).await? {
-        Some(PersistentValue::MaintenanceHint) => {
-            txn.delete(key).await?;
-            Ok(true)
-        }
-        Some(_) => Err(Error::new(ErrorKind::Corruption)),
-        None => Ok(false),
-    }
 }

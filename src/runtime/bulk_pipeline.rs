@@ -24,15 +24,15 @@ use crate::api::{
 use crate::bulk::files::io_error;
 use crate::bulk::graphs::GraphMemoryBudget;
 use crate::bulk::sharded::{
-    EncodedUpperTree, INDEX_ENTRY_BYTES, IdFrameEntry, IndexedFiles, LeafPlan, ScratchQuota,
-    SegmentIngest, ShardLocation, ShardRows, ShardState, assign_leaf_partition_keys,
+    AssignedLeafKey, EncodedUpperTree, INDEX_ENTRY_BYTES, IdFrameEntry, IndexedFiles, LeafPlan,
+    ScratchQuota, SegmentIngest, ShardLocation, ShardRows, ShardState, assign_leaf_partition_keys,
     build_shard_leaves_with_parallelism, compute_shard_remap, decode_id_entries,
-    decode_shard_centers, decode_shard_locations, decode_shard_slice, decode_shard_state,
-    encode_id_buckets, encode_leaf_shard, encode_record_group_bucket, encode_shard_locations,
-    encode_shard_slices, encode_shard_state, encode_upper_tree_nodes, ingest_segment_range,
-    plan_upper_tree_with_parallelism, read_checksummed_bytes, read_indexed_counts,
-    resolve_shard_locations, shard_locations_by_bucket, verify_id_bucket, write_checksummed_bytes,
-    write_indexed_slices,
+    decode_shard_center_tree_keys, decode_shard_centers, decode_shard_locations,
+    decode_shard_slice, decode_shard_state, encode_id_buckets, encode_leaf_shard,
+    encode_record_group_bucket, encode_shard_locations, encode_shard_slices, encode_shard_state,
+    encode_upper_tree_nodes, ingest_segment_range, plan_upper_tree_with_parallelism,
+    read_checksummed_bytes, read_indexed_counts, resolve_shard_locations,
+    shard_locations_by_bucket, verify_id_bucket, write_checksummed_bytes, write_indexed_slices,
 };
 use crate::bulk::{InputSnapshot, LtHash, ShardPlan, lock_mutex};
 use crate::observe::labels::Operation;
@@ -724,18 +724,36 @@ impl StageStore {
         }
     }
 
-    fn read_shard_centers(
-        &self,
-        s: u32,
-        manifest: &IndexManifest,
-    ) -> Result<Vec<(TreeKey, usize, TrainedCentroid)>> {
+    /// Reads shard `s`'s per-leaf Tree Keys in shard-local leaf order, without centroids.
+    fn read_shard_tree_keys(&self, s: u32, manifest: &IndexManifest) -> Result<Vec<TreeKey>> {
         match self {
             Self::Memory(m) => Ok(slot_guard(&m.shards, s)?
                 .as_ref()
                 .ok_or_else(corrupt)?
                 .leaves
                 .iter()
-                .map(|l| (l.tree_key.clone(), l.members.len(), l.centroid.clone()))
+                .map(|l| l.tree_key.clone())
+                .collect()),
+            Self::Disk(d) => decode_shard_center_tree_keys(
+                &read_checksummed_bytes(&d.key_path("centers", s))?,
+                manifest,
+            ),
+        }
+    }
+
+    /// Reads shard `s`'s per-leaf `(Tree Key, centroid)` pairs in shard-local leaf order.
+    fn read_shard_centers(
+        &self,
+        s: u32,
+        manifest: &IndexManifest,
+    ) -> Result<Vec<(TreeKey, TrainedCentroid)>> {
+        match self {
+            Self::Memory(m) => Ok(slot_guard(&m.shards, s)?
+                .as_ref()
+                .ok_or_else(corrupt)?
+                .leaves
+                .iter()
+                .map(|l| (l.tree_key.clone(), l.centroid.clone()))
                 .collect()),
             Self::Disk(d) => decode_shard_centers(
                 &read_checksummed_bytes(&d.key_path("centers", s))?,
@@ -826,7 +844,7 @@ struct PipelineContext<B: Backend> {
 /// Under tight memory budgets with many input segments (for example 512 MiB / 768D / 100k
 /// segments), greedily giving all memory slots to `scatter_conc` would collapse
 /// `segs_per_run` to `1` and explode the number of `ids-*`/`vec-*` run files opened in
-/// `STAGE_DEDUP` and `STAGE_LEAVES`.
+/// `STAGE_EMIT_RECORDS` and `STAGE_LEAVES`.
 ///
 /// In collaborative mode, `(segs_per_run, scatter_units)` is
 /// derived strictly from shared build parameters (`seg_count`, `target_shard_rows`) so
@@ -1133,8 +1151,7 @@ impl<B: Backend> PipelineContext<B> {
                 }
             }
         }
-        let base_count = rows.rows.len() as u64;
-        let shard_state = if base_count == 0 {
+        let shard_state = if rows.rows.is_empty() {
             ShardState {
                 rows,
                 leaves: Vec::new(),
@@ -1151,14 +1168,11 @@ impl<B: Backend> PipelineContext<B> {
                 check,
             )?
         };
-        let leaf_count = shard_state.leaves.len() as u64;
         self.store
             .put_shard_state(s, manifest, &self.plan, shard_state, check)?;
-        Ok(UnitOutput {
-            records: base_count,
-            aux_count: leaf_count,
-            ..UnitOutput::default()
-        })
+        // Leaves units report nothing: later stages read the stored shard state, and the
+        // stage barrier only gates reclamation.
+        Ok(UnitOutput::default())
     }
 
     /// Deterministically derives `LeafPlan` in memory from final per-shard centers.
@@ -1173,8 +1187,7 @@ impl<B: Backend> PipelineContext<B> {
                     if s.is_multiple_of(64) {
                         check()?;
                     }
-                    let centers = ctx.store.read_shard_centers(s, &ctx.env.manifest)?;
-                    shard_tks.push(centers.into_iter().map(|(tk, _, _)| tk).collect::<Vec<_>>());
+                    shard_tks.push(ctx.store.read_shard_tree_keys(s, &ctx.env.manifest)?);
                 }
                 let (assigned, trees, tree_buckets) =
                     assign_leaf_partition_keys(&shard_tks, |tks| tks.iter())?;
@@ -1467,7 +1480,7 @@ impl<B: Backend> PipelineContext<B> {
             if centers.len() != shard_keys.len() {
                 return Err(corrupt());
             }
-            for ((tk, _, centroid), ak) in centers.into_iter().zip(shard_keys) {
+            for ((tk, centroid), ak) in centers.into_iter().zip(shard_keys) {
                 if !ak.is_single_leaf_root && leaf_plan.trees[ak.tree_id as usize].tree_bucket == tb
                 {
                     by_key
@@ -1572,6 +1585,46 @@ impl<B: Backend> PipelineContext<B> {
         .await
     }
 
+    /// Resolves each of one shard's `assigned` leaves' exact `parent_hint`: `None` for a
+    /// single-leaf root, the root for two-level trees, and the planned parent recorded by
+    /// Stage 31 for deeper trees (loaded once per tree).
+    fn leaf_parent_hints(
+        &self,
+        leaf_plan: &LeafPlan,
+        assigned: &[AssignedLeafKey],
+    ) -> Result<Vec<Option<PartitionKey>>> {
+        let max_internal = u64::from(self.env.manifest.config().max_internal_partition_entries());
+        let mut deep_parents: HashMap<u32, Arc<Vec<u64>>> = HashMap::new();
+        let mut parent_hints = Vec::with_capacity(assigned.len());
+        for ak in assigned {
+            if ak.is_single_leaf_root {
+                parent_hints.push(None);
+                continue;
+            }
+            let total_leaves = leaf_plan
+                .trees
+                .get(ak.tree_id as usize)
+                .ok_or_else(corrupt)?
+                .total_leaves;
+            if total_leaves <= max_internal {
+                parent_hints.push(Some(PartitionKey::ROOT));
+                continue;
+            }
+            let parents = match deep_parents.entry(ak.tree_id) {
+                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    entry.insert(self.store.read_leaf_parents(ak.tree_id, total_leaves)?)
+                }
+            };
+            // Leaf Partition Keys start at 2, directly after the root.
+            let slot = usize::try_from(ak.partition_key.get().checked_sub(2).ok_or_else(corrupt)?)
+                .map_err(|_| corrupt())?;
+            let raw_parent = *parents.get(slot).ok_or_else(corrupt)?;
+            parent_hints.push(Some(PartitionKey::new(raw_parent).map_err(|_| corrupt())?));
+        }
+        Ok(parent_hints)
+    }
+
     /// Stage 32: Emits `[0x04 Leaf Partitions]` and reclaims final shard state.
     async fn run_emit_leaves(
         self: &Arc<Self>,
@@ -1599,57 +1652,7 @@ impl<B: Backend> PipelineContext<B> {
                                 if shard_state.leaves.is_empty() {
                                     return Ok(UnitOutput::default());
                                 }
-                                let max_internal = u64::from(
-                                    ctx_enc
-                                        .env
-                                        .manifest
-                                        .config()
-                                        .max_internal_partition_entries(),
-                                );
-                                let mut deep_parents: HashMap<u32, Arc<Vec<u64>>> = HashMap::new();
-                                let mut parent_hints = Vec::with_capacity(assigned.len());
-                                for ak in assigned {
-                                    if ak.is_single_leaf_root {
-                                        parent_hints.push(None);
-                                    } else {
-                                        let total_leaves = lp_u
-                                            .trees
-                                            .get(ak.tree_id as usize)
-                                            .ok_or_else(corrupt)?
-                                            .total_leaves;
-                                        if total_leaves <= max_internal {
-                                            parent_hints.push(Some(PartitionKey::ROOT));
-                                        } else {
-                                            let parents = match deep_parents.entry(ak.tree_id) {
-                                                std::collections::hash_map::Entry::Occupied(
-                                                    entry,
-                                                ) => entry.into_mut(),
-                                                std::collections::hash_map::Entry::Vacant(
-                                                    entry,
-                                                ) => {
-                                                    let loaded = ctx_enc.store.read_leaf_parents(
-                                                        ak.tree_id,
-                                                        total_leaves,
-                                                    )?;
-                                                    entry.insert(loaded)
-                                                }
-                                            };
-                                            let slot = usize::try_from(
-                                                ak.partition_key
-                                                    .get()
-                                                    .checked_sub(2)
-                                                    .ok_or_else(corrupt)?,
-                                            )
-                                            .map_err(|_| corrupt())?;
-                                            let raw_parent =
-                                                *parents.get(slot).ok_or_else(corrupt)?;
-                                            parent_hints.push(Some(
-                                                PartitionKey::new(raw_parent)
-                                                    .map_err(|_| corrupt())?,
-                                            ));
-                                        }
-                                    }
-                                }
+                                let parent_hints = ctx_enc.leaf_parent_hints(&lp_u, assigned)?;
                                 let enc = encode_leaf_shard(
                                     &ctx_enc.env.manifest,
                                     &shard_state,

@@ -317,9 +317,12 @@ impl<T: WriteTxn> WriteTxn for MeasuredTxn<T> {
         // include exactly the encoded keys and values handed to the Backend.
         let bytes = mutations.iter().fold(0_usize, |sum, mutation| {
             let charge = match mutation {
-                Mutation::Put { key, value } => key.len().saturating_add(value.len()),
+                Mutation::Put { key, value }
+                | Mutation::Add {
+                    key,
+                    operand: value,
+                } => key.len().saturating_add(value.len()),
                 Mutation::Delete { key } => key.len(),
-                _ => 0,
             };
             sum.saturating_add(charge)
         });

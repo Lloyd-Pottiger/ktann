@@ -2,70 +2,32 @@
 use super::*;
 use crate::api::{IndexConfig, LogicalIndexId, Metric};
 use crate::storage::ReadLogicalTxn;
-use crate::storage::backend::{
-    AdmissionBudget, CommitStart, HardLimits, Mutation, ReadOps, ScanPage,
-};
+use crate::storage::backend::{AdmissionBudget, HardLimits};
 use crate::storage::keys;
-use crate::storage::test_support::{MockReadTxn, pk};
+use crate::storage::test_support::{MockReadTxn, RecordingWriteTxn, pk};
 use crate::storage::topology::header_entries;
 use crate::storage::values::PartitionCentroid;
 use crate::storage::values::{IndexLifecycle, PersistentValue, StoredHeader, ValueCodec};
 use bytes::Bytes;
-use std::sync::{Arc, Mutex};
 
-struct ProofTxn {
+/// Opens a recording write transaction over `read` with key recording on.
+fn proof_write(
+    manifest: &IndexManifest,
     read: MockReadTxn,
-    protected: Arc<Mutex<Vec<Bytes>>>,
-}
-
-impl ReadOps for ProofTxn {
-    async fn get(&mut self, key: Bytes) -> Result<Option<Bytes>> {
-        self.read.get(key).await
-    }
-    async fn batch_get(&mut self, keys: Vec<Bytes>) -> Result<Vec<Option<Bytes>>> {
-        self.read.batch_get(keys).await
-    }
-    async fn scan(&mut self, range: &keys::KeyRange, limits: ScanLimits) -> Result<ScanPage> {
-        self.read.scan(range, limits).await
-    }
-    async fn batch_scan(
-        &mut self,
-        ranges: &[keys::KeyRange],
-        limits: ScanLimits,
-    ) -> Result<Vec<ScanPage>> {
-        self.read.batch_scan(ranges, limits).await
-    }
-}
-
-impl WriteTxn for ProofTxn {
-    fn protect(&mut self, keys: &[Bytes]) -> Result<()> {
-        self.protected.lock().unwrap().extend(keys.iter().cloned());
-        Ok(())
-    }
-    async fn get_for_update(&mut self, key: Bytes) -> Result<Option<Bytes>> {
-        self.protected.lock().unwrap().push(key.clone());
-        self.read.get(key).await
-    }
-    async fn batch_get_for_update(&mut self, keys: Vec<Bytes>) -> Result<Vec<Option<Bytes>>> {
-        self.protected.lock().unwrap().extend(keys.iter().cloned());
-        self.read.batch_get(keys).await
-    }
-    async fn put(&mut self, _: Bytes, _: Bytes) -> Result<()> {
-        unreachable!("proof only reads")
-    }
-    async fn delete(&mut self, _: Bytes) -> Result<()> {
-        unreachable!("proof only reads")
-    }
-    async fn batch_mutate(&mut self, _: Vec<Mutation>) -> Result<()> {
-        unreachable!("proof only reads")
-    }
-    async fn clear_range(&mut self, _: &keys::KeyRange) -> Result<()> {
-        unreachable!("proof only reads")
-    }
-    async fn commit_with(self, _: CommitStart) -> Result<()> {
-        unreachable!("proof only reads")
-    }
-    async fn rollback(self) {}
+) -> WriteLogicalTxn<'_, RecordingWriteTxn> {
+    WriteLogicalTxn::for_index(
+        RecordingWriteTxn::new(read.with_key_recording()),
+        manifest,
+        HardLimits {
+            max_key_bytes: 10_000,
+            max_value_bytes: 1 << 20,
+        },
+        AdmissionBudget {
+            max_mutations: 1_000,
+            max_mutation_bytes: 1 << 20,
+            mutation_key_overhead_bytes: 0,
+        },
+    )
 }
 
 fn fixture() -> (IndexManifest, TreeKey, Vec<(LogicalKey, PersistentValue)>) {
@@ -161,26 +123,8 @@ async fn begin_merge_peer_check_short_circuits_on_own_parent_and_falls_back_when
         ));
     }
 
-    let make_write = |changed: &[(LogicalKey, PersistentValue)]| {
-        let protected = Arc::new(Mutex::new(Vec::new()));
-        let write = WriteLogicalTxn::for_index(
-            ProofTxn {
-                read: raw(&manifest, changed).with_key_recording(),
-                protected: protected.clone(),
-            },
-            &manifest,
-            HardLimits {
-                max_key_bytes: 10_000,
-                max_value_bytes: 1 << 20,
-            },
-            AdmissionBudget {
-                max_mutations: 1_000,
-                max_mutation_bytes: 1 << 20,
-                mutation_key_overhead_bytes: 0,
-            },
-        );
-        (write, protected)
-    };
+    let make_write =
+        |changed: &[(LogicalKey, PersistentValue)]| proof_write(&manifest, raw(&manifest, changed));
 
     let leaf4_header =
         PartitionHeader::new(1, 1, 1, Some(pk(2)), PartitionTransition::Ready).unwrap();
@@ -188,14 +132,15 @@ async fn begin_merge_peer_check_short_circuits_on_own_parent_and_falls_back_when
     // Fast path: pk(4)'s advisory parent_hint (pk(2)) hits in O(1) and has Ready
     // sibling pk(6) -> returns and protects it without scanning root or sibling
     // parent pk(3).
-    let (mut write, protected) = make_write(&rows);
+    let mut write = make_write(&rows);
     assert_eq!(
         lock_incoming_edge_and_ready_witness(&mut write, &tree, pk(4), leaf4_header)
             .await
             .unwrap(),
         Some(pk(6))
     );
-    let locked = protected.lock().unwrap().clone();
+    let raw_write = write.into_raw();
+    let locked = raw_write.protected;
     assert!(locked.contains(&Bytes::from(keys::child_entry_key(
         index,
         &tree,
@@ -214,7 +159,7 @@ async fn begin_merge_peer_check_short_circuits_on_own_parent_and_falls_back_when
     let sibling_parent_prefix = keys::child_entry_range(index, &tree, pk(3))
         .start()
         .to_vec();
-    let read_mock = write.into_raw().read;
+    let read_mock = raw_write.read;
     assert_eq!(read_mock.scan_count_with_prefix(&root_prefix), 0);
     assert_eq!(read_mock.scan_count_with_prefix(&sibling_parent_prefix), 0);
 
@@ -228,7 +173,7 @@ async fn begin_merge_peer_check_short_circuits_on_own_parent_and_falls_back_when
     *value = PersistentValue::PartitionHeader(StoredHeader::from(
         PartitionHeader::new(1, 1, 1, Some(pk(2)), PartitionTransition::Merging).unwrap(),
     ));
-    let (mut write, _) = make_write(&fallback_rows);
+    let mut write = make_write(&fallback_rows);
     assert_eq!(
         lock_incoming_edge_and_ready_witness(&mut write, &tree, pk(4), leaf4_header)
             .await
@@ -251,7 +196,7 @@ async fn begin_merge_peer_check_short_circuits_on_own_parent_and_falls_back_when
             PartitionHeader::new(1, 1, 1, Some(parent_hint), PartitionTransition::Merging).unwrap(),
         ));
     }
-    let (mut write, _) = make_write(&no_ready_rows);
+    let mut write = make_write(&no_ready_rows);
     assert_eq!(
         lock_incoming_edge_and_ready_witness(&mut write, &tree, pk(4), leaf4_header)
             .await
@@ -263,43 +208,25 @@ async fn begin_merge_peer_check_short_circuits_on_own_parent_and_falls_back_when
 #[tokio::test]
 async fn resolve_and_lock_parent_fast_paths_fresh_hint_and_falls_back_on_stale_hint() {
     let (manifest, tree, rows) = fixture();
-    let make_write = || {
-        let protected = Arc::new(Mutex::new(Vec::new()));
-        let write = WriteLogicalTxn::for_index(
-            ProofTxn {
-                read: raw(&manifest, &rows).with_key_recording(),
-                protected: protected.clone(),
-            },
-            &manifest,
-            HardLimits {
-                max_key_bytes: 10_000,
-                max_value_bytes: 1 << 20,
-            },
-            AdmissionBudget {
-                max_mutations: 1_000,
-                max_mutation_bytes: 1 << 20,
-                mutation_key_overhead_bytes: 0,
-            },
-        );
-        (write, protected)
-    };
+    let make_write = || proof_write(&manifest, raw(&manifest, &rows));
 
     // Fresh hint: pk(4) points directly to pk(2) -> O(1) batch_get_for_update and no scans.
     let fresh_header =
         PartitionHeader::new(1, 1, 1, Some(pk(2)), PartitionTransition::Ready).unwrap();
-    let (mut write, protected) = make_write();
+    let mut write = make_write();
     let (parent, parent_hdr, _) = resolve_and_lock_parent(&mut write, &tree, pk(4), fresh_header)
         .await
         .unwrap();
     assert_eq!(parent, pk(2));
     assert_eq!(parent_hdr.level(), 2);
-    assert_eq!(protected.lock().unwrap().len(), 2);
-    assert_eq!(write.into_raw().read.scans, 0);
+    let raw_write = write.into_raw();
+    assert_eq!(raw_write.protected.len(), 2);
+    assert_eq!(raw_write.read.scans, 0);
 
     // Stale hint pointing to retired/absent parent pk(99) -> falls back to root walk and finds pk(2).
     let retired_hint =
         PartitionHeader::new(1, 1, 1, Some(pk(99)), PartitionTransition::Ready).unwrap();
-    let (mut write, _) = make_write();
+    let mut write = make_write();
     let (parent, parent_hdr, _) = resolve_and_lock_parent(&mut write, &tree, pk(4), retired_hint)
         .await
         .unwrap();
@@ -310,7 +237,7 @@ async fn resolve_and_lock_parent_fast_paths_fresh_hint_and_falls_back_on_stale_h
     // Stale hint pointing to promoted root pk(1) (level 3 != 2, ChildEntry moved out) -> falls back cleanly.
     let promoted_root_hint =
         PartitionHeader::new(1, 1, 1, Some(pk(1)), PartitionTransition::Ready).unwrap();
-    let (mut write, _) = make_write();
+    let mut write = make_write();
     let (parent, parent_hdr, _) =
         resolve_and_lock_parent(&mut write, &tree, pk(4), promoted_root_hint)
             .await

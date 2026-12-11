@@ -370,14 +370,15 @@ digests:
 | `PartitionKind` | `level` label | Cached payload | Epoch validation / scope |
 | --- | --- | --- | --- |
 | `Leaf` | `"leaf"` | Columnar SoA `LeafBody` (packed IDs, decoded `LeafCenter`, sign codes and factor columns in 16-entry FastScan blocks, columnar `LeafColumns`), read in one range from the `LeafCenter` key through every Leaf Entry | Validated against the snapshot `LeafCounter` `cache_epoch`; body counts verified before install |
-| `Internal` / `InternalGraph` | `"internal"` | Shared `Arc<InternalBody>` (child keys, centroids, optional dispersions) or `InternalGraphBody` (`Arc<InternalBody>` anchor + `Arc<Graph>` with embedded `base_keys` + lightweight catch-up overlay) | Validated against snapshot `(Header::cache_epoch, Header::graph_epoch, Header::child_digest)`; supports O(delta) `ChildDelta` catch-up via `lookup_latest_internal` and sharing across `Internal -> InternalGraph` upgrades and maintenance ([ADR 0023](../adr/0023-committed-internal-routing-cache.md), [ADR 0029](../adr/0029-asynchronous-local-graph-maintenance.md)) |
+| `Internal` / `InternalGraph` | `"internal"` | Shared `Arc<InternalBody>` (child keys, centroids, optional dispersions) or `InternalGraphBody` (`Arc<InternalBody>` anchor + `Arc<Graph>` with embedded `base_keys` + lightweight catch-up overlay) | Validated against snapshot `(Header::cache_epoch, Header::graph_epoch, Header::child_digest)`; supports O(delta) `ChildDelta` catch-up from the stale body a lookup returns and sharing across `Internal -> InternalGraph` upgrades and maintenance ([ADR 0023](../adr/0023-committed-internal-routing-cache.md), [ADR 0029](../adr/0029-asynchronous-local-graph-maintenance.md)) |
 | `Synopsis` | `"synopsis"` | Decoded `PartitionSynopsis` | Leaves keyed by their snapshot `LeafCounter` `cache_epoch`; never synthesized from `LeafBody` |
 | `Record` | `"record"` | Validated `Arc<[f32]>` canonical vector (`dim` floats; no payload/fields) | Keyed by `(index_id, tree_key, pk, record_id)` + the leaf's `LeafCounter` `cache_epoch` |
 
 Entries are immutable and never pinned. Lookups take only the shard read lock
 with saturating 2-bit atomic frequency counters (reporting older epochs lazily as
 `StaleMiss` without a write lock, while newer epochs remain `Miss` for
-historical snapshots). Batch APIs lock each touched shard once per batch and emit
+historical snapshots). A `StaleMiss` on an internal body also returns that body
+for `ChildDelta` catch-up, so each visit records exactly one lookup. Batch APIs lock each touched shard once per batch and emit
 `ktann.cache.lookup` / `ktann.cache.install` outside locks. Concurrent misses may
 race to install; items exceeding capacity are served without installation;
 corruption is never cached.
@@ -392,9 +393,9 @@ required) and `Header::cache_epoch` govern cache reuse and loading:
   Skips `GraphDescriptor`, `GraphChunk`, `ChildDelta`, and `ChildEntry` reads
   ([ADR 0019](../adr/0019-fail-closed-and-verify-offline.md)).
 - **Warm remote-reader `ChildDelta` catch-up (`cached.cache_epoch <= snap.cache_epoch` and `snap.cache_epoch - cached.cache_epoch <= CHILD_DELTA_WINDOW`)**:
-  `PartitionCache::lookup_latest_internal` (and non-metric `peek_latest_internal`
-  after an already-accounted batch probe) locates the latest cached internal
-  body. When `cached.cache_epoch < snap.cache_epoch`, the reader scans
+  The visit's single `PartitionCache::lookup_batch` probe returns the cached
+  internal body whenever its epoch is at or below the snapshot epoch. When
+  `cached.cache_epoch < snap.cache_epoch`, the reader scans
   `ChildDelta(P, cached_epoch + 1 ..= snap_epoch)`, verifies exact contiguous
   epochs fail-closed, replays into net `(added, removed)` canceling add-then-delete
   pairs, `batch_get`s `ChildEntry(P, net_added)`, updates the homomorphic

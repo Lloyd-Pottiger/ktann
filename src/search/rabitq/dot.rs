@@ -27,9 +27,9 @@
 //! operations, no FMA contraction, fixed reduction order), so results stay
 //! bit-identical to the portable kernel.
 
+use super::CodeRef;
 use super::blocks::{BLOCK, SignBlock, UNIT_BYTES, UNIT_ROW_BYTES};
 use super::score::{self, BlockBounds, LeafProbe, RaBitQQuery};
-use super::sign::CenterView;
 
 /// One leaf-scan implementation, selected once per prepared query.
 ///
@@ -148,20 +148,15 @@ impl DotKernel {
 
     /// Computes the per-leaf query terms.
     #[inline]
-    pub(super) fn probe(
-        self,
-        query: &RaBitQQuery,
-        center: CenterView<'_>,
-        center_norm_sq: f64,
-    ) -> LeafProbe {
+    pub(super) fn probe(self, query: &RaBitQQuery, center: CodeRef<'_>) -> LeafProbe {
         match self.0 {
-            Isa::Portable => score::probe(query, center, center_norm_sq),
+            Isa::Portable => score::probe(query, center),
             // SAFETY: `detect` or `supported` confirmed the target features.
             #[cfg(target_arch = "x86_64")]
-            Isa::Avx2 => unsafe { x86::probe_avx2(query, center, center_norm_sq) },
+            Isa::Avx2 => unsafe { x86::probe_avx2(query, center) },
             // SAFETY: as above.
             #[cfg(target_arch = "x86_64")]
-            Isa::Avx512 => unsafe { x86::probe_avx512(query, center, center_norm_sq) },
+            Isa::Avx512 => unsafe { x86::probe_avx512(query, center) },
         }
     }
 }
@@ -237,7 +232,7 @@ mod x86 {
         _mm512_slli_epi16, _mm512_srli_epi16, _mm512_sub_epi16,
     };
 
-    use super::{BLOCK, BlockBounds, CenterView, LeafProbe, RaBitQQuery, SignBlock, UNIT_BYTES};
+    use super::{BLOCK, BlockBounds, CodeRef, LeafProbe, RaBitQQuery, SignBlock, UNIT_BYTES};
     use crate::search::rabitq::score;
 
     /// Table bytes per unit: `sum(l)` and `sum(h)` tables for the low- and
@@ -516,24 +511,16 @@ mod x86 {
     ///
     /// The CPU must support AVX2.
     #[target_feature(enable = "avx2")]
-    pub(super) unsafe fn probe_avx2(
-        query: &RaBitQQuery,
-        center: CenterView<'_>,
-        center_norm_sq: f64,
-    ) -> LeafProbe {
-        score::probe(query, center, center_norm_sq)
+    pub(super) unsafe fn probe_avx2(query: &RaBitQQuery, center: CodeRef<'_>) -> LeafProbe {
+        score::probe(query, center)
     }
 
     /// # Safety
     ///
     /// The CPU must support AVX-512F.
     #[target_feature(enable = "avx512f,avx512bw")]
-    pub(super) unsafe fn probe_avx512(
-        query: &RaBitQQuery,
-        center: CenterView<'_>,
-        center_norm_sq: f64,
-    ) -> LeafProbe {
-        score::probe(query, center, center_norm_sq)
+    pub(super) unsafe fn probe_avx512(query: &RaBitQQuery, center: CodeRef<'_>) -> LeafProbe {
+        score::probe(query, center)
     }
 }
 

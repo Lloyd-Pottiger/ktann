@@ -126,22 +126,13 @@ pub fn run() -> Result<(), String> {
                 usize::try_from(row_bytes).map_err(|_| "row cache exceeds address space")?,
             );
             config.set_row_cache(&row_cache);
-            ktann_rocksdb::configure_column_family(&mut config);
             let runtime_config = runtime_config
                 .with_partition_cache_bytes(cache_bytes - row_bytes)
                 .map_err(|e| e.to_string())?;
             eprintln!("rocksdb_row_cache_capacity_bytes={row_bytes}");
-            let default_cf = rocksdb::ColumnFamilyDescriptor::new(
-                rocksdb::DEFAULT_COLUMN_FAMILY_NAME,
-                config.clone(),
-            );
             let db = Arc::new(
-                rocksdb::OptimisticTransactionDB::open_cf_descriptors(
-                    &config,
-                    &options.database,
-                    [default_cf],
-                )
-                .map_err(|e| e.to_string())?,
+                ktann_rocksdb::open_database(&config, &options.database)
+                    .map_err(|e| e.to_string())?,
             );
             let backend = RocksDbBackend::new(
                 db,

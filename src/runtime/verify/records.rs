@@ -341,19 +341,18 @@ fn entry_matches(
         return false;
     };
     let code = &raw_value[raw_value.len() - code_len..];
-    let mut bits = Vec::new();
-    let Ok(factors) = rabitq::decode_into(code, dimension, &mut bits) else {
+    let Ok(factors) = rabitq::validate(code, dimension) else {
         return false;
     };
-    let view = center.view();
+    let center = center.code_ref();
     let signs_match = expected
         .sampled
         .iter()
         .take(dimension)
         .enumerate()
         .all(|(i, &value)| {
-            let nonnegative = !(f64::from(value) - view.component(i)).is_sign_negative();
-            (bits[i / 64] >> (i % 64) & 1 == 1) == nonnegative
+            let nonnegative = !(f64::from(value) - center.component(i)).is_sign_negative();
+            rabitq::sign_bit(code, i) == nonnegative
         });
     let norm_matches = factors.error_unit.is_infinite() || {
         let center_residual = f64::from(factors.center_residual);

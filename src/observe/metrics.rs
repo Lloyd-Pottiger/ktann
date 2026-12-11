@@ -604,11 +604,6 @@ pub(crate) fn search_budget(usage: &SearchBudgetUsage, exhausted: &SearchBudgetE
     }
 }
 
-/// Counts one Partition Cache lookup by level and result.
-pub(crate) fn cache_lookup(level: PartitionKind, result: CacheLookupResult) {
-    cache_lookup_batch(level, result, 1);
-}
-
 /// Counts a batch of Partition Cache lookups by level and result.
 pub(crate) fn cache_lookup_batch(level: PartitionKind, result: CacheLookupResult, count: u64) {
     if count == 0 {
@@ -979,7 +974,7 @@ mod tests {
             search_stage_finished(SearchStage::ApproximateSelection, Duration::from_millis(1));
             routing_graph_restored(Duration::from_millis(2));
             drop(mutation_stage_started(MutationStage::Routing));
-            cache_lookup(PartitionKind::Leaf, CacheLookupResult::Hit);
+            cache_lookup_batch(PartitionKind::Leaf, CacheLookupResult::Hit, 1);
             cache_install_batch(PartitionKind::Internal, CacheInstallResult::SkippedStale, 1);
             cache_bytes(512);
             fixup_admission(FixupAdmission::Duplicate, 2);

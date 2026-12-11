@@ -161,7 +161,7 @@ impl LeafEntry {
         &self.fields
     }
 
-    /// Returns the absolute contiguous `i8` RaBitQ bytes.
+    /// Returns the canonical center-relative sign-code bytes.
     #[must_use]
     pub const fn rabitq(&self) -> &Bytes {
         self.rabitq.as_bytes()
@@ -234,7 +234,10 @@ pub(super) fn encode_leaf_center(
     if value.center.dimension() != manifest.config().dimension() {
         return Err(Error::invalid_argument());
     }
-    encoder.bytes(value.center.as_bytes());
+    value
+        .center
+        .code_ref()
+        .for_each_wire_chunk(|chunk| encoder.bytes(chunk));
     Ok(())
 }
 
@@ -244,8 +247,7 @@ pub(super) fn decode_leaf_center(
 ) -> Result<LeafCenterValue> {
     let dimension = manifest.config().dimension();
     let expected = rabitq::center_encoded_len(dimension).map_err(|_| corrupt())?;
-    let bytes = decoder.take_bytes(expected)?;
-    let center = LeafCenter::decode(bytes, dimension).map_err(|_| corrupt())?;
+    let center = LeafCenter::decode(decoder.take(expected)?, dimension).map_err(|_| corrupt())?;
     Ok(LeafCenterValue::new(center))
 }
 

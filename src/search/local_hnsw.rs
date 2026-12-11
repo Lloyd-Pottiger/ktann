@@ -2,8 +2,8 @@
 //!
 //! This module performs no IO or normalization. It builds encoded flat-CSR
 //! records directly from contiguous SoA [`InternalBody`] projections, restores
-//! complete internal graph bodies, and scores routing queries over them using
-//! pure-Rust inlined `f64` metric kernels.
+//! complete internal graph bodies, and scores routing queries over them with
+//! exact integer dots over `i8` centroid codes.
 
 pub(crate) mod body;
 pub(crate) mod codec;
@@ -20,7 +20,7 @@ use crate::storage::keys::TreeKey;
 use crate::storage::values::GRAPH_MIN_NODES;
 
 use super::numeric::{MetricKernel, apply_cosine_dispersion};
-use super::rabitq::{CentroidQuery, CodeRef};
+use super::rabitq::{CentroidQuery, CodeDistance, CodeRef};
 
 /// Domain seed for deterministic per-partition HNSW level-sampler derivation.
 const PARTITION_SEED_DOMAIN: u64 = 0x4b54_414e_4e01_6700;
@@ -291,14 +291,14 @@ fn prepare_inner_product_aug_z(
 /// `Cosine` HNSW construction, hoisting metric dispatch outside build loops.
 struct BuildDirectDistance<'a, const IS_L2: bool> {
     body: &'a InternalBody,
+    codes: CodeDistance,
 }
 
 impl<const IS_L2: bool> graph::DistanceEval for BuildDirectDistance<'_, IS_L2> {
     #[inline]
     fn distance(&self, a: u32, b: u32) -> f64 {
-        let metric = if IS_L2 { Metric::L2 } else { Metric::Cosine };
-        MetricKernel::code_distance(
-            metric,
+        self.codes.distance(
+            IS_L2,
             self.body.centroid(a as usize),
             self.body.centroid(b as usize),
         )
@@ -309,6 +309,7 @@ impl<const IS_L2: bool> graph::DistanceEval for BuildDirectDistance<'_, IS_L2> {
 /// for `Metric::InnerProduct` HNSW construction.
 struct BuildAugL2Distance<'a> {
     body: &'a InternalBody,
+    codes: CodeDistance,
     z: &'a [f64],
 }
 
@@ -316,8 +317,9 @@ impl graph::DistanceEval for BuildAugL2Distance<'_> {
     #[inline]
     fn distance(&self, a: u32, b: u32) -> f64 {
         let (a, b) = (a as usize, b as usize);
-        let l2 =
-            MetricKernel::code_distance(Metric::L2, self.body.centroid(a), self.body.centroid(b));
+        let l2 = self
+            .codes
+            .distance(true, self.body.centroid(a), self.body.centroid(b));
         let dz = self.z[a] - self.z[b];
         l2 + dz * dz
     }
@@ -434,13 +436,14 @@ fn build_mutable_for_body(
     check: &dyn Fn() -> Result<()>,
 ) -> Result<(graph::MutableGraph, usize)> {
     let seed = partition_seed(parameters.seed, tree, parent);
+    let codes = CodeDistance::detect();
     match kernel.metric() {
         Metric::L2 => graph::MutableGraph::build(
             body.len(),
             parameters.m,
             parameters.ef_construction,
             seed,
-            &BuildDirectDistance::<true> { body },
+            &BuildDirectDistance::<true> { body, codes },
             check,
         ),
         Metric::Cosine => graph::MutableGraph::build(
@@ -448,7 +451,7 @@ fn build_mutable_for_body(
             parameters.m,
             parameters.ef_construction,
             seed,
-            &BuildDirectDistance::<false> { body },
+            &BuildDirectDistance::<false> { body, codes },
             check,
         ),
         Metric::InnerProduct => {
@@ -458,7 +461,7 @@ fn build_mutable_for_body(
                 parameters.m,
                 parameters.ef_construction,
                 seed,
-                &BuildAugL2Distance { body, z: &z },
+                &BuildAugL2Distance { body, codes, z: &z },
                 check,
             );
             drop(z);

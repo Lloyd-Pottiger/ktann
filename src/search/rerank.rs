@@ -1,12 +1,11 @@
 //! Exact Vector Record reranking for globally selected Leaf Entries.
 //!
 //! Only SQL TRUE entries qualify. Following ADR 0019, reranking trusts
-//! atomically maintained projections: for candidates originating from a
-//! Leaf Partition, it first batch-probes [`PartitionCache`] for validated
-//! canonical `f32` vectors keyed by `(index, tree_key, partition, record_id,
-//! ready_epoch)` (zero KV reads on warm hits). Cache misses and candidates from
-//! transitional leaf states batch-read only `LogicalKey::Record` from one
-//! snapshot and validate each `VectorRecord`'s frame, trailing filter fields,
+//! atomically maintained projections: it first batch-probes
+//! [`PartitionCache`] for validated canonical `f32` vectors keyed by each
+//! candidate's leaf provenance `(index, tree_key, partition, record_id,
+//! cache_epoch)` (zero KV reads on warm hits). Cache misses batch-read only
+//! `LogicalKey::Record` from one snapshot and validate each `VectorRecord`'s frame, trailing filter fields,
 //! and exact exhaustion before validating canonical little-endian `f32` bits
 //! and exact eight-chain `f64` distance ranking — and only after full
 //! fail-closed validation succeeds are leaf vectors published to
@@ -121,7 +120,6 @@ pub(crate) async fn exact_rerank_validated<T: ReadOps>(
         let batch_size = record_load_batch(dimension);
         let record_work = 64 + dimension.saturating_mul(2);
         let cache_enabled = cache.capacity_bytes() > 0;
-        let mut ready_slots = Vec::new();
         let mut cached = Vec::new();
         let mut miss_indices = Vec::new();
         // Rerank in ascending optimistic-bound order and stop once the next
@@ -151,7 +149,7 @@ pub(crate) async fn exact_rerank_validated<T: ReadOps>(
             start = end;
 
             if cache_enabled {
-                probe_batch_cache(cache, index, trees, batch, &mut ready_slots, &mut cached);
+                probe_batch_cache(cache, index, trees, batch, &mut cached);
             } else {
                 cached.clear();
             }
@@ -188,10 +186,9 @@ pub(crate) async fn exact_rerank_validated<T: ReadOps>(
                         .next()
                         .flatten()
                         .ok_or_else(|| Error::new(ErrorKind::Corruption))?;
-                    // `cached` is non-empty iff caching is enabled and at least
-                    // one candidate in this batch carries valid leaf provenance.
+                    // `cached` is non-empty iff caching is enabled.
                     let ready_to_cache = if !cached.is_empty() {
-                        ready_provenance(candidate, trees)
+                        Some(provenance(candidate, trees))
                     } else {
                         None
                     };
@@ -273,58 +270,35 @@ fn kth_ranking(scratch: &mut Vec<f64>, scored: &[(Bytes, f64)], k: usize) -> f64
         .1
 }
 
-/// Resolves a candidate's leaf provenance against `trees`.
-fn ready_provenance<'a>(
-    candidate: &LeafCandidate,
-    trees: &'a [TreeKey],
-) -> Option<(&'a TreeKey, LeafRef)> {
-    let ready = candidate.leaf_ref()?;
-    let tree_key = trees.get(ready.tree as usize)?;
-    Some((tree_key, ready))
+/// Resolves a candidate's leaf provenance against `trees`. Traversal assigns
+/// every candidate's tree ordinal from this same `trees` slice.
+fn provenance<'a>(candidate: &LeafCandidate, trees: &'a [TreeKey]) -> (&'a TreeKey, LeafRef) {
+    let leaf = candidate.leaf_ref();
+    (&trees[leaf.tree as usize], leaf)
 }
 
-/// Batch-probes `cache` for all candidates in `batch` carrying valid leaf
-/// provenance, reusing `ready_slots` and `cached` across chunks.
-///
-/// Leaves `cached` empty when no candidate in `batch` has valid leaf
-/// provenance, and aligned 1:1 with `batch` otherwise.
+/// Batch-probes `cache` for every candidate in `batch`, leaving `cached`
+/// aligned 1:1 with `batch` and reusing its allocation across chunks.
 fn probe_batch_cache(
     cache: &PartitionCache,
     index: LogicalIndexId,
     trees: &[TreeKey],
     batch: &[LeafCandidate],
-    ready_slots: &mut Vec<usize>,
     cached: &mut Vec<Option<Arc<[f32]>>>,
 ) {
-    ready_slots.clear();
-    cached.clear();
-    let mut lookup_reqs = Vec::new();
-    for (slot, candidate) in batch.iter().enumerate() {
-        if let Some((tree_key, ready)) = ready_provenance(candidate, trees) {
-            if lookup_reqs.is_empty() {
-                lookup_reqs.reserve_exact(batch.len() - slot);
-            }
-            ready_slots.push(slot);
-            lookup_reqs.push((
+    let lookup_reqs: Vec<_> = batch
+        .iter()
+        .map(|candidate| {
+            let (tree_key, leaf) = provenance(candidate, trees);
+            (
                 tree_key,
-                ready.partition,
+                leaf.partition,
                 candidate.record_id().as_ref(),
-                ready.epoch,
-            ));
-        }
-    }
-    if lookup_reqs.is_empty() {
-        return;
-    }
-    let hits = cache.lookup_record_batch(index, &lookup_reqs);
-    if ready_slots.len() == batch.len() {
-        *cached = hits;
-    } else {
-        cached.resize(batch.len(), None);
-        for (&slot, hit) in ready_slots.iter().zip(hits) {
-            cached[slot] = hit;
-        }
-    }
+                leaf.epoch,
+            )
+        })
+        .collect();
+    *cached = cache.lookup_record_batch(index, &lookup_reqs);
 }
 
 async fn fetch_raw_records<'a, T: ReadOps>(
@@ -440,7 +414,15 @@ mod tests {
     }
 
     fn candidate(record: &TestRecord, rough: f64) -> LeafCandidate {
-        LeafCandidate::from_test(Bytes::copy_from_slice(record.id.as_bytes()), rough)
+        LeafCandidate::from_test(
+            Bytes::copy_from_slice(record.id.as_bytes()),
+            rough,
+            LeafRef {
+                tree: 0,
+                partition: leaf(1),
+                epoch: 1,
+            },
+        )
     }
 
     fn record_item(manifest: &IndexManifest, record: &TestRecord) -> (Vec<u8>, Vec<u8>) {
@@ -749,7 +731,7 @@ mod tests {
             .iter()
             .enumerate()
             .map(|(index, record)| {
-                LeafCandidate::from_test_leaf(
+                LeafCandidate::from_test(
                     Bytes::copy_from_slice(record.id.as_bytes()),
                     index as f64,
                     LeafRef {
@@ -931,42 +913,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn non_ready_corrupt_and_zero_capacity_never_cache_records() {
+    async fn corrupt_and_zero_capacity_never_cache_records() {
         let records = fixture_records(4);
         let manifest = manifest(Metric::L2);
         let trees = [tree_key(0)];
         let kernel = MetricKernel::new(DIMENSION, Metric::L2).expect("valid kernel");
         let mut coop = CoopBudget::new();
 
-        // 1. Candidates without provenance (`leaf_ref == None`) always read from KV and never install.
         let cache = PartitionCache::new(1 << 20);
-        for _ in 0..2 {
-            let mut txn =
-                ReadLogicalTxn::for_index(mock_txn(record_data(&manifest, &records)), &manifest);
-            let outcome = exact_rerank_validated(
-                &mut txn,
-                &cache,
-                &trees,
-                exact_query(kernel, &QUERY),
-                candidates(&records),
-                2,
-                &mut coop,
-                &|| Ok(()),
-            )
-            .await
-            .expect("non-ready rerank");
-            assert_eq!(txn.into_raw().batch_sizes, vec![records.len()]);
-            assert_eq!(outcome.exact_rerank_candidates(), records.len() as u32);
-        }
-        assert_eq!(
-            cache.lookup_record_batch(
-                manifest.logical_index_id(),
-                &[(&trees[0], leaf(1), b"r00", 1)],
-            ),
-            vec![None]
-        );
 
-        // 2. Corrupt VectorRecord fails closed and installs NOTHING from that batch.
+        // 1. Corrupt VectorRecord fails closed and installs NOTHING from that batch.
         let mut corrupt_data = record_data(&manifest, &records);
         corrupt_data[1].1.push(0xff); // trailing garbage on second record
         let mut bad_txn = ReadLogicalTxn::for_index(mock_txn(corrupt_data), &manifest);
@@ -998,7 +954,7 @@ mod tests {
             "corrupt batch must never populate record cache"
         );
 
-        // 3. Zero capacity disables record caching completely.
+        // 2. Zero capacity disables record caching completely.
         let disabled = PartitionCache::new(0);
         for _ in 0..2 {
             let mut txn =

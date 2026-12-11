@@ -70,9 +70,10 @@
 //! ```
 //!
 //! Vector lengths (`dim` little-endian `f32` components), schema field counts
-//! (`IndexManifest::config().fields().len()`), and RaBitQ payload
-//! lengths (`8 + dim` bytes) are fixed by `IndexManifest` without
-//! repeating a length prefix or key-carried identity (`record_id`, `child`). A typed value uses tag `0=NULL`, `1=Bool`,
+//! (`IndexManifest::config().fields().len()`), and RaBitQ code lengths
+//! (`8 + dim` bytes for `i8` centroid codes, `20 + 8 * ceil(dim / 64)` for
+//! sign codes) are fixed by `IndexManifest` without repeating a length prefix
+//! or key-carried identity (`record_id`, `child`). A typed value uses tag `0=NULL`, `1=Bool`,
 //! `2=I64`, `3=F64`, or `4=String`; Bool has one canonical byte and String is
 //! `sized<u8>`. A Field Schema stores its `sized8<u8>` name, type, nullable
 //! byte, synopsis tag, and configured Bloom input (`expected_distinct`,
@@ -84,9 +85,10 @@
 //! NULL/non-NULL flags, optional typed extrema, and the schema-governed
 //! fixed-size multi-probe Bloom byte string for synopsis-tracked non-Tree-Key
 //! fields only; indexes with zero synopsis-tracked fields persist no `Synopsis`
-//! keys. The nested RaBitQ payload is an 8-byte
-//! little-endian header followed by `dim` contiguous `i8` codes in
-//! `[-127, 127]` (`-128` is rejected fail-closed).
+//! keys. A nested `i8` centroid code is an 8-byte little-endian header
+//! followed by `dim` contiguous `i8` codes in `[-127, 127]` (`-128` is
+//! rejected fail-closed); a Leaf Entry sign code is relative to its leaf's
+//! `LeafCenter`.
 
 use bytes::Bytes;
 
@@ -119,7 +121,9 @@ pub use authority::{
     PartitionHeader, PartitionState, PartitionTransition, StoredHeader, TreeManifest,
     child_entry_digest_u128,
 };
-pub(crate) use authority::{child_code_digest_u128, child_entry_digest_from_raw};
+pub(crate) use authority::{
+    child_code_digest_u128, child_entries_digest_u128, child_entry_digest_from_raw,
+};
 pub(crate) use build::MAX_SPLIT_KEYS;
 #[doc(inline)]
 pub use build::{BuildDescriptor, BuildPhase, BuildState};
@@ -648,7 +652,7 @@ impl<'a> ValueCodec<'a> {
     }
 
     /// Validates a canonical `LeafEntry` value frame, non-Tree-Key typed fields,
-    /// canonical contiguous `i8` RaBitQ payload, and exact byte exhaustion
+    /// canonical center-relative sign code, and exact byte exhaustion
     /// without allocating `Box<[Value]>`, `String`, or `ValidatedRaBitQ` buffers.
     pub(crate) fn validate_leaf_entry(self, bytes: impl AsRef<[u8]>) -> Result<()> {
         let manifest = self.require_manifest()?;

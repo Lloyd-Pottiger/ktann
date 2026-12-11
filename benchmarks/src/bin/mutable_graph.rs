@@ -20,7 +20,7 @@ use ktann_benchmarks::{
     MeasuredBackend, MetricCapture, ResourceSnapshot, limit_with_query_offset, load, load_large,
 };
 use ktann_rocksdb::{BackendNamespace, RocksDbBackend};
-use rocksdb::{DEFAULT_COLUMN_FAMILY_NAME, OptimisticTransactionDB, Options};
+use rocksdb::Options;
 use serde_json::{Value, json};
 use std::{
     collections::BTreeSet,
@@ -243,11 +243,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut corpus: Corpus = data.ids.into_iter().zip(data.base).collect();
     let mut options = Options::default();
     options.create_if_missing(true);
-    ktann_rocksdb::configure_column_family(&mut options);
-    let database = Arc::new(OptimisticTransactionDB::open_cf(
+    let database = Arc::new(ktann_rocksdb::open_database(
         &options,
         output.join("database"),
-        [DEFAULT_COLUMN_FAMILY_NAME],
     )?);
     let raw = RocksDbBackend::new(database, BackendNamespace::new("mutable-graph-experiment")?)?;
     let (raw, counters) = MeasuredBackend::new(raw);

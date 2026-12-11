@@ -22,23 +22,16 @@ wrap it in `RocksDbBackend`, create a `Runtime`, and call `runtime.shutdown().aw
 before dropping or reopening the database:
 
 ```rust
-use std::sync::Arc;
-
 use bytes::Bytes;
 use ktann::api::{IndexConfig, Metric, Record, RuntimeConfig, SearchRequest};
 use ktann::runtime::Runtime;
 use ktann_rocksdb::{BackendNamespace, RocksDbBackend};
-use rocksdb::{ColumnFamilyDescriptor, DEFAULT_COLUMN_FAMILY_NAME, OptimisticTransactionDB, Options};
+use rocksdb::Options;
 
 # async fn run() -> ktann::api::Result<()> {
 let mut options = Options::default();
 options.create_if_missing(true);
-ktann_rocksdb::configure_column_family(&mut options);
-let default_cf = ColumnFamilyDescriptor::new(DEFAULT_COLUMN_FAMILY_NAME, options.clone());
-let db = Arc::new(
-    OptimisticTransactionDB::open_cf_descriptors(&options, "/tmp/ktann-rocksdb-quickstart", [default_cf])
-        .unwrap(),
-);
+let db = ktann_rocksdb::open_database(&options, "/tmp/ktann-rocksdb-quickstart").unwrap();
 let namespace = BackendNamespace::new("example")?;
 let runtime = Runtime::new(RocksDbBackend::new(db, namespace)?, RuntimeConfig::default())?;
 let index = runtime.create_index("vectors", IndexConfig::new(3, Metric::L2)?).await?;
@@ -71,17 +64,16 @@ disjoint. The logical key bytes follow the namespace unchanged.
 
 ## Database configuration
 
-Open the database with an explicit default column family, as in the quick
-start. Read-snapshot `batch_get` uses RocksDB's batched `MultiGet` (sorted
-input, pinned values) on that handle, and `OptimisticTransactionDB::open` or
-`open_default` leaves it unavailable, so `RocksDbBackend` construction rejects
-such a database with `InvalidArgument`. RocksDB configures the column family
-from the descriptor's `Options`, not the database `Options`, so put block-based
-table, memtable, and prefix-extractor settings in the descriptor (cloning the
-database `Options` keeps them identical). The descriptor must also carry the
-merge operator that `ktann_rocksdb::configure_column_family` installs: KTANN's
-commutative adds are stored as merge operands, and reading one without the
-operator fails.
+Open the database with `ktann_rocksdb::open_database`, as in the quick start.
+It opens an explicit default column family handle. Read-snapshot `batch_get`
+uses RocksDB's batched `MultiGet` (sorted input, pinned values) on that handle,
+and `OptimisticTransactionDB::open` or `open_default` leaves it unavailable, so
+`RocksDbBackend` construction rejects such a database with `InvalidArgument`.
+`open_database` applies the given `Options` to both the database and the
+default column family, so block-based table, memtable, and prefix-extractor
+settings take effect, and installs the add merge operator on the column
+family: KTANN's commutative adds are stored as merge operands, and reading one
+without the operator fails, so always reopen the database through it.
 
 ## Transactions and conflicts
 

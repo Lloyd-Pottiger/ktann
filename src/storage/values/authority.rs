@@ -77,6 +77,17 @@ pub fn child_entry_digest_u128(child: PartitionKey, model: &PartitionCentroid) -
     child_code_digest_u128(child, model.code().code_ref(), model.dispersion())
 }
 
+/// Computes the homomorphic `child_digest` of a set of Child Entries: the
+/// wrapping sum of each child's [`child_entry_digest_u128`].
+#[must_use]
+pub(crate) fn child_entries_digest_u128<'a>(
+    children: impl IntoIterator<Item = (PartitionKey, &'a PartitionCentroid)>,
+) -> u128 {
+    children.into_iter().fold(0, |digest, (child, model)| {
+        digest.wrapping_add(child_entry_digest_u128(child, model))
+    })
+}
+
 /// Computes [`child_code_digest_u128`] directly from a child Partition Key
 /// and validated canonical `ChildEntry` wire payload
 /// (`[TAG_CHILD_ENTRY][centroid code][dispersion f64 BE]`).
@@ -492,6 +503,14 @@ impl PartitionHeader {
             (StoredHeader::Leaf(header), _) => Ok(header),
             (StoredHeader::Internal(_), _) => Err(corrupt()),
         }
+    }
+
+    /// Returns this leaf view after its `LeafCounter` absorbs `delta`; a
+    /// non-leaf view or a count driven negative is Corruption.
+    pub(crate) fn with_leaf_delta(self, delta: LeafCounterDelta) -> Result<Self> {
+        let counter =
+            LeafCounter::new(u64::from(self.entry_count), self.cache_epoch).apply(delta)?;
+        self.leaf_header()?.with_counter(counter)
     }
 }
 
@@ -1087,7 +1106,10 @@ pub(super) fn encode_partition_centroid(
     if centroid.dimension() != manifest.config().dimension() {
         return Err(Error::invalid_argument());
     }
-    encoder.bytes(centroid.code.as_bytes());
+    centroid
+        .code
+        .code_ref()
+        .for_each_wire_chunk(|chunk| encoder.bytes(chunk));
     encoder.u64(centroid.dispersion().to_bits());
     Ok(())
 }
@@ -1098,8 +1120,7 @@ pub(super) fn decode_partition_centroid(
 ) -> Result<PartitionCentroid> {
     let dimension = manifest.config().dimension();
     let expected = rabitq::center_encoded_len(dimension).map_err(|_| corrupt())?;
-    let code =
-        CentroidCode::decode(decoder.take_bytes(expected)?, dimension).map_err(|_| corrupt())?;
+    let code = CentroidCode::decode(decoder.take(expected)?, dimension).map_err(|_| corrupt())?;
     let dispersion = decoder.canonical_f64()?;
     PartitionCentroid::from_code(code, dispersion).map_err(|_| corrupt())
 }

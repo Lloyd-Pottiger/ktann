@@ -454,7 +454,7 @@ impl ShardPlan {
         self.route_light_shard(tree_key)
     }
 
-    fn encode_bytes(&self, validate_super_len: bool) -> Result<Vec<u8>> {
+    fn encode_bytes(&self) -> Result<Vec<u8>> {
         let mut w = ScratchWriter::new();
         w.raw(PLAN_MAGIC);
         w.u64(self.target_shard_rows as u64);
@@ -476,7 +476,7 @@ impl ShardPlan {
                 w.f32s(center)?;
             }
             let super_count = heavy.super_centers.len() / heavy.dim;
-            if validate_super_len && super_count != heavy.super_children.len() {
+            if super_count != heavy.super_children.len() {
                 return Err(corrupt());
             }
             w.len_u32(super_count)?;
@@ -501,7 +501,7 @@ impl ShardPlan {
         quota: &ScratchQuota,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<bool> {
-        let bytes = self.encode_bytes(true)?;
+        let bytes = self.encode_bytes()?;
         Ok(write_checksummed_bytes(path, &bytes, true, quota, check)?.is_some())
     }
 
@@ -976,13 +976,7 @@ fn assign_nearest_parallel(
     check: &(dyn Fn() -> Result<()> + Sync),
 ) -> Result<()> {
     let dim = kernel.dimension();
-    let n = labels.len();
     let k = flat_centers.len() / dim;
-    let assign_workers = if n.saturating_mul(k).saturating_mul(dim) >= PARALLEL_ASSIGN_MIN_OPS {
-        parallelism.max(1).min((n / 64).max(1))
-    } else {
-        1
-    };
     let assign_slice = |row_base: usize, dst_slice: &mut [usize]| -> Result<()> {
         const CHECK_ROWS: usize = 256;
         for base in (0..dst_slice.len()).step_by(CHECK_ROWS) {
@@ -999,26 +993,50 @@ fn assign_nearest_parallel(
         }
         Ok(())
     };
-    if assign_workers <= 1 {
-        assign_slice(0, labels)
+    assign_rows_parallel(labels, k, dim, parallelism, assign_slice)
+}
+
+/// Runs `assign(row_base, rows)` over all of `labels`, fanned out across scoped threads
+/// when `labels.len() * candidates * dim` reaches `PARALLEL_ASSIGN_MIN_OPS`.
+///
+/// Rows split into contiguous chunks and each label depends only on its own row, so labels
+/// are identical for every worker count. Every chunk is joined before the first error in
+/// chunk order is returned.
+fn assign_rows_parallel(
+    labels: &mut [usize],
+    candidates: usize,
+    dim: usize,
+    parallelism: usize,
+    assign: impl Fn(usize, &mut [usize]) -> Result<()> + Sync,
+) -> Result<()> {
+    let n = labels.len();
+    let workers = if n.saturating_mul(candidates).saturating_mul(dim) >= PARALLEL_ASSIGN_MIN_OPS {
+        parallelism.max(1).min((n / 64).max(1))
     } else {
-        let chunk_rows = n.div_ceil(assign_workers).max(1);
-        std::thread::scope(|scope| -> Result<()> {
-            let mut chunks = labels.chunks_mut(chunk_rows).enumerate();
-            let (_, first_chunk) = chunks.next().expect("non-empty");
-            let handles: Vec<_> = chunks
-                .map(|(idx, slice)| scope.spawn(move || assign_slice(idx * chunk_rows, slice)))
-                .collect();
-            let mut first_err = assign_slice(0, first_chunk).err();
-            for handle in handles {
-                let res = handle.join().map_err(|_| Error::new(ErrorKind::Other))?;
-                if first_err.is_none() {
-                    first_err = res.err();
-                }
-            }
-            first_err.map_or(Ok(()), Err)
-        })
+        1
+    };
+    if workers <= 1 {
+        return assign(0, labels);
     }
+    // `workers > 1` implies `n >= 128`, so the first chunk is non-empty and fits.
+    let chunk_rows = n.div_ceil(workers);
+    let (first, rest) = labels.split_at_mut(chunk_rows);
+    let assign = &assign;
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = rest
+            .chunks_mut(chunk_rows)
+            .enumerate()
+            .map(|(idx, rows)| scope.spawn(move || assign((idx + 1) * chunk_rows, rows)))
+            .collect();
+        let mut first_err = assign(0, first).err();
+        for handle in handles {
+            let res = handle.join().map_err(|_| Error::new(ErrorKind::Other))?;
+            if first_err.is_none() {
+                first_err = res.err();
+            }
+        }
+        first_err.map_or(Ok(()), Err)
+    })
 }
 
 /// Underpopulated-cluster revival policy during Lloyd centroid updates.
@@ -1462,12 +1480,6 @@ fn run_super_lloyd_passes_flat(
     let mut labels = vec![0_usize; n];
     let mut previous = vec![usize::MAX; n];
     let mut csr = LloydCsrWorkspace::new(n, k, dim);
-    let assign_workers = if n.saturating_mul(b_count).saturating_mul(dim) >= PARALLEL_ASSIGN_MIN_OPS
-    {
-        parallelism.max(1).min((n / 64).max(1))
-    } else {
-        1
-    };
 
     for iter in 0..max_iters {
         check()?;
@@ -1535,26 +1547,7 @@ fn run_super_lloyd_passes_flat(
             Ok(())
         };
 
-        if assign_workers <= 1 {
-            assign_slice(0, &mut labels)?;
-        } else {
-            let chunk_rows = n.div_ceil(assign_workers).max(1);
-            std::thread::scope(|scope| -> Result<()> {
-                let mut chunks = labels.chunks_mut(chunk_rows).enumerate();
-                let (_, first_chunk) = chunks.next().expect("non-empty");
-                let handles: Vec<_> = chunks
-                    .map(|(idx, slice)| scope.spawn(move || assign_slice(idx * chunk_rows, slice)))
-                    .collect();
-                let mut first_err = assign_slice(0, first_chunk).err();
-                for handle in handles {
-                    let res = handle.join().map_err(|_| Error::new(ErrorKind::Other))?;
-                    if first_err.is_none() {
-                        first_err = res.err();
-                    }
-                }
-                first_err.map_or(Ok(()), Err)
-            })?;
-        }
+        assign_rows_parallel(&mut labels, b_count, dim, parallelism, assign_slice)?;
         let revival = (iter + 1 < max_iters).then_some(Revival {
             iter,
             policy: RevivalPolicy::Starved,
@@ -1935,7 +1928,7 @@ mod tests {
             let mut bad = super_plan.clone();
             mutate(&mut bad);
             let p = dir.path().join(name);
-            let mut full = bad.encode_bytes(false).unwrap();
+            let mut full = bad.encode_bytes().unwrap();
             full.extend_from_slice(&xxh3_64(&full).to_be_bytes());
             std::fs::write(&p, full).unwrap();
             assert_eq!(

@@ -208,19 +208,20 @@ pub(crate) async fn run_write_attempt<'b, 'm, B: Backend, O>(
     }
 }
 
-/// Runs one bounded write operation sharing a caller-owned `failed_attempts`
-/// counter across inner commit retries and any enclosing rediscovery loop.
-pub(crate) async fn run_write_step_budgeted<'b, 'm, B: Backend, O>(
+/// Runs one bounded write operation as a single-loop sequence of whole
+/// attempts with explicit [`StepControl`] outcomes and [`WriteControl`],
+/// waiting per `retry` between retryable attempts until it exhausts.
+pub(crate) async fn run_write_step<'b, 'm, B: Backend, O>(
     backend: &'b B,
     mut control: WriteControl<'_, B>,
     handle_manifest: &'m IndexManifest,
     retry: &RetryPolicy,
-    failed_attempts: &mut u32,
     operation: Operation,
     mut step: impl for<'a> FnMut(
         &'a mut WriteLogicalTxn<'m, B::WriteTxn<'b>>,
     ) -> StepFuture<'a, StepControl<O>>,
 ) -> Result<O> {
+    let mut failed_attempts = 0_u32;
     loop {
         match run_write_attempt(backend, &mut control, handle_manifest, operation, &mut step)
             .await?
@@ -228,36 +229,15 @@ pub(crate) async fn run_write_step_budgeted<'b, 'm, B: Backend, O>(
             AttemptOutcome::Done(outcome) => return Ok(outcome),
             AttemptOutcome::Retry => {
                 retry
-                    .wait_or_exhaust_cancellable(operation, failed_attempts, control.cancel_token())
+                    .wait_or_exhaust_cancellable(
+                        operation,
+                        &mut failed_attempts,
+                        control.cancel_token(),
+                    )
                     .await?;
             }
         }
     }
-}
-
-/// Runs one bounded write operation as a single-loop sequence of whole
-/// attempts with explicit [`StepControl`] outcomes and [`WriteControl`].
-pub(crate) async fn run_write_step<'b, 'm, B: Backend, O>(
-    backend: &'b B,
-    control: WriteControl<'_, B>,
-    handle_manifest: &'m IndexManifest,
-    retry: &RetryPolicy,
-    operation: Operation,
-    step: impl for<'a> FnMut(
-        &'a mut WriteLogicalTxn<'m, B::WriteTxn<'b>>,
-    ) -> StepFuture<'a, StepControl<O>>,
-) -> Result<O> {
-    let mut failed_attempts = 0_u32;
-    run_write_step_budgeted(
-        backend,
-        control,
-        handle_manifest,
-        retry,
-        &mut failed_attempts,
-        operation,
-        step,
-    )
-    .await
 }
 
 /// Boxes one attempt step future with the `Send` bound

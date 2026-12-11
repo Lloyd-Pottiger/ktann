@@ -50,6 +50,13 @@ impl CodeRef<'_> {
         sink(&last[..tail.len()]);
     }
 
+    /// Component `i` of `ĉ` in `f64`, exactly as leaf encoding and
+    /// verification use it.
+    #[inline]
+    pub(crate) fn component(&self, i: usize) -> f64 {
+        f64::from(self.scale) * f64::from(self.codes[i])
+    }
+
     /// Appends the dequantized components `t * c_i` as `f32` to `out`, for
     /// training and placement over persisted centroids.
     pub(crate) fn dequantize_into(&self, out: &mut Vec<f32>) {
@@ -112,11 +119,24 @@ impl fmt::Debug for CentroidQuery {
     }
 }
 
-/// Distance between two centroid codes of one dimension, with the same
-/// metric convention as [`CentroidQuery::distance`] (both norms exact).
-pub(crate) fn code_distance(l2: bool, left: CodeRef<'_>, right: CodeRef<'_>) -> f64 {
-    let dot = scaled_dot(CodeDot::detect(), left, right);
-    finish(l2, left.norm_sq(), dot, right.norm_sq())
+/// Code-to-code distances with the dot kernel detected once, for Local HNSW
+/// construction over a body's centroid codes.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CodeDistance(CodeDot);
+
+impl CodeDistance {
+    /// Detects the dot kernel for this host.
+    pub(crate) fn detect() -> Self {
+        Self(CodeDot::detect())
+    }
+
+    /// Distance between two centroid codes of one dimension, with the same
+    /// metric convention as [`CentroidQuery::distance`] (both norms exact).
+    #[inline(always)]
+    pub(crate) fn distance(self, l2: bool, left: CodeRef<'_>, right: CodeRef<'_>) -> f64 {
+        let dot = scaled_dot(self.0, left, right);
+        finish(l2, left.norm_sq(), dot, right.norm_sq())
+    }
 }
 
 /// `<l̂, r̂> = t_l * t_r * sum(l_i r_i)` from the exact integer dot.
@@ -228,7 +248,7 @@ mod tests {
                 .map(|(&a, &b)| (f64::from(a) - f64::from(b)).powi(2))
                 .sum::<f64>()
                 .sqrt();
-            let bound = error * centroid.norm_sq().sqrt() * if l2 { 2.0 } else { 1.0 };
+            let bound = error * centroid.code_ref().norm_sq().sqrt() * if l2 { 2.0 } else { 1.0 };
             assert!(
                 (want - exact).abs() <= bound + 1e-9,
                 "l2={l2} {want} vs {exact}"
@@ -236,22 +256,31 @@ mod tests {
         }
         // Code-to-code distances are symmetric.
         let other = CentroidCode::quantize(&vector(13, dimension)).unwrap();
+        let codes = CodeDistance::detect();
         for l2 in [false, true] {
             assert_eq!(
-                code_distance(l2, centroid.code_ref(), other.code_ref()).to_bits(),
-                code_distance(l2, other.code_ref(), centroid.code_ref()).to_bits()
+                codes
+                    .distance(l2, centroid.code_ref(), other.code_ref())
+                    .to_bits(),
+                codes
+                    .distance(l2, other.code_ref(), centroid.code_ref())
+                    .to_bits()
             );
         }
     }
 
     #[test]
-    fn wire_chunks_match_the_persistent_bytes() {
+    fn wire_chunks_decode_to_the_same_code() {
         for dimension in [1, 63, 64, 65, 200] {
             let code = CentroidCode::quantize(&vector(5, dimension)).unwrap();
             let mut bytes = Vec::new();
             code.code_ref()
                 .for_each_wire_chunk(|chunk| bytes.extend_from_slice(chunk));
-            assert_eq!(bytes, code.as_bytes().as_ref());
+            assert_eq!(
+                bytes.len(),
+                super::super::center_encoded_len(dimension).unwrap()
+            );
+            assert_eq!(CentroidCode::decode(&bytes, dimension).unwrap(), code);
         }
     }
 }

@@ -216,12 +216,16 @@ async fn maintenance_retries_manifest_and_open_with_its_own_budget() {
                 &retry,
             )
             .await;
+            // A standalone split first reserves its target keys in its own
+            // write step, which absorbs the injected aborts: one retried
+            // reservation then the split write, or an exhausted reservation.
             if aborts == 1 {
                 assert!(result.is_ok());
+                assert_attempts(&backend, 3);
             } else {
                 assert_eq!(result.unwrap_err().kind(), ErrorKind::ContentionExhausted);
+                assert_attempts(&backend, 2);
             }
-            assert_attempts(&backend, 2);
         }
     }
 }

@@ -198,11 +198,7 @@ impl<B: Backend> Runtime<B> {
             ))
         });
         let graph_maintenance = maintenance_enabled.then(|| {
-            graph_maintenance::GraphMaintenance::new_with_cache(
-                &config,
-                maintenance_cancel.clone(),
-                Arc::clone(&partition_cache),
-            )
+            graph_maintenance::GraphMaintenance::for_runtime(&config, maintenance_cancel.clone())
         });
         let runtime = Self {
             handle: Arc::new(RuntimeHandle {
@@ -852,14 +848,21 @@ impl<B: Backend> RuntimeInner<B> {
             .await
     }
 
-    /// Returns the Runtime's shared snapshot-validated [`PartitionCache`].
-    pub(crate) fn partition_cache_ref(&self) -> &PartitionCache {
-        &self.partition_cache
-    }
-
-    /// Returns the Runtime's shutdown cancellation token for maintenance work.
-    pub(crate) const fn maintenance_cancel(&self) -> &CancellationToken {
-        &self.maintenance_cancel
+    /// Builds the maintenance step context of this Runtime: its split key
+    /// pool, graph admission, shared Partition Cache, shutdown cancellation,
+    /// and configured routing working-memory ceiling.
+    pub(crate) fn step_context<'a>(
+        &'a self,
+        retry: &'a RetryPolicy,
+    ) -> crate::maintenance::fixup::StepContext<'a, B> {
+        crate::maintenance::fixup::StepContext {
+            retry,
+            runtime: Some(self),
+            graph: self.graph_maintenance.as_ref(),
+            cache: Some(&self.partition_cache),
+            cancel: Some(&self.maintenance_cancel),
+            working_bytes: self.config.routing_working_bytes(),
+        }
     }
 
     /// Executes a read-only foreground operation (`Search`, `Verify`) inline on
