@@ -938,7 +938,7 @@ impl<T: ReadOps> ReadLogicalTxn<'_, T> {
                 for meta in many {
                     tree_keys.validate(meta.tree_key)?;
                     slab_bytes = slab_bytes
-                        .checked_add(keys::partition_metadata_key_len(meta.tree_key))
+                        .checked_add(meta.encoded_len())
                         .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
                 }
                 let encoded = keys::encode_partition_meta_keys_slab(index, many, slab_bytes)?;

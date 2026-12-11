@@ -248,7 +248,6 @@ async fn partition_scans_decode_mixed_families_and_page_without_read_ahead() {
         kinds,
         vec![
             ValueKind::PartitionHeader,
-            ValueKind::LeafCounter,
             ValueKind::PartitionSynopsis,
             ValueKind::LeafEntry,
             ValueKind::LeafEntry,

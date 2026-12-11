@@ -170,7 +170,7 @@ impl PartitionState {
 /// partition's `Header` also carries its `entry_count`, `cache_epoch`,
 /// `child_edits`, `graph_epoch`, `graph_edits`, and 16-byte homomorphic
 /// `child_digest`. A leaf's `entry_count` and `cache_epoch` instead persist in
-/// its adjacent [`LeafCounter`], which concurrent membership changes update
+/// its separate [`LeafCounter`], which concurrent membership changes update
 /// with commutative adds; a leaf view is the combination of both values.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PartitionHeader {
@@ -653,7 +653,7 @@ impl LeafHeader {
 }
 
 /// A leaf's exact entry count and monotonic cache epoch, persisted in the
-/// `LeafCounter` key adjacent to its `Header`.
+/// leaf's key in the dense `LeafCounter` family.
 ///
 /// Membership changes update it only through commutative little-endian adds
 /// ([`LeafCounterDelta`]), so concurrent writers to one leaf never conflict on

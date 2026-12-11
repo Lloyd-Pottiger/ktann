@@ -176,7 +176,8 @@ cut into primitives, artifacts, and units.
      non-Tree-Key `PartitionSynopsis` when tracked), and emits leaf `Header`
      (with exact `parent_hint`), `LeafCounter` (exact count), optional
      `Synopsis`, `LeafCenter`, and `LeafEntry` keys in ascending
-     `(tree_key, partition_key)` order.
+     `(tree_key, partition_key)` order; each unit's `LeafCounter` family keys
+     lead its sorted batches.
 
 ### 3.3 Transaction sizing and fenced pipelining
 

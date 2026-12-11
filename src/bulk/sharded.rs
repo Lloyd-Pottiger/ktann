@@ -1861,6 +1861,9 @@ pub(crate) fn encode_leaf_shard(
     let codec = ValueCodec::for_index(manifest);
     let mut records = 0_u64;
     let mut acc = KvAccumulator::default();
+    // `LeafCounter` keys sort before every partition body, so they collect
+    // separately and lead the shard's sorted output.
+    let mut counters = KvAccumulator::default();
     let mut membership_lthash = LtHash::ZERO;
     let mut edge_def_lthash = LtHash::ZERO;
 
@@ -1924,7 +1927,7 @@ pub(crate) fn encode_leaf_shard(
                 PartitionTransition::Ready,
             )?)),
         )?;
-        acc.push_encoded(
+        counters.push_encoded(
             codec,
             hard_limits,
             LogicalKey::LeafCounter {
@@ -1973,13 +1976,16 @@ pub(crate) fn encode_leaf_shard(
         }
     }
 
-    // Leaves are emitted in ascending `(tree_key, partition_key)` order, each leaf's subkinds
-    // follow `Header < LeafCounter < Synopsis < LeafCenter < LeafEntry` key order, and
+    // Leaves are emitted in ascending `(tree_key, partition_key)` order, so the
+    // `LeafCounter` family is sorted and precedes every partition body; each leaf's
+    // subkinds follow `Header < Synopsis < LeafCenter < LeafEntry` key order, and
     // `leaf.members` is strictly sorted by Record ID.
-    debug_assert!(acc.kvs.windows(2).all(|w| w[0].0 < w[1].0));
+    let mut kvs = counters.kvs;
+    kvs.append(&mut acc.kvs);
+    debug_assert!(kvs.windows(2).all(|w| w[0].0 < w[1].0));
     Ok(EncodedLeafShard {
         records,
-        kvs: acc.kvs,
+        kvs,
         membership_lthash,
         edge_def_lthash,
     })

@@ -1738,7 +1738,7 @@ pub(crate) async fn validate_routes_for_write<T: WriteTxn>(
 }
 
 /// Reads one visited partition's authoritative view (its `Header` with, for a
-/// leaf, its adjacent `LeafCounter`).
+/// leaf, its `LeafCounter`).
 async fn read_routing_header<R: LogicalReader>(
     reader: &mut R,
     index: LogicalIndexId,

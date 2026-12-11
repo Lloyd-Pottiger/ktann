@@ -1146,6 +1146,37 @@ async fn leaf_counter_and_receiving_split_invariants_are_verified() {
         .await
         .expect("verify");
     assert_eq!(kinds(&report), vec![VerifyIssueKind::CountMismatch]);
+    // A counter without a partition, merged in from the separate counter
+    // family, is unowned.
+    typed_put(
+        &backend,
+        &manifest,
+        counter_key.clone(),
+        PersistentValue::LeafCounter(orig_counter),
+    )
+    .await;
+    typed_put(
+        &backend,
+        &manifest,
+        LogicalKey::LeafCounter {
+            index: index.logical_index_id(),
+            tree_key: tree_key(1),
+            partition: pk(9),
+        },
+        PersistentValue::LeafCounter(LeafCounter::new(0, 1)),
+    )
+    .await;
+    let report = index
+        .verify(VerifyOptions::default())
+        .await
+        .expect("verify");
+    assert!(report.complete && kinds(&report).contains(&VerifyIssueKind::Reachability));
+    assert!(
+        report
+            .issues
+            .iter()
+            .all(|issue| issue.partition_key == pk(9))
+    );
     runtime.shutdown().await.expect("shutdown");
 
     // Expose and drain a root split into ReceivingSplit targets, then inject

@@ -20,7 +20,7 @@ Storage follows one rule: structure is protected, aggregates are commutative.
 
 - A leaf's `Header` holds only structure (level, advisory parent, inline
   transition), which only Structure Maintenance changes. Its exact count and
-  cache epoch live in an adjacent `LeafCounter` updated by one 128-bit
+  cache epoch live in a separate `LeafCounter` updated by one 128-bit
   little-endian add per batch. Every membership change advances the epoch, so
   an unchanged epoch still proves unchanged membership.
 - Foreground writes protect what their outcome depends on: record existence,
