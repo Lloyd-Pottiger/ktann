@@ -16,15 +16,17 @@ result independent of `PartitionCache` warmth:
   homomorphic `child_digest`), and a bounded key-only `ChildDelta` epoch log
   (`CHILD_DELTA_WINDOW = 256`). Topology transitions never synchronously rewrite
   persisted graphs.
-- **Independent asynchronous graph commits with pre-`Ready` target builds**:
-  When an internal `DrainingSplit` source reaches zero entries on a Local Graph
-  Index, each eligible `ReceivingSplit` target builds and commits its own local
-  graph in an independent single-partition transaction before `finalize_split`
-  promotes it to `Ready`, avoiding post-promotion latency spikes and parent lock
-  contention. Steady-state `Ready` internal partitions build, drift-rebuild
+- **Independent asynchronous graph commits, including for split targets**:
+  `Ready` internal partitions build, drift-rebuild
   (`child_edits - graph_edits >= graph_drift_soft`), or drop stale `< GRAPH_MIN_NODES`-entry
   graphs asynchronously under livelock-free monotonic `graph_epoch < build_epoch`
-  fencing without bumping `cache_epoch` or writing a `ChildDelta`.
+  fencing without bumping `cache_epoch` or writing a `ChildDelta`. Internal
+  split targets are promoted at `graph_epoch = 0` and built afterwards like any
+  other `Ready` partition: building a wide target costs seconds of CPU
+  (about 1.3-2.3 s for 13k children at `M = 16`, `ef_construction = 200`),
+  which would hold the three-body `DrainingSplit` window open, while routing a
+  graphless target exactly costs only about a millisecond per visit until its
+  build commits.
 - **Chunked `base_keys` and cache-warmth deterministic bridging**: Each
   persisted graph embeds its sorted `base_keys` inside its chunked payload and
   binds them offline via `GraphDescriptor::binding`, so graphs remain

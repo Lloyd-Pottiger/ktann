@@ -9,8 +9,8 @@ use crate::storage::ReadLogicalTxn;
 use crate::storage::keys;
 use crate::storage::test_support::{MockReadTxn, pk};
 use crate::storage::values::{
-    ChildEntry, GRAPH_MIN_NODES, GraphChunk, IndexLifecycle, PartitionTransition, StoredHeader,
-    ValueCodec,
+    ChildEntry, GRAPH_MIN_NODES, GraphChunk, IndexLifecycle, PartitionTransition, PersistentValue,
+    StoredHeader, ValueCodec,
 };
 
 const W: usize = 16 * 1024 * 1024;
@@ -1275,7 +1275,8 @@ async fn graph_batch_coalesces_cold_runs_and_falls_back_on_tight_headroom() {
         .collect();
     let cold_cache = PartitionCache::new(0);
 
-    // 1. Ample headroom: 1 batch_get(3) + 1 coalesced 6-leg batch_scan(6).
+    // 1. Ample headroom: no point reads; one coalesced 6-leg batch_scan(6)
+    //    reads every descriptor with its chunks and Child Entries.
     const AMPLE: usize = 4 * W;
     let mut txn = fixture.txn();
     let mut batch = GraphBatch::prepare(
@@ -1314,11 +1315,11 @@ async fn graph_batch_coalesces_cold_runs_and_falls_back_on_tight_headroom() {
     let raw = txn.into_raw();
     assert_eq!(
         (raw.gets, raw.batch_sizes, raw.batch_scan_sizes),
-        (0, vec![3], coalesced)
+        (0, Vec::<usize>::new(), coalesced)
     );
 
-    // 2. Tight headroom (`working_limit == max_cold`): single batch_get(3) still
-    //    coalesces descriptors while scans fall back cleanly to 1-at-a-time.
+    // 2. Tight headroom (`working_limit == max_cold`): scans fall back cleanly
+    //    to 1-at-a-time.
     let mut tight_txn = fixture.txn();
     let mut tight = GraphBatch::prepare(
         &mut tight_txn,
@@ -1342,10 +1343,10 @@ async fn graph_batch_coalesces_cold_runs_and_falls_back_on_tight_headroom() {
             .unwrap();
     }
     let tight_raw = tight_txn.into_raw();
-    assert_eq!(tight_raw.batch_sizes, vec![3]);
+    assert!(tight_raw.batch_sizes.is_empty());
     assert_eq!(tight_raw.batch_scan_sizes, vec![2, 2, 2]);
 
-    // 3. Mixed warm/cold: warm pk(2) skips GraphDescriptor and breaks the run.
+    // 3. Mixed warm/cold: warm pk(2) reads no graph record and breaks the run.
     let warm_cache = PartitionCache::new(W as u64);
     let warm_read = read_graph(
         &mut fixture.txn(),
@@ -1394,7 +1395,7 @@ async fn graph_batch_coalesces_cold_runs_and_falls_back_on_tight_headroom() {
     let mixed_raw = mixed_txn.into_raw();
     assert_eq!(
         (mixed_raw.batch_sizes, mixed_raw.batch_scan_sizes),
-        (vec![2], vec![2, 2])
+        (Vec::<usize>::new(), vec![2, 2])
     );
 
     // 4. Genuine LimitExceeded (`retained_now + cold > working_limit`) fails closed.

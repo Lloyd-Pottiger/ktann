@@ -433,21 +433,16 @@ Instead, [`maintenance::graph`](../../src/maintenance/graph.rs) executes local
 graph builds, soft-drift rebuilds, and below-`GRAPH_MIN_NODES` drops asynchronously as
 single-partition write transactions:
 
-1. **Pre-`Ready` independent target builds**: When an internal `DrainingSplit`
-   source reaches `entry_count == 0` on a Local Graph Index, `split::advance_observed`
-   runs `graph::build_target_before_finalize` for each `ReceivingSplit` target
-   (`left`, `right`) with `entry_count >= GRAPH_MIN_NODES && graph_epoch == 0`
-   before calling `finalize_split`. Each target commits in its own independent
-   single-partition transaction with zero parent lock contention; crash recovery
-   resumes cleanly because `MaintenanceHint` stays on the draining source until
-   finalization.
-2. **Steady-state `Ready` graph fixups**: `storage::maintenance_hints::classify`
+1. **`Ready` graph fixups**: `storage::maintenance_hints::classify`
    dispatches `Ready` internal partitions with `needs_graph_maintenance`
    (missing graph at `>= GRAPH_MIN_NODES` entries, edit drift
    `child_edits - graph_edits >= graph_drift_soft`, or stale graph at `< GRAPH_MIN_NODES`
    entries) to `graph::advance_observed` whenever the partition is not already
-   eligible for split or merge.
-3. **Livelock-free single-partition publication**: `GraphMaintenance` deduplicates
+   eligible for split or merge. `finalize_split` promotes internal split targets
+   at `graph_epoch = 0`, marking the hint of every eligible target and returning
+   it as a Fixup follow-up, so a split finalizes without waiting for any graph
+   build and its targets route exactly until their builds commit.
+2. **Livelock-free single-partition publication**: `GraphMaintenance` deduplicates
    local rebuilds per partition and bounds concurrent blocking builds by
    worker count. Builds load the snapshot internal body (reusing warm
    `PartitionCache` and `ChildDelta` catch-up), construct `GraphRecords`

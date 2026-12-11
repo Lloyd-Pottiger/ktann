@@ -911,7 +911,9 @@ fn build_state_key_is_canonical_and_index_owned() {
 
 #[test]
 fn graph_key_golden_ordering_and_partition_range() {
-    use crate::storage::keys::{graph_chunk_key, graph_chunk_range, graph_descriptor_key};
+    use crate::storage::keys::{
+        graph_chunk_key, graph_descriptor_key, graph_record_range, parse_raw_graph_record_key,
+    };
     let tree = TreeKey::encode(&[], &[]).unwrap();
     let partition = PartitionKey::new(2).unwrap();
     let mut prefix = vec![1];
@@ -930,7 +932,13 @@ fn graph_key_golden_ordering_and_partition_range() {
             partition
         }
     );
-    let range = graph_chunk_range(id(1), &tree, partition);
+    // One record range starts at the descriptor and covers every chunk ordinal.
+    let range = graph_record_range(id(1), &tree, partition);
+    assert_eq!(range.start(), descriptor.as_slice());
+    assert_eq!(
+        parse_raw_graph_record_key(&descriptor, &descriptor).unwrap(),
+        None
+    );
     let mut previous = Vec::new();
     for chunk in [0, 1, 255, 256, 65535, u32::MAX] {
         let mut expected = prefix.clone();
@@ -939,7 +947,11 @@ fn graph_key_golden_ordering_and_partition_range() {
         let encoded = graph_chunk_key(id(1), &tree, partition, chunk);
         assert_eq!(encoded, expected);
         assert!(previous < encoded);
-        assert!(range.start() <= encoded.as_slice() && encoded.as_slice() < range.end());
+        assert!(range.start() < encoded.as_slice() && encoded.as_slice() < range.end());
+        assert_eq!(
+            parse_raw_graph_record_key(&descriptor, &encoded).unwrap(),
+            Some(chunk)
+        );
         let decoded = decode_key(&[], &Bytes::from(encoded.clone())).unwrap();
         assert_eq!(
             decoded,
@@ -961,6 +973,7 @@ fn graph_key_golden_ordering_and_partition_range() {
         let mut bad = prefix.clone();
         bad.extend(suffix);
         assert!(is_corrupt(&[], &bad));
+        assert!(parse_raw_graph_record_key(&descriptor, &bad).is_err());
     }
 }
 

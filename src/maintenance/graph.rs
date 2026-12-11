@@ -1,18 +1,14 @@
 //! Decoupled asynchronous partition-local HNSW graph maintenance.
 //!
 //! Internal partition topology transitions (`split` and `merge`) never
-//! synchronously mutate persisted HNSW graphs. Instead:
-//!
-//! - When an internal `DrainingSplit` source reaches `entry_count == 0` on a
-//!   Local Graph Index, `build_target_before_finalize` builds and commits
-//!   each eligible `ReceivingSplit` target's graph in its own independent
-//!   single-partition transaction before `finalize_split` promotes them to
-//!   `Ready`.
-//! - When a `Ready` internal partition lacks a graph (`graph_epoch == 0`),
-//!   accumulates soft edit drift (`child_edits - graph_edits >= graph_drift_soft`),
-//!   or shrinks below `GRAPH_MIN_NODES` with a stale graph (`graph_epoch > 0`),
-//!   [`advance`] builds, rebuilds, or drops the persisted graph in a
-//!   single-partition transaction.
+//! mutate persisted HNSW graphs. When a `Ready` internal partition lacks a
+//! graph (`graph_epoch == 0`, including split targets just promoted to
+//! `Ready`), accumulates soft edit drift
+//! (`child_edits - graph_edits >= graph_drift_soft`), or shrinks below
+//! `GRAPH_MIN_NODES` with a stale graph (`graph_epoch > 0`),
+//! [`advance_observed`] builds, rebuilds, or drops the persisted graph in a
+//! single-partition transaction. Until then search and write routing score
+//! that partition's children exactly.
 //!
 //! Commits require only monotonic `header.graph_epoch < build_epoch` (not
 //! `cache_epoch == build_epoch`), never bump `header.cache_epoch`, never write
@@ -50,27 +46,6 @@ const GRAPH_BODY_SCAN_LIMITS: ScanLimits = ScanLimits {
     byte_limit: 1_048_576,
 };
 
-/// Partition state under which a graph build is published.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum BuildTarget {
-    /// A `Ready` partition needing a first graph, drift rebuild, or refresh.
-    Ready,
-    /// A `ReceivingSplit` target without a graph, built before `finalize_split`
-    /// promotes it; the commit also accepts the promoted `Ready` state.
-    ReceivingSplit,
-}
-
-impl BuildTarget {
-    /// Returns whether a graph built for this target may commit on `transition`.
-    const fn admits(self, transition: PartitionTransition) -> bool {
-        match transition {
-            PartitionTransition::Ready => true,
-            PartitionTransition::ReceivingSplit { .. } => matches!(self, Self::ReceivingSplit),
-            _ => false,
-        }
-    }
-}
-
 /// Runs one asynchronous graph step from an already-validated authority snapshot.
 pub(crate) async fn advance_observed<B: Backend>(
     backend: &B,
@@ -94,16 +69,7 @@ pub(crate) async fn advance_observed<B: Backend>(
             drop_stale_graph(backend, manifest, tree_key, partition, ctx).await?
         }
     } else {
-        build_and_publish(
-            backend,
-            manifest,
-            tree_key,
-            partition,
-            BuildTarget::Ready,
-            ctx,
-            authority,
-        )
-        .await?
+        build_and_publish(backend, manifest, tree_key, partition, ctx, authority).await?
     };
     Ok(StepOutcome {
         status,
@@ -111,64 +77,18 @@ pub(crate) async fn advance_observed<B: Backend>(
     })
 }
 
-/// Builds and commits an independent single-partition graph for one
-/// `ReceivingSplit` internal target before `finalize_split` promotes it to
-/// `Ready`.
-///
-/// A crash between target graph commits and `finalize_split` leaves the
-/// persistent `MaintenanceHint` on the `DrainingSplit` source; recovery
-/// observes already-built targets (`graph_epoch > 0`) as idle and finishes
-/// the remaining target and finalization cleanly.
-pub(crate) async fn build_target_before_finalize<B: Backend>(
-    backend: &B,
-    manifest: &IndexManifest,
-    tree_key: &TreeKey,
-    target: PartitionKey,
-    ctx: StepContext<'_, B>,
-) -> Result<()> {
-    if manifest.config().local_graph().is_none() {
-        return Ok(());
-    }
-    let Some(authority) = reads::open_authority_read(backend, manifest, tree_key, target).await?
-    else {
-        return Ok(());
-    };
-    if authority.header.level() <= 1
-        || !matches!(
-            authority.header.transition(),
-            PartitionTransition::ReceivingSplit { .. }
-        )
-        || authority.header.graph_epoch() > 0
-        || authority.header.entry_count() < GRAPH_MIN_NODES
-    {
-        return Ok(());
-    }
-    let _ = build_and_publish(
-        backend,
-        manifest,
-        tree_key,
-        target,
-        BuildTarget::ReceivingSplit,
-        ctx,
-        authority,
-    )
-    .await?;
-    Ok(())
-}
-
 /// Reads the snapshot internal body (reusing warm cache or `ChildDelta`
 /// catch-up), builds the HNSW graph off-transaction, and commits it under
 /// livelock-free monotonic `graph_epoch < build_epoch` fencing.
 ///
 /// Callers have already checked that the Manifest enables local graphs, the
-/// partition is internal, its state matches `target`, and it holds at least
-/// `GRAPH_MIN_NODES` children.
+/// partition is internal and `Ready`, and it holds at least `GRAPH_MIN_NODES`
+/// children.
 async fn build_and_publish<B: Backend>(
     backend: &B,
     manifest: &IndexManifest,
     tree_key: &TreeKey,
     partition: PartitionKey,
-    target: BuildTarget,
     ctx: StepContext<'_, B>,
     authority: reads::PartitionRead<'_, B::ReadTxn<'_>>,
 ) -> Result<StepStatus> {
@@ -180,13 +100,9 @@ async fn build_and_publish<B: Backend>(
         .config()
         .max_internal_partition_entries()
         .min(MAX_GRAPH_NODES);
-    let needs_build = match target {
-        BuildTarget::Ready => {
-            maintenance_hints::needs_graph_maintenance(manifest.config(), build_header)
-        }
-        BuildTarget::ReceivingSplit => true,
-    };
-    if !needs_build || build_header.entry_count() > max_build_nodes {
+    if !maintenance_hints::needs_graph_maintenance(manifest.config(), build_header)
+        || build_header.entry_count() > max_build_nodes
+    {
         return Ok(StepStatus::IDLE);
     }
     let build_epoch = build_header.cache_epoch();
@@ -265,7 +181,6 @@ async fn build_and_publish<B: Backend>(
                 build_header,
                 build_epoch,
                 build_edits,
-                target,
                 records,
             ))
         },
@@ -305,7 +220,6 @@ async fn commit_built_graph<T: WriteTxn>(
     build_header: PartitionHeader,
     build_epoch: u64,
     build_edits: u64,
-    target: BuildTarget,
     records: &persistence::GraphRecords,
 ) -> Result<writes::StepControl<StepStatus>> {
     let idle = || writes::StepControl::Noop(StepStatus::IDLE);
@@ -339,7 +253,7 @@ async fn commit_built_graph<T: WriteTxn>(
         }
         return Err(Error::new(ErrorKind::Corruption));
     }
-    if !target.admits(header.transition()) || header.entry_count() < GRAPH_MIN_NODES {
+    if header.state() != PartitionState::Ready || header.entry_count() < GRAPH_MIN_NODES {
         return Ok(idle());
     }
     if header.graph_epoch() >= build_epoch {
