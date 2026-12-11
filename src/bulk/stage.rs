@@ -49,10 +49,12 @@ pub(crate) fn segment_bytes(dim: usize) -> usize {
         .max(1)
 }
 
-/// Segments per scatter unit: about `S / 2,048` (clamped to `1..=32`) so small inputs keep
-/// few units, capped so one unit's rows fit `memory_bytes / 2`.
+/// Segments per scatter unit: about `S / 2,048` so inputs keep at least `~2,048` units of
+/// parallelism, capped only so one unit's rows fit `memory_bytes / 2`. The Scatter-to-Leaves
+/// shuffle has up to `scatter units x Coarse Shards` fragments, so a larger pinned
+/// `memory_bytes` means proportionally fewer, larger fragments.
 pub(crate) fn segments_per_scatter_unit(segments: usize, dim: usize, memory_bytes: u64) -> u32 {
-    let desired = segments.div_ceil(2_048).clamp(1, 32);
+    let desired = segments.div_ceil(2_048).max(1);
     let cap = (usize::try_from(memory_bytes / 2).unwrap_or(usize::MAX) / segment_bytes(dim)).max(1);
     desired.min(cap) as u32
 }
@@ -1430,5 +1432,24 @@ mod tests {
                 .kind(),
             ErrorKind::Corruption
         );
+    }
+
+    /// Plan-only sizing at `10^10` 768-d rows: scatter units scale with `memory_bytes`
+    /// rather than a fixed segment cap, bounding the Scatter-to-Leaves fragment count.
+    #[test]
+    fn scatter_units_scale_with_memory_at_ten_billion_rows() {
+        const GIB: u64 = 1 << 30;
+        let segments = 10_000_000_000_usize.div_ceil(SEGMENT_ROWS);
+        let units = |memory_bytes: u64| {
+            let k = segments_per_scatter_unit(segments, 768, memory_bytes) as usize;
+            assert!((k * segment_bytes(768)) as u64 <= memory_bytes / 2);
+            segments.div_ceil(k)
+        };
+        assert_eq!(units(512 << 20), 152_588);
+        // At most `units x MAX_TOTAL_SHARDS` `ScatterRows` fragments: ~2.6e8 at 16 GiB.
+        assert_eq!(units(16 * GIB), 3_888);
+        // The `~S / 2,048` parallelism floor binds once memory stops doing so.
+        assert_eq!(units(64 * GIB), 2_042);
+        assert_eq!(segments_per_scatter_unit(61, 768, 64 * GIB), 1);
     }
 }
