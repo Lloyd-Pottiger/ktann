@@ -169,10 +169,10 @@ dropped, so fresh observations deterministically reach takeover:
 Callers load online records with ordinary `Index::batch_mutate` calls and bound
 concurrency explicitly; there is no session scheduler or Fixup Backlog gate.
 
-Bulk Build creates a hidden `Building` index, verifies conservation digests (and
-optional pre-activation frozen backend bytes), and activates atomically, sharing
-the runtime's blocking-CPU admission boundary and bounded range-clear helpers. See
-[Bulk Build](bulk-build.md) for coordination, fencing, recovery, and cleanup.
+Bulk Build creates a hidden `Building` index, verifies its Unit Receipts'
+conservation digests, and activates atomically, sharing the runtime's
+blocking-CPU admission boundary and bounded range-clear helpers. See
+[Bulk Build](bulk-build.md) for stage primitives, fencing, and recovery.
 
 ## 5. Metrics, tracing, and privacy
 

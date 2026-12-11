@@ -213,7 +213,7 @@ impl SearchOptions {
     /// dimension: wider beams visit more partitions, all still charged to the
     /// visited-partition budget. When unset, the leaf-level base beam uses
     /// [`RuntimeConfig::default_leaf_beam_size`](super::RuntimeConfig::default_leaf_beam_size)
-    /// (default 384, design `search.md` section 6).
+    /// (default 192, design `search.md` section 6).
     pub fn with_leaf_beam_size(mut self, value: u32) -> Result<Self> {
         validate_override(value, MAX_LEAF_BEAM_SIZE)?;
         self.leaf_beam_size = Some(value);

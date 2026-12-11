@@ -40,8 +40,8 @@
 //!   and — only for `LeafEntry`, `ChildEntry`, `GraphChunk`, and `ChildDelta`
 //!   — a terminal Record ID, child Partition Key, chunk ordinal, or cache
 //!   epoch.
-//! - `0x05` `BuildState`: unified Bulk Build request identity, phase, writer
-//!   fence, failure state, and sealed inventory.
+//! - `0x05` `BuildState`: Bulk Build request identity, claimed epoch, writer
+//!   fence, Unit Plan binding, and failure state.
 //! - `0x07` `MaintenanceHint`: `[bucket: u16 BE][tree_key][partition: u64 BE]`
 //!   identifying a partition with pending Structure Maintenance work, where
 //!   `bucket = xxh3_64(tree_key || partition_be) as u16`.
@@ -135,7 +135,7 @@ pub enum LogicalKey {
     IndexNameDirectory(IndexName),
     /// The Index Manifest of one Logical Index.
     Manifest(LogicalIndexId),
-    /// Unified Bulk Build request identity, phase, fence, and sealed inventory.
+    /// Bulk Build request identity, epoch, writer fence, Unit Plan binding, and failure.
     BuildState(LogicalIndexId),
     /// A Vector Record.
     Record {

@@ -621,7 +621,7 @@ struct OpenSegment {
 /// eviction, header binding checks, and per-frame `xxh3_64` validation.
 ///
 /// Random frame access never re-hashes whole segments; full sequential reads through
-/// [`SegmentReader`] (for example `STAGE_SCATTER`) verify each segment's SHA-256.
+/// [`SegmentReader`] (planning samples and scatter) verify each segment's SHA-256.
 pub(crate) struct SegmentFileReader {
     directory: PathBuf,
     binding: [u8; 32],

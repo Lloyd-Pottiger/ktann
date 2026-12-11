@@ -15,17 +15,20 @@ use std::fmt;
 use bytes::Bytes;
 use xxhash_rust::xxh3::xxh3_64;
 
+use super::sharded::{ScratchCursor, ScratchWriter};
 use crate::api::{Error, ErrorKind, Result};
 use crate::storage::FORMAT_VERSION;
 
 const MAGIC: &[u8; 7] = b"KTANNBF";
 const PREFIX_BYTES: usize = 18;
 
-/// Fingerprint of this KTANN build, bound into every frame.
-fn build_id() -> u64 {
-    u64::from_str_radix(env!("KTANN_BUILD_ID"), 16).expect("build.rs emits 16 hex digits")
-}
 const CHECKSUM_BYTES: usize = 8;
+
+/// Fingerprint of this KTANN build, bound into every frame.
+const BUILD_ID: u64 = match u64::from_str_radix(env!("KTANN_BUILD_ID"), 16) {
+    Ok(id) => id,
+    Err(_) => panic!("build.rs emits 16 hex digits"),
+};
 
 pub(crate) const KIND_RECEIPT: u8 = 16;
 pub(crate) const KIND_GRANT: u8 = 17;
@@ -144,7 +147,7 @@ impl ArtifactKey {
         }
     }
 
-    fn decode(kind: u8, r: &mut FrameReader<'_>) -> Result<Self> {
+    fn decode(kind: u8, r: &mut ScratchCursor<'_>) -> Result<Self> {
         let key = match kind {
             3 => Self::BuildPlan,
             4 => Self::ScatterRows {
@@ -191,21 +194,25 @@ pub struct StageArtifact {
 }
 
 impl StageArtifact {
-    /// Encodes `payload` under `plan` and `key`.
-    pub(crate) fn new(plan: [u8; 32], key: ArtifactKey, payload: &[u8]) -> Self {
-        let mut w = FrameWriter::new(key.kind());
+    /// Encodes the payload `encode` writes under `plan` and `key`, directly into the frame.
+    pub(crate) fn build(
+        plan: [u8; 32],
+        key: ArtifactKey,
+        encode: impl FnOnce(&mut ScratchWriter) -> Result<()>,
+    ) -> Result<Self> {
+        let mut w = frame_writer(key.kind());
         w.raw(&plan);
         for field in key.fields().into_iter().flatten() {
             w.u32(field);
         }
         let payload_start = w.len();
-        w.raw(payload);
-        Self {
+        encode(&mut w)?;
+        Ok(Self {
             key,
             plan,
-            bytes: w.finish(),
+            bytes: finish_frame(w),
             payload_start,
-        }
+        })
     }
 
     /// Validates the frame header, checksum, and routing key without decoding the payload.
@@ -215,7 +222,7 @@ impl StageArtifact {
     /// unknown kind, or truncation.
     pub fn from_bytes(bytes: Bytes) -> Result<Self> {
         let (kind, body) = decode_frame(&bytes)?;
-        let mut r = FrameReader::new(body);
+        let mut r = ScratchCursor::new(body);
         let plan = r.array::<32>()?;
         let key = ArtifactKey::decode(kind, &mut r)?;
         let payload_start = bytes.len() - CHECKSUM_BYTES - r.remaining();
@@ -259,57 +266,22 @@ impl fmt::Debug for StageArtifact {
     }
 }
 
-/// Builds one checksummed frame.
-pub(crate) struct FrameWriter {
-    buf: Vec<u8>,
+/// Starts a checksummed frame of `kind`; the writer already holds the frame prefix.
+pub(crate) fn frame_writer(kind: u8) -> ScratchWriter {
+    let mut w = ScratchWriter::with_capacity(64);
+    w.raw(MAGIC);
+    w.raw(&FORMAT_VERSION.to_be_bytes());
+    w.u8(kind);
+    w.u64(BUILD_ID);
+    w
 }
 
-impl FrameWriter {
-    pub(crate) fn new(kind: u8) -> Self {
-        let mut buf = Vec::with_capacity(64);
-        buf.extend_from_slice(MAGIC);
-        buf.extend_from_slice(&FORMAT_VERSION.to_be_bytes());
-        buf.push(kind);
-        buf.extend_from_slice(&build_id().to_be_bytes());
-        Self { buf }
-    }
-
-    pub(crate) fn len(&self) -> usize {
-        self.buf.len()
-    }
-
-    pub(crate) fn raw(&mut self, bytes: &[u8]) {
-        self.buf.extend_from_slice(bytes);
-    }
-
-    pub(crate) fn u8(&mut self, v: u8) {
-        self.buf.push(v);
-    }
-
-    pub(crate) fn u32(&mut self, v: u32) {
-        self.raw(&v.to_be_bytes());
-    }
-
-    pub(crate) fn u64(&mut self, v: u64) {
-        self.raw(&v.to_be_bytes());
-    }
-
-    pub(crate) fn len_u32(&mut self, len: usize) -> Result<()> {
-        self.u32(u32::try_from(len).map_err(|_| Error::new(ErrorKind::LimitExceeded))?);
-        Ok(())
-    }
-
-    pub(crate) fn sized(&mut self, bytes: &[u8]) -> Result<()> {
-        self.len_u32(bytes.len())?;
-        self.raw(bytes);
-        Ok(())
-    }
-
-    pub(crate) fn finish(mut self) -> Bytes {
-        let sum = xxh3_64(&self.buf);
-        self.buf.extend_from_slice(&sum.to_be_bytes());
-        Bytes::from(self.buf)
-    }
+/// Appends the frame checksum.
+pub(crate) fn finish_frame(w: ScratchWriter) -> Bytes {
+    let mut buf = w.into_bytes();
+    let sum = xxh3_64(&buf);
+    buf.extend_from_slice(&sum.to_be_bytes());
+    Bytes::from(buf)
 }
 
 /// Checks a frame's magic, version, and checksum, returning its kind and body.
@@ -324,76 +296,10 @@ pub(crate) fn decode_frame(bytes: &[u8]) -> Result<(u8, &[u8])> {
     if xxh3_64(framed).to_be_bytes() != sum {
         return Err(corrupt());
     }
-    if framed[10..PREFIX_BYTES] != build_id().to_be_bytes() {
+    if framed[10..PREFIX_BYTES] != BUILD_ID.to_be_bytes() {
         return Err(Error::invalid_argument());
     }
     Ok((bytes[9], &framed[PREFIX_BYTES..]))
-}
-
-/// Big-endian cursor over a verified frame body; every shortfall is `Corruption`.
-pub(crate) struct FrameReader<'a> {
-    buf: &'a [u8],
-}
-
-impl<'a> FrameReader<'a> {
-    pub(crate) const fn new(buf: &'a [u8]) -> Self {
-        Self { buf }
-    }
-
-    pub(crate) const fn remaining(&self) -> usize {
-        self.buf.len()
-    }
-
-    pub(crate) fn take(&mut self, n: usize) -> Result<&'a [u8]> {
-        if self.buf.len() < n {
-            return Err(corrupt());
-        }
-        let (head, tail) = self.buf.split_at(n);
-        self.buf = tail;
-        Ok(head)
-    }
-
-    pub(crate) fn array<const N: usize>(&mut self) -> Result<[u8; N]> {
-        self.take(N)?.try_into().map_err(|_| corrupt())
-    }
-
-    pub(crate) fn u8(&mut self) -> Result<u8> {
-        Ok(self.take(1)?[0])
-    }
-
-    pub(crate) fn u32(&mut self) -> Result<u32> {
-        Ok(u32::from_be_bytes(self.array()?))
-    }
-
-    pub(crate) fn u64(&mut self) -> Result<u64> {
-        Ok(u64::from_be_bytes(self.array()?))
-    }
-
-    /// Reads a count whose items take at least `min_item_bytes` each, so a forged count
-    /// cannot drive a huge allocation.
-    pub(crate) fn count(&mut self, min_item_bytes: usize) -> Result<usize> {
-        let n = self.u32()? as usize;
-        if n.saturating_mul(min_item_bytes.max(1)) > self.buf.len() {
-            return Err(corrupt());
-        }
-        Ok(n)
-    }
-
-    pub(crate) fn sized(&mut self, max: usize) -> Result<&'a [u8]> {
-        let n = self.u32()? as usize;
-        if n > max {
-            return Err(corrupt());
-        }
-        self.take(n)
-    }
-
-    pub(crate) fn finish(self) -> Result<()> {
-        if self.buf.is_empty() {
-            Ok(())
-        } else {
-            Err(corrupt())
-        }
-    }
 }
 
 fn corrupt() -> Error {
@@ -410,7 +316,11 @@ mod tests {
             shard: 7,
             bucket: 9,
         };
-        let art = StageArtifact::new([3; 32], key, b"payload");
+        let art = StageArtifact::build([3; 32], key, |w| {
+            w.raw(b"payload");
+            Ok(())
+        })
+        .unwrap();
         let back = StageArtifact::from_bytes(art.as_bytes().clone()).unwrap();
         assert_eq!(back, art);
         assert_eq!(back.key(), key);

@@ -17,7 +17,9 @@ use crate::storage::backend::{Backend, ReadTxn};
 use crate::storage::keys::LogicalKey;
 use crate::storage::values::{BuildDescriptor, IndexLifecycle, IndexManifest, PersistentValue};
 
-use super::bulk_worker::{self, BulkContext, UnknownCommit, corrupt, retry_ctx_write, retry_read};
+use super::bulk_worker::{
+    self, BuildView, BulkContext, UnknownCommit, corrupt, retry_ctx_write, retry_read,
+};
 
 /// Verifies `receipts` against the claimed epoch and atomically publishes the index,
 /// returning the already-`Active` manifest (with zero totals) when another caller published
@@ -29,39 +31,10 @@ pub(crate) async fn publish_receipts<B: Backend>(
     receipts: Vec<UnitReceipt>,
 ) -> Result<(IndexManifest, ReceiptTotals)> {
     bulk.checkpoint()?;
-    let id = index.logical_index_id();
-    let backend = bulk.backend();
-    let snapshot = retry_read(bulk.options(), bulk.retry(), || {
-        let backend = Arc::clone(&backend);
-        async move {
-            let mut txn = ReadLogicalTxn::bootstrap(backend.begin_read().await?);
-            let fetched = txn
-                .batch_get(vec![LogicalKey::Manifest(id), LogicalKey::BuildState(id)])
-                .await?;
-            Ok(fetched)
-        }
-    })
-    .await?;
-    let mut fetched = snapshot.into_iter();
-    let (manifest, state) = (fetched.next().flatten(), fetched.next().flatten());
-    match manifest {
-        Some(PersistentValue::IndexManifest(m)) if m.has_same_immutable_identity(index) => {
-            match m.lifecycle() {
-                IndexLifecycle::Active => return Ok((*m, ReceiptTotals::default())),
-                IndexLifecycle::Dropping => return Err(Error::new(ErrorKind::IndexDropping)),
-                IndexLifecycle::Building => {}
-            }
-        }
-        None => return Err(Error::new(ErrorKind::IndexNotFound)),
-        _ => return Err(corrupt()),
-    }
-    let state = match state {
-        Some(PersistentValue::BuildState(s)) if s.descriptor == *descriptor => *s,
-        _ => return Err(corrupt()),
+    let state = match bulk_worker::read_build_view(bulk, index, descriptor).await? {
+        BuildView::Active(m) => return Ok((m, ReceiptTotals::default())),
+        BuildView::Building(state) => state,
     };
-    if let Some(kind) = state.failure {
-        return Err(Error::new(kind));
-    }
     if state.epoch == 0 {
         return Err(Error::new(ErrorKind::BulkBuildBusy));
     }
@@ -75,6 +48,8 @@ pub(crate) async fn publish_receipts<B: Backend>(
         .blocking(move || verify_receipts(binding, receipts))
         .await?;
 
+    let id = index.logical_index_id();
+    let backend = bulk.backend();
     let active = index.clone().with_lifecycle(IndexLifecycle::Active);
     let (index_ref, descriptor_ref, active_ref) = (index, descriptor, &active);
     let budget = backend.admission_budget();

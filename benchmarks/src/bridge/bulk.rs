@@ -145,7 +145,7 @@ fn completion_report(stages: BulkBuildReport, elapsed: Duration) -> serde_json::
         "construct_seconds": stages.construct().as_secs_f64(),
         "emit_seconds": stages.emit().as_secs_f64(),
         "prepare_load_seconds": (elapsed.as_secs_f64() - publish_seconds).max(0.0),
-        "validate_publish_cleanup_seconds": publish_seconds,
+        "publish_seconds": publish_seconds,
         "rotation_seed": stages.rotation_seed(),
     });
     report

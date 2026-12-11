@@ -619,7 +619,7 @@ impl RuntimeConfig {
 
     /// Sets the default leaf-level base beam used when a search request does
     /// not override [`SearchOptions::leaf_beam_size`](super::SearchOptions::leaf_beam_size)
-    /// (default 384, cap 16,384).
+    /// (default 192, cap 16,384).
     pub fn with_default_leaf_beam_size(mut self, beam: u32) -> Result<Self> {
         if beam == 0 || beam > MAX_LEAF_BEAM_SIZE {
             return Err(Error::invalid_argument());

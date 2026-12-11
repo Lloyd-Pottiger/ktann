@@ -387,36 +387,55 @@ fn remove_dir_if_exists(path: &Path) -> Result<()> {
     }
 }
 
-/// Reads `(Manifest, BuildState)` in one snapshot with retry; returns `None` if manifest is absent.
-async fn read_build_snapshot<B: Backend>(
+/// One snapshot of a Bulk Build's `(Index Manifest, BuildState)`.
+pub(crate) enum BuildView {
+    /// The index is already published.
+    Active(IndexManifest),
+    /// The index is `Building` under `descriptor` without a recorded failure.
+    Building(BuildState),
+}
+
+/// Reads `(Index Manifest, BuildState)` in one snapshot with retry.
+///
+/// A `Dropping` index, an absent manifest, and a recorded unit failure surface as errors;
+/// a foreign identity or `BuildState` is `Corruption`.
+pub(crate) async fn read_build_view<B: Backend>(
     bulk: &BulkContext<'_, B>,
     expected: &IndexManifest,
-) -> Result<Option<(IndexManifest, Option<PersistentValue>)>> {
+    descriptor: &BuildDescriptor,
+) -> Result<BuildView> {
     let id = expected.logical_index_id();
     let backend = bulk.backend();
-    retry_read(bulk.options(), bulk.retry(), || {
+    let fetched = retry_read(bulk.options(), bulk.retry(), || {
         let backend = Arc::clone(&backend);
         async move {
             let mut txn = ReadLogicalTxn::bootstrap(backend.begin_read().await?);
-            let mut fetched = txn
-                .batch_get(vec![LogicalKey::Manifest(id), LogicalKey::BuildState(id)])
-                .await?;
-            if fetched.len() != 2 {
-                return Err(Error::new(ErrorKind::Backend));
-            }
-            let state = fetched.pop().unwrap();
-            match fetched.pop().unwrap() {
-                None => Ok(None),
-                Some(PersistentValue::IndexManifest(m))
-                    if m.has_same_immutable_identity(expected) =>
-                {
-                    Ok(Some((*m, state)))
-                }
-                _ => Err(corrupt()),
-            }
+            txn.batch_get(vec![LogicalKey::Manifest(id), LogicalKey::BuildState(id)])
+                .await
         }
     })
-    .await
+    .await?;
+    let [manifest, state]: [Option<PersistentValue>; 2] = fetched
+        .try_into()
+        .map_err(|_| Error::new(ErrorKind::Backend))?;
+    match manifest {
+        Some(PersistentValue::IndexManifest(m)) if m.has_same_immutable_identity(expected) => {
+            match m.lifecycle() {
+                IndexLifecycle::Active => return Ok(BuildView::Active(*m)),
+                IndexLifecycle::Dropping => return Err(Error::new(ErrorKind::IndexDropping)),
+                IndexLifecycle::Building => {}
+            }
+        }
+        None => return Err(Error::new(ErrorKind::IndexNotFound)),
+        _ => return Err(corrupt()),
+    }
+    match state {
+        Some(PersistentValue::BuildState(s)) if s.descriptor == *descriptor => match s.failure {
+            Some(kind) => Err(Error::new(kind)),
+            None => Ok(BuildView::Building(*s)),
+        },
+        _ => Err(corrupt()),
+    }
 }
 
 async fn complete_attempt<B: Backend>(
@@ -426,21 +445,8 @@ async fn complete_attempt<B: Backend>(
     options: &BulkWorkerOptions,
     report: &mut BulkBuildReport,
 ) -> Result<IndexManifest> {
-    let (m, state_val) = read_build_snapshot(bulk, index)
-        .await?
-        .ok_or_else(|| Error::new(ErrorKind::IndexNotFound))?;
-    match m.lifecycle() {
-        IndexLifecycle::Active => return Ok(m),
-        IndexLifecycle::Dropping => return Err(Error::new(ErrorKind::IndexDropping)),
-        IndexLifecycle::Building => {}
-    }
-    match state_val {
-        Some(PersistentValue::BuildState(s)) if s.descriptor == *descriptor => {
-            if let Some(kind) = s.failure {
-                return Err(Error::new(kind));
-            }
-        }
-        _ => return Err(corrupt()),
+    if let BuildView::Active(m) = read_build_view(bulk, index, descriptor).await? {
+        return Ok(m);
     }
     let (active, attempt) =
         run_normalized(bulk, index.clone(), descriptor.clone(), options.clone()).await?;
@@ -482,10 +488,8 @@ pub(crate) async fn complete<B: Backend>(
                 return Ok((active, report));
             }
             Err(error)
-                if matches!(
-                    error.kind(),
-                    ErrorKind::BulkBuildBusy | ErrorKind::BulkBuildSuperseded
-                ) && !retry.would_exhaust(attempts) =>
+                if error.kind() == ErrorKind::BulkBuildSuperseded
+                    && !retry.would_exhaust(attempts) =>
             {
                 retry.wait(attempts).await;
                 attempts += 1;
@@ -580,7 +584,7 @@ fn fits_in_memory(
     let wave_frame_bytes = avg_seg_bytes.saturating_mul(wave_size.min(est_segments));
     let seg_overhead = items.min(16_384).saturating_mul(per_row);
 
-    // Account for Stage 3 resident leaf centroids plus concurrent intra-shard flat
+    // Account for resident leaf centroids plus concurrent intra-shard flat
     // balanced Lloyd scratch (`owner`, packed centers, top-48 neighbors, candidate moves).
     let avg_leaf_rows = u64::from(config.min_leaf_partition_entries())
         .saturating_add(u64::from(config.max_leaf_partition_entries()))
@@ -589,7 +593,7 @@ fn fits_in_memory(
     let est_total_leaves = items.div_ceil(avg_leaf_rows).max(1);
     let leaf_centroid_bytes =
         est_total_leaves.saturating_mul(dim.saturating_mul(4).saturating_add(64));
-    let stage3_refine_bytes = if descriptor.refinement_rounds() > 0 {
+    let refine_bytes = if descriptor.refinement_rounds() > 0 {
         let est_shards = items.div_ceil(16_384).max(1);
         let conc_shards = (options.parallelism.clamp(1, 8) as u64).min(est_shards);
         let est_shard_rows = items.div_ceil(est_shards).max(1);
@@ -609,7 +613,7 @@ fn fits_in_memory(
         .saturating_add(wave_frame_bytes)
         .saturating_add(seg_overhead)
         .saturating_add(leaf_centroid_bytes)
-        .saturating_add(stage3_refine_bytes)
+        .saturating_add(refine_bytes)
         .saturating_add(4096);
     needed <= effective_mem
 }
@@ -861,22 +865,24 @@ pub(crate) async fn check_txn_fence<T: WriteTxn>(
 }
 
 /// Persists a Build Unit failure that follows from the build identity
-/// ([`BuildState::is_build_failure`]) under the current epoch; worker-local, transient,
+/// ([`BuildState::is_build_failure`]) under `fence`'s epoch; worker-local, transient,
 /// cancellation, contention, and superseded-ownership errors leave the build resumable.
+///
+/// Best effort: callers return the unit's own error, and failing to persist it leaves the
+/// build restartable.
 pub(crate) async fn record_failure<B: Backend>(
     bulk: &mut BulkContext<'_, B>,
     index: &IndexManifest,
-    expected_epoch: u64,
-    worker_fence: Option<WriteFence>,
+    fence: WriteFence,
     kind: ErrorKind,
-) -> Result<()> {
+) {
     if !BuildState::is_build_failure(kind) {
-        return Ok(());
+        return;
     }
     let id = index.logical_index_id();
     let backend = bulk.backend();
     let budget = backend.admission_budget();
-    let res = retry_ctx_write(
+    let _ = retry_ctx_write(
         bulk,
         backend.as_ref(),
         budget,
@@ -906,8 +912,8 @@ pub(crate) async fn record_failure<B: Backend>(
                 return Ok((None, ()));
             };
             let superseded = current.failure.is_some()
-                || current.epoch != expected_epoch
-                || worker_fence.is_some_and(|f| current.writer_token != f.owner);
+                || current.epoch != fence.epoch
+                || current.writer_token != fence.owner;
             if superseded {
                 txn.rollback().await;
                 return Ok((None, ()));
@@ -918,18 +924,6 @@ pub(crate) async fn record_failure<B: Backend>(
         },
     )
     .await;
-    match res {
-        Ok(()) => Ok(()),
-        Err(e)
-            if matches!(
-                e.kind(),
-                ErrorKind::Cancelled | ErrorKind::DeadlineExceeded | ErrorKind::ContentionExhausted
-            ) =>
-        {
-            Ok(())
-        }
-        Err(e) => Err(e),
-    }
 }
 
 pub(crate) fn io(e: std::io::Error) -> Error {

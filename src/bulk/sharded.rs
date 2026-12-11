@@ -1,11 +1,10 @@
 //! Sharded segment ingestion, leaf construction, intra-shard flat balanced Lloyd,
 //! direct serving KV encoding, and checksummed scratch codecs.
 //!
-//! Executes Scatter, Leaves (including underfull shard remapping, recursive
-//! balanced leaf building, and Stage 3 intra-shard flat balanced Lloyd
-//! refinement), and direct sorted serving KV emission (`Records` with global
-//! Record-ID verification, `Trees`, `Leaves`) across either resident memory or
-//! bounded disk-scratch streams.
+//! Implements the scatter and leaves stages (underfull shard remapping, recursive
+//! balanced leaf building, and intra-shard flat balanced Lloyd refinement) and the
+//! sorted serving KV encoding of the Build Units (Records with global Record-ID
+//! verification, upper trees, and leaves).
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BinaryHeap, HashMap, VecDeque};
@@ -856,9 +855,9 @@ pub(crate) fn build_shard_leaves_with_parallelism(
         for (_, (tree_key, indices)) in by_tree {
             check()?;
             // `partition_recursively` breaks every partition tie and orders every emitted leaf
-            // canonically by Record ID. Record IDs are verified globally unique only later, in
-            // `STAGE_EMIT_RECORDS`; duplicates here merely compare equal (no panic, no unbounded
-            // work) and the build then fails with `RecordAlreadyExists` before `Loaded`.
+            // canonically by Record ID. Record IDs are verified globally unique only later, by
+            // the Records units; duplicates here merely compare equal (no panic, no unbounded
+            // work) and the build then fails with `RecordAlreadyExists` before publication.
             let mut tagged: Vec<(usize, LeafMember<'_>)> = indices
                 .into_iter()
                 .map(|row_idx| {
@@ -1045,7 +1044,7 @@ struct BlockedMove {
     forward: bool,
 }
 
-/// Intra-shard leaf candidate neighborhoods for Stage 3 flat balanced Lloyd.
+/// Intra-shard leaf candidate neighborhoods for flat balanced Lloyd refinement.
 enum IntraShardNeighbors {
     /// `L_s <= 64`: every leaf scores all other `L_s - 1` leaves.
     All(usize),
@@ -2656,8 +2655,16 @@ impl ScratchWriter {
         self.buf
     }
 
+    pub(crate) fn len(&self) -> usize {
+        self.buf.len()
+    }
+
     pub(crate) fn raw(&mut self, bytes: &[u8]) {
         self.buf.extend_from_slice(bytes);
+    }
+
+    pub(crate) fn u8(&mut self, value: u8) {
+        self.buf.push(value);
     }
 
     pub(crate) fn u32(&mut self, value: u32) {
@@ -2741,6 +2748,10 @@ impl<'a> ScratchCursor<'a> {
         self.buf.is_empty()
     }
 
+    pub(crate) const fn remaining(&self) -> usize {
+        self.buf.len()
+    }
+
     pub(crate) fn check_min_items(&self, count: usize, min_item_bytes: usize) -> Result<()> {
         if (count as u64).saturating_mul(min_item_bytes as u64) > (self.buf.len() as u64) {
             return Err(corrupt());
@@ -2757,8 +2768,12 @@ impl<'a> ScratchCursor<'a> {
         Ok(head)
     }
 
-    fn array<const N: usize>(&mut self) -> Result<[u8; N]> {
+    pub(crate) fn array<const N: usize>(&mut self) -> Result<[u8; N]> {
         self.take(N)?.try_into().map_err(|_| corrupt())
+    }
+
+    pub(crate) fn u8(&mut self) -> Result<u8> {
+        Ok(self.take(1)?[0])
     }
 
     pub(crate) fn u32(&mut self) -> Result<u32> {
@@ -2776,6 +2791,23 @@ impl<'a> ScratchCursor<'a> {
             return Err(corrupt());
         }
         Ok(val)
+    }
+
+    /// Reads a `u32` count whose items take at least `min_item_bytes` each, so a forged
+    /// count cannot drive a huge allocation.
+    pub(crate) fn count(&mut self, min_item_bytes: usize) -> Result<usize> {
+        let n = self.u32()? as usize;
+        self.check_min_items(n, min_item_bytes.max(1))?;
+        Ok(n)
+    }
+
+    /// Reads a `u32`-length-prefixed slice of at most `max_len` bytes without copying.
+    pub(crate) fn sized(&mut self, max_len: usize) -> Result<&'a [u8]> {
+        let len = self.u32()? as usize;
+        if len > max_len {
+            return Err(corrupt());
+        }
+        self.take(len)
     }
 
     pub(crate) fn bytes(&mut self, min_len: usize, max_len: usize) -> Result<Bytes> {
@@ -3002,8 +3034,8 @@ impl IndexedFile {
 /// (`open`, `fstat`, count read) on every slice read dominates small-slice reads. The cache
 /// keeps only the open `File` with its validated length and slice count: every read still
 /// preads and validates its own 32-byte index entry and `xxh3_64`-verified body, so no
-/// index table is held or reread. Scratch writers publish by rename, so a cached handle
-/// always refers to one complete file version. Holders must [`forget`](Self::forget) a
+/// index table is held or reread. A spill file is written once and never rewritten in
+/// place before it is reclaimed, so a cached handle always sees its complete content. Holders must [`forget`](Self::forget) a
 /// path when reclaiming it so an unlinked file stops pinning disk space. At most
 /// `capacity` files stay open; the least recently used is closed first.
 pub(crate) struct IndexedFiles {
@@ -3099,16 +3131,23 @@ pub(crate) fn read_indexed_counts(path: &Path, expected_slices: usize) -> Result
         .collect()
 }
 
-fn encode_id_entries(items: &[IdFrameEntry]) -> Result<Vec<u8>> {
-    let mut w = ScratchWriter::with_capacity(items.len() * 28);
+/// Writes one Record-ID bucket's `(Record ID, source frame)` references.
+pub(crate) fn write_id_entries(w: &mut ScratchWriter, items: &[IdFrameEntry]) -> Result<()> {
     for &(ref id, fref) in items {
         w.id_frame_ref(id, fref)?;
     }
-    Ok(w.into_bytes())
+    Ok(())
 }
 
 pub(crate) fn encode_id_buckets(buckets: &[Vec<IdFrameEntry>]) -> Result<Vec<Vec<u8>>> {
-    buckets.iter().map(|b| encode_id_entries(b)).collect()
+    buckets
+        .iter()
+        .map(|b| {
+            let mut w = ScratchWriter::with_capacity(b.len() * 28);
+            write_id_entries(&mut w, b)?;
+            Ok(w.into_bytes())
+        })
+        .collect()
 }
 
 pub(crate) fn decode_id_entries(raw: &[u8], out: &mut Vec<IdFrameEntry>) -> Result<()> {
@@ -3129,23 +3168,34 @@ fn row_codec_params(manifest: &IndexManifest, extra_bytes: usize) -> Result<(boo
     Ok((!manifest.leaf_field_schemas().is_empty(), dim, min_bytes))
 }
 
+/// Writes one shard's rows as a `vec-*` slice body (nothing for an empty shard).
+pub(crate) fn write_shard_rows(
+    w: &mut ScratchWriter,
+    manifest: &IndexManifest,
+    shard: &ShardRows,
+) -> Result<()> {
+    if shard.rows.is_empty() {
+        return Ok(());
+    }
+    let has_leaf_fields = !manifest.leaf_field_schemas().is_empty();
+    w.len_u32(shard.rows.len())?;
+    for (row_idx, row) in shard.rows.iter().enumerate() {
+        w.compact_row(has_leaf_fields, row, shard.vector(row_idx))?;
+    }
+    Ok(())
+}
+
 /// Encodes each scatter shard's rows as one `vec-*` slice body (empty for an empty shard)
 /// and returns the bodies with their row counts.
 pub(crate) fn encode_shard_slices(
     manifest: &IndexManifest,
     shards: &[ShardRows],
 ) -> Result<(Vec<Vec<u8>>, Vec<u64>)> {
-    let has_leaf_fields = !manifest.leaf_field_schemas().is_empty();
     let mut raw_slices = Vec::with_capacity(shards.len());
     let mut counts = Vec::with_capacity(shards.len());
     for shard in shards {
         let mut w = ScratchWriter::new();
-        if !shard.rows.is_empty() {
-            w.len_u32(shard.rows.len())?;
-            for (row_idx, row) in shard.rows.iter().enumerate() {
-                w.compact_row(has_leaf_fields, row, shard.vector(row_idx))?;
-            }
-        }
+        write_shard_rows(&mut w, manifest, shard)?;
         counts.push(shard.rows.len() as u64);
         raw_slices.push(w.into_bytes());
     }
@@ -3185,44 +3235,62 @@ pub(crate) fn decode_shard_slice(
     r.finish()
 }
 
+/// Encodes a built shard's `centers-*` body: every leaf's Tree Key and centroid.
+pub(crate) fn encode_shard_centers(
+    manifest: &IndexManifest,
+    state: &ShardState,
+) -> Result<Vec<u8>> {
+    let dim = manifest.config().dimension();
+    let mut w = ScratchWriter::new();
+    w.len_u32(state.leaves.len())?;
+    for leaf in &state.leaves {
+        w.sized(leaf.tree_key.as_bytes())?;
+        w.centroid(dim, &leaf.centroid)?;
+    }
+    Ok(w.into_bytes())
+}
+
+/// Writes a built shard's `shard-*` body (rows and leaf membership); only shards with
+/// leaves have one.
+pub(crate) fn write_shard_body(
+    w: &mut ScratchWriter,
+    manifest: &IndexManifest,
+    state: &ShardState,
+) -> Result<()> {
+    let has_leaf_fields = !manifest.leaf_field_schemas().is_empty();
+    w.len_u32(state.rows.rows.len())?;
+    for (row_idx, row) in state.rows.rows.iter().enumerate() {
+        w.compact_row(has_leaf_fields, row, state.rows.vector(row_idx))?;
+    }
+    w.len_u32(state.leaves.len())?;
+    for leaf in &state.leaves {
+        w.len_u32(leaf.members.len())?;
+        for &row_idx in &leaf.members {
+            w.len_u32(row_idx)?;
+        }
+    }
+    Ok(())
+}
+
 /// Encodes a built shard as its `centers-*` body plus, when it has leaves, its `shard-*` body.
 pub(crate) fn encode_shard_state(
     manifest: &IndexManifest,
     state: &ShardState,
 ) -> Result<(Vec<u8>, Option<Vec<u8>>)> {
-    let has_leaf_fields = !manifest.leaf_field_schemas().is_empty();
-    let dim = manifest.config().dimension();
-    let mut centers_w = ScratchWriter::new();
-    centers_w.len_u32(state.leaves.len())?;
-    for leaf in &state.leaves {
-        centers_w.sized(leaf.tree_key.as_bytes())?;
-        centers_w.centroid(dim, &leaf.centroid)?;
-    }
-    let centers_buf = centers_w.into_bytes();
+    let centers = encode_shard_centers(manifest, state)?;
     if state.leaves.is_empty() {
-        return Ok((centers_buf, None));
+        return Ok((centers, None));
     }
-
-    let mut shard_w = ScratchWriter::new();
-    shard_w.len_u32(state.rows.rows.len())?;
-    for (row_idx, row) in state.rows.rows.iter().enumerate() {
-        shard_w.compact_row(has_leaf_fields, row, state.rows.vector(row_idx))?;
-    }
-    shard_w.len_u32(state.leaves.len())?;
-    for leaf in &state.leaves {
-        shard_w.len_u32(leaf.members.len())?;
-        for &row_idx in &leaf.members {
-            shard_w.len_u32(row_idx)?;
-        }
-    }
-    Ok((centers_buf, Some(shard_w.into_bytes())))
+    let mut w = ScratchWriter::new();
+    write_shard_body(&mut w, manifest, state)?;
+    Ok((centers, Some(w.into_bytes())))
 }
 
 /// One Record ID's place in a built shard: `(record_id, shard-local leaf index)`.
 pub(crate) type ShardLocation = (Bytes, u32);
 
 /// Transposes a built shard's leaf membership into per-Record-ID-bucket location lists,
-/// the shared source of `STAGE_EMIT_RECORDS` locations in both resident and workspace stores.
+/// the shared source of the Records units' locations for every driver.
 pub(crate) fn shard_locations_by_bucket(
     plan: &ShardPlan,
     state: &ShardState,
@@ -3241,13 +3309,18 @@ pub(crate) fn shard_locations_by_bucket(
     Ok(by_bucket)
 }
 
-/// Encodes one bucket's shard locations as a `loc-*` slice body.
-pub(crate) fn encode_shard_locations(locs: &[ShardLocation]) -> Result<Vec<u8>> {
-    let mut w = ScratchWriter::new();
+/// Writes one bucket's shard locations as a `loc-*` slice body.
+pub(crate) fn write_shard_locations(w: &mut ScratchWriter, locs: &[ShardLocation]) -> Result<()> {
     for (id, local_l) in locs {
         w.sized(id)?;
         w.u32(*local_l);
     }
+    Ok(())
+}
+
+pub(crate) fn encode_shard_locations(locs: &[ShardLocation]) -> Result<Vec<u8>> {
+    let mut w = ScratchWriter::new();
+    write_shard_locations(&mut w, locs)?;
     Ok(w.into_bytes())
 }
 
@@ -3261,39 +3334,25 @@ pub(crate) fn decode_shard_locations(raw: &[u8]) -> Result<Vec<ShardLocation>> {
     Ok(out)
 }
 
-/// Decodes a `centers-*` body, one `(Tree Key, ..)` per leaf in shard-local leaf order.
-///
-/// `entry` consumes each leaf's centroid bytes that follow its Tree Key; trailing bytes and
-/// counts the body cannot hold fail closed as `Corruption`.
-fn decode_shard_centers_with<T>(
+/// Decodes a `centers-*` body into each leaf's Tree Key and trained centroid, in shard-local
+/// leaf order; trailing bytes and counts the body cannot hold fail closed as `Corruption`.
+pub(crate) fn decode_shard_centers(
     raw: &[u8],
     manifest: &IndexManifest,
-    mut entry: impl FnMut(&mut ScratchCursor<'_>, TreeKey) -> Result<T>,
-) -> Result<Vec<T>> {
+) -> Result<Vec<(TreeKey, TrainedCentroid)>> {
     let mut r = ScratchCursor::new(raw);
     let count = r.u32()? as usize;
     // Per leaf: Tree Key length prefix (4), centroid components, and dispersion (8).
-    let (_, _, min_entry_bytes) = row_codec_params(manifest, 12)?;
+    let (_, dim, min_entry_bytes) = row_codec_params(manifest, 12)?;
     r.check_min_items(count, min_entry_bytes)?;
     let (types, type_count) = manifest.tree_key_types();
     let mut out = Vec::with_capacity(count.min(65_536));
     for _ in 0..count {
         let tree_key = r.tree_key(&types[..type_count])?;
-        out.push(entry(&mut r, tree_key)?);
+        out.push((tree_key, r.centroid(dim)?));
     }
     r.finish()?;
     Ok(out)
-}
-
-/// Decodes a `centers-*` body into each leaf's Tree Key and trained centroid.
-pub(crate) fn decode_shard_centers(
-    raw: &[u8],
-    manifest: &IndexManifest,
-) -> Result<Vec<(TreeKey, TrainedCentroid)>> {
-    let dim = manifest.config().dimension();
-    decode_shard_centers_with(raw, manifest, |r, tree_key| {
-        Ok((tree_key, r.centroid(dim)?))
-    })
 }
 
 pub(crate) fn decode_shard_state(

@@ -112,8 +112,8 @@ define_label_enum! {
     /// Variants are grouped into three contiguous bands so foreground-only and
     /// write-only metric tables prebuild only reachable series:
     /// - `0..8`: read-only or wrapper foreground operations (`FOREGROUND` only)
-    /// - `8..18`: mutating foreground operations (`FOREGROUND` and `WRITE`)
-    /// - `18..21`: background maintenance write steps (`WRITE` only)
+    /// - `8..17`: mutating foreground operations (`FOREGROUND` and `WRITE`)
+    /// - `17..20`: background maintenance write steps (`WRITE` only)
     pub(crate) enum Operation {
         /// Bulk Build lifecycle operation.
         AbortBulkBuild => "abort_bulk_build",
@@ -135,7 +135,7 @@ define_label_enum! {
         CreateIndex => "create_index",
         /// Bulk Build lifecycle operation.
         StartBulkBuild => "start_bulk_build",
-        /// Durable preparation and loading.
+        /// Bulk Build epoch claims, Build Units, and the local driver.
         RunBulkBuild => "run_bulk_build",
         /// Atomic Bulk Build publication.
         PublishBulkBuild => "publish_bulk_build",

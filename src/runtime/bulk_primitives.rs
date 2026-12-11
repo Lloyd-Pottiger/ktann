@@ -9,16 +9,14 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 
-use tokio::sync::Semaphore;
-
 use crate::api::{BulkWorkerOptions, Error, ErrorKind, PartitionKey, Result};
 use crate::bulk::artifact::{ArtifactKey, StageArtifact};
 use crate::bulk::graphs::GraphMemoryBudget;
 use crate::bulk::sharded::{
     IdFrameEntry, Level2Node, ScratchCursor, ScratchWriter, ShardLocation, ShardRows, ShardState,
     decode_id_entries, decode_shard_centers, decode_shard_locations, decode_shard_slice,
-    decode_shard_state, encode_id_buckets, encode_shard_locations, encode_shard_slices,
-    encode_shard_state, ingest_segment_range, shard_locations_by_bucket,
+    decode_shard_state, encode_shard_centers, ingest_segment_range, shard_locations_by_bucket,
+    write_id_entries, write_shard_body, write_shard_locations, write_shard_rows,
 };
 use crate::bulk::stage::{
     BuildPlan, ScatterSummary, ShardMap, ShardSummary, Summary, UnitKind, UnitPlan, UnitPlanData,
@@ -30,9 +28,10 @@ use crate::storage::keys::TreeKey;
 use crate::storage::values::{BuildDescriptor, IndexManifest};
 
 use super::bulk_units::{
-    ChunkCommitPipeline, StageEnv, UnitContext, UnitSink, UnitSource, build_shard, run_unit_body,
+    ChunkCommitPipeline, StageEnv, UnitContext, UnitSink, UnitSource, build_shard,
+    records_per_batch, run_unit_body,
 };
-use super::{BulkContext, MAX_WRITER_LANES, WriteFence, corrupt, effective_budget, record_failure};
+use super::{BulkContext, WriteFence, corrupt, record_failure};
 
 type Check<'a> = &'a (dyn Fn() -> Result<()> + Sync);
 
@@ -116,47 +115,40 @@ pub(crate) fn scatter(
         check,
     )?;
     let digest = plan.digest();
-    let mut summary = ScatterSummary::new(plan, &shard, unit)?;
-    summary.add(
-        &seg.rows_by_shard
+    let summary = ScatterSummary::new(
+        plan,
+        &shard,
+        unit,
+        seg.rows_by_shard
             .iter()
             .map(|r| r.rows.len() as u64)
-            .collect::<Vec<_>>(),
-        &seg.ids_by_bucket
-            .iter()
-            .map(|b| b.len() as u64)
-            .collect::<Vec<_>>(),
+            .collect(),
+        seg.ids_by_bucket.iter().map(|b| b.len() as u64).collect(),
     )?;
     let mut out = Vec::new();
     for (s, rows) in seg.rows_by_shard.iter().enumerate() {
         if !rows.rows.is_empty() {
-            let (slices, _) = encode_shard_slices(manifest, std::slice::from_ref(rows))?;
-            out.push(StageArtifact::new(
-                digest,
-                ArtifactKey::ScatterRows {
-                    scatter: unit,
-                    shard: s as u32,
-                },
-                &slices[0],
-            ));
+            let key = ArtifactKey::ScatterRows {
+                scatter: unit,
+                shard: s as u32,
+            };
+            out.push(StageArtifact::build(digest, key, |w| {
+                write_shard_rows(w, manifest, rows)
+            })?);
         }
     }
-    let ids = encode_id_buckets(&seg.ids_by_bucket)?;
-    for (b, body) in ids.iter().enumerate() {
-        if !body.is_empty() {
-            out.push(StageArtifact::new(
-                digest,
-                ArtifactKey::ScatterIds {
-                    scatter: unit,
-                    bucket: b as u32,
-                },
-                body,
-            ));
+    for (b, ids) in seg.ids_by_bucket.iter().enumerate() {
+        if !ids.is_empty() {
+            let key = ArtifactKey::ScatterIds {
+                scatter: unit,
+                bucket: b as u32,
+            };
+            out.push(StageArtifact::build(digest, key, |w| {
+                write_id_entries(w, ids)
+            })?);
         }
     }
-    out.push(crate::bulk::stage::scatter_summary_artifact(
-        plan, &summary,
-    )?);
+    out.push(Summary::Scatter(summary).to_artifact(plan)?);
     Ok(out)
 }
 
@@ -244,32 +236,35 @@ pub(crate) fn leaves(
         .enumerate()
     {
         if !locs.is_empty() {
-            out.push(StageArtifact::new(
-                digest,
-                ArtifactKey::ShardLocations {
-                    shard: shard_id,
-                    bucket: b as u32,
-                },
-                &encode_shard_locations(locs)?,
-            ));
+            let key = ArtifactKey::ShardLocations {
+                shard: shard_id,
+                bucket: b as u32,
+            };
+            out.push(StageArtifact::build(digest, key, |w| {
+                write_shard_locations(w, locs)
+            })?);
         }
     }
-    let (centers, body) = encode_shard_state(manifest, &state)?;
-    let mut w = ScratchWriter::new();
-    w.sized(&centers)?;
-    w.raw(&body.ok_or_else(corrupt)?);
-    out.push(StageArtifact::new(
+    // `ShardState` embeds the centers it decodes against; the rows follow in place.
+    let centers = encode_shard_centers(manifest, &state)?;
+    out.push(StageArtifact::build(
         digest,
         ArtifactKey::ShardState { shard: shard_id },
-        &w.into_bytes(),
-    ));
-    out.push(StageArtifact::new(
+        |w| {
+            w.sized(&centers)?;
+            write_shard_body(w, manifest, &state)
+        },
+    )?);
+    out.push(StageArtifact::build(
         digest,
         ArtifactKey::ShardCenters { shard: shard_id },
-        &centers,
-    ));
+        |w| {
+            w.raw(&centers);
+            Ok(())
+        },
+    )?);
     let summary = ShardSummary::new(shard.total_shards, shard_id, &runs)?;
-    out.push(crate::bulk::stage::shard_summary_artifact(plan, &summary)?);
+    out.push(Summary::Shard(summary).to_artifact(plan)?);
     Ok(out)
 }
 
@@ -317,10 +312,11 @@ pub(crate) fn unit_plan(
 struct ArtifactInputs {
     ids: Mutex<Vec<IdFrameEntry>>,
     locations: Mutex<Vec<(u32, Vec<ShardLocation>)>>,
-    centers: HashMap<u32, Vec<(TreeKey, TrainedCentroid)>>,
+    /// Each unit reads every input once, so the accessors move inputs out instead of cloning.
+    centers: Mutex<HashMap<u32, Vec<(TreeKey, TrainedCentroid)>>>,
     state: Mutex<Option<ShardState>>,
     parents: Mutex<Option<Vec<Option<PartitionKey>>>>,
-    level2: HashMap<u32, Vec<Level2Node>>,
+    level2: Mutex<HashMap<u32, Vec<Level2Node>>>,
     level2_parents: Option<Arc<HashMap<PartitionKey, PartitionKey>>>,
 }
 
@@ -335,6 +331,7 @@ impl ArtifactInputs {
         let dim = manifest.config().dimension();
         let mut out = Self::default();
         let (mut ids, mut locations) = (Vec::new(), Vec::new());
+        let (mut centers, mut level2) = (HashMap::new(), HashMap::new());
         for (key, artifact) in dedup(inputs)? {
             if artifact.plan() != units.plan_digest() || !units.consumers(&key).contains(&unit) {
                 return Err(invalid());
@@ -346,22 +343,22 @@ impl ArtifactInputs {
                     locations.push((shard, decode_shard_locations(payload)?));
                 }
                 ArtifactKey::ShardCenters { shard } => {
-                    out.centers
-                        .insert(shard, decode_shard_centers(payload, manifest)?);
+                    centers.insert(shard, decode_shard_centers(payload, manifest)?);
                 }
                 ArtifactKey::ShardState { .. } => {
-                    let (len, rest) = payload.split_first_chunk::<4>().ok_or_else(corrupt)?;
-                    let (centers, body) = rest
-                        .split_at_checked(u32::from_be_bytes(*len) as usize)
-                        .ok_or_else(corrupt)?;
-                    *lock_mutex(&out.state) =
-                        Some(decode_shard_state(centers, Some(body), manifest)?);
+                    let mut r = ScratchCursor::new(payload);
+                    let centers = r.sized(payload.len())?;
+                    *lock_mutex(&out.state) = Some(decode_shard_state(
+                        centers,
+                        Some(r.take(r.remaining())?),
+                        manifest,
+                    )?);
                 }
                 ArtifactKey::LeafParents { .. } => {
                     *lock_mutex(&out.parents) = Some(decode_leaf_parents(payload)?);
                 }
                 ArtifactKey::Level2 { group, .. } => {
-                    out.level2.insert(group, decode_level2(payload, dim)?);
+                    level2.insert(group, decode_level2(payload, dim)?);
                 }
                 ArtifactKey::Level2Parents { .. } => {
                     out.level2_parents = Some(Arc::new(decode_level2_parents(payload)?));
@@ -371,7 +368,7 @@ impl ArtifactInputs {
         }
 
         // Completeness: every input the unit reads must be present.
-        let has_centers = |shards: &[u32]| shards.iter().all(|s| out.centers.contains_key(s));
+        let has_centers = |shards: &[u32]| shards.iter().all(|s| centers.contains_key(s));
         let complete = match kind {
             UnitKind::Records { bucket } => {
                 let expected = units.bucket_ids.get(bucket as usize).copied();
@@ -388,7 +385,7 @@ impl ArtifactInputs {
             UnitKind::LightTrees { shard } => has_centers(&[shard]),
             UnitKind::TreeTop { tree } => {
                 let groups = units.heavy_of(tree).ok_or_else(corrupt)?.groups.len();
-                out.level2.len() == groups
+                level2.len() == groups
             }
             UnitKind::Leaves { .. } => {
                 lock_mutex(&out.state).is_some() && lock_mutex(&out.parents).is_some()
@@ -396,7 +393,7 @@ impl ArtifactInputs {
             UnitKind::Level2Emit { tree, group } => {
                 let heavy = units.heavy_of(tree).ok_or_else(corrupt)?;
                 has_centers(&heavy.groups.get(group as usize).ok_or_else(corrupt)?.shards)
-                    && out.level2.contains_key(&group)
+                    && level2.contains_key(&group)
                     && out.level2_parents.is_some()
             }
         };
@@ -406,6 +403,8 @@ impl ArtifactInputs {
         locations.sort_unstable_by_key(|(s, _)| *s);
         *lock_mutex(&out.ids) = ids;
         *lock_mutex(&out.locations) = locations;
+        *lock_mutex(&out.centers) = centers;
+        *lock_mutex(&out.level2) = level2;
         Ok(out)
     }
 }
@@ -428,7 +427,7 @@ impl UnitSource for ArtifactInputs {
     }
 
     fn shard_centers(&self, shard: u32) -> Result<Vec<(TreeKey, TrainedCentroid)>> {
-        self.centers.get(&shard).cloned().ok_or_else(corrupt)
+        lock_mutex(&self.centers).remove(&shard).ok_or_else(corrupt)
     }
 
     fn take_shard_state(&self, _shard: u32) -> Result<ShardState> {
@@ -440,7 +439,7 @@ impl UnitSource for ArtifactInputs {
     }
 
     fn level2(&self, _tree: u32, group: u32) -> Result<Vec<Level2Node>> {
-        self.level2.get(&group).cloned().ok_or_else(corrupt)
+        lock_mutex(&self.level2).remove(&group).ok_or_else(corrupt)
     }
 
     fn level2_parents(&self, _tree: u32) -> Result<Arc<HashMap<PartitionKey, PartitionKey>>> {
@@ -456,35 +455,41 @@ struct ArtifactOutputs {
 }
 
 impl ArtifactOutputs {
-    fn push(&self, key: ArtifactKey, payload: Vec<u8>) {
-        lock_mutex(&self.out).push(StageArtifact::new(self.plan, key, &payload));
+    fn push(
+        &self,
+        key: ArtifactKey,
+        encode: impl FnOnce(&mut ScratchWriter) -> Result<()>,
+    ) -> Result<()> {
+        let artifact = StageArtifact::build(self.plan, key, encode)?;
+        lock_mutex(&self.out).push(artifact);
+        Ok(())
     }
 }
 
 impl UnitSink for ArtifactOutputs {
     fn put_leaf_parents(&self, shard: u32, parents: Vec<Option<PartitionKey>>) -> Result<()> {
-        let mut w = ScratchWriter::new();
-        w.len_u32(parents.len())?;
-        for p in parents {
-            w.u64(p.map_or(0, PartitionKey::get));
-        }
-        self.push(ArtifactKey::LeafParents { shard }, w.into_bytes());
-        Ok(())
+        self.push(ArtifactKey::LeafParents { shard }, |w| {
+            w.len_u32(parents.len())?;
+            for p in parents {
+                w.u64(p.map_or(0, PartitionKey::get));
+            }
+            Ok(())
+        })
     }
 
     fn put_level2(&self, tree: u32, group: u32, nodes: Vec<Level2Node>) -> Result<()> {
-        let mut w = ScratchWriter::new();
-        w.len_u32(nodes.len())?;
-        for node in &nodes {
-            w.u64(node.partition.get());
-            w.centroid(self.dim, &node.centroid)?;
-            w.len_u32(node.children.len())?;
-            for child in &node.children {
-                w.u64(child.get());
+        self.push(ArtifactKey::Level2 { tree, group }, |w| {
+            w.len_u32(nodes.len())?;
+            for node in &nodes {
+                w.u64(node.partition.get());
+                w.centroid(self.dim, &node.centroid)?;
+                w.len_u32(node.children.len())?;
+                for child in &node.children {
+                    w.u64(child.get());
+                }
             }
-        }
-        self.push(ArtifactKey::Level2 { tree, group }, w.into_bytes());
-        Ok(())
+            Ok(())
+        })
     }
 
     fn put_level2_parents(
@@ -494,14 +499,14 @@ impl UnitSink for ArtifactOutputs {
     ) -> Result<()> {
         let mut sorted: Vec<_> = parents.into_iter().collect();
         sorted.sort_unstable();
-        let mut w = ScratchWriter::new();
-        w.len_u32(sorted.len())?;
-        for (child, parent) in sorted {
-            w.u64(child.get());
-            w.u64(parent.get());
-        }
-        self.push(ArtifactKey::Level2Parents { tree }, w.into_bytes());
-        Ok(())
+        self.push(ArtifactKey::Level2Parents { tree }, |w| {
+            w.len_u32(sorted.len())?;
+            for (child, parent) in sorted {
+                w.u64(child.get());
+                w.u64(parent.get());
+            }
+            Ok(())
+        })
     }
 }
 
@@ -511,8 +516,7 @@ fn pk(raw: u64) -> Result<PartitionKey> {
 
 fn decode_leaf_parents(payload: &[u8]) -> Result<Vec<Option<PartitionKey>>> {
     let mut r = ScratchCursor::new(payload);
-    let n = r.u32()? as usize;
-    r.check_min_items(n, 8)?;
+    let n = r.count(8)?;
     let out = (0..n)
         .map(|_| Ok(PartitionKey::new(r.u64()?).ok()))
         .collect::<Result<_>>()?;
@@ -522,14 +526,12 @@ fn decode_leaf_parents(payload: &[u8]) -> Result<Vec<Option<PartitionKey>>> {
 
 fn decode_level2(payload: &[u8], dim: usize) -> Result<Vec<Level2Node>> {
     let mut r = ScratchCursor::new(payload);
-    let n = r.u32()? as usize;
-    r.check_min_items(n, 12 + dim * 4)?;
+    let n = r.count(12 + dim * 4)?;
     let mut out = Vec::with_capacity(n);
     for _ in 0..n {
         let partition = pk(r.u64()?)?;
         let centroid = r.centroid(dim)?;
-        let m = r.u32()? as usize;
-        r.check_min_items(m, 8)?;
+        let m = r.count(8)?;
         let children = (0..m).map(|_| pk(r.u64()?)).collect::<Result<_>>()?;
         out.push(Level2Node {
             partition,
@@ -543,8 +545,7 @@ fn decode_level2(payload: &[u8], dim: usize) -> Result<Vec<Level2Node>> {
 
 fn decode_level2_parents(payload: &[u8]) -> Result<HashMap<PartitionKey, PartitionKey>> {
     let mut r = ScratchCursor::new(payload);
-    let n = r.u32()? as usize;
-    r.check_min_items(n, 16)?;
+    let n = r.count(16)?;
     let mut out = HashMap::with_capacity(n);
     let mut prev = 0_u64;
     for _ in 0..n {
@@ -594,23 +595,7 @@ pub(crate) async fn run_unit<B: Backend>(
     );
 
     let fence = WriteFence::from(grant);
-    let budget = effective_budget(
-        bulk.backend().admission_budget(),
-        options.max_txn_mutations,
-        options.max_txn_bytes,
-    )?;
-    let writer_lanes = options.parallelism.clamp(1, MAX_WRITER_LANES);
-    let env = StageEnv {
-        backend: bulk.backend(),
-        control: bulk.options().clone(),
-        writer_lanes,
-        commit_sem: Arc::new(Semaphore::new(writer_lanes)),
-        admission: bulk.cpu_admission(),
-        manifest: index.clone(),
-        fence,
-        budget,
-        retry: bulk.retry(),
-    };
+    let env = StageEnv::new(bulk, index, fence, options)?;
     env.check_fence().await?;
 
     let outputs = Arc::new(ArtifactOutputs {
@@ -618,8 +603,7 @@ pub(crate) async fn run_unit<B: Backend>(
         dim: index.config().dimension(),
         out: Mutex::new(Vec::new()),
     });
-    let pipeline = ChunkCommitPipeline::new(&env);
-    let sender = pipeline.sender();
+    let (pipeline, sender) = ChunkCommitPipeline::new(&env);
     let (manifest, units_c, outputs_c, inputs_c) = (
         index.clone(),
         units.clone(),
@@ -628,10 +612,7 @@ pub(crate) async fn run_unit<B: Backend>(
     );
     let (sample_items, parallelism) = (descriptor.options().sample_items, options.parallelism);
     let graph_memory = options.graph_memory_bytes;
-    let records_per_batch = (options.memory_bytes
-        / 2
-        / (snapshot.manifest().bytes() / snapshot.manifest().items().max(1)).max(128) as usize)
-        .clamp(16, 16_384);
+    let records_per_batch = records_per_batch(&snapshot, options.memory_bytes);
     let body = env
         .spawn_cpu(move |ctrl| {
             let kernel: Arc<VectorKernel> = manifest.vector_kernel_arc()?;
@@ -658,16 +639,10 @@ pub(crate) async fn run_unit<B: Backend>(
             )
         })
         .await;
-    if body.is_err() {
-        pipeline.stop();
-    }
-    let drained = pipeline.finish().await;
-    let result = body.and_then(|tally| drained.map(|()| tally));
-    let tally = match result {
+    let tally = match pipeline.finish(body).await {
         Ok(tally) => tally,
         Err(error) => {
-            // The unit's error wins; failing to persist it leaves the build restartable.
-            let _ = record_failure(bulk, index, fence.epoch, Some(fence), error.kind()).await;
+            record_failure(bulk, index, fence, error.kind()).await;
             return Err(error);
         }
     };

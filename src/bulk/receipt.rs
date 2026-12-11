@@ -14,7 +14,8 @@ use crate::api::{Error, ErrorKind, PartitionKey, Result};
 use crate::storage::keys::{MAX_RECORD_ID_BYTES, MAX_TREE_KEY_BYTES};
 
 use super::LtHash;
-use super::artifact::{FrameReader, FrameWriter, KIND_GRANT, KIND_RECEIPT, decode_frame};
+use super::artifact::{KIND_GRANT, KIND_RECEIPT, decode_frame, finish_frame, frame_writer};
+use super::sharded::ScratchCursor;
 
 /// Fence for one claimed epoch, shipped by a driver to the workers that run its units.
 ///
@@ -42,11 +43,11 @@ impl WriterGrant {
     /// Canonical encoding.
     #[must_use]
     pub fn to_bytes(&self) -> Bytes {
-        let mut w = FrameWriter::new(KIND_GRANT);
+        let mut w = frame_writer(KIND_GRANT);
         w.u64(self.epoch);
         w.raw(&self.writer_token);
         w.raw(&self.unit_plan);
-        w.finish()
+        finish_frame(w)
     }
 
     /// Decodes [`Self::to_bytes`].
@@ -58,7 +59,7 @@ impl WriterGrant {
         if kind != KIND_GRANT {
             return Err(corrupt());
         }
-        let mut r = FrameReader::new(body);
+        let mut r = ScratchCursor::new(body);
         let grant = Self {
             epoch: r.u64()?,
             writer_token: r.array()?,
@@ -144,7 +145,7 @@ impl UnitReceipt {
     /// # Errors
     /// `LimitExceeded` when a list exceeds `u32::MAX` entries.
     pub fn to_bytes(&self) -> Result<Bytes> {
-        let mut w = FrameWriter::new(KIND_RECEIPT);
+        let mut w = frame_writer(KIND_RECEIPT);
         w.u64(self.epoch);
         w.raw(&self.unit_plan);
         w.u32(self.unit);
@@ -180,7 +181,7 @@ impl UnitReceipt {
                 w.u64(lane);
             }
         }
-        Ok(w.finish())
+        Ok(finish_frame(w))
     }
 
     /// Decodes [`Self::to_bytes`], rejecting unsorted or duplicate list entries.
@@ -192,7 +193,7 @@ impl UnitReceipt {
         if kind != KIND_RECEIPT {
             return Err(corrupt());
         }
-        let mut r = FrameReader::new(body);
+        let mut r = ScratchCursor::new(body);
         let epoch = r.u64()?;
         let unit_plan = r.array()?;
         let unit = r.u32()?;

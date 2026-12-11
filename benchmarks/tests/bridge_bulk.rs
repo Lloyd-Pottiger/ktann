@@ -180,7 +180,7 @@ fn staged_bulk_build_publishes_and_reports_real_build_phases() {
     for phase in [
         "snapshot_seconds",
         "prepare_load_seconds",
-        "validate_publish_cleanup_seconds",
+        "publish_seconds",
     ] {
         assert!(report["bulk_build"][phase].as_f64().unwrap() > 0.);
     }

@@ -14,8 +14,6 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use tokio::sync::Semaphore;
-
 use crate::api::{
     BulkBuildReport, BulkWorkerOptions, Error, ErrorKind, OperationOptions, PartitionKey, Result,
 };
@@ -29,7 +27,7 @@ use crate::bulk::sharded::{
     read_checksummed_bytes, read_indexed_counts, shard_locations_by_bucket,
     write_checksummed_bytes, write_indexed_slices,
 };
-use crate::bulk::stage::{BuildPlan, ShardMap, UnitKind, UnitPlan, UnitPlanData};
+use crate::bulk::stage::{BuildPlan, ShardMap, UnitKind, UnitPlan, UnitPlanData, segment_bytes};
 use crate::bulk::{InputSnapshot, ShardPlan, UnitReceipt, lock_mutex};
 use crate::search::numeric::{TrainedCentroid, VectorKernel};
 use crate::storage::backend::{Backend, HardLimits};
@@ -38,11 +36,10 @@ use crate::storage::values::{BuildDescriptor, IndexManifest};
 
 use super::bulk_units::{
     ChunkCommitPipeline, StageEnv, UnitContext, UnitSink, UnitSource, UnitTally, build_shard,
-    run_unit_body,
+    records_per_batch, run_unit_body,
 };
 use super::{
-    BuildMode, BulkContext, CpuAdmission, MAX_WRITER_LANES, claim_epoch, corrupt, effective_budget,
-    record_failure,
+    BuildMode, BulkContext, CpuAdmission, claim_epoch, corrupt, effective_budget, record_failure,
 };
 
 /// Open indexed scratch files kept per [`DiskStore`], bounding descriptors held by one attempt.
@@ -489,7 +486,6 @@ struct PipelineContext<B: Backend> {
     control: OperationOptions,
     admission: CpuAdmission<B>,
     manifest: IndexManifest,
-    mode: BuildMode,
     kernel: Arc<VectorKernel>,
     snapshot: InputSnapshot,
     plan: Arc<BuildPlan>,
@@ -522,10 +518,7 @@ fn scatter_concurrency(
     let by_memory = if mode.is_resident() {
         max_conc
     } else {
-        let seg_mem = 16_384_usize
-            .saturating_mul(dim.saturating_mul(4).saturating_add(256))
-            .max(1);
-        ((effective_mem / seg_mem) / segments_per_unit.max(1)).max(1)
+        ((effective_mem / segment_bytes(dim)) / segments_per_unit.max(1)).max(1)
     };
     by_memory.min(max_conc).min(scatter_units as usize).max(1)
 }
@@ -582,7 +575,6 @@ impl<B: Backend> PipelineContext<B> {
             control: bulk.options().clone(),
             admission: bulk.cpu_admission(),
             manifest: manifest.clone(),
-            mode,
             kernel: manifest.vector_kernel_arc()?,
             snapshot,
             plan,
@@ -765,23 +757,6 @@ impl<B: Backend> PipelineContext<B> {
             .put_shard_state(s, &self.manifest, &self.shard, state, check)
     }
 
-    /// Records encoded per streamed Records sub-batch within one emit task's memory share.
-    fn records_per_batch(&self) -> usize {
-        let avg_rec_bytes = ((self.snapshot.manifest().bytes()
-            / self.snapshot.manifest().items().max(1)) as usize)
-            .saturating_add(128)
-            .max(128);
-        let per_emit_worker_mem = self.effective_mem / self.emit_conc.max(1);
-        (per_emit_worker_mem / 2 / avg_rec_bytes).clamp(
-            16,
-            if self.mode.is_resident() {
-                16_384
-            } else {
-                4_096
-            },
-        )
-    }
-
     /// Runs `ids` through one shared commit pipeline with `concurrency` tasks of
     /// `unit_parallelism` threads, returning each unit's receipt. Lanes always drain before
     /// returning; a unit error takes precedence over a lane error.
@@ -803,10 +778,10 @@ impl<B: Backend> PipelineContext<B> {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
-        let pipeline = ChunkCommitPipeline::new(env);
-        let sender = pipeline.sender();
+        let (pipeline, sender) = ChunkCommitPipeline::new(env);
         let ids = Arc::new(ids);
-        let records_per_batch = self.records_per_batch();
+        let records_per_batch =
+            records_per_batch(&self.snapshot, self.effective_mem / self.emit_conc.max(1));
         let (ctx, units_c, trees_c, shards_c, gb, ids_c) = (
             Arc::clone(self),
             Arc::clone(units),
@@ -857,12 +832,7 @@ impl<B: Backend> PipelineContext<B> {
             }
         })
         .await;
-        if outputs.is_err() {
-            pipeline.stop();
-        }
-        let drained = pipeline.finish().await;
-        let outputs: Vec<(u32, UnitTally)> = outputs?;
-        drained?;
+        let outputs: Vec<(u32, UnitTally)> = pipeline.finish(outputs).await?;
         Ok(outputs
             .into_iter()
             .map(|(unit, tally)| tally.into_receipt(env.fence, unit))
@@ -987,7 +957,8 @@ pub(crate) async fn run_pipeline<B: Backend>(
         rotation_seed: *index.rotation_seed(),
         ..BulkBuildReport::default()
     };
-    let budget = effective_budget(
+    // Reject an unusable transaction budget before any stage runs.
+    effective_budget(
         bulk.backend().admission_budget(),
         options.max_txn_mutations,
         options.max_txn_bytes,
@@ -1065,24 +1036,12 @@ pub(crate) async fn run_pipeline<B: Backend>(
 
     let fence = claim_epoch(bulk, index, descriptor, &units).await?;
     let emit_start = Instant::now();
-    let writer_lanes = options.parallelism.clamp(1, MAX_WRITER_LANES);
-    let env = StageEnv {
-        backend: bulk.backend(),
-        control: bulk.options().clone(),
-        writer_lanes,
-        commit_sem: Arc::new(Semaphore::new(writer_lanes)),
-        admission: bulk.cpu_admission(),
-        manifest: index.clone(),
-        fence,
-        budget,
-        retry: bulk.retry(),
-    };
+    let env = StageEnv::new(bulk, index, fence, options)?;
     let leaf_shards = Arc::new(map.leaf_shards().collect::<Vec<_>>());
     let receipts = match ctx.run_units(&env, units, leaf_shards).await {
         Ok(receipts) => receipts,
         Err(error) => {
-            // The unit's error wins; failing to persist it leaves the build restartable.
-            let _ = record_failure(bulk, index, fence.epoch, Some(fence), error.kind()).await;
+            record_failure(bulk, index, fence, error.kind()).await;
             return Err(error);
         }
     };

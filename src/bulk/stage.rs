@@ -22,10 +22,10 @@ use crate::search::numeric::VectorKernel;
 use crate::storage::keys::{MAX_RECORD_ID_BYTES, MAX_TREE_KEY_BYTES, TreeKey};
 use crate::storage::values::{BuildDescriptor, IndexManifest};
 
-use super::artifact::{ArtifactKey, FrameReader, StageArtifact};
+use super::artifact::{ArtifactKey, StageArtifact};
 use super::files::{INPUT_MANIFEST_BYTES, InputManifest};
 use super::plan::{HeavyTreePlan, MAX_TOTAL_SHARDS, ShardPlan};
-use super::sharded::{compute_shard_remap, group_tree_shards};
+use super::sharded::{ScratchCursor, ScratchWriter, compute_shard_remap, group_tree_shards};
 
 /// Rows per input segment, the unit of scatter memory accounting.
 const SEGMENT_ROWS: usize = 16_384;
@@ -42,16 +42,18 @@ fn sha256(bytes: &[u8]) -> [u8; 32] {
     Sha256::digest(bytes).into()
 }
 
+/// Scatter memory of one full input segment's rows at dimension `dim` (at least 1).
+pub(crate) fn segment_bytes(dim: usize) -> usize {
+    SEGMENT_ROWS
+        .saturating_mul(dim.saturating_mul(4).saturating_add(256))
+        .max(1)
+}
+
 /// Segments per scatter unit: about `S / 2,048` (clamped to `1..=32`) so small inputs keep
 /// few units, capped so one unit's rows fit `memory_bytes / 2`.
 pub(crate) fn segments_per_scatter_unit(segments: usize, dim: usize, memory_bytes: u64) -> u32 {
     let desired = segments.div_ceil(2_048).clamp(1, 32);
-    let seg_mem = SEGMENT_ROWS.saturating_mul(dim.saturating_mul(4).saturating_add(256));
-    let cap = usize::try_from(memory_bytes / 2)
-        .unwrap_or(usize::MAX)
-        .checked_div(seg_mem.max(1))
-        .unwrap_or(1)
-        .max(1);
+    let cap = (usize::try_from(memory_bytes / 2).unwrap_or(usize::MAX) / segment_bytes(dim)).max(1);
     desired.min(cap) as u32
 }
 
@@ -99,20 +101,18 @@ impl BuildPlan {
         shard: ShardPlan,
     ) -> Result<Self> {
         let segments_per_unit = segments_per_scatter_unit(segments as usize, dim, memory_bytes);
-        let mut w = Body::default();
-        w.u64(index_id);
-        w.raw(&descriptor.input().encode());
-        w.u64(descriptor.options().sample_items as u64);
-        w.u8(descriptor.options().refinement_rounds);
-        w.u64(memory_bytes);
-        w.u32(segments);
-        w.u32(segments_per_unit);
-        let shard_offset = w.0.len();
-        encode_shard_plan(&mut w, &shard)?;
-        let artifact = StageArtifact::new([0; 32], ArtifactKey::BuildPlan, &w.0);
+        let artifact = StageArtifact::build([0; 32], ArtifactKey::BuildPlan, |w| {
+            w.u64(index_id);
+            w.raw(&descriptor.input().encode());
+            w.u64(descriptor.options().sample_items as u64);
+            w.u8(descriptor.options().refinement_rounds);
+            w.u64(memory_bytes);
+            w.u32(segments);
+            w.u32(segments_per_unit);
+            encode_shard_plan(w, &shard)
+        })?;
         let plan = Self::parse(artifact)?;
         let _ = plan.bound.set(Arc::new(shard));
-        debug_assert_eq!(plan.shard_offset, shard_offset);
         Ok(plan)
     }
 
@@ -129,7 +129,7 @@ impl BuildPlan {
 
     fn parse(artifact: StageArtifact) -> Result<Self> {
         let payload = artifact.payload();
-        let mut r = FrameReader::new(payload);
+        let mut r = ScratchCursor::new(payload);
         let index_id = r.u64()?;
         let input = InputManifest::decode(r.take(INPUT_MANIFEST_BYTES)?)?;
         let sample_items = usize::try_from(r.u64()?).map_err(|_| corrupt())?;
@@ -208,7 +208,7 @@ impl BuildPlan {
         if let Some(plan) = self.bound.get() {
             return Ok(Arc::clone(plan));
         }
-        let mut r = FrameReader::new(&self.artifact.payload()[self.shard_offset..]);
+        let mut r = ScratchCursor::new(&self.artifact.payload()[self.shard_offset..]);
         let plan = Arc::new(decode_shard_plan(&mut r, manifest)?);
         r.finish()?;
         Ok(Arc::clone(self.bound.get_or_init(|| plan)))
@@ -232,57 +232,25 @@ impl fmt::Debug for BuildPlan {
     }
 }
 
-/// Byte builder for artifact payloads.
-#[derive(Default)]
-pub(crate) struct Body(pub(crate) Vec<u8>);
-
-impl Body {
-    pub(crate) fn raw(&mut self, b: &[u8]) {
-        self.0.extend_from_slice(b);
+/// Writes exact, length-prefixed `f32` bit patterns: the plan's routing must replay
+/// bit-identically.
+fn write_f32_bits(w: &mut ScratchWriter, values: &[f32]) -> Result<()> {
+    w.len_u32(values.len())?;
+    for v in values {
+        w.u32(v.to_bits());
     }
-
-    pub(crate) fn u8(&mut self, v: u8) {
-        self.0.push(v);
-    }
-
-    pub(crate) fn u32(&mut self, v: u32) {
-        self.raw(&v.to_be_bytes());
-    }
-
-    pub(crate) fn u64(&mut self, v: u64) {
-        self.raw(&v.to_be_bytes());
-    }
-
-    pub(crate) fn len_u32(&mut self, n: usize) -> Result<()> {
-        self.u32(u32::try_from(n).map_err(|_| Error::new(ErrorKind::LimitExceeded))?);
-        Ok(())
-    }
-
-    pub(crate) fn sized(&mut self, b: &[u8]) -> Result<()> {
-        self.len_u32(b.len())?;
-        self.raw(b);
-        Ok(())
-    }
-
-    /// Exact `f32` bit patterns (the plan's routing must replay bit-identically).
-    fn f32s(&mut self, values: &[f32]) -> Result<()> {
-        self.len_u32(values.len())?;
-        for v in values {
-            self.u32(v.to_bits());
-        }
-        Ok(())
-    }
-
-    fn u32s(&mut self, values: &[u32]) -> Result<()> {
-        self.len_u32(values.len())?;
-        for &v in values {
-            self.u32(v);
-        }
-        Ok(())
-    }
+    Ok(())
 }
 
-fn read_f32s(r: &mut FrameReader<'_>) -> Result<Vec<f32>> {
+fn write_u32s(w: &mut ScratchWriter, values: &[u32]) -> Result<()> {
+    w.len_u32(values.len())?;
+    for &v in values {
+        w.u32(v);
+    }
+    Ok(())
+}
+
+fn read_f32s(r: &mut ScratchCursor<'_>) -> Result<Vec<f32>> {
     let n = r.count(4)?;
     let mut out = Vec::with_capacity(n);
     for _ in 0..n {
@@ -295,12 +263,12 @@ fn read_f32s(r: &mut FrameReader<'_>) -> Result<Vec<f32>> {
     Ok(out)
 }
 
-fn read_u32s(r: &mut FrameReader<'_>) -> Result<Vec<u32>> {
+fn read_u32s(r: &mut ScratchCursor<'_>) -> Result<Vec<u32>> {
     let n = r.count(4)?;
     (0..n).map(|_| r.u32()).collect()
 }
 
-fn read_tree_key(r: &mut FrameReader<'_>, manifest: &IndexManifest) -> Result<TreeKey> {
+fn read_tree_key(r: &mut ScratchCursor<'_>, manifest: &IndexManifest) -> Result<TreeKey> {
     let (types, count) = manifest.tree_key_types();
     TreeKey::from_encoded(
         &types[..count],
@@ -309,7 +277,7 @@ fn read_tree_key(r: &mut FrameReader<'_>, manifest: &IndexManifest) -> Result<Tr
     .map_err(|_| corrupt())
 }
 
-fn encode_shard_plan(w: &mut Body, plan: &ShardPlan) -> Result<()> {
+fn encode_shard_plan(w: &mut ScratchWriter, plan: &ShardPlan) -> Result<()> {
     w.len_u32(plan.id_bounds.len())?;
     for bound in &plan.id_bounds {
         w.sized(bound)?;
@@ -319,11 +287,11 @@ fn encode_shard_plan(w: &mut Body, plan: &ShardPlan) -> Result<()> {
         w.sized(h.tree_key.as_bytes())?;
         w.u32(h.shard_start);
         w.u32(h.shard_count);
-        w.f32s(&h.centers)?;
-        w.f32s(&h.super_centers)?;
+        write_f32_bits(w, &h.centers)?;
+        write_f32_bits(w, &h.super_centers)?;
         w.len_u32(h.super_children.len())?;
         for children in &h.super_children {
-            w.u32s(children)?;
+            write_u32s(w, children)?;
         }
     }
     w.u32(plan.light_shard_start);
@@ -332,7 +300,7 @@ fn encode_shard_plan(w: &mut Body, plan: &ShardPlan) -> Result<()> {
     Ok(())
 }
 
-fn decode_shard_plan(r: &mut FrameReader<'_>, manifest: &IndexManifest) -> Result<ShardPlan> {
+fn decode_shard_plan(r: &mut ScratchCursor<'_>, manifest: &IndexManifest) -> Result<ShardPlan> {
     let dim = manifest.config().dimension();
     let n = r.count(4)?;
     let mut id_bounds: Vec<Bytes> = Vec::with_capacity(n);
@@ -445,14 +413,14 @@ impl Bitset {
         Ok(())
     }
 
-    fn encode(&self, w: &mut Body) {
+    fn encode(&self, w: &mut ScratchWriter) {
         w.u32(self.len);
         for &word in &self.words {
             w.u64(word);
         }
     }
 
-    fn decode(r: &mut FrameReader<'_>) -> Result<Self> {
+    fn decode(r: &mut ScratchCursor<'_>) -> Result<Self> {
         let len = r.u32()?;
         let n = (len as usize).div_ceil(64);
         if n.saturating_mul(8) > r.remaining() {
@@ -475,46 +443,35 @@ pub(crate) struct ScatterSummary {
 }
 
 impl ScatterSummary {
-    pub(crate) fn new(plan: &BuildPlan, shard: &ShardPlan, unit: u32) -> Result<Self> {
+    /// The counts of one scatter unit.
+    pub(crate) fn new(
+        plan: &BuildPlan,
+        shard: &ShardPlan,
+        unit: u32,
+        shard_rows: Vec<u64>,
+        bucket_ids: Vec<u64>,
+    ) -> Result<Self> {
+        if shard_rows.len() != shard.total_shards as usize
+            || bucket_ids.len() != shard.id_bucket_count() as usize
+        {
+            return Err(corrupt());
+        }
         let mut units = Bitset::new(plan.scatter_units());
         units.insert(unit)?;
         Ok(Self {
             units,
-            shard_rows: vec![0; shard.total_shards as usize],
-            bucket_ids: vec![0; shard.id_bucket_count() as usize],
+            shard_rows,
+            bucket_ids,
         })
     }
 
-    fn merge(&mut self, other: &Self) -> Result<()> {
-        if self.shard_rows.len() != other.shard_rows.len()
-            || self.bucket_ids.len() != other.bucket_ids.len()
-        {
-            return Err(invalid());
-        }
-        self.units.merge_disjoint(&other.units)?;
-        for (a, b) in self
-            .shard_rows
-            .iter_mut()
-            .chain(&mut self.bucket_ids)
-            .zip(other.shard_rows.iter().chain(&other.bucket_ids))
-        {
-            *a = a.checked_add(*b).ok_or_else(corrupt)?;
-        }
-        Ok(())
-    }
-
-    fn encode(&self, w: &mut Body) -> Result<()> {
+    /// Encodes the counts sparsely: `len, nonzero, (index, count)*` per list.
+    fn encode(&self, w: &mut ScratchWriter) -> Result<()> {
         self.units.encode(w);
         for counts in [&self.shard_rows, &self.bucket_ids] {
             w.len_u32(counts.len())?;
-            let nonzero: Vec<(usize, u64)> = counts
-                .iter()
-                .copied()
-                .enumerate()
-                .filter(|&(_, c)| c > 0)
-                .collect();
-            w.len_u32(nonzero.len())?;
-            for (i, c) in nonzero {
+            w.len_u32(counts.iter().filter(|&&c| c > 0).count())?;
+            for (i, &c) in counts.iter().enumerate().filter(|&(_, &c)| c > 0) {
                 w.u32(i as u32);
                 w.u64(c);
             }
@@ -522,15 +479,27 @@ impl ScatterSummary {
         Ok(())
     }
 
-    fn decode(r: &mut FrameReader<'_>) -> Result<Self> {
+    /// Adds one encoded summary into `acc` (initialized by the first part) without
+    /// materializing it densely, rejecting a scatter unit counted twice.
+    fn merge_encoded(acc: &mut Option<Self>, r: &mut ScratchCursor<'_>) -> Result<()> {
         let units = Bitset::decode(r)?;
-        let mut lists = [Vec::new(), Vec::new()];
-        for list in &mut lists {
+        let fresh = acc.is_none();
+        let acc = acc.get_or_insert_with(|| Self {
+            units: Bitset::new(units.len),
+            shard_rows: Vec::new(),
+            bucket_ids: Vec::new(),
+        });
+        acc.units.merge_disjoint(&units)?;
+        for list in [&mut acc.shard_rows, &mut acc.bucket_ids] {
             let len = r.u32()? as usize;
             if len > MAX_TOTAL_SHARDS {
                 return Err(corrupt());
             }
-            *list = vec![0_u64; len];
+            if fresh {
+                *list = vec![0; len];
+            } else if len != list.len() {
+                return Err(invalid());
+            }
             let nonzero = r.count(12)?;
             let mut prev: Option<u32> = None;
             for _ in 0..nonzero {
@@ -538,16 +507,22 @@ impl ScatterSummary {
                 if prev.is_some_and(|p| p >= i) || c == 0 {
                     return Err(corrupt());
                 }
-                *list.get_mut(i as usize).ok_or_else(corrupt)? = c;
+                let slot = list.get_mut(i as usize).ok_or_else(corrupt)?;
+                *slot = slot.checked_add(c).ok_or_else(corrupt)?;
                 prev = Some(i);
             }
         }
-        let [shard_rows, bucket_ids] = lists;
-        Ok(Self {
-            units,
-            shard_rows,
-            bucket_ids,
-        })
+        Ok(())
+    }
+
+    /// Requires every scatter unit of `plan` to be counted.
+    pub(crate) fn check_complete(&self, plan: &BuildPlan) -> Result<()> {
+        if self.units.len != plan.scatter_units()
+            || (0..self.units.len).any(|u| !self.units.contains(u))
+        {
+            return Err(invalid());
+        }
+        Ok(())
     }
 }
 
@@ -574,14 +549,7 @@ impl ShardSummary {
         })
     }
 
-    fn merge(&mut self, other: &Self) -> Result<()> {
-        self.shards.merge_disjoint(&other.shards)?;
-        self.runs.extend(other.runs.iter().cloned());
-        self.runs.sort_unstable_by_key(|(s, _)| *s);
-        Ok(())
-    }
-
-    fn encode(&self, w: &mut Body) -> Result<()> {
+    fn encode(&self, w: &mut ScratchWriter) -> Result<()> {
         self.shards.encode(w);
         w.len_u32(self.runs.len())?;
         for (shard, runs) in &self.runs {
@@ -595,15 +563,24 @@ impl ShardSummary {
         Ok(())
     }
 
-    fn decode(r: &mut FrameReader<'_>) -> Result<Self> {
+    /// Appends one encoded summary's runs to `acc`, rejecting a shard counted twice; the
+    /// caller sorts the runs once after the last part.
+    fn merge_encoded(acc: &mut Option<Self>, r: &mut ScratchCursor<'_>) -> Result<()> {
         let shards = Bitset::decode(r)?;
+        let acc = acc.get_or_insert_with(|| Self {
+            shards: Bitset::new(shards.len),
+            runs: Vec::new(),
+        });
+        acc.shards.merge_disjoint(&shards)?;
         let n = r.count(8)?;
-        let mut out: Vec<(u32, Vec<(Bytes, u32)>)> = Vec::with_capacity(n);
+        acc.runs.reserve(n);
+        let mut prev: Option<u32> = None;
         for _ in 0..n {
             let shard = r.u32()?;
-            if !shards.contains(shard) || out.last().is_some_and(|(p, _)| *p >= shard) {
+            if !shards.contains(shard) || prev.is_some_and(|p| p >= shard) {
                 return Err(corrupt());
             }
+            prev = Some(shard);
             let m = r.count(8)?;
             let mut runs = Vec::with_capacity(m);
             for _ in 0..m {
@@ -612,106 +589,57 @@ impl ShardSummary {
                     r.u32()?,
                 ));
             }
-            out.push((shard, runs));
+            acc.runs.push((shard, runs));
         }
-        Ok(Self { shards, runs: out })
+        Ok(())
     }
 }
 
-/// Encodes a summary artifact.
-pub(crate) fn scatter_summary_artifact(
-    plan: &BuildPlan,
-    s: &ScatterSummary,
-) -> Result<StageArtifact> {
-    let mut w = Body::default();
-    s.encode(&mut w)?;
-    Ok(StageArtifact::new(
-        plan.digest(),
-        ArtifactKey::ScatterSummary,
-        &w.0,
-    ))
-}
-
-pub(crate) fn shard_summary_artifact(plan: &BuildPlan, s: &ShardSummary) -> Result<StageArtifact> {
-    let mut w = Body::default();
-    s.encode(&mut w)?;
-    Ok(StageArtifact::new(
-        plan.digest(),
-        ArtifactKey::ShardSummary,
-        &w.0,
-    ))
-}
-
-/// A decoded summary of either kind.
+/// A merged summary of either kind.
 pub(crate) enum Summary {
     Scatter(ScatterSummary),
     Shard(ShardSummary),
 }
 
 impl Summary {
-    pub(crate) fn decode(plan: &BuildPlan, artifact: &StageArtifact) -> Result<Self> {
-        plan.check_derived(artifact)?;
-        let mut r = FrameReader::new(artifact.payload());
-        let summary = match artifact.key() {
-            ArtifactKey::ScatterSummary => Self::Scatter(ScatterSummary::decode(&mut r)?),
-            ArtifactKey::ShardSummary => Self::Shard(ShardSummary::decode(&mut r)?),
-            _ => return Err(invalid()),
-        };
-        r.finish()?;
-        Ok(summary)
-    }
-
-    /// Merges same-kind summaries, keeping one copy of byte-identical (speculative)
-    /// duplicates and rejecting any scatter unit or shard counted twice otherwise.
+    /// Merges same-kind summary artifacts in one pass, keeping one copy of byte-identical
+    /// (speculative) duplicates and rejecting any scatter unit or shard counted twice
+    /// otherwise.
     pub(crate) fn merge_all(plan: &BuildPlan, parts: &[StageArtifact]) -> Result<Self> {
         let mut unique: Vec<&StageArtifact> = parts.iter().collect();
         unique.sort_unstable_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
         unique.dedup_by(|a, b| a.as_bytes() == b.as_bytes());
-        let mut iter = unique.into_iter();
-        let mut acc = Self::decode(plan, iter.next().ok_or_else(invalid)?)?;
-        for part in iter {
-            match (&mut acc, Self::decode(plan, part)?) {
-                (Self::Scatter(a), Self::Scatter(b)) => a.merge(&b)?,
-                (Self::Shard(a), Self::Shard(b)) => a.merge(&b)?,
+        let (mut scatter, mut shard) = (None, None);
+        for part in unique {
+            plan.check_derived(part)?;
+            let mut r = ScratchCursor::new(part.payload());
+            match part.key() {
+                ArtifactKey::ScatterSummary => ScatterSummary::merge_encoded(&mut scatter, &mut r)?,
+                ArtifactKey::ShardSummary => ShardSummary::merge_encoded(&mut shard, &mut r)?,
                 _ => return Err(invalid()),
             }
+            r.finish()?;
         }
-        Ok(acc)
+        match (scatter, shard) {
+            (Some(s), None) => Ok(Self::Scatter(s)),
+            (None, Some(mut s)) => {
+                s.runs.sort_unstable_by_key(|(shard, _)| *shard);
+                Ok(Self::Shard(s))
+            }
+            _ => Err(invalid()),
+        }
     }
 
+    /// Encodes the summary artifact.
     pub(crate) fn to_artifact(&self, plan: &BuildPlan) -> Result<StageArtifact> {
         match self {
-            Self::Scatter(s) => scatter_summary_artifact(plan, s),
-            Self::Shard(s) => shard_summary_artifact(plan, s),
+            Self::Scatter(s) => {
+                StageArtifact::build(plan.digest(), ArtifactKey::ScatterSummary, |w| s.encode(w))
+            }
+            Self::Shard(s) => {
+                StageArtifact::build(plan.digest(), ArtifactKey::ShardSummary, |w| s.encode(w))
+            }
         }
-    }
-}
-
-impl ScatterSummary {
-    /// Adds one scatter unit's counts.
-    pub(crate) fn add(&mut self, shard_rows: &[u64], bucket_ids: &[u64]) -> Result<()> {
-        if shard_rows.len() != self.shard_rows.len() || bucket_ids.len() != self.bucket_ids.len() {
-            return Err(corrupt());
-        }
-        for (a, b) in self
-            .shard_rows
-            .iter_mut()
-            .chain(&mut self.bucket_ids)
-            .zip(shard_rows.iter().chain(bucket_ids))
-        {
-            *a = a.checked_add(*b).ok_or_else(corrupt)?;
-        }
-        Ok(())
-    }
-
-    /// Requires every scatter unit of `plan` to be counted.
-    pub(crate) fn check_complete(&self, plan: &BuildPlan) -> Result<()> {
-        if self.units.len != plan.scatter_units()
-            || (0..self.units.len).any(|u| !self.units.contains(u))
-        {
-            return Err(invalid());
-        }
-        Ok(())
     }
 }
 
@@ -786,18 +714,21 @@ impl ShardMap {
         );
         let mut shard_rows = vec![0_u64; remap.len()];
         for (src, &dst) in remap.iter().enumerate() {
-            shard_rows[dst as usize] += rows_by_source[src];
+            let rows = &mut shard_rows[dst as usize];
+            *rows = rows.checked_add(rows_by_source[src]).ok_or_else(corrupt)?;
         }
-        let mut w = Body::default();
-        w.u32s(&remap)?;
-        for counts in [&shard_rows, &bucket_ids] {
-            w.len_u32(counts.len())?;
-            for &c in counts {
-                w.u64(c);
+        let artifact = StageArtifact::build(plan.digest(), ArtifactKey::ShardMap, |w| {
+            write_u32s(w, &remap)?;
+            for counts in [&shard_rows, &bucket_ids] {
+                w.len_u32(counts.len())?;
+                for &c in counts {
+                    w.u64(c);
+                }
             }
-        }
+            Ok(())
+        })?;
         Ok(Self {
-            artifact: StageArtifact::new(plan.digest(), ArtifactKey::ShardMap, &w.0),
+            artifact,
             remap,
             shard_rows,
             bucket_ids,
@@ -812,7 +743,7 @@ impl ShardMap {
         if artifact.key() != ArtifactKey::ShardMap {
             return Err(invalid());
         }
-        let mut r = FrameReader::new(artifact.payload());
+        let mut r = ScratchCursor::new(artifact.payload());
         let remap = read_u32s(&mut r)?;
         let mut lists = [Vec::new(), Vec::new()];
         for list in &mut lists {
@@ -1011,7 +942,6 @@ pub struct UnitPlanData {
     digest: [u8; 32],
     /// Logical Index the plan belongs to; claims and units of another job reject it.
     index_id: u64,
-    pub(crate) items: u64,
     /// Expected Record IDs per bucket.
     pub(crate) bucket_ids: Vec<u64>,
     /// `(encoded Tree Key, total leaves)` sorted by Tree Key; the index is the tree ID.
@@ -1019,8 +949,6 @@ pub struct UnitPlanData {
     /// Leaf runs of every shard in shard-local leaf order.
     pub(crate) shard_runs: Vec<Vec<LeafRun>>,
     pub(crate) heavy: Vec<HeavyUnits>,
-    /// Light shards with leaves.
-    pub(crate) light: Vec<u32>,
     units: Vec<UnitSpec>,
     index: UnitIndex,
     bound: OnceLock<Arc<Vec<TreeKey>>>,
@@ -1138,42 +1066,35 @@ impl UnitPlanData {
                 groups,
             });
         }
-        let light = (shard.light_shard_start..shard.total_shards)
+        let light: Vec<u32> = (shard.light_shard_start..shard.total_shards)
             .filter(|&s| !shard_runs[s as usize].is_empty())
             .collect();
-        let tree_keys = trees
+        let tree_keys: Vec<(Bytes, u64)> = trees
             .iter()
             .map(|(tk, total)| (Bytes::copy_from_slice(tk.as_bytes()), *total))
             .collect();
-        let items = map.shard_rows.iter().sum();
-        let mut unit_plan = Self::assemble(
-            StageArtifact::new(plan.digest(), ArtifactKey::UnitPlan, &[]),
-            plan.index_id,
-            items,
-            map.bucket_ids.clone(),
-            tree_keys,
-            shard_runs,
-            heavy,
-            light,
-        )?;
-        let mut w = Body::default();
-        unit_plan.encode(&mut w)?;
-        unit_plan.artifact = StageArtifact::new(plan.digest(), ArtifactKey::UnitPlan, &w.0);
-        unit_plan.digest = sha256(unit_plan.artifact.as_bytes());
+        let artifact = StageArtifact::build(plan.digest(), ArtifactKey::UnitPlan, |w| {
+            encode_unit_plan(
+                w,
+                plan.index_id,
+                &map.bucket_ids,
+                &tree_keys,
+                &shard_runs,
+                &heavy,
+                &light,
+            )
+        })?;
+        // Decoding what was encoded keeps one validated construction path.
+        let unit_plan = Self::from_artifact(artifact)?;
         let _ = unit_plan.bound.set(Arc::new(
             trees.iter().map(|(tk, _)| (*tk).clone()).collect(),
         ));
         Ok(UnitPlan(Arc::new(unit_plan)))
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "assembles every decoded or built field of the plan"
-    )]
     fn assemble(
         artifact: StageArtifact,
         index_id: u64,
-        items: u64,
         bucket_ids: Vec<u64>,
         tree_keys: Vec<(Bytes, u64)>,
         mut shard_runs: Vec<Vec<LeafRun>>,
@@ -1258,63 +1179,25 @@ impl UnitPlanData {
             }
         }
         Ok(Self {
+            digest: sha256(artifact.as_bytes()),
             artifact,
-            digest: [0; 32],
             index_id,
-            items,
             bucket_ids,
             tree_keys,
             shard_runs,
             heavy,
-            light,
             units,
             index,
             bound: OnceLock::new(),
         })
     }
 
-    fn encode(&self, w: &mut Body) -> Result<()> {
-        w.u64(self.index_id);
-        w.u64(self.items);
-        w.len_u32(self.bucket_ids.len())?;
-        for &n in &self.bucket_ids {
-            w.u64(n);
-        }
-        w.len_u32(self.tree_keys.len())?;
-        for (tk, total) in &self.tree_keys {
-            w.sized(tk)?;
-            w.u64(*total);
-        }
-        w.len_u32(self.shard_runs.len())?;
-        for runs in &self.shard_runs {
-            w.len_u32(runs.len())?;
-            for run in runs {
-                w.u32(run.tree);
-                w.u64(run.first);
-                w.u32(run.count);
-            }
-        }
-        w.len_u32(self.heavy.len())?;
-        for h in &self.heavy {
-            w.u32(h.tree);
-            w.u32s(&h.shards)?;
-            w.len_u32(h.groups.len())?;
-            for g in &h.groups {
-                w.u32s(&g.shards)?;
-                w.u64(g.leaves);
-                w.u64(g.level2_first);
-            }
-        }
-        w.u32s(&self.light)
-    }
-
     fn from_artifact(artifact: StageArtifact) -> Result<Self> {
         if artifact.key() != ArtifactKey::UnitPlan {
             return Err(invalid());
         }
-        let mut r = FrameReader::new(artifact.payload());
+        let mut r = ScratchCursor::new(artifact.payload());
         let index_id = r.u64()?;
-        let items = r.u64()?;
         let n = r.count(8)?;
         let bucket_ids: Vec<u64> = (0..n).map(|_| r.u64()).collect::<Result<_>>()?;
         let n = r.count(12)?;
@@ -1356,12 +1239,12 @@ impl UnitPlanData {
         if seen.iter().zip(&tree_keys).any(|(s, (_, t))| s != t) {
             return Err(corrupt());
         }
-        let shard_ok = |s: u32| -> Result<u32> {
-            if (s as usize) < shards {
-                Ok(s)
-            } else {
-                Err(corrupt())
+        let read_shards = |r: &mut ScratchCursor<'_>| -> Result<Vec<u32>> {
+            let list = read_u32s(r)?;
+            if list.iter().any(|&s| s as usize >= shards) {
+                return Err(corrupt());
             }
+            Ok(list)
         };
         let n = r.count(12)?;
         let mut heavy = Vec::with_capacity(n);
@@ -1370,18 +1253,12 @@ impl UnitPlanData {
             if tree as usize >= tree_keys.len() {
                 return Err(corrupt());
             }
-            let shards_of = read_u32s(&mut r)?
-                .into_iter()
-                .map(shard_ok)
-                .collect::<Result<_>>()?;
+            let shards_of = read_shards(&mut r)?;
             let g = r.count(20)?;
             let mut groups = Vec::with_capacity(g);
             for _ in 0..g {
                 groups.push(GroupPlan {
-                    shards: read_u32s(&mut r)?
-                        .into_iter()
-                        .map(shard_ok)
-                        .collect::<Result<_>>()?,
+                    shards: read_shards(&mut r)?,
                     leaves: r.u64()?,
                     level2_first: r.u64()?,
                 });
@@ -1392,17 +1269,11 @@ impl UnitPlanData {
                 groups,
             });
         }
-        let light = read_u32s(&mut r)?
-            .into_iter()
-            .map(shard_ok)
-            .collect::<Result<_>>()?;
+        let light = read_shards(&mut r)?;
         r.finish()?;
-        let digest = sha256(artifact.as_bytes());
-        let mut plan = Self::assemble(
-            artifact, index_id, items, bucket_ids, tree_keys, shard_runs, heavy, light,
-        )?;
-        plan.digest = digest;
-        Ok(plan)
+        Self::assemble(
+            artifact, index_id, bucket_ids, tree_keys, shard_runs, heavy, light,
+        )
     }
 
     /// Units that consume an artifact produced by `scatter`, `leaves`, or another unit.
@@ -1478,6 +1349,48 @@ impl UnitPlanData {
     }
 }
 
+fn encode_unit_plan(
+    w: &mut ScratchWriter,
+    index_id: u64,
+    bucket_ids: &[u64],
+    tree_keys: &[(Bytes, u64)],
+    shard_runs: &[Vec<LeafRun>],
+    heavy: &[HeavyUnits],
+    light: &[u32],
+) -> Result<()> {
+    w.u64(index_id);
+    w.len_u32(bucket_ids.len())?;
+    for &n in bucket_ids {
+        w.u64(n);
+    }
+    w.len_u32(tree_keys.len())?;
+    for (tk, total) in tree_keys {
+        w.sized(tk)?;
+        w.u64(*total);
+    }
+    w.len_u32(shard_runs.len())?;
+    for runs in shard_runs {
+        w.len_u32(runs.len())?;
+        for run in runs {
+            w.u32(run.tree);
+            w.u64(run.first);
+            w.u32(run.count);
+        }
+    }
+    w.len_u32(heavy.len())?;
+    for h in heavy {
+        w.u32(h.tree);
+        write_u32s(w, &h.shards)?;
+        w.len_u32(h.groups.len())?;
+        for g in &h.groups {
+            write_u32s(w, &g.shards)?;
+            w.u64(g.leaves);
+            w.u64(g.level2_first);
+        }
+    }
+    write_u32s(w, light)
+}
+
 impl fmt::Debug for UnitPlan {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("UnitPlan")
@@ -1504,14 +1417,15 @@ mod tests {
         assert!(a.contains(3) && a.contains(69) && !a.contains(4));
         assert_eq!(a.insert(70).unwrap_err().kind(), ErrorKind::InvalidArgument);
 
-        let mut w = Body::default();
+        let mut w = ScratchWriter::new();
         a.encode(&mut w);
-        assert_eq!(Bitset::decode(&mut FrameReader::new(&w.0)).unwrap(), a);
+        let mut bytes = w.into_bytes();
+        assert_eq!(Bitset::decode(&mut ScratchCursor::new(&bytes)).unwrap(), a);
         // Bits beyond `len` are noncanonical.
-        let last = w.0.len() - 1;
-        w.0[last - 7] |= 0x80;
+        let last = bytes.len() - 1;
+        bytes[last - 7] |= 0x80;
         assert_eq!(
-            Bitset::decode(&mut FrameReader::new(&w.0))
+            Bitset::decode(&mut ScratchCursor::new(&bytes))
                 .unwrap_err()
                 .kind(),
             ErrorKind::Corruption
