@@ -204,7 +204,7 @@ End-to-end search critical path (`src/runtime/search.rs` -> `src/search/plan.rs`
      `MatchAll`, each parent contributes up to the next-level beam `B`, merged
      per `(level, tree)`.
    - **Filtered (`EffectiveLeaves`)**: Under either `Exact` or
-     `PartitionLocalHnsw`, `leaf_beam` (default `384`) targets leaves containing
+     `PartitionLocalHnsw`, `leaf_beam` (default `192`) targets leaves containing
      at least one SQL `TRUE` entry **per Tree Key** (before rough candidate
      pruning). `NoMatch` and zero-match `MayMatch` leaves consume visits but no
      effective-leaf allowance. Retained upper branches group by `(level, tree)`
@@ -273,7 +273,7 @@ while preserving deterministic visit order.
 Cache body misses load via unified `scan_bodies_lockstep`: up to
 `BODY_PREFETCH_BATCH = 256` misses per wave (soft byte cap
 `BODY_PREFETCH_MAX_BYTES = 16 MiB`) issue `batch_scan_raw_validated` in lockstep
-across continuation pages (`BODY_SCAN_LIMITS`: 256 items / 1 MiB per leg),
+across continuation pages (`BODY_SCAN_LIMITS`: 2,048 items / 1 MiB per leg, so a whole default-capacity leaf is one page),
 validating complete body counts before batch-installing into `PartitionCache`.
 CPU work scheduling (`CoopBudget` yielding and inline vs blocking-pool HNSW
 offload) is governed by [Runtime ownership](runtime-operations.md#1-runtime-ownership).

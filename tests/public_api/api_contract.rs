@@ -350,7 +350,7 @@ fn search_rejects_invalid_k_dimension_and_budgets() -> ktann::api::Result<()> {
 #[test]
 fn runtime_and_verify_limits_fail_closed() {
     assert_eq!(RuntimeConfig::default().write_beam_size(), 4);
-    assert_eq!(RuntimeConfig::default().default_leaf_beam_size(), 384);
+    assert_eq!(RuntimeConfig::default().default_leaf_beam_size(), 192);
     assert_invalid(RuntimeConfig::default().with_default_leaf_beam_size(0));
     assert_invalid(RuntimeConfig::default().with_default_leaf_beam_size(16_385));
     assert_eq!(
@@ -523,7 +523,7 @@ fn independent_partition_capacity_bounds_and_recovery_age() {
             config.min_leaf_partition_entries(),
             config.max_leaf_partition_entries()
         ),
-        (16, 128)
+        (64, 512)
     );
     assert_eq!(
         (

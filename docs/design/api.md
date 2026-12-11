@@ -211,7 +211,7 @@ immutable identity comparisons. Limits are:
 | Fields | at most 16 |
 | Bloom-enabled fields | at most 4 |
 | Encoded Tree Key | schema worst case at most 8 KiB |
-| Leaf partition capacity pair | `1 <= min`, `2 * min <= max <= 65,536`; defaults `16 / 128` |
+| Leaf partition capacity pair | `1 <= min`, `2 * min <= max <= 65,536`; defaults `64 / 512` |
 | Internal partition capacity pair | `1 <= min <= 128`, `2 * min <= max <= 16,384`; defaults `64 / 16,384` |
 
 Level 1 selects leaf bounds; higher levels select internal bounds, including
@@ -267,7 +267,7 @@ The runtime defaults and caps are:
 | Scanned Tree Keys | `4,096` | `65,536` |
 | Visited partitions | `4,096` (`DEFAULT_VISITED_PARTITIONS`) | `16,384` |
 | Exact rerank pool capacity (engine-sized) | `min(max(16, k + ceil(k / 4)), 65,536)` (`DEFAULT_EXACT_RERANK_FLOOR = 16`) | engine-owned for `k`; observational only |
-| Leaf beam size | `384` (`DEFAULT_LEAF_BEAM_SIZE`) | `16,384` |
+| Leaf beam size | `192` (`DEFAULT_LEAF_BEAM_SIZE`) | `16,384` |
 | Write beam size | `4` | `16,384` |
 
 Retry backoff starts at 1 ms, doubles to 100 ms, and applies full jitter in the

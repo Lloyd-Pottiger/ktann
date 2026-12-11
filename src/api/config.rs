@@ -17,10 +17,12 @@ use super::{
 pub(crate) const MAX_DIMENSION: usize = 16_384;
 const MAX_BLOOM_FIELDS: usize = 4;
 const MAX_TREE_KEY_BYTES: usize = 8 * 1_024;
-// Small leaves bound member scans; wide internal partitions expose routing work
-// to partition-local graphs without adding unnecessary tree levels.
-const DEFAULT_MIN_LEAF_PARTITION_ENTRIES: u32 = 16;
-const DEFAULT_MAX_LEAF_PARTITION_ENTRIES: u32 = 128;
+// Compact 1-bit leaf codes make per-leaf overhead (metadata reads, cache
+// lookups, frontier work) cost more than scanning entries, so leaves are large;
+// wide internal partitions expose routing work to partition-local graphs
+// without adding unnecessary tree levels.
+const DEFAULT_MIN_LEAF_PARTITION_ENTRIES: u32 = 64;
+const DEFAULT_MAX_LEAF_PARTITION_ENTRIES: u32 = 512;
 const DEFAULT_MIN_INTERNAL_PARTITION_ENTRIES: u32 = 64;
 const DEFAULT_MAX_INTERNAL_PARTITION_ENTRIES: u32 = 16_384;
 /// Format and configuration ceiling for one partition, not an entire tree.

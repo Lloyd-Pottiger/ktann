@@ -1023,9 +1023,10 @@ async fn active_search_yields_and_cancels_with_ready_only_storage() {
             .create_index("cooperative", IndexConfig::new(8, Metric::L2).unwrap())
             .await
             .unwrap();
-        // Exceed the 1,024-record rerank batch ceiling so warm reranking
-        // spans multiple `batch_get` calls and yields between them.
-        const RECORD_COUNT: usize = 1_152;
+        // Exceed the 2,048-item body scan page so the cold scan spans
+        // continuation pages, and the 1,024-record rerank batch ceiling so warm
+        // reranking spans multiple `batch_get` calls; both yield between calls.
+        const RECORD_COUNT: usize = 2_176;
         for chunk_start in (0..RECORD_COUNT as u32).step_by(64) {
             let mutations: Vec<_> = (chunk_start..(chunk_start + 64).min(RECORD_COUNT as u32))
                 .map(|id| {
