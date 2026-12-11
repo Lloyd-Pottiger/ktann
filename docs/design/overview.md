@@ -60,7 +60,7 @@ mutually compatible.
 
 1. Every Vector Record in an Active Logical Index has exactly one Record
    Location and one corresponding Leaf Entry in each committed state. Building
-   data remains inaccessible until sealed validation and publication.
+   data remains inaccessible until receipt-verified publication.
 2. A foreground mutation atomically changes the Vector Record, Record Location,
    Leaf Entry, exact Partition Header counts (commutative Leaf Counter
    additions with their `MaintenanceHint` marks), and affected Partition
@@ -209,16 +209,17 @@ common Backend API does not invent a long-lived snapshot facility.
 
 [Bulk Build](bulk-build.md) constructs a new Logical Index from an immutable
 segmented Input Snapshot. Reservation hides it in Building state with an
-index-scoped Build State. One caller-driven worker partitions work into
-deterministic Coarse Shards and Record-ID buckets, runs bounded intra-shard
-balanced Lloyd refinement inside leaf construction without whole-tree residency,
-plans upper trees within its memory budget, emits canonical serving KV records
-directly across fenced pipelined writer lanes, verifies exact-membership and
-tree-closure homomorphic multiset digests, and atomically publishes the original
-identity as Active. Builds that fit in memory perform zero filesystem I/O; larger
-builds spill to a process-private local directory removed when the attempt ends.
-Distribution across machines is left to external engines rather than an
-embedded scheduler.
+index-scoped Build State. Deterministic stage primitives partition work into
+Coarse Shards, Record-ID buckets, and the Build Units of one Unit Plan; they run
+bounded intra-shard balanced Lloyd refinement inside leaf construction without
+whole-tree residency, plan upper trees within the memory budget, and emit
+canonical serving KV records directly across fenced pipelined writer lanes.
+Publication verifies the units' exact-membership and tree-closure homomorphic
+multiset digests and atomically publishes the original identity as Active. The
+local driver runs every primitive in one process: builds that fit in memory
+perform zero filesystem I/O; larger builds spill to a process-private local
+directory removed when the attempt ends. External engines schedule the same
+primitives across machines; KTANN embeds no scheduler.
 Public options and methods live in [Public API](api.md#72-bulk-build) and
 persistent layouts in [Storage](storage.md#63-build-metadata-and-bulk-file-formats).
 Bulk Build does not replace an existing Active index.

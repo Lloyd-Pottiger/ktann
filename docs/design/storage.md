@@ -159,7 +159,7 @@ without a second escaping pass.
 | `0x01 / 0x04` `Partition` | `0x07` `GraphChunk` | `[tree_key][pk: u64 BE][0x07][ordinal: u32 BE]` | Contiguous flat-CSR graph payload chunk (includes `base_keys`) |
 | `0x01 / 0x04` `Partition` | `0x08` `Centroid` | `[tree_key][pk: u64 BE][0x08]` | Transient `PartitionCentroid` (exists **iff** `state == ReceivingSplit`) |
 | `0x01 / 0x04` `Partition` | `0x0A` `ChildDelta` | `[tree_key][pk: u64 BE][0x0A][epoch: u64 BE]` | Internal membership commit delta (`added`/`removed` keys, rolling window `256`; `0x09` unused) |
-| `0x01 / 0x05` `BuildState` | — | `—` | Authoritative Bulk Build request identity, phase, writer fence, sealed counts |
+| `0x01 / 0x05` `BuildState` | — | `—` | Authoritative Bulk Build request identity, epoch, writer fence, Unit Plan binding, failure |
 | `0x01 / 0x07` `MaintenanceHint` | — | `[bucket: u16 BE][tree_key][pk: u64 BE]` | Hash-sharded advisory zero-value key (`bucket = xxh3_64(tree_key \|\| pk_be) as u16`; mismatched bucket is `Corruption`; kind `0x06` unused) |
 
 Tree-local keys embed the canonical encoded Tree Key directly; there is no Tree

@@ -1,11 +1,8 @@
 //! Bulk Build and serving integration test suite.
 //!
-//! Covers segmented Input Snapshots, sharded single-worker Bulk Build execution,
-//! publication, reclamation, graph serving, MIPS geometry, and filtered routing.
-
-#[path = "../support/mod.rs"]
-#[allow(dead_code)]
-mod support;
+//! Covers segmented Input Snapshots, the local driver and the external-engine
+//! stage primitives, publication, graph serving, MIPS geometry, and filtered
+//! routing.
 
 mod artifacts;
 #[path = "../support/bulk_driver.rs"]

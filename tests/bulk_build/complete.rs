@@ -271,32 +271,6 @@ async fn unknown_outcomes_at_publication_are_idempotent() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn worker_claim_and_chunk_unknown_outcomes_recover() {
-    for fault in [CommitFault::UnknownApplied, CommitFault::UnknownNotApplied] {
-        for position in [0, 1, 2] {
-            let dir = tempfile::tempdir().unwrap();
-            let memory = MemoryBackend::with_test_config(TestConfig::default());
-            let rt = runtime(memory.clone());
-            let (job, input) = reservation(&rt, &dir, 19).await;
-            let opts = worker_options(&dir).with_parallelism(1).unwrap();
-            let mut plan = vec![CommitFault::Normal; position];
-            plan.push(fault);
-            memory.set_fault_plan(plan).unwrap();
-            let first = load(&job, &input, &opts).await;
-            let receipts = if position == 0 {
-                assert_eq!(first.unwrap_err().kind(), ErrorKind::CommitOutcomeUnknown);
-                load(&job, &input, &opts).await.unwrap()
-            } else {
-                first.unwrap()
-            };
-            let index = job.publish(receipts).await.unwrap();
-            assert_verified(&index, None).await;
-            rt.shutdown().await.unwrap();
-        }
-    }
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn abort_wins_against_a_prepared_publication_transaction() {
     let dir = tempfile::tempdir().unwrap();
     let (_, gate, rt) = gated_runtime();
@@ -314,7 +288,6 @@ async fn abort_wins_against_a_prepared_publication_transaction() {
         ErrorKind::IndexNotFound
     );
     assert_eq!(job.status().await.unwrap(), BulkBuildStatus::Aborted);
-    assert_eq!(artifact_directories(opts.workspace().unwrap()), 0);
     rt.shutdown().await.unwrap();
 }
 

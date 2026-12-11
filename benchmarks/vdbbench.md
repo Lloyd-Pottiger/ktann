@@ -147,7 +147,7 @@ Canonical insert time measures input capture; Optimize time includes Bulk Build,
 refinement, and router preparation (broken out in companion reports as
 `phases.input_staging_seconds`, `phases.optimize_seconds`, `plan_seconds`,
 `ingest_seconds`, `construct_seconds`, `emit_seconds`, `prepare_load_seconds`,
-`validate_publish_cleanup_seconds`, `in_memory_mode`, scratch bytes, counts,
+`publish_seconds`, `in_memory_mode`, scratch bytes, counts,
 and `ready_peak_rss_bytes`). Compare identical datasets, settings, and backend
 budgets; do not compare receipt-only insert time with online committed
 throughput.

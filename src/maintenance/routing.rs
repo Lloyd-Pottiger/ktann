@@ -170,10 +170,9 @@ pub async fn route_leaf<T: ReadOps>(
 /// Route is validated for the mutation: the leaf Header is update-protected,
 /// so a concurrent transition of the leaf makes the commit fail with a
 /// retryable conflict and the whole attempt reroutes from a fresh snapshot. A
-/// descent rerouted by a `Merging` partition fails with `ContentionExhausted` when no `Ready`
-/// same-level target exists — the single-vector shape has no retry layer,
-/// unlike the grouped write path.
-///
+/// descent rerouted by a `Merging` partition fails with `ContentionExhausted`
+/// when no `Ready` same-level target exists — the single-vector shape has no
+/// retry layer, unlike the grouped write path.
 #[cfg(any(test, feature = "test-support"))]
 pub async fn route_leaf_for_write<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,

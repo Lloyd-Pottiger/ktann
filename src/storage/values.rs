@@ -185,7 +185,7 @@ pub enum ValueKind {
     GraphDescriptor,
     /// Local graph topology chunk.
     GraphChunk,
-    /// Unified Bulk Build request identity, phase, fence, and sealed inventory.
+    /// Bulk Build request identity, epoch, writer fence, Unit Plan binding, and failure.
     BuildState,
     /// The namespace Logical Index ID allocator.
     IndexIdAllocator,
@@ -256,7 +256,7 @@ pub enum PersistentValue {
     GraphDescriptor(GraphDescriptor),
     /// Local graph topology chunk.
     GraphChunk(GraphChunk),
-    /// Unified Bulk Build request identity, phase, fence, and sealed inventory.
+    /// Bulk Build request identity, epoch, writer fence, Unit Plan binding, and failure.
     BuildState(Box<BuildState>),
     /// The namespace Logical Index ID allocator.
     IndexIdAllocator(IndexIdAllocator),

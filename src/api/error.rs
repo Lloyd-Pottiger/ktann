@@ -14,7 +14,7 @@ pub enum ErrorKind {
     IndexBuilding,
     /// A newer invocation took over this Bulk Build load task.
     BulkBuildSuperseded,
-    /// Loading has not finished, or active workspace IO prevents reclamation.
+    /// Publication was requested before any Build Unit epoch was claimed.
     BulkBuildBusy,
     /// Caller input or caller-derived arithmetic is invalid.
     InvalidArgument,

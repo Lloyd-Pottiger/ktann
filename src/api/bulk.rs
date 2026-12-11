@@ -54,8 +54,8 @@ impl BulkBuildOptions {
         Ok(self)
     }
 
-    /// Sets the number of Stage 3 intra-shard flat balanced Lloyd refinement
-    /// rounds (`0..=5`, default `4`; `0` disables refinement).
+    /// Sets the number of intra-shard flat balanced Lloyd refinement rounds run
+    /// during leaf construction (`0..=5`, default `4`; `0` disables refinement).
     pub fn with_refinement_rounds(mut self, refinement_rounds: u8) -> Result<Self> {
         self.refinement_rounds = refinement_rounds;
         self.validate()?;

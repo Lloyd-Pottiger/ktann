@@ -5,11 +5,8 @@
 use bytes::Bytes;
 use ktann::api::{
     BulkBuildJob, BulkBuildStatus, BulkWorkerOptions, DataType, ErrorKind, LogicalIndexId, Metric,
-    PartitionKey,
 };
-use ktann::bulk::{
-    ArtifactKey, InputSnapshot, PartitionSpan, StageArtifact, UnitKind, UnitPlan, UnitReceipt,
-};
+use ktann::bulk::{ArtifactKey, InputSnapshot, StageArtifact, UnitKind, UnitPlan, UnitReceipt};
 use ktann::runtime::Runtime;
 use ktann::storage::backend::{Backend, ReadOps, ScanLimits};
 use ktann::storage::keys::{self, KeyRange, LogicalKey};
@@ -215,86 +212,32 @@ async fn lost_receipts_block_publication_until_units_rerun() {
     cluster.shutdown().await;
 }
 
-/// Every adversarial receipt set fails before `Active`, and the genuine set then publishes.
+/// Adversarial receipt sets fail through `publish` before `Active` (the full matrix is
+/// covered by the receipt verifier's unit tests), and the genuine set then publishes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn adversarial_receipts_fail_before_activation() {
     let cluster = Cluster::new(true, 200).await;
     let (prepared, _, receipts) = cluster.engine.load(Faults::default()).await.unwrap();
     let units = &prepared.units;
-    let records: Vec<usize> = (0..receipts.len())
-        .filter(|&i| matches!(kind_of(units, &receipts[i]), UnitKind::Records { .. }))
-        .collect();
-    let leaves: Vec<usize> = (0..receipts.len())
-        .filter(|&i| matches!(kind_of(units, &receipts[i]), UnitKind::Leaves { .. }))
-        .collect();
-    let manifests: Vec<usize> = (0..receipts.len())
-        .filter(|&i| !receipts[i].tree_manifests.is_empty())
-        .collect();
-    assert!(!records.is_empty() && !leaves.is_empty() && !manifests.is_empty());
-    let root_of = |r: &UnitReceipt| r.partitions.iter().position(|s| s.first.get() == 1);
-    let with_root = (0..receipts.len())
-        .find(|&i| root_of(&receipts[i]).is_some())
-        .unwrap();
+    let unit_of = |pred: fn(&UnitKind) -> bool| {
+        (0..receipts.len())
+            .find(|&i| pred(&kind_of(units, &receipts[i])))
+            .unwrap()
+    };
+    let rec = unit_of(|k| matches!(k, UnitKind::Records { .. }));
+    let leaf = unit_of(|k| matches!(k, UnitKind::Leaves { .. }));
 
     type Mutate = Box<dyn Fn(&mut Vec<UnitReceipt>)>;
-    let (rec, leaf) = (records[0], leaves[0]);
     let cases: Vec<(&str, ErrorKind, Mutate)> = vec![
         (
-            // The same Record ID claimed by two units; digests and counts still match.
+            // Another unit claims one of the records unit's records: counts and digests
+            // still balance, only the interval overlap reveals it.
             "duplicate record id",
             ErrorKind::Corruption,
             Box::new(move |r| {
-                // Another unit claims one of the records unit's records: counts and digests
-                // still balance, only the interval overlap reveals it.
                 r[leaf].record_ids = r[rec].record_ids.clone();
                 r[leaf].records = 1;
                 r[rec].records -= 1;
-            }),
-        ),
-        (
-            "overlapping partition spans",
-            ErrorKind::Corruption,
-            Box::new(move |r| {
-                let span = r[leaf].partitions[0].clone();
-                r[leaf].partitions.push(span);
-            }),
-        ),
-        (
-            "missing root",
-            ErrorKind::Corruption,
-            Box::new(move |r| {
-                let i = root_of(&r[with_root]).unwrap();
-                r[with_root].partitions.remove(i);
-            }),
-        ),
-        (
-            "duplicate root",
-            ErrorKind::Corruption,
-            Box::new(move |r| {
-                let root = r[with_root].partitions[root_of(&r[with_root]).unwrap()].clone();
-                let other = (0..r.len()).find(|&i| i != with_root).unwrap();
-                r[other].partitions.push(root);
-                r[other].partitions.sort();
-            }),
-        ),
-        (
-            "stale high water",
-            ErrorKind::Corruption,
-            Box::new(|r| {
-                // Lower every high-water mark below the largest key its tree wrote.
-                let spans: Vec<PartitionSpan> =
-                    r.iter().flat_map(|x| x.partitions.clone()).collect();
-                for receipt in r.iter_mut() {
-                    for (tk, hw) in &mut receipt.tree_manifests {
-                        let max = spans
-                            .iter()
-                            .filter(|s| s.tree_key == *tk)
-                            .map(|s| s.last.get())
-                            .max()
-                            .unwrap();
-                        *hw = PartitionKey::new(max.saturating_sub(1).max(1)).unwrap();
-                    }
-                }
             }),
         ),
         (
@@ -303,20 +246,6 @@ async fn adversarial_receipts_fail_before_activation() {
             Box::new(|r| {
                 r.pop();
             }),
-        ),
-        (
-            "conflicting duplicate receipt",
-            ErrorKind::InvalidArgument,
-            Box::new(move |r| {
-                let mut forged = r[leaf].clone();
-                forged.kvs += 1;
-                r.push(forged);
-            }),
-        ),
-        (
-            "another unit plan",
-            ErrorKind::InvalidArgument,
-            Box::new(|r| r[0].unit_plan[0] ^= 1),
         ),
     ];
     for (name, kind, mutate) in &cases {

@@ -42,7 +42,7 @@ impl BuildDescriptor {
         })
     }
 
-    /// Requested Stage 3 intra-shard refinement rounds (`0..=5`), before serving emission.
+    /// Requested intra-shard leaf refinement rounds (`0..=5`), before serving emission.
     #[must_use]
     pub const fn refinement_rounds(&self) -> u8 {
         self.options.refinement_rounds
@@ -122,13 +122,7 @@ impl BuildState {
     /// driver either fixes the worker or aborts.
     #[must_use]
     pub(crate) fn is_build_failure(kind: ErrorKind) -> bool {
-        matches!(
-            kind,
-            ErrorKind::RecordAlreadyExists
-                | ErrorKind::Corruption
-                | ErrorKind::UnsupportedFormat
-                | ErrorKind::IdExhausted
-        )
+        FAILURE_KINDS.iter().any(|&(_, k)| k == kind)
     }
 
     pub(crate) fn validate(&self) -> Result<()> {
@@ -153,15 +147,12 @@ impl fmt::Debug for BuildState {
     }
 }
 
-const FAILURE_KINDS: [(u8, ErrorKind); 8] = [
+/// Persisted tags of the terminal build failures ([`BuildState::is_build_failure`]).
+const FAILURE_KINDS: [(u8, ErrorKind); 4] = [
     (1, ErrorKind::Corruption),
-    (2, ErrorKind::InvalidArgument),
-    (3, ErrorKind::LimitExceeded),
-    (4, ErrorKind::Other),
-    (5, ErrorKind::UnsupportedFormat),
-    (6, ErrorKind::IdExhausted),
-    (7, ErrorKind::RecordAlreadyExists),
-    (8, ErrorKind::TransactionTooLarge),
+    (2, ErrorKind::UnsupportedFormat),
+    (3, ErrorKind::IdExhausted),
+    (4, ErrorKind::RecordAlreadyExists),
 ];
 
 pub(super) fn encode(encoder: &mut Encoder, state: &BuildState) -> Result<()> {

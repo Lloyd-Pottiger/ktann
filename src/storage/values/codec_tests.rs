@@ -1317,7 +1317,7 @@ fn claimed_build_state_golden_and_malformed_values() {
         );
     }
     let mut failed = s_golden.clone();
-    failed[failure_offset] = 7;
+    failed[failure_offset] = 4; // RecordAlreadyExists
     let failed_value = codec.decode(&skey, Bytes::from(failed.clone())).unwrap();
     assert_eq!(codec.encode(&failed_value).unwrap(), failed);
     let mut zero_epoch_claimed = s_golden.clone();
@@ -1335,7 +1335,7 @@ fn claimed_build_state_golden_and_malformed_values() {
             .is_err()
     );
     let mut bad_failure = s_golden.clone();
-    bad_failure[failure_offset] = 255;
+    bad_failure[failure_offset] = 5; // not a terminal build failure
     assert!(codec.decode(&skey, Bytes::from(bad_failure)).is_err());
     s_golden.push(0);
     assert!(codec.decode(&skey, Bytes::from(s_golden)).is_err());

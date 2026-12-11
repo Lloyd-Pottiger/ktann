@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use bytes::Bytes;
 use tokio::sync::Semaphore;
 
-use crate::api::{Error, ErrorKind, OperationOptions, PartitionKey, Result};
+use crate::api::{BulkWorkerOptions, Error, ErrorKind, OperationOptions, PartitionKey, Result};
 use crate::bulk::graphs::GraphMemoryBudget;
 use crate::bulk::receipt::{PartitionSpan, UnitReceipt};
 use crate::bulk::sharded::{
@@ -35,8 +35,8 @@ use crate::storage::keys::TreeKey;
 use crate::storage::values::IndexManifest;
 
 use super::{
-    CpuAdmission, MAX_WRITER_LANES, RetryPolicy, WriteFence, check_txn_fence, commit_raw_prepared,
-    corrupt, retry_raw_write,
+    BulkContext, CpuAdmission, MAX_WRITER_LANES, RetryPolicy, WriteFence, check_txn_fence,
+    commit_raw_prepared, corrupt, effective_budget, retry_raw_write,
 };
 
 /// Internal nodes encoded (with their local graphs) per streamed upper-tree KV batch.
@@ -76,6 +76,33 @@ impl<B: Backend> Clone for StageEnv<B> {
 }
 
 impl<B: Backend> StageEnv<B> {
+    /// Binds the units of `fence`'s epoch to `bulk`'s backend under `options`' transaction
+    /// budget and writer-lane count.
+    pub(crate) fn new(
+        bulk: &BulkContext<'_, B>,
+        manifest: &IndexManifest,
+        fence: WriteFence,
+        options: &BulkWorkerOptions,
+    ) -> Result<Self> {
+        let budget = effective_budget(
+            bulk.backend().admission_budget(),
+            options.max_txn_mutations,
+            options.max_txn_bytes,
+        )?;
+        let writer_lanes = options.parallelism.clamp(1, MAX_WRITER_LANES);
+        Ok(Self {
+            backend: bulk.backend(),
+            control: bulk.options().clone(),
+            writer_lanes,
+            commit_sem: Arc::new(Semaphore::new(writer_lanes)),
+            admission: bulk.cpu_admission(),
+            manifest: manifest.clone(),
+            fence,
+            budget,
+            retry: bulk.retry(),
+        })
+    }
+
     pub(crate) async fn spawn_cpu<T: Send + 'static>(
         &self,
         work: impl FnOnce(&OperationOptions) -> Result<T> + Send + 'static,
@@ -167,14 +194,17 @@ impl ChunkCommitSender {
 }
 
 /// Bounded multi-lane commit pipeline overlapping CPU KV encoding with backend commit RTTs.
+///
+/// The lanes stop once every [`ChunkCommitSender`] is dropped and the queue drains.
 pub(crate) struct ChunkCommitPipeline {
-    sender: Option<ChunkCommitSender>,
+    failed: Arc<AtomicBool>,
     workers: tokio::task::JoinSet<Result<()>>,
 }
 
 impl ChunkCommitPipeline {
-    pub(crate) fn new<B: Backend>(env: &StageEnv<B>) -> Self {
-        let lanes = env.writer_lanes.clamp(1, MAX_WRITER_LANES);
+    /// Starts the epoch's writer lanes, returning the pipeline and its producer handle.
+    pub(crate) fn new<B: Backend>(env: &StageEnv<B>) -> (Self, ChunkCommitSender) {
+        let lanes = env.writer_lanes;
         let (tx, rx) =
             tokio::sync::mpsc::channel::<Vec<(Bytes, Bytes)>>(lanes.saturating_mul(2).max(2));
         let rx = Arc::new(tokio::sync::Mutex::new(rx));
@@ -206,30 +236,20 @@ impl ChunkCommitPipeline {
                 Ok(())
             });
         }
-        Self {
-            sender: Some(ChunkCommitSender {
-                tx,
-                budget: env.budget,
-                failed,
-            }),
-            workers,
+        let sender = ChunkCommitSender {
+            tx,
+            budget: env.budget,
+            failed: Arc::clone(&failed),
+        };
+        (Self { failed, workers }, sender)
+    }
+
+    /// Drains every lane once the producers finished with `body`, first stopping the lanes
+    /// when `body` failed; `body`'s error takes precedence over a lane error.
+    pub(crate) async fn finish<T>(mut self, body: Result<T>) -> Result<T> {
+        if body.is_err() {
+            self.failed.store(true, Ordering::Release);
         }
-    }
-
-    pub(crate) fn sender(&self) -> ChunkCommitSender {
-        self.sender.as_ref().expect("sender before finish").clone()
-    }
-
-    /// Stops lanes from taking further chunks after a producer failure.
-    pub(crate) fn stop(&self) {
-        if let Some(sender) = &self.sender {
-            sender.failed.store(true, Ordering::Release);
-        }
-    }
-
-    /// Closes the queue and drains every lane, returning the first lane error.
-    pub(crate) async fn finish(mut self) -> Result<()> {
-        self.sender.take();
         let mut first_err: Option<Error> = None;
         while let Some(res) = self.workers.join_next().await {
             if let Err(e) = res
@@ -240,8 +260,18 @@ impl ChunkCommitPipeline {
                 first_err = Some(e);
             }
         }
-        first_err.map_or(Ok(()), Err)
+        let value = body?;
+        first_err.map_or(Ok(value), Err)
     }
+}
+
+/// Records encoded per streamed Records sub-batch: half of `memory_share` at the input's
+/// average record size plus per-record overhead.
+pub(crate) fn records_per_batch(snapshot: &InputSnapshot, memory_share: usize) -> usize {
+    let input = snapshot.manifest();
+    let avg_record_bytes =
+        usize::try_from(input.bytes() / input.items().max(1)).unwrap_or(usize::MAX);
+    (memory_share / 2 / avg_record_bytes.saturating_add(128)).clamp(16, 16_384)
 }
 
 // ============================================================================

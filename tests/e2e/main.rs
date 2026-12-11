@@ -8,7 +8,7 @@
 //!
 //! KDDT search requests use a test-only default leaf beam of 8 so small trees
 //! exercise approximate routing while production `SearchOptions` keep their
-//! default of 384. Directives may override it with `beam-size=`.
+//! default of 192. Directives may override it with `beam-size=`.
 
 use std::collections::HashSet;
 use std::num::NonZeroU32;
