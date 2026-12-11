@@ -916,19 +916,12 @@ fn split_targets(transition: PartitionTransition) -> Option<(PartitionKey, Parti
     }
 }
 
-/// Canonical `f32` coordinates (normalizing `-0.0` to `+0.0`) paired with the
-/// exact dispersion bits for transient `ReceivingSplit` centroid verification.
+/// Canonical centroid code bytes paired with the exact dispersion bits for
+/// transient `ReceivingSplit` centroid verification.
 fn centroid_fingerprint(model: &PartitionCentroid) -> [u8; 16] {
     let mut hash = Xxh3::with_seed(CENTROID_FINGERPRINT_SEED);
     hash.update(&model.dispersion().to_bits().to_le_bytes());
-    for &component in model.components() {
-        let bits = if component == 0.0 {
-            0.0_f32.to_bits()
-        } else {
-            component.to_bits()
-        };
-        hash.update(&bits.to_le_bytes());
-    }
+    hash.update(model.code().as_bytes());
     hash.digest128().to_le_bytes()
 }
 

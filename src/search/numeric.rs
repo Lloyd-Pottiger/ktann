@@ -14,6 +14,7 @@ use std::sync::Arc;
 use crate::api::{Error, ErrorKind, MAX_DIMENSION, Metric, Result};
 use crate::storage::values::PartitionCentroid;
 
+use super::rabitq::{CentroidQuery, CodeRef, code_distance};
 use super::rotation::Rotation;
 
 // Prove the simultaneous preprocessing vector and compact index metadata fit usize.
@@ -85,25 +86,38 @@ impl MetricKernel {
         validate_vector(vector, self.dimension, VectorSource::Caller)
     }
 
-    /// Scores one finite vector pair of this kernel's dimension without revalidating
-    /// each component for every distance. Callers must establish those input
-    /// invariants through preprocessing, persistent decoding, or validation.
-    ///
-    /// Uses ADR 0031's bit-deterministic fixed eight-chain non-FMA `f32`
-    /// reduction when the result is guaranteed free of overflow and material
-    /// subnormal precision loss, falling back to fixed eight-chain `f64`
-    /// otherwise. Bit-identical across ISAs.
-    #[inline]
-    pub(crate) fn routing_distance_validated(self, routing: &[f32], centroid: &[f32]) -> f64 {
-        distance_validated(self.metric, routing, centroid)
-    }
-
     /// Scores one validated finite vector pair under [`Self::clustering_metric`]
-    /// using the same fixed eight-chain reduction as
-    /// [`Self::routing_distance_validated`].
+    /// in ADR 0031's bit-deterministic fixed eight-chain non-FMA `f32`
+    /// reduction, falling back to fixed eight-chain `f64` when the result
+    /// risks overflow or material subnormal loss. Used by training over
+    /// `f32` centroids.
     #[inline]
     pub(crate) fn placement_distance_validated(self, routing: &[f32], centroid: &[f32]) -> f64 {
         distance_validated(self.clustering_metric(), routing, centroid)
+    }
+
+    /// Routing distance from a prepared vector to one persisted centroid code
+    /// under the routing metric (squared Euclidean for `L2`, negated dot
+    /// product otherwise). Exact integer arithmetic makes it bit-identical
+    /// across ISAs.
+    #[inline]
+    pub(crate) fn routing_distance_code(self, query: &CentroidQuery, code: CodeRef<'_>) -> f64 {
+        query.distance(matches!(self.metric, Metric::L2), code)
+    }
+
+    /// [`Self::routing_distance_code`] under [`Self::clustering_metric`], for
+    /// write routing and placement.
+    #[inline]
+    pub(crate) fn placement_distance_code(self, query: &CentroidQuery, code: CodeRef<'_>) -> f64 {
+        query.distance(matches!(self.clustering_metric(), Metric::L2), code)
+    }
+
+    /// Distance between two persisted centroid codes under `metric`'s
+    /// routing convention (squared Euclidean for `L2`, negated dot product
+    /// otherwise).
+    #[inline]
+    pub(crate) fn code_distance(metric: Metric, left: CodeRef<'_>, right: CodeRef<'_>) -> f64 {
+        code_distance(matches!(metric, Metric::L2), left, right)
     }
 
     /// Scores one validated finite vector pair directly in fixed eight-chain
@@ -142,6 +156,51 @@ impl MetricKernel {
             metric: self.metric,
             norm,
         }
+    }
+}
+
+/// A training-time routing model in full `f32`: the arithmetic member mean
+/// (normalized for cosine) and the training snapshot's leaf dispersion.
+///
+/// Bulk Build and split training iterate on these; only the quantized
+/// [`PartitionCentroid`] is persisted.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct TrainedCentroid {
+    components: Box<[f32]>,
+    dispersion: f64,
+}
+
+impl TrainedCentroid {
+    /// Wraps finite components and a dispersion in `[0, 1]`.
+    pub(crate) fn new(components: impl Into<Box<[f32]>>, dispersion: f64) -> Result<Self> {
+        let components = components.into();
+        if components.iter().any(|c| !c.is_finite())
+            || !dispersion.is_finite()
+            || !(0.0..=1.0).contains(&dispersion)
+        {
+            return Err(Error::invalid_argument());
+        }
+        Ok(Self {
+            components,
+            dispersion: if dispersion == 0.0 { 0.0 } else { dispersion },
+        })
+    }
+
+    /// The `f32` centroid components.
+    #[must_use]
+    pub(crate) fn components(&self) -> &[f32] {
+        &self.components
+    }
+
+    /// The training-time leaf dispersion (zero for uncorrected models).
+    #[must_use]
+    pub const fn dispersion(&self) -> f64 {
+        self.dispersion
+    }
+
+    /// Quantizes this model into its persistent routing projection.
+    pub(crate) fn quantize(&self) -> Result<PartitionCentroid> {
+        PartitionCentroid::with_dispersion(&self.components, self.dispersion)
     }
 }
 
@@ -187,15 +246,15 @@ impl VectorKernel {
         self.metric.is_cosine()
     }
 
-    /// Finalizes a canonical `f64`-accumulated centroid sum into a persistent
-    /// [`PartitionCentroid`], computing leaf dispersion only for level-1 leaves
+    /// Finalizes a canonical `f64`-accumulated centroid sum into a
+    /// [`TrainedCentroid`], computing leaf dispersion only for level-1 leaves
     /// and normalizing Cosine centroids in place.
     pub(crate) fn finish_centroid_mean(
         &self,
         sum: &[f64],
         count: usize,
         level: u32,
-    ) -> Result<PartitionCentroid> {
+    ) -> Result<TrainedCentroid> {
         if sum.len() != self.dimension() {
             return Err(Error::new(ErrorKind::Corruption));
         }
@@ -212,16 +271,16 @@ impl VectorKernel {
         } else {
             0.0
         };
-        PartitionCentroid::with_dispersion(center, dispersion)
+        TrainedCentroid::new(center, dispersion)
     }
 
-    /// Computes a [`PartitionCentroid`] with canonical `f64` component
+    /// Computes a [`TrainedCentroid`] with canonical `f64` component
     /// accumulation in member order; only level-1 leaves compute dispersion.
     pub(crate) fn centroid_mean<'a>(
         &self,
         members: impl Iterator<Item = &'a [f32]>,
         level: u32,
-    ) -> Result<PartitionCentroid> {
+    ) -> Result<TrainedCentroid> {
         let mut sum = vec![0.0_f64; self.dimension()];
         let mut count = 0_usize;
         for vector in members {
@@ -299,8 +358,7 @@ impl VectorKernel {
     }
 
     /// Scores one validated finite vector pair under [`Self::clustering_metric`]
-    /// using the same fixed eight-chain reduction as
-    /// [`MetricKernel::routing_distance_validated`].
+    /// using [`MetricKernel::placement_distance_validated`].
     #[inline]
     pub(crate) fn placement_distance_validated(&self, routing: &[f32], centroid: &[f32]) -> f64 {
         self.metric.placement_distance_validated(routing, centroid)
@@ -311,6 +369,12 @@ impl VectorKernel {
     #[inline]
     pub(crate) fn placement_distance_f64(&self, routing: &[f32], centroid: &[f32]) -> f64 {
         self.metric.placement_distance_f64(routing, centroid)
+    }
+
+    /// [`MetricKernel::placement_distance_code`] for this kernel's metric.
+    #[inline]
+    pub(crate) fn placement_distance_code(&self, query: &CentroidQuery, code: CodeRef<'_>) -> f64 {
+        self.metric.placement_distance_code(query, code)
     }
 }
 
@@ -372,7 +436,7 @@ pub(crate) fn distance_validated(metric: Metric, routing: &[f32], centroid: &[f3
 /// cold register-passed helper so LLVM emits a leaf `2 x 4`-lane SIMD loop
 /// with zero stack spills and no scalarization of the upper four lanes. Callers
 /// must ensure finite inputs within overflow/subnormal-safe magnitude bounds or
-/// use [`MetricKernel::routing_distance_validated`]'s `f64` fallback gate.
+/// use [`MetricKernel::placement_distance_validated`]'s `f64` fallback gate.
 #[inline]
 pub(crate) fn distance_f32_8_l2(routing: &[f32], centroid: &[f32]) -> f32 {
     let mut s0 = [0.0_f32; 4];
@@ -446,7 +510,7 @@ fn finish_f32_8_l2_tail(
 /// cold register-passed helper so LLVM emits a leaf `2 x 4`-lane SIMD loop
 /// with zero stack spills. Callers must ensure finite inputs within
 /// overflow/subnormal-safe magnitude bounds or use
-/// [`MetricKernel::routing_distance_validated`]'s `f64` fallback gate.
+/// [`MetricKernel::placement_distance_validated`]'s `f64` fallback gate.
 #[inline]
 pub(crate) fn distance_f32_8_neg_dot(routing: &[f32], centroid: &[f32]) -> f32 {
     let mut s0 = [0.0_f32; 4];
@@ -1087,9 +1151,8 @@ mod tests {
                     let vectors: [Vec<f32>; 4] =
                         std::array::from_fn(|_| (0..dimension).map(|_| component()).collect());
                     for vector in &vectors {
-                        let distance = kernel
-                            .metric_kernel()
-                            .routing_distance_validated(vector, &centroid);
+                        let distance =
+                            distance_validated(kernel.metric_kernel().metric(), vector, &centroid);
                         let placement = kernel.placement_distance_validated(vector, &centroid);
                         if metric != Metric::InnerProduct {
                             assert_eq!(placement.to_bits(), distance.to_bits());
@@ -1126,9 +1189,7 @@ mod tests {
                             );
                         }
                         assert_eq!(
-                            kernel
-                                .metric_kernel()
-                                .routing_distance_validated(&centroid, vector)
+                            distance_validated(kernel.metric_kernel().metric(), &centroid, vector)
                                 .to_bits(),
                             distance.to_bits(),
                             "symmetric metric={metric:?} dimension={dimension} trial={trial}"
@@ -1149,9 +1210,7 @@ mod tests {
         kernel.normalize_centroid_in_place(&mut neg).unwrap();
         assert_eq!(neg, [-0.6, -0.8]);
         assert_eq!(
-            kernel
-                .metric_kernel()
-                .routing_distance_validated(&[0.6, 0.8], &[0.0, 0.0]),
+            distance_validated(kernel.metric_kernel().metric(), &[0.6, 0.8], &[0.0, 0.0]),
             0.0
         );
     }
@@ -1203,7 +1262,7 @@ mod tests {
                 ([1.5, -2.5], [1.5, -2.5]),
             ];
             for (a, b) in cases {
-                let got = kernel.routing_distance_validated(a, b);
+                let got = distance_validated(kernel.metric(), a, b);
                 let exact_f64 = distance_validated_f64(metric, a, b);
                 assert!(got.is_finite(), "metric={metric:?} a={a:?} b={b:?}");
                 // When the f32 path is unsafe, the result must be bit-identical to f64.
@@ -1217,7 +1276,7 @@ mod tests {
                     );
                 }
                 // Symmetry holds across both f32 and f64 paths.
-                let rev = kernel.routing_distance_validated(b, a);
+                let rev = distance_validated(kernel.metric(), b, a);
                 assert_eq!(got.to_bits(), rev.to_bits());
             }
         }
@@ -1226,7 +1285,7 @@ mod tests {
         let neg_big = vec![-1.0e19_f32; 128];
         for metric in [Metric::L2, Metric::Cosine, Metric::InnerProduct] {
             let kernel = MetricKernel::new(128, metric).unwrap();
-            let got = kernel.routing_distance_validated(&big, &neg_big);
+            let got = distance_validated(kernel.metric(), &big, &neg_big);
             let expected = distance_validated_f64(metric, &big, &neg_big);
             assert!(got.is_finite());
             assert_eq!(got.to_bits(), expected.to_bits());
@@ -1268,7 +1327,7 @@ mod tests {
                 assert_eq!(mk.dimension(), dim);
                 assert_eq!(mk.metric(), metric);
 
-                let routing = mk.routing_distance_validated(&lane, &shared);
+                let routing = distance_validated(mk.metric(), &lane, &shared);
                 assert_eq!(
                     routing.to_bits(),
                     distance_validated(metric, &lane, &shared).to_bits()
@@ -1321,8 +1380,8 @@ mod tests {
                 let dim = a.len();
                 for metric in [Metric::L2, Metric::Cosine, Metric::InnerProduct] {
                     let kernel = MetricKernel::new(dim, metric).unwrap();
-                    let d_ab = kernel.routing_distance_validated(&a, &b);
-                    let d_ba = kernel.routing_distance_validated(&b, &a);
+                    let d_ab = distance_validated(kernel.metric(), &a, &b);
+                    let d_ba = distance_validated(kernel.metric(), &b, &a);
                     prop_assert!(d_ab.is_finite());
                     prop_assert_eq!(d_ab.to_bits(), d_ba.to_bits());
 

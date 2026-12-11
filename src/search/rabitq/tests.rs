@@ -167,7 +167,7 @@ fn debug_output_redacts_codes_centers_and_queries() {
         format!("{code:?}"),
         "ValidatedRaBitQ { dimension: 2, bytes: \"[REDACTED]\" }"
     );
-    assert_eq!(format!("{center:?}"), "LeafCenter([REDACTED])");
+    assert_eq!(format!("{center:?}"), "CentroidCode([REDACTED])");
     assert_eq!(format!("{query:?}"), "RaBitQQuery([REDACTED])");
 }
 

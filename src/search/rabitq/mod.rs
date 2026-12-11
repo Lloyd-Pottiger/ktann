@@ -1,15 +1,18 @@
-//! RaBitQ codes: center-relative 1-bit Leaf Entry codes, `i8` leaf encoding
-//! centers, and their query-side distance bounds.
+//! RaBitQ codes: center-relative 1-bit Leaf Entry codes, absolute `i8`
+//! centroid codes (routing centroids and leaf encoding centers), and their
+//! query-side distances and bounds.
 //!
 //! This module is the single seam for both persistent formats. Every Leaf
 //! Entry code ([`ValidatedRaBitQ`]) is relative to its leaf's immutable
-//! [`LeafCenter`]; callers do not need to know either wire layout or the
-//! query quantization details.
+//! [`LeafCenter`]; routing compares preprocessed vectors with centroid codes
+//! through [`CentroidQuery`]. Callers do not need to know either wire layout
+//! or the query quantization details.
 
+mod centroid;
 mod codec;
 #[cfg_attr(
     target_arch = "x86_64",
-    expect(unsafe_code, reason = "runtime-dispatched x86 SIMD bit-sum kernel")
+    expect(unsafe_code, reason = "runtime-dispatched x86 SIMD integer kernels")
 )]
 mod dot;
 mod score;
@@ -24,6 +27,7 @@ use bytes::Bytes;
 
 use crate::api::{Error, ErrorKind, MAX_DIMENSION, Result};
 
+pub(crate) use centroid::{CentroidQuery, CodeRef, code_distance};
 pub(crate) use score::{DistanceBounds, RaBitQQuery, bounds4};
 pub(crate) use sign::{CenterView, SignFactors};
 
@@ -99,23 +103,27 @@ impl fmt::Debug for ValidatedRaBitQ {
     }
 }
 
-/// A leaf's immutable encoding center: an absolute `i8` RaBitQ code whose
-/// dequantization `ĉ_i = scale * code_i` anchors every Leaf Entry code of
-/// the leaf.
+/// An absolute `i8` RaBitQ code `ĉ_i = scale * code_i` of one routing-space
+/// point: a persisted routing centroid or a leaf's encoding center.
 ///
-/// It only has to lie near the leaf's vectors: estimates stay valid for any
+/// A leaf's encoding center anchors every Leaf Entry code of the leaf. It
+/// only has to lie near the leaf's vectors: estimates stay valid for any
 /// center, and a distant one merely widens the bounds.
 #[derive(Clone, PartialEq)]
-pub(crate) struct LeafCenter {
+pub(crate) struct CentroidCode {
     bytes: Bytes,
     scale: f32,
+    code_norm_squared: u32,
     codes: Box<[i8]>,
     norm_sq: f64,
 }
 
-impl LeafCenter {
-    /// Quantizes a finite preprocessed rotated vector (a leaf centroid or the
-    /// first vector of a new leaf) into a center.
+/// A leaf's immutable encoding center.
+pub(crate) type LeafCenter = CentroidCode;
+
+impl CentroidCode {
+    /// Quantizes a finite preprocessed rotated vector (a centroid or the
+    /// first vector of a new leaf).
     pub(crate) fn quantize(vector: &[f32]) -> Result<Self> {
         let bytes = codec::quantize(vector)?;
         Self::decode(bytes, vector.len()).map_err(|_| Error::invalid_argument())
@@ -127,7 +135,7 @@ impl LeafCenter {
         Self::quantize(&vec![0.0; dimension])
     }
 
-    /// Validates and decodes persistent center bytes for `dimension`.
+    /// Validates and decodes persistent code bytes for `dimension`.
     pub(crate) fn decode(bytes: Bytes, dimension: usize) -> Result<Self> {
         let mut codes = Vec::new();
         let header = codec::decode_into(&bytes, dimension, &mut codes)?;
@@ -135,6 +143,7 @@ impl LeafCenter {
         Ok(Self {
             bytes,
             scale: header.scale,
+            code_norm_squared: header.code_norm_squared,
             codes: codes.into_boxed_slice(),
             norm_sq: scale * scale * f64::from(header.code_norm_squared),
         })
@@ -163,15 +172,32 @@ impl LeafCenter {
         self.norm_sq
     }
 
+    /// Borrows the code and its norm for routing distances.
+    pub(crate) fn code_ref(&self) -> CodeRef<'_> {
+        CodeRef {
+            scale: self.scale,
+            code_norm_squared: self.code_norm_squared,
+            codes: &self.codes,
+        }
+    }
+
+    /// Dequantized components `scale * code_i` as `f32`, for training over
+    /// persisted centroids.
+    pub(crate) fn dequantize(&self) -> Box<[f32]> {
+        let mut out = Vec::with_capacity(self.codes.len());
+        self.code_ref().dequantize_into(&mut out);
+        out.into_boxed_slice()
+    }
+
     /// Heap bytes owned by this decoded center.
     pub(crate) fn heap_bytes(&self) -> usize {
         self.bytes.len() + self.codes.len()
     }
 }
 
-impl fmt::Debug for LeafCenter {
+impl fmt::Debug for CentroidCode {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("LeafCenter([REDACTED])")
+        formatter.write_str("CentroidCode([REDACTED])")
     }
 }
 
@@ -180,7 +206,7 @@ pub(crate) fn encoded_len(dimension: usize) -> Result<usize> {
     sign::encoded_len(dimension)
 }
 
-/// Returns the exact [`LeafCenter`] payload length for a dimension.
+/// Returns the exact [`CentroidCode`] payload length for a dimension.
 pub(crate) fn center_encoded_len(dimension: usize) -> Result<usize> {
     codec::encoded_len(dimension)
 }
@@ -198,4 +224,16 @@ pub(crate) fn decode_into(
     bits_out: &mut Vec<u64>,
 ) -> Result<SignFactors> {
     sign::decode_into(encoded, dimension, bits_out)
+}
+
+/// Validates a persistent [`CentroidCode`] payload and appends its codes to
+/// `codes_out`, returning its `(scale, code_norm_squared)`. `codes_out` is
+/// untouched on corruption.
+pub(crate) fn decode_code_into(
+    encoded: &[u8],
+    dimension: usize,
+    codes_out: &mut Vec<i8>,
+) -> Result<(f32, u32)> {
+    let header = codec::decode_into(encoded, dimension, codes_out)?;
+    Ok((header.scale, header.code_norm_squared))
 }

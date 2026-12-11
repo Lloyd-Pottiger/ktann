@@ -186,7 +186,7 @@ async fn partition_scans_decode_mixed_families_and_page_without_read_ahead() {
                 tree_key: tree_key.clone(),
                 partition,
             },
-            PersistentValue::PartitionCentroid(PartitionCentroid::new(vec![0.0_f32])),
+            PersistentValue::PartitionCentroid(PartitionCentroid::new(&[0.0_f32]).unwrap()),
         )
         .expect("queue centroid");
     mutations

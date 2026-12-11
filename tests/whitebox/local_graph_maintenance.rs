@@ -613,7 +613,7 @@ async fn pre_ready_target_builds_crash_resume_and_livelock_free_graph_commit() {
         .await
         .unwrap()
         .entry_count()
-        < 2 * GRAPH_MIN_NODES + 13
+        < 2 * GRAPH_MIN_NODES + 64
     {
         let mut leaves = Vec::new();
         for (child, _) in scan_child_entries(&backend, &manifest, &tree, pk(1)).await {

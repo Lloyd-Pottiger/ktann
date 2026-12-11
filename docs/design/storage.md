@@ -202,8 +202,8 @@ encodings return `Corruption`.
 | `0x05` | `OpaquePayload` | `sized32` raw bytes |
 | `0x06` | `RecordLocation` | `sized32` `TreeKey`, `u64 BE` leaf `PartitionKey` |
 | `0x07` | `PartitionHeader` | Structure (13B + transition): `u32` level, `u64` advisory `parent_hint` (`0` iff root), `u8` state (`0=Ready` +0B, `1=ReceivingSplit` +`u64 source`, `2=DrainingSplit` +`u64 left, right`, `3=Merging` +0B); internal (`level > 1`): +52B (`u32` count, `u64` `cache_epoch`, `u64` `child_edits`, `u64` `graph_epoch`, `u64` `graph_edits`, 16B big-endian homomorphic `child_digest`) |
-| `0x08` | `PartitionCentroid` | `[f32 LE; dim]`, `f64 BE` dispersion in `[0, 1]` (`-0.0` rejected); transient `ReceivingSplit`-only |
-| `0x09` | `ChildEntry` | `[f32 LE; dim]`, `f64 BE` dispersion (child `PartitionKey` is in the key) |
+| `0x08` | `PartitionCentroid` | `[u8; 8 + dim]` absolute `i8` centroid code ([Search](search.md#1-vector-and-distance-semantics)), `f64 BE` dispersion in `[0, 1]` (`-0.0` rejected); transient `ReceivingSplit`-only |
+| `0x09` | `ChildEntry` | Same payload as `PartitionCentroid` (child `PartitionKey` is in the key) |
 | `0x0a` | `LeafEntry` | `[TypedValue; non_tree_key_fields]` (no count prefix; 0B on pure-vector/TK-only), `[u8; 20 + 8 * ceil(dim / 64)]` center-relative 1-bit RaBitQ code ([Search](search.md#22-leaf-entry-code); Record ID is in the key) |
 | `0x0b` | `PartitionSynopsis` | `sized16<FieldSynopsis>` for synopsis-tracked non-Tree-Key fields only |
 | `0x0c` | `LeafCenter` | `[u8; 8 + dim]` absolute `i8` RaBitQ code of the leaf's encoding center ([Search](search.md#21-leaf-encoding-center)) |
@@ -259,7 +259,7 @@ Key structural invariants on serving values:
   membership commit (never `+1` per child) and increment `child_edits` by
   `added.len() + removed.len()`. `child_digest` is the 16-byte big-endian
   commutative wrapping `u128` sum (`wrapping_add` / `wrapping_sub`) of
-  per-child domain-separated `XXH3-128(child_pk_be, centroid_f32_le, dispersion_f64_be_bits)`,
+  per-child domain-separated `XXH3-128(child_pk_be, centroid_code_bytes, dispersion_f64_be_bits)`,
   making O(delta) catch-up cryptographically equivalent to a full `ChildEntry`
   scan. Every internal membership commit stages one `ChildDelta` (`0x0A` / `0x15`)
   at `new_cache_epoch` and one point delete at

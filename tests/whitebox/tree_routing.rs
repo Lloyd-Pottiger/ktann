@@ -1255,7 +1255,7 @@ async fn a_drain_redirect_survives_edges_moved_to_different_parents() {
             tree_key: key.clone(),
             partition: pk(4),
         },
-        PersistentValue::PartitionCentroid(PartitionCentroid::new(vec![0.1])),
+        PersistentValue::PartitionCentroid(PartitionCentroid::new(&[0.1]).unwrap()),
     ));
     values.push((
         LogicalKey::Centroid {
@@ -1263,7 +1263,7 @@ async fn a_drain_redirect_survives_edges_moved_to_different_parents() {
             tree_key: key.clone(),
             partition: pk(5),
         },
-        PersistentValue::PartitionCentroid(PartitionCentroid::new(vec![9.9])),
+        PersistentValue::PartitionCentroid(PartitionCentroid::new(&[9.9]).unwrap()),
     ));
     // The draining root's remaining edges, plus the moved pair.
     values.push((edge_key_at(&key, pk(1), pk(4)), edge(0.2)));

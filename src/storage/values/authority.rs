@@ -1,15 +1,14 @@
 //! Persistent Tree Manifest and Partition authority values.
 
 use std::fmt;
-use std::sync::Arc;
 
 use xxhash_rust::xxh3::Xxh3;
 
 use crate::api::{Error, PartitionKey, Result};
+use crate::search::rabitq::{self, CentroidCode, CodeRef};
 
 use super::ValueKind;
 use super::corrupt;
-use super::data::{decode_vector, encode_vector};
 use super::manifest::IndexManifest;
 use super::wire::{Decoder, Encoder};
 
@@ -46,35 +45,22 @@ pub const CHILD_DELTA_WINDOW: u64 = 256;
 const CHILD_DIGEST_SEED: u64 = 0x4b54_414e_4e01_6364;
 
 /// Domain tag for per-child homomorphic `child_digest` hashes.
-const CHILD_DIGEST_DOMAIN: &[u8] = b"ktann/internal/child-digest/v1\0";
+const CHILD_DIGEST_DOMAIN: &[u8] = b"ktann/internal/child-digest/v2\0";
 
 /// Computes the domain-separated 128-bit hash of one `ChildEntry` (`child`
-/// big-endian bytes, canonical little-endian `f32` centroid components, and
-/// canonical big-endian `f64` dispersion bits) for commutative homomorphic
-/// `u128` wrapping-sum composition in [`PartitionHeader::child_digest`].
+/// big-endian bytes, the canonical centroid code bytes, and canonical
+/// big-endian `f64` dispersion bits) for commutative homomorphic `u128`
+/// wrapping-sum composition in [`PartitionHeader::child_digest`].
 #[must_use]
-pub fn child_entry_digest_u128(child: PartitionKey, centroid: &[f32], dispersion: f64) -> u128 {
+pub(crate) fn child_code_digest_u128(
+    child: PartitionKey,
+    code: CodeRef<'_>,
+    dispersion: f64,
+) -> u128 {
     let mut hasher = Xxh3::with_seed(CHILD_DIGEST_SEED);
     hasher.update(CHILD_DIGEST_DOMAIN);
     hasher.update(&child.get().to_be_bytes());
-    let mut buf = [0_u8; 256];
-    let mut offset = 0_usize;
-    for &component in centroid {
-        let bits = if component == 0.0 {
-            0_u32
-        } else {
-            component.to_bits()
-        };
-        buf[offset..offset + 4].copy_from_slice(&bits.to_le_bytes());
-        offset += 4;
-        if offset == buf.len() {
-            hasher.update(&buf);
-            offset = 0;
-        }
-    }
-    if offset > 0 {
-        hasher.update(&buf[..offset]);
-    }
+    code.for_each_wire_chunk(|chunk| hasher.update(chunk));
     let disp_bits = if dispersion == 0.0 {
         0_u64
     } else {
@@ -84,9 +70,16 @@ pub fn child_entry_digest_u128(child: PartitionKey, centroid: &[f32], dispersion
     hasher.digest128()
 }
 
-/// Computes [`child_entry_digest_u128`] directly from a child Partition Key
+/// Computes the homomorphic `child_digest` contribution of one child's
+/// routing model (its Partition Key, centroid code bytes, and dispersion).
+#[must_use]
+pub fn child_entry_digest_u128(child: PartitionKey, model: &PartitionCentroid) -> u128 {
+    child_code_digest_u128(child, model.code().code_ref(), model.dispersion())
+}
+
+/// Computes [`child_code_digest_u128`] directly from a child Partition Key
 /// and validated canonical `ChildEntry` wire payload
-/// (`[TAG_CHILD_ENTRY][centroid f32 LE][dispersion f64 BE]`).
+/// (`[TAG_CHILD_ENTRY][centroid code][dispersion f64 BE]`).
 #[must_use]
 pub(crate) fn child_entry_digest_from_raw(child: PartitionKey, raw_child_entry: &[u8]) -> u128 {
     debug_assert!(raw_child_entry.len() > 8);
@@ -95,20 +88,6 @@ pub(crate) fn child_entry_digest_from_raw(child: PartitionKey, raw_child_entry: 
     hasher.update(&child.get().to_be_bytes());
     hasher.update(&raw_child_entry[1..]);
     hasher.digest128()
-}
-
-/// Computes the canonical 16-byte homomorphic `child_digest` over a sequence of
-/// `(child, centroid, dispersion)` entries.
-#[must_use]
-pub fn compute_child_digest<'a>(
-    entries: impl IntoIterator<Item = (PartitionKey, &'a [f32], f64)>,
-) -> [u8; 16] {
-    let sum = entries
-        .into_iter()
-        .fold(0_u128, |acc, (child, centroid, dispersion)| {
-            acc.wrapping_add(child_entry_digest_u128(child, centroid, dispersion))
-        });
-    sum.to_be_bytes()
 }
 
 /// The directory and Partition Key allocator state for one Tree Key.
@@ -781,31 +760,39 @@ impl LeafCounterDelta {
     }
 }
 
-/// An immutable routing model: full-f32 centroid and training-time leaf dispersion.
+/// An immutable routing model: an absolute `i8` centroid code and the
+/// training-time leaf dispersion.
+///
+/// Persisted as the transient split `Centroid` value and projected verbatim
+/// into the parent's [`ChildEntry`](super::ChildEntry). A split target's
+/// leaf encoding center is the same code.
 #[derive(Clone, PartialEq)]
 pub struct PartitionCentroid {
-    components: Arc<[f32]>,
+    code: CentroidCode,
     dispersion: f64,
 }
 
 impl PartitionCentroid {
-    /// Creates an uncorrected routing model, used for internal partitions and untrained fixtures.
-    #[must_use]
-    pub fn new(components: impl Into<Arc<[f32]>>) -> Self {
-        Self {
-            components: components.into(),
-            dispersion: 0.0,
-        }
+    /// Quantizes a finite routing-space centroid into an uncorrected routing
+    /// model, used for internal partitions and untrained fixtures.
+    pub fn new(components: &[f32]) -> Result<Self> {
+        Self::with_dispersion(components, 0.0)
     }
 
-    /// Creates a cosine leaf model from a training snapshot's centroid and dispersion.
-    /// The statistic is immutable after partition creation, not a live membership aggregate.
-    pub fn with_dispersion(components: impl Into<Arc<[f32]>>, dispersion: f64) -> Result<Self> {
+    /// Quantizes a finite routing-space centroid into a cosine leaf model
+    /// with a training snapshot's dispersion. The statistic is immutable
+    /// after partition creation, not a live membership aggregate.
+    pub fn with_dispersion(components: &[f32], dispersion: f64) -> Result<Self> {
+        Self::from_code(CentroidCode::quantize(components)?, dispersion)
+    }
+
+    /// Pairs an already-quantized code with a dispersion in `[0, 1]`.
+    pub(crate) fn from_code(code: CentroidCode, dispersion: f64) -> Result<Self> {
         if !dispersion.is_finite() || !(0.0..=1.0).contains(&dispersion) {
             return Err(Error::invalid_argument());
         }
         Ok(Self {
-            components: components.into(),
+            code,
             dispersion: if dispersion == 0.0 { 0.0 } else { dispersion },
         })
     }
@@ -816,10 +803,21 @@ impl PartitionCentroid {
         self.dispersion
     }
 
-    /// Returns the centroid components.
+    /// Returns the centroid code.
+    pub(crate) const fn code(&self) -> &CentroidCode {
+        &self.code
+    }
+
+    /// Returns the centroid dimension.
     #[must_use]
-    pub fn components(&self) -> &[f32] {
-        &self.components
+    pub fn dimension(&self) -> usize {
+        self.code.dimension()
+    }
+
+    /// Dequantized centroid components (`scale * code_i` as `f32`).
+    #[must_use]
+    pub fn components(&self) -> Box<[f32]> {
+        self.code.dequantize()
     }
 }
 
@@ -1080,11 +1078,10 @@ pub(super) fn encode_partition_centroid(
     manifest: &IndexManifest,
     centroid: &PartitionCentroid,
 ) -> Result<()> {
-    encode_vector(
-        encoder,
-        manifest.config().dimension(),
-        centroid.components(),
-    )?;
+    if centroid.dimension() != manifest.config().dimension() {
+        return Err(Error::invalid_argument());
+    }
+    encoder.bytes(centroid.code.as_bytes());
     encoder.u64(centroid.dispersion().to_bits());
     Ok(())
 }
@@ -1093,12 +1090,12 @@ pub(super) fn decode_partition_centroid(
     decoder: &mut Decoder,
     manifest: &IndexManifest,
 ) -> Result<PartitionCentroid> {
-    let components = decode_vector(decoder, manifest.config().dimension())?;
-    let bits = decoder.u64()?;
-    if bits == (-0.0_f64).to_bits() {
-        return Err(corrupt());
-    }
-    PartitionCentroid::with_dispersion(components, f64::from_bits(bits)).map_err(|_| corrupt())
+    let dimension = manifest.config().dimension();
+    let expected = rabitq::center_encoded_len(dimension).map_err(|_| corrupt())?;
+    let code =
+        CentroidCode::decode(decoder.take_bytes(expected)?, dimension).map_err(|_| corrupt())?;
+    let dispersion = decoder.canonical_f64()?;
+    PartitionCentroid::from_code(code, dispersion).map_err(|_| corrupt())
 }
 
 fn validate_transition(transition: PartitionTransition) -> Result<()> {

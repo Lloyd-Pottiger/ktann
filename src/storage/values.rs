@@ -42,8 +42,8 @@
 //!                       [, u32 count, u64 epoch, u64 child_edits,
 //!                        u64 graph_epoch, u64 graph_edits,
 //!                        bytes16 child_digest when level > 1]
-//! 08 PartitionCentroid  [f32 LE; dim], f64 dispersion
-//! 09 ChildEntry         [f32 LE; dim], f64 dispersion
+//! 08 PartitionCentroid  [u8; 8 + dim] i8 centroid code, f64 dispersion
+//! 09 ChildEntry         [u8; 8 + dim] i8 centroid code, f64 dispersion
 //! 0a LeafEntry          [TypedValue; leaf_fields], [u8; 20 + 8 * ceil(dim / 64)] sign code
 //! 0b PartitionSynopsis  sized16<FieldSynopsis>   (non-Tree-Key fields only)
 //! 0c LeafCenter         [u8; 8 + dim] absolute i8 RaBitQ encoding center
@@ -113,13 +113,13 @@ pub use graph::{
 };
 mod workspace;
 
-pub(crate) use authority::child_entry_digest_from_raw;
 #[doc(inline)]
 pub use authority::{
     CHILD_DELTA_WINDOW, ChildDelta, LeafCounter, LeafCounterDelta, LeafHeader, PartitionCentroid,
     PartitionHeader, PartitionState, PartitionTransition, StoredHeader, TreeManifest,
-    child_entry_digest_u128, compute_child_digest,
+    child_entry_digest_u128,
 };
+pub(crate) use authority::{child_code_digest_u128, child_entry_digest_from_raw};
 pub(crate) use build::MAX_SPLIT_KEYS;
 #[doc(inline)]
 pub use build::{BuildDescriptor, BuildPhase, BuildState};
@@ -713,30 +713,33 @@ impl<'a> ValueCodec<'a> {
     }
 
     /// Decodes a canonical `ChildEntry` from a borrowed slice by appending its
-    /// validated centroid components directly into `centroids_out` without
-    /// pre-zeroing, validating its frame, canonical centroid components,
-    /// canonical dispersion, and exact byte exhaustion. Leaves `centroids_out`
-    /// unchanged on error.
+    /// validated centroid codes directly into `codes_out`, validating its
+    /// frame, canonical code, canonical dispersion, and exact byte
+    /// exhaustion. Returns `(scale, code_norm_squared, dispersion)` and
+    /// leaves `codes_out` unchanged on error.
     pub(crate) fn decode_child_entry_into(
         self,
         bytes: impl AsRef<[u8]>,
-        centroids_out: &mut Vec<f32>,
-    ) -> Result<f64> {
+        codes_out: &mut Vec<i8>,
+    ) -> Result<(f32, u32, f64)> {
         let manifest = self.require_manifest()?;
         let dim = manifest.config().dimension();
-        let start = centroids_out.len();
+        let start = codes_out.len();
         let mut decoder = Decoder::framed(ValueKind::ChildEntry, bytes.as_ref())?;
-        decoder.canonical_f32s_extend(dim, centroids_out)?;
         let result = (|| {
+            let code_len = crate::search::rabitq::center_encoded_len(dim).map_err(|_| corrupt())?;
+            let (scale, norm) =
+                crate::search::rabitq::decode_code_into(decoder.take(code_len)?, dim, codes_out)
+                    .map_err(|_| corrupt())?;
             let dispersion = decoder.canonical_f64()?;
             if !(0.0..=1.0).contains(&dispersion) {
                 return Err(corrupt());
             }
             decoder.finish()?;
-            Ok(dispersion)
+            Ok((scale, norm, dispersion))
         })();
         if result.is_err() {
-            centroids_out.truncate(start);
+            codes_out.truncate(start);
         }
         result
     }
@@ -896,14 +899,16 @@ mod tests {
             .unwrap();
         assert_eq!(decoded_vec, [1.5_f32, -2.25_f32]);
 
-        let centroid = PartitionCentroid::with_dispersion([0.25_f32, 0.75_f32], 0.5).unwrap();
+        let centroid = PartitionCentroid::with_dispersion(&[0.25_f32, 0.75_f32], 0.5).unwrap();
         let child = ChildEntry::from_centroid(centroid);
         let encoded_child = codec.encode(&PersistentValue::ChildEntry(child)).unwrap();
         let mut centroid_out = Vec::with_capacity(2);
-        let dispersion = codec
+        let (scale, code_norm, dispersion) = codec
             .decode_child_entry_into(encoded_child.as_slice(), &mut centroid_out)
             .unwrap();
-        assert_eq!(centroid_out, [0.25_f32, 0.75_f32]);
+        assert_eq!(centroid_out, [42_i8, 127]);
+        assert_eq!(code_norm, 42 * 42 + 127 * 127);
+        assert!((f64::from(scale) * 127.0 - 0.75).abs() < 1e-3);
         assert_eq!(dispersion, 0.5);
 
         let mut bad_child = encoded_child.clone();
@@ -912,7 +917,7 @@ mod tests {
             .decode_child_entry_into(bad_child.as_slice(), &mut centroid_out)
             .unwrap_err();
         assert_eq!(err.kind(), crate::api::ErrorKind::Corruption);
-        assert_eq!(centroid_out, [0.25_f32, 0.75_f32]);
+        assert_eq!(centroid_out, [42_i8, 127]);
 
         let code = crate::search::rabitq::ValidatedRaBitQ::encode_origin(&[1.0_f32, 0.5_f32])
             .map(crate::search::rabitq::ValidatedRaBitQ::into_bytes)

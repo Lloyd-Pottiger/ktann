@@ -45,7 +45,8 @@ Foreground writes execute along a single atomic pipeline across
      scans when cache is disabled or oversized).
    - Partition state is inline inside single-key `LogicalKey::Header`;
      graph-enabled indexes score internal bodies with `< 1,024` children exactly
-     and `>= 1,024` via local HNSW using `placement_distance_validated`
+     and `>= 1,024` via local HNSW, scoring centroid codes under the
+     clustering metric
      ([Partition-local HNSW](partition-local-hnsw.md#foreground-write-routing)),
      validating unique parent ownership only for HNSW-selected children
      ([ADR 0019](../adr/0019-fail-closed-and-verify-offline.md)).

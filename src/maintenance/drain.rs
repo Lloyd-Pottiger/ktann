@@ -11,6 +11,7 @@
 //! accounting ([`checked_remaining`]), and `remaining == 0` completion chaining
 //! ([`finish_drain_step`]).
 
+use crate::search::rabitq::CodeRef;
 use std::collections::BTreeSet;
 use std::future::Future;
 
@@ -324,7 +325,8 @@ impl DrainCostModel {
 
 /// One drain batch fixed by the read snapshot: leaf Record IDs (extracted from
 /// raw keys without decoding `LeafEntry` payloads) or internal child Partition
-/// Keys with tightly packed row-major centroids (`children.len() * dim`).
+/// Keys with tightly packed row-major dequantized centroids
+/// (`children.len() * dim`).
 pub(super) enum DrainBatch {
     Leaf(Vec<Bytes>),
     Child {
@@ -367,8 +369,9 @@ fn extract_raw_leaf_id(prefix: &[u8], raw_key: Bytes) -> Result<Bytes> {
     Ok(id)
 }
 
-/// Validates and extracts one child Partition Key and appends its centroid
-/// components into `flat_centroids` from a raw scanned `ChildEntry` pair.
+/// Validates and extracts one child Partition Key and appends its dequantized
+/// centroid components into `flat_centroids` from a raw scanned `ChildEntry`
+/// pair.
 pub(super) fn parse_raw_child_entry(
     prefix: &[u8],
     raw_key: &[u8],
@@ -384,7 +387,14 @@ pub(super) fn parse_raw_child_entry(
         .map_err(|_| Error::new(ErrorKind::Corruption))?;
     let child = PartitionKey::new(u64::from_be_bytes(bytes))
         .map_err(|_| Error::new(ErrorKind::Corruption))?;
-    let _ = codec.decode_child_entry_into(raw_value, flat_centroids)?;
+    let mut codes = Vec::new();
+    let (scale, code_norm_squared, _) = codec.decode_child_entry_into(raw_value, &mut codes)?;
+    CodeRef {
+        scale,
+        code_norm_squared,
+        codes: &codes,
+    }
+    .dequantize_into(flat_centroids);
     Ok(child)
 }
 
@@ -871,8 +881,8 @@ mod tests {
         let tk = TreeKey::encode(&[], &[]).unwrap();
         let cost = DrainCostModel::new(&manifest, &tk, false, DrainMode::Split, fdb_budget())
             .expect("cost model");
-        // ChildEntry value length = 1 + 1536 * 4 + 8 = 6153 bytes; key len = 34 bytes.
-        let child_charge = cost.child_entry_charge(34, 1 + 1536 * 4 + 8).unwrap();
+        // ChildEntry value length = 1 + (8 + 1536) + 8 = 1553 bytes; key len = 34 bytes.
+        let child_charge = cost.child_entry_charge(34, 1 + (8 + 1536) + 8).unwrap();
         let mut running = super::TxnCharge::default();
         let mut count = 0_usize;
         while count < MAX_INTERNAL_DRAIN_ITEMS {

@@ -610,8 +610,11 @@ pub async fn stage_drained_branch<T: WriteTxn>(
     source_state: PartitionTransition,
 ) {
     let index = manifest.logical_index_id();
-    let root_digest = child_entry_digest_u128(pk(2), &[0.0], 0.0)
-        .wrapping_add(child_entry_digest_u128(pk(3), &[10.0], 0.0))
+    let root_digest = child_entry_digest_u128(pk(2), &PartitionCentroid::new(&[0.0]).unwrap())
+        .wrapping_add(child_entry_digest_u128(
+            pk(3),
+            &PartitionCentroid::new(&[10.0]).unwrap(),
+        ))
         .to_be_bytes();
     let root = PartitionHeader::new_internal(
         2,
@@ -732,7 +735,7 @@ impl<'a> TreeKeys<'a> {
                 tree_key: self.key.clone(),
                 partition,
             },
-            PersistentValue::PartitionCentroid(PartitionCentroid::new(vec![centroid])),
+            PersistentValue::PartitionCentroid(PartitionCentroid::new(&[centroid]).unwrap()),
         )]
     }
 }
@@ -755,11 +758,7 @@ pub fn populate_internal_digests(entries: &mut [(LogicalKey, PersistentValue)]) 
             let sum = digests
                 .entry((*index, tree_key.clone(), *partition))
                 .or_insert(0);
-            *sum = sum.wrapping_add(child_entry_digest_u128(
-                *child,
-                entry.centroid(),
-                entry.model().dispersion(),
-            ));
+            *sum = sum.wrapping_add(child_entry_digest_u128(*child, entry.model()));
         }
     }
     for (key, value) in entries.iter_mut() {
@@ -814,11 +813,7 @@ pub async fn sync_internal_digests(
         }
         let mut sum = 0_u128;
         for (child, entry) in scan_child_entries(backend, manifest, tree_key, partition).await {
-            sum = sum.wrapping_add(child_entry_digest_u128(
-                child,
-                entry.centroid(),
-                entry.model().dispersion(),
-            ));
+            sum = sum.wrapping_add(child_entry_digest_u128(child, entry.model()));
         }
         let updated = PartitionHeader::new_internal(
             hdr.level(),

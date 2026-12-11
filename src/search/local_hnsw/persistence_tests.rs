@@ -8,6 +8,7 @@ use crate::search::local_hnsw::persistence::{
     descriptor_binding, persist_graph, restore_graph_from_bytes, validate_descriptor_envelope,
     validate_encoded_payload,
 };
+use crate::search::rabitq::CentroidQuery;
 use crate::storage::keys::LogicalKey;
 use crate::storage::values::GraphDescriptor;
 use crate::storage::values::{
@@ -810,7 +811,7 @@ fn warm_overlay_and_cold_restore_are_bit_identical_under_tombstone_bridging_and_
             let mut cold_out = Vec::new();
             let warm_stats = warm_drifted
                 .search_into(
-                    &query,
+                    &CentroidQuery::new(&query).unwrap(),
                     beam,
                     32,
                     SearchMode::Query,
@@ -821,7 +822,7 @@ fn warm_overlay_and_cold_restore_are_bit_identical_under_tombstone_bridging_and_
                 .unwrap();
             let cold_stats = cold_drifted
                 .search_into(
-                    &query,
+                    &CentroidQuery::new(&query).unwrap(),
                     beam,
                     32,
                     SearchMode::Query,
@@ -892,7 +893,7 @@ fn warm_overlay_and_cold_restore_are_bit_identical_under_tombstone_bridging_and_
         let mut cold_out = Vec::new();
         warm_hard
             .search_into(
-                &query,
+                &CentroidQuery::new(&query).unwrap(),
                 10,
                 32,
                 SearchMode::Query,
@@ -903,7 +904,7 @@ fn warm_overlay_and_cold_restore_are_bit_identical_under_tombstone_bridging_and_
             .unwrap();
         cold_hard
             .search_into(
-                &query,
+                &CentroidQuery::new(&query).unwrap(),
                 10,
                 32,
                 SearchMode::Query,
@@ -1031,7 +1032,7 @@ fn drifted_graph_beam_exceeding_base_nodes_with_zero_deletions_is_bit_identical(
         let mut cold_out = Vec::new();
         let warm_stats = warm
             .search_into(
-                &query,
+                &CentroidQuery::new(&query).unwrap(),
                 MIN_NODES + 16,
                 64,
                 SearchMode::Query,
@@ -1042,7 +1043,7 @@ fn drifted_graph_beam_exceeding_base_nodes_with_zero_deletions_is_bit_identical(
             .unwrap();
         let cold_stats = cold
             .search_into(
-                &query,
+                &CentroidQuery::new(&query).unwrap(),
                 MIN_NODES + 16,
                 64,
                 SearchMode::Query,
@@ -1058,7 +1059,7 @@ fn drifted_graph_beam_exceeding_base_nodes_with_zero_deletions_is_bit_identical(
         let mut warm_write = Vec::new();
         let mut cold_write = Vec::new();
         warm.search_into(
-            &query,
+            &CentroidQuery::new(&query).unwrap(),
             MIN_NODES + 16,
             64,
             SearchMode::Write,
@@ -1068,7 +1069,7 @@ fn drifted_graph_beam_exceeding_base_nodes_with_zero_deletions_is_bit_identical(
         )
         .unwrap();
         cold.search_into(
-            &query,
+            &CentroidQuery::new(&query).unwrap(),
             MIN_NODES + 16,
             64,
             SearchMode::Write,

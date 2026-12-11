@@ -67,6 +67,7 @@
 //!   ownership only for selected children; tree-wide unique parent/child
 //!   ownership is audited offline by `Index::verify`.
 
+use crate::search::rabitq::CentroidQuery;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::api::{Error, ErrorKind, LogicalIndexId, PartitionKey, Result};
@@ -1006,14 +1007,13 @@ fn nearer_redirect_target<'a>(
     right: &'a DrainTarget,
 ) -> Result<(f64, &'a DrainTarget)> {
     let dim = kernel.dimension();
-    if routing.len() != dim
-        || left.centroid.components().len() != dim
-        || right.centroid.components().len() != dim
+    if routing.len() != dim || left.centroid.dimension() != dim || right.centroid.dimension() != dim
     {
         return Err(Error::new(ErrorKind::Corruption));
     }
-    let left_distance = kernel.placement_distance_validated(routing, left.centroid.components());
-    let right_distance = kernel.placement_distance_validated(routing, right.centroid.components());
+    let query = CentroidQuery::new(routing)?;
+    let left_distance = kernel.placement_distance_code(&query, left.centroid.code().code_ref());
+    let right_distance = kernel.placement_distance_code(&query, right.centroid.code().code_ref());
     Ok(
         if nearer_of_two(
             left.partition,
@@ -1121,6 +1121,11 @@ async fn score_wave_bodies<R: LogicalReader>(
     // `child == PartitionKey::ROOT || child == body` skips populating the
     // `incoming_owners` HashMap for up to 1,023 children per write.
     let skip_owners = bodies.len() == 1 && incoming_owners.is_empty();
+    // Quantize every routing vector once for all bodies of this wave.
+    let queries = routings
+        .iter()
+        .map(|routing| CentroidQuery::new(routing))
+        .collect::<Result<Vec<_>>>()?;
     let graph_route = cache.zip(control).filter(|_| {
         manifest.config().local_graph().is_some()
             && bodies.iter().any(|(_, header)| {
@@ -1245,7 +1250,7 @@ async fn score_wave_bodies<R: LogicalReader>(
                     cache,
                     dimension,
                     read,
-                    routings,
+                    &queries,
                     members,
                     beam,
                     std::mem::take(write_workspace),
@@ -1301,7 +1306,7 @@ async fn score_wave_bodies<R: LogicalReader>(
                     return Ok(());
                 }
                 for &member in &body_members[index] {
-                    let distance = kernel.placement_distance_validated(routings[member], centroid);
+                    let distance = kernel.placement_distance_code(&queries[member], centroid);
                     nearest[member].consider(distance, child, body);
                 }
                 Ok(())
@@ -1572,13 +1577,14 @@ async fn resolve_merge_fallback<R: LogicalReader>(
     else {
         return Ok(None);
     };
-    if fallback.centroid().len() != kernel.dimension() {
+    let fallback_code = fallback.centroid().code().code_ref();
+    if fallback_code.codes.len() != kernel.dimension() {
         return Err(Error::new(ErrorKind::Corruption));
     }
     for (member, slot) in selected.iter_mut().enumerate() {
         if slot.is_none() {
-            let distance =
-                kernel.placement_distance_validated(routings[member], fallback.centroid());
+            let query = CentroidQuery::new(routings[member])?;
+            let distance = kernel.placement_distance_code(&query, fallback_code);
             *slot = Some(MergeTarget {
                 partition: fallback.partition(),
                 parent: fallback.parent(),
@@ -1597,13 +1603,12 @@ async fn resolve_merge_fallback<R: LogicalReader>(
 /// Builds the page bounds for a Child Entry scan during descent.
 ///
 /// The byte limit covers one page of worst-case entries at the index
-/// dimension — 28 fixed key bytes plus the canonical Tree Key, and 8 + 4
-/// payload bytes plus value framing per entry — so a legal page is never
-/// byte-truncated before its item limit.
+/// dimension — 28 fixed key bytes plus the canonical Tree Key, and the
+/// `8 + dimension` centroid code plus the dispersion and value framing per
+/// entry — so a legal page is never byte-truncated before its item limit.
 fn child_scan_limits(dimension: usize) -> Result<ScanLimits> {
-    let vector_bytes = dimension
-        .checked_mul(4)
-        .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
+    let vector_bytes = crate::search::rabitq::center_encoded_len(dimension)
+        .map_err(|_| Error::new(ErrorKind::LimitExceeded))?;
     let per_item = 28_usize
         .checked_add(MAX_TREE_KEY_BYTES)
         .and_then(|bytes| bytes.checked_add(32))
@@ -1870,7 +1875,7 @@ mod tests {
             let limits = child_scan_limits(dimension).expect("valid scan limits");
             assert_eq!(limits.item_limit, CHILD_SCAN_PAGE);
             assert_eq!(CHILD_SCAN_PAGE, 256);
-            let min_per_item = 28 + MAX_TREE_KEY_BYTES + 32 + 4 * dimension;
+            let min_per_item = 28 + MAX_TREE_KEY_BYTES + 32 + 8 + dimension;
             assert_eq!(limits.byte_limit, min_per_item * CHILD_SCAN_PAGE);
         }
     }
@@ -2610,9 +2615,9 @@ mod tests {
             draining_data.insert(
                 keys::centroid_key(index, &tree, target),
                 codec
-                    .encode(&PersistentValue::PartitionCentroid(PartitionCentroid::new(
-                        vec![centroid].into_boxed_slice(),
-                    )))
+                    .encode(&PersistentValue::PartitionCentroid(
+                        PartitionCentroid::new(&[centroid]).unwrap(),
+                    ))
                     .unwrap(),
             );
         }

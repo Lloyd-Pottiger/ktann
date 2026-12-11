@@ -22,6 +22,7 @@ use crate::search::local_hnsw::{
     },
 };
 use crate::search::numeric::MetricKernel;
+use crate::search::rabitq::CentroidQuery;
 use crate::storage::keys::{LogicalKey, parse_raw_graph_chunk_key};
 use crate::storage::values::{GraphChunk, PersistentValue};
 
@@ -169,7 +170,7 @@ impl RoutingGraph {
     /// scratch.
     pub(crate) fn search_with_workspace(
         &self,
-        query: &[f32],
+        query: &CentroidQuery,
         beam: usize,
         ef: usize,
         mode: SearchMode,

@@ -19,6 +19,7 @@ use crate::api::{Error, ErrorKind, OperationOptions, PartitionKey, Result};
 use crate::search::cache::PartitionCache;
 use crate::search::cache::graph::{GraphRead, QueryWorkspace, RoutingGraph};
 use crate::search::local_hnsw::SearchMode;
+use crate::search::rabitq::CentroidQuery;
 use crate::storage::backend::Backend;
 
 /// Bounds inline float-comparison work on an async worker thread for warm
@@ -209,12 +210,12 @@ impl RoutingExecution<'_> {
         &self,
         cache: &PartitionCache,
         read: GraphRead,
-        query: &[f32],
+        query: &CentroidQuery,
         beam: usize,
         ef_search: usize,
         workspace: QueryWorkspace,
     ) -> Result<QueryWorkspace> {
-        let query_dim = query.len();
+        let query_dim = query.dimension();
         let workspace = self
             .execute_prefetched_graph(
                 cache,
@@ -235,7 +236,7 @@ impl RoutingExecution<'_> {
                     execute_graph_routing(graph, query, beam, ef_search, workspace, check)
                 },
                 |query| {
-                    let query: Arc<[f32]> = Arc::from(query);
+                    let query = query.clone();
                     Ok(
                         move |graph, scratch, check: &(dyn Fn() -> Result<()> + Sync)| {
                             execute_graph_routing(graph, &query, beam, ef_search, scratch, check)
@@ -253,14 +254,14 @@ impl RoutingExecution<'_> {
     /// member and parent.
     #[expect(
         clippy::too_many_arguments,
-        reason = "batched write routing binds cache, dimension, prefetched read, query slices, member indices, beam, workspace, and hit callback"
+        reason = "batched write routing binds cache, dimension, prefetched read, queries, member indices, beam, workspace, and hit callback"
     )]
     pub(crate) async fn route_write_graph_read(
         &self,
         cache: &PartitionCache,
         dimension: usize,
         read: GraphRead,
-        routings: &[&[f32]],
+        queries: &[CentroidQuery],
         members: &[usize],
         beam: usize,
         workspace: QueryWorkspace,
@@ -285,7 +286,7 @@ impl RoutingExecution<'_> {
                 |(), graph, mut workspace, check| {
                     for &member in members {
                         graph.search_with_workspace(
-                            routings[member],
+                            &queries[member],
                             beam,
                             WRITE_HNSW_EF,
                             SearchMode::Write,
@@ -300,18 +301,13 @@ impl RoutingExecution<'_> {
                 },
                 |()| {
                     let limit = || Error::new(ErrorKind::LimitExceeded);
-                    let mut packed_queries = Vec::new();
-                    packed_queries
-                        .try_reserve_exact(members.len().checked_mul(dimension).ok_or_else(limit)?)
-                        .map_err(|_| limit())?;
-                    for &member in members {
-                        packed_queries.extend_from_slice(routings[member]);
-                    }
-                    let mut member_ids = Vec::new();
-                    member_ids
+                    let mut member_queries = Vec::new();
+                    member_queries
                         .try_reserve_exact(members.len())
                         .map_err(|_| limit())?;
-                    member_ids.extend_from_slice(members);
+                    for &member in members {
+                        member_queries.push((member, queries[member].clone()));
+                    }
                     Ok(
                         move |graph: RoutingGraph,
                               mut scratch: QueryWorkspace,
@@ -319,12 +315,10 @@ impl RoutingExecution<'_> {
                             let mut flat_hits = Vec::new();
                             let mut hit_counts = Vec::new();
                             hit_counts
-                                .try_reserve_exact(member_ids.len())
+                                .try_reserve_exact(member_queries.len())
                                 .map_err(|_| limit())?;
-                            for (&member, query) in member_ids
-                                .iter()
-                                .zip(packed_queries.chunks_exact(dimension))
-                            {
+                            for (member, query) in &member_queries {
+                                let member = *member;
                                 let _stats = graph.search_with_workspace(
                                     query,
                                     beam,
@@ -382,7 +376,7 @@ impl<B: Backend> OperationContext<B> {
 
 fn execute_graph_routing(
     graph: RoutingGraph,
-    query: &[f32],
+    query: &CentroidQuery,
     beam: usize,
     ef_search: usize,
     mut workspace: QueryWorkspace,

@@ -8,8 +8,8 @@ use crate::api::{Error, ErrorKind, LogicalIndexId, PartitionKey, Result};
 use crate::storage::backend::{ScanLimits, WriteTxn};
 use crate::storage::keys::{LogicalKey, TreeKey};
 use crate::storage::values::{
-    ChildEntry, IndexManifest, PartitionHeader, PartitionState, PartitionTransition, ValueCodec,
-    expect_child_entry, expect_stored_header,
+    ChildEntry, IndexManifest, PartitionCentroid, PartitionHeader, PartitionState,
+    PartitionTransition, ValueCodec, expect_child_entry, expect_stored_header,
 };
 use crate::storage::{LogicalRange, LogicalReader, WriteLogicalTxn};
 
@@ -485,9 +485,9 @@ impl LevelCandidate {
         self.parent
     }
 
-    /// Returns the candidate's immutable full-f32 centroid projection.
-    pub(crate) fn centroid(&self) -> &[f32] {
-        self.entry.centroid()
+    /// Returns the candidate's immutable routing model.
+    pub(crate) fn centroid(&self) -> &PartitionCentroid {
+        self.entry.model()
     }
 
     /// Returns the candidate's decoded Header.

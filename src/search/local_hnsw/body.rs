@@ -17,7 +17,7 @@ use super::*;
 use crate::api::Metric;
 use crate::search::cache::InternalBody;
 use crate::search::numeric::compare_finite;
-use crate::storage::values::{PartitionHeader, child_entry_digest_u128};
+use crate::storage::values::{PartitionHeader, child_code_digest_u128};
 
 /// One internal graph body at a specific `(cache_epoch, graph_epoch)` snapshot.
 ///
@@ -169,7 +169,7 @@ impl InternalGraphBody {
                     return Err(corrupt());
                 }
                 clear_bit(&mut anchor_live, slot);
-                anchor_digest = anchor_digest.wrapping_sub(child_entry_digest_u128(
+                anchor_digest = anchor_digest.wrapping_sub(child_code_digest_u128(
                     rm_key,
                     self.anchor.centroid(slot),
                     self.anchor.dispersion(slot),
@@ -410,7 +410,7 @@ impl InternalGraphBody {
     )]
     pub(crate) fn search_into(
         &self,
-        query: &[f32],
+        query: &CentroidQuery,
         beam: usize,
         ef: usize,
         mode: SearchMode,
@@ -418,10 +418,9 @@ impl InternalGraphBody {
         out: &mut Vec<(PartitionKey, f64)>,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<Stats> {
-        if beam == 0 || ef == 0 || query.len() != self.kernel.dimension() {
+        if beam == 0 || ef == 0 || query.dimension() != self.kernel.dimension() {
             return Err(Error::invalid_argument());
         }
-        debug_assert!(query.iter().all(|v| v.is_finite()));
         if self.live_count == 0 {
             out.clear();
             return Ok(Stats::default());
@@ -446,7 +445,7 @@ impl InternalGraphBody {
 
     fn search_specialized<const IS_L2: bool, const HAS_DISPERSION: bool>(
         &self,
-        query: &[f32],
+        query: &CentroidQuery,
         beam: usize,
         ef: usize,
         scratch: Option<&mut Workspace>,
@@ -605,7 +604,7 @@ impl LiveChildIter<'_> {
 }
 
 impl<'a> Iterator for LiveChildIter<'a> {
-    type Item = (PartitionKey, &'a [f32], f64);
+    type Item = (PartitionKey, CodeRef<'a>, f64);
 
     fn next(&mut self) -> Option<Self::Item> {
         let (anchor, overlay) = (self.anchor, self.overlay_added);

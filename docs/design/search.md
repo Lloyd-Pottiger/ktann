@@ -18,16 +18,23 @@ dimension. Routing preprocessing validates the vector, normalizes cosine in
 then applies the persisted ChaCha8 dyadic FWHT rotation
 ([Storage](storage.md#62-deterministic-persistent-algorithms)).
 
-Internal centroids are full-`f32` routing vectors. Query routing ranks Child
-Entries by the routing distance between the preprocessed query and each
-persisted centroid: squared Euclidean distance (`||q - c||^2`) for L2, negated
-dot product (`-dot(q, c)`) for inner product, and negated dot product for cosine.
-Under [ADR 0031](../adr/0031-intra-shard-bulk-refinement-and-fixed-f32-clustering.md),
-internal centroid routing and placement (`routing_distance_validated`,
-`placement_distance_validated`) use the bit-deterministic fixed eight-chain
-non-FMA `f32` reduction (two contiguous `[f32; 4]` SIMD accumulators), falling
-back fail-closed to fixed eight-chain `f64` on overflow or subnormal-risk
-magnitudes so all callers stay bit-identical across ISAs.
+Internal centroids persist as absolute `i8` centroid codes `ĉ = t * c`
+(the [§2.1](#21-leaf-encoding-center) codec, `8 + D` bytes) of the trained
+`f32` centroid. A routing vector `x` is quantized the same way once
+(`x̂ = s * a`), and routing ranks Child Entries by the squared Euclidean
+distance `max(0, ||x||^2 - 2 <x̂, ĉ> + ||ĉ||^2)` for L2 and the negated dot
+product `-<x̂, ĉ>` for inner product and cosine, where
+`<x̂, ĉ> = s * t * sum(a_i c_i)` is an exact integer dot (AVX-512 VNNI, AVX2,
+or portable kernel) and `||ĉ||^2 = t^2 * sum(c_i^2)` is exact. Results are
+bit-identical across ISAs. Search routing quantizes the preprocessed query once
+per search; foreground write routing, split drain placement, and merge target
+selection quantize each routing vector and use the clustering metric below;
+local graph construction scores code pairs. Training (Bulk Build clustering and
+split training) runs on `f32` centroids with the bit-deterministic fixed
+eight-chain non-FMA `f32` kernel and `f64` fallback of
+[ADR 0031](../adr/0031-intra-shard-bulk-refinement-and-fixed-f32-clustering.md);
+only its result is quantized for persistence, and internal splits train on the
+dequantized child codes.
 
 For cosine leaf selection, both Exact and HNSW query routing add
 `0.1 * sigma` to the negated dot product (`sigma = sqrt(clamp(1 - ||mean(unit members)||^2, 0, 1))`,
@@ -83,8 +90,8 @@ as all zeros. The center is `ĉ_i = f64(scale) * c_i`, so
 
 A center only needs to lie near its leaf's vectors: estimates stay valid for
 any center, and a distant one only widens bounds. Bulk Build and splits use the
-quantized (trained) leaf centroid, and a new root leaf uses the first vector
-routed into its tree. Every relocation (split or merge) keeps a Leaf Entry's
+quantized (trained) leaf centroid, which is byte-identical to the leaf's Child
+Entry code, and a new root leaf uses the first vector routed into its tree. Every relocation (split or merge) keeps a Leaf Entry's
 field bytes and re-encodes its code against the target's center from the
 planning snapshot's routing vector ([Maintenance](maintenance.md)).
 

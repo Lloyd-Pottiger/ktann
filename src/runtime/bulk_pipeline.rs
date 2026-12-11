@@ -36,12 +36,10 @@ use crate::bulk::sharded::{
 };
 use crate::bulk::{InputSnapshot, LtHash, ShardPlan, lock_mutex};
 use crate::observe::labels::Operation;
-use crate::search::numeric::VectorKernel;
+use crate::search::numeric::{TrainedCentroid, VectorKernel};
 use crate::storage::backend::{AdmissionBudget, Backend, HardLimits, ScanLimits};
 use crate::storage::keys::{LogicalKey, TreeKey};
-use crate::storage::values::{
-    BuildDescriptor, BuildUnit, IndexManifest, PartitionCentroid, PersistentValue,
-};
+use crate::storage::values::{BuildDescriptor, BuildUnit, IndexManifest, PersistentValue};
 use crate::storage::{LogicalRange, WriteLogicalTxn};
 
 use super::{
@@ -59,7 +57,7 @@ const STAGE_EMIT_LEAVES: u8 = 32;
 /// Open indexed scratch files kept per [`DiskStore`], bounding descriptors held by one attempt.
 const INDEXED_FILES_CAPACITY: usize = 64;
 
-type UpperTreeBucket = (u32, TreeKey, u64, Vec<(PartitionKey, PartitionCentroid)>);
+type UpperTreeBucket = (u32, TreeKey, u64, Vec<(PartitionKey, TrainedCentroid)>);
 type RecordLocationEntry = (Bytes, TreeKey, PartitionKey);
 
 fn get_or_init_slot<T>(
@@ -730,7 +728,7 @@ impl StageStore {
         &self,
         s: u32,
         manifest: &IndexManifest,
-    ) -> Result<Vec<(TreeKey, usize, PartitionCentroid)>> {
+    ) -> Result<Vec<(TreeKey, usize, TrainedCentroid)>> {
         match self {
             Self::Memory(m) => Ok(slot_guard(&m.shards, s)?
                 .as_ref()
@@ -2835,7 +2833,7 @@ mod tests {
             rows,
             leaves: vec![ShardLeaf {
                 tree_key: tk,
-                centroid: PartitionCentroid::with_dispersion(vec![1.0, 0.0], 0.0).unwrap(),
+                centroid: TrainedCentroid::new(vec![1.0, 0.0], 0.0).unwrap(),
                 members: vec![0],
             }],
         };
