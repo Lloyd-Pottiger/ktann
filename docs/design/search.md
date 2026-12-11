@@ -126,9 +126,7 @@ The rotated query `q` is kept in `f64` and quantized once per search into
 symmetric `i8` components `a_i = clamp(round(q_i / s), -127, 127)` with
 `s = max(|q_i|) / 127` (`1.0` for a zero query); `‖q - s a‖` is computed once.
 Per leaf, search computes `<q, ĉ>` exactly and `‖q - ĉ‖`. Per entry, the exact
-integer `B = sum(a_i)` over set bits (AVX-512 VNNI masked `vpdpbusd`, else
-bit-plane popcounts; every kernel returns the same integer, so bounds are
-bit-identical across hosts) yields the RaBitQ estimate
+integer `B = sum(a_i)` over set bits yields the RaBitQ estimate
 
 `<q, x> ≈ <q, ĉ> + center_residual + alpha * (s (2B - sum(a)) - center_signs)`
 
@@ -139,6 +137,19 @@ pessimistic bound subtracts it. Each dot maps to a ranking distance (`-dot`,
 `1 - dot`, or `max(0, ‖q‖² + ‖x‖² - 2 dot)` with
 `‖x‖² = ‖ĉ‖² + 2 center_residual + residual_norm²`), and unscreenable
 entries get `(-inf, +inf)`.
+
+Bounds are computed per FastScan block of 16 entries. When a leaf body is
+decoded into the cache, its codes are transposed into blocks (the last
+zero-padded) whose bytes hold row byte `p` of all 16 entries contiguously, and
+the factors and per-entry set-bit counts become per-block columns; the
+persistent per-entry code is unchanged. Kernels compute `B = sum(u_i) - 128 *
+ones` over `u = a + 128`: AVX-512BW and AVX2 split `u = 16 h + l` and look up
+per-nibble 16-entry tables of `sum(l)` and `sum(h)` with `vpshufb`, widening to
+exact `u16` and `u32` sums; the portable kernel uses byte-plane popcounts.
+Every kernel returns the same integers, and the bound arithmetic is the same
+element-wise `f64` code (no FMA, fixed reduction order) compiled with the
+selected kernel's target features, so bounds are bit-identical across kernels
+and hosts.
 
 ## 4. Tree Key enumeration
 
@@ -267,8 +278,12 @@ offload) is governed by [Runtime ownership](runtime-operations.md#1-runtime-owne
 ### 6.3 Candidate selection
 
 Every SQL `TRUE` entry of every visited leaf contributes probabilistic (`2 σ`)
-optimistic and pessimistic bounds ([§3](#3-distance-bounds)), computed in 4-way
-batches (`bounds4`) over flat SoA `LeafBody` sign words. One
+optimistic and pessimistic bounds ([§3](#3-distance-bounds)), computed per FastScan
+block of the cached `LeafBody`. Entries whose optimistic bound exceeds `T` and
+whose pessimistic bound is not below it at the start of the block cannot change
+the pool and are skipped; the rest are admitted in entry order. Filtered scans
+pass the predicate's eligibility bitmap, skip blocks without SQL `TRUE`
+entries, and score every other block whole, charging its full work. One
 `GlobalCandidatePool` screens, across every visited leaf, which entries may be
 among the rank `M = min(max(16, k + ceil(k / 4)), 65_536)` nearest:
 
@@ -351,7 +366,7 @@ digests:
 
 | `PartitionKind` | `level` label | Cached payload | Epoch validation / scope |
 | --- | --- | --- | --- |
-| `Leaf` | `"leaf"` | Columnar SoA `LeafBody` (packed IDs, decoded `LeafCenter`, flat sign words, per-entry `SignFactors`, columnar `LeafColumns`), read in one range from the `LeafCenter` key through every Leaf Entry | Validated against the snapshot `LeafCounter` `cache_epoch`; body counts verified before install |
+| `Leaf` | `"leaf"` | Columnar SoA `LeafBody` (packed IDs, decoded `LeafCenter`, sign codes and factor columns in 16-entry FastScan blocks, columnar `LeafColumns`), read in one range from the `LeafCenter` key through every Leaf Entry | Validated against the snapshot `LeafCounter` `cache_epoch`; body counts verified before install |
 | `Internal` / `InternalGraph` | `"internal"` | Shared `Arc<InternalBody>` (child keys, centroids, optional dispersions) or `InternalGraphBody` (`Arc<InternalBody>` anchor + `Arc<Graph>` with embedded `base_keys` + lightweight catch-up overlay) | Validated against snapshot `(Header::cache_epoch, Header::graph_epoch, Header::child_digest)`; supports O(delta) `ChildDelta` catch-up via `lookup_latest_internal` and sharing across `Internal -> InternalGraph` upgrades and maintenance ([ADR 0023](../adr/0023-committed-internal-routing-cache.md), [ADR 0029](../adr/0029-asynchronous-local-graph-maintenance.md)) |
 | `Synopsis` | `"synopsis"` | Decoded `PartitionSynopsis` | Leaves keyed by their snapshot `LeafCounter` `cache_epoch`; never synthesized from `LeafBody` |
 | `Record` | `"record"` | Validated `Arc<[f32]>` canonical vector (`dim` floats; no payload/fields) | Keyed by `(index_id, tree_key, pk, record_id)` + the leaf's `LeafCounter` `cache_epoch` |
@@ -425,7 +440,7 @@ partition visits.
 ## 9. Validation
 
 - Property and golden tests cover `i8` leaf centers, sign-code canonicality,
-  unscreenable markers, bit-sum kernel parity, bound coverage across metrics
+  unscreenable markers, FastScan bit-sum and block-bound kernel parity, bound coverage across metrics
   and extreme magnitudes, malformed inputs, ADR 0031
   routing bit-determinism, and exact `f64` rerank distances.
 - Predicate tests verify NNF evaluation and synopsis truth sets against a SQL

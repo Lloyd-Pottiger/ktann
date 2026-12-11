@@ -745,9 +745,9 @@ impl<'a> ValueCodec<'a> {
     }
 
     /// Decodes a canonical `LeafEntry` from a borrowed slice directly into
-    /// columnar non-Tree-Key buffers (`columns_out`) and `bits_out` in a
-    /// single fused pass, validating its frame, non-Tree-Key typed fields,
-    /// canonical sign-code payload (words appended to `bits_out`), and exact byte exhaustion
+    /// columnar non-Tree-Key buffers (`columns_out`) and FastScan code blocks
+    /// (`codes_out`) in a single fused pass, validating its frame, non-Tree-Key
+    /// typed fields, canonical sign-code payload, and exact byte exhaustion
     /// without allocating intermediate `LeafEntry`, `Value`, or `String`
     /// buffers.
     pub(crate) fn decode_leaf_entry_into(
@@ -755,8 +755,8 @@ impl<'a> ValueCodec<'a> {
         bytes: impl AsRef<[u8]>,
         row: usize,
         columns_out: &mut crate::search::cache::LeafColumnsBuilder,
-        bits_out: &mut Vec<u64>,
-    ) -> Result<crate::search::rabitq::SignFactors> {
+        codes_out: &mut crate::search::rabitq::SignBlocksBuilder,
+    ) -> Result<()> {
         let manifest = self.require_manifest()?;
         let bytes = bytes.as_ref();
         let mut decoder = Decoder::framed(ValueKind::LeafEntry, bytes)?;
@@ -777,9 +777,8 @@ impl<'a> ValueCodec<'a> {
             return Err(corrupt());
         }
         let payload = decoder.take(expected_len)?;
-        let factors = crate::search::rabitq::decode_into(payload, dimension, bits_out)?;
-        decoder.finish()?;
-        Ok(factors)
+        codes_out.push(payload)?;
+        decoder.finish()
     }
 
     /// Decodes a canonical `LeafCenter` value read from a leaf-body range.
@@ -926,12 +925,14 @@ mod tests {
         let encoded_leaf = codec.encode(&PersistentValue::LeafEntry(leaf)).unwrap();
         let mut columns =
             crate::search::cache::LeafColumnsBuilder::new(manifest.leaf_field_schemas(), 1);
-        let mut bits = Vec::new();
-        let factors = codec
-            .decode_leaf_entry_into(encoded_leaf.as_slice(), 0, &mut columns, &mut bits)
+        let mut codes = crate::search::rabitq::SignBlocksBuilder::new(2, 1);
+        codec
+            .decode_leaf_entry_into(encoded_leaf.as_slice(), 0, &mut columns, &mut codes)
             .unwrap();
-        assert_eq!(bits.len(), 1);
-        assert!(factors.residual_norm > 0.0);
+        let codes = codes.finish();
+        assert_eq!(codes.len(), 1);
+        assert_eq!(codes.row(0).len(), 1);
+        assert!(codes.block(0).factors.residual_norm[0] > 0.0);
 
         // Zero-alloc validators match full decode and fail closed on corruption.
         codec
