@@ -31,9 +31,8 @@ use crate::storage::keys::{LogicalKey, TreeKey};
 use crate::storage::maintenance_hints;
 use crate::storage::topology;
 use crate::storage::values::{
-    IndexManifest, LeafCounter, LeafCounterDelta, PartitionHeader, PartitionState,
-    PartitionSynopsis, PersistentValue, RecordLocation, ValueCodec, expect_location,
-    expect_synopsis,
+    IndexManifest, LeafCounterDelta, PartitionHeader, PartitionState, PartitionSynopsis,
+    PersistentValue, RecordLocation, ValueCodec, expect_location, expect_synopsis,
 };
 use crate::storage::{MutationBuilder, WriteLogicalTxn};
 
@@ -73,12 +72,7 @@ impl LeafUpdate {
     /// The leaf view after this batch, as observed from the snapshot; a
     /// count driven negative is [`ErrorKind::Corruption`].
     fn current(&self) -> Result<PartitionHeader> {
-        let counter = LeafCounter::new(
-            u64::from(self.snapshot.entry_count()),
-            self.snapshot.cache_epoch(),
-        )
-        .apply(self.delta)?;
-        self.snapshot.leaf_header()?.with_counter(counter)
+        self.snapshot.with_leaf_delta(self.delta)
     }
 }
 
@@ -263,14 +257,14 @@ impl LeafAccumulator {
 }
 
 /// The two sinks one membership operation writes into: the caller's deferred
-/// record-group builder and the per-leaf Header/Synopsis accumulator. They
-/// travel together because every membership write joins the batch's single
-/// backend write call — the record groups queued directly, the accumulated
-/// leaf writes at the accumulator's flush.
+/// record-group builder and the per-leaf `LeafCounter` and Synopsis
+/// accumulator. They travel together because every membership write joins the
+/// batch's single backend write call — the record groups queued directly, the
+/// accumulated leaf writes at the accumulator's flush.
 pub struct WriteSinks<'a, 'manifest> {
     /// The shared builder record-group writes queue into.
     pub deferred: &'a mut MutationBuilder<'manifest>,
-    /// The per-leaf Header and Synopsis write state.
+    /// The per-leaf `LeafCounter` and Synopsis write state.
     pub leaves: &'a mut LeafAccumulator,
 }
 
@@ -285,9 +279,9 @@ pub struct WriteSinks<'a, 'manifest> {
 /// Header must exist at level 1 in a write-accepting state (`Ready` or
 /// `ReceivingSplit`) and the target Synopsis must exist when synopsis-tracked
 /// fields are declared; a missing or non-write-accepting Header and a missing
-/// Synopsis are [`ErrorKind::Corruption`]. The Header's exact count and cache
-/// epoch increase by one, and the Synopsis expands with the entry's exact
-/// projection.
+/// Synopsis are [`ErrorKind::Corruption`]. The leaf's `LeafCounter` count and
+/// cache epoch increase by one through a commutative add, and the Synopsis
+/// expands with the entry's exact projection.
 pub async fn insert_prepared_record<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
     writes: &mut WriteSinks<'_, '_>,

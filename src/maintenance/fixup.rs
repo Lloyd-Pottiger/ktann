@@ -12,7 +12,7 @@
 //! owning state machine and returns one flat `StepOutcome` observed uniformly
 //! in `crate::runtime::fixup`.
 
-use crate::api::{IndexConfig, PartitionKey, Result, RuntimeConfig};
+use crate::api::{IndexConfig, PartitionKey, Result};
 use crate::observe::labels::FixupKind;
 use crate::runtime::RetryPolicy;
 use crate::runtime::reads;
@@ -142,7 +142,8 @@ pub(super) fn split_followups(
 ///
 /// Standalone whitebox drivers supply [`StepContext::standalone`] with no
 /// runtime key pool, cache, or shutdown cancellation; the Runtime Fixup worker
-/// populates all fields from [`crate::runtime::RuntimeInner`].
+/// populates all fields from [`crate::runtime::RuntimeInner`]
+/// (`RuntimeInner::step_context`).
 pub(crate) struct StepContext<'a, B: Backend> {
     pub(crate) retry: &'a RetryPolicy,
     pub(crate) runtime: Option<&'a crate::runtime::RuntimeInner<B>>,
@@ -170,7 +171,7 @@ impl<'a, B: Backend> StepContext<'a, B> {
             graph: None,
             cache: None,
             cancel: None,
-            working_bytes: RuntimeConfig::default().routing_working_bytes(),
+            working_bytes: crate::api::RuntimeConfig::default().routing_working_bytes(),
         }
     }
 
@@ -186,54 +187,6 @@ impl<'a, B: Backend> StepContext<'a, B> {
                 self.cancel,
             ),
         )
-    }
-}
-
-/// Retry and runtime policy for one maintenance step.
-pub(crate) struct StepPolicy<'a, B: Backend> {
-    pub(crate) runtime: Option<&'a crate::runtime::RuntimeInner<B>>,
-    pub(crate) graph: Option<&'a crate::runtime::graph_maintenance::GraphMaintenance>,
-    pub(crate) retry: &'a RetryPolicy,
-}
-
-impl<'a, B: Backend> StepPolicy<'a, B> {
-    pub(crate) fn partition_cache(&self) -> Option<&'a crate::search::cache::PartitionCache> {
-        self.runtime
-            .map(crate::runtime::RuntimeInner::partition_cache_ref)
-            .or_else(|| {
-                self.graph
-                    .map(crate::runtime::graph_maintenance::GraphMaintenance::cache)
-            })
-    }
-
-    pub(crate) fn cancellation(&self) -> Option<&'a tokio_util::sync::CancellationToken> {
-        self.runtime
-            .map(crate::runtime::RuntimeInner::maintenance_cancel)
-            .or_else(|| {
-                self.graph
-                    .map(crate::runtime::graph_maintenance::GraphMaintenance::cancellation)
-            })
-    }
-
-    pub(crate) fn working_bytes(&self) -> usize {
-        self.graph
-            .map(crate::runtime::graph_maintenance::GraphMaintenance::working_bytes)
-            .or_else(|| {
-                self.runtime
-                    .map(|runtime| runtime.config().routing_working_bytes())
-            })
-            .unwrap_or_else(|| RuntimeConfig::default().routing_working_bytes())
-    }
-
-    pub(crate) fn context(&self) -> StepContext<'a, B> {
-        StepContext {
-            retry: self.retry,
-            runtime: self.runtime,
-            graph: self.graph,
-            cache: self.partition_cache(),
-            cancel: self.cancellation(),
-            working_bytes: self.working_bytes(),
-        }
     }
 }
 
@@ -271,9 +224,8 @@ pub(crate) async fn execute<'a, B: Backend>(
     partition: PartitionKey,
     selected: FixupKind,
     authority: reads::PartitionRead<'_, B::ReadTxn<'a>>,
-    policy: StepPolicy<'_, B>,
+    ctx: StepContext<'_, B>,
 ) -> StepResult {
-    let ctx = policy.context();
     match selected {
         FixupKind::Split => {
             split::advance_observed(backend, manifest, tree_key, partition, ctx, authority).await
@@ -303,18 +255,15 @@ pub async fn advance_partition<B: Backend>(
     else {
         return Ok(());
     };
+    let mut ctx = StepContext::standalone(retry);
+    if let Some(graph) = graph_maint {
+        ctx.graph = Some(graph);
+        ctx.cache = Some(graph.cache());
+        ctx.cancel = Some(graph.cancellation());
+        ctx.working_bytes = graph.working_bytes();
+    }
     execute(
-        backend,
-        manifest,
-        tree_key,
-        partition,
-        action,
-        authority,
-        StepPolicy {
-            runtime: None,
-            graph: graph_maint,
-            retry,
-        },
+        backend, manifest, tree_key, partition, action, authority, ctx,
     )
     .await
     .map(drop)

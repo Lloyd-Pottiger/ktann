@@ -980,7 +980,9 @@ impl FixupQueue {
                 self.mark_locally_owned(key.clone(), now);
             }
             RecoveryAction::Error(_) => {
-                if origin == FixupOrigin::Local || made_progress {
+                // A step that made progress attempted a write, which already
+                // makes the effective origin `Local`.
+                if origin == FixupOrigin::Local {
                     self.mark_locally_owned(key.clone(), now);
                 }
             }
@@ -1818,11 +1820,10 @@ async fn drive<B: Backend>(inner: &Arc<RuntimeInner<B>>, offer: &FixupOffer) -> 
         let (mut authority, kind) = match preflight {
             Ok(maintenance_fixup::Preflight::Stale { hint_present }) => {
                 if hint_present && !inner.maintenance_cancel.is_cancelled() {
-                    clear_stale_hint(
+                    clear_stale_hints(
                         &*backend,
                         &offer.manifest,
-                        &key.tree_key,
-                        key.partition,
+                        &[(key.tree_key.clone(), key.partition)],
                         &inner.maintenance_cancel,
                     )
                     .await;
@@ -1892,11 +1893,7 @@ async fn drive<B: Backend>(inner: &Arc<RuntimeInner<B>>, offer: &FixupOffer) -> 
             key.partition,
             kind,
             authority,
-            maintenance_fixup::StepPolicy {
-                runtime: Some(inner.as_ref()),
-                retry: &retry,
-                graph: inner.graph_maintenance.as_ref(),
-            },
+            inner.step_context(&retry),
         )
         .await;
         observe_step(kind, &step);
@@ -1940,12 +1937,11 @@ async fn drive<B: Backend>(inner: &Arc<RuntimeInner<B>>, offer: &FixupOffer) -> 
     out.finish(FixupExecution::Yielded, RecoveryAction::Yielded)
 }
 
-/// Best-effort, update-protected deletion of a stale `MaintenanceHint`.
+/// Best-effort deletion of stale `MaintenanceHint`s after protecting and
+/// confirming their partitions' exact views (ADR 0032).
 ///
-/// Advisory cleanup runs a single cancellation-aware write attempt and drops on
-/// conflict or error; any remaining hint is harmlessly re-checked later.
-/// Best-effort batched cleanup of scanned stale hints; any conflict or error
-/// leaves them for a later scan.
+/// Advisory cleanup runs a single cancellation-aware write attempt and drops
+/// on conflict or error; any remaining hint is harmlessly re-checked later.
 async fn clear_stale_hints<B: Backend>(
     backend: &B,
     manifest: &IndexManifest,
@@ -1963,33 +1959,6 @@ async fn clear_stale_hints<B: Backend>(
             let _ = txn.commit().await;
         }
         Ok(_) | Err(_) => txn.rollback().await,
-    }
-}
-
-async fn clear_stale_hint<B: Backend>(
-    backend: &B,
-    manifest: &IndexManifest,
-    tree_key: &TreeKey,
-    partition: PartitionKey,
-    cancel: &tokio_util::sync::CancellationToken,
-) {
-    if cancel.is_cancelled() {
-        return;
-    }
-    let Ok(mut txn) = writes::open_validated_write(backend, manifest).await else {
-        return;
-    };
-    if cancel.is_cancelled() {
-        txn.rollback().await;
-        return;
-    }
-    match maintenance_hints::delete_if_stale(&mut txn, tree_key, partition).await {
-        Ok(true) if !cancel.is_cancelled() => {
-            let _ = txn.commit().await;
-        }
-        Ok(_) | Err(_) => {
-            txn.rollback().await;
-        }
     }
 }
 

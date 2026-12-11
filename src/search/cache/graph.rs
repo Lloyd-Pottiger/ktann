@@ -1,7 +1,7 @@
 //! Decoupled internal graph bodies for local HNSW routing, `ChildDelta` catch-up,
 //! and shared SoA projections.
 //!
-//! Coordinates [`PartitionCache`] probes (`lookup_latest_internal_batch`),
+//! Coordinates [`PartitionCache`] probes (`lookup_batch`),
 //! skipping `GraphDescriptor` and `GraphChunk` KV reads on exact warm hits and
 //! on `ChildDelta` catch-up at unchanged `graph_epoch` (attaching an updated
 //! small overlay over shared `Arc<InternalBody>` + `Arc<Graph>`). When
@@ -679,7 +679,7 @@ pub(crate) struct GraphBatch<'a> {
 }
 
 impl<'a> GraphBatch<'a> {
-    /// Probes `cache` once (`lookup_latest_internal_batch`), runs batched
+    /// Probes `cache` once (`lookup_batch`), runs batched
     /// `ChildDelta` catch-up for any stale-warm entries within
     /// `CHILD_DELTA_WINDOW`, and fetches only genuinely missing
     /// `GraphDescriptor` records in one `batch_get`.
@@ -698,7 +698,7 @@ impl<'a> GraphBatch<'a> {
             ctx.validate_header(*req.header)?;
         }
         let base_avail = working_limit.checked_sub(base_retained).ok_or_else(limit)?;
-        let hits = cache.lookup_latest_internal_batch(requests.len(), |i| {
+        let hits = cache.lookup_batch(requests.len(), |i| {
             let r = &requests[i];
             (
                 CacheKeyRef::new(ctx.index, r.tree_key, r.partition, PartitionKind::Internal),
@@ -710,19 +710,17 @@ impl<'a> GraphBatch<'a> {
         let mut stale_positions = Vec::new();
         let mut stale = Vec::new();
         for (pos, (req, hit)) in requests.iter().zip(hits).enumerate() {
-            match ctx.classify_cached(hit, req, base_avail)? {
-                ProbeResolution::NeedCatchup(cached) => {
-                    stale_positions.push(pos);
-                    stale.push(CatchUp {
-                        tree_key: req.tree_key,
-                        partition: req.partition,
-                        header: *req.header,
-                        cached,
-                    });
-                    probed.push(ProbeResolution::Cold(None));
-                }
-                res => probed.push(res),
+            let res = ctx.classify_cached(hit, req, base_avail)?;
+            if let ProbeResolution::NeedCatchup(cached) = &res {
+                stale_positions.push(pos);
+                stale.push(CatchUp {
+                    tree_key: req.tree_key,
+                    partition: req.partition,
+                    header: *req.header,
+                    cached: Arc::clone(cached),
+                });
             }
+            probed.push(res);
         }
 
         if !stale.is_empty() {
@@ -784,6 +782,7 @@ impl<'a> GraphBatch<'a> {
                     let value = raw_descs.next().ok_or_else(backend)?;
                     GraphSlot::Cold(ctx.build_cold_spec(req, projections, value, base_avail)?)
                 }
+                // Every catch-up was resolved in place after its batched wave.
                 ProbeResolution::NeedCatchup(_) => return Err(backend()),
             };
             slots.push_back(slot);

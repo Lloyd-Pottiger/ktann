@@ -32,9 +32,9 @@ use bytes::Bytes;
 use crate::api::{Error, ErrorKind, MAX_DIMENSION, Result};
 
 pub(crate) use blocks::{BLOCK, SignBlocks, SignBlocksBuilder};
-pub(crate) use centroid::{CentroidQuery, CodeRef, code_distance};
+pub(crate) use centroid::{CentroidQuery, CodeDistance, CodeRef};
 pub(crate) use score::{BlockBounds, DistanceBounds, RaBitQQuery};
-pub(crate) use sign::{CenterView, SignFactors};
+pub(crate) use sign::SignFactors;
 
 // Validated codes pack the proven vector dimension in a compact u16.
 const _: () = assert!(MAX_DIMENSION <= u16::MAX as usize);
@@ -58,7 +58,7 @@ impl ValidatedRaBitQ {
         if vector.len() != center.dimension() {
             return Err(Error::invalid_argument());
         }
-        let bytes = sign::encode(vector, center.view())?;
+        let bytes = sign::encode(vector, center.code_ref())?;
         let dimension = u16::try_from(vector.len()).map_err(|_| Error::invalid_argument())?;
         Ok(Self { dimension, bytes })
     }
@@ -116,11 +116,9 @@ impl fmt::Debug for ValidatedRaBitQ {
 /// center, and a distant one merely widens the bounds.
 #[derive(Clone, PartialEq)]
 pub(crate) struct CentroidCode {
-    bytes: Bytes,
     scale: f32,
     code_norm_squared: u32,
     codes: Box<[i8]>,
-    norm_sq: f64,
 }
 
 /// A leaf's immutable encoding center.
@@ -130,8 +128,12 @@ impl CentroidCode {
     /// Quantizes a finite preprocessed rotated vector (a centroid or the
     /// first vector of a new leaf).
     pub(crate) fn quantize(vector: &[f32]) -> Result<Self> {
-        let bytes = codec::quantize(vector)?;
-        Self::decode(bytes, vector.len()).map_err(|_| Error::invalid_argument())
+        let (header, codes) = codec::quantize(vector)?;
+        Ok(Self {
+            scale: header.scale,
+            code_norm_squared: header.code_norm_squared,
+            codes,
+        })
     }
 
     /// The all-zero center at the origin, for fixtures.
@@ -141,16 +143,13 @@ impl CentroidCode {
     }
 
     /// Validates and decodes persistent code bytes for `dimension`.
-    pub(crate) fn decode(bytes: Bytes, dimension: usize) -> Result<Self> {
+    pub(crate) fn decode(bytes: &[u8], dimension: usize) -> Result<Self> {
         let mut codes = Vec::new();
-        let header = codec::decode_into(&bytes, dimension, &mut codes)?;
-        let scale = f64::from(header.scale);
+        let header = codec::decode_into(bytes, dimension, &mut codes)?;
         Ok(Self {
-            bytes,
             scale: header.scale,
             code_norm_squared: header.code_norm_squared,
             codes: codes.into_boxed_slice(),
-            norm_sq: scale * scale * f64::from(header.code_norm_squared),
         })
     }
 
@@ -159,25 +158,8 @@ impl CentroidCode {
         self.codes.len()
     }
 
-    /// Borrows the canonical persistent bytes.
-    pub(crate) const fn as_bytes(&self) -> &Bytes {
-        &self.bytes
-    }
-
-    /// Borrows the dequantization view used by encoding and search.
-    pub(crate) fn view(&self) -> CenterView<'_> {
-        CenterView {
-            scale: self.scale,
-            codes: &self.codes,
-        }
-    }
-
-    /// Exact `||ĉ||^2`.
-    pub(crate) const fn norm_sq(&self) -> f64 {
-        self.norm_sq
-    }
-
-    /// Borrows the code and its norm for routing distances.
+    /// Borrows the code for routing distances, leaf probes, and encoding;
+    /// [`CodeRef::for_each_wire_chunk`] yields its canonical persistent bytes.
     pub(crate) fn code_ref(&self) -> CodeRef<'_> {
         CodeRef {
             scale: self.scale,
@@ -196,7 +178,7 @@ impl CentroidCode {
 
     /// Heap bytes owned by this decoded center.
     pub(crate) fn heap_bytes(&self) -> usize {
-        self.bytes.len() + self.codes.len()
+        self.codes.len()
     }
 }
 
@@ -216,19 +198,15 @@ pub(crate) fn center_encoded_len(dimension: usize) -> Result<usize> {
     codec::encoded_len(dimension)
 }
 
-/// Validates a persistent Leaf Entry code without allocating.
-pub(crate) fn validate(encoded: &[u8], dimension: usize) -> Result<()> {
-    sign::validate(encoded, dimension).map(|_| ())
+/// Validates a persistent Leaf Entry code without allocating and returns
+/// its factors.
+pub(crate) fn validate(encoded: &[u8], dimension: usize) -> Result<SignFactors> {
+    sign::validate(encoded, dimension)
 }
 
-/// Validates a persistent Leaf Entry code and appends its sign words to
-/// `bits_out`, returning its factors.
-pub(crate) fn decode_into(
-    encoded: &[u8],
-    dimension: usize,
-    bits_out: &mut Vec<u64>,
-) -> Result<SignFactors> {
-    sign::decode_into(encoded, dimension, bits_out)
+/// Sign bit of dimension `i` of a code validated for a larger dimension.
+pub(crate) fn sign_bit(encoded: &[u8], i: usize) -> bool {
+    sign::sign_bit(encoded, i)
 }
 
 /// Validates a persistent [`CentroidCode`] payload and appends its codes to

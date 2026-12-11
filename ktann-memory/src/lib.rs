@@ -539,7 +539,6 @@ impl WriteTxn for MemoryWriteTxn<'_> {
                 Mutation::Put { key, value } => (key, value.len()),
                 Mutation::Delete { key } => (key, 0),
                 Mutation::Add { key, operand } => (key, operand.len()),
-                _ => return Err(Error::new(ErrorKind::Unsupported)),
             };
             size = self.admit_point(size, key, value_bytes)?;
             #[cfg(feature = "test-support")]
@@ -555,7 +554,6 @@ impl WriteTxn for MemoryWriteTxn<'_> {
                 Mutation::Put { key, value } => self.apply_point(key, Some(value)),
                 Mutation::Delete { key } => self.apply_point(key, None),
                 Mutation::Add { key, operand } => self.apply_add(key, operand),
-                _ => unreachable!("prevalidated mutation"),
             }
         }
         Ok(())

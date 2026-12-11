@@ -10,13 +10,14 @@
 //! (`set_snapshot(true)`) serves only as the snapshot read-your-writes buffer:
 //! commit validates protected keys in the adapter's [`ConflictTracker`] and
 //! publishes the buffered batch with WAL enabled and `sync=true`, so writes
-//! never conflict with each other and adds apply through the
-//! [`configure_column_family`] merge operator. Transactional range clear is
+//! never conflict with each other and adds apply through the merge operator
+//! [`open_database`] installs. Transactional range clear is
 //! unsupported; native errors classify into `RetryableAbort`, `Corruption`,
 //! `LimitExceeded`, and `Backend`.
 
 use std::collections::BTreeSet;
 use std::fmt;
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -25,20 +26,21 @@ use ktann::api::{Error, ErrorKind, Result};
 use ktann::storage::TransactionSize;
 use ktann::storage::backend::{
     AdmissionBudget, Backend, Capabilities, CommitStart, HardLimits, Mutation, MutationOp,
-    PreparedMutation, ReadOps, ReadTxn, ScanLimits, ScanPage, ScanPageBuilder, WriteTxn, add_le,
+    PreparedMutation, ReadOps, ReadTxn, ScanLimits, ScanPage, ScanPageBuilder, WriteTxn,
+    add_le_assign,
 };
 use ktann::storage::keys::KeyRange;
 use rocksdb::{
-    ColumnFamily, DBAccess, DBRawIteratorWithThreadMode, DEFAULT_COLUMN_FAMILY_NAME,
-    Error as RocksError, ErrorKind as RocksErrorKind, MergeOperands, OptimisticTransactionDB,
-    OptimisticTransactionOptions, Options, ReadOptions, SnapshotWithThreadMode, Transaction,
-    WriteOptions,
+    ColumnFamily, ColumnFamilyDescriptor, DBAccess, DBRawIteratorWithThreadMode,
+    DEFAULT_COLUMN_FAMILY_NAME, Error as RocksError, ErrorKind as RocksErrorKind, MergeOperands,
+    OptimisticTransactionDB, OptimisticTransactionOptions, Options, ReadOptions,
+    SnapshotWithThreadMode, Transaction, WriteOptions,
 };
 use tokio::sync::{mpsc, oneshot};
 
 use crate::blocking::{BlockingPool, NativeWorker};
 use crate::config::RocksDbConfig;
-use crate::conflicts::{ConflictTracker, WriterSnapshot};
+use crate::conflicts::ConflictTracker;
 use crate::observe;
 
 pub use ktann::storage::backend::BackendNamespace;
@@ -50,32 +52,48 @@ const DEFAULT_MAX_MUTATION_BYTES: usize = 9_000_000;
 const MAX_SCAN_PAGE_BYTES: usize = 1 << 20;
 const MAX_BATCH_POINT_READS: usize = 1_024;
 const PHYSICAL_PREFIX_HEADER: &[u8] = b"\0ktann-rocksdb";
-/// The merge operator name [`configure_column_family`] installs.
+/// The merge operator name [`open_database`] installs.
 const ADD_MERGE_OPERATOR: &str = "ktann.add_le";
 
-/// Installs the merge operator that applies KTANN's commutative adds
-/// ([`Mutation::Add`]) on a column family's options.
+/// Opens the database at `path` in the layout [`RocksDbBackend::new`] requires.
 ///
-/// RocksDB configures merge operators per column family from the options the
-/// database is opened with, so callers must apply this to the default column
-/// family's descriptor options (and keep it on every reopen) before passing
-/// the database to [`RocksDbBackend::new`]. Reading a key that holds an add
-/// without this operator fails with `ErrorKind::Unsupported`.
-pub fn configure_column_family(options: &mut Options) {
-    options.set_merge_operator(ADD_MERGE_OPERATOR, full_add_merge, partial_add_merge);
+/// `options` configure both the database and its explicitly opened default
+/// column family, so column-family settings such as the table factory and
+/// block cache take effect. The column family also receives the merge
+/// operator that applies KTANN's commutative adds ([`Mutation::Add`]);
+/// reading a key that holds an add without it fails with
+/// `ErrorKind::Unsupported`, so reopen an adapter's database only through
+/// this function. See the [crate example](crate#example).
+///
+/// # Errors
+///
+/// Returns RocksDB's error when the database cannot be opened.
+pub fn open_database(
+    options: &Options,
+    path: impl AsRef<Path>,
+) -> std::result::Result<OptimisticTransactionDB, RocksError> {
+    let mut column_family = options.clone();
+    column_family.set_merge_operator(ADD_MERGE_OPERATOR, full_add_merge, partial_add_merge);
+    let default_cf = ColumnFamilyDescriptor::new(DEFAULT_COLUMN_FAMILY_NAME, column_family);
+    OptimisticTransactionDB::open_cf_descriptors(options, path, [default_cf])
 }
 
-/// Folds `operands` into `existing` in order with [`add_le`].
+/// Folds `operands` into `existing` in order with [`add_le_assign`]; an
+/// absent value reads as zero, so the first operand is then the initial sum.
 fn full_add_merge(
     _key: &[u8],
     existing: Option<&[u8]>,
     operands: &MergeOperands,
 ) -> Option<Vec<u8>> {
-    let mut value = existing.map(<[u8]>::to_vec);
+    let mut operands = operands.iter();
+    let mut value = match existing {
+        Some(existing) => existing.to_vec(),
+        None => operands.next()?.to_vec(),
+    };
     for operand in operands {
-        value = Some(add_le(value.as_deref(), operand).to_vec());
+        add_le_assign(&mut value, operand);
     }
-    value
+    Some(value)
 }
 
 /// Combines adjacent operands of one width; mixed widths stay unmerged so the
@@ -92,7 +110,7 @@ fn partial_add_merge(
         if operand.len() != sum.len() {
             return None;
         }
-        sum = add_le(Some(&sum), operand).to_vec();
+        add_le_assign(&mut sum, operand);
     }
     Some(sum)
 }
@@ -191,16 +209,10 @@ impl RocksDbBackend {
     /// semantics are unsupported because physical namespace isolation and
     /// ordered logical range scans depend on raw byte order.
     ///
-    /// The database must be opened with an explicit default column family,
-    /// such as `OptimisticTransactionDB::open_cf_descriptors` with a
-    /// [`rocksdb::ColumnFamilyDescriptor`] named
-    /// [`rocksdb::DEFAULT_COLUMN_FAMILY_NAME`]. Snapshot batch reads use
-    /// RocksDB's batched `MultiGet` on that handle, which
-    /// `OptimisticTransactionDB::open` and `open_default` do not expose.
-    /// RocksDB configures the column family from the descriptor's options, not
-    /// the database options, so table, memtable, and prefix-extractor settings
-    /// belong in the descriptor — as does the add merge operator, which
-    /// [`configure_column_family`] installs and which must be present.
+    /// Open the database with [`open_database`]. It opens an explicit default
+    /// column family handle, which snapshot batch reads pass to RocksDB's
+    /// batched `MultiGet` and which `OptimisticTransactionDB::open` and
+    /// `open_default` do not expose, and installs the add merge operator.
     ///
     /// Every write to this adapter's Backend Namespace must go through this
     /// adapter instance, which validates commit conflicts in process.
@@ -646,20 +658,6 @@ impl WriteTxn for RocksDbWriteTxn<'_> {
     }
 }
 
-/// Releases a registered writer's conflict snapshot when its actor exits.
-struct WriterRegistration {
-    conflicts: Arc<ConflictTracker>,
-    writer: Option<WriterSnapshot>,
-}
-
-impl Drop for WriterRegistration {
-    fn drop(&mut self) {
-        if let Some(writer) = self.writer.take() {
-            self.conflicts.release(writer);
-        }
-    }
-}
-
 /// Owns a native write transaction, serializing reads, buffered mutations, and commit.
 ///
 /// The native transaction is only a snapshot read-your-writes buffer and is
@@ -678,14 +676,12 @@ fn write_actor(
     write_options.set_sync(true);
     let mut transaction_options = OptimisticTransactionOptions::default();
     transaction_options.set_snapshot(true);
+    // `writer` keeps this snapshot registered with the conflict tracker until
+    // it drops, which happens on this native worker thread on every exit path.
     let Ok((transaction, writer)) =
         conflicts.begin(|| database.transaction_opt(&write_options, &transaction_options))
     else {
         return;
-    };
-    let mut registration = WriterRegistration {
-        conflicts: Arc::clone(&conflicts),
-        writer: Some(writer),
     };
     let mut written = BTreeSet::new();
     let mut size = TransactionSize::default();
@@ -747,17 +743,16 @@ fn write_actor(
                 if !ownership.try_start() {
                     return;
                 }
-                let Some(writer) = registration.writer.take() else {
-                    return;
-                };
                 let batch = transaction.get_writebatch();
                 drop(transaction);
-                let result = conflicts.commit(writer, &protected, written, || {
+                let result = conflicts.commit(&writer, &protected, written, || {
                     start.begin()?;
                     database
                         .write_opt(batch, &write_options)
                         .map_err(map_commit_error)
                 });
+                // Release before replying so later writers find pruned history.
+                drop(writer);
                 let _ = response.send(result);
                 return;
             }
@@ -841,7 +836,7 @@ fn apply(
         MutationOp::Add(operand) => transaction.merge(mutation.key(), operand),
     }
     .map_err(map_operation_error)?;
-    written.insert(Bytes::copy_from_slice(mutation.key()));
+    written.insert(mutation.key().clone());
     Ok(())
 }
 
@@ -894,15 +889,14 @@ fn scatter_batch_values<V>(
 /// `batched_multi_get_cf_opt(sorted_input = true)` with pinned value slices.
 /// Write transactions pass `None`: their snapshot's `multi_get` goes through
 /// the transaction, which is required to observe its own uncommitted writes.
+///
+/// Callers have already checked every logical key against the key-length limit.
 fn batch_get<D: DBAccess>(
     snapshot: &SnapshotWithThreadMode<'_, D>,
     batched_cf: Option<(&OptimisticTransactionDB, &ColumnFamily)>,
     prefix: &PhysicalPrefix,
     keys: Vec<Bytes>,
 ) -> Result<Vec<Option<Bytes>>> {
-    if keys.is_empty() {
-        return Ok(Vec::new());
-    }
     if keys.len() == 1 {
         let physical_key = prefix.encode_key(&keys[0])?;
         return Ok(vec![get(snapshot, &physical_key)?]);
@@ -917,10 +911,10 @@ fn batch_get<D: DBAccess>(
     let mut key_slab: Vec<u8> = Vec::new();
     let mut key_spans: Vec<(usize, usize)> = Vec::with_capacity(chunk_capacity);
     let mut groups: Vec<(usize, usize)> = Vec::with_capacity(chunk_capacity);
-    let batched_read_options = batched_cf.map(|_| {
+    let batched = batched_cf.map(|(database, cf)| {
         let mut options = ReadOptions::default();
         options.set_snapshot(snapshot);
-        options
+        (database, cf, options)
     });
 
     let mut start = 0;
@@ -932,7 +926,6 @@ fn batch_get<D: DBAccess>(
         let mut scan = start;
         while scan < order.len() && groups.len() < MAX_BATCH_POINT_READS {
             let key = &keys[order[scan]];
-            prefix.check_key_len(key)?;
             chunk_bytes = chunk_bytes
                 .checked_add(prefix.bytes.len() + key.len())
                 .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
@@ -953,12 +946,12 @@ fn batch_get<D: DBAccess>(
         start = scan;
 
         let key_slices = key_spans.iter().map(|&(s, e)| &key_slab[s..e]);
-        if let (Some((db, cf)), Some(read_options)) = (batched_cf, batched_read_options.as_ref()) {
+        if let Some((database, cf, read_options)) = &batched {
             scatter_batch_values(
                 &mut values,
                 &order,
                 &groups,
-                db.batched_multi_get_cf_opt(cf, key_slices, true, read_options),
+                database.batched_multi_get_cf_opt(cf, key_slices, true, read_options),
                 |slice| Bytes::copy_from_slice(&slice),
             )?;
         } else {
@@ -983,6 +976,7 @@ fn empty_scan_page(limits: ScanLimits) -> Result<ScanPage> {
     .terminal())
 }
 
+/// Scans one non-empty physical range; callers have validated `limits`.
 fn scan<D: DBAccess>(
     snapshot: &SnapshotWithThreadMode<'_, D>,
     prefix: &PhysicalPrefix,
@@ -991,10 +985,6 @@ fn scan<D: DBAccess>(
     is_cancelled: &(impl Fn() -> bool + ?Sized),
 ) -> Result<ScanPage> {
     let byte_limit = limits.byte_limit.min(MAX_SCAN_PAGE_BYTES);
-    limits.validate()?;
-    if range.start.as_ref() >= range.end.as_ref() {
-        return empty_scan_page(limits);
-    }
     let mut read_options = ReadOptions::default();
     read_options.set_iterate_lower_bound(range.start.to_vec());
     read_options.set_iterate_upper_bound(range.end.to_vec());
@@ -1090,6 +1080,8 @@ fn scan_range_with_iterator<D: DBAccess>(
 /// Serves every range of one batched scan in sorted physical-key order using
 /// one snapshot-bound RocksDB raw iterator, deduplicating identical ranges and
 /// keeping the per-range paging rules of `scan` and the caller's input order.
+///
+/// Callers have validated `limits`; empty ranges yield empty terminal pages.
 fn batch_scan<D: DBAccess>(
     snapshot: &SnapshotWithThreadMode<'_, D>,
     prefix: &PhysicalPrefix,
@@ -1097,23 +1089,6 @@ fn batch_scan<D: DBAccess>(
     limits: ScanLimits,
     is_cancelled: &(impl Fn() -> bool + ?Sized),
 ) -> Result<Vec<ScanPage>> {
-    limits.validate()?;
-    if ranges.is_empty() {
-        return Ok(Vec::new());
-    }
-    if ranges.len() == 1 {
-        if is_cancelled() {
-            return Err(Error::new(ErrorKind::Cancelled));
-        }
-        return Ok(vec![scan(
-            snapshot,
-            prefix,
-            &ranges[0],
-            limits,
-            is_cancelled,
-        )?]);
-    }
-
     let byte_limit = limits.byte_limit.min(MAX_SCAN_PAGE_BYTES);
     let mut pages: Vec<Option<ScanPage>> = vec![None; ranges.len()];
     let mut non_empty = Vec::with_capacity(ranges.len());
@@ -1125,79 +1100,66 @@ fn batch_scan<D: DBAccess>(
         }
     }
 
-    if let Some(&first_index) = non_empty.first() {
-        if non_empty.len() == 1 {
+    if !non_empty.is_empty() {
+        non_empty.sort_unstable_by(|&left, &right| {
+            ranges[left]
+                .start
+                .as_ref()
+                .cmp(ranges[right].start.as_ref())
+                .then_with(|| ranges[left].end.as_ref().cmp(ranges[right].end.as_ref()))
+        });
+
+        // Bound the shared iterator to the convex hull of all non-empty
+        // ranges; each per-range scan enforces its own `range.end`.
+        let min_start = ranges[non_empty[0]].start.as_ref();
+        let mut max_end = ranges[non_empty[0]].end.as_ref();
+        for &index in &non_empty[1..] {
+            let end = ranges[index].end.as_ref();
+            if end > max_end {
+                max_end = end;
+            }
+        }
+
+        let mut read_options = ReadOptions::default();
+        read_options.set_iterate_lower_bound(min_start.to_vec());
+        read_options.set_iterate_upper_bound(max_end.to_vec());
+        read_options.set_total_order_seek(true);
+        let mut iterator = snapshot.raw_iterator_opt(read_options);
+        let mut spans = Vec::new();
+
+        let mut group_start = 0;
+        while group_start < non_empty.len() {
             if is_cancelled() {
                 return Err(Error::new(ErrorKind::Cancelled));
             }
-            pages[first_index] = Some(scan(
-                snapshot,
+            let index = non_empty[group_start];
+            let range = &ranges[index];
+            let mut group_end = group_start + 1;
+            while group_end < non_empty.len() {
+                let next = &ranges[non_empty[group_end]];
+                if next.start == range.start && next.end == range.end {
+                    group_end += 1;
+                } else {
+                    break;
+                }
+            }
+
+            let page = scan_range_with_iterator(
+                &mut iterator,
                 prefix,
-                &ranges[first_index],
+                range,
                 limits,
+                byte_limit,
+                &mut spans,
                 is_cancelled,
-            )?);
-        } else {
-            non_empty.sort_unstable_by(|&left, &right| {
-                ranges[left]
-                    .start
-                    .as_ref()
-                    .cmp(ranges[right].start.as_ref())
-                    .then_with(|| ranges[left].end.as_ref().cmp(ranges[right].end.as_ref()))
-            });
-
-            // Bound the shared iterator to the convex hull of all non-empty
-            // ranges; each per-range scan enforces its own `range.end`.
-            let min_start = ranges[non_empty[0]].start.as_ref();
-            let mut max_end = ranges[non_empty[0]].end.as_ref();
-            for &index in &non_empty[1..] {
-                let end = ranges[index].end.as_ref();
-                if end > max_end {
-                    max_end = end;
+            )?;
+            if let Some((&last, duplicates)) = non_empty[group_start..group_end].split_last() {
+                for &duplicate_index in duplicates {
+                    pages[duplicate_index] = Some(page.clone());
                 }
+                pages[last] = Some(page);
             }
-
-            let mut read_options = ReadOptions::default();
-            read_options.set_iterate_lower_bound(min_start.to_vec());
-            read_options.set_iterate_upper_bound(max_end.to_vec());
-            read_options.set_total_order_seek(true);
-            let mut iterator = snapshot.raw_iterator_opt(read_options);
-            let mut spans = Vec::new();
-
-            let mut group_start = 0;
-            while group_start < non_empty.len() {
-                if is_cancelled() {
-                    return Err(Error::new(ErrorKind::Cancelled));
-                }
-                let index = non_empty[group_start];
-                let range = &ranges[index];
-                let mut group_end = group_start + 1;
-                while group_end < non_empty.len() {
-                    let next = &ranges[non_empty[group_end]];
-                    if next.start == range.start && next.end == range.end {
-                        group_end += 1;
-                    } else {
-                        break;
-                    }
-                }
-
-                let page = scan_range_with_iterator(
-                    &mut iterator,
-                    prefix,
-                    range,
-                    limits,
-                    byte_limit,
-                    &mut spans,
-                    is_cancelled,
-                )?;
-                if let Some((&last, duplicates)) = non_empty[group_start..group_end].split_last() {
-                    for &duplicate_index in duplicates {
-                        pages[duplicate_index] = Some(page.clone());
-                    }
-                    pages[last] = Some(page);
-                }
-                group_start = group_end;
-            }
+            group_start = group_end;
         }
     }
 
@@ -1328,14 +1290,41 @@ mod tests {
         assert!(started.0.load(Ordering::Acquire));
     }
 
+    #[test]
+    fn merge_operator_applies_mixed_width_adds_in_order_across_compaction() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut options = Options::default();
+        options.create_if_missing(true);
+        let db = open_database(&options, dir.path()).expect("open rocksdb");
+        // Equal widths may combine in a partial merge; a width change must
+        // truncate or zero-extend the running sum exactly in sequence.
+        let existing: [&[u8]; 4] = [&[0xff, 0x01], &[0x01, 0x00], &[0x01], &[0xff, 0x00, 0x00]];
+        let absent: [&[u8]; 3] = [&[0x01, 0x00], &[0xff, 0x00], &[0x02]];
+        db.put(b"existing", [0x00, 0x00]).expect("put");
+        for operand in existing {
+            db.merge(b"existing", operand).expect("merge existing");
+        }
+        for operand in absent {
+            db.merge(b"absent", operand).expect("merge absent");
+        }
+        let expected: [(&[u8], &[u8]); 2] =
+            [(b"existing", &[0x00, 0x01, 0x00]), (b"absent", &[0x02])];
+        for (key, value) in expected {
+            assert_eq!(db.get(key).expect("read").as_deref(), Some(value));
+        }
+        db.flush().expect("flush");
+        db.compact_range(None::<&[u8]>, None::<&[u8]>);
+        for (key, value) in expected {
+            assert_eq!(db.get(key).expect("read").as_deref(), Some(value));
+        }
+    }
+
     #[tokio::test]
     async fn batch_scan_honors_mid_batch_cancellation() {
         let dir = tempfile::tempdir().expect("tempdir");
         let mut options = rocksdb::Options::default();
         options.create_if_missing(true);
-        let db =
-            OptimisticTransactionDB::open_cf(&options, dir.path(), [DEFAULT_COLUMN_FAMILY_NAME])
-                .expect("open rocksdb");
+        let db = open_database(&options, dir.path()).expect("open rocksdb");
         let namespace = BackendNamespace::new("batch-cancel-test").expect("namespace");
         let backend = RocksDbBackend::new(db, namespace).expect("backend");
 

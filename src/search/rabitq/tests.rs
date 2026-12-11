@@ -1,11 +1,11 @@
-use bytes::Bytes;
 use proptest::prelude::*;
 
 use crate::api::{ErrorKind, MAX_DIMENSION, Metric};
 
 use super::dot::DotKernel;
 use super::{
-    BLOCK, BlockBounds, LeafCenter, RaBitQQuery, SignBlocks, SignFactors, ValidatedRaBitQ, codec,
+    BLOCK, BlockBounds, CentroidCode, LeafCenter, RaBitQQuery, SignBlocks, SignFactors,
+    ValidatedRaBitQ, sign,
 };
 
 // ---------------------------------------------------------------------------
@@ -15,8 +15,8 @@ use super::{
 #[test]
 fn zero_center_has_the_canonical_all_zero_payload() {
     let center = LeafCenter::quantize(&[0.0, -0.0, 0.0]).expect("zero vector is encodable");
-    assert_eq!(center.as_bytes().as_ref(), &[0_u8; 11]);
-    assert_eq!(center.norm_sq(), 0.0);
+    assert_eq!(wire(&center), [0_u8; 11]);
+    assert_eq!(center.code_ref().norm_sq(), 0.0);
 }
 
 #[test]
@@ -25,21 +25,21 @@ fn center_golden_bytes_and_exact_norm() {
     let expected: &[u8] = &[
         0xc3, 0xcd, 0x00, 0x3c, 0x02, 0x9e, 0x00, 0x00, 0x81, 0x7f, 0x40, 0xc0,
     ];
-    assert_eq!(center.as_bytes().as_ref(), expected);
+    assert_eq!(wire(&center), expected);
     let scale = f64::from((318.0_f64 / 40_450.0_f64) as f32);
-    assert_eq!(center.norm_sq(), scale * scale * 40_450.0);
+    assert_eq!(center.code_ref().norm_sq(), scale * scale * 40_450.0);
 }
 
 #[test]
 fn malformed_centers_fail_closed() {
-    let bytes = codec::quantize(&[-1.0, 0.25, 0.0]).expect("fixture is encodable");
-    assert_corruption(LeafCenter::decode(bytes.slice(..bytes.len() - 1), 3));
-    let mut wrong_norm = bytes.to_vec();
+    let bytes = wire(&LeafCenter::quantize(&[-1.0, 0.25, 0.0]).expect("fixture is encodable"));
+    assert_corruption(LeafCenter::decode(&bytes[..bytes.len() - 1], 3));
+    let mut wrong_norm = bytes.clone();
     wrong_norm[4..8].copy_from_slice(&0_u32.to_le_bytes());
-    assert_corruption(LeafCenter::decode(Bytes::from(wrong_norm), 3));
-    let mut forbidden = bytes.to_vec();
+    assert_corruption(LeafCenter::decode(&wrong_norm, 3));
+    let mut forbidden = bytes;
     forbidden[8] = 0x80;
-    assert_corruption(LeafCenter::decode(Bytes::from(forbidden), 3));
+    assert_corruption(LeafCenter::decode(&forbidden, 3));
     assert_kind(
         LeafCenter::quantize(&[f32::NAN]),
         ErrorKind::InvalidArgument,
@@ -69,11 +69,10 @@ fn sign_codes_round_trip_with_exact_signs_and_zero_padding() {
     for vector in &vectors {
         let code = ValidatedRaBitQ::encode(vector, &center).expect("finite vector encodes");
         let bytes = code.as_bytes();
-        let mut bits = Vec::new();
-        let factors = super::decode_into(bytes, dimension, &mut bits).expect("canonical");
+        let (bits, factors) = decode_bits(&code, dimension);
         assert_eq!(bits.len(), 2);
         assert_eq!(bits[1] >> (dimension % 64), 0, "padding bits are zero");
-        let view = center.view();
+        let view = center.code_ref();
         for (i, &x) in vector.iter().enumerate() {
             let residual = f64::from(x) - view.component(i);
             let bit = bits[i / 64] >> (i % 64) & 1 == 1;
@@ -231,9 +230,7 @@ fn unscreenable_entries_get_unbounded_distances() {
     };
     let center = LeafCenter::quantize(&[0.0; 4]).unwrap();
     for kernel in DotKernel::supported() {
-        let query = RaBitQQuery::new(&[0.3, 0.1, -0.2, 0.4], Metric::L2)
-            .unwrap()
-            .with_kernel(kernel);
+        let query = RaBitQQuery::with_kernel(&[0.3, 0.1, -0.2, 0.4], Metric::L2, kernel);
         let bounds = rows_bounds(&query, &center, &[vec![0_u64]], &[factors]);
         assert_eq!(bounds, [(f64::NEG_INFINITY, f64::INFINITY)]);
     }
@@ -288,12 +285,12 @@ proptest! {
         let center = LeafCenter::quantize(&centroid).unwrap();
         let code = ValidatedRaBitQ::encode(&vector, &center).unwrap();
         let reference = code_bounds(
-            &RaBitQQuery::new(&query, Metric::L2).unwrap().with_kernel(DotKernel::detect()),
+            &RaBitQQuery::new(&query, Metric::L2).unwrap(),
             &center,
             &code,
         );
         for kernel in DotKernel::supported() {
-            let prepared = RaBitQQuery::new(&query, Metric::L2).unwrap().with_kernel(kernel);
+            let prepared = RaBitQQuery::with_kernel(&query, Metric::L2, kernel);
             let bounds = code_bounds(&prepared, &center, &code);
             prop_assert_eq!(bounds.0.to_bits(), reference.0.to_bits());
             prop_assert_eq!(bounds.1.to_bits(), reference.1.to_bits());
@@ -327,8 +324,8 @@ fn block_bounds_match_the_scalar_estimator_across_kernels() {
     let mut factors = Vec::new();
     for vector in &vectors {
         let code = ValidatedRaBitQ::encode(vector, &center).unwrap();
-        let mut bits = Vec::new();
-        factors.push(super::decode_into(code.as_bytes(), dimension, &mut bits).unwrap());
+        let (bits, entry_factors) = decode_bits(&code, dimension);
+        factors.push(entry_factors);
         rows.push(bits);
     }
     factors[5] = SignFactors {
@@ -348,9 +345,7 @@ fn block_bounds_match_the_scalar_estimator_across_kernels() {
             .map(|(row, &factor)| scalar_bounds(metric, &queries[0], &center, row, factor))
             .collect();
         for kernel in DotKernel::supported() {
-            let query = RaBitQQuery::new(&queries[0], metric)
-                .unwrap()
-                .with_kernel(kernel);
+            let query = RaBitQQuery::with_kernel(&queries[0], metric, kernel);
             let bounds = rows_bounds(&query, &center, &rows, &factors);
             assert_eq!(
                 as_bits(&bounds),
@@ -396,14 +391,33 @@ fn seeded_leaf(
     (vectors, LeafCenter::quantize(&mean).expect("finite mean"))
 }
 
+/// Canonical persistent bytes of a centroid code.
+fn wire(code: &CentroidCode) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    code.code_ref()
+        .for_each_wire_chunk(|chunk| bytes.extend_from_slice(chunk));
+    bytes
+}
+
+/// Sign words and factors of a canonical Leaf Entry code.
+fn decode_bits(code: &ValidatedRaBitQ, dimension: usize) -> (Vec<u64>, SignFactors) {
+    let factors = sign::validate(code.as_bytes(), dimension).expect("canonical");
+    let words = code.as_bytes()[sign::SIGN_FACTOR_BYTES..]
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|&word| u64::from_le_bytes(word))
+        .collect();
+    (words, factors)
+}
+
 fn factors_of(code: &ValidatedRaBitQ, dimension: usize) -> SignFactors {
-    super::decode_into(code.as_bytes(), dimension, &mut Vec::new()).expect("canonical")
+    decode_bits(code, dimension).1
 }
 
 /// Optimistic and pessimistic bounds of one encoded entry.
 fn code_bounds(query: &RaBitQQuery, center: &LeafCenter, code: &ValidatedRaBitQ) -> (f64, f64) {
-    let mut bits = Vec::new();
-    let factors = super::decode_into(code.as_bytes(), query.dimension(), &mut bits).unwrap();
+    let (bits, factors) = decode_bits(code, query.dimension());
     rows_bounds(query, center, &[bits], &[factors])[0]
 }
 
@@ -419,7 +433,7 @@ fn rows_bounds(
     for (entry, row) in rows.iter().enumerate() {
         assert_eq!(&blocks.row(entry), row);
     }
-    let probe = query.probe(center.view(), center.norm_sq());
+    let probe = query.probe(center.code_ref());
     let mut out = BlockBounds::default();
     let mut bounds = Vec::new();
     for block in 0..blocks.block_count() {
@@ -464,7 +478,7 @@ fn scalar_bounds(
         .map(|i| a[i])
         .sum();
     // `<q, ĉ>` in the probe's fixed eight-lane order.
-    let view = center.view();
+    let view = center.code_ref();
     let mut lanes = [0.0_f64; 8];
     let blocks = q.len() / 8 * 8;
     for i in 0..blocks {
@@ -474,7 +488,7 @@ fn scalar_bounds(
         .map(|i| q[i] * f64::from(view.codes[i]))
         .sum();
     let query_center = f64::from(view.scale) * (lanes.iter().sum::<f64>() + tail);
-    let distance = (norm_sq - 2.0 * query_center + center.norm_sq())
+    let distance = (norm_sq - 2.0 * query_center + center.code_ref().norm_sq())
         .max(0.0)
         .sqrt();
     let sign_dot = scale * f64::from(2 * bit_sum - a.iter().sum::<i32>());
@@ -487,7 +501,8 @@ fn scalar_bounds(
         + 4.0
             * f64::from(f32::EPSILON)
             * (query_center.abs() + center_residual.abs() + correction.abs());
-    let vector_norm_sq = center.norm_sq() + 2.0 * center_residual + residual_norm * residual_norm;
+    let vector_norm_sq =
+        center.code_ref().norm_sq() + 2.0 * center_residual + residual_norm * residual_norm;
     let rank = |dot: f64| match metric {
         Metric::InnerProduct => -dot,
         Metric::Cosine => 1.0 - dot,

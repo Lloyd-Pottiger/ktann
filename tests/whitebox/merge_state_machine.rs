@@ -25,7 +25,7 @@ use ktann::storage::values::{
 };
 use ktann::storage::{WriteLogicalTxn, topology};
 
-use crate::support::builders::{create_committed_tree, pk, tree_key, write_txn};
+use crate::support::builders::{LeafMove, create_committed_tree, pk, tree_key, write_txn};
 use crate::support::oracle::{Model, ModelRecord};
 use crate::support::topology_probe::{
     TreeKeys, assert_exact_membership, assert_fault_kind, assert_searchable, backend,
@@ -165,33 +165,19 @@ async fn relocate_merge_leaf<T: WriteTxn>(
     manifest: &IndexManifest,
     key: &TreeKey,
     source: PartitionKey,
-    moves: Vec<topology::RawLeafDrainEntry>,
+    moves: &[LeafMove],
 ) -> ktann::api::Result<(usize, Vec<PartitionKey>)> {
     let index = manifest.logical_index_id();
     let source_header =
         topology::header_for_update(txn, index, key, source, topology::Fence::Structure)
             .await?
             .expect("source header");
-    let mut distinct: Vec<PartitionKey> = moves.iter().map(|entry| entry.target).collect();
-    distinct.sort_unstable();
-    distinct.dedup();
-    let mut locked_targets: BTreeMap<PartitionKey, PartitionHeader> = BTreeMap::new();
-    for target in distinct {
-        let header =
-            topology::header_for_update(txn, index, key, target, topology::Fence::Structure)
-                .await?
-                .unwrap_or_else(|| panic!("expected target header for {target:?}"));
-        locked_targets.insert(target, header);
-    }
-    topology::relocate_raw_leaf_entries(
-        txn,
-        key,
-        source,
-        source_header,
-        topology::LockedLeafTargets::Merge(locked_targets),
-        moves,
-    )
-    .await
+    let targets: Vec<PartitionKey> = moves.iter().map(|entry| entry.target).collect();
+    let locked = topology::lock_ready_targets(txn, key, source, source_header, &targets)
+        .await?
+        .expect("Ready merge targets");
+    let moves: Vec<_> = moves.iter().map(LeafMove::entry).collect();
+    topology::relocate_raw_leaf_entries(txn, key, &locked, &moves).await
 }
 
 /// Reads one update-protected raw leaf drain candidate inside the caller's transaction.
@@ -202,7 +188,7 @@ async fn read_raw_drain_candidate<T: WriteTxn>(
     id: Bytes,
     target: PartitionKey,
     dimension: usize,
-) -> topology::RawLeafDrainEntry {
+) -> LeafMove {
     let raw_leaf_entry =
         topology::read_raw_leaf_drain_candidates(txn, key, leaf, std::slice::from_ref(&id))
             .await
@@ -214,7 +200,7 @@ async fn read_raw_drain_candidate<T: WriteTxn>(
         .await
         .expect("routing vector");
     debug_assert_eq!(routing.len(), dimension);
-    topology::RawLeafDrainEntry {
+    LeafMove {
         record_id: id,
         raw_leaf_entry,
         target,
@@ -1358,7 +1344,7 @@ async fn a_concurrent_delete_conflicts_with_a_drain_batch_and_the_retry_skips_it
     .await;
     assert!(index.delete(victim.clone()).await.expect("delete"));
     records.retain(|(id, _)| id != &victim);
-    relocate_merge_leaf(&mut attempt, &manifest, &key, source, vec![candidate])
+    relocate_merge_leaf(&mut attempt, &manifest, &key, source, &[candidate])
         .await
         .expect("relocate op");
     let error = attempt.commit().await.expect_err("delete conflicts");
@@ -1432,7 +1418,7 @@ async fn a_concurrent_target_transition_aborts_the_relocate_and_the_next_batch_r
         manifest.config().dimension(),
     )
     .await;
-    relocate_merge_leaf(&mut attempt, &manifest, &key, pk(3), vec![candidate])
+    relocate_merge_leaf(&mut attempt, &manifest, &key, pk(3), &[candidate])
         .await
         .expect("relocate op");
     let split_start = split::expose_targets(&backend, &manifest, &key, split_target, &retry())

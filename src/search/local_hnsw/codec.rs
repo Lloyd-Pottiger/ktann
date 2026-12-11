@@ -4,7 +4,8 @@
 //! Wire layout (all integers little-endian, active edges only):
 //! - Header (`COMPACT_HEADER_BYTES = 16` bytes):
 //!   `[nodes: u16][m: u8][max_level: u8][entry: u16][reserved: u16 = 0][total_l0_edges: u32][total_upper_edges: u32]`
-//!   where `1 <= nodes <= MAX_ENGINE_NODES` (`64..=MAX_GRAPH_NODES` for persisted graphs).
+//!   where `1 <= nodes <= MAX_ENGINE_NODES` (`GRAPH_MIN_NODES..=MAX_GRAPH_NODES`
+//!   for persisted graphs).
 //! - Base keys table: `nodes * 8` bytes (`[u64 LE; nodes]`, strictly ascending
 //!   nonzero `PartitionKey`s bound to this graph snapshot).
 //! - Levels table: `nodes` bytes (`levels[u] <= max_level <= max_level_for_m(m)`).

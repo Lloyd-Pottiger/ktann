@@ -1544,7 +1544,8 @@ async fn atomic_leaf_split_updates_local_graph_parent_with_single_delta_and_trig
         .await
         .unwrap();
     let split_counts = backend.operation_counts();
-    assert_eq!(split_counts.begin_write, 1);
+    // The standalone key reservation write, then the single atomic split.
+    assert_eq!(split_counts.begin_write, 2);
     let split::Advance::Completed {
         left,
         right,

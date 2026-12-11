@@ -19,14 +19,16 @@ use bytes::Bytes;
 use xxhash_rust::xxh3::{xxh3_64, xxh3_128_with_seed};
 
 use crate::api::{DataType, Error, ErrorKind, MAX_RECORD_ID_BYTES, PartitionKey, Result, Value};
+use crate::search::cache::InternalBody;
 use crate::search::numeric::{TrainedCentroid, VectorKernel, compare_finite};
-use crate::search::rabitq::{LeafCenter, ValidatedRaBitQ};
+use crate::search::rabitq::ValidatedRaBitQ;
 use crate::storage::backend::HardLimits;
 use crate::storage::keys::{self, LogicalKey, MAX_TREE_KEY_BYTES, TreeKey};
 use crate::storage::values::{
     ChildEntry, IndexManifest, LeafCenterValue, LeafCounter, LeafEntry, LeafHeader,
     MAX_VALUE_BYTES, PartitionCentroid, PartitionHeader, PartitionSynopsis, PartitionTransition,
-    PersistentValue, RecordLocation, StoredHeader, TreeManifest, ValueCodec, source,
+    PersistentValue, RecordLocation, StoredHeader, TreeManifest, ValueCodec,
+    child_entries_digest_u128, eligible_for_persisted_graph, source,
 };
 
 use super::clustering::{self, DistScalar, dispatch_clustering_metric, max_abs_finite};
@@ -2009,8 +2011,9 @@ pub(crate) fn encode_leaf_shard(
         records += u64::from(count);
 
         let mut synopsis = has_synopsis.then(|| PartitionSynopsis::empty(manifest));
-        // Every Leaf Entry code is relative to the leaf's quantized centroid.
-        let center = LeafCenter::quantize(leaf.centroid.components())?;
+        // The leaf's routing model; every Leaf Entry code is relative to its quantized code.
+        let routing = leaf.centroid.quantize()?;
+        let center = routing.code().clone();
         let mut leaf_entry_kvs = Vec::with_capacity(leaf.members.len());
         for &row_idx in &leaf.members {
             let row = &shard.rows.rows[row_idx];
@@ -2096,9 +2099,7 @@ pub(crate) fn encode_leaf_shard(
         if !ak.is_single_leaf_root {
             // Preserve exact 512-bit tree-closure (`edge_def_lthash == edge_ref_lthash`)
             // without persisting steady-state `LogicalKey::Centroid`.
-            let encoded_centroid = codec.encode(&PersistentValue::PartitionCentroid(
-                leaf.centroid.quantize()?,
-            ))?;
+            let encoded_centroid = codec.encode(&PersistentValue::PartitionCentroid(routing))?;
             edge_def_lthash.add_assign(LtHash::from_edge(
                 tk.as_bytes(),
                 pk,
@@ -2111,9 +2112,9 @@ pub(crate) fn encode_leaf_shard(
         }
     }
 
-    // Leaves are emitted in ascending `(tree_key, partition_key)` order, subkinds follow
-    // `Header(0) < Synopsis(1) < LeafCenter(3) < LeafEntry(4)`, and `leaf.members` is strictly sorted by
-    // `Record ID`.
+    // Leaves are emitted in ascending `(tree_key, partition_key)` order, each leaf's subkinds
+    // follow `Header < LeafCounter < Synopsis < LeafCenter < LeafEntry` key order, and
+    // `leaf.members` is strictly sorted by Record ID.
     debug_assert!(acc.kvs.windows(2).all(|w| w[0].0 < w[1].0));
     Ok(EncodedLeafShard {
         records,
@@ -2417,15 +2418,29 @@ pub(crate) fn encode_upper_tree_nodes(
                     .iter()
                     .map(|(child_pk, child_centroid)| Ok((*child_pk, child_centroid.quantize()?)))
                     .collect::<Result<Vec<_>>>()?;
-                let mut digest_sum = 0_u128;
-                for (child_pk, child_centroid) in &children {
-                    digest_sum = digest_sum.wrapping_add(
-                        crate::storage::values::child_entry_digest_u128(*child_pk, child_centroid),
-                    );
-                }
-                let child_digest = digest_sum.to_be_bytes();
-                let has_graph = manifest.config().local_graph().is_some()
-                    && crate::storage::values::eligible_for_persisted_graph(node_level, count);
+                let graph = manifest
+                    .config()
+                    .local_graph()
+                    .filter(|_| eligible_for_persisted_graph(node_level, count));
+                // A graph node's SoA body already folds the children's digest; other nodes
+                // fold it directly.
+                let body = graph
+                    .map(|_| {
+                        InternalBody::try_from_centroids(
+                            &children,
+                            manifest.config().dimension(),
+                            check,
+                        )
+                    })
+                    .transpose()?;
+                let child_digest = match &body {
+                    Some(body) => body.child_digest(),
+                    None => child_entries_digest_u128(
+                        children.iter().map(|(child_pk, model)| (*child_pk, model)),
+                    )
+                    .to_be_bytes(),
+                };
+                let has_graph = graph.is_some();
                 let (graph_epoch, graph_edits) = if has_graph {
                     (1_u64, u64::from(count))
                 } else {
@@ -2465,8 +2480,7 @@ pub(crate) fn encode_upper_tree_nodes(
                     ));
                 }
 
-                for (child_pk, child_centroid) in &children {
-                    let ce = ChildEntry::from_centroid(child_centroid.clone());
+                for (child_pk, child_centroid) in children {
                     let ce_kv = encode_kv(
                         codec,
                         hard_limits,
@@ -2474,13 +2488,13 @@ pub(crate) fn encode_upper_tree_nodes(
                             index: index_id,
                             tree_key: tree_key.clone(),
                             partition: pk,
-                            child: *child_pk,
+                            child: child_pk,
                         },
-                        PersistentValue::ChildEntry(ce),
+                        PersistentValue::ChildEntry(ChildEntry::from_centroid(child_centroid)),
                     )?;
                     ref_lt.add_assign(LtHash::from_edge(
                         tree_key.as_bytes(),
-                        *child_pk,
+                        child_pk,
                         ChildEntry::encoded_centroid_slice(
                             &ce_kv.1,
                             manifest.config().dimension(),
@@ -2489,15 +2503,11 @@ pub(crate) fn encode_upper_tree_nodes(
                     acc.push(ce_kv);
                 }
 
-                if has_graph {
-                    let body = crate::search::cache::InternalBody::try_from_centroids(
-                        &children,
-                        manifest.config().dimension(),
-                        check,
-                    )?;
+                if let (Some(local_graph), Some(body)) = (graph, body) {
                     build_internal_graph(
                         manifest,
                         kernel,
+                        local_graph,
                         tree_key,
                         pk,
                         header,
@@ -3099,45 +3109,27 @@ fn row_codec_params(manifest: &IndexManifest, extra_bytes: usize) -> Result<(boo
     Ok((!manifest.leaf_field_schemas().is_empty(), dim, min_bytes))
 }
 
-fn encode_counted_slices<T>(
-    items: &[T],
-    count_of: impl Fn(&T) -> usize,
-    mut encode: impl FnMut(&T, &mut ScratchWriter) -> Result<()>,
-) -> Result<(Vec<Vec<u8>>, Vec<u64>)> {
-    let _ = u32::try_from(items.len()).map_err(|_| Error::new(ErrorKind::LimitExceeded))?;
-    let mut raw_slices = Vec::with_capacity(items.len());
-    let mut counts = Vec::with_capacity(items.len());
-    for item in items {
-        let mut w = ScratchWriter::new();
-        let n = count_of(item);
-        let count = if n == 0 {
-            0
-        } else {
-            let c = w.len_u32(n)?;
-            encode(item, &mut w)?;
-            c
-        };
-        counts.push(u64::from(count));
-        raw_slices.push(w.into_bytes());
-    }
-    Ok((raw_slices, counts))
-}
-
+/// Encodes each scatter shard's rows as one `vec-*` slice body (empty for an empty shard)
+/// and returns the bodies with their row counts.
 pub(crate) fn encode_shard_slices(
     manifest: &IndexManifest,
     shards: &[ShardRows],
 ) -> Result<(Vec<Vec<u8>>, Vec<u64>)> {
     let has_leaf_fields = !manifest.leaf_field_schemas().is_empty();
-    encode_counted_slices(
-        shards,
-        |s| s.rows.len(),
-        |shard, w| {
+    let mut raw_slices = Vec::with_capacity(shards.len());
+    let mut counts = Vec::with_capacity(shards.len());
+    for shard in shards {
+        let mut w = ScratchWriter::new();
+        if !shard.rows.is_empty() {
+            w.len_u32(shard.rows.len())?;
             for (row_idx, row) in shard.rows.iter().enumerate() {
                 w.compact_row(has_leaf_fields, row, shard.vector(row_idx))?;
             }
-            Ok(())
-        },
-    )
+        }
+        counts.push(shard.rows.len() as u64);
+        raw_slices.push(w.into_bytes());
+    }
+    Ok((raw_slices, counts))
 }
 
 fn decode_rows_from_cursor(
@@ -3184,7 +3176,6 @@ pub(crate) fn encode_shard_state(
     centers_w.len_u32(state.leaves.len())?;
     for leaf in &state.leaves {
         centers_w.sized(leaf.tree_key.as_bytes())?;
-        centers_w.len_u32(leaf.members.len())?;
         centers_w.centroid(dim, &leaf.centroid)?;
     }
     let centers_buf = centers_w.into_bytes();
@@ -3250,25 +3241,52 @@ pub(crate) fn decode_shard_locations(raw: &[u8]) -> Result<Vec<ShardLocation>> {
     Ok(out)
 }
 
-pub(crate) fn decode_shard_centers(
+/// Decodes a `centers-*` body, one `(Tree Key, ..)` per leaf in shard-local leaf order.
+///
+/// `entry` consumes each leaf's centroid bytes that follow its Tree Key; trailing bytes and
+/// counts the body cannot hold fail closed as `Corruption`.
+fn decode_shard_centers_with<T>(
     raw: &[u8],
     manifest: &IndexManifest,
-) -> Result<Vec<(TreeKey, usize, TrainedCentroid)>> {
+    mut entry: impl FnMut(&mut ScratchCursor<'_>, TreeKey) -> Result<T>,
+) -> Result<Vec<T>> {
     let mut r = ScratchCursor::new(raw);
     let count = r.u32()? as usize;
-    let (_, dim, min_entry_bytes) = row_codec_params(manifest, 16)?;
+    // Per leaf: Tree Key length prefix (4), centroid components, and dispersion (8).
+    let (_, _, min_entry_bytes) = row_codec_params(manifest, 12)?;
     r.check_min_items(count, min_entry_bytes)?;
     let (types, type_count) = manifest.tree_key_types();
     let mut out = Vec::with_capacity(count.min(65_536));
     for _ in 0..count {
-        out.push((
-            r.tree_key(&types[..type_count])?,
-            r.u32()? as usize,
-            r.centroid(dim)?,
-        ));
+        let tree_key = r.tree_key(&types[..type_count])?;
+        out.push(entry(&mut r, tree_key)?);
     }
     r.finish()?;
     Ok(out)
+}
+
+/// Decodes a `centers-*` body into each leaf's Tree Key and trained centroid.
+pub(crate) fn decode_shard_centers(
+    raw: &[u8],
+    manifest: &IndexManifest,
+) -> Result<Vec<(TreeKey, TrainedCentroid)>> {
+    let dim = manifest.config().dimension();
+    decode_shard_centers_with(raw, manifest, |r, tree_key| {
+        Ok((tree_key, r.centroid(dim)?))
+    })
+}
+
+/// Decodes only each leaf's Tree Key from a `centers-*` body, skipping centroid bytes.
+pub(crate) fn decode_shard_center_tree_keys(
+    raw: &[u8],
+    manifest: &IndexManifest,
+) -> Result<Vec<TreeKey>> {
+    // Centroid components (4 bytes each) plus the dispersion (8).
+    let (_, _, centroid_bytes) = row_codec_params(manifest, 8)?;
+    decode_shard_centers_with(raw, manifest, |r, tree_key| {
+        r.take(centroid_bytes)?;
+        Ok(tree_key)
+    })
 }
 
 pub(crate) fn decode_shard_state(
@@ -3291,10 +3309,10 @@ pub(crate) fn decode_shard_state(
     }
     let mut leaves = Vec::with_capacity(centers.len());
     let mut seen_members = 0_usize;
-    for (tree_key, expected_count, centroid) in centers {
+    for (tree_key, centroid) in centers {
         let m_count = r.u32()? as usize;
         seen_members = seen_members.checked_add(m_count).ok_or_else(corrupt)?;
-        if m_count != expected_count || seen_members > rows.rows.len() {
+        if seen_members > rows.rows.len() {
             return Err(corrupt());
         }
         let mut members = Vec::with_capacity(m_count);

@@ -21,6 +21,10 @@ use crate::storage::keys::TreeKey;
 /// Bounds concurrent native graph builds and retains admission until CPU exit,
 /// including when cancellation drops the awaiting maintenance future.
 pub struct GraphMaintenance {
+    /// Partition Cache for explicit test-support maintenance. Runtime
+    /// maintenance steps use the Runtime's own cache, so the Runtime's owner
+    /// holds an empty placeholder that nothing reads.
+    #[cfg(any(test, feature = "test-support"))]
     cache: Arc<crate::search::cache::PartitionCache>,
     working_bytes: usize,
     slots: Arc<Semaphore>,
@@ -53,17 +57,11 @@ impl Drop for RebuildGuard {
 }
 
 impl GraphMaintenance {
-    /// Creates one admission owner sharing an existing bounded Partition Cache.
-    ///
-    /// Automatic Runtime maintenance uses this constructor so it shares the
-    /// Runtime's cache without allocating a throwaway cache first.
-    pub(crate) fn new_with_cache(
-        config: &RuntimeConfig,
-        cancellation: CancellationToken,
-        cache: Arc<crate::search::cache::PartitionCache>,
-    ) -> Self {
+    /// Creates the admission owner for one Runtime's automatic maintenance.
+    pub(crate) fn for_runtime(config: &RuntimeConfig, cancellation: CancellationToken) -> Self {
         Self {
-            cache,
+            #[cfg(any(test, feature = "test-support"))]
+            cache: Arc::new(crate::search::cache::PartitionCache::new(0)),
             working_bytes: config.routing_working_bytes(),
             slots: Arc::new(Semaphore::new(config.maintenance_workers().max(1))),
             cancellation,
@@ -71,27 +69,28 @@ impl GraphMaintenance {
         }
     }
 
+    /// Creates one reusable admission owner with its own Partition Cache for
+    /// explicit maintenance. With automatic workers disabled, explicit calls
+    /// still have one preparation slot.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn new(config: &RuntimeConfig, cancellation: CancellationToken) -> Self {
+        Self {
+            cache: Arc::new(crate::search::cache::PartitionCache::new(
+                config.partition_cache_bytes(),
+            )),
+            ..Self::for_runtime(config, cancellation)
+        }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn cache(&self) -> &crate::search::cache::PartitionCache {
         &self.cache
     }
 
     /// Returns the maintenance cancellation token bound to this executor.
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) const fn cancellation(&self) -> &CancellationToken {
         &self.cancellation
-    }
-
-    /// Creates one reusable admission owner for explicit maintenance. Automatic
-    /// maintenance shares one owner per Runtime. With automatic workers disabled,
-    /// explicit calls still have one preparation slot.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn new(config: &RuntimeConfig, cancellation: CancellationToken) -> Self {
-        Self::new_with_cache(
-            config,
-            cancellation,
-            Arc::new(crate::search::cache::PartitionCache::new(
-                config.partition_cache_bytes(),
-            )),
-        )
     }
 
     /// Checks cancellation before starting a new phase of graph maintenance.
@@ -128,6 +127,7 @@ impl GraphMaintenance {
         }))
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn working_bytes(&self) -> usize {
         self.working_bytes
     }

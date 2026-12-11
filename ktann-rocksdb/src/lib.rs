@@ -6,10 +6,8 @@
 //!
 //! # Ownership and lifecycle
 //!
-//! The caller opens and configures `rocksdb::OptimisticTransactionDB` with an
-//! explicit default column family whose options carry the add merge operator
-//! from [`configure_column_family`] (see [`RocksDbBackend::new`]), then passes it
-//! (or an `Arc<OptimisticTransactionDB>`) to [`RocksDbBackend::new`] with a
+//! The caller configures `rocksdb::Options`, opens the database with
+//! [`open_database`], then passes it (or an `Arc<OptimisticTransactionDB>`) to [`RocksDbBackend::new`] with a
 //! [`BackendNamespace`]. [`RocksDbReadTxn`] owns its immutable native
 //! snapshot directly without pinning a worker thread across `.await`, while
 //! [`RocksDbWriteTxn`] runs on a lazily spawned reusable native actor bound by
@@ -24,18 +22,14 @@
 //! use ktann::api::{IndexConfig, Metric, Record, RuntimeConfig, SearchRequest};
 //! use ktann::runtime::Runtime;
 //! use ktann_rocksdb::{BackendNamespace, RocksDbBackend};
-//! use rocksdb::{ColumnFamilyDescriptor, DEFAULT_COLUMN_FAMILY_NAME, OptimisticTransactionDB, Options};
+//! use rocksdb::Options;
 //!
 //! # #[tokio::main]
 //! # async fn main() -> Result<(), Box<dyn std::error::Error>> {
 //! let dir = tempfile::tempdir()?;
 //! let mut options = Options::default();
 //! options.create_if_missing(true);
-//! ktann_rocksdb::configure_column_family(&mut options);
-//! // Column-family settings (block cache, memtable, merge operator) come from
-//! // the descriptor.
-//! let default_cf = ColumnFamilyDescriptor::new(DEFAULT_COLUMN_FAMILY_NAME, options.clone());
-//! let db = OptimisticTransactionDB::open_cf_descriptors(&options, dir.path(), [default_cf])?;
+//! let db = ktann_rocksdb::open_database(&options, dir.path())?;
 //! let backend = RocksDbBackend::new(db, BackendNamespace::new("app")?)?;
 //! let runtime = Runtime::new(backend, RuntimeConfig::default())?;
 //!
@@ -68,6 +62,6 @@ mod conflicts;
 mod observe;
 
 pub use backend::{
-    BackendNamespace, RocksDbBackend, RocksDbReadTxn, RocksDbWriteTxn, configure_column_family,
+    BackendNamespace, RocksDbBackend, RocksDbReadTxn, RocksDbWriteTxn, open_database,
 };
 pub use config::RocksDbConfig;

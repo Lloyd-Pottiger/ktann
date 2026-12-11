@@ -34,13 +34,12 @@ mod relocation;
 mod transitions;
 
 pub(crate) use discovery::{TargetUse, find_first_ready_peer};
-pub use relocation::{
-    LockedChildTargets, LockedLeafTargets, RawLeafDrainEntry, lock_ready_targets,
-    read_child_drain_candidates, read_raw_leaf_drain_candidates, relocate_child_entries,
-    relocate_raw_leaf_entries,
-};
 #[cfg(any(test, feature = "test-support"))]
-pub use relocation::{leaf_entry_for, read_routing_vector};
+pub use relocation::{LockedTargets, leaf_entry_for, read_routing_vector};
+pub use relocation::{
+    RawLeafDrainEntry, lock_ready_targets, lock_split_targets, read_child_drain_candidates,
+    read_raw_leaf_drain_candidates, relocate_child_entries, relocate_raw_leaf_entries,
+};
 #[cfg(any(test, feature = "test-support"))]
 pub use transitions::begin_merge;
 pub use transitions::{
@@ -107,8 +106,8 @@ pub(crate) fn leaf_counter_key(
 
 /// Fixture rows persisting `header` as one partition's complete authority
 /// view: its `Header` and, for a leaf, its `LeafCounter`.
-#[cfg(test)]
-pub(crate) fn header_entries(
+#[cfg(any(test, feature = "test-support"))]
+pub fn header_entries(
     index: LogicalIndexId,
     tree_key: &TreeKey,
     partition: PartitionKey,
@@ -158,48 +157,41 @@ pub(crate) async fn read_header_opt<R: LogicalReader>(
     compose_header(header, counter)
 }
 
-/// Reads the complete [`PartitionHeader`] views of `partitions` from `reader`
-/// in one batch (each `Header` with its adjacent `LeafCounter`), `None` for
-/// absent partitions.
+/// Reads the complete [`PartitionHeader`] views of `partitions` in one tree
+/// from `reader` in one batch, `None` for absent partitions.
 pub(crate) async fn read_headers<R: LogicalReader>(
     reader: &mut R,
     index: LogicalIndexId,
     tree_key: &TreeKey,
     partitions: &[PartitionKey],
 ) -> Result<Vec<Option<PartitionHeader>>> {
-    let keys: Vec<LogicalKey> = partitions
-        .iter()
-        .flat_map(|&partition| header_keys(index, tree_key, partition))
-        .collect();
-    let values = reader.batch_get(keys).await?;
-    if values.len() != partitions.len() * 2 {
-        return Err(Error::new(ErrorKind::Backend));
-    }
-    let mut values = values.into_iter();
-    let mut headers = Vec::with_capacity(partitions.len());
-    while let (Some(header), Some(counter)) = (values.next(), values.next()) {
-        headers.push(compose_header(header, counter)?);
-    }
-    Ok(headers)
+    read_views(
+        reader,
+        index,
+        partitions.iter().map(|&partition| (tree_key, partition)),
+    )
+    .await
 }
 
-/// Reads the complete [`PartitionHeader`] views of `partitions` across any
-/// trees from `reader` in one batch, `None` for absent partitions.
-pub(crate) async fn read_views<R: LogicalReader>(
+/// Reads the complete [`PartitionHeader`] views of `(tree, partition)` pairs
+/// across any trees from `reader` in one batch (each `Header` with its
+/// adjacent `LeafCounter`), `None` for absent partitions.
+pub(crate) async fn read_views<'k, R: LogicalReader>(
     reader: &mut R,
     index: LogicalIndexId,
-    partitions: &[(TreeKey, PartitionKey)],
+    partitions: impl IntoIterator<Item = (&'k TreeKey, PartitionKey)>,
 ) -> Result<Vec<Option<PartitionHeader>>> {
     let keys: Vec<LogicalKey> = partitions
-        .iter()
-        .flat_map(|(tree_key, partition)| header_keys(index, tree_key, *partition))
+        .into_iter()
+        .flat_map(|(tree_key, partition)| header_keys(index, tree_key, partition))
         .collect();
+    let expected = keys.len() / 2;
     let values = reader.batch_get(keys).await?;
-    if values.len() != partitions.len() * 2 {
+    if values.len() != expected * 2 {
         return Err(Error::new(ErrorKind::Backend));
     }
     let mut values = values.into_iter();
-    let mut views = Vec::with_capacity(partitions.len());
+    let mut views = Vec::with_capacity(expected);
     while let (Some(header), Some(counter)) = (values.next(), values.next()) {
         views.push(compose_header(header, counter)?);
     }
@@ -328,19 +320,6 @@ pub(crate) fn stage_marked_leaf_delta(
     stage_leaf_delta(mutations, index, tree_key, partition, delta)?;
     if delta.changes_count() {
         crate::storage::maintenance_hints::stage_put(mutations, index, tree_key, partition)?;
-    }
-    Ok(())
-}
-
-/// Stages point deletes of a partition's `Header` and `LeafCounter`.
-pub(crate) fn stage_header_delete(
-    mutations: &mut MutationBuilder<'_>,
-    index: LogicalIndexId,
-    tree_key: &TreeKey,
-    partition: PartitionKey,
-) -> Result<()> {
-    for key in header_keys(index, tree_key, partition) {
-        mutations.delete(key)?;
     }
     Ok(())
 }

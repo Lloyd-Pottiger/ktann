@@ -54,10 +54,22 @@ struct TrackerState {
     conflict_floor: u64,
 }
 
-/// One registered writer's snapshot; release it with [`ConflictTracker::release`].
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct WriterSnapshot {
+/// One registered writer's snapshot revision.
+///
+/// The registration keeps conflict history after `revision` retained and is
+/// released when this guard drops, whether or not the writer committed.
+/// Dropping takes the tracker lock, so drop it only on a native worker thread.
+pub(crate) struct WriterSnapshot<'tracker> {
+    tracker: &'tracker ConflictTracker,
     revision: u64,
+}
+
+impl Drop for WriterSnapshot<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.tracker.state.lock() {
+            state.release(self.revision);
+        }
+    }
 }
 
 impl ConflictTracker {
@@ -69,19 +81,18 @@ impl ConflictTracker {
 
     /// Registers a writer whose native snapshot is created by `open` under the
     /// tracker lock, returning that snapshot and the revision it observes.
-    pub(crate) fn begin<T>(&self, open: impl FnOnce() -> T) -> Result<(T, WriterSnapshot)> {
+    pub(crate) fn begin<T>(&self, open: impl FnOnce() -> T) -> Result<(T, WriterSnapshot<'_>)> {
         let mut state = self.lock()?;
         let opened = open();
         let revision = state.revision;
         *state.writers.entry(revision).or_default() += 1;
-        Ok((opened, WriterSnapshot { revision }))
-    }
-
-    /// Releases a writer that will not commit (or already committed).
-    pub(crate) fn release(&self, writer: WriterSnapshot) {
-        if let Ok(mut state) = self.state.lock() {
-            state.release(writer.revision);
-        }
+        Ok((
+            opened,
+            WriterSnapshot {
+                tracker: self,
+                revision,
+            },
+        ))
     }
 
     /// Validates `protected` against commits after `writer`'s snapshot and,
@@ -90,10 +101,10 @@ impl ConflictTracker {
     ///
     /// Returns `RetryableAbort` without calling `publish` on a conflict. A
     /// publication of unknown outcome is still recorded, so later protected
-    /// writers stay conservative. The writer is released in every case.
+    /// writers stay conservative. The caller releases `writer` by dropping it.
     pub(crate) fn commit(
         &self,
-        writer: WriterSnapshot,
+        writer: &WriterSnapshot<'_>,
         protected: &BTreeSet<Bytes>,
         written: BTreeSet<Bytes>,
         publish: impl FnOnce() -> Result<()>,
@@ -107,22 +118,19 @@ impl ConflictTracker {
                         .get(key)
                         .is_some_and(|&revision| revision > writer.revision)
                 }));
-        let result = if conflict {
-            Err(Error::new(ErrorKind::RetryableAbort))
-        } else {
-            let published = publish();
-            // A commit of unknown outcome may have applied, so its writes stay
-            // conflict evidence; a definite failure applied nothing.
-            if !published
-                .as_ref()
-                .is_err_and(|error| error.kind() != ErrorKind::CommitOutcomeUnknown)
-            {
-                state.record(written);
-            }
-            published
-        };
-        state.release(writer.revision);
-        result
+        if conflict {
+            return Err(Error::new(ErrorKind::RetryableAbort));
+        }
+        let published = publish();
+        // A commit of unknown outcome may have applied, so its writes stay
+        // conflict evidence; a definite failure applied nothing.
+        if !published
+            .as_ref()
+            .is_err_and(|error| error.kind() != ErrorKind::CommitOutcomeUnknown)
+        {
+            state.record(written);
+        }
+        published
     }
 }
 
@@ -191,8 +199,18 @@ mod tests {
         keys.iter().map(|key| Bytes::from_static(key)).collect()
     }
 
-    fn begin(tracker: &ConflictTracker) -> WriterSnapshot {
+    fn begin(tracker: &ConflictTracker) -> WriterSnapshot<'_> {
         tracker.begin(|| ()).unwrap().1
+    }
+
+    /// Commits `writer` and then releases it, as the write actor does.
+    fn commit(
+        writer: WriterSnapshot<'_>,
+        protected: &BTreeSet<Bytes>,
+        written: BTreeSet<Bytes>,
+        publish: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        writer.tracker.commit(&writer, protected, written, publish)
     }
 
     #[test]
@@ -201,22 +219,14 @@ mod tests {
         let first = begin(&tracker);
         let second = begin(&tracker);
         let third = begin(&tracker);
-        tracker
-            .commit(first, &BTreeSet::new(), keys(&[b"a", b"b"]), || Ok(()))
-            .unwrap();
+        commit(first, &BTreeSet::new(), keys(&[b"a", b"b"]), || Ok(())).unwrap();
         // Blind writes to the same key never conflict.
-        tracker
-            .commit(second, &BTreeSet::new(), keys(&[b"a"]), || Ok(()))
-            .unwrap();
-        let error = tracker
-            .commit(third, &keys(&[b"b"]), keys(&[b"c"]), || Ok(()))
-            .unwrap_err();
+        commit(second, &BTreeSet::new(), keys(&[b"a"]), || Ok(())).unwrap();
+        let error = commit(third, &keys(&[b"b"]), keys(&[b"c"]), || Ok(())).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::RetryableAbort);
         // A later snapshot observes those commits and does not conflict.
         let fourth = begin(&tracker);
-        tracker
-            .commit(fourth, &keys(&[b"a", b"b"]), keys(&[b"d"]), || Ok(()))
-            .unwrap();
+        commit(fourth, &keys(&[b"a", b"b"]), keys(&[b"d"]), || Ok(())).unwrap();
         let state = tracker.lock().unwrap();
         assert!(state.writers.is_empty());
         assert!(state.history.is_empty() && state.modified.is_empty());
@@ -229,43 +239,37 @@ mod tests {
         let unknown = begin(&tracker);
         let also_unknown = begin(&tracker);
         let reader = begin(&tracker);
-        let error = tracker
-            .commit(failed, &BTreeSet::new(), keys(&[b"a"]), || {
-                Err(Error::new(ErrorKind::Backend))
-            })
-            .unwrap_err();
+        let error = commit(failed, &BTreeSet::new(), keys(&[b"a"]), || {
+            Err(Error::new(ErrorKind::Backend))
+        })
+        .unwrap_err();
         assert_eq!(error.kind(), ErrorKind::Backend);
         // Two consecutive unknown outcomes may each have applied; neither may
         // be pruned while a writer that began before them is live.
         for (writer, key) in [(unknown, b"b" as &'static [u8]), (also_unknown, b"c")] {
-            let error = tracker
-                .commit(writer, &BTreeSet::new(), keys(&[key]), || {
-                    Err(Error::new(ErrorKind::CommitOutcomeUnknown))
-                })
-                .unwrap_err();
+            let error = commit(writer, &BTreeSet::new(), keys(&[key]), || {
+                Err(Error::new(ErrorKind::CommitOutcomeUnknown))
+            })
+            .unwrap_err();
             assert_eq!(error.kind(), ErrorKind::CommitOutcomeUnknown);
         }
         // Releasing an unrelated writer prunes history, but `reader` is live.
-        let probe = begin(&tracker);
-        tracker.release(probe);
+        drop(begin(&tracker));
         let state = tracker.lock().unwrap();
         assert!(state.modified.contains_key(&b"b"[..]) && state.modified.contains_key(&b"c"[..]));
         drop(state);
-        let error = tracker
-            .commit(reader, &keys(&[b"c"]), BTreeSet::new(), || Ok(()))
-            .unwrap_err();
+        let error = commit(reader, &keys(&[b"c"]), BTreeSet::new(), || Ok(())).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::RetryableAbort);
         // The definitely failed write applied nothing, so it conflicts with no
         // one, and later snapshots observe the unknown outcomes.
         let later = begin(&tracker);
-        tracker
-            .commit(
-                later,
-                &keys(&[b"a", b"b", b"c"]),
-                BTreeSet::new(),
-                || Ok(()),
-            )
-            .unwrap();
+        commit(
+            later,
+            &keys(&[b"a", b"b", b"c"]),
+            BTreeSet::new(),
+            || Ok(()),
+        )
+        .unwrap();
     }
 
     #[test]
@@ -277,13 +281,9 @@ mod tests {
             let written = (0..1_000)
                 .map(|index| Bytes::from(format!("{chunk}-{index}")))
                 .collect();
-            tracker
-                .commit(writer, &BTreeSet::new(), written, || Ok(()))
-                .unwrap();
+            commit(writer, &BTreeSet::new(), written, || Ok(())).unwrap();
         }
-        let error = tracker
-            .commit(old, &keys(&[b"unrelated"]), BTreeSet::new(), || Ok(()))
-            .unwrap_err();
+        let error = commit(old, &keys(&[b"unrelated"]), BTreeSet::new(), || Ok(())).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::RetryableAbort);
     }
 }

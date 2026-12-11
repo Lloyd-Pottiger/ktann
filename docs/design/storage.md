@@ -95,9 +95,8 @@ transaction is only the snapshot read-your-writes buffer: RocksDB would also
 validate written keys, so the adapter validates protected keys against its own
 bounded in-process conflict history and publishes the buffered write batch
 under one per-instance commit lock. Adds are merge operands applied by the
-merge operator `configure_column_family` installs on the default column
-family. The caller-opened database must
-expose the default column family handle; construction rejects it otherwise
+merge operator that `open_database` installs on the default column family,
+whose handle the database must expose; construction rejects it otherwise
 (`InvalidArgument`). `ReadTxn` owns an immutable native snapshot directly,
 serves `batch_get` through RocksDB's batched `MultiGet` on that handle, and
 acquires a `ReadPermit` only for each short `block_in_place` read call; `WriteTxn` holds one permit through native cleanup

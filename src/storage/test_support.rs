@@ -232,6 +232,146 @@ impl ReadOps for MockReadTxn {
     }
 }
 
+/// A write-transaction mock over a [`MockReadTxn`] snapshot that applies its
+/// writes to the same map and records protected keys, plain (unprotected)
+/// reads, written keys, and cleared ranges for conflict-set and call-shape
+/// assertions.
+#[derive(Default)]
+pub(crate) struct RecordingWriteTxn {
+    pub(crate) read: MockReadTxn,
+    /// Keys protected explicitly or by a read for update.
+    pub(crate) protected: Vec<Bytes>,
+    /// Keys read without protection, in read order.
+    pub(crate) plain_reads: Vec<Bytes>,
+    /// Keys put, deleted, or added to, in write order.
+    pub(crate) written: Vec<Bytes>,
+    /// Ranges cleared, in clear order.
+    pub(crate) cleared: Vec<KeyRange>,
+}
+
+impl RecordingWriteTxn {
+    /// Creates a recording mock over `read`.
+    pub(crate) fn new(read: MockReadTxn) -> Self {
+        Self {
+            read,
+            protected: Vec::new(),
+            plain_reads: Vec::new(),
+            written: Vec::new(),
+            cleared: Vec::new(),
+        }
+    }
+
+    /// Stores one raw row.
+    pub(crate) fn insert(&mut self, key: impl AsRef<[u8]>, value: impl AsRef<[u8]>) {
+        self.read
+            .data
+            .insert(key.as_ref().to_vec(), value.as_ref().to_vec());
+    }
+
+    /// Returns one stored row's value.
+    pub(crate) fn value(&self, key: &[u8]) -> Option<Bytes> {
+        self.read.data.get(key).cloned().map(Bytes::from)
+    }
+
+    /// Returns whether one row is stored.
+    pub(crate) fn contains(&self, key: &[u8]) -> bool {
+        self.read.data.contains_key(key)
+    }
+}
+
+impl Default for MockReadTxn {
+    fn default() -> Self {
+        Self::new([])
+    }
+}
+
+impl ReadOps for RecordingWriteTxn {
+    async fn get(&mut self, key: Bytes) -> Result<Option<Bytes>> {
+        self.plain_reads.push(key.clone());
+        self.read.get(key).await
+    }
+
+    async fn batch_get(&mut self, keys: Vec<Bytes>) -> Result<Vec<Option<Bytes>>> {
+        self.plain_reads.extend(keys.iter().cloned());
+        self.read.batch_get(keys).await
+    }
+
+    async fn scan(&mut self, range: &KeyRange, limits: ScanLimits) -> Result<ScanPage> {
+        self.read.scan(range, limits).await
+    }
+
+    async fn batch_scan(
+        &mut self,
+        ranges: &[KeyRange],
+        limits: ScanLimits,
+    ) -> Result<Vec<ScanPage>> {
+        self.read.batch_scan(ranges, limits).await
+    }
+}
+
+impl WriteTxn for RecordingWriteTxn {
+    fn protect(&mut self, keys: &[Bytes]) -> Result<()> {
+        self.protected.extend(keys.iter().cloned());
+        Ok(())
+    }
+
+    async fn get_for_update(&mut self, key: Bytes) -> Result<Option<Bytes>> {
+        self.protected.push(key.clone());
+        self.read.get(key).await
+    }
+
+    async fn batch_get_for_update(&mut self, keys: Vec<Bytes>) -> Result<Vec<Option<Bytes>>> {
+        self.protected.extend(keys.iter().cloned());
+        self.read.batch_get(keys).await
+    }
+
+    async fn put(&mut self, key: Bytes, value: Bytes) -> Result<()> {
+        self.batch_mutate(vec![Mutation::Put { key, value }]).await
+    }
+
+    async fn delete(&mut self, key: Bytes) -> Result<()> {
+        self.batch_mutate(vec![Mutation::Delete { key }]).await
+    }
+
+    async fn batch_mutate(&mut self, mutations: Vec<Mutation>) -> Result<()> {
+        for mutation in mutations {
+            match mutation {
+                Mutation::Put { key, value } => {
+                    self.written.push(key.clone());
+                    self.insert(key, value);
+                }
+                Mutation::Delete { key } => {
+                    self.read.data.remove(key.as_ref());
+                    self.written.push(key);
+                }
+                Mutation::Add { key, operand } => {
+                    let sum = super::backend::add_le(
+                        self.read.data.get(key.as_ref()).map(Vec::as_slice),
+                        &operand,
+                    );
+                    self.written.push(key.clone());
+                    self.insert(key, sum);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn clear_range(&mut self, range: &KeyRange) -> Result<()> {
+        self.cleared.push(range.clone());
+        self.read
+            .data
+            .retain(|key, _| key.as_slice() < range.start() || key.as_slice() >= range.end());
+        Ok(())
+    }
+
+    async fn commit_with(self, start: CommitStart) -> Result<()> {
+        start.begin()
+    }
+
+    async fn rollback(self) {}
+}
+
 /// A backend whose every transaction operation fails, shared by runtime
 /// admission and worker-hygiene unit tests.
 pub(crate) struct FailingBackend;

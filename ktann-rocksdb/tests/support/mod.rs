@@ -11,9 +11,7 @@ use std::path::Path;
 
 use bytes::Bytes;
 use ktann::storage::keys::KeyRange;
-use rocksdb::{
-    ColumnFamilyDescriptor, DEFAULT_COLUMN_FAMILY_NAME, OptimisticTransactionDB, Options,
-};
+use rocksdb::{OptimisticTransactionDB, Options};
 
 /// Builds a static key or value fixture.
 pub fn key(value: &'static [u8]) -> Bytes {
@@ -32,11 +30,7 @@ pub fn open_database(path: &Path) -> OptimisticTransactionDB {
     open_database_with(path, &options)
 }
 
-/// Opens one database at `path` with an explicit default column family
-/// configured by `options`, as `RocksDbBackend` requires.
+/// Opens one database at `path` configured by `options`.
 pub fn open_database_with(path: &Path, options: &Options) -> OptimisticTransactionDB {
-    let mut cf_options = options.clone();
-    ktann_rocksdb::configure_column_family(&mut cf_options);
-    let default_cf = ColumnFamilyDescriptor::new(DEFAULT_COLUMN_FAMILY_NAME, cf_options);
-    OptimisticTransactionDB::open_cf_descriptors(options, path, [default_cf]).expect("open RocksDB")
+    ktann_rocksdb::open_database(options, path).expect("open RocksDB")
 }

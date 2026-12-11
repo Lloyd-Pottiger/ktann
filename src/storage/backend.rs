@@ -469,7 +469,6 @@ fn scan_successor(key: &[u8], max_key_bytes: usize) -> Vec<u8> {
 /// Batches carry puts, deletes, and adds that take effect in input order.
 /// `Debug` is redacted because keys and values may carry sensitive bytes.
 #[derive(Clone, Eq, PartialEq)]
-#[non_exhaustive]
 pub enum Mutation {
     /// Writes or replaces `key` with `value`.
     Put {
@@ -519,32 +518,40 @@ impl fmt::Debug for Mutation {
 pub fn add_le(existing: Option<&[u8]>, operand: &[u8]) -> Bytes {
     let existing = existing.unwrap_or_default();
     let mut sum = Vec::with_capacity(operand.len());
-    let mut carry = 0_u16;
-    for (index, &addend) in operand.iter().enumerate() {
-        let total =
-            u16::from(existing.get(index).copied().unwrap_or(0)) + u16::from(addend) + carry;
-        sum.push(total.to_le_bytes()[0]);
-        carry = total >> 8;
-    }
+    sum.extend_from_slice(&existing[..existing.len().min(operand.len())]);
+    add_le_assign(&mut sum, operand);
     Bytes::from(sum)
 }
 
+/// Replaces `value` in place with [`add_le`]`(Some(value), operand)`.
+///
+/// Adapters that fold many operands into one buffer use this to avoid
+/// allocating per operand.
+pub fn add_le_assign(value: &mut Vec<u8>, operand: &[u8]) {
+    value.resize(operand.len(), 0);
+    let mut carry = 0_u16;
+    for (byte, &addend) in value.iter_mut().zip(operand) {
+        let total = u16::from(*byte) + u16::from(addend) + carry;
+        *byte = total.to_le_bytes()[0];
+        carry = total >> 8;
+    }
+}
+
 /// The operation of one [`PreparedMutation`].
-#[derive(Clone, Copy, Debug)]
-pub enum MutationOp<'a> {
+#[derive(Clone)]
+pub enum MutationOp {
     /// Writes the value.
-    Put(&'a [u8]),
+    Put(Bytes),
     /// Deletes the key.
     Delete,
     /// Adds the little-endian operand ([`Mutation::Add`]).
-    Add(&'a [u8]),
+    Add(Bytes),
 }
 
 /// A point write with a validated value and an adapter-encoded physical key.
 pub struct PreparedMutation {
     key: Bytes,
-    value: Option<Bytes>,
-    add: bool,
+    op: MutationOp,
 }
 
 impl PreparedMutation {
@@ -555,21 +562,19 @@ impl PreparedMutation {
         max_value_bytes: usize,
         encode_key: impl FnOnce(&[u8]) -> Result<Bytes>,
     ) -> Result<Self> {
-        let (key, value, add) = match mutation {
-            Mutation::Put { key, value } => (key, Some(value), false),
-            Mutation::Delete { key } => (key, None, false),
-            Mutation::Add { key, operand } => (key, Some(operand), true),
+        let (key, op) = match mutation {
+            Mutation::Put { key, value } => (key, MutationOp::Put(value)),
+            Mutation::Delete { key } => (key, MutationOp::Delete),
+            Mutation::Add { key, operand } => (key, MutationOp::Add(operand)),
         };
-        if value
-            .as_ref()
-            .is_some_and(|value| value.len() > max_value_bytes)
+        if let MutationOp::Put(value) | MutationOp::Add(value) = &op
+            && value.len() > max_value_bytes
         {
             return Err(Error::new(ErrorKind::LimitExceeded));
         }
         Ok(Self {
             key: encode_key(&key)?,
-            value,
-            add,
+            op,
         })
     }
 
@@ -592,25 +597,26 @@ impl PreparedMutation {
     }
 
     /// Physical key passed to the native transaction.
-    pub fn key(&self) -> &[u8] {
+    #[must_use]
+    pub fn key(&self) -> &Bytes {
         &self.key
     }
 
     /// The operation to apply at [`key`](Self::key).
     #[must_use]
-    pub fn op(&self) -> MutationOp<'_> {
-        match (&self.value, self.add) {
-            (Some(value), false) => MutationOp::Put(value),
-            (Some(operand), true) => MutationOp::Add(operand),
-            (None, _) => MutationOp::Delete,
-        }
+    pub fn op(&self) -> &MutationOp {
+        &self.op
     }
 
     /// Physical key and value bytes charged to the transaction.
     pub fn charged_bytes(&self) -> Result<usize> {
+        let value_bytes = match &self.op {
+            MutationOp::Put(value) | MutationOp::Add(value) => value.len(),
+            MutationOp::Delete => 0,
+        };
         self.key
             .len()
-            .checked_add(self.value.as_ref().map_or(0, Bytes::len))
+            .checked_add(value_bytes)
             .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))
     }
 }

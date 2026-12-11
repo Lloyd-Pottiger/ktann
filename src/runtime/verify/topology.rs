@@ -921,7 +921,10 @@ fn split_targets(transition: PartitionTransition) -> Option<(PartitionKey, Parti
 fn centroid_fingerprint(model: &PartitionCentroid) -> [u8; 16] {
     let mut hash = Xxh3::with_seed(CENTROID_FINGERPRINT_SEED);
     hash.update(&model.dispersion().to_bits().to_le_bytes());
-    hash.update(model.code().as_bytes());
+    model
+        .code()
+        .code_ref()
+        .for_each_wire_chunk(|chunk| hash.update(chunk));
     hash.digest128().to_le_bytes()
 }
 

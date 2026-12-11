@@ -1,5 +1,6 @@
 //! Shared builders for index/tree fixtures and typed transactions in tests.
 
+use bytes::Bytes;
 use ktann::api::{
     DataType, FieldId, FieldSchema, IndexConfig, IndexName, LogicalIndexId, Metric, PartitionKey,
     Value,
@@ -7,28 +8,33 @@ use ktann::api::{
 use ktann::storage::backend::Backend;
 use ktann::storage::keys::{LogicalKey, TreeKey};
 use ktann::storage::values::{
-    IndexIdAllocator, IndexLifecycle, IndexManifest, IndexNameEntry, PartitionHeader,
-    PersistentValue, StoredHeader,
+    IndexIdAllocator, IndexLifecycle, IndexManifest, IndexNameEntry, PersistentValue, StoredHeader,
 };
 use ktann::storage::{ReadLogicalTxn, WriteLogicalTxn, topology, tree_manifest};
 
 use super::MemoryBackend;
 
-/// The persisted entries of one complete partition view: its `Header` and,
-/// for a leaf, its `LeafCounter`.
-pub fn header_entries(
-    index: LogicalIndexId,
-    key: &TreeKey,
-    partition: PartitionKey,
-    header: PartitionHeader,
-) -> Vec<(LogicalKey, PersistentValue)> {
-    let [header_key, counter_key] = topology::header_keys(index, key, partition);
-    let (stored, counter) = header.into_stored();
-    let mut entries = vec![(header_key, PersistentValue::PartitionHeader(stored))];
-    if let Some(counter) = counter {
-        entries.push((counter_key, PersistentValue::LeafCounter(counter)));
+pub use ktann::storage::topology::header_entries;
+
+/// One owned raw leaf drain move for fixtures that stage relocation by hand;
+/// [`Self::entry`] lends it as the borrowed form relocation consumes.
+pub struct LeafMove {
+    pub record_id: Bytes,
+    pub raw_leaf_entry: Bytes,
+    pub target: PartitionKey,
+    pub routing: Box<[f32]>,
+}
+
+impl LeafMove {
+    /// Borrows this move as a relocation entry.
+    pub fn entry(&self) -> topology::RawLeafDrainEntry<'_> {
+        topology::RawLeafDrainEntry {
+            record_id: self.record_id.clone(),
+            raw_leaf_entry: self.raw_leaf_entry.clone(),
+            target: self.target,
+            routing: &self.routing,
+        }
     }
-    entries
 }
 
 /// Adds a `LeafCounter` for every leaf `Header` in `entries` that lacks one,

@@ -35,9 +35,9 @@ use crate::storage::{PartitionMetaKey, PartitionMetaKind, ReadLogicalTxn};
 
 use super::cache::graph::GraphBatch;
 use super::cache::{
-    BODY_PREFETCH_BATCH, BODY_PREFETCH_MAX_BYTES, BodyEntries, BodyKind, BodyRequest, BodyScan,
-    CacheKeyRef, CachedBody, CachedSynopsisInstall, PartitionCache, PartitionKind,
-    estimated_body_bytes, load_bodies_lockstep,
+    BODY_PREFETCH_BATCH, BODY_PREFETCH_MAX_BYTES, BODY_SCAN_LIMITS, BodyEntries, BodyRequest,
+    BodyScan, CacheKeyRef, CachedBody, CachedSynopsisInstall, PartitionCache, PartitionKind,
+    load_bodies_lockstep,
 };
 #[cfg(test)]
 use super::candidates::LeafCandidate;
@@ -697,9 +697,10 @@ impl Traversal<'_> {
         }
         let mut loaded = load_bodies_lockstep(
             txn,
-            context.cache,
             context.manifest,
             std::mem::take(&mut wave.misses),
+            Some(context.cache),
+            BODY_SCAN_LIMITS,
             &|| context.execution.checkpoint(),
         )
         .await?
@@ -720,9 +721,13 @@ impl Traversal<'_> {
 
     /// Visits a cache hit immediately when no misses are queued, or stages the
     /// item into `wave` and flushes whenever batch count or byte limits fill.
+    ///
+    /// `cached` is the item's `PartitionCache::lookup_batch` result: a body at
+    /// the request's `cache_epoch` is a hit, and an older internal body rides
+    /// along with the miss for `ChildDelta` catch-up.
     #[expect(
         clippy::too_many_arguments,
-        reason = "wave staging binds txn, context, prepared slice, wave state, item, hit, body request, kind, and coop budget"
+        reason = "wave staging binds txn, context, prepared slice, wave state, item, cached body, body request, and coop budget"
     )]
     async fn push_wave_item<'a, T: ReadOps>(
         &mut self,
@@ -731,22 +736,24 @@ impl Traversal<'_> {
         prepared: &[PreparedVisit<'a>],
         wave: &mut PendingWave,
         item: WaveItem,
-        hit: Option<Arc<CachedBody>>,
+        cached: Option<Arc<CachedBody>>,
         request: BodyRequest<'_>,
-        kind: BodyKind,
         coop: &mut CoopBudget,
     ) -> Result<()> {
-        if let Some(body) = hit {
-            if wave.entries.is_empty() {
-                self.visit_wave_item(context, prepared, item, &body, coop)
-                    .await?;
-            } else {
-                wave.entries.push((item, Some(body)));
+        let stale = match cached {
+            Some(body) if body.epoch() == request.header.cache_epoch() => {
+                if wave.entries.is_empty() {
+                    self.visit_wave_item(context, prepared, item, &body, coop)
+                        .await?;
+                } else {
+                    wave.entries.push((item, Some(body)));
+                }
+                return Ok(());
             }
-            return Ok(());
-        }
-        let scan = BodyScan::new(context.manifest, &request, kind)?;
-        let estimated = estimated_body_bytes(request.header, context.manifest.config().dimension());
+            stale => stale,
+        };
+        let scan = BodyScan::new(context.manifest, &request, stale)?;
+        let estimated = scan.estimated_bytes();
         if wave.needs_flush_before(estimated) {
             self.flush_wave(txn, context, prepared, wave, coop).await?;
         }
@@ -790,10 +797,12 @@ impl Traversal<'_> {
                 )
             })
             .collect();
-        let cached = context.cache.lookup_batch(&lookup_keys);
+        let cached = context
+            .cache
+            .lookup_batch(lookup_keys.len(), |i| lookup_keys[i]);
         let mut wave = PendingWave::new(context.execution.working_byte_limit());
 
-        for (parent, hit) in parents.into_iter().zip(cached) {
+        for (parent, cached) in parents.into_iter().zip(cached) {
             context.execution.checkpoint()?;
             let header = parent.header;
             let request = BodyRequest {
@@ -807,9 +816,8 @@ impl Traversal<'_> {
                 &[],
                 &mut wave,
                 WaveItem::Fallback(parent, remaining),
-                hit,
+                cached,
                 request,
-                BodyKind::Internal,
                 coop,
             )
             .await?;
@@ -861,7 +869,10 @@ impl Traversal<'_> {
                 )
             })
             .collect();
-        let mut cached_hits = context.cache.lookup_batch(&lookup_keys).into_iter();
+        let mut cached = context
+            .cache
+            .lookup_batch(lookup_keys.len(), |i| lookup_keys[i])
+            .into_iter();
 
         let mut graph_batch = None;
         let mut max_graph_nodes = 0_usize;
@@ -933,9 +944,8 @@ impl Traversal<'_> {
                 &prepared,
                 &mut wave,
                 WaveItem::Prepared(pos),
-                cached_hits.next().flatten(),
+                cached.next().flatten(),
                 request,
-                BodyKind::from_level(visit.header.level()),
                 coop,
             )
             .await?;
@@ -1101,20 +1111,13 @@ impl Traversal<'_> {
                 )
                 .await
         } else {
-            let leaf_ref = Some(LeafRef {
+            let leaf_ref = LeafRef {
                 tree: visit.entry.tree,
                 partition: visit.entry.partition,
                 epoch: visit.header.cache_epoch(),
-            });
-            self.scan_leaf(
-                context,
-                visit.entry.tree,
-                leaf_ref,
-                body,
-                visit.predicate,
-                coop,
-            )
-            .await?;
+            };
+            self.scan_leaf(context, leaf_ref, body, visit.predicate, coop)
+                .await?;
             #[cfg(feature = "benchmark")]
             if let Some(observer) = self._on_leaf.as_deref_mut() {
                 observer(visit.entry.partition);
@@ -1129,8 +1132,7 @@ impl Traversal<'_> {
     async fn scan_leaf(
         &mut self,
         context: &VisitContext<'_>,
-        tree: u32,
-        leaf_ref: Option<LeafRef>,
+        leaf_ref: LeafRef,
         body: &CachedBody,
         predicate: Option<&CompiledPredicate>,
         coop: &mut CoopBudget,
@@ -1167,7 +1169,7 @@ impl Traversal<'_> {
         }
         // Count exact eligibility, not admission to the bounded rough pool.
         // A far leaf with matches still satisfies one unit of search effort.
-        self.frontier.record_effective_leaf(tree);
+        self.frontier.record_effective_leaf(leaf_ref.tree);
         let eligible = (eligible_count < entry_count).then_some(self.eligible_scratch.as_slice());
         self.candidates
             .push_leaf(leaf, context.query, eligible, leaf_ref, coop, &|| {

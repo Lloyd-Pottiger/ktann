@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 
-use crate::api::{Error, ErrorKind, PartitionKey, Result};
+use crate::api::{Error, ErrorKind, LocalGraphConfig, PartitionKey, Result};
 use crate::search::cache::InternalBody;
 use crate::search::local_hnsw::{
     GraphMemoryModel,
@@ -20,9 +20,7 @@ use crate::search::local_hnsw::{
 use crate::search::numeric::VectorKernel;
 use crate::storage::backend::HardLimits;
 use crate::storage::keys::{LogicalKey, TreeKey};
-use crate::storage::values::{
-    IndexManifest, PartitionHeader, PersistentValue, ValueCodec, eligible_for_persisted_graph,
-};
+use crate::storage::values::{IndexManifest, PartitionHeader, PersistentValue, ValueCodec};
 
 use super::lock_mutex;
 use super::sharded::encode_kv;
@@ -111,8 +109,10 @@ impl Drop for GraphMemoryPermit<'_> {
 }
 
 /// Builds and streams one internal partition's local HNSW graph directly into encoded
-/// `(key, value)` KV bytes when configured and `entry_count >= GRAPH_MIN_NODES`.
+/// `(key, value)` KV bytes.
 ///
+/// The caller decides graph eligibility and passes the index's `local_graph`
+/// configuration; `header` and `children` consistency is validated by the graph builder.
 /// Operates directly on the final contiguous SoA [`InternalBody`] without
 /// serializing and re-decoding intermediate partition KV bytes or materializing
 /// `Vec<ChildEntry>`, reserving working memory dynamically from `budget` via
@@ -120,11 +120,12 @@ impl Drop for GraphMemoryPermit<'_> {
 /// stays within `graph_memory_bytes`.
 #[expect(
     clippy::too_many_arguments,
-    reason = "internal graph construction takes manifest, kernel, partition identity, children, shared budget, limits, cancellation check, and KV sink"
+    reason = "internal graph construction takes manifest, kernel, graph configuration, partition identity, children, shared budget, limits, cancellation check, and KV sink"
 )]
 pub(crate) fn build_internal_graph(
     index: &IndexManifest,
     kernel: &VectorKernel,
+    local_graph: LocalGraphConfig,
     tree_key: &TreeKey,
     partition: PartitionKey,
     header: PartitionHeader,
@@ -134,21 +135,7 @@ pub(crate) fn build_internal_graph(
     check: &(dyn Fn() -> Result<()> + Sync),
     mut emit: impl FnMut((Bytes, Bytes)),
 ) -> Result<()> {
-    let Some(local_graph) = index.config().local_graph() else {
-        return Ok(());
-    };
-    if header.level() <= 1 {
-        return Ok(());
-    }
-    if children.len() != header.entry_count() as usize {
-        return Err(Error::new(ErrorKind::Corruption));
-    }
-    if !eligible_for_persisted_graph(header.level(), header.entry_count()) {
-        return Ok(());
-    }
-    if children.len() > index.config().max_internal_partition_entries() as usize
-        || children.dimension() != kernel.dimension()
-    {
+    if children.len() > index.config().max_internal_partition_entries() as usize {
         return Err(Error::invalid_argument());
     }
     let model = GraphMemoryModel::new(

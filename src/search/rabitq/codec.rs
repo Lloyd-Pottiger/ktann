@@ -1,5 +1,5 @@
-//! Canonical absolute contiguous `i8` RaBitQ encoding, used for leaf
-//! encoding centers.
+//! Canonical absolute contiguous `i8` RaBitQ encoding of routing centroids
+//! and leaf encoding centers.
 //!
 //! Layout:
 //! - bytes `0..4`: `scale` (`f32` little-endian, finite, non-negative, `+0.0` canonical)
@@ -9,8 +9,6 @@
 //! Raw code byte `0x80` (`i8::MIN = -128`) is rejected fail-closed on decode,
 //! preserving symmetric signed magnitudes `0..=127` and overflow-free `i32`
 //! dot accumulation up to [`MAX_DIMENSION`].
-
-use bytes::Bytes;
 
 use crate::api::{Error, ErrorKind, MAX_DIMENSION, Result};
 
@@ -29,11 +27,11 @@ const FORBIDDEN_CODE_BYTE: u8 = i8::MIN as u8;
 // 127^2 * 16,384 = 264,257,536 < i32::MAX.
 const _: () = assert!(127_u64 * 127 * MAX_DIMENSION as u64 <= i32::MAX as u64);
 
-/// Encodes a finite vector into a single buffer as canonical contiguous `i8`
-/// RaBitQ codes with least-squares scale and exact integer squared norm.
-pub(super) fn quantize(vector: &[f32]) -> Result<Bytes> {
-    let dimension = vector.len();
-    let encoded_len = encoded_len(dimension)?;
+/// Quantizes a finite vector into canonical contiguous `i8` RaBitQ codes with
+/// least-squares scale and exact integer squared norm. The result satisfies
+/// every [`validate`] rule by construction.
+pub(super) fn quantize(vector: &[f32]) -> Result<(CodeHeader, Box<[i8]>)> {
+    encoded_len(vector.len())?;
 
     let mut max_abs = 0.0_f32;
     for &component in vector {
@@ -42,17 +40,20 @@ pub(super) fn quantize(vector: &[f32]) -> Result<Bytes> {
         }
         max_abs = max_abs.max(component.abs());
     }
+    let mut codes = Vec::new();
+    codes
+        .try_reserve_exact(vector.len())
+        .map_err(|error| Error::with_source(ErrorKind::LimitExceeded, error))?;
+    let zero = CodeHeader {
+        scale: 0.0,
+        code_norm_squared: 0,
+    };
     if max_abs == 0.0 {
-        return zero_code(encoded_len);
+        codes.resize(vector.len(), 0);
+        return Ok((zero, codes.into_boxed_slice()));
     }
 
     let step = f64::from(max_abs) / f64::from(MAX_MAGNITUDE);
-    let mut encoded = Vec::new();
-    encoded
-        .try_reserve_exact(encoded_len)
-        .map_err(|error| Error::with_source(ErrorKind::LimitExceeded, error))?;
-    encoded.resize(HEADER_BYTES, 0);
-
     let mut code_norm_squared = 0_u32;
     let mut numerator = 0.0_f64;
     for &component in vector {
@@ -64,14 +65,14 @@ pub(super) fn quantize(vector: &[f32]) -> Result<Bytes> {
         } else {
             magnitude as i8
         };
-        encoded.push(code as u8);
+        codes.push(code);
         numerator += f64::from(component) * f64::from(code);
         let mag = u32::from(magnitude);
         code_norm_squared += mag * mag;
     }
 
     if code_norm_squared == 0 {
-        return Ok(Bytes::from(encoded));
+        return Ok((zero, codes.into_boxed_slice()));
     }
 
     let exact_scale = (numerator / f64::from(code_norm_squared)).max(0.0);
@@ -80,10 +81,13 @@ pub(super) fn quantize(vector: &[f32]) -> Result<Bytes> {
         return Err(Error::invalid_argument());
     }
     let scale = if raw_scale == 0.0 { 0.0 } else { raw_scale };
-
-    encoded[0..4].copy_from_slice(&scale.to_bits().to_le_bytes());
-    encoded[4..8].copy_from_slice(&code_norm_squared.to_le_bytes());
-    Ok(Bytes::from(encoded))
+    Ok((
+        CodeHeader {
+            scale,
+            code_norm_squared,
+        },
+        codes.into_boxed_slice(),
+    ))
 }
 
 /// Validates a persistent contiguous `i8` RaBitQ payload and appends its
@@ -144,15 +148,6 @@ pub(super) fn validate(encoded: &[u8], dimension: usize) -> Result<CodeHeader> {
     }
 
     Ok(header)
-}
-
-fn zero_code(encoded_len: usize) -> Result<Bytes> {
-    let mut bytes = Vec::new();
-    bytes
-        .try_reserve_exact(encoded_len)
-        .map_err(|error| Error::with_source(ErrorKind::LimitExceeded, error))?;
-    bytes.resize(encoded_len, 0);
-    Ok(Bytes::from(bytes))
 }
 
 fn canonical_nonnegative(value: f32) -> bool {

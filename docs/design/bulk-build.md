@@ -83,14 +83,15 @@ computes:
     selection over the sample, avoiding outlier-heavy $D^2$ seeds) and
     fixed-order eight-chain non-FMA `f32` Lloyd passes with exact `f64`
     centroid updates, failing closed to `f64` if magnitudes exceed safe `f32`
-    bounds. When `k > 64`, two additional global Lloyd passes refine the
-    hierarchical centers across super-buckets (super-centers sample 64 rows
-    per center).
+    bounds. When `k > 64`, centers are trained hierarchically per
+    super-bucket (super-centers sample 64 rows per center), then two global
+    Lloyd passes refine them across super-buckets: exact over all centers for
+    `k <= 512`, and by probing each row's nearest super-buckets for larger `k`.
   - Non-final Lloyd rounds apply deterministic donor-split revival to empty
     and starved clusters (`count < max(2, floor(0.2 * n / k))` when
     `n >= 2 * k`, otherwise only empty clusters), splitting dense donors
     (`count >= 2 * threshold`) by an exact `1 ± 2^-7` perturbation. In the
-    hierarchical global passes, donors come only from the target's own
+    bucket-probing global passes, donors come only from the target's own
     super-bucket so revived centers stay reachable by bucket-probing
     assignment. The final Lloyd round never revives, so every non-empty
     returned centroid is an exact `f64` mean.
@@ -161,12 +162,12 @@ shard boundaries regardless of local `memory_bytes`.
      emits `TreeManifest` and internal partition keys (`Header` with exact
      `parent_hint`, `ChildEntry`, and graph records; no `State` or steady-state
      `Centroid` keys).
-   - *Leaves (`32`)*: computes contiguous `i8` `RaBitQ` codes inline (and
-     non-Tree-Key `PartitionSynopsis` when tracked), emits leaf `Header` (with
-     exact `parent_hint`), `LeafCounter` (exact count), optional `Synopsis`,
-     and `LeafEntry` keys in
-     ascending `(tree_key, partition_key)` order, and reclaims final shard
-     state.
+   - *Leaves (`32`)*: quantizes each leaf centroid once into its
+     `LeafCenter`, computes center-relative 1-bit sign `RaBitQ` codes inline
+     (and non-Tree-Key `PartitionSynopsis` when tracked), emits leaf `Header`
+     (with exact `parent_hint`), `LeafCounter` (exact count), optional
+     `Synopsis`, `LeafCenter`, and `LeafEntry` keys in ascending
+     `(tree_key, partition_key)` order, and reclaims final shard state.
 
 ### 3.3 Transaction sizing and fenced pipelining
 
@@ -211,7 +212,7 @@ Publication supports two paths:
    - Transitions `BuildState` to `Validating` and zeroes `writer_token`.
    - Collaboratively scans all `STAGE_VALIDATE (40)` slices across
      `serving_data_range(id)` using short-lived snapshots rotated every `4 MiB`
-     or `2 s`, validates all 10 legal serving `LogicalKey` variants, and
+     or `2 s`, rejects any key that is not a legal serving `LogicalKey` variant, and
      accumulates exact counts and SHA-512 `LtHash::from_kv` (missing, extra,
      malformed, or altered bytes fail closed as `Corruption`).
    - Once slices match `total_entries` and `expected_kv_lthash`, atomically

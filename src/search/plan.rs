@@ -11,9 +11,9 @@
 //! When every DNF branch resolves to a complete exact Tree Key, planning emits
 //! [`TreeKeyPlan::ExactKeys`] and enumeration uses point `get` or bounded
 //! `batch_get`. Otherwise planning emits ordered disjoint directory ranges and
-//! enumeration uses `scan_raw_validated` (single range) or bounded
-//! `batch_scan_raw_validated` waves (multi-range). Non-mixed filters reuse a
-//! single `TreePredicates::Shared` residual without per-tree AST cloning.
+//! enumeration reads first pages in bounded `batch_scan_raw_validated` waves
+//! and continues each range with `scan_raw_validated`. Non-mixed filters reuse
+//! a single `TreePredicates::Shared` residual without per-tree AST cloning.
 
 use std::borrow::Cow;
 use std::cmp::Ordering;
@@ -413,9 +413,10 @@ enum EnumFilterMode {
 /// - [`TreeKeyPlan::ExactKeys`] resolves exact Tree Manifests via adaptive
 ///   bounded `batch_get` chunks,
 ///   counting only present decoded `TreeManifest`s against `budget`.
-/// - [`TreeKeyPlan::Ranges`] uses `scan_raw_validated` (single range) or
-///   bounded `batch_scan_raw_validated` waves (multi-range) in canonical order,
-///   charging every present decoded directory key against `budget`.
+/// - [`TreeKeyPlan::Ranges`] reads first pages in bounded
+///   `batch_scan_raw_validated` waves and continuation pages with
+///   `scan_raw_validated` in canonical order, charging every present decoded
+///   directory key against `budget`.
 pub(crate) async fn enumerate_tree_keys<'a, T: ReadOps>(
     txn: &mut ReadLogicalTxn<'_, T>,
     manifest: &IndexManifest,

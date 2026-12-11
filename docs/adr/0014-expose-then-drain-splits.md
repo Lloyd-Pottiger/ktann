@@ -5,7 +5,7 @@ over-maximum `Ready` source outside write locks and reserves two never-reused
 target identities from the process-local key pool before opening a write
 transaction.
 
-For cold and warm level-1 leaves (`level == 1`), `split_leaf_atomic` commits the
+For cold and warm level-1 leaves (`level == 1`), `split_or_expose` commits the
 entire split in a single write transaction whenever the source's Leaf Counter
 `cache_epoch` is unchanged since the read snapshot and the full mutation set
 fits the transaction's admission budget. Because every membership change to a

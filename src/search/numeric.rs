@@ -14,7 +14,7 @@ use std::sync::Arc;
 use crate::api::{Error, ErrorKind, MAX_DIMENSION, Metric, Result};
 use crate::storage::values::PartitionCentroid;
 
-use super::rabitq::{CentroidQuery, CodeRef, code_distance};
+use super::rabitq::{CentroidQuery, CodeRef};
 use super::rotation::Rotation;
 
 // Prove the simultaneous preprocessing vector and compact index metadata fit usize.
@@ -110,14 +110,6 @@ impl MetricKernel {
     #[inline]
     pub(crate) fn placement_distance_code(self, query: &CentroidQuery, code: CodeRef<'_>) -> f64 {
         query.distance(matches!(self.clustering_metric(), Metric::L2), code)
-    }
-
-    /// Distance between two persisted centroid codes under `metric`'s
-    /// routing convention (squared Euclidean for `L2`, negated dot product
-    /// otherwise).
-    #[inline]
-    pub(crate) fn code_distance(metric: Metric, left: CodeRef<'_>, right: CodeRef<'_>) -> f64 {
-        code_distance(matches!(metric, Metric::L2), left, right)
     }
 
     /// Scores one validated finite vector pair directly in fixed eight-chain
@@ -409,11 +401,6 @@ fn reduce_f32_8(s0: [f32; 4], s1: [f32; 4]) -> f32 {
     ((s0[0] + s0[1]) + (s0[2] + s0[3])) + ((s1[0] + s1[1]) + (s1[2] + s1[3]))
 }
 
-#[inline(always)]
-fn reduce_f64_8(s0: [f64; 4], s1: [f64; 4]) -> f64 {
-    ((s0[0] + s0[1]) + (s0[2] + s0[3])) + ((s1[0] + s1[1]) + (s1[2] + s1[3]))
-}
-
 /// Scores one validated pair under `metric` in ADR 0031's fixed eight-chain
 /// non-FMA `f32` order (structured as two contiguous `[f32; 4]` accumulators
 /// so LLVM emits clean 4-lane SIMD for both L2 and dot products), falling back
@@ -649,11 +636,8 @@ fn cosine_f64_8(
 }
 
 #[inline(always)]
-fn reduce_lanes(lanes: [f64; 8]) -> f64 {
-    reduce_f64_8(
-        [lanes[0], lanes[1], lanes[2], lanes[3]],
-        [lanes[4], lanes[5], lanes[6], lanes[7]],
-    )
+fn reduce_lanes(l: [f64; 8]) -> f64 {
+    ((l[0] + l[1]) + (l[2] + l[3])) + ((l[4] + l[5]) + (l[6] + l[7]))
 }
 
 /// Scores one validated pair under `metric` using fixed eight-chain non-FMA

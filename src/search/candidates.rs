@@ -58,7 +58,7 @@ pub(crate) struct LeafRef {
 pub(crate) struct LeafCandidate {
     record_id: Bytes,
     rough: f64,
-    leaf_ref: Option<LeafRef>,
+    leaf_ref: LeafRef,
 }
 
 impl LeafCandidate {
@@ -77,33 +77,20 @@ impl LeafCandidate {
         std::mem::take(&mut self.record_id)
     }
 
-    /// Returns the leaf `(tree, partition, cache_epoch)` provenance of a
-    /// candidate scanned from a leaf.
-    pub(crate) const fn leaf_ref(&self) -> Option<LeafRef> {
+    /// Returns the `(tree, partition, cache_epoch)` provenance of the leaf
+    /// the candidate was scanned from.
+    pub(crate) const fn leaf_ref(&self) -> LeafRef {
         self.leaf_ref
     }
 
-    /// Constructs a standalone candidate without leaf provenance for
-    /// rerank and selection tests.
+    /// Constructs a standalone candidate for rerank tests.
     #[cfg(test)]
-    pub(crate) fn from_test(record_id: Bytes, rough: f64) -> Self {
+    pub(crate) fn from_test(record_id: Bytes, rough: f64, leaf_ref: LeafRef) -> Self {
         debug_assert!(!rough.is_nan());
         Self {
             record_id,
             rough,
-            leaf_ref: None,
-        }
-    }
-
-    /// Constructs a standalone candidate carrying leaf provenance for
-    /// record-cache rerank tests.
-    #[cfg(test)]
-    pub(crate) fn from_test_leaf(record_id: Bytes, rough: f64, leaf_ref: LeafRef) -> Self {
-        debug_assert!(!rough.is_nan());
-        Self {
-            record_id,
-            rough,
-            leaf_ref: Some(leaf_ref),
+            leaf_ref,
         }
     }
 }
@@ -162,7 +149,7 @@ struct Pending {
     id_start: u32,
     id_len: u16,
     rough: f64,
-    leaf_ref: Option<LeafRef>,
+    leaf_ref: LeafRef,
 }
 
 impl Pending {
@@ -292,7 +279,7 @@ impl GlobalCandidatePool {
         leaf: &LeafBody,
         query: &RaBitQQuery,
         eligible: Option<&[u64]>,
-        leaf_ref: Option<LeafRef>,
+        leaf_ref: LeafRef,
         coop: &mut CoopBudget,
         check: &(impl Fn() -> Result<()> + Sync),
     ) -> Result<()> {
@@ -302,7 +289,7 @@ impl GlobalCandidatePool {
             return Err(Error::new(ErrorKind::Corruption));
         }
         let codes = leaf.codes();
-        let probe = query.probe(leaf.center().view(), leaf.center().norm_sq());
+        let probe = query.probe(leaf.center().code_ref());
         let block_work = BLOCK * (64 + query.dimension() / 8);
         let mut bounds = BlockBounds::default();
         let mut uncharged = 0;
@@ -347,7 +334,7 @@ impl GlobalCandidatePool {
     /// Records one entry's bounds, copying its Record ID into the arena only
     /// when its optimistic bound still reaches the threshold.
     #[inline(always)]
-    fn admit(&mut self, id: &[u8], bounds: DistanceBounds, leaf_ref: Option<LeafRef>) {
+    fn admit(&mut self, id: &[u8], bounds: DistanceBounds, leaf_ref: LeafRef) {
         // Only a pessimistic bound below the threshold changes the heap.
         if bounds.pessimistic < self.threshold {
             if self.pessimistic.len() < self.rank {
@@ -468,6 +455,15 @@ mod tests {
         Arc::new(LeafBody::from_test_entries(center, &schemas, entries))
     }
 
+    /// Provenance for candidates admitted outside a traversal.
+    fn test_leaf() -> LeafRef {
+        LeafRef {
+            tree: 0,
+            partition: PartitionKey::new(1).unwrap(),
+            epoch: 0,
+        }
+    }
+
     fn exact(distance: f64) -> DistanceBounds {
         DistanceBounds {
             optimistic: distance,
@@ -487,7 +483,7 @@ mod tests {
                     // Distinct distances so the certified set is exactly the top rank.
                     let distance = f64::from(u32::from(n) * 20 + i as u32) * 0.5;
                     expected.push((distance, Bytes::copy_from_slice(entries.record_id(i))));
-                    pool.admit(entries.record_id(i), exact(distance), None);
+                    pool.admit(entries.record_id(i), exact(distance), test_leaf());
                 }
                 drop(entries);
                 assert!(weak.upgrade().is_none(), "candidates never pin leaf bodies");
@@ -509,23 +505,23 @@ mod tests {
         let mut pool = GlobalCandidatePool::new(2, 768).unwrap();
         // Two certain neighbors fix the threshold at 2.0; an entry whose
         // optimistic bound reaches it survives, one beyond it does not.
-        pool.admit(entries.record_id(0), exact(1.0), None);
-        pool.admit(entries.record_id(1), exact(2.0), None);
+        pool.admit(entries.record_id(0), exact(1.0), test_leaf());
+        pool.admit(entries.record_id(1), exact(2.0), test_leaf());
         let maybe = DistanceBounds {
             optimistic: 1.5,
             pessimistic: 9.0,
         };
-        pool.admit(entries.record_id(2), maybe, None);
+        pool.admit(entries.record_id(2), maybe, test_leaf());
         let never = DistanceBounds {
             optimistic: 2.5,
             pessimistic: 3.0,
         };
-        pool.admit(entries.record_id(3), never, None);
+        pool.admit(entries.record_id(3), never, test_leaf());
         let unscreenable = DistanceBounds {
             optimistic: f64::NEG_INFINITY,
             pessimistic: f64::INFINITY,
         };
-        pool.admit(entries.record_id(4), unscreenable, None);
+        pool.admit(entries.record_id(4), unscreenable, test_leaf());
         let (selected, truncated) = pool.select().unwrap();
         assert!(!truncated);
         // `select` orders by optimistic bound: -inf, 1.0, 1.5, 2.0.
@@ -544,7 +540,7 @@ mod tests {
         };
         for id in 0..(3 * cap) as u32 {
             let optimistic = f64::from(3 * cap as u32 - id);
-            pool.admit(&id.to_be_bytes(), unbounded(optimistic), None);
+            pool.admit(&id.to_be_bytes(), unbounded(optimistic), test_leaf());
             assert!(pool.len() < cap + cap.div_ceil(4));
         }
         let (selected, truncated) = pool.select().unwrap();
@@ -573,7 +569,7 @@ mod tests {
         for n in 0..total {
             // Interleave far and near bounds so every compaction trims some.
             let optimistic = f64::from((n * 7919) % total);
-            pool.admit(&id_of(n), unbounded(optimistic), None);
+            pool.admit(&id_of(n), unbounded(optimistic), test_leaf());
         }
         let (selected, truncated) = pool.select().unwrap();
         assert!(truncated);
@@ -593,8 +589,8 @@ mod tests {
     fn duplicate_surviving_candidates_are_corruption() {
         let entries = leaf(0);
         let mut pool = GlobalCandidatePool::new(4, 768).unwrap();
-        pool.admit(entries.record_id(0), exact(1.0), None);
-        pool.admit(entries.record_id(0), exact(2.0), None);
+        pool.admit(entries.record_id(0), exact(1.0), test_leaf());
+        pool.admit(entries.record_id(0), exact(2.0), test_leaf());
         assert_eq!(
             pool.select().err().map(|e| e.kind()),
             Some(ErrorKind::Corruption)
@@ -632,7 +628,7 @@ mod tests {
         let mut pool = GlobalCandidatePool::new(1, 768).unwrap();
         let mut coop = CoopBudget::new();
         let error = pool
-            .push_leaf(&entries, &query, None, None, &mut coop, &check)
+            .push_leaf(&entries, &query, None, test_leaf(), &mut coop, &check)
             .await
             .unwrap_err();
         assert_eq!(error.kind(), ErrorKind::Cancelled);
@@ -688,7 +684,7 @@ mod tests {
             let mut pool = GlobalCandidatePool::new(10, 768).unwrap();
             let mut coop = CoopBudget::new();
             let mask = filtered.then_some(bitmap.as_slice());
-            pool.push_leaf(&entries, &query, mask, None, &mut coop, &|| Ok(()))
+            pool.push_leaf(&entries, &query, mask, test_leaf(), &mut coop, &|| Ok(()))
                 .await
                 .unwrap();
             let (selected, _) = pool.select().unwrap();
@@ -775,14 +771,16 @@ mod tests {
                     let rows: Vec<usize> = (0..leaf.len()).filter(|&i| eligible(i)).collect();
                     let bitmap = bitmap_of(&rows, leaf.len());
                     scanned
-                        .push_leaf(leaf, &query, Some(&bitmap), None, &mut coop, &|| Ok(()))
+                        .push_leaf(leaf, &query, Some(&bitmap), test_leaf(), &mut coop, &|| {
+                            Ok(())
+                        })
                         .await
                         .unwrap();
-                    let probe = query.probe(leaf.center().view(), leaf.center().norm_sq());
+                    let probe = query.probe(leaf.center().code_ref());
                     let mut bounds = BlockBounds::default();
                     for &row in &rows {
                         query.block_bounds(probe, leaf.codes().block(row / BLOCK), &mut bounds);
-                        reference.admit(leaf.record_id(row), bounds.lane(row % BLOCK), None);
+                        reference.admit(leaf.record_id(row), bounds.lane(row % BLOCK), test_leaf());
                     }
                 }
                 let summary = |pool: GlobalCandidatePool| {

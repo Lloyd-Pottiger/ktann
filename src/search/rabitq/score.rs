@@ -9,9 +9,9 @@
 
 use std::fmt;
 
+use super::CodeRef;
 use super::blocks::{BLOCK, BlockFactors, SignBlock};
 use super::dot::DotKernel;
-use super::sign::CenterView;
 
 #[cfg(test)]
 use crate::api::{Error, Result};
@@ -40,15 +40,14 @@ pub(crate) struct RaBitQQuery {
     query: Box<[f64]>,
     /// `||q||^2`.
     norm_squared: f64,
-    /// `i8` components `a`, zero-padded to a multiple of 64.
-    components: Vec<i8>,
-    /// Exact `sum(a)`.
+    /// Exact `sum(a)` of the `i8` components `a`.
     component_sum: i32,
     /// Dequantization scale `s` (`q̂ = s * a`).
     scale: f64,
     /// `||q - q̂||`, the worst-case slope of replacing `q` by `q̂`.
     quantization_error: f64,
-    /// Lookup tables of `components` in `kernel`'s layout.
+    /// Lookup tables of `a`, zero-padded to whole 64-bit sign words, in
+    /// `kernel`'s layout.
     tables: Vec<u8>,
     kernel: DotKernel,
 }
@@ -64,9 +63,7 @@ pub(crate) struct LeafProbe {
 impl RaBitQQuery {
     /// Query-owned buffers charged to routing working memory.
     pub(crate) fn heap_bytes(&self) -> usize {
-        self.query.len() * size_of::<f64>()
-            + self.components.capacity() * size_of::<i8>()
-            + self.tables.capacity()
+        self.query.len() * size_of::<f64>() + self.tables.capacity()
     }
 
     /// Returns the configured query vector dimension.
@@ -88,6 +85,17 @@ impl RaBitQQuery {
     /// Prepares a rotated query whose dimension and finiteness were already
     /// established during search preprocessing.
     pub(crate) fn from_validated(components: &[f32], metric: Metric) -> Self {
+        Self::prepare(components, metric, DotKernel::detect())
+    }
+
+    /// Prepares a valid rotated query for a specific kernel, for cross-kernel
+    /// parity tests.
+    #[cfg(test)]
+    pub(super) fn with_kernel(components: &[f32], metric: Metric, kernel: DotKernel) -> Self {
+        Self::prepare(components, metric, kernel)
+    }
+
+    fn prepare(components: &[f32], metric: Metric, kernel: DotKernel) -> Self {
         debug_assert!((1..=MAX_DIMENSION).contains(&components.len()));
         debug_assert!(components.iter().all(|component| component.is_finite()));
         let query: Box<[f64]> = components.iter().map(|&c| f64::from(c)).collect();
@@ -109,26 +117,16 @@ impl RaBitQQuery {
             error_sq += residual * residual;
         }
         quantized.resize(components.len().div_ceil(64) * 64, 0);
-        let kernel = DotKernel::detect();
         Self {
             metric,
             query,
             norm_squared,
             tables: kernel.tables(&quantized),
-            components: quantized,
             component_sum,
             scale,
             quantization_error: error_sq.sqrt(),
             kernel,
         }
-    }
-
-    /// Replaces the detected kernel, for cross-kernel parity tests.
-    #[cfg(test)]
-    pub(super) fn with_kernel(mut self, kernel: DotKernel) -> Self {
-        self.kernel = kernel;
-        self.tables = kernel.tables(&self.components);
-        self
     }
 
     /// Lookup tables in the prepared kernel's layout.
@@ -138,9 +136,9 @@ impl RaBitQQuery {
     }
 
     /// Computes the per-leaf terms once before scanning the leaf's entries.
-    pub(crate) fn probe(&self, center: CenterView<'_>, center_norm_sq: f64) -> LeafProbe {
+    pub(crate) fn probe(&self, center: CodeRef<'_>) -> LeafProbe {
         debug_assert_eq!(center.codes.len(), self.query.len());
-        self.kernel.probe(self, center, center_norm_sq)
+        self.kernel.probe(self, center)
     }
 
     /// Writes the distance bounds of every lane of `block`, a block of a leaf
@@ -168,7 +166,7 @@ impl fmt::Debug for RaBitQQuery {
 /// Eight independent `f64` lanes let the loop vectorize; the reduction order
 /// is fixed, so the result is deterministic.
 #[inline(always)]
-pub(super) fn probe(query: &RaBitQQuery, center: CenterView<'_>, center_norm_sq: f64) -> LeafProbe {
+pub(super) fn probe(query: &RaBitQQuery, center: CodeRef<'_>) -> LeafProbe {
     let (query_blocks, query_tail) = query.query.as_chunks::<8>();
     let (code_blocks, code_tail) = center.codes.as_chunks::<8>();
     let mut lanes = [0.0_f64; 8];
@@ -184,6 +182,7 @@ pub(super) fn probe(query: &RaBitQQuery, center: CenterView<'_>, center_norm_sq:
         .sum();
     let integer = lanes.iter().sum::<f64>() + tail;
     let query_center = f64::from(center.scale) * integer;
+    let center_norm_sq = center.norm_sq();
     let distance_sq = query.norm_squared - 2.0 * query_center + center_norm_sq;
     LeafProbe {
         query_center,

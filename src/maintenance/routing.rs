@@ -1081,7 +1081,7 @@ fn beats(distance: f64, child: PartitionKey, best: (f64, PartitionKey)) -> bool 
 /// The canonical two-target split decision shared by drain placement and
 /// descent redirect: the nearer routing distance wins and ties resolve to the
 /// smaller Partition Key, which is stable across workers because
-/// `expose_split` assigns the smaller reserved key to the left target.
+/// `split_or_expose` assigns the smaller reserved key to the left target.
 pub(crate) fn nearer_of_two(
     left: PartitionKey,
     left_distance: f64,

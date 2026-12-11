@@ -26,6 +26,7 @@
 
 use bytes::Bytes;
 
+use super::CodeRef;
 use crate::api::{Error, ErrorKind, MAX_DIMENSION, Result};
 
 /// Bytes of the five `f32` factors preceding the sign words.
@@ -47,21 +48,6 @@ pub(crate) struct SignFactors {
     pub(crate) error_unit: f32,
 }
 
-/// A leaf's dequantized encoding center `ĉ_i = scale * code_i`.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct CenterView<'a> {
-    pub(crate) scale: f32,
-    pub(crate) codes: &'a [i8],
-}
-
-impl CenterView<'_> {
-    /// Component `i` of `ĉ` in `f64`, exactly as encoding and search use it.
-    #[inline]
-    pub(crate) fn component(&self, i: usize) -> f64 {
-        f64::from(self.scale) * f64::from(self.codes[i])
-    }
-}
-
 /// Returns the encoded sign-code length for `dimension`.
 pub(crate) fn encoded_len(dimension: usize) -> Result<usize> {
     if !(1..=MAX_DIMENSION).contains(&dimension) {
@@ -71,7 +57,7 @@ pub(crate) fn encoded_len(dimension: usize) -> Result<usize> {
 }
 
 /// Encodes a finite preprocessed rotated `vector` against `center`.
-pub(crate) fn encode(vector: &[f32], center: CenterView<'_>) -> Result<Bytes> {
+pub(crate) fn encode(vector: &[f32], center: CodeRef<'_>) -> Result<Bytes> {
     let dimension = vector.len();
     let len = encoded_len(dimension)?;
     if center.codes.len() != dimension || vector.iter().any(|v| !v.is_finite()) {
@@ -198,26 +184,10 @@ pub(crate) fn validate(encoded: &[u8], dimension: usize) -> Result<SignFactors> 
     Ok(factors)
 }
 
-/// Validates `encoded`, then appends its sign words to `bits_out` and returns
-/// its factors. `bits_out` is untouched on corruption.
-pub(crate) fn decode_into(
-    encoded: &[u8],
-    dimension: usize,
-    bits_out: &mut Vec<u64>,
-) -> Result<SignFactors> {
-    let factors = validate(encoded, dimension)?;
-    let words = &encoded[SIGN_FACTOR_BYTES..];
-    bits_out
-        .try_reserve(words.len() / 8)
-        .map_err(|error| Error::with_source(ErrorKind::LimitExceeded, error))?;
-    bits_out.extend(
-        words
-            .as_chunks::<8>()
-            .0
-            .iter()
-            .map(|&bytes| u64::from_le_bytes(bytes)),
-    );
-    Ok(factors)
+/// Sign bit `b_i = [r_i >= 0]` of dimension `i` of a code already proven
+/// canonical by [`validate`] for a dimension greater than `i`.
+pub(crate) fn sign_bit(encoded: &[u8], i: usize) -> bool {
+    encoded[SIGN_FACTOR_BYTES + i / 8] >> (i % 8) & 1 == 1
 }
 
 /// Whether decoded factors are in a state [`encode`] produces: no NaN, `-0.0`,

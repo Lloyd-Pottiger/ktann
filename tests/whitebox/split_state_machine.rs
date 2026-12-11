@@ -17,13 +17,14 @@ use ktann::storage::backend::{Backend, WriteTxn};
 use ktann::storage::keys::{self, LogicalKey, TreeKey};
 use ktann::storage::topology::Fence;
 use ktann::storage::values::{
-    ChildEntry, IndexManifest, LeafEntry, PartitionCentroid, PartitionHeader, PartitionState,
-    PartitionSynopsis, PartitionTransition, PersistentValue, RecordLocation, ValueCodec,
-    VectorRecord,
+    ChildEntry, IndexManifest, LeafEntry, PartitionCentroid, PartitionState, PartitionSynopsis,
+    PartitionTransition, PersistentValue, RecordLocation, ValueCodec, VectorRecord,
 };
 use ktann::storage::{MutationBuilder, WriteLogicalTxn, membership, topology, tree_manifest};
 
-use crate::support::builders::{create_committed_tree, pk, read_txn, tree_key, write_txn};
+use crate::support::builders::{
+    LeafMove, create_committed_tree, pk, read_txn, tree_key, write_txn,
+};
 use crate::support::topology_probe::{
     TreeKeys, all_partitions, assert_exact_membership, assert_fault_kind, assert_searchable,
     backend, backend_with_clear, centroid_of, config, drive_split_to_completion, edge_of,
@@ -117,7 +118,7 @@ async fn read_raw_drain_candidate<T: WriteTxn>(
     leaf: PartitionKey,
     id: Bytes,
     target: PartitionKey,
-) -> topology::RawLeafDrainEntry {
+) -> LeafMove {
     let raw_leaf_entry =
         topology::read_raw_leaf_drain_candidates(txn, key, leaf, std::slice::from_ref(&id))
             .await
@@ -128,7 +129,7 @@ async fn read_raw_drain_candidate<T: WriteTxn>(
     let routing = topology::read_routing_vector(txn, &id)
         .await
         .expect("routing vector");
-    topology::RawLeafDrainEntry {
+    LeafMove {
         record_id: id,
         raw_leaf_entry,
         target,
@@ -143,31 +144,17 @@ async fn relocate_split_leaf<T: WriteTxn>(
     manifest: &IndexManifest,
     key: &TreeKey,
     source: PartitionKey,
-    moves: Vec<topology::RawLeafDrainEntry>,
+    moves: &[LeafMove],
 ) -> ktann::api::Result<usize> {
     let index = manifest.logical_index_id();
     let source_header = topology::header_for_update(txn, index, key, source, Fence::Structure)
         .await?
         .expect("source header");
-    let PartitionTransition::DrainingSplit { left, right } = source_header.transition() else {
-        panic!("expected DrainingSplit source, got {source_header:?}");
-    };
-    let left_header = topology::header_for_update(txn, index, key, left, Fence::Structure)
-        .await?
-        .expect("left header");
-    let right_header = topology::header_for_update(txn, index, key, right, Fence::Structure)
-        .await?
-        .expect("right header");
-    topology::relocate_raw_leaf_entries(
-        txn,
-        key,
-        source,
-        source_header,
-        topology::LockedLeafTargets::Split([(left, left_header), (right, right_header)]),
-        moves,
-    )
-    .await
-    .map(|(moved, _)| moved)
+    let targets = topology::lock_split_targets(txn, key, source, source_header).await?;
+    let moves: Vec<_> = moves.iter().map(LeafMove::entry).collect();
+    topology::relocate_raw_leaf_entries(txn, key, &targets, &moves)
+        .await
+        .map(|(moved, _)| moved)
 }
 
 /// Locks `source` and target internal Headers in `txn` and delegates to
@@ -184,42 +171,18 @@ async fn relocate_children<T: WriteTxn>(
         .await?
         .expect("source header");
     let targets = match source_header.transition() {
-        PartitionTransition::DrainingSplit { left, right } => {
-            let left_h = topology::header_for_update(txn, index, key, left, Fence::Structure)
-                .await?
-                .expect("left header");
-            let right_h = topology::header_for_update(txn, index, key, right, Fence::Structure)
-                .await?
-                .expect("right header");
-            topology::LockedChildTargets::Split([(left, left_h), (right, right_h)])
+        PartitionTransition::DrainingSplit { .. } => {
+            topology::lock_split_targets(txn, key, source, source_header).await?
         }
         PartitionTransition::Merging => {
-            let mut distinct: Vec<PartitionKey> = moves.iter().map(|&(_, _, t)| t).collect();
-            distinct.sort_unstable();
-            distinct.dedup();
-            let keys: Vec<LogicalKey> = distinct
-                .iter()
-                .map(|&partition| LogicalKey::Header {
-                    index,
-                    tree_key: key.clone(),
-                    partition,
-                })
-                .collect();
-            let mut locked: BTreeMap<PartitionKey, PartitionHeader> = BTreeMap::new();
-            for (target, value) in distinct
-                .into_iter()
-                .zip(txn.batch_get_for_update(keys).await?)
-            {
-                let Some(PersistentValue::PartitionHeader(header)) = value else {
-                    panic!("expected target header for {target:?}");
-                };
-                locked.insert(target, header.with_counter(None).expect("internal target"));
-            }
-            topology::LockedChildTargets::Merge(locked)
+            let targets: Vec<PartitionKey> = moves.iter().map(|&(_, _, t)| t).collect();
+            topology::lock_ready_targets(txn, key, source, source_header, &targets)
+                .await?
+                .expect("Ready merge targets")
         }
         other => panic!("unexpected internal relocation source transition {other:?}"),
     };
-    topology::relocate_child_entries(txn, key, source, source_header, targets, moves)
+    topology::relocate_child_entries(txn, key, &targets, moves)
         .await
         .map(|(moved, _)| moved)
 }
@@ -277,6 +240,21 @@ async fn seed_over_max_root(backend: &MemoryBackend) -> (IndexManifest, TreeKey)
     seed_records(&index, 1, 6).await;
     runtime.shutdown().await.expect("shutdown");
     (manifest, key)
+}
+
+/// Reserves one split's two never-reused target keys from the Tree Manifest in
+/// a committed transaction, as split drivers do before exposing.
+async fn reserve_split_keys(
+    backend: &MemoryBackend,
+    manifest: &IndexManifest,
+    key: &TreeKey,
+) -> (PartitionKey, PartitionKey) {
+    let mut txn = write_txn(backend, manifest).await;
+    let reservation = tree_manifest::reserve_partition_keys(&mut txn, key, 2)
+        .await
+        .expect("reserve split keys");
+    txn.commit().await.expect("commit reservation");
+    (reservation.next(), reservation.last())
 }
 
 /// Installs a drained non-root split fixture: root PK 1 at level 2 with leaf
@@ -774,6 +752,7 @@ async fn exposure_recovers_from_every_commit_outcome() {
         let trained = train_split_centroids(read_txn(&backend, &manifest).await, &key, pk(1))
             .await
             .expect("train");
+        let reserved = reserve_split_keys(&backend, &manifest, &key).await;
 
         backend.push_fault(fault).expect("push fault");
         let mut txn = write_txn(&backend, &manifest).await;
@@ -781,7 +760,7 @@ async fn exposure_recovers_from_every_commit_outcome() {
             &mut txn,
             &key,
             pk(1),
-            None,
+            reserved,
             [trained.left(), trained.right()],
             None,
         )
@@ -803,7 +782,7 @@ async fn exposure_recovers_from_every_commit_outcome() {
             &mut retry_txn,
             &key,
             pk(1),
-            None,
+            reserved,
             [trained.left(), trained.right()],
             None,
         )
@@ -811,8 +790,8 @@ async fn exposure_recovers_from_every_commit_outcome() {
         .expect("redriven expose");
         match fault {
             CommitFault::UnknownApplied => {
-                // The committed exposure is adopted: no second key reservation
-                // is made and persisted centroids stand untouched.
+                // The committed exposure is adopted: the redrive writes nothing
+                // and persisted centroids stand untouched.
                 assert_eq!(
                     redriven,
                     topology::SplitStart::Exposure(topology::ExposeOutcome::AlreadyExposed {
@@ -966,6 +945,7 @@ async fn a_concurrent_source_write_commits_alongside_exposure() {
     let trained = train_split_centroids(read_txn(&backend, &manifest).await, &key, pk(1))
         .await
         .expect("train");
+    let reserved = reserve_split_keys(&backend, &manifest, &key).await;
     let runtime = make_runtime(backend.clone());
     let index = runtime.open_index("index").await.expect("open");
     let mut attempt = write_txn(&backend, &manifest).await;
@@ -973,7 +953,7 @@ async fn a_concurrent_source_write_commits_alongside_exposure() {
         &mut attempt,
         &key,
         pk(1),
-        None,
+        reserved,
         [trained.left(), trained.right()],
         None,
     )
@@ -1024,13 +1004,14 @@ async fn a_concurrent_exposure_aborts_the_losing_attempt() {
         .expect("train");
 
     // A concurrent worker exposing the same split conflicts on the
-    // update-protected source Header.
+    // update-protected source Header. The losing attempt's keys never
+    // persist, so it may name the pair the winning worker reserves next.
     let mut attempt = write_txn(&backend, &manifest).await;
     let exposed = topology::split_or_expose(
         &mut attempt,
         &key,
         pk(1),
-        None,
+        (pk(2), pk(3)),
         [trained.left(), trained.right()],
         None,
     )
@@ -1061,7 +1042,7 @@ async fn a_concurrent_exposure_aborts_the_losing_attempt() {
         &mut txn,
         &key,
         pk(1),
-        None,
+        (pk(2), pk(3)),
         [trained.left(), trained.right()],
         None,
     )
@@ -1095,7 +1076,7 @@ async fn a_stale_worker_cannot_recreate_a_target_after_completion() {
         &mut txn,
         &key,
         pk(1),
-        Some((pk(2), pk(3))),
+        (pk(2), pk(3)),
         [trained.left(), trained.right()],
         None,
     )
@@ -1122,7 +1103,7 @@ async fn a_concurrent_drain_move_conflicts_with_a_foreground_delete() {
     let candidate = read_raw_drain_candidate(&mut attempt, &key, pk(1), rid(3), pk(3)).await;
     assert!(index.delete(rid(3)).await.expect("delete"));
     records.retain(|(id, _)| *id != rid(3));
-    relocate_split_leaf(&mut attempt, &manifest, &key, pk(1), vec![candidate])
+    relocate_split_leaf(&mut attempt, &manifest, &key, pk(1), &[candidate])
         .await
         .expect("relocate op");
     let error = attempt.commit().await.expect_err("delete conflicts");
@@ -1627,14 +1608,14 @@ async fn leaf_relocation_rejects_duplicate_batch_entries() {
         let routing = topology::read_routing_vector(&mut txn, &record_id)
             .await
             .expect("routing vector");
-        moves.push(topology::RawLeafDrainEntry {
+        moves.push(LeafMove {
             record_id,
             raw_leaf_entry: raw.expect("entry exists"),
             target: pk(3),
             routing,
         });
     }
-    let error = relocate_split_leaf(&mut txn, &manifest, &key, pk(1), moves)
+    let error = relocate_split_leaf(&mut txn, &manifest, &key, pk(1), &moves)
         .await
         .expect_err("duplicate batch record");
     assert_eq!(error.kind(), ErrorKind::Corruption);
@@ -1653,7 +1634,7 @@ async fn leaf_relocation_conflicts_with_a_concurrent_location_update() {
 
     let mut attempt = write_txn(&backend, &manifest).await;
     let candidate = read_raw_drain_candidate(&mut attempt, &key, pk(1), rid(3), pk(3)).await;
-    relocate_split_leaf(&mut attempt, &manifest, &key, pk(1), vec![candidate])
+    relocate_split_leaf(&mut attempt, &manifest, &key, pk(1), &[candidate])
         .await
         .expect("relocate");
     let mut concurrent = write_txn(&backend, &manifest).await;
@@ -1784,7 +1765,7 @@ async fn concurrent_foreground_insert_and_split_drain_commit_without_conflict() 
     // Open a drain transaction moving record 0 from pk(1) to pk(2).
     let mut drain_txn = write_txn(&backend, &manifest).await;
     let candidate = read_raw_drain_candidate(&mut drain_txn, &key, pk(1), rid(0), pk(2)).await;
-    relocate_split_leaf(&mut drain_txn, &manifest, &key, pk(1), vec![candidate])
+    relocate_split_leaf(&mut drain_txn, &manifest, &key, pk(1), &[candidate])
         .await
         .expect("relocate");
 
@@ -1920,7 +1901,7 @@ async fn batched_exposure_and_leaf_relocation_bound_backend_calls() {
             &mut txn,
             &key,
             pk(1),
-            Some((pk(2), pk(3))),
+            (pk(2), pk(3)),
             [trained.left(), trained.right()],
             None,
         )
@@ -1953,14 +1934,14 @@ async fn batched_exposure_and_leaf_relocation_bound_backend_calls() {
             let routing = topology::read_routing_vector(&mut txn, &record_id)
                 .await
                 .expect("routing vector");
-            moves.push(topology::RawLeafDrainEntry {
+            moves.push(LeafMove {
                 record_id,
                 raw_leaf_entry: raw.expect("entry exists"),
                 target: if n % 2 == 0 { pk(2) } else { pk(3) },
                 routing,
             });
         }
-        let moved = relocate_split_leaf(&mut txn, &manifest, &key, pk(1), moves)
+        let moved = relocate_split_leaf(&mut txn, &manifest, &key, pk(1), &moves)
             .await
             .expect("relocate");
         assert_eq!(moved, 8);
@@ -2170,9 +2151,11 @@ async fn atomic_leaf_split_root_and_non_root_commit_in_one_write_txn() {
             .await
             .expect("root atomic split");
         let root_counts = backend.operation_counts();
+        // A standalone driver reserves both target keys in one short write
+        // first; the split itself is the second.
         assert_eq!(
-            root_counts.begin_write, 1,
-            "root atomic split must use 1 write txn"
+            root_counts.begin_write, 2,
+            "root atomic split must use 1 write txn after the key reservation"
         );
         assert_eq!(
             root_counts.clear_range, 0,
@@ -2255,8 +2238,8 @@ async fn atomic_leaf_split_root_and_non_root_commit_in_one_write_txn() {
             .expect("non-root atomic split");
         let leaf_counts = backend.operation_counts();
         assert_eq!(
-            leaf_counts.begin_write, 1,
-            "non-root atomic split must use 1 write txn"
+            leaf_counts.begin_write, 2,
+            "non-root atomic split must use 1 write txn after the key reservation"
         );
         assert_eq!(
             leaf_counts.clear_range,
@@ -2391,7 +2374,8 @@ async fn atomic_leaf_split_falls_back_to_expose_on_concurrent_epoch_bump() {
     });
 
     // Wait until `split::advance` finishes its read snapshot + training and is
-    // about to open its write transaction, then mutate pk(1) concurrently.
+    // about to open its first write transaction (the standalone key
+    // reservation), then mutate pk(1) concurrently.
     entered.notified().await;
     insert_records(&index, &mut records, &[(99, 50.0)]).await;
     let writes_before_resume = raw_backend.operation_counts().begin_write;
@@ -2404,8 +2388,9 @@ async fn atomic_leaf_split_falls_back_to_expose_on_concurrent_epoch_bump() {
     let writes_after_resume = raw_backend.operation_counts().begin_write;
     assert_eq!(
         writes_after_resume - writes_before_resume,
-        1,
-        "fallback to expose_split must commit in the exact same single write txn"
+        2,
+        "after the key reservation, the exposure fallback must commit in the \
+         exact same single write txn"
     );
     let Advance::Exposed { left, right } = step else {
         panic!("expected same-transaction Exposed fallback on cache_epoch bump, got {step:?}");
@@ -2476,7 +2461,8 @@ async fn atomic_leaf_split_falls_back_to_expose_under_tight_admission_budget() {
         let first = split::advance(&backend, &manifest, &key, pk(1), &retry())
             .await
             .expect("tight budget must fall back to expose_split, not LimitExceeded");
-        assert_eq!(backend.operation_counts().begin_write, 1);
+        // The key reservation write, then the single exposing split write.
+        assert_eq!(backend.operation_counts().begin_write, 2);
         let Advance::Exposed { left, right } = first else {
             panic!("expected Exposed fallback under tight budget {tight_budget:?}, got {first:?}");
         };

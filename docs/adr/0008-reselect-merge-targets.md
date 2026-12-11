@@ -7,7 +7,7 @@ roots never merge or collapse. Quiet
 undersized non-root level-1 leaves that fit the transaction admission budget
 with unchanged `cache_epoch` and `Ready` targets (or an update-protected `Ready`
 witness peer when empty) relocate and retire in a single atomic transaction
-(`merge_leaf_atomic`), falling back in the same transaction to `Merging` on
+(`merge_or_begin`), falling back in the same transaction to `Merging` on
 concurrent edits, target state changes, or tight budgets. Internal merges and
 fallback leaf merges transition the source to `Merging`, which remains
 searchable, supports exact delete, rejects new inserts, and forces upserts to
