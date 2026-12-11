@@ -76,8 +76,11 @@ From a uniform strided full-segment sample across all segments (at least
 `memory_bytes / 2`, selected deterministically by hashed ID order), `ShardPlan`
 computes:
 
-- **Quantile Record-ID buckets** (`<= 4,096`, targeting `~16,384` rows/bucket)
-  for global duplicate detection fused into key-sorted record emission.
+- **Quantile Record-ID buckets** (targeting `~16,384` rows/bucket up to `4,096`
+  buckets, raised so one bucket's Records working set, estimated from the mean
+  sampled Record ID length, fits `memory_bytes / 4`, and capped by the sample's
+  distinct IDs) for global duplicate detection fused into key-sorted record
+  emission.
 - **Coarse Shards** (`<= 65,536`, targeting `16,384` rows/shard or fewer under
   tight `memory_bytes`):
   - *Heavy Tree Keys* split across `k >= 2` coarse centers in serving routing
@@ -251,7 +254,7 @@ mixed-version fleet fails instead of writing divergent bytes.
 The rules that fix unit boundaries and key ownership:
 
 1. **Scatter units** cover segments `[i * k, min((i + 1) * k, S))`, where
-   `k = clamp(ceil(S / 2,048), 1, 32)` is further capped so one unit's rows fit
+   `k = max(ceil(S / 2,048), 1)` is further capped so one unit's rows fit
    `memory_bytes / 2`.
 2. **Record-ID buckets** are the half-open raw-byte ranges between the
    `ShardPlan` splitters; Records unit `b` owns exactly the Record IDs in
@@ -441,11 +444,11 @@ size, not by $N$, except for compact per-leaf and per-tree metadata:
 
 | Call | Working set |
 | --- | --- |
-| `plan` | Sample of up to `131,072` rows (`<= memory_bytes / 2`); up to `65,536` Coarse Shards and `4,096` ID buckets |
+| `plan` | Sample of up to `131,072` rows (`<= memory_bytes / 2`); up to `65,536` Coarse Shards and the ID-bucket splitters |
 | `scatter` / `leaves` | One unit's rows, or one shard's rows plus refinement scratch (`~12 MiB` per `~152k`-row shard) |
 | `unit_plan` | `(Tree Key, count)` runs per shard and per-tree, per-group, and per-unit entries |
 | Tree units | At most `G` leaf centroids, or the level-2 centroids of one tree |
-| `Records` / `Leaves` units | One Record-ID bucket's references and locations (at most `4,096` buckets, so `~N / 4,096` entries: about `0.5 GiB` at `10^10`), or one shard's state |
+| `Records` / `Leaves` units | One Record-ID bucket's references and locations (`<= memory_bytes / 4` in expectation), or one shard's state |
 | `publish` | One receipt per unit plus one span per (unit, tree) |
 
 The Build Plan holds up to `65,536` coarse centers (up to `192 MiB` at `768`
@@ -459,10 +462,15 @@ provides; the Scatter-to-Leaves and Scatter/Leaves-to-Records exchanges are
 shuffles of `O(scatter units x shards)` and `O(shards x buckets)` keyed
 fragments that the engine moves. Scatter units hold their rows in memory, so a
 larger pinned `memory_bytes` means fewer, larger units and fragments: at `10^10`
-rows, `16 GiB` gives about `2 x 10^4` scatter units and up to about
-`1.3 x 10^9` row fragments of a few rows each, which engines should store
-grouped per scatter unit (as sort-based shuffles do) rather than as individual
-objects.
+rows, `16 GiB` gives about `3,900` scatter units and up to about `2.6 x 10^8`
+row fragments of about `40` rows each (`512 MiB` gives about `6 x 10^9`
+fragments of one or two rows), which engines should store grouped per scatter
+unit (as sort-based shuffles do) rather than as individual objects.
+
+Coarse Shards are the exception to memory-bounded calls: once `N` exceeds
+`65,536 x 16,384` rows, shards grow as `N / 65,536` (about `152k` rows on
+average at `10^10`), and the plan sample then trains only a few rows per coarse
+center, so the largest shard can be several times the average.
 
 ## 7. Verification
 

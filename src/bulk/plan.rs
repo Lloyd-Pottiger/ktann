@@ -25,8 +25,14 @@ pub(super) const SAMPLE_SEED: u64 = 0x6b74_616e_6e62_756c;
 const MAX_PLAN_SAMPLES: usize = 131_072;
 const SHARD_PLAN_SAMPLES_PER_SHARD: usize = 128;
 const SUPER_SAMPLES_PER_CENTER: usize = 64;
-const MAX_ID_BUCKETS: usize = 4_096;
+/// Cap on the row-targeted Record-ID bucket count; the memory floor of
+/// [`id_bucket_target`] may exceed it so one Records unit stays within `memory_bytes`.
+const MAX_ID_BUCKETS: u64 = 4_096;
 const TARGET_ID_BUCKET_ROWS: u64 = 16_384;
+/// Records-unit bytes per bucket entry beyond `4 x` its Record ID: the decoded
+/// `(id, frame)` reference and `(id, Tree Key, Partition Key)` location plus both input
+/// encodings, each of which holds one copy of the ID.
+const ID_BUCKET_ENTRY_OVERHEAD: u64 = 160;
 const DEFAULT_SHARD_TARGET_ROWS: u64 = 16_384;
 pub(crate) const MAX_TOTAL_SHARDS: usize = 65_536;
 const SUPER_INDEX_MIN_CENTERS: usize = 256;
@@ -84,6 +90,19 @@ pub(crate) struct ShardPlan {
     pub light_shard_start: u32,
     pub light_shard_count: u32,
     pub total_shards: u32,
+}
+
+/// Record-ID bucket count before the sample's distinct-ID limit: about `16,384` rows per
+/// bucket up to [`MAX_ID_BUCKETS`], raised so one bucket's Records-unit working set
+/// (estimated from the mean sampled ID length) fits `memory_bytes / 4` at any `N`.
+fn id_bucket_target(total_items: u64, mean_id_bytes: u64, memory_bytes: usize) -> u64 {
+    let by_rows = total_items
+        .div_ceil(TARGET_ID_BUCKET_ROWS)
+        .clamp(1, MAX_ID_BUCKETS);
+    let entry_bytes = u128::from(mean_id_bytes.saturating_mul(4) + ID_BUCKET_ENTRY_OVERHEAD);
+    let share = (memory_bytes as u128 / 4).max(1);
+    let by_memory = (u128::from(total_items) * entry_bytes).div_ceil(share);
+    by_rows.max(u64::try_from(by_memory).unwrap_or(u64::MAX))
 }
 
 #[derive(Eq, PartialEq, Ord, PartialOrd)]
@@ -205,12 +224,15 @@ impl ShardPlan {
         let sample_len = samples.len().max(1);
 
         // Quantile Record ID bounds for balanced, non-overlapping ID buckets.
-        let desired_buckets = total_items
-            .div_ceil(TARGET_ID_BUCKET_ROWS)
-            .clamp(1, MAX_ID_BUCKETS as u64) as usize;
+        let sample_id_bytes: u64 = samples.iter().map(|(id, _, _)| id.len() as u64).sum();
+        let desired_buckets = id_bucket_target(
+            total_items,
+            sample_id_bytes / sample_len as u64,
+            worker_memory_bytes,
+        );
         let mut unique_ids: Vec<&Bytes> = samples.iter().map(|(id, _, _)| id).collect();
         unique_ids.dedup();
-        let bucket_count = desired_buckets.min(unique_ids.len().max(1));
+        let bucket_count = desired_buckets.min(unique_ids.len().max(1) as u64) as usize;
         let mut id_bounds = Vec::with_capacity(bucket_count.saturating_sub(1));
         for b in 1..bucket_count {
             let candidate = unique_ids[(b * unique_ids.len()) / bucket_count].clone();
@@ -1521,6 +1543,24 @@ mod tests {
             light_shard_start: n,
             light_shard_count: 0,
             total_shards: n,
+        }
+    }
+
+    /// Plan-only sizing: one Records unit's references and locations fit `memory_bytes / 4`
+    /// at `10^10` rows, while small inputs keep `~16,384`-row buckets.
+    #[test]
+    fn id_bucket_target_bounds_records_unit_memory() {
+        let mib = 1_usize << 20;
+        assert_eq!(id_bucket_target(1_000_000, 16, 512 * mib), 62);
+        assert_eq!(id_bucket_target(10_000_000_000, 16, 64 * 1024 * mib), 4_096);
+        for (n, id_bytes, memory) in [
+            (10_000_000_000_u64, 16_u64, 512 * mib),
+            (10_000_000_000, 64, 2 * 1024 * mib),
+        ] {
+            let buckets = id_bucket_target(n, id_bytes, memory);
+            let entry = 4 * id_bytes + ID_BUCKET_ENTRY_OVERHEAD;
+            assert!(buckets > 4_096);
+            assert!(n.div_ceil(buckets) * entry <= (memory / 4) as u64);
         }
     }
 
