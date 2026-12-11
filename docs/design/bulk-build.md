@@ -1,12 +1,18 @@
 # Sharded Bulk Build
 
 Bulk Build constructs one new Logical Index from a finite immutable segmented
-`InputSnapshot`. It does not replace an existing `Active` index. One worker
-encodes serving records, locations, partitions, synopses, and optional
-partition-local HNSW graphs and loads them directly into a hidden `Building`
-Logical Index across fenced pipelined writer lanes, checks them against 512-bit
-homomorphic exact-membership and tree-closure conservation digests, and
-transitions the index atomically `Building -> Active`.
+`InputSnapshot`. It does not replace an existing `Active` index. The build is a
+fixed graph of deterministic **stage primitives**: pure stages (Plan, Scatter,
+Leaves) exchange opaque, versioned Stage Artifacts without backend writes; a
+deterministic Unit Plan partitions serving emission into Build Units with fixed
+key ownership; a claimed epoch fences every unit's writes; each unit returns a
+plain Unit Receipt; and publication verifies the complete receipt set and
+transitions the hidden index atomically `Building -> Active`.
+
+`BulkBuildJob::complete` is the local driver over these primitives on one
+machine. External engines (for example Spark, Ray, or Kubernetes jobs) drive the
+same primitives across machines; KTANN embeds no scheduler, lease, or shared
+workspace.
 
 Public types, builders, defaults, and job methods belong to
 [Public API](api.md#72-bulk-build). Persistent KV keys, value codecs, and binary
@@ -14,7 +20,7 @@ file formats belong to
 [Storage](storage.md#63-build-metadata-and-bulk-file-formats). Architectural
 rationale is recorded in [ADR 0026](../adr/0026-building-reservations.md),
 [ADR 0027](../adr/0027-bulk-workspace-and-publication.md),
-[ADR 0030](../adr/0030-sharded-single-worker-bulk-build.md), and
+[ADR 0030](../adr/0030-sharded-bulk-build-stage-primitives.md), and
 [ADR 0031](../adr/0031-intra-shard-bulk-refinement-and-fixed-f32-clustering.md).
 
 ## 1. Input snapshot lifecycle
@@ -35,38 +41,31 @@ rationale is recorded in [ADR 0026](../adr/0026-building-reservations.md),
    per-frame checksum through a bounded open-segment LRU cache without
    re-hashing whole segments.
 
-## 2. Reservation, claims, and execution modes
+## 2. Reservation, epochs, and drivers
 
 Reservation (`Runtime::start_bulk_build`) atomically allocates a never-reused
 Logical Index ID, claims the Index Name, and persists a `Building`
-`IndexManifest` alongside an initial unclaimed `BuildState` (`epoch = 0`,
-`phase = Preparing`). Repeating an identical request recovers that handle;
+`IndexManifest` alongside an initial unclaimed `BuildState` (`epoch = 0`).
+Repeating an identical request recovers that handle;
 `Runtime::open_bulk_build` recovers an in-flight `Building` reservation without
 source I/O and rejects an already-`Active` index with `InvalidArgument`.
 
-`BulkBuildJob::complete` (and its control/report variants) reads one consistent
-`(IndexManifest, BuildState)` snapshot. A `Loaded` build publishes directly
-(§4). Otherwise the worker **claims** a fresh epoch: one transaction sets
-`epoch + 1`, `phase = Loading`, and a new random `writer_token`. Every later
-serving write transaction conflict-protects `(IndexManifest, BuildState)` and
-checks that epoch and token, so a newer claim, `abort`, or publication fences out
-any earlier writer. A claim beyond epoch `1` first clears serving data an earlier
-epoch may have left. Progress is not resumable within an epoch: a restart re-runs
-the pipeline from the immutable snapshot.
+A build runs in three phases:
 
-The worker selects one storage mode for intermediate state:
+1. **Pure stages** (§3.2, §4.1): `plan`, `scatter`, `shard_map`, `leaves`, and
+   `unit_plan` read the `InputSnapshot` and Stage Artifacts and return Stage
+   Artifacts. They never write the backend, do not depend on any epoch, and
+   are byte-deterministic (§4.2), so their outputs stay reusable across epochs
+   and drivers.
+2. **Epoch and emission** (§4.3, §4.4): `claim(unit_plan)` installs a fresh
+   epoch bound to the Unit Plan digest; Build Units then write serving KVs
+   under that epoch's writer token and return Unit Receipts.
+3. **Publication** (§4.5): `publish(receipts)` verifies the receipt set against
+   the claimed epoch and atomically flips the index to `Active`.
 
-- **Resident** (`in_memory_mode = true`): selected when the estimated working set
-  fits `memory_bytes`. Intermediate shard state stays in memory with zero
-  filesystem I/O.
-- **Spill** (`in_memory_mode = false`): otherwise. The attempt creates a
-  process-private `ktann-bulk-{id}-{random}` directory under `workspace`
-  (`LimitExceeded` without one) and writes bounded `xxh3_64`-checksummed scratch
-  files there under `scratch_bytes`, without temporary renames or `fsync`
-  because no other attempt reads them. Indexed scratch reads fetch only the
-  requested slice through a bounded LRU of open file handles that drops
-  reclaimed paths. The attempt removes the directory when it ends, including on
-  error or cancellation; only a process crash leaves one behind.
+`BuildState` is `Preparing` while `epoch = 0` and `Loading` after a claim; there
+is no sealed intermediate phase. Publication deletes `BuildState`, which
+permanently fences every late writer.
 
 ## 3. Sharded pipeline
 
@@ -107,20 +106,29 @@ computes:
 
 ### 3.2 Stages
 
-1. **Scatter (`stage = 1`)**: reads immutable segments (verifying whole-segment
-   SHA-256 and per-frame checksums), validates adapter key/value limits,
-   projects Tree Keys, batches rotated vectors (64 rows/batch) through
-   `ShardPlan` into Coarse Shards, and partitions `(id, frame_ref)` offsets
-   into Record-ID buckets. These ID runs stay in place until Records emission.
-2. **Leaves (`stage = 3`)**: deterministically remaps underfull heavy-tree
-   shards (`0 < rows < min_leaf`) into their nearest sibling center (in `f64`
-   under `clustering_metric`), builds recursive multi-center leaves in parallel
-   (farthest-first seeding with fixed-order eight-chain `f32` Lloyd, revival
-   of strictly empty clusters only so genuine small leaf clusters survive,
-   and deterministic margin-based rebalancing), runs `refinement_rounds` (`0..=5`,
-   default `4`) of **intra-shard flat balanced Lloyd** for every shard under
-   `clustering_metric` (keeping unnormalized arithmetic mean centroids for
-   `InnerProduct`), and reclaims scatter vector runs at the stage barrier:
+The pipeline's algorithms are shared by every driver; §4 defines how they are
+cut into primitives, artifacts, and units.
+
+1. **Plan**: builds the `ShardPlan` (§3.1) and the scatter layout. The plan
+   pins `memory_bytes`, which sizes Coarse Shards, scatter units, and upper-tree
+   groups; later calls never re-derive these from their own options.
+2. **Scatter** (one call per scatter unit, a fixed contiguous segment range):
+   reads immutable segments (verifying whole-segment SHA-256 and per-frame
+   checksums), validates adapter key/value limits, projects Tree Keys, batches
+   rotated vectors (64 rows/batch) through `ShardPlan` into Coarse Shards, and
+   partitions `(id, frame_ref)` offsets into Record-ID buckets.
+3. **Shard map** (barrier): from merged per-shard row counts, deterministically
+   remaps underfull heavy-tree shards (`0 < rows < min_leaf`) into their
+   nearest sibling center (in `f64` under `clustering_metric`), so each
+   destination shard's Leaves call consumes the rows of its source shards.
+4. **Leaves** (one call per destination Coarse Shard): concatenates the shard's
+   rows in (scatter unit, source shard) order, builds recursive multi-center
+   leaves (farthest-first seeding with fixed-order eight-chain `f32` Lloyd,
+   revival of strictly empty clusters only so genuine small leaf clusters
+   survive, and deterministic margin-based rebalancing), and runs
+   `refinement_rounds` (`0..=5`, default `4`) of **intra-shard flat balanced
+   Lloyd** under `clustering_metric` (keeping unnormalized arithmetic mean
+   centroids for `InnerProduct`):
    - Intra-shard neighbor discovery runs in pure safe Rust: exhaustive for
      `L_s <= 64`, exact fixed-order `f32` top-48 for `64 < L_s <= 4,096`, and
      2-level coarse bucketing for `L_s > 4,096` (buckets trained with the
@@ -135,85 +143,280 @@ computes:
    Leaves runs before Record IDs are known to be unique. Duplicate IDs only
    compare equal in its ID tie-breaks, so they cannot panic or unbound its
    work; Records emission then rejects them.
-3. **Serving KV Emission (`stages 30 -> 31 -> 32`)**: derives deterministic
-   `PartitionKey`s from leaf center summaries, transitions `BuildState` to
-   `Loading`, and streams strictly key-sorted serving KV batches:
-   - *Records (`30`)*: per Record-ID bucket, gathers the bucket's
-     `(id, frame_ref)` entries from every scatter ID run, sorts them by
-     canonical escaped ID, and rejects any duplicate across segments or Tree
-     Keys with `RecordAlreadyExists` before sending any of the bucket's KVs. It
-     then emits `VectorRecord`, `RecordLocation`, and `OpaquePayload` in
-     ascending ID-bucket and Record-ID order from segment frame offsets,
-     reclaiming scatter ID runs and location scratch at the barrier.
-
-     A duplicate is a terminal failure: it is recorded in `BuildState`, fences
-     every later write, and blocks `Loaded` and publication. Records already
-     committed for other buckets stay hidden in the `Building` index until
-     `abort` removes the index prefix; a worker that restarts before the
-     failure is recorded clears stale serving data in its new epoch and detects
-     the same duplicate deterministically. Checking at emission rather than in
-     a separate stage wastes Scatter and Leaves work only on invalid input,
-     while every valid build saves one stage barrier and a full scratch write
-     and read of all ID/frame references.
-   - *Trees (`31`)*: heavy trees run one at a time with full parallelism,
-     then light Coarse Shards (each holding whole light trees) run
-     concurrently with one thread each. Each tree groups internal levels
-     bottom-up by recursive balanced K-means, builds partition-local HNSW
-     graphs under `graph_memory_bytes`, and emits `TreeManifest` and internal
-     partition keys (`Header` with exact `parent_hint`, `ChildEntry`, and graph
-     records; no `State` or steady-state `Centroid` keys) in sorted batches of
-     at most `64` partitions. A plan holds at most `G = max(2 *
+5. **Unit plan** (barrier): assigns Leaf Partition Keys from every shard's
+   `(Tree Key, leaf count)` runs and fixes the Build Units (§4.2).
+6. **Emission** (Build Units, §4.3) streams strictly key-sorted serving KV
+   batches:
+   - *Records*: per Record-ID bucket, gathers the bucket's `(id, frame_ref)`
+     entries and record locations, sorts them by canonical escaped ID, and
+     rejects any duplicate across segments or Tree Keys with
+     `RecordAlreadyExists` before sending any of the bucket's KVs. It then
+     emits `VectorRecord`, `RecordLocation`, and `OpaquePayload` in ascending
+     Record-ID order from segment frame offsets. A duplicate is a terminal
+     failure (§5). Checking at emission rather than in a separate stage
+     wastes Scatter and Leaves work only on invalid input, while every valid
+     build saves one barrier and a full pass over all ID/frame references.
+   - *Trees*: each tree groups internal levels bottom-up by recursive balanced
+     K-means, builds partition-local HNSW graphs under `graph_memory_bytes`,
+     and emits `TreeManifest` and internal partition keys (`Header` with exact
+     `parent_hint`, `ChildEntry`, and graph records; no `State` or
+     steady-state `Centroid` keys) in sorted batches of at most `64`
+     partitions. One plan holds at most `G = max(2 *
      max_internal_partition_entries, memory_bytes / 4 / (4 * dim + 64))` leaf
-     centroids. A heavy tree with more leaves first groups its Coarse Shards by
-     recursive balanced K-means over their coarse centers into groups of about
-     `G` leaves, plans level 2 within each group (keeping only node centroids
-     and child keys), plans levels `>= 3` over the level-2 centroids, and then
-     reloads each group to emit its level-2 partitions. Partition Keys and
-     outputs depend only on the input, options, and `memory_bytes`.
-   - *Leaves (`32`)*: quantizes each leaf centroid once into its
-     `LeafCenter`, computes center-relative 1-bit sign `RaBitQ` codes inline
-     (and non-Tree-Key `PartitionSynopsis` when tracked), emits leaf `Header`
+     centroids. A heavy tree with more leaves groups its Coarse Shards by
+     recursive balanced K-means over their coarse centers into groups of
+     about `G` leaves, plans level 2 within each group (keeping only node
+     centroids and child keys), plans levels `>= 3` over all level-2
+     centroids, and then reloads each group to emit its level-2 partitions.
+   - *Leaves*: quantizes each leaf centroid once into its `LeafCenter`,
+     computes center-relative 1-bit sign `RaBitQ` codes inline (and
+     non-Tree-Key `PartitionSynopsis` when tracked), and emits leaf `Header`
      (with exact `parent_hint`), `LeafCounter` (exact count), optional
      `Synopsis`, `LeafCenter`, and `LeafEntry` keys in ascending
-     `(tree_key, partition_key)` order, and reclaims final shard state.
+     `(tree_key, partition_key)` order.
 
 ### 3.3 Transaction sizing and fenced pipelining
 
 Serving writes respect `BulkWorkerOptions` transaction limits, an `8 MiB`
 estimated FoundationDB affected-bytes cap, and the adapter's `AdmissionBudget`.
-CPU encoding overlaps backend commit RTTs across `parallelism.clamp(1, 8)`
-pipelined commit lanes via `WriteLogicalTxn::apply_sorted_blind_puts`. Every
-write transaction validates and read-protects `(IndexManifest, BuildState)`
-against the claimed epoch and `BuildState.writer_token`. An emit stage always
-drains its commit lanes before returning, reporting a unit's error ahead of a
-lane's. Blocking CPU/disk work runs off the async executor under cooperative
-cancellation and retains runtime admission until exit.
+Within one call, CPU encoding overlaps backend commit RTTs across
+`parallelism.clamp(1, 8)` pipelined commit lanes via
+`WriteLogicalTxn::apply_sorted_blind_puts`. Every write transaction validates
+and read-protects `(IndexManifest, BuildState)` against the grant's epoch,
+writer token, and Unit Plan digest. A unit always drains its commit lanes
+before returning, reporting its own error ahead of a lane's, and returns its
+receipt only after every chunk committed. Chunk boundaries may differ between
+attempts; the unit's KV set and bytes may not (§4.2). An unknown commit outcome
+retries the same blind puts, which is idempotent. Blocking CPU/disk work runs
+off the async executor under cooperative cancellation and retains runtime
+admission until exit.
 
-## 4. Verification and publication
+## 4. Stage primitives
 
-Before sealing `Loaded`, Bulk Build verifies exact record inventory and two
-512-bit homomorphic multiset equations (`LtHash` over `(Z / 2^64 Z)^8`):
+### 4.1 Stage Artifacts
 
-1. **Global Record Inventory**: sorted Records emission rejects duplicate
-   Record IDs globally, and exact counts match
-   $\text{count}_{\text{scatter}} = \text{count}_{\text{records}} = \text{count}_{\text{location}} = \text{descriptor.items}$.
-2. **Exact Leaf Membership (`RecordLocation == LeafEntry`)**:
-   $\sum_{\text{leaves}} \text{LtHash}_{\text{fast}}(tk, pk, id, \text{fields}) = \sum_{\text{locations}} \text{LtHash}_{\text{fast}}(tk, pk, id, \text{fields})$.
-3. **Exact Tree Closure (`Partition == ChildEntry`)**:
-   $\sum_{\text{non-root}} \text{LtHash}_{\text{fast}}(tk, pk, \text{centroid}) = \sum_{\text{parents}} \text{LtHash}_{\text{fast}}(tk, child\_pk, \text{centroid})$,
-   with exactly one `TreeManifest` per Tree Key.
+Every value exchanged between calls is a **Stage Artifact**: opaque bytes with a
+`KTANNBF` header (format version, artifact kind), the SHA-256 digest of the
+Build Plan that produced it, a public routing key, and a trailing `xxh3_64`
+checksum. Layouts are not a public contract and change freely with the format
+version. Decoding rejects a version mismatch with `UnsupportedFormat`, a bad
+checksum, unknown kind, truncation, trailing bytes, or noncanonical content
+with `Corruption`, and an artifact of another plan or the wrong routing key
+with `InvalidArgument`.
 
-These digests detect builder bugs, not adversarial writers. Sealing `Loaded`
-records the record, tree, partition, and serving-entry counts.
+| Producer | Artifact key | Content | Consumer |
+| --- | --- | --- | --- |
+| `plan` | `BuildPlan` | `ShardPlan`, scatter layout, pinned `memory_bytes`, build identity | every call |
+| `scatter(i)` | `ScatterRows { scatter: i, shard }` | that shard's rows in input order | `leaves(shard_map.route(shard))` |
+| `scatter(i)` | `ScatterIds { scatter: i, bucket }` | `(id, frame_ref)` in input order | `Records(bucket)` |
+| `scatter(i)` | `ScatterSummary` | per-shard rows, per-bucket IDs, scatter-unit set | `merge_summaries`, `shard_map` |
+| `shard_map` | `ShardMap` | remap, expected rows per shard and IDs per bucket | `leaves`, `unit_plan` |
+| `leaves(d)` | `ShardState { shard: d }` | rows and final leaves | `Leaves(d)` |
+| `leaves(d)` | `ShardCenters { shard: d }` | `(Tree Key, centroid)` per leaf | tree units |
+| `leaves(d)` | `ShardLocations { shard: d, bucket }` | `(id, leaf ordinal)` | `Records(bucket)` |
+| `leaves(d)` | `ShardSummary` | `(Tree Key, leaf count)` runs, shard set | `merge_summaries`, `unit_plan` |
+| `unit_plan` | `UnitPlan` | Leaf Partition Keys, trees, groups, Build Units | `claim`, every unit |
+| tree units | `LeafParents { shard }` | exact `parent_hint` per leaf of the shard | `Leaves(shard)` |
+| `Level2Plan(h, g)` | `Level2 { tree: h, group: g }` | level-2 keys, centroids, child keys | `TreeTop(h)`, `Level2Emit(h, g)` |
+| `TreeTop(h)` | `Level2Parents { tree: h }` | parent of every level-2 node | `Level2Emit(h, *)` |
 
-Publication atomically validates the `Building` Manifest and the `Loaded`
-`BuildState` for the handle's descriptor, deletes `BuildState`, and flips
-`IndexManifest` to `Active`, permanently fencing any late writer. It trusts the
-transactional durability of the serving KVs its fenced epoch committed and never
-re-reads them; [`Index::verify`](runtime-operations.md#6-verification) audits
-persistent invariants offline. Publishing a build that is still `Preparing` or
-`Loading` returns `BulkBuildBusy` without failing it; a repeated or concurrent
-publication returns the same `Active` identity.
+`merge_summaries` combines summaries associatively so engines can tree-reduce
+the `O(scatter units x shards)` counts before the driver; it rejects a scatter
+unit or shard counted twice, and `shard_map`/`unit_plan` reject a set missing
+any. `ShardMap::route` and `UnitPlan::consumers` map every artifact key to the
+calls that consume it, so an engine shuffles artifacts by key without knowing
+their content. A consumer orders its inputs by routing key, accepts exact
+duplicates once, rejects two different artifacts with one key as
+`Corruption`, and rejects missing inputs before any write: `leaves` and
+Records units compare row and Record-ID counts with the `ShardMap` and
+`UnitPlan`, and other units require every input key the `UnitPlan` routes to
+them.
+
+Workers open the `InputSnapshot` themselves (any mount path) and the primitive
+checks its `InputManifest` against the reservation. Scatter and Records read it.
+Scatter validates keys and values against the job backend's hard limits.
+
+### 4.2 Deterministic Unit Plan
+
+Every artifact byte and every serving KV byte is a fixed function of the
+**build identity**: the `InputManifest`, the Index Manifest (Logical Index ID,
+configuration, rotation seed, format), `BulkBuildOptions`, the plan's pinned
+`memory_bytes`, and the KTANN build. Parallelism, `graph_memory_bytes`,
+transaction limits, residency, worker identity, scheduling order, and retries
+change none of them. Every artifact, Unit Plan, Writer Grant, and Unit Receipt
+frame carries a fingerprint of the KTANN build (its source and lockfile), and
+decoding rejects a frame of another build with `InvalidArgument`, so a
+mixed-version fleet fails instead of writing divergent bytes.
+
+The rules that fix unit boundaries and key ownership:
+
+1. **Scatter units** cover segments `[i * k, min((i + 1) * k, S))`, where
+   `k = clamp(ceil(S / 2,048), 1, 32)` is further capped so one unit's rows fit
+   `memory_bytes / 2`.
+2. **Record-ID buckets** are the half-open raw-byte ranges between the
+   `ShardPlan` splitters; Records unit `b` owns exactly the Record IDs in
+   bucket `b`.
+3. **Shards**: Leaves unit `d` owns every row the Shard Map routes to `d`, in
+   `(scatter unit, source shard)` order, and its leaves in shard-local order.
+4. **Leaf Partition Keys**: trees are ordered by Tree Key bytes. A tree with
+   one leaf uses `ROOT`; otherwise leaves take keys `2..=L + 1` in (destination
+   shard, shard-local leaf) order, so each shard owns one contiguous key span
+   per tree.
+5. **Tree units**: a light Coarse Shard's trees belong to `LightTrees(d)`. A
+   heavy tree with `L <= G` leaves or one leaf-bearing shard belongs to
+   `HeavyTree(h)`, which allocates internal keys from `L + 2`. A larger heavy
+   tree's leaf-bearing shards are grouped (§3.2) into groups `g` with `L_g`
+   leaves. Group `g` reserves level-2 keys
+   `[L + 2 + sum(L_g' : g' < g), L + 1 + sum(L_g' : g' <= g)]` (a level-2 node
+   has at least one child, so `L_g` always suffices); `TreeTop(h)` allocates
+   levels `>= 3` from `2L + 2` and writes `ROOT` and the `TreeManifest`, whose
+   `high_water` is the largest allocated key. Unused reserved keys are valid
+   gaps.
+6. **Unit IDs** are dense in this order: `Records(b)`, `HeavyTree(h)`,
+   `Level2Plan(h, g)`, `LightTrees(d)`, `TreeTop(h)`, `Leaves(d)`,
+   `Level2Emit(h, g)`, each ascending by its indices, omitting empty buckets
+   and leafless shards.
+
+The Unit Plan digest is SHA-256 of its bytes; claiming binds it (§4.4).
+
+### 4.3 Build Units
+
+| Unit | Wave | Inputs | Serving KVs written | Output artifacts |
+| --- | --- | --- | --- | --- |
+| `Records(b)` | 0 | `ScatterIds { *, b }`, `ShardLocations { *, b }`, snapshot | `VectorRecord`, `OpaquePayload`, `RecordLocation` of bucket `b` | — |
+| `HeavyTree(h)` | 0 | `ShardCenters` of the tree's shards | `TreeManifest`, all internal partitions | `LeafParents` per shard |
+| `Level2Plan(h, g)` | 0 | `ShardCenters` of the group | none | `Level2 { h, g }`, `LeafParents` per group shard |
+| `LightTrees(d)` | 0 | `ShardCenters { d }` | `TreeManifest`s and internal partitions of `d`'s trees | `LeafParents { d }` |
+| `TreeTop(h)` | 1 | `Level2 { h, * }` | `TreeManifest`, partitions at levels `>= 3` | `Level2Parents { h }` |
+| `Leaves(d)` | 1 | `ShardState { d }`, `LeafParents { d }` | every leaf partition of shard `d` | — |
+| `Level2Emit(h, g)` | 2 | `ShardCenters` of the group, `Level2 { h, g }`, `Level2Parents { h }` | level-2 partitions of group `g` | — |
+
+A unit may run once every unit of a lower wave that produces one of its inputs
+has returned. Every unit, including the write-free `Level2Plan`, returns a Unit
+Receipt, so completeness is one check over all unit IDs. A unit writes nothing
+outside its row of this table; with §4.2, any two attempts of the same unit
+write the same KV set with the same bytes.
+
+### 4.4 Epochs and fencing
+
+`claim(unit_plan)` requires a Unit Plan derived for this job's Logical Index
+(else `InvalidArgument`), then runs one transaction that requires a `Building`
+manifest and an unfailed `BuildState` and sets `epoch + 1`, a new random
+`writer_token`, the Unit Plan digest, and the unit count. Its commit outcome is
+not retried when unknown (a retry claims again). If `epoch > 1`, the claim then
+clears the serving range under the new token, because an earlier epoch may have
+committed units of a different plan. The returned `WriterGrant` (epoch, token,
+Unit Plan digest) is what an engine ships to workers.
+
+`run_unit(grant, unit_plan, unit, inputs, ...)` checks the Unit Plan against
+the grant, decodes and validates its inputs before writing, and runs every
+write transaction under the fence of §3.3. A newer claim or publication makes every later transaction of the old grant
+fail with `BulkBuildSuperseded`, an abort with `IndexDropping` or
+`IndexNotFound`, and a recorded failure with its kind; nothing from it commits
+afterwards.
+
+### 4.5 Unit Receipts and publication
+
+A **Unit Receipt** is a plain, canonically encoded struct; it carries no MAC
+because any caller able to forge one can already write the backend.
+
+| Field | Meaning |
+| --- | --- |
+| `epoch`, `unit_plan`, `unit` | Claimed epoch, Unit Plan digest, unit ID |
+| `record_ids` | Closed `[first, last]` Record-ID interval written (`Records` only) |
+| `records`, `leaf_entries`, `kvs` | Vector Records, Leaf Entries, and total serving KVs written |
+| `partitions` | Closed Partition Key spans `(Tree Key, first, last)` written; `ROOT` is the span `[1, 1]` |
+| `tree_manifests` | `(Tree Key, high_water)` of every `TreeManifest` written |
+| `location_digest`, `entry_digest` | `LtHash` sums of `RecordLocation` and `LeafEntry` membership `(tk, pk, id, fields)` |
+| `partition_digest`, `child_digest` | `LtHash` sums of non-root partition centroids `(tk, pk, centroid)` and of Child Entries `(tk, child_pk, centroid)` |
+
+Digests are 512-bit homomorphic multiset hashes (`LtHash` over
+`(Z / 2^64 Z)^8`) and detect builder bugs, not adversarial writers.
+
+`publish(receipts)` reads `BuildState` (`S`, with `N = S.descriptor.items`),
+sorts the receipts, and requires, before any write:
+
+1. **Binding**: `S` has no failure, and every receipt has `epoch = S.epoch` and
+   `unit_plan = S.unit_plan`.
+2. **Completeness**: receipts with the same unit ID are byte-identical
+   (duplicates collapse), and the unit IDs are exactly `0..S.units`.
+3. **Records**: sorted by `first`, every interval has `first <= last` and ends
+   strictly before the next begins, so no Record ID is written by two units;
+   $\sum \text{records} = \sum \text{leaf\_entries} = N$.
+4. **Partitions**, per Tree Key: spans are pairwise disjoint; one span
+   contains `ROOT` (so exactly one); exactly one receipt carries the tree's
+   `high_water`, and every span ends at or below it; the Tree Keys with spans
+   equal those with manifests.
+5. **Conservation**: $\sum \text{location\_digest} = \sum \text{entry\_digest}$
+   (exact leaf membership) and
+   $\sum \text{partition\_digest} = \sum \text{child\_digest}$ (tree closure).
+
+Failures of 1–2 return `InvalidArgument` (the driver can re-run units or
+supply the right set); failures of 3–5 return `Corruption`. Neither is
+persisted, and the build stays `Loading`. On success, one transaction
+update-protects the Manifest and `BuildState`, re-checks epoch, digest, and
+failure, flips the manifest to `Active`, and deletes `BuildState`. A repeated
+or concurrent publication returns the same `Active` identity. Publication
+never re-reads serving data; [`Index::verify`](runtime-operations.md#6-verification)
+audits persistent invariants offline.
+
+**No uncovered KV.** After publication the serving range holds exactly
+$\bigcup_u \text{Out}(u)$, the planned output of every unit: (a) the claim
+cleared older epochs' data, and older-epoch transactions conflict on
+`BuildState`; (b) every transaction committed in the epoch belongs to some unit
+of the bound Unit Plan and, by §4.2, writes a subset of that unit's `Out(u)`;
+(c) every unit has a receipt, so some attempt committed all of `Out(u)`.
+Equations 3–5 then check that the union is one consistent index. Byte
+determinism is the load-bearing invariant: a nondeterministic unit whose
+partial attempt wrote keys a later attempt did not would leave orphans the
+receipts cannot see, so determinism is tested directly (§7).
+
+### 4.6 Fault model
+
+| Fault | Outcome |
+| --- | --- |
+| Pure-stage worker crash or retry | Re-run the call; identical bytes, consumers keep one copy |
+| Speculative duplicate of a pure call | Identical artifacts collapse; different bytes for one key fail as `Corruption` |
+| Lost artifact | Consumer fails on its expected counts; re-run the producer |
+| Emit worker crash mid-unit | Committed chunks are a subset of `Out(u)`; re-run the unit in the same epoch |
+| Speculative duplicate of an emit unit | Same KV bytes; identical receipts collapse |
+| Lost receipt | `publish` fails completeness; re-run that unit in the same epoch |
+| Different receipts for one unit | `publish` fails (`InvalidArgument`) |
+| Old-epoch writer | Its transactions fail the fence; its receipts fail binding |
+| Unit Plan not matching the grant | `run_unit` fails before writing |
+| Driver crash | Re-run pure stages or reuse stored artifacts; either keep the stored grant and re-run units without receipts, or claim a new epoch and re-run all units |
+| Failure of a unit that follows from the build identity (`RecordAlreadyExists`, `Corruption`, `UnsupportedFormat`, `IdExhausted`) | Recorded in `BuildState` under the grant; fences the epoch; status `Failed` |
+| Worker resource or environment failure in a unit (`LimitExceeded` from that worker's graph memory or transaction limits, `Other`) | Returned, not persisted; re-run the unit on an adequate worker |
+| Terminal failure in a pure stage | Returned to the driver, not persisted; the driver aborts |
+
+### 4.7 Local driver
+
+`BulkBuildJob::complete` returns the index if it is already `Active`;
+otherwise it runs the pure stages in process, claims a new epoch, runs units
+wave by wave with bounded local concurrency, and publishes its receipts. A
+restart repeats everything in a new epoch.
+
+Every stage and unit is one crate-internal function over typed inputs that
+returns typed outputs and its receipt. The public primitives decode artifacts
+into those inputs and encode the outputs; the local driver passes typed values
+directly when resident and uses the same artifact codecs when spilling. Unit
+planning, fencing, receipt construction, and publication verification are the
+same code in both paths.
+
+The local driver selects one storage mode:
+
+- **Resident** (`in_memory_mode = true`): selected when the estimated working set
+  fits `memory_bytes`. Artifacts stay in memory as typed values with zero
+  filesystem I/O.
+- **Spill** (`in_memory_mode = false`): otherwise. The attempt creates a
+  process-private `ktann-bulk-{id}-{random}` directory under `workspace`
+  (`LimitExceeded` without one) and writes artifacts there under
+  `scratch_bytes`, without temporary renames or `fsync` because no other
+  attempt reads them. Indexed reads fetch only the requested slice through a
+  bounded LRU of open file handles that drops reclaimed paths. Each stage
+  reclaims the artifacts no later stage consumes, and the attempt removes the
+  directory when it ends, including on error or cancellation; only a process
+  crash leaves one behind.
 
 ## 5. Abort and failure
 
@@ -222,37 +425,66 @@ publication returns the same `Active` identity.
 removes the index prefix. Caller-owned `InputSnapshot` and workspace root
 directories are never removed. `Active` indexes cannot be aborted.
 
-Terminal input, integrity, and resource failures (`Corruption`,
-`InvalidArgument`, `LimitExceeded`, `RecordAlreadyExists`, and similar) are
-recorded in `BuildState` for the failing epoch and require `abort` and a new
-build. Cancellation, deadlines, contention, and superseded ownership leave the
-build restartable.
+Build Unit failures that every attempt would repeat — duplicate Record IDs,
+corrupt or unsupported input, and exhausted identifiers — are recorded in
+`BuildState` for the grant's epoch and require `abort` and a new build; serving
+data already committed stays hidden until `abort` removes the index prefix.
+Resource limits of one worker, environment errors, cancellation, deadlines,
+contention, superseded ownership, invalid primitive arguments, pure-stage
+failures, and failed receipt verification are returned without being
+persisted and leave the build restartable.
 
 ## 6. Scale model
 
-Memory per stage is bounded by `memory_bytes`, `parallelism`, and shard size, not
-by $N$, except for compact per-leaf metadata:
+Memory per call is bounded by the plan's `memory_bytes`, `parallelism`, and shard
+size, not by $N$, except for compact per-leaf and per-tree metadata:
 
-| Stage | Working set |
+| Call | Working set |
 | --- | --- |
-| `ShardPlan` | Sample of up to `131,072` rows (`<= memory_bytes / 2`); up to `65,536` Coarse Shards and `4,096` ID buckets |
-| Scatter / Leaves | At most the concurrent shards' rows and refinement scratch (`~12 MiB` per `~152k`-row shard) |
-| Leaf plan | `16 B` per leaf (Partition Key assignment) plus `(Tree Key, count)` runs per shard |
-| Trees | At most `G` leaf centroids per plan or shard group, plus level-2 centroids and `8 B` per leaf of parent hints for trees deeper than two levels |
-| Records / Leaves emission | One Record-ID bucket's references or the concurrent shards' leaves |
+| `plan` | Sample of up to `131,072` rows (`<= memory_bytes / 2`); up to `65,536` Coarse Shards and `4,096` ID buckets |
+| `scatter` / `leaves` | One unit's rows, or one shard's rows plus refinement scratch (`~12 MiB` per `~152k`-row shard) |
+| `unit_plan` | `(Tree Key, count)` runs per shard and per-tree, per-group, and per-unit entries |
+| Tree units | At most `G` leaf centroids, or the level-2 centroids of one tree |
+| `Records` / `Leaves` units | One Record-ID bucket's references and locations (at most `4,096` buckets, so `~N / 4,096` entries: about `0.5 GiB` at `10^10`), or one shard's state |
+| `publish` | One receipt per unit plus one span per (unit, tree) |
 
-At `10^10` `768`-dimensional records with the default `64..512`-entry leaves
-(about `3 x 10^7` leaves), the per-leaf metadata is about `0.5 GiB` of leaf plan
-and `0.25 GiB` of parent hints, while upper-tree centroids never exceed `G` at
-a time. Serving writes (`~2 x 10^10` KVs) and segment reads remain linear in
-$N$ on one worker; distributing them across machines belongs to external
-engines ([ADR 0030](../adr/0030-sharded-single-worker-bulk-build.md)).
+The Build Plan holds up to `65,536` coarse centers (up to `192 MiB` at `768`
+dimensions) and is broadcast to every worker. At `10^10` `768`-dimensional
+records with the default `64..512`-entry leaves (about `3 x 10^7` leaves), a
+single tree splits into roughly `memory_bytes`-sized groups whose `Level2Plan`
+and `Level2Emit` units run in parallel, and only `TreeTop` holds all level-2
+centroids (about `10^5`). Serving writes (`~2 x 10^10` KVs) and segment reads
+spread across `Records` and `Leaves` units on as many machines as the engine
+provides; the Scatter-to-Leaves and Scatter/Leaves-to-Records exchanges are
+shuffles of `O(scatter units x shards)` and `O(shards x buckets)` keyed
+fragments that the engine moves. Scatter units hold their rows in memory, so a
+larger pinned `memory_bytes` means fewer, larger units and fragments: at `10^10`
+rows, `16 GiB` gives about `2 x 10^4` scatter units and up to about
+`1.3 x 10^9` row fragments of a few rows each, which engines should store
+grouped per scatter unit (as sort-based shuffles do) rather than as individual
+objects.
 
 ## 7. Verification
 
-- `tests/bulk_build/artifacts.rs`: segmented `InputSnapshot` rollover, restart reopen,
-  quota enforcement, frame/segment digest tamper rejection, and format version
-  checks.
+- `src/bulk/{artifact,receipt}.rs` unit tests: artifact and receipt codecs
+  (tamper, version, and noncanonical rejection) and every publication
+  equation against forged receipt sets.
+- `tests/bulk_build/artifacts.rs`: segmented `InputSnapshot` rollover, restart
+  reopen, quota enforcement, frame/segment digest tamper rejection, and format
+  version checks.
+- `tests/bulk_build/distributed.rs` with the reference engine in
+  `tests/support/bulk_driver.rs` (concurrent workers with separate Runtimes
+  over one backend that exchange only artifact, grant, and receipt bytes):
+  byte-identical serving KVs to `complete` for light and grouped heavy trees
+  across workers of different parallelism with duplicated and interrupted
+  units; lost receipts blocking publication until units re-run; a new claim
+  clearing an old epoch and fencing its writers; a foreign Unit Plan refused
+  before writing; misrouted, missing, double-counted, conflicting, tampered,
+  and foreign-version artifacts rejected without failing the build; and, before
+  `Active`, receipts with a Record ID claimed twice (with balanced counts and
+  digests), overlapping Partition Keys, missing or duplicate `ROOT`, stale
+  `high_water`, another epoch or Unit Plan, conflicting duplicates, or missing
+  units.
 - `tests/bulk_build/` (`parity.rs`, `complete.rs`, `graphs.rs`, `load.rs`,
   `mips.rs`, `routing.rs`, `routing_verify.rs`): direct activation, resident vs.
   spill layout parity, memory-bounded grouped upper trees, writer fencing and
@@ -260,4 +492,5 @@ engines ([ADR 0030](../adr/0030-sharded-single-worker-bulk-build.md)).
   cancellation, graph publication and serving, MIPS geometry, filtered
   multi-level routing, and abort.
 - `tests/support/bulk_load_adapter.rs`: shared RocksDB and FoundationDB durable
-  reopen, completion, `Index::verify`, and spill-directory removal.
+  reopen of a claimed epoch, idempotent unit re-runs, receipt publication,
+  `Index::verify`, and spill-directory removal.

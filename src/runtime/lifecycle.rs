@@ -857,7 +857,6 @@ pub(crate) async fn build_status<B: Backend>(
     retry: RetryPolicy,
 ) -> Result<crate::api::BulkBuildStatus> {
     use crate::api::BulkBuildStatus;
-    use crate::storage::values::BuildPhase;
     retry_read(options, retry, || async move {
         let mut txn = ReadLogicalTxn::bootstrap(backend.begin_read().await?);
         let id = expected.logical_index_id();
@@ -881,12 +880,10 @@ pub(crate) async fn build_status<B: Backend>(
         if let Some(kind) = state.failure {
             return Ok(BulkBuildStatus::Failed { kind });
         }
-        Ok(match state.phase {
-            BuildPhase::Preparing => BulkBuildStatus::Preparing,
-            BuildPhase::Loading => BulkBuildStatus::Loading,
-            BuildPhase::Loaded => BulkBuildStatus::Loaded {
-                entries: state.total_entries,
-            },
+        Ok(if state.epoch == 0 {
+            BulkBuildStatus::Preparing
+        } else {
+            BulkBuildStatus::Loading
         })
     })
     .await

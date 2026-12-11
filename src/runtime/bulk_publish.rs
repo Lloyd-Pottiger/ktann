@@ -1,55 +1,84 @@
-//! Atomic `Loaded -> Active` publication of a completed Bulk Build.
+//! Receipt-verified atomic `Building -> Active` publication of a Bulk Build.
 //!
 //! Publication trusts the transactional durability of the serving KVs the claimed epoch
-//! committed, exactly like online mutations: Bulk Build already proved exact record
-//! inventory, leaf membership, and tree closure before sealing `Loaded`, and offline
+//! committed, exactly like online mutations. It verifies the epoch's complete Unit Receipt
+//! set in memory, then one transaction re-checks the epoch and Unit Plan, deletes
+//! `BuildState`, and flips the Index Manifest to `Active`. Offline
 //! [`Index::verify`](crate::api::Index::verify) audits persistent invariants on demand.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::api::{Error, ErrorKind, Result};
+use crate::bulk::UnitReceipt;
+use crate::bulk::receipt::{ReceiptBinding, ReceiptTotals, verify_receipts};
 use crate::observe::labels::Operation;
 use crate::storage::ReadLogicalTxn;
 use crate::storage::backend::{Backend, ReadTxn};
 use crate::storage::keys::LogicalKey;
-use crate::storage::values::{
-    BuildDescriptor, BuildPhase, IndexLifecycle, IndexManifest, PersistentValue,
-};
+use crate::storage::values::{BuildDescriptor, IndexLifecycle, IndexManifest, PersistentValue};
 
 use super::bulk_worker::{self, BulkContext, UnknownCommit, corrupt, retry_ctx_write, retry_read};
-#[cfg(any(test, feature = "test-support"))]
-use super::{OperationContext, lifecycle::RetryPolicy};
 
-#[cfg(any(test, feature = "test-support"))]
-pub(crate) async fn publish<B: Backend>(
-    context: &mut OperationContext<B>,
-    index: IndexManifest,
-    descriptor: BuildDescriptor,
-    retry: RetryPolicy,
-) -> Result<IndexManifest> {
-    let mut bulk = BulkContext::new(context, retry);
-    publish_with_bulk(&mut bulk, index, descriptor).await
-}
-
-/// Atomically deletes a `Loaded` build's `BuildState` and flips its Index Manifest to
-/// `Active`, returning the already-`Active` manifest when another caller published first.
-pub(crate) async fn publish_with_bulk<B: Backend>(
+/// Verifies `receipts` against the claimed epoch and atomically publishes the index,
+/// returning the already-`Active` manifest (with zero totals) when another caller published
+/// first. Verification failures are returned without being persisted.
+pub(crate) async fn publish_receipts<B: Backend>(
     bulk: &mut BulkContext<'_, B>,
-    index: IndexManifest,
-    descriptor: BuildDescriptor,
-) -> Result<IndexManifest> {
+    index: &IndexManifest,
+    descriptor: &BuildDescriptor,
+    receipts: Vec<UnitReceipt>,
+) -> Result<(IndexManifest, ReceiptTotals)> {
     bulk.checkpoint()?;
     let id = index.logical_index_id();
-    let active = index.clone().with_lifecycle(IndexLifecycle::Active);
-    let (index_ref, descriptor_ref, active_ref) = (&index, &descriptor, &active);
     let backend = bulk.backend();
+    let snapshot = retry_read(bulk.options(), bulk.retry(), || {
+        let backend = Arc::clone(&backend);
+        async move {
+            let mut txn = ReadLogicalTxn::bootstrap(backend.begin_read().await?);
+            let fetched = txn
+                .batch_get(vec![LogicalKey::Manifest(id), LogicalKey::BuildState(id)])
+                .await?;
+            Ok(fetched)
+        }
+    })
+    .await?;
+    let mut fetched = snapshot.into_iter();
+    let (manifest, state) = (fetched.next().flatten(), fetched.next().flatten());
+    match manifest {
+        Some(PersistentValue::IndexManifest(m)) if m.has_same_immutable_identity(index) => {
+            match m.lifecycle() {
+                IndexLifecycle::Active => return Ok((*m, ReceiptTotals::default())),
+                IndexLifecycle::Dropping => return Err(Error::new(ErrorKind::IndexDropping)),
+                IndexLifecycle::Building => {}
+            }
+        }
+        None => return Err(Error::new(ErrorKind::IndexNotFound)),
+        _ => return Err(corrupt()),
+    }
+    let state = match state {
+        Some(PersistentValue::BuildState(s)) if s.descriptor == *descriptor => *s,
+        _ => return Err(corrupt()),
+    };
+    if let Some(kind) = state.failure {
+        return Err(Error::new(kind));
+    }
+    if state.epoch == 0 {
+        return Err(Error::new(ErrorKind::BulkBuildBusy));
+    }
+    let binding = ReceiptBinding {
+        epoch: state.epoch,
+        unit_plan: state.unit_plan,
+        units: state.units,
+        items: descriptor.input().items(),
+    };
+    let totals = bulk
+        .blocking(move || verify_receipts(binding, receipts))
+        .await?;
+
+    let active = index.clone().with_lifecycle(IndexLifecycle::Active);
+    let (index_ref, descriptor_ref, active_ref) = (index, descriptor, &active);
     let budget = backend.admission_budget();
-    // The epoch read by the last attempt (`0` = none), so a terminal failure is stamped on
-    // that epoch only.
-    let epoch = AtomicU64::new(0);
-    let epoch_ref = &epoch;
-    let result = retry_ctx_write(
+    let published = retry_ctx_write(
         bulk,
         backend.as_ref(),
         budget,
@@ -67,19 +96,15 @@ pub(crate) async fn publish_with_bulk<B: Backend>(
                 IndexLifecycle::Dropping => return Err(Error::new(ErrorKind::IndexDropping)),
                 IndexLifecycle::Building => {}
             }
-            let state = match txn.get_for_update(LogicalKey::BuildState(id)).await? {
+            let current = match txn.get_for_update(LogicalKey::BuildState(id)).await? {
                 Some(PersistentValue::BuildState(s)) if s.descriptor == *descriptor_ref => *s,
                 _ => return Err(corrupt()),
             };
-            if let Some(kind) = state.failure {
+            if let Some(kind) = current.failure {
                 return Err(Error::new(kind));
             }
-            epoch_ref.store(state.epoch, Ordering::Relaxed);
-            if state.phase != BuildPhase::Loaded {
-                return Err(Error::new(ErrorKind::BulkBuildBusy));
-            }
-            if state.total_records != descriptor_ref.input().items() {
-                return Err(corrupt());
+            if current.epoch != binding.epoch || current.unit_plan != binding.unit_plan {
+                return Err(Error::new(ErrorKind::BulkBuildSuperseded));
             }
             txn.delete(LogicalKey::BuildState(id)).await?;
             txn.put(
@@ -90,14 +115,8 @@ pub(crate) async fn publish_with_bulk<B: Backend>(
             Ok((Some(txn), active_ref.clone()))
         },
     )
-    .await;
-    let epoch = epoch.into_inner();
-    if let Err(e) = &result
-        && epoch > 0
-    {
-        bulk_worker::record_failure(bulk, &index, epoch, None, e.kind()).await?;
-    }
-    result
+    .await?;
+    Ok((published, totals))
 }
 
 /// Recognizes publication for the handle's immutable identity across transient read aborts.

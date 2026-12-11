@@ -18,6 +18,7 @@ use ktann::storage::keys::KeyRange;
 use ktann_memory::test_support::{CommitFault, TestConfig};
 use ktann_memory::{MemoryBackend, MemoryReadTxn, MemoryWriteTxn};
 
+use crate::bulk_driver::load;
 use crate::common::{assert_verified, config, construction_options, record, runtime};
 use crate::load::{Gate, Gated, TEST_MAX_TXN_BYTES, TEST_MAX_TXN_MUTATIONS, reservation};
 
@@ -135,14 +136,12 @@ async fn build_publish_reopen_and_online_mutations_are_complete() {
         let dir = tempfile::tempdir().unwrap();
         let memory = MemoryBackend::new();
         let first = runtime(memory.clone());
-        let (job, _) = reservation(&first, &dir, count).await;
+        let (job, input) = reservation(&first, &dir, count).await;
         let opts = worker_options(&dir);
-        job.run_worker(opts.clone()).await.unwrap();
+        // The driver crashes after every unit committed but before publication.
+        let receipts = load(&job, &input, &opts).await.unwrap();
         let id = job.logical_index_id();
-        assert!(matches!(
-            job.status().await.unwrap(),
-            BulkBuildStatus::Loaded { .. }
-        ));
+        assert_eq!(job.status().await.unwrap(), BulkBuildStatus::Loading);
         fs::rename(
             dir.path().join("source"),
             dir.path().join("relocated-source"),
@@ -152,7 +151,8 @@ async fn build_publish_reopen_and_online_mutations_are_complete() {
 
         let rt = runtime(memory.clone());
         let job = rt.open_bulk_build("bulk").await.unwrap();
-        job.run_worker(opts.clone()).await.unwrap(); // sealed Loaded survives source relocation
+        // Publication needs only the receipts, not the source.
+        job.publish(receipts).await.unwrap();
         let index = job.complete(opts.clone()).await.unwrap();
         assert_eq!(index.logical_index_id(), id);
         assert_eq!(
@@ -209,7 +209,10 @@ async fn build_publish_reopen_and_online_mutations_are_complete() {
                 .unwrap()
                 .is_some()
         );
-        assert_eq!(job.publish().await.unwrap().logical_index_id(), id);
+        assert_eq!(
+            job.publish(Vec::new()).await.unwrap().logical_index_id(),
+            id
+        );
         rt.drop_index("bulk").await.unwrap();
         let replacement = rt
             .create_index("bulk", config(Metric::L2, true))
@@ -217,7 +220,7 @@ async fn build_publish_reopen_and_online_mutations_are_complete() {
             .unwrap();
         assert_ne!(replacement.logical_index_id(), id);
         assert_eq!(
-            job.publish().await.unwrap_err().kind(),
+            job.publish(Vec::new()).await.unwrap_err().kind(),
             ErrorKind::IndexNotFound
         );
         rt.shutdown().await.unwrap();
@@ -233,7 +236,7 @@ async fn abort_during_worker_execution_fences_writes_and_reclaims_workspace() {
     gate.arm(2);
     let worker = job.clone();
     let args = opts.clone();
-    let pending = tokio::spawn(async move { worker.run_worker(args).await });
+    let pending = tokio::spawn(async move { worker.complete(args).await });
     gate.wait().await;
     job.abort().await.unwrap();
     assert_eq!(job.status().await.unwrap(), BulkBuildStatus::Aborted);
@@ -257,11 +260,10 @@ async fn unknown_outcomes_at_publication_are_idempotent() {
         let dir = tempfile::tempdir().unwrap();
         let memory = MemoryBackend::with_test_config(TestConfig::default());
         let rt = runtime(memory.clone());
-        let (job, _) = reservation(&rt, &dir, 19).await;
-        let opts = worker_options(&dir);
-        job.run_worker(opts.clone()).await.unwrap();
+        let (job, input) = reservation(&rt, &dir, 19).await;
+        let receipts = load(&job, &input, &worker_options(&dir)).await.unwrap();
         memory.set_fault_plan(vec![fault]).unwrap();
-        let index = job.complete(opts).await.unwrap();
+        let index = job.publish(receipts).await.unwrap();
         assert_verified(&index, None).await;
         assert_eq!(job.status().await.unwrap(), BulkBuildStatus::Published);
         rt.shutdown().await.unwrap();
@@ -275,21 +277,20 @@ async fn worker_claim_and_chunk_unknown_outcomes_recover() {
             let dir = tempfile::tempdir().unwrap();
             let memory = MemoryBackend::with_test_config(TestConfig::default());
             let rt = runtime(memory.clone());
-            let (job, _) = reservation(&rt, &dir, 19).await;
+            let (job, input) = reservation(&rt, &dir, 19).await;
             let opts = worker_options(&dir).with_parallelism(1).unwrap();
             let mut plan = vec![CommitFault::Normal; position];
             plan.push(fault);
             memory.set_fault_plan(plan).unwrap();
-            let first = job.run_worker(opts.clone()).await;
-            if position == 0 {
+            let first = load(&job, &input, &opts).await;
+            let receipts = if position == 0 {
                 assert_eq!(first.unwrap_err().kind(), ErrorKind::CommitOutcomeUnknown);
-                job.run_worker(opts.clone()).await.unwrap();
+                load(&job, &input, &opts).await.unwrap()
             } else {
-                first.unwrap();
-            }
-            let index = job.publish().await.unwrap();
+                first.unwrap()
+            };
+            let index = job.publish(receipts).await.unwrap();
             assert_verified(&index, None).await;
-            assert_eq!(artifact_directories(opts.workspace().unwrap()), 0);
             rt.shutdown().await.unwrap();
         }
     }
@@ -299,13 +300,12 @@ async fn worker_claim_and_chunk_unknown_outcomes_recover() {
 async fn abort_wins_against_a_prepared_publication_transaction() {
     let dir = tempfile::tempdir().unwrap();
     let (_, gate, rt) = gated_runtime();
-    let (job, _) = reservation(&rt, &dir, 19).await;
+    let (job, input) = reservation(&rt, &dir, 19).await;
     let opts = worker_options(&dir);
-    job.run_worker(opts.clone()).await.unwrap();
+    let receipts = load(&job, &input, &opts).await.unwrap();
     gate.arm(1); // hold the activation commit
     let publisher = job.clone();
-    let pub_opts = opts.clone();
-    let pending = tokio::spawn(async move { publisher.complete(pub_opts).await });
+    let pending = tokio::spawn(async move { publisher.publish(receipts).await });
     gate.wait().await;
     job.abort().await.unwrap();
     gate.release.notify_one();
@@ -319,7 +319,7 @@ async fn abort_wins_against_a_prepared_publication_transaction() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn preparation_failure_is_durable_and_removes_spill_scratch() {
+async fn preparation_failure_is_not_persisted_and_removes_spill_scratch() {
     let dir = tempfile::tempdir().unwrap();
     let rt = runtime(MemoryBackend::new());
     let (job, _) = reservation(&rt, &dir, 19).await;
@@ -329,9 +329,10 @@ async fn preparation_failure_is_durable_and_removes_spill_scratch() {
         .with_scratch_bytes(100)
         .unwrap();
     assert_eq!(
-        job.run_worker(opts.clone()).await.unwrap_err().kind(),
+        job.complete(opts.clone()).await.unwrap_err().kind(),
         ErrorKind::LimitExceeded
     );
+    // A pure-stage failure is returned to the driver; nothing was claimed or written.
     assert_eq!(
         rt.open_bulk_build("bulk")
             .await
@@ -339,13 +340,11 @@ async fn preparation_failure_is_durable_and_removes_spill_scratch() {
             .status()
             .await
             .unwrap(),
-        BulkBuildStatus::Failed {
-            kind: ErrorKind::LimitExceeded
-        }
+        BulkBuildStatus::Preparing
     );
     assert_eq!(
-        job.publish().await.unwrap_err().kind(),
-        ErrorKind::LimitExceeded
+        job.publish(Vec::new()).await.unwrap_err().kind(),
+        ErrorKind::BulkBuildBusy
     );
     assert_eq!(artifact_directories(opts.workspace().unwrap()), 0);
     job.abort().await.unwrap();
@@ -357,14 +356,13 @@ async fn preparation_failure_is_durable_and_removes_spill_scratch() {
 async fn concurrent_publishers_resolve_the_same_active_identity() {
     let dir = tempfile::tempdir().unwrap();
     let (_, gate, rt) = gated_runtime();
-    let (job, _) = reservation(&rt, &dir, 19).await;
-    let opts = worker_options(&dir);
-    job.run_worker(opts.clone()).await.unwrap();
+    let (job, input) = reservation(&rt, &dir, 19).await;
+    let receipts = load(&job, &input, &worker_options(&dir)).await.unwrap();
     gate.arm(1);
-    let other = job.clone();
-    let pending = tokio::spawn(async move { other.complete(opts).await });
+    let (other, other_receipts) = (job.clone(), receipts.clone());
+    let pending = tokio::spawn(async move { other.publish(other_receipts).await });
     gate.wait().await;
-    let first = job.publish().await.unwrap();
+    let first = job.publish(receipts).await.unwrap();
     gate.release.notify_one();
     assert_eq!(
         first.logical_index_id(),
@@ -377,19 +375,19 @@ async fn concurrent_publishers_resolve_the_same_active_identity() {
 async fn single_worker_takeover_fences_stale_writer_lanes() {
     let dir = tempfile::tempdir().unwrap();
     let (_, gate, rt) = gated_runtime();
-    let (job, _) = reservation(&rt, &dir, 19).await;
+    let (job, input) = reservation(&rt, &dir, 19).await;
     let opts = worker_options(&dir).with_parallelism(1).unwrap();
     gate.arm(2);
-    let (old, old_opts) = (job.clone(), opts.clone());
-    let pending = tokio::spawn(async move { old.run_worker(old_opts).await });
+    let (old, old_input, old_opts) = (job.clone(), input.clone(), opts.clone());
+    let pending = tokio::spawn(async move { load(&old, &old_input, &old_opts).await });
     gate.wait().await;
-    job.run_worker(opts).await.unwrap();
+    let receipts = load(&job, &input, &opts).await.unwrap();
     gate.release.notify_one();
     assert_eq!(
         pending.await.unwrap().unwrap_err().kind(),
         ErrorKind::BulkBuildSuperseded
     );
-    assert_verified(&job.publish().await.unwrap(), None).await;
+    assert_verified(&job.publish(receipts).await.unwrap(), None).await;
     rt.shutdown().await.unwrap();
 }
 
@@ -398,27 +396,32 @@ async fn premature_publish_does_not_fail_an_in_progress_load() {
     for commit in [1, 2, 3] {
         let dir = tempfile::tempdir().unwrap();
         let (_, gate, rt) = gated_runtime();
-        let (job, _) = reservation(&rt, &dir, 19).await;
+        let (job, input) = reservation(&rt, &dir, 19).await;
         assert_eq!(
-            job.publish().await.unwrap_err().kind(),
+            job.publish(Vec::new()).await.unwrap_err().kind(),
             ErrorKind::BulkBuildBusy
         );
         let opts = worker_options(&dir).with_parallelism(1).unwrap();
         gate.arm(commit);
-        let worker = job.clone();
-        let pending = tokio::spawn(async move { worker.run_worker(opts).await });
+        let (worker, worker_input) = (job.clone(), input.clone());
+        let pending = tokio::spawn(async move { load(&worker, &worker_input, &opts).await });
         gate.wait().await;
+        // Before the claim commits nothing is claimed; afterwards the receipts are missing.
         assert_eq!(
-            job.publish().await.unwrap_err().kind(),
-            ErrorKind::BulkBuildBusy
+            job.publish(Vec::new()).await.unwrap_err().kind(),
+            if commit == 1 {
+                ErrorKind::BulkBuildBusy
+            } else {
+                ErrorKind::InvalidArgument
+            }
         );
         assert!(!matches!(
             job.status().await.unwrap(),
             BulkBuildStatus::Failed { .. }
         ));
         gate.release.notify_one();
-        pending.await.unwrap().unwrap();
-        assert_verified(&job.publish().await.unwrap(), None).await;
+        let receipts = pending.await.unwrap().unwrap();
+        assert_verified(&job.publish(receipts).await.unwrap(), None).await;
         rt.shutdown().await.unwrap();
     }
 }

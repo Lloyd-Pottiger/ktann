@@ -75,14 +75,9 @@ async fn graph_publication_preserves_membership_and_supports_mutations() {
             ErrorKind::IndexBuilding
         );
         let options = worker(&dir);
-        job.run_worker(options.clone()).await.unwrap();
-        assert!(matches!(
-            job.status().await.unwrap(),
-            BulkBuildStatus::Loaded { .. }
-        ));
-        // Accepted Serving bytes survive loss of the source and a worker takeover.
+        job.complete(options.clone()).await.unwrap();
+        // A published index survives loss of the source and a repeated completion.
         fs::remove_dir_all(dir.path().join("source")).unwrap();
-        job.run_worker(options.clone()).await.unwrap();
         let index = job.complete(options.clone()).await.unwrap();
         assert_verified(&index, Some(count)).await;
         // All internal partitions here have <= 4 children (< GRAPH_MIN_NODES),
@@ -195,7 +190,7 @@ async fn graph_publication_preserves_membership_and_supports_mutations() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn graph_preparation_failure_is_terminal_hidden_and_identity_bound() {
+async fn graph_resource_failure_is_restartable_hidden_and_identity_bound() {
     for refinement in [false, true] {
         let dir = tempfile::tempdir().unwrap();
         let runtime = runtime(MemoryBackend::new());
@@ -229,13 +224,16 @@ async fn graph_preparation_failure_is_terminal_hidden_and_identity_bound() {
             worker(&dir).with_graph_memory_bytes(1).unwrap()
         };
         assert_eq!(
-            job.run_worker(options.clone()).await.unwrap_err().kind(),
+            job.complete(options.clone()).await.unwrap_err().kind(),
             ErrorKind::LimitExceeded
         );
+        // Worker resource limits are returned, not persisted: another worker may succeed.
         assert_eq!(
             job.status().await.unwrap(),
-            BulkBuildStatus::Failed {
-                kind: ErrorKind::LimitExceeded
+            if refinement {
+                BulkBuildStatus::Preparing
+            } else {
+                BulkBuildStatus::Loading
             }
         );
         assert_eq!(
@@ -243,7 +241,7 @@ async fn graph_preparation_failure_is_terminal_hidden_and_identity_bound() {
             ErrorKind::IndexBuilding
         );
         assert_eq!(
-            job.run_worker(options).await.unwrap_err().kind(),
+            job.complete(options).await.unwrap_err().kind(),
             ErrorKind::LimitExceeded
         );
         job.abort().await.unwrap();

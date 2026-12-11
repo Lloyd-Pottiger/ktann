@@ -110,7 +110,7 @@ A Backend Namespace contains name mappings and never-reused Logical Index IDs.
 Create reserves an ID and atomically inserts the name mapping and Active
 Manifest. Bulk Build instead reserves a hidden Building Manifest and an initial
 `BuildState` (`0x05`) embedding the immutable source identity and construction
-options; [publication](bulk-build.md#4-verification-and-publication)
+options; [publication](bulk-build.md#45-unit-receipts-and-publication)
 transitions it to Active after exact conservation checks. ID gaps are valid. Drop
 transitions the Manifest to Dropping before deleting data. Each drop binds the
 first resolved Logical Index ID across all transactions, retries, and
@@ -204,7 +204,7 @@ encodings return `Corruption`.
 | `0x0a` | `LeafEntry` | `[TypedValue; non_tree_key_fields]` (no count prefix; 0B on pure-vector/TK-only), `[u8; 20 + 8 * ceil(dim / 64)]` center-relative 1-bit RaBitQ code ([Search](search.md#22-leaf-entry-code); Record ID is in the key) |
 | `0x0b` | `PartitionSynopsis` | `sized16<FieldSynopsis>` for synopsis-tracked non-Tree-Key fields only |
 | `0x0c` | `LeafCenter` | `[u8; 8 + dim]` absolute `i8` RaBitQ code of the leaf's encoding center ([Search](search.md#21-leaf-encoding-center)) |
-| `0x0d` | `BuildState` | Immutable `BuildDescriptor` + `u8` phase (`0=Preparing` iff `epoch == 0`, `1=Loading`, `2=Loaded`), `u64` epoch, 32B `writer_token` (zero iff `epoch == 0`), failure, 4 `u64` counts (`0x0e..=0x11` unused) |
+| `0x0d` | `BuildState` | Immutable `BuildDescriptor` + `u64` epoch (`0` = unclaimed `Preparing`), 32B `writer_token`, 32B Unit Plan digest, `u32` unit count (all zero iff `epoch == 0`), failure (only when `epoch >= 1`) (`0x0e..=0x11` unused) |
 | `0x12` | `GraphDescriptor` | `u32` nodes (`1_024..=16_386`), `u64` payload bytes, 16B offline binding (covers the Header `graph_epoch`), 16B checksum |
 | `0x13` | `GraphChunk` | `sized32` chunk bytes (complete KV value `<= 100,000` bytes; embeds `base_keys`) |
 | `0x15` | `ChildDelta` | `sized32<u64 BE>` `added`, `sized32<u64 BE>` `removed` (strictly ascending, disjoint, non-empty; `0x14` unused) |
@@ -327,12 +327,24 @@ Bulk Build binary files use `storage::FORMAT_VERSION = 1`:
     hash, total item count, total byte length, and SHA-256 of `segments.bin`.
     Version mismatch returns `UnsupportedFormat`; unknown kinds, checksum
     mismatches, truncation, or trailing bytes return `Corruption`.
-- **Spill scratch**: process-private files under one attempt's
-  `ktann-bulk-*` directory, checksummed per slice with `xxh3_64` and never read
-  by another attempt or process, so their layout is not a persistent format.
+- **Stage Artifacts**: `KTANNBF`, big-endian `FORMAT_VERSION`, kind byte
+  (`3..=15`, one per `ArtifactKey` variant), a big-endian `u64` fingerprint of
+  the KTANN build (FNV-1a over its source and lockfile, from `build.rs`; another
+  build's frame is `InvalidArgument`), the 32-byte SHA-256 Build Plan
+  digest (the Build Plan's own artifact carries zeros), the routing key's
+  big-endian `u32` fields, an opaque body, and a trailing 8-byte big-endian
+  `xxh3_64` over everything before it. Bodies are
+  internal and change with `FORMAT_VERSION`; decoding follows the
+  [artifact rules](bulk-build.md#41-stage-artifacts). The local driver's
+  spill files reuse the same codecs under one attempt's private
+  `ktann-bulk-*` directory.
+- **Writer Grant and Unit Receipt**: the same frame with kind bytes `17` and
+  `16` and canonical big-endian bodies; receipts sort partition spans by
+  `(Tree Key, first)` and Tree Manifests by Tree Key, and decoding rejects
+  unsorted or duplicate entries.
 - **Homomorphic multiset digest (`LtHash`)**: eight `u64` lanes combined by
-  wrapping lane-wise addition over `(Z / 2^64 Z)^8`, computed in memory and
-  never persisted. Conservation digests (`from_membership`, `from_edge`) use
+  wrapping lane-wise addition over `(Z / 2^64 Z)^8`, carried in Unit Receipts
+  and never persisted in the backend. Conservation digests (`from_membership`, `from_edge`) use
   four seeded `xxh3_128` evaluations over canonical domain-separated bytes.
 
 Build metadata `Debug` output redacts source and workspace locators, worker

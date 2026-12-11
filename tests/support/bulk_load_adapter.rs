@@ -11,6 +11,8 @@ use ktann::bulk::InputSnapshot;
 use ktann::runtime::Runtime;
 use ktann::storage::backend::Backend;
 
+#[path = "bulk_driver.rs"]
+pub mod bulk_driver;
 #[path = "graph_history.rs"]
 pub mod graph_history;
 
@@ -141,7 +143,13 @@ async fn exercise_mode<B: Backend>(
             if updates { 256 * 1024 } else { 8192 },
         )
         .unwrap();
-    job.run_worker(worker.clone()).await.unwrap();
+    // An engine runs every unit, then its driver crashes before publication.
+    let engine = bulk_driver::Engine {
+        workers: vec![job.clone()],
+        input: source.clone(),
+        options: vec![worker.clone()],
+    };
+    let (prepared, grant, receipts) = engine.load(bulk_driver::Faults::default()).await.unwrap();
     runtime.shutdown().await.unwrap();
 
     let runtime = Runtime::new(
@@ -151,17 +159,26 @@ async fn exercise_mode<B: Backend>(
     .unwrap();
     let reopened = runtime.open_bulk_build("bulk-loader").await.unwrap();
     assert_eq!(reopened.logical_index_id(), id);
-    reopened.run_worker(worker.clone()).await.unwrap();
-    assert!(matches!(
-        reopened.status().await.unwrap(),
-        BulkBuildStatus::Loaded { entries } if entries > record_count
-    ));
+    assert_eq!(reopened.status().await.unwrap(), BulkBuildStatus::Loading);
     assert_eq!(
         runtime.open_index("bulk-loader").await.unwrap_err().kind(),
         ErrorKind::IndexBuilding
     );
+    // The durable grant lets a recovered driver re-run units idempotently.
+    let engine = bulk_driver::Engine {
+        workers: vec![reopened.clone()],
+        ..engine
+    };
+    for spec in prepared.units.units() {
+        let rerun = engine
+            .run_unit(&prepared, &grant, spec.id, 0)
+            .await
+            .unwrap();
+        assert!(receipts.contains(&rerun.receipt));
+    }
 
     let raw = backend();
+    reopened.publish(receipts).await.unwrap();
     let index = reopened.complete(worker.clone()).await.unwrap();
     let verified = index
         .verify(ktann::api::VerifyOptions::default())

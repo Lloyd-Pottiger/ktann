@@ -1,4 +1,4 @@
-//! Unified index-scoped Bulk Build request identity, phase, writer fence, and sealed inventory.
+//! Unified index-scoped Bulk Build request identity, claimed epoch, writer fence, and bound Unit Plan.
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -73,72 +73,36 @@ impl fmt::Debug for BuildDescriptor {
     }
 }
 
-/// High-level persisted phase of one Bulk Build.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum BuildPhase {
-    /// Reserved and not yet claimed by a worker (`epoch == 0`).
-    Preparing,
-    /// A worker owns `epoch` and is constructing and emitting serving KV entries.
-    Loading,
-    /// All serving KV entries are written and their inventory is sealed.
-    Loaded,
-}
-
-impl BuildPhase {
-    const fn to_u8(self) -> u8 {
-        match self {
-            Self::Preparing => 0,
-            Self::Loading => 1,
-            Self::Loaded => 2,
-        }
-    }
-
-    fn from_u8(tag: u8) -> Result<Self> {
-        match tag {
-            0 => Ok(Self::Preparing),
-            1 => Ok(Self::Loading),
-            2 => Ok(Self::Loaded),
-            _ => Err(corrupt()),
-        }
-    }
-}
-
 /// Authoritative index-scoped state of one `Building` Logical Index (`0x05`).
 ///
-/// Combines the immutable [`BuildDescriptor`] with mutable execution phase,
-/// attempt epoch (`0` when freshly reserved, `>= 1` once claimed), writer
-/// fence token, terminal failure, and sealed topology counts. Deleted atomically
-/// when the Index Manifest transitions to `Active`.
+/// Combines the immutable [`BuildDescriptor`] with the claimed epoch (`0` while unclaimed
+/// `Preparing`), its writer fence token, the bound Unit Plan digest and unit count, and a
+/// terminal failure. Deleted atomically when the Index Manifest transitions to `Active`.
 #[derive(Clone, Eq, PartialEq)]
 pub struct BuildState {
     pub(crate) descriptor: BuildDescriptor,
-    pub(crate) phase: BuildPhase,
-    /// `0` when freshly reserved (unclaimed); `>= 1` once a worker claims an attempt.
+    /// `0` when freshly reserved (unclaimed); `>= 1` once a driver claims an epoch.
     pub(crate) epoch: u64,
-    /// Non-zero once `epoch >= 1` authorizes one writer; `[0; 32]` while reserved.
+    /// Non-zero once `epoch >= 1` authorizes the epoch's writers; `[0; 32]` while reserved.
     pub(crate) writer_token: [u8; 32],
+    /// SHA-256 of the Unit Plan the epoch is bound to; `[0; 32]` while reserved.
+    pub(crate) unit_plan: [u8; 32],
+    /// Number of Build Units in the bound Unit Plan.
+    pub(crate) units: u32,
     pub(crate) failure: Option<ErrorKind>,
-    pub(crate) total_records: u64,
-    pub(crate) total_entries: u64,
-    pub(crate) trees: u64,
-    pub(crate) partitions: u64,
 }
 
 impl BuildState {
     /// Creates the initial reserved (unclaimed) state for a newly reserved `Building` index.
     #[must_use]
     pub fn reserved(descriptor: BuildDescriptor) -> Self {
-        let total_records = descriptor.input().items();
         Self {
             descriptor,
-            phase: BuildPhase::Preparing,
             epoch: 0,
             writer_token: [0; 32],
+            unit_plan: [0; 32],
+            units: 0,
             failure: None,
-            total_records,
-            total_entries: 0,
-            trees: 0,
-            partitions: 0,
         }
     }
 
@@ -148,27 +112,31 @@ impl BuildState {
         &self.descriptor
     }
 
-    /// Returns whether `kind` is a terminal persisted bulk-build failure category.
+    /// Returns whether a Build Unit error with `kind` follows from the build identity (its
+    /// input, configuration, and plan) rather than from one worker, and so is recorded as the
+    /// build's terminal failure.
+    ///
+    /// Duplicate Record IDs, corrupt or unsupported input, and exhausted identifiers fail
+    /// every attempt alike. Resource limits (`LimitExceeded`, `TransactionTooLarge`) depend on
+    /// one worker's options and `Other` on its environment, so they stay retryable: a
+    /// driver either fixes the worker or aborts.
     #[must_use]
-    pub(crate) fn is_terminal_failure(kind: ErrorKind) -> bool {
-        FAILURE_KINDS.iter().any(|&(_, k)| k == kind)
+    pub(crate) fn is_build_failure(kind: ErrorKind) -> bool {
+        matches!(
+            kind,
+            ErrorKind::RecordAlreadyExists
+                | ErrorKind::Corruption
+                | ErrorKind::UnsupportedFormat
+                | ErrorKind::IdExhausted
+        )
     }
 
     pub(crate) fn validate(&self) -> Result<()> {
-        if self.epoch == 0 {
-            if self.phase != BuildPhase::Preparing
-                || self.writer_token != [0; 32]
-                || self.failure.is_some()
-                || self.total_records != self.descriptor.input().items()
-                || self.total_entries != 0
-                || self.trees != 0
-                || self.partitions != 0
-            {
-                return Err(Error::invalid_argument());
-            }
-            return Ok(());
-        }
-        if self.phase == BuildPhase::Preparing || self.writer_token == [0; 32] {
+        let reserved = self.writer_token == [0; 32]
+            && self.unit_plan == [0; 32]
+            && self.units == 0
+            && self.failure.is_none();
+        if (self.epoch == 0) != reserved || (self.epoch != 0 && self.writer_token == [0; 32]) {
             return Err(Error::invalid_argument());
         }
         Ok(())
@@ -178,10 +146,9 @@ impl BuildState {
 impl fmt::Debug for BuildState {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("BuildState")
-            .field("phase", &self.phase)
             .field("epoch", &self.epoch)
+            .field("units", &self.units)
             .field("failure", &self.failure)
-            .field("total_entries", &self.total_entries)
             .finish_non_exhaustive()
     }
 }
@@ -208,9 +175,10 @@ pub(super) fn encode(encoder: &mut Encoder, state: &BuildState) -> Result<()> {
     encoder.u64(desc.options.sample_items as u64);
     encoder.u8(desc.options.refinement_rounds);
 
-    encoder.u8(state.phase.to_u8());
     encoder.u64(state.epoch);
     encoder.bytes(&state.writer_token);
+    encoder.bytes(&state.unit_plan);
+    encoder.u32(state.units);
     let fail_tag = match state.failure {
         None => 0,
         Some(kind) => FAILURE_KINDS
@@ -219,10 +187,6 @@ pub(super) fn encode(encoder: &mut Encoder, state: &BuildState) -> Result<()> {
             .ok_or_else(Error::invalid_argument)?,
     };
     encoder.u8(fail_tag);
-    encoder.u64(state.total_records);
-    encoder.u64(state.total_entries);
-    encoder.u64(state.trees);
-    encoder.u64(state.partitions);
     Ok(())
 }
 
@@ -242,9 +206,10 @@ pub(super) fn decode(decoder: &mut Decoder) -> Result<BuildState> {
     )
     .map_err(|_| corrupt())?;
 
-    let phase = BuildPhase::from_u8(decoder.u8()?)?;
     let epoch = decoder.u64()?;
     let writer_token = decoder.array()?;
+    let unit_plan = decoder.array()?;
+    let units = decoder.u32()?;
     let failure = match decoder.u8()? {
         0 => None,
         tag => Some(
@@ -254,20 +219,13 @@ pub(super) fn decode(decoder: &mut Decoder) -> Result<BuildState> {
                 .ok_or_else(corrupt)?,
         ),
     };
-    let total_records = decoder.u64()?;
-    let total_entries = decoder.u64()?;
-    let trees = decoder.u64()?;
-    let partitions = decoder.u64()?;
     let value = BuildState {
         descriptor,
-        phase,
         epoch,
         writer_token,
+        unit_plan,
+        units,
         failure,
-        total_records,
-        total_entries,
-        trees,
-        partitions,
     };
     value.validate().map_err(|_| corrupt())?;
     Ok(value)

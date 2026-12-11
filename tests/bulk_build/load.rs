@@ -22,6 +22,7 @@ use ktann_memory::{MemoryBackend, MemoryReadTxn, MemoryWriteTxn};
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
+use crate::bulk_driver::load;
 use crate::common::{assert_verified, config, construction_options, record, runtime};
 
 pub(crate) const TEST_MAX_TXN_MUTATIONS: usize = 7;
@@ -195,7 +196,7 @@ async fn claims_and_chunks_respect_budgets_and_recover_unknown_outcomes() {
             let dir = tempfile::tempdir().unwrap();
             let memory = MemoryBackend::with_test_config(TestConfig::default());
             let rt = runtime(memory.clone());
-            let (job, _) = reservation(&rt, &dir, 19).await;
+            let (job, input) = reservation(&rt, &dir, 19).await;
             let work = dir.path().join("work");
             fs::create_dir(&work).unwrap();
             let opts = BulkWorkerOptions::new()
@@ -212,23 +213,15 @@ async fn claims_and_chunks_respect_budgets_and_recover_unknown_outcomes() {
             }
             faults.push(fault);
             memory.set_fault_plan(faults).unwrap();
-            let result = job.run_worker(opts.clone()).await;
-            if at_claim && fault != CommitFault::Abort {
+            let result = load(&job, &input, &opts).await;
+            let receipts = if at_claim && fault != CommitFault::Abort {
                 assert_eq!(result.unwrap_err().kind(), ErrorKind::CommitOutcomeUnknown);
                 let reopened = rt.open_bulk_build("bulk").await.unwrap();
-                reopened.run_worker(opts.clone()).await.unwrap();
+                load(&reopened, &input, &opts).await.unwrap()
             } else {
-                result.unwrap();
-            }
-            assert!(matches!(
-                job.status().await.unwrap(),
-                BulkBuildStatus::Loaded { .. }
-            ));
-
-            // Calling run_worker again on a Loaded build writes no new backend mutations.
-            let before = memory.history().len();
-            job.run_worker(opts.clone()).await.unwrap();
-            assert_eq!(before, memory.history().len());
+                result.unwrap()
+            };
+            assert_eq!(job.status().await.unwrap(), BulkBuildStatus::Loading);
 
             // Every committed transaction respects the configured mutation and byte bounds.
             for h in memory
@@ -239,7 +232,7 @@ async fn claims_and_chunks_respect_budgets_and_recover_unknown_outcomes() {
                 assert!(h.mutations <= opts.max_txn_mutations());
                 assert!(h.mutation_bytes <= opts.max_txn_bytes());
             }
-            let index = job.publish().await.unwrap();
+            let index = job.publish(receipts).await.unwrap();
             assert_verified(&index, Some(19)).await;
             rt.shutdown().await.unwrap();
         }
@@ -275,8 +268,7 @@ async fn cancellation_mid_load_recovers_cleanly_on_reopen() {
     let ctrl = OperationOptions::default().with_cancellation(cancel.clone());
     let worker_job = job.clone();
     let opts_c = opts.clone();
-    let pending =
-        tokio::spawn(async move { worker_job.run_worker_with_control(opts_c, ctrl).await });
+    let pending = tokio::spawn(async move { worker_job.complete_with_control(opts_c, ctrl).await });
     gate.wait().await;
     cancel.cancel();
     gate.release.notify_one();
@@ -307,15 +299,11 @@ async fn corrupt_input_segment_fails_closed_before_publication() {
     fs::create_dir(&work).unwrap();
     let opts = BulkWorkerOptions::new().with_workspace(work).unwrap();
     assert_eq!(
-        job.run_worker(opts).await.unwrap_err().kind(),
+        job.complete(opts).await.unwrap_err().kind(),
         ErrorKind::Corruption
     );
-    assert_eq!(
-        job.status().await.unwrap(),
-        BulkBuildStatus::Failed {
-            kind: ErrorKind::Corruption
-        }
-    );
+    // Scatter detects the damaged segment before any claim or write.
+    assert_eq!(job.status().await.unwrap(), BulkBuildStatus::Preparing);
     job.abort().await.unwrap();
     rt.shutdown().await.unwrap();
 }
@@ -351,7 +339,7 @@ async fn dropping_in_flight_worker_future_cancels_background_execution() {
         gate.arm(3);
         let fut_job = job.clone();
         let fut_opts = opts.clone();
-        let mut worker_fut = Box::pin(async move { fut_job.run_worker(fut_opts).await });
+        let mut worker_fut = Box::pin(async move { fut_job.complete(fut_opts).await });
         tokio::select! {
             res = &mut worker_fut => panic!("unexpected early completion: {res:?}"),
             () = gate.wait() => {}
@@ -360,7 +348,7 @@ async fn dropping_in_flight_worker_future_cancels_background_execution() {
         gate.release.notify_one();
         tokio::time::sleep(Duration::from_millis(50)).await;
 
-        // Background execution must have stopped rather than sealing `Loaded`, and the
+        // Background execution must have stopped rather than publishing, and the
         // cancelled attempt removes its private spill directory.
         assert!(matches!(
             job.status().await.unwrap(),
@@ -466,15 +454,11 @@ async fn dropping_in_flight_drop_index_and_abort_cancels_remaining_txns() {
             RuntimeConfig::default().with_maintenance(0, 1).unwrap(),
         )
         .unwrap();
-        let (job, _) = reservation(&rt, &dir, 30).await;
-        let work = dir.path().join("work_abort");
-        fs::create_dir(&work).unwrap();
-        job.run_worker(
-            BulkWorkerOptions::new()
-                .with_workspace(work)
-                .unwrap()
-                .with_txn_limits(4, 2048)
-                .unwrap(),
+        let (job, input) = reservation(&rt, &dir, 30).await;
+        load(
+            &job,
+            &input,
+            &BulkWorkerOptions::new().with_txn_limits(4, 2048).unwrap(),
         )
         .await
         .unwrap();

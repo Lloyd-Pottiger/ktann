@@ -49,9 +49,8 @@
 //! 0c LeafCenter         [u8; 8 + dim] absolute i8 RaBitQ encoding center
 //! 0d BuildState         sized<u8 source>, sized<u8 input_manifest>,
 //!                       u64 sample_items, u8 refinement_rounds,
-//!                       u8 phase, u64 epoch, bytes32 writer_token,
-//!                       u8 failure, u64 total_records,
-//!                       u64 total_entries, u64 trees, u64 partitions
+//!                       u64 epoch, bytes32 writer_token,
+//!                       bytes32 unit_plan, u32 units, u8 failure
 //! 12 GraphDescriptor    u32 nodes, u64 bytes,
 //!                       bytes16 binding, bytes16 checksum
 //! 13 GraphChunk         sized<u8>
@@ -108,7 +107,7 @@ pub(crate) use authority::{
     child_code_digest_u128, child_entries_digest_u128, child_entry_digest_from_raw,
 };
 #[doc(inline)]
-pub use build::{BuildDescriptor, BuildPhase, BuildState};
+pub use build::{BuildDescriptor, BuildState};
 pub(crate) use data::TypedScalarRef;
 #[cfg(test)]
 pub(crate) use data::canonical_f64;

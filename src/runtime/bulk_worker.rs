@@ -1,15 +1,15 @@
-//! Single-worker Bulk Build claims, writer fencing, transaction chunking, and spill scratch.
+//! Bulk Build epoch claims, writer fencing, transaction chunking, and the local driver's
+//! spill scratch.
 //!
-//! A worker claims a fresh epoch by installing a random `BuildState.writer_token`, which
-//! every later write transaction conflict-protects, so a newer claim or an abort fences
-//! out any stale writer. Spill scratch lives in a process-private directory removed when
-//! the attempt ends.
+//! A driver claims a fresh epoch bound to one Unit Plan by installing a random
+//! `BuildState.writer_token`, which every later write transaction conflict-protects, so a
+//! newer claim, an abort, or publication fences out any stale writer. Local spill scratch
+//! lives in a process-private directory removed when the attempt ends.
 
 use std::fs;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
 
 use bytes::Bytes;
 
@@ -20,7 +20,7 @@ use crate::observe::labels::Operation;
 use crate::storage::backend::{AdmissionBudget, Backend, WriteTxn};
 use crate::storage::keys::LogicalKey;
 use crate::storage::values::{
-    BuildDescriptor, BuildPhase, BuildState, IndexLifecycle, IndexManifest, PersistentValue,
+    BuildDescriptor, BuildState, IndexLifecycle, IndexManifest, PersistentValue,
 };
 use crate::storage::{LogicalRange, LogicalScanCursor, ReadLogicalTxn, WriteLogicalTxn};
 
@@ -31,6 +31,10 @@ use super::{
 
 #[path = "bulk_pipeline.rs"]
 pub(crate) mod bulk_pipeline;
+#[path = "bulk_primitives.rs"]
+pub(crate) mod bulk_primitives;
+#[path = "bulk_units.rs"]
+pub(crate) mod bulk_units;
 
 pub(super) const MAX_WRITER_LANES: usize = 8;
 const MAX_TXN_AFFECTED_BYTES: usize = 8 * 1024 * 1024;
@@ -44,11 +48,33 @@ pub(crate) fn non_zero_token() -> Result<[u8; 32]> {
     Ok(token)
 }
 
-/// One claimed build epoch and its writer token; every serving write re-checks both.
+/// One claimed build epoch, its writer token, and its bound Unit Plan; every serving write
+/// re-checks all three.
 #[derive(Clone, Copy)]
 pub(crate) struct WriteFence {
     pub epoch: u64,
     pub owner: [u8; 32],
+    pub unit_plan: [u8; 32],
+}
+
+impl From<crate::bulk::WriterGrant> for WriteFence {
+    fn from(grant: crate::bulk::WriterGrant) -> Self {
+        Self {
+            epoch: grant.epoch,
+            owner: grant.writer_token,
+            unit_plan: grant.unit_plan,
+        }
+    }
+}
+
+impl From<WriteFence> for crate::bulk::WriterGrant {
+    fn from(fence: WriteFence) -> Self {
+        Self {
+            epoch: fence.epoch,
+            writer_token: fence.owner,
+            unit_plan: fence.unit_plan,
+        }
+    }
 }
 
 /// Bulk-build execution context borrowing a foreground [`OperationContext`],
@@ -408,33 +434,26 @@ async fn complete_attempt<B: Backend>(
         IndexLifecycle::Dropping => return Err(Error::new(ErrorKind::IndexDropping)),
         IndexLifecycle::Building => {}
     }
-    let state = match state_val {
-        Some(PersistentValue::BuildState(s)) if s.descriptor == *descriptor => s,
+    match state_val {
+        Some(PersistentValue::BuildState(s)) if s.descriptor == *descriptor => {
+            if let Some(kind) = s.failure {
+                return Err(Error::new(kind));
+            }
+        }
         _ => return Err(corrupt()),
-    };
-    if let Some(kind) = state.failure {
-        return Err(Error::new(kind));
     }
-    if is_loaded(&state) {
-        record_loaded_counts(report, &state);
-    } else {
-        let pub_elapsed = report.publish;
-        *report = run_normalized(bulk, index.clone(), descriptor.clone(), options.clone()).await?;
-        report.publish = pub_elapsed;
-    }
-    let started = Instant::now();
-    let publication =
-        super::bulk_publish::publish_with_bulk(bulk, index.clone(), descriptor.clone()).await;
-    report.publish += started.elapsed();
-    publication
+    let (active, attempt) =
+        run_normalized(bulk, index.clone(), descriptor.clone(), options.clone()).await?;
+    *report = attempt;
+    Ok(active)
 }
 
-/// Resumes the durable phase and atomically publishes the original identity.
+/// Runs the local driver to publication, or returns the already-`Active` identity.
 ///
-/// This loop is the single owner of "another caller already finished": a worker superseded
+/// This loop is the single owner of "another caller already finished": a driver superseded
 /// by a newer claim or a publication returns `BulkBuildSuperseded`, and the next attempt
-/// re-reads `(IndexManifest, BuildState)` to publish a sealed build or return the `Active`
-/// index. Any other error is checked once against a concurrent publication before surfacing.
+/// re-reads `(IndexManifest, BuildState)` to return the `Active` index or rebuild in a new
+/// epoch. Any other error is checked once against a concurrent publication before surfacing.
 pub(crate) async fn complete<B: Backend>(
     context: &mut OperationContext<B>,
     index: IndexManifest,
@@ -476,40 +495,12 @@ pub(crate) async fn complete<B: Backend>(
     }
 }
 
-/// Runs sharded construction and backend emission, leaving the index in `Loaded`.
-#[cfg(any(test, feature = "test-support"))]
-pub(crate) async fn run<B: Backend>(
-    context: &mut OperationContext<B>,
-    index: IndexManifest,
-    descriptor: BuildDescriptor,
-    options: BulkWorkerOptions,
-    retry: RetryPolicy,
-) -> Result<()> {
-    let mut bulk = BulkContext::new(context, retry);
-    run_normalized(&mut bulk, index, descriptor, options)
-        .await
-        .map(|_| ())
-}
-
-/// Whether construction has sealed `Loaded`.
-fn is_loaded(state: &BuildState) -> bool {
-    state.epoch > 0 && state.phase == BuildPhase::Loaded
-}
-
-/// Fills the inventory counts sealed into a `Loaded` `BuildState`.
-fn record_loaded_counts(report: &mut BulkBuildReport, state: &BuildState) {
-    report.records = state.total_records;
-    report.trees = state.trees;
-    report.partitions = state.partitions;
-    report.entries = state.total_entries;
-}
-
 async fn run_normalized<B: Backend>(
     bulk: &mut BulkContext<'_, B>,
     index: IndexManifest,
     descriptor: BuildDescriptor,
     options: BulkWorkerOptions,
-) -> Result<BulkBuildReport> {
+) -> Result<(IndexManifest, BulkBuildReport)> {
     options.validate()?;
     let mode = BuildMode::select(&index, &descriptor, &options);
     let root = match mode {
@@ -521,16 +512,6 @@ async fn run_normalized<B: Backend>(
                 .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?,
         ),
     };
-
-    let fence = match claim(bulk, &index, &descriptor, &options).await? {
-        ClaimOutcome::AlreadyLoaded(state) => {
-            let mut report = BulkBuildReport::default();
-            record_loaded_counts(&mut report, &state);
-            return Ok(report);
-        }
-        ClaimOutcome::Claimed(fence) => fence,
-    };
-
     let id = index.logical_index_id();
     let scratch = match root {
         Some(root) => Some(bulk.blocking(move || ScratchDir::create(&root, id)).await?),
@@ -541,15 +522,12 @@ async fn run_normalized<B: Backend>(
         .and_then(ScratchDir::path)
         .map(Path::to_path_buf);
     let mut result =
-        bulk_pipeline::run_pipeline(bulk, &index, &descriptor, &options, work_dir, fence).await;
+        bulk_pipeline::run_pipeline(bulk, &index, &descriptor, &options, work_dir).await;
     if let Some(scratch) = scratch {
         let removed = bulk.blocking(move || scratch.remove_now()).await;
         if let (Ok(_), Err(error)) = (&result, removed) {
             result = Err(error);
         }
-    }
-    if let Err(error) = &result {
-        record_failure(bulk, &index, fence.epoch, Some(fence), error.kind()).await?;
     }
     result
 }
@@ -636,27 +614,28 @@ fn fits_in_memory(
     needed <= effective_mem
 }
 
-enum ClaimOutcome {
-    /// The current epoch already sealed `Loaded`; carries that `BuildState`.
-    AlreadyLoaded(Box<BuildState>),
-    Claimed(WriteFence),
-}
-
-/// Claims a fresh build epoch in `Loading` and installs a new `BuildState.writer_token`,
-/// fencing out any earlier writer, unless the current epoch already sealed `Loaded`.
-async fn claim<B: Backend>(
+/// Claims a fresh epoch bound to `unit_plan`, installing a new `BuildState.writer_token`
+/// that fences out every earlier writer, then clears serving data an earlier epoch may have
+/// committed.
+///
+/// The claim is not idempotent, so an unknown commit outcome is returned rather than
+/// retried; a caller that claims again simply fences the uncertain claim.
+pub(crate) async fn claim_epoch<B: Backend>(
     bulk: &mut BulkContext<'_, B>,
     index: &IndexManifest,
     descriptor: &BuildDescriptor,
-    options: &BulkWorkerOptions,
-) -> Result<ClaimOutcome> {
+    unit_plan: &crate::bulk::UnitPlan,
+) -> Result<WriteFence> {
+    unit_plan.bind(index)?;
     let writer_token = non_zero_token()?;
     let backend = bulk.backend();
     let budget = backend.admission_budget();
-    let _ = effective_budget(budget, options.max_txn_mutations, options.max_txn_bytes)?;
     let id = index.logical_index_id();
-
-    retry_ctx_write(
+    let (digest, units) = (
+        unit_plan.digest(),
+        u32::try_from(unit_plan.units().len()).map_err(|_| Error::new(ErrorKind::LimitExceeded))?,
+    );
+    let fence = retry_ctx_write(
         bulk,
         backend.as_ref(),
         budget,
@@ -664,39 +643,42 @@ async fn claim<B: Backend>(
         UnknownCommit::Propagate,
         |mut txn| async move {
             building_in_flight(&mut txn, index).await?;
-            let existing_state = match txn.get_for_update(LogicalKey::BuildState(id)).await? {
+            let existing = match txn.get_for_update(LogicalKey::BuildState(id)).await? {
                 Some(PersistentValue::BuildState(s)) if s.descriptor == *descriptor => *s,
                 _ => return Err(corrupt()),
             };
-            if let Some(kind) = existing_state.failure {
+            if let Some(kind) = existing.failure {
                 return Err(Error::new(kind));
             }
-            if is_loaded(&existing_state) {
-                txn.rollback().await;
-                return Ok((None, ClaimOutcome::AlreadyLoaded(Box::new(existing_state))));
-            }
             let fence = WriteFence {
-                epoch: existing_state
+                epoch: existing
                     .epoch
                     .checked_add(1)
                     .ok_or_else(|| Error::new(ErrorKind::IdExhausted))?,
                 owner: writer_token,
+                unit_plan: digest,
             };
             let state = BuildState {
-                phase: BuildPhase::Loading,
                 epoch: fence.epoch,
                 writer_token: fence.owner,
-                ..BuildState::reserved(existing_state.descriptor)
+                unit_plan: digest,
+                units,
+                ..BuildState::reserved(existing.descriptor)
             };
             txn.put(
                 LogicalKey::BuildState(id),
                 PersistentValue::BuildState(Box::new(state)),
             )
             .await?;
-            Ok((Some(txn), ClaimOutcome::Claimed(fence)))
+            Ok((Some(txn), fence))
         },
     )
-    .await
+    .await?;
+    // An earlier epoch may have committed units of another plan.
+    if fence.epoch > 1 {
+        clear_stale_serving_data(bulk, index, fence, budget).await?;
+    }
+    Ok(fence)
 }
 
 pub(crate) fn effective_budget(
@@ -710,30 +692,6 @@ pub(crate) fn effective_budget(
         return Err(Error::invalid_argument());
     }
     Ok(budget)
-}
-
-/// Sealed serving inventory totals committed when entering `Loaded`.
-#[derive(Clone, Copy, Default)]
-pub(crate) struct SealedSummary {
-    pub records: u64,
-    pub trees: u64,
-    pub partitions: u64,
-    pub entries: u64,
-}
-
-pub(crate) async fn finalize_and_seal_loaded<B: Backend>(
-    bulk: &mut BulkContext<'_, B>,
-    index: &IndexManifest,
-    fence: WriteFence,
-    summary: SealedSummary,
-    report: &mut BulkBuildReport,
-) -> Result<()> {
-    seal_loaded(bulk, index, fence, summary).await?;
-    report.records = summary.records;
-    report.trees = summary.trees;
-    report.partitions = summary.partitions;
-    report.entries = summary.entries;
-    Ok(())
 }
 
 /// Clears serving KV keys (`0x01..0x05`) left by an earlier epoch before rewriting, via
@@ -881,7 +839,10 @@ pub(crate) fn check_in_flight_fence<'a>(
     if let Some(kind) = state.failure {
         return Err(Error::new(kind));
     }
-    if state.epoch != fence.epoch || state.writer_token != fence.owner {
+    if state.epoch != fence.epoch
+        || state.writer_token != fence.owner
+        || state.unit_plan != fence.unit_plan
+    {
         return Err(Error::new(ErrorKind::BulkBuildSuperseded));
     }
     Ok(state)
@@ -899,50 +860,9 @@ pub(crate) async fn check_txn_fence<T: WriteTxn>(
     Ok(check_in_flight_fence(m.as_ref(), s.as_ref(), expected, fence)?.clone())
 }
 
-/// Seals the claimed epoch's inventory and moves `BuildState` to `Loaded` (idempotent).
-pub(crate) async fn seal_loaded<B: Backend>(
-    bulk: &mut BulkContext<'_, B>,
-    index: &IndexManifest,
-    fence: WriteFence,
-    summary: SealedSummary,
-) -> Result<()> {
-    let id = index.logical_index_id();
-    let backend = bulk.backend();
-    let budget = backend.admission_budget();
-
-    retry_ctx_write(
-        bulk,
-        backend.as_ref(),
-        budget,
-        Operation::RunBulkBuild,
-        UnknownCommit::Retry,
-        |mut txn| async move {
-            let cur = check_txn_fence(&mut txn, index, fence).await?;
-            if cur.phase == BuildPhase::Loaded && cur.total_entries == summary.entries {
-                txn.rollback().await;
-                return Ok((None, ()));
-            }
-            let next = BuildState {
-                phase: BuildPhase::Loaded,
-                total_entries: summary.entries,
-                total_records: summary.records,
-                trees: summary.trees,
-                partitions: summary.partitions,
-                ..cur
-            };
-            txn.put(
-                LogicalKey::BuildState(id),
-                PersistentValue::BuildState(Box::new(next)),
-            )
-            .await?;
-            Ok((Some(txn), ()))
-        },
-    )
-    .await
-}
-
-/// Persists terminal failures for the current build epoch; transient errors,
-/// cancellation, contention, and superseded ownership leave the build resumable.
+/// Persists a Build Unit failure that follows from the build identity
+/// ([`BuildState::is_build_failure`]) under the current epoch; worker-local, transient,
+/// cancellation, contention, and superseded-ownership errors leave the build resumable.
 pub(crate) async fn record_failure<B: Backend>(
     bulk: &mut BulkContext<'_, B>,
     index: &IndexManifest,
@@ -950,7 +870,7 @@ pub(crate) async fn record_failure<B: Backend>(
     worker_fence: Option<WriteFence>,
     kind: ErrorKind,
 ) -> Result<()> {
-    if !BuildState::is_terminal_failure(kind) {
+    if !BuildState::is_build_failure(kind) {
         return Ok(());
     }
     let id = index.logical_index_id();
