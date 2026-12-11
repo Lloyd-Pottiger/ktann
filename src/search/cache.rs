@@ -58,9 +58,11 @@ pub(crate) use leaf::{LeafBody, LeafColumn, LeafColumns, LeafColumnsBuilder};
 ///
 /// A body is decoded page by page so one huge partition cannot force one
 /// unbounded backend read; the decoded body itself is exactly what the cache
-/// accounts and bounds.
+/// accounts and bounds. The item limit admits a whole default-capacity leaf,
+/// even one awaiting its split, in one page so a cold leaf costs one round
+/// trip; the byte limit is the real page bound.
 pub(super) const BODY_SCAN_LIMITS: ScanLimits = ScanLimits {
-    item_limit: 256,
+    item_limit: 2_048,
     byte_limit: 1_024 * 1024,
 };
 
@@ -4243,6 +4245,13 @@ mod tests {
         Ok((body, txn.into_raw()))
     }
 
+    /// Small pages that split the 600-entry fixture leaves, so pagination
+    /// tests stay independent of the production page size.
+    const PAGED_SCAN_LIMITS: super::ScanLimits = super::ScanLimits {
+        item_limit: 256,
+        byte_limit: 1_024 * 1024,
+    };
+
     /// Cancellation after a decoded page must not publish a partial cache body.
     #[tokio::test]
     async fn cancellation_between_body_pages_leaves_cache_empty() {
@@ -4279,7 +4288,7 @@ mod tests {
             &manifest,
             vec![scan],
             Some(&cache),
-            BODY_SCAN_LIMITS,
+            PAGED_SCAN_LIMITS,
             &check,
         )
         .await
@@ -4524,7 +4533,7 @@ mod tests {
             &manifest,
             scans,
             Some(&cache),
-            BODY_SCAN_LIMITS,
+            PAGED_SCAN_LIMITS,
             &|| Ok(()),
         )
         .await

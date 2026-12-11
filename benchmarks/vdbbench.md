@@ -62,7 +62,7 @@ maximum below twice its minimum requires lowering that minimum explicitly.
 Construction uses a training sample cap of `1,024`, `1 GiB` tree memory, `64 GiB`
 scratch ceiling, and `IndexConfig` graph defaults (`M = 16`,
 `ef_construction = 200`, `seed = 7`). Search uses `PartitionLocalHnsw` with
-`ef_search = 64` and `DEFAULT_LEAF_BEAM_SIZE = 384` unless overridden, with
+`ef_search = 64` and `DEFAULT_LEAF_BEAM_SIZE = 192` unless overridden, with
 engine-owned exact-rerank sizing for `k`.
 
 ## Running

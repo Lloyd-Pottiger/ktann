@@ -1306,9 +1306,9 @@ async fn graph_batch_coalesces_cold_runs_and_falls_back_on_tight_headroom() {
         assert!(matches!(read, GraphRead::Load(_)));
         read.restore(&cold_cache, &|| Ok(())).unwrap();
     }
-    // Child Entry legs page at the 256-item body scan limit; continuation
+    // Child Entry legs page at the body scan item limit; any continuation
     // pages of all three parents stay coalesced.
-    let child_pages = (GRAPH_MIN_NODES as usize).div_ceil(256);
+    let child_pages = (GRAPH_MIN_NODES as usize).div_ceil(BODY_SCAN_LIMITS.item_limit);
     let mut coalesced = vec![6];
     coalesced.resize(child_pages, 3);
     let raw = txn.into_raw();
