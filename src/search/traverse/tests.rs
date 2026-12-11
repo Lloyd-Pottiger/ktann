@@ -112,13 +112,14 @@ fn sorted(mut ids: Vec<&[u8]>) -> Vec<&[u8]> {
 }
 
 /// The certified candidates' Record IDs in ascending byte order.
-fn candidate_ids(outcome: &TraversalOutcome) -> Vec<&[u8]> {
-    let mut candidates: Vec<_> = outcome.candidates().iter().collect();
-    candidates.sort_unstable_by(|left, right| left.record_id().cmp(right.record_id()));
-    candidates
-        .into_iter()
-        .map(|candidate| candidate.record_id().as_ref())
-        .collect()
+fn candidate_ids(outcome: &TraversalOutcome) -> Vec<Vec<u8>> {
+    let mut ids: Vec<Vec<u8>> = outcome
+        .candidates()
+        .iter()
+        .map(|candidate| candidate.record_id().to_vec())
+        .collect();
+    ids.sort_unstable();
+    ids
 }
 
 fn assert_corruption(result: Result<TraversalOutcome>) {
@@ -1501,7 +1502,7 @@ async fn tied_entries_are_all_certified_for_exact_record_id_tie_breaking() {
     // farther "c" may remain only if its bounds overlap.
     let out = f.query(&[tree], 16, LEAF_BEAM).rerank_cap(1).ok().await;
     let ids = candidate_ids(&out);
-    assert!(ids.starts_with(&[b"a".as_slice(), b"b"]), "{ids:?}");
+    assert!(ids.starts_with(&[b"a".to_vec(), b"b".to_vec()]), "{ids:?}");
     assert_eq!(out.visited_leaf_entries(), 3);
     let (selected, truncated) = out.into_candidates().select().unwrap();
     assert!(!truncated);
@@ -1903,7 +1904,7 @@ async fn effective_leaves_wave_floor_anti_starvation_and_level_three_expansion()
         f.child_leaf_syn(&tree, 11, 200, "from_level3_b", 100, 4.6);
 
         let out = f.filtered(&[tree], 16, 4).await.unwrap();
-        assert!(candidate_ids(&out).contains(&b"from_level3_b".as_slice()));
+        assert!(candidate_ids(&out).contains(&b"from_level3_b".to_vec()));
         assert_eq!(out.candidates().len(), 4);
         assert_eq!(out.visited_partitions(), 10);
         assert!(!out.partition_budget_exhausted());

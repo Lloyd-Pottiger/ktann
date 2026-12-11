@@ -395,7 +395,7 @@ pub(crate) struct TraversalOutcome {
 impl TraversalOutcome {
     /// Returns the merged candidate pool before global selection.
     #[cfg(test)]
-    pub(crate) fn candidates(&self) -> &[LeafCandidate] {
+    pub(crate) fn candidates(&self) -> Vec<LeafCandidate> {
         self.candidates.candidates()
     }
 
