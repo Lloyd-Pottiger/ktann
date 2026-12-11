@@ -81,9 +81,12 @@ pub(super) async fn run_quality_sweep<B: Backend>(
         }
         (index, topology, Some(construction))
     };
-    if spec.routing_experiment.is_none() && topology.max_level.is_none_or(|level| level < 3) {
+    // Default wide internal partitions keep a million vectors under one
+    // internal root, so two levels is the expected default shape; a lone root
+    // leaf would leave internal routing unmeasured.
+    if spec.routing_experiment.is_none() && topology.max_level.is_none_or(|level| level < 2) {
         return Err(format!(
-            "large quality topology has max level {:?} with {} partitions by level {:?}; expected at least three searchable levels",
+            "large quality topology has max level {:?} with {} partitions by level {:?}; expected an internal root over leaves",
             topology.max_level, topology.partitions, topology.partitions_by_level
         ));
     }
