@@ -8,15 +8,17 @@
 //! snapshot-isolated read-your-writes buffer and validates commits here.
 //!
 //! One [`ConflictTracker`] serializes snapshot registration and commit
-//! publication for one adapter instance. Under its lock a writer records the
-//! database sequence number its snapshot observes; a commit then checks each
-//! protected key's last committed write sequence, publishes its write batch,
-//! and records the new sequence for every written key. Because every write to
-//! the adapter's namespace goes through this lock, a snapshot sequence and the
-//! recorded write sequences are totally ordered. Conflict history is retained
-//! only while a live writer could still conflict with it and is bounded; a
-//! writer older than the retained history aborts rather than commit without
-//! complete evidence.
+//! publication for one adapter instance. It numbers the namespace's commits
+//! with a private revision: under its lock a writer opens its native snapshot
+//! and records the current revision, and a commit checks each protected key's
+//! last write revision, publishes its write batch, advances the revision, and
+//! records it for every written key. Because every write to the adapter's
+//! namespace goes through this lock, a snapshot observes exactly the commits
+//! at or below its revision, independent of the database's global sequence
+//! number (which other namespaces advance and a failed write may leave
+//! unchanged). Conflict history is retained only while a live writer could
+//! still conflict with it and is bounded; a writer older than the retained
+//! history aborts rather than commit without complete evidence.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::{Mutex, MutexGuard};
@@ -38,22 +40,24 @@ pub(crate) struct ConflictTracker {
 /// Conflict evidence retained for live writers.
 #[derive(Default)]
 struct TrackerState {
-    /// Live writers by snapshot sequence.
+    /// The revision of the latest published (or possibly published) commit.
+    revision: u64,
+    /// Live writers by snapshot revision.
     writers: BTreeMap<u64, usize>,
-    /// The sequence of the last retained commit that wrote each key.
+    /// The revision of the last retained commit that wrote each key.
     modified: HashMap<Bytes, u64>,
-    /// Retained commits in sequence order with their written keys.
+    /// Retained commits in revision order with their written keys.
     history: VecDeque<(u64, Vec<Bytes>)>,
     history_keys: usize,
     history_bytes: usize,
-    /// Snapshots older than this sequence lack complete conflict evidence.
+    /// Snapshots older than this revision lack complete conflict evidence.
     conflict_floor: u64,
 }
 
 /// One registered writer's snapshot; release it with [`ConflictTracker::release`].
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct WriterSnapshot {
-    sequence: u64,
+    revision: u64,
 }
 
 impl ConflictTracker {
@@ -64,29 +68,25 @@ impl ConflictTracker {
     }
 
     /// Registers a writer whose native snapshot is created by `open` under the
-    /// tracker lock, returning that snapshot and the sequence it observes.
-    pub(crate) fn begin<T>(
-        &self,
-        latest_sequence: impl Fn() -> u64,
-        open: impl FnOnce() -> T,
-    ) -> Result<(T, WriterSnapshot)> {
+    /// tracker lock, returning that snapshot and the revision it observes.
+    pub(crate) fn begin<T>(&self, open: impl FnOnce() -> T) -> Result<(T, WriterSnapshot)> {
         let mut state = self.lock()?;
         let opened = open();
-        let sequence = latest_sequence();
-        *state.writers.entry(sequence).or_default() += 1;
-        Ok((opened, WriterSnapshot { sequence }))
+        let revision = state.revision;
+        *state.writers.entry(revision).or_default() += 1;
+        Ok((opened, WriterSnapshot { revision }))
     }
 
     /// Releases a writer that will not commit (or already committed).
     pub(crate) fn release(&self, writer: WriterSnapshot) {
         if let Ok(mut state) = self.state.lock() {
-            state.release(writer.sequence);
+            state.release(writer.revision);
         }
     }
 
     /// Validates `protected` against commits after `writer`'s snapshot and,
     /// when no conflict exists, runs `publish` and records `written` at the
-    /// resulting sequence, all under the tracker lock.
+    /// next revision, all under the tracker lock.
     ///
     /// Returns `RetryableAbort` without calling `publish` on a conflict. A
     /// publication of unknown outcome is still recorded, so later protected
@@ -96,17 +96,16 @@ impl ConflictTracker {
         writer: WriterSnapshot,
         protected: &BTreeSet<Bytes>,
         written: BTreeSet<Bytes>,
-        latest_sequence: impl Fn() -> u64,
         publish: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
         let mut state = self.lock()?;
         let conflict = !protected.is_empty()
-            && (writer.sequence < state.conflict_floor
+            && (writer.revision < state.conflict_floor
                 || protected.iter().any(|key| {
                     state
                         .modified
                         .get(key)
-                        .is_some_and(|&sequence| sequence > writer.sequence)
+                        .is_some_and(|&revision| revision > writer.revision)
                 }));
         let result = if conflict {
             Err(Error::new(ErrorKind::RetryableAbort))
@@ -118,37 +117,41 @@ impl ConflictTracker {
                 .as_ref()
                 .is_err_and(|error| error.kind() != ErrorKind::CommitOutcomeUnknown)
             {
-                state.record(latest_sequence(), written);
+                state.record(written);
             }
             published
         };
-        state.release(writer.sequence);
+        state.release(writer.revision);
         result
     }
 }
 
 impl TrackerState {
-    fn release(&mut self, sequence: u64) {
-        if let Some(count) = self.writers.get_mut(&sequence) {
+    fn release(&mut self, revision: u64) {
+        if let Some(count) = self.writers.get_mut(&revision) {
             *count -= 1;
             if *count == 0 {
-                self.writers.remove(&sequence);
+                self.writers.remove(&revision);
             }
         }
         self.prune();
     }
 
-    fn record(&mut self, sequence: u64, written: BTreeSet<Bytes>) {
+    /// Records one (possibly) published commit's `written` keys at a fresh
+    /// revision, so every live writer's snapshot precedes it.
+    fn record(&mut self, written: BTreeSet<Bytes>) {
         if written.is_empty() {
             return;
         }
+        self.revision += 1;
+        let revision = self.revision;
         let keys: Vec<Bytes> = written.into_iter().collect();
         for key in &keys {
-            self.modified.insert(key.clone(), sequence);
+            self.modified.insert(key.clone(), revision);
         }
         self.history_keys += keys.len();
         self.history_bytes += keys.iter().map(Bytes::len).sum::<usize>();
-        self.history.push_back((sequence, keys));
+        self.history.push_back((revision, keys));
         self.prune();
     }
 
@@ -156,23 +159,23 @@ impl TrackerState {
     /// oldest commits beyond the retention bound, raising the conflict floor.
     fn prune(&mut self) {
         let oldest_writer = self.writers.keys().next().copied();
-        while let Some(&(sequence, _)) = self.history.front() {
-            let obsolete = oldest_writer.is_none_or(|oldest| sequence <= oldest);
+        while let Some(&(revision, _)) = self.history.front() {
+            let obsolete = oldest_writer.is_none_or(|oldest| revision <= oldest);
             let over_budget =
                 self.history_keys > MAX_HISTORY_KEYS || self.history_bytes > MAX_HISTORY_BYTES;
             if !obsolete && !over_budget {
                 break;
             }
-            let Some((sequence, keys)) = self.history.pop_front() else {
+            let Some((revision, keys)) = self.history.pop_front() else {
                 break;
             };
             if !obsolete {
-                self.conflict_floor = self.conflict_floor.max(sequence);
+                self.conflict_floor = self.conflict_floor.max(revision);
             }
             self.history_keys -= keys.len();
             self.history_bytes -= keys.iter().map(Bytes::len).sum::<usize>();
             for key in keys {
-                if self.modified.get(&key) == Some(&sequence) {
+                if self.modified.get(&key) == Some(&revision) {
                     self.modified.remove(&key);
                 }
             }
@@ -188,39 +191,31 @@ mod tests {
         keys.iter().map(|key| Bytes::from_static(key)).collect()
     }
 
+    fn begin(tracker: &ConflictTracker) -> WriterSnapshot {
+        tracker.begin(|| ()).unwrap().1
+    }
+
     #[test]
     fn only_protected_keys_written_after_the_snapshot_conflict() {
         let tracker = ConflictTracker::default();
-        let ((), first) = tracker.begin(|| 10, || ()).unwrap();
-        let ((), second) = tracker.begin(|| 10, || ()).unwrap();
-        let ((), third) = tracker.begin(|| 10, || ()).unwrap();
+        let first = begin(&tracker);
+        let second = begin(&tracker);
+        let third = begin(&tracker);
         tracker
-            .commit(
-                first,
-                &BTreeSet::new(),
-                keys(&[b"a", b"b"]),
-                || 11,
-                || Ok(()),
-            )
+            .commit(first, &BTreeSet::new(), keys(&[b"a", b"b"]), || Ok(()))
             .unwrap();
         // Blind writes to the same key never conflict.
         tracker
-            .commit(second, &BTreeSet::new(), keys(&[b"a"]), || 12, || Ok(()))
+            .commit(second, &BTreeSet::new(), keys(&[b"a"]), || Ok(()))
             .unwrap();
         let error = tracker
-            .commit(third, &keys(&[b"b"]), keys(&[b"c"]), || 13, || Ok(()))
+            .commit(third, &keys(&[b"b"]), keys(&[b"c"]), || Ok(()))
             .unwrap_err();
         assert_eq!(error.kind(), ErrorKind::RetryableAbort);
         // A later snapshot observes those commits and does not conflict.
-        let ((), fourth) = tracker.begin(|| 12, || ()).unwrap();
+        let fourth = begin(&tracker);
         tracker
-            .commit(
-                fourth,
-                &keys(&[b"a", b"b"]),
-                keys(&[b"d"]),
-                || 13,
-                || Ok(()),
-            )
+            .commit(fourth, &keys(&[b"a", b"b"]), keys(&[b"d"]), || Ok(()))
             .unwrap();
         let state = tracker.lock().unwrap();
         assert!(state.writers.is_empty());
@@ -228,28 +223,66 @@ mod tests {
     }
 
     #[test]
+    fn unknown_outcomes_stay_conflict_evidence_and_definite_failures_do_not() {
+        let tracker = ConflictTracker::default();
+        let failed = begin(&tracker);
+        let unknown = begin(&tracker);
+        let also_unknown = begin(&tracker);
+        let reader = begin(&tracker);
+        let error = tracker
+            .commit(failed, &BTreeSet::new(), keys(&[b"a"]), || {
+                Err(Error::new(ErrorKind::Backend))
+            })
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Backend);
+        // Two consecutive unknown outcomes may each have applied; neither may
+        // be pruned while a writer that began before them is live.
+        for (writer, key) in [(unknown, b"b" as &'static [u8]), (also_unknown, b"c")] {
+            let error = tracker
+                .commit(writer, &BTreeSet::new(), keys(&[key]), || {
+                    Err(Error::new(ErrorKind::CommitOutcomeUnknown))
+                })
+                .unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::CommitOutcomeUnknown);
+        }
+        // Releasing an unrelated writer prunes history, but `reader` is live.
+        let probe = begin(&tracker);
+        tracker.release(probe);
+        let state = tracker.lock().unwrap();
+        assert!(state.modified.contains_key(&b"b"[..]) && state.modified.contains_key(&b"c"[..]));
+        drop(state);
+        let error = tracker
+            .commit(reader, &keys(&[b"c"]), BTreeSet::new(), || Ok(()))
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::RetryableAbort);
+        // The definitely failed write applied nothing, so it conflicts with no
+        // one, and later snapshots observe the unknown outcomes.
+        let later = begin(&tracker);
+        tracker
+            .commit(
+                later,
+                &keys(&[b"a", b"b", b"c"]),
+                BTreeSet::new(),
+                || Ok(()),
+            )
+            .unwrap();
+    }
+
+    #[test]
     fn evicted_history_aborts_protected_writers_older_than_the_floor() {
         let tracker = ConflictTracker::default();
-        let ((), old) = tracker.begin(|| 1, || ()).unwrap();
-        let mut sequence = 1;
+        let old = begin(&tracker);
         for chunk in 0..(MAX_HISTORY_KEYS / 1_000 + 1) {
-            let ((), writer) = tracker.begin(|| sequence, || ()).unwrap();
+            let writer = begin(&tracker);
             let written = (0..1_000)
                 .map(|index| Bytes::from(format!("{chunk}-{index}")))
                 .collect();
-            sequence += 1;
             tracker
-                .commit(writer, &BTreeSet::new(), written, || sequence, || Ok(()))
+                .commit(writer, &BTreeSet::new(), written, || Ok(()))
                 .unwrap();
         }
         let error = tracker
-            .commit(
-                old,
-                &keys(&[b"unrelated"]),
-                BTreeSet::new(),
-                || sequence,
-                || Ok(()),
-            )
+            .commit(old, &keys(&[b"unrelated"]), BTreeSet::new(), || Ok(()))
             .unwrap_err();
         assert_eq!(error.kind(), ErrorKind::RetryableAbort);
     }
