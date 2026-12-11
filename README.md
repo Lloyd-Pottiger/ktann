@@ -75,10 +75,10 @@ updates, and search options. For initial datasets, see
   transactional storage, RocksDB for embedded persistence on smaller datasets,
   or Memory for ephemeral indexes, through the same index API and logical
   transaction contract.
-- **Load existing datasets with resumable builds.** Bulk Build prepares an index
+- **Load existing datasets with restartable builds.** Bulk Build prepares an index
   from an immutable `InputSnapshot`, verifies exact-membership and tree-closure
-  digests, and publishes the index atomically. Interrupted work can resume
-  across crashes or multiple workers.
+  digests, and publishes the index atomically. A crashed build restarts from the
+  snapshot, and a sealed build publishes without rebuilding.
 
 ## Architecture
 
@@ -157,9 +157,10 @@ supports ephemeral indexes and local development. All adapters share the logical
 transaction contract and core algorithms; where trade-offs arise, the design
 prioritizes distributed multi-reader/multi-writer KV scalability.
 
-Distributed Bulk Build is supported both across independent jobs and
-collaboratively across multiple workers within a single job through KV-leased
-Build Units and shared coarse-shard workspace storage. On the online path,
+Bulk Build runs one memory-bounded worker per job, spilling to local scratch
+when the input exceeds memory; independent jobs build in parallel, and
+distributing one job across machines belongs to external engines rather than an
+embedded scheduler. On the online path,
 concurrent writers commit atomic Foreground Mutations while Demand-Driven
 Maintenance advances partition splits and merges through short atomic
 transactions and advisory Maintenance Hints, without a durable work queue,

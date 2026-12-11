@@ -16,7 +16,7 @@ use ktann::storage::backend::{
     AdmissionBudget, Backend, Capabilities, CommitStart, HardLimits, Mutation as RawMutation,
     ReadOps, ScanLimits, ScanPage, WriteTxn,
 };
-use ktann::storage::keys::{self, KeyRange};
+use ktann::storage::keys::KeyRange;
 use ktann_memory::test_support::{CommitFault, CommitOutcome, TestConfig};
 use ktann_memory::{MemoryBackend, MemoryReadTxn, MemoryWriteTxn};
 use tokio::sync::Notify;
@@ -320,93 +320,6 @@ async fn corrupt_input_segment_fails_closed_before_publication() {
     rt.shutdown().await.unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn sub_millisecond_unit_lease_and_tight_load_options_round_trip_across_collab_and_publish() {
-    let dir = tempfile::tempdir().unwrap();
-    let memory = MemoryBackend::with_test_config(TestConfig::default());
-    let rt1 = runtime(memory.clone());
-    let rt2 = runtime(memory.clone());
-    let (job1, _) = reservation(&rt1, &dir, 35).await;
-    let job2 = rt2.open_bulk_build("bulk").await.unwrap();
-
-    let work = dir.path().join("work");
-    fs::create_dir(&work).unwrap();
-    let opts = BulkWorkerOptions::new()
-        .with_workspace(work)
-        .unwrap()
-        .with_distributed_workers(2)
-        .unwrap()
-        .with_parallelism(2)
-        .unwrap()
-        .with_unit_lease(Duration::from_micros(50_500))
-        .unwrap()
-        .with_txn_limits(6, 2048)
-        .unwrap();
-
-    let (r1, r2) = tokio::join!(job1.run_worker(opts.clone()), job2.run_worker(opts.clone()));
-    r1.unwrap();
-    r2.unwrap();
-    // Re-running with the exact sub-millisecond `unit_lease` must match persisted options.
-    job1.run_worker(opts.clone()).await.unwrap();
-    for h in memory
-        .history()
-        .iter()
-        .filter(|h| h.outcome == CommitOutcome::Committed)
-    {
-        assert!(h.mutations <= opts.max_txn_mutations());
-        assert!(h.mutation_bytes <= opts.max_txn_bytes());
-    }
-
-    let index = job1.publish().await.unwrap();
-    assert_verified(&index, Some(35)).await;
-    rt1.shutdown().await.unwrap();
-    rt2.shutdown().await.unwrap();
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn publish_rejects_stray_keys_in_serving_range_fail_closed() {
-    for stray_suffix in [&[0x02_u8][..], &[0x01_u8, 0x99][..]] {
-        let dir = tempfile::tempdir().unwrap();
-        let memory = MemoryBackend::new();
-        let rt = runtime(memory.clone());
-        let (job, _) = reservation(&rt, &dir, 12).await;
-        let work = dir.path().join("work");
-        fs::create_dir(&work).unwrap();
-        let opts = BulkWorkerOptions::new()
-            .with_workspace(work)
-            .unwrap()
-            .with_validate_before_activate(true);
-        job.run_worker(opts.clone()).await.unwrap();
-
-        let mut raw_key = vec![0x01];
-        raw_key.extend_from_slice(&job.logical_index_id().get().to_be_bytes());
-        raw_key.extend_from_slice(stray_suffix);
-
-        let mut txn = memory.begin_write().await.unwrap();
-        txn.put(Bytes::from(raw_key.clone()), Bytes::from_static(b"stray"))
-            .await
-            .unwrap();
-        txn.commit().await.unwrap();
-
-        assert_eq!(
-            job.complete(opts).await.unwrap_err().kind(),
-            ErrorKind::Corruption
-        );
-        assert_eq!(
-            job.status().await.unwrap(),
-            BulkBuildStatus::Failed {
-                kind: ErrorKind::Corruption
-            }
-        );
-
-        let mut clean_txn = memory.begin_write().await.unwrap();
-        clean_txn.delete(Bytes::from(raw_key)).await.unwrap();
-        clean_txn.commit().await.unwrap();
-        job.abort().await.unwrap();
-        rt.shutdown().await.unwrap();
-    }
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dropping_in_flight_worker_future_cancels_background_execution() {
     for parallelism in [1, 2] {
@@ -425,9 +338,11 @@ async fn dropping_in_flight_worker_future_cancels_background_execution() {
         let work = dir.path().join("work");
         fs::create_dir(&work).unwrap();
         let opts = BulkWorkerOptions::new()
-            .with_workspace(work)
+            .with_workspace(work.clone())
             .unwrap()
             .with_parallelism(parallelism)
+            .unwrap()
+            .with_memory_bytes(8 * 1024)
             .unwrap()
             .with_txn_limits(TEST_MAX_TXN_MUTATIONS, TEST_MAX_TXN_BYTES)
             .unwrap();
@@ -445,11 +360,19 @@ async fn dropping_in_flight_worker_future_cancels_background_execution() {
         gate.release.notify_one();
         tokio::time::sleep(Duration::from_millis(50)).await;
 
-        // Background execution must have stopped rather than sealing `Loaded`.
+        // Background execution must have stopped rather than sealing `Loaded`, and the
+        // cancelled attempt removes its private spill directory.
         assert!(matches!(
             job.status().await.unwrap(),
             BulkBuildStatus::Loading | BulkBuildStatus::Preparing
         ));
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while fs::read_dir(&work).unwrap().next().is_some() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("cancelled attempt removes its spill directory");
         let index = job.complete(opts).await.unwrap();
         assert_eq!(
             index
@@ -468,7 +391,7 @@ async fn dropping_in_flight_worker_future_cancels_background_execution() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn dropping_in_flight_drop_index_abort_and_cleanup_cancels_remaining_txns() {
+async fn dropping_in_flight_drop_index_and_abort_cancels_remaining_txns() {
     let mut cfg = TestConfig::default();
     cfg.capabilities.transactional_clear_range = false;
     cfg.admission_budget.max_mutations = 12;
@@ -584,171 +507,6 @@ async fn dropping_in_flight_drop_index_abort_and_cleanup_cancels_remaining_txns(
         tokio::time::timeout(Duration::from_secs(10), rt.shutdown())
             .await
             .expect("shutdown after cancelled abort")
-            .unwrap();
-    }
-
-    // 3. `BulkBuildJob::cleanup_with_control`: multi-txn deferred unit cleanup stops on drop.
-    {
-        let dir = tempfile::tempdir().unwrap();
-        let mut clean_cfg = TestConfig::default();
-        clean_cfg.capabilities.transactional_clear_range = false;
-        clean_cfg.admission_budget.max_mutations = 4;
-        let memory = MemoryBackend::with_test_config(clean_cfg);
-        let gate = Arc::new(Gate::default());
-        let rt = Runtime::new(
-            Gated {
-                memory: memory.clone(),
-                gate: gate.clone(),
-            },
-            RuntimeConfig::default().with_maintenance(0, 1).unwrap(),
-        )
-        .unwrap();
-        let (job, _) = reservation(&rt, &dir, 40).await;
-        let work = dir.path().join("work_cleanup");
-        fs::create_dir(&work).unwrap();
-        let worker = BulkWorkerOptions::new()
-            .with_workspace(work.clone())
-            .unwrap()
-            .with_distributed_workers(2)
-            .unwrap()
-            .with_txn_limits(4, 2048)
-            .unwrap();
-        job.run_worker(worker).await.unwrap();
-
-        // Hold shared lock during publish so cleanup returns BulkBuildBusy, leaving both
-        // BuildWorkspace and multiple BuildUnit keys for `job.cleanup_with_control`.
-        let lock_path = work.join(".ktann-build-lock");
-        let shared = fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&lock_path)
-            .unwrap();
-        shared.try_lock_shared().unwrap();
-        let idx = job.publish().await.unwrap();
-        let id = idx.logical_index_id();
-        drop(shared);
-
-        // Commit #1 removes BuildWorkspace; commit #2 removes first BuildUnit batch (max 2).
-        gate.commits.store(0, Ordering::SeqCst);
-        gate.arm(2);
-        let parent = CancellationToken::new();
-        let opts = OperationOptions::default().with_cancellation(parent.clone());
-        let job_fut = job.clone();
-        let mut clean_fut = Box::pin(async move { job_fut.cleanup_with_control(opts).await });
-        tokio::select! {
-            res = &mut clean_fut => panic!("unexpected early cleanup completion: {res:?}"),
-            () = gate.wait() => {}
-        }
-        drop(clean_fut);
-        gate.release.notify_one();
-        tokio::time::sleep(Duration::from_millis(50)).await;
-
-        assert_eq!(gate.commits.load(Ordering::SeqCst), 2);
-        assert!(!parent.is_cancelled());
-        let unit_range = KeyRange::new(
-            keys::build_unit_key(id, 0, 0),
-            keys::build_unit_key(id, u8::MAX, u32::MAX),
-        );
-        let remaining_units = {
-            let mut raw = memory.begin_read().await.unwrap();
-            raw.scan(
-                &unit_range,
-                ScanLimits {
-                    item_limit: 64,
-                    byte_limit: 1 << 20,
-                },
-            )
-            .await
-            .unwrap()
-            .items()
-            .len()
-        };
-        assert!(
-            remaining_units > 0,
-            "cancelled cleanup must leave remaining BuildUnit keys for retry"
-        );
-        job.cleanup().await.unwrap();
-        let after_retry = {
-            let mut raw = memory.begin_read().await.unwrap();
-            raw.scan(
-                &unit_range,
-                ScanLimits {
-                    item_limit: 64,
-                    byte_limit: 1 << 20,
-                },
-            )
-            .await
-            .unwrap()
-            .items()
-            .len()
-        };
-        assert_eq!(after_retry, 0);
-        tokio::time::timeout(Duration::from_secs(10), rt.shutdown())
-            .await
-            .expect("shutdown after cancelled cleanup")
-            .unwrap();
-    }
-
-    // 4. `Runtime::cleanup_bulk_builds`: multi-workspace loop stops on caller drop.
-    {
-        let dir = tempfile::tempdir().unwrap();
-        let memory = MemoryBackend::with_test_config(TestConfig::default());
-        let gate = Arc::new(Gate::default());
-        let rt = Runtime::new(
-            Gated {
-                memory: memory.clone(),
-                gate: gate.clone(),
-            },
-            RuntimeConfig::default().with_maintenance(0, 1).unwrap(),
-        )
-        .unwrap();
-        for i in 0..3_usize {
-            let name = format!("ws_clean_{i}");
-            let input = InputSnapshot::create(
-                &dir.path().join(format!("src_{i}")),
-                config(Metric::L2, false),
-                1 << 20,
-                (0..12_u64).map(|id| Ok(record(id))),
-            )
-            .unwrap();
-            let job = rt
-                .start_bulk_build(&name, &input, construction_options())
-                .await
-                .unwrap();
-            let work = dir.path().join(format!("work_{i}"));
-            fs::create_dir(&work).unwrap();
-            job.run_worker(
-                BulkWorkerOptions::new()
-                    .with_workspace(work)
-                    .unwrap()
-                    .with_memory_bytes(8 * 1024)
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-            // Drop index directly so its BuildWorkspace record remains for namespace cleanup.
-            rt.drop_index(&name).await.unwrap();
-        }
-
-        // Commit #1 reclaims workspace 0; pause on commit #2 (workspace 1) so workspace 2 remains.
-        gate.commits.store(0, Ordering::SeqCst);
-        gate.arm(2);
-        let rt_fut = rt.clone();
-        let mut page_fut = Box::pin(async move { rt_fut.cleanup_bulk_builds(10, None).await });
-        tokio::select! {
-            res = &mut page_fut => panic!("unexpected early cleanup_bulk_builds completion: {res:?}"),
-            () = gate.wait() => {}
-        }
-        drop(page_fut);
-        gate.release.notify_one();
-        tokio::time::sleep(Duration::from_millis(50)).await;
-
-        assert_eq!(gate.commits.load(Ordering::SeqCst), 2);
-        let page = rt.cleanup_bulk_builds(10, None).await.unwrap();
-        assert_eq!(page.reclaimed(), 1);
-        tokio::time::timeout(Duration::from_secs(10), rt.shutdown())
-            .await
-            .expect("shutdown after cancelled cleanup_bulk_builds")
             .unwrap();
     }
 }

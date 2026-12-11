@@ -165,16 +165,8 @@ The process-local count of pending plus running actionable Fixups used to observ
 _Avoid_: Partition count, convergence state
 
 **Build State**:
-The index-scoped authoritative record for one `Building` Logical Index combining its immutable request identity with mutable build phase, fencing, counts, and validation state.
+The index-scoped authoritative record for one `Building` Logical Index combining its immutable request identity with mutable build phase, writer fencing, failure, and sealed counts.
 _Avoid_: Active manifest, durable work queue
-
-**Build Unit**:
-One stage-scoped unit of collaborative Bulk Build work or validation whose persisted record tracks either a renewable worker lease or completion counts and digests.
-_Avoid_: Fixup task, serving partition
-
-**Build Workspace**:
-A namespace-scoped disk-scratch ledger naming one job's token-owned directory so exclusive-lock cleanup can survive deletion of the index prefix.
-_Avoid_: Input Snapshot, serving directory
 
 ## Relationships
 
@@ -189,5 +181,5 @@ _Avoid_: Input Snapshot, serving directory
 - A **Filter Predicate** enforces exact SQL three-valued eligibility on every returned hit; **Partition Synopses** only prune work conservatively and never replace exact filtering.
 - A **Local Graph Index** binds an asynchronously maintained, snapshot-validated local HNSW graph to each sufficiently large internal partition while preserving the tree as the authoritative storage and maintenance structure.
 - A **Search Outcome** is governed by one **Search Budget** across **Tree Fan-out**, traversal, and exact reranking over one consistent backend snapshot; results depend only on the snapshot and budgets, not on **Partition Cache** warmth.
-- **Bulk Build** reserves a hidden `Building` **Logical Index** with a **Build State**, executes across **Coarse Shards** (and optional **Build Units** and **Build Workspace**), verifies exact membership and tree-closure digests, and atomically transitions the index to Active.
+- **Bulk Build** reserves a hidden `Building` **Logical Index** with a **Build State**, executes one worker across **Coarse Shards**, verifies exact membership and tree-closure digests, and atomically transitions the index to Active.
 - **Index Verification** runs read-only within one snapshot alongside foreground work and never mutates or repairs persistent state.

@@ -19,7 +19,6 @@
 //! ```text
 //! [ 0x00 ][ 0x00 ]                       IndexIdAllocator
 //! [ 0x00 ][ 0x01 ][ name ]               IndexNameDirectory(name)
-//! [ 0x00 ][ 0x02 ][ index_id: u64 BE ]   BuildWorkspace(index_id)
 //! ```
 //!
 //! `Index` scope (`0x01`) keys begin with a big-endian Logical Index ID, so one
@@ -42,8 +41,7 @@
 //!   — a terminal Record ID, child Partition Key, chunk ordinal, or cache
 //!   epoch.
 //! - `0x05` `BuildState`: unified Bulk Build request identity, phase, writer
-//!   fence, failure state, and sealed validation inventory.
-//! - `0x06` `BuildUnit`: `[stage: u8][unit: u32 BE]` per-unit lease and digests.
+//!   fence, failure state, and sealed inventory.
 //! - `0x07` `MaintenanceHint`: `[bucket: u16 BE][tree_key][partition: u64 BE]`
 //!   identifying a partition with pending Structure Maintenance work, where
 //!   `bucket = xxh3_64(tree_key || partition_be) as u16`.
@@ -93,14 +91,12 @@ const SCOPE_INDEX: u8 = 0x01;
 
 const NS_INDEX_ID_ALLOCATOR: u8 = 0x00;
 const NS_INDEX_NAME_DIRECTORY: u8 = 0x01;
-const NS_BUILD_WORKSPACE: u8 = 0x02;
 
 const KIND_MANIFEST: u8 = 0x00;
 const KIND_RECORD_GROUP: u8 = 0x01;
 const KIND_TREE_MANIFEST: u8 = 0x03;
 const KIND_PARTITION: u8 = 0x04;
 const KIND_BUILD_STATE: u8 = 0x05;
-const KIND_BUILD_UNIT: u8 = 0x06;
 const KIND_MAINTENANCE_HINT: u8 = 0x07;
 
 const RECORD_VALUE: u8 = 0x00;
@@ -139,19 +135,8 @@ pub enum LogicalKey {
     IndexNameDirectory(IndexName),
     /// The Index Manifest of one Logical Index.
     Manifest(LogicalIndexId),
-    /// Unified Bulk Build request identity, phase, fence, and sealed digest state.
+    /// Unified Bulk Build request identity, phase, fence, and sealed inventory.
     BuildState(LogicalIndexId),
-    /// Durable workspace ownership ledger, outside index data.
-    BuildWorkspace(LogicalIndexId),
-    /// Per-stage lease and completion record for one Bulk Build unit.
-    BuildUnit {
-        /// The owning Logical Index ID.
-        index: LogicalIndexId,
-        /// Stage discriminator (`1..` = execution stages, `40` = validation slices).
-        stage: u8,
-        /// Zero-based unit ordinal within `stage`.
-        unit: u32,
-    },
     /// A Vector Record.
     Record {
         /// The owning Logical Index ID.
@@ -294,11 +279,10 @@ impl LogicalKey {
     /// Returns the owning Logical Index ID for an index-scoped key.
     pub(crate) const fn index(&self) -> Option<LogicalIndexId> {
         match self {
-            Self::IndexIdAllocator | Self::IndexNameDirectory(_) | Self::BuildWorkspace(_) => None,
-            Self::Manifest(index) | Self::BuildState(index) | Self::BuildUnit { index, .. } => {
-                Some(*index)
-            }
-            Self::Record { index, .. }
+            Self::IndexIdAllocator | Self::IndexNameDirectory(_) => None,
+            Self::Manifest(index)
+            | Self::BuildState(index)
+            | Self::Record { index, .. }
             | Self::Location { index, .. }
             | Self::Payload { index, .. }
             | Self::TreeManifest { index, .. }
@@ -335,8 +319,6 @@ impl LogicalKey {
             | Self::IndexNameDirectory(_)
             | Self::Manifest(_)
             | Self::BuildState(_)
-            | Self::BuildWorkspace(_)
-            | Self::BuildUnit { .. }
             | Self::Record { .. }
             | Self::Location { .. }
             | Self::Payload { .. } => None,
@@ -350,16 +332,6 @@ impl fmt::Debug for LogicalKey {
             Self::IndexIdAllocator => formatter.write_str("IndexIdAllocator"),
             Self::IndexNameDirectory(_) => formatter.write_str("IndexNameDirectory([REDACTED])"),
             Self::Manifest(index) => formatter.debug_tuple("Manifest").field(index).finish(),
-            Self::BuildWorkspace(index) => formatter
-                .debug_tuple("BuildWorkspace")
-                .field(index)
-                .finish(),
-            Self::BuildUnit { index, stage, unit } => formatter
-                .debug_struct("BuildUnit")
-                .field("index", index)
-                .field("stage", stage)
-                .field("unit", unit)
-                .finish(),
             Self::BuildState(index) => formatter.debug_tuple("BuildState").field(index).finish(),
             Self::Record { index, .. } => formatter
                 .debug_struct("Record")
@@ -658,80 +630,14 @@ pub fn build_state_key(index: LogicalIndexId) -> Vec<u8> {
     bytes
 }
 
-/// Namespace-owned workspace ledger key; survives index-prefix removal.
-#[must_use]
-pub fn build_workspace_key(index: LogicalIndexId) -> Vec<u8> {
-    namespace_build_key_with_extra(NS_BUILD_WORKSPACE, index, 0)
-}
-
-fn namespace_build_key_with_extra(kind: u8, index: LogicalIndexId, extra: usize) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(2 + LOGICAL_INDEX_ID_BYTES + extra);
-    bytes.push(SCOPE_NAMESPACE);
-    bytes.push(kind);
-    bytes.extend_from_slice(&index.get().to_be_bytes());
-    bytes
-}
-
-/// One stage-local Bulk Build unit key.
-#[must_use]
-pub fn build_unit_key(index: LogicalIndexId, stage: u8, unit: u32) -> Vec<u8> {
-    let mut bytes = index_prefix_with_extra(index, 1 + 1 + 4);
-    bytes.push(KIND_BUILD_UNIT);
-    bytes.push(stage);
-    bytes.extend_from_slice(&unit.to_be_bytes());
-    bytes
-}
-
-/// Contiguous range of every `BuildUnit` in one stage of `index`.
-#[must_use]
-pub(crate) fn build_unit_stage_range(index: LogicalIndexId, stage: u8) -> KeyRange {
-    let mut prefix = index_prefix_with_extra(index, 2);
-    prefix.push(KIND_BUILD_UNIT);
-    prefix.push(stage);
-    KeyRange::for_prefix(prefix)
-}
-
-/// Contiguous range of `BuildUnit`s in one stage of `index` starting at `from_unit`.
-#[must_use]
-pub(crate) fn build_unit_stage_range_from(
-    index: LogicalIndexId,
-    stage: u8,
-    from_unit: u32,
-) -> KeyRange {
-    let full = build_unit_stage_range(index, stage);
-    if from_unit == 0 {
-        return full;
-    }
-    KeyRange::new(build_unit_key(index, stage, from_unit), full.end)
-}
-
 /// Contiguous serving-data range (`RecordGroup`, `TreeManifest`, and `Partition` keys
-/// `[0x01..0x05)`) owned by `index`, excluding `Manifest` (`0x00`) and `Build*` (`0x05..`).
+/// `[0x01..0x05)`) owned by `index`, excluding `Manifest` (`0x00`) and `BuildState` (`0x05`).
 #[must_use]
 pub(crate) fn serving_data_range(index: LogicalIndexId) -> KeyRange {
     let mut start = index_prefix_with_extra(index, 1);
     start.push(KIND_RECORD_GROUP);
     let mut end = index_prefix_with_extra(index, 1);
     end.push(KIND_BUILD_STATE);
-    KeyRange::new(start, end)
-}
-
-/// Contiguous range of transient `BuildUnit` keys (`[0x06..0x07)`) owned by `index`.
-#[must_use]
-pub(crate) fn transient_build_unit_range(index: LogicalIndexId) -> KeyRange {
-    let mut prefix = index_prefix_with_extra(index, 1);
-    prefix.push(KIND_BUILD_UNIT);
-    KeyRange::for_prefix(prefix)
-}
-
-/// Contiguous range of all index-scoped Bulk Build metadata (`BuildState` `0x05`
-/// and `BuildUnit` `0x06`, i.e. `[0x05..0x07)`).
-#[must_use]
-pub(crate) fn build_metadata_range(index: LogicalIndexId) -> KeyRange {
-    let mut start = index_prefix_with_extra(index, 1);
-    start.push(KIND_BUILD_STATE);
-    let mut end = index_prefix_with_extra(index, 1);
-    end.push(KIND_BUILD_UNIT + 1);
     KeyRange::new(start, end)
 }
 
@@ -1130,8 +1036,6 @@ pub(crate) fn encode_key(key: &LogicalKey) -> Result<Vec<u8>> {
         LogicalKey::IndexNameDirectory(name) => Ok(name_directory_key(name)),
         LogicalKey::Manifest(index) => Ok(manifest_key(*index)),
         LogicalKey::BuildState(index) => Ok(build_state_key(*index)),
-        LogicalKey::BuildWorkspace(index) => Ok(build_workspace_key(*index)),
-        LogicalKey::BuildUnit { index, stage, unit } => Ok(build_unit_key(*index, *stage, *unit)),
         LogicalKey::Record { index, id } => record_key(*index, id),
         LogicalKey::Location { index, id } => location_key(*index, id),
         LogicalKey::Payload { index, id } => payload_key(*index, id),
@@ -1222,10 +1126,6 @@ pub fn decode_key(types: &[DataType], key: &Bytes) -> Result<LogicalKey> {
 fn decode_namespace_key(body: &[u8]) -> Result<LogicalKey> {
     match body.first() {
         Some(&NS_INDEX_ID_ALLOCATOR) if body.len() == 1 => Ok(LogicalKey::IndexIdAllocator),
-        Some(&NS_BUILD_WORKSPACE) if body.len() == 9 => Ok(LogicalKey::BuildWorkspace(
-            LogicalIndexId::new(u64::from_be_bytes(body[1..].try_into().expect("fixed id")))
-                .map_err(|_| corrupt())?,
-        )),
         Some(&NS_INDEX_NAME_DIRECTORY) => {
             Ok(LogicalKey::IndexNameDirectory(decode_name(&body[1..])?))
         }
@@ -1242,15 +1142,6 @@ fn decode_index_key(types: &[DataType], key: &Bytes, offset: usize) -> Result<Lo
     let rest = offset + LOGICAL_INDEX_ID_BYTES + 1;
 
     match kind {
-        KIND_BUILD_UNIT if body.len() == LOGICAL_INDEX_ID_BYTES + 6 => {
-            let stage = body[LOGICAL_INDEX_ID_BYTES + 1];
-            let unit = u32::from_be_bytes(
-                body[LOGICAL_INDEX_ID_BYTES + 2..]
-                    .try_into()
-                    .expect("fixed u32"),
-            );
-            Ok(LogicalKey::BuildUnit { index, stage, unit })
-        }
         KIND_BUILD_STATE if body.len() == LOGICAL_INDEX_ID_BYTES + 1 => {
             Ok(LogicalKey::BuildState(index))
         }
@@ -1400,22 +1291,6 @@ fn decode_maintenance_hint_key(
         tree_key,
         partition,
     })
-}
-
-/// Namespace-owned workspace records strictly after the supplied index ID.
-pub(crate) fn build_workspace_range(after: Option<LogicalIndexId>) -> KeyRange {
-    namespace_build_range(NS_BUILD_WORKSPACE, after)
-}
-
-/// Resume strictly after the last processed key, retaining the full namespace
-/// range's exclusive end even when the last Logical Index ID is maximal.
-fn namespace_build_range(kind: u8, after: Option<LogicalIndexId>) -> KeyRange {
-    let mut range = KeyRange::for_prefix(vec![SCOPE_NAMESPACE, kind]);
-    if let Some(index) = after {
-        range.start = namespace_build_key_with_extra(kind, index, 1);
-        range.start.push(0);
-    }
-    range
 }
 
 /// The contiguous range of every key owned by one Logical Index.

@@ -137,10 +137,8 @@ define_label_enum! {
         StartBulkBuild => "start_bulk_build",
         /// Durable preparation and loading.
         RunBulkBuild => "run_bulk_build",
-        /// Sealed validation and atomic publication.
+        /// Atomic Bulk Build publication.
         PublishBulkBuild => "publish_bulk_build",
-        /// Reclaim build-owned files.
-        CleanupBulkBuild => "cleanup_bulk_build",
         /// `Runtime::drop_index`.
         DropIndex => "drop_index",
         /// `Index::insert`.

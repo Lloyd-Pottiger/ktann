@@ -1,13 +1,12 @@
-# Sharded and Collaborative Bulk Build
+# Sharded Bulk Build
 
 Bulk Build constructs one new Logical Index from a finite immutable segmented
-`InputSnapshot`. It does not replace an existing `Active` index. Serving
-records, locations, partitions, synopses, and optional partition-local HNSW
-graphs are encoded and loaded directly into a hidden `Building` Logical Index
-across fenced pipelined writer lanes, verified against 512-bit homomorphic
-exact-membership and tree-closure conservation digests, and transitioned
-atomically `Building -> Active` (directly by default, or after an opt-in
-pre-activation frozen backend scan).
+`InputSnapshot`. It does not replace an existing `Active` index. One worker
+encodes serving records, locations, partitions, synopses, and optional
+partition-local HNSW graphs and loads them directly into a hidden `Building`
+Logical Index across fenced pipelined writer lanes, checks them against 512-bit
+homomorphic exact-membership and tree-closure conservation digests, and
+transitions the index atomically `Building -> Active`.
 
 Public types, builders, defaults, and job methods belong to
 [Public API](api.md#72-bulk-build). Persistent KV keys, value codecs, and binary
@@ -15,7 +14,7 @@ file formats belong to
 [Storage](storage.md#63-build-metadata-and-bulk-file-formats). Architectural
 rationale is recorded in [ADR 0026](../adr/0026-building-reservations.md),
 [ADR 0027](../adr/0027-bulk-workspace-and-publication.md),
-[ADR 0030](../adr/0030-sharded-collaborative-bulk-build.md), and
+[ADR 0030](../adr/0030-sharded-single-worker-bulk-build.md), and
 [ADR 0031](../adr/0031-intra-shard-bulk-refinement-and-fixed-f32-clustering.md).
 
 ## 1. Input snapshot lifecycle
@@ -36,7 +35,7 @@ rationale is recorded in [ADR 0026](../adr/0026-building-reservations.md),
    per-frame checksum through a bounded open-segment LRU cache without
    re-hashing whole segments.
 
-## 2. Reservation and execution modes
+## 2. Reservation, claims, and execution modes
 
 Reservation (`Runtime::start_bulk_build`) atomically allocates a never-reused
 Logical Index ID, claims the Index Name, and persists a `Building`
@@ -45,24 +44,29 @@ Logical Index ID, claims the Index Name, and persists a `Building`
 `Runtime::open_bulk_build` recovers an in-flight `Building` reservation without
 source I/O and rejects an already-`Active` index with `InvalidArgument`.
 
-`BulkBuildJob::complete` (and its control/report variants) dispatches from one
-consistent `(IndexManifest, BuildState)` snapshot across one unified stage
-pipeline operating in two storage modes:
+`BulkBuildJob::complete` (and its control/report variants) reads one consistent
+`(IndexManifest, BuildState)` snapshot. A `Loaded` build publishes directly
+(§4). Otherwise the worker **claims** a fresh epoch: one transaction sets
+`epoch + 1`, `phase = Loading`, and a new random `writer_token`. Every later
+serving write transaction conflict-protects `(IndexManifest, BuildState)` and
+checks that epoch and token, so a newer claim, `abort`, or publication fences out
+any earlier writer. A claim beyond epoch `1` first clears serving data an earlier
+epoch may have left. Progress is not resumable within an epoch: a restart re-runs
+the pipeline from the immutable snapshot.
 
-- **Resident (`Memory`) mode** (`in_memory_mode = true`): selected for
-  single-worker builds fitting within `memory_bytes` (and enforced when
-  `workspace = None`). Intermediate shard state stays in memory with zero
-  workspace filesystem I/O and zero intermediate `BuildUnit` KV writes.
-- **Workspace (`Disk`) mode** (`in_memory_mode = false`): used when a build
-  spills beyond `memory_bytes` or collaborates across processes
-  (`distributed_workers > 1`), backed by a token-owned directory under
-  `workspace` and a namespace `BuildWorkspace` ledger. Single-worker disk spills
-  skip per-file scratch `fsync` (prior epoch scratch is wiped on restart), while
-  collaborative workspaces retain durable `fsync`. Indexed scratch reads fetch
-  only the requested slice's index entry and `xxh3_64`-verified body through a
-  bounded LRU of open file handles (no cached index tables) that drops
-  reclaimed paths; reclamation is single-owner and barrier-gated so genuine
-  corruption or I/O errors fail closed.
+The worker selects one storage mode for intermediate state:
+
+- **Resident** (`in_memory_mode = true`): selected when the estimated working set
+  fits `memory_bytes`. Intermediate shard state stays in memory with zero
+  filesystem I/O.
+- **Spill** (`in_memory_mode = false`): otherwise. The attempt creates a
+  process-private `ktann-bulk-{id}-{random}` directory under `workspace`
+  (`LimitExceeded` without one) and writes bounded `xxh3_64`-checksummed scratch
+  files there under `scratch_bytes`, without temporary renames or `fsync`
+  because no other attempt reads them. Indexed scratch reads fetch only the
+  requested slice through a bounded LRU of open file handles that drops
+  reclaimed paths. The attempt removes the directory when it ends, including on
+  error or cancellation; only a process crash leaves one behind.
 
 ## 3. Sharded pipeline
 
@@ -100,10 +104,6 @@ computes:
     candidate lists, probing top 2) keeps routing at $O(\sqrt{k} \cdot D)$.
   - *Light Tree Keys* hash into shared light Coarse Shards so each light tree
     resides in one shard without creating one file per tenant.
-
-In collaborative mode, `plan-e{epoch}.bin` (`KTANNPL4`) is published
-create-if-absent in the shared workspace so peers share bit-identical bucket and
-shard boundaries regardless of local `memory_bytes`.
 
 ### 3.2 Stages
 
@@ -149,19 +149,27 @@ shard boundaries regardless of local `memory_bytes`.
      A duplicate is a terminal failure: it is recorded in `BuildState`, fences
      every later write, and blocks `Loaded` and publication. Records already
      committed for other buckets stay hidden in the `Building` index until
-     `abort` removes the index prefix; a single worker that restarts before
-     the failure is recorded clears stale serving data in its new epoch and
-     detects the same duplicate deterministically, and collaborative peers
-     never complete the failing unit. Checking at emission rather than in a
-     separate stage wastes Scatter and Leaves work only on invalid input, while
-     every valid build saves one stage barrier and a full scratch write and
-     read of all ID/frame references.
-   - *Trees (`31`)*: partitions multi-leaf trees across up to `64` buckets,
-     groups upper internal levels bottom-up in parallel, builds partition-local
-     HNSW graphs under `graph_memory_bytes` from in-memory child slices, and
-     emits `TreeManifest` and internal partition keys (`Header` with exact
-     `parent_hint`, `ChildEntry`, and graph records; no `State` or steady-state
-     `Centroid` keys).
+     `abort` removes the index prefix; a worker that restarts before the
+     failure is recorded clears stale serving data in its new epoch and detects
+     the same duplicate deterministically. Checking at emission rather than in
+     a separate stage wastes Scatter and Leaves work only on invalid input,
+     while every valid build saves one stage barrier and a full scratch write
+     and read of all ID/frame references.
+   - *Trees (`31`)*: heavy trees run one at a time with full parallelism,
+     then light Coarse Shards (each holding whole light trees) run
+     concurrently with one thread each. Each tree groups internal levels
+     bottom-up by recursive balanced K-means, builds partition-local HNSW
+     graphs under `graph_memory_bytes`, and emits `TreeManifest` and internal
+     partition keys (`Header` with exact `parent_hint`, `ChildEntry`, and graph
+     records; no `State` or steady-state `Centroid` keys) in sorted batches of
+     at most `64` partitions. A plan holds at most `G = max(2 *
+     max_internal_partition_entries, memory_bytes / 4 / (4 * dim + 64))` leaf
+     centroids. A heavy tree with more leaves first groups its Coarse Shards by
+     recursive balanced K-means over their coarse centers into groups of about
+     `G` leaves, plans level 2 within each group (keeping only node centroids
+     and child keys), plans levels `>= 3` over the level-2 centroids, and then
+     reloads each group to emit its level-2 partitions. Partition Keys and
+     outputs depend only on the input, options, and `memory_bytes`.
    - *Leaves (`32`)*: quantizes each leaf centroid once into its
      `LeafCenter`, computes center-relative 1-bit sign `RaBitQ` codes inline
      (and non-Tree-Key `PartitionSynopsis` when tracked), emits leaf `Header`
@@ -176,11 +184,12 @@ estimated FoundationDB affected-bytes cap, and the adapter's `AdmissionBudget`.
 CPU encoding overlaps backend commit RTTs across `parallelism.clamp(1, 8)`
 pipelined commit lanes via `WriteLogicalTxn::apply_sorted_blind_puts`. Every
 write transaction validates and read-protects `(IndexManifest, BuildState)`
-against `BuildState.writer_token` (and, in collaborative mode, the claimed
-`BuildUnit` lock). Blocking CPU/disk work runs off the async executor under
-cooperative cancellation and retains runtime admission until exit.
+against the claimed epoch and `BuildState.writer_token`. An emit stage always
+drains its commit lanes before returning, reporting a unit's error ahead of a
+lane's. Blocking CPU/disk work runs off the async executor under cooperative
+cancellation and retains runtime admission until exit.
 
-## 4. Homomorphic multiset verification and publication
+## 4. Verification and publication
 
 Before sealing `Loaded`, Bulk Build verifies exact record inventory and two
 512-bit homomorphic multiset equations (`LtHash` over `(Z / 2^64 Z)^8`):
@@ -191,91 +200,64 @@ Before sealing `Loaded`, Bulk Build verifies exact record inventory and two
 2. **Exact Leaf Membership (`RecordLocation == LeafEntry`)**:
    $\sum_{\text{leaves}} \text{LtHash}_{\text{fast}}(tk, pk, id, \text{fields}) = \sum_{\text{locations}} \text{LtHash}_{\text{fast}}(tk, pk, id, \text{fields})$.
 3. **Exact Tree Closure (`Partition == ChildEntry`)**:
-   $\sum_{\text{non-root}} \text{LtHash}_{\text{fast}}(tk, pk, \text{centroid}) = \sum_{\text{parents}} \text{LtHash}_{\text{fast}}(tk, child\_pk, \text{centroid})$.
+   $\sum_{\text{non-root}} \text{LtHash}_{\text{fast}}(tk, pk, \text{centroid}) = \sum_{\text{parents}} \text{LtHash}_{\text{fast}}(tk, child\_pk, \text{centroid})$,
+   with exactly one `TreeManifest` per Tree Key.
 
-Sealing `Loaded` records `total_entries`, compact validation split keys
-partitioning `serving_data_range(id)` into `1..=256` slices, and
-`expected_kv_lthash` (`Some` sum of cryptographic SHA-512 `LtHash::from_kv`
-when `validate_before_activate` is `true`, or `None` when `false`).
+These digests detect builder bugs, not adversarial writers. Sealing `Loaded`
+records the record, tree, partition, and serving-entry counts.
 
-Publication supports two paths:
+Publication atomically validates the `Building` Manifest and the `Loaded`
+`BuildState` for the handle's descriptor, deletes `BuildState`, and flips
+`IndexManifest` to `Active`, permanently fencing any late writer. It trusts the
+transactional durability of the serving KVs its fenced epoch committed and never
+re-reads them; [`Index::verify`](runtime-operations.md#6-verification) audits
+persistent invariants offline. Publishing a build that is still `Preparing` or
+`Loading` returns `BulkBuildBusy` without failing it; a repeated or concurrent
+publication returns the same `Active` identity.
 
-1. **Direct activation (default, `validate_before_activate = false`)**:
-   atomically validates the `Building` Manifest and `Loaded` `BuildState`,
-   deletes `BuildState`, flips `IndexManifest` to `Active` (permanently fencing
-   any late writer), and clears `BuildUnit` keys via `clear_range` when
-   supported (deferring remaining units to `cleanup` otherwise). If a peer
-   already entered `Validating`, direct activation joins frozen validation.
-2. **Opt-in frozen backend validation (`validate_before_activate = true` or
-   already `Validating`)**: requires `expected_kv_lthash = Some` (otherwise
-   fails closed with `InvalidArgument` without setting `BuildState.failure`):
-   - Transitions `BuildState` to `Validating` and zeroes `writer_token`.
-   - Collaboratively scans all `STAGE_VALIDATE (40)` slices across
-     `serving_data_range(id)` using short-lived snapshots rotated every `4 MiB`
-     or `2 s`, rejects any key that is not a legal serving `LogicalKey` variant, and
-     accumulates exact counts and SHA-512 `LtHash::from_kv` (missing, extra,
-     malformed, or altered bytes fail closed as `Corruption`).
-   - Once slices match `total_entries` and `expected_kv_lthash`, atomically
-     deletes `BuildState`, activates `IndexManifest`, and reclaims `BuildUnit`
-     keys inline when supported (or via budgeted point deletes on single-worker
-     builds).
-
-## 5. Collaborative multi-worker execution
-
-Multiple processes collaborate without a built-in scheduler daemon:
-
-1. One caller reserves the index via `Runtime::start_bulk_build`.
-2. Up to `distributed_workers` processes sharing the Backend Namespace and
-   shared storage mounts for `InputSnapshot` and `workspace` call
-   `Runtime::open_bulk_build` and `BulkBuildJob::complete` with matching
-   `workspace` root (`plan-e{epoch}.bin` fixes shard layout independently of local
-   `memory_bytes`).
-3. Absent `BuildUnit` keys are unclaimed. Workers claim units with renewable
-   `unit_lease` ownership (`unit_lease / 3` heartbeats), commit `Complete`
-   digests, poll peer-held units via bounded targeted batch reads, take over
-   expired leases cleanly, and converge on the single published `Active` index.
-
-## 6. Abort and cleanup
+## 5. Abort and failure
 
 `BulkBuildJob::abort` transitions an unpublished `Building` Manifest to
-`Dropping` (fencing writers via their update-protected Manifest read), removes
-the index prefix, and runs best-effort workspace reclamation (returning `Ok(())`
-on `BulkBuildBusy` so `cleanup` or `Runtime::cleanup_bulk_builds` can finish
-later). `Active` indexes cannot be aborted.
+`Dropping` (fencing writers via their update-protected Manifest read) and
+removes the index prefix. Caller-owned `InputSnapshot` and workspace root
+directories are never removed. `Active` indexes cannot be aborted.
 
-`cleanup` and `Runtime::cleanup_bulk_builds` acquire the exclusive advisory lock
-on `{root}/.ktann-build-lock`, verify a non-`Building` Manifest, no unexpired
-collaborative `BuildUnit` lease, and matching `BuildWorkspace`, delete
-`{root}/{token}` and `fsync` its parent outside KV transactions, delete
-`BuildWorkspace`, and reclaim any deferred `BuildUnit` keys on `Active` indexes.
+Terminal input, integrity, and resource failures (`Corruption`,
+`InvalidArgument`, `LimitExceeded`, `RecordAlreadyExists`, and similar) are
+recorded in `BuildState` for the failing epoch and require `abort` and a new
+build. Cancellation, deadlines, contention, and superseded ownership leave the
+build restartable.
 
-## 7. 10-billion-vector scale model
+## 6. Scale model
 
-For a `10^10`-record, `768`-dimensional `f32` dataset (`8`-byte IDs, one scalar
-filter field, cosine metric, local HNSW enabled):
+Memory per stage is bounded by `memory_bytes`, `parallelism`, and shard size, not
+by $N$, except for compact per-leaf metadata:
 
-| Dimension | Bound / Formula | `10B` (`768D`) Value |
-| --- | --- | --- |
-| **Input Snapshot** | `610,352` segments (`16,384` rows, `~49 MiB` each); `segments.bin` = `29.3 MiB` | `~30.1 TiB` immutable segments; `O(1)`-FD reads |
-| **`ShardPlan`** | Uniform strided sample up to `131,072` rows; `65,536` Coarse Shards (`~152,588` rows/shard) with `256` super-centers (`3` candidate lists) + `4,096` ID buckets | `~410 MiB` max sample RAM; collaborative `plan-e{epoch}.bin` = `201 MiB` |
-| **Per-worker RAM** | Scatter/Leaves/Emit hold at most `P` shards (`~488 MiB`/shard); sparse run maps fall back to `O(shards)` scanning if `> memory_bytes / 4`; Stage 3 intra-shard flat balanced Lloyd operates strictly within each active shard (`~12 MiB`/shard scratch for `~152k` rows) | `2–4 GiB` RAM/worker (`O(1)` in $N$) across all stages including default `refinement_rounds = 4` |
-| **Workspace scratch** | Scatter (`~31.4 TiB`) consolidated into `65,536` shard/center/location files with immediate post-stage reclamation | `~32–33 TiB` peak shared scratch (`~1.05x–1.10x` raw vectors) |
-| **Coordination KV** | Zero inter-worker RPCs; lazily created `BuildUnit` claims across Scatter, Leaves, and Emit (`~750k` units total, `< 220 MiB` transient metadata) | `< 250` claim/lease txns/sec across `64` workers (`30 s` lease) |
-| **Serving writes** | `~2.08 x 10^10` KVs (`~64 TiB`) batched at `4 MiB` / `5,000` mutations across up to `8` commit lanes/worker | `~1.6 x 10^7` write txns (`~250k`/worker across `64` workers) |
-| **Upper trees & HNSW** | `~1.0 x 10^8` leaf centroids across `64` tree buckets; each internal node (`~6.4k–15.6k` children) builds HNSW in `< 64 MiB` | Parallelized across buckets without global graph residency |
+| Stage | Working set |
+| --- | --- |
+| `ShardPlan` | Sample of up to `131,072` rows (`<= memory_bytes / 2`); up to `65,536` Coarse Shards and `4,096` ID buckets |
+| Scatter / Leaves | At most the concurrent shards' rows and refinement scratch (`~12 MiB` per `~152k`-row shard) |
+| Leaf plan | `16 B` per leaf (Partition Key assignment) plus `(Tree Key, count)` runs per shard |
+| Trees | At most `G` leaf centroids per plan or shard group, plus level-2 centroids and `8 B` per leaf of parent hints for trees deeper than two levels |
+| Records / Leaves emission | One Record-ID bucket's references or the concurrent shards' leaves |
 
-## 8. Verification
+At `10^10` `768`-dimensional records with the default `64..512`-entry leaves
+(about `3 x 10^7` leaves), the per-leaf metadata is about `0.5 GiB` of leaf plan
+and `0.25 GiB` of parent hints, while upper-tree centroids never exceed `G` at
+a time. Serving writes (`~2 x 10^10` KVs) and segment reads remain linear in
+$N$ on one worker; distributing them across machines belongs to external
+engines ([ADR 0030](../adr/0030-sharded-single-worker-bulk-build.md)).
+
+## 7. Verification
 
 - `tests/bulk_build/artifacts.rs`: segmented `InputSnapshot` rollover, restart reopen,
   quota enforcement, frame/segment digest tamper rejection, and format version
   checks.
 - `tests/bulk_build/` (`parity.rs`, `complete.rs`, `graphs.rs`, `load.rs`,
-  `mips.rs`, `routing.rs`, `routing_verify.rs`): default direct activation,
-  opt-in frozen backend validation (including tamper detection and fail-closed
-  `InvalidArgument` without `expected_kv_lthash`), resident vs. constrained
-  disk layout parity, multi-worker collaborative execution and crashed-worker
-  lease takeover, unknown commits, metadata reclamation, `Index::verify`
-  before/after `cleanup`, graph publication and serving, MIPS geometry,
-  filtered multi-level routing, cancellation, abort, and cleanup.
+  `mips.rs`, `routing.rs`, `routing_verify.rs`): direct activation, resident vs.
+  spill layout parity, memory-bounded grouped upper trees, writer fencing and
+  takeover, unknown commits, spill-directory removal on success, failure, and
+  cancellation, graph publication and serving, MIPS geometry, filtered
+  multi-level routing, and abort.
 - `tests/support/bulk_load_adapter.rs`: shared RocksDB and FoundationDB durable
-  reopen, collaborative completion, `Index::verify`, and workspace cleanup.
+  reopen, completion, `Index::verify`, and spill-directory removal.

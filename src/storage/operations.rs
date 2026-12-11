@@ -67,13 +67,10 @@ impl TreeKeySchema {
 /// Raw range bounds remain private so algorithm modules cannot compose logical
 /// keys or resume a scan outside the range that produced its cursor. Index-bound
 /// serving ranges bind both the Logical Index ID and the Tree Key schema required
-/// to decode their keys; bootstrap metadata ranges bind `index = None` (and an
-/// optional `bootstrap_index` so both bootstrap and index-bound transactions can
-/// scan index-scoped `BuildUnit` metadata).
+/// to decode their keys; bootstrap metadata ranges bind `index = None`.
 #[derive(Clone, Eq, PartialEq)]
 pub struct LogicalRange {
     index: Option<LogicalIndexId>,
-    bootstrap_index: Option<LogicalIndexId>,
     schema: TreeKeySchema,
     raw: KeyRange,
 }
@@ -86,86 +83,13 @@ impl LogicalRange {
     }
 
     /// Selects serving data (`RecordGroup`, `TreeManifest`, and `Partition` keys `[0x01..0x05)`)
-    /// owned by one Logical Index, excluding `Manifest` (`0x00`) and `Build*` (`0x05..`).
+    /// owned by one Logical Index, excluding `Manifest` (`0x00`) and `BuildState` (`0x05`).
     #[must_use]
     pub(crate) fn serving_data(manifest: &IndexManifest) -> Self {
         Self::bind(
             manifest,
             keys::serving_data_range(manifest.logical_index_id()),
         )
-    }
-
-    /// Selects all index-scoped Bulk Build metadata (`[0x05..0x07)`: `BuildState`
-    /// and `BuildUnit`) owned by one Logical Index.
-    #[must_use]
-    pub(crate) fn transient_build_state(manifest: &IndexManifest) -> Self {
-        Self::bind(
-            manifest,
-            keys::build_metadata_range(manifest.logical_index_id()),
-        )
-    }
-
-    /// Selects all index-scoped Bulk Build metadata (`[0x05..0x07)`) for bootstrap or index-bound scans.
-    #[must_use]
-    pub(crate) fn build_metadata_all(index: LogicalIndexId) -> Self {
-        Self {
-            index: None,
-            bootstrap_index: Some(index),
-            schema: TreeKeySchema::empty(),
-            raw: keys::build_metadata_range(index),
-        }
-    }
-
-    /// Selects all `BuildUnit`s in one stage of `index` for bootstrap or index-bound scans.
-    #[must_use]
-    pub(crate) fn build_units(index: LogicalIndexId, stage: u8) -> Self {
-        Self::build_units_from(index, stage, 0)
-    }
-
-    /// Selects `BuildUnit`s in one stage of `index` starting at `from_unit`.
-    #[must_use]
-    pub(crate) fn build_units_from(index: LogicalIndexId, stage: u8, from_unit: u32) -> Self {
-        Self {
-            index: None,
-            bootstrap_index: Some(index),
-            schema: TreeKeySchema::empty(),
-            raw: keys::build_unit_stage_range_from(index, stage, from_unit),
-        }
-    }
-
-    /// Selects all `BuildUnit`s across every stage of `index` for bootstrap or index-bound scans.
-    #[must_use]
-    pub(crate) fn build_units_all(index: LogicalIndexId) -> Self {
-        Self {
-            index: None,
-            bootstrap_index: Some(index),
-            schema: TreeKeySchema::empty(),
-            raw: keys::transient_build_unit_range(index),
-        }
-    }
-
-    /// Selects namespace `BuildWorkspace` entries strictly after `after`.
-    #[must_use]
-    pub(crate) fn build_workspaces(after: Option<LogicalIndexId>) -> Self {
-        Self {
-            index: None,
-            bootstrap_index: None,
-            schema: TreeKeySchema::empty(),
-            raw: keys::build_workspace_range(after),
-        }
-    }
-
-    /// Selects one disjoint validation slice `[start, end)` inside `manifest`'s serving-data range.
-    pub(crate) fn validation_slice(
-        manifest: &IndexManifest,
-        start: Vec<u8>,
-        end: Vec<u8>,
-    ) -> Result<Self> {
-        let full = keys::serving_data_range(manifest.logical_index_id());
-        if start.as_slice() < full.start() || end.as_slice() > full.end() || start >= end {
-            return Err(Error::new(ErrorKind::Corruption));
-        }
-        Ok(Self::bind(manifest, KeyRange::new(start, end)))
     }
 
     /// Selects every Tree Manifest in one Logical Index.
@@ -330,7 +254,6 @@ impl LogicalRange {
     fn bind(manifest: &IndexManifest, raw: KeyRange) -> Self {
         Self {
             index: Some(manifest.logical_index_id()),
-            bootstrap_index: None,
             schema: TreeKeySchema::for_index(manifest),
             raw,
         }
@@ -525,15 +448,11 @@ impl<'manifest> LogicalBinding<'manifest> {
     fn validate_input_key_scope(&self, key: &LogicalKey) -> Result<()> {
         let valid = match (self.manifest, key.index()) {
             (None, None) => true,
-            (None, Some(_)) => matches!(
-                key,
-                LogicalKey::Manifest(_) | LogicalKey::BuildState(_) | LogicalKey::BuildUnit { .. }
-            ),
+            (None, Some(_)) => matches!(key, LogicalKey::Manifest(_) | LogicalKey::BuildState(_)),
             (Some(manifest), Some(index)) => index == manifest.logical_index_id(),
-            (Some(manifest), None) => match key {
-                LogicalKey::BuildWorkspace(id) => *id == manifest.logical_index_id(),
-                _ => self.allow_name_mapping && matches!(key, LogicalKey::IndexNameDirectory(_)),
-            },
+            (Some(_), None) => {
+                self.allow_name_mapping && matches!(key, LogicalKey::IndexNameDirectory(_))
+            }
         };
         if !valid {
             return Err(Error::invalid_argument());
@@ -566,11 +485,6 @@ impl<'manifest> LogicalBinding<'manifest> {
                 Ok(())
             }
             (None, None) if self.schema == range.schema => Ok(()),
-            (Some(manifest), None)
-                if range.bootstrap_index == Some(manifest.logical_index_id()) =>
-            {
-                Ok(())
-            }
             _ => Err(Error::invalid_argument()),
         }
     }

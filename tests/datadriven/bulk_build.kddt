@@ -27,7 +27,7 @@ open-index name=staging
 error: IndexNotFound
 
 # Reusing the aborted name completes in-memory with pre-activation validation.
-bulk-build name=staging dimension=2 metric=L2 fields=bucket:i64 tree-key-fields=0 leaf-min=2 leaf-max=4 internal-min=2 internal-max=8 validate reuse-runtime
+bulk-build name=staging dimension=2 metric=L2 fields=bucket:i64 tree-key-fields=0 leaf-min=2 leaf-max=4 internal-min=2 internal-max=8 reuse-runtime
 r1: [0,0] f0=1 payload=p1
 r2: [1,0] f0=1
 r3: [10,10] f0=1 payload=p3
@@ -55,7 +55,7 @@ verify
 verify: complete=true issues=0 records=6 trees=2 partitions=2 max_level=1
 
 # --- Disk-spilled Bulk Build (memory-constrained workspace) + online churn ---
-bulk-build name=spilled dimension=4 metric=L2 fields=bucket:i64,score:f64? tree-key-fields=0 leaf-min=2 leaf-max=4 internal-min=2 internal-max=8 dataset=clustered:64:4 tree=1..2 seed=13 disk validate
+bulk-build name=spilled dimension=4 metric=L2 fields=bucket:i64,score:f64? tree-key-fields=0 leaf-min=2 leaf-max=4 internal-min=2 internal-max=8 dataset=clustered:64:4 tree=1..2 seed=13 disk
 ----
 published index "spilled" records=64 trees=2 partitions=29 in_memory=false
 

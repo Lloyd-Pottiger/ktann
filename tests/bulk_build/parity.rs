@@ -166,10 +166,10 @@ async fn in_memory_and_disk_modes_match_each_other_and_online_leaf_values() {
         assert_eq!(rep_mem.scratch_written_bytes(), 0);
         assert!(
             fs::read_dir(&work_mem).unwrap().next().is_none(),
-            "zero-disk in_memory_mode must not create workspace files or lock files"
+            "zero-disk in_memory_mode must not create workspace files"
         );
 
-        // Build 2: constrained disk BuildUnit mode (`memory_bytes` forces disk spill).
+        // Build 2: constrained spill mode (`memory_bytes` forces disk spill).
         let job_disk = rt
             .start_bulk_build("bulk-disk", &input, construction_options())
             .await
@@ -188,7 +188,7 @@ async fn in_memory_and_disk_modes_match_each_other_and_online_leaf_values() {
         assert!(!rep_disk.in_memory_mode());
         assert!(rep_disk.scratch_written_bytes() > 0);
 
-        // Build 3: disk BuildUnit mode with multi-round refinement (heavy + light shards).
+        // Build 3: spill mode with multi-round refinement (heavy + light shards).
         let job_disk_ref = rt
             .start_bulk_build(
                 "bulk-disk-ref",
@@ -202,9 +202,7 @@ async fn in_memory_and_disk_modes_match_each_other_and_online_leaf_values() {
         let disk_ref_opts = BulkWorkerOptions::new()
             .with_workspace(work_disk_ref)
             .unwrap()
-            .with_distributed_workers(2)
-            .unwrap()
-            .with_memory_bytes(256 * 1024)
+            .with_memory_bytes(16 * 1024)
             .unwrap();
         let (idx_disk_ref, rep_disk_ref) = job_disk_ref
             .complete_with_report(disk_ref_opts, Default::default())
@@ -233,37 +231,15 @@ async fn in_memory_and_disk_modes_match_each_other_and_online_leaf_values() {
                 });
                 assert_eq!(actual.payload(), &payload);
             }
-            // Post-publication activation + cleanup reclaims all transient build metadata
-            // (`BuildWorkspace`, `BuildState`, and `BuildUnit`s).
+            // Activation deletes the transient `BuildState` atomically.
             let lid = idx.logical_index_id();
             let mut rtxn = ReadLogicalTxn::bootstrap(backend.begin_read().await.unwrap());
-            assert!(
-                rtxn.get(LogicalKey::BuildWorkspace(lid))
-                    .await
-                    .unwrap()
-                    .is_none()
-            );
             assert!(
                 rtxn.get(LogicalKey::BuildState(lid))
                     .await
                     .unwrap()
                     .is_none()
             );
-            drop(rtxn);
-            let mut raw_rtxn = backend.begin_read().await.unwrap();
-            let unit_start = keys::build_unit_key(lid, 0, 0);
-            let unit_end = keys::build_unit_key(lid, u8::MAX, u32::MAX);
-            let leftover_units = raw_rtxn
-                .scan(
-                    &keys::KeyRange::new(unit_start, unit_end),
-                    ScanLimits {
-                        item_limit: 10,
-                        byte_limit: 64 * 1024,
-                    },
-                )
-                .await
-                .unwrap();
-            assert!(leftover_units.items().is_empty());
         }
 
         // Idempotent `complete_with_report` after publication returns the Active index
@@ -371,12 +347,12 @@ async fn cross_segment_duplicate_ids_fail_with_record_already_exists() {
         );
         job.abort().await.unwrap();
     }
-    assert_eq!(fs::read_dir(&work).unwrap().count(), 1); // only `.ktann-build-lock`
+    assert_eq!(fs::read_dir(&work).unwrap().count(), 0);
     rt.shutdown().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn optional_workspace_runs_resident_and_rejects_spill_or_collab_cleanly() {
+async fn optional_workspace_runs_resident_and_rejects_spill_cleanly() {
     let dir = tempfile::tempdir().unwrap();
     let rt = runtime(MemoryBackend::new());
     let cfg = config(Metric::L2, false);
@@ -391,15 +367,6 @@ async fn optional_workspace_runs_resident_and_rejects_spill_or_collab_cleanly() 
         .start_bulk_build("no-ws", &input, construction_options())
         .await
         .unwrap();
-
-    // Multi-worker collaboration without a workspace fails validation cleanly.
-    let collab_no_ws = BulkWorkerOptions::new()
-        .with_distributed_workers(2)
-        .unwrap();
-    assert_eq!(
-        job.complete(collab_no_ws).await.unwrap_err().kind(),
-        ErrorKind::InvalidArgument
-    );
 
     // Constrained memory requiring spill without a workspace fails cleanly before claiming.
     let spill_no_ws = BulkWorkerOptions::new()

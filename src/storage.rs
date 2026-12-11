@@ -65,13 +65,13 @@ pub mod keys {
     #[doc(hidden)]
     pub use super::logical_keys::{
         LOGICAL_INDEX_ID_BYTES, LogicalKey, MAX_RECORD_ID_BYTES, MAX_STRING_BYTES,
-        MAX_TREE_KEY_BYTES, PARTITION_KEY_BYTES, TreeKey, build_state_key, build_unit_key,
-        build_workspace_key, centroid_key, child_delta_key, child_delta_range, child_entry_key,
-        decode_key, graph_chunk_key, graph_chunk_range, graph_descriptor_key, header_key,
-        index_id_allocator_key, index_range, leaf_center_key, leaf_counter_key, leaf_entry_key,
-        location_key, maintenance_hint_bucket, maintenance_hint_bucket_range, maintenance_hint_key,
-        maintenance_hint_range, manifest_key, name_directory_key, partition_range, payload_key,
-        record_key, synopsis_key, tree_manifest_key, tree_manifest_range,
+        MAX_TREE_KEY_BYTES, PARTITION_KEY_BYTES, TreeKey, build_state_key, centroid_key,
+        child_delta_key, child_delta_range, child_entry_key, decode_key, graph_chunk_key,
+        graph_chunk_range, graph_descriptor_key, header_key, index_id_allocator_key, index_range,
+        leaf_center_key, leaf_counter_key, leaf_entry_key, location_key, maintenance_hint_bucket,
+        maintenance_hint_bucket_range, maintenance_hint_key, maintenance_hint_range, manifest_key,
+        name_directory_key, partition_range, payload_key, record_key, synopsis_key,
+        tree_manifest_key, tree_manifest_range,
     };
 
     #[cfg(not(feature = "test-support"))]
@@ -87,20 +87,17 @@ pub mod keys {
 
     #[cfg(all(not(feature = "test-support"), test))]
     pub(crate) use super::logical_keys::{
-        build_unit_stage_range, centroid_key, child_delta_key, child_entry_key,
-        decode_escaped_terminated, leaf_center_key, leaf_entry_key, maintenance_hint_bucket,
-        push_escaped_terminated, scan_escaped_terminated,
+        centroid_key, child_delta_key, child_entry_key, decode_escaped_terminated, leaf_center_key,
+        leaf_entry_key, maintenance_hint_bucket, push_escaped_terminated, scan_escaped_terminated,
     };
 
     pub(crate) use super::logical_keys::{
-        MANIFEST_KEY_LEN, PartitionMetaKey, PartitionMetaKind, build_metadata_range,
-        build_unit_stage_range_from, build_workspace_range, child_delta_epoch_range,
+        MANIFEST_KEY_LEN, PartitionMetaKey, PartitionMetaKind, child_delta_epoch_range,
         child_delta_prefix, child_entry_range, encode_key, encode_partition_meta_key,
         encode_partition_meta_keys_slab, encode_record_keys, leaf_body_range, leaf_entry_range,
         location_key_len, maintenance_hint_key_len, parse_raw_child_delta_key,
         parse_raw_graph_chunk_key, partition_child_key_len, partition_metadata_key_len,
-        serving_data_range, successor, transient_build_unit_range, tree_key_hash,
-        tree_manifest_plan_range,
+        serving_data_range, successor, tree_key_hash, tree_manifest_plan_range,
     };
 }
 

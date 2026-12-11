@@ -126,12 +126,12 @@ async fn exercise_mode<B: Backend>(
     let root = directory.join("worker");
     std::fs::create_dir(&root).unwrap();
     let worker = BulkWorkerOptions::new()
-        .with_workspace(root)
+        .with_workspace(root.clone())
         .unwrap()
         .with_memory_bytes(if updates {
             64 * 1024 * 1024
         } else {
-            8 * 1024 // Exercise disk BuildUnit path on real adapters too!
+            8 * 1024 // Exercise the spill path on real adapters too.
         })
         .unwrap()
         .with_scratch_bytes(32 * 1024 * 1024)
@@ -285,14 +285,8 @@ async fn exercise_mode<B: Backend>(
     }
     assert_eq!(reopened.status().await.unwrap(), BulkBuildStatus::Published);
     runtime.drop_index("bulk-loader").await.unwrap();
-    assert_eq!(
-        runtime
-            .cleanup_bulk_builds(10, None)
-            .await
-            .unwrap()
-            .pending(),
-        0
-    );
+    // Every attempt removes its private spill directory when it ends.
+    assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
     runtime.shutdown().await.unwrap();
 }
 

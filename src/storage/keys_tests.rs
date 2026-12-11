@@ -8,11 +8,11 @@ use std::cmp::Ordering;
 use crate::api::{DataType, ErrorKind, IndexName, LogicalIndexId, PartitionKey, Value};
 use crate::storage::keys::{
     LogicalKey, MAX_RECORD_ID_BYTES, MAX_STRING_BYTES, MAX_TREE_KEY_BYTES, TreeKey,
-    build_state_key, build_unit_key, build_workspace_key, centroid_key, child_entry_key,
-    decode_key, header_key, index_id_allocator_key, index_range, leaf_center_key, leaf_counter_key,
-    leaf_entry_key, location_key, maintenance_hint_bucket, maintenance_hint_bucket_range,
-    maintenance_hint_key, maintenance_hint_range, manifest_key, name_directory_key,
-    partition_range, payload_key, record_key, synopsis_key, tree_manifest_key,
+    build_state_key, centroid_key, child_entry_key, decode_key, header_key, index_id_allocator_key,
+    index_range, leaf_center_key, leaf_counter_key, leaf_entry_key, location_key,
+    maintenance_hint_bucket, maintenance_hint_bucket_range, maintenance_hint_key,
+    maintenance_hint_range, manifest_key, name_directory_key, partition_range, payload_key,
+    record_key, synopsis_key, tree_manifest_key,
 };
 use bytes::Bytes;
 
@@ -863,7 +863,7 @@ fn encode_rejects_invalid_input() {
 }
 
 #[test]
-fn build_state_and_unit_keys_are_canonical_and_index_owned() {
+fn build_state_key_is_canonical_and_index_owned() {
     let key = LogicalKey::BuildState(id(1));
     let encoded = crate::storage::keys::build_state_key(id(1));
     assert_eq!(
@@ -875,24 +875,12 @@ fn build_state_and_unit_keys_are_canonical_and_index_owned() {
     overlong.push(0);
     assert!(decode_key(&[], &Bytes::from(overlong)).is_err());
 
-    let unit_key = LogicalKey::BuildUnit {
-        index: id(1),
-        stage: 40,
-        unit: 7,
-    };
-    let unit_enc = crate::storage::keys::build_unit_key(id(1), 40, 7);
-    assert_eq!(
-        unit_enc.as_slice(),
+    // The retired `0x06` index kind and `0x02` namespace kind fail closed.
+    assert!(is_corrupt(
+        &[],
         b"\x01\x00\x00\x00\x00\x00\x00\x00\x01\x06\x28\x00\x00\x00\x07"
-    );
-    assert_eq!(
-        decode_key(&[], &Bytes::from(unit_enc.clone())).unwrap(),
-        unit_key
-    );
-    assert!(decode_key(&[], &Bytes::from(unit_enc[..unit_enc.len() - 1].to_vec())).is_err());
-    let mut bad_unit = unit_enc;
-    bad_unit.push(0);
-    assert!(decode_key(&[], &Bytes::from(bad_unit)).is_err());
+    ));
+    assert!(is_corrupt(&[], b"\x00\x02\x00\x00\x00\x00\x00\x00\x00\x07"));
     // A truncated `MaintenanceHint` (0x07) key fails closed.
     assert!(is_corrupt(
         &[],
@@ -1019,27 +1007,11 @@ fn string_terminator_delimits_partition_suffix_and_exact_field_prefix() {
 #[test]
 fn build_metadata_golden_and_malformed_keys() {
     let idx = id(7);
-    let cases = [
-        (
-            build_workspace_key(idx),
-            b"\x00\x02\x00\x00\x00\x00\x00\x00\x00\x07".as_slice(),
-            LogicalKey::BuildWorkspace(idx),
-        ),
-        (
-            build_state_key(idx),
-            b"\x01\x00\x00\x00\x00\x00\x00\x00\x07\x05".as_slice(),
-            LogicalKey::BuildState(idx),
-        ),
-        (
-            build_unit_key(idx, 40, 2),
-            b"\x01\x00\x00\x00\x00\x00\x00\x00\x07\x06\x28\x00\x00\x00\x02".as_slice(),
-            LogicalKey::BuildUnit {
-                index: idx,
-                stage: 40,
-                unit: 2,
-            },
-        ),
-    ];
+    let cases = [(
+        build_state_key(idx),
+        b"\x01\x00\x00\x00\x00\x00\x00\x00\x07\x05".as_slice(),
+        LogicalKey::BuildState(idx),
+    )];
 
     for (encoded, expected_bytes, expected_key) in cases {
         assert_eq!(encoded.as_slice(), expected_bytes);
@@ -1055,8 +1027,7 @@ fn build_metadata_golden_and_malformed_keys() {
         assert!(is_corrupt(&[], &trailing));
     }
 
-    // Zero LogicalIndexId is invalid in both namespace-scoped and index-scoped build keys.
-    assert!(is_corrupt(&[], b"\x00\x02\x00\x00\x00\x00\x00\x00\x00\x00"));
+    // Zero LogicalIndexId is invalid in build keys.
     assert!(is_corrupt(&[], b"\x01\x00\x00\x00\x00\x00\x00\x00\x00\x05"));
     assert!(is_corrupt(
         &[],
