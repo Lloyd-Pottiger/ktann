@@ -21,7 +21,7 @@ use crate::storage::values::{
     PartitionTransition, PersistentValue, RecordLocation, ValueCodec, child_entry_digest_u128,
     expect_child_entry, expect_leaf_center, expect_synopsis,
 };
-use crate::storage::{MutationBuilder, WriteLogicalTxn};
+use crate::storage::{LogicalReader, MutationBuilder, WriteLogicalTxn};
 
 use super::{
     corrupt, read_headers, stage_child_delta, stage_header, stage_leaf_delta,
@@ -249,15 +249,16 @@ fn stage_merge_target_header(
     Ok(())
 }
 
-/// Reads every distinct `target` view at `level`, protecting its `Header`
-/// (structure only), and returns the views for relocation.
+/// Reads every distinct `target` view at `level` from the snapshot without
+/// protecting it, returning the views for relocation.
 ///
 /// A target that left `Ready`, or vanished through its own completed merge,
 /// returns `Ok(None)` so the caller can reselect targets or fall back; a
-/// level mismatch is Corruption. Internal targets carry their complete
-/// authority in the protected `Header`, which internal relocation rewrites.
-pub async fn lock_ready_targets<T: WriteTxn>(
-    txn: &mut WriteLogicalTxn<'_, T>,
+/// level mismatch is Corruption. A caller that commits a relocation protects
+/// every returned target's structural `Header` (see [`lock_ready_targets`]).
+pub(super) async fn read_ready_targets<R: LogicalReader>(
+    reader: &mut R,
+    manifest: &IndexManifest,
     tree_key: &TreeKey,
     level: u32,
     targets: &[PartitionKey],
@@ -268,18 +269,8 @@ pub async fn lock_ready_targets<T: WriteTxn>(
     if targets.is_empty() {
         return Ok(Some(BTreeMap::new()));
     }
-    let index = txn.require_manifest()?.logical_index_id();
-    let headers = read_headers(txn, index, tree_key, &targets).await?;
-    let header_keys: Vec<LogicalKey> = targets
-        .iter()
-        .map(|&partition| LogicalKey::Header {
-            index,
-            tree_key: tree_key.clone(),
-            partition,
-        })
-        .collect();
-    txn.protect(&header_keys)?;
-    let mut locked = BTreeMap::new();
+    let headers = read_headers(reader, manifest.logical_index_id(), tree_key, &targets).await?;
+    let mut ready = BTreeMap::new();
     for (target, header) in targets.into_iter().zip(headers) {
         let Some(header) = header else {
             return Ok(None);
@@ -290,19 +281,55 @@ pub async fn lock_ready_targets<T: WriteTxn>(
         if header.state() != PartitionState::Ready {
             return Ok(None);
         }
-        locked.insert(target, header);
+        ready.insert(target, header);
     }
-    Ok(Some(locked))
+    Ok(Some(ready))
+}
+
+/// The structural `Header` keys that fence relocation into `targets`.
+pub(super) fn target_header_keys<'a>(
+    index: LogicalIndexId,
+    tree_key: &'a TreeKey,
+    targets: impl IntoIterator<Item = &'a PartitionKey> + 'a,
+) -> impl Iterator<Item = LogicalKey> + 'a {
+    targets
+        .into_iter()
+        .map(move |&partition| LogicalKey::Header {
+            index,
+            tree_key: tree_key.clone(),
+            partition,
+        })
+}
+
+/// Reads targets like `read_ready_targets`, then protects each returned
+/// target's structural `Header` so a concurrent target transition aborts the
+/// relocation. Internal targets carry their complete authority in that
+/// `Header`, which internal relocation rewrites.
+pub async fn lock_ready_targets<T: WriteTxn>(
+    txn: &mut WriteLogicalTxn<'_, T>,
+    tree_key: &TreeKey,
+    level: u32,
+    targets: &[PartitionKey],
+) -> Result<Option<BTreeMap<PartitionKey, PartitionHeader>>> {
+    let manifest = txn.require_manifest()?;
+    let Some(ready) = read_ready_targets(txn, manifest, tree_key, level, targets).await? else {
+        return Ok(None);
+    };
+    let keys: Vec<LogicalKey> =
+        target_header_keys(manifest.logical_index_id(), tree_key, ready.keys()).collect();
+    txn.protect(&keys)?;
+    Ok(Some(ready))
 }
 
 /// Stages verbatim moves of raw leaf entries from `source` into
-/// [`lock_ready_targets`]-locked `Ready` merge targets: every target
-/// `LeafEntry` and repointed `RecordLocation` (deleting source entries when
+/// [`read_ready_targets`] `Ready` merge targets: every target `LeafEntry` and
+/// repointed `RecordLocation` (deleting source entries when
 /// `delete_source_entries`), plus each touched target's counter add,
-/// `MaintenanceHint`, and widened `Synopsis`. The source counter is the
-/// caller's responsibility.
+/// `MaintenanceHint`, and widened `Synopsis`. The source counter and every
+/// protection are the caller's responsibility.
 ///
-/// Returns the touched targets whose post-move view is actionable.
+/// Returns the touched targets whose post-move view is actionable and the
+/// expanded `Synopsis` keys the caller must protect before applying.
 pub(super) async fn stage_merge_leaf_moves<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
     mutations: &mut MutationBuilder<'_>,
@@ -311,7 +338,7 @@ pub(super) async fn stage_merge_leaf_moves<T: WriteTxn>(
     locked_targets: &BTreeMap<PartitionKey, PartitionHeader>,
     moves: &[RawLeafDrainEntry],
     delete_source_entries: bool,
-) -> Result<Vec<PartitionKey>> {
+) -> Result<(Vec<PartitionKey>, Vec<LogicalKey>)> {
     let manifest = txn.require_manifest()?;
     let index = manifest.logical_index_id();
     let mut moved: BTreeMap<PartitionKey, u64> = BTreeMap::new();
@@ -355,8 +382,8 @@ pub(super) async fn stage_merge_leaf_moves<T: WriteTxn>(
             followups.push(target);
         }
     }
-    stage_changed_synopses(txn, mutations, index, tree_key, synopses)?;
-    Ok(followups)
+    let expanded = stage_changed_synopses(mutations, index, tree_key, synopses)?;
+    Ok((followups, expanded))
 }
 
 /// Returns a leaf `view` after applying `delta`, as observed from its snapshot.
@@ -401,16 +428,17 @@ async fn read_target_synopses<T: WriteTxn>(
     Ok(synopses)
 }
 
-/// Protects and stages every expanded target Synopsis. Synopses only grow
-/// outside topology transitions, so an unexpanded one needs no fence; an
-/// expanded one is protected so a concurrent expansion cannot be lost.
-fn stage_changed_synopses<T: WriteTxn>(
-    txn: &mut WriteLogicalTxn<'_, T>,
+/// Stages every expanded target Synopsis, returning the expanded keys the
+/// caller must protect. Synopses only grow outside topology transitions, so
+/// an unexpanded one needs no fence; an expanded one is protected so a
+/// concurrent expansion cannot be lost.
+fn stage_changed_synopses(
     mutations: &mut MutationBuilder<'_>,
-    index: crate::api::LogicalIndexId,
+    index: LogicalIndexId,
     tree_key: &TreeKey,
     synopses: BTreeMap<PartitionKey, (crate::storage::values::PartitionSynopsis, bool)>,
-) -> Result<()> {
+) -> Result<Vec<LogicalKey>> {
+    let mut expanded = Vec::new();
     for (target, (synopsis, changed)) in synopses {
         if changed {
             let key = LogicalKey::Synopsis {
@@ -418,11 +446,11 @@ fn stage_changed_synopses<T: WriteTxn>(
                 tree_key: tree_key.clone(),
                 partition: target,
             };
-            txn.protect(std::slice::from_ref(&key))?;
-            mutations.put(key, PersistentValue::PartitionSynopsis(synopsis))?;
+            mutations.put(key.clone(), PersistentValue::PartitionSynopsis(synopsis))?;
+            expanded.push(key);
         }
     }
-    Ok(())
+    Ok(expanded)
 }
 
 /// Re-reads one batch of leaf drain Record IDs inside the drain write
@@ -607,14 +635,15 @@ pub async fn relocate_raw_leaf_entries<T: WriteTxn>(
                     LeafCounterDelta::membership(count, 0, 0),
                 )?;
             }
-            stage_changed_synopses(txn, &mut mutations, index, tree_key, synopses)?;
+            let expanded = stage_changed_synopses(&mut mutations, index, tree_key, synopses)?;
+            txn.protect(&expanded)?;
             Vec::new()
         }
         LockedLeafTargets::Merge(locked_targets) => {
             if !matches!(source_header.transition(), PartitionTransition::Merging) {
                 return Err(corrupt());
             }
-            stage_merge_leaf_moves(
+            let (followups, expanded) = stage_merge_leaf_moves(
                 txn,
                 &mut mutations,
                 tree_key,
@@ -623,7 +652,9 @@ pub async fn relocate_raw_leaf_entries<T: WriteTxn>(
                 &moves,
                 true,
             )
-            .await?
+            .await?;
+            txn.protect(&expanded)?;
+            followups
         }
     };
     txn.apply_final(mutations).await?;

@@ -111,6 +111,26 @@ pub async fn state_of(
         .map(|header| header.transition())
 }
 
+/// Returns whether `partition` currently carries a persistent Maintenance Hint.
+pub async fn hint_of(
+    backend: &MemoryBackend,
+    manifest: &IndexManifest,
+    key: &TreeKey,
+    partition: PartitionKey,
+) -> bool {
+    let hint = TreeKeys::new(manifest, key).hint_key(partition);
+    match read_txn(backend, manifest)
+        .await
+        .get(hint)
+        .await
+        .expect("read hint")
+    {
+        Some(PersistentValue::MaintenanceHint) => true,
+        None => false,
+        Some(other) => panic!("unexpected hint value {other:?}"),
+    }
+}
+
 pub async fn centroid_of(
     backend: &MemoryBackend,
     manifest: &IndexManifest,
@@ -701,6 +721,14 @@ impl<'a> TreeKeys<'a> {
         count: u32,
     ) -> Vec<(LogicalKey, PersistentValue)> {
         self.header(partition, level, count, 0, PartitionTransition::Ready)
+    }
+
+    pub fn hint_key(&self, partition: PartitionKey) -> LogicalKey {
+        LogicalKey::MaintenanceHint {
+            index: self.index,
+            tree_key: self.key.clone(),
+            partition,
+        }
     }
 
     pub fn edge_key(&self, parent: PartitionKey, child: PartitionKey) -> LogicalKey {

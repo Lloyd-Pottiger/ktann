@@ -206,8 +206,8 @@ impl LeafAccumulator {
         Ok(())
     }
 
-    /// Queues every accumulated counter add (each marking its leaf's
-    /// Maintenance Hint) and each changed Synopsis, returning the
+    /// Queues every accumulated counter add (marking its leaf's Maintenance
+    /// Hint when it changes the count) and each changed Synopsis, returning the
     /// `(TreeKey, PartitionKey)` pairs to offer to demand-driven maintenance.
     ///
     /// Offers are a best-effort fast path judged from the snapshot view plus

@@ -80,7 +80,7 @@ without affecting correctness.
 
 Every actionable partition carries an advisory zero-value `MaintenanceHint` key
 (`0x07`, hash-sharded by a `u16` `xxh3_64(tree_key || pk_be)` bucket prefix):
-topology transitions maintain hints atomically, and every Leaf Counter change
+topology transitions maintain hints atomically, and every leaf count change
 whose writer does not protect the counter also marks the leaf's hint
 ([Maintenance](maintenance.md#6-contention-and-recovery)). The hint set is
 therefore a superset of the actionable partitions at every commit. When

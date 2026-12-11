@@ -28,6 +28,7 @@ use crate::runtime::{reads, writes};
 use crate::storage::backend::{Backend, WriteTxn};
 use crate::storage::keys::TreeKey;
 use crate::storage::maintenance_hints;
+use crate::storage::topology::TargetUse;
 use crate::storage::values::{IndexManifest, PartitionTransition};
 use crate::storage::{WriteLogicalTxn, topology};
 
@@ -197,7 +198,7 @@ async fn merge_leaf_start<B: Backend>(
             1,
             source,
             &slices,
-            None,
+            TargetUse::Merge,
             ctx.cache,
             routing_control.as_ref(),
         )
@@ -328,7 +329,7 @@ async fn drain_observed<'b, B: Backend>(
             level,
             source,
             &slices,
-            None,
+            TargetUse::Merge,
             ctx.cache,
             routing_control.as_ref(),
         )
@@ -421,7 +422,7 @@ async fn drain_observed<'b, B: Backend>(
                             plan.level,
                             source,
                             &slices,
-                            None,
+                            TargetUse::Merge,
                             ctx.cache,
                             routing_control.as_ref(),
                         )

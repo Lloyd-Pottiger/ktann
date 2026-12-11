@@ -82,6 +82,7 @@ use crate::storage::ReadLogicalTxn;
 use crate::storage::backend::ReadOps;
 use crate::storage::backend::{ScanLimits, WriteTxn};
 use crate::storage::keys::{LogicalKey, MAX_TREE_KEY_BYTES, TreeKey};
+use crate::storage::topology::TargetUse;
 use crate::storage::values::{
     GRAPH_MIN_NODES, IndexManifest, PartitionCentroid, PartitionHeader, PartitionState,
     PartitionTransition, PersistentValue, expect_centroid, expect_stored_header,
@@ -688,7 +689,7 @@ async fn resolve_wave_hops<R: LogicalReader>(
                     level,
                     partition,
                     &member_routings,
-                    None,
+                    TargetUse::Write,
                     cache,
                     control,
                 )
@@ -842,11 +843,12 @@ enum Hop {
         /// The level every child of this hop must sit at.
         next_level: u32,
     },
-    /// A `Merging` partition is never descended into for writes: each vector
-    /// reselects a current same-level `Ready` target via bounded O(log N)
-    /// descent (ADR 0008) and redirects (leaf) or re-descends (internal) there.
+    /// A `Merging` partition, or an internal hop with no Child Entry, is never
+    /// descended into for writes: each vector reselects a current same-level
+    /// merge target via bounded O(log N) descent (ADR 0008) and redirects
+    /// (leaf) or re-descends (internal) there.
     MergeReroute {
-        /// The level the merging partition and its peers sit at.
+        /// The level the rerouted partition and its peers sit at.
         level: u32,
     },
 }
@@ -880,51 +882,55 @@ async fn resolve_hop<R: LogicalReader>(
     if header.level() == 1 && header.state().accepts_writes() {
         return Ok(Hop::Leaf);
     }
-    match state {
-        PartitionTransition::Ready => Ok(Hop::Children {
-            bodies: vec![(partition, header)],
-            next_level: header.level() - 1,
-        }),
-        PartitionTransition::ReceivingSplit { source } => Ok(Hop::Children {
-            bodies: resolve_receiving_split_family(
-                reader,
-                manifest,
-                tree_key,
-                source,
-                header.level(),
-            )
-            .await?,
-            next_level: header.level() - 1,
-        }),
+    let bodies = match state {
+        PartitionTransition::Ready => vec![(partition, header)],
+        PartitionTransition::ReceivingSplit { source } => {
+            resolve_receiving_split_family(reader, manifest, tree_key, source, header.level())
+                .await?
+        }
         PartitionTransition::DrainingSplit { left, right } => {
             if header.level() == 1 {
                 return drain_redirect(reader, manifest, tree_key, partition, left, right).await;
             }
             // The exact union of the source body and both targets covers the
             // source's original children.
-            Ok(Hop::Children {
-                bodies: split_family_bodies(
-                    reader,
-                    manifest,
-                    tree_key,
-                    partition,
-                    header,
-                    [left, right],
-                    header.level(),
-                )
-                .await?,
-                next_level: header.level() - 1,
-            })
+            split_family_bodies(
+                reader,
+                manifest,
+                tree_key,
+                partition,
+                header,
+                [left, right],
+                header.level(),
+            )
+            .await?
         }
         PartitionTransition::Merging => {
             // A Merging partition accepts no write descent: its entries are
             // leaving for reselected Ready targets via bounded O(log N)
             // top-K descent (ADR 0008).
-            Ok(Hop::MergeReroute {
+            return Ok(Hop::MergeReroute {
                 level: header.level(),
-            })
+            });
         }
+    };
+    // Internal counts are exact, so empty bodies prove the hop has no child
+    // to descend into: a non-root internal partition whose last child merged
+    // away stays `Ready` and empty until its own merge retires it. Such a hop
+    // reroutes like `Merging` to a peer holding children. The root
+    // always keeps a child, because a merge start protects a `Ready` witness.
+    if bodies.iter().all(|(_, body)| body.entry_count() == 0) {
+        if partition == root {
+            return Err(Error::new(ErrorKind::Corruption));
+        }
+        return Ok(Hop::MergeReroute {
+            level: header.level(),
+        });
     }
+    Ok(Hop::Children {
+        bodies,
+        next_level: header.level() - 1,
+    })
 }
 
 /// Resolves one draining leaf's redirect, reading both targets' Centroids and
@@ -1317,22 +1323,20 @@ async fn score_wave_bodies<R: LogicalReader>(
     Ok(())
 }
 
-/// Selects one legal same-level `Ready` merge target (`!= exclude_source`,
-/// optionally with `entry_count < max_entries_exclusive`) per vector in
-/// `routings` via bounded O(log N) cached/HNSW top-`K` (`K = 16`) descent
-/// (ADR 0008).
+/// Selects one same-level peer (`!= exclude_source`) that `target_use` admits
+/// per vector in `routings` via bounded O(log N) cached/HNSW top-`K`
+/// (`K = 16`) descent (ADR 0008).
 ///
 /// Descends from the tree root to `target_level` using cached/HNSW internal
 /// bodies (descending directly through intermediate `Merging` parents without
 /// recursing), excludes `exclude_source` at `target_level`, and reads `Header`s
 /// only for the top-`K` candidate peers. Falls back to
 /// [`topology::find_first_ready_peer`] only when every top-`K` candidate for at
-/// least one vector is non-`Ready` (or at/above `max_entries_exclusive`),
-/// returning `Ok(None)` if and only if zero legal `Ready` peers exist anywhere
-/// at `target_level`.
+/// least one vector is not admitted, returning `Ok(None)` if and only if no
+/// admitted peer exists anywhere at `target_level`.
 #[expect(
     clippy::too_many_arguments,
-    reason = "O(log N) merge target selection binds reader, manifest, kernel, tree, target level, exclusion, vectors, capacity ceiling, and cache/control"
+    reason = "O(log N) merge target selection binds reader, manifest, kernel, tree, target level, exclusion, vectors, target use, and cache/control"
 )]
 pub(crate) async fn select_merge_targets<R: LogicalReader>(
     reader: &mut R,
@@ -1342,7 +1346,7 @@ pub(crate) async fn select_merge_targets<R: LogicalReader>(
     target_level: u32,
     exclude_source: PartitionKey,
     routings: &[&[f32]],
-    max_entries_exclusive: Option<u32>,
+    target_use: TargetUse,
     cache: Option<&PartitionCache>,
     control: Option<&RoutingExecution<'_>>,
 ) -> Result<Option<Vec<MergeTarget>>> {
@@ -1484,9 +1488,7 @@ pub(crate) async fn select_merge_targets<R: LogicalReader>(
                     let Some(&header) = headers.get(&child) else {
                         return Err(Error::new(ErrorKind::Backend));
                     };
-                    if header.state() == PartitionState::Ready
-                        && max_entries_exclusive.is_none_or(|cap| header.entry_count() < cap)
-                    {
+                    if target_use.admits(header) {
                         selected[member] = Some(MergeTarget {
                             partition: child,
                             parent,
@@ -1515,7 +1517,7 @@ pub(crate) async fn select_merge_targets<R: LogicalReader>(
                 target_level,
                 exclude_source,
                 routings,
-                max_entries_exclusive,
+                target_use,
                 selected,
             )
             .await;
@@ -1536,7 +1538,7 @@ pub(crate) async fn select_merge_targets<R: LogicalReader>(
                 target_level,
                 exclude_source,
                 routings,
-                max_entries_exclusive,
+                target_use,
                 vec![None; routings.len()],
             )
             .await;
@@ -1549,10 +1551,10 @@ pub(crate) async fn select_merge_targets<R: LogicalReader>(
 }
 
 /// Fills unresolved merge target slots using [`topology::find_first_ready_peer`],
-/// returning `Ok(None)` when zero legal `Ready` peers exist at `target_level`.
+/// returning `Ok(None)` when no admitted peer exists at `target_level`.
 #[expect(
     clippy::too_many_arguments,
-    reason = "fallback resolution binds reader, manifest, kernel, tree, level, exclusion, vectors, ceiling, and partial selections"
+    reason = "fallback resolution binds reader, manifest, kernel, tree, level, exclusion, vectors, target use, and partial selections"
 )]
 async fn resolve_merge_fallback<R: LogicalReader>(
     reader: &mut R,
@@ -1562,7 +1564,7 @@ async fn resolve_merge_fallback<R: LogicalReader>(
     target_level: u32,
     exclude_source: PartitionKey,
     routings: &[&[f32]],
-    max_entries_exclusive: Option<u32>,
+    target_use: TargetUse,
     mut selected: Vec<Option<MergeTarget>>,
 ) -> Result<Option<Vec<MergeTarget>>> {
     let Some(fallback) = topology::find_first_ready_peer(
@@ -1571,7 +1573,7 @@ async fn resolve_merge_fallback<R: LogicalReader>(
         tree_key,
         target_level,
         exclude_source,
-        max_entries_exclusive,
+        target_use,
     )
     .await?
     else {
@@ -1848,7 +1850,7 @@ mod tests {
 
     use crate::api::{
         Error, ErrorKind, IndexConfig, LocalGraphConfig, LogicalIndexId, MAX_DIMENSION, Metric,
-        Result,
+        PartitionKey, Result,
     };
     use crate::runtime::routing_graph::RoutingExecution;
     use crate::search::cache::{
@@ -1857,7 +1859,7 @@ mod tests {
     use crate::search::local_hnsw::persistence::{GraphSource, build_records};
     use crate::search::numeric::MetricKernel;
     use crate::storage::ReadLogicalTxn;
-    use crate::storage::keys::{self, MAX_TREE_KEY_BYTES, TreeKey};
+    use crate::storage::keys::{self, LogicalKey, MAX_TREE_KEY_BYTES, TreeKey};
     use crate::storage::test_support::{MockReadTxn, pk};
     use crate::storage::values::{
         ChildEntry, IndexLifecycle, IndexManifest, PartitionCentroid, PartitionHeader,
@@ -2277,7 +2279,7 @@ mod tests {
             1,
             source,
             &[&query],
-            None,
+            super::TargetUse::Merge,
             Some(&cache),
             None,
         )
@@ -2319,7 +2321,7 @@ mod tests {
             1,
             source,
             &[&query],
-            None,
+            super::TargetUse::Merge,
             Some(&cache),
             None,
         )
@@ -2357,7 +2359,7 @@ mod tests {
                 1,
                 source,
                 &[&query],
-                None,
+                super::TargetUse::Merge,
                 Some(&cache),
                 None,
             )
@@ -2911,5 +2913,146 @@ mod tests {
             panic!("expected routed result");
         };
         assert_eq!(routes[0].leaf(), pk(100));
+    }
+
+    /// A committed write-routing tree of `height` levels whose root holds two
+    /// empty `Ready` internal partitions (pk 2 and pk 3, centroids 0 and 1)
+    /// beside a chain of single-child internal partitions (pk 10, pk 11, ...;
+    /// centroid 10) that ends at one leaf, returned with that leaf and its
+    /// parent.
+    fn empty_internal_sibling_tree(
+        manifest: &IndexManifest,
+        tree: &TreeKey,
+        height: u32,
+    ) -> (BTreeMap<Vec<u8>, Vec<u8>>, PartitionKey, PartitionKey) {
+        let index = manifest.logical_index_id();
+        let codec = ValueCodec::for_index(manifest);
+        let mut data = BTreeMap::new();
+        let mut put = |key: &LogicalKey, value: &PersistentValue| {
+            data.insert(keys::encode_key(key).unwrap(), codec.encode(value).unwrap());
+        };
+        let mut internal = |partition, level, parent_hint, children: &[(PartitionKey, f32)]| {
+            let children: Vec<_> = children
+                .iter()
+                .map(|&(child, centroid)| (child, ChildEntry::new(vec![centroid])))
+                .collect();
+            let body = InternalBody::try_from_child_entries(&children, 1, &|| Ok(())).unwrap();
+            let header = PartitionHeader::new_internal(
+                level,
+                children.len() as u32,
+                1,
+                parent_hint,
+                PartitionTransition::Ready,
+                children.len() as u64,
+                0,
+                0,
+                body.child_digest(),
+            )
+            .unwrap();
+            for (key, value) in
+                crate::storage::topology::header_entries(index, tree, partition, header)
+            {
+                put(&key, &value);
+            }
+            for (child, entry) in children {
+                put(
+                    &LogicalKey::ChildEntry {
+                        index,
+                        tree_key: tree.clone(),
+                        partition,
+                        child,
+                    },
+                    &PersistentValue::ChildEntry(entry),
+                );
+            }
+        };
+        internal(
+            pk(1),
+            height,
+            None,
+            &[(pk(2), 0.0), (pk(3), 1.0), (pk(10), 10.0)],
+        );
+        for empty in [pk(2), pk(3)] {
+            internal(empty, height - 1, Some(pk(1)), &[]);
+        }
+        let (mut parent, mut child) = (pk(1), pk(10));
+        for level in (2..height).rev() {
+            let grandchild = pk(child.get() + 1);
+            internal(child, level, Some(parent), &[(grandchild, 10.0)]);
+            (parent, child) = (child, grandchild);
+        }
+        let leaf = PartitionHeader::new(1, 0, 1, Some(parent), PartitionTransition::Ready).unwrap();
+        for (key, value) in crate::storage::topology::header_entries(index, tree, child, leaf) {
+            put(&key, &value);
+        }
+        (data, child, parent)
+    }
+
+    #[tokio::test]
+    async fn write_descent_reroutes_around_an_empty_ready_internal_partition() {
+        let index = LogicalIndexId::new(15).unwrap();
+        let config = IndexConfig::new(1, Metric::L2).unwrap();
+        let manifest = IndexManifest::new(IndexLifecycle::Active, index, config, [3; 32]).unwrap();
+        let kernel = manifest.vector_kernel().unwrap();
+        let tree = TreeKey::encode(&[], &[]).unwrap();
+        let query = kernel.preprocess(&[0.0]).unwrap();
+
+        // The beam at the empty partitions' level keeps only the nearest
+        // child: `beam_width(1, 2) == 1` and `beam_width(4, 3) == 1`. The
+        // reroute skips the other, nearer empty peer instead of bouncing
+        // between the two.
+        for (height, write_beam_size) in [(3, 1), (4, 4)] {
+            let (data, leaf, parent) = empty_internal_sibling_tree(&manifest, &tree, height);
+            let mut reader = ReadLogicalTxn::for_index(MockReadTxn::new(data), &manifest);
+            let GroupedDescent::Routed(routes) = descend_grouped_with_beam(
+                &mut reader,
+                &manifest,
+                kernel,
+                &tree,
+                pk(1),
+                &[&query],
+                write_beam_size,
+                None,
+                None,
+            )
+            .await
+            .unwrap() else {
+                panic!("expected routed result");
+            };
+            assert_eq!(routes.len(), 1);
+            assert_eq!(routes[0].leaf(), leaf, "height {height}");
+            assert_eq!(routes[0].parent, Some(parent), "height {height}");
+        }
+
+        // A root without children contradicts the merge-start witness fence.
+        let codec = ValueCodec::for_index(&manifest);
+        let mut data = BTreeMap::new();
+        for (key, value) in crate::storage::topology::header_entries(
+            index,
+            &tree,
+            pk(1),
+            PartitionHeader::new(2, 0, 1, None, PartitionTransition::Ready).unwrap(),
+        ) {
+            data.insert(
+                keys::encode_key(&key).unwrap(),
+                codec.encode(&value).unwrap(),
+            );
+        }
+        let mut reader = ReadLogicalTxn::for_index(MockReadTxn::new(data), &manifest);
+        let error = descend_grouped_with_beam(
+            &mut reader,
+            &manifest,
+            kernel,
+            &tree,
+            pk(1),
+            &[&query],
+            4,
+            None,
+            None,
+        )
+        .await
+        .err()
+        .expect("an empty root fails closed");
+        assert_eq!(error.kind(), ErrorKind::Corruption);
     }
 }

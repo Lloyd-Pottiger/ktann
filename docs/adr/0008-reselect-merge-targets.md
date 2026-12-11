@@ -1,7 +1,9 @@
 # Reselect merge targets through bounded same-level routing
 
 A merge starts only on an undersized non-root `Ready` partition when at least
-one other `Ready` same-level target exists; roots never merge or collapse. Quiet
+one other `Ready` same-level target exists, and the start update-protects that
+witness so concurrent starts cannot leave a level without a `Ready` partition;
+roots never merge or collapse. Quiet
 undersized non-root level-1 leaves that fit the transaction admission budget
 with unchanged `cache_epoch` and `Ready` targets (or an update-protected `Ready`
 witness peer when empty) relocate and retire in a single atomic transaction

@@ -103,46 +103,57 @@ async fn resolve_parent_in_bodies<R: LogicalReader>(
     }
 }
 
-/// Attempts an O(1) update-protected probe of `(Header(parent), ChildEntry(parent, child))`.
+/// The keys that fence one resolved incoming edge: `Header(parent)` and
+/// `ChildEntry(parent, child)`.
+pub(super) fn incoming_edge_keys(
+    index: LogicalIndexId,
+    tree_key: &TreeKey,
+    parent: PartitionKey,
+    child: PartitionKey,
+) -> [LogicalKey; 2] {
+    [
+        LogicalKey::Header {
+            index,
+            tree_key: tree_key.clone(),
+            partition: parent,
+        },
+        LogicalKey::ChildEntry {
+            index,
+            tree_key: tree_key.clone(),
+            partition: parent,
+            child,
+        },
+    ]
+}
+
+/// Probes `(Header(parent), ChildEntry(parent, child))` in one batched read.
 ///
 /// Returns `Ok(Some(..))` when `parent` holds the live incoming edge at
 /// `expected_parent_level`, `Ok(None)` when the advisory hint is stale (parent
 /// retired or edge moved out during a parent split/merge), and `Corruption` on
 /// dangling edges or wrong-level live edges.
-async fn try_lock_parent_hint<T: WriteTxn>(
-    txn: &mut WriteLogicalTxn<'_, T>,
+async fn try_parent<R: LogicalReader>(
+    reader: &mut R,
     index: LogicalIndexId,
     tree_key: &TreeKey,
     parent: PartitionKey,
     child: PartitionKey,
     expected_parent_level: u32,
 ) -> Result<Option<(PartitionKey, PartitionHeader, ChildEntry)>> {
-    let mut protected = txn
-        .batch_get_for_update(vec![
-            LogicalKey::Header {
-                index,
-                tree_key: tree_key.clone(),
-                partition: parent,
-            },
-            LogicalKey::ChildEntry {
-                index,
-                tree_key: tree_key.clone(),
-                partition: parent,
-                child,
-            },
-        ])
+    let mut values = reader
+        .batch_get(incoming_edge_keys(index, tree_key, parent, child).into())
         .await?
         .into_iter();
     // A parent is internal, so its `Header` alone is its complete view.
     let parent_header = expect_stored_header(
-        protected
+        values
             .next()
             .ok_or_else(|| Error::new(ErrorKind::Backend))?,
     )?
     .map(|header| header.with_counter(None))
     .transpose()?;
     let edge = expect_child_entry(
-        protected
+        values
             .next()
             .ok_or_else(|| Error::new(ErrorKind::Backend))?,
     )?;
@@ -158,13 +169,38 @@ async fn try_lock_parent_hint<T: WriteTxn>(
     }
 }
 
-/// Resolves one non-root partition's unique incoming `ChildEntry` and locks both
-/// `Header(parent)` and `ChildEntry(parent, child)` in one batched read.
+/// Resolves one non-root partition's unique incoming `ChildEntry` from the
+/// snapshot, returning `(parent, parent_header, edge)` without protecting it.
 ///
 /// Tries `child_header.parent_hint()` in O(1) first; falls back to an exact
 /// root-down level walk only on a stale hint (e.g., after the parent split or
 /// merged without rewriting its children's advisory hints, preserving ADR 0007
-/// zero child write amplification).
+/// zero child write amplification). A caller that stages a change before
+/// deciding to commit it protects [`incoming_edge_keys`] itself.
+pub(super) async fn resolve_parent<R: LogicalReader>(
+    reader: &mut R,
+    manifest: &IndexManifest,
+    tree_key: &TreeKey,
+    child: PartitionKey,
+    child_header: PartitionHeader,
+) -> Result<(PartitionKey, PartitionHeader, ChildEntry)> {
+    let index = manifest.logical_index_id();
+    let parent_level = child_header.level().checked_add(1).ok_or_else(corrupt)?;
+    if let Some(hint) = child_header.parent_hint()
+        && let Some(found) = try_parent(reader, index, tree_key, hint, child, parent_level).await?
+    {
+        return Ok(found);
+    }
+    let bodies = level_bodies(reader, manifest, tree_key, parent_level).await?;
+    let parent = resolve_parent_in_bodies(reader, manifest, tree_key, child, &bodies).await?;
+    try_parent(reader, index, tree_key, parent, child, parent_level)
+        .await?
+        .ok_or_else(corrupt)
+}
+
+/// [`resolve_parent`], then protects the resolved `Header(parent)` and
+/// `ChildEntry(parent, child)` so a concurrent edge move or parent membership
+/// change aborts the commit.
 pub(super) async fn resolve_and_lock_parent<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
     tree_key: &TreeKey,
@@ -172,30 +208,30 @@ pub(super) async fn resolve_and_lock_parent<T: WriteTxn>(
     child_header: PartitionHeader,
 ) -> Result<(PartitionKey, PartitionHeader, ChildEntry)> {
     let manifest = txn.require_manifest()?;
-    let index = manifest.logical_index_id();
-    let parent_level = child_header.level().checked_add(1).ok_or_else(corrupt)?;
-    if let Some(hint) = child_header.parent_hint()
-        && let Some(found) =
-            try_lock_parent_hint(txn, index, tree_key, hint, child, parent_level).await?
-    {
-        return Ok(found);
-    }
-    let bodies = level_bodies(txn, manifest, tree_key, parent_level).await?;
-    let parent = resolve_parent_in_bodies(txn, manifest, tree_key, child, &bodies).await?;
-    try_lock_parent_hint(txn, index, tree_key, parent, child, parent_level)
-        .await?
-        .ok_or_else(corrupt)
+    let resolved = resolve_parent(txn, manifest, tree_key, child, child_header).await?;
+    txn.protect(&incoming_edge_keys(
+        manifest.logical_index_id(),
+        tree_key,
+        resolved.0,
+        child,
+    ))?;
+    Ok(resolved)
 }
 
-/// Locks `source`'s unique incoming Child Entry and returns one legal
-/// same-level `Ready` merge peer, if any, without decoding centroids.
+/// Locks `source`'s unique incoming Child Entry and one same-level `Ready`
+/// witness peer, returning the witness if any exists.
 ///
-/// Fast-paths via `source_header.parent_hint()` by update-protecting
-/// `ChildEntry(hint, source)` directly (zero root walk, zero parent `Header`
-/// lock) and short-circuiting on the first `Ready` sibling. Falls back to
-/// root-down level discovery only when the advisory hint is stale or the owning
-/// parent holds zero `Ready` siblings.
-pub(super) async fn lock_incoming_edge_and_find_ready_peer<T: WriteTxn>(
+/// The incoming edge is resolved via `source_header.parent_hint()` in O(1)
+/// (update-protecting `ChildEntry(hint, source)` without a root walk or parent
+/// `Header` lock), falling back to root-down level discovery on a stale hint.
+/// The witness search short-circuits on the first `Ready` sibling under the
+/// owning parent before scanning the rest of the level, decoding no centroid.
+///
+/// Protecting the witness `Header` keeps one `Ready` partition at the level
+/// across concurrent merge starts: two partitions that each observe the other
+/// as their only peer cannot both commit, so no level is left with only
+/// `Merging` partitions and a tree never retires its last partition at a level.
+pub(super) async fn lock_incoming_edge_and_ready_witness<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
     tree_key: &TreeKey,
     source: PartitionKey,
@@ -205,89 +241,99 @@ pub(super) async fn lock_incoming_edge_and_find_ready_peer<T: WriteTxn>(
     let index = manifest.logical_index_id();
     let level = source_header.level();
     let parent_level = level.checked_add(1).ok_or_else(corrupt)?;
+    let edge_key = |parent| LogicalKey::ChildEntry {
+        index,
+        tree_key: tree_key.clone(),
+        partition: parent,
+        child: source,
+    };
 
-    if let Some(hint) = source_header.parent_hint()
-        && expect_child_entry(
-            txn.get_for_update(LogicalKey::ChildEntry {
-                index,
-                tree_key: tree_key.clone(),
-                partition: hint,
-                child: source,
-            })
-            .await?,
-        )?
-        .is_some()
-    {
-        if let Some((peer, _, _)) =
-            find_first_ready_peer_in_body(txn, manifest, tree_key, hint, source, level, None)
-                .await?
-        {
-            return Ok(Some(peer));
+    let hinted_parent = match source_header.parent_hint() {
+        Some(hint) => expect_child_entry(txn.get_for_update(edge_key(hint)).await?)?.map(|_| hint),
+        None => None,
+    };
+    let (parent, mut parent_bodies) = match hinted_parent {
+        Some(parent) => (parent, None),
+        None => {
+            let bodies = level_bodies(txn, manifest, tree_key, parent_level).await?;
+            let parent = resolve_parent_in_bodies(txn, manifest, tree_key, source, &bodies).await?;
+            expect_child_entry(txn.get_for_update(edge_key(parent)).await?)?.ok_or_else(corrupt)?;
+            (parent, Some(bodies))
         }
-        let parent_bodies = level_bodies(txn, manifest, tree_key, parent_level).await?;
-        for &other_parent in &parent_bodies {
-            if other_parent == hint {
-                continue;
-            }
-            if let Some((peer, _, _)) = find_first_ready_peer_in_body(
+    };
+
+    let mut witness = find_first_ready_peer_in_body(
+        txn,
+        manifest,
+        tree_key,
+        parent,
+        source,
+        level,
+        TargetUse::Merge,
+    )
+    .await?
+    .map(|(peer, _, _)| peer);
+    if witness.is_none() {
+        let bodies = match parent_bodies.take() {
+            Some(bodies) => bodies,
+            None => level_bodies(txn, manifest, tree_key, parent_level).await?,
+        };
+        for other_parent in bodies.into_iter().filter(|&body| body != parent) {
+            witness = find_first_ready_peer_in_body(
                 txn,
                 manifest,
                 tree_key,
                 other_parent,
                 source,
                 level,
-                None,
+                TargetUse::Merge,
             )
             .await?
-            {
-                return Ok(Some(peer));
+            .map(|(peer, _, _)| peer);
+            if witness.is_some() {
+                break;
             }
         }
-        return Ok(None);
     }
-
-    let parent_bodies = level_bodies(txn, manifest, tree_key, parent_level).await?;
-    let parent = resolve_parent_in_bodies(txn, manifest, tree_key, source, &parent_bodies).await?;
-    let _ = expect_child_entry(
-        txn.get_for_update(LogicalKey::ChildEntry {
+    if let Some(witness) = witness {
+        txn.protect(&[LogicalKey::Header {
             index,
             tree_key: tree_key.clone(),
-            partition: parent,
-            child: source,
-        })
-        .await?,
-    )?
-    .ok_or_else(corrupt)?;
+            partition: witness,
+        }])?;
+    }
+    Ok(witness)
+}
 
-    if let Some((peer, _, _)) =
-        find_first_ready_peer_in_body(txn, manifest, tree_key, parent, source, level, None).await?
-    {
-        return Ok(Some(peer));
+/// What a selected same-level peer receives, which decides the peers that
+/// qualify.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum TargetUse {
+    /// Merged entries or Child Entries: any `Ready` peer. Filling a childless
+    /// internal peer is how its level recovers, so it qualifies.
+    Merge,
+    /// A foreground write rerouted away from a `Merging` or childless
+    /// partition: a `Ready` leaf, or a `Ready` internal partition holding a
+    /// Child Entry to descend into. Admitting a childless peer would let two
+    /// childless peers reroute to each other forever.
+    Write,
+}
+
+impl TargetUse {
+    /// Returns whether a same-level peer view qualifies for this use.
+    #[must_use]
+    pub(crate) fn admits(self, header: PartitionHeader) -> bool {
+        header.state() == PartitionState::Ready
+            && match self {
+                Self::Merge => true,
+                Self::Write => header.level() == 1 || header.entry_count() > 0,
+            }
     }
-    for &other_parent in &parent_bodies {
-        if other_parent == parent {
-            continue;
-        }
-        if let Some((peer, _, _)) = find_first_ready_peer_in_body(
-            txn,
-            manifest,
-            tree_key,
-            other_parent,
-            source,
-            level,
-            None,
-        )
-        .await?
-        {
-            return Ok(Some(peer));
-        }
-    }
-    Ok(None)
 }
 
 /// Scans one parent body's `ChildEntry` keys raw-only in small pages and
 /// batch-reads sibling `Header`s in chunks, short-circuiting on the first
-/// `Ready` peer (`!= source`) at `level` satisfying `max_entries_exclusive`.
+/// peer (`!= source`) at `level` that `target_use` admits.
 ///
 /// Returns `(child_key, raw_child_entry_bytes, header)` without decoding any
 /// unselected `ChildEntry` centroid.
@@ -298,7 +344,7 @@ async fn find_first_ready_peer_in_body<R: LogicalReader>(
     parent: PartitionKey,
     source: PartitionKey,
     level: u32,
-    max_entries_exclusive: Option<u32>,
+    target_use: TargetUse,
 ) -> Result<Option<(PartitionKey, Bytes, PartitionHeader)>> {
     let dimension = manifest.config().dimension();
     let index = manifest.logical_index_id();
@@ -329,9 +375,7 @@ async fn find_first_ready_peer_in_body<R: LogicalReader>(
                 if header.level() != level {
                     return Err(corrupt());
                 }
-                if header.state() == PartitionState::Ready
-                    && max_entries_exclusive.is_none_or(|ceiling| header.entry_count() < ceiling)
-                {
+                if target_use.admits(header) {
                     return Ok(Some((*child, raw_value.clone(), header)));
                 }
             }
@@ -496,10 +540,9 @@ impl LevelCandidate {
     }
 }
 
-/// Finds the first legal same-level `Ready` merge peer (`!= exclude_source`,
-/// optionally with `entry_count < max_entries_exclusive`), scanning raw
-/// `ChildEntry` keys in small chunks and decoding only the winning `ChildEntry`
-/// centroid.
+/// Finds the first same-level peer (`!= exclude_source`) that `target_use`
+/// admits, scanning raw `ChildEntry` keys in small chunks and decoding only
+/// the winning `ChildEntry` centroid.
 ///
 /// Used strictly as the fallback path when bounded top-`K` merge target
 /// descent finds zero legal `Ready` targets among its top-`K` candidates.
@@ -512,7 +555,7 @@ pub(crate) async fn find_first_ready_peer<R: LogicalReader>(
     tree_key: &TreeKey,
     level: u32,
     exclude_source: PartitionKey,
-    max_entries_exclusive: Option<u32>,
+    target_use: TargetUse,
 ) -> Result<Option<LevelCandidate>> {
     let index = manifest.logical_index_id();
     let parent_level = level.checked_add(1).ok_or_else(corrupt)?;
@@ -526,7 +569,7 @@ pub(crate) async fn find_first_ready_peer<R: LogicalReader>(
             parent,
             exclude_source,
             level,
-            max_entries_exclusive,
+            target_use,
         )
         .await?
         {

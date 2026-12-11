@@ -16,9 +16,13 @@ use crate::storage::values::{
 };
 use crate::storage::{LogicalRange, MutationBuilder, WriteLogicalTxn};
 
-use super::discovery::{lock_incoming_edge_and_find_ready_peer, resolve_and_lock_parent};
+use super::discovery::{
+    incoming_edge_keys, lock_incoming_edge_and_ready_witness, resolve_and_lock_parent,
+    resolve_parent,
+};
 use super::relocation::{
-    RawLeafDrainEntry, lock_ready_targets, reencode_leaf_entry, stage_merge_leaf_moves,
+    RawLeafDrainEntry, read_ready_targets, reencode_leaf_entry, stage_merge_leaf_moves,
+    target_header_keys,
 };
 use super::{
     Fence, corrupt, header_for_update, header_keys, leaf_counter_key, stage_child_delta,
@@ -885,8 +889,9 @@ pub async fn finalize_split<T: WriteTxn>(
 
     // Remove the source's unique incoming reference via advisory `parent_hint`
     // fast path (falling back to root-down scan on stale hint).
+    let incoming = resolve_and_lock_parent(txn, tree_key, source, header).await?;
     let (parent, parent_before, parent_after) =
-        stage_remove_incoming_edge(txn, &mut mutations, tree_key, source, header).await?;
+        stage_remove_incoming_edge(&mut mutations, manifest, tree_key, source, incoming)?;
     apply_remove_source_prefix(
         txn,
         mutations,
@@ -1025,6 +1030,12 @@ pub async fn merge_or_begin<T: WriteTxn>(
 /// and retire the source. Returns `Ok(None)` to fall back to `begin_merge` in
 /// the same transaction when a target or witness left `Ready` or the staged
 /// mutation set exceeds the transaction admission budget.
+///
+/// Staging reads targets, Synopses, and the incoming edge plain and protects
+/// them only once the merge is admitted, so a fallback `begin_merge` commits
+/// with its own conflict set (source structure, incoming edge, and witness)
+/// rather than every key the abandoned atomic merge depended on. The witness
+/// lookup is shared with that fallback, so its protections are not wasted.
 async fn try_atomic_leaf_merge<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
     manifest: &IndexManifest,
@@ -1078,31 +1089,38 @@ async fn try_atomic_leaf_merge<T: WriteTxn>(
 
     if targets.is_empty() {
         let Some(witness) =
-            lock_incoming_edge_and_find_ready_peer(txn, tree_key, source, source_header).await?
+            lock_incoming_edge_and_ready_witness(txn, tree_key, source, source_header).await?
         else {
             return Ok(Some(MergeOrBegin::Begin(MergeStart::NoReadyTarget)));
         };
         targets.push(witness);
     }
-    let Some(locked_targets) = lock_ready_targets(txn, tree_key, 1, &targets).await? else {
+    let Some(ready_targets) = read_ready_targets(txn, manifest, tree_key, 1, &targets).await?
+    else {
         return Ok(None);
     };
 
+    // The atomic merge moves exactly the snapshot entries, so it fences the
+    // source's counter: any concurrent membership change aborts it.
+    let mut fence = vec![leaf_counter_key(index, tree_key, source)];
+    fence.extend(target_header_keys(index, tree_key, ready_targets.keys()));
     let staged = async {
         let mut mutations = txn.mutations();
-        let target_followups = stage_merge_leaf_moves(
+        let (target_followups, expanded_synopses) = stage_merge_leaf_moves(
             txn,
             &mut mutations,
             tree_key,
             source,
-            &locked_targets,
+            &ready_targets,
             plan.moves,
             plan.source_removal == SourceRemoval::PointDeletes,
         )
         .await?;
+        fence.extend(expanded_synopses);
+        let incoming = resolve_parent(txn, manifest, tree_key, source, source_header).await?;
+        fence.extend(incoming_edge_keys(index, tree_key, incoming.0, source));
         let updated_parent =
-            stage_remove_incoming_edge(txn, &mut mutations, tree_key, source, source_header)
-                .await?;
+            stage_remove_incoming_edge(&mut mutations, manifest, tree_key, source, incoming)?;
         let clear = stage_source_retirement(
             &mut mutations,
             manifest,
@@ -1121,9 +1139,7 @@ async fn try_atomic_leaf_merge<T: WriteTxn>(
         ))
     }
     .await;
-    // The atomic merge moves exactly the snapshot entries, so it fences the
-    // source's counter: any concurrent membership change aborts it.
-    apply_if_admitted(txn, staged, &[leaf_counter_key(index, tree_key, source)]).await
+    apply_if_admitted(txn, staged, &fence).await
 }
 
 /// Applies one staged atomic transition when it fits the transaction's
@@ -1151,7 +1167,8 @@ async fn apply_if_admitted<T: WriteTxn, O>(
 }
 
 /// Applies the durable `Ready -> Merging` transition for an already-locked and
-/// eligibility-checked non-root `source`.
+/// eligibility-checked non-root `source`, update-protecting its incoming edge
+/// and one `Ready` witness peer.
 async fn apply_begin_merge_locked<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
     manifest: &IndexManifest,
@@ -1159,7 +1176,7 @@ async fn apply_begin_merge_locked<T: WriteTxn>(
     source: PartitionKey,
     header: PartitionHeader,
 ) -> Result<MergeStart> {
-    if lock_incoming_edge_and_find_ready_peer(txn, tree_key, source, header)
+    if lock_incoming_edge_and_ready_witness(txn, tree_key, source, header)
         .await?
         .is_none()
     {
@@ -1196,10 +1213,11 @@ async fn apply_begin_merge_locked<T: WriteTxn>(
 /// `parent_hint` with bounded root-down fallback and update-protected
 /// (ADR 0007) — so a concurrent edge move aborts the commit instead of starting
 /// a merge against a stale parent observation. Before the transition it
-/// validates that at least one legal same-level `Ready` target exists; when
-/// none exists no state starts. The target validation reads the current
-/// snapshot without update protection on purpose: merging persists no target,
-/// and a target that disappears later stalls the drain, never corrupts it.
+/// update-protects one same-level `Ready` witness peer; when none exists no
+/// state starts. Merging persists no target, so a witness may later leave
+/// `Ready` and stall the drain, but a concurrent merge start cannot make it
+/// `Merging` too: a level always keeps a `Ready` partition, and a tree never
+/// retires its last partition at a level.
 ///
 /// Observing `Merging` reports [`MergeStart::AlreadyMerging`], so re-driving
 /// after an unknown commit outcome never restarts anything. A source with no
@@ -1266,8 +1284,9 @@ pub async fn finalize_merge<T: WriteTxn>(
         return Ok(FinalizeMergeOutcome::NotDrained);
     }
     let mut mutations = txn.mutations();
+    let incoming = resolve_and_lock_parent(txn, tree_key, source, header).await?;
     let (parent, _, parent_after) =
-        stage_remove_incoming_edge(txn, &mut mutations, tree_key, source, header).await?;
+        stage_remove_incoming_edge(&mut mutations, manifest, tree_key, source, incoming)?;
     apply_remove_source_prefix(
         txn,
         mutations,
@@ -1283,19 +1302,17 @@ pub async fn finalize_merge<T: WriteTxn>(
     })
 }
 
-/// Stages removal of one drained non-root source's unique incoming Child Entry
-/// and decrements the parent's exact count into `mutations`, returning
-/// `(parent, parent_before, parent_after)`.
-async fn stage_remove_incoming_edge<T: WriteTxn>(
-    txn: &mut WriteLogicalTxn<'_, T>,
+/// Stages removal of one drained non-root source's resolved unique incoming
+/// Child Entry `(parent, parent_header, edge)` and decrements the parent's
+/// exact count into `mutations`, returning `(parent, parent_before,
+/// parent_after)`. Protecting the edge is the caller's responsibility.
+fn stage_remove_incoming_edge(
     mutations: &mut MutationBuilder<'_>,
+    manifest: &IndexManifest,
     tree_key: &TreeKey,
     source: PartitionKey,
-    source_header: PartitionHeader,
+    (parent, before, edge): (PartitionKey, PartitionHeader, ChildEntry),
 ) -> Result<(PartitionKey, PartitionHeader, PartitionHeader)> {
-    let manifest = txn.require_manifest()?;
-    let (parent, before, edge) =
-        resolve_and_lock_parent(txn, tree_key, source, source_header).await?;
     let digest_removed = child_entry_digest_u128(source, edge.model());
     let after = before.apply_internal_membership_commit(0, 1, 0, digest_removed)?;
     stage_membership_edit(
@@ -1453,7 +1470,7 @@ fn stage_source_retirement(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
 
     use bytes::Bytes;
 
@@ -1698,8 +1715,8 @@ mod tests {
             );
         }
 
-        // First call transitions Ready -> DrainingSplit atomically without touching TreeManifest
-        // and without staging a redundant MaintenanceHint put.
+        // First call transitions Ready -> DrainingSplit atomically without touching
+        // TreeManifest, re-marking the source hint a concurrent cleanup may have deleted.
         assert_eq!(
             split_or_expose(
                 &mut txn,
@@ -1722,10 +1739,10 @@ mod tests {
         let raw_after = txn.into_raw();
         assert!(!raw_after.protected_keys.contains(&tree_manifest_raw));
         assert!(!raw_after.written_keys.contains(&tree_manifest_raw));
-        assert!(!raw_after.written_keys.contains(&hint_raw));
+        assert!(raw_after.written_keys.contains(&hint_raw));
         // 2 targets * (Header + LeafCounter + Centroid + LeafCenter) + 1 source
-        // Header = 9 writes.
-        assert_eq!(raw_after.written_keys.len(), 9);
+        // Header + 1 source hint = 10 writes.
+        assert_eq!(raw_after.written_keys.len(), 10);
 
         // Re-driving with different reserved keys observes AlreadyExposed
         // with the originally persisted targets.
@@ -2433,7 +2450,9 @@ mod tests {
         );
 
         // 3. Tight AdmissionBudget (allows begin_merge's 1-2 mutations, not full relocation)
-        // -> same-txn fallback to begin_merge (Started).
+        // -> same-txn fallback to begin_merge (Started), protecting only what
+        // the merge start depends on: no target, parent, or counter fence of
+        // the abandoned atomic merge leaks into it.
         let tight_budget = AdmissionBudget {
             max_mutations: 2,
             max_mutation_bytes: 32_768,
@@ -2453,6 +2472,27 @@ mod tests {
                 .await
                 .unwrap(),
             MergeOrBegin::Begin(MergeStart::Started)
+        );
+        let encode = |key: LogicalKey| Bytes::from(keys::encode_key(&key).unwrap());
+        let header = |partition| {
+            encode(LogicalKey::Header {
+                index: id(1),
+                tree_key: tree_key.clone(),
+                partition,
+            })
+        };
+        let protected: BTreeSet<Bytes> = txn.into_raw().protected_keys.into_iter().collect();
+        let source_edge = encode(LogicalKey::ChildEntry {
+            index: id(1),
+            tree_key: tree_key.clone(),
+            partition: pk(1),
+            child: pk(2),
+        });
+        // Source structure, incoming edge, and the Ready witness (here the
+        // planned target, PK 3).
+        assert_eq!(
+            protected,
+            BTreeSet::from([header(pk(2)), source_edge, header(pk(3))])
         );
     }
 }

@@ -5,14 +5,15 @@
 //! maintenance, or a `DrainingSplit` or `Merging` source — carries a
 //! zero-value [`LogicalKey::MaintenanceHint`] under the owning Logical Index's
 //! hash-sharded hint prefix (`0x07`). Topology transactions update hints
-//! atomically with the Header transitions they commit. A Foreground Mutation
-//! judges a leaf's actionability from its snapshot count plus its own
-//! commutative change, so it only ever writes a hint (idempotently, whenever
-//! the resulting `Ready` leaf is actionable) and never deletes one: a stale
-//! hint costs one cleanup, while concurrent writers whose snapshots each miss
-//! a crossing leave the hint to the leaf's next mutation. Search never writes
-//! hints; process restarts and queue overflows recover pending maintenance via
-//! a bounded wraparound scan of the hint prefix.
+//! atomically with the Header transitions they commit. Writers never see a
+//! leaf's exact count, so concurrent writers can jointly push a leaf across a
+//! threshold without any of them observing it: every leaf count change and
+//! every leaf transition made without the counter protected therefore marks
+//! the leaf's hint, and never deletes one, keeping the hint set a superset of
+//! the actionable partitions at every commit (ADR 0032). A stale mark costs
+//! one batched cleanup. Search never writes hints; process restarts and queue
+//! overflows recover pending maintenance via a bounded wraparound scan of the
+//! hint prefix.
 //!
 //! Hints are advisory scheduling pointers, never topology authority: workers
 //! always re-read the partition's Header before acting, and delete a stale
@@ -149,12 +150,18 @@ pub(crate) fn stage_new_partition(
     Ok(false)
 }
 
-/// Stages a hint put or delete only when a partition crosses the actionable
-/// boundary from `before` to `after`.
+/// Stages the hint update for a topology transition that rewrites one existing
+/// partition's `Header` from `before` to `after` with that `Header` protected.
 ///
-/// Returns `true` when the partition transitioned from non-actionable to
-/// actionable. Leaving already-actionable and already-healthy partitions
-/// untouched avoids redundant hint writes on hot foreground paths.
+/// An internal partition's protected `Header` is its exact view, so the hint
+/// changes only when the partition crosses the actionable boundary.
+///
+/// A leaf transition protects only the leaf's structure, never its
+/// `LeafCounter`: the count in `before` and `after` may be stale, and a
+/// concurrent stale-hint cleanup that saw the exact pre-transition view may
+/// have just deleted the hint. The transition therefore marks the leaf like an
+/// unprotected counter change and never deletes its hint; a hint scan confirms
+/// the mark against the exact view.
 pub(crate) fn stage_transition(
     mutations: &mut MutationBuilder<'_>,
     config: &IndexConfig,
@@ -163,17 +170,18 @@ pub(crate) fn stage_transition(
     partition: PartitionKey,
     before: PartitionHeader,
     after: PartitionHeader,
-) -> Result<bool> {
-    let was_actionable = is_actionable(config, partition, before);
-    let now_actionable = is_actionable(config, partition, after);
-    if !was_actionable && now_actionable {
-        stage_put(mutations, index, tree_key, partition)?;
-        return Ok(true);
+) -> Result<()> {
+    if after.level() == 1 {
+        return stage_put(mutations, index, tree_key, partition);
     }
-    if was_actionable && !now_actionable {
-        stage_delete(mutations, index, tree_key, partition)?;
+    match (
+        is_actionable(config, partition, before),
+        is_actionable(config, partition, after),
+    ) {
+        (false, true) => stage_put(mutations, index, tree_key, partition),
+        (true, false) => stage_delete(mutations, index, tree_key, partition),
+        _ => Ok(()),
     }
-    Ok(false)
 }
 
 /// Returns whether a persistent hint currently exists for `partition` in `txn`'s snapshot.

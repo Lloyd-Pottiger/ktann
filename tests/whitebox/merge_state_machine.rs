@@ -30,9 +30,9 @@ use crate::support::oracle::{Model, ModelRecord};
 use crate::support::topology_probe::{
     TreeKeys, assert_exact_membership, assert_fault_kind, assert_searchable, backend,
     backend_with_clear, centroid_of, config, drive_merge_to_completion, drive_split_to_completion,
-    edge_of, header_of, leaf_entry_of, leaf_member_ids, location_of, make_runtime, put_entries,
-    reachable_leaves, record, retry, rid, scan_child_entries, scan_leaf_entries, seed_records,
-    stage_drained_branch, state_of, synopsis_of,
+    edge_of, header_of, hint_of, leaf_entry_of, leaf_member_ids, location_of, make_runtime,
+    put_entries, reachable_leaves, record, retry, rid, scan_child_entries, scan_leaf_entries,
+    seed_records, stage_drained_branch, state_of, synopsis_of,
 };
 use crate::support::{CommitFault, MemoryBackend, TestConfig, audit, read_manifest};
 
@@ -642,35 +642,48 @@ async fn drain_moves_bounded_batches_to_per_entry_reselected_targets() {
 // Lifecycle: an internal (Child Entry) merge.
 // ---------------------------------------------------------------------------
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_internal_merge_moves_child_entries_and_removes_the_source() {
-    let backend = backend();
-    let (runtime, index, manifest, key, mut records) = two_leaf_tree(&backend).await;
+/// A depth-three tree whose smaller level-2 internal `source` holds exactly
+/// one leaf child, below the internal minimum of two, beside the larger
+/// level-2 internal `other`.
+struct UndersizedInternal {
+    runtime: Runtime<MemoryBackend>,
+    index: Index<MemoryBackend>,
+    manifest: IndexManifest,
+    key: TreeKey,
+    records: Vec<(Bytes, f32)>,
+    source: PartitionKey,
+    other: PartitionKey,
+    other_before: PartitionHeader,
+    remaining_child: PartitionKey,
+}
+
+async fn undersized_internal(backend: &MemoryBackend) -> UndersizedInternal {
+    let (runtime, index, manifest, key, mut records) = two_leaf_tree(backend).await;
 
     // Grow to depth three: split each leaf past the maximum, then one more leaf
     // split pushes the root over and its split rises to level 3.
     insert_records(&index, &mut records, &[(10, 0.25), (11, 0.75), (12, 1.25)]).await;
-    complete_split_via_advance(&backend, &manifest, &key, pk(2)).await;
+    complete_split_via_advance(backend, &manifest, &key, pk(2)).await;
     insert_records(&index, &mut records, &[(13, 3.25), (14, 3.75), (15, 4.25)]).await;
-    complete_split_via_advance(&backend, &manifest, &key, pk(3)).await;
+    complete_split_via_advance(backend, &manifest, &key, pk(3)).await;
     insert_records(&index, &mut records, &[(16, 1.5), (17, 1.625)]).await;
-    let over = reachable_leaves(&backend, &manifest, &key)
+    let over = reachable_leaves(backend, &manifest, &key)
         .await
         .into_iter()
         .find(|(_, header)| header.entry_count() > 4)
         .map(|(partition, _)| partition)
         .expect("a leaf above the maximum");
-    complete_split_via_advance(&backend, &manifest, &key, over).await;
-    complete_split_via_advance(&backend, &manifest, &key, pk(1)).await;
-    let root_header = header_of(&backend, &manifest, &key, pk(1))
+    complete_split_via_advance(backend, &manifest, &key, over).await;
+    complete_split_via_advance(backend, &manifest, &key, pk(1)).await;
+    let root_header = header_of(backend, &manifest, &key, pk(1))
         .await
         .expect("root header");
     assert_eq!(root_header.level(), 3);
     assert_eq!(root_header.entry_count(), 2);
-    assert_searchable_and_audited(&backend, &manifest, &key, &records).await;
+    assert_searchable_and_audited(backend, &manifest, &key, &records).await;
 
     // The two level-2 internals share the five leaves; work on the smaller.
-    let internals: Vec<PartitionKey> = scan_child_entries(&backend, &manifest, &key, pk(1))
+    let internals: Vec<PartitionKey> = scan_child_entries(backend, &manifest, &key, pk(1))
         .await
         .into_iter()
         .map(|(child, _)| child)
@@ -678,7 +691,7 @@ async fn an_internal_merge_moves_child_entries_and_removes_the_source() {
     assert_eq!(internals.len(), 2);
     let mut counts = Vec::new();
     for internal in &internals {
-        let header = header_of(&backend, &manifest, &key, *internal)
+        let header = header_of(backend, &manifest, &key, *internal)
             .await
             .expect("internal header");
         assert_eq!(header.level(), 2);
@@ -689,39 +702,67 @@ async fn an_internal_merge_moves_child_entries_and_removes_the_source() {
     } else {
         (internals[1], internals[0])
     };
-    let other_before = header_of(&backend, &manifest, &key, other)
+    let other_before = header_of(backend, &manifest, &key, other)
         .await
         .expect("other internal header");
 
     // Shrink the source below the minimum of two by merging its leaf
     // children away until one Child Entry remains.
-    while header_of(&backend, &manifest, &key, source)
+    while header_of(backend, &manifest, &key, source)
         .await
         .expect("source header")
         .entry_count()
         > 1
     {
-        let child = scan_child_entries(&backend, &manifest, &key, source)
+        let child = scan_child_entries(backend, &manifest, &key, source)
             .await
             .first()
             .expect("a child")
             .0;
-        let ids = leaf_member_ids(&backend, &manifest, &key, child).await;
+        let ids = leaf_member_ids(backend, &manifest, &key, child).await;
         delete_ids(&index, &mut records, ids).await;
-        let outcomes = drive_merge_to_completion(&backend, &manifest, &key, child).await;
+        let outcomes = drive_merge_to_completion(backend, &manifest, &key, child).await;
         assert_eq!(outcomes.last(), Some(&merge::Advance::Completed));
-        assert_searchable_and_audited(&backend, &manifest, &key, &records).await;
+        assert_searchable_and_audited(backend, &manifest, &key, &records).await;
     }
-    let source_header = header_of(&backend, &manifest, &key, source)
+    let source_header = header_of(backend, &manifest, &key, source)
         .await
         .expect("source header");
     assert_eq!(source_header.entry_count(), 1);
     assert_eq!(source_header.state(), PartitionState::Ready);
-    let remaining_child = scan_child_entries(&backend, &manifest, &key, source)
+    let remaining_child = scan_child_entries(backend, &manifest, &key, source)
         .await
         .first()
         .expect("one child")
         .0;
+
+    UndersizedInternal {
+        runtime,
+        index,
+        manifest,
+        key,
+        records,
+        source,
+        other,
+        other_before,
+        remaining_child,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_internal_merge_moves_child_entries_and_removes_the_source() {
+    let backend = backend();
+    let UndersizedInternal {
+        runtime,
+        index: _index,
+        manifest,
+        key,
+        records,
+        source,
+        other,
+        other_before,
+        remaining_child,
+    } = undersized_internal(&backend).await;
 
     // Begin marks only the internal Merging; its incoming edge stays.
     let start = merge::begin_merge(&backend, &manifest, &key, source, &retry())
@@ -794,6 +835,53 @@ async fn an_internal_merge_moves_child_entries_and_removes_the_source() {
             .await
             .is_empty()
     );
+    assert_searchable_and_audited(&backend, &manifest, &key, &records).await;
+
+    runtime.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_internal_merge_drains_into_a_peer_whose_children_merged_away() {
+    let backend = backend();
+    let UndersizedInternal {
+        runtime,
+        index,
+        manifest,
+        key,
+        mut records,
+        source,
+        other,
+        remaining_child,
+        ..
+    } = undersized_internal(&backend).await;
+    start_merge(&backend, &manifest, &key, source).await;
+
+    // The witness's leaves merge away into the source's remaining leaf,
+    // leaving the only other level-2 partition Ready without children.
+    for (child, _) in scan_child_entries(&backend, &manifest, &key, other).await {
+        let ids = leaf_member_ids(&backend, &manifest, &key, child).await;
+        delete_ids(&index, &mut records, ids).await;
+        let outcomes = drive_merge_to_completion(&backend, &manifest, &key, child).await;
+        assert_eq!(outcomes.last(), Some(&merge::Advance::Completed));
+    }
+    let emptied = header_of(&backend, &manifest, &key, other)
+        .await
+        .expect("other header");
+    assert_eq!(
+        (emptied.state(), emptied.entry_count()),
+        (PartitionState::Ready, 0)
+    );
+
+    // The drain refills the childless peer, so the level recovers and
+    // writes descend again.
+    let outcomes = drive_merge_to_completion(&backend, &manifest, &key, source).await;
+    assert_eq!(outcomes.last(), Some(&merge::Advance::Completed));
+    assert!(
+        edge_of(&backend, &manifest, &key, other, remaining_child)
+            .await
+            .is_some()
+    );
+    insert_records(&index, &mut records, &[(40, 2.0)]).await;
     assert_searchable_and_audited(&backend, &manifest, &key, &records).await;
 
     runtime.shutdown().await.expect("shutdown");
@@ -1160,6 +1248,86 @@ async fn a_concurrent_source_write_aborts_begin_merge() {
         state_of(&backend, &manifest, &key, pk(2)).await,
         Some(PartitionTransition::Merging)
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_merge_starts_never_leave_a_level_without_a_ready_partition() {
+    let backend = backend();
+    let (runtime, index, manifest, key, mut records) = two_leaf_tree(&backend).await;
+    let kept_left = trim_leaf(&index, &backend, &manifest, &key, pk(2), 1, &mut records).await;
+    let kept_right = trim_leaf(&index, &backend, &manifest, &key, pk(3), 1, &mut records).await;
+
+    // Both undersized leaves observe the other as their only Ready peer in
+    // the same snapshot; only one may become Merging.
+    let mut left = write_txn(&backend, &manifest).await;
+    let mut right = write_txn(&backend, &manifest).await;
+    for (txn, source) in [(&mut left, pk(2)), (&mut right, pk(3))] {
+        assert_eq!(
+            topology::begin_merge(txn, &key, source)
+                .await
+                .expect("begin"),
+            topology::MergeStart::Started
+        );
+    }
+    left.commit().await.expect("first merge start commits");
+    let error = right.commit().await.expect_err("witness was taken");
+    assert_eq!(error.kind(), ErrorKind::RetryableAbort);
+    let mut retried = write_txn(&backend, &manifest).await;
+    assert_eq!(
+        topology::begin_merge(&mut retried, &key, pk(3))
+            .await
+            .expect("retried begin"),
+        topology::MergeStart::NoReadyTarget
+    );
+    retried.rollback().await;
+    assert_eq!(
+        state_of(&backend, &manifest, &key, pk(3)).await,
+        Some(PartitionTransition::Ready)
+    );
+
+    // Emptying both leaves retires only the Merging one; the survivor keeps
+    // accepting inserts.
+    delete_ids(
+        &index,
+        &mut records,
+        [kept_left[0].0.clone(), kept_right[0].0.clone()],
+    )
+    .await;
+    finish_merge(&backend, &manifest, &key, pk(2)).await;
+    insert_records(&index, &mut records, &[(40, 1.5)]).await;
+    assert_searchable_and_audited(&backend, &manifest, &key, &records).await;
+
+    runtime.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_merge_start_keeps_its_source_hinted_across_a_concurrent_hint_cleanup() {
+    let backend = backend();
+    let (manifest, key) = seed_mergeable_leaf(&backend).await;
+    let k = TreeKeys::new(&manifest, &key);
+
+    let mut begin = write_txn(&backend, &manifest).await;
+    assert_eq!(
+        topology::begin_merge(&mut begin, &key, pk(2))
+            .await
+            .expect("begin"),
+        topology::MergeStart::Started
+    );
+    // A stale-hint cleanup that saw a transient in-bounds count commits first;
+    // it protects only the leaf view, which the merge start does not write.
+    let mut cleanup = write_txn(&backend, &manifest).await;
+    cleanup
+        .delete(k.hint_key(pk(2)))
+        .await
+        .expect("delete hint");
+    cleanup.commit().await.expect("cleanup commits");
+    begin.commit().await.expect("merge start commits");
+
+    assert_eq!(
+        state_of(&backend, &manifest, &key, pk(2)).await,
+        Some(PartitionTransition::Merging)
+    );
+    assert!(hint_of(&backend, &manifest, &key, pk(2)).await);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
