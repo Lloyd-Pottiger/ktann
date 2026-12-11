@@ -555,8 +555,9 @@ cancel when their future is dropped. Repeating an identical
 in-flight `Building` job without source I/O and rejects already-`Active`
 indexes with `InvalidArgument`. Incomplete builds are rejected by ordinary
 serving calls with `IndexBuilding`. Primitive argument errors (another job's
-or plan's artifacts, a grant of another plan, an unknown unit or shard) return
-`InvalidArgument`.
+or plan's artifacts or Unit Plan, a grant of another plan, frames of another
+KTANN build, an unknown unit or shard, missing or misrouted inputs) return
+`InvalidArgument` and are never persisted.
 
 - **`BulkBuildOptions`** (`new()` / `Default`): immutable preparation options
   persisted with the reservation — `with_sample_items` (default `1,024`,

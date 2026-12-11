@@ -418,6 +418,30 @@ async fn stale_writers_and_foreign_plans_leave_no_extra_kvs() {
         ],
     };
     let foreign: Prepared = other.prepare().await.unwrap();
+    // Neither job accepts the other's Unit Plan.
+    let rt = &cluster.runtimes[0];
+    let twin = rt
+        .start_bulk_build("twin", &cluster.engine.input, construction_options())
+        .await
+        .unwrap();
+    let twin_units = Engine {
+        workers: vec![twin.clone()],
+        input: cluster.engine.input.clone(),
+        options: cluster.engine.options.clone(),
+    }
+    .prepare()
+    .await
+    .unwrap()
+    .units;
+    assert_eq!(
+        cluster.job().claim(&twin_units).await.unwrap_err().kind(),
+        ErrorKind::InvalidArgument
+    );
+    assert_eq!(
+        twin.claim(&prepared.units).await.unwrap_err().kind(),
+        ErrorKind::InvalidArgument
+    );
+    twin.abort().await.unwrap();
     assert_ne!(foreign.units.digest(), prepared.units.digest());
     assert_eq!(
         other
@@ -507,13 +531,12 @@ async fn primitives_reject_bad_artifacts_before_writing() {
         .into_iter()
         .find(|a| a.key() == ArtifactKey::ScatterSummary)
         .unwrap();
-    assert_eq!(
-        job.merge_summaries(plan, vec![summary.clone(), summary])
-            .await
-            .unwrap_err()
-            .kind(),
-        ErrorKind::InvalidArgument
-    );
+    // A byte-identical speculative duplicate collapses instead of counting twice.
+    let merged = job
+        .merge_summaries(plan, vec![summary.clone(), summary.clone()])
+        .await
+        .unwrap();
+    assert_eq!(merged, summary);
     assert_eq!(
         job.unit_plan(plan, map, unit_plan_parts, options)
             .await

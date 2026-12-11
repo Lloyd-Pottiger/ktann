@@ -1081,7 +1081,8 @@ pub(crate) async fn run_pipeline<B: Backend>(
     let receipts = match ctx.run_units(&env, units, leaf_shards).await {
         Ok(receipts) => receipts,
         Err(error) => {
-            record_failure(bulk, index, fence.epoch, Some(fence), error.kind()).await?;
+            // The unit's error wins; failing to persist it leaves the build restartable.
+            let _ = record_failure(bulk, index, fence.epoch, Some(fence), error.kind()).await;
             return Err(error);
         }
     };

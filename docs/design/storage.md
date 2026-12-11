@@ -328,7 +328,9 @@ Bulk Build binary files use `storage::FORMAT_VERSION = 1`:
     Version mismatch returns `UnsupportedFormat`; unknown kinds, checksum
     mismatches, truncation, or trailing bytes return `Corruption`.
 - **Stage Artifacts**: `KTANNBF`, big-endian `FORMAT_VERSION`, kind byte
-  (`3..=15`, one per `ArtifactKey` variant), the 32-byte SHA-256 Build Plan
+  (`3..=15`, one per `ArtifactKey` variant), a big-endian `u64` fingerprint of
+  the KTANN build (FNV-1a over its source and lockfile, from `build.rs`; another
+  build's frame is `InvalidArgument`), the 32-byte SHA-256 Build Plan
   digest (the Build Plan's own artifact carries zeros), the routing key's
   big-endian `u32` fields, an opaque body, and a trailing 8-byte big-endian
   `xxh3_64` over everything before it. Bodies are

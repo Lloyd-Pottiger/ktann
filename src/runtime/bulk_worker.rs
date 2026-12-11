@@ -626,6 +626,7 @@ pub(crate) async fn claim_epoch<B: Backend>(
     descriptor: &BuildDescriptor,
     unit_plan: &crate::bulk::UnitPlan,
 ) -> Result<WriteFence> {
+    unit_plan.bind(index)?;
     let writer_token = non_zero_token()?;
     let backend = bulk.backend();
     let budget = backend.admission_budget();
@@ -859,8 +860,9 @@ pub(crate) async fn check_txn_fence<T: WriteTxn>(
     Ok(check_in_flight_fence(m.as_ref(), s.as_ref(), expected, fence)?.clone())
 }
 
-/// Persists terminal failures for the current build epoch; transient errors,
-/// cancellation, contention, and superseded ownership leave the build resumable.
+/// Persists a Build Unit failure that follows from the build identity
+/// ([`BuildState::is_build_failure`]) under the current epoch; worker-local, transient,
+/// cancellation, contention, and superseded-ownership errors leave the build resumable.
 pub(crate) async fn record_failure<B: Backend>(
     bulk: &mut BulkContext<'_, B>,
     index: &IndexManifest,
@@ -868,7 +870,7 @@ pub(crate) async fn record_failure<B: Backend>(
     worker_fence: Option<WriteFence>,
     kind: ErrorKind,
 ) -> Result<()> {
-    if !BuildState::is_terminal_failure(kind) {
+    if !BuildState::is_build_failure(kind) {
         return Ok(());
     }
     let id = index.logical_index_id();

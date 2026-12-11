@@ -112,10 +112,23 @@ impl BuildState {
         &self.descriptor
     }
 
-    /// Returns whether `kind` is a terminal persisted bulk-build failure category.
+    /// Returns whether a Build Unit error with `kind` follows from the build identity (its
+    /// input, configuration, and plan) rather than from one worker, and so is recorded as the
+    /// build's terminal failure.
+    ///
+    /// Duplicate Record IDs, corrupt or unsupported input, and exhausted identifiers fail
+    /// every attempt alike. Resource limits (`LimitExceeded`, `TransactionTooLarge`) depend on
+    /// one worker's options and `Other` on its environment, so they stay retryable: a
+    /// driver either fixes the worker or aborts.
     #[must_use]
-    pub(crate) fn is_terminal_failure(kind: ErrorKind) -> bool {
-        FAILURE_KINDS.iter().any(|&(_, k)| k == kind)
+    pub(crate) fn is_build_failure(kind: ErrorKind) -> bool {
+        matches!(
+            kind,
+            ErrorKind::RecordAlreadyExists
+                | ErrorKind::Corruption
+                | ErrorKind::UnsupportedFormat
+                | ErrorKind::IdExhausted
+        )
     }
 
     pub(crate) fn validate(&self) -> Result<()> {

@@ -1,7 +1,10 @@
 //! Opaque, versioned, checksummed Stage Artifacts exchanged between Bulk Build primitives.
 //!
 //! Every artifact, Writer Grant, and Unit Receipt shares one frame:
-//! `KTANNBF | u16 FORMAT_VERSION | u8 kind | body | u64 xxh3_64(everything before)`.
+//! `KTANNBF | u16 FORMAT_VERSION | u8 kind | u64 build id | body | u64 xxh3_64(everything
+//! before)`. The build id fingerprints the KTANN source (see `build.rs`): Build Units are
+//! byte-deterministic only within one build, so frames of another build are rejected with
+//! `InvalidArgument`.
 //! An artifact body starts with the 32-byte digest of the Build Plan that produced it (zeros
 //! for the Build Plan itself) and its routing key; the payload after it is internal and
 //! changes freely with `FORMAT_VERSION`. A version mismatch is `UnsupportedFormat`; a bad
@@ -16,7 +19,12 @@ use crate::api::{Error, ErrorKind, Result};
 use crate::storage::FORMAT_VERSION;
 
 const MAGIC: &[u8; 7] = b"KTANNBF";
-const PREFIX_BYTES: usize = 10;
+const PREFIX_BYTES: usize = 18;
+
+/// Fingerprint of this KTANN build, bound into every frame.
+fn build_id() -> u64 {
+    u64::from_str_radix(env!("KTANN_BUILD_ID"), 16).expect("build.rs emits 16 hex digits")
+}
 const CHECKSUM_BYTES: usize = 8;
 
 pub(crate) const KIND_RECEIPT: u8 = 16;
@@ -262,6 +270,7 @@ impl FrameWriter {
         buf.extend_from_slice(MAGIC);
         buf.extend_from_slice(&FORMAT_VERSION.to_be_bytes());
         buf.push(kind);
+        buf.extend_from_slice(&build_id().to_be_bytes());
         Self { buf }
     }
 
@@ -314,6 +323,9 @@ pub(crate) fn decode_frame(bytes: &[u8]) -> Result<(u8, &[u8])> {
     let (framed, sum) = bytes.split_at(bytes.len() - CHECKSUM_BYTES);
     if xxh3_64(framed).to_be_bytes() != sum {
         return Err(corrupt());
+    }
+    if framed[10..PREFIX_BYTES] != build_id().to_be_bytes() {
+        return Err(Error::invalid_argument());
     }
     Ok((bytes[9], &framed[PREFIX_BYTES..]))
 }
@@ -417,6 +429,15 @@ mod tests {
         assert_eq!(
             StageArtifact::from_bytes(raw.into()).unwrap_err().kind(),
             ErrorKind::UnsupportedFormat
+        );
+        // A frame of another KTANN build (re-checksummed) is rejected.
+        let mut other = art.as_bytes()[..art.as_bytes().len() - CHECKSUM_BYTES].to_vec();
+        other[10] ^= 1;
+        let sum = xxh3_64(&other);
+        other.extend_from_slice(&sum.to_be_bytes());
+        assert_eq!(
+            StageArtifact::from_bytes(other.into()).unwrap_err().kind(),
+            ErrorKind::InvalidArgument
         );
         let raw = art.as_bytes().slice(..art.as_bytes().len() - 1);
         assert_eq!(

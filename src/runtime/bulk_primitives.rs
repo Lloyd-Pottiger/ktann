@@ -546,8 +546,15 @@ fn decode_level2_parents(payload: &[u8]) -> Result<HashMap<PartitionKey, Partiti
     let n = r.u32()? as usize;
     r.check_min_items(n, 16)?;
     let mut out = HashMap::with_capacity(n);
+    let mut prev = 0_u64;
     for _ in 0..n {
-        out.insert(pk(r.u64()?)?, pk(r.u64()?)?);
+        // Canonical bodies list children strictly ascending.
+        let child = r.u64()?;
+        if child <= prev {
+            return Err(corrupt());
+        }
+        prev = child;
+        out.insert(pk(child)?, pk(r.u64()?)?);
     }
     r.finish()?;
     Ok(out)
@@ -659,7 +666,8 @@ pub(crate) async fn run_unit<B: Backend>(
     let tally = match result {
         Ok(tally) => tally,
         Err(error) => {
-            record_failure(bulk, index, fence.epoch, Some(fence), error.kind()).await?;
+            // The unit's error wins; failing to persist it leaves the build restartable.
+            let _ = record_failure(bulk, index, fence.epoch, Some(fence), error.kind()).await;
             return Err(error);
         }
     };

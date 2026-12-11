@@ -27,9 +27,6 @@ use super::files::{INPUT_MANIFEST_BYTES, InputManifest};
 use super::plan::{HeavyTreePlan, MAX_TOTAL_SHARDS, ShardPlan};
 use super::sharded::{compute_shard_remap, group_tree_shards};
 
-/// KTANN build bound into every Build Plan: unit bytes depend on the algorithms, so a
-/// mixed-version fleet must fail instead of writing divergent bytes.
-const KTANN_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Rows per input segment, the unit of scatter memory accounting.
 const SEGMENT_ROWS: usize = 16_384;
 
@@ -45,8 +42,8 @@ fn sha256(bytes: &[u8]) -> [u8; 32] {
     Sha256::digest(bytes).into()
 }
 
-/// Segments per scatter unit: about `S / 2,048` (clamped to `1..=32`) so engines see a
-/// bounded number of units, capped so one unit's rows fit `memory_bytes / 2`.
+/// Segments per scatter unit: about `S / 2,048` (clamped to `1..=32`) so small inputs keep
+/// few units, capped so one unit's rows fit `memory_bytes / 2`.
 pub(crate) fn segments_per_scatter_unit(segments: usize, dim: usize, memory_bytes: u64) -> u32 {
     let desired = segments.div_ceil(2_048).clamp(1, 32);
     let seg_mem = SEGMENT_ROWS.saturating_mul(dim.saturating_mul(4).saturating_add(256));
@@ -103,7 +100,6 @@ impl BuildPlan {
     ) -> Result<Self> {
         let segments_per_unit = segments_per_scatter_unit(segments as usize, dim, memory_bytes);
         let mut w = Body::default();
-        w.sized(KTANN_VERSION.as_bytes())?;
         w.u64(index_id);
         w.raw(&descriptor.input().encode());
         w.u64(descriptor.options().sample_items as u64);
@@ -123,8 +119,7 @@ impl BuildPlan {
     /// Decodes a Build Plan artifact.
     ///
     /// # Errors
-    /// `InvalidArgument` for another artifact kind or a plan from another KTANN version;
-    /// `Corruption` for a malformed header.
+    /// `InvalidArgument` for another artifact kind; `Corruption` for a malformed header.
     pub fn from_artifact(artifact: StageArtifact) -> Result<Self> {
         if artifact.key() != ArtifactKey::BuildPlan || artifact.plan() != [0; 32] {
             return Err(invalid());
@@ -135,9 +130,6 @@ impl BuildPlan {
     fn parse(artifact: StageArtifact) -> Result<Self> {
         let payload = artifact.payload();
         let mut r = FrameReader::new(payload);
-        if r.sized(64)? != KTANN_VERSION.as_bytes() {
-            return Err(invalid());
-        }
         let index_id = r.u64()?;
         let input = InputManifest::decode(r.take(INPUT_MANIFEST_BYTES)?)?;
         let sample_items = usize::try_from(r.u64()?).map_err(|_| corrupt())?;
@@ -669,9 +661,13 @@ impl Summary {
         Ok(summary)
     }
 
-    /// Merges same-kind summaries, rejecting any scatter unit or shard counted twice.
+    /// Merges same-kind summaries, keeping one copy of byte-identical (speculative)
+    /// duplicates and rejecting any scatter unit or shard counted twice otherwise.
     pub(crate) fn merge_all(plan: &BuildPlan, parts: &[StageArtifact]) -> Result<Self> {
-        let mut iter = parts.iter();
+        let mut unique: Vec<&StageArtifact> = parts.iter().collect();
+        unique.sort_unstable_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+        unique.dedup_by(|a, b| a.as_bytes() == b.as_bytes());
+        let mut iter = unique.into_iter();
         let mut acc = Self::decode(plan, iter.next().ok_or_else(invalid)?)?;
         for part in iter {
             match (&mut acc, Self::decode(plan, part)?) {
@@ -1013,6 +1009,8 @@ impl UnitPlan {
 pub struct UnitPlanData {
     artifact: StageArtifact,
     digest: [u8; 32],
+    /// Logical Index the plan belongs to; claims and units of another job reject it.
+    index_id: u64,
     pub(crate) items: u64,
     /// Expected Record IDs per bucket.
     pub(crate) bucket_ids: Vec<u64>,
@@ -1150,6 +1148,7 @@ impl UnitPlanData {
         let items = map.shard_rows.iter().sum();
         let mut unit_plan = Self::assemble(
             StageArtifact::new(plan.digest(), ArtifactKey::UnitPlan, &[]),
+            plan.index_id,
             items,
             map.bucket_ids.clone(),
             tree_keys,
@@ -1167,8 +1166,13 @@ impl UnitPlanData {
         Ok(UnitPlan(Arc::new(unit_plan)))
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "assembles every decoded or built field of the plan"
+    )]
     fn assemble(
         artifact: StageArtifact,
+        index_id: u64,
         items: u64,
         bucket_ids: Vec<u64>,
         tree_keys: Vec<(Bytes, u64)>,
@@ -1256,6 +1260,7 @@ impl UnitPlanData {
         Ok(Self {
             artifact,
             digest: [0; 32],
+            index_id,
             items,
             bucket_ids,
             tree_keys,
@@ -1269,6 +1274,7 @@ impl UnitPlanData {
     }
 
     fn encode(&self, w: &mut Body) -> Result<()> {
+        w.u64(self.index_id);
         w.u64(self.items);
         w.len_u32(self.bucket_ids.len())?;
         for &n in &self.bucket_ids {
@@ -1307,6 +1313,7 @@ impl UnitPlanData {
             return Err(invalid());
         }
         let mut r = FrameReader::new(artifact.payload());
+        let index_id = r.u64()?;
         let items = r.u64()?;
         let n = r.count(8)?;
         let bucket_ids: Vec<u64> = (0..n).map(|_| r.u64()).collect::<Result<_>>()?;
@@ -1392,7 +1399,7 @@ impl UnitPlanData {
         r.finish()?;
         let digest = sha256(artifact.as_bytes());
         let mut plan = Self::assemble(
-            artifact, items, bucket_ids, tree_keys, shard_runs, heavy, light,
+            artifact, index_id, items, bucket_ids, tree_keys, shard_runs, heavy, light,
         )?;
         plan.digest = digest;
         Ok(plan)
@@ -1450,8 +1457,12 @@ impl UnitPlanData {
         Ok(self.tree_keys.get(tree as usize).ok_or_else(corrupt)?.1)
     }
 
-    /// Validates every Tree Key against the job's Index Manifest once.
+    /// Requires the plan to belong to `manifest`'s Logical Index and validates every Tree
+    /// Key against it once.
     pub(crate) fn bind(&self, manifest: &IndexManifest) -> Result<Arc<Vec<TreeKey>>> {
+        if self.index_id != manifest.logical_index_id().get() {
+            return Err(invalid());
+        }
         if let Some(keys) = self.bound.get() {
             return Ok(Arc::clone(keys));
         }
@@ -1472,5 +1483,38 @@ impl fmt::Debug for UnitPlan {
         f.debug_struct("UnitPlan")
             .field("units", &self.0.units.len())
             .finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn summaries_reject_inputs_counted_twice_and_detect_gaps() {
+        let mut a = Bitset::new(70);
+        a.insert(3).unwrap();
+        let mut b = Bitset::new(70);
+        b.insert(69).unwrap();
+        a.merge_disjoint(&b).unwrap();
+        assert_eq!(
+            a.merge_disjoint(&b).unwrap_err().kind(),
+            ErrorKind::InvalidArgument
+        );
+        assert!(a.contains(3) && a.contains(69) && !a.contains(4));
+        assert_eq!(a.insert(70).unwrap_err().kind(), ErrorKind::InvalidArgument);
+
+        let mut w = Body::default();
+        a.encode(&mut w);
+        assert_eq!(Bitset::decode(&mut FrameReader::new(&w.0)).unwrap(), a);
+        // Bits beyond `len` are noncanonical.
+        let last = w.0.len() - 1;
+        w.0[last - 7] |= 0x80;
+        assert_eq!(
+            Bitset::decode(&mut FrameReader::new(&w.0))
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Corruption
+        );
     }
 }

@@ -243,9 +243,10 @@ Every artifact byte and every serving KV byte is a fixed function of the
 configuration, rotation seed, format), `BulkBuildOptions`, the plan's pinned
 `memory_bytes`, and the KTANN build. Parallelism, `graph_memory_bytes`,
 transaction limits, residency, worker identity, scheduling order, and retries
-change none of them. The Build Plan header records the KTANN version and every
-call rejects a mismatch with `InvalidArgument`, so a mixed-version fleet fails
-instead of writing divergent bytes.
+change none of them. Every artifact, Unit Plan, Writer Grant, and Unit Receipt
+frame carries a fingerprint of the KTANN build (its source and lockfile), and
+decoding rejects a frame of another build with `InvalidArgument`, so a
+mixed-version fleet fails instead of writing divergent bytes.
 
 The rules that fix unit boundaries and key ownership:
 
@@ -298,8 +299,9 @@ write the same KV set with the same bytes.
 
 ### 4.4 Epochs and fencing
 
-`claim(unit_plan)` runs one transaction that requires a `Building` manifest
-and an unfailed `BuildState`, then sets `epoch + 1`, a new random
+`claim(unit_plan)` requires a Unit Plan derived for this job's Logical Index
+(else `InvalidArgument`), then runs one transaction that requires a `Building`
+manifest and an unfailed `BuildState` and sets `epoch + 1`, a new random
 `writer_token`, the Unit Plan digest, and the unit count. Its commit outcome is
 not retried when unknown (a retry claims again). If `epoch > 1`, the claim then
 clears the serving range under the new token, because an earlier epoch may have
@@ -308,9 +310,10 @@ Unit Plan digest) is what an engine ships to workers.
 
 `run_unit(grant, unit_plan, unit, inputs, ...)` checks the Unit Plan against
 the grant, decodes and validates its inputs before writing, and runs every
-write transaction under the fence of §3.3. A newer claim, an abort, or publication makes every later transaction of the
-old grant fail with `BulkBuildSuperseded` (a recorded failure with its kind);
-nothing from it commits afterwards.
+write transaction under the fence of §3.3. A newer claim or publication makes every later transaction of the old grant
+fail with `BulkBuildSuperseded`, an abort with `IndexDropping` or
+`IndexNotFound`, and a recorded failure with its kind; nothing from it commits
+afterwards.
 
 ### 4.5 Unit Receipts and publication
 
@@ -382,7 +385,8 @@ receipts cannot see, so determinism is tested directly (§7).
 | Old-epoch writer | Its transactions fail the fence; its receipts fail binding |
 | Unit Plan not matching the grant | `run_unit` fails before writing |
 | Driver crash | Re-run pure stages or reuse stored artifacts; either keep the stored grant and re-run units without receipts, or claim a new epoch and re-run all units |
-| Terminal input failure in a unit (`RecordAlreadyExists`, `Corruption`, `LimitExceeded`, ...) | Recorded in `BuildState` under the grant; fences the epoch; status `Failed` |
+| Failure of a unit that follows from the build identity (`RecordAlreadyExists`, `Corruption`, `UnsupportedFormat`, `IdExhausted`) | Recorded in `BuildState` under the grant; fences the epoch; status `Failed` |
+| Worker resource or environment failure in a unit (`LimitExceeded` from that worker's graph memory or transaction limits, `Other`) | Returned, not persisted; re-run the unit on an adequate worker |
 | Terminal failure in a pure stage | Returned to the driver, not persisted; the driver aborts |
 
 ### 4.7 Local driver
@@ -421,13 +425,14 @@ The local driver selects one storage mode:
 removes the index prefix. Caller-owned `InputSnapshot` and workspace root
 directories are never removed. `Active` indexes cannot be aborted.
 
-Terminal input, integrity, and resource failures (`Corruption`,
-`InvalidArgument`, `LimitExceeded`, `RecordAlreadyExists`, and similar) raised
-by a Build Unit are recorded in `BuildState` for the grant's epoch and require
-`abort` and a new build; serving data already committed stays hidden until
-`abort` removes the index prefix. Cancellation, deadlines, contention,
-superseded ownership, and failed receipt verification leave the build
-restartable.
+Build Unit failures that every attempt would repeat — duplicate Record IDs,
+corrupt or unsupported input, and exhausted identifiers — are recorded in
+`BuildState` for the grant's epoch and require `abort` and a new build; serving
+data already committed stays hidden until `abort` removes the index prefix.
+Resource limits of one worker, environment errors, cancellation, deadlines,
+contention, superseded ownership, invalid primitive arguments, pure-stage
+failures, and failed receipt verification are returned without being
+persisted and leave the build restartable.
 
 ## 6. Scale model
 
@@ -440,7 +445,7 @@ size, not by $N$, except for compact per-leaf and per-tree metadata:
 | `scatter` / `leaves` | One unit's rows, or one shard's rows plus refinement scratch (`~12 MiB` per `~152k`-row shard) |
 | `unit_plan` | `(Tree Key, count)` runs per shard and per-tree, per-group, and per-unit entries |
 | Tree units | At most `G` leaf centroids, or the level-2 centroids of one tree |
-| `Records` / `Leaves` units | One Record-ID bucket's references, or one shard's state |
+| `Records` / `Leaves` units | One Record-ID bucket's references and locations (at most `4,096` buckets, so `~N / 4,096` entries: about `0.5 GiB` at `10^10`), or one shard's state |
 | `publish` | One receipt per unit plus one span per (unit, tree) |
 
 The Build Plan holds up to `65,536` coarse centers (up to `192 MiB` at `768`
@@ -452,7 +457,12 @@ centroids (about `10^5`). Serving writes (`~2 x 10^10` KVs) and segment reads
 spread across `Records` and `Leaves` units on as many machines as the engine
 provides; the Scatter-to-Leaves and Scatter/Leaves-to-Records exchanges are
 shuffles of `O(scatter units x shards)` and `O(shards x buckets)` keyed
-fragments that the engine moves.
+fragments that the engine moves. Scatter units hold their rows in memory, so a
+larger pinned `memory_bytes` means fewer, larger units and fragments: at `10^10`
+rows, `16 GiB` gives about `2 x 10^4` scatter units and up to about
+`1.3 x 10^9` row fragments of a few rows each, which engines should store
+grouped per scatter unit (as sort-based shuffles do) rather than as individual
+objects.
 
 ## 7. Verification
 
