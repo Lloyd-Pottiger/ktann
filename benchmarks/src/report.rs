@@ -983,16 +983,11 @@ pub(crate) fn bulk_build_settings(
         ("sample_items", json!(options.sample_items())),
         ("refinement_rounds", json!(options.refinement_rounds())),
         ("parallelism", json!(worker.parallelism())),
-        ("distributed_workers", json!(worker.distributed_workers())),
         ("worker_memory_bytes", json!(worker.memory_bytes())),
         ("graph_memory_bytes", json!(worker.graph_memory_bytes())),
         ("scratch_bytes", json!(worker.scratch_bytes())),
         ("load_max_mutations", json!(worker.max_txn_mutations())),
         ("load_max_bytes", json!(worker.max_txn_bytes())),
-        (
-            "validate_before_activate",
-            json!(worker.validate_before_activate()),
-        ),
     ]
     .into_iter()
     .map(|(key, value)| (key.to_owned(), value))

@@ -110,8 +110,8 @@ A Backend Namespace contains name mappings and never-reused Logical Index IDs.
 Create reserves an ID and atomically inserts the name mapping and Active
 Manifest. Bulk Build instead reserves a hidden Building Manifest and an initial
 `BuildState` (`0x05`) embedding the immutable source identity and construction
-options; [publication](bulk-build.md#4-homomorphic-multiset-verification-and-publication)
-transitions it to Active after exact validation. ID gaps are valid. Drop
+options; [publication](bulk-build.md#4-verification-and-publication)
+transitions it to Active after exact conservation checks. ID gaps are valid. Drop
 transitions the Manifest to Dropping before deleting data. Each drop binds the
 first resolved Logical Index ID across all transactions, retries, and
 unknown-outcome recovery. An absent name mapping or a mapping to another ID
@@ -144,7 +144,6 @@ without a second escaping pass.
 | --- | --- | --- | --- |
 | `0x00 / 0x00` `IndexIdAllocator` | — | `—` | Monotonic Logical Index ID high-water mark |
 | `0x00 / 0x01` `IndexNameDirectory` | — | `[name: UTF-8]` | Maps Index Name to current `LogicalIndexId` |
-| `0x00 / 0x02` `BuildWorkspace` | — | `[index_id: u64 BE]` | Namespace-scoped disk scratch ledger (survives index drop) |
 | `0x01 / 0x00` `Manifest` | — | `—` | Authoritative `IndexManifest` |
 | `0x01 / 0x01` `RecordGroup` | `0x00` `Record` | `[escaped_id][0x00]` | Source `VectorRecord` |
 | `0x01 / 0x01` `RecordGroup` | `0x01` `Location` | `[escaped_id][0x01]` | Authoritative `RecordLocation` (adjacent to `Record`) |
@@ -160,9 +159,8 @@ without a second escaping pass.
 | `0x01 / 0x04` `Partition` | `0x07` `GraphChunk` | `[tree_key][pk: u64 BE][0x07][ordinal: u32 BE]` | Contiguous flat-CSR graph payload chunk (includes `base_keys`) |
 | `0x01 / 0x04` `Partition` | `0x08` `Centroid` | `[tree_key][pk: u64 BE][0x08]` | Transient `PartitionCentroid` (exists **iff** `state == ReceivingSplit`) |
 | `0x01 / 0x04` `Partition` | `0x0A` `ChildDelta` | `[tree_key][pk: u64 BE][0x0A][epoch: u64 BE]` | Internal membership commit delta (`added`/`removed` keys, rolling window `256`; `0x09` unused) |
-| `0x01 / 0x05` `BuildState` | — | `—` | Authoritative Bulk Build request identity, phase, fence, digests |
-| `0x01 / 0x06` `BuildUnit` | — | `[stage: u8][unit: u32 BE]` | Per-unit collaborative lease or completion digests |
-| `0x01 / 0x07` `MaintenanceHint` | — | `[bucket: u16 BE][tree_key][pk: u64 BE]` | Hash-sharded advisory zero-value key (`bucket = xxh3_64(tree_key \|\| pk_be) as u16`; mismatched bucket is `Corruption`) |
+| `0x01 / 0x05` `BuildState` | — | `—` | Authoritative Bulk Build request identity, phase, writer fence, sealed counts |
+| `0x01 / 0x07` `MaintenanceHint` | — | `[bucket: u16 BE][tree_key][pk: u64 BE]` | Hash-sharded advisory zero-value key (`bucket = xxh3_64(tree_key \|\| pk_be) as u16`; mismatched bucket is `Corruption`; kind `0x06` unused) |
 
 Tree-local keys embed the canonical encoded Tree Key directly; there is no Tree
 ID. The Tree Key codec is memcomparable: byte ordering exactly matches typed
@@ -187,7 +185,7 @@ Every stored value in [`src/storage/values.rs`](../../src/storage/values.rs)
 begins with a one-byte type tag followed by its payload, except
 `MaintenanceHint`, which encodes canonically as the tagless 0-byte empty slice
 `b""` (any non-empty payload is `Corruption`). Large `PersistentValue` variants
-(`BuildState`, `BuildUnit`, `IndexManifest`) are heap-boxed (`Box<...>`) to keep
+(`BuildState`, `IndexManifest`) are heap-boxed (`Box<...>`) to keep
 the stack enum compact. Wrong key/value pairings and malformed or noncanonical
 encodings return `Corruption`.
 
@@ -206,9 +204,7 @@ encodings return `Corruption`.
 | `0x0a` | `LeafEntry` | `[TypedValue; non_tree_key_fields]` (no count prefix; 0B on pure-vector/TK-only), `[u8; 20 + 8 * ceil(dim / 64)]` center-relative 1-bit RaBitQ code ([Search](search.md#22-leaf-entry-code); Record ID is in the key) |
 | `0x0b` | `PartitionSynopsis` | `sized16<FieldSynopsis>` for synopsis-tracked non-Tree-Key fields only |
 | `0x0c` | `LeafCenter` | `[u8; 8 + dim]` absolute `i8` RaBitQ code of the leaf's encoding center ([Search](search.md#21-leaf-encoding-center)) |
-| `0x0d` | `BuildState` | Immutable `BuildDescriptor` + phase, epoch, `writer_token`, failure, counts, optional `expected_kv_lthash`, split keys |
-| `0x0f` | `BuildWorkspace` | `sized32` root path, 32B token, `u8` collaborative flag (`0x0e` unused) |
-| `0x10` | `BuildUnit` | `0=Leased` (`~50 B`) or `1=Complete` with counts & 3x 64B `LtHash` (`~266 B`) (`0x11` unused) |
+| `0x0d` | `BuildState` | Immutable `BuildDescriptor` + `u8` phase (`0=Preparing` iff `epoch == 0`, `1=Loading`, `2=Loaded`), `u64` epoch, 32B `writer_token` (zero iff `epoch == 0`), failure, 4 `u64` counts (`0x0e..=0x11` unused) |
 | `0x12` | `GraphDescriptor` | `u32` nodes (`1_024..=16_386`), `u64` payload bytes, 16B offline binding (covers the Header `graph_epoch`), 16B checksum |
 | `0x13` | `GraphChunk` | `sized32` chunk bytes (complete KV value `<= 100,000` bytes; embeds `base_keys`) |
 | `0x15` | `ChildDelta` | `sized32<u64 BE>` `added`, `sized32<u64 BE>` `removed` (strictly ascending, disjoint, non-empty; `0x14` unused) |
@@ -331,24 +327,18 @@ Bulk Build binary files use `storage::FORMAT_VERSION = 1`:
     hash, total item count, total byte length, and SHA-256 of `segments.bin`.
     Version mismatch returns `UnsupportedFormat`; unknown kinds, checksum
     mismatches, truncation, or trailing bytes return `Corruption`.
-- **Shard Plan** (`plan-e{epoch}.bin` in collaborative workspaces): starts with
-  magic `KTANNPL4` and binds `target_shard_rows`, light shard bounds,
-  `id_bounds`, and heavy-tree coarse centers plus optional two-level
-  `super_index` (`super_centers` and `super_children` when `centers.len() >= 256`).
-- **Homomorphic multiset digest (`LtHash`)**: 64 bytes encoded as eight
-  big-endian `u64` lanes combined by wrapping lane-wise addition over
-  `(Z / 2^64 Z)^8`. `LtHash::from_kv` uses domain-separated SHA-512 over
-  length-prefixed `(key, value)` bytes; internal conservation digests
-  (`from_membership`, `from_edge`) use four seeded `xxh3_128` evaluations over
-  canonical domain-separated bytes.
+- **Spill scratch**: process-private files under one attempt's
+  `ktann-bulk-*` directory, checksummed per slice with `xxh3_64` and never read
+  by another attempt or process, so their layout is not a persistent format.
+- **Homomorphic multiset digest (`LtHash`)**: eight `u64` lanes combined by
+  wrapping lane-wise addition over `(Z / 2^64 Z)^8`, computed in memory and
+  never persisted. Conservation digests (`from_membership`, `from_edge`) use
+  four seeded `xxh3_128` evaluations over canonical domain-separated bytes.
 
-Build metadata `Debug` output redacts source/workspace locators, validation
-split keys, worker options, and ownership tokens. Canonical codecs live in
+Build metadata `Debug` output redacts source and workspace locators, worker
+options, and writer tokens. Canonical codecs live in
 [`build.rs`](../../src/storage/values/build.rs),
-[`workspace.rs`](../../src/storage/values/workspace.rs),
-[`unit.rs`](../../src/storage/values/unit.rs),
-[`files.rs`](../../src/bulk/files.rs),
-[`plan.rs`](../../src/bulk/plan.rs), and
+[`files.rs`](../../src/bulk/files.rs), and
 [`digest.rs`](../../src/bulk/digest.rs).
 
 ## 7. Typed atomic operations

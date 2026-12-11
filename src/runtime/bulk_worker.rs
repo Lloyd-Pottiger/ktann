@@ -1,31 +1,26 @@
-//! Sharded Bulk Build worker claims, transaction chunking, and workspace reclamation.
+//! Single-worker Bulk Build claims, writer fencing, transaction chunking, and spill scratch.
 //!
-//! Coordinates epoch and `BuildState.writer_token` fencing, renewable
-//! `BuildUnit` lease heartbeats (`unit_lease / 3`), fenced multi-lane
-//! pipelined serving KV emission (`apply_sorted_blind_puts`, bounded by
-//! `MAX_WRITER_LANES` and `MAX_TXN_AFFECTED_BYTES`), and exclusive-lock
-//! `BuildWorkspace` cleanup.
+//! A worker claims a fresh epoch by installing a random `BuildState.writer_token`, which
+//! every later write transaction conflict-protects, so a newer claim or an abort fences
+//! out any stale writer. Spill scratch lives in a process-private directory removed when
+//! the attempt ends.
 
-use std::fs::{self, File, OpenOptions};
+use std::fs;
 use std::future::Future;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::Instant;
 
 use bytes::Bytes;
 
 use crate::api::{
-    BulkBuildReport, BulkWorkerOptions, Error, ErrorKind, LogicalIndexId, OperationOptions,
-    PartitionKey, Result,
+    BulkBuildReport, BulkWorkerOptions, Error, ErrorKind, LogicalIndexId, OperationOptions, Result,
 };
-use crate::bulk::sharded::LeafPlan;
-use crate::bulk::{LtHash, ShardPlan};
 use crate::observe::labels::Operation;
-use crate::storage::backend::{AdmissionBudget, Backend, HardLimits, ScanLimits, WriteTxn};
-use crate::storage::keys::{self, LogicalKey};
+use crate::storage::backend::{AdmissionBudget, Backend, WriteTxn};
+use crate::storage::keys::LogicalKey;
 use crate::storage::values::{
-    BuildDescriptor, BuildPhase, BuildState, BuildWorkspace, IndexLifecycle, IndexManifest,
-    MAX_SPLIT_KEYS, PersistentValue,
+    BuildDescriptor, BuildPhase, BuildState, IndexLifecycle, IndexManifest, PersistentValue,
 };
 use crate::storage::{LogicalRange, LogicalScanCursor, ReadLogicalTxn, WriteLogicalTxn};
 
@@ -49,49 +44,11 @@ pub(crate) fn non_zero_token() -> Result<[u8; 32]> {
     Ok(token)
 }
 
-pub(crate) fn now_ms() -> Result<u64> {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .and_then(|d| u64::try_from(d.as_millis()).ok())
-        .ok_or_else(|| Error::new(ErrorKind::Other))
-}
-
-pub(crate) fn expiry(delay: Duration) -> Result<u64> {
-    let delay_ms = u64::try_from(delay.as_nanos().div_ceil(1_000_000))
-        .map_err(|_| Error::invalid_argument())?;
-    now_ms()?
-        .checked_add(delay_ms)
-        .ok_or_else(Error::invalid_argument)
-}
-
+/// One claimed build epoch and its writer token; every serving write re-checks both.
 #[derive(Clone, Copy)]
 pub(crate) struct WriteFence {
     pub epoch: u64,
     pub owner: [u8; 32],
-}
-
-/// Coordinates background lease heartbeats with foreground chunk/completion commits
-/// on the same `BuildUnit` so a worker never conflict-aborts its own transactions.
-/// Chunk commits take a shared read lock (allowing multi-lane pipelining), while lease
-/// renewals and unit completion take an exclusive write lock.
-#[derive(Clone)]
-pub(crate) struct UnitLease {
-    pub stage: u8,
-    pub unit: u32,
-    pub owner: [u8; 32],
-    pub lock: Arc<tokio::sync::RwLock<()>>,
-}
-
-impl UnitLease {
-    pub(crate) fn new(stage: u8, unit: u32, owner: [u8; 32]) -> Self {
-        Self {
-            stage,
-            unit,
-            owner,
-            lock: Arc::new(tokio::sync::RwLock::new(())),
-        }
-    }
 }
 
 /// Bulk-build execution context borrowing a foreground [`OperationContext`],
@@ -162,37 +119,6 @@ impl<'a, B: Backend> BulkContext<'a, B> {
             Err(e) if e.kind() == ErrorKind::RetryableAbort => CommitStep::PrepareAbort,
             Err(e) => CommitStep::Fatal(e),
         }
-    }
-}
-
-/// Fencing mode shared across writer `BuildUnit` stages and frozen `STAGE_VALIDATE` slices.
-#[derive(Clone, Copy)]
-pub(crate) enum StageFence {
-    Write(WriteFence),
-    Validate { epoch: u64 },
-}
-
-impl StageFence {
-    #[must_use]
-    pub(crate) const fn epoch(self) -> u64 {
-        match self {
-            Self::Write(wf) => wf.epoch,
-            Self::Validate { epoch } => epoch,
-        }
-    }
-
-    #[must_use]
-    pub(crate) const fn operation(self) -> Operation {
-        match self {
-            Self::Write(_) => Operation::RunBulkBuild,
-            Self::Validate { .. } => Operation::PublishBulkBuild,
-        }
-    }
-
-    pub(crate) fn warm_keys(self, id: LogicalIndexId, ukey: Option<LogicalKey>) -> Vec<LogicalKey> {
-        let mut warm = vec![LogicalKey::Manifest(id), LogicalKey::BuildState(id)];
-        warm.extend(ukey);
-        warm
     }
 }
 
@@ -320,32 +246,6 @@ where
 
 pub(crate) use super::reads::retry_read;
 
-/// Shared root advisory lock retained across native workspace IO; exclusive cleanup
-/// cannot delete directories while any local worker holds a shared lock.
-pub(crate) fn lock_root(root: &Path, exclusive: bool) -> Result<File> {
-    let path = root.join(".ktann-build-lock");
-    if fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
-        return Err(Error::invalid_argument());
-    }
-    let lock = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(path)
-        .map_err(io)?;
-    let result = if exclusive {
-        lock.try_lock()
-    } else {
-        lock.try_lock_shared()
-    };
-    result.map_err(|e| match e {
-        std::fs::TryLockError::WouldBlock => Error::new(ErrorKind::BulkBuildBusy),
-        std::fs::TryLockError::Error(e) => io(e),
-    })?;
-    Ok(lock)
-}
-
 /// Reads and conflict-protects the exact handle identity before lifecycle decisions.
 pub(crate) async fn manifest<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
@@ -382,7 +282,7 @@ pub(crate) async fn building<T: WriteTxn>(
     )
 }
 
-/// Classifies a read-only `Manifest` lookup for an in-flight worker or validator.
+/// Classifies a read-only `Manifest` lookup for an in-flight worker.
 pub(crate) fn check_manifest_building_in_flight(
     value: Option<&PersistentValue>,
     expected: &IndexManifest,
@@ -407,18 +307,58 @@ pub(crate) async fn building_in_flight<T: WriteTxn>(
     )
 }
 
-async fn normalize_workspace_root<B: Backend>(
-    bulk: &BulkContext<'_, B>,
-    root: std::path::PathBuf,
-) -> Result<std::path::PathBuf> {
-    bulk.blocking(move || {
-        let root = fs::canonicalize(root).map_err(io)?;
-        if !fs::metadata(&root).map_err(io)?.is_dir() {
+/// Process-private spill directory `{workspace}/ktann-bulk-{id}-{random}` for one attempt.
+///
+/// Nothing outside the attempt reads it, so no ledger or lock guards it: the attempt removes
+/// it when it ends, and a dropped (cancelled) attempt removes it on the blocking pool. Only
+/// a process crash leaves a `ktann-bulk-*` directory behind for the caller to delete.
+struct ScratchDir(Option<PathBuf>);
+
+impl ScratchDir {
+    fn create(root: &Path, id: LogicalIndexId) -> Result<Self> {
+        if !fs::metadata(root).map_err(io)?.is_dir() {
             return Err(Error::invalid_argument());
         }
-        Ok(root)
-    })
-    .await
+        let token = non_zero_token()?;
+        let suffix: String = token[..8].iter().map(|b| format!("{b:02x}")).collect();
+        let path = root.join(format!("ktann-bulk-{}-{suffix}", id.get()));
+        fs::create_dir(&path).map_err(io)?;
+        Ok(Self(Some(path)))
+    }
+
+    fn path(&self) -> Option<&Path> {
+        self.0.as_deref()
+    }
+
+    fn remove_now(mut self) -> Result<()> {
+        match self.0.take() {
+            Some(path) => remove_dir_if_exists(&path),
+            None => Ok(()),
+        }
+    }
+}
+
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        let Some(path) = self.0.take() else {
+            return;
+        };
+        let remove = move || {
+            let _ = remove_dir_if_exists(&path);
+        };
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) => drop(handle.spawn_blocking(remove)),
+            Err(_) => remove(),
+        }
+    }
+}
+
+fn remove_dir_if_exists(path: &Path) -> Result<()> {
+    match fs::remove_dir_all(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(io(e)),
+    }
 }
 
 /// Reads `(Manifest, BuildState)` in one snapshot with retry; returns `None` if manifest is absent.
@@ -484,19 +424,17 @@ async fn complete_attempt<B: Backend>(
     }
     let started = Instant::now();
     let publication =
-        super::bulk_publish::publish_with_bulk(bulk, index.clone(), descriptor.clone(), options)
-            .await;
+        super::bulk_publish::publish_with_bulk(bulk, index.clone(), descriptor.clone()).await;
     report.publish += started.elapsed();
     publication
 }
 
 /// Resumes the durable phase and atomically publishes the original identity.
 ///
-/// This loop is the single owner of "a peer already finished": a worker superseded by a
-/// peer that sealed `Loaded`, entered `Validating`, or published returns
-/// `BulkBuildSuperseded`, and the next attempt re-reads `(IndexManifest, BuildState)` to join
-/// publication or return the `Active` index. Any other error is checked once against a
-/// concurrent publication before surfacing.
+/// This loop is the single owner of "another caller already finished": a worker superseded
+/// by a newer claim or a publication returns `BulkBuildSuperseded`, and the next attempt
+/// re-reads `(IndexManifest, BuildState)` to publish a sealed build or return the `Active`
+/// index. Any other error is checked once against a concurrent publication before surfacing.
 pub(crate) async fn complete<B: Backend>(
     context: &mut OperationContext<B>,
     index: IndexManifest,
@@ -508,7 +446,6 @@ pub(crate) async fn complete<B: Backend>(
     let mut bulk = BulkContext::new(context, retry);
     let mut attempts = 0;
     let mut report = BulkBuildReport::default();
-    let id = index.logical_index_id();
     loop {
         bulk.checkpoint()?;
         let result = complete_attempt(&mut bulk, &index, &descriptor, &options, &mut report).await;
@@ -522,12 +459,6 @@ pub(crate) async fn complete<B: Backend>(
         };
         match result {
             Ok(active) => {
-                let started = Instant::now();
-                match cleanup_with_bulk(&mut bulk, id).await {
-                    Err(error) if error.kind() == ErrorKind::BulkBuildBusy => {}
-                    result => result?,
-                }
-                report.publish += started.elapsed();
                 report.rotation_seed = *index.rotation_seed();
                 return Ok((active, report));
             }
@@ -546,10 +477,6 @@ pub(crate) async fn complete<B: Backend>(
 }
 
 /// Runs sharded construction and backend emission, leaving the index in `Loaded`.
-///
-/// A collaborative worker also succeeds when a peer already sealed `Loaded`, entered
-/// `Validating`, or published, mirroring how [`complete`] resolves `BulkBuildSuperseded`;
-/// a superseded single worker reports the takeover.
 #[cfg(any(test, feature = "test-support"))]
 pub(crate) async fn run<B: Backend>(
     context: &mut OperationContext<B>,
@@ -559,30 +486,17 @@ pub(crate) async fn run<B: Backend>(
     retry: RetryPolicy,
 ) -> Result<()> {
     let mut bulk = BulkContext::new(context, retry);
-    let collaborative = options.distributed_workers > 1;
-    let error = match run_normalized(&mut bulk, index.clone(), descriptor, options).await {
-        Ok(_) => return Ok(()),
-        Err(e) if collaborative && e.kind() == ErrorKind::BulkBuildSuperseded => e,
-        Err(e) => return Err(e),
-    };
-    let peer_finished = read_build_snapshot(&bulk, &index)
-        .await?
-        .is_some_and(|(m, state)| match m.lifecycle() {
-            IndexLifecycle::Active => true,
-            IndexLifecycle::Building => {
-                matches!(state, Some(PersistentValue::BuildState(s)) if is_loaded(&s))
-            }
-            IndexLifecycle::Dropping => false,
-        });
-    if peer_finished { Ok(()) } else { Err(error) }
+    run_normalized(&mut bulk, index, descriptor, options)
+        .await
+        .map(|_| ())
 }
 
-/// Whether construction has sealed `Loaded` (or already moved on to `Validating`).
+/// Whether construction has sealed `Loaded`.
 fn is_loaded(state: &BuildState) -> bool {
-    state.epoch > 0 && matches!(state.phase, BuildPhase::Loaded | BuildPhase::Validating)
+    state.epoch > 0 && state.phase == BuildPhase::Loaded
 }
 
-/// Fills the inventory counts sealed into a `Loaded` (or `Validating`) `BuildState`.
+/// Fills the inventory counts sealed into a `Loaded` `BuildState`.
 fn record_loaded_counts(report: &mut BulkBuildReport, state: &BuildState) {
     report.records = state.total_records;
     report.trees = state.trees;
@@ -598,59 +512,42 @@ async fn run_normalized<B: Backend>(
 ) -> Result<BulkBuildReport> {
     options.validate()?;
     let mode = BuildMode::select(&index, &descriptor, &options);
-    let (options, lock) = if mode.is_resident() {
-        (options, Arc::new(None))
-    } else {
-        let Some(raw_root) = options.workspace.clone() else {
-            return Err(Error::new(ErrorKind::LimitExceeded));
-        };
-        let root = normalize_workspace_root(bulk, raw_root).await?;
-        let options = options.with_workspace(root.clone())?;
-        let lock = Arc::new(Some(bulk.blocking(move || lock_root(&root, false)).await?));
-        (options, lock)
+    let root = match mode {
+        BuildMode::Resident => None,
+        BuildMode::Spill => Some(
+            options
+                .workspace
+                .clone()
+                .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?,
+        ),
     };
 
-    let (workspace, fence, compute_kv_lthash) =
-        match claim(bulk, &index, &descriptor, &options, mode).await? {
-            ClaimOutcome::AlreadyLoaded(state) => {
-                let mut report = BulkBuildReport::default();
-                record_loaded_counts(&mut report, &state);
-                return Ok(report);
-            }
-            ClaimOutcome::Claimed {
-                workspace,
-                fence,
-                compute_kv_lthash,
-            } => (workspace, fence, compute_kv_lthash),
-        };
-
-    let work_dir = if let Some(ws) = &workspace {
-        let dir = ws.directory();
-        let guard = lock.clone();
-        let dir_c = dir.clone();
-        bulk.blocking(move || {
-            let _lock = guard;
-            fs::create_dir_all(&dir_c).map_err(io)?;
-            crate::bulk::files::sync_parent_dir(&dir_c)
-        })
-        .await?;
-        Some(dir)
-    } else {
-        None
+    let fence = match claim(bulk, &index, &descriptor, &options).await? {
+        ClaimOutcome::AlreadyLoaded(state) => {
+            let mut report = BulkBuildReport::default();
+            record_loaded_counts(&mut report, &state);
+            return Ok(report);
+        }
+        ClaimOutcome::Claimed(fence) => fence,
     };
 
-    let result = bulk_pipeline::run_pipeline(
-        bulk,
-        &index,
-        &descriptor,
-        &options,
-        work_dir,
-        fence,
-        compute_kv_lthash,
-        mode,
-        lock,
-    )
-    .await;
+    let id = index.logical_index_id();
+    let scratch = match root {
+        Some(root) => Some(bulk.blocking(move || ScratchDir::create(&root, id)).await?),
+        None => None,
+    };
+    let work_dir = scratch
+        .as_ref()
+        .and_then(ScratchDir::path)
+        .map(Path::to_path_buf);
+    let mut result =
+        bulk_pipeline::run_pipeline(bulk, &index, &descriptor, &options, work_dir, fence).await;
+    if let Some(scratch) = scratch {
+        let removed = bulk.blocking(move || scratch.remove_now()).await;
+        if let (Ok(_), Err(error)) = (&result, removed) {
+            result = Err(error);
+        }
+    }
     if let Err(error) = &result {
         record_failure(bulk, &index, fence.epoch, Some(fence), error.kind()).await?;
     }
@@ -659,16 +556,13 @@ async fn run_normalized<B: Backend>(
 
 /// Execution mode of one Bulk Build attempt, selected once from `BulkWorkerOptions`.
 ///
-/// Decides where intermediate shard state lives and whether stages coordinate through
-/// `BuildUnit` leases; a resident collaborative build is unrepresentable.
+/// Decides where intermediate shard state lives.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum BuildMode {
-    /// Single worker keeping all intermediate state in process memory without a workspace.
+    /// All intermediate state stays in process memory without a workspace.
     Resident,
-    /// Single worker spilling checksummed scratch into a private `BuildWorkspace`.
+    /// Intermediate state spills checksummed scratch into a process-private directory.
     Spill,
-    /// `distributed_workers > 1` peers sharing a durable `BuildWorkspace` and `BuildUnit` leases.
-    Collaborative,
 }
 
 impl BuildMode {
@@ -677,9 +571,7 @@ impl BuildMode {
         descriptor: &BuildDescriptor,
         options: &BulkWorkerOptions,
     ) -> Self {
-        if options.distributed_workers > 1 {
-            Self::Collaborative
-        } else if fits_in_memory(index, descriptor, options) {
+        if fits_in_memory(index, descriptor, options) {
             Self::Resident
         } else {
             Self::Spill
@@ -688,10 +580,6 @@ impl BuildMode {
 
     pub(crate) const fn is_resident(self) -> bool {
         matches!(self, Self::Resident)
-    }
-
-    pub(crate) const fn is_collaborative(self) -> bool {
-        matches!(self, Self::Collaborative)
     }
 }
 
@@ -751,24 +639,17 @@ fn fits_in_memory(
 enum ClaimOutcome {
     /// The current epoch already sealed `Loaded`; carries that `BuildState`.
     AlreadyLoaded(Box<BuildState>),
-    Claimed {
-        workspace: Option<BuildWorkspace>,
-        fence: WriteFence,
-        compute_kv_lthash: bool,
-    },
+    Claimed(WriteFence),
 }
 
-/// Claims or joins the build epoch and installs `BuildState.writer_token`.
-/// Persists `BuildWorkspace` unless `mode` is resident. Returns `BulkBuildSuperseded` once a
-/// peer has published or entered `Validating`.
+/// Claims a fresh build epoch in `Loading` and installs a new `BuildState.writer_token`,
+/// fencing out any earlier writer, unless the current epoch already sealed `Loaded`.
 async fn claim<B: Backend>(
     bulk: &mut BulkContext<'_, B>,
     index: &IndexManifest,
     descriptor: &BuildDescriptor,
     options: &BulkWorkerOptions,
-    mode: BuildMode,
 ) -> Result<ClaimOutcome> {
-    let ws_token = non_zero_token()?;
     let writer_token = non_zero_token()?;
     let backend = bulk.backend();
     let budget = backend.admission_budget();
@@ -790,100 +671,29 @@ async fn claim<B: Backend>(
             if let Some(kind) = existing_state.failure {
                 return Err(Error::new(kind));
             }
-            if existing_state.epoch > 0 {
-                if existing_state.phase == BuildPhase::Validating
-                    || existing_state.writer_token == [0; 32]
-                {
-                    return Err(Error::new(ErrorKind::BulkBuildSuperseded));
-                }
-                if existing_state.phase == BuildPhase::Loaded {
-                    txn.rollback().await;
-                    return Ok((None, ClaimOutcome::AlreadyLoaded(Box::new(existing_state))));
-                }
+            if is_loaded(&existing_state) {
+                txn.rollback().await;
+                return Ok((None, ClaimOutcome::AlreadyLoaded(Box::new(existing_state))));
             }
-
-            let mut mutated = false;
-            let workspace = if mode.is_resident() {
-                None
-            } else {
-                let root = options
-                    .workspace
-                    .as_ref()
-                    .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
-                let collaborative = mode.is_collaborative();
-                match expect_workspace(txn.get_for_update(LogicalKey::BuildWorkspace(id)).await?)? {
-                    None => {
-                        let ws = BuildWorkspace {
-                            root: root.clone(),
-                            token: ws_token,
-                            collaborative,
-                        };
-                        txn.put(
-                            LogicalKey::BuildWorkspace(id),
-                            PersistentValue::BuildWorkspace(ws.clone()),
-                        )
-                        .await?;
-                        mutated = true;
-                        Some(ws)
-                    }
-                    Some(w) if &w.root == root && w.collaborative == collaborative => Some(w),
-                    Some(_) => return Err(Error::invalid_argument()),
-                }
-            };
-
-            let (fence, compute_kv_lthash) = if mode.is_collaborative() && existing_state.epoch > 0
-            {
-                let epoch_computes_kv_lthash = existing_state.expected_kv_lthash.is_some();
-                if options.validate_before_activate && !epoch_computes_kv_lthash {
-                    return Err(Error::invalid_argument());
-                }
-                (
-                    WriteFence {
-                        epoch: existing_state.epoch,
-                        owner: existing_state.writer_token,
-                    },
-                    epoch_computes_kv_lthash,
-                )
-            } else {
-                let next_epoch = existing_state
+            let fence = WriteFence {
+                epoch: existing_state
                     .epoch
                     .checked_add(1)
-                    .ok_or_else(|| Error::new(ErrorKind::IdExhausted))?;
-                let fence = WriteFence {
-                    epoch: next_epoch,
-                    owner: writer_token,
-                };
-                let compute_kv_lthash = options.validate_before_activate;
-                let state = BuildState {
-                    phase: if mode.is_resident() {
-                        BuildPhase::Loading
-                    } else {
-                        BuildPhase::Preparing
-                    },
-                    epoch: fence.epoch,
-                    writer_token: fence.owner,
-                    expected_kv_lthash: compute_kv_lthash.then_some(LtHash::ZERO),
-                    ..BuildState::reserved(existing_state.descriptor)
-                };
-                txn.put(
-                    LogicalKey::BuildState(id),
-                    PersistentValue::BuildState(Box::new(state)),
-                )
-                .await?;
-                mutated = true;
-                (fence, compute_kv_lthash)
+                    .ok_or_else(|| Error::new(ErrorKind::IdExhausted))?,
+                owner: writer_token,
             };
-
-            let outcome = ClaimOutcome::Claimed {
-                workspace,
-                fence,
-                compute_kv_lthash,
+            let state = BuildState {
+                phase: BuildPhase::Loading,
+                epoch: fence.epoch,
+                writer_token: fence.owner,
+                ..BuildState::reserved(existing_state.descriptor)
             };
-            if !mutated {
-                txn.rollback().await;
-                return Ok((None, outcome));
-            }
-            Ok((Some(txn), outcome))
+            txn.put(
+                LogicalKey::BuildState(id),
+                PersistentValue::BuildState(Box::new(state)),
+            )
+            .await?;
+            Ok((Some(txn), ClaimOutcome::Claimed(fence)))
         },
     )
     .await
@@ -902,72 +712,23 @@ pub(crate) fn effective_budget(
     Ok(budget)
 }
 
-/// Transitions `BuildState` once from `Preparing` to `Loading` before serving KV emission.
-pub(crate) async fn mark_loading_phase<B: Backend>(
-    backend: &B,
-    control: &OperationOptions,
-    index: &IndexManifest,
-    fence: WriteFence,
-    retry: RetryPolicy,
-) -> Result<()> {
-    let id = index.logical_index_id();
-    retry_raw_write(control, Operation::RunBulkBuild, retry, || async {
-        let prepared = async {
-            let mut txn = WriteLogicalTxn::bootstrap(
-                backend.begin_write().await?,
-                backend.hard_limits(),
-                backend.admission_budget(),
-            );
-            let mut s = check_txn_fence(&mut txn, index, StageFence::Write(fence)).await?;
-            if s.phase == BuildPhase::Preparing {
-                s.phase = BuildPhase::Loading;
-                txn.put(
-                    LogicalKey::BuildState(id),
-                    PersistentValue::BuildState(Box::new(s)),
-                )
-                .await?;
-                return Ok::<_, Error>((Some(txn), ()));
-            }
-            txn.rollback().await;
-            Ok((None, ()))
-        }
-        .await;
-        commit_raw_prepared(prepared).await
-    })
-    .await
-}
-
-/// Sealed serving inventory totals and optional homomorphic digest committed when entering `Loaded`.
+/// Sealed serving inventory totals committed when entering `Loaded`.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct SealedSummary {
     pub records: u64,
     pub trees: u64,
     pub partitions: u64,
     pub entries: u64,
-    pub expected_kv_lthash: Option<LtHash>,
 }
 
 pub(crate) async fn finalize_and_seal_loaded<B: Backend>(
     bulk: &mut BulkContext<'_, B>,
     index: &IndexManifest,
     fence: WriteFence,
-    plan: &ShardPlan,
-    leaf_plan: &LeafPlan,
     summary: SealedSummary,
     report: &mut BulkBuildReport,
 ) -> Result<()> {
-    let split_keys = if summary.expected_kv_lthash.is_some() {
-        build_validation_split_keys(
-            index.logical_index_id(),
-            plan,
-            leaf_plan,
-            summary.entries,
-            bulk.backend().hard_limits(),
-        )?
-    } else {
-        Vec::new()
-    };
-    seal_loaded(bulk, index, fence, summary, split_keys).await?;
+    seal_loaded(bulk, index, fence, summary).await?;
     report.records = summary.records;
     report.trees = summary.trees;
     report.partitions = summary.partitions;
@@ -975,169 +736,13 @@ pub(crate) async fn finalize_and_seal_loaded<B: Backend>(
     Ok(())
 }
 
-/// Returns the shortest prefix of `cur` strictly greater than `prev` (`prev < out <= cur`),
-/// given `prev < cur`.
-fn minimal_separator_prefix(prev: &[u8], cur: &[u8]) -> Bytes {
-    let lcp = prev
-        .iter()
-        .zip(cur.iter())
-        .take_while(|(a, b)| a == b)
-        .count();
-    debug_assert!(lcp < cur.len(), "cur must be strictly greater than prev");
-    Bytes::copy_from_slice(&cur[..lcp + 1])
-}
-
-fn downsample_dedup(keys: &mut Vec<Bytes>, max_len: usize) {
-    if keys.len() <= max_len {
-        return;
-    }
-    let step = keys.len() as f64 / max_len as f64;
-    *keys = (0..max_len)
-        .map(|i| keys[((i as f64 * step) as usize).min(keys.len() - 1)].clone())
-        .collect();
-    keys.dedup();
-}
-
-/// Builds up to `MAX_SPLIT_KEYS` (`255`) balanced validation split keys strictly inside
-/// `serving_data_range(index_id)` (`[0x01..0x05)`), using exact per-tree leaf counts
-/// from `leaf_plan` and minimal separator prefixes so `BuildState` stays compact and
-/// well inside `hard_limits.max_value_bytes`.
-pub(crate) fn build_validation_split_keys(
-    index_id: LogicalIndexId,
-    plan: &ShardPlan,
-    leaf_plan: &LeafPlan,
-    total_entries: u64,
-    hard_limits: HardLimits,
-) -> Result<Vec<Bytes>> {
-    if total_entries < 4_096 {
-        return Ok(Vec::new());
-    }
-    let target_splits = (total_entries / 32_768).clamp(2, MAX_SPLIT_KEYS as u64) as usize;
-    let rg_budget = (target_splits * 3 / 5).max(1);
-    let part_budget = target_splits.saturating_sub(rg_budget + 1).max(1);
-
-    let mut full_keys = Vec::with_capacity(target_splits + 8);
-    if !plan.id_bounds.is_empty() {
-        let target_rg = rg_budget.min(plan.id_bounds.len());
-        for i in 0..target_rg {
-            let pos = (i * plan.id_bounds.len()) / target_rg;
-            full_keys.push(Bytes::from(keys::record_key(
-                index_id,
-                &plan.id_bounds[pos],
-            )?));
-        }
-    }
-    full_keys.push(Bytes::from(
-        keys::tree_manifest_range(index_id).start().to_vec(),
-    ));
-
-    let total_leaves: u64 = leaf_plan
-        .trees
-        .iter()
-        .try_fold(0_u64, |acc, t| acc.checked_add(t.total_leaves))
-        .ok_or_else(corrupt)?;
-    if total_leaves > 0 && part_budget > 0 {
-        let (mut tree_idx, mut cum_leaves) = (0_usize, 0_u64);
-        for s in 1..=part_budget {
-            let target_leaf =
-                ((u128::from(total_leaves) * s as u128) / (part_budget as u128 + 1)) as u64;
-            while tree_idx + 1 < leaf_plan.trees.len()
-                && cum_leaves + leaf_plan.trees[tree_idx].total_leaves <= target_leaf
-            {
-                cum_leaves += leaf_plan.trees[tree_idx].total_leaves;
-                tree_idx += 1;
-            }
-            let tree = &leaf_plan.trees[tree_idx];
-            let offset = target_leaf.saturating_sub(cum_leaves);
-            let pk_num = if offset == 0 || tree.total_leaves <= 1 {
-                1
-            } else {
-                2_u64
-                    .saturating_add(offset)
-                    .min(1_u64.saturating_add(tree.total_leaves))
-            };
-            full_keys.push(Bytes::from(keys::header_key(
-                index_id,
-                &tree.tree_key,
-                PartitionKey::new(pk_num)?,
-            )));
-        }
-    }
-
-    let serving = keys::serving_data_range(index_id);
-    full_keys.retain(|k| serving.start() < k.as_ref() && k.as_ref() < serving.end());
-    full_keys.sort_unstable();
-    full_keys.dedup();
-    downsample_dedup(&mut full_keys, MAX_SPLIT_KEYS);
-
-    let mut split_keys = Vec::with_capacity(full_keys.len());
-    let mut prev: &[u8] = serving.start();
-    for key in &full_keys {
-        split_keys.push(minimal_separator_prefix(prev, key.as_ref()));
-        prev = key.as_ref();
-    }
-
-    let max_split_bytes = hard_limits
-        .max_value_bytes
-        .saturating_sub(1024)
-        .min(64 * 1024);
-    while split_keys.iter().map(|k| 4 + k.len()).sum::<usize>() > max_split_bytes
-        && split_keys.len() > 1
-    {
-        let next_cap = (split_keys.len() / 2).max(1);
-        downsample_dedup(&mut split_keys, next_cap);
-    }
-    if split_keys.iter().map(|k| 4 + k.len()).sum::<usize>() > max_split_bytes {
-        split_keys.clear();
-    }
-    Ok(split_keys)
-}
-
-pub(crate) fn validate_split_keys_in_index(id: LogicalIndexId, split_keys: &[Bytes]) -> Result<()> {
-    let serving = keys::serving_data_range(id);
-    if split_keys
-        .iter()
-        .any(|k| k.as_ref() <= serving.start() || k.as_ref() >= serving.end())
-        || split_keys.windows(2).any(|w| w[0] >= w[1])
-    {
-        return Err(corrupt());
-    }
-    Ok(())
-}
-
-#[derive(Clone, Copy)]
-enum RangeClearGuard {
-    StaleServing(WriteFence),
-    PublishedTransient,
-}
-
-async fn check_range_clear_guard<T: WriteTxn>(
-    txn: &mut WriteLogicalTxn<'_, T>,
-    index: &IndexManifest,
-    guard: RangeClearGuard,
-) -> Result<bool> {
-    let id = index.logical_index_id();
-    match guard {
-        RangeClearGuard::StaleServing(fence) => {
-            check_txn_fence(txn, index, StageFence::Write(fence)).await?;
-            Ok(true)
-        }
-        RangeClearGuard::PublishedTransient => Ok(check_non_building_manifest(
-            txn.get_for_update(LogicalKey::Manifest(id)).await?.as_ref(),
-            id,
-        )?
-        .is_some()),
-    }
-}
-
-/// Clears a logical key range via `transactional_clear_range` when supported or bounded
-/// point-delete pages otherwise, sharing [`lifecycle::prepare_range_clear_step`] with drop.
-async fn clear_index_range<B: Backend>(
+/// Clears serving KV keys (`0x01..0x05`) left by an earlier epoch before rewriting, via
+/// `transactional_clear_range` when supported or bounded point-delete pages otherwise,
+/// sharing [`lifecycle::prepare_range_clear_step`] with drop.
+pub(crate) async fn clear_stale_serving_data<B: Backend>(
     bulk: &mut BulkContext<'_, B>,
     index: &IndexManifest,
-    range: LogicalRange,
-    guard: RangeClearGuard,
-    op: Operation,
+    fence: WriteFence,
     budget: AdmissionBudget,
 ) -> Result<()> {
     let backend = bulk.backend();
@@ -1148,6 +753,7 @@ async fn clear_index_range<B: Backend>(
     } else {
         budget
     };
+    let range = LogicalRange::serving_data(index);
     let range_ref = &range;
     let mut cursor: Option<LogicalScanCursor> = None;
     loop {
@@ -1156,15 +762,12 @@ async fn clear_index_range<B: Backend>(
             bulk,
             backend.as_ref(),
             txn_budget,
-            op,
+            Operation::RunBulkBuild,
             UnknownCommit::Retry,
             |raw_boot| async move {
                 let mut txn =
                     WriteLogicalTxn::for_index(raw_boot.into_raw(), index, hard_limits, txn_budget);
-                if !check_range_clear_guard(&mut txn, index, guard).await? {
-                    txn.rollback().await;
-                    return Ok::<_, Error>((None, (false, None)));
-                }
+                check_txn_fence(&mut txn, index, fence).await?;
                 match lifecycle::prepare_range_clear_step(
                     &mut txn,
                     range_ref,
@@ -1195,24 +798,6 @@ async fn clear_index_range<B: Backend>(
         }
         cursor = next_cursor;
     }
-}
-
-/// Clears any serving KV keys (`0x01..0x05`) left by an earlier aborted epoch before rewriting.
-pub(crate) async fn clear_stale_serving_data<B: Backend>(
-    bulk: &mut BulkContext<'_, B>,
-    index: &IndexManifest,
-    fence: WriteFence,
-    budget: AdmissionBudget,
-) -> Result<()> {
-    clear_index_range(
-        bulk,
-        index,
-        LogicalRange::serving_data(index),
-        RangeClearGuard::StaleServing(fence),
-        Operation::RunBulkBuild,
-        budget,
-    )
-    .await
 }
 
 pub(super) fn split_into_chunks(
@@ -1278,15 +863,14 @@ pub(super) fn split_into_chunks(
 
 /// Authoritative in-flight fence check operating on `(IndexManifest, BuildState)`.
 ///
-/// Validates that `manifest_val` matches `expected` in `Building` lifecycle,
-/// `state_val` is a valid `BuildState` without terminal failure, and its phase,
-/// epoch, and `writer_token` satisfy `fence` (including split-key bounds during
-/// validation).
+/// Validates that `manifest_val` matches `expected` in `Building` lifecycle, `state_val`
+/// is a valid `BuildState` without terminal failure, and its epoch and `writer_token`
+/// still match `fence`.
 pub(crate) fn check_in_flight_fence<'a>(
     manifest_val: Option<&PersistentValue>,
     state_val: Option<&'a PersistentValue>,
     expected: &IndexManifest,
-    fence: StageFence,
+    fence: WriteFence,
 ) -> Result<&'a BuildState> {
     check_manifest_building_in_flight(manifest_val, expected)?;
     let state = match state_val {
@@ -1297,28 +881,8 @@ pub(crate) fn check_in_flight_fence<'a>(
     if let Some(kind) = state.failure {
         return Err(Error::new(kind));
     }
-    match fence {
-        StageFence::Write(wf) => {
-            if state.phase == BuildPhase::Validating
-                || state.epoch != wf.epoch
-                || state.writer_token != wf.owner
-                || wf.owner == [0; 32]
-            {
-                return Err(Error::new(ErrorKind::BulkBuildSuperseded));
-            }
-        }
-        StageFence::Validate { epoch } => {
-            if state.phase != BuildPhase::Validating
-                || state.epoch != epoch
-                || state.writer_token != [0; 32]
-            {
-                return Err(Error::new(ErrorKind::BulkBuildSuperseded));
-            }
-            validate_split_keys_in_index(
-                expected.logical_index_id(),
-                &state.validation_split_keys,
-            )?;
-        }
+    if state.epoch != fence.epoch || state.writer_token != fence.owner {
+        return Err(Error::new(ErrorKind::BulkBuildSuperseded));
     }
     Ok(state)
 }
@@ -1327,7 +891,7 @@ pub(crate) fn check_in_flight_fence<'a>(
 pub(crate) async fn check_txn_fence<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
     expected: &IndexManifest,
-    fence: StageFence,
+    fence: WriteFence,
 ) -> Result<BuildState> {
     let id = expected.logical_index_id();
     let m = txn.get_for_update(LogicalKey::Manifest(id)).await?;
@@ -1335,36 +899,16 @@ pub(crate) async fn check_txn_fence<T: WriteTxn>(
     Ok(check_in_flight_fence(m.as_ref(), s.as_ref(), expected, fence)?.clone())
 }
 
-/// Opens a bootstrap `ReadLogicalTxn` and verifies `(Manifest, BuildState)` satisfy `fence` in the same snapshot.
-pub(crate) async fn open_fenced_read<'a, B: Backend>(
-    backend: &'a B,
-    expected: &IndexManifest,
-    fence: StageFence,
-) -> Result<ReadLogicalTxn<'static, B::ReadTxn<'a>>> {
-    let id = expected.logical_index_id();
-    let mut rtxn = ReadLogicalTxn::bootstrap(backend.begin_read().await?);
-    let fetched = rtxn
-        .batch_get(vec![LogicalKey::Manifest(id), LogicalKey::BuildState(id)])
-        .await?;
-    if fetched.len() != 2 {
-        return Err(Error::new(ErrorKind::Backend));
-    }
-    check_in_flight_fence(fetched[0].as_ref(), fetched[1].as_ref(), expected, fence)?;
-    Ok(rtxn)
-}
-
+/// Seals the claimed epoch's inventory and moves `BuildState` to `Loaded` (idempotent).
 pub(crate) async fn seal_loaded<B: Backend>(
     bulk: &mut BulkContext<'_, B>,
     index: &IndexManifest,
     fence: WriteFence,
     summary: SealedSummary,
-    validation_split_keys: Vec<Bytes>,
 ) -> Result<()> {
     let id = index.logical_index_id();
-    validate_split_keys_in_index(id, &validation_split_keys)?;
     let backend = bulk.backend();
     let budget = backend.admission_budget();
-    let split_ref = &validation_split_keys;
 
     retry_ctx_write(
         bulk,
@@ -1373,24 +917,17 @@ pub(crate) async fn seal_loaded<B: Backend>(
         Operation::RunBulkBuild,
         UnknownCommit::Retry,
         |mut txn| async move {
-            let cur = check_txn_fence(&mut txn, index, StageFence::Write(fence)).await?;
-            if cur.phase == BuildPhase::Loaded
-                && cur.epoch == fence.epoch
-                && cur.total_entries == summary.entries
-                && cur.expected_kv_lthash == summary.expected_kv_lthash
-            {
+            let cur = check_txn_fence(&mut txn, index, fence).await?;
+            if cur.phase == BuildPhase::Loaded && cur.total_entries == summary.entries {
                 txn.rollback().await;
                 return Ok((None, ()));
             }
-
             let next = BuildState {
                 phase: BuildPhase::Loaded,
                 total_entries: summary.entries,
                 total_records: summary.records,
                 trees: summary.trees,
                 partitions: summary.partitions,
-                expected_kv_lthash: summary.expected_kv_lthash,
-                validation_split_keys: split_ref.clone(),
                 ..cur
             };
             txn.put(
@@ -1450,11 +987,7 @@ pub(crate) async fn record_failure<B: Backend>(
             };
             let superseded = current.failure.is_some()
                 || current.epoch != expected_epoch
-                || worker_fence.is_some_and(|f| {
-                    current.phase == BuildPhase::Validating
-                        || current.writer_token != f.owner
-                        || f.owner == [0; 32]
-                });
+                || worker_fence.is_some_and(|f| current.writer_token != f.owner);
             if superseded {
                 txn.rollback().await;
                 return Ok((None, ()));
@@ -1479,340 +1012,10 @@ pub(crate) async fn record_failure<B: Backend>(
     }
 }
 
-/// Verifies no collaborative `BuildUnit` in `[0x06..0x07)` still holds an unexpired lease so
-/// shared-filesystem workspace removal cannot delete scratch directories under an active peer.
-async fn ensure_no_active_build_unit_leases<T: crate::storage::backend::ReadOps>(
-    txn: &mut ReadLogicalTxn<'_, T>,
-    id: LogicalIndexId,
-) -> Result<()> {
-    let now = now_ms()?;
-    let range = LogicalRange::build_units_all(id);
-    let mut cursor = None;
-    loop {
-        let page = txn
-            .scan(
-                &range,
-                cursor.as_ref(),
-                ScanLimits {
-                    item_limit: 260,
-                    byte_limit: 256 * 1024,
-                },
-            )
-            .await?;
-        for item in page.items() {
-            let PersistentValue::BuildUnit(u) = item.value() else {
-                return Err(corrupt());
-            };
-            if u.is_active_lease(now) {
-                return Err(Error::new(ErrorKind::BulkBuildBusy));
-            }
-        }
-        cursor = page.into_next_cursor();
-        if cursor.is_none() {
-            return Ok(());
-        }
-    }
-}
-
-/// Validates that `Manifest(id)` is non-`Building` (or absent) and matches `id`.
-fn check_non_building_manifest(
-    value: Option<&PersistentValue>,
-    id: LogicalIndexId,
-) -> Result<Option<IndexManifest>> {
-    match value {
-        None => Ok(None),
-        Some(PersistentValue::IndexManifest(m)) if m.logical_index_id() == id => {
-            if m.lifecycle() == IndexLifecycle::Building {
-                return Err(Error::invalid_argument());
-            }
-            Ok((m.lifecycle() == IndexLifecycle::Active).then(|| m.as_ref().clone()))
-        }
-        _ => Err(corrupt()),
-    }
-}
-
-pub(super) fn expect_workspace(value: Option<PersistentValue>) -> Result<Option<BuildWorkspace>> {
-    match value {
-        None => Ok(None),
-        Some(PersistentValue::BuildWorkspace(w)) => Ok(Some(w)),
-        _ => Err(corrupt()),
-    }
-}
-
-/// Reclaims generated child directories under exclusive `.ktann-build-lock` and removes
-/// transient post-publication metadata once no collaborative peer holds an active unit lease.
-pub(crate) async fn cleanup<B: Backend>(
-    context: &mut OperationContext<B>,
-    id: LogicalIndexId,
-    retry: RetryPolicy,
-) -> Result<()> {
-    let mut bulk = BulkContext::new(context, retry);
-    cleanup_with_bulk(&mut bulk, id).await
-}
-
-pub(crate) async fn cleanup_with_bulk<B: Backend>(
-    bulk: &mut BulkContext<'_, B>,
-    id: LogicalIndexId,
-) -> Result<()> {
-    let backend = bulk.backend();
-    let retry = bulk.retry();
-    let (active_manifest, state_opt, has_build_metadata) =
-        retry_read(bulk.options(), retry, || {
-            let backend = Arc::clone(&backend);
-            async move {
-                let mut snapshot = ReadLogicalTxn::bootstrap(backend.begin_read().await?);
-                let manifest_val = snapshot.get(LogicalKey::Manifest(id)).await?;
-                let active_manifest = check_non_building_manifest(manifest_val.as_ref(), id)?;
-                let state = expect_workspace(snapshot.get(LogicalKey::BuildWorkspace(id)).await?)?;
-                let has_build_metadata = if active_manifest.is_some() {
-                    let range = LogicalRange::build_metadata_all(id);
-                    !snapshot
-                        .scan(
-                            &range,
-                            None,
-                            ScanLimits {
-                                item_limit: 1,
-                                byte_limit: 4096,
-                            },
-                        )
-                        .await?
-                        .items()
-                        .is_empty()
-                } else {
-                    false
-                };
-                Ok((active_manifest, state, has_build_metadata))
-            }
-        })
-        .await?;
-
-    if let Some(state) = state_opt {
-        let collab = state.collaborative;
-        let lock = {
-            let mut lock_attempts = 0;
-            loop {
-                let root_c = state.root.clone();
-                match bulk.blocking(move || lock_root(&root_c, true)).await {
-                    Ok(file) => break Arc::new(file),
-                    Err(e)
-                        if e.kind() == ErrorKind::BulkBuildBusy
-                            && collab
-                            && !retry.would_exhaust(lock_attempts) =>
-                    {
-                        retry.wait(lock_attempts).await;
-                        lock_attempts += 1;
-                    }
-                    Err(e) => return Err(e),
-                }
-            }
-        };
-
-        let state_ref = &state;
-        // Under the exclusive root lock, confirm in one read snapshot that the index is
-        // non-Building, no collaborative peer holds an unexpired `BuildUnit` lease, and
-        // `BuildWorkspace` still matches `state` before touching disk.
-        let workspace_present = retry_read(bulk.options(), retry, || {
-            let backend = Arc::clone(&backend);
-            async move {
-                let mut snapshot = ReadLogicalTxn::bootstrap(backend.begin_read().await?);
-                let manifest_val = snapshot.get(LogicalKey::Manifest(id)).await?;
-                check_non_building_manifest(manifest_val.as_ref(), id)?;
-                if collab {
-                    ensure_no_active_build_unit_leases(&mut snapshot, id).await?;
-                }
-                match expect_workspace(snapshot.get(LogicalKey::BuildWorkspace(id)).await?)? {
-                    None => Ok(false),
-                    Some(w) if &w == state_ref => Ok(true),
-                    Some(_) => Err(corrupt()),
-                }
-            }
-        })
-        .await?;
-
-        if workspace_present {
-            // Execute recursive filesystem removal and parent-directory fsync outside any backend
-            // transaction so large workspaces or shared mounts never stall or time out KV txns.
-            let path = state.directory();
-            let guard = Arc::clone(&lock);
-            bulk.blocking(move || {
-                let _lock = guard;
-                if let Err(e) = fs::remove_dir_all(&path)
-                    && e.kind() != std::io::ErrorKind::NotFound
-                {
-                    return Err(io(e));
-                }
-                crate::bulk::files::sync_parent_dir(&path)
-            })
-            .await?;
-
-            let budget = backend.admission_budget();
-            retry_ctx_write(
-                bulk,
-                backend.as_ref(),
-                budget,
-                Operation::CleanupBulkBuild,
-                UnknownCommit::Retry,
-                |mut txn| async move {
-                    let manifest_val = txn.get_for_update(LogicalKey::Manifest(id)).await?;
-                    check_non_building_manifest(manifest_val.as_ref(), id)?;
-                    let key = LogicalKey::BuildWorkspace(id);
-                    match expect_workspace(txn.get_for_update(key.clone()).await?)? {
-                        None => {
-                            txn.rollback().await;
-                            return Ok((None, ()));
-                        }
-                        Some(w) if &w == state_ref => {}
-                        Some(_) => return Err(corrupt()),
-                    }
-                    txn.delete(key).await?;
-                    Ok((Some(txn), ()))
-                },
-            )
-            .await?;
-        }
-
-        drop(lock);
-    }
-
-    if let Some(active) = &active_manifest
-        && has_build_metadata
-    {
-        let budget = bulk.backend().admission_budget();
-        clear_index_range(
-            bulk,
-            active,
-            LogicalRange::transient_build_state(active),
-            RangeClearGuard::PublishedTransient,
-            Operation::CleanupBulkBuild,
-            budget,
-        )
-        .await?;
-    }
-    Ok(())
-}
-
 pub(crate) fn io(e: std::io::Error) -> Error {
     Error::with_source(ErrorKind::Other, e)
 }
 
 pub(crate) fn corrupt() -> Error {
     Error::new(ErrorKind::Corruption)
-}
-
-/// Visits a bounded page of namespace `BuildWorkspace` cleanup records.
-pub(crate) async fn cleanup_pending<B: Backend>(
-    context: &mut OperationContext<B>,
-    maximum: usize,
-    after: Option<LogicalIndexId>,
-    retry: RetryPolicy,
-) -> Result<crate::api::BulkCleanupPage> {
-    if maximum == 0 || maximum > 1000 {
-        return Err(Error::invalid_argument());
-    }
-    let mut bulk = BulkContext::new(context, retry);
-    let backend = bulk.backend();
-    let (ids, has_more) = {
-        let mut rtxn = ReadLogicalTxn::bootstrap(backend.begin_read().await?);
-        let ws_range = LogicalRange::build_workspaces(after);
-        let ws_page = rtxn
-            .scan(
-                &ws_range,
-                None,
-                ScanLimits {
-                    item_limit: maximum,
-                    byte_limit: 1024 * 1024,
-                },
-            )
-            .await?;
-        let mut ids = Vec::with_capacity(ws_page.items().len());
-        for item in ws_page.items() {
-            match *item.key() {
-                LogicalKey::BuildWorkspace(id) => ids.push(id),
-                _ => return Err(corrupt()),
-            }
-        }
-        (ids, ws_page.next_cursor().is_some())
-    };
-
-    let next = if has_more { ids.last().copied() } else { None };
-    let mut result = crate::api::BulkCleanupPage {
-        reclaimed: 0,
-        pending: 0,
-        next,
-    };
-    for id in ids {
-        bulk.checkpoint()?;
-        let mut read = ReadLogicalTxn::bootstrap(backend.begin_read().await?);
-        let manifest_val = read.get(LogicalKey::Manifest(id)).await?;
-        drop(read);
-        match check_non_building_manifest(manifest_val.as_ref(), id) {
-            Err(e) if e.kind() == ErrorKind::InvalidArgument => {
-                result.pending += 1;
-                continue;
-            }
-            Err(e) => return Err(e),
-            Ok(_) => {}
-        }
-        match cleanup_with_bulk(&mut bulk, id).await {
-            Ok(()) => result.reclaimed += 1,
-            Err(e) if e.kind() == ErrorKind::BulkBuildBusy => result.pending += 1,
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(result)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::api::{DataType, Value};
-    use crate::bulk::sharded::TreePlanEntry;
-    use crate::storage::keys::TreeKey;
-
-    #[test]
-    fn build_validation_split_keys_uses_exact_leaf_counts_and_minimal_prefixes() {
-        let index_id = LogicalIndexId::new(7).unwrap();
-        let plan = ShardPlan {
-            id_bounds: (*b"amz")
-                .into_iter()
-                .map(|c| Bytes::from(vec![c; 128]))
-                .collect(),
-            heavy_trees: Vec::new(),
-            light_shard_start: 0,
-            light_shard_count: 1,
-            total_shards: 1,
-            target_shard_rows: 16_384,
-        };
-        let leaf_plan = LeafPlan {
-            scatter_records: 1_000_000,
-            tree_buckets: 2,
-            assigned: Vec::new(),
-            trees: [(0, 1_i64, 1_000_u64), (1, 2, 3_000)]
-                .into_iter()
-                .map(|(tree_bucket, v, total_leaves)| TreePlanEntry {
-                    tree_bucket,
-                    tree_key: TreeKey::encode(&[DataType::I64], &[Value::I64(v)]).unwrap(),
-                    total_leaves,
-                })
-                .collect(),
-        };
-        let splits = build_validation_split_keys(
-            index_id,
-            &plan,
-            &leaf_plan,
-            1_000_000,
-            HardLimits {
-                max_key_bytes: 4096,
-                max_value_bytes: 100 * 1024,
-            },
-        )
-        .unwrap();
-        assert!(splits.len() >= 10 && splits[0].len() <= 16);
-        validate_split_keys_in_index(index_id, &splits).unwrap();
-        let part_splits = splits
-            .iter()
-            .filter(|k| k.len() >= 10 && k[9] == 0x04)
-            .count();
-        assert!(part_splits >= 6, "part_splits={part_splits}");
-    }
 }

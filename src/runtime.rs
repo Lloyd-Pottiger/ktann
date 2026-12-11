@@ -223,27 +223,6 @@ impl<B: Backend> Runtime<B> {
         Ok(runtime)
     }
 
-    /// Visits a bounded page of workspace cleanup records, including orphaned
-    /// records whose index was aborted or dropped by another process. Continue
-    /// with the returned cursor, and retry pending work after workers stop.
-    pub async fn cleanup_bulk_builds(
-        &self,
-        maximum: usize,
-        after: Option<crate::api::LogicalIndexId>,
-    ) -> Result<crate::api::BulkCleanupPage> {
-        let (options, _drop_guard) = compute::drop_guarded_options(&OperationOptions::default());
-        let retry = lifecycle::RetryPolicy::from_config(self.config());
-        self.run_foreground(
-            Operation::CleanupBulkBuild,
-            None,
-            options,
-            move |mut context| async move {
-                bulk_worker::cleanup_pending(&mut context, maximum, after, retry).await
-            },
-        )
-        .await
-    }
-
     /// Returns the validated process-local configuration.
     #[must_use]
     pub fn config(&self) -> &RuntimeConfig {

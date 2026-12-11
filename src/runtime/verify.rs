@@ -539,14 +539,9 @@ async fn process_item<B: Backend>(
         (LogicalKey::MaintenanceHint { .. }, PersistentValue::MaintenanceHint) => {}
         // The Manifest was validated before the scan; namespace keys cannot
         // sort inside the index-owned range, and a successful typed decode
-        // always yields the key's value family. `BuildState` (`0x05`) is always
-        // deleted atomically on activation, while `BuildUnit` (`0x06`) keys may
-        // remain transiently on backends without `transactional_clear_range`
-        // until post-activation `cleanup()` reclaims them (e.g. collaborative
-        // builds, direct `publish()`, or a crash/tight-budget boundary between
-        // activation and cleanup).
+        // always yields the key's value family. `BuildState` (`0x05`) is
+        // deleted atomically on activation, so it is reported below.
         (LogicalKey::Manifest(_), _)
-        | (LogicalKey::BuildUnit { .. }, _)
         | (LogicalKey::IndexIdAllocator, _)
         | (LogicalKey::IndexNameDirectory(_), _) => {}
         _ => {

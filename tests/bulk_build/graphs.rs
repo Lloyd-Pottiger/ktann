@@ -9,7 +9,7 @@ use ktann::api::{
     Record, RoutingMode, SearchOptions, SearchRequest, UpsertResult, Value,
 };
 use ktann::bulk::InputSnapshot;
-use ktann::storage::backend::{Backend, ReadOps, ScanLimits, WriteTxn};
+use ktann::storage::backend::{Backend, ReadOps, ScanLimits};
 use ktann::storage::keys::{self, LogicalKey, TreeKey};
 use ktann_memory::MemoryBackend;
 
@@ -249,52 +249,6 @@ async fn graph_preparation_failure_is_terminal_hidden_and_identity_bound() {
         job.abort().await.unwrap();
         runtime.shutdown().await.unwrap();
     }
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn missing_graph_chunk_in_sealed_backend_fails_closed_before_publish() {
-    let dir = tempfile::tempdir().unwrap();
-    let memory = MemoryBackend::new();
-    let runtime = runtime(memory.clone());
-    let config = graph_bearing_config(Metric::L2);
-    let input = InputSnapshot::create(
-        &dir.path().join("source"),
-        config,
-        1 << 20,
-        (0..GRAPH_RECORDS).map(|id| Ok(record(id))),
-    )
-    .unwrap();
-    let job = runtime
-        .start_bulk_build(
-            "graph",
-            &input,
-            construction_options().with_refinement_rounds(0).unwrap(),
-        )
-        .await
-        .unwrap();
-    let options = worker(&dir).with_validate_before_activate(true);
-    job.run_worker(options.clone()).await.unwrap();
-    let mut txn = memory.begin_write().await.unwrap();
-    let tree = TreeKey::encode(&[], &[]).unwrap();
-    txn.delete(Bytes::from(keys::graph_chunk_key(
-        job.logical_index_id(),
-        &tree,
-        PartitionKey::new(1).unwrap(),
-        0,
-    )))
-    .await
-    .unwrap();
-    txn.commit().await.unwrap();
-    assert_eq!(
-        job.complete(options).await.unwrap_err().kind(),
-        ErrorKind::Corruption
-    );
-    assert_eq!(
-        runtime.open_index("graph").await.unwrap_err().kind(),
-        ErrorKind::IndexBuilding
-    );
-    job.abort().await.unwrap();
-    runtime.shutdown().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

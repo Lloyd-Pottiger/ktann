@@ -51,15 +51,7 @@
 //!                       u64 sample_items, u8 refinement_rounds,
 //!                       u8 phase, u64 epoch, bytes32 writer_token,
 //!                       u8 failure, u64 total_records,
-//!                       u64 total_entries, u64 trees, u64 partitions,
-//!                       u8 expected_kv_lthash_tag (0=None, 1=Some),
-//!                       [bytes64 expected_kv_lthash],
-//!                       sized16<sized<u8 split_key>>
-//! 0f BuildWorkspace     sized<u8 root>, bytes32 token, u8 collaborative
-//! 10 BuildUnit          u8 state (0=Leased, 1=Complete), u64 epoch,
-//!                       bytes32 owner, u64 expires_ms [, u64 records,
-//!                       u64 kv_count, u64 aux_count, bytes64 kv_lthash,
-//!                       bytes64 aux_lthash, bytes64 aux2_lthash]
+//!                       u64 total_entries, u64 trees, u64 partitions
 //! 12 GraphDescriptor    u32 nodes, u64 bytes,
 //!                       bytes16 binding, bytes16 checksum
 //! 13 GraphChunk         sized<u8>
@@ -105,16 +97,7 @@ mod manifest;
 mod record;
 pub(crate) mod source;
 mod synopsis;
-mod unit;
 mod wire;
-#[cfg(any(test, feature = "test-support"))]
-pub use graph::MAX_GRAPH_VALUE_BYTES;
-pub use graph::{
-    GRAPH_CHUNK_BYTES, GRAPH_MIN_NODES, GraphChunk, GraphDescriptor, MAX_GRAPH_NODES,
-    eligible_for_persisted_graph, graph_drift_soft,
-};
-mod workspace;
-
 #[doc(inline)]
 pub use authority::{
     CHILD_DELTA_WINDOW, ChildDelta, LeafCounter, LeafCounterDelta, LeafHeader, PartitionCentroid,
@@ -124,7 +107,6 @@ pub use authority::{
 pub(crate) use authority::{
     child_code_digest_u128, child_entries_digest_u128, child_entry_digest_from_raw,
 };
-pub(crate) use build::MAX_SPLIT_KEYS;
 #[doc(inline)]
 pub use build::{BuildDescriptor, BuildPhase, BuildState};
 pub(crate) use data::TypedScalarRef;
@@ -132,6 +114,12 @@ pub(crate) use data::TypedScalarRef;
 pub(crate) use data::canonical_f64;
 #[doc(inline)]
 pub use entry::{ChildEntry, LeafCenterValue, LeafEntry};
+#[cfg(any(test, feature = "test-support"))]
+pub use graph::MAX_GRAPH_VALUE_BYTES;
+pub use graph::{
+    GRAPH_CHUNK_BYTES, GRAPH_MIN_NODES, GraphChunk, GraphDescriptor, MAX_GRAPH_NODES,
+    eligible_for_persisted_graph, graph_drift_soft,
+};
 #[doc(inline)]
 pub use manifest::{
     BloomParameters, IndexIdAllocator, IndexLifecycle, IndexManifest, IndexNameEntry,
@@ -141,8 +129,6 @@ pub use record::{OpaquePayload, RecordLocation, VectorRecord};
 pub(crate) use synopsis::{FieldExtrema, append_bloom_probes};
 #[doc(inline)]
 pub use synopsis::{FieldSynopsis, PartitionSynopsis};
-pub use unit::BuildUnit;
-pub use workspace::BuildWorkspace;
 
 use wire::{Decoder, Encoder};
 
@@ -187,8 +173,6 @@ const TAG_LEAF_ENTRY: u8 = 0x0a;
 const TAG_PARTITION_SYNOPSIS: u8 = 0x0b;
 const TAG_LEAF_CENTER: u8 = 0x0c;
 const TAG_BUILD_STATE: u8 = 0x0d;
-const TAG_BUILD_WORKSPACE: u8 = 0x0f;
-const TAG_BUILD_UNIT: u8 = 0x10;
 const TAG_GRAPH_DESCRIPTOR: u8 = 0x12;
 const TAG_GRAPH_CHUNK: u8 = 0x13;
 const TAG_CHILD_DELTA: u8 = 0x15;
@@ -204,10 +188,6 @@ pub enum ValueKind {
     GraphChunk,
     /// Unified Bulk Build request identity, phase, fence, and sealed inventory.
     BuildState,
-    /// Bulk Build workspace ownership metadata.
-    BuildWorkspace,
-    /// Per-unit Bulk Build lease and digest record.
-    BuildUnit,
     /// The namespace Logical Index ID allocator.
     IndexIdAllocator,
     /// An Index Name to Logical Index ID mapping.
@@ -248,8 +228,6 @@ impl ValueKind {
             Self::GraphDescriptor => Some(TAG_GRAPH_DESCRIPTOR),
             Self::GraphChunk => Some(TAG_GRAPH_CHUNK),
             Self::BuildState => Some(TAG_BUILD_STATE),
-            Self::BuildWorkspace => Some(TAG_BUILD_WORKSPACE),
-            Self::BuildUnit => Some(TAG_BUILD_UNIT),
             Self::IndexIdAllocator => Some(TAG_INDEX_ID_ALLOCATOR),
             Self::IndexNameEntry => Some(TAG_INDEX_NAME_ENTRY),
             Self::IndexManifest => Some(TAG_INDEX_MANIFEST),
@@ -281,10 +259,6 @@ pub enum PersistentValue {
     GraphChunk(GraphChunk),
     /// Unified Bulk Build request identity, phase, fence, and sealed inventory.
     BuildState(Box<BuildState>),
-    /// Bulk Build workspace ownership metadata.
-    BuildWorkspace(BuildWorkspace),
-    /// Per-unit Bulk Build lease and digest record.
-    BuildUnit(Box<BuildUnit>),
     /// The namespace Logical Index ID allocator.
     IndexIdAllocator(IndexIdAllocator),
     /// An Index Name directory mapping.
@@ -327,8 +301,6 @@ impl PersistentValue {
             Self::GraphDescriptor(_) => ValueKind::GraphDescriptor,
             Self::GraphChunk(_) => ValueKind::GraphChunk,
             Self::BuildState(_) => ValueKind::BuildState,
-            Self::BuildWorkspace(_) => ValueKind::BuildWorkspace,
-            Self::BuildUnit(_) => ValueKind::BuildUnit,
             Self::IndexIdAllocator(_) => ValueKind::IndexIdAllocator,
             Self::IndexNameEntry(_) => ValueKind::IndexNameEntry,
             Self::IndexManifest(_) => ValueKind::IndexManifest,
@@ -416,8 +388,6 @@ impl<'a> ValueCodec<'a> {
             }
             PersistentValue::GraphChunk(value) => graph::encode_chunk(&mut encoder, value)?,
             PersistentValue::BuildState(value) => build::encode(&mut encoder, value)?,
-            PersistentValue::BuildWorkspace(value) => workspace::encode(&mut encoder, value)?,
-            PersistentValue::BuildUnit(value) => unit::encode(&mut encoder, value)?,
             PersistentValue::IndexIdAllocator(value) => {
                 manifest::encode_index_id_allocator(&mut encoder, *value);
             }
@@ -563,12 +533,6 @@ impl<'a> ValueCodec<'a> {
         let value = match expected {
             ValueKind::BuildState => {
                 PersistentValue::BuildState(Box::new(build::decode(&mut decoder)?))
-            }
-            ValueKind::BuildWorkspace => {
-                PersistentValue::BuildWorkspace(workspace::decode(&mut decoder)?)
-            }
-            ValueKind::BuildUnit => {
-                PersistentValue::BuildUnit(Box::new(unit::decode(&mut decoder)?))
             }
             ValueKind::GraphDescriptor => {
                 PersistentValue::GraphDescriptor(graph::decode_descriptor(&mut decoder)?)
@@ -810,8 +774,6 @@ const fn value_kind_for_key(key: &LogicalKey) -> ValueKind {
         LogicalKey::IndexNameDirectory(_) => ValueKind::IndexNameEntry,
         LogicalKey::Manifest(_) => ValueKind::IndexManifest,
         LogicalKey::BuildState(_) => ValueKind::BuildState,
-        LogicalKey::BuildWorkspace(_) => ValueKind::BuildWorkspace,
-        LogicalKey::BuildUnit { .. } => ValueKind::BuildUnit,
         LogicalKey::Record { .. } => ValueKind::VectorRecord,
         LogicalKey::Location { .. } => ValueKind::RecordLocation,
         LogicalKey::Payload { .. } => ValueKind::OpaquePayload,

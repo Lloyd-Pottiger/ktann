@@ -33,10 +33,7 @@ use crate::storage::values::{
 
 use super::clustering::{self, DistScalar, dispatch_clustering_metric, max_abs_finite};
 use super::digest::LtHash;
-use super::files::{
-    SegmentFileReader, corrupt, io_error, make_temp_path, read_at_exact, sync_parent_dir,
-    write_temp_file_with_sync,
-};
+use super::files::{SegmentFileReader, corrupt, io_error, read_at_exact, write_scratch_file};
 use super::graphs::{GraphMemoryBudget, build_internal_graph};
 use super::input::InputSnapshot;
 use super::lock_mutex;
@@ -142,12 +139,15 @@ impl QuotaState {
     }
 }
 
-/// Tracks in-process simultaneous and cumulative workspace scratch bytes against
-/// `scratch_bytes`, reserving temporary-file bytes before writing and updating
-/// live totals in `O(1)` on writes, overwrites/truncations, and removals.
+/// Tracks simultaneous and cumulative spill-scratch bytes against `scratch_bytes`,
+/// reserving each file's bytes before writing and updating live totals in `O(1)` on
+/// writes, overwrites, and removals.
+///
+/// Scratch files live in one process-private directory that no other attempt reads, so
+/// they are written in place without temporary renames or `fsync`; per-slice `xxh3_64`
+/// checksums still detect local media corruption when read back.
 pub(crate) struct ScratchQuota {
     limit: u64,
-    fsync: bool,
     state: Mutex<QuotaState>,
 }
 
@@ -155,20 +155,8 @@ impl ScratchQuota {
     pub(crate) fn new(limit: u64) -> Self {
         Self {
             limit,
-            fsync: true,
             state: Mutex::new(QuotaState::default()),
         }
-    }
-
-    /// Controls whether scratch writes invoke `sync_all` and `sync_parent_dir`.
-    ///
-    /// Defaults to `true` (required when collaborative peers share a workspace across
-    /// processes/hosts). Single-worker builds wipe prior epoch files on restart and can
-    /// disable scratch `fsync` to eliminate per-file filesystem sync stalls.
-    #[must_use]
-    pub(crate) fn with_fsync(mut self, enabled: bool) -> Self {
-        self.fsync = enabled;
-        self
     }
 
     fn lock_state(&self) -> std::sync::MutexGuard<'_, QuotaState> {
@@ -196,6 +184,8 @@ impl ScratchQuota {
         Ok(())
     }
 
+    /// Writes `path` (replacing any earlier file) through `write_fn`, which must produce
+    /// exactly `expected_bytes`, and returns the written length.
     pub(crate) fn write_exact(
         &self,
         path: &Path,
@@ -203,27 +193,10 @@ impl ScratchQuota {
         check: &dyn Fn() -> Result<()>,
         write_fn: impl FnOnce(&mut BufWriter<File>) -> Result<()>,
     ) -> Result<u64> {
-        self.write_exact_inner(path, expected_bytes, false, check, write_fn)?
-            .ok_or_else(corrupt)
-    }
-
-    fn write_exact_inner(
-        &self,
-        path: &Path,
-        expected_bytes: u64,
-        create_if_absent: bool,
-        check: &dyn Fn() -> Result<()>,
-        write_fn: impl FnOnce(&mut BufWriter<File>) -> Result<()>,
-    ) -> Result<Option<u64>> {
         check()?;
-        let temp_path = make_temp_path(path)?;
         {
             let mut st = self.lock_state();
-            let credit = if create_if_absent {
-                0
-            } else {
-                st.files.get(path).copied().unwrap_or(0)
-            };
+            let credit = st.files.get(path).copied().unwrap_or(0);
             let projected = st
                 .live_bytes()?
                 .saturating_sub(credit)
@@ -236,53 +209,22 @@ impl ScratchQuota {
                 .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
             st.peak = st.peak.max(projected);
         }
-
-        let actual = match write_temp_file_with_sync(&temp_path, self.fsync, write_fn) {
-            Ok(bytes) => bytes,
-            Err(err) => {
-                self.lock_state().reserved -= expected_bytes;
-                return Err(err);
-            }
-        };
-
-        let publish_res = {
-            let mut st = self.lock_state();
-            let res = check().and_then(|()| {
-                if create_if_absent {
-                    match fs::hard_link(&temp_path, path) {
-                        Ok(()) => Ok(true),
-                        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
-                        Err(e) => Err(io_error(e)),
-                    }
-                } else {
-                    fs::rename(&temp_path, path)
-                        .map_err(io_error)
-                        .map(|()| true)
-                }
-            });
-            st.reserved = st.reserved.saturating_sub(expected_bytes);
-            if matches!(res, Ok(true)) {
-                let prev = st.files.insert(path.to_path_buf(), actual).unwrap_or(0);
-                st.committed = st.committed.saturating_sub(prev).saturating_add(actual);
-                if let Ok(live) = st.live_bytes() {
-                    st.peak = st.peak.max(live);
-                }
-                st.written = st.written.saturating_add(actual);
-            }
-            res
-        };
-        if create_if_absent || !matches!(publish_res, Ok(true)) {
-            let _ = fs::remove_file(&temp_path);
+        let written = write_scratch_file(path, write_fn);
+        let mut st = self.lock_state();
+        st.reserved = st.reserved.saturating_sub(expected_bytes);
+        let prev = st.files.remove(path).unwrap_or(0);
+        st.committed = st.committed.saturating_sub(prev);
+        let actual = written?;
+        if actual != expected_bytes {
+            return Err(corrupt());
         }
-        match publish_res? {
-            true => {
-                if self.fsync {
-                    sync_parent_dir(path)?;
-                }
-                Ok(Some(actual))
-            }
-            false => Ok(None),
+        st.files.insert(path.to_path_buf(), actual);
+        st.committed = st.committed.saturating_add(actual);
+        if let Ok(live) = st.live_bytes() {
+            st.peak = st.peak.max(live);
         }
+        st.written = st.written.saturating_add(actual);
+        Ok(actual)
     }
 
     pub(crate) fn release_path(&self, path: &Path) {
@@ -1878,7 +1820,6 @@ fn refine_tree_leaves_flat(
 pub(crate) struct TreePlanEntry {
     pub tree_key: TreeKey,
     pub total_leaves: u64,
-    pub tree_bucket: u32,
 }
 
 /// Global leaf PartitionKey assignment for one shard's leaves.
@@ -1893,13 +1834,22 @@ pub(crate) struct AssignedLeafKey {
 #[derive(Clone)]
 pub(crate) struct LeafPlan {
     pub scatter_records: u64,
-    pub tree_buckets: u32,
     pub assigned: Vec<Vec<AssignedLeafKey>>,
     pub trees: Vec<TreePlanEntry>,
 }
 
-/// Encoded RecordLocation KV batch together with its KV and membership `LtHash` digests.
-pub(crate) type EncodedLocationBatch = (Vec<(Bytes, Bytes)>, LtHash, LtHash);
+impl LeafPlan {
+    /// Returns the `tree_id` of `tree_key`, if any leaf belongs to it.
+    pub(crate) fn tree_id(&self, tree_key: &TreeKey) -> Option<u32> {
+        self.trees
+            .binary_search_by(|t| t.tree_key.as_bytes().cmp(tree_key.as_bytes()))
+            .ok()
+            .and_then(|idx| u32::try_from(idx).ok())
+    }
+}
+
+/// Encoded Record-group KV batch together with its location membership `LtHash` digest.
+pub(crate) type EncodedLocationBatch = (Vec<(Bytes, Bytes)>, LtHash);
 
 /// One planned internal partition node with its exact advisory `parent_hint`.
 pub(crate) struct InternalNodePlan {
@@ -1910,16 +1860,15 @@ pub(crate) struct InternalNodePlan {
     pub children: Vec<(PartitionKey, TrainedCentroid)>,
 }
 
-type EncodedNodeBatch = (Vec<(Bytes, Bytes)>, LtHash, LtHash, LtHash);
+type EncodedNodeBatch = (Vec<(Bytes, Bytes)>, LtHash, LtHash);
 
 /// Assigns deterministic per-tree PartitionKeys across per-shard `TreeKey` iterators (`1` if
-/// single-leaf root, else `2 ..= 1 + total_leaves` per tree) and sizes `tree_buckets` from the
-/// actual distinct tree count (`1..=64`) with deterministic round-robin assignment so every
-/// bucket is populated whenever at least one tree exists.
+/// single-leaf root, else `2 ..= 1 + total_leaves` per tree, in shard order). `trees` is
+/// sorted by Tree Key bytes and indexed by `AssignedLeafKey::tree_id`.
 pub(crate) fn assign_leaf_partition_keys<'a, S, I>(
     shards: &'a [S],
     leaves_of: impl Fn(&'a S) -> I,
-) -> Result<(Vec<Vec<AssignedLeafKey>>, Vec<TreePlanEntry>, u32)>
+) -> Result<(Vec<Vec<AssignedLeafKey>>, Vec<TreePlanEntry>)>
 where
     I: IntoIterator<Item = &'a TreeKey>,
 {
@@ -1936,14 +1885,12 @@ where
         }
     }
 
-    let tree_buckets = tree_leaf_totals.len().clamp(1, 64) as u32;
     let mut trees = Vec::with_capacity(tree_leaf_totals.len());
     let mut tree_state: BTreeMap<&'a [u8], (u32, u64, u64)> = BTreeMap::new();
     for (idx, (raw, (tk, total))) in tree_leaf_totals.into_iter().enumerate() {
         let tree_id = u32::try_from(idx).map_err(|_| Error::new(ErrorKind::LimitExceeded))?;
         let cursor = if total == 1 { 1 } else { 2 };
         trees.push(TreePlanEntry {
-            tree_bucket: (idx % tree_buckets as usize) as u32,
             tree_key: tk.clone(),
             total_leaves: total,
         });
@@ -1967,28 +1914,25 @@ where
         }
         assigned.push(shard_keys);
     }
-    Ok((assigned, trees, tree_buckets))
+    Ok((assigned, trees))
 }
 
 /// Encoded outputs from one Coarse Shard's final leaves.
 pub(crate) struct EncodedLeafShard {
     pub records: u64,
     pub kvs: Vec<(Bytes, Bytes)>,
-    pub kv_lthash: LtHash,
     pub membership_lthash: LtHash,
     pub edge_def_lthash: LtHash,
 }
 
 /// Encodes all Leaf Partitions of one Coarse Shard into canonical KV bytes, expanding
-/// `PartitionSynopsis` inline and computing homomorphic membership, centroid, and optional
-/// KV digests. Steady-state Bulk Build leaves do not persist `LogicalKey::Centroid`.
+/// `PartitionSynopsis` inline and computing homomorphic membership and centroid digests. Steady-state Bulk Build leaves do not persist `LogicalKey::Centroid`.
 pub(crate) fn encode_leaf_shard(
     manifest: &IndexManifest,
     shard: &ShardState,
     assigned: &[AssignedLeafKey],
     parent_hints: &[Option<PartitionKey>],
     hard_limits: HardLimits,
-    compute_kv_lthash: bool,
     check: &(dyn Fn() -> Result<()> + Sync),
 ) -> Result<EncodedLeafShard> {
     if shard.leaves.len() != assigned.len() || assigned.len() != parent_hints.len() {
@@ -1999,7 +1943,7 @@ pub(crate) fn encode_leaf_shard(
     let index_id = manifest.logical_index_id();
     let codec = ValueCodec::for_index(manifest);
     let mut records = 0_u64;
-    let mut acc = KvAccumulator::new(compute_kv_lthash);
+    let mut acc = KvAccumulator::default();
     let mut membership_lthash = LtHash::ZERO;
     let mut edge_def_lthash = LtHash::ZERO;
 
@@ -2119,7 +2063,6 @@ pub(crate) fn encode_leaf_shard(
     Ok(EncodedLeafShard {
         records,
         kvs: acc.kvs,
-        kv_lthash: acc.kv_lthash,
         membership_lthash,
         edge_def_lthash,
     })
@@ -2136,7 +2079,6 @@ pub(crate) fn encode_record_group_bucket(
     id_refs: Vec<IdFrameEntry>,
     locations: Vec<(Bytes, TreeKey, PartitionKey)>,
     hard_limits: HardLimits,
-    compute_kv_lthash: bool,
     check: &(dyn Fn() -> Result<()> + Sync),
 ) -> Result<EncodedLocationBatch> {
     if id_refs.len() != locations.len()
@@ -2188,8 +2130,6 @@ pub(crate) fn encode_record_group_bucket(
 
     let mut acc = KvAccumulator {
         kvs: Vec::with_capacity(n * 3),
-        kv_lthash: LtHash::ZERO,
-        compute_kv_lthash,
     };
     for (rank, (id, tree_key, leaf)) in locations.into_iter().enumerate() {
         if rank.is_multiple_of(512) {
@@ -2211,14 +2151,13 @@ pub(crate) fn encode_record_group_bucket(
         }
     }
     debug_assert!(acc.kvs.windows(2).all(|w| w[0].0 < w[1].0));
-    Ok((acc.kvs, acc.kv_lthash, location_lthash))
+    Ok((acc.kvs, location_lthash))
 }
 
 /// Encoded upper-tree output (`TreeManifest` + internal partitions + local HNSW graphs).
 pub(crate) struct EncodedUpperTree {
     pub partitions: u64,
     pub kvs: Vec<(Bytes, Bytes)>,
-    pub kv_lthash: LtHash,
     pub edge_def_lthash: LtHash,
     pub edge_ref_lthash: LtHash,
 }
@@ -2234,147 +2173,330 @@ pub(crate) struct UpperTreePlan {
     pub leaf_parents: Vec<u64>,
 }
 
-/// Plans internal levels (`level >= 2`) and encodes `TreeManifest` for one tree with
-/// explicit partitioning parallelism.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "upper-tree planner binds manifest, kernel, tree key, leaf count, children, sampling, limits, parallelism, and cancellation"
-)]
-pub(crate) fn plan_upper_tree_with_parallelism(
+/// Internal-partition capacity and training parameters shared by every upper-tree planner.
+#[derive(Clone, Copy)]
+pub(crate) struct UpperTreeParams {
+    pub sample_items: usize,
+    pub min_internal: u64,
+    pub max_internal: usize,
+    pub parallelism: usize,
+}
+
+impl UpperTreeParams {
+    pub(crate) fn new(manifest: &IndexManifest, sample_items: usize, parallelism: usize) -> Self {
+        let config = manifest.config();
+        Self {
+            sample_items,
+            min_internal: u64::from(config.min_internal_partition_entries()),
+            max_internal: config.max_internal_partition_entries() as usize,
+            parallelism,
+        }
+    }
+}
+
+/// Encodes one Tree Manifest whose largest allocated Partition Key is `high_water`.
+fn encode_tree_manifest_kv(
     manifest: &IndexManifest,
-    kernel: &VectorKernel,
     tree_key: &TreeKey,
-    total_leaves: u64,
-    mut children: Vec<(PartitionKey, TrainedCentroid)>,
-    sample_items: usize,
     hard_limits: HardLimits,
-    parallelism: usize,
+    high_water: u64,
+) -> Result<(Bytes, Bytes)> {
+    encode_kv(
+        ValueCodec::for_index(manifest),
+        hard_limits,
+        LogicalKey::TreeManifest {
+            index: manifest.logical_index_id(),
+            tree_key: tree_key.clone(),
+        },
+        PersistentValue::TreeManifest(TreeManifest::new(PartitionKey::new(high_water)?)),
+    )
+}
+
+/// Groups `children` into level-`level` internal nodes by recursive balanced K-means, giving
+/// the nodes Partition Keys after `*high_water` in emission order. Never emits a root.
+fn group_level(
+    kernel: &VectorKernel,
+    params: UpperTreeParams,
+    children: Vec<(PartitionKey, TrainedCentroid)>,
+    level: u32,
+    high_water: &mut u64,
     check: &(dyn Fn() -> Result<()> + Sync),
-) -> Result<UpperTreePlan> {
-    check()?;
-    // `high_water` is the largest Partition Key allocated in this Tree Key.
-    let encode_tree_manifest = |high_water: u64| {
-        encode_kv(
-            ValueCodec::for_index(manifest),
-            hard_limits,
-            LogicalKey::TreeManifest {
-                index: manifest.logical_index_id(),
-                tree_key: tree_key.clone(),
-            },
-            PersistentValue::TreeManifest(TreeManifest::new(PartitionKey::new(high_water)?)),
-        )
-    };
-    if total_leaves == 1 {
-        return Ok(UpperTreePlan {
-            tree_manifest_kv: encode_tree_manifest(1)?,
-            internal_nodes: Vec::new(),
-            leaf_parents: Vec::new(),
+) -> Result<Vec<InternalNodePlan>> {
+    let mut tagged: Vec<(usize, (PartitionKey, TrainedCentroid))> =
+        children.into_iter().map(|item| (0, item)).collect();
+    // `partition_recursively` leaves every emitted group contiguous in `tagged`, in emission
+    // order, so groups report only their length and children move out without cloning.
+    let groups = partition_recursively(
+        kernel,
+        params.sample_items,
+        params.min_internal,
+        params.max_internal,
+        params.parallelism,
+        &mut tagged,
+        &|group| {
+            let centroid =
+                kernel.centroid_mean(group.iter().map(|(_, (_, c))| c.components()), 2)?;
+            Ok((centroid, group.len()))
+        },
+        check,
+    )?;
+    let mut rest = tagged.into_iter().map(|(_, item)| item);
+    let mut nodes = Vec::with_capacity(groups.len());
+    for (centroid, len) in groups {
+        *high_water = high_water
+            .checked_add(1)
+            .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
+        let children: Vec<_> = rest.by_ref().take(len).collect();
+        if children.len() != len {
+            return Err(corrupt());
+        }
+        nodes.push(InternalNodePlan {
+            partition: PartitionKey::new(*high_water)?,
+            level,
+            parent_hint: None,
+            centroid,
+            children,
         });
     }
+    Ok(nodes)
+}
 
-    let config = manifest.config();
-    let max_internal = config.max_internal_partition_entries() as usize;
-    let min_internal = u64::from(config.min_internal_partition_entries());
-
+/// Builds bottom-up internal levels from `level` until one root holds at most
+/// `max_internal` children. Returned nodes have no `parent_hint` yet.
+fn plan_levels(
+    kernel: &VectorKernel,
+    params: UpperTreeParams,
+    mut children: Vec<(PartitionKey, TrainedCentroid)>,
+    mut level: u32,
+    high_water: &mut u64,
+    check: &(dyn Fn() -> Result<()> + Sync),
+) -> Result<Vec<InternalNodePlan>> {
     children.sort_unstable_by_key(|(pk, _)| *pk);
-    let mut high_water = 1 + total_leaves;
-    let mut level = 2_u32;
-    let mut internal_nodes: Vec<InternalNodePlan> = Vec::new();
-
+    let mut nodes = Vec::new();
     loop {
         check()?;
-        if children.len() <= max_internal {
+        if children.len() <= params.max_internal {
             let centroid = kernel.centroid_mean(children.iter().map(|(_, c)| c.components()), 2)?;
-            internal_nodes.push(InternalNodePlan {
+            nodes.push(InternalNodePlan {
                 partition: PartitionKey::ROOT,
                 level,
                 parent_hint: None,
                 centroid,
                 children,
             });
-            break;
+            return Ok(nodes);
         }
-        let mut tagged: Vec<(usize, (PartitionKey, TrainedCentroid))> =
-            children.into_iter().map(|item| (0, item)).collect();
-        let groups = partition_recursively(
-            kernel,
-            sample_items,
-            min_internal,
-            max_internal,
-            parallelism,
-            &mut tagged,
-            &|group| {
-                let owned: Vec<_> = group.iter().map(|(_, item)| item.clone()).collect();
-                let centroid =
-                    kernel.centroid_mean(owned.iter().map(|(_, c)| c.components()), 2)?;
-                Ok((centroid, owned))
-            },
-            check,
-        )?;
-        let mut next_level_children = Vec::with_capacity(groups.len());
-        for (centroid, owned) in groups {
-            high_water = high_water
-                .checked_add(1)
-                .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
-            let pk = PartitionKey::new(high_water)?;
-            next_level_children.push((pk, centroid.clone()));
-            internal_nodes.push(InternalNodePlan {
-                partition: pk,
-                level,
-                parent_hint: None,
-                centroid,
-                children: owned,
-            });
-        }
-        next_level_children.sort_unstable_by_key(|(pk, _)| *pk);
-        children = next_level_children;
+        let level_nodes = group_level(kernel, params, children, level, high_water, check)?;
+        // Node keys are allocated in ascending order, so the next level's input stays sorted.
+        children = level_nodes
+            .iter()
+            .map(|node| (node.partition, node.centroid.clone()))
+            .collect();
+        nodes.extend(level_nodes);
         level = level
             .checked_add(1)
             .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
     }
+}
 
-    // Populate exact `parent_hint` for every non-root internal node and, on
-    // 3+-level trees (`total_leaves > max_internal`), for every leaf.
-    let mut leaf_parents = if total_leaves as usize > max_internal {
-        vec![0_u64; total_leaves as usize]
+/// Sets every non-root node's exact `parent_hint`, sorts `nodes` by Partition Key, and
+/// returns the parent of each child of the lowest planned level.
+fn link_parents(nodes: &mut [InternalNodePlan]) -> Result<HashMap<PartitionKey, PartitionKey>> {
+    let mut parents: HashMap<PartitionKey, PartitionKey> = HashMap::new();
+    for node in nodes.iter() {
+        for &(child_pk, _) in &node.children {
+            parents.insert(child_pk, node.partition);
+        }
+    }
+    for node in nodes.iter_mut() {
+        if node.partition != PartitionKey::ROOT {
+            node.parent_hint = Some(*parents.get(&node.partition).ok_or_else(corrupt)?);
+        }
+    }
+    nodes.sort_unstable_by_key(|node| node.partition);
+    let first_level = nodes.iter().map(|n| n.level).min().ok_or_else(corrupt)?;
+    parents.retain(|_, parent| {
+        nodes
+            .binary_search_by_key(parent, |n| n.partition)
+            .is_ok_and(|i| nodes[i].level == first_level)
+    });
+    Ok(parents)
+}
+
+/// Plans internal levels (`level >= 2`) over all of one tree's leaves held in memory and
+/// encodes its `TreeManifest`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "upper-tree planner binds manifest, kernel, tree key, leaf count or high water, children, capacity parameters, limits, and cancellation"
+)]
+pub(crate) fn plan_upper_tree_with_parallelism(
+    manifest: &IndexManifest,
+    kernel: &VectorKernel,
+    tree_key: &TreeKey,
+    total_leaves: u64,
+    children: Vec<(PartitionKey, TrainedCentroid)>,
+    params: UpperTreeParams,
+    hard_limits: HardLimits,
+    check: &(dyn Fn() -> Result<()> + Sync),
+) -> Result<UpperTreePlan> {
+    check()?;
+    if total_leaves == 1 {
+        return Ok(UpperTreePlan {
+            tree_manifest_kv: encode_tree_manifest_kv(manifest, tree_key, hard_limits, 1)?,
+            internal_nodes: Vec::new(),
+            leaf_parents: Vec::new(),
+        });
+    }
+    let mut high_water = 1 + total_leaves;
+    let mut internal_nodes = plan_levels(kernel, params, children, 2, &mut high_water, check)?;
+    let leaf_parent_map = link_parents(&mut internal_nodes)?;
+    // Two-level trees need no map: every leaf's parent is the root.
+    let leaf_parents = if total_leaves as usize > params.max_internal {
+        leaf_parent_vec(total_leaves, &leaf_parent_map)?
     } else {
         Vec::new()
     };
-    let mut internal_parents: HashMap<PartitionKey, PartitionKey> =
-        HashMap::with_capacity(internal_nodes.len());
-    for node in &internal_nodes {
-        if node.level == 2 {
-            if !leaf_parents.is_empty() {
-                for &(leaf_pk, _) in &node.children {
-                    let slot = usize::try_from(leaf_pk.get().checked_sub(2).ok_or_else(corrupt)?)
-                        .map_err(|_| corrupt())?;
-                    *leaf_parents.get_mut(slot).ok_or_else(corrupt)? = node.partition.get();
-                }
-            }
-        } else {
-            for &(child_pk, _) in &node.children {
-                internal_parents.insert(child_pk, node.partition);
-            }
-        }
-    }
-    for node in &mut internal_nodes {
-        if node.partition != PartitionKey::ROOT {
-            node.parent_hint = Some(*internal_parents.get(&node.partition).ok_or_else(corrupt)?);
-        }
-    }
-
-    internal_nodes.sort_unstable_by_key(|node| node.partition);
     Ok(UpperTreePlan {
-        tree_manifest_kv: encode_tree_manifest(high_water)?,
+        tree_manifest_kv: encode_tree_manifest_kv(manifest, tree_key, hard_limits, high_water)?,
         internal_nodes,
         leaf_parents,
     })
 }
 
+/// Dense per-leaf parent array indexed by `leaf_pk - 2` for leaves `2..=1 + total_leaves`.
+fn leaf_parent_vec(
+    total_leaves: u64,
+    parents: &HashMap<PartitionKey, PartitionKey>,
+) -> Result<Vec<u64>> {
+    let mut out = vec![0_u64; usize::try_from(total_leaves).map_err(|_| corrupt())?];
+    for (leaf, parent) in parents {
+        let slot = usize::try_from(leaf.get().checked_sub(2).ok_or_else(corrupt)?)
+            .map_err(|_| corrupt())?;
+        *out.get_mut(slot).ok_or_else(corrupt)? = parent.get();
+    }
+    if out.contains(&0) {
+        return Err(corrupt());
+    }
+    Ok(out)
+}
+
+/// One level-2 node of a shard-grouped upper tree, kept without its children's centroids
+/// until it is encoded.
+pub(crate) struct Level2Node {
+    pub partition: PartitionKey,
+    pub centroid: TrainedCentroid,
+    pub children: Vec<PartitionKey>,
+}
+
+/// Plans the level-2 nodes over one shard group's leaves, allocating their Partition Keys
+/// after `*high_water`.
+pub(crate) fn plan_level2_group(
+    kernel: &VectorKernel,
+    params: UpperTreeParams,
+    mut leaves: Vec<(PartitionKey, TrainedCentroid)>,
+    high_water: &mut u64,
+    check: &(dyn Fn() -> Result<()> + Sync),
+) -> Result<Vec<Level2Node>> {
+    leaves.sort_unstable_by_key(|(pk, _)| *pk);
+    Ok(group_level(kernel, params, leaves, 2, high_water, check)?
+        .into_iter()
+        .map(|node| Level2Node {
+            partition: node.partition,
+            centroid: node.centroid,
+            children: node.children.into_iter().map(|(pk, _)| pk).collect(),
+        })
+        .collect())
+}
+
+/// Levels `>= 3` of a shard-grouped upper tree planned over its level-2 node centroids.
+pub(crate) struct GroupedUpperPlan {
+    pub tree_manifest_kv: (Bytes, Bytes),
+    /// Nodes of levels `>= 3` sorted by Partition Key, with exact `parent_hint`s.
+    pub upper_nodes: Vec<InternalNodePlan>,
+    /// Exact parent of every level-2 node.
+    pub level2_parents: HashMap<PartitionKey, PartitionKey>,
+}
+
+/// Plans the levels above a shard-grouped tree's level-2 nodes and encodes its `TreeManifest`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "upper-tree planner binds manifest, kernel, tree key, leaf count or high water, children, capacity parameters, limits, and cancellation"
+)]
+pub(crate) fn plan_grouped_upper_levels(
+    manifest: &IndexManifest,
+    kernel: &VectorKernel,
+    tree_key: &TreeKey,
+    level2: Vec<(PartitionKey, TrainedCentroid)>,
+    mut high_water: u64,
+    params: UpperTreeParams,
+    hard_limits: HardLimits,
+    check: &(dyn Fn() -> Result<()> + Sync),
+) -> Result<GroupedUpperPlan> {
+    let level2_count = level2.len();
+    let mut upper_nodes = plan_levels(kernel, params, level2, 3, &mut high_water, check)?;
+    let level2_parents = link_parents(&mut upper_nodes)?;
+    if level2_parents.len() != level2_count {
+        return Err(corrupt());
+    }
+    Ok(GroupedUpperPlan {
+        tree_manifest_kv: encode_tree_manifest_kv(manifest, tree_key, hard_limits, high_water)?,
+        upper_nodes,
+        level2_parents,
+    })
+}
+
+/// One Coarse Shard of a heavy tree, clustered by its coarse center to form shard groups.
+#[derive(Clone, Copy)]
+struct ShardCenterItem<'a> {
+    shard: u32,
+    center: &'a [f32],
+}
+
+impl PartitionItem for ShardCenterItem<'_> {
+    fn sample_key(&self) -> Bytes {
+        Bytes::copy_from_slice(&self.shard.to_be_bytes())
+    }
+
+    fn vec(&self) -> &[f32] {
+        self.center
+    }
+
+    fn cmp_tie(&self, other: &Self) -> Ordering {
+        self.shard.cmp(&other.shard)
+    }
+}
+
+/// Partitions a heavy tree's Coarse Shards into spatially coherent groups of at most
+/// `max_shards` shards by recursive balanced K-means over their coarse centers, so each
+/// group's leaves can form level-2 nodes within a bounded memory budget.
+pub(crate) fn group_tree_shards(
+    kernel: &VectorKernel,
+    sample_items: usize,
+    shards: &[(u32, &[f32])],
+    max_shards: usize,
+    parallelism: usize,
+    check: &(dyn Fn() -> Result<()> + Sync),
+) -> Result<Vec<Vec<u32>>> {
+    let mut tagged: Vec<(usize, ShardCenterItem<'_>)> = shards
+        .iter()
+        .map(|&(shard, center)| (0, ShardCenterItem { shard, center }))
+        .collect();
+    partition_recursively(
+        kernel,
+        sample_items,
+        1,
+        max_shards.max(1),
+        parallelism,
+        &mut tagged,
+        &|group| Ok(group.iter().map(|(_, item)| item.shard).collect()),
+        check,
+    )
+}
+
 /// Encodes a slice of planned internal partitions and builds their partition-local HNSW graphs.
 #[expect(
     clippy::too_many_arguments,
-    reason = "internal node encoder binds manifest, kernel, tree key, planned nodes, graph budget, limits, parallelism, KV digest mode, and cancellation"
+    reason = "internal node encoder binds manifest, kernel, tree key, planned nodes, graph budget, limits, parallelism, and cancellation"
 )]
 pub(crate) fn encode_upper_tree_nodes(
     manifest: &IndexManifest,
@@ -2384,7 +2506,6 @@ pub(crate) fn encode_upper_tree_nodes(
     graph_budget: &GraphMemoryBudget,
     hard_limits: HardLimits,
     parallelism: usize,
-    compute_kv_lthash: bool,
     check: &(dyn Fn() -> Result<()> + Sync),
 ) -> Result<EncodedUpperTree> {
     check()?;
@@ -2392,7 +2513,6 @@ pub(crate) fn encode_upper_tree_nodes(
         return Ok(EncodedUpperTree {
             partitions: 0,
             kvs: Vec::new(),
-            kv_lthash: LtHash::ZERO,
             edge_def_lthash: LtHash::ZERO,
             edge_ref_lthash: LtHash::ZERO,
         });
@@ -2403,7 +2523,7 @@ pub(crate) fn encode_upper_tree_nodes(
 
     let node_results: Vec<EncodedNodeBatch> =
         parallel_chunks(internal_nodes, workers, |_, chunk| {
-            let mut acc = KvAccumulator::new(compute_kv_lthash);
+            let mut acc = KvAccumulator::default();
             let mut def_lt = LtHash::ZERO;
             let mut ref_lt = LtHash::ZERO;
 
@@ -2519,16 +2639,14 @@ pub(crate) fn encode_upper_tree_nodes(
                     )?;
                 }
             }
-            Ok((acc.kvs, acc.kv_lthash, def_lt, ref_lt))
+            Ok((acc.kvs, def_lt, ref_lt))
         })?;
 
-    let mut kv_lthash = LtHash::ZERO;
     let mut edge_def_lthash = LtHash::ZERO;
     let mut edge_ref_lthash = LtHash::ZERO;
     let mut kvs = Vec::new();
 
-    for (part_kvs, kv_lt, def_lt, ref_lt) in node_results {
-        kv_lthash.add_assign(kv_lt);
+    for (part_kvs, def_lt, ref_lt) in node_results {
         edge_def_lthash.add_assign(def_lt);
         edge_ref_lthash.add_assign(ref_lt);
         kvs.extend(part_kvs);
@@ -2541,31 +2659,19 @@ pub(crate) fn encode_upper_tree_nodes(
     Ok(EncodedUpperTree {
         partitions: internal_nodes.len() as u64,
         kvs,
-        kv_lthash,
         edge_def_lthash,
         edge_ref_lthash,
     })
 }
 
+/// Ordered serving KV output buffer with hard-limit-checked push helpers.
+#[derive(Default)]
 struct KvAccumulator {
     kvs: Vec<(Bytes, Bytes)>,
-    kv_lthash: LtHash,
-    compute_kv_lthash: bool,
 }
 
 impl KvAccumulator {
-    fn new(compute_kv_lthash: bool) -> Self {
-        Self {
-            kvs: Vec::new(),
-            kv_lthash: LtHash::ZERO,
-            compute_kv_lthash,
-        }
-    }
-
     fn push(&mut self, kv: (Bytes, Bytes)) {
-        if self.compute_kv_lthash {
-            self.kv_lthash.add_assign(LtHash::from_kv(&kv.0, &kv.1));
-        }
         self.kvs.push(kv);
     }
 
@@ -2728,13 +2834,6 @@ impl<'a> ScratchCursor<'a> {
         Ok(head)
     }
 
-    pub(crate) fn expect_magic(&mut self, magic: &[u8]) -> Result<()> {
-        if self.take(magic.len())? != magic {
-            return Err(corrupt());
-        }
-        Ok(())
-    }
-
     fn array<const N: usize>(&mut self) -> Result<[u8; N]> {
         self.take(N)?.try_into().map_err(|_| corrupt())
     }
@@ -2829,20 +2928,18 @@ impl<'a> ScratchCursor<'a> {
     }
 }
 
-/// Writes `body` followed by an 8-byte big-endian `xxh3_64` trailer, returning `Ok(None)`
-/// when `create_if_absent` is true and a peer already published `path`.
+/// Writes `body` followed by an 8-byte big-endian `xxh3_64` trailer.
 pub(crate) fn write_checksummed_bytes(
     path: &Path,
     body: &[u8],
-    create_if_absent: bool,
     quota: &ScratchQuota,
     check: &dyn Fn() -> Result<()>,
-) -> Result<Option<u64>> {
+) -> Result<u64> {
     let checksum = xxh3_64(body);
     let total_len = (body.len() as u64)
         .checked_add(8)
         .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
-    quota.write_exact_inner(path, total_len, create_if_absent, check, |w| {
+    quota.write_exact(path, total_len, check, |w| {
         w.write_all(body).map_err(io_error)?;
         w.write_all(&checksum.to_be_bytes()).map_err(io_error)
     })
@@ -3276,19 +3373,6 @@ pub(crate) fn decode_shard_centers(
     })
 }
 
-/// Decodes only each leaf's Tree Key from a `centers-*` body, skipping centroid bytes.
-pub(crate) fn decode_shard_center_tree_keys(
-    raw: &[u8],
-    manifest: &IndexManifest,
-) -> Result<Vec<TreeKey>> {
-    // Centroid components (4 bytes each) plus the dispersion (8).
-    let (_, _, centroid_bytes) = row_codec_params(manifest, 8)?;
-    decode_shard_centers_with(raw, manifest, |r, tree_key| {
-        r.take(centroid_bytes)?;
-        Ok(tree_key)
-    })
-}
-
 pub(crate) fn decode_shard_state(
     centers_raw: &[u8],
     shard_raw: Option<&[u8]>,
@@ -3508,7 +3592,7 @@ mod tests {
         }
         let seq = last_seq.unwrap();
 
-        let (assigned, _, _) = assign_leaf_partition_keys(&[seq.leaves.as_slice()], |l| {
+        let (assigned, _) = assign_leaf_partition_keys(&[seq.leaves.as_slice()], |l| {
             l.iter().map(|leaf| &leaf.tree_key)
         })
         .unwrap();
@@ -3529,7 +3613,6 @@ mod tests {
                 &assigned[0],
                 &parent_hints,
                 limits,
-                true,
                 &|| Ok(())
             )
             .err()
@@ -3767,7 +3850,7 @@ mod tests {
     #[test]
     fn indexed_files_read_single_entries_evict_lru_and_validate_checksums() {
         let dir = tempfile::tempdir().unwrap();
-        let quota = ScratchQuota::new(1024 * 1024).with_fsync(false);
+        let quota = ScratchQuota::new(1024 * 1024);
         let ok = || Ok(());
         let (p0, p1) = (dir.path().join("i0"), dir.path().join("i1"));
         write_indexed_slices(

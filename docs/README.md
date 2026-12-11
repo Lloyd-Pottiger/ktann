@@ -54,9 +54,9 @@ are the single source of truth for current contracts and constants.
 | 0023 | [Reuse committed internal bodies during foreground routing](adr/0023-committed-internal-routing-cache.md) |
 | 0024 | [Support an ephemeral production Memory adapter](adr/0024-production-memory-adapter.md) |
 | 0026 | [Reserve Bulk Builds through the Index lifecycle](adr/0026-building-reservations.md) |
-| 0027 | [Durable workspace ownership and exact Bulk Build publication](adr/0027-bulk-workspace-and-publication.md) |
+| 0027 | [Private spill scratch and direct Bulk Build publication](adr/0027-bulk-workspace-and-publication.md) |
 | 0029 | [Decouple asynchronous local graph maintenance and epoch-log catch-up](adr/0029-asynchronous-local-graph-maintenance.md) |
-| 0030 | [Sharded, direct-loading, and collaborative Bulk Build](adr/0030-sharded-collaborative-bulk-build.md) |
+| 0030 | [Sharded, direct-loading, single-worker Bulk Build](adr/0030-sharded-single-worker-bulk-build.md) |
 | 0031 | [Intra-shard Bulk Build refinement and fixed-order f32 clustering](adr/0031-intra-shard-bulk-refinement-and-fixed-f32-clustering.md) |
 | 0032 | [Protect structure, update aggregates commutatively](adr/0032-protect-structure-add-aggregates.md) |
 

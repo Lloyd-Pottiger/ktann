@@ -2,21 +2,18 @@
 //!
 //! Each item is mapped into eight 64-bit lanes (`512` bits total) and combined
 //! with wrapping lane-wise addition (`LtHash` over `(Z / 2^64 Z)^8`). Addition
-//! is commutative and associative, allowing disjoint shards and parallel
-//! validation slices to prove exact set equality without materializing or
-//! sorting a global key/value artifact.
+//! is commutative and associative, allowing disjoint shards to prove exact set
+//! equality without materializing or sorting a global artifact.
 //!
-//! [`LtHash::from_kv`] uses domain-separated SHA-512 for fail-closed backend
-//! validation (`STAGE_VALIDATE`). Internal stage-to-stage conservation digests
-//! ([`LtHash::from_membership`] and [`LtHash::from_edge`]) use four seeded
-//! `xxh3_128` evaluations over a canonical domain-separated encoding.
+//! Stage-to-stage conservation digests ([`LtHash::from_membership`] and
+//! [`LtHash::from_edge`]) use four seeded `xxh3_128` evaluations over a
+//! canonical domain-separated encoding. They detect builder bugs, not
+//! adversarial tampering.
 
-use sha2::{Digest, Sha512};
 use xxhash_rust::xxh3::xxh3_128_with_seed;
 
 use crate::api::PartitionKey;
 
-const DOMAIN_KV: u8 = 0x01;
 const DOMAIN_MEMBERSHIP: u8 = 0x03;
 const DOMAIN_EDGE: u8 = 0x04;
 
@@ -32,9 +29,6 @@ const FAST_SEEDS: [u64; 4] = [
 /// Stack buffer size avoiding heap allocation on typical internal conservation hashes.
 const FAST_STACK_BYTES: usize = 512;
 
-/// Canonical serialized byte width of an [`LtHash`].
-pub const LTHASH_BYTES: usize = 64;
-
 /// A 512-bit commutative multiset digest over eight `u64` lanes.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct LtHash([u64; 8]);
@@ -42,17 +36,6 @@ pub struct LtHash([u64; 8]);
 impl LtHash {
     /// Identity digest of an empty multiset.
     pub const ZERO: Self = Self([0; 8]);
-
-    /// Hashes one encoded logical key/value pair using cryptographic SHA-512.
-    #[must_use]
-    pub fn from_kv(key: &[u8], value: &[u8]) -> Self {
-        Self::hash_sha512(DOMAIN_KV, |h| {
-            h.update((key.len() as u32).to_be_bytes());
-            h.update(key);
-            h.update((value.len() as u32).to_be_bytes());
-            h.update(value);
-        })
-    }
 
     /// Hashes one `(Record ID, Tree Key, Leaf Partition Key, canonical fields)` membership binding.
     #[must_use]
@@ -78,40 +61,6 @@ impl LtHash {
         for (dst, src) in self.0.iter_mut().zip(other.0) {
             *dst = dst.wrapping_add(src);
         }
-    }
-
-    /// Encodes lanes in canonical big-endian order.
-    #[must_use]
-    pub fn encode(&self) -> [u8; LTHASH_BYTES] {
-        let mut out = [0_u8; LTHASH_BYTES];
-        for (i, lane) in self.0.iter().enumerate() {
-            out[i * 8..(i + 1) * 8].copy_from_slice(&lane.to_be_bytes());
-        }
-        out
-    }
-
-    /// Decodes lanes from canonical big-endian bytes.
-    #[must_use]
-    pub fn decode(bytes: &[u8; LTHASH_BYTES]) -> Self {
-        let mut lanes = [0_u64; 8];
-        for (i, lane) in lanes.iter_mut().enumerate() {
-            let chunk: [u8; 8] = bytes[i * 8..(i + 1) * 8].try_into().expect("fixed lane");
-            *lane = u64::from_be_bytes(chunk);
-        }
-        Self(lanes)
-    }
-
-    fn hash_sha512(domain: u8, feed: impl FnOnce(&mut Sha512)) -> Self {
-        let mut h = Sha512::new();
-        h.update(b"KTANN-LTHASH-V1");
-        h.update([domain]);
-        feed(&mut h);
-        let digest: [u8; 64] = h.finalize().into();
-        let mut lanes = [0_u64; 8];
-        for (i, lane) in lanes.iter_mut().enumerate() {
-            *lane = u64::from_le_bytes(digest[i * 8..(i + 1) * 8].try_into().expect("lane"));
-        }
-        Self(lanes)
     }
 
     fn hash_fast(domain: u8, parts: &[&[u8]]) -> Self {
@@ -155,15 +104,6 @@ mod tests {
                 acc
             })
         };
-        let (a, b, c) = (
-            LtHash::from_kv(b"k1", b"v1"),
-            LtHash::from_kv(b"k2", b"v2"),
-            LtHash::from_kv(b"k3", b"v3"),
-        );
-        assert_eq!(sum(&[a, b, c]), sum(&[c, a, b]));
-        assert_ne!(sum(&[a, b]), sum(&[a, LtHash::from_kv(b"k2", b"v2-mut")]));
-        assert_eq!(LtHash::decode(&sum(&[a, b]).encode()), sum(&[a, b]));
-
         let (pk1, pk2) = (PartitionKey::new(1).unwrap(), PartitionKey::new(2).unwrap());
         let m1 = LtHash::from_membership(b"tk", pk1, b"id1", b"fields-a");
         let m2 = LtHash::from_membership(b"tk", pk2, b"id2", b"fields-b");

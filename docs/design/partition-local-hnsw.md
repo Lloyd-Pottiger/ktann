@@ -288,7 +288,7 @@ Operation control never weakens `M`, `ef_construction`, or query width to avoid
 [`Index::verify`](runtime-operations.md#6-verification) audits internal
 `child_digest`, `ChildDelta` window contiguity, offline `base_keys` graph
 binding, and `base_keys + Σ added - Σ removed == live_keys` conservation
-independently of `PartitionCache`; [Bulk Build](bulk-build.md#4-homomorphic-multiset-verification-and-publication)
+independently of `PartitionCache`; [Bulk Build](bulk-build.md#4-verification-and-publication)
 verifies conservation digests before activation. Wider internal partitions
 reduce upper-tree levels at the cost of larger `4*n*dimension`-byte centroid
 bodies and async graph builds. Choose operating points from end-to-end recall,

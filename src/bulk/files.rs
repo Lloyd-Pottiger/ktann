@@ -725,40 +725,22 @@ pub(crate) fn read_at_exact(file: &File, buf: &mut [u8], offset: u64) -> Result<
     }
 }
 
-pub(crate) fn make_temp_path(path: &Path) -> Result<PathBuf> {
-    let mut nonce = [0_u8; 16];
-    getrandom::fill(&mut nonce).map_err(|e| Error::with_source(ErrorKind::Other, e))?;
-    let nonce_hex: String = nonce.iter().map(|b| format!("{b:02x}")).collect();
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or_else(Error::invalid_argument)?;
-    Ok(path.with_file_name(format!(".{file_name}.tmp-{nonce_hex}")))
-}
-
-pub(crate) fn write_temp_file_with_sync(
-    temp_path: &Path,
-    fsync: bool,
+/// Creates or truncates one process-private scratch file, writes it through `write_fn`,
+/// and returns its length. A failed write removes the partial file.
+pub(crate) fn write_scratch_file(
+    path: &Path,
     write_fn: impl FnOnce(&mut BufWriter<File>) -> Result<()>,
 ) -> Result<u64> {
     let result = (|| -> Result<u64> {
-        let file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(temp_path)
-            .map_err(io_error)?;
+        let file = File::create(path).map_err(io_error)?;
         let mut writer = BufWriter::with_capacity(IO_BUFFER_BYTES, file);
         write_fn(&mut writer)?;
         writer.flush().map_err(io_error)?;
         let file = writer.into_inner().map_err(|e| io_error(e.into_error()))?;
-        let bytes = file.metadata().map_err(io_error)?.len();
-        if fsync {
-            file.sync_all().map_err(io_error)?;
-        }
-        Ok(bytes)
+        Ok(file.metadata().map_err(io_error)?.len())
     })();
     if result.is_err() {
-        let _ = fs::remove_file(temp_path);
+        let _ = fs::remove_file(path);
     }
     result
 }

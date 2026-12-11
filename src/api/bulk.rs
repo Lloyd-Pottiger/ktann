@@ -88,17 +88,10 @@ pub enum BulkBuildStatus {
     Preparing,
     /// Serving bytes are being emitted into the hidden index.
     Loading,
-    /// All serving bytes are loaded; backend validation and publication remain.
+    /// All serving bytes are loaded; only atomic publication remains.
     Loaded {
         /// Number of committed serving entries.
         entries: u64,
-    },
-    /// Parallel slice verification of sealed backend data is in progress.
-    Validating {
-        /// Serving entries already verified against expected inventory digests.
-        verified_entries: u64,
-        /// Total expected serving entries.
-        total_entries: u64,
     },
     /// A persistent input/integrity/resource failure requires abort and rebuild.
     Failed {
@@ -111,35 +104,6 @@ pub enum BulkBuildStatus {
     Dropping,
     /// The original Logical Index has been removed.
     Aborted,
-}
-
-/// One bounded namespace cleanup pass; pending jobs retain durable ownership.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[non_exhaustive]
-pub struct BulkCleanupPage {
-    pub(crate) reclaimed: usize,
-    pub(crate) pending: usize,
-    pub(crate) next: Option<LogicalIndexId>,
-}
-
-impl BulkCleanupPage {
-    /// Workspace records reclaimed in this page.
-    #[must_use]
-    pub const fn reclaimed(&self) -> usize {
-        self.reclaimed
-    }
-
-    /// Still-building jobs or workspaces held by active IO.
-    #[must_use]
-    pub const fn pending(&self) -> usize {
-        self.pending
-    }
-
-    /// Continuation cursor; pass to `cleanup_bulk_builds` to continue scanning, or `None` when done.
-    #[must_use]
-    pub const fn next(&self) -> Option<LogicalIndexId> {
-        self.next
-    }
 }
 
 /// Stage timings and resource metrics performed while completing one build.
@@ -188,7 +152,7 @@ impl BulkBuildReport {
         self.emit
     }
 
-    /// Parallel backend validation, atomic publication, and workspace cleanup duration.
+    /// Atomic publication duration.
     #[must_use]
     pub const fn publish(&self) -> Duration {
         self.publish
@@ -243,27 +207,22 @@ impl BulkBuildReport {
     }
 }
 
-/// Resource bounds and optional durable scratch workspace for Bulk Build workers.
+/// Resource bounds and optional local spill workspace for one Bulk Build worker.
 ///
-/// With `workspace = None`, builds execute strictly in resident memory with zero
-/// disk I/O (failing with [`ErrorKind::LimitExceeded`] if the input exceeds
-/// `memory_bytes`, or [`ErrorKind::InvalidArgument`] if `distributed_workers > 1`).
-/// With `workspace = Some(dir)`, single-worker resident builds still perform zero
-/// disk I/O while tight-memory spills and multi-worker builds (`distributed_workers > 1`)
-/// exchange bounded coarse-shard files under `dir`.
+/// Builds that fit `memory_bytes` execute in resident memory with zero disk I/O. Larger
+/// builds spill bounded coarse-shard scratch into a private `ktann-bulk-*` directory
+/// under `workspace`, removed when the attempt ends (only a process crash leaves one
+/// behind); without a workspace they fail with [`ErrorKind::LimitExceeded`].
 #[derive(Clone, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct BulkWorkerOptions {
     pub(crate) workspace: Option<PathBuf>,
     pub(crate) parallelism: usize,
-    pub(crate) distributed_workers: usize,
-    pub(crate) unit_lease: Duration,
     pub(crate) memory_bytes: usize,
     pub(crate) graph_memory_bytes: usize,
     pub(crate) scratch_bytes: u64,
     pub(crate) max_txn_mutations: usize,
     pub(crate) max_txn_bytes: usize,
-    pub(crate) validate_before_activate: bool,
 }
 
 impl Default for BulkWorkerOptions {
@@ -282,18 +241,15 @@ impl BulkWorkerOptions {
         Self {
             workspace: None,
             parallelism,
-            distributed_workers: 1,
-            unit_lease: Duration::from_secs(30),
             memory_bytes: 512 * 1024 * 1024,
             graph_memory_bytes: 256 * 1024 * 1024,
             scratch_bytes: 64 * 1024 * 1024 * 1024,
             max_txn_mutations: DEFAULT_MAX_TXN_MUTATIONS,
             max_txn_bytes: DEFAULT_MAX_TXN_BYTES,
-            validate_before_activate: false,
         }
     }
 
-    /// Sets an existing absolute workspace root for disk spill and multi-worker builds.
+    /// Sets an existing absolute local workspace root for spill scratch.
     pub fn with_workspace(mut self, workspace: impl Into<PathBuf>) -> Result<Self> {
         let workspace = workspace.into();
         validate_workspace_path(&workspace)?;
@@ -304,20 +260,6 @@ impl BulkWorkerOptions {
     /// Sets per-worker CPU and backend-write concurrency (`1..=256`).
     pub fn with_parallelism(mut self, parallelism: usize) -> Result<Self> {
         self.parallelism = parallelism;
-        self.validate_bounds()?;
-        Ok(self)
-    }
-
-    /// Sets maximum concurrent worker processes collaborating on one build (`1..=256`).
-    pub fn with_distributed_workers(mut self, distributed_workers: usize) -> Result<Self> {
-        self.distributed_workers = distributed_workers;
-        self.validate_bounds()?;
-        Ok(self)
-    }
-
-    /// Sets the renewable lease duration for collaborative `BuildUnit`s (`>= 10ms`).
-    pub fn with_unit_lease(mut self, unit_lease: Duration) -> Result<Self> {
-        self.unit_lease = unit_lease;
         self.validate_bounds()?;
         Ok(self)
     }
@@ -351,18 +293,8 @@ impl BulkWorkerOptions {
         Ok(self)
     }
 
-    /// Enables pre-activation full-backend frozen validation before transitioning to `Active`.
-    #[must_use]
-    pub const fn with_validate_before_activate(mut self, validate_before_activate: bool) -> Self {
-        self.validate_before_activate = validate_before_activate;
-        self
-    }
-
     fn validate_bounds(&self) -> Result<()> {
         if !(1..=256).contains(&self.parallelism)
-            || !(1..=256).contains(&self.distributed_workers)
-            || self.unit_lease < Duration::from_millis(10)
-            || self.unit_lease > Duration::from_secs(86_400 * 365)
             || self.memory_bytes == 0
             || self.graph_memory_bytes == 0
             || self.scratch_bytes == 0
@@ -378,8 +310,6 @@ impl BulkWorkerOptions {
     pub fn validate(&self) -> Result<()> {
         if let Some(ws) = &self.workspace {
             validate_workspace_path(ws)?;
-        } else if self.distributed_workers > 1 {
-            return Err(Error::invalid_argument());
         }
         self.validate_bounds()
     }
@@ -394,18 +324,6 @@ impl BulkWorkerOptions {
     #[must_use]
     pub const fn parallelism(&self) -> usize {
         self.parallelism
-    }
-
-    /// Returns the configured collaborating worker count.
-    #[must_use]
-    pub const fn distributed_workers(&self) -> usize {
-        self.distributed_workers
-    }
-
-    /// Returns the collaborative `BuildUnit` lease duration.
-    #[must_use]
-    pub const fn unit_lease(&self) -> Duration {
-        self.unit_lease
     }
 
     /// Returns the per-worker memory budget in bytes.
@@ -436,12 +354,6 @@ impl BulkWorkerOptions {
     #[must_use]
     pub const fn max_txn_bytes(&self) -> usize {
         self.max_txn_bytes
-    }
-
-    /// Returns whether pre-activation full-backend frozen validation is enabled.
-    #[must_use]
-    pub const fn validate_before_activate(&self) -> bool {
-        self.validate_before_activate
     }
 }
 
@@ -562,10 +474,10 @@ impl<B: Backend> BulkBuildJob<B> {
             .await
     }
 
-    /// Completes sharded construction, loading, validation, and atomic publication.
+    /// Completes sharded construction, loading, and atomic publication.
     /// Retries resume the durable phase, including after an unknown commit or
-    /// publication by another caller. Owned scratch files are reclaimed when no IO holds
-    /// the workspace lock; namespace cleanup can finish a busy reclamation later.
+    /// publication by another caller. A retry after `Loaded` publishes without rebuilding;
+    /// earlier phases restart construction in a new epoch.
     pub async fn complete(&self, options: BulkWorkerOptions) -> Result<super::Index<B>> {
         self.complete_with_control(options, OperationOptions::default())
             .await
@@ -582,7 +494,7 @@ impl<B: Backend> BulkBuildJob<B> {
             .map(|(index, _)| index)
     }
 
-    /// Completes sharded construction, loading, validation, publication, and workspace cleanup.
+    /// Completes the build and reports per-stage timings and resource metrics.
     pub async fn complete_with_report(
         &self,
         options: BulkWorkerOptions,
@@ -613,7 +525,7 @@ impl<B: Backend> BulkBuildJob<B> {
     }
 
     /// Executes sharded construction and backend emission, leaving the index hidden in `Loaded`.
-    /// Call `publish` to validate and activate it.
+    /// Call `publish` to activate it.
     #[cfg(any(test, feature = "test-support"))]
     pub async fn run_worker(&self, options: BulkWorkerOptions) -> Result<()> {
         self.run_worker_with_control(options, OperationOptions::default())
@@ -644,8 +556,7 @@ impl<B: Backend> BulkBuildJob<B> {
         .await
     }
 
-    /// Requires completed loading and atomically publishes with default worker options,
-    /// finishing frozen validation if a peer already started it.
+    /// Requires completed loading and atomically publishes the index.
     /// Unknown publication is resolved by the original Logical Index identity.
     #[cfg(any(test, feature = "test-support"))]
     pub async fn publish(&self) -> Result<super::Index<B>> {
@@ -656,49 +567,17 @@ impl<B: Backend> BulkBuildJob<B> {
             self.descriptor.clone(),
             self.retry_policy(),
         );
-        let cleanup_control = control.clone();
         let active = self
             .run_op(
                 Operation::PublishBulkBuild,
                 control,
                 move |mut ctx| async move {
-                    crate::runtime::bulk_publish::publish(
-                        &mut ctx,
-                        manifest,
-                        descriptor,
-                        &BulkWorkerOptions::new(),
-                        retry,
-                    )
-                    .await
+                    crate::runtime::bulk_publish::publish(&mut ctx, manifest, descriptor, retry)
+                        .await
                 },
             )
             .await?;
-        match self.cleanup_with_control(cleanup_control).await {
-            Err(e) if e.kind() == ErrorKind::BulkBuildBusy => {}
-            result => result?,
-        }
         super::Index::new(Arc::clone(&self.runtime), self.name.clone(), active)
-    }
-
-    /// Reclaims owned scratch files after publication or abort. This is safe to
-    /// retry after process loss, including after index data has been dropped.
-    /// Busy means workspace IO still holds a shared lock; retry after it exits.
-    pub async fn cleanup(&self) -> Result<()> {
-        self.cleanup_with_control(OperationOptions::default()).await
-    }
-
-    /// Reclaims owned scratch files with explicit cancellation and deadline control.
-    pub async fn cleanup_with_control(&self, options: OperationOptions) -> Result<()> {
-        let (options, _drop_guard) = crate::runtime::compute::drop_guarded_options(&options);
-        let (id, retry) = (self.logical_index_id(), self.retry_policy());
-        self.run_op(
-            Operation::CleanupBulkBuild,
-            options,
-            move |mut ctx| async move {
-                crate::runtime::bulk_worker::cleanup(&mut ctx, id, retry).await
-            },
-        )
-        .await
     }
 
     /// Removes an unpublished reservation and its backend data idempotently.
@@ -721,11 +600,9 @@ impl<B: Backend> BulkBuildJob<B> {
             Operation::AbortBulkBuild,
             options,
             move |mut ctx| async move {
-                lifecycle::drop_index_bound(&mut ctx, name, retry, Some(id)).await?;
-                match crate::runtime::bulk_worker::cleanup(&mut ctx, id, retry).await {
-                    Err(e) if e.kind() == ErrorKind::BulkBuildBusy => Ok(()),
-                    result => result,
-                }
+                lifecycle::drop_index_bound(&mut ctx, name, retry, Some(id))
+                    .await
+                    .map(|_| ())
             },
         )
         .await

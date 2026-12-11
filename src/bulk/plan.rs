@@ -5,30 +5,23 @@
 //! up to `65,536` Coarse Shards (`HeavyTreePlan` via deterministic uniform
 //! seeding + fixed-order eight-chain `f32` Lloyd with donor-split revival of
 //! empty/starved clusters and optional two-level `super_index` when `k >= 256`,
-//! plus hashed light Tree Keys). Serializes collaborative plans with magic
-//! `KTANNPL4`.
+//! plus hashed light Tree Keys).
 
 use std::collections::{BTreeMap, BinaryHeap};
-use std::path::Path;
 
 use bytes::Bytes;
 use xxhash_rust::xxh3::{xxh3_64, xxh3_128_with_seed};
 
-use crate::api::{Error, ErrorKind, MAX_RECORD_ID_BYTES, Result};
+use crate::api::{Error, ErrorKind, Result};
 use crate::search::numeric::{VectorKernel, add_to_centroid_sum, compare_finite};
 use crate::storage::keys::TreeKey;
 use crate::storage::values::{IndexManifest, source};
 
 use super::clustering::{self, max_abs_finite};
 
-use super::files::corrupt;
 use super::input::InputSnapshot;
-use super::sharded::{
-    ScratchCursor, ScratchQuota, ScratchWriter, read_checksummed_bytes, write_checksummed_bytes,
-};
 
 pub(super) const SAMPLE_SEED: u64 = 0x6b74_616e_6e62_756c;
-const PLAN_MAGIC: &[u8; 8] = b"KTANNPL4";
 const MAX_PLAN_SAMPLES: usize = 131_072;
 const SHARD_PLAN_SAMPLES_PER_SHARD: usize = 128;
 const SUPER_SAMPLES_PER_CENTER: usize = 64;
@@ -91,19 +84,14 @@ pub(crate) struct ShardPlan {
     pub light_shard_start: u32,
     pub light_shard_count: u32,
     pub total_shards: u32,
-    pub target_shard_rows: usize,
 }
 
 #[derive(Eq, PartialEq, Ord, PartialOrd)]
 struct SampleKey(u128, Bytes, usize);
 
 impl ShardPlan {
-    /// Samples uniformly across segments and constructs a deterministic coarse shard plan.
-    ///
-    /// Persisted layout parameters (`target_shard_rows`, shard splitters, and coarse
-    /// centroids) are derived once from the planner's `worker_memory_bytes` and shared
-    /// via `plan-e{epoch}.bin` so collaborative peers produce identical layouts regardless of
-    /// local `memory_bytes`.
+    /// Samples uniformly across segments and constructs a deterministic coarse shard plan
+    /// whose shard size adapts to `worker_memory_bytes`.
     pub(crate) fn build(
         snapshot: &InputSnapshot,
         manifest: &IndexManifest,
@@ -127,7 +115,6 @@ impl ShardPlan {
                 light_shard_start: 0,
                 light_shard_count: 0,
                 total_shards: 0,
-                target_shard_rows: DEFAULT_SHARD_TARGET_ROWS as usize,
             });
         }
 
@@ -328,7 +315,6 @@ impl ShardPlan {
             light_shard_start,
             light_shard_count,
             total_shards,
-            target_shard_rows,
         })
     }
 
@@ -452,216 +438,6 @@ impl ShardPlan {
             return shard[0];
         }
         self.route_light_shard(tree_key)
-    }
-
-    fn encode_bytes(&self) -> Result<Vec<u8>> {
-        let mut w = ScratchWriter::new();
-        w.raw(PLAN_MAGIC);
-        w.u64(self.target_shard_rows as u64);
-        w.u32(self.light_shard_start);
-        w.u32(self.light_shard_count);
-        w.u32(self.total_shards);
-        w.len_u32(self.id_bounds.len())?;
-        for bound in &self.id_bounds {
-            w.sized(bound)?;
-        }
-        w.len_u32(self.heavy_trees.len())?;
-        for heavy in &self.heavy_trees {
-            w.sized(heavy.tree_key.as_bytes())?;
-            w.u32(heavy.shard_start);
-            w.u32(heavy.shard_count);
-            let centers_count = heavy.centers.len() / heavy.dim;
-            w.len_u32(centers_count)?;
-            for center in heavy.centers.chunks_exact(heavy.dim) {
-                w.f32s(center)?;
-            }
-            let super_count = heavy.super_centers.len() / heavy.dim;
-            if super_count != heavy.super_children.len() {
-                return Err(corrupt());
-            }
-            w.len_u32(super_count)?;
-            for sc in heavy.super_centers.chunks_exact(heavy.dim) {
-                w.f32s(sc)?;
-            }
-            for children in &heavy.super_children {
-                w.len_u32(children.len())?;
-                for &child in children {
-                    w.u32(child);
-                }
-            }
-        }
-        Ok(w.into_bytes())
-    }
-
-    /// Atomically publishes the deterministic plan only if absent (`Ok(true)`), returning
-    /// `Ok(false)` when a collaborative peer already published the winning plan.
-    pub(crate) fn save_if_absent(
-        &self,
-        path: &Path,
-        quota: &ScratchQuota,
-        check: &dyn Fn() -> Result<()>,
-    ) -> Result<bool> {
-        let bytes = self.encode_bytes()?;
-        Ok(write_checksummed_bytes(path, &bytes, true, quota, check)?.is_some())
-    }
-
-    /// Loads and validates a persisted plan from `workspace/{token}/plan-e{epoch}.bin`.
-    pub(crate) fn load(
-        path: &Path,
-        manifest: &IndexManifest,
-        expected_items: u64,
-        check: &(dyn Fn() -> Result<()> + Sync),
-    ) -> Result<Self> {
-        check()?;
-        let raw_file = read_checksummed_bytes(path)?;
-        let mut r = ScratchCursor::new(&raw_file);
-        r.expect_magic(PLAN_MAGIC)?;
-        let target_shard_rows = usize::try_from(r.u64()?).map_err(|_| corrupt())?;
-        if target_shard_rows == 0 {
-            return Err(corrupt());
-        }
-        let light_shard_start = r.u32()?;
-        let light_shard_count = r.u32()?;
-        let total_shards = r.u32()?;
-        if (total_shards as usize) > MAX_TOTAL_SHARDS
-            || light_shard_start.checked_add(light_shard_count) != Some(total_shards)
-            || (expected_items == 0 && total_shards != 0)
-            || (expected_items > 0 && total_shards == 0)
-        {
-            return Err(corrupt());
-        }
-
-        let id_bounds_len = r.u32()? as usize;
-        if id_bounds_len > MAX_ID_BUCKETS {
-            return Err(corrupt());
-        }
-        let mut id_bounds = Vec::with_capacity(id_bounds_len);
-        for _ in 0..id_bounds_len {
-            id_bounds.push(r.bytes(1, MAX_RECORD_ID_BYTES)?);
-        }
-        if id_bounds.windows(2).any(|w| w[0] >= w[1])
-            || (total_shards == 0 && !id_bounds.is_empty())
-        {
-            return Err(corrupt());
-        }
-
-        let heavy_len = r.u32()? as usize;
-        if heavy_len > MAX_TOTAL_SHARDS / 2 {
-            return Err(corrupt());
-        }
-        let (types, type_count) = manifest.tree_key_types();
-        let tree_types = &types[..type_count];
-        let config = manifest.config();
-        let dim = config.dimension();
-        let center_bytes = dim.checked_mul(4).ok_or_else(corrupt)?;
-        let mut heavy_trees: Vec<HeavyTreePlan> = Vec::with_capacity(heavy_len.min(1024));
-        let mut expected_shard_start = 0_u32;
-
-        for _ in 0..heavy_len {
-            check()?;
-            let tree_key = r.tree_key(tree_types)?;
-            if let Some(prev) = heavy_trees.last()
-                && prev.tree_key.as_bytes() >= tree_key.as_bytes()
-            {
-                return Err(corrupt());
-            }
-
-            let shard_start = r.u32()?;
-            let shard_count = r.u32()?;
-            let centers_len = r.u32()? as usize;
-            if shard_start != expected_shard_start
-                || shard_count < 2
-                || centers_len != shard_count as usize
-            {
-                return Err(corrupt());
-            }
-            expected_shard_start = expected_shard_start
-                .checked_add(shard_count)
-                .filter(|&end| end <= light_shard_start)
-                .ok_or_else(corrupt)?;
-            let read_centers_flat = |r: &mut ScratchCursor<'_>, len: usize| -> Result<Vec<f32>> {
-                r.check_min_items(len, center_bytes)?;
-                let total = len.checked_mul(dim).ok_or_else(corrupt)?;
-                let mut out = vec![0.0_f32; total];
-                for idx in 0..len {
-                    if idx.is_multiple_of(256) {
-                        check()?;
-                    }
-                    r.f32s_into(&mut out[idx * dim..(idx + 1) * dim])?;
-                }
-                Ok(out)
-            };
-            let centers = read_centers_flat(&mut r, centers_len)?;
-            let centers_max_abs = max_abs_finite(&centers);
-
-            let super_len = r.u32()? as usize;
-            if (centers_len < SUPER_INDEX_MIN_CENTERS && super_len != 0)
-                || (centers_len >= SUPER_INDEX_MIN_CENTERS
-                    && (super_len == 0 || super_len > centers_len))
-            {
-                return Err(corrupt());
-            }
-            let super_centers = read_centers_flat(&mut r, super_len)?;
-            let super_centers_max_abs = max_abs_finite(&super_centers);
-            let mut super_children = Vec::with_capacity(super_len);
-            if super_len > 0 {
-                let mut covered = vec![false; centers_len];
-                for sc_idx in 0..super_len {
-                    if sc_idx.is_multiple_of(64) {
-                        check()?;
-                    }
-                    let list_len = r.u32()? as usize;
-                    if list_len == 0 || list_len > centers_len {
-                        return Err(corrupt());
-                    }
-                    r.check_min_items(list_len, 4)?;
-                    let mut children = Vec::with_capacity(list_len);
-                    let mut prev_child: Option<u32> = None;
-                    for _ in 0..list_len {
-                        let child = r.u32()?;
-                        if child >= shard_count || prev_child.is_some_and(|prev| prev >= child) {
-                            return Err(corrupt());
-                        }
-                        prev_child = Some(child);
-                        covered[child as usize] = true;
-                        children.push(child);
-                    }
-                    super_children.push(children);
-                }
-                if !covered.iter().all(|&c| c) {
-                    return Err(corrupt());
-                }
-            }
-
-            heavy_trees.push(HeavyTreePlan {
-                tree_key,
-                shard_start,
-                shard_count,
-                dim,
-                centers,
-                centers_max_abs,
-                super_centers,
-                super_centers_max_abs,
-                super_children,
-            });
-        }
-        let needs_light =
-            total_shards > 0 && (!config.tree_key_fields().is_empty() || heavy_trees.is_empty());
-        if expected_shard_start != light_shard_start
-            || (config.tree_key_fields().is_empty() && heavy_trees.len() > 1)
-            || (needs_light != (light_shard_count > 0))
-        {
-            return Err(corrupt());
-        }
-        r.finish()?;
-        Ok(Self {
-            id_bounds,
-            heavy_trees,
-            light_shard_start,
-            light_shard_count,
-            total_shards,
-            target_shard_rows,
-        })
     }
 }
 
@@ -1745,7 +1521,6 @@ mod tests {
             light_shard_start: n,
             light_shard_count: 0,
             total_shards: n,
-            target_shard_rows: 128,
         }
     }
 
@@ -1788,59 +1563,7 @@ mod tests {
     }
 
     #[test]
-    fn plan_codec_race_bounds_and_super_index_fail_closed() {
-        let dir = tempfile::tempdir().unwrap();
-        let manifest2 = test_manifest(2, Metric::L2, 3);
-        let plan = heavy_plan(2, vec![0.0_f32, 1.0, 1.0, 0.0], Vec::new(), Vec::new());
-        let path = dir.path().join("plan-race.bin");
-        let barrier = std::sync::Barrier::new(4);
-        let outcomes: Vec<(bool, usize)> = std::thread::scope(|scope| {
-            let handles: Vec<_> = (0..4_usize)
-                .map(|idx| {
-                    let mut p = plan.clone();
-                    p.target_shard_rows = 64 + idx * 32;
-                    let (rp, mf, br) = (&path, &manifest2, &barrier);
-                    scope.spawn(move || {
-                        let q = ScratchQuota::new(1024 * 1024);
-                        br.wait();
-                        let won = p.save_if_absent(rp, &q, &|| Ok(())).unwrap();
-                        let eff = if won {
-                            assert!(q.written() > 0);
-                            p
-                        } else {
-                            assert_eq!(q.written(), 0);
-                            q.ensure_headroom(1024 * 1024, &[]).unwrap();
-                            ShardPlan::load(rp, mf, 100, &|| Ok(())).unwrap()
-                        };
-                        (won, eff.target_shard_rows)
-                    })
-                })
-                .collect();
-            handles.into_iter().map(|h| h.join().unwrap()).collect()
-        });
-        assert_eq!(outcomes.iter().filter(|(won, _)| *won).count(), 1);
-        assert!(outcomes.iter().all(|&(_, r)| r == outcomes[0].1));
-
-        let orig = std::fs::read(&path).unwrap();
-        let body_len = orig.len() - 8;
-        for (offset, patch) in [
-            (8_usize, 0_u64.to_be_bytes().as_slice()),
-            (0_usize, b"KTANNPL3".as_slice()),
-        ] {
-            let mut raw = orig.clone();
-            raw[offset..offset + patch.len()].copy_from_slice(patch);
-            let csum = xxh3_64(&raw[..body_len]);
-            raw[body_len..].copy_from_slice(&csum.to_be_bytes());
-            std::fs::write(&path, &raw).unwrap();
-            assert_eq!(
-                ShardPlan::load(&path, &manifest2, 100, &|| Ok(()))
-                    .err()
-                    .unwrap()
-                    .kind(),
-                ErrorKind::Corruption
-            );
-        }
-
+    fn super_index_bounds_and_batched_routing_match_single_row_routing() {
         let manifest4 = test_manifest(4, Metric::L2, 5);
         let kernel = manifest4.vector_kernel().unwrap();
         let below_count = SUPER_INDEX_MIN_CENTERS - 1;
@@ -1857,28 +1580,16 @@ mod tests {
             .collect();
         let (sc, children) = build_super_index(kernel, &centers, 2, &|| Ok(())).unwrap();
         assert!(!sc.is_empty() && sc.len() / 4 == children.len());
-        let super_plan = heavy_plan(4, centers.clone(), sc.clone(), children.clone());
-        let super_path = dir.path().join("plan-super.bin");
-        assert!(
-            super_plan
-                .save_if_absent(&super_path, &ScratchQuota::new(4 << 20), &|| Ok(()))
-                .unwrap()
-        );
-        let loaded = ShardPlan::load(&super_path, &manifest4, 10_000, &|| Ok(())).unwrap();
-        assert_eq!(
-            (
-                &loaded.heavy_trees[0].super_centers,
-                &loaded.heavy_trees[0].super_children
-            ),
-            (&sc, &children)
-        );
 
-        // Verify batched routing matches single-row routing for both direct and super-indexed plans.
+        // Batched routing matches single-row routing for both direct and super-indexed plans.
         let tk = TreeKey::encode(&[], &[]).unwrap();
         let queries: Vec<f32> = (0..70_usize)
             .flat_map(|i| [(i * 5) as f32, (i % 7) as f32, (i % 3) as f32, 1.0])
             .collect();
-        for p in [heavy_plan(4, below_centers, Vec::new(), Vec::new()), loaded] {
+        for p in [
+            heavy_plan(4, below_centers, Vec::new(), Vec::new()),
+            heavy_plan(4, centers, sc, children),
+        ] {
             let mut batch_out = vec![0_u32; 70];
             p.route_heavy_batch(kernel, 0, &queries, &mut batch_out);
             for i in 0..70 {
@@ -1887,57 +1598,6 @@ mod tests {
                     p.route_shard(kernel, &tk, &queries[i * 4..(i + 1) * 4])
                 );
             }
-        }
-
-        type Mutator<'a> = (&'static str, &'a dyn Fn(&mut ShardPlan));
-        let n_centers = n_super_centers as u32;
-        let cases: [Mutator<'_>; 6] = [
-            ("oob", &|b| {
-                b.heavy_trees[0].super_children[0].push(n_centers)
-            }),
-            ("empty", &|b| b.heavy_trees[0].super_children[0].clear()),
-            ("dup", &|b| {
-                let first = b.heavy_trees[0].super_children[0][0];
-                b.heavy_trees[0].super_children[0].insert(0, first);
-            }),
-            ("uncovered", &|b| {
-                for ch in &mut b.heavy_trees[0].super_children {
-                    ch.retain(|&c| c != n_centers - 1);
-                    if ch.is_empty() {
-                        ch.push(0);
-                    }
-                }
-            }),
-            ("missing", &|b| {
-                b.heavy_trees[0].super_centers.clear();
-                b.heavy_trees[0].super_children.clear();
-            }),
-            ("small", &|b| {
-                let dim = b.heavy_trees[0].dim;
-                b.heavy_trees[0].centers.truncate(4 * dim);
-                (
-                    b.heavy_trees[0].shard_count,
-                    b.light_shard_start,
-                    b.total_shards,
-                ) = (4, 4, 4);
-                b.heavy_trees[0].super_centers.truncate(dim);
-                b.heavy_trees[0].super_children = vec![vec![0, 1, 2, 3]];
-            }),
-        ];
-        for (name, mutate) in cases {
-            let mut bad = super_plan.clone();
-            mutate(&mut bad);
-            let p = dir.path().join(name);
-            let mut full = bad.encode_bytes().unwrap();
-            full.extend_from_slice(&xxh3_64(&full).to_be_bytes());
-            std::fs::write(&p, full).unwrap();
-            assert_eq!(
-                ShardPlan::load(&p, &manifest4, 10_000, &|| Ok(()))
-                    .err()
-                    .unwrap()
-                    .kind(),
-                ErrorKind::Corruption
-            );
         }
     }
 

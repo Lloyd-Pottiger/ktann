@@ -178,7 +178,7 @@ same `64 KiB` worst-case encoded `PartitionSynopsis` byte limit.
 
 Configuration, option, status, and report structs across the public API —
 including Bulk Build types (`BulkBuildOptions`, `BulkWorkerOptions`,
-`BulkBuildStatus`, `BulkCleanupPage`, `BulkBuildReport`) — use private fields,
+`BulkBuildStatus`, `BulkBuildReport`) — use private fields,
 `#[non_exhaustive]`, `Default` where meaningful, validated consuming `with_*`
 builders, and read-only getters. Public configuration types do not expose serde.
 
@@ -376,11 +376,6 @@ impl<B: Backend> Runtime<B> {
         options: BulkBuildOptions,
     ) -> Result<BulkBuildJob<B>>;
     pub async fn open_bulk_build(&self, name: &str) -> Result<BulkBuildJob<B>>;
-    pub async fn cleanup_bulk_builds(
-        &self,
-        maximum: usize,
-        after: Option<LogicalIndexId>,
-    ) -> Result<BulkCleanupPage>;
 }
 
 impl<B: Backend> BulkBuildJob<B> {
@@ -393,13 +388,12 @@ impl<B: Backend> BulkBuildJob<B> {
         options: BulkWorkerOptions,
         control: OperationOptions,
     ) -> Result<(Index<B>, BulkBuildReport)>;
-    pub async fn cleanup(&self) -> Result<()>;
     pub async fn abort(&self) -> Result<()>;
 }
 ```
 
-`start_bulk_build`, `open_bulk_build`, `status`, `complete`, `cleanup`, and
-`abort` also expose `_with_control` variants accepting `OperationOptions`.
+`start_bulk_build`, `open_bulk_build`, `status`, `complete`, and `abort` also
+expose `_with_control` variants accepting `OperationOptions`.
 Repeating an identical `start_bulk_build` recovers the reservation;
 `open_bulk_build` recovers an in-flight `Building` job without source I/O and
 rejects already-`Active` indexes with `InvalidArgument`. Incomplete builds are
@@ -409,33 +403,28 @@ rejected by ordinary serving calls with `IndexBuilding`.
   persisted with the reservation — `with_sample_items` (default `1,024`,
   `>= 2`) and `with_refinement_rounds` (`u8`, default `4`, range `0..=5`, where
   `0` disables Stage 3 intra-shard balanced Lloyd refinement).
-- **`BulkWorkerOptions`** (`new()` / `Default`): per-worker execution bounds
-  with validated consuming builders and read-only getters:
+- **`BulkWorkerOptions`** (`new()` / `Default`): execution bounds for the one
+  worker that runs a build, with validated consuming builders and read-only
+  getters:
 
 | Setting | Default | Validation / contract |
 | --- | --- | --- |
-| `workspace` (`with_workspace`) | `None` | `None` enforces zero-disk resident execution (`LimitExceeded` if spill is needed, `InvalidArgument` if `distributed_workers > 1`). `Some(dir)` supplies an existing absolute directory (`<= 3,900` UTF-8 bytes) for disk spill and multi-worker collaboration |
+| `workspace` (`with_workspace`) | `None` | `None` enforces zero-disk resident execution (`LimitExceeded` if spill is needed). `Some(dir)` supplies an existing absolute local directory (`<= 3,900` UTF-8 bytes) under which each spilling attempt creates and removes a private `ktann-bulk-*` scratch directory |
 | `parallelism` (`with_parallelism`) | `available_parallelism.clamp(1, 32)` | `1..=256`; per-worker CPU and backend-write concurrency |
-| `distributed_workers` (`with_distributed_workers`) | `1` | `1..=256`; `> 1` requires `with_workspace` and shares one job across processes via `open_bulk_build` + `complete` |
-| `unit_lease` (`with_unit_lease`) | `30 s` | `10 ms ..= 365 days`; renewable lease duration per collaborative `BuildUnit` |
-| `memory_bytes` (`with_memory_bytes`) | `512 MiB` | `> 0`; per-worker construction and refinement memory budget |
+| `memory_bytes` (`with_memory_bytes`) | `512 MiB` | `> 0`; construction, refinement, and upper-tree planning memory budget |
 | `graph_memory_bytes` (`with_graph_memory_bytes`) | `256 MiB` | `> 0`; worker-wide concurrent local HNSW construction ceiling |
 | `scratch_bytes` (`with_scratch_bytes`) | `64 GiB` | `> 0`; workspace disk-scratch ceiling |
 | `max_txn_mutations` / `max_txn_bytes` (`with_txn_limits`) | `5,000` / `4 MiB` | `max_mutations >= 2`, `max_bytes > 0`; capped by adapter admission budgets |
-| `validate_before_activate` (`with_validate_before_activate`) | `false` | Enables opt-in pre-activation frozen backend validation before `Loaded -> Active`; requesting `true` on a build loaded without `expected_kv_lthash` or joining a non-validating collaborative epoch fails closed with `InvalidArgument` |
 
 - **`BulkBuildStatus`**: `Preparing`, `Loading` (unit variant),
-  `Loaded { entries }`, `Validating { verified_entries, total_entries }`,
-  `Failed { kind }`, `Published`, `Dropping`, and `Aborted`.
+  `Loaded { entries }`, `Failed { kind }`, `Published`, `Dropping`, and
+  `Aborted`.
 - **`BulkBuildReport`** exposes per-phase durations (`plan`, `ingest`,
   `construct`, `emit`, `publish`), emitted counts (`records`, `trees`,
   `partitions`, `entries`), scratch bytes (`scratch_written_bytes`,
   `peak_scratch_bytes`), `in_memory_mode`, and `rotation_seed`.
-- **`BulkCleanupPage`** exposes `reclaimed`, `pending`, and continuation cursor
-  `next`.
-
 The [Bulk Build design](bulk-build.md) defines segmented snapshot capture,
-pipeline stages, collaborative coordination, failure recovery, and cleanup.
+pipeline stages, failure recovery, and publication.
 
 ### 7.3 Verification
 

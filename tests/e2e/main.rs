@@ -331,10 +331,9 @@ impl Harness {
                 "tree",
                 "sample-items",
                 "refinement-rounds",
-                "distributed-workers",
                 "memory-bytes",
             ],
-            &["disk", "validate", "leave-building", "reuse-runtime"],
+            &["disk", "leave-building", "reuse-runtime"],
             &[],
         );
         let reuse_runtime = directive.flag("reuse-runtime");
@@ -401,18 +400,11 @@ impl Harness {
         }
 
         let expect_disk = directive.flag("disk");
-        let distributed_workers = directive.arg_usize("distributed-workers", 1);
-        let mut worker_opts =
-            BulkWorkerOptions::new().with_validate_before_activate(directive.flag("validate"));
-        if expect_disk || distributed_workers > 1 {
+        let mut worker_opts = BulkWorkerOptions::new();
+        if expect_disk {
             let work_dir = temp_dir.path().join("work");
             std::fs::create_dir(&work_dir).expect("create bulk work dir");
             worker_opts = worker_opts.with_workspace(work_dir).expect("workspace");
-        }
-        if distributed_workers > 1 {
-            worker_opts = worker_opts
-                .with_distributed_workers(distributed_workers)
-                .expect("distributed workers");
         }
         if let Some(mem) = directive.arg("memory-bytes") {
             let bytes: usize = mem.parse().expect("memory-bytes");

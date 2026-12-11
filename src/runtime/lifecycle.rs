@@ -857,7 +857,7 @@ pub(crate) async fn build_status<B: Backend>(
     retry: RetryPolicy,
 ) -> Result<crate::api::BulkBuildStatus> {
     use crate::api::BulkBuildStatus;
-    use crate::storage::values::{BuildPhase, BuildUnit};
+    use crate::storage::values::BuildPhase;
     retry_read(options, retry, || async move {
         let mut txn = ReadLogicalTxn::bootstrap(backend.begin_read().await?);
         let id = expected.logical_index_id();
@@ -887,48 +887,6 @@ pub(crate) async fn build_status<B: Backend>(
             BuildPhase::Loaded => BulkBuildStatus::Loaded {
                 entries: state.total_entries,
             },
-            BuildPhase::Validating => {
-                let range = crate::storage::LogicalRange::build_units(
-                    id,
-                    crate::runtime::bulk_publish::STAGE_VALIDATE,
-                );
-                let mut cursor = None;
-                let mut verified_entries = 0_u64;
-                loop {
-                    let page = txn
-                        .scan(
-                            &range,
-                            cursor.as_ref(),
-                            crate::storage::backend::ScanLimits {
-                                item_limit: 260,
-                                byte_limit: 256 * 1024,
-                            },
-                        )
-                        .await?;
-                    for item in page.items() {
-                        let PersistentValue::BuildUnit(u) = item.value() else {
-                            return Err(Error::new(ErrorKind::Corruption));
-                        };
-                        if u.epoch() != state.epoch {
-                            return Err(Error::new(ErrorKind::Corruption));
-                        }
-                        if let BuildUnit::Complete { kv_count, .. } = u.as_ref() {
-                            verified_entries = verified_entries
-                                .checked_add(*kv_count)
-                                .filter(|&sum| sum <= state.total_entries)
-                                .ok_or_else(|| Error::new(ErrorKind::Corruption))?;
-                        }
-                    }
-                    cursor = page.into_next_cursor();
-                    if cursor.is_none() {
-                        break;
-                    }
-                }
-                BulkBuildStatus::Validating {
-                    verified_entries,
-                    total_entries: state.total_entries,
-                }
-            }
         })
     })
     .await

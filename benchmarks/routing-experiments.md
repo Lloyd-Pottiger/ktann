@@ -49,7 +49,6 @@ allocated Header slots) to verify identical leaf layouts across runs.
 | `sample_items` | `1024` | Construction training sample size |
 | `build_memory_bytes` | `1073741824` | Per-worker Bulk Build memory budget |
 | `build_scratch_bytes` | `68719476736` | Bulk Build workspace disk-scratch ceiling |
-| `validate_before_activate` | `false` | Enables pre-activation frozen backend validation |
 
 ### Measurement semantics
 

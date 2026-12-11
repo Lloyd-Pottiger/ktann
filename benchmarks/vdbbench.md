@@ -39,8 +39,7 @@ cache. FoundationDB keeps its default allocation.
 - **Optimize**: Checks expected record count and seals the `InputSnapshot`,
   then runs sharded leaf construction with Stage 3 intra-shard balanced Lloyd
   refinement before direct serving KV emission, pipelined multi-lane loading,
-  optional pre-activation frozen validation (`validate_before_activate`, default
-  `false`), and atomic publication. Repeated successful Optimize returns the
+  and atomic publication. Repeated successful Optimize returns the
   existing result without rebuilding. Sealed input and the same Bulk Build job
   are retained for transient retries; terminal preparation errors require a
   fresh case.

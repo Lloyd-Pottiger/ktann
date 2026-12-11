@@ -1,19 +1,15 @@
-//! Unified index-scoped Bulk Build request identity, phase, writer fence, and sealed digests.
+//! Unified index-scoped Bulk Build request identity, phase, writer fence, and sealed inventory.
 
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-use bytes::Bytes;
-
 use crate::api::{BulkBuildOptions, Error, ErrorKind, Result};
-use crate::bulk::{INPUT_MANIFEST_BYTES, InputManifest, LtHash};
+use crate::bulk::{INPUT_MANIFEST_BYTES, InputManifest};
 
 use super::corrupt;
 use super::wire::{Decoder, Encoder};
 
 const MAX_SOURCE_PATH_BYTES: usize = 4096;
-pub(crate) const MAX_SPLIT_KEYS: usize = 255;
-const MAX_SPLIT_KEY_BYTES: usize = 16 * 1024;
 
 /// The immutable request identity that owns a reserved `Building` Logical Index.
 ///
@@ -80,14 +76,12 @@ impl fmt::Debug for BuildDescriptor {
 /// High-level persisted phase of one Bulk Build.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum BuildPhase {
-    /// Reserved or preparing plan and intermediate shard units.
+    /// Reserved and not yet claimed by a worker (`epoch == 0`).
     Preparing,
-    /// Serving KV entries are being emitted into the hidden index.
+    /// A worker owns `epoch` and is constructing and emitting serving KV entries.
     Loading,
-    /// All serving KV entries and expected multiset digests are sealed.
+    /// All serving KV entries are written and their inventory is sealed.
     Loaded,
-    /// Writers are revoked and parallel slice validation is in progress.
-    Validating,
 }
 
 impl BuildPhase {
@@ -96,7 +90,6 @@ impl BuildPhase {
             Self::Preparing => 0,
             Self::Loading => 1,
             Self::Loaded => 2,
-            Self::Validating => 3,
         }
     }
 
@@ -105,7 +98,6 @@ impl BuildPhase {
             0 => Ok(Self::Preparing),
             1 => Ok(Self::Loading),
             2 => Ok(Self::Loaded),
-            3 => Ok(Self::Validating),
             _ => Err(corrupt()),
         }
     }
@@ -115,24 +107,21 @@ impl BuildPhase {
 ///
 /// Combines the immutable [`BuildDescriptor`] with mutable execution phase,
 /// attempt epoch (`0` when freshly reserved, `>= 1` once claimed), writer
-/// fence token, terminal failure, topology counts, and sealed validation
-/// inventory. Deleted atomically when the Index Manifest transitions to `Active`.
+/// fence token, terminal failure, and sealed topology counts. Deleted atomically
+/// when the Index Manifest transitions to `Active`.
 #[derive(Clone, Eq, PartialEq)]
 pub struct BuildState {
     pub(crate) descriptor: BuildDescriptor,
     pub(crate) phase: BuildPhase,
     /// `0` when freshly reserved (unclaimed); `>= 1` once a worker claims an attempt.
     pub(crate) epoch: u64,
-    /// Non-zero while writers for `epoch >= 1` are authorized; `[0; 32]` when reserved or frozen.
+    /// Non-zero once `epoch >= 1` authorizes one writer; `[0; 32]` while reserved.
     pub(crate) writer_token: [u8; 32],
     pub(crate) failure: Option<ErrorKind>,
     pub(crate) total_records: u64,
     pub(crate) total_entries: u64,
     pub(crate) trees: u64,
     pub(crate) partitions: u64,
-    /// Optional 512-bit homomorphic KV digest computed when `validate_before_activate` is enabled.
-    pub(crate) expected_kv_lthash: Option<LtHash>,
-    pub(crate) validation_split_keys: Vec<Bytes>,
 }
 
 impl BuildState {
@@ -150,8 +139,6 @@ impl BuildState {
             total_entries: 0,
             trees: 0,
             partitions: 0,
-            expected_kv_lthash: None,
-            validation_split_keys: Vec::new(),
         }
     }
 
@@ -159,12 +146,6 @@ impl BuildState {
     #[must_use]
     pub const fn descriptor(&self) -> &BuildDescriptor {
         &self.descriptor
-    }
-
-    /// Disjoint keyspace slices (`validation_split_keys.len() + 1`) used during validation.
-    #[must_use]
-    pub(crate) const fn validation_slices(&self) -> u32 {
-        (self.validation_split_keys.len() as u32) + 1
     }
 
     /// Returns whether `kind` is a terminal persisted bulk-build failure category.
@@ -182,22 +163,12 @@ impl BuildState {
                 || self.total_entries != 0
                 || self.trees != 0
                 || self.partitions != 0
-                || self.expected_kv_lthash.is_some()
-                || !self.validation_split_keys.is_empty()
             {
                 return Err(Error::invalid_argument());
             }
             return Ok(());
         }
-        if (self.phase == BuildPhase::Validating) != (self.writer_token == [0; 32])
-            || (self.phase == BuildPhase::Validating && self.expected_kv_lthash.is_none())
-            || self.validation_split_keys.len() > MAX_SPLIT_KEYS
-            || self
-                .validation_split_keys
-                .iter()
-                .any(|k| k.is_empty() || k.len() > MAX_SPLIT_KEY_BYTES)
-            || self.validation_split_keys.windows(2).any(|w| w[0] >= w[1])
-        {
+        if self.phase == BuildPhase::Preparing || self.writer_token == [0; 32] {
             return Err(Error::invalid_argument());
         }
         Ok(())
@@ -252,17 +223,6 @@ pub(super) fn encode(encoder: &mut Encoder, state: &BuildState) -> Result<()> {
     encoder.u64(state.total_entries);
     encoder.u64(state.trees);
     encoder.u64(state.partitions);
-    match state.expected_kv_lthash {
-        None => encoder.u8(0),
-        Some(hash) => {
-            encoder.u8(1);
-            encoder.bytes(&hash.encode());
-        }
-    }
-    encoder.u16(state.validation_split_keys.len() as u16);
-    for key in &state.validation_split_keys {
-        encoder.sized_bytes(key, MAX_SPLIT_KEY_BYTES)?;
-    }
     Ok(())
 }
 
@@ -298,19 +258,6 @@ pub(super) fn decode(decoder: &mut Decoder) -> Result<BuildState> {
     let total_entries = decoder.u64()?;
     let trees = decoder.u64()?;
     let partitions = decoder.u64()?;
-    let expected_kv_lthash = match decoder.u8()? {
-        0 => None,
-        1 => Some(LtHash::decode(&decoder.array()?)),
-        _ => return Err(corrupt()),
-    };
-    let split_count = usize::from(decoder.u16()?);
-    if split_count > MAX_SPLIT_KEYS {
-        return Err(corrupt());
-    }
-    let mut validation_split_keys = Vec::with_capacity(split_count);
-    for _ in 0..split_count {
-        validation_split_keys.push(decoder.sized_bytes(MAX_SPLIT_KEY_BYTES)?);
-    }
     let value = BuildState {
         descriptor,
         phase,
@@ -321,8 +268,6 @@ pub(super) fn decode(decoder: &mut Decoder) -> Result<BuildState> {
         total_entries,
         trees,
         partitions,
-        expected_kv_lthash,
-        validation_split_keys,
     };
     value.validate().map_err(|_| corrupt())?;
     Ok(value)

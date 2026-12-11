@@ -226,8 +226,8 @@ while charging every visited object, issue, and resident buffer/map byte against
 - conservative recomputed non-Tree-Key leaf synopses, offline
   `validate_bloom_consistency` (deferred from read-path `decode_raw`), and
   absence of stray `Synopsis` keys on zero-synopsis schemas;
-- absent leftover `BuildState` keys on `Active` indexes (tolerating deferred
-  `BuildUnit` keys until cleanup), valid canonical `MaintenanceHint` framing and
+- absent leftover `BuildState` keys on `Active` indexes, valid canonical
+  `MaintenanceHint` framing and
   `b""` values (tolerating stale advisory hints);
 - internal `Header::child_digest` exact agreement with folded `ChildEntry`
   digests, contiguous bounded `ChildDelta` epoch windows (`<= CHILD_DELTA_WINDOW`),
