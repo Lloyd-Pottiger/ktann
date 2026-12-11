@@ -114,6 +114,15 @@ routing configuration, then send operation `resume` with `dataset`, `records`,
 and `leaf_beam` to open the published `vdbbench` index without rebuilding. A
 running bridge accepts only one `reset` or `resume`.
 
+On FoundationDB, warm the storage servers' page cache before timing a session
+that follows a Bulk Build or a cluster restart. Run one full pass over the
+query set, or wait until storage disk reads fall to about zero. Until the
+cache is warm, searches with a `PartitionCache` smaller than the working set
+are bound by random disk reads. They can take seconds and fail with `Backend`
+(`1007 transaction_too_old`) when the snapshot outlives FoundationDB's
+read window. On the local redwood setup with 8c32g offload disks, warming took
+4–7 minutes ([#308](https://github.com/Lloyd-Pottiger/ktann/issues/308)).
+
 ## Private wire protocol
 
 The private Unix-socket protocol is unversioned (update client and bridge
