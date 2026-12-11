@@ -52,6 +52,7 @@ tracing-subscriber = "0.3"
 
 [lints.rust]
 missing_docs = "deny"
-# Denied rather than forbidden so the runtime-dispatched x86 SIMD dot kernels
-# in `src/search/rabitq/dot.rs` can opt in; no other module may.
+# Denied rather than forbidden so the runtime-dispatched x86 SIMD kernels in
+# `src/search/rabitq/dot.rs` and the exact-rerank target-feature entry points
+# in `src/search/numeric.rs` can opt in; no other module may.
 unsafe_code = "deny"

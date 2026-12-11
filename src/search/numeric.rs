@@ -155,6 +155,7 @@ impl MetricKernel {
             components: query,
             metric: self.metric,
             norm,
+            isa: WideIsa::detect(),
         }
     }
 }
@@ -590,102 +591,69 @@ fn distance_validated_f64_fallback(metric: Metric, routing: &[f32], centroid: &[
     distance_validated_f64(metric, routing, centroid)
 }
 
-/// Fixed eight-chain non-FMA `f64` reduction structured as two contiguous
-/// `[f64; 4]` accumulators with the tail branch isolated so LLVM emits clean
-/// `f64x2`/`f64x4` SIMD with zero lane gathers or stack spills.
+/// Fixed eight-chain non-FMA `f64` reduction: lane `k` accumulates terms
+/// `k, k + 8, ...` (the tail continues lanes `0..len % 8`), then the lanes
+/// reduce as `((l0 + l1) + (l2 + l3)) + ((l4 + l5) + (l6 + l7))`.
+///
+/// One `[f64; 8]` accumulator over whole-block conversions keeps every step
+/// element-wise, so LLVM emits straight `f64` vector code (2/4/8 lanes by
+/// target) without per-lane shuffles, and the result is identical on every
+/// path.
 #[inline(always)]
 fn sum_f64_8(
     left: &[f32],
-    right_blocks: impl ExactSizeIterator<Item = [f32; 8]>,
-    right_tail: impl ExactSizeIterator<Item = f32>,
+    right_blocks: impl Iterator<Item = [f32; 8]>,
+    right_tail: impl Iterator<Item = f32>,
     term: impl Fn(f64, f64) -> f64,
 ) -> f64 {
-    let mut s0 = [0.0_f64; 4];
-    let mut s1 = [0.0_f64; 4];
+    let mut lanes = [0.0_f64; 8];
     let (l_blocks, l_tail) = left.as_chunks::<8>();
     for (a, b) in l_blocks.iter().zip(right_blocks) {
-        for k in 0..4 {
-            s0[k] += term(f64::from(a[k]), f64::from(b[k]));
-        }
-        for k in 0..4 {
-            s1[k] += term(f64::from(a[k + 4]), f64::from(b[k + 4]));
+        let a = a.map(f64::from);
+        let b = b.map(f64::from);
+        for k in 0..8 {
+            lanes[k] += term(a[k], b[k]);
         }
     }
-    if !l_tail.is_empty() {
-        let mut sums = [s0[0], s0[1], s0[2], s0[3], s1[0], s1[1], s1[2], s1[3]];
-        for (offset, (&a, b)) in l_tail.iter().zip(right_tail).enumerate() {
-            sums[offset] += term(f64::from(a), f64::from(b));
-        }
-        reduce_f64_8(
-            [sums[0], sums[1], sums[2], sums[3]],
-            [sums[4], sums[5], sums[6], sums[7]],
-        )
-    } else {
-        reduce_f64_8(s0, s1)
+    for (lane, (&a, b)) in lanes.iter_mut().zip(l_tail.iter().zip(right_tail)) {
+        *lane += term(f64::from(a), f64::from(b));
     }
+    reduce_lanes(lanes)
 }
 
 /// Dual fixed eight-chain non-FMA `f64` `(dot, right_norm_sq)` reduction
-/// structured as two `[f64; 4]` accumulator pairs with separated dot and norm
-/// loops per 8-block so LLVM keeps contiguous SIMD pairs without shuffles.
+/// with the same lane assignment and reduction order as [`sum_f64_8`].
 #[inline(always)]
 fn cosine_f64_8(
     left: &[f32],
-    right_blocks: impl ExactSizeIterator<Item = [f32; 8]>,
-    right_tail: impl ExactSizeIterator<Item = f32>,
+    right_blocks: impl Iterator<Item = [f32; 8]>,
+    right_tail: impl Iterator<Item = f32>,
 ) -> (f64, f64) {
-    let mut d0 = [0.0_f64; 4];
-    let mut d1 = [0.0_f64; 4];
-    let mut n0 = [0.0_f64; 4];
-    let mut n1 = [0.0_f64; 4];
+    let mut dot = [0.0_f64; 8];
+    let mut norm = [0.0_f64; 8];
     let (l_blocks, l_tail) = left.as_chunks::<8>();
     for (a, b) in l_blocks.iter().zip(right_blocks) {
-        let b_lo = [
-            f64::from(b[0]),
-            f64::from(b[1]),
-            f64::from(b[2]),
-            f64::from(b[3]),
-        ];
-        for k in 0..4 {
-            d0[k] += f64::from(a[k]) * b_lo[k];
-        }
-        for k in 0..4 {
-            n0[k] += b_lo[k] * b_lo[k];
-        }
-        let b_hi = [
-            f64::from(b[4]),
-            f64::from(b[5]),
-            f64::from(b[6]),
-            f64::from(b[7]),
-        ];
-        for k in 0..4 {
-            d1[k] += f64::from(a[k + 4]) * b_hi[k];
-        }
-        for k in 0..4 {
-            n1[k] += b_hi[k] * b_hi[k];
+        let a = a.map(f64::from);
+        let b = b.map(f64::from);
+        for k in 0..8 {
+            dot[k] += a[k] * b[k];
+            norm[k] += b[k] * b[k];
         }
     }
-    if !l_tail.is_empty() {
-        let mut dot = [d0[0], d0[1], d0[2], d0[3], d1[0], d1[1], d1[2], d1[3]];
-        let mut norm = [n0[0], n0[1], n0[2], n0[3], n1[0], n1[1], n1[2], n1[3]];
-        for (offset, (&a, b)) in l_tail.iter().zip(right_tail).enumerate() {
-            let bv = f64::from(b);
-            dot[offset] += f64::from(a) * bv;
-            norm[offset] += bv * bv;
-        }
-        (
-            reduce_f64_8(
-                [dot[0], dot[1], dot[2], dot[3]],
-                [dot[4], dot[5], dot[6], dot[7]],
-            ),
-            reduce_f64_8(
-                [norm[0], norm[1], norm[2], norm[3]],
-                [norm[4], norm[5], norm[6], norm[7]],
-            ),
-        )
-    } else {
-        (reduce_f64_8(d0, d1), reduce_f64_8(n0, n1))
+    for (k, (&a, b)) in l_tail.iter().zip(right_tail).enumerate() {
+        let b = f64::from(b);
+        dot[k] += f64::from(a) * b;
+        norm[k] += b * b;
     }
+    (reduce_lanes(dot), reduce_lanes(norm))
+}
+
+#[inline(always)]
+fn reduce_lanes(lanes: [f64; 8]) -> f64 {
+    reduce_f64_8(
+        [lanes[0], lanes[1], lanes[2], lanes[3]],
+        [lanes[4], lanes[5], lanes[6], lanes[7]],
+    )
 }
 
 /// Scores one validated pair under `metric` using fixed eight-chain non-FMA
@@ -728,10 +696,16 @@ fn squared_norm_8(vector: &[f32]) -> f64 {
 /// returning ranking values (squared Euclidean for L2, negated dot for Inner
 /// Product, and `1 - cos` for Cosine) so L2 `.sqrt()` runs only on the final
 /// `<= k` winners via [`Self::public_distance`].
+///
+/// Scoring runs the same safe Rust on every path; on `x86_64` with AVX2 it is
+/// compiled under that target feature ([`WideIsa`]) so the `f64` lanes
+/// vectorize 4-wide. IEEE element-wise operations without FMA contraction and
+/// the fixed reduction order keep rankings bit-identical across paths.
 pub(crate) struct ExactQuery<'a> {
     components: &'a [f32],
     metric: Metric,
     norm: f64,
+    isa: WideIsa,
 }
 
 impl ExactQuery<'_> {
@@ -748,6 +722,31 @@ impl ExactQuery<'_> {
     /// Scores a validated finite record of the query dimension, returning its
     /// deterministic exact ranking value.
     pub(crate) fn distance_validated(&self, record: &[f32]) -> Result<f64> {
+        #[cfg(target_arch = "x86_64")]
+        return wide::distance_validated(self, record);
+        #[cfg(not(target_arch = "x86_64"))]
+        return self.distance_validated_portable(record);
+    }
+
+    /// Validates canonical little-endian `f32` bytes (rejecting NaN, +/-Inf,
+    /// and `-0.0` fail-closed as `Corruption`) and computes exact eight-chain
+    /// `f64` ranking directly over raw persistent vector bytes.
+    pub(crate) fn distance_le_bytes(&self, raw_vector: &[u8]) -> Result<f64> {
+        #[cfg(target_arch = "x86_64")]
+        return wide::distance_le_bytes(self, raw_vector);
+        #[cfg(not(target_arch = "x86_64"))]
+        return self.distance_le_bytes_portable(raw_vector);
+    }
+
+    /// Replaces the detected path, for cross-path parity tests.
+    #[cfg(test)]
+    fn with_isa(mut self, isa: WideIsa) -> Self {
+        self.isa = isa;
+        self
+    }
+
+    #[inline(always)]
+    fn distance_validated_portable(&self, record: &[f32]) -> Result<f64> {
         if record.len() != self.components.len() {
             return Err(Error::new(ErrorKind::Corruption));
         }
@@ -755,15 +754,16 @@ impl ExactQuery<'_> {
         self.score_blocks(r_blocks.iter().copied(), r_tail.iter().copied())
     }
 
-    /// Validates canonical little-endian `f32` bytes (rejecting NaN, +/-Inf,
-    /// and `-0.0` fail-closed as `Corruption`) and computes exact eight-chain
-    /// `f64` ranking directly over raw persistent vector bytes.
-    pub(crate) fn distance_le_bytes(&self, raw_vector: &[u8]) -> Result<f64> {
+    #[inline(always)]
+    fn distance_le_bytes_portable(&self, raw_vector: &[u8]) -> Result<f64> {
         validate_canonical_le_f32s(raw_vector, self.components.len())?;
         let (r_blocks, r_tail_bytes) = raw_vector.as_chunks::<32>();
         let r_tail = r_tail_bytes.as_chunks::<4>().0;
         self.score_blocks(
-            r_blocks.iter().map(read_le_f32_8),
+            r_blocks.iter().map(|block| {
+                let words = block.as_chunks::<4>().0;
+                std::array::from_fn(|i| f32::from_le_bytes(words[i]))
+            }),
             r_tail.iter().copied().map(f32::from_le_bytes),
         )
     }
@@ -771,8 +771,8 @@ impl ExactQuery<'_> {
     #[inline(always)]
     fn score_blocks(
         &self,
-        blocks: impl ExactSizeIterator<Item = [f32; 8]>,
-        tail: impl ExactSizeIterator<Item = f32>,
+        blocks: impl Iterator<Item = [f32; 8]>,
+        tail: impl Iterator<Item = f32>,
     ) -> Result<f64> {
         match self.metric {
             Metric::L2 => Ok(sum_f64_8(self.components, blocks, tail, |q, b| {
@@ -788,13 +788,97 @@ impl ExactQuery<'_> {
     }
 }
 
+/// The target features exact reranking is compiled for, detected once per
+/// [`ExactQuery`].
+///
+/// AVX2 only: an AVX-512 build of the same eight-chain reduction measured
+/// slower than AVX2 (the chains are add-latency bound, so wider vectors do
+/// not help). The variant is private to this module so the AVX2 path is only
+/// selected after runtime detection.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum WideIsa {
+    Portable,
+    #[cfg(target_arch = "x86_64")]
+    Avx2,
+}
+
+impl WideIsa {
+    /// Returns the AVX2 path when the running CPU supports it; `std` caches
+    /// detection.
+    fn detect() -> Self {
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2") {
+            return Self::Avx2;
+        }
+        Self::Portable
+    }
+
+    /// Every path the running CPU supports, for parity tests.
+    #[cfg(test)]
+    fn supported() -> Vec<Self> {
+        let mut all = vec![Self::Portable];
+        if Self::detect() != Self::Portable {
+            all.push(Self::detect());
+        }
+        all
+    }
+}
+
+/// Exact reranking entry points compiled with AVX2. Each body is the portable
+/// safe Rust inlined into the feature-enabled function, so only the
+/// instruction width differs.
+#[cfg(target_arch = "x86_64")]
+#[expect(
+    unsafe_code,
+    reason = "runtime-dispatched x86 target-feature entry points for exact reranking"
+)]
+mod wide {
+    use super::{ExactQuery, Result, WideIsa};
+
+    /// Dispatches [`ExactQuery::distance_validated`] to the detected path.
+    #[inline]
+    pub(super) fn distance_validated(q: &ExactQuery<'_>, record: &[f32]) -> Result<f64> {
+        match q.isa {
+            WideIsa::Portable => q.distance_validated_portable(record),
+            // SAFETY: `WideIsa::detect` confirmed AVX2.
+            WideIsa::Avx2 => unsafe { distance_validated_avx2(q, record) },
+        }
+    }
+
+    /// Dispatches [`ExactQuery::distance_le_bytes`] to the detected path.
+    #[inline]
+    pub(super) fn distance_le_bytes(q: &ExactQuery<'_>, raw: &[u8]) -> Result<f64> {
+        match q.isa {
+            WideIsa::Portable => q.distance_le_bytes_portable(raw),
+            // SAFETY: `WideIsa::detect` confirmed AVX2.
+            WideIsa::Avx2 => unsafe { distance_le_bytes_avx2(q, raw) },
+        }
+    }
+
+    /// # Safety
+    ///
+    /// The CPU must support AVX2.
+    #[target_feature(enable = "avx2")]
+    unsafe fn distance_validated_avx2(q: &ExactQuery<'_>, record: &[f32]) -> Result<f64> {
+        q.distance_validated_portable(record)
+    }
+
+    /// # Safety
+    ///
+    /// The CPU must support AVX2.
+    #[target_feature(enable = "avx2")]
+    unsafe fn distance_le_bytes_avx2(q: &ExactQuery<'_>, raw: &[u8]) -> Result<f64> {
+        q.distance_le_bytes_portable(raw)
+    }
+}
+
 /// Validates that `raw_vector` holds `dim` canonical little-endian `f32`
 /// values (rejecting `NaN`, `±Inf`, and `-0.0` fail-closed as `Corruption`).
 ///
 /// Kept separate from the `f64` distance reduction so both this flat `u32`
 /// bitmask scan and the downstream `f64` accumulation auto-vectorize cleanly
 /// without LLVM SLP lane gathers or register spills.
-#[inline]
+#[inline(always)]
 fn validate_canonical_le_f32s(raw_vector: &[u8], dim: usize) -> Result<()> {
     if raw_vector.len() != dim.saturating_mul(4) {
         return Err(Error::new(ErrorKind::Corruption));
@@ -833,12 +917,6 @@ pub(crate) fn decode_canonical_le_f32s(raw_vector: &[u8], dim: usize) -> Result<
 }
 
 #[inline(always)]
-fn read_le_f32_8(block: &[u8; 32]) -> [f32; 8] {
-    let chunks = block.as_chunks::<4>().0;
-    std::array::from_fn(|i| f32::from_le_bytes(chunks[i]))
-}
-
-#[inline]
 fn finish_cosine_exact(dot: f64, query_norm: f64, record_norm_sq: f64) -> Result<f64> {
     let record_norm = record_norm_sq.sqrt();
     if !record_norm.is_finite() || record_norm == 0.0 {
@@ -1406,6 +1484,54 @@ mod tests {
                     };
                     let tol = (dim + 4) as f64 * eps * magnitude;
                     prop_assert!((d_ab - expected).abs() <= tol);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn exact_rankings_are_bit_identical_on_every_wide_path() {
+        let mut state = 0x1234_5678_9abc_def0_u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            // Mix magnitudes so f64 accumulation order is observable.
+            let mantissa = (state >> 40) as f32 / (1_u64 << 24) as f32 - 0.5;
+            let exponent = ((state >> 8) % 24) as i32 - 12;
+            mantissa * 2.0_f32.powi(exponent)
+        };
+        for metric in [Metric::L2, Metric::InnerProduct, Metric::Cosine] {
+            for dimension in [1, 7, 8, 9, 31, 64, 768, 1_000] {
+                let kernel = MetricKernel::new(dimension, metric).unwrap();
+                let query: Vec<f32> = (0..dimension).map(|_| next()).collect();
+                let norm = kernel.norm_validated(&query);
+                for _ in 0..8 {
+                    let record: Vec<f32> = (0..dimension).map(|_| next()).collect();
+                    let raw: Vec<u8> = record.iter().flat_map(|v| v.to_le_bytes()).collect();
+                    let reference = kernel
+                        .exact_query_from_validated(&query, norm)
+                        .with_isa(WideIsa::Portable);
+                    let want = reference.distance_validated(&record).unwrap();
+                    assert_eq!(
+                        reference.distance_le_bytes(&raw).unwrap().to_bits(),
+                        want.to_bits()
+                    );
+                    for isa in WideIsa::supported() {
+                        let exact = kernel
+                            .exact_query_from_validated(&query, norm)
+                            .with_isa(isa);
+                        assert_eq!(
+                            exact.distance_validated(&record).unwrap().to_bits(),
+                            want.to_bits(),
+                            "{isa:?} {metric:?} dimension={dimension}"
+                        );
+                        assert_eq!(
+                            exact.distance_le_bytes(&raw).unwrap().to_bits(),
+                            want.to_bits(),
+                            "{isa:?} {metric:?} dimension={dimension}"
+                        );
+                    }
                 }
             }
         }

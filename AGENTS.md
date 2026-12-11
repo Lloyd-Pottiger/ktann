@@ -176,8 +176,9 @@ Production code uses no nightly features.
   invariant is statically guaranteed and documented. Production libraries
   forbid `unsafe`, except the runtime-dispatched x86 SIMD kernels in
   `src/search/rabitq/dot.rs` (FastScan leaf-scan bit sums and bounds, and
-  centroid-code dots), which must stay bit-identical to their portable
-  kernels; keep any test-only FFI exceptions narrowly scoped.
+  centroid-code dots) and the exact-rerank target-feature entry points in
+  `src/search/numeric.rs`, which must stay bit-identical to their portable
+  paths; keep any test-only FFI exceptions narrowly scoped.
 - Document public APIs in backend-neutral terms. Use `rustfmt` defaults and
   keep Clippy clean under the repository command above.
 

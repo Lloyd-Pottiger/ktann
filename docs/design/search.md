@@ -57,7 +57,10 @@ zero centroid remains zero. Distance ties resolve to the smaller Partition Key.
 Exact reranking uses a separate `ExactQuery` kernel over the unrotated original
 vector, accumulates strictly in fixed eight-chain `f64` (fusing canonical
 little-endian `f32` validation directly over raw `VectorRecord` bytes or
-cached `Arc<[f32]>` vectors), and defines:
+cached `Arc<[f32]>` vectors), and defines the rankings below. On `x86_64` the
+same code is compiled under AVX2 when the CPU supports it; with no FMA
+contraction and the fixed reduction order, rankings are bit-identical to the
+portable path:
 
 - **L2**: squared distance `sum((q_i - x_i)^2)`, with `SearchHit::distance`
   returning its Euclidean square root;
