@@ -165,8 +165,24 @@ The process-local count of pending plus running actionable Fixups used to observ
 _Avoid_: Partition count, convergence state
 
 **Build State**:
-The index-scoped authoritative record for one `Building` Logical Index combining its immutable request identity with mutable build phase, writer fencing, failure, and sealed counts.
+The index-scoped authoritative record for one `Building` Logical Index combining its immutable request identity with the claimed epoch, writer fence, bound Unit Plan, and terminal failure.
 _Avoid_: Active manifest, durable work queue
+
+**Stage Artifact**:
+Opaque, versioned, checksummed bytes exchanged between Bulk Build stage primitives, bound to one Build Plan and addressed by a public routing key.
+_Avoid_: Shard file, persistent format
+
+**Unit Plan**:
+The deterministic partition of one Bulk Build's serving emission into Build Units, each owning a fixed set of serving keys; claiming an epoch binds it.
+_Avoid_: Schedule, work queue
+
+**Build Unit**:
+One deterministic emission task of a Unit Plan whose every attempt writes the same serving keys with the same bytes.
+_Avoid_: Lease, task attempt
+
+**Unit Receipt**:
+The plain record of what one Build Unit wrote under an epoch — Record-ID interval, Partition Key spans, Tree Manifest high-water marks, counts, and conservation digests — checked as a complete set before publication.
+_Avoid_: Signed token, checkpoint
 
 ## Relationships
 
@@ -181,5 +197,5 @@ _Avoid_: Active manifest, durable work queue
 - A **Filter Predicate** enforces exact SQL three-valued eligibility on every returned hit; **Partition Synopses** only prune work conservatively and never replace exact filtering.
 - A **Local Graph Index** binds an asynchronously maintained, snapshot-validated local HNSW graph to each sufficiently large internal partition while preserving the tree as the authoritative storage and maintenance structure.
 - A **Search Outcome** is governed by one **Search Budget** across **Tree Fan-out**, traversal, and exact reranking over one consistent backend snapshot; results depend only on the snapshot and budgets, not on **Partition Cache** warmth.
-- **Bulk Build** reserves a hidden `Building` **Logical Index** with a **Build State**, executes one worker across **Coarse Shards**, verifies exact membership and tree-closure digests, and atomically transitions the index to Active.
+- **Bulk Build** reserves a hidden `Building` **Logical Index** with a **Build State**, exchanges **Stage Artifacts** across **Coarse Shards**, writes serving data through the **Build Units** of one claimed **Unit Plan**, and atomically transitions the index to Active once one **Unit Receipt** per unit verifies exact membership and tree closure.
 - **Index Verification** runs read-only within one snapshot alongside foreground work and never mutates or repairs persistent state.

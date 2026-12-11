@@ -365,7 +365,9 @@ whole-load atomicity contract.
 
 Bulk Build reserves and constructs a new hidden `Building` Logical Index from a
 caller-owned immutable `InputSnapshot` and atomically publishes it as an
-ordinary Active `Index`:
+ordinary Active `Index`. `complete` is the local driver; the stage primitives
+let an external engine run the same build across machines
+([Bulk Build](bulk-build.md#4-stage-primitives)):
 
 ```rust
 impl<B: Backend> Runtime<B> {
@@ -389,42 +391,190 @@ impl<B: Backend> BulkBuildJob<B> {
         control: OperationOptions,
     ) -> Result<(Index<B>, BulkBuildReport)>;
     pub async fn abort(&self) -> Result<()>;
+
+    // Pure stage primitives: no backend writes, byte-deterministic.
+    pub async fn plan(
+        &self,
+        input: &InputSnapshot,
+        options: &BulkWorkerOptions,
+    ) -> Result<BuildPlan>;
+    pub async fn scatter(
+        &self,
+        plan: &BuildPlan,
+        input: &InputSnapshot,
+        scatter_unit: u32,
+        options: &BulkWorkerOptions,
+    ) -> Result<Vec<StageArtifact>>;
+    pub async fn merge_summaries(
+        &self,
+        plan: &BuildPlan,
+        summaries: Vec<StageArtifact>,
+    ) -> Result<StageArtifact>;
+    pub async fn shard_map(
+        &self,
+        plan: &BuildPlan,
+        scatter_summaries: Vec<StageArtifact>,
+    ) -> Result<ShardMap>;
+    pub async fn leaves(
+        &self,
+        plan: &BuildPlan,
+        shard_map: &ShardMap,
+        shard: u32,
+        rows: Vec<StageArtifact>,
+        options: &BulkWorkerOptions,
+    ) -> Result<Vec<StageArtifact>>;
+    pub async fn unit_plan(
+        &self,
+        plan: &BuildPlan,
+        shard_map: &ShardMap,
+        shard_summaries: Vec<StageArtifact>,
+    ) -> Result<UnitPlan>;
+
+    // Epoch, emission, and publication.
+    pub async fn claim(&self, units: &UnitPlan) -> Result<WriterGrant>;
+    pub async fn run_unit(
+        &self,
+        grant: &WriterGrant,
+        units: &UnitPlan,
+        unit: u32,
+        inputs: Vec<StageArtifact>,
+        input: &InputSnapshot,
+        options: &BulkWorkerOptions,
+    ) -> Result<UnitOutput>;
+    pub async fn publish(&self, receipts: Vec<UnitReceipt>) -> Result<Index<B>>;
 }
+
+/// Opaque, versioned, checksummed bytes plus their public routing key.
+pub struct StageArtifact { /* private */ }
+impl StageArtifact {
+    pub fn key(&self) -> ArtifactKey;
+    pub fn as_bytes(&self) -> &[u8];
+    pub fn from_bytes(bytes: Bytes) -> Result<Self>; // header and checksum only
+}
+
+#[non_exhaustive]
+pub enum ArtifactKey {
+    ScatterRows { scatter: u32, shard: u32 },
+    ScatterIds { scatter: u32, bucket: u32 },
+    ScatterSummary,
+    ShardState { shard: u32 },
+    ShardCenters { shard: u32 },
+    ShardLocations { shard: u32, bucket: u32 },
+    ShardSummary,
+    LeafParents { shard: u32 },
+    Level2 { tree: u32, group: u32 },
+    Level2Parents { tree: u32 },
+}
+
+/// `BuildPlan`, `ShardMap`, and `UnitPlan` share this shape; each wraps one
+/// barrier artifact.
+impl BuildPlan {
+    pub fn digest(&self) -> [u8; 32];
+    pub fn scatter_units(&self) -> u32;
+    pub fn to_artifact(&self) -> StageArtifact;
+    pub fn from_artifact(artifact: StageArtifact) -> Result<Self>;
+}
+impl ShardMap {
+    /// Destination shard whose `leaves` call consumes a `ScatterRows` key.
+    pub fn route(&self, key: &ArtifactKey) -> Option<u32>;
+    pub fn leaf_shards(&self) -> impl Iterator<Item = u32> + '_;
+}
+impl UnitPlan {
+    pub fn units(&self) -> &[UnitSpec];
+    /// Units that consume an artifact (scatter, leaves, or unit output).
+    pub fn consumers(&self, key: &ArtifactKey) -> impl Iterator<Item = u32> + '_;
+}
+
+pub struct UnitSpec { pub id: u32, pub wave: u8, pub kind: UnitKind }
+
+#[non_exhaustive]
+pub enum UnitKind {
+    Records { bucket: u32 },
+    HeavyTree { tree: u32 },
+    Level2Plan { tree: u32, group: u32 },
+    LightTrees { shard: u32 },
+    TreeTop { tree: u32 },
+    Leaves { shard: u32 },
+    Level2Emit { tree: u32, group: u32 },
+}
+
+/// Fence for one claimed epoch; `Debug` redacts the token.
+pub struct WriterGrant { /* epoch, writer_token, unit_plan digest */ }
+impl WriterGrant {
+    pub fn epoch(&self) -> u64;
+    pub fn to_bytes(&self) -> Bytes;
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self>;
+}
+
+pub struct UnitOutput {
+    pub receipt: UnitReceipt,
+    pub artifacts: Vec<StageArtifact>,
+}
+
+/// Plain record of what one unit wrote; `to_bytes`/`from_bytes` are canonical.
+pub struct UnitReceipt {
+    pub epoch: u64,
+    pub unit_plan: [u8; 32],
+    pub unit: u32,
+    pub record_ids: Option<(Bytes, Bytes)>,
+    pub records: u64,
+    pub leaf_entries: u64,
+    pub kvs: u64,
+    pub partitions: Vec<PartitionSpan>,
+    pub tree_manifests: Vec<(TreeKey, PartitionKey)>,
+    pub location_digest: MultisetDigest,
+    pub entry_digest: MultisetDigest,
+    pub partition_digest: MultisetDigest,
+    pub child_digest: MultisetDigest,
+}
+
+pub struct PartitionSpan {
+    pub tree_key: TreeKey,
+    pub first: PartitionKey,
+    pub last: PartitionKey,
+}
+
+/// 512-bit `LtHash` value (eight wrapping `u64` lanes).
+pub struct MultisetDigest(pub [u64; 8]);
 ```
 
 `start_bulk_build`, `open_bulk_build`, `status`, `complete`, and `abort` also
-expose `_with_control` variants accepting `OperationOptions`.
-Repeating an identical `start_bulk_build` recovers the reservation;
-`open_bulk_build` recovers an in-flight `Building` job without source I/O and
-rejects already-`Active` indexes with `InvalidArgument`. Incomplete builds are
-rejected by ordinary serving calls with `IndexBuilding`.
+expose `_with_control` variants accepting `OperationOptions`; the primitives
+cancel when their future is dropped. Repeating an identical
+`start_bulk_build` recovers the reservation; `open_bulk_build` recovers an
+in-flight `Building` job without source I/O and rejects already-`Active`
+indexes with `InvalidArgument`. Incomplete builds are rejected by ordinary
+serving calls with `IndexBuilding`. Primitive argument errors (another job's
+or plan's artifacts, a grant of another plan, an unknown unit or shard) return
+`InvalidArgument`.
 
 - **`BulkBuildOptions`** (`new()` / `Default`): immutable preparation options
   persisted with the reservation — `with_sample_items` (default `1,024`,
   `>= 2`) and `with_refinement_rounds` (`u8`, default `4`, range `0..=5`, where
-  `0` disables Stage 3 intra-shard balanced Lloyd refinement).
-- **`BulkWorkerOptions`** (`new()` / `Default`): execution bounds for the one
-  worker that runs a build, with validated consuming builders and read-only
-  getters:
+  `0` disables intra-shard balanced Lloyd refinement).
+- **`BulkWorkerOptions`** (`new()` / `Default`): execution bounds for one
+  driver or primitive call, with validated consuming builders and read-only
+  getters. `plan` pins `memory_bytes` into the Build Plan; later calls use the
+  pinned value:
 
 | Setting | Default | Validation / contract |
 | --- | --- | --- |
-| `workspace` (`with_workspace`) | `None` | `None` enforces zero-disk resident execution (`LimitExceeded` if spill is needed). `Some(dir)` supplies an existing absolute local directory (`<= 3,900` UTF-8 bytes) under which each spilling attempt creates and removes a private `ktann-bulk-*` scratch directory |
-| `parallelism` (`with_parallelism`) | `available_parallelism.clamp(1, 32)` | `1..=256`; per-worker CPU and backend-write concurrency |
-| `memory_bytes` (`with_memory_bytes`) | `512 MiB` | `> 0`; construction, refinement, and upper-tree planning memory budget |
-| `graph_memory_bytes` (`with_graph_memory_bytes`) | `256 MiB` | `> 0`; worker-wide concurrent local HNSW construction ceiling |
-| `scratch_bytes` (`with_scratch_bytes`) | `64 GiB` | `> 0`; workspace disk-scratch ceiling |
+| `workspace` (`with_workspace`) | `None` | Local driver only. `None` enforces zero-disk resident execution (`LimitExceeded` if spill is needed). `Some(dir)` supplies an existing absolute local directory (`<= 3,900` UTF-8 bytes) under which each spilling attempt creates and removes a private `ktann-bulk-*` scratch directory |
+| `parallelism` (`with_parallelism`) | `available_parallelism.clamp(1, 32)` | `1..=256`; per-call CPU and backend-write concurrency; never changes output bytes |
+| `memory_bytes` (`with_memory_bytes`) | `512 MiB` | `> 0`; read by `plan` and `complete`; sizes shards, scatter units, and upper-tree groups |
+| `graph_memory_bytes` (`with_graph_memory_bytes`) | `256 MiB` | `> 0`; per-call concurrent local HNSW construction ceiling |
+| `scratch_bytes` (`with_scratch_bytes`) | `64 GiB` | Local driver only. `> 0`; workspace disk-scratch ceiling |
 | `max_txn_mutations` / `max_txn_bytes` (`with_txn_limits`) | `5,000` / `4 MiB` | `max_mutations >= 2`, `max_bytes > 0`; capped by adapter admission budgets |
 
 - **`BulkBuildStatus`**: `Preparing`, `Loading` (unit variant),
-  `Loaded { entries }`, `Failed { kind }`, `Published`, `Dropping`, and
-  `Aborted`.
+  `Failed { kind }`, `Published`, `Dropping`, and `Aborted`.
 - **`BulkBuildReport`** exposes per-phase durations (`plan`, `ingest`,
   `construct`, `emit`, `publish`), emitted counts (`records`, `trees`,
   `partitions`, `entries`), scratch bytes (`scratch_written_bytes`,
   `peak_scratch_bytes`), `in_memory_mode`, and `rotation_seed`.
+
 The [Bulk Build design](bulk-build.md) defines segmented snapshot capture,
-pipeline stages, failure recovery, and publication.
+stages, artifacts, the Unit Plan, receipts, failure recovery, and publication.
 
 ### 7.3 Verification
 

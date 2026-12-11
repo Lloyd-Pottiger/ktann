@@ -78,7 +78,7 @@ updates, and search options. For initial datasets, see
 - **Load existing datasets with restartable builds.** Bulk Build prepares an index
   from an immutable `InputSnapshot`, verifies exact-membership and tree-closure
   digests, and publishes the index atomically. A crashed build restarts from the
-  snapshot, and a sealed build publishes without rebuilding.
+  snapshot, and a distributed build re-runs only lost deterministic units.
 
 ## Architecture
 
@@ -157,10 +157,10 @@ supports ephemeral indexes and local development. All adapters share the logical
 transaction contract and core algorithms; where trade-offs arise, the design
 prioritizes distributed multi-reader/multi-writer KV scalability.
 
-Bulk Build runs one memory-bounded worker per job, spilling to local scratch
-when the input exceeds memory; independent jobs build in parallel, and
-distributing one job across machines belongs to external engines rather than an
-embedded scheduler. On the online path,
+Bulk Build runs as deterministic stage primitives: a memory-bounded local driver
+runs a job on one machine, spilling to local scratch when the input exceeds
+memory, and external engines run the same primitives across machines rather
+than an embedded scheduler. On the online path,
 concurrent writers commit atomic Foreground Mutations while Demand-Driven
 Maintenance advances partition splits and merges through short atomic
 transactions and advisory Maintenance Hints, without a durable work queue,
