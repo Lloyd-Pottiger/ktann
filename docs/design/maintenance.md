@@ -71,15 +71,19 @@ Foreground writes execute along a single atomic pipeline across
      never reroute to each other; merge witnesses and drains admit any `Ready`
      peer, because filling a childless peer is how its level recovers.
 5. **Read-set protection & `LeafAccumulator` commit**: One plain snapshot
-   round trip warms route validation keys (`Header(target)` and, for ordinary
-   non-redirected non-root leaves, incoming `ChildEntry`) and the remaining
-   membership reads (`VectorRecord`, `LeafEntry`, target `LeafCounter` and
-   `Synopsis`, source `Header` and `LeafCounter`). The attempt then protects
-   exactly the keys its outcome depends on: Record, Location, and Leaf Entry
-   existence, each target's structural `Header` and incoming `ChildEntry` (so
-   a concurrent split, merge, or retirement aborts it), and a target
-   `Synopsis` only when this batch expands it. A source leaf's `Header` is not
-   protected, because its exact `LeafEntry` and `RecordLocation` are.
+   round trip warms route validation keys (`Header(target)`) and the remaining
+   membership reads (`VectorRecord`, `LeafEntry`, target `LeafCounter`,
+   `LeafCenter`, and `Synopsis`, source `Header` and `LeafCounter`). The
+   attempt then protects exactly the keys its outcome depends on: Record,
+   Location, and Leaf Entry existence, each target's structural `Header` (every
+   transition that stops a leaf accepting writes or retires it rewrites or
+   clears that `Header`, so a concurrent split, merge, or retirement aborts
+   it), and a target `Synopsis` only when this batch expands it. The target's
+   incoming `ChildEntry` and its `LeafCenter` are not protected: an ancestor
+   split or merge moves the edge without touching the leaf, which stays
+   reachable, and the center is immutable until retirement. A source leaf's
+   `Header` is not protected, because its exact `LeafEntry` and
+   `RecordLocation` are.
    `LeafAccumulator` coalesces all batch changes per touched leaf (staging
    pre-encoded `VectorRecord`, `OpaquePayload`, and `LeafEntry` bytes alongside
    `RecordLocation`, one commutative `LeafCounter` add with its

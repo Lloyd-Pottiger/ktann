@@ -166,10 +166,10 @@ async fn apply_all<T: WriteTxn>(
     drop(routing_timer);
 
     // One combined snapshot read of ALL route validation keys
-    // (`Header(target)` plus optional `ChildEntry(parent, target)`) and ALL
-    // remaining membership keys (`Record(id)` on Insert-only batches, target
-    // and source `LeafCounter` and `Synopsis`, source `LeafEntry`, cross-leaf /
-    // delete source `Header`). The checked paths below then protect exactly
+    // (`Header(target)`) and ALL remaining membership keys (`Record(id)` on
+    // Insert-only batches, target `LeafCenter`, target and source
+    // `LeafCounter` and `Synopsis`, source `LeafEntry`, cross-leaf / delete
+    // source `Header`). The checked paths below then protect exactly
     // the keys their outcome depends on, served from `read_cache` without
     // another backend read.
     warm_combined(
@@ -530,7 +530,10 @@ async fn warm_combined<T: WriteTxn>(
 type LeafCenters = HashMap<(TreeKey, PartitionKey), LeafCenter>;
 
 /// Encodes a routed record's Leaf Entry against its target leaf's
-/// `LeafCenter`, read through the attempt's warmed update-protected cache.
+/// `LeafCenter`, read through the attempt's warmed cache.
+///
+/// The center is not protected: it is immutable until the leaf retires, and
+/// retirement clears the leaf `Header` that route validation protects.
 async fn encode_routed_entry<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
     centers: &mut LeafCenters,
@@ -541,7 +544,7 @@ async fn encode_routed_entry<T: WriteTxn>(
     let slot = (target.tree_key().clone(), target.leaf());
     if !centers.contains_key(&slot) {
         let center = expect_leaf_center(
-            txn.get_for_update(LogicalKey::LeafCenter {
+            txn.get(LogicalKey::LeafCenter {
                 index: manifest.logical_index_id(),
                 tree_key: slot.0.clone(),
                 partition: slot.1,

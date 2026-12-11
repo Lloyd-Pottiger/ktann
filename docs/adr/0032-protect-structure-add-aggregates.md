@@ -24,9 +24,12 @@ Storage follows one rule: structure is protected, aggregates are commutative.
   little-endian add per batch. Every membership change advances the epoch, so
   an unchanged epoch still proves unchanged membership.
 - Foreground writes protect what their outcome depends on: record existence,
-  the target's structure and incoming edge, and a `Synopsis` only when they
-  expand it. Two writers to one leaf conflict only on the same Record ID or a
-  shared synopsis expansion.
+  the target leaf's structural `Header`, and a `Synopsis` only when they
+  expand it. Every transition that stops a leaf accepting writes rewrites or
+  clears that `Header`; an ancestor split or merge that moves the leaf's
+  incoming edge leaves the leaf reachable and does not abort the write. Two
+  writers to one leaf conflict only on the same Record ID or a shared synopsis
+  expansion.
 - Exposure, `begin_merge`, and drain batches protect only structure. Atomic
   split and merge, which move a snapshot's exact entries, and completion,
   which needs an exact zero, additionally protect the source's counter.

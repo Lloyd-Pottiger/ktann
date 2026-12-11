@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use bytes::Bytes;
 use ktann::api::{DataType, ErrorKind, PartitionKey, Result};
 use ktann::maintenance::routing::{
-    Route, route_leaf, route_leaf_for_write, route_leaf_for_write_with_beam,
+    route_leaf, route_leaf_for_write, route_leaf_for_write_with_beam,
 };
 use ktann::storage::backend::{
     Backend, CommitStart, Mutation as BackendMutation, ReadOps, ReadTxn, ScanLimits, ScanPage,
@@ -161,7 +161,6 @@ async fn first_insert_creates_the_tree_and_routes_to_the_empty_root() {
         route
     };
     assert_eq!(route.leaf(), pk(1));
-    assert_eq!(route.parent(), None);
     assert_eq!(
         header_of(&backend, &manifest, &key, route.leaf())
             .await
@@ -260,7 +259,6 @@ async fn grown_root_routes_to_the_nearest_child_and_breaks_ties() {
             .expect("route")
             .expect("tree exists");
         assert_eq!(route.leaf(), expected_leaf, "query {query}");
-        assert_eq!(route.parent(), Some(pk(1)));
         assert_eq!(
             header_of(&backend, &manifest, &key, route.leaf())
                 .await
@@ -276,7 +274,6 @@ async fn grown_root_routes_to_the_nearest_child_and_breaks_ties() {
         .await
         .expect("write route");
     assert_eq!(route.leaf(), pk(3));
-    assert_eq!(route.parent(), Some(pk(1)));
     txn.rollback().await;
 }
 
@@ -323,7 +320,6 @@ async fn write_beam_keeps_a_second_internal_path_in_play() {
         .await
         .expect("beam write route");
     assert_eq!(beam_route.leaf(), pk(7));
-    assert_eq!(beam_route.parent(), Some(pk(6)));
     beam.rollback().await;
 }
 
@@ -435,7 +431,6 @@ async fn split_family_distance_reuse_explores_distinct_beam_candidates() {
         .await
         .expect("route through overlapping split family");
     assert_eq!(route.leaf(), pk(12));
-    assert_eq!(route.parent(), Some(pk(6)));
     txn.rollback().await;
 }
 
@@ -501,74 +496,38 @@ async fn descent_decrements_levels_through_ordinary_internal_partitions() {
         .expect("route")
         .expect("tree exists");
     assert_eq!(route.leaf(), pk(5));
-    assert_eq!(route.parent(), Some(pk(2)));
 
     let route = route_leaf(&mut read_txn(&backend, &manifest).await, &key, &[11.0])
         .await
         .expect("route")
         .expect("tree exists");
     assert_eq!(route.leaf(), pk(7));
-    assert_eq!(route.parent(), Some(pk(3)));
 }
 
 #[tokio::test]
-async fn a_stale_observation_is_replaced_by_fresh_routing() {
+async fn a_concurrent_edge_move_does_not_abort_a_routed_write() {
     let backend = MemoryBackend::new();
     let manifest = manifest();
     let key = tree_key(1);
     seed_grown_root(&backend, &manifest, &key).await;
 
-    // The first observation carries PK 1 as the parent of leaf PK 2.
-    let stale: Route = route_leaf(&mut read_txn(&backend, &manifest).await, &key, &[1.0])
+    // One attempt routes and update-protects only the leaf Header.
+    let mut attempt = write_txn(&backend, &manifest).await;
+    let route = route_leaf_for_write(&mut attempt, &key, &[1.0])
         .await
-        .expect("route")
-        .expect("tree exists");
-    assert_eq!(stale.parent(), Some(pk(1)));
+        .expect("write route");
+    assert_eq!(route.leaf(), pk(2));
 
-    // A root split then moves the leaf's incoming edge down one level.
+    // An ancestor split moves the leaf's incoming edge under a new parent
+    // without touching the leaf, which stays reachable.
     move_edge_under_new_parent(&backend, &manifest, &key).await;
+    attempt.commit().await.expect("edge move does not conflict");
 
-    // A fresh route is deterministic under the new topology: the leaf is
-    // unchanged but the carried parent is.
     let fresh = route_leaf(&mut read_txn(&backend, &manifest).await, &key, &[1.0])
         .await
         .expect("route")
         .expect("tree exists");
     assert_eq!(fresh.leaf(), pk(2));
-    assert_eq!(fresh.parent(), Some(pk(4)));
-}
-
-#[tokio::test]
-async fn a_concurrent_edge_move_conflicts_and_reroutes_deterministically() {
-    let backend = MemoryBackend::new();
-    let manifest = manifest();
-    let key = tree_key(1);
-    seed_grown_root(&backend, &manifest, &key).await;
-
-    // One attempt routes and update-protects the leaf Header and the observed
-    // incoming edge.
-    let mut attempt = write_txn(&backend, &manifest).await;
-    let route = route_leaf_for_write(&mut attempt, &key, &[1.0])
-        .await
-        .expect("write route");
-    assert_eq!(route.parent(), Some(pk(1)));
-
-    // A concurrent topology change moves the protected edge and commits.
-    move_edge_under_new_parent(&backend, &manifest, &key).await;
-
-    // The stale attempt's commit conflicts and must retry.
-    let error = attempt.commit().await.expect_err("moved edge conflicts");
-    assert_eq!(error.kind(), ErrorKind::RetryableAbort);
-
-    // The retried attempt reroutes deterministically under the current
-    // topology: same leaf, new carried parent, and it commits cleanly.
-    let mut retried = write_txn(&backend, &manifest).await;
-    let rerouted = route_leaf_for_write(&mut retried, &key, &[1.0])
-        .await
-        .expect("rerouted");
-    assert_eq!(rerouted.leaf(), pk(2));
-    assert_eq!(rerouted.parent(), Some(pk(4)));
-    retried.commit().await.expect("retry commits");
 }
 
 #[tokio::test]
@@ -951,7 +910,7 @@ async fn steady_state_ready_routing_reads_only_headers_and_edges() {
     assert!(read_keys.contains(&header_key_at(&key, pk(5))));
 
     // Multi-partition wave write descent (beam = 4) visits both level-2 parents
-    // and all four leaves, validating only the chosen leaf Header and incoming edge.
+    // and all four leaves, protecting only the chosen leaf Header.
     let (raw_write, write_log, write_locks) =
         RecordingTxn::new(backend.begin_write().await.expect("begin write"));
     let mut wtxn = WriteLogicalTxn::for_index(
@@ -973,10 +932,7 @@ async fn steady_state_ready_routing_reads_only_headers_and_edges() {
         );
     }
     let locked = decoded_keys(&write_locks);
-    assert_eq!(
-        locked,
-        vec![edge_key_at(&key, pk(2), pk(5)), header_key_at(&key, pk(5))]
-    );
+    assert_eq!(locked, vec![header_key_at(&key, pk(5))]);
 }
 
 #[tokio::test]
@@ -1177,7 +1133,6 @@ async fn allocation_exhaustion_is_stable_and_the_tree_stays_routable() {
         .expect("route")
         .expect("tree exists");
     assert_eq!(route.leaf(), pk(1));
-    assert_eq!(route.parent(), None);
 }
 
 #[tokio::test]

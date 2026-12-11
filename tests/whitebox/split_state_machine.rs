@@ -605,7 +605,6 @@ async fn non_root_internal_split_moves_child_entries() {
         .expect("route")
         .expect("tree exists");
     assert_eq!(route.leaf(), pk(11));
-    assert_eq!(route.parent(), Some(left));
 
     runtime.shutdown().await.expect("shutdown");
 }

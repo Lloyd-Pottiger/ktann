@@ -407,7 +407,6 @@ async fn find_first_ready_peer_short_circuits_on_the_owning_parent() {
             .unwrap()
             .expect("peer found");
     assert_eq!(peer.partition(), pk(6));
-    assert_eq!(peer.parent(), pk(2));
     assert_eq!(
         peer.centroid(),
         &PartitionCentroid::new(&[1.0, 2.0]).unwrap()

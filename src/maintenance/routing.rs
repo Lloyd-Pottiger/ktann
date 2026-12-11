@@ -20,14 +20,15 @@
 //!   unique directory insertion, and the loser retries and observes the
 //!   winner's tree. Reads never create a tree and route an absent tree to
 //!   `None`.
-//! - **Observed parents, advisory parent hint.** The descent carries the
-//!   parent it observed for the routed leaf. Partitions persist no authoritative
-//!   reverse parent pointer (ADR 0007), so the write route validates the carried
-//!   observation by update-protecting the leaf Header and the incoming Child
-//!   Entry before the mutation applies. A concurrent topology change to
-//!   either key aborts the commit; the retried attempt reroutes from a fresh
-//!   snapshot, which is deterministic because descent is a pure function of
-//!   the snapshot and the canonical tie-breakers.
+//! - **Header-only write validation.** The write route update-protects only
+//!   the chosen leaf's structural Header. Every transition that stops a leaf
+//!   accepting writes or retires it rewrites or clears that Header, and the
+//!   leaf's `LeafCenter` never changes while it lives. An ancestor split or
+//!   merge may move the leaf's incoming Child Entry to another parent without
+//!   touching the leaf (ADR 0007), but the leaf stays reachable, so such a move
+//!   neither invalidates nor aborts the write. A conflicting commit retries and
+//!   reroutes from a fresh snapshot, which is deterministic because descent is
+//!   a pure function of the snapshot and the canonical tie-breakers.
 //! - **Split states.** A write-accepting leaf is `Ready` or `ReceivingSplit`.
 //!   A `DrainingSplit` leaf accepts no writes: the route redirects to the
 //!   nearer of the two persisted transient target centroids with the Partition
@@ -46,10 +47,9 @@
 //!   fallback — the merge drain's own target rule (ADR 0008) — and redirects a
 //!   leaf descent or re-descends an internal hop there, so no insert enters the
 //!   source and an upsert whose Record Location names the source relocates
-//!   atomically. The reselected partition's own incoming edge at its observed
-//!   parent is the validated reference. When no `Ready` candidate exists the
-//!   grouped write descent reports it, and the operation retries under its
-//!   bounded policy before surfacing `ContentionExhausted`. Search traversal
+//!   atomically. When no `Ready` candidate exists the grouped write descent
+//!   reports it, and the operation retries under its bounded policy before
+//!   surfacing `ContentionExhausted`. Search traversal
 //!   instead visits the `Merging` source as an ordinary body (ADR 0006).
 //! - **Bounded depth and work.** The root Header's level bounds the descent:
 //!   every hop must descend exactly one level and a leaf is exactly level 1
@@ -107,7 +107,6 @@ const MERGE_HEADER_BATCH_LIMIT: usize = 128;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct MergeTarget {
     pub(crate) partition: PartitionKey,
-    pub(crate) parent: PartitionKey,
     pub(crate) header: PartitionHeader,
     pub(crate) distance: f64,
 }
@@ -115,33 +114,19 @@ pub(crate) struct MergeTarget {
 /// The stable-topology route of one routing vector through one tree.
 ///
 /// A Route is the observed descent outcome: the Leaf Partition the vector
-/// routes to and the observed parent whose Child Entry is the leaf's one
-/// incoming topology reference. The carried parent substitutes for a persistent
-/// reverse pointer (ADR 0007).
+/// routes to and, for a `DrainingSplit` redirect, the draining source the
+/// target's Header must still name.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Route {
     leaf: PartitionKey,
-    parent: Option<PartitionKey>,
-    incoming: Incoming,
-}
-
-/// The incoming topology reference a write route update-protects.
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-enum Incoming {
-    /// The leaf's Child Entry at the observed parent.
-    ParentEdge,
-    /// The draining source named in the target's inline `ReceivingSplit { source }`
-    /// Header transition.
+    /// The draining source of a redirect into its `ReceivingSplit` target.
     ///
-    /// A drain redirect must not pin the target's Child Entry at a specific
-    /// parent (adjacent-level maintenance may have moved source and target
-    /// edges to different parents, and root-split targets have no parent edge
-    /// until completion, ADR 0014), AND must not lock `Header(source)` (which
-    /// would conflict with `relocate_split_raw_leaf_entries`). Locking ONLY
-    /// `Header(target)` and validating `ReceivingSplit { source }` preserves
-    /// full serializability because `finalize_split` cannot retire `source` or
-    /// promote `target` out of `ReceivingSplit` without writing `Header(target)`.
-    SourceSlot(PartitionKey),
+    /// Validation checks the target's inline `ReceivingSplit { source }` and
+    /// never locks `Header(source)`, which would conflict with
+    /// `relocate_split_raw_leaf_entries`. `finalize_split` cannot retire the
+    /// source or promote the target without writing `Header(target)`, so the
+    /// protected target Header keeps the redirect serializable (ADR 0014).
+    drain_source: Option<PartitionKey>,
 }
 
 impl Route {
@@ -149,14 +134,6 @@ impl Route {
     #[must_use]
     pub const fn leaf(self) -> PartitionKey {
         self.leaf
-    }
-
-    /// Returns the observed parent of the leaf, or `None` when the leaf is
-    /// the tree root.
-    #[cfg(any(test, feature = "test-support"))]
-    #[must_use]
-    pub const fn parent(self) -> Option<PartitionKey> {
-        self.parent
     }
 }
 
@@ -190,11 +167,10 @@ pub async fn route_leaf<T: ReadOps>(
 /// Routes one caller vector through one tree for a foreground write.
 ///
 /// The tree is created lazily when absent (empty-root growth). The returned
-/// Route is validated for the mutation: the leaf Header and, for a non-root
-/// leaf, the carried parent edge are update-protected, so a concurrent
-/// topology change makes the commit fail with a retryable conflict and the
-/// whole attempt reroutes from a fresh snapshot. A descent rerouted by a
-/// `Merging` partition fails with `ContentionExhausted` when no `Ready`
+/// Route is validated for the mutation: the leaf Header is update-protected,
+/// so a concurrent transition of the leaf makes the commit fail with a
+/// retryable conflict and the whole attempt reroutes from a fresh snapshot. A
+/// descent rerouted by a `Merging` partition fails with `ContentionExhausted` when no `Ready`
 /// same-level target exists — the single-vector shape has no retry layer,
 /// unlike the grouped write path.
 ///
@@ -211,8 +187,8 @@ pub async fn route_leaf_for_write<T: WriteTxn>(
 ///
 /// A beam wider than one explores several child paths at every internal level
 /// and chooses the nearest terminal leaf among those paths. The vector is
-/// still assigned to one leaf, and the same observed Header and incoming-edge
-/// validation as [`route_leaf_for_write`] applies.
+/// still assigned to one leaf, and the same leaf Header validation as
+/// [`route_leaf_for_write`] applies.
 #[cfg(any(test, feature = "test-support"))]
 pub async fn route_leaf_for_write_with_beam<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
@@ -366,8 +342,7 @@ fn check_root_state(
     Ok(())
 }
 
-/// Descends from `root` to the write-accepting leaf nearest to `routing`,
-/// carrying the observed parent.
+/// Descends from `root` to the write-accepting leaf nearest to `routing`.
 ///
 /// Adapts one exact low-level route to the shared grouped descent. Runtime
 /// writes supply cache and control directly to that same engine.
@@ -410,7 +385,6 @@ async fn descend_one<R: LogicalReader>(
 #[derive(Clone, Copy)]
 struct PendingBeamMember {
     member: usize,
-    parent: Option<PartitionKey>,
     distance: f64,
 }
 
@@ -447,7 +421,6 @@ async fn descend_grouped_with_beam<R: LogicalReader>(
         (0..routings.len())
             .map(|member| PendingBeamMember {
                 member,
-                parent: None,
                 distance: 0.0,
             })
             .collect(),
@@ -521,12 +494,11 @@ async fn descend_grouped_with_beam<R: LogicalReader>(
         if let Some(next_level) = child_level {
             let nearest = nearest.ok_or_else(|| Error::new(ErrorKind::Backend))?;
             for (member, slot) in nearest.into_iter().enumerate() {
-                for (distance, child, owner) in slot.into_best() {
-                    pending.entry(child).or_default().push(PendingBeamMember {
-                        member,
-                        parent: Some(owner),
-                        distance,
-                    });
+                for (distance, child) in slot.into_best() {
+                    pending
+                        .entry(child)
+                        .or_default()
+                        .push(PendingBeamMember { member, distance });
                 }
             }
             expected_level = Some(next_level);
@@ -624,8 +596,7 @@ async fn resolve_wave_hops<R: LogicalReader>(
                         member.distance,
                         Route {
                             leaf: partition,
-                            parent: member.parent,
-                            incoming: Incoming::ParentEdge,
+                            drain_source: None,
                         },
                     );
                 }
@@ -644,8 +615,7 @@ async fn resolve_wave_hops<R: LogicalReader>(
                         distance,
                         Route {
                             leaf: target.partition,
-                            parent: member.parent,
-                            incoming: Incoming::SourceSlot(source),
+                            drain_source: Some(source),
                         },
                     );
                 }
@@ -705,8 +675,7 @@ async fn resolve_wave_hops<R: LogicalReader>(
                             target.distance,
                             Route {
                                 leaf: target.partition,
-                                parent: Some(target.parent),
-                                incoming: Incoming::ParentEdge,
+                                drain_source: None,
                             },
                         );
                     } else {
@@ -716,7 +685,6 @@ async fn resolve_wave_hops<R: LogicalReader>(
                             .or_default()
                             .push(PendingBeamMember {
                                 member: member.member,
-                                parent: Some(target.parent),
                                 distance: target.distance,
                             });
                     }
@@ -761,12 +729,8 @@ impl NearestChildren {
         }
     }
 
-    fn consider(&mut self, distance: f64, child: PartitionKey, owner: PartitionKey) {
-        let candidate = WriteChildCandidate {
-            distance,
-            child,
-            owner,
-        };
+    fn consider(&mut self, distance: f64, child: PartitionKey) {
+        let candidate = WriteChildCandidate { distance, child };
         if self.best.len() < self.beam {
             self.best.push(candidate);
         } else if let Some(mut worst) = self.best.peek_mut()
@@ -776,11 +740,11 @@ impl NearestChildren {
         }
     }
 
-    fn into_best(self) -> impl Iterator<Item = (f64, PartitionKey, PartitionKey)> {
+    fn into_best(self) -> impl Iterator<Item = (f64, PartitionKey)> {
         self.best
             .into_sorted_vec()
             .into_iter()
-            .map(|candidate| (candidate.distance, candidate.child, candidate.owner))
+            .map(|candidate| (candidate.distance, candidate.child))
     }
 }
 
@@ -791,14 +755,11 @@ impl NearestChildren {
 struct WriteChildCandidate {
     distance: f64,
     child: PartitionKey,
-    owner: PartitionKey,
 }
 
 impl Ord for WriteChildCandidate {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        compare_finite(self.distance, other.distance)
-            .then_with(|| self.child.cmp(&other.child))
-            .then_with(|| self.owner.cmp(&other.owner))
+        compare_finite(self.distance, other.distance).then_with(|| self.child.cmp(&other.child))
     }
 }
 
@@ -1271,7 +1232,7 @@ async fn score_wave_bodies<R: LogicalReader>(
                             duplicate_owner = true;
                         }
                         if exclude_child != Some(child) {
-                            nearest[member].consider(distance, child, body);
+                            nearest[member].consider(distance, child);
                         }
                     },
                 )
@@ -1313,7 +1274,7 @@ async fn score_wave_bodies<R: LogicalReader>(
                 }
                 for &member in &body_members[index] {
                     let distance = kernel.placement_distance_code(&queries[member], centroid);
-                    nearest[member].consider(distance, child, body);
+                    nearest[member].consider(distance, child);
                 }
                 Ok(())
             },
@@ -1458,13 +1419,13 @@ pub(crate) async fn select_merge_targets<R: LogicalReader>(
         .await?;
 
         if is_target_level {
-            let per_member: Vec<Vec<(f64, PartitionKey, PartitionKey)>> = nearest
+            let per_member: Vec<Vec<(f64, PartitionKey)>> = nearest
                 .into_iter()
                 .map(|slot| slot.into_best().collect())
                 .collect();
             let mut distinct_candidates = BTreeSet::new();
             for candidates in &per_member {
-                for &(_, child, _) in candidates {
+                for &(_, child) in candidates {
                     distinct_candidates.insert(child);
                 }
             }
@@ -1484,14 +1445,13 @@ pub(crate) async fn select_merge_targets<R: LogicalReader>(
             let mut selected: Vec<Option<MergeTarget>> = vec![None; routings.len()];
             let mut any_missing = false;
             for (member, candidates) in per_member.into_iter().enumerate() {
-                for (distance, child, parent) in candidates {
+                for (distance, child) in candidates {
                     let Some(&header) = headers.get(&child) else {
                         return Err(Error::new(ErrorKind::Backend));
                     };
                     if target_use.admits(header) {
                         selected[member] = Some(MergeTarget {
                             partition: child,
-                            parent,
                             header,
                             distance,
                         });
@@ -1525,7 +1485,7 @@ pub(crate) async fn select_merge_targets<R: LogicalReader>(
 
         let mut next_wave: BTreeMap<PartitionKey, Vec<usize>> = BTreeMap::new();
         for (member, slot) in nearest.into_iter().enumerate() {
-            for (_, child, _) in slot.into_best() {
+            for (_, child) in slot.into_best() {
                 next_wave.entry(child).or_default().push(member);
             }
         }
@@ -1589,7 +1549,6 @@ async fn resolve_merge_fallback<R: LogicalReader>(
             let distance = kernel.placement_distance_code(&query, fallback_code);
             *slot = Some(MergeTarget {
                 partition: fallback.partition(),
-                parent: fallback.parent(),
                 header: *fallback.header(),
                 distance,
             });
@@ -1705,33 +1664,9 @@ async fn resolve_receiving_split_family<R: LogicalReader>(
     }
 }
 
-fn push_route_validation_keys(
-    index: LogicalIndexId,
-    tree_key: &TreeKey,
-    route: &Route,
-    out: &mut Vec<LogicalKey>,
-) {
-    out.push(LogicalKey::Header {
-        index,
-        tree_key: tree_key.clone(),
-        partition: route.leaf(),
-    });
-    if matches!(route.incoming, Incoming::ParentEdge)
-        && let Some(parent) = route.parent
-    {
-        out.push(LogicalKey::ChildEntry {
-            index,
-            tree_key: tree_key.clone(),
-            partition: parent,
-            child: route.leaf(),
-        });
-    }
-}
-
-/// Appends every distinct route's update-protected validation keys (`Header`
-/// plus incoming `ChildEntry` for directly routed non-root leaves) into `out`
-/// so the caller can combine route validation and membership prefetch into one
-/// `warm_for_update` round trip.
+/// Appends the update-protected validation key (the leaf `Header`) of every
+/// distinct routed leaf into `out` so the caller can combine route validation
+/// and membership prefetch into one snapshot round trip.
 pub(crate) fn collect_write_validation_keys(
     manifest: &IndexManifest,
     tree_key: &TreeKey,
@@ -1739,30 +1674,29 @@ pub(crate) fn collect_write_validation_keys(
     out: &mut Vec<LogicalKey>,
 ) {
     let index = manifest.logical_index_id();
-    let mut validated = BTreeSet::new();
-    for route in routes {
-        if validated.insert((route.leaf(), route.incoming)) {
-            push_route_validation_keys(index, tree_key, route, out);
-        }
-    }
+    let leaves: BTreeSet<PartitionKey> = routes.iter().map(|route| route.leaf).collect();
+    out.extend(leaves.into_iter().map(|partition| LogicalKey::Header {
+        index,
+        tree_key: tree_key.clone(),
+        partition,
+    }));
 }
 
-/// Validates every distinct carried route observation for the mutation that
-/// applies next, in one batched update-protected read (served from
-/// `txn.read_cache` with zero backend round trips when already warmed via
+/// Validates every distinct routed leaf for the mutation that applies next, in
+/// one batched update-protected read (served from `txn.read_cache` with zero
+/// backend round trips when already warmed via
 /// [`collect_write_validation_keys`]).
 ///
-/// The update-protected reads establish exactly the conflicts that keep the
-/// observed membership legal: each leaf Header, whose count and epoch the
-/// mutation changes and whose state must still accept writes (`Ready` or
-/// `ReceivingSplit`), and the leaf's incoming reference. A directly routed
-/// leaf protects its Child Entry at the observed parent (ADR 0007). A
-/// drain-redirected leaf validates ONLY its own update-protected Header's
-/// inline `ReceivingSplit { source }` transition — never locking
-/// `Header(source)` — eliminating conflicts with concurrent
-/// `relocate_split_raw_leaf_entries` batches while still aborting against
-/// `finalize_split`, which writes `Header(target)` before retiring `source`
-/// (ADR 0014).
+/// Protecting each leaf Header is the complete conflict set that keeps the
+/// routed membership legal. The Header must still accept writes (`Ready` or
+/// `ReceivingSplit`), and every transition that changes that or retires the
+/// leaf (exposure, `begin_merge`, split and merge completion, atomic split and
+/// merge, root promotion) rewrites or clears it; the leaf's `LeafCenter` is
+/// immutable until that retirement. An ancestor split or merge that moves the
+/// leaf's incoming Child Entry leaves the leaf reachable, so the Child Entry is
+/// not protected (ADR 0007). A drain-redirected route additionally checks the
+/// target's inline `ReceivingSplit { source }` without locking `Header(source)`
+/// (see [`Route`]).
 pub(crate) async fn validate_routes_for_write<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
     manifest: &IndexManifest,
@@ -1770,47 +1704,34 @@ pub(crate) async fn validate_routes_for_write<T: WriteTxn>(
     routes: &[Route],
 ) -> Result<()> {
     let index = manifest.logical_index_id();
-    let mut validated = BTreeSet::new();
-    let mut distinct = Vec::new();
-    let mut keys = Vec::with_capacity(routes.len().saturating_mul(2));
+    let mut leaves: BTreeMap<PartitionKey, BTreeSet<PartitionKey>> = BTreeMap::new();
     for route in routes {
-        if validated.insert((route.leaf(), route.incoming)) {
-            distinct.push(route);
-            push_route_validation_keys(index, tree_key, route, &mut keys);
-        }
+        let sources = leaves.entry(route.leaf).or_default();
+        sources.extend(route.drain_source);
     }
-    let mut values = txn.batch_get_for_update(keys).await?.into_iter();
-    for route in distinct {
-        let Some(header_value) = values.next() else {
-            // The typed batch read returns exactly one value per input key.
-            return Err(Error::new(ErrorKind::Backend));
-        };
-        let Some(PersistentValue::PartitionHeader(header)) = header_value else {
+    let keys = leaves
+        .keys()
+        .map(|&partition| LogicalKey::Header {
+            index,
+            tree_key: tree_key.clone(),
+            partition,
+        })
+        .collect();
+    let values = txn.batch_get_for_update(keys).await?;
+    if values.len() != leaves.len() {
+        // The typed batch read returns exactly one value per input key.
+        return Err(Error::new(ErrorKind::Backend));
+    }
+    for (sources, value) in leaves.values().zip(values) {
+        let Some(PersistentValue::PartitionHeader(header)) = value else {
             return Err(Error::new(ErrorKind::Corruption));
         };
         if header.level() != 1 || !header.state().accepts_writes() {
             return Err(Error::new(ErrorKind::Corruption));
         }
-        match route.incoming {
-            Incoming::ParentEdge => {
-                // The tree root has no incoming edge.
-                if route.parent.is_some() {
-                    let Some(edge_value) = values.next() else {
-                        // The typed batch read returns one value per input key.
-                        return Err(Error::new(ErrorKind::Backend));
-                    };
-                    if !matches!(edge_value, Some(PersistentValue::ChildEntry(_))) {
-                        return Err(Error::new(ErrorKind::Corruption));
-                    }
-                }
-            }
-            Incoming::SourceSlot(source) => {
-                if !matches!(
-                    header.transition(),
-                    PartitionTransition::ReceivingSplit { source: actual } if actual == source
-                ) {
-                    return Err(Error::new(ErrorKind::Corruption));
-                }
+        for &source in sources {
+            if header.transition() != (PartitionTransition::ReceivingSplit { source }) {
+                return Err(Error::new(ErrorKind::Corruption));
             }
         }
     }
@@ -2918,13 +2839,12 @@ mod tests {
     /// A committed write-routing tree of `height` levels whose root holds two
     /// empty `Ready` internal partitions (pk 2 and pk 3, centroids 0 and 1)
     /// beside a chain of single-child internal partitions (pk 10, pk 11, ...;
-    /// centroid 10) that ends at one leaf, returned with that leaf and its
-    /// parent.
+    /// centroid 10) that ends at one leaf, returned with that leaf.
     fn empty_internal_sibling_tree(
         manifest: &IndexManifest,
         tree: &TreeKey,
         height: u32,
-    ) -> (BTreeMap<Vec<u8>, Vec<u8>>, PartitionKey, PartitionKey) {
+    ) -> (BTreeMap<Vec<u8>, Vec<u8>>, PartitionKey) {
         let index = manifest.logical_index_id();
         let codec = ValueCodec::for_index(manifest);
         let mut data = BTreeMap::new();
@@ -2985,7 +2905,7 @@ mod tests {
         for (key, value) in crate::storage::topology::header_entries(index, tree, child, leaf) {
             put(&key, &value);
         }
-        (data, child, parent)
+        (data, child)
     }
 
     #[tokio::test]
@@ -3002,7 +2922,7 @@ mod tests {
         // reroute skips the other, nearer empty peer instead of bouncing
         // between the two.
         for (height, write_beam_size) in [(3, 1), (4, 4)] {
-            let (data, leaf, parent) = empty_internal_sibling_tree(&manifest, &tree, height);
+            let (data, leaf) = empty_internal_sibling_tree(&manifest, &tree, height);
             let mut reader = ReadLogicalTxn::for_index(MockReadTxn::new(data), &manifest);
             let GroupedDescent::Routed(routes) = descend_grouped_with_beam(
                 &mut reader,
@@ -3021,7 +2941,6 @@ mod tests {
             };
             assert_eq!(routes.len(), 1);
             assert_eq!(routes[0].leaf(), leaf, "height {height}");
-            assert_eq!(routes[0].parent, Some(parent), "height {height}");
         }
 
         // A root without children contradicts the merge-start witness fence.
