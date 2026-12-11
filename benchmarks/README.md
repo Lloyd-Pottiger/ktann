@@ -80,8 +80,8 @@ Each curve uses `k=100`, 1,000 held-out queries, 1,000 warmups, 16 concurrent
 clients, 10,000 measured operations per beam, 50-record import batches, and leaf
 beams `1, 2, 4, 6, 8, 12, 16, 24, 32, 48, 64, 128, 192, 256, 384`. Defaults use
 library `IndexConfig` and `RuntimeConfig` settings (effective rerank pool is
-`125` at `k = 100`). Workers assert at least three topology levels and variation
-in recall and visited Leaf Entries. The
+`125` at `k = 100`). Workers assert an internal root over leaves (at least two
+topology levels) and variation in recall and visited Leaf Entries. The
 [large ANN workflow](../.github/workflows/large-ann-quality.yml) runs weekly on
 GitHub Actions.
 
