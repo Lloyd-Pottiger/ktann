@@ -1,7 +1,5 @@
 //! Logical Index lifecycle contract tests.
 
-use std::num::NonZeroU32;
-
 use bytes::Bytes;
 use ktann::api::{
     DataType, ErrorKind, FieldId, FieldSchema, IndexConfig, IndexName, LogicalIndexId, Metric,
@@ -623,21 +621,19 @@ async fn exhausted_unknown_budget_returns_unknown_when_drop_is_incomplete() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn create_open_and_drop_accept_tree_keys_and_bloom_synopses() {
+async fn create_open_and_drop_accept_tree_keys_and_synopses() {
     let shared = backend(no_clear_config());
     let runtime = make_runtime(shared.clone());
-    let expected_distinct = NonZeroU32::new(100).expect("nonzero distinct count");
     let config = IndexConfig::new(4, Metric::Cosine)
         .expect("valid config")
         .with_fields(vec![
             FieldSchema::new("tenant", DataType::I64).expect("valid field"),
             FieldSchema::new("tag", DataType::String)
                 .expect("valid field")
-                .with_synopsis(SynopsisConfig::MinMaxBloom {
-                    expected_distinct,
-                    false_positive_rate: 0.01,
-                })
-                .expect("valid synopsis"),
+                .with_synopsis(SynopsisConfig::MinMax),
+            FieldSchema::new("note", DataType::String)
+                .expect("valid field")
+                .with_synopsis(SynopsisConfig::None),
         ])
         .expect("valid fields")
         .with_tree_key_fields(vec![FieldId(0)])
@@ -646,11 +642,17 @@ async fn create_open_and_drop_accept_tree_keys_and_bloom_synopses() {
     let created = runtime
         .create_index("docs", config.clone())
         .await
-        .expect("create bloom config");
+        .expect("create synopsis config");
     assert_eq!(created.config(), &config);
-    let opened = runtime.open_index("docs").await.expect("open bloom config");
+    let opened = runtime
+        .open_index("docs")
+        .await
+        .expect("open synopsis config");
     assert_eq!(opened.config(), &config);
-    runtime.drop_index("docs").await.expect("drop bloom config");
+    runtime
+        .drop_index("docs")
+        .await
+        .expect("drop synopsis config");
     assert_drop_complete(&shared, &name("docs")).await;
 
     runtime.shutdown().await.expect("shutdown");

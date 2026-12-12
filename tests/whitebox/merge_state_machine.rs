@@ -8,13 +8,12 @@
 //! conflicts at every transition are covered (ADR 0008).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::num::NonZeroU32;
 use std::sync::Arc;
 
 use bytes::Bytes;
 use ktann::api::{
     DataType, ErrorKind, FieldId, FieldSchema, Index, IndexConfig, LocalGraphConfig, Metric,
-    PartitionKey, Record, SynopsisConfig, Value, VerifyOptions,
+    PartitionKey, Record, Value, VerifyOptions,
 };
 use ktann::maintenance::{merge, split};
 use ktann::runtime::Runtime;
@@ -2026,11 +2025,12 @@ async fn steps_on_a_dropped_index_report_the_lifecycle_error() {
     runtime.shutdown().await.expect("shutdown");
 }
 
-/// Dynamic actual-byte batching avoids worst-case Bloom/String batch collapse:
-/// a 24-entry merge under a String + Bloom schema and a 1 MiB budget drains all
-/// 24 short entries in one transaction rather than collapsing to 1–2 entries.
+/// Dynamic actual-byte batching avoids worst-case String-synopsis batch
+/// collapse: a 24-entry merge under a multi-String schema and a 1 MiB budget
+/// drains all 24 short entries in one transaction rather than collapsing to
+/// 1–2 entries.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn bloom_and_string_merge_drains_short_entries_without_batch_collapse() {
+async fn string_synopsis_merge_drains_short_entries_without_batch_collapse() {
     let backend = MemoryBackend::with_test_config(TestConfig::new(
         HardLimits {
             max_key_bytes: 1_024,
@@ -2049,13 +2049,10 @@ async fn bloom_and_string_merge_drains_short_entries_without_batch_collapse() {
         .expect("config")
         .with_fields(vec![
             FieldSchema::new("bucket", DataType::I64).expect("bucket"),
-            FieldSchema::new("label", DataType::String)
-                .expect("label")
-                .with_synopsis(SynopsisConfig::MinMaxBloom {
-                    expected_distinct: NonZeroU32::new(16_384).expect("nonzero"),
-                    false_positive_rate: 0.01,
-                })
-                .expect("bloom"),
+            FieldSchema::new("label", DataType::String).expect("label"),
+            FieldSchema::new("extra_a", DataType::String).expect("extra_a"),
+            FieldSchema::new("extra_b", DataType::String).expect("extra_b"),
+            FieldSchema::new("extra_c", DataType::String).expect("extra_c"),
         ])
         .expect("fields")
         .with_tree_key_fields(vec![FieldId(0)])
@@ -2070,7 +2067,13 @@ async fn bloom_and_string_merge_drains_short_entries_without_batch_collapse() {
                 Record::new(
                     rid(n),
                     vec![f32::from(n)],
-                    vec![Value::I64(1), Value::String(format!("t{n}"))],
+                    vec![
+                        Value::I64(1),
+                        Value::String(format!("t{n}")),
+                        Value::String(format!("a{n}")),
+                        Value::String(format!("b{n}")),
+                        Value::String(format!("c{n}")),
+                    ],
                 )
                 .expect("record"),
             )
@@ -2094,11 +2097,11 @@ async fn bloom_and_string_merge_drains_short_entries_without_batch_collapse() {
     );
     start_merge(&backend, &manifest, &key, pk(2)).await;
 
-    // Charging one target Bloom and the actual short LeafEntry bytes drains
+    // Charging one target synopsis and the actual short LeafEntry bytes drains
     // all 24 entries in one step.
     let step = merge::drain_batch(&backend, &manifest, &key, pk(2), &retry())
         .await
-        .expect("single-batch bloom+string merge drain");
+        .expect("single-batch string-synopsis merge drain");
     assert_eq!(
         step,
         merge::DrainStep::Drained {

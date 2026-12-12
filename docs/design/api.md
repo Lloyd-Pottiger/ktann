@@ -148,7 +148,6 @@ pub enum DataType { Bool, I64, F64, String }
 pub enum SynopsisConfig {
     None,
     MinMax,
-    MinMaxBloom { expected_distinct: NonZeroU32, false_positive_rate: f64 },
 }
 
 #[non_exhaustive]
@@ -168,13 +167,13 @@ pub enum Predicate {
 
 `FieldSchema` has private fields and constructor/builders:
 `new(name, data_type)`, `nullable()`, and `with_synopsis(config)`. Its default is
-non-null `MinMax`. Non-Tree-Key fields configured with `MinMax` or `MinMaxBloom`
-maintain their configured leaf synopsis; `SynopsisConfig::None` opts a field out
-of synopsis persistence and pruning while keeping its value for exact evaluation.
-`IndexConfig::validate` rejects `MinMaxBloom` on Tree Key fields, and schemas
+non-null `MinMax`. Non-Tree-Key fields configured with `MinMax` maintain a
+persisted leaf synopsis; `SynopsisConfig::None` opts a field out of synopsis
+persistence and pruning while keeping its value for exact evaluation. Schemas
 with zero synopsis-tracked non-Tree-Key fields omit persisted leaf synopses
 altogether. `IndexConfig` validation and `IndexManifest` construction enforce the
-same `64 KiB` worst-case encoded `PartitionSynopsis` byte limit.
+same `32,947`-byte worst-case encoded `PartitionSynopsis` ceiling (16 `String`
+fields).
 
 Configuration, option, status, and report structs across the public API —
 including Bulk Build types (`BulkBuildOptions`, `BulkWorkerOptions`,
@@ -209,7 +208,6 @@ immutable identity comparisons. Limits are:
 | --- | --- |
 | Dimension | `1..=16,384` |
 | Fields | at most 16 |
-| Bloom-enabled fields | at most 4 |
 | Encoded Tree Key | schema worst case at most 8 KiB |
 | Leaf partition capacity pair | `1 <= min`, `2 * min <= max <= 65,536`; defaults `64 / 512` |
 | Internal partition capacity pair | `1 <= min <= 128`, `2 * min <= max <= 16,384`; defaults `64 / 16,384` |

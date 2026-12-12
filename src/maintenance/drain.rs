@@ -764,11 +764,8 @@ where
 
 #[cfg(test)]
 mod tests {
-    use std::num::NonZeroU32;
-
     use crate::api::{
         DataType, ErrorKind, FieldSchema, IndexConfig, LogicalIndexId, Metric, PartitionKey,
-        SynopsisConfig,
     };
     use crate::storage::backend::AdmissionBudget;
     use crate::storage::keys::TreeKey;
@@ -789,20 +786,11 @@ mod tests {
     }
 
     #[test]
-    fn bloom_string_merge_charges_actual_bytes_and_distinct_targets_without_collapse() {
-        // 4 Bloom+String fields (~45 KiB maximum synopsis) with short actual
+    fn string_synopsis_merge_charges_actual_bytes_and_distinct_targets_without_collapse() {
+        // 8 String fields (~16 KiB maximum synopsis) with short actual
         // record IDs and string field payloads.
-        let bloom = SynopsisConfig::MinMaxBloom {
-            expected_distinct: NonZeroU32::new(512).expect("nonzero"),
-            false_positive_rate: 0.01,
-        };
-        let fields = (0..4)
-            .map(|i| {
-                FieldSchema::new(format!("tag_{i}"), DataType::String)
-                    .unwrap()
-                    .with_synopsis(bloom.clone())
-                    .unwrap()
-            })
+        let fields = (0..8)
+            .map(|i| FieldSchema::new(format!("tag_{i}"), DataType::String).unwrap())
             .collect();
         let config = IndexConfig::new(128, Metric::L2)
             .unwrap()
@@ -834,7 +822,7 @@ mod tests {
         let cut = cost.cut_merge_prefix(&charges, &targets).unwrap();
         assert_eq!(
             cut, 128,
-            "128 actual-byte entries across 2 Bloom+String targets must fit in one 1 MiB batch"
+            "128 actual-byte entries across 2 String-synopsis targets must fit in one 1 MiB batch"
         );
 
         // When every entry hits a distinct target, the cut shrinks gracefully to

@@ -91,7 +91,7 @@ pub(crate) const fn canonical_f64(value: f64) -> f64 {
 }
 
 /// Borrowed validated canonical non-NULL scalar shared across wire encoding,
-/// Bloom hashing, synopsis comparisons, and memcomparable Tree Key codecs.
+/// synopsis comparisons, and memcomparable Tree Key codecs.
 #[derive(Clone, Copy)]
 pub(crate) enum TypedScalarRef<'a> {
     Bool(bool),

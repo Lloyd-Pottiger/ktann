@@ -2,7 +2,6 @@
 
 use std::cmp::Ordering;
 use std::fmt;
-use std::num::NonZeroU32;
 
 use super::{Error, FieldId, Result};
 
@@ -12,7 +11,10 @@ const MAX_FIELD_NAME_BYTES: usize = 255;
 pub(crate) const MAX_PREDICATE_NODES: usize = 1_024;
 pub(crate) const MAX_PREDICATE_DEPTH: usize = 64;
 pub(crate) const MAX_IN_VALUES: usize = 1_024;
-pub(crate) const MAX_ENCODED_SYNOPSIS_BYTES: usize = 64 * 1_024;
+/// Exact worst-case encoded `PartitionSynopsis` length (`1` tag + `2` field
+/// count + `MAX_FIELDS * (1 flags + 2 * max String value)` = `32_947` bytes).
+pub(crate) const MAX_ENCODED_SYNOPSIS_BYTES: usize =
+    1 + 2 + MAX_FIELDS * (1 + 2 * maximum_typed_value_len(DataType::String));
 
 /// Returns the exact maximum encoded length of one non-NULL typed value in the
 /// persistent value codec.
@@ -51,76 +53,13 @@ pub enum DataType {
 }
 
 /// The conservative Partition Synopsis maintained for a field.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum SynopsisConfig {
     /// No Partition Synopsis maintained for this field.
     None,
     /// Exact NULL-presence flags and non-NULL minimum/maximum values.
     MinMax,
-    /// `MinMax` plus a fixed-size Bloom summary for equality and `IN` pruning.
-    MinMaxBloom {
-        /// Expected number of distinct non-NULL values in one partition.
-        expected_distinct: NonZeroU32,
-        /// Desired Bloom false-positive rate in the open interval `(0, 1)`.
-        false_positive_rate: f64,
-    },
-}
-
-impl SynopsisConfig {
-    pub(crate) fn validate(&self) -> Result<()> {
-        match self {
-            Self::None | Self::MinMax => Ok(()),
-            Self::MinMaxBloom {
-                false_positive_rate,
-                ..
-            } if false_positive_rate.is_finite()
-                && *false_positive_rate > 0.0
-                && *false_positive_rate < 1.0 =>
-            {
-                Ok(())
-            }
-            Self::MinMaxBloom { .. } => Err(Error::invalid_argument()),
-        }
-    }
-
-    pub(crate) fn bloom_bytes(&self) -> Result<usize> {
-        let Some((bit_count, _)) = self.bloom_shape()? else {
-            return Ok(0);
-        };
-        usize::try_from(bit_count)
-            .ok()
-            .and_then(|bits| bits.checked_add(7))
-            .map(|bits| bits / 8)
-            .ok_or_else(Error::invalid_argument)
-    }
-
-    /// Derives the canonical compact multi-probe Bloom shape
-    /// `(bit_count, hash_count)` for expected distinct count `n` and target
-    /// false-positive rate `p`:
-    /// `m = ceil(-n * ln(p) / (ln 2)^2)` and `k = round((m / n) * ln 2)` clamped
-    /// to `1..=u8::MAX`.
-    pub(crate) fn bloom_shape(&self) -> Result<Option<(u32, u8)>> {
-        let Self::MinMaxBloom {
-            expected_distinct,
-            false_positive_rate,
-        } = self
-        else {
-            return Ok(None);
-        };
-        self.validate()?;
-        let distinct = f64::from(expected_distinct.get());
-        let ln2 = std::f64::consts::LN_2;
-        let bit_count = ((-distinct * false_positive_rate.ln()) / (ln2 * ln2)).ceil();
-        if !bit_count.is_finite() || bit_count < 1.0 || bit_count > f64::from(u32::MAX) {
-            return Err(Error::invalid_argument());
-        }
-        let bit_count = (bit_count as u32).max(1);
-        let hash_count = ((f64::from(bit_count) / distinct) * ln2)
-            .round()
-            .clamp(1.0, f64::from(u8::MAX)) as u8;
-        Ok(Some((bit_count, hash_count)))
-    }
 }
 
 /// A typed Vector Record field value.
@@ -205,7 +144,7 @@ pub(crate) fn typed_order(left: &Value, right: &Value) -> Option<Ordering> {
 }
 
 /// The schema of one positional Vector Record field.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct FieldSchema {
     name: String,
@@ -237,10 +176,10 @@ impl FieldSchema {
     }
 
     /// Configures the Partition Synopsis for this field.
-    pub fn with_synopsis(mut self, synopsis: SynopsisConfig) -> Result<Self> {
-        synopsis.validate()?;
+    #[must_use]
+    pub const fn with_synopsis(mut self, synopsis: SynopsisConfig) -> Self {
         self.synopsis = synopsis;
-        Ok(self)
+        self
     }
 
     /// Returns the original, unnormalized field name.

@@ -56,11 +56,9 @@ three-valued Negation Normal Form (NNF: pushing `Not` down via De Morgan's laws,
 operator inversion, `NOT(In(nonempty)) = NotIn`, `NOT(In([])) = TRUE`, and
 `NOT(IsNull) = IsNotNull`), constant-folds into `Unsatisfiable`, `MatchAll`, or
 a residual `Expr(CompiledPredicate)`, decomposes top-level `And` into
-pure-Tree-Key, mixed, and pure-leaf conjuncts, compiles atomic terms into
+pure-Tree-Key, mixed, and pure-leaf conjuncts, and compiles atomic terms into
 monomorphic typed predicates bound to dense non-Tree-Key `LeafColumns` ordinals
-and `SynopsisSlot`s with sorted deduplicated membership sets, and precomputes
-multi-probe `(byte_idx, mask)` Bloom probe coordinates for non-Tree-Key
-`MinMaxBloom` literals.
+and `SynopsisSlot`s with sorted deduplicated membership sets.
 
 An `Unsatisfiable` filter returns an empty `SearchOutcome` with zero storage
 reads. Invalid caller expressions return `InvalidArgument`; stored field/type
@@ -124,10 +122,10 @@ budget, preserving deterministic budget accounting and bounded materialization.
 ## 5. Partition Synopsis classification
 
 `PartitionSynopsis` tracks only **synopsis-tracked** non-Tree-Key fields
-(`MinMax` or `MinMaxBloom`, excluding `SynopsisConfig::None` and Tree Key
+(`SynopsisConfig::MinMax`, excluding `SynopsisConfig::None` and Tree Key
 fields) in ascending schema order; Tree Key fields are folded away per tree
-before leaf traversal and cannot configure `MinMaxBloom`. Indexes with zero
-synopsis-tracked non-Tree-Key fields persist no `Synopsis` keys and incur zero synopsis reads, writes, or locks; stray
+before leaf traversal. Indexes with zero synopsis-tracked non-Tree-Key fields
+persist no `Synopsis` keys and incur zero synopsis reads, writes, or locks; stray
 synopsis keys on such an index fail closed as `Corruption`.
 
 - `SynopsisConfig::None` omits the field from persisted `PartitionSynopsis`
@@ -137,10 +135,6 @@ synopsis keys on such an index fail closed as `Corruption`.
   without pruning.
 - `SynopsisConfig::MinMax` (the default) holds conservative non-NULL extrema and
   NULL/non-NULL presence flags.
-- `SynopsisConfig::MinMaxBloom` adds a compact fixed-size enhanced double-hashed
-  multi-probe Bloom summary for equality and `In` pruning (sizing and hash
-  formulas are defined in
-  [Storage](storage.md#62-deterministic-persistent-algorithms)).
 
 The compiler propagates sets of possible SQL truth values (`TRUE`, `FALSE`,
 `UNKNOWN`) through the expression: `NoMatch` when `TRUE` is impossible,
@@ -148,19 +142,16 @@ The compiler propagates sets of possible SQL truth values (`TRUE`, `FALSE`,
 complements each possible truth value so arbitrary negation over NULLs stays
 sound. An empty partition is `NoMatch`.
 
-Under [ADR 0019](../adr/0019-fail-closed-and-verify-offline.md), read-path
-`PartitionSynopsis::decode_raw` validates wire framing, nullability, canonical
-extrema order, and Bloom length / zero padding fail-closed without read-path
-popcount scans or `XXH3-128` Bloom re-hashing; offline `Index::verify` audits full
-Bloom-vs-extrema consistency (`validate_bloom_consistency`) and exact
+Read-path `PartitionSynopsis::decode_raw` validates wire framing, nullability,
+and canonical extrema order fail-closed; offline `Index::verify` audits exact
 lower-bound recomputation from all Leaf Entries.
 
-Insertion expands extrema, presence flags, and Bloom bits; deletion and
-replacement never shrink source summaries. New split targets start from empty
-synopses that drain batches and foreground writes both expand. Because
-summaries only grow outside topology transitions, a writer protects a
-`Synopsis` only when it expands it: a projection the snapshot already covers
-stays covered under any concurrent commit.
+Insertion expands extrema and presence flags; deletion and replacement never
+shrink source summaries. New split targets start from empty synopses that drain
+batches and foreground writes both expand. Because summaries only grow outside
+topology transitions, a writer protects a `Synopsis` only when it expands it: a
+projection the snapshot already covers stays covered under any concurrent
+commit.
 
 ## 6. Search integration and resource behavior
 
@@ -183,7 +174,7 @@ Search Budget; exact reranking still loads original vectors as defined in
 | Typed values, schema binding, and input limits | [`Predicate::validate` and `Value`](../../src/api/schema.rs), request validation in [`SearchRequest`](../../src/api/search.rs) |
 | Exact three-valued evaluation, NNF folding, and per-tree specialization | [`CompiledFilter` and `CompiledPredicate`](../../src/search/predicate.rs), with independent truth-oracle properties |
 | Conservative Tree Key ranges and bounded fallback | [`search::plan`](../../src/search/plan.rs) and its planning tests |
-| NULL, `Not`, Bloom saturation, and sound synopsis classification | [`search::predicate` tests](../../src/search/predicate.rs), including `null_truth_sets_and_not_produce_safe_classifications` and `bloom_misses_prune_but_saturation_stays_conservative` |
+| NULL, `Not`, and sound synopsis classification | [`search::predicate` tests](../../src/search/predicate.rs), including `null_truth_sets_and_not_produce_safe_classifications` |
 | Persisted synopsis representation | [`storage::values::synopsis`](../../src/storage/values/synopsis.rs) and storage codec tests |
 | End-to-end filtering and tree selection | [`filtering.kddt`](../../tests/datadriven/filtering.kddt), [`search.kddt`](../../tests/datadriven/search.kddt), and [`fanout.kddt`](../../tests/datadriven/fanout.kddt), executed by [`tests/e2e/main.rs`](../../tests/e2e/main.rs) |
 

@@ -13,7 +13,7 @@
 //! [`ValueCodec::bootstrap`] handles namespace values, Index Manifests, and
 //! schema-independent Bulk Build metadata.
 //! [`ValueCodec::for_index`] binds all remaining codecs to the Manifest's exact
-//! dimension, schema, Tree Key definition, and Bloom parameters. Adapters own
+//! dimension, schema, and Tree Key definition. Adapters own
 //! backend physical prefixes.
 //!
 //! # Value layout
@@ -67,16 +67,13 @@
 //! or key-carried identity (`record_id`, `child`). A typed value uses tag `0=NULL`, `1=Bool`,
 //! `2=I64`, `3=F64`, or `4=String`; Bool has one canonical byte and String is
 //! `sized<u8>`. A Field Schema stores its `sized8<u8>` name, type, nullable
-//! byte, synopsis tag, and configured Bloom input (`expected_distinct`,
-//! `false_positive_rate`); exact Bloom bit/probe parameters are derived
-//! deterministically from the configuration rather than persisted redundantly.
+//! byte, and synopsis tag (`0=MinMax`, `1=None`).
 //! A Leaf Entry omits declared Tree Key fields and stores only non-Tree-Key
 //! typed values in ascending schema order without a count prefix (0 field bytes
 //! on pure-vector and Tree-Key-only indexes). A Field Synopsis stores canonical
-//! NULL/non-NULL flags, optional typed extrema, and the schema-governed
-//! fixed-size multi-probe Bloom byte string for synopsis-tracked non-Tree-Key
-//! fields only; indexes with zero synopsis-tracked fields persist no `Synopsis`
-//! keys. A nested `i8` centroid code is an 8-byte little-endian header
+//! NULL/non-NULL flags and optional typed extrema for synopsis-tracked
+//! non-Tree-Key fields only; indexes with zero synopsis-tracked fields persist
+//! no `Synopsis` keys. A nested `i8` centroid code is an 8-byte little-endian header
 //! followed by `dim` contiguous `i8` codes in `[-127, 127]` (`-128` is
 //! rejected fail-closed); a Leaf Entry sign code is relative to its leaf's
 //! `LeafCenter`.
@@ -120,12 +117,10 @@ pub use graph::{
     eligible_for_persisted_graph, graph_drift_soft,
 };
 #[doc(inline)]
-pub use manifest::{
-    BloomParameters, IndexIdAllocator, IndexLifecycle, IndexManifest, IndexNameEntry,
-};
+pub use manifest::{IndexIdAllocator, IndexLifecycle, IndexManifest, IndexNameEntry};
 #[doc(inline)]
 pub use record::{OpaquePayload, RecordLocation, VectorRecord};
-pub(crate) use synopsis::{FieldExtrema, append_bloom_probes};
+pub(crate) use synopsis::FieldExtrema;
 #[doc(inline)]
 pub use synopsis::{FieldSynopsis, PartitionSynopsis};
 

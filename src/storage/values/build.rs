@@ -13,7 +13,7 @@ const MAX_SOURCE_PATH_BYTES: usize = 4096;
 
 /// The immutable request identity that owns a reserved `Building` Logical Index.
 ///
-/// Config, rotation, and Bloom parameters belong to the Index Manifest. This
+/// Config and rotation parameters belong to the Index Manifest. This
 /// descriptor is embedded in [`BuildState`] so ordinary serving reads do not
 /// load source locators or construction options, and is deleted atomically on
 /// publication.

@@ -3725,13 +3725,11 @@ mod tests {
                 FieldSchema::new("unindexed", DataType::I64)
                     .expect("unindexed")
                     .nullable()
-                    .with_synopsis(SynopsisConfig::None)
-                    .expect("none synopsis"),
+                    .with_synopsis(SynopsisConfig::None),
                 FieldSchema::new("tag", DataType::String)
                     .expect("tag")
                     .nullable()
-                    .with_synopsis(SynopsisConfig::MinMax)
-                    .expect("minmax synopsis"),
+                    .with_synopsis(SynopsisConfig::MinMax),
             ])
             .expect("fields")
             .with_tree_key_fields(vec![FieldId(0)])
@@ -3909,8 +3907,7 @@ mod tests {
             .with_fields(vec![
                 FieldSchema::new("score", DataType::I64)
                     .expect("score")
-                    .with_synopsis(SynopsisConfig::MinMax)
-                    .expect("minmax synopsis"),
+                    .with_synopsis(SynopsisConfig::MinMax),
             ])
             .expect("fields");
         let m = test_manifest(7, config, [7; 32]);

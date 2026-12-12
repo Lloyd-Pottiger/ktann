@@ -189,9 +189,9 @@ Prebuilt `ktann.*` metric families cover:
   `ktann.mutation.stage.duration`;
 - **Search & routing**: `ktann.search.{leaf_entries, budget.usage, budget.exhausted, stage.duration}`,
   `ktann.routing.{graph_loads, restore_seconds}`;
-- **Cache, maintenance, Bloom & verify**: `ktann.cache.{lookup, install, bytes}`,
+- **Cache, maintenance & verify**: `ktann.cache.{lookup, install, bytes}`,
   `ktann.fixup.{admission, backlog, execution, steps, drain.entries, recovery.saturated}`,
-  `ktann.bloom.fill_ratio`, `ktann.verify.{reports, issues}`;
+  `ktann.verify.{reports, issues}`;
 - **Adapters**: `ktann.backend.commit` and RocksDB `ktann.backend.blocking.{wait, held}`.
 
 Metric names and span nesting are internal observability details, not public API.
@@ -220,9 +220,8 @@ while charging every visited object, issue, and resident buffer/map byte against
 - exact 1-to-1 `VectorRecord`–`RecordLocation`–`LeafEntry` membership, `LeafEntry`
   non-Tree-Key fields + RaBitQ agreement, and `LogicalKey::LeafEntry` Tree Key
   agreement against `VectorRecord`;
-- conservative recomputed non-Tree-Key leaf synopses, offline
-  `validate_bloom_consistency` (deferred from read-path `decode_raw`), and
-  absence of stray `Synopsis` keys on zero-synopsis schemas;
+- conservative recomputed non-Tree-Key leaf synopses and absence of stray
+  `Synopsis` keys on zero-synopsis schemas;
 - absent leftover `BuildState` keys on `Active` indexes, valid canonical
   `MaintenanceHint` framing and
   `b""` values (tolerating stale advisory hints);

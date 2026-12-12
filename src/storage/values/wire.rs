@@ -60,11 +60,6 @@ impl Encoder {
         Ok(())
     }
 
-    pub(super) fn f64(&mut self, value: f64) -> Result<()> {
-        self.u64(canonical_f64_bits(value)?);
-        Ok(())
-    }
-
     pub(super) fn bytes(&mut self, value: &[u8]) {
         self.bytes.extend_from_slice(value);
     }
@@ -96,15 +91,6 @@ impl Encoder {
         }
         Ok(self.bytes)
     }
-}
-
-/// Returns the canonical persisted bits of a finite value; positive zero is
-/// the only canonical zero.
-pub(super) fn canonical_f64_bits(value: f64) -> Result<u64> {
-    if !value.is_finite() {
-        return Err(Error::invalid_argument());
-    }
-    Ok(if value == 0.0 { 0 } else { value.to_bits() })
 }
 
 /// Consumes a value body without reading past its bounds; callers must also require exact exhaustion.

@@ -929,14 +929,14 @@ fn centroid_fingerprint(model: &PartitionCentroid) -> [u8; 16] {
 }
 
 /// Whether the stored leaf Synopsis covers the synopsis rebuilt from the
-/// scanned Leaf Entries: stored NULL flag, extrema, and Bloom bits must be
-/// a superset, because synopses only ever expand.
+/// scanned Leaf Entries: stored NULL flag and extrema must be a superset,
+/// because synopses only ever expand.
 fn conservative(
     stored: &PartitionSynopsis,
     recomputed: &PartitionSynopsis,
     manifest: &IndexManifest,
 ) -> bool {
-    if stored.validate_bloom_consistency(manifest).is_err() || !recomputed.has_shape_for(manifest) {
+    if !stored.has_shape_for(manifest) || !recomputed.has_shape_for(manifest) {
         return false;
     }
     for (stored, recomputed) in stored.fields().iter().zip(recomputed.fields()) {
@@ -960,39 +960,20 @@ fn conservative(
                 return false;
             }
         }
-        if let (Some(stored_bloom), Some(recomputed_bloom)) = (stored.bloom(), recomputed.bloom())
-            && (stored_bloom.len() != recomputed_bloom.len()
-                || stored_bloom
-                    .iter()
-                    .zip(recomputed_bloom.iter())
-                    .any(|(stored, recomputed)| *recomputed & !*stored != 0))
-        {
-            return false;
-        }
     }
     true
 }
 
 /// The resident estimate of one in-memory Partition Synopsis: zero when the
-/// index has no non-Tree-Key fields, otherwise the fixed struct, one field
-/// struct per non-Tree-Key field, and the exact Bloom bytes.
+/// index has no synopsis-tracked fields, otherwise the fixed struct plus one
+/// field struct per tracked field.
 fn synopsis_estimate(manifest: &IndexManifest) -> u64 {
     if !manifest.has_synopsis() {
         return 0;
     }
     let fields = manifest.synopsis_field_indices().len() as u64;
-    let bloom: u64 = manifest
-        .synopsis_field_indices()
-        .iter()
-        .map(|&schema_idx| {
-            manifest.bloom_parameters()[schema_idx].map_or(0, |parameters| {
-                u64::from(parameters.bit_count()).div_ceil(8) + 1
-            })
-        })
-        .sum();
     (size_of::<PartitionSynopsis>() as u64)
         .saturating_add(fields.saturating_mul(size_of::<FieldSynopsis>() as u64))
-        .saturating_add(bloom)
 }
 
 /// The resident estimate of one Tree Manifest map entry.

@@ -30,53 +30,6 @@ pub enum IndexLifecycle {
     Dropping,
 }
 
-/// Exact format parameters derived for one persisted multi-probe Bloom synopsis.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct BloomParameters {
-    bit_count: u32,
-    hash_count: u8,
-}
-
-impl BloomParameters {
-    /// Creates bounded, nonzero Bloom parameters.
-    pub fn new(bit_count: u32, hash_count: u8) -> Result<Self> {
-        let parameters = Self {
-            bit_count,
-            hash_count,
-        };
-        if bit_count == 0 || hash_count == 0 || parameters.byte_count() > MAX_SYNOPSIS_BYTES {
-            return Err(Error::invalid_argument());
-        }
-        Ok(parameters)
-    }
-
-    /// Derives the canonical multi-probe Bloom shape for a synopsis configuration.
-    pub fn derive(config: &SynopsisConfig) -> Result<Option<Self>> {
-        config
-            .bloom_shape()?
-            .map(|(bit_count, hash_count)| Self::new(bit_count, hash_count))
-            .transpose()
-    }
-
-    /// Returns the exact number of persisted bits.
-    #[must_use]
-    pub const fn bit_count(self) -> u32 {
-        self.bit_count
-    }
-
-    /// Returns the exact number of enhanced double-hash probes.
-    #[must_use]
-    pub const fn hash_count(self) -> u8 {
-        self.hash_count
-    }
-
-    pub(super) fn byte_count(self) -> usize {
-        usize::try_from(self.bit_count)
-            .expect("u32 fits usize on supported targets")
-            .div_ceil(8)
-    }
-}
-
 /// Lazy cached [`VectorKernel`] shared across clones of one [`IndexManifest`].
 ///
 /// Equality ignores initialization state because the kernel is a pure
@@ -105,7 +58,6 @@ impl fmt::Debug for CachedKernel {
 /// O(1) and keeps the manifest struct compact.
 #[derive(Debug, PartialEq)]
 struct DerivedManifest {
-    bloom_parameters: Box<[Option<BloomParameters>]>,
     leaf_fields: Box<[usize]>,
     leaf_field_schemas: Box<[FieldSchema]>,
     leaf_field_ordinals: [Option<NonZeroU8>; MAX_FIELDS],
@@ -121,9 +73,9 @@ struct DerivedManifest {
 
 /// The authoritative persistent metadata for one Logical Index.
 ///
-/// Derived Bloom parameters, synopsis mappings, Tree Key ordinals, and the
-/// canonical Active manifest wire bytes are computed deterministically from
-/// `config` on construction and decode rather than persisted redundantly.
+/// Derived synopsis mappings, Tree Key ordinals, and the canonical Active
+/// manifest wire bytes are computed deterministically from `config` on
+/// construction and decode rather than persisted redundantly.
 #[derive(Clone, Debug, PartialEq)]
 pub struct IndexManifest {
     lifecycle: IndexLifecycle,
@@ -135,8 +87,8 @@ pub struct IndexManifest {
 
 impl IndexManifest {
     /// Creates an Index Manifest in the supported persistent format, deriving
-    /// exact Bloom parameters, synopsis mappings, Tree Key ordinals, and
-    /// canonical Active manifest wire bytes from `config`.
+    /// synopsis mappings, Tree Key ordinals, and canonical Active manifest wire
+    /// bytes from `config`.
     pub fn new(
         lifecycle: IndexLifecycle,
         logical_index_id: LogicalIndexId,
@@ -144,12 +96,6 @@ impl IndexManifest {
         rotation_seed: [u8; ROTATION_SEED_BYTES],
     ) -> Result<Self> {
         config.validate()?;
-        let bloom_parameters = config
-            .fields()
-            .iter()
-            .map(|field| BloomParameters::derive(field.synopsis()))
-            .collect::<Result<Vec<_>>>()?
-            .into_boxed_slice();
         let synopsis_fields = (0..config.fields().len())
             .filter(|&index| config.is_synopsis_field(index))
             .collect::<Vec<_>>()
@@ -217,7 +163,6 @@ impl IndexManifest {
             None
         };
         let derived = Arc::new(DerivedManifest {
-            bloom_parameters,
             leaf_fields,
             leaf_field_schemas,
             leaf_field_ordinals,
@@ -305,13 +250,6 @@ impl IndexManifest {
         Ok(Arc::clone(self.vector_kernel_slot()?))
     }
 
-    /// Returns exact Bloom parameters aligned with the full field schema
-    /// (`None` for `SynopsisConfig::None`, `MinMax`, and Tree Key fields).
-    #[must_use]
-    pub fn bloom_parameters(&self) -> &[Option<BloomParameters>] {
-        &self.derived.bloom_parameters
-    }
-
     /// Returns whether leaves in this Logical Index persist `Synopsis` KV rows
     /// (true iff at least one non-Tree-Key field enables a synopsis).
     #[must_use]
@@ -359,7 +297,7 @@ impl IndexManifest {
     }
 
     /// Returns the ascending schema positions tracked inside `PartitionSynopsis`
-    /// (non-Tree-Key fields with `MinMax` or `MinMaxBloom` configured).
+    /// (non-Tree-Key fields with `SynopsisConfig::MinMax`).
     pub(crate) fn synopsis_field_indices(&self) -> &[usize] {
         &self.derived.synopsis_fields
     }
@@ -416,7 +354,6 @@ impl IndexManifest {
         self.logical_index_id == other.logical_index_id
             && self.config == other.config
             && self.rotation_seed == other.rotation_seed
-            && self.bloom_parameters() == other.bloom_parameters()
     }
 }
 
@@ -476,8 +413,7 @@ pub(super) fn decode_index_name_entry(decoder: &mut Decoder) -> Result<IndexName
     Ok(IndexNameEntry::new(decoder.logical_index_id()?))
 }
 
-/// Serializes the index configuration in canonical field order without
-/// redundant derived Bloom parameters.
+/// Serializes the index configuration in canonical field order.
 pub(super) fn encode_index_manifest(encoder: &mut Encoder, manifest: &IndexManifest) -> Result<()> {
     encode_index_manifest_parts(
         encoder,
@@ -511,15 +447,7 @@ fn encode_index_manifest_parts(
         encoder.bool(field.is_nullable());
         match field.synopsis() {
             SynopsisConfig::MinMax => encoder.u8(0),
-            SynopsisConfig::MinMaxBloom {
-                expected_distinct,
-                false_positive_rate,
-            } => {
-                encoder.u8(1);
-                encoder.u32(expected_distinct.get());
-                encoder.f64(*false_positive_rate)?;
-            }
-            SynopsisConfig::None => encoder.u8(2),
+            SynopsisConfig::None => encoder.u8(1),
         }
     }
     encoder
@@ -544,8 +472,7 @@ fn encode_index_manifest_parts(
     Ok(())
 }
 
-/// Reconstructs and validates the persisted configuration, identity, and
-/// deterministically derived Bloom parameters.
+/// Reconstructs and validates the persisted configuration and identity.
 pub(super) fn decode_index_manifest(decoder: &mut Decoder) -> Result<IndexManifest> {
     let format_version = decoder.u16()?;
     if format_version != FORMAT_VERSION {
@@ -573,23 +500,14 @@ pub(super) fn decode_index_manifest(decoder: &mut Decoder) -> Result<IndexManife
         let synopsis_tag = decoder.u8()?;
         let synopsis = match synopsis_tag {
             0 => SynopsisConfig::MinMax,
-            1 => {
-                let expected_distinct =
-                    std::num::NonZeroU32::new(decoder.u32()?).ok_or_else(corrupt)?;
-                let false_positive_rate = decoder.canonical_f64()?;
-                SynopsisConfig::MinMaxBloom {
-                    expected_distinct,
-                    false_positive_rate,
-                }
-            }
-            2 => SynopsisConfig::None,
+            1 => SynopsisConfig::None,
             _ => return Err(corrupt()),
         };
         let mut field = FieldSchema::new(name, data_type).map_err(|_| corrupt())?;
         if nullable {
             field = field.nullable();
         }
-        field = field.with_synopsis(synopsis).map_err(|_| corrupt())?;
+        field = field.with_synopsis(synopsis);
         fields.push(field);
     }
     let tree_key_count = usize::from(decoder.u16()?);
@@ -672,7 +590,7 @@ fn decode_data_type(tag: u8) -> Result<DataType> {
 
 #[cfg(test)]
 mod tests {
-    use std::num::{NonZeroU8, NonZeroU32};
+    use std::num::NonZeroU8;
 
     use super::*;
     use crate::storage::keys::LogicalKey;
@@ -685,17 +603,12 @@ mod tests {
             .with_fields(vec![
                 FieldSchema::new("unindexed", DataType::String)
                     .expect("field")
-                    .with_synopsis(SynopsisConfig::None)
-                    .expect("synopsis"),
+                    .with_synopsis(SynopsisConfig::None),
                 FieldSchema::new("tenant", DataType::I64).expect("field"),
                 FieldSchema::new("score", DataType::F64)
                     .expect("field")
                     .nullable()
-                    .with_synopsis(SynopsisConfig::MinMaxBloom {
-                        expected_distinct: NonZeroU32::new(16).expect("nonzero"),
-                        false_positive_rate: 0.1,
-                    })
-                    .expect("synopsis"),
+                    .with_synopsis(SynopsisConfig::MinMax),
                 FieldSchema::new("region", DataType::String).expect("field"),
             ])
             .expect("fields")
@@ -756,7 +669,7 @@ mod tests {
         assert_eq!(decoded.tree_key_ordinals(), expected_tk);
 
         // Both `unindexed` (FieldId(0), SynopsisConfig::None) and `score`
-        // (FieldId(2), MinMaxBloom) are non-Tree-Key leaf fields.
+        // (FieldId(2), MinMax) are non-Tree-Key leaf fields.
         assert_eq!(decoded.leaf_field_indices(), &[0, 2]);
         assert_eq!(decoded.leaf_field_schemas().len(), 2);
         let mut expected_leaf = [None; MAX_FIELDS];
@@ -781,8 +694,7 @@ mod tests {
                 FieldSchema::new("note", DataType::String)
                     .expect("field")
                     .nullable()
-                    .with_synopsis(SynopsisConfig::None)
-                    .expect("synopsis"),
+                    .with_synopsis(SynopsisConfig::None),
             ])
             .expect("fields")
             .with_tree_key_fields(vec![FieldId(0)])

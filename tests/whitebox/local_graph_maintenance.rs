@@ -2,13 +2,11 @@
 //! for promoted split targets, livelock-free `graph_epoch` publication, and
 //! cache-warmth determinism tests.
 
-use std::num::NonZeroU32;
-
 use bytes::Bytes;
 use ktann::api::{
     CompareOp, DataType, ErrorKind, FieldId, FieldSchema, IndexConfig, LocalGraphConfig, Metric,
     PartitionKey, Predicate, Record, RoutingMode, RuntimeConfig, SearchOptions, SearchRequest,
-    SynopsisConfig, Value, VerifyOptions,
+    Value, VerifyOptions,
 };
 use ktann::maintenance::{fixup, split};
 use ktann::runtime::{GraphMaintenance, RetryPolicy, Runtime};
@@ -1205,15 +1203,7 @@ async fn warm_catchup_and_cold_load_are_bit_identical_across_bridging_delta_hard
     .unwrap();
     let config = IndexConfig::new(2, Metric::L2)
         .unwrap()
-        .with_fields(vec![
-            FieldSchema::new("tag", DataType::I64)
-                .unwrap()
-                .with_synopsis(SynopsisConfig::MinMaxBloom {
-                    expected_distinct: NonZeroU32::new(16).unwrap(),
-                    false_positive_rate: 0.01,
-                })
-                .unwrap(),
-        ])
+        .with_fields(vec![FieldSchema::new("tag", DataType::I64).unwrap()])
         .unwrap()
         .with_leaf_partition_entries(1, 2)
         .unwrap()

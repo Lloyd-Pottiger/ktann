@@ -3410,7 +3410,7 @@ mod tests {
     use super::*;
     use crate::api::{FieldSchema, IndexConfig, Metric};
 
-    fn test_manifest(config: IndexConfig, seed: u8, _blooms: usize) -> IndexManifest {
+    fn test_manifest(config: IndexConfig, seed: u8) -> IndexManifest {
         IndexManifest::new(
             crate::storage::values::IndexLifecycle::Building,
             crate::api::LogicalIndexId::new(1).unwrap(),
@@ -3506,7 +3506,7 @@ mod tests {
             .unwrap()
             .with_leaf_partition_entries(8, 24)
             .unwrap();
-        let manifest = test_manifest(config.clone(), 13, 1);
+        let manifest = test_manifest(config.clone(), 13);
         let kernel = manifest.vector_kernel().unwrap();
         let tk = TreeKey::encode(&[], &[]).unwrap();
         let n = 1_400_usize;
@@ -3624,7 +3624,7 @@ mod tests {
             ErrorKind::Cancelled
         );
 
-        let m2 = test_manifest(IndexConfig::new(2, Metric::Cosine).unwrap(), 7, 0);
+        let m2 = test_manifest(IndexConfig::new(2, Metric::Cosine).unwrap(), 7);
         let mut r2 = ShardRows::new(2);
         r2.push_packed(
             tk.clone(),
