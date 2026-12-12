@@ -266,12 +266,16 @@ impl ChunkCommitPipeline {
 }
 
 /// Records encoded per streamed Records sub-batch: half of `memory_share` at the input's
-/// average record size plus per-record overhead.
+/// average record size plus per-record overhead (minimum `1` so multi-MiB payloads stay bounded).
 pub(crate) fn records_per_batch(snapshot: &InputSnapshot, memory_share: usize) -> usize {
     let input = snapshot.manifest();
     let avg_record_bytes =
         usize::try_from(input.bytes() / input.items().max(1)).unwrap_or(usize::MAX);
-    (memory_share / 2 / avg_record_bytes.saturating_add(128)).clamp(16, 16_384)
+    records_per_batch_for_avg(avg_record_bytes, memory_share)
+}
+
+fn records_per_batch_for_avg(avg_record_bytes: usize, memory_share: usize) -> usize {
+    (memory_share / 2 / avg_record_bytes.saturating_add(128)).clamp(1, 16_384)
 }
 
 // ============================================================================
@@ -294,8 +298,14 @@ pub(crate) trait UnitSource: Sync {
     fn take_shard_state(&self, shard: u32) -> Result<ShardState>;
     /// Moves `shard`'s per-leaf exact `parent_hint`s out of the source.
     fn take_leaf_parents(&self, shard: u32) -> Result<Vec<Option<PartitionKey>>>;
-    /// Level-2 nodes of `(tree, group)`.
-    fn level2(&self, tree: u32, group: u32) -> Result<Vec<Level2Node>>;
+    /// Level-2 `(Partition Key, centroid)` pairs of `(tree, group)` (without child lists).
+    fn level2_centroids(
+        &self,
+        tree: u32,
+        group: u32,
+    ) -> Result<Vec<(PartitionKey, TrainedCentroid)>>;
+    /// Moves level-2 nodes of `(tree, group)` out of the source for final emission.
+    fn take_level2(&self, tree: u32, group: u32) -> Result<Vec<Level2Node>>;
     /// Parent of every level-2 node of `tree`.
     fn level2_parents(&self, tree: u32) -> Result<Arc<HashMap<PartitionKey, PartitionKey>>>;
 }
@@ -680,12 +690,7 @@ impl UnitContext<'_> {
         let mut level2 = Vec::new();
         for group in 0..heavy.groups.len() as u32 {
             check()?;
-            level2.extend(
-                source
-                    .level2(tree, group)?
-                    .into_iter()
-                    .map(|n| (n.partition, n.centroid)),
-            );
+            level2.extend(source.level2_centroids(tree, group)?);
         }
         // Level-2 reservations end at `2L + 1`; upper levels allocate after them.
         let reserved_end = total.checked_mul(2).and_then(|n| n.checked_add(1));
@@ -742,7 +747,7 @@ impl UnitContext<'_> {
             .into_iter()
             .collect();
         let planned = source
-            .level2(tree, group)?
+            .take_level2(tree, group)?
             .into_iter()
             .map(|node| {
                 Ok(InternalNodePlan {
@@ -969,4 +974,17 @@ pub(crate) fn build_shard(
         }
     }
     Ok((state, runs))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::records_per_batch_for_avg;
+
+    #[test]
+    fn records_per_batch_clamps_down_to_one_for_large_payloads() {
+        let mib = 1024 * 1024;
+        // 4 MiB records under an 8 MiB share must not floor to 16 (which would buffer 64+ MiB).
+        assert_eq!(records_per_batch_for_avg(4 * mib, 8 * mib), 1);
+        assert_eq!(records_per_batch_for_avg(256, 512 * mib), 16_384);
+    }
 }

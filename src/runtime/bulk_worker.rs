@@ -1,21 +1,16 @@
-//! Bulk Build epoch claims, writer fencing, transaction chunking, and the local driver's
-//! spill scratch.
+//! Bulk Build epoch claims, writer fencing, transaction chunking, and local-driver retry
+//! coordination.
 //!
 //! A driver claims a fresh epoch bound to one Unit Plan by installing a random
 //! `BuildState.writer_token`, which every later write transaction conflict-protects, so a
-//! newer claim, an abort, or publication fences out any stale writer. Local spill scratch
-//! lives in a process-private directory removed when the attempt ends.
+//! newer claim, an abort, or publication fences out any stale writer.
 
-use std::fs;
 use std::future::Future;
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use bytes::Bytes;
 
-use crate::api::{
-    BulkBuildReport, BulkWorkerOptions, Error, ErrorKind, LogicalIndexId, OperationOptions, Result,
-};
+use crate::api::{BulkBuildReport, BulkWorkerOptions, Error, ErrorKind, OperationOptions, Result};
 use crate::observe::labels::Operation;
 use crate::storage::backend::{AdmissionBudget, Backend, WriteTxn};
 use crate::storage::keys::LogicalKey;
@@ -333,60 +328,6 @@ pub(crate) async fn building_in_flight<T: WriteTxn>(
     )
 }
 
-/// Process-private spill directory `{workspace}/ktann-bulk-{id}-{random}` for one attempt.
-///
-/// Nothing outside the attempt reads it, so no ledger or lock guards it: the attempt removes
-/// it when it ends, and a dropped (cancelled) attempt removes it on the blocking pool. Only
-/// a process crash leaves a `ktann-bulk-*` directory behind for the caller to delete.
-struct ScratchDir(Option<PathBuf>);
-
-impl ScratchDir {
-    fn create(root: &Path, id: LogicalIndexId) -> Result<Self> {
-        if !fs::metadata(root).map_err(io)?.is_dir() {
-            return Err(Error::invalid_argument());
-        }
-        let token = non_zero_token()?;
-        let suffix: String = token[..8].iter().map(|b| format!("{b:02x}")).collect();
-        let path = root.join(format!("ktann-bulk-{}-{suffix}", id.get()));
-        fs::create_dir(&path).map_err(io)?;
-        Ok(Self(Some(path)))
-    }
-
-    fn path(&self) -> Option<&Path> {
-        self.0.as_deref()
-    }
-
-    fn remove_now(mut self) -> Result<()> {
-        match self.0.take() {
-            Some(path) => remove_dir_if_exists(&path),
-            None => Ok(()),
-        }
-    }
-}
-
-impl Drop for ScratchDir {
-    fn drop(&mut self) {
-        let Some(path) = self.0.take() else {
-            return;
-        };
-        let remove = move || {
-            let _ = remove_dir_if_exists(&path);
-        };
-        match tokio::runtime::Handle::try_current() {
-            Ok(handle) => drop(handle.spawn_blocking(remove)),
-            Err(_) => remove(),
-        }
-    }
-}
-
-fn remove_dir_if_exists(path: &Path) -> Result<()> {
-    match fs::remove_dir_all(path) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(io(e)),
-    }
-}
-
 /// One snapshot of a Bulk Build's `(Index Manifest, BuildState)`.
 pub(crate) enum BuildView {
     /// The index is already published.
@@ -448,8 +389,7 @@ async fn complete_attempt<B: Backend>(
     if let BuildView::Active(m) = read_build_view(bulk, index, descriptor).await? {
         return Ok(m);
     }
-    let (active, attempt) =
-        run_normalized(bulk, index.clone(), descriptor.clone(), options.clone()).await?;
+    let (active, attempt) = bulk_pipeline::run_pipeline(bulk, index, descriptor, options).await?;
     *report = attempt;
     Ok(active)
 }
@@ -497,125 +437,6 @@ pub(crate) async fn complete<B: Backend>(
             Err(error) => return Err(error),
         }
     }
-}
-
-async fn run_normalized<B: Backend>(
-    bulk: &mut BulkContext<'_, B>,
-    index: IndexManifest,
-    descriptor: BuildDescriptor,
-    options: BulkWorkerOptions,
-) -> Result<(IndexManifest, BulkBuildReport)> {
-    options.validate()?;
-    let mode = BuildMode::select(&index, &descriptor, &options);
-    let root = match mode {
-        BuildMode::Resident => None,
-        BuildMode::Spill => Some(
-            options
-                .workspace
-                .clone()
-                .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?,
-        ),
-    };
-    let id = index.logical_index_id();
-    let scratch = match root {
-        Some(root) => Some(bulk.blocking(move || ScratchDir::create(&root, id)).await?),
-        None => None,
-    };
-    let work_dir = scratch
-        .as_ref()
-        .and_then(ScratchDir::path)
-        .map(Path::to_path_buf);
-    let mut result =
-        bulk_pipeline::run_pipeline(bulk, &index, &descriptor, &options, work_dir).await;
-    if let Some(scratch) = scratch {
-        let removed = bulk.blocking(move || scratch.remove_now()).await;
-        if let (Ok(_), Err(error)) = (&result, removed) {
-            result = Err(error);
-        }
-    }
-    result
-}
-
-/// Execution mode of one Bulk Build attempt, selected once from `BulkWorkerOptions`.
-///
-/// Decides where intermediate shard state lives.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum BuildMode {
-    /// All intermediate state stays in process memory without a workspace.
-    Resident,
-    /// Intermediate state spills checksummed scratch into a process-private directory.
-    Spill,
-}
-
-impl BuildMode {
-    fn select(
-        index: &IndexManifest,
-        descriptor: &BuildDescriptor,
-        options: &BulkWorkerOptions,
-    ) -> Self {
-        if fits_in_memory(index, descriptor, options) {
-            Self::Resident
-        } else {
-            Self::Spill
-        }
-    }
-
-    pub(crate) const fn is_resident(self) -> bool {
-        matches!(self, Self::Resident)
-    }
-}
-
-fn fits_in_memory(
-    index: &IndexManifest,
-    descriptor: &BuildDescriptor,
-    options: &BulkWorkerOptions,
-) -> bool {
-    let items = descriptor.input().items();
-    if items == 0 {
-        return true;
-    }
-    let effective_mem = options.memory_bytes as u64;
-    let config = index.config();
-    let dim = config.dimension() as u64;
-    let per_row = dim.saturating_mul(4).saturating_add(320);
-    let wave_size = (options.parallelism.clamp(1, 16)) as u64;
-    let est_segments = items.div_ceil(16_384).max(1);
-    let avg_seg_bytes = descriptor.input().bytes() / est_segments;
-    let wave_frame_bytes = avg_seg_bytes.saturating_mul(wave_size.min(est_segments));
-    let seg_overhead = items.min(16_384).saturating_mul(per_row);
-
-    // Account for resident leaf centroids plus concurrent intra-shard flat
-    // balanced Lloyd scratch (`owner`, packed centers, top-48 neighbors, candidate moves).
-    let avg_leaf_rows = u64::from(config.min_leaf_partition_entries())
-        .saturating_add(u64::from(config.max_leaf_partition_entries()))
-        .div_ceil(2)
-        .max(1);
-    let est_total_leaves = items.div_ceil(avg_leaf_rows).max(1);
-    let leaf_centroid_bytes =
-        est_total_leaves.saturating_mul(dim.saturating_mul(4).saturating_add(64));
-    let refine_bytes = if descriptor.refinement_rounds() > 0 {
-        let est_shards = items.div_ceil(16_384).max(1);
-        let conc_shards = (options.parallelism.clamp(1, 8) as u64).min(est_shards);
-        let est_shard_rows = items.div_ceil(est_shards).max(1);
-        let est_shard_leaves = est_shard_rows
-            .div_ceil(u64::from(config.min_leaf_partition_entries()).max(1))
-            .max(1);
-        let per_shard = est_shard_rows.saturating_mul(64).saturating_add(
-            est_shard_leaves.saturating_mul(dim.saturating_mul(4).saturating_add(256)),
-        );
-        conc_shards.saturating_mul(per_shard)
-    } else {
-        0
-    };
-
-    let needed = items
-        .saturating_mul(per_row)
-        .saturating_add(wave_frame_bytes)
-        .saturating_add(seg_overhead)
-        .saturating_add(leaf_centroid_bytes)
-        .saturating_add(refine_bytes)
-        .saturating_add(4096);
-    needed <= effective_mem
 }
 
 /// Claims a fresh epoch bound to `unit_plan`, installing a new `BuildState.writer_token`
@@ -924,10 +745,6 @@ pub(crate) async fn record_failure<B: Backend>(
         },
     )
     .await;
-}
-
-pub(crate) fn io(e: std::io::Error) -> Error {
-    Error::with_source(ErrorKind::Other, e)
 }
 
 pub(crate) fn corrupt() -> Error {

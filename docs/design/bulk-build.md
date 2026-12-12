@@ -409,20 +409,26 @@ directly when resident and uses the same artifact codecs when spilling. Unit
 planning, fencing, receipt construction, and publication verification are the
 same code in both paths.
 
-The local driver selects one storage mode:
+The local driver selects one storage mode after `Plan`, using the opened
+snapshot's segment layout, actual plan footprint, and sampled resident row
+metadata bytes (including non-Tree-Key filter fields and excluding
+`OpaquePayload`):
 
 - **Resident** (`in_memory_mode = true`): selected when the estimated working set
   fits `memory_bytes`. Artifacts stay in memory as typed values with zero
   filesystem I/O.
 - **Spill** (`in_memory_mode = false`): otherwise. The attempt creates a
   process-private `ktann-bulk-{id}-{random}` directory under `workspace`
-  (`LimitExceeded` without one) and writes artifacts there under
+  (`LimitExceeded` without one) and writes checksummed scratch there under
   `scratch_bytes`, without temporary renames or `fsync` because no other
-  attempt reads them. Indexed reads fetch only the requested slice through a
-  bounded LRU of open file handles that drops reclaimed paths. Each stage
-  reclaims the artifacts no later stage consumes, and the attempt removes the
-  directory when it ends, including on error or cancellation; only a process
-  crash leaves one behind.
+  attempt reads it. All-to-all shuffles (`vec`, `ids`, `loc`) flow through
+  bounded-fan-out (`<= 64` simultaneous open files) sequential group files split
+  recursively into per-partition files (`O(shards + buckets)` opens), `shard-*`
+  bodies stream on both write and read, derived `LeafParents` and `Level2`
+  outputs spill and unlink on final consumption, `BuildPlan` and `ShardPlan`
+  drop before emission, and stage concurrency scales to actual shard and bucket
+  working bytes. The attempt removes the directory when it ends, including on
+  error or cancellation; only a process crash leaves one behind.
 
 ## 5. Abort and failure
 
@@ -479,9 +485,11 @@ widen that spread.
 
 ## 7. Verification
 
-- `src/bulk/{artifact,receipt}.rs` unit tests: artifact and receipt codecs
-  (tamper, version, and noncanonical rejection) and every publication
-  equation against forged receipt sets.
+- `src/bulk/{artifact,receipt,spill}.rs` unit tests: artifact and receipt codecs
+  (tamper, version, and noncanonical rejection), every publication equation
+  against forged receipt sets, and bounded-fan-out spill splitting (`<= 64`,
+  2-level, 3-level, remapping, `> 65,536` partitions, ordering, checksum tamper,
+  and quota release).
 - `tests/bulk_build/artifacts.rs`: segmented `InputSnapshot` rollover, restart
   reopen, quota enforcement, frame/segment digest tamper rejection, and format
   version checks.

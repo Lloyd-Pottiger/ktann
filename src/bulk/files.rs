@@ -725,26 +725,6 @@ pub(crate) fn read_at_exact(file: &File, buf: &mut [u8], offset: u64) -> Result<
     }
 }
 
-/// Creates or truncates one process-private scratch file, writes it through `write_fn`,
-/// and returns its length. A failed write removes the partial file.
-pub(crate) fn write_scratch_file(
-    path: &Path,
-    write_fn: impl FnOnce(&mut BufWriter<File>) -> Result<()>,
-) -> Result<u64> {
-    let result = (|| -> Result<u64> {
-        let file = File::create(path).map_err(io_error)?;
-        let mut writer = BufWriter::with_capacity(IO_BUFFER_BYTES, file);
-        write_fn(&mut writer)?;
-        writer.flush().map_err(io_error)?;
-        let file = writer.into_inner().map_err(|e| io_error(e.into_error()))?;
-        Ok(file.metadata().map_err(io_error)?.len())
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(path);
-    }
-    result
-}
-
 pub(crate) fn sync_parent_dir(path: &Path) -> Result<()> {
     sync_dir(
         path.parent()

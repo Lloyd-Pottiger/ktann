@@ -7,7 +7,7 @@ use crate::storage::keys::TreeKey;
 
 use super::data::{
     decode_fields, decode_vector, decode_vector_into, encode_fields, encode_typed_value,
-    encode_vector, validate_fields, validate_vector,
+    encode_vector, validate_fields, validate_vector, visit_typed_value_bytes,
 };
 use super::record::{OpaquePayload, decode_record_id, encode_opaque_payload, encode_record_id};
 use super::wire::{Decoder, Encoder};
@@ -178,6 +178,29 @@ pub(crate) fn encode_leaf_row_fields(
         )?;
     }
     encoder.finish()
+}
+
+/// Exact byte length that [`encode_leaf_row_fields`] emits, without allocating.
+pub(crate) fn encoded_leaf_row_fields_len(
+    manifest: &IndexManifest,
+    fields: &[Value],
+) -> Result<usize> {
+    let schemas = manifest.leaf_field_schemas();
+    if fields.len() != manifest.config().fields().len() {
+        return Err(Error::invalid_argument());
+    }
+    let mut len = 1_usize; // `ValueKind::LeafEntry` tag byte.
+    for (&field_idx, schema) in manifest.leaf_field_indices().iter().zip(schemas) {
+        visit_typed_value_bytes(
+            schema.data_type(),
+            schema.is_nullable(),
+            &fields[field_idx],
+            |bytes| {
+                len = len.saturating_add(bytes.len());
+            },
+        )?;
+    }
+    Ok(len)
 }
 
 /// Decodes the typed leaf fields written by [`encode_leaf_row_fields`].

@@ -14,9 +14,10 @@ use crate::bulk::artifact::{ArtifactKey, StageArtifact};
 use crate::bulk::graphs::GraphMemoryBudget;
 use crate::bulk::sharded::{
     IdFrameEntry, Level2Node, ScratchCursor, ScratchWriter, ShardLocation, ShardRows, ShardState,
-    decode_id_entries, decode_shard_centers, decode_shard_locations, decode_shard_slice,
-    decode_shard_state, encode_shard_centers, ingest_segment_range, shard_locations_by_bucket,
-    write_id_entries, write_shard_body, write_shard_locations, write_shard_rows,
+    decode_id_entries, decode_leaf_parents, decode_level2, decode_shard_centers,
+    decode_shard_locations, decode_shard_slice, decode_shard_state, encode_shard_centers,
+    ingest_segment_range, shard_locations_by_bucket, write_id_entries, write_leaf_parents,
+    write_level2, write_shard_body, write_shard_locations, write_shard_rows,
 };
 use crate::bulk::stage::{
     BuildPlan, ScatterSummary, ShardMap, ShardSummary, Summary, UnitKind, UnitPlan, UnitPlanData,
@@ -438,8 +439,21 @@ impl UnitSource for ArtifactInputs {
         lock_mutex(&self.parents).take().ok_or_else(corrupt)
     }
 
-    fn level2(&self, _tree: u32, group: u32) -> Result<Vec<Level2Node>> {
+    fn take_level2(&self, _tree: u32, group: u32) -> Result<Vec<Level2Node>> {
         lock_mutex(&self.level2).remove(&group).ok_or_else(corrupt)
+    }
+
+    fn level2_centroids(
+        &self,
+        _tree: u32,
+        group: u32,
+    ) -> Result<Vec<(PartitionKey, TrainedCentroid)>> {
+        Ok(lock_mutex(&self.level2)
+            .remove(&group)
+            .ok_or_else(corrupt)?
+            .into_iter()
+            .map(|n| (n.partition, n.centroid))
+            .collect())
     }
 
     fn level2_parents(&self, _tree: u32) -> Result<Arc<HashMap<PartitionKey, PartitionKey>>> {
@@ -469,26 +483,13 @@ impl ArtifactOutputs {
 impl UnitSink for ArtifactOutputs {
     fn put_leaf_parents(&self, shard: u32, parents: Vec<Option<PartitionKey>>) -> Result<()> {
         self.push(ArtifactKey::LeafParents { shard }, |w| {
-            w.len_u32(parents.len())?;
-            for p in parents {
-                w.u64(p.map_or(0, PartitionKey::get));
-            }
-            Ok(())
+            write_leaf_parents(w, &parents)
         })
     }
 
     fn put_level2(&self, tree: u32, group: u32, nodes: Vec<Level2Node>) -> Result<()> {
         self.push(ArtifactKey::Level2 { tree, group }, |w| {
-            w.len_u32(nodes.len())?;
-            for node in &nodes {
-                w.u64(node.partition.get());
-                w.centroid(self.dim, &node.centroid)?;
-                w.len_u32(node.children.len())?;
-                for child in &node.children {
-                    w.u64(child.get());
-                }
-            }
-            Ok(())
+            write_level2(w, self.dim, &nodes)
         })
     }
 
@@ -512,35 +513,6 @@ impl UnitSink for ArtifactOutputs {
 
 fn pk(raw: u64) -> Result<PartitionKey> {
     PartitionKey::new(raw).map_err(|_| corrupt())
-}
-
-fn decode_leaf_parents(payload: &[u8]) -> Result<Vec<Option<PartitionKey>>> {
-    let mut r = ScratchCursor::new(payload);
-    let n = r.count(8)?;
-    let out = (0..n)
-        .map(|_| Ok(PartitionKey::new(r.u64()?).ok()))
-        .collect::<Result<_>>()?;
-    r.finish()?;
-    Ok(out)
-}
-
-fn decode_level2(payload: &[u8], dim: usize) -> Result<Vec<Level2Node>> {
-    let mut r = ScratchCursor::new(payload);
-    let n = r.count(12 + dim * 4)?;
-    let mut out = Vec::with_capacity(n);
-    for _ in 0..n {
-        let partition = pk(r.u64()?)?;
-        let centroid = r.centroid(dim)?;
-        let m = r.count(8)?;
-        let children = (0..m).map(|_| pk(r.u64()?)).collect::<Result<_>>()?;
-        out.push(Level2Node {
-            partition,
-            centroid,
-            children,
-        });
-    }
-    r.finish()?;
-    Ok(out)
 }
 
 fn decode_level2_parents(payload: &[u8]) -> Result<HashMap<PartitionKey, PartitionKey>> {

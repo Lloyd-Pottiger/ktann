@@ -181,6 +181,15 @@ impl BuildPlan {
         self.artifact.clone()
     }
 
+    /// Resident heap bytes held by this plan's encoded artifact plus its decoded `ShardPlan`.
+    #[must_use]
+    pub(crate) fn footprint_bytes(&self, shard: &ShardPlan) -> usize {
+        self.artifact
+            .as_bytes()
+            .len()
+            .saturating_add(shard.memory_footprint_bytes())
+    }
+
     /// Memory budget pinned at planning time.
     pub(crate) const fn memory_bytes(&self) -> u64 {
         self.memory_bytes
@@ -367,6 +376,8 @@ fn decode_shard_plan(r: &mut ScratchCursor<'_>, manifest: &IndexManifest) -> Res
         light_shard_start,
         light_shard_count,
         total_shards,
+        sampled_mean_id_bytes: 0,
+        sampled_mean_meta_bytes: 0,
     })
 }
 
