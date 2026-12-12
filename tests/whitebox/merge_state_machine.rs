@@ -27,11 +27,11 @@ use ktann::storage::{WriteLogicalTxn, topology};
 use crate::support::builders::{LeafMove, create_committed_tree, pk, tree_key, write_txn};
 use crate::support::oracle::{Model, ModelRecord};
 use crate::support::topology_probe::{
-    TreeKeys, assert_exact_membership, assert_fault_kind, assert_searchable, backend, centroid_of,
-    config, drive_merge_to_completion, drive_split_to_completion, edge_of, header_of, hint_of,
+    TreeKeys, assert_exact_membership, assert_fault_kind, assert_searchable, backend, config,
+    drive_merge_to_completion, drive_split_to_completion, edge_of, header_of, hint_of,
     leaf_entry_of, leaf_member_ids, location_of, make_runtime, put_entries, reachable_leaves,
-    record, retry, rid, scan_child_entries, scan_leaf_entries, seed_records, stage_drained_branch,
-    state_of,
+    record, retry, rid, root_of, scan_child_entries, scan_leaf_entries, seed_records,
+    stage_drained_branch, state_of,
 };
 use crate::support::{CommitFault, MemoryBackend, TestConfig, audit, read_manifest};
 
@@ -251,14 +251,15 @@ async fn trim_leaf(
 }
 
 /// The single persisted routing centroid component of one leaf from its
-/// incoming root `ChildEntry` (`LogicalKey::Centroid` is transient-only).
+/// incoming root `ChildEntry`.
 async fn leaf_centroid(
     backend: &MemoryBackend,
     manifest: &IndexManifest,
     key: &TreeKey,
     leaf: PartitionKey,
 ) -> f32 {
-    edge_of(backend, manifest, key, pk(1), leaf)
+    let root = root_of(backend, manifest, key).await;
+    edge_of(backend, manifest, key, root, leaf)
         .await
         .expect("leaf edge")
         .centroid()[0]
@@ -283,7 +284,7 @@ fn expected_target(x: f32, targets: &[(PartitionKey, f32)]) -> PartitionKey {
 }
 
 /// Seeds `count` records under `config(minimum, maximum)` and splits the root
-/// leaf into two child leaves `(pk(2), pk(3))`.
+/// leaf into new root `pk(2)` with two child leaves `(pk(3), pk(4))`.
 async fn seeded_two_leaf_tree(
     backend: &MemoryBackend,
     minimum: u32,
@@ -302,8 +303,8 @@ async fn seeded_two_leaf_tree(
     (runtime, index, manifest, key, records)
 }
 
-/// A committed two-leaf tree: six records split off the root, leaving PK 2
-/// (x in {0,1,2}) and PK 3 (x in {3,4,5}) under the level-2 root.
+/// A committed two-leaf tree: six records split off the root, leaving PK 3
+/// (x in {0,1,2}) and PK 4 (x in {3,4,5}) under level-2 root PK 2.
 async fn two_leaf_tree(
     backend: &MemoryBackend,
 ) -> (
@@ -314,7 +315,7 @@ async fn two_leaf_tree(
     Vec<(Bytes, f32)>,
 ) {
     let (runtime, index, manifest, key, records) = seeded_two_leaf_tree(backend, 2, 4, 6).await;
-    for leaf in [pk(2), pk(3)] {
+    for leaf in [pk(3), pk(4)] {
         let header = header_of(backend, &manifest, &key, leaf)
             .await
             .expect("leaf header");
@@ -325,8 +326,8 @@ async fn two_leaf_tree(
 }
 
 /// A committed three-leaf tree: the two-leaf tree with the left leaf grown
-/// past the maximum and split, leaving PK 3 (x in {3,4,5}) and PK 4/PK 5
-/// sharing x in {0, 0.25, 0.75, 1, 1.25, 2}.
+/// past the maximum and split, leaving PK 4 (x in {3,4,5}) and PK 5/PK 6
+/// sharing x in {0, 0.25, 0.75, 1, 1.25, 2} under level-2 root PK 2.
 async fn three_leaf_tree(
     backend: &MemoryBackend,
 ) -> (
@@ -338,11 +339,11 @@ async fn three_leaf_tree(
 ) {
     let (runtime, index, manifest, key, mut records) = two_leaf_tree(backend).await;
     insert_records(&index, &mut records, &[(10, 0.25), (11, 0.75), (12, 1.25)]).await;
-    complete_split_via_advance(backend, &manifest, &key, pk(2)).await;
+    complete_split_via_advance(backend, &manifest, &key, pk(3)).await;
     let leaves = reachable_leaves(backend, &manifest, &key).await;
     assert_eq!(
         leaves.keys().copied().collect::<Vec<_>>(),
-        vec![pk(3), pk(4), pk(5)]
+        vec![pk(4), pk(5), pk(6)]
     );
     (runtime, index, manifest, key, records)
 }
@@ -371,7 +372,7 @@ async fn begin_middle_leaf_merge(backend: &MemoryBackend) -> MiddleLeafMerge {
         index.insert(record(&rid(n), x, 1)).await.expect("insert");
         records.push((rid(n), x));
     }
-    complete_split_via_advance(backend, &manifest, &key, pk(3)).await;
+    complete_split_via_advance(backend, &manifest, &key, pk(4)).await;
 
     // The merge source is the middle leaf by entry x-order, so its entries
     // straddle the two targets' midpoint and both receive entries.
@@ -419,26 +420,26 @@ async fn begin_middle_leaf_merge(backend: &MemoryBackend) -> MiddleLeafMerge {
     }
 }
 
-/// Builds a committed two-leaf tree with PK 2 trimmed below the minimum — a
+/// Builds a committed two-leaf tree with PK 3 trimmed below the minimum — a
 /// merge-eligible leaf — and returns its manifest; the caller drives the
 /// merge with explicit transactions.
 async fn seed_mergeable_leaf(backend: &MemoryBackend) -> (IndexManifest, TreeKey) {
     let (runtime, index, manifest, key, mut records) = two_leaf_tree(backend).await;
-    trim_leaf(&index, backend, &manifest, &key, pk(2), 1, &mut records).await;
+    trim_leaf(&index, backend, &manifest, &key, pk(3), 1, &mut records).await;
     runtime.shutdown().await.expect("shutdown");
     (manifest, key)
 }
 
-/// Builds a committed merge drained to exact zero: PK 2 is Merging with an
+/// Builds a committed merge drained to exact zero: PK 3 is Merging with an
 /// empty entry range, ready for completion.
 async fn seed_drained_merge(
     backend: &MemoryBackend,
 ) -> (IndexManifest, TreeKey, Vec<(Bytes, f32)>) {
     let (runtime, index, manifest, key, mut records) = two_leaf_tree(backend).await;
-    trim_leaf(&index, backend, &manifest, &key, pk(2), 1, &mut records).await;
-    start_merge(backend, &manifest, &key, pk(2)).await;
+    trim_leaf(&index, backend, &manifest, &key, pk(3), 1, &mut records).await;
+    start_merge(backend, &manifest, &key, pk(3)).await;
     assert_eq!(
-        merge::drain_batch(backend, &manifest, &key, pk(2), &retry())
+        merge::drain_batch(backend, &manifest, &key, pk(3), &retry())
             .await
             .expect("drain"),
         merge::DrainStep::Drained {
@@ -620,9 +621,9 @@ async fn undersized_internal(backend: &MemoryBackend) -> UndersizedInternal {
     // Grow to depth three: split each leaf past the maximum, then one more leaf
     // split pushes the root over and its split rises to level 3.
     insert_records(&index, &mut records, &[(10, 0.25), (11, 0.75), (12, 1.25)]).await;
-    complete_split_via_advance(backend, &manifest, &key, pk(2)).await;
-    insert_records(&index, &mut records, &[(13, 3.25), (14, 3.75), (15, 4.25)]).await;
     complete_split_via_advance(backend, &manifest, &key, pk(3)).await;
+    insert_records(&index, &mut records, &[(13, 3.25), (14, 3.75), (15, 4.25)]).await;
+    complete_split_via_advance(backend, &manifest, &key, pk(4)).await;
     insert_records(&index, &mut records, &[(16, 1.5), (17, 1.625)]).await;
     let over = reachable_leaves(backend, &manifest, &key)
         .await
@@ -631,8 +632,10 @@ async fn undersized_internal(backend: &MemoryBackend) -> UndersizedInternal {
         .map(|(partition, _)| partition)
         .expect("a leaf above the maximum");
     complete_split_via_advance(backend, &manifest, &key, over).await;
-    complete_split_via_advance(backend, &manifest, &key, pk(1)).await;
-    let root_header = header_of(backend, &manifest, &key, pk(1))
+    let root_l2 = root_of(backend, &manifest, &key).await;
+    complete_split_via_advance(backend, &manifest, &key, root_l2).await;
+    let root_l3 = root_of(backend, &manifest, &key).await;
+    let root_header = header_of(backend, &manifest, &key, root_l3)
         .await
         .expect("root header");
     assert_eq!(root_header.level(), 3);
@@ -640,7 +643,7 @@ async fn undersized_internal(backend: &MemoryBackend) -> UndersizedInternal {
     assert_searchable_and_audited(backend, &manifest, &key, &records).await;
 
     // The two level-2 internals share the five leaves; work on the smaller.
-    let internals: Vec<PartitionKey> = scan_child_entries(backend, &manifest, &key, pk(1))
+    let internals: Vec<PartitionKey> = scan_child_entries(backend, &manifest, &key, root_l3)
         .await
         .into_iter()
         .map(|(child, _)| child)
@@ -730,8 +733,9 @@ async fn an_internal_merge_moves_child_entries_and_removes_the_source() {
         state_of(&backend, &manifest, &key, source).await,
         Some(PartitionTransition::Merging)
     );
+    let root = root_of(&backend, &manifest, &key).await;
     assert!(
-        edge_of(&backend, &manifest, &key, pk(1), source)
+        edge_of(&backend, &manifest, &key, root, source)
             .await
             .is_some()
     );
@@ -776,11 +780,8 @@ async fn an_internal_merge_moves_child_entries_and_removes_the_source() {
         completed,
         topology::FinalizeMergeOutcome::Finalized { .. }
     ));
-    assert_eq!(
-        edge_of(&backend, &manifest, &key, pk(1), source).await,
-        None
-    );
-    let root_header = header_of(&backend, &manifest, &key, pk(1))
+    assert_eq!(edge_of(&backend, &manifest, &key, root, source).await, None);
+    let root_header = header_of(&backend, &manifest, &key, root)
         .await
         .expect("root header");
     assert_eq!(root_header.entry_count(), 1);
@@ -853,11 +854,11 @@ async fn completion_removes_exactly_the_source_prefix_with_range_clear() {
     {
         let backend = backend();
         let (runtime, index, manifest, key, mut records) = two_leaf_tree(&backend).await;
-        trim_leaf(&index, &backend, &manifest, &key, pk(2), 1, &mut records).await;
+        trim_leaf(&index, &backend, &manifest, &key, pk(3), 1, &mut records).await;
 
-        start_merge(&backend, &manifest, &key, pk(2)).await;
+        start_merge(&backend, &manifest, &key, pk(3)).await;
         assert_eq!(
-            merge::drain_batch(&backend, &manifest, &key, pk(2), &retry())
+            merge::drain_batch(&backend, &manifest, &key, pk(3), &retry())
                 .await
                 .expect("drain"),
             merge::DrainStep::Drained {
@@ -867,7 +868,7 @@ async fn completion_removes_exactly_the_source_prefix_with_range_clear() {
         );
 
         let keys_before = backend.db_key_count();
-        let completed = merge::complete_merge(&backend, &manifest, &key, pk(2), &retry())
+        let completed = merge::complete_merge(&backend, &manifest, &key, pk(3), &retry())
             .await
             .expect("complete");
         assert!(matches!(
@@ -883,12 +884,11 @@ async fn completion_removes_exactly_the_source_prefix_with_range_clear() {
             keys_before - 4,
             "source prefix, incoming edge, and hint are removed while parent appends one ChildDelta"
         );
-        assert_eq!(edge_of(&backend, &manifest, &key, pk(1), pk(2)).await, None);
-        assert_eq!(header_of(&backend, &manifest, &key, pk(2)).await, None);
-        assert_eq!(state_of(&backend, &manifest, &key, pk(2)).await, None);
-        assert_eq!(centroid_of(&backend, &manifest, &key, pk(2)).await, None);
+        assert_eq!(edge_of(&backend, &manifest, &key, pk(2), pk(3)).await, None);
+        assert_eq!(header_of(&backend, &manifest, &key, pk(3)).await, None);
+        assert_eq!(state_of(&backend, &manifest, &key, pk(3)).await, None);
         // The target's authority values are untouched.
-        let target_header = header_of(&backend, &manifest, &key, pk(3))
+        let target_header = header_of(&backend, &manifest, &key, pk(4))
             .await
             .expect("target header");
         assert_eq!(target_header.state(), PartitionState::Ready);
@@ -907,11 +907,11 @@ async fn completion_removes_exactly_the_source_prefix_with_range_clear() {
 async fn advance_rediscovers_and_converges_a_cold_merge() {
     let backend = backend();
     let (runtime, index, manifest, key, mut records) = two_leaf_tree(&backend).await;
-    trim_leaf(&index, &backend, &manifest, &key, pk(2), 1, &mut records).await;
+    trim_leaf(&index, &backend, &manifest, &key, pk(3), 1, &mut records).await;
 
     // A settled partition and a never-created partition have nothing to do.
     assert_eq!(
-        merge::advance(&backend, &manifest, &key, pk(3), &retry())
+        merge::advance(&backend, &manifest, &key, pk(4), &retry())
             .await
             .expect("settled"),
         merge::Advance::Idle
@@ -925,36 +925,36 @@ async fn advance_rediscovers_and_converges_a_cold_merge() {
 
     // No worker has run: a quiet undersized Ready leaf completes atomically in
     // one advance pass without entering Merging.
-    let completed = merge::advance(&backend, &manifest, &key, pk(2), &retry())
+    let completed = merge::advance(&backend, &manifest, &key, pk(3), &retry())
         .await
         .expect("advance");
     assert_eq!(completed, merge::Advance::Completed);
-    assert_eq!(header_of(&backend, &manifest, &key, pk(2)).await, None);
-    assert_eq!(state_of(&backend, &manifest, &key, pk(2)).await, None);
+    assert_eq!(header_of(&backend, &manifest, &key, pk(3)).await, None);
+    assert_eq!(state_of(&backend, &manifest, &key, pk(3)).await, None);
     assert_searchable_and_audited(&backend, &manifest, &key, &records).await;
 
     // A competing or recovering worker that re-drives any step on the removed
     // merge source observes a graceful no-op, never a spurious Corruption.
     assert_eq!(
-        merge::begin_merge(&backend, &manifest, &key, pk(2), &retry())
+        merge::begin_merge(&backend, &manifest, &key, pk(3), &retry())
             .await
             .expect("begin"),
         topology::MergeStart::NotEligible
     );
     assert_eq!(
-        merge::drain_batch(&backend, &manifest, &key, pk(2), &retry())
+        merge::drain_batch(&backend, &manifest, &key, pk(3), &retry())
             .await
             .expect("drain"),
         merge::DrainStep::SourceAdvanced
     );
     assert_eq!(
-        merge::complete_merge(&backend, &manifest, &key, pk(2), &retry())
+        merge::complete_merge(&backend, &manifest, &key, pk(3), &retry())
             .await
             .expect("complete"),
         topology::FinalizeMergeOutcome::AlreadyCompleted
     );
     assert_eq!(
-        merge::advance(&backend, &manifest, &key, pk(2), &retry())
+        merge::advance(&backend, &manifest, &key, pk(3), &retry())
             .await
             .expect("advance"),
         merge::Advance::Idle
@@ -969,29 +969,29 @@ async fn advance_rediscovers_and_converges_a_cold_merge() {
         &backend2,
         &manifest2,
         &key2,
-        pk(2),
+        pk(3),
         1,
         &mut records2,
     )
     .await;
     assert_eq!(
-        merge::begin_merge(&backend2, &manifest2, &key2, pk(2), &retry())
+        merge::begin_merge(&backend2, &manifest2, &key2, pk(3), &retry())
             .await
             .expect("begin"),
         topology::MergeStart::Started
     );
     assert_eq!(
-        state_of(&backend2, &manifest2, &key2, pk(2)).await,
+        state_of(&backend2, &manifest2, &key2, pk(3)).await,
         Some(PartitionTransition::Merging)
     );
     assert_searchable(&backend2, &manifest2, &key2, &records2).await;
     assert_eq!(
-        merge::advance(&backend2, &manifest2, &key2, pk(2), &retry())
+        merge::advance(&backend2, &manifest2, &key2, pk(3), &retry())
             .await
             .expect("advance merging"),
         merge::Advance::Completed
     );
-    assert_eq!(header_of(&backend2, &manifest2, &key2, pk(2)).await, None);
+    assert_eq!(header_of(&backend2, &manifest2, &key2, pk(3)).await, None);
     assert_searchable_and_audited(&backend2, &manifest2, &key2, &records2).await;
 
     runtime2.shutdown().await.expect("shutdown");
@@ -1014,7 +1014,7 @@ async fn begin_merge_recovers_from_every_commit_outcome() {
 
         backend.push_fault(fault).expect("push fault");
         let mut txn = write_txn(&backend, &manifest).await;
-        let started = topology::begin_merge(&mut txn, &key, pk(2))
+        let started = topology::begin_merge(&mut txn, &key, pk(3))
             .await
             .expect("begin op");
         assert_eq!(started, topology::MergeStart::Started);
@@ -1024,7 +1024,7 @@ async fn begin_merge_recovers_from_every_commit_outcome() {
         // Re-driving observes exactly the committed outcome: either the merge
         // still needs to start, or the persisted Merging state is adopted.
         let mut retry_txn = write_txn(&backend, &manifest).await;
-        let redriven = topology::begin_merge(&mut retry_txn, &key, pk(2))
+        let redriven = topology::begin_merge(&mut retry_txn, &key, pk(3))
             .await
             .expect("redriven begin");
         match fault {
@@ -1042,7 +1042,7 @@ async fn begin_merge_recovers_from_every_commit_outcome() {
         retry_txn.commit().await.expect("retry commits");
 
         assert_eq!(
-            state_of(&backend, &manifest, &key, pk(2)).await,
+            state_of(&backend, &manifest, &key, pk(3)).await,
             Some(PartitionTransition::Merging)
         );
     }
@@ -1053,19 +1053,19 @@ async fn drain_recovers_from_unknown_outcomes_without_losing_membership() {
     for fault in [CommitFault::UnknownNotApplied, CommitFault::UnknownApplied] {
         let backend = backend();
         let (runtime, index, manifest, key, mut records) = two_leaf_tree(&backend).await;
-        trim_leaf(&index, &backend, &manifest, &key, pk(2), 1, &mut records).await;
-        start_merge(&backend, &manifest, &key, pk(2)).await;
+        trim_leaf(&index, &backend, &manifest, &key, pk(3), 1, &mut records).await;
+        start_merge(&backend, &manifest, &key, pk(3)).await;
 
         // The batch's commit reports an unknown outcome; it may or may not
         // have applied.
         backend.push_fault(fault).expect("push fault");
-        let error = merge::drain_batch(&backend, &manifest, &key, pk(2), &retry())
+        let error = merge::drain_batch(&backend, &manifest, &key, pk(3), &retry())
             .await
             .expect_err("unknown outcome");
         assert_eq!(error.kind(), ErrorKind::CommitOutcomeUnknown);
         // Never retried blindly; rediscovery observes the persisted state.
         assert_searchable(&backend, &manifest, &key, &records).await;
-        let redriven = merge::drain_batch(&backend, &manifest, &key, pk(2), &retry())
+        let redriven = merge::drain_batch(&backend, &manifest, &key, pk(3), &retry())
             .await
             .expect("redriven drain");
         match fault {
@@ -1086,7 +1086,7 @@ async fn drain_recovers_from_unknown_outcomes_without_losing_membership() {
                 "nothing was applied, so the batch moves the entry"
             ),
         }
-        finish_merge(&backend, &manifest, &key, pk(2)).await;
+        finish_merge(&backend, &manifest, &key, pk(3)).await;
         assert_searchable_and_audited(&backend, &manifest, &key, &records).await;
 
         runtime.shutdown().await.expect("shutdown");
@@ -1106,7 +1106,7 @@ async fn finalize_recovers_from_every_commit_outcome() {
 
             backend.push_fault(fault).expect("push fault");
             let mut txn = write_txn(&backend, &manifest).await;
-            let completed = topology::finalize_merge(&mut txn, &key, pk(2))
+            let completed = topology::finalize_merge(&mut txn, &key, pk(3))
                 .await
                 .expect("finalize op");
             assert!(matches!(
@@ -1119,7 +1119,7 @@ async fn finalize_recovers_from_every_commit_outcome() {
             // Re-driving observes the removed source and reports completion
             // whether or not the faulted commit applied.
             let mut retry_txn = write_txn(&backend, &manifest).await;
-            let redriven = topology::finalize_merge(&mut retry_txn, &key, pk(2))
+            let redriven = topology::finalize_merge(&mut retry_txn, &key, pk(3))
                 .await
                 .expect("redriven finalize");
             match fault {
@@ -1135,11 +1135,11 @@ async fn finalize_recovers_from_every_commit_outcome() {
 
             // The completed topology stands: the source is gone, its incoming
             // edge is removed, and no target state changed.
-            assert_eq!(header_of(&backend, &manifest, &key, pk(2)).await, None);
-            assert_eq!(state_of(&backend, &manifest, &key, pk(2)).await, None);
-            assert_eq!(edge_of(&backend, &manifest, &key, pk(1), pk(2)).await, None);
+            assert_eq!(header_of(&backend, &manifest, &key, pk(3)).await, None);
+            assert_eq!(state_of(&backend, &manifest, &key, pk(3)).await, None);
+            assert_eq!(edge_of(&backend, &manifest, &key, pk(2), pk(3)).await, None);
             assert_eq!(
-                header_of(&backend, &manifest, &key, pk(3))
+                header_of(&backend, &manifest, &key, pk(4))
                     .await
                     .expect("target header")
                     .state(),
@@ -1163,18 +1163,18 @@ async fn a_concurrent_source_write_aborts_begin_merge() {
     // A concurrent write to the source Header conflicts with begin's
     // update-protected authority reads.
     let mut attempt = write_txn(&backend, &manifest).await;
-    let started = topology::begin_merge(&mut attempt, &key, pk(2))
+    let started = topology::begin_merge(&mut attempt, &key, pk(3))
         .await
         .expect("begin op");
     assert_eq!(started, topology::MergeStart::Started);
-    let header = header_of(&backend, &manifest, &key, pk(2))
+    let header = header_of(&backend, &manifest, &key, pk(3))
         .await
         .expect("header");
     let mut concurrent = write_txn(&backend, &manifest).await;
     put_entries(
         &mut concurrent,
         [k.header(
-            pk(2),
+            pk(3),
             1,
             header.entry_count(),
             header.cache_epoch() + 1,
@@ -1189,13 +1189,13 @@ async fn a_concurrent_source_write_aborts_begin_merge() {
     // The retried begin observes the touched Header and starts: the count is
     // still below the minimum.
     let mut retried = write_txn(&backend, &manifest).await;
-    let started = topology::begin_merge(&mut retried, &key, pk(2))
+    let started = topology::begin_merge(&mut retried, &key, pk(3))
         .await
         .expect("retried begin");
     assert_eq!(started, topology::MergeStart::Started);
     retried.commit().await.expect("retry commits");
     assert_eq!(
-        state_of(&backend, &manifest, &key, pk(2)).await,
+        state_of(&backend, &manifest, &key, pk(3)).await,
         Some(PartitionTransition::Merging)
     );
 }
@@ -1204,14 +1204,14 @@ async fn a_concurrent_source_write_aborts_begin_merge() {
 async fn concurrent_merge_starts_never_leave_a_level_without_a_ready_partition() {
     let backend = backend();
     let (runtime, index, manifest, key, mut records) = two_leaf_tree(&backend).await;
-    let kept_left = trim_leaf(&index, &backend, &manifest, &key, pk(2), 1, &mut records).await;
-    let kept_right = trim_leaf(&index, &backend, &manifest, &key, pk(3), 1, &mut records).await;
+    let kept_left = trim_leaf(&index, &backend, &manifest, &key, pk(3), 1, &mut records).await;
+    let kept_right = trim_leaf(&index, &backend, &manifest, &key, pk(4), 1, &mut records).await;
 
     // Both undersized leaves observe the other as their only Ready peer in
     // the same snapshot; only one may become Merging.
     let mut left = write_txn(&backend, &manifest).await;
     let mut right = write_txn(&backend, &manifest).await;
-    for (txn, source) in [(&mut left, pk(2)), (&mut right, pk(3))] {
+    for (txn, source) in [(&mut left, pk(3)), (&mut right, pk(4))] {
         assert_eq!(
             topology::begin_merge(txn, &key, source)
                 .await
@@ -1224,14 +1224,14 @@ async fn concurrent_merge_starts_never_leave_a_level_without_a_ready_partition()
     assert_eq!(error.kind(), ErrorKind::RetryableAbort);
     let mut retried = write_txn(&backend, &manifest).await;
     assert_eq!(
-        topology::begin_merge(&mut retried, &key, pk(3))
+        topology::begin_merge(&mut retried, &key, pk(4))
             .await
             .expect("retried begin"),
         topology::MergeStart::NoReadyTarget
     );
     retried.rollback().await;
     assert_eq!(
-        state_of(&backend, &manifest, &key, pk(3)).await,
+        state_of(&backend, &manifest, &key, pk(4)).await,
         Some(PartitionTransition::Ready)
     );
 
@@ -1243,7 +1243,7 @@ async fn concurrent_merge_starts_never_leave_a_level_without_a_ready_partition()
         [kept_left[0].0.clone(), kept_right[0].0.clone()],
     )
     .await;
-    finish_merge(&backend, &manifest, &key, pk(2)).await;
+    finish_merge(&backend, &manifest, &key, pk(3)).await;
     insert_records(&index, &mut records, &[(40, 1.5)]).await;
     assert_searchable_and_audited(&backend, &manifest, &key, &records).await;
 
@@ -1258,7 +1258,7 @@ async fn a_merge_start_keeps_its_source_hinted_across_a_concurrent_hint_cleanup(
 
     let mut begin = write_txn(&backend, &manifest).await;
     assert_eq!(
-        topology::begin_merge(&mut begin, &key, pk(2))
+        topology::begin_merge(&mut begin, &key, pk(3))
             .await
             .expect("begin"),
         topology::MergeStart::Started
@@ -1267,17 +1267,17 @@ async fn a_merge_start_keeps_its_source_hinted_across_a_concurrent_hint_cleanup(
     // it protects only the leaf view, which the merge start does not write.
     let mut cleanup = write_txn(&backend, &manifest).await;
     cleanup
-        .delete(k.hint_key(pk(2)))
+        .delete(k.hint_key(pk(3)))
         .await
         .expect("delete hint");
     cleanup.commit().await.expect("cleanup commits");
     begin.commit().await.expect("merge start commits");
 
     assert_eq!(
-        state_of(&backend, &manifest, &key, pk(2)).await,
+        state_of(&backend, &manifest, &key, pk(3)).await,
         Some(PartitionTransition::Merging)
     );
-    assert!(hint_of(&backend, &manifest, &key, pk(2)).await);
+    assert!(hint_of(&backend, &manifest, &key, pk(3)).await);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1285,8 +1285,8 @@ async fn a_concurrent_delete_conflicts_with_a_drain_batch_and_the_retry_skips_it
     let backend = backend();
     let (runtime, index, manifest, key, mut records) =
         seeded_two_leaf_tree(&backend, 13, 32, 33).await;
-    let source = pk(2);
-    let target = pk(3);
+    let source = pk(3);
+    let target = pk(4);
     trim_leaf(&index, &backend, &manifest, &key, source, 12, &mut records).await;
     start_merge(&backend, &manifest, &key, source).await;
 
@@ -1352,7 +1352,7 @@ async fn a_concurrent_target_transition_aborts_the_relocate_and_the_next_batch_r
     )
     .await;
     let mut split_target = None;
-    for leaf in [pk(4), pk(5)] {
+    for leaf in [pk(5), pk(6)] {
         if header_of(&backend, &manifest, &key, leaf)
             .await
             .expect("leaf header")
@@ -1364,11 +1364,11 @@ async fn a_concurrent_target_transition_aborts_the_relocate_and_the_next_batch_r
         }
     }
     let split_target = split_target.expect("one leaf above the maximum");
-    let other_target = if split_target == pk(4) { pk(5) } else { pk(4) };
+    let other_target = if split_target == pk(5) { pk(6) } else { pk(5) };
 
-    // The merge source is PK 3, trimmed to one entry.
-    let kept = trim_leaf(&index, &backend, &manifest, &key, pk(3), 1, &mut records).await;
-    start_merge(&backend, &manifest, &key, pk(3)).await;
+    // The merge source is PK 4, trimmed to one entry.
+    let kept = trim_leaf(&index, &backend, &manifest, &key, pk(4), 1, &mut records).await;
+    start_merge(&backend, &manifest, &key, pk(4)).await;
 
     // A drain attempt relocating to the chosen target conflicts with the
     // target's concurrent transition out of Ready.
@@ -1376,13 +1376,13 @@ async fn a_concurrent_target_transition_aborts_the_relocate_and_the_next_batch_r
     let candidate = read_raw_drain_candidate(
         &mut attempt,
         &key,
-        pk(3),
+        pk(4),
         kept[0].0.clone(),
         split_target,
         manifest.config().dimension(),
     )
     .await;
-    relocate_merge_leaf(&mut attempt, &manifest, &key, pk(3), &[candidate])
+    relocate_merge_leaf(&mut attempt, &manifest, &key, pk(4), &[candidate])
         .await
         .expect("relocate op");
     let split_start = split::expose_targets(&backend, &manifest, &key, split_target, &retry())
@@ -1397,7 +1397,7 @@ async fn a_concurrent_target_transition_aborts_the_relocate_and_the_next_batch_r
 
     // The next batch reselects deterministically: the splitting target is
     // skipped and the entry moves to the remaining Ready target.
-    let step = merge::drain_batch(&backend, &manifest, &key, pk(3), &retry())
+    let step = merge::drain_batch(&backend, &manifest, &key, pk(4), &retry())
         .await
         .expect("reselecting batch");
     assert_eq!(
@@ -1414,7 +1414,7 @@ async fn a_concurrent_target_transition_aborts_the_relocate_and_the_next_batch_r
             .leaf(),
         other_target
     );
-    finish_merge(&backend, &manifest, &key, pk(3)).await;
+    finish_merge(&backend, &manifest, &key, pk(4)).await;
     assert_searchable_and_audited(&backend, &manifest, &key, &records).await;
 
     // The interrupted split still converges on its own state machine.
@@ -1517,16 +1517,16 @@ async fn a_target_leaving_ready_between_batches_is_skipped_by_reselection() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_nearest_ready_target_wins_with_the_partition_key_tie_break() {
-    // (near centroid of PK 4, near centroid of PK 5, expected target): first
+    // (near centroid of PK 5, near centroid of PK 6, expected target): first
     // the plainly nearer target wins even with the larger Partition Key, then
     // an exact distance tie breaks to the smaller Partition Key.
     for (centroid_a, centroid_b, expected) in
-        [(100.0_f32, 6.0_f32, pk(5)), (4.0_f32, 6.0_f32, pk(4))]
+        [(100.0_f32, 6.0_f32, pk(6)), (4.0_f32, 6.0_f32, pk(5))]
     {
         let backend = backend();
         let (runtime, index, manifest, key, mut records) = three_leaf_tree(&backend).await;
-        // The merge source is PK 3, trimmed to its last entry (x = 5.0).
-        let kept = trim_leaf(&index, &backend, &manifest, &key, pk(3), 1, &mut records).await;
+        // The merge source is PK 4, trimmed to its last entry (x = 5.0).
+        let kept = trim_leaf(&index, &backend, &manifest, &key, pk(4), 1, &mut records).await;
         assert_eq!(kept.len(), 1);
         assert_eq!(kept[0].1, 5.0);
 
@@ -1537,17 +1537,17 @@ async fn the_nearest_ready_target_wins_with_the_partition_key_tie_break() {
         put_entries(
             &mut txn,
             [
-                k.edge(pk(1), pk(4), centroid_a),
-                k.edge(pk(1), pk(5), centroid_b),
+                k.edge(pk(2), pk(5), centroid_a),
+                k.edge(pk(2), pk(6), centroid_b),
             ],
         )
         .await;
         txn.commit().await.expect("commit edges");
-        crate::support::topology_probe::sync_internal_digests(&backend, &manifest, &key, &[pk(1)])
+        crate::support::topology_probe::sync_internal_digests(&backend, &manifest, &key, &[pk(2)])
             .await;
 
-        start_merge(&backend, &manifest, &key, pk(3)).await;
-        let step = merge::drain_batch(&backend, &manifest, &key, pk(3), &retry())
+        start_merge(&backend, &manifest, &key, pk(4)).await;
+        let step = merge::drain_batch(&backend, &manifest, &key, pk(4), &retry())
             .await
             .expect("drain");
         assert_eq!(
@@ -1565,7 +1565,7 @@ async fn the_nearest_ready_target_wins_with_the_partition_key_tie_break() {
             expected,
             "centroids {centroid_a} vs {centroid_b}"
         );
-        finish_merge(&backend, &manifest, &key, pk(3)).await;
+        finish_merge(&backend, &manifest, &key, pk(4)).await;
         assert_searchable_and_audited(&backend, &manifest, &key, &records).await;
 
         runtime.shutdown().await.expect("shutdown");
@@ -1580,16 +1580,16 @@ async fn a_target_may_cross_the_split_threshold_while_receiving() {
     // Grow the target to exactly the maximum of four.
     insert_records(&index, &mut records, &[(10, 3.5)]).await;
     assert_eq!(
-        header_of(&backend, &manifest, &key, pk(3))
+        header_of(&backend, &manifest, &key, pk(4))
             .await
             .expect("target header")
             .entry_count(),
         4
     );
 
-    trim_leaf(&index, &backend, &manifest, &key, pk(2), 1, &mut records).await;
-    start_merge(&backend, &manifest, &key, pk(2)).await;
-    let step = merge::drain_batch(&backend, &manifest, &key, pk(2), &retry())
+    trim_leaf(&index, &backend, &manifest, &key, pk(3), 1, &mut records).await;
+    start_merge(&backend, &manifest, &key, pk(3)).await;
+    let step = merge::drain_batch(&backend, &manifest, &key, pk(3), &retry())
         .await
         .expect("drain");
     assert_eq!(
@@ -1602,16 +1602,16 @@ async fn a_target_may_cross_the_split_threshold_while_receiving() {
 
     // The target now exceeds the maximum and stays Ready: crossing the split
     // threshold is legal and starts no split by itself.
-    let target_header = header_of(&backend, &manifest, &key, pk(3))
+    let target_header = header_of(&backend, &manifest, &key, pk(4))
         .await
         .expect("target header");
     assert_eq!(target_header.entry_count(), 5);
     assert_eq!(target_header.state(), PartitionState::Ready);
-    finish_merge(&backend, &manifest, &key, pk(2)).await;
+    finish_merge(&backend, &manifest, &key, pk(3)).await;
     assert_searchable_and_audited(&backend, &manifest, &key, &records).await;
 
     // A later split of the over-maximum target converges normally.
-    complete_split_via_advance(&backend, &manifest, &key, pk(3)).await;
+    complete_split_via_advance(&backend, &manifest, &key, pk(4)).await;
     assert_searchable_and_audited(&backend, &manifest, &key, &records).await;
 
     runtime.shutdown().await.expect("shutdown");
@@ -1625,19 +1625,19 @@ async fn a_target_may_cross_the_split_threshold_while_receiving() {
 async fn foreground_writes_fail_with_contention_exhausted_when_no_ready_target_remains() {
     let backend = backend();
     let (runtime, index, manifest, key, mut records) = two_leaf_tree(&backend).await;
-    let kept = trim_leaf(&index, &backend, &manifest, &key, pk(2), 1, &mut records).await;
-    start_merge(&backend, &manifest, &key, pk(2)).await;
+    let kept = trim_leaf(&index, &backend, &manifest, &key, pk(3), 1, &mut records).await;
+    start_merge(&backend, &manifest, &key, pk(3)).await;
 
     // The only same-level alternative leaves Ready.
     insert_records(&index, &mut records, &[(10, 3.5), (11, 4.5), (12, 5.5)]).await;
-    let split_start = split::expose_targets(&backend, &manifest, &key, pk(3), &retry())
+    let split_start = split::expose_targets(&backend, &manifest, &key, pk(4), &retry())
         .await
         .expect("expose split");
     assert!(matches!(split_start, split::TargetExposure::Exposed { .. }));
 
     // Draining without a Ready target reports NoReadyTarget without reverting.
     assert_eq!(
-        merge::drain_batch(&backend, &manifest, &key, pk(2), &retry())
+        merge::drain_batch(&backend, &manifest, &key, pk(3), &retry())
             .await
             .expect("stalled drain"),
         merge::DrainStep::NoReadyTarget
@@ -1657,7 +1657,7 @@ async fn foreground_writes_fail_with_contention_exhausted_when_no_ready_target_r
         .expect_err("no Ready target");
     assert_eq!(error.kind(), ErrorKind::ContentionExhausted);
     assert_eq!(
-        header_of(&backend, &manifest, &key, pk(2))
+        header_of(&backend, &manifest, &key, pk(3))
             .await
             .expect("source header")
             .entry_count(),
@@ -1669,7 +1669,7 @@ async fn foreground_writes_fail_with_contention_exhausted_when_no_ready_target_r
     assert!(index.delete(kept[0].0.clone()).await.expect("delete"));
     records.retain(|(id, _)| id != &kept[0].0);
     assert_eq!(
-        header_of(&backend, &manifest, &key, pk(2))
+        header_of(&backend, &manifest, &key, pk(3))
             .await
             .expect("source header")
             .entry_count(),
@@ -1679,9 +1679,9 @@ async fn foreground_writes_fail_with_contention_exhausted_when_no_ready_target_r
 
     // Once the split publishes Ready targets, foreground writes succeed and
     // the stalled merge completes.
-    complete_split_via_advance(&backend, &manifest, &key, pk(3)).await;
+    complete_split_via_advance(&backend, &manifest, &key, pk(4)).await;
     insert_records(&index, &mut records, &[(20, 1.9)]).await;
-    let step = merge::drain_batch(&backend, &manifest, &key, pk(2), &retry())
+    let step = merge::drain_batch(&backend, &manifest, &key, pk(3), &retry())
         .await
         .expect("drain");
     assert_eq!(
@@ -1691,7 +1691,7 @@ async fn foreground_writes_fail_with_contention_exhausted_when_no_ready_target_r
             remaining: 0
         }
     );
-    finish_merge(&backend, &manifest, &key, pk(2)).await;
+    finish_merge(&backend, &manifest, &key, pk(3)).await;
     assert_searchable_and_audited(&backend, &manifest, &key, &records).await;
 
     runtime.shutdown().await.expect("shutdown");
@@ -1704,7 +1704,7 @@ async fn begin_reports_not_eligible_for_ineligible_sources() {
 
     // At or above the minimum: nothing to merge.
     assert_eq!(
-        merge::begin_merge(&backend, &manifest, &key, pk(3), &retry())
+        merge::begin_merge(&backend, &manifest, &key, pk(4), &retry())
             .await
             .expect("begin"),
         topology::MergeStart::NotEligible
@@ -1712,29 +1712,29 @@ async fn begin_reports_not_eligible_for_ineligible_sources() {
 
     // An intermediate-state partition cannot start another structural change.
     insert_records(&index, &mut records, &[(10, 3.5), (11, 4.5), (12, 5.5)]).await;
-    let split_start = split::expose_targets(&backend, &manifest, &key, pk(3), &retry())
+    let split_start = split::expose_targets(&backend, &manifest, &key, pk(4), &retry())
         .await
         .expect("expose split");
     assert!(matches!(split_start, split::TargetExposure::Exposed { .. }));
     assert_eq!(
-        merge::begin_merge(&backend, &manifest, &key, pk(3), &retry())
+        merge::begin_merge(&backend, &manifest, &key, pk(4), &retry())
             .await
             .expect("begin"),
         topology::MergeStart::NotEligible
     );
 
     // An under-minimum leaf whose only sibling is non-Ready starts nothing.
-    trim_leaf(&index, &backend, &manifest, &key, pk(2), 1, &mut records).await;
-    let before = state_of(&backend, &manifest, &key, pk(2)).await;
+    trim_leaf(&index, &backend, &manifest, &key, pk(3), 1, &mut records).await;
+    let before = state_of(&backend, &manifest, &key, pk(3)).await;
     assert_eq!(
-        merge::begin_merge(&backend, &manifest, &key, pk(2), &retry())
+        merge::begin_merge(&backend, &manifest, &key, pk(3), &retry())
             .await
             .expect("begin"),
         topology::MergeStart::NoReadyTarget
     );
-    assert_eq!(state_of(&backend, &manifest, &key, pk(2)).await, before);
+    assert_eq!(state_of(&backend, &manifest, &key, pk(3)).await, before);
     assert_eq!(
-        merge::advance(&backend, &manifest, &key, pk(2), &retry())
+        merge::advance(&backend, &manifest, &key, pk(3), &retry())
             .await
             .expect("advance"),
         merge::Advance::Idle
@@ -1902,8 +1902,8 @@ async fn drain_fails_closed_when_the_count_disagrees_with_the_entries() {
 async fn drain_fails_closed_on_a_malformed_record_location() {
     let backend = backend();
     let (runtime, index, manifest, key, mut records) = two_leaf_tree(&backend).await;
-    let kept = trim_leaf(&index, &backend, &manifest, &key, pk(2), 1, &mut records).await;
-    start_merge(&backend, &manifest, &key, pk(2)).await;
+    let kept = trim_leaf(&index, &backend, &manifest, &key, pk(3), 1, &mut records).await;
+    start_merge(&backend, &manifest, &key, pk(3)).await;
 
     // Corrupt the draining record's Location through the raw seam.
     let mut raw = backend.begin_write().await.expect("begin write");
@@ -1917,13 +1917,13 @@ async fn drain_fails_closed_on_a_malformed_record_location() {
     .expect("raw put");
     raw.commit().await.expect("commit");
 
-    let error = merge::drain_batch(&backend, &manifest, &key, pk(2), &retry())
+    let error = merge::drain_batch(&backend, &manifest, &key, pk(3), &retry())
         .await
         .expect_err("malformed location");
     assert_eq!(error.kind(), ErrorKind::Corruption);
     // The corrupted source stays Merging for offline diagnosis.
     assert_eq!(
-        state_of(&backend, &manifest, &key, pk(2)).await,
+        state_of(&backend, &manifest, &key, pk(3)).await,
         Some(PartitionTransition::Merging)
     );
 
@@ -2039,23 +2039,23 @@ async fn string_field_merge_drains_short_entries_without_batch_collapse() {
     }
     complete_split_via_advance(&backend, &manifest, &key, pk(1)).await;
 
-    // Trim pk(2) down to 24 entries (< min 25) and begin merging into pk(3).
-    let mut ids = leaf_member_ids(&backend, &manifest, &key, pk(2)).await;
+    // Trim pk(3) down to 24 entries (< min 25) and begin merging into pk(4).
+    let mut ids = leaf_member_ids(&backend, &manifest, &key, pk(3)).await;
     while ids.len() > 24 {
         let id = ids.pop_first().expect("member");
         assert!(index.delete(id).await.expect("delete"));
     }
     assert_eq!(
-        header_of(&backend, &manifest, &key, pk(2))
+        header_of(&backend, &manifest, &key, pk(3))
             .await
             .expect("source header")
             .entry_count(),
         24
     );
-    start_merge(&backend, &manifest, &key, pk(2)).await;
+    start_merge(&backend, &manifest, &key, pk(3)).await;
 
     // Charging the actual short LeafEntry bytes drains all 24 entries in one step.
-    let step = merge::drain_batch(&backend, &manifest, &key, pk(2), &retry())
+    let step = merge::drain_batch(&backend, &manifest, &key, pk(3), &retry())
         .await
         .expect("single-batch string-field merge drain");
     assert_eq!(
@@ -2065,7 +2065,7 @@ async fn string_field_merge_drains_short_entries_without_batch_collapse() {
             remaining: 0,
         }
     );
-    finish_merge(&backend, &manifest, &key, pk(2)).await;
+    finish_merge(&backend, &manifest, &key, pk(3)).await;
     runtime.shutdown().await.expect("shutdown");
 }
 
@@ -2076,22 +2076,23 @@ async fn atomic_leaf_merge_completes_in_one_write_txn_on_local_graph_index() {
     let (runtime, index, manifest, key) = open_index(&backend, cfg).await;
     let mut records = seed_records(&index, 1, 6).await;
     complete_split_via_advance(&backend, &manifest, &key, pk(1)).await;
-    trim_leaf(&index, &backend, &manifest, &key, pk(2), 1, &mut records).await;
+    let root = root_of(&backend, &manifest, &key).await;
+    trim_leaf(&index, &backend, &manifest, &key, pk(3), 1, &mut records).await;
 
-    let parent_before = header_of(&backend, &manifest, &key, pk(1))
+    let parent_before = header_of(&backend, &manifest, &key, root)
         .await
         .expect("parent header before");
     let ops_before = backend.operation_counts();
-    let outcome = merge::advance(&backend, &manifest, &key, pk(2), &retry())
+    let outcome = merge::advance(&backend, &manifest, &key, pk(3), &retry())
         .await
         .expect("atomic leaf merge");
     let ops_after = backend.operation_counts();
     assert_eq!(outcome, merge::Advance::Completed);
     // Exactly one write transaction (zero intermediate Merging transition).
     assert_eq!(ops_after.begin_write - ops_before.begin_write, 1);
-    assert_eq!(header_of(&backend, &manifest, &key, pk(2)).await, None);
+    assert_eq!(header_of(&backend, &manifest, &key, pk(3)).await, None);
 
-    let parent_after = header_of(&backend, &manifest, &key, pk(1))
+    let parent_after = header_of(&backend, &manifest, &key, root)
         .await
         .expect("parent header after");
     assert_eq!(parent_after.entry_count(), parent_before.entry_count() - 1);

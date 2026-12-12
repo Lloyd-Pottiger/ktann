@@ -158,18 +158,23 @@ and hosts.
 
 [Filtering](filtering.md#4-conservative-tree-key-planning) derives exact Tree Key
 sets (`TreeKeyPlan::ExactKeys`) or conservative disjoint directory ranges
-(`MAX_TREE_KEY_SCAN_RANGES = 1_024`). For zero-Tree-Key indexes, search batches
-only `Manifest` and the speculative root view (`Header` and `LeafCounter` of
-`PartitionKey::ROOT`) in one three-key `batch_get`, validating `Manifest` via zero-allocation
+(`MAX_TREE_KEY_SCAN_RANGES = 1_024`). For zero-Tree-Key indexes and single-key
+`ExactKeys` plans, search coalesces `Manifest`, `TreeManifest`, and the
+speculative root view (`Header` and `LeafCounter` of the Runtime's advisory
+`RootHintCache` entry, defaulting to `PartitionKey(1)`) into one startup
+`batch_get`, validating `Manifest` via zero-allocation
 `expected_active_manifest_bytes` `memcmp` (and falling back to full decode on
-mismatch); the empty `TreeManifest` read is skipped on startup and audited
-offline by `Index::verify` ([ADR 0019](../adr/0019-fail-closed-and-verify-offline.md)).
+mismatch). When the decoded `TreeManifest.root` matches the hinted root, the
+prefetched root header is reused with zero extra round trips; on a stale hint
+(after a root split), traversal fetches the authoritative root cleanly and
+refreshes `RootHintCache`.
 
-When planning yields `ExactKeys`, enumeration reads `TreeManifest`s via point
-`get` or bounded `batch_get`; otherwise it scans forward directory pages in
-canonical order via `scan_raw_validated` or bounded `batch_scan_raw_validated`
-waves (`DIRECTORY_BATCH_SCAN = 32`), counting every decoded key against one
-global `scanned_tree_keys` budget. Non-mixed filters share one
+When planning yields multi-key `ExactKeys`, enumeration reads `TreeManifest`s
+via point `get` or bounded `batch_get`; otherwise it scans forward directory
+pages in canonical order via `scan_raw_validated` or bounded
+`batch_scan_raw_validated` waves (`DIRECTORY_BATCH_SCAN = 32`), capturing each
+tree's authoritative `root` `PartitionKey` and counting every decoded key
+against one global `scanned_tree_keys` budget. Non-mixed filters share one
 `TreePredicates::Shared` residual without per-tree AST cloning while mixed
 filters specialize per tree. Enumeration finishes before partition traversal.
 
@@ -214,9 +219,8 @@ End-to-end search critical path (`src/runtime/search.rs` -> `src/search/plan.rs`
      `floor(1_024 * (m / denom)^(5/16))` via `u128::isqrt` (clamped to
      `[1, 1_024]`), where `denom = max(n, min_leaf_partition_entries, 1)`;
      leaves with at least 95% match density (`m * 20 >= denom * 19`) earn full
-     `1_024` credit so high-selectivity
-     queries complete in Wave 1, while underfull leaves (such as 1-entry
-     `ReceivingSplit` targets) remain damped by `min_leaf_partition_entries`.
+     `1_024` credit so high-selectivity queries complete in Wave 1, while
+     sparse underfull leaves remain damped by `min_leaf_partition_entries`.
      Zero-match leaves consume visits and earn zero
      credit. Each visited leaf adds `1_024 - credit` to
      `wasted_credit_since_expand`, triggering per-tree anti-starvation upper
@@ -267,19 +271,20 @@ audits belong to `Index::verify`.
 
 Traversal batches snapshot metadata reads via `ReadLogicalTxn::batch_get_raw`
 (zero intermediate key/value allocations) for up to `PARTITION_METADATA_BATCH = 1_024`
-non-root partitions (`BatchKind::Beam`), coalescing leaves and non-root internals
-into a single round trip:
+partitions, coalescing roots, leaves, and non-root internals into a single round
+trip:
 
 - A leaf proven by its referencing edge reads only its `LeafCounter`: its
   structure never affects a visit, and one point read per leaf in the dense
   counter family keeps metadata reads as cheap as a single-key header. Roots,
   whose level is unknown before reading, read the `(Header, LeafCounter)` pair
-  in the same batch; entries proven internal read `Header` only.
+  in the same batch (reusing the startup-prefetched root header on single-tree
+  queries); entries proven internal read `Header` only.
 
-During multi-tree fan-out, guaranteed-funded roots (`BatchKind::Roots`) batch
-root Headers in round #1, inspecting inline `DrainingSplit { left, right }`
-targets directly from the root `Header` with zero follow-up state RTT, and
-coalesce `Ready` root body scans while preserving deterministic visit order.
+Because every tree root named by `TreeManifest` is always `Ready` and every
+non-root partition is reached via its parent `ChildEntry`, traversal is
+completely state-blind and coalesces multi-tree roots into the ordinary
+metadata/body batching path while preserving deterministic visit order.
 
 Cache body misses load via unified `scan_bodies_lockstep`: up to
 `BODY_PREFETCH_BATCH = 256` misses per wave (soft byte cap
@@ -355,13 +360,12 @@ among the rank `M = min(max(16, k + ceil(k / 4)), 65_536)` nearest:
 
 ### 6.4 Intermediate topology
 
-Intermediate traversal follows persistent reference rules: non-root
-`DrainingSplit` sources and `ReceivingSplit` targets are visited only through
-current Child Entries; root `DrainingSplit` reads its `(left, right)` targets
-inline from `Header(PartitionKey::ROOT)` and searches root plus both targets;
-`ReceivingSplit` and `Merging` search like ordinary same-level partitions.
-Physical bodies deduplicate by `(TreeKey, PartitionKey)` and charge once; two
-distinct incoming Child Entries for one non-root partition are `Corruption`.
+Traversal is completely state-blind: every tree's root named by `TreeManifest`
+is `Ready`, and every non-root partition (including any `DrainingSplit` source,
+`ReceivingSplit` target, or `Merging` partition) is visited uniformly through
+its single incoming `ChildEntry`. Physical bodies deduplicate by
+`(TreeKey, PartitionKey)` and charge once; two distinct incoming Child Entries
+for one non-root partition are `Corruption`.
 
 ## 7. Search budgets and response
 

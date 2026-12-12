@@ -93,6 +93,7 @@ const RECORD_LOAD_BATCH: usize = 128;
 pub struct SplitCentroids {
     left: PartitionCentroid,
     right: PartitionCentroid,
+    source: PartitionCentroid,
 }
 
 impl SplitCentroids {
@@ -106,6 +107,13 @@ impl SplitCentroids {
     #[must_use]
     pub const fn right(&self) -> &PartitionCentroid {
         &self.right
+    }
+
+    /// Returns the source partition's mean centroid from the same training
+    /// snapshot, used for `ChildEntry(new_root, old_root)` on an exposed root split.
+    #[must_use]
+    pub const fn source(&self) -> &PartitionCentroid {
+        &self.source
     }
 }
 
@@ -424,17 +432,20 @@ async fn load_internal_source<T: ReadOps>(
 struct TrainedSplit {
     left: TrainedCentroid,
     right: TrainedCentroid,
+    source: TrainedCentroid,
     /// The rounds actually run; consumed by the in-module training tests.
     #[cfg(test)]
     rounds: usize,
 }
 
 impl TrainedSplit {
-    /// Quantizes both trained centroids into their persisted routing models.
+    /// Quantizes both trained target centroids and the source mean centroid
+    /// into their persisted routing models.
     fn quantize(&self) -> Result<SplitCentroids> {
         Ok(SplitCentroids {
             left: self.left.quantize()?,
             right: self.right.quantize()?,
+            source: self.source.quantize()?,
         })
     }
 }
@@ -522,6 +533,7 @@ fn train_flat_sorted_prepared(
         add_to_centroid_sum(&mut left_sum, vector);
     }
     let source = finish_centroid_mean_raw(&left_sum, count)?;
+    let source_model = kernel.finish_centroid_mean(&left_sum, count, level)?;
 
     let distance = |vector: &[f32], centroid: &[f32]| -> f64 {
         kernel.placement_distance_validated(vector, centroid)
@@ -579,6 +591,7 @@ fn train_flat_sorted_prepared(
             return Ok(TrainedSplit {
                 left,
                 right,
+                source: source_model,
                 #[cfg(test)]
                 rounds,
             });
@@ -995,6 +1008,7 @@ mod tests {
             add_to_centroid_sum(&mut source_sum, vector);
         }
         let source = finish_centroid_mean_raw(&source_sum, entries.len())?;
+        let source_model = kernel.finish_centroid_mean(&source_sum, entries.len(), level)?;
         let left_seed = farthest(&entries, &source, &distance);
         let right_seed = farthest(&entries, &entries[left_seed].1, &distance);
 
@@ -1020,6 +1034,7 @@ mod tests {
                 return Ok(TrainedSplit {
                     left,
                     right,
+                    source: source_model,
                     rounds,
                 });
             }

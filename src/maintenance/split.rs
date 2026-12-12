@@ -28,9 +28,9 @@ use crate::storage::backend::{Backend, WriteTxn};
 use crate::storage::keys::{LogicalKey, TreeKey};
 use crate::storage::topology::Fence;
 use crate::storage::values::{
-    IndexManifest, PartitionTransition, PersistentValue, expect_centroid,
+    IndexManifest, PartitionTransition, PersistentValue, expect_leaf_center,
 };
-use crate::storage::{WriteLogicalTxn, topology, tree_manifest};
+use crate::storage::{WriteLogicalTxn, maintenance_hints, topology, tree_manifest};
 
 use super::drain::{
     self, DrainBatch, DrainMode, DrainOutcome, FinalizeStep, WarmCandidates, WarmTargets,
@@ -44,9 +44,8 @@ use super::training;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum TargetExposure {
-    /// Both targets are published as `ReceivingSplit` with their transient
-    /// centroids (by this or a previous committed attempt) and the source is
-    /// `DrainingSplit`.
+    /// Both targets are published as `ReceivingSplit` (by this or a previous
+    /// committed attempt) and the source is `DrainingSplit`.
     Exposed {
         /// The left target.
         left: PartitionKey,
@@ -144,7 +143,18 @@ pub async fn expose_targets<B: Backend>(
         ctx.cancel,
     )
     .await?;
-    match start_split_txn(backend, manifest, tree_key, source, ctx, &centroids, None).await? {
+    match start_split_txn(
+        backend,
+        manifest,
+        tree_key,
+        source,
+        header.is_root(),
+        ctx,
+        &centroids,
+        None,
+    )
+    .await?
+    {
         topology::SplitStart::Exposure(
             topology::ExposeOutcome::Exposed { left, right, .. }
             | topology::ExposeOutcome::AlreadyExposed { left, right },
@@ -165,6 +175,7 @@ async fn split_leaf_start<B: Backend>(
     ctx: StepContext<'_, B>,
     observed: reads::PartitionRead<'_, B::ReadTxn<'_>>,
 ) -> Result<topology::SplitStart> {
+    let is_root = observed.header.is_root();
     let trained = training::train_leaf_split_snapshot(
         observed.txn,
         tree_key,
@@ -184,6 +195,7 @@ async fn split_leaf_start<B: Backend>(
         manifest,
         tree_key,
         source,
+        is_root,
         ctx,
         &trained.centroids,
         Some(&plan),
@@ -193,20 +205,25 @@ async fn split_leaf_start<B: Backend>(
 
 /// Runs one split-start write step with trained `centroids`: a complete atomic
 /// leaf split when `atomic_plan` still applies, otherwise target exposure
-/// ([`topology::split_or_expose`]). Both target keys are reserved beforehand
-/// (ADR 0013); a parent that cannot accept the new children retries the step
-/// from a fresh snapshot with the same keys.
+/// ([`topology::split_or_expose`]). Target keys (and `new_root` for a root
+/// split) are reserved beforehand (ADR 0013); a parent that cannot accept the
+/// new children retries the step from a fresh snapshot with the same keys.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "binds backend, manifest, tree, source identity, root flag, step context, trained centroids, and optional atomic plan"
+)]
 async fn start_split_txn<B: Backend>(
     backend: &B,
     manifest: &IndexManifest,
     tree_key: &TreeKey,
     source: PartitionKey,
+    is_root: bool,
     ctx: StepContext<'_, B>,
     centroids: &training::SplitCentroids,
     atomic_plan: Option<&topology::AtomicLeafSplitPlan<'_>>,
 ) -> Result<topology::SplitStart> {
-    let reserved = reserve_split_keys(backend, manifest, tree_key, ctx).await?;
-    writes::run_write_step(
+    let reserved = reserve_split_keys(backend, manifest, is_root, ctx).await?;
+    let outcome = writes::run_write_step(
         backend,
         writes::WriteControl::Background(ctx.cancel),
         manifest,
@@ -215,12 +232,14 @@ async fn start_split_txn<B: Backend>(
         |txn| {
             writes::boxed_step(async move {
                 let target_centroids = [centroids.left(), centroids.right()];
+                let source_centroid = is_root.then(|| centroids.source());
                 let outcome = topology::split_or_expose(
                     txn,
                     tree_key,
                     source,
                     reserved,
                     target_centroids,
+                    source_centroid,
                     atomic_plan,
                 )
                 .await?;
@@ -241,21 +260,39 @@ async fn start_split_txn<B: Backend>(
             })
         },
     )
-    .await
+    .await?;
+    if let Some(runtime) = ctx.runtime {
+        match outcome {
+            topology::SplitStart::CompletedAtomic {
+                new_root: Some(new_root),
+                ..
+            }
+            | topology::SplitStart::Exposure(topology::ExposeOutcome::Exposed {
+                new_root: Some((new_root, _)),
+                ..
+            }) => {
+                runtime.note_tree_root(manifest.logical_index_id(), tree_key, new_root);
+            }
+            _ => {}
+        }
+    }
+    Ok(outcome)
 }
 
-/// Reserves one split's `(left, right)` never-reused target keys (ADR 0013):
-/// from the Runtime's pool, or for standalone drivers without a Runtime in
-/// one short write step of their own. Keys a split never uses are valid gaps.
+/// Reserves one split's never-reused keys (ADR 0013): 3 keys `(new_root, left,
+/// right)` for a root split or 2 keys `(left, right)` for a non-root split,
+/// from the Runtime's index-wide pool or for standalone drivers in one short
+/// write step of their own. Keys a split never uses are valid gaps.
 async fn reserve_split_keys<B: Backend>(
     backend: &B,
     manifest: &IndexManifest,
-    tree_key: &TreeKey,
+    is_root: bool,
     ctx: StepContext<'_, B>,
-) -> Result<(PartitionKey, PartitionKey)> {
+) -> Result<topology::ReservedSplitKeys> {
     if let Some(runtime) = ctx.runtime {
-        return runtime.reserve_split_keys(manifest, tree_key).await;
+        return runtime.reserve_split_keys(manifest, is_root).await;
     }
+    let needed = if is_root { 3 } else { 2 };
     let reservation = writes::run_write_step(
         backend,
         writes::WriteControl::Background(ctx.cancel),
@@ -264,17 +301,31 @@ async fn reserve_split_keys<B: Backend>(
         Operation::SplitFixup,
         |txn| {
             writes::boxed_step(async move {
-                tree_manifest::reserve_partition_keys(txn, tree_key, 2)
+                tree_manifest::reserve_partition_keys(txn, needed)
                     .await
                     .map(writes::StepControl::Commit)
             })
         },
     )
     .await?;
-    if reservation.count() != 2 {
+    if reservation.count() != u64::from(needed) {
         return Err(Error::new(ErrorKind::IdExhausted));
     }
-    Ok((reservation.next(), reservation.last()))
+    let first = reservation.next();
+    if is_root {
+        let left =
+            PartitionKey::new(first.get() + 1).map_err(|_| Error::new(ErrorKind::Corruption))?;
+        Ok(topology::ReservedSplitKeys::root(
+            first,
+            left,
+            reservation.last(),
+        ))
+    } else {
+        Ok(topology::ReservedSplitKeys::non_root(
+            first,
+            reservation.last(),
+        ))
+    }
 }
 
 /// Moves one bounded batch of source entries to their nearer split target.
@@ -344,31 +395,33 @@ async fn drain_observed<B: Backend>(
             followups: Vec::new(),
         });
     };
-    // Target centroids are immutable once exposed (ADR 0014): read them once
-    // from this snapshot and precompute exact left/right routing distances so
-    // the write transaction reads zero `VectorRecord`s and runs zero FWHT.
+    // Target centroids are immutable once exposed (ADR 0014): leaves read
+    // their immutable `LeafCenter`s; internal partitions read `ChildEntry`
+    // from their parent via O(1) `parent_hint` (with root-down fallback if the
+    // parent concurrently split or merged). Precompute exact left/right routing
+    // distances so the write transaction reads zero `VectorRecord`s and runs zero FWHT.
     let index = manifest.logical_index_id();
-    let meta_keys = [left, right]
-        .map(|partition| LogicalKey::Centroid {
-            index,
-            tree_key: tree_key.clone(),
-            partition,
-        })
-        .into();
-    let mut meta_values = read.batch_get(meta_keys).await?.into_iter();
-    let (left_centroid, right_centroid) = take_required_pair(&mut meta_values, expect_centroid)?;
     let kernel = manifest.vector_kernel()?;
     let dim = manifest.config().dimension();
-    if left_centroid.dimension() != dim || right_centroid.dimension() != dim {
-        return Err(Error::new(ErrorKind::Corruption));
-    }
-    let (left_code, right_code) = (
-        left_centroid.code().code_ref(),
-        right_centroid.code().code_ref(),
-    );
 
     let scored_batch = match scanned.kind {
         DrainBatch::Leaf(ids) => {
+            let meta_keys = [left, right]
+                .map(|partition| LogicalKey::LeafCenter {
+                    index,
+                    tree_key: tree_key.clone(),
+                    partition,
+                })
+                .into();
+            let mut meta_values = read.batch_get(meta_keys).await?.into_iter();
+            let (left_center, right_center) =
+                take_required_pair(&mut meta_values, expect_leaf_center)?;
+            let (left_center, right_center) =
+                (left_center.into_center(), right_center.into_center());
+            if left_center.dimension() != dim || right_center.dimension() != dim {
+                return Err(Error::new(ErrorKind::Corruption));
+            }
+            let (left_code, right_code) = (left_center.code_ref(), right_center.code_ref());
             let mut distances = Vec::with_capacity(ids.len());
             let mut routings = Vec::with_capacity(ids.len() * dim);
             drain::for_each_leaf_routing_vector(&mut read, manifest, ids.iter(), |_, routing| {
@@ -390,6 +443,22 @@ async fn drain_observed<B: Backend>(
             children,
             flat_centroids,
         } => {
+            let [left_centroid, right_centroid] = topology::read_split_target_centroids(
+                &mut read,
+                manifest,
+                tree_key,
+                source_header,
+                left,
+                right,
+            )
+            .await?;
+            if left_centroid.dimension() != dim || right_centroid.dimension() != dim {
+                return Err(Error::new(ErrorKind::Corruption));
+            }
+            let (left_code, right_code) = (
+                left_centroid.code().code_ref(),
+                right_centroid.code().code_ref(),
+            );
             let mut candidates = Vec::with_capacity(children.len());
             for (child, centroid) in children.into_iter().zip(flat_centroids.chunks_exact(dim)) {
                 let query = CentroidQuery::new(centroid)?;
@@ -604,8 +673,7 @@ fn take_required_pair<T>(
 }
 
 /// Runs [`topology::finalize_split`] as one bounded whole-retrying step,
-/// clearing the source prefix transactionally when the backend supports it
-/// and with bounded point deletes otherwise.
+/// transactionally range-clearing the retired source prefix.
 #[cfg(feature = "test-support")]
 pub async fn complete_split<B: Backend>(
     backend: &B,
@@ -678,7 +746,14 @@ async fn start_split<B: Backend>(
         )
         .await?;
         start_split_txn(
-            backend, manifest, tree_key, partition, ctx, &centroids, None,
+            backend,
+            manifest,
+            tree_key,
+            partition,
+            header.is_root(),
+            ctx,
+            &centroids,
+            None,
         )
         .await?
     };
@@ -709,12 +784,13 @@ pub async fn advance<B: Backend>(
                 Some(topology::SplitStart::CompletedAtomic {
                     left,
                     right,
-                    parent,
+                    new_root,
+                    updated_parent,
                     ..
                 }) => Advance::Completed {
                     left,
                     right,
-                    parent,
+                    parent: updated_parent.map(|(p, _, _)| p).or(new_root),
                 },
                 Some(topology::SplitStart::Exposure(
                     topology::ExposeOutcome::Exposed { left, right, .. }
@@ -733,7 +809,7 @@ pub async fn advance<B: Backend>(
                     topology::FinalizeOutcome::Finalized { parent, .. } => Ok(Advance::Completed {
                         left,
                         right,
-                        parent,
+                        parent: Some(parent),
                     }),
                     topology::FinalizeOutcome::AlreadyCompleted
                     | topology::FinalizeOutcome::NotDraining => Ok(Advance::Completed {
@@ -795,21 +871,21 @@ pub(crate) async fn advance_observed<B: Backend>(
                     ),
                 },
                 Some(topology::SplitStart::Exposure(topology::ExposeOutcome::Exposed {
+                    new_root,
                     updated_parent,
                     ..
                 })) => {
-                    let followups = updated_parent
-                        .into_iter()
-                        .filter_map(|(parent, before, after)| {
-                            super::fixup::parent_crossed_actionable(
-                                manifest.config(),
-                                parent,
-                                before,
-                                after,
-                            )
-                            .then_some(parent)
-                        })
-                        .collect();
+                    let mut followups = Vec::new();
+                    if let Some((parent, before, after)) = updated_parent
+                        && super::fixup::parent_crossed_actionable(manifest.config(), before, after)
+                    {
+                        followups.push(parent);
+                    }
+                    if let Some((root_pk, root_header)) = new_root
+                        && maintenance_hints::is_actionable(manifest.config(), root_header)
+                    {
+                        followups.push(root_pk);
+                    }
                     StepOutcome {
                         status: StepStatus::Exposed,
                         followups,
@@ -839,7 +915,7 @@ pub(crate) async fn advance_observed<B: Backend>(
                             manifest.config(),
                             left,
                             right,
-                            Some((targets, updated_parent)),
+                            Some((targets, Some(updated_parent))),
                         ))),
                         topology::FinalizeOutcome::AlreadyCompleted
                         | topology::FinalizeOutcome::NotDraining => Ok(FinalizeStep::Completed(

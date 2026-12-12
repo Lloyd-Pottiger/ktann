@@ -7,30 +7,24 @@
 //! body. Beam pruning is not budget exhaustion; exhaustion means eligible work
 //! was prevented by a depleted budget (ADR 0011).
 //!
-//! Current Child Entries reach non-root partitions in every committed state.
-//! A DrainingSplit root also injects both persisted targets at the root level
-//! directly from its inline Header transition. ReceivingSplit or Merging roots,
-//! missing authority, inconsistent levels or counts, duplicate frontier
-//! references, and duplicate candidate Record IDs are Corruption.
+//! Current Child Entries reach every non-root partition in every committed
+//! state (Invariant 3), and every tree root is always `Ready`. Missing
+//! authority, non-`Ready` roots, inconsistent levels or counts, duplicate
+//! frontier references, and duplicate candidate Record IDs are Corruption.
 //!
 //! Exact predicates filter Leaf Entries inside columnar leaf scans; RaBitQ
 //! distance bounds feed one global certified candidate pool.
 
-use std::collections::VecDeque;
 use std::fmt;
 use std::sync::Arc;
 
 use bytes::Bytes;
 
-#[cfg(feature = "benchmark")]
-use crate::api::PartitionKey;
-use crate::api::{Error, ErrorKind, Result, RoutingMode, SearchBudgets};
+use crate::api::{Error, ErrorKind, PartitionKey, Result, RoutingMode, SearchBudgets};
 use crate::runtime::routing_graph::RoutingExecution;
 use crate::storage::backend::ReadOps;
 use crate::storage::keys::TreeKey;
-use crate::storage::values::{
-    IndexManifest, LeafCounter, PartitionHeader, PartitionState, StoredHeader,
-};
+use crate::storage::values::{IndexManifest, LeafCounter, PartitionHeader, StoredHeader};
 use crate::storage::{PartitionMetaKey, PartitionMetaKind, ReadLogicalTxn};
 
 use super::cache::graph::GraphBatch;
@@ -51,7 +45,7 @@ use super::{CoopBudget, beam_width};
 mod frontier;
 mod partition;
 
-use frontier::{BatchKind, Frontier, FrontierEntry, HnswFallbackParent, leaf_credit};
+use frontier::{Frontier, FrontierEntry, HnswFallbackParent, leaf_credit};
 use partition::PreparedVisit;
 
 /// Bounds metadata prefetch; adapters independently chunk point reads.
@@ -242,6 +236,7 @@ fn decode_header_view(
 pub(crate) struct TraversalRequest<'a> {
     pub(crate) routing: &'a [f32],
     pub(crate) trees: &'a [TreeKey],
+    pub(crate) roots: &'a [PartitionKey],
     pub(crate) predicates: &'a TreePredicates<'a>,
     pub(crate) prefetched_root_header: Option<PartitionHeader>,
     pub(crate) budgets: SearchBudgets,
@@ -383,6 +378,7 @@ pub(crate) async fn traverse<T: ReadOps>(
     )?;
     let mut state = Traversal::seed(
         context.request.trees,
+        context.request.roots,
         context.max_internal(),
         candidates,
         prefetched_root_header,
@@ -433,7 +429,6 @@ struct Traversal<'obs> {
     candidates: GlobalCandidatePool,
     visited_leaf_entries: u64,
     prefetched_root_header: Option<PartitionHeader>,
-    prefetched_roots: VecDeque<(u32, Result<PartitionHeader>)>,
     /// Eligibility bitmap of the leaf being scanned (bit `i % 64` of word
     /// `i / 64` marks entry `i`).
     eligible_scratch: Vec<u64>,
@@ -445,17 +440,17 @@ impl Traversal<'_> {
     /// Seeds all eligible roots without charging visits before metadata is read.
     fn seed(
         trees: &[TreeKey],
+        roots: &[PartitionKey],
         max_internal: u32,
         candidates: GlobalCandidatePool,
         prefetched_root_header: Option<PartitionHeader>,
     ) -> Result<Self> {
         Ok(Self {
-            frontier: Frontier::seed(trees, max_internal)?,
+            frontier: Frontier::seed(trees, roots, max_internal)?,
             visited_partitions: 0,
             candidates,
             visited_leaf_entries: 0,
             prefetched_root_header,
-            prefetched_roots: VecDeque::new(),
             eligible_scratch: Vec::new(),
             sub_batch_credits: SubBatchLeafCredits::new(trees.len()),
             _on_leaf: Default::default(),
@@ -501,7 +496,7 @@ impl Traversal<'_> {
                 self.expand_fallback_parents(txn, context, remaining, coop)
                     .await?;
             }
-            let Some(kind) = self.frontier.next_batch(remaining, &mut entries)? else {
+            let Some(batch) = self.frontier.next_batch(remaining, &mut entries)? else {
                 break;
             };
             if self.visited_partitions > 0 {
@@ -510,15 +505,8 @@ impl Traversal<'_> {
             } else {
                 context.execution.checkpoint()?;
             }
-            match kind {
-                BatchKind::Roots => {
-                    self.visit_roots(txn, context, &entries, coop).await?;
-                }
-                BatchKind::Beam { allow_early_stop } => {
-                    self.visit_beam(txn, context, &entries, allow_early_stop, coop)
-                        .await?;
-                }
-            }
+            self.visit_batch(txn, context, &entries, batch.allow_early_stop, coop)
+                .await?;
         }
         Ok(())
     }
@@ -821,9 +809,9 @@ impl Traversal<'_> {
             .await
     }
 
-    /// Loads and visits a funded non-root slice (1 or more entries) through
-    /// the unified metadata wave loader without changing visitation order.
-    async fn visit_beam<T: ReadOps>(
+    /// Loads and visits a funded slice (1 or more root or non-root entries)
+    /// through the unified metadata wave loader without changing visitation order.
+    async fn visit_batch<T: ReadOps>(
         &mut self,
         txn: &mut ReadLogicalTxn<'_, T>,
         context: &VisitContext<'_>,
@@ -831,7 +819,10 @@ impl Traversal<'_> {
         allow_early_stop: bool,
         coop: &mut CoopBudget,
     ) -> Result<()> {
-        let mut metadata = fetch_metadata_wave(txn, context, entries, None)
+        let prefetched_header = (entries[0].is_root() && entries[0].tree == 0)
+            .then(|| self.prefetched_root_header.take())
+            .flatten();
+        let mut metadata = fetch_metadata_wave(txn, context, entries, prefetched_header)
             .await?
             .into_iter()
             .enumerate()
@@ -895,74 +886,6 @@ impl Traversal<'_> {
             }
         }
         Ok(())
-    }
-
-    /// Loads and visits one or more guaranteed-funded roots through the unified
-    /// metadata wave loader, pausing and requeuing trailing roots immediately
-    /// if any root is `DrainingSplit` so injected root-split targets always
-    /// execute ahead of later trees without re-reading trailing root metadata.
-    async fn visit_roots<T: ReadOps>(
-        &mut self,
-        txn: &mut ReadLogicalTxn<'_, T>,
-        context: &VisitContext<'_>,
-        entries: &[FrontierEntry],
-        coop: &mut CoopBudget,
-    ) -> Result<()> {
-        let already_prefetched = entries
-            .iter()
-            .zip(self.prefetched_roots.iter())
-            .take_while(|(entry, (tree, _))| entry.tree == *tree)
-            .count();
-        let to_fetch = &entries[already_prefetched..];
-        debug_assert!(to_fetch.is_empty() || already_prefetched == self.prefetched_roots.len());
-        let mut fetched = if to_fetch.is_empty() {
-            Vec::new().into_iter()
-        } else {
-            let prefetched_header = (to_fetch[0].tree == 0)
-                .then(|| self.prefetched_root_header.take())
-                .flatten();
-            fetch_metadata_wave(txn, context, to_fetch, prefetched_header)
-                .await?
-                .into_iter()
-        };
-
-        let mut prepared = Vec::with_capacity(entries.len());
-        for (idx, &entry) in entries.iter().enumerate() {
-            if idx > 0 {
-                coop.consume(256, &|| context.execution.checkpoint())
-                    .await?;
-            }
-            let header = if idx < already_prefetched {
-                self.prefetched_roots
-                    .pop_front()
-                    .filter(|(tree, _)| *tree == entry.tree)
-                    .ok_or_else(|| Error::new(ErrorKind::Backend))?
-                    .1?
-            } else {
-                fetched
-                    .next()
-                    .ok_or_else(|| Error::new(ErrorKind::Backend))??
-            };
-            let is_draining = header.state() == PartitionState::DrainingSplit;
-            if is_draining && idx + 1 < entries.len() {
-                // Requeue trailing roots BEFORE `prepare` injects this root's
-                // split targets so targets sit strictly ahead of later trees,
-                // and retain any unconsumed newly fetched metadata.
-                self.frontier.requeue_roots(&entries[idx + 1..]);
-                let fetched_start = (idx + 1).max(already_prefetched);
-                for (trailing, meta) in entries[fetched_start..].iter().zip(&mut fetched) {
-                    self.prefetched_roots.push_back((trailing.tree, meta));
-                }
-            }
-            if let Some(visit) = self.prepare_visit(context, entry, header)? {
-                prepared.push(visit);
-            }
-            if is_draining {
-                break;
-            }
-        }
-        self.execute_prepared_wave(txn, context, prepared, coop)
-            .await
     }
 
     /// Consumes complete bodies in the original deterministic traversal order.

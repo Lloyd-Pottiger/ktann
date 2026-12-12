@@ -13,8 +13,8 @@ use ktann::storage::backend::{
 };
 use ktann::storage::keys::{self, KeyRange, LogicalKey, TreeKey};
 use ktann::storage::values::{
-    ChildEntry, IndexManifest, PartitionCentroid, PartitionHeader, PartitionTransition,
-    PersistentValue, StoredHeader, TreeManifest,
+    ChildEntry, IndexManifest, PartitionHeader, PartitionTransition, PersistentValue, StoredHeader,
+    TreeManifest,
 };
 use ktann::storage::{ReadLogicalTxn, WriteLogicalTxn, tree_manifest};
 
@@ -180,7 +180,6 @@ async fn first_insert_creates_the_tree_and_routes_to_the_empty_root() {
             .expect("read manifest")
             .expect("tree exists");
     assert_eq!(directory.root(), pk(1));
-    assert_eq!(directory.partition_key_high_water(), pk(1));
 }
 
 #[tokio::test]
@@ -1120,11 +1119,10 @@ async fn allocation_exhaustion_is_stable_and_the_tree_stays_routable() {
     {
         let mut txn = write_txn(&backend, &manifest).await;
         txn.put(
-            LogicalKey::TreeManifest {
-                index: id(7),
-                tree_key: key.clone(),
-            },
-            PersistentValue::TreeManifest(TreeManifest::new(pk(u64::MAX))),
+            LogicalKey::PartitionKeyAllocator(id(7)),
+            PersistentValue::PartitionKeyAllocator(
+                ktann::storage::values::PartitionKeyAllocator::new(pk(u64::MAX)),
+            ),
         )
         .await
         .expect("raise high water");
@@ -1133,7 +1131,7 @@ async fn allocation_exhaustion_is_stable_and_the_tree_stays_routable() {
 
     // Topology growth cannot allocate another Partition Key and fails closed.
     let mut txn = write_txn(&backend, &manifest).await;
-    let error = tree_manifest::reserve_partition_keys(&mut txn, &key, 1)
+    let error = tree_manifest::reserve_partition_keys(&mut txn, 1)
         .await
         .expect_err("space exhausted");
     assert_eq!(error.kind(), ErrorKind::IdExhausted);
@@ -1155,24 +1153,44 @@ async fn a_drain_redirect_survives_edges_moved_to_different_parents() {
     create_committed_tree(&backend, &manifest, &key).await;
 
     // Two splits drain concurrently at adjacent levels: leaf PK 3 drains into
-    // PK 4 and PK 5, and the root PK 1 drains into PK 8 and PK 9. The root's
-    // drain has already moved the source edge (to PK 3) into PK 8 while the
-    // redirect target's edge (to PK 4) still sits in PK 1 — exactly the
-    // edge-separated window ADR 0014 permits. The redirect must validate the
-    // source's DrainingSplit slot, not a stale parent edge.
+    // PK 4 and PK 5, and level-2 internal PK 1 drains into PK 8 and PK 9 under
+    // level-3 Ready root PK 10. PK 1's drain has already moved the source edge
+    // (to PK 3) into PK 8 while the redirect target's edge (to PK 4) still sits
+    // in PK 1 — exactly the edge-separated window ADR 0014 permits. The redirect
+    // must validate the target's ReceivingSplit header without locking PK 3.
     let index = id(7);
     let mut values = vec![
         (
+            LogicalKey::TreeManifest {
+                index,
+                tree_key: key.clone(),
+            },
+            PersistentValue::TreeManifest(TreeManifest::new(pk(10))),
+        ),
+        (
+            header_key_at(&key, pk(10)),
+            PersistentValue::PartitionHeader(ktann::storage::values::StoredHeader::from(
+                PartitionHeader::new(3, 3, 1, None, PartitionTransition::Ready).unwrap(),
+            )),
+        ),
+        (edge_key_at(&key, pk(10), pk(1)), edge(0.0)),
+        (edge_key_at(&key, pk(10), pk(8)), edge(0.0)),
+        (edge_key_at(&key, pk(10), pk(9)), edge(10.0)),
+        (
             header_key_at(&key, pk(1)),
-            header_with(
-                pk(1),
-                2,
-                3,
-                PartitionTransition::DrainingSplit {
-                    left: pk(8),
-                    right: pk(9),
-                },
-            ),
+            PersistentValue::PartitionHeader(ktann::storage::values::StoredHeader::from(
+                PartitionHeader::new(
+                    2,
+                    3,
+                    1,
+                    Some(pk(10)),
+                    PartitionTransition::DrainingSplit {
+                        left: pk(8),
+                        right: pk(9),
+                    },
+                )
+                .unwrap(),
+            )),
         ),
         (
             header_key_at(&key, pk(8)),
@@ -1217,20 +1235,24 @@ async fn a_drain_redirect_survives_edges_moved_to_different_parents() {
         ));
     }
     values.push((
-        LogicalKey::Centroid {
+        LogicalKey::LeafCenter {
             index,
             tree_key: key.clone(),
             partition: pk(4),
         },
-        PersistentValue::PartitionCentroid(PartitionCentroid::new(&[0.1]).unwrap()),
+        PersistentValue::LeafCenter(
+            ktann::storage::values::LeafCenterValue::quantize(&[0.1]).unwrap(),
+        ),
     ));
     values.push((
-        LogicalKey::Centroid {
+        LogicalKey::LeafCenter {
             index,
             tree_key: key.clone(),
             partition: pk(5),
         },
-        PersistentValue::PartitionCentroid(PartitionCentroid::new(&[9.9]).unwrap()),
+        PersistentValue::LeafCenter(
+            ktann::storage::values::LeafCenterValue::quantize(&[9.9]).unwrap(),
+        ),
     ));
     // The draining root's remaining edges, plus the moved pair.
     values.push((edge_key_at(&key, pk(1), pk(4)), edge(0.2)));

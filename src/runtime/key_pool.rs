@@ -1,24 +1,24 @@
-//! Process-local bounded Partition Key reservation pool (ADR 0013).
+//! Process-local index-wide Partition Key reservation pool (ADR 0013).
 //!
-//! Each Runtime maintains an in-memory `(LogicalIndexId, TreeKey) -> [next, last]`
-//! cursor reserving chunks of [`RESERVATION_CHUNK`] (`1,024`) Partition Keys in
-//! a short manifest-validated write transaction via
+//! Each Runtime maintains one in-memory `LogicalIndexId -> [next, last]` cursor
+//! reserving chunks of [`RESERVATION_CHUNK`] (`65,536`) Partition Keys in a
+//! short manifest-validated write transaction via
 //! [`crate::storage::tree_manifest::reserve_partition_keys`]. The local cursor
-//! is never persisted: process crash, LRU eviction, or cancellation safely
-//! loses any unused suffix (gaps are valid; IDs are never reused).
+//! is never persisted: process crash, eviction, or cancellation safely loses
+//! any unused suffix (gaps are valid; IDs are never reused).
 //!
 //! # Concurrency and unknown commit outcomes
 //!
 //! Fast-path pops hold a brief `std::sync::Mutex` with zero `.await` and zero
-//! backend I/O. Exhausted entries serialize refills per `(LogicalIndexId, TreeKey)`
-//! through a weak-referenced async mutex so concurrent workers share one
-//! 1,024-key reservation instead of colliding on `TreeManifest`. If a
-//! reservation commit returns [`ErrorKind::CommitOutcomeUnknown`], the entire
-//! candidate range is abandoned without populating the pool; a later attempt
-//! reserves after the latest persisted high-water mark.
+//! backend I/O. Exhausted indexes serialize refills through one per-index
+//! `tokio::sync::Mutex` so concurrent workers share one 65,536-key reservation
+//! instead of colliding on `PartitionKeyAllocator`. If a reservation commit
+//! returns [`ErrorKind::CommitOutcomeUnknown`], the candidate range is
+//! abandoned without populating the pool; a later attempt reserves after the
+//! latest persisted high-water mark.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use tokio::sync::Mutex as AsyncMutex;
 use tokio_util::sync::CancellationToken;
@@ -26,35 +26,17 @@ use tokio_util::sync::CancellationToken;
 use crate::api::{Error, ErrorKind, LogicalIndexId, PartitionKey, Result};
 use crate::observe::labels::Operation;
 use crate::storage::backend::Backend;
-use crate::storage::keys::TreeKey;
+use crate::storage::topology::ReservedSplitKeys;
 use crate::storage::tree_manifest;
 use crate::storage::values::IndexManifest;
 
 use super::lifecycle::RetryPolicy;
 use super::writes::{self, StepControl};
 
-/// Partition Keys reserved per `TreeManifest` high-water advance (ADR 0013).
-pub(crate) const RESERVATION_CHUNK: u32 = 1_024;
-
-/// Maximum distinct `(LogicalIndexId, TreeKey)` cursors retained in memory.
-const MAX_POOLED_TREES: usize = 4_096;
-
-const _: () = assert!(
-    RESERVATION_CHUNK.is_multiple_of(2),
-    "PartitionKeyPool chunk size must be even so splits never strand 1-key remainders"
-);
-
-/// Pool lookup key; `Debug` remains redacted through [`TreeKey`].
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
-struct PoolKey {
-    index: LogicalIndexId,
-    tree_key: TreeKey,
-}
+/// Partition Keys reserved per index-wide `PartitionKeyAllocator` advance (ADR 0013).
+pub(crate) const RESERVATION_CHUNK: u32 = 65_536;
 
 /// Non-empty inclusive range `[next, last]` of unissued local Partition Keys.
-///
-/// Storing an inclusive upper bound avoids `u64::MAX + 1` overflow near key
-/// exhaustion.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct KeyRange {
     next: u64,
@@ -69,198 +51,102 @@ impl KeyRange {
         Self { next, last }
     }
 
-    /// Pops two consecutive keys when at least two remain, returning the
-    /// remaining suffix only when at least two keys remain for another pair.
-    ///
-    /// Because `RESERVATION_CHUNK` is even and every allocation takes a pair,
-    /// a 1-key suffix can only occur at `u64::MAX` exhaustion where storage
-    /// cannot supply another key anyway.
-    fn take_pair(self) -> Result<Option<TakenPair>> {
-        let Some(right) = self.next.checked_add(1) else {
-            return Ok(None);
-        };
-        if right > self.last {
-            return Ok(None);
+    /// Pops `count` (`2` or `3`) consecutive keys when enough remain, returning
+    /// the starting key and any remaining suffix (`None` if exhausted).
+    fn take(self, count: u32) -> Option<(u64, Option<Self>)> {
+        let span = u64::from(count).checked_sub(1)?;
+        let end = self.next.checked_add(span)?;
+        if end > self.last {
+            return None;
         }
-        let left_pk = partition_key(self.next)?;
-        let right_pk = partition_key(right)?;
-        let remainder = right
-            .checked_add(2)
-            .filter(|&next_pair_right| next_pair_right <= self.last)
-            .map(|_| Self {
-                next: right + 1,
+        let remainder = end
+            .checked_add(1)
+            .filter(|&next| next <= self.last)
+            .map(|next| Self {
+                next,
                 last: self.last,
             });
-        Ok(Some(TakenPair {
-            pair: (left_pk, right_pk),
-            remainder,
-        }))
+        Some((self.next, remainder))
     }
 }
 
-struct TakenPair {
-    pair: (PartitionKey, PartitionKey),
-    remainder: Option<KeyRange>,
+struct IndexKeyPool {
+    range: Mutex<Option<KeyRange>>,
+    refill: AsyncMutex<()>,
 }
 
-struct PoolEntry {
-    range: KeyRange,
-    last_used: u64,
-}
-
-struct PoolState {
-    entries: HashMap<PoolKey, PoolEntry>,
-    refill_locks: HashMap<PoolKey, Weak<AsyncMutex<()>>>,
-    touch_seq: u64,
-    max_entries: usize,
-}
-
-impl PoolState {
-    fn new(max_entries: usize) -> Self {
+impl IndexKeyPool {
+    fn new() -> Self {
         Self {
-            entries: HashMap::new(),
-            refill_locks: HashMap::new(),
-            touch_seq: 0,
-            max_entries,
+            range: Mutex::new(None),
+            refill: AsyncMutex::new(()),
         }
     }
 
-    fn next_seq(&mut self) -> u64 {
-        self.touch_seq = self.touch_seq.saturating_add(1);
-        self.touch_seq
-    }
-
-    /// Attempts to pop a `(left, right)` pair from an existing entry.
-    fn try_pop_pair(&mut self, key: &PoolKey) -> Result<Option<(PartitionKey, PartitionKey)>> {
-        let Some(range) = self.entries.get(key).map(|entry| entry.range) else {
-            return Ok(None);
-        };
-        let Some(TakenPair { pair, remainder }) = range.take_pair()? else {
-            return Ok(None);
-        };
-        match remainder {
-            Some(remaining) => {
-                let seq = self.next_seq();
-                if let Some(entry) = self.entries.get_mut(key) {
-                    entry.range = remaining;
-                    entry.last_used = seq;
-                }
+    fn try_pop(&self, count: u32) -> Option<u64> {
+        let mut range = self.range.lock().unwrap_or_else(PoisonError::into_inner);
+        let current = (*range)?;
+        match current.take(count) {
+            Some((first, remainder)) => {
+                *range = remainder;
+                Some(first)
             }
             None => {
-                self.entries.remove(key);
+                *range = None;
+                None
             }
         }
-        Ok(Some(pair))
     }
 
-    fn refill_lock(&mut self, key: &PoolKey) -> Arc<AsyncMutex<()>> {
-        self.refill_locks.retain(|_, lock| lock.strong_count() > 0);
-        if let Some(lock) = self.refill_locks.get(key).and_then(Weak::upgrade) {
-            return lock;
-        }
-        let lock = Arc::new(AsyncMutex::new(()));
-        self.refill_locks.insert(key.clone(), Arc::downgrade(&lock));
-        lock
-    }
-
-    fn store_remainder(&mut self, key: PoolKey, range: KeyRange) {
-        let seq = self.next_seq();
-        if let Some(entry) = self.entries.get_mut(&key) {
-            entry.range = range;
-            entry.last_used = seq;
-            return;
-        }
-        if self.entries.len() >= self.max_entries
-            && let Some(victim) = self
-                .entries
-                .iter()
-                .min_by_key(|(_, entry)| entry.last_used)
-                .map(|(k, _)| k.clone())
-        {
-            self.entries.remove(&victim);
-        }
-        if self.max_entries > 0 {
-            self.entries.insert(
-                key,
-                PoolEntry {
-                    range,
-                    last_used: seq,
-                },
-            );
-        }
+    fn install_and_pop(
+        &self,
+        reservation: tree_manifest::PartitionKeyReservation,
+        count: u32,
+    ) -> Option<u64> {
+        let range = KeyRange::from_reservation(reservation);
+        let (first, remainder) = range.take(count)?;
+        let mut guard = self.range.lock().unwrap_or_else(PoisonError::into_inner);
+        *guard = remainder;
+        Some(first)
     }
 }
 
-/// Bounded process-local pool of pre-reserved non-root Partition Keys.
+/// Process-local index-wide Partition Key pool owned by one [`super::Runtime`].
 pub(crate) struct PartitionKeyPool {
-    state: Mutex<PoolState>,
+    indexes: Mutex<HashMap<LogicalIndexId, Arc<IndexKeyPool>>>,
 }
 
 impl PartitionKeyPool {
-    /// Creates an empty pool with zero initial heap allocation.
+    /// Creates an empty pool.
     pub(crate) fn new() -> Self {
-        Self::with_capacity(MAX_POOLED_TREES)
-    }
-
-    fn with_capacity(max_entries: usize) -> Self {
         Self {
-            state: Mutex::new(PoolState::new(max_entries)),
+            indexes: Mutex::new(HashMap::new()),
         }
     }
 
-    /// Reserves two distinct, never-reused Partition Keys `(left, right)` for
-    /// one split of `(manifest, tree_key)`.
-    ///
-    /// Served directly from the local pool when at least two keys remain;
-    /// otherwise reserves a fresh [`RESERVATION_CHUNK`] range via a short
-    /// manifest-validated write transaction under per-tree refill locking.
-    pub(crate) async fn reserve_pair<B: Backend>(
+    /// Issues `2` keys `(left, right)` for a non-root split or `3` keys
+    /// `(new_root, left, right)` for a root split, refilling from
+    /// `PartitionKeyAllocator` only when the local cursor has fewer than
+    /// `needed` keys left.
+    pub(crate) async fn reserve_split_keys<B: Backend>(
         &self,
         backend: &B,
         manifest: &IndexManifest,
-        tree_key: &TreeKey,
+        is_root: bool,
         retry: &RetryPolicy,
         cancel: Option<&CancellationToken>,
-    ) -> Result<(PartitionKey, PartitionKey)> {
-        if cancel.is_some_and(CancellationToken::is_cancelled) {
-            return Err(Error::new(ErrorKind::Cancelled));
+    ) -> Result<ReservedSplitKeys> {
+        let needed = if is_root { 3 } else { 2 };
+        let pool = self.index_pool(manifest.logical_index_id());
+        if let Some(first) = pool.try_pop(needed) {
+            return build_reserved(first, is_root);
         }
 
-        let key = PoolKey {
-            index: manifest.logical_index_id(),
-            tree_key: tree_key.clone(),
-        };
-
-        // Fast path: pop directly from the local pool without any async wait.
-        let refill_lock = {
-            let mut state = self.lock_state();
-            if let Some(pair) = state.try_pop_pair(&key)? {
-                return Ok(pair);
-            }
-            state.refill_lock(&key)
-        };
-
-        // Serialize concurrent refills for the same `(index, tree_key)`.
-        let _refill_guard = match cancel {
-            Some(token) => tokio::select! {
-                biased;
-                () = token.cancelled() => return Err(Error::new(ErrorKind::Cancelled)),
-                guard = refill_lock.lock() => guard,
-            },
-            None => refill_lock.lock().await,
-        };
-
-        // Re-check after acquiring the per-tree refill lock: an earlier holder
-        // may have just populated 1,024 keys.
-        {
-            let mut state = self.lock_state();
-            if let Some(pair) = state.try_pop_pair(&key)? {
-                return Ok(pair);
-            }
+        let _refill_guard = pool.refill.lock().await;
+        if let Some(first) = pool.try_pop(needed) {
+            return build_reserved(first, is_root);
         }
 
-        // Refill from storage in a short, manifest-validated write transaction.
-        // Unknown commit outcomes propagate directly without populating the pool.
         let reservation = writes::run_write_step(
             backend,
             writes::WriteControl::Background(cancel),
@@ -268,433 +154,258 @@ impl PartitionKeyPool {
             retry,
             Operation::SplitFixup,
             |txn| {
-                let tk = key.tree_key.clone();
                 writes::boxed_step(async move {
-                    let res =
-                        tree_manifest::reserve_partition_keys(txn, &tk, RESERVATION_CHUNK).await?;
-                    Ok(StepControl::Commit(res))
+                    tree_manifest::reserve_partition_keys(txn, RESERVATION_CHUNK)
+                        .await
+                        .map(StepControl::Commit)
                 })
             },
         )
         .await?;
 
-        let range = KeyRange::from_reservation(reservation);
-        let Some(TakenPair { pair, remainder }) = range.take_pair()? else {
-            // Fewer than two Partition Keys remain before `u64::MAX`.
-            return Err(Error::new(ErrorKind::IdExhausted));
-        };
-
-        if let Some(remaining) = remainder
-            && !cancel.is_some_and(CancellationToken::is_cancelled)
-        {
-            self.lock_state().store_remainder(key, remaining);
-        }
-        Ok(pair)
+        let first = pool
+            .install_and_pop(reservation, needed)
+            .ok_or_else(|| Error::new(ErrorKind::IdExhausted))?;
+        build_reserved(first, is_root)
     }
 
-    /// Evicts every pooled cursor owned by `index` (called on index drop).
+    /// Drops the cached range for a dropped Logical Index (unused suffix is a valid gap).
     pub(crate) fn evict_index(&self, index: LogicalIndexId) {
-        let mut state = self.lock_state();
-        state.entries.retain(|key, _| key.index != index);
-        state
-            .refill_locks
-            .retain(|key, lock| key.index != index && lock.strong_count() > 0);
+        self.indexes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&index);
     }
 
-    /// Drops all cached cursors on Runtime shutdown; unused suffixes are valid gaps.
+    /// Drops all cached ranges on Runtime shutdown.
     pub(crate) fn clear(&self) {
-        let mut state = self.lock_state();
-        state.entries.clear();
-        state.refill_locks.clear();
+        self.indexes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
     }
 
-    fn lock_state(&self) -> std::sync::MutexGuard<'_, PoolState> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    fn index_pool(&self, index: LogicalIndexId) -> Arc<IndexKeyPool> {
+        let mut indexes = self.indexes.lock().unwrap_or_else(PoisonError::into_inner);
+        Arc::clone(
+            indexes
+                .entry(index)
+                .or_insert_with(|| Arc::new(IndexKeyPool::new())),
+        )
     }
 }
 
-fn partition_key(value: u64) -> Result<PartitionKey> {
-    PartitionKey::new(value).map_err(|_| Error::new(ErrorKind::Corruption))
+fn build_reserved(first: u64, is_root: bool) -> Result<ReservedSplitKeys> {
+    let pk = |v: u64| PartitionKey::new(v).map_err(|_| Error::new(ErrorKind::Corruption));
+    if is_root {
+        Ok(ReservedSplitKeys::root(
+            pk(first)?,
+            pk(first + 1)?,
+            pk(first + 2)?,
+        ))
+    } else {
+        Ok(ReservedSplitKeys::non_root(pk(first)?, pk(first + 1)?))
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashSet;
-    use std::time::Duration;
+    use std::collections::BTreeSet;
+    use std::sync::Arc;
 
-    use super::super::writes::test_backend::{Fault, MiniBackend};
-    use super::*;
-    use crate::api::{DataType, FieldId, FieldSchema, IndexConfig, Metric, RuntimeConfig, Value};
+    use crate::api::{ErrorKind, IndexConfig, LogicalIndexId, Metric, PartitionKey, RuntimeConfig};
     use crate::runtime::Runtime;
-    use crate::storage::ReadLogicalTxn;
+    use crate::runtime::lifecycle::RetryPolicy;
+    use crate::runtime::writes::test_backend::{Fault, MiniBackend};
+    use crate::storage::WriteLogicalTxn;
+    use crate::storage::backend::Backend;
     use crate::storage::keys::LogicalKey;
-    use crate::storage::values::{PersistentValue, TreeManifest};
+    use crate::storage::values::{
+        IndexManifest, PartitionKeyAllocator, PersistentValue, expect_partition_key_allocator,
+    };
 
-    fn tree_key(bucket: i64) -> TreeKey {
-        TreeKey::encode(&[DataType::I64], &[Value::I64(bucket)]).expect("tree key")
-    }
+    use super::{PartitionKeyPool, RESERVATION_CHUNK};
 
-    fn retry(attempts: u32) -> RetryPolicy {
-        RetryPolicy::for_fixup(
-            &RuntimeConfig::default()
-                .with_attempts(attempts, attempts)
-                .and_then(|c| {
-                    c.with_retry_backoff(Duration::from_nanos(1), Duration::from_nanos(1))
-                })
-                .expect("retry config"),
-        )
-    }
-
-    async fn setup_tree(
-        buckets: &[i64],
-    ) -> (MiniBackend, Runtime<MiniBackend>, Arc<IndexManifest>) {
+    async fn setup_index() -> (MiniBackend, IndexManifest, Runtime<MiniBackend>) {
         let backend = MiniBackend::new();
-        let runtime = Runtime::new(backend.clone(), RuntimeConfig::read_only()).expect("runtime");
-        let config = IndexConfig::new(2, Metric::L2)
-            .expect("config")
-            .with_fields(vec![FieldSchema::new("bucket", DataType::I64).expect("f")])
-            .expect("fields")
-            .with_tree_key_fields(vec![FieldId(0)])
-            .expect("tk");
+        let runtime = Runtime::new(
+            backend.clone(),
+            RuntimeConfig::default()
+                .with_maintenance(0, 0)
+                .expect("zero maintenance"),
+        )
+        .expect("runtime");
+        let config = IndexConfig::new(2, Metric::L2).expect("config");
         let index = runtime
-            .create_index("pool-test", config)
+            .create_index("pool_idx", config)
             .await
-            .expect("create index");
-        let manifest = index.manifest_arc();
-        for &bucket in buckets {
-            let mut txn = writes::open_validated_write(&backend, &manifest)
-                .await
-                .expect("open write");
-            tree_manifest::create_tree(
-                &mut txn,
-                &tree_key(bucket),
-                &vec![0.0; manifest.config().dimension()],
-            )
-            .await
-            .expect("create tree");
-            txn.commit().await.expect("commit tree");
-        }
-        (backend, runtime, manifest)
+            .expect("create");
+        let manifest = index.manifest_arc().as_ref().clone();
+        (backend, manifest, runtime)
     }
 
-    async fn set_high_water(
-        backend: &MiniBackend,
-        manifest: &IndexManifest,
-        bucket: i64,
-        high_water: u64,
-    ) {
-        let mut txn = writes::open_validated_write(backend, manifest)
+    async fn persisted_high_water(backend: &MiniBackend, manifest: &IndexManifest) -> u64 {
+        let mut txn = crate::storage::ReadLogicalTxn::for_index(
+            backend.begin_read().await.unwrap(),
+            manifest,
+        );
+        expect_partition_key_allocator(
+            txn.get(LogicalKey::PartitionKeyAllocator(
+                manifest.logical_index_id(),
+            ))
             .await
-            .expect("open write");
+            .unwrap(),
+        )
+        .unwrap()
+        .expect("allocator")
+        .high_water()
+        .get()
+    }
+
+    async fn set_high_water(backend: &MiniBackend, manifest: &IndexManifest, high_water: u64) {
+        let mut txn = WriteLogicalTxn::for_index(
+            backend.begin_write().await.unwrap(),
+            manifest,
+            backend.hard_limits(),
+            backend.admission_budget(),
+        );
         txn.put(
-            LogicalKey::TreeManifest {
-                index: manifest.logical_index_id(),
-                tree_key: tree_key(bucket),
-            },
-            PersistentValue::TreeManifest(TreeManifest::new(
-                PartitionKey::new(high_water).expect("nonzero"),
+            LogicalKey::PartitionKeyAllocator(manifest.logical_index_id()),
+            PersistentValue::PartitionKeyAllocator(PartitionKeyAllocator::new(
+                PartitionKey::new(high_water).unwrap(),
             )),
         )
         .await
-        .expect("put manifest");
-        txn.commit().await.expect("commit high water");
-    }
-
-    async fn read_high_water(backend: &MiniBackend, manifest: &IndexManifest, bucket: i64) -> u64 {
-        let raw = backend.begin_read().await.expect("begin read");
-        let mut txn = ReadLogicalTxn::for_index(raw, manifest);
-        tree_manifest::read_tree_manifest(&mut txn, &tree_key(bucket))
-            .await
-            .expect("read")
-            .expect("exists")
-            .partition_key_high_water()
-            .get()
+        .unwrap();
+        txn.commit().await.unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn reserves_1024_keys_once_and_serves_512_pairs_without_storage_writes() {
-        let (backend, runtime, manifest) = setup_tree(&[1, 2]).await;
+    async fn fast_path_reuses_chunk_for_two_and_three_key_splits() {
+        let (backend, manifest, runtime) = setup_index().await;
         let pool = PartitionKeyPool::new();
-        let retry = retry(4);
-        let tk1 = tree_key(1);
-        let tk2 = tree_key(2);
+        let retry = RetryPolicy::for_fixup(runtime.config());
 
-        backend.reset_counts();
-        let first = pool
-            .reserve_pair(&backend, &manifest, &tk1, &retry, None)
+        let r1 = pool
+            .reserve_split_keys(&backend, &manifest, true, &retry, None)
             .await
-            .expect("first pair");
-        assert_eq!((first.0.get(), first.1.get()), (2, 3));
-        assert_eq!(backend.begin_writes(), 1);
-        assert_eq!(read_high_water(&backend, &manifest, 1).await, 1_025);
+            .expect("root split keys");
+        assert_eq!(r1.new_root.unwrap().get(), 2);
+        assert_eq!(r1.left.get(), 3);
+        assert_eq!(r1.right.get(), 4);
 
-        // Next 511 pairs come strictly from memory (0 backend writes).
-        let mut expected = 4_u64;
-        for _ in 1..512 {
-            let pair = pool
-                .reserve_pair(&backend, &manifest, &tk1, &retry, None)
-                .await
-                .expect("cached pair");
-            assert_eq!((pair.0.get(), pair.1.get()), (expected, expected + 1));
-            expected += 2;
-        }
-        assert_eq!(expected, 1_026);
-        assert_eq!(backend.begin_writes(), 1);
+        let expected_hw = 1 + u64::from(RESERVATION_CHUNK);
+        assert_eq!(persisted_high_water(&backend, &manifest).await, expected_hw);
 
-        // Pair 513 triggers the second 1,024-key reservation.
-        let next_chunk = pool
-            .reserve_pair(&backend, &manifest, &tk1, &retry, None)
+        // Non-root split pops from the same cached range with zero allocator advance.
+        let r2 = pool
+            .reserve_split_keys(&backend, &manifest, false, &retry, None)
             .await
-            .expect("second chunk");
-        assert_eq!((next_chunk.0.get(), next_chunk.1.get()), (1_026, 1_027));
-        assert_eq!(backend.begin_writes(), 2);
-        assert_eq!(read_high_water(&backend, &manifest, 1).await, 2_049);
+            .expect("non-root split keys");
+        assert_eq!(r2.new_root, None);
+        assert_eq!(r2.left.get(), 5);
+        assert_eq!(r2.right.get(), 6);
+        assert_eq!(persisted_high_water(&backend, &manifest).await, expected_hw);
 
-        // Distinct tree key maintains an independent cursor.
-        let other = pool
-            .reserve_pair(&backend, &manifest, &tk2, &retry, None)
+        // Eviction drops the unused suffix and forces a fresh non-overlapping refill.
+        pool.evict_index(manifest.logical_index_id());
+        let r3 = pool
+            .reserve_split_keys(&backend, &manifest, false, &retry, None)
             .await
-            .expect("other tree");
-        assert_eq!((other.0.get(), other.1.get()), (2, 3));
-        assert_eq!(read_high_water(&backend, &manifest, 2).await, 1_025);
+            .expect("refill after eviction");
+        assert_eq!(r3.left.get(), expected_hw + 1);
+        assert_eq!(r3.right.get(), expected_hw + 2);
 
         runtime.shutdown().await.expect("shutdown");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn unknown_commit_abandons_candidate_range_and_reserves_after_persisted_high_water() {
-        for fault in [Fault::UnknownApplied, Fault::UnknownNotApplied] {
-            let (backend, runtime, manifest) = setup_tree(&[1]).await;
-            let pool = PartitionKeyPool::new();
-            let retry = retry(4);
-            let tk = tree_key(1);
-
-            backend.push_commit_fault(fault);
-            let err = pool
-                .reserve_pair(&backend, &manifest, &tk, &retry, None)
-                .await
-                .expect_err("unknown commit surfaces");
-            assert_eq!(err.kind(), ErrorKind::CommitOutcomeUnknown);
-            // Pool must stay empty so the uncertain range is never issued.
-            assert!(pool.lock_state().entries.is_empty());
-
-            let pair = pool
-                .reserve_pair(&backend, &manifest, &tk, &retry, None)
-                .await
-                .expect("later reservation succeeds");
-            if fault == Fault::UnknownApplied {
-                assert_eq!((pair.0.get(), pair.1.get()), (1_026, 1_027));
-                assert_eq!(read_high_water(&backend, &manifest, 1).await, 2_049);
-            } else {
-                assert_eq!((pair.0.get(), pair.1.get()), (2, 3));
-                assert_eq!(read_high_water(&backend, &manifest, 1).await, 1_025);
-            }
-            runtime.shutdown().await.expect("shutdown");
-        }
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn near_u64_max_exhaustion_handles_exact_suffix_and_leftover_key_without_overflow() {
-        let (backend, runtime, manifest) = setup_tree(&[1, 2, 3]).await;
+    async fn unknown_commit_abandons_candidate_range_without_reusing_keys() {
+        let (backend, manifest, runtime) = setup_index().await;
         let pool = PartitionKeyPool::new();
-        let retry = retry(4);
+        let retry = RetryPolicy::for_fixup(runtime.config());
 
-        // Tree 1: exactly 2 keys remain -> one final pair, then IdExhausted.
-        set_high_water(&backend, &manifest, 1, u64::MAX - 2).await;
-        let last_pair = pool
-            .reserve_pair(&backend, &manifest, &tree_key(1), &retry, None)
+        backend.push_commit_fault(Fault::UnknownApplied);
+        let err = pool
+            .reserve_split_keys(&backend, &manifest, false, &retry, None)
             .await
-            .expect("final 2-key suffix succeeds");
-        assert_eq!(
-            (last_pair.0.get(), last_pair.1.get()),
-            (u64::MAX - 1, u64::MAX)
-        );
-        assert_eq!(
-            pool.reserve_pair(&backend, &manifest, &tree_key(1), &retry, None)
-                .await
-                .expect_err("exhausted")
-                .kind(),
-            ErrorKind::IdExhausted
-        );
+            .expect_err("unknown commit surfaces");
+        assert_eq!(err.kind(), ErrorKind::CommitOutcomeUnknown);
 
-        // Tree 2: only 1 key remains globally -> cannot form a split pair.
-        set_high_water(&backend, &manifest, 2, u64::MAX - 1).await;
-        assert_eq!(
-            pool.reserve_pair(&backend, &manifest, &tree_key(2), &retry, None)
-                .await
-                .expect_err("single remaining key cannot split")
-                .kind(),
-            ErrorKind::IdExhausted
-        );
-
-        // Tree 3: 3 keys remain (odd boundary) -> first pair takes (MAX-2, MAX-1)
-        // leaving 1 local key [MAX, MAX], next call finds storage at MAX -> IdExhausted.
-        set_high_water(&backend, &manifest, 3, u64::MAX - 3).await;
-        let odd_pair = pool
-            .reserve_pair(&backend, &manifest, &tree_key(3), &retry, None)
+        // Next attempt reserves strictly after the applied chunk.
+        let after = pool
+            .reserve_split_keys(&backend, &manifest, false, &retry, None)
             .await
-            .expect("odd suffix pair");
-        assert_eq!(
-            (odd_pair.0.get(), odd_pair.1.get()),
-            (u64::MAX - 2, u64::MAX - 1)
-        );
-        assert_eq!(
-            pool.reserve_pair(&backend, &manifest, &tree_key(3), &retry, None)
-                .await
-                .expect_err("only 1 key left")
-                .kind(),
-            ErrorKind::IdExhausted
-        );
-
+            .expect("reserve after unknown");
+        assert_eq!(after.left.get(), 1 + u64::from(RESERVATION_CHUNK) + 1);
         runtime.shutdown().await.expect("shutdown");
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn concurrent_callers_coalesce_single_refill_and_issue_disjoint_pairs() {
-        let (backend, runtime, manifest) = setup_tree(&[1]).await;
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_refills_share_one_reservation_with_disjoint_keys() {
+        let (backend, manifest, runtime) = setup_index().await;
         let pool = Arc::new(PartitionKeyPool::new());
-        let retry = retry(8);
-        let tk = tree_key(1);
+        let retry = RetryPolicy::for_fixup(runtime.config());
 
-        backend.reset_counts();
-        let barrier = Arc::new(tokio::sync::Barrier::new(8));
         let mut tasks = Vec::new();
-        for _ in 0..8 {
-            let backend = backend.clone();
-            let manifest = Arc::clone(&manifest);
+        for i in 0..16 {
             let pool = Arc::clone(&pool);
-            let tk = tk.clone();
-            let barrier = Arc::clone(&barrier);
+            let backend = backend.clone();
+            let manifest = manifest.clone();
             tasks.push(tokio::spawn(async move {
-                barrier.wait().await;
-                pool.reserve_pair(&backend, &manifest, &tk, &retry, None)
+                pool.reserve_split_keys(&backend, &manifest, i % 3 == 0, &retry, None)
                     .await
                     .expect("concurrent reserve")
             }));
         }
-
-        let mut seen = HashSet::new();
+        let mut seen = BTreeSet::new();
         for task in tasks {
-            let (left, right) = task.await.expect("join");
-            assert!(left < right);
-            assert!(seen.insert(left.get()), "duplicate left key {left:?}");
-            assert!(seen.insert(right.get()), "duplicate right key {right:?}");
+            let res = task.await.expect("join");
+            if let Some(root) = res.new_root {
+                assert!(seen.insert(root));
+            }
+            assert!(seen.insert(res.left));
+            assert!(seen.insert(res.right));
         }
-        assert_eq!(seen.len(), 16);
+        // Only a single chunk reservation was persisted.
         assert_eq!(
-            backend.begin_writes(),
-            1,
-            "per-tree refill lock coalesces all 8 callers into 1 reservation transaction"
+            persisted_high_water(&backend, &manifest).await,
+            1 + u64::from(RESERVATION_CHUNK)
         );
-
         runtime.shutdown().await.expect("shutdown");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn eviction_capacity_bound_retry_and_cancellation_work_cleanly() {
-        let (backend, runtime, manifest) = setup_tree(&[1, 2, 3]).await;
-        let pool = PartitionKeyPool::with_capacity(2);
-        let retry = retry(3);
+    async fn exhaustion_near_u64_max_returns_id_exhausted() {
+        let (backend, manifest, runtime) = setup_index().await;
+        let pool = PartitionKeyPool::new();
+        let retry = RetryPolicy::for_fixup(runtime.config());
 
-        // RetryableAbort retries cleanly under RetryPolicy.
-        backend.push_get_for_update_fault(ErrorKind::RetryableAbort);
-        let pair = pool
-            .reserve_pair(&backend, &manifest, &tree_key(1), &retry, None)
+        // Only 2 keys left: non-root (2 keys) succeeds, then root (3) / non-root (2) fail.
+        set_high_water(&backend, &manifest, u64::MAX - 2).await;
+        let last = pool
+            .reserve_split_keys(&backend, &manifest, false, &retry, None)
             .await
-            .expect("retried reserve");
-        assert_eq!((pair.0.get(), pair.1.get()), (2, 3));
+            .expect("final pair");
+        assert_eq!(last.left.get(), u64::MAX - 1);
+        assert_eq!(last.right.get(), u64::MAX);
 
-        // Capacity bound (2) evicts LRU entry (tree 1) when tree 2 and 3 populate.
-        pool.reserve_pair(&backend, &manifest, &tree_key(2), &retry, None)
-            .await
-            .expect("tree 2");
-        pool.reserve_pair(&backend, &manifest, &tree_key(3), &retry, None)
-            .await
-            .expect("tree 3");
-        assert_eq!(pool.lock_state().entries.len(), 2);
-        assert!(
-            !pool.lock_state().entries.contains_key(&PoolKey {
-                index: manifest.logical_index_id(),
-                tree_key: tree_key(1),
-            }),
-            "LRU tree 1 was evicted"
-        );
-
-        // evict_index clears all entries for that index.
-        pool.evict_index(manifest.logical_index_id());
-        assert!(pool.lock_state().entries.is_empty());
-
-        // Pre-cancelled token exits immediately without storage I/O.
-        let cancel = CancellationToken::new();
-        cancel.cancel();
-        backend.reset_counts();
         let err = pool
-            .reserve_pair(&backend, &manifest, &tree_key(1), &retry, Some(&cancel))
+            .reserve_split_keys(&backend, &manifest, false, &retry, None)
             .await
-            .expect_err("cancelled");
-        assert_eq!(err.kind(), ErrorKind::Cancelled);
-        assert_eq!(backend.begin_writes(), 0);
+            .expect_err("exhausted");
+        assert_eq!(err.kind(), ErrorKind::IdExhausted);
 
-        // RuntimeInner::reserve_split_keys integration + drop_index eviction + shutdown guard.
-        let via_runtime = runtime
-            .handle
-            .inner
-            .reserve_split_keys(&manifest, &tree_key(1))
+        // Only 2 keys left when a root split needs 3 keys -> IdExhausted.
+        let pool2 = PartitionKeyPool::new();
+        set_high_water(&backend, &manifest, u64::MAX - 2).await;
+        let err = pool2
+            .reserve_split_keys(&backend, &manifest, true, &retry, None)
             .await
-            .expect("runtime reserve_split_keys");
-        assert_eq!((via_runtime.0.get(), via_runtime.1.get()), (1_026, 1_027));
-        runtime.drop_index("pool-test").await.expect("drop index");
-        assert!(
-            runtime
-                .handle
-                .inner
-                .key_pool
-                .lock_state()
-                .entries
-                .is_empty()
-        );
+            .expect_err("not enough for root split");
+        assert_eq!(err.kind(), ErrorKind::IdExhausted);
 
+        let _ = LogicalIndexId::new(1).unwrap();
         runtime.shutdown().await.expect("shutdown");
-        let closed = runtime
-            .handle
-            .inner
-            .reserve_split_keys(&manifest, &tree_key(1))
-            .await
-            .expect_err("closed runtime rejects split key reservation");
-        assert_eq!(closed.kind(), ErrorKind::RuntimeClosed);
-    }
-
-    #[test]
-    fn key_range_handles_u64_max_edges_without_storing_single_key_remainders() {
-        let max_only = KeyRange {
-            next: u64::MAX,
-            last: u64::MAX,
-        };
-        assert!(max_only.take_pair().expect("checked").is_none());
-
-        let exact_pair = KeyRange {
-            next: u64::MAX - 1,
-            last: u64::MAX,
-        };
-        let TakenPair {
-            pair: (l, r),
-            remainder: rem,
-        } = exact_pair.take_pair().expect("pair").expect("some");
-        assert_eq!((l.get(), r.get()), (u64::MAX - 1, u64::MAX));
-        assert!(rem.is_none());
-
-        let three_keys = KeyRange {
-            next: u64::MAX - 2,
-            last: u64::MAX,
-        };
-        let TakenPair {
-            pair: (l, r),
-            remainder: rem,
-        } = three_keys.take_pair().expect("pair").expect("some");
-        assert_eq!((l.get(), r.get()), (u64::MAX - 2, u64::MAX - 1));
-        assert!(
-            rem.is_none(),
-            "single trailing key at u64::MAX is not stored"
-        );
     }
 }

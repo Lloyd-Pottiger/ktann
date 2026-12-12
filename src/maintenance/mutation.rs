@@ -95,6 +95,7 @@ pub(crate) async fn mutate<B: Backend>(
         .local_graph()
         .map(|_| context.write_routing_control());
     let cache = context.partition_cache();
+    let root_hints = context.root_hints_arc();
     let backend = context.backend();
     writes::run_write_step(
         backend.as_ref(),
@@ -110,6 +111,7 @@ pub(crate) async fn mutate<B: Backend>(
                 &prepared,
                 write_beam_size,
                 &cache,
+                &root_hints,
                 routing_control.as_ref(),
             ))
         },
@@ -134,6 +136,10 @@ struct HoistedLocations {
 }
 
 /// Applies every mutation in input order inside the attempt transaction.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "foreground mutation attempt binds transaction, kernel, request slice, prepared records, beam, cache, root hints, and graph control"
+)]
 async fn apply_all<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
     kernel: &VectorKernel,
@@ -141,6 +147,7 @@ async fn apply_all<T: WriteTxn>(
     prepared: &[Option<PreparedRecord>],
     write_beam_size: u32,
     cache: &crate::search::cache::PartitionCache,
+    root_hints: &crate::runtime::root_hints::RootHintCache,
     control: Option<&crate::runtime::routing_graph::RoutingExecution<'_>>,
 ) -> Result<writes::StepControl<MutationReport>> {
     debug_assert_eq!(mutations.len(), prepared.len());
@@ -156,13 +163,22 @@ async fn apply_all<T: WriteTxn>(
     // Grouped tree descent per distinct Tree Key (without issuing a separate
     // per-tree validation RTT yet).
     let routing_timer = metrics::mutation_stage_started(MutationStage::Routing);
-    let (routed_groups, targets) =
-        match route_all(txn, kernel, prepared, write_beam_size, cache, control).await? {
-            RouteAll::Routed { groups, targets } => (groups, targets),
-            // Routing queued no writes (except possibly lazy tree creation which
-            // rolls back with the attempt); retry under the shared bounded policy.
-            RouteAll::NoReadyMergeTarget => return Ok(writes::StepControl::Retry),
-        };
+    let (routed_groups, targets) = match route_all(
+        txn,
+        kernel,
+        prepared,
+        write_beam_size,
+        cache,
+        root_hints,
+        control,
+    )
+    .await?
+    {
+        RouteAll::Routed { groups, targets } => (groups, targets),
+        // Routing queued no writes (except possibly lazy tree creation which
+        // rolls back with the attempt); retry under the shared bounded policy.
+        RouteAll::NoReadyMergeTarget => return Ok(writes::StepControl::Retry),
+    };
     drop(routing_timer);
 
     // One combined snapshot read of ALL route validation keys
@@ -348,6 +364,7 @@ async fn route_all<'a, T: WriteTxn>(
     prepared: &'a [Option<PreparedRecord>],
     write_beam_size: u32,
     cache: &crate::search::cache::PartitionCache,
+    root_hints: &crate::runtime::root_hints::RootHintCache,
     control: Option<&crate::runtime::routing_graph::RoutingExecution<'_>>,
 ) -> Result<RouteAll<'a>> {
     let mut targets: Vec<Option<RecordLocation>> = vec![None; prepared.len()];
@@ -367,13 +384,18 @@ async fn route_all<'a, T: WriteTxn>(
             }
         }
     }
+    let index = txn.require_manifest()?.logical_index_id();
+    let hints: Vec<crate::api::PartitionKey> = groups
+        .iter()
+        .map(|group| root_hints.get(index, group.tree_key))
+        .collect();
     if groups.len() > 1 {
-        let index = txn.require_manifest()?.logical_index_id();
-        // Each root's complete view (Header and Leaf Counter) in one batch;
-        // every descent then reuses it from the transaction-local cache.
+        // Each hinted root's complete view (Header and Leaf Counter) in one
+        // batch; every descent then reuses it from the transaction-local cache.
         let root_keys: Vec<LogicalKey> = groups
             .iter()
-            .flat_map(|group| topology::header_keys(index, group.tree_key, PartitionKey::ROOT))
+            .zip(&hints)
+            .flat_map(|(group, &hint)| topology::header_keys(index, group.tree_key, hint))
             .collect();
         let root_values = txn.batch_get_raw_plain(root_keys).await?;
         let missing_manifests: Vec<LogicalKey> = groups
@@ -391,24 +413,28 @@ async fn route_all<'a, T: WriteTxn>(
         }
     }
     let mut routed_groups = Vec::with_capacity(groups.len());
-    for group in groups {
+    for (group, hint) in groups.into_iter().zip(hints) {
         let routings: Vec<&[f32]> = group
             .members
             .iter()
             .map(|(_, prepared)| &*prepared.routing)
             .collect();
-        let routes = match routing::descend_leaves_for_write_preprocessed(
+        let (actual_root, descent) = routing::descend_leaves_for_write_preprocessed(
             txn,
             group.tree_key,
             kernel,
             &routings,
             write_beam_size,
+            hint,
             cache,
             control,
         )
         .await
-        .map_err(|error| error.at_position(group.first_position))?
-        {
+        .map_err(|error| error.at_position(group.first_position))?;
+        if actual_root != hint {
+            root_hints.note(index, group.tree_key, actual_root);
+        }
+        let routes = match descent {
             routing::GroupedDescent::Routed(routes) => routes,
             routing::GroupedDescent::NoReadyMergeTarget => {
                 return Ok(RouteAll::NoReadyMergeTarget);

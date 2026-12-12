@@ -8,8 +8,8 @@ use crate::storage::keys::{LogicalKey, TreeKey};
 use crate::storage::values::{
     ChildEntry, IndexIdAllocator, IndexLifecycle, IndexManifest, IndexNameEntry, LeafCounter,
     LeafCounterDelta, LeafEntry, OpaquePayload, PartitionCentroid, PartitionHeader,
-    PartitionTransition, PersistentValue, RecordLocation, StoredHeader, TreeManifest, ValueCodec,
-    VectorRecord,
+    PartitionKeyAllocator, PartitionTransition, PersistentValue, RecordLocation, StoredHeader,
+    TreeManifest, ValueCodec, VectorRecord,
 };
 use bytes::Bytes;
 
@@ -109,11 +109,7 @@ fn key_for_value(index: LogicalIndexId, value: &PersistentValue) -> LogicalKey {
             tree_key,
             partition: pk(2),
         },
-        PersistentValue::PartitionCentroid(_) => LogicalKey::Centroid {
-            index,
-            tree_key,
-            partition: pk(2),
-        },
+        PersistentValue::PartitionKeyAllocator(_) => LogicalKey::PartitionKeyAllocator(index),
         PersistentValue::ChildEntry(_) => LogicalKey::ChildEntry {
             index,
             tree_key,
@@ -234,12 +230,21 @@ fn index_value_family_golden_bytes() {
     let codec = index_codec(&manifest);
     let empty_tree_key = TreeKey::encode(&[], &[]).expect("empty Tree Key");
 
-    // TreeManifest: 1B tag + 8B high-water mark (root is fixed at PartitionKey(1)).
+    // TreeManifest: 1B tag + 8B authoritative root Partition Key.
     assert_eq!(
         codec
             .encode(&PersistentValue::TreeManifest(TreeManifest::new(pk(1_024))))
             .expect("encode"),
         b"\x03\x00\x00\x00\x00\x00\x00\x04\x00"
+    );
+    // PartitionKeyAllocator: 1B tag (0x17) + 8B index-wide high-water mark.
+    assert_eq!(
+        codec
+            .encode(&PersistentValue::PartitionKeyAllocator(
+                PartitionKeyAllocator::new(pk(65_537))
+            ))
+            .expect("encode"),
+        b"\x17\x00\x00\x00\x00\x00\x01\x00\x01"
     );
     // VectorRecord: no embedded Record ID, no u32 dimension prefix, no u16 field count.
     assert_eq!(
@@ -311,23 +316,26 @@ fn index_value_family_golden_bytes() {
             .expect("encode"),
         draining
     );
-    // PartitionCentroid: `i8` centroid code (LE `f32` scale, LE `u32` exact
-    // squared code norm, codes) + BE f64 dispersion; no dimension prefix.
-    assert_eq!(
-        codec
-            .encode(&PersistentValue::PartitionCentroid(
-                PartitionCentroid::new(&[2.0_f32]).unwrap()
-            ))
-            .expect("encode"),
-        b"\x08\x04\x02\x81\x3c\x01\x3f\x00\x00\x7f\x00\x00\x00\x00\x00\x00\x00\x00"
-    );
-    // ChildEntry: the same payload (no child PK, no dimension prefix).
+    // ChildEntry: `i8` centroid code (LE `f32` scale, LE `u32` exact squared
+    // code norm, codes) + BE f64 dispersion; no child PK, no dimension prefix.
     assert_eq!(
         codec
             .encode(&PersistentValue::ChildEntry(ChildEntry::new([2.0_f32])))
             .expect("encode"),
         b"\x09\x04\x02\x81\x3c\x01\x3f\x00\x00\x7f\x00\x00\x00\x00\x00\x00\x00\x00"
     );
+    // Removed legacy tag 0x08 (`PartitionCentroid`) is rejected fail-closed.
+    assert_corrupt(codec.decode(
+        &LogicalKey::ChildEntry {
+            index: id(1),
+            tree_key: TreeKey::encode(&[], &[]).expect("empty Tree Key"),
+            partition: pk(1),
+            child: pk(2),
+        },
+        Bytes::from_static(
+            b"\x08\x04\x02\x81\x3c\x01\x3f\x00\x00\x7f\x00\x00\x00\x00\x00\x00\x00\x00",
+        ),
+    ));
 
     // LeafEntry: no embedded Record ID, 0 field bytes on pure-vector indexes, 9B RaBitQ at dim=1.
     let mut leaf = vec![0x0a];
@@ -421,7 +429,7 @@ fn every_value_family_round_trips() {
             .expect("valid Header"),
         )),
         PersistentValue::LeafCounter(LeafCounter::new(7, 11)),
-        PersistentValue::PartitionCentroid(PartitionCentroid::new(&[0.5_f32, -0.5]).unwrap()),
+        PersistentValue::PartitionKeyAllocator(PartitionKeyAllocator::new(pk(65_537))),
         PersistentValue::ChildEntry(ChildEntry::new(vec![0.25_f32, -0.25])),
         PersistentValue::LeafEntry(LeafEntry::new(
             vec![Value::Null],
@@ -458,6 +466,7 @@ fn every_value_family_rejects_malformed_framing() {
         PersistentValue::IndexIdAllocator(IndexIdAllocator::new(1)),
         PersistentValue::IndexNameEntry(IndexNameEntry::new(id(1))),
         PersistentValue::IndexManifest(Box::new(manifest.clone())),
+        PersistentValue::PartitionKeyAllocator(PartitionKeyAllocator::new(pk(1))),
     ] {
         assert_malformed_framing(bootstrap, id(1), &value);
     }
@@ -500,7 +509,7 @@ fn every_value_family_rejects_malformed_framing() {
             .expect("valid DrainingSplit Header"),
         )),
         PersistentValue::LeafCounter(LeafCounter::new(0, 0)),
-        PersistentValue::PartitionCentroid(PartitionCentroid::new(&[0.0_f32]).unwrap()),
+        PersistentValue::PartitionKeyAllocator(PartitionKeyAllocator::new(pk(2))),
         PersistentValue::ChildEntry(ChildEntry::new(vec![0.0_f32])),
         PersistentValue::LeafEntry(LeafEntry::new(
             Vec::<Value>::new(),
@@ -540,12 +549,13 @@ fn key_identity_and_parent_hint_invariants_fail_closed() {
     let codec = index_codec(&manifest);
     let tree_key = TreeKey::encode(&[], &[]).expect("empty Tree Key");
 
-    // Root header must have parent_hint == None; non-root header must have parent_hint == Some(p != self).
-    let non_root_header = PersistentValue::PartitionHeader(StoredHeader::from(
+    // Any PartitionKey may be a Ready root (parent_hint == None); non-root headers must not
+    // reference themselves, and roots (parent_hint == None) must always be Ready.
+    let non_root_at_pk1 = PersistentValue::PartitionHeader(StoredHeader::from(
         PartitionHeader::new(1, 0, 0, Some(pk(1)), PartitionTransition::Ready)
             .expect("valid Header"),
     ));
-    let non_root_bytes = codec.encode(&non_root_header).expect("encode header");
+    let non_root_bytes = codec.encode(&non_root_at_pk1).expect("encode header");
     assert_corrupt(decode(
         codec,
         &LogicalKey::Header {
@@ -560,15 +570,19 @@ fn key_identity_and_parent_hint_invariants_fail_closed() {
         PartitionHeader::new(1, 0, 0, None, PartitionTransition::Ready).expect("valid Header"),
     ));
     let root_bytes = codec.encode(&root_header).expect("encode root header");
-    assert_corrupt(decode(
-        codec,
-        &LogicalKey::Header {
-            index: id(1),
-            tree_key: tree_key.clone(),
-            partition: pk(2),
-        },
-        &root_bytes,
-    ));
+    assert_eq!(
+        decode(
+            codec,
+            &LogicalKey::Header {
+                index: id(1),
+                tree_key: tree_key.clone(),
+                partition: pk(2),
+            },
+            &root_bytes,
+        )
+        .expect("any PartitionKey may be a Ready root"),
+        root_header
+    );
 
     let self_parent = PersistentValue::PartitionHeader(StoredHeader::from(
         PartitionHeader::new(1, 0, 0, Some(pk(2)), PartitionTransition::Ready)
@@ -585,13 +599,30 @@ fn key_identity_and_parent_hint_invariants_fail_closed() {
         &self_parent_bytes,
     ));
 
-    // Root cannot be Merging or ReceivingSplit, and no transition may reference itself.
+    // Root (parent_hint == None) cannot be DrainingSplit, Merging, or ReceivingSplit,
+    // and no transition may reference itself.
     for (partition, parent_hint, transition) in [
         (pk(1), None, PartitionTransition::Merging),
         (
             pk(1),
             None,
             PartitionTransition::ReceivingSplit { source: pk(2) },
+        ),
+        (
+            pk(1),
+            None,
+            PartitionTransition::DrainingSplit {
+                left: pk(2),
+                right: pk(3),
+            },
+        ),
+        (
+            pk(2),
+            None,
+            PartitionTransition::DrainingSplit {
+                left: pk(3),
+                right: pk(4),
+            },
         ),
         (
             pk(2),
@@ -762,17 +793,19 @@ fn dimensional_count_identity_and_size_invariants_fail_closed() {
     same_targets[22..30].copy_from_slice(&left);
     assert_corrupt(decode_value(codec, id(1), &draining, &same_targets));
 
-    // PartitionCentroid / ChildEntry: no dimension prefix; the code's LE `f32`
-    // scale is at bytes 1..5 and must be finite and non-negative.
-    let centroid = PersistentValue::PartitionCentroid(PartitionCentroid::new(&[0.0_f32]).unwrap());
-    let mut bytes = codec.encode(&centroid).expect("encode");
-    bytes[1..5].copy_from_slice(&f32::INFINITY.to_bits().to_le_bytes());
-    assert_corrupt(decode_value(codec, id(1), &centroid, &bytes));
-
+    // ChildEntry: no dimension prefix; the code's LE `f32` scale is at bytes
+    // 1..5 and must be finite and non-negative.
     let child = PersistentValue::ChildEntry(ChildEntry::new(vec![0.0_f32]));
     let mut bytes = codec.encode(&child).expect("encode");
+    bytes[1..5].copy_from_slice(&f32::INFINITY.to_bits().to_le_bytes());
+    assert_corrupt(decode_value(codec, id(1), &child, &bytes));
     bytes[1..5].copy_from_slice(&f32::NAN.to_bits().to_le_bytes());
     assert_corrupt(decode_value(codec, id(1), &child, &bytes));
+    // PartitionKeyAllocator rejects zero high-water mark fail-closed.
+    assert_corrupt(codec.decode(
+        &LogicalKey::PartitionKeyAllocator(id(1)),
+        Bytes::from_static(b"\x17\x00\x00\x00\x00\x00\x00\x00\x00"),
+    ));
 
     let leaf = PersistentValue::LeafEntry(LeafEntry::new(
         Vec::<Value>::new(),
@@ -809,16 +842,16 @@ fn centroid_codes_round_trip_and_reject_noncanonical_bytes() {
             .map(|index| finite[(index * 7 + dimension) % finite.len()])
             .collect();
         let centroid = PartitionCentroid::new(&components).expect("finite components");
-        let value = PersistentValue::PartitionCentroid(centroid.clone());
+        let value = PersistentValue::ChildEntry(ChildEntry::from_centroid(centroid.clone()));
         let bytes = codec.encode(&value).expect("encode");
         // Tag, `8 + dimension` code bytes, and the `f64` dispersion.
         assert_eq!(bytes.len(), 1 + 8 + dimension + 8);
-        let PersistentValue::PartitionCentroid(decoded) =
+        let PersistentValue::ChildEntry(decoded) =
             decode_value(codec, id(1), &value, &bytes).expect("decode canonical code")
         else {
-            panic!("expected centroid");
+            panic!("expected child entry");
         };
-        assert!(decoded == centroid);
+        assert!(*decoded.model() == centroid);
 
         // Negative zero scale, a forbidden `-128` code, and a code that no
         // longer matches the stored squared norm all fail closed.
@@ -1248,10 +1281,8 @@ fn routing_dispersion_roundtrips_and_rejects_noncanonical_values() {
     let codec = index_codec(&manifest);
     for sigma in [0.0, 0.5, 1.0] {
         let model = PartitionCentroid::with_dispersion(&[0.0], sigma).unwrap();
-        for value in [
-            PersistentValue::PartitionCentroid(model.clone()),
-            PersistentValue::ChildEntry(ChildEntry::from_centroid(model.clone())),
-        ] {
+        let value = PersistentValue::ChildEntry(ChildEntry::from_centroid(model));
+        {
             let encoded = codec.encode(&value).unwrap();
             assert_eq!(
                 &encoded[encoded.len() - 8..],

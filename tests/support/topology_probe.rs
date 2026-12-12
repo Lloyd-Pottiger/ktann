@@ -120,25 +120,40 @@ pub async fn hint_of(
     }
 }
 
-pub async fn centroid_of(
+/// Returns the tree's authoritative root Partition Key from its `TreeManifest`.
+pub async fn root_of(
+    backend: &MemoryBackend,
+    manifest: &IndexManifest,
+    key: &TreeKey,
+) -> PartitionKey {
+    let mut txn = read_txn(backend, manifest).await;
+    ktann::storage::tree_manifest::read_tree_manifest(&mut txn, key)
+        .await
+        .expect("read tree manifest")
+        .expect("tree manifest must exist")
+        .root()
+}
+
+/// Reads a leaf partition's persisted `LeafCenter`, if present.
+pub async fn leaf_center_of(
     backend: &MemoryBackend,
     manifest: &IndexManifest,
     key: &TreeKey,
     partition: PartitionKey,
-) -> Option<PartitionCentroid> {
+) -> Option<ktann::storage::values::LeafCenterValue> {
     match read_txn(backend, manifest)
         .await
-        .get(LogicalKey::Centroid {
+        .get(LogicalKey::LeafCenter {
             index: manifest.logical_index_id(),
             tree_key: key.clone(),
             partition,
         })
         .await
-        .expect("read centroid")
+        .expect("read leaf center")
     {
-        Some(PersistentValue::PartitionCentroid(centroid)) => Some(centroid),
+        Some(PersistentValue::LeafCenter(center)) => Some(center),
         None => None,
-        other => panic!("wrong centroid kind: {other:?}"),
+        other => panic!("wrong leaf center kind: {other:?}"),
     }
 }
 
@@ -313,7 +328,8 @@ pub async fn reachable_leaves(
 ) -> BTreeMap<PartitionKey, PartitionHeader> {
     let mut leaves = BTreeMap::new();
     let mut visited = BTreeSet::new();
-    let mut frontier = vec![pk(1)];
+    let root = root_of(backend, manifest, key).await;
+    let mut frontier = vec![root];
     while let Some(partition) = frontier.pop() {
         assert!(
             visited.insert(partition),
@@ -322,12 +338,6 @@ pub async fn reachable_leaves(
         let header = header_of(backend, manifest, key, partition)
             .await
             .unwrap_or_else(|| panic!("partition {partition:?} must have a Header"));
-        if partition == pk(1)
-            && let PartitionTransition::DrainingSplit { left, right } = header.transition()
-        {
-            frontier.push(left);
-            frontier.push(right);
-        }
         if header.level() == 1 {
             let entries = scan_leaf_entries(backend, manifest, key, partition).await;
             assert_eq!(
@@ -471,15 +481,16 @@ pub fn assert_fault_kind(fault: CommitFault, error: &ktann::api::Error) {
     assert_eq!(error.kind(), expected, "fault {fault:?}");
 }
 
-/// Enumerates every partition of one tree, following Child Entries and the
-/// root's persisted split target slots.
+/// Enumerates every partition of one tree by following Child Entries from
+/// `TreeManifest.root`.
 pub async fn all_partitions(
     backend: &MemoryBackend,
     manifest: &IndexManifest,
     key: &TreeKey,
 ) -> Vec<PartitionKey> {
     let mut seen = BTreeSet::new();
-    let mut frontier = vec![pk(1)];
+    let root = root_of(backend, manifest, key).await;
+    let mut frontier = vec![root];
     while let Some(partition) = frontier.pop() {
         if !seen.insert(partition) {
             continue;
@@ -487,12 +498,6 @@ pub async fn all_partitions(
         let Some(header) = header_of(backend, manifest, key, partition).await else {
             continue;
         };
-        if partition == pk(1)
-            && let PartitionTransition::DrainingSplit { left, right } = header.transition()
-        {
-            frontier.push(left);
-            frontier.push(right);
-        }
         if header.level() > 1 {
             for (child, _) in scan_child_entries(backend, manifest, key, partition).await {
                 frontier.push(child);
@@ -565,8 +570,8 @@ pub fn collect_candidates(
     let minimum = config.min_leaf_partition_entries();
     let mut under_full: Vec<_> = listing
         .iter()
-        .filter(|(_, partition, header)| {
-            partition.get() != 1
+        .filter(|(_, _, header)| {
+            !header.is_root()
                 && header.state() == PartitionState::Ready
                 && header.entry_count() < minimum
         })
@@ -716,21 +721,6 @@ impl<'a> TreeKeys<'a> {
         vec![(
             self.edge_key(parent, child),
             PersistentValue::ChildEntry(ChildEntry::new(vec![centroid])),
-        )]
-    }
-
-    pub fn centroid(
-        &self,
-        partition: PartitionKey,
-        centroid: f32,
-    ) -> Vec<(LogicalKey, PersistentValue)> {
-        vec![(
-            LogicalKey::Centroid {
-                index: self.index,
-                tree_key: self.key.clone(),
-                partition,
-            },
-            PersistentValue::PartitionCentroid(PartitionCentroid::new(&[centroid]).unwrap()),
         )]
     }
 }

@@ -6,8 +6,9 @@ use crate::storage::backend::{AdmissionBudget, HardLimits};
 use crate::storage::keys;
 use crate::storage::test_support::{MockReadTxn, RecordingWriteTxn, pk};
 use crate::storage::topology::header_entries;
-use crate::storage::values::PartitionCentroid;
-use crate::storage::values::{IndexLifecycle, PersistentValue, StoredHeader, ValueCodec};
+use crate::storage::values::{
+    IndexLifecycle, PersistentValue, StoredHeader, TreeManifest, ValueCodec,
+};
 use bytes::Bytes;
 
 /// Opens a recording write transaction over `read` with key recording on.
@@ -40,10 +41,19 @@ fn fixture() -> (IndexManifest, TreeKey, Vec<(LogicalKey, PersistentValue)>) {
     .unwrap();
     let tree = TreeKey::encode(&[], &[]).unwrap();
     let index = manifest.logical_index_id();
-    let mut rows = vec![(
-        LogicalKey::Manifest(index),
-        PersistentValue::IndexManifest(Box::new(manifest.clone())),
-    )];
+    let mut rows = vec![
+        (
+            LogicalKey::Manifest(index),
+            PersistentValue::IndexManifest(Box::new(manifest.clone())),
+        ),
+        (
+            LogicalKey::TreeManifest {
+                index,
+                tree_key: tree.clone(),
+            },
+            PersistentValue::TreeManifest(TreeManifest::new(pk(1))),
+        ),
+    ];
     for (key, level, count, parent_hint) in [
         (1, 3, 2, None),
         (2, 2, 1, Some(pk(1))),
@@ -295,6 +305,13 @@ async fn find_first_ready_peer_short_circuits_on_the_owning_parent() {
     let index = manifest.logical_index_id();
     let codec = ValueCodec::for_index(&manifest);
     let mut rows = vec![
+        (
+            LogicalKey::TreeManifest {
+                index,
+                tree_key: tree.clone(),
+            },
+            PersistentValue::TreeManifest(TreeManifest::new(pk(1))),
+        ),
         (
             LogicalKey::Header {
                 index,
@@ -562,4 +579,98 @@ async fn discovery_fails_closed_on_invalid_root_state_and_malformed_child_entry_
             crate::api::ErrorKind::Corruption,
         );
     }
+}
+
+#[tokio::test]
+async fn read_split_target_centroids_fast_paths_fresh_hint_and_falls_back_across_split_parents() {
+    let (manifest, tree, mut rows) = fixture();
+    let index = manifest.logical_index_id();
+    let left_c = PartitionCentroid::new(&[2.0, 3.0]).unwrap();
+    let right_c = PartitionCentroid::new(&[8.0, 9.0]).unwrap();
+
+    // Case 1: Fresh `parent_hint = pk(2)` holds both target ChildEntries -> O(1) point reads, 0 scans.
+    let mut fresh_rows = rows.clone();
+    fresh_rows.push((
+        LogicalKey::ChildEntry {
+            index,
+            tree_key: tree.clone(),
+            partition: pk(2),
+            child: pk(10),
+        },
+        PersistentValue::ChildEntry(ChildEntry::from_centroid(left_c.clone())),
+    ));
+    fresh_rows.push((
+        LogicalKey::ChildEntry {
+            index,
+            tree_key: tree.clone(),
+            partition: pk(2),
+            child: pk(11),
+        },
+        PersistentValue::ChildEntry(ChildEntry::from_centroid(right_c.clone())),
+    ));
+    let source_fresh = PartitionHeader::new(
+        1,
+        1,
+        1,
+        Some(pk(2)),
+        PartitionTransition::DrainingSplit {
+            left: pk(10),
+            right: pk(11),
+        },
+    )
+    .unwrap();
+    let mut read = ReadLogicalTxn::for_index(raw(&manifest, &fresh_rows), &manifest);
+    let centroids =
+        read_split_target_centroids(&mut read, &manifest, &tree, source_fresh, pk(10), pk(11))
+            .await
+            .expect("fresh parent_hint resolves both centroids");
+    assert_eq!(centroids, [left_c.clone(), right_c.clone()]);
+    assert_eq!(
+        read.into_raw().scans,
+        0,
+        "fresh hint must perform zero scans"
+    );
+
+    // Case 2: Stale `parent_hint = pk(99)` while concurrent parent split/merge
+    // placed `left` under `pk(2)` and `right` under `pk(3)` -> root-down fallback
+    // locates both centroids across distinct parents.
+    rows.push((
+        LogicalKey::ChildEntry {
+            index,
+            tree_key: tree.clone(),
+            partition: pk(2),
+            child: pk(10),
+        },
+        PersistentValue::ChildEntry(ChildEntry::from_centroid(left_c.clone())),
+    ));
+    rows.push((
+        LogicalKey::ChildEntry {
+            index,
+            tree_key: tree.clone(),
+            partition: pk(3),
+            child: pk(11),
+        },
+        PersistentValue::ChildEntry(ChildEntry::from_centroid(right_c.clone())),
+    ));
+    let source_stale = PartitionHeader::new(
+        1,
+        1,
+        1,
+        Some(pk(99)),
+        PartitionTransition::DrainingSplit {
+            left: pk(10),
+            right: pk(11),
+        },
+    )
+    .unwrap();
+    let mut read = ReadLogicalTxn::for_index(raw(&manifest, &rows), &manifest);
+    let centroids =
+        read_split_target_centroids(&mut read, &manifest, &tree, source_stale, pk(10), pk(11))
+            .await
+            .expect("stale parent_hint falls back across parents");
+    assert_eq!(centroids, [left_c, right_c]);
+    assert!(
+        read.into_raw().scans > 0,
+        "stale hint must use root-down fallback"
+    );
 }

@@ -7,8 +7,8 @@ use ktann::storage::backend::{Backend, ScanLimits, WriteTxn};
 use ktann::storage::keys::{self, LogicalKey, TreeKey};
 use ktann::storage::tree_manifest::{self, PartitionKeyReservation, TreeCreation};
 use ktann::storage::values::{
-    IndexLifecycle, IndexManifest, PartitionHeader, PartitionTransition, PersistentValue,
-    StoredHeader, TreeManifest,
+    IndexLifecycle, IndexManifest, PartitionHeader, PartitionKeyAllocator, PartitionTransition,
+    PersistentValue, StoredHeader, TreeManifest,
 };
 
 use crate::support::MemoryBackend;
@@ -30,15 +30,32 @@ async fn create_tree_on(
 async fn reserve_on(
     backend: &MemoryBackend,
     manifest: &IndexManifest,
-    key: &TreeKey,
+    _key: &TreeKey,
     count: u32,
 ) -> PartitionKeyReservation {
     let mut txn = write_txn(backend, manifest).await;
-    let reservation = tree_manifest::reserve_partition_keys(&mut txn, key, count)
+    let reservation = tree_manifest::reserve_partition_keys(&mut txn, count)
         .await
         .expect("reserve");
     txn.commit().await.expect("commit");
     reservation
+}
+
+async fn read_allocator(
+    backend: &MemoryBackend,
+    manifest: &IndexManifest,
+) -> PartitionKeyAllocator {
+    match read_value(
+        backend,
+        manifest,
+        LogicalKey::PartitionKeyAllocator(manifest.logical_index_id()),
+    )
+    .await
+    .expect("allocator exists")
+    {
+        PersistentValue::PartitionKeyAllocator(allocator) => allocator,
+        other => panic!("expected PartitionKeyAllocator, got {other:?}"),
+    }
 }
 
 async fn read_value(
@@ -221,12 +238,10 @@ async fn reservations_are_monotonic_disjoint_and_persistent() {
     assert_eq!(second.last(), pk(6));
     assert_eq!(second.count(), 3);
 
-    let manifest_after =
-        tree_manifest::read_tree_manifest(&mut read_txn(&backend, &manifest).await, &key)
-            .await
-            .expect("read")
-            .expect("manifest exists");
-    assert_eq!(manifest_after.partition_key_high_water(), pk(6));
+    assert_eq!(
+        read_allocator(&backend, &manifest).await.high_water(),
+        pk(6)
+    );
 }
 
 #[tokio::test]
@@ -241,11 +256,8 @@ async fn near_exhaustion_reserves_the_final_suffix_then_reports_exhaustion() {
             .await
             .expect("create");
         txn.put(
-            LogicalKey::TreeManifest {
-                index: id(7),
-                tree_key: key.clone(),
-            },
-            PersistentValue::TreeManifest(TreeManifest::new(pk(u64::MAX - 5))),
+            LogicalKey::PartitionKeyAllocator(id(7)),
+            PersistentValue::PartitionKeyAllocator(PartitionKeyAllocator::new(pk(u64::MAX - 5))),
         )
         .await
         .expect("raise high water");
@@ -253,7 +265,7 @@ async fn near_exhaustion_reserves_the_final_suffix_then_reports_exhaustion() {
     }
 
     let mut txn = write_txn(&backend, &manifest).await;
-    let final_suffix = tree_manifest::reserve_partition_keys(&mut txn, &key, 10)
+    let final_suffix = tree_manifest::reserve_partition_keys(&mut txn, 10)
         .await
         .expect("final suffix");
     assert_eq!(final_suffix.next(), pk(u64::MAX - 4));
@@ -262,7 +274,7 @@ async fn near_exhaustion_reserves_the_final_suffix_then_reports_exhaustion() {
     txn.commit().await.expect("commit");
 
     let mut txn = write_txn(&backend, &manifest).await;
-    let error = tree_manifest::reserve_partition_keys(&mut txn, &key, 1)
+    let error = tree_manifest::reserve_partition_keys(&mut txn, 1)
         .await
         .expect_err("space exhausted");
     assert_eq!(error.kind(), ErrorKind::IdExhausted);
@@ -270,17 +282,10 @@ async fn near_exhaustion_reserves_the_final_suffix_then_reports_exhaustion() {
 }
 
 #[tokio::test]
-async fn reservation_rejects_missing_trees_and_zero_counts() {
+async fn reservation_rejects_zero_counts_and_reads_absent_trees_as_none() {
     let backend = MemoryBackend::new();
     let manifest = manifest();
     let key = tree_key(1);
-
-    let mut txn = write_txn(&backend, &manifest).await;
-    let error = tree_manifest::reserve_partition_keys(&mut txn, &key, 1)
-        .await
-        .expect_err("absent tree");
-    assert_eq!(error.kind(), ErrorKind::InvalidArgument);
-    txn.rollback().await;
 
     {
         let mut txn = write_txn(&backend, &manifest).await;
@@ -291,7 +296,7 @@ async fn reservation_rejects_missing_trees_and_zero_counts() {
     }
 
     let mut txn = write_txn(&backend, &manifest).await;
-    let error = tree_manifest::reserve_partition_keys(&mut txn, &key, 0)
+    let error = tree_manifest::reserve_partition_keys(&mut txn, 0)
         .await
         .expect_err("zero count");
     assert_eq!(error.kind(), ErrorKind::InvalidArgument);
@@ -347,7 +352,7 @@ async fn concurrent_creation_installs_exactly_one_tree() {
             .await
             .expect("read")
             .expect("manifest exists");
-    assert_eq!(manifest_after.partition_key_high_water(), pk(1));
+    assert_eq!(manifest_after.root(), pk(1));
 }
 
 #[tokio::test]
@@ -370,13 +375,11 @@ async fn concurrent_reservations_partition_the_keyspace() {
         .map(|_| {
             let backend = backend.clone();
             let manifest = manifest.clone();
-            let key = key.clone();
             tokio::spawn(async move {
                 loop {
                     let mut txn = write_txn(&backend, &manifest).await;
                     let reservation =
-                        match tree_manifest::reserve_partition_keys(&mut txn, &key, PER_TASK).await
-                        {
+                        match tree_manifest::reserve_partition_keys(&mut txn, PER_TASK).await {
                             Ok(reservation) => reservation,
                             Err(error) => panic!("unexpected reserve error: {error}"),
                         };
@@ -405,12 +408,10 @@ async fn concurrent_reservations_partition_the_keyspace() {
     }
     assert_eq!(total, TASKS * u64::from(PER_TASK));
 
-    let manifest_after =
-        tree_manifest::read_tree_manifest(&mut read_txn(&backend, &manifest).await, &key)
-            .await
-            .expect("read")
-            .expect("manifest exists");
-    assert_eq!(manifest_after.partition_key_high_water().get(), 1 + total);
+    assert_eq!(
+        read_allocator(&backend, &manifest).await.high_water().get(),
+        1 + total
+    );
 }
 
 #[tokio::test]

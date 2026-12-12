@@ -113,7 +113,7 @@ pub struct UnitReceipt {
     pub kvs: u64,
     /// Partition Key spans written, sorted by `(tree_key, first)`; `ROOT` is `[1, 1]`.
     pub partitions: Vec<PartitionSpan>,
-    /// `(Tree Key, high_water)` of every Tree Manifest written, sorted by Tree Key.
+    /// `(Tree Key, root)` of every Tree Manifest written, sorted by Tree Key.
     pub tree_manifests: Vec<(Bytes, PartitionKey)>,
     /// Sum of `RecordLocation` membership digests `(tree key, leaf key, id, fields)`.
     pub location_digest: LtHash,
@@ -261,12 +261,26 @@ impl UnitReceipt {
 }
 
 /// Inventory of a verified receipt set.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct ReceiptTotals {
     pub records: u64,
     pub trees: u64,
     pub partitions: u64,
     pub entries: u64,
+    /// Greatest Partition Key emitted across all trees (at least `INITIAL_ROOT`).
+    pub max_partition_key: PartitionKey,
+}
+
+impl Default for ReceiptTotals {
+    fn default() -> Self {
+        Self {
+            records: 0,
+            trees: 0,
+            partitions: 0,
+            entries: 0,
+            max_partition_key: PartitionKey::INITIAL_ROOT,
+        }
+    }
 }
 
 /// The claimed epoch a receipt set must match, read from `BuildState`.
@@ -346,23 +360,26 @@ pub(crate) fn verify_receipts(
         return Err(corrupt());
     }
     let mut partitions = 0_u64;
+    let mut max_partition_key = PartitionKey::INITIAL_ROOT;
     let mut manifest_iter = manifests.iter().peekable();
     let mut i = 0;
     while i < spans.len() {
         let tree_key = &spans[i].tree_key;
         let end = i + spans[i..].partition_point(|s| s.tree_key == *tree_key);
         let tree = &spans[i..end];
-        let Some((manifest_key, high_water)) = manifest_iter.next() else {
+        let Some((manifest_key, root)) = manifest_iter.next() else {
             return Err(corrupt());
         };
         if manifest_key != tree_key
-            || tree[0].first != PartitionKey::ROOT
             || tree.windows(2).any(|w| w[0].last >= w[1].first)
-            || tree.iter().any(|s| s.last > *high_water)
+            || !tree.iter().any(|s| s.first <= *root && *root <= s.last)
         {
             return Err(corrupt());
         }
         for s in tree {
+            if s.last > max_partition_key {
+                max_partition_key = s.last;
+            }
             partitions = partitions
                 .checked_add(s.last.get() - s.first.get() + 1)
                 .ok_or_else(corrupt)?;
@@ -390,6 +407,7 @@ pub(crate) fn verify_receipts(
         trees: manifests.len() as u64,
         partitions,
         entries,
+        max_partition_key,
     })
 }
 
@@ -406,7 +424,7 @@ mod tests {
     use super::*;
 
     fn digest(seed: u8) -> LtHash {
-        LtHash::from_edge(&[seed], PartitionKey::ROOT, &[seed])
+        LtHash::from_edge(&[seed], PartitionKey::INITIAL_ROOT, &[seed])
     }
 
     fn receipt(unit: u32) -> UnitReceipt {
@@ -447,7 +465,7 @@ mod tests {
         rec_b.location_digest = digest(2);
         let mut tree = receipt(2);
         tree.partitions = vec![span(b"t", 1, 1)];
-        tree.tree_manifests = vec![(Bytes::from_static(b"t"), PartitionKey::new(3).unwrap())];
+        tree.tree_manifests = vec![(Bytes::from_static(b"t"), PartitionKey::INITIAL_ROOT)];
         tree.child_digest = digest(5);
         let mut leaves = receipt(3);
         leaves.partitions = vec![span(b"t", 2, 3)];
@@ -487,6 +505,7 @@ mod tests {
                 trees: 1,
                 partitions: 3,
                 entries: 4,
+                max_partition_key: PartitionKey::new(3).unwrap(),
             }
         );
     }
@@ -530,9 +549,9 @@ mod tests {
             kind_after(|r| find(r, 3).partitions = vec![span(b"t", 1, 1), span(b"t", 2, 3)]),
             corruption
         );
-        // Stale high-water mark.
+        // Tree Manifest root not covered by any emitted span.
         assert_eq!(
-            kind_after(|r| find(r, 2).tree_manifests[0].1 = PartitionKey::new(2).unwrap()),
+            kind_after(|r| find(r, 2).tree_manifests[0].1 = PartitionKey::new(99).unwrap()),
             corruption
         );
         // Duplicate or missing Tree Manifest.

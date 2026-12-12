@@ -67,9 +67,10 @@ mutually compatible.
    additions with their `MaintenanceHint` marks). Partition structure is
    protected; aggregates change commutatively, so concurrent membership changes
    to one leaf never conflict.
-3. Every ordinary non-root partition has exactly one incoming Child Entry. The
-   only exception is a root-split target held exclusively by the root's inline
-   `DrainingSplit` transition until root completion.
+3. Every non-root partition has exactly one incoming Child Entry in one parent
+   partition, and every tree's root (named authoritatively by its
+   `TreeManifest`) is always `Ready` with `parent_hint == None`. A partition's
+   level is immutable from creation to retirement.
 4. Moving an entry atomically inserts the target, removes the source, updates
    exact counts and cache epochs, and, for a leaf entry, changes Record Location.
 5. Partition Header count is exact. A zero count is sufficient to complete

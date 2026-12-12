@@ -65,13 +65,13 @@ pub mod keys {
     #[doc(hidden)]
     pub use super::logical_keys::{
         LOGICAL_INDEX_ID_BYTES, LogicalKey, MAX_RECORD_ID_BYTES, MAX_STRING_BYTES,
-        MAX_TREE_KEY_BYTES, PARTITION_KEY_BYTES, TreeKey, build_state_key, centroid_key,
-        child_delta_key, child_delta_range, child_entry_key, decode_key, graph_chunk_key,
-        graph_descriptor_key, graph_record_range, header_key, index_id_allocator_key, index_range,
-        leaf_center_key, leaf_counter_key, leaf_counter_range, leaf_entry_key, location_key,
+        MAX_TREE_KEY_BYTES, PARTITION_KEY_BYTES, TreeKey, build_state_key, child_delta_key,
+        child_delta_range, child_entry_key, decode_key, graph_chunk_key, graph_descriptor_key,
+        graph_record_range, header_key, index_id_allocator_key, index_range, leaf_center_key,
+        leaf_counter_key, leaf_counter_range, leaf_entry_key, location_key,
         maintenance_hint_bucket, maintenance_hint_bucket_range, maintenance_hint_key,
-        maintenance_hint_range, manifest_key, name_directory_key, partition_range, payload_key,
-        record_key, tree_manifest_key, tree_manifest_range,
+        maintenance_hint_range, manifest_key, name_directory_key, partition_key_allocator_key,
+        partition_range, payload_key, record_key, tree_manifest_key, tree_manifest_range,
     };
 
     #[cfg(not(feature = "test-support"))]
@@ -79,8 +79,8 @@ pub mod keys {
         LogicalKey, MAX_RECORD_ID_BYTES, MAX_TREE_KEY_BYTES, TreeKey, child_delta_range,
         decode_key, graph_record_range, header_key, index_id_allocator_key, index_range,
         leaf_counter_key, leaf_counter_range, maintenance_hint_bucket_range,
-        maintenance_hint_range, manifest_key, partition_range, payload_key, record_key,
-        tree_manifest_key, tree_manifest_range,
+        maintenance_hint_range, manifest_key, partition_key_allocator_key, partition_range,
+        payload_key, record_key, tree_manifest_key, tree_manifest_range,
     };
 
     #[cfg(all(not(feature = "test-support"), any(test, feature = "benchmark")))]
@@ -88,7 +88,7 @@ pub mod keys {
 
     #[cfg(all(not(feature = "test-support"), test))]
     pub(crate) use super::logical_keys::{
-        centroid_key, child_delta_key, child_entry_key, decode_escaped_terminated, leaf_center_key,
+        child_delta_key, child_entry_key, decode_escaped_terminated, leaf_center_key,
         leaf_entry_key, maintenance_hint_bucket, push_escaped_terminated, scan_escaped_terminated,
     };
 

@@ -8,7 +8,7 @@ use bytes::Bytes;
 
 use crate::api::{
     DataType, Error, ErrorKind, FieldId, FieldSchema, IndexConfig, LogicalIndexId, MAX_FIELDS,
-    Metric, PartitionKey, Result,
+    Metric, Result,
 };
 use crate::search::numeric::VectorKernel;
 
@@ -62,7 +62,7 @@ struct DerivedManifest {
     tree_key_ordinals: [Option<NonZeroU8>; MAX_FIELDS],
     expected_active_manifest_bytes: Bytes,
     manifest_key: Bytes,
-    zero_tree_root_header_keys: Option<[Bytes; 2]>,
+    zero_tree_manifest_key: Option<Bytes>,
     kernel: CachedKernel,
 }
 
@@ -124,20 +124,12 @@ impl IndexManifest {
         )?;
         let expected_active_manifest_bytes = Bytes::from(active_encoder.finish()?);
         let manifest_key = Bytes::from(keys::manifest_key(logical_index_id));
-        let zero_tree_root_header_keys = if config.tree_key_fields().is_empty() {
+        let zero_tree_manifest_key = if config.tree_key_fields().is_empty() {
             let empty_tree_key = TreeKey::encode(&[], &[])?;
-            Some([
-                Bytes::from(keys::header_key(
-                    logical_index_id,
-                    &empty_tree_key,
-                    PartitionKey::ROOT,
-                )),
-                Bytes::from(keys::leaf_counter_key(
-                    logical_index_id,
-                    &empty_tree_key,
-                    PartitionKey::ROOT,
-                )),
-            ])
+            Some(Bytes::from(keys::tree_manifest_key(
+                logical_index_id,
+                &empty_tree_key,
+            )))
         } else {
             None
         };
@@ -148,7 +140,7 @@ impl IndexManifest {
             tree_key_ordinals,
             expected_active_manifest_bytes,
             manifest_key,
-            zero_tree_root_header_keys,
+            zero_tree_manifest_key,
             kernel: CachedKernel::default(),
         });
         Ok(Self {
@@ -281,11 +273,10 @@ impl IndexManifest {
         self.derived.manifest_key.clone()
     }
 
-    /// Returns the precomputed canonical root `Header` and `LeafCounter` key
-    /// bytes for a zero-Tree-Key index (`None` when the index declares Tree
-    /// Key fields).
-    pub(crate) fn zero_tree_root_header_keys(&self) -> Option<[Bytes; 2]> {
-        self.derived.zero_tree_root_header_keys.clone()
+    /// Returns the precomputed canonical `TreeManifest` key bytes for a
+    /// zero-Tree-Key index (`None` when the index declares Tree Key fields).
+    pub(crate) fn zero_tree_manifest_key(&self) -> Option<Bytes> {
+        self.derived.zero_tree_manifest_key.clone()
     }
 
     /// Returns Tree Key field types in their declared order.
@@ -558,7 +549,7 @@ mod tests {
         assert_eq!(active.expected_active_manifest_bytes(), encoded_active);
         assert_eq!(building.expected_active_manifest_bytes(), encoded_active);
         assert_eq!(active.manifest_key().as_ref(), keys::manifest_key(id));
-        assert_eq!(active.zero_tree_root_header_keys(), None);
+        assert_eq!(active.zero_tree_manifest_key(), None);
 
         let zero_tree = IndexManifest::new(
             IndexLifecycle::Active,
@@ -569,16 +560,12 @@ mod tests {
         .expect("zero-tree manifest");
         let empty_tree = TreeKey::encode(&[], &[]).expect("empty tree key");
         assert_eq!(zero_tree.manifest_key().as_ref(), keys::manifest_key(id));
-        let [header_key, counter_key] = zero_tree
-            .zero_tree_root_header_keys()
-            .expect("zero-tree root header keys");
         assert_eq!(
-            header_key.as_ref(),
-            keys::header_key(id, &empty_tree, PartitionKey::ROOT)
-        );
-        assert_eq!(
-            counter_key.as_ref(),
-            keys::leaf_counter_key(id, &empty_tree, PartitionKey::ROOT)
+            zero_tree
+                .zero_tree_manifest_key()
+                .expect("zero-tree manifest key")
+                .as_ref(),
+            keys::tree_manifest_key(id, &empty_tree)
         );
 
         let decoded = match ValueCodec::bootstrap()

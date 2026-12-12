@@ -249,15 +249,9 @@ struct TreeWalk {
     max_level: u32,
 }
 
-/// Walks one tree from its root, validating structure, and records every
-/// reachable partition.
-///
-/// Reachability follows Child Entries plus the drain links of an in-flight
-/// split: while a source drains, its targets hold live entries but a root
-/// source has no parent to link them, so the walk must follow the source
-/// State's target pair. A non-root target is discovered twice (its parent's
-/// Child Entry and its source's drain link); the second discovery is a
-/// no-op, while two Child Entry edges remain a topology error.
+/// Walks one tree from its authoritative `TreeManifest.root`, validating
+/// structure and recording every reachable partition via `ChildEntry` edges
+/// (unconditional Invariant 3).
 async fn walk_tree<T: ReadOps>(
     txn: &mut ReadLogicalTxn<'_, T>,
     manifest: &IndexManifest,
@@ -274,19 +268,9 @@ async fn walk_tree<T: ReadOps>(
     enqueued.insert((tree_key.clone(), root));
     while let Some(partition) = stack.pop() {
         let reference = (tree_key.clone(), partition);
-        let (header, transition) =
+        let (header, _transition) =
             read_partition_header(txn, manifest, tree_key, partition).await?;
         walk.max_level = walk.max_level.max(header.level());
-
-        // Follow split targets exposed by DrainingSplit.
-        if let Some((left, right)) = split_targets(&transition) {
-            for target in [left, right] {
-                let target_ref = (tree_key.clone(), target);
-                if enqueued.insert(target_ref) {
-                    stack.push(target);
-                }
-            }
-        }
 
         let leaf_entries = if header.level() == 1 {
             let ids = scan_leaf_ids(txn, manifest, tree_key, partition).await?;

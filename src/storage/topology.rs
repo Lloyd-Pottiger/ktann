@@ -8,19 +8,20 @@
 //! - A leaf split whose source is unchanged since its planning snapshot
 //!   commits completely in one transaction when it fits the admission budget.
 //! - Otherwise split exposure atomically creates both `ReceivingSplit` targets
-//!   with transient centroids and advances the source from `Ready` to
-//!   `DrainingSplit`. Targets use never-reused Partition Keys (ADR 0013), so
-//!   creation reads no target key.
-//! - Every non-root target has one Child Entry installed with its creation;
-//!   root targets occupy exclusive slots in Partition Key 1's inline `Header`
-//!   transition. Stale source or parent authority aborts before writes.
+//!   and advances the source from `Ready` to `DrainingSplit`. Targets use
+//!   never-reused Partition Keys (ADR 0013), so creation reads no target key.
+//! - Every non-root partition has one incoming Child Entry installed with its
+//!   creation (Invariant 3); a root split allocates a fresh `Ready` root one
+//!   level up, updates `TreeManifest.root`, and makes the old root an ordinary
+//!   child (`DrainingSplit` on expose, or retired immediately on atomic leaf
+//!   split). Stale source or parent authority aborts before writes.
 //! - Drain batches atomically insert target entries, delete source entries,
 //!   update Record Locations for leaves, and update exact counts and cache
 //!   epochs once per partition. Entries already removed by a
 //!   completed concurrent mutation are skipped; other mismatches are Corruption.
 //! - The exact source Header count alone determines completion. At zero, only
-//!   fixed metadata keys remain; cleanup uses a transactional range clear or
-//!   bounded point deletes according to backend capabilities.
+//!   fixed metadata keys remain; cleanup transactionally clears the retired
+//!   source partition prefix.
 //!
 //! Authority, level, state, reference, and count mismatches fail with
 //! [`ErrorKind::Corruption`]. Callers must roll back on any error.
@@ -33,7 +34,7 @@ mod discovery;
 mod relocation;
 mod transitions;
 
-pub(crate) use discovery::{TargetUse, find_first_ready_peer};
+pub(crate) use discovery::{TargetUse, find_first_ready_peer, read_split_target_centroids};
 #[cfg(any(test, feature = "test-support"))]
 pub use relocation::{LockedTargets, leaf_entry_for, read_routing_vector};
 pub use relocation::{
@@ -44,8 +45,8 @@ pub use relocation::{
 pub use transitions::begin_merge;
 pub use transitions::{
     AtomicLeafMergePlan, AtomicLeafSplitPlan, ExposeOutcome, FinalizeMergeOutcome, FinalizeOutcome,
-    MergeOrBegin, MergeStart, SplitStart, finalize_merge, finalize_split, merge_or_begin,
-    split_or_expose,
+    MergeOrBegin, MergeStart, ReservedSplitKeys, SplitStart, finalize_merge, finalize_split,
+    merge_or_begin, split_or_expose,
 };
 
 use crate::api::{Error, ErrorKind, LogicalIndexId, PartitionKey, Result};

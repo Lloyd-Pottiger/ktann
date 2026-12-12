@@ -8,10 +8,10 @@ use std::cmp::Ordering;
 use crate::api::{DataType, ErrorKind, IndexName, LogicalIndexId, PartitionKey, Value};
 use crate::storage::keys::{
     LogicalKey, MAX_RECORD_ID_BYTES, MAX_STRING_BYTES, MAX_TREE_KEY_BYTES, TreeKey,
-    build_state_key, centroid_key, child_entry_key, decode_key, header_key, index_id_allocator_key,
-    index_range, leaf_center_key, leaf_counter_key, leaf_counter_precedes, leaf_counter_range,
-    leaf_entry_key, location_key, maintenance_hint_bucket, maintenance_hint_bucket_range,
-    maintenance_hint_key, maintenance_hint_range, manifest_key, name_directory_key,
+    build_state_key, child_entry_key, decode_key, header_key, index_id_allocator_key, index_range,
+    leaf_center_key, leaf_counter_key, leaf_counter_precedes, leaf_counter_range, leaf_entry_key,
+    location_key, maintenance_hint_bucket, maintenance_hint_bucket_range, maintenance_hint_key,
+    maintenance_hint_range, manifest_key, name_directory_key, partition_key_allocator_key,
     partition_range, payload_key, record_key, tree_manifest_key,
 };
 use bytes::Bytes;
@@ -169,7 +169,8 @@ fn partition_family_golden_bytes() {
     assert_eq!(leaf_center_key(id(1), &tree_key, pk(1)), expected(&[0x03]));
     // A trailing byte after a fixed subkind is not a key.
     assert!(is_corrupt(&types, &expected(&[0x03, 0x00])));
-    assert_eq!(centroid_key(id(1), &tree_key, pk(1)), expected(&[0x08]));
+    // The retired partition subkind 0x08 (`Centroid`) must fail closed.
+    assert!(is_corrupt(&types, &expected(&[0x08])));
     assert_eq!(
         leaf_entry_key(id(1), &tree_key, pk(1), &Bytes::from_static(b"x")).expect("valid id"),
         expected(&[0x04, b'x'])
@@ -389,6 +390,7 @@ fn encode_key(key: &LogicalKey) -> Vec<u8> {
         LogicalKey::IndexIdAllocator => index_id_allocator_key(),
         LogicalKey::IndexNameDirectory(name) => name_directory_key(name),
         LogicalKey::Manifest(index) => manifest_key(*index),
+        LogicalKey::PartitionKeyAllocator(index) => partition_key_allocator_key(*index),
         LogicalKey::Record { index, id } => record_key(*index, id).expect("valid id"),
         LogicalKey::Location { index, id } => location_key(*index, id).expect("valid id"),
         LogicalKey::Payload { index, id } => payload_key(*index, id).expect("valid id"),
@@ -398,11 +400,6 @@ fn encode_key(key: &LogicalKey) -> Vec<u8> {
             tree_key,
             partition,
         } => header_key(*index, tree_key, *partition),
-        LogicalKey::Centroid {
-            index,
-            tree_key,
-            partition,
-        } => centroid_key(*index, tree_key, *partition),
         LogicalKey::LeafCenter {
             index,
             tree_key,
@@ -444,6 +441,7 @@ fn every_key_family_round_trips() {
         LogicalKey::IndexIdAllocator,
         LogicalKey::IndexNameDirectory(IndexName::new("name").expect("valid")),
         LogicalKey::Manifest(index),
+        LogicalKey::PartitionKeyAllocator(index),
         LogicalKey::Record {
             index,
             id: Bytes::from_static(b"rec"),
@@ -461,11 +459,6 @@ fn every_key_family_round_trips() {
             tree_key: tree_key.clone(),
         },
         LogicalKey::Header {
-            index,
-            tree_key: tree_key.clone(),
-            partition,
-        },
-        LogicalKey::Centroid {
             index,
             tree_key: tree_key.clone(),
             partition,
@@ -561,11 +554,6 @@ fn partition_keys_round_trip_at_tree_key_ceiling() {
                 tree_key: tree_key.clone(),
                 partition,
             },
-            LogicalKey::Centroid {
-                index,
-                tree_key: tree_key.clone(),
-                partition,
-            },
             LogicalKey::LeafCenter {
                 index,
                 tree_key: tree_key.clone(),
@@ -641,12 +629,12 @@ fn decode_rejects_every_truncation_of_every_valid_key() {
         index_id_allocator_key(),
         name_directory_key(&IndexName::new("n").expect("valid")),
         manifest_key(index),
+        partition_key_allocator_key(index),
         record_key(index, &Bytes::from_static(b"r")).expect("valid id"),
         location_key(index, &Bytes::from_static(b"r")).expect("valid id"),
         payload_key(index, &Bytes::from_static(b"r")).expect("valid id"),
         tree_manifest_key(index, &tree_key),
         header_key(index, &tree_key, partition),
-        centroid_key(index, &tree_key, partition),
         leaf_entry_key(index, &tree_key, partition, &Bytes::from_static(b"x")).expect("valid id"),
         child_entry_key(index, &tree_key, partition, pk(2)),
         maintenance_hint_key(index, &tree_key, partition),
@@ -673,9 +661,9 @@ fn decode_rejects_trailing_bytes_on_fixed_terminal_keys() {
     let fixed = [
         index_id_allocator_key(),
         manifest_key(index),
+        partition_key_allocator_key(index),
         tree_manifest_key(index, &tree_key),
         header_key(index, &tree_key, partition),
-        centroid_key(index, &tree_key, partition),
         child_entry_key(index, &tree_key, partition, pk(2)),
         maintenance_hint_key(index, &tree_key, partition),
     ];
@@ -1130,4 +1118,25 @@ fn maintenance_hint_golden_bytes_ordering_and_fail_closed_decode() {
         &types,
         b"\x01\x00\x00\x00\x00\x00\x00\x00\x01\x07\x00\x00\x61\x00\x00\x00\x00\x00\x00\x00\x01"
     ));
+}
+
+#[test]
+fn partition_key_allocator_and_removed_centroid_subkind() {
+    let index = id(7);
+    let encoded = partition_key_allocator_key(index);
+    assert_eq!(encoded, b"\x01\x00\x00\x00\x00\x00\x00\x00\x07\x06");
+    assert_eq!(
+        decode_key(&[], &Bytes::from(encoded.clone())).expect("decode allocator key"),
+        LogicalKey::PartitionKeyAllocator(index)
+    );
+    // Trailing bytes on PartitionKeyAllocator key fail closed.
+    let mut with_trailing = encoded;
+    with_trailing.push(0x00);
+    assert!(is_corrupt(&[], &with_trailing));
+
+    // Legacy partition subkind 0x08 (`Centroid`) is rejected fail-closed.
+    let empty_tk = TreeKey::encode(&[], &[]).expect("empty tree key");
+    let mut legacy_centroid = header_key(index, &empty_tk, pk(2));
+    *legacy_centroid.last_mut().expect("subkind byte") = 0x08;
+    assert!(is_corrupt(&[], &legacy_centroid));
 }

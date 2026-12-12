@@ -60,8 +60,13 @@ impl LogicalIndexId {
 pub struct PartitionKey(NonZeroU64);
 
 impl PartitionKey {
-    /// The fixed root Partition Key (`PartitionKey(1)`) of every tree.
-    pub(crate) const ROOT: Self = Self(NonZeroU64::MIN);
+    /// The initial root Partition Key (`PartitionKey(1)`) installed when a tree
+    /// is created or bulk-built.
+    ///
+    /// A tree's active root is always authoritative in its `TreeManifest` and
+    /// changes whenever the root splits; never assume `partition == INITIAL_ROOT`
+    /// identifies the current root.
+    pub(crate) const INITIAL_ROOT: Self = Self(NonZeroU64::MIN);
 
     /// Creates a nonzero Partition Key.
     pub fn new(value: u64) -> Result<Self> {

@@ -349,7 +349,16 @@ async fn leaf_layout_fingerprint_from_backend<B: Backend>(
     else {
         return Err(corrupt());
     };
-    let high_water = tree.partition_key_high_water().get();
+    let raw_allocator = txn
+        .get(Bytes::from(keys::partition_key_allocator_key(index)))
+        .await?
+        .ok_or_else(corrupt)?;
+    let PersistentValue::PartitionKeyAllocator(allocator) =
+        codec.decode(&LogicalKey::PartitionKeyAllocator(index), raw_allocator)?
+    else {
+        return Err(corrupt());
+    };
+    let high_water = allocator.high_water().get();
     if high_water > 262_144 {
         return Err(Error::new(ErrorKind::LimitExceeded));
     }
@@ -430,7 +439,7 @@ async fn leaf_layout_fingerprint_from_backend<B: Backend>(
     let mut hash = Sha256::new();
     hash.update(b"ktann-benchmark-leaf-layout-v1");
     for (partition, entry_count) in all_leaves {
-        let centroid = if partition == PartitionKey::ROOT {
+        let centroid = if partition == tree.root() {
             leaf_centroids
                 .get(&partition)
                 .map_or(&[][..], Vec::as_slice)

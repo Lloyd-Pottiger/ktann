@@ -11,7 +11,7 @@ use crate::storage::values::{
     ChildEntry, IndexManifest, PartitionCentroid, PartitionHeader, PartitionState,
     PartitionTransition, ValueCodec, expect_child_entry, expect_stored_header,
 };
-use crate::storage::{LogicalRange, LogicalReader, WriteLogicalTxn};
+use crate::storage::{LogicalRange, LogicalReader, WriteLogicalTxn, tree_manifest};
 
 use super::{corrupt, read_header, read_headers};
 
@@ -55,16 +55,17 @@ fn parse_raw_child_key(
 }
 
 /// Probes `parent_bodies` in bounded batches for `ChildEntry(parent, child)`,
-/// returning the unique owning parent or `Corruption` on missing/duplicate edge.
-async fn find_incoming_parent_in<R: LogicalReader>(
+/// returning the unique owning `(parent, ChildEntry)` or `Corruption` on
+/// missing/duplicate edge.
+async fn find_incoming_edge_in<R: LogicalReader>(
     reader: &mut R,
     manifest: &IndexManifest,
     tree_key: &TreeKey,
     child: PartitionKey,
     parent_bodies: &[PartitionKey],
-) -> Result<PartitionKey> {
+) -> Result<(PartitionKey, ChildEntry)> {
     let index = manifest.logical_index_id();
-    let mut found: Option<PartitionKey> = None;
+    let mut found: Option<(PartitionKey, ChildEntry)> = None;
     for chunk in parent_bodies.chunks(DISCOVERY_BODY_BATCH) {
         let keys: Vec<LogicalKey> = chunk
             .iter()
@@ -77,15 +78,92 @@ async fn find_incoming_parent_in<R: LogicalReader>(
             })
             .collect();
         for (&parent, value) in chunk.iter().zip(reader.batch_get(keys).await?) {
-            if expect_child_entry(value)?.is_some() {
+            if let Some(entry) = expect_child_entry(value)? {
                 if found.is_some() {
                     return Err(corrupt());
                 }
-                found = Some(parent);
+                found = Some((parent, entry));
             }
         }
     }
     found.ok_or_else(corrupt)
+}
+
+/// Probes `parent_bodies` in bounded batches for `ChildEntry(parent, child)`,
+/// returning the unique owning parent or `Corruption` on missing/duplicate edge.
+async fn find_incoming_parent_in<R: LogicalReader>(
+    reader: &mut R,
+    manifest: &IndexManifest,
+    tree_key: &TreeKey,
+    child: PartitionKey,
+    parent_bodies: &[PartitionKey],
+) -> Result<PartitionKey> {
+    find_incoming_edge_in(reader, manifest, tree_key, child, parent_bodies)
+        .await
+        .map(|(parent, _)| parent)
+}
+
+/// Reads the immutable `PartitionCentroid`s of an internal `DrainingSplit`
+/// source's two targets (`left`, `right`) from their incoming `ChildEntry`
+/// edges.
+///
+/// Fast path probes `[ChildEntry(parent_hint, left), ChildEntry(parent_hint, right)]`
+/// in one O(1) batch. If either target migrated to a different parent during a
+/// concurrent ancestor split or merge, falls back to root-down level discovery
+/// for the missing target(s).
+pub(crate) async fn read_split_target_centroids<R: LogicalReader>(
+    reader: &mut R,
+    manifest: &IndexManifest,
+    tree_key: &TreeKey,
+    source_header: PartitionHeader,
+    left: PartitionKey,
+    right: PartitionKey,
+) -> Result<[PartitionCentroid; 2]> {
+    let index = manifest.logical_index_id();
+    let parent_hint = source_header.parent_hint().ok_or_else(corrupt)?;
+    let mut values = reader
+        .batch_get(vec![
+            LogicalKey::ChildEntry {
+                index,
+                tree_key: tree_key.clone(),
+                partition: parent_hint,
+                child: left,
+            },
+            LogicalKey::ChildEntry {
+                index,
+                tree_key: tree_key.clone(),
+                partition: parent_hint,
+                child: right,
+            },
+        ])
+        .await?
+        .into_iter();
+    let (Some(left_raw), Some(right_raw)) = (values.next(), values.next()) else {
+        return Err(Error::new(ErrorKind::Backend));
+    };
+    let mut left_entry = expect_child_entry(left_raw)?;
+    let mut right_entry = expect_child_entry(right_raw)?;
+    if left_entry.is_none() || right_entry.is_none() {
+        let parent_level = source_header.level().checked_add(1).ok_or_else(corrupt)?;
+        let parent_bodies = level_bodies(reader, manifest, tree_key, parent_level).await?;
+        if left_entry.is_none() {
+            left_entry = Some(
+                find_incoming_edge_in(reader, manifest, tree_key, left, &parent_bodies)
+                    .await?
+                    .1,
+            );
+        }
+        if right_entry.is_none() {
+            right_entry = Some(
+                find_incoming_edge_in(reader, manifest, tree_key, right, &parent_bodies)
+                    .await?
+                    .1,
+            );
+        }
+    }
+    let left_centroid = left_entry.ok_or_else(corrupt)?.model().clone();
+    let right_centroid = right_entry.ok_or_else(corrupt)?.model().clone();
+    Ok([left_centroid, right_centroid])
 }
 
 /// Resolves `child`'s unique parent inside already-discovered `parent_bodies`,
@@ -425,14 +503,13 @@ async fn scan_child_keys_raw<R: LogicalReader>(
     Ok(())
 }
 
-/// Walks from the root down to `level`, returning every partition body at
-/// that level, by the exact bounded root-down walk of ADR 0007.
+/// Walks from the tree's authoritative root (`TreeManifest.root`) down to
+/// `level`, returning every partition body at that level, by the exact bounded
+/// root-down walk of ADR 0007.
 ///
 /// Used as the fallback path on stale `parent_hint`s and for full-level merge
-/// target discovery. While the root is `DrainingSplit` its targets have no
-/// incoming edge of their own, so the exclusive target slots named by the
-/// root Header's inline transition are added to the root's level. A level that
-/// fails to decrement and an unreachable level are Corruption.
+/// target discovery. A root is always `Ready`; a level that fails to decrement
+/// and an unreachable level are Corruption.
 async fn level_bodies<R: LogicalReader>(
     reader: &mut R,
     manifest: &IndexManifest,
@@ -440,33 +517,17 @@ async fn level_bodies<R: LogicalReader>(
     level: u32,
 ) -> Result<Vec<PartitionKey>> {
     let index = manifest.logical_index_id();
-    let root = PartitionKey::ROOT;
+    let root = tree_manifest::read_root(reader, index, tree_key).await?;
     let root_header = read_header(reader, index, tree_key, root).await?;
-    if root_header.level() < level {
+    if !root_header.is_root()
+        || root_header.transition() != PartitionTransition::Ready
+        || root_header.level() < level
+    {
         return Err(corrupt());
     }
 
     let mut current_level = root_header.level();
     let mut bodies = vec![root];
-    match root_header.transition() {
-        PartitionTransition::Ready => {}
-        PartitionTransition::DrainingSplit { left, right } => {
-            if left == right || left == root || right == root {
-                return Err(corrupt());
-            }
-            let headers = read_headers(reader, index, tree_key, &[left, right]).await?;
-            for (target, header) in [left, right].into_iter().zip(headers) {
-                let header = header.ok_or_else(corrupt)?;
-                if header.level() != root_header.level() {
-                    return Err(corrupt());
-                }
-                bodies.push(target);
-            }
-        }
-        PartitionTransition::ReceivingSplit { .. } | PartitionTransition::Merging => {
-            return Err(corrupt());
-        }
-    }
 
     loop {
         if current_level == level {

@@ -180,12 +180,12 @@ impl LeafAccumulator {
             let before = update.snapshot;
             let after = update.current()?;
             if after.state() != PartitionState::Ready
-                || !maintenance_hints::is_actionable(config, partition, after)
+                || !maintenance_hints::is_actionable(config, after)
             {
                 continue;
             }
             let max = config.max_partition_entries(after.level());
-            let crossed = !maintenance_hints::is_actionable(config, partition, before);
+            let crossed = !maintenance_hints::is_actionable(config, before);
             let periodic_nudge = after.entry_count() > max
                 && max > 0
                 && after.entry_count() / max > before.entry_count() / max;

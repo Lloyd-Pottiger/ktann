@@ -8,9 +8,9 @@ use ktann::api::{
 use ktann::storage::backend::{AdmissionBudget, Backend, HardLimits, ScanLimits, WriteTxn};
 use ktann::storage::keys::{self, LogicalKey, TreeKey};
 use ktann::storage::values::{
-    IndexIdAllocator, IndexLifecycle, IndexManifest, IndexNameEntry, LeafEntry, PartitionCentroid,
-    PartitionHeader, PartitionTransition, PersistentValue, StoredHeader, TreeManifest, ValueCodec,
-    ValueKind, VectorRecord,
+    IndexIdAllocator, IndexLifecycle, IndexManifest, IndexNameEntry, LeafEntry, PartitionHeader,
+    PartitionTransition, PersistentValue, StoredHeader, TreeManifest, ValueCodec, ValueKind,
+    VectorRecord,
 };
 use ktann::storage::{
     LogicalRange, MutationBuilder, ReadLogicalTxn, TransactionSize, WriteLogicalTxn,
@@ -177,16 +177,6 @@ async fn partition_scans_decode_mixed_families_and_page_without_read_ahead() {
             )
             .expect("queue Leaf Entry");
     }
-    mutations
-        .put(
-            LogicalKey::Centroid {
-                index: id(7),
-                tree_key: tree_key.clone(),
-                partition,
-            },
-            PersistentValue::PartitionCentroid(PartitionCentroid::new(&[0.0_f32]).unwrap()),
-        )
-        .expect("queue centroid");
     for (entry_key, value) in crate::support::builders::header_entries(
         id(7),
         &tree_key,
@@ -238,7 +228,6 @@ async fn partition_scans_decode_mixed_families_and_page_without_read_ahead() {
             ValueKind::PartitionHeader,
             ValueKind::LeafEntry,
             ValueKind::LeafEntry,
-            ValueKind::PartitionCentroid,
         ]
     );
 

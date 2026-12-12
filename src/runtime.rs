@@ -56,6 +56,7 @@ pub(crate) mod fixup;
 pub(crate) mod key_pool;
 pub(crate) mod lifecycle;
 pub(crate) mod reads;
+pub(crate) mod root_hints;
 pub(crate) mod search;
 pub(crate) mod verify;
 pub(crate) mod writes;
@@ -212,6 +213,7 @@ impl<B: Backend> Runtime<B> {
                     maintenance_cancel,
                     graph_maintenance,
                     key_pool: key_pool::PartitionKeyPool::new(),
+                    root_hints: Arc::new(root_hints::RootHintCache::new()),
                     activity: AtomicUsize::new(0),
                     backend: AsyncRwLock::new(Some(Arc::new(backend))),
                     terminal: Notify::new(),
@@ -488,6 +490,16 @@ impl<B: Backend> OperationContext<B> {
     /// Borrows the Runtime's Partition Cache without cloning its `Arc`.
     pub(crate) fn partition_cache_ref(&self) -> &PartitionCache {
         self.runtime.partition_cache.as_ref()
+    }
+
+    /// Borrows the Runtime's advisory `(LogicalIndexId, TreeKey) -> root` hint cache.
+    pub(crate) fn root_hints(&self) -> &root_hints::RootHintCache {
+        self.runtime.root_hints.as_ref()
+    }
+
+    /// Shares the Runtime's advisory `(LogicalIndexId, TreeKey) -> root` hint cache.
+    pub(crate) fn root_hints_arc(&self) -> Arc<root_hints::RootHintCache> {
+        Arc::clone(&self.runtime.root_hints)
     }
 
     /// Returns the configured per-level beam for foreground write routing.
@@ -788,8 +800,10 @@ pub(crate) struct RuntimeInner<B: Backend> {
     maintenance_cancel: CancellationToken,
     /// Present only when `maintenance_workers > 0`; `None` on read-only runtimes.
     graph_maintenance: Option<graph_maintenance::GraphMaintenance>,
-    /// ADR 0013 process-local bounded Partition Key reservation pool.
+    /// ADR 0013 process-local index-wide Partition Key reservation pool.
     key_pool: key_pool::PartitionKeyPool,
+    /// Lightweight advisory `(LogicalIndexId, TreeKey) -> root` hint cache.
+    root_hints: Arc<root_hints::RootHintCache>,
     /// Lock-free active operation/worker count packed with monotonic lifecycle
     /// phase bits (`PHASE_CLOSING`, `PHASE_RELEASING`, `PHASE_CLOSED`).
     activity: AtomicUsize,
@@ -800,8 +814,8 @@ pub(crate) struct RuntimeInner<B: Backend> {
 }
 
 impl<B: Backend> RuntimeInner<B> {
-    /// Reserves one `(left, right)` Partition Key pair for a split from this
-    /// Runtime's bounded ADR 0013 process-local reservation pool.
+    /// Reserves never-reused Partition Keys for a split (`3` for a root split,
+    /// `2` for a non-root split) from this Runtime's index-wide pool (ADR 0013).
     ///
     /// Callers must hold an active Runtime activity slot (such as a maintenance
     /// worker's `WorkerGuard` or an admitted foreground operation) so shutdown
@@ -809,21 +823,31 @@ impl<B: Backend> RuntimeInner<B> {
     pub(crate) async fn reserve_split_keys(
         &self,
         manifest: &crate::storage::values::IndexManifest,
-        tree_key: &crate::storage::keys::TreeKey,
-    ) -> Result<(crate::api::PartitionKey, crate::api::PartitionKey)> {
+        is_root: bool,
+    ) -> Result<crate::storage::topology::ReservedSplitKeys> {
         let Some(backend) = self.accepting_backend() else {
             return Err(Error::new(ErrorKind::RuntimeClosed));
         };
         let retry = lifecycle::RetryPolicy::for_fixup(&self.config);
         self.key_pool
-            .reserve_pair(
+            .reserve_split_keys(
                 backend.as_ref(),
                 manifest,
-                tree_key,
+                is_root,
                 &retry,
                 Some(&self.maintenance_cancel),
             )
             .await
+    }
+
+    /// Updates the advisory root-Partition-Key hint for `(index, tree_key)`.
+    pub(crate) fn note_tree_root(
+        &self,
+        index: LogicalIndexId,
+        tree_key: &crate::storage::keys::TreeKey,
+        root: crate::api::PartitionKey,
+    ) {
+        self.root_hints.note(index, tree_key, root);
     }
 
     /// Builds the maintenance step context of this Runtime: its split key

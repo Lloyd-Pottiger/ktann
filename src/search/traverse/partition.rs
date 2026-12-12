@@ -1,12 +1,12 @@
-//! Snapshot metadata validation and root transitions.
+//! Snapshot metadata validation.
 //!
-//! Root transitions are applied before empty-body skipping so every committed
-//! topology remains searchable, even when the source body is empty. Search is
-//! strictly read-only and never collects or enqueues maintenance work.
+//! Search is strictly read-only and never inspects split/merge transitions:
+//! every root is `Ready` and every non-root partition is reached purely via its
+//! unique incoming `ChildEntry` (Invariant 3).
 
 use crate::api::{Error, ErrorKind, Result};
 use crate::search::predicate::CompiledPredicate;
-use crate::storage::values::{PartitionHeader, PartitionTransition};
+use crate::storage::values::{PartitionHeader, PartitionState};
 
 use super::VisitContext;
 use super::frontier::{Frontier, FrontierEntry};
@@ -18,8 +18,8 @@ pub(super) struct PreparedVisit<'a> {
     pub(super) predicate: Option<&'a CompiledPredicate>,
 }
 
-/// Validates one charged visit's metadata, applies root transitions, and skips
-/// authoritatively empty partition bodies.
+/// Validates one charged visit's metadata and skips authoritatively empty
+/// partition bodies.
 pub(super) fn prepare<'a>(
     context: &VisitContext<'a>,
     frontier: &mut Frontier,
@@ -38,12 +38,11 @@ pub(super) fn prepare<'a>(
     }
     let level = header.level();
 
-    if entry.is_root() {
-        apply_root_state(frontier, entry, &header)?;
+    if entry.is_root() && (!header.is_root() || header.state() != PartitionState::Ready) {
+        return Err(Error::new(ErrorKind::Corruption));
     }
 
-    // Root split targets have already been injected above. The exact count
-    // authoritatively proves an empty internal body has no Child Entries.
+    // The exact count authoritatively proves an empty internal body has no Child Entries.
     if level > 1 && header.entry_count() == 0 {
         return Ok(None);
     }
@@ -66,29 +65,4 @@ pub(super) fn prepare<'a>(
         header,
         predicate,
     }))
-}
-
-/// Applies the root-only intermediate topology rules directly from the
-/// root `PartitionHeader`'s inline transition.
-///
-/// A `DrainingSplit` root's targets have no incoming Child Entry yet, so
-/// both persisted targets join the root's own level's frontier explicitly
-/// without an extra KV round trip. A root can never be a split target or
-/// merge source.
-fn apply_root_state(
-    frontier: &mut Frontier,
-    entry: FrontierEntry,
-    header: &PartitionHeader,
-) -> Result<()> {
-    match header.transition() {
-        PartitionTransition::Ready => Ok(()),
-        PartitionTransition::DrainingSplit { left, right } => {
-            frontier.inject(entry.tree, left, header.level())?;
-            frontier.inject(entry.tree, right, header.level())?;
-            Ok(())
-        }
-        PartitionTransition::ReceivingSplit { .. } | PartitionTransition::Merging => {
-            Err(Error::new(ErrorKind::Corruption))
-        }
-    }
 }
