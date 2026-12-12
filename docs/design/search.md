@@ -204,20 +204,38 @@ End-to-end search critical path (`src/runtime/search.rs` -> `src/search/plan.rs`
      `MatchAll`, each parent contributes up to the next-level beam `B`, merged
      per `(level, tree)`.
    - **Filtered (`EffectiveLeaves`)**: Under either `Exact` or
-     `PartitionLocalHnsw`, `leaf_beam` (default `192`) targets leaves containing
-     at least one SQL `TRUE` entry **per Tree Key** (before rough candidate
-     pruning). `NoMatch` and zero-match `MayMatch` leaves consume visits but no
-     effective-leaf allowance. Retained upper branches group by `(level, tree)`
-     (bounded by `V` nearest candidates per group), adaptive refill waves keep a
-     floor of `MIN_EFFECTIVE_LEAF_WAVE = 16` (clamped by `leaf_beam` and
-     remaining visits), and per-tree anti-starvation triggers upper expansion
-     when `wasted_leaves_since_expand >= leaf_beam`. Under
-     `PartitionLocalHnsw`, internal partitions route via HNSW first
-     (`effective_ef = min(n, max(ef_search, B))`), retaining
-     `HnswFallbackParent` (sorted `hnsw_emitted` child keys) and lazily falling
-     back per parent to Exact SoA scan (skipping `hnsw_emitted` children) only
-     when HNSW leaves run dry before `leaf_beam` or anti-starvation fires.
-     Corrupt persisted graphs always fail closed as `Corruption`.
+     `PartitionLocalHnsw`, `leaf_beam` (default `192`) targets
+     `leaf_beam * CREDIT_SCALE` (`CREDIT_SCALE = 1_024`) fixed-point
+     effective-leaf credit **per Tree Key** (before rough candidate pruning).
+     Each scanned leaf with `m >= 1` SQL `TRUE` entries out of `n` entries
+     earns deterministic integer concave credit
+     `floor(1_024 * (m / denom)^(5/16))` via `u128::isqrt` (clamped to
+     `[1, 1_024]`), where `denom = max(n, min_leaf_partition_entries, 1)`;
+     leaves with at least 95% match density (`m * 20 >= denom * 19`, including
+     `AllMatch` `Ready` leaves) earn full `1_024` credit so high-selectivity
+     queries complete in Wave 1, while underfull leaves (such as 1-entry
+     `ReceivingSplit` targets) remain damped by `min_leaf_partition_entries`.
+     `NoMatch` and zero-match `MayMatch` leaves consume visits and earn zero
+     credit. Each visited leaf adds `1_024 - credit` to
+     `wasted_credit_since_expand`, triggering per-tree anti-starvation upper
+     expansion at `leaf_beam * 1_024`. Retained upper branches group by
+     `(level, tree)` (bounded by `V` nearest candidates per group); adaptive
+     metadata refill waves size from observed credit-per-leaf with floor
+     `MIN_EFFECTIVE_LEAF_WAVE = 16` (clamped by `leaf_beam` and remaining
+     visits) and ceiling `PARTITION_METADATA_BATCH = 1_024` (or `leaf_beam`
+     while unexpanded upper branches remain after partial matches so
+     anti-starvation re-evaluates before draining one subtree), while `visit_beam`
+     sub-batches charge `AllMatch` leaves their exact credit and `MayMatch`
+     leaves the sub-batch-start observed credit-per-leaf (capped at
+     `BODY_PREFETCH_BATCH = 256` leaves per wave, with `1_024` assumed on
+     Wave 1) so cold body scans run in O(1) lockstep `batch_scan` waves
+     independently of cache warmth. Under `PartitionLocalHnsw`, internal
+     partitions route via HNSW first (`effective_ef = min(n, max(ef_search, B))`),
+     retaining `HnswFallbackParent` (sorted `hnsw_emitted` child keys) and
+     lazily falling back per parent to Exact SoA scan (skipping `hnsw_emitted`
+     children) only when HNSW leaves run dry before `leaf_beam` or
+     anti-starvation fires. Corrupt persisted graphs always fail closed as
+     `Corruption`.
 5. **Synopsis Pruning & Candidate Screening**: Prune `NoMatch` leaves (1 visit,
    0 body reads/entries), decode/validate non-pruned leaf bodies, filter, and
    score via `GlobalCandidatePool` (§6.3).

@@ -25,8 +25,42 @@ use super::partition::PreparedVisit;
 
 /// Minimum speculative leaf-wave floor during `EffectiveLeaves` refill waves
 /// (bounded by `leaf_beam` and remaining partition visits) to prevent geometric
-/// wave collapse (`384 -> 192 -> 96 -> ... -> 1`) on moderate-selectivity filters.
+/// wave collapse (`192 -> 96 -> 48 -> ... -> 1`) on moderate-selectivity filters.
 const MIN_EFFECTIVE_LEAF_WAVE: u32 = 16;
+
+/// Fixed-point unit representing one full effective leaf (`1.0`).
+pub(super) const CREDIT_SCALE: u64 = 1_024;
+
+/// Deterministic fixed-point concave credit for a scanned leaf with `eligible`
+/// SQL `TRUE` entries out of `total` entries under `min_leaf` floor.
+///
+/// Computes `floor(CREDIT_SCALE * (m / denom)^(5/16))` via exact integer square
+/// roots (`u128::isqrt`), where `denom = max(total, min_leaf, 1)` and
+/// `m = min(eligible, denom)`. Leaves meeting at least 95% of `denom` earn full
+/// `CREDIT_SCALE` credit so high-selectivity filters (such as 99% / `AllMatch`)
+/// finish in Wave 1 without spurious refill waves, while underfull leaves (such
+/// as 1-entry `ReceivingSplit` targets) stay damped by `min_leaf`. Any leaf
+/// with `eligible >= 1` earns at least `1` unit of credit.
+pub(super) fn leaf_credit(eligible: usize, total: usize, min_leaf: u32) -> u64 {
+    if eligible == 0 {
+        return 0;
+    }
+    let denom = (total as u64).max(u64::from(min_leaf)).max(1);
+    let m = (eligible as u64).min(denom);
+    if m.saturating_mul(20) >= denom.saturating_mul(19) {
+        return CREDIT_SCALE;
+    }
+    // Exact integer `(m / denom)^(5/16) = (m / denom)^(1/4) * (m / denom)^(1/16)`
+    // in Q64/Q32 fixed point using four `u128::isqrt` calls (no libm `powf`).
+    let r64 = (u128::from(m) << 64) / u128::from(denom);
+    let r_half = r64.isqrt();
+    let r_qtr = (r_half << 32).isqrt();
+    let r_eighth = (r_qtr << 32).isqrt();
+    let r_16th = (r_eighth << 32).isqrt();
+    const _: () = assert!(CREDIT_SCALE == (1 << 10));
+    let scaled = ((r_qtr * r_16th) >> 54) as u64;
+    scaled.clamp(1, CREDIT_SCALE)
+}
 
 /// One queued frontier partition.
 ///
@@ -279,9 +313,15 @@ impl Frontier {
         self.pending.is_tree_satisfied(tree)
     }
 
-    /// Returns remaining effective leaves needed for `tree` (`u32::MAX` in `TopB`).
-    pub(super) fn remaining_effective_allowance(&self, tree: u32) -> u32 {
+    /// Returns remaining effective-leaf credit needed for `tree` (`u64::MAX` in `TopB`).
+    pub(super) fn remaining_effective_allowance(&self, tree: u32) -> u64 {
         self.pending.remaining_effective_allowance(tree)
+    }
+
+    /// Returns the deterministic per-`MayMatch`-leaf credit estimate for `tree`,
+    /// snapshotted before a sub-batch's `prepare_visit` calls advance `leaf_visits`.
+    pub(super) fn estimated_may_match_credit(&self, tree: u32) -> u64 {
+        self.pending.estimated_may_match_credit(tree)
     }
 
     /// Records one visited leaf (whether `NoMatch`, empty, or scanned) for
@@ -290,11 +330,11 @@ impl Frontier {
         self.pending.record_leaf_visit(tree);
     }
 
-    /// Counts an admitted leaf with exact predicate matches, before rough scoring,
+    /// Credits an admitted leaf with exact predicate matches, before rough scoring,
     /// and immediately evicts completed-tree buckets, fallback parents, and
     /// unvisited non-mandatory active-frontier entries.
-    pub(super) fn record_effective_leaf(&mut self, tree: u32) {
-        self.pending.record_effective_leaf(tree);
+    pub(super) fn record_effective_leaf(&mut self, tree: u32, credit: u64) {
+        self.pending.record_effective_leaf(tree, credit);
         if self.pending.is_tree_satisfied(tree) {
             let non_mandatory = self
                 .frontier
@@ -661,18 +701,22 @@ impl Frontier {
 }
 
 /// Per-tree progress counters for `EffectiveLeaves` filtered continuation.
+///
+/// `effective_credit` and `wasted_credit_since_expand` are in fixed-point
+/// units of [`CREDIT_SCALE`] (`1.0` full leaf = `CREDIT_SCALE`).
 #[derive(Clone, Copy, Default)]
 struct TreeProgress {
-    effective: u32,
+    effective_credit: u64,
     leaf_visits: u32,
-    wasted_leaves_since_expand: u32,
+    wasted_credit_since_expand: u64,
 }
 
 /// Filtered continuation state retained across waves until each tree reaches
-/// its `leaf_beam` effective-leaf target.
+/// its `leaf_beam * CREDIT_SCALE` effective-leaf target.
 struct EffectiveLeavesState {
     trees: Vec<TreeProgress>,
     leaf_beam: u32,
+    target_credit: u64,
     visit_limit: usize,
     /// HNSW-routed parents keyed by `(child_level, tree)` awaiting lazy
     /// Exact fallback if HNSW leaves run dry before `leaf_beam`.
@@ -688,6 +732,7 @@ impl EffectiveLeavesState {
         Ok(Self {
             trees,
             leaf_beam,
+            target_credit: u64::from(leaf_beam).saturating_mul(CREDIT_SCALE),
             visit_limit: visit_limit as usize,
             fallback_parents: BTreeMap::new(),
             fallback_bytes: 0,
@@ -696,13 +741,31 @@ impl EffectiveLeavesState {
 
     #[inline]
     fn is_satisfied(&self, tree: u32) -> bool {
-        self.trees[tree as usize].effective >= self.leaf_beam
+        self.trees[tree as usize].effective_credit >= self.target_credit
     }
 
     #[inline]
-    fn remaining_allowance(&self, tree: u32) -> u32 {
-        self.leaf_beam
-            .saturating_sub(self.trees[tree as usize].effective)
+    fn remaining_allowance(&self, tree: u32) -> u64 {
+        self.target_credit
+            .saturating_sub(self.trees[tree as usize].effective_credit)
+    }
+
+    #[inline]
+    fn remaining_min_leaves(&self, tree: u32) -> usize {
+        self.remaining_allowance(tree).div_ceil(CREDIT_SCALE) as usize
+    }
+
+    #[inline]
+    fn estimated_may_match_credit(&self, tree: u32) -> u64 {
+        let progress = self.trees[tree as usize];
+        if progress.leaf_visits == 0 {
+            return CREDIT_SCALE;
+        }
+        if progress.effective_credit > 0 {
+            (progress.effective_credit / u64::from(progress.leaf_visits)).max(1)
+        } else {
+            (CREDIT_SCALE / u64::from(progress.leaf_visits).max(2)).max(1)
+        }
     }
 
     fn pop_nearest_fallback_parent(&mut self, key: &(u32, u32)) -> Option<HnswFallbackParent> {
@@ -785,10 +848,16 @@ impl PendingLevels {
             .is_some_and(|state| state.is_satisfied(tree))
     }
 
-    fn remaining_effective_allowance(&self, tree: u32) -> u32 {
+    fn remaining_effective_allowance(&self, tree: u32) -> u64 {
         self.effective
             .as_ref()
-            .map_or(u32::MAX, |state| state.remaining_allowance(tree))
+            .map_or(u64::MAX, |state| state.remaining_allowance(tree))
+    }
+
+    fn estimated_may_match_credit(&self, tree: u32) -> u64 {
+        self.effective
+            .as_ref()
+            .map_or(CREDIT_SCALE, |state| state.estimated_may_match_credit(tree))
     }
 
     fn cap_for(&self, level: u32, leaf_beam: u32, remaining: u32) -> usize {
@@ -857,18 +926,19 @@ impl PendingLevels {
         if let Some(state) = &mut self.effective {
             let progress = &mut state.trees[tree as usize];
             progress.leaf_visits = progress.leaf_visits.saturating_add(1);
-            progress.wasted_leaves_since_expand =
-                progress.wasted_leaves_since_expand.saturating_add(1);
+            progress.wasted_credit_since_expand = progress
+                .wasted_credit_since_expand
+                .saturating_add(CREDIT_SCALE);
         }
     }
 
-    fn record_effective_leaf(&mut self, tree: u32) {
+    fn record_effective_leaf(&mut self, tree: u32, credit: u64) {
         let completed = self.effective.as_mut().is_some_and(|state| {
             let progress = &mut state.trees[tree as usize];
-            progress.effective = progress.effective.saturating_add(1);
-            progress.wasted_leaves_since_expand =
-                progress.wasted_leaves_since_expand.saturating_sub(1);
-            progress.effective >= state.leaf_beam
+            progress.effective_credit = progress.effective_credit.saturating_add(credit);
+            progress.wasted_credit_since_expand =
+                progress.wasted_credit_since_expand.saturating_sub(credit);
+            progress.effective_credit >= state.target_credit
         });
         if completed {
             self.evict_tree(tree);
@@ -944,13 +1014,13 @@ impl PendingLevels {
             }
             let levels = bucket_levels.get(&tree).copied();
             let wasted_cap =
-                state.trees[tree as usize].wasted_leaves_since_expand >= state.leaf_beam;
+                state.trees[tree as usize].wasted_credit_since_expand >= state.target_credit;
             let trigger = match (fb_level, levels) {
                 (_, None) => true,
                 (_, Some((min_l, _))) if fb_level < min_l => true,
                 (1, Some((1, _))) => {
                     let queued_leaves = self.buckets.get(&(1, tree)).map_or(0, PendingBucket::len);
-                    queued_leaves < state.remaining_allowance(tree) as usize || wasted_cap
+                    queued_leaves < state.remaining_min_leaves(tree) || wasted_cap
                 }
                 (_, Some((1, upper_l))) => wasted_cap && upper_l.is_none_or(|ul| ul > fb_level),
                 _ => false,
@@ -968,7 +1038,7 @@ impl PendingLevels {
             } else {
                 usize::MAX
             };
-            let target = state.remaining_allowance(tree) as usize;
+            let target = state.remaining_min_leaves(tree);
             let mut popped_any = false;
             while let Some(parent) = state.pop_nearest_fallback_parent(&key) {
                 popped_any = true;
@@ -982,11 +1052,11 @@ impl PendingLevels {
             }
             // Reset the non-effective drain counter only when fallback feeds
             // level-1 leaves directly; when fallback feeds level >= 2 parents,
-            // keep `wasted_leaves_since_expand >= leaf_beam` so the immediately
+            // keep `wasted_credit_since_expand >= target_credit` so the immediately
             // following `promote()` promotes the newly unlocked upper branch
             // instead of scanning more far leaves first.
             if popped_any && fb_level == 1 {
-                state.trees[tree as usize].wasted_leaves_since_expand = 0;
+                state.trees[tree as usize].wasted_credit_since_expand = 0;
             }
         }
         ready
@@ -1105,6 +1175,7 @@ impl PendingLevels {
 
         // Decide the active level and bounded wave width per unfinished tree.
         let leaf_beam = state.leaf_beam;
+        let target_credit = state.target_credit;
         let mut targets: Vec<(u32, u32, usize)> = Vec::new();
         targets
             .try_reserve_exact(tree_levels.len())
@@ -1114,7 +1185,7 @@ impl PendingLevels {
             let chosen_level = if min_level == 1
                 && let Some(upper_l) = upper_level
             {
-                let drained_cap = progress.wasted_leaves_since_expand >= leaf_beam;
+                let drained_cap = progress.wasted_credit_since_expand >= target_credit;
                 // Short-circuit before `peek_min()` so `drained_cap` never
                 // triggers a wasted O(M log M) sort of the level-1 bucket right
                 // before an upper branch appends new leaves and re-heapifies it.
@@ -1140,10 +1211,23 @@ impl PendingLevels {
                 min_level
             };
             if chosen_level > 1 {
-                progress.wasted_leaves_since_expand = 0;
+                progress.wasted_credit_since_expand = 0;
             }
             let width = if chosen_level == 1 {
-                effective_leaf_wave_width(leaf_beam, progress.effective, progress.leaf_visits)
+                let raw = effective_leaf_wave_width(
+                    leaf_beam,
+                    progress.effective_credit,
+                    progress.leaf_visits,
+                );
+                // When unexpanded upper branches remain and partial-match leaves
+                // have already earned credit, cap each level-1 wave at `leaf_beam`
+                // so anti-starvation re-checks `wasted_credit_since_expand` before
+                // one subtree's low-density leaves consume the whole beam.
+                if upper_level.is_some() && progress.effective_credit > 0 {
+                    raw.min(leaf_beam)
+                } else {
+                    raw
+                }
             } else {
                 beam_width(leaf_beam, chosen_level)
             };
@@ -1214,29 +1298,33 @@ fn child_level_of(header: &PartitionHeader) -> Result<NonZeroU32> {
 /// Computes the next leaf metadata wave width for one tree in `EffectiveLeaves`.
 ///
 /// Wave 1 (`leaf_visits == 0`) requests exact `leaf_beam` (zero over-fetch on
-/// unfiltered/100%-matching predicates). Refill waves estimate required leaves
-/// from observed selectivity with a bounded floor (`MIN_EFFECTIVE_LEAF_WAVE`)
-/// to eliminate the geometric `384 -> 192 -> 96 -> ... -> 1` RTT tail while
-/// capping speculative metadata prefetch cleanly.
-fn effective_leaf_wave_width(leaf_beam: u32, done: u32, leaf_visits: u32) -> u32 {
-    let needed = leaf_beam.saturating_sub(done);
-    if needed == 0 || leaf_visits == 0 {
-        return needed;
+/// unfiltered/high-selectivity predicates). Refill waves estimate required
+/// leaves from observed credit-per-leaf with a bounded floor
+/// (`MIN_EFFECTIVE_LEAF_WAVE`) and ceiling (`PARTITION_METADATA_BATCH`) to
+/// eliminate geometric `192 -> 96 -> 48 -> ... -> 1` RTT tails across both
+/// moderate and highly selective filters.
+fn effective_leaf_wave_width(leaf_beam: u32, done_credit: u64, leaf_visits: u32) -> u32 {
+    let target = u64::from(leaf_beam).saturating_mul(CREDIT_SCALE);
+    let needed_credit = target.saturating_sub(done_credit);
+    if needed_credit == 0 {
+        return 0;
     }
-    let floor = needed.max(MIN_EFFECTIVE_LEAF_WAVE.min(leaf_beam));
-    let est = if done > 0 {
-        u64::from(needed)
+    let needed_full = needed_credit.div_ceil(CREDIT_SCALE);
+    if leaf_visits == 0 {
+        return u32::try_from(needed_full).unwrap_or(leaf_beam);
+    }
+    let floor = needed_full.max(u64::from(MIN_EFFECTIVE_LEAF_WAVE.min(leaf_beam)));
+    let est = if done_credit > 0 {
+        needed_credit
             .saturating_mul(u64::from(leaf_visits))
-            .div_ceil(u64::from(done))
+            .div_ceil(done_credit)
     } else {
-        u64::from(needed).saturating_mul(2)
+        u64::from(leaf_visits)
+            .saturating_mul(2)
+            .max(needed_full.saturating_mul(2))
     };
-    let cap = u64::from(needed)
-        .saturating_mul(4)
-        .max(u64::from(floor))
-        .min(super::PARTITION_METADATA_BATCH as u64);
-    u32::try_from(est.clamp(u64::from(floor), cap))
-        .unwrap_or(super::PARTITION_METADATA_BATCH as u32)
+    let cap = super::PARTITION_METADATA_BATCH as u64;
+    u32::try_from(est.clamp(floor, cap)).unwrap_or(super::PARTITION_METADATA_BATCH as u32)
 }
 
 /// Two-phase bounded bucket over `FrontierEntry` backed by stdlib `BinaryHeap`
@@ -1673,7 +1761,7 @@ mod tests {
             state.record_leaf_visit(0);
         }
         for _ in 0..3 {
-            state.record_effective_leaf(0);
+            state.record_effective_leaf(0, super::CREDIT_SCALE);
         }
         // Only 1 wasted leaf (< 4) and 12 queued leaves (>= 1 remaining): NO fallback!
         assert!(
@@ -1706,5 +1794,57 @@ mod tests {
             0,
             "fallback_bytes must return to 0 after all fallback parents are popped"
         );
+    }
+
+    #[test]
+    fn leaf_credit_concave_properties_and_receiving_split_damping() {
+        use super::{CREDIT_SCALE, leaf_credit};
+
+        assert_eq!(leaf_credit(0, 350, 64), 0);
+        assert_eq!(leaf_credit(0, 0, 64), 0);
+        // Full Ready leaves and >= 95% density leaves earn full 1.0 credit.
+        assert_eq!(leaf_credit(64, 64, 64), CREDIT_SCALE);
+        assert_eq!(leaf_credit(350, 350, 64), CREDIT_SCALE);
+        assert_eq!(leaf_credit(333, 350, 64), CREDIT_SCALE); // 95.1%
+        assert_eq!(leaf_credit(1, 1, 1), CREDIT_SCALE);
+
+        // A 1-entry ReceivingSplit leaf under min_leaf=64 cannot claim full credit.
+        let split_credit = leaf_credit(1, 1, 64);
+        assert!((1..CREDIT_SCALE / 3).contains(&split_credit));
+        assert_eq!(split_credit, leaf_credit(1, 64, 64));
+
+        // Monotonic in eligible matches and strictly concave over partial densities.
+        let mut prev = 0;
+        for m in 1..=350 {
+            let c = leaf_credit(m, 350, 64);
+            assert!((prev..=CREDIT_SCALE).contains(&c));
+            prev = c;
+        }
+        // Check representative 5/16-power operating points on a 350-entry leaf.
+        let c1 = leaf_credit(4, 350, 64); // ~1.1%
+        let c10 = leaf_credit(35, 350, 64); // 10%
+        let c50 = leaf_credit(175, 350, 64); // 50%
+        assert!((201..300).contains(&c1), "1% credit={c1}");
+        assert!((451..530).contains(&c10), "10% credit={c10}");
+        assert!((801..850).contains(&c50), "50% credit={c50}");
+    }
+
+    #[test]
+    fn wasted_credit_advances_anti_starvation_under_fractional_credit() {
+        use super::{CREDIT_SCALE, leaf_credit};
+
+        // beam = 2 -> target_credit = 2048. Each 1/64 leaf earns ~279 credit and
+        // wastes 745 credit, so 3 such leaves waste 2235 >= 2048 and trigger
+        // upper-branch anti-starvation even though every leaf matched once.
+        let mut state = PendingLevels::effective_leaves(2, 1, 64).unwrap();
+        let low = leaf_credit(1, 64, 64);
+        assert!(low < CREDIT_SCALE / 3);
+        for _ in 0..3 {
+            state.record_leaf_visit(0);
+            state.record_effective_leaf(0, low);
+        }
+        let progress = state.effective.as_ref().unwrap().trees[0];
+        assert!(progress.effective_credit < 2 * CREDIT_SCALE);
+        assert!(progress.wasted_credit_since_expand >= 2 * CREDIT_SCALE);
     }
 }
