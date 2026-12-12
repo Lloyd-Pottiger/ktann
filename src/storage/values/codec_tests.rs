@@ -1,15 +1,13 @@
 //! Canonical persistent-value codec contract tests.
 
-use std::num::NonZeroU32;
-
 use crate::api::{
     DataType, ErrorKind, FieldId, FieldSchema, IndexConfig, IndexName, LogicalIndexId, Metric,
     PartitionKey, SynopsisConfig, Value,
 };
 use crate::storage::keys::{LogicalKey, TreeKey};
 use crate::storage::values::{
-    BloomParameters, ChildEntry, IndexIdAllocator, IndexLifecycle, IndexManifest, IndexNameEntry,
-    LeafCounter, LeafCounterDelta, LeafEntry, OpaquePayload, PartitionCentroid, PartitionHeader,
+    ChildEntry, IndexIdAllocator, IndexLifecycle, IndexManifest, IndexNameEntry, LeafCounter,
+    LeafCounterDelta, LeafEntry, OpaquePayload, PartitionCentroid, PartitionHeader,
     PartitionSynopsis, PartitionTransition, PersistentValue, RecordLocation, StoredHeader,
     TreeManifest, ValueCodec, VectorRecord,
 };
@@ -48,11 +46,7 @@ fn rich_manifest() -> IndexManifest {
     let score = FieldSchema::new("score", DataType::F64)
         .expect("valid field")
         .nullable()
-        .with_synopsis(SynopsisConfig::MinMaxBloom {
-            expected_distinct: NonZeroU32::new(10).expect("nonzero"),
-            false_positive_rate: 0.5,
-        })
-        .expect("valid synopsis");
+        .with_synopsis(SynopsisConfig::MinMax);
     let config = IndexConfig::new(2, Metric::Cosine)
         .expect("valid config")
         .with_fields(vec![tenant, score])
@@ -425,142 +419,42 @@ fn incrementally_constructed_synopsis_has_golden_bytes_and_round_trips() {
     assert_eq!(synopsis.fields().len(), 1);
     let value = PersistentValue::PartitionSynopsis(synopsis);
     let bytes = index_codec(&manifest).encode(&value).expect("encode");
-    // tag 0x0b, field_count 1, flags 0x03 (has_null|has_extrema), min F64(1.0),
-    // max F64(2.0), bloom_len 2 (m=15 bits, k=1), plus exact deterministic Bloom bytes.
+    // tag 0x0b, field_count 1, flags 0x03 (has_null|has_extrema), min F64(1.0), max F64(2.0).
     assert_eq!(
         bytes,
-        b"\x0b\x00\x01\x03\x03\x3f\xf0\x00\x00\x00\x00\x00\x00\x03\x40\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x08\x10"
+        b"\x0b\x00\x01\x03\x03\x3f\xf0\x00\x00\x00\x00\x00\x00\x03\x40\x00\x00\x00\x00\x00\x00\x00"
     );
     assert_eq!(
         decode_value(index_codec(&manifest), id(7), &value, &bytes).expect("decode"),
         value
     );
-
-    // Multi-probe (k = 7, m = 154 bits -> 20 bytes) golden wire bytes locking down
-    // enhanced double hashing `probe(i) = (h1 + i*h2 + i*(i+1)/2) mod m` across processes.
-    let multi_config = IndexConfig::new(2, Metric::L2)
-        .expect("valid config")
-        .with_fields(vec![
-            FieldSchema::new("bucket", DataType::I64)
-                .expect("field")
-                .with_synopsis(SynopsisConfig::MinMaxBloom {
-                    expected_distinct: NonZeroU32::new(16).expect("nonzero"),
-                    false_positive_rate: 0.01,
-                })
-                .expect("valid bloom"),
-        ])
-        .expect("fields");
-    let multi_manifest =
-        IndexManifest::new(IndexLifecycle::Active, id(8), multi_config, [0; 32]).expect("manifest");
-    let params = multi_manifest.bloom_parameters()[0].expect("multi-probe params");
-    assert_eq!(params.bit_count(), 154);
-    assert_eq!(params.hash_count(), 7);
-    let mut multi_synopsis = PartitionSynopsis::empty(&multi_manifest);
-    multi_synopsis
-        .expand(&multi_manifest, &[Value::I64(-7)])
-        .expect("expand");
-    let multi_value = PersistentValue::PartitionSynopsis(multi_synopsis);
-    let multi_bytes = index_codec(&multi_manifest)
-        .encode(&multi_value)
-        .expect("encode multi-probe");
-    // tag 0x0b, field_count 1, flags 0x02 (has_extrema), min I64(-7), max I64(-7),
-    // bloom_len 20 (m=154, k=7), and 20-byte enhanced double-hashed Bloom for I64(-7)
-    // (golden XXH3-128 = 0x53b7_79fe_8cda_6696_20e4_eebe_2bf2_55d3).
-    assert_eq!(
-        multi_bytes,
-        b"\x0b\x00\x01\x02\x02\xff\xff\xff\xff\xff\xff\xff\xf9\x02\xff\xff\xff\xff\xff\xff\xff\xf9\x00\x00\x00\x14\x00\x10\x00\x00\x02\x00\x80\x00\x00\x00\x00\x40\x00\x00\x40\x00\x04\x80\x00\x00"
-    );
-    assert_eq!(
-        decode_value(
-            index_codec(&multi_manifest),
-            id(8),
-            &multi_value,
-            &multi_bytes
-        )
-        .expect("decode multi-probe"),
-        multi_value
-    );
-}
-
-#[test]
-fn derived_bloom_shape_meets_the_configured_false_positive_bound() {
-    let manifest = rich_manifest();
-    let parameters = manifest.bloom_parameters()[1].expect("score Bloom");
-    // n=10, p=0.5 -> m = ceil(-10*ln(0.5)/ln(2)^2) = 15, k = round(1.5*ln(2)) = 1.
-    assert_eq!((parameters.bit_count(), parameters.hash_count()), (15, 1));
-    let fpr = (1.0
-        - (-10.0 * f64::from(parameters.hash_count()) / f64::from(parameters.bit_count())).exp())
-    .powi(i32::from(parameters.hash_count()));
-    assert!(fpr <= 0.5, "theoretical FPR {fpr} exceeds 0.5");
-
-    // n=1, p=0.01 -> m = ceil(-ln(0.01)/ln(2)^2) = 10, k = round(10*ln(2)) = 7.
-    let strict = SynopsisConfig::MinMaxBloom {
-        expected_distinct: NonZeroU32::new(1).expect("nonzero"),
-        false_positive_rate: 0.01,
-    };
-    let strict = BloomParameters::derive(&strict)
-        .expect("derive strict Bloom")
-        .expect("Bloom parameters");
-    assert_eq!((strict.bit_count(), strict.hash_count()), (10, 7));
-
-    // n=128, p=0.01 -> m = 1227 (154 bytes), k = 7.
-    let leaf = SynopsisConfig::MinMaxBloom {
-        expected_distinct: NonZeroU32::new(128).expect("nonzero"),
-        false_positive_rate: 0.01,
-    };
-    let leaf = BloomParameters::derive(&leaf)
-        .expect("derive leaf Bloom")
-        .expect("Bloom parameters");
-    assert_eq!((leaf.bit_count(), leaf.hash_count()), (1_227, 7));
-    assert_eq!(leaf.bit_count().div_ceil(8), 154);
 }
 
 #[test]
 fn synopsis_size_limit_is_unified_across_config_and_manifest() {
-    // Tag (1), field count (2), flags (1), two Bool extrema (4), and Bloom length (4)
-    // take 12 bytes, leaving 65_524 bytes (524_192 bits) for the Bloom bitset.
-    // Under multi-probe sizing at fpr=0.5 (m = ceil(n / ln 2)):
-    //   n = 363_342 -> m = 524_192 bits -> 65_524 bytes (exact 65_536-byte limit).
-    //   n = 363_343 -> m = 524_194 bits -> 65_525 bytes (65_537 bytes, rejected!).
-    for (expected_distinct, should_fit) in [(363_342_u32, true), (363_343_u32, false)] {
-        let field = FieldSchema::new("flag", DataType::Bool)
-            .expect("valid field")
-            .with_synopsis(SynopsisConfig::MinMaxBloom {
-                expected_distinct: NonZeroU32::new(expected_distinct).expect("nonzero"),
-                false_positive_rate: 0.5,
-            })
-            .expect("valid synopsis");
-        let config_result = IndexConfig::new(1, Metric::L2)
-            .expect("valid config")
-            .with_fields(vec![field]);
-        if !should_fit {
-            assert_eq!(
-                config_result
-                    .expect_err("one byte over limit must be rejected by IndexConfig")
-                    .kind(),
-                ErrorKind::InvalidArgument
-            );
-            continue;
-        }
-        let config = config_result.expect("exactly at limit");
-        let manifest =
-            IndexManifest::new(IndexLifecycle::Active, id(1), config, [0; 32]).expect("fits");
-        let mut synopsis = PartitionSynopsis::empty(&manifest);
-        synopsis
-            .expand(&manifest, &[Value::Bool(false)])
-            .expect("expand synopsis");
-        synopsis
-            .expand(&manifest, &[Value::Bool(true)])
-            .expect("expand synopsis");
-        let value = PersistentValue::PartitionSynopsis(synopsis);
-        let codec = index_codec(&manifest);
-        let bytes = codec.encode(&value).expect("encode maximum Synopsis");
-        assert_eq!(bytes.len(), 65_536);
-        assert_eq!(
-            decode_value(codec, id(1), &value, &bytes).expect("decode"),
-            value
-        );
-    }
+    // 16 max-length String fields hit the exact MAX_SYNOPSIS_BYTES ceiling
+    // (1B tag + 2B count + 16 * (1B flags + 2 * (1B tag + 4B len + 1024B)) = 32_947B).
+    let fields = (0..16)
+        .map(|i| FieldSchema::new(format!("s_{i}"), DataType::String).expect("valid field"))
+        .collect();
+    let config = IndexConfig::new(1, Metric::L2)
+        .expect("valid config")
+        .with_fields(fields)
+        .expect("16 string fields fit");
+    let manifest = IndexManifest::new(IndexLifecycle::Active, id(1), config, [0; 32]).expect("fit");
+    let mut synopsis = PartitionSynopsis::empty(&manifest);
+    let lo: Vec<Value> = (0..16).map(|_| Value::String("a".repeat(1_024))).collect();
+    let hi: Vec<Value> = (0..16).map(|_| Value::String("z".repeat(1_024))).collect();
+    synopsis.expand(&manifest, &lo).expect("expand lo");
+    synopsis.expand(&manifest, &hi).expect("expand hi");
+    let value = PersistentValue::PartitionSynopsis(synopsis);
+    let codec = index_codec(&manifest);
+    let bytes = codec.encode(&value).expect("encode maximum Synopsis");
+    assert_eq!(bytes.len(), crate::storage::values::MAX_SYNOPSIS_BYTES);
+    assert_eq!(
+        decode_value(codec, id(1), &value, &bytes).expect("decode"),
+        value
+    );
 }
 
 #[test]
@@ -871,23 +765,17 @@ fn manifest_rejects_malformed_identity_configuration_and_discriminants() {
     bytes[16] = 0xff;
     assert_corrupt(decode_value(codec, id(1), &value, &bytes));
 
-    // Derived Bloom parameters are not persisted on wire; tampering
-    // with the stored SynopsisConfig discriminant or FPR still fails closed.
+    // Tampering with the stored SynopsisConfig discriminant (0 = MinMax, 1 = None)
+    // fails closed.
     let rich = PersistentValue::IndexManifest(Box::new(rich_manifest()));
     let bytes = codec.encode(&rich).expect("encode rich Manifest");
-    let fpr_bytes = 0.5_f64.to_bits().to_be_bytes();
-    let fpr_offset = bytes
-        .windows(fpr_bytes.len())
-        .position(|window| window == fpr_bytes)
-        .expect("stored SynopsisConfig false_positive_rate");
-    let mut bad_fpr = bytes.clone();
-    bad_fpr[fpr_offset..fpr_offset + 8].copy_from_slice(&f64::NAN.to_bits().to_be_bytes());
-    assert_corrupt(decode_value(codec, id(7), &rich, &bad_fpr));
-
+    let score_offset = bytes
+        .windows(b"score".len())
+        .position(|window| window == b"score")
+        .expect("stored score field name");
     let mut bad_synopsis_tag = bytes;
-    // The synopsis tag (0 = MinMax, 1 = MinMaxBloom, 2 = None) precedes
-    // expected_distinct (4B) + fpr (8B).
-    bad_synopsis_tag[fpr_offset - 5] = 3;
+    // After "score" (5B): data_type (1B), nullable (1B), synopsis_tag (1B).
+    bad_synopsis_tag[score_offset + 5 + 2] = 2;
     assert_corrupt(decode_value(codec, id(7), &rich, &bad_synopsis_tag));
 }
 
@@ -1094,32 +982,9 @@ fn schema_and_synopsis_invariants_fail_closed() {
         &nn_bytes,
     ));
 
-    // Read-path decode validates Bloom framing (exact byte length and zeroed
-    // trailing padding bits) without re-hashing extrema; semantic Bloom-vs-extrema
-    // consistency is audited offline by `Index::verify` (ADR 0019).
-    let bloom_params = manifest.bloom_parameters()[1].expect("score Bloom");
-    let bloom_bytes = usize::try_from(bloom_params.bit_count())
-        .expect("u32 fits usize")
-        .div_ceil(8);
-    let mut bad_len = codec.encode(&synopsis).expect("encode");
-    bad_len.pop();
-    assert_corrupt(decode_value(codec, id(7), &synopsis, &bad_len));
-
-    let remainder = bloom_params.bit_count() % 8;
-    if remainder != 0 {
-        let mut bad_padding = codec.encode(&synopsis).expect("encode");
-        let last = bad_padding.last_mut().expect("non-empty bloom");
-        *last |= 1_u8 << remainder;
-        assert_corrupt(decode_value(codec, id(7), &synopsis, &bad_padding));
-    }
-
-    let mut zeroed_bloom = codec.encode(&synopsis).expect("encode");
-    let bloom_start = zeroed_bloom.len() - bloom_bytes;
-    zeroed_bloom[bloom_start..].fill(0);
-    assert!(
-        decode_value(codec, id(7), &synopsis, &zeroed_bloom).is_ok(),
-        "wire-valid Bloom bitset defers extrema consistency checks to Index::verify"
-    );
+    let mut truncated = codec.encode(&synopsis).expect("encode");
+    truncated.pop();
+    assert_corrupt(decode_value(codec, id(7), &synopsis, &truncated));
 
     // An index where every non-Tree-Key field opts out via `SynopsisConfig::None`
     // has no synopsis rows and fails closed if any Synopsis value is decoded.
@@ -1131,8 +996,7 @@ fn schema_and_synopsis_invariants_fail_closed() {
             .with_fields(vec![
                 FieldSchema::new("tag", DataType::String)
                     .expect("field")
-                    .with_synopsis(SynopsisConfig::None)
-                    .expect("none synopsis"),
+                    .with_synopsis(SynopsisConfig::None),
             ])
             .expect("fields"),
         [0; 32],
@@ -1191,7 +1055,7 @@ fn reopened_manifest_reproduces_identical_index_value_bytes() {
     else {
         panic!("expected Index Manifest")
     };
-    assert_eq!(reopened.bloom_parameters(), manifest.bloom_parameters());
+    assert_eq!(*reopened, manifest);
     let value = PersistentValue::LeafEntry(LeafEntry::new(
         vec![Value::f64(2.5).expect("finite")],
         Bytes::from_static(&ZERO_CODE),

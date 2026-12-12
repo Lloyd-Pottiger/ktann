@@ -7,9 +7,9 @@ naturally encountered malformed encoding or invariant mismatch fails closed as
 
 - **Search traversal and cold graph loads**: validate wire framing, checksums,
   structural CSR bounds, and frontier-selected edges fail-closed while deferring
-  centroid `identity()` hashing, full layer-0 reachability DFS, Bloom-vs-extrema
-  consistency (`validate_bloom_consistency`), zero-Tree-Key `TreeManifest`
-  audits, and unselected-sibling edge audits to offline verification.
+  centroid `identity()` hashing, full layer-0 reachability DFS, zero-Tree-Key
+  `TreeManifest` audits, and unselected-sibling edge audits to offline
+  verification.
 - **Foreground write routing**: reads the structural `LogicalKey::Header`
   (with inline transition state) and checks unique parent ownership only for
   HNSW-selected children, leaving tree-wide unique ownership and transient

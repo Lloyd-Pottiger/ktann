@@ -80,8 +80,8 @@ backend rather than preventing adapter initialization. Create validates the
 worst-case key and every value kind implied by IndexConfig, while each actual
 encoding is checked again before entering a transaction. Validation covers
 every persistent key/value kind and uses that adapter's real codec encoded-
-length calculation with maximum Tree Key, Record ID, dimension, field values,
-and Bloom configuration rather than a parallel hand-maintained estimate.
+length calculation with maximum Tree Key, Record ID, dimension, and field values
+rather than a parallel hand-maintained estimate.
 Create success guarantees that every schema-valid single Record fits this
 adapter's limits; aggregate batch limits remain TransactionTooLarge. An
 oversized logical key or value is InvalidArgument with its key/value kind in

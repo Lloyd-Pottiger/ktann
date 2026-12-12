@@ -11,7 +11,6 @@
 //! default of 192. Directives may override it with `beam-size=`.
 
 use std::collections::HashSet;
-use std::num::NonZeroU32;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -1317,7 +1316,7 @@ fn parse_index_config(directive: &Directive) -> ktann::api::Result<IndexConfig> 
     Ok(config)
 }
 
-/// Parses `fields=name:type[?][@minmax|@bloom|@none],...`.
+/// Parses `fields=name:type[?][@minmax|@none],...`.
 fn parse_fields(directive: &Directive) -> ktann::api::Result<Vec<FieldSchema>> {
     let Some(spec) = directive.arg("fields") else {
         return Ok(Vec::new());
@@ -1346,17 +1345,13 @@ fn parse_fields(directive: &Directive) -> ktann::api::Result<Vec<FieldSchema>> {
         if let Some(syn) = synopsis_part {
             let synopsis = match syn {
                 "minmax" => SynopsisConfig::MinMax,
-                "bloom" => SynopsisConfig::MinMaxBloom {
-                    expected_distinct: NonZeroU32::new(64).expect("nonzero"),
-                    false_positive_rate: 0.01,
-                },
                 "none" => SynopsisConfig::None,
                 other => panic!(
-                    "line {}: unknown synopsis mode `@{other}` (use @minmax, @bloom, or @none)",
+                    "line {}: unknown synopsis mode `@{other}` (use @minmax or @none)",
                     directive.line
                 ),
             };
-            schema = schema.with_synopsis(synopsis)?;
+            schema = schema.with_synopsis(synopsis);
         }
         result.push(schema);
     }

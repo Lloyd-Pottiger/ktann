@@ -1,34 +1,20 @@
 //! Shared fixtures and verification helpers for Bulk Build integration tests.
 
-use std::num::NonZeroU32;
-
 use bytes::Bytes;
 use ktann::api::{
     BulkBuildOptions, DataType, FieldId, FieldSchema, Index, IndexConfig, Metric, Record,
-    RuntimeConfig, SynopsisConfig, Value, VerifyOptions,
+    RuntimeConfig, Value, VerifyOptions,
 };
 use ktann::runtime::Runtime;
 use ktann::storage::backend::Backend;
 use ktann_memory::MemoryBackend;
 
 pub(crate) fn config(metric: Metric, keyed: bool) -> IndexConfig {
-    let bloom = SynopsisConfig::MinMaxBloom {
-        expected_distinct: NonZeroU32::new(8).unwrap(),
-        false_positive_rate: 0.01,
-    };
     let bucket = FieldSchema::new("bucket", DataType::I64).unwrap();
     let name = FieldSchema::new("name", DataType::String).unwrap();
-    // Tree Key fields are exact-partitioned and forbid MinMaxBloom, so keyed
-    // configs exercise Tree-Key-only (zero-synopsis) Bulk Build while unkeyed
-    // configs exercise multi-probe Bloom synopses.
-    let fields = if keyed {
-        vec![bucket, name]
-    } else {
-        vec![
-            bucket.with_synopsis(bloom.clone()).unwrap(),
-            name.with_synopsis(bloom).unwrap(),
-        ]
-    };
+    // Keyed configs put all fields in the Tree Key (zero-synopsis Bulk Build),
+    // while unkeyed configs keep both fields as MinMax leaf synopses.
+    let fields = vec![bucket, name];
     let config = IndexConfig::new(3, metric)
         .unwrap()
         .with_leaf_partition_entries(2, 4)

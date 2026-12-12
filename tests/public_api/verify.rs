@@ -8,7 +8,6 @@
 //! memory limit stops the audit with `complete: false`; cancellation and
 //! deadline surface as errors. Verification never writes persistent data.
 
-use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -1273,8 +1272,7 @@ async fn empty_and_tree_key_only_schemas_omit_synopses_and_reject_stray_synopsis
                     FieldSchema::new("tenant", DataType::I64).unwrap(),
                     FieldSchema::new("label", DataType::String)
                         .unwrap()
-                        .with_synopsis(SynopsisConfig::None)
-                        .unwrap(),
+                        .with_synopsis(SynopsisConfig::None),
                 ])
                 .unwrap()
                 .with_tree_key_fields(vec![FieldId(0)])
@@ -1446,88 +1444,6 @@ async fn empty_and_tree_key_only_schemas_omit_synopses_and_reject_stray_synopsis
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn tampered_bloom_bits_detected_by_verify() {
-    let cfg = IndexConfig::new(1, Metric::L2)
-        .expect("config")
-        .without_local_graph()
-        .with_fields(vec![
-            FieldSchema::new("bucket", DataType::I64).expect("field"),
-            FieldSchema::new("tag", DataType::I64)
-                .expect("field")
-                .with_synopsis(SynopsisConfig::MinMaxBloom {
-                    expected_distinct: NonZeroU32::new(16).expect("nonzero"),
-                    false_positive_rate: 0.1,
-                })
-                .expect("bloom synopsis"),
-        ])
-        .expect("fields")
-        .with_tree_key_fields(vec![FieldId(0)])
-        .expect("tree key");
-    let (backend, runtime, index) = setup(cfg).await;
-    insert_all(&index, vec![record(0, 0.0, 1), record(1, 1.0, 1)]).await;
-    let manifest = crate::support::read_manifest(&backend, index.logical_index_id()).await;
-
-    let clean = index
-        .verify(VerifyOptions::default())
-        .await
-        .expect("verify clean");
-    assert!(clean.complete && clean.issues.is_empty(), "{clean:?}");
-
-    // Zeroing the Bloom bitset stays wire-valid on hot-path decode (ADR 0019),
-    // and offline `Index::verify` catches the missing bits as SynopsisNotConservative.
-    let syn_key = keys::synopsis_key(index.logical_index_id(), &tree_key(1), pk(1));
-    let mut raw_read = backend.begin_read().await.expect("read");
-    let raw_bytes =
-        ktann::storage::backend::ReadOps::get(&mut raw_read, Bytes::from(syn_key.clone()))
-            .await
-            .expect("get synopsis")
-            .expect("synopsis exists");
-    drop(raw_read);
-
-    let bloom_bytes = usize::try_from(
-        manifest.bloom_parameters()[1]
-            .expect("tag Bloom")
-            .bit_count(),
-    )
-    .expect("u32 fits usize")
-    .div_ceil(8);
-    let bloom_start = raw_bytes.len() - bloom_bytes;
-
-    let mut zeroed = raw_bytes.to_vec();
-    zeroed[bloom_start..].fill(0);
-    raw_put(&backend, syn_key.clone(), Bytes::from(zeroed)).await;
-    let report = index
-        .verify(VerifyOptions::default())
-        .await
-        .expect("verify zeroed bloom");
-    assert_eq!(
-        kinds(&report),
-        vec![VerifyIssueKind::SynopsisNotConservative]
-    );
-
-    // Setting a single unrelated bit also fails verify with SynopsisNotConservative.
-    let mut unrelated = raw_bytes.to_vec();
-    let unrelated_bit = (0..manifest.bloom_parameters()[1]
-        .expect("tag Bloom")
-        .bit_count())
-        .map(|bit| usize::try_from(bit).expect("u32 fits usize"))
-        .find(|bit| raw_bytes[bloom_start + bit / 8] & (1 << (bit % 8)) == 0)
-        .expect("Bloom has an unset bit");
-    unrelated[bloom_start..].fill(0);
-    unrelated[bloom_start + unrelated_bit / 8] = 1 << (unrelated_bit % 8);
-    raw_put(&backend, syn_key, Bytes::from(unrelated)).await;
-    let report = index
-        .verify(VerifyOptions::default())
-        .await
-        .expect("verify unrelated bloom");
-    assert_eq!(
-        kinds(&report),
-        vec![VerifyIssueKind::SynopsisNotConservative]
-    );
-    runtime.shutdown().await.expect("shutdown");
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mixed_synopsis_none_and_minmax_searches_and_verifies_clean() {
     let cfg = IndexConfig::new(1, Metric::L2)
         .expect("config")
@@ -1537,8 +1453,7 @@ async fn mixed_synopsis_none_and_minmax_searches_and_verifies_clean() {
             FieldSchema::new("unindexed", DataType::String)
                 .expect("field")
                 .nullable()
-                .with_synopsis(SynopsisConfig::None)
-                .expect("none synopsis"),
+                .with_synopsis(SynopsisConfig::None),
             FieldSchema::new("score", DataType::I64).expect("field"),
         ])
         .expect("fields")

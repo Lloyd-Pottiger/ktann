@@ -2,7 +2,6 @@
 
 use std::error::Error as _;
 use std::io;
-use std::num::NonZeroU32;
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -67,52 +66,14 @@ fn immutable_configuration_enforces_schema_contract() -> ktann::api::Result<()> 
         .with_fields(vec![FieldSchema::new("tenant", DataType::I64)?])?;
     tree_keys_first.validate()?;
 
-    let bloom = SynopsisConfig::MinMaxBloom {
-        expected_distinct: NonZeroU32::new(16).expect("nonzero"),
-        false_positive_rate: 0.01,
-    };
-    let bloom_on_tree_key = IndexConfig::new(4, Metric::L2)?
-        .with_fields(vec![
-            FieldSchema::new("tenant", DataType::I64)?.with_synopsis(bloom.clone())?,
-            FieldSchema::new("score", DataType::I64)?,
-        ])?
-        .with_tree_key_fields(vec![FieldId(0)])?;
-    assert_invalid(bloom_on_tree_key.validate());
-
-    let bloom_on_tree_key_reverse_order = IndexConfig::new(4, Metric::L2)?
-        .with_tree_key_fields(vec![FieldId(0)])?
-        .with_fields(vec![
-            FieldSchema::new("tenant", DataType::I64)?.with_synopsis(bloom.clone())?,
-        ])?;
-    assert_invalid(bloom_on_tree_key_reverse_order.validate());
-
-    let bloom_on_non_tree_key = IndexConfig::new(4, Metric::L2)?
+    let non_tree_key_synopses = IndexConfig::new(4, Metric::L2)?
         .with_fields(vec![
             FieldSchema::new("tenant", DataType::I64)?,
-            FieldSchema::new("score", DataType::I64)?.with_synopsis(bloom)?,
+            FieldSchema::new("score", DataType::I64)?.with_synopsis(SynopsisConfig::MinMax),
+            FieldSchema::new("note", DataType::String)?.with_synopsis(SynopsisConfig::None),
         ])?
         .with_tree_key_fields(vec![FieldId(0)])?;
-    bloom_on_non_tree_key.validate()?;
-    Ok(())
-}
-
-#[test]
-fn bloom_configuration_rejects_non_finite_and_unsafe_values() -> ktann::api::Result<()> {
-    let expected_distinct = NonZeroU32::new(10).expect("test constant is nonzero");
-    for false_positive_rate in [f64::NAN, f64::INFINITY, 0.0, 1.0] {
-        assert_invalid(FieldSchema::new("tag", DataType::String)?.with_synopsis(
-            SynopsisConfig::MinMaxBloom {
-                expected_distinct,
-                false_positive_rate,
-            },
-        ));
-    }
-    let enormous_bloom =
-        FieldSchema::new("tag", DataType::String)?.with_synopsis(SynopsisConfig::MinMaxBloom {
-            expected_distinct: NonZeroU32::new(u32::MAX).expect("maximum u32 is nonzero"),
-            false_positive_rate: 0.000_001,
-        })?;
-    assert_invalid(IndexConfig::new(4, Metric::L2)?.with_fields(vec![enormous_bloom]));
+    non_tree_key_synopses.validate()?;
     Ok(())
 }
 

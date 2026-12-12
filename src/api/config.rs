@@ -15,7 +15,6 @@ use super::{
 };
 
 pub(crate) const MAX_DIMENSION: usize = 16_384;
-const MAX_BLOOM_FIELDS: usize = 4;
 const MAX_TREE_KEY_BYTES: usize = 8 * 1_024;
 // Compact 1-bit leaf codes make per-leaf overhead (metadata reads, cache
 // lookups, frontier work) cost more than scanning entries, so leaves are large;
@@ -97,7 +96,7 @@ impl LocalGraphConfig {
 }
 
 /// Immutable configuration persisted in an Index Manifest.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct IndexConfig {
     graph: Option<LocalGraphConfig>,
@@ -259,17 +258,10 @@ impl IndexConfig {
             let extrema_bytes = maximum_typed_value_len(field.data_type())
                 .checked_mul(2)
                 .ok_or_else(Error::invalid_argument)?;
-            let bloom_bytes = match field.synopsis() {
-                SynopsisConfig::None | SynopsisConfig::MinMax => 0,
-                SynopsisConfig::MinMaxBloom { .. } => 4_usize
-                    .checked_add(field.synopsis().bloom_bytes()?)
-                    .ok_or_else(Error::invalid_argument)?,
-            };
-            // Flags byte (1) + min/max extrema + optional u32-prefixed Bloom bytes.
+            // Flags byte (1) + min/max extrema.
             size = size
                 .checked_add(1)
                 .and_then(|bytes| bytes.checked_add(extrema_bytes))
-                .and_then(|bytes| bytes.checked_add(bloom_bytes))
                 .ok_or_else(Error::invalid_argument)?;
         }
         Ok(size)
@@ -281,26 +273,19 @@ impl IndexConfig {
             return Err(Error::invalid_argument());
         }
         let mut names = HashSet::with_capacity(self.fields.len());
-        let mut bloom_fields = 0_usize;
         for field in &self.fields {
             if !names.insert(field.name()) {
                 return Err(Error::invalid_argument());
             }
-            field.synopsis().validate()?;
-            if matches!(field.synopsis(), SynopsisConfig::MinMaxBloom { .. }) {
-                bloom_fields += 1;
-            }
         }
-        if bloom_fields > MAX_BLOOM_FIELDS
-            || self.maximum_synopsis_encoded_len()? > MAX_ENCODED_SYNOPSIS_BYTES
-        {
+        if self.maximum_synopsis_encoded_len()? > MAX_ENCODED_SYNOPSIS_BYTES {
             return Err(Error::invalid_argument());
         }
         Ok(())
     }
 
     /// Checks that Tree Key field references are valid, unique, non-nullable,
-    /// do not configure `MinMaxBloom`, and stay within `MAX_TREE_KEY_BYTES`.
+    /// and stay within `MAX_TREE_KEY_BYTES`.
     fn validate_tree_key_fields(&self) -> Result<()> {
         let mut tree_fields = HashSet::with_capacity(self.tree_key_fields.len());
         let mut worst_case_tree_key_bytes = 0_usize;
@@ -312,8 +297,7 @@ impl IndexConfig {
                 .fields
                 .get(usize::from(field_id.0))
                 .ok_or_else(Error::invalid_argument)?;
-            if field.is_nullable() || matches!(field.synopsis(), SynopsisConfig::MinMaxBloom { .. })
-            {
+            if field.is_nullable() {
                 return Err(Error::invalid_argument());
             }
             // Exact maximum memcomparable Tree Key bytes per field:
@@ -788,8 +772,7 @@ mod tests {
             .with_fields(vec![
                 FieldSchema::new("raw_tag", DataType::String)
                     .expect("field")
-                    .with_synopsis(SynopsisConfig::None)
-                    .expect("none synopsis"),
+                    .with_synopsis(SynopsisConfig::None),
             ])
             .expect("fields");
         assert!(!config.is_synopsis_field(0));

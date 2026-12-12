@@ -965,7 +965,7 @@ fn extract_dnf(
             ..
         } => match tree_ordinal(ordinals, *field) {
             Some(ordinal) => {
-                let set = values.values();
+                let set = values.as_ref();
                 if set.len() <= limit {
                     let mut branches = Vec::with_capacity(set.len());
                     for idx in 0..set.len() {
@@ -1063,10 +1063,10 @@ fn try_fast_exact_plan(
     } = expr
         && tree_types.len() == 1
         && tree_ordinal(ordinals, *field) == Some(0)
-        && values.values().len() <= limit
+        && values.len() <= limit
     {
-        let mut keys = Vec::with_capacity(values.values().len());
-        values.values().try_for_each_scalar(|scalar| {
+        let mut keys = Vec::with_capacity(values.len());
+        values.try_for_each_scalar(|scalar| {
             keys.push(TreeKey::encode_scalar(tree_types[0], scalar)?);
             Ok(())
         })?;

@@ -2058,9 +2058,8 @@ async fn relocate_child_entries_accumulates_multiple_target_headers_directly() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn atomic_leaf_split_root_and_non_root_commit_in_one_write_txn() {
-    use ktann::api::{DataType, FieldId, FieldSchema, Metric, Record, SynopsisConfig};
+    use ktann::api::{DataType, FieldId, FieldSchema, Metric, Record};
     use ktann::storage::values::ChildDelta;
-    use std::num::NonZeroU32;
 
     let read_child_delta = |backend: MemoryBackend,
                             manifest: IndexManifest,
@@ -2108,13 +2107,7 @@ async fn atomic_leaf_split_root_and_non_root_commit_in_one_write_txn() {
             .expect("config")
             .with_fields(vec![
                 FieldSchema::new("bucket", DataType::I64).expect("bucket"),
-                FieldSchema::new("tag", DataType::I64)
-                    .expect("tag")
-                    .with_synopsis(SynopsisConfig::MinMaxBloom {
-                        expected_distinct: NonZeroU32::new(16).expect("nonzero"),
-                        false_positive_rate: 0.01,
-                    })
-                    .expect("synopsis"),
+                FieldSchema::new("tag", DataType::I64).expect("tag"),
             ])
             .expect("fields")
             .with_tree_key_fields(vec![FieldId(0)])

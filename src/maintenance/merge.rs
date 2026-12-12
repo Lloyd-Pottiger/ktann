@@ -346,7 +346,7 @@ async fn drain_observed<'b, B: Backend>(
     drop(read);
 
     // Cut the batch dynamically against actual distinct selected targets so
-    // Bloom/String merges with few targets keep large batches while dispersed
+    // String-synopsis merges with few targets keep large batches while dispersed
     // targets stay strictly within AdmissionBudget and MAX_TXN_AFFECTED_BYTES.
     let initial_cut = cost.cut_merge_prefix(&entry_charges, &targets)?;
     if initial_cut < targets.len() {

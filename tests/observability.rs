@@ -9,7 +9,6 @@
 //! 2. The documented `ktann.*` counters, histograms, gauges, spans, and events
 //!    record expected labels and deltas across every operation outcome.
 
-use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -17,7 +16,7 @@ use bytes::Bytes;
 use ktann::api::{
     CompareOp, DataType, ErrorKind, FieldId, FieldSchema, IndexConfig, Metric, Mutation,
     OperationOptions, Predicate, Record, RoutingMode, RuntimeConfig, SearchOptions, SearchRequest,
-    SynopsisConfig, UpsertResult, Value, VerifyOptions,
+    UpsertResult, Value, VerifyOptions,
 };
 use ktann::runtime::Runtime;
 use ktann::storage::backend::{Backend, WriteTxn};
@@ -64,12 +63,7 @@ fn index_config() -> IndexConfig {
             FieldSchema::new("bucket", DataType::I64).expect("valid field"),
             FieldSchema::new("tag", DataType::String)
                 .expect("valid field")
-                .nullable()
-                .with_synopsis(SynopsisConfig::MinMaxBloom {
-                    expected_distinct: NonZeroU32::new(8).expect("nonzero"),
-                    false_positive_rate: 0.01,
-                })
-                .expect("valid synopsis"),
+                .nullable(),
         ])
         .expect("valid fields")
         .with_tree_key_fields(vec![FieldId(0)])
@@ -306,7 +300,7 @@ async fn telemetry_redaction_and_metric_contract_cover_all_paths() {
     // settle all 20 live records.
     audit::settle(&index, &backend, 20).await;
 
-    // Two filtered searches exercise Bloom pruning + cache miss/hit; the tight
+    // Two filtered searches exercise MinMax pruning + cache miss/hit; the tight
     // budget search deterministically exhausts `visited_partitions`.
     index
         .search(search_request(3))
@@ -681,7 +675,6 @@ async fn telemetry_redaction_and_metric_contract_cover_all_paths() {
         "ktann.verify.issues",
         &[("kind", "invalid_encoding")],
     );
-    has_series(&series, "ktann.bloom.fill_ratio", &[]);
 
     let spans = capture.spans();
     let events = capture.events();

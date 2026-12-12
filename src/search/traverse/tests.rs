@@ -1955,8 +1955,7 @@ fn synopsis_none_only_predicate_skips_synopsis_reads_and_scans_64_row_chunks() {
         FieldSchema::new("unindexed", DataType::I64)
             .expect("unindexed")
             .nullable()
-            .with_synopsis(SynopsisConfig::None)
-            .expect("none synopsis"),
+            .with_synopsis(SynopsisConfig::None),
     ];
     let config = IndexConfig::new(DIMENSION, Metric::L2)
         .unwrap()

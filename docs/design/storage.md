@@ -193,7 +193,7 @@ encodings return `Corruption`.
 | --- | --- | --- |
 | `0x00` | `IndexIdAllocator` | `u64 BE` high-water mark |
 | `0x01` | `IndexNameEntry` | `u64 BE` `logical_index_id` |
-| `0x02` | `IndexManifest` | `u16` format, `u8` lifecycle, `u64` id, `u32` dim, `u8` metric, fields (`SynopsisConfig` tag `0=MinMax`, `1=MinMaxBloom`, `2=None`), tree fields, 4 `u32` capacities (`leaf_min/max`, `internal_min/max`), optional graph config (`M`, `ef_construction`, 32B seed), 32B rotation seed |
+| `0x02` | `IndexManifest` | `u16` format, `u8` lifecycle, `u64` id, `u32` dim, `u8` metric, fields (`SynopsisConfig` tag `0=MinMax`, `1=None`), tree fields, 4 `u32` capacities (`leaf_min/max`, `internal_min/max`), optional graph config (`M`, `ef_construction`, 32B seed), 32B rotation seed |
 | `0x03` | `TreeManifest` | `u64 BE` `partition_key_high_water` (9B total; root is fixed at `PartitionKey(1)`, reserving ranges of 1,024) |
 | `0x04` | `VectorRecord` | `[f32 LE; dim]`, `[TypedValue; schema.fields().len()]` (Record ID is in the key; field count comes from `IndexManifest`) |
 | `0x05` | `OpaquePayload` | `sized32` raw bytes |
@@ -213,12 +213,10 @@ encodings return `Corruption`.
 
 Key structural invariants on serving values:
 
-- **Derived Bloom metadata**: `IndexManifest` stores `expected_distinct` and
-  `false_positive_rate` inside `FieldSchema`; concrete multi-probe Bloom bit/hash
-  counts and non-Tree-Key synopsis mappings are derived deterministically on
-  construct/decode. Both `IndexConfig` validation and `IndexManifest`
-  construction enforce the same 64 KiB worst-case encoded `PartitionSynopsis`
-  limit and reject `MinMaxBloom` on Tree Key fields.
+- **Derived synopsis metadata**: non-Tree-Key synopsis mappings are derived
+  deterministically from `IndexConfig` on construct/decode. Both `IndexConfig`
+  validation and `IndexManifest` construction enforce the same `32,947`-byte
+  worst-case encoded `PartitionSynopsis` ceiling.
 - **Deduplicated value bodies & advisory `parent_hint`**: `VectorRecord`,
   `LeafEntry`, `ChildEntry`, `PartitionCentroid`, and Input Snapshot frames omit
   redundant vector dimension prefixes, field counts, and key-carried identities
@@ -247,7 +245,7 @@ Key structural invariants on serving values:
   at split exposure, deleted at split completion, never written by Bulk Build);
   steady-state routing centroids live solely in parent `ChildEntry` values.
   A level-1 `Synopsis` exists if and only if the schema declares at least one
-  synopsis-tracked non-Tree-Key field (`MinMax` or `MinMaxBloom`, excluding
+  synopsis-tracked non-Tree-Key field (`SynopsisConfig::MinMax`, excluding
   `SynopsisConfig::None` and Tree Key fields). Missing required keys or stray
   centroids/synopses fail closed as `Corruption`.
 - **Internal `PartitionHeader`, `child_digest`, and `ChildDelta` epoch log**:
@@ -295,12 +293,6 @@ Persistent Format:
   dyadic WHT blocks (largest power-of-2 first, left-to-right from `0` in even
   rounds and right-to-left from `d` in odd round `1`). All arithmetic rounds as
   non-FMA IEEE-754 `f32`.
-- **Enhanced double-hashed Bloom (`src/storage/values/synopsis.rs`)**: uses
-  `XXH3-128` with domain seed `0x4b54414e4e01b100` over canonical non-NULL
-  typed-value bytes (`h1` = low 64 bits, `h2` = high 64 bits), driving
-  `probe(i) = (h1 + i*h2 + i*(i+1)/2) mod m` (wrapping `u64`, `0 <= i < k`) with
-  LSB-first bit numbering, `m = ceil(-n * ln(p) / (ln 2)^2)` clamped to
-  `1..=u32::MAX`, and `k = round((m / n) * ln 2)` clamped to `1..=255`.
 - **RaBitQ**: Leaf Entries use the center-relative 1-bit sign code and leaf
   centers the absolute `i8` layout defined in [Search](search.md#2-leaf-codes).
 
@@ -415,6 +407,6 @@ oversized values, exact-boundary exhaustion, batched multi-range scans, limits,
 rollback, commit outcome, range-clear capability, and durability.
 
 Codec tests use golden bytes, ordering properties, malformed/noncanonical input,
-and cross-process deterministic vectors for rotation, Bloom, Tree Key, values,
+and cross-process deterministic vectors for rotation, Tree Key, values,
 and RaBitQ. Model tests assert that typed atomic operations preserve exact
 membership under conflicts and injected unknown outcomes.

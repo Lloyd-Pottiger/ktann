@@ -2,9 +2,8 @@
 //!
 //! Public [`Predicate`] trees are validated and normalized in a single pass
 //! against an [`IndexManifest`] into SQL three-valued Negation Normal Form
-//! (NNF), constant-folded into [`CompiledFilter`], decomposed at top-level
-//! `And` into pure-Tree-Key, mixed, and pure-leaf conjuncts, and equipped with
-//! precomputed multi-probe Bloom coordinates.
+//! (NNF), constant-folded into [`CompiledFilter`], and decomposed at top-level
+//! `And` into pure-Tree-Key, mixed, and pure-leaf conjuncts.
 //!
 //! Because validation rejects `Value::Null` inside comparisons and `IN` lists,
 //! pushing `Not` down via De Morgan's laws, operator inversion, and
@@ -13,7 +12,7 @@
 //!
 //! Enumerated trees reuse pure-leaf conjuncts without cloning via
 //! `TreePredicates::Shared`, and only genuinely mixed expressions specialize
-//! per tree (sharing immutable `Arc` subtrees and `CompiledIn` sets).
+//! per tree (sharing immutable `Arc` subtrees and `TypedSet` membership sets).
 
 use std::cmp::Ordering;
 use std::fmt;
@@ -29,12 +28,8 @@ use crate::storage::keys::TreeKey;
 #[cfg(test)]
 use crate::storage::values::canonical_f64;
 use crate::storage::values::{
-    BloomParameters, FieldExtrema, FieldSynopsis, IndexManifest, PartitionSynopsis, TypedScalarRef,
-    append_bloom_probes,
+    FieldExtrema, FieldSynopsis, IndexManifest, PartitionSynopsis, TypedScalarRef,
 };
-
-/// One precomputed Bloom probe coordinate `(byte_idx, bit_mask)`.
-pub(crate) type BloomProbe = (u16, u8);
 
 /// A conservative pruning decision for one leaf partition.
 #[expect(
@@ -150,17 +145,6 @@ impl TypedLiteral {
             }
             _ => unreachable!("validate_leaf_columns guarantees matching column types"),
         }
-    }
-
-    /// Precomputes multi-probe Bloom coordinates for this literal when configured.
-    fn compute_bloom_probes(
-        &self,
-        parameters: Option<BloomParameters>,
-    ) -> Option<Arc<[BloomProbe]>> {
-        let params = parameters?;
-        let mut probes = Vec::with_capacity(usize::from(params.hash_count()));
-        append_bloom_probes(self.as_scalar_ref(), params, &mut probes);
-        Some(Arc::from(probes))
     }
 }
 
@@ -315,21 +299,6 @@ impl TypedSet {
             _ => Err(corrupt()),
         }
     }
-
-    /// Precomputes flat multi-probe Bloom coordinates aligned with this set.
-    fn compute_bloom_probes(
-        &self,
-        parameters: Option<BloomParameters>,
-    ) -> Option<(Box<[BloomProbe]>, u8)> {
-        let params = parameters?;
-        let hash_count = params.hash_count();
-        let mut probes = Vec::with_capacity(self.len() * usize::from(hash_count));
-        let _ = self.try_for_each_scalar(|scalar| {
-            append_bloom_probes(scalar, params, &mut probes);
-            Ok(())
-        });
-        Some((probes.into_boxed_slice(), hash_count))
-    }
 }
 
 fn bounds_range<T, K: ?Sized>(
@@ -384,11 +353,10 @@ pub(crate) fn validate_predicate(predicate: &Predicate, fields: &[FieldSchema]) 
 }
 
 impl CompiledFilter {
-    /// Validates, NNF-normalizes, constant-folds, splits top-level `And`
-    /// conjuncts, and precomputes Bloom probes in a single pass against `manifest`.
+    /// Validates, NNF-normalizes, constant-folds, and splits top-level `And`
+    /// conjuncts in a single pass against `manifest`.
     pub(crate) fn compile(predicate: Predicate, manifest: &IndexManifest) -> Result<Self> {
         let meta = CompileMeta {
-            bloom_params: manifest.bloom_parameters(),
             synopsis_ordinals: manifest.synopsis_ordinals(),
             leaf_ordinals: manifest.leaf_field_ordinals(),
         };
@@ -614,7 +582,7 @@ impl CompiledPredicate {
     }
 
     /// Returns whether any referenced leaf field has a synopsis enabled
-    /// (`MinMax` or `MinMaxBloom`, i.e., not `SynopsisConfig::None`).
+    /// (`SynopsisConfig::MinMax`, i.e., not `SynopsisConfig::None`).
     #[must_use]
     pub(crate) const fn uses_synopsis(&self) -> bool {
         self.uses_synopsis
@@ -733,20 +701,8 @@ impl CompiledPredicate {
     }
 }
 
-fn might_contain_probes(probes: &[BloomProbe], bloom_bytes: Option<&[u8]>) -> Result<bool> {
-    let bytes = bloom_bytes.ok_or_else(corrupt)?;
-    for &(byte_idx, mask) in probes {
-        let byte = bytes.get(usize::from(byte_idx)).ok_or_else(corrupt)?;
-        if *byte & mask == 0 {
-            return Ok(false);
-        }
-    }
-    Ok(true)
-}
-
 /// The bounded NNF expression AST after single-pass validation, De Morgan
-/// push-down, constant folding, monomorphic literal binding, and Bloom probe
-/// precomputation.
+/// push-down, constant folding, and monomorphic literal binding.
 ///
 /// There is intentionally no `Not` variant: negation has been pushed completely
 /// into atomic predicates under exact SQL three-valued logic.
@@ -763,14 +719,13 @@ pub(crate) enum CompiledExpression {
         slot: SynopsisSlot,
         op: CompareOp,
         value: TypedLiteral,
-        bloom_probes: Option<Arc<[BloomProbe]>>,
     },
     /// Non-empty membership test (`field IN (values)` or `field NOT IN (values)`).
     In {
         field: usize,
         leaf_col: Option<NonZeroU8>,
         slot: SynopsisSlot,
-        values: Arc<CompiledIn>,
+        values: Arc<TypedSet>,
         negated: bool,
     },
     /// `field IS NULL` or `field IS NOT NULL` (only emitted for nullable non-Tree-Key fields).
@@ -788,13 +743,12 @@ enum NnfNode {
     Expr(CompiledExpression),
 }
 
-struct CompileMeta<'a> {
-    bloom_params: &'a [Option<BloomParameters>],
+struct CompileMeta {
     synopsis_ordinals: [Option<NonZeroU8>; MAX_FIELDS],
     leaf_ordinals: [Option<NonZeroU8>; MAX_FIELDS],
 }
 
-impl CompileMeta<'_> {
+impl CompileMeta {
     fn synopsis_slot(&self, field: usize, nullable: bool) -> SynopsisSlot {
         match self.synopsis_ordinals.get(field).copied().flatten() {
             Some(ordinal) => SynopsisSlot::Slot(ordinal.get() - 1),
@@ -819,7 +773,7 @@ fn visit_predicate(
     depth: usize,
     nodes: &mut usize,
     fields: &[FieldSchema],
-    meta: Option<&CompileMeta<'_>>,
+    meta: Option<&CompileMeta>,
 ) -> Result<NnfNode> {
     *nodes = nodes.checked_add(1).ok_or_else(Error::invalid_argument)?;
     if depth > Predicate::MAX_DEPTH || *nodes > Predicate::MAX_NODES {
@@ -851,14 +805,13 @@ fn visit_predicate(
             {
                 return Ok(NnfNode::Const(constant));
             }
-            Ok(NnfNode::Expr(compile_compare_node(
-                idx,
-                meta.leaf_col(idx),
-                meta.synopsis_slot(idx, schema.is_nullable()),
+            Ok(NnfNode::Expr(CompiledExpression::Compare {
+                field: idx,
+                leaf_col: meta.leaf_col(idx),
+                slot: meta.synopsis_slot(idx, schema.is_nullable()),
                 op,
-                literal,
-                meta.bloom_params[idx],
-            )))
+                value: literal,
+            }))
         }
         Predicate::In { field, values } => {
             let idx = usize::from(field.0);
@@ -881,37 +834,15 @@ fn visit_predicate(
     }
 }
 
-fn compile_compare_node(
-    field: usize,
-    leaf_col: Option<NonZeroU8>,
-    slot: SynopsisSlot,
-    op: CompareOp,
-    value: TypedLiteral,
-    bloom_params: Option<BloomParameters>,
-) -> CompiledExpression {
-    let bloom_probes = matches!(op, CompareOp::Eq | CompareOp::NotEq)
-        .then(|| value.compute_bloom_probes(bloom_params))
-        .flatten();
-    CompiledExpression::Compare {
-        field,
-        leaf_col,
-        slot,
-        op,
-        value,
-        bloom_probes,
-    }
-}
-
 fn compile_in(
     idx: usize,
     schema: &FieldSchema,
     values: &[Value],
     negated: bool,
-    meta: &CompileMeta<'_>,
+    meta: &CompileMeta,
 ) -> Result<NnfNode> {
     let leaf_col = meta.leaf_col(idx);
     let slot = meta.synopsis_slot(idx, schema.is_nullable());
-    let bloom_params = meta.bloom_params[idx];
 
     let single_or_set: Result<(Option<TypedLiteral>, Option<TypedSet>)> = match schema.data_type() {
         DataType::Bool => {
@@ -980,28 +911,24 @@ fn compile_in(
     };
 
     match single_or_set? {
-        (Some(literal), None) => Ok(NnfNode::Expr(compile_compare_node(
-            idx,
+        (Some(literal), None) => Ok(NnfNode::Expr(CompiledExpression::Compare {
+            field: idx,
             leaf_col,
             slot,
-            if negated {
+            op: if negated {
                 CompareOp::NotEq
             } else {
                 CompareOp::Eq
             },
-            literal,
-            bloom_params,
-        ))),
-        (None, Some(set)) => {
-            let bloom = set.compute_bloom_probes(bloom_params);
-            Ok(NnfNode::Expr(CompiledExpression::In {
-                field: idx,
-                leaf_col,
-                slot,
-                values: Arc::new(CompiledIn::from_parts(set, bloom)),
-                negated,
-            }))
-        }
+            value: literal,
+        })),
+        (None, Some(set)) => Ok(NnfNode::Expr(CompiledExpression::In {
+            field: idx,
+            leaf_col,
+            slot,
+            values: Arc::new(set),
+            negated,
+        })),
         _ => unreachable!("compile_in yields either a singleton literal or a multi-value set"),
     }
 }
@@ -1027,7 +954,7 @@ fn visit_junction(
     depth: usize,
     nodes: &mut usize,
     fields: &[FieldSchema],
-    meta: Option<&CompileMeta<'_>>,
+    meta: Option<&CompileMeta>,
 ) -> Result<NnfNode> {
     if meta.is_none() {
         for child in children {
@@ -1090,7 +1017,7 @@ fn visit_null_check(
     field: usize,
     is_null: bool,
     fields: &[FieldSchema],
-    meta: Option<&CompileMeta<'_>>,
+    meta: Option<&CompileMeta>,
 ) -> Result<NnfNode> {
     let schema = fields.get(field).ok_or_else(Error::invalid_argument)?;
     let Some(meta) = meta else {
@@ -1269,7 +1196,7 @@ impl CompiledExpression {
             .ok_or_else(corrupt),
             Self::In {
                 leaf_col, values, ..
-            } => (column_data_type(leaf_column(columns, *leaf_col)?) == values.values.data_type())
+            } => (column_data_type(leaf_column(columns, *leaf_col)?) == values.data_type())
                 .then_some(())
                 .ok_or_else(corrupt),
             Self::NullCheck { leaf_col, .. } => {
@@ -1305,7 +1232,7 @@ impl CompiledExpression {
             } => match tree_ordinal(ordinals, *field) {
                 Some(ordinal) => {
                     let stored = *tree_values.get(ordinal).ok_or_else(corrupt)?;
-                    Ok(Some(values.values.contains_scalar(stored)? ^ *negated))
+                    Ok(Some(values.contains_scalar(stored)? ^ *negated))
                 }
                 None => Ok(None),
             },
@@ -1422,9 +1349,7 @@ impl CompiledExpression {
                 if non_null == 0 {
                     0
                 } else {
-                    values
-                        .values
-                        .eval_non_null_mask(col, start, *negated, non_null)
+                    values.eval_non_null_mask(col, start, *negated, non_null)
                 }
             }
             Self::NullCheck {
@@ -1466,18 +1391,11 @@ impl CompiledExpression {
                 Ok(acc)
             }
             Self::Compare {
-                slot,
-                op,
-                value,
-                bloom_probes,
-                ..
+                slot, op, value, ..
             } => match *slot {
-                SynopsisSlot::Slot(index) => compare_truths(
-                    synopsis_field(fields, index)?,
-                    *op,
-                    value,
-                    bloom_probes.as_deref(),
-                ),
+                SynopsisSlot::Slot(index) => {
+                    compare_truths(synopsis_field(fields, index)?, *op, value)
+                }
                 SynopsisSlot::Unindexed { nullable } => Ok(unindexed_compare_truths(nullable)),
             },
             Self::In {
@@ -1515,42 +1433,11 @@ const fn unindexed_compare_truths(nullable: bool) -> TruthSet {
     }
 }
 
-/// A non-empty, typed, sorted, deduplicated membership set with optional
-/// flat precomputed multi-probe Bloom coordinates (`values.len() * bloom_hash_count`).
-#[derive(Clone, PartialEq)]
-pub(crate) struct CompiledIn {
-    values: TypedSet,
-    bloom_probes: Option<Box<[BloomProbe]>>,
-    bloom_hash_count: u8,
-}
-
-impl CompiledIn {
-    fn from_parts(values: TypedSet, bloom: Option<(Box<[BloomProbe]>, u8)>) -> Self {
-        let (bloom_probes, bloom_hash_count) = match bloom {
-            Some((probes, hash_count)) => (Some(probes), hash_count),
-            None => (None, 0),
-        };
-        Self {
-            values,
-            bloom_probes,
-            bloom_hash_count,
-        }
-    }
-
-    /// Returns the sorted, deduplicated monomorphic scalar set.
-    #[must_use]
-    pub(crate) const fn values(&self) -> &TypedSet {
-        &self.values
-    }
-}
-
 /// Computes every comparison truth value still possible under `synopsis`.
-/// Precomputed multi-probe Bloom lookups can rule equality out without re-hashing literals.
 fn compare_truths(
     synopsis: &FieldSynopsis,
     op: CompareOp,
     value: &TypedLiteral,
-    bloom_probes: Option<&[BloomProbe]>,
 ) -> Result<TruthSet> {
     let base = if synopsis.has_null() {
         TruthSet::UNKNOWN
@@ -1571,12 +1458,8 @@ fn compare_truths(
 
     let (true_possible, false_possible) = match op {
         CompareOp::Eq | CompareOp::NotEq => {
-            let in_bounds = minimum_order != Ordering::Greater && maximum_order != Ordering::Less;
-            let equality_possible = in_bounds
-                && match bloom_probes {
-                    Some(probes) => might_contain_probes(probes, synopsis.bloom())?,
-                    None => true,
-                };
+            let equality_possible =
+                minimum_order != Ordering::Greater && maximum_order != Ordering::Less;
             let equality_certain =
                 minimum_order == Ordering::Equal && maximum_order == Ordering::Equal;
             if op == CompareOp::Eq {
@@ -1606,36 +1489,18 @@ fn compare_truths(
 }
 
 /// Bounds non-empty `IN` / `NOT IN` results using null presence, `O(1)`
-/// disjoint range rejection, `partition_point` binary search, and precomputed
-/// Bloom probes without losing SQL `UNKNOWN`.
-fn in_truths(synopsis: &FieldSynopsis, compiled: &CompiledIn, negated: bool) -> Result<TruthSet> {
+/// disjoint range rejection, and `partition_point` binary search without
+/// losing SQL `UNKNOWN`.
+fn in_truths(synopsis: &FieldSynopsis, values: &TypedSet, negated: bool) -> Result<TruthSet> {
     let base = if synopsis.has_null() {
         TruthSet::UNKNOWN
     } else {
         TruthSet::EMPTY
     };
-    let Some((start, end, in_certain)) = compiled.values.range_for_synopsis(synopsis)? else {
+    let Some((start, end, in_certain)) = values.range_for_synopsis(synopsis)? else {
         return Ok(base);
     };
-
-    let in_possible = if start >= end {
-        false
-    } else if let Some(probes) = compiled.bloom_probes.as_deref() {
-        let stride = usize::from(compiled.bloom_hash_count);
-        let bloom_bytes = synopsis.bloom();
-        let mut hit = false;
-        for index in start..end {
-            let literal_probes = &probes[index * stride..(index + 1) * stride];
-            if might_contain_probes(literal_probes, bloom_bytes)? {
-                hit = true;
-                break;
-            }
-        }
-        hit
-    } else {
-        true
-    };
-
+    let in_possible = start < end;
     let (true_possible, false_possible) = if negated {
         (!in_certain, in_possible)
     } else {
@@ -1762,8 +1627,6 @@ const fn corrupt() -> Error {
 
 #[cfg(test)]
 mod tests {
-    use std::num::NonZeroU32;
-
     use bytes::Bytes;
     use proptest::prelude::*;
 
@@ -1947,7 +1810,7 @@ mod tests {
                     if matches!(stored, Value::Null) {
                         return Ok(TruthValue::Unknown);
                     }
-                    let present = values.values.contains_scalar(stored_scalar_ref(stored)?)?;
+                    let present = values.contains_scalar(stored_scalar_ref(stored)?)?;
                     Ok(TruthValue::from_bool(present ^ *negated))
                 }
                 Self::NullCheck { field, is_null, .. } => Ok(TruthValue::from_bool(
@@ -2281,8 +2144,7 @@ mod tests {
             FieldSchema::new("unindexed_opt", DataType::String)
                 .unwrap()
                 .nullable()
-                .with_synopsis(SynopsisConfig::None)
-                .unwrap(),
+                .with_synopsis(SynopsisConfig::None),
         ];
         let manifest = test_manifest(fields);
         assert!(manifest.has_synopsis());
@@ -2357,8 +2219,7 @@ mod tests {
         let all_none = test_manifest(vec![
             FieldSchema::new("a", DataType::I64)
                 .unwrap()
-                .with_synopsis(SynopsisConfig::None)
-                .unwrap(),
+                .with_synopsis(SynopsisConfig::None),
         ]);
         assert!(!all_none.has_synopsis());
         assert!(all_none.synopsis_field_indices().is_empty());
@@ -2525,7 +2386,7 @@ mod tests {
             first_cut in 0_usize..12,
             second_cut in 0_usize..12,
         ) {
-            let manifest = test_manifest(test_bloom_schema());
+            let manifest = test_manifest(test_schema());
             let codec = ValueCodec::for_index(&manifest);
             let compiled = CompiledFilter::compile(predicate, &manifest).unwrap();
             let first = first_cut.min(second_cut).min(entries.len());
@@ -2580,7 +2441,7 @@ mod tests {
 
     #[test]
     fn decode_raw_rejects_malformed_wire_framing_fail_closed() {
-        let manifest = test_manifest(test_bloom_schema());
+        let manifest = test_manifest(test_schema());
         let codec = ValueCodec::for_index(&manifest);
         let mut synopsis = PartitionSynopsis::empty(&manifest);
         synopsis
@@ -2653,151 +2514,20 @@ mod tests {
     }
 
     #[test]
-    fn bloom_misses_prune_but_saturation_stays_conservative() {
-        let expected_distinct = NonZeroU32::new(2).unwrap();
-        let field = FieldSchema::new("value", DataType::I64)
-            .unwrap()
-            .with_synopsis(SynopsisConfig::MinMaxBloom {
-                expected_distinct,
-                false_positive_rate: 0.01,
-            })
-            .unwrap();
-        let roomy_manifest = test_manifest(vec![field]);
-        let mut synopsis = PartitionSynopsis::empty(&roomy_manifest);
-        synopsis.expand(&roomy_manifest, &[Value::I64(0)]).unwrap();
-        synopsis
-            .expand(&roomy_manifest, &[Value::I64(1_000)])
-            .unwrap();
-        let absent = (1..1_000)
-            .map(Value::I64)
-            .find(|value| {
-                !synopsis.fields()[0].bloom_might_contain(
-                    value,
-                    DataType::I64,
-                    roomy_manifest.bloom_parameters()[0],
-                )
-            })
-            .expect("large Bloom has a definite miss in the stored range");
-        let predicate = Predicate::Compare {
-            field: FieldId(0),
-            op: CompareOp::Eq,
-            value: absent.clone(),
-        };
-        assert_eq!(
-            CompiledFilter::compile(predicate.clone(), &roomy_manifest)
-                .unwrap()
-                .classify(&synopsis, 2)
-                .unwrap(),
-            SynopsisClassification::NoMatch
-        );
-
-        let second_absent = (1..1_000)
-            .map(Value::I64)
-            .find(|value| {
-                *value != absent
-                    && !synopsis.fields()[0].bloom_might_contain(
-                        value,
-                        DataType::I64,
-                        roomy_manifest.bloom_parameters()[0],
-                    )
-            })
-            .expect("large Bloom has a second definite miss");
-        let in_absent = Predicate::In {
-            field: FieldId(0),
-            values: vec![absent.clone(), second_absent],
-        };
-        assert_eq!(
-            CompiledFilter::compile(in_absent.clone(), &roomy_manifest)
-                .unwrap()
-                .classify(&synopsis, 2)
-                .unwrap(),
-            SynopsisClassification::NoMatch
-        );
-        assert_eq!(
-            CompiledFilter::compile(Predicate::Not(Box::new(in_absent)), &roomy_manifest)
-                .unwrap()
-                .classify(&synopsis, 2)
-                .unwrap(),
-            SynopsisClassification::AllMatch
-        );
-
-        let saturated_schema = vec![
-            FieldSchema::new("value", DataType::I64)
-                .unwrap()
-                .with_synopsis(SynopsisConfig::MinMaxBloom {
-                    expected_distinct: NonZeroU32::new(1).unwrap(),
-                    false_positive_rate: 0.5,
-                })
-                .unwrap(),
-        ];
-        let saturated_manifest = test_manifest(saturated_schema);
-        assert_eq!(
-            saturated_manifest.bloom_parameters()[0]
-                .unwrap()
-                .bit_count(),
-            2
-        );
-        let mut saturated = PartitionSynopsis::empty(&saturated_manifest);
-        saturated
-            .expand(&saturated_manifest, &[Value::I64(0)])
-            .unwrap();
-        saturated
-            .expand(&saturated_manifest, &[Value::I64(1_000)])
-            .unwrap();
-        let mut entry_count = 2;
-        for candidate in 1..1_000 {
-            if saturated.fields()[0]
-                .bloom()
-                .is_some_and(|bytes| bytes[0] & 0b11 == 0b11)
-            {
-                break;
-            }
-            if Value::I64(candidate) != absent {
-                saturated
-                    .expand(&saturated_manifest, &[Value::I64(candidate)])
-                    .unwrap();
-                entry_count += 1;
-            }
-        }
-        assert_eq!(saturated.fields()[0].bloom(), Some(&[0b11][..]));
-        assert_eq!(
-            CompiledFilter::compile(predicate, &saturated_manifest)
-                .unwrap()
-                .classify(&saturated, entry_count)
-                .unwrap(),
-            SynopsisClassification::MayMatch
-        );
-    }
-
-    #[test]
-    fn multi_probe_compiled_predicate_and_non_tree_key_synopsis_classification() {
+    fn non_tree_key_synopsis_classification_omits_tree_key_fields() {
         let fields = vec![
             FieldSchema::new("tenant", DataType::I64).unwrap(),
-            FieldSchema::new("tag", DataType::I64)
-                .unwrap()
-                .with_synopsis(SynopsisConfig::MinMaxBloom {
-                    expected_distinct: NonZeroU32::new(32).unwrap(),
-                    false_positive_rate: 0.01,
-                })
-                .unwrap(),
+            FieldSchema::new("tag", DataType::I64).unwrap(),
         ];
         let manifest = test_manifest_with_tree_keys(fields, vec![FieldId(0)]);
         assert_eq!(manifest.synopsis_field_indices(), &[1]);
-        let bloom_params = manifest.bloom_parameters()[1].unwrap();
-        assert!(bloom_params.hash_count() > 1);
 
         let mut synopsis = PartitionSynopsis::empty(&manifest);
         assert_eq!(synopsis.fields().len(), 1);
         synopsis.expand(&manifest, &[Value::I64(10)]).unwrap();
         synopsis.expand(&manifest, &[Value::I64(1_000)]).unwrap();
 
-        let absent = (11..1_000)
-            .map(Value::I64)
-            .find(|value| {
-                !synopsis.fields()[0].bloom_might_contain(value, DataType::I64, Some(bloom_params))
-            })
-            .expect("multi-probe Bloom finds a definite miss");
-        let eq_present = CompiledFilter::compile(
+        let eq_in_range = CompiledFilter::compile(
             Predicate::Compare {
                 field: FieldId(1),
                 op: CompareOp::Eq,
@@ -2807,21 +2537,21 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            eq_present.classify(&synopsis, 2).unwrap(),
+            eq_in_range.classify(&synopsis, 2).unwrap(),
             SynopsisClassification::MayMatch
         );
 
-        let eq_absent = CompiledFilter::compile(
+        let eq_out_of_range = CompiledFilter::compile(
             Predicate::Compare {
                 field: FieldId(1),
                 op: CompareOp::Eq,
-                value: absent,
+                value: Value::I64(2_000),
             },
             &manifest,
         )
         .unwrap();
         assert_eq!(
-            eq_absent.classify(&synopsis, 2).unwrap(),
+            eq_out_of_range.classify(&synopsis, 2).unwrap(),
             SynopsisClassification::NoMatch
         );
 
@@ -3049,8 +2779,7 @@ mod tests {
                 FieldSchema::new("unindexed", DataType::I64)
                     .unwrap()
                     .nullable()
-                    .with_synopsis(SynopsisConfig::None)
-                    .unwrap(),
+                    .with_synopsis(SynopsisConfig::None),
             ],
             vec![FieldId(0)],
         );
@@ -3108,20 +2837,6 @@ mod tests {
                 .unwrap()
                 .nullable(),
         ]
-    }
-
-    fn test_bloom_schema() -> Vec<FieldSchema> {
-        test_schema()
-            .into_iter()
-            .map(|field| {
-                field
-                    .with_synopsis(SynopsisConfig::MinMaxBloom {
-                        expected_distinct: NonZeroU32::new(16).unwrap(),
-                        false_positive_rate: 0.01,
-                    })
-                    .unwrap()
-            })
-            .collect()
     }
 
     fn test_manifest(fields: Vec<FieldSchema>) -> IndexManifest {

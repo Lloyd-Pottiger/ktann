@@ -271,7 +271,7 @@ concurrently deleted entries; any remaining inconsistency is `Corruption`):
 
 - Leaf drain batches cut dynamically from actual scanned entry byte lengths and
   distinct targets (for merge, cutting the scanned prefix via
-  `cut_merge_prefix` against actual distinct selected targets so Bloom/String
+  `cut_merge_prefix` against actual distinct selected targets so String-synopsis
   schemas with few targets do not collapse), capped at
   `2 * max_leaf_partition_entries` so newly-split leaves (`max + 1`) drain in a
   single transaction instead of leaving a one-entry tail.

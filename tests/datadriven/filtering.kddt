@@ -1,10 +1,10 @@
 # ----------------------------------------------------------------------
 # Filtering & Partition Synopses: SQL 3VL (and/or/not/in/isnull/notnull,
-# NOT(UNKNOWN), Unsatisfiable short-circuit), MinMax vs MinMaxBloom vs
-# SynopsisConfig::None pruning, EffectiveLeaves continuation, and budget
-# truncation on a multi-leaf tree.
+# NOT(UNKNOWN), Unsatisfiable short-circuit), MinMax vs SynopsisConfig::None
+# pruning, EffectiveLeaves continuation, and budget truncation on a multi-leaf
+# tree.
 # ----------------------------------------------------------------------
-bulk-build dimension=2 metric=L2 fields=tag:string@bloom,score:i64?@minmax,note:string?@none leaf-min=2 leaf-max=4 internal-min=2 internal-max=8
+bulk-build dimension=2 metric=L2 fields=tag:string@minmax,score:i64?@minmax,note:string?@none leaf-min=2 leaf-max=4 internal-min=2 internal-max=8
 a1: [0,0] f0=a f1=10 f2=left
 a2: [0,1] f0=z f1=12 f2=left
 a3: [1,0] f0=a f1=null f2=left
@@ -43,9 +43,14 @@ search k=5 vector=[0,0] where=and(1:gt:50,1:lt:10)
 ----
 usage: scanned_tree_keys=1 visited_partitions=4 visited_leaf_entries=0
 
-# Bloom synopsis pruning: cluster A has tag MinMax ["a", "z"], which spans
-# "m", yet its Bloom summary proves "m" is absent so zero leaves are scanned.
+# MinMax string pruning: clusters B ("beta") and C ("gamma") exclude "m" via
+# their MinMax bounds, while cluster A (["a", "z"]) spans "m" and scans 4 entries;
+# "zz" lies above every cluster's maximum and scans zero entries.
 search k=5 vector=[0,0] where=0:eq:m
+----
+usage: scanned_tree_keys=1 visited_partitions=4 visited_leaf_entries=4
+
+search k=5 vector=[0,0] where=0:eq:zz
 ----
 usage: scanned_tree_keys=1 visited_partitions=4 visited_leaf_entries=0
 

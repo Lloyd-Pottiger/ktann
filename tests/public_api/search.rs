@@ -1563,13 +1563,11 @@ async fn leaf_body_preserves_synopsis_none_non_tree_key_fields_across_cold_and_w
             FieldSchema::new("note", DataType::String)
                 .expect("note")
                 .nullable()
-                .with_synopsis(SynopsisConfig::None)
-                .expect("none"),
+                .with_synopsis(SynopsisConfig::None),
             FieldSchema::new("flag", DataType::Bool)
                 .expect("flag")
                 .nullable()
-                .with_synopsis(SynopsisConfig::None)
-                .expect("none"),
+                .with_synopsis(SynopsisConfig::None),
             FieldSchema::new("score", DataType::F64)
                 .expect("score")
                 .nullable(),

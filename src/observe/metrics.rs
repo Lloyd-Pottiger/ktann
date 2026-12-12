@@ -47,7 +47,6 @@ pub(crate) mod names {
     pub(crate) const FIXUP_STEPS: &str = "ktann.fixup.steps";
     pub(crate) const FIXUP_DRAIN_ENTRIES: &str = "ktann.fixup.drain.entries";
     pub(crate) const FIXUP_RECOVERY_SATURATED: &str = "ktann.fixup.recovery.saturated";
-    pub(crate) const BLOOM_FILL_RATIO: &str = "ktann.bloom.fill_ratio";
     pub(crate) const VERIFY_REPORTS: &str = "ktann.verify.reports";
     pub(crate) const VERIFY_ISSUES: &str = "ktann.verify.issues";
 }
@@ -136,7 +135,6 @@ mod keys {
     pub(super) static SEARCH_LEAF_ENTRIES: Key = Key::from_static_name(names::SEARCH_LEAF_ENTRIES);
     pub(super) static CACHE_BYTES: Key = Key::from_static_name(names::CACHE_BYTES);
     pub(super) static FIXUP_BACKLOG: Key = Key::from_static_name(names::FIXUP_BACKLOG);
-    pub(super) static BLOOM_FILL_RATIO: Key = Key::from_static_name(names::BLOOM_FILL_RATIO);
 
     // Hot search and cache compile-time static keys.
     static SEARCH_STAGE_LABELS: [[Label; 1]; 2] = [
@@ -663,12 +661,6 @@ pub(crate) fn fixup_drain_step(kind: FixupKind, entries: usize) {
     record_histogram(&keys::FIXUP_DRAIN_ENTRIES[kind.index()], f64::from(entries));
 }
 
-/// Records the set-bit ratio of one Bloom filter after a membership
-/// expansion.
-pub(crate) fn bloom_fill_ratio(ratio: f64) {
-    record_histogram(&keys::BLOOM_FILL_RATIO, ratio);
-}
-
 /// Records one verification report's completeness and per-kind issue counts.
 pub(crate) fn verify_report(report: &VerifyReport) {
     let completion = if report.complete {
@@ -732,7 +724,6 @@ mod tests {
         assert_key_matches(&keys::SEARCH_LEAF_ENTRIES, names::SEARCH_LEAF_ENTRIES, &[]);
         assert_key_matches(&keys::CACHE_BYTES, names::CACHE_BYTES, &[]);
         assert_key_matches(&keys::FIXUP_BACKLOG, names::FIXUP_BACKLOG, &[]);
-        assert_key_matches(&keys::BLOOM_FILL_RATIO, names::BLOOM_FILL_RATIO, &[]);
 
         for &operation in Operation::FOREGROUND {
             let op_idx = operation
@@ -982,7 +973,6 @@ mod tests {
             fixup_backlog_delta(-1);
             fixup_recovery_saturated(ErrorKind::Backend);
             fixup_execution(FixupExecution::Settled);
-            bloom_fill_ratio(0.25);
             verify_report(&VerifyReport {
                 complete: false,
                 issues: vec![VerifyIssue {
@@ -1034,7 +1024,6 @@ mod tests {
             names::FIXUP_BACKLOG,
             names::FIXUP_EXECUTION,
             names::FIXUP_RECOVERY_SATURATED,
-            names::BLOOM_FILL_RATIO,
             names::VERIFY_REPORTS,
             names::VERIFY_ISSUES,
         ] {

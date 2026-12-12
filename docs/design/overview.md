@@ -81,8 +81,8 @@ mutually compatible.
    overflows recover via bounded hint scans.
 7. A Partition Synopsis is conservative: `NoMatch` proves no entry can satisfy
    the predicate, and `AllMatch` proves every entry does. Non-Tree-Key fields
-   maintain their configured synopsis policy (default `MinMax`, `MinMaxBloom`,
-   or opt-out `None`); `LeafEntry` is keyed by Record ID and persists only
+   maintain their configured synopsis policy (default `MinMax` or opt-out
+   `None`); `LeafEntry` is keyed by Record ID and persists only
    non-Tree-Key fields alongside a 1-bit RaBitQ code relative to its leaf's
    immutable encoding center.
 8. One search uses one backend snapshot for Manifest validation, Tree Key
