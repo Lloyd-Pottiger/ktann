@@ -93,8 +93,10 @@ RocksDB (`ktann-rocksdb`) wraps `OptimisticTransactionDB` with a shared
 `sync=true`, and no transactional range clear. Its native optimistic
 transaction is only the snapshot read-your-writes buffer: RocksDB would also
 validate written keys, so the adapter validates protected keys against its own
-bounded in-process conflict history and publishes the buffered write batch
-under one per-instance commit lock. Adds are merge operands applied by the
+bounded in-process conflict history and publishes validated batches through a
+leader-follower group commit that holds the tracker lock only for in-memory
+validation (never across WAL sync) and merges queued commits into one ordered
+`WriteBatch` per sync. Adds are merge operands applied by the
 merge operator that `open_database` installs on the default column family,
 whose handle the database must expose; construction rejects it otherwise
 (`InvalidArgument`). `ReadTxn` owns an immutable native snapshot directly,
