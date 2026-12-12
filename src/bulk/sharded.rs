@@ -1,5 +1,5 @@
 //! Sharded segment ingestion, leaf construction, intra-shard flat balanced Lloyd,
-//! direct serving KV encoding, and checksummed scratch codecs.
+//! direct serving KV encoding, and shared stage codecs.
 //!
 //! Implements the scatter and leaves stages (underfull shard remapping, recursive
 //! balanced leaf building, and intra-shard flat balanced Lloyd refinement) and the
@@ -8,14 +8,12 @@
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BinaryHeap, HashMap, VecDeque};
-use std::fs::{self, File};
-use std::io::{BufWriter, Write};
-use std::path::{Path, PathBuf};
+use std::io::{Read, Write};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
-use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
-use xxhash_rust::xxh3::{xxh3_64, xxh3_128_with_seed};
+use xxhash_rust::xxh3::xxh3_128_with_seed;
 
 use crate::api::{DataType, Error, ErrorKind, MAX_RECORD_ID_BYTES, PartitionKey, Result, Value};
 use crate::search::cache::InternalBody;
@@ -32,16 +30,14 @@ use crate::storage::values::{
 
 use super::clustering::{self, DistScalar, dispatch_clustering_metric, max_abs_finite};
 use super::digest::LtHash;
-use super::files::{SegmentFileReader, corrupt, io_error, read_at_exact, write_scratch_file};
+use super::files::{SegmentFileReader, corrupt, io_error};
 use super::graphs::{GraphMemoryBudget, build_internal_graph};
 use super::input::InputSnapshot;
 use super::lock_mutex;
 use super::plan::{
-    ClusteringProfile, MAX_TOTAL_SHARDS, SAMPLE_SEED, ShardPlan, train_centers_flat,
-    train_centers_flat_with_profile,
+    ClusteringProfile, SAMPLE_SEED, ShardPlan, train_centers_flat, train_centers_flat_with_profile,
 };
 
-pub(crate) const INDEX_ENTRY_BYTES: u64 = 32; // `(offset: u64, len: u64, xxh3_64: u64, count: u64)`
 const PARALLEL_PARTITION_MIN_ITEMS: usize = 1_024;
 const ROUTE_BATCH_ROWS: usize = 64;
 const FLAT_LLOYD_EXACT_ALL_MAX_LEAVES: usize = 64;
@@ -119,127 +115,6 @@ where
         }
         local
     })
-}
-
-#[derive(Default)]
-struct QuotaState {
-    committed: u64,
-    reserved: u64,
-    peak: u64,
-    written: u64,
-    files: HashMap<PathBuf, u64>,
-}
-
-impl QuotaState {
-    fn live_bytes(&self) -> Result<u64> {
-        self.committed
-            .checked_add(self.reserved)
-            .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))
-    }
-}
-
-/// Tracks simultaneous and cumulative spill-scratch bytes against `scratch_bytes`,
-/// reserving each file's bytes before writing and updating live totals in `O(1)` on
-/// writes, overwrites, and removals.
-///
-/// Scratch files live in one process-private directory that no other attempt reads, so
-/// they are written in place without temporary renames or `fsync`; per-slice `xxh3_64`
-/// checksums still detect local media corruption when read back.
-pub(crate) struct ScratchQuota {
-    limit: u64,
-    state: Mutex<QuotaState>,
-}
-
-impl ScratchQuota {
-    pub(crate) fn new(limit: u64) -> Self {
-        Self {
-            limit,
-            state: Mutex::new(QuotaState::default()),
-        }
-    }
-
-    fn lock_state(&self) -> std::sync::MutexGuard<'_, QuotaState> {
-        lock_mutex(&self.state)
-    }
-
-    pub(crate) fn ensure_headroom(
-        &self,
-        total_new_bytes: u64,
-        overwritten_paths: &[&Path],
-    ) -> Result<()> {
-        let st = self.lock_state();
-        let credit: u64 = overwritten_paths
-            .iter()
-            .filter_map(|p| st.files.get(*p).copied())
-            .sum();
-        let fits = st
-            .live_bytes()?
-            .saturating_sub(credit)
-            .checked_add(total_new_bytes)
-            .is_some_and(|n| n <= self.limit);
-        if !fits {
-            return Err(Error::new(ErrorKind::LimitExceeded));
-        }
-        Ok(())
-    }
-
-    /// Writes `path` (replacing any earlier file) through `write_fn`, which must produce
-    /// exactly `expected_bytes`, and returns the written length.
-    pub(crate) fn write_exact(
-        &self,
-        path: &Path,
-        expected_bytes: u64,
-        check: &dyn Fn() -> Result<()>,
-        write_fn: impl FnOnce(&mut BufWriter<File>) -> Result<()>,
-    ) -> Result<u64> {
-        check()?;
-        {
-            let mut st = self.lock_state();
-            let credit = st.files.get(path).copied().unwrap_or(0);
-            let projected = st
-                .live_bytes()?
-                .saturating_sub(credit)
-                .checked_add(expected_bytes)
-                .filter(|&n| n <= self.limit)
-                .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
-            st.reserved = st
-                .reserved
-                .checked_add(expected_bytes)
-                .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
-            st.peak = st.peak.max(projected);
-        }
-        let written = write_scratch_file(path, write_fn);
-        let mut st = self.lock_state();
-        st.reserved = st.reserved.saturating_sub(expected_bytes);
-        let prev = st.files.remove(path).unwrap_or(0);
-        st.committed = st.committed.saturating_sub(prev);
-        let actual = written?;
-        if actual != expected_bytes {
-            return Err(corrupt());
-        }
-        st.files.insert(path.to_path_buf(), actual);
-        st.committed = st.committed.saturating_add(actual);
-        if let Ok(live) = st.live_bytes() {
-            st.peak = st.peak.max(live);
-        }
-        st.written = st.written.saturating_add(actual);
-        Ok(actual)
-    }
-
-    pub(crate) fn release_path(&self, path: &Path) {
-        let mut st = self.lock_state();
-        if let Some(prev) = st.files.remove(path) {
-            st.committed = st.committed.saturating_sub(prev);
-        }
-    }
-
-    pub(crate) fn peak(&self) -> u64 {
-        self.lock_state().peak
-    }
-
-    pub(crate) fn written(&self) -> u64 {
-        self.lock_state().written
-    }
 }
 
 /// Metadata for one compact routing row; its vector components live in `ShardRows::vectors`.
@@ -2638,12 +2513,23 @@ pub(crate) fn encode_kv(
 }
 
 // ============================================================================
-// Checksummed Disk Containers & Shared StageStore Byte/Slice Codecs
+// Shared Stage Artifact & Spill Codecs
 // ============================================================================
 
-/// Big-endian encoder for ephemeral Bulk Build scratch files.
+/// Big-endian encoder for Bulk Build stage artifacts and spill records.
 pub(crate) struct ScratchWriter {
     buf: Vec<u8>,
+}
+
+impl Write for ScratchWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.buf.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 impl ScratchWriter {
@@ -2659,6 +2545,14 @@ impl ScratchWriter {
 
     pub(crate) fn into_bytes(self) -> Vec<u8> {
         self.buf
+    }
+
+    pub(crate) fn as_bytes(&self) -> &[u8] {
+        &self.buf
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.buf.clear();
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -2889,271 +2783,12 @@ impl<'a> ScratchCursor<'a> {
     }
 }
 
-/// Writes `body` followed by an 8-byte big-endian `xxh3_64` trailer.
-pub(crate) fn write_checksummed_bytes(
-    path: &Path,
-    body: &[u8],
-    quota: &ScratchQuota,
-    check: &dyn Fn() -> Result<()>,
-) -> Result<u64> {
-    let checksum = xxh3_64(body);
-    let total_len = (body.len() as u64)
-        .checked_add(8)
-        .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
-    quota.write_exact(path, total_len, check, |w| {
-        w.write_all(body).map_err(io_error)?;
-        w.write_all(&checksum.to_be_bytes()).map_err(io_error)
-    })
-}
-
-/// Reads an entire scratch file and verifies its trailing 8-byte `xxh3_64` trailer.
-pub(crate) fn read_checksummed_bytes(path: &Path) -> Result<Vec<u8>> {
-    let mut raw = fs::read(path).map_err(io_error)?;
-    if raw.len() < 8 {
-        return Err(corrupt());
-    }
-    let body_len = raw.len() - 8;
-    let expected = ScratchCursor::new(&raw[body_len..]).u64()?;
-    if xxh3_64(&raw[..body_len]) != expected {
-        return Err(corrupt());
-    }
-    raw.truncate(body_len);
-    Ok(raw)
-}
-
-/// Writes `[count: u32][(offset: u64, len: u64, xxh3_64: u64, item_count: u64); count][bodies...]`.
-pub(crate) fn write_indexed_slices(
-    path: &Path,
-    slices: &[Vec<u8>],
-    item_counts: Option<&[u64]>,
-    quota: &ScratchQuota,
-    check: &dyn Fn() -> Result<()>,
-) -> Result<u64> {
-    if item_counts.is_some_and(|c| c.len() != slices.len()) {
-        return Err(Error::invalid_argument());
-    }
-    let count = u32::try_from(slices.len()).map_err(|_| Error::new(ErrorKind::LimitExceeded))?;
-    let header_bytes = 4_u64
-        .checked_add((slices.len() as u64).saturating_mul(INDEX_ENTRY_BYTES))
-        .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
-    let body_bytes = slices
-        .iter()
-        .try_fold(0_u64, |acc, s| acc.checked_add(s.len() as u64))
-        .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
-    let total_bytes = header_bytes
-        .checked_add(body_bytes)
-        .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
-
-    quota.write_exact(path, total_bytes, check, |w| {
-        w.write_all(&count.to_be_bytes()).map_err(io_error)?;
-        let mut cursor = header_bytes;
-        for (idx, slice) in slices.iter().enumerate() {
-            let len = slice.len() as u64;
-            let csum = if len == 0 { 0_u64 } else { xxh3_64(slice) };
-            let items = item_counts.map_or(0, |c| c[idx]);
-            for b in [
-                cursor.to_be_bytes(),
-                len.to_be_bytes(),
-                csum.to_be_bytes(),
-                items.to_be_bytes(),
-            ] {
-                w.write_all(&b).map_err(io_error)?;
-            }
-            cursor += len;
-        }
-        for slice in slices {
-            if !slice.is_empty() {
-                w.write_all(slice).map_err(io_error)?;
-            }
-        }
-        Ok(())
-    })
-}
-
-/// One parsed `(offset, len, xxh3_64, item_count)` index entry of an indexed scratch file.
-struct IndexedSliceEntry {
-    offset: u64,
-    len: u64,
-    checksum: u64,
-    items: u64,
-}
-
-/// An open indexed scratch file whose slice count and index table fit inside the file.
-struct IndexedFile {
-    file: File,
-    len: u64,
-    count: usize,
-}
-
-impl IndexedFile {
-    fn open(path: &Path) -> Result<Self> {
-        let file = File::open(path).map_err(io_error)?;
-        let len = file.metadata().map_err(io_error)?.len();
-        if len < 4 {
-            return Err(corrupt());
-        }
-        let mut count_b = [0_u8; 4];
-        read_at_exact(&file, &mut count_b, 0)?;
-        let count = u32::from_be_bytes(count_b) as usize;
-        if count > MAX_TOTAL_SHARDS || Self::body_offset(count) > len {
-            return Err(corrupt());
-        }
-        Ok(Self { file, len, count })
-    }
-
-    /// First byte after the index table; `count <= MAX_TOTAL_SHARDS` keeps this in range.
-    fn body_offset(count: usize) -> u64 {
-        4 + count as u64 * INDEX_ENTRY_BYTES
-    }
-
-    /// Parses index entries `first..first + n`, rejecting bodies outside the file.
-    fn entries(&self, first: usize, n: usize) -> Result<Vec<IndexedSliceEntry>> {
-        let mut table = vec![0_u8; n * INDEX_ENTRY_BYTES as usize];
-        read_at_exact(&self.file, &mut table, Self::body_offset(first))?;
-        let body_min_offset = Self::body_offset(self.count);
-        let mut r = ScratchCursor::new(&table);
-        let mut entries = Vec::with_capacity(n);
-        for _ in 0..n {
-            let (offset, len, checksum, items) = (r.u64()?, r.u64()?, r.u64()?, r.u64()?);
-            if (len == 0 && checksum != 0)
-                || (len > 0
-                    && (offset < body_min_offset
-                        || offset.checked_add(len).is_none_or(|end| end > self.len)))
-            {
-                return Err(corrupt());
-            }
-            entries.push(IndexedSliceEntry {
-                offset,
-                len,
-                checksum,
-                items,
-            });
-        }
-        r.finish()?;
-        Ok(entries)
-    }
-}
-
-/// Bounded LRU of open indexed scratch files written by [`write_indexed_slices`].
-///
-/// All-to-all stages read one slice from each of many files per unit, so reopening a file
-/// (`open`, `fstat`, count read) on every slice read dominates small-slice reads. The cache
-/// keeps only the open `File` with its validated length and slice count: every read still
-/// preads and validates its own 32-byte index entry and `xxh3_64`-verified body, so no
-/// index table is held or reread. A spill file is written once and never rewritten in
-/// place before it is reclaimed, so a cached handle always sees its complete content. Holders must [`forget`](Self::forget) a
-/// path when reclaiming it so an unlinked file stops pinning disk space. At most
-/// `capacity` files stay open; the least recently used is closed first.
-pub(crate) struct IndexedFiles {
-    capacity: usize,
-    /// Open files with their last-use tick, plus the monotonic use counter.
-    state: Mutex<(OpenIndexedFiles, u64)>,
-}
-
-/// Open indexed files keyed by path, each with its last-use tick.
-type OpenIndexedFiles = HashMap<PathBuf, (Arc<IndexedFile>, u64)>;
-
-impl IndexedFiles {
-    pub(crate) fn new(capacity: usize) -> Self {
-        let capacity = capacity.max(1);
-        Self {
-            capacity,
-            state: Mutex::new((HashMap::with_capacity(capacity), 0)),
-        }
-    }
-
-    /// Reads and checksum-verifies slice `slice_idx` of `path`, reading only that slice's
-    /// index entry and body.
-    pub(crate) fn read_slice(&self, path: &Path, slice_idx: usize) -> Result<Option<Vec<u8>>> {
-        let file = self.get_or_open(path)?;
-        if slice_idx >= file.count {
-            return Err(corrupt());
-        }
-        let entry = file.entries(slice_idx, 1)?.pop().ok_or_else(corrupt)?;
-        if entry.len == 0 {
-            return Ok(None);
-        }
-        let mut buf = vec![0_u8; usize::try_from(entry.len).map_err(|_| corrupt())?];
-        read_at_exact(&file.file, &mut buf, entry.offset)?;
-        if xxh3_64(&buf) != entry.checksum {
-            return Err(corrupt());
-        }
-        Ok(Some(buf))
-    }
-
-    /// Closes the cached handle of `path`, if any.
-    pub(crate) fn forget(&self, path: &Path) {
-        lock_mutex(&self.state).0.remove(path);
-    }
-
-    fn get_or_open(&self, path: &Path) -> Result<Arc<IndexedFile>> {
-        {
-            let mut st = lock_mutex(&self.state);
-            st.1 += 1;
-            let tick = st.1;
-            if let Some((file, last_use)) = st.0.get_mut(path) {
-                *last_use = tick;
-                return Ok(Arc::clone(file));
-            }
-        }
-        // Open outside the lock so misses do not serialize readers on file-system I/O.
-        let file = Arc::new(IndexedFile::open(path)?);
-        let mut st = lock_mutex(&self.state);
-        st.1 += 1;
-        let tick = st.1;
-        if let Some((existing, last_use)) = st.0.get_mut(path) {
-            *last_use = tick;
-            return Ok(Arc::clone(existing));
-        }
-        if st.0.len() >= self.capacity
-            && let Some(lru) =
-                st.0.iter()
-                    .min_by_key(|(_, (_, last_use))| *last_use)
-                    .map(|(p, _)| p.clone())
-        {
-            st.0.remove(&lru);
-        }
-        st.0.insert(path.to_path_buf(), (Arc::clone(&file), tick));
-        Ok(file)
-    }
-}
-
-/// Returns the per-slice item counts of an indexed scratch file with exactly
-/// `expected_slices` slices, reading its whole index table once.
-pub(crate) fn read_indexed_counts(path: &Path, expected_slices: usize) -> Result<Vec<u64>> {
-    let file = IndexedFile::open(path)?;
-    if file.count != expected_slices {
-        return Err(corrupt());
-    }
-    file.entries(0, file.count)?
-        .into_iter()
-        .map(|e| {
-            if (e.len == 0) != (e.items == 0) {
-                Err(corrupt())
-            } else {
-                Ok(e.items)
-            }
-        })
-        .collect()
-}
-
 /// Writes one Record-ID bucket's `(Record ID, source frame)` references.
 pub(crate) fn write_id_entries(w: &mut ScratchWriter, items: &[IdFrameEntry]) -> Result<()> {
     for &(ref id, fref) in items {
         w.id_frame_ref(id, fref)?;
     }
     Ok(())
-}
-
-pub(crate) fn encode_id_buckets(buckets: &[Vec<IdFrameEntry>]) -> Result<Vec<Vec<u8>>> {
-    buckets
-        .iter()
-        .map(|b| {
-            let mut w = ScratchWriter::with_capacity(b.len() * 28);
-            write_id_entries(&mut w, b)?;
-            Ok(w.into_bytes())
-        })
-        .collect()
 }
 
 pub(crate) fn decode_id_entries(raw: &[u8], out: &mut Vec<IdFrameEntry>) -> Result<()> {
@@ -3174,7 +2809,7 @@ fn row_codec_params(manifest: &IndexManifest, extra_bytes: usize) -> Result<(boo
     Ok((!manifest.leaf_field_schemas().is_empty(), dim, min_bytes))
 }
 
-/// Writes one shard's rows as a `vec-*` slice body (nothing for an empty shard).
+/// Writes one shard's rows as a `vec` slice body (nothing for an empty shard).
 pub(crate) fn write_shard_rows(
     w: &mut ScratchWriter,
     manifest: &IndexManifest,
@@ -3189,23 +2824,6 @@ pub(crate) fn write_shard_rows(
         w.compact_row(has_leaf_fields, row, shard.vector(row_idx))?;
     }
     Ok(())
-}
-
-/// Encodes each scatter shard's rows as one `vec-*` slice body (empty for an empty shard)
-/// and returns the bodies with their row counts.
-pub(crate) fn encode_shard_slices(
-    manifest: &IndexManifest,
-    shards: &[ShardRows],
-) -> Result<(Vec<Vec<u8>>, Vec<u64>)> {
-    let mut raw_slices = Vec::with_capacity(shards.len());
-    let mut counts = Vec::with_capacity(shards.len());
-    for shard in shards {
-        let mut w = ScratchWriter::new();
-        write_shard_rows(&mut w, manifest, shard)?;
-        counts.push(shard.rows.len() as u64);
-        raw_slices.push(w.into_bytes());
-    }
-    Ok((raw_slices, counts))
 }
 
 fn decode_rows_from_cursor(
@@ -3256,40 +2874,156 @@ pub(crate) fn encode_shard_centers(
     Ok(w.into_bytes())
 }
 
-/// Writes a built shard's `shard-*` body (rows and leaf membership); only shards with
-/// leaves have one.
-pub(crate) fn write_shard_body(
-    w: &mut ScratchWriter,
+/// Exact byte length that [`write_shard_body`] emits for `state`, allowing streaming spill
+/// writes without buffering the full body in memory.
+pub(crate) fn shard_body_len(manifest: &IndexManifest, state: &ShardState) -> Result<u64> {
+    let vec_bytes = (manifest.config().dimension() as u64)
+        .checked_mul(4)
+        .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
+    let mut total = 4_u64;
+    for row in &state.rows.rows {
+        let row_len = 12_u64
+            .checked_add(row.tree_key.as_bytes().len() as u64)
+            .and_then(|n| n.checked_add(row.id.len() as u64))
+            .and_then(|n| n.checked_add(row.fields.len() as u64))
+            .and_then(|n| n.checked_add(vec_bytes))
+            .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
+        total = total
+            .checked_add(row_len)
+            .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
+    }
+    total = total
+        .checked_add(4)
+        .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
+    for leaf in &state.leaves {
+        let leaf_len = 4_u64
+            .checked_add((leaf.members.len() as u64).saturating_mul(4))
+            .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
+        total = total
+            .checked_add(leaf_len)
+            .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
+    }
+    Ok(total)
+}
+
+/// Writes a built shard's `shard-*` body (rows and leaf membership) to any [`Write`] sink
+/// while reusing a single row/leaf scratch buffer instead of buffering the whole shard.
+pub(crate) fn write_shard_body<W: Write + ?Sized>(
+    out: &mut W,
     manifest: &IndexManifest,
     state: &ShardState,
 ) -> Result<()> {
     let has_leaf_fields = !manifest.leaf_field_schemas().is_empty();
-    w.len_u32(state.rows.rows.len())?;
+    let row_count =
+        u32::try_from(state.rows.rows.len()).map_err(|_| Error::new(ErrorKind::LimitExceeded))?;
+    out.write_all(&row_count.to_be_bytes()).map_err(io_error)?;
+    let mut scratch = ScratchWriter::with_capacity(
+        manifest
+            .config()
+            .dimension()
+            .saturating_mul(4)
+            .saturating_add(128),
+    );
     for (row_idx, row) in state.rows.rows.iter().enumerate() {
-        w.compact_row(has_leaf_fields, row, state.rows.vector(row_idx))?;
+        scratch.clear();
+        scratch.compact_row(has_leaf_fields, row, state.rows.vector(row_idx))?;
+        out.write_all(scratch.as_bytes()).map_err(io_error)?;
     }
-    w.len_u32(state.leaves.len())?;
+    let leaf_count =
+        u32::try_from(state.leaves.len()).map_err(|_| Error::new(ErrorKind::LimitExceeded))?;
+    out.write_all(&leaf_count.to_be_bytes()).map_err(io_error)?;
     for leaf in &state.leaves {
-        w.len_u32(leaf.members.len())?;
+        scratch.clear();
+        scratch.len_u32(leaf.members.len())?;
         for &row_idx in &leaf.members {
-            w.len_u32(row_idx)?;
+            scratch.len_u32(row_idx)?;
+        }
+        out.write_all(scratch.as_bytes()).map_err(io_error)?;
+    }
+    Ok(())
+}
+
+/// Writes per-leaf `parent_hint`s (`0` for `None`, `PartitionKey::get()` for `Some`).
+pub(crate) fn write_leaf_parents(
+    w: &mut ScratchWriter,
+    parents: &[Option<PartitionKey>],
+) -> Result<()> {
+    w.len_u32(parents.len())?;
+    for &p in parents {
+        w.u64(p.map_or(0, PartitionKey::get));
+    }
+    Ok(())
+}
+
+/// Decodes per-leaf `parent_hint`s written by [`write_leaf_parents`].
+pub(crate) fn decode_leaf_parents(payload: &[u8]) -> Result<Vec<Option<PartitionKey>>> {
+    let mut r = ScratchCursor::new(payload);
+    let n = r.count(8)?;
+    let out = (0..n)
+        .map(|_| Ok(PartitionKey::new(r.u64()?).ok()))
+        .collect::<Result<_>>()?;
+    r.finish()?;
+    Ok(out)
+}
+
+/// Writes one shard group's level-2 nodes (partition key, centroid, and child leaf keys).
+pub(crate) fn write_level2(w: &mut ScratchWriter, dim: usize, nodes: &[Level2Node]) -> Result<()> {
+    w.len_u32(nodes.len())?;
+    for node in nodes {
+        w.u64(node.partition.get());
+        w.centroid(dim, &node.centroid)?;
+        w.len_u32(node.children.len())?;
+        for child in &node.children {
+            w.u64(child.get());
         }
     }
     Ok(())
 }
 
-/// Encodes a built shard as its `centers-*` body plus, when it has leaves, its `shard-*` body.
-pub(crate) fn encode_shard_state(
-    manifest: &IndexManifest,
-    state: &ShardState,
-) -> Result<(Vec<u8>, Option<Vec<u8>>)> {
-    let centers = encode_shard_centers(manifest, state)?;
-    if state.leaves.is_empty() {
-        return Ok((centers, None));
+fn decode_level2_with<T>(
+    payload: &[u8],
+    dim: usize,
+    mut build: impl FnMut(PartitionKey, TrainedCentroid, &mut ScratchCursor<'_>, usize) -> Result<T>,
+) -> Result<Vec<T>> {
+    let mut r = ScratchCursor::new(payload);
+    // Per node: partition (8), centroid components (`dim * 4`), dispersion (8), child count (4).
+    let n = r.count(20 + dim * 4)?;
+    let mut out = Vec::with_capacity(n);
+    for _ in 0..n {
+        let partition = PartitionKey::new(r.u64()?).map_err(|_| corrupt())?;
+        let centroid = r.centroid(dim)?;
+        let m = r.count(8)?;
+        out.push(build(partition, centroid, &mut r, m)?);
     }
-    let mut w = ScratchWriter::new();
-    write_shard_body(&mut w, manifest, state)?;
-    Ok((centers, Some(w.into_bytes())))
+    r.finish()?;
+    Ok(out)
+}
+
+/// Decodes one shard group's level-2 nodes written by [`write_level2`].
+pub(crate) fn decode_level2(payload: &[u8], dim: usize) -> Result<Vec<Level2Node>> {
+    decode_level2_with(payload, dim, |partition, centroid, r, m| {
+        let children = (0..m)
+            .map(|_| PartitionKey::new(r.u64()?).map_err(|_| corrupt()))
+            .collect::<Result<_>>()?;
+        Ok(Level2Node {
+            partition,
+            centroid,
+            children,
+        })
+    })
+}
+
+/// Decodes only `(partition, centroid)` from a [`write_level2`] body, skipping child keys.
+pub(crate) fn decode_level2_centroids(
+    payload: &[u8],
+    dim: usize,
+) -> Result<Vec<(PartitionKey, TrainedCentroid)>> {
+    decode_level2_with(payload, dim, |partition, centroid, r, m| {
+        for _ in 0..m {
+            let _ = PartitionKey::new(r.u64()?).map_err(|_| corrupt())?;
+        }
+        Ok((partition, centroid))
+    })
 }
 
 /// One Record ID's place in a built shard: `(record_id, shard-local leaf index)`.
@@ -3315,19 +3049,13 @@ pub(crate) fn shard_locations_by_bucket(
     Ok(by_bucket)
 }
 
-/// Writes one bucket's shard locations as a `loc-*` slice body.
+/// Writes one bucket's shard locations as a `loc` slice body.
 pub(crate) fn write_shard_locations(w: &mut ScratchWriter, locs: &[ShardLocation]) -> Result<()> {
     for (id, local_l) in locs {
         w.sized(id)?;
         w.u32(*local_l);
     }
     Ok(())
-}
-
-pub(crate) fn encode_shard_locations(locs: &[ShardLocation]) -> Result<Vec<u8>> {
-    let mut w = ScratchWriter::new();
-    write_shard_locations(&mut w, locs)?;
-    Ok(w.into_bytes())
 }
 
 pub(crate) fn decode_shard_locations(raw: &[u8]) -> Result<Vec<ShardLocation>> {
@@ -3361,35 +3089,75 @@ pub(crate) fn decode_shard_centers(
     Ok(out)
 }
 
-pub(crate) fn decode_shard_state(
-    centers_raw: &[u8],
-    shard_raw: Option<&[u8]>,
+fn read_stream_u32(r: &mut dyn Read) -> Result<u32> {
+    let mut buf = [0_u8; 4];
+    r.read_exact(&mut buf).map_err(io_error)?;
+    Ok(u32::from_be_bytes(buf))
+}
+
+fn read_stream_bytes(r: &mut dyn Read, min_len: usize, max_len: usize) -> Result<Bytes> {
+    let len = read_stream_u32(r)? as usize;
+    if len < min_len || len > max_len {
+        return Err(corrupt());
+    }
+    let mut buf = vec![0_u8; len];
+    r.read_exact(&mut buf).map_err(io_error)?;
+    Ok(Bytes::from(buf))
+}
+
+/// Decodes a `shard-*` body from any [`Read`] stream of exact length `body_len` alongside
+/// its pre-decoded `centers`, avoiding buffering the raw file in memory.
+pub(crate) fn decode_shard_state_stream(
+    centers: Vec<(TreeKey, TrainedCentroid)>,
+    r: &mut dyn Read,
+    body_len: u64,
     manifest: &IndexManifest,
 ) -> Result<ShardState> {
-    let centers = decode_shard_centers(centers_raw, manifest)?;
-    let mut rows = ShardRows::new(manifest.config().dimension());
-    if centers.is_empty() {
-        return Ok(ShardState {
-            rows,
-            leaves: Vec::new(),
-        });
+    let (has_leaf_fields, dim, min_row_bytes) = row_codec_params(manifest, 12)?;
+    let (types, type_count) = manifest.tree_key_types();
+    let row_count = read_stream_u32(r)? as usize;
+    if (row_count as u64).saturating_mul(min_row_bytes as u64) > body_len {
+        return Err(corrupt());
     }
-    let mut r = ScratchCursor::new(shard_raw.ok_or_else(corrupt)?);
-    decode_rows_from_cursor(&mut r, manifest, &mut rows)?;
-    if r.u32()? as usize != centers.len() {
+    let mut rows = ShardRows::new(dim);
+    rows.rows.reserve(row_count.min(65_536));
+    rows.vectors
+        .reserve(row_count.min(65_536).saturating_mul(dim));
+    let mut vec_raw = vec![0_u8; dim.checked_mul(4).ok_or_else(corrupt)?];
+    let mut vec_f32 = vec![0.0_f32; dim];
+    for _ in 0..row_count {
+        let tk_bytes = read_stream_bytes(r, 0, MAX_TREE_KEY_BYTES)?;
+        let tree_key = TreeKey::from_encoded(&types[..type_count], tk_bytes)?;
+        let id = read_stream_bytes(r, 1, MAX_RECORD_ID_BYTES)?;
+        let fields = read_stream_bytes(r, 0, MAX_VALUE_BYTES)?;
+        if has_leaf_fields == fields.is_empty() {
+            return Err(corrupt());
+        }
+        r.read_exact(&mut vec_raw).map_err(io_error)?;
+        for (slot, chunk) in vec_f32.iter_mut().zip(vec_raw.as_chunks::<4>().0.iter()) {
+            let bits = u32::from_be_bytes(*chunk);
+            let val = f32::from_bits(bits);
+            if !val.is_finite() || bits == 0x8000_0000 {
+                return Err(corrupt());
+            }
+            *slot = val;
+        }
+        rows.push_packed(tree_key, id, fields, &vec_f32);
+    }
+    if read_stream_u32(r)? as usize != centers.len() {
         return Err(corrupt());
     }
     let mut leaves = Vec::with_capacity(centers.len());
     let mut seen_members = 0_usize;
     for (tree_key, centroid) in centers {
-        let m_count = r.u32()? as usize;
+        let m_count = read_stream_u32(r)? as usize;
         seen_members = seen_members.checked_add(m_count).ok_or_else(corrupt)?;
         if seen_members > rows.rows.len() {
             return Err(corrupt());
         }
         let mut members = Vec::with_capacity(m_count);
         for _ in 0..m_count {
-            let row_idx = r.u32()? as usize;
+            let row_idx = read_stream_u32(r)? as usize;
             if row_idx >= rows.rows.len() {
                 return Err(corrupt());
             }
@@ -3401,8 +3169,28 @@ pub(crate) fn decode_shard_state(
             members,
         });
     }
-    r.finish()?;
+    let mut trailing = [0_u8; 1];
+    if r.read(&mut trailing).map_err(io_error)? != 0 {
+        return Err(corrupt());
+    }
     Ok(ShardState { rows, leaves })
+}
+
+pub(crate) fn decode_shard_state(
+    centers_raw: &[u8],
+    shard_raw: Option<&[u8]>,
+    manifest: &IndexManifest,
+) -> Result<ShardState> {
+    let centers = decode_shard_centers(centers_raw, manifest)?;
+    if centers.is_empty() {
+        return Ok(ShardState {
+            rows: ShardRows::new(manifest.config().dimension()),
+            leaves: Vec::new(),
+        });
+    }
+    let mut slice = shard_raw.ok_or_else(corrupt)?;
+    let len = slice.len() as u64;
+    decode_shard_state_stream(centers, &mut slice, len, manifest)
 }
 
 #[cfg(test)]
@@ -3640,7 +3428,7 @@ mod tests {
                 members: vec![0],
             }],
         };
-        let (centers_raw, _) = encode_shard_state(&m2, &st).unwrap();
+        let centers_raw = encode_shard_centers(&m2, &st).unwrap();
         for (offset, patch) in [
             (
                 centers_raw.len() - 12,
@@ -3822,57 +3610,5 @@ mod tests {
         };
         assert_eq!(kb, FLAT_LLOYD_K_NBR);
         assert_eq!(fb, fs);
-    }
-
-    #[test]
-    fn indexed_files_read_single_entries_evict_lru_and_validate_checksums() {
-        let dir = tempfile::tempdir().unwrap();
-        let quota = ScratchQuota::new(1024 * 1024);
-        let ok = || Ok(());
-        let (p0, p1) = (dir.path().join("i0"), dir.path().join("i1"));
-        write_indexed_slices(
-            &p0,
-            &[b"alpha".to_vec(), Vec::new(), b"gamma".to_vec()],
-            Some(&[1, 0, 3]),
-            &quota,
-            &ok,
-        )
-        .unwrap();
-        write_indexed_slices(&p1, &[b"three".to_vec()], Some(&[7]), &quota, &ok).unwrap();
-
-        assert_eq!(read_indexed_counts(&p0, 3).unwrap(), vec![1, 0, 3]);
-        assert_eq!(
-            read_indexed_counts(&p0, 2).unwrap_err().kind(),
-            ErrorKind::Corruption
-        );
-        // Capacity 1: opening `p1` closes `p0`, which reopens transparently on its next read.
-        let files = IndexedFiles::new(1);
-        assert_eq!(files.read_slice(&p0, 0).unwrap(), Some(b"alpha".to_vec()));
-        assert_eq!(files.read_slice(&p0, 1).unwrap(), None);
-        assert_eq!(
-            files.read_slice(&p0, 3).unwrap_err().kind(),
-            ErrorKind::Corruption
-        );
-        assert_eq!(files.read_slice(&p1, 0).unwrap(), Some(b"three".to_vec()));
-        assert!(!lock_mutex(&files.state).0.contains_key(&p0));
-        assert_eq!(files.read_slice(&p0, 2).unwrap(), Some(b"gamma".to_vec()));
-        assert_eq!(lock_mutex(&files.state).0.len(), 1);
-
-        // A tampered body fails its checksum.
-        let mut raw = fs::read(&p1).unwrap();
-        *raw.last_mut().unwrap() ^= 0xff;
-        fs::write(&p1, &raw).unwrap();
-        assert_eq!(
-            files.read_slice(&p1, 0).unwrap_err().kind(),
-            ErrorKind::Corruption
-        );
-        // An index entry pointing past the end of the reopened file fails closed.
-        raw.truncate(raw.len() - 1);
-        fs::write(&p1, &raw).unwrap();
-        files.forget(&p1);
-        assert_eq!(
-            files.read_slice(&p1, 0).unwrap_err().kind(),
-            ErrorKind::Corruption
-        );
     }
 }

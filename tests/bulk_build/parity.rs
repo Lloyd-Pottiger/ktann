@@ -5,8 +5,8 @@ use std::fs;
 
 use bytes::Bytes;
 use ktann::api::{
-    BulkBuildStatus, BulkWorkerOptions, ErrorKind, GetOptions, IndexConfig, Metric, Mutation,
-    PayloadProjection, Record,
+    BulkBuildStatus, BulkWorkerOptions, DataType, ErrorKind, FieldSchema, GetOptions, IndexConfig,
+    Metric, Mutation, PayloadProjection, Record, Value,
 };
 use ktann::bulk::InputSnapshot;
 use ktann::storage::ReadLogicalTxn;
@@ -391,52 +391,165 @@ async fn optional_workspace_runs_resident_and_rejects_spill_cleanly() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn resident_mode_does_not_pin_large_payload_frames_in_memory() {
+async fn fits_in_memory_spills_wide_string_schema_and_keeps_rolled_payload_segments_resident() {
     let dir = tempfile::tempdir().unwrap();
     let rt = runtime(MemoryBackend::new());
-    let cfg = IndexConfig::new(4, Metric::L2)
+
+    // 1. Wide string filter schema: 4 x 512 B strings (~2 KiB/row x 2,000 = ~4 MiB resident
+    // leaf fields) must spill under a 2 MiB budget.
+    let wide_cfg = IndexConfig::new(4, Metric::L2)
         .unwrap()
-        .with_leaf_partition_entries(4, 16)
-        .and_then(|c| c.with_internal_partition_entries(2, 8))
+        .with_fields(vec![
+            FieldSchema::new("s0", DataType::String).unwrap(),
+            FieldSchema::new("s1", DataType::String).unwrap(),
+            FieldSchema::new("s2", DataType::String).unwrap(),
+            FieldSchema::new("s3", DataType::String).unwrap(),
+        ])
+        .unwrap()
+        .with_leaf_partition_entries(8, 32)
+        .and_then(|c| c.with_internal_partition_entries(4, 16))
         .unwrap();
-    // 200 records * 16 KiB payload = 3.2 MiB of raw segment frames, while resident `memory_bytes`
-    // is 8 MiB; verify resident fast path runs cleanly and preserves exact payloads.
-    let big_payload = Bytes::from(vec![0xAB_u8; 16 * 1024]);
-    let input = InputSnapshot::create(
-        &dir.path().join("source"),
-        cfg,
+    let wide_val = Value::string("x".repeat(512)).unwrap();
+    let wide_input = InputSnapshot::create(
+        &dir.path().join("wide-source"),
+        wide_cfg,
         64 << 20,
-        (0..200_u64).map(|i| {
+        (0..2_000_u64).map(|i| {
             Record::new(
                 Bytes::copy_from_slice(&i.to_be_bytes()),
                 vec![i as f32, 1.0, 2.0, 3.0],
+                vec![
+                    wide_val.clone(),
+                    wide_val.clone(),
+                    wide_val.clone(),
+                    wide_val.clone(),
+                ],
+            )
+        }),
+    )
+    .unwrap();
+    let work = dir.path().join("wide-work");
+    fs::create_dir(&work).unwrap();
+    let wide_job = rt
+        .start_bulk_build("wide-strings", &wide_input, construction_options())
+        .await
+        .unwrap();
+    let (wide_idx, wide_rep) = wide_job
+        .complete_with_report(
+            BulkWorkerOptions::new()
+                .with_workspace(work.clone())
+                .unwrap()
+                .with_memory_bytes(2 * 1024 * 1024)
+                .unwrap(),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    assert!(!wide_rep.in_memory_mode());
+    assert!(wide_rep.scratch_written_bytes() > 0);
+    assert_eq!(wide_rep.records(), 2_000);
+    assert_eq!(fs::read_dir(&work).unwrap().count(), 0);
+    assert_verified(&wide_idx, Some(2_000)).await;
+
+    // 2. Large payloads rolling across `SEGMENT_MAX_BYTES` (64 MiB): 2,200 x 32 KiB (~70 MiB,
+    // 2 rolled segments) with `workspace = None` and an 8 MiB budget stays resident because
+    // `OpaquePayload` frames stream without pinning in `MemoryStore`.
+    let payload_cfg = IndexConfig::new(4, Metric::L2)
+        .unwrap()
+        .with_leaf_partition_entries(8, 32)
+        .and_then(|c| c.with_internal_partition_entries(4, 16))
+        .unwrap();
+    let big_payload = Bytes::from(vec![0xCD_u8; 32 * 1024]);
+    let payload_input = InputSnapshot::create(
+        &dir.path().join("payload-source"),
+        payload_cfg,
+        128 << 20,
+        (0..2_200_u64).map(|i| {
+            Record::new(
+                Bytes::copy_from_slice(&i.to_be_bytes()),
+                vec![i as f32, 0.5, 1.0, 2.0],
                 vec![],
             )
             .and_then(|r| r.with_payload(big_payload.clone()))
         }),
     )
     .unwrap();
-    let job = rt
-        .start_bulk_build("payload-unpinned", &input, construction_options())
+    let payload_job = rt
+        .start_bulk_build("rolled-payload", &payload_input, construction_options())
         .await
         .unwrap();
-    let opts = BulkWorkerOptions::new()
-        .with_memory_bytes(8 * 1024 * 1024)
-        .unwrap();
-    let (idx, rep) = job
-        .complete_with_report(opts, Default::default())
+    let (payload_idx, payload_rep) = payload_job
+        .complete_with_report(
+            BulkWorkerOptions::new()
+                .with_memory_bytes(8 * 1024 * 1024)
+                .unwrap(),
+            Default::default(),
+        )
         .await
         .unwrap();
-    assert!(rep.in_memory_mode());
-    assert_eq!(rep.records(), 200);
-    let sample = idx
+    assert!(payload_rep.in_memory_mode());
+    assert_eq!(payload_rep.scratch_written_bytes(), 0);
+    assert_eq!(payload_rep.records(), 2_200);
+    let sample = payload_idx
         .get(
-            Bytes::copy_from_slice(&137_u64.to_be_bytes()),
+            Bytes::copy_from_slice(&2_199_u64.to_be_bytes()),
             GetOptions::default().with_payload(),
         )
         .await
         .unwrap()
         .unwrap();
     assert_eq!(sample.payload(), &PayloadProjection::Present(big_payload));
+    rt.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn multi_level_spill_over_64_shards_and_grouped_upper_tree_verifies() {
+    let dir = tempfile::tempdir().unwrap();
+    let rt = runtime(MemoryBackend::new());
+    let cfg = IndexConfig::new(2, Metric::L2)
+        .unwrap()
+        .with_leaf_partition_entries(4, 8)
+        .and_then(|c| c.with_internal_partition_entries(2, 4))
+        .unwrap();
+    // 4,400 items with `max_leaf = 8` (`min_shard_rows = 64`) under `32 KiB` produces > 64
+    // Coarse Shards, exercising multi-level `SpillBuckets` splits, remapping, spilled
+    // `LeafParents`/`Level2`, and grouped upper-tree emission end to end.
+    let input = InputSnapshot::create(
+        &dir.path().join("source"),
+        cfg,
+        64 << 20,
+        (0..4_400_u64).map(|i| {
+            Record::new(
+                Bytes::copy_from_slice(&i.to_be_bytes()),
+                vec![(i % 97) as f32 * 0.25, (i / 97) as f32 * 0.5],
+                vec![],
+            )
+        }),
+    )
+    .unwrap();
+    let work = dir.path().join("work");
+    fs::create_dir(&work).unwrap();
+    let job = rt
+        .start_bulk_build("multi-level-spill", &input, construction_options())
+        .await
+        .unwrap();
+    let (index, report) = job
+        .complete_with_report(
+            BulkWorkerOptions::new()
+                .with_workspace(work.clone())
+                .unwrap()
+                .with_memory_bytes(32 * 1024)
+                .unwrap()
+                .with_parallelism(2)
+                .unwrap(),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    assert!(!report.in_memory_mode());
+    assert!(report.scratch_written_bytes() > 0);
+    assert_eq!(report.records(), 4_400);
+    assert_eq!(fs::read_dir(&work).unwrap().count(), 0);
+    assert_verified(&index, Some(4_400)).await;
     rt.shutdown().await.unwrap();
 }

@@ -13,6 +13,7 @@ mod input;
 pub(crate) mod plan;
 pub(crate) mod receipt;
 pub(crate) mod sharded;
+pub(crate) mod spill;
 pub(crate) mod stage;
 
 pub use artifact::{ArtifactKey, StageArtifact};

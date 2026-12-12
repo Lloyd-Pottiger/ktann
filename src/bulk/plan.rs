@@ -31,7 +31,7 @@ const TARGET_ID_BUCKET_ROWS: u64 = 16_384;
 /// Records-unit bytes per bucket entry beyond `4 x` its Record ID: the decoded
 /// `(id, frame)` reference and `(id, Tree Key, Partition Key)` location plus both input
 /// encodings, each of which holds one copy of the ID.
-const ID_BUCKET_ENTRY_OVERHEAD: u64 = 160;
+pub(crate) const ID_BUCKET_ENTRY_OVERHEAD: u64 = 160;
 const DEFAULT_SHARD_TARGET_ROWS: u64 = 16_384;
 pub(crate) const MAX_TOTAL_SHARDS: usize = 65_536;
 const SUPER_INDEX_MIN_CENTERS: usize = 256;
@@ -89,6 +89,11 @@ pub(crate) struct ShardPlan {
     pub light_shard_start: u32,
     pub light_shard_count: u32,
     pub total_shards: u32,
+    /// Mean sampled Record ID byte length (local sizing hint, not serialized).
+    pub sampled_mean_id_bytes: u64,
+    /// Mean sampled resident row metadata bytes (`tree_key + id + encoded non-Tree-Key fields`,
+    /// excluding `OpaquePayload`; local sizing hint, not serialized).
+    pub sampled_mean_meta_bytes: u64,
 }
 
 /// Record-ID bucket count before the sample's distinct-ID limit: about `16,384` rows per
@@ -133,6 +138,8 @@ impl ShardPlan {
                 light_shard_start: 0,
                 light_shard_count: 0,
                 total_shards: 0,
+                sampled_mean_id_bytes: 0,
+                sampled_mean_meta_bytes: 0,
             });
         }
 
@@ -158,9 +165,11 @@ impl ShardPlan {
             .max(desired_shards.saturating_mul(SHARD_PLAN_SAMPLES_PER_SHARD))
             .min(mem_sample_cap);
 
+        type SamplePayload = (TreeKey, Box<[f32]>, u64);
+        let has_leaf_fields = !manifest.leaf_field_schemas().is_empty();
         let segments = snapshot.segments();
         let mut heap: BinaryHeap<SampleKey> = BinaryHeap::new();
-        let mut payloads: Vec<Option<(TreeKey, Box<[f32]>)>> = Vec::new();
+        let mut payloads: Vec<Option<SamplePayload>> = Vec::new();
         let mut vec_buf = vec![0.0_f32; config.dimension()];
 
         let seg_stride = if segments.len() > sample_cap {
@@ -196,13 +205,21 @@ impl ShardPlan {
                         return Ok(());
                     }
                     let tree_key = source::project_tree_key(manifest, &fields)?;
+                    let leaf_fields_len = if has_leaf_fields {
+                        source::encoded_leaf_row_fields_len(manifest, &fields)? as u64
+                    } else {
+                        0
+                    };
+                    let meta_len = (tree_key.as_bytes().len() as u64)
+                        .saturating_add(id.len() as u64)
+                        .saturating_add(leaf_fields_len);
                     let rot_vec = kernel.preprocess(&vec_buf)?;
                     let slot = if heap.len() < sample_cap {
-                        payloads.push(Some((tree_key, rot_vec)));
+                        payloads.push(Some((tree_key, rot_vec, meta_len)));
                         payloads.len() - 1
                     } else {
                         let evicted = heap.pop().expect("non-empty heap").2;
-                        payloads[evicted] = Some((tree_key, rot_vec));
+                        payloads[evicted] = Some((tree_key, rot_vec, meta_len));
                         evicted
                     };
                     heap.push(SampleKey(hash, id, slot));
@@ -210,11 +227,13 @@ impl ShardPlan {
                 })?;
         }
 
+        let mut sample_meta_bytes = 0_u64;
         let mut samples: Vec<(Bytes, TreeKey, Box<[f32]>)> = heap
             .into_vec()
             .into_iter()
             .map(|SampleKey(_, id, slot)| {
-                let (tk, rv) = payloads[slot].take().expect("occupied slot");
+                let (tk, rv, meta_len) = payloads[slot].take().expect("occupied slot");
+                sample_meta_bytes = sample_meta_bytes.saturating_add(meta_len);
                 (id, tk, rv)
             })
             .collect();
@@ -223,11 +242,10 @@ impl ShardPlan {
 
         // Quantile Record ID bounds for balanced, non-overlapping ID buckets.
         let sample_id_bytes: u64 = samples.iter().map(|(id, _, _)| id.len() as u64).sum();
-        let desired_buckets = id_bucket_target(
-            total_items,
-            sample_id_bytes / sample_len as u64,
-            worker_memory_bytes,
-        );
+        let sampled_mean_id_bytes = sample_id_bytes / sample_len as u64;
+        let sampled_mean_meta_bytes = sample_meta_bytes / sample_len as u64;
+        let desired_buckets =
+            id_bucket_target(total_items, sampled_mean_id_bytes, worker_memory_bytes);
         let mut unique_ids: Vec<&Bytes> = samples.iter().map(|(id, _, _)| id).collect();
         unique_ids.dedup();
         let bucket_count = desired_buckets.min(unique_ids.len().max(1) as u64) as usize;
@@ -335,7 +353,36 @@ impl ShardPlan {
             light_shard_start,
             light_shard_count,
             total_shards,
+            sampled_mean_id_bytes,
+            sampled_mean_meta_bytes,
         })
+    }
+
+    /// Resident heap bytes held by decoded coarse centers, super-centers, and ID splitters.
+    #[must_use]
+    pub(crate) fn memory_footprint_bytes(&self) -> usize {
+        let bounds: usize = self
+            .id_bounds
+            .iter()
+            .map(|b| b.len().saturating_add(std::mem::size_of::<Bytes>()))
+            .sum();
+        let centers: usize = self
+            .heavy_trees
+            .iter()
+            .map(|h| {
+                h.centers
+                    .len()
+                    .saturating_add(h.super_centers.len())
+                    .saturating_mul(std::mem::size_of::<f32>())
+                    .saturating_add(
+                        h.super_children
+                            .iter()
+                            .map(|c| c.len().saturating_mul(std::mem::size_of::<u32>()))
+                            .sum::<usize>(),
+                    )
+            })
+            .sum();
+        bounds.saturating_add(centers)
     }
 
     #[must_use]
@@ -1541,6 +1588,8 @@ mod tests {
             light_shard_start: n,
             light_shard_count: 0,
             total_shards: n,
+            sampled_mean_id_bytes: 0,
+            sampled_mean_meta_bytes: 0,
         }
     }
 
