@@ -213,6 +213,19 @@ impl Fixture {
         Self::with_manifest(graphless_manifest())
     }
 
+    fn graphless_with_max_internal(max_internal: u32) -> Self {
+        let base = graphless_manifest();
+        let config = base
+            .config()
+            .clone()
+            .with_internal_partition_entries(2, max_internal)
+            .expect("valid internal partition entries");
+        Self::with_manifest(
+            IndexManifest::new(IndexLifecycle::Active, id(1), config, SEED)
+                .expect("valid manifest"),
+        )
+    }
+
     fn graphless_with_leaf_bounds(min_leaf: u32, max_leaf: u32) -> Self {
         Self::with_manifest(graphless_manifest_with_leaf_bounds(min_leaf, max_leaf))
     }
@@ -929,6 +942,7 @@ async fn mixed_depth_graph_prefetch_preserves_routing_budgets_and_admission() {
             let tight = RoutingExecution::for_tests(1);
             let mut state = Traversal::seed(
                 &[],
+                16_384,
                 super::super::candidates::GlobalCandidatePool::new(10, 8).unwrap(),
                 None,
             )
@@ -1101,7 +1115,7 @@ async fn metadata_batches_are_bounded_and_read_each_key_once() {
     let children = PARTITION_METADATA_BATCH as u32 + 6;
     let pred_holder = Fixture::graphless().eq_x(1);
     for (level, pred) in [(2, None), (1, None), (1, Some(&pred_holder))] {
-        let mut f = Fixture::graphless();
+        let mut f = Fixture::graphless_with_max_internal(64);
         let tree = f.tree(1);
         f.header(&tree, 1, level + 1, children, PartitionState::Ready);
         for partition in 2..u64::from(children) + 2 {
@@ -2799,14 +2813,14 @@ async fn hnsw_non_root_internal_headers_batch_and_warm_beam_shortcut() {
     let trees = [tree];
 
     let (cold, cold_raw) = f
-        .query(&trees, 64, 8)
+        .query(&trees, 64, 16)
         .hnsw(32)
         .cache(&cache)
         .working_bytes(32 << 20)
         .run()
         .await;
     let cold = cold.unwrap();
-    assert_eq!(cold.visited_partitions(), 1 + 4 + 8);
+    assert_eq!(cold.visited_partitions(), 1 + 4 + 16);
     assert_eq!(
         cold_raw.gets, 0,
         "the root view and all Headers are batch reads"
@@ -2815,7 +2829,7 @@ async fn hnsw_non_root_internal_headers_batch_and_warm_beam_shortcut() {
 
     // Warm HNSW search performs 0 scans and matches cold candidates identically.
     let (warm, warm_raw) = f
-        .query(&trees, 64, 8)
+        .query(&trees, 64, 16)
         .hnsw(32)
         .cache(&cache)
         .working_bytes(32 << 20)
@@ -2835,7 +2849,7 @@ async fn hnsw_non_root_internal_headers_batch_and_warm_beam_shortcut() {
         .await;
     assert_eq!(wide.unwrap().visited_partitions(), 1 + 4 + 128);
     assert_eq!(wide_raw.gets, 0);
-    assert_eq!(wide_raw.scans, 120);
+    assert_eq!(wide_raw.scans, 128 - 16);
 
     let err = f
         .query(&trees, 512, 128)
@@ -2896,7 +2910,7 @@ fn multi_parent_cold_graph_wave_batches_descriptors_scans_and_respects_bounds() 
     let rt = current_thread_rt();
     let run_wave = |items: &[(Vec<u8>, Vec<u8>)], cache: &PartitionCache, working_bytes: usize| {
         rt.block_on(
-            f.query_items(items, &trees, 64, 8)
+            f.query_items(items, &trees, 64, 16)
                 .hnsw(32)
                 .cache(cache)
                 .working_bytes(working_bytes)
@@ -2925,7 +2939,7 @@ fn multi_parent_cold_graph_wave_batches_descriptors_scans_and_respects_bounds() 
 
     // 2. Minimum `routing_working_bytes` falls back cleanly while preserving exact results.
     let lo = rt.block_on(min_working_bytes(|mid| {
-        f.query(&trees, 64, 8)
+        f.query(&trees, 64, 16)
             .hnsw(32)
             .no_cache()
             .working_bytes(mid)
@@ -3037,4 +3051,57 @@ async fn multi_parent_cold_graph_wave_never_spurious_limits_under_pending_vec_gr
             "{label}: sweep must cross into multi-parent batched cold scans"
         );
     }
+}
+
+#[tokio::test]
+async fn three_level_fanout_aware_beam_and_small_effective_leaves_refill() {
+    let build_fixture = |max_internal: u32, matching_from: u64| {
+        let mut f = Fixture::graphless_with_max_internal(max_internal);
+        let tree = f.tree(1);
+        f.header(&tree, 1, 3, 40, PartitionState::Ready);
+        for i in 1..=40_u64 {
+            let parent = 10 + i;
+            let leaf = 1_000 + i;
+            f.child(&tree, 1, parent, [i as f32, 0.0]);
+            f.header(&tree, parent, 2, 1, PartitionState::Ready);
+            let val = if i >= matching_from { 100 } else { 0 };
+            f.child_leaf_may(&tree, parent, leaf, &format!("r{i}"), val, i as f32);
+        }
+        (f, tree)
+    };
+
+    // 1. Unfiltered 3-level traversal scales L2 fan-out with `max_internal`:
+    //    leaf_beam = 64 -> narrow (64) visits 32 L2s (1 + 32 + 32 = 65);
+    //    default wide (16,384) visits 9 L2s (1 + 9 + 9 = 19).
+    let (narrow, narrow_tree) = build_fixture(64, 1);
+    let narrow_out = narrow
+        .query(&[narrow_tree], 1_024, 64)
+        .run()
+        .await
+        .0
+        .unwrap();
+    assert_eq!(narrow_out.visited_partitions(), 1 + 32 + 32);
+
+    let (wide, wide_tree) = build_fixture(16_384, 1);
+    let wide_out = wide.query(&[wide_tree], 1_024, 64).run().await.0.unwrap();
+    assert_eq!(wide_out.visited_partitions(), 1 + 9 + 9);
+
+    // 2. Filtered `EffectiveLeaves` on wide 3-level tree: Wave 1 expands 9 L2
+    //    parents; when their 9 leaves miss, the L2 refill promotes a 2-parent
+    //    wave (not another full L2 beam), finding r10 & r11 and stopping at budget.
+    let (filtered, ftree) = build_fixture(16_384, 10);
+    let pred = filtered.eq_x(100);
+    // Budget 1 + 9 L2 + 9 leaves + 2 refill L2 + 2 refill leaves = 23 visits.
+    let (res, raw) = filtered
+        .query(&[ftree], 23, 64)
+        .pred(&pred)
+        .no_cache()
+        .run()
+        .await;
+    let out = res.unwrap();
+    assert_eq!(candidate_ids(&out), sorted(vec![b"r10", b"r11"]));
+    assert_eq!(out.visited_partitions(), 23);
+    // Metadata batch key counts: root (2) -> Wave-1 L2s (9) -> Wave-1 leaves
+    // (9 * 2 = 18) -> refill L2s (2) -> refill leaves (2 * 2 = 4).
+    assert_eq!(raw.batch_sizes, vec![2, 9, 18, 2, 4]);
 }

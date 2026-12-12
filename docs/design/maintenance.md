@@ -53,7 +53,10 @@ Foreground writes execute along a single atomic pipeline across
    - All descent authority reads stay plain (`Snapshot`) regardless of
      `write_beam_size` or wave size so unchosen sibling leaves and
      `DrainingSplit` / `Merging` sources are never protected; only the final
-     chosen targets' structural `Header`s are protected below.
+     chosen targets' structural `Header`s are protected below. Upper-level
+     descent caps per-level beam width at `clamp(write_beam_size >> (level - 1), 1, 2)`
+     for `level >= 2` so raising `write_beam_size` does not amplify upper-level
+     cold body reads linearly.
    - Encountering `DrainingSplit` redirects to the nearer transient target
      `Centroid`, and write validation protects only the structural
      `Header(target)` (verifying its inline `ReceivingSplit { source }`). Drain

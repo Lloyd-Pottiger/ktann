@@ -1434,3 +1434,35 @@ fn csr_graph_borrowed_retain_entry_delete_and_ef_workspace_preserve_invariants()
         .unwrap();
     assert_eq!(hits, hits_repeat);
 }
+
+#[test]
+fn max_dimension_default_internal_partition_fits_default_working_bytes() {
+    use crate::api::{IndexConfig, LocalGraphConfig, RuntimeConfig};
+
+    let config = IndexConfig::new(16_384, Metric::Cosine).expect("max dimension config");
+    let max_internal = config.max_internal_partition_entries() as usize;
+    let m = LocalGraphConfig::default().m() as usize;
+    let working_limit = RuntimeConfig::default().routing_working_bytes();
+
+    let model = GraphMemoryModel::new(max_internal, config.dimension(), m).expect("valid model");
+    let encoded_bound = codec::encoded_bound(max_internal, m).expect("encoded bound");
+    let cold = model
+        .cold_restore_for_live(max_internal, encoded_bound, 0)
+        .expect("cold restore bytes");
+    assert!(
+        cold.peak <= working_limit,
+        "D=16,384 max_internal={max_internal} cold restore peak {} must fit in default routing_working_bytes {}",
+        cold.peak,
+        working_limit
+    );
+    let projections = model.projections_bytes().expect("projections");
+    let warm = model
+        .warm_search(projections, 0)
+        .expect("warm search bytes");
+    assert!(
+        warm <= working_limit,
+        "D=16,384 max_internal={max_internal} warm search {} must fit in default routing_working_bytes {}",
+        warm,
+        working_limit
+    );
+}

@@ -201,8 +201,11 @@ End-to-end search critical path (`src/runtime/search.rs` -> `src/search/plan.rs`
    see [API](api.md#5-search-contract)) is strictly orthogonal to predicate
    policy:
    - **Unfiltered (`TopB`)**: Including pure Tree Key filters folding to
-     `MatchAll`, each parent contributes up to the next-level beam `B`, merged
-     per `(level, tree)`.
+     `MatchAll`, each parent contributes up to the fanout-aware next-level beam
+     `B = beam_width(leaf_beam, child_level, max_internal)`, merged per
+     `(level, tree)`. Level 1 uses `leaf_beam`; level 2 uses
+     `min(max(1, leaf_beam / 2), max(isqrt(3 * leaf_beam / 2), ceil(leaf_beam / max(2, max_internal / 32))))`;
+     levels `>= 3` halve from level 2 (`max(1, l2_beam >> (level - 2))`).
    - **Filtered (`EffectiveLeaves`)**: Under either `Exact` or
      `PartitionLocalHnsw`, `leaf_beam` (default `192`) targets
      `leaf_beam * CREDIT_SCALE` (`CREDIT_SCALE = 1_024`) fixed-point
@@ -219,8 +222,11 @@ End-to-end search critical path (`src/runtime/search.rs` -> `src/search/plan.rs`
      credit. Each visited leaf adds `1_024 - credit` to
      `wasted_credit_since_expand`, triggering per-tree anti-starvation upper
      expansion at `leaf_beam * 1_024`. Retained upper branches group by
-     `(level, tree)` (bounded by `V` nearest candidates per group); adaptive
-     metadata refill waves size from observed credit-per-leaf with floor
+     `(level, tree)` (bounded by `V` nearest candidates per group); initial
+     upper descent (`leaf_visits == 0`) promotes the fanout-aware upper beam,
+     while upper refills (`leaf_visits > 0`) promote
+     `clamp(ceil(remaining_leaves / max(max_internal / 2, 1)), 2, upper_beam)`.
+     Adaptive metadata refill waves size from observed credit-per-leaf with floor
      `MIN_EFFECTIVE_LEAF_WAVE = 16` (clamped by `leaf_beam` and remaining
      visits) and ceiling `PARTITION_METADATA_BATCH = 1_024` (or `leaf_beam`
      while unexpanded upper branches remain after partial matches so
@@ -289,7 +295,7 @@ while preserving deterministic visit order.
 
 Cache body misses load via unified `scan_bodies_lockstep`: up to
 `BODY_PREFETCH_BATCH = 256` misses per wave (soft byte cap
-`BODY_PREFETCH_MAX_BYTES = 16 MiB`) issue `batch_scan_raw_validated` in lockstep
+`BODY_PREFETCH_MAX_BYTES = 32 MiB`) issue `batch_scan_raw_validated` in lockstep
 across continuation pages (`BODY_SCAN_LIMITS`: 2,048 items / 1 MiB per leg, so a whole default-capacity leaf is one page),
 validating complete body counts before batch-installing into `PartitionCache`.
 CPU work scheduling (`CoopBudget` yielding and inline vs blocking-pool HNSW
@@ -468,7 +474,7 @@ required) and `Header::cache_epoch` govern cache reuse and loading:
   `Δ_hard = max(256, n_base / 8)` Exact fallback
   ([Partition-local HNSW](partition-local-hnsw.md#deterministic-1-hop-tombstone-bridging-and-hard-drift-fallback)).
 
-`RuntimeConfig::routing_working_bytes` (default `256 MiB`) bounds one query's
+`RuntimeConfig::routing_working_bytes` (default `512 MiB`) bounds one query's
 retained routing state and graph work independently of cache capacity, admitted
 before each parent expansion via unified `GraphMemoryModel` (`warm_search`,
 `cold_restore_for_live`, `restore_bytes`, `build_or_update`, `validate_only`)

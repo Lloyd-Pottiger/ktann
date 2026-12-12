@@ -183,7 +183,7 @@ writer lanes before `Active` publication.
 ## Query execution and cache
 
 For a parent with `live_n` live children at level `L`, let
-`B = beam_width(leaf_beam, L - 1)`. Search routes the parent through its local
+`B = beam_width(leaf_beam, L - 1, max_internal)`. Search routes the parent through its local
 graph only when `Header::graph_epoch > 0`, `live_n >= GRAPH_MIN_NODES`, and
 `live_n >= 8 * max(B, ef_search)`; otherwise it runs exact scan over the
 parent's children without reading `GraphDescriptor` or `GraphChunk` records
