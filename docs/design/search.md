@@ -334,8 +334,12 @@ among the rank `M = min(max(16, k + ceil(k / 4)), 65_536)` nearest:
      `decode_vector_record_with` (fused little-endian `f32` validation +
      eight-chain `f64` ranking, plus trailing field validation). Missing
      or corrupt records fail closed as `Corruption` and are never cached;
-     validated misses allocate `Arc<[f32]>` (`dim` floats; no
-     payload or filter fields) and batch-install via `install_record_batch`.
+     before allocating `Arc<[f32]>`, misses check
+     `PartitionCache::should_admit_record` (a lock-free residual-capacity and
+     two-generation doorkeeper gate), taking the zero-allocation
+     `distance_le_bytes` path for gated 1-hit misses and batch-installing
+     admitted validated `Arc<[f32]>` vectors (`dim` floats; no payload or
+     filter fields) via `install_admitted_record_batch`.
 
 ### 6.4 Intermediate topology
 
@@ -363,8 +367,9 @@ deterministic selection.
 
 `Runtime` owns a 16-way cache-line-aligned sharded S3-FIFO `PartitionCache`
 (`NUM_SHARDS = 16`) sharing one global `total_bytes: AtomicU64` capacity budget
-(zero disables all caching), with XXH3-64 intrusive buckets and `u64` ghost
-digests:
+and per-queue byte counters (zero disables all caching), with XXH3-64 intrusive
+buckets, `u64` ghost digests reserved for `Leaf`/`Synopsis`, and a lock-free
+two-generation Bloom doorkeeper for `Record` admission:
 
 | `PartitionKind` | `level` label | Cached payload | Epoch validation / scope |
 | --- | --- | --- | --- |
@@ -373,7 +378,16 @@ digests:
 | `Synopsis` | `"synopsis"` | Decoded `PartitionSynopsis` | Leaves keyed by their snapshot `LeafCounter` `cache_epoch`; never synthesized from `LeafBody` |
 | `Record` | `"record"` | Validated `Arc<[f32]>` canonical vector (`dim` floats; no payload/fields) | Keyed by `(index_id, tree_key, pk, record_id)` + the leaf's `LeafCounter` `cache_epoch` |
 
-Entries are immutable and never pinned. Lookups take only the shard read lock
+Entries are immutable and never pinned. Eviction strictly prioritizes
+`Record` -> `Leaf`/`Synopsis` (`Small`/`Main`) -> `Internal`, skipping empty
+lower tiers directly via per-queue counters (accounting for protected batch
+bytes so full-`Internal` installs never scan empty non-internal queues).
+`Record` entries use only residual capacity remaining after
+`Internal`/`Leaf`/`Synopsis`, bypass shard read locks when zero records are
+resident, and require a second doorkeeper touch once capacity is full so 1-hit
+rerank churn never displaces leaves or triggers 16-shard write-lock storms.
+Sparse shard arenas compact once live occupancy falls below 50%. Lookups take
+only the shard read lock
 with saturating 2-bit atomic frequency counters (reporting older epochs lazily as
 `StaleMiss` without a write lock, while newer epochs remain `Miss` for
 historical snapshots). A `StaleMiss` on an internal body also returns that body

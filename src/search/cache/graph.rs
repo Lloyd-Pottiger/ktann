@@ -13,8 +13,13 @@
 //! [`GraphShapeBound`]s, so no read precedes the first scan wave.
 
 use std::collections::VecDeque;
+use std::sync::Arc;
+
+use bytes::Bytes;
 
 use super::*;
+use crate::api::{Error, ErrorKind, LogicalIndexId, PartitionKey, Result};
+use crate::observe::metrics;
 use crate::search::local_hnsw::{
     ColdRestoreBytes, GraphMemoryModel, Parameters, SearchMode, Stats, Workspace,
     body::InternalGraphBody,
@@ -22,8 +27,12 @@ use crate::search::local_hnsw::{
 };
 use crate::search::numeric::MetricKernel;
 use crate::search::rabitq::CentroidQuery;
-use crate::storage::keys::parse_raw_graph_record_key;
-use crate::storage::values::{GraphChunk, GraphDescriptor};
+use crate::storage::backend::ScanLimits;
+use crate::storage::keys::{TreeKey, parse_raw_graph_record_key};
+use crate::storage::values::{
+    GraphChunk, GraphDescriptor, IndexManifest, PartitionHeader, ValueCodec,
+};
+use crate::storage::{LogicalRange, LogicalReader, LogicalScanCursor};
 
 /// Query-owned reusable `ef`-sized HNSW scratch and mapped candidate buffer
 /// shared across internal graph visits without locks.
@@ -151,14 +160,14 @@ impl RoutingGraph {
     }
 
     fn partition(&self) -> &InternalGraphBody {
-        let BodyEntries::InternalGraph(partition) = &self.body.entries else {
+        let BodyEntries::InternalGraph(partition) = self.body.entries() else {
             unreachable!("validated internal graph body")
         };
         partition
     }
 
     fn available_workspace_bytes(&self) -> Result<usize> {
-        let body_bytes = usize::try_from(self.body.bytes).map_err(|_| limit())?;
+        let body_bytes = usize::try_from(self.body.bytes()).map_err(|_| limit())?;
         self.working_bytes.checked_sub(body_bytes).ok_or_else(limit)
     }
 
@@ -237,9 +246,9 @@ impl GraphLoad {
         #[cfg(feature = "benchmark")]
         let encoded_bytes = this.encoded.as_bytes().len() as u64;
         let source = GraphSource {
-            index: this.key.index,
-            tree: &this.key.tree_key,
-            parent: this.key.partition,
+            index: this.key.index(),
+            tree: this.key.tree_key(),
+            parent: this.key.partition(),
             header: this.header,
             parameters: this.parameters,
         };
@@ -256,7 +265,7 @@ impl GraphLoad {
         #[cfg(feature = "benchmark")]
         {
             ::metrics::counter!("ktann.routing.graph_encoded_bytes").increment(encoded_bytes);
-            ::metrics::counter!("ktann.routing.graph_decoded_bytes").increment(body.bytes);
+            ::metrics::counter!("ktann.routing.graph_decoded_bytes").increment(body.bytes());
         }
         check()?;
         let routing = RoutingGraph {
@@ -550,7 +559,7 @@ impl GraphContext {
             self.kernel.dimension(),
             self.parameters.m,
         )?;
-        let body_bytes = usize::try_from(body.bytes).map_err(|_| limit())?;
+        let body_bytes = usize::try_from(body.bytes()).map_err(|_| limit())?;
         let extra_out = graph
             .added_live_count()
             .checked_mul(size_of::<(PartitionKey, f64)>())
@@ -590,7 +599,7 @@ impl GraphContext {
             return Ok(ProbeResolution::Cold(None));
         };
         if body.epoch() == header.cache_epoch() {
-            match &body.entries {
+            match body.entries() {
                 BodyEntries::InternalGraph(graph) if graph.matches_header(header) => {
                     let warm_bytes = self.warm_search_bytes(&body, graph, tree_bytes)?;
                     if warm_bytes > available {
@@ -745,7 +754,7 @@ impl<'a> GraphBatch<'a> {
             let mut warm_installs: Vec<(CacheKey, Arc<CachedBody>)> = Vec::new();
             for ((pos, item), body) in stale_positions.into_iter().zip(&stale).zip(updated) {
                 let tree_bytes = item.tree_key.as_bytes().len();
-                probed[pos] = match &body.entries {
+                probed[pos] = match body.entries() {
                     // Same `graph_epoch`: the advanced overlay shares the cached
                     // `Arc<InternalBody>` and `Arc<Graph>`, so no GraphChunk is read.
                     BodyEntries::InternalGraph(graph) => {

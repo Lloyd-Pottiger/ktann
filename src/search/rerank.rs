@@ -23,7 +23,7 @@ use crate::storage::keys::TreeKey;
 use crate::storage::values::ValueCodec;
 
 use super::CoopBudget;
-use super::cache::{CachedRecordInstall, PartitionCache};
+use super::cache::{CacheKeyRef, CachedRecordInstall, PartitionCache, record_entry_bytes};
 use super::candidates::{LeafCandidate, LeafRef};
 use super::numeric::{ExactQuery, compare_finite, decode_canonical_le_f32s};
 
@@ -167,11 +167,8 @@ pub(crate) async fn exact_rerank_validated<T: ReadOps>(
                 fetch_raw_records(txn, miss_indices.iter().map(|&i| batch[i].record_id())).await?
             };
 
-            let mut to_install = if cached.is_empty() {
-                Vec::new()
-            } else {
-                Vec::with_capacity(miss_indices.len())
-            };
+            let mut to_install = Vec::new();
+            let mut pending_install_bytes = 0_u64;
             let mut uncharged = 0_usize;
             for (slot, candidate) in batch.iter_mut().enumerate() {
                 if uncharged >= 32 {
@@ -186,9 +183,22 @@ pub(crate) async fn exact_rerank_validated<T: ReadOps>(
                         .next()
                         .flatten()
                         .ok_or_else(|| Error::new(ErrorKind::Corruption))?;
-                    // `cached` is non-empty iff caching is enabled.
+                    // Gate record caching before decoding an `Arc<[f32]>` so
+                    // 1-hit misses under full/constrained caches take the
+                    // zero-allocation `distance_le_bytes` path and skip all
+                    // shard write locks.
                     let ready_to_cache = if !cached.is_empty() {
-                        Some(provenance(candidate, trees))
+                        let (tree_key, ready) = provenance(candidate, trees);
+                        let id_bytes = candidate.record_id().as_ref();
+                        let entry_bytes = record_entry_bytes(
+                            tree_key.as_bytes().len(),
+                            id_bytes.len(),
+                            dimension,
+                        );
+                        let key = CacheKeyRef::record(index, tree_key, ready.partition, id_bytes);
+                        cache
+                            .should_admit_record(key, entry_bytes, pending_install_bytes)
+                            .then_some((tree_key, ready, entry_bytes))
                     } else {
                         None
                     };
@@ -207,7 +217,10 @@ pub(crate) async fn exact_rerank_validated<T: ReadOps>(
                             }
                         })?;
                     let id = candidate.take_record_id();
-                    if let Some(((tree_key, ready), vector)) = ready_to_cache.zip(cached_vec) {
+                    if let Some(((tree_key, ready, entry_bytes), vector)) =
+                        ready_to_cache.zip(cached_vec)
+                    {
+                        pending_install_bytes = pending_install_bytes.saturating_add(entry_bytes);
                         to_install.push(CachedRecordInstall {
                             index,
                             tree_key: tree_key.clone(),
@@ -227,7 +240,7 @@ pub(crate) async fn exact_rerank_validated<T: ReadOps>(
                 coop.consume(uncharged * record_work, check).await?;
             }
             if !to_install.is_empty() {
-                cache.install_record_batch(to_install);
+                cache.install_admitted_record_batch(to_install);
             }
         }
     }
