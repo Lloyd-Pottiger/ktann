@@ -6,7 +6,7 @@ use crate::search::local_hnsw::persistence::build_records;
 use crate::search::local_hnsw::tests::{TestGraph, exact_search};
 use crate::search::rabitq::CentroidQuery;
 use crate::storage::ReadLogicalTxn;
-use crate::storage::keys;
+use crate::storage::keys::{self, LogicalKey};
 use crate::storage::test_support::{MockReadTxn, pk};
 use crate::storage::values::{
     ChildEntry, GRAPH_MIN_NODES, GraphChunk, IndexLifecycle, PartitionTransition, PersistentValue,
@@ -350,7 +350,7 @@ async fn concurrent_cold_fills_and_shared_warm_queries_survive_eviction() {
     let measure = PartitionCache::new(W as u64);
     let bytes = body_entry_bytes(
         fixture.tree.as_bytes().len(),
-        fixture.load(&measure).await.body.bytes,
+        fixture.load(&measure).await.body.bytes(),
     );
     let cache = Arc::new(PartitionCache::new(bytes));
     let mut cold = Vec::new();
@@ -485,7 +485,7 @@ async fn restored_queries_match_native_search_for_all_metrics() {
         );
         assert_eq!(raw.scans, 0);
         let warm = warm.restore(&cache, &|| Ok(())).unwrap();
-        let bytes = body_entry_bytes(fixture.tree.as_bytes().len(), warm.body.bytes);
+        let bytes = body_entry_bytes(fixture.tree.as_bytes().len(), warm.body.bytes());
         assert_eq!(cache.total_bytes(), bytes);
         assert_eq!(warm.search(&query, 7, 12, &|| Ok(())).unwrap().0, actual);
     }
@@ -602,7 +602,7 @@ async fn admission_charges_distinct_cold_and_warm_memory_models() {
         GraphRead::Cached(_)
     ));
 
-    let bytes = body_entry_bytes(fixture.tree.as_bytes().len(), held.body.bytes);
+    let bytes = body_entry_bytes(fixture.tree.as_bytes().len(), held.body.bytes());
     let exact_capacity = PartitionCache::new(bytes);
     fixture.load(&exact_capacity).await;
     assert_eq!(exact_capacity.total_bytes(), bytes);
@@ -619,8 +619,8 @@ async fn historical_reads_and_racing_fills_preserve_newer_epoch_and_held_graphs(
     let old_input = old.read(&cache, W, 0).await.unwrap();
     let held_new = new.load(&cache).await;
     let held_old = old_input.restore(&cache, &|| Ok(())).unwrap();
-    assert_eq!(held_old.body.epoch, 1);
-    assert_eq!(held_new.body.epoch, 2);
+    assert_eq!(held_old.body.epoch(), 1);
+    assert_eq!(held_new.body.epoch(), 2);
     assert!(matches!(
         new.read(&cache, W, 0).await.unwrap(),
         GraphRead::Cached(_)
@@ -877,7 +877,7 @@ async fn projection_cache_upgrades_to_graph_and_ignores_same_epoch_projection_fi
         .pop()
         .flatten()
         .unwrap();
-    assert!(matches!(&complete.entries, BodyEntries::InternalGraph(_)));
+    assert!(matches!(complete.entries(), BodyEntries::InternalGraph(_)));
 
     // An exact-routing scan can have started before the graph was published.
     // Its later same-epoch fill must retain the complete graph and projections.
@@ -901,7 +901,7 @@ async fn projection_cache_upgrades_to_graph_and_ignores_same_epoch_projection_fi
         .pop()
         .flatten()
         .unwrap();
-    assert!(matches!(&newer.entries, BodyEntries::Internal { .. }));
+    assert!(matches!(newer.entries(), BodyEntries::Internal { .. }));
 }
 
 #[tokio::test]
@@ -1082,7 +1082,7 @@ async fn oversized_query_workspace_shrinks_cleanly_under_tight_admit_ceiling() {
 
     // Choose a `working_bytes` ceiling 1 byte too tight to reuse the large
     // workspace, while still roomy enough for a fresh minimum-size workspace + candidates.
-    let body_bytes = small_graph.body.bytes as usize;
+    let body_bytes = small_graph.body.bytes() as usize;
     let tight_working_bytes = body_bytes + large_ws_bytes - 1;
     let tight_small = RoutingGraph {
         body: Arc::clone(&small_graph.body),
