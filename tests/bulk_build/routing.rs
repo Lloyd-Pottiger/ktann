@@ -637,23 +637,10 @@ async fn warm_public_routing_reuses_bodies_without_changing_logical_work() {
             warm_reads.batch_get + 1,
             "warm search keeps snapshot Header authority while skipping the Ready-leaf record rerank batch_get"
         );
-        match mode.0 {
-            RoutingMode::PartitionLocalHnsw => {
-                assert!(
-                    warm_reads.batch_get > 0 && warm_reads.get < cold_reads.get,
-                    "warm graph hits keep Header/Manifest authority while skipping GraphDescriptor reads"
-                );
-                assert_eq!(warm_reads.scan + warm_reads.batch_scan, 0);
-            }
-            RoutingMode::Exact => {
-                assert_eq!(
-                    cold_reads.get, warm_reads.get,
-                    "ADR 0019 #2c Exact never issues cold GraphDescriptor KV gets"
-                );
-                assert_eq!(warm_reads.scan + warm_reads.batch_scan, 0);
-            }
-            _ => unreachable!(),
-        }
+        // Cold graph loads read each GraphDescriptor in the same scan as its
+        // chunks, so neither mode issues extra point gets when cold.
+        assert_eq!(cold_reads.get, warm_reads.get);
+        assert_eq!(warm_reads.scan + warm_reads.batch_scan, 0);
         // ADR 0019 #2c: warm InternalGraph entries installed by HNSW are reused
         // directly by Exact queries with zero body scans or GraphDescriptor reads.
         if matches!(mode.0, RoutingMode::PartitionLocalHnsw) {

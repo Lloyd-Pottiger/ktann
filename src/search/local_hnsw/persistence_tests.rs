@@ -4,8 +4,8 @@ use super::*;
 use crate::api::LogicalIndexId;
 use crate::search::local_hnsw::body::InternalGraphBody;
 use crate::search::local_hnsw::persistence::{
-    ChunkAssembler, GraphRecords, GraphSource, VerifiedGraphPayload, base_keys_digest,
-    descriptor_binding, persist_graph, restore_graph_from_bytes, validate_descriptor_envelope,
+    ChunkAssembler, GraphRecords, GraphShapeBound, GraphSource, VerifiedGraphPayload,
+    base_keys_digest, descriptor_binding, persist_graph, restore_graph_from_bytes,
     validate_encoded_payload,
 };
 use crate::search::rabitq::CentroidQuery;
@@ -65,15 +65,15 @@ impl TestGraph {
     }
 }
 
-/// Validates `descriptor` against `source` and assembles `chunks` into a
-/// checksum-verified payload.
+/// Validates `descriptor` against `source` and its Header-derived shape bound,
+/// as a cold load does, and assembles `chunks` into a checksum-verified payload.
 fn assemble(
     source: GraphSource<'_>,
     descriptor: &GraphDescriptor,
     chunks: impl IntoIterator<Item = (u32, GraphChunk)>,
 ) -> Result<VerifiedGraphPayload> {
-    let mut assembler =
-        ChunkAssembler::new(validate_descriptor_envelope(source, descriptor.clone())?)?;
+    let bound = GraphShapeBound::for_header(source.header, source.parameters.m)?;
+    let mut assembler = ChunkAssembler::bounded(source, bound, descriptor.clone())?;
     for (ordinal, chunk) in chunks {
         assembler.push_bytes(ordinal, chunk.bytes())?;
     }
@@ -181,6 +181,34 @@ fn topology_states_preserve_offline_graph_binding() {
         )
         .unwrap();
     }
+
+    // Five removals since the build bound the base graph at exactly its node
+    // count above; a Header whose edits cannot account for a base node fails
+    // closed before cold-load memory admitted from it could be exceeded.
+    let short = PartitionHeader::new_internal(
+        2,
+        (rows.len() - 5) as u32,
+        50,
+        None,
+        PartitionTransition::Ready,
+        rows.len() as u64 + 4,
+        42,
+        rows.len() as u64,
+        graph.body.child_digest(),
+    )
+    .unwrap();
+    assert_eq!(
+        GraphShapeBound::for_header(short, parameters().m)
+            .unwrap()
+            .nodes,
+        rows.len() - 1
+    );
+    assert_eq!(
+        assemble(source(&tree, short), &encoded.descriptor, encoded.chunks())
+            .unwrap_err()
+            .kind(),
+        ErrorKind::Corruption
+    );
 }
 
 #[test]
@@ -522,7 +550,7 @@ async fn typed_snapshot_scan_restores_a_usable_body() {
     let mut chunks = Vec::new();
     for range in [
         LogicalRange::child_entries(&manifest, &tree(), key(1)).unwrap(),
-        LogicalRange::graph_chunks(&manifest, &tree(), key(1)).unwrap(),
+        LogicalRange::graph_records(&manifest, &tree(), key(1)).unwrap(),
     ] {
         let mut cursor = None;
         loop {
@@ -545,6 +573,10 @@ async fn typed_snapshot_scan_restores_a_usable_body() {
                     (LogicalKey::GraphChunk { chunk, .. }, PersistentValue::GraphChunk(value)) => {
                         chunks.push((*chunk, value.clone()))
                     }
+                    (
+                        LogicalKey::GraphDescriptor { .. },
+                        PersistentValue::GraphDescriptor(value),
+                    ) => assert_eq!(value, &descriptor),
                     _ => panic!("unexpected graph body family"),
                 }
             }

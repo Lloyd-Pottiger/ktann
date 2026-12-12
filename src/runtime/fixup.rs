@@ -8,8 +8,8 @@
 //! open, queue saturation, deferred remote-progress probe expiry, per-tree
 //! topology-blocked completion, transient-error backoff, and optional
 //! periodic sweeps. A partition rediscovered in `DrainingSplit` or `Merging`
-//! is taken over only after a clock-free `(state, entry_count,
-//! built_target_graphs)` probe shows no progress for one probe interval.
+//! is taken over only after a clock-free `(state, entry_count)` probe shows
+//! no progress for one probe interval.
 //! At most one idle worker owns the wakeup timer, tracked indexes scan
 //! round-robin, and scanned hint pages are shuffled before admission. The
 //! split and merge state machines live in [`crate::maintenance`].
@@ -22,16 +22,14 @@ use std::time::{Duration, Instant};
 use tracing::{Instrument as _, Span};
 use xxhash_rust::xxh3::xxh3_64;
 
-use crate::api::{Error, ErrorKind, LogicalIndexId, PartitionKey, Result, RuntimeConfig};
+use crate::api::{Error, ErrorKind, LogicalIndexId, PartitionKey, RuntimeConfig};
 use crate::maintenance::fixup::{self as maintenance_fixup, StepStatus};
 use crate::observe::labels::{FixupAdmission, FixupExecution, FixupKind, FixupStepResult};
 use crate::observe::{metrics, trace};
-use crate::storage::backend::{Backend, ReadOps, ScanLimits};
-use crate::storage::keys::{LogicalKey, TreeKey};
-use crate::storage::values::{
-    IndexManifest, PartitionState, PartitionTransition, expect_stored_header,
-};
-use crate::storage::{LogicalRange, LogicalScanCursor, ReadLogicalTxn, maintenance_hints};
+use crate::storage::backend::{Backend, ScanLimits};
+use crate::storage::keys::TreeKey;
+use crate::storage::values::{IndexManifest, PartitionState, PartitionTransition};
+use crate::storage::{LogicalRange, LogicalScanCursor, maintenance_hints};
 
 use super::RuntimeInner;
 use super::lifecycle::{RetryPolicy, backoff_interval, full_jitter, half_jitter, next_jitter_word};
@@ -344,7 +342,6 @@ struct FixupOffer {
 struct ObservedProgress {
     state: PartitionState,
     entry_count: u32,
-    built_target_graphs: u8,
     /// When an unchanged observation proves the remote writer stalled.
     ready_at: Instant,
     /// The probe interval this observation was taken under.
@@ -615,15 +612,13 @@ impl FixupQueue {
             .is_some_and(|entry| entry.tracking == PartitionTracking::Owned)
     }
 
-    /// Evaluates the clock-free `(state, entry_count, built_target_graphs)`
-    /// progress probe for an externally rediscovered `DrainingSplit` or
+    /// Evaluates the clock-free `(state, entry_count)` progress probe for an externally rediscovered `DrainingSplit` or
     /// `Merging` partition.
     fn probe_remote_progress(
         &mut self,
         key: &FixupKey,
         state: PartitionState,
         entry_count: u32,
-        built_target_graphs: u8,
         probe_interval: Duration,
         now: Instant,
     ) -> ProbeDecision {
@@ -638,9 +633,7 @@ impl FixupQueue {
         if let Some(PartitionTracking::Observed(prev)) =
             self.tracking.get(key).map(|entry| entry.tracking)
         {
-            let progressed = entry_count < prev.entry_count
-                || state != prev.state
-                || built_target_graphs > prev.built_target_graphs;
+            let progressed = entry_count < prev.entry_count || state != prev.state;
             if !progressed {
                 if now < prev.ready_at {
                     return ProbeDecision::Defer(prev.ready_at.saturating_duration_since(now));
@@ -667,7 +660,6 @@ impl FixupQueue {
             PartitionTracking::Observed(ObservedProgress {
                 state,
                 entry_count,
-                built_target_graphs,
                 ready_at: now + wait,
                 interval: probe_interval,
             }),
@@ -1559,21 +1551,13 @@ impl<B: Backend> RuntimeInner<B> {
         key: &FixupKey,
         state: PartitionState,
         entry_count: u32,
-        built_target_graphs: u8,
         probe_interval: Duration,
         now: Instant,
     ) -> ProbeDecision {
         let Some(fixups) = &self.fixups else {
             return ProbeDecision::TakeOver;
         };
-        lock_queue(fixups).probe_remote_progress(
-            key,
-            state,
-            entry_count,
-            built_target_graphs,
-            probe_interval,
-            now,
-        )
+        lock_queue(fixups).probe_remote_progress(key, state, entry_count, probe_interval, now)
     }
 }
 
@@ -1760,46 +1744,6 @@ impl<B: Backend> Drop for WorkerGuard<B> {
     }
 }
 
-/// Counts how many of `[left, right]` already have a built partition-local HNSW
-/// graph (`graph_epoch > 0`) in the active read snapshot, for internal
-/// `DrainingSplit(entry_count == 0)` progress probing on Local Graph Indexes.
-async fn count_built_target_graphs<T: ReadOps>(
-    txn: &mut ReadLogicalTxn<'_, T>,
-    index: LogicalIndexId,
-    tree_key: &TreeKey,
-    left: PartitionKey,
-    right: PartitionKey,
-) -> Result<u8> {
-    let values = txn
-        .batch_get(vec![
-            LogicalKey::Header {
-                index,
-                tree_key: tree_key.clone(),
-                partition: left,
-            },
-            LogicalKey::Header {
-                index,
-                tree_key: tree_key.clone(),
-                partition: right,
-            },
-        ])
-        .await?;
-    if values.len() != 2 {
-        return Err(Error::new(ErrorKind::Backend));
-    }
-    let mut built = 0_u8;
-    for value in values {
-        // Internal split targets keep their complete view in the `Header`.
-        let header = expect_stored_header(value)?
-            .ok_or_else(|| Error::new(ErrorKind::Corruption))?
-            .with_counter(None)?;
-        if header.graph_epoch() > 0 {
-            built += 1;
-        }
-    }
-    Ok(built)
-}
-
 /// Drives one offered partition through its next bounded state-machine steps
 /// (at most [`MAX_STEPS_PER_TURN`] steps per worker turn before yielding).
 async fn drive<B: Backend>(inner: &Arc<RuntimeInner<B>>, offer: &FixupOffer) -> FixupOutcome {
@@ -1817,7 +1761,7 @@ async fn drive<B: Backend>(inner: &Arc<RuntimeInner<B>>, offer: &FixupOffer) -> 
         let preflight =
             maintenance_fixup::preflight(&*backend, &offer.manifest, &key.tree_key, key.partition)
                 .await;
-        let (mut authority, kind) = match preflight {
+        let (authority, kind) = match preflight {
             Ok(maintenance_fixup::Preflight::Stale { hint_present }) => {
                 if hint_present && !inner.maintenance_cancel.is_cancelled() {
                     clear_stale_hints(
@@ -1845,43 +1789,16 @@ async fn drive<B: Backend>(inner: &Arc<RuntimeInner<B>>, offer: &FixupOffer) -> 
             let probe_interval = inner
                 .config()
                 .recovery_probe_interval(authority.header.level());
-            if !probe_interval.is_zero() {
-                let built_target_graphs = match authority.header.transition() {
-                    PartitionTransition::DrainingSplit { left, right }
-                        if authority.header.level() > 1
-                            && authority.header.entry_count() == 0
-                            && offer.manifest.config().local_graph().is_some() =>
-                    {
-                        match count_built_target_graphs(
-                            &mut authority.txn,
-                            key.index,
-                            &key.tree_key,
-                            left,
-                            right,
-                        )
-                        .await
-                        {
-                            Ok(count) => count,
-                            Err(error) => {
-                                return out.finish(
-                                    FixupExecution::Retired,
-                                    RecoveryAction::Error(error.kind()),
-                                );
-                            }
-                        }
-                    }
-                    _ => 0,
-                };
-                if let ProbeDecision::Defer(wait) = inner.probe_remote_progress(
+            if !probe_interval.is_zero()
+                && let ProbeDecision::Defer(wait) = inner.probe_remote_progress(
                     key,
                     authority.header.state(),
                     authority.header.entry_count(),
-                    built_target_graphs,
                     probe_interval,
                     Instant::now(),
-                ) {
-                    return out.finish(FixupExecution::Settled, RecoveryAction::Defer(wait));
-                }
+                )
+            {
+                return out.finish(FixupExecution::Settled, RecoveryAction::Defer(wait));
             }
         }
 
@@ -2457,7 +2374,7 @@ mod tests {
 
         // First sight on external hint scan defers by [interval, 1.25*interval].
         let ProbeDecision::Defer(wait1) =
-            queue.probe_remote_progress(&k, PartitionState::DrainingSplit, 100, 0, interval, t0)
+            queue.probe_remote_progress(&k, PartitionState::DrainingSplit, 100, interval, t0)
         else {
             panic!("first external sight must defer");
         };
@@ -2468,7 +2385,6 @@ mod tests {
             &k,
             PartitionState::DrainingSplit,
             100,
-            0,
             interval,
             t0 + Duration::from_millis(100),
         ) else {
@@ -2479,38 +2395,17 @@ mod tests {
         // Active remote drain progress (entry_count decreased) refreshes & re-defers.
         let t1 = t0 + wait1 + Duration::from_millis(1);
         let ProbeDecision::Defer(wait2) =
-            queue.probe_remote_progress(&k, PartitionState::DrainingSplit, 60, 0, interval, t1)
+            queue.probe_remote_progress(&k, PartitionState::DrainingSplit, 60, interval, t1)
         else {
             panic!("decreasing entry_count must defer");
         };
         assert!(wait2 >= interval);
 
-        // Internal count==0 pre-Ready target graph build progress (0 -> 1 -> 2)
-        // also counts as active remote progress and re-defers.
-        let t2 = t1 + wait2 + Duration::from_millis(1);
-        let ProbeDecision::Defer(wait3) =
-            queue.probe_remote_progress(&k, PartitionState::DrainingSplit, 0, 0, interval, t2)
-        else {
-            panic!("reaching count 0 must defer");
-        };
-        let t3 = t2 + wait3 + Duration::from_millis(1);
-        let ProbeDecision::Defer(wait4) =
-            queue.probe_remote_progress(&k, PartitionState::DrainingSplit, 0, 1, interval, t3)
-        else {
-            panic!("building first target graph must defer");
-        };
-        let t4 = t3 + wait4 + Duration::from_millis(1);
-        let ProbeDecision::Defer(wait5) =
-            queue.probe_remote_progress(&k, PartitionState::DrainingSplit, 0, 2, interval, t4)
-        else {
-            panic!("building second target graph must defer");
-        };
-
         // Unchanged after full probe interval -> stalled/crashed -> immediate takeover
         // and marked locally owned so subsequent retries never defer again.
-        let t5 = t4 + wait5;
+        let t2 = t1 + wait2;
         assert_eq!(
-            queue.probe_remote_progress(&k, PartitionState::DrainingSplit, 0, 2, interval, t5),
+            queue.probe_remote_progress(&k, PartitionState::DrainingSplit, 60, interval, t2),
             ProbeDecision::TakeOver
         );
         assert!(observed(&queue, &k).is_none());
@@ -2527,14 +2422,7 @@ mod tests {
         // Zero probe interval disables deferral immediately.
         let k_zero = key(&m, 1, 99);
         assert_eq!(
-            queue.probe_remote_progress(
-                &k_zero,
-                PartitionState::Merging,
-                10,
-                0,
-                Duration::ZERO,
-                now
-            ),
+            queue.probe_remote_progress(&k_zero, PartitionState::Merging, 10, Duration::ZERO, now),
             ProbeDecision::TakeOver
         );
         queue.clear_partition_tracking(&k_zero);
@@ -2635,12 +2523,12 @@ mod tests {
         let k10 = key(&m, 1, 10);
         let k11 = key(&m, 1, 11);
         let ProbeDecision::Defer(w10) =
-            queue.probe_remote_progress(&k10, PartitionState::DrainingSplit, 5, 0, interval, now)
+            queue.probe_remote_progress(&k10, PartitionState::DrainingSplit, 5, interval, now)
         else {
             panic!("first sight defers");
         };
         let ProbeDecision::Defer(w11) =
-            queue.probe_remote_progress(&k11, PartitionState::DrainingSplit, 5, 0, interval, now)
+            queue.probe_remote_progress(&k11, PartitionState::DrainingSplit, 5, interval, now)
         else {
             panic!("second sight defers");
         };
@@ -2650,7 +2538,7 @@ mod tests {
         for p in 12..=15_u64 {
             let k = key(&m, 1, p);
             assert!(matches!(
-                queue.probe_remote_progress(&k, PartitionState::DrainingSplit, 5, 0, interval, now),
+                queue.probe_remote_progress(&k, PartitionState::DrainingSplit, 5, interval, now),
                 ProbeDecision::Defer(_)
             ));
             assert_eq!(queue.tracking.len(), 2);
@@ -2660,14 +2548,7 @@ mod tests {
         // Tracked fresh entries deterministically reach TakeOver once ready_at elapses.
         let ready_t = now + w10.max(w11);
         assert_eq!(
-            queue.probe_remote_progress(
-                &k10,
-                PartitionState::DrainingSplit,
-                5,
-                0,
-                interval,
-                ready_t
-            ),
+            queue.probe_remote_progress(&k10, PartitionState::DrainingSplit, 5, interval, ready_t),
             ProbeDecision::TakeOver
         );
         assert!(observed(&queue, &k10).is_none());
@@ -2679,14 +2560,8 @@ mod tests {
         // interval), k13 evicts stale k11 cleanly.
         let k12 = key(&m, 1, 12);
         let k13 = key(&m, 1, 13);
-        let _ = queue.probe_remote_progress(
-            &k12,
-            PartitionState::DrainingSplit,
-            5,
-            0,
-            interval,
-            ready_t,
-        );
+        let _ =
+            queue.probe_remote_progress(&k12, PartitionState::DrainingSplit, 5, interval, ready_t);
         assert_eq!(queue.tracking.len(), 2);
         let stale_t = observed(&queue, &k11).unwrap().stale_at();
         let before_stale_t = stale_t - Duration::from_millis(1);
@@ -2695,7 +2570,6 @@ mod tests {
                 &k13,
                 PartitionState::DrainingSplit,
                 5,
-                0,
                 interval,
                 before_stale_t
             ),
@@ -2706,14 +2580,7 @@ mod tests {
             "fresh observation must not be evicted before stale_at"
         );
         assert!(matches!(
-            queue.probe_remote_progress(
-                &k13,
-                PartitionState::DrainingSplit,
-                5,
-                0,
-                interval,
-                stale_t
-            ),
+            queue.probe_remote_progress(&k13, PartitionState::DrainingSplit, 5, interval, stale_t),
             ProbeDecision::Defer(_)
         ));
         assert_eq!(queue.tracking.len(), 2);
@@ -2733,7 +2600,7 @@ mod tests {
         let now = Instant::now();
         let (k1, k2, k3, k4) = (key(&m, 1, 1), key(&m, 1, 2), key(&m, 1, 3), key(&m, 1, 4));
         for k in [&k1, &k2] {
-            let _ = queue.probe_remote_progress(k, PartitionState::Merging, 5, 0, interval, now);
+            let _ = queue.probe_remote_progress(k, PartitionState::Merging, 5, interval, now);
         }
 
         // A map full of fresh observations still records new local ownership,

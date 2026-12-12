@@ -15,8 +15,8 @@ use super::codec;
 use super::*;
 use crate::api::{LogicalIndexId, Metric};
 use crate::storage::values::{
-    GRAPH_CHUNK_BYTES, GraphChunk, GraphDescriptor, MAX_GRAPH_NODES, PartitionHeader,
-    eligible_for_persisted_graph,
+    GRAPH_CHUNK_BYTES, GRAPH_MIN_NODES, GraphChunk, GraphDescriptor, MAX_GRAPH_NODES,
+    PartitionHeader, eligible_for_persisted_graph,
 };
 
 /// Domain seed for `base_keys` digest embedded into `GraphDescriptor.binding`.
@@ -274,6 +274,40 @@ fn finalize_records(
     })
 }
 
+/// Upper bounds on one persisted graph's base node count and encoded length,
+/// derived from its snapshot Header alone so cold loads admit working memory
+/// before the descriptor arrives in the same scan as the chunks.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct GraphShapeBound {
+    pub(crate) nodes: usize,
+    pub(crate) encoded_len: usize,
+}
+
+impl GraphShapeBound {
+    /// Bounds the graph published at `header.graph_epoch()` under connectivity `m`.
+    ///
+    /// The graph was built over the `entry_count` children present when
+    /// `child_edits == graph_edits`; each later membership edit adds one to
+    /// `child_edits` and changes `entry_count` by one, so the base node count
+    /// is at most `entry_count + (child_edits - graph_edits)`.
+    pub(crate) fn for_header(header: PartitionHeader, m: usize) -> Result<Self> {
+        let drift = header
+            .child_edits()
+            .checked_sub(header.graph_edits())
+            .ok_or_else(corrupt)?;
+        let nodes = u64::from(header.entry_count())
+            .saturating_add(drift)
+            .min(u64::from(MAX_GRAPH_NODES)) as usize;
+        if header.level() <= 1 || header.graph_epoch() == 0 || nodes < GRAPH_MIN_NODES as usize {
+            return Err(corrupt());
+        }
+        Ok(Self {
+            nodes,
+            encoded_len: codec::encoded_bound(nodes, m).map_err(|_| corrupt())?,
+        })
+    }
+}
+
 /// A persisted [`GraphDescriptor`] whose envelope has been validated against
 /// one snapshot [`GraphSource`] by [`validate_descriptor_envelope`].
 #[derive(Debug)]
@@ -357,6 +391,20 @@ pub(crate) struct ChunkAssembler {
 }
 
 impl ChunkAssembler {
+    /// Validates `descriptor` against `source` and the Header-derived `bound`
+    /// already admitted for it, then allocates its payload buffer.
+    pub(crate) fn bounded(
+        source: GraphSource<'_>,
+        bound: GraphShapeBound,
+        descriptor: GraphDescriptor,
+    ) -> Result<Self> {
+        let envelope = validate_descriptor_envelope(source, descriptor)?;
+        if envelope.node_count() > bound.nodes || envelope.encoded_len > bound.encoded_len {
+            return Err(corrupt());
+        }
+        Self::new(envelope)
+    }
+
     /// Allocates an exact-capacity payload buffer for a validated `envelope`.
     pub(crate) fn new(envelope: GraphEnvelope) -> Result<Self> {
         Ok(Self {

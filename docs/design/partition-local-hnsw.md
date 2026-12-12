@@ -34,11 +34,10 @@ In a Local Graph Index:
   (routing via exact scan until the async graph driver commits a graph);
   internal partitions with an existing graph (`graph_epoch > 0`) serve drifted
   snapshots deterministically via `ChildDelta` / `base_to_body` alignment until
-  async rebuild or below-`1,024` async graph drop completes.
-- **Pre-`Ready` target builds** construct graphs for eligible `ReceivingSplit`
-  internal targets in independent single-partition transactions before
-  `finalize_split` promotes them to `Ready`, avoiding post-promotion latency
-  spikes.
+  async rebuild or below-`1,024` async graph drop completes. Internal split
+  targets are promoted to `Ready` at `graph_epoch = 0` and route exactly until
+  their asynchronous build commits, so graph construction never lengthens the
+  `DrainingSplit` window.
 
 [API configuration](api.md#4-immutable-and-runtime-configuration) owns immutable
 graph parameters (`M`, `ef_construction`, seed) and partition capacities;
@@ -225,15 +224,10 @@ graph builds, drift rebuilds, and stale-graph drops ([ADR 0029](../adr/0029-asyn
     where `graph_drift_soft(n) = (n / 32).max(64)`), OR
   - `entry_count < GRAPH_MIN_NODES` and `graph_epoch > 0` (stale graph drop).
   Internal `DrainingSplit` sources retain their existing `graph_epoch` read-only
-  during draining with zero graph rewrites.
-- **Pre-`Ready` independent target builds**: When an internal `DrainingSplit`
-  source reaches `entry_count == 0` on a Local Graph Index, before
-  `finalize_split`, the split driver invokes `build_target_before_finalize` for
-  each `ReceivingSplit` target (`left`, `right`) having
-  `entry_count >= GRAPH_MIN_NODES && graph_epoch == 0`. Each target commits in
-  its own independent single-partition write transaction (`<= 1.35 MB` typical,
-  zero parent contention); crash recovery is exact because the source's
-  `MaintenanceHint` stays present until `finalize_split` retires the source.
+  during draining with zero graph rewrites. `finalize_split` promotes eligible
+  internal targets to `Ready` at `graph_epoch = 0`, which marks their
+  `MaintenanceHint` in the same transaction and returns them as Fixup
+  follow-ups, so their first build runs like any other `Ready` build.
 - **Livelock-free monotonic `graph_epoch` commit**:
   1. Load snapshot `(build_epoch = header.cache_epoch, build_edits = header.child_edits, InternalBody)`
      off-transaction (reusing `PartitionCache` and `ChildDelta` catch-up when

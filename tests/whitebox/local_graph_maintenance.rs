@@ -1,5 +1,5 @@
-//! Decoupled async Local HNSW maintenance, `ChildDelta` catch-up, pre-`Ready`
-//! target graph builds, livelock-free `graph_epoch` publication, and
+//! Decoupled async Local HNSW maintenance, `ChildDelta` catch-up, graph builds
+//! for promoted split targets, livelock-free `graph_epoch` publication, and
 //! cache-warmth determinism tests.
 
 use std::num::NonZeroU32;
@@ -567,7 +567,9 @@ async fn online_maintenance_creates_and_drops_graph_async_across_min_nodes_thres
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn pre_ready_target_builds_crash_resume_and_livelock_free_graph_commit() {
+async fn split_targets_promote_without_graphs_then_build_and_livelock_free_graph_commit() {
+    use ktann::storage::keys::maintenance_hint_key;
+
     let backend = MemoryBackend::default();
     let runtime_config = RuntimeConfig::default().with_maintenance(0, 1).unwrap();
     let runtime = Runtime::new(backend.clone(), runtime_config.clone()).unwrap();
@@ -625,8 +627,8 @@ async fn pre_ready_target_builds_crash_resume_and_livelock_free_graph_commit() {
     }
 
     // Atomically expose + drain level-2 root pk(1) via low-level
-    // `split::drain_batch` until `source.entry_count == 0`, stopping BEFORE
-    // pre-Ready builds / finalize.
+    // `split::drain_batch` until `source.entry_count == 0`, stopping before
+    // finalization.
     advance(&backend, &manifest, &tree, pk(1), &executor).await;
     let PartitionTransition::DrainingSplit { left, right } =
         state_of(&backend, &manifest, &tree, pk(1)).await.unwrap()
@@ -652,29 +654,49 @@ async fn pre_ready_target_builds_crash_resume_and_livelock_free_graph_commit() {
     assert_eq!(left_hdr.graph_epoch(), 0);
     assert_eq!(right_hdr.graph_epoch(), 0);
 
-    // Inject a CommitFault::Abort on the second target's graph commit so the first
-    // target (`left`) commits its pre-Ready graph and the attempt aborts BEFORE
-    // `finalize_split` (simulating a crash between target builds and finalization).
-    // `advance` retries cleanly under `RetryPolicy` (reusing prebuilt `GraphRecords`
-    // in RAM on `RetryableAbort`) and completes with both targets promoted to `Ready`
-    // with graphs already live.
-    backend.push_fault(CommitFault::Abort).unwrap();
+    // Finalization never waits on graph builds: both eligible targets become
+    // `Ready` at `graph_epoch == 0` with their MaintenanceHint marked in the
+    // same commit, and route exactly until their own builds commit.
     advance(&backend, &manifest, &tree, pk(1), &executor).await;
-
     let root_promoted = header_of(&backend, &manifest, &tree, pk(1)).await.unwrap();
     assert_eq!(root_promoted.level(), 3);
     assert_eq!(root_promoted.state(), PartitionState::Ready);
     for target in [left, right] {
         let h = header_of(&backend, &manifest, &tree, target).await.unwrap();
         assert_eq!(h.state(), PartitionState::Ready);
+        assert_eq!(h.graph_epoch(), 0);
+        assert_eq!(
+            count_graph_keys(&backend, index.logical_index_id(), target).await,
+            (0, 0)
+        );
+        let hint = Bytes::from(maintenance_hint_key(
+            index.logical_index_id(),
+            &tree,
+            target,
+        ));
+        let mut raw = backend.begin_read().await.unwrap();
+        assert!(
+            raw.get(hint).await.unwrap().is_some(),
+            "promoting graph-eligible target {target:?} must mark its MaintenanceHint"
+        );
+    }
+
+    // Each target then builds like any `Ready` partition; an aborted first
+    // commit retries with the prebuilt records under `RetryPolicy`.
+    let aborted = aborted_commits(&backend);
+    backend.push_fault(CommitFault::Abort).unwrap();
+    for target in [left, right] {
+        advance(&backend, &manifest, &tree, target, &executor).await;
+        let h = header_of(&backend, &manifest, &tree, target).await.unwrap();
         assert!(
             h.graph_epoch() > 0 && h.graph_epoch() == h.cache_epoch(),
-            "target {target:?} must be promoted to Ready with live pre-built graph"
+            "target {target:?} must publish its graph after promotion"
         );
         let (d, c) = count_graph_keys(&backend, index.logical_index_id(), target).await;
         assert_eq!(d, 1);
         assert!(c >= 1);
     }
+    assert_eq!(aborted_commits(&backend), aborted + 1);
 
     // Livelock-free monotonic `graph_epoch < build_epoch` commit under
     // `RetryableAbort`: insert clustered records near `[0.0, 0.0]` and split

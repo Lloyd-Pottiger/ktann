@@ -2,7 +2,7 @@
 //! when the complete, ordered graph body is assembled by `local_hnsw`.
 
 use super::{
-    corrupt,
+    ValueKind, corrupt,
     wire::{Decoder, Encoder},
 };
 use crate::api::{Error, Result};
@@ -68,6 +68,15 @@ impl GraphDescriptor {
     /// Returns the format-defined number of contiguous chunks.
     pub fn chunks(&self) -> u32 {
         self.bytes.div_ceil(GRAPH_CHUNK_BYTES as u64) as u32
+    }
+
+    /// Decodes one raw persisted `GraphDescriptor` value read by a raw range
+    /// scan, rejecting every noncanonical byte.
+    pub(crate) fn decode_raw(raw_value: Bytes) -> Result<Self> {
+        let mut decoder = Decoder::framed(ValueKind::GraphDescriptor, raw_value)?;
+        let value = decode_descriptor(&mut decoder)?;
+        decoder.finish()?;
+        Ok(value)
     }
 
     fn validate(&self) -> Result<()> {
