@@ -80,12 +80,14 @@ without the operator fails, so always reopen the database through it.
 A write transaction reads one snapshot with read-your-writes through a native
 `OptimisticTransaction`, but the adapter never commits that native
 transaction. Commit instead validates the transaction's protected keys
-against the adapter's in-process conflict history and publishes the buffered
-write batch with WAL enabled and `sync=true`. A commit aborts with
+against the adapter's in-process conflict history and publishes validated
+mutations through a leader-follower group commit with WAL enabled and
+`sync=true`, merging queued commits into one ordered write batch per WAL sync
+while keeping transaction opens off the sync path. A commit aborts with
 `RetryableAbort` only when another commit wrote a protected key after its
 snapshot; blind writes and adds never conflict, matching FoundationDB. Every
 write to the adapter's Backend Namespace must therefore go through one
-`RocksDbBackend` instance; commits within that instance publish one at a time.
+`RocksDbBackend` instance.
 
 The database must use a comparator whose ordering and equality exactly match
 lexicographic byte ordering. A comparator with different semantics is

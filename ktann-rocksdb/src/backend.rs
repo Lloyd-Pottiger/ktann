@@ -9,8 +9,9 @@
 //! lazily spawned reusable `write_actor` thread. Its `OptimisticTransaction`
 //! (`set_snapshot(true)`) serves only as the snapshot read-your-writes buffer:
 //! commit validates protected keys in the adapter's [`ConflictTracker`] and
-//! publishes the buffered batch with WAL enabled and `sync=true`, so writes
-//! never conflict with each other and adds apply through the merge operator
+//! publishes validated batches through leader-follower group commit with WAL
+//! enabled and `sync=true`, so writes never conflict with each other, concurrent
+//! commits share an `fsync`, and adds apply through the merge operator
 //! [`open_database`] installs. Transactional range clear is
 //! unsupported; native errors classify into `RetryableAbort`, `Corruption`,
 //! `LimitExceeded`, and `Backend`.
@@ -34,13 +35,13 @@ use rocksdb::{
     ColumnFamily, ColumnFamilyDescriptor, DBAccess, DBRawIteratorWithThreadMode,
     DEFAULT_COLUMN_FAMILY_NAME, Error as RocksError, ErrorKind as RocksErrorKind, MergeOperands,
     OptimisticTransactionDB, OptimisticTransactionOptions, Options, ReadOptions,
-    SnapshotWithThreadMode, Transaction, WriteOptions,
+    SnapshotWithThreadMode, Transaction, WriteBatchWithTransaction, WriteOptions,
 };
 use tokio::sync::{mpsc, oneshot};
 
 use crate::blocking::{BlockingPool, NativeWorker};
 use crate::config::RocksDbConfig;
-use crate::conflicts::ConflictTracker;
+use crate::conflicts::{CommitBatch, ConflictTracker, StartGate};
 use crate::observe;
 
 pub use ktann::storage::backend::BackendNamespace;
@@ -191,7 +192,7 @@ pub struct RocksDbBackend {
     prefix: PhysicalPrefix,
     config: RocksDbConfig,
     blocking: BlockingPool,
-    conflicts: Arc<ConflictTracker>,
+    conflicts: Arc<ConflictTracker<Vec<PreparedMutation>>>,
 }
 
 impl RocksDbBackend {
@@ -362,14 +363,18 @@ enum WriteCommand {
 
 /// Linearizes a dropped commit future against actor ownership of native commit.
 #[derive(Clone)]
-struct CommitOwnership(Arc<AtomicBool>);
+pub(crate) struct CommitOwnership(Arc<AtomicBool>);
 
 impl CommitOwnership {
     fn waiting() -> Self {
         Self(Arc::new(AtomicBool::new(false)))
     }
 
-    fn try_start(&self) -> bool {
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn try_start(&self) -> bool {
         self.0
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
@@ -662,12 +667,12 @@ impl WriteTxn for RocksDbWriteTxn<'_> {
 ///
 /// The native transaction is only a snapshot read-your-writes buffer and is
 /// never committed: commit validates protected keys in the [`ConflictTracker`]
-/// and publishes the buffered write batch directly. Commit admission is claimed
-/// on this worker immediately before that publication.
+/// and publishes ordered mutations through leader-follower group commit. Commit
+/// admission is claimed under the tracker lock right before native publication.
 fn write_actor(
     database: Arc<OptimisticTransactionDB>,
     prefix: PhysicalPrefix,
-    conflicts: Arc<ConflictTracker>,
+    conflicts: Arc<ConflictTracker<Vec<PreparedMutation>>>,
     mut commands: mpsc::Receiver<WriteCommand>,
     ready: oneshot::Sender<()>,
 ) {
@@ -677,13 +682,14 @@ fn write_actor(
     let mut transaction_options = OptimisticTransactionOptions::default();
     transaction_options.set_snapshot(true);
     // `writer` keeps this snapshot registered with the conflict tracker until
-    // it drops, which happens on this native worker thread on every exit path.
+    // commit releases it or it drops on this native worker thread.
     let Ok((transaction, writer)) =
         conflicts.begin(|| database.transaction_opt(&write_options, &transaction_options))
     else {
         return;
     };
     let mut written = BTreeSet::new();
+    let mut buffered_mutations = Vec::new();
     let mut size = TransactionSize::default();
     let budget = prefix.admission_budget();
     if ready.send(()).is_err() {
@@ -718,7 +724,12 @@ fn write_actor(
             }),
             WriteCommand::ApplyOne { mutation, response } => respond(response, || {
                 let charge = size.with_charge(1, mutation.charged_bytes()?, budget)?;
-                apply(&transaction, &mut written, mutation)?;
+                apply(
+                    &transaction,
+                    &mut written,
+                    &mut buffered_mutations,
+                    mutation,
+                )?;
                 size = charge;
                 Ok(())
             }),
@@ -728,8 +739,14 @@ fn write_actor(
                 response,
             } => respond(response, || {
                 let charge = size.with_charge(mutations.len(), charged_bytes, budget)?;
+                buffered_mutations.reserve(mutations.len());
                 for mutation in mutations {
-                    apply(&transaction, &mut written, mutation)?;
+                    apply(
+                        &transaction,
+                        &mut written,
+                        &mut buffered_mutations,
+                        mutation,
+                    )?;
                 }
                 size = charge;
                 Ok(())
@@ -740,19 +757,16 @@ fn write_actor(
                 protected,
                 response,
             } => {
-                if !ownership.try_start() {
-                    return;
-                }
-                let batch = transaction.get_writebatch();
                 drop(transaction);
-                let result = conflicts.commit(&writer, &protected, written, || {
-                    start.begin()?;
-                    database
-                        .write_opt(batch, &write_options)
-                        .map_err(map_commit_error)
-                });
-                // Release before replying so later writers find pruned history.
-                drop(writer);
+                let result = conflicts.commit(
+                    writer,
+                    protected,
+                    written,
+                    size.bytes(),
+                    buffered_mutations,
+                    StartGate::Commit { start, ownership },
+                    |group| publish_group(&database, &write_options, group),
+                );
                 let _ = response.send(result);
                 return;
             }
@@ -766,6 +780,28 @@ fn write_actor(
             break;
         }
     }
+}
+
+/// Builds one native `WriteBatch` from an ordered commit group and publishes it
+/// with WAL sync enabled.
+fn publish_group(
+    database: &OptimisticTransactionDB,
+    write_options: &WriteOptions,
+    group: CommitBatch<Vec<PreparedMutation>>,
+) -> Result<()> {
+    let mut batch = WriteBatchWithTransaction::<true>::with_capacity_bytes(group.total_bytes);
+    for mutations in group.payloads {
+        for mutation in mutations {
+            match mutation.op() {
+                MutationOp::Put(value) => batch.put(mutation.key(), value),
+                MutationOp::Delete => batch.delete(mutation.key()),
+                MutationOp::Add(operand) => batch.merge(mutation.key(), operand),
+            }
+        }
+    }
+    database
+        .write_opt(batch, write_options)
+        .map_err(map_commit_error)
 }
 
 /// Runs a command only while its caller still owns the response future.
@@ -823,11 +859,13 @@ fn prepare_batch_scan_ranges(
 }
 
 /// Buffers a prevalidated point mutation inside the native write actor and
-/// records its key for commit-time conflict evidence. Adds buffer as merge
-/// operands, so reads in this transaction observe the sum.
+/// records its key and prepared payload for commit-time conflict evidence and
+/// ordered group publication. Adds buffer as merge operands, so reads in this
+/// transaction observe the sum.
 fn apply(
     transaction: &Transaction<'_, OptimisticTransactionDB>,
     written: &mut BTreeSet<Bytes>,
+    buffered_mutations: &mut Vec<PreparedMutation>,
     mutation: PreparedMutation,
 ) -> Result<()> {
     match mutation.op() {
@@ -837,6 +875,7 @@ fn apply(
     }
     .map_err(map_operation_error)?;
     written.insert(mutation.key().clone());
+    buffered_mutations.push(mutation);
     Ok(())
 }
 

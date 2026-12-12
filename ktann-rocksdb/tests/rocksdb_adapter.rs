@@ -998,3 +998,110 @@ async fn batch_get_for_update_rejects_oversized_key_without_registering_earlier_
     drop(read);
     backend.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_group_commits_preserve_protected_put_and_blind_add_order() {
+    let directory = tempfile::tempdir().expect("temporary database directory");
+    let namespace = BackendNamespace::new("ktann-group-commit-serializability").expect("namespace");
+    let config = RocksDbConfig::default()
+        .with_blocking_resource_limit(16)
+        .expect("blocking limit");
+    let backend = Arc::new(
+        RocksDbBackend::with_config(open_database(directory.path()), namespace, config)
+            .expect("backend"),
+    );
+
+    let counter_key = key(b"counter");
+    {
+        let mut seed = backend.begin_write().await.expect("begin seed");
+        seed.put(
+            counter_key.clone(),
+            Bytes::copy_from_slice(&0_u64.to_le_bytes()),
+        )
+        .await
+        .expect("seed counter");
+        seed.commit().await.expect("commit seed");
+    }
+
+    const ADD_TASKS: usize = 8;
+    const ADDS_PER_TASK: usize = 25;
+    const RMW_TASKS: usize = 4;
+    const RMWS_PER_TASK: usize = 15;
+    const RMW_DELTA: u64 = 10;
+
+    let mut handles = Vec::new();
+    for task in 0..ADD_TASKS {
+        let backend = Arc::clone(&backend);
+        let counter_key = counter_key.clone();
+        handles.push(tokio::spawn(async move {
+            for step in 0..ADDS_PER_TASK {
+                let mut txn = backend.begin_write().await.expect("begin add");
+                txn.batch_mutate(vec![
+                    Mutation::Add {
+                        key: counter_key.clone(),
+                        operand: Bytes::copy_from_slice(&1_u64.to_le_bytes()),
+                    },
+                    Mutation::Put {
+                        key: Bytes::from(format!("add/{task}/{step}")),
+                        value: key(b"1"),
+                    },
+                ])
+                .await
+                .expect("stage add");
+                txn.commit().await.expect("blind add never conflicts");
+            }
+        }));
+    }
+
+    for _ in 0..RMW_TASKS {
+        let backend = Arc::clone(&backend);
+        let counter_key = counter_key.clone();
+        handles.push(tokio::spawn(async move {
+            for _ in 0..RMWS_PER_TASK {
+                loop {
+                    let mut txn = backend.begin_write().await.expect("begin rmw");
+                    let raw = txn
+                        .get_for_update(counter_key.clone())
+                        .await
+                        .expect("get_for_update counter")
+                        .expect("counter exists");
+                    let current = u64::from_le_bytes(raw.as_ref().try_into().expect("u64 counter"));
+                    txn.put(
+                        counter_key.clone(),
+                        Bytes::copy_from_slice(&(current + RMW_DELTA).to_le_bytes()),
+                    )
+                    .await
+                    .expect("put counter");
+                    match txn.commit().await {
+                        Ok(()) => break,
+                        Err(error) if error.kind() == ErrorKind::RetryableAbort => continue,
+                        Err(error) => panic!("unexpected rmw commit error: {error}"),
+                    }
+                }
+            }
+        }));
+    }
+
+    for handle in handles {
+        handle.await.expect("writer task");
+    }
+
+    let mut read = backend.begin_read().await.expect("begin final read");
+    let raw = read
+        .get(counter_key)
+        .await
+        .expect("read final counter")
+        .expect("counter exists");
+    let final_value = u64::from_le_bytes(raw.as_ref().try_into().expect("u64 counter"));
+    let expected =
+        (ADD_TASKS * ADDS_PER_TASK) as u64 + (RMW_TASKS * RMWS_PER_TASK) as u64 * RMW_DELTA;
+    assert_eq!(
+        final_value, expected,
+        "every blind Add and protected Put must conserve exact total under concurrent group commits",
+    );
+    drop(read);
+    Arc::try_unwrap(backend)
+        .expect("unique backend handle")
+        .shutdown()
+        .await;
+}
