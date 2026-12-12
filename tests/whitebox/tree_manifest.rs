@@ -105,8 +105,8 @@ async fn creation_installs_the_manifest_and_the_initial_leaf_root() {
         "Tree-Key-only schema must not persist a Synopsis row"
     );
 
-    // The directory holds exactly one entry and the root prefix holds only the
-    // Header, Leaf Counter, and LeafCenter.
+    // The directory holds exactly one entry, the root prefix holds only the
+    // Header and LeafCenter, and the Leaf Counter lives in its own family.
     let mut txn = read_txn(&backend, &manifest).await;
     let directory = txn
         .scan(
@@ -131,9 +131,22 @@ async fn creation_installs_the_manifest_and_the_initial_leaf_root() {
         )
         .await
         .expect("scan root");
-    assert_eq!(root.items().len(), 3);
+    assert_eq!(root.items().len(), 2);
+    assert!(
+        read_value(
+            &backend,
+            &manifest,
+            LogicalKey::LeafCounter {
+                index: manifest.logical_index_id(),
+                tree_key: key.clone(),
+                partition: pk(1),
+            },
+        )
+        .await
+        .is_some()
+    );
 
-    // Schema with a non-Tree-Key field also persists a Synopsis (4 keys).
+    // Schema with a non-Tree-Key field also persists a Synopsis (3 prefix keys).
     let with_non_tk = IndexManifest::new(
         IndexLifecycle::Active,
         id(8),
@@ -183,7 +196,7 @@ async fn creation_installs_the_manifest_and_the_initial_leaf_root() {
         )
         .await
         .expect("scan root");
-    assert_eq!(root.items().len(), 4);
+    assert_eq!(root.items().len(), 3);
 }
 
 #[tokio::test]

@@ -16,8 +16,12 @@
 //! One ordered scan of the index-owned key space is an ordered merge:
 //! Record Groups sort before Tree Manifests and partition bodies, and one
 //! partition's bodies sort Header, Synopsis, Centroid (transient
-//! `ReceivingSplit` only), then Leaf and Child Entries. The cross-range join state is the per-record facts map
-//! plus the current tree's topology accumulator; every buffer, set, and
+//! `ReceivingSplit` only), then Leaf and Child Entries. The separate dense
+//! `LeafCounter` family is read by a second cursor and merged into the
+//! partition walk by `(tree key, partition key)`, so each counter joins its
+//! partition's facts without buffering the family. The cross-range join state
+//! is the per-record facts map plus the current tree's topology accumulator;
+//! every buffer, set, and
 //! transient sort state charges the resident-memory limit. Reaching the
 //! issue, object, or memory limit stops the audit and returns the collected
 //! issues with `complete: false`; finalization never runs on a truncated
@@ -47,6 +51,8 @@
 //! domain-separated hash of the Tree Key, the Partition Key, and an optional
 //! Record ID. Findings without Tree Key or partition context — namespace and
 //! record-group findings — use the zero hash and Partition Key 1 sentinels.
+
+use std::collections::VecDeque;
 
 use bytes::Bytes;
 use xxhash_rust::xxh3::xxh3_128_with_seed;
@@ -325,33 +331,53 @@ async fn scan_index<B: Backend, T: ReadOps>(
     context: &OperationContext<B>,
     raw: &mut T,
 ) -> Result<()> {
-    let mut records = RecordLedger::new(cx.manifest)?;
-    let mut topology = TopologyLedger::new(cx.manifest);
-    let mut graphs = graphs::GraphLedger::default();
-
-    let range = keys::index_range(cx.index());
-    let end = range.end().to_vec();
-    let mut start = range.start().to_vec();
-    while !cx.truncated() {
-        context.checkpoint()?;
-        let page = raw
-            .scan(&KeyRange::new(start, end.clone()), VERIFY_SCAN)
-            .await?;
-        let page_bytes = page.items().iter().map(page_item_bytes).sum();
-        cx.charge_memory(page_bytes);
-        for item in page.items() {
-            cx.charge_object();
-            if cx.truncated() {
-                break;
+    let mut ledgers = Ledgers {
+        records: RecordLedger::new(cx.manifest)?,
+        topology: TopologyLedger::new(cx.manifest),
+        graphs: graphs::GraphLedger::default(),
+    };
+    let index = keys::index_range(cx.index());
+    let counter_range = keys::leaf_counter_range(cx.index());
+    let mut counters = CounterCursor::new(&counter_range);
+    // The main walk skips the counter family, which `counters` merges in.
+    let segments = [
+        (index.start().to_vec(), counter_range.start().to_vec()),
+        (counter_range.end().to_vec(), index.end().to_vec()),
+    ];
+    for (mut start, end) in segments {
+        while !cx.truncated() {
+            context.checkpoint()?;
+            let page = raw
+                .scan(&KeyRange::new(start, end.clone()), VERIFY_SCAN)
+                .await?;
+            let page_bytes = page.items().iter().map(page_item_bytes).sum();
+            cx.charge_memory(page_bytes);
+            for item in page.items() {
+                counters
+                    .merge_before(cx, context, raw, &mut ledgers, Some(item.key()))
+                    .await?;
+                cx.charge_object();
+                if cx.truncated() {
+                    break;
+                }
+                ledgers.process(cx, item, context).await?;
             }
-            process_item(cx, &mut records, &mut topology, &mut graphs, item, context).await?;
-        }
-        cx.release_memory(page_bytes);
-        match page.next_start() {
-            Some(next) => start = next.to_vec(),
-            None => break,
+            cx.release_memory(page_bytes);
+            match page.next_start() {
+                Some(next) => start = next.to_vec(),
+                None => break,
+            }
         }
     }
+    counters
+        .merge_before(cx, context, raw, &mut ledgers, None)
+        .await?;
+    counters.release(cx);
+    let Ledgers {
+        mut records,
+        mut topology,
+        mut graphs,
+    } = ledgers;
     // A truncated pass stops where it is: finalizing partial accumulators
     // would report findings the unvisited remainder could contradict.
     if cx.truncated() {
@@ -367,6 +393,100 @@ async fn scan_index<B: Backend, T: ReadOps>(
         records.finish(cx);
     }
     Ok(())
+}
+
+/// The per-scan join state every decoded object is dispatched to.
+struct Ledgers {
+    records: RecordLedger,
+    topology: TopologyLedger,
+    graphs: graphs::GraphLedger,
+}
+
+impl Ledgers {
+    async fn process<B: Backend>(
+        &mut self,
+        cx: &mut Context<'_>,
+        item: &ScanItem,
+        context: &OperationContext<B>,
+    ) -> Result<()> {
+        process_item(
+            cx,
+            &mut self.records,
+            &mut self.topology,
+            &mut self.graphs,
+            item,
+            context,
+        )
+        .await
+    }
+}
+
+/// A paged cursor over the `LeafCounter` family that feeds each counter into
+/// the main walk just before the first key of its owning partition (or of a
+/// later partition, leaving a stray counter to its own empty partition).
+struct CounterCursor {
+    page: VecDeque<ScanItem>,
+    page_bytes: u64,
+    next_start: Option<Vec<u8>>,
+    end: Vec<u8>,
+}
+
+impl CounterCursor {
+    fn new(range: &KeyRange) -> Self {
+        Self {
+            page: VecDeque::new(),
+            page_bytes: 0,
+            next_start: Some(range.start().to_vec()),
+            end: range.end().to_vec(),
+        }
+    }
+
+    /// Processes every remaining counter that sorts at or before `bound` in the
+    /// merged walk ([`keys::leaf_counter_precedes`]), or all when `bound` is
+    /// `None`.
+    async fn merge_before<B: Backend, T: ReadOps>(
+        &mut self,
+        cx: &mut Context<'_>,
+        context: &OperationContext<B>,
+        raw: &mut T,
+        ledgers: &mut Ledgers,
+        bound: Option<&Bytes>,
+    ) -> Result<()> {
+        while !cx.truncated() {
+            if self.page.is_empty() {
+                self.release(cx);
+                let Some(start) = self.next_start.take() else {
+                    return Ok(());
+                };
+                context.checkpoint()?;
+                let page = raw
+                    .scan(&KeyRange::new(start, self.end.clone()), VERIFY_SCAN)
+                    .await?;
+                self.next_start = page.next_start().map(|next| next.to_vec());
+                self.page_bytes = page.items().iter().map(page_item_bytes).sum();
+                cx.charge_memory(self.page_bytes);
+                self.page = page.items().iter().cloned().collect();
+                continue;
+            }
+            let Some(item) = self.page.pop_front_if(|item| {
+                bound.is_none_or(|b| keys::leaf_counter_precedes(item.key(), b))
+            }) else {
+                return Ok(());
+            };
+            cx.charge_object();
+            if cx.truncated() {
+                return Ok(());
+            }
+            ledgers.process(cx, &item, context).await?;
+        }
+        Ok(())
+    }
+
+    /// Releases the buffered page's memory charge.
+    fn release(&mut self, cx: &mut Context<'_>) {
+        cx.release_memory(std::mem::take(&mut self.page_bytes));
+        self.page.clear();
+    }
 }
 
 /// Decodes and dispatches one scanned item to the ledgers.

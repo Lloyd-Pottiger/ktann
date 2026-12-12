@@ -175,7 +175,7 @@ pub(crate) async fn read_headers<R: LogicalReader>(
 
 /// Reads the complete [`PartitionHeader`] views of `(tree, partition)` pairs
 /// across any trees from `reader` in one batch (each `Header` with its
-/// adjacent `LeafCounter`), `None` for absent partitions.
+/// `LeafCounter`), `None` for absent partitions.
 pub(crate) async fn read_views<'k, R: LogicalReader>(
     reader: &mut R,
     index: LogicalIndexId,

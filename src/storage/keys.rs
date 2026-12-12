@@ -33,10 +33,15 @@
 //! - `0x01` `RecordGroup`: one self-terminating Record ID followed by the
 //!   `Record`, `Location`, or `Payload` subkind, keeping all three values
 //!   adjacent by Record ID.
+//! - `0x02` `LeafCounter`: canonical Tree Key and big-endian Partition Key of
+//!   one leaf. Counters live in their own dense family, outside the partition
+//!   bodies, so the per-leaf point read on every search touches compact,
+//!   cache-resident blocks even when commutative adds leave operands across
+//!   LSM levels.
 //! - `0x03` `TreeManifest`: ends with the canonical Tree Key.
 //! - `0x04` `Partition`: canonical Tree Key, big-endian Partition Key, subkind
-//!   byte (`Header`, `LeafCounter`, `Synopsis`, `LeafCenter`, `LeafEntry`,
-//!   `ChildEntry`, `GraphDescriptor`, `GraphChunk`, `Centroid`, `ChildDelta`),
+//!   byte (`Header`, `Synopsis`, `LeafCenter`, `LeafEntry`, `ChildEntry`,
+//!   `GraphDescriptor`, `GraphChunk`, `Centroid`, `ChildDelta`),
 //!   and — only for `LeafEntry`, `ChildEntry`, `GraphChunk`, and `ChildDelta`
 //!   — a terminal Record ID, child Partition Key, chunk ordinal, or cache
 //!   epoch.
@@ -94,6 +99,7 @@ const NS_INDEX_NAME_DIRECTORY: u8 = 0x01;
 
 const KIND_MANIFEST: u8 = 0x00;
 const KIND_RECORD_GROUP: u8 = 0x01;
+const KIND_LEAF_COUNTER: u8 = 0x02;
 const KIND_TREE_MANIFEST: u8 = 0x03;
 const KIND_PARTITION: u8 = 0x04;
 const KIND_BUILD_STATE: u8 = 0x05;
@@ -104,7 +110,6 @@ const RECORD_LOCATION: u8 = 0x01;
 const RECORD_PAYLOAD: u8 = 0x02;
 
 const SUB_HEADER: u8 = 0x00;
-const SUB_LEAF_COUNTER: u8 = 0x01;
 const SUB_SYNOPSIS: u8 = 0x02;
 // `LeafCenter` sorts directly before `LeafEntry` so one range read returns
 // a leaf's center followed by its entries.
@@ -183,8 +188,8 @@ pub enum LogicalKey {
         /// The Partition Key.
         partition: PartitionKey,
     },
-    /// A leaf's commutative exact entry count and cache epoch, adjacent to
-    /// its Header.
+    /// A leaf's commutative exact entry count and cache epoch, in the dense
+    /// `LeafCounter` family outside the partition body.
     LeafCounter {
         /// The owning Logical Index ID.
         index: LogicalIndexId,
@@ -630,8 +635,9 @@ pub fn build_state_key(index: LogicalIndexId) -> Vec<u8> {
     bytes
 }
 
-/// Contiguous serving-data range (`RecordGroup`, `TreeManifest`, and `Partition` keys
-/// `[0x01..0x05)`) owned by `index`, excluding `Manifest` (`0x00`) and `BuildState` (`0x05`).
+/// Contiguous serving-data range (`RecordGroup`, `LeafCounter`, `TreeManifest`, and
+/// `Partition` keys `[0x01..0x05)`) owned by `index`, excluding `Manifest` (`0x00`) and
+/// `BuildState` (`0x05`).
 #[must_use]
 pub(crate) fn serving_data_range(index: LogicalIndexId) -> KeyRange {
     let mut start = index_prefix_with_extra(index, 1);
@@ -736,14 +742,61 @@ pub fn synopsis_key(index: LogicalIndexId, tree_key: &TreeKey, partition: Partit
     partition_subkind_key(index, tree_key, partition, SUB_SYNOPSIS)
 }
 
-/// The leaf counter key, sorting immediately after the leaf's Header key.
+/// The leaf counter key `[ index prefix ][ 0x02 ][ tree key ][ partition key ]`.
 #[must_use]
 pub fn leaf_counter_key(
     index: LogicalIndexId,
     tree_key: &TreeKey,
     partition: PartitionKey,
 ) -> Vec<u8> {
-    partition_subkind_key(index, tree_key, partition, SUB_LEAF_COUNTER)
+    let mut bytes =
+        index_prefix_with_extra(index, leaf_counter_key_len(tree_key) - INDEX_PREFIX_BYTES);
+    push_leaf_counter_suffix(&mut bytes, tree_key, partition);
+    bytes
+}
+
+/// Appends the `LeafCounter` kind, Tree Key, and Partition Key after an index prefix.
+fn push_leaf_counter_suffix(bytes: &mut impl BufMut, tree_key: &TreeKey, partition: PartitionKey) {
+    bytes.put_u8(KIND_LEAF_COUNTER);
+    bytes.put_slice(tree_key.as_bytes());
+    bytes.put_slice(&partition.get().to_be_bytes());
+}
+
+/// Returns one `LeafCounter` key's exact encoded length.
+pub(crate) fn leaf_counter_key_len(tree_key: &TreeKey) -> usize {
+    INDEX_PREFIX_BYTES + 1 + tree_key.as_bytes().len() + PARTITION_KEY_BYTES
+}
+
+/// The contiguous range of every `LeafCounter` in one index, ordered by
+/// `(tree key, partition key)` exactly like the partition bodies.
+#[must_use]
+pub fn leaf_counter_range(index: LogicalIndexId) -> KeyRange {
+    let mut start = index_prefix_with_extra(index, 1);
+    start.push(KIND_LEAF_COUNTER);
+    KeyRange::for_prefix(start)
+}
+
+/// Whether the scanned `LeafCounter` key `counter` belongs at or before the
+/// index-owned key `key` in a merged `(tree key, partition key)` walk of the
+/// partition bodies.
+///
+/// Partition keys embed the counter's canonical `[ tree key ][ partition key ]`
+/// suffix right after their kind byte, and canonical Tree Keys are prefix-free,
+/// so a counter precedes or shares the owner of a partition key exactly when
+/// its suffix is byte-wise `<=` the partition key's suffix. Keys sorting before
+/// the partition family never follow a counter; keys after it follow every one.
+pub(crate) fn leaf_counter_precedes(counter: &[u8], key: &[u8]) -> bool {
+    let (Some(counter_suffix), Some(&kind)) = (
+        counter.get(INDEX_PREFIX_BYTES + 1..),
+        key.get(INDEX_PREFIX_BYTES),
+    ) else {
+        return true;
+    };
+    match kind.cmp(&KIND_PARTITION) {
+        std::cmp::Ordering::Less => false,
+        std::cmp::Ordering::Greater => true,
+        std::cmp::Ordering::Equal => counter_suffix <= &key[INDEX_PREFIX_BYTES + 1..],
+    }
 }
 
 /// Terminal subkind of a partition metadata key read via zero-wrapper raw reads.
@@ -755,11 +808,13 @@ pub(crate) enum PartitionMetaKind {
 }
 
 impl PartitionMetaKind {
-    const fn subkind_byte(self) -> u8 {
+    /// The partition-body subkind byte, or `None` for the separate
+    /// `LeafCounter` family.
+    const fn subkind_byte(self) -> Option<u8> {
         match self {
-            Self::Header => SUB_HEADER,
-            Self::LeafCounter => SUB_LEAF_COUNTER,
-            Self::Synopsis => SUB_SYNOPSIS,
+            Self::Header => Some(SUB_HEADER),
+            Self::LeafCounter => None,
+            Self::Synopsis => Some(SUB_SYNOPSIS),
         }
     }
 }
@@ -772,20 +827,29 @@ pub(crate) struct PartitionMetaKey<'a> {
     pub(crate) kind: PartitionMetaKind,
 }
 
-/// Returns one partition metadata key's exact encoded length.
+/// Returns one partition-body metadata key's exact encoded length; a
+/// `LeafCounter` key is one byte shorter ([`leaf_counter_key_len`]).
 pub(crate) fn partition_metadata_key_len(tree_key: &TreeKey) -> usize {
     // Index prefix, partition kind, Tree Key, Partition Key, and metadata subkind.
     1 + LOGICAL_INDEX_ID_BYTES + 1 + tree_key.as_bytes().len() + PARTITION_KEY_BYTES + 1
 }
 
+impl PartitionMetaKey<'_> {
+    /// This key's exact encoded length.
+    pub(crate) fn encoded_len(&self) -> usize {
+        match self.kind.subkind_byte() {
+            Some(_) => partition_metadata_key_len(self.tree_key),
+            None => leaf_counter_key_len(self.tree_key),
+        }
+    }
+}
+
 /// Encodes one partition metadata key without constructing a [`LogicalKey`].
 pub(crate) fn encode_partition_meta_key(index: LogicalIndexId, key: PartitionMetaKey<'_>) -> Bytes {
-    Bytes::from(partition_subkind_key(
-        index,
-        key.tree_key,
-        key.partition,
-        key.kind.subkind_byte(),
-    ))
+    Bytes::from(match key.kind.subkind_byte() {
+        Some(subkind) => partition_subkind_key(index, key.tree_key, key.partition, subkind),
+        None => leaf_counter_key(index, key.tree_key, key.partition),
+    })
 }
 
 /// Packs `meta_keys` into one contiguous `BytesMut` slab and splits out zero-copy
@@ -800,20 +864,24 @@ pub(crate) fn encode_partition_meta_keys_slab(
         .try_reserve_exact(meta_keys.len())
         .map_err(|_| Error::new(ErrorKind::LimitExceeded))?;
     let mut slab = bytes::BytesMut::with_capacity(slab_bytes);
-    let mut prefix = [0_u8; 1 + LOGICAL_INDEX_ID_BYTES + 1];
+    let mut prefix = [0_u8; INDEX_PREFIX_BYTES];
     prefix[0] = SCOPE_INDEX;
-    prefix[1..1 + LOGICAL_INDEX_ID_BYTES].copy_from_slice(&index.get().to_be_bytes());
-    prefix[1 + LOGICAL_INDEX_ID_BYTES] = KIND_PARTITION;
+    prefix[1..].copy_from_slice(&index.get().to_be_bytes());
     for meta in meta_keys {
         slab.extend_from_slice(&prefix);
-        slab.extend_from_slice(meta.tree_key.as_bytes());
-        slab.extend_from_slice(&meta.partition.get().to_be_bytes());
-        slab.extend_from_slice(&[meta.kind.subkind_byte()]);
+        match meta.kind.subkind_byte() {
+            Some(subkind) => {
+                slab.put_u8(KIND_PARTITION);
+                slab.extend_from_slice(meta.tree_key.as_bytes());
+                slab.extend_from_slice(&meta.partition.get().to_be_bytes());
+                slab.put_u8(subkind);
+            }
+            None => push_leaf_counter_suffix(&mut slab, meta.tree_key, meta.partition),
+        }
     }
     let mut frozen = slab.freeze();
     for meta in meta_keys {
-        let len = partition_metadata_key_len(meta.tree_key);
-        encoded.push(frozen.split_to(len));
+        encoded.push(frozen.split_to(meta.encoded_len()));
     }
     Ok(encoded)
 }
@@ -1149,6 +1217,21 @@ fn decode_index_key(types: &[DataType], key: &Bytes, offset: usize) -> Result<Lo
             Ok(LogicalKey::Manifest(index))
         }
         KIND_RECORD_GROUP => decode_record_group(index, key, rest),
+        KIND_LEAF_COUNTER => {
+            let body = key.slice(rest..);
+            let (tree_key, tree_key_len) = TreeKey::from_prefix(types, &body)?;
+            let after = &body[tree_key_len..];
+            if after.len() != PARTITION_KEY_BYTES {
+                return Err(corrupt());
+            }
+            let partition = PartitionKey::new(u64::from_be_bytes(take_array::<8>(after)?))
+                .map_err(|_| corrupt())?;
+            Ok(LogicalKey::LeafCounter {
+                index,
+                tree_key,
+                partition,
+            })
+        }
         KIND_TREE_MANIFEST => Ok(LogicalKey::TreeManifest {
             index,
             tree_key: TreeKey::from_encoded(types, key.slice(rest..))?,
@@ -1205,11 +1288,6 @@ fn decode_partition_key(
             partition,
         }),
         SUB_SYNOPSIS if terminal.is_empty() => Ok(LogicalKey::Synopsis {
-            index,
-            tree_key,
-            partition,
-        }),
-        SUB_LEAF_COUNTER if terminal.is_empty() => Ok(LogicalKey::LeafCounter {
             index,
             tree_key,
             partition,

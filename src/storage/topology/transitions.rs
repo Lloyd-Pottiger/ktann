@@ -1387,10 +1387,10 @@ async fn apply_remove_source_prefix<T: WriteTxn>(
 }
 
 /// Stages retirement of one non-root source whose entries are gone or staged
-/// for relocation: deletes its `MaintenanceHint` (outside the partition
-/// prefix) and, under [`SourceRemoval::PointDeletes`], its `Header` and a
-/// leaf's `Synopsis`, `LeafCenter`, and `LeafCounter`. Internal auxiliary keys
-/// are the caller's responsibility.
+/// for relocation: deletes its `MaintenanceHint` and a leaf's `LeafCounter`
+/// (both outside the partition prefix) and, under
+/// [`SourceRemoval::PointDeletes`], its `Header` and a leaf's `Synopsis` and
+/// `LeafCenter`. Internal auxiliary keys are the caller's responsibility.
 ///
 /// Returns the partition range the caller must clear after applying
 /// `mutations` under [`SourceRemoval::TransactionalClear`].
@@ -1406,6 +1406,10 @@ fn stage_source_retirement(
     maintenance_hints::stage_delete(mutations, index, tree_key, source)?;
     match source_removal {
         SourceRemoval::TransactionalClear => {
+            // The leaf's `LeafCounter` lives outside the partition prefix.
+            if header.level() == 1 {
+                mutations.delete(leaf_counter_key(index, tree_key, source))?;
+            }
             Ok(Some(LogicalRange::partition(manifest, tree_key, source)?))
         }
         SourceRemoval::PointDeletes => {

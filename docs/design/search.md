@@ -247,16 +247,15 @@ Traversal batches snapshot metadata reads via `ReadLogicalTxn::batch_get_raw`
 non-root partitions (`BatchKind::Beam`), coalescing leaves and non-root internals
 together. For filtered leaf visits on schemas with synopsis-tracked fields:
 
-- A leaf proven by its referencing edge reads only its `LeafCounter = 0x01`:
-  its structure never affects a visit, and one point read per leaf keeps
-  metadata reads as cheap as a single-key header. Roots, whose level is
-  unknown before reading, read the adjacent `(Header = 0x00, LeafCounter)`
-  pair; entries proven internal read `Header` only.
+- A leaf proven by its referencing edge reads only its `LeafCounter`: its
+  structure never affects a visit, and one point read per leaf in the dense
+  counter family keeps metadata reads as cheap as a single-key header. Roots,
+  whose level is unknown before reading, read the `(Header, LeafCounter)` pair
+  in the same batch; entries proven internal read `Header` only.
 - Before `batch_get_raw`, traversal probes `PartitionCache::has_synopsis_batch`;
   warm leaves omit `Synopsis` from round #1 and validate by epoch via
-  `peek_synopsis_batch`, while cold leaves also fetch the adjacent
-  `Synopsis = 0x02`, which FoundationDB coalesces with the counter into one
-  range read.
+  `peek_synopsis_batch`, while cold leaves also fetch their `Synopsis` in
+  the same batch.
 - Cold synopses decode via `PartitionSynopsis::decode_raw` and batch-install into
   `PartitionCache` when caching is enabled.
 - Stale synopsis misses and filtered level-1 roots (resolved after round-#1

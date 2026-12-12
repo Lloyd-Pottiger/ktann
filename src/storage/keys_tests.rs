@@ -9,10 +9,10 @@ use crate::api::{DataType, ErrorKind, IndexName, LogicalIndexId, PartitionKey, V
 use crate::storage::keys::{
     LogicalKey, MAX_RECORD_ID_BYTES, MAX_STRING_BYTES, MAX_TREE_KEY_BYTES, TreeKey,
     build_state_key, centroid_key, child_entry_key, decode_key, header_key, index_id_allocator_key,
-    index_range, leaf_center_key, leaf_counter_key, leaf_entry_key, location_key,
-    maintenance_hint_bucket, maintenance_hint_bucket_range, maintenance_hint_key,
-    maintenance_hint_range, manifest_key, name_directory_key, partition_range, payload_key,
-    record_key, synopsis_key, tree_manifest_key,
+    index_range, leaf_center_key, leaf_counter_key, leaf_counter_precedes, leaf_counter_range,
+    leaf_entry_key, location_key, maintenance_hint_bucket, maintenance_hint_bucket_range,
+    maintenance_hint_key, maintenance_hint_range, manifest_key, name_directory_key,
+    partition_range, payload_key, record_key, synopsis_key, tree_manifest_key,
 };
 use bytes::Bytes;
 
@@ -146,8 +146,10 @@ fn partition_family_golden_bytes() {
     };
 
     assert_eq!(header_key(id(1), &tree_key, pk(1)), expected(&[0x00]));
-    // The Leaf Counter sorts immediately after its Header.
-    assert_eq!(leaf_counter_key(id(1), &tree_key, pk(1)), expected(&[0x01]));
+    // Leaf Counters form their own dense family `0x02` outside partition bodies.
+    let mut counter = b"\x01\x00\x00\x00\x00\x00\x00\x00\x01\x02\x61\x00\x00".to_vec();
+    counter.extend_from_slice(partition);
+    assert_eq!(leaf_counter_key(id(1), &tree_key, pk(1)), counter);
     assert_eq!(
         decode_key(
             &types,
@@ -160,7 +162,9 @@ fn partition_family_golden_bytes() {
             partition: pk(1),
         }
     );
-    assert!(is_corrupt(&types, &expected(&[0x01, 0x00])));
+    assert!(is_corrupt(&types, &[counter.as_slice(), &[0x00]].concat()));
+    // The retired partition subkind 0x01 must fail closed.
+    assert!(is_corrupt(&types, &expected(&[0x01])));
     assert_eq!(synopsis_key(id(1), &tree_key, pk(1)), expected(&[0x02]));
     assert_eq!(leaf_center_key(id(1), &tree_key, pk(1)), expected(&[0x03]));
     // A trailing byte after a fixed subkind is not a key.
@@ -178,7 +182,24 @@ fn partition_family_golden_bytes() {
     assert!(is_corrupt(&types, &expected(&[0x09])));
     let range = partition_range(id(1), &tree_key, pk(1));
     assert!(range.start() <= header_key(id(1), &tree_key, pk(1)).as_slice());
-    assert!(leaf_counter_key(id(1), &tree_key, pk(1)).as_slice() < range.end());
+    assert!(counter.as_slice() < range.start());
+    let counters = leaf_counter_range(id(1));
+    assert!(counters.start() <= counter.as_slice() && counter.as_slice() < counters.end());
+
+    // A counter merges into the partition walk at or before its own partition.
+    let header = |partition| header_key(id(1), &tree_key, pk(partition));
+    let leaf_counter = |partition| leaf_counter_key(id(1), &tree_key, pk(partition));
+    assert!(leaf_counter_precedes(&leaf_counter(1), &header(1)));
+    assert!(leaf_counter_precedes(&leaf_counter(1), &header(2)));
+    assert!(!leaf_counter_precedes(&leaf_counter(2), &header(1)));
+    assert!(!leaf_counter_precedes(
+        &leaf_counter(1),
+        &tree_manifest_key(id(1), &tree_key)
+    ));
+    assert!(leaf_counter_precedes(
+        &leaf_counter(1),
+        &maintenance_hint_key(id(1), &tree_key, pk(1))
+    ));
 }
 
 // ---------------------------------------------------------------------------

@@ -147,13 +147,13 @@ fn flush_synopses(cache: &PartitionCache, pending: &mut Vec<CachedSynopsisInstal
 }
 
 /// Fetches snapshot-consistent metadata (`Header` with, for a possible leaf,
-/// its adjacent `LeafCounter`, plus `Synopsis` as needed) for a funded wave of
+/// its `LeafCounter`, plus `Synopsis` as needed) for a funded wave of
 /// 1..=`PARTITION_METADATA_BATCH` entries in at most two KV rounds.
 ///
 /// - Entries the referencing edge proves are leaves (`entry.is_leaf()`) read
 ///   their `LeafCounter` only ([`LeafCounter::visit_view`]): a leaf's
 ///   structure never affects its visit. Roots, whose level is unknown before
-///   reading, read `(Header, LeafCounter)` as one adjacent pair; entries
+///   reading, read the `(Header, LeafCounter)` pair; entries
 ///   proven internal read `Header` only.
 /// - Non-root leaves whose predicate references at least one synopsis-tracked
 ///   field (`CompiledPredicate::uses_synopsis()`) probe

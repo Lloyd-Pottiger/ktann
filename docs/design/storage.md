@@ -148,9 +148,9 @@ without a second escaping pass.
 | `0x01 / 0x01` `RecordGroup` | `0x00` `Record` | `[escaped_id][0x00]` | Source `VectorRecord` |
 | `0x01 / 0x01` `RecordGroup` | `0x01` `Location` | `[escaped_id][0x01]` | Authoritative `RecordLocation` (adjacent to `Record`) |
 | `0x01 / 0x01` `RecordGroup` | `0x02` `Payload` | `[escaped_id][0x02]` | Optional `OpaquePayload` |
-| `0x01 / 0x03` `TreeManifest` | — | `[tree_key]` | Per-tree directory entry & Partition Key allocator (`0x02` unused) |
+| `0x01 / 0x02` `LeafCounter` | — | `[tree_key][pk: u64 BE]` | Level-1 exact entry count and cache epoch, updated by commutative adds; a dense family outside partition bodies so per-leaf search reads stay block-cache resident even when adds leave operands across LSM levels |
+| `0x01 / 0x03` `TreeManifest` | — | `[tree_key]` | Per-tree directory entry & Partition Key allocator |
 | `0x01 / 0x04` `Partition` | `0x00` `Header` | `[tree_key][pk: u64 BE][0x00]` | Partition structure (level, advisory `parent_hint`, inline transition); internal partitions also hold count, cache epoch, and graph/digest metadata |
-| `0x01 / 0x04` `Partition` | `0x01` `LeafCounter` | `[tree_key][pk: u64 BE][0x01]` | Level-1 exact entry count and cache epoch, updated by commutative adds |
 | `0x01 / 0x04` `Partition` | `0x02` `Synopsis` | `[tree_key][pk: u64 BE][0x02]` | `PartitionSynopsis` (only when schema has tracked non-TK fields) |
 | `0x01 / 0x04` `Partition` | `0x03` `LeafCenter` | `[tree_key][pk: u64 BE][0x03]` | Immutable leaf encoding center (exists **iff** `level == 1`); sorts directly before the leaf's entries so one range read returns a whole leaf body |
 | `0x01 / 0x04` `Partition` | `0x04` `LeafEntry` | `[tree_key][pk: u64 BE][0x04][escaped_id]` | Searchable leaf entry (non-Tree-Key fields + center-relative RaBitQ code; ID in key) |
@@ -229,8 +229,9 @@ Key structural invariants on serving values:
   splits or merges.
 - **Structure and Leaf Counter**: `Header` holds partition structure and is
   written only by Structure Maintenance, Bulk Build, and tree creation. A
-  level-1 partition's exact count and cache epoch live in its adjacent
-  `LeafCounter`, which exists if and only if `Header` is level 1; an internal
+  level-1 partition's exact count and cache epoch live in its `LeafCounter`
+  (outside the partition prefix, so retiring a leaf deletes it explicitly),
+  which exists if and only if `Header` is level 1; an internal
   `Header` carries its own count and epoch. A partition view composes both
   keys, and a missing or stray `LeafCounter` is `Corruption`. Membership
   changes update a `LeafCounter` only with one 17-byte little-endian `Add`

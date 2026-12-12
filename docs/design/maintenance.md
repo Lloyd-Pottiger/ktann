@@ -187,7 +187,8 @@ When `split::advance_observed` observes an over-maximum `Ready` leaf
      `ChildDelta(P, new_epoch) = { added: [left, right], removed: [L] }` (plus
      rolling-window expiry delete), updates `MaintenanceHint(P)` on actionable
      or graph-drift boundary crossings, and retires `L` via `TransactionalClear`
-     (`txn.apply` + `txn.clear_range(partition_prefix(L))`) or `PointDeletes`
+     (`txn.apply` + `txn.clear_range(partition_prefix(L))`, plus a point delete
+     of `LeafCounter(L)`, which lives outside the prefix) or `PointDeletes`
      (`Header(L)`, `LeafCounter(L)`, optional `Synopsis(L)`, `LeafCenter(L)`,
      and all `LeafEntry(L, id)`).
    - **Root (`L == PartitionKey(1)`)**: promotes `ROOT` in place from level 1 to

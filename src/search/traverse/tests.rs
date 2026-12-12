@@ -1291,7 +1291,7 @@ async fn multi_tree_root_batching_coalesces_scans_and_respects_draining_budget()
 #[tokio::test]
 async fn receiving_split_leaves_batch_counters_and_prune_with_their_synopses() {
     // 1. Beam batching: mixed ReceivingSplit, Ready, and non-root DrainingSplit
-    //    leaves read their Header and adjacent Leaf Counter together.
+    //    leaves read their Header and Leaf Counter together.
     let mut beam = Fixture::graphless();
     let tree = beam.tree(1);
     beam.header(&tree, 1, 2, 4, PartitionState::Ready);
@@ -2129,7 +2129,7 @@ async fn synopsis_cache_hit_stale_epoch_and_cold_fdb_coalescing_parity() {
     };
 
     // 1. Uncached cold baseline: after the root view batch, each edge-proven
-    //    leaf reads (LeafCounter, Synopsis) adjacently for FDB coalescing.
+    //    leaf reads (LeafCounter, Synopsis) in one batch.
     let (uncached, uncached_raw) = run_pass(&f, &tree, &pred, &PartitionCache::new(0)).await;
     assert_eq!(candidate_ids(&uncached), vec![b"r3".as_slice(), b"r5"]);
     assert_eq!(uncached.visited_partitions(), 5);
