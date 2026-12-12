@@ -163,8 +163,10 @@ a loaded leaf body: decoding and validation remain required even for entries
 rejected by the predicate.
 
 There is no separate Leaf Entry scan budget; admitted partition sizes determine
-scan work. Selective predicates may require visiting many partitions within the
-Search Budget; exact reranking still loads original vectors as defined in
+scan work. Selective predicates accumulate concave effective-leaf credit and
+may visit additional partitions within the Search Budget
+([Search](search.md#61-snapshot-and-traversal-order)); exact reranking still
+loads original vectors as defined in
 [Search](search.md#63-candidate-selection).
 
 ## 7. Implementation and validation

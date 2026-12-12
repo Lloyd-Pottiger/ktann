@@ -52,7 +52,7 @@ use super::{CoopBudget, beam_width};
 mod frontier;
 mod partition;
 
-use frontier::{BatchKind, Frontier, FrontierEntry, HnswFallbackParent};
+use frontier::{BatchKind, Frontier, FrontierEntry, HnswFallbackParent, leaf_credit};
 use partition::{PrefetchedMetadata, PrefetchedSynopsis, PreparedVisit};
 
 /// Bounds metadata prefetch; adapters independently chunk point reads.
@@ -105,37 +105,56 @@ enum SidecarState {
     FollowupSynopsis(Option<Bytes>),
 }
 
-/// Reusable per-tree queued leaf counts for `EffectiveLeaves` sub-batches,
-/// sized to the enumerated tree count (`touched` keeps `clear` O(touched)).
-struct SubBatchLeafCounts {
-    counts: Vec<u32>,
+/// Reusable per-tree queued credit and wave-start `MayMatch` estimates for
+/// `EffectiveLeaves` sub-batches, sized to the enumerated tree count
+/// (`touched` keeps `clear` O(touched) with zero per-wave allocation).
+struct SubBatchLeafCredits {
+    credits: Vec<u64>,
+    may_match_est: Vec<u64>,
     touched: Vec<u32>,
 }
 
-impl SubBatchLeafCounts {
+impl SubBatchLeafCredits {
     fn new(tree_count: usize) -> Self {
         Self {
-            counts: vec![0; tree_count],
+            credits: vec![0; tree_count],
+            may_match_est: vec![0; tree_count],
             touched: Vec::new(),
         }
     }
 
     fn clear(&mut self) {
         for tree in self.touched.drain(..) {
-            self.counts[tree as usize] = 0;
+            let idx = tree as usize;
+            self.credits[idx] = 0;
+            self.may_match_est[idx] = 0;
         }
     }
 
-    fn get(&self, tree: u32) -> u32 {
-        self.counts[tree as usize]
+    fn get(&self, tree: u32) -> u64 {
+        self.credits[tree as usize]
     }
 
-    fn increment(&mut self, tree: u32) {
-        let slot = &mut self.counts[tree as usize];
-        if *slot == 0 {
+    /// Returns this sub-batch's snapshotted per-`MayMatch`-leaf credit
+    /// estimate for `tree`, initializing it once from `init` before any
+    /// `prepare_visit` in this sub-batch advances `leaf_visits`.
+    fn may_match_estimate(&mut self, tree: u32, init: impl FnOnce() -> u64) -> u64 {
+        let idx = tree as usize;
+        if self.may_match_est[idx] == 0 {
+            if self.credits[idx] == 0 {
+                self.touched.push(tree);
+            }
+            self.may_match_est[idx] = init().max(1);
+        }
+        self.may_match_est[idx]
+    }
+
+    fn add(&mut self, tree: u32, delta: u64) {
+        let idx = tree as usize;
+        if self.credits[idx] == 0 && self.may_match_est[idx] == 0 {
             self.touched.push(tree);
         }
-        *slot = slot.saturating_add(1);
+        self.credits[idx] = self.credits[idx].saturating_add(delta);
     }
 }
 
@@ -563,7 +582,7 @@ struct Traversal<'obs> {
     /// Eligibility bitmap of the leaf being scanned (bit `i % 64` of word
     /// `i / 64` marks entry `i`).
     eligible_scratch: Vec<u64>,
-    sub_batch_counts: SubBatchLeafCounts,
+    sub_batch_credits: SubBatchLeafCredits,
     _on_leaf: LeafObserver<'obs>,
 }
 
@@ -582,7 +601,7 @@ impl Traversal<'_> {
             prefetched_root_header,
             prefetched_roots: VecDeque::new(),
             eligible_scratch: Vec::new(),
-            sub_batch_counts: SubBatchLeafCounts::new(trees.len()),
+            sub_batch_credits: SubBatchLeafCredits::new(trees.len()),
             _on_leaf: Default::default(),
         })
     }
@@ -971,13 +990,16 @@ impl Traversal<'_> {
             .peekable();
 
         // Validate, prune, and execute in deterministic order. Under
-        // `EffectiveLeaves` (`allow_early_stop`), sub-batch at each tree's
-        // remaining effective allowance so excess speculative leaves are never
-        // charged or body-scanned once a tree hits `leaf_beam`.
+        // `EffectiveLeaves` (`allow_early_stop`), sub-batch by estimated credit
+        // (exact credit for `AllMatch` leaves; wave-start observed credit per
+        // leaf for `MayMatch` leaves, clamped by `BODY_PREFETCH_BATCH`) so cold
+        // body scans execute in O(1) lockstep `batch_scan` waves without
+        // depending on cache warmth.
+        let min_leaf = context.manifest.config().min_leaf_partition_entries();
         let mut synopses_to_install = Vec::new();
         while metadata.peek().is_some() {
             let mut prepared = Vec::new();
-            self.sub_batch_counts.clear();
+            self.sub_batch_credits.clear();
             while let Some(&(slot, _)) = metadata.peek() {
                 let entry = entries[slot];
                 if allow_early_stop && self.frontier.is_tree_satisfied(entry.tree) {
@@ -986,8 +1008,9 @@ impl Traversal<'_> {
                 }
                 if allow_early_stop
                     && entry.is_leaf()
-                    && self.sub_batch_counts.get(entry.tree)
-                        >= self.frontier.remaining_effective_allowance(entry.tree)
+                    && (prepared.len() >= BODY_PREFETCH_BATCH
+                        || self.sub_batch_credits.get(entry.tree)
+                            >= self.frontier.remaining_effective_allowance(entry.tree))
                 {
                     break;
                 }
@@ -998,12 +1021,25 @@ impl Traversal<'_> {
                     coop.consume(256, &|| context.execution.checkpoint())
                         .await?;
                 }
+                let may_match_est = if allow_early_stop && entry.is_leaf() {
+                    self.sub_batch_credits.may_match_estimate(entry.tree, || {
+                        self.frontier.estimated_may_match_credit(entry.tree)
+                    })
+                } else {
+                    0
+                };
                 let prefetched = meta?;
                 if let Some(visit) =
                     self.prepare_visit(context, entry, prefetched, &mut synopses_to_install)?
                 {
                     if allow_early_stop && entry.is_leaf() {
-                        self.sub_batch_counts.increment(entry.tree);
+                        let est = if visit.predicate.is_none() {
+                            let n = visit.header.entry_count() as usize;
+                            leaf_credit(n, n, min_leaf)
+                        } else {
+                            may_match_est
+                        };
+                        self.sub_batch_credits.add(entry.tree, est);
                     }
                     prepared.push(visit);
                 }
@@ -1167,9 +1203,14 @@ impl Traversal<'_> {
         if eligible_count == 0 {
             return Ok(());
         }
-        // Count exact eligibility, not admission to the bounded rough pool.
-        // A far leaf with matches still satisfies one unit of search effort.
-        self.frontier.record_effective_leaf(leaf_ref.tree);
+        // Award deterministic concave fixed-point credit based on exact
+        // predicate eligibility, before rough candidate screening.
+        let credit = leaf_credit(
+            eligible_count,
+            entry_count,
+            context.manifest.config().min_leaf_partition_entries(),
+        );
+        self.frontier.record_effective_leaf(leaf_ref.tree, credit);
         let eligible = (eligible_count < entry_count).then_some(self.eligible_scratch.as_slice());
         self.candidates
             .push_leaf(leaf, context.query, eligible, leaf_ref, coop, &|| {

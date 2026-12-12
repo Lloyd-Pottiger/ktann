@@ -41,7 +41,7 @@ use super::{
 
 const DIMENSION: usize = 2;
 /// Leaf beam for traversal fixtures; equals the runtime default.
-const LEAF_BEAM: u32 = 384;
+const LEAF_BEAM: u32 = 192;
 const SEED: [u8; 32] = [9; 32];
 /// The test query: at the L2 origin a stored vector's distance is its squared
 /// norm, so well-separated norms give a known deterministic candidate set.
@@ -50,7 +50,7 @@ const GRAPH_ROUTING_MODES: [RoutingMode; 2] = [RoutingMode::Exact, RoutingMode::
 const DEFAULT_CACHE_BYTES: u64 = 1 << 20;
 const DEFAULT_WORKING_BYTES: usize = 256 << 20;
 
-fn graphless_manifest() -> IndexManifest {
+fn graphless_manifest_with_leaf_bounds(min_leaf: u32, max_leaf: u32) -> IndexManifest {
     let fields = vec![
         FieldSchema::new("k", DataType::I64).expect("valid field"),
         FieldSchema::new("x", DataType::I64).expect("valid field"),
@@ -58,11 +58,20 @@ fn graphless_manifest() -> IndexManifest {
     let config = IndexConfig::new(DIMENSION, Metric::L2)
         .expect("valid config")
         .without_local_graph()
+        .with_leaf_partition_entries(min_leaf, max_leaf)
+        .expect("valid leaf bounds")
         .with_fields(fields)
         .expect("valid fields")
         .with_tree_key_fields(vec![FieldId(0)])
         .expect("valid tree key fields");
     IndexManifest::new(IndexLifecycle::Active, id(1), config, SEED).expect("valid manifest")
+}
+
+fn graphless_manifest() -> IndexManifest {
+    // Fixture leaf helpers populate 1-entry leaves; set min_leaf = 1 so full
+    // synthetic leaves earn 1.0 credit, while dedicated fractional-credit tests
+    // use `graphless_manifest_with_leaf_bounds(64, 512)`.
+    graphless_manifest_with_leaf_bounds(1, 2)
 }
 
 fn local_graph_manifest() -> IndexManifest {
@@ -202,6 +211,10 @@ impl Fixture {
 
     fn graphless() -> Self {
         Self::with_manifest(graphless_manifest())
+    }
+
+    fn graphless_with_leaf_bounds(min_leaf: u32, max_leaf: u32) -> Self {
+        Self::with_manifest(graphless_manifest_with_leaf_bounds(min_leaf, max_leaf))
     }
 
     fn local_graph() -> Self {
@@ -1771,15 +1784,16 @@ async fn effective_leaves_allowance_refill_and_parent_resumption() {
         assert!(!res.partition_budget_exhausted());
     }
 
-    // 2. Refill visits only the remaining effective-leaf allowance (leaf 2 misses, 3 & 4 hit;
-    //    leaf 5 is never visited even under generous visit budgets).
+    // 2. Refill visits only the remaining effective-leaf allowance for AllMatch
+    //    leaves (leaf 2 misses, 3 & 4 hit; AllMatch leaf 5 is never visited
+    //    even under generous visit budgets).
     {
         let mut f = Fixture::graphless();
         let tree = f.tree(1);
         f.header(&tree, 1, 2, 4, PartitionState::Ready);
-        for leaf in 2..=5_u64 {
-            let val = if leaf == 2 { 0 } else { 100 };
-            f.child_leaf_may(&tree, 1, leaf, &format!("r{leaf}"), val, leaf as f32);
+        f.child_leaf_may(&tree, 1, 2, "r2", 0, 2.0);
+        for leaf in 3..=5_u64 {
+            f.child_leaf_syn(&tree, 1, leaf, &format!("r{leaf}"), 100, leaf as f32);
         }
         let trees = [tree];
         for visits in [4, 10] {
@@ -1865,12 +1879,20 @@ async fn effective_leaves_wave_floor_anti_starvation_and_level_three_expansion()
         assert_eq!(out.visited_leaf_entries(), 80);
         assert!(!out.partition_budget_exhausted());
         // After the root view batch, the leaf waves finish in at most two
-        // metadata batches.
+        // metadata batches AND at most two leaf body batch_scans (no geometric
+        // 40 -> 20 -> 10 -> 5 -> ... collapse).
         assert_eq!(raw.batch_sizes[0], 2, "root view batch");
         assert!(
             raw.batch_sizes.len() <= 3,
             "adaptive wave floor finishes in <= 2 leaf metadata batches, got {:?}",
             raw.batch_sizes
+        );
+        // Root body scan + Wave 1 (40 leaves) + Wave 2 (40 leaves) => <= 2 leaf
+        // body batch_scans (excluding single-leg root scan if recorded via scan).
+        assert!(
+            raw.batch_scan_sizes.len() <= 2,
+            "MayMatch sub-batching must finish in <= 2 body batch_scans, got {:?}",
+            raw.batch_scan_sizes
         );
     }
 
@@ -1917,6 +1939,247 @@ async fn effective_leaves_wave_floor_anti_starvation_and_level_three_expansion()
         assert_eq!(out.visited_partitions(), 10);
         assert!(!out.partition_budget_exhausted());
     }
+}
+
+#[tokio::test]
+async fn may_match_refill_waves_batch_body_scans_in_constant_rounds_and_match_warm_cache() {
+    // 10% match density across 64-entry leaves (6 matching entries / 64) under
+    // min_leaf=64 earns ~501/1024 (~0.49) credit per leaf, so beam=20 needs ~41
+    // leaves. Wave 1 visits 20 leaves; Wave 2 must scan the remaining ~21
+    // MayMatch leaves in ONE lockstep body batch_scan rather than a geometric
+    // tail, and warm vs cold results must be bit-identical.
+    let mut f = Fixture::graphless_with_leaf_bounds(64, 512);
+    let tree = f.tree(1);
+    let leaf_count = 60_u64;
+    f.header(&tree, 1, 2, leaf_count as u32, PartitionState::Ready);
+    for i in 0..leaf_count {
+        let leaf = 2 + i;
+        let dist = (i + 1) as f32;
+        f.child(&tree, 1, leaf, [dist, 0.0]);
+        f.header(&tree, leaf, 1, 64, PartitionState::Ready);
+        f.synopsis(&tree, leaf, &[0, 200]);
+        for j in 0..64_u32 {
+            let val = if j < 6 { 100 } else { 0 };
+            f.entry(
+                &tree,
+                leaf,
+                &format!("l{leaf}_e{j}"),
+                val,
+                [dist, j as f32 * 0.01],
+            );
+        }
+    }
+
+    let pred = f.eq_x(100);
+    let cache = PartitionCache::new(16 << 20);
+    let (cold, cold_raw) = f
+        .query(std::slice::from_ref(&tree), 200, 20)
+        .pred(&pred)
+        .cache(&cache)
+        .run()
+        .await;
+    let cold = cold.unwrap();
+    let (warm, warm_raw) = f
+        .query(std::slice::from_ref(&tree), 200, 20)
+        .pred(&pred)
+        .cache(&cache)
+        .run()
+        .await;
+    let warm = warm.unwrap();
+
+    assert!(
+        (36..55).contains(&cold.visited_partitions()),
+        "10% density with beam=20 should expand past 20 leaves without scanning all 60, got {}",
+        cold.visited_partitions()
+    );
+    assert!(
+        cold_raw.batch_scan_sizes.len() <= 3,
+        "MayMatch refill waves must complete in O(1) body batch_scans, got {:?}",
+        cold_raw.batch_scan_sizes
+    );
+    assert!(warm_raw.batch_scan_sizes.is_empty());
+    assert_eq!(cold.visited_partitions(), warm.visited_partitions());
+    assert_eq!(cold.visited_leaf_entries(), warm.visited_leaf_entries());
+    assert_eq!(candidate_ids(&cold), candidate_ids(&warm));
+}
+
+#[tokio::test]
+async fn receiving_split_single_entry_leaf_does_not_claim_full_leaf_credit() {
+    // Under default min_leaf=64, a 1-entry ReceivingSplit target earns only
+    // ~279/1024 credit even when its single entry matches. With beam=1,
+    // traversal must not stop after the 1-entry split target and must continue
+    // to the next matching Ready leaf.
+    let mut f = Fixture::graphless_with_leaf_bounds(64, 512);
+    let tree = f.tree(1);
+    f.header(&tree, 1, 2, 2, PartitionState::Ready);
+
+    // Leaf 2: 1-entry ReceivingSplit target (dist=1.0) with 1 matching entry.
+    f.child(&tree, 1, 2, [1.0, 0.0]);
+    f.header_transition(
+        &tree,
+        2,
+        1,
+        1,
+        0,
+        PartitionTransition::ReceivingSplit { source: pk(99) },
+    );
+    f.synopsis(&tree, 2, &[100]);
+    f.entry(&tree, 2, "split_hit", 100, [1.0, 0.0]);
+
+    // Leaf 3: full 64-entry Ready leaf (dist=2.0) with all entries matching.
+    f.child(&tree, 1, 3, [2.0, 0.0]);
+    f.header(&tree, 3, 1, 64, PartitionState::Ready);
+    f.synopsis(&tree, 3, &[100]);
+    for j in 0..64_u32 {
+        f.entry(&tree, 3, &format!("ready_{j}"), 100, [2.0, j as f32 * 0.01]);
+    }
+
+    let pred = f.eq_x(100);
+    let out = f.query(&[tree], 10, 1).pred(&pred).ok().await;
+    let ids = candidate_ids(&out);
+    assert!(ids.contains(&b"split_hit".to_vec()));
+    assert!(ids.contains(&b"ready_0".to_vec()));
+    assert_eq!(out.visited_partitions(), 3);
+    assert!(!out.partition_budget_exhausted());
+}
+
+#[tokio::test]
+async fn fractional_credit_anti_starvation_expands_sibling_branch_under_low_match_density() {
+    // Parent 2 (dist=1.0) holds 20 far leaves where each 64-entry leaf has only
+    // 1 matching entry (~279/1024 credit, wasting ~745/1024 per leaf). With
+    // beam=2 (target_credit=2048), Wave 1 (2 leaves) + Wave 2 (2 leaves, capped
+    // at leaf_beam while sibling parent 3 remains unexpanded) waste 2980 >= 2048
+    // and trigger anti-starvation on Wave 3 to expand sibling parent 3
+    // (dist=20.0) well before draining parent 2's remaining 16 leaves.
+    let mut f = Fixture::graphless_with_leaf_bounds(64, 512);
+    let tree = f.tree(1);
+    f.header(&tree, 1, 3, 2, PartitionState::Ready);
+
+    f.child(&tree, 1, 2, [1.0, 0.0]);
+    f.header(&tree, 2, 2, 20, PartitionState::Ready);
+    for i in 0..20_u64 {
+        let leaf = 10 + i;
+        let dist = 1.0 + i as f32;
+        f.child(&tree, 2, leaf, [dist, 0.0]);
+        f.header(&tree, leaf, 1, 64, PartitionState::Ready);
+        f.synopsis(&tree, leaf, &[0, 200]);
+        for j in 0..64_u32 {
+            let val = if j == 0 { 100 } else { 0 };
+            f.entry(&tree, leaf, &format!("p2_l{i}_e{j}"), val, [dist, j as f32]);
+        }
+    }
+
+    f.child(&tree, 1, 3, [20.0, 0.0]);
+    f.header(&tree, 3, 2, 1, PartitionState::Ready);
+    // Parent 3's centroid (20.0) is farther than parent 2's remaining leaves
+    // (5.0..20.0), so only anti-starvation can expand it; once expanded, its
+    // child leaf (2.5) sorts ahead of parent 2's remaining leaves.
+    f.child(&tree, 3, 100, [2.5, 0.0]);
+    f.header(&tree, 100, 1, 64, PartitionState::Ready);
+    f.synopsis(&tree, 100, &[100]);
+    for j in 0..64_u32 {
+        f.entry(
+            &tree,
+            100,
+            &format!("p3_hit_{j}"),
+            100,
+            [0.5, j as f32 * 0.001],
+        );
+    }
+
+    let pred = f.eq_x(100);
+    // 1(root) + 1(p2) + 4(p2 leaves) + 1(p3) + 1(p3 leaf) = 8 visits, well
+    // below draining parent 2's 20 low-density leaves.
+    let out = f.query(&[tree], 10, 2).pred(&pred).ok().await;
+    assert!(
+        candidate_ids(&out).contains(&b"p3_hit_0".to_vec()),
+        "anti-starvation must expand sibling parent 3 when 1-match leaves dominate parent 2"
+    );
+    assert_eq!(out.visited_partitions(), 8);
+    assert!(!out.partition_budget_exhausted());
+}
+
+#[tokio::test]
+async fn multi_tree_filtered_fanout_under_heterogeneous_selectivities_is_fair_and_cache_invariant()
+{
+    // Tree A has 100%-matching 64-entry leaves (finishes in Wave 1 at beam=2);
+    // Tree B has 1/64-matching leaves (~0.27 credit/leaf) and continues across
+    // refill waves without being starved by Tree A or causing Tree A to
+    // over-scan past beam=2.
+    let mut f = Fixture::graphless_with_leaf_bounds(64, 512);
+    let (tree_a, tree_b) = (f.tree(1), f.tree(2));
+
+    f.header(&tree_a, 1, 2, 6, PartitionState::Ready);
+    for i in 0..6_u64 {
+        let leaf = 2 + i;
+        let dist = 1.0 + i as f32;
+        f.child(&tree_a, 1, leaf, [dist, 0.0]);
+        f.header(&tree_a, leaf, 1, 64, PartitionState::Ready);
+        f.synopsis(&tree_a, leaf, &[100]);
+        for j in 0..64_u32 {
+            f.entry(
+                &tree_a,
+                leaf,
+                &format!("a_l{i}_e{j}"),
+                100,
+                [dist, j as f32 * 0.01],
+            );
+        }
+    }
+
+    f.header(&tree_b, 1, 2, 10, PartitionState::Ready);
+    for i in 0..10_u64 {
+        let leaf = 2 + i;
+        let dist = 1.0 + i as f32;
+        f.child(&tree_b, 1, leaf, [dist, 0.0]);
+        f.header(&tree_b, leaf, 1, 64, PartitionState::Ready);
+        f.synopsis(&tree_b, leaf, &[0, 200]);
+        for j in 0..64_u32 {
+            let val = if j == 0 { 100 } else { 0 };
+            f.entry(
+                &tree_b,
+                leaf,
+                &format!("b_l{i}_e{j}"),
+                val,
+                [dist, j as f32 * 0.01],
+            );
+        }
+    }
+
+    let pred = f.eq_x(100);
+    let cache = PartitionCache::new(16 << 20);
+    let trees = [tree_a, tree_b];
+    let (cold, _) = f
+        .query(&trees, 64, 2)
+        .pred(&pred)
+        .rerank_cap(256)
+        .cache(&cache)
+        .run()
+        .await;
+    let cold = cold.unwrap();
+    let (warm, warm_raw) = f
+        .query(&trees, 64, 2)
+        .pred(&pred)
+        .rerank_cap(256)
+        .cache(&cache)
+        .run()
+        .await;
+    let warm = warm.unwrap();
+
+    let ids = candidate_ids(&cold);
+    // Tree A stops at beam=2 (leaves 0 and 1 only; leaf 2 never visited).
+    assert!(ids.contains(&b"a_l0_e0".to_vec()));
+    assert!(ids.contains(&b"a_l1_e0".to_vec()));
+    assert!(!ids.contains(&b"a_l2_e0".to_vec()));
+    // Tree B expands across refill waves (8 leaves * 279 = 2232 >= 2048):
+    // 2 roots + 2 Tree-A leaves + 8 Tree-B leaves = 12 partitions.
+    assert!(ids.contains(&b"b_l7_e0".to_vec()));
+    assert_eq!(cold.visited_partitions(), 12);
+    assert!(!cold.partition_budget_exhausted());
+    assert!(warm_raw.batch_scan_sizes.is_empty());
+    assert_eq!(cold.visited_partitions(), warm.visited_partitions());
+    assert_eq!(cold.visited_leaf_entries(), warm.visited_leaf_entries());
+    assert_eq!(ids, candidate_ids(&warm));
 }
 
 #[tokio::test]
@@ -2480,7 +2743,7 @@ async fn lazy_hnsw_three_level_root_fallback_avoids_starvation() {
     assert!(!out.partition_budget_exhausted());
     assert_eq!(
         out.visited_partitions(),
-        18,
+        16,
         "Root fallback must expand pk=11 before draining all 40 leaves under pk=10"
     );
 }
