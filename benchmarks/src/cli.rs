@@ -766,11 +766,16 @@ pub(crate) fn boot_foundationdb() -> foundationdb::api::NetworkAutoStop {
     unsafe { foundationdb::boot() }
 }
 
-/// Returns the linked client and connected server versions used by this run.
+/// Returns the linked client version and the connected servers' versions and
+/// storage engine used by this run.
+///
+/// Rejects the `memory` storage engine: it is not the engine KTANN targets,
+/// and a store that fills its fixed memory cap throttles every read and write
+/// to a standstill instead of failing.
 #[cfg(feature = "foundationdb")]
 pub(crate) fn foundationdb_runtime_identity() -> Result<String, String> {
     let client = foundationdb_client_version();
-    let server = Command::new("fdbcli")
+    let (server, engine) = Command::new("fdbcli")
         .args(["--exec", "status json"])
         .output()
         .ok()
@@ -785,13 +790,26 @@ pub(crate) fn foundationdb_runtime_identity() -> Result<String, String> {
                 .collect();
             versions.sort();
             versions.dedup();
-            (!versions.is_empty()).then(|| versions.join(","))
+            let engine = status
+                .pointer("/cluster/configuration/storage_engine")?
+                .as_str()?
+                .to_owned();
+            (!versions.is_empty()).then(|| (versions.join(","), engine))
         })
         .ok_or_else(|| {
-            "read FoundationDB server version with `fdbcli --exec status json`".to_owned()
+            "read FoundationDB server version and storage engine with `fdbcli --exec status json`"
+                .to_owned()
         })?;
+    if engine == "memory" {
+        return Err(
+            "FoundationDB uses the `memory` storage engine; benchmarks require a disk-backed \
+             engine (run `.github/scripts/setup-foundationdb.sh server` or \
+             `fdbcli --exec 'configure ssd-redwood-1 storage_migration_type=aggressive'`)"
+                .to_owned(),
+        );
+    }
     Ok(format!(
-        "foundationdb-client={client}; foundationdb-server={server}; api=730"
+        "foundationdb-client={client}; foundationdb-server={server}; storage-engine={engine}; api=730"
     ))
 }
 
