@@ -16,8 +16,8 @@
 //! split state machine (ADR 0014) that `routing` routes through; `merge` drives
 //! the bounded reselect-then-drain merge state machine (ADR 0008), extending
 //! the same rules to `Merging`. `graph` drives decoupled asynchronous
-//! single-partition graph builds, drift rebuilds, pre-`Ready` target builds,
-//! and below-threshold stale-graph drops.
+//! single-partition graph builds (including for newly promoted split
+//! targets), drift rebuilds, and below-threshold stale-graph drops.
 
 pub(crate) mod drain;
 #[cfg(feature = "test-support")]

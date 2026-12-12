@@ -133,8 +133,8 @@ searchable.
 Persistent headers carry no wall-clock timestamps and recovery never depends on
 synchronized clocks across hosts. Instead, `FixupQueue` maintains one bounded
 per-partition tracking map (capped at `fixup_queue_capacity`) whose entries are
-either locally owned or an observed `(state, entry_count,
-built_target_graphs: u8)` snapshot of an externally rediscovered
+either locally owned or an observed `(state, entry_count)` snapshot of an
+externally rediscovered
 `DrainingSplit` or `Merging` partition (discovered via hint scan and not
 locally owned). When the map is full, a new entry evicts the least recently
 touched entry of the first non-empty class: stale observations (`now >=
@@ -143,16 +143,13 @@ new locally owned entry is always recorded, so remote observations never cost
 local ownership; a new observation never evicts a fresh one and is otherwise
 dropped, so fresh observations deterministically reach takeover:
 
-- **First external sight**: record `(state, entry_count, built_target_graphs)`
-  and defer with zero write locks for a jittered `[interval, 1.25 * interval]`
-  probe wait (`RuntimeConfig::with_recovery_probe_interval`, default `500 ms`
-  for level 1, scaled `4x` = `2 s` for internal levels `> 1`, capped at `30 s`).
-  For internal `DrainingSplit` with `entry_count == 0` on Local Graph Indexes,
-  `built_target_graphs` counts how many of `{left, right}` already published
-  `graph_epoch > 0` so active pre-`Ready` target graph builds are not interrupted.
+- **First external sight**: record `(state, entry_count)` and defer with zero
+  write locks for a jittered `[interval, 1.25 * interval]` probe wait
+  (`RuntimeConfig::with_recovery_probe_interval`, default `500 ms` for level 1,
+  scaled `4x` = `2 s` for internal levels `> 1`, capped at `30 s`).
 - **Re-probe after interval (read-only snapshot)**: if the partition settled or
-  disappeared, retire with zero conflicts; if `entry_count` decreased, `state`
-  changed, or `built_target_graphs` increased, an active remote writer is making
+  disappeared, retire with zero conflicts; if `entry_count` decreased or `state`
+  changed, an active remote writer is making
   progress — update the snapshot and re-defer; if unchanged after the full
   interval, the remote writer stalled or crashed — replace the observation
   with local ownership and take over immediately.

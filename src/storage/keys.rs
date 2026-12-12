@@ -886,12 +886,23 @@ pub(crate) fn encode_partition_meta_keys_slab(
     Ok(encoded)
 }
 
-/// Validates one raw `GraphChunk` key against its range prefix and returns the
-/// big-endian `u32` chunk ordinal without allocating a [`LogicalKey`].
-pub(crate) fn parse_raw_graph_chunk_key(prefix: &[u8], raw_key: &[u8]) -> Result<u32> {
-    let suffix = raw_key.strip_prefix(prefix).ok_or_else(corrupt)?;
-    let bytes: [u8; 4] = suffix.try_into().map_err(|_| corrupt())?;
-    Ok(u32::from_be_bytes(bytes))
+/// Classifies one raw key from a [`graph_record_range`] scan whose inclusive
+/// start is `descriptor_key`, without allocating a [`LogicalKey`]: `None` for
+/// the `GraphDescriptor`, or the big-endian `u32` `GraphChunk` ordinal.
+pub(crate) fn parse_raw_graph_record_key(
+    descriptor_key: &[u8],
+    raw_key: &[u8],
+) -> Result<Option<u32>> {
+    if raw_key == descriptor_key {
+        return Ok(None);
+    }
+    let partition = descriptor_key
+        .strip_suffix(&[SUB_GRAPH_DESCRIPTOR])
+        .ok_or_else(corrupt)?;
+    match raw_key.strip_prefix(partition).ok_or_else(corrupt)? {
+        &[SUB_GRAPH_CHUNK, a, b, c, d] => Ok(Some(u32::from_be_bytes([a, b, c, d]))),
+        _ => Err(corrupt()),
+    }
 }
 
 /// Validates one raw `ChildDelta` key against its `SUB_CHILD_DELTA` prefix and
@@ -962,14 +973,20 @@ pub fn graph_chunk_key(
     bytes
 }
 
-/// Range containing only one partition's graph chunks.
+/// Range holding one partition's persisted graph: its `GraphDescriptor`
+/// (the inclusive start key) followed by its ordered `GraphChunk`s, so one
+/// scan reads a complete graph without a separate descriptor round trip.
 #[must_use]
-pub fn graph_chunk_range(
+pub fn graph_record_range(
     index: LogicalIndexId,
     tree_key: &TreeKey,
     partition: PartitionKey,
 ) -> KeyRange {
-    partition_subkind_range(index, tree_key, partition, SUB_GRAPH_CHUNK)
+    let chunks = partition_subkind_range(index, tree_key, partition, SUB_GRAPH_CHUNK);
+    KeyRange::new(
+        graph_descriptor_key(index, tree_key, partition),
+        chunks.end().to_vec(),
+    )
 }
 
 /// The Leaf Entry key for `id` in `partition`.

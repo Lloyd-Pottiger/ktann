@@ -53,9 +53,13 @@ cargo run --release -p ktann-benchmarks --bin ktann-bench -- \
 
 ### FoundationDB
 
-FoundationDB requires a reachable cluster, its native client library, and
-`fdbcli` on `PATH` (set `FDB_CLUSTER_FILE` when needed). The runner records the
-server version via `fdbcli --exec status json` and clears each worker's
+FoundationDB requires a reachable cluster on a disk-backed storage engine, its
+native client library, and `fdbcli` on `PATH` (set `FDB_CLUSTER_FILE` when
+needed). `.github/scripts/setup-foundationdb.sh server` installs a single-process
+`ssd-redwood-1` cluster. The runner records the server version and storage
+engine via `fdbcli --exec status json`, rejects the `memory` engine (a full
+store throttles every read and write to a standstill rather than failing), and
+clears each worker's
 process-unique Backend Namespace on exit (`blocking_resource_limit` applies only
 to RocksDB):
 

@@ -1254,7 +1254,8 @@ async fn case_graph_storage<H: BackendHarness>(harness: &H, ctx: &str) {
         backend.admission_budget(),
     );
     write.put(key.clone(), descriptor.clone()).await.unwrap();
-    let mut expected = Vec::new();
+    // One graph record scan yields the descriptor first, then ordered chunks.
+    let mut expected = vec![(key.clone(), descriptor.clone())];
     for (chunk, length) in [(0, GRAPH_CHUNK_BYTES), (1, 1)] {
         let key = LogicalKey::GraphChunk {
             index,
@@ -1275,7 +1276,7 @@ async fn case_graph_storage<H: BackendHarness>(harness: &H, ctx: &str) {
         stored == Some(descriptor),
         "case `{ctx}`: graph descriptor round-trips"
     );
-    let range = LogicalRange::graph_chunks(&manifest, &tree, partition).unwrap();
+    let range = LogicalRange::graph_records(&manifest, &tree, partition).unwrap();
     let mut cursor = None;
     let mut found = Vec::new();
     loop {
@@ -1300,6 +1301,6 @@ async fn case_graph_storage<H: BackendHarness>(harness: &H, ctx: &str) {
     }
     assert!(
         found == expected,
-        "case `{ctx}`: complete ordered graph chunks round-trip"
+        "case `{ctx}`: complete ordered graph records round-trip"
     );
 }

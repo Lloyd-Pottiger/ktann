@@ -404,16 +404,23 @@ required) and `Header::cache_epoch` govern cache reuse and loading:
     existing `Arc<InternalBody>` anchor and `Arc<Graph>` with zero `GraphChunk`
     reads and zero full-body copies, attaching only the updated overlay
     (`anchor_live` bitset + sorted `overlay_added` SoA) at `snap_epoch`.
-  - If `header.graph_epoch > cached.graph_epoch`: fetches only the new
-    `GraphDescriptor` + `GraphChunk`s (streamed via `ChunkAssembler`), compacts
+  - If `header.graph_epoch > cached.graph_epoch`: scans only the new graph
+    records (streamed via `ChunkAssembler`), compacts
     `InternalBody` from the cached body + deltas without scanning all
     `ChildEntry`s, aligns `graph.base_keys`, and attaches the new `Arc<Graph>`.
 - **Cold load (or delta gap `> CHILD_DELTA_WINDOW`)**:
   Scans `ChildEntry`s (asserting `child_digest` == `header.child_digest`). When
   `header.graph_epoch > 0` under `PartitionLocalHnsw` (or write HNSW routing),
-  pipelines `ChildEntry` and `GraphChunk` raw scans via `batch_scan_raw_validated`,
-  restores the flat-CSR graph (`restore_graph_from_bytes`), verifies descriptor
-  envelope, offline `base_keys` binding, XXH3-128 payload checksum, and
+  pipelines the `ChildEntry` scan and one graph record scan (the
+  `GraphDescriptor` key, which sorts immediately before the partition's
+  `GraphChunk`s, through the last chunk) via `batch_scan_raw_validated`, so no
+  point read precedes the first scan wave. Working memory is admitted before
+  the descriptor arrives from Header-derived bounds: the base graph holds at
+  most `min(16,386, entry_count + child_edits - graph_edits)` nodes, and its
+  payload at most the connectivity-`M` encoded bound for that count; a
+  descriptor exceeding either is `Corruption`. The load restores the flat-CSR
+  graph (`restore_graph_from_bytes`), verifies descriptor envelope, offline
+  `base_keys` binding, XXH3-128 payload checksum, and
   structural CSR invariants fail-closed (missing or corrupt graphs when
   `graph_epoch > 0` fail closed as `Corruption`), and aligns `graph.base_keys`
   against the scanned `InternalBody` in one `O(n)` merge (`base_to_anchor` +

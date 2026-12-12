@@ -704,26 +704,6 @@ async fn start_split<B: Backend>(
     Ok(Some(started))
 }
 
-/// Completes one drained split at `level`: builds eligible `ReceivingSplit`
-/// internal target graphs on Local Graph Indexes, then finalizes.
-async fn finish_split<B: Backend>(
-    backend: &B,
-    manifest: &IndexManifest,
-    tree_key: &TreeKey,
-    source: PartitionKey,
-    level: u32,
-    targets: [PartitionKey; 2],
-    ctx: StepContext<'_, B>,
-) -> Result<topology::FinalizeOutcome> {
-    if level > 1 && manifest.config().local_graph().is_some() {
-        for target in targets {
-            super::graph::build_target_before_finalize(backend, manifest, tree_key, target, ctx)
-                .await?;
-        }
-    }
-    complete_split_txn(backend, manifest, tree_key, source, ctx).await
-}
-
 /// Performs the next bounded split step for one partition, whatever durable
 /// state it is rediscovered in (Demand-Driven Maintenance), through the same
 /// steps as the Fixup dispatcher.
@@ -768,17 +748,7 @@ pub async fn advance<B: Backend>(
                     moved,
                     remaining: 0,
                     ..
-                } => match finish_split(
-                    backend,
-                    manifest,
-                    tree_key,
-                    partition,
-                    header.level(),
-                    [left, right],
-                    ctx,
-                )
-                .await?
-                {
+                } => match complete_split_txn(backend, manifest, tree_key, partition, ctx).await? {
                     topology::FinalizeOutcome::Finalized { parent, .. } => Ok(Advance::Completed {
                         left,
                         right,
@@ -879,17 +849,7 @@ pub(crate) async fn advance_observed<B: Backend>(
                 drain,
                 || super::fixup::split_followups(manifest.config(), left, right, None),
                 || async {
-                    match finish_split(
-                        backend,
-                        manifest,
-                        tree_key,
-                        partition,
-                        header.level(),
-                        [left, right],
-                        ctx,
-                    )
-                    .await?
-                    {
+                    match complete_split_txn(backend, manifest, tree_key, partition, ctx).await? {
                         topology::FinalizeOutcome::Finalized {
                             targets,
                             updated_parent,
