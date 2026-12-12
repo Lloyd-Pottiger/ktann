@@ -229,8 +229,6 @@ async fn case_declared_limits_and_capabilities<H: BackendHarness>(harness: &H, c
         budget.max_mutation_bytes > 0,
         "case `{ctx}`: mutation byte budget is positive"
     );
-    // The range-clear capability flag is verified by the range-clear case.
-    let _ = backend.capabilities();
 }
 
 /// An open read snapshot stays isolated from later commits.
@@ -1006,81 +1004,140 @@ async fn case_rollback_and_drop<H: BackendHarness>(harness: &H, ctx: &str) {
     );
 }
 
-/// The range-clear capability either clears transactionally or is declined.
+/// Transactional `clear_range` clears existing and concurrent keys, composes
+/// with read-your-writes, and conflicts with protected reads inside the range.
 async fn case_range_clear_capability<H: BackendHarness>(harness: &H, ctx: &str) {
     let backend = harness.backend();
     let clear = case_subrange(ctx, "clear/");
-    if backend.capabilities().transactional_clear_range {
-        {
-            let mut txn = backend.begin_write().await.expect("begin seed");
-            txn.put(case_key(ctx, "clear/a"), value(b"1"))
-                .await
-                .expect("put a");
-            txn.put(case_key(ctx, "clear/b"), value(b"2"))
-                .await
-                .expect("put b");
-            txn.put(case_key(ctx, "outside"), value(b"3"))
-                .await
-                .expect("put outside");
-            txn.commit().await.expect("commit seed");
-        }
-
-        {
-            let mut txn = backend.begin_write().await.expect("begin clear");
-            txn.clear_range(&clear).await.expect("stage clear");
-
-            // A concurrent commit to a cleared key is made invisible by the
-            // later range clear.
-            let mut concurrent = backend.begin_write().await.expect("begin concurrent");
-            concurrent
-                .put(case_key(ctx, "clear/concurrent"), value(b"removed"))
-                .await
-                .expect("put concurrent");
-            concurrent.commit().await.expect("commit concurrent");
-
-            txn.commit().await.expect("commit clear");
-        }
-
-        let mut read = backend.begin_read().await.expect("read cleared");
-        let a = read.get(case_key(ctx, "clear/a")).await.expect("get a");
-        check_value(ctx, "cleared key a is absent", a.as_deref(), None);
-        let b = read.get(case_key(ctx, "clear/b")).await.expect("get b");
-        check_value(ctx, "cleared key b is absent", b.as_deref(), None);
-        let concurrent = read
-            .get(case_key(ctx, "clear/concurrent"))
+    {
+        let mut txn = backend.begin_write().await.expect("begin seed");
+        txn.put(case_key(ctx, "clear/a"), value(b"1"))
             .await
-            .expect("get concurrent");
-        check_value(
-            ctx,
-            "concurrent key is cleared",
-            concurrent.as_deref(),
+            .expect("put a");
+        txn.put(case_key(ctx, "clear/b"), value(b"2"))
+            .await
+            .expect("put b");
+        txn.put(case_key(ctx, "outside"), value(b"3"))
+            .await
+            .expect("put outside");
+        txn.commit().await.expect("commit seed");
+    }
+
+    // A writer protecting a key inside the cleared range must abort.
+    let mut protected_reader = backend.begin_write().await.expect("begin protected reader");
+    assert_eq!(
+        protected_reader
+            .get_for_update(case_key(ctx, "clear/b"))
+            .await
+            .expect("protect clear/b")
+            .as_deref(),
+        Some(b"2".as_slice()),
+    );
+
+    {
+        let mut txn = backend.begin_write().await.expect("begin clear");
+        txn.put(case_key(ctx, "clear/pre"), value(b"pre"))
+            .await
+            .expect("put pre");
+        txn.clear_range(&clear).await.expect("stage clear");
+
+        // RYW immediately hides both snapshot keys and earlier staged keys.
+        assert_eq!(
+            txn.get(case_key(ctx, "clear/a")).await.expect("ryw get a"),
             None,
         );
-        let outside = read
-            .get(case_key(ctx, "outside"))
-            .await
-            .expect("get outside");
-        check_value(
-            ctx,
-            "outside key is retained",
-            outside.as_deref(),
-            Some(b"3"),
-        );
-    } else {
-        let mut txn = backend
-            .begin_write()
-            .await
-            .expect("begin unsupported clear");
-        let error = txn
-            .clear_range(&clear)
-            .await
-            .expect_err("range clear is declined");
         assert_eq!(
-            error.kind(),
-            ErrorKind::Unsupported,
-            "case `{ctx}`: range clear is declined"
+            txn.get(case_key(ctx, "clear/pre"))
+                .await
+                .expect("ryw get pre"),
+            None,
         );
+        // A write after clear_range inside the cleared range survives and is visible.
+        txn.put(case_key(ctx, "clear/post"), value(b"kept"))
+            .await
+            .expect("put post");
+        assert_eq!(
+            txn.get(case_key(ctx, "clear/post"))
+                .await
+                .expect("ryw get post")
+                .as_deref(),
+            Some(b"kept".as_slice()),
+        );
+        let ryw_page = txn
+            .scan(
+                &clear,
+                ScanLimits {
+                    item_limit: 16,
+                    byte_limit: 4096,
+                },
+            )
+            .await
+            .expect("ryw scan");
+        assert_eq!(ryw_page.items().len(), 1);
+        assert_eq!(ryw_page.items()[0].key(), &case_key(ctx, "clear/post"));
+        assert_eq!(ryw_page.items()[0].value().as_ref(), b"kept");
+
+        // A concurrent commit to a cleared key is made invisible by the
+        // later range clear.
+        let mut concurrent = backend.begin_write().await.expect("begin concurrent");
+        concurrent
+            .put(case_key(ctx, "clear/concurrent"), value(b"removed"))
+            .await
+            .expect("put concurrent");
+        concurrent.commit().await.expect("commit concurrent");
+
+        txn.commit().await.expect("commit clear");
     }
+
+    protected_reader
+        .put(case_key(ctx, "outside_after"), value(b"x"))
+        .await
+        .expect("stage protected write");
+    let conflict = protected_reader
+        .commit()
+        .await
+        .expect_err("protected key inside cleared range conflicts");
+    assert_eq!(
+        conflict.kind(),
+        ErrorKind::RetryableAbort,
+        "case `{ctx}`: protected key inside cleared range aborts"
+    );
+
+    let mut read = backend.begin_read().await.expect("read cleared");
+    let a = read.get(case_key(ctx, "clear/a")).await.expect("get a");
+    check_value(ctx, "cleared key a is absent", a.as_deref(), None);
+    let b = read.get(case_key(ctx, "clear/b")).await.expect("get b");
+    check_value(ctx, "cleared key b is absent", b.as_deref(), None);
+    let concurrent = read
+        .get(case_key(ctx, "clear/concurrent"))
+        .await
+        .expect("get concurrent");
+    check_value(
+        ctx,
+        "concurrent key is cleared",
+        concurrent.as_deref(),
+        None,
+    );
+    let post = read
+        .get(case_key(ctx, "clear/post"))
+        .await
+        .expect("get post");
+    check_value(
+        ctx,
+        "post-clear write survives",
+        post.as_deref(),
+        Some(b"kept"),
+    );
+    let outside = read
+        .get(case_key(ctx, "outside"))
+        .await
+        .expect("get outside");
+    check_value(
+        ctx,
+        "outside key is retained",
+        outside.as_deref(),
+        Some(b"3"),
+    );
 }
 
 /// A controlled definite abort reports `RetryableAbort` and persists nothing.

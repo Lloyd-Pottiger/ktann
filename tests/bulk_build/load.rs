@@ -13,8 +13,8 @@ use ktann::api::{
 use ktann::bulk::InputSnapshot;
 use ktann::runtime::Runtime;
 use ktann::storage::backend::{
-    AdmissionBudget, Backend, Capabilities, CommitStart, HardLimits, Mutation as RawMutation,
-    ReadOps, ScanLimits, ScanPage, WriteTxn,
+    AdmissionBudget, Backend, CommitStart, HardLimits, Mutation as RawMutation, ReadOps,
+    ScanLimits, ScanPage, WriteTxn,
 };
 use ktann::storage::keys::KeyRange;
 use ktann_memory::test_support::{CommitFault, CommitOutcome, TestConfig};
@@ -99,10 +99,6 @@ impl Backend for Gated {
 
     fn admission_budget(&self) -> AdmissionBudget {
         self.memory.admission_budget()
-    }
-
-    fn capabilities(&self) -> Capabilities {
-        self.memory.capabilities()
     }
 
     async fn begin_read(&self) -> Result<MemoryReadTxn> {
@@ -374,123 +370,6 @@ async fn dropping_in_flight_worker_future_cancels_background_execution() {
         tokio::time::timeout(Duration::from_secs(10), rt.shutdown())
             .await
             .expect("runtime shutdown must drain cancelled background worker")
-            .unwrap();
-    }
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn dropping_in_flight_drop_index_and_abort_cancels_remaining_txns() {
-    let mut cfg = TestConfig::default();
-    cfg.capabilities.transactional_clear_range = false;
-    cfg.admission_budget.max_mutations = 12;
-
-    // 1. `Runtime::drop_index_with_control`: multi-txn point-delete loop stops on caller drop.
-    {
-        let memory = MemoryBackend::with_test_config(cfg);
-        let gate = Arc::new(Gate::default());
-        let rt = Runtime::new(
-            Gated {
-                memory: memory.clone(),
-                gate: gate.clone(),
-            },
-            RuntimeConfig::default().with_maintenance(0, 1).unwrap(),
-        )
-        .unwrap();
-        let idx = rt
-            .create_index("drop_cancel", config(Metric::L2, false))
-            .await
-            .unwrap();
-        for id in 0..30_u64 {
-            idx.insert(record(id)).await.unwrap();
-        }
-        drop(idx);
-
-        // Commit #1 marks Dropping (disarming CancelBeforeCommit); pause on commit #2.
-        gate.commits.store(0, Ordering::SeqCst);
-        gate.arm(2);
-        let parent = CancellationToken::new();
-        let opts = OperationOptions::default().with_cancellation(parent.clone());
-        let rt_fut = rt.clone();
-        let mut drop_fut =
-            Box::pin(async move { rt_fut.drop_index_with_control("drop_cancel", opts).await });
-        tokio::select! {
-            res = &mut drop_fut => panic!("unexpected early drop completion: {res:?}"),
-            () = gate.wait() => {}
-        }
-        drop(drop_fut);
-        gate.release.notify_one();
-        tokio::time::sleep(Duration::from_millis(50)).await;
-
-        assert_eq!(gate.commits.load(Ordering::SeqCst), 2);
-        assert!(!parent.is_cancelled());
-        assert_eq!(
-            rt.open_index("drop_cancel").await.unwrap_err().kind(),
-            ErrorKind::IndexDropping
-        );
-        rt.drop_index("drop_cancel").await.unwrap();
-        assert_eq!(
-            rt.open_index("drop_cancel").await.unwrap_err().kind(),
-            ErrorKind::IndexNotFound
-        );
-        tokio::time::timeout(Duration::from_secs(10), rt.shutdown())
-            .await
-            .expect("shutdown after cancelled drop_index")
-            .unwrap();
-    }
-
-    // 2. `BulkBuildJob::abort_with_control`: multi-txn abort stops on caller drop.
-    {
-        let dir = tempfile::tempdir().unwrap();
-        let mut abort_cfg = TestConfig::default();
-        abort_cfg.capabilities.transactional_clear_range = false;
-        abort_cfg.admission_budget.max_mutations = 12;
-        let memory = MemoryBackend::with_test_config(abort_cfg);
-        let gate = Arc::new(Gate::default());
-        let rt = Runtime::new(
-            Gated {
-                memory: memory.clone(),
-                gate: gate.clone(),
-            },
-            RuntimeConfig::default().with_maintenance(0, 1).unwrap(),
-        )
-        .unwrap();
-        let (job, input) = reservation(&rt, &dir, 30).await;
-        load(
-            &job,
-            &input,
-            &BulkWorkerOptions::new().with_txn_limits(4, 2048).unwrap(),
-        )
-        .await
-        .unwrap();
-
-        gate.commits.store(0, Ordering::SeqCst);
-        gate.arm(2);
-        let parent = CancellationToken::new();
-        let opts = OperationOptions::default().with_cancellation(parent.clone());
-        let job_fut = job.clone();
-        let mut abort_fut = Box::pin(async move { job_fut.abort_with_control(opts).await });
-        tokio::select! {
-            res = &mut abort_fut => panic!("unexpected early abort completion: {res:?}"),
-            () = gate.wait() => {}
-        }
-        drop(abort_fut);
-        gate.release.notify_one();
-        tokio::time::sleep(Duration::from_millis(50)).await;
-
-        assert_eq!(gate.commits.load(Ordering::SeqCst), 2);
-        assert!(!parent.is_cancelled());
-        assert_eq!(
-            rt.open_index("bulk").await.unwrap_err().kind(),
-            ErrorKind::IndexDropping
-        );
-        job.abort().await.unwrap();
-        assert_eq!(
-            rt.open_index("bulk").await.unwrap_err().kind(),
-            ErrorKind::IndexNotFound
-        );
-        tokio::time::timeout(Duration::from_secs(10), rt.shutdown())
-            .await
-            .expect("shutdown after cancelled abort")
             .unwrap();
     }
 }

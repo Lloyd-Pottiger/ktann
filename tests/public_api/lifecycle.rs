@@ -5,7 +5,7 @@ use ktann::api::{
     DataType, ErrorKind, FieldId, FieldSchema, IndexConfig, IndexName, LogicalIndexId, Metric,
     RuntimeConfig, SynopsisConfig, Value,
 };
-use ktann::storage::backend::{AdmissionBudget, Backend, Capabilities, WriteTxn};
+use ktann::storage::backend::{AdmissionBudget, Backend, WriteTxn};
 use ktann::storage::keys;
 use ktann::storage::values::{
     IndexIdAllocator, IndexLifecycle, IndexManifest, PersistentValue, ValueCodec, VectorRecord,
@@ -19,34 +19,10 @@ fn backend(config: TestConfig) -> MemoryBackend {
     MemoryBackend::with_test_config(config)
 }
 
-fn clear_config() -> TestConfig {
+fn durable_config() -> TestConfig {
     TestConfig {
-        capabilities: Capabilities {
-            transactional_clear_range: true,
-        },
         durability: Durability::Durable,
         ..TestConfig::default()
-    }
-}
-
-fn no_clear_config() -> TestConfig {
-    TestConfig {
-        capabilities: Capabilities {
-            transactional_clear_range: false,
-        },
-        durability: Durability::Durable,
-        ..TestConfig::default()
-    }
-}
-
-fn paged_config(page_mutations: usize) -> TestConfig {
-    TestConfig {
-        admission_budget: AdmissionBudget {
-            max_mutations: page_mutations,
-            max_mutation_bytes: 1 << 20,
-            mutation_key_overhead_bytes: 0,
-        },
-        ..no_clear_config()
     }
 }
 
@@ -157,7 +133,7 @@ async fn assert_drop_complete(backend: &MemoryBackend, name: &IndexName) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn create_open_and_drop_basic_contract() {
-    let shared = backend(no_clear_config());
+    let shared = backend(durable_config());
     let runtime = make_runtime(shared.clone());
 
     let index = runtime
@@ -220,7 +196,7 @@ async fn create_open_and_drop_basic_contract() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn invalid_names_and_configs_fail_before_storage_work() {
-    let shared = backend(no_clear_config());
+    let shared = backend(durable_config());
     let runtime = make_runtime(shared.clone());
 
     assert_eq!(
@@ -252,7 +228,7 @@ async fn invalid_names_and_configs_fail_before_storage_work() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn create_retries_definite_aborts_without_reallocating() {
-    let shared = backend(no_clear_config());
+    let shared = backend(durable_config());
     shared
         .set_fault_plan(vec![CommitFault::Abort, CommitFault::Normal])
         .expect("set plan");
@@ -279,7 +255,7 @@ async fn create_retries_definite_aborts_without_reallocating() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unknown_applied_create_recovers_without_allocating_a_new_id() {
-    let shared = backend(no_clear_config());
+    let shared = backend(durable_config());
     shared
         .set_fault_plan(vec![CommitFault::UnknownApplied])
         .expect("set plan");
@@ -304,7 +280,7 @@ async fn unknown_applied_create_recovers_without_allocating_a_new_id() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unknown_not_applied_create_never_reallocates_a_missing_name() {
-    let shared = backend(no_clear_config());
+    let shared = backend(durable_config());
     shared
         .set_fault_plan(vec![CommitFault::UnknownNotApplied])
         .expect("set plan");
@@ -332,7 +308,7 @@ async fn unknown_not_applied_create_never_reallocates_a_missing_name() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unknown_applied_create_reports_a_later_conflicting_config() {
-    let shared = backend(no_clear_config());
+    let shared = backend(durable_config());
     shared
         .set_fault_plan(vec![CommitFault::UnknownApplied])
         .expect("set plan");
@@ -354,53 +330,13 @@ async fn unknown_applied_create_reports_a_later_conflicting_config() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn dropping_manifest_fails_open_and_create_closed_until_drop_completes() {
-    let shared = backend(no_clear_config());
-    let seeded = seed_named_index(
-        &shared,
-        &name("docs"),
-        id(7),
-        IndexLifecycle::Dropping,
-        config(),
-    )
-    .await;
-    let runtime = make_runtime(shared.clone());
-
-    assert_eq!(
-        runtime
-            .open_index("docs")
-            .await
-            .expect_err("open dropping")
-            .kind(),
-        ErrorKind::IndexDropping
-    );
-    assert_eq!(
-        runtime
-            .create_index("docs", config())
-            .await
-            .expect_err("create dropping")
-            .kind(),
-        ErrorKind::IndexDropping
-    );
-
-    runtime.drop_index("docs").await.expect("resume dropping");
-    assert_drop_complete(&shared, &name("docs")).await;
-    assert_eq!(
-        read_allocator(&shared).await,
-        seeded.logical_index_id().get()
-    );
-
-    runtime.shutdown().await.expect("shutdown");
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn clear_range_drop_is_atomic_and_recovers_unknown_outcomes() {
-    let shared = backend(clear_config());
+    let shared = backend(durable_config());
     let seeded = seed_named_index(
         &shared,
         &name("docs"),
         id(5),
-        IndexLifecycle::Dropping,
+        IndexLifecycle::Active,
         config(),
     )
     .await;
@@ -425,44 +361,8 @@ async fn clear_range_drop_is_atomic_and_recovers_unknown_outcomes() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn point_delete_drop_is_bounded_resumable_and_restarts_after_unknown() {
-    let shared = backend(paged_config(3));
-    let seeded = seed_named_index(
-        &shared,
-        &name("docs"),
-        id(9),
-        IndexLifecycle::Dropping,
-        config(),
-    )
-    .await;
-    seed_index_owned_keys(&shared, &seeded, 11).await;
-    let seeded_entries = shared.history().len();
-    shared
-        .set_fault_plan(vec![CommitFault::UnknownApplied])
-        .expect("set plan");
-    let runtime = make_runtime(shared.clone());
-
-    runtime.drop_index("docs").await.expect("paged drop");
-    assert_drop_complete(&shared, &name("docs")).await;
-
-    let history = shared.history();
-    assert!(
-        history[seeded_entries..]
-            .iter()
-            .any(|entry| entry.outcome == CommitOutcome::UnknownApplied)
-    );
-    assert!(
-        history[seeded_entries..]
-            .iter()
-            .all(|entry| entry.mutations <= 3)
-    );
-
-    runtime.shutdown().await.expect("shutdown");
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn drop_recovers_when_the_initial_dropping_mark_was_not_applied() {
-    let shared = backend(no_clear_config());
+async fn drop_recovers_when_commit_was_not_applied() {
+    let shared = backend(durable_config());
     seed_named_index(
         &shared,
         &name("docs"),
@@ -476,7 +376,7 @@ async fn drop_recovers_when_the_initial_dropping_mark_was_not_applied() {
         .expect("set plan");
     let runtime = make_runtime(shared.clone());
 
-    runtime.drop_index("docs").await.expect("drop retries mark");
+    runtime.drop_index("docs").await.expect("drop retries");
     assert_drop_complete(&shared, &name("docs")).await;
     assert_eq!(
         shared
@@ -492,7 +392,7 @@ async fn drop_recovers_when_the_initial_dropping_mark_was_not_applied() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn logical_index_id_exhaustion_is_checked_and_preserves_allocator() {
-    let shared = backend(no_clear_config());
+    let shared = backend(durable_config());
     seed_allocator(&shared, u64::MAX).await;
     let runtime = make_runtime(shared.clone());
 
@@ -511,7 +411,7 @@ async fn logical_index_id_exhaustion_is_checked_and_preserves_allocator() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn durable_restart_reopens_created_and_dropped_lifecycle_states() {
-    let shared = backend(clear_config());
+    let shared = backend(durable_config());
     let runtime = make_runtime(shared.clone());
     runtime
         .create_index("docs", config())
@@ -545,12 +445,12 @@ async fn durable_restart_reopens_created_and_dropped_lifecycle_states() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn exhausted_unknown_budget_still_recovers_a_provable_completion() {
-    let shared = backend(clear_config());
+    let shared = backend(durable_config());
     let seeded = seed_named_index(
         &shared,
         &name("docs"),
         id(6),
-        IndexLifecycle::Dropping,
+        IndexLifecycle::Active,
         config(),
     )
     .await;
@@ -576,7 +476,7 @@ async fn exhausted_unknown_budget_still_recovers_a_provable_completion() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn exhausted_unknown_budget_returns_unknown_when_drop_is_incomplete() {
-    let shared = backend(no_clear_config());
+    let shared = backend(durable_config());
     seed_named_index(
         &shared,
         &name("docs"),
@@ -622,7 +522,7 @@ async fn exhausted_unknown_budget_returns_unknown_when_drop_is_incomplete() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn create_open_and_drop_accept_tree_keys_and_synopses() {
-    let shared = backend(no_clear_config());
+    let shared = backend(durable_config());
     let runtime = make_runtime(shared.clone());
     let config = IndexConfig::new(4, Metric::Cosine)
         .expect("valid config")
@@ -659,80 +559,8 @@ async fn create_open_and_drop_accept_tree_keys_and_synopses() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn point_delete_drop_resumes_from_prefix_after_restart() {
-    let shared = backend(paged_config(3));
-    let seeded = seed_named_index(
-        &shared,
-        &name("docs"),
-        id(11),
-        IndexLifecycle::Dropping,
-        config(),
-    )
-    .await;
-    seed_index_owned_keys(&shared, &seeded, 9).await;
-    shared
-        .set_fault_plan(vec![CommitFault::UnknownApplied])
-        .expect("set plan");
-    let runtime = ktann::runtime::Runtime::new(
-        shared.clone(),
-        RuntimeConfig::default()
-            .with_attempts(2, 1)
-            .expect("one foreground attempt"),
-    )
-    .expect("runtime");
-
-    assert_eq!(
-        runtime
-            .drop_index("docs")
-            .await
-            .expect_err("first attempt stays incomplete")
-            .kind(),
-        ErrorKind::CommitOutcomeUnknown
-    );
-    assert_eq!(
-        read_manifest(&shared, &name("docs"))
-            .await
-            .expect("dropping manifest remains")
-            .lifecycle(),
-        IndexLifecycle::Dropping
-    );
-    runtime.shutdown().await.expect("shutdown");
-
-    let reopened = shared.reopen();
-    let runtime = make_runtime(reopened.clone());
-    runtime
-        .drop_index("docs")
-        .await
-        .expect("resume after restart");
-    assert_drop_complete(&reopened, &name("docs")).await;
-    runtime.shutdown().await.expect("shutdown");
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn drop_recovers_when_the_initial_dropping_mark_was_applied() {
-    let shared = backend(no_clear_config());
-    seed_named_index(
-        &shared,
-        &name("docs"),
-        id(8),
-        IndexLifecycle::Active,
-        config(),
-    )
-    .await;
-    shared
-        .set_fault_plan(vec![CommitFault::UnknownApplied])
-        .expect("set plan");
-    let runtime = make_runtime(shared.clone());
-
-    runtime.drop_index("docs").await.expect("drop resumes");
-    assert_drop_complete(&shared, &name("docs")).await;
-
-    runtime.shutdown().await.expect("shutdown");
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn minimal_config_without_fields_lifecycle_works() {
-    let shared = backend(clear_config());
+    let shared = backend(durable_config());
     let runtime = make_runtime(shared.clone());
     let minimal = IndexConfig::new(1, Metric::InnerProduct).expect("minimal config");
 
@@ -749,7 +577,7 @@ async fn minimal_config_without_fields_lifecycle_works() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn drop_removes_only_the_named_index_owned_range() {
-    let shared = backend(clear_config());
+    let shared = backend(durable_config());
     let runtime = make_runtime(shared.clone());
     let first = runtime
         .create_index("first", config())
@@ -805,8 +633,8 @@ fn bulk_source() -> (tempfile::TempDir, ktann::bulk::InputSnapshot) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn bulk_reservation_reopens_blocks_serving_and_never_retargets_abort() {
     use ktann::api::BulkBuildStatus;
-    for backend_config in [clear_config(), paged_config(4)] {
-        let shared = backend(backend_config);
+    {
+        let shared = backend(durable_config());
         let runtime = make_runtime(shared.clone());
         let (source, input) = bulk_source();
         let options = bulk_options();
@@ -879,7 +707,7 @@ async fn bulk_reservation_commit_recovery_and_validation_are_atomic() {
         CommitFault::UnknownApplied,
         CommitFault::UnknownNotApplied,
     ] {
-        let shared = backend(no_clear_config());
+        let shared = backend(durable_config());
         let runtime = make_runtime(shared.clone());
         let (_source, input) = bulk_source();
         let options = bulk_options();
@@ -919,7 +747,7 @@ async fn bulk_reservation_commit_recovery_and_validation_are_atomic() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn bulk_controls_cancel_before_lifecycle_changes() {
-    let shared = backend(no_clear_config());
+    let shared = backend(durable_config());
     let runtime = make_runtime(shared.clone());
     let (_source, input) = bulk_source();
     let cancelled = tokio_util::sync::CancellationToken::new();
@@ -974,10 +802,6 @@ impl Backend for DropGate {
         self.memory.admission_budget()
     }
 
-    fn capabilities(&self) -> Capabilities {
-        self.memory.capabilities()
-    }
-
     async fn begin_read(&self) -> ktann::api::Result<Self::ReadTxn<'_>> {
         if self.pause_read {
             self.reached.notify_one();
@@ -1002,106 +826,83 @@ impl Backend for DropGate {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn in_flight_drop_preserves_same_name_replacement() {
-    // Exercise ordinary continuation, retry after an abort, and unknown final
-    // deletion with both another loop attempt and exhausted-budget recovery.
-    for cfg in [clear_config(), paged_config(32)] {
-        for scenario in 0..4 {
-            let shared = backend(cfg);
-            let other = make_runtime(shared.clone());
-            let original = other.create_index("docs", config()).await.expect("create");
-            if scenario >= 2 {
-                let raw = shared.begin_write().await.expect("begin");
-                let mut txn = WriteLogicalTxn::bootstrap(
-                    raw,
-                    shared.hard_limits(),
-                    shared.admission_budget(),
-                );
-                let manifest = read_manifest(&shared, &name("docs"))
-                    .await
-                    .expect("manifest");
-                txn.put(
-                    keys::LogicalKey::Manifest(original.logical_index_id()),
-                    PersistentValue::IndexManifest(Box::new(
-                        manifest.with_lifecycle(IndexLifecycle::Dropping),
-                    )),
-                )
-                .await
-                .expect("mark dropping");
-                txn.commit().await.expect("commit");
-            }
-            shared
-                .set_fault_plan(vec![match scenario {
-                    1 => CommitFault::Abort,
-                    2 | 3 => CommitFault::UnknownApplied,
-                    _ => CommitFault::Normal,
-                }])
-                .expect("fault plan");
-            let gate = DropGate {
-                memory: shared.clone(),
-                writes: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-                pause_write: if scenario == 3 { usize::MAX } else { 2 },
-                pause_read: scenario == 3,
-                reached: std::sync::Arc::new(tokio::sync::Notify::new()),
-                release: std::sync::Arc::new(tokio::sync::Notify::new()),
-            };
-            let runtime = ktann::runtime::Runtime::new(
-                gate.clone(),
-                RuntimeConfig::default()
-                    .with_attempts(2, if scenario == 3 { 1 } else { 4 })
-                    .expect("attempts"),
-            )
-            .expect("runtime");
-            let drop = tokio::spawn(async move {
-                let result = runtime.drop_index("docs").await;
-                runtime.shutdown().await.expect("shutdown");
-                result
-            });
-            tokio::time::timeout(std::time::Duration::from_secs(10), gate.reached.notified())
-                .await
-                .expect("drop paused");
-            if scenario >= 2 {
-                assert!(read_manifest(&shared, &name("docs")).await.is_none());
-                assert_eq!(
-                    shared.history().last().expect("final deletion").outcome,
-                    CommitOutcome::UnknownApplied
-                );
-            }
-            other.drop_index("docs").await.expect("concurrent drop");
-            let replacement = other
-                .create_index("docs", config())
-                .await
-                .expect("recreate");
-            assert_ne!(original.logical_index_id(), replacement.logical_index_id());
-            let record = ktann::api::Record::new(
-                Bytes::from_static(b"replacement"),
-                vec![1.0, 2.0],
-                vec![Value::I64(1)],
-            )
-            .expect("record");
-            replacement.insert(record.clone()).await.expect("insert");
-            gate.release.notify_one();
-            drop.await.expect("join").expect("original drop complete");
-            let opened = other
-                .open_index("docs")
-                .await
-                .expect("replacement survives");
-            assert_eq!(opened.logical_index_id(), replacement.logical_index_id());
-            let stored = opened
-                .get(record.id().clone(), ktann::api::GetOptions::default())
-                .await
-                .expect("get")
-                .expect("record survives");
-            assert_eq!(stored.vector(), record.vector());
-            assert_eq!(stored.fields(), record.fields());
-            other.shutdown().await.expect("shutdown");
+    // Exercise retry after an abort, and unknown deletion with both another
+    // loop attempt and exhausted-budget recovery.
+    for scenario in 0..3 {
+        let shared = backend(durable_config());
+        let other = make_runtime(shared.clone());
+        let original = other.create_index("docs", config()).await.expect("create");
+        shared
+            .set_fault_plan(vec![match scenario {
+                0 => CommitFault::Abort,
+                _ => CommitFault::UnknownApplied,
+            }])
+            .expect("fault plan");
+        let gate = DropGate {
+            memory: shared.clone(),
+            writes: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            pause_write: if scenario == 2 { usize::MAX } else { 2 },
+            pause_read: scenario == 2,
+            reached: std::sync::Arc::new(tokio::sync::Notify::new()),
+            release: std::sync::Arc::new(tokio::sync::Notify::new()),
+        };
+        let runtime = ktann::runtime::Runtime::new(
+            gate.clone(),
+            RuntimeConfig::default()
+                .with_attempts(2, if scenario == 2 { 1 } else { 4 })
+                .expect("attempts"),
+        )
+        .expect("runtime");
+        let drop = tokio::spawn(async move {
+            let result = runtime.drop_index("docs").await;
+            runtime.shutdown().await.expect("shutdown");
+            result
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(10), gate.reached.notified())
+            .await
+            .expect("drop paused");
+        if scenario >= 1 {
+            assert!(read_manifest(&shared, &name("docs")).await.is_none());
+            assert_eq!(
+                shared.history().last().expect("final deletion").outcome,
+                CommitOutcome::UnknownApplied
+            );
         }
+        other.drop_index("docs").await.expect("concurrent drop");
+        let replacement = other
+            .create_index("docs", config())
+            .await
+            .expect("recreate");
+        assert_ne!(original.logical_index_id(), replacement.logical_index_id());
+        let record = ktann::api::Record::new(
+            Bytes::from_static(b"replacement"),
+            vec![1.0, 2.0],
+            vec![Value::I64(1)],
+        )
+        .expect("record");
+        replacement.insert(record.clone()).await.expect("insert");
+        gate.release.notify_one();
+        drop.await.expect("join").expect("original drop complete");
+        let opened = other
+            .open_index("docs")
+            .await
+            .expect("replacement survives");
+        assert_eq!(opened.logical_index_id(), replacement.logical_index_id());
+        let stored = opened
+            .get(record.id().clone(), ktann::api::GetOptions::default())
+            .await
+            .expect("get")
+            .expect("record survives");
+        assert_eq!(stored.vector(), record.vector());
+        assert_eq!(stored.fields(), record.fields());
+        other.shutdown().await.expect("shutdown");
     }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn index_retains_helper_local_runtime() {
     async fn open() -> ktann::api::Index<MemoryBackend> {
-        let runtime = make_runtime(backend(clear_config()));
+        let runtime = make_runtime(backend(durable_config()));
         let created = runtime.create_index("retained", config()).await.unwrap();
         let opened = runtime.open_index("retained").await.unwrap();
         drop(runtime);
@@ -1129,7 +930,7 @@ async fn index_retains_helper_local_runtime() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn bulk_job_retains_runtime_and_explicit_shutdown_closes_all_handles() {
-    let runtime = make_runtime(backend(clear_config()));
+    let runtime = make_runtime(backend(durable_config()));
     let (_source, input) = bulk_source();
     let job = runtime
         .start_bulk_build("retained-bulk", &input, bulk_options())
@@ -1160,7 +961,7 @@ async fn bulk_job_retains_runtime_and_explicit_shutdown_closes_all_handles() {
         ErrorKind::RuntimeClosed
     );
 
-    let runtime = make_runtime(backend(clear_config()));
+    let runtime = make_runtime(backend(durable_config()));
     let job = runtime
         .start_bulk_build("retained-bulk", &input, bulk_options())
         .await

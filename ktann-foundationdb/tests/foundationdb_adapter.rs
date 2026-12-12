@@ -272,7 +272,6 @@ async fn foundationdb_adapter_preserves_the_backend_contract() {
     assert_eq!(primary.admission_budget().max_mutations, 10_000);
     assert_eq!(primary.admission_budget().max_mutation_bytes, 9_000_000);
     assert_eq!(primary.hard_limits().max_value_bytes, 100_000);
-    assert!(primary.capabilities().transactional_clear_range);
 
     let harness = FoundationDbHarness { backend: primary };
     shared_backend_contract::run_suite(&harness).await;

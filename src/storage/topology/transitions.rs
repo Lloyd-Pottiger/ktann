@@ -5,7 +5,7 @@ use bytes::Bytes;
 
 use crate::api::{Error, ErrorKind, PartitionKey, Result};
 use crate::search::rabitq::LeafCenter;
-use crate::storage::backend::{Capabilities, ScanLimits, WriteTxn};
+use crate::storage::backend::{ScanLimits, WriteTxn};
 use crate::storage::keys::{self, LogicalKey, TreeKey};
 use crate::storage::maintenance_hints;
 use crate::storage::values::{
@@ -129,9 +129,6 @@ pub struct AtomicLeafSplitPlan<'a> {
     pub routings: &'a [f32],
     /// Exact precomputed `[left, right]` Synopses when `manifest.has_synopsis()`.
     pub target_synopses: Option<&'a [PartitionSynopsis; 2]>,
-    /// How a non-root source prefix is retired; a root leaf always uses point
-    /// deletes because the root survives in place.
-    pub source_removal: SourceRemoval,
 }
 
 /// Starts one split of `source` in a single write transaction: a complete
@@ -403,10 +400,10 @@ fn stage_leaf_metadata_delete(
 
 /// Stages the complete 1-transaction leaf split without applying it.
 ///
-/// Returns the staged mutations, the source prefix to clear afterwards (only
-/// for a non-root source under [`SourceRemoval::TransactionalClear`]), and the
-/// outcome to report once both are applied. `LimitExceeded` means the split
-/// does not fit this transaction's admission budget.
+/// Returns the staged mutations, the source prefix to clear afterwards (for a
+/// non-root source), and the outcome to report once both are applied.
+/// `LimitExceeded` means the split does not fit this transaction's admission
+/// budget.
 fn stage_atomic_leaf_split<'manifest, T: WriteTxn>(
     txn: &WriteLogicalTxn<'manifest, T>,
     manifest: &'manifest IndexManifest,
@@ -440,10 +437,9 @@ fn stage_atomic_leaf_split<'manifest, T: WriteTxn>(
     if left_count == 0 || right_count == 0 {
         return Err(corrupt());
     }
-    // A non-root source prefix may be range-cleared after the point writes;
-    // otherwise every source LeafEntry is point-deleted.
-    let clears_prefix =
-        parent.is_some() && plan.source_removal == SourceRemoval::TransactionalClear;
+    // A non-root source prefix is range-cleared after the point writes;
+    // a root leaf survives in place so its old LeafEntries are point-deleted.
+    let clears_prefix = parent.is_some();
     let mut mutations = txn.mutations();
     let centers = split.leaf_centers()?;
 
@@ -537,14 +533,13 @@ fn stage_atomic_leaf_split<'manifest, T: WriteTxn>(
                 &added,
                 Some(source),
             )?;
-            clear_range = stage_source_retirement(
+            clear_range = Some(stage_source_retirement(
                 &mut mutations,
                 manifest,
                 tree_key,
                 source,
                 source_header,
-                plan.source_removal,
-            )?;
+            )?);
             (parent, before, after)
         }
         None => {
@@ -694,34 +689,6 @@ async fn apply_expose_split_locked<T: WriteTxn>(
     })
 }
 
-/// How [`finalize_split`] or [`finalize_merge`] removes a drained non-root
-/// source's prefix.
-///
-/// After exact count zero the prefix holds only bounded metadata keys (the
-/// `Header`, plus a leaf's `LeafCounter`, `LeafCenter`, and optional
-/// `Synopsis`, or an internal partition's `ChildDelta` window and optional
-/// graph keys), so both forms are bounded; only the exact-count-zero
-/// invariant makes the point form complete.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum SourceRemoval {
-    /// One transactional range clear of the whole partition prefix, on
-    /// backends advertising `transactional_clear_range`.
-    TransactionalClear,
-    /// Bounded point deletes of the remaining metadata and auxiliary keys.
-    PointDeletes,
-}
-
-impl SourceRemoval {
-    /// Selects the removal form one backend's declared capabilities support.
-    pub fn for_capabilities(capabilities: Capabilities) -> Self {
-        if capabilities.transactional_clear_range {
-            Self::TransactionalClear
-        } else {
-            Self::PointDeletes
-        }
-    }
-}
-
 /// Completes one fully drained split in a single final transaction, returning
 /// promoted target Headers and the updated parent's before/after Headers for
 /// follow-up maintenance admission.
@@ -735,7 +702,7 @@ impl SourceRemoval {
 /// - **Non-root**: the source's unique incoming Child Entry — resolved via the
 ///   advisory `parent_hint` with bounded root-down fallback and
 ///   update-protected — is removed with the parent's exact count, and the
-///   source prefix is removed per `source_removal`.
+///   source prefix is transactionally range-cleared.
 /// - **Root**: Partition Key 1 is converted in place to a `Ready` internal
 ///   root one level above the drained source containing the two target Child
 ///   Entries with their transient centroids (which are deleted upon promotion);
@@ -745,7 +712,6 @@ pub async fn finalize_split<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
     tree_key: &TreeKey,
     source: PartitionKey,
-    source_removal: SourceRemoval,
 ) -> Result<FinalizeOutcome> {
     let manifest = txn.require_manifest()?;
     let index = manifest.logical_index_id();
@@ -855,16 +821,7 @@ pub async fn finalize_split<T: WriteTxn>(
     let incoming = resolve_and_lock_parent(txn, tree_key, source, header).await?;
     let (parent, parent_before, parent_after) =
         stage_remove_incoming_edge(&mut mutations, manifest, tree_key, source, incoming)?;
-    apply_remove_source_prefix(
-        txn,
-        mutations,
-        manifest,
-        tree_key,
-        source,
-        header,
-        source_removal,
-    )
-    .await?;
+    apply_remove_source_prefix(txn, mutations, manifest, tree_key, source, header).await?;
     Ok(FinalizeOutcome::Finalized {
         parent: Some(parent),
         targets: promoted_targets,
@@ -903,8 +860,6 @@ pub struct AtomicLeafMergePlan<'a> {
     pub snapshot_epoch: u64,
     /// Every snapshot source entry with its destination `Ready` leaf.
     pub moves: &'a [RawLeafDrainEntry<'a>],
-    /// How the retired non-root source prefix is removed.
-    pub source_removal: SourceRemoval,
 }
 
 /// Outcome of [`merge_or_begin`]: either a complete 1-transaction leaf merge
@@ -1076,7 +1031,7 @@ async fn try_atomic_leaf_merge<T: WriteTxn>(
             tree_key,
             &ready_targets,
             plan.moves,
-            plan.source_removal == SourceRemoval::PointDeletes,
+            false,
         )
         .await?;
         fence.extend(expanded_synopses);
@@ -1084,14 +1039,13 @@ async fn try_atomic_leaf_merge<T: WriteTxn>(
         fence.extend(incoming_edge_keys(index, tree_key, incoming.0, source));
         let updated_parent =
             stage_remove_incoming_edge(&mut mutations, manifest, tree_key, source, incoming)?;
-        let clear = stage_source_retirement(
+        let clear = Some(stage_source_retirement(
             &mut mutations,
             manifest,
             tree_key,
             source,
             source_header,
-            plan.source_removal,
-        )?;
+        )?);
         Ok((
             mutations,
             clear,
@@ -1220,16 +1174,13 @@ pub enum FinalizeMergeOutcome {
 /// The exact update-protected source Header count is the sole proof of
 /// emptiness; no entry rescan is performed. The transaction revalidates the
 /// `Merging` state, removes the source's unique incoming Child Entry with the
-/// parent's exact count, and removes the source prefix per `source_removal` —
-/// one transactional range clear, or bounded point deletes of the remaining
-/// metadata and auxiliary keys. Merging persists no targets, so no target state
-/// changes and no tombstone remains (ADR 0008). Roots never merge, so a
-/// `Merging` root is Corruption.
+/// parent's exact count, and transactionally range-clears the source prefix.
+/// Merging persists no targets, so no target state changes and no tombstone
+/// remains (ADR 0008). Roots never merge, so a `Merging` root is Corruption.
 pub async fn finalize_merge<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
     tree_key: &TreeKey,
     source: PartitionKey,
-    source_removal: SourceRemoval,
 ) -> Result<FinalizeMergeOutcome> {
     let manifest = txn.require_manifest()?;
     let index = manifest.logical_index_id();
@@ -1250,16 +1201,7 @@ pub async fn finalize_merge<T: WriteTxn>(
     let incoming = resolve_and_lock_parent(txn, tree_key, source, header).await?;
     let (parent, _, parent_after) =
         stage_remove_incoming_edge(&mut mutations, manifest, tree_key, source, incoming)?;
-    apply_remove_source_prefix(
-        txn,
-        mutations,
-        manifest,
-        tree_key,
-        source,
-        header,
-        source_removal,
-    )
-    .await?;
+    apply_remove_source_prefix(txn, mutations, manifest, tree_key, source, header).await?;
     Ok(FinalizeMergeOutcome::Finalized {
         updated_parent: (parent, parent_after),
     })
@@ -1351,13 +1293,8 @@ async fn stage_delete_internal_aux_keys<T: WriteTxn>(
     Ok(())
 }
 
-/// Applies `mutations` together with removal of one fully drained non-root
-/// source's partition prefix per the backend's capability branch.
-///
-/// After exact count zero the prefix holds only fixed metadata keys (plus any
-/// internal `ChildDelta` window and persisted graph keys on `level > 1`), so
-/// both forms are bounded; only the exact-count-zero invariant makes the point
-/// form complete without a rescan.
+/// Applies `mutations` together with transactional range-clear removal of one
+/// fully drained non-root source's partition prefix.
 async fn apply_remove_source_prefix<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
     mut mutations: MutationBuilder<'_>,
@@ -1365,66 +1302,31 @@ async fn apply_remove_source_prefix<T: WriteTxn>(
     tree_key: &TreeKey,
     source: PartitionKey,
     header: PartitionHeader,
-    source_removal: SourceRemoval,
 ) -> Result<()> {
-    if source_removal == SourceRemoval::PointDeletes && header.level() > 1 {
-        stage_delete_internal_aux_keys(txn, &mut mutations, manifest, tree_key, source, header)
-            .await?;
-    }
-    let clear_range = stage_source_retirement(
-        &mut mutations,
-        manifest,
-        tree_key,
-        source,
-        header,
-        source_removal,
-    )?;
+    let clear_range = stage_source_retirement(&mut mutations, manifest, tree_key, source, header)?;
     txn.apply_final(mutations).await?;
-    if let Some(range) = clear_range {
-        txn.clear_range(&range).await?;
-    }
+    txn.clear_range(&clear_range).await?;
     Ok(())
 }
 
 /// Stages retirement of one non-root source whose entries are gone or staged
 /// for relocation: deletes its `MaintenanceHint` and a leaf's `LeafCounter`
-/// (both outside the partition prefix) and, under
-/// [`SourceRemoval::PointDeletes`], its `Header` and a leaf's `Synopsis` and
-/// `LeafCenter`. Internal auxiliary keys are the caller's responsibility.
-///
-/// Returns the partition range the caller must clear after applying
-/// `mutations` under [`SourceRemoval::TransactionalClear`].
+/// (both outside the partition prefix) and returns the partition range the
+/// caller must clear after applying `mutations`.
 fn stage_source_retirement(
     mutations: &mut MutationBuilder<'_>,
     manifest: &IndexManifest,
     tree_key: &TreeKey,
     source: PartitionKey,
     header: PartitionHeader,
-    source_removal: SourceRemoval,
-) -> Result<Option<LogicalRange>> {
+) -> Result<LogicalRange> {
     let index = manifest.logical_index_id();
     maintenance_hints::stage_delete(mutations, index, tree_key, source)?;
-    match source_removal {
-        SourceRemoval::TransactionalClear => {
-            // The leaf's `LeafCounter` lives outside the partition prefix.
-            if header.level() == 1 {
-                mutations.delete(leaf_counter_key(index, tree_key, source))?;
-            }
-            Ok(Some(LogicalRange::partition(manifest, tree_key, source)?))
-        }
-        SourceRemoval::PointDeletes => {
-            // Internal partitions (`level > 1`) carry no leaf metadata.
-            if header.level() == 1 {
-                stage_leaf_metadata_delete(mutations, manifest, tree_key, source)?;
-            }
-            mutations.delete(LogicalKey::Header {
-                index,
-                tree_key: tree_key.clone(),
-                partition: source,
-            })?;
-            Ok(None)
-        }
+    // The leaf's `LeafCounter` lives outside the partition prefix.
+    if header.level() == 1 {
+        mutations.delete(leaf_counter_key(index, tree_key, source))?;
     }
+    LogicalRange::partition(manifest, tree_key, source)
 }
 
 #[cfg(test)]
@@ -1447,7 +1349,7 @@ mod tests {
 
     use super::{
         AtomicLeafMergePlan, AtomicLeafSplitPlan, ExposeOutcome, MergeOrBegin, MergeStart,
-        RawLeafDrainEntry, SourceRemoval, SplitStart, merge_or_begin, split_or_expose,
+        RawLeafDrainEntry, SplitStart, merge_or_begin, split_or_expose,
     };
 
     fn merge_moves(
@@ -1664,10 +1566,7 @@ mod tests {
         let assign_left = [true, true, true, false, false];
         let synopses = [left_syn.clone(), right_syn.clone()];
 
-        for removal in [
-            SourceRemoval::TransactionalClear,
-            SourceRemoval::PointDeletes,
-        ] {
+        {
             let mut raw = RecordingWriteTxn::default();
             let put_kv =
                 |raw: &mut RecordingWriteTxn, key: &LogicalKey, value: &PersistentValue| {
@@ -1765,7 +1664,6 @@ mod tests {
                 assign_left: &assign_left,
                 routings: &routings,
                 target_synopses: Some(&synopses),
-                source_removal: removal,
             };
             let mut txn = WriteLogicalTxn::for_index(raw, &manifest, limits, budget);
             let outcome = split_or_expose(
@@ -1812,10 +1710,7 @@ mod tests {
                     Bytes::from(keys::leaf_counter_key(id(1), &tree_key, pk(2))),
                 ]
             );
-            assert_eq!(
-                after.cleared.len(),
-                usize::from(removal == SourceRemoval::TransactionalClear)
-            );
+            assert_eq!(after.cleared.len(), 1);
             // Source prefix and MaintenanceHint(source) are completely gone.
             let source_prefix = keys::partition_range(id(1), &tree_key, pk(2));
             assert!(after.read.data.keys().all(
@@ -2002,10 +1897,7 @@ mod tests {
             entries.push((rec_id, raw_entry));
         }
 
-        for removal in [
-            SourceRemoval::TransactionalClear,
-            SourceRemoval::PointDeletes,
-        ] {
+        {
             // Case A: Non-empty leaf (2 entries) merges into peer pk(3) (count 5 -> 7 > max 6),
             // emitting target_followups=[pk(3)], single ChildDelta(-pk(2)), and retiring pk(2).
             let (raw, parent_before, peer_digest) = seed_two_leaf_merge_fixture(
@@ -2020,7 +1912,6 @@ mod tests {
             let plan = AtomicLeafMergePlan {
                 snapshot_epoch: 7,
                 moves: &merge_moves(&entries, &targets),
-                source_removal: removal,
             };
             let mut txn = WriteLogicalTxn::for_index(raw, &manifest, limits, budget);
             let outcome = merge_or_begin(&mut txn, &tree_key, pk(2), Some(&plan))
@@ -2042,10 +1933,7 @@ mod tests {
             assert_eq!(target_followups, vec![pk(3)]);
 
             let after = txn.into_raw();
-            assert_eq!(
-                after.cleared.len(),
-                usize::from(removal == SourceRemoval::TransactionalClear)
-            );
+            assert_eq!(after.cleared.len(), 1);
             let source_prefix = keys::partition_range(id(1), &tree_key, pk(2));
             assert!(after.read.data.keys().all(
                 |k| k.as_slice() < source_prefix.start() || k.as_slice() >= source_prefix.end()
@@ -2140,7 +2028,6 @@ mod tests {
             let empty_plan = AtomicLeafMergePlan {
                 snapshot_epoch: 9,
                 moves: &[],
-                source_removal: removal,
             };
             let mut txn_empty = WriteLogicalTxn::for_index(raw_empty, &manifest, limits, budget);
             let outcome_empty = merge_or_begin(&mut txn_empty, &tree_key, pk(2), Some(&empty_plan))
@@ -2210,7 +2097,6 @@ mod tests {
         let plan = AtomicLeafMergePlan {
             snapshot_epoch: 7,
             moves: &merge_moves(&entries, &targets),
-            source_removal: SourceRemoval::PointDeletes,
         };
         let mut txn = WriteLogicalTxn::for_index(raw, &manifest, limits, budget);
         assert_eq!(

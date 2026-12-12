@@ -289,7 +289,6 @@ const ALLOWED_LABEL_VALUES: &[(&str, &[&str])] = &[
             "index_already_exists",
             "index_building",
             "index_not_found",
-            "index_dropping",
             "record_already_exists",
             "unsupported_format",
             "unsupported",

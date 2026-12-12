@@ -950,16 +950,16 @@ async fn backend_limits_paginate_scans_and_bound_batches() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_dropping_or_dropped_index_fails_closed_for_search() {
+async fn a_building_or_dropped_index_fails_closed_for_search() {
     let backend = shared_backend(TestConfig::default());
     let runtime = make_runtime(backend.clone());
-    let dropping = runtime
-        .create_index("dropping", config())
+    let building = runtime
+        .create_index("building", config())
         .await
         .expect("create index");
 
-    // Flip the persisted Manifest to Dropping underneath the open handle.
-    let manifest = crate::support::read_manifest(&backend, dropping.logical_index_id()).await;
+    // Flip the persisted Manifest to Building underneath the open handle.
+    let manifest = crate::support::read_manifest(&backend, building.logical_index_id()).await;
     {
         let raw = backend.begin_write().await.expect("begin write");
         let limits = backend.hard_limits();
@@ -968,18 +968,18 @@ async fn a_dropping_or_dropped_index_fails_closed_for_search() {
         txn.put(
             LogicalKey::Manifest(manifest.logical_index_id()),
             PersistentValue::IndexManifest(Box::new(
-                manifest.with_lifecycle(IndexLifecycle::Dropping),
+                manifest.with_lifecycle(IndexLifecycle::Building),
             )),
         )
         .await
-        .expect("put dropping manifest");
-        txn.commit().await.expect("commit dropping manifest");
+        .expect("put building manifest");
+        txn.commit().await.expect("commit building manifest");
     }
-    let error = dropping
+    let error = building
         .search(search_request(4))
         .await
-        .expect_err("dropping index");
-    assert_eq!(error.kind(), ErrorKind::IndexDropping);
+        .expect_err("building index");
+    assert_eq!(error.kind(), ErrorKind::IndexBuilding);
 
     // A completed drop removes the Manifest; the stale handle fails closed.
     let dropped = runtime
@@ -2209,33 +2209,33 @@ async fn single_exact_tree_key_startup_coalescing_preserves_absence_lifecycle_an
         .expect_err("missing root header under present TreeManifest is corruption");
     assert_eq!(corrupt_err.kind(), ErrorKind::Corruption);
 
-    // 4. Manifest lifecycle error (IndexDropping) takes strict precedence over
+    // 4. Manifest lifecycle error (IndexBuilding) takes strict precedence over
     //    the missing RootHeader in the same coalesced startup batch_get.
     let manifest = crate::support::read_manifest(&backend, iid).await;
-    let dropping = manifest.with_lifecycle(IndexLifecycle::Dropping);
-    let dropping_bytes = ktann::storage::values::ValueCodec::bootstrap()
-        .encode(&PersistentValue::IndexManifest(Box::new(dropping)))
-        .expect("encode dropping");
+    let building = manifest.with_lifecycle(IndexLifecycle::Building);
+    let building_bytes = ktann::storage::values::ValueCodec::bootstrap()
+        .encode(&PersistentValue::IndexManifest(Box::new(building)))
+        .expect("encode building");
     {
         let mut write = backend.begin_write().await.expect("write");
         write
             .put(
                 Bytes::from(keys::manifest_key(iid)),
-                Bytes::from(dropping_bytes),
+                Bytes::from(building_bytes),
             )
             .await
-            .expect("put dropping");
+            .expect("put building");
         write.commit().await.expect("commit");
     }
-    let dropping_err = index
+    let building_err = index
         .search(search_request(4).with_predicate(Predicate::Compare {
             field: FieldId(0),
             op: CompareOp::Eq,
             value: Value::I64(1),
         }))
         .await
-        .expect_err("IndexDropping must beat missing RootHeader");
-    assert_eq!(dropping_err.kind(), ErrorKind::IndexDropping);
+        .expect_err("IndexBuilding must beat missing RootHeader");
+    assert_eq!(building_err.kind(), ErrorKind::IndexBuilding);
 
     runtime.shutdown().await.expect("shutdown");
 }

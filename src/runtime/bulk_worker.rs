@@ -17,12 +17,9 @@ use crate::storage::keys::LogicalKey;
 use crate::storage::values::{
     BuildDescriptor, BuildState, IndexLifecycle, IndexManifest, PersistentValue,
 };
-use crate::storage::{LogicalRange, LogicalScanCursor, ReadLogicalTxn, WriteLogicalTxn};
+use crate::storage::{LogicalRange, ReadLogicalTxn, WriteLogicalTxn};
 
-use super::{
-    CpuAdmission, OperationContext,
-    lifecycle::{self, RetryPolicy},
-};
+use super::{CpuAdmission, OperationContext, lifecycle::RetryPolicy};
 
 #[path = "bulk_pipeline.rs"]
 pub(crate) mod bulk_pipeline;
@@ -287,7 +284,6 @@ pub(crate) async fn manifest<T: WriteTxn>(
 fn check_building_lifecycle(lifecycle: IndexLifecycle, active_err: ErrorKind) -> Result<()> {
     match lifecycle {
         IndexLifecycle::Building => Ok(()),
-        IndexLifecycle::Dropping => Err(Error::new(ErrorKind::IndexDropping)),
         IndexLifecycle::Active => Err(Error::new(active_err)),
     }
 }
@@ -338,7 +334,7 @@ pub(crate) enum BuildView {
 
 /// Reads `(Index Manifest, BuildState)` in one snapshot with retry.
 ///
-/// A `Dropping` index, an absent manifest, and a recorded unit failure surface as errors;
+/// An absent manifest or a recorded unit failure surfaces as an error;
 /// a foreign identity or `BuildState` is `Corruption`.
 pub(crate) async fn read_build_view<B: Backend>(
     bulk: &BulkContext<'_, B>,
@@ -363,7 +359,6 @@ pub(crate) async fn read_build_view<B: Backend>(
         Some(PersistentValue::IndexManifest(m)) if m.has_same_immutable_identity(expected) => {
             match m.lifecycle() {
                 IndexLifecycle::Active => return Ok(BuildView::Active(*m)),
-                IndexLifecycle::Dropping => return Err(Error::new(ErrorKind::IndexDropping)),
                 IndexLifecycle::Building => {}
             }
         }
@@ -519,68 +514,33 @@ pub(crate) fn effective_budget(
     Ok(budget)
 }
 
-/// Clears serving KV keys (`0x01..0x05`) left by an earlier epoch before rewriting, via
-/// `transactional_clear_range` when supported or bounded point-delete pages otherwise,
-/// sharing [`lifecycle::prepare_range_clear_step`] with drop.
+/// Atomically clears serving KV keys (`0x01..0x05`) left by an earlier epoch before rewriting.
 pub(crate) async fn clear_stale_serving_data<B: Backend>(
     bulk: &mut BulkContext<'_, B>,
     index: &IndexManifest,
     fence: WriteFence,
-    budget: AdmissionBudget,
+    _budget: AdmissionBudget,
 ) -> Result<()> {
     let backend = bulk.backend();
-    let capabilities = backend.capabilities();
     let hard_limits = backend.hard_limits();
-    let txn_budget = if capabilities.transactional_clear_range {
-        backend.admission_budget()
-    } else {
-        budget
-    };
+    let txn_budget = backend.admission_budget();
     let range = LogicalRange::serving_data(index);
     let range_ref = &range;
-    let mut cursor: Option<LogicalScanCursor> = None;
-    loop {
-        let cursor_ref = cursor.as_ref();
-        let (more, next_cursor) = retry_ctx_write(
-            bulk,
-            backend.as_ref(),
-            txn_budget,
-            Operation::RunBulkBuild,
-            UnknownCommit::Retry,
-            |raw_boot| async move {
-                let mut txn =
-                    WriteLogicalTxn::for_index(raw_boot.into_raw(), index, hard_limits, txn_budget);
-                check_txn_fence(&mut txn, index, fence).await?;
-                match lifecycle::prepare_range_clear_step(
-                    &mut txn,
-                    range_ref,
-                    capabilities,
-                    cursor_ref,
-                    |_| false,
-                )
-                .await?
-                {
-                    lifecycle::RangeClearStep::ClearedAll => Ok((Some(txn), (false, None))),
-                    lifecycle::RangeClearStep::Empty => {
-                        txn.rollback().await;
-                        Ok((None, (false, None)))
-                    }
-                    lifecycle::RangeClearStep::Advance { cursor } => {
-                        txn.rollback().await;
-                        Ok((None, (true, Some(cursor))))
-                    }
-                    lifecycle::RangeClearStep::DeletedBatch { next_cursor, more } => {
-                        Ok((Some(txn), (more, next_cursor)))
-                    }
-                }
-            },
-        )
-        .await?;
-        if !more {
-            return Ok(());
-        }
-        cursor = next_cursor;
-    }
+    retry_ctx_write(
+        bulk,
+        backend.as_ref(),
+        txn_budget,
+        Operation::RunBulkBuild,
+        UnknownCommit::Retry,
+        |raw_boot| async move {
+            let mut txn =
+                WriteLogicalTxn::for_index(raw_boot.into_raw(), index, hard_limits, txn_budget);
+            check_txn_fence(&mut txn, index, fence).await?;
+            txn.clear_range(range_ref).await?;
+            Ok((Some(txn), ()))
+        },
+    )
+    .await
 }
 
 pub(super) fn split_into_chunks(
@@ -715,9 +675,7 @@ pub(crate) async fn record_failure<B: Backend>(
                 Err(e)
                     if matches!(
                         e.kind(),
-                        ErrorKind::IndexDropping
-                            | ErrorKind::IndexNotFound
-                            | ErrorKind::InvalidArgument
+                        ErrorKind::IndexNotFound | ErrorKind::InvalidArgument
                     ) =>
                 {
                     txn.rollback().await;

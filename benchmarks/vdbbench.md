@@ -20,13 +20,9 @@ values are ingested with their vectors; filtering runs inside KTANN search
 before exact reranking. Incremental online and read/write workloads are not
 supported.
 
-For RocksDB, the bridge assigns one eighth of the Runtime's default decoded
-cache budget to a native row cache and leaves seven eighths for
-`PartitionCache` (keeping the combined capacity unchanged and the native block
-cache independent). Startup logs record the row-cache capacity and companion
-reports record the remaining partition capacity; this targets repeated
-exact-rerank record reads and can use more resident memory than a partition-only
-cache. FoundationDB keeps its default allocation.
+Both RocksDB and FoundationDB keep the Runtime's full `PartitionCache`
+allocation (RocksDB's native row cache is incompatible with `DeleteRange` and
+is left disabled; its block cache remains independent).
 
 ## Lifecycle and controls
 
@@ -103,9 +99,8 @@ JSON` ([routing experiments](routing-experiments.md)) at startup.
 
 ### Reusing a frozen index
 
-`--partition-cache-bytes N` overrides the Runtime's `PartitionCache` budget
-(RocksDB still gives one eighth of it to the row cache), for measuring serving
-with a cache smaller than the working set.
+`--partition-cache-bytes N` overrides the Runtime's `PartitionCache` budget for
+measuring serving with a cache smaller than the working set.
 
 Start the bridge with `--preserve-index true` so shutdown closes `Runtime`
 without dropping the Logical Index. Restart with the same database path and

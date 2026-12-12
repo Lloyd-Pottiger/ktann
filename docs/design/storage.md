@@ -11,7 +11,7 @@ same-order multi-range `batch_scan` — one independently paginated page per ran
 from one backend interaction. A `WriteTxn` adds I/O-free `protect`, the
 read-and-protect conveniences `get_for_update` and `batch_get_for_update`,
 `put`, `delete`, bounded `batch_mutate` (puts, deletes, and commutative
-little-endian `Add`s), optional transactional `clear_range`, and consuming
+little-endian `Add`s), transactional `clear_range`, and consuming
 `commit`/`rollback`.
 
 Conflicts come only from protected keys: a commit aborts with
@@ -28,7 +28,7 @@ Every adapter provides:
 - read-your-writes behavior, including adds;
 - protected keys as the only source of conflicts;
 - ordered, half-open forward scans with explicit item/byte bounds;
-- hard limits, conservative admission budgets, and declared capabilities;
+- hard limits and conservative admission budgets;
 - an asynchronous native-resource shutdown hook invoked after Runtime drain;
 - error classes `RetryableAbort`, `CommitOutcomeUnknown`, `LimitExceeded`,
   `Unsupported`, `Corruption`, and `Other`.
@@ -69,7 +69,7 @@ immutable read snapshots and optimistic write transactions. Each
 Commits validate protected point reads (including absent-key ABA changes), cap
 conflict history at 100,000 key references / 8 MiB of key bytes, enforce 10,000-byte
 keys, 100,000-byte values, and 10,000 mutations / 1 MiB mutation budgets, and
-omit transactional range clear. See the
+support transactional `clear_range`. See the
 [Memory adapter guide](../../ktann-memory/README.md) and
 [ADR 0024](../adr/0024-production-memory-adapter.md).
 
@@ -88,22 +88,25 @@ transactions to `TransactionTooLarge`. See the
 
 ### 3.3 RocksDB
 
-RocksDB (`ktann-rocksdb`) wraps `OptimisticTransactionDB` with a shared
+RocksDB (`ktann-rocksdb`) wraps plain `rocksdb::DB` with a shared
 `BlockingPool` (`RocksDbConfig::blocking_resource_limit`), WAL enabled,
-`sync=true`, and no transactional range clear. Its native optimistic
-transaction is only the snapshot read-your-writes buffer: RocksDB would also
-validate written keys, so the adapter validates protected keys against its own
-bounded in-process conflict history and publishes validated batches through a
-leader-follower group commit that holds the tracker lock only for in-memory
-validation (never across WAL sync) and merges queued commits into one ordered
-`WriteBatch` per sync. Adds are merge operands applied by the
-merge operator that `open_database` installs on the default column family,
-whose handle the database must expose; construction rejects it otherwise
-(`InvalidArgument`). `ReadTxn` owns an immutable native snapshot directly,
-serves `batch_get` through RocksDB's batched `MultiGet` on that handle, and
-acquires a `ReadPermit` only for each short `block_in_place` read call; `WriteTxn` holds one permit through native cleanup
-on a lazily spawned reusable `write_actor` thread so async drops remain
-nonblocking and `Runtime::shutdown` awaits `BlockingPool::wait_for_idle`. See the
+`sync=true`, and native transactional `clear_range` via
+`WriteBatch::delete_range_cf`. Both `ReadTxn` and `WriteTxn` own an immutable
+native snapshot directly without pinning a worker thread or blocking permit
+across `.await`, acquiring a short-lived `BlockingPermit` (`block_in_place` on
+multi-thread runtimes, inline on `current_thread`) only around each synchronous
+native read or active group commit. `WriteTxn` stages puts, deletes, adds, and
+range clears in an in-memory read-your-writes overlay; commit validates
+protected keys (against both committed writes and cleared ranges) in the
+adapter's bounded in-process conflict history and publishes validated batches
+through an async leader-follower group commit where only the active leader
+holds a blocking permit during WAL sync (merging queued commits into one
+ordered `WriteBatch` per sync while followers await a `oneshot`). Adds are
+merge operands applied by the `ktann.add_le` merge operator that `open_database`
+installs on the default column family, whose handle the database must expose
+for `batched_multi_get_cf_opt` and `delete_range_cf`; construction rejects it
+otherwise (`InvalidArgument`). `Runtime::shutdown` awaits
+`BlockingPool::wait_for_idle`. See the
 [RocksDB adapter guide](../../ktann-rocksdb/README.md).
 
 ## 4. Persistent identity and lifecycle
@@ -113,25 +116,23 @@ Create reserves an ID and atomically inserts the name mapping and Active
 Manifest. Bulk Build instead reserves a hidden Building Manifest and an initial
 `BuildState` (`0x05`) embedding the immutable source identity and construction
 options; [publication](bulk-build.md#45-unit-receipts-and-publication)
-transitions it to Active after exact conservation checks. ID gaps are valid. Drop
-transitions the Manifest to Dropping before deleting data. Each drop binds the
-first resolved Logical Index ID across all transactions, retries, and
-unknown-outcome recovery. An absent name mapping or a mapping to another ID
-proves the original target was removed; the operation succeeds without touching a
-same-name replacement. Bulk Build abort additionally rejects an Active Manifest
-for its bound ID.
+transitions it to Active after exact conservation checks. ID gaps are valid.
+Drop executes as a single atomic transaction that range-clears the index's
+complete owned keyspace (including its Manifest) via `clear_range` and deletes
+the Index Name mapping. Each drop binds the first resolved Logical Index ID
+across retries and unknown-outcome recovery. An absent name mapping or a
+mapping to another ID proves the original target was removed; the operation
+succeeds without touching a same-name replacement. Bulk Build abort
+additionally rejects an Active Manifest for its bound ID.
 
 All ordinary operations validate Active state; mutations update-protect that
 Manifest read. Each `IndexManifest` precomputes its canonical Active wire bytes
 (`expected_active_manifest_bytes`), so hot read paths validate the persisted
 Manifest with a zero-allocation `memcmp` and fall back to full decoding only on
-mismatch to classify `IndexDropping`, `IndexBuilding`, or `Corruption`.
+mismatch to classify `IndexBuilding` or `Corruption`.
 
-FoundationDB may atomically clear the complete data range and remove the
-Dropping Manifest. Without transactional range clear, core deletes bounded
-pages of logical keys while preserving the Dropping Manifest, then atomically
-removes the empty Manifest and name mapping. Unknown outcomes recover by reading
-the lifecycle records.
+Unknown outcomes recover by reading the lifecycle records (`IndexNameDirectory`
+and `Manifest`).
 
 ## 5. Logical keyspace
 
@@ -379,23 +380,17 @@ keys/values, range endpoints, and physical key overhead.
 
 Split and merge drain a source while its committed transition state remains
 searchable. The exact zero source count (read with its `LeafCounter` protected
-for a leaf) proves that all entries have drained;
-only fixed source metadata (plus any `ChildDelta` window and persisted graph
-keys on an internal source) remains. One final transaction validates that proof,
-changes topology, and removes the source:
+for a leaf) proves that all entries have drained; only fixed source metadata
+(plus any `ChildDelta` window and persisted graph keys on an internal source)
+remains. One final transaction validates that proof, changes topology, deletes
+any out-of-prefix keys (`MaintenanceHint` and, for a leaf, `LeafCounter`), and
+atomically removes the complete source prefix in O(1) via transactional
+`clear_range`, without rescanning entries or leaving a terminal state awaiting
+paged cleanup. Root split completion instead converts the stable root in place,
+as defined by [Maintenance](maintenance.md#43-complete).
 
-- with transactional range clear, clear the complete source prefix in O(1);
-- otherwise (`PointDeletes`), delete its fixed metadata keys plus any retained
-  `ChildDelta`, `GraphDescriptor`, and `GraphChunk` keys under the retiring
-  internal source prefix.
-
-Both paths remove the source atomically with the topology switch without
-rescanning entries or leaving a terminal state awaiting paged cleanup. Root split
-completion instead converts the stable root in place, as defined by
-[Maintenance](maintenance.md#43-complete).
-
-Full index drop has no equivalent zero-count proof; its bounded deletion and
-Dropping lifecycle are defined in
+Full index drop likewise executes as a single atomic `clear_range` over the
+index prefix; see
 [persistent identity and lifecycle](#4-persistent-identity-and-lifecycle).
 
 ## 9. Verification
@@ -406,7 +401,7 @@ resource ceilings, and simulated restart; default adapter builds omit this
 instrumentation. Tests cover snapshot consistency, read-your-writes, conflicts,
 gap-free scan pagination across item and byte boundaries, empty ranges,
 oversized values, exact-boundary exhaustion, batched multi-range scans, limits,
-rollback, commit outcome, range-clear capability, and durability.
+rollback, commit outcome, transactional `clear_range`, and durability.
 
 Codec tests use golden bytes, ordering properties, malformed/noncanonical input,
 and cross-process deterministic vectors for rotation, Tree Key, values,

@@ -186,11 +186,9 @@ When `split::advance_observed` observes an over-maximum `Ready` leaf
      `child_digest - H(L) + H(left) + H(right)`), stages ONE
      `ChildDelta(P, new_epoch) = { added: [left, right], removed: [L] }` (plus
      rolling-window expiry delete), updates `MaintenanceHint(P)` on actionable
-     or graph-drift boundary crossings, and retires `L` via `TransactionalClear`
-     (`txn.apply` + `txn.clear_range(partition_prefix(L))`, plus a point delete
-     of `LeafCounter(L)`, which lives outside the prefix) or `PointDeletes`
-     (`Header(L)`, `LeafCounter(L)`, optional `Synopsis(L)`, `LeafCenter(L)`,
-     and all `LeafEntry(L, id)`).
+     or graph-drift boundary crossings, and retires `L` via transactional
+     `clear_range(partition_prefix(L))` plus a point delete of `LeafCounter(L)`,
+     which lives outside the prefix.
    - **Root (`L == PartitionKey(1)`)**: promotes `ROOT` in place from level 1 to
      level 2 using point deletes only (never `clear_range(ROOT)`) for all
      `LeafEntry(ROOT, id)`, `LeafCounter(ROOT)`, `LeafCenter(ROOT)`, and
@@ -346,7 +344,8 @@ For an undersized non-root `Ready` leaf (`level == 1`,
    and `MaintenanceHint`s,
    removes `ChildEntry(P, L)` with one parent membership commit (one
    `ChildDelta(P) = { added: [], removed: [L] }`), and retires `L` via
-   `TransactionalClear` or `PointDeletes`.
+   transactional `clear_range(partition_prefix(L))` plus a point delete of
+   `LeafCounter(L)`.
 3. **Same-transaction `begin_merge` fallback**: If `cache_epoch` changed, a
    target or witness left `Ready`, or the staged mutations exceed
    `AdmissionBudget` / `MAX_TXN_AFFECTED_BYTES`, the same transaction runs

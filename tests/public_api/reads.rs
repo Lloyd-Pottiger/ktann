@@ -13,8 +13,7 @@ use ktann::api::{
 };
 use ktann::storage::WriteLogicalTxn;
 use ktann::storage::backend::{
-    AdmissionBudget, Backend, Capabilities, HardLimits, ReadOps, ReadTxn, ScanLimits, ScanPage,
-    WriteTxn,
+    AdmissionBudget, Backend, HardLimits, ReadOps, ReadTxn, ScanLimits, ScanPage, WriteTxn,
 };
 use ktann::storage::keys::{self, KeyRange, TreeKey};
 use ktann::storage::values::{
@@ -393,7 +392,7 @@ async fn reads_use_one_consistent_backend_snapshot() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn dropping_manifest_fails_reads_closed() {
+async fn building_manifest_fails_reads_closed() {
     let shared = backend(TestConfig::default());
     let manifest = seed_named_index(
         &shared,
@@ -407,18 +406,18 @@ async fn dropping_manifest_fails_reads_closed() {
     let runtime = make_runtime(shared.clone());
     let index = runtime.open_index("docs").await.expect("open index");
 
-    put_manifest(&shared, manifest.with_lifecycle(IndexLifecycle::Dropping)).await;
+    put_manifest(&shared, manifest.with_lifecycle(IndexLifecycle::Building)).await;
 
     let get = index
         .get(Bytes::from_static(b"alpha"), GetOptions::default())
         .await
-        .expect_err("dropping index rejects get");
-    assert_eq!(get.kind(), ErrorKind::IndexDropping);
+        .expect_err("building index rejects get");
+    assert_eq!(get.kind(), ErrorKind::IndexBuilding);
     let batch = index
         .batch_get(vec![Bytes::from_static(b"alpha")], GetOptions::default())
         .await
-        .expect_err("dropping index rejects batch_get");
-    assert_eq!(batch.kind(), ErrorKind::IndexDropping);
+        .expect_err("building index rejects batch_get");
+    assert_eq!(batch.kind(), ErrorKind::IndexBuilding);
 
     runtime.shutdown().await.expect("shutdown");
 }
@@ -1000,10 +999,6 @@ impl Backend for FaultingReadBackend {
 
     fn admission_budget(&self) -> AdmissionBudget {
         self.inner.admission_budget()
-    }
-
-    fn capabilities(&self) -> Capabilities {
-        self.inner.capabilities()
     }
 
     async fn shutdown(&self) {

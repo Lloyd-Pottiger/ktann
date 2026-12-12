@@ -118,18 +118,6 @@ pub fn run() -> Result<(), String> {
             use ktann_rocksdb::{BackendNamespace, RocksDbBackend};
             let mut config = rocksdb::Options::default();
             config.create_if_missing(true);
-            // Share the existing cache budget between decoded partitions and
-            // native point-read results; record validity remains RocksDB-owned.
-            let cache_bytes = runtime_config.partition_cache_bytes();
-            let row_bytes = cache_bytes / 8;
-            let row_cache = rocksdb::Cache::new_lru_cache(
-                usize::try_from(row_bytes).map_err(|_| "row cache exceeds address space")?,
-            );
-            config.set_row_cache(&row_cache);
-            let runtime_config = runtime_config
-                .with_partition_cache_bytes(cache_bytes - row_bytes)
-                .map_err(|e| e.to_string())?;
-            eprintln!("rocksdb_row_cache_capacity_bytes={row_bytes}");
             let db = Arc::new(
                 ktann_rocksdb::open_database(&config, &options.database)
                     .map_err(|e| e.to_string())?,

@@ -9,7 +9,6 @@ pub mod test_support;
 #[cfg(feature = "test-support")]
 use test_support::{
     CommitFault, CommitOutcome, Control, Diagnostics, HistoryEntry, Lease, WriteFaultPoint,
-    range_contains,
 };
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -21,8 +20,8 @@ use imbl::OrdMap;
 use ktann::api::{Error, ErrorKind, Result};
 use ktann::storage::TransactionSize;
 use ktann::storage::backend::{
-    AdmissionBudget, Backend, Capabilities, CommitStart, HardLimits, Mutation, ReadOps, ReadTxn,
-    ScanLimits, ScanPage, ScanPageBuilder, WriteTxn, add_le,
+    AdmissionBudget, Backend, CommitStart, HardLimits, Mutation, ReadOps, ReadTxn, ScanLimits,
+    ScanPage, ScanPageBuilder, WriteTxn, add_le,
 };
 use ktann::storage::keys::KeyRange;
 
@@ -82,7 +81,6 @@ struct State {
 struct Revision {
     number: u64,
     keys: Vec<Bytes>,
-    #[cfg(feature = "test-support")]
     cleared: Vec<KeyRange>,
 }
 
@@ -126,7 +124,6 @@ impl State {
                     self.modified.remove(&key);
                 }
             }
-            #[cfg(feature = "test-support")]
             for range in revision.cleared {
                 self.history_keys -= 2;
                 self.history_bytes -= range.start().len() + range.end().len();
@@ -182,19 +179,6 @@ impl Backend for MemoryBackend {
         }
     }
 
-    fn capabilities(&self) -> Capabilities {
-        #[cfg(feature = "test-support")]
-        {
-            self.control.config.capabilities
-        }
-        #[cfg(not(feature = "test-support"))]
-        {
-            Capabilities {
-                transactional_clear_range: false,
-            }
-        }
-    }
-
     async fn begin_read(&self) -> Result<MemoryReadTxn> {
         #[cfg(feature = "test-support")]
         let lease = self.control.admit()?;
@@ -228,7 +212,6 @@ impl Backend for MemoryBackend {
             writes: BTreeMap::new(),
             adds: BTreeMap::new(),
             size: TransactionSize::default(),
-            #[cfg(feature = "test-support")]
             clears: Vec::new(),
         })
     }
@@ -356,7 +339,6 @@ pub struct MemoryWriteTxn<'a> {
     /// to the latest committed value at commit so concurrent adds accumulate.
     adds: BTreeMap<Bytes, Vec<Bytes>>,
     size: TransactionSize,
-    #[cfg(feature = "test-support")]
     clears: Vec<KeyRange>,
 }
 
@@ -559,15 +541,10 @@ impl WriteTxn for MemoryWriteTxn<'_> {
         Ok(())
     }
 
-    async fn clear_range(&mut self, _range: &KeyRange) -> Result<()> {
+    async fn clear_range(&mut self, range: &KeyRange) -> Result<()> {
         #[cfg(feature = "test-support")]
-        {
-            self.backend.control.count(|c| c.clear_range += 1);
-            if self.backend.capabilities().transactional_clear_range {
-                return self.stage_clear(_range);
-            }
-        }
-        Err(Error::new(ErrorKind::Unsupported))
+        self.backend.control.count(|c| c.clear_range += 1);
+        self.stage_clear(range)
     }
 
     /// Checks conflicts and publishes the buffered write set under one backend lock.
@@ -600,11 +577,8 @@ impl WriteTxn for MemoryWriteTxn<'_> {
                 || self
                     .protected
                     .iter()
-                    .any(|key| state.modified.get(key).is_some_and(|r| *r > self.revision)));
-        #[cfg(feature = "test-support")]
-        let conflict = conflict
-            || (!self.protected.is_empty()
-                && state.history.iter().any(|r| {
+                    .any(|key| state.modified.get(key).is_some_and(|r| *r > self.revision))
+                || state.history.iter().any(|r| {
                     r.number > self.revision
                         && r.cleared.iter().any(|range| {
                             self.protected.iter().any(|key| range_contains(range, key))
@@ -623,7 +597,6 @@ impl WriteTxn for MemoryWriteTxn<'_> {
         let mut data = state.data.clone();
         #[cfg(feature = "test-support")]
         let mut db_bytes = state.diagnostics.db_bytes;
-        #[cfg(feature = "test-support")]
         for range in &self.clears {
             let keys: Vec<_> = data
                 .range::<_, [u8]>((Included(range.start()), Excluded(range.end())))
@@ -631,7 +604,12 @@ impl WriteTxn for MemoryWriteTxn<'_> {
                 .collect();
             for key in keys {
                 let value = data.remove(&key).expect("range member");
-                db_bytes -= key.len() + value.len();
+                #[cfg(feature = "test-support")]
+                {
+                    db_bytes -= key.len() + value.len();
+                }
+                #[cfg(not(feature = "test-support"))]
+                let _ = value;
             }
         }
         for (key, value) in &self.writes {
@@ -682,7 +660,6 @@ impl WriteTxn for MemoryWriteTxn<'_> {
         }
         state.history_keys += self.writes.len() + self.adds.len();
         state.history_bytes += written().map(Bytes::len).sum::<usize>();
-        #[cfg(feature = "test-support")]
         for range in &self.clears {
             state.history_keys += 2;
             state.history_bytes += range.start().len() + range.end().len();
@@ -690,7 +667,6 @@ impl WriteTxn for MemoryWriteTxn<'_> {
         state.history.push_back(Revision {
             number: revision,
             keys: written().cloned().collect(),
-            #[cfg(feature = "test-support")]
             cleared: self.clears.clone(),
         });
         state.data = data;
@@ -710,26 +686,28 @@ impl WriteTxn for MemoryWriteTxn<'_> {
     async fn rollback(self) {}
 }
 
-#[cfg(feature = "test-support")]
 impl MemoryWriteTxn<'_> {
-    /// Simulates an adapter's native range-clear capability for core protocols.
+    /// Stages a transactional range clear in the private read view and commit delta.
     fn stage_clear(&mut self, range: &KeyRange) -> Result<()> {
         if range.start() >= range.end() {
             return Ok(());
         }
         self.view.validate_key(range.start())?;
         self.view.validate_key(range.end())?;
-        let clears = test_support::merge_clear_range(&self.clears, range);
-        let retained = self
-            .writes
-            .keys()
-            .chain(self.adds.keys())
-            .filter(|key| !range_contains(range, key))
-            .count();
+        let clears = merge_clear_range(&self.clears, range);
         let bytes = range.start().len() + range.end().len();
         let budget = self.backend.admission_budget();
-        if retained + clears.len() > self.backend.control.config.max_mutation_buffer {
-            return Err(Error::new(ErrorKind::LimitExceeded));
+        #[cfg(feature = "test-support")]
+        {
+            let retained = self
+                .writes
+                .keys()
+                .chain(self.adds.keys())
+                .filter(|key| !range_contains(range, key))
+                .count();
+            if retained + clears.len() > self.backend.control.config.max_mutation_buffer {
+                return Err(Error::new(ErrorKind::LimitExceeded));
+            }
         }
         self.size = self.size.with_charge(1, bytes, budget)?;
         self.writes.retain(|key, _| !range_contains(range, key));
@@ -746,6 +724,42 @@ impl MemoryWriteTxn<'_> {
         self.clears = clears;
         Ok(())
     }
+}
+
+/// Coalesces overlapping or touching clear ranges into an ordered, disjoint inventory.
+fn merge_clear_range(clear_ranges: &[KeyRange], added: &KeyRange) -> Vec<KeyRange> {
+    let mut merged = Vec::with_capacity(clear_ranges.len().saturating_add(1));
+    let mut start = added.start().to_vec();
+    let mut end = added.end().to_vec();
+    let mut inserted = false;
+
+    for range in clear_ranges {
+        if range.end() < start.as_slice() {
+            merged.push(range.clone());
+        } else if end.as_slice() < range.start() {
+            if !inserted {
+                merged.push(KeyRange::new(start.clone(), end.clone()));
+                inserted = true;
+            }
+            merged.push(range.clone());
+        } else {
+            if range.start() < start.as_slice() {
+                start = range.start().to_vec();
+            }
+            if range.end() > end.as_slice() {
+                end = range.end().to_vec();
+            }
+        }
+    }
+
+    if !inserted {
+        merged.push(KeyRange::new(start, end));
+    }
+    merged
+}
+
+fn range_contains(range: &KeyRange, key: &[u8]) -> bool {
+    range.start() <= key && key < range.end()
 }
 
 impl Drop for MemoryWriteTxn<'_> {

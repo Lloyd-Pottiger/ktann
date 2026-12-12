@@ -60,7 +60,7 @@ fn rich_manifest() -> IndexManifest {
     for (value, byte) in seed.iter_mut().zip(0_u8..) {
         *value = byte;
     }
-    IndexManifest::new(IndexLifecycle::Dropping, id(7), config, seed).expect("valid manifest")
+    IndexManifest::new(IndexLifecycle::Building, id(7), config, seed).expect("valid manifest")
 }
 
 fn index_codec(manifest: &IndexManifest) -> ValueCodec<'_> {
@@ -1080,7 +1080,7 @@ fn building_manifest_and_reserved_build_state_have_canonical_bytes() {
     let bytes = codec
         .encode(&PersistentValue::IndexManifest(Box::new(building.clone())))
         .unwrap();
-    assert_eq!(&bytes[..4], &[2, 0, 1, 2]);
+    assert_eq!(&bytes[..4], &[2, 0, 1, 1]);
     assert_eq!(
         decode(codec, &LogicalKey::Manifest(id(1)), &bytes).unwrap(),
         PersistentValue::IndexManifest(Box::new(building))

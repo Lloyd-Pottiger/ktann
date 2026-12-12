@@ -351,13 +351,13 @@ async fn a_closed_runtime_rejects_mutations() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_dropping_or_dropped_index_fails_closed() {
+async fn a_building_or_dropped_index_fails_closed() {
     let backend = backend(TestConfig::default());
     let runtime = make_runtime(backend.clone());
-    let dropping = make_index(&runtime).await;
+    let building = make_index(&runtime).await;
 
-    // Flip the persisted Manifest to Dropping underneath the open handle.
-    let manifest = read_manifest(&backend, dropping.logical_index_id()).await;
+    // Flip the persisted Manifest to Building underneath the open handle.
+    let manifest = read_manifest(&backend, building.logical_index_id()).await;
     {
         let raw = backend.begin_write().await.expect("begin write");
         let limits = backend.hard_limits();
@@ -366,18 +366,18 @@ async fn a_dropping_or_dropped_index_fails_closed() {
         txn.put(
             LogicalKey::Manifest(manifest.logical_index_id()),
             PersistentValue::IndexManifest(Box::new(
-                manifest.with_lifecycle(IndexLifecycle::Dropping),
+                manifest.with_lifecycle(IndexLifecycle::Building),
             )),
         )
         .await
-        .expect("put dropping manifest");
-        txn.commit().await.expect("commit dropping manifest");
+        .expect("put building manifest");
+        txn.commit().await.expect("commit building manifest");
     }
-    let error = dropping
+    let error = building
         .insert(record(&rid(1), 1.0, 1))
         .await
-        .expect_err("dropping index");
-    assert_eq!(error.kind(), ErrorKind::IndexDropping);
+        .expect_err("building index");
+    assert_eq!(error.kind(), ErrorKind::IndexBuilding);
 
     // A completed drop removes the Manifest; the stale handle fails closed.
     let dropped = runtime

@@ -27,10 +27,10 @@ use crate::support::builders::{
 };
 use crate::support::topology_probe::{
     TreeKeys, all_partitions, assert_exact_membership, assert_fault_kind, assert_searchable,
-    backend, backend_with_clear, centroid_of, config, drive_split_to_completion, edge_of,
-    header_of, hint_of, leaf_entry_of, location_of, make_runtime, put_entries, reachable_leaves,
-    record, retry, rid, scan_child_entries, scan_leaf_entries, seed_records, stage_drained_branch,
-    state_of, synopsis_of,
+    backend, centroid_of, config, drive_split_to_completion, edge_of, header_of, hint_of,
+    leaf_entry_of, location_of, make_runtime, put_entries, reachable_leaves, record, retry, rid,
+    scan_child_entries, scan_leaf_entries, seed_records, stage_drained_branch, state_of,
+    synopsis_of,
 };
 use crate::support::{CommitFault, MemoryBackend, read_manifest};
 
@@ -312,8 +312,9 @@ async fn seed_completable_non_root_split(
 // ---------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn completion_uses_range_clear_when_the_backend_supports_it() {
-    for backend in [backend(), backend_with_clear()] {
+async fn completion_uses_range_clear() {
+    {
+        let backend = backend();
         let (runtime, index, manifest, key) = open_index(&backend, config(1, 4)).await;
         let mut records = seed_records(&index, 1, 6).await;
 
@@ -851,21 +852,16 @@ async fn finalize_recovers_from_every_commit_outcome() {
         drain_to_zero(&backend, &manifest, &key, pk(1)).await;
         backend.push_fault(fault).expect("push fault");
         let mut txn = write_txn(&backend, &manifest).await;
-        topology::finalize_split(&mut txn, &key, pk(1), topology::SourceRemoval::PointDeletes)
+        topology::finalize_split(&mut txn, &key, pk(1))
             .await
             .expect("finalize op");
         let error = txn.commit().await.expect_err("injected fault");
         assert_fault_kind(fault, &error);
 
         let mut retry_txn = write_txn(&backend, &manifest).await;
-        let redriven = topology::finalize_split(
-            &mut retry_txn,
-            &key,
-            pk(1),
-            topology::SourceRemoval::PointDeletes,
-        )
-        .await
-        .expect("redriven finalize");
+        let redriven = topology::finalize_split(&mut retry_txn, &key, pk(1))
+            .await
+            .expect("redriven finalize");
         match fault {
             // The committed finalize converted the root; it is no longer
             // Draining, which is the documented rediscovery signal.
@@ -1123,14 +1119,9 @@ async fn completion_hints_a_promoted_target_whose_mark_a_concurrent_cleanup_dele
 
     // Completion observes PK 4 within bounds (3 of at most 4 entries).
     let mut finalize = write_txn(&backend, &manifest).await;
-    topology::finalize_split(
-        &mut finalize,
-        &key,
-        pk(2),
-        topology::SourceRemoval::PointDeletes,
-    )
-    .await
-    .expect("finalize");
+    topology::finalize_split(&mut finalize, &key, pk(2))
+        .await
+        .expect("finalize");
 
     // Concurrent foreground writes push PK 4 past the maximum and mark it; a
     // cleanup then deletes the mark because a `ReceivingSplit` target is not
@@ -1182,10 +1173,9 @@ async fn finalize_fails_closed_on_a_missing_or_duplicate_incoming_edge() {
         .expect("delete edge");
     txn.commit().await.expect("commit");
     let mut txn = write_txn(&backend, &manifest).await;
-    let error =
-        topology::finalize_split(&mut txn, &key, pk(2), topology::SourceRemoval::PointDeletes)
-            .await
-            .expect_err("missing incoming edge");
+    let error = topology::finalize_split(&mut txn, &key, pk(2))
+        .await
+        .expect_err("missing incoming edge");
     assert_eq!(error.kind(), ErrorKind::Corruption);
     txn.rollback().await;
 
@@ -1219,10 +1209,9 @@ async fn finalize_fails_closed_on_a_missing_or_duplicate_incoming_edge() {
         .expect("delete level-2 sibling edge");
     txn.commit().await.expect("commit duplicate");
     let mut txn = write_txn(&backend, &manifest).await;
-    let error =
-        topology::finalize_split(&mut txn, &key, pk(2), topology::SourceRemoval::PointDeletes)
-            .await
-            .expect_err("duplicate incoming edge");
+    let error = topology::finalize_split(&mut txn, &key, pk(2))
+        .await
+        .expect_err("duplicate incoming edge");
     assert_eq!(error.kind(), ErrorKind::Corruption);
     txn.rollback().await;
 
@@ -1254,19 +1243,17 @@ async fn finalize_requires_exact_zero_count_and_draining_state() {
     .await;
     txn.commit().await.expect("commit");
     let mut txn = write_txn(&backend, &manifest).await;
-    let outcome =
-        topology::finalize_split(&mut txn, &key, pk(2), topology::SourceRemoval::PointDeletes)
-            .await
-            .expect("finalize");
+    let outcome = topology::finalize_split(&mut txn, &key, pk(2))
+        .await
+        .expect("finalize");
     assert_eq!(outcome, topology::FinalizeOutcome::NotDrained);
     txn.rollback().await;
 
     // A non-Draining source has nothing to complete.
     let mut txn = write_txn(&backend, &manifest).await;
-    let outcome =
-        topology::finalize_split(&mut txn, &key, pk(3), topology::SourceRemoval::PointDeletes)
-            .await
-            .expect("finalize a Ready partition");
+    let outcome = topology::finalize_split(&mut txn, &key, pk(3))
+        .await
+        .expect("finalize a Ready partition");
     assert_eq!(outcome, topology::FinalizeOutcome::NotDraining);
     txn.rollback().await;
 
@@ -1504,13 +1491,8 @@ async fn drain_fails_closed_when_the_count_disagrees_with_the_entries() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn non_root_finalize_recovers_from_an_unknown_commit_outcome() {
-    for (backend, removal) in [
-        (backend(), topology::SourceRemoval::PointDeletes),
-        (
-            backend_with_clear(),
-            topology::SourceRemoval::TransactionalClear,
-        ),
-    ] {
+    {
+        let backend = backend();
         let (runtime, _index, manifest, key) = open_index(&backend, config(1, 4)).await;
         seed_completable_non_root_split(&backend, &manifest, &key).await;
 
@@ -1519,7 +1501,7 @@ async fn non_root_finalize_recovers_from_an_unknown_commit_outcome() {
             .push_fault(CommitFault::UnknownApplied)
             .expect("push fault");
         let mut txn = write_txn(&backend, &manifest).await;
-        let completed = topology::finalize_split(&mut txn, &key, pk(2), removal)
+        let completed = topology::finalize_split(&mut txn, &key, pk(2))
             .await
             .expect("finalize op");
         assert!(matches!(
@@ -1532,7 +1514,7 @@ async fn non_root_finalize_recovers_from_an_unknown_commit_outcome() {
         // Re-driving observes the removed source and reports completion
         // instead of failing or repeating the topology switch.
         let mut retry_txn = write_txn(&backend, &manifest).await;
-        let redriven = topology::finalize_split(&mut retry_txn, &key, pk(2), removal)
+        let redriven = topology::finalize_split(&mut retry_txn, &key, pk(2))
             .await
             .expect("redriven finalize");
         assert_eq!(redriven, topology::FinalizeOutcome::AlreadyCompleted);
@@ -2097,12 +2079,8 @@ async fn atomic_leaf_split_root_and_non_root_commit_in_one_write_txn() {
         .is_some()
     };
 
-    for (use_clear, metric) in [(false, Metric::L2), (true, Metric::Cosine)] {
-        let backend = if use_clear {
-            backend_with_clear()
-        } else {
-            backend()
-        };
+    for metric in [Metric::L2, Metric::Cosine] {
+        let backend = backend();
         let cfg = IndexConfig::new(2, metric)
             .expect("config")
             .with_fields(vec![
@@ -2234,9 +2212,8 @@ async fn atomic_leaf_split_root_and_non_root_commit_in_one_write_txn() {
             "non-root atomic split must use 1 write txn after the key reservation"
         );
         assert_eq!(
-            leaf_counts.clear_range,
-            usize::from(use_clear),
-            "clear_range used iff backend supports TransactionalClear"
+            leaf_counts.clear_range, 1,
+            "non-root atomic split uses transactional clear_range"
         );
         let Advance::Completed {
             left,
@@ -2293,7 +2270,7 @@ async fn atomic_leaf_split_root_and_non_root_commit_in_one_write_txn() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn atomic_leaf_split_falls_back_to_expose_on_concurrent_epoch_bump() {
-    use ktann::storage::backend::{AdmissionBudget, Capabilities, HardLimits};
+    use ktann::storage::backend::{AdmissionBudget, HardLimits};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
     use tokio::sync::Notify;
@@ -2319,10 +2296,6 @@ async fn atomic_leaf_split_falls_back_to_expose_on_concurrent_epoch_bump() {
 
         fn admission_budget(&self) -> AdmissionBudget {
             self.inner.admission_budget()
-        }
-
-        fn capabilities(&self) -> Capabilities {
-            self.inner.capabilities()
         }
 
         async fn begin_read(&self) -> ktann::api::Result<Self::ReadTxn<'_>> {
@@ -2416,7 +2389,7 @@ async fn atomic_leaf_split_falls_back_to_expose_on_concurrent_epoch_bump() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn atomic_leaf_split_falls_back_to_expose_under_tight_admission_budget() {
     use crate::support::TestConfig;
-    use ktann::storage::backend::{AdmissionBudget, Capabilities, HardLimits};
+    use ktann::storage::backend::{AdmissionBudget, HardLimits};
 
     // Case A: tight `max_mutations` (fits expose_split + small drain batches,
     // but too small for a 10-entry atomic leaf split).
@@ -2441,9 +2414,6 @@ async fn atomic_leaf_split_falls_back_to_expose_under_tight_admission_budget() {
                 max_value_bytes: 4_096,
             },
             tight_budget,
-            Capabilities {
-                transactional_clear_range: false,
-            },
         );
         let backend = MemoryBackend::with_test_config(test_cfg);
         let (runtime, index, manifest, key) = open_index(&backend, config(2, 4)).await;

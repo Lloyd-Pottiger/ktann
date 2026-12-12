@@ -44,8 +44,8 @@ pub use relocation::{
 pub use transitions::begin_merge;
 pub use transitions::{
     AtomicLeafMergePlan, AtomicLeafSplitPlan, ExposeOutcome, FinalizeMergeOutcome, FinalizeOutcome,
-    MergeOrBegin, MergeStart, SourceRemoval, SplitStart, finalize_merge, finalize_split,
-    merge_or_begin, split_or_expose,
+    MergeOrBegin, MergeStart, SplitStart, finalize_merge, finalize_split, merge_or_begin,
+    split_or_expose,
 };
 
 use crate::api::{Error, ErrorKind, LogicalIndexId, PartitionKey, Result};

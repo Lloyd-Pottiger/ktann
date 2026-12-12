@@ -12,7 +12,7 @@ use ktann::api::{
 use ktann::bulk::InputSnapshot;
 use ktann::runtime::Runtime;
 use ktann::storage::backend::{
-    AdmissionBudget, Backend, Capabilities, HardLimits, ReadOps, ReadTxn, ScanLimits, ScanPage,
+    AdmissionBudget, Backend, HardLimits, ReadOps, ReadTxn, ScanLimits, ScanPage,
 };
 use ktann::storage::keys::KeyRange;
 use ktann_memory::test_support::{CommitFault, TestConfig};
@@ -112,10 +112,6 @@ impl Backend for ScanCountingBackend {
 
     fn admission_budget(&self) -> AdmissionBudget {
         self.inner.admission_budget()
-    }
-
-    fn capabilities(&self) -> Capabilities {
-        self.inner.capabilities()
     }
 
     async fn begin_read(&self) -> Result<ScanCountingReadTxn> {
@@ -241,10 +237,10 @@ async fn abort_during_worker_execution_fences_writes_and_reclaims_workspace() {
     job.abort().await.unwrap();
     assert_eq!(job.status().await.unwrap(), BulkBuildStatus::Aborted);
     gate.release.notify_one();
-    assert!(matches!(
+    assert_eq!(
         pending.await.unwrap().unwrap_err().kind(),
-        ErrorKind::IndexNotFound | ErrorKind::IndexDropping
-    ));
+        ErrorKind::IndexNotFound
+    );
     assert_eq!(artifact_directories(opts.workspace().unwrap()), 0);
     assert!(dir.path().join("source/manifest.bin").exists());
     rt.shutdown().await.unwrap();

@@ -317,8 +317,8 @@ Unit Plan digest) is what an engine ships to workers.
 `run_unit(grant, unit_plan, unit, inputs, ...)` checks the Unit Plan against
 the grant, decodes and validates its inputs before writing, and runs every
 write transaction under the fence of §3.3. A newer claim or publication makes every later transaction of the old grant
-fail with `BulkBuildSuperseded`, an abort with `IndexDropping` or
-`IndexNotFound`, and a recorded failure with its kind; nothing from it commits
+fail with `BulkBuildSuperseded`, an abort with `IndexNotFound`, and a recorded
+failure with its kind; nothing from it commits
 afterwards.
 
 ### 4.5 Unit Receipts and publication
@@ -432,10 +432,11 @@ metadata bytes (including non-Tree-Key filter fields and excluding
 
 ## 5. Abort and failure
 
-`BulkBuildJob::abort` transitions an unpublished `Building` Manifest to
-`Dropping` (fencing writers via their update-protected Manifest read) and
-removes the index prefix. Caller-owned `InputSnapshot` and workspace root
-directories are never removed. `Active` indexes cannot be aborted.
+`BulkBuildJob::abort` atomically range-clears an unpublished `Building` index
+prefix (including its Manifest and `BuildState`, fencing writers via their
+update-protected Manifest read) and removes its Index Name mapping in one
+transaction. Caller-owned `InputSnapshot` and workspace root directories are
+never removed. `Active` indexes cannot be aborted.
 
 Build Unit failures that every attempt would repeat — duplicate Record IDs,
 corrupt or unsupported input, and exhausted identifiers — are recorded in

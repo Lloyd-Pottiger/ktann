@@ -7,11 +7,9 @@ use tokio::sync::Semaphore;
 
 /// Process-local resource limits for one RocksDB adapter.
 ///
-/// The blocking resource limit bounds concurrent native RocksDB work: live
-/// write transactions (each occupying one pooled native actor thread through
-/// cleanup) plus in-flight blocking read calls (each acquiring one permit only
-/// for the duration of the native call, without holding a thread across
-/// `.await` points).
+/// The blocking resource limit bounds concurrent in-flight native RocksDB calls
+/// (snapshot reads and active group-commit syncs). Neither read nor write
+/// transactions hold a blocking permit or worker thread across `.await` points.
 ///
 /// # Examples
 ///
@@ -37,14 +35,11 @@ impl Default for RocksDbConfig {
 }
 
 impl RocksDbConfig {
-    /// Sets the maximum number of concurrent native RocksDB write actors and
-    /// in-flight blocking read calls.
+    /// Sets the maximum number of concurrent in-flight native RocksDB calls.
     ///
-    /// Each write transaction reserves one slot of the adapter's native worker
-    /// pool through native cleanup and never reacquires admission for its own
-    /// calls. Read transactions own their snapshot directly and acquire one
-    /// permit only for the duration of each native read call without pinning a
-    /// worker thread across `.await` points.
+    /// Snapshot reads and active group-commit leaders acquire one permit only
+    /// for the duration of the native RocksDB call, without pinning a permit
+    /// or worker thread across `.await` points.
     ///
     /// # Errors
     ///

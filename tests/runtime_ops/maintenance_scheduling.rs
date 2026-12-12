@@ -30,7 +30,7 @@ use ktann::maintenance::{fixup, merge, split};
 use ktann::runtime::{GraphMaintenance, RetryPolicy, Runtime};
 use ktann::storage::ReadLogicalTxn;
 use ktann::storage::backend::{
-    AdmissionBudget, Backend, Capabilities, HardLimits, ReadOps, ScanLimits, WriteTxn,
+    AdmissionBudget, Backend, HardLimits, ReadOps, ScanLimits, WriteTxn,
 };
 use ktann::storage::keys::{self, KeyRange, LogicalKey, TreeKey};
 use ktann::storage::values::PartitionState;
@@ -481,9 +481,6 @@ async fn queue_loss_leaves_searchable_state_and_reopen_resumes_it() {
             max_mutations: 20,
             max_mutation_bytes: 1 << 20,
             mutation_key_overhead_bytes: 0,
-        },
-        Capabilities {
-            transactional_clear_range: false,
         },
     ));
     let seed_runtime = Runtime::new(backend.clone(), runtime_config(0, 4, 1)).expect("runtime");
@@ -1076,54 +1073,46 @@ async fn search_is_strictly_read_only_and_enqueues_no_fixups() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn drop_index_clears_all_maintenance_hints() {
-    for transactional_clear_range in [false, true] {
-        let config = TestConfig {
-            capabilities: Capabilities {
-                transactional_clear_range,
-            },
-            ..TestConfig::default()
-        };
-        let backend = MemoryBackend::with_test_config(config);
-        let runtime = Runtime::new(backend.clone(), runtime_config(0, 4, 1)).expect("runtime");
-        let index = runtime
-            .create_index("drop-hints", index_config(1, 4))
-            .await
-            .expect("create index");
-        let index_id = index.logical_index_id();
-        let mut mutations = Vec::new();
-        let mut id_counter = 0_u16;
-        for bucket in 1..=4_i64 {
-            for offset in 0..5_u16 {
-                mutations.push(Mutation::Insert(record_in_bucket(
-                    rid_u16(id_counter),
-                    f32::from(offset),
-                    bucket,
-                )));
-                id_counter += 1;
-            }
+    let backend = MemoryBackend::with_test_config(TestConfig::default());
+    let runtime = Runtime::new(backend.clone(), runtime_config(0, 4, 1)).expect("runtime");
+    let index = runtime
+        .create_index("drop-hints", index_config(1, 4))
+        .await
+        .expect("create index");
+    let index_id = index.logical_index_id();
+    let mut mutations = Vec::new();
+    let mut id_counter = 0_u16;
+    for bucket in 1..=4_i64 {
+        for offset in 0..5_u16 {
+            mutations.push(Mutation::Insert(record_in_bucket(
+                rid_u16(id_counter),
+                f32::from(offset),
+                bucket,
+            )));
+            id_counter += 1;
         }
-        index.batch_mutate(mutations).await.expect("insert burst");
-        assert_eq!(
-            maintenance_hint_count(&backend, index_id).await,
-            4,
-            "expected 4 persisted hints before drop (clear_range={transactional_clear_range})"
-        );
-
-        runtime.drop_index("drop-hints").await.expect("drop index");
-        assert!(
-            scan_raw_range(&backend, keys::maintenance_hint_range(index_id))
-                .await
-                .is_empty(),
-            "drop_index left MaintenanceHint keys (clear_range={transactional_clear_range})"
-        );
-        assert!(
-            scan_raw_range(&backend, keys::index_range(index_id))
-                .await
-                .is_empty(),
-            "drop_index left index keys (clear_range={transactional_clear_range})"
-        );
-        runtime.shutdown().await.expect("shutdown");
     }
+    index.batch_mutate(mutations).await.expect("insert burst");
+    assert_eq!(
+        maintenance_hint_count(&backend, index_id).await,
+        4,
+        "expected 4 persisted hints before drop"
+    );
+
+    runtime.drop_index("drop-hints").await.expect("drop index");
+    assert!(
+        scan_raw_range(&backend, keys::maintenance_hint_range(index_id))
+            .await
+            .is_empty(),
+        "drop_index left MaintenanceHint keys"
+    );
+    assert!(
+        scan_raw_range(&backend, keys::index_range(index_id))
+            .await
+            .is_empty(),
+        "drop_index left index keys"
+    );
+    runtime.shutdown().await.expect("shutdown");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

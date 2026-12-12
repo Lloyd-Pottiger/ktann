@@ -5,9 +5,7 @@ use ktann::api::{
     DataType, ErrorKind, FieldId, FieldSchema, IndexConfig, IndexName, LogicalIndexId, Metric,
     PartitionKey, Value,
 };
-use ktann::storage::backend::{
-    AdmissionBudget, Backend, Capabilities, HardLimits, ScanLimits, WriteTxn,
-};
+use ktann::storage::backend::{AdmissionBudget, Backend, HardLimits, ScanLimits, WriteTxn};
 use ktann::storage::keys::{self, LogicalKey, TreeKey};
 use ktann::storage::values::{
     IndexIdAllocator, IndexLifecycle, IndexManifest, IndexNameEntry, LeafEntry, PartitionCentroid,
@@ -554,9 +552,6 @@ fn tree_local_inputs_must_match_the_bound_tree_key_schema() {
 #[tokio::test]
 async fn range_clear_is_included_in_transaction_admission() {
     let config = TestConfig {
-        capabilities: Capabilities {
-            transactional_clear_range: true,
-        },
         admission_budget: AdmissionBudget {
             max_mutations: 1,
             max_mutation_bytes: 1_024,

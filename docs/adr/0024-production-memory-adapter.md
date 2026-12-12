@@ -24,7 +24,7 @@ snapshots can require work proportional to the retained data being freed.
 
 Use this same implementation in core functional and fault-injection tests.
 The optional `test-support` feature adds explicit commit outcomes, crash replay,
-resource instrumentation, and simulated adapter limits/capabilities at the
+resource instrumentation, and simulated adapter limits at the
 actual transaction and commit boundaries. Default builds compile out these
 controls and their state. The former deterministic test backend and its shared
 wrapper are removed, so tests exercise the production snapshot, staging,

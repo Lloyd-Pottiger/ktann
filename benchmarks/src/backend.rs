@@ -13,8 +13,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use bytes::Bytes;
 use ktann::api::{ErrorKind, Result};
 use ktann::storage::backend::{
-    AdmissionBudget, Backend, Capabilities, CommitStart, HardLimits, Mutation, ReadOps, ReadTxn,
-    ScanLimits, ScanPage, WriteTxn,
+    AdmissionBudget, Backend, CommitStart, HardLimits, Mutation, ReadOps, ReadTxn, ScanLimits,
+    ScanPage, WriteTxn,
 };
 use ktann::storage::keys::KeyRange;
 
@@ -367,10 +367,6 @@ impl<B: Backend> Backend for MeasuredBackend<B> {
 
     fn admission_budget(&self) -> AdmissionBudget {
         self.inner.admission_budget()
-    }
-
-    fn capabilities(&self) -> Capabilities {
-        self.inner.capabilities()
     }
 
     fn shutdown(&self) -> impl Future<Output = ()> + Send + '_ {

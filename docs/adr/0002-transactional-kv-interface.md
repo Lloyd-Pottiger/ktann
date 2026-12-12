@@ -25,42 +25,35 @@ public production backend nor a persistent-format commitment.
 
 The Rust interface uses static backend polymorphism: `Runtime<B: Backend>` and `Index<B: Backend>`, with transaction handles represented by generic associated types rather than trait objects or a closed adapter enum. `ReadTxn<'backend>` and `WriteTxn<'backend>` are Send but not required to be Sync and borrow their Backend, accurately matching libraries such as `rust-rocksdb`, whose transaction lifetime is tied to its TransactionDB. Runtime tasks clone the owning `Arc<B>` and only then begin transactions within their own async stack; a transaction may cross awaits but cannot escape that backend borrow. This exposes the backend type and transaction lifetime in internal signatures in exchange for an extensible, safe seam with no per-operation virtual dispatch, boxed futures, self-referential handles, or lifetime-erasing unsafe code.
 
-RocksDB uses OptimisticTransactionDB with explicit snapshots for every read,
-WAL enabled, and synchronous commits. Its native optimistic validation also
-aborts blind write-write overlap, so the adapter uses the native transaction
-only as its read-your-writes buffer, validates protected keys against its own
-bounded commit history, and publishes the buffered batch itself; adds are
-merge operands. Synchronous FFI calls are permit-bounded, and no unsafe
-lifetime erasure is introduced. Transactional DeleteRange is
-unavailable, so RocksDB uses paged point deletes. FoundationDB uses one native
-transactional range clear for an entire dropped index because its affected-data
-accounting charges the range boundaries rather than the data inside the cleared
-range.
+RocksDB uses plain `rocksdb::DB` with explicit snapshots for every read,
+WAL enabled, and synchronous commits. Because RocksDB's native optimistic
+validation also aborts blind write-write overlap, the adapter avoids
+`OptimisticTransactionDB` and private worker threads altogether: write
+transactions hold an immutable native snapshot plus an in-memory read-your-writes
+overlay, validate protected keys (including cleared ranges) against the adapter's
+bounded in-process conflict history, and publish validated batches through an
+async leader-follower group commit via `DB::write_opt(WriteBatch, write_options)`.
+Adds use the `ktann.add_le` merge operator installed on the default column
+family, and transactional range clears use `WriteBatch::delete_range_cf`.
+Synchronous FFI calls are permit-bounded, and no unsafe lifetime erasure is
+introduced. FoundationDB, RocksDB, and Memory all support transactional
+`clear_range`, so partition retirement and full index drop execute as atomic
+range clears across every backend.
 
 KTANN explicitly targets Tokio, and the RocksDB adapter supports both
 current-thread and multi-thread runtimes. One public per-adapter limit bounds
-concurrent native work: live write transactions plus in-flight native read
-calls. A read transaction owns its immutable native snapshot directly, whose
-creation only records a sequence number, and acquires a permit only around
-each synchronous native read. That call runs under `block_in_place` on a
-multi-thread runtime and inline on a current-thread runtime, so no permit or
-thread is pinned across `.await`. A write transaction acquires one permit when
-it opens and releases it only after its native state is destroyed. Its native
-transaction lives in an actor on a lazily spawned, reusable worker thread; the
-pool never exceeds the limit, so that limit is the only native-thread
-authority, with no hidden dependency on Tokio's configurable blocking-pool
-capacity. The async handle talks to its actor through a capacity-one channel,
-which rejects unbounded work accumulation. All ordinary calls, commit,
-rollback, cancellation cleanup, and destruction reuse the same actor and never
-reacquire admission. Consequently, retaining the configured maximum number of
-write transactions delays only new write transactions and read calls; it
-cannot prevent an existing write transaction from making progress or releasing
-its permit. Dropping a write handle only closes its channel, which keeps Drop
-nonblocking on LocalSet, cancellation, panic, and runtime-shutdown paths.
-Runtime calls the backend shutdown hook after foreground drain and waits for
-in-flight reads and actor cleanup before releasing the adapter. Direct adapter
-users consume it with the same asynchronous barrier before orderly database
-reopen or teardown.
+concurrent in-flight native RocksDB calls (snapshot reads and active group-commit
+syncs). Both read and write transactions own their immutable native snapshot
+directly, whose creation only records a sequence number, and acquire a short-lived
+blocking permit only around each synchronous native call (running under
+`block_in_place` on a multi-thread runtime and inline on a current-thread runtime)
+without pinning a permit or OS thread across `.await`. Only the active group-commit
+leader acquires a permit during `DB::write_opt`; queued followers await a `oneshot`
+without consuming permits or starving concurrent reads. Dropping a transaction
+handle only releases its in-memory snapshot registration. Runtime calls the backend
+shutdown hook after foreground drain and waits for in-flight native calls before
+releasing the adapter. Direct adapter users consume it with the same asynchronous
+barrier before orderly database reopen or teardown.
 
 Adapters distinguish backend hard limits from adapter admission budgets. Stable
 native key, value, and optional affected-data ceilings are facts; positive
@@ -89,11 +82,18 @@ structured context.
 
 Ordered `scan` accepts a complete physical half-open byte range plus item and byte limits and returns ordered key/value items with an explicit terminal or non-terminal page state. A nonterminal page always contains at least one item, and its `next_start` is the byte-lexicographic successor of the page's last key — the smallest key strictly greater than it within the backend's key-length limit — which the page type derives rather than the adapter supplying an arbitrary cursor. A caller resumes by passing `next_start` back with the original end bound, so no key strictly between the last key and its successor is skipped and no returned key is duplicated. An empty nonterminal page is unrepresentable: the page constructor rejects it as a Backend error rather than a loop every caller must defend. This deliberately avoids a separate opaque transaction-bound continuation concept. Page byte accounting is exact encoded key plus value size. One item larger than the requested page byte limit may be returned alone, subject to backend hard limits, so pagination cannot make a valid value unreadable. Typed key codecs, not adapters, construct exact prefix ends. Core consumers request the next page only after confirming remaining search, transaction, or deletion capacity and perform no budget-external prefetch.
 
-WriteTxn may optionally expose an atomic logical range clear. A supported clear composes with the transaction's other reads and mutations, makes prior keys invisible to new snapshots after commit, follows native affected-data accounting and adapter budgets, and makes no promise about physical space reclamation. Unsupported adapters explicitly decline the capability and typed storage falls back to bounded in-transaction scan plus point deletes. FoundationDB clears the entire Logical Index data range and deletes its Dropping Manifest in one transaction; only range boundaries, not cleared contents, count toward affected data. RocksDB v1 does not advertise transactional range clear because OptimisticTransactionDB does not support it; DB-level DeleteRange is not used as a shortcut.
+WriteTxn requires an atomic logical `clear_range`. A range clear composes with
+the transaction's other reads and mutations, makes prior keys invisible to new
+snapshots after commit, conflicts with concurrent transactions that protected
+any key inside the range, follows native affected-data accounting and adapter
+budgets (charging only range boundaries, not cleared contents), and makes no
+promise about physical space reclamation. All three adapters (FoundationDB,
+RocksDB via `WriteBatch::delete_range_cf`, and Memory) implement `clear_range`
+directly, eliminating optional capability flags and point-delete fallbacks.
 
 Trait async methods return `impl Future + Send` directly, since static dispatch removes any object-safety need for `async_trait` boxing or explicit future GATs. Transaction operations uniformly take `&mut self`, serializing requests within one transaction; deliberate parallelism is exposed only through batch primitives with interface-defined semantics. A small `ReadOps` trait owns snapshot get/batch-get/ordered-scan, while independent ReadTxn and `WriteTxn: ReadOps` traits ensure read-only index paths never receive mutation capabilities.
 
-Dropping a mutation future before commit begins abandons its transaction. Once commit begins, cancellation cannot establish whether it committed; the operation is not cancellation-safe and is observationally equivalent to CommitOutcomeUnknown. Replaying a complete idempotent upsert or delete can recover, while insert-if-absent requires the caller to read the authoritative record before deciding whether to retry. A RocksDB actor claims commit ownership immediately before `CommitStart::begin`; cancellation before that claim abandons the actor, while an admitted synchronous commit runs to completion even if its caller then drops the future. Cancelling reads stops scheduling new work and drops the snapshot transaction; already-running RocksDB native calls finish and their results are discarded. A cancelled call on a write transaction — including a read issued through it — abandons that transaction, because the write actor retires once its response receiver closes rather than continuing with possibly-unknown mutation state. An explicitly cancelled Search returns Cancelled; an expired Search returns DeadlineExceeded. Neither returns partial hits.
+Dropping a mutation future before commit begins abandons its transaction. Once commit begins, cancellation cannot establish whether it committed; the operation is not cancellation-safe and is observationally equivalent to CommitOutcomeUnknown. Replaying a complete idempotent upsert or delete can recover, while insert-if-absent requires the caller to read the authoritative record before deciding whether to retry. In RocksDB, a queued commit claims ownership immediately before `CommitStart::begin`; cancellation before that claim removes the waiter (and hands off group-commit leadership if needed), while an admitted synchronous commit runs to completion. Cancelling reads stops scheduling new work and drops the snapshot transaction. An explicitly cancelled Search returns Cancelled; an expired Search returns DeadlineExceeded. Neither returns partial hits.
 
 Runtime admission therefore installs an owned foreground in-flight guard before commit can begin. The completion path holds that guard until the backend commit finishes even if the caller drops its future. Shutdown stops new admission and waits for these guards; it never replaces an admitted operation's real result with RuntimeClosed.
 

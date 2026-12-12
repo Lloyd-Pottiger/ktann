@@ -1,23 +1,24 @@
 //! RocksDB mapping for KTANN's backend-neutral transactional KV seam.
 //!
 //! Each adapter instance isolates one [`BackendNamespace`] under the physical
-//! prefix `00 "ktann-rocksdb" <len: u8> <namespace> <logical-key>`.
-//! [`RocksDbReadTxn`] captures an immutable native snapshot without pinning a
-//! pooled worker thread across `.await`, acquiring a [`BlockingPool`] permit
-//! only across each short `block_in_place` read call. [`RocksDbWriteTxn`]
-//! reserves one [`BlockingPool`] slot from admission through native cleanup on a
-//! lazily spawned reusable `write_actor` thread. Its `OptimisticTransaction`
-//! (`set_snapshot(true)`) serves only as the snapshot read-your-writes buffer:
-//! commit validates protected keys in the adapter's [`ConflictTracker`] and
-//! publishes validated batches through leader-follower group commit with WAL
-//! enabled and `sync=true`, so writes never conflict with each other, concurrent
-//! commits share an `fsync`, and adds apply through the merge operator
-//! [`open_database`] installs. Transactional range clear is
-//! unsupported; native errors classify into `RetryableAbort`, `Corruption`,
-//! `LimitExceeded`, and `Backend`.
+//! prefix `00 "ktann-rocksdb" <len: u8> <namespace> <logical-key>` on plain
+//! [`rocksdb::DB`]. Both [`RocksDbReadTxn`] and [`RocksDbWriteTxn`] capture an
+//! immutable native snapshot directly without pinning a worker thread or
+//! blocking permit across `.await` points, acquiring a [`BlockingPermit`] only
+//! across each short synchronous native read or group commit.
+//!
+//! [`RocksDbWriteTxn`] stages puts, deletes, adds, and range clears in an
+//! in-memory read-your-writes overlay. Commit validates protected keys against
+//! the adapter's [`ConflictTracker`] (covering both point writes and cleared
+//! ranges) and publishes validated batches through an async leader-follower
+//! group commit via one synced `DB::write_opt(WriteBatch, write_options)`
+//! (WAL enabled, `sync = true`), using `WriteBatch::delete_range_cf` for
+//! transactional range clears and the `ktann.add_le` merge operator installed
+//! by [`open_database`] for commutative adds.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::ops::Bound::{Excluded, Included};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -26,22 +27,19 @@ use bytes::{Bytes, BytesMut};
 use ktann::api::{Error, ErrorKind, Result};
 use ktann::storage::TransactionSize;
 use ktann::storage::backend::{
-    AdmissionBudget, Backend, Capabilities, CommitStart, HardLimits, Mutation, MutationOp,
-    PreparedMutation, ReadOps, ReadTxn, ScanLimits, ScanPage, ScanPageBuilder, WriteTxn,
-    add_le_assign,
+    AdmissionBudget, Backend, CommitStart, HardLimits, Mutation, MutationOp, PreparedMutation,
+    ReadOps, ReadTxn, ScanLimits, ScanPage, ScanPageBuilder, WriteTxn, add_le, add_le_assign,
 };
 use ktann::storage::keys::KeyRange;
 use rocksdb::{
-    ColumnFamily, ColumnFamilyDescriptor, DBAccess, DBRawIteratorWithThreadMode,
+    ColumnFamily, ColumnFamilyDescriptor, DB, DBAccess, DBRawIteratorWithThreadMode,
     DEFAULT_COLUMN_FAMILY_NAME, Error as RocksError, ErrorKind as RocksErrorKind, MergeOperands,
-    OptimisticTransactionDB, OptimisticTransactionOptions, Options, ReadOptions,
-    SnapshotWithThreadMode, Transaction, WriteBatchWithTransaction, WriteOptions,
+    Options, ReadOptions, SnapshotWithThreadMode, WriteBatch, WriteOptions,
 };
-use tokio::sync::{mpsc, oneshot};
 
-use crate::blocking::{BlockingPool, NativeWorker};
+use crate::blocking::BlockingPool;
 use crate::config::RocksDbConfig;
-use crate::conflicts::{CommitBatch, ConflictTracker, StartGate};
+use crate::conflicts::{CommitBatch, ConflictTracker, StartGate, WriterSnapshot};
 use crate::observe;
 
 pub use ktann::storage::backend::BackendNamespace;
@@ -72,11 +70,11 @@ const ADD_MERGE_OPERATOR: &str = "ktann.add_le";
 pub fn open_database(
     options: &Options,
     path: impl AsRef<Path>,
-) -> std::result::Result<OptimisticTransactionDB, RocksError> {
+) -> std::result::Result<DB, RocksError> {
     let mut column_family = options.clone();
     column_family.set_merge_operator(ADD_MERGE_OPERATOR, full_add_merge, partial_add_merge);
     let default_cf = ColumnFamilyDescriptor::new(DEFAULT_COLUMN_FAMILY_NAME, column_family);
-    OptimisticTransactionDB::open_cf_descriptors(options, path, [default_cf])
+    DB::open_cf_descriptors(options, path, [default_cf])
 }
 
 /// Folds `operands` into `existing` in order with [`add_le_assign`]; an
@@ -181,187 +179,22 @@ impl PhysicalPrefix {
     }
 }
 
-/// The RocksDB adapter for KTANN's backend-neutral transaction seam.
-///
-/// The caller owns the database configuration and lifecycle. Multiple adapter
-/// instances may share one database through [`Arc`] while binding different
-/// Backend Namespaces. The adapter never performs internal transaction retries.
-pub struct RocksDbBackend {
-    database: Arc<OptimisticTransactionDB>,
-    namespace: BackendNamespace,
-    prefix: PhysicalPrefix,
-    config: RocksDbConfig,
-    blocking: BlockingPool,
-    conflicts: Arc<ConflictTracker<Vec<PreparedMutation>>>,
+/// One staged point mutation in a write transaction's read-your-writes overlay.
+enum StagedWrite {
+    Put(Bytes),
+    Delete,
+    /// Commutative adds on a key not shadowed by an earlier `Put`, `Delete`,
+    /// or `ClearRange` in the same transaction.
+    Add(Vec<Bytes>),
 }
 
-impl RocksDbBackend {
-    /// Constructs an adapter over `database` and one Backend Namespace.
-    ///
-    /// An owned [`OptimisticTransactionDB`] or a shared
-    /// `Arc<OptimisticTransactionDB>` may be passed. Database options remain
-    /// caller-owned; transaction commits always keep WAL enabled and request a
-    /// synchronous WAL flush.
-    ///
-    /// # Database requirements
-    ///
-    /// The database must use a comparator whose ordering and equality exactly
-    /// match lexicographic byte ordering. Custom comparators with different
-    /// semantics are unsupported because physical namespace isolation and
-    /// ordered logical range scans depend on raw byte order.
-    ///
-    /// Open the database with [`open_database`]. It opens an explicit default
-    /// column family handle, which snapshot batch reads pass to RocksDB's
-    /// batched `MultiGet` and which `OptimisticTransactionDB::open` and
-    /// `open_default` do not expose, and installs the add merge operator.
-    ///
-    /// Every write to this adapter's Backend Namespace must go through this
-    /// adapter instance, which validates commit conflicts in process.
-    ///
-    /// # Errors
-    ///
-    /// Returns `InvalidArgument` when the database has no default column
-    /// family handle.
-    pub fn new(
-        database: impl Into<Arc<OptimisticTransactionDB>>,
-        namespace: BackendNamespace,
-    ) -> Result<Self> {
-        Self::with_config(database, namespace, RocksDbConfig::default())
-    }
-
-    /// Constructs an adapter with explicit process-local resource limits.
-    ///
-    /// The configured blocking limit applies to this adapter instance. Write
-    /// transactions wait asynchronously for one pool slot and retain it through
-    /// native cleanup on one pooled native thread. Read transactions own their
-    /// snapshot directly and acquire a blocking permit only across each short
-    /// native read call.
-    ///
-    /// # Errors
-    ///
-    /// Returns `InvalidArgument` when the database has no default column
-    /// family handle; see [`RocksDbBackend::new`].
-    pub fn with_config(
-        database: impl Into<Arc<OptimisticTransactionDB>>,
-        namespace: BackendNamespace,
-        config: RocksDbConfig,
-    ) -> Result<Self> {
-        let database = database.into();
-        default_column_family(&database)?;
-        let prefix = PhysicalPrefix::new(&namespace);
-        let blocking = BlockingPool::new(config.blocking_resource_limit());
-        Ok(Self {
-            database,
-            namespace,
-            prefix,
-            config,
-            blocking,
-            conflicts: Arc::default(),
-        })
-    }
-
-    /// Returns this adapter's Backend Namespace.
-    #[must_use]
-    pub fn namespace(&self) -> &BackendNamespace {
-        &self.namespace
-    }
-
-    /// Returns this adapter's process-local resource limits.
-    #[must_use]
-    pub fn config(&self) -> &RocksDbConfig {
-        &self.config
-    }
-
-    /// Waits asynchronously for this adapter's native actors to finish cleanup.
-    ///
-    /// Ordinary transaction drops remain nonblocking. Consume the adapter with
-    /// this method before immediately reopening or destroying its underlying
-    /// database when deterministic native cleanup completion is required.
-    pub async fn shutdown(self) {
-        self.blocking.wait_for_idle().await;
-    }
+/// One write transaction's ordered mutations handed to group-commit publication.
+pub(crate) struct CommitPayload {
+    clears: Vec<KeyRange>,
+    writes: BTreeMap<Bytes, StagedWrite>,
 }
 
-impl fmt::Debug for RocksDbBackend {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("RocksDbBackend")
-            .field("namespace", &self.namespace)
-            .field("config", &self.config)
-            .finish_non_exhaustive()
-    }
-}
-
-/// A consistent RocksDB read transaction.
-///
-/// Owns one immutable native snapshot directly without pinning a pooled native
-/// thread across `.await` points. Each short native read acquires a blocking
-/// permit only for the duration of the RocksDB call.
-pub struct RocksDbReadTxn<'backend> {
-    database: &'backend OptimisticTransactionDB,
-    default_cf: &'backend ColumnFamily,
-    snapshot: SnapshotWithThreadMode<'backend, OptimisticTransactionDB>,
-    prefix: &'backend PhysicalPrefix,
-    blocking: &'backend BlockingPool,
-}
-
-impl fmt::Debug for RocksDbReadTxn<'_> {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("RocksDbReadTxn")
-            .finish_non_exhaustive()
-    }
-}
-
-/// An atomic RocksDB write transaction with snapshot reads and read-your-writes.
-pub struct RocksDbWriteTxn<'backend> {
-    worker: NativeWorker<WriteCommand>,
-    prefix: &'backend PhysicalPrefix,
-    /// Physical keys whose later concurrent writes abort this commit.
-    protected: BTreeSet<Bytes>,
-}
-
-/// Requests serialized by the native worker that owns one write transaction.
-enum WriteCommand {
-    Get {
-        key: Bytes,
-        response: oneshot::Sender<Result<Option<Bytes>>>,
-    },
-    BatchGet {
-        keys: Vec<Bytes>,
-        response: oneshot::Sender<Result<Vec<Option<Bytes>>>>,
-    },
-    Scan {
-        range: PhysicalRange,
-        limits: ScanLimits,
-        response: oneshot::Sender<Result<ScanPage>>,
-    },
-    BatchScan {
-        ranges: Vec<PhysicalRange>,
-        limits: ScanLimits,
-        response: oneshot::Sender<Result<Vec<ScanPage>>>,
-    },
-    ApplyOne {
-        mutation: PreparedMutation,
-        response: oneshot::Sender<Result<()>>,
-    },
-    ApplyBatch {
-        mutations: Vec<PreparedMutation>,
-        charged_bytes: usize,
-        response: oneshot::Sender<Result<()>>,
-    },
-    Commit {
-        start: CommitStart,
-        ownership: CommitOwnership,
-        protected: BTreeSet<Bytes>,
-        response: oneshot::Sender<Result<()>>,
-    },
-    Rollback {
-        response: oneshot::Sender<()>,
-    },
-}
-
-/// Linearizes a dropped commit future against actor ownership of native commit.
+/// Linearizes a dropped commit future against group-commit admission.
 #[derive(Clone)]
 pub(crate) struct CommitOwnership(Arc<AtomicBool>);
 
@@ -380,22 +213,161 @@ impl CommitOwnership {
             .is_ok()
     }
 
-    fn cancel(&self) {
+    pub(crate) fn cancel(&self) {
         let _ = self
             .0
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire);
     }
 }
 
-/// Cancels commit admission if the caller drops its future before native commit begins.
-struct CancelCommitOnDrop {
-    ownership: CommitOwnership,
+/// The RocksDB adapter for KTANN's backend-neutral transaction seam.
+///
+/// The caller owns the database configuration and lifecycle. Multiple adapter
+/// instances may share one database through [`Arc`] while binding different
+/// Backend Namespaces. The adapter never performs internal transaction retries.
+pub struct RocksDbBackend {
+    database: Arc<DB>,
+    namespace: BackendNamespace,
+    prefix: PhysicalPrefix,
+    config: RocksDbConfig,
+    blocking: BlockingPool,
+    conflicts: ConflictTracker<CommitPayload>,
 }
 
-impl Drop for CancelCommitOnDrop {
-    fn drop(&mut self) {
-        self.ownership.cancel();
+impl RocksDbBackend {
+    /// Constructs an adapter over `database` and one Backend Namespace.
+    ///
+    /// An owned [`DB`] or a shared `Arc<DB>` may be passed. Database options
+    /// remain caller-owned; transaction commits always keep WAL enabled and
+    /// request a synchronous WAL flush.
+    ///
+    /// # Database requirements
+    ///
+    /// The database must use a comparator whose ordering and equality exactly
+    /// match lexicographic byte ordering. Custom comparators with different
+    /// semantics are unsupported because physical namespace isolation and
+    /// ordered logical range scans depend on raw byte order.
+    ///
+    /// Open the database with [`open_database`]. It opens an explicit default
+    /// column family handle — which `batched_multi_get_cf_opt` and
+    /// `delete_range_cf` use and which `DB::open` and `open_default` do not
+    /// expose — and installs the add merge operator. Do not enable RocksDB's
+    /// row cache (`Options::set_row_cache`): RocksDB rejects `DeleteRange`
+    /// with `NotSupported` whenever a row cache is configured.
+    ///
+    /// Every write to this adapter's Backend Namespace must go through this
+    /// adapter instance, which validates commit conflicts in process.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidArgument` when the database has no default column
+    /// family handle.
+    pub fn new(database: impl Into<Arc<DB>>, namespace: BackendNamespace) -> Result<Self> {
+        Self::with_config(database, namespace, RocksDbConfig::default())
     }
+
+    /// Constructs an adapter with explicit process-local resource limits.
+    ///
+    /// The configured blocking limit bounds concurrent in-flight native RocksDB
+    /// calls (snapshot reads and active group-commit syncs). Neither read nor
+    /// write transactions hold blocking permits across `.await` points.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidArgument` when the database has no default column
+    /// family handle; see [`RocksDbBackend::new`].
+    pub fn with_config(
+        database: impl Into<Arc<DB>>,
+        namespace: BackendNamespace,
+        config: RocksDbConfig,
+    ) -> Result<Self> {
+        let database = database.into();
+        default_column_family(&database)?;
+        let prefix = PhysicalPrefix::new(&namespace);
+        let blocking = BlockingPool::new(config.blocking_resource_limit());
+        Ok(Self {
+            database,
+            namespace,
+            prefix,
+            config,
+            blocking,
+            conflicts: ConflictTracker::default(),
+        })
+    }
+
+    /// Returns this adapter's Backend Namespace.
+    #[must_use]
+    pub fn namespace(&self) -> &BackendNamespace {
+        &self.namespace
+    }
+
+    /// Returns this adapter's process-local resource limits.
+    #[must_use]
+    pub fn config(&self) -> &RocksDbConfig {
+        &self.config
+    }
+
+    /// Waits asynchronously for every in-flight native RocksDB call to finish.
+    ///
+    /// Consume the adapter with this method before immediately reopening or
+    /// destroying its underlying database when deterministic teardown is
+    /// required.
+    pub async fn shutdown(self) {
+        self.blocking.wait_for_idle().await;
+    }
+}
+
+impl fmt::Debug for RocksDbBackend {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("RocksDbBackend")
+            .field("namespace", &self.namespace)
+            .field("config", &self.config)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A consistent RocksDB read transaction.
+///
+/// Owns one immutable native snapshot directly without pinning a blocking
+/// permit across `.await` points. Each short native read acquires a blocking
+/// permit only for the duration of the RocksDB call.
+pub struct RocksDbReadTxn<'backend> {
+    database: &'backend DB,
+    default_cf: &'backend ColumnFamily,
+    snapshot: SnapshotWithThreadMode<'backend, DB>,
+    prefix: &'backend PhysicalPrefix,
+    blocking: &'backend BlockingPool,
+}
+
+impl fmt::Debug for RocksDbReadTxn<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("RocksDbReadTxn")
+            .finish_non_exhaustive()
+    }
+}
+
+/// An atomic RocksDB write transaction with snapshot reads and read-your-writes.
+///
+/// Holds an immutable native snapshot plus an in-memory overlay of staged
+/// mutations and cleared ranges, acquiring a blocking permit only across each
+/// synchronous native read or group commit.
+pub struct RocksDbWriteTxn<'backend> {
+    database: &'backend DB,
+    default_cf: &'backend ColumnFamily,
+    snapshot: SnapshotWithThreadMode<'backend, DB>,
+    writer: WriterSnapshot<'backend, CommitPayload>,
+    prefix: &'backend PhysicalPrefix,
+    blocking: &'backend BlockingPool,
+    conflicts: &'backend ConflictTracker<CommitPayload>,
+    /// Physical keys whose later concurrent writes or clears abort this commit.
+    protected: BTreeSet<Bytes>,
+    /// Staged point mutations keyed by physical key.
+    writes: BTreeMap<Bytes, StagedWrite>,
+    /// Coalesced, sorted, disjoint physical cleared ranges.
+    clears: Vec<KeyRange>,
+    size: TransactionSize,
 }
 
 impl fmt::Debug for RocksDbWriteTxn<'_> {
@@ -422,20 +394,13 @@ impl Backend for RocksDbBackend {
         self.prefix.admission_budget()
     }
 
-    fn capabilities(&self) -> Capabilities {
-        Capabilities {
-            transactional_clear_range: false,
-        }
-    }
-
     async fn shutdown(&self) {
         self.blocking.wait_for_idle().await;
     }
 
     async fn begin_read(&self) -> Result<RocksDbReadTxn<'_>> {
-        // `OptimisticTransactionDB::snapshot()` only records the current
-        // sequence number under an in-memory mutex (~100 ns, zero disk I/O),
-        // so avoid `block_in_place` worker-core handoffs on read open.
+        // `DB::snapshot()` only records the current sequence number under an
+        // in-memory mutex (~100 ns, zero disk I/O).
         Ok(RocksDbReadTxn {
             database: &self.database,
             default_cf: default_column_family(&self.database)?,
@@ -446,19 +411,20 @@ impl Backend for RocksDbBackend {
     }
 
     async fn begin_write(&self) -> Result<RocksDbWriteTxn<'_>> {
-        let database = Arc::clone(&self.database);
-        let prefix = self.prefix.clone();
-        let conflicts = Arc::clone(&self.conflicts);
-        let worker = self
-            .blocking
-            .start(move |commands, ready| {
-                write_actor(database, prefix, conflicts, commands, ready);
-            })
-            .await?;
+        let default_cf = default_column_family(&self.database)?;
+        let (snapshot, writer) = self.conflicts.begin(|| self.database.snapshot())?;
         Ok(RocksDbWriteTxn {
-            worker,
+            database: &self.database,
+            default_cf,
+            snapshot,
+            writer,
             prefix: &self.prefix,
+            blocking: &self.blocking,
+            conflicts: &self.conflicts,
             protected: BTreeSet::new(),
+            writes: BTreeMap::new(),
+            clears: Vec::new(),
+            size: TransactionSize::default(),
         })
     }
 }
@@ -481,9 +447,9 @@ impl ReadOps for RocksDbReadTxn<'_> {
         permit.run(|| {
             batch_get(
                 &self.snapshot,
-                Some((self.database, self.default_cf)),
+                (self.database, self.default_cf),
                 self.prefix,
-                keys,
+                &keys,
             )
         })
     }
@@ -522,12 +488,74 @@ impl ReadOps for RocksDbReadTxn<'_> {
 
 impl ReadTxn for RocksDbReadTxn<'_> {}
 
+impl RocksDbWriteTxn<'_> {
+    fn has_overlay(&self) -> bool {
+        !self.writes.is_empty() || !self.clears.is_empty()
+    }
+
+    fn prepare(&self, mutation: Mutation) -> Result<PreparedMutation> {
+        PreparedMutation::new(mutation, ROCKSDB_MAX_VALUE_BYTES, |key| {
+            self.prefix.encode_key(key)
+        })
+    }
+
+    fn apply_prepared(&mut self, mutation: PreparedMutation) {
+        let key = mutation.key().clone();
+        match mutation.op() {
+            MutationOp::Put(value) => {
+                self.writes.insert(key, StagedWrite::Put(value.clone()));
+            }
+            MutationOp::Delete => {
+                self.writes.insert(key, StagedWrite::Delete);
+            }
+            MutationOp::Add(operand) => {
+                if let Some(existing) = self.writes.get_mut(&key) {
+                    match existing {
+                        StagedWrite::Put(value) => {
+                            *value = add_le(Some(value.as_ref()), operand);
+                        }
+                        StagedWrite::Delete => {
+                            *existing = StagedWrite::Put(add_le(None, operand));
+                        }
+                        StagedWrite::Add(operands) => {
+                            operands.push(operand.clone());
+                        }
+                    }
+                } else if is_cleared(&self.clears, &key) {
+                    self.writes
+                        .insert(key, StagedWrite::Put(add_le(None, operand)));
+                } else {
+                    self.writes
+                        .insert(key, StagedWrite::Add(vec![operand.clone()]));
+                }
+            }
+        }
+    }
+}
+
 impl ReadOps for RocksDbWriteTxn<'_> {
     async fn get(&mut self, key: Bytes) -> Result<Option<Bytes>> {
-        let key = self.prefix.encode_key(&key)?;
-        self.worker
-            .request(|response| WriteCommand::Get { key, response })
-            .await
+        let physical = self.prefix.encode_key(&key)?;
+        if !self.has_overlay() {
+            let permit = self.blocking.acquire().await?;
+            return permit.run(|| get(&self.snapshot, &physical));
+        }
+        match self.writes.get(&physical) {
+            Some(StagedWrite::Put(value)) => Ok(Some(value.clone())),
+            Some(StagedWrite::Delete) => Ok(None),
+            Some(StagedWrite::Add(operands)) => {
+                let permit = self.blocking.acquire().await?;
+                let base = permit.run(|| get(&self.snapshot, &physical))?;
+                Ok(Some(fold_adds(base.as_deref(), operands)))
+            }
+            None => {
+                if is_cleared(&self.clears, &physical) {
+                    return Ok(None);
+                }
+                let permit = self.blocking.acquire().await?;
+                permit.run(|| get(&self.snapshot, &physical))
+            }
+        }
     }
 
     async fn batch_get(&mut self, keys: Vec<Bytes>) -> Result<Vec<Option<Bytes>>> {
@@ -537,9 +565,63 @@ impl ReadOps for RocksDbWriteTxn<'_> {
         for key in &keys {
             self.prefix.check_key_len(key)?;
         }
-        self.worker
-            .request(|response| WriteCommand::BatchGet { keys, response })
-            .await
+        if !self.has_overlay() {
+            let permit = self.blocking.acquire().await?;
+            return permit.run(|| {
+                batch_get(
+                    &self.snapshot,
+                    (self.database, self.default_cf),
+                    self.prefix,
+                    &keys,
+                )
+            });
+        }
+
+        let mut values: Vec<Option<Bytes>> = vec![None; keys.len()];
+        let mut snapshot_indices: Vec<(usize, Option<Bytes>)> = Vec::new();
+        let mut snapshot_keys: Vec<Bytes> = Vec::new();
+
+        for (index, logical_key) in keys.into_iter().enumerate() {
+            let physical = self.prefix.encode_key(&logical_key)?;
+            match self.writes.get(&physical) {
+                Some(StagedWrite::Put(value)) => values[index] = Some(value.clone()),
+                Some(StagedWrite::Delete) => {}
+                Some(StagedWrite::Add(_)) => {
+                    snapshot_indices.push((index, Some(physical)));
+                    snapshot_keys.push(logical_key);
+                }
+                None => {
+                    if !is_cleared(&self.clears, &physical) {
+                        snapshot_indices.push((index, None));
+                        snapshot_keys.push(logical_key);
+                    }
+                }
+            }
+        }
+
+        if !snapshot_keys.is_empty() {
+            let permit = self.blocking.acquire().await?;
+            let fetched = permit.run(|| {
+                batch_get(
+                    &self.snapshot,
+                    (self.database, self.default_cf),
+                    self.prefix,
+                    &snapshot_keys,
+                )
+            })?;
+            for ((index, add_physical), base) in snapshot_indices.into_iter().zip(fetched) {
+                values[index] = match add_physical {
+                    Some(physical) => {
+                        let Some(StagedWrite::Add(operands)) = self.writes.get(&physical) else {
+                            return Err(Error::new(ErrorKind::Backend));
+                        };
+                        Some(fold_adds(base.as_deref(), operands))
+                    }
+                    None => base,
+                };
+            }
+        }
+        Ok(values)
     }
 
     async fn scan(&mut self, range: &KeyRange, limits: ScanLimits) -> Result<ScanPage> {
@@ -548,13 +630,20 @@ impl ReadOps for RocksDbWriteTxn<'_> {
         if range.start.as_ref() >= range.end.as_ref() {
             return empty_scan_page(limits);
         }
-        self.worker
-            .request(|response| WriteCommand::Scan {
-                range,
+        let permit = self.blocking.acquire().await?;
+        if !self.has_overlay() {
+            return permit.run(|| scan(&self.snapshot, self.prefix, &range, limits, &|| false));
+        }
+        permit.run(|| {
+            scan_with_overlay(
+                &self.snapshot,
+                self.prefix,
+                &self.writes,
+                &self.clears,
+                &range,
                 limits,
-                response,
-            })
-            .await
+            )
+        })
     }
 
     async fn batch_scan(
@@ -566,20 +655,27 @@ impl ReadOps for RocksDbWriteTxn<'_> {
             PreparedBatchScan::Immediate(pages) => return Ok(pages),
             PreparedBatchScan::Execute(ranges) => ranges,
         };
-        self.worker
-            .request(|response| WriteCommand::BatchScan {
-                ranges: physical_ranges,
+        let permit = self.blocking.acquire().await?;
+        if !self.has_overlay() {
+            return permit.run(|| {
+                batch_scan(
+                    &self.snapshot,
+                    self.prefix,
+                    &physical_ranges,
+                    limits,
+                    &|| false,
+                )
+            });
+        }
+        permit.run(|| {
+            batch_scan_with_overlay(
+                &self.snapshot,
+                self.prefix,
+                &self.writes,
+                &self.clears,
+                &physical_ranges,
                 limits,
-                response,
-            })
-            .await
-    }
-}
-
-impl RocksDbWriteTxn<'_> {
-    fn prepare(&self, mutation: Mutation) -> Result<PreparedMutation> {
-        PreparedMutation::new(mutation, ROCKSDB_MAX_VALUE_BYTES, |key| {
-            self.prefix.encode_key(key)
+            )
         })
     }
 }
@@ -596,206 +692,121 @@ impl WriteTxn for RocksDbWriteTxn<'_> {
 
     async fn put(&mut self, key: Bytes, value: Bytes) -> Result<()> {
         let mutation = self.prepare(Mutation::Put { key, value })?;
-        self.worker
-            .request(|response| WriteCommand::ApplyOne { mutation, response })
-            .await
+        let charge =
+            self.size
+                .with_charge(1, mutation.charged_bytes()?, self.prefix.admission_budget())?;
+        self.size = charge;
+        self.apply_prepared(mutation);
+        Ok(())
     }
 
     async fn delete(&mut self, key: Bytes) -> Result<()> {
         let mutation = self.prepare(Mutation::Delete { key })?;
-        self.worker
-            .request(|response| WriteCommand::ApplyOne { mutation, response })
-            .await
+        let charge =
+            self.size
+                .with_charge(1, mutation.charged_bytes()?, self.prefix.admission_budget())?;
+        self.size = charge;
+        self.apply_prepared(mutation);
+        Ok(())
     }
 
     async fn batch_mutate(&mut self, mutations: Vec<Mutation>) -> Result<()> {
         let (prepared, size) = PreparedMutation::batch(
             mutations,
-            TransactionSize::default(),
+            self.size,
             self.prefix.admission_budget(),
             |mutation| self.prepare(mutation),
         )?;
-        self.worker
-            .request(|response| WriteCommand::ApplyBatch {
-                mutations: prepared,
-                charged_bytes: size.bytes(),
-                response,
-            })
-            .await
+        self.size = size;
+        for mutation in prepared {
+            self.apply_prepared(mutation);
+        }
+        Ok(())
     }
 
-    async fn clear_range(&mut self, _range: &KeyRange) -> Result<()> {
-        Err(Error::new(ErrorKind::Unsupported))
+    async fn clear_range(&mut self, range: &KeyRange) -> Result<()> {
+        if range.start() >= range.end() {
+            return Ok(());
+        }
+        let physical = self.prefix.encode_range(range)?;
+        let bytes = physical
+            .start
+            .len()
+            .checked_add(physical.end.len())
+            .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
+        self.size = self
+            .size
+            .with_charge(1, bytes, self.prefix.admission_budget())?;
+        self.writes.retain(|key, _| {
+            key.as_ref() < physical.start.as_ref() || key.as_ref() >= physical.end.as_ref()
+        });
+        let phys_range = KeyRange::new(physical.start.to_vec(), physical.end.to_vec());
+        self.clears = merge_clear_range(&self.clears, &phys_range);
+        Ok(())
     }
 
     async fn commit_with(self, start: CommitStart) -> Result<()> {
         let ownership = CommitOwnership::waiting();
-        let cancellation = CancelCommitOnDrop {
-            ownership: ownership.clone(),
+        let written: BTreeSet<Bytes> = self.writes.keys().cloned().collect();
+        let cleared = self.clears.clone();
+        let payload = CommitPayload {
+            clears: self.clears,
+            writes: self.writes,
         };
-        let (response, result) = oneshot::channel();
-        self.worker
-            .send(WriteCommand::Commit {
-                start,
-                ownership,
-                protected: self.protected,
-                response,
-            })
-            .await?;
-        let result = result
-            .await
-            .map_err(|source| Error::with_source(ErrorKind::Backend, source))?;
-        drop(cancellation);
+        let mut write_options = WriteOptions::default();
+        write_options.disable_wal(false);
+        write_options.set_sync(true);
+
+        let database = self.database;
+        let default_cf = self.default_cf;
+        let blocking = self.blocking;
+        drop(self.snapshot);
+
+        let result = self
+            .conflicts
+            .commit(
+                self.writer,
+                self.protected,
+                written,
+                cleared,
+                self.size.bytes(),
+                payload,
+                StartGate::Commit { start, ownership },
+                || blocking.acquire(),
+                |permit, group| {
+                    permit.run(|| publish_group(database, default_cf, &write_options, group))
+                },
+            )
+            .await;
         observe::commit(&result);
         result
     }
 
-    async fn rollback(self) {
-        let (response, cleaned) = oneshot::channel();
-        if self
-            .worker
-            .send(WriteCommand::Rollback { response })
-            .await
-            .is_ok()
-        {
-            let _ = cleaned.await;
-        }
-    }
-}
-
-/// Owns a native write transaction, serializing reads, buffered mutations, and commit.
-///
-/// The native transaction is only a snapshot read-your-writes buffer and is
-/// never committed: commit validates protected keys in the [`ConflictTracker`]
-/// and publishes ordered mutations through leader-follower group commit. Commit
-/// admission is claimed under the tracker lock right before native publication.
-fn write_actor(
-    database: Arc<OptimisticTransactionDB>,
-    prefix: PhysicalPrefix,
-    conflicts: Arc<ConflictTracker<Vec<PreparedMutation>>>,
-    mut commands: mpsc::Receiver<WriteCommand>,
-    ready: oneshot::Sender<()>,
-) {
-    let mut write_options = WriteOptions::default();
-    write_options.disable_wal(false);
-    write_options.set_sync(true);
-    let mut transaction_options = OptimisticTransactionOptions::default();
-    transaction_options.set_snapshot(true);
-    // `writer` keeps this snapshot registered with the conflict tracker until
-    // commit releases it or it drops on this native worker thread.
-    let Ok((transaction, writer)) =
-        conflicts.begin(|| database.transaction_opt(&write_options, &transaction_options))
-    else {
-        return;
-    };
-    let mut written = BTreeSet::new();
-    let mut buffered_mutations = Vec::new();
-    let mut size = TransactionSize::default();
-    let budget = prefix.admission_budget();
-    if ready.send(()).is_err() {
-        return;
-    }
-
-    while let Some(command) = commands.blocking_recv() {
-        let keep_running = match command {
-            WriteCommand::Get { key, response } => respond(response, || {
-                let snapshot = transaction.snapshot();
-                get(&snapshot, &key)
-            }),
-            WriteCommand::BatchGet { keys, response } => respond(response, || {
-                let snapshot = transaction.snapshot();
-                batch_get(&snapshot, None, &prefix, keys)
-            }),
-            WriteCommand::Scan {
-                range,
-                limits,
-                response,
-            } => respond_cancellable(response, |is_cancelled| {
-                let snapshot = transaction.snapshot();
-                scan(&snapshot, &prefix, &range, limits, is_cancelled)
-            }),
-            WriteCommand::BatchScan {
-                ranges,
-                limits,
-                response,
-            } => respond_cancellable(response, |is_cancelled| {
-                let snapshot = transaction.snapshot();
-                batch_scan(&snapshot, &prefix, &ranges, limits, is_cancelled)
-            }),
-            WriteCommand::ApplyOne { mutation, response } => respond(response, || {
-                let charge = size.with_charge(1, mutation.charged_bytes()?, budget)?;
-                apply(
-                    &transaction,
-                    &mut written,
-                    &mut buffered_mutations,
-                    mutation,
-                )?;
-                size = charge;
-                Ok(())
-            }),
-            WriteCommand::ApplyBatch {
-                mutations,
-                charged_bytes,
-                response,
-            } => respond(response, || {
-                let charge = size.with_charge(mutations.len(), charged_bytes, budget)?;
-                buffered_mutations.reserve(mutations.len());
-                for mutation in mutations {
-                    apply(
-                        &transaction,
-                        &mut written,
-                        &mut buffered_mutations,
-                        mutation,
-                    )?;
-                }
-                size = charge;
-                Ok(())
-            }),
-            WriteCommand::Commit {
-                start,
-                ownership,
-                protected,
-                response,
-            } => {
-                drop(transaction);
-                let result = conflicts.commit(
-                    writer,
-                    protected,
-                    written,
-                    size.bytes(),
-                    buffered_mutations,
-                    StartGate::Commit { start, ownership },
-                    |group| publish_group(&database, &write_options, group),
-                );
-                let _ = response.send(result);
-                return;
-            }
-            WriteCommand::Rollback { response } => {
-                drop(transaction);
-                let _ = response.send(());
-                return;
-            }
-        };
-        if !keep_running {
-            break;
-        }
-    }
+    async fn rollback(self) {}
 }
 
 /// Builds one native `WriteBatch` from an ordered commit group and publishes it
 /// with WAL sync enabled.
 fn publish_group(
-    database: &OptimisticTransactionDB,
+    database: &DB,
+    default_cf: &ColumnFamily,
     write_options: &WriteOptions,
-    group: CommitBatch<Vec<PreparedMutation>>,
+    group: CommitBatch<CommitPayload>,
 ) -> Result<()> {
-    let mut batch = WriteBatchWithTransaction::<true>::with_capacity_bytes(group.total_bytes);
-    for mutations in group.payloads {
-        for mutation in mutations {
-            match mutation.op() {
-                MutationOp::Put(value) => batch.put(mutation.key(), value),
-                MutationOp::Delete => batch.delete(mutation.key()),
-                MutationOp::Add(operand) => batch.merge(mutation.key(), operand),
+    let mut batch = WriteBatch::with_capacity_bytes(group.total_bytes);
+    for payload in group.payloads {
+        for range in payload.clears {
+            batch.delete_range_cf(default_cf, range.start(), range.end());
+        }
+        for (key, op) in payload.writes {
+            match op {
+                StagedWrite::Put(value) => batch.put_cf(default_cf, key, value),
+                StagedWrite::Delete => batch.delete_cf(default_cf, key),
+                StagedWrite::Add(operands) => {
+                    for operand in operands {
+                        batch.merge_cf(default_cf, &key, operand);
+                    }
+                }
             }
         }
     }
@@ -804,28 +815,62 @@ fn publish_group(
         .map_err(map_commit_error)
 }
 
-/// Runs a command only while its caller still owns the response future.
-fn respond<T>(response: oneshot::Sender<Result<T>>, operation: impl FnOnce() -> Result<T>) -> bool {
-    if response.is_closed() {
-        return false;
+/// Folds staged `Add` operands on top of a snapshot value using `add_le_assign`.
+fn fold_adds(base: Option<&[u8]>, operands: &[Bytes]) -> Bytes {
+    let mut iter = operands.iter();
+    let Some(first) = iter.next() else {
+        return base.map(Bytes::copy_from_slice).unwrap_or_default();
+    };
+    let mut sum = Vec::with_capacity(first.len());
+    if let Some(existing) = base {
+        sum.extend_from_slice(&existing[..existing.len().min(first.len())]);
     }
-    response.send(operation()).is_ok()
+    add_le_assign(&mut sum, first);
+    for operand in iter {
+        add_le_assign(&mut sum, operand);
+    }
+    Bytes::from(sum)
 }
 
-/// Runs a cancellable command only while its caller still owns the response future.
-fn respond_cancellable<T>(
-    response: oneshot::Sender<Result<T>>,
-    operation: impl FnOnce(&dyn Fn() -> bool) -> Result<T>,
-) -> bool {
-    if response.is_closed() {
-        return false;
+/// Coalesces overlapping or touching physical clear ranges into an ordered, disjoint inventory.
+fn merge_clear_range(clear_ranges: &[KeyRange], added: &KeyRange) -> Vec<KeyRange> {
+    let mut merged = Vec::with_capacity(clear_ranges.len().saturating_add(1));
+    let mut start = added.start().to_vec();
+    let mut end = added.end().to_vec();
+    let mut inserted = false;
+
+    for range in clear_ranges {
+        if range.end() < start.as_slice() {
+            merged.push(range.clone());
+        } else if end.as_slice() < range.start() {
+            if !inserted {
+                merged.push(KeyRange::new(start.clone(), end.clone()));
+                inserted = true;
+            }
+            merged.push(range.clone());
+        } else {
+            if range.start() < start.as_slice() {
+                start = range.start().to_vec();
+            }
+            if range.end() > end.as_slice() {
+                end = range.end().to_vec();
+            }
+        }
     }
-    let result = operation(&|| response.is_closed());
-    response.send(result).is_ok()
+
+    if !inserted {
+        merged.push(KeyRange::new(start, end));
+    }
+    merged
 }
 
-/// Result of prevalidating a batched scan before acquiring a blocking slot or
-/// dispatching to the write actor.
+/// Returns true when `physical_key` lies inside any sorted disjoint cleared range.
+fn is_cleared(clears: &[KeyRange], physical_key: &[u8]) -> bool {
+    let index = clears.partition_point(|range| range.end() <= physical_key);
+    index < clears.len() && clears[index].start() <= physical_key
+}
+
+/// Result of prevalidating a batched scan before acquiring a blocking slot.
 enum PreparedBatchScan {
     Immediate(Vec<ScanPage>),
     Execute(Vec<PhysicalRange>),
@@ -858,33 +903,12 @@ fn prepare_batch_scan_ranges(
     Ok(PreparedBatchScan::Execute(physical_ranges))
 }
 
-/// Buffers a prevalidated point mutation inside the native write actor and
-/// records its key and prepared payload for commit-time conflict evidence and
-/// ordered group publication. Adds buffer as merge operands, so reads in this
-/// transaction observe the sum.
-fn apply(
-    transaction: &Transaction<'_, OptimisticTransactionDB>,
-    written: &mut BTreeSet<Bytes>,
-    buffered_mutations: &mut Vec<PreparedMutation>,
-    mutation: PreparedMutation,
-) -> Result<()> {
-    match mutation.op() {
-        MutationOp::Put(value) => transaction.put(mutation.key(), value),
-        MutationOp::Delete => transaction.delete(mutation.key()),
-        MutationOp::Add(operand) => transaction.merge(mutation.key(), operand),
-    }
-    .map_err(map_operation_error)?;
-    written.insert(mutation.key().clone());
-    buffered_mutations.push(mutation);
-    Ok(())
-}
-
-/// Returns the default column family handle that snapshot batch reads use.
+/// Returns the default column family handle that batch reads and range deletes use.
 ///
 /// [`RocksDbBackend`] construction rejects databases without it, and nothing
 /// can drop it afterward: dropping a column family needs exclusive access to
 /// the database, which the adapter shares through its `Arc`.
-fn default_column_family(database: &OptimisticTransactionDB) -> Result<&ColumnFamily> {
+fn default_column_family(database: &DB) -> Result<&ColumnFamily> {
     database
         .cf_handle(DEFAULT_COLUMN_FAMILY_NAME)
         .ok_or_else(|| Error::new(ErrorKind::InvalidArgument))
@@ -919,22 +943,16 @@ fn scatter_batch_values<V>(
     Ok(())
 }
 
-/// Reads `keys` from `snapshot` in sorted physical-key order for SST and
-/// block-cache locality, packing each chunk's physical keys into one reusable
-/// slab, deduplicating repeated keys, and mapping results back to the caller's
-/// original order.
-///
-/// Read snapshots pass `batched_cf` to use RocksDB's
-/// `batched_multi_get_cf_opt(sorted_input = true)` with pinned value slices.
-/// Write transactions pass `None`: their snapshot's `multi_get` goes through
-/// the transaction, which is required to observe its own uncommitted writes.
+/// Reads `keys` from `snapshot` in sorted physical-key order via RocksDB's
+/// `batched_multi_get_cf_opt(sorted_input = true)` with pinned value slices,
+/// deduplicating repeated keys and mapping results back to caller order.
 ///
 /// Callers have already checked every logical key against the key-length limit.
-fn batch_get<D: DBAccess>(
-    snapshot: &SnapshotWithThreadMode<'_, D>,
-    batched_cf: Option<(&OptimisticTransactionDB, &ColumnFamily)>,
+fn batch_get(
+    snapshot: &SnapshotWithThreadMode<'_, DB>,
+    (database, cf): (&DB, &ColumnFamily),
     prefix: &PhysicalPrefix,
-    keys: Vec<Bytes>,
+    keys: &[Bytes],
 ) -> Result<Vec<Option<Bytes>>> {
     if keys.len() == 1 {
         let physical_key = prefix.encode_key(&keys[0])?;
@@ -950,11 +968,8 @@ fn batch_get<D: DBAccess>(
     let mut key_slab: Vec<u8> = Vec::new();
     let mut key_spans: Vec<(usize, usize)> = Vec::with_capacity(chunk_capacity);
     let mut groups: Vec<(usize, usize)> = Vec::with_capacity(chunk_capacity);
-    let batched = batched_cf.map(|(database, cf)| {
-        let mut options = ReadOptions::default();
-        options.set_snapshot(snapshot);
-        (database, cf, options)
-    });
+    let mut read_options = ReadOptions::default();
+    read_options.set_snapshot(snapshot);
 
     let mut start = 0;
     while start < order.len() {
@@ -985,23 +1000,13 @@ fn batch_get<D: DBAccess>(
         start = scan;
 
         let key_slices = key_spans.iter().map(|&(s, e)| &key_slab[s..e]);
-        if let Some((database, cf, read_options)) = &batched {
-            scatter_batch_values(
-                &mut values,
-                &order,
-                &groups,
-                database.batched_multi_get_cf_opt(cf, key_slices, true, read_options),
-                |slice| Bytes::copy_from_slice(&slice),
-            )?;
-        } else {
-            scatter_batch_values(
-                &mut values,
-                &order,
-                &groups,
-                snapshot.multi_get(key_slices),
-                Bytes::from,
-            )?;
-        }
+        scatter_batch_values(
+            &mut values,
+            &order,
+            &groups,
+            database.batched_multi_get_cf_opt(cf, key_slices, true, &read_options),
+            |slice| Bytes::copy_from_slice(&slice),
+        )?;
     }
     Ok(values)
 }
@@ -1043,10 +1048,6 @@ fn scan<D: DBAccess>(
 
 /// Scans one non-empty half-open physical range using an already-open RocksDB
 /// iterator whose bounds cover `[range.start, range.end)`.
-///
-/// Packs admitted key/value pairs for the page into one contiguous `BytesMut`
-/// slab, enforces `range.end` before decoding or charging limits, and checks
-/// `iterator.status()` fail-closed after iteration stops.
 fn scan_range_with_iterator<D: DBAccess>(
     iterator: &mut DBRawIteratorWithThreadMode<'_, D>,
     prefix: &PhysicalPrefix,
@@ -1058,7 +1059,7 @@ fn scan_range_with_iterator<D: DBAccess>(
 ) -> Result<ScanPage> {
     const CANCEL_CHECK_INTERVAL: usize = 256;
 
-    let mut page = ScanPageBuilder::new(ScanLimits {
+    let page = ScanPageBuilder::new(ScanLimits {
         byte_limit,
         ..limits
     })?;
@@ -1066,8 +1067,7 @@ fn scan_range_with_iterator<D: DBAccess>(
     iterator.seek(&range.start);
 
     // Pack all admitted key/value pairs for this page into one contiguous
-    // BytesMut slab while uniquely owned, then freeze and split zero-copy
-    // instead of allocating twice per scanned KV pair.
+    // BytesMut slab while uniquely owned, then freeze and split zero-copy.
     let mut slab = BytesMut::new();
     let mut total_bytes = 0_usize;
     let mut continued = false;
@@ -1079,30 +1079,261 @@ fn scan_range_with_iterator<D: DBAccess>(
         {
             return Err(Error::new(ErrorKind::Cancelled));
         }
-        let logical_key = prefix.decode_key(physical_key)?;
-        if spans.len() >= limits.item_limit {
+        if !admit_scan_item(
+            prefix,
+            physical_key,
+            value,
+            limits,
+            byte_limit,
+            &mut slab,
+            spans,
+            &mut total_bytes,
+        )? {
             continued = true;
             break;
         }
-        let next_bytes = total_bytes
-            .checked_add(logical_key.len())
-            .and_then(|n| n.checked_add(value.len()))
-            .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
-        if !spans.is_empty() && next_bytes > byte_limit {
-            continued = true;
-            break;
-        }
-        slab.reserve(next_bytes - total_bytes);
-        slab.extend_from_slice(logical_key);
-        slab.extend_from_slice(value);
-        spans.push((logical_key.len(), value.len()));
-        total_bytes = next_bytes;
         iterator.next();
     }
     iterator.status().map_err(map_operation_error)?;
+    finish_scan_page(page, slab, spans, continued, prefix.max_logical_key_bytes())
+}
+
+/// Advances `iterator` past any sorted disjoint cleared range inside `[_, range_end)`.
+/// Returns `true` when the iterator has no remaining live snapshot keys before `range_end`.
+fn skip_cleared<D: DBAccess>(
+    iterator: &mut DBRawIteratorWithThreadMode<'_, D>,
+    clears: &[KeyRange],
+    range_end: &[u8],
+) -> bool {
+    if clears.is_empty() {
+        return iterator.item().is_none_or(|(key, _)| key >= range_end);
+    }
+    loop {
+        let Some((key, _)) = iterator.item() else {
+            return true;
+        };
+        if key >= range_end {
+            return true;
+        }
+        let index = clears.partition_point(|range| range.end() <= key);
+        if index < clears.len() && clears[index].start() <= key {
+            let clear_end = clears[index].end();
+            if clear_end >= range_end {
+                return true;
+            }
+            iterator.seek(clear_end);
+        } else {
+            return false;
+        }
+    }
+}
+
+/// Scans one non-empty physical range merging the RocksDB snapshot iterator with
+/// a write transaction's in-memory overlay (`writes` and `clears`).
+fn scan_with_overlay(
+    snapshot: &SnapshotWithThreadMode<'_, DB>,
+    prefix: &PhysicalPrefix,
+    writes: &BTreeMap<Bytes, StagedWrite>,
+    clears: &[KeyRange],
+    range: &PhysicalRange,
+    limits: ScanLimits,
+) -> Result<ScanPage> {
+    let byte_limit = limits.byte_limit.min(MAX_SCAN_PAGE_BYTES);
+    let mut read_options = ReadOptions::default();
+    read_options.set_iterate_lower_bound(range.start.to_vec());
+    read_options.set_iterate_upper_bound(range.end.to_vec());
+    read_options.set_total_order_seek(true);
+    let mut iterator = snapshot.raw_iterator_opt(read_options);
+    let mut spans = Vec::new();
+    scan_range_with_overlay(
+        &mut iterator,
+        prefix,
+        writes,
+        clears,
+        range,
+        limits,
+        byte_limit,
+        &mut spans,
+    )
+}
+
+/// Merge-joins one range from `iterator` (skipping `clears`) and `writes`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper sharing one iterator and scratch buffer across batch_scan legs"
+)]
+fn scan_range_with_overlay(
+    iterator: &mut DBRawIteratorWithThreadMode<'_, DB>,
+    prefix: &PhysicalPrefix,
+    writes: &BTreeMap<Bytes, StagedWrite>,
+    clears: &[KeyRange],
+    range: &PhysicalRange,
+    limits: ScanLimits,
+    byte_limit: usize,
+    spans: &mut Vec<(usize, usize)>,
+) -> Result<ScanPage> {
+    let page = ScanPageBuilder::new(ScanLimits {
+        byte_limit,
+        ..limits
+    })?;
+    spans.clear();
+    iterator.seek(&range.start);
+    let mut iter_done = skip_cleared(iterator, clears, range.end.as_ref());
+    let mut overlay = writes
+        .range::<[u8], _>((Included(range.start.as_ref()), Excluded(range.end.as_ref())))
+        .peekable();
+
+    let mut slab = BytesMut::new();
+    let mut total_bytes = 0_usize;
+    let mut continued = false;
+
+    loop {
+        let db_key = if iter_done {
+            None
+        } else {
+            iterator.item().map(|(k, _)| k)
+        };
+        let ov_key = overlay.peek().map(|(k, _)| k.as_ref());
+
+        // Resolve the next live (physical_key, value) pair in ascending order.
+        let (physical_key, owned_value, borrowed_value): (&[u8], Option<Bytes>, Option<&[u8]>) =
+            match (db_key, ov_key) {
+                (None, None) => break,
+                (Some(_), None) => {
+                    let (dk, dv) = iterator.item().expect("checked above");
+                    if !admit_scan_item(
+                        prefix,
+                        dk,
+                        dv,
+                        limits,
+                        byte_limit,
+                        &mut slab,
+                        spans,
+                        &mut total_bytes,
+                    )? {
+                        continued = true;
+                        break;
+                    }
+                    iterator.next();
+                    iter_done = skip_cleared(iterator, clears, range.end.as_ref());
+                    continue;
+                }
+                (Some(dk), Some(ok)) if dk < ok => {
+                    let (dk, dv) = iterator.item().expect("checked above");
+                    if !admit_scan_item(
+                        prefix,
+                        dk,
+                        dv,
+                        limits,
+                        byte_limit,
+                        &mut slab,
+                        spans,
+                        &mut total_bytes,
+                    )? {
+                        continued = true;
+                        break;
+                    }
+                    iterator.next();
+                    iter_done = skip_cleared(iterator, clears, range.end.as_ref());
+                    continue;
+                }
+                (Some(dk), Some(ok)) if dk == ok => {
+                    let (_, dv) = iterator.item().expect("checked above");
+                    let (ov_k, op) = overlay.next().expect("peeked above");
+                    let resolved = match op {
+                        StagedWrite::Put(v) => Some((ov_k.as_ref(), None, Some(v.as_ref()))),
+                        StagedWrite::Delete => None,
+                        StagedWrite::Add(ops) => {
+                            let summed = fold_adds(Some(dv), ops);
+                            Some((ov_k.as_ref(), Some(summed), None))
+                        }
+                    };
+                    iterator.next();
+                    iter_done = skip_cleared(iterator, clears, range.end.as_ref());
+                    match resolved {
+                        Some(item) => item,
+                        None => continue,
+                    }
+                }
+                (_, Some(_)) => {
+                    let (ov_k, op) = overlay.next().expect("peeked above");
+                    match op {
+                        StagedWrite::Put(v) => (ov_k.as_ref(), None, Some(v.as_ref())),
+                        StagedWrite::Delete => continue,
+                        StagedWrite::Add(ops) => {
+                            let summed = fold_adds(None, ops);
+                            (ov_k.as_ref(), Some(summed), None)
+                        }
+                    }
+                }
+            };
+
+        let value_slice = owned_value
+            .as_deref()
+            .or(borrowed_value)
+            .expect("resolved live item has value");
+        if !admit_scan_item(
+            prefix,
+            physical_key,
+            value_slice,
+            limits,
+            byte_limit,
+            &mut slab,
+            spans,
+            &mut total_bytes,
+        )? {
+            continued = true;
+            break;
+        }
+    }
+
+    iterator.status().map_err(map_operation_error)?;
+    finish_scan_page(page, slab, spans, continued, prefix.max_logical_key_bytes())
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal slab packing helper shared by overlay scan branches"
+)]
+fn admit_scan_item(
+    prefix: &PhysicalPrefix,
+    physical_key: &[u8],
+    value: &[u8],
+    limits: ScanLimits,
+    byte_limit: usize,
+    slab: &mut BytesMut,
+    spans: &mut Vec<(usize, usize)>,
+    total_bytes: &mut usize,
+) -> Result<bool> {
+    let logical_key = prefix.decode_key(physical_key)?;
+    if spans.len() >= limits.item_limit {
+        return Ok(false);
+    }
+    let next_bytes = total_bytes
+        .checked_add(logical_key.len())
+        .and_then(|n| n.checked_add(value.len()))
+        .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
+    if !spans.is_empty() && next_bytes > byte_limit {
+        return Ok(false);
+    }
+    slab.reserve(next_bytes - *total_bytes);
+    slab.extend_from_slice(logical_key);
+    slab.extend_from_slice(value);
+    spans.push((logical_key.len(), value.len()));
+    *total_bytes = next_bytes;
+    Ok(true)
+}
+
+fn finish_scan_page(
+    mut page: ScanPageBuilder,
+    slab: BytesMut,
+    spans: &[(usize, usize)],
+    continued: bool,
+    max_logical_key_bytes: usize,
+) -> Result<ScanPage> {
     let mut frozen = slab.freeze();
     page.reserve(spans.len());
-    for &(key_len, value_len) in spans.iter() {
+    for &(key_len, value_len) in spans {
         let key = frozen.split_to(key_len);
         let value = frozen.split_to(value_len);
         if !page.try_push(key, value)? {
@@ -1110,23 +1341,73 @@ fn scan_range_with_iterator<D: DBAccess>(
         }
     }
     if continued {
-        page.continued(prefix.max_logical_key_bytes())
+        page.continued(max_logical_key_bytes)
     } else {
         Ok(page.terminal())
     }
 }
 
 /// Serves every range of one batched scan in sorted physical-key order using
-/// one snapshot-bound RocksDB raw iterator, deduplicating identical ranges and
-/// keeping the per-range paging rules of `scan` and the caller's input order.
-///
-/// Callers have validated `limits`; empty ranges yield empty terminal pages.
+/// one snapshot-bound RocksDB raw iterator, deduplicating identical ranges.
 fn batch_scan<D: DBAccess>(
     snapshot: &SnapshotWithThreadMode<'_, D>,
     prefix: &PhysicalPrefix,
     ranges: &[PhysicalRange],
     limits: ScanLimits,
     is_cancelled: &(impl Fn() -> bool + ?Sized),
+) -> Result<Vec<ScanPage>> {
+    batch_scan_with(
+        snapshot,
+        ranges,
+        limits,
+        is_cancelled,
+        |iterator, range, byte_limit, spans| {
+            scan_range_with_iterator(
+                iterator,
+                prefix,
+                range,
+                limits,
+                byte_limit,
+                spans,
+                is_cancelled,
+            )
+        },
+    )
+}
+
+/// Serves one batched scan with read-your-writes overlay merging over one shared iterator.
+fn batch_scan_with_overlay(
+    snapshot: &SnapshotWithThreadMode<'_, DB>,
+    prefix: &PhysicalPrefix,
+    writes: &BTreeMap<Bytes, StagedWrite>,
+    clears: &[KeyRange],
+    ranges: &[PhysicalRange],
+    limits: ScanLimits,
+) -> Result<Vec<ScanPage>> {
+    batch_scan_with(
+        snapshot,
+        ranges,
+        limits,
+        &|| false,
+        |iterator, range, byte_limit, spans| {
+            scan_range_with_overlay(
+                iterator, prefix, writes, clears, range, limits, byte_limit, spans,
+            )
+        },
+    )
+}
+
+fn batch_scan_with<D: DBAccess>(
+    snapshot: &SnapshotWithThreadMode<'_, D>,
+    ranges: &[PhysicalRange],
+    limits: ScanLimits,
+    is_cancelled: &(impl Fn() -> bool + ?Sized),
+    mut scan_one: impl FnMut(
+        &mut DBRawIteratorWithThreadMode<'_, D>,
+        &PhysicalRange,
+        usize,
+        &mut Vec<(usize, usize)>,
+    ) -> Result<ScanPage>,
 ) -> Result<Vec<ScanPage>> {
     let byte_limit = limits.byte_limit.min(MAX_SCAN_PAGE_BYTES);
     let mut pages: Vec<Option<ScanPage>> = vec![None; ranges.len()];
@@ -1148,8 +1429,6 @@ fn batch_scan<D: DBAccess>(
                 .then_with(|| ranges[left].end.as_ref().cmp(ranges[right].end.as_ref()))
         });
 
-        // Bound the shared iterator to the convex hull of all non-empty
-        // ranges; each per-range scan enforces its own `range.end`.
         let min_start = ranges[non_empty[0]].start.as_ref();
         let mut max_end = ranges[non_empty[0]].end.as_ref();
         for &index in &non_empty[1..] {
@@ -1183,15 +1462,7 @@ fn batch_scan<D: DBAccess>(
                 }
             }
 
-            let page = scan_range_with_iterator(
-                &mut iterator,
-                prefix,
-                range,
-                limits,
-                byte_limit,
-                &mut spans,
-                is_cancelled,
-            )?;
+            let page = scan_one(&mut iterator, range, byte_limit, &mut spans)?;
             if let Some((&last, duplicates)) = non_empty[group_start..group_end].split_last() {
                 for &duplicate_index in duplicates {
                     pages[duplicate_index] = Some(page.clone());
@@ -1313,20 +1584,15 @@ mod tests {
     }
 
     #[test]
-    fn commit_future_cancellation_is_linearized_against_actor_ownership() {
+    fn commit_ownership_linearizes_cancel_against_start() {
         let cancelled = CommitOwnership::waiting();
-        drop(CancelCommitOnDrop {
-            ownership: cancelled.clone(),
-        });
+        cancelled.cancel();
         assert!(!cancelled.try_start());
 
         let started = CommitOwnership::waiting();
-        let cancellation = CancelCommitOnDrop {
-            ownership: started.clone(),
-        };
         assert!(started.try_start());
-        drop(cancellation);
-        assert!(started.0.load(Ordering::Acquire));
+        started.cancel();
+        assert!(started.is_cancelled());
     }
 
     #[test]
@@ -1335,8 +1601,6 @@ mod tests {
         let mut options = Options::default();
         options.create_if_missing(true);
         let db = open_database(&options, dir.path()).expect("open rocksdb");
-        // Equal widths may combine in a partial merge; a width change must
-        // truncate or zero-extend the running sum exactly in sequence.
         let existing: [&[u8]; 4] = [&[0xff, 0x01], &[0x01, 0x00], &[0x01], &[0xff, 0x00, 0x00]];
         let absent: [&[u8]; 3] = [&[0x01, 0x00], &[0xff, 0x00], &[0x02]];
         db.put(b"existing", [0x00, 0x00]).expect("put");
@@ -1356,6 +1620,117 @@ mod tests {
         for (key, value) in expected {
             assert_eq!(db.get(key).expect("read").as_deref(), Some(value));
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn delete_range_and_merge_compose_across_flush_and_compaction() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut options = Options::default();
+        options.create_if_missing(true);
+        let db = Arc::new(open_database(&options, dir.path()).expect("open rocksdb"));
+        let backend = RocksDbBackend::new(
+            Arc::clone(&db),
+            BackendNamespace::new("range-merge").expect("namespace"),
+        )
+        .expect("backend");
+
+        // Seed a key via Put + Add, flush into an SST.
+        let mut seed = backend.begin_write().await.expect("begin seed");
+        seed.put(
+            Bytes::from_static(b"p/counter"),
+            Bytes::copy_from_slice(&10_u64.to_le_bytes()),
+        )
+        .await
+        .expect("put");
+        seed.batch_mutate(vec![Mutation::Add {
+            key: Bytes::from_static(b"p/counter"),
+            operand: Bytes::copy_from_slice(&5_u64.to_le_bytes()),
+        }])
+        .await
+        .expect("add");
+        seed.commit().await.expect("commit seed");
+        db.flush().expect("flush seed");
+
+        // Clear range and add again in one transaction: RYW must see 3, not 18.
+        let mut txn = backend.begin_write().await.expect("begin clear+add");
+        txn.clear_range(&KeyRange::new(b"p/".to_vec(), b"p0".to_vec()))
+            .await
+            .expect("clear");
+        assert_eq!(
+            txn.get(Bytes::from_static(b"p/counter"))
+                .await
+                .expect("ryw cleared"),
+            None
+        );
+        txn.batch_mutate(vec![Mutation::Add {
+            key: Bytes::from_static(b"p/counter"),
+            operand: Bytes::copy_from_slice(&3_u64.to_le_bytes()),
+        }])
+        .await
+        .expect("add after clear");
+        assert_eq!(
+            txn.get(Bytes::from_static(b"p/counter"))
+                .await
+                .expect("ryw add after clear")
+                .as_deref(),
+            Some(3_u64.to_le_bytes().as_slice())
+        );
+        txn.commit().await.expect("commit clear+add");
+
+        // Verify before and after flush + compaction.
+        for phase in ["memtable", "flushed", "compacted"] {
+            if phase == "flushed" {
+                db.flush().expect("flush");
+            } else if phase == "compacted" {
+                db.compact_range(None::<&[u8]>, None::<&[u8]>);
+            }
+            let mut reader = backend.begin_read().await.expect("read");
+            assert_eq!(
+                reader
+                    .get(Bytes::from_static(b"p/counter"))
+                    .await
+                    .expect("get")
+                    .as_deref(),
+                Some(3_u64.to_le_bytes().as_slice()),
+                "mismatch in phase {phase}",
+            );
+            let page = reader
+                .scan(
+                    &KeyRange::new(b"p/".to_vec(), b"p0".to_vec()),
+                    ScanLimits {
+                        item_limit: 10,
+                        byte_limit: 1024,
+                    },
+                )
+                .await
+                .expect("scan");
+            assert_eq!(page.items().len(), 1, "scan len in phase {phase}");
+            assert_eq!(
+                page.items()[0].value().as_ref(),
+                3_u64.to_le_bytes().as_slice(),
+                "scan value in phase {phase}",
+            );
+        }
+
+        // Clear range completely and confirm absent across compaction.
+        let mut clear = backend.begin_write().await.expect("begin clear");
+        clear
+            .clear_range(&KeyRange::new(b"p/".to_vec(), b"p0".to_vec()))
+            .await
+            .expect("clear");
+        clear.commit().await.expect("commit clear");
+        db.flush().expect("flush clear");
+        db.compact_range(None::<&[u8]>, None::<&[u8]>);
+        let mut reader = backend.begin_read().await.expect("read cleared");
+        assert_eq!(
+            reader
+                .get(Bytes::from_static(b"p/counter"))
+                .await
+                .expect("get cleared"),
+            None
+        );
+        drop(reader);
+        backend.shutdown().await;
     }
 
     #[tokio::test]

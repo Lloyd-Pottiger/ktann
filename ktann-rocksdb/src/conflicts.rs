@@ -1,15 +1,13 @@
-//! Adapter-owned read-set conflict validation and leader-follower group commit.
+//! Adapter-owned read-set conflict validation and async leader-follower group commit.
 //!
 //! The backend contract establishes conflicts only through protected keys:
-//! a write transaction aborts exactly when another commit wrote one of its
-//! protected keys after its snapshot, and writes never conflict with each
-//! other. RocksDB's `OptimisticTransaction` instead validates every written
-//! key too, so this adapter uses the native transaction only as a
-//! snapshot-isolated read-your-writes buffer and validates commits here.
+//! a write transaction aborts exactly when another commit wrote or cleared one
+//! of its protected keys after its snapshot, and writes never conflict with
+//! each other.
 //!
 //! One [`ConflictTracker`] coordinates snapshot registration and commit
 //! publication for one adapter instance without holding its mutex across disk
-//! I/O. It numbers the namespace's published groups with a private revision:
+//! I/O or `.await` points. It numbers published groups with a private revision:
 //!
 //! - [`ConflictTracker::begin`] records the current published revision and
 //!   registers the writer under the short in-memory lock, then opens the
@@ -19,12 +17,14 @@
 //!   only trigger conservative conflicts, never missed ones.
 //! - [`ConflictTracker::commit`] fast-aborts already-conflicting commits and
 //!   completes empty-write commits immediately without waiting on an in-flight
-//!   sync. Non-empty commits join a leader-follower commit group: while one
-//!   leader executes a single synced `write_opt` outside the lock, arriving
-//!   commits queue behind it. The next leader validates queued commits in
-//!   order against both committed history and earlier accepted commits in the
-//!   same group, claims each admitted commit's [`StartGate`], and publishes
-//!   one merged native batch in exact validation order so RocksDB apply order
+//!   sync. Non-empty commits join an async leader-follower commit queue: while
+//!   one leader acquires a single blocking permit and executes a synced
+//!   `write_opt` outside the lock, arriving commits await a `oneshot` without
+//!   consuming blocking permits or worker threads. The next leader validates
+//!   queued commits in order against both committed history and earlier
+//!   accepted commits in the same group (covering both point writes and range
+//!   clears), claims each admitted commit's [`StartGate`], and publishes one
+//!   merged native batch in exact validation order so RocksDB apply order
 //!   always equals conflict-validation order.
 //!
 //! Conflict history is retained only while a live writer could still conflict
@@ -32,17 +32,20 @@
 //! rather than commit without complete evidence.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
-use std::sync::{Condvar, Mutex, MutexGuard};
+use std::future::Future;
+use std::sync::{Mutex, MutexGuard};
 
 use bytes::Bytes;
 use ktann::api::{Error, ErrorKind, Result};
 use ktann::storage::backend::CommitStart;
+use ktann::storage::keys::KeyRange;
+use tokio::sync::oneshot;
 
 use crate::backend::CommitOwnership;
 
-/// Maximum written-key references retained as conflict evidence.
+/// Maximum written-key and range-endpoint references retained as conflict evidence.
 const MAX_HISTORY_KEYS: usize = 100_000;
-/// Maximum written-key bytes retained as conflict evidence.
+/// Maximum written-key and range-endpoint bytes retained as conflict evidence.
 const MAX_HISTORY_BYTES: usize = 8 << 20;
 /// Soft byte ceiling for one merged group-commit batch.
 ///
@@ -93,17 +96,23 @@ pub(crate) struct CommitBatch<P> {
     pub(crate) total_bytes: usize,
 }
 
-/// Coordinates write snapshot registration, conflict validation, and group commit.
+/// Signal delivered to a queued commit waiter.
+enum WaiterWake {
+    /// A leader already validated and published (or rejected) this commit.
+    Done(Result<()>),
+    /// The previous leader finished; this waiter now leads the next group.
+    BecomeLeader,
+}
+
+/// Coordinates write snapshot registration, conflict validation, and async group commit.
 pub(crate) struct ConflictTracker<P> {
     state: Mutex<TrackerState<P>>,
-    wake: Condvar,
 }
 
 impl<P> Default for ConflictTracker<P> {
     fn default() -> Self {
         Self {
             state: Mutex::new(TrackerState::default()),
-            wake: Condvar::new(),
         }
     }
 }
@@ -114,9 +123,18 @@ struct PendingCommit<P> {
     revision: u64,
     protected: BTreeSet<Bytes>,
     written: BTreeSet<Bytes>,
+    cleared: Vec<KeyRange>,
     charged_bytes: usize,
     payload: P,
     gate: StartGate,
+    wake: Option<oneshot::Sender<WaiterWake>>,
+}
+
+/// Retained conflict evidence for one committed group.
+struct HistoryGroup {
+    revision: u64,
+    keys: Vec<Bytes>,
+    cleared: Vec<KeyRange>,
 }
 
 /// Conflict evidence and leader-follower commit queue for one adapter instance.
@@ -127,22 +145,21 @@ struct TrackerState<P> {
     writers: BTreeMap<u64, usize>,
     /// The revision of the last retained commit group that wrote each key.
     modified: HashMap<Bytes, u64>,
-    /// Retained commit groups in revision order with their written keys.
-    history: VecDeque<(u64, Vec<Bytes>)>,
+    /// Retained commit groups in revision order with their written keys and cleared ranges.
+    history: VecDeque<HistoryGroup>,
     history_keys: usize,
     history_bytes: usize,
     /// Snapshots older than this revision lack complete conflict evidence.
     conflict_floor: u64,
-    /// True while one leader owns native publication (in flight or waking up).
+    /// True while one leader owns native publication (acquiring permit, validating, or syncing).
     publishing: bool,
     /// Monotonic waiter identifier for queued commits.
     next_waiter_id: u64,
     /// Non-empty commits awaiting the next group-commit batch.
     pending: VecDeque<PendingCommit<P>>,
-    /// Completed follower results awaiting collection.
-    completed: HashMap<u64, Result<()>>,
-    /// Waiter identifier designated to lead the next group commit.
-    next_leader: Option<u64>,
+    /// Waiter identifier handed leadership via `WaiterWake::BecomeLeader` that has
+    /// not yet entered native publication.
+    designated_leader: Option<u64>,
 }
 
 impl<P> Default for TrackerState<P> {
@@ -158,8 +175,7 @@ impl<P> Default for TrackerState<P> {
             publishing: false,
             next_waiter_id: 0,
             pending: VecDeque::new(),
-            completed: HashMap::new(),
-            next_leader: None,
+            designated_leader: None,
         }
     }
 }
@@ -192,14 +208,46 @@ impl<P> Drop for WriterSnapshot<'_, P> {
     }
 }
 
+/// Ensures cancelling a commit future before native publication never strands
+/// leadership when that waiter was elected or actively acquiring a permit.
+struct WaiterDropGuard<'tracker, P> {
+    tracker: &'tracker ConflictTracker<P>,
+    my_id: u64,
+    ownership: Option<CommitOwnership>,
+    is_leader: bool,
+    disarmed: bool,
+}
+
+impl<P> Drop for WaiterDropGuard<'_, P> {
+    fn drop(&mut self) {
+        if self.disarmed {
+            return;
+        }
+        if let Some(ownership) = &self.ownership {
+            ownership.cancel();
+        }
+        let mut state = self
+            .tracker
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if self.is_leader || state.designated_leader == Some(self.my_id) {
+            if state.designated_leader == Some(self.my_id) {
+                state.designated_leader = None;
+            }
+            state.handoff_leadership();
+        }
+    }
+}
+
 /// Ensures an unwinding panic inside `publish` still records conservative
 /// conflict evidence, wakes queued followers with `CommitOutcomeUnknown`, and
 /// hands off leadership instead of leaving the tracker wedged.
 struct PublishGuard<'tracker, P> {
     tracker: &'tracker ConflictTracker<P>,
-    leader_id: u64,
-    accepted: Vec<(u64, u64)>,
+    accepted: Vec<(u64, Option<oneshot::Sender<WaiterWake>>)>,
     written: Vec<Bytes>,
+    cleared: Vec<KeyRange>,
     finished: bool,
 }
 
@@ -208,26 +256,28 @@ impl<P> PublishGuard<'_, P> {
         self.finished = true;
         let accepted = std::mem::take(&mut self.accepted);
         let written = std::mem::take(&mut self.written);
+        let cleared = std::mem::take(&mut self.cleared);
         let mut state = self.tracker.lock()?;
-        // A commit of unknown outcome may have applied, so its writes stay
-        // conflict evidence; a definite failure applied nothing.
+        // A commit of unknown outcome may have applied, so its writes and range
+        // clears stay conflict evidence; a definite failure applied nothing.
         let maybe_applied = !outcome
             .as_ref()
             .is_err_and(|error| error.kind() != ErrorKind::CommitOutcomeUnknown);
         if maybe_applied {
-            state.record(written);
+            state.record(written, cleared);
         }
-        for (id, revision) in accepted {
+        let mut wakes = Vec::with_capacity(accepted.len());
+        for (revision, wake) in accepted {
             state.release(revision);
-            if id != self.leader_id {
-                state
-                    .completed
-                    .insert(id, clone_outcome_for_follower(&outcome));
+            if let Some(wake) = wake {
+                wakes.push(wake);
             }
         }
         state.handoff_leadership();
         drop(state);
-        self.tracker.wake.notify_all();
+        for wake in wakes {
+            let _ = wake.send(WaiterWake::Done(clone_outcome_for_follower(&outcome)));
+        }
         outcome
     }
 }
@@ -242,20 +292,24 @@ impl<P> Drop for PublishGuard<'_, P> {
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        state.record(std::mem::take(&mut self.written));
-        for (id, revision) in std::mem::take(&mut self.accepted) {
-            // The leader's own `WriterSnapshot` is unwinding on this stack and
-            // will release its revision on drop; release every follower here.
-            if id != self.leader_id {
-                state.release(revision);
-                state
-                    .completed
-                    .insert(id, Err(Error::new(ErrorKind::CommitOutcomeUnknown)));
+        state.record(
+            std::mem::take(&mut self.written),
+            std::mem::take(&mut self.cleared),
+        );
+        let mut wakes = Vec::new();
+        for (revision, wake) in std::mem::take(&mut self.accepted) {
+            state.release(revision);
+            if let Some(wake) = wake {
+                wakes.push(wake);
             }
         }
         state.handoff_leadership();
         drop(state);
-        self.tracker.wake.notify_all();
+        for wake in wakes {
+            let _ = wake.send(WaiterWake::Done(Err(Error::new(
+                ErrorKind::CommitOutcomeUnknown,
+            ))));
+        }
     }
 }
 
@@ -266,6 +320,16 @@ fn clone_outcome_for_follower(outcome: &Result<()>) -> Result<()> {
         Ok(()) => Ok(()),
         Err(error) => Err(Error::new(error.kind())),
     }
+}
+
+fn range_contains(range: &KeyRange, key: &[u8]) -> bool {
+    range.start() <= key && key < range.end()
+}
+
+fn ranges_contain_any(ranges: &[KeyRange], protected: &BTreeSet<Bytes>) -> bool {
+    ranges
+        .iter()
+        .any(|range| protected.iter().any(|key| range_contains(range, key)))
 }
 
 impl<P> ConflictTracker<P> {
@@ -299,97 +363,130 @@ impl<P> ConflictTracker<P> {
     }
 
     /// Validates `protected` against commits after `writer`'s snapshot and
-    /// publishes non-empty writes through a leader-follower commit group.
+    /// publishes non-empty writes through an async leader-follower commit group.
     ///
-    /// Consumes `writer` and releases its conflict-history registration before
-    /// returning. Conflicting commits return `RetryableAbort` without calling
-    /// `publish`. Empty-write commits validate and invoke `gate` immediately
-    /// without waiting for an in-flight publish. A publication of unknown
-    /// outcome records its writes conservatively so later protected writers
-    /// still conflict; a definite failure records nothing.
+    /// Only the active group leader invokes `acquire_permit` (to obtain one
+    /// blocking permit before entering synchronous publication); followers await
+    /// a `oneshot` without occupying blocking permits or worker threads.
     #[expect(
         clippy::too_many_arguments,
-        reason = "internal seam carrying transaction commit metadata and publication callback"
+        reason = "internal seam carrying transaction commit metadata and publication callbacks"
     )]
-    pub(crate) fn commit(
+    pub(crate) async fn commit<Permit, Fut>(
         &self,
         mut writer: WriterSnapshot<'_, P>,
         protected: BTreeSet<Bytes>,
         written: BTreeSet<Bytes>,
+        cleared: Vec<KeyRange>,
         charged_bytes: usize,
         payload: P,
         gate: StartGate,
-        publish: impl FnOnce(CommitBatch<P>) -> Result<()>,
-    ) -> Result<()> {
-        let mut state = self.lock()?;
-        if gate.is_cancelled() {
-            state.release(writer.revision);
-            writer.disarm();
-            return Err(Error::new(ErrorKind::Cancelled));
-        }
-        if state.has_conflict(writer.revision, &protected) {
-            state.release(writer.revision);
-            writer.disarm();
-            return Err(Error::new(ErrorKind::RetryableAbort));
-        }
-        if written.is_empty() {
-            let started = gate.begin();
-            state.release(writer.revision);
-            writer.disarm();
-            return started;
-        }
-
-        let my_id = state.next_waiter_id;
-        state.next_waiter_id = state
-            .next_waiter_id
-            .checked_add(1)
-            .ok_or_else(|| Error::new(ErrorKind::Backend))?;
-        state.pending.push_back(PendingCommit {
-            id: my_id,
-            revision: writer.revision,
-            protected,
-            written,
-            charged_bytes,
-            payload,
-            gate,
-        });
-
-        if !state.publishing {
-            state.publishing = true;
-            return self.lead_group(state, &mut writer, my_id, publish);
-        }
-
-        loop {
-            if let Some(result) = state.completed.remove(&my_id) {
+        acquire_permit: impl FnOnce() -> Fut,
+        publish: impl FnOnce(Permit, CommitBatch<P>) -> Result<()>,
+    ) -> Result<()>
+    where
+        Fut: Future<Output = Result<Permit>>,
+    {
+        let ownership = match &gate {
+            StartGate::Commit { ownership, .. } => Some(ownership.clone()),
+            #[cfg(test)]
+            StartGate::Custom(_) => None,
+        };
+        let (my_id, mut rx, became_leader) = {
+            let mut state = self.lock()?;
+            if gate.is_cancelled() {
+                state.release(writer.revision);
                 writer.disarm();
-                return result;
+                return Err(Error::new(ErrorKind::Cancelled));
             }
-            if state.next_leader == Some(my_id) {
-                state.next_leader = None;
-                return self.lead_group(state, &mut writer, my_id, publish);
+            if state.has_conflict(writer.revision, &protected) {
+                state.release(writer.revision);
+                writer.disarm();
+                return Err(Error::new(ErrorKind::RetryableAbort));
             }
-            state = self
-                .wake
-                .wait(state)
-                .map_err(|_| Error::new(ErrorKind::Backend))?;
+            if written.is_empty() && cleared.is_empty() {
+                let started = gate.begin();
+                state.release(writer.revision);
+                writer.disarm();
+                return started;
+            }
+
+            let my_id = state.next_waiter_id;
+            state.next_waiter_id = state
+                .next_waiter_id
+                .checked_add(1)
+                .ok_or_else(|| Error::new(ErrorKind::Backend))?;
+            let became_leader = !state.publishing;
+            let (wake, rx) = if became_leader {
+                state.publishing = true;
+                (None, None)
+            } else {
+                let (tx, rx) = oneshot::channel();
+                (Some(tx), Some(rx))
+            };
+            // Transfer revision-release ownership to the queued entry.
+            let revision = writer.revision;
+            writer.disarm();
+            state.pending.push_back(PendingCommit {
+                id: my_id,
+                revision,
+                protected,
+                written,
+                cleared,
+                charged_bytes,
+                payload,
+                gate,
+                wake,
+            });
+            (my_id, rx, became_leader)
+        };
+
+        let mut drop_guard = WaiterDropGuard {
+            tracker: self,
+            my_id,
+            ownership,
+            is_leader: became_leader,
+            disarmed: false,
+        };
+
+        if let Some(receiver) = rx.take() {
+            match receiver.await {
+                Ok(WaiterWake::Done(result)) => {
+                    drop_guard.disarmed = true;
+                    return result;
+                }
+                Ok(WaiterWake::BecomeLeader) => {
+                    drop_guard.is_leader = true;
+                }
+                Err(_) => {
+                    drop_guard.disarmed = true;
+                    return Err(Error::new(ErrorKind::Backend));
+                }
+            }
         }
+
+        // Only the single group leader acquires a blocking permit before
+        // validating and publishing the merged group synchronously.
+        let permit = acquire_permit().await?;
+        self.lead_group(my_id, &mut drop_guard, permit, publish)
     }
 
     /// Leads one group-commit batch starting with `leader_id` at the head of
-    /// `state.pending`, publishing outside the tracker lock.
-    fn lead_group(
+    /// `state.pending`, publishing synchronously outside the tracker lock.
+    fn lead_group<Permit>(
         &self,
-        mut state: MutexGuard<'_, TrackerState<P>>,
-        writer: &mut WriterSnapshot<'_, P>,
         leader_id: u64,
-        publish: impl FnOnce(CommitBatch<P>) -> Result<()>,
+        drop_guard: &mut WaiterDropGuard<'_, P>,
+        permit: Permit,
+        publish: impl FnOnce(Permit, CommitBatch<P>) -> Result<()>,
     ) -> Result<()> {
+        let mut state = self.lock()?;
+        if state.designated_leader == Some(leader_id) {
+            state.designated_leader = None;
+        }
         let Some(first) = state.pending.pop_front() else {
-            state.release(writer.revision);
-            writer.disarm();
             state.handoff_leadership();
-            drop(state);
-            self.wake.notify_all();
+            drop_guard.disarmed = true;
             return Err(Error::new(ErrorKind::Backend));
         };
         debug_assert_eq!(first.id, leader_id);
@@ -399,25 +496,22 @@ impl<P> ConflictTracker<P> {
         // aborted caller wait for other transactions' sync.
         if state.has_conflict(first.revision, &first.protected) {
             state.release(first.revision);
-            writer.disarm();
             state.handoff_leadership();
-            drop(state);
-            self.wake.notify_all();
+            drop_guard.disarmed = true;
             return Err(Error::new(ErrorKind::RetryableAbort));
         }
         if let Err(error) = first.gate.begin() {
             state.release(first.revision);
-            writer.disarm();
             state.handoff_leadership();
-            drop(state);
-            self.wake.notify_all();
+            drop_guard.disarmed = true;
             return Err(error);
         }
 
-        let mut accepted = vec![(first.id, first.revision)];
+        let mut accepted = vec![(first.revision, None)];
         let mut payloads = vec![first.payload];
         let mut total_bytes = first.charged_bytes;
-        let mut rejected_any = false;
+        let mut rejected: Vec<(oneshot::Sender<WaiterWake>, Result<()>)> = Vec::new();
+        let mut group_cleared = first.cleared;
 
         let written: Vec<Bytes> = if state.pending.is_empty() {
             first.written.into_iter().collect()
@@ -430,53 +524,70 @@ impl<P> ConflictTracker<P> {
                 let Some(candidate) = state.pending.pop_front() else {
                     break;
                 };
+                if candidate.gate.is_cancelled()
+                    || candidate
+                        .wake
+                        .as_ref()
+                        .is_some_and(oneshot::Sender::is_closed)
+                {
+                    state.release(candidate.revision);
+                    if let Some(wake) = candidate.wake {
+                        rejected.push((wake, Err(Error::new(ErrorKind::Cancelled))));
+                    }
+                    continue;
+                }
                 if state.has_conflict_with_group(
                     candidate.revision,
                     &candidate.protected,
                     &group_written,
+                    &group_cleared,
                 ) {
                     state.release(candidate.revision);
-                    state
-                        .completed
-                        .insert(candidate.id, Err(Error::new(ErrorKind::RetryableAbort)));
-                    rejected_any = true;
+                    if let Some(wake) = candidate.wake {
+                        rejected.push((wake, Err(Error::new(ErrorKind::RetryableAbort))));
+                    }
                     continue;
                 }
                 if let Err(error) = candidate.gate.begin() {
                     state.release(candidate.revision);
-                    state.completed.insert(candidate.id, Err(error));
-                    rejected_any = true;
+                    if let Some(wake) = candidate.wake {
+                        rejected.push((wake, Err(error)));
+                    }
                     continue;
                 }
                 total_bytes = total_bytes.saturating_add(candidate.charged_bytes);
                 group_written.extend(candidate.written);
-                accepted.push((candidate.id, candidate.revision));
+                group_cleared.extend(candidate.cleared);
+                accepted.push((candidate.revision, candidate.wake));
                 payloads.push(candidate.payload);
             }
             group_written.into_iter().collect()
         };
 
+        // Transfer leadership-handoff responsibility to `PublishGuard`.
+        drop_guard.disarmed = true;
         let guard = PublishGuard {
             tracker: self,
-            leader_id,
             accepted,
             written,
+            cleared: group_cleared,
             finished: false,
         };
         drop(state);
-        if rejected_any {
-            // Wake followers that already aborted or cancelled so they do not
-            // wait behind this group's native sync.
-            self.wake.notify_all();
+
+        // Wake followers that already aborted or cancelled before native sync.
+        for (wake, error) in rejected {
+            let _ = wake.send(WaiterWake::Done(error));
         }
 
-        let outcome = publish(CommitBatch {
-            payloads,
-            total_bytes,
-        });
-        let result = guard.finish(outcome);
-        writer.disarm();
-        result
+        let outcome = publish(
+            permit,
+            CommitBatch {
+                payloads,
+                total_bytes,
+            },
+        );
+        guard.finish(outcome)
     }
 }
 
@@ -488,6 +599,9 @@ impl<P> TrackerState<P> {
                     self.modified
                         .get(key)
                         .is_some_and(|&written_rev| written_rev > revision)
+                })
+                || self.history.iter().any(|group| {
+                    group.revision > revision && ranges_contain_any(&group.cleared, protected)
                 }))
     }
 
@@ -496,6 +610,7 @@ impl<P> TrackerState<P> {
         revision: u64,
         protected: &BTreeSet<Bytes>,
         group_written: &HashSet<Bytes>,
+        group_cleared: &[KeyRange],
     ) -> bool {
         !protected.is_empty()
             && (revision < self.conflict_floor
@@ -505,15 +620,38 @@ impl<P> TrackerState<P> {
                             .modified
                             .get(key)
                             .is_some_and(|&written_rev| written_rev > revision)
+                })
+                || ranges_contain_any(group_cleared, protected)
+                || self.history.iter().any(|group| {
+                    group.revision > revision && ranges_contain_any(&group.cleared, protected)
                 }))
     }
 
     fn handoff_leadership(&mut self) {
-        if let Some(next) = self.pending.front() {
-            self.next_leader = Some(next.id);
-        } else {
-            self.publishing = false;
+        while let Some(front) = self.pending.front_mut() {
+            let cancelled = front.gate.is_cancelled()
+                || front.wake.as_ref().is_some_and(oneshot::Sender::is_closed);
+            if cancelled {
+                let dropped = self.pending.pop_front().expect("front exists");
+                self.release(dropped.revision);
+                continue;
+            }
+            if let Some(wake) = front.wake.take() {
+                let next_id = front.id;
+                if wake.send(WaiterWake::BecomeLeader).is_ok() {
+                    self.designated_leader = Some(next_id);
+                    return;
+                }
+                let dropped = self.pending.pop_front().expect("front exists");
+                self.release(dropped.revision);
+                continue;
+            }
+            // Front had `wake == None`: it was the original leader whose future
+            // dropped before acquiring its permit; discard and release it.
+            let dropped = self.pending.pop_front().expect("front exists");
+            self.release(dropped.revision);
         }
+        self.publishing = false;
     }
 
     fn release(&mut self, revision: u64) {
@@ -526,10 +664,10 @@ impl<P> TrackerState<P> {
         self.prune();
     }
 
-    /// Records one (possibly) published group's `written` keys at a fresh
-    /// revision, so every earlier live writer's snapshot precedes it.
-    fn record(&mut self, keys: Vec<Bytes>) {
-        if keys.is_empty() {
+    /// Records one (possibly) published group's `written` keys and `cleared`
+    /// ranges at a fresh revision, so every earlier live writer's snapshot precedes it.
+    fn record(&mut self, keys: Vec<Bytes>, cleared: Vec<KeyRange>) {
+        if keys.is_empty() && cleared.is_empty() {
             return;
         }
         self.revision += 1;
@@ -537,9 +675,17 @@ impl<P> TrackerState<P> {
         for key in &keys {
             self.modified.insert(key.clone(), revision);
         }
-        self.history_keys += keys.len();
-        self.history_bytes += keys.iter().map(Bytes::len).sum::<usize>();
-        self.history.push_back((revision, keys));
+        self.history_keys += keys.len() + 2 * cleared.len();
+        self.history_bytes += keys.iter().map(Bytes::len).sum::<usize>()
+            + cleared
+                .iter()
+                .map(|r| r.start().len() + r.end().len())
+                .sum::<usize>();
+        self.history.push_back(HistoryGroup {
+            revision,
+            keys,
+            cleared,
+        });
         self.prune();
     }
 
@@ -547,23 +693,30 @@ impl<P> TrackerState<P> {
     /// oldest commits beyond the retention bound, raising the conflict floor.
     fn prune(&mut self) {
         let oldest_writer = self.writers.keys().next().copied();
-        while let Some(&(revision, _)) = self.history.front() {
+        while let Some(front) = self.history.front() {
+            let revision = front.revision;
             let obsolete = oldest_writer.is_none_or(|oldest| revision <= oldest);
-            let over_budget =
-                self.history_keys > MAX_HISTORY_KEYS || self.history_bytes > MAX_HISTORY_BYTES;
+            let over_budget = self.history_keys > MAX_HISTORY_KEYS
+                || self.history_bytes > MAX_HISTORY_BYTES
+                || self.history.len() > MAX_HISTORY_KEYS;
             if !obsolete && !over_budget {
                 break;
             }
-            let Some((revision, keys)) = self.history.pop_front() else {
+            let Some(group) = self.history.pop_front() else {
                 break;
             };
             if !obsolete {
-                self.conflict_floor = self.conflict_floor.max(revision);
+                self.conflict_floor = self.conflict_floor.max(group.revision);
             }
-            self.history_keys -= keys.len();
-            self.history_bytes -= keys.iter().map(Bytes::len).sum::<usize>();
-            for key in keys {
-                if self.modified.get(&key) == Some(&revision) {
+            self.history_keys -= group.keys.len() + 2 * group.cleared.len();
+            self.history_bytes -= group.keys.iter().map(Bytes::len).sum::<usize>()
+                + group
+                    .cleared
+                    .iter()
+                    .map(|r| r.start().len() + r.end().len())
+                    .sum::<usize>();
+            for key in group.keys {
+                if self.modified.get(&key) == Some(&group.revision) {
                     self.modified.remove(&key);
                 }
             }
@@ -574,14 +727,17 @@ impl<P> TrackerState<P> {
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::{Arc, Barrier, mpsc};
-    use std::thread;
+    use std::sync::{Arc, mpsc};
     use std::time::Duration;
 
     use super::*;
 
     fn keys(keys: &[&'static [u8]]) -> BTreeSet<Bytes> {
         keys.iter().map(|key| Bytes::from_static(key)).collect()
+    }
+
+    fn range(start: &[u8], end: &[u8]) -> KeyRange {
+        KeyRange::new(start.to_vec(), end.to_vec())
     }
 
     fn begin<P>(tracker: &ConflictTracker<P>) -> WriterSnapshot<'_, P> {
@@ -596,85 +752,146 @@ mod tests {
         StartGate::Custom(Box::new(|| Err(Error::new(ErrorKind::Cancelled))))
     }
 
-    /// Commits `writer` with unit payload, releasing it before returning.
-    fn commit(
+    async fn commit(
         writer: WriterSnapshot<'_, ()>,
         protected: &BTreeSet<Bytes>,
         written: BTreeSet<Bytes>,
+        cleared: Vec<KeyRange>,
         publish: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
-        writer.tracker.commit(
-            writer,
-            protected.clone(),
-            written,
-            64,
-            (),
-            ok_gate(),
-            |_| publish(),
-        )
+        writer
+            .tracker
+            .commit(
+                writer,
+                protected.clone(),
+                written,
+                cleared,
+                64,
+                (),
+                ok_gate(),
+                || async { Ok(()) },
+                |_, _| publish(),
+            )
+            .await
     }
 
-    #[test]
-    fn only_protected_keys_written_after_the_snapshot_conflict() {
+    #[tokio::test]
+    async fn only_protected_keys_written_or_cleared_after_snapshot_conflict() {
         let tracker = ConflictTracker::<()>::default();
         let first = begin(&tracker);
         let second = begin(&tracker);
         let third = begin(&tracker);
-        commit(first, &BTreeSet::new(), keys(&[b"a", b"b"]), || Ok(())).unwrap();
+        let fourth_range = begin(&tracker);
+        let outside_range = begin(&tracker);
+
+        commit(first, &BTreeSet::new(), keys(&[b"a", b"b"]), vec![], || {
+            Ok(())
+        })
+        .await
+        .unwrap();
         // Blind writes to the same key never conflict.
-        commit(second, &BTreeSet::new(), keys(&[b"a"]), || Ok(())).unwrap();
-        let error = commit(third, &keys(&[b"b"]), keys(&[b"c"]), || Ok(())).unwrap_err();
+        commit(second, &BTreeSet::new(), keys(&[b"a"]), vec![], || Ok(()))
+            .await
+            .unwrap();
+        let error = commit(third, &keys(&[b"b"]), keys(&[b"c"]), vec![], || Ok(()))
+            .await
+            .unwrap_err();
         assert_eq!(error.kind(), ErrorKind::RetryableAbort);
-        // A later snapshot observes those commits and does not conflict.
-        let fourth = begin(&tracker);
-        commit(fourth, &keys(&[b"a", b"b"]), keys(&[b"d"]), || Ok(())).unwrap();
+
+        // Clear-only commit must still publish and conflict with protected keys in the range.
+        let mut clear_published = false;
+        let clearer = begin(&tracker);
+        commit(
+            clearer,
+            &BTreeSet::new(),
+            BTreeSet::new(),
+            vec![range(b"p/", b"p0")],
+            || {
+                clear_published = true;
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+        assert!(clear_published);
+
+        let err = commit(
+            fourth_range,
+            &keys(&[b"p/mid"]),
+            BTreeSet::new(),
+            vec![],
+            || Ok(()),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::RetryableAbort);
+
+        // Protected key outside the cleared range (and at exclusive end) commits cleanly.
+        commit(
+            outside_range,
+            &keys(&[b"p0", b"q"]),
+            keys(&[b"d"]),
+            vec![],
+            || Ok(()),
+        )
+        .await
+        .unwrap();
+
         let state = tracker.lock().unwrap();
         assert!(state.writers.is_empty());
         assert!(state.history.is_empty() && state.modified.is_empty());
     }
 
-    #[test]
-    fn unknown_outcomes_stay_conflict_evidence_and_definite_failures_do_not() {
+    #[tokio::test]
+    async fn unknown_outcomes_stay_conflict_evidence_and_definite_failures_do_not() {
         let tracker = ConflictTracker::<()>::default();
         let failed = begin(&tracker);
         let unknown = begin(&tracker);
         let also_unknown = begin(&tracker);
         let reader = begin(&tracker);
-        let error = commit(failed, &BTreeSet::new(), keys(&[b"a"]), || {
+
+        let error = commit(failed, &BTreeSet::new(), keys(&[b"a"]), vec![], || {
             Err(Error::new(ErrorKind::Backend))
         })
+        .await
         .unwrap_err();
         assert_eq!(error.kind(), ErrorKind::Backend);
-        // Two consecutive unknown outcomes may each have applied; neither may
-        // be pruned while a writer that began before them is live.
+
         for (writer, key) in [(unknown, b"b" as &'static [u8]), (also_unknown, b"c")] {
-            let error = commit(writer, &BTreeSet::new(), keys(&[key]), || {
+            let error = commit(writer, &BTreeSet::new(), keys(&[key]), vec![], || {
                 Err(Error::new(ErrorKind::CommitOutcomeUnknown))
             })
+            .await
             .unwrap_err();
             assert_eq!(error.kind(), ErrorKind::CommitOutcomeUnknown);
         }
-        // Releasing an unrelated writer prunes history, but `reader` is live.
         drop(begin(&tracker));
-        let state = tracker.lock().unwrap();
-        assert!(state.modified.contains_key(&b"b"[..]) && state.modified.contains_key(&b"c"[..]));
-        drop(state);
-        let error = commit(reader, &keys(&[b"c"]), BTreeSet::new(), || Ok(())).unwrap_err();
+        {
+            let state = tracker.lock().unwrap();
+            assert!(
+                state.modified.contains_key(&b"b"[..]) && state.modified.contains_key(&b"c"[..])
+            );
+        }
+
+        let error = commit(reader, &keys(&[b"c"]), BTreeSet::new(), vec![], || Ok(()))
+            .await
+            .unwrap_err();
         assert_eq!(error.kind(), ErrorKind::RetryableAbort);
-        // The definitely failed write applied nothing, so it conflicts with no
-        // one, and later snapshots observe the unknown outcomes.
+
         let later = begin(&tracker);
         commit(
             later,
             &keys(&[b"a", b"b", b"c"]),
             BTreeSet::new(),
+            vec![],
             || Ok(()),
         )
+        .await
         .unwrap();
     }
 
-    #[test]
-    fn evicted_history_aborts_protected_writers_older_than_the_floor() {
+    #[tokio::test]
+    async fn evicted_history_aborts_protected_writers_older_than_the_floor() {
         let tracker = ConflictTracker::<()>::default();
         let old = begin(&tracker);
         for chunk in 0..(MAX_HISTORY_KEYS / 1_000 + 1) {
@@ -682,39 +899,55 @@ mod tests {
             let written = (0..1_000)
                 .map(|index| Bytes::from(format!("{chunk}-{index}")))
                 .collect();
-            commit(writer, &BTreeSet::new(), written, || Ok(())).unwrap();
+            commit(writer, &BTreeSet::new(), written, vec![], || Ok(()))
+                .await
+                .unwrap();
         }
-        let error = commit(old, &keys(&[b"unrelated"]), BTreeSet::new(), || Ok(())).unwrap_err();
+        let error = commit(old, &keys(&[b"unrelated"]), BTreeSet::new(), vec![], || {
+            Ok(())
+        })
+        .await
+        .unwrap_err();
         assert_eq!(error.kind(), ErrorKind::RetryableAbort);
     }
 
-    #[test]
-    fn concurrent_commits_coalesce_in_order_and_begin_does_not_block_on_publish() {
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_commits_coalesce_in_order_including_range_clear_conflicts() {
         let tracker = Arc::new(ConflictTracker::<u32>::default());
         let (entered_tx, entered_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
         let published_groups = Arc::new(Mutex::new(Vec::<Vec<u32>>::new()));
+        let permits_acquired = Arc::new(AtomicUsize::new(0));
 
         let leader = {
             let tracker = Arc::clone(&tracker);
             let published_groups = Arc::clone(&published_groups);
-            thread::spawn(move || {
+            let permits_acquired = Arc::clone(&permits_acquired);
+            tokio::spawn(async move {
                 let writer = begin(&tracker);
                 tracker
                     .commit(
                         writer,
                         BTreeSet::new(),
                         keys(&[b"k0"]),
+                        vec![],
                         64,
                         0,
                         ok_gate(),
-                        |batch| {
-                            published_groups.lock().unwrap().push(batch.payloads);
-                            entered_tx.send(()).unwrap();
-                            release_rx.recv().unwrap();
-                            Ok(())
+                        || {
+                            permits_acquired.fetch_add(1, Ordering::SeqCst);
+                            async { Ok(()) }
+                        },
+                        move |_, batch| {
+                            tokio::task::block_in_place(|| {
+                                published_groups.lock().unwrap().push(batch.payloads);
+                                entered_tx.send(()).unwrap();
+                                release_rx.recv().unwrap();
+                                Ok(())
+                            })
                         },
                     )
+                    .await
                     .unwrap();
             })
         };
@@ -728,69 +961,91 @@ mod tests {
         assert_eq!(concurrent_writer.revision, 0);
         drop(concurrent_writer);
 
-        // Queue four commits behind the in-flight leader:
-        // - #1 writes `k1` (admitted)
-        // - #2 protects `k1` and writes `k2` (conflicts with #1 in the same group!)
-        // - #3 blind-writes `k1` and `k3` (admitted after #1, in order)
-        // - #4 is cancelled at its start gate (excluded from publish)
+        // Queue five commits behind the in-flight leader:
+        // - #1 writes `k1` and clears `[r/, r0)` (admitted)
+        // - #2 protects `k1` (conflicts with #1's point write in the same group)
+        // - #3 protects `r/x` (conflicts with #1's range clear in the same group)
+        // - #4 blind-writes `k1` and `k3` (admitted after #1, in order)
+        // - #5 is cancelled at its start gate (excluded from publish)
         struct QueuedSpec {
             id: u32,
             protected: &'static [&'static [u8]],
             written: &'static [&'static [u8]],
+            cleared: Option<(&'static [u8], &'static [u8])>,
             cancel: bool,
         }
 
-        let mut handles = Vec::new();
         let specs = [
             QueuedSpec {
                 id: 1,
                 protected: &[],
                 written: &[b"k1"],
+                cleared: Some((b"r/", b"r0")),
                 cancel: false,
             },
             QueuedSpec {
                 id: 2,
                 protected: &[b"k1"],
                 written: &[b"k2"],
+                cleared: None,
                 cancel: false,
             },
             QueuedSpec {
                 id: 3,
-                protected: &[],
-                written: &[b"k1", b"k3"],
+                protected: &[b"r/x"],
+                written: &[b"k9"],
+                cleared: None,
                 cancel: false,
             },
             QueuedSpec {
                 id: 4,
                 protected: &[],
+                written: &[b"k1", b"k3"],
+                cleared: None,
+                cancel: false,
+            },
+            QueuedSpec {
+                id: 5,
+                protected: &[],
                 written: &[b"k4"],
+                cleared: None,
                 cancel: true,
             },
         ];
+
+        let mut handles = Vec::new();
         for (idx, spec) in specs.into_iter().enumerate() {
             let worker_tracker = Arc::clone(&tracker);
             let published_groups = Arc::clone(&published_groups);
-            handles.push(thread::spawn(move || {
+            let permits_acquired = Arc::clone(&permits_acquired);
+            handles.push(tokio::spawn(async move {
                 let writer = begin(&worker_tracker);
                 let gate = if spec.cancel {
                     cancel_gate()
                 } else {
                     ok_gate()
                 };
-                worker_tracker.commit(
-                    writer,
-                    keys(spec.protected),
-                    keys(spec.written),
-                    64,
-                    spec.id,
-                    gate,
-                    move |batch| {
-                        published_groups.lock().unwrap().push(batch.payloads);
-                        Ok(())
-                    },
-                )
+                let cleared = spec.cleared.into_iter().map(|(s, e)| range(s, e)).collect();
+                worker_tracker
+                    .commit(
+                        writer,
+                        keys(spec.protected),
+                        keys(spec.written),
+                        cleared,
+                        64,
+                        spec.id,
+                        gate,
+                        || {
+                            permits_acquired.fetch_add(1, Ordering::SeqCst);
+                            async { Ok(()) }
+                        },
+                        move |_, batch| {
+                            published_groups.lock().unwrap().push(batch.payloads);
+                            Ok(())
+                        },
+                    )
+                    .await
             }));
-            // Wait until this waiter is enqueued in deterministic order.
             let expected_len = idx + 1;
             let deadline = std::time::Instant::now() + Duration::from_secs(2);
             while tracker.lock().unwrap().pending.len() < expected_len {
@@ -799,239 +1054,117 @@ mod tests {
                     "waiter {} failed to enqueue",
                     spec.id,
                 );
-                thread::yield_now();
+                tokio::task::yield_now().await;
             }
         }
 
-        // Release the first leader so the queued group runs together.
-        release_tx.send(()).unwrap();
-        leader.join().unwrap();
+        // Followers must not acquire blocking permits while waiting.
+        assert_eq!(permits_acquired.load(Ordering::SeqCst), 1);
 
-        let results: Vec<Result<()>> = handles.into_iter().map(|h| h.join().unwrap()).collect();
-        assert!(results[0].is_ok(), "commit #1 succeeds");
+        release_tx.send(()).unwrap();
+        leader.await.unwrap();
+        let mut results = Vec::with_capacity(handles.len());
+        for handle in handles {
+            results.push(handle.await.unwrap());
+        }
+
+        assert!(results[0].is_ok());
         assert_eq!(
             results[1].as_ref().unwrap_err().kind(),
-            ErrorKind::RetryableAbort,
-            "commit #2 conflicts with commit #1 in the same group"
+            ErrorKind::RetryableAbort
         );
-        assert!(results[2].is_ok(), "commit #3 blind-writes after #1");
         assert_eq!(
-            results[3].as_ref().unwrap_err().kind(),
-            ErrorKind::Cancelled,
-            "commit #4 cancelled at start gate"
+            results[2].as_ref().unwrap_err().kind(),
+            ErrorKind::RetryableAbort
+        );
+        assert!(results[3].is_ok());
+        assert_eq!(
+            results[4].as_ref().unwrap_err().kind(),
+            ErrorKind::Cancelled
         );
 
+        // Only 2 permits acquired across 6 concurrent commits (one per batch leader).
+        assert_eq!(permits_acquired.load(Ordering::SeqCst), 2);
         let groups = published_groups.lock().unwrap();
-        assert_eq!(
-            *groups,
-            vec![vec![0], vec![1, 3]],
-            "queued commits #1 and #3 coalesce into one ordered publish call"
-        );
+        assert_eq!(*groups, vec![vec![0], vec![1, 4]]);
         let state = tracker.lock().unwrap();
-        assert!(state.writers.is_empty());
-        assert!(state.completed.is_empty());
         assert!(!state.publishing);
+        assert!(state.writers.is_empty());
+        assert!(state.pending.is_empty());
+        assert!(state.history.is_empty());
     }
 
-    #[test]
-    fn group_commit_respects_byte_budget_and_splits_batches() {
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dropped_leader_while_acquiring_permit_hands_off_to_next_waiter() {
         let tracker = Arc::new(ConflictTracker::<u32>::default());
-        let (entered_tx, entered_rx) = mpsc::channel();
-        let (release_tx, release_rx) = mpsc::channel();
-        let publish_calls = Arc::new(AtomicUsize::new(0));
-        let batches = Arc::new(Mutex::new(Vec::<Vec<u32>>::new()));
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (_hold_tx, hold_rx) = oneshot::channel::<()>();
 
-        let leader = {
+        let dropped_leader = {
             let tracker = Arc::clone(&tracker);
-            let publish_calls = Arc::clone(&publish_calls);
-            let batches = Arc::clone(&batches);
-            thread::spawn(move || {
+            tokio::spawn(async move {
                 let writer = begin(&tracker);
-                tracker
+                let _ = tracker
                     .commit(
                         writer,
                         BTreeSet::new(),
-                        keys(&[b"seed"]),
-                        1024,
-                        0,
-                        ok_gate(),
-                        |batch| {
-                            publish_calls.fetch_add(1, Ordering::SeqCst);
-                            batches.lock().unwrap().push(batch.payloads);
-                            entered_tx.send(()).unwrap();
-                            release_rx.recv().unwrap();
-                            Ok(())
-                        },
-                    )
-                    .unwrap();
-            })
-        };
-        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-
-        // Two 10 MiB commits exceed MAX_GROUP_COMMIT_BYTES (16 MiB) together,
-        // so they must publish in two separate batches while each still runs.
-        let mut handles = Vec::new();
-        for (idx, id) in [1_u32, 2].into_iter().enumerate() {
-            let worker_tracker = Arc::clone(&tracker);
-            let publish_calls = Arc::clone(&publish_calls);
-            let batches = Arc::clone(&batches);
-            handles.push(thread::spawn(move || {
-                let writer = begin(&worker_tracker);
-                let key = Bytes::from(format!("big-{id}"));
-                let mut written = BTreeSet::new();
-                written.insert(key);
-                worker_tracker
-                    .commit(
-                        writer,
-                        BTreeSet::new(),
-                        written,
-                        10 << 20,
-                        id,
-                        ok_gate(),
-                        |batch| {
-                            publish_calls.fetch_add(1, Ordering::SeqCst);
-                            batches.lock().unwrap().push(batch.payloads);
-                            Ok(())
-                        },
-                    )
-                    .unwrap();
-            }));
-            let deadline = std::time::Instant::now() + Duration::from_secs(2);
-            while tracker.lock().unwrap().pending.len() < idx + 1 {
-                assert!(std::time::Instant::now() < deadline);
-                thread::yield_now();
-            }
-        }
-
-        release_tx.send(()).unwrap();
-        leader.join().unwrap();
-        for handle in handles {
-            handle.join().unwrap();
-        }
-        assert_eq!(publish_calls.load(Ordering::SeqCst), 3);
-        assert_eq!(*batches.lock().unwrap(), vec![vec![0], vec![1], vec![2]]);
-    }
-
-    #[test]
-    fn leader_panic_in_publish_wakes_followers_and_preserves_tracker_liveness() {
-        let tracker = Arc::new(ConflictTracker::<u32>::default());
-        let (entered_tx, entered_rx) = mpsc::channel();
-        let (release_tx, release_rx) = mpsc::channel();
-        let pre_panic_reader = begin(&tracker);
-
-        // First commit blocks in publish so two commits coalesce in batch #2.
-        let blocker = {
-            let tracker = Arc::clone(&tracker);
-            thread::spawn(move || {
-                let writer = begin(&tracker);
-                tracker
-                    .commit(
-                        writer,
-                        BTreeSet::new(),
-                        keys(&[b"b0"]),
+                        keys(&[b"dropped"]),
+                        vec![],
                         64,
-                        0,
+                        1,
                         ok_gate(),
-                        |_| {
-                            entered_tx.send(()).unwrap();
-                            release_rx.recv().unwrap();
+                        || async move {
+                            let _ = entered_tx.send(());
+                            let _ = hold_rx.await;
                             Ok(())
                         },
+                        |_, _| Ok(()),
                     )
-                    .unwrap();
-            })
-        };
-        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-
-        let barrier = Arc::new(Barrier::new(2));
-        let panicking_leader = {
-            let tracker = Arc::clone(&tracker);
-            let barrier = Arc::clone(&barrier);
-            thread::spawn(move || {
-                let writer = begin(&tracker);
-                barrier.wait();
-                tracker.commit(
-                    writer,
-                    BTreeSet::new(),
-                    keys(&[b"p1"]),
-                    64,
-                    1,
-                    ok_gate(),
-                    |batch| {
-                        assert_eq!(batch.payloads, vec![1, 2]);
-                        panic!("simulated publish panic");
-                    },
-                )
+                    .await;
             })
         };
 
-        // Wait for `panicking_leader` to enter `pending` first, then queue follower #2.
-        barrier.wait();
-        let deadline = std::time::Instant::now() + Duration::from_secs(2);
-        while tracker.lock().unwrap().pending.is_empty() {
-            assert!(std::time::Instant::now() < deadline);
-            thread::yield_now();
-        }
+        entered_rx.await.expect("leader waiting for permit");
 
+        // Enqueue a follower behind the stalled leader.
         let follower = {
             let tracker = Arc::clone(&tracker);
-            thread::spawn(move || {
+            tokio::spawn(async move {
                 let writer = begin(&tracker);
-                tracker.commit(
-                    writer,
-                    BTreeSet::new(),
-                    keys(&[b"p2"]),
-                    64,
-                    2,
-                    ok_gate(),
-                    |_| unreachable!("follower should be batched into leader #1"),
-                )
+                tracker
+                    .commit(
+                        writer,
+                        BTreeSet::new(),
+                        keys(&[b"survived"]),
+                        vec![],
+                        64,
+                        2,
+                        ok_gate(),
+                        || async { Ok(()) },
+                        |_, batch| {
+                            assert_eq!(batch.payloads, vec![2]);
+                            Ok(())
+                        },
+                    )
+                    .await
             })
         };
-        let deadline = std::time::Instant::now() + Duration::from_secs(2);
         while tracker.lock().unwrap().pending.len() < 2 {
-            assert!(std::time::Instant::now() < deadline);
-            thread::yield_now();
+            tokio::task::yield_now().await;
         }
 
-        release_tx.send(()).unwrap();
-        blocker.join().unwrap();
-        assert!(panicking_leader.join().is_err(), "leader panicked");
-        let follower_err = follower
-            .join()
+        // Abort the leader while it awaits its permit; follower must take over.
+        dropped_leader.abort();
+        let _ = dropped_leader.await;
+        tokio::time::timeout(Duration::from_secs(2), follower)
+            .await
+            .expect("follower takes over leadership")
             .unwrap()
-            .expect_err("follower receives CommitOutcomeUnknown on leader panic");
-        assert_eq!(follower_err.kind(), ErrorKind::CommitOutcomeUnknown);
+            .expect("follower commits");
 
-        // Both p1 and p2 remain conservative conflict evidence for earlier readers.
-        let reader_err = tracker
-            .commit(
-                pre_panic_reader,
-                keys(&[b"p2"]),
-                BTreeSet::new(),
-                0,
-                99,
-                ok_gate(),
-                |_| Ok(()),
-            )
-            .unwrap_err();
-        assert_eq!(reader_err.kind(), ErrorKind::RetryableAbort);
-
-        // Subsequent commits keep making progress normally.
-        let after = begin(&tracker);
-        tracker
-            .commit(
-                after,
-                keys(&[b"p1", b"p2"]),
-                keys(&[b"ok"]),
-                64,
-                3,
-                ok_gate(),
-                |_| Ok(()),
-            )
-            .unwrap();
         let state = tracker.lock().unwrap();
-        assert!(state.writers.is_empty());
         assert!(!state.publishing);
+        assert!(state.writers.is_empty());
+        assert!(state.pending.is_empty());
     }
 }

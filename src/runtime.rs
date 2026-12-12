@@ -234,8 +234,8 @@ impl<B: Backend> Runtime<B> {
     /// Create is idempotent for the same Index Name and identical immutable
     /// configuration: retrying after an unknown commit outcome recovers the
     /// current index from a fresh snapshot. A different configuration returns
-    /// [`ErrorKind::IndexAlreadyExists`], and a Dropping same-name index
-    /// returns [`ErrorKind::IndexDropping`].
+    /// [`ErrorKind::IndexAlreadyExists`], and a Building same-name index
+    /// returns [`ErrorKind::IndexBuilding`].
     pub async fn create_index(&self, name: &str, config: IndexConfig) -> Result<Index<B>> {
         self.create_index_with_control(name, config, OperationOptions::default())
             .await
@@ -273,7 +273,7 @@ impl<B: Backend> Runtime<B> {
     /// Opens the current Active Logical Index for one Index Name.
     ///
     /// [`ErrorKind::IndexNotFound`] means no Index Name mapping exists.
-    /// [`ErrorKind::IndexDropping`] reports a persisted Dropping Manifest, and
+    /// [`ErrorKind::IndexBuilding`] reports a persisted Building Manifest, and
     /// an unsupported or malformed Manifest fails closed before a handle is
     /// returned.
     pub async fn open_index(&self, name: &str) -> Result<Index<B>> {
@@ -304,10 +304,9 @@ impl<B: Backend> Runtime<B> {
 
     /// Drops one Logical Index idempotently.
     ///
-    /// Drop first persists the Dropping Manifest state, deletes only the
-    /// index-owned range, and removes the Index Name mapping last. It is
-    /// bounded and resumable on backends without transactional range clear,
-    /// and safe to retry after a commit of unknown outcome.
+    /// Atomically range-clears the index-owned key prefix and deletes the
+    /// Index Name mapping in one transaction. Safe to retry after a commit of
+    /// unknown outcome.
     pub async fn drop_index(&self, name: &str) -> Result<()> {
         self.drop_index_with_control(name, OperationOptions::default())
             .await
@@ -1377,7 +1376,7 @@ mod tests {
     use tokio::sync::Notify;
 
     use super::*;
-    use crate::storage::backend::{AdmissionBudget, Capabilities, HardLimits};
+    use crate::storage::backend::{AdmissionBudget, HardLimits};
     use crate::storage::test_support::FailingTxn;
 
     struct TestBackend {
@@ -1465,12 +1464,6 @@ mod tests {
                 max_mutations: usize::MAX,
                 max_mutation_bytes: usize::MAX,
                 mutation_key_overhead_bytes: 0,
-            }
-        }
-
-        fn capabilities(&self) -> Capabilities {
-            Capabilities {
-                transactional_clear_range: false,
             }
         }
 

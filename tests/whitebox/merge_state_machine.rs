@@ -17,7 +17,7 @@ use ktann::api::{
 };
 use ktann::maintenance::{merge, split};
 use ktann::runtime::Runtime;
-use ktann::storage::backend::{AdmissionBudget, Backend, Capabilities, HardLimits, WriteTxn};
+use ktann::storage::backend::{AdmissionBudget, Backend, HardLimits, WriteTxn};
 use ktann::storage::keys::{self, TreeKey};
 use ktann::storage::values::{
     IndexManifest, LeafEntry, PartitionHeader, PartitionState, PartitionTransition,
@@ -27,11 +27,11 @@ use ktann::storage::{WriteLogicalTxn, topology};
 use crate::support::builders::{LeafMove, create_committed_tree, pk, tree_key, write_txn};
 use crate::support::oracle::{Model, ModelRecord};
 use crate::support::topology_probe::{
-    TreeKeys, assert_exact_membership, assert_fault_kind, assert_searchable, backend,
-    backend_with_clear, centroid_of, config, drive_merge_to_completion, drive_split_to_completion,
-    edge_of, header_of, hint_of, leaf_entry_of, leaf_member_ids, location_of, make_runtime,
-    put_entries, reachable_leaves, record, retry, rid, scan_child_entries, scan_leaf_entries,
-    seed_records, stage_drained_branch, state_of, synopsis_of,
+    TreeKeys, assert_exact_membership, assert_fault_kind, assert_searchable, backend, centroid_of,
+    config, drive_merge_to_completion, drive_split_to_completion, edge_of, header_of, hint_of,
+    leaf_entry_of, leaf_member_ids, location_of, make_runtime, put_entries, reachable_leaves,
+    record, retry, rid, scan_child_entries, scan_leaf_entries, seed_records, stage_drained_branch,
+    state_of, synopsis_of,
 };
 use crate::support::{CommitFault, MemoryBackend, TestConfig, audit, read_manifest};
 
@@ -150,9 +150,6 @@ fn backend_with_eight_entry_merge_budget() -> MemoryBackend {
             max_mutations: 31,
             max_mutation_bytes: 1 << 20,
             mutation_key_overhead_bytes: 0,
-        },
-        Capabilities {
-            transactional_clear_range: false,
         },
     ))
 }
@@ -877,8 +874,9 @@ async fn an_internal_merge_drains_into_a_peer_whose_children_merged_away() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn completion_removes_exactly_the_source_prefix_with_and_without_range_clear() {
-    for backend in [backend(), backend_with_clear()] {
+async fn completion_removes_exactly_the_source_prefix_with_range_clear() {
+    {
+        let backend = backend();
         let (runtime, index, manifest, key, mut records) = two_leaf_tree(&backend).await;
         trim_leaf(&index, &backend, &manifest, &key, pk(2), 1, &mut records).await;
 
@@ -1123,25 +1121,18 @@ async fn drain_recovers_from_unknown_outcomes_without_losing_membership() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn finalize_recovers_from_every_commit_outcome() {
-    for (clear, removal) in [
-        (false, topology::SourceRemoval::PointDeletes),
-        (true, topology::SourceRemoval::TransactionalClear),
-    ] {
+    {
         for fault in [
             CommitFault::Abort,
             CommitFault::UnknownNotApplied,
             CommitFault::UnknownApplied,
         ] {
-            let backend = if clear {
-                backend_with_clear()
-            } else {
-                backend()
-            };
+            let backend = backend();
             let (manifest, key, records) = seed_drained_merge(&backend).await;
 
             backend.push_fault(fault).expect("push fault");
             let mut txn = write_txn(&backend, &manifest).await;
-            let completed = topology::finalize_merge(&mut txn, &key, pk(2), removal)
+            let completed = topology::finalize_merge(&mut txn, &key, pk(2))
                 .await
                 .expect("finalize op");
             assert!(matches!(
@@ -1154,7 +1145,7 @@ async fn finalize_recovers_from_every_commit_outcome() {
             // Re-driving observes the removed source and reports completion
             // whether or not the faulted commit applied.
             let mut retry_txn = write_txn(&backend, &manifest).await;
-            let redriven = topology::finalize_merge(&mut retry_txn, &key, pk(2), removal)
+            let redriven = topology::finalize_merge(&mut retry_txn, &key, pk(2))
                 .await
                 .expect("redriven finalize");
             match fault {
@@ -1822,19 +1813,17 @@ async fn finalize_requires_merging_state_and_an_exact_zero_count() {
     .await;
     txn.commit().await.expect("commit");
     let mut txn = write_txn(&backend, &manifest).await;
-    let outcome =
-        topology::finalize_merge(&mut txn, &key, pk(2), topology::SourceRemoval::PointDeletes)
-            .await
-            .expect("finalize");
+    let outcome = topology::finalize_merge(&mut txn, &key, pk(2))
+        .await
+        .expect("finalize");
     assert_eq!(outcome, topology::FinalizeMergeOutcome::NotDrained);
     txn.rollback().await;
 
     // A non-Merging source has nothing to complete.
     let mut txn = write_txn(&backend, &manifest).await;
-    let outcome =
-        topology::finalize_merge(&mut txn, &key, pk(3), topology::SourceRemoval::PointDeletes)
-            .await
-            .expect("finalize a Ready partition");
+    let outcome = topology::finalize_merge(&mut txn, &key, pk(3))
+        .await
+        .expect("finalize a Ready partition");
     assert_eq!(outcome, topology::FinalizeMergeOutcome::NotMerging);
     txn.rollback().await;
 
@@ -1855,10 +1844,9 @@ async fn finalize_fails_closed_on_a_missing_or_duplicate_incoming_edge() {
         .expect("delete edge");
     txn.commit().await.expect("commit");
     let mut txn = write_txn(&backend, &manifest).await;
-    let error =
-        topology::finalize_merge(&mut txn, &key, pk(2), topology::SourceRemoval::PointDeletes)
-            .await
-            .expect_err("missing incoming edge");
+    let error = topology::finalize_merge(&mut txn, &key, pk(2))
+        .await
+        .expect_err("missing incoming edge");
     assert_eq!(error.kind(), ErrorKind::Corruption);
     txn.rollback().await;
 
@@ -1892,10 +1880,9 @@ async fn finalize_fails_closed_on_a_missing_or_duplicate_incoming_edge() {
         .expect("delete level-2 sibling edge");
     txn.commit().await.expect("commit duplicate");
     let mut txn = write_txn(&backend, &manifest).await;
-    let error =
-        topology::finalize_merge(&mut txn, &key, pk(2), topology::SourceRemoval::PointDeletes)
-            .await
-            .expect_err("duplicate incoming edge");
+    let error = topology::finalize_merge(&mut txn, &key, pk(2))
+        .await
+        .expect_err("duplicate incoming edge");
     assert_eq!(error.kind(), ErrorKind::Corruption);
     txn.rollback().await;
 
@@ -2041,9 +2028,6 @@ async fn string_synopsis_merge_drains_short_entries_without_batch_collapse() {
             max_mutation_bytes: 1 << 20,
             mutation_key_overhead_bytes: 64,
         },
-        Capabilities {
-            transactional_clear_range: false,
-        },
     ));
     let cfg = IndexConfig::new(1, Metric::L2)
         .expect("config")
@@ -2115,7 +2099,7 @@ async fn string_synopsis_merge_drains_short_entries_without_batch_collapse() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn atomic_leaf_merge_completes_in_one_write_txn_on_local_graph_index() {
-    let backend = backend_with_clear();
+    let backend = backend();
     let cfg = config(2, 4).with_local_graph(LocalGraphConfig::default());
     let (runtime, index, manifest, key) = open_index(&backend, cfg).await;
     let mut records = seed_records(&index, 1, 6).await;

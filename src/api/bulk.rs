@@ -99,8 +99,6 @@ pub enum BulkBuildStatus {
     },
     /// The completed index is serving.
     Published,
-    /// Index-owned data is being removed in bounded transactions.
-    Dropping,
     /// The original Logical Index has been removed.
     Aborted,
 }

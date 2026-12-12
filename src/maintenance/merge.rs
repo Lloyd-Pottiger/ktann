@@ -228,7 +228,6 @@ async fn merge_leaf_start<B: Backend>(
     let plan = topology::AtomicLeafMergePlan {
         snapshot_epoch: source_header.cache_epoch(),
         moves: &moves,
-        source_removal: topology::SourceRemoval::for_capabilities(backend.capabilities()),
     };
     start_merge_txn(backend, manifest, tree_key, source, ctx, Some(&plan)).await
 }
@@ -483,7 +482,6 @@ async fn complete_merge_txn<B: Backend>(
     source: PartitionKey,
     ctx: StepContext<'_, B>,
 ) -> Result<topology::FinalizeMergeOutcome> {
-    let removal = topology::SourceRemoval::for_capabilities(backend.capabilities());
     writes::run_write_step(
         backend,
         writes::WriteControl::Background(ctx.cancel),
@@ -492,7 +490,7 @@ async fn complete_merge_txn<B: Backend>(
         Operation::MergeFixup,
         |txn| {
             writes::boxed_step(async move {
-                topology::finalize_merge(txn, tree_key, source, removal)
+                topology::finalize_merge(txn, tree_key, source)
                     .await
                     .map(writes::StepControl::Commit)
             })

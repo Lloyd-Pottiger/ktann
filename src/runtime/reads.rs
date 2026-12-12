@@ -3,8 +3,8 @@
 //!
 //! `get` and `batch_get` validate the persisted Index Manifest and read every
 //! requested Record Group from one consistent backend snapshot. Manifest
-//! validation fails closed: a missing Manifest is `IndexNotFound`, a Dropping
-//! Manifest is `IndexDropping`, and a Manifest whose immutable identity does
+//! validation fails closed: a missing Manifest is `IndexNotFound`, a Building
+//! Manifest is `IndexBuilding`, and a Manifest whose immutable identity does
 //! not match the opened handle is `Corruption`. The storage layer's typed
 //! Record Group read detects a partial Record/Location pair or a dangling
 //! Opaque Payload as `Corruption`.
@@ -115,7 +115,7 @@ pub(crate) async fn batch_get_records<B: Backend>(
 ///
 /// The fast path compares canonical bytes via `memcmp` with zero allocations.
 /// Any mismatch falls back to full bootstrap decoding so lifecycle transitions
-/// (`IndexNotFound`, `IndexDropping`, `IndexBuilding`), unsupported format
+/// (`IndexNotFound`, `IndexBuilding`), unsupported format
 /// versions (`UnsupportedFormat`), and identity or wire mismatches
 /// (`Corruption`) remain classified identically.
 pub(crate) fn validate_raw_active_manifest(
@@ -139,7 +139,7 @@ pub(crate) fn validate_raw_active_manifest(
 /// Opens one read transaction bound to the Logical Index, validating the
 /// persisted Active Manifest of the opened handle first.
 ///
-/// A dropped Logical Index reports `IndexNotFound`/`IndexDropping` instead of
+/// A dropped Logical Index reports `IndexNotFound` instead of
 /// a misleading Corruption from missing data keys. Validation proves the
 /// persisted Manifest carries the handle's exact immutable identity, so
 /// binding the handle manifest is equivalent to binding the persisted one.
@@ -186,8 +186,7 @@ pub(crate) async fn open_authority_read<'b, 'm, B: Backend>(
 ///
 /// The handle never retargets to a newer Logical Index, so the persisted
 /// Manifest must be Active and carry the handle's exact immutable identity.
-/// A supported but Dropping Manifest fails with `IndexDropping`; an absent
-/// Manifest means the Logical Index no longer exists.
+/// An absent Manifest means the Logical Index no longer exists.
 pub(crate) fn opened_manifest(
     value: Option<PersistentValue>,
     handle: &IndexManifest,
@@ -197,7 +196,6 @@ pub(crate) fn opened_manifest(
             IndexLifecycle::Active if current.has_same_immutable_identity(handle) => Ok(*current),
             IndexLifecycle::Active => Err(Error::new(ErrorKind::Corruption)),
             IndexLifecycle::Building => Err(Error::new(ErrorKind::IndexBuilding)),
-            IndexLifecycle::Dropping => Err(Error::new(ErrorKind::IndexDropping)),
         },
         Some(_) => Err(Error::new(ErrorKind::Corruption)),
         None => Err(Error::new(ErrorKind::IndexNotFound)),
@@ -261,20 +259,7 @@ mod tests {
             ErrorKind::IndexNotFound
         );
 
-        // Dropping and Building lifecycles classify distinctly on mismatch fallback.
-        let dropping = test_manifest(IndexLifecycle::Dropping, 7, 4, [1; 32]);
-        let dropping_bytes = Bytes::from(
-            codec
-                .encode(&PersistentValue::IndexManifest(Box::new(dropping)))
-                .expect("encode dropping"),
-        );
-        assert_eq!(
-            validate_raw_active_manifest(Some(dropping_bytes), &handle)
-                .unwrap_err()
-                .kind(),
-            ErrorKind::IndexDropping
-        );
-
+        // Building lifecycle classifies distinctly on mismatch fallback.
         let building = test_manifest(IndexLifecycle::Building, 7, 4, [1; 32]);
         let building_bytes = Bytes::from(
             codec

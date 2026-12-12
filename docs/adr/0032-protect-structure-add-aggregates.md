@@ -12,9 +12,9 @@ only when another transaction changed a key it explicitly protected. Blind
 puts and deletes never conflict, and a little-endian `Add` commutes with other
 adds. FoundationDB maps protection to read-conflict ranges and adds to its
 native `ADD`. RocksDB's native optimistic validation also aborts blind
-write-write overlap, so its adapter keeps the optimistic transaction only as a
-read-your-writes buffer and validates protected keys against its own bounded
-commit history, as Memory does.
+write-write overlap, so its adapter runs on plain `rocksdb::DB` with an
+in-memory read-your-writes overlay and validates protected keys against its own
+bounded commit history, as Memory does.
 
 Storage follows one rule: structure is protected, aggregates are commutative.
 
