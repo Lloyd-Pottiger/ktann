@@ -1,7 +1,7 @@
 //! Deterministic coarse-shard and Record-ID-bucket planning from a bounded sample.
 //!
-//! Samples segments deterministically (`MAX_PLAN_SAMPLES = 131_072`, bounded by
-//! `memory_bytes / 2`) to build up to `4,096` quantile Record-ID buckets and
+//! Samples segments deterministically (`128` rows per desired Coarse Shard, bounded only by
+//! `memory_bytes / 2`) to build quantile Record-ID buckets and
 //! up to `65,536` Coarse Shards (`HeavyTreePlan` via deterministic uniform
 //! seeding + fixed-order eight-chain `f32` Lloyd with donor-split revival of
 //! empty/starved clusters and optional two-level `super_index` when `k >= 256`,
@@ -22,7 +22,6 @@ use super::clustering::{self, max_abs_finite};
 use super::input::InputSnapshot;
 
 pub(super) const SAMPLE_SEED: u64 = 0x6b74_616e_6e62_756c;
-const MAX_PLAN_SAMPLES: usize = 131_072;
 const SHARD_PLAN_SAMPLES_PER_SHARD: usize = 128;
 const SUPER_SAMPLES_PER_CENTER: usize = 64;
 /// Cap on the row-targeted Record-ID bucket count; the memory floor of
@@ -149,15 +148,14 @@ impl ShardPlan {
             .max(scale_floor)
             .max(min_shard_rows);
 
-        // Bound reservoir sample capacity by construction policy, desired coarse shard count,
-        // and available working memory.
+        // Sample `128` rows per desired coarse center, bounded only by working memory: fewer
+        // samples per center leave coarse shards unbalanced and lower recall at large `N`.
         let mem_sample_cap = (worker_memory_bytes / 2 / row_bytes.max(1)).max(2);
         let desired_shards = total_items
             .div_ceil(target_shard_rows as u64)
             .clamp(1, MAX_TOTAL_SHARDS as u64) as usize;
         let sample_cap = sample_items
             .max(desired_shards.saturating_mul(SHARD_PLAN_SAMPLES_PER_SHARD))
-            .min(MAX_PLAN_SAMPLES)
             .min(mem_sample_cap);
 
         let segments = snapshot.segments();

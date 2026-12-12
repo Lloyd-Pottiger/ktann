@@ -46,8 +46,8 @@ impl BulkBuildOptions {
         }
     }
 
-    /// Sets the minimum deterministic training sample size (`>= 2`); scaled up with
-    /// shard count up to `131,072` during shard planning.
+    /// Sets the minimum deterministic training sample size (`>= 2`); shard planning scales
+    /// it up to `128` rows per Coarse Shard, bounded by `memory_bytes / 2`.
     pub fn with_sample_items(mut self, sample_items: usize) -> Result<Self> {
         self.sample_items = sample_items;
         self.validate()?;

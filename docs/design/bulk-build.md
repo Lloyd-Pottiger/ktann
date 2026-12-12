@@ -71,10 +71,12 @@ permanently fences every late writer.
 
 ### 3.1 Deterministic `ShardPlan`
 
-From a uniform strided full-segment sample across all segments (at least
-`max(sample_items, desired_shards * 128)`, capped at `131,072` rows and
+From a uniform strided full-segment sample across all segments
+(`max(sample_items, desired_shards * 128)` rows, capped only by
 `memory_bytes / 2`, selected deterministically by hashed ID order), `ShardPlan`
-computes:
+computes the following. Fewer samples per coarse center make Coarse Shards
+unbalanced and lower recall, so large builds should pin a `memory_bytes` that
+holds the full sample.
 
 - **Quantile Record-ID buckets** (targeting `~16,384` rows/bucket up to `4,096`
   buckets, raised so one bucket's Records working set, estimated from the mean
@@ -445,7 +447,7 @@ size, not by $N$, except for compact per-leaf and per-tree metadata:
 
 | Call | Working set |
 | --- | --- |
-| `plan` | Sample of up to `131,072` rows (`<= memory_bytes / 2`); up to `65,536` Coarse Shards and the ID-bucket splitters |
+| `plan` | Sample of `128` rows per Coarse Shard (`<= memory_bytes / 2`); up to `65,536` Coarse Shards and the ID-bucket splitters |
 | `scatter` / `leaves` | One unit's rows, or one shard's rows plus refinement scratch (`~12 MiB` per `~152k`-row shard) |
 | `unit_plan` | `(Tree Key, count)` runs per shard and per-tree, per-group, and per-unit entries |
 | Tree units | At most `G` leaf centroids, or the level-2 centroids of one tree |
@@ -470,8 +472,10 @@ unit (as sort-based shuffles do) rather than as individual objects.
 
 Coarse Shards are the exception to memory-bounded calls: once `N` exceeds
 `65,536 x 16,384` rows, shards grow as `N / 65,536` (about `152k` rows on
-average at `10^10`), and the plan sample then trains only a few rows per coarse
-center, so the largest shard can be several times the average.
+average at `10^10`). The largest shard is a few times the average with the full
+`128`-row-per-center sample; when `memory_bytes / 2` cannot hold that sample
+(about `25 GiB` at `65,536` 768-dimensional centers), fewer samples per center
+widen that spread.
 
 ## 7. Verification
 
