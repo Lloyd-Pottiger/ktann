@@ -1,11 +1,9 @@
 //! Byte-bounded sharded cache of snapshot-validated, immutable Partition search
-//! bodies, persisted Partition Synopses, and leaf canonical record vectors.
+//! bodies and leaf canonical record vectors.
 //!
 //! Bodies contain Child Entries or Leaf Entries, including empty partitions.
 //! Explicit graph-index reads can attach a restored graph sharing the Child
-//! Entries (`Arc<InternalBody>`). Persisted Partition Synopses of leaves are
-//! cached under [`PartitionKind::Synopsis`] and are never synthesized from
-//! cached `LeafEntry`s (ADR 0010). Validated canonical `f32` vectors from
+//! Entries (`Arc<InternalBody>`). Validated canonical `f32` vectors from
 //! leaves are cached under [`PartitionKind::Record`] keyed by `(index,
 //! tree_key, partition, record_id)` and validated against the leaf's monotonic
 //! `cache_epoch`; `OpaquePayload` and filter fields are never cached.
@@ -39,8 +37,7 @@ pub(crate) use loader::{
     ChildDeltaFold, load_bodies_lockstep, load_internal_body, visit_internal_bodies,
 };
 pub(crate) use store::{
-    CacheKey, CacheKeyRef, CachedRecordInstall, CachedSynopsisInstall, PartitionCache,
-    PartitionKind, record_entry_bytes,
+    CacheKey, CacheKeyRef, CachedRecordInstall, PartitionCache, PartitionKind, record_entry_bytes,
 };
 
 use loader::{CatchUp, await_observing_readiness, catch_up_bodies};

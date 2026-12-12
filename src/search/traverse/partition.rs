@@ -1,55 +1,32 @@
-//! Snapshot metadata validation, root transitions, and synopsis pruning.
+//! Snapshot metadata validation and root transitions.
 //!
-//! Root transitions are applied before empty-body or Synopsis pruning so every
-//! committed topology remains searchable, even when the source body is skipped.
-//! Search is strictly read-only and never collects or enqueues maintenance work.
+//! Root transitions are applied before empty-body skipping so every committed
+//! topology remains searchable, even when the source body is empty. Search is
+//! strictly read-only and never collects or enqueues maintenance work.
 
-use std::sync::Arc;
-
-use bytes::Bytes;
-
-use crate::api::{Error, ErrorKind, PartitionKey, Result};
-use crate::search::cache::CachedSynopsisInstall;
-use crate::search::predicate::{CompiledPredicate, SynopsisClassification};
-use crate::storage::keys::TreeKey;
-use crate::storage::values::{PartitionHeader, PartitionSynopsis, PartitionTransition};
+use crate::api::{Error, ErrorKind, Result};
+use crate::search::predicate::CompiledPredicate;
+use crate::storage::values::{PartitionHeader, PartitionTransition};
 
 use super::VisitContext;
 use super::frontier::{Frontier, FrontierEntry};
 
-/// Snapshot-consistent synopsis material prefetched for one leaf visit.
-pub(super) enum PrefetchedSynopsis {
-    /// Epoch-matched persisted `PartitionSynopsis` served from `PartitionCache`.
-    Cached(Arc<PartitionSynopsis>),
-    /// Raw persisted `PartitionSynopsis` bytes fetched from the search snapshot.
-    Raw(Bytes),
-}
-
-/// Snapshot-consistent metadata prefetched by the unified wave loader for one funded visit.
-pub(super) struct PrefetchedMetadata {
-    pub(super) header: PartitionHeader,
-    pub(super) synopsis: Option<PrefetchedSynopsis>,
-}
-
-/// A funded, metadata-validated visit whose body survived Synopsis pruning.
+/// A funded, metadata-validated visit with a non-empty body to load.
 pub(super) struct PreparedVisit<'a> {
     pub(super) entry: FrontierEntry,
     pub(super) header: PartitionHeader,
     pub(super) predicate: Option<&'a CompiledPredicate>,
 }
 
-/// Validates one charged visit's metadata, applies root transitions, and
-/// evaluates conservative `PartitionSynopsis` pruning before any body load.
+/// Validates one charged visit's metadata, applies root transitions, and skips
+/// authoritatively empty partition bodies.
 pub(super) fn prepare<'a>(
     context: &VisitContext<'a>,
     frontier: &mut Frontier,
     entry: FrontierEntry,
-    prefetched: PrefetchedMetadata,
-    synopses_to_install: &mut Vec<CachedSynopsisInstall>,
+    header: PartitionHeader,
 ) -> Result<Option<PreparedVisit<'a>>> {
-    let tree_key = &context.request.trees[entry.tree as usize];
     let predicate = context.predicate_for_tree(entry.tree);
-    let PrefetchedMetadata { header, synopsis } = prefetched;
 
     // Every Child Entry descends exactly one level, so a referenced
     // partition's Header must agree with the level its edge established;
@@ -80,31 +57,6 @@ pub(super) fn prepare<'a>(
     }
 
     frontier.record_leaf_visit(entry.tree);
-    let predicate = match predicate {
-        Some(predicate) if predicate.uses_synopsis() => {
-            let resolved = synopsis.ok_or_else(|| Error::new(ErrorKind::Corruption))?;
-            match classify_and_cache_synopsis(
-                context,
-                tree_key,
-                entry.partition,
-                header,
-                predicate,
-                resolved,
-                synopses_to_install,
-            )? {
-                // The synopsis proves no entry can satisfy the predicate:
-                // prune the leaf without charging entries.
-                SynopsisClassification::NoMatch => return Ok(None),
-                // Every entry provably matches: skip per-entry evaluation but
-                // still charge every entry read.
-                SynopsisClassification::AllMatch => None,
-                SynopsisClassification::MayMatch => Some(predicate),
-            }
-        }
-        // Predicates referencing only `SynopsisConfig::None` fields skip
-        // synopsis reads and evaluate directly as `MayMatch`.
-        other => other,
-    };
     // The exact Leaf Counter count authoritatively proves emptiness.
     if header.entry_count() == 0 {
         return Ok(None);
@@ -114,35 +66,6 @@ pub(super) fn prepare<'a>(
         header,
         predicate,
     }))
-}
-
-/// Classifies `resolved` against `predicate`, decoding raw bytes once and
-/// queueing a validated cache install whenever `PartitionCache` is enabled.
-fn classify_and_cache_synopsis(
-    context: &VisitContext<'_>,
-    tree_key: &TreeKey,
-    partition: PartitionKey,
-    header: PartitionHeader,
-    predicate: &CompiledPredicate,
-    resolved: PrefetchedSynopsis,
-    synopses_to_install: &mut Vec<CachedSynopsisInstall>,
-) -> Result<SynopsisClassification> {
-    let entry_count = header.entry_count();
-    let synopsis = match resolved {
-        PrefetchedSynopsis::Cached(arc) => return predicate.classify(&arc, entry_count),
-        PrefetchedSynopsis::Raw(raw) => PartitionSynopsis::decode_raw(raw, context.manifest)?,
-    };
-    let classification = predicate.classify(&synopsis, entry_count)?;
-    if context.cache.capacity_bytes() > 0 {
-        synopses_to_install.push(CachedSynopsisInstall {
-            index: context.manifest.logical_index_id(),
-            tree_key: tree_key.clone(),
-            partition,
-            epoch: header.cache_epoch(),
-            synopsis: Arc::new(synopsis),
-        });
-    }
-    Ok(classification)
 }
 
 /// Applies the root-only intermediate topology rules directly from the

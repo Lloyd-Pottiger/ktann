@@ -1,5 +1,6 @@
 //! Vector Record schema and Filter Predicate values.
 
+#[cfg(test)]
 use std::cmp::Ordering;
 use std::fmt;
 
@@ -11,20 +12,6 @@ const MAX_FIELD_NAME_BYTES: usize = 255;
 pub(crate) const MAX_PREDICATE_NODES: usize = 1_024;
 pub(crate) const MAX_PREDICATE_DEPTH: usize = 64;
 pub(crate) const MAX_IN_VALUES: usize = 1_024;
-/// Exact worst-case encoded `PartitionSynopsis` length (`1` tag + `2` field
-/// count + `MAX_FIELDS * (1 flags + 2 * max String value)` = `32_947` bytes).
-pub(crate) const MAX_ENCODED_SYNOPSIS_BYTES: usize =
-    1 + 2 + MAX_FIELDS * (1 + 2 * maximum_typed_value_len(DataType::String));
-
-/// Returns the exact maximum encoded length of one non-NULL typed value in the
-/// persistent value codec.
-pub(crate) const fn maximum_typed_value_len(data_type: DataType) -> usize {
-    match data_type {
-        DataType::Bool => 2,
-        DataType::I64 | DataType::F64 => 9,
-        DataType::String => 1 + 4 + MAX_STRING_BYTES,
-    }
-}
 
 /// The exact distance metric used by one Logical Index.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -50,16 +37,6 @@ pub enum DataType {
     F64,
     /// UTF-8 strings of at most 1 KiB.
     String,
-}
-
-/// The conservative Partition Synopsis maintained for a field.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[non_exhaustive]
-pub enum SynopsisConfig {
-    /// No Partition Synopsis maintained for this field.
-    None,
-    /// Exact NULL-presence flags and non-NULL minimum/maximum values.
-    MinMax,
 }
 
 /// A typed Vector Record field value.
@@ -131,6 +108,7 @@ impl Value {
 }
 
 /// Orders canonical, non-NULL values from the same scalar domain.
+#[cfg(test)]
 pub(crate) fn typed_order(left: &Value, right: &Value) -> Option<Ordering> {
     match (left, right) {
         (Value::Bool(left), Value::Bool(right)) => Some(left.cmp(right)),
@@ -150,11 +128,10 @@ pub struct FieldSchema {
     name: String,
     data_type: DataType,
     nullable: bool,
-    synopsis: SynopsisConfig,
 }
 
 impl FieldSchema {
-    /// Creates a non-null field with a `MinMax` Partition Synopsis.
+    /// Creates a non-null field.
     pub fn new(name: impl Into<String>, data_type: DataType) -> Result<Self> {
         let name = name.into();
         if name.is_empty() || name.len() > MAX_FIELD_NAME_BYTES {
@@ -164,7 +141,6 @@ impl FieldSchema {
             name,
             data_type,
             nullable: false,
-            synopsis: SynopsisConfig::MinMax,
         })
     }
 
@@ -172,13 +148,6 @@ impl FieldSchema {
     #[must_use]
     pub const fn nullable(mut self) -> Self {
         self.nullable = true;
-        self
-    }
-
-    /// Configures the Partition Synopsis for this field.
-    #[must_use]
-    pub const fn with_synopsis(mut self, synopsis: SynopsisConfig) -> Self {
-        self.synopsis = synopsis;
         self
     }
 
@@ -198,12 +167,6 @@ impl FieldSchema {
     #[must_use]
     pub const fn is_nullable(&self) -> bool {
         self.nullable
-    }
-
-    /// Returns the field's Partition Synopsis configuration.
-    #[must_use]
-    pub const fn synopsis(&self) -> &SynopsisConfig {
-        &self.synopsis
     }
 }
 

@@ -18,7 +18,7 @@ use metrics_util::debugging::DebuggingRecorder;
 
 use crate::api::{
     DataType, Error, ErrorKind, FieldId, FieldSchema, IndexConfig, LogicalIndexId, Metric,
-    PartitionKey, Result, SynopsisConfig, Value,
+    PartitionKey, Result, Value,
 };
 use crate::observe::test_support::{counter_sum, snapshot_counters};
 use crate::storage::ReadLogicalTxn;
@@ -27,15 +27,14 @@ use crate::storage::keys::{self, TreeKey};
 use crate::storage::test_support::{MockReadTxn, TestRng, empty_tree_key, id, pk, test_manifest};
 use crate::storage::values::{
     ChildEntry, IndexManifest, LeafCenterValue, LeafEntry, PartitionCentroid, PartitionHeader,
-    PartitionSynopsis, PartitionTransition, PersistentValue, ValueCodec,
+    PartitionTransition, PersistentValue, ValueCodec,
 };
 
 use super::super::rabitq::{LeafCenter, ValidatedRaBitQ};
 use super::{
     BODY_SCAN_LIMITS, BodyEntries, BodyRequest, BodyScan, CacheKey, CacheKeyRef, CachedBody,
-    CachedRecordInstall, CachedSynopsisInstall, InternalBody, InternalBodyBuilder, LeafBody,
-    NUM_SHARDS, PartitionCache, PartitionKind, body_entry_bytes, load_bodies_lockstep,
-    record_entry_bytes,
+    CachedRecordInstall, InternalBody, InternalBodyBuilder, LeafBody, NUM_SHARDS, PartitionCache,
+    PartitionKind, body_entry_bytes, load_bodies_lockstep, record_entry_bytes,
 };
 
 fn index() -> LogicalIndexId {
@@ -173,26 +172,23 @@ fn expanded_leaf_body_does_not_retain_the_packed_wire_buffer_and_packs_ids() {
 }
 
 #[test]
-fn leaf_body_stores_non_tree_key_synopsis_none_columns_and_nulls() {
+fn leaf_body_stores_non_tree_key_columns_and_nulls() {
     let config = IndexConfig::new(2, Metric::L2)
         .expect("config")
         .with_fields(vec![
             FieldSchema::new("tenant", DataType::String).expect("tenant"),
             FieldSchema::new("unindexed", DataType::I64)
                 .expect("unindexed")
-                .nullable()
-                .with_synopsis(SynopsisConfig::None),
+                .nullable(),
             FieldSchema::new("tag", DataType::String)
                 .expect("tag")
-                .nullable()
-                .with_synopsis(SynopsisConfig::MinMax),
+                .nullable(),
         ])
         .expect("fields")
         .with_tree_key_fields(vec![FieldId(0)])
         .expect("tree keys");
     let m = test_manifest(7, config, [7; 32]);
     assert_eq!(m.leaf_field_schemas().len(), 2);
-    assert_eq!(m.synopsis_field_indices(), &[2]);
 
     let code = ValidatedRaBitQ::encode_origin(&[1.0, 2.0])
         .map(ValidatedRaBitQ::into_bytes)
@@ -354,70 +350,6 @@ fn batched_lookup_and_install_preserve_order_and_metrics() {
         counter_sum(&counters, "ktann.cache.lookup", &[("result", "stale_miss")]),
         2
     );
-}
-
-#[test]
-fn persisted_synopsis_cache_validates_ready_and_receiving_split_epochs() {
-    let config = IndexConfig::new(2, Metric::L2)
-        .expect("config")
-        .with_fields(vec![
-            FieldSchema::new("score", DataType::I64)
-                .expect("score")
-                .with_synopsis(SynopsisConfig::MinMax),
-        ])
-        .expect("fields");
-    let m = test_manifest(7, config, [7; 32]);
-    let tree = tree_key();
-    let cache = PartitionCache::new(1 << 20);
-    let syn_install = |epoch: u64, synopsis: PartitionSynopsis| CachedSynopsisInstall {
-        index: index(),
-        tree_key: tree.clone(),
-        partition: pk(1),
-        epoch,
-        synopsis: Arc::new(synopsis),
-    };
-
-    let mut base = PartitionSynopsis::empty(&m);
-    base.expand(&m, &[Value::I64(10)]).expect("expand base");
-    let ready = PartitionHeader::new(1, 1, 5, None, PartitionTransition::Ready).expect("ready");
-
-    // Install Ready synopsis at epoch 5.
-    cache.install_synopsis_batch(vec![syn_install(ready.cache_epoch(), base.clone())]);
-
-    // Hit at epoch 5, miss at historical epoch 4, stale miss at epoch 6.
-    let probed = cache.peek_synopsis_batch(
-        index(),
-        &[(&tree, pk(1), 5), (&tree, pk(1), 4), (&tree, pk(1), 6)],
-    );
-    assert_eq!(probed[0].as_deref(), Some(&base));
-    assert!(probed[1].is_none());
-    assert!(probed[2].is_none());
-
-    // A later membership change (epoch 8) supersedes the epoch-5 synopsis.
-    let mut merged = base.clone();
-    let mut expansion = PartitionSynopsis::empty(&m);
-    expansion
-        .expand(&m, &[Value::I64(50)])
-        .expect("expand synopsis");
-    merged.merge(&m, &expansion).expect("merge");
-
-    cache.install_synopsis_batch(vec![syn_install(8, merged.clone())]);
-    // Newer epoch 8 is not downgraded by racing install of epoch 5.
-    cache.install_synopsis_batch(vec![syn_install(ready.cache_epoch(), base)]);
-
-    let hit = cache.peek_synopsis_batch(index(), &[(&tree, pk(1), 8)]);
-    assert_eq!(hit[0].as_deref(), Some(&merged));
-    assert!(cache.peek_synopsis_batch(index(), &[(&tree, pk(1), 5)])[0].is_none());
-
-    // Cached synopsis never collides with cached leaf body of same partition & epoch.
-    cache.install(key(1, PartitionKind::Leaf), cached_leaf_body(8, &[b"x"]));
-    assert!(lookup(&cache, key(1, PartitionKind::Leaf).as_ref(), 8).is_some());
-    assert_eq!(
-        cache.peek_synopsis_batch(index(), &[(&tree, pk(1), 8)])[0].as_deref(),
-        Some(&merged)
-    );
-    assert_eq!(cache.len(), 2);
-    cache.assert_invariants();
 }
 
 #[test]

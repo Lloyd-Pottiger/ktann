@@ -118,8 +118,6 @@ pub enum VerifyIssueKind {
     CountMismatch,
     /// Vector Record, Record Location, and Leaf Entry projections disagree.
     RecordProjectionMismatch,
-    /// A Partition Synopsis could produce unsound pruning.
-    SynopsisNotConservative,
 }
 
 /// Safe verification identifiers for one issue.

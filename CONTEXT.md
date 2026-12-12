@@ -120,10 +120,6 @@ _Avoid_: Vector Record, payload projection
 A successful search response containing Search Hits, observational work usage, and which caller budget dimensions prevented pending work.
 _Avoid_: Exact top-k result, timeout error
 
-**Partition Synopsis**:
-A conservative leaf-level summary over synopsis-tracked non-Tree-Key fields that propagates possible SQL truth values to prove `NoMatch` or `AllMatch`.
-_Avoid_: Exact filter, statistics hint
-
 **Partition Header**:
 Small mutable operational metadata recording a partition's structure (level, advisory parent hint, inline transition state), exact entry count, and monotonic cache epoch, plus internal child-membership and graph-freshness metadata. Only Structure Maintenance changes a partition's structure; a Leaf Partition's count and epoch live in its Leaf Counter.
 _Avoid_: Weak count hint, separate state key
@@ -133,7 +129,7 @@ The part of a Leaf Partition's Partition Header holding its exact entry count an
 _Avoid_: Approximate count, sharded counter
 
 **Partition Cache**:
-A runtime-owned, byte-bounded cache of snapshot-epoch-validated decoded partition bodies, persisted synopses, and validated `Ready`-leaf record vectors.
+A runtime-owned, byte-bounded cache of snapshot-epoch-validated decoded partition bodies and validated `Ready`-leaf record vectors.
 _Avoid_: Persistent cache, pinned-root map
 
 **Fixup Worker**:
@@ -194,7 +190,7 @@ _Avoid_: Signed token, checkpoint
 - Every **Leaf Partition** is at level 1 and holds **Leaf Entries**; partitions above level 1 hold **Child Entries**. Every non-root partition has one incoming **Child Entry** in one parent partition (except a root **Split Target** held exclusively by the root's `DrainingSplit` state until completion).
 - A **Partition Header** tracks an exact entry count; reaching zero is sufficient for structural removal without rescanning entries.
 - **Structure Maintenance** keeps every committed Active topology state searchable without a durable work queue, global owner, or lease; search is strictly read-only, and missed work recovers via **Maintenance Hints**.
-- A **Filter Predicate** enforces exact SQL three-valued eligibility on every returned hit; **Partition Synopses** only prune work conservatively and never replace exact filtering.
+- A **Filter Predicate** enforces exact SQL three-valued eligibility on every returned hit; **Tree Keys** conservatively select trees before exact per-entry evaluation in leaves.
 - A **Local Graph Index** binds an asynchronously maintained, snapshot-validated local HNSW graph to each sufficiently large internal partition while preserving the tree as the authoritative storage and maintenance structure.
 - A **Search Outcome** is governed by one **Search Budget** across **Tree Fan-out**, traversal, and exact reranking over one consistent backend snapshot; results depend only on the snapshot and budgets, not on **Partition Cache** warmth.
 - **Bulk Build** reserves a hidden `Building` **Logical Index** with a **Build State**, exchanges **Stage Artifacts** across **Coarse Shards**, writes serving data through the **Build Units** of one claimed **Unit Plan**, and atomically transitions the index to Active once one **Unit Receipt** per unit verifies exact membership and tree closure.

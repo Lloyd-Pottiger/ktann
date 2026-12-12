@@ -10,7 +10,7 @@ use crate::storage::keys::{self, LogicalKey, TreeKey};
 use crate::storage::maintenance_hints;
 use crate::storage::values::{
     CHILD_DELTA_WINDOW, ChildEntry, IndexManifest, LeafCenterValue, PartitionCentroid,
-    PartitionHeader, PartitionState, PartitionSynopsis, PartitionTransition, PersistentValue,
+    PartitionHeader, PartitionState, PartitionTransition, PersistentValue,
     child_entries_digest_u128, child_entry_digest_u128, expect_centroid, expect_graph_descriptor,
 };
 use crate::storage::{LogicalRange, MutationBuilder, WriteLogicalTxn};
@@ -113,8 +113,8 @@ const fn parent_accepts_split_exposure(parent_header: PartitionHeader) -> bool {
 /// The caller gathers this plan from one read snapshot at `snapshot_epoch`
 /// (`Header(source).cache_epoch()`). Inside the write transaction, matching
 /// `cache_epoch` proves no foreground mutation or merge modified the leaf since
-/// the snapshot, allowing all entries, locations, exact synopses, and parent/root
-/// topology updates to commit atomically in one transaction.
+/// the snapshot, allowing all entries, locations, and parent/root topology
+/// updates to commit atomically in one transaction.
 #[derive(Clone, Copy)]
 pub struct AtomicLeafSplitPlan<'a> {
     /// `Header(source).cache_epoch()` observed in the planning read snapshot.
@@ -127,8 +127,6 @@ pub struct AtomicLeafSplitPlan<'a> {
     /// Row-major preprocessed routing vectors aligned with `entries`; each
     /// entry is re-encoded against its target's `LeafCenter`.
     pub routings: &'a [f32],
-    /// Exact precomputed `[left, right]` Synopses when `manifest.has_synopsis()`.
-    pub target_synopses: Option<&'a [PartitionSynopsis; 2]>,
 }
 
 /// Starts one split of `source` in a single write transaction: a complete
@@ -375,7 +373,7 @@ fn stage_root_promotion(
 }
 
 /// Stages point deletes of one leaf's metadata outside its `Header`: its
-/// `Synopsis` (when the schema tracks one), `LeafCenter`, and `LeafCounter`.
+/// `LeafCenter` and `LeafCounter`.
 fn stage_leaf_metadata_delete(
     mutations: &mut MutationBuilder<'_>,
     manifest: &IndexManifest,
@@ -383,13 +381,6 @@ fn stage_leaf_metadata_delete(
     leaf: PartitionKey,
 ) -> Result<()> {
     let index = manifest.logical_index_id();
-    if manifest.has_synopsis() {
-        mutations.delete(LogicalKey::Synopsis {
-            index,
-            tree_key: tree_key.clone(),
-            partition: leaf,
-        })?;
-    }
     mutations.delete(LogicalKey::LeafCenter {
         index,
         tree_key: tree_key.clone(),
@@ -427,7 +418,6 @@ fn stage_atomic_leaf_split<'manifest, T: WriteTxn>(
     if plan.entries.len() != plan.assign_left.len()
         || plan.routings.len() != plan.entries.len() * dimension
         || plan.entries.len() as u64 != u64::from(entry_count)
-        || plan.target_synopses.is_some() != manifest.has_synopsis()
     {
         return Err(corrupt());
     }
@@ -444,8 +434,7 @@ fn stage_atomic_leaf_split<'manifest, T: WriteTxn>(
     let centers = split.leaf_centers()?;
 
     // Create two Ready leaf targets with exact counters (cache_epoch = 1),
-    // exact Synopses (if enabled), their trained-centroid LeafCenters, and no
-    // transient centroid.
+    // their trained-centroid LeafCenters, and no transient centroid.
     let target_parent_hint = Some(parent.map_or(PartitionKey::ROOT, |(pk, _, _)| pk));
     let mut target_headers = [source_header; 2];
     for (slot, (target, count)) in [(left, left_count), (right, right_count)]
@@ -456,16 +445,6 @@ fn stage_atomic_leaf_split<'manifest, T: WriteTxn>(
             PartitionHeader::new(1, count, 1, target_parent_hint, PartitionTransition::Ready)
                 .map_err(|_| corrupt())?;
         stage_created_header(&mut mutations, index, tree_key, target, target_header)?;
-        if let Some(synopses) = plan.target_synopses {
-            mutations.put(
-                LogicalKey::Synopsis {
-                    index,
-                    tree_key: tree_key.clone(),
-                    partition: target,
-                },
-                PersistentValue::PartitionSynopsis(synopses[slot].clone()),
-            )?;
-        }
         mutations.put(
             LogicalKey::LeafCenter {
                 index,
@@ -560,8 +539,8 @@ fn stage_atomic_leaf_split<'manifest, T: WriteTxn>(
 }
 
 /// Creates both `ReceivingSplit` targets (with transient centroids and, for
-/// leaves, zero counters and empty Synopses), installs their Child Entries in a
-/// non-root `parent`, and advances the locked source to `DrainingSplit`.
+/// leaves, zero counters), installs their Child Entries in a non-root
+/// `parent`, and advances the locked source to `DrainingSplit`.
 ///
 /// Target keys come from the never-reused Partition Key allocator (ADR 0013),
 /// so no target key can already exist and none is read.
@@ -580,7 +559,6 @@ async fn apply_expose_split_locked<T: WriteTxn>(
         ..
     } = *split;
     let level = source_header.level();
-    let has_synopsis = manifest.has_synopsis();
 
     // Every non-root partition receives an exact advisory `parent_hint`:
     // non-root split targets point to `parent`; root split targets point to `ROOT`.
@@ -626,16 +604,6 @@ async fn apply_expose_split_locked<T: WriteTxn>(
                     centers.as_ref().ok_or_else(corrupt)?[slot].clone(),
                 )),
             )?;
-            if has_synopsis {
-                mutations.put(
-                    LogicalKey::Synopsis {
-                        index,
-                        tree_key: tree_key.clone(),
-                        partition: target,
-                    },
-                    PersistentValue::PartitionSynopsis(PartitionSynopsis::empty(manifest)),
-                )?;
-            }
         }
     }
     let updated_parent = match parent {
@@ -706,8 +674,8 @@ async fn apply_expose_split_locked<T: WriteTxn>(
 /// - **Root**: Partition Key 1 is converted in place to a `Ready` internal
 ///   root one level above the drained source containing the two target Child
 ///   Entries with their transient centroids (which are deleted upon promotion);
-///   the obsolete leaf Synopsis (or old internal auxiliary keys) is deleted and
-///   no range is cleared because the root survives.
+///   old internal auxiliary keys are deleted and no range is cleared because
+///   the root survives.
 pub async fn finalize_split<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
     tree_key: &TreeKey,
@@ -949,8 +917,8 @@ pub async fn merge_or_begin<T: WriteTxn>(
 /// the same transaction when a target or witness left `Ready` or the staged
 /// mutation set exceeds the transaction admission budget.
 ///
-/// Staging reads targets, Synopses, and the incoming edge plain and protects
-/// them only once the merge is admitted, so a fallback `begin_merge` commits
+/// Staging reads targets and the incoming edge plain and protects them only
+/// once the merge is admitted, so a fallback `begin_merge` commits
 /// with its own conflict set (source structure, incoming edge, and witness)
 /// rather than every key the abandoned atomic merge depended on. The witness
 /// lookup is shared with that fallback, so its protections are not wasted.
@@ -970,9 +938,9 @@ async fn try_atomic_leaf_merge<T: WriteTxn>(
     targets.sort_unstable();
     targets.dedup();
 
-    // Coalesce the advisory incoming edge and target views/Synopses into one
-    // snapshot round trip; the checked paths below protect what they depend on.
-    let mut warm_keys = Vec::with_capacity(2 + 4 * targets.len());
+    // Coalesce the advisory incoming edge and target views into one snapshot
+    // round trip; the checked paths below protect what they depend on.
+    let mut warm_keys = Vec::with_capacity(2 + 3 * targets.len());
     if let Some(hint) = source_header.parent_hint() {
         warm_keys.push(LogicalKey::Header {
             index,
@@ -993,13 +961,6 @@ async fn try_atomic_leaf_merge<T: WriteTxn>(
             tree_key: tree_key.clone(),
             partition,
         });
-        if manifest.has_synopsis() {
-            warm_keys.push(LogicalKey::Synopsis {
-                index,
-                tree_key: tree_key.clone(),
-                partition,
-            });
-        }
     }
     if !warm_keys.is_empty() {
         txn.batch_get_raw_plain(warm_keys).await?;
@@ -1025,7 +986,7 @@ async fn try_atomic_leaf_merge<T: WriteTxn>(
     fence.extend(ready_targets.header_keys(index, tree_key));
     let staged = async {
         let mut mutations = txn.mutations();
-        let (target_followups, expanded_synopses) = stage_leaf_moves(
+        let target_followups = stage_leaf_moves(
             txn,
             &mut mutations,
             tree_key,
@@ -1034,7 +995,6 @@ async fn try_atomic_leaf_merge<T: WriteTxn>(
             false,
         )
         .await?;
-        fence.extend(expanded_synopses);
         let incoming = resolve_parent(txn, manifest, tree_key, source, source_header).await?;
         fence.extend(incoming_edge_keys(index, tree_key, incoming.0, source));
         let updated_parent =
@@ -1343,8 +1303,7 @@ mod tests {
     use crate::storage::test_support::{RecordingWriteTxn, empty_tree_key, id, pk};
     use crate::storage::values::{
         ChildEntry, IndexLifecycle, IndexManifest, LeafEntry, PartitionCentroid, PartitionHeader,
-        PartitionSynopsis, PartitionTransition, PersistentValue, RecordLocation, ValueCodec,
-        child_entry_digest_u128,
+        PartitionTransition, PersistentValue, RecordLocation, ValueCodec, child_entry_digest_u128,
     };
 
     use super::{
@@ -1546,25 +1505,17 @@ mod tests {
             ChildEntry::from_centroid(PartitionCentroid::new(&[-10.0_f32, -10.0]).unwrap());
 
         let mut entries = Vec::new();
-        let mut left_syn = PartitionSynopsis::empty(&manifest);
-        let mut right_syn = PartitionSynopsis::empty(&manifest);
         for i in 0_i64..5 {
             let rec_id = Bytes::from(format!("r{i}"));
             let field = vec![Value::I64(i * 10)];
             let code = ValidatedRaBitQ::encode_origin(&[i as f32, 0.5_f32])
                 .unwrap()
                 .into_bytes();
-            let entry = LeafEntry::new(field.clone(), code);
+            let entry = LeafEntry::new(field, code);
             let raw_entry = Bytes::from(codec.encode(&PersistentValue::LeafEntry(entry)).unwrap());
-            if i < 3 {
-                left_syn.expand(&manifest, &field).unwrap();
-            } else {
-                right_syn.expand(&manifest, &field).unwrap();
-            }
             entries.push((rec_id, raw_entry));
         }
         let assign_left = [true, true, true, false, false];
-        let synopses = [left_syn.clone(), right_syn.clone()];
 
         {
             let mut raw = RecordingWriteTxn::default();
@@ -1626,15 +1577,6 @@ mod tests {
             seed_origin_centers(&mut raw, &manifest, &tree_key, &[pk(2)]);
             put_kv(
                 &mut raw,
-                &LogicalKey::Synopsis {
-                    index: id(1),
-                    tree_key: tree_key.clone(),
-                    partition: pk(2),
-                },
-                &PersistentValue::PartitionSynopsis(PartitionSynopsis::empty(&manifest)),
-            );
-            put_kv(
-                &mut raw,
                 &LogicalKey::MaintenanceHint {
                     index: id(1),
                     tree_key: tree_key.clone(),
@@ -1663,7 +1605,6 @@ mod tests {
                 entries: &entries,
                 assign_left: &assign_left,
                 routings: &routings,
-                target_synopses: Some(&synopses),
             };
             let mut txn = WriteLogicalTxn::for_index(raw, &manifest, limits, budget);
             let outcome = split_or_expose(
@@ -1825,19 +1766,6 @@ mod tests {
             put_kv(&mut raw, &key, &value);
         }
         seed_origin_centers(&mut raw, manifest, tree_key, &[pk(2), pk(3)]);
-        if manifest.has_synopsis() {
-            for part in [pk(2), pk(3)] {
-                put_kv(
-                    &mut raw,
-                    &LogicalKey::Synopsis {
-                        index: id(1),
-                        tree_key: tree_key.clone(),
-                        partition: part,
-                    },
-                    &PersistentValue::PartitionSynopsis(PartitionSynopsis::empty(manifest)),
-                );
-            }
-        }
         put_kv(
             &mut raw,
             &LogicalKey::MaintenanceHint {

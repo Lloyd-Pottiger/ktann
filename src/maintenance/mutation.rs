@@ -27,10 +27,10 @@
 //! - **Writes.** Immutable `VectorRecord`, `OpaquePayload`, and `LeafEntry`
 //!   bytes are pre-encoded once per operation in `PreparedRecord` and queued
 //!   via `put_raw_validated` without cloning or re-encoding across retries.
-//!   Commutative `LeafCounter` adds, `MaintenanceHint` puts, and Synopsis
-//!   expansions accumulate per leaf in `LeafAccumulator::flush_actionable` and
-//!   commit via `apply_final` in canonical key order, so concurrent batches
-//!   writing the same leaf do not conflict on its count.
+//!   Commutative `LeafCounter` adds and `MaintenanceHint` puts accumulate per
+//!   leaf in `LeafAccumulator::flush_actionable` and commit via `apply_final`
+//!   in canonical key order, so concurrent batches writing the same leaf do
+//!   not conflict on its count.
 //! - **Retry.** A definite backend abort or `NoReadyMergeTarget` discards every
 //!   route and replays the complete operation from a fresh snapshot under one
 //!   bounded contention policy (`writes::run_write_step`). A commit of unknown
@@ -168,8 +168,7 @@ async fn apply_all<T: WriteTxn>(
     // One combined snapshot read of ALL route validation keys
     // (`Header(target)`) and ALL remaining membership keys (`Record(id)` on
     // Insert-only batches, target `LeafCenter`, target and source
-    // `LeafCounter` and `Synopsis`, source `LeafEntry`, cross-leaf / delete
-    // source `Header`). The checked paths below then protect exactly
+    // `LeafCounter`, source `LeafEntry`, cross-leaf / delete source `Header`). The checked paths below then protect exactly
     // the keys their outcome depends on, served from `read_cache` without
     // another backend read.
     warm_combined(
@@ -444,15 +443,14 @@ async fn warm_combined<T: WriteTxn>(
     prefetch_timer: &mut metrics::MutationStageAccumulator,
 ) {
     let index = manifest.logical_index_id();
-    let has_synopsis = manifest.has_synopsis();
     let mut keys = Vec::with_capacity(mutations.len().saturating_mul(3));
 
     for (tree_key, _, routes) in routed_groups {
         routing::collect_write_validation_keys(manifest, tree_key, routes, &mut keys);
     }
 
-    // Leaves whose `LeafCounter` (and, for targets, `Synopsis`) the batch
-    // reads; sources also need their structural `Header` for the view.
+    // Leaves whose `LeafCounter` the batch reads; sources also need their
+    // structural `Header` for the view.
     let mut target_leaves: BTreeSet<(&TreeKey, PartitionKey)> = BTreeSet::new();
     let mut source_leaves: BTreeSet<(&TreeKey, PartitionKey)> = BTreeSet::new();
     for (position, mutation) in mutations.iter().enumerate() {
@@ -507,13 +505,6 @@ async fn warm_combined<T: WriteTxn>(
             tree_key: tree_key.clone(),
             partition,
         });
-        if has_synopsis {
-            keys.push(LogicalKey::Synopsis {
-                index,
-                tree_key: tree_key.clone(),
-                partition,
-            });
-        }
     }
     for &(tree_key, partition) in source_leaves.difference(&target_leaves) {
         keys.extend(topology::header_keys(index, tree_key, partition));
@@ -645,8 +636,6 @@ struct PreparedRecord {
     encoded_record: Bytes,
     encoded_payload: Option<Bytes>,
     leaf_fields: Box<[Value]>,
-    /// `leaf_fields` when the schema tracks synopses; empty otherwise.
-    synopsis_fields: Box<[Value]>,
 }
 
 impl PreparedRecord {
@@ -661,11 +650,6 @@ impl PreparedRecord {
             .payload()
             .map(|payload| codec.encode_opaque_payload_bytes(payload))
             .transpose()?;
-        let synopsis_fields = if manifest.has_synopsis() {
-            leaf_fields.clone()
-        } else {
-            Box::default()
-        };
         Ok(Self {
             id: record.id().clone(),
             tree_key,
@@ -673,7 +657,6 @@ impl PreparedRecord {
             encoded_record,
             encoded_payload,
             leaf_fields,
-            synopsis_fields,
         })
     }
 
@@ -689,7 +672,6 @@ impl PreparedRecord {
             encoded_record: &self.encoded_record,
             encoded_payload: self.encoded_payload.as_ref(),
             encoded_entry,
-            synopsis_fields: &self.synopsis_fields,
         }
     }
 }

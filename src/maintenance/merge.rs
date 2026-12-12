@@ -3,8 +3,8 @@
 //!
 //! Quiet undersized non-root `Ready` leaves (`level == 1`) attempt a
 //! 1-transaction atomic merge — retiring empty leaves or relocating all entries
-//! verbatim to snapshot-selected `Ready` targets, updating target Headers and
-//! Synopses, removing the incoming `ChildEntry` with one parent `ChildDelta`,
+//! verbatim to snapshot-selected `Ready` targets, updating target Leaf Counters,
+//! removing the incoming `ChildEntry` with one parent `ChildDelta`,
 //! and retiring the source in one write transaction whenever
 //! `Header(source).cache_epoch()` is unchanged, all targets remain `Ready`, and
 //! the mutation set fits the transaction admission budget. Concurrently mutated
@@ -345,8 +345,8 @@ async fn drain_observed<'b, B: Backend>(
     drop(read);
 
     // Cut the batch dynamically against actual distinct selected targets so
-    // String-synopsis merges with few targets keep large batches while dispersed
-    // targets stay strictly within AdmissionBudget and MAX_TXN_AFFECTED_BYTES.
+    // merges with few targets keep large batches while dispersed targets stay
+    // strictly within AdmissionBudget and MAX_TXN_AFFECTED_BYTES.
     let initial_cut = cost.cut_merge_prefix(&entry_charges, &targets)?;
     if initial_cut < targets.len() {
         targets.truncate(initial_cut);

@@ -17,8 +17,8 @@ use ktann::storage::backend::{Backend, WriteTxn};
 use ktann::storage::keys::{self, LogicalKey, TreeKey};
 use ktann::storage::topology::Fence;
 use ktann::storage::values::{
-    ChildEntry, IndexManifest, LeafEntry, PartitionCentroid, PartitionState, PartitionSynopsis,
-    PartitionTransition, PersistentValue, RecordLocation, ValueCodec, VectorRecord,
+    ChildEntry, IndexManifest, LeafEntry, PartitionCentroid, PartitionState, PartitionTransition,
+    PersistentValue, RecordLocation, ValueCodec, VectorRecord,
 };
 use ktann::storage::{MutationBuilder, WriteLogicalTxn, membership, topology, tree_manifest};
 
@@ -30,7 +30,6 @@ use crate::support::topology_probe::{
     backend, centroid_of, config, drive_split_to_completion, edge_of, header_of, hint_of,
     leaf_entry_of, location_of, make_runtime, put_entries, reachable_leaves, record, retry, rid,
     scan_child_entries, scan_leaf_entries, seed_records, stage_drained_branch, state_of,
-    synopsis_of,
 };
 use crate::support::{CommitFault, MemoryBackend, read_manifest};
 
@@ -212,7 +211,6 @@ async fn insert_one_record<T: WriteTxn>(
             encoded_record: &encoded_record,
             encoded_payload: None,
             encoded_entry: &encoded_entry,
-            synopsis_fields: entry.fields(),
         },
         target,
     )
@@ -279,7 +277,6 @@ async fn seed_completable_non_root_split(
         },
     )
     .await;
-    let index = manifest.logical_index_id();
     for target in [pk(4), pk(5)] {
         put_entries(
             &mut txn,
@@ -292,14 +289,6 @@ async fn seed_completable_non_root_split(
                     PartitionTransition::ReceivingSplit { source: pk(2) },
                 ),
                 k.centroid(target, 1.0),
-                vec![(
-                    LogicalKey::Synopsis {
-                        index,
-                        tree_key: key.clone(),
-                        partition: target,
-                    },
-                    PersistentValue::PartitionSynopsis(PartitionSynopsis::empty(manifest)),
-                )],
             ],
         )
         .await;
@@ -341,10 +330,6 @@ async fn completion_uses_range_clear() {
         assert_eq!(state_of(&backend, &manifest, &key, left_leaf).await, None);
         assert_eq!(
             centroid_of(&backend, &manifest, &key, left_leaf).await,
-            None
-        );
-        assert_eq!(
-            synopsis_of(&backend, &manifest, &key, left_leaf).await,
             None
         );
         assert!(
@@ -432,7 +417,7 @@ async fn root_internal_split_moves_child_entries_and_rises_one_level() {
     }
 
     // The root is an internal partition above the maximum: its split moves
-    // Child Entries — no Record Location or Synopsis work — and converts
+    // Child Entries — no Record Location work — and converts
     // Partition Key 1 in place to level 3.
     complete_split_via_advance(&backend, &manifest, &key, pk(1)).await;
     let root_header = header_of(&backend, &manifest, &key, pk(1))
@@ -559,7 +544,7 @@ async fn non_root_internal_split_moves_child_entries() {
     );
 
     // Drain: Child Entries move to the nearer persisted centroid with no
-    // Record Location, Vector Record, or Synopsis work.
+    // Record Location or Vector Record work.
     drain_to_zero(&backend, &manifest, &key, pk(2)).await;
     let left_children: Vec<PartitionKey> = scan_child_entries(&backend, &manifest, &key, left)
         .await
@@ -1361,8 +1346,7 @@ async fn drain_moves_bounded_batches_and_refreshes_target_authority() {
     }
 
     // During ReceivingSplit, drained entries advance each target's Leaf
-    // Counter (one epoch per moved entry) and widen its Synopsis.
-    let mut expected_synopses = BTreeMap::new();
+    // Counter (one epoch per moved entry).
     let mut expected_counts = BTreeMap::new();
     for target in [pk(2), pk(3)] {
         let entries = scan_leaf_entries(&backend, &manifest, &key, target).await;
@@ -1379,17 +1363,7 @@ async fn drain_moves_bounded_batches_and_refreshes_target_authority() {
             u64::from(header.entry_count()),
             "one epoch bump per moved entry"
         );
-        let mut expected = PartitionSynopsis::empty(&manifest);
-        for (_, entry) in &entries {
-            expected.expand(&manifest, entry.fields()).expect("expand");
-        }
-        assert_eq!(
-            synopsis_of(&backend, &manifest, &key, target).await,
-            Some(expected.clone()),
-            "the target synopsis is exactly the moved entries' expansion"
-        );
         expected_counts.insert(target, entries.len());
-        expected_synopses.insert(target, expected);
     }
 
     let completion = split::complete_split(&backend, &manifest, &key, pk(1), &retry())
@@ -1400,11 +1374,10 @@ async fn drain_moves_bounded_batches_and_refreshes_target_authority() {
         topology::FinalizeOutcome::Finalized { .. }
     ));
 
-    // Root conversion deletes the obsolete leaf root Synopsis and Leaf
-    // Counter, installs target Child Entries matching persisted centroids,
-    // promotes both targets' structure without touching their counters, and
-    // deletes the transient Centroid keys.
-    assert_eq!(synopsis_of(&backend, &manifest, &key, pk(1)).await, None);
+    // Root conversion deletes the obsolete leaf root Leaf Counter, installs
+    // target Child Entries matching persisted centroids, promotes both
+    // targets' structure without touching their counters, and deletes the
+    // transient Centroid keys.
     for target in [pk(2), pk(3)] {
         let count = expected_counts[&target];
         let header = header_of(&backend, &manifest, &key, target)
@@ -1413,10 +1386,6 @@ async fn drain_moves_bounded_batches_and_refreshes_target_authority() {
         assert_eq!(header.state(), PartitionState::Ready);
         assert_eq!(header.entry_count() as usize, count);
         assert_eq!(header.cache_epoch(), count as u64);
-        assert_eq!(
-            synopsis_of(&backend, &manifest, &key, target).await,
-            Some(expected_synopses[&target].clone())
-        );
         assert_eq!(
             centroid_of(&backend, &manifest, &key, target).await,
             None,
@@ -1695,7 +1664,7 @@ async fn independent_capacities_govern_online_leaf_and_internal_splits() {
 
 /// Foreground inserts into a level-1 `ReceivingSplit` target and concurrent
 /// split-drain batches targeting the same leaf must not conflict on the target
-/// Header or Synopsis: both transactions commit cleanly when open concurrently.
+/// Header: both transactions commit cleanly when open concurrently.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn concurrent_foreground_insert_and_split_drain_commit_without_conflict() {
     let backend = backend();
@@ -1703,9 +1672,8 @@ async fn concurrent_foreground_insert_and_split_drain_commit_without_conflict() 
     let mut records = seed_records(&index, 1, 6).await;
     expose_split_targets(&backend, &manifest, &key, pk(1)).await;
 
-    // Read a sample vector and its non-Tree-Key fields before opening the
-    // drain transaction.
-    let (sample_vec, sample_fields) = {
+    // Read a sample vector before opening the drain transaction.
+    let sample_vec = {
         let mut read = read_txn(&backend, &manifest).await;
         let record = match read
             .get(LogicalKey::Record {
@@ -1718,30 +1686,8 @@ async fn concurrent_foreground_insert_and_split_drain_commit_without_conflict() 
             Some(PersistentValue::VectorRecord(record)) => record,
             other => panic!("expected vector record, got {other:?}"),
         };
-        (record.vector().to_vec(), record.fields()[1..].to_vec())
+        record.vector().to_vec()
     };
-
-    // The target Synopsis already covers both entries' fields, so neither
-    // commit expands it; what remains shared is the target's Leaf Counter,
-    // which both update commutatively.
-    {
-        let mut synopsis = PartitionSynopsis::empty(&manifest);
-        for fields in [&sample_fields[..], &[Value::I64(99)][..]] {
-            synopsis.expand(&manifest, fields).expect("expand synopsis");
-        }
-        let mut txn = write_txn(&backend, &manifest).await;
-        txn.put(
-            LogicalKey::Synopsis {
-                index: manifest.logical_index_id(),
-                tree_key: key.clone(),
-                partition: pk(2),
-            },
-            PersistentValue::PartitionSynopsis(synopsis),
-        )
-        .await
-        .expect("seed covering synopsis");
-        txn.commit().await.expect("commit synopsis");
-    }
 
     // Open a drain transaction moving record 0 from pk(1) to pk(2).
     let mut drain_txn = write_txn(&backend, &manifest).await;
@@ -2152,28 +2098,11 @@ async fn atomic_leaf_split_root_and_non_root_commit_in_one_write_txn() {
                     .await
                     .is_none()
             );
-            let syn = synopsis_of(&backend, &manifest, &key, target)
-                .await
-                .expect("exact target synopsis");
-            let leaf_entries = scan_leaf_entries(&backend, &manifest, &key, target).await;
-            let min_tag = leaf_entries
-                .iter()
-                .map(|(_, e)| match e.fields()[0] {
-                    Value::I64(v) => v,
-                    _ => panic!("expected i64"),
-                })
-                .min()
-                .unwrap();
-            let max_tag = leaf_entries
-                .iter()
-                .map(|(_, e)| match e.fields()[0] {
-                    Value::I64(v) => v,
-                    _ => panic!("expected i64"),
-                })
-                .max()
-                .unwrap();
-            assert_eq!(syn.fields()[0].minimum(), Some(Value::I64(min_tag)));
-            assert_eq!(syn.fields()[0].maximum(), Some(Value::I64(max_tag)));
+            assert!(
+                !scan_leaf_entries(&backend, &manifest, &key, target)
+                    .await
+                    .is_empty()
+            );
         }
         assert_verify_clean(&index).await;
 

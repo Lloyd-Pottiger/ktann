@@ -3,10 +3,10 @@
 //! Entries are isolated into four intrusive queues:
 //! - [`QueueKind::Internal`]: internal routing bodies and HNSW graphs, evicted
 //!   only after every lower-priority queue has no unprotected victim.
-//! - [`QueueKind::Small`] / [`QueueKind::Main`]: `Leaf` bodies and persisted
-//!   `Synopsis` entries managed by S3-FIFO with per-shard ghost history.
+//! - [`QueueKind::Small`] / [`QueueKind::Main`]: `Leaf` bodies managed by
+//!   S3-FIFO with per-shard ghost history.
 //! - [`QueueKind::Record`]: validated canonical `f32` rerank vectors using only
-//!   residual capacity left after `Internal`, `Leaf`, and `Synopsis` entries,
+//!   residual capacity left after `Internal` and `Leaf` entries,
 //!   evicted first via 2-bit second-chance and gated by a lock-free
 //!   two-generation doorkeeper once capacity is full so one-hit rerank misses
 //!   never trigger 16-shard write-lock storms or pollute `Small`/`ghost_set`.
@@ -23,7 +23,6 @@ use crate::api::{LogicalIndexId, PartitionKey};
 use crate::observe::labels::{CacheInstallResult, CacheLookupResult};
 use crate::observe::metrics;
 use crate::storage::keys::TreeKey;
-use crate::storage::values::PartitionSynopsis;
 
 use super::internal::{BodyEntries, CachedBody};
 
@@ -75,16 +74,14 @@ pub(crate) enum PartitionKind {
     Leaf = 0,
     /// A partition above level one holding Child Entries (or an attached graph).
     Internal = 1,
-    /// A persisted `PartitionSynopsis` for a non-draining leaf partition.
-    Synopsis = 2,
     /// Validated canonical `f32` vector for one `VectorRecord` belonging to a
     /// leaf epoch.
-    Record = 3,
+    Record = 2,
 }
 
 impl PartitionKind {
     /// All [`PartitionKind`] variants in discriminant order.
-    pub(crate) const ALL: [Self; 4] = [Self::Leaf, Self::Internal, Self::Synopsis, Self::Record];
+    pub(crate) const ALL: [Self; 3] = [Self::Leaf, Self::Internal, Self::Record];
 
     /// Derives the body kind from the snapshot Header level; leaves are level
     /// one.
@@ -124,8 +121,8 @@ pub(crate) struct CacheKeyRef<'a> {
 }
 
 impl<'a> CacheKeyRef<'a> {
-    /// Creates a borrowed cache key for a partition body or synopsis without
-    /// cloning `tree_key`.
+    /// Creates a borrowed cache key for a partition body without cloning
+    /// `tree_key`.
     #[must_use]
     pub(crate) const fn new(
         index: LogicalIndexId,
@@ -190,8 +187,8 @@ impl<'a> CacheKeyRef<'a> {
 /// [`PartitionKind::Record`]).
 ///
 /// The kind is part of the key, so a partition whose level changed can never
-/// serve a body of the wrong kind, and synopses or record vectors never collide
-/// with bodies.
+/// serve a body of the wrong kind, and record vectors never collide with
+/// bodies.
 #[derive(Clone, Eq, PartialEq)]
 pub(crate) struct CacheKey {
     index: LogicalIndexId,
@@ -202,7 +199,7 @@ pub(crate) struct CacheKey {
 }
 
 impl CacheKey {
-    /// Creates the cache key for one partition body or synopsis.
+    /// Creates the cache key for one partition body.
     #[must_use]
     pub(crate) const fn new(
         index: LogicalIndexId,
@@ -458,16 +455,6 @@ impl RecordDoorkeeper {
     }
 }
 
-/// One snapshot-validated persisted `PartitionSynopsis` ready for batch
-/// installation into [`PartitionCache`].
-pub(crate) struct CachedSynopsisInstall {
-    pub(crate) index: LogicalIndexId,
-    pub(crate) tree_key: TreeKey,
-    pub(crate) partition: PartitionKey,
-    pub(crate) epoch: u64,
-    pub(crate) synopsis: Arc<PartitionSynopsis>,
-}
-
 /// One snapshot-validated canonical `f32` vector from a leaf, ready for
 /// batch installation into [`PartitionCache`].
 ///
@@ -490,9 +477,8 @@ const fn slot_envelope_bytes(tree_key_bytes: usize, record_id_bytes: usize) -> u
         .saturating_add(record_id_bytes as u64)
 }
 
-/// Accounted byte footprint of one cached partition body or persisted synopsis
-/// entry, covering its decoded heap bytes, owned Tree Key bytes, and slot
-/// envelope.
+/// Accounted byte footprint of one cached partition body entry, covering its
+/// decoded heap bytes, owned Tree Key bytes, and slot envelope.
 #[inline]
 pub(crate) const fn body_entry_bytes(tree_key_bytes: usize, body_bytes: u64) -> u64 {
     slot_envelope_bytes(tree_key_bytes, 0).saturating_add(body_bytes)
@@ -516,7 +502,6 @@ pub(crate) const fn record_entry_bytes(
 /// `BodyEntries`.
 enum CachePayload {
     Body(Arc<CachedBody>),
-    Synopsis(Arc<PartitionSynopsis>),
     Record(Arc<[f32]>),
 }
 
@@ -525,14 +510,6 @@ impl CachePayload {
     fn as_body(&self) -> Option<Arc<CachedBody>> {
         match self {
             Self::Body(body) => Some(Arc::clone(body)),
-            _ => None,
-        }
-    }
-
-    #[inline]
-    fn as_synopsis(&self) -> Option<Arc<PartitionSynopsis>> {
-        match self {
-            Self::Synopsis(syn) => Some(Arc::clone(syn)),
             _ => None,
         }
     }
@@ -552,8 +529,7 @@ impl CachePayload {
 struct ShardLock(RwLock<CacheShard>);
 
 /// A byte-bounded, 16-way sharded, runtime-owned shared cache of decoded
-/// partition search bodies, persisted Partition Synopses, and canonical record
-/// vectors.
+/// partition search bodies and canonical record vectors.
 ///
 /// Shards share one global `capacity_bytes`, `total_bytes`, and per-queue byte
 /// counters (`Small`, `Main`, `Internal`, `Record`), so a single large
@@ -561,8 +537,8 @@ struct ShardLock(RwLock<CacheShard>);
 /// per-shard cap and S3-FIFO admission and eviction use consistent global queue
 /// accounting across all shards. Each shard runs O(1) S3-FIFO over intrusive
 /// doubly linked queues, an intrusive XXH3 hash table (zero SipHash or vtable
-/// dispatch), and compact `u64` ghost-history digests reserved for `Leaf` and
-/// `Synopsis` entries.
+/// dispatch), and compact `u64` ghost-history digests reserved for `Leaf`
+/// entries.
 pub(crate) struct PartitionCache {
     capacity_bytes: u64,
     total_bytes: AtomicU64,
@@ -610,8 +586,8 @@ struct CacheShard {
     arena: Vec<ArenaSlot>,
     free_head: u32,
     queues: [IntrusiveQueue; 4],
-    /// Recent small-queue eviction history (`Leaf`/`Synopsis` only) as compact
-    /// 64-bit XXH3 key digests.
+    /// Recent small-queue eviction history (`Leaf` only) as compact 64-bit XXH3
+    /// key digests.
     ghost_set: HashSet<u64, BuildHasherDefault<PassThroughHasher>>,
     ghost_order: VecDeque<u64>,
 }
@@ -706,9 +682,8 @@ fn pack_key_bytes(tree_key: &[u8], record_id: &[u8]) -> Option<(Box<[u8]>, u16)>
     Some((bytes, tree_len))
 }
 
-/// Distinguishes probationary leaf/synopsis entries, graduated leaf/synopsis
-/// entries, dedicated internal routing entries, and residual-capacity record
-/// vectors.
+/// Distinguishes probationary leaf entries, graduated leaf entries, dedicated
+/// internal routing entries, and residual-capacity record vectors.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u8)]
 enum QueueKind {
@@ -949,17 +924,16 @@ impl ProtectedSet {
 
 /// Queue selection tier for one shard eviction step.
 ///
-/// Eviction drains `Record` entries first, then non-internal S3-FIFO leaf and
-/// synopsis queues (`Small` and `Main`), and touches `Internal` routing entries
-/// only when no unprotected lower-tier victim exists.
+/// Eviction drains `Record` entries first, then non-internal S3-FIFO leaf
+/// queues (`Small` and `Main`), and touches `Internal` routing entries only
+/// when no unprotected lower-tier victim exists.
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum EvictTier {
-    /// Drain the residual-capacity `Record` queue before touching leaves or
-    /// synopses.
+    /// Drain the residual-capacity `Record` queue before touching leaves.
     Record,
-    /// Drain only the globally preferred leaf/synopsis S3-FIFO queue.
+    /// Drain only the globally preferred leaf S3-FIFO queue.
     PrimaryNonInternal,
-    /// Drain either leaf/synopsis queue (`Small` or `Main`, preferred first).
+    /// Drain either leaf queue (`Small` or `Main`, preferred first).
     AnyNonInternal,
     /// Drain the `Internal` queue once lower-tier queues have no victim.
     Internal,
@@ -998,8 +972,8 @@ fn emit_oversized_metrics(kinds: impl IntoIterator<Item = PartitionKind>) {
 }
 
 impl PartitionCache {
-    /// Creates a cache holding at most `capacity_bytes` of decoded bodies,
-    /// synopses, and record vectors across all shards combined.
+    /// Creates a cache holding at most `capacity_bytes` of decoded bodies and
+    /// record vectors across all shards combined.
     ///
     /// A zero capacity disables caching: lookups and installs skip locking and
     /// hashing completely.
@@ -1027,8 +1001,7 @@ impl PartitionCache {
         self.queue_bytes[kind as usize].load(Ordering::Acquire)
     }
 
-    /// Globally accounted bytes held by non-record entries (`Internal` + `Leaf`
-    /// + `Synopsis`).
+    /// Globally accounted bytes held by non-record entries (`Internal` + `Leaf`).
     #[inline]
     fn non_record_bytes(&self) -> u64 {
         self.queue_bytes(QueueKind::Internal)
@@ -1045,7 +1018,7 @@ impl PartitionCache {
     }
 
     /// Computes unprotected bytes remaining in `Small` and `Main` alongside
-    /// whether leaf/synopsis eviction should prefer `Small` over `Main`.
+    /// whether leaf eviction should prefer `Small` over `Main`.
     #[inline]
     fn leaf_evict_state(
         &self,
@@ -1171,86 +1144,6 @@ impl PartitionCache {
         );
     }
 
-    /// Reports which `(tree_key, partition)` pairs currently have a cached
-    /// `PartitionSynopsis` entry, without recording lookup metrics or cloning
-    /// payloads. Traversal uses this hint before issuing `batch_get_raw` so
-    /// likely-warm leaves fetch only `Header` while cold leaves keep
-    /// `(Header, Synopsis)` adjacent for FDB consecutive-key coalescing.
-    #[must_use]
-    pub(crate) fn has_synopsis_batch(
-        &self,
-        index: LogicalIndexId,
-        requests: &[(&TreeKey, PartitionKey)],
-    ) -> Vec<bool> {
-        let len = requests.len();
-        let mut out = vec![false; len];
-        if len == 0 || self.capacity_bytes == 0 {
-            return out;
-        }
-        let key_at = |i: usize| {
-            let (tree_key, partition) = requests[i];
-            CacheKeyRef::new(index, tree_key, partition, PartitionKind::Synopsis)
-        };
-        for_each_shard_group(
-            len,
-            &mut (),
-            |_, i| Some(key_at(i).hash_u64()),
-            |_, s, group| {
-                let shard = self.read_shard(s);
-                for (idx, hash) in group {
-                    out[idx] = shard.find_slot(hash, key_at(idx)).is_some();
-                }
-            },
-        );
-        out
-    }
-
-    /// Looks up a batch of epoch-validated persisted `PartitionSynopsis` values.
-    ///
-    /// Callers MUST supply each leaf's snapshot `PartitionHeader::cache_epoch()`
-    /// (its Leaf Counter epoch), which advances with every Synopsis expansion.
-    #[must_use]
-    pub(crate) fn peek_synopsis_batch(
-        &self,
-        index: LogicalIndexId,
-        requests: &[(&TreeKey, PartitionKey, u64)],
-    ) -> Vec<Option<Arc<PartitionSynopsis>>> {
-        self.lookup_payload_batch(
-            requests.len(),
-            |i| {
-                let (tree_key, partition, epoch) = requests[i];
-                (
-                    CacheKeyRef::new(index, tree_key, partition, PartitionKind::Synopsis),
-                    epoch,
-                )
-            },
-            CachePayload::as_synopsis,
-        )
-    }
-
-    /// Publishes a batch of persisted `PartitionSynopsis` entries validated
-    /// against their snapshot Header epochs.
-    pub(crate) fn install_synopsis_batch(&self, items: Vec<CachedSynopsisInstall>) {
-        self.install_payload_batch(
-            items.into_iter().map(|item| {
-                let bytes =
-                    body_entry_bytes(item.tree_key.as_bytes().len(), item.synopsis.heap_bytes());
-                InstallItem {
-                    key: CacheKey::new(
-                        item.index,
-                        item.tree_key,
-                        item.partition,
-                        PartitionKind::Synopsis,
-                    ),
-                    epoch: item.epoch,
-                    bytes,
-                    payload: CachePayload::Synopsis(item.synopsis),
-                }
-            }),
-            false,
-        );
-    }
-
     /// Looks up a batch of epoch-validated canonical `f32` `VectorRecord`
     /// vectors for leaf candidates, locking each touched shard at most once
     /// and emitting batched `ktann.cache.lookup{level="record", ...}` metrics.
@@ -1296,8 +1189,8 @@ impl PartitionCache {
     /// Lock-free pre-decode admission gate for one `PartitionKind::Record` miss.
     ///
     /// Rejects immediately (without touching the doorkeeper or allocating an
-    /// `Arc<[f32]>`) when non-record entries (`Internal` + `Leaf` + `Synopsis`)
-    /// already leave no residual capacity for this record. Otherwise marks the
+    /// `Arc<[f32]>`) when non-record entries (`Internal` + `Leaf`) already
+    /// leave no residual capacity for this record. Otherwise marks the
     /// lock-free doorkeeper and admits on 1st touch while `total_bytes +
     /// pending_bytes + estimated_bytes <= capacity_bytes`, requiring a 2nd
     /// touch once capacity is full so 1-hit rerank misses pay zero heap
@@ -2263,12 +2156,12 @@ impl CacheShard {
         // Internal routing bodies and graphs enter `Internal` so lower-tier
         // churn evicts `Record` and `Small`/`Main` first. Records enter
         // `Record` so they only consume residual capacity and never pollute
-        // `Small` or `ghost_set`. Ghost hits and large leaves/synopses enter
-        // `Main`; ordinary leaves and synopses enter `Small`.
+        // `Small` or `ghost_set`. Ghost hits and large leaves enter `Main`;
+        // ordinary leaves enter `Small`.
         let queue = match key.kind {
             PartitionKind::Internal => QueueKind::Internal,
             PartitionKind::Record => QueueKind::Record,
-            PartitionKind::Leaf | PartitionKind::Synopsis => {
+            PartitionKind::Leaf => {
                 if self.ghost_set.contains(&hash) || bytes > small_target_bytes {
                     QueueKind::Main
                 } else {
@@ -2394,7 +2287,7 @@ impl CacheShard {
     }
 
     /// Remembers a compact 64-bit key digest evicted from the small queue,
-    /// bounded relative to the shard's live leaf/synopsis count.
+    /// bounded relative to the shard's live leaf count.
     fn ghost_insert(&mut self, hash: u64) {
         if self.ghost_set.insert(hash) {
             self.ghost_order.push_back(hash);
@@ -2444,7 +2337,7 @@ impl CacheShard {
                 match slot.flags.kind() {
                     PartitionKind::Internal => assert_eq!(kind, QueueKind::Internal),
                     PartitionKind::Record => assert_eq!(kind, QueueKind::Record),
-                    PartitionKind::Leaf | PartitionKind::Synopsis => {
+                    PartitionKind::Leaf => {
                         assert!(matches!(kind, QueueKind::Small | QueueKind::Main));
                     }
                 }

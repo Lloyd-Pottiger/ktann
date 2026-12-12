@@ -7,17 +7,16 @@ use ktann::storage::keys::{LogicalKey, TreeKey};
 use ktann::storage::membership::{self, LeafAccumulator, PreparedWrite, WriteSinks};
 use ktann::storage::values::{
     ChildEntry, IndexLifecycle, IndexManifest, LeafEntry, OpaquePayload, PartitionHeader,
-    PartitionSynopsis, PartitionTransition, PersistentValue, RecordLocation, ValueCodec,
-    VectorRecord,
+    PartitionTransition, PersistentValue, RecordLocation, ValueCodec, VectorRecord,
 };
 use ktann::storage::{MutationBuilder, RecordGroupRead, WriteLogicalTxn};
 
 use crate::support::MemoryBackend;
 use crate::support::builders::{create_committed_tree, id, pk, read_txn, tree_key, write_txn};
-use crate::support::topology_probe::{header_of, leaf_entry_of, synopsis_of};
+use crate::support::topology_probe::{header_of, leaf_entry_of};
 
 /// A one-dimensional L2 index with one Tree Key field (`k`) and one non-Tree-Key
-/// field (`a`) so Partition Synopsis monotonicity and expansion are exercised.
+/// field (`a`) so Leaf Entry filter-field storage and exact membership are exercised.
 fn manifest() -> IndexManifest {
     let config = IndexConfig::new(1, Metric::L2)
         .expect("valid config")
@@ -57,7 +56,7 @@ fn payload(tag: &'static [u8]) -> OpaquePayload {
 
 /// Seeds the grown root shape: internal root PK 1 at level 2 with leaf
 /// children PK 2 (centroid 0.0) and PK 3 (centroid 10.0), each with its Header
-/// and empty Synopsis installed.
+/// installed.
 async fn seed_grown_root(backend: &MemoryBackend, manifest: &IndexManifest, key: &TreeKey) {
     create_committed_tree(backend, manifest, key).await;
     let mut txn = write_txn(backend, manifest).await;
@@ -89,16 +88,6 @@ async fn seed_grown_root(backend: &MemoryBackend, manifest: &IndexManifest, key:
         )
         .await
         .expect("child edge");
-        txn.put(
-            LogicalKey::Synopsis {
-                index: id(7),
-                tree_key: key.clone(),
-                partition,
-            },
-            PersistentValue::PartitionSynopsis(PartitionSynopsis::empty(manifest)),
-        )
-        .await
-        .expect("leaf synopsis");
     }
     txn.commit().await.expect("commit grown root");
 }
@@ -139,7 +128,6 @@ async fn insert_one<T: ktann::storage::backend::WriteTxn>(
             encoded_record: &encoded_record,
             encoded_payload: encoded_payload.as_ref(),
             encoded_entry: &encoded_entry,
-            synopsis_fields: entry.fields(),
         },
         target,
     )
@@ -207,7 +195,6 @@ async fn replace_one<T: ktann::storage::backend::WriteTxn>(
             encoded_record: &encoded_record,
             encoded_payload: encoded_payload.as_ref(),
             encoded_entry: &encoded_entry,
-            synopsis_fields: entry.fields(),
         },
         expected,
         target,
@@ -409,7 +396,6 @@ async fn cross_leaf_and_cross_tree_moves_retarget_membership_and_counts() {
         &entry(5),
     )
     .await;
-    let source_synopsis_before = synopsis_of(&backend, &manifest, &key, pk(2)).await.unwrap();
 
     // A same-tree cross-leaf move from PK 2 to PK 3.
     let mut txn = write_txn(&backend, &manifest).await;
@@ -456,16 +442,6 @@ async fn cross_leaf_and_cross_tree_moves_retarget_membership_and_counts() {
         read_entry_at(&backend, &manifest, &target, &rid(1)).await,
         Some(entry(5))
     );
-
-    // Synopses are monotone: the source keeps its historical state
-    // byte-identical while the target expands with the moved projection.
-    assert_eq!(
-        synopsis_of(&backend, &manifest, &key, pk(2)).await.unwrap(),
-        source_synopsis_before
-    );
-    let target_synopsis = synopsis_of(&backend, &manifest, &key, pk(3)).await.unwrap();
-    assert_eq!(target_synopsis.fields()[0].minimum(), Some(Value::I64(5)));
-    assert_eq!(target_synopsis.fields()[0].maximum(), Some(Value::I64(5)));
 
     // A cross-tree move carries a second record from the first tree's PK 2
     // leaf (now empty) into the second tree's root.
@@ -524,14 +500,6 @@ async fn cross_leaf_and_cross_tree_moves_retarget_membership_and_counts() {
     assert_eq!(
         read_entry_at(&backend, &manifest, &other_target, &rid(2)).await,
         Some(entry(3))
-    );
-    assert_eq!(
-        synopsis_of(&backend, &manifest, &other, pk(1))
-            .await
-            .unwrap()
-            .fields()[0]
-            .minimum(),
-        Some(Value::I64(3))
     );
 
     // The first move's membership is undisturbed by the cross-tree move.
@@ -619,15 +587,67 @@ async fn rollback_discards_the_whole_mutation() {
     );
 }
 
+/// Concurrent foreground inserts with strictly increasing monotonic
+/// non-Tree-Key fields into the same leaf must commit with zero conflicts
+/// because no mutable per-leaf Synopsis exists and Leaf Counter updates
+/// commute.
 #[tokio::test]
-async fn concurrent_leaf_mutations_conflict_and_retry_cleanly() {
+async fn concurrent_monotonic_field_inserts_into_same_leaf_commit_without_conflict() {
     let backend = MemoryBackend::new();
     let manifest = manifest();
     let key = tree_key(1);
     create_committed_tree(&backend, &manifest, &key).await;
     let target = location(&key, 1);
 
-    // Both transactions expand, and so protect, the same leaf Synopsis.
+    let mut txns = Vec::new();
+    for seq in 1_u8..=4 {
+        let mut txn = write_txn(&backend, &manifest).await;
+        let mut deferred = txn.mutations();
+        insert_one(
+            &mut txn,
+            &manifest,
+            &mut deferred,
+            &rid(seq),
+            &record(i64::from(seq) * 1_000),
+            None,
+            &target,
+            &entry(i64::from(seq) * 1_000),
+        )
+        .await
+        .expect("stage monotonic insert");
+        txns.push((txn, deferred));
+    }
+
+    for (mut txn, deferred) in txns {
+        txn.apply(deferred).await.expect("apply deferred");
+        txn.commit()
+            .await
+            .expect("monotonic insert into same leaf must not conflict");
+    }
+
+    for seq in 1_u8..=4 {
+        assert!(
+            read_group(&backend, &manifest, rid(seq), false)
+                .await
+                .is_some(),
+            "record {seq} must be committed"
+        );
+    }
+    assert_eq!(
+        header_of(&backend, &manifest, &key, pk(1)).await.unwrap(),
+        PartitionHeader::new(1, 4, 4, None, PartitionTransition::Ready).expect("header")
+    );
+}
+
+#[tokio::test]
+async fn concurrent_same_record_id_inserts_conflict_and_retry_cleanly() {
+    let backend = MemoryBackend::new();
+    let manifest = manifest();
+    let key = tree_key(1);
+    create_committed_tree(&backend, &manifest, &key).await;
+    let target = location(&key, 1);
+
+    // Both transactions write the same RecordId, conflicting on its Location.
     let mut first = write_txn(&backend, &manifest).await;
     let mut first_deferred = first.mutations();
     insert_one(
@@ -648,7 +668,7 @@ async fn concurrent_leaf_mutations_conflict_and_retry_cleanly() {
         &mut second,
         &manifest,
         &mut second_deferred,
-        &rid(2),
+        &rid(1),
         &record(2),
         None,
         &target,
@@ -660,47 +680,26 @@ async fn concurrent_leaf_mutations_conflict_and_retry_cleanly() {
     first.apply(first_deferred).await.expect("apply deferred");
     first.commit().await.expect("first commit wins");
     second.apply(second_deferred).await.expect("apply deferred");
-    let error = second.commit().await.expect_err("synopsis conflict");
+    let error = second
+        .commit()
+        .await
+        .expect_err("same record id location conflict");
     assert_eq!(error.kind(), ErrorKind::RetryableAbort);
 
     // Exactly the winner's membership is committed, with the exact count.
-    assert!(
-        read_group(&backend, &manifest, rid(1), false)
-            .await
-            .is_some()
-    );
-    assert_eq!(read_group(&backend, &manifest, rid(2), false).await, None);
+    let group = read_group(&backend, &manifest, rid(1), false)
+        .await
+        .expect("winner committed");
+    assert_eq!(group.record(), &record(1));
     assert_eq!(
         header_of(&backend, &manifest, &key, pk(1)).await.unwrap(),
         PartitionHeader::new(1, 1, 1, None, PartitionTransition::Ready).expect("header")
     );
-
-    // The retried attempt observes the winner and commits cleanly.
-    let mut retry = write_txn(&backend, &manifest).await;
-    let mut deferred = retry.mutations();
-    insert_one(
-        &mut retry,
-        &manifest,
-        &mut deferred,
-        &rid(2),
-        &record(2),
-        None,
-        &target,
-        &entry(2),
-    )
-    .await
-    .expect("retried insert");
-    retry.apply(deferred).await.expect("apply deferred");
-    retry.commit().await.expect("retry commits");
-    assert_eq!(
-        header_of(&backend, &manifest, &key, pk(1)).await.unwrap(),
-        PartitionHeader::new(1, 2, 2, None, PartitionTransition::Ready).expect("header")
-    );
 }
 
-/// Concurrent inserts into one leaf whose Synopsis already covers them commit
-/// without conflict, and the leaf they jointly push past its Split Threshold
-/// carries a Maintenance Hint although neither snapshot observed the crossing.
+/// Concurrent inserts into one leaf commit without conflict, and the leaf they
+/// jointly push past its Split Threshold carries a Maintenance Hint although
+/// neither snapshot observed the crossing.
 #[tokio::test]
 async fn concurrent_inserts_commute_and_mark_an_unobserved_crossing() {
     let backend = MemoryBackend::new();

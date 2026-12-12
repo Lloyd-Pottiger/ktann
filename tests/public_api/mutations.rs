@@ -15,7 +15,7 @@ use ktann::storage::backend::{AdmissionBudget, Backend};
 use ktann::storage::keys::{LogicalKey, TreeKey};
 use ktann::storage::values::{
     ChildDelta, ChildEntry, IndexLifecycle, IndexManifest, LeafCenterValue, PartitionHeader,
-    PartitionSynopsis, PartitionTransition, PersistentValue, StoredHeader,
+    PartitionTransition, PersistentValue, StoredHeader,
 };
 use ktann::storage::{WriteLogicalTxn, tree_manifest};
 use tokio_util::sync::CancellationToken;
@@ -527,22 +527,6 @@ fn header_entry(
     )
 }
 
-/// One partition's empty Synopsis seed entry.
-fn synopsis_entry(
-    manifest: &IndexManifest,
-    tree_key: &TreeKey,
-    partition: PartitionKey,
-) -> (LogicalKey, PersistentValue) {
-    (
-        LogicalKey::Synopsis {
-            index: manifest.logical_index_id(),
-            tree_key: tree_key.clone(),
-            partition,
-        },
-        PersistentValue::PartitionSynopsis(PartitionSynopsis::empty(manifest)),
-    )
-}
-
 /// One Child Entry seed edge from `parent` to `child`.
 fn edge_entry(
     index: LogicalIndexId,
@@ -621,7 +605,7 @@ async fn stage_leaf_center<T: ktann::storage::backend::WriteTxn>(
 
 /// Seeds the grown root shape for `bucket`: root PK 1 at level 2 with leaf
 /// children PK 2 (centroid 0.0) and PK 3 (centroid 10.0), each with its Header
-/// and empty Synopsis installed.
+/// and `LeafCenter` installed.
 async fn seed_grown_tree(backend: &MemoryBackend, manifest: &IndexManifest, bucket: i64) {
     let key = tree_key(bucket);
     let index = manifest.logical_index_id();
@@ -651,12 +635,6 @@ async fn seed_grown_tree(backend: &MemoryBackend, manifest: &IndexManifest, buck
         stage_leaf_center(&mut txn, manifest, &key, &value).await;
         put_seed(&mut txn, key, value).await;
     }
-    if manifest.has_synopsis() {
-        for partition in [pk(2), pk(3)] {
-            let (k, v) = synopsis_entry(manifest, &key, partition);
-            txn.put(k, v).await.expect("seed synopsis");
-        }
-    }
     txn.commit().await.expect("commit topology");
 }
 
@@ -684,11 +662,6 @@ async fn deepen_tree(backend: &MemoryBackend, manifest: &IndexManifest, bucket: 
         edge_entry(index, &key, pk(3), pk(6), 10.0),
         edge_entry(index, &key, pk(3), pk(7), 11.0),
     ]);
-    if manifest.has_synopsis() {
-        for partition in [pk(4), pk(5), pk(6), pk(7)] {
-            entries.push(synopsis_entry(manifest, &key, partition));
-        }
-    }
     populate_internal_digests(&mut entries);
     seed_topology(backend, manifest, entries).await;
     sync_internal_digests(backend, manifest, &key, &[pk(1)]).await;
@@ -730,9 +703,6 @@ async fn widen_tree(backend: &MemoryBackend, manifest: &IndexManifest, bucket: i
     for i in 0..=8_u64 {
         for leaf in [pk(1_000 + i), pk(2_000 + i)] {
             entries.extend(header_entry(index, &key, leaf, 1, 0));
-            if manifest.has_synopsis() {
-                entries.push(synopsis_entry(manifest, &key, leaf));
-            }
         }
     }
     populate_internal_digests(&mut entries);
@@ -788,8 +758,8 @@ async fn batched_inserts_share_routing_and_apply_writes_once() {
     assert_eq!(counts.scan, 1, "single-body root scan: {counts:?}");
     assert_eq!(counts.batch_scan, 0, "batched scan rounds: {counts:?}");
     // The whole attempt lands in one backend write call: every record-group
-    // write plus one Header and one changed Synopsis per touched leaf join
-    // the single deferred apply.
+    // write plus one Leaf Counter update per touched leaf join the single
+    // deferred apply.
     assert_eq!(counts.batch_mutate, 1, "one write call: {counts:?}");
     // Conflicts are established by I/O-free protection of exactly the keys
     // the outcome depends on (the Manifest, routed leaf structure, incoming
@@ -1193,9 +1163,6 @@ async fn batched_routing_scans_each_split_family_body_once() {
             ] {
                 entries.push(edge_entry(id, &key, parent, child, 1_000.0 + offset as f32));
                 entries.extend(header_entry(id, &key, child, 1, 0));
-                if manifest.has_synopsis() {
-                    entries.push(synopsis_entry(&manifest, &key, child));
-                }
             }
         }
         for chunk in entries.chunks(128) {
@@ -1336,9 +1303,6 @@ async fn write_routing_cache_reuses_only_matching_committed_bodies() {
             edge_entry(id, &key, pk(1), pk(4), 20.0),
         ];
         update_entries.extend(header_entry(id, &key, pk(4), 1, 0));
-        if manifest.has_synopsis() {
-            update_entries.push(synopsis_entry(&manifest, &key, pk(4)));
-        }
         seed_topology(&backend, &manifest, update_entries).await;
         sync_internal_digests(&backend, &manifest, &key, &[pk(1)]).await;
         backend.reset_operation_counts();

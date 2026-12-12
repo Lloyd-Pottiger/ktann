@@ -174,12 +174,10 @@ cut into primitives, artifacts, and units.
      centroids and child keys), plans levels `>= 3` over all level-2
      centroids, and then reloads each group to emit its level-2 partitions.
    - *Leaves*: quantizes each leaf centroid once into its `LeafCenter`,
-     computes center-relative 1-bit sign `RaBitQ` codes inline (and
-     non-Tree-Key `PartitionSynopsis` when tracked), and emits leaf `Header`
-     (with exact `parent_hint`), `LeafCounter` (exact count), optional
-     `Synopsis`, `LeafCenter`, and `LeafEntry` keys in ascending
-     `(tree_key, partition_key)` order; each unit's `LeafCounter` family keys
-     lead its sorted batches.
+     computes center-relative 1-bit sign `RaBitQ` codes inline, and emits leaf
+     `Header` (with exact `parent_hint`), `LeafCounter` (exact count),
+     `LeafCenter`, and `LeafEntry` keys in ascending `(tree_key, partition_key)`
+     order; each unit's `LeafCounter` family keys lead its sorted batches.
 
 ### 3.3 Transaction sizing and fenced pipelining
 

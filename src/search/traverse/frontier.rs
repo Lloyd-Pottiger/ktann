@@ -42,7 +42,7 @@ pub(super) const CREDIT_SCALE: u64 = 1_024;
 /// Computes `floor(CREDIT_SCALE * (m / denom)^(5/16))` via exact integer square
 /// roots (`u128::isqrt`), where `denom = max(total, min_leaf, 1)` and
 /// `m = min(eligible, denom)`. Leaves meeting at least 95% of `denom` earn full
-/// `CREDIT_SCALE` credit so high-selectivity filters (such as 99% / `AllMatch`)
+/// `CREDIT_SCALE` credit so high-selectivity filters (such as 99% matches)
 /// finish in Wave 1 without spurious refill waves, while underfull leaves (such
 /// as 1-entry `ReceivingSplit` targets) stay damped by `min_leaf`. Any leaf
 /// with `eligible >= 1` earns at least `1` unit of credit.
@@ -324,14 +324,14 @@ impl Frontier {
         self.pending.remaining_effective_allowance(tree)
     }
 
-    /// Returns the deterministic per-`MayMatch`-leaf credit estimate for `tree`,
+    /// Returns the deterministic per-filtered-leaf credit estimate for `tree`,
     /// snapshotted before a sub-batch's `prepare_visit` calls advance `leaf_visits`.
     pub(super) fn estimated_may_match_credit(&self, tree: u32) -> u64 {
         self.pending.estimated_may_match_credit(tree)
     }
 
-    /// Records one visited leaf (whether `NoMatch`, empty, or scanned) for
-    /// adaptive refill wave sizing and anti-starvation parent expansion.
+    /// Records one visited leaf (whether empty or scanned) for adaptive refill
+    /// wave sizing and anti-starvation parent expansion.
     pub(super) fn record_leaf_visit(&mut self, tree: u32) {
         self.pending.record_leaf_visit(tree);
     }

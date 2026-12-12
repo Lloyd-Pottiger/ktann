@@ -128,7 +128,6 @@ pub(super) struct DrainCostModel {
 
 impl DrainCostModel {
     pub(super) fn new(
-        manifest: &IndexManifest,
         tree_key: &TreeKey,
         is_leaf: bool,
         mode: DrainMode,
@@ -140,7 +139,6 @@ impl DrainCostModel {
         let hint_k = keys::maintenance_hint_key_len(tree_key);
         let child_k = keys::partition_child_key_len(tree_key);
         let is_split = mode == DrainMode::Split;
-        let has_synopsis = manifest.has_synopsis();
 
         let manifest_read = read_only_charge(keys::MANIFEST_KEY_LEN, overhead).ok_or_else(limit)?;
         let source_header_read = read_only_charge(meta_k, overhead).ok_or_else(limit)?;
@@ -159,34 +157,19 @@ impl DrainCostModel {
                 .and_then(|c| c.checked_add(counter_add))
                 .ok_or_else(limit)?;
 
-            let synopsis_write = if has_synopsis {
-                point_write_charge(meta_k, manifest.maximum_synopsis_encoded_len(), overhead)
-                    .ok_or_else(limit)?
-            } else {
-                TxnCharge::default()
-            };
-            let synopsis_read = if has_synopsis {
-                read_only_charge(meta_k, overhead).ok_or_else(limit)?
-            } else {
-                TxnCharge::default()
-            };
-            let target_reads = view_read.checked_add(synopsis_read).ok_or_else(limit)?;
-
             let per_target = if is_split {
-                // Split reads both targets' views (+ Synopses) upfront even if
-                // a 1-entry batch only writes one target.
-                base = target_reads
+                // Split reads both targets' views upfront even if a 1-entry
+                // batch only writes one target.
+                base = view_read
                     .checked_mul(2)
                     .and_then(|c| base.checked_add(c))
                     .ok_or_else(limit)?;
-                counter_add.checked_add(synopsis_write).ok_or_else(limit)?
+                counter_add
             } else {
-                // Each distinct Ready merge target reads its view and optional
-                // Synopsis, and writes a counter add with its MaintenanceHint
-                // mark and the optional Synopsis.
-                target_reads
+                // Each distinct Ready merge target reads its view and writes a
+                // counter add with its MaintenanceHint mark.
+                view_read
                     .checked_add(counter_add)
-                    .and_then(|c| c.checked_add(synopsis_write))
                     .and_then(|c| c.checked_add(point_write_charge(hint_k, 0, overhead)?))
                     .ok_or_else(limit)?
             };
@@ -474,7 +457,7 @@ pub(super) async fn next_drain_batch<T: ReadOps>(
         return Ok(None);
     }
     let is_leaf = header.level() == 1;
-    let cost = DrainCostModel::new(manifest, tree_key, is_leaf, mode, budget)?;
+    let cost = DrainCostModel::new(tree_key, is_leaf, mode, budget)?;
     let (range, max_items) = if is_leaf {
         // Capping at `2 * max_leaf_partition_entries` drains a newly-split leaf
         // (e.g. max + 1 = 129 entries) in one batch while keeping conflict blast
@@ -598,8 +581,7 @@ pub(super) async fn next_drain_batch<T: ReadOps>(
     }))
 }
 
-/// Target partitions whose views (+ optional `Synopsis` when warming leaf
-/// candidates) are warmed before one drain write attempt.
+/// Target partitions whose views are warmed before one drain write attempt.
 pub(super) struct WarmTargets<'a>(pub(super) &'a [PartitionKey]);
 
 /// Source candidate keys warmed before one drain write attempt.
@@ -608,7 +590,7 @@ pub(super) enum WarmCandidates<'a> {
     Child(&'a [PartitionKey]),
 }
 
-/// Warms source and target views, target Synopses, and all candidate
+/// Warms source and target views, target `LeafCenter`s, and all candidate
 /// entries/locations in one coalesced snapshot read, so revalidation,
 /// candidate checks, and relocation execute from the transaction-local cache
 /// and protect only the keys their outcome depends on.
@@ -622,27 +604,18 @@ pub(super) async fn warm_drain_keys<T: WriteTxn>(
 ) -> Result<()> {
     let index = manifest.logical_index_id();
     let is_leaf = matches!(candidates, WarmCandidates::Leaf(_));
-    let synopsis = is_leaf && manifest.has_synopsis();
     let candidate_count = match candidates {
         WarmCandidates::Leaf(ids) => ids.len() * 2,
         WarmCandidates::Child(children) => children.len(),
     };
-    let mut warm_keys = Vec::with_capacity(
-        2 + targets.len() * (2 + usize::from(is_leaf) + usize::from(synopsis)) + candidate_count,
-    );
+    let mut warm_keys =
+        Vec::with_capacity(2 + targets.len() * (2 + usize::from(is_leaf)) + candidate_count);
     warm_keys.extend(topology::header_keys(index, tree_key, source));
     for &target in targets {
         warm_keys.extend(topology::header_keys(index, tree_key, target));
         if is_leaf {
             // Moved entries are re-encoded against the target's center.
             warm_keys.push(LogicalKey::LeafCenter {
-                index,
-                tree_key: tree_key.clone(),
-                partition: target,
-            });
-        }
-        if synopsis {
-            warm_keys.push(LogicalKey::Synopsis {
                 index,
                 tree_key: tree_key.clone(),
                 partition: target,
@@ -764,12 +737,9 @@ where
 
 #[cfg(test)]
 mod tests {
-    use crate::api::{
-        DataType, ErrorKind, FieldSchema, IndexConfig, LogicalIndexId, Metric, PartitionKey,
-    };
+    use crate::api::{ErrorKind, PartitionKey};
     use crate::storage::backend::AdmissionBudget;
     use crate::storage::keys::TreeKey;
-    use crate::storage::values::{IndexLifecycle, IndexManifest};
 
     use super::{DrainCostModel, DrainMode, INTERNAL_DRAIN_TARGET_BYTES, MAX_INTERNAL_DRAIN_ITEMS};
 
@@ -786,30 +756,14 @@ mod tests {
     }
 
     #[test]
-    fn string_synopsis_merge_charges_actual_bytes_and_distinct_targets_without_collapse() {
-        // 8 String fields (~16 KiB maximum synopsis) with short actual
-        // record IDs and string field payloads.
-        let fields = (0..8)
-            .map(|i| FieldSchema::new(format!("tag_{i}"), DataType::String).unwrap())
-            .collect();
-        let config = IndexConfig::new(128, Metric::L2)
-            .unwrap()
-            .with_fields(fields)
-            .unwrap();
-        let manifest = IndexManifest::new(
-            IndexLifecycle::Active,
-            LogicalIndexId::new(1).unwrap(),
-            config,
-            [0; 32],
-        )
-        .unwrap();
+    fn leaf_merge_charges_actual_bytes_and_distinct_targets_within_budget() {
         let tk = TreeKey::encode(&[], &[]).unwrap();
         let budget = AdmissionBudget {
             max_mutations: 10_000,
             max_mutation_bytes: 1 << 20, // 1 MiB tight budget
             mutation_key_overhead_bytes: 263,
         };
-        let cost = DrainCostModel::new(&manifest, &tk, true, DrainMode::Merge, budget).unwrap();
+        let cost = DrainCostModel::new(&tk, true, DrainMode::Merge, budget).unwrap();
 
         // 128 actual entries (~200B LeafEntry, 16B id) routed across 2 distinct targets.
         let entry_charge = cost
@@ -822,32 +776,32 @@ mod tests {
         let cut = cost.cut_merge_prefix(&charges, &targets).unwrap();
         assert_eq!(
             cut, 128,
-            "128 actual-byte entries across 2 String-synopsis targets must fit in one 1 MiB batch"
+            "128 actual-byte entries across 2 targets must fit in one 1 MiB batch"
         );
 
-        // When every entry hits a distinct target, the cut shrinks gracefully to
-        // respect the actual distinct-target synopsis budget instead of failing.
+        // Under a tight mutation budget, dispersed targets still shrink cleanly.
+        let tight_mutations = AdmissionBudget {
+            max_mutations: 100,
+            max_mutation_bytes: 1 << 20,
+            mutation_key_overhead_bytes: 263,
+        };
+        let tight_cost = DrainCostModel::new(&tk, true, DrainMode::Merge, tight_mutations).unwrap();
         let all_distinct: Vec<PartitionKey> = (2..130).map(pk).collect();
-        let cut_distinct = cost.cut_merge_prefix(&charges, &all_distinct).unwrap();
+        let cut_distinct = tight_cost
+            .cut_merge_prefix(&charges, &all_distinct)
+            .unwrap();
         assert!((1..128).contains(&cut_distinct));
     }
 
     #[test]
     fn budget_below_one_entry_returns_limit_exceeded() {
-        let manifest = IndexManifest::new(
-            IndexLifecycle::Active,
-            LogicalIndexId::new(1).unwrap(),
-            IndexConfig::new(16, Metric::L2).unwrap(),
-            [0; 32],
-        )
-        .unwrap();
         let tk = TreeKey::encode(&[], &[]).unwrap();
         let tiny = AdmissionBudget {
             max_mutations: 3, // below 1 source + 2 target + 3 entry = 6
             max_mutation_bytes: 1 << 20,
             mutation_key_overhead_bytes: 0,
         };
-        let cost = DrainCostModel::new(&manifest, &tk, true, DrainMode::Merge, tiny).unwrap();
+        let cost = DrainCostModel::new(&tk, true, DrainMode::Merge, tiny).unwrap();
         let charge = cost.leaf_entry_charge(30, 32, b"r1").unwrap();
         assert_eq!(
             cost.cut_merge_prefix(&[charge], &[pk(2)])
@@ -859,16 +813,9 @@ mod tests {
 
     #[test]
     fn internal_drain_at_1536d_packs_512_to_1024_children_within_4mib_target() {
-        let manifest = IndexManifest::new(
-            IndexLifecycle::Active,
-            LogicalIndexId::new(1).unwrap(),
-            IndexConfig::new(1536, Metric::L2).unwrap(),
-            [0; 32],
-        )
-        .unwrap();
         let tk = TreeKey::encode(&[], &[]).unwrap();
-        let cost = DrainCostModel::new(&manifest, &tk, false, DrainMode::Split, fdb_budget())
-            .expect("cost model");
+        let cost =
+            DrainCostModel::new(&tk, false, DrainMode::Split, fdb_budget()).expect("cost model");
         // ChildEntry value length = 1 + (8 + 1536) + 8 = 1553 bytes; key len = 34 bytes.
         let child_charge = cost.child_entry_charge(34, 1 + (8 + 1536) + 8).unwrap();
         let mut running = super::TxnCharge::default();

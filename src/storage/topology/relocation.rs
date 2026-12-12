@@ -1,6 +1,6 @@
 //! Atomic Leaf Entry and Child Entry moves over already-locked headers.
-//! Membership, Record Locations, counts, epochs, and Synopses move together
-//! without re-reading or re-decoding partition headers inside relocation.
+//! Membership, Record Locations, counts, and epochs move together without
+//! re-reading or re-decoding partition headers inside relocation.
 //! Leaf counts and epochs move through commutative `LeafCounter` adds, so a
 //! drain batch never conflicts with concurrent foreground writes to the same
 //! leaves; it fences only their structure and the exact entries it moves.
@@ -17,7 +17,7 @@ use crate::storage::maintenance_hints;
 use crate::storage::values::{
     ChildEntry, IndexManifest, LeafCounterDelta, PartitionHeader, PartitionState,
     PartitionTransition, PersistentValue, RecordLocation, ValueCodec, child_entry_digest_u128,
-    expect_child_entry, expect_leaf_center, expect_synopsis,
+    expect_child_entry, expect_leaf_center,
 };
 use crate::storage::{LogicalReader, MutationBuilder, WriteLogicalTxn};
 
@@ -361,12 +361,10 @@ pub async fn lock_ready_targets<T: WriteTxn>(
 /// Stages verbatim moves of raw leaf entries from `targets`' source into its
 /// leaf targets: every target `LeafEntry` and repointed `RecordLocation`
 /// (deleting source entries when `delete_source_entries`), plus each touched
-/// target's counter add (hint-marked for merge targets) and widened
-/// `Synopsis`. The source counter and every protection are the caller's
-/// responsibility.
+/// target's counter add (hint-marked for merge targets). The source counter
+/// and every protection are the caller's responsibility.
 ///
-/// Returns the touched merge targets whose post-move view is actionable and
-/// the expanded `Synopsis` keys the caller must protect before applying.
+/// Returns the touched merge targets whose post-move view is actionable.
 pub(super) async fn stage_leaf_moves<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
     mutations: &mut MutationBuilder<'_>,
@@ -374,7 +372,7 @@ pub(super) async fn stage_leaf_moves<T: WriteTxn>(
     targets: &LockedTargets,
     moves: &[RawLeafDrainEntry<'_>],
     delete_source_entries: bool,
-) -> Result<(Vec<PartitionKey>, Vec<LogicalKey>)> {
+) -> Result<Vec<PartitionKey>> {
     let manifest = txn.require_manifest()?;
     let index = manifest.logical_index_id();
     let source = targets.source;
@@ -385,16 +383,9 @@ pub(super) async fn stage_leaf_moves<T: WriteTxn>(
         }
         *moved.entry(entry.target).or_default() += 1;
     }
-    let mut synopses = read_target_synopses(txn, manifest, tree_key, moved.keys().copied()).await?;
     // Every moved code is re-encoded against its target's `LeafCenter`.
     let centers = read_leaf_centers(txn, index, tree_key, moved.keys().copied()).await?;
-    let codec = ValueCodec::for_index(manifest);
-    let mut fields_buf = Vec::new();
     for entry in moves {
-        if let Some((synopsis, changed)) = synopses.get_mut(&entry.target) {
-            codec.decode_leaf_fields_into(&entry.raw_leaf_entry, &mut fields_buf)?;
-            *changed |= synopsis.expand_validated(manifest, &fields_buf);
-        }
         let center = centers.get(&entry.target).ok_or_else(corrupt)?;
         stage_raw_leaf_move(
             mutations,
@@ -424,68 +415,7 @@ pub(super) async fn stage_leaf_moves<T: WriteTxn>(
             }
         }
     }
-    let expanded = stage_changed_synopses(mutations, index, tree_key, synopses)?;
-    Ok((followups, expanded))
-}
-
-/// Reads the snapshot Synopsis of every touched leaf target (empty when the
-/// schema tracks no synopsis fields), unprotected until a move expands it.
-async fn read_target_synopses<T: WriteTxn>(
-    txn: &mut WriteLogicalTxn<'_, T>,
-    manifest: &crate::storage::values::IndexManifest,
-    tree_key: &TreeKey,
-    targets: impl Iterator<Item = PartitionKey>,
-) -> Result<BTreeMap<PartitionKey, (crate::storage::values::PartitionSynopsis, bool)>> {
-    let mut synopses = BTreeMap::new();
-    if !manifest.has_synopsis() {
-        return Ok(synopses);
-    }
-    let index = manifest.logical_index_id();
-    let targets: Vec<PartitionKey> = targets.collect();
-    let keys: Vec<LogicalKey> = targets
-        .iter()
-        .map(|&partition| LogicalKey::Synopsis {
-            index,
-            tree_key: tree_key.clone(),
-            partition,
-        })
-        .collect();
-    let values = txn.batch_get(keys).await?;
-    if values.len() != targets.len() {
-        return Err(Error::new(ErrorKind::Backend));
-    }
-    for (target, value) in targets.into_iter().zip(values) {
-        synopses.insert(
-            target,
-            (expect_synopsis(value)?.ok_or_else(corrupt)?, false),
-        );
-    }
-    Ok(synopses)
-}
-
-/// Stages every expanded target Synopsis, returning the expanded keys the
-/// caller must protect. Synopses only grow outside topology transitions, so
-/// an unexpanded one needs no fence; an expanded one is protected so a
-/// concurrent expansion cannot be lost.
-fn stage_changed_synopses(
-    mutations: &mut MutationBuilder<'_>,
-    index: LogicalIndexId,
-    tree_key: &TreeKey,
-    synopses: BTreeMap<PartitionKey, (crate::storage::values::PartitionSynopsis, bool)>,
-) -> Result<Vec<LogicalKey>> {
-    let mut expanded = Vec::new();
-    for (target, (synopsis, changed)) in synopses {
-        if changed {
-            let key = LogicalKey::Synopsis {
-                index,
-                tree_key: tree_key.clone(),
-                partition: target,
-            };
-            mutations.put(key.clone(), PersistentValue::PartitionSynopsis(synopsis))?;
-            expanded.push(key);
-        }
-    }
-    Ok(expanded)
+    Ok(followups)
 }
 
 /// Re-reads one batch of leaf drain Record IDs inside the drain write
@@ -565,8 +495,7 @@ pub async fn read_raw_leaf_drain_candidates<T: WriteTxn>(
 /// caller already protected every moved entry's source `LeafEntry` and
 /// `RecordLocation`. Counts move through commutative counter adds (the source
 /// loses `moved`, each target gains its share), so concurrent foreground
-/// writes to the same leaves never conflict with the batch. Only touched
-/// target synopses are read when `manifest.has_synopsis()`. Returns
+/// writes to the same leaves never conflict with the batch. Returns
 /// `(moved, followups)` where `followups` names any `Ready` merge target whose
 /// post-move view is actionable.
 pub async fn relocate_raw_leaf_entries<T: WriteTxn>(
@@ -601,9 +530,7 @@ pub async fn relocate_raw_leaf_entries<T: WriteTxn>(
         targets.source,
         LeafCounterDelta::membership(0, moved_count, 0),
     )?;
-    let (followups, expanded) =
-        stage_leaf_moves(txn, &mut mutations, tree_key, targets, moves, true).await?;
-    txn.protect(&expanded)?;
+    let followups = stage_leaf_moves(txn, &mut mutations, tree_key, targets, moves, true).await?;
     txn.apply_final(mutations).await?;
     Ok((moved, followups))
 }
@@ -774,7 +701,7 @@ mod tests {
     use crate::storage::test_support::{RecordingWriteTxn, id, pk};
     use crate::storage::values::{
         IndexLifecycle, IndexManifest, LeafCenterValue, LeafCounter, LeafEntry, PartitionHeader,
-        PartitionSynopsis, PartitionTransition, PersistentValue, RecordLocation, ValueCodec,
+        PartitionTransition, PersistentValue, RecordLocation, ValueCodec,
     };
 
     use super::{
@@ -795,12 +722,12 @@ mod tests {
             mutation_key_overhead_bytes: 0,
         };
 
-        for with_synopsis in [false, true] {
+        for with_fields in [false, true] {
             let mut cfg = IndexConfig::new(2, Metric::L2)
                 .unwrap()
                 .with_leaf_partition_entries(1, 2)
                 .unwrap();
-            if with_synopsis {
+            if with_fields {
                 cfg = cfg
                     .with_fields(vec![FieldSchema::new("score", DataType::I64).unwrap()])
                     .unwrap();
@@ -809,7 +736,7 @@ mod tests {
             let codec = ValueCodec::for_index(&manifest);
 
             let make_raw_leaf = |field_val: i64| -> Bytes {
-                let fields = if with_synopsis {
+                let fields = if with_fields {
                     vec![Value::I64(field_val)]
                 } else {
                     Vec::new()
@@ -844,17 +771,6 @@ mod tests {
                     &PersistentValue::LeafCounter(LeafCounter::new(count, epoch)),
                 );
             };
-            let put_empty_synopsis = |raw: &mut RecordingWriteTxn, partition| {
-                put_kv(
-                    raw,
-                    &LogicalKey::Synopsis {
-                        index: id(7),
-                        tree_key: tk.clone(),
-                        partition,
-                    },
-                    &PersistentValue::PartitionSynopsis(PartitionSynopsis::empty(&manifest)),
-                );
-            };
 
             // ---- Split raw relocation ----
             let mut raw = RecordingWriteTxn::default();
@@ -886,9 +802,6 @@ mod tests {
             put_counter(&mut raw, pk(1), 2, 1);
             for target in [pk(2), pk(3)] {
                 put_counter(&mut raw, target, 0, 0);
-                if with_synopsis {
-                    put_empty_synopsis(&mut raw, target);
-                }
             }
             for (rid, raw_bytes) in [(&r1, &raw_e1), (&r2, &raw_e2)] {
                 raw.insert(
@@ -1002,27 +915,6 @@ mod tests {
                 .value(&(keys::leaf_entry_key(id(7), &tk, pk(3), &r2).unwrap()))
                 .unwrap();
             assert_eq!(moved[..moved.len() - 28], raw_e2[..raw_e2.len() - 28]);
-            if with_synopsis {
-                let synopsis_key = Bytes::from(keys::synopsis_key(id(7), &tk, pk(2)));
-                // An expanded Synopsis is fenced so a concurrent expansion
-                // cannot be lost.
-                assert!(after.protected.contains(&synopsis_key));
-                let syn = codec
-                    .decode(
-                        &LogicalKey::Synopsis {
-                            index: id(7),
-                            tree_key: tk.clone(),
-                            partition: pk(2),
-                        },
-                        after.value(&synopsis_key).unwrap(),
-                    )
-                    .unwrap();
-                let PersistentValue::PartitionSynopsis(syn) = syn else {
-                    panic!("expected synopsis");
-                };
-                assert_eq!(syn.fields()[0].minimum(), Some(Value::I64(10)));
-                assert_eq!(syn.fields()[0].maximum(), Some(Value::I64(10)));
-            }
 
             // ---- Merge raw relocation (with actionable followup + hint) ----
             let mut merge_raw = RecordingWriteTxn::default();
@@ -1032,9 +924,6 @@ mod tests {
                 PartitionHeader::new(1, 2, 1, Some(pk(1)), PartitionTransition::Ready).unwrap();
             put_counter(&mut merge_raw, pk(4), 1, 1);
             put_counter(&mut merge_raw, pk(5), 2, 1);
-            if with_synopsis {
-                put_empty_synopsis(&mut merge_raw, pk(5));
-            }
             merge_raw.insert(
                 Bytes::from(keys::leaf_entry_key(id(7), &tk, pk(4), &r1).unwrap()),
                 raw_e1.clone(),

@@ -3,8 +3,8 @@
 //!
 //! Cold and warm `Ready` leaves (`level == 1`) attempt a 1-transaction atomic
 //! split that commits both `Ready` targets, relocated `LeafEntry`s, repointed
-//! `RecordLocation`s, exact `PartitionSynopsis`es, and the single `+2/-1` parent
-//! `ChildDelta` (or in-place root promotion) in one write transaction whenever
+//! `RecordLocation`s, and the single `+2/-1` parent `ChildDelta` (or in-place
+//! root promotion) in one write transaction whenever
 //! `Header(source).cache_epoch()` is unchanged since the planning snapshot and
 //! the mutation set fits the transaction budget. Hot leaves mutated
 //! concurrently or leaves exceeding the budget instead expose their targets in
@@ -28,8 +28,7 @@ use crate::storage::backend::{Backend, WriteTxn};
 use crate::storage::keys::{LogicalKey, TreeKey};
 use crate::storage::topology::Fence;
 use crate::storage::values::{
-    IndexManifest, PartitionSynopsis, PartitionTransition, PersistentValue, ValueCodec,
-    expect_centroid,
+    IndexManifest, PartitionTransition, PersistentValue, expect_centroid,
 };
 use crate::storage::{WriteLogicalTxn, topology, tree_manifest};
 
@@ -174,27 +173,11 @@ async fn split_leaf_start<B: Backend>(
         ctx.cancel,
     )
     .await?;
-    let target_synopses = if manifest.has_synopsis() {
-        let codec = ValueCodec::for_index(manifest);
-        let mut synopses = [
-            PartitionSynopsis::empty(manifest),
-            PartitionSynopsis::empty(manifest),
-        ];
-        let mut fields_buf = Vec::new();
-        for ((_, raw_leaf_entry), &go_left) in trained.entries.iter().zip(&trained.assign_left) {
-            codec.decode_leaf_fields_into(raw_leaf_entry, &mut fields_buf)?;
-            synopses[usize::from(!go_left)].expand_validated(manifest, &fields_buf);
-        }
-        Some(synopses)
-    } else {
-        None
-    };
     let plan = topology::AtomicLeafSplitPlan {
         snapshot_epoch: trained.snapshot_epoch,
         entries: &trained.entries,
         assign_left: &trained.assign_left,
         routings: &trained.routings,
-        target_synopses: target_synopses.as_ref(),
     };
     start_split_txn(
         backend,

@@ -171,18 +171,16 @@ mod keys {
         CacheLookupResult::ALL[2].as_str(),
     ];
 
-    static CACHE_LOOKUP_LABELS: [[[Label; 2]; 3]; 4] = [
+    static CACHE_LOOKUP_LABELS: [[[Label; 2]; 3]; 3] = [
         cache_row(PartitionKind::ALL[0], CACHE_LOOKUP_RESULTS),
         cache_row(PartitionKind::ALL[1], CACHE_LOOKUP_RESULTS),
         cache_row(PartitionKind::ALL[2], CACHE_LOOKUP_RESULTS),
-        cache_row(PartitionKind::ALL[3], CACHE_LOOKUP_RESULTS),
     ];
 
-    pub(super) static CACHE_LOOKUP: [[Key; 3]; 4] = [
+    pub(super) static CACHE_LOOKUP: [[Key; 3]; 3] = [
         keys_row_3(names::CACHE_LOOKUP, &CACHE_LOOKUP_LABELS[0]),
         keys_row_3(names::CACHE_LOOKUP, &CACHE_LOOKUP_LABELS[1]),
         keys_row_3(names::CACHE_LOOKUP, &CACHE_LOOKUP_LABELS[2]),
-        keys_row_3(names::CACHE_LOOKUP, &CACHE_LOOKUP_LABELS[3]),
     ];
 
     const CACHE_INSTALL_RESULTS: [&str; 3] = [
@@ -191,18 +189,16 @@ mod keys {
         CacheInstallResult::ALL[2].as_str(),
     ];
 
-    static CACHE_INSTALL_LABELS: [[[Label; 2]; 3]; 4] = [
+    static CACHE_INSTALL_LABELS: [[[Label; 2]; 3]; 3] = [
         cache_row(PartitionKind::ALL[0], CACHE_INSTALL_RESULTS),
         cache_row(PartitionKind::ALL[1], CACHE_INSTALL_RESULTS),
         cache_row(PartitionKind::ALL[2], CACHE_INSTALL_RESULTS),
-        cache_row(PartitionKind::ALL[3], CACHE_INSTALL_RESULTS),
     ];
 
-    pub(super) static CACHE_INSTALL: [[Key; 3]; 4] = [
+    pub(super) static CACHE_INSTALL: [[Key; 3]; 3] = [
         keys_row_3(names::CACHE_INSTALL, &CACHE_INSTALL_LABELS[0]),
         keys_row_3(names::CACHE_INSTALL, &CACHE_INSTALL_LABELS[1]),
         keys_row_3(names::CACHE_INSTALL, &CACHE_INSTALL_LABELS[2]),
-        keys_row_3(names::CACHE_INSTALL, &CACHE_INSTALL_LABELS[3]),
     ];
 
     /// Flat row-major table of prehashed two-label keys built once on first use.

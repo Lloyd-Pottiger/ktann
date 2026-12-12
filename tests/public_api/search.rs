@@ -19,8 +19,7 @@ use ktann::runtime::Runtime;
 use ktann::storage::backend::{Backend, ScanLimits, WriteTxn};
 use ktann::storage::keys::{self, LogicalKey, TreeKey};
 use ktann::storage::values::{
-    IndexLifecycle, PartitionHeader, PartitionSynopsis, PartitionTransition, PersistentValue,
-    RecordLocation,
+    IndexLifecycle, PartitionHeader, PartitionTransition, PersistentValue, RecordLocation,
 };
 use ktann::storage::{LogicalRange, ReadLogicalTxn, WriteLogicalTxn};
 use tokio_util::sync::CancellationToken;
@@ -430,7 +429,7 @@ async fn a_draining_root_split_stays_searchable_with_exact_membership() {
 
     // Hand-install the committed DrainingSplit shape: the root keeps "b" and
     // drains "a" and "c" into the two published ReceivingSplit targets, with
-    // every Header, State, Synopsis, and Record Location moved together.
+    // every Header and Record Location moved together.
     let raw = backend.begin_write().await.expect("begin write");
     let mut txn = WriteLogicalTxn::for_index(
         raw,
@@ -447,20 +446,6 @@ async fn a_draining_root_split_stays_searchable_with_exact_membership() {
             PartitionHeader::new(1, count, 7, parent_hint, transition).expect("header"),
         )
     };
-    let synopsis = |partition, row: &Row| {
-        let mut synopsis = PartitionSynopsis::empty(&manifest);
-        synopsis
-            .expand(&manifest, &[row.3.map(Value::I64).unwrap_or(Value::Null)])
-            .expect("expand synopsis");
-        vec![(
-            LogicalKey::Synopsis {
-                index: iid,
-                tree_key: key.clone(),
-                partition,
-            },
-            PersistentValue::PartitionSynopsis(synopsis),
-        )]
-    };
     let writes = [
         header(
             pk(1),
@@ -475,13 +460,11 @@ async fn a_draining_root_split_stays_searchable_with_exact_membership() {
             1,
             PartitionTransition::ReceivingSplit { source: pk(1) },
         ),
-        synopsis(pk(2), &rows[0]),
         header(
             pk(3),
             1,
             PartitionTransition::ReceivingSplit { source: pk(1) },
         ),
-        synopsis(pk(3), &rows[2]),
     ];
     for (key, value) in writes.into_iter().flatten() {
         txn.put(key, value).await.expect("write topology");
@@ -551,9 +534,8 @@ async fn a_draining_root_split_stays_searchable_with_exact_membership() {
     assert_eq!(outcome.usage.visited_leaf_entries, 3);
     assert_no_budget_exhaustion(&outcome);
 
-    // Level-1 ReceivingSplit targets prune with their own Synopsis exactly
-    // like Ready leaves, and the DrainingSplit root prunes via its
-    // PartitionSynopsis, so only the target holding score 2 is scanned.
+    // Level-1 ReceivingSplit targets and the DrainingSplit root evaluate exact
+    // predicates across their leaf bodies without losing or duplicating hits.
     let request = search_request(10).with_predicate(Predicate::Compare {
         field: FieldId(1),
         op: CompareOp::Eq,
@@ -565,23 +547,22 @@ async fn a_draining_root_split_stays_searchable_with_exact_membership() {
         brute_force(&rows, 0.0, 10, |row| row.3 == Some(2))
     );
     assert_eq!(outcome.usage.visited_partitions, 3);
-    assert_eq!(outcome.usage.visited_leaf_entries, 1);
+    assert_eq!(outcome.usage.visited_leaf_entries, 3);
     assert_no_budget_exhaustion(&outcome);
 
-    // Querying a score outside every Synopsis prunes the root and both
-    // targets without charging any entry.
-    let root_pruned = index
+    // Querying an absent score evaluates every leaf exactly and returns zero hits.
+    let absent = index
         .search(search_request(10).with_predicate(Predicate::Compare {
             field: FieldId(1),
             op: CompareOp::Eq,
             value: Value::I64(99),
         }))
         .await
-        .expect("root pruned search");
-    assert!(root_pruned.hits.is_empty());
-    assert_eq!(root_pruned.usage.visited_partitions, 3);
-    assert_eq!(root_pruned.usage.visited_leaf_entries, 0);
-    assert_no_budget_exhaustion(&root_pruned);
+        .expect("absent-score search");
+    assert!(absent.hits.is_empty());
+    assert_eq!(absent.usage.visited_partitions, 3);
+    assert_eq!(absent.usage.visited_leaf_entries, 3);
+    assert_no_budget_exhaustion(&absent);
     runtime.shutdown().await.expect("shutdown");
 }
 
@@ -779,9 +760,8 @@ async fn a_duplicate_record_id_across_partitions_fails_closed() {
 
     // Hand-install a committed DrainingSplit shape where the failed-update
     // leftover is visible: "a" stays in the root body AND a stray copy lives
-    // in the pk=2 target, while "c" drains cleanly to pk=3. Every Header,
-    // State, and Synopsis is consistent; only the duplicated Record ID is
-    // wrong.
+    // in the pk=2 target, while "c" drains cleanly to pk=3. Every Header and
+    // State is consistent; only the duplicated Record ID is wrong.
     let raw = backend.begin_write().await.expect("begin write");
     let mut txn = WriteLogicalTxn::for_index(
         raw,
@@ -798,20 +778,6 @@ async fn a_duplicate_record_id_across_partitions_fails_closed() {
             PartitionHeader::new(1, count, 7, parent_hint, transition).expect("header"),
         )
     };
-    let synopsis = |partition, row: &Row| {
-        let mut synopsis = PartitionSynopsis::empty(&manifest);
-        synopsis
-            .expand(&manifest, &[row.3.map(Value::I64).unwrap_or(Value::Null)])
-            .expect("expand synopsis");
-        vec![(
-            LogicalKey::Synopsis {
-                index: iid,
-                tree_key: key.clone(),
-                partition,
-            },
-            PersistentValue::PartitionSynopsis(synopsis),
-        )]
-    };
     let writes = [
         header(
             pk(1),
@@ -826,13 +792,11 @@ async fn a_duplicate_record_id_across_partitions_fails_closed() {
             1,
             PartitionTransition::ReceivingSplit { source: pk(1) },
         ),
-        synopsis(pk(2), &rows[0]),
         header(
             pk(3),
             1,
             PartitionTransition::ReceivingSplit { source: pk(1) },
         ),
-        synopsis(pk(3), &rows[2]),
     ];
     for (key, value) in writes.into_iter().flatten() {
         txn.put(key, value).await.expect("write topology");
@@ -1189,9 +1153,9 @@ async fn receiving_split_leaf_serves_drained_and_foreground_entries_without_stal
         .expect("expose");
 
     // Warm the cache on the freshly exposed empty targets, then drain one batch
-    // and insert a foreground record, each advancing the target's Leaf Counter
-    // and Synopsis. Every search must reflect both unfiltered and filtered
-    // results without stale cache hits.
+    // and insert a foreground record, each advancing the target's Leaf Counter.
+    // Every search must reflect both unfiltered and filtered results without
+    // stale cache hits.
     let exact = || {
         search_request(10).with_options(
             SearchOptions::default().with_routing_mode(ktann::api::RoutingMode::Exact),
@@ -1206,7 +1170,7 @@ async fn receiving_split_leaf_serves_drained_and_foreground_entries_without_stal
     let after_drain = index.search(exact()).await.expect("after drain");
     assert_eq!(after_drain.hits.len(), 4);
 
-    // Filtered search must find a record the drain added to the target Synopsis.
+    // Filtered search must find a record the drain moved into the target leaf.
     let filtered = index
         .search(exact().with_predicate(Predicate::Compare {
             field: FieldId(1),
@@ -1219,7 +1183,7 @@ async fn receiving_split_leaf_serves_drained_and_foreground_entries_without_stal
     assert_eq!(filtered.hits[0].id().as_ref(), b"a");
 
     // Foreground insert into a ReceivingSplit target advances its Leaf Counter
-    // epoch and must invalidate the cached ReceivingSplit body and Synopsis.
+    // epoch and must invalidate the cached ReceivingSplit body.
     let extra = (b"e".to_vec(), 0.5, 1, Some(50));
     index
         .insert(record(&extra))
@@ -1309,7 +1273,7 @@ async fn unsatisfiable_predicate_performs_zero_kv_reads() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn pure_tree_key_filters_use_point_reads_and_skip_leaf_synopses() {
+async fn pure_tree_key_filters_use_point_reads() {
     let (backend, runtime, index) = setup().await;
     let rows = fanout_rows();
     insert_all(&index, &rows).await;
@@ -1318,7 +1282,7 @@ async fn pure_tree_key_filters_use_point_reads_and_skip_leaf_synopses() {
     let _ = index.search(search_request(8)).await.expect("warm cache");
 
     // Single exact Tree Key coalesces [Manifest, TreeManifest, RootHeader] into
-    // one startup `batch_get` with 0 point gets, 0 directory scans, and 0 Synopsis reads.
+    // one startup `batch_get` with 0 point gets and 0 directory scans.
     backend.reset_operation_counts();
     let eq_outcome = index
         .search(search_request(4).with_predicate(Predicate::Compare {
@@ -1339,13 +1303,13 @@ async fn pure_tree_key_filters_use_point_reads_and_skip_leaf_synopses() {
         eq_counts.get, 0,
         "single exact Tree Key coalesces startup reads"
     );
-    // 1 coalesced startup batch_get (0 Synopsis reads, 0 warm rerank batch_gets!).
+    // 1 coalesced startup batch_get (0 warm rerank batch_gets!).
     assert_eq!(
         eq_counts.batch_get, 1,
         "single exact Tree Key uses 1 startup batch_get and warm rerank skips record batch_get"
     );
 
-    // Multi-tenant IN uses `batch_get` for TreeManifests and 0 Synopsis reads.
+    // Multi-tenant IN uses `batch_get` for TreeManifests.
     backend.reset_operation_counts();
     let in_outcome = index
         .search(search_request(8).with_predicate(Predicate::In {
@@ -1361,7 +1325,7 @@ async fn pure_tree_key_filters_use_point_reads_and_skip_leaf_synopses() {
     assert_eq!(in_outcome.usage.scanned_tree_keys, 2);
     let in_counts = backend.operation_counts();
     assert_eq!(in_counts.scan, 0, "IN Tree Keys must not scan directory");
-    // 1 Manifest get; both funded root Headers coalesce into one batch_get (0 Synopsis reads!).
+    // 1 Manifest get; both funded root Headers coalesce into one batch_get.
     assert_eq!(in_counts.get, 1);
     // 1 TreeManifest batch_get + 1 funded root Header batch_get (0 warm rerank batch_gets!).
     assert_eq!(in_counts.batch_get, 2);
@@ -1550,9 +1514,7 @@ async fn zero_tree_key_startup_batches_reads_and_fails_closed_when_dropped() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn leaf_body_preserves_synopsis_none_non_tree_key_fields_across_cold_and_warm_cache() {
-    use ktann::api::SynopsisConfig;
-
+async fn leaf_body_preserves_non_tree_key_fields_across_cold_and_warm_cache() {
     let backend = shared_backend(TestConfig::default());
     let runtime = make_runtime(backend.clone());
     let cfg = IndexConfig::new(2, Metric::L2)
@@ -1562,12 +1524,10 @@ async fn leaf_body_preserves_synopsis_none_non_tree_key_fields_across_cold_and_w
             FieldSchema::new("tenant", DataType::I64).expect("tenant"),
             FieldSchema::new("note", DataType::String)
                 .expect("note")
-                .nullable()
-                .with_synopsis(SynopsisConfig::None),
+                .nullable(),
             FieldSchema::new("flag", DataType::Bool)
                 .expect("flag")
-                .nullable()
-                .with_synopsis(SynopsisConfig::None),
+                .nullable(),
             FieldSchema::new("score", DataType::F64)
                 .expect("score")
                 .nullable(),
@@ -1576,7 +1536,7 @@ async fn leaf_body_preserves_synopsis_none_non_tree_key_fields_across_cold_and_w
         .with_tree_key_fields(vec![FieldId(0)])
         .expect("tree key");
     let index = runtime
-        .create_index("synopsis-none-leaf-cols", cfg)
+        .create_index("leaf-cols", cfg)
         .await
         .expect("create");
 
@@ -1617,7 +1577,7 @@ async fn leaf_body_preserves_synopsis_none_non_tree_key_fields_across_cold_and_w
     }
 
     // Verify persisted LeafEntry omits Tree Key field (field 0) and retains all
-    // 3 non-Tree-Key fields (including the two SynopsisConfig::None columns).
+    // 3 non-Tree-Key fields.
     let manifest = crate::support::read_manifest(&backend, index.logical_index_id()).await;
     let raw = backend.begin_read().await.expect("begin read");
     let mut txn = ReadLogicalTxn::for_index(raw, &manifest);
@@ -1647,7 +1607,7 @@ async fn leaf_body_preserves_synopsis_none_non_tree_key_fields_across_cold_and_w
 
     // Run both cold (first search populates SoA LeafBody cache) and warm (second
     // search hits cached LeafBody with 0 leaf scans) on predicates targeting every
-    // SynopsisConfig::None column plus nullable checks.
+    // non-Tree-Key column plus nullable checks.
     // Tuple: (predicate, expected IDs, expected warm TreeKey-directory scans).
     let predicates: Vec<(Predicate, &[&[u8]], usize)> = vec![
         (
@@ -2013,9 +1973,7 @@ async fn split_transition_leaves_serve_reranking_from_the_record_cache() {
     ) {
         mutations.put(entry_key, value).expect("root header");
     }
-    for (target, val) in [(pk(2), 2_i64), (pk(3), 3_i64)] {
-        let mut syn = PartitionSynopsis::empty(&manifest);
-        syn.expand(&manifest, &[Value::I64(val)]).expect("expand");
+    for target in [pk(2), pk(3)] {
         let header = PartitionHeader::new(
             1,
             1,
@@ -2027,16 +1985,6 @@ async fn split_transition_leaves_serve_reranking_from_the_record_cache() {
         for (entry_key, value) in header_entries(iid, &key, target, header) {
             mutations.put(entry_key, value).expect("target view");
         }
-        mutations
-            .put(
-                LogicalKey::Synopsis {
-                    index: iid,
-                    tree_key: key.clone(),
-                    partition: target,
-                },
-                PersistentValue::PartitionSynopsis(syn),
-            )
-            .expect("target syn");
     }
     write.apply(mutations).await.expect("apply");
     write.commit().await.expect("commit");

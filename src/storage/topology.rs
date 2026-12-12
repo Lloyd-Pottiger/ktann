@@ -15,8 +15,8 @@
 //!   root targets occupy exclusive slots in Partition Key 1's inline `Header`
 //!   transition. Stale source or parent authority aborts before writes.
 //! - Drain batches atomically insert target entries, delete source entries,
-//!   update Record Locations for leaves, and update exact counts, cache epochs,
-//!   and target Synopses once per partition. Entries already removed by a
+//!   update Record Locations for leaves, and update exact counts and cache
+//!   epochs once per partition. Entries already removed by a
 //!   completed concurrent mutation are skipped; other mismatches are Corruption.
 //! - The exact source Header count alone determines completion. At zero, only
 //!   fixed metadata keys remain; cleanup uses a transactional range clear or

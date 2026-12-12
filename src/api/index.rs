@@ -83,7 +83,7 @@ impl<B: Backend> Index<B> {
     /// The record is validated against this index's immutable configuration
     /// before any storage work. The atomic commit installs the Vector Record,
     /// its Record Location, the routed Leaf Entry, and every affected exact
-    /// count and synopsis together; an existing Record ID fails with
+    /// count together; an existing Record ID fails with
     /// [`ErrorKind::RecordAlreadyExists`]. A retryable topology or write
     /// conflict restarts the whole operation from a fresh snapshot under the
     /// Runtime's bounded contention policy, and a commit of unknown outcome is
@@ -211,9 +211,8 @@ impl<B: Backend> Index<B> {
     /// capacity from `k` (`min(max(16, k + ceil(k / 4)), 65_536)`). Manifest
     /// validation, Tree Key enumeration, traversal, filtering, Vector Record
     /// loading, and exact reranking then read from one consistent backend
-    /// snapshot, while partition bodies, persisted synopses, and leaf
-    /// validated record vectors are served by the Runtime's snapshot-validated
-    /// Partition Cache.
+    /// snapshot, while partition bodies and leaf validated record vectors are
+    /// served by the Runtime's snapshot-validated Partition Cache.
     ///
     /// The outcome reports ordered exact-distance hits, actual budget usage,
     /// and every budget dimension that prevented eligible work. Success may return fewer than `k` hits and
@@ -327,8 +326,8 @@ impl<B: Backend> Index<B> {
     /// consistent backend snapshot: canonical encodings, tree reachability
     /// and unique incoming references, exact Header counts and legal transition
     /// references, Record–Location–Leaf membership, Leaf Entry projection
-    /// agreement, conservative Synopses, partition-local graphs, and allocator
-    /// high-water marks. It never mutates or repairs persistent data, and
+    /// agreement, partition-local graphs, and allocator high-water marks. It
+    /// never mutates or repairs persistent data, and
     /// there is no continuation, spill, sampling, or repair mode.
     ///
     /// [`VerifyOptions`] bounds the reported issues, the visited logical

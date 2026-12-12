@@ -23,9 +23,9 @@ use crate::storage::backend::HardLimits;
 use crate::storage::keys::{self, LogicalKey, MAX_TREE_KEY_BYTES, TreeKey};
 use crate::storage::values::{
     ChildEntry, IndexManifest, LeafCenterValue, LeafCounter, LeafEntry, LeafHeader,
-    MAX_VALUE_BYTES, PartitionCentroid, PartitionHeader, PartitionSynopsis, PartitionTransition,
-    PersistentValue, RecordLocation, StoredHeader, TreeManifest, ValueCodec,
-    child_entries_digest_u128, eligible_for_persisted_graph, source,
+    MAX_VALUE_BYTES, PartitionCentroid, PartitionHeader, PartitionTransition, PersistentValue,
+    RecordLocation, StoredHeader, TreeManifest, ValueCodec, child_entries_digest_u128,
+    eligible_for_persisted_graph, source,
 };
 
 use super::clustering::{self, DistScalar, dispatch_clustering_metric, max_abs_finite};
@@ -1717,8 +1717,9 @@ pub(crate) struct EncodedLeafShard {
     pub edge_def_lthash: LtHash,
 }
 
-/// Encodes all Leaf Partitions of one Coarse Shard into canonical KV bytes, expanding
-/// `PartitionSynopsis` inline and computing homomorphic membership and centroid digests. Steady-state Bulk Build leaves do not persist `LogicalKey::Centroid`.
+/// Encodes all Leaf Partitions of one Coarse Shard into canonical KV bytes and
+/// computes homomorphic membership and centroid digests. Steady-state Bulk
+/// Build leaves do not persist `LogicalKey::Centroid`.
 pub(crate) fn encode_leaf_shard(
     manifest: &IndexManifest,
     shard: &ShardState,
@@ -1731,7 +1732,6 @@ pub(crate) fn encode_leaf_shard(
         return Err(corrupt());
     }
     let has_leaf_fields = !manifest.leaf_field_schemas().is_empty();
-    let has_synopsis = manifest.has_synopsis();
     let index_id = manifest.logical_index_id();
     let codec = ValueCodec::for_index(manifest);
     let mut records = 0_u64;
@@ -1749,7 +1749,6 @@ pub(crate) fn encode_leaf_shard(
             u32::try_from(leaf.members.len()).map_err(|_| Error::new(ErrorKind::LimitExceeded))?;
         records += u64::from(count);
 
-        let mut synopsis = has_synopsis.then(|| PartitionSynopsis::empty(manifest));
         // The leaf's routing model; every Leaf Entry code is relative to its quantized code.
         let routing = leaf.centroid.quantize()?;
         let center = routing.code().clone();
@@ -1763,9 +1762,6 @@ pub(crate) fn encode_leaf_shard(
             } else {
                 return Err(corrupt());
             };
-            if let Some(syn) = synopsis.as_mut() {
-                syn.expand_validated(manifest, &leaf_fields);
-            }
             let rabitq = ValidatedRaBitQ::encode(shard.rows.vector(row_idx), &center)?;
             let rabitq_len = rabitq.as_bytes().len();
             let kv = encode_kv(
@@ -1812,18 +1808,6 @@ pub(crate) fn encode_leaf_shard(
             },
             PersistentValue::LeafCounter(LeafCounter::new(u64::from(count), 1)),
         )?;
-        if let Some(synopsis) = synopsis {
-            acc.push_encoded(
-                codec,
-                hard_limits,
-                LogicalKey::Synopsis {
-                    index: index_id,
-                    tree_key: tk.clone(),
-                    partition: pk,
-                },
-                PersistentValue::PartitionSynopsis(synopsis),
-            )?;
-        }
         acc.push_encoded(
             codec,
             hard_limits,
@@ -1853,7 +1837,7 @@ pub(crate) fn encode_leaf_shard(
 
     // Leaves are emitted in ascending `(tree_key, partition_key)` order, so the
     // `LeafCounter` family is sorted and precedes every partition body; each leaf's
-    // subkinds follow `Header < Synopsis < LeafCenter < LeafEntry` key order, and
+    // subkinds follow `Header < LeafCenter < LeafEntry` key order, and
     // `leaf.members` is strictly sorted by Record ID.
     let mut kvs = counters.kvs;
     kvs.append(&mut acc.kvs);

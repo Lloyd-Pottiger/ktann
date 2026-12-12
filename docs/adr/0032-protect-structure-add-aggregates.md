@@ -23,13 +23,11 @@ Storage follows one rule: structure is protected, aggregates are commutative.
   cache epoch live in a separate `LeafCounter` updated by one 128-bit
   little-endian add per batch. Every membership change advances the epoch, so
   an unchanged epoch still proves unchanged membership.
-- Foreground writes protect what their outcome depends on: record existence,
-  the target leaf's structural `Header`, and a `Synopsis` only when they
-  expand it. Every transition that stops a leaf accepting writes rewrites or
-  clears that `Header`; an ancestor split or merge that moves the leaf's
-  incoming edge leaves the leaf reachable and does not abort the write. Two
-  writers to one leaf conflict only on the same Record ID or a shared synopsis
-  expansion.
+- Foreground writes protect what their outcome depends on: record existence
+  and the target leaf's structural `Header`. Every transition that stops a leaf
+  accepting writes rewrites or clears that `Header`; an ancestor split or merge
+  that moves the leaf's incoming edge leaves the leaf reachable and does not
+  abort the write. Two writers to one leaf conflict only on the same Record ID.
 - Exposure, `begin_merge`, and drain batches protect only structure. Atomic
   split and merge, which move a snapshot's exact entries, and completion,
   which needs an exact zero, additionally protect the source's counter.
@@ -45,8 +43,7 @@ Storage follows one rule: structure is protected, aggregates are commutative.
   count every drain batch changes, so promotion sees the drained counts.
 
 Split targets need no separate drain accounting: draining and foreground writes
-add to the same counter and expand the same synopsis, so the former
-`DrainHeader`/`DrainSynopsis` sidecars are gone. Internal partitions keep their
+add to the same counter, so the former `DrainHeader` sidecars are gone. Internal partitions keep their
 counts in a protected `Header`: their `ChildDelta` log needs a serial epoch per
 membership commit, and internal membership changes only through maintenance.
 

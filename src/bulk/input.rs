@@ -73,8 +73,8 @@ impl InputSnapshot {
 
     /// Reopens a snapshot against the trusted identity persisted by its owner.
     ///
-    /// The schema must match; metric, synopsis policy, Tree Key selection, and
-    /// partition capacities are consumer configuration rather than source shape.
+    /// The schema must match; metric, Tree Key selection, and partition
+    /// capacities are consumer configuration rather than source shape.
     ///
     /// # Errors
     ///

@@ -4,7 +4,7 @@ A partition stores one structural `Header` (advisory `parent_hint`, inline
 transition state, and for internal partitions exact count, cache epoch, and
 graph/digest metadata), a level-1 `LeafCounter` holding the leaf's exact count
 and cache epoch ([ADR 0032](0032-protect-structure-add-aggregates.md)),
-optional `Synopsis`, transient `ReceivingSplit`-only `Centroid`, and each
+transient `ReceivingSplit`-only `Centroid`, and each
 `ChildEntry` or `LeafEntry` (key-identified without duplicated IDs inside the
 value body) as independently addressable KV values rather than one monolithic
 partition blob. `VectorRecord`, `RecordLocation`, and `OpaquePayload` are

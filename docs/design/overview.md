@@ -34,7 +34,8 @@ mutually compatible.
 - Maintain split and merge topology asynchronously without a durable work queue,
   leader, lease, or unsearchable committed state.
 - Support Tree Key routing and SQL `WHERE`-style typed predicates. Every returned
-  hit satisfies the predicate; conservative synopses may only avoid work.
+  hit satisfies the predicate; conservative Tree Key range planning may only
+  avoid work.
 - Bound query work, transaction work, background concurrency, queues, retries,
   and memory.
 - Return original-vector exact distances for the bounded candidate set and make
@@ -62,10 +63,10 @@ mutually compatible.
    Location and one corresponding Leaf Entry in each committed state. Building
    data remains inaccessible until receipt-verified publication.
 2. A foreground mutation atomically changes the Vector Record, Record Location,
-   Leaf Entry, exact Partition Header counts (commutative Leaf Counter
-   additions with their `MaintenanceHint` marks), and affected Partition
-   Synopses. Partition structure is protected; aggregates change
-   commutatively, so concurrent membership changes to one leaf never conflict.
+   Leaf Entry, and exact Partition Header counts (commutative Leaf Counter
+   additions with their `MaintenanceHint` marks). Partition structure is
+   protected; aggregates change commutatively, so concurrent membership changes
+   to one leaf never conflict.
 3. Every ordinary non-root partition has exactly one incoming Child Entry. The
    only exception is a root-split target held exclusively by the root's inline
    `DrainingSplit` transition until root completion.
@@ -79,12 +80,10 @@ mutually compatible.
    marks its leaf, and maintenance clears a hint only after exact
    revalidation. Search remains strictly read-only while restarts and queue
    overflows recover via bounded hint scans.
-7. A Partition Synopsis is conservative: `NoMatch` proves no entry can satisfy
-   the predicate, and `AllMatch` proves every entry does. Non-Tree-Key fields
-   maintain their configured synopsis policy (default `MinMax` or opt-out
-   `None`); `LeafEntry` is keyed by Record ID and persists only
-   non-Tree-Key fields alongside a 1-bit RaBitQ code relative to its leaf's
-   immutable encoding center.
+7. `LeafEntry` is keyed by Record ID and persists exact non-Tree-Key filter
+   fields alongside a 1-bit RaBitQ code relative to its leaf's immutable
+   encoding center; Tree Key fields are omitted because the enclosing key
+   encodes them and predicates fold them away per tree before leaf traversal.
 8. One search uses one backend snapshot for Manifest validation, Tree Key
    enumeration, traversal, filtering, Vector Record loading, and exact rerank.
 9. Persistent Logical Index IDs and Partition Keys are never reused. Gaps are
@@ -113,7 +112,7 @@ CI both follow stable. Production code uses no nightly features.
 | [Public API](api.md) | caller-visible types, validation, configuration, errors, lifecycle calls |
 | [Bulk Build](bulk-build.md) | segmented input snapshots, coarse-shard planning, intra-shard balanced Lloyd refinement, memory-bounded upper trees, direct KV loading, local spill scratch, exact publication |
 | [Storage](storage.md) | backend transaction contract, logical keys/codecs, typed atomic operations, manifests |
-| [Filtering](filtering.md) | predicate semantics, Tree Key range planning, synopsis classification |
+| [Filtering](filtering.md) | predicate semantics, exact columnar evaluation, Tree Key range planning |
 | [Partition-local HNSW](partition-local-hnsw.md) | local graph model, source binding, deterministic tombstone bridging, and decoupled async graph maintenance |
 | [Search](search.md) | numeric semantics, RaBitQ, traversal, rerank, budgets, cache correctness |
 | [Maintenance](maintenance.md) | foreground routing and mutation protocol, tree shape, split/merge state machines |
@@ -140,7 +139,7 @@ The caller submits one mutation or an atomic batch. The engine validates the
 whole request before storage work, routes each record through its Tree Key and
 current searchable topology, locks the small set of authoritative state needed
 for the transition, and commits record, location, leaf membership, counts,
-synopses, and cache epochs together. Retryable conflicts restart the complete
+and cache epochs together. Retryable conflicts restart the complete
 attempt from a fresh transaction. `CommitOutcomeUnknown` is returned rather
 than guessed unless the operation has a documented idempotent recovery check.
 
@@ -159,9 +158,8 @@ completion protocol and no whole-load atomicity.
 Search validates the request and opens one consistent read snapshot. It is
 strictly read-only — performing zero storage writes and zero fixup queue offers
 or mutex operations. It plans Tree Key ranges, enumerates at most the Tree Key
-budget, traverses candidate partitions with a global deterministic budget, and
-uses persisted leaf synopses only for safe pruning. Exact typed evaluation
-precedes RaBitQ rough candidate selection, followed by exact `f64` reranking over
+budget, and traverses candidate partitions with a global deterministic budget.
+Exact typed evaluation precedes RaBitQ rough candidate selection, followed by exact `f64` reranking over
 an engine-sized candidate set from original vectors (via leaf
 epoch-validated cache hits or batched record reads). See
 [Search](search.md#6-search-algorithm) for traversal, routing, and rerank
@@ -232,8 +230,8 @@ Bulk Build does not replace an existing Active index.
   Tree Key budget before traversal, so tree count cannot create unbounded query
   memory.
 - Caches are process-local and byte-bounded. Persistent `cache_epoch` counters
-  make cached decoded partition bodies, persisted synopses, and leaf
-  validated `Arc<[f32]>` record vectors snapshot-safe; eviction policy is an
+  make cached decoded partition bodies and leaf validated `Arc<[f32]>` record
+  vectors snapshot-safe; eviction policy is an
   internal, benchmark-driven choice rather than a stable contract.
 - Logs and metrics never contain raw Index Names, Tree Keys, Record IDs, field
   values, vectors, or payloads. Traces may use the explicitly allowed stable
@@ -243,7 +241,7 @@ Bulk Build does not replace an existing Active index.
 ## 8. Validation
 
 Tests protect current contracts: backend transaction semantics; codec golden
-vectors; model-based mutation and crash histories; synopsis and numeric
+vectors; model-based mutation and crash histories; predicate and numeric
 properties; deterministic search budgets; lifecycle recovery; and focused
 recall, latency, contention, memory, and write-amplification benchmarks. See the
 [validation matrix](runtime-operations.md#8-whole-system-validation) for evidence.

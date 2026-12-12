@@ -7,16 +7,16 @@
 //! unique incoming references, complete graphs and centroid projections,
 //! exact Header counts and legal inline transition
 //! references, Record–Location–Leaf membership, Leaf Entry projection
-//! agreement, conservative Synopses, and allocator high-water marks — reads
-//! that single snapshot. Transaction expiry, deadline, and cancellation
+//! agreement, and allocator high-water marks — reads that single snapshot.
+//! Transaction expiry, deadline, and cancellation
 //! return errors rather than any cross-snapshot conclusion, so a large audit
 //! on a backend with a short snapshot lifetime (FoundationDB) runs against a
 //! caller-provided offline copy instead.
 //!
 //! One ordered scan of the index-owned key space is an ordered merge:
 //! Record Groups sort before Tree Manifests and partition bodies, and one
-//! partition's bodies sort Header, Synopsis, Centroid (transient
-//! `ReceivingSplit` only), then Leaf and Child Entries. The separate dense
+//! partition's bodies sort Header, LeafCenter (leaves only), Leaf and Child
+//! Entries, then Centroid (transient `ReceivingSplit` only). The separate dense
 //! `LeafCounter` family is read by a second cursor and merged into the
 //! partition walk by `(tree key, partition key)`, so each counter joins its
 //! partition's facts without buffering the family. The cross-range join state
@@ -33,19 +33,17 @@
 //! - [`VerifyIssueKind::InvalidEncoding`]: a key or value fails canonical
 //!   decoding, or a complete graph fails source/topology validation.
 //! - [`VerifyIssueKind::Reachability`]: a required object is missing (a
-//!   partition Header, a leaf's Leaf Counter or Synopsis, a `ReceivingSplit`
+//!   partition Header, a leaf's Leaf Counter or LeafCenter, a `ReceivingSplit`
 //!   target's transient Centroid, a tree root, an edge target, the
 //!   allocator) or an unowned object exists (a partition without a Tree
-//!   Manifest, an unreachable partition, an internal partition's Synopsis, a
-//!   stray Centroid outside `ReceivingSplit`, an illegal transition reference).
+//!   Manifest, an unreachable partition, a stray Centroid outside
+//!   `ReceivingSplit`, an illegal transition reference).
 //! - [`VerifyIssueKind::Membership`]: a Child Entry edge or Record Group
 //!   membership is invalid or duplicated.
 //! - [`VerifyIssueKind::CountMismatch`]: a stored exact count or high-water
 //!   mark disagrees with its logical contents.
 //! - [`VerifyIssueKind::RecordProjectionMismatch`]: a Leaf Entry's fields or
 //!   RaBitQ code disagree with its Vector Record.
-//! - [`VerifyIssueKind::SynopsisNotConservative`]: a stored leaf Synopsis
-//!   does not cover the contents recomputed from the Leaf Entries.
 //!
 //! Issues carry only allowlisted identifiers: the Logical Index ID, a
 //! domain-separated hash of the Tree Key, the Partition Key, and an optional
@@ -246,9 +244,7 @@ impl<'m> Context<'m> {
                 self.counts.partitions = self.counts.partitions.saturating_add(1);
                 self.note_entries(1, u32::try_from(counter.entry_count()).unwrap_or(u32::MAX));
             }
-            PersistentValue::PartitionSynopsis(_)
-            | PersistentValue::PartitionCentroid(_)
-            | PersistentValue::LeafCenter(_) => {
+            PersistentValue::PartitionCentroid(_) | PersistentValue::LeafCenter(_) => {
                 self.counts.partitions = self.counts.partitions.saturating_add(1);
             }
             PersistentValue::LeafEntry(_) | PersistentValue::ChildEntry(_) => {
@@ -333,7 +329,7 @@ async fn scan_index<B: Backend, T: ReadOps>(
 ) -> Result<()> {
     let mut ledgers = Ledgers {
         records: RecordLedger::new(cx.manifest)?,
-        topology: TopologyLedger::new(cx.manifest),
+        topology: TopologyLedger::new(),
         graphs: graphs::GraphLedger::default(),
     };
     let index = keys::index_range(cx.index());
@@ -532,7 +528,6 @@ async fn process_item<B: Backend>(
         LogicalKey::TreeManifest { .. }
             | LogicalKey::Header { .. }
             | LogicalKey::LeafCounter { .. }
-            | LogicalKey::Synopsis { .. }
             | LogicalKey::Centroid { .. }
             | LogicalKey::LeafCenter { .. }
             | LogicalKey::LeafEntry { .. }
@@ -566,16 +561,6 @@ async fn process_item<B: Backend>(
             PersistentValue::PartitionHeader(header),
         ) => {
             topology.absorb_header(cx, tree_key, *partition, header);
-        }
-        (
-            LogicalKey::Synopsis {
-                tree_key,
-                partition,
-                ..
-            },
-            PersistentValue::PartitionSynopsis(synopsis),
-        ) => {
-            topology.absorb_synopsis(cx, tree_key, *partition, synopsis);
         }
         (
             LogicalKey::LeafCounter {
@@ -614,7 +599,7 @@ async fn process_item<B: Backend>(
                 id,
                 ..
             },
-            PersistentValue::LeafEntry(entry),
+            PersistentValue::LeafEntry(_),
         ) => {
             topology.absorb_leaf_entry(
                 cx,
@@ -623,7 +608,6 @@ async fn process_item<B: Backend>(
                     tree_key,
                     partition: *partition,
                     id,
-                    entry: &entry,
                     raw_value: item.value(),
                 },
             );
@@ -681,7 +665,6 @@ async fn process_item<B: Backend>(
 fn partition_key(key: &LogicalKey) -> Option<PartitionKey> {
     match key {
         LogicalKey::Header { partition, .. }
-        | LogicalKey::Synopsis { partition, .. }
         | LogicalKey::LeafCounter { partition, .. }
         | LogicalKey::Centroid { partition, .. }
         | LogicalKey::LeafCenter { partition, .. }

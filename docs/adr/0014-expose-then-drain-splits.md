@@ -13,8 +13,8 @@ leaf advances that epoch, an unchanged epoch proves all snapshot `LeafEntry`s
 and `RecordLocation`s remain current under a strict 5-key conflict set
 (`Manifest`, `Header(L)`, `LeafCounter(L)`, `Header(P)`, `ChildEntry(P, L)`;
 or 3 keys for root).
-The single transaction creates both `Ready` targets with exact counts, exact
-`PartitionSynopsis`es, `LeafCenter`s quantized from the trained centroids,
+The single transaction creates both `Ready` targets with exact counts,
+`LeafCenter`s quantized from the trained centroids,
 re-encoded `LeafEntry` codes, repointed `RecordLocation`s,
 and no transient centroids; emits one `+2/-1` parent `ChildDelta`
 (or promotes root `PartitionKey(1)` in place using point deletes only); deletes
@@ -36,9 +36,8 @@ Exposure and drain batches protect only partition structure, and leaf counts
 move through commutative Leaf Counter adds
 ([ADR 0032](0032-protect-structure-add-aggregates.md)). Redirected foreground
 writes validate only `Header(target)`'s inline `ReceivingSplit { source }`, so
-they never conflict with draining except on the same moved entry or a shared
-`Synopsis` expansion, and a continuously written source still exposes and
-drains. Exact source count zero, read with the source's Leaf Counter protected,
+they never conflict with draining except on the same moved entry, and a
+continuously written source still exposes and drains. Exact source count zero, read with the source's Leaf Counter protected,
 is the sole proof of emptiness; completion deletes both targets' transient
 `Centroid` keys, promotes both targets to `Ready` by rewriting only their
 structure, and removes a non-root source or converts root `PartitionKey(1)` in

@@ -15,8 +15,8 @@ use crate::storage::backend::WriteTxn;
 use crate::storage::keys::{LogicalKey, TreeKey};
 use crate::storage::topology;
 use crate::storage::values::{
-    IndexManifest, LeafCenterValue, PartitionHeader, PartitionSynopsis, PartitionTransition,
-    PersistentValue, TreeManifest, expect_tree_manifest,
+    IndexManifest, LeafCenterValue, PartitionHeader, PartitionTransition, PersistentValue,
+    TreeManifest, expect_tree_manifest,
 };
 
 /// The outcome of lazily creating one Tree Key's tree.
@@ -74,12 +74,11 @@ pub async fn read_tree_manifest<T: ReadOps>(
 ///
 /// The commit installs the Tree Manifest with stable root Partition Key 1 and
 /// high-water mark 1, the root Header (level 1, zero entries, epoch zero,
-/// `parent_hint = None`, `Ready`), the root leaf's immutable `LeafCenter`
+/// `parent_hint = None`, `Ready`), and the root leaf's immutable `LeafCenter`
 /// quantized from `center` (a preprocessed rotated vector, typically the
-/// first vector routed into the new tree), and the canonical empty Synopsis
-/// when the schema tracks synopses. When another transaction already created the tree
-/// this call returns [`TreeCreation::AlreadyExists`] without changing any
-/// committed value.
+/// first vector routed into the new tree). When another transaction already
+/// created the tree this call returns [`TreeCreation::AlreadyExists`] without
+/// changing any committed value.
 pub async fn create_tree<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
     tree_key: &TreeKey,
@@ -120,16 +119,6 @@ pub async fn create_tree<T: WriteTxn>(
         },
         PersistentValue::LeafCenter(LeafCenterValue::new(center)),
     )?;
-    if manifest.has_synopsis() {
-        mutations.put(
-            LogicalKey::Synopsis {
-                index,
-                tree_key: tree_key.clone(),
-                partition: root,
-            },
-            PersistentValue::PartitionSynopsis(PartitionSynopsis::empty(manifest)),
-        )?;
-    }
     txn.apply(mutations).await?;
     Ok(TreeCreation::Created)
 }

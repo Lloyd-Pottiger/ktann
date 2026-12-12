@@ -7,8 +7,8 @@ use ktann::storage::backend::{Backend, ScanLimits, WriteTxn};
 use ktann::storage::keys::{self, LogicalKey, TreeKey};
 use ktann::storage::tree_manifest::{self, PartitionKeyReservation, TreeCreation};
 use ktann::storage::values::{
-    IndexLifecycle, IndexManifest, PartitionHeader, PartitionSynopsis, PartitionTransition,
-    PersistentValue, StoredHeader, TreeManifest,
+    IndexLifecycle, IndexManifest, PartitionHeader, PartitionTransition, PersistentValue,
+    StoredHeader, TreeManifest,
 };
 
 use crate::support::MemoryBackend;
@@ -52,7 +52,7 @@ async fn read_value(
 
 #[tokio::test]
 async fn creation_installs_the_manifest_and_the_initial_leaf_root() {
-    // Tree-Key-only schema: zero non-Tree-Key fields -> no Synopsis row persisted.
+    // Tree-Key-only schema: root partition persists Header and LeafCenter (2 keys).
     let backend = MemoryBackend::new();
     let manifest = manifest();
     let key = tree_key(1);
@@ -89,20 +89,6 @@ async fn creation_installs_the_manifest_and_the_initial_leaf_root() {
         PersistentValue::PartitionHeader(StoredHeader::from(
             PartitionHeader::new(1, 0, 0, None, PartitionTransition::Ready).expect("header")
         ))
-    );
-    assert_eq!(
-        read_value(
-            &backend,
-            &manifest,
-            LogicalKey::Synopsis {
-                index: id(7),
-                tree_key: key.clone(),
-                partition: pk(1),
-            },
-        )
-        .await,
-        None,
-        "Tree-Key-only schema must not persist a Synopsis row"
     );
 
     // The directory holds exactly one entry, the root prefix holds only the
@@ -146,7 +132,7 @@ async fn creation_installs_the_manifest_and_the_initial_leaf_root() {
         .is_some()
     );
 
-    // Schema with a non-Tree-Key field also persists a Synopsis (3 prefix keys).
+    // Schema with a non-Tree-Key field also persists only Header and LeafCenter (2 prefix keys).
     let with_non_tk = IndexManifest::new(
         IndexLifecycle::Active,
         id(8),
@@ -170,20 +156,6 @@ async fn creation_installs_the_manifest_and_the_initial_leaf_root() {
         TreeCreation::Created
     );
     txn.commit().await.expect("commit");
-    assert_eq!(
-        read_value(
-            &backend,
-            &with_non_tk,
-            LogicalKey::Synopsis {
-                index: id(8),
-                tree_key: key.clone(),
-                partition: pk(1),
-            },
-        )
-        .await
-        .expect("root synopsis"),
-        PersistentValue::PartitionSynopsis(PartitionSynopsis::empty(&with_non_tk))
-    );
     let mut txn = read_txn(&backend, &with_non_tk).await;
     let root = txn
         .scan(
@@ -196,7 +168,7 @@ async fn creation_installs_the_manifest_and_the_initial_leaf_root() {
         )
         .await
         .expect("scan root");
-    assert_eq!(root.items().len(), 3);
+    assert_eq!(root.items().len(), 2);
 }
 
 #[tokio::test]

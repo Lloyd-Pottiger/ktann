@@ -18,6 +18,6 @@ Index Name proves completion while the same name-to-ID mapping permits retry.
 Unsupported formats are rejected and immutable schema, metric, quantizer, or Tree-Key
 changes require a new Logical Index rather than online migration.
 
-IndexConfig contains persistent caller choices: dimension, metric, ordered field schema, ordered Tree Key fields, per-field `MinMax` or `None` synopsis policy, and partition entry thresholds. RuntimeConfig controls process caches, maintenance, and default search policy. SearchOptions provides request-level search settings. Adapter configuration owns backend controls such as RocksDB blocking concurrency.
+IndexConfig contains persistent caller choices: dimension, metric, ordered field schema, ordered Tree Key fields, and partition entry thresholds. RuntimeConfig controls process caches, maintenance, and default search policy. SearchOptions provides request-level search settings. Adapter configuration owns backend controls such as RocksDB blocking concurrency.
 
-The Persistent Format defines RaBitQ, binary fanout, Lloyd iteration count, rotation algorithm, and safety limits. The Index Manifest stores the canonical caller configuration, persistent format version, Logical Index ID, and rotation seed; non-Tree-Key synopsis mappings are derived deterministically from `IndexConfig` on construction and decode rather than persisted redundantly on wire. Idempotent create compares the canonical caller configuration.
+The Persistent Format defines RaBitQ, binary fanout, Lloyd iteration count, rotation algorithm, and safety limits. The Index Manifest stores the canonical caller configuration, persistent format version, Logical Index ID, and rotation seed. Idempotent create compares the canonical caller configuration.

@@ -7,12 +7,9 @@ use std::time::Duration;
 
 use sysinfo::{MemoryRefreshKind, System};
 
-use super::schema::{MAX_ENCODED_SYNOPSIS_BYTES, MAX_FIELDS, MAX_STRING_BYTES};
+use super::schema::{MAX_FIELDS, MAX_STRING_BYTES};
 use super::search::{DEFAULT_LEAF_BEAM_SIZE, MAX_LEAF_BEAM_SIZE};
-use super::{
-    DataType, Error, FieldId, FieldSchema, Metric, Result, SearchBudgets, SynopsisConfig,
-    maximum_typed_value_len,
-};
+use super::{DataType, Error, FieldId, FieldSchema, Metric, Result, SearchBudgets};
 
 pub(crate) const MAX_DIMENSION: usize = 16_384;
 const MAX_TREE_KEY_BYTES: usize = 8 * 1_024;
@@ -220,53 +217,6 @@ impl IndexConfig {
         )
     }
 
-    /// Returns whether the field at schema position `index` is a Tree Key field.
-    pub(crate) fn is_tree_key_field(&self, index: usize) -> bool {
-        self.tree_key_fields
-            .iter()
-            .any(|field_id| usize::from(field_id.0) == index)
-    }
-
-    /// Returns whether the field at schema position `index` participates in
-    /// persisted `PartitionSynopsis` rows (non-Tree-Key and not `SynopsisConfig::None`).
-    pub(crate) fn is_synopsis_field(&self, index: usize) -> bool {
-        !self.is_tree_key_field(index)
-            && !matches!(self.fields[index].synopsis(), SynopsisConfig::None)
-    }
-
-    /// Returns whether this schema has at least one synopsis-tracked field and
-    /// therefore persists `PartitionSynopsis` rows on Leaf Partitions.
-    pub(crate) fn has_synopsis(&self) -> bool {
-        (0..self.fields.len()).any(|index| self.is_synopsis_field(index))
-    }
-
-    /// Returns the exact maximum encoded `PartitionSynopsis` byte length for
-    /// this configuration (`0` when no fields maintain a synopsis).
-    ///
-    /// Shared by `IndexConfig::validate_schema` and `IndexManifest` so config
-    /// validation and manifest creation enforce the exact same byte boundary.
-    pub(crate) fn maximum_synopsis_encoded_len(&self) -> Result<usize> {
-        if !self.has_synopsis() {
-            return Ok(0);
-        }
-        // ValueKind tag (1 byte) + synopsis-tracked field count (u16).
-        let mut size = 1_usize + 2;
-        for (index, field) in self.fields.iter().enumerate() {
-            if !self.is_synopsis_field(index) {
-                continue;
-            }
-            let extrema_bytes = maximum_typed_value_len(field.data_type())
-                .checked_mul(2)
-                .ok_or_else(Error::invalid_argument)?;
-            // Flags byte (1) + min/max extrema.
-            size = size
-                .checked_add(1)
-                .and_then(|bytes| bytes.checked_add(extrema_bytes))
-                .ok_or_else(Error::invalid_argument)?;
-        }
-        Ok(size)
-    }
-
     /// Validates the field inventory and index-wide limits before any storage work begins.
     fn validate_schema(&self) -> Result<()> {
         if self.fields.len() > MAX_FIELDS {
@@ -277,9 +227,6 @@ impl IndexConfig {
             if !names.insert(field.name()) {
                 return Err(Error::invalid_argument());
             }
-        }
-        if self.maximum_synopsis_encoded_len()? > MAX_ENCODED_SYNOPSIS_BYTES {
-            return Err(Error::invalid_argument());
         }
         Ok(())
     }
@@ -763,20 +710,5 @@ mod tests {
                 .with_partition_cache_bytes(auto)
                 .expect("resolved auto cache bytes")
         );
-    }
-
-    #[test]
-    fn synopsis_none_excludes_field_from_synopsis_tracking() {
-        let config = IndexConfig::new(4, Metric::L2)
-            .expect("config")
-            .with_fields(vec![
-                FieldSchema::new("raw_tag", DataType::String)
-                    .expect("field")
-                    .with_synopsis(SynopsisConfig::None),
-            ])
-            .expect("fields");
-        assert!(!config.is_synopsis_field(0));
-        assert!(!config.has_synopsis());
-        assert_eq!(config.maximum_synopsis_encoded_len().expect("len"), 0);
     }
 }

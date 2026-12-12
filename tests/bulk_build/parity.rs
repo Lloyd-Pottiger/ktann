@@ -126,7 +126,7 @@ async fn bulk_emits_record_groups_in_canonical_escaped_id_order() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn in_memory_and_disk_modes_match_each_other_and_online_leaf_values() {
-    // Cover all three metrics, both keyed (zero-synopsis) and unkeyed (MinMax)
+    // Cover all three metrics, both keyed (0 leaf fields) and unkeyed (projected leaf fields)
     // layouts, and all three build modes without repeating orthogonal combinations.
     for (metric, keyed) in [
         (Metric::L2, false),

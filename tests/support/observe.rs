@@ -342,7 +342,7 @@ const ALLOWED_LABEL_VALUES: &[(&str, &[&str])] = &[
             "apply",
         ],
     ),
-    ("level", &["leaf", "internal", "synopsis", "record"]),
+    ("level", &["leaf", "internal", "record"]),
     (
         "result",
         &[
@@ -373,7 +373,6 @@ const ALLOWED_LABEL_VALUES: &[(&str, &[&str])] = &[
             "membership",
             "count_mismatch",
             "record_projection_mismatch",
-            "synopsis_not_conservative",
         ],
     ),
     ("gate", &["in_flight_slot", "backlog"]),
