@@ -25,11 +25,14 @@ use crate::api::{
     Error, ErrorKind, OperationOptions, PartitionKey, PayloadProjection, Result, StoredRecord,
 };
 use crate::storage::backend::{Backend, ReadOps};
-use crate::storage::keys::{LogicalKey, TreeKey};
+use crate::storage::keys::{self, LogicalKey, TreeKey};
 use crate::storage::values::{
-    IndexLifecycle, IndexManifest, PartitionHeader, PersistentValue, ValueCodec,
+    IndexLifecycle, IndexManifest, LeafCounter, PartitionHeader, PersistentValue, StoredHeader,
+    ValueCodec,
 };
-use crate::storage::{ReadLogicalTxn, RecordGroupRead, topology};
+use crate::storage::{
+    ReadLogicalTxn, RecordGroupRead, decode_record_groups, encode_record_group_keys,
+};
 
 use super::lifecycle::RetryPolicy;
 
@@ -69,7 +72,8 @@ where
     }
 }
 
-/// Reads one Vector Record as a public projection.
+/// Reads one Vector Record as a public projection, coalescing Manifest
+/// validation and the Record Group point reads into one snapshot `batch_get`.
 pub(crate) async fn get_record<B: Backend>(
     backend: &B,
     options: &OperationOptions,
@@ -80,15 +84,23 @@ pub(crate) async fn get_record<B: Backend>(
 ) -> Result<Option<StoredRecord>> {
     let id = &id;
     retry_read(options, retry, || async move {
-        let mut txn = open_validated_read(backend, handle_manifest).await?;
-        let group = txn.read_record_group(id.clone(), include_payload).await?;
+        let mut groups = read_coalesced_record_groups(
+            backend,
+            handle_manifest,
+            std::slice::from_ref(id),
+            include_payload,
+        )
+        .await?;
+        let group = groups.pop().ok_or_else(|| Error::new(ErrorKind::Backend))?;
         super::check_control(options)?;
         Ok(group.map(|group| stored_record(id.clone(), include_payload, group)))
     })
     .await
 }
 
-/// Reads Vector Records in input order while preserving duplicates and gaps.
+/// Reads Vector Records in input order while preserving duplicates and gaps,
+/// coalescing Manifest validation and every Record Group read into one
+/// snapshot `batch_get`.
 pub(crate) async fn batch_get_records<B: Backend>(
     backend: &B,
     options: &OperationOptions,
@@ -99,8 +111,8 @@ pub(crate) async fn batch_get_records<B: Backend>(
 ) -> Result<Vec<Option<StoredRecord>>> {
     let ids = &ids;
     retry_read(options, retry, || async move {
-        let mut txn = open_validated_read(backend, handle_manifest).await?;
-        let groups = txn.read_record_groups(ids, include_payload).await?;
+        let groups =
+            read_coalesced_record_groups(backend, handle_manifest, ids, include_payload).await?;
         super::check_control(options)?;
         Ok(ids
             .iter()
@@ -109,6 +121,40 @@ pub(crate) async fn batch_get_records<B: Backend>(
             .collect())
     })
     .await
+}
+
+/// Coalesces Active Manifest validation with the Record Group point reads of
+/// `ids` in one snapshot round trip, always validating the Manifest before
+/// decoding any record key.
+async fn read_coalesced_record_groups<B: Backend>(
+    backend: &B,
+    handle_manifest: &IndexManifest,
+    ids: &[Bytes],
+    include_payload: bool,
+) -> Result<Vec<Option<RecordGroupRead>>> {
+    if ids.is_empty() {
+        let _ = open_validated_read(backend, handle_manifest).await?;
+        return Ok(Vec::new());
+    }
+    let (keys, encoded) = encode_record_group_keys(handle_manifest, ids, include_payload)?;
+    let manifest_key = handle_manifest.manifest_key();
+    let mut all_keys = Vec::with_capacity(1 + encoded.len());
+    all_keys.push(manifest_key);
+    all_keys.extend(encoded);
+    all_keys
+        .iter()
+        .try_fold(0_usize, |bytes, key| bytes.checked_add(key.len()))
+        .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
+    let expected_len = all_keys.len();
+
+    let mut raw = backend.begin_read().await?;
+    let mut values = raw.batch_get(all_keys).await?;
+    if values.len() != expected_len {
+        return Err(Error::new(ErrorKind::Backend));
+    }
+    let manifest_raw = values.remove(0);
+    validate_raw_active_manifest(manifest_raw, handle_manifest)?;
+    decode_record_groups(handle_manifest, &keys, values, ids.len(), include_payload)
 }
 
 /// Validates raw persisted Manifest bytes against the opened Active handle.
@@ -162,7 +208,8 @@ pub(crate) struct PartitionRead<'m, T> {
     pub(crate) header: PartitionHeader,
 }
 
-/// Opens one validated snapshot and reads a partition's authoritative Header.
+/// Opens one validated snapshot and reads a partition's authoritative Header
+/// in a single coalesced `batch_get` round trip.
 ///
 /// An absent Header means the partition was removed or never existed.
 pub(crate) async fn open_authority_read<'b, 'm, B: Backend>(
@@ -171,15 +218,67 @@ pub(crate) async fn open_authority_read<'b, 'm, B: Backend>(
     tree_key: &TreeKey,
     partition: PartitionKey,
 ) -> Result<Option<PartitionRead<'m, B::ReadTxn<'b>>>> {
-    let mut txn = open_validated_read(backend, handle_manifest).await?;
-    let header = topology::read_header_opt(
-        &mut txn,
-        handle_manifest.logical_index_id(),
-        tree_key,
-        partition,
-    )
-    .await?;
-    Ok(header.map(|header| PartitionRead { txn, header }))
+    let (read, _) =
+        open_authority_read_inner(backend, handle_manifest, tree_key, partition, false).await?;
+    Ok(read)
+}
+
+/// Opens one validated snapshot and reads a partition's authoritative Header
+/// together with its raw `MaintenanceHint` bytes in one coalesced `batch_get`.
+///
+/// Callers validate the optional raw hint bytes only when classifying a stale
+/// partition, avoiding extra round trips without changing fail-closed behavior.
+pub(crate) async fn open_authority_read_with_hint<'b, 'm, B: Backend>(
+    backend: &'b B,
+    handle_manifest: &'m IndexManifest,
+    tree_key: &TreeKey,
+    partition: PartitionKey,
+) -> Result<(Option<PartitionRead<'m, B::ReadTxn<'b>>>, Option<Bytes>)> {
+    open_authority_read_inner(backend, handle_manifest, tree_key, partition, true).await
+}
+
+async fn open_authority_read_inner<'b, 'm, B: Backend>(
+    backend: &'b B,
+    handle_manifest: &'m IndexManifest,
+    tree_key: &TreeKey,
+    partition: PartitionKey,
+    include_hint: bool,
+) -> Result<(Option<PartitionRead<'m, B::ReadTxn<'b>>>, Option<Bytes>)> {
+    let index = handle_manifest.logical_index_id();
+    let mut batch = Vec::with_capacity(if include_hint { 4 } else { 3 });
+    batch.push(handle_manifest.manifest_key());
+    batch.push(keys::header_key(index, tree_key, partition).into());
+    batch.push(keys::leaf_counter_key(index, tree_key, partition).into());
+    if include_hint {
+        batch.push(keys::maintenance_hint_key(index, tree_key, partition).into());
+    }
+    let expected = batch.len();
+
+    let mut raw = backend.begin_read().await?;
+    let values = raw.batch_get(batch).await?;
+    if values.len() != expected {
+        return Err(Error::new(ErrorKind::Backend));
+    }
+    let mut values = values.into_iter();
+    validate_raw_active_manifest(values.next().flatten(), handle_manifest)?;
+    let raw_header = values.next().flatten();
+    let raw_counter = values.next().flatten();
+    let raw_hint = if include_hint {
+        values.next().flatten()
+    } else {
+        None
+    };
+
+    let counter = raw_counter.map(LeafCounter::decode_raw).transpose()?;
+    let header = match raw_header {
+        Some(bytes) => {
+            Some(StoredHeader::decode_raw_for_partition(partition, bytes)?.with_counter(counter)?)
+        }
+        None if counter.is_none() => None,
+        None => return Err(Error::new(ErrorKind::Corruption)),
+    };
+    let txn = ReadLogicalTxn::for_index(raw, handle_manifest);
+    Ok((header.map(|header| PartitionRead { txn, header }), raw_hint))
 }
 
 /// Classifies the persisted Manifest of the opened handle in one snapshot.

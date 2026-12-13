@@ -14,7 +14,7 @@ use crate::storage::values::{
     CHILD_DELTA_WINDOW, ChildDelta, IndexManifest, PartitionHeader, ValueCodec,
     child_code_digest_u128, expect_child_entry,
 };
-use crate::storage::{LogicalRange, LogicalReader, LogicalScanCursor};
+use crate::storage::{LogicalRange, LogicalReader, LogicalScanCursor, RawScanPage};
 
 use super::internal::{BodyEntries, CachedBody, InternalBody, InternalBodyBuilder, SoaBuffers};
 use super::leaf::LeafBodyBuilder;
@@ -43,6 +43,17 @@ pub(crate) const BODY_PREFETCH_MAX_BYTES: usize = 32 * 1024 * 1024;
 /// `CHILD_DELTA_WINDOW` key-only deltas.
 const CHILD_DELTA_SCAN_BYTES: usize = 1 << 20;
 
+/// Conservative decoded-size estimate of one leaf body with `entry_count` entries.
+pub(crate) fn estimated_leaf_body_bytes(entry_count: usize, dimension: usize) -> usize {
+    // FastScan blocks pad entries to whole blocks of sign words plus 22
+    // factor bytes; add a 44-byte ID allowance per entry and the center.
+    let row_bytes = dimension.div_ceil(64).saturating_mul(8);
+    entry_count
+        .next_multiple_of(crate::search::rabitq::BLOCK)
+        .saturating_mul(row_bytes.saturating_add(22 + 44))
+        .saturating_add(dimension.saturating_mul(2))
+}
+
 /// Conservative decoded-size estimate used to bound in-flight prefetch waves.
 fn estimated_body_bytes(header: &PartitionHeader, dimension: usize) -> usize {
     if header.level() > 1 {
@@ -51,13 +62,7 @@ fn estimated_body_bytes(header: &PartitionHeader, dimension: usize) -> usize {
                 bytes.saturating_add(size_of::<CachedBody>())
             })
     } else {
-        // FastScan blocks pad entries to whole blocks of sign words plus 22
-        // factor bytes; add a 44-byte ID allowance per entry and the center.
-        let row_bytes = dimension.div_ceil(64).saturating_mul(8);
-        (header.entry_count() as usize)
-            .next_multiple_of(crate::search::rabitq::BLOCK)
-            .saturating_mul(row_bytes.saturating_add(22 + 44))
-            .saturating_add(dimension.saturating_mul(2))
+        estimated_leaf_body_bytes(header.entry_count() as usize, dimension)
     }
 }
 
@@ -79,6 +84,7 @@ pub(crate) struct BodyScan {
     range: LogicalRange,
     estimated_bytes: usize,
     stale: Option<Arc<CachedBody>>,
+    prefetched_page: Option<RawScanPage>,
 }
 
 impl BodyScan {
@@ -109,7 +115,15 @@ impl BodyScan {
             range,
             estimated_bytes: estimated_body_bytes(&header, manifest.config().dimension()),
             stale,
+            prefetched_page: None,
         })
+    }
+
+    /// Attaches a speculatively prefetched first raw scan page read alongside
+    /// metadata in RTT 1.
+    pub(crate) fn with_prefetched_page(mut self, page: Option<RawScanPage>) -> Self {
+        self.prefetched_page = page;
+        self
     }
 
     /// Conservative decoded size of the body, bounding in-flight load waves.
@@ -349,10 +363,16 @@ async fn scan_bodies_lockstep<R: LogicalReader>(
     limits: ScanLimits,
     check: &(impl Fn() -> Result<()> + Sync),
 ) -> Result<Vec<(CacheKey, Arc<CachedBody>)>> {
-    let mut decoders: Vec<BodyDecoder> = scans
-        .into_iter()
-        .map(|scan| BodyDecoder::new(scan, manifest, limits))
-        .collect();
+    let mut decoders = Vec::with_capacity(scans.len());
+    for mut scan in scans {
+        let prefetched = scan.prefetched_page.take();
+        let mut decoder = BodyDecoder::new(scan, manifest, limits);
+        if let Some((items, next_cursor)) = prefetched {
+            check()?;
+            decoder.push_page(items, next_cursor, manifest)?;
+        }
+        decoders.push(decoder);
+    }
     scan_lockstep(reader, manifest, &mut decoders, limits, check).await?;
     decoders.into_iter().map(BodyDecoder::finish).collect()
 }

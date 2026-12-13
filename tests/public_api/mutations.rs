@@ -743,17 +743,17 @@ async fn batched_inserts_share_routing_and_apply_writes_once() {
     assert_eq!(outcomes.len(), N);
 
     let counts = backend.operation_counts();
-    // One point read validates the Manifest. One grouped descent for the
-    // whole batch reads the steady-state root view (Header and Leaf Counter,
-    // skipping Tree Manifest), one batched view read for both Ready leaves
-    // (keeping all descent authority reads unprotected), and one standalone
+    // Manifest validation coalesces with the steady-state root view (Header and
+    // Leaf Counter, skipping Tree Manifest) in RTT 1 (zero standalone `get`).
+    // Grouped descent then issues one batched view read for both Ready leaves
+    // (keeping all descent authority reads unprotected) and one standalone
     // Child Entry scan for the single root body; one coalesced snapshot batch
     // then warms validation and membership keys. All are independent of the
     // batch size.
-    assert_eq!(counts.get, 1, "Manifest read: {counts:?}");
+    assert_eq!(counts.get, 0, "Manifest coalesced into RTT 1: {counts:?}");
     assert_eq!(
         counts.batch_get, 3,
-        "root, leaf, and warm batches: {counts:?}"
+        "Manifest+root, leaf, and warm batches: {counts:?}"
     );
     assert_eq!(counts.scan, 1, "single-body root scan: {counts:?}");
     assert_eq!(counts.batch_scan, 0, "batched scan rounds: {counts:?}");
@@ -836,13 +836,13 @@ async fn batched_routing_reads_authority_once_per_tree_level() {
         .expect("batch insert");
 
     let counts = backend.operation_counts();
-    // The route reads the root view in one batch (skipping steady-state Tree
-    // Manifest) and both level-two and level-one candidates as two batched
-    // authority waves, followed by one coalesced validation + membership batch.
-    assert_eq!(counts.get, 1, "Manifest read: {counts:?}");
+    // RTT 1 coalesces Manifest validation with the root view (skipping
+    // steady-state Tree Manifest), followed by two batched authority waves and
+    // one coalesced validation + membership batch.
+    assert_eq!(counts.get, 0, "Manifest coalesced into RTT 1: {counts:?}");
     assert_eq!(
         counts.batch_get, 4,
-        "root view, two authority waves, and warm batch: {counts:?}"
+        "Manifest+root view, two authority waves, and warm batch: {counts:?}"
     );
     // The single-body root wave uses one standalone scan, and the two-body
     // level-two wave scans both bodies in one batched lockstep round instead
@@ -949,13 +949,13 @@ async fn batched_upserts_read_locations_in_one_call() {
         vec![MutationOutcome::Upserted { replaced: true }; N]
     );
 
-    // One hoisted batched read loads every item's Record and Location pair to
-    // decide insert versus replace, the descent reads the leaf root's view,
-    // and a coalesced batch warms routed leaf validation and every remaining
-    // membership key; the membership operations re-read from the
-    // transaction-local cache.
+    // RTT 1 coalesces Manifest validation, every hoisted Record and Location
+    // pair, and the hinted leaf-root view into one batch_get (-2 RTTs); RTT 2
+    // warms the remaining LeafEntry and LeafCenter keys so membership updates
+    // execute from the transaction-local cache.
     let counts = backend.operation_counts();
-    assert_eq!(counts.batch_get, 3, "batched reads: {counts:?}");
+    assert_eq!(counts.get, 0, "point reads: {counts:?}");
+    assert_eq!(counts.batch_get, 2, "batched reads: {counts:?}");
 
     for i in 0..N as u8 {
         let stored = index
@@ -1008,13 +1008,12 @@ async fn batched_deletes_read_membership_in_bounded_calls() {
     );
 
     let counts = backend.operation_counts();
-    // One prefetch batch warms every Record/Location pair and a second warms
-    // the Leaf Entries and leaf views of the records that exist (the absent
-    // Record ID contributes no leaf key); the per-item delete checks are then
-    // cache hits.
+    // RTT 1 coalesces Manifest validation with every hoisted Record/Location
+    // pair (-1 RTT), and RTT 2 warms the Leaf Entries and leaf views of the
+    // records that exist (the absent Record ID contributes no leaf key); the
+    // per-item delete checks are then cache hits.
     assert_eq!(counts.batch_get, 2, "batched reads: {counts:?}");
-    // The Manifest validation is the only remaining point read.
-    assert_eq!(counts.get, 1, "point reads: {counts:?}");
+    assert_eq!(counts.get, 0, "point reads: {counts:?}");
     for i in 0..N as u8 {
         assert_record_absent(&index, &rid(i)).await;
     }
@@ -1319,4 +1318,117 @@ async fn write_routing_cache_reuses_only_matching_committed_bodies() {
         );
         runtime.shutdown().await.expect("shutdown");
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn coalesced_mutation_manifest_validation_fails_closed_before_prefetched_keys() {
+    use ktann::storage::backend::WriteTxn;
+    use ktann::storage::keys;
+    use ktann::storage::values::{IndexLifecycle, IndexManifest, PersistentValue, ValueCodec};
+
+    let shared = backend(TestConfig::default());
+    let runtime =
+        Runtime::new(shared.clone(), crate::support::manual_maintenance_config()).expect("runtime");
+    let cfg = config_1d();
+    let index = runtime
+        .create_index("mut-manifest-first", cfg.clone())
+        .await
+        .expect("create index");
+    index
+        .insert(record_1d(b"existing", 1.0, 1))
+        .await
+        .expect("seed insert");
+
+    // Corrupt both Record("existing") and root Header(1) while flipping
+    // Manifest to Building: insert, upsert, and delete must all fail closed
+    // with IndexBuilding before inspecting any prefetched key.
+    let index_id = index.logical_index_id();
+    let tk = tree_key(1);
+    {
+        let mut raw = shared.begin_write().await.expect("begin write");
+        raw.put(
+            Bytes::from(keys::record_key(index_id, &Bytes::from_static(b"existing")).unwrap()),
+            Bytes::from_static(b"corrupt-record"),
+        )
+        .await
+        .expect("corrupt record");
+        raw.put(
+            Bytes::from(keys::header_key(index_id, &tk, pk(1))),
+            Bytes::from_static(b"corrupt-header"),
+        )
+        .await
+        .expect("corrupt header");
+        let building = IndexManifest::new(IndexLifecycle::Building, index_id, cfg, [0; 32])
+            .expect("building manifest");
+        let encoded = ValueCodec::bootstrap()
+            .encode(&PersistentValue::IndexManifest(Box::new(building)))
+            .expect("encode");
+        raw.put(
+            Bytes::from(keys::manifest_key(index_id)),
+            Bytes::from(encoded),
+        )
+        .await
+        .expect("put building");
+        raw.commit().await.expect("commit");
+    }
+
+    assert_eq!(
+        index
+            .insert(record_1d(b"new-id", 2.0, 1))
+            .await
+            .expect_err("insert reports Building")
+            .kind(),
+        ErrorKind::IndexBuilding
+    );
+    assert_eq!(
+        index
+            .upsert(record_1d(b"existing", 2.0, 1))
+            .await
+            .expect_err("upsert reports Building")
+            .kind(),
+        ErrorKind::IndexBuilding
+    );
+    assert_eq!(
+        index
+            .delete(Bytes::from_static(b"existing"))
+            .await
+            .expect_err("delete reports Building")
+            .kind(),
+        ErrorKind::IndexBuilding
+    );
+
+    // Deleting Manifest fails closed as IndexNotFound across all mutation kinds.
+    {
+        let mut raw = shared.begin_write().await.expect("begin delete");
+        raw.delete(Bytes::from(keys::manifest_key(index_id)))
+            .await
+            .expect("delete manifest");
+        raw.commit().await.expect("commit");
+    }
+    assert_eq!(
+        index
+            .insert(record_1d(b"new-id", 2.0, 1))
+            .await
+            .expect_err("insert reports NotFound")
+            .kind(),
+        ErrorKind::IndexNotFound
+    );
+    assert_eq!(
+        index
+            .upsert(record_1d(b"existing", 2.0, 1))
+            .await
+            .expect_err("upsert reports NotFound")
+            .kind(),
+        ErrorKind::IndexNotFound
+    );
+    assert_eq!(
+        index
+            .delete(Bytes::from_static(b"existing"))
+            .await
+            .expect_err("delete reports NotFound")
+            .kind(),
+        ErrorKind::IndexNotFound
+    );
+
+    runtime.shutdown().await.expect("shutdown");
 }

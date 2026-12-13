@@ -628,16 +628,26 @@ async fn warm_public_routing_reuses_bodies_without_changing_logical_work() {
         let warm_reads = memory.operation_counts();
         assert_eq!(signature(&cold), signature(&warm));
         assert_eq!(cold.usage, warm.usage);
-        assert!(cold_reads.scan + cold_reads.batch_scan > warm_reads.scan + warm_reads.batch_scan);
+        assert!(
+            cold_reads.scan + cold_reads.batch_scan + cold_reads.batch_get_and_scan
+                > warm_reads.scan + warm_reads.batch_scan + warm_reads.batch_get_and_scan
+        );
         assert_eq!(
-            cold_reads.batch_get,
-            warm_reads.batch_get + 1,
+            cold_reads.batch_get_and_scan, 1,
+            "cold leaf wave pipelines LeafCounter + body scans in 1 RTT: {cold_reads:?}"
+        );
+        assert_eq!(
+            cold_reads.batch_get + cold_reads.batch_get_and_scan,
+            warm_reads.batch_get + warm_reads.batch_get_and_scan + 1,
             "warm search keeps snapshot Header authority while skipping the Ready-leaf record rerank batch_get"
         );
         // Cold graph loads read each GraphDescriptor in the same scan as its
         // chunks, so neither mode issues extra point gets when cold.
         assert_eq!(cold_reads.get, warm_reads.get);
-        assert_eq!(warm_reads.scan + warm_reads.batch_scan, 0);
+        assert_eq!(
+            warm_reads.scan + warm_reads.batch_scan + warm_reads.batch_get_and_scan,
+            0
+        );
         // ADR 0019 #2c: warm InternalGraph entries installed by HNSW are reused
         // directly by Exact queries with zero body scans or GraphDescriptor reads.
         if matches!(mode.0, RoutingMode::PartitionLocalHnsw) {
@@ -653,7 +663,10 @@ async fn warm_public_routing_reuses_bodies_without_changing_logical_work() {
             let exact_on_warm_graph = index.search(request(EXACT, 128, false)).await.unwrap();
             let exact_reads = memory.operation_counts();
             assert_eq!(signature(&exact_on_warm_graph), signature(&hnsw_all));
-            assert_eq!(exact_reads.scan + exact_reads.batch_scan, 0);
+            assert_eq!(
+                exact_reads.scan + exact_reads.batch_scan + exact_reads.batch_get_and_scan,
+                0
+            );
         }
         runtime.shutdown().await.unwrap();
     }

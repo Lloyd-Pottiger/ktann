@@ -556,13 +556,6 @@ impl PartitionCache {
     /// Reports which `(tree_key, partition)` pairs currently have a cached
     /// `Leaf` entry without mutating frequency counters or emitting metrics.
     #[must_use]
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "exposed for speculative 1-RTT cold-leaf pipelining (#351)"
-        )
-    )]
     pub(crate) fn has_leaf_batch(
         &self,
         index: LogicalIndexId,

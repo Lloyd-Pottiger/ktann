@@ -2151,8 +2151,100 @@ async fn filtered_leaf_scan_handles_nullable_64_row_chunk_boundaries() {
         ])
     );
     assert_eq!(out.visited_leaf_entries(), 71);
-    // Single leaf visit reads only its LeafCounter (1 key -> point get).
-    assert_eq!(raw.gets, 1);
+    // Single cold leaf pipelines its LeafCounter and LeafCenter..LeafEntries scan
+    // in one `batch_get_and_scan` round trip (zero standalone point get).
+    assert_eq!(raw.gets, 0);
+    assert_eq!(raw.batch_get_and_scan_sizes, vec![(1, 1)]);
+}
+
+#[tokio::test]
+async fn speculative_cold_leaf_fetch_pipelines_in_one_rtt_and_matches_warm_cache() {
+    let mut f = Fixture::graphless();
+    let tree = f.tree(1);
+    // 2-level tree with 3 non-empty leaves + 1 empty draining leaf.
+    f.header(&tree, 1, 2, 4, PartitionState::Ready);
+    f.child_leaf(&tree, 1, 2, "a", 1, 0.0);
+    f.child_leaf(&tree, 1, 3, "b", 1, 1.0);
+    f.child_leaf(&tree, 1, 4, "c", 2, 2.0);
+    // Empty draining leaf (entry_count == 0, LeafCenter present).
+    f.child(&tree, 1, 5, [3.0, 0.0]);
+    f.header(&tree, 5, 1, 0, PartitionState::DrainingSplit);
+    let trees = [tree.clone()];
+
+    // 1. Cold pass: all 4 leaves pipeline LeafCounter + body scan in 1 RTT.
+    let cache = PartitionCache::new(DEFAULT_CACHE_BYTES);
+    let (cold, cold_raw) = f.query(&trees, 16, 4).cache(&cache).run().await;
+    let cold = cold.expect("cold traversal");
+    assert_eq!(cold_raw.batch_get_and_scan_sizes, vec![(4, 4)]);
+    assert_eq!(cold_raw.batch_scan_sizes, vec![4]);
+    assert_eq!(cold.visited_partitions(), 5);
+    assert_eq!(cold.visited_leaf_entries(), 3);
+    assert_eq!(
+        candidate_ids(&cold),
+        vec![b"a".as_slice(), b"b".as_slice(), b"c".as_slice()]
+    );
+
+    // 2. Warm pass: cached leaves skip speculative scans; only the uncached
+    //    empty draining leaf (never installed) is speculatively scanned, and
+    //    warm leaves issue zero body scans.
+    let (warm, warm_raw) = f.query(&trees, 16, 4).cache(&cache).run().await;
+    let warm = warm.expect("warm traversal");
+    assert_eq!(warm_raw.batch_get_and_scan_sizes, vec![(4, 1)]);
+    assert_eq!(warm_raw.scans, 1);
+    assert_eq!(candidate_ids(&warm), candidate_ids(&cold));
+    assert_eq!(warm.visited_partitions(), cold.visited_partitions());
+    assert_eq!(warm.visited_leaf_entries(), cold.visited_leaf_entries());
+
+    // 3. Stale warm leaf: bump leaf 2's cache_epoch while cache holds old epoch.
+    //    `has_leaf_batch` reports warm, so RTT 1 reads LeafCounter only, then
+    //    RTT 2 cleanly falls back to `batch_scan` for the single stale miss.
+    let stale_counter = crate::storage::values::LeafCounter::new(1, 99);
+    f.items.push((
+        crate::storage::keys::leaf_counter_key(f.manifest.logical_index_id(), &tree, pk(2)),
+        crate::storage::values::ValueCodec::for_index(&f.manifest)
+            .encode(&crate::storage::values::PersistentValue::LeafCounter(
+                stale_counter,
+            ))
+            .expect("encode counter"),
+    ));
+    let (stale, stale_raw) = f.query(&trees, 16, 4).cache(&cache).run().await;
+    let stale = stale.expect("stale-warm fallback");
+    assert_eq!(stale_raw.batch_get_and_scan_sizes, vec![(4, 1)]);
+    assert_eq!(
+        stale_raw.scans, 2,
+        "1 speculative empty leaf + 1 stale miss"
+    );
+    assert_eq!(candidate_ids(&stale), candidate_ids(&cold));
+
+    // 4. Filtered EffectiveLeaves parity between cache=0 (cold pipelined) and
+    //    warm cache.
+    let pred = f.eq_x(1);
+    let zero_cache = PartitionCache::new(0);
+    let (cold_f, cold_f_raw) = f
+        .query(&trees, 16, 4)
+        .pred(&pred)
+        .cache(&zero_cache)
+        .run()
+        .await;
+    let cold_f = cold_f.expect("cold filtered");
+    assert_eq!(cold_f_raw.batch_get_and_scan_sizes, vec![(4, 4)]);
+    let (warm_f, _) = f.query(&trees, 16, 4).pred(&pred).cache(&cache).run().await;
+    let warm_f = warm_f.expect("warm filtered");
+    assert_eq!(candidate_ids(&cold_f), candidate_ids(&warm_f));
+    assert_eq!(cold_f.visited_partitions(), warm_f.visited_partitions());
+    assert_eq!(cold_f.visited_leaf_entries(), warm_f.visited_leaf_entries());
+
+    // 5. Corrupt LeafCounter in an earlier slot still fails closed as
+    //    Corruption even when later cold leaves were speculatively prefetched.
+    f.items.push((
+        crate::storage::keys::leaf_counter_key(f.manifest.logical_index_id(), &tree, pk(2)),
+        vec![0xff],
+    ));
+    let (err, _) = f.query(&trees, 16, 4).cache(&zero_cache).run().await;
+    assert_eq!(
+        err.expect_err("corrupt counter").kind(),
+        ErrorKind::Corruption
+    );
 }
 
 // =========================================================================

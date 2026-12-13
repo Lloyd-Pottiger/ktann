@@ -19,7 +19,6 @@ use crate::runtime::reads;
 use crate::storage::backend::Backend;
 use crate::storage::keys::TreeKey;
 use crate::storage::maintenance_hints;
-use crate::storage::topology;
 use crate::storage::values::{IndexManifest, PartitionHeader, PartitionState};
 
 use super::{graph, merge, split};
@@ -194,28 +193,27 @@ impl<'a, B: Backend> StepContext<'a, B> {
 }
 
 /// Opens one validated read snapshot, reads the partition's authoritative
-/// Header, and classifies whether it is currently actionable.
+/// Header and advisory `MaintenanceHint` in one coalesced `batch_get`, and
+/// classifies whether it is currently actionable.
 pub(crate) async fn preflight<'b, 'm, B: Backend>(
     backend: &'b B,
     manifest: &'m IndexManifest,
     tree_key: &TreeKey,
     partition: PartitionKey,
 ) -> Result<Preflight<'m, B::ReadTxn<'b>>> {
-    let index = manifest.logical_index_id();
-    let mut txn = reads::open_validated_read(backend, manifest).await?;
-    let Some(header) = topology::read_header_opt(&mut txn, index, tree_key, partition).await?
-    else {
-        let hint_present = maintenance_hints::exists(&mut txn, index, tree_key, partition).await?;
+    let (authority, raw_hint) =
+        reads::open_authority_read_with_hint(backend, manifest, tree_key, partition).await?;
+    let Some(authority) = authority else {
+        let hint_present =
+            maintenance_hints::decode_raw_present(manifest, tree_key, partition, raw_hint)?;
         return Ok(Preflight::Stale { hint_present });
     };
-    let Some(action) = maintenance_hints::classify(manifest.config(), header) else {
-        let hint_present = maintenance_hints::exists(&mut txn, index, tree_key, partition).await?;
+    let Some(action) = maintenance_hints::classify(manifest.config(), authority.header) else {
+        let hint_present =
+            maintenance_hints::decode_raw_present(manifest, tree_key, partition, raw_hint)?;
         return Ok(Preflight::Stale { hint_present });
     };
-    Ok(Preflight::Ready {
-        authority: reads::PartitionRead { txn, header },
-        action,
-    })
+    Ok(Preflight::Ready { authority, action })
 }
 
 /// Dispatches one preflighted actionable partition directly to its owning

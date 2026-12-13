@@ -1419,9 +1419,9 @@ async fn pure_tree_key_filters_use_point_reads() {
     assert_eq!(in_outcome.usage.scanned_tree_keys, 2);
     let in_counts = backend.operation_counts();
     assert_eq!(in_counts.scan, 0, "IN Tree Keys must not scan directory");
-    // 1 Manifest get; both funded root Headers coalesce into one batch_get.
-    assert_eq!(in_counts.get, 1);
-    // 1 TreeManifest batch_get + 1 funded root Header batch_get (0 warm rerank batch_gets!).
+    // RTT 1 coalesces Manifest + TreeManifests; RTT 2 fetches both funded root
+    // Headers (0 standalone `get`, 0 warm rerank batch_gets).
+    assert_eq!(in_counts.get, 0);
     assert_eq!(in_counts.batch_get, 2);
 
     runtime.shutdown().await.expect("shutdown");
@@ -1543,10 +1543,22 @@ async fn cross_field_tree_key_disjunction_and_negated_or_match_oracle() {
         outcome.usage.visited_partitions, 1,
         "only the surviving tenant 3 tree is traversed"
     );
+    let neg_counts = backend.operation_counts();
     assert_eq!(
-        backend.operation_counts().scan,
-        1,
-        "NotEq avoids splitting the directory into fragmented range scans"
+        neg_counts.get, 0,
+        "Manifest coalesced with directory scan: {neg_counts:?}"
+    );
+    assert_eq!(
+        neg_counts.scan, 0,
+        "directory scan coalesced via batch_get_and_scan: {neg_counts:?}"
+    );
+    assert_eq!(
+        neg_counts.batch_get_and_scan, 1,
+        "Manifest + single directory range execute in 1 pipelined RTT: {neg_counts:?}"
+    );
+    assert_eq!(
+        neg_counts.batch_scan_ranges, 1,
+        "NotEq avoids splitting the directory into fragmented range scans: {neg_counts:?}"
     );
 
     runtime.shutdown().await.expect("shutdown");
@@ -1769,10 +1781,18 @@ async fn leaf_body_preserves_non_tree_key_fields_across_cold_and_warm_cache() {
             .expect("search warm");
         let warm_ids: Vec<&[u8]> = warm.hits.iter().map(|h| h.id().as_ref()).collect();
         assert_eq!(warm_ids, *expected);
+        let warm_counts = backend.operation_counts();
         assert_eq!(
-            backend.operation_counts().scan,
-            *expected_warm_scans,
-            "warm leaf filter must not rescan LeafEntry range"
+            warm_counts.scan, 0,
+            "warm leaf filter must not rescan LeafEntry range: {warm_counts:?}"
+        );
+        assert_eq!(
+            warm_counts.batch_scan, 0,
+            "warm leaf filter must not batch-scan LeafEntry range: {warm_counts:?}"
+        );
+        assert_eq!(
+            warm_counts.batch_get_and_scan, *expected_warm_scans,
+            "only directory range scans use coalesced batch_get_and_scan on warm passes: {warm_counts:?}"
         );
     }
 
@@ -2472,4 +2492,207 @@ async fn stale_root_hint_recovers_on_reads_and_writes_and_returns_to_steady_stat
     rt_c.shutdown().await.expect("shutdown C");
     rt_b.shutdown().await.expect("shutdown B");
     rt_a.shutdown().await.expect("shutdown A");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn multi_tree_coalesced_startup_fails_closed_on_manifest_before_directory_decode() {
+    use ktann::storage::backend::WriteTxn;
+    use ktann::storage::keys;
+    use ktann::storage::values::{IndexLifecycle, IndexManifest, PersistentValue, ValueCodec};
+
+    let backend = shared_backend(TestConfig::default());
+    let runtime = make_runtime(backend.clone());
+    let cfg = IndexConfig::new(2, Metric::L2)
+        .expect("config")
+        .with_fields(vec![
+            FieldSchema::new("tenant", DataType::I64).expect("tenant"),
+        ])
+        .expect("fields")
+        .with_tree_key_fields(vec![FieldId(0)])
+        .expect("tree key");
+    let index = runtime
+        .create_index("multi-tree-fail-closed", cfg.clone())
+        .await
+        .expect("create index");
+    for tenant in [1_i64, 2] {
+        index
+            .insert(
+                Record::new(
+                    Bytes::from(format!("r-{tenant}")),
+                    vec![tenant as f32, 0.0],
+                    vec![Value::I64(tenant)],
+                )
+                .expect("record"),
+            )
+            .await
+            .expect("insert");
+    }
+
+    // Corrupt TreeManifest(1) AND flip Manifest to Building: both ExactKeys IN
+    // and Ranges full-directory queries must report IndexBuilding, not Corruption.
+    let index_id = index.logical_index_id();
+    let tk1 = ktann::storage::keys::TreeKey::encode(&[DataType::I64], &[Value::I64(1)]).unwrap();
+    {
+        let mut raw = backend.begin_write().await.expect("begin write");
+        raw.put(
+            Bytes::from(keys::tree_manifest_key(index_id, &tk1)),
+            Bytes::from_static(b"corrupt-tree-manifest"),
+        )
+        .await
+        .expect("corrupt tree manifest");
+        let building =
+            IndexManifest::new(IndexLifecycle::Building, index_id, cfg.clone(), [0; 32]).unwrap();
+        let encoded = ValueCodec::bootstrap()
+            .encode(&PersistentValue::IndexManifest(Box::new(building)))
+            .unwrap();
+        raw.put(
+            Bytes::from(keys::manifest_key(index_id)),
+            Bytes::from(encoded),
+        )
+        .await
+        .expect("put building");
+        raw.commit().await.expect("commit");
+    }
+
+    let in_req = || {
+        SearchRequest::new([1.0_f32, 0.0], 2)
+            .unwrap()
+            .with_predicate(Predicate::In {
+                field: FieldId(0),
+                values: vec![Value::I64(1), Value::I64(2)],
+            })
+    };
+    let range_req = || SearchRequest::new([1.0_f32, 0.0], 2).unwrap();
+
+    assert_eq!(
+        index
+            .search(in_req())
+            .await
+            .expect_err("IN reports Building")
+            .kind(),
+        ErrorKind::IndexBuilding
+    );
+    assert_eq!(
+        index
+            .search(range_req())
+            .await
+            .expect_err("Ranges reports Building")
+            .kind(),
+        ErrorKind::IndexBuilding
+    );
+
+    // Deleting Manifest fails closed as IndexNotFound before directory decode.
+    {
+        let mut raw = backend.begin_write().await.expect("begin delete");
+        raw.delete(Bytes::from(keys::manifest_key(index_id)))
+            .await
+            .expect("delete manifest");
+        raw.commit().await.expect("commit");
+    }
+    assert_eq!(
+        index
+            .search(in_req())
+            .await
+            .expect_err("IN reports IndexNotFound")
+            .kind(),
+        ErrorKind::IndexNotFound
+    );
+    assert_eq!(
+        index
+            .search(range_req())
+            .await
+            .expect_err("Ranges reports IndexNotFound")
+            .kind(),
+        ErrorKind::IndexNotFound
+    );
+
+    runtime.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cold_leaf_search_pipelines_counter_and_body_in_one_rtt_with_warm_parity() {
+    let backend = shared_backend(TestConfig::default());
+    let runtime = Runtime::new(backend.clone(), crate::support::manual_maintenance_config())
+        .expect("runtime");
+    let cfg = IndexConfig::new(2, Metric::L2)
+        .expect("config")
+        .with_leaf_partition_entries(2, 4)
+        .expect("leaf thresholds")
+        .without_local_graph();
+    let index = runtime
+        .create_index("cold-leaf-1rtt", cfg)
+        .await
+        .expect("create index");
+
+    for i in 0..8_u8 {
+        index
+            .insert(
+                Record::new(
+                    Bytes::from(format!("rec-{i}")),
+                    vec![(i as f32) * 10.0, 0.0],
+                    vec![],
+                )
+                .expect("record"),
+            )
+            .await
+            .expect("insert");
+    }
+
+    // Split the root leaf so the tree has 2 levels (1 internal root + 2 leaves).
+    let manifest = crate::support::read_manifest(&backend, index.logical_index_id()).await;
+    let empty_tk = ktann::storage::keys::TreeKey::encode(&[], &[]).unwrap();
+    let retry =
+        ktann::runtime::RetryPolicy::for_fixup(&crate::support::manual_maintenance_config());
+    for _ in 0..8 {
+        if matches!(
+            ktann::maintenance::split::advance(&backend, &manifest, &empty_tk, pk(1), &retry)
+                .await
+                .expect("advance split"),
+            ktann::maintenance::split::Advance::Completed { .. }
+                | ktann::maintenance::split::Advance::Idle
+        ) {
+            break;
+        }
+    }
+
+    // Open a cold runtime (empty PartitionCache) and search: RTT 1 = startup
+    // batch_get, RTT 2 = root scan, RTT 3 = leaf batch_get_and_scan (0
+    // serialized `batch_scan` follow-up wave), RTT 4 = rerank batch_get.
+    let cold_rt = make_runtime(backend.clone());
+    let cold_idx = cold_rt.open_index("cold-leaf-1rtt").await.expect("open");
+    backend.reset_operation_counts();
+    let cold_out = cold_idx
+        .search(SearchRequest::new([15.0_f32, 0.0], 4).unwrap())
+        .await
+        .expect("cold search");
+    let cold_counts = backend.operation_counts();
+    assert_eq!(
+        cold_counts.batch_get_and_scan, 1,
+        "cold leaf wave must pipeline LeafCounter + body scans in 1 RTT: {cold_counts:?}"
+    );
+    assert_eq!(
+        cold_counts.batch_scan, 0,
+        "no serialized second-RTT leaf body batch_scan on cold leaves: {cold_counts:?}"
+    );
+
+    // Warm search must match cold search bit-for-bit with 0 scans and 0 pipelined scans.
+    backend.reset_operation_counts();
+    let warm_out = cold_idx
+        .search(SearchRequest::new([15.0_f32, 0.0], 4).unwrap())
+        .await
+        .expect("warm search");
+    let warm_counts = backend.operation_counts();
+    assert_eq!(warm_counts.batch_get_and_scan, 0, "{warm_counts:?}");
+    assert_eq!(warm_counts.batch_scan, 0, "{warm_counts:?}");
+    assert_eq!(warm_counts.scan, 0, "{warm_counts:?}");
+    assert_eq!(cold_out.usage, warm_out.usage);
+    assert_eq!(cold_out.exhausted, warm_out.exhausted);
+    assert_eq!(cold_out.hits.len(), warm_out.hits.len());
+    for (c, w) in cold_out.hits.iter().zip(&warm_out.hits) {
+        assert_eq!(c.id(), w.id());
+        assert_eq!(c.distance().to_bits(), w.distance().to_bits());
+    }
+
+    cold_rt.shutdown().await.expect("shutdown cold");
+    runtime.shutdown().await.expect("shutdown");
 }

@@ -319,6 +319,29 @@ impl ReadOps for MemoryReadTxn {
             .map(|range| self.scan_page(range, limits))
             .collect()
     }
+
+    async fn batch_get_and_scan(
+        &mut self,
+        keys: Vec<Bytes>,
+        ranges: &[KeyRange],
+        limits: ScanLimits,
+    ) -> Result<(Vec<Option<Bytes>>, Vec<ScanPage>)> {
+        #[cfg(feature = "test-support")]
+        {
+            self.lease.0.count(|c| {
+                c.batch_get_and_scan += 1;
+                c.batch_scan_ranges += ranges.len();
+            });
+            self.lease.0.check_batch(ranges.len())?;
+        }
+        limits.validate()?;
+        let values = self.lookup_batch(&keys)?;
+        let pages = ranges
+            .iter()
+            .map(|range| self.scan_page(range, limits))
+            .collect::<Result<Vec<_>>>()?;
+        Ok((values, pages))
+    }
 }
 
 impl ReadTxn for MemoryReadTxn {}
@@ -426,6 +449,15 @@ impl ReadOps for MemoryWriteTxn<'_> {
         limits: ScanLimits,
     ) -> Result<Vec<ScanPage>> {
         self.view.batch_scan(ranges, limits).await
+    }
+
+    async fn batch_get_and_scan(
+        &mut self,
+        keys: Vec<Bytes>,
+        ranges: &[KeyRange],
+        limits: ScanLimits,
+    ) -> Result<(Vec<Option<Bytes>>, Vec<ScanPage>)> {
+        self.view.batch_get_and_scan(keys, ranges, limits).await
     }
 }
 

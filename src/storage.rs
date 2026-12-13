@@ -80,8 +80,8 @@ pub mod keys {
         LogicalKey, MAX_RECORD_ID_BYTES, MAX_TREE_KEY_BYTES, TreeKey, child_delta_range,
         decode_key, graph_record_range, header_key, index_id_allocator_key, index_range,
         leaf_counter_key, leaf_counter_range, location_key, maintenance_hint_bucket_range,
-        maintenance_hint_range, manifest_key, partition_key_allocator_key, partition_range,
-        payload_key, record_key, tree_manifest_key, tree_manifest_range,
+        maintenance_hint_key, maintenance_hint_range, manifest_key, partition_key_allocator_key,
+        partition_range, payload_key, record_key, tree_manifest_key, tree_manifest_range,
     };
 
     #[cfg(all(not(feature = "test-support"), test))]
@@ -114,7 +114,10 @@ pub(crate) use operations::{
     LogicalRange, LogicalScanCursor, MutationBuilder, ReadLogicalTxn, RecordGroupRead,
     WriteLogicalTxn,
 };
-pub(crate) use operations::{LogicalReader, MAX_TXN_AFFECTED_BYTES, mutation_affected_bytes};
+pub(crate) use operations::{
+    LogicalReader, MAX_TXN_AFFECTED_BYTES, RawScanPage, decode_record_groups,
+    encode_record_group_keys, mutation_affected_bytes, validate_raw_scan_page,
+};
 
 /// Shared format of index storage and bulk artifacts emitted and accepted by this build.
 #[cfg(feature = "test-support")]

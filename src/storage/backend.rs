@@ -44,8 +44,8 @@
 //!
 //! Every operation takes `&mut self`, serializing access within one
 //! transaction; deliberate parallelism is expressed only through the batch
-//! primitives ([`ReadOps::batch_get`], [`ReadOps::batch_scan`], and
-//! [`WriteTxn::batch_mutate`]).
+//! primitives ([`ReadOps::batch_get`], [`ReadOps::batch_scan`],
+//! [`ReadOps::batch_get_and_scan`], and [`WriteTxn::batch_mutate`]).
 
 use std::fmt;
 use std::future::Future;
@@ -673,6 +673,35 @@ pub trait ReadOps: Send {
         ranges: &[KeyRange],
         limits: ScanLimits,
     ) -> impl Future<Output = Result<Vec<ScanPage>>> + Send;
+
+    /// Reads point `keys` and scans one bounded page from each range in
+    /// `ranges` against the same snapshot, preserving input order for both.
+    ///
+    /// Equivalent to [`ReadOps::batch_get`] plus [`ReadOps::batch_scan`], while
+    /// letting distributed backends dispatch both concurrently in one round
+    /// trip and embedded backends share one blocking permit. `limits` is
+    /// validated upfront even when `ranges` is empty.
+    fn batch_get_and_scan(
+        &mut self,
+        keys: Vec<Bytes>,
+        ranges: &[KeyRange],
+        limits: ScanLimits,
+    ) -> impl Future<Output = Result<(Vec<Option<Bytes>>, Vec<ScanPage>)>> + Send {
+        async move {
+            limits.validate()?;
+            let values = if keys.is_empty() {
+                Vec::new()
+            } else {
+                self.batch_get(keys).await?
+            };
+            let pages = if ranges.is_empty() {
+                Vec::new()
+            } else {
+                self.batch_scan(ranges, limits).await?
+            };
+            Ok((values, pages))
+        }
+    }
 }
 
 /// A read transaction opened by [`Backend::begin_read`].

@@ -26,10 +26,15 @@ use bytes::Bytes;
 use crate::api::{
     CompareOp, DataType, Error, ErrorKind, LogicalIndexId, MAX_FIELDS, PartitionKey, Result,
 };
-use crate::storage::backend::{ReadOps, ScanLimits};
+use crate::runtime::reads::{open_validated_read, validate_raw_active_manifest};
+use crate::storage::backend::{Backend, ReadOps, ScanLimits};
 use crate::storage::keys::{self, KeyRange, LogicalKey, TreeKey};
-use crate::storage::values::{IndexManifest, PersistentValue, TypedScalarRef, ValueCodec};
-use crate::storage::{LogicalRange, LogicalScanCursor, ReadLogicalTxn};
+use crate::storage::values::{
+    IndexManifest, PersistentValue, TreeManifest, TypedScalarRef, ValueCodec,
+};
+use crate::storage::{
+    LogicalRange, LogicalScanCursor, RawScanPage, ReadLogicalTxn, validate_raw_scan_page,
+};
 
 use super::predicate::{
     CompiledExpression, CompiledFilter, CompiledPredicate, TypedLiteral, tree_ordinal,
@@ -404,6 +409,129 @@ enum EnumFilterMode {
     SpecializeMixed,
 }
 
+/// Opens a validated read snapshot and enumerates Tree Manifests under `plan`,
+/// coalescing Active Manifest validation into the first `batch_get` (for
+/// multi-key [`TreeKeyPlan::ExactKeys`]) or `batch_get_and_scan` (for
+/// [`TreeKeyPlan::Ranges`]) round trip.
+///
+/// Validates the persisted Manifest first via zero-allocation `memcmp`
+/// (falling back to full decode on mismatch) before decoding or surfacing any
+/// directory key so lifecycle and corruption errors keep strict precedence.
+pub(crate) async fn open_coalesced_enumeration<'b, 'm, 'a, B: Backend>(
+    backend: &'b B,
+    manifest: &'m IndexManifest,
+    plan: &TreeKeyPlan,
+    filter: &'a CompiledFilter,
+    budget: u32,
+    page_limits: ScanLimits,
+    check: &(impl Fn() -> Result<()> + Sync),
+) -> Result<(ReadLogicalTxn<'m, B::ReadTxn<'b>>, TreeKeyEnumeration<'a>)> {
+    if matches!(plan, TreeKeyPlan::Empty)
+        || matches!(filter, CompiledFilter::Unsatisfiable)
+        || budget == 0
+    {
+        let mut txn = open_validated_read(backend, manifest).await?;
+        let enumeration =
+            enumerate_tree_keys(&mut txn, manifest, plan, filter, budget, page_limits, check)
+                .await?;
+        return Ok((txn, enumeration));
+    }
+
+    let (tree_types_buf, field_count) = manifest.tree_key_types();
+    let ordinals = manifest.tree_key_ordinals();
+    let mut acc = EnumeratedTrees::new(
+        manifest,
+        filter,
+        &tree_types_buf[..field_count],
+        &ordinals,
+        matches!(plan, TreeKeyPlan::ExactKeys(_)),
+        budget,
+    );
+
+    match plan {
+        TreeKeyPlan::Empty => unreachable!("handled above"),
+        TreeKeyPlan::ExactKeys(keys) => {
+            check()?;
+            let index = manifest.logical_index_id();
+            let batch_cap = page_limits.item_limit.max(1);
+            let sparse_floor = SPARSE_EXACT_MIN_BATCH.min(batch_cap);
+            let first_len = (budget as usize)
+                .max(sparse_floor)
+                .min(batch_cap)
+                .min(keys.len());
+            let mut batch_keys = Vec::with_capacity(1 + first_len);
+            batch_keys.push(manifest.manifest_key());
+            for tree_key in &keys[..first_len] {
+                batch_keys.push(keys::tree_manifest_key(index, tree_key).into());
+            }
+            let expected_len = batch_keys.len();
+
+            let mut raw = backend.begin_read().await?;
+            let mut values = raw.batch_get(batch_keys).await?;
+            if values.len() != expected_len {
+                return Err(Error::new(ErrorKind::Backend));
+            }
+            let manifest_raw = values.remove(0);
+            validate_raw_active_manifest(manifest_raw, manifest)?;
+            let mut txn = ReadLogicalTxn::for_index(raw, manifest);
+
+            enumerate_exact_keys(
+                &mut txn,
+                manifest,
+                keys,
+                &mut acc,
+                page_limits,
+                check,
+                Some((first_len, values)),
+            )
+            .await?;
+            Ok((txn, acc.finish()))
+        }
+        TreeKeyPlan::Ranges(ranges) => {
+            check()?;
+            let wave = &ranges[..ranges.len().min(DIRECTORY_BATCH_SCAN)];
+            let logical_ranges: Vec<LogicalRange> = wave
+                .iter()
+                .map(|raw| LogicalRange::tree_manifest_plan(manifest, raw.clone()))
+                .collect();
+            let first_limits = ScanLimits {
+                item_limit: page_limits.item_limit.min(budget as usize),
+                byte_limit: page_limits.byte_limit,
+            };
+
+            let mut raw = backend.begin_read().await?;
+            let (mut manifest_values, raw_pages) = raw
+                .batch_get_and_scan(vec![manifest.manifest_key()], wave, first_limits)
+                .await?;
+            if manifest_values.len() != 1 || raw_pages.len() != wave.len() {
+                return Err(Error::new(ErrorKind::Backend));
+            }
+            validate_raw_active_manifest(manifest_values.remove(0), manifest)?;
+            let mut txn = ReadLogicalTxn::for_index(raw, manifest);
+
+            let validated_pages = logical_ranges
+                .iter()
+                .zip(wave)
+                .zip(raw_pages)
+                .map(|((logical, raw_range), page)| {
+                    validate_raw_scan_page(logical, raw_range, page)
+                })
+                .collect::<Result<Vec<_>>>()?;
+            enumerate_ranges(
+                &mut txn,
+                manifest,
+                ranges,
+                &mut acc,
+                page_limits,
+                check,
+                Some((logical_ranges, validated_pages)),
+            )
+            .await?;
+            Ok((txn, acc.finish()))
+        }
+    }
+}
+
 /// Enumerates Tree Manifests under `plan`, global `budget`, and `check`, while
 /// specializing `filter` per surviving Tree Key when required.
 ///
@@ -442,130 +570,209 @@ pub(crate) async fn enumerate_tree_keys<'a, T: ReadOps>(
     match plan {
         TreeKeyPlan::Empty => {}
         TreeKeyPlan::ExactKeys(keys) => {
-            let index = manifest.logical_index_id();
-            let batch_cap = page_limits.item_limit.max(1);
-            let mut cursor = 0_usize;
-            let mut first_batch = true;
-            // Start multi-key batches at `max(remaining, SPARSE_EXACT_MIN_BATCH)`
-            // and grow up to `batch_cap` on empty chunks so dense small-budget
-            // queries avoid large over-reads while sparse `IN` lists never loop
-            // one key at a time.
-            let mut sparse_floor = SPARSE_EXACT_MIN_BATCH.min(batch_cap);
-            while cursor < keys.len() {
-                if acc.remaining == 0 {
-                    acc.exhausted = true;
-                    break;
-                }
-                if first_batch {
-                    check()?;
-                } else {
-                    super::cooperate(check).await?;
-                }
-                first_batch = false;
-
-                let left = keys.len() - cursor;
-                let chunk_len = (acc.remaining as usize)
-                    .max(sparse_floor)
-                    .min(batch_cap)
-                    .min(left);
-                let chunk = &keys[cursor..cursor + chunk_len];
-                cursor += chunk_len;
-
-                let batch_keys = chunk
-                    .iter()
-                    .map(|tree_key| LogicalKey::TreeManifest {
-                        index,
-                        tree_key: tree_key.clone(),
-                    })
-                    .collect();
-                let values = txn.batch_get(batch_keys).await?;
-                let mut present_in_chunk = 0_usize;
-                for (tree_key, value) in chunk.iter().zip(values) {
-                    let Some(value) = value else {
-                        continue;
-                    };
-                    let PersistentValue::TreeManifest(tree_manifest) = value else {
-                        return Err(Error::new(ErrorKind::Corruption));
-                    };
-                    if !acc.try_accept(tree_key, tree_manifest.root())? {
-                        break;
-                    }
-                    present_in_chunk += 1;
-                }
-                if acc.exhausted {
-                    break;
-                }
-                if present_in_chunk == 0 {
-                    sparse_floor = sparse_floor.saturating_mul(2).min(batch_cap);
-                }
-            }
+            enumerate_exact_keys(txn, manifest, keys, &mut acc, page_limits, check, None).await?;
         }
         TreeKeyPlan::Ranges(ranges) => {
-            let mut first_step = true;
-            'waves: for wave in ranges.chunks(DIRECTORY_BATCH_SCAN) {
-                if acc.remaining == 0 {
-                    acc.exhausted = true;
-                    break 'waves;
-                }
-                if first_step {
-                    check()?;
-                } else {
-                    super::cooperate(check).await?;
-                }
-                first_step = false;
-
-                let logical_ranges: Vec<LogicalRange> = wave
-                    .iter()
-                    .map(|raw| LogicalRange::tree_manifest_plan(manifest, raw.clone()))
-                    .collect();
-                let legs: Vec<(&LogicalRange, Option<&LogicalScanCursor>)> =
-                    logical_ranges.iter().map(|range| (range, None)).collect();
-                let pages = txn
-                    .batch_scan_raw_validated(
-                        &legs,
-                        ScanLimits {
-                            item_limit: page_limits.item_limit.min(acc.remaining as usize),
-                            byte_limit: page_limits.byte_limit,
-                        },
-                    )
-                    .await?;
-
-                for (range_idx, (range, (items, mut next_cursor))) in
-                    logical_ranges.iter().zip(pages).enumerate()
-                {
-                    if range_idx > 0 {
-                        super::cooperate(check).await?;
-                    }
-                    if !acc.accept_raw_page_bounded(items)? {
-                        break 'waves;
-                    }
-                    while let Some(cursor) = next_cursor {
-                        if acc.remaining == 0 {
-                            acc.exhausted = true;
-                            break 'waves;
-                        }
-                        super::cooperate(check).await?;
-                        let (cont_items, cont_cursor) = txn
-                            .scan_raw_validated(
-                                range,
-                                Some(&cursor),
-                                ScanLimits {
-                                    item_limit: page_limits.item_limit.min(acc.remaining as usize),
-                                    byte_limit: page_limits.byte_limit,
-                                },
-                            )
-                            .await?;
-                        if !acc.accept_raw_page_bounded(cont_items)? {
-                            break 'waves;
-                        }
-                        next_cursor = cont_cursor;
-                    }
-                }
-            }
+            enumerate_ranges(txn, manifest, ranges, &mut acc, page_limits, check, None).await?;
         }
     }
 
     Ok(acc.finish())
+}
+
+/// Resolves exact Tree Manifest keys in adaptive chunks, optionally consuming
+/// a first chunk already fetched alongside Manifest validation in RTT 1.
+async fn enumerate_exact_keys<T: ReadOps>(
+    txn: &mut ReadLogicalTxn<'_, T>,
+    manifest: &IndexManifest,
+    keys: &[TreeKey],
+    acc: &mut EnumeratedTrees<'_, '_>,
+    page_limits: ScanLimits,
+    check: &(impl Fn() -> Result<()> + Sync),
+    prefetched_first: Option<(usize, Vec<Option<Bytes>>)>,
+) -> Result<()> {
+    let index = manifest.logical_index_id();
+    let batch_cap = page_limits.item_limit.max(1);
+    let mut cursor = 0_usize;
+    let mut first_batch = true;
+    // Start multi-key batches at `max(remaining, SPARSE_EXACT_MIN_BATCH)`
+    // and grow up to `batch_cap` on empty chunks so dense small-budget
+    // queries avoid large over-reads while sparse `IN` lists never loop
+    // one key at a time.
+    let mut sparse_floor = SPARSE_EXACT_MIN_BATCH.min(batch_cap);
+
+    if let Some((first_len, raw_values)) = prefetched_first {
+        first_batch = false;
+        cursor = first_len;
+        let mut present_in_chunk = 0_usize;
+        for (tree_key, raw) in keys[..first_len].iter().zip(raw_values) {
+            let Some(raw) = raw else {
+                continue;
+            };
+            let tree_manifest = TreeManifest::decode_raw(raw)?;
+            if !acc.try_accept(tree_key, tree_manifest.root())? {
+                break;
+            }
+            present_in_chunk += 1;
+        }
+        if acc.exhausted {
+            return Ok(());
+        }
+        if present_in_chunk == 0 {
+            sparse_floor = sparse_floor.saturating_mul(2).min(batch_cap);
+        }
+    }
+
+    while cursor < keys.len() {
+        if acc.remaining == 0 {
+            acc.exhausted = true;
+            break;
+        }
+        if first_batch {
+            check()?;
+        } else {
+            super::cooperate(check).await?;
+        }
+        first_batch = false;
+
+        let left = keys.len() - cursor;
+        let chunk_len = (acc.remaining as usize)
+            .max(sparse_floor)
+            .min(batch_cap)
+            .min(left);
+        let chunk = &keys[cursor..cursor + chunk_len];
+        cursor += chunk_len;
+
+        let batch_keys = chunk
+            .iter()
+            .map(|tree_key| LogicalKey::TreeManifest {
+                index,
+                tree_key: tree_key.clone(),
+            })
+            .collect();
+        let values = txn.batch_get(batch_keys).await?;
+        let mut present_in_chunk = 0_usize;
+        for (tree_key, value) in chunk.iter().zip(values) {
+            let Some(value) = value else {
+                continue;
+            };
+            let PersistentValue::TreeManifest(tree_manifest) = value else {
+                return Err(Error::new(ErrorKind::Corruption));
+            };
+            if !acc.try_accept(tree_key, tree_manifest.root())? {
+                break;
+            }
+            present_in_chunk += 1;
+        }
+        if acc.exhausted {
+            break;
+        }
+        if present_in_chunk == 0 {
+            sparse_floor = sparse_floor.saturating_mul(2).min(batch_cap);
+        }
+    }
+    Ok(())
+}
+
+/// Scans disjoint Tree Manifest directory ranges in bounded waves, optionally
+/// consuming wave 0 already fetched alongside Manifest validation in RTT 1.
+async fn enumerate_ranges<T: ReadOps>(
+    txn: &mut ReadLogicalTxn<'_, T>,
+    manifest: &IndexManifest,
+    ranges: &[KeyRange],
+    acc: &mut EnumeratedTrees<'_, '_>,
+    page_limits: ScanLimits,
+    check: &(impl Fn() -> Result<()> + Sync),
+    prefetched_first: Option<(Vec<LogicalRange>, Vec<RawScanPage>)>,
+) -> Result<()> {
+    let mut start_offset = 0_usize;
+    let mut first_step = true;
+
+    if let Some((logical_ranges, pages)) = prefetched_first {
+        first_step = false;
+        start_offset = logical_ranges.len();
+        if !consume_range_wave(txn, acc, &logical_ranges, pages, page_limits, check).await? {
+            return Ok(());
+        }
+    }
+
+    for wave in ranges[start_offset..].chunks(DIRECTORY_BATCH_SCAN) {
+        if acc.remaining == 0 {
+            acc.exhausted = true;
+            break;
+        }
+        if first_step {
+            check()?;
+        } else {
+            super::cooperate(check).await?;
+        }
+        first_step = false;
+
+        let logical_ranges: Vec<LogicalRange> = wave
+            .iter()
+            .map(|raw| LogicalRange::tree_manifest_plan(manifest, raw.clone()))
+            .collect();
+        let legs: Vec<(&LogicalRange, Option<&LogicalScanCursor>)> =
+            logical_ranges.iter().map(|range| (range, None)).collect();
+        let pages = txn
+            .batch_scan_raw_validated(
+                &legs,
+                ScanLimits {
+                    item_limit: page_limits.item_limit.min(acc.remaining as usize),
+                    byte_limit: page_limits.byte_limit,
+                },
+            )
+            .await?;
+
+        if !consume_range_wave(txn, acc, &logical_ranges, pages, page_limits, check).await? {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// Processes one fetched directory-range wave and any continuation pages,
+/// returning `false` when the budget or accumulator stops further waves.
+async fn consume_range_wave<T: ReadOps>(
+    txn: &mut ReadLogicalTxn<'_, T>,
+    acc: &mut EnumeratedTrees<'_, '_>,
+    logical_ranges: &[LogicalRange],
+    pages: Vec<RawScanPage>,
+    page_limits: ScanLimits,
+    check: &(impl Fn() -> Result<()> + Sync),
+) -> Result<bool> {
+    for (range_idx, (range, (items, mut next_cursor))) in
+        logical_ranges.iter().zip(pages).enumerate()
+    {
+        if range_idx > 0 {
+            super::cooperate(check).await?;
+        }
+        if !acc.accept_raw_page_bounded(items)? {
+            return Ok(false);
+        }
+        while let Some(cursor) = next_cursor {
+            if acc.remaining == 0 {
+                acc.exhausted = true;
+                return Ok(false);
+            }
+            super::cooperate(check).await?;
+            let (cont_items, cont_cursor) = txn
+                .scan_raw_validated(
+                    range,
+                    Some(&cursor),
+                    ScanLimits {
+                        item_limit: page_limits.item_limit.min(acc.remaining as usize),
+                        byte_limit: page_limits.byte_limit,
+                    },
+                )
+                .await?;
+            if !acc.accept_raw_page_bounded(cont_items)? {
+                return Ok(false);
+            }
+            next_cursor = cont_cursor;
+        }
+    }
+    Ok(true)
 }
 
 /// Decodes and validates one raw `TreeManifest` key/value pair fail-closed
