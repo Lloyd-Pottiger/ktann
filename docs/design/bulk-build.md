@@ -58,14 +58,14 @@ A build runs in three phases:
    are byte-deterministic (§4.2), so their outputs stay reusable across epochs
    and drivers.
 2. **Epoch and emission** (§4.3, §4.4): `claim(unit_plan)` installs a fresh
-   epoch bound to the Unit Plan digest; Build Units then write serving KVs
-   under that epoch's writer token and return Unit Receipts.
+   monotonic epoch bound to the Unit Plan digest; Build Units then write serving
+   KVs fenced by that epoch and plan digest and return opaque Unit Receipts.
 3. **Publication** (§4.5): `publish(receipts)` verifies the receipt set against
    the claimed epoch and atomically flips the index to `Active`.
 
-`BuildState` is `Preparing` while `epoch = 0` and `Loading` after a claim; there
-is no sealed intermediate phase. Publication deletes `BuildState`, which
-permanently fences every late writer.
+`BulkBuildStatus` stays `Building` while `BuildState` exists (whether `epoch = 0`
+unclaimed or `epoch >= 1` claimed); there is no sealed intermediate phase.
+Publication deletes `BuildState`, which permanently fences every late writer.
 
 ## 3. Sharded pipeline
 
@@ -184,10 +184,10 @@ cut into primitives, artifacts, and units.
 Serving writes respect `BulkWorkerOptions` transaction limits, an `8 MiB`
 estimated FoundationDB affected-bytes cap, and the adapter's `AdmissionBudget`.
 Within one call, CPU encoding overlaps backend commit RTTs across
-`parallelism.clamp(1, 8)` pipelined commit lanes via
+`parallelism.clamp(1, 64)` pipelined commit lanes via
 `WriteLogicalTxn::apply_sorted_blind_puts`. Every write transaction validates
-and read-protects `(IndexManifest, BuildState)` against the grant's epoch,
-writer token, and Unit Plan digest. A unit always drains its commit lanes
+and read-protects `(IndexManifest, BuildState)` against the grant's epoch and
+Unit Plan digest. A unit always drains its commit lanes
 before returning, reporting its own error ahead of a lane's, and returns its
 receipt only after every chunk committed. Chunk boundaries may differ between
 attempts; the unit's KV set and bytes may not (§4.2). An unknown commit outcome
@@ -244,13 +244,12 @@ Scatter validates keys and values against the job backend's hard limits.
 
 Every artifact byte and every serving KV byte is a fixed function of the
 **build identity**: the `InputManifest`, the Index Manifest (Logical Index ID,
-configuration, rotation seed, format), `BulkBuildOptions`, the plan's pinned
-`memory_bytes`, and the KTANN build. Parallelism, `graph_memory_bytes`,
-transaction limits, residency, worker identity, scheduling order, and retries
-change none of them. Every artifact, Unit Plan, Writer Grant, and Unit Receipt
-frame carries a fingerprint of the KTANN build (its source and lockfile), and
-decoding rejects a frame of another build with `InvalidArgument`, so a
-mixed-version fleet fails instead of writing divergent bytes.
+configuration, rotation seed, format), `BulkBuildOptions`, and the plan's pinned
+`memory_bytes`. Parallelism, `graph_memory_bytes`, transaction limits,
+residency, worker identity, scheduling order, and retries change none of them.
+Every artifact, Unit Plan, Writer Grant, and Unit Receipt frame carries
+`storage::FORMAT_VERSION` ([ADR 0018](../adr/0018-version-the-persistent-index-format.md)),
+and decoding rejects another format version with `UnsupportedFormat`.
 
 The rules that fix unit boundaries and key ownership:
 
@@ -307,24 +306,25 @@ write the same KV set with the same bytes.
 
 `claim(unit_plan)` requires a Unit Plan derived for this job's Logical Index
 (else `InvalidArgument`), then runs one transaction that requires a `Building`
-manifest and an unfailed `BuildState` and sets `epoch + 1`, a new random
-`writer_token`, the Unit Plan digest, and the unit count. Its commit outcome is
-not retried when unknown (a retry claims again). If `epoch > 1`, the claim then
-clears the serving range under the new token, because an earlier epoch may have
-committed units of a different plan. The returned `WriterGrant` (epoch, token,
-Unit Plan digest) is what an engine ships to workers.
+manifest and `BuildState` under `get_for_update` and sets `epoch + 1`, the Unit
+Plan digest, and the unit count. Its commit outcome is not retried when unknown
+(a retry claims again). If `epoch > 1`, the claim then clears the serving range
+under the new epoch, because an earlier epoch may have committed units of a
+different plan. The returned `WriterGrant` (epoch and Unit Plan digest) is what
+an engine ships to workers.
 
 `run_unit(grant, unit_plan, unit, inputs, ...)` checks the Unit Plan against
 the grant, decodes and validates its inputs before writing, and runs every
-write transaction under the fence of §3.3. A newer claim or publication makes every later transaction of the old grant
-fail with `BulkBuildSuperseded`, an abort with `IndexNotFound`, and a recorded
-failure with its kind; nothing from it commits
-afterwards.
+write transaction under the fence of §3.3. A newer claim or publication makes
+every later transaction of the old grant fail with `BulkBuildSuperseded`, and an
+abort with `IndexNotFound`; nothing from it commits afterwards.
 
 ### 4.5 Unit Receipts and publication
 
-A **Unit Receipt** is a plain, canonically encoded struct; it carries no MAC
-because any caller able to forge one can already write the backend.
+A **Unit Receipt** is an opaque, canonically encoded token (`to_bytes`/`from_bytes`
+plus read-only `epoch`, `unit_plan`, `unit`, `records`, `leaf_entries`, `kvs`
+getters); it carries no MAC because any caller able to forge one can already
+write the backend. Internally each receipt carries:
 
 | Field | Meaning |
 | --- | --- |
@@ -332,38 +332,38 @@ because any caller able to forge one can already write the backend.
 | `record_ids` | Closed `[first, last]` Record-ID interval written (`Records` only) |
 | `records`, `leaf_entries`, `kvs` | Vector Records, Leaf Entries, and total serving KVs written |
 | `partitions` | Closed Partition Key spans `(Tree Key, first, last)` written; `ROOT` is the span `[1, 1]` |
-| `tree_manifests` | `(Tree Key, high_water)` of every `TreeManifest` written |
-| `location_digest`, `entry_digest` | `LtHash` sums of `RecordLocation` and `LeafEntry` membership `(tk, pk, id, fields)` |
-| `partition_digest`, `child_digest` | `LtHash` sums of non-root partition centroids `(tk, pk, centroid)` and of Child Entries `(tk, child_pk, centroid)` |
+| `tree_manifests` | `(Tree Key, root)` of every `TreeManifest` written |
+| `location_digest`, `entry_digest` | 128-bit wrapping `xxh3_128` sums of `RecordLocation` and `LeafEntry` membership `(tk, pk, id, fields)` |
+| `partition_digest`, `child_digest` | 128-bit wrapping `xxh3_128` sums of non-root partition centroids `(tk, pk, centroid)` and of Child Entries `(tk, child_pk, centroid)` |
 
-Digests are 512-bit homomorphic multiset hashes (`LtHash` over
-`(Z / 2^64 Z)^8`) and detect builder bugs, not adversarial writers.
+Digests are 128-bit homomorphic multiset hashes (wrapping `u128` sums of
+domain-separated `xxh3_128`, matching `PartitionHeader::child_digest`) and
+detect builder bugs, not adversarial writers.
 
 `publish(receipts)` reads `BuildState` (`S`, with `N = S.descriptor.items`),
 sorts the receipts, and requires, before any write:
 
-1. **Binding**: `S` has no failure, and every receipt has `epoch = S.epoch` and
+1. **Binding**: every receipt has `epoch = S.epoch` and
    `unit_plan = S.unit_plan`.
 2. **Completeness**: receipts with the same unit ID are byte-identical
    (duplicates collapse), and the unit IDs are exactly `0..S.units`.
 3. **Records**: sorted by `first`, every interval has `first <= last` and ends
    strictly before the next begins, so no Record ID is written by two units;
    $\sum \text{records} = \sum \text{leaf\_entries} = N$.
-4. **Partitions**, per Tree Key: spans are pairwise disjoint; one span
-   contains `ROOT` (so exactly one); exactly one receipt carries the tree's
-   `high_water`, and every span ends at or below it; the Tree Keys with spans
-   equal those with manifests.
+4. **Partitions**, per Tree Key: spans are pairwise disjoint; exactly one
+   receipt carries the tree's `root`, and one span contains it; the Tree Keys
+   with spans equal those with manifests.
 5. **Conservation**: $\sum \text{location\_digest} = \sum \text{entry\_digest}$
    (exact leaf membership) and
    $\sum \text{partition\_digest} = \sum \text{child\_digest}$ (tree closure).
 
 Failures of 1–2 return `InvalidArgument` (the driver can re-run units or
 supply the right set); failures of 3–5 return `Corruption`. Neither is
-persisted, and the build stays `Loading`. On success, one transaction
-update-protects the Manifest and `BuildState`, re-checks epoch, digest, and
-failure, initializes `PartitionKeyAllocator` to the maximum allocated
-`PartitionKey` across all receipts (or `1` for an empty build), flips the
-manifest to `Active`, and deletes `BuildState`. A repeated
+persisted, and the build stays `Building`. On success, one transaction
+update-protects the Manifest and `BuildState`, re-checks epoch and digest,
+initializes `PartitionKeyAllocator` to the maximum allocated `PartitionKey`
+across all receipts (or `1` for an empty build), flips the manifest to
+`Active`, and deletes `BuildState`. A repeated
 or concurrent publication returns the same `Active` identity. Publication
 never re-reads serving data; [`Index::verify`](runtime-operations.md#6-verification)
 audits persistent invariants offline.
@@ -393,9 +393,9 @@ receipts cannot see, so determinism is tested directly (§7).
 | Old-epoch writer | Its transactions fail the fence; its receipts fail binding |
 | Unit Plan not matching the grant | `run_unit` fails before writing |
 | Driver crash | Re-run pure stages or reuse stored artifacts; either keep the stored grant and re-run units without receipts, or claim a new epoch and re-run all units |
-| Failure of a unit that follows from the build identity (`RecordAlreadyExists`, `Corruption`, `UnsupportedFormat`, `IdExhausted`) | Recorded in `BuildState` under the grant; fences the epoch; status `Failed` |
+| Input/integrity unit failure (`RecordAlreadyExists`, `Corruption`, `UnsupportedFormat`, `IdExhausted`) | Returned to the driver without a receipt (so `publish` cannot succeed); build stays `Building` until aborted |
 | Worker resource or environment failure in a unit (`LimitExceeded` from that worker's graph memory or transaction limits, `Other`) | Returned, not persisted; re-run the unit on an adequate worker |
-| Terminal failure in a pure stage | Returned to the driver, not persisted; the driver aborts |
+| Failure in a pure stage | Returned to the driver, not persisted; the driver retries or aborts |
 
 ### 4.7 Local driver
 
@@ -440,14 +440,13 @@ update-protected Manifest read) and removes its Index Name mapping in one
 transaction. Caller-owned `InputSnapshot` and workspace root directories are
 never removed. `Active` indexes cannot be aborted.
 
-Build Unit failures that every attempt would repeat — duplicate Record IDs,
-corrupt or unsupported input, and exhausted identifiers — are recorded in
-`BuildState` for the grant's epoch and require `abort` and a new build; serving
-data already committed stays hidden until `abort` removes the index prefix.
-Resource limits of one worker, environment errors, cancellation, deadlines,
-contention, superseded ownership, invalid primitive arguments, pure-stage
-failures, and failed receipt verification are returned without being
-persisted and leave the build restartable.
+Unit and pure-stage errors — including duplicate Record IDs, corrupt or
+unsupported input, exhausted identifiers, worker resource limits, environment
+errors, cancellation, deadlines, contention, superseded ownership, invalid
+primitive arguments, and failed receipt verification — are returned without
+being persisted in `BuildState`. Because a failed unit returns no receipt,
+`publish` cannot succeed; any serving data already committed stays hidden under
+`Building` until a retry succeeds or `abort` removes the index prefix.
 
 ## 6. Scale model
 

@@ -29,14 +29,16 @@ index does not account for.
 3. **Fix work with a deterministic Unit Plan.** Record-ID buckets, Coarse
    Shards, Partition Key spans, and upper-tree groups are pure functions of the
    build identity and the plan's pinned memory budget, so every attempt of a
-   Build Unit writes the same key set with the same bytes. A claimed epoch binds
-   the Unit Plan digest, and every write conflict-protects the epoch's writer
-   token, so stale writers cannot commit.
-4. **Publish from plain Unit Receipts.** Each unit returns its Record-ID
-   interval, Partition Key spans, Tree Manifest high-water marks, counts, and
-   `LtHash` membership and closure digests. Publication requires one receipt
-   per unit of the claimed epoch, disjoint intervals and spans, one `ROOT` per
-   tree under its high-water mark, and both conservation equations, then flips
+   Build Unit writes the same key set with the same bytes. A claimed monotonic
+   epoch binds the Unit Plan digest under `get_for_update`, and every write
+   conflict-protects `(IndexManifest, BuildState)` against that epoch and plan
+   digest, so stale writers cannot commit.
+4. **Publish from opaque Unit Receipts.** Each unit returns an opaque canonical
+   receipt carrying its Record-ID interval, Partition Key spans, Tree Manifest
+   high-water marks, counts, and 128-bit wrapping `xxh3_128` membership and
+   closure digests. Publication requires one receipt per unit of the claimed
+   epoch, disjoint intervals and spans, one `ROOT` per tree under its
+   high-water mark, and both conservation equations, then flips
    `Building -> Active` atomically. Receipts carry no MAC: a caller that could
    forge one can already write the backend; the checks catch driver and builder
    errors.

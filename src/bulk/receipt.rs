@@ -1,10 +1,10 @@
-//! Writer Grants, plain Unit Receipts, and the publication-time receipt verifier.
+//! Writer Grants, opaque Unit Receipts, and the publication-time receipt verifier.
 //!
 //! A Unit Receipt records what one Build Unit wrote under one epoch. Receipts carry no MAC:
 //! any caller able to forge one can already write the backend. [`verify_receipts`] checks the
 //! complete receipt set of an epoch — binding, completeness, disjoint Record-ID intervals and
 //! Partition Key spans, one `ROOT` per tree under its Tree Manifest high-water mark, exact
-//! counts, and the membership and tree-closure conservation digests — before publication.
+//! counts, and the 128-bit membership and tree-closure conservation digests — before publication.
 
 use std::fmt;
 
@@ -13,17 +13,14 @@ use bytes::Bytes;
 use crate::api::{Error, ErrorKind, PartitionKey, Result};
 use crate::storage::keys::{MAX_RECORD_ID_BYTES, MAX_TREE_KEY_BYTES};
 
-use super::LtHash;
 use super::artifact::{KIND_GRANT, KIND_RECEIPT, decode_frame, finish_frame, frame_writer};
+use super::digest::ConservationDigest;
 use super::sharded::ScratchCursor;
 
 /// Fence for one claimed epoch, shipped by a driver to the workers that run its units.
-///
-/// `Debug` redacts the writer token.
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub struct WriterGrant {
     pub(crate) epoch: u64,
-    pub(crate) writer_token: [u8; 32],
     pub(crate) unit_plan: [u8; 32],
 }
 
@@ -45,7 +42,6 @@ impl WriterGrant {
     pub fn to_bytes(&self) -> Bytes {
         let mut w = frame_writer(KIND_GRANT);
         w.u64(self.epoch);
-        w.raw(&self.writer_token);
         w.raw(&self.unit_plan);
         finish_frame(w)
     }
@@ -62,11 +58,10 @@ impl WriterGrant {
         let mut r = ScratchCursor::new(body);
         let grant = Self {
             epoch: r.u64()?,
-            writer_token: r.array()?,
             unit_plan: r.array()?,
         };
         r.finish()?;
-        if grant.epoch == 0 || grant.writer_token == [0; 32] {
+        if grant.epoch == 0 {
             return Err(corrupt());
         }
         Ok(grant)
@@ -83,46 +78,48 @@ impl fmt::Debug for WriterGrant {
 
 /// A closed Partition Key span `[first, last]` written for one Tree Key.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub struct PartitionSpan {
+pub(crate) struct PartitionSpan {
     /// Encoded Tree Key.
-    pub tree_key: Bytes,
+    pub(crate) tree_key: Bytes,
     /// First Partition Key written.
-    pub first: PartitionKey,
+    pub(crate) first: PartitionKey,
     /// Last Partition Key written.
-    pub last: PartitionKey,
+    pub(crate) last: PartitionKey,
 }
 
-/// Plain record of what one Build Unit wrote under one epoch.
+/// Opaque canonical record of what one Build Unit wrote under one epoch.
 ///
-/// Every attempt of one unit under one epoch produces an identical receipt.
+/// Every attempt of one unit under one epoch produces a byte-identical receipt.
+/// External drivers ship receipts between workers and [`BulkBuildJob::publish`](crate::api::BulkBuildJob::publish)
+/// via [`Self::to_bytes`] and [`Self::from_bytes`].
 #[derive(Clone, Eq, PartialEq)]
 pub struct UnitReceipt {
     /// Claimed epoch the unit wrote under.
-    pub epoch: u64,
+    pub(crate) epoch: u64,
     /// Digest of the Unit Plan bound to the epoch.
-    pub unit_plan: [u8; 32],
+    pub(crate) unit_plan: [u8; 32],
     /// Unit ID within the Unit Plan.
-    pub unit: u32,
+    pub(crate) unit: u32,
     /// Closed `[first, last]` interval of Record IDs written (Records units only).
-    pub record_ids: Option<(Bytes, Bytes)>,
+    pub(crate) record_ids: Option<(Bytes, Bytes)>,
     /// Vector Records written.
-    pub records: u64,
+    pub(crate) records: u64,
     /// Leaf Entries written.
-    pub leaf_entries: u64,
+    pub(crate) leaf_entries: u64,
     /// Serving KVs written.
-    pub kvs: u64,
+    pub(crate) kvs: u64,
     /// Partition Key spans written, sorted by `(tree_key, first)`; `ROOT` is `[1, 1]`.
-    pub partitions: Vec<PartitionSpan>,
+    pub(crate) partitions: Vec<PartitionSpan>,
     /// `(Tree Key, root)` of every Tree Manifest written, sorted by Tree Key.
-    pub tree_manifests: Vec<(Bytes, PartitionKey)>,
+    pub(crate) tree_manifests: Vec<(Bytes, PartitionKey)>,
     /// Sum of `RecordLocation` membership digests `(tree key, leaf key, id, fields)`.
-    pub location_digest: LtHash,
+    pub(crate) location_digest: ConservationDigest,
     /// Sum of `LeafEntry` membership digests `(tree key, leaf key, id, fields)`.
-    pub entry_digest: LtHash,
+    pub(crate) entry_digest: ConservationDigest,
     /// Sum of non-root partition centroid digests `(tree key, key, centroid)`.
-    pub partition_digest: LtHash,
+    pub(crate) partition_digest: ConservationDigest,
     /// Sum of Child Entry digests `(tree key, child key, child centroid)`.
-    pub child_digest: LtHash,
+    pub(crate) child_digest: ConservationDigest,
 }
 
 impl fmt::Debug for UnitReceipt {
@@ -140,6 +137,42 @@ impl fmt::Debug for UnitReceipt {
 }
 
 impl UnitReceipt {
+    /// Claimed epoch the unit wrote under.
+    #[must_use]
+    pub const fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    /// Digest of the Unit Plan bound to the epoch.
+    #[must_use]
+    pub const fn unit_plan(&self) -> [u8; 32] {
+        self.unit_plan
+    }
+
+    /// Unit ID within the Unit Plan.
+    #[must_use]
+    pub const fn unit(&self) -> u32 {
+        self.unit
+    }
+
+    /// Vector Records written by this unit.
+    #[must_use]
+    pub const fn records(&self) -> u64 {
+        self.records
+    }
+
+    /// Leaf Entries written by this unit.
+    #[must_use]
+    pub const fn leaf_entries(&self) -> u64 {
+        self.leaf_entries
+    }
+
+    /// Serving KVs written by this unit.
+    #[must_use]
+    pub const fn kvs(&self) -> u64 {
+        self.kvs
+    }
+
     /// Canonical encoding.
     ///
     /// # Errors
@@ -177,9 +210,7 @@ impl UnitReceipt {
             self.partition_digest,
             self.child_digest,
         ] {
-            for lane in digest.lanes() {
-                w.u64(lane);
-            }
+            w.raw(&digest.raw().to_be_bytes());
         }
         Ok(finish_frame(w))
     }
@@ -223,13 +254,9 @@ impl UnitReceipt {
                 pk(r.u64()?)?,
             ));
         }
-        let mut digests = [LtHash::ZERO; 4];
+        let mut digests = [ConservationDigest::ZERO; 4];
         for digest in &mut digests {
-            let mut lanes = [0_u64; 8];
-            for lane in &mut lanes {
-                *lane = r.u64()?;
-            }
-            *digest = LtHash::from_lanes(lanes);
+            *digest = ConservationDigest::from_raw(u128::from_be_bytes(r.array()?));
         }
         r.finish()?;
         if !partitions.is_sorted_by(|a, b| a < b) || !tree_manifests.is_sorted_by(|a, b| a.0 < b.0)
@@ -391,8 +418,8 @@ pub(crate) fn verify_receipts(
     }
 
     // Conservation: exact leaf membership and tree closure.
-    let sum = |f: fn(&UnitReceipt) -> LtHash| {
-        unique.iter().fold(LtHash::ZERO, |mut acc, r| {
+    let sum = |f: fn(&UnitReceipt) -> ConservationDigest| {
+        unique.iter().fold(ConservationDigest::ZERO, |mut acc, r| {
             acc.add_assign(f(r));
             acc
         })
@@ -423,8 +450,8 @@ fn corrupt() -> Error {
 mod tests {
     use super::*;
 
-    fn digest(seed: u8) -> LtHash {
-        LtHash::from_edge(&[seed], PartitionKey::INITIAL_ROOT, &[seed])
+    fn digest(seed: u8) -> ConservationDigest {
+        ConservationDigest::from_membership(&[seed], PartitionKey::INITIAL_ROOT, &[seed], &[seed])
     }
 
     fn receipt(unit: u32) -> UnitReceipt {
@@ -438,10 +465,10 @@ mod tests {
             kvs: 1,
             partitions: Vec::new(),
             tree_manifests: Vec::new(),
-            location_digest: LtHash::ZERO,
-            entry_digest: LtHash::ZERO,
-            partition_digest: LtHash::ZERO,
-            child_digest: LtHash::ZERO,
+            location_digest: ConservationDigest::ZERO,
+            entry_digest: ConservationDigest::ZERO,
+            partition_digest: ConservationDigest::ZERO,
+            child_digest: ConservationDigest::ZERO,
         }
     }
 
@@ -573,7 +600,7 @@ mod tests {
             corruption
         );
         assert_eq!(
-            kind_after(|r| find(r, 3).partition_digest = LtHash::ZERO),
+            kind_after(|r| find(r, 3).partition_digest = ConservationDigest::ZERO),
             corruption
         );
     }
@@ -595,10 +622,18 @@ mod tests {
         );
         let grant = WriterGrant {
             epoch: 2,
-            writer_token: [5; 32],
             unit_plan: [6; 32],
         };
         assert_eq!(WriterGrant::from_bytes(&grant.to_bytes()).unwrap(), grant);
-        assert!(!format!("{grant:?}").contains('5'));
+        let zero_epoch = WriterGrant {
+            epoch: 0,
+            unit_plan: [6; 32],
+        };
+        assert_eq!(
+            WriterGrant::from_bytes(&zero_epoch.to_bytes())
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Corruption
+        );
     }
 }

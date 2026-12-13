@@ -632,7 +632,7 @@ async fn bulk_reservation_reopens_blocks_serving_and_never_retargets_abort() {
             .start_bulk_build("bulk", &input, options)
             .await
             .unwrap();
-        assert_eq!(job.status().await.unwrap(), BulkBuildStatus::Preparing);
+        assert_eq!(job.status().await.unwrap(), BulkBuildStatus::Building);
         assert_eq!(
             runtime.open_index("bulk").await.unwrap_err().kind(),
             ErrorKind::IndexBuilding
@@ -762,7 +762,7 @@ async fn bulk_controls_cancel_before_lifecycle_changes() {
     );
     assert_eq!(
         job.status().await.unwrap(),
-        ktann::api::BulkBuildStatus::Preparing
+        ktann::api::BulkBuildStatus::Building
     );
     job.abort().await.unwrap();
     assert_drop_complete(&shared, &name("bulk")).await;
@@ -962,12 +962,12 @@ async fn bulk_job_retains_runtime_and_explicit_shutdown_closes_all_handles() {
     drop(job);
     assert_eq!(
         reopened.status().await.unwrap(),
-        ktann::api::BulkBuildStatus::Preparing
+        ktann::api::BulkBuildStatus::Building
     );
     drop(reopened);
     assert_eq!(
         cloned.status().await.unwrap(),
-        ktann::api::BulkBuildStatus::Preparing
+        ktann::api::BulkBuildStatus::Building
     );
     cloned.abort().await.unwrap();
 }

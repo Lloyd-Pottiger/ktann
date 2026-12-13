@@ -1913,14 +1913,14 @@ impl<T: WriteTxn> WriteLogicalTxn<'_, T> {
 
     /// Applies a pre-encoded, strictly key-sorted batch of blind puts directly
     /// without rebuilding a `BTreeMap` or populating `read_cache` for newly written keys.
-    pub(crate) async fn apply_sorted_blind_puts(&mut self, kvs: Vec<(Bytes, Bytes)>) -> Result<()> {
+    pub(crate) async fn apply_sorted_blind_puts(&mut self, kvs: &[(Bytes, Bytes)]) -> Result<()> {
         if kvs.is_empty() {
             return Ok(());
         }
         let mut total_bytes = 0_usize;
         let mut total_affected = 0_usize;
         let mut prev_key: Option<&Bytes> = None;
-        for (key, value) in &kvs {
+        for (key, value) in kvs {
             if prev_key.is_some_and(|prev| prev >= key) {
                 return Err(Error::invalid_argument());
             }
@@ -1947,8 +1947,11 @@ impl<T: WriteTxn> WriteLogicalTxn<'_, T> {
             .cloned()
             .collect();
         let mutations = kvs
-            .into_iter()
-            .map(|(key, value)| Mutation::Put { key, value })
+            .iter()
+            .map(|(key, value)| Mutation::Put {
+                key: key.clone(),
+                value: value.clone(),
+            })
             .collect();
         self.raw.batch_mutate(mutations).await?;
         for key in overlap_keys {
@@ -2250,12 +2253,15 @@ mod tests {
             ),
         ] {
             assert_eq!(
-                txn.apply_sorted_blind_puts(batch).await.unwrap_err().kind(),
+                txn.apply_sorted_blind_puts(&batch)
+                    .await
+                    .unwrap_err()
+                    .kind(),
                 expected
             );
         }
 
-        txn.apply_sorted_blind_puts(vec![(b(b"a"), b(b"v1")), (b(b"b"), b(b"v2"))])
+        txn.apply_sorted_blind_puts(&[(b(b"a"), b(b"v1")), (b(b"b"), b(b"v2"))])
             .await
             .unwrap();
         assert_eq!(txn.size().mutations, 2);

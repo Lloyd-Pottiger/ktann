@@ -697,18 +697,11 @@ pub(crate) async fn build_status<B: Backend>(
             IndexLifecycle::Active => return Ok(BulkBuildStatus::Published),
             IndexLifecycle::Building => {}
         }
-        let state = match txn.get(LogicalKey::BuildState(id)).await? {
+        let _state = match txn.get(LogicalKey::BuildState(id)).await? {
             Some(PersistentValue::BuildState(state)) if &state.descriptor == descriptor => state,
             _ => return Err(Error::new(ErrorKind::Corruption)),
         };
-        if let Some(kind) = state.failure {
-            return Ok(BulkBuildStatus::Failed { kind });
-        }
-        Ok(if state.epoch == 0 {
-            BulkBuildStatus::Preparing
-        } else {
-            BulkBuildStatus::Loading
-        })
+        Ok(BulkBuildStatus::Building)
     })
     .await
 }

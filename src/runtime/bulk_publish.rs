@@ -76,9 +76,6 @@ pub(crate) async fn publish_receipts<B: Backend>(
                 Some(PersistentValue::BuildState(s)) if s.descriptor == *descriptor_ref => *s,
                 _ => return Err(corrupt()),
             };
-            if let Some(kind) = current.failure {
-                return Err(Error::new(kind));
-            }
             if current.epoch != binding.epoch || current.unit_plan != binding.unit_plan {
                 return Err(Error::new(ErrorKind::BulkBuildSuperseded));
             }

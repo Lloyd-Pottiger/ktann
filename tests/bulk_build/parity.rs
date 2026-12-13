@@ -330,13 +330,8 @@ async fn cross_segment_duplicate_ids_fail_with_record_already_exists() {
             job.complete(opts.clone()).await.unwrap_err().kind(),
             ErrorKind::RecordAlreadyExists
         );
-        // The terminal failure fences restarts: nothing resurrects or publishes.
-        assert_eq!(
-            job.status().await.unwrap(),
-            BulkBuildStatus::Failed {
-                kind: ErrorKind::RecordAlreadyExists
-            }
-        );
+        // The failed attempt produces no complete receipt set, so the index stays Building.
+        assert_eq!(job.status().await.unwrap(), BulkBuildStatus::Building);
         assert_eq!(
             job.complete(opts).await.unwrap_err().kind(),
             ErrorKind::RecordAlreadyExists
@@ -376,7 +371,7 @@ async fn optional_workspace_runs_resident_and_rejects_spill_cleanly() {
         job.complete(spill_no_ws).await.unwrap_err().kind(),
         ErrorKind::LimitExceeded
     );
-    assert_eq!(job.status().await.unwrap(), BulkBuildStatus::Preparing);
+    assert_eq!(job.status().await.unwrap(), BulkBuildStatus::Building);
 
     // Ample memory with `workspace = None` completes with zero disk I/O.
     let (idx, rep) = job

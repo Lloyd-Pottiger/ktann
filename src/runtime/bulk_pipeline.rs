@@ -44,10 +44,7 @@ use super::bulk_units::{
     ChunkCommitPipeline, ChunkCommitSender, StageEnv, UnitContext, UnitSink, UnitSource, UnitTally,
     build_shard, records_per_batch, run_unit_body,
 };
-use super::{
-    BulkContext, CpuAdmission, claim_epoch, corrupt, effective_budget, non_zero_token,
-    record_failure,
-};
+use super::{BulkContext, CpuAdmission, claim_epoch, corrupt, effective_budget};
 
 /// Streaming read buffer per concurrent scatter reader (`EncodedSegment` uses `256 KiB`).
 const SCATTER_IO_BUFFER_BYTES: u64 = 256 * 1024;
@@ -102,11 +99,16 @@ impl ScratchDir {
         if !fs::metadata(root).map_err(io_other)?.is_dir() {
             return Err(Error::invalid_argument());
         }
-        let token = non_zero_token()?;
-        let suffix: String = token[..8].iter().map(|b| format!("{b:02x}")).collect();
-        let path = root.join(format!("ktann-bulk-{}-{suffix}", id.get()));
-        fs::create_dir(&path).map_err(io_other)?;
-        Ok(Self(Some(path)))
+        for _ in 0..16 {
+            let suffix = crate::runtime::lifecycle::next_jitter_word();
+            let path = root.join(format!("ktann-bulk-{}-{suffix:016x}", id.get()));
+            match fs::create_dir(&path) {
+                Ok(()) => return Ok(Self(Some(path))),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(io_other(err)),
+            }
+        }
+        Err(Error::new(ErrorKind::Other))
     }
 
     fn path(&self) -> Option<&Path> {
@@ -1825,16 +1827,9 @@ async fn run_pipeline_body<B: Backend>(
     let fence = claim_epoch(bulk, index, descriptor, &units).await?;
     let emit_start = Instant::now();
     let env = StageEnv::new(bulk, index, fence, options)?;
-    let receipts = match ctx
+    let receipts = ctx
         .run_units(&env, units, leaf_shards, records_conc, leaves_emit_conc)
-        .await
-    {
-        Ok(receipts) => receipts,
-        Err(error) => {
-            record_failure(bulk, index, fence, error.kind()).await;
-            return Err(error);
-        }
-    };
+        .await?;
     report.emit = emit_start.elapsed();
 
     let publish_start = Instant::now();

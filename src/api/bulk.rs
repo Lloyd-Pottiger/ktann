@@ -13,7 +13,7 @@ use crate::runtime::{RuntimeHandle, lifecycle};
 use crate::storage::backend::{Backend, HardLimits};
 use crate::storage::values::{BuildDescriptor, IndexManifest};
 
-use super::{Error, ErrorKind, IndexName, LogicalIndexId, OperationOptions, Result};
+use super::{Error, IndexName, LogicalIndexId, OperationOptions, Result};
 
 const DEFAULT_MAX_TXN_MUTATIONS: usize = 5_000;
 const DEFAULT_MAX_TXN_BYTES: usize = 4 * 1024 * 1024;
@@ -87,16 +87,8 @@ impl BulkBuildOptions {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum BulkBuildStatus {
-    /// The name and immutable input identity are reserved; the index is hidden.
-    Preparing,
-    /// An epoch is claimed; Build Units emit serving bytes into the hidden index until
-    /// publication verifies their receipts.
-    Loading,
-    /// A persistent input/integrity/resource failure requires abort and rebuild.
-    Failed {
-        /// Redacted, bounded error category.
-        kind: ErrorKind,
-    },
+    /// The index is reserved (unclaimed or actively loading under an epoch) and hidden from serving.
+    Building,
     /// The completed index is serving.
     Published,
     /// The original Logical Index has been removed.
@@ -219,7 +211,7 @@ impl BulkBuildReport {
 /// Builds that fit `memory_bytes` execute in resident memory with zero disk I/O. Larger
 /// builds spill bounded coarse-shard scratch into a private `ktann-bulk-*` directory
 /// under `workspace`, removed when the attempt ends (only a process crash leaves one
-/// behind); without a workspace they fail with [`ErrorKind::LimitExceeded`].
+/// behind); without a workspace they fail with [`super::ErrorKind::LimitExceeded`].
 #[derive(Clone, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct BulkWorkerOptions {

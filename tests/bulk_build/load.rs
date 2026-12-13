@@ -217,7 +217,7 @@ async fn claims_and_chunks_respect_budgets_and_recover_unknown_outcomes() {
             } else {
                 result.unwrap()
             };
-            assert_eq!(job.status().await.unwrap(), BulkBuildStatus::Loading);
+            assert_eq!(job.status().await.unwrap(), BulkBuildStatus::Building);
 
             // Every committed transaction respects the configured mutation and byte bounds.
             for h in memory
@@ -299,7 +299,7 @@ async fn corrupt_input_segment_fails_closed_before_publication() {
         ErrorKind::Corruption
     );
     // Scatter detects the damaged segment before any claim or write.
-    assert_eq!(job.status().await.unwrap(), BulkBuildStatus::Preparing);
+    assert_eq!(job.status().await.unwrap(), BulkBuildStatus::Building);
     job.abort().await.unwrap();
     rt.shutdown().await.unwrap();
 }
@@ -346,10 +346,7 @@ async fn dropping_in_flight_worker_future_cancels_background_execution() {
 
         // Background execution must have stopped rather than publishing, and the
         // cancelled attempt removes its private spill directory.
-        assert!(matches!(
-            job.status().await.unwrap(),
-            BulkBuildStatus::Loading | BulkBuildStatus::Preparing
-        ));
+        assert_eq!(job.status().await.unwrap(), BulkBuildStatus::Building);
         tokio::time::timeout(Duration::from_secs(10), async {
             while fs::read_dir(&work).unwrap().next().is_some() {
                 tokio::time::sleep(Duration::from_millis(10)).await;

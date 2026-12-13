@@ -493,8 +493,8 @@ pub enum UnitKind {
     Level2Emit { tree: u32, group: u32 },
 }
 
-/// Fence for one claimed epoch; `Debug` redacts the token.
-pub struct WriterGrant { /* epoch, writer_token, unit_plan digest */ }
+/// Fence for one claimed epoch.
+pub struct WriterGrant { /* epoch, unit_plan digest */ }
 impl WriterGrant {
     pub fn epoch(&self) -> u64;
     pub fn unit_plan(&self) -> [u8; 32];
@@ -508,31 +508,18 @@ pub struct UnitOutput {
     pub artifacts: Vec<StageArtifact>,
 }
 
-/// Plain record of what one unit wrote; `to_bytes`/`from_bytes` are canonical.
-pub struct UnitReceipt {
-    pub epoch: u64,
-    pub unit_plan: [u8; 32],
-    pub unit: u32,
-    pub record_ids: Option<(Bytes, Bytes)>,
-    pub records: u64,
-    pub leaf_entries: u64,
-    pub kvs: u64,
-    pub partitions: Vec<PartitionSpan>,          // sorted by (tree_key, first)
-    pub tree_manifests: Vec<(Bytes, PartitionKey)>, // sorted by encoded Tree Key
-    pub location_digest: LtHash,
-    pub entry_digest: LtHash,
-    pub partition_digest: LtHash,
-    pub child_digest: LtHash,
+/// Opaque canonical record of what one unit wrote; `to_bytes`/`from_bytes` are canonical.
+pub struct UnitReceipt { /* private */ }
+impl UnitReceipt {
+    pub fn epoch(&self) -> u64;
+    pub fn unit_plan(&self) -> [u8; 32];
+    pub fn unit(&self) -> u32;
+    pub fn records(&self) -> u64;
+    pub fn leaf_entries(&self) -> u64;
+    pub fn kvs(&self) -> u64;
+    pub fn to_bytes(&self) -> Result<Bytes>;
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self>;
 }
-
-pub struct PartitionSpan {
-    pub tree_key: Bytes, // encoded Tree Key
-    pub first: PartitionKey,
-    pub last: PartitionKey,
-}
-
-/// 512-bit multiset digest (eight wrapping `u64` lanes): `lanes()`, `from_lanes()`.
-pub struct LtHash { /* private */ }
 ```
 
 `start_bulk_build`, `open_bulk_build`, `status`, `complete`, and `abort` also
@@ -542,9 +529,9 @@ cancel when their future is dropped. Repeating an identical
 in-flight `Building` job without source I/O and rejects already-`Active`
 indexes with `InvalidArgument`. Incomplete builds are rejected by ordinary
 serving calls with `IndexBuilding`. Primitive argument errors (another job's
-or plan's artifacts or Unit Plan, a grant of another plan, frames of another
-KTANN build, an unknown unit or shard, missing or misrouted inputs) return
-`InvalidArgument` and are never persisted.
+or plan's artifacts or Unit Plan, a grant of another plan, an unknown unit or
+shard, missing or misrouted inputs) return `InvalidArgument` and are never
+persisted.
 
 - **`BulkBuildOptions`** (`new()` / `Default`): immutable preparation options
   persisted with the reservation — `with_sample_items` (default `1,024`,
@@ -565,8 +552,7 @@ KTANN build, an unknown unit or shard, missing or misrouted inputs) return
 | `scratch_bytes` (`with_scratch_bytes`) | `64 GiB` | Local driver only. `> 0`; workspace disk-scratch ceiling |
 | `max_txn_mutations` / `max_txn_bytes` (`with_txn_limits`) | `5,000` / `4 MiB` | `max_mutations >= 2`, `max_bytes > 0`; capped by adapter admission budgets |
 
-- **`BulkBuildStatus`**: `Preparing`, `Loading` (unit variant),
-  `Failed { kind }`, `Published`, and `Aborted`.
+- **`BulkBuildStatus`**: `Building`, `Published`, and `Aborted`.
 - **`BulkBuildReport`** exposes per-phase durations (`plan`, `ingest`,
   `construct`, `emit`, `publish`), emitted counts (`records`, `trees`,
   `partitions`, `entries`), scratch bytes (`scratch_written_bytes`,
