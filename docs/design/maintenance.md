@@ -21,21 +21,21 @@ Foreground writes execute along a single atomic pipeline across
    tree centers its root leaf on the first routed vector.
 2. **Coalesced RTT-1 Manifest check & initial prefetch**: Open a fresh
    `WriteTxn` and coalesce `IndexManifest` with the earliest snapshot reads into
-   RTT 1 (`open_validated_write_with_prefetch`): for batches containing upserts
-   or deletes, the hoisted `[VectorRecord, RecordLocation]` keys (plus
-   piggybacked insert `VectorRecord` keys, capped to one read chunk); for every
-   distinct routed Tree Key, its hinted root `[Header, LeafCounter]` view. The
-   persisted `Active` `IndexManifest` is always validated via `memcmp` and
-   update-protected first before seeding the remaining prefetched keys into
-   `WriteLogicalTxn`'s read cache (unprotected until the checked paths below
-   protect what their outcome depends on).
+   RTT 1 (`open_validated_write_with_prefetch`): for every distinct routed Tree
+   Key, its hinted root `[Header, LeafCounter]` view, plus `Insert`
+   `VectorRecord` keys and `Upsert`/`Delete` `[VectorRecord, RecordLocation]`
+   keys up to one read chunk. The persisted `Active` `IndexManifest` is always
+   validated via `memcmp` and update-protected first before seeding the
+   remaining prefetched keys into `WriteLogicalTxn`'s read cache (unprotected
+   until the checked paths below protect what their outcome depends on).
 3. **Hoisted Record/Location checks**: For batches containing upserts or
    deletes, `hoist_record_locations` serves the prefetched `[VectorRecord,
    RecordLocation]` pairs from the transaction-local read cache and establishes
-   update protection locally (pure insert batches fold `VectorRecord` into the
-   post-descent validation/prefetch batch). Deletes follow exact stored
-   `RecordLocation` without routing; upserts route via the new Tree Key (and
-   treat a Tree Key or leaf change as an atomic move).
+   update protection locally (pure insert batches serve prefetched
+   `VectorRecord` existence checks directly from `read_cache`, folding only
+   overflow keys beyond one chunk into the post-descent batch). Deletes follow
+   exact stored `RecordLocation` without routing; upserts route via the new Tree
+   Key (and treat a Tree Key or leaf change as an atomic move).
 4. **Grouped tree descent (`descend_grouped_with_beam`)**: For inserts and
    upserts, group vectors by distinct Tree Key so each steady-state tree reads
    only `Header(root_hint)` (using the Runtime's advisory `RootHintCache`,
@@ -86,11 +86,19 @@ Foreground writes execute along a single atomic pipeline across
      never reroute to each other; merge witnesses and drains admit any `Ready`
      peer, because filling a childless peer is how its level recovers.
 5. **Read-set protection & `LeafAccumulator` commit**: One plain snapshot
-   round trip warms route validation keys (`Header(target)`) and the remaining
-   membership reads (`VectorRecord`, `LeafEntry`, target `LeafCounter` and
-   `LeafCenter`, source `Header` and `LeafCounter`). The
-   attempt then protects exactly the keys its outcome depends on: Record,
-   Location, and Leaf Entry existence, and each target's structural `Header`
+   round trip warms any remaining uncached route validation keys
+   (`Header(target)`) and membership reads (`VectorRecord`, `LeafEntry`, target
+   `LeafCounter` and uncached `LeafCenter`, source `Header` and `LeafCounter`).
+   Target `LeafCenter`s are looked up first in `PartitionCache`'s bounded
+   immutable center cache (which also checks resident `LeafBody`s), skipping
+   `LogicalKey::LeafCenter` on hits; warm inserts and new-ID upserts with
+   prefetched `Record`s and cached `LeafCenter`s therefore issue zero backend
+   reads in this phase (2 RTTs total on 1-level trees, 3 RTTs on 2-level trees).
+   Newly decoded `LeafCenter`s are installed into `PartitionCache` only after
+   the write transaction definitely commits, so uncommitted lazy tree creations
+   never leak into the cache. The attempt then protects exactly the keys its
+   outcome depends on: Record, Location, and Leaf Entry existence, and each
+   target's structural `Header`
    (every transition that stops a leaf accepting writes or retires it rewrites
    or clears that `Header`, so a concurrent split, merge, or retirement aborts
    it). The target's
@@ -299,10 +307,26 @@ concurrently deleted entries; any remaining inconsistency is `Corruption`):
 - Split targets accept foreground writes exactly like `Ready` leaves while
   draining.
 - Drain placement normally chooses the nearer target centroid under
-  `clustering_metric` (reading target `LeafCenter`s for leaf splits, or target
+  `clustering_metric` (reading immutable target `LeafCenter`s from
+  `PartitionCache` first with KV fallback for leaf splits, or target
   `ChildEntry` centroids via O(1) `parent_hint` with root-down fallback for
   internal splits), reserving remaining entries when needed so each target can
   reach the level minimum (using the target counts in the write snapshot).
+- When a leaf split falls back from the atomic fast path to `DrainingSplit`
+  inside one Fixup worker turn, the worker carries an ephemeral
+  `SplitDrainCache` of the training snapshot's sorted `(RecordId, routing)`
+  vectors plus `(train_epoch, train_count)` into the turn's drain steps. On the
+  first `DrainingSplit` snapshot, checking
+  `drain_epoch - train_epoch == drain_count - train_count` proves
+  `removed == 0 && touched == 0` (since `Δcount = added - removed` and
+  `Δepoch = added + removed + touched`), guaranteeing that no delete or in-place
+  upsert altered any training-snapshot record; once verified in `DrainingSplit`,
+  foreground writes cannot insert or upsert in place into the draining source,
+  so matching IDs reuse their preprocessed routing vectors across all drain
+  batches of the turn and only newly inserted IDs read `VectorRecord`s from KV.
+  If the guard fails (concurrent delete, in-place upsert, or external drain),
+  the cache is discarded and drain falls back to reading all `VectorRecord`s
+  from KV.
 
 ### 4.3 Complete
 

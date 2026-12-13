@@ -191,6 +191,8 @@ pub(crate) struct TrainedLeafSplit {
     pub centroids: SplitCentroids,
     /// `Header(source).cache_epoch()` of the planning snapshot.
     pub snapshot_epoch: u64,
+    /// `Header(source).entry_count()` of the planning snapshot.
+    pub snapshot_count: u32,
     /// Snapshot `(record_id, validated_raw_leaf_entry)` pairs in ascending
     /// Record ID order.
     pub entries: Vec<(Bytes, Bytes)>,
@@ -239,6 +241,7 @@ pub(crate) async fn train_leaf_split_snapshot<T: ReadOps>(
     Ok(TrainedLeafSplit {
         centroids: trained,
         snapshot_epoch: header.cache_epoch(),
+        snapshot_count: header.entry_count(),
         entries,
         assign_left,
         routings: flat,

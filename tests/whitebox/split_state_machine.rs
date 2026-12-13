@@ -2416,3 +2416,333 @@ async fn atomic_leaf_split_falls_back_to_expose_under_tight_admission_budget() {
         runtime.shutdown().await.expect("shutdown");
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn worker_hot_leaf_split_drain_reuses_trained_routings_and_invalidates_on_upsert() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use crate::support::TestConfig;
+    use ktann::api::RuntimeConfig;
+    use ktann::storage::backend::{
+        AdmissionBudget, Backend, HardLimits, ReadOps, ReadTxn, ScanLimits, ScanPage,
+    };
+    use ktann::storage::keys::{KeyRange, record_key};
+    use tokio::sync::Notify;
+
+    /// Wraps `MemoryBackend` to (a) pause the first split write txn after
+    /// training completes so the test can race a foreground insert or upsert,
+    /// and (b) count `LogicalKey::Record` point reads during `DrainingSplit`.
+    #[derive(Clone)]
+    struct CountingInterceptBackend {
+        inner: MemoryBackend,
+        armed: Arc<AtomicBool>,
+        entered: Arc<Notify>,
+        proceed: Arc<Notify>,
+        count_reads: Arc<AtomicBool>,
+        record_key_prefix: Vec<u8>,
+        record_key_suffix: u8,
+        record_reads: Arc<AtomicUsize>,
+    }
+
+    struct CountingReadTxn {
+        inner: crate::support::MemoryReadTxn,
+        count_reads: Arc<AtomicBool>,
+        record_key_prefix: Vec<u8>,
+        record_key_suffix: u8,
+        record_reads: Arc<AtomicUsize>,
+    }
+
+    impl CountingReadTxn {
+        fn is_record_key(&self, key: &[u8]) -> bool {
+            key.len() > self.record_key_prefix.len()
+                && key.starts_with(self.record_key_prefix.as_slice())
+                && key.last() == Some(&self.record_key_suffix)
+        }
+    }
+
+    impl ReadOps for CountingReadTxn {
+        async fn get(&mut self, key: Bytes) -> ktann::api::Result<Option<Bytes>> {
+            if self.count_reads.load(Ordering::SeqCst) && self.is_record_key(&key) {
+                self.record_reads.fetch_add(1, Ordering::SeqCst);
+            }
+            self.inner.get(key).await
+        }
+
+        async fn batch_get(&mut self, keys: Vec<Bytes>) -> ktann::api::Result<Vec<Option<Bytes>>> {
+            if self.count_reads.load(Ordering::SeqCst) {
+                let hits = keys.iter().filter(|k| self.is_record_key(k)).count();
+                self.record_reads.fetch_add(hits, Ordering::SeqCst);
+            }
+            self.inner.batch_get(keys).await
+        }
+
+        async fn scan(
+            &mut self,
+            range: &KeyRange,
+            limits: ScanLimits,
+        ) -> ktann::api::Result<ScanPage> {
+            self.inner.scan(range, limits).await
+        }
+
+        async fn batch_scan(
+            &mut self,
+            ranges: &[KeyRange],
+            limits: ScanLimits,
+        ) -> ktann::api::Result<Vec<ScanPage>> {
+            self.inner.batch_scan(ranges, limits).await
+        }
+
+        async fn batch_get_and_scan(
+            &mut self,
+            keys: Vec<Bytes>,
+            ranges: &[KeyRange],
+            limits: ScanLimits,
+        ) -> ktann::api::Result<(Vec<Option<Bytes>>, Vec<ScanPage>)> {
+            if self.count_reads.load(Ordering::SeqCst) {
+                let hits = keys.iter().filter(|k| self.is_record_key(k)).count();
+                self.record_reads.fetch_add(hits, Ordering::SeqCst);
+            }
+            self.inner.batch_get_and_scan(keys, ranges, limits).await
+        }
+    }
+
+    impl ReadTxn for CountingReadTxn {}
+
+    impl Backend for CountingInterceptBackend {
+        type ReadTxn<'a> = CountingReadTxn;
+        type WriteTxn<'a> = crate::support::MemoryWriteTxn<'a>;
+
+        fn hard_limits(&self) -> HardLimits {
+            self.inner.hard_limits()
+        }
+
+        fn admission_budget(&self) -> AdmissionBudget {
+            self.inner.admission_budget()
+        }
+
+        async fn begin_read(&self) -> ktann::api::Result<Self::ReadTxn<'_>> {
+            Ok(CountingReadTxn {
+                inner: self.inner.begin_read().await?,
+                count_reads: Arc::clone(&self.count_reads),
+                record_key_prefix: self.record_key_prefix.clone(),
+                record_key_suffix: self.record_key_suffix,
+                record_reads: Arc::clone(&self.record_reads),
+            })
+        }
+
+        async fn begin_write(&self) -> ktann::api::Result<Self::WriteTxn<'_>> {
+            if self.armed.swap(false, Ordering::SeqCst) {
+                self.entered.notify_one();
+                self.proceed.notified().await;
+            }
+            self.inner.begin_write().await
+        }
+    }
+
+    async fn wait_source_retired(
+        raw: &MemoryBackend,
+        manifest: &IndexManifest,
+        key: &TreeKey,
+        source: PartitionKey,
+    ) {
+        for _ in 0..200 {
+            if state_of(raw, manifest, key, source).await.is_none() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("source partition {source:?} did not complete split in time");
+    }
+
+    // Helper: seed `count` records into pk(1) (`config(2, max_leaf)`) with
+    // maintenance disabled, then reopen with 1 background worker.
+    async fn setup_hot_leaf(
+        test_cfg: TestConfig,
+        max_leaf: u32,
+        count: u8,
+    ) -> (
+        MemoryBackend,
+        IndexManifest,
+        TreeKey,
+        Vec<(Bytes, f32)>,
+        Vec<u8>,
+        u8,
+    ) {
+        let raw = MemoryBackend::with_test_config(test_cfg);
+        let (seed_rt, seed_idx, manifest, key) = open_index(&raw, config(2, max_leaf)).await;
+        let records = seed_records(&seed_idx, 1, count).await;
+        let sample =
+            record_key(manifest.logical_index_id(), &Bytes::from_static(b"x")).expect("record key");
+        // `record_group_key` encodes `[prefix || escaped_id || 0x00 0x00 || subkind]`;
+        // stripping the 1-byte id `"x"`, 2-byte terminator, and 1-byte tag isolates the prefix.
+        let record_prefix = sample[..sample.len() - 4].to_vec();
+        let record_suffix = *sample.last().expect("tag byte");
+        seed_rt.shutdown().await.expect("shutdown seed");
+        (raw, manifest, key, records, record_prefix, record_suffix)
+    }
+
+    // Case 1: Concurrent pure `Insert` between training and exposure ->
+    // `Δepoch == Δcount == 1` holds -> drain reuses all 6 trained routings and
+    // fetches ONLY the 1 newly inserted VectorRecord from KV.
+    {
+        let (raw, manifest, key, mut records, record_prefix, record_suffix) =
+            setup_hot_leaf(TestConfig::default(), 4, 6).await;
+        let entered = Arc::new(Notify::new());
+        let proceed = Arc::new(Notify::new());
+        let count_reads = Arc::new(AtomicBool::new(false));
+        let record_reads = Arc::new(AtomicUsize::new(0));
+        let wrapped = CountingInterceptBackend {
+            inner: raw.clone(),
+            armed: Arc::new(AtomicBool::new(true)),
+            entered: Arc::clone(&entered),
+            proceed: Arc::clone(&proceed),
+            count_reads: Arc::clone(&count_reads),
+            record_key_prefix: record_prefix,
+            record_key_suffix: record_suffix,
+            record_reads: Arc::clone(&record_reads),
+        };
+        let worker_cfg = RuntimeConfig::default()
+            .with_maintenance(1, 16)
+            .expect("worker")
+            .with_background_hint_sweep(Some(Duration::from_millis(20)))
+            .expect("sweep");
+        let fg_rt = Runtime::new(raw.clone(), crate::support::manual_maintenance_config())
+            .expect("fg runtime");
+        let fg_idx = fg_rt.open_index("index").await.expect("open fg");
+        let worker_rt = Runtime::new(wrapped, worker_cfg).expect("worker runtime");
+        let _worker_idx = worker_rt.open_index("index").await.expect("open worker");
+
+        entered.notified().await;
+        insert_records(&fg_idx, &mut records, &[(99, 50.0)]).await;
+        count_reads.store(true, Ordering::SeqCst);
+        proceed.notify_one();
+
+        wait_source_retired(&raw, &manifest, &key, pk(1)).await;
+        assert_eq!(
+            record_reads.load(Ordering::SeqCst),
+            1,
+            "drain must reuse all 6 trained routings and fetch only the 1 new insert"
+        );
+        assert_searchable(&raw, &manifest, &key, &records).await;
+        assert_verify_clean(&fg_idx).await;
+        worker_rt.shutdown().await.expect("shutdown worker");
+        fg_rt.shutdown().await.expect("shutdown fg");
+    }
+
+    // Case 2: Concurrent in-place `Upsert` between training and exposure ->
+    // `Δepoch = 1 != Δcount = 0` -> drain invalidates cache, re-reads all 6
+    // VectorRecords from KV, and encodes the updated vector cleanly.
+    {
+        let (raw, manifest, key, mut records, record_prefix, record_suffix) =
+            setup_hot_leaf(TestConfig::default(), 4, 6).await;
+        let entered = Arc::new(Notify::new());
+        let proceed = Arc::new(Notify::new());
+        let count_reads = Arc::new(AtomicBool::new(false));
+        let record_reads = Arc::new(AtomicUsize::new(0));
+        let wrapped = CountingInterceptBackend {
+            inner: raw.clone(),
+            armed: Arc::new(AtomicBool::new(true)),
+            entered: Arc::clone(&entered),
+            proceed: Arc::clone(&proceed),
+            count_reads: Arc::clone(&count_reads),
+            record_key_prefix: record_prefix,
+            record_key_suffix: record_suffix,
+            record_reads: Arc::clone(&record_reads),
+        };
+        let worker_cfg = RuntimeConfig::default()
+            .with_maintenance(1, 16)
+            .expect("worker")
+            .with_background_hint_sweep(Some(Duration::from_millis(20)))
+            .expect("sweep");
+        let fg_rt = Runtime::new(raw.clone(), crate::support::manual_maintenance_config())
+            .expect("fg runtime");
+        let fg_idx = fg_rt.open_index("index").await.expect("open fg");
+        let worker_rt = Runtime::new(wrapped, worker_cfg).expect("worker runtime");
+        let _worker_idx = worker_rt.open_index("index").await.expect("open worker");
+
+        entered.notified().await;
+        // Replace record 1 in place with a completely different coordinate.
+        let target_id = records[0].0.clone();
+        fg_idx
+            .upsert(record(target_id.as_ref(), 77.5, 1))
+            .await
+            .expect("concurrent in-place upsert");
+        records[0].1 = 77.5;
+        count_reads.store(true, Ordering::SeqCst);
+        proceed.notify_one();
+
+        wait_source_retired(&raw, &manifest, &key, pk(1)).await;
+        assert_eq!(
+            record_reads.load(Ordering::SeqCst),
+            6,
+            "in-place upsert must invalidate SplitDrainCache and re-read all 6 records"
+        );
+        assert_searchable(&raw, &manifest, &key, &records).await;
+        assert_verify_clean(&fg_idx).await;
+        worker_rt.shutdown().await.expect("shutdown worker");
+        fg_rt.shutdown().await.expect("shutdown fg");
+    }
+
+    // Case 3: Tight `AdmissionBudget` forcing expose + multi-batch drain with
+    // zero concurrent mutations -> `SplitDrainCache` serves ALL drain batches
+    // with ZERO KV VectorRecord reads.
+    {
+        let tight_cfg = TestConfig::new(
+            HardLimits {
+                max_key_bytes: 1_024,
+                max_value_bytes: 4_096,
+            },
+            AdmissionBudget {
+                max_mutations: 24,
+                max_mutation_bytes: 1 << 20,
+                mutation_key_overhead_bytes: 0,
+            },
+        );
+        // 8 records with max_leaf=6 splits into 4+4 (so children do not split
+        // further) while exceeding `max_mutations = 24` for a 1-txn atomic
+        // split and requiring multiple drain batches.
+        let (raw, manifest, key, records, record_prefix, record_suffix) =
+            setup_hot_leaf(tight_cfg, 6, 8).await;
+        let entered = Arc::new(Notify::new());
+        let proceed = Arc::new(Notify::new());
+        let count_reads = Arc::new(AtomicBool::new(false));
+        let record_reads = Arc::new(AtomicUsize::new(0));
+        let wrapped = CountingInterceptBackend {
+            inner: raw.clone(),
+            armed: Arc::new(AtomicBool::new(true)),
+            entered: Arc::clone(&entered),
+            proceed: Arc::clone(&proceed),
+            count_reads: Arc::clone(&count_reads),
+            record_key_prefix: record_prefix,
+            record_key_suffix: record_suffix,
+            record_reads: Arc::clone(&record_reads),
+        };
+        let worker_cfg = RuntimeConfig::default()
+            .with_maintenance(1, 16)
+            .expect("worker")
+            .with_background_hint_sweep(Some(Duration::from_millis(20)))
+            .expect("sweep");
+        let fg_rt = Runtime::new(raw.clone(), crate::support::manual_maintenance_config())
+            .expect("fg runtime");
+        let fg_idx = fg_rt.open_index("index").await.expect("open fg");
+        let worker_rt = Runtime::new(wrapped, worker_cfg).expect("worker runtime");
+        let _worker_idx = worker_rt.open_index("index").await.expect("open worker");
+
+        entered.notified().await;
+        count_reads.store(true, Ordering::SeqCst);
+        proceed.notify_one();
+
+        wait_source_retired(&raw, &manifest, &key, pk(1)).await;
+        assert_eq!(
+            record_reads.load(Ordering::SeqCst),
+            0,
+            "multi-batch drain after budget-exceeded expose must read zero VectorRecords"
+        );
+        assert_searchable(&raw, &manifest, &key, &records).await;
+        assert_verify_clean(&fg_idx).await;
+        worker_rt.shutdown().await.expect("shutdown worker");
+        fg_rt.shutdown().await.expect("shutdown fg");
+    }
+}

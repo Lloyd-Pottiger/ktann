@@ -135,6 +135,16 @@ impl<K: SlotKey, V: Clone> ClockShard<K, V> {
         (None, CacheLookupResult::Miss)
     }
 
+    /// Returns a cloned value for `key` regardless of epoch and touches its
+    /// 2-bit Clock frequency counter.
+    #[inline]
+    pub(super) fn lookup_any_epoch(&self, hash: u64, key: K::Ref<'_>) -> Option<V> {
+        let idx = self.find_slot(hash, key)?;
+        let slot = &self.slots[idx];
+        bump_frequency(&slot.frequency);
+        Some(slot.value.clone())
+    }
+
     fn insert(
         &mut self,
         hash: u64,
@@ -248,6 +258,24 @@ impl<K: SlotKey, V: Clone> ClockShard<K, V> {
             self.maybe_shrink();
         }
         (freed, progressed)
+    }
+
+    fn remove_matching(&mut self, pred: &impl Fn(&K) -> bool, evicted: &mut Vec<V>) -> u64 {
+        let mut freed = 0_u64;
+        let mut idx = 0_usize;
+        while idx < self.slots.len() {
+            if pred(&self.slots[idx].key) {
+                let (removed_bytes, val) = self.remove_at(idx);
+                evicted.push(val);
+                freed = freed.saturating_add(removed_bytes);
+            } else {
+                idx += 1;
+            }
+        }
+        if freed > 0 {
+            self.maybe_shrink();
+        }
+        freed
     }
 
     fn remove_at(&mut self, idx: usize) -> (u64, V) {
@@ -617,6 +645,24 @@ impl<K: SlotKey, V: Clone, const N: usize> ShardedClock<K, V, N> {
         if N > 1 && visited > 1 {
             self.evict_cursor.fetch_add(visited - 1, Ordering::Relaxed);
         }
+    }
+
+    /// Removes every entry whose key satisfies `pred`, dropping evicted
+    /// payloads outside every shard lock.
+    pub(super) fn remove_matching(&self, pred: impl Fn(&K) -> bool) {
+        if self.used_bytes() == 0 {
+            return;
+        }
+        let mut evicted = Vec::new();
+        for s in 0..N {
+            let mut shard = self.write_shard(s);
+            let freed = shard.remove_matching(&pred, &mut evicted);
+            if freed > 0 {
+                self.used_bytes.fetch_sub(freed, Ordering::AcqRel);
+            }
+            drop(shard);
+        }
+        drop(evicted);
     }
 
     #[cfg(test)]

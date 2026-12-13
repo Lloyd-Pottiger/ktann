@@ -9,6 +9,8 @@
 //!   and Tree-Key-only indexes) with lazy per-column null bitmaps (0 bytes when
 //!   no NULLs occur in the leaf).
 
+use std::sync::Arc;
+
 use bytes::Bytes;
 
 #[cfg(test)]
@@ -349,8 +351,8 @@ impl LeafColumnsBuilder {
 pub(crate) struct LeafBody {
     id_bytes: Box<[u8]>,
     id_offsets: Box<[u32]>,
-    /// The leaf's encoding center shared by every entry code.
-    center: LeafCenter,
+    /// The leaf's immutable encoding center shared by every entry code.
+    center: Arc<LeafCenter>,
     /// Every entry's sign code and factors, in entry order.
     codes: SignBlocks,
     columns: LeafColumns,
@@ -383,7 +385,14 @@ impl LeafBody {
     /// Borrows the leaf's encoding center.
     #[inline]
     #[must_use]
-    pub(crate) const fn center(&self) -> &LeafCenter {
+    pub(crate) fn center(&self) -> &LeafCenter {
+        &self.center
+    }
+
+    /// Borrows the shared handle to the leaf's immutable encoding center.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn center_arc(&self) -> &Arc<LeafCenter> {
         &self.center
     }
 
@@ -526,7 +535,7 @@ impl LeafBodyBuilder {
         Ok(LeafBody {
             id_bytes,
             id_offsets,
-            center,
+            center: Arc::new(center),
             codes: self.codes.finish(),
             columns: self.columns.finish(count),
         })

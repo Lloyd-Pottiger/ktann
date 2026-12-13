@@ -1354,21 +1354,23 @@ async fn multi_tree_batch_mutate_coalesces_root_and_tree_manifest_reads() {
     backend.reset_operation_counts();
     index.batch_mutate(cold_batch).await.expect("cold batch");
     let cold_counts = backend.operation_counts();
-    // Manifest validation coalesces with all 6 hinted root views in RTT 1
-    // (zero standalone point reads).
+    // Manifest validation coalesces with all 6 hinted root views and Insert
+    // Record keys in RTT 1 (zero standalone point reads); lazy tree creation
+    // populates the new roots' Headers, LeafCounters, and LeafCenters in the
+    // transaction-local read cache so post-descent warming needs 0 extra RTTs.
     assert_eq!(
         cold_counts.get, 0,
         "expected Manifest + root views coalesced into batch_get, got {cold_counts:?}"
     );
     assert_eq!(
-        cold_counts.batch_get, 3,
-        "expected coalesced Manifest+root, Tree Manifest, and record batches, got {cold_counts:?}"
+        cold_counts.batch_get, 2,
+        "expected coalesced Manifest+root+record and Tree Manifest batches, got {cold_counts:?}"
     );
     // Missing Tree Manifests are protected in one coalesced warm batch.
 
-    // Steady-state batch across all 6 existing trees: 1 plain `batch_get` for
-    // all 6 root views, 1 protected Record/Location `batch_get`, and zero
-    // individual `get` calls.
+    // Steady-state batch across all 6 existing trees: RTT 1 coalesces Manifest,
+    // all 6 root views, and all 6 Insert Record keys, while PartitionCache
+    // serves all 6 committed LeafCenters — 1 read RTT total.
     let warm_batch: Vec<Mutation> = (0_i64..6)
         .map(|tenant| {
             Mutation::Insert(
@@ -1389,8 +1391,8 @@ async fn multi_tree_batch_mutate_coalesces_root_and_tree_manifest_reads() {
         "expected Manifest + root views coalesced into batch_get, got {warm_counts:?}"
     );
     assert_eq!(
-        warm_counts.batch_get, 2,
-        "expected coalesced Manifest+root and warm batches, got {warm_counts:?}"
+        warm_counts.batch_get, 1,
+        "expected single coalesced Manifest+root+record RTT with cached LeafCenters, got {warm_counts:?}"
     );
 
     runtime.shutdown().await.expect("shutdown");

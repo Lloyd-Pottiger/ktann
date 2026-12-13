@@ -1432,3 +1432,141 @@ async fn coalesced_mutation_manifest_validation_fails_closed_before_prefetched_k
 
     runtime.shutdown().await.expect("shutdown");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn warm_leaf_center_cache_eliminates_post_descent_rtt_and_respects_commit_and_disablement() {
+    let shared = backend(TestConfig::default());
+    let runtime =
+        Runtime::new(shared.clone(), crate::support::manual_maintenance_config()).expect("runtime");
+    let index = runtime
+        .create_index("leaf-center-cache", config_1d())
+        .await
+        .expect("create index");
+
+    // 1. First insert lazily creates tree 1 and installs its committed
+    //    `LeafCenter` post-commit. The next insert and new-ID upsert into the
+    //    same 1-level tree execute in 1 read RTT total (`batch_get == 1`).
+    index
+        .insert(record_1d(b"seed-1", 1.0, 1))
+        .await
+        .expect("seed insert");
+
+    shared.reset_operation_counts();
+    index
+        .insert(record_1d(b"warm-ins", 2.0, 1))
+        .await
+        .expect("warm 1-level insert");
+    let counts = shared.operation_counts();
+    assert_eq!(counts.get, 0, "no standalone get: {counts:?}");
+    assert_eq!(
+        counts.batch_get, 1,
+        "1-level warm insert needs only RTT 1 (Manifest+root+Record): {counts:?}"
+    );
+
+    shared.reset_operation_counts();
+    let res = index
+        .upsert(record_1d(b"warm-ups-new", 3.0, 1))
+        .await
+        .expect("warm 1-level new-ID upsert");
+    assert_eq!(res, UpsertResult::Created);
+    let counts = shared.operation_counts();
+    assert_eq!(counts.get, 0, "no standalone get: {counts:?}");
+    assert_eq!(
+        counts.batch_get, 1,
+        "1-level warm new-ID upsert needs only RTT 1: {counts:?}"
+    );
+
+    // 2. Aborted lazy tree creation must never leak an uncommitted `LeafCenter`
+    //    into `PartitionCache`: fail a batch whose first item lazily creates
+    //    tree 99 centered at +100.0 and whose second item fails `AlreadyExists`.
+    let err = index
+        .batch_mutate(vec![
+            Mutation::Insert(record_1d(b"aborted-t99", 100.0, 99)),
+            Mutation::Insert(record_1d(b"seed-1", 0.0, 1)),
+        ])
+        .await
+        .expect_err("duplicate id aborts batch");
+    assert_eq!(err.kind(), ErrorKind::RecordAlreadyExists);
+
+    // Now create tree 99 centered at -100.0 and insert a second record; if the
+    // aborted +100.0 center had leaked, the second record's RaBitQ code would
+    // mismatch the persisted LeafCenter and fail `Index::verify`.
+    index
+        .insert(record_1d(b"real-t99-a", -100.0, 99))
+        .await
+        .expect("create tree 99 at -100");
+    index
+        .insert(record_1d(b"real-t99-b", -99.0, 99))
+        .await
+        .expect("second insert into tree 99");
+
+    // 3. Warm 2-level tree: warm internal root + cached target LeafCenters
+    //    drop warm insert and new-ID upsert to 2 read RTTs total (RTT 1
+    //    Manifest+root+Record, RTT 2 target leaf Header+Counter, 0 warm RTT).
+    let manifest = read_manifest(&shared, index.logical_index_id()).await;
+    seed_grown_tree(&shared, &manifest, 2).await;
+    // First insert warms the root InternalBody and target LeafCenter.
+    index
+        .insert(record_1d(b"t2-cold", 0.5, 2))
+        .await
+        .expect("warm tree 2");
+    shared.reset_operation_counts();
+    index
+        .insert(record_1d(b"t2-warm-ins", 0.6, 2))
+        .await
+        .expect("warm 2-level insert");
+    let counts = shared.operation_counts();
+    assert_eq!(counts.get, 0, "{counts:?}");
+    assert_eq!(
+        counts.batch_get, 2,
+        "2-level warm insert skips post-descent warm_combined RTT: {counts:?}"
+    );
+    shared.reset_operation_counts();
+    let res = index
+        .upsert(record_1d(b"t2-warm-ups-new", 0.7, 2))
+        .await
+        .expect("warm 2-level new-ID upsert");
+    assert_eq!(res, UpsertResult::Created);
+    let counts = shared.operation_counts();
+    assert_eq!(counts.get, 0, "{counts:?}");
+    assert_eq!(
+        counts.batch_get, 2,
+        "2-level warm new-ID upsert skips post-descent warm_combined RTT: {counts:?}"
+    );
+
+    // 4. `partition_cache_bytes == 0` disables `LeafCenter` caching so
+    //    `warm_combined` still reads `LeafCenter` from KV (`batch_get == 2`).
+    let uncached_cfg = crate::support::manual_maintenance_config()
+        .with_partition_cache_bytes(0)
+        .expect("zero cache");
+    let uncached_rt = Runtime::new(shared.clone(), uncached_cfg).expect("uncached runtime");
+    let uncached_idx = uncached_rt
+        .open_index("leaf-center-cache")
+        .await
+        .expect("open uncached");
+    shared.reset_operation_counts();
+    uncached_idx
+        .insert(record_1d(b"uncached-ins", 4.0, 1))
+        .await
+        .expect("uncached 1-level insert");
+    let counts = shared.operation_counts();
+    assert_eq!(counts.get, 0, "{counts:?}");
+    assert_eq!(
+        counts.batch_get, 2,
+        "disabled cache must still fetch LeafCenter in warm_combined: {counts:?}"
+    );
+
+    for tenant in [1_i64, 99] {
+        let report = index
+            .verify_tree(&[Value::I64(tenant)], ktann::api::VerifyOptions::default())
+            .await
+            .expect("verify tree");
+        assert!(
+            report.issues.is_empty(),
+            "verify issues on tree {tenant}: {report:?}"
+        );
+    }
+
+    uncached_rt.shutdown().await.expect("shutdown uncached");
+    runtime.shutdown().await.expect("shutdown");
+}
