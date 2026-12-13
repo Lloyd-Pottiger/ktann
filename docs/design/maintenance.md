@@ -30,10 +30,14 @@ Foreground writes execute along a single atomic pipeline across
    leaf change as an atomic move).
 4. **Grouped tree descent (`descend_grouped_with_beam`)**: For inserts and
    upserts, group vectors by distinct Tree Key so each steady-state tree reads
-   only `Header(PartitionKey::ROOT)` (skipping `TreeManifest`) and each visited
-   internal partition once per attempt; batches spanning multiple Tree Keys
-   coalesce all initial `Header(PartitionKey::ROOT)` reads into one plain
-   `batch_get` (and coalesce missing `TreeManifest` locks into one
+   only `Header(root_hint)` (using the Runtime's advisory `RootHintCache`,
+   defaulting to `PartitionKey(1)`, skipping `TreeManifest` whenever the read
+   `Header` has `parent_hint == None`) and each visited internal partition once
+   per attempt; on a hint miss (missing header or demoted former root with
+   `parent_hint != None`), descent falls back to reading `TreeManifest` to
+   discover the authoritative root and updates the hint cache. Batches spanning
+   multiple Tree Keys coalesce all initial `Header(root_hint)` reads into one
+   plain `batch_get` (and coalesce missing `TreeManifest` locks into one
    `warm_for_update` when creating multiple new trees):
    - Missing Tree Keys lazily create the `TreeManifest` and initial empty level-1
      root (`tree_manifest::create_tree`); concurrent racers retry on unique
@@ -57,8 +61,8 @@ Foreground writes execute along a single atomic pipeline across
      descent caps per-level beam width at `clamp(write_beam_size >> (level - 1), 1, 2)`
      for `level >= 2` so raising `write_beam_size` does not amplify upper-level
      cold body reads linearly.
-   - Encountering `DrainingSplit` redirects to the nearer transient target
-     `Centroid`, and write validation protects only the structural
+   - Encountering `DrainingSplit` on a leaf redirects to the nearer target
+     `LeafCenter`, and write validation protects only the structural
      `Header(target)` (verifying its inline `ReceivingSplit { source }`). Drain
      batches change only the targets' `LeafCounter`s and the moved entries, so
      redirected foreground inserts and concurrent drains never conflict
@@ -108,12 +112,16 @@ Foreground writes execute along a single atomic pipeline across
 ## 2. Tree shape
 
 Foreground insertion lazily installs one initial leaf root (`PartitionKey(1)`)
-with its `TreeManifest` for each new Tree Key. Level `1` is a Leaf Partition;
-levels `> 1` contain Child Entries. Partition Keys are never reused. An
-ordinary non-root split creates two targets and removes the retired source;
-root `PartitionKey(1)` converts in place to an internal root either atomically
-during a single-transaction leaf split or after draining, keeping every
-committed state searchable from one entry point.
+with its `TreeManifest` (recording `root = PartitionKey(1)`) for each new Tree
+Key. Level `1` is a Leaf Partition; levels `> 1` contain Child Entries.
+Partition Keys are never reused and every partition's level is immutable. An
+ordinary non-root split creates two targets under the existing parent and
+retires the source; a root split allocates a fresh level `L + 1` `Ready` root,
+updates `TreeManifest.root` atomically, and either retires the former root
+immediately (1-txn atomic leaf split) or demotes it into a non-root
+`DrainingSplit` child of the new root so draining and completion follow the
+exact non-root path. Every committed state stays searchable from
+`TreeManifest.root` with zero root-split traversal special cases.
 
 Split and merge thresholds select leaf bounds at level 1 and internal bounds
 above level 1; roots use their current level's split threshold and never merge
@@ -127,12 +135,12 @@ Every durable transition is stored inline in the structural `Header` (no
 separate `State` key and no wall-clock timestamps). All four states remain
 searchable:
 
-| `PartitionTransition` | Entry trigger | Search traversal | Foreground Insert / Upsert / Delete | Transient keys | `MaintenanceHint` |
-| --- | --- | --- | --- | --- | --- |
-| `Ready` | Initial root, 1-txn atomic leaf split targets, split target promotion | Visited via root or incoming `ChildEntry` | Accepts all; adds to `LeafCounter` | None | Present when oversized, undersized non-root, or graph-actionable internal; also marks unconfirmed leaf count changes |
-| `ReceivingSplit { source }` | Atomic split exposure | Visited via own incoming `ChildEntry` (root-split targets injected by root's inline `Header`) | Accepts all, exactly as `Ready` | `Centroid` | Only unconfirmed foreground marks (the draining source owns maintenance) |
-| `DrainingSplit { left, right }` | Atomic split exposure from over-max `Ready` | Non-root via `ChildEntry`; root injects `left`/`right` directly from root `Header` | Redirects inserts/upserts to nearer target; deletes follow `RecordLocation` | None | Present on source |
-| `Merging` | Undersized non-root `Ready` with `>= 1` `Ready` peer | Visited normally | Rejects inserts; relocates upserts to `Ready` peer; deletes follow `RecordLocation` | None | Present on source |
+| `PartitionTransition` | Entry trigger | Search traversal | Foreground Insert / Upsert / Delete | `MaintenanceHint` |
+| --- | --- | --- | --- | --- |
+| `Ready` | Initial root, new root on root split, 1-txn atomic leaf split targets, split target promotion | Visited via `TreeManifest.root` or incoming `ChildEntry` | Accepts all; adds to `LeafCounter` | Present when oversized, undersized non-root, or graph-actionable internal; also marks unconfirmed leaf count changes |
+| `ReceivingSplit { source }` | Atomic split exposure | Visited via own incoming `ChildEntry` | Accepts all, exactly as `Ready` | Only unconfirmed foreground marks (the draining source owns maintenance) |
+| `DrainingSplit { left, right }` | Atomic split exposure from over-max `Ready` (never on root) | Visited via own incoming `ChildEntry` | Redirects leaf inserts/upserts to nearer target `LeafCenter`; deletes follow `RecordLocation` | Present on source |
+| `Merging` | Undersized non-root `Ready` with `>= 1` `Ready` peer | Visited normally | Rejects inserts; relocates upserts to `Ready` peer; deletes follow `RecordLocation` | Present on source |
 
 ## 4. Split
 
@@ -159,52 +167,50 @@ When `split::advance_observed` observes an over-maximum `Ready` leaf
    entries using the exact `SplitBalance` tie-breaking rule (`left < right`). No
    admission estimate is made here: the write
    transaction's `MutationBuilder` admission is the single budget authority.
-2. **Reserve target keys & minimal lock set**: Reserve `(left, right)` from the
-   Runtime's ADR 0013 `PartitionKeyPool` before opening the write transaction
-   (standalone drivers without a Runtime reserve them in a preceding short
-   `TreeManifest` write; unused keys are valid gaps). The write transaction
-   protects only 5 keys for non-root splits (`Manifest` via
-   `open_validated_write`, `Header(L)`, `LeafCounter(L)`, and O(1)
-   `resolve_and_lock_parent` -> `[Header(P), ChildEntry(P, L)]`) and only 3
-   keys for root splits (`Manifest`, `Header(ROOT)`, `LeafCounter(ROOT)`),
-   revalidating `Ready && level == 1 && entry_count > max_leaf`.
+2. **Reserve keys & minimal lock set**: Reserve `(left, right)` for non-root or
+   `(new_root, left, right)` for root from the Runtime's ADR 0013 index-wide
+   `PartitionKeyPool` before opening the write transaction (standalone drivers
+   without a Runtime reserve them in a preceding short `PartitionKeyAllocator`
+   write; unused keys are valid gaps). The write transaction protects only 5
+   keys for non-root splits (`Manifest` via `open_validated_write`,
+   `Header(L)`, `LeafCounter(L)`, and O(1) `resolve_and_lock_parent` ->
+   `[Header(P), ChildEntry(P, L)]`) and 4 keys for root splits (`Manifest`,
+   `TreeManifest`, `Header(L)`, `LeafCounter(L)`), revalidating
+   `Ready && level == 1 && entry_count > max_leaf`.
 3. **Atomic commit (`cache_epoch == snapshot_epoch`)**: Because every
    membership change to a leaf advances `LeafCounter(L).cache_epoch`, an
    unchanged epoch proves all snapshot `LeafEntry`s and `RecordLocation`s remain
    untouched; protecting `LeafCounter(L)` keeps that proof valid at commit. One `MutationBuilder` atomically creates `Ready` `left` and
    `right` (`level=1`, exact counts, `cache_epoch=1`, exact `parent_hint`,
-   `LeafCenter`s quantized from the trained centroids, no `Centroid`, and
-   `MaintenanceHint` only if still actionable),
+   `LeafCenter`s quantized from the trained centroids, and `MaintenanceHint`
+   only if still actionable),
    moves each `LeafEntry` with its field bytes intact and its code re-encoded
    against the target's center from the snapshot routing vector (current
    because `cache_epoch` is unchanged), repoints `RecordLocation`s
    (write-conflicting any
    racing remote delete/upsert for strict serializability), deletes
-   `MaintenanceHint(L)`, and switches topology:
-   - **Non-root (`L != PartitionKey(1)`)**: deletes `ChildEntry(P, L)`, installs
-     `ChildEntry(P, left)` and `ChildEntry(P, right)`, updates `Header(P)`
-     (`entry_count + 1`, `cache_epoch + 1`, `child_edits + 3`, homomorphic
-     `child_digest - H(L) + H(left) + H(right)`), stages ONE
+   `MaintenanceHint(L)`, switches topology, and retires `L` via transactional
+   `clear_range(partition_prefix(L))` plus a point delete of `LeafCounter(L)`
+   (which lives outside the prefix):
+   - **Non-root (`L.parent_hint.is_some()`)**: deletes `ChildEntry(P, L)`,
+     installs `ChildEntry(P, left)` and `ChildEntry(P, right)`, updates
+     `Header(P)` (`entry_count + 1`, `cache_epoch + 1`, `child_edits + 3`,
+     homomorphic `child_digest - H(L) + H(left) + H(right)`), stages ONE
      `ChildDelta(P, new_epoch) = { added: [left, right], removed: [L] }` (plus
-     rolling-window expiry delete), updates `MaintenanceHint(P)` on actionable
-     or graph-drift boundary crossings, and retires `L` via transactional
-     `clear_range(partition_prefix(L))` plus a point delete of `LeafCounter(L)`,
-     which lives outside the prefix.
-   - **Root (`L == PartitionKey(1)`)**: promotes `ROOT` in place from level 1 to
-     level 2 using point deletes only (never `clear_range(ROOT)`) for all
-     `LeafEntry(ROOT, id)`, `LeafCounter(ROOT)`, and `LeafCenter(ROOT)`, installs
-     `ChildEntry(ROOT, left/right)`, updates `Header(ROOT)` (`level=2`,
-     `entry_count=2`, `cache_epoch + 1`, `parent_hint=None`, `Ready`,
+     rolling-window expiry delete), and updates `MaintenanceHint(P)` on
+     actionable or graph-drift boundary crossings.
+   - **Root (`L.parent_hint.is_none()`)**: installs fresh level-2 `Ready`
+     `new_root` (`entry_count=2`, `cache_epoch=1`, `parent_hint=None`,
      `child_edits=2`, `graph_epoch=0`, `graph_edits=0`,
-     `child_digest = H(left) + H(right)`), stages
-     `ChildDelta(ROOT, new_epoch) = { added: [left, right], removed: [] }`, and
-     clears `MaintenanceHint(ROOT)`.
+     `child_digest = H(left) + H(right)`) holding `ChildEntry(new_root, left)`
+     and `ChildEntry(new_root, right)`, updates `TreeManifest.root = new_root`,
+     and retires `L` cleanly via the same transactional `clear_range` path.
 4. **Same-transaction exposure fallback**: If
    `LeafCounter(L).cache_epoch != snapshot_epoch` (concurrent mutation) or if
    staging the mutation set exceeds `AdmissionBudget` or
    `MAX_TXN_AFFECTED_BYTES` (`LimitExceeded` from `MutationBuilder` or a failed
-   `can_apply_with_clear` check), the exact same write transaction reuses the already-trained `(left_centroid, right_centroid)`
-   and reserved `(left, right)` keys to commit the exposure
+   `can_apply_with_clear` check), the exact same write transaction reuses the already-trained centroids
+   and reserved keys to commit the exposure
    (`Ready -> DrainingSplit` + `ReceivingSplit` targets) without returning
    `LimitExceeded` or repeating training.
 
@@ -218,28 +224,32 @@ protocol (`Ready -> DrainingSplit -> completed`):
    read the complete source and run at most ten deterministic balanced Lloyd
    rounds outside any write lock (farthest-pair seeding, ordering by distance
    difference under `clustering_metric`, assigning `floor(n/2)` to the left
-   cluster with ID tie-breaking, normalizing Cosine centroids). Sources with
-   fewer than two entries fail closed as `Corruption`.
-2. **Reserve target keys & atomically expose (`split_or_expose`)**: Before opening
-   the write transaction, reserve two never-reused target Partition Keys from
-   the Runtime's ADR 0013 `PartitionKeyPool` (or, for standalone drivers, a
-   preceding short `TreeManifest` write). One atomic write transaction protects
-   the structural
+   cluster with ID tie-breaking, normalizing Cosine centroids, and computing the
+   source centroid for root splits). Sources with fewer than two entries fail
+   closed as `Corruption`.
+2. **Reserve keys & atomically expose (`split_or_expose`)**: Before opening
+   the write transaction, reserve never-reused Partition Keys from the Runtime's
+   ADR 0013 index-wide `PartitionKeyPool` (two keys for non-root, three for
+   root; standalone drivers reserve in a preceding short `PartitionKeyAllocator`
+   write). One atomic write transaction protects the structural
    `Header(source)` (revalidating `Ready && entry_count > max` from the
    snapshot count; concurrent membership changes do not abort exposure,
    because exposure redirects later writes and the drain moves whatever the
-   counter accounts for), resolves and
-   update-protects the non-root parent via O(1) advisory `parent_hint`
+   counter accounts for). For a non-root source, it resolves and
+   update-protects the parent via O(1) advisory `parent_hint`
    (`resolve_and_lock_parent`, falling back to bounded root-down edge discovery
-   only on hint miss), creates both `ReceivingSplit { source }` targets
-   (without reading their never-reused keys) with exact `parent_hint`,
-   transient `LogicalKey::Centroid`, and for leaves a zero `LeafCounter`,
-   installs both
-   `ChildEntry` edges into the parent (for non-root splits), transitions
-   `source` directly to `DrainingSplit { left, right }`, and stages
-   `MaintenanceHint` updates. On non-root exposure, the parent is offered as a
-   follow-up only when it crosses an actionable boundary (`before <= max && after > max`),
-   avoiding multi-writer stampedes on an already-oversized parent.
+   only on hint miss), installs `ChildEntry(P, left)` and `ChildEntry(P, right)`,
+   creates both `ReceivingSplit { source }` targets with `parent_hint = Some(P)`
+   (and for leaves a zero `LeafCounter` and quantized `LeafCenter`), and
+   transitions `source` to `DrainingSplit { left, right }`. For a root source at
+   level `L`, it update-protects `TreeManifest`, installs a fresh level `L + 1`
+   `Ready` `new_root` holding `ChildEntry`s for `[source, left, right]`, updates
+   `TreeManifest.root = new_root`, creates both `ReceivingSplit { source }`
+   targets with `parent_hint = Some(new_root)`, and demotes `source` to
+   `parent_hint = Some(new_root)` + `DrainingSplit { left, right }`. On
+   non-root exposure, the parent is offered as a follow-up only when it crosses
+   an actionable boundary (`before <= max && after > max`), avoiding
+   multi-writer stampedes on an already-oversized parent.
 
 ### 4.2 Drain
 
@@ -280,32 +290,31 @@ concurrently deleted entries; any remaining inconsistency is `Corruption`):
   bumps on high-dimensional indexes.
 - Split targets accept foreground writes exactly like `Ready` leaves while
   draining.
-- Drain placement normally chooses the nearer transient target centroid under
-  `clustering_metric`, reserving remaining entries when needed so each target can
+- Drain placement normally chooses the nearer target centroid under
+  `clustering_metric` (reading target `LeafCenter`s for leaf splits, or target
+  `ChildEntry` centroids via O(1) `parent_hint` with root-down fallback for
+  internal splits), reserving remaining entries when needed so each target can
   reach the level minimum (using the target counts in the write snapshot).
 
 ### 4.3 Complete
 
 Exact source count `0`, read with the source's `LeafCounter` protected for a
 leaf, is the sole proof that draining is complete; no entry rescan runs.
-Completion deletes both targets' transient `LogicalKey::Centroid` keys as both
-targets promote to `Ready`, protecting and rewriting only their structural
-`Header`s so their counters keep accepting concurrent writes. Every internal
-membership commit (`split_or_expose`,
-`relocate_child_entries`, `finalize_split`, `merge_or_begin`,
-`finalize_merge`, and root split promotion) increments the touched internal
-partition's `Header::cache_epoch` by `+1`, increments `child_edits` by
-`added.len() + removed.len()`, updates `child_digest`, stages one `ChildDelta`
-at `new_cache_epoch`, and deletes any expired `ChildDelta` at
-`new_cache_epoch - CHILD_DELTA_WINDOW`. On non-root completion, the transaction
-resolves and update-protects the unique incoming `ChildEntry` via
-`resolve_and_lock_parent` and removes the source via transactional range clear
-or bounded point deletes of its fixed metadata keys (plus any retained internal
-`ChildDelta`/`GraphDescriptor`/`GraphChunk` keys; see
-[Storage](storage.md#8-partition-deletion)). Root completion converts
-`PartitionKey(1)` in place into a `Ready` internal root holding the two target
-`ChildEntry` edges. Ancestor splits and merges never rewrite children's advisory
-`parent_hint` fields ([ADR 0007](../adr/0007-exact-internal-membership-without-parent-pointers.md)).
+Because exposed root splits already installed the new level `L + 1` root and
+demoted the former root into a non-root child, every split completion runs the
+exact same non-root path: it promotes both targets to `Ready` (protecting and
+rewriting only their structural `Header`s so their counters keep accepting
+concurrent writes), resolves and update-protects the source's unique incoming
+`ChildEntry` via `resolve_and_lock_parent`, updates the parent's `Header`
+(`cache_epoch + 1`, `child_edits + 1`, `child_digest`, `ChildDelta` rolling
+window), and removes the source atomically via transactional `clear_range` (plus
+a point delete of `MaintenanceHint` and, for a leaf, `LeafCounter`, which live
+outside the partition prefix; see [Storage](storage.md#8-partition-deletion)). Every internal membership commit
+(`split_or_expose`, `relocate_child_entries`, `finalize_split`,
+`merge_or_begin`, and `finalize_merge`) maintains the parent's `cache_epoch`,
+`child_edits`, `child_digest`, and `ChildDelta` rolling window. Ancestor splits
+and merges never rewrite children's advisory `parent_hint` fields
+([ADR 0007](../adr/0007-exact-internal-membership-without-parent-pointers.md)).
 
 ## 5. Merge
 

@@ -19,7 +19,8 @@ use ktann::runtime::Runtime;
 use ktann::storage::backend::{Backend, ScanLimits, WriteTxn};
 use ktann::storage::keys::{self, LogicalKey, TreeKey};
 use ktann::storage::values::{
-    IndexLifecycle, PartitionHeader, PartitionTransition, PersistentValue, RecordLocation,
+    ChildEntry, IndexLifecycle, PartitionCentroid, PartitionHeader, PartitionTransition,
+    PersistentValue, RecordLocation, child_entry_digest_u128,
 };
 use ktann::storage::{LogicalRange, ReadLogicalTxn, WriteLogicalTxn};
 use tokio_util::sync::CancellationToken;
@@ -427,9 +428,10 @@ async fn a_draining_root_split_stays_searchable_with_exact_membership() {
         entries
     };
 
-    // Hand-install the committed DrainingSplit shape: the root keeps "b" and
-    // drains "a" and "c" into the two published ReceivingSplit targets, with
-    // every Header and Record Location moved together.
+    // Hand-install the committed DrainingSplit shape under a Ready level-2
+    // root pk(10): pk(1) keeps "b" (DrainingSplit) and drains "a" and "c" into
+    // the two published ReceivingSplit targets pk(2) and pk(3), with every
+    // Header and Record Location moved together.
     let raw = backend.begin_write().await.expect("begin write");
     let mut txn = WriteLogicalTxn::for_index(
         raw,
@@ -438,15 +440,61 @@ async fn a_draining_root_split_stays_searchable_with_exact_membership() {
         backend.admission_budget(),
     );
     let header = |partition, count, transition| {
-        let parent_hint = (partition != pk(1)).then_some(pk(1));
         header_entries(
             iid,
             &key,
             partition,
-            PartitionHeader::new(1, count, 7, parent_hint, transition).expect("header"),
+            PartitionHeader::new(1, count, 7, Some(pk(10)), transition).expect("header"),
         )
     };
+    let edge = |child, c| {
+        vec![(
+            LogicalKey::ChildEntry {
+                index: iid,
+                tree_key: key.clone(),
+                partition: pk(10),
+                child,
+            },
+            PersistentValue::ChildEntry(ChildEntry::new(vec![c])),
+        )]
+    };
+    let root_digest = [(pk(1), 0.0_f32), (pk(2), 1.0), (pk(3), 2.0)]
+        .into_iter()
+        .fold(0_u128, |acc, (child, c)| {
+            acc.wrapping_add(child_entry_digest_u128(
+                child,
+                &PartitionCentroid::new(&[c]).expect("centroid"),
+            ))
+        })
+        .to_be_bytes();
     let writes = [
+        vec![(
+            LogicalKey::TreeManifest {
+                index: iid,
+                tree_key: key.clone(),
+            },
+            PersistentValue::TreeManifest(ktann::storage::values::TreeManifest::new(pk(10))),
+        )],
+        header_entries(
+            iid,
+            &key,
+            pk(10),
+            PartitionHeader::new_internal(
+                2,
+                3,
+                1,
+                None,
+                PartitionTransition::Ready,
+                3,
+                0,
+                0,
+                root_digest,
+            )
+            .expect("root header"),
+        ),
+        edge(pk(1), 0.0),
+        edge(pk(2), 1.0),
+        edge(pk(3), 2.0),
         header(
             pk(1),
             1,
@@ -530,11 +578,11 @@ async fn a_draining_root_split_stays_searchable_with_exact_membership() {
     let outcome = index.search(search_request(10)).await.expect("search");
     assert_eq!(hit_parts(&outcome), brute_force(&rows, 0.0, 10, |_| true));
     assert_eq!(outcome.usage.scanned_tree_keys, 1);
-    assert_eq!(outcome.usage.visited_partitions, 3);
+    assert_eq!(outcome.usage.visited_partitions, 4);
     assert_eq!(outcome.usage.visited_leaf_entries, 3);
     assert_no_budget_exhaustion(&outcome);
 
-    // Level-1 ReceivingSplit targets and the DrainingSplit root evaluate exact
+    // Level-1 ReceivingSplit targets and the DrainingSplit source evaluate exact
     // predicates across their leaf bodies without losing or duplicating hits.
     let request = search_request(10).with_predicate(Predicate::Compare {
         field: FieldId(1),
@@ -546,7 +594,7 @@ async fn a_draining_root_split_stays_searchable_with_exact_membership() {
         hit_parts(&outcome),
         brute_force(&rows, 0.0, 10, |row| row.3 == Some(2))
     );
-    assert_eq!(outcome.usage.visited_partitions, 3);
+    assert_eq!(outcome.usage.visited_partitions, 4);
     assert_eq!(outcome.usage.visited_leaf_entries, 3);
     assert_no_budget_exhaustion(&outcome);
 
@@ -560,7 +608,7 @@ async fn a_draining_root_split_stays_searchable_with_exact_membership() {
         .await
         .expect("absent-score search");
     assert!(absent.hits.is_empty());
-    assert_eq!(absent.usage.visited_partitions, 3);
+    assert_eq!(absent.usage.visited_partitions, 4);
     assert_eq!(absent.usage.visited_leaf_entries, 3);
     assert_no_budget_exhaustion(&absent);
     runtime.shutdown().await.expect("shutdown");
@@ -770,15 +818,61 @@ async fn a_duplicate_record_id_across_partitions_fails_closed() {
         backend.admission_budget(),
     );
     let header = |partition, count, transition| {
-        let parent_hint = (partition != pk(1)).then_some(pk(1));
         header_entries(
             iid,
             &key,
             partition,
-            PartitionHeader::new(1, count, 7, parent_hint, transition).expect("header"),
+            PartitionHeader::new(1, count, 7, Some(pk(10)), transition).expect("header"),
         )
     };
+    let edge = |child, c| {
+        vec![(
+            LogicalKey::ChildEntry {
+                index: iid,
+                tree_key: key.clone(),
+                partition: pk(10),
+                child,
+            },
+            PersistentValue::ChildEntry(ChildEntry::new(vec![c])),
+        )]
+    };
+    let root_digest = [(pk(1), 0.0_f32), (pk(2), 1.0), (pk(3), 2.0)]
+        .into_iter()
+        .fold(0_u128, |acc, (child, c)| {
+            acc.wrapping_add(child_entry_digest_u128(
+                child,
+                &PartitionCentroid::new(&[c]).expect("centroid"),
+            ))
+        })
+        .to_be_bytes();
     let writes = [
+        vec![(
+            LogicalKey::TreeManifest {
+                index: iid,
+                tree_key: key.clone(),
+            },
+            PersistentValue::TreeManifest(ktann::storage::values::TreeManifest::new(pk(10))),
+        )],
+        header_entries(
+            iid,
+            &key,
+            pk(10),
+            PartitionHeader::new_internal(
+                2,
+                3,
+                1,
+                None,
+                PartitionTransition::Ready,
+                3,
+                0,
+                0,
+                root_digest,
+            )
+            .expect("root header"),
+        ),
+        edge(pk(1), 0.0),
+        edge(pk(2), 1.0),
+        edge(pk(3), 2.0),
         header(
             pk(1),
             2,
@@ -1955,6 +2049,56 @@ async fn split_transition_leaves_serve_reranking_from_the_record_cache() {
             entry_c.into_value(),
         )
         .expect("put c");
+    mutations
+        .put(
+            LogicalKey::TreeManifest {
+                index: iid,
+                tree_key: key.clone(),
+            },
+            PersistentValue::TreeManifest(ktann::storage::values::TreeManifest::new(pk(10))),
+        )
+        .expect("tree manifest");
+    let root_digest = [(pk(1), 0.0_f32), (pk(2), 1.0), (pk(3), 2.0)]
+        .into_iter()
+        .fold(0_u128, |acc, (child, c)| {
+            acc.wrapping_add(child_entry_digest_u128(
+                child,
+                &PartitionCentroid::new(&[c]).expect("centroid"),
+            ))
+        })
+        .to_be_bytes();
+    for (entry_key, value) in crate::support::builders::header_entries(
+        iid,
+        &key,
+        pk(10),
+        PartitionHeader::new_internal(
+            2,
+            3,
+            1,
+            None,
+            PartitionTransition::Ready,
+            3,
+            0,
+            0,
+            root_digest,
+        )
+        .expect("root header"),
+    ) {
+        mutations.put(entry_key, value).expect("root header");
+    }
+    for (child, c) in [(pk(1), 0.0), (pk(2), 1.0), (pk(3), 2.0)] {
+        mutations
+            .put(
+                LogicalKey::ChildEntry {
+                    index: iid,
+                    tree_key: key.clone(),
+                    partition: pk(10),
+                    child,
+                },
+                PersistentValue::ChildEntry(ChildEntry::new(vec![c])),
+            )
+            .expect("root edge");
+    }
     for (entry_key, value) in crate::support::builders::header_entries(
         iid,
         &key,
@@ -1963,7 +2107,7 @@ async fn split_transition_leaves_serve_reranking_from_the_record_cache() {
             1,
             1,
             10,
-            None,
+            Some(pk(10)),
             PartitionTransition::DrainingSplit {
                 left: pk(2),
                 right: pk(3),
@@ -1971,14 +2115,14 @@ async fn split_transition_leaves_serve_reranking_from_the_record_cache() {
         )
         .expect("header"),
     ) {
-        mutations.put(entry_key, value).expect("root header");
+        mutations.put(entry_key, value).expect("source header");
     }
     for target in [pk(2), pk(3)] {
         let header = PartitionHeader::new(
             1,
             1,
             1,
-            Some(pk(1)),
+            Some(pk(10)),
             PartitionTransition::ReceivingSplit { source: pk(1) },
         )
         .expect("header");
@@ -2186,4 +2330,146 @@ async fn single_exact_tree_key_startup_coalescing_preserves_absence_lifecycle_an
     assert_eq!(building_err.kind(), ErrorKind::IndexBuilding);
 
     runtime.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stale_root_hint_recovers_on_reads_and_writes_and_returns_to_steady_state() {
+    let backend = shared_backend(TestConfig::default());
+    let cfg = IndexConfig::new(2, Metric::L2)
+        .expect("config")
+        .without_local_graph()
+        .with_fields(vec![
+            FieldSchema::new("bucket", DataType::I64).expect("field"),
+        ])
+        .expect("fields")
+        .with_tree_key_fields(vec![FieldId(0)])
+        .expect("tree key")
+        .with_leaf_partition_entries(2, 4)
+        .expect("leaf bounds");
+
+    let rt_a = make_runtime(backend.clone());
+    let rt_b = make_runtime(backend.clone());
+    let idx_a = rt_a
+        .create_index("root-hint-idx", cfg)
+        .await
+        .expect("create");
+    let idx_b = rt_b.open_index("root-hint-idx").await.expect("open");
+
+    // Seed 6 records through Runtime A so its RootHintCache sits at initial root pk(1).
+    for (n, v) in [
+        (0_u8, [0.0_f32, 0.0]),
+        (1, [0.1, 0.0]),
+        (2, [0.2, 0.0]),
+        (3, [10.0, 0.0]),
+        (4, [10.1, 0.0]),
+        (5, [10.2, 0.0]),
+    ] {
+        idx_a
+            .insert(
+                Record::new(
+                    Bytes::copy_from_slice(&[b'r', n]),
+                    Arc::from(v),
+                    vec![Value::I64(1)],
+                )
+                .expect("record"),
+            )
+            .await
+            .expect("insert");
+    }
+    let tree_req = || {
+        SearchRequest::new([0.0_f32, 0.0], 3)
+            .expect("req")
+            .with_predicate(Predicate::Compare {
+                field: FieldId(0),
+                op: CompareOp::Eq,
+                value: Value::I64(1),
+            })
+    };
+    let before = idx_a.search(tree_req()).await.expect("warm search A");
+    assert_eq!(before.hits.len(), 3);
+
+    // Split root pk(1) -> new root pk(2) outside Runtime A so Runtime A's
+    // RootHintCache is stale (still pointing at retired pk(1)).
+    let manifest = crate::support::read_manifest(&backend, idx_b.logical_index_id()).await;
+    let key = TreeKey::encode(&[DataType::I64], &[Value::I64(1)]).expect("tree key");
+    let retry = ktann::runtime::RetryPolicy::for_fixup(&ktann::api::RuntimeConfig::default());
+    let split = ktann::maintenance::split::advance(&backend, &manifest, &key, pk(1), &retry)
+        .await
+        .expect("root split");
+    assert!(matches!(
+        split,
+        ktann::maintenance::split::Advance::Completed {
+            parent: Some(new_root),
+            ..
+        } if new_root == pk(2)
+    ));
+
+    // 1. Runtime A's first search recovers from the stale root hint and learns pk(2).
+    let recovered = idx_a.search(tree_req()).await.expect("stale hint search");
+    assert_eq!(recovered.hits.len(), 3);
+
+    // 2. Runtime A's next steady-state search hits warm pk(2) directly in RTT 1
+    //    (Manifest + TreeManifest + Header(pk(2)) + LeafCounter(pk(2))) + leaf batch.
+    backend.reset_operation_counts();
+    let warm = idx_a
+        .search(tree_req())
+        .await
+        .expect("warm post-split search");
+    assert_eq!(warm.hits.len(), 3);
+    assert_eq!(
+        backend.operation_counts().batch_get,
+        2,
+        "steady-state search after root split must not pay an extra root-discovery RTT"
+    );
+
+    // 3. Open a third runtime whose RootHintCache is cold (defaults to retired pk(1))
+    //    and issue a foreground insert: it falls back to TreeManifest, learns pk(2),
+    //    commits cleanly, and subsequent inserts skip the missed root + TreeManifest RTTs.
+    let rt_c = make_runtime(backend.clone());
+    let idx_c = rt_c.open_index("root-hint-idx").await.expect("open C");
+    backend.reset_operation_counts();
+    idx_c
+        .insert(
+            Record::new(
+                Bytes::from_static(b"r99"),
+                Arc::from([0.05_f32, 0.0]),
+                vec![Value::I64(1)],
+            )
+            .expect("record"),
+        )
+        .await
+        .expect("stale-hint insert recovers");
+    let stale_counts = backend.operation_counts();
+
+    backend.reset_operation_counts();
+    idx_c
+        .insert(
+            Record::new(
+                Bytes::from_static(b"r100"),
+                Arc::from([10.05_f32, 0.0]),
+                vec![Value::I64(1)],
+            )
+            .expect("record"),
+        )
+        .await
+        .expect("steady-state insert succeeds");
+    let steady_counts = backend.operation_counts();
+    assert!(
+        steady_counts.batch_get + steady_counts.get < stale_counts.batch_get + stale_counts.get,
+        "steady-state insert after RootHintCache refresh must skip stale-root + TreeManifest reads: steady={steady_counts:?} stale={stale_counts:?}"
+    );
+
+    let report = idx_a
+        .verify(VerifyOptions::default())
+        .await
+        .expect("verify");
+    assert!(
+        report.complete && report.issues.is_empty(),
+        "{:?}",
+        report.issues
+    );
+
+    rt_c.shutdown().await.expect("shutdown C");
+    rt_b.shutdown().await.expect("shutdown B");
+    rt_a.shutdown().await.expect("shutdown A");
 }

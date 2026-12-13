@@ -357,12 +357,9 @@ impl UnitTally {
         Ok(())
     }
 
-    fn add_manifest(&mut self, tree_key: &TreeKey, high_water: u64) -> Result<()> {
-        self.manifests.push((
-            Bytes::copy_from_slice(tree_key.as_bytes()),
-            PartitionKey::new(high_water).map_err(|_| corrupt())?,
-        ));
-        Ok(())
+    fn add_manifest(&mut self, tree_key: &TreeKey, root: PartitionKey) {
+        self.manifests
+            .push((Bytes::copy_from_slice(tree_key.as_bytes()), root));
     }
 
     /// Accounts encoded internal partitions and streams them.
@@ -518,7 +515,7 @@ impl UnitContext<'_> {
                     return Ok(None);
                 }
                 if self.units.tree_total(ak.tree_id)? <= self.max_internal() {
-                    return Ok(Some(PartitionKey::ROOT));
+                    return Ok(Some(PartitionKey::INITIAL_ROOT));
                 }
                 let parents = deep.get(&ak.tree_id).ok_or_else(corrupt)?;
                 let slot = usize::try_from(ak.partition_key.get() - 2).map_err(|_| corrupt())?;
@@ -614,7 +611,7 @@ impl UnitContext<'_> {
             sink.put_leaf_parents(s, self.shard_parents(s, &deep)?)?;
         }
         let mut tally = UnitTally::default();
-        tally.add_manifest(tree_key, planned.high_water)?;
+        tally.add_manifest(tree_key, PartitionKey::INITIAL_ROOT);
         tally.add_partitions(
             tree_key,
             planned
@@ -705,7 +702,7 @@ impl UnitContext<'_> {
             check,
         )?;
         let mut tally = UnitTally::default();
-        tally.add_manifest(tree_key, upper.high_water)?;
+        tally.add_manifest(tree_key, PartitionKey::INITIAL_ROOT);
         tally.add_partitions(
             tree_key,
             upper
@@ -819,7 +816,7 @@ impl UnitContext<'_> {
                 self.hard_limits,
                 check,
             )?;
-            tally.add_manifest(tree_key, planned.high_water)?;
+            tally.add_manifest(tree_key, PartitionKey::INITIAL_ROOT);
             tally.add_partitions(
                 tree_key,
                 planned

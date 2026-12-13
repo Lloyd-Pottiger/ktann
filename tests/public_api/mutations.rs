@@ -396,7 +396,7 @@ async fn a_building_or_dropped_index_fails_closed() {
 async fn backend_admission_limits_are_enforced() {
     let backend = backend(TestConfig {
         admission_budget: AdmissionBudget {
-            max_mutations: 3,
+            max_mutations: 4,
             max_mutation_bytes: 1 << 20,
             mutation_key_overhead_bytes: 0,
         },

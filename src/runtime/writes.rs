@@ -269,7 +269,6 @@ pub(super) mod test_backend {
     pub(crate) enum Fault {
         Abort,
         UnknownApplied,
-        UnknownNotApplied,
     }
 
     struct State {
@@ -282,7 +281,6 @@ pub(super) mod test_backend {
     #[derive(Clone)]
     pub(crate) struct MiniBackend {
         state: Arc<Mutex<State>>,
-        begin_writes: Arc<AtomicUsize>,
         commits: Arc<AtomicUsize>,
         active_txns: Arc<AtomicUsize>,
     }
@@ -295,7 +293,6 @@ pub(super) mod test_backend {
                     commit_faults: VecDeque::new(),
                     get_for_update_faults: VecDeque::new(),
                 })),
-                begin_writes: Arc::new(AtomicUsize::new(0)),
                 commits: Arc::new(AtomicUsize::new(0)),
                 active_txns: Arc::new(AtomicUsize::new(0)),
             }
@@ -311,15 +308,6 @@ pub(super) mod test_backend {
                 .unwrap()
                 .get_for_update_faults
                 .push_back(kind);
-        }
-
-        pub(crate) fn reset_counts(&self) {
-            self.begin_writes.store(0, Ordering::SeqCst);
-            self.commits.store(0, Ordering::SeqCst);
-        }
-
-        pub(crate) fn begin_writes(&self) -> usize {
-            self.begin_writes.load(Ordering::SeqCst)
         }
 
         pub(crate) fn commits(&self) -> usize {
@@ -544,7 +532,6 @@ pub(super) mod test_backend {
                     apply_mutations(&mut state.data, &self.staged);
                     Err(Error::new(ErrorKind::CommitOutcomeUnknown))
                 }
-                Some(Fault::UnknownNotApplied) => Err(Error::new(ErrorKind::CommitOutcomeUnknown)),
             }
         }
 
@@ -587,7 +574,6 @@ pub(super) mod test_backend {
             &self,
         ) -> impl std::future::Future<Output = Result<Self::WriteTxn<'_>>> + Send + '_ {
             let snapshot = self.state.lock().unwrap().data.clone();
-            self.begin_writes.fetch_add(1, Ordering::SeqCst);
             self.active_txns.fetch_add(1, Ordering::SeqCst);
             std::future::ready(Ok(MiniWriteTxn {
                 state: Arc::clone(&self.state),
@@ -884,9 +870,8 @@ mod tests {
             &retry,
             Operation::SplitFixup,
             |txn| {
-                let tk = tree_key.clone();
                 boxed_step(async move {
-                    let _ = tree_manifest::reserve_partition_keys(txn, &tk, 1).await?;
+                    let _ = tree_manifest::reserve_partition_keys(txn, 1).await?;
                     Ok(StepControl::Commit(()))
                 })
             },

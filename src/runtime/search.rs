@@ -32,8 +32,10 @@
 
 use std::time::Instant;
 
+#[cfg(feature = "benchmark")]
+use crate::api::PartitionKey;
 use crate::api::{
-    Error, ErrorKind, PartitionKey, Result, RoutingMode, SearchBudgetExhaustion, SearchBudgetUsage,
+    Error, ErrorKind, Result, RoutingMode, SearchBudgetExhaustion, SearchBudgetUsage,
     SearchBudgets, SearchOutcome, SearchRequest,
 };
 use crate::observe::labels::SearchStage;
@@ -50,9 +52,9 @@ use crate::search::rerank::exact_rerank_validated;
 use crate::search::traverse::{LeafObserver, TraversalRequest, traverse};
 use crate::storage::ReadLogicalTxn;
 use crate::storage::backend::{Backend, ReadOps, ScanLimits};
-use crate::storage::keys::{self, LogicalKey, TreeKey};
+use crate::storage::keys::{self, TreeKey};
 use crate::storage::values::{
-    IndexManifest, LeafCounter, PartitionHeader, PersistentValue, StoredHeader, ValueCodec,
+    IndexManifest, LeafCounter, PartitionHeader, StoredHeader, TreeManifest,
 };
 
 use super::OperationContext;
@@ -240,11 +242,26 @@ async fn search_attempt<B: Backend>(
         .as_ref()
         .map(|plan| (plan, plan.single_exact_key()))
     {
-        None => open_coalesced_search(backend, handle_manifest, None, &prepared.filter).await?,
+        None => {
+            open_coalesced_search(
+                backend,
+                handle_manifest,
+                None,
+                &prepared.filter,
+                context.root_hints(),
+            )
+            .await?
+        }
         Some((_, Some(tree_key))) => {
             debug_assert!(prepared.budgets.scanned_tree_keys() >= 1);
-            open_coalesced_search(backend, handle_manifest, Some(tree_key), &prepared.filter)
-                .await?
+            open_coalesced_search(
+                backend,
+                handle_manifest,
+                Some(tree_key),
+                &prepared.filter,
+                context.root_hints(),
+            )
+            .await?
         }
         Some((plan, None)) => {
             let mut txn = open_validated_read(backend, handle_manifest).await?;
@@ -270,6 +287,7 @@ async fn search_attempt<B: Backend>(
     let traversal_request = TraversalRequest {
         routing: &prepared.routing,
         trees: enumeration.trees(),
+        roots: enumeration.roots(),
         predicates: enumeration.predicates(),
         prefetched_root_header,
         budgets: prepared.budgets,
@@ -353,19 +371,24 @@ async fn search_attempt<B: Backend>(
     Ok(outcome)
 }
 
-/// Opens one read transaction and coalesces Manifest validation, optional
-/// `TreeManifest` lookup (`Some(tree_key)`), and speculative root
-/// `PartitionHeader` prefetch into one startup `batch_get`.
+/// Opens one read transaction and coalesces Manifest validation, `TreeManifest`
+/// lookup, and speculative root `PartitionHeader` prefetch (using the Runtime's
+/// advisory `cached_root` hint) into one startup `batch_get`.
 ///
 /// Validates the persisted Manifest first via zero-allocation `memcmp`
 /// (falling back to full decode on mismatch) so lifecycle errors
 /// (`IndexNotFound` / `IndexBuilding`) and identity
 /// mismatches always take strict precedence over missing or corrupt data keys.
+/// When `TreeManifest.root == cached_root` (the 99.9999% steady state), the
+/// prefetched root Header is validated and reused with zero extra RTTs; on a
+/// rare root-split flip, `root_hints` is updated and traversal fetches the new
+/// root Header in the same snapshot.
 async fn open_coalesced_search<'b, 'm, 'f, B: Backend>(
     backend: &'b B,
     handle_manifest: &'m IndexManifest,
     exact_tree_key: Option<&TreeKey>,
     filter: &'f CompiledFilter,
+    root_hints: &super::root_hints::RootHintCache,
 ) -> Result<(
     ReadLogicalTxn<'m, B::ReadTxn<'b>>,
     TreeKeyEnumeration<'f>,
@@ -373,20 +396,24 @@ async fn open_coalesced_search<'b, 'm, 'f, B: Backend>(
 )> {
     let mut raw = backend.begin_read().await?;
     let index = handle_manifest.logical_index_id();
-    let keys = match exact_tree_key {
+    let owned_empty;
+    let (tree_key, tree_manifest_key) = match exact_tree_key {
         None => {
-            let [header_key, counter_key] = handle_manifest
-                .zero_tree_root_header_keys()
+            owned_empty = TreeKey::encode(&[], &[])?;
+            let key = handle_manifest
+                .zero_tree_manifest_key()
                 .ok_or_else(|| Error::new(ErrorKind::Backend))?;
-            vec![handle_manifest.manifest_key(), header_key, counter_key]
+            (&owned_empty, key)
         }
-        Some(tree_key) => vec![
-            handle_manifest.manifest_key(),
-            keys::tree_manifest_key(index, tree_key).into(),
-            keys::header_key(index, tree_key, PartitionKey::ROOT).into(),
-            keys::leaf_counter_key(index, tree_key, PartitionKey::ROOT).into(),
-        ],
+        Some(tree_key) => (tree_key, keys::tree_manifest_key(index, tree_key).into()),
     };
+    let hint_root = root_hints.get(index, tree_key);
+    let keys = vec![
+        handle_manifest.manifest_key(),
+        tree_manifest_key,
+        keys::header_key(index, tree_key, hint_root).into(),
+        keys::leaf_counter_key(index, tree_key, hint_root).into(),
+    ];
     let expected_len = keys.len();
     let values = raw.batch_get(keys).await?;
     if values.len() != expected_len {
@@ -396,51 +423,32 @@ async fn open_coalesced_search<'b, 'm, 'f, B: Backend>(
     validate_raw_active_manifest(values.next().flatten(), handle_manifest)?;
     let txn = ReadLogicalTxn::for_index(raw, handle_manifest);
 
-    let (enumeration, header_raw) = match exact_tree_key {
-        None => {
-            let Some(header_bytes) = values.next().flatten() else {
-                return Ok((txn, TreeKeyEnumeration::empty(), None));
-            };
-            (
-                TreeKeyEnumeration::from_present_tree(
-                    handle_manifest,
-                    &TreeKey::encode(&[], &[])?,
-                    filter,
-                )?,
-                Some(header_bytes),
-            )
-        }
-        Some(tree_key) => {
-            let Some(tree_manifest_bytes) = values.next().flatten() else {
-                return Ok((txn, TreeKeyEnumeration::empty(), None));
-            };
-            let header_raw = values.next().flatten();
-            let PersistentValue::TreeManifest(_) = ValueCodec::for_index(handle_manifest).decode(
-                &LogicalKey::TreeManifest {
-                    index,
-                    tree_key: tree_key.clone(),
-                },
-                tree_manifest_bytes,
-            )?
-            else {
-                return Err(Error::new(ErrorKind::Corruption));
-            };
-            let enumeration =
-                TreeKeyEnumeration::from_present_tree(handle_manifest, tree_key, filter)?;
-            if enumeration.trees().is_empty() {
-                return Ok((txn, enumeration, None));
-            }
-            (enumeration, header_raw)
-        }
+    let Some(tree_manifest_bytes) = values.next().flatten() else {
+        return Ok((txn, TreeKeyEnumeration::empty(), None));
     };
+    let tree_manifest = TreeManifest::decode_raw(tree_manifest_bytes)?;
+    let actual_root = tree_manifest.root();
+    let enumeration =
+        TreeKeyEnumeration::from_present_tree(handle_manifest, tree_key, actual_root, filter)?;
+    if enumeration.trees().is_empty() {
+        return Ok((txn, enumeration, None));
+    }
 
-    let header_bytes = header_raw.ok_or_else(|| Error::new(ErrorKind::Corruption))?;
+    if actual_root != hint_root {
+        root_hints.note(index, tree_key, actual_root);
+        return Ok((txn, enumeration, None));
+    }
+
+    let header_bytes = values
+        .next()
+        .flatten()
+        .ok_or_else(|| Error::new(ErrorKind::Corruption))?;
     let counter = values
         .next()
         .flatten()
         .map(LeafCounter::decode_raw)
         .transpose()?;
-    let header = StoredHeader::decode_raw_for_partition(PartitionKey::ROOT, header_bytes)?
-        .with_counter(counter)?;
+    let header =
+        StoredHeader::decode_raw_for_partition(actual_root, header_bytes)?.with_counter(counter)?;
     Ok((txn, enumeration, Some(header)))
 }

@@ -56,7 +56,7 @@ use bytes::Bytes;
 use xxhash_rust::xxh3::xxh3_128_with_seed;
 
 use crate::api::{
-    DataType, LogicalIndexId, PartitionKey, Result, VerifyIssue, VerifyIssueKind,
+    DataType, Error, ErrorKind, LogicalIndexId, PartitionKey, Result, VerifyIssue, VerifyIssueKind,
     VerifyObjectCounts, VerifyOptions, VerifyReport, VerifyTopology,
 };
 use crate::observe::metrics;
@@ -100,8 +100,8 @@ pub(crate) async fn verify<B: Backend>(
     let mut raw = txn.into_raw();
 
     let mut cx = Context::new(manifest, &options);
-    check_allocator(&mut cx, &mut raw).await?;
-    scan_index(&mut cx, context, &mut raw).await?;
+    let partition_key_high_water = check_allocators(&mut cx, &mut raw).await?;
+    scan_index(&mut cx, context, &mut raw, partition_key_high_water).await?;
     let report = cx.finish();
     metrics::verify_report(&report);
     Ok(report)
@@ -195,7 +195,7 @@ impl<'m> Context<'m> {
             kind,
             logical_index_id: self.index(),
             tree_key_hash: tree_key.map(tree_key_hash).unwrap_or([0; 32]),
-            partition_key: partition.unwrap_or(PartitionKey::ROOT),
+            partition_key: partition.unwrap_or(PartitionKey::INITIAL_ROOT),
             record_id,
         });
     }
@@ -244,7 +244,7 @@ impl<'m> Context<'m> {
                 self.counts.partitions = self.counts.partitions.saturating_add(1);
                 self.note_entries(1, u32::try_from(counter.entry_count()).unwrap_or(u32::MAX));
             }
-            PersistentValue::PartitionCentroid(_) | PersistentValue::LeafCenter(_) => {
+            PersistentValue::LeafCenter(_) => {
                 self.counts.partitions = self.counts.partitions.saturating_add(1);
             }
             PersistentValue::LeafEntry(_) | PersistentValue::ChildEntry(_) => {
@@ -265,10 +265,9 @@ impl<'m> Context<'m> {
     /// Counts a Header whose durable state can advance Structure Maintenance.
     pub(super) fn note_actionable_partition(
         &mut self,
-        partition: PartitionKey,
         header: crate::storage::values::PartitionHeader,
     ) {
-        if maintenance_hints::is_actionable(self.manifest.config(), partition, header) {
+        if maintenance_hints::is_actionable(self.manifest.config(), header) {
             self.topology.actionable_partitions =
                 self.topology.actionable_partitions.saturating_add(1);
         }
@@ -292,15 +291,28 @@ pub(super) fn entry_fingerprint(canonical: &[u8]) -> [u8; 16] {
     xxh3_128_with_seed(canonical, ENTRY_FINGERPRINT_DOMAIN).to_le_bytes()
 }
 
-/// Checks the namespace allocator high-water mark against this Logical
-/// Index ID, reading the same snapshot as the walk.
-async fn check_allocator<T: ReadOps>(cx: &mut Context<'_>, raw: &mut T) -> Result<()> {
+/// Checks the namespace `IndexIdAllocator` high-water mark against this Logical
+/// Index ID and reads the index-wide `PartitionKeyAllocator` in one batched
+/// snapshot read.
+async fn check_allocators<T: ReadOps>(
+    cx: &mut Context<'_>,
+    raw: &mut T,
+) -> Result<Option<PartitionKey>> {
     cx.charge_object();
     if cx.truncated() {
-        return Ok(());
+        return Ok(None);
     }
-    let bytes = raw.get(Bytes::from(keys::index_id_allocator_key())).await?;
-    match bytes {
+    let values = raw
+        .batch_get(vec![
+            Bytes::from(keys::index_id_allocator_key()),
+            Bytes::from(keys::partition_key_allocator_key(cx.index())),
+        ])
+        .await?;
+    let mut values = values.into_iter();
+    let (Some(ns_bytes), Some(pk_bytes)) = (values.next(), values.next()) else {
+        return Err(Error::new(ErrorKind::Backend));
+    };
+    match ns_bytes {
         Some(bytes) => {
             let decoded = ValueCodec::bootstrap().decode(&LogicalKey::IndexIdAllocator, bytes);
             match decoded {
@@ -310,14 +322,31 @@ async fn check_allocator<T: ReadOps>(cx: &mut Context<'_>, raw: &mut T) -> Resul
                         cx.issue(VerifyIssueKind::CountMismatch, None, None, None);
                     }
                 }
-                // A typed decode derives the value family from the key, so a
-                // mismatched family is unreachable; malformed bytes fail.
                 Ok(_) | Err(_) => cx.issue(VerifyIssueKind::InvalidEncoding, None, None, None),
             }
         }
         None => cx.issue(VerifyIssueKind::Reachability, None, None, None),
     }
-    Ok(())
+    let partition_key_high_water = match pk_bytes {
+        Some(bytes) => {
+            let decoded = ValueCodec::bootstrap()
+                .decode(&LogicalKey::PartitionKeyAllocator(cx.index()), bytes);
+            match decoded {
+                Ok(PersistentValue::PartitionKeyAllocator(allocator)) => {
+                    Some(allocator.high_water())
+                }
+                Ok(_) | Err(_) => {
+                    cx.issue(VerifyIssueKind::InvalidEncoding, None, None, None);
+                    None
+                }
+            }
+        }
+        None => {
+            cx.issue(VerifyIssueKind::Reachability, None, None, None);
+            None
+        }
+    };
+    Ok(partition_key_high_water)
 }
 
 /// Scans the index-owned key space in one ordered pass, dispatching every
@@ -326,10 +355,11 @@ async fn scan_index<B: Backend, T: ReadOps>(
     cx: &mut Context<'_>,
     context: &OperationContext<B>,
     raw: &mut T,
+    partition_key_high_water: Option<PartitionKey>,
 ) -> Result<()> {
     let mut ledgers = Ledgers {
         records: RecordLedger::new(cx.manifest)?,
-        topology: TopologyLedger::new(),
+        topology: TopologyLedger::new(partition_key_high_water),
         graphs: graphs::GraphLedger::default(),
     };
     let index = keys::index_range(cx.index());
@@ -528,7 +558,6 @@ async fn process_item<B: Backend>(
         LogicalKey::TreeManifest { .. }
             | LogicalKey::Header { .. }
             | LogicalKey::LeafCounter { .. }
-            | LogicalKey::Centroid { .. }
             | LogicalKey::LeafCenter { .. }
             | LogicalKey::LeafEntry { .. }
             | LogicalKey::ChildEntry { .. }
@@ -573,16 +602,6 @@ async fn process_item<B: Backend>(
             topology.absorb_leaf_counter(cx, tree_key, *partition, counter);
         }
         (
-            LogicalKey::Centroid {
-                tree_key,
-                partition,
-                ..
-            },
-            PersistentValue::PartitionCentroid(centroid),
-        ) => {
-            topology.absorb_centroid(cx, tree_key, *partition, &centroid);
-        }
-        (
             LogicalKey::LeafCenter {
                 tree_key,
                 partition,
@@ -619,9 +638,9 @@ async fn process_item<B: Backend>(
                 child,
                 ..
             },
-            PersistentValue::ChildEntry(entry),
+            PersistentValue::ChildEntry(_),
         ) => {
-            topology.absorb_child_entry(cx, tree_key, *partition, *child, &entry, item.value());
+            topology.absorb_child_entry(cx, tree_key, *partition, *child, item.value());
         }
         (
             LogicalKey::ChildDelta {
@@ -646,6 +665,7 @@ async fn process_item<B: Backend>(
         // always yields the key's value family. `BuildState` (`0x05`) is
         // deleted atomically on activation, so it is reported below.
         (LogicalKey::Manifest(_), _)
+        | (LogicalKey::PartitionKeyAllocator(_), PersistentValue::PartitionKeyAllocator(_))
         | (LogicalKey::IndexIdAllocator, _)
         | (LogicalKey::IndexNameDirectory(_), _) => {}
         _ => {
@@ -666,7 +686,6 @@ fn partition_key(key: &LogicalKey) -> Option<PartitionKey> {
     match key {
         LogicalKey::Header { partition, .. }
         | LogicalKey::LeafCounter { partition, .. }
-        | LogicalKey::Centroid { partition, .. }
         | LogicalKey::LeafCenter { partition, .. }
         | LogicalKey::LeafEntry { partition, .. }
         | LogicalKey::ChildEntry { partition, .. }

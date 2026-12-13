@@ -33,7 +33,7 @@ The encoded values of declared Vector Record fields that select one tree in a Sh
 _Avoid_: Partition key, record ID
 
 **Tree Manifest**:
-The directory entry and Partition Key allocation state for one Tree Key.
+The directory entry and authoritative root Partition Key for one Tree Key.
 _Avoid_: Index Manifest, root partition
 
 **Tree Fan-out**:
@@ -187,7 +187,7 @@ _Avoid_: Signed token, checkpoint
 - A **Logical Index** has one **Index Manifest** until drop completes; **Persistent Format** version is bound in the manifest and never migrated in place.
 - A **Sharded Forest** contains zero or more disjoint trees identified by distinct **Tree Keys**; each existing **Tree Key** has one **Tree Manifest**.
 - A **Vector Record** belongs to one tree selected by its **Tree Key**, has zero or one **Opaque Payload**, and in every committed Active state has one **Record Location** and one corresponding **Leaf Entry** (**Foreground Mutations** update all of them atomically).
-- Every **Leaf Partition** is at level 1 and holds **Leaf Entries**; partitions above level 1 hold **Child Entries**. Every non-root partition has one incoming **Child Entry** in one parent partition (except a root **Split Target** held exclusively by the root's `DrainingSplit` state until completion).
+- Every **Leaf Partition** is at level 1 and holds **Leaf Entries**; partitions above level 1 hold **Child Entries**. Every non-root partition has exactly one incoming **Child Entry** in one parent partition, and each **Tree Manifest** names its tree's current `Ready` root.
 - A **Partition Header** tracks an exact entry count; reaching zero is sufficient for structural removal without rescanning entries.
 - **Structure Maintenance** keeps every committed Active topology state searchable without a durable work queue, global owner, or lease; search is strictly read-only, and missed work recovers via **Maintenance Hints**.
 - A **Filter Predicate** enforces exact SQL three-valued eligibility on every returned hit; **Tree Keys** conservatively select trees before exact per-entry evaluation in leaves.

@@ -1230,6 +1230,7 @@ impl<B: Backend> RuntimeInner<B> {
             lock_queue(fixups).unregister_index(index);
         }
         self.key_pool.evict_index(index);
+        self.root_hints.evict_index(index);
     }
 
     /// Offers one batch of discovered partitions to the bounded Fixup queue.
@@ -1315,6 +1316,7 @@ impl<B: Backend> RuntimeInner<B> {
             }
         }
         self.key_pool.clear();
+        self.root_hints.clear();
     }
 
     fn wake_workers(&self, count: u64) {
@@ -1516,6 +1518,7 @@ impl<B: Backend> RuntimeInner<B> {
         };
         if let Some(index) = unregistered {
             self.key_pool.evict_index(index);
+            self.root_hints.evict_index(index);
         }
         if let Some(sat) = saturated {
             metrics::fixup_recovery_saturated(sat.error_kind);
@@ -1712,6 +1715,7 @@ impl<B: Backend> Drop for RunningFixup<'_, B> {
 
         if let Some(index) = effect.unregistered {
             self.inner.key_pool.evict_index(index);
+            self.inner.root_hints.evict_index(index);
         }
         if let Some(sat) = effect.saturated {
             metrics::fixup_recovery_saturated(sat.error_kind);

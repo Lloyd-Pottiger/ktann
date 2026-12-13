@@ -248,9 +248,6 @@ async fn commit_built_graph<T: WriteTxn>(
         return Err(Error::new(ErrorKind::Corruption));
     };
     if header.level() != build_header.level() {
-        if partition == PartitionKey::ROOT && header.level() > build_header.level() {
-            return Ok(idle());
-        }
         return Err(Error::new(ErrorKind::Corruption));
     }
     if header.state() != PartitionState::Ready || header.entry_count() < GRAPH_MIN_NODES {
@@ -318,7 +315,7 @@ async fn commit_built_graph<T: WriteTxn>(
     )?;
     txn.apply_final(mutations).await?;
 
-    let recheck = maintenance_hints::is_actionable(manifest.config(), partition, updated_header);
+    let recheck = maintenance_hints::is_actionable(manifest.config(), updated_header);
     Ok(writes::StepControl::Commit(StepStatus::GraphCompleted {
         recheck,
     }))
@@ -414,7 +411,7 @@ async fn drop_stale_graph_txn<T: WriteTxn>(
     )?;
     txn.apply_final(mutations).await?;
 
-    let recheck = maintenance_hints::is_actionable(manifest.config(), partition, updated_header);
+    let recheck = maintenance_hints::is_actionable(manifest.config(), updated_header);
     Ok(writes::StepControl::Commit(StepStatus::GraphCompleted {
         recheck,
     }))

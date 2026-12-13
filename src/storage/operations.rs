@@ -448,7 +448,12 @@ impl<'manifest> LogicalBinding<'manifest> {
     fn validate_input_key_scope(&self, key: &LogicalKey) -> Result<()> {
         let valid = match (self.manifest, key.index()) {
             (None, None) => true,
-            (None, Some(_)) => matches!(key, LogicalKey::Manifest(_) | LogicalKey::BuildState(_)),
+            (None, Some(_)) => matches!(
+                key,
+                LogicalKey::Manifest(_)
+                    | LogicalKey::BuildState(_)
+                    | LogicalKey::PartitionKeyAllocator(_)
+            ),
             (Some(manifest), Some(index)) => index == manifest.logical_index_id(),
             (Some(_), None) => {
                 self.allow_name_mapping && matches!(key, LogicalKey::IndexNameDirectory(_))

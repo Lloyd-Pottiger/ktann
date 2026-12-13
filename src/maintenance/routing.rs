@@ -67,7 +67,7 @@
 //!   ownership only for selected children; tree-wide unique parent/child
 //!   ownership is audited offline by `Index::verify`.
 
-use crate::search::rabitq::CentroidQuery;
+use crate::search::rabitq::{CentroidQuery, LeafCenter};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::api::{Error, ErrorKind, LogicalIndexId, PartitionKey, Result};
@@ -83,8 +83,8 @@ use crate::storage::backend::{ScanLimits, WriteTxn};
 use crate::storage::keys::{LogicalKey, MAX_TREE_KEY_BYTES, TreeKey};
 use crate::storage::topology::TargetUse;
 use crate::storage::values::{
-    GRAPH_MIN_NODES, IndexManifest, PartitionCentroid, PartitionHeader, PartitionState,
-    PartitionTransition, PersistentValue, expect_centroid, expect_stored_header,
+    GRAPH_MIN_NODES, IndexManifest, PartitionHeader, PartitionState, PartitionTransition,
+    PersistentValue, expect_leaf_center, expect_stored_header,
 };
 use crate::storage::{LogicalReader, WriteLogicalTxn, topology, tree_manifest};
 
@@ -200,7 +200,7 @@ pub async fn route_leaf_for_write_with_beam<T: WriteTxn>(
     let manifest = txn.require_manifest()?;
     let kernel = manifest.vector_kernel()?;
     let routing = kernel.preprocess(vector)?;
-    let root = ensure_tree(txn, tree_key, &routing).await?;
+    let root = ensure_tree(txn, tree_key, &routing, PartitionKey::INITIAL_ROOT).await?;
     let route = descend_one(
         txn,
         manifest,
@@ -238,15 +238,20 @@ pub(crate) enum GroupedDescent {
 /// This is the foreground pre-mutation phase: internal bodies must still be
 /// committed snapshot data. Only lazy creation of a new leaf root may have
 /// staged writes. Never use this entry point after staging internal changes.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "grouped write descent binds transaction, tree, kernel, routing batch, beam, root hint, cache, and graph control"
+)]
 pub(crate) async fn descend_leaves_for_write_preprocessed<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
     tree_key: &TreeKey,
     kernel: &VectorKernel,
     routings: &[&[f32]],
     write_beam_size: u32,
+    root_hint: PartitionKey,
     cache: &PartitionCache,
     control: Option<&RoutingExecution<'_>>,
-) -> Result<GroupedDescent> {
+) -> Result<(PartitionKey, GroupedDescent)> {
     let manifest = txn.require_manifest()?;
     if write_beam_size == 0 {
         return Err(Error::invalid_argument());
@@ -258,10 +263,10 @@ pub(crate) async fn descend_leaves_for_write_preprocessed<T: WriteTxn>(
         return Err(Error::invalid_argument());
     }
     if routings.is_empty() {
-        return Ok(GroupedDescent::Routed(Vec::new()));
+        return Ok((root_hint, GroupedDescent::Routed(Vec::new())));
     }
-    let root = ensure_tree(txn, tree_key, routings[0]).await?;
-    descend_grouped_with_beam(
+    let root = ensure_tree(txn, tree_key, routings[0], root_hint).await?;
+    let descent = descend_grouped_with_beam(
         txn,
         manifest,
         kernel,
@@ -272,37 +277,45 @@ pub(crate) async fn descend_leaves_for_write_preprocessed<T: WriteTxn>(
         Some(cache),
         control,
     )
-    .await
+    .await?;
+    Ok((root, descent))
 }
 
-/// Returns the root of `tree_key`'s tree, lazily installing the tree when the
-/// first foreground write discovers its absence.
+/// Returns the authoritative root of `tree_key`'s tree, lazily installing the
+/// tree when the first foreground write discovers its absence.
 ///
-/// Steady-state trees read only `Header(PartitionKey::ROOT)` (skipping
-/// `TreeManifest` completely so steady-state writes never touch the directory
-/// key); absent trees install the tree via [`tree_manifest::create_tree`] and
-/// fail closed as `Corruption` if a `TreeManifest` already existed without a
-/// root Header. A new root leaf is centered on `first`, the first vector the
-/// creating write routes into the tree.
+/// Steady-state trees read only `Header(root_hint)` (skipping `TreeManifest`
+/// completely because `header.is_root() == (partition == TreeManifest.root)`
+/// in every committed snapshot). On a stale hint (`Header(root_hint)` absent
+/// or now non-root after a root split), reads `TreeManifest` to discover the
+/// current root; if `TreeManifest` is also absent, installs the tree via
+/// [`tree_manifest::create_tree`] with initial root `PartitionKey::INITIAL_ROOT`
+/// centered on `first`.
 async fn ensure_tree<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
     tree_key: &TreeKey,
     first: &[f32],
+    root_hint: PartitionKey,
 ) -> Result<PartitionKey> {
     let index = txn.require_manifest()?.logical_index_id();
-    let root = PartitionKey::ROOT;
-    // One batch reads the root's complete view; the descent then reuses it
-    // from the transaction-local cache.
-    if topology::read_header_opt(txn, index, tree_key, root)
-        .await?
-        .is_some()
+    // One batch reads the hinted root's complete view; the descent then reuses
+    // it from the transaction-local cache.
+    let hinted = topology::read_header_opt(txn, index, tree_key, root_hint).await?;
+    if let Some(header) = hinted
+        && header.is_root()
     {
-        return Ok(root);
+        return Ok(root_hint);
+    }
+    if let Some(tree) = tree_manifest::read_tree_manifest_with(txn, index, tree_key).await? {
+        return Ok(tree.root());
+    }
+    // `TreeManifest` is absent in this snapshot, so any existing partition
+    // under this Tree Key contradicts atomic tree creation.
+    if hinted.is_some() {
+        return Err(Error::new(ErrorKind::Corruption));
     }
     match tree_manifest::create_tree(txn, tree_key, first).await? {
-        tree_manifest::TreeCreation::Created => Ok(root),
-        // `Header(ROOT)` was absent in the same snapshot, so a pre-existing
-        // `TreeManifest` contradicts the atomic tree-creation invariant.
+        tree_manifest::TreeCreation::Created => Ok(PartitionKey::INITIAL_ROOT),
         tree_manifest::TreeCreation::AlreadyExists => Err(Error::new(ErrorKind::Corruption)),
     }
 }
@@ -320,21 +333,18 @@ fn check_level(header: &PartitionHeader, expected_level: Option<u32>) -> Result<
     Ok(())
 }
 
-/// Validates that the root partition carries a legal root state.
-///
-/// The root is the one searchable entry point: it is never a split target
-/// and never merges, matching the search traversal contract.
+/// Validates that the root partition carries a legal root state (`Ready` only)
+/// and that non-root partitions are not marked as roots.
 fn check_root_state(
     root: PartitionKey,
     partition: PartitionKey,
-    state: PartitionTransition,
+    header: PartitionHeader,
 ) -> Result<()> {
-    if partition == root
-        && matches!(
-            state,
-            PartitionTransition::ReceivingSplit { .. } | PartitionTransition::Merging
-        )
-    {
+    if partition == root {
+        if !header.is_root() || header.transition() != PartitionTransition::Ready {
+            return Err(Error::new(ErrorKind::Corruption));
+        }
+    } else if header.is_root() {
         return Err(Error::new(ErrorKind::Corruption));
     }
     Ok(())
@@ -474,6 +484,7 @@ async fn descend_grouped_with_beam<R: LogicalReader>(
                 manifest,
                 kernel,
                 tree_key,
+                root,
                 &bodies,
                 &body_members,
                 routings,
@@ -840,10 +851,10 @@ enum Hop {
     },
 }
 
-/// One draining leaf's redirect target with its validated centroid.
+/// One draining leaf's redirect target with its immutable `LeafCenter`.
 struct DrainTarget {
     partition: PartitionKey,
-    centroid: PartitionCentroid,
+    center: LeafCenter,
 }
 
 /// Resolves one split-aware hop from an authoritative Header already read by
@@ -864,7 +875,7 @@ async fn resolve_hop<R: LogicalReader>(
 ) -> Result<Hop> {
     let state = header.transition();
     check_level(&header, expected_level)?;
-    check_root_state(root, partition, state)?;
+    check_root_state(root, partition, header)?;
     // A write-accepting leaf — Ready or ReceivingSplit — is the descent's end.
     if header.level() == 1 && header.state().accepts_writes() {
         return Ok(Hop::Leaf);
@@ -920,8 +931,9 @@ async fn resolve_hop<R: LogicalReader>(
     })
 }
 
-/// Resolves one draining leaf's redirect, reading both targets' Centroids and
-/// Headers in one batched call and validating the complete split family.
+/// Resolves one draining leaf's redirect, reading both targets' immutable
+/// `LeafCenter`s and Headers in one batched call and validating the complete
+/// split family.
 async fn drain_redirect<R: LogicalReader>(
     reader: &mut R,
     manifest: &IndexManifest,
@@ -933,12 +945,12 @@ async fn drain_redirect<R: LogicalReader>(
     let index = manifest.logical_index_id();
     let mut values = reader
         .batch_get(vec![
-            LogicalKey::Centroid {
+            LogicalKey::LeafCenter {
                 index,
                 tree_key: tree_key.clone(),
                 partition: left,
             },
-            LogicalKey::Centroid {
+            LogicalKey::LeafCenter {
                 index,
                 tree_key: tree_key.clone(),
                 partition: right,
@@ -956,15 +968,16 @@ async fn drain_redirect<R: LogicalReader>(
         ])
         .await?
         .into_iter();
-    let (Some(left_centroid), Some(right_centroid), Some(left_header), Some(right_header)) =
+    let (Some(left_center), Some(right_center), Some(left_header), Some(right_header)) =
         (values.next(), values.next(), values.next(), values.next())
     else {
         // The typed batch read returns exactly one value per input key.
         return Err(Error::new(ErrorKind::Backend));
     };
-    let read_target = |partition, centroid, header| -> Result<DrainTarget> {
-        let centroid =
-            expect_centroid(centroid)?.ok_or_else(|| Error::new(ErrorKind::Corruption))?;
+    let read_target = |partition, center, header| -> Result<DrainTarget> {
+        let center = expect_leaf_center(center)?
+            .ok_or_else(|| Error::new(ErrorKind::Corruption))?
+            .into_center();
         // Only the structure is checked, so the `Header` alone suffices.
         let header =
             expect_stored_header(header)?.ok_or_else(|| Error::new(ErrorKind::Corruption))?;
@@ -976,23 +989,21 @@ async fn drain_redirect<R: LogicalReader>(
         {
             return Err(Error::new(ErrorKind::Corruption));
         }
-        Ok(DrainTarget {
-            partition,
-            centroid,
-        })
+        Ok(DrainTarget { partition, center })
     };
     Ok(Hop::DrainRedirect {
         source,
-        left: read_target(left, left_centroid, left_header)?,
-        right: read_target(right, right_centroid, right_header)?,
+        left: read_target(left, left_center, left_header)?,
+        right: read_target(right, right_center, right_header)?,
     })
 }
 
 /// Chooses the nearer of one draining leaf's two persisted targets, returning
 /// its routing distance with the target.
 ///
-/// The persisted target centroids are routing models learned at exposure;
-/// exact movement, not centroid freshness, preserves membership (ADR 0014).
+/// The targets' immutable `LeafCenter`s are the quantized routing models
+/// learned at exposure; exact movement, not centroid freshness, preserves
+/// membership (ADR 0014).
 fn nearer_redirect_target<'a>(
     kernel: &VectorKernel,
     routing: &[f32],
@@ -1000,13 +1011,12 @@ fn nearer_redirect_target<'a>(
     right: &'a DrainTarget,
 ) -> Result<(f64, &'a DrainTarget)> {
     let dim = kernel.dimension();
-    if routing.len() != dim || left.centroid.dimension() != dim || right.centroid.dimension() != dim
-    {
+    if routing.len() != dim || left.center.dimension() != dim || right.center.dimension() != dim {
         return Err(Error::new(ErrorKind::Corruption));
     }
     let query = CentroidQuery::new(routing)?;
-    let left_distance = kernel.placement_distance_code(&query, left.centroid.code().code_ref());
-    let right_distance = kernel.placement_distance_code(&query, right.centroid.code().code_ref());
+    let left_distance = kernel.placement_distance_code(&query, left.center.code_ref());
+    let right_distance = kernel.placement_distance_code(&query, right.center.code_ref());
     Ok(
         if nearer_of_two(
             left.partition,
@@ -1099,6 +1109,7 @@ async fn score_wave_bodies<R: LogicalReader>(
     manifest: &IndexManifest,
     kernel: &VectorKernel,
     tree_key: &TreeKey,
+    root: PartitionKey,
     bodies: &[(PartitionKey, PartitionHeader)],
     body_members: &[Vec<usize>],
     routings: &[&[f32]],
@@ -1248,7 +1259,7 @@ async fn score_wave_bodies<R: LogicalReader>(
                     beam,
                     std::mem::take(write_workspace),
                     |member, child, distance| {
-                        if child == PartitionKey::ROOT
+                        if child == root
                             || child == body
                             || (!skip_owners
                                 && incoming_owners
@@ -1285,7 +1296,7 @@ async fn score_wave_bodies<R: LogicalReader>(
                     .as_ref()
                     .map_or(index, |indices| indices[index]);
                 let (body, _) = bodies[index];
-                if child == PartitionKey::ROOT || child == body {
+                if child == root || child == body {
                     return Err(Error::new(ErrorKind::Corruption));
                 }
                 if !skip_owners
@@ -1345,9 +1356,9 @@ pub(crate) async fn select_merge_targets<R: LogicalReader>(
         return Err(Error::new(ErrorKind::Corruption));
     }
     let index = manifest.logical_index_id();
-    let root = PartitionKey::ROOT;
+    let root = tree_manifest::read_root(reader, index, tree_key).await?;
     let root_header = read_routing_header(reader, index, tree_key, root).await?;
-    check_root_state(root, root, root_header.transition())?;
+    check_root_state(root, root, root_header)?;
     if root_header.level() <= target_level {
         return Err(Error::new(ErrorKind::Corruption));
     }
@@ -1383,7 +1394,7 @@ pub(crate) async fn select_merge_targets<R: LogicalReader>(
                 None => read_routing_header(reader, index, tree_key, partition).await?,
             };
             check_level(&header, Some(current_level))?;
-            check_root_state(root, partition, header.transition())?;
+            check_root_state(root, partition, header)?;
             let hop_bodies = match header.transition() {
                 // Intermediate `Merging` parents still hold valid remaining
                 // children; descend normally without recursing.
@@ -1432,6 +1443,7 @@ pub(crate) async fn select_merge_targets<R: LogicalReader>(
             manifest,
             kernel,
             tree_key,
+            root,
             &bodies_vec,
             &body_members,
             routings,
@@ -1809,8 +1821,8 @@ mod tests {
     use crate::storage::keys::{self, LogicalKey, MAX_TREE_KEY_BYTES, TreeKey};
     use crate::storage::test_support::{MockReadTxn, pk};
     use crate::storage::values::{
-        ChildEntry, IndexLifecycle, IndexManifest, PartitionCentroid, PartitionHeader,
-        PartitionTransition, PersistentValue, ValueCodec,
+        ChildEntry, IndexLifecycle, IndexManifest, PartitionHeader, PartitionTransition,
+        PersistentValue, TreeManifest, ValueCodec,
     };
 
     use super::{
@@ -2142,6 +2154,16 @@ mod tests {
 
         // 1 internal root with 64 leaves at centroids 0.0..63.0; pk(10) is Merging source.
         let mut data = BTreeMap::new();
+        data.insert(
+            keys::encode_key(&LogicalKey::TreeManifest {
+                index,
+                tree_key: tree.clone(),
+            })
+            .unwrap(),
+            codec
+                .encode(&PersistentValue::TreeManifest(TreeManifest::new(pk(1))))
+                .unwrap(),
+        );
         let mut children = Vec::new();
         let source = pk(10);
         let root_header = PartitionHeader::new(2, 64, 4, None, PartitionTransition::Ready).unwrap();
@@ -2235,11 +2257,10 @@ mod tests {
         .expect("ready target found");
         assert_eq!(targets.len(), 1);
         assert_eq!(targets[0].partition, pk(11));
-        // Root view (1) + top-K (16) leaf views = 17 views, each read as its
-        // `Header` and `LeafCounter` pair.
+        // TreeManifest (1) + root view (1) + top-K (16) leaf views = 1 + 17*2.
         assert_eq!(
             read_keys.lock().unwrap().len(),
-            2 * (1 + super::MERGE_TARGET_TOP_K)
+            1 + 2 * (1 + super::MERGE_TARGET_TOP_K)
         );
 
         // Case 2: All top-16 nearest peers (pk(11)..=pk(26)) are non-Ready;
@@ -2492,12 +2513,13 @@ mod tests {
                 limits,
                 budget,
             );
-            let GroupedDescent::Routed(routes) = super::descend_leaves_for_write_preprocessed(
+            let (_, GroupedDescent::Routed(routes)) = super::descend_leaves_for_write_preprocessed(
                 &mut txn,
                 &tree,
                 kernel,
                 &[&query],
                 beam,
+                pk(1),
                 &cache,
                 None,
             )
@@ -2520,19 +2542,55 @@ mod tests {
         // DrainingSplit redirect validation locks ONLY `Header(target)` and
         // NEVER locks `Header(source)`, preserving conflict isolation against
         // concurrent `relocate_split_raw_leaf_entries` batches (ADR 0014).
+        // Under Invariant 3, `pk(1)` is a level-2 Ready root parenting `pk(2)`
+        // (DrainingSplit { left: 3, right: 4 }) and its two ReceivingSplit targets.
         let mut draining_data = BTreeMap::new();
+        let root_children = [
+            (pk(2), ChildEntry::new(vec![0.0_f32])),
+            (pk(3), ChildEntry::new(vec![5.0_f32])),
+            (pk(4), ChildEntry::new(vec![10.0_f32])),
+        ];
+        let root_body =
+            InternalBody::try_from_child_entries(&root_children, 1, &|| Ok(())).unwrap();
+        let root_hdr = PartitionHeader::new_internal(
+            2,
+            3,
+            1,
+            None,
+            PartitionTransition::Ready,
+            3,
+            0,
+            0,
+            root_body.child_digest(),
+        )
+        .unwrap();
+        for (key, value) in crate::storage::topology::header_entries(index, &tree, pk(1), root_hdr)
+        {
+            draining_data.insert(
+                keys::encode_key(&key).unwrap(),
+                codec.encode(&value).unwrap(),
+            );
+        }
+        for (child, entry) in &root_children {
+            draining_data.insert(
+                keys::child_entry_key(index, &tree, pk(1), *child),
+                codec
+                    .encode(&PersistentValue::ChildEntry(entry.clone()))
+                    .unwrap(),
+            );
+        }
         for (key, value) in crate::storage::topology::header_entries(
             index,
             &tree,
-            pk(1),
+            pk(2),
             PartitionHeader::new(
                 1,
                 4,
                 2,
-                None,
+                Some(pk(1)),
                 PartitionTransition::DrainingSplit {
-                    left: pk(2),
-                    right: pk(3),
+                    left: pk(3),
+                    right: pk(4),
                 },
             )
             .unwrap(),
@@ -2542,7 +2600,7 @@ mod tests {
                 codec.encode(&value).unwrap(),
             );
         }
-        for (target, centroid) in [(pk(2), 0.0_f32), (pk(3), 10.0_f32)] {
+        for (target, centroid) in [(pk(3), 0.0_f32), (pk(4), 10.0_f32)] {
             for (key, value) in crate::storage::topology::header_entries(
                 index,
                 &tree,
@@ -2552,7 +2610,7 @@ mod tests {
                     0,
                     1,
                     Some(pk(1)),
-                    PartitionTransition::ReceivingSplit { source: pk(1) },
+                    PartitionTransition::ReceivingSplit { source: pk(2) },
                 )
                 .unwrap(),
             ) {
@@ -2562,10 +2620,12 @@ mod tests {
                 );
             }
             draining_data.insert(
-                keys::centroid_key(index, &tree, target),
+                keys::leaf_center_key(index, &tree, target),
                 codec
-                    .encode(&PersistentValue::PartitionCentroid(
-                        PartitionCentroid::new(&[centroid]).unwrap(),
+                    .encode(&PersistentValue::LeafCenter(
+                        crate::storage::values::LeafCenterValue::new(
+                            crate::search::rabitq::LeafCenter::quantize(&[centroid]).unwrap(),
+                        ),
                     ))
                     .unwrap(),
             );
@@ -2582,12 +2642,13 @@ mod tests {
             limits,
             budget,
         );
-        let GroupedDescent::Routed(routes) = super::descend_leaves_for_write_preprocessed(
+        let (_, GroupedDescent::Routed(routes)) = super::descend_leaves_for_write_preprocessed(
             &mut txn,
             &tree,
             kernel,
             &[&query],
             1,
+            pk(1),
             &cache,
             None,
         )
@@ -2595,7 +2656,7 @@ mod tests {
         .unwrap() else {
             panic!("routed");
         };
-        assert_eq!(routes[0].leaf(), pk(2));
+        assert_eq!(routes[0].leaf(), pk(3));
         let mut validation_keys = Vec::new();
         super::collect_write_validation_keys(&manifest, &tree, &routes, &mut validation_keys);
         assert_eq!(
@@ -2603,7 +2664,7 @@ mod tests {
             vec![crate::storage::keys::LogicalKey::Header {
                 index,
                 tree_key: tree.clone(),
-                partition: pk(2),
+                partition: pk(3),
             }]
         );
         super::validate_routes_for_write(&mut txn, &manifest, &tree, &routes)
@@ -2612,10 +2673,10 @@ mod tests {
         let locked_bytes = locked.lock().unwrap().clone();
         assert_eq!(
             locked_bytes.as_slice(),
-            &[Bytes::from(keys::header_key(index, &tree, pk(2)))]
+            &[Bytes::from(keys::header_key(index, &tree, pk(3)))]
         );
         assert!(
-            !locked_bytes.contains(&Bytes::from(keys::header_key(index, &tree, pk(1)))),
+            !locked_bytes.contains(&Bytes::from(keys::header_key(index, &tree, pk(2)))),
             "DrainingSplit redirect must never lock Header(source)"
         );
         txn.rollback().await;
@@ -2668,6 +2729,7 @@ mod tests {
             &manifest,
             kernel,
             &tree,
+            pk(1),
             &[(pk(1), root_header)],
             &[vec![0]],
             &[&query],
@@ -2716,6 +2778,7 @@ mod tests {
             &manifest,
             kernel,
             &tree,
+            pk(1),
             &[(pk(1), cyclic_header)],
             &[vec![0]],
             &[&query],
@@ -2877,6 +2940,13 @@ mod tests {
         let mut put = |key: &LogicalKey, value: &PersistentValue| {
             data.insert(keys::encode_key(key).unwrap(), codec.encode(value).unwrap());
         };
+        put(
+            &LogicalKey::TreeManifest {
+                index,
+                tree_key: tree.clone(),
+            },
+            &PersistentValue::TreeManifest(TreeManifest::new(pk(1))),
+        );
         let mut internal = |partition, level, parent_hint, children: &[(PartitionKey, f32)]| {
             let children: Vec<_> = children
                 .iter()
@@ -2972,6 +3042,16 @@ mod tests {
         // A root without children contradicts the merge-start witness fence.
         let codec = ValueCodec::for_index(&manifest);
         let mut data = BTreeMap::new();
+        data.insert(
+            keys::encode_key(&LogicalKey::TreeManifest {
+                index,
+                tree_key: tree.clone(),
+            })
+            .unwrap(),
+            codec
+                .encode(&PersistentValue::TreeManifest(TreeManifest::new(pk(1))))
+                .unwrap(),
+        );
         for (key, value) in crate::storage::topology::header_entries(
             index,
             &tree,

@@ -516,7 +516,7 @@ async fn start_merge<'b, B: Backend>(
     // Roots never merge; skipping them here keeps rediscovery of a small
     // tree's under-full root from committing an empty write transaction on
     // every pass.
-    if partition == PartitionKey::ROOT
+    if header.is_root()
         || header.entry_count() >= manifest.config().min_partition_entries(header.level())
     {
         return Ok(None);
@@ -616,10 +616,10 @@ pub(crate) async fn advance_observed<'b, B: Backend>(
                     mut target_followups,
                 } => {
                     let config = manifest.config();
-                    if parent_crossed_actionable(config, parent, parent_before, parent_after)
+                    if parent_crossed_actionable(config, parent_before, parent_after)
                         || (parent_after.entry_count()
                             < config.min_partition_entries(parent_after.level())
-                            && maintenance_hints::is_actionable(config, parent, parent_after))
+                            && maintenance_hints::is_actionable(config, parent_after))
                     {
                         target_followups.push(parent);
                     }
@@ -653,15 +653,12 @@ pub(crate) async fn advance_observed<'b, B: Backend>(
                     topology::FinalizeMergeOutcome::Finalized {
                         updated_parent: (parent, parent_header),
                     } => {
-                        let followups = if maintenance_hints::is_actionable(
-                            manifest.config(),
-                            parent,
-                            parent_header,
-                        ) {
-                            vec![parent]
-                        } else {
-                            Vec::new()
-                        };
+                        let followups =
+                            if maintenance_hints::is_actionable(manifest.config(), parent_header) {
+                                vec![parent]
+                            } else {
+                                Vec::new()
+                            };
                         Ok(FinalizeStep::Completed(followups))
                     }
                     topology::FinalizeMergeOutcome::AlreadyCompleted

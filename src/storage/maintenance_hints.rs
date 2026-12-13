@@ -55,18 +55,14 @@ pub(crate) fn needs_graph_maintenance(config: &IndexConfig, header: PartitionHea
 /// Classifies one committed Header into its actionable Structure Maintenance
 /// state machine without reading any additional persistent state.
 ///
-/// The stable root never merges. Intermediate split/merge source states remain
-/// actionable regardless of count, while `ReceivingSplit` targets cannot
-/// advance independently (their `DrainingSplit` source owns the hint until
-/// completion promotes both targets to `Ready`). On Local Graph Indexes,
+/// Roots (`header.is_root()`) never merge. Intermediate split/merge source
+/// states remain actionable regardless of count, while `ReceivingSplit` targets
+/// cannot advance independently (their `DrainingSplit` source owns the hint
+/// until completion promotes both targets to `Ready`). On Local Graph Indexes,
 /// `Ready` internal partitions are also actionable when they need a decoupled
 /// asynchronous graph build, drift rebuild, or below-threshold graph drop.
 #[must_use]
-pub(crate) fn classify(
-    config: &IndexConfig,
-    partition: PartitionKey,
-    header: PartitionHeader,
-) -> Option<FixupKind> {
+pub(crate) fn classify(config: &IndexConfig, header: PartitionHeader) -> Option<FixupKind> {
     match header.state() {
         PartitionState::Ready
             if header.entry_count() > config.max_partition_entries(header.level()) =>
@@ -74,7 +70,7 @@ pub(crate) fn classify(
             Some(FixupKind::Split)
         }
         PartitionState::Ready
-            if partition != PartitionKey::ROOT
+            if !header.is_root()
                 && header.entry_count() < config.min_partition_entries(header.level()) =>
         {
             Some(FixupKind::Merge)
@@ -88,12 +84,8 @@ pub(crate) fn classify(
 
 /// Returns whether one committed Header identifies actionable Structure Maintenance.
 #[must_use]
-pub(crate) fn is_actionable(
-    config: &IndexConfig,
-    partition: PartitionKey,
-    header: PartitionHeader,
-) -> bool {
-    classify(config, partition, header).is_some()
+pub(crate) fn is_actionable(config: &IndexConfig, header: PartitionHeader) -> bool {
+    classify(config, header).is_some()
 }
 
 /// Builds the typed maintenance-hint key for one partition.
@@ -143,7 +135,7 @@ pub(crate) fn stage_new_partition(
     partition: PartitionKey,
     header: PartitionHeader,
 ) -> Result<bool> {
-    if is_actionable(config, partition, header) {
+    if is_actionable(config, header) {
         stage_put(mutations, index, tree_key, partition)?;
         return Ok(true);
     }
@@ -174,10 +166,7 @@ pub(crate) fn stage_transition(
     if after.level() == 1 {
         return stage_put(mutations, index, tree_key, partition);
     }
-    match (
-        is_actionable(config, partition, before),
-        is_actionable(config, partition, after),
-    ) {
+    match (is_actionable(config, before), is_actionable(config, after)) {
         (false, true) => stage_put(mutations, index, tree_key, partition),
         (true, false) => stage_delete(mutations, index, tree_key, partition),
         _ => Ok(()),
@@ -253,7 +242,7 @@ pub(crate) async fn partition_hinted<T: ReadOps>(
     )
     .await?;
     for (hint, view) in hinted.into_iter().zip(views) {
-        if view.is_some_and(|view| is_actionable(manifest.config(), hint.1, view)) {
+        if view.is_some_and(|view| is_actionable(manifest.config(), view)) {
             partitioned.actionable.push(hint);
         } else {
             partitioned.stale.push(hint);
@@ -299,7 +288,7 @@ pub(crate) async fn delete_stale_batch<T: WriteTxn>(
     let mut mutations = txn.mutations();
     let mut staged = false;
     for ((tree_key, partition), view) in candidates.iter().zip(views) {
-        if !view.is_some_and(|view| is_actionable(manifest.config(), *partition, view)) {
+        if !view.is_some_and(|view| is_actionable(manifest.config(), view)) {
             stage_delete(&mut mutations, index, tree_key, *partition)?;
             staged = true;
         }

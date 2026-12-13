@@ -15,15 +15,16 @@ use tokio_util::sync::CancellationToken;
 use xxhash_rust::xxh3::{xxh3_64, xxh3_128_with_seed};
 
 use crate::api::{
-    Error, ErrorKind, IndexConfig, IndexName, LogicalIndexId, OperationOptions, Result,
-    RuntimeConfig,
+    Error, ErrorKind, IndexConfig, IndexName, LogicalIndexId, OperationOptions, PartitionKey,
+    Result, RuntimeConfig,
 };
 use crate::observe::labels::Operation;
 use crate::observe::{metrics, trace};
 use crate::storage::backend::{Backend, WriteTxn};
 use crate::storage::keys::LogicalKey;
 use crate::storage::values::{
-    IndexIdAllocator, IndexLifecycle, IndexManifest, IndexNameEntry, PersistentValue,
+    IndexIdAllocator, IndexLifecycle, IndexManifest, IndexNameEntry, PartitionKeyAllocator,
+    PersistentValue,
 };
 use crate::storage::{LogicalRange, ReadLogicalTxn, WriteLogicalTxn};
 
@@ -338,6 +339,13 @@ pub(crate) async fn reserve_index<B: Backend>(
                     LogicalKey::BuildState(logical_index_id),
                     PersistentValue::BuildState(Box::new(
                         crate::storage::values::BuildState::reserved(descriptor.clone()),
+                    )),
+                )?;
+            } else {
+                mutations.put(
+                    LogicalKey::PartitionKeyAllocator(logical_index_id),
+                    PersistentValue::PartitionKeyAllocator(PartitionKeyAllocator::new(
+                        PartitionKey::INITIAL_ROOT,
                     )),
                 )?;
             }

@@ -101,37 +101,58 @@ pub(crate) fn child_entry_digest_from_raw(child: PartitionKey, raw_child_entry: 
     hasher.digest128()
 }
 
-/// The directory and Partition Key allocator state for one Tree Key.
+/// The directory entry and active root Partition Key for one Tree Key.
 ///
-/// Every tree's root is fixed at `PartitionKey(1)`, so only the monotonically
-/// advancing `partition_key_high_water` is persisted on wire (8 bytes).
+/// Updated only on root splits, persisting the tree's current root Partition
+/// Key on wire (8 bytes).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TreeManifest {
-    partition_key_high_water: PartitionKey,
+    root: PartitionKey,
 }
 
 impl TreeManifest {
-    /// Creates a Tree Manifest with the given Partition Key high-water mark.
-    ///
-    /// Because `PartitionKey` is strictly positive (`>= 1`), every value
-    /// covers the stable root `PartitionKey(1)`.
+    /// Creates a Tree Manifest pointing to `root`.
     #[must_use]
-    pub const fn new(partition_key_high_water: PartitionKey) -> Self {
-        Self {
-            partition_key_high_water,
-        }
+    pub const fn new(root: PartitionKey) -> Self {
+        Self { root }
     }
 
-    /// Returns the stable root Partition Key (`PartitionKey(1)`).
+    /// Returns the tree's current authoritative root Partition Key.
     #[must_use]
     pub const fn root(self) -> PartitionKey {
-        PartitionKey::ROOT
+        self.root
     }
 
-    /// Returns the greatest Partition Key reserved for the tree.
+    /// Decodes a canonical framed `TreeManifest` value directly from raw KV bytes.
+    pub(crate) fn decode_raw(bytes: bytes::Bytes) -> Result<Self> {
+        let mut decoder = Decoder::framed(ValueKind::TreeManifest, bytes)?;
+        let manifest = decode_tree_manifest(&mut decoder)?;
+        decoder.finish()?;
+        Ok(manifest)
+    }
+}
+
+/// The index-scoped monotonic Partition Key allocator high-water mark.
+///
+/// Persisted once per Logical Index at `0x01 / index_id / 0x06` (`u64 BE`,
+/// 9 bytes framed). Every allocated Partition Key is strictly `<= high_water`
+/// and never reused.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PartitionKeyAllocator {
+    high_water: PartitionKey,
+}
+
+impl PartitionKeyAllocator {
+    /// Creates an index-scoped Partition Key allocator at `high_water`.
     #[must_use]
-    pub const fn partition_key_high_water(self) -> PartitionKey {
-        self.partition_key_high_water
+    pub const fn new(high_water: PartitionKey) -> Self {
+        Self { high_water }
+    }
+
+    /// Returns the greatest Partition Key reserved across the Logical Index.
+    #[must_use]
+    pub const fn high_water(self) -> PartitionKey {
+        self.high_water
     }
 }
 
@@ -274,6 +295,12 @@ impl PartitionHeader {
         self.cache_epoch
     }
 
+    /// Returns whether this partition is the tree's active root (`parent_hint == None`).
+    #[must_use]
+    pub const fn is_root(self) -> bool {
+        self.parent_hint.is_none()
+    }
+
     /// Returns the advisory parent Partition Key (`None` for the tree root,
     /// `Some(hint)` for every non-root partition; may be stale after parent
     /// splits or merges and is always validated against the parent's `ChildEntry`).
@@ -331,32 +358,47 @@ impl PartitionHeader {
         Ok(self)
     }
 
-    /// Validates key-vs-header identity and self-transition invariants for
-    /// `partition`: `parent_hint` is `None` iff `partition == PartitionKey::ROOT`,
-    /// a partition never points `parent_hint` to itself, the root is never
-    /// `ReceivingSplit` or `Merging`, and no transition references `partition`
-    /// itself.
-    pub(crate) fn validate_for_partition(self, partition: PartitionKey) -> Result<()> {
-        if (partition == PartitionKey::ROOT) != self.parent_hint.is_none() {
-            return Err(corrupt());
+    /// Returns this Header with both its advisory `parent_hint` and inline
+    /// transition replaced, preserving `level` and all internal edit, graph,
+    /// and digest authority fields.
+    pub(crate) fn with_parent_hint_and_transition(
+        mut self,
+        parent_hint: Option<PartitionKey>,
+        transition: PartitionTransition,
+    ) -> Result<Self> {
+        validate_transition(transition)?;
+        if parent_hint.is_none() && transition != PartitionTransition::Ready {
+            return Err(Error::invalid_argument());
         }
+        self.parent_hint = parent_hint;
+        self.transition = transition;
+        Ok(self)
+    }
+
+    /// Validates key-vs-header identity and self-transition invariants for
+    /// `partition`: a partition never points `parent_hint` to itself, a root
+    /// (`parent_hint == None`) is always `Ready`, and no transition references
+    /// `partition` itself.
+    pub(crate) fn validate_for_partition(self, partition: PartitionKey) -> Result<()> {
         if self.parent_hint == Some(partition) {
             return Err(corrupt());
         }
+        if self.parent_hint.is_none() {
+            return if self.transition == PartitionTransition::Ready {
+                Ok(())
+            } else {
+                Err(corrupt())
+            };
+        }
         match self.transition {
-            PartitionTransition::Ready => {}
+            PartitionTransition::Ready | PartitionTransition::Merging => {}
             PartitionTransition::ReceivingSplit { source } => {
-                if partition == PartitionKey::ROOT || source == partition {
+                if source == partition {
                     return Err(corrupt());
                 }
             }
             PartitionTransition::DrainingSplit { left, right } => {
                 if left == partition || right == partition {
-                    return Err(corrupt());
-                }
-            }
-            PartitionTransition::Merging => {
-                if partition == PartitionKey::ROOT {
                     return Err(corrupt());
                 }
             }
@@ -451,32 +493,6 @@ impl PartitionHeader {
         .revalidated_internal()
     }
 
-    /// Promotes the root (`parent_hint == None`) in place by one level to a
-    /// `Ready` internal root holding exactly its two newly installed split
-    /// target Child Entries with homomorphic digest `child_digest`.
-    ///
-    /// Callers own the split-state precondition: a drained `DrainingSplit`
-    /// root at finalize, or a `Ready` level-1 root during an atomic leaf split.
-    pub(crate) fn promote_root(self, child_digest: [u8; 16]) -> Result<Self> {
-        if self.parent_hint.is_some() {
-            return Err(corrupt());
-        }
-        let level = self.level.checked_add(1).ok_or_else(corrupt)?;
-        let cache_epoch = self.cache_epoch.checked_add(1).ok_or_else(corrupt)?;
-        Self::new_internal(
-            level,
-            2,
-            cache_epoch,
-            None,
-            PartitionTransition::Ready,
-            2,
-            0,
-            0,
-            child_digest,
-        )
-        .map_err(|_| corrupt())
-    }
-
     /// Splits this view into its persisted `Header` value and, for a leaf,
     /// its Leaf Counter.
     #[must_use]
@@ -547,6 +563,12 @@ impl StoredHeader {
     #[must_use]
     pub const fn state(self) -> PartitionState {
         self.transition().state()
+    }
+
+    /// Returns whether this partition is the tree's active root (`parent_hint == None`).
+    #[must_use]
+    pub const fn is_root(self) -> bool {
+        self.parent_hint().is_none()
     }
 
     /// Returns the advisory parent Partition Key (`None` for the tree root).
@@ -998,12 +1020,26 @@ fn decode_partition_key_list<B: AsRef<[u8]>>(
 }
 
 pub(super) fn encode_tree_manifest(encoder: &mut Encoder, manifest: TreeManifest) {
-    encoder.u64(manifest.partition_key_high_water.get());
+    encoder.u64(manifest.root.get());
 }
 
 pub(super) fn decode_tree_manifest(decoder: &mut Decoder) -> Result<TreeManifest> {
+    let root = decoder.partition_key()?;
+    Ok(TreeManifest::new(root))
+}
+
+pub(super) fn encode_partition_key_allocator(
+    encoder: &mut Encoder,
+    allocator: PartitionKeyAllocator,
+) {
+    encoder.u64(allocator.high_water.get());
+}
+
+pub(super) fn decode_partition_key_allocator(
+    decoder: &mut Decoder,
+) -> Result<PartitionKeyAllocator> {
     let high_water = decoder.partition_key()?;
-    Ok(TreeManifest::new(high_water))
+    Ok(PartitionKeyAllocator::new(high_water))
 }
 
 pub(super) fn encode_partition_header(encoder: &mut Encoder, header: StoredHeader) -> Result<()> {

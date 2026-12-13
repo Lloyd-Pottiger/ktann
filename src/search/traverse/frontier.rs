@@ -4,8 +4,8 @@
 //! (and, under `RoutingMode::PartitionLocalHnsw`, fallback parent references) until
 //! each tree reaches its effective-leaf target. Per ADR 0019, incoming-edge
 //! uniqueness and cycle detection run fail-closed on partitions selected into
-//! the active frontier (roots, injected root-split targets, and promoted
-//! children) without scanning thousands of unvisited siblings.
+//! the active frontier (roots and promoted children) without scanning
+//! thousands of unvisited siblings.
 
 use std::cmp::{Ordering, Reverse};
 use std::collections::btree_map::Entry as BTreeEntry;
@@ -43,9 +43,9 @@ pub(super) const CREDIT_SCALE: u64 = 1_024;
 /// roots (`u128::isqrt`), where `denom = max(total, min_leaf, 1)` and
 /// `m = min(eligible, denom)`. Leaves meeting at least 95% of `denom` earn full
 /// `CREDIT_SCALE` credit so high-selectivity filters (such as 99% matches)
-/// finish in Wave 1 without spurious refill waves, while underfull leaves (such
-/// as 1-entry `ReceivingSplit` targets) stay damped by `min_leaf`. Any leaf
-/// with `eligible >= 1` earns at least `1` unit of credit.
+/// finish in Wave 1 without spurious refill waves, while sparse underfull
+/// leaves stay damped by `min_leaf`. Any leaf with `eligible >= 1` earns at
+/// least `1` unit of credit.
 pub(super) fn leaf_credit(eligible: usize, total: usize, min_leaf: u32) -> u64 {
     if eligible == 0 {
         return 0;
@@ -73,8 +73,8 @@ pub(super) fn leaf_credit(eligible: usize, total: usize, min_leaf: u32) -> u64 {
 ///
 /// `expected_level` is the persistent level the referencing edge established —
 /// `None` for a tree root — and the visited Header must agree. The active
-/// frontier contains only the selected beam for one wave. Roots and injected
-/// root-split targets bypass the beam.
+/// frontier contains only the selected beam for one wave; roots bypass the
+/// beam.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct FrontierEntry {
     pub(super) distance: f64,
@@ -126,18 +126,12 @@ impl PartialEq for FrontierEntry {
 
 impl Eq for FrontierEntry {}
 
-/// Kind of next deterministic visit batch filled by [`Frontier::next_batch`].
+/// One batch of funded frontier entries selected by [`Frontier::next_batch`].
 #[derive(Clone, Copy)]
-pub(super) enum BatchKind {
-    /// One or more guaranteed-funded tree roots whose headers and
-    /// `Ready` bodies can be batched together.
-    Roots,
-    /// Funded non-root partitions (including `PartitionLocalHnsw` internals and
-    /// leaves) whose headers are batched in one `batch_get_raw`.
-    ///
-    /// `allow_early_stop` is `true` only for promoted `EffectiveLeaves` waves
-    /// (never for mandatory root-split targets or `TopB` beams).
-    Beam { allow_early_stop: bool },
+pub(super) struct BatchKind {
+    /// `true` only for promoted `EffectiveLeaves` waves (never for roots or
+    /// `TopB` beams).
+    pub(super) allow_early_stop: bool,
 }
 
 /// An HNSW-routed internal parent retained for lazy Exact fallback when
@@ -167,33 +161,33 @@ pub(super) struct Frontier {
     /// Descending-sorted active frontier (nearest/smallest entry at the back for
     /// O(1) `.last()` / `.pop()` with zero heap sifting).
     frontier: Vec<FrontierEntry>,
-    /// Count of injected root-split targets currently at the back of `frontier`.
-    /// Mandatory targets are never early-stopped by `EffectiveLeaves`.
-    mandatory_root_targets: usize,
     /// Pending children grouped by `(level, tree)` for either top-B or
     /// filtered effective-leaf promotion.
     pending: PendingLevels,
-    /// Every `(tree, partition)` admitted into the active frontier: roots,
-    /// injected root-split targets, and promoted children. A second incoming
-    /// edge to any admitted partition (or a cycle back to an ancestor) is
-    /// `Corruption`.
+    /// Every `(tree, partition)` admitted into the active frontier: roots and
+    /// promoted children. A second incoming edge to any admitted partition (or
+    /// a cycle back to an ancestor) is `Corruption`.
     referenced: HashSet<(u32, PartitionKey)>,
     /// Query-owned reusable native HNSW scratch shared across internal visits.
     workspace: QueryWorkspace,
 }
 
 impl Frontier {
-    /// Seeds the frontier with every eligible tree's root (`PartitionKey::ROOT`)
-    /// in descending order so tree `0` pops first in O(1).
-    pub(super) fn seed(trees: &[TreeKey], max_internal: u32) -> Result<Self> {
+    /// Seeds the frontier with every eligible tree's authoritative root
+    /// (`roots[i]`) in descending order so tree `0` pops first in O(1).
+    pub(super) fn seed(
+        trees: &[TreeKey],
+        roots: &[PartitionKey],
+        max_internal: u32,
+    ) -> Result<Self> {
+        debug_assert_eq!(trees.len(), roots.len());
         let mut frontier = Vec::new();
         frontier
             .try_reserve_exact(trees.len())
             .map_err(|_| limit())?;
         let mut referenced = HashSet::new();
         referenced.try_reserve(trees.len()).map_err(|_| limit())?;
-        let root = PartitionKey::ROOT;
-        for ordinal in (0..trees.len()).rev() {
+        for (ordinal, &root) in roots.iter().enumerate().rev() {
             let ordinal =
                 u32::try_from(ordinal).map_err(|_| Error::new(ErrorKind::LimitExceeded))?;
             // Tree ordinals are unique within one enumeration, so the root
@@ -208,7 +202,6 @@ impl Frontier {
         }
         Ok(Self {
             frontier,
-            mandatory_root_targets: 0,
             pending: PendingLevels::top_b(max_internal),
             referenced,
             workspace: QueryWorkspace::default(),
@@ -228,11 +221,9 @@ impl Frontier {
 
     /// Selects the next funded batch in deterministic order into `out`.
     ///
-    /// All non-root entries (both leaves and internal partitions, including
-    /// `PartitionLocalHnsw` internals) coalesce into [`BatchKind::Beam`] so
-    /// their snapshot Headers are read in one `batch_get_raw`. Consecutive
-    /// guaranteed-funded roots (`1..=max(1, remaining / 3)`) coalesce into
-    /// [`BatchKind::Roots`].
+    /// Roots and non-root partitions (both leaves and internals, including
+    /// `PartitionLocalHnsw` internals) coalesce into one unified metadata wave
+    /// bounded by `min(PARTITION_METADATA_BATCH, remaining)`.
     pub(super) fn next_batch(
         &mut self,
         remaining: u32,
@@ -248,47 +239,19 @@ impl Frontier {
         let Some(&first) = self.frontier.last() else {
             return Ok(None);
         };
-        if first.is_root() {
-            let max_roots = ((remaining / 3) as usize).clamp(1, super::PARTITION_METADATA_BATCH);
-            let count = self
-                .frontier
-                .iter()
-                .rev()
-                .take(max_roots)
-                .take_while(|entry| entry.is_root())
-                .count();
-            self.drain_tail(count, out);
-            return Ok(Some(BatchKind::Roots));
-        }
-
-        let is_mandatory = self.mandatory_root_targets > 0;
-        let limit = super::PARTITION_METADATA_BATCH
-            .min(remaining as usize)
-            .min(if is_mandatory {
-                self.mandatory_root_targets
-            } else {
-                usize::MAX
-            });
+        let is_root = first.is_root();
+        let limit = super::PARTITION_METADATA_BATCH.min(remaining as usize);
         let count = self
             .frontier
             .iter()
             .rev()
             .take(limit)
-            .take_while(|entry| !entry.is_root())
+            .take_while(|entry| entry.is_root() == is_root)
             .count();
         self.drain_tail(count, out);
-        if is_mandatory {
-            self.mandatory_root_targets -= count;
-        }
-        Ok(Some(BatchKind::Beam {
-            allow_early_stop: !is_mandatory && self.pending.retains_branches(),
+        Ok(Some(BatchKind {
+            allow_early_stop: !is_root && self.pending.retains_branches(),
         }))
-    }
-
-    /// Pushes unconsumed trailing roots from a `RootBatch` back onto `frontier`
-    /// in descending order before a `DrainingSplit` root injects its targets.
-    pub(super) fn requeue_roots(&mut self, remaining_roots: &[FrontierEntry]) {
-        self.frontier.extend(remaining_roots.iter().rev().copied());
     }
 
     /// Includes selected children and deferred HNSW fallback parents not yet
@@ -342,16 +305,7 @@ impl Frontier {
     pub(super) fn record_effective_leaf(&mut self, tree: u32, credit: u64) {
         self.pending.record_effective_leaf(tree, credit);
         if self.pending.is_tree_satisfied(tree) {
-            let non_mandatory = self
-                .frontier
-                .len()
-                .saturating_sub(self.mandatory_root_targets);
-            let mut idx = 0;
-            self.frontier.retain(|entry| {
-                let keep = idx >= non_mandatory || entry.tree != tree;
-                idx += 1;
-                keep
-            });
+            self.frontier.retain(|entry| entry.tree != tree);
         }
     }
 
@@ -360,15 +314,6 @@ impl Frontier {
     /// owning tree still needs more effective leaves.
     pub(super) fn take_needed_fallback_parents(&mut self) -> Vec<HnswFallbackParent> {
         self.pending.take_needed_fallback_parents()
-    }
-
-    /// Checks unique incoming edges and reserves retained identity storage.
-    fn reference(&mut self, tree: u32, partition: PartitionKey) -> Result<()> {
-        self.referenced.try_reserve(1).map_err(|_| limit())?;
-        if !self.referenced.insert((tree, partition)) {
-            return Err(Error::new(ErrorKind::Corruption));
-        }
-        Ok(())
     }
 
     pub(super) fn total_retained_bytes(
@@ -395,31 +340,6 @@ impl Frontier {
         {
             return Err(limit());
         }
-        Ok(())
-    }
-
-    /// Injects a root-split target into the frontier, bypassing the beam.
-    pub(super) fn inject(&mut self, tree: u32, partition: PartitionKey, level: u32) -> Result<()> {
-        let expected_level =
-            NonZeroU32::new(level).ok_or_else(|| Error::new(ErrorKind::Corruption))?;
-        // A split target is exclusively referenced by the root transition
-        // state before exposure; any second reference is Corruption.
-        self.reference(tree, partition)?;
-        self.frontier.try_reserve(1).map_err(|_| limit())?;
-        self.frontier.push(FrontierEntry {
-            distance: 0.0,
-            partition,
-            tree,
-            expected_level: Some(expected_level),
-        });
-        // Restore descending order at the tail in O(1): injected targets belong
-        // strictly ahead of all remaining roots (`tree < next_root_tree`).
-        let mut idx = self.frontier.len() - 1;
-        while idx > 0 && self.frontier[idx - 1] < self.frontier[idx] {
-            self.frontier.swap(idx - 1, idx);
-            idx -= 1;
-        }
-        self.mandatory_root_targets += 1;
         Ok(())
     }
 
@@ -1546,7 +1466,7 @@ mod tests {
 
     #[test]
     fn bounded_merge_matches_full_exposure_without_full_beam_allocation() {
-        let mut state = Frontier::seed(&[], 16_384).unwrap();
+        let mut state = Frontier::seed(&[], &[], 16_384).unwrap();
         // A very wide request over many tiny trees must grow with actual entries.
         for tree in 0..4096 {
             let cap = state.pending.cap_for(1, 16_384, 16_384);
@@ -1582,7 +1502,7 @@ mod tests {
         );
 
         for width in [1, 4, 17, 128] {
-            let mut state = Frontier::seed(&[], 16_384).unwrap();
+            let mut state = Frontier::seed(&[], &[], 16_384).unwrap();
             let mut all = Vec::new();
             // Deliberately interleave parents and ties; the independent oracle
             // materializes every candidate and sorts once after full exposure.

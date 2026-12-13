@@ -163,9 +163,9 @@ cut into primitives, artifacts, and units.
      build saves one barrier and a full pass over all ID/frame references.
    - *Trees*: each tree groups internal levels bottom-up by recursive balanced
      K-means, builds partition-local HNSW graphs under `graph_memory_bytes`,
-     and emits `TreeManifest` and internal partition keys (`Header` with exact
-     `parent_hint`, `ChildEntry`, and graph records; no `State` or
-     steady-state `Centroid` keys) in sorted batches of at most `64`
+     and emits `TreeManifest` (pointing to `PartitionKey(1)`) and internal
+     partition keys (`Header` with exact `parent_hint`, `ChildEntry`, and graph
+     records) in sorted batches of at most `64`
      partitions. One plan holds at most `G = max(2 *
      max_internal_partition_entries, memory_bytes / 4 / (4 * dim + 64))` leaf
      centroids. A heavy tree with more leaves groups its Coarse Shards by
@@ -273,9 +273,11 @@ The rules that fix unit boundaries and key ownership:
    leaves. Group `g` reserves level-2 keys
    `[L + 2 + sum(L_g' : g' < g), L + 1 + sum(L_g' : g' <= g)]` (a level-2 node
    has at least one child, so `L_g` always suffices); `TreeTop(h)` allocates
-   levels `>= 3` from `2L + 2` and writes `ROOT` and the `TreeManifest`, whose
-   `high_water` is the largest allocated key. Unused reserved keys are valid
-   gaps.
+   `TreeTop(h)` allocates levels `>= 3` from `2L + 2` and writes `PartitionKey(1)`
+   as root and the `TreeManifest` (recording `root = PartitionKey(1)`), while
+   its Unit Receipt reports the tree's `high_water` (largest allocated key) so
+   publication initializes the index-wide `PartitionKeyAllocator`. Unused
+   reserved keys are valid gaps.
 6. **Unit IDs** are dense in this order: `Records(b)`, `HeavyTree(h)`,
    `Level2Plan(h, g)`, `LightTrees(d)`, `TreeTop(h)`, `Leaves(d)`,
    `Level2Emit(h, g)`, each ascending by its indices, omitting empty buckets
@@ -359,7 +361,9 @@ Failures of 1–2 return `InvalidArgument` (the driver can re-run units or
 supply the right set); failures of 3–5 return `Corruption`. Neither is
 persisted, and the build stays `Loading`. On success, one transaction
 update-protects the Manifest and `BuildState`, re-checks epoch, digest, and
-failure, flips the manifest to `Active`, and deletes `BuildState`. A repeated
+failure, initializes `PartitionKeyAllocator` to the maximum allocated
+`PartitionKey` across all receipts (or `1` for an empty build), flips the
+manifest to `Active`, and deletes `BuildState`. A repeated
 or concurrent publication returns the same `Active` identity. Publication
 never re-reads serving data; [`Index::verify`](runtime-operations.md#6-verification)
 audits persistent invariants offline.

@@ -649,10 +649,10 @@ impl Driver {
                 .await
                 .unwrap_or_else(|failure| panic!("step {n}: list partitions: {failure}"))
                 .into_iter()
-                .filter(|(_, partition, header)| match header.state() {
+                .filter(|(_, _partition, header)| match header.state() {
                     PartitionState::Ready => {
                         header.entry_count() > config.max_partition_entries(header.level())
-                            || (partition.get() != 1
+                            || (header.parent_hint().is_some()
                                 && header.entry_count()
                                     < config.min_partition_entries(header.level()))
                     }

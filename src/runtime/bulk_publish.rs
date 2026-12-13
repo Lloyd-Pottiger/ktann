@@ -15,7 +15,9 @@ use crate::observe::labels::Operation;
 use crate::storage::ReadLogicalTxn;
 use crate::storage::backend::{Backend, ReadTxn};
 use crate::storage::keys::LogicalKey;
-use crate::storage::values::{BuildDescriptor, IndexLifecycle, IndexManifest, PersistentValue};
+use crate::storage::values::{
+    BuildDescriptor, IndexLifecycle, IndexManifest, PartitionKeyAllocator, PersistentValue,
+};
 
 use super::bulk_worker::{
     self, BuildView, BulkContext, UnknownCommit, corrupt, retry_ctx_write, retry_read,
@@ -81,6 +83,13 @@ pub(crate) async fn publish_receipts<B: Backend>(
                 return Err(Error::new(ErrorKind::BulkBuildSuperseded));
             }
             txn.delete(LogicalKey::BuildState(id)).await?;
+            txn.put(
+                LogicalKey::PartitionKeyAllocator(id),
+                PersistentValue::PartitionKeyAllocator(PartitionKeyAllocator::new(
+                    totals.max_partition_key,
+                )),
+            )
+            .await?;
             txn.put(
                 LogicalKey::Manifest(id),
                 PersistentValue::IndexManifest(Box::new(active_ref.clone())),

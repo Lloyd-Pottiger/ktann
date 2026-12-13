@@ -94,7 +94,6 @@ pub(crate) type StepResult = Result<StepOutcome>;
 /// internal parent.
 pub(super) fn parent_crossed_actionable(
     config: &IndexConfig,
-    parent: PartitionKey,
     before: PartitionHeader,
     after: PartitionHeader,
 ) -> bool {
@@ -103,10 +102,16 @@ pub(super) fn parent_crossed_actionable(
     }
     let max = config.max_partition_entries(after.level());
     let crossed_max = before.entry_count() <= max && after.entry_count() > max;
-    let crossed_other = !maintenance_hints::is_actionable(config, parent, before)
-        && maintenance_hints::is_actionable(config, parent, after);
+    let crossed_other = !maintenance_hints::is_actionable(config, before)
+        && maintenance_hints::is_actionable(config, after);
     crossed_max || crossed_other
 }
+
+/// Committed target Headers and optional parent transition from a finished split.
+pub(super) type FinalizedSplitHeaders = (
+    [PartitionHeader; 2],
+    Option<(PartitionKey, PartitionHeader, PartitionHeader)>,
+);
 
 /// Selects post-split follow-up partitions whose committed Headers are
 /// immediately actionable (and for `parent`, only on an actionable boundary
@@ -116,23 +121,21 @@ pub(super) fn split_followups(
     config: &IndexConfig,
     left: PartitionKey,
     right: PartitionKey,
-    finalized: Option<(
-        [PartitionHeader; 2],
-        (PartitionKey, PartitionHeader, PartitionHeader),
-    )>,
+    finalized: Option<FinalizedSplitHeaders>,
 ) -> Vec<PartitionKey> {
-    let Some(([left_header, right_header], (parent, parent_before, parent_after))) = finalized
-    else {
+    let Some(([left_header, right_header], updated_parent)) = finalized else {
         return vec![left, right];
     };
     let mut out = Vec::with_capacity(3);
-    if maintenance_hints::is_actionable(config, left, left_header) {
+    if maintenance_hints::is_actionable(config, left_header) {
         out.push(left);
     }
-    if maintenance_hints::is_actionable(config, right, right_header) {
+    if maintenance_hints::is_actionable(config, right_header) {
         out.push(right);
     }
-    if parent_crossed_actionable(config, parent, parent_before, parent_after) {
+    if let Some((parent, parent_before, parent_after)) = updated_parent
+        && parent_crossed_actionable(config, parent_before, parent_after)
+    {
         out.push(parent);
     }
     out
@@ -205,7 +208,7 @@ pub(crate) async fn preflight<'b, 'm, B: Backend>(
         let hint_present = maintenance_hints::exists(&mut txn, index, tree_key, partition).await?;
         return Ok(Preflight::Stale { hint_present });
     };
-    let Some(action) = maintenance_hints::classify(manifest.config(), partition, header) else {
+    let Some(action) = maintenance_hints::classify(manifest.config(), header) else {
         let hint_present = maintenance_hints::exists(&mut txn, index, tree_key, partition).await?;
         return Ok(Preflight::Stale { hint_present });
     };
@@ -288,29 +291,27 @@ mod tests {
         count: u32,
         transition: PartitionTransition,
     ) -> PartitionHeader {
-        let parent_hint = (partition != PartitionKey::ROOT).then_some(PartitionKey::ROOT);
+        let parent_hint =
+            (partition != PartitionKey::INITIAL_ROOT).then_some(PartitionKey::INITIAL_ROOT);
         PartitionHeader::new(1, count, 0, parent_hint, transition).expect("header")
     }
 
     #[test]
     fn eligibility_excludes_stable_non_actionable_partitions() {
         let config = config();
-        let root = PartitionKey::ROOT;
+        let root = PartitionKey::INITIAL_ROOT;
         let child = PartitionKey::new(2).expect("child");
 
         assert!(!maintenance_hints::is_actionable(
             &config,
-            root,
             header(root, 0, PartitionTransition::Ready)
         ));
         assert!(!maintenance_hints::is_actionable(
             &config,
-            root,
             header(root, 8, PartitionTransition::Ready)
         ));
         assert!(!maintenance_hints::is_actionable(
             &config,
-            child,
             header(
                 child,
                 9,
@@ -326,8 +327,7 @@ mod tests {
             .unwrap()
             .with_internal_partition_entries(8, 16)
             .unwrap();
-        let root = PartitionKey::ROOT;
-        let child = PartitionKey::new(2).unwrap();
+        let root = PartitionKey::INITIAL_ROOT;
         for (level, minimum, maximum) in [(1, 2, 4), (2, 8, 16), (4, 8, 16)] {
             for (count, expected) in [
                 (minimum - 1, Some(FixupKind::Merge)),
@@ -341,12 +341,9 @@ mod tests {
                 let root_header =
                     PartitionHeader::new(level, count, 0, None, PartitionTransition::Ready)
                         .unwrap();
+                assert_eq!(maintenance_hints::classify(&config, child_header), expected);
                 assert_eq!(
-                    maintenance_hints::classify(&config, child, child_header),
-                    expected
-                );
-                assert_eq!(
-                    maintenance_hints::classify(&config, root, root_header),
+                    maintenance_hints::classify(&config, root_header),
                     if expected == Some(FixupKind::Merge) {
                         None
                     } else {
@@ -370,7 +367,6 @@ mod tests {
         ] {
             assert!(maintenance_hints::is_actionable(
                 &config,
-                child,
                 header(child, 4, transition)
             ));
         }
@@ -379,42 +375,32 @@ mod tests {
     #[test]
     fn parent_followup_fires_only_on_actionable_boundary_crossing() {
         let config = config();
-        let parent = PartitionKey::new(2).unwrap();
-        let root = PartitionKey::ROOT;
+        let root = PartitionKey::INITIAL_ROOT;
         let internal = |count: u32| {
             PartitionHeader::new(2, count, 1, Some(root), PartitionTransition::Ready).unwrap()
         };
         // Crossing <= max -> > max offers parent once.
         assert!(parent_crossed_actionable(
             &config,
-            parent,
             internal(8),
             internal(10)
         ));
         // Already oversized (> max -> > max) does NOT re-offer parent (no stampede).
         assert!(!parent_crossed_actionable(
             &config,
-            parent,
             internal(9),
             internal(11)
         ));
         assert!(!parent_crossed_actionable(
             &config,
-            parent,
             internal(10),
             internal(9)
         ));
         // Crossing >= min -> < min on finalize offers non-root parent to merge.
-        assert!(parent_crossed_actionable(
-            &config,
-            parent,
-            internal(2),
-            internal(1)
-        ));
+        assert!(parent_crossed_actionable(&config, internal(2), internal(1)));
         // Already undersized does not re-offer.
         assert!(!parent_crossed_actionable(
             &config,
-            parent,
             internal(1),
             internal(0)
         ));

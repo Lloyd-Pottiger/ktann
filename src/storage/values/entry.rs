@@ -72,15 +72,6 @@ impl ChildEntry {
     }
 }
 
-impl PartitionCentroid {
-    /// Returns the unframed `PartitionCentroid` payload slice inside a `ValueCodec`-encoded `PartitionCentroid`.
-    pub(crate) fn encoded_payload_slice(encoded: &[u8]) -> Result<&[u8]> {
-        encoded
-            .strip_prefix(&[super::TAG_PARTITION_CENTROID])
-            .ok_or_else(corrupt)
-    }
-}
-
 impl fmt::Debug for ChildEntry {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
@@ -384,24 +375,18 @@ mod tests {
         }
 
         let c = PartitionCentroid::with_dispersion(&[1.0, 2.0, 3.0, 4.0], 0.25).unwrap();
-        let enc_c = codec
-            .encode(&PersistentValue::PartitionCentroid(c.clone()))
-            .unwrap();
         let enc_child = codec
             .encode(&PersistentValue::ChildEntry(ChildEntry::from_centroid(c)))
             .unwrap();
         assert_eq!(
-            PartitionCentroid::encoded_payload_slice(&enc_c).unwrap(),
-            ChildEntry::encoded_centroid_slice(&enc_child, 4).unwrap()
+            ChildEntry::encoded_centroid_slice(&enc_child, 4).unwrap(),
+            &enc_child[1..]
         );
+        // Wrong tag byte fails closed as Corruption.
+        let mut wrong_tag = enc_child.clone();
+        wrong_tag[0] = 0x08;
         assert_eq!(
-            PartitionCentroid::encoded_payload_slice(&enc_child)
-                .unwrap_err()
-                .kind(),
-            ErrorKind::Corruption
-        );
-        assert_eq!(
-            ChildEntry::encoded_centroid_slice(&enc_c, 4)
+            ChildEntry::encoded_centroid_slice(&wrong_tag, 4)
                 .unwrap_err()
                 .kind(),
             ErrorKind::Corruption

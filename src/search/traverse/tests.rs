@@ -408,41 +408,6 @@ impl Fixture {
         self.entry(tree, leaf, rid, x, [dist, 0.0]);
     }
 
-    /// Installs a level-1 `DrainingSplit` root and two `ReceivingSplit` targets (pk 2 and 3).
-    fn draining_root(
-        &mut self,
-        tree: &TreeKey,
-        root_entry: Option<(&str, i64, f32)>,
-        targets: [(&str, i64, f32); 2],
-    ) {
-        self.header_transition(
-            tree,
-            1,
-            1,
-            u32::from(root_entry.is_some()),
-            0,
-            PartitionTransition::DrainingSplit {
-                left: pk(2),
-                right: pk(3),
-            },
-        );
-        if let Some((rid, val, dist)) = root_entry {
-            self.entry(tree, 1, rid, val, [dist, 0.0]);
-        }
-        for (offset, (rid, val, dist)) in targets.into_iter().enumerate() {
-            let leaf = 2 + offset as u64;
-            self.header_transition(
-                tree,
-                leaf,
-                1,
-                1,
-                0,
-                PartitionTransition::ReceivingSplit { source: pk(1) },
-            );
-            self.entry(tree, leaf, rid, val, [dist, 0.0]);
-        }
-    }
-
     /// Builds and persists a local-HNSW descriptor and chunks for a `Ready` internal partition.
     fn persist_local_graph(
         &mut self,
@@ -694,9 +659,11 @@ impl<'a> Query<'a> {
         let mut txn = ReadLogicalTxn::for_index(mock, self.manifest);
         let execution = RoutingExecution::for_tests(self.working_bytes);
         let mut coop = CoopBudget::new();
+        let roots = vec![pk(1); self.trees.len()];
         let req = TraversalRequest {
             routing: &QUERY,
             trees: self.trees,
+            roots: &roots,
             predicates: &self.predicates,
             prefetched_root_header: self.prefetched_root,
             budgets: budgets(self.visits),
@@ -865,23 +832,55 @@ async fn mixed_depth_graph_prefetch_preserves_routing_budgets_and_admission() {
                 assert_eq!(candidate_ids(&out), expected_ids);
             }
 
-            // Working-resource admission at the mixed frontier (leaf before internal):
-            // leaf visits before the internal partition trips `routing_working_bytes = 1`.
-            let cache = g.cache(mode, warm).await;
+            // Working-resource admission at a mixed root frontier (tree A root
+            // leaf before tree B root internal): leaf visits before the internal
+            // partition trips `routing_working_bytes = 1`.
+            let mut mixed = Fixture::local_graph();
+            let ma = mixed.tree(0);
+            let mb = mixed.tree(1);
+            mixed.header(&ma, 1, 1, 1, PartitionState::Ready);
+            mixed.entry(&ma, 1, "a", 0, [0.0, 0.0]);
+            mixed.header(&mb, 1, 2, GRAPH_MIN_NODES, PartitionState::Ready);
+            let mut children = Vec::with_capacity(GRAPH_MIN_NODES as usize);
+            children.push((pk(2), ChildEntry::new(vec![1.0, 0.0])));
+            mixed.child(&mb, 1, 2, [1.0, 0.0]);
+            for extra in 1..u64::from(GRAPH_MIN_NODES) {
+                let sib_pk = 100 + extra;
+                let sib_dist = 1_000.0 + extra as f32;
+                children.push((pk(sib_pk), ChildEntry::new(vec![sib_dist, 0.0])));
+                mixed.child(&mb, 1, sib_pk, [sib_dist, 0.0]);
+            }
+            mixed.persist_local_graph(&mb, 1, 2, &children);
+            mixed.header(&mb, 2, 1, 1, PartitionState::Ready);
+            mixed.entry(&mb, 2, "b", 0, [1.0, 0.0]);
+            let mixed_trees = [ma, mb];
+            let cache = PartitionCache::new(DEFAULT_CACHE_BYTES);
+            if warm {
+                mixed
+                    .query(&mixed_trees[1..], 10, 1)
+                    .mode(mode)
+                    .ef_search(32)
+                    .cache(&cache)
+                    .working_bytes(16 << 20)
+                    .run()
+                    .await
+                    .0
+                    .unwrap();
+            }
             let tight = RoutingExecution::for_tests(1);
             let mut state = Traversal::seed(
-                &[],
+                &mixed_trees,
+                &[pk(1), pk(1)],
                 16_384,
                 super::super::candidates::GlobalCandidatePool::new(10, 8).unwrap(),
                 None,
             )
             .unwrap();
-            for (tree, level) in [(0, 1), (1, 2)] {
-                state.frontier.inject(tree, pk(2), level).unwrap();
-            }
+            let roots = vec![pk(1); mixed_trees.len()];
             let req = TraversalRequest {
                 routing: &QUERY,
-                trees: &g.trees,
+                trees: &mixed_trees,
+                roots: &roots,
                 predicates: &TreePredicates::None,
                 prefetched_root_header: None,
                 budgets: budgets(10),
@@ -895,17 +894,15 @@ async fn mixed_depth_graph_prefetch_preserves_routing_budgets_and_admission() {
             let ctx = VisitContext {
                 input_bytes: 0,
                 execution: &tight,
-                manifest: &g.fixture.manifest,
+                manifest: &mixed.manifest,
                 cache: &cache,
-                kernel: g.fixture.kernel.metric_kernel(),
+                kernel: mixed.kernel.metric_kernel(),
                 query: &query,
                 routing_query: &routing_query,
                 request: req,
             };
-            let mut txn = ReadLogicalTxn::for_index(
-                MockReadTxn::new(g.fixture.items.clone()),
-                &g.fixture.manifest,
-            );
+            let mut txn =
+                ReadLogicalTxn::for_index(MockReadTxn::new(mixed.items.clone()), &mixed.manifest);
             let mut coop = CoopBudget::new();
             assert_eq!(
                 state
@@ -1187,38 +1184,21 @@ async fn multi_tree_root_batching_coalesces_scans_and_respects_draining_budget()
     assert_eq!(raw.batch_scan_sizes, vec![16]);
     assert_eq!(raw.scans, 16);
 
-    // 2. Funded root batching `min(roots, remaining / 3)`: trees A & B are DrainingSplit
-    //    (3 visits each), tree C is missing its Header (corrupt). Budget=6 funds only A & B.
-    let mut drain = Fixture::graphless();
-    let (a, b, c) = (drain.tree(1), drain.tree(2), drain.tree(3));
-    drain.draining_root(
-        &a,
-        Some(("a1", 100, 1.0)),
-        [("a2", 100, 2.0), ("a3", 100, 3.0)],
-    );
-    drain.draining_root(
-        &b,
-        Some(("b1", 100, 4.0)),
-        [("b2", 100, 5.0), ("b3", 100, 6.0)],
-    );
-    let pred = drain.eq_x(100);
-    let (out, raw) = drain
-        .query(&[a, b, c], 6, LEAF_BEAM)
-        .pred(&pred)
-        .run()
-        .await;
+    // 2. Funded root batching respects exact remaining budget without touching
+    //    unfunded corrupt trailing trees.
+    let mut partial = Fixture::graphless();
+    let (a, b, c) = (partial.tree(1), partial.tree(2), partial.tree(3));
+    partial.header(&a, 1, 1, 1, PartitionState::Ready);
+    partial.entry(&a, 1, "a1", 100, [1.0, 0.0]);
+    partial.header(&b, 1, 1, 1, PartitionState::Ready);
+    partial.entry(&b, 1, "b1", 100, [2.0, 0.0]);
+    let (out, raw) = partial.query(&[a, b, c], 2, LEAF_BEAM).run().await;
     let out = out.expect("funded roots never read unfunded corrupt tree C");
-    assert_eq!(out.visited_partitions(), 6);
+    assert_eq!(out.visited_partitions(), 2);
     assert!(out.partition_budget_exhausted());
-    assert_eq!(
-        candidate_ids(&out),
-        vec![b"a1".as_slice(), b"a2", b"a3", b"b1", b"b2", b"b3"]
-    );
-    assert_eq!(
-        raw.gets, 0,
-        "inline DrainingSplit transition needs zero extra single gets"
-    );
-    assert!(!raw.batch_sizes.is_empty());
+    assert_eq!(candidate_ids(&out), vec![b"a1".as_slice(), b"b1"]);
+    assert_eq!(raw.gets, 0);
+    assert_eq!(raw.batch_sizes, vec![4]);
 }
 
 #[tokio::test]
@@ -1733,23 +1713,6 @@ async fn effective_leaves_allowance_refill_and_parent_resumption() {
             assert!(limited.partition_budget_exhausted());
         }
     }
-}
-
-#[tokio::test]
-async fn effective_leaf_target_does_not_skip_root_split_targets() {
-    let mut f = Fixture::graphless();
-    let tree = f.tree(1);
-    f.draining_root(&tree, None, [("r2", 100, 2.0), ("r3", 100, 3.0)]);
-    let trees = [tree];
-
-    let full = f.filtered(&trees, 10, 1).await.unwrap();
-    assert_eq!(full.candidates().len(), 2);
-    assert_eq!(full.visited_partitions(), 3);
-    assert!(!full.partition_budget_exhausted());
-
-    let limited = f.filtered(&trees, 2, 1).await.unwrap();
-    assert_eq!(limited.candidates().len(), 1);
-    assert!(limited.partition_budget_exhausted());
 }
 
 #[tokio::test]

@@ -106,7 +106,12 @@ impl Cluster {
                 .unwrap();
             for item in page.items() {
                 let key = keys::decode_key(types, item.key()).unwrap();
-                if !matches!(key, LogicalKey::Manifest(_) | LogicalKey::BuildState(_)) {
+                if !matches!(
+                    key,
+                    LogicalKey::Manifest(_)
+                        | LogicalKey::BuildState(_)
+                        | LogicalKey::PartitionKeyAllocator(_)
+                ) {
                     out.push((item.key().clone(), item.value().clone()));
                 }
             }

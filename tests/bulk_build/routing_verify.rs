@@ -9,8 +9,7 @@ use ktann::storage::ReadLogicalTxn;
 use ktann::storage::backend::{Backend, ReadOps, ScanLimits, WriteTxn};
 use ktann::storage::keys::{self, LogicalKey, TreeKey};
 use ktann::storage::values::{
-    ChildEntry, GRAPH_MIN_NODES, GraphChunk, PartitionCentroid, PersistentValue, StoredHeader,
-    ValueCodec,
+    ChildEntry, GRAPH_MIN_NODES, GraphChunk, PersistentValue, StoredHeader, ValueCodec,
 };
 use ktann_memory::MemoryBackend;
 
@@ -58,7 +57,6 @@ async fn every_graph_partition_is_audited_even_after_warming_search() {
     assert!(page.next_start().is_none());
     let mut descriptors = Vec::new();
     let mut chunks = Vec::new();
-    let mut centroids = Vec::new();
     let mut children = Vec::new();
     let mut actual_parent = std::collections::BTreeMap::new();
     let mut header_parent_hints = std::collections::BTreeMap::new();
@@ -80,7 +78,6 @@ async fn every_graph_partition_is_audited_even_after_warming_search() {
                 );
                 children.push((partition, item.clone()));
             }
-            LogicalKey::Centroid { partition, .. } => centroids.push((partition, item.clone())),
             LogicalKey::Header { partition, .. } => {
                 if let PersistentValue::PartitionHeader(h) =
                     codec.decode(&key, item.value().clone()).unwrap()
@@ -102,10 +99,6 @@ async fn every_graph_partition_is_audited_even_after_warming_search() {
     assert!(
         descriptors.len() > 2,
         "exercise more than two graph parents"
-    );
-    assert!(
-        centroids.is_empty(),
-        "Bulk Build must never persist steady-state LogicalKey::Centroid keys"
     );
     // Verify exact advisory `parent_hint` across all 3 levels (covering the 3-level `lpar` path).
     let root = PartitionKey::new(1).unwrap();
@@ -238,22 +231,15 @@ async fn every_graph_partition_is_audited_even_after_warming_search() {
                 .any(|i| i.kind == VerifyIssueKind::Membership)
     );
     replace(&memory, child.key().clone(), Some(child.value().clone())).await;
-    // Injecting a stray LogicalKey::Centroid on a Ready partition must be caught
-    // as Reachability because Centroid keys exist only while ReceivingSplit.
-    let stray_centroid_key = Bytes::from(keys::centroid_key(
-        index.logical_index_id(),
-        &tree,
-        leaf.unwrap(),
-    ));
-    let stray_centroid = codec
-        .encode(&PersistentValue::PartitionCentroid(
-            PartitionCentroid::new(&[900.0; 3]).unwrap(),
-        ))
-        .unwrap();
+    // Injecting a removed legacy subkind `0x08` (`Centroid`) key must fail
+    // closed as `InvalidEncoding`.
+    let mut legacy_centroid_key = keys::header_key(index.logical_index_id(), &tree, leaf.unwrap());
+    *legacy_centroid_key.last_mut().unwrap() = 0x08;
+    let legacy_centroid_key = Bytes::from(legacy_centroid_key);
     replace(
         &memory,
-        stray_centroid_key.clone(),
-        Some(Bytes::from(stray_centroid)),
+        legacy_centroid_key.clone(),
+        Some(Bytes::from_static(b"\x08")),
     )
     .await;
     let report = index.verify(VerifyOptions::default()).await.unwrap();
@@ -262,9 +248,9 @@ async fn every_graph_partition_is_audited_even_after_warming_search() {
             && report
                 .issues
                 .iter()
-                .any(|i| i.kind == VerifyIssueKind::Reachability)
+                .any(|i| i.kind == VerifyIssueKind::InvalidEncoding)
     );
-    replace(&memory, stray_centroid_key, None).await;
+    replace(&memory, legacy_centroid_key, None).await;
     // A structurally valid, binding-valid, checksum-valid graph with unreachable
     // layer-0 nodes (whose full reachability DFS is deferred on cold search under
     // ADR 0019) must still be caught by `Index::verify`.

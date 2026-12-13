@@ -5,13 +5,13 @@ use bytes::Bytes;
 
 use crate::api::{Error, ErrorKind, PartitionKey, Result};
 use crate::search::rabitq::LeafCenter;
-use crate::storage::backend::{ScanLimits, WriteTxn};
-use crate::storage::keys::{self, LogicalKey, TreeKey};
+use crate::storage::backend::WriteTxn;
+use crate::storage::keys::{LogicalKey, TreeKey};
 use crate::storage::maintenance_hints;
 use crate::storage::values::{
-    CHILD_DELTA_WINDOW, ChildEntry, IndexManifest, LeafCenterValue, PartitionCentroid,
-    PartitionHeader, PartitionState, PartitionTransition, PersistentValue,
-    child_entries_digest_u128, child_entry_digest_u128, expect_centroid, expect_graph_descriptor,
+    ChildEntry, IndexManifest, LeafCenterValue, PartitionCentroid, PartitionHeader, PartitionState,
+    PartitionTransition, PersistentValue, TreeManifest, child_entries_digest_u128,
+    child_entry_digest_u128, expect_tree_manifest,
 };
 use crate::storage::{LogicalRange, MutationBuilder, WriteLogicalTxn};
 
@@ -27,24 +27,57 @@ use super::{
     stage_created_header, stage_header,
 };
 
+/// Never-reused Partition Keys reserved for one split (ADR 0013).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ReservedSplitKeys {
+    /// Fresh Partition Key for the new level-`L + 1` root (`Some` iff splitting a root).
+    pub new_root: Option<PartitionKey>,
+    /// Left split target Partition Key.
+    pub left: PartitionKey,
+    /// Right split target Partition Key.
+    pub right: PartitionKey,
+}
+
+impl ReservedSplitKeys {
+    /// Reserves keys for a non-root split `(left, right)`.
+    #[must_use]
+    pub const fn non_root(left: PartitionKey, right: PartitionKey) -> Self {
+        Self {
+            new_root: None,
+            left,
+            right,
+        }
+    }
+
+    /// Reserves keys for a root split `(new_root, left, right)`.
+    #[must_use]
+    pub const fn root(new_root: PartitionKey, left: PartitionKey, right: PartitionKey) -> Self {
+        Self {
+            new_root: Some(new_root),
+            left,
+            right,
+        }
+    }
+}
+
 /// Outcome of [`split_or_expose`]: either a complete 1-transaction leaf split
 /// or the outcome of the `Ready -> DrainingSplit` exposure path.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SplitStart {
     /// This transaction committed a complete 1-transaction leaf split: both
-    /// targets are `Ready`, the parent (or in-place promoted root) switched
-    /// with one `ChildDelta`, and a non-root source was retired. Produced
-    /// only when the caller supplied an [`AtomicLeafSplitPlan`].
+    /// targets are `Ready`, the parent (or freshly installed root) received
+    /// both targets, and `source` was retired. Produced only when the caller
+    /// supplied an [`AtomicLeafSplitPlan`].
     CompletedAtomic {
         left: PartitionKey,
         right: PartitionKey,
-        /// `Some(parent)` for a non-root split, `None` for a root split.
-        parent: Option<PartitionKey>,
+        /// Newly installed root Partition Key when splitting a root (`None` for non-root).
+        new_root: Option<PartitionKey>,
         /// Committed `Ready` target Headers `[left, right]`.
         targets: [PartitionHeader; 2],
-        /// `(updated_parent, before, after)`; for a root split this is
-        /// `(ROOT, old_leaf_root_header, promoted_root_header)`.
-        updated_parent: (PartitionKey, PartitionHeader, PartitionHeader),
+        /// For a non-root split: `(parent, before, after)`; `None` for a root split
+        /// (the new level-2 root holds 2 children and cannot cross `max_internal`).
+        updated_parent: Option<(PartitionKey, PartitionHeader, PartitionHeader)>,
     },
     /// The atomic split did not apply; the exposure path's outcome.
     Exposure(ExposeOutcome),
@@ -52,6 +85,10 @@ pub enum SplitStart {
 
 /// Outcome of the exposure path, retaining the committed parent Headers
 /// needed for boundary-crossing follow-up admission.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "returned once per split exposure off hot paths; keeping Copy avoids heap allocation"
+)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ExposeOutcome {
     /// This transaction created `[left, right]` as `ReceivingSplit` targets and
@@ -59,6 +96,8 @@ pub enum ExposeOutcome {
     Exposed {
         left: PartitionKey,
         right: PartitionKey,
+        /// Newly installed root `(new_root, header)` when splitting a root.
+        new_root: Option<(PartitionKey, PartitionHeader)>,
         /// For non-root splits: `(parent, parent_before, parent_after)`.
         updated_parent: Option<(PartitionKey, PartitionHeader, PartitionHeader)>,
     },
@@ -83,10 +122,10 @@ pub enum ExposeOutcome {
 )]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FinalizeOutcome {
-    /// This transaction promoted `[left, right]` and updated `updated_parent`
-    /// (`(parent, before, after)` for a non-root split or `PartitionKey::ROOT` for a root split).
+    /// This transaction promoted `[left, right]`, removed `source`'s incoming
+    /// `ChildEntry` from `parent`, and retired `source`.
     Finalized {
-        parent: Option<PartitionKey>,
+        parent: PartitionKey,
         targets: [PartitionHeader; 2],
         updated_parent: (PartitionKey, PartitionHeader, PartitionHeader),
     },
@@ -133,27 +172,30 @@ pub struct AtomicLeafSplitPlan<'a> {
 /// 1-transaction leaf split when `atomic_plan` still applies, otherwise the
 /// `Ready -> DrainingSplit` exposure of two `ReceivingSplit` targets (ADR 0014).
 ///
-/// The two target keys come from the caller's never-reused `reserved` pair
-/// (ADR 0013). The transaction update-protects `Header(source)` and, for a
-/// non-root source, `Header(parent)` and `ChildEntry(parent, source)` via the
-/// advisory `parent_hint`; with `open_validated_write`'s `Manifest` read
-/// conflict that is a 4-key conflict set (2 keys for root). An invalid
-/// `reserved` pair is `InvalidArgument`. The atomic path runs only for a
-/// level-1 source whose `cache_epoch` still equals
-/// `atomic_plan.snapshot_epoch`: every mutation to a `Ready` leaf bumps that
-/// epoch, so equality proves every snapshot
-/// `LeafEntry` and `RecordLocation` is current. When the staged atomic split
-/// exceeds the transaction's admission budget, the same transaction exposes
-/// instead, reusing the trained centroids and target keys.
+/// The target keys (and `new_root` when splitting a root) come from the caller's
+/// never-reused `reserved` keys (ADR 0013). The transaction update-protects
+/// `Header(source)` and either `TreeManifest(tree_key)` (root split) or
+/// `Header(parent)` and `ChildEntry(parent, source)` via the advisory
+/// `parent_hint` (non-root split). An invalid `reserved` set is
+/// `InvalidArgument`. When exposing a root split, `source_centroid` must be
+/// provided for `ChildEntry(new_root, source)`. The atomic path runs only for a
+/// level-1 source whose `cache_epoch` still equals `atomic_plan.snapshot_epoch`:
+/// every mutation to a `Ready` leaf bumps that epoch, so equality proves every
+/// snapshot `LeafEntry` and `RecordLocation` is current. When the staged atomic
+/// split exceeds the transaction's admission budget, the same transaction
+/// exposes instead, reusing the trained centroids and reserved keys.
 pub async fn split_or_expose<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
     tree_key: &TreeKey,
     source: PartitionKey,
-    reserved: (PartitionKey, PartitionKey),
+    reserved: ReservedSplitKeys,
     centroids: [&PartitionCentroid; 2],
+    source_centroid: Option<&PartitionCentroid>,
     atomic_plan: Option<&AtomicLeafSplitPlan<'_>>,
 ) -> Result<SplitStart> {
-    let split = match lock_split_source(txn, tree_key, source, reserved, centroids).await? {
+    let split = match lock_split_source(txn, tree_key, source, reserved, centroids, source_centroid)
+        .await?
+    {
         Ok(split) => split,
         Err(outcome) => return Ok(SplitStart::Exposure(outcome)),
     };
@@ -180,23 +222,50 @@ pub async fn split_or_expose<T: WriteTxn>(
         .map(SplitStart::Exposure)
 }
 
-/// Revalidates and update-protects one split's `source` (and, for a non-root
-/// source, its parent) against its `reserved` target keys, writing nothing.
+/// Parent authority locked for one split: either an existing parent (non-root
+/// split) or a freshly allocated root replacing `TreeManifest.root` (root split).
+enum SplitParent {
+    Existing {
+        parent: PartitionKey,
+        header: PartitionHeader,
+        edge: ChildEntry,
+    },
+    NewRoot {
+        new_root: PartitionKey,
+    },
+}
+
+impl SplitParent {
+    const fn parent_key(&self) -> PartitionKey {
+        match *self {
+            Self::Existing { parent, .. } => parent,
+            Self::NewRoot { new_root } => new_root,
+        }
+    }
+}
+
+/// Revalidates and update-protects one split's `source` and its parent (or
+/// `TreeManifest` for a root source) against its `reserved` keys, writing nothing.
 ///
 /// Returns `Err(outcome)` when the source cannot start a split now.
 async fn lock_split_source<'c, T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
     tree_key: &TreeKey,
     source: PartitionKey,
-    reserved: (PartitionKey, PartitionKey),
+    reserved: ReservedSplitKeys,
     centroids: [&'c PartitionCentroid; 2],
+    source_centroid: Option<&'c PartitionCentroid>,
 ) -> Result<std::result::Result<SplitTargets<'c>, ExposeOutcome>> {
-    let (left, right) = reserved;
-    if left == right
-        || left == PartitionKey::ROOT
-        || right == PartitionKey::ROOT
-        || left == source
-        || right == source
+    let ReservedSplitKeys {
+        new_root,
+        left,
+        right,
+    } = reserved;
+    if left == right || left == source || right == source {
+        return Err(Error::invalid_argument());
+    }
+    if let Some(new_root) = new_root
+        && (new_root == source || new_root == left || new_root == right)
     {
         return Err(Error::invalid_argument());
     }
@@ -229,39 +298,51 @@ async fn lock_split_source<'c, T: WriteTxn>(
         return Ok(Err(ExposeOutcome::NotEligible));
     }
 
-    // For a non-root source, resolve and update-protect the parent via the O(1)
-    // advisory `parent_hint` (falling back to root-down walk on hint miss)
-    // before writing anything.
-    let parent = if source == PartitionKey::ROOT {
-        None
+    let parent = if source_header.is_root() {
+        let new_root = new_root.ok_or_else(Error::invalid_argument)?;
+        let tree_manifest = expect_tree_manifest(
+            txn.get_for_update(LogicalKey::TreeManifest {
+                index,
+                tree_key: tree_key.clone(),
+            })
+            .await?,
+        )?
+        .ok_or_else(corrupt)?;
+        if tree_manifest.root() != source {
+            return Err(corrupt());
+        }
+        SplitParent::NewRoot { new_root }
     } else {
         let (parent, parent_header, edge) =
             resolve_and_lock_parent(txn, tree_key, source, source_header).await?;
         if !parent_accepts_split_exposure(parent_header) {
             return Ok(Err(ExposeOutcome::ParentNotAccepting));
         }
-        Some((parent, parent_header, edge))
+        SplitParent::Existing {
+            parent,
+            header: parent_header,
+            edge,
+        }
     };
     Ok(Ok(SplitTargets {
         source,
         source_header,
         parent,
-        targets: reserved,
+        targets: (left, right),
         centroids,
+        source_centroid,
     }))
 }
 
-/// One split's revalidated source, its locked parent, and its two never-reused
-/// target keys (ADR 0013) with their trained centroids, shared by both split
-/// commits.
+/// One split's revalidated source, its locked parent (or new root), and its
+/// never-reused target keys (ADR 0013) with their trained centroids.
 struct SplitTargets<'a> {
     source: PartitionKey,
     source_header: PartitionHeader,
-    /// `(parent, parent_header, ChildEntry(parent, source))` for a non-root
-    /// source; `None` for the root.
-    parent: Option<(PartitionKey, PartitionHeader, ChildEntry)>,
+    parent: SplitParent,
     targets: (PartitionKey, PartitionKey),
     centroids: [&'a PartitionCentroid; 2],
+    source_centroid: Option<&'a PartitionCentroid>,
 }
 
 impl SplitTargets<'_> {
@@ -341,60 +422,67 @@ fn stage_membership_edit(
     Ok(())
 }
 
-/// Stages the in-place promotion of the split root (`header`, at any level)
-/// to a `Ready` internal root one level up holding exactly the `added` split
-/// targets, returning the promoted Header.
-///
-/// A leaf root's leaf-only metadata is deleted, because the promoted internal
-/// root keeps its count in its `Header`; an internal root's auxiliary keys
-/// are the caller's responsibility.
-fn stage_root_promotion(
+/// Stages creation of a brand-new `Ready` internal root one level above a
+/// splitting root, installing its `ChildEntry` rows, updating
+/// `TreeManifest.root`, and staging its `MaintenanceHint` if actionable.
+fn stage_new_root(
     mutations: &mut MutationBuilder<'_>,
     manifest: &IndexManifest,
     tree_key: &TreeKey,
-    header: PartitionHeader,
-    added: &[(PartitionKey, &PartitionCentroid); 2],
+    new_root: PartitionKey,
+    new_level: u32,
+    children: &[(PartitionKey, &PartitionCentroid)],
 ) -> Result<PartitionHeader> {
-    if header.level() == 1 {
-        stage_leaf_metadata_delete(mutations, manifest, tree_key, PartitionKey::ROOT)?;
-    }
-    let promoted = header.promote_root(child_entries_digest_u128(*added).to_be_bytes())?;
-    stage_membership_edit(
-        mutations,
-        manifest,
-        tree_key,
-        PartitionKey::ROOT,
-        header,
-        promoted,
-        added,
-        None,
-    )?;
-    Ok(promoted)
-}
-
-/// Stages point deletes of one leaf's metadata outside its `Header`: its
-/// `LeafCenter` and `LeafCounter`.
-fn stage_leaf_metadata_delete(
-    mutations: &mut MutationBuilder<'_>,
-    manifest: &IndexManifest,
-    tree_key: &TreeKey,
-    leaf: PartitionKey,
-) -> Result<()> {
     let index = manifest.logical_index_id();
-    mutations.delete(LogicalKey::LeafCenter {
+    let count = u32::try_from(children.len()).map_err(|_| corrupt())?;
+    let digest = child_entries_digest_u128(children.iter().copied()).to_be_bytes();
+    let header = PartitionHeader::new_internal(
+        new_level,
+        count,
+        1,
+        None,
+        PartitionTransition::Ready,
+        u64::from(count),
+        0,
+        0,
+        digest,
+    )
+    .map_err(|_| corrupt())?;
+    for &(child, centroid) in children {
+        mutations.put(
+            LogicalKey::ChildEntry {
+                index,
+                tree_key: tree_key.clone(),
+                partition: new_root,
+                child,
+            },
+            PersistentValue::ChildEntry(ChildEntry::from_centroid(centroid.clone())),
+        )?;
+    }
+    stage_created_header(mutations, index, tree_key, new_root, header)?;
+    mutations.put(
+        LogicalKey::TreeManifest {
+            index,
+            tree_key: tree_key.clone(),
+        },
+        PersistentValue::TreeManifest(TreeManifest::new(new_root)),
+    )?;
+    maintenance_hints::stage_new_partition(
+        mutations,
+        manifest.config(),
         index,
-        tree_key: tree_key.clone(),
-        partition: leaf,
-    })?;
-    mutations.delete(leaf_counter_key(index, tree_key, leaf))
+        tree_key,
+        new_root,
+        header,
+    )?;
+    Ok(header)
 }
 
 /// Stages the complete 1-transaction leaf split without applying it.
 ///
-/// Returns the staged mutations, the source prefix to clear afterwards (for a
-/// non-root source), and the outcome to report once both are applied.
-/// `LimitExceeded` means the split does not fit this transaction's admission
-/// budget.
+/// Returns the staged mutations, the source prefix to range-clear afterwards,
+/// and the outcome to report once both are applied. `LimitExceeded` means the
+/// split does not fit this transaction's admission budget.
 fn stage_atomic_leaf_split<'manifest, T: WriteTxn>(
     txn: &WriteLogicalTxn<'manifest, T>,
     manifest: &'manifest IndexManifest,
@@ -409,10 +497,6 @@ fn stage_atomic_leaf_split<'manifest, T: WriteTxn>(
         targets: (left, right),
         ..
     } = *split;
-    let parent = split
-        .parent
-        .as_ref()
-        .map(|(pk, header, edge)| (*pk, *header, edge));
     let entry_count = source_header.entry_count();
     let dimension = manifest.config().dimension();
     if plan.entries.len() != plan.assign_left.len()
@@ -427,15 +511,12 @@ fn stage_atomic_leaf_split<'manifest, T: WriteTxn>(
     if left_count == 0 || right_count == 0 {
         return Err(corrupt());
     }
-    // A non-root source prefix is range-cleared after the point writes;
-    // a root leaf survives in place so its old LeafEntries are point-deleted.
-    let clears_prefix = parent.is_some();
     let mut mutations = txn.mutations();
     let centers = split.leaf_centers()?;
 
-    // Create two Ready leaf targets with exact counters (cache_epoch = 1),
-    // their trained-centroid LeafCenters, and no transient centroid.
-    let target_parent_hint = Some(parent.map_or(PartitionKey::ROOT, |(pk, _, _)| pk));
+    // Create two Ready leaf targets with exact counters (cache_epoch = 1) and
+    // their trained-centroid LeafCenters.
+    let target_parent_hint = Some(split.parent.parent_key());
     let mut target_headers = [source_header; 2];
     for (slot, (target, count)) in [(left, left_count), (right, right_count)]
         .into_iter()
@@ -487,18 +568,19 @@ fn stage_atomic_leaf_split<'manifest, T: WriteTxn>(
             source,
             &entry,
             center,
-            !clears_prefix,
+            false,
         )?;
     }
 
-    // Switch topology with one ChildDelta: a non-root parent swaps
-    // ChildEntry(P, source) for both targets and retires the source; the root
-    // leaf is promoted in place to a level-2 internal root (never range-cleared).
+    // Switch topology and retire the source (both root and non-root).
     let added = split.pairs();
-    let digest_added = child_entries_digest_u128(added);
-    let mut clear_range = None;
-    let updated_parent = match parent {
-        Some((parent, before, edge)) => {
+    let (new_root, updated_parent) = match &split.parent {
+        SplitParent::Existing {
+            parent,
+            header: before,
+            edge,
+        } => {
+            let digest_added = child_entries_digest_u128(added);
             let digest_removed = child_entry_digest_u128(source, edge.model());
             let after =
                 before.apply_internal_membership_commit(2, 1, digest_added, digest_removed)?;
@@ -506,44 +588,45 @@ fn stage_atomic_leaf_split<'manifest, T: WriteTxn>(
                 &mut mutations,
                 manifest,
                 tree_key,
-                parent,
-                before,
+                *parent,
+                *before,
                 after,
                 &added,
                 Some(source),
             )?;
-            clear_range = Some(stage_source_retirement(
-                &mut mutations,
-                manifest,
-                tree_key,
-                source,
-                source_header,
-            )?);
-            (parent, before, after)
+            (None, Some((*parent, *before, after)))
         }
-        None => {
-            let promoted =
-                stage_root_promotion(&mut mutations, manifest, tree_key, source_header, &added)?;
-            (PartitionKey::ROOT, source_header, promoted)
+        SplitParent::NewRoot { new_root } => {
+            let _ = stage_new_root(&mut mutations, manifest, tree_key, *new_root, 2, &added)?;
+            (Some(*new_root), None)
         }
     };
+    let clear_range = Some(stage_source_retirement(
+        &mut mutations,
+        manifest,
+        tree_key,
+        source,
+        source_header,
+    )?);
 
     let outcome = SplitStart::CompletedAtomic {
         left,
         right,
-        parent: parent.map(|(pk, _, _)| pk),
+        new_root,
         targets: target_headers,
         updated_parent,
     };
     Ok((mutations, clear_range, outcome))
 }
 
-/// Creates both `ReceivingSplit` targets (with transient centroids and, for
-/// leaves, zero counters), installs their Child Entries in a non-root
-/// `parent`, and advances the locked source to `DrainingSplit`.
+/// Creates both `ReceivingSplit` targets (for leaves, with zero counters and
+/// `LeafCenter`s), installs their Child Entries in the existing parent or a
+/// freshly allocated `Ready` root one level up (updating `TreeManifest.root`),
+/// and advances the locked source to `DrainingSplit`.
 ///
-/// Target keys come from the never-reused Partition Key allocator (ADR 0013),
-/// so no target key can already exist and none is read.
+/// Target keys (and `new_root` for a root split) come from the never-reused
+/// Partition Key allocator (ADR 0013), so no newly allocated key can already
+/// exist and none is read.
 async fn apply_expose_split_locked<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
     tree_key: &TreeKey,
@@ -551,7 +634,6 @@ async fn apply_expose_split_locked<T: WriteTxn>(
 ) -> Result<ExposeOutcome> {
     let manifest = txn.require_manifest()?;
     let index = manifest.logical_index_id();
-    let parent = split.parent.as_ref().map(|(pk, header, _)| (*pk, *header));
     let SplitTargets {
         source,
         source_header,
@@ -560,16 +642,15 @@ async fn apply_expose_split_locked<T: WriteTxn>(
     } = *split;
     let level = source_header.level();
 
-    // Every non-root partition receives an exact advisory `parent_hint`:
-    // non-root split targets point to `parent`; root split targets point to `ROOT`.
-    let target_parent_hint = Some(parent.map_or(PartitionKey::ROOT, |(p, _)| p));
+    let parent_key = split.parent.parent_key();
+    let target_parent_hint = Some(parent_key);
     let centers = if level == 1 {
         Some(split.leaf_centers()?)
     } else {
         None
     };
     let mut mutations = txn.mutations();
-    for (slot, (target, centroid)) in split.pairs().into_iter().enumerate() {
+    for (slot, (target, _)) in split.pairs().into_iter().enumerate() {
         stage_created_header(
             &mut mutations,
             index,
@@ -584,15 +665,6 @@ async fn apply_expose_split_locked<T: WriteTxn>(
             )
             .map_err(|_| corrupt())?,
         )?;
-        // Transient `ReceivingSplit`-only centroid (deleted in `finalize_split`).
-        mutations.put(
-            LogicalKey::Centroid {
-                index,
-                tree_key: tree_key.clone(),
-                partition: target,
-            },
-            PersistentValue::PartitionCentroid(centroid.clone()),
-        )?;
         if level == 1 {
             mutations.put(
                 LogicalKey::LeafCenter {
@@ -606,8 +678,12 @@ async fn apply_expose_split_locked<T: WriteTxn>(
             )?;
         }
     }
-    let updated_parent = match parent {
-        Some((parent, before)) => {
+    let (new_root, updated_parent, updated_source_header) = match &split.parent {
+        SplitParent::Existing {
+            parent,
+            header: before,
+            ..
+        } => {
             let added = split.pairs();
             let after = before.apply_internal_membership_commit(
                 2,
@@ -619,20 +695,40 @@ async fn apply_expose_split_locked<T: WriteTxn>(
                 &mut mutations,
                 manifest,
                 tree_key,
-                parent,
-                before,
+                *parent,
+                *before,
                 after,
                 &added,
                 None,
             )?;
-            Some((parent, before, after))
+            let updated_source = source_header
+                .with_transition(PartitionTransition::DrainingSplit { left, right })
+                .map_err(|_| corrupt())?;
+            (None, Some((*parent, *before, after)), updated_source)
         }
-        None => None,
+        SplitParent::NewRoot { new_root } => {
+            let source_centroid = split.source_centroid.ok_or_else(Error::invalid_argument)?;
+            let [left_pair, right_pair] = split.pairs();
+            let children = [(source, source_centroid), left_pair, right_pair];
+            let new_level = level.checked_add(1).ok_or_else(corrupt)?;
+            let root_header = stage_new_root(
+                &mut mutations,
+                manifest,
+                tree_key,
+                *new_root,
+                new_level,
+                &children,
+            )?;
+            let updated_source = source_header
+                .with_parent_hint_and_transition(
+                    Some(*new_root),
+                    PartitionTransition::DrainingSplit { left, right },
+                )
+                .map_err(|_| corrupt())?;
+            (Some((*new_root, root_header)), None, updated_source)
+        }
     };
 
-    let updated_source_header = source_header
-        .with_transition(PartitionTransition::DrainingSplit { left, right })
-        .map_err(|_| corrupt())?;
     stage_header(
         &mut mutations,
         index,
@@ -653,6 +749,7 @@ async fn apply_expose_split_locked<T: WriteTxn>(
     Ok(ExposeOutcome::Exposed {
         left,
         right,
+        new_root,
         updated_parent,
     })
 }
@@ -665,17 +762,11 @@ async fn apply_expose_split_locked<T: WriteTxn>(
 /// sole proof of emptiness; no entry scan is repeated (ADR 0014). The
 /// transaction revalidates the `DrainingSplit { left, right }` state, promotes
 /// both targets from `ReceivingSplit` to `Ready` by rewriting only their
-/// structure, and switches the topology:
-///
-/// - **Non-root**: the source's unique incoming Child Entry — resolved via the
-///   advisory `parent_hint` with bounded root-down fallback and
-///   update-protected — is removed with the parent's exact count, and the
-///   source prefix is transactionally range-cleared.
-/// - **Root**: Partition Key 1 is converted in place to a `Ready` internal
-///   root one level above the drained source containing the two target Child
-///   Entries with their transient centroids (which are deleted upon promotion);
-///   old internal auxiliary keys are deleted and no range is cleared because
-///   the root survives.
+/// structure, removes the source's unique incoming Child Entry (resolved via
+/// the advisory `parent_hint` with bounded root-down fallback and
+/// update-protected) together with the parent's exact count, and
+/// transactionally range-clears the retired source prefix. Every
+/// `DrainingSplit` partition is non-root (Invariant 3).
 pub async fn finalize_split<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
     tree_key: &TreeKey,
@@ -691,6 +782,9 @@ pub async fn finalize_split<T: WriteTxn>(
     let PartitionTransition::DrainingSplit { left, right } = header.transition() else {
         return Ok(FinalizeOutcome::NotDraining);
     };
+    if header.is_root() {
+        return Err(corrupt());
+    }
     if header.entry_count() != 0 {
         return Ok(FinalizeOutcome::NotDrained);
     }
@@ -716,12 +810,6 @@ pub async fn finalize_split<T: WriteTxn>(
         let promoted_target_header = target_header
             .with_transition(PartitionTransition::Ready)
             .map_err(|_| corrupt())?;
-        // Delete transient `ReceivingSplit`-only Centroid upon promotion to `Ready`.
-        mutations.delete(LogicalKey::Centroid {
-            index,
-            tree_key: tree_key.clone(),
-            partition: target,
-        })?;
         stage_header(
             &mut mutations,
             index,
@@ -741,57 +829,15 @@ pub async fn finalize_split<T: WriteTxn>(
         promoted_targets[slot] = promoted_target_header;
     }
 
-    if source == PartitionKey::ROOT {
-        // The root converts in place: read the two transient target centroids
-        // (before `mutations` deletes them on apply) and install them as root's
-        // two `ChildEntry` rows.
-        let mut centroids = txn
-            .batch_get(
-                [left, right]
-                    .map(|target| LogicalKey::Centroid {
-                        index,
-                        tree_key: tree_key.clone(),
-                        partition: target,
-                    })
-                    .into(),
-            )
-            .await?
-            .into_iter();
-        if level > 1 {
-            stage_delete_internal_aux_keys(
-                txn,
-                &mut mutations,
-                manifest,
-                tree_key,
-                PartitionKey::ROOT,
-                header,
-            )
-            .await?;
-        }
-        let (Some(left_centroid), Some(right_centroid)) = (centroids.next(), centroids.next())
-        else {
-            return Err(Error::new(ErrorKind::Backend));
-        };
-        let left_centroid = expect_centroid(left_centroid)?.ok_or_else(corrupt)?;
-        let right_centroid = expect_centroid(right_centroid)?.ok_or_else(corrupt)?;
-        let added = [(left, &left_centroid), (right, &right_centroid)];
-        let promoted = stage_root_promotion(&mut mutations, manifest, tree_key, header, &added)?;
-        txn.apply_final(mutations).await?;
-        return Ok(FinalizeOutcome::Finalized {
-            parent: None,
-            targets: promoted_targets,
-            updated_parent: (PartitionKey::ROOT, header, promoted),
-        });
-    }
-
     // Remove the source's unique incoming reference via advisory `parent_hint`
-    // fast path (falling back to root-down scan on stale hint).
+    // fast path (falling back to root-down scan on stale hint). Every
+    // `DrainingSplit` partition is non-root (Invariant 3).
     let incoming = resolve_and_lock_parent(txn, tree_key, source, header).await?;
     let (parent, parent_before, parent_after) =
         stage_remove_incoming_edge(&mut mutations, manifest, tree_key, source, incoming)?;
     apply_remove_source_prefix(txn, mutations, manifest, tree_key, source, header).await?;
     Ok(FinalizeOutcome::Finalized {
-        parent: Some(parent),
+        parent,
         targets: promoted_targets,
         updated_parent: (parent, parent_before, parent_after),
     })
@@ -885,7 +931,7 @@ pub async fn merge_or_begin<T: WriteTxn>(
         PartitionTransition::Ready => {}
         _ => return Ok(MergeOrBegin::Begin(MergeStart::NotEligible)),
     }
-    if source == PartitionKey::ROOT {
+    if header.is_root() {
         return Ok(MergeOrBegin::Begin(MergeStart::NotEligible));
     }
     if header.entry_count() >= manifest.config().min_partition_entries(header.level()) {
@@ -1151,7 +1197,7 @@ pub async fn finalize_merge<T: WriteTxn>(
     if !matches!(header.transition(), PartitionTransition::Merging) {
         return Ok(FinalizeMergeOutcome::NotMerging);
     }
-    if source == PartitionKey::ROOT {
+    if header.is_root() {
         return Err(corrupt());
     }
     if header.entry_count() != 0 {
@@ -1191,66 +1237,6 @@ fn stage_remove_incoming_edge(
         Some(source),
     )?;
     Ok((parent, before, after))
-}
-
-/// Stages point deletes for any persisted `GraphDescriptor`, `GraphChunk`s,
-/// and `ChildDelta` keys owned by an internal partition (`level > 1`).
-async fn stage_delete_internal_aux_keys<T: WriteTxn>(
-    txn: &mut WriteLogicalTxn<'_, T>,
-    mutations: &mut MutationBuilder<'_>,
-    manifest: &IndexManifest,
-    tree_key: &TreeKey,
-    partition: PartitionKey,
-    header: PartitionHeader,
-) -> Result<()> {
-    let index = manifest.logical_index_id();
-    if header.graph_epoch() > 0 {
-        let desc_key = LogicalKey::GraphDescriptor {
-            index,
-            tree_key: tree_key.clone(),
-            partition,
-        };
-        let descriptor = expect_graph_descriptor(txn.get_for_update(desc_key.clone()).await?)?
-            .ok_or_else(corrupt)?;
-        mutations.delete(desc_key)?;
-        for chunk in 0..descriptor.chunks() {
-            mutations.delete(LogicalKey::GraphChunk {
-                index,
-                tree_key: tree_key.clone(),
-                partition,
-                chunk,
-            })?;
-        }
-    }
-    let range = LogicalRange::child_deltas(manifest, tree_key, partition)?;
-    let prefix = keys::child_delta_prefix(index, tree_key, partition);
-    let mut cursor = None;
-    let limits = ScanLimits {
-        item_limit: CHILD_DELTA_WINDOW as usize + 1,
-        byte_limit: 1_048_576,
-    };
-    loop {
-        let mut pages = txn
-            .batch_scan_raw_validated(&[(&range, cursor.as_ref())], limits)
-            .await?;
-        let Some((items, next_cursor)) = pages.pop() else {
-            return Err(Error::new(ErrorKind::Backend));
-        };
-        for (raw_key, _) in items {
-            let epoch = keys::parse_raw_child_delta_key(&prefix, &raw_key)?;
-            mutations.delete(LogicalKey::ChildDelta {
-                index,
-                tree_key: tree_key.clone(),
-                partition,
-                epoch,
-            })?;
-        }
-        if next_cursor.is_none() {
-            break;
-        }
-        cursor = next_cursor;
-    }
-    Ok(())
 }
 
 /// Applies `mutations` together with transactional range-clear removal of one
@@ -1308,7 +1294,7 @@ mod tests {
 
     use super::{
         AtomicLeafMergePlan, AtomicLeafSplitPlan, ExposeOutcome, MergeOrBegin, MergeStart,
-        RawLeafDrainEntry, SplitStart, merge_or_begin, split_or_expose,
+        RawLeafDrainEntry, ReservedSplitKeys, SplitStart, merge_or_begin, split_or_expose,
     };
 
     fn merge_moves(
@@ -1372,10 +1358,18 @@ mod tests {
             mutation_key_overhead_bytes: 0,
         };
 
-        // Seed only root Header (count 5 > max 4) — deliberately omit
-        // `TreeManifest` to prove `expose_split_with_reserved_keys` never reads
-        // or writes it.
+        // Seed root Header (count 5 > max 4) and its `TreeManifest` pointing to pk(1).
         let mut raw = RecordingWriteTxn::default();
+        raw.insert(
+            Bytes::from(keys::tree_manifest_key(id(1), &tree_key)),
+            Bytes::from(
+                codec
+                    .encode(&PersistentValue::TreeManifest(
+                        crate::storage::values::TreeManifest::new(pk(1)),
+                    ))
+                    .unwrap(),
+            ),
+        );
         for (key, value) in crate::storage::topology::header_entries(
             id(1),
             &tree_key,
@@ -1391,10 +1385,18 @@ mod tests {
         seed_origin_centers(&mut raw, &manifest, &tree_key, &[pk(1)]);
         let left_c = PartitionCentroid::new(&[0.0_f32, 0.0]).unwrap();
         let right_c = PartitionCentroid::new(&[1.0_f32, 1.0]).unwrap();
+        let source_c = PartitionCentroid::new(&[0.5_f32, 0.5]).unwrap();
         let mut txn = WriteLogicalTxn::for_index(raw, &manifest, limits, budget);
 
-        // Invalid reserved target pairs fail closed with InvalidArgument.
-        for bad_targets in [(pk(2), pk(2)), (pk(1), pk(2)), (pk(2), pk(1))] {
+        // Invalid reserved target sets fail closed with InvalidArgument.
+        for bad_targets in [
+            ReservedSplitKeys::root(pk(9), pk(2), pk(2)),
+            ReservedSplitKeys::root(pk(9), pk(1), pk(2)),
+            ReservedSplitKeys::root(pk(9), pk(2), pk(1)),
+            ReservedSplitKeys::root(pk(1), pk(2), pk(3)),
+            ReservedSplitKeys::root(pk(2), pk(2), pk(3)),
+            ReservedSplitKeys::non_root(pk(2), pk(3)),
+        ] {
             assert_eq!(
                 split_or_expose(
                     &mut txn,
@@ -1402,6 +1404,7 @@ mod tests {
                     pk(1),
                     bad_targets,
                     [&left_c, &right_c],
+                    Some(&source_c),
                     None,
                 )
                 .await
@@ -1411,34 +1414,43 @@ mod tests {
             );
         }
 
-        // First call transitions Ready -> DrainingSplit atomically without touching
-        // TreeManifest, re-marking the source hint a concurrent cleanup may have deleted.
-        assert_eq!(
-            split_or_expose(
-                &mut txn,
-                &tree_key,
-                pk(1),
-                (pk(10), pk(11)),
-                [&left_c, &right_c],
-                None,
-            )
-            .await
-            .unwrap(),
-            SplitStart::Exposure(ExposeOutcome::Exposed {
-                left: pk(10),
-                right: pk(11),
-                updated_parent: None,
-            })
-        );
+        // First call installs `new_root` (pk 9, level 2, Ready, 3 children),
+        // updates `TreeManifest.root = pk(9)`, transitions `pk(1)` to non-root
+        // `DrainingSplit { left: 10, right: 11 }`, and writes no `LogicalKey::Centroid`.
+        let exposed = split_or_expose(
+            &mut txn,
+            &tree_key,
+            pk(1),
+            ReservedSplitKeys::root(pk(9), pk(10), pk(11)),
+            [&left_c, &right_c],
+            Some(&source_c),
+            None,
+        )
+        .await
+        .unwrap();
+        let SplitStart::Exposure(ExposeOutcome::Exposed {
+            left,
+            right,
+            new_root: Some((new_root_pk, new_root_header)),
+            updated_parent: None,
+        }) = exposed
+        else {
+            panic!("expected exposed root split, got {exposed:?}");
+        };
+        assert_eq!((new_root_pk, left, right), (pk(9), pk(10), pk(11)));
+        assert_eq!(new_root_header.level(), 2);
+        assert_eq!(new_root_header.entry_count(), 3);
+        assert!(new_root_header.is_root());
+
         let tree_manifest_raw = Bytes::from(keys::tree_manifest_key(id(1), &tree_key));
         let hint_raw = Bytes::from(keys::maintenance_hint_key(id(1), &tree_key, pk(1)));
         let raw_after = txn.into_raw();
-        assert!(!raw_after.protected.contains(&tree_manifest_raw));
-        assert!(!raw_after.written.contains(&tree_manifest_raw));
+        assert!(raw_after.protected.contains(&tree_manifest_raw));
+        assert!(raw_after.written.contains(&tree_manifest_raw));
         assert!(raw_after.written.contains(&hint_raw));
-        // 2 targets * (Header + LeafCounter + Centroid + LeafCenter) + 1 source
-        // Header + 1 source hint = 10 writes.
-        assert_eq!(raw_after.written.len(), 10);
+        // 2 targets * (Header + LeafCounter + LeafCenter) + new_root Header +
+        // 3 ChildEntries + TreeManifest + old_root Header + old_root hint = 13 writes.
+        assert_eq!(raw_after.written.len(), 13);
 
         // Re-driving with different reserved keys observes AlreadyExposed
         // with the originally persisted targets.
@@ -1448,8 +1460,9 @@ mod tests {
                 &mut redrive,
                 &tree_key,
                 pk(1),
-                (pk(20), pk(21)),
+                ReservedSplitKeys::root(pk(19), pk(20), pk(21)),
                 [&left_c, &right_c],
+                Some(&source_c),
                 None,
             )
             .await
@@ -1466,8 +1479,9 @@ mod tests {
                 &mut redrive,
                 &tree_key,
                 pk(99),
-                (pk(20), pk(21)),
+                ReservedSplitKeys::non_root(pk(20), pk(21)),
                 [&left_c, &right_c],
+                None,
                 None,
             )
             .await
@@ -1611,8 +1625,9 @@ mod tests {
                 &mut txn,
                 &tree_key,
                 pk(2),
-                (pk(10), pk(11)),
+                ReservedSplitKeys::non_root(pk(10), pk(11)),
                 [&left_c, &right_c],
+                None,
                 Some(&plan),
             )
             .await
@@ -1620,14 +1635,17 @@ mod tests {
             let SplitStart::CompletedAtomic {
                 left,
                 right,
-                parent,
+                new_root,
                 targets,
-                updated_parent,
+                updated_parent: Some(updated_parent),
             } = outcome
             else {
                 panic!("expected atomic completion, got {outcome:?}");
             };
-            assert_eq!((left, right, parent), (pk(10), pk(11), Some(pk(1))));
+            assert_eq!(
+                (left, right, new_root, updated_parent.0),
+                (pk(10), pk(11), None, pk(1))
+            );
             assert_eq!(targets[0].entry_count(), 3);
             assert_eq!(targets[0].cache_epoch(), 1);
             assert_eq!(targets[0].parent_hint(), Some(pk(1)));
@@ -1658,10 +1676,6 @@ mod tests {
                 |k| k.as_slice() < source_prefix.start() || k.as_slice() >= source_prefix.end()
             ));
             assert!(!after.contains(&(keys::maintenance_hint_key(id(1), &tree_key, pk(2)))));
-            // Zero transient centroids on targets.
-            for target in [pk(10), pk(11)] {
-                assert!(!after.contains(&(keys::centroid_key(id(1), &tree_key, target))));
-            }
             // Single +2/-1 ChildDelta persisted at parent epoch 5.
             let delta_key = LogicalKey::ChildDelta {
                 index: id(1),
@@ -1717,6 +1731,14 @@ mod tests {
                 Bytes::from(codec.encode(value).unwrap()),
             );
         };
+        put_kv(
+            &mut raw,
+            &LogicalKey::TreeManifest {
+                index: id(1),
+                tree_key: tree_key.clone(),
+            },
+            &PersistentValue::TreeManifest(crate::storage::values::TreeManifest::new(pk(1))),
+        );
         for (key, value) in
             crate::storage::topology::header_entries(id(1), tree_key, pk(1), parent_before)
         {

@@ -41,12 +41,14 @@
 //! - `0x03` `TreeManifest`: ends with the canonical Tree Key.
 //! - `0x04` `Partition`: canonical Tree Key, big-endian Partition Key, subkind
 //!   byte (`Header`, `LeafCenter`, `LeafEntry`, `ChildEntry`,
-//!   `GraphDescriptor`, `GraphChunk`, `Centroid`, `ChildDelta`),
+//!   `GraphDescriptor`, `GraphChunk`, `ChildDelta`),
 //!   and — only for `LeafEntry`, `ChildEntry`, `GraphChunk`, and `ChildDelta`
 //!   — a terminal Record ID, child Partition Key, chunk ordinal, or cache
 //!   epoch.
 //! - `0x05` `BuildState`: Bulk Build request identity, claimed epoch, writer
 //!   fence, Unit Plan binding, and failure state.
+//! - `0x06` `PartitionKeyAllocator`: index-scoped monotonic Partition Key
+//!   high-water mark.
 //! - `0x07` `MaintenanceHint`: `[bucket: u16 BE][tree_key][partition: u64 BE]`
 //!   identifying a partition with pending Structure Maintenance work, where
 //!   `bucket = xxh3_64(tree_key || partition_be) as u16`.
@@ -103,6 +105,7 @@ const KIND_LEAF_COUNTER: u8 = 0x02;
 const KIND_TREE_MANIFEST: u8 = 0x03;
 const KIND_PARTITION: u8 = 0x04;
 const KIND_BUILD_STATE: u8 = 0x05;
+const KIND_PARTITION_KEY_ALLOCATOR: u8 = 0x06;
 const KIND_MAINTENANCE_HINT: u8 = 0x07;
 
 const RECORD_VALUE: u8 = 0x00;
@@ -117,8 +120,7 @@ const SUB_LEAF_ENTRY: u8 = 0x04;
 const SUB_CHILD_ENTRY: u8 = 0x05;
 const SUB_GRAPH_DESCRIPTOR: u8 = 0x06;
 const SUB_GRAPH_CHUNK: u8 = 0x07;
-// The transient split-target `Centroid` sorts after every steady-state family.
-const SUB_CENTROID: u8 = 0x08;
+// Subkind `0x08` (legacy transient `Centroid`) is removed and rejected fail-closed.
 const SUB_CHILD_DELTA: u8 = 0x0A;
 
 /// A storage-corruption error for a malformed or noncanonical decoded key.
@@ -141,6 +143,8 @@ pub enum LogicalKey {
     Manifest(LogicalIndexId),
     /// Bulk Build request identity, epoch, writer fence, Unit Plan binding, and failure.
     BuildState(LogicalIndexId),
+    /// The index-scoped Partition Key allocator high-water mark.
+    PartitionKeyAllocator(LogicalIndexId),
     /// A Vector Record.
     Record {
         /// The owning Logical Index ID.
@@ -181,15 +185,6 @@ pub enum LogicalKey {
     /// A leaf's commutative exact entry count and cache epoch, in the dense
     /// `LeafCounter` family outside the partition body.
     LeafCounter {
-        /// The owning Logical Index ID.
-        index: LogicalIndexId,
-        /// The canonical Tree Key.
-        tree_key: TreeKey,
-        /// The Partition Key.
-        partition: PartitionKey,
-    },
-    /// A transient centroid persisted only while a split target is `ReceivingSplit`.
-    Centroid {
         /// The owning Logical Index ID.
         index: LogicalIndexId,
         /// The canonical Tree Key.
@@ -277,13 +272,13 @@ impl LogicalKey {
             Self::IndexIdAllocator | Self::IndexNameDirectory(_) => None,
             Self::Manifest(index)
             | Self::BuildState(index)
+            | Self::PartitionKeyAllocator(index)
             | Self::Record { index, .. }
             | Self::Location { index, .. }
             | Self::Payload { index, .. }
             | Self::TreeManifest { index, .. }
             | Self::Header { index, .. }
             | Self::LeafCounter { index, .. }
-            | Self::Centroid { index, .. }
             | Self::LeafCenter { index, .. }
             | Self::LeafEntry { index, .. }
             | Self::GraphDescriptor { index, .. }
@@ -300,7 +295,6 @@ impl LogicalKey {
             Self::TreeManifest { tree_key, .. }
             | Self::Header { tree_key, .. }
             | Self::LeafCounter { tree_key, .. }
-            | Self::Centroid { tree_key, .. }
             | Self::LeafCenter { tree_key, .. }
             | Self::LeafEntry { tree_key, .. }
             | Self::GraphDescriptor { tree_key, .. }
@@ -312,6 +306,7 @@ impl LogicalKey {
             | Self::IndexNameDirectory(_)
             | Self::Manifest(_)
             | Self::BuildState(_)
+            | Self::PartitionKeyAllocator(_)
             | Self::Record { .. }
             | Self::Location { .. }
             | Self::Payload { .. } => None,
@@ -326,6 +321,10 @@ impl fmt::Debug for LogicalKey {
             Self::IndexNameDirectory(_) => formatter.write_str("IndexNameDirectory([REDACTED])"),
             Self::Manifest(index) => formatter.debug_tuple("Manifest").field(index).finish(),
             Self::BuildState(index) => formatter.debug_tuple("BuildState").field(index).finish(),
+            Self::PartitionKeyAllocator(index) => formatter
+                .debug_tuple("PartitionKeyAllocator")
+                .field(index)
+                .finish(),
             Self::Record { index, .. } => formatter
                 .debug_struct("Record")
                 .field("index", index)
@@ -358,14 +357,6 @@ impl fmt::Debug for LogicalKey {
                 index, partition, ..
             } => formatter
                 .debug_struct("LeafCounter")
-                .field("index", index)
-                .field("tree_key", &"[REDACTED]")
-                .field("partition", partition)
-                .finish(),
-            Self::Centroid {
-                index, partition, ..
-            } => formatter
-                .debug_struct("Centroid")
                 .field("index", index)
                 .field("tree_key", &"[REDACTED]")
                 .field("partition", partition)
@@ -612,6 +603,14 @@ pub fn manifest_key(index: LogicalIndexId) -> Vec<u8> {
 pub fn build_state_key(index: LogicalIndexId) -> Vec<u8> {
     let mut bytes = index_prefix_with_extra(index, 1);
     bytes.push(KIND_BUILD_STATE);
+    bytes
+}
+
+/// The index-scoped Partition Key allocator key for `index`.
+#[must_use]
+pub fn partition_key_allocator_key(index: LogicalIndexId) -> Vec<u8> {
+    let mut bytes = index_prefix_with_extra(index, 1);
+    bytes.push(KIND_PARTITION_KEY_ALLOCATOR);
     bytes
 }
 
@@ -905,12 +904,6 @@ pub(crate) fn child_delta_prefix(
     bytes
 }
 
-/// The transient centroid key persisted only while a split target is `ReceivingSplit`.
-#[must_use]
-pub fn centroid_key(index: LogicalIndexId, tree_key: &TreeKey, partition: PartitionKey) -> Vec<u8> {
-    partition_subkind_key(index, tree_key, partition, SUB_CENTROID)
-}
-
 /// A leaf's encoding-center key.
 #[must_use]
 pub fn leaf_center_key(
@@ -1093,6 +1086,7 @@ pub(crate) fn encode_key(key: &LogicalKey) -> Result<Vec<u8>> {
         LogicalKey::IndexNameDirectory(name) => Ok(name_directory_key(name)),
         LogicalKey::Manifest(index) => Ok(manifest_key(*index)),
         LogicalKey::BuildState(index) => Ok(build_state_key(*index)),
+        LogicalKey::PartitionKeyAllocator(index) => Ok(partition_key_allocator_key(*index)),
         LogicalKey::Record { index, id } => record_key(*index, id),
         LogicalKey::Location { index, id } => location_key(*index, id),
         LogicalKey::Payload { index, id } => payload_key(*index, id),
@@ -1107,11 +1101,6 @@ pub(crate) fn encode_key(key: &LogicalKey) -> Result<Vec<u8>> {
             tree_key,
             partition,
         } => Ok(leaf_counter_key(*index, tree_key, *partition)),
-        LogicalKey::Centroid {
-            index,
-            tree_key,
-            partition,
-        } => Ok(centroid_key(*index, tree_key, *partition)),
         LogicalKey::LeafCenter {
             index,
             tree_key,
@@ -1197,6 +1186,9 @@ fn decode_index_key(types: &[DataType], key: &Bytes, offset: usize) -> Result<Lo
         KIND_BUILD_STATE if body.len() == LOGICAL_INDEX_ID_BYTES + 1 => {
             Ok(LogicalKey::BuildState(index))
         }
+        KIND_PARTITION_KEY_ALLOCATOR if body.len() == LOGICAL_INDEX_ID_BYTES + 1 => {
+            Ok(LogicalKey::PartitionKeyAllocator(index))
+        }
         KIND_MANIFEST if body.len() == LOGICAL_INDEX_ID_BYTES + 1 => {
             Ok(LogicalKey::Manifest(index))
         }
@@ -1281,11 +1273,6 @@ fn decode_partition_key(
             tree_key,
             partition,
             chunk: u32::from_be_bytes(terminal.try_into().map_err(|_| corrupt())?),
-        }),
-        SUB_CENTROID if terminal.is_empty() => Ok(LogicalKey::Centroid {
-            index,
-            tree_key,
-            partition,
         }),
         SUB_LEAF_CENTER if terminal.is_empty() => Ok(LogicalKey::LeafCenter {
             index,

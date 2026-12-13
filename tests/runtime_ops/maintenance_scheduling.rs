@@ -151,10 +151,10 @@ async fn wait_for_converged_topology(
             .await
             .expect("list partitions");
         let hints = maintenance_hint_count(backend, index.logical_index_id()).await;
-        let ready = partitions.iter().all(|(_, pk, header)| {
+        let ready = partitions.iter().all(|(_, _pk, header)| {
             header.state() == PartitionState::Ready
                 && header.entry_count() <= max_entries
-                && (pk.get() == 1 || header.entry_count() >= min_entries)
+                && (header.parent_hint().is_none() || header.entry_count() >= min_entries)
         });
         if ready && hints == 0 {
             return;

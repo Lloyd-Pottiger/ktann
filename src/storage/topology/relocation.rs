@@ -409,7 +409,7 @@ pub(super) async fn stage_leaf_moves<T: WriteTxn>(
                     .header(target)
                     .ok_or_else(corrupt)?
                     .with_leaf_delta(delta)?;
-                if maintenance_hints::is_actionable(manifest.config(), target, after) {
+                if maintenance_hints::is_actionable(manifest.config(), after) {
                     followups.push(target);
                 }
             }
@@ -678,7 +678,7 @@ pub async fn relocate_child_entries<T: WriteTxn>(
                 initial,
                 updated,
             )?;
-            if maintenance_hints::is_actionable(config, target, updated) {
+            if maintenance_hints::is_actionable(config, updated) {
                 followups.push(target);
             }
         }

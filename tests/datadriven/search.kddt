@@ -143,7 +143,7 @@ usage: scanned_tree_keys=1 visited_partitions=1 visited_leaf_entries=6
 # Tie order is global: identical after a root split scatters the duplicates.
 split tree=1 partition=1
 ----
-pk=1: split into left=2 right=3
+pk=1: split into left=3 right=4
 
 search k=4 vector=[0,0]
 ----
@@ -186,10 +186,10 @@ f: true
 
 format-tree
 ----
-tree 0: root pk=1
-  pk=1 level=2 state=Ready count=2
-    pk=2 level=1 state=Ready count=0
+tree 0: root pk=2
+  pk=2 level=2 state=Ready count=2
     pk=3 level=1 state=Ready count=0
+    pk=4 level=1 state=Ready count=0
 
 search k=3 vector=[0,0]
 ----
@@ -238,7 +238,7 @@ usage: scanned_tree_keys=1 visited_partitions=1 visited_leaf_entries=6
 
 split tree=1 partition=1
 ----
-pk=1: split into left=2 right=3
+pk=1: split into left=3 right=4
 
 search k=4 vector=[1,0]
 ----
@@ -281,7 +281,7 @@ usage: scanned_tree_keys=1 visited_partitions=1 visited_leaf_entries=6
 
 split tree=1 partition=1
 ----
-pk=1: split into left=2 right=3
+pk=1: split into left=3 right=4
 
 search k=4 vector=[1,0]
 ----
