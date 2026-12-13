@@ -63,9 +63,9 @@ updates, and search options. For initial datasets, see
   **Tree Keys** and evaluate exact filters over columnar **Leaf Entries** before
   candidate selection. Filtered traversal fills an effective-leaf beam per tree
   while unfiltered searches use level-scaled beam traversal.
-- **Combine partitioned storage with graph-accelerated routing.** Optional
-  partition-local HNSW graphs make wider internal partitions practical to search
-  without maintaining a resident global graph. Compact 1-bit RaBitQ codes,
+- **Combine partitioned storage with quantized SIMD routing.** Wide internal
+  partitions score quantized `i8` child centroids directly via tiled SIMD
+  without maintaining any persisted or resident graph. Compact 1-bit RaBitQ codes,
   relative to a per-leaf center, screen leaf candidates with probabilistic error bounds
   before exact `f64` reranking over original vectors,
   backed by a runtime-owned **Partition Cache**. L2, cosine, and inner-product
@@ -119,11 +119,10 @@ The design combines
 [C-SPANN](https://www.cockroachlabs.com/blog/cspann-real-time-indexing-billions-vectors/)-style
 partitioned trees with the broader centroid exploration of
 [SPANN](https://www.microsoft.com/en-us/research/wp-content/uploads/2021/11/SPANN_finalversion1.pdf)
-and [SPFresh](https://arxiv.org/html/2410.14452v1). KTANN uses wider internal
-partitions with optional partition-local HNSW graphs so more child centroids
-compete at each routing step while keeping the tree as the storage and
-maintenance unit. See the [partition-local HNSW design](docs/design/partition-local-hnsw.md)
-for details.
+and [SPFresh](https://arxiv.org/html/2410.14452v1). KTANN uses wide internal
+partitions (`4,096` child centroids by default) scored directly with tiled `i8`
+SIMD so more child centroids compete at each routing step while keeping the tree
+as the sole storage and maintenance unit.
 
 Search is approximate: exact `f64` reranking scores an engine-sized candidate
 pool rather than guaranteeing global top-k results. Caller-configurable

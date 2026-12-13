@@ -2,10 +2,9 @@
 //!
 //! A partition is worth offering only when its committed Header can advance:
 //! an oversized `Ready` partition can split, an undersized non-root `Ready`
-//! partition can begin a merge, an internal `Ready` partition can require
-//! graph maintenance, and durable split/merge source states can resume.
-//! Healthy `Ready` partitions and `ReceivingSplit` targets cannot advance and
-//! stay out of the process-local queue.
+//! partition can begin a merge, and durable split/merge source states can
+//! resume. Healthy `Ready` partitions and `ReceivingSplit` targets cannot
+//! advance and stay out of the process-local queue.
 //!
 //! Classification is owned by `maintenance_hints::classify`. Execution reads
 //! the authoritative Partition Header once, then dispatches directly to the
@@ -21,7 +20,7 @@ use crate::storage::keys::TreeKey;
 use crate::storage::maintenance_hints;
 use crate::storage::values::{IndexManifest, PartitionHeader, PartitionState};
 
-use super::{graph, merge, split};
+use super::{merge, split};
 
 pub(crate) use super::split::SplitDrainCache;
 
@@ -53,9 +52,6 @@ pub(crate) enum StepStatus {
     Drained,
     /// A durable split or merge completed and updated tree topology.
     TopologyCompleted,
-    /// Decoupled graph maintenance published or dropped a partition-local graph.
-    /// `recheck` is `true` when the committed Header remains immediately actionable.
-    GraphCompleted { recheck: bool },
     /// A `Merging` source currently has no legal same-level `Ready` target.
     Stalled,
 }
@@ -151,10 +147,8 @@ pub(super) fn split_followups(
 pub(crate) struct StepContext<'a, B: Backend> {
     pub(crate) retry: &'a RetryPolicy,
     pub(crate) runtime: Option<&'a crate::runtime::RuntimeInner<B>>,
-    pub(crate) graph: Option<&'a crate::runtime::graph_maintenance::GraphMaintenance>,
     pub(crate) cache: Option<&'a crate::search::cache::PartitionCache>,
     pub(crate) cancel: Option<&'a tokio_util::sync::CancellationToken>,
-    pub(crate) working_bytes: usize,
 }
 
 impl<B: Backend> Clone for StepContext<'_, B> {
@@ -172,25 +166,9 @@ impl<'a, B: Backend> StepContext<'a, B> {
         Self {
             retry,
             runtime: None,
-            graph: None,
             cache: None,
             cancel: None,
-            working_bytes: crate::api::RuntimeConfig::default().routing_working_bytes(),
         }
-    }
-
-    /// Builds a bounded maintenance [`RoutingExecution`] when a cache is
-    /// available, using the configured working-memory ceiling.
-    pub(crate) fn routing_execution(
-        &self,
-    ) -> Option<crate::runtime::routing_graph::RoutingExecution<'static>> {
-        self.cache?;
-        Some(
-            crate::runtime::routing_graph::RoutingExecution::for_maintenance(
-                self.working_bytes,
-                self.cancel,
-            ),
-        )
     }
 }
 
@@ -252,15 +230,11 @@ pub(crate) async fn execute<'a, B: Backend>(
             *split_cache = None;
             merge::advance_observed(backend, manifest, tree_key, partition, ctx, authority).await
         }
-        FixupKind::Graph => {
-            *split_cache = None;
-            graph::advance_observed(backend, manifest, tree_key, partition, ctx, authority).await
-        }
     }
 }
 
-/// Runs one unified Fixup step (split, merge, or decoupled graph maintenance)
-/// for integration and crash-recovery tests without spawning background workers.
+/// Runs one unified Fixup step (split or merge) for integration and
+/// crash-recovery tests without spawning background workers.
 #[cfg(feature = "test-support")]
 pub async fn advance_partition<B: Backend>(
     backend: &B,
@@ -268,20 +242,13 @@ pub async fn advance_partition<B: Backend>(
     tree_key: &TreeKey,
     partition: PartitionKey,
     retry: &RetryPolicy,
-    graph_maint: Option<&crate::runtime::graph_maintenance::GraphMaintenance>,
 ) -> Result<()> {
     let Preflight::Ready { authority, action } =
         preflight(backend, manifest, tree_key, partition).await?
     else {
         return Ok(());
     };
-    let mut ctx = StepContext::standalone(retry);
-    if let Some(graph) = graph_maint {
-        ctx.graph = Some(graph);
-        ctx.cache = Some(graph.cache());
-        ctx.cancel = Some(graph.cancellation());
-        ctx.working_bytes = graph.working_bytes();
-    }
+    let ctx = StepContext::standalone(retry);
     let mut split_cache = None;
     execute(
         backend,

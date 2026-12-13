@@ -13,7 +13,7 @@ comparisons. Results are empirical measurements, not an SLA.
 | `ktann-bench run --profile large` | Cohere 1M / SIFT1M recall versus query cost | Main evidence for ANN quality and routing decisions |
 | `ktann-bench run --profile diagnostic` | Fashion-MNIST high-dimensional queries and sustained admission saturation | On demand for relevant query or admission changes |
 | [`ktann-vdbbench-bridge`](vdbbench.md) | Bulk Build phase costs and VectorDBBench query/filter workloads | Construction changes and external benchmark comparisons |
-| [`ktann-mutable-graph`](routing-experiments.md#local-graph-update-history-ktann-mutable-graph) | Recall and resource costs after repeated updates, deletes, inserts, and maintenance | Changes to graph updates, routing, or maintenance |
+| [`ktann-mutable-graph`](routing-experiments.md#mutable-tree-update-history-ktann-mutable-graph) | Recall and resource costs after repeated updates, deletes, inserts, and maintenance | Changes to routing or maintenance |
 
 Frozen-layout routing sweeps are documented in
 [Routing experiments](routing-experiments.md). Keep exact-rerank budgets fixed
@@ -161,13 +161,6 @@ Default regression thresholds (overridable via
 | Mean recall | `> 0.02` absolute drop |
 | Overall admission rejection rate | `> 0.05` absolute increase |
 
-## Adaptive write routing
-
-Graph-enabled indexes use exact scoring below `1,024` internal nodes and local
-HNSW at or above `1,024` per snapshot-authoritative body with no write-routing
-experiment switches; see
-[foreground write routing](../docs/design/partition-local-hnsw.md#foreground-write-routing).
-
 ## Harness source layout
 
 - `src/scenario.rs`: deterministic scenario matrix and validated configuration.
@@ -175,7 +168,7 @@ experiment switches; see
   split into `runner/construction.rs`, `runner/workload.rs`,
   `runner/lifecycle.rs`, and `runner/quality.rs`.
 - `src/bridge.rs` and `src/bridge/bulk.rs`: VectorDBBench Unix socket bridge.
-- `src/bin/mutable_graph.rs`: multi-round mutable graph lifecycle runner.
+- `src/bin/mutable_graph.rs`: multi-round mutable tree lifecycle runner.
 
 Keep setup, warmup, timed execution, resource sampling, maintenance waits, and
 verification in order so report comparability stays intact.

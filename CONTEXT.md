@@ -96,10 +96,6 @@ _Avoid_: Shard, bucket
 A searchable derived projection of one Vector Record within a Leaf Partition, keyed by Record ID and storing non-Tree-Key filter fields and a RaBitQ code relative to its Leaf Partition's encoding center.
 _Avoid_: Vector Record, search result
 
-**Local Graph Index**:
-A Logical Index with per-partition local HNSW routing graphs maintained asynchronously from committed internal Child Entry membership.
-_Avoid_: Global HNSW graph, staging graph
-
 **Child Entry**:
 An internal-partition entry containing one child Partition Key and its immutable centroid projection.
 _Avoid_: Parent pointer, Leaf Entry
@@ -187,7 +183,6 @@ _Avoid_: Signed token, checkpoint
 - A **Partition Header** tracks an exact entry count; reaching zero is sufficient for structural removal without rescanning entries.
 - **Structure Maintenance** keeps every committed Active topology state searchable without a durable work queue, global owner, or lease; search is strictly read-only, and missed work recovers via **Maintenance Hints**.
 - A **Filter Predicate** enforces exact SQL three-valued eligibility on every returned hit; **Tree Keys** conservatively select trees before exact per-entry evaluation in leaves.
-- A **Local Graph Index** binds an asynchronously maintained, snapshot-validated local HNSW graph to each sufficiently large internal partition while preserving the tree as the authoritative storage and maintenance structure.
 - A **Search Outcome** is governed by one **Search Budget** across **Tree Fan-out**, traversal, and exact reranking over one consistent backend snapshot; results depend only on the snapshot and budgets, not on **Partition Cache** warmth.
 - **Bulk Build** reserves a hidden `Building` **Logical Index** with a **Build State**, exchanges **Stage Artifacts** across **Coarse Shards**, writes serving data through the **Build Units** of one claimed **Shard Map**, and atomically transitions the index to Active once one **Unit Receipt** per unit verifies exact membership and tree closure.
 - **Index Verification** runs read-only (single-snapshot alongside live foreground work, or quiescent across renewed snapshots) and never mutates or repairs persistent state.

@@ -1167,9 +1167,6 @@ mod tests {
             7,
             None,
             PartitionTransition::Ready,
-            entries.len() as u64,
-            0,
-            0,
             body.child_digest(),
         )
         .unwrap();
@@ -1212,9 +1209,6 @@ mod tests {
             7 + crate::storage::values::CHILD_DELTA_WINDOW + 1,
             None,
             PartitionTransition::Ready,
-            entries.len() as u64,
-            0,
-            0,
             header.child_digest(),
         )
         .unwrap();
@@ -1255,9 +1249,6 @@ mod tests {
             3,
             None,
             PartitionTransition::Ready,
-            count as u64,
-            0,
-            0,
             body.child_digest(),
         )
         .unwrap();

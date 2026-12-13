@@ -1,6 +1,6 @@
 //! End-to-end `Metric::InnerProduct` Option A+ (Metric-Separated MIPS) tests:
 //! multi-shell Bulk Build + Stage 3 flat balanced Lloyd and continuous 10x-norm
-//! online inserts with partition-local HNSW graph updates.
+//! online inserts and background split/merge maintenance.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use ktann::api::{
-    BulkBuildOptions, BulkWorkerOptions, IndexConfig, LocalGraphConfig, LogicalIndexId, Metric,
-    Mutation, PartitionKey, Record, RoutingMode, RuntimeConfig, SearchOptions, SearchRequest,
+    BulkBuildOptions, BulkWorkerOptions, IndexConfig, LogicalIndexId, Metric, Mutation,
+    PartitionKey, Record, RuntimeConfig, SearchOptions, SearchRequest,
 };
 use ktann::runtime::Runtime;
 use ktann::storage::backend::{Backend, ScanLimits};
@@ -171,8 +171,7 @@ async fn varying_norm_inner_product_bulk_build_separates_shells_and_preserves_mi
         .with_leaf_partition_entries(8, 32)
         .unwrap()
         .with_internal_partition_entries(8, 256)
-        .unwrap()
-        .with_local_graph(LocalGraphConfig::new(12, 128, [17; 32]).unwrap());
+        .unwrap();
 
     let records: Arc<Vec<Record>> = Arc::new(
         dataset
@@ -249,33 +248,28 @@ async fn varying_norm_inner_product_bulk_build_separates_shells_and_preserves_mi
                 .collect()
         }))
         .collect();
-    for mode in [RoutingMode::Exact, RoutingMode::PartitionLocalHnsw] {
-        let mut matched = 0_usize;
-        for q in &queries {
-            let truth = exact_mips_top_k(&dataset, q, k);
-            let outcome = index
-                .search(
-                    SearchRequest::new(q.clone(), k).unwrap().with_options(
-                        SearchOptions::default()
-                            .with_routing_mode(mode)
-                            .with_leaf_beam_size(16)
-                            .unwrap(),
-                    ),
-                )
-                .await
-                .unwrap();
-            assert_eq!(outcome.hits.len(), k);
-            for hit in &outcome.hits {
-                let id = u64::from_be_bytes(hit.id().as_ref().try_into().unwrap());
-                matched += usize::from(truth.contains(&id));
-            }
+    let mut matched = 0_usize;
+    for q in &queries {
+        let truth = exact_mips_top_k(&dataset, q, k);
+        let outcome = index
+            .search(
+                SearchRequest::new(q.clone(), k)
+                    .unwrap()
+                    .with_options(SearchOptions::default().with_leaf_beam_size(16).unwrap()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(outcome.hits.len(), k);
+        for hit in &outcome.hits {
+            let id = u64::from_be_bytes(hit.id().as_ref().try_into().unwrap());
+            matched += usize::from(truth.contains(&id));
         }
-        let recall = matched as f64 / (queries.len() * k) as f64;
-        assert!(
-            recall > 0.95,
-            "varying-norm IP Bulk Build recall@{k} under {mode:?} must exceed 95%, got {recall:.4}"
-        );
     }
+    let recall = matched as f64 / (queries.len() * k) as f64;
+    assert!(
+        recall > 0.95,
+        "varying-norm IP Bulk Build recall@{k} must exceed 95%, got {recall:.4}"
+    );
 
     rt.shutdown().await.unwrap();
 }
@@ -313,8 +307,7 @@ async fn continuous_online_inserts_at_10x_max_norm_after_bulk_build_maintain_mip
         .with_leaf_partition_entries(4, 16)
         .unwrap()
         .with_internal_partition_entries(8, 256)
-        .unwrap()
-        .with_local_graph(LocalGraphConfig::new(12, 128, [23; 32]).unwrap());
+        .unwrap();
 
     let records: Arc<Vec<Record>> = Arc::new(
         dataset
@@ -371,7 +364,7 @@ async fn continuous_online_inserts_at_10x_max_norm_after_bulk_build_maintain_mip
         index.batch_mutate(batch).await.unwrap();
     }
 
-    // Wait for background split maintenance and atomic local-HNSW updates to settle.
+    // Wait for background split maintenance to settle.
     let deadline = Instant::now() + Duration::from_secs(30);
     let state = loop {
         let state = scan_tree_state(&memory, index.logical_index_id()).await;
@@ -417,34 +410,29 @@ async fn continuous_online_inserts_at_10x_max_norm_after_bulk_build_maintain_mip
                 .collect()
         }))
         .collect();
-    for mode in [RoutingMode::Exact, RoutingMode::PartitionLocalHnsw] {
-        let mut matched = 0_usize;
-        for q in &queries {
-            let truth = exact_mips_top_k(&dataset, q, k);
-            let outcome = index
-                .search(
-                    SearchRequest::new(q.clone(), k).unwrap().with_options(
-                        SearchOptions::default()
-                            .with_routing_mode(mode)
-                            .with_leaf_beam_size(16)
-                            .unwrap(),
-                    ),
-                )
-                .await
-                .unwrap();
-            assert_eq!(outcome.hits.len(), k);
-            for hit in &outcome.hits {
-                assert!(hit.distance().is_finite());
-                let id = u64::from_be_bytes(hit.id().as_ref().try_into().unwrap());
-                matched += usize::from(truth.contains(&id));
-            }
+    let mut matched = 0_usize;
+    for q in &queries {
+        let truth = exact_mips_top_k(&dataset, q, k);
+        let outcome = index
+            .search(
+                SearchRequest::new(q.clone(), k)
+                    .unwrap()
+                    .with_options(SearchOptions::default().with_leaf_beam_size(16).unwrap()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(outcome.hits.len(), k);
+        for hit in &outcome.hits {
+            assert!(hit.distance().is_finite());
+            let id = u64::from_be_bytes(hit.id().as_ref().try_into().unwrap());
+            matched += usize::from(truth.contains(&id));
         }
-        let recall = matched as f64 / (queries.len() * k) as f64;
-        assert!(
-            recall > 0.95,
-            "post-10x-insert IP recall@{k} under {mode:?} must exceed 95%, got {recall:.4}"
-        );
     }
+    let recall = matched as f64 / (queries.len() * k) as f64;
+    assert!(
+        recall > 0.95,
+        "post-10x-insert IP recall@{k} must exceed 95%, got {recall:.4}"
+    );
 
     rt.shutdown().await.unwrap();
 }

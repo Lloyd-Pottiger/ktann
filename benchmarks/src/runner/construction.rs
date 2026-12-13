@@ -485,9 +485,6 @@ async fn prepare_bulk_index<B: Backend>(
     let imported_io = backend_counters.snapshot();
     let import_seconds = started.elapsed().as_secs_f64();
     let metrics = capture.snapshot();
-    let graph_build_seconds = metrics.histogram("ktann.routing.build_seconds", &[]);
-    let graph_native_peak_bytes = metrics.histogram("ktann.routing.native_build_peak_bytes", &[]);
-    let stored_graph_bytes = metrics.counter("ktann.routing.stored_graph_bytes", &[]);
     let import = ConstructionPhase {
         resources: phase_resources(
             import_seconds,
@@ -533,9 +530,6 @@ async fn prepare_bulk_index<B: Backend>(
         "scratch_written_bytes": stages.scratch_written_bytes(),
         "peak_scratch_bytes": stages.peak_scratch_bytes(),
         "rotation_seed": stages.rotation_seed(),
-        "graph_build_seconds": graph_build_seconds,
-        "graph_native_peak_bytes": graph_native_peak_bytes,
-        "stored_graph_bytes": stored_graph_bytes,
     });
     bulk.as_object_mut()
         .expect("bulk report object")

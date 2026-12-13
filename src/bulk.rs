@@ -7,7 +7,6 @@
 pub(crate) mod artifact;
 pub(crate) mod clustering;
 pub(crate) mod digest;
-pub(crate) mod graphs;
 pub(crate) mod plan;
 pub(crate) mod receipt;
 pub(crate) mod sharded;

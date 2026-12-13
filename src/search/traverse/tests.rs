@@ -1,40 +1,32 @@
 //! Traversal contracts spanning scheduling, snapshot reads, batching, caching,
-//! filtered `EffectiveLeaves`, local-HNSW routing, and fail-closed corruption.
+//! filtered `EffectiveLeaves`, and fail-closed corruption.
 
-use crate::search::rabitq::CentroidQuery;
-use crate::storage::values::PartitionCentroid;
 use std::borrow::Cow;
-use std::future::Future;
-use std::sync::Arc;
 
 use bytes::Bytes;
-use metrics_util::debugging::DebuggingRecorder;
 
 use crate::api::{
-    CompareOp, DEFAULT_EF_SEARCH, DataType, ErrorKind, FieldId, FieldSchema, IndexConfig,
-    LocalGraphConfig, LogicalIndexId, Metric, PartitionKey, Predicate, Result, SearchBudgets,
-    Value,
+    CompareOp, DataType, ErrorKind, FieldId, FieldSchema, IndexConfig, LogicalIndexId, Metric,
+    Predicate, Result, SearchBudgets, Value,
 };
-use crate::observe::test_support::{counter_sum, snapshot_counters};
-use crate::search::cache::{CacheKey, CachedBody, InternalBody, PartitionCache, PartitionKind};
+use crate::search::cache::PartitionCache;
 use crate::search::candidates::LeafRef;
-use crate::search::local_hnsw::persistence::{self, GraphSource};
 use crate::search::numeric::VectorKernel;
 use crate::search::plan::TreePredicates;
 use crate::search::predicate::{CompiledFilter, CompiledPredicate};
-use crate::search::rabitq::{LeafCenter, ValidatedRaBitQ};
+use crate::search::rabitq::{CentroidQuery, LeafCenter, ValidatedRaBitQ};
 use crate::storage::ReadLogicalTxn;
 use crate::storage::keys::{self, TreeKey};
 use crate::storage::test_support::{MockReadTxn, id, pk};
 use crate::storage::values::{
-    ChildEntry, GRAPH_MIN_NODES, IndexLifecycle, IndexManifest, LeafCenterValue, LeafEntry,
+    ChildEntry, IndexLifecycle, IndexManifest, LeafCenterValue, LeafEntry, PartitionCentroid,
     PartitionHeader, PartitionState, PartitionTransition, PersistentValue, StoredHeader,
     TreeManifest, ValueCodec,
 };
 
 use super::{
-    BODY_PREFETCH_BATCH, CoopBudget, PARTITION_METADATA_BATCH, RaBitQQuery, RoutingExecution,
-    RoutingMode, Traversal, TraversalOutcome, TraversalRequest, VisitContext,
+    BODY_PREFETCH_BATCH, CoopBudget, PARTITION_METADATA_BATCH, RaBitQQuery, Traversal,
+    TraversalOutcome, TraversalRequest, VisitContext,
 };
 
 const DIMENSION: usize = 2;
@@ -44,18 +36,16 @@ const SEED: [u8; 32] = [9; 32];
 /// The test query: at the L2 origin a stored vector's distance is its squared
 /// norm, so well-separated norms give a known deterministic candidate set.
 const QUERY: [f32; DIMENSION] = [0.0, 0.0];
-const GRAPH_ROUTING_MODES: [RoutingMode; 2] = [RoutingMode::Exact, RoutingMode::PartitionLocalHnsw];
 const DEFAULT_CACHE_BYTES: u64 = 1 << 20;
 const DEFAULT_WORKING_BYTES: usize = 256 << 20;
 
-fn graphless_manifest_with_leaf_bounds(min_leaf: u32, max_leaf: u32) -> IndexManifest {
+fn manifest_with_leaf_bounds(min_leaf: u32, max_leaf: u32) -> IndexManifest {
     let fields = vec![
         FieldSchema::new("k", DataType::I64).expect("valid field"),
         FieldSchema::new("x", DataType::I64).expect("valid field"),
     ];
     let config = IndexConfig::new(DIMENSION, Metric::L2)
         .expect("valid config")
-        .without_local_graph()
         .with_leaf_partition_entries(min_leaf, max_leaf)
         .expect("valid leaf bounds")
         .with_fields(fields)
@@ -65,24 +55,11 @@ fn graphless_manifest_with_leaf_bounds(min_leaf: u32, max_leaf: u32) -> IndexMan
     IndexManifest::new(IndexLifecycle::Active, id(1), config, SEED).expect("valid manifest")
 }
 
-fn graphless_manifest() -> IndexManifest {
+fn default_manifest() -> IndexManifest {
     // Fixture leaf helpers populate 1-entry leaves; set min_leaf = 1 so full
     // synthetic leaves earn 1.0 credit, while dedicated fractional-credit tests
-    // use `graphless_manifest_with_leaf_bounds(64, 512)`.
-    graphless_manifest_with_leaf_bounds(1, 2)
-}
-
-fn local_graph_manifest() -> IndexManifest {
-    let base = graphless_manifest();
-    IndexManifest::new(
-        IndexLifecycle::Active,
-        id(1),
-        base.config()
-            .clone()
-            .with_local_graph(LocalGraphConfig::new(4, 32, SEED).expect("valid local graph")),
-        SEED,
-    )
-    .expect("valid local-graph manifest")
+    // use `manifest_with_leaf_bounds(64, 512)`.
+    manifest_with_leaf_bounds(1, 2)
 }
 
 fn tree_key(value: i64) -> TreeKey {
@@ -138,59 +115,6 @@ fn assert_corruption(result: Result<TraversalOutcome>) {
     );
 }
 
-fn current_thread_rt() -> tokio::runtime::Runtime {
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("current-thread tokio runtime")
-}
-
-fn with_metrics<R>(f: impl FnOnce() -> R) -> (R, DebuggingRecorder) {
-    let recorder = DebuggingRecorder::new();
-    let result = metrics::with_local_recorder(&recorder, f);
-    (result, recorder)
-}
-
-fn cache_lookup_counts(recorder: &DebuggingRecorder, level: &str) -> (u64, u64, u64) {
-    let counters = snapshot_counters(&recorder.snapshotter());
-    (
-        counter_sum(
-            &counters,
-            "ktann.cache.lookup",
-            &[("level", level), ("result", "hit")],
-        ),
-        counter_sum(
-            &counters,
-            "ktann.cache.lookup",
-            &[("level", level), ("result", "stale_miss")],
-        ),
-        counter_sum(
-            &counters,
-            "ktann.cache.lookup",
-            &[("level", level), ("result", "miss")],
-        ),
-    )
-}
-
-async fn min_working_bytes<F, Fut>(mut probe: F) -> usize
-where
-    F: FnMut(usize) -> Fut,
-    Fut: Future<Output = Result<TraversalOutcome>>,
-{
-    let (mut lo, mut hi) = (1_usize, 8 << 20_usize);
-    while lo < hi {
-        let mid = (lo + hi) / 2;
-        match probe(mid).await {
-            Ok(_) => hi = mid,
-            Err(err) => {
-                assert_eq!(err.kind(), ErrorKind::LimitExceeded);
-                lo = mid + 1;
-            }
-        }
-    }
-    lo
-}
-
 /// Owned key-value fixture and traversal runner for one Logical Index.
 struct Fixture {
     manifest: IndexManifest,
@@ -208,11 +132,11 @@ impl Fixture {
     }
 
     fn graphless() -> Self {
-        Self::with_manifest(graphless_manifest())
+        Self::with_manifest(default_manifest())
     }
 
     fn graphless_with_max_internal(max_internal: u32) -> Self {
-        let base = graphless_manifest();
+        let base = default_manifest();
         let config = base
             .config()
             .clone()
@@ -225,11 +149,7 @@ impl Fixture {
     }
 
     fn graphless_with_leaf_bounds(min_leaf: u32, max_leaf: u32) -> Self {
-        Self::with_manifest(graphless_manifest_with_leaf_bounds(min_leaf, max_leaf))
-    }
-
-    fn local_graph() -> Self {
-        Self::with_manifest(local_graph_manifest())
+        Self::with_manifest(manifest_with_leaf_bounds(min_leaf, max_leaf))
     }
 
     fn index(&self) -> LogicalIndexId {
@@ -387,9 +307,6 @@ impl Fixture {
                     header.cache_epoch(),
                     header.parent_hint(),
                     header.transition(),
-                    header.child_edits(),
-                    header.graph_epoch(),
-                    header.graph_edits(),
                     digest,
                 )
                 .expect("valid updated internal header");
@@ -406,86 +323,6 @@ impl Fixture {
         self.child(tree, parent, leaf, [dist, 0.0]);
         self.header(tree, leaf, 1, 1, PartitionState::Ready);
         self.entry(tree, leaf, rid, x, [dist, 0.0]);
-    }
-
-    /// Builds and persists a local-HNSW descriptor and chunks for a `Ready` internal partition.
-    fn persist_local_graph(
-        &mut self,
-        tree: &TreeKey,
-        parent: u64,
-        level: u32,
-        children: &[(PartitionKey, ChildEntry)],
-    ) {
-        let index = self.index();
-        let body = InternalBody::try_from_child_entries(children, DIMENSION, &|| Ok(()))
-            .expect("valid internal body");
-        let count = u32::try_from(children.len()).expect("child count fits u32");
-        let parent_hint = (parent != 1).then_some(pk(1));
-        let header = PartitionHeader::new_internal(
-            level,
-            count,
-            1,
-            parent_hint,
-            PartitionTransition::Ready,
-            u64::from(count),
-            1,
-            u64::from(count),
-            body.child_digest(),
-        )
-        .expect("valid header");
-        self.upsert(
-            keys::header_key(index, tree, pk(parent)),
-            PersistentValue::PartitionHeader(StoredHeader::from(header)),
-        );
-        let records = persistence::build_records(
-            &body,
-            self.kernel.metric_kernel(),
-            GraphSource {
-                index,
-                tree,
-                parent: pk(parent),
-                header,
-                parameters: self
-                    .manifest
-                    .config()
-                    .local_graph()
-                    .expect("local graph enabled")
-                    .parameters(),
-            },
-            16 << 20,
-            &|| Ok(()),
-        )
-        .expect("build local graph records")
-        .records;
-        self.push(
-            keys::graph_descriptor_key(index, tree, pk(parent)),
-            PersistentValue::GraphDescriptor(records.descriptor.clone()),
-        );
-        for (ordinal, chunk) in records.chunks() {
-            self.push(
-                keys::graph_chunk_key(index, tree, pk(parent), ordinal),
-                PersistentValue::GraphChunk(chunk),
-            );
-        }
-    }
-
-    /// Populates a `Ready` level-2 HNSW parent with `GRAPH_MIN_NODES` linked leaves and
-    /// persists its local HNSW graph.
-    fn hnsw_leaf_parent(
-        &mut self,
-        tree: &TreeKey,
-        parent: u64,
-        mut leaf_fn: impl FnMut(u64) -> (u64, f32, i64, bool, String),
-    ) -> Vec<(PartitionKey, ChildEntry)> {
-        self.header(tree, parent, 2, GRAPH_MIN_NODES, PartitionState::Ready);
-        let mut children = Vec::with_capacity(GRAPH_MIN_NODES as usize);
-        for offset in 0..u64::from(GRAPH_MIN_NODES) {
-            let (leaf, dist, val, _unused, name) = leaf_fn(offset);
-            children.push((pk(leaf), ChildEntry::new(vec![dist, 0.0])));
-            self.child_leaf(tree, parent, leaf, &name, val, dist);
-        }
-        self.persist_local_graph(tree, parent, 2, &children);
-        children
     }
 
     fn raw_entry(&mut self, tree: &TreeKey, partition: u64, record_id: &str, value: Vec<u8>) {
@@ -527,18 +364,15 @@ impl Fixture {
             predicates: TreePredicates::None,
             visits,
             beam,
-            mode: RoutingMode::Exact,
-            ef_search: None,
             rerank_capacity: None,
             prefetched_root: None,
             cache: None,
             cache_bytes: DEFAULT_CACHE_BYTES,
             working_bytes: DEFAULT_WORKING_BYTES,
-            record_keys: false,
         }
     }
 
-    /// Runs an `EffectiveLeaves` search for `x = 100` in Exact mode with 1 MiB working bytes.
+    /// Runs an `EffectiveLeaves` search for `x = 100` with 8 MiB working bytes.
     async fn filtered(
         &self,
         trees: &[TreeKey],
@@ -567,14 +401,11 @@ struct Query<'a> {
     predicates: TreePredicates<'a>,
     visits: u32,
     beam: u32,
-    mode: RoutingMode,
-    ef_search: Option<usize>,
     rerank_capacity: Option<usize>,
     prefetched_root: Option<PartitionHeader>,
     cache: Option<&'a PartitionCache>,
     cache_bytes: u64,
     working_bytes: usize,
-    record_keys: bool,
 }
 
 impl<'a> Query<'a> {
@@ -592,22 +423,6 @@ impl<'a> Query<'a> {
 
     fn per_tree(mut self, predicates: Vec<Option<CompiledPredicate>>) -> Self {
         self.predicates = TreePredicates::PerTree(predicates);
-        self
-    }
-
-    fn mode(mut self, mode: RoutingMode) -> Self {
-        self.mode = mode;
-        self
-    }
-
-    fn hnsw(mut self, ef_search: usize) -> Self {
-        self.mode = RoutingMode::PartitionLocalHnsw;
-        self.ef_search = Some(ef_search);
-        self
-    }
-
-    fn ef_search(mut self, ef_search: usize) -> Self {
-        self.ef_search = Some(ef_search);
         self
     }
 
@@ -637,11 +452,6 @@ impl<'a> Query<'a> {
         self
     }
 
-    fn record_keys(mut self) -> Self {
-        self.record_keys = true;
-        self
-    }
-
     async fn run(self) -> (Result<TraversalOutcome>, MockReadTxn) {
         let owned_cache;
         let cache = match self.cache {
@@ -651,13 +461,8 @@ impl<'a> Query<'a> {
                 &owned_cache
             }
         };
-        let mock = if self.record_keys {
-            MockReadTxn::new(self.items.to_vec()).with_key_recording()
-        } else {
-            MockReadTxn::new(self.items.to_vec())
-        };
+        let mock = MockReadTxn::new(self.items.to_vec());
         let mut txn = ReadLogicalTxn::for_index(mock, self.manifest);
-        let execution = RoutingExecution::for_tests(self.working_bytes);
         let mut coop = CoopBudget::new();
         let roots = vec![pk(1); self.trees.len()];
         let req = TraversalRequest {
@@ -669,15 +474,14 @@ impl<'a> Query<'a> {
             budgets: budgets(self.visits),
             rerank_capacity: self.rerank_capacity.unwrap_or(64),
             leaf_beam: self.beam,
-            routing_mode: self.mode,
-            ef_search: self.ef_search.unwrap_or(DEFAULT_EF_SEARCH),
         };
         let outcome = super::traverse(
             &mut txn,
             cache,
             self.kernel.metric_kernel(),
             req,
-            &execution,
+            self.working_bytes,
+            &|| Ok(()),
             &mut coop,
             Default::default(),
         )
@@ -694,308 +498,107 @@ impl<'a> Query<'a> {
     }
 }
 
-/// Builds a 3-level Local Graph Index with 4 level-2 HNSW parents (`pk=2..=5`), each holding
-/// `GRAPH_MIN_NODES` leaves.
-fn four_parent_hnsw_fixture(
-    leaf_val: i64,
-    with_syn: bool,
-) -> (Fixture, TreeKey, Vec<Vec<(PartitionKey, ChildEntry)>>) {
-    let mut f = Fixture::local_graph();
-    let tree = f.tree(1);
-    f.header(&tree, 1, 3, 4, PartitionState::Ready);
-    let mut parent_children = Vec::with_capacity(4);
-    let mut next_pk = 10_u64;
-    for parent_idx in 0..4_u64 {
-        let parent = 2 + parent_idx;
-        let parent_dist = (parent_idx + 1) as f32;
-        f.child(&tree, 1, parent, [parent_dist, 0.0]);
-        let children = f.hnsw_leaf_parent(&tree, parent, |offset| {
-            let leaf = next_pk;
-            next_pk += 1;
-            let dist = parent_dist * 10.0 + offset as f32;
-            (leaf, dist, leaf_val, with_syn, format!("p{parent}_l{leaf}"))
-        });
-        parent_children.push(children);
-    }
-    (f, tree, parent_children)
-}
-
-/// Builds a 3-level Local Graph Index with 3 level-2 HNSW parents (`pk=2..=4`), each holding
-/// `GRAPH_MIN_NODES` leaves configured by `leaf_spec(parent_idx, offset) -> (dist, x)`.
-fn three_parent_hnsw_fixture(
-    parent_dists: [f32; 3],
-    mut leaf_spec: impl FnMut(u64, u64) -> (f32, i64),
-) -> (Fixture, TreeKey) {
-    let mut f = Fixture::local_graph();
-    let tree = f.tree(1);
-    f.header(&tree, 1, 3, 3, PartitionState::Ready);
-    for (parent_idx, base_dist) in parent_dists.into_iter().enumerate() {
-        let parent_idx = parent_idx as u64;
-        let parent = 2 + parent_idx;
-        f.child(&tree, 1, parent, [base_dist, 0.0]);
-        f.hnsw_leaf_parent(&tree, parent, |offset| {
-            let leaf = (parent_idx + 1) * 10_000 + offset;
-            let (dist, val) = leaf_spec(parent_idx, offset);
-            (leaf, dist, val, true, format!("p{parent}_o{offset}"))
-        });
-    }
-    (f, tree)
-}
-
 // =========================================================================
-// 1. Mixed-depth graph prefetch: routing, budgets, descriptors & admission
+// 1. Mixed-depth routing, budgets, and working-memory admission
 // =========================================================================
-
-/// A shallow tree's leaf sorts before a taller tree's non-root graph body.
-struct MixedDepthGraph {
-    fixture: Fixture,
-    trees: [TreeKey; 2],
-}
-
-impl MixedDepthGraph {
-    fn new() -> Self {
-        let mut f = Fixture::local_graph();
-        let a = f.tree(0);
-        let b = f.tree(1);
-        // After both roots, the shallow leaf sorts ahead of B's internal body.
-        // Each internal carries GRAPH_MIN_NODES children so persisted HNSW graphs
-        // are mandatory; distant siblings stay outside beam=1.
-        for (tree, parent, level, child, dist) in
-            [(&a, 1, 2, 2, 0.0), (&b, 1, 3, 2, 10.0), (&b, 2, 2, 3, 1.0)]
-        {
-            f.header(tree, parent, level, GRAPH_MIN_NODES, PartitionState::Ready);
-            let mut children = Vec::with_capacity(GRAPH_MIN_NODES as usize);
-            children.push((pk(child), ChildEntry::new(vec![dist, 0.0])));
-            f.child(tree, parent, child, [dist, 0.0]);
-            for extra in 1..u64::from(GRAPH_MIN_NODES) {
-                let sib_pk = 100 + extra;
-                let sib_dist = 1_000.0 + extra as f32;
-                children.push((pk(sib_pk), ChildEntry::new(vec![sib_dist, 0.0])));
-                f.child(tree, parent, sib_pk, [sib_dist, 0.0]);
-            }
-            f.persist_local_graph(tree, parent, level, &children);
-        }
-        f.header(&a, 2, 1, 1, PartitionState::Ready);
-        f.entry(&a, 2, "a", 0, [0.0, 0.0]);
-        f.header(&b, 3, 1, 1, PartitionState::Ready);
-        f.entry(&b, 3, "b", 0, [1.0, 0.0]);
-        Self {
-            fixture: f,
-            trees: [a, b],
-        }
-    }
-
-    async fn cache(&self, mode: RoutingMode, warm: bool) -> PartitionCache {
-        let cache = PartitionCache::new(DEFAULT_CACHE_BYTES);
-        if warm {
-            self.search(&cache, &self.trees[1..], mode, 10)
-                .await
-                .0
-                .unwrap();
-        }
-        cache
-    }
-
-    async fn search(
-        &self,
-        cache: &PartitionCache,
-        trees: &[TreeKey],
-        mode: RoutingMode,
-        visits: u32,
-    ) -> (Result<TraversalOutcome>, MockReadTxn) {
-        self.fixture
-            .query(trees, visits, 1)
-            .mode(mode)
-            .ef_search(32)
-            .cache(cache)
-            .working_bytes(16 << 20)
-            .run()
-            .await
-    }
-}
 
 #[tokio::test]
-async fn mixed_depth_graph_prefetch_preserves_routing_budgets_and_admission() {
-    let g = MixedDepthGraph::new();
-    for mode in GRAPH_ROUTING_MODES {
-        for warm in [false, true] {
-            for (budget, expected_ids) in [
-                (3, vec![b"a".as_slice()]),
-                (4, vec![b"a".as_slice()]),
-                (5, vec![b"a".as_slice(), b"b".as_slice()]),
-            ] {
-                let cache = g.cache(mode, warm).await;
-                let out = g.search(&cache, &g.trees, mode, budget).await.0.unwrap();
-                assert_eq!(out.visited_partitions(), budget);
-                assert_eq!(out.partition_budget_exhausted, budget < 5);
-                assert_eq!(out.visited_leaf_entries(), expected_ids.len() as u64);
-                assert_eq!(candidate_ids(&out), expected_ids);
-            }
+async fn mixed_depth_traversal_preserves_routing_budgets_and_admission() {
+    let mut f = Fixture::graphless();
+    let a = f.tree(0);
+    let b = f.tree(1);
+    f.header(&a, 1, 2, 1, PartitionState::Ready);
+    f.child_leaf(&a, 1, 2, "a", 0, 0.0);
+    f.header(&b, 1, 3, 1, PartitionState::Ready);
+    f.child(&b, 1, 2, [10.0, 0.0]);
+    f.header(&b, 2, 2, 1, PartitionState::Ready);
+    f.child_leaf(&b, 2, 3, "b", 0, 1.0);
+    let trees = [a, b];
 
-            // Working-resource admission at a mixed root frontier (tree A root
-            // leaf before tree B root internal): leaf visits before the internal
-            // partition trips `routing_working_bytes = 1`.
-            let mut mixed = Fixture::local_graph();
-            let ma = mixed.tree(0);
-            let mb = mixed.tree(1);
-            mixed.header(&ma, 1, 1, 1, PartitionState::Ready);
-            mixed.entry(&ma, 1, "a", 0, [0.0, 0.0]);
-            mixed.header(&mb, 1, 2, GRAPH_MIN_NODES, PartitionState::Ready);
-            let mut children = Vec::with_capacity(GRAPH_MIN_NODES as usize);
-            children.push((pk(2), ChildEntry::new(vec![1.0, 0.0])));
-            mixed.child(&mb, 1, 2, [1.0, 0.0]);
-            for extra in 1..u64::from(GRAPH_MIN_NODES) {
-                let sib_pk = 100 + extra;
-                let sib_dist = 1_000.0 + extra as f32;
-                children.push((pk(sib_pk), ChildEntry::new(vec![sib_dist, 0.0])));
-                mixed.child(&mb, 1, sib_pk, [sib_dist, 0.0]);
-            }
-            mixed.persist_local_graph(&mb, 1, 2, &children);
-            mixed.header(&mb, 2, 1, 1, PartitionState::Ready);
-            mixed.entry(&mb, 2, "b", 0, [1.0, 0.0]);
-            let mixed_trees = [ma, mb];
+    for warm in [false, true] {
+        for (budget, expected_ids) in [
+            (3, vec![b"a".as_slice()]),
+            (4, vec![b"a".as_slice()]),
+            (5, vec![b"a".as_slice(), b"b".as_slice()]),
+        ] {
             let cache = PartitionCache::new(DEFAULT_CACHE_BYTES);
             if warm {
-                mixed
-                    .query(&mixed_trees[1..], 10, 1)
-                    .mode(mode)
-                    .ef_search(32)
+                f.query(&trees[1..], 10, 1)
                     .cache(&cache)
                     .working_bytes(16 << 20)
-                    .run()
-                    .await
-                    .0
-                    .unwrap();
+                    .ok()
+                    .await;
             }
-            let tight = RoutingExecution::for_tests(1);
-            let mut state = Traversal::seed(
-                &mixed_trees,
-                &[pk(1), pk(1)],
-                16_384,
-                super::super::candidates::GlobalCandidatePool::new(10, 8).unwrap(),
-                None,
-            )
-            .unwrap();
-            let roots = vec![pk(1); mixed_trees.len()];
-            let req = TraversalRequest {
-                routing: &QUERY,
-                trees: &mixed_trees,
-                roots: &roots,
-                predicates: &TreePredicates::None,
-                prefetched_root_header: None,
-                budgets: budgets(10),
-                rerank_capacity: 64,
-                leaf_beam: 128,
-                routing_mode: mode,
-                ef_search: DEFAULT_EF_SEARCH,
-            };
-            let query = RaBitQQuery::new(&QUERY, Metric::L2).unwrap();
-            let routing_query = CentroidQuery::new(&QUERY).unwrap();
-            let ctx = VisitContext {
-                input_bytes: 0,
-                execution: &tight,
-                manifest: &mixed.manifest,
-                cache: &cache,
-                kernel: mixed.kernel.metric_kernel(),
-                query: &query,
-                routing_query: &routing_query,
-                request: req,
-            };
-            let mut txn =
-                ReadLogicalTxn::for_index(MockReadTxn::new(mixed.items.clone()), &mixed.manifest);
-            let mut coop = CoopBudget::new();
-            assert_eq!(
-                state
-                    .run(&mut txn, &ctx, &mut coop)
-                    .await
-                    .unwrap_err()
-                    .kind(),
-                ErrorKind::LimitExceeded
-            );
-            assert_eq!(state.visited_leaf_entries, 1);
+            let out = f
+                .query(&trees, budget, 1)
+                .cache(&cache)
+                .working_bytes(16 << 20)
+                .ok()
+                .await;
+            assert_eq!(out.visited_partitions(), budget);
+            assert_eq!(out.partition_budget_exhausted, budget < 5);
+            assert_eq!(out.visited_leaf_entries(), expected_ids.len() as u64);
+            assert_eq!(candidate_ids(&out), expected_ids);
         }
     }
 
-    // ADR 0019 #2c: Exact reuses warm InternalGraph projections installed by HNSW with 0 scans.
-    let warmed = g.cache(RoutingMode::PartitionLocalHnsw, true).await;
-    let (out, raw) = g
-        .search(&warmed, &g.trees[1..], RoutingMode::Exact, 10)
-        .await;
-    assert_eq!(candidate_ids(&out.unwrap()), vec![b"b".as_slice()]);
-    assert_eq!(raw.scans, 0);
-}
-
-#[tokio::test]
-async fn mixed_depth_graph_prefetch_rejects_missing_descriptor_and_stale_epoch() {
-    for mode in GRAPH_ROUTING_MODES {
-        // Cold HNSW miss rejects missing GraphDescriptor with Corruption; ADR 0019 #2c Exact
-        // routes via SoA Child Entries without reading GraphDescriptor.
-        let mut cold = MixedDepthGraph::new();
-        let cold_cache = cold.cache(mode, false).await;
-        let desc = keys::graph_descriptor_key(id(1), &cold.trees[1], pk(2));
-        cold.fixture.items.retain(|(k, _)| *k != desc);
-        let cold_res = cold.search(&cold_cache, &cold.trees, mode, 10).await.0;
-        match mode {
-            RoutingMode::PartitionLocalHnsw => assert_corruption(cold_res),
-            RoutingMode::Exact => {
-                assert_eq!(
-                    candidate_ids(&cold_res.unwrap()),
-                    vec![b"a".as_slice(), b"b".as_slice()]
-                );
-                continue;
-            }
-        }
-
-        // ADR 0019 #2d: warm InternalGraph hit validated by snapshot Header epoch skips
-        // GraphDescriptor KV read; bumping Header epoch forces a miss -> Corruption.
-        let mut warm = MixedDepthGraph::new();
-        let warm_cache = warm.cache(mode, true).await;
-        warm.fixture.items.retain(|(k, _)| *k != desc);
-        let out = warm
-            .search(&warm_cache, &warm.trees, mode, 10)
+    // Working-resource admission at a mixed root frontier (tree A root leaf
+    // before tree B root internal): leaf visits before the internal partition
+    // trips `routing_working_bytes = 1`.
+    let mut mixed = Fixture::graphless();
+    let ma = mixed.tree(0);
+    let mb = mixed.tree(1);
+    mixed.header(&ma, 1, 1, 1, PartitionState::Ready);
+    mixed.entry(&ma, 1, "a", 0, [0.0, 0.0]);
+    mixed.header(&mb, 1, 2, 2, PartitionState::Ready);
+    mixed.child_leaf(&mb, 1, 2, "b", 0, 1.0);
+    mixed.child_leaf(&mb, 1, 3, "c", 0, 2.0);
+    let mixed_trees = [ma, mb];
+    let cache = PartitionCache::new(DEFAULT_CACHE_BYTES);
+    let mut state = Traversal::seed(
+        &mixed_trees,
+        &[pk(1), pk(1)],
+        4_096,
+        super::super::candidates::GlobalCandidatePool::new(10, 8).unwrap(),
+        None,
+    )
+    .unwrap();
+    let roots = vec![pk(1); mixed_trees.len()];
+    let req = TraversalRequest {
+        routing: &QUERY,
+        trees: &mixed_trees,
+        roots: &roots,
+        predicates: &TreePredicates::None,
+        prefetched_root_header: None,
+        budgets: budgets(10),
+        rerank_capacity: 64,
+        leaf_beam: 128,
+    };
+    let query = RaBitQQuery::new(&QUERY, Metric::L2).unwrap();
+    let routing_query = CentroidQuery::new(&QUERY).unwrap();
+    let check = || Ok(());
+    let ctx = VisitContext {
+        input_bytes: 0,
+        working_byte_limit: 1,
+        check: &check,
+        manifest: &mixed.manifest,
+        cache: &cache,
+        kernel: mixed.kernel.metric_kernel(),
+        query: &query,
+        routing_query: &routing_query,
+        request: req,
+    };
+    let mut txn = ReadLogicalTxn::for_index(MockReadTxn::new(mixed.items.clone()), &mixed.manifest);
+    let mut coop = CoopBudget::new();
+    assert_eq!(
+        state
+            .run(&mut txn, &ctx, &mut coop)
             .await
-            .0
-            .unwrap();
-        assert_eq!(candidate_ids(&out), vec![b"a".as_slice(), b"b".as_slice()]);
-
-        let b = warm.trees[1].clone();
-        warm.fixture
-            .header_only(&b, 2, 2, GRAPH_MIN_NODES, 1, PartitionState::Ready);
-        assert_corruption(warm.search(&warm_cache, &warm.trees, mode, 10).await.0);
-    }
-}
-
-#[tokio::test]
-async fn graph_parent_small_for_exploration_width_routes_exact_without_graph_reads() {
-    // Every graph-bearing parent has GRAPH_MIN_NODES children, and the search
-    // routes through a local graph only when it holds at least eight times
-    // max(beam, ef_search). Dropping all descriptors separates the two paths:
-    // only graph routing reads them.
-    let mut f = MixedDepthGraph::new();
-    let descriptors = [(0, 1), (1, 1), (1, 2)]
-        .map(|(tree, parent)| keys::graph_descriptor_key(id(1), &f.trees[tree], pk(parent)));
-    f.fixture.items.retain(|(k, _)| !descriptors.contains(k));
-    let width = (GRAPH_MIN_NODES / 8) as usize;
-    for (ef_search, graph_routed) in [(width, true), (width + 1, false)] {
-        let cache = PartitionCache::new(DEFAULT_CACHE_BYTES);
-        let (out, _) = f
-            .fixture
-            .query(&f.trees, 10, 1)
-            .mode(RoutingMode::PartitionLocalHnsw)
-            .ef_search(ef_search)
-            .cache(&cache)
-            .working_bytes(16 << 20)
-            .run()
-            .await;
-        if graph_routed {
-            assert_corruption(out);
-        } else {
-            assert_eq!(
-                candidate_ids(&out.unwrap()),
-                vec![b"a".as_slice(), b"b".as_slice()]
-            );
-        }
-    }
+            .unwrap_err()
+            .kind(),
+        ErrorKind::LimitExceeded
+    );
+    assert_eq!(state.visited_leaf_entries, 1);
 }
 
 // =========================================================================
@@ -1131,18 +734,9 @@ async fn prefetched_root_header_and_empty_internal_skip_redundant_kv_reads() {
             ))
         })
         .to_be_bytes();
-    let root_header = PartitionHeader::new_internal(
-        2,
-        2,
-        0,
-        None,
-        PartitionTransition::Ready,
-        2,
-        0,
-        0,
-        root_digest,
-    )
-    .expect("header");
+    let root_header =
+        PartitionHeader::new_internal(2, 2, 0, None, PartitionTransition::Ready, root_digest)
+            .expect("header");
     f.child_leaf(&tree, 1, 2, "a", 1, 1.0);
     f.child_leaf(&tree, 1, 3, "b", 1, 2.0);
     let (out, raw) = f
@@ -2069,7 +1663,6 @@ async fn filtered_leaf_scan_handles_nullable_64_row_chunk_boundaries() {
     ];
     let config = IndexConfig::new(DIMENSION, Metric::L2)
         .unwrap()
-        .without_local_graph()
         .with_fields(fields)
         .unwrap()
         .with_tree_key_fields(vec![FieldId(0)])
@@ -2247,338 +1840,6 @@ async fn speculative_cold_leaf_fetch_pipelines_in_one_rtt_and_matches_warm_cache
     );
 }
 
-// =========================================================================
-// 6. Partition-local HNSW routing, lazy fallback, metrics & cold-wave bounds
-// =========================================================================
-
-#[tokio::test]
-async fn below_graph_min_nodes_routes_via_exact_scan_without_graph_descriptor() {
-    let mut f = Fixture::local_graph();
-    let tree = f.tree(1);
-    let count = GRAPH_MIN_NODES - 1;
-    f.header(&tree, 1, 2, count, PartitionState::Ready);
-    for offset in 0..u64::from(count) {
-        let leaf = offset + 2;
-        f.child_leaf(&tree, 1, leaf, &format!("r{leaf}"), 0, (offset + 1) as f32);
-    }
-    let out = f.query(&[tree], 10, 2).hnsw(32).ok().await;
-    assert_eq!(candidate_ids(&out), vec![b"r2".as_slice(), b"r3"]);
-}
-
-#[tokio::test]
-async fn lazy_hnsw_filtered_search_and_exact_replacement_fallback() {
-    let mut f = Fixture::local_graph();
-    let tree = f.tree(1);
-    // Leaf 2 (dist=1) has x=10, leaf 3 (dist=10) has x=100, extras (dist=100+) have x=0.
-    f.hnsw_leaf_parent(&tree, 1, |offset| {
-        let leaf = 2 + offset;
-        let (dist, val) = match leaf {
-            2 => (1.0, 10),
-            3 => (10.0, 100),
-            _ => (100.0 + leaf as f32, 0),
-        };
-        (leaf, dist, val, true, format!("r{leaf}"))
-    });
-    let trees = [tree];
-    let low_sel = f.eq_x(100);
-    let high_sel = f.eq_x(10);
-
-    // 1. Both Exact and cold PartitionLocalHnsw retain/replace children to find r3 in 3 visits.
-    for mode in GRAPH_ROUTING_MODES {
-        let out = f
-            .query(&trees, 3, 1)
-            .pred(&low_sel)
-            .mode(mode)
-            .working_bytes(16 << 20)
-            .ok()
-            .await;
-        assert_eq!(candidate_ids(&out), vec![b"r3".as_slice()]);
-        assert_eq!(out.visited_partitions(), 3);
-        assert!(!out.partition_budget_exhausted());
-    }
-
-    // 2. High-selectivity filter (x=10) matches nearest HNSW leaf 2 in 2 visits (0 fallback)
-    //    and warms the InternalGraph cache.
-    let cache = PartitionCache::new(16 << 20);
-    let hit = f
-        .query(&trees, 10, 1)
-        .pred(&high_sel)
-        .hnsw(8)
-        .cache(&cache)
-        .working_bytes(16 << 20)
-        .ok()
-        .await;
-    assert_eq!(candidate_ids(&hit), vec![b"r2".as_slice()]);
-    assert_eq!(hit.visited_partitions(), 2);
-    assert!(!hit.partition_budget_exhausted());
-
-    // 3. Selective filter (x=100) misses nearest HNSW leaf 2, triggers lazy Exact fallback
-    //    reusing the warm InternalGraph (0 root rescans, only cold Wave-2 leaves scan),
-    //    and finds r3 without double-charging root or triggering false duplicate Corruption.
-    let (fallback, raw) = f
-        .query(&trees, 10, 1)
-        .pred(&low_sel)
-        .hnsw(8)
-        .cache(&cache)
-        .working_bytes(16 << 20)
-        .run()
-        .await;
-    let fallback = fallback.unwrap();
-    assert_eq!(candidate_ids(&fallback), vec![b"r3".as_slice()]);
-    // 1(root) + 1(leaf 2) + 2(Wave 2 sub-batch: leaf 3 + leaf 4 under 512/1024 est credit).
-    assert_eq!(fallback.visited_partitions(), 4);
-    assert!(!fallback.partition_budget_exhausted());
-    assert_eq!(
-        raw.scans, 2,
-        "warm InternalGraph avoids rescanning root; only the 2 cold Wave-2 leaves scan"
-    );
-    assert_eq!(raw.batch_scan_sizes, vec![2]);
-}
-
-#[tokio::test]
-async fn lazy_hnsw_multi_parent_drains_queued_leaves_and_falls_back_nearest_first() {
-    // 1. High selectivity (7/8 Wave-1 hits): Wave 2 drains remaining queued HNSW leaves with
-    //    ZERO premature Exact fallback scans on any level-2 parent.
-    let (high, tree) = three_parent_hnsw_fixture([100.0, 200.0, 300.0], |parent_idx, offset| {
-        let base = (parent_idx + 1) as f32 * 100.0;
-        let val = if parent_idx == 0 && offset == 0 {
-            0
-        } else {
-            100
-        };
-        (base + offset as f32, val)
-    });
-    let pred = high.eq_x(100);
-    let (high_out, high_raw) = high
-        .one(&tree, 64, 8)
-        .pred(&pred)
-        .hnsw(16)
-        .no_cache()
-        .working_bytes(32 << 20)
-        .record_keys()
-        .run()
-        .await;
-    let high_out = high_out.unwrap();
-    // Wave 1 hits 7/8 leaves (est 896/1024 credit/leaf), so Wave 2 sub-batches
-    // 2 remaining queued HNSW leaves to cover the final 1024 credit -> 9 hits.
-    assert_eq!(high_out.candidates().len(), 9);
-    assert_eq!(high_out.visited_partitions(), 1 + 3 + 10);
-    assert!(!high_out.partition_budget_exhausted());
-    for parent in [2_u64, 3, 4] {
-        assert_eq!(
-            high_raw
-                .scan_count_with_prefix(keys::child_entry_range(id(1), &tree, pk(parent)).start()),
-            1,
-            "parent pk={parent} must scan once for HNSW load (zero premature Exact fallback)"
-        );
-    }
-
-    // 2. Low selectivity triggers incremental nearest-first Exact fallback:
-    //    Case (6, 0) falls back ONLY on pk=2; Case (3, 3) falls back on pk=2 then pk=3,
-    //    leaving distant pk=4 untouched at 1 scan.
-    for (p0_matches, p1_matches, visits, expected_scans) in [
-        (6_u64, 0_u64, 128_u32, [2_usize, 1, 1]),
-        (3, 3, 256, [2, 2, 1]),
-    ] {
-        let counts = [p0_matches, p1_matches, 0];
-        let parent_dists = [10.0_f32, 50.0, 200.0];
-        let (low, tree) = three_parent_hnsw_fixture(parent_dists, |parent_idx, offset| {
-            let dist = if offset < 12 {
-                parent_dists[parent_idx as usize] + offset as f32
-            } else {
-                500.0 + (parent_idx * 100 + offset) as f32
-            };
-            let val = if offset >= 6 && offset < 6 + counts[parent_idx as usize] {
-                100
-            } else {
-                0
-            };
-            (dist, val)
-        });
-        let (out, raw) = low
-            .one(&tree, visits, 6)
-            .pred(&pred)
-            .hnsw(8)
-            .no_cache()
-            .working_bytes(32 << 20)
-            .record_keys()
-            .run()
-            .await;
-        let out = out.unwrap();
-        assert_eq!(out.candidates().len(), 6);
-        assert!(!out.partition_budget_exhausted());
-        let scans: Vec<_> = [2_u64, 3, 4]
-            .into_iter()
-            .map(|p| {
-                raw.scan_count_with_prefix(keys::child_entry_range(id(1), &tree, pk(p)).start())
-            })
-            .collect();
-        assert_eq!(scans, expected_scans);
-    }
-}
-
-#[tokio::test]
-async fn lazy_hnsw_three_level_root_fallback_avoids_starvation() {
-    let mut f = Fixture::local_graph();
-    let tree = f.tree(1);
-    f.header(&tree, 1, 3, GRAPH_MIN_NODES, PartitionState::Ready);
-
-    let mut root_children = Vec::with_capacity(GRAPH_MIN_NODES as usize);
-    // pk=10 (dist=1.0): 40 non-matching leaves (< GRAPH_MIN_NODES, so only Root has fallback).
-    root_children.push((pk(10), ChildEntry::new(vec![1.0, 0.0])));
-    f.child(&tree, 1, 10, [1.0, 0.0]);
-    f.header(&tree, 10, 2, 40, PartitionState::Ready);
-    for i in 0..40_u64 {
-        f.child_leaf(
-            &tree,
-            10,
-            100_000 + i,
-            &format!("miss{i}"),
-            10,
-            1.0 + i as f32,
-        );
-    }
-    // pk=11 (centroid 20.0 > next leaf 17.0, so drained_cap promotes it): matching leaf at 10.0.
-    root_children.push((pk(11), ChildEntry::new(vec![20.0, 0.0])));
-    f.child(&tree, 1, 11, [20.0, 0.0]);
-    f.header(&tree, 11, 2, 1, PartitionState::Ready);
-    f.child_leaf(&tree, 11, 200_000, "target", 100, 10.0);
-    // Distant level-2 siblings to meet GRAPH_MIN_NODES; leaf keys stay above
-    // every level-2 Partition Key.
-    for extra in 2..u64::from(GRAPH_MIN_NODES) {
-        let parent_pk = 10 + extra;
-        let dist = 100.0 + extra as f32;
-        root_children.push((pk(parent_pk), ChildEntry::new(vec![dist, 0.0])));
-        f.child(&tree, 1, parent_pk, [dist, 0.0]);
-        f.header(&tree, parent_pk, 2, 1, PartitionState::Ready);
-        f.child_leaf(
-            &tree,
-            parent_pk,
-            300_000 + extra,
-            &format!("far{extra}"),
-            0,
-            dist,
-        );
-    }
-    f.persist_local_graph(&tree, 1, 3, &root_children);
-
-    let pred = f.eq_x(100);
-    let out = f
-        .query(&[tree], 25, 1)
-        .pred(&pred)
-        .hnsw(1)
-        .working_bytes(16 << 20)
-        .ok()
-        .await;
-    assert_eq!(candidate_ids(&out), vec![b"target".as_slice()]);
-    assert!(!out.partition_budget_exhausted());
-    assert_eq!(
-        out.visited_partitions(),
-        24,
-        "Root fallback must expand pk=11 before draining all 40 leaves under pk=10"
-    );
-}
-
-#[test]
-fn hnsw_internal_cache_lookup_records_single_metric_per_visit() {
-    let mut f = Fixture::local_graph();
-    let tree = f.tree(1);
-    f.header(&tree, 1, 3, 2, PartitionState::Ready);
-    for parent_idx in 0..2_u64 {
-        let parent = 10 + parent_idx;
-        f.child(&tree, 1, parent, [1.0 + parent_idx as f32, 0.0]);
-        f.hnsw_leaf_parent(&tree, parent, |i| {
-            let leaf = (parent_idx + 1) * 10_000 + i;
-            (leaf, 1.0 + i as f32 * 0.5, 1, false, format!("r_{leaf}"))
-        });
-    }
-
-    let rt = current_thread_rt();
-    let trees = [tree];
-    let run_pass = |cache: &PartitionCache, visits: u32, beam: u32| -> (u64, u64) {
-        let (_, rec) = with_metrics(|| {
-            rt.block_on(
-                f.query(&trees, visits, beam)
-                    .hnsw(8)
-                    .cache(cache)
-                    .working_bytes(16 << 20)
-                    .ok(),
-            );
-        });
-        let (hits, _, misses) = cache_lookup_counts(&rec, "internal");
-        (hits, misses)
-    };
-
-    // Each parent holds GRAPH_MIN_NODES = 1024 children. Beam 4 routes both
-    // parents through their graphs (1024 >= 8 * max(4, 8)); beam 256 routes them
-    // Exact through the body path (1024 < 8 * 256). The root has no graph.
-    let warm = PartitionCache::new(16 << 20);
-    // Cold graph routing: 1 root + 2 graph parents -> 3 misses.
-    assert_eq!(run_pass(&warm, 64, 4), (0, 3));
-    // Warm graph routing: 1 root + 2 graph parents -> 3 hits.
-    assert_eq!(run_pass(&warm, 64, 4), (3, 0));
-    // Exact body path reuses the cached graph bodies -> 3 hits.
-    assert_eq!(run_pass(&warm, 512, 256), (3, 0));
-    // A cold Exact body path loads misses without a second cache probe.
-    assert_eq!(run_pass(&PartitionCache::new(16 << 20), 512, 256), (0, 3));
-}
-
-#[tokio::test]
-async fn hnsw_non_root_internal_headers_batch_and_warm_beam_shortcut() {
-    let (f, tree, _) = four_parent_hnsw_fixture(1, false);
-    let cache = PartitionCache::new(32 << 20);
-    let trees = [tree];
-
-    let (cold, cold_raw) = f
-        .query(&trees, 64, 16)
-        .hnsw(32)
-        .cache(&cache)
-        .working_bytes(32 << 20)
-        .run()
-        .await;
-    let cold = cold.unwrap();
-    assert_eq!(cold.visited_partitions(), 1 + 4 + 16);
-    assert_eq!(
-        cold_raw.gets, 0,
-        "the root view and all Headers are batch reads"
-    );
-    assert!(cold_raw.batch_sizes.contains(&4));
-
-    // Warm HNSW search performs 0 scans and matches cold candidates identically.
-    let (warm, warm_raw) = f
-        .query(&trees, 64, 16)
-        .hnsw(32)
-        .cache(&cache)
-        .working_bytes(32 << 20)
-        .run()
-        .await;
-    assert_eq!(candidate_ids(&warm.unwrap()), candidate_ids(&cold));
-    assert_eq!(warm_raw.gets, 0);
-    assert_eq!(warm_raw.scans, 0);
-
-    // Warm `beam >= n` reuses warm graphs/leaves and still enforces `routing_working_bytes`.
-    let (wide, wide_raw) = f
-        .query(&trees, 512, 128)
-        .hnsw(32)
-        .cache(&cache)
-        .working_bytes(32 << 20)
-        .run()
-        .await;
-    assert_eq!(wide.unwrap().visited_partitions(), 1 + 4 + 128);
-    assert_eq!(wide_raw.gets, 0);
-    assert_eq!(wide_raw.scans, 128 - 16);
-
-    let err = f
-        .query(&trees, 512, 128)
-        .hnsw(32)
-        .cache(&cache)
-        .working_bytes(1_024)
-        .outcome()
-        .await
-        .expect_err("tight routing_working_bytes must fail closed on warm beam >= n");
-    assert_eq!(err.kind(), ErrorKind::LimitExceeded);
-}
-
 #[tokio::test]
 async fn traversal_tags_leaf_provenance_in_every_leaf_state() {
     let mut f = Fixture::graphless();
@@ -2618,156 +1879,6 @@ async fn traversal_tags_leaf_provenance_in_every_leaf_state() {
             epoch: 0,
         }
     );
-}
-
-#[test]
-fn multi_parent_cold_graph_wave_batches_descriptors_scans_and_respects_bounds() {
-    let (f, tree, parent_children) = four_parent_hnsw_fixture(1, false);
-    let trees = [tree.clone()];
-    let rt = current_thread_rt();
-    let run_wave = |items: &[(Vec<u8>, Vec<u8>)], cache: &PartitionCache, working_bytes: usize| {
-        rt.block_on(
-            f.query_items(items, &trees, 64, 16)
-                .hnsw(32)
-                .cache(cache)
-                .working_bytes(working_bytes)
-                .run(),
-        )
-    };
-
-    // 1. Mixed cold wave: pk=2 pre-cached as `Internal` projections + 3 full misses.
-    let mixed_cache = PartitionCache::new(32 << 20);
-    mixed_cache.install(
-        CacheKey::new(id(1), tree.clone(), pk(2), PartitionKind::Internal),
-        Arc::new(CachedBody::from_internal_body(
-            1,
-            2,
-            InternalBody::try_from_child_entries(&parent_children[0], DIMENSION, &|| Ok(()))
-                .unwrap(),
-        )),
-    );
-    let ((mixed_res, mixed_raw), rec) = with_metrics(|| run_wave(&f.items, &mixed_cache, 32 << 20));
-    let mixed_out = mixed_res.expect("mixed cold graph batch succeeds");
-    let expected_ids = candidate_ids(&mixed_out);
-    assert_eq!(mixed_raw.gets, 0);
-    assert!(mixed_raw.batch_scan_sizes.iter().any(|&legs| legs >= 7));
-    let (hits, _, misses) = cache_lookup_counts(&rec, "internal");
-    assert_eq!((hits, misses), (1, 4));
-
-    // 2. Minimum `routing_working_bytes` falls back cleanly while preserving exact results.
-    let lo = rt.block_on(min_working_bytes(|mid| {
-        f.query(&trees, 64, 16)
-            .hnsw(32)
-            .no_cache()
-            .working_bytes(mid)
-            .outcome()
-    }));
-    let (tight_res, tight_raw) = run_wave(&f.items, &PartitionCache::new(32 << 20), lo);
-    assert_eq!(candidate_ids(&tight_res.unwrap()), expected_ids);
-    assert_eq!(tight_raw.gets, 0);
-    assert_eq!(
-        run_wave(&f.items, &PartitionCache::new(32 << 20), lo - 1)
-            .0
-            .unwrap_err()
-            .kind(),
-        ErrorKind::LimitExceeded
-    );
-
-    // 3. Fail-closed Corruption (missing descriptor or tampered chunk) publishes 0 graphs.
-    for tamper_chunk in [false, true] {
-        let mut bad_items = f.items.clone();
-        if tamper_chunk {
-            let chunk_key = keys::graph_chunk_key(id(1), &tree, pk(4), 0);
-            *bad_items
-                .iter_mut()
-                .find(|(k, _)| *k == chunk_key)
-                .unwrap()
-                .1
-                .last_mut()
-                .unwrap() ^= 1;
-        } else {
-            let desc_key = keys::graph_descriptor_key(id(1), &tree, pk(4));
-            bad_items.retain(|(k, _)| *k != desc_key);
-        }
-        let corrupt_cache = PartitionCache::new(32 << 20);
-        assert_corruption(run_wave(&bad_items, &corrupt_cache, 32 << 20).0);
-        for parent_pk in 2..=5_u64 {
-            let key = CacheKey::new(id(1), tree.clone(), pk(parent_pk), PartitionKind::Internal);
-            assert!(
-                corrupt_cache
-                    .lookup_batch(1, |_| (key.as_ref(), 0))
-                    .pop()
-                    .flatten()
-                    .is_none()
-            );
-        }
-    }
-}
-
-#[tokio::test]
-async fn multi_parent_cold_graph_wave_never_spurious_limits_under_pending_vec_growth() {
-    // Scenario A: 4 trees with level-2 HNSW roots (`leaf_beam = 1`, filtered).
-    let mut multi = Fixture::local_graph();
-    let multi_trees: Vec<_> = (0..4_i64)
-        .map(|tree_idx| {
-            let tree = multi.tree(tree_idx + 1);
-            multi.hnsw_leaf_parent(&tree, 1, |offset| {
-                let leaf = 10 + offset;
-                let dist = (tree_idx + 1) as f32 * 10.0 + offset as f32;
-                (leaf, dist, 100, true, format!("t{tree_idx}_l{leaf}"))
-            });
-            tree
-        })
-        .collect();
-
-    // Scenario B: 1 tree, 4 level-2 HNSW parents (`leaf_beam = 10`, filtered).
-    let (single, single_tree, _) = four_parent_hnsw_fixture(100, true);
-    let single_trees = [single_tree];
-    let pred = multi.eq_x(100);
-
-    for (label, fixture, trees, leaf_beam) in [
-        (
-            "multi_tree_min_cap_4",
-            &multi,
-            multi_trees.as_slice(),
-            1_u32,
-        ),
-        (
-            "single_tree_bucket_doubling",
-            &single,
-            single_trees.as_slice(),
-            10_u32,
-        ),
-    ] {
-        let run_wave = |working_bytes| {
-            fixture
-                .query(trees, 128, leaf_beam)
-                .pred(&pred)
-                .hnsw(16)
-                .no_cache()
-                .working_bytes(working_bytes)
-                .run()
-        };
-        let baseline = run_wave(32 << 20).await.0.unwrap();
-        let baseline_ids = candidate_ids(&baseline);
-        let lo = min_working_bytes(|mid| async move { run_wave(mid).await.0 }).await;
-        let mut saw_batched_scan = false;
-        for delta in (0..=40_960_usize).step_by(128) {
-            let (res, raw) = run_wave(lo + delta).await;
-            let out = res.unwrap_or_else(|err| {
-                panic!(
-                    "{label}: spurious {err:?} at working_bytes={} (min={lo}, +{delta})",
-                    lo + delta
-                )
-            });
-            assert_eq!(candidate_ids(&out), baseline_ids);
-            saw_batched_scan |= raw.batch_scan_sizes.iter().any(|&legs| legs >= 4);
-        }
-        assert!(
-            saw_batched_scan,
-            "{label}: sweep must cross into multi-parent batched cold scans"
-        );
-    }
 }
 
 #[tokio::test]

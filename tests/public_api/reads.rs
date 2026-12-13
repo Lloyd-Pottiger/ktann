@@ -1066,9 +1066,7 @@ fn retry_runtime(
 }
 
 fn flat_config() -> IndexConfig {
-    IndexConfig::new(2, Metric::L2)
-        .expect("valid config")
-        .without_local_graph()
+    IndexConfig::new(2, Metric::L2).expect("valid config")
 }
 
 fn flat_record(id: &'static [u8], vector: [f32; 2], payload: Option<&'static [u8]>) -> Record {
@@ -1295,7 +1293,7 @@ async fn search_retries_transient_retryable_abort_on_fresh_snapshot() {
         let backend = FaultingReadBackend::new(single_txn_memory_backend());
         let runtime = retry_runtime(backend.clone(), 3, Duration::from_nanos(1));
         let index = runtime
-            .create_index("sharded", config().without_local_graph())
+            .create_index("sharded", config())
             .await
             .expect("create sharded index");
         index

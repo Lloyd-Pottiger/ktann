@@ -489,9 +489,6 @@ fn run_worker(options: WorkerOptions) -> Result<(), String> {
         if scenario.leaf_beam_sweep.is_empty() {
             return Err("--routing-experiment requires a quality scenario".into());
         }
-        scenario.search_options = experiment
-            .apply_search_options(scenario.search_options)
-            .map_err(|e| e.to_string())?;
         scenario.maintenance_workers = 0;
         scenario.routing_experiment = Some(experiment.clone());
     }
@@ -918,16 +915,16 @@ fn usage() -> String {
 fn summarize_routing(arguments: &[OsString]) -> Result<(), String> {
     let values = option_map(arguments, &["inputs"])?;
     println!(
-        "file\tmode\tleaf_max\tinternal_max\tbeam\tef\tclients\trecall_mean\trecall_min\tQPS\tp95_ms\tlogical_read_bytes\tpeak_RSS_bytes"
+        "file\tleaf_max\tinternal_max\tbeam\tclients\trecall_mean\trecall_min\tQPS\tp95_ms\tlogical_read_bytes\tpeak_RSS_bytes"
     );
     for path in required(&values, "inputs")?.split(',') {
         let bytes = fs::read(path).map_err(|e| format!("read {path}: {e}"))?;
         let suite: BenchmarkSuite =
             serde_json::from_slice(&bytes).map_err(|e| format!("decode {path}: {e}"))?;
         for report in suite.reports {
-            let Some(experiment) = report.configuration.routing_experiment else {
+            if report.configuration.routing_experiment.is_none() {
                 return Err(format!("{path} is not a routing experiment"));
-            };
+            }
             let crate::report::ReportMeasurements::QualitySweep(sweep) = report.measurements else {
                 return Err(format!("{path} is not a quality sweep"));
             };
@@ -945,12 +942,10 @@ fn summarize_routing(arguments: &[OsString]) -> Result<(), String> {
                     .get(&crate::report::OperationClass::Search)
                     .ok_or_else(|| format!("{path} has no search measurements"))?;
                 println!(
-                    "{path}\t{:?}\t{}\t{}\t{}\t{}\t{}\t{:.6}\t{:.6}\t{:.2}\t{:.3}\t{}\t{}",
-                    experiment.mode,
+                    "{path}\t{}\t{}\t{}\t{}\t{:.6}\t{:.6}\t{:.2}\t{:.3}\t{}\t{}",
                     report.configuration.max_leaf_partition_entries,
                     report.configuration.max_internal_partition_entries,
                     point.leaf_beam_size,
-                    experiment.ef_search,
                     point.concurrency,
                     recall.mean,
                     recall.min,

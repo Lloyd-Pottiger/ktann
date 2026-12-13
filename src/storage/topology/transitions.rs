@@ -442,9 +442,6 @@ fn stage_new_root(
         1,
         None,
         PartitionTransition::Ready,
-        u64::from(count),
-        0,
-        0,
         digest,
     )
     .map_err(|_| corrupt())?;
@@ -878,10 +875,6 @@ pub struct AtomicLeafMergePlan<'a> {
 
 /// Outcome of [`merge_or_begin`]: either a complete 1-transaction leaf merge
 /// or the outcome of the `Ready -> Merging` start path.
-#[expect(
-    clippy::large_enum_variant,
-    reason = "returned once per merge start off hot paths; avoids heap boxing parent headers"
-)]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum MergeOrBegin {
     /// This transaction committed a complete 1-transaction leaf merge: every
@@ -1549,9 +1542,6 @@ mod tests {
                 4,
                 None,
                 PartitionTransition::Ready,
-                2,
-                0,
-                0,
                 parent_digest,
             )
             .unwrap();
@@ -1654,7 +1644,6 @@ mod tests {
             assert_eq!(targets[1].parent_hint(), Some(pk(1)));
             assert_eq!(updated_parent.2.entry_count(), 3);
             assert_eq!(updated_parent.2.cache_epoch(), 5);
-            assert_eq!(updated_parent.2.child_edits(), 5);
 
             let after = txn.into_raw();
             // Strictly 4 topology conflict keys (Manifest is the 5th in
@@ -1717,9 +1706,6 @@ mod tests {
             4,
             None,
             PartitionTransition::Ready,
-            2,
-            0,
-            0,
             source_digest.wrapping_add(peer_digest).to_be_bytes(),
         )
         .unwrap();
@@ -1878,7 +1864,6 @@ mod tests {
             assert_eq!(before, parent_before);
             assert_eq!(after_parent.entry_count(), 1);
             assert_eq!(after_parent.cache_epoch(), 5);
-            assert_eq!(after_parent.child_edits(), 3);
             assert_eq!(after_parent.child_digest(), peer_digest.to_be_bytes());
             assert_eq!(target_followups, vec![pk(3)]);
 
@@ -1992,7 +1977,6 @@ mod tests {
             };
             assert_eq!(parent, pk(1));
             assert_eq!(after_parent.entry_count(), 1);
-            assert_eq!(after_parent.child_edits(), 3);
             assert!(target_followups.is_empty());
             let after_empty = txn_empty.into_raw();
             assert!(

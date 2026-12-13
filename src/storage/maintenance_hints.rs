@@ -1,10 +1,9 @@
 //! Persistent lightweight Structure Maintenance hints.
 //!
 //! An actionable partition — an oversized `Ready` partition, an undersized
-//! non-root `Ready` partition, an internal `Ready` partition needing graph
-//! maintenance, or a `DrainingSplit` or `Merging` source — carries a
-//! zero-value [`LogicalKey::MaintenanceHint`] under the owning Logical Index's
-//! hash-sharded hint prefix (`0x07`). Topology transactions update hints
+//! non-root `Ready` partition, or a `DrainingSplit` or `Merging` source —
+//! carries a zero-value [`LogicalKey::MaintenanceHint`] under the owning
+//! Logical Index's hash-sharded hint prefix (`0x07`). Topology transactions update hints
 //! atomically with the Header transitions they commit. Writers never see a
 //! leaf's exact count, so concurrent writers can jointly push a leaf across a
 //! threshold without any of them observing it: every leaf count change and
@@ -25,32 +24,10 @@ use crate::api::{Error, ErrorKind, IndexConfig, LogicalIndexId, PartitionKey, Re
 use crate::observe::labels::FixupKind;
 use crate::storage::backend::{ReadOps, ScanLimits, WriteTxn};
 use crate::storage::keys::{LogicalKey, TreeKey};
-use crate::storage::values::{
-    GRAPH_MIN_NODES, IndexManifest, PartitionHeader, PartitionState, PersistentValue,
-    graph_drift_soft,
-};
+use crate::storage::values::{IndexManifest, PartitionHeader, PartitionState, PersistentValue};
 use crate::storage::{
     LogicalRange, LogicalScanCursor, MutationBuilder, ReadLogicalTxn, WriteLogicalTxn, topology,
 };
-
-/// Returns whether an internal `Ready` partition on a Local Graph Index needs
-/// asynchronous graph build, rebuild, or stale-graph drop.
-#[must_use]
-pub(crate) fn needs_graph_maintenance(config: &IndexConfig, header: PartitionHeader) -> bool {
-    if config.local_graph().is_none()
-        || header.level() <= 1
-        || header.state() != PartitionState::Ready
-    {
-        return false;
-    }
-    if header.entry_count() >= GRAPH_MIN_NODES {
-        header.graph_epoch() == 0
-            || header.child_edits().saturating_sub(header.graph_edits())
-                >= graph_drift_soft(header.entry_count())
-    } else {
-        header.graph_epoch() > 0
-    }
-}
 
 /// Classifies one committed Header into its actionable Structure Maintenance
 /// state machine without reading any additional persistent state.
@@ -58,9 +35,7 @@ pub(crate) fn needs_graph_maintenance(config: &IndexConfig, header: PartitionHea
 /// Roots (`header.is_root()`) never merge. Intermediate split/merge source
 /// states remain actionable regardless of count, while `ReceivingSplit` targets
 /// cannot advance independently (their `DrainingSplit` source owns the hint
-/// until completion promotes both targets to `Ready`). On Local Graph Indexes,
-/// `Ready` internal partitions are also actionable when they need a decoupled
-/// asynchronous graph build, drift rebuild, or below-threshold graph drop.
+/// until completion promotes both targets to `Ready`).
 #[must_use]
 pub(crate) fn classify(config: &IndexConfig, header: PartitionHeader) -> Option<FixupKind> {
     match header.state() {
@@ -75,7 +50,6 @@ pub(crate) fn classify(config: &IndexConfig, header: PartitionHeader) -> Option<
         {
             Some(FixupKind::Merge)
         }
-        PartitionState::Ready if needs_graph_maintenance(config, header) => Some(FixupKind::Graph),
         PartitionState::DrainingSplit => Some(FixupKind::Split),
         PartitionState::Merging => Some(FixupKind::Merge),
         PartitionState::Ready | PartitionState::ReceivingSplit => None,

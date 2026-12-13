@@ -146,18 +146,7 @@ impl CapturedMetrics {
     /// Converts only this interval's routing work; setup/warmup snapshots are drained.
     pub fn routing_summary(&self) -> crate::report::RoutingMeasurements {
         crate::report::RoutingMeasurements {
-            effective_ef: Distribution::from_samples(
-                self.histogram("ktann.routing.search_effective_ef", &[]),
-            ),
-            graph_loads: self.counter("ktann.routing.graph_loads", &[]),
-            graph_encoded_bytes: self.counter("ktann.routing.graph_encoded_bytes", &[]),
-            graph_decoded_bytes: self.counter("ktann.routing.graph_decoded_bytes", &[]),
-            restore_ms: Distribution::from_samples(
-                self.histogram("ktann.routing.restore_seconds", &[]),
-            )
-            .seconds_to_milliseconds(),
             distances: self.counter("ktann.routing.distances", &[]),
-            graph_visits: self.counter("ktann.routing.graph_visits", &[]),
             parent_visits_by_level: BTreeMap::new(),
             merge_candidates: 0,
             compute_ms: Distribution::from_samples(

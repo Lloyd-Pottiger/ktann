@@ -44,11 +44,6 @@ use crate::storage::backend::{Backend, CommitCancellation, CommitStart};
 use self::fixup::FixupMaintenance;
 
 pub(crate) mod compute;
-pub(crate) mod graph_maintenance;
-#[cfg(feature = "test-support")]
-#[doc(hidden)]
-pub use graph_maintenance::GraphMaintenance;
-pub(crate) mod routing_graph;
 
 pub(crate) mod bulk_publish;
 pub(crate) mod bulk_worker;
@@ -199,9 +194,6 @@ impl<B: Backend> Runtime<B> {
                 config.background_hint_sweep(),
             )
         });
-        let graph_maintenance = maintenance_enabled.then(|| {
-            graph_maintenance::GraphMaintenance::for_runtime(&config, maintenance_cancel.clone())
-        });
         let runtime = Self {
             handle: Arc::new(RuntimeHandle {
                 inner: Arc::new(RuntimeInner {
@@ -211,7 +203,6 @@ impl<B: Backend> Runtime<B> {
                     foreground_waiting: Semaphore::new(foreground_limit),
                     fixups,
                     maintenance_cancel,
-                    graph_maintenance,
                     key_pool: key_pool::PartitionKeyPool::new(),
                     root_hints: Arc::new(root_hints::RootHintCache::new()),
                     activity: AtomicUsize::new(0),
@@ -419,11 +410,6 @@ impl<B: Backend> Drop for RuntimeHandle<B> {
 /// Type-erased shared foreground admission guard kept alive by offloaded CPU work.
 pub(crate) type AdmissionToken = Arc<dyn std::any::Any + Send + Sync>;
 
-/// Object-safe lazy admission promoter borrowed by [`routing_graph::RoutingExecution`].
-pub(crate) trait LazyAdmission: Sync {
-    fn promote_admission(&self) -> Option<AdmissionToken>;
-}
-
 /// Typed shared foreground admission handle retained by background CPU tasks.
 pub(crate) struct CpuAdmission<B: Backend>(
     Option<AdmissionToken>,
@@ -507,7 +493,7 @@ impl<B: Backend> OperationContext<B> {
         self.runtime.config.write_beam_size()
     }
 
-    /// Returns the configured working-memory ceiling for routing and graph work.
+    /// Returns the configured working-memory ceiling for routing work.
     pub(crate) fn routing_working_bytes(&self) -> usize {
         self.runtime.config.routing_working_bytes()
     }
@@ -576,12 +562,6 @@ impl<B: Backend> OperationContext<B> {
             }
         };
         commit(start).await
-    }
-}
-
-impl<B: Backend> LazyAdmission for OperationContext<B> {
-    fn promote_admission(&self) -> Option<AdmissionToken> {
-        self.admission_token()
     }
 }
 
@@ -797,8 +777,6 @@ pub(crate) struct RuntimeInner<B: Backend> {
     /// Present only when `maintenance_workers > 0`; `None` on read-only runtimes.
     fixups: Option<FixupMaintenance>,
     maintenance_cancel: CancellationToken,
-    /// Present only when `maintenance_workers > 0`; `None` on read-only runtimes.
-    graph_maintenance: Option<graph_maintenance::GraphMaintenance>,
     /// ADR 0013 process-local index-wide Partition Key reservation pool.
     key_pool: key_pool::PartitionKeyPool,
     /// Lightweight advisory `(LogicalIndexId, TreeKey) -> root` hint cache.
@@ -850,8 +828,7 @@ impl<B: Backend> RuntimeInner<B> {
     }
 
     /// Builds the maintenance step context of this Runtime: its split key
-    /// pool, graph admission, shared Partition Cache, shutdown cancellation,
-    /// and configured routing working-memory ceiling.
+    /// pool, shared Partition Cache, and shutdown cancellation.
     pub(crate) fn step_context<'a>(
         &'a self,
         retry: &'a RetryPolicy,
@@ -859,10 +836,8 @@ impl<B: Backend> RuntimeInner<B> {
         crate::maintenance::fixup::StepContext {
             retry,
             runtime: Some(self),
-            graph: self.graph_maintenance.as_ref(),
             cache: Some(&self.partition_cache),
             cancel: Some(&self.maintenance_cancel),
-            working_bytes: self.config.routing_working_bytes(),
         }
     }
 
@@ -1578,23 +1553,6 @@ mod tests {
         .unwrap_err();
         assert_eq!(error.kind(), ErrorKind::InvalidArgument);
         assert_eq!(drops.load(Ordering::SeqCst), 1);
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn graph_reads_and_queries_run_under_search_admission() {
-        let (runtime, _drops) = test_runtime(2);
-        runtime
-            .handle
-            .inner
-            .run_context_read_inline(
-                Operation::Search,
-                None,
-                OperationOptions::default(),
-                async |context| crate::search::cache::graph::tests::exercise_runtime(context).await,
-            )
-            .await
-            .unwrap();
-        runtime.shutdown().await.unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2691,8 +2649,7 @@ mod tests {
         // 1. Pure inline Search never promotes LazySlot.
         inner
             .run_context_read_inline(Operation::Search, None, opts(), async |ctx| {
-                let _exec = ctx.search_execution();
-                Ok(())
+                ctx.checkpoint()
             })
             .await
             .expect("inline search succeeds");
@@ -2765,7 +2722,6 @@ mod tests {
         let reader =
             Runtime::new(backend.clone(), RuntimeConfig::read_only()).expect("read-only runtime");
         assert!(reader.handle.inner.fixups.is_none());
-        assert!(reader.handle.inner.graph_maintenance.is_none());
 
         let ro_index = reader.open_index("ro-test").await.expect("open");
         let got = ro_index

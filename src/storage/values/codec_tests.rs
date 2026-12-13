@@ -32,7 +32,6 @@ fn minimal_manifest() -> IndexManifest {
         id(1),
         IndexConfig::new(1, Metric::L2)
             .expect("valid config")
-            .without_local_graph()
             .with_leaf_partition_entries(16, 512)
             .and_then(|config| config.with_internal_partition_entries(8, 128))
             .expect("fixed codec configuration"),
@@ -213,14 +212,12 @@ fn namespace_and_manifest_golden_bytes() {
     expected.extend_from_slice(&512_u32.to_be_bytes());
     expected.extend_from_slice(&8_u32.to_be_bytes());
     expected.extend_from_slice(&128_u32.to_be_bytes());
-    expected.push(0); // mutable mode
     expected.extend_from_slice(&[0; 32]);
-    let graph_free = PersistentValue::IndexManifest(Box::new(minimal_manifest()));
-    assert_eq!(codec.encode(&graph_free).expect("encode"), expected);
+    let manifest_value = PersistentValue::IndexManifest(Box::new(minimal_manifest()));
+    assert_eq!(codec.encode(&manifest_value).expect("encode"), expected);
     assert_eq!(
-        decode_value(codec, id(1), &graph_free, &expected).expect("decode graph-free manifest"),
-        graph_free,
-        "stored absence of a graph must override construction defaults"
+        decode_value(codec, id(1), &manifest_value, &expected).expect("decode manifest"),
+        manifest_value,
     );
 }
 
@@ -1016,137 +1013,15 @@ fn claimed_build_state_golden_and_malformed_values() {
 }
 
 #[test]
-fn graph_envelope_golden_bounds_and_malformed_values() {
-    use crate::storage::values::{
-        GRAPH_CHUNK_BYTES, GRAPH_MIN_NODES, GraphChunk, MAX_GRAPH_NODES, MAX_GRAPH_VALUE_BYTES,
-    };
-    let codec = ValueCodec::bootstrap();
-    let tree_key = TreeKey::encode(&[], &[]).unwrap();
-    let descriptor_key = LogicalKey::GraphDescriptor {
-        index: id(1),
-        tree_key: tree_key.clone(),
-        partition: pk(2),
-    };
-    let chunk_key = LogicalKey::GraphChunk {
-        index: id(1),
-        tree_key,
-        partition: pk(2),
-        chunk: 0,
-    };
-    // Canonical GraphDescriptor: 1B tag (0x12) + 4B nodes + 8B bytes +
-    // 16B XXH3-128 binding + 16B XXH3-128 checksum (45 bytes total).
-    let min_bytes = 16_u64 + u64::from(GRAPH_MIN_NODES) * 8;
-    let mut golden = vec![0x12];
-    golden.extend_from_slice(&GRAPH_MIN_NODES.to_be_bytes());
-    golden.extend_from_slice(&min_bytes.to_be_bytes());
-    golden.extend_from_slice(&[7; 16]);
-    golden.extend_from_slice(&[8; 16]);
-    assert_eq!(golden.len(), 45);
-    let descriptor = codec
-        .decode(&descriptor_key, Bytes::from(golden.clone()))
-        .unwrap();
-    assert_eq!(codec.encode(&descriptor).unwrap(), golden);
-    for length in 0..golden.len() {
-        assert_corrupt(codec.decode(&descriptor_key, Bytes::copy_from_slice(&golden[..length])));
-    }
-    // Reject nodes < GRAPH_MIN_NODES (0 and GRAPH_MIN_NODES - 1).
-    for nodes in [0, GRAPH_MIN_NODES - 1] {
-        let mut bad = golden.clone();
-        bad[1..5].copy_from_slice(&nodes.to_be_bytes());
-        assert_corrupt(codec.decode(&descriptor_key, bad.into()));
-    }
-    // Reject wrong value tag, nodes > MAX_GRAPH_NODES, and
-    // bytes < COMPACT_HEADER_BYTES + nodes * 8 or > encoded_bound.
-    for (offset, value) in [
-        (0, 0x13),
-        (12, (min_bytes as u8).wrapping_sub(1)),
-        (1, 255),
-        (5, 255),
-    ] {
-        let mut bad = golden.clone();
-        bad[offset] = value;
-        assert_corrupt(codec.decode(&descriptor_key, bad.into()));
-    }
-    let mut above_max = golden.clone();
-    above_max[1..5].copy_from_slice(&(MAX_GRAPH_NODES + 1).to_be_bytes());
-    assert_corrupt(codec.decode(&descriptor_key, above_max.into()));
-    let mut trailing = golden.clone();
-    trailing.push(0);
-    assert_corrupt(codec.decode(&descriptor_key, trailing.into()));
-    assert_corrupt(codec.decode(&chunk_key, golden.into()));
-    let chunk = PersistentValue::GraphChunk(GraphChunk::new(Bytes::from_static(&[0; 9])).unwrap());
-    let mut expected = vec![0x13, 0, 0, 0, 9];
-    expected.extend_from_slice(&[0; 9]);
-    assert_eq!(codec.encode(&chunk).unwrap(), expected);
-    assert_eq!(codec.decode(&chunk_key, expected.into()).unwrap(), chunk);
-    assert!(GraphChunk::new(Bytes::new()).is_err());
-    assert!(GraphChunk::new(Bytes::from(vec![0; GRAPH_CHUNK_BYTES + 1])).is_err());
-    let full = codec
-        .encode(&PersistentValue::GraphChunk(
-            GraphChunk::new(Bytes::from(vec![1; GRAPH_CHUNK_BYTES])).unwrap(),
-        ))
-        .unwrap();
-    assert_eq!(full.len(), MAX_GRAPH_VALUE_BYTES);
-
-    // Internal PartitionHeader invariants:
-    // - graph_epoch > 0 requires graph_edits > 0
-    // - graph_epoch > 0 && graph_epoch == cache_epoch requires graph_edits == child_edits
-    // - graph_epoch == 0 at cache_epoch == 0 allows child_edits >= entry_count and graph_edits == 0
-    let valid_zero_graph = PartitionHeader::new_internal(
-        2,
-        2,
-        0,
-        Some(pk(1)),
-        PartitionTransition::Ready,
-        2,
-        0,
-        0,
-        [1; 16],
-    )
-    .expect("zero graph_epoch at epoch 0 is valid");
-    let valid_synced_graph = PartitionHeader::new_internal(
-        2,
-        64,
-        5,
-        Some(pk(1)),
-        PartitionTransition::Ready,
-        70,
-        5,
-        70,
-        [2; 16],
-    )
-    .expect("synced graph_epoch == cache_epoch with graph_edits == child_edits is valid");
-    assert_eq!(valid_zero_graph.graph_epoch(), 0);
-    assert_eq!(valid_synced_graph.graph_edits(), 70);
+fn internal_header_golden_bounds_and_retired_graph_tags_fail_closed() {
+    let valid_internal =
+        PartitionHeader::new_internal(2, 64, 5, Some(pk(1)), PartitionTransition::Ready, [2; 16])
+            .expect("valid internal header");
+    // Empty internal partition must carry zeroed child_digest.
     assert!(
-        PartitionHeader::new_internal(
-            2,
-            64,
-            5,
-            Some(pk(1)),
-            PartitionTransition::Ready,
-            70,
-            5,
-            0,
-            [2; 16]
-        )
-        .is_err()
+        PartitionHeader::new_internal(2, 0, 5, Some(pk(1)), PartitionTransition::Ready, [1; 16],)
+            .is_err()
     );
-    assert!(
-        PartitionHeader::new_internal(
-            2,
-            64,
-            5,
-            Some(pk(1)),
-            PartitionTransition::Ready,
-            70,
-            5,
-            69,
-            [2; 16]
-        )
-        .is_err()
-    );
-    // Tampering encoded internal header bytes on disk fails closed as Corruption.
     let index_manifest = minimal_manifest();
     let index_codec = ValueCodec::for_index(&index_manifest);
     let header_key = LogicalKey::Header {
@@ -1156,64 +1031,28 @@ fn graph_envelope_golden_bounds_and_malformed_values() {
     };
     let encoded_hdr = index_codec
         .encode(&PersistentValue::PartitionHeader(StoredHeader::from(
-            valid_synced_graph,
+            valid_internal,
         )))
         .unwrap();
-    // Layout: [0x07][level:4][parent_hint:8][state:1][count:4][cache_epoch:8][child_edits:8][graph_epoch:8][graph_edits:8][digest:16]
-    let mut bad_zero_edits = encoded_hdr.clone();
-    bad_zero_edits[42..50].copy_from_slice(&0_u64.to_be_bytes());
-    assert_corrupt(index_codec.decode(&header_key, Bytes::from(bad_zero_edits.clone())));
-    assert_corrupt(
-        StoredHeader::decode_raw(Bytes::from(bad_zero_edits)).map(PersistentValue::PartitionHeader),
+    // Layout: [0x07][level:4][parent_hint:8][state:1][count:4][cache_epoch:8][digest:16] = 42 bytes
+    assert_eq!(encoded_hdr.len(), 42);
+    assert_eq!(
+        index_codec
+            .decode(&header_key, Bytes::from(encoded_hdr.clone()))
+            .unwrap(),
+        PersistentValue::PartitionHeader(StoredHeader::Internal(valid_internal))
     );
-    let mut bad_mismatched_edits = encoded_hdr;
-    bad_mismatched_edits[42..50].copy_from_slice(&69_u64.to_be_bytes());
-    assert_corrupt(index_codec.decode(&header_key, Bytes::from(bad_mismatched_edits.clone())));
+    // Tampering entry_count to 0 with non-zero digest fails closed.
+    let mut bad_empty = encoded_hdr;
+    bad_empty[14..18].copy_from_slice(&0_u32.to_be_bytes());
+    assert_corrupt(index_codec.decode(&header_key, Bytes::from(bad_empty.clone())));
     assert_corrupt(
-        StoredHeader::decode_raw(Bytes::from(bad_mismatched_edits))
-            .map(PersistentValue::PartitionHeader),
+        StoredHeader::decode_raw(Bytes::from(bad_empty)).map(PersistentValue::PartitionHeader),
     );
-    assert_corrupt(codec.decode(&chunk_key, Bytes::from_static(&[0x13, 0, 0, 0, 0])));
-    let mut oversize = vec![0x13];
-    oversize.extend_from_slice(&((GRAPH_CHUNK_BYTES + 1) as u32).to_be_bytes());
-    oversize.resize(MAX_GRAPH_VALUE_BYTES + 1, 0);
-    assert_corrupt(codec.decode(&chunk_key, oversize.into()));
-}
-
-#[test]
-fn graph_configuration_round_trip_and_malformed_parameters() {
-    use crate::api::LocalGraphConfig;
-    for (m, ef) in [(1, 8), (32_769, 32_769), (8, 7)] {
-        assert!(LocalGraphConfig::new(m, ef, [3; 32]).is_err());
+    // Retired graph value tags (0x12, 0x13) fail closed on decode.
+    for retired_tag in [0x12_u8, 0x13_u8] {
+        assert_corrupt(index_codec.decode(&header_key, Bytes::from(vec![retired_tag, 0, 0, 0, 0])));
     }
-    let graph = LocalGraphConfig::new(4, 16, [3; 32]).unwrap();
-    let base = minimal_manifest();
-    let manifest = IndexManifest::new(
-        IndexLifecycle::Building,
-        id(1),
-        base.config().clone().with_local_graph(graph),
-        [0; 32],
-    )
-    .unwrap();
-    let codec = ValueCodec::bootstrap();
-    let value = PersistentValue::IndexManifest(Box::new(manifest.clone()));
-    let bytes = codec.encode(&value).unwrap();
-    let key = LogicalKey::Manifest(id(1));
-    assert_eq!(decode(codec, &key, &bytes).unwrap(), value);
-    let mode = bytes.len() - 73;
-    let mut expected = vec![1];
-    expected.extend_from_slice(&4_u32.to_be_bytes());
-    expected.extend_from_slice(&16_u32.to_be_bytes());
-    expected.extend_from_slice(&[3; 32]);
-    expected.extend_from_slice(&[0; 32]);
-    assert_eq!(&bytes[mode..], expected);
-    for (offset, value) in [(mode, 2), (mode + 4, 1), (mode + 8, 3)] {
-        let mut malformed = bytes.clone();
-        malformed[offset] = value;
-        assert_corrupt(decode(codec, &key, &malformed));
-    }
-    assert_ne!(manifest.config(), base.config());
-    assert_eq!(manifest.config().local_graph(), Some(graph));
 }
 
 #[test]

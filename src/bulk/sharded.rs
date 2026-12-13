@@ -26,7 +26,6 @@ use crate::storage::values::{IndexManifest, MAX_VALUE_BYTES, source};
 
 use super::clustering::{self, DistScalar, dispatch_clustering_metric, max_abs_finite};
 use super::digest::ConservationDigest;
-use super::graphs::{GraphMemoryBudget, build_internal_graph};
 use super::lock_mutex;
 use super::plan::{
     ClusteringProfile, SAMPLE_SEED, ShardPlan, train_centers_flat, train_centers_flat_with_profile,
@@ -1726,7 +1725,7 @@ pub(crate) fn encode_leaf_slice(
     Ok(emitter.finish())
 }
 
-/// Encoded upper-tree output (`TreeManifest` + internal partitions + local HNSW graphs).
+/// Encoded upper-tree output (`TreeManifest` + internal partitions).
 pub(crate) struct EncodedUpperTree {
     pub kvs: Vec<(Bytes, Bytes)>,
     pub edge_def_digest: ConservationDigest,
@@ -1967,17 +1966,11 @@ pub(crate) fn plan_tree_top(
     })
 }
 
-/// Encodes a slice of planned internal partitions and builds their partition-local HNSW graphs.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal node encoder binds manifest, kernel, tree key, planned nodes, graph budget, limits, parallelism, and cancellation"
-)]
+/// Encodes a slice of planned internal partitions.
 pub(crate) fn encode_upper_tree_nodes(
     manifest: &IndexManifest,
-    kernel: &VectorKernel,
     tree_key: &TreeKey,
     internal_nodes: &[InternalNodePlan],
-    graph_budget: &GraphMemoryBudget,
     hard_limits: HardLimits,
     parallelism: usize,
     check: &(dyn Fn() -> Result<()> + Sync),
@@ -2016,20 +2009,6 @@ pub(crate) fn encode_upper_tree_nodes(
                     &centroid,
                     children,
                     hard_limits,
-                    check,
-                    |local_graph, header, body| {
-                        build_internal_graph(
-                            manifest,
-                            kernel,
-                            local_graph,
-                            tree_key,
-                            pk,
-                            header,
-                            body,
-                            graph_budget,
-                            check,
-                        )
-                    },
                 )?;
                 def_digest.add_assign(enc.edge_def_digest);
                 ref_digest.add_assign(enc.edge_ref_digest);
@@ -2048,8 +2027,7 @@ pub(crate) fn encode_upper_tree_nodes(
         kvs.extend(part_kvs);
     }
     // `internal_nodes` is strictly ascending by `PartitionKey`, `parallel_chunks` preserves
-    // chunk order, and within each node subkinds follow
-    // `Header(0) < ChildEntry(5, child ASC) < GraphDescriptor(6) < GraphChunk(7, chunk ASC)`.
+    // chunk order, and within each node subkinds follow `Header(0) < ChildEntry(5, child ASC)`.
     debug_assert!(kvs.windows(2).all(|w| w[0].0 < w[1].0));
 
     Ok(EncodedUpperTree {

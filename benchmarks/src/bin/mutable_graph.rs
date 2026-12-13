@@ -1,4 +1,4 @@
-//! Repeated mutable graph quality experiment on held-out SIFT/Cohere queries.
+//! Repeated mutable tree quality experiment on held-out SIFT/Cohere queries.
 //! Usage:
 //! ```text
 //! ktann-mutable-graph DATASET NEW_OUTPUT_DIRECTORY [RECORDS] [ROUNDS] [INTERNAL_MIN:MAX]
@@ -11,8 +11,8 @@
 mod oracle;
 use bytes::Bytes;
 use ktann::api::{
-    Index, IndexConfig, LocalGraphConfig, Metric, Record, RoutingMode, RuntimeConfig,
-    SearchBudgets, SearchOptions, SearchRequest, VerifyOptions, VerifyReport,
+    Index, IndexConfig, Metric, Record, RuntimeConfig, SearchBudgets, SearchOptions, SearchRequest,
+    VerifyOptions, VerifyReport,
 };
 use ktann::runtime::Runtime;
 use ktann::storage::backend::Backend;
@@ -72,7 +72,7 @@ async fn settle<B: Backend>(index: &Index<B>, metrics: &MetricCapture) {
     );
 }
 
-/// Exact neighbors for one unchanged corpus/query set, shared across routing modes.
+/// Exact neighbors for one unchanged corpus/query set.
 fn ground_truth(metric: Metric, corpus: &Corpus, queries: &[Arc<[f32]>]) -> Vec<BTreeSet<Bytes>> {
     queries
         .iter()
@@ -90,7 +90,7 @@ fn ground_truth(metric: Metric, corpus: &Corpus, queries: &[Arc<[f32]>]) -> Vec<
         .collect()
 }
 
-/// Audits the settled index once before comparing routing modes on its records.
+/// Audits the settled index once before measuring recall on its records.
 async fn verify_records<B: Backend>(index: &Index<B>, count: usize) -> VerifyReport {
     let coverage = index.verify(VerifyOptions::default()).await.unwrap();
     assert!(coverage.complete && coverage.issues.is_empty());
@@ -104,15 +104,11 @@ async fn quality<B: Backend>(
     coverage: &VerifyReport,
     queries: &[Arc<[f32]>],
     beam: u32,
-    mode: RoutingMode,
 ) -> Value {
     let mut latencies = Vec::new();
     let mut recall = 0.0;
     let mut per_query = Vec::new();
-    let options = SearchOptions::default()
-        .with_leaf_beam_size(beam)
-        .unwrap()
-        .with_routing_mode(mode);
+    let options = SearchOptions::default().with_leaf_beam_size(beam).unwrap();
     for query in queries.iter().take(10) {
         index
             .search(
@@ -178,7 +174,7 @@ async fn quality<B: Backend>(
         "p95_ms": latencies[(latencies.len()-1)*95/100]})
 }
 
-async fn paired_quality<B: Backend>(
+async fn settled_quality<B: Backend>(
     index: &Index<B>,
     corpus: &Corpus,
     queries: &[Arc<[f32]>],
@@ -186,17 +182,7 @@ async fn paired_quality<B: Backend>(
 ) -> Value {
     let truth = ground_truth(index.config().metric(), corpus, queries);
     let coverage = verify_records(index, corpus.len()).await;
-    let hnsw = quality(
-        index,
-        &truth,
-        &coverage,
-        queries,
-        beam,
-        RoutingMode::PartitionLocalHnsw,
-    )
-    .await;
-    let exact = quality(index, &truth, &coverage, queries, beam, RoutingMode::Exact).await;
-    json!({"partition_local_hnsw": hnsw, "exact": exact})
+    quality(index, &truth, &coverage, queries, beam).await
 }
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 4)]
@@ -216,8 +202,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .ok_or("internal bounds must be MIN:MAX")?;
         (minimum.parse()?, maximum.parse()?)
     } else {
-        // Wide enough for internal partitions to cross `GRAPH_MIN_NODES` and
-        // persist local graphs at the default record count.
         (64, 2048)
     };
     let metrics = MetricCapture::install()?;
@@ -260,11 +244,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let config = IndexConfig::new(corpus[0].1.len(), metric)?
         .with_leaf_partition_entries(32, 64)?
-        .with_internal_partition_entries(internal_min, internal_max)?
-        .with_local_graph(LocalGraphConfig::new(16, 64, [19; 32])?);
+        .with_internal_partition_entries(internal_min, internal_max)?;
     let index = runtime.create_index("updates", config.clone()).await?;
     let mut observations = vec![json!({"phase": "configuration", "dataset": data.metadata,
-        "metric": format!("{metric:?}"), "graph_seed_bytes": vec![19_u8; 32], "synthetic_data_seed": (args[0] == "clustered").then_some(7_u64),
+        "metric": format!("{metric:?}"), "synthetic_data_seed": (args[0] == "clustered").then_some(7_u64),
         "search_bounds": {"scanned_tree_keys": 65536, "visited_partitions": 16384, "rerank_candidates": 125},
         "partition_bounds": {"leaf": [32,64], "internal": [internal_min,internal_max]},
         "maintenance_workers": 2, "fixup_capacity": 1024, "rounds": rounds,
@@ -301,7 +284,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 &calibration_coverage,
                 &calibration_queries,
                 beam,
-                RoutingMode::PartitionLocalHnsw,
             )
             .await;
             let recall = measured["recall_at_100"].as_f64().unwrap();
@@ -323,7 +305,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "initial_import_and_settle_seconds": initial_seconds,
         "initial_import_cpu_seconds": initial_after.cpu_seconds_since(initial_resources),
         "initial_backend_io": initial_io,
-        "quality": paired_quality(&index, &corpus, &data.queries, beam).await}));
+        "quality": settled_quality(&index, &corpus, &data.queries, beam).await}));
     let stride = (count / 10).max(1);
     let originals: BTreeSet<_> = corpus.iter().map(|(id, _)| id.clone()).collect();
     let mut touched = BTreeSet::new();
@@ -376,7 +358,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             "maintenance_steps_per_second": steps.values().sum::<u64>() as f64 / update_seconds,
             "maintenance_steps": steps, "update_and_maintenance_seconds": update_seconds, "mutations_per_second": (stride*3) as f64/update_seconds,
             "cpu_seconds": after.cpu_seconds_since(resources), "peak_rss_bytes": after.peak_rss_bytes(),
-            "backend_io": counters.since(&before), "quality": paired_quality(&index, &corpus, &data.queries, beam).await}));
+            "backend_io": counters.since(&before), "quality": settled_quality(&index, &corpus, &data.queries, beam).await}));
         std::fs::write(
             output.join("report.json"),
             serde_json::to_vec_pretty(&observations)?,
@@ -391,7 +373,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     settle(&rebuilt, &metrics).await;
     observations.push(json!({"phase": "rebuilt", "frozen_beam": beam,
-        "quality": paired_quality(&rebuilt, &corpus, &data.queries, beam).await}));
+        "quality": settled_quality(&rebuilt, &corpus, &data.queries, beam).await}));
     std::fs::write(
         output.join("report.json"),
         serde_json::to_vec_pretty(&observations)?,

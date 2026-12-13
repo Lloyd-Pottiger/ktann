@@ -17,7 +17,6 @@ use crate::api::{
     BulkBuildOptions, BulkBuildReport, BulkWorkerOptions, Error, ErrorKind, OperationOptions,
     PartitionKey, Record, Result,
 };
-use crate::bulk::graphs::GraphMemoryBudget;
 use crate::bulk::plan::ID_BUCKET_ENTRY_OVERHEAD;
 use crate::bulk::sharded::{ShardLocation, ShardRows, ingest_records};
 use crate::bulk::spill::{
@@ -253,7 +252,6 @@ struct PipelineContext<B: Backend> {
     store: ShuffleStore,
     hard_limits: HardLimits,
     effective_mem: usize,
-    graph_memory_bytes: usize,
     parallelism: usize,
     id_buckets: u32,
     limits: ConcurrencyLimits,
@@ -263,7 +261,6 @@ struct EmitContext<B: Backend> {
     ctx: Arc<PipelineContext<B>>,
     map: Arc<ShardMap>,
     heavy_trees: Arc<Vec<TreeKey>>,
-    graph_budget: Arc<GraphMemoryBudget>,
 }
 
 impl<B: Backend> PipelineContext<B> {
@@ -309,7 +306,6 @@ impl<B: Backend> PipelineContext<B> {
             store,
             hard_limits: bulk.backend().hard_limits(),
             effective_mem: options.memory_bytes,
-            graph_memory_bytes: options.graph_memory_bytes,
             parallelism,
             id_buckets,
             limits,
@@ -713,7 +709,6 @@ impl<B: Backend> EmitContext<B> {
                             heavy_trees: &emit_c.heavy_trees,
                             hard_limits: emit_c.ctx.hard_limits,
                             parallelism: unit_parallelism,
-                            graph_budget: &emit_c.graph_budget,
                         };
                         let local = LocalUnits {
                             store: &emit_c.ctx.store,
@@ -984,7 +979,6 @@ where
         ctx: Arc::clone(&ctx),
         heavy_trees: map.bind(index)?,
         map: Arc::clone(&map),
-        graph_budget: Arc::new(GraphMemoryBudget::new(ctx.graph_memory_bytes)),
     });
 
     let mut receipts = Vec::with_capacity(map.units().len());

@@ -156,13 +156,11 @@ without a second escaping pass.
 | `0x01 / 0x01` `RecordGroup` | `0x02` `Payload` | `[escaped_id][0x02]` | Optional `OpaquePayload` |
 | `0x01 / 0x02` `LeafCounter` | — | `[tree_key][pk: u64 BE]` | Level-1 exact entry count and cache epoch, updated by commutative adds; a dense family outside partition bodies so per-leaf search reads stay block-cache resident even when adds leave operands across LSM levels |
 | `0x01 / 0x03` `TreeManifest` | — | `[tree_key]` | Per-tree directory entry & authoritative root `PartitionKey` |
-| `0x01 / 0x04` `Partition` | `0x00` `Header` | `[tree_key][pk: u64 BE][0x00]` | Partition structure (level, advisory `parent_hint`, inline transition); internal partitions also hold count, cache epoch, and graph/digest metadata (`0x01`, `0x02` unused) |
+| `0x01 / 0x04` `Partition` | `0x00` `Header` | `[tree_key][pk: u64 BE][0x00]` | Partition structure (level, advisory `parent_hint`, inline transition); internal partitions also hold count, cache epoch, and `child_digest` (`0x01`, `0x02` unused) |
 | `0x01 / 0x04` `Partition` | `0x03` `LeafCenter` | `[tree_key][pk: u64 BE][0x03]` | Immutable leaf encoding center (exists **iff** `level == 1`); sorts directly before the leaf's entries so one range read returns a whole leaf body |
 | `0x01 / 0x04` `Partition` | `0x04` `LeafEntry` | `[tree_key][pk: u64 BE][0x04][escaped_id]` | Searchable leaf entry (non-Tree-Key fields + center-relative RaBitQ code; ID in key) |
 | `0x01 / 0x04` `Partition` | `0x05` `ChildEntry` | `[tree_key][pk: u64 BE][0x05][child_pk: u64 BE]` | Child centroid & dispersion (`child_pk` in key) |
-| `0x01 / 0x04` `Partition` | `0x06` `GraphDescriptor` | `[tree_key][pk: u64 BE][0x06]` | Local HNSW node count, length, offline binding & checksum |
-| `0x01 / 0x04` `Partition` | `0x07` `GraphChunk` | `[tree_key][pk: u64 BE][0x07][ordinal: u32 BE]` | Contiguous flat-CSR graph payload chunk (includes `base_keys`) |
-| `0x01 / 0x04` `Partition` | `0x0A` `ChildDelta` | `[tree_key][pk: u64 BE][0x0A][epoch: u64 BE]` | Internal membership commit delta (`added`/`removed` keys, rolling window `256`; `0x08..=0x09` unused) |
+| `0x01 / 0x04` `Partition` | `0x0A` `ChildDelta` | `[tree_key][pk: u64 BE][0x0A][epoch: u64 BE]` | Internal membership commit delta (`added`/`removed` keys, rolling window `256`; `0x06..=0x09` unused) |
 | `0x01 / 0x05` `BuildState` | — | `—` | Authoritative Bulk Build request identity, epoch, writer fence, Shard Map binding |
 | `0x01 / 0x06` `PartitionKeyAllocator` | — | `—` | Index-wide monotonic `PartitionKey` allocator high-water mark (reserved in chunks of `65,536`) |
 | `0x01 / 0x07` `MaintenanceHint` | — | `[bucket: u16 BE][tree_key][pk: u64 BE]` | Hash-sharded advisory zero-value key (`bucket = xxh3_64(tree_key \|\| pk_be) as u16`; mismatched bucket is `Corruption`) |
@@ -198,19 +196,17 @@ encodings return `Corruption`.
 | --- | --- | --- |
 | `0x00` | `IndexIdAllocator` | `u64 BE` high-water mark |
 | `0x01` | `IndexNameEntry` | `u64 BE` `logical_index_id` |
-| `0x02` | `IndexManifest` | `u16` format, `u8` lifecycle, `u64` id, `u32` dim, `u8` metric, fields (`name`, `data_type`, `nullable`), tree fields, 4 `u32` capacities (`leaf_min/max`, `internal_min/max`), optional graph config (`M`, `ef_construction`, 32B seed), 32B rotation seed |
+| `0x02` | `IndexManifest` | `u16` format, `u8` lifecycle, `u64` id, `u32` dim, `u8` metric, fields (`name`, `data_type`, `nullable`), tree fields, 4 `u32` capacities (`leaf_min/max`, `internal_min/max`), 32B rotation seed |
 | `0x03` | `TreeManifest` | `u64 BE` authoritative `root` `PartitionKey` (9B total; initial tree root is `PartitionKey(1)`, advancing to a freshly allocated level `L + 1` root on every root split) |
 | `0x04` | `VectorRecord` | `[f32 LE; dim]`, `[TypedValue; schema.fields().len()]` (Record ID is in the key; field count comes from `IndexManifest`) |
 | `0x05` | `OpaquePayload` | `sized32` raw bytes |
 | `0x06` | `RecordLocation` | `sized32` `TreeKey`, `u64 BE` leaf `PartitionKey` |
-| `0x07` | `PartitionHeader` | Structure (13B + transition): `u32` level (immutable), `u64` advisory `parent_hint` (`0` iff current tree root, which must be `Ready`), `u8` state (`0=Ready` +0B, `1=ReceivingSplit` +`u64 source`, `2=DrainingSplit` +`u64 left, right`, `3=Merging` +0B); internal (`level > 1`): +52B (`u32` count, `u64` `cache_epoch`, `u64` `child_edits`, `u64` `graph_epoch`, `u64` `graph_edits`, 16B big-endian homomorphic `child_digest`) |
+| `0x07` | `PartitionHeader` | Structure (13B + transition): `u32` level (immutable), `u64` advisory `parent_hint` (`0` iff current tree root, which must be `Ready`), `u8` state (`0=Ready` +0B, `1=ReceivingSplit` +`u64 source`, `2=DrainingSplit` +`u64 left, right`, `3=Merging` +0B); internal (`level > 1`): +28B (`u32` count, `u64` `cache_epoch`, 16B big-endian homomorphic `child_digest`) |
 | `0x09` | `ChildEntry` | `[u8; 8 + dim]` absolute `i8` centroid code ([Search](search.md#1-vector-and-distance-semantics)), `f64 BE` dispersion in `[0, 1]` (`-0.0` rejected; child `PartitionKey` is in the key; tag `0x08` unused) |
 | `0x0a` | `LeafEntry` | `[TypedValue; non_tree_key_fields]` (no count prefix; 0B on pure-vector/TK-only), `[u8; 20 + 8 * ceil(dim / 64)]` center-relative 1-bit RaBitQ code ([Search](search.md#22-leaf-entry-code); Record ID is in the key; `0x0b` unused) |
 | `0x0c` | `LeafCenter` | `[u8; 8 + dim]` absolute `i8` RaBitQ code of the leaf's encoding center ([Search](search.md#21-leaf-encoding-center)) |
-| `0x0d` | `BuildState` | Fixed 84B body: 32B `request_id`, `u64 BE` `expected_items`, `u64 BE` `epoch` (`0` = unclaimed), 32B Shard Map digest, `u32 BE` unit count (digest and count are zero when `epoch == 0`; digest is non-zero when `epoch >= 1`) (`0x0e..=0x11` unused) |
-| `0x12` | `GraphDescriptor` | `u32` nodes (`1_024..=16_386`), `u64` payload bytes, 16B offline binding (covers the Header `graph_epoch`), 16B checksum |
-| `0x13` | `GraphChunk` | `sized32` chunk bytes (complete KV value `<= 100,000` bytes; embeds `base_keys`) |
-| `0x15` | `ChildDelta` | `sized32<u64 BE>` `added`, `sized32<u64 BE>` `removed` (strictly ascending, disjoint, non-empty; `0x14` unused) |
+| `0x0d` | `BuildState` | Fixed 84B body: 32B `request_id`, `u64 BE` `expected_items`, `u64 BE` `epoch` (`0` = unclaimed), 32B Shard Map digest, `u32 BE` unit count (digest and count are zero when `epoch == 0`; digest is non-zero when `epoch >= 1`) (`0x0e..=0x14` unused) |
+| `0x15` | `ChildDelta` | `sized32<u64 BE>` `added`, `sized32<u64 BE>` `removed` (strictly ascending, disjoint, non-empty) |
 | `0x16` | `LeafCounter` | `u64 LE` entry count, `u64 LE` `cache_epoch` (17B with tag) |
 | `0x17` | `PartitionKeyAllocator` | `u64 BE` index-wide high-water mark (9B total; initialized to `1` on `create_index` and to `max_partition_key` on Bulk Build publication) |
 | `—` | `MaintenanceHint` | Tagless 0-byte empty slice `b""` |
@@ -248,26 +244,16 @@ Key structural invariants on serving values:
   fail-closed.
 - **Internal `PartitionHeader`, `child_digest`, and `ChildDelta` epoch log**:
   Internal (`level > 1`) headers increment `cache_epoch` by exactly `+1` per
-  membership commit (never `+1` per child) and increment `child_edits` by
-  `added.len() + removed.len()`. `child_digest` is the 16-byte big-endian
-  commutative wrapping `u128` sum (`wrapping_add` / `wrapping_sub`) of
+  membership commit (never `+1` per child). `child_digest` is the 16-byte
+  big-endian commutative wrapping `u128` sum (`wrapping_add` / `wrapping_sub`) of
   per-child domain-separated `XXH3-128(child_pk_be, centroid_code_bytes, dispersion_f64_be_bits)`,
   making O(delta) catch-up cryptographically equivalent to a full `ChildEntry`
   scan. Every internal membership commit stages one `ChildDelta` (`0x0A` / `0x15`)
   at `new_cache_epoch` and one point delete at
   `new_cache_epoch.checked_sub(CHILD_DELTA_WINDOW)` (`CHILD_DELTA_WINDOW = 256`,
   when `> 0`) in the same `MutationBuilder`. Leaves (`level == 1`) never write
-  `ChildDelta` keys.
-- **Graph records**: `Header::graph_epoch` (`0` = no graph; monotonic
-  `<= cache_epoch`) is the persisted-graph authority. Updating or dropping a
-  graph changes `graph_epoch` and `graph_edits` without bumping `cache_epoch`
-  or writing a `ChildDelta`. Non-graph indexes and leaf partitions never hold
-  graph records (`graph_epoch == 0`, `graph_edits == 0`; stray graph keys are
-  `Corruption`). The [graph codec](../../src/storage/values/graph.rs) defines
-  the KV envelopes and the [CSR stream codec](../../src/search/local_hnsw/codec.rs)
-  defines the topology layout (including embedded `base_keys`); source binding
-  and loading belong to
-  [Partition-local HNSW](partition-local-hnsw.md#persistence-and-snapshot-binding).
+  `ChildDelta` keys. Partition subkinds `0x06`/`0x07` and value tags
+  `0x12`/`0x13` are unused and rejected fail-closed as `Corruption`.
 
 ### 6.2 Deterministic persistent algorithms
 

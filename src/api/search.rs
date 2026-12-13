@@ -15,8 +15,6 @@ pub(crate) const DEFAULT_LEAF_BEAM_SIZE: u32 = 192;
 /// Beam width is counted in partitions, so anything wider than the visited
 /// partition hard cap is guaranteed to exhaust that budget instead.
 pub(crate) const MAX_LEAF_BEAM_SIZE: u32 = MAX_VISITED_PARTITIONS;
-/// Default HNSW exploration width when [`SearchOptions::ef_search`] is unset.
-pub(crate) const DEFAULT_EF_SEARCH: usize = 64;
 
 /// Search bounds used as Runtime defaults and resolved per-Search limits.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -59,121 +57,16 @@ impl SearchBudgets {
     }
 }
 
-/// Candidate generation inside each internal partition.
-///
-/// When [`SearchOptions::routing_mode`] is left unset (`None`), search selects
-/// routing automatically: `Exact` on graphless indexes and
-/// `PartitionLocalHnsw` on local-graph indexes. Traversal continuation is
-/// orthogonal to routing mode: unfiltered queries use level-scaled top-B beams,
-/// while filtered queries use `EffectiveLeaves` (with lazy per-parent Exact
-/// fallback under `PartitionLocalHnsw` when HNSW-selected leaves run dry before
-/// reaching `leaf_beam`). Explicit `PartitionLocalHnsw` and explicit
-/// [`SearchOptions::ef_search`] require a local-graph index.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[non_exhaustive]
-pub enum RoutingMode {
-    /// Score every child centroid.
-    Exact,
-    /// Search the persisted partition-local graph using its routing scores.
-    PartitionLocalHnsw,
-}
-
-/// Optional per-request overrides of Runtime Search Budgets, traversal width,
-/// internal routing mode, and HNSW exploration width.
+/// Optional per-request overrides of Runtime Search Budgets and traversal width.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct SearchOptions {
     scanned_tree_keys: Option<u32>,
     visited_partitions: Option<u32>,
     leaf_beam_size: Option<u32>,
-    routing_mode: Option<RoutingMode>,
-    ef_search: Option<usize>,
 }
 
 impl SearchOptions {
-    /// Explicitly selects internal routing. `PartitionLocalHnsw` is valid only
-    /// on a local-graph index.
-    ///
-    /// When left unset, search automatically selects `Exact` on graphless
-    /// indexes and `PartitionLocalHnsw` on local-graph indexes.
-    ///
-    /// ```
-    /// use ktann::api::{RoutingMode, SearchOptions};
-    /// let options = SearchOptions::default()
-    ///     .with_routing_mode(RoutingMode::PartitionLocalHnsw)
-    ///     .with_ef_search(64)?;
-    /// # let _ = options;
-    /// # Ok::<(), ktann::api::Error>(())
-    /// ```
-    #[must_use]
-    pub const fn with_routing_mode(mut self, mode: RoutingMode) -> Self {
-        self.routing_mode = Some(mode);
-        self
-    }
-
-    /// Returns the explicit internal routing override, or `None` for automatic
-    /// policy selection.
-    #[must_use]
-    pub const fn routing_mode(self) -> Option<RoutingMode> {
-        self.routing_mode
-    }
-
-    /// Overrides the positive HNSW exploration width for partition-local graph
-    /// routing.
-    ///
-    /// Applies both when `routing_mode` is unset (automatic graph routing) and
-    /// when `RoutingMode::PartitionLocalHnsw` is selected explicitly. The
-    /// effective width is raised to the local beam and clipped to parent size;
-    /// it does not change the engine-sized exact-rerank candidate pool.
-    ///
-    /// # Errors
-    /// Returns `InvalidArgument` when `ef_search` is zero. Combining an
-    /// explicit `ef_search` with a graphless index or explicit
-    /// `RoutingMode::Exact` also fails closed with `InvalidArgument` before
-    /// foreground admission.
-    pub fn with_ef_search(mut self, ef_search: usize) -> Result<Self> {
-        if ef_search == 0 {
-            return Err(Error::invalid_argument());
-        }
-        self.ef_search = Some(ef_search);
-        Ok(self)
-    }
-
-    /// Returns the explicit HNSW exploration width override, or `None` for the
-    /// default (`64`).
-    #[must_use]
-    pub const fn ef_search(self) -> Option<usize> {
-        self.ef_search
-    }
-
-    /// Validates routing and `ef_search` compatibility against whether the
-    /// index stores partition-local graphs, returning the effective internal
-    /// routing mode and HNSW exploration width.
-    pub(crate) const fn resolve_routing(
-        self,
-        has_local_graph: bool,
-    ) -> Result<(RoutingMode, usize)> {
-        if !has_local_graph
-            && (matches!(self.routing_mode, Some(RoutingMode::PartitionLocalHnsw))
-                || self.ef_search.is_some())
-        {
-            return Err(Error::invalid_argument());
-        }
-        if matches!(self.routing_mode, Some(RoutingMode::Exact)) && self.ef_search.is_some() {
-            return Err(Error::invalid_argument());
-        }
-        let mode = match self.routing_mode {
-            Some(mode) => mode,
-            None if has_local_graph => RoutingMode::PartitionLocalHnsw,
-            None => RoutingMode::Exact,
-        };
-        let ef_search = match self.ef_search {
-            Some(ef) => ef,
-            None => DEFAULT_EF_SEARCH,
-        };
-        Ok((mode, ef_search))
-    }
-
     /// Overrides the positive scanned Tree Key budget.
     pub fn with_scanned_tree_keys(mut self, value: u32) -> Result<Self> {
         validate_override(value, MAX_SCANNED_TREE_KEYS)?;
@@ -307,8 +200,7 @@ impl SearchRequest {
     /// effective Search Budgets against `config` and `defaults` without
     /// mutating this request.
     pub fn validate(&self, config: &IndexConfig, defaults: SearchBudgets) -> Result<SearchBudgets> {
-        let (budgets, _, _) =
-            Self::validate_shape(self.vector.len(), self.options, config, defaults)?;
+        let budgets = Self::validate_shape(self.vector.len(), self.options, config, defaults)?;
         if let Some(predicate) = &self.predicate {
             predicate.validate(config.fields())?;
         }
@@ -316,20 +208,19 @@ impl SearchRequest {
     }
 
     /// Validates index-dependent request invariants shared by [`Self::validate`]
-    /// and search preparation, returning effective budgets and resolved routing.
+    /// and search preparation, returning effective budgets.
     pub(crate) fn validate_shape(
         vector_len: usize,
         options: SearchOptions,
         config: &IndexConfig,
         defaults: SearchBudgets,
-    ) -> Result<(SearchBudgets, RoutingMode, usize)> {
+    ) -> Result<SearchBudgets> {
         // Vector finiteness and `1..=MAX_K` are guaranteed by
         // `SearchRequest::new`; only index-dependent shape remains.
         if vector_len != config.dimension() {
             return Err(Error::invalid_argument());
         }
-        let (routing_mode, ef_search) = options.resolve_routing(config.local_graph().is_some())?;
-        Ok((options.resolve(defaults), routing_mode, ef_search))
+        Ok(options.resolve(defaults))
     }
 
     /// Consumes this request into its raw owned fields so search preparation

@@ -287,12 +287,6 @@ async fn drive<B: Backend>(inner: &Arc<RuntimeInner<B>>, offer: &FixupOffer) -> 
                 out.made_progress = true;
                 return out.finish(FixupExecution::Settled, WorkerAction::TopologyCompleted);
             }
-            StepStatus::GraphCompleted { recheck } => {
-                out.made_progress = true;
-                if !recheck {
-                    return out.finish(FixupExecution::Settled, WorkerAction::None);
-                }
-            }
             StepStatus::Stalled => {
                 return out.finish(FixupExecution::Stalled, WorkerAction::Stalled);
             }
@@ -330,9 +324,7 @@ fn observe_step(kind: FixupKind, step: &maintenance_fixup::StepResult) {
             StepStatus::Began => FixupStepResult::Began,
             StepStatus::Exposed => FixupStepResult::Exposed,
             StepStatus::Drained => return,
-            StepStatus::TopologyCompleted | StepStatus::GraphCompleted { .. } => {
-                FixupStepResult::Completed
-            }
+            StepStatus::TopologyCompleted => FixupStepResult::Completed,
             StepStatus::Stalled => FixupStepResult::Stalled,
         },
         Err(_) => FixupStepResult::Failed,

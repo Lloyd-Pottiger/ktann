@@ -148,7 +148,7 @@ fn smoke_scenarios() -> Vec<ScenarioSpec> {
         common.clone(),
         ScenarioSpec {
             name: "quality-routing-smoke",
-            // Enough `<= 6`-entry leaves that one root crosses `GRAPH_MIN_NODES`.
+            // Enough `<= 6`-entry leaves to exercise a wide multi-thousand-child root.
             base_vectors: 8_192,
             min_leaf_partition_entries: 2,
             max_leaf_partition_entries: 6,
@@ -446,13 +446,6 @@ pub(crate) fn index_config(spec: &ScenarioSpec) -> Result<IndexConfig, String> {
             })
             .and_then(|config| config.with_tree_key_fields(vec![FieldId(0)]))
     };
-    let config = config.and_then(|config| {
-        if let Some(experiment) = &spec.routing_experiment {
-            Ok(config.with_local_graph(experiment.graph()?))
-        } else {
-            Ok(config)
-        }
-    });
     config.map_err(|error| error_at("configure index", error))
 }
 

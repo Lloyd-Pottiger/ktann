@@ -132,7 +132,6 @@ pub async fn run_suite<H: BackendHarness>(harness: &H) {
     case_scan_empty_range(harness, "scan_empty_range").await;
     case_batch_scan(harness, "batch_scan").await;
     case_batch_get_and_scan(harness, "batch_get_and_scan").await;
-    case_graph_storage(harness, "graph_storage").await;
 }
 
 // ---------------------------------------------------------------------------
@@ -1419,98 +1418,4 @@ async fn case_durability_mapping<H: BackendHarness>(harness: &H, ctx: &str) {
         }
         RestartMode::Unsupported => {}
     }
-}
-
-/// Full-size graph values and the final chunk survive typed writes and pagination.
-/// Topology restoration and source binding are checked by the owning core module.
-async fn case_graph_storage<H: BackendHarness>(harness: &H, ctx: &str) {
-    use ktann::api::{IndexConfig, LogicalIndexId, Metric, PartitionKey};
-    use ktann::storage::keys::{LogicalKey, TreeKey};
-    use ktann::storage::values::{
-        GRAPH_CHUNK_BYTES, GraphChunk, IndexLifecycle, IndexManifest, PersistentValue, ValueCodec,
-    };
-    use ktann::storage::{LogicalRange, ReadLogicalTxn, WriteLogicalTxn};
-
-    let backend = harness.backend();
-    let index = LogicalIndexId::new(0x19504).unwrap();
-    let partition = PartitionKey::new(1).unwrap();
-    let tree = TreeKey::encode(&[], &[]).unwrap();
-    let manifest = IndexManifest::new(
-        IndexLifecycle::Active,
-        index,
-        IndexConfig::new(1, Metric::L2)
-            .unwrap()
-            .with_internal_partition_entries(128, 16384)
-            .unwrap(),
-        [0; 32],
-    )
-    .unwrap();
-    let key = LogicalKey::GraphDescriptor {
-        index,
-        tree_key: tree.clone(),
-        partition,
-    };
-    let codec = ValueCodec::for_index(&manifest);
-    // Canonical GraphDescriptor fixture: tag (0x12) + nodes + bytes + 16-byte XXH3-128 binding & checksum.
-    let mut bytes = vec![0x12];
-    bytes.extend_from_slice(&9000_u32.to_be_bytes());
-    bytes.extend_from_slice(&((GRAPH_CHUNK_BYTES + 1) as u64).to_be_bytes());
-    bytes.extend_from_slice(&[0; 32]);
-    let descriptor = codec.decode(&key, bytes.into()).unwrap();
-    let mut write = WriteLogicalTxn::for_index(
-        backend.begin_write().await.unwrap(),
-        &manifest,
-        backend.hard_limits(),
-        backend.admission_budget(),
-    );
-    write.put(key.clone(), descriptor.clone()).await.unwrap();
-    // One graph record scan yields the descriptor first, then ordered chunks.
-    let mut expected = vec![(key.clone(), descriptor.clone())];
-    for (chunk, length) in [(0, GRAPH_CHUNK_BYTES), (1, 1)] {
-        let key = LogicalKey::GraphChunk {
-            index,
-            tree_key: tree.clone(),
-            partition,
-            chunk,
-        };
-        let value = PersistentValue::GraphChunk(
-            GraphChunk::new(Bytes::from(vec![chunk as u8; length])).unwrap(),
-        );
-        write.put(key.clone(), value.clone()).await.unwrap();
-        expected.push((key, value));
-    }
-    write.commit().await.unwrap();
-    let mut read = ReadLogicalTxn::for_index(backend.begin_read().await.unwrap(), &manifest);
-    let stored = read.get(key).await.unwrap();
-    assert!(
-        stored == Some(descriptor),
-        "case `{ctx}`: graph descriptor round-trips"
-    );
-    let range = LogicalRange::graph_records(&manifest, &tree, partition).unwrap();
-    let mut cursor = None;
-    let mut found = Vec::new();
-    loop {
-        let page = read
-            .scan(
-                &range,
-                cursor.as_ref(),
-                ScanLimits {
-                    item_limit: 1,
-                    byte_limit: 128 * 1024,
-                },
-            )
-            .await
-            .unwrap();
-        for item in page.items() {
-            found.push((item.key().clone(), item.value().clone()));
-        }
-        cursor = page.into_next_cursor();
-        if cursor.is_none() {
-            break;
-        }
-    }
-    assert!(
-        found == expected,
-        "case `{ctx}`: complete ordered graph records round-trip"
-    );
 }

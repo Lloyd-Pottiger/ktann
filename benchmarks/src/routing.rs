@@ -1,32 +1,10 @@
 //! Frozen-dataset experiment settings shared by CLI workers and reports.
-use ktann::api::{LocalGraphConfig, RoutingMode, SearchOptions};
 use serde::{Deserialize, Serialize};
-
-/// Production routing policies compared over the same frozen dataset.
-#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Serialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum Mode {
-    /// Production exact tree routing.
-    #[default]
-    Exact,
-    /// Production partition-local graph routing.
-    PartitionLocalHnsw,
-}
 
 /// Fully resolved experiment inputs. Unknown fields are rejected, including typos.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Experiment {
-    /// Routing policy; all policies use the same graph-index serving format.
-    pub mode: Mode,
-    /// Graph maximum upper-layer degree.
-    pub m: u32,
-    /// Graph construction expansion.
-    pub ef_construction: u32,
-    /// Little-endian u64 in the first eight bytes of the existing 32-byte graph seed.
-    pub graph_seed: u64,
-    /// Requested query expansion (effective expansion is also bounded by beam/n).
-    pub ef_search: u32,
     /// Per-operation production routing working memory.
     pub routing_working_bytes: usize,
     /// Existing construction sampling control.
@@ -40,11 +18,6 @@ pub struct Experiment {
 impl Default for Experiment {
     fn default() -> Self {
         Self {
-            mode: Mode::Exact,
-            m: 16,
-            ef_construction: 200,
-            graph_seed: 0,
-            ef_search: 200,
             routing_working_bytes: 256 << 20,
             sample_items: 1024,
             build_memory_bytes: 1 << 30,
@@ -56,12 +29,10 @@ impl Default for Experiment {
 impl Experiment {
     /// Validates semantic and resource inputs before a worker creates an index.
     pub fn validate(&self) -> Result<(), String> {
-        self.graph().map_err(|e| e.to_string())?;
         if self.sample_items < 2 {
             return Err("routing experiment sample_items must be at least 2".into());
         }
-        if self.ef_search == 0
-            || self.routing_working_bytes == 0
+        if self.routing_working_bytes == 0
             || self.build_memory_bytes == 0
             || self.build_scratch_bytes == 0
         {
@@ -88,35 +59,7 @@ impl Experiment {
         ktann::api::BulkWorkerOptions::new()
             .with_workspace(workspace)
             .and_then(|w| w.with_memory_bytes(self.build_memory_bytes))
-            .and_then(|w| w.with_graph_memory_bytes(self.build_memory_bytes))
             .and_then(|w| w.with_scratch_bytes(self.build_scratch_bytes))
             .expect("validated routing experiment worker options")
-    }
-
-    /// Persistent graph parameters, identical across routing policies.
-    pub fn graph(&self) -> ktann::api::Result<LocalGraphConfig> {
-        let mut seed = [0; 32];
-        seed[..8].copy_from_slice(&self.graph_seed.to_le_bytes());
-        LocalGraphConfig::new(self.m, self.ef_construction, seed)
-    }
-
-    /// Production routing selection for the frozen fixture.
-    pub fn production_mode(&self) -> RoutingMode {
-        match self.mode {
-            Mode::PartitionLocalHnsw => RoutingMode::PartitionLocalHnsw,
-            Mode::Exact => RoutingMode::Exact,
-        }
-    }
-
-    /// Applies the experiment's routing mode and, for HNSW, its `ef_search`.
-    pub fn apply_search_options(
-        &self,
-        options: SearchOptions,
-    ) -> ktann::api::Result<SearchOptions> {
-        let options = options.with_routing_mode(self.production_mode());
-        match self.mode {
-            Mode::PartitionLocalHnsw => options.with_ef_search(self.ef_search as usize),
-            Mode::Exact => Ok(options),
-        }
     }
 }

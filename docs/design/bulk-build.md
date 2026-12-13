@@ -161,7 +161,7 @@ cut into primitives, artifacts, and units.
        one or more level-2 internal partitions (`min_internal <= children <=
        max_internal`), emit the leaves (with exact local level-2 `parent_hint`)
        followed immediately by the local level-2 partitions (with
-       `parent_hint = Some(INITIAL_ROOT)` and local HNSW graphs if eligible)
+       `parent_hint = Some(INITIAL_ROOT)`)
        inside shard `d`'s contiguous slice `[shard_key_base(d), ...)`, and
        output only those compact level-2 `(PartitionKey, TrainedCentroid)` pairs
        in `ShardUpper`.
@@ -178,8 +178,7 @@ cut into primitives, artifacts, and units.
      bottom-up from level `3` (for 3+-level heavy trees) or level `2` (for
      2-level heavy trees, automatically growing to 3+ levels if skewed leaves
      overflow `max_internal`) with non-root keys allocated from
-     `TREE_TOP_KEY_BASE`, builds partition-local HNSW graphs under
-     `graph_memory_bytes`, and emits `TreeManifest` (pointing to
+     `TREE_TOP_KEY_BASE` and emits `TreeManifest` (pointing to
      `PartitionKey(1)`) and upper internal partitions in sorted batches of at
      most `64` partitions.
    - *Wave 1 — `EmitRecords(b)`* (one unit per non-empty Record-ID bucket):
@@ -245,7 +244,7 @@ against `ShardMap`, and `EmitTreeTop` requires every active shard's `ShardUpper`
 Every serving KV byte is a fixed function of the **build inputs**: the finite
 record set, the `IndexManifest` (Logical Index ID, configuration, rotation seed,
 format), `BulkBuildOptions`, the sample kept by `plan_from_sample`, and the
-plan's pinned `memory_bytes`. Parallelism, `graph_memory_bytes`, transaction
+plan's pinned `memory_bytes`. Parallelism, transaction
 limits, residency, worker identity, split boundaries, scheduling order, and
 retries change none of them. Every artifact, Shard Map, Writer Grant, and Unit
 Receipt frame carries `storage::FORMAT_VERSION`

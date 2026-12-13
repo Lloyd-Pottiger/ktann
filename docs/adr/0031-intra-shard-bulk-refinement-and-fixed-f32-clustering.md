@@ -13,9 +13,7 @@ differences if naively switched to `f32`.
    cross-shard halo refinement with bounded intra-shard neighbor discovery,
    exact `f64` mover verification, capacity-safe greedy moves and 2-way mutual
    swaps, dirty-leaf centroid updates, clean-leaf skipping, and early stopping
-   (`refinement_rounds: u8` in `0..=5`, default `4`). Partition-local HNSW is
-   used exclusively for serving internal routing graphs, never during leaf
-   construction or refinement.
+   (`refinement_rounds: u8` in `0..=5`, default `4`).
 2. **Train on one bit-deterministic fixed eight-chain non-FMA `f32` kernel
    with `f64` fallback.** Structured as two contiguous `[f32; 4]` SIMD
    accumulators with fail-closed eight-chain `f64` fallback on overflow or

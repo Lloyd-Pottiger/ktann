@@ -27,14 +27,13 @@ use ktann::api::{
     PartitionKey, Record, RuntimeConfig, SearchRequest, Value,
 };
 use ktann::maintenance::{fixup, merge, split};
-use ktann::runtime::{GraphMaintenance, RetryPolicy, Runtime};
+use ktann::runtime::{RetryPolicy, Runtime};
 use ktann::storage::ReadLogicalTxn;
 use ktann::storage::backend::{
     AdmissionBudget, Backend, HardLimits, ReadOps, ScanLimits, WriteTxn,
 };
 use ktann::storage::keys::{self, KeyRange, LogicalKey, TreeKey};
 use ktann::storage::values::PartitionState;
-use tokio_util::sync::CancellationToken;
 
 use crate::support::oracle::{Model, ModelRecord};
 use crate::support::{CommitFault, MemoryBackend, TestConfig, audit};
@@ -830,7 +829,6 @@ async fn crash_restart_recovers_all_actionable_and_intermediate_states_without_s
     let manifest = crate::support::read_manifest(&backend, index_id).await;
     let seed_config = runtime_config(0, 4, 8);
     let retry = RetryPolicy::for_fixup(&seed_config);
-    let graph = GraphMaintenance::new(&seed_config, CancellationToken::new());
     let mut model = Model::new();
     let mut next_id = 0_u16;
 
@@ -862,7 +860,7 @@ async fn crash_restart_recovers_all_actionable_and_intermediate_states_without_s
     for bucket in [3_i64, 4_i64] {
         let tk = tree_key_for(bucket);
         for _ in 0..16_u64 {
-            fixup::advance_partition(&backend, &manifest, &tk, root, &retry, Some(&graph))
+            fixup::advance_partition(&backend, &manifest, &tk, root, &retry)
                 .await
                 .expect("complete split");
             let partitions = audit::list_partitions(&backend, index_id)

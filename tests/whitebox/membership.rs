@@ -20,7 +20,6 @@ use crate::support::topology_probe::{header_of, leaf_entry_of};
 fn manifest() -> IndexManifest {
     let config = IndexConfig::new(1, Metric::L2)
         .expect("valid config")
-        .without_local_graph()
         .with_fields(vec![
             FieldSchema::new("k", DataType::I64).expect("field"),
             FieldSchema::new("a", DataType::I64).expect("field"),

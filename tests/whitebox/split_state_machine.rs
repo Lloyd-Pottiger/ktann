@@ -1993,34 +1993,24 @@ async fn relocate_child_entries_accumulates_multiple_target_headers_directly() {
         .expect("source header");
     assert_eq!(source_header.entry_count(), 0);
     assert_eq!(source_header.cache_epoch(), 11);
-    assert_eq!(source_header.child_edits(), 12);
     assert!(
         scan_child_entries(&backend, &manifest, &key, source)
             .await
             .is_empty()
     );
 
-    // Internal `cache_epoch` increments by +1 per membership commit while
-    // `child_edits` adds moved count to initial `child_edits`:
-    // target 20 (1+3=4), target 30 (2+1=3), target 40 (3+2=5).
+    // Internal `cache_epoch` increments by +1 per membership commit.
     let expected = [
-        (
-            targets[0],
-            4_u32,
-            2_u64,
-            4_u64,
-            vec![pk(102), pk(104), pk(106)],
-        ),
-        (targets[1], 3_u32, 3_u64, 3_u64, vec![pk(103)]),
-        (targets[2], 5_u32, 4_u64, 5_u64, vec![pk(101), pk(105)]),
+        (targets[0], 4_u32, 2_u64, vec![pk(102), pk(104), pk(106)]),
+        (targets[1], 3_u32, 3_u64, vec![pk(103)]),
+        (targets[2], 5_u32, 4_u64, vec![pk(101), pk(105)]),
     ];
-    for (target, expected_count, expected_epoch, expected_edits, expected_children) in expected {
+    for (target, expected_count, expected_epoch, expected_children) in expected {
         let header = header_of(&backend, &manifest, &key, target)
             .await
             .expect("target header");
         assert_eq!(header.entry_count(), expected_count);
         assert_eq!(header.cache_epoch(), expected_epoch);
-        assert_eq!(header.child_edits(), expected_edits);
         let actual: Vec<PartitionKey> = scan_child_entries(&backend, &manifest, &key, target)
             .await
             .into_iter()
@@ -2215,7 +2205,6 @@ async fn atomic_leaf_split_root_and_non_root_commit_in_one_write_txn() {
             .expect("parent after");
         assert_eq!(parent_after.entry_count(), parent_before.entry_count() + 1);
         assert_eq!(parent_after.cache_epoch(), parent_before.cache_epoch() + 1);
-        assert_eq!(parent_after.child_edits(), parent_before.child_edits() + 3);
         let delta: ChildDelta = read_child_delta(
             backend.clone(),
             manifest.clone(),
@@ -2379,7 +2368,7 @@ async fn atomic_leaf_split_falls_back_to_expose_under_tight_admission_budget() {
         },
         AdmissionBudget {
             max_mutations: 1_000,
-            max_mutation_bytes: 2_800,
+            max_mutation_bytes: 2_600,
             mutation_key_overhead_bytes: 32,
         },
     ];

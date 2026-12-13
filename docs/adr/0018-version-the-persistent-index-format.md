@@ -1,8 +1,8 @@
 # Share one persistent format version across index storage and bulk artifacts
 
 The Persistent Format defines Logical Keys, stored values, adapter physical
-keys, and byte-determining algorithms (including RaBitQ payloads,
-partition-local graphs, and Bulk Build snapshots and files). One format version
+keys, and byte-determining algorithms (including RaBitQ payloads and Bulk Build
+snapshots and files). One format version
 (`storage::FORMAT_VERSION`) is stored as a big-endian `u16` in the Index
 Manifest and in Bulk Build manifests and file headers because bulk artifacts
 share index encodings and change together.

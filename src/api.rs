@@ -19,8 +19,8 @@ mod verify;
 pub use bulk::{
     BulkBuildJob, BulkBuildOptions, BulkBuildReport, BulkBuildStatus, BulkWorkerOptions, UnitOutput,
 };
-pub use config::{IndexConfig, LocalGraphConfig, RuntimeConfig};
-pub(crate) use config::{MAX_DIMENSION, MAX_PARTITION_ENTRIES};
+pub(crate) use config::MAX_DIMENSION;
+pub use config::{IndexConfig, RuntimeConfig};
 pub use error::{Error, ErrorKind, Result};
 pub use identifiers::{FieldId, IndexName, LogicalIndexId, PartitionKey};
 pub use index::Index;
@@ -30,12 +30,10 @@ pub use operation::{
 pub(crate) use operation::{validate_id, validate_ids};
 pub use record::{PayloadProjection, Record, StoredRecord};
 pub use schema::{CompareOp, DataType, FieldSchema, Metric, Predicate, Value};
-#[cfg(test)]
-pub(crate) use search::DEFAULT_EF_SEARCH;
 pub(crate) use search::MAX_K;
 pub use search::{
-    RoutingMode, SearchBudgetExhaustion, SearchBudgetUsage, SearchBudgets, SearchHit,
-    SearchOptions, SearchOutcome, SearchRequest,
+    SearchBudgetExhaustion, SearchBudgetUsage, SearchBudgets, SearchHit, SearchOptions,
+    SearchOutcome, SearchRequest,
 };
 pub use verify::{
     VerifyIssue, VerifyIssueKind, VerifyMode, VerifyObjectCounts, VerifyOptions,

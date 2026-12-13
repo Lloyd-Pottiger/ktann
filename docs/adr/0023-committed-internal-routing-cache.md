@@ -3,8 +3,7 @@
 Pre-mutation grouped foreground write routing (`visit_internal_bodies`) shares
 the Runtime's `PartitionCache` and unified `scan_bodies_lockstep` pipeline with
 search traversal (`load_bodies_lockstep`), wrapping decoded internal projections
-in shared `Arc<InternalBody>` (which also shares cleanly across
-`Internal -> InternalGraph` upgrades and maintenance planning).
+in shared `Arc<InternalBody>` (also shared with maintenance planning).
 
 Because grouped write routing runs before any internal body changes are staged,
 all scanned Child Entries reflect committed snapshot data even if the later

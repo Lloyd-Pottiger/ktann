@@ -21,7 +21,6 @@ requirements.
 | How do online mutations and incremental splits/merges preserve membership? | [Maintenance](design/maintenance.md) |
 | How are admission, workers, recovery probing, shutdown, and verification operated? | [Runtime and operations](design/runtime-operations.md) |
 | How is a new index built, recovered, validated, and published? | [Bulk Build](design/bulk-build.md) |
-| How are partition-local graphs built, updated, bound to their source, and sized? | [Partition-local HNSW](design/partition-local-hnsw.md) |
 
 ## Architectural decisions
 
@@ -55,7 +54,6 @@ are the single source of truth for current contracts and constants.
 | 0024 | [Support an ephemeral production Memory adapter](adr/0024-production-memory-adapter.md) |
 | 0026 | [Reserve Bulk Builds through the Index lifecycle](adr/0026-building-reservations.md) |
 | 0027 | [Private spill scratch and receipt-verified Bulk Build publication](adr/0027-bulk-workspace-and-publication.md) |
-| 0029 | [Decouple asynchronous local graph maintenance and epoch-log catch-up](adr/0029-asynchronous-local-graph-maintenance.md) |
 | 0030 | [Sharded Bulk Build as deterministic stage primitives](adr/0030-sharded-bulk-build-stage-primitives.md) |
 | 0031 | [Intra-shard Bulk Build refinement and fixed-order f32 clustering](adr/0031-intra-shard-bulk-refinement-and-fixed-f32-clustering.md) |
 | 0032 | [Protect structure, update aggregates commutatively](adr/0032-protect-structure-add-aggregates.md) |

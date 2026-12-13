@@ -598,26 +598,6 @@ impl CodeDot {
             .collect()
     }
 
-    /// Returns the exact dot of two codes of equal length in `[-127, 127]`
-    /// (kernels stay memory-safe for unequal lengths, reading only the shorter
-    /// prefix).
-    #[inline(always)]
-    pub(super) fn dot(self, left: &[i8], right: &[i8]) -> i32 {
-        debug_assert_eq!(left.len(), right.len());
-        match self.0 {
-            CodeIsa::Portable => dot_scalar(left, right),
-            // SAFETY: `detect` or `supported` confirmed AVX2.
-            #[cfg(target_arch = "x86_64")]
-            CodeIsa::Avx2 => unsafe { code_x86::dot_avx2(left, right) },
-            // SAFETY: `detect` or `supported` confirmed AVX-512F/BW/VNNI.
-            #[cfg(target_arch = "x86_64")]
-            CodeIsa::Avx512Vnni => unsafe { code_x86::dot_avx512_vnni(left, right) },
-            // SAFETY: `detect` or `supported` confirmed ARM64 `dotprod`.
-            #[cfg(target_arch = "aarch64")]
-            CodeIsa::NeonDotprod => unsafe { code_aarch64::dot_neon_dotprod(left, right) },
-        }
-    }
-
     /// Returns the exact dot of `left` (whose element sum is precomputed in
     /// `left_sum`) with `right`, avoiding the per-call `sum(left)` pass on
     /// AVX-512 VNNI.
@@ -824,54 +804,14 @@ mod code_x86 {
         }
     }
 
-    /// `vpdpbusd` multiplies unsigned by signed bytes, so `right` is biased to
-    /// `r + 128 ∈ [1, 255]` by flipping the sign bit; a second `vpdpbusd`
-    /// against all-ones accumulates `sum(left)`, and the exact dot is
-    /// `sum((r + 128) * l) - 128 * sum(l)`. Partial sums stay below
-    /// `255 * 127 * MAX_DIMENSION < i32::MAX`. The tail uses zero-masked
-    /// loads: a zeroed `left` byte contributes nothing to either sum.
-    ///
-    /// # Safety
-    ///
-    /// The CPU must support AVX-512F, AVX-512BW, and AVX-512 VNNI.
-    #[target_feature(enable = "avx512f,avx512bw,avx512vnni")]
-    pub(super) unsafe fn dot_avx512_vnni(left: &[i8], right: &[i8]) -> i32 {
-        const LANES: usize = 64;
-        let len = left.len().min(right.len());
-        let sign_bit = _mm512_set1_epi8(i8::MIN);
-        let ones = _mm512_set1_epi8(1);
-        let mut acc = _mm512_setzero_si512();
-        let mut sum = _mm512_setzero_si512();
-        let mut offset = 0;
-        while offset < len {
-            let (l, r) = if offset + LANES <= len {
-                // SAFETY: `offset + 64 <= len` keeps both 64-byte reads in bounds.
-                unsafe {
-                    (
-                        _mm512_loadu_si512(left.as_ptr().add(offset).cast::<__m512i>()),
-                        _mm512_loadu_si512(right.as_ptr().add(offset).cast::<__m512i>()),
-                    )
-                }
-            } else {
-                let mask = u64::MAX >> (LANES - (len - offset));
-                // SAFETY: masked-off bytes are neither read nor faulted; the
-                // mask covers exactly `offset..len`.
-                unsafe {
-                    (
-                        _mm512_maskz_loadu_epi8(mask, left.as_ptr().add(offset)),
-                        _mm512_maskz_loadu_epi8(mask, right.as_ptr().add(offset)),
-                    )
-                }
-            };
-            acc = _mm512_dpbusd_epi32(acc, _mm512_xor_si512(r, sign_bit), l);
-            sum = _mm512_dpbusd_epi32(sum, ones, l);
-            offset += LANES;
-        }
-        _mm512_reduce_add_epi32(acc) - 128 * _mm512_reduce_add_epi32(sum)
-    }
-
     /// Single-dot AVX-512 VNNI using precomputed `bias = 128 * sum(left)`,
     /// halving VNNI instructions per centroid.
+    ///
+    /// `vpdpbusd` multiplies unsigned by signed bytes, so `right` is biased to
+    /// `r + 128 ∈ [1, 255]` by flipping the sign bit, and the exact dot is
+    /// `sum((r + 128) * l) - 128 * sum(l)`. Partial sums stay below
+    /// `255 * 127 * MAX_DIMENSION < i32::MAX`. The tail uses zero-masked
+    /// loads: a zeroed `left` byte contributes nothing to the sum.
     ///
     /// # Safety
     ///

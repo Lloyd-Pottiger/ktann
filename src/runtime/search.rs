@@ -35,8 +35,8 @@ use std::time::Instant;
 #[cfg(feature = "benchmark")]
 use crate::api::PartitionKey;
 use crate::api::{
-    Error, ErrorKind, Result, RoutingMode, SearchBudgetExhaustion, SearchBudgetUsage,
-    SearchBudgets, SearchOutcome, SearchRequest,
+    Error, ErrorKind, Result, SearchBudgetExhaustion, SearchBudgetUsage, SearchBudgets,
+    SearchOutcome, SearchRequest,
 };
 use crate::observe::labels::SearchStage;
 use crate::observe::metrics;
@@ -96,8 +96,6 @@ pub(crate) trait SearchObserver: Send {
 pub(crate) struct PreparedSearch {
     vector: Vec<f32>,
     k: usize,
-    routing_mode: RoutingMode,
-    ef_search: usize,
     budgets: SearchBudgets,
     rerank_capacity: usize,
     leaf_beam: u32,
@@ -120,8 +118,7 @@ impl PreparedSearch {
     ) -> Result<Self> {
         let config = manifest.config();
         let (vector, k, predicate, options) = request.into_parts();
-        let (budgets, routing_mode, ef_search) =
-            SearchRequest::validate_shape(vector.len(), options, config, defaults)?;
+        let budgets = SearchRequest::validate_shape(vector.len(), options, config, defaults)?;
         let rerank_capacity = exact_rerank_capacity(k);
         let filter = match predicate {
             Some(predicate) => CompiledFilter::compile(predicate, manifest)?,
@@ -137,8 +134,6 @@ impl PreparedSearch {
         Ok(Self {
             vector,
             k,
-            routing_mode,
-            ef_search,
             budgets,
             rerank_capacity,
             leaf_beam,
@@ -294,8 +289,6 @@ async fn search_attempt<B: Backend>(
         budgets: prepared.budgets,
         rerank_capacity: prepared.rerank_capacity,
         leaf_beam: prepared.leaf_beam,
-        routing_mode: prepared.routing_mode,
-        ef_search: prepared.ef_search,
     };
     #[cfg(feature = "benchmark")]
     let mut on_leaf = observer
@@ -307,13 +300,13 @@ async fn search_attempt<B: Backend>(
         .map(|on_leaf| on_leaf as &mut (dyn FnMut(PartitionKey) + Send));
     #[cfg(not(feature = "benchmark"))]
     let leaf_observer = LeafObserver::default();
-    let execution = context.search_execution();
     let traversal = traverse(
         &mut txn,
         cache,
         prepared.kernel,
         traversal_request,
-        &execution,
+        context.routing_working_bytes(),
+        &|| context.checkpoint(),
         &mut coop,
         leaf_observer,
     )

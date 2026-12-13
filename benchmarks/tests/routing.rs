@@ -4,8 +4,8 @@ use serde_json::{Value, json};
 use std::path::Path;
 use std::process::{Command, Output};
 
-fn run(root: &Path, mode: &str, reuse: bool) -> Output {
-    let experiment = json!({"mode": mode, "m":8,"ef_construction":40,"graph_seed":7,"ef_search":16,"build_memory_bytes":33554432});
+fn run(root: &Path, label: &str, beam: u32, reuse: bool) -> Output {
+    let experiment = json!({"build_memory_bytes": 33554432});
     Command::new(env!("CARGO_BIN_EXE_ktann-bench"))
         .args([
             "run",
@@ -16,7 +16,7 @@ fn run(root: &Path, mode: &str, reuse: bool) -> Output {
             "--scenario",
             "quality-routing-smoke",
             "--leaf-beam-size",
-            "4",
+            &beam.to_string(),
             "--partition-cache-bytes",
             "0",
             "--warmup-operations",
@@ -32,33 +32,32 @@ fn run(root: &Path, mode: &str, reuse: bool) -> Output {
         .arg(root.join("fixture"))
         .args(["--reuse-index", if reuse { "true" } else { "false" }])
         .arg("--output")
-        .arg(root.join(format!("{mode}.json")))
+        .arg(root.join(format!("{label}.json")))
         .output()
         .unwrap()
 }
 
 #[test]
-fn all_routes_share_layout_and_keep_diagnostics_out_of_measurement() {
+fn reused_fixture_shares_layout_and_keeps_diagnostics_out_of_measurement() {
     let root = tempfile::tempdir().unwrap();
     let mut fingerprint = None;
     let mut rerank = None;
-    for (ordinal, mode) in ["exact", "partition-local-hnsw"].iter().enumerate() {
-        let output = run(root.path(), mode, ordinal > 0);
+    for (ordinal, (label, beam)) in [("beam4", 4_u32), ("beam8", 8_u32)].iter().enumerate() {
+        let output = run(root.path(), label, *beam, ordinal > 0);
         assert!(
             output.status.success(),
-            "{mode}: {}",
+            "{label}: {}",
             String::from_utf8_lossy(&output.stderr)
         );
         let suite: Value = serde_json::from_slice(
-            &std::fs::read(root.path().join(format!("{mode}.json"))).unwrap(),
+            &std::fs::read(root.path().join(format!("{label}.json"))).unwrap(),
         )
         .unwrap();
         let report = &suite["reports"][0];
         assert_eq!(report["configuration"]["measured_operations"], 32);
-        assert_eq!(report["configuration"]["routing_experiment"]["mode"], *mode);
         assert_eq!(
-            report["configuration"]["routing_experiment"]["graph_seed"],
-            7
+            report["configuration"]["routing_experiment"]["build_memory_bytes"],
+            33554432
         );
         let budgets = &report["configuration"]["search_budgets"];
         assert_eq!(rerank.get_or_insert_with(|| budgets.clone()), budgets);
@@ -71,19 +70,12 @@ fn all_routes_share_layout_and_keep_diagnostics_out_of_measurement() {
         assert_eq!(sweep["construction"].is_null(), ordinal > 0);
         if ordinal == 0 {
             let settings = &sweep["construction"]["bulk"];
-            for field in ["worker_memory_bytes", "graph_memory_bytes"] {
-                assert_eq!(settings[field], 33554432, "{field}: {settings}");
-            }
+            assert_eq!(settings["worker_memory_bytes"], 33554432, "{settings}");
             assert_eq!(settings["refinement_rounds"], 0, "{settings}");
         }
         let point = &sweep["points"][0]["measurements"];
         assert_eq!(point["per_query_recall"].as_array().unwrap().len(), 32);
         assert!(point["routing"]["distances"].as_u64().unwrap() > 0);
-        if *mode == "exact" {
-            assert_eq!(point["routing"]["graph_loads"].as_u64().unwrap(), 0);
-        } else {
-            assert!(point["routing"]["graph_loads"].as_u64().unwrap() > 0);
-        }
         let diagnostics = &point["quality_diagnostics"];
         assert_eq!(diagnostics["queries"].as_array().unwrap().len(), 8);
         for quality in diagnostics["queries"].as_array().unwrap() {
@@ -127,10 +119,10 @@ fn all_routes_share_layout_and_keep_diagnostics_out_of_measurement() {
 #[test]
 fn rejects_invalid_experiment_before_backend_setup() {
     for config in [
-        r#"{"mode":"typo"}"#,
-        r#"{"ef_search":0}"#,
+        r#"{"routing_working_bytes":0}"#,
+        r#"{"build_memory_bytes":0}"#,
         r#"{"sample_items":1}"#,
-        r#"{"m":0}"#,
+        r#"{"build_scratch_bytes":0}"#,
         r#"{"unknown":1}"#,
     ] {
         let output = Command::new(env!("CARGO_BIN_EXE_ktann-bench"))
