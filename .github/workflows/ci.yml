@@ -47,6 +47,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - name: Install Rust
@@ -66,37 +67,41 @@ jobs:
     needs: changes
     if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     env:
-      # Let tests and rustdoc share native dependency build scripts.
-      CARGO_PROFILE_DEV_BUILD_OVERRIDE_DEBUG: 2
+      # Disable DWARF debuginfo uniformly for dev and build scripts so
+      # librocksdb-sys C++ builds omit `-g`, keep the rust-cache archive small,
+      # and avoid rebuilding native build scripts across subcommands.
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_DEV_BUILD_OVERRIDE_DEBUG: 0
+      CCACHE_DIR: ${{ runner.temp }}/ccache
+      CCACHE_COMPRESS: 1
+      CCACHE_NOHASHDIR: 1
+      CCACHE_MAXSIZE: 512M
+      CCACHE_SLOPPINESS: time_macros
     steps:
       - uses: actions/checkout@v4
       - name: Install Rust
         run: rustup toolchain install stable --profile minimal
+      - name: Set up ccache for RocksDB C++ builds
+        run: |
+          if ! command -v ccache >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends ccache
+          fi
+          echo "/usr/lib/ccache" >> "$GITHUB_PATH"
+      - name: Cache RocksDB C++ objects
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/ccache
+          key: ccache-rocksdb-v1-${{ hashFiles('ktann-rocksdb/Cargo.toml', 'Cargo.lock') }}
+          restore-keys: |
+            ccache-rocksdb-v1-
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: test-rocksdb-stable-v1
-      - name: Install FoundationDB client for workspace documentation
-        run: .github/scripts/setup-foundationdb.sh client
-      - name: Test RocksDB and benchmark tools
-        run: cargo +stable test -p ktann-rocksdb -p ktann-benchmarks --all-targets
-      - name: Check public documentation
-        env:
-          RUSTDOCFLAGS: -Dwarnings
-        run: cargo +stable doc --workspace --all-features --no-deps
-      - name: Remove generated documentation before cache cleanup
-        # rust-cache mistakes rustdoc source directories named tests for build artifacts.
-        run: cargo +stable clean --doc
-      - name: Run RocksDB benchmark smoke profile including lifecycle
-        run: >-
-          cargo +stable run -p ktann-benchmarks --bin ktann-bench --
-          run --backend rocksdb --profile smoke --worker-threads 2
-          --output "${{ runner.temp }}/rocksdb-smoke.json"
-      - name: Upload RocksDB benchmark smoke report
-        uses: actions/upload-artifact@v4
-        with:
-          name: rocksdb-smoke
-          path: ${{ runner.temp }}/rocksdb-smoke.json
+          shared-key: test-rocksdb-stable-v2
+      - name: Test RocksDB adapter
+        run: cargo +stable test -p ktann-rocksdb --all-targets
       - name: Write RocksDB durability probe
         env:
           KTANN_ROCKSDB_DURABILITY_PHASE: write
@@ -111,6 +116,20 @@ jobs:
         run: >-
           cargo +stable test -p ktann-rocksdb
           --test rocksdb_durability -- --ignored
+      - name: Test benchmark tools
+        run: cargo +stable test -p ktann-benchmarks --all-targets
+      - name: Run RocksDB benchmark smoke profile including lifecycle
+        run: >-
+          cargo +stable run -p ktann-benchmarks --bin ktann-bench --
+          run --backend rocksdb --profile smoke --worker-threads 2
+          --output "${{ runner.temp }}/rocksdb-smoke.json"
+      - name: Upload RocksDB benchmark smoke report
+        uses: actions/upload-artifact@v4
+        with:
+          name: rocksdb-smoke
+          path: ${{ runner.temp }}/rocksdb-smoke.json
+      - name: Report ccache statistics
+        run: ccache -s
 
   foundationdb:
     name: FoundationDB integration
@@ -167,12 +186,44 @@ jobs:
     needs: changes
     if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_DEV_BUILD_OVERRIDE_DEBUG: 0
+      CCACHE_DIR: ${{ runner.temp }}/ccache
+      CCACHE_COMPRESS: 1
+      CCACHE_NOHASHDIR: 1
+      CCACHE_MAXSIZE: 512M
+      CCACHE_SLOPPINESS: time_macros
     steps:
       - uses: actions/checkout@v4
       - name: Install stable Rust
         run: rustup toolchain install stable --profile minimal --component clippy,rustfmt
+      - name: Set up ccache for native C++ builds
+        run: |
+          if ! command -v ccache >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends ccache
+          fi
+          echo "/usr/lib/ccache" >> "$GITHUB_PATH"
+      - name: Cache native C++ objects
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/ccache
+          key: ccache-rocksdb-v1-${{ hashFiles('ktann-rocksdb/Cargo.toml', 'Cargo.lock') }}
+          restore-keys: |
+            ccache-rocksdb-v1-
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: lint-stable-v2
       - name: Check formatting
         run: cargo +stable fmt --all -- --check
       - name: Run Clippy
         run: cargo +stable clippy --workspace --all-targets --all-features -- -D warnings
+      - name: Check public documentation
+        env:
+          RUSTDOCFLAGS: -Dwarnings
+        run: cargo +stable doc --workspace --all-features --no-deps
+      - name: Remove generated documentation before cache cleanup
+        # rust-cache mistakes rustdoc source directories named tests for build artifacts.
+        run: cargo +stable clean --doc
