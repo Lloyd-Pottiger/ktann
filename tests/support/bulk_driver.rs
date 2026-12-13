@@ -15,18 +15,16 @@ use std::time::Duration;
 use bytes::Bytes;
 use ktann::api::{BulkBuildJob, BulkWorkerOptions, Result, UnitOutput};
 use ktann::bulk::{
-    ArtifactKey, BuildPlan, InputSnapshot, ShardMap, StageArtifact, UnitPlan, UnitReceipt,
-    WriterGrant,
+    ArtifactKey, BuildPlan, InputSnapshot, ShardMap, StageArtifact, UnitReceipt, WriterGrant,
 };
 use ktann::storage::backend::Backend;
 use tokio::task::JoinSet;
 
-/// Engine-side object store: artifacts addressed by routing key, plus summaries.
+/// Engine-side object store: artifacts addressed by routing key, plus scatter summaries.
 #[derive(Default)]
 pub struct Store {
     pub artifacts: BTreeMap<ArtifactKey, Bytes>,
     scatter_summaries: Vec<Bytes>,
-    shard_summaries: Vec<Bytes>,
 }
 
 impl Store {
@@ -35,7 +33,6 @@ impl Store {
         let bytes = artifact.as_bytes().clone();
         match artifact.key() {
             ArtifactKey::ScatterSummary => self.scatter_summaries.push(bytes),
-            ArtifactKey::ShardSummary => self.shard_summaries.push(bytes),
             key => {
                 if let Some(prev) = self.artifacts.insert(key, bytes.clone()) {
                     assert_eq!(prev, bytes, "nondeterministic artifact {key:?}");
@@ -58,11 +55,10 @@ fn ship(bytes: &Bytes) -> StageArtifact {
     StageArtifact::from_bytes(Bytes::copy_from_slice(bytes)).unwrap()
 }
 
-/// Barrier artifacts and the object store after the pure stages.
+/// Barrier artifacts and the object store after the pure stages (`Plan -> Scatter -> ShardMap`).
 pub struct Prepared {
     pub plan: BuildPlan,
     pub map: ShardMap,
-    pub units: UnitPlan,
     pub store: Store,
 }
 
@@ -91,7 +87,7 @@ impl<B: Backend> Engine<B> {
         )
     }
 
-    /// Tree-reduces summaries pairwise on workers, as an engine would before the driver.
+    /// Tree-reduces scatter summaries pairwise on workers, as an engine would before the driver.
     async fn reduce(&self, plan: &BuildPlan, mut parts: Vec<Bytes>) -> Result<StageArtifact> {
         while parts.len() > 1 {
             let mut next = Vec::new();
@@ -111,7 +107,7 @@ impl<B: Backend> Engine<B> {
         Ok(ship(&parts[0]))
     }
 
-    /// Runs Plan, Scatter, Shard Map, Leaves, and Unit Plan across the workers.
+    /// Runs Plan, Scatter, and Shard Map across the workers.
     pub async fn prepare(&self) -> Result<Prepared> {
         let (driver, options) = self.worker(0);
         let plan = driver.plan(&self.input, &options).await?;
@@ -138,38 +134,12 @@ impl<B: Backend> Engine<B> {
         };
         let map = driver.shard_map(&plan, summary).await?;
         let map = ShardMap::from_artifact(ship(map.to_artifact().as_bytes())).unwrap();
-
-        let mut tasks = JoinSet::new();
-        for (i, shard) in map.leaf_shards().enumerate() {
-            let (job, options) = self.worker(i);
-            let rows = store.select(|k| map.route(k) == Some(shard));
-            let (plan, map) = (plan.clone(), map.clone());
-            tasks.spawn(async move { job.leaves(&plan, &map, shard, rows, &options).await });
-        }
-        for artifacts in tasks.join_all().await {
-            for artifact in artifacts? {
-                store.put(artifact);
-            }
-        }
-        let summaries = std::mem::take(&mut store.shard_summaries);
-        let summary = if summaries.is_empty() {
-            Vec::new()
-        } else {
-            vec![self.reduce(&plan, summaries).await?]
-        };
-        let units = driver.unit_plan(&plan, &map, summary, &options).await?;
-        let units = UnitPlan::from_artifact(ship(units.to_artifact().as_bytes()))?;
-        Ok(Prepared {
-            plan,
-            map,
-            units,
-            store,
-        })
+        Ok(Prepared { plan, map, store })
     }
 
-    /// Inputs of `unit`: every stored artifact the Unit Plan routes to it.
+    /// Inputs of `unit`: every stored artifact the Shard Map routes to it.
     pub fn inputs(p: &Prepared, unit: u32) -> Vec<StageArtifact> {
-        p.store.select(|k| p.units.consumers(k).contains(&unit))
+        p.store.select(|k| p.map.consumers(k).contains(&unit))
     }
 
     /// Runs one unit on worker `w`, shipping the grant and receipt as bytes.
@@ -185,7 +155,7 @@ impl<B: Backend> Engine<B> {
         let mut out = job
             .run_unit(
                 &grant,
-                &p.units,
+                &p.map,
                 unit,
                 Self::inputs(p, unit),
                 &self.input,
@@ -196,7 +166,7 @@ impl<B: Backend> Engine<B> {
         Ok(out)
     }
 
-    /// Runs every unit wave by wave, returning all receipts the engine collected
+    /// Runs every unit wave by wave (`0..=1`), returning all receipts the engine collected
     /// (duplicates included).
     pub async fn run_units(
         &self,
@@ -205,9 +175,9 @@ impl<B: Backend> Engine<B> {
         faults: Faults,
     ) -> Result<Vec<UnitReceipt>> {
         let mut receipts = Vec::new();
-        for wave in 0..=2_u8 {
+        for wave in 0..=1_u8 {
             let ids: Vec<u32> = p
-                .units
+                .map
                 .units()
                 .iter()
                 .filter(|u| u.wave == wave)
@@ -218,7 +188,7 @@ impl<B: Backend> Engine<B> {
                 let attempts = if faults.duplicate { 2 } else { 1 };
                 for attempt in 0..attempts {
                     let (job, options) = self.worker(i + attempt);
-                    let (grant, units, input) = (*grant, p.units.clone(), self.input.clone());
+                    let (grant, map, input) = (*grant, p.map.clone(), self.input.clone());
                     let inputs = Self::inputs(p, unit);
                     let interrupt = faults.interrupt;
                     tasks.spawn(async move {
@@ -226,18 +196,11 @@ impl<B: Backend> Engine<B> {
                             // A first attempt cancelled mid-way leaves a committed prefix.
                             let _ = tokio::time::timeout(
                                 Duration::from_millis(2),
-                                job.run_unit(
-                                    &grant,
-                                    &units,
-                                    unit,
-                                    inputs.clone(),
-                                    &input,
-                                    &options,
-                                ),
+                                job.run_unit(&grant, &map, unit, inputs.clone(), &input, &options),
                             )
                             .await;
                         }
-                        job.run_unit(&grant, &units, unit, inputs, &input, &options)
+                        job.run_unit(&grant, &map, unit, inputs, &input, &options)
                             .await
                     });
                 }
@@ -257,7 +220,7 @@ impl<B: Backend> Engine<B> {
     /// publication; returns the receipts and the grant.
     pub async fn load(&self, faults: Faults) -> Result<(Prepared, WriterGrant, Vec<UnitReceipt>)> {
         let mut prepared = self.prepare().await?;
-        let grant = self.workers[0].claim(&prepared.units).await?;
+        let grant = self.workers[0].claim(&prepared.map).await?;
         let receipts = self.run_units(&mut prepared, &grant, faults).await?;
         Ok((prepared, grant, receipts))
     }

@@ -76,16 +76,16 @@ impl fmt::Debug for BuildDescriptor {
 /// Authoritative index-scoped state of one `Building` Logical Index (`0x05`).
 ///
 /// Combines the immutable [`BuildDescriptor`] with the monotonic claimed epoch (`0` while
-/// unclaimed, `>= 1` once claimed under `get_for_update`) and the bound Unit Plan digest and
+/// unclaimed, `>= 1` once claimed under `get_for_update`) and the bound Shard Map digest and
 /// unit count. Deleted atomically when the Index Manifest transitions to `Active`.
 #[derive(Clone, Eq, PartialEq)]
 pub struct BuildState {
     pub(crate) descriptor: BuildDescriptor,
     /// `0` when freshly reserved (unclaimed); `>= 1` once a driver claims an epoch.
     pub(crate) epoch: u64,
-    /// SHA-256 of the Unit Plan the epoch is bound to; `[0; 32]` while reserved.
-    pub(crate) unit_plan: [u8; 32],
-    /// Number of Build Units in the bound Unit Plan.
+    /// SHA-256 of the Shard Map the epoch is bound to; `[0; 32]` while reserved.
+    pub(crate) shard_map: [u8; 32],
+    /// Number of Build Units in the bound Shard Map.
     pub(crate) units: u32,
 }
 
@@ -96,7 +96,7 @@ impl BuildState {
         Self {
             descriptor,
             epoch: 0,
-            unit_plan: [0; 32],
+            shard_map: [0; 32],
             units: 0,
         }
     }
@@ -109,10 +109,10 @@ impl BuildState {
 
     pub(crate) fn validate(&self) -> Result<()> {
         if self.epoch == 0 {
-            if self.unit_plan != [0; 32] || self.units != 0 {
+            if self.shard_map != [0; 32] || self.units != 0 {
                 return Err(Error::invalid_argument());
             }
-        } else if self.unit_plan == [0; 32] {
+        } else if self.shard_map == [0; 32] {
             return Err(Error::invalid_argument());
         }
         Ok(())
@@ -140,7 +140,7 @@ pub(super) fn encode(encoder: &mut Encoder, state: &BuildState) -> Result<()> {
     encoder.u8(desc.options.refinement_rounds);
 
     encoder.u64(state.epoch);
-    encoder.bytes(&state.unit_plan);
+    encoder.bytes(&state.shard_map);
     encoder.u32(state.units);
     Ok(())
 }
@@ -162,12 +162,12 @@ pub(super) fn decode(decoder: &mut Decoder) -> Result<BuildState> {
     .map_err(|_| corrupt())?;
 
     let epoch = decoder.u64()?;
-    let unit_plan = decoder.array()?;
+    let shard_map = decoder.array()?;
     let units = decoder.u32()?;
     let value = BuildState {
         descriptor,
         epoch,
-        unit_plan,
+        shard_map,
         units,
     };
     value.validate().map_err(|_| corrupt())?;

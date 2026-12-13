@@ -160,7 +160,7 @@ without a second escaping pass.
 | `0x01 / 0x04` `Partition` | `0x06` `GraphDescriptor` | `[tree_key][pk: u64 BE][0x06]` | Local HNSW node count, length, offline binding & checksum |
 | `0x01 / 0x04` `Partition` | `0x07` `GraphChunk` | `[tree_key][pk: u64 BE][0x07][ordinal: u32 BE]` | Contiguous flat-CSR graph payload chunk (includes `base_keys`) |
 | `0x01 / 0x04` `Partition` | `0x0A` `ChildDelta` | `[tree_key][pk: u64 BE][0x0A][epoch: u64 BE]` | Internal membership commit delta (`added`/`removed` keys, rolling window `256`; `0x08..=0x09` unused) |
-| `0x01 / 0x05` `BuildState` | — | `—` | Authoritative Bulk Build request identity, epoch, writer fence, Unit Plan binding, failure |
+| `0x01 / 0x05` `BuildState` | — | `—` | Authoritative Bulk Build request identity, epoch, writer fence, Shard Map binding |
 | `0x01 / 0x06` `PartitionKeyAllocator` | — | `—` | Index-wide monotonic `PartitionKey` allocator high-water mark (reserved in chunks of `65,536`) |
 | `0x01 / 0x07` `MaintenanceHint` | — | `[bucket: u16 BE][tree_key][pk: u64 BE]` | Hash-sharded advisory zero-value key (`bucket = xxh3_64(tree_key \|\| pk_be) as u16`; mismatched bucket is `Corruption`) |
 
@@ -204,7 +204,7 @@ encodings return `Corruption`.
 | `0x09` | `ChildEntry` | `[u8; 8 + dim]` absolute `i8` centroid code ([Search](search.md#1-vector-and-distance-semantics)), `f64 BE` dispersion in `[0, 1]` (`-0.0` rejected; child `PartitionKey` is in the key; tag `0x08` unused) |
 | `0x0a` | `LeafEntry` | `[TypedValue; non_tree_key_fields]` (no count prefix; 0B on pure-vector/TK-only), `[u8; 20 + 8 * ceil(dim / 64)]` center-relative 1-bit RaBitQ code ([Search](search.md#22-leaf-entry-code); Record ID is in the key; `0x0b` unused) |
 | `0x0c` | `LeafCenter` | `[u8; 8 + dim]` absolute `i8` RaBitQ code of the leaf's encoding center ([Search](search.md#21-leaf-encoding-center)) |
-| `0x0d` | `BuildState` | Immutable `BuildDescriptor` + `u64` epoch (`0` = unclaimed), 32B Unit Plan digest, `u32` unit count (digest and count are zero when `epoch == 0`; digest is non-zero when `epoch >= 1`) (`0x0e..=0x11` unused) |
+| `0x0d` | `BuildState` | Immutable `BuildDescriptor` + `u64` epoch (`0` = unclaimed), 32B Shard Map digest, `u32` unit count (digest and count are zero when `epoch == 0`; digest is non-zero when `epoch >= 1`) (`0x0e..=0x11` unused) |
 | `0x12` | `GraphDescriptor` | `u32` nodes (`1_024..=16_386`), `u64` payload bytes, 16B offline binding (covers the Header `graph_epoch`), 16B checksum |
 | `0x13` | `GraphChunk` | `sized32` chunk bytes (complete KV value `<= 100,000` bytes; embeds `base_keys`) |
 | `0x15` | `ChildDelta` | `sized32<u64 BE>` `added`, `sized32<u64 BE>` `removed` (strictly ascending, disjoint, non-empty; `0x14` unused) |

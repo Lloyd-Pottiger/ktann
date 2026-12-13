@@ -507,8 +507,8 @@ async fn multi_level_spill_over_64_shards_and_grouped_upper_tree_verifies() {
         .and_then(|c| c.with_internal_partition_entries(2, 4))
         .unwrap();
     // 4,400 items with `max_leaf = 8` (`min_shard_rows = 64`) under `32 KiB` produces > 64
-    // Coarse Shards, exercising multi-level `SpillBuckets` splits, remapping, spilled
-    // `LeafParents`/`Level2`, and grouped upper-tree emission end to end.
+    // Coarse Shards, exercising multi-level `SpillBuckets` splits, remapping, single-pass
+    // shard-local level-2 emission, and multi-level `EmitTreeTop` end to end.
     let input = InputSnapshot::create(
         &dir.path().join("source"),
         cfg,
@@ -545,6 +545,16 @@ async fn multi_level_spill_over_64_shards_and_grouped_upper_tree_verifies() {
     assert!(report.scratch_written_bytes() > 0);
     assert_eq!(report.records(), 4_400);
     assert_eq!(fs::read_dir(&work).unwrap().count(), 0);
-    assert_verified(&index, Some(4_400)).await;
+    let verified = index
+        .verify(ktann::api::VerifyOptions::default())
+        .await
+        .unwrap();
+    assert!(
+        verified.complete && verified.issues.is_empty(),
+        "{:?}",
+        verified.issues
+    );
+    assert_eq!(verified.objects.vector_records, 4_400);
+    assert_eq!(verified.topology.actionable_partitions, 0);
     rt.shutdown().await.unwrap();
 }

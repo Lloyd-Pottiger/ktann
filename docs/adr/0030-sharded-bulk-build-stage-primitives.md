@@ -21,18 +21,22 @@ index does not account for.
    Bulk Build streams canonical serving KVs into the hidden `Building` index
    across fenced pipelined writer lanes without whole-index serving files.
 2. **Expose the pipeline as stage primitives, not a scheduler.** Pure stages
-   (plan, scatter, shard map, leaves, unit plan) exchange opaque Stage
-   Artifacts that carry a format version, plan binding, and checksum and are
-   rejected on mismatch; their layouts are not a public contract. External
-   engines (Spark, Ray, Kubernetes jobs) schedule and shuffle them. KTANN keeps
-   no scheduler, lease protocol, or shared-filesystem workspace.
-3. **Fix work with a deterministic Unit Plan.** Record-ID buckets, Coarse
-   Shards, Partition Key spans, and upper-tree groups are pure functions of the
-   build identity and the plan's pinned memory budget, so every attempt of a
-   Build Unit writes the same key set with the same bytes. A claimed monotonic
-   epoch binds the Unit Plan digest under `get_for_update`, and every write
-   conflict-protects `(IndexManifest, BuildState)` against that epoch and plan
-   digest, so stale writers cannot commit.
+   (plan, scatter, shard map) exchange opaque Stage Artifacts that carry a
+   format version, plan binding, and checksum and are rejected on mismatch;
+   their layouts are not a public contract. External engines (Spark, Ray,
+   Kubernetes jobs) schedule and shuffle them. KTANN keeps no scheduler, lease
+   protocol, or shared-filesystem workspace.
+3. **Fix work with a deterministic Shard Map and bit-partitioned keys.**
+   Record-ID buckets, Coarse Shards, per-shard Partition Key slices
+   (`SHARD_KEY_STRIDE = 2^24`), and two-wave Build Units (`EmitShard`, then
+   `EmitTreeTop` + `EmitRecords`) are pure functions of the build identity and
+   the plan's pinned memory budget. Multi-shard heavy trees above the 3-level
+   threshold emit shard-local level-2 partitions directly inside `EmitShard`,
+   eliminating cross-wave `ShardState` materialization and a second barrier.
+   Every attempt of a Build Unit writes the same key set with the same bytes. A
+   claimed monotonic epoch binds the Shard Map digest under `get_for_update`,
+   and every write conflict-protects `(IndexManifest, BuildState)` against that
+   epoch and map digest, so stale writers cannot commit.
 4. **Publish from opaque Unit Receipts.** Each unit returns an opaque canonical
    receipt carrying its Record-ID interval, Partition Key spans, Tree Manifest
    high-water marks, counts, and 128-bit wrapping `xxh3_128` membership and
@@ -53,10 +57,12 @@ index does not account for.
   correctness invariant, not an optimization, and is tested directly.
 - Pure-stage outputs survive a failed epoch, so an engine re-runs only
   emission; a driver holding its grant re-runs only units without receipts.
-- Grouped heavy trees reserve level-2 Partition Keys per group, leaving valid
-  gaps below the Tree Manifest high-water mark.
-- The Scatter-to-Leaves and Scatter/Leaves-to-Records exchanges are engine
-  shuffles; Records units need random read access to the `InputSnapshot`.
+- Bit-partitioned per-shard Partition Key slices (`2 + shard * 2^24`) and
+  `TREE_TOP_KEY_BASE` leave valid gaps below the `PartitionKeyAllocator`
+  high-water mark.
+- The Scatter-to-EmitShard and Scatter/EmitShard-to-EmitRecords exchanges are
+  engine shuffles; `EmitRecords` units need random read access to the
+  `InputSnapshot`.
 
 See [Bulk Build](../design/bulk-build.md) and
 [Storage](../design/storage.md#63-build-metadata-and-bulk-file-formats).

@@ -169,7 +169,7 @@ async fn exercise_mode<B: Backend>(
         workers: vec![reopened.clone()],
         ..engine
     };
-    for spec in prepared.units.units() {
+    for spec in prepared.map.units() {
         let rerun = engine
             .run_unit(&prepared, &grant, spec.id, 0)
             .await

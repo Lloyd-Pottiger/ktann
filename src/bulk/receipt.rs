@@ -21,7 +21,7 @@ use super::sharded::ScratchCursor;
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub struct WriterGrant {
     pub(crate) epoch: u64,
-    pub(crate) unit_plan: [u8; 32],
+    pub(crate) shard_map: [u8; 32],
 }
 
 impl WriterGrant {
@@ -31,10 +31,10 @@ impl WriterGrant {
         self.epoch
     }
 
-    /// Digest of the Unit Plan the epoch is bound to.
+    /// Digest of the Shard Map the epoch is bound to.
     #[must_use]
-    pub const fn unit_plan(&self) -> [u8; 32] {
-        self.unit_plan
+    pub const fn shard_map(&self) -> [u8; 32] {
+        self.shard_map
     }
 
     /// Canonical encoding.
@@ -42,7 +42,7 @@ impl WriterGrant {
     pub fn to_bytes(&self) -> Bytes {
         let mut w = frame_writer(KIND_GRANT);
         w.u64(self.epoch);
-        w.raw(&self.unit_plan);
+        w.raw(&self.shard_map);
         finish_frame(w)
     }
 
@@ -58,7 +58,7 @@ impl WriterGrant {
         let mut r = ScratchCursor::new(body);
         let grant = Self {
             epoch: r.u64()?,
-            unit_plan: r.array()?,
+            shard_map: r.array()?,
         };
         r.finish()?;
         if grant.epoch == 0 {
@@ -96,9 +96,9 @@ pub(crate) struct PartitionSpan {
 pub struct UnitReceipt {
     /// Claimed epoch the unit wrote under.
     pub(crate) epoch: u64,
-    /// Digest of the Unit Plan bound to the epoch.
-    pub(crate) unit_plan: [u8; 32],
-    /// Unit ID within the Unit Plan.
+    /// Digest of the Shard Map bound to the epoch.
+    pub(crate) shard_map: [u8; 32],
+    /// Unit ID within the Shard Map.
     pub(crate) unit: u32,
     /// Closed `[first, last]` interval of Record IDs written (Records units only).
     pub(crate) record_ids: Option<(Bytes, Bytes)>,
@@ -143,13 +143,13 @@ impl UnitReceipt {
         self.epoch
     }
 
-    /// Digest of the Unit Plan bound to the epoch.
+    /// Digest of the Shard Map bound to the epoch.
     #[must_use]
-    pub const fn unit_plan(&self) -> [u8; 32] {
-        self.unit_plan
+    pub const fn shard_map(&self) -> [u8; 32] {
+        self.shard_map
     }
 
-    /// Unit ID within the Unit Plan.
+    /// Unit ID within the Shard Map.
     #[must_use]
     pub const fn unit(&self) -> u32 {
         self.unit
@@ -180,7 +180,7 @@ impl UnitReceipt {
     pub fn to_bytes(&self) -> Result<Bytes> {
         let mut w = frame_writer(KIND_RECEIPT);
         w.u64(self.epoch);
-        w.raw(&self.unit_plan);
+        w.raw(&self.shard_map);
         w.u32(self.unit);
         match &self.record_ids {
             None => w.u8(0),
@@ -226,7 +226,7 @@ impl UnitReceipt {
         }
         let mut r = ScratchCursor::new(body);
         let epoch = r.u64()?;
-        let unit_plan = r.array()?;
+        let shard_map = r.array()?;
         let unit = r.u32()?;
         let record_ids = match r.u8()? {
             0 => None,
@@ -271,7 +271,7 @@ impl UnitReceipt {
         ] = digests;
         Ok(Self {
             epoch,
-            unit_plan,
+            shard_map,
             unit,
             record_ids,
             records,
@@ -314,7 +314,7 @@ impl Default for ReceiptTotals {
 #[derive(Clone, Copy)]
 pub(crate) struct ReceiptBinding {
     pub epoch: u64,
-    pub unit_plan: [u8; 32],
+    pub shard_map: [u8; 32],
     pub units: u32,
     /// Input record count.
     pub items: u64,
@@ -322,7 +322,7 @@ pub(crate) struct ReceiptBinding {
 
 /// Verifies one epoch's complete receipt set (the publication equations).
 ///
-/// Binding and completeness failures (another epoch or Unit Plan, a missing unit, or two
+/// Binding and completeness failures (another epoch or Shard Map, a missing unit, or two
 /// different receipts for one unit) are `InvalidArgument`; overlapping intervals or spans,
 /// missing or duplicate roots and Tree Manifests, stale high-water marks, count mismatches,
 /// and digest inequalities are `Corruption`.
@@ -332,7 +332,7 @@ pub(crate) fn verify_receipts(
 ) -> Result<ReceiptTotals> {
     if receipts
         .iter()
-        .any(|r| r.epoch != binding.epoch || r.unit_plan != binding.unit_plan)
+        .any(|r| r.epoch != binding.epoch || r.shard_map != binding.shard_map)
     {
         return Err(Error::invalid_argument());
     }
@@ -457,7 +457,7 @@ mod tests {
     fn receipt(unit: u32) -> UnitReceipt {
         UnitReceipt {
             epoch: 3,
-            unit_plan: [7; 32],
+            shard_map: [7; 32],
             unit,
             record_ids: None,
             records: 0,
@@ -503,7 +503,7 @@ mod tests {
         leaves.partition_digest = digest(5);
         let binding = ReceiptBinding {
             epoch: 3,
-            unit_plan: [7; 32],
+            shard_map: [7; 32],
             units: 4,
             items: 3,
         };
@@ -541,7 +541,7 @@ mod tests {
     fn binding_and_completeness_failures_are_invalid_argument() {
         let invalid = Some(ErrorKind::InvalidArgument);
         assert_eq!(kind_after(|r| find(r, 1).epoch = 2), invalid);
-        assert_eq!(kind_after(|r| find(r, 1).unit_plan = [8; 32]), invalid);
+        assert_eq!(kind_after(|r| find(r, 1).shard_map = [8; 32]), invalid);
         assert_eq!(kind_after(|r| r.retain(|x| x.unit != 2)), invalid);
         assert_eq!(
             kind_after(|r| {
@@ -622,12 +622,12 @@ mod tests {
         );
         let grant = WriterGrant {
             epoch: 2,
-            unit_plan: [6; 32],
+            shard_map: [6; 32],
         };
         assert_eq!(WriterGrant::from_bytes(&grant.to_bytes()).unwrap(), grant);
         let zero_epoch = WriterGrant {
             epoch: 0,
-            unit_plan: [6; 32],
+            shard_map: [6; 32],
         };
         assert_eq!(
             WriterGrant::from_bytes(&zero_epoch.to_bytes())

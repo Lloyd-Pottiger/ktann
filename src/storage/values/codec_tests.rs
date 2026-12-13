@@ -972,7 +972,7 @@ fn building_manifest_and_reserved_build_state_have_canonical_bytes() {
     expected.extend_from_slice(&8_u64.to_be_bytes());
     expected.push(4); // default refinement_rounds = 4
     expected.extend_from_slice(&0_u64.to_be_bytes()); // epoch = 0 (reserved)
-    expected.extend_from_slice(&[0_u8; 32]); // unit_plan = zero
+    expected.extend_from_slice(&[0_u8; 32]); // shard_map = zero
     expected.extend_from_slice(&0_u32.to_be_bytes()); // units = 0
     assert_eq!(bytes.as_slice(), expected.as_slice());
     assert_eq!(decode(codec, &key, &bytes).unwrap(), value);
@@ -1033,7 +1033,7 @@ fn claimed_build_state_golden_and_malformed_values() {
     let epoch_offset = s_golden.len();
     s_golden.extend_from_slice(&1_u64.to_be_bytes()); // epoch
     let plan_offset = s_golden.len();
-    s_golden.extend_from_slice(&[3_u8; 32]); // unit_plan
+    s_golden.extend_from_slice(&[3_u8; 32]); // shard_map
     s_golden.extend_from_slice(&19_u32.to_be_bytes()); // units
     let svalue = codec.decode(&skey, Bytes::from(s_golden.clone())).unwrap();
     assert_eq!(codec.encode(&svalue).unwrap(), s_golden);

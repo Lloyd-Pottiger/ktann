@@ -47,7 +47,7 @@
 //! 0c LeafCenter         [u8; 8 + dim] absolute i8 RaBitQ encoding center
 //! 0d BuildState         sized<u8 source>, sized<u8 input_manifest>,
 //!                       u64 sample_items, u8 refinement_rounds,
-//!                       u64 epoch, bytes32 unit_plan, u32 units
+//!                       u64 epoch, bytes32 shard_map, u32 units
 //! 12 GraphDescriptor    u32 nodes, u64 bytes,
 //!                       bytes16 binding, bytes16 checksum
 //! 13 GraphChunk         sized<u8>

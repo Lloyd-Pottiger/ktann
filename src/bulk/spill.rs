@@ -14,7 +14,7 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use xxhash_rust::xxh3::{Xxh3, xxh3_64};
+use xxhash_rust::xxh3::xxh3_64;
 
 use crate::api::{Error, ErrorKind, Result};
 
@@ -218,76 +218,6 @@ fn write_scratch_file(
     result
 }
 
-/// Streaming writer that updates a running `xxh3_64` digest while forwarding bytes.
-struct HashingWriter<W> {
-    inner: W,
-    hasher: Xxh3,
-}
-
-impl<W: Write> HashingWriter<W> {
-    fn new(inner: W) -> Self {
-        Self {
-            inner,
-            hasher: Xxh3::new(),
-        }
-    }
-
-    fn finish(self) -> (W, u64) {
-        (self.inner, self.hasher.digest())
-    }
-}
-
-impl<W: Write> Write for HashingWriter<W> {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        let n = self.inner.write(buf)?;
-        self.hasher.update(&buf[..n]);
-        Ok(n)
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        self.inner.flush()
-    }
-}
-
-/// Streaming reader bounded to `remaining` body bytes while updating a running `xxh3_64`
-/// digest, so callers decode large scratch files without holding the raw file in memory.
-struct HashingReader<R> {
-    inner: R,
-    remaining: u64,
-    hasher: Xxh3,
-}
-
-impl<R: Read> HashingReader<R> {
-    fn new(inner: R, body_len: u64) -> Self {
-        Self {
-            inner,
-            remaining: body_len,
-            hasher: Xxh3::new(),
-        }
-    }
-
-    fn finish(self) -> Result<(R, u64)> {
-        if self.remaining != 0 {
-            return Err(corrupt());
-        }
-        Ok((self.inner, self.hasher.digest()))
-    }
-}
-
-impl<R: Read> Read for HashingReader<R> {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        if self.remaining == 0 || buf.is_empty() {
-            return Ok(0);
-        }
-        let max = usize::try_from(self.remaining).unwrap_or(usize::MAX);
-        let limit = buf.len().min(max);
-        let n = self.inner.read(&mut buf[..limit])?;
-        self.hasher.update(&buf[..n]);
-        self.remaining -= n as u64;
-        Ok(n)
-    }
-}
-
 /// Writes `body` followed by an 8-byte big-endian `xxh3_64` trailer.
 pub(crate) fn write_checksummed_bytes(
     path: &Path,
@@ -295,28 +225,13 @@ pub(crate) fn write_checksummed_bytes(
     quota: &ScratchQuota,
     check: &dyn Fn() -> Result<()>,
 ) -> Result<u64> {
-    write_checksummed_stream(path, body.len() as u64, quota, check, |w| {
-        w.write_all(body).map_err(io_error)
-    })
-}
-
-/// Streams a checksummed scratch file directly to disk without buffering the full body in
-/// memory, appending the trailing 8-byte big-endian `xxh3_64` digest.
-pub(crate) fn write_checksummed_stream(
-    path: &Path,
-    expected_body_bytes: u64,
-    quota: &ScratchQuota,
-    check: &dyn Fn() -> Result<()>,
-    write_body: impl FnOnce(&mut dyn Write) -> Result<()>,
-) -> Result<u64> {
-    let total_len = expected_body_bytes
+    let total_len = (body.len() as u64)
         .checked_add(8)
         .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
+    let checksum = xxh3_64(body).to_be_bytes();
     quota.write_exact(path, total_len, check, |w| {
-        let mut hw = HashingWriter::new(w);
-        write_body(&mut hw)?;
-        let (w, checksum) = hw.finish();
-        w.write_all(&checksum.to_be_bytes()).map_err(io_error)
+        w.write_all(body).map_err(io_error)?;
+        w.write_all(&checksum).map_err(io_error)
     })
 }
 
@@ -333,37 +248,6 @@ pub(crate) fn read_checksummed_bytes(path: &Path) -> Result<Vec<u8>> {
     }
     raw.truncate(body_len);
     Ok(raw)
-}
-
-/// Streams a checksummed scratch file through `decode`, verifying exact body consumption and
-/// the trailing 8-byte `xxh3_64` trailer without buffering the raw file in memory.
-///
-/// A missing file (`NotFound`) maps to `Corruption` because callers only open files whose
-/// existence is guaranteed by committed stage metadata.
-pub(crate) fn read_checksummed_stream<T>(
-    path: &Path,
-    decode: impl FnOnce(&mut dyn Read, u64) -> Result<T>,
-) -> Result<T> {
-    let file = match File::open(path) {
-        Ok(file) => file,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(corrupt()),
-        Err(e) => return Err(io_error(e)),
-    };
-    let len = file.metadata().map_err(io_error)?.len();
-    if len < 8 {
-        return Err(corrupt());
-    }
-    let body_len = len - 8;
-    let reader = BufReader::with_capacity(SPILL_READ_BUF_BYTES, file);
-    let mut hr = HashingReader::new(reader, body_len);
-    let value = decode(&mut hr, body_len)?;
-    let (mut reader, actual_hash) = hr.finish()?;
-    let mut trailer = [0_u8; 8];
-    reader.read_exact(&mut trailer).map_err(io_error)?;
-    if u64::from_be_bytes(trailer) != actual_hash {
-        return Err(corrupt());
-    }
-    Ok(value)
 }
 
 /// Removes `path` if it exists and releases its quota bytes.
@@ -1403,46 +1287,20 @@ mod tests {
     }
 
     #[test]
-    fn checksummed_stream_write_and_read_round_trip_and_reject_tamper() {
+    fn checksummed_bytes_round_trip_and_reject_tamper() {
         let ok = || Ok(());
         let dir = tempfile::tempdir().unwrap();
         let quota = ScratchQuota::new(4096);
         let p_buf = dir.path().join("buf.bin");
-        let p_stream = dir.path().join("stream.bin");
-        let payload = b"streaming checksummed shard body payload";
+        let payload = b"checksummed shard upper payload";
         write_checksummed_bytes(&p_buf, payload, &quota, &ok).unwrap();
-        write_checksummed_stream(&p_stream, payload.len() as u64, &quota, &ok, |w| {
-            w.write_all(&payload[..10]).map_err(io_error)?;
-            w.write_all(&payload[10..]).map_err(io_error)
-        })
-        .unwrap();
-        assert_eq!(fs::read(&p_buf).unwrap(), fs::read(&p_stream).unwrap());
-        let streamed: Vec<u8> = read_checksummed_stream(&p_stream, |r, len| {
-            let mut out = vec![0_u8; len as usize];
-            r.read_exact(&mut out).map_err(io_error)?;
-            Ok(out)
-        })
-        .unwrap();
-        assert_eq!(streamed, payload);
+        assert_eq!(read_checksummed_bytes(&p_buf).unwrap(), payload);
 
-        // Tampering fails closed on streaming read; missing file is `Corruption`.
-        let mut bad = fs::read(&p_stream).unwrap();
+        let mut bad = fs::read(&p_buf).unwrap();
         bad[0] ^= 0xff;
-        fs::write(&p_stream, &bad).unwrap();
+        fs::write(&p_buf, &bad).unwrap();
         assert_eq!(
-            read_checksummed_stream(&p_stream, |r, len| {
-                let mut out = vec![0_u8; len as usize];
-                r.read_exact(&mut out).map_err(io_error)?;
-                Ok(out)
-            })
-            .unwrap_err()
-            .kind(),
-            ErrorKind::Corruption
-        );
-        assert_eq!(
-            read_checksummed_stream(&dir.path().join("missing.bin"), |_, _| Ok(()))
-                .unwrap_err()
-                .kind(),
+            read_checksummed_bytes(&p_buf).unwrap_err().kind(),
             ErrorKind::Corruption
         );
     }

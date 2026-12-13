@@ -26,9 +26,8 @@ pub(crate) const KIND_GRANT: u8 = 17;
 
 /// Public routing key of one Stage Artifact.
 ///
-/// Engines route artifacts to the calls that consume them with
-/// [`ShardMap::route`](super::ShardMap::route) and
-/// [`UnitPlan::consumers`](super::UnitPlan::consumers); the content behind a key is opaque.
+/// Engines route artifacts to the Build Units that consume them with
+/// [`ShardMap::consumers`](super::ShardMap::consumers); the content behind a key is opaque.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 #[non_exhaustive]
 pub enum ArtifactKey {
@@ -50,45 +49,23 @@ pub enum ArtifactKey {
     },
     /// Mergeable per-shard row and per-bucket ID counts of a set of scatter units.
     ScatterSummary,
-    /// The Shard Map.
+    /// The Shard Map (also the Build Unit schedule).
     ShardMap,
-    /// One built Coarse Shard's rows and final leaves.
-    ShardState {
+    /// Upper-level child `(PartitionKey, TrainedCentroid)` pairs emitted by one heavy shard
+    /// (leaves for a 2-level heavy tree, local level-2 nodes for a 3+-level heavy tree).
+    ShardUpper {
+        /// Heavy tree index in the Shard Map.
+        tree: u32,
         /// Destination Coarse Shard.
         shard: u32,
     },
-    /// One built Coarse Shard's per-leaf Tree Keys and centroids.
-    ShardCenters {
-        /// Destination Coarse Shard.
-        shard: u32,
-    },
-    /// One built Coarse Shard's leaf ordinal for every Record ID of one bucket.
+    /// Final `(Record ID, Tree Key, Leaf Partition Key)` locations emitted by one shard for
+    /// one Record-ID bucket.
     ShardLocations {
         /// Destination Coarse Shard.
         shard: u32,
         /// Record-ID bucket.
         bucket: u32,
-    },
-    /// Mergeable per-shard `(Tree Key, leaf count)` runs of a set of built shards.
-    ShardSummary,
-    /// The Unit Plan.
-    UnitPlan,
-    /// Exact `parent_hint` of every leaf of one Coarse Shard.
-    LeafParents {
-        /// Destination Coarse Shard.
-        shard: u32,
-    },
-    /// Level-2 nodes planned over one group of a grouped heavy tree.
-    Level2 {
-        /// Tree index in the Unit Plan.
-        tree: u32,
-        /// Group index within the tree.
-        group: u32,
-    },
-    /// Parent of every level-2 node of one grouped heavy tree.
-    Level2Parents {
-        /// Tree index in the Unit Plan.
-        tree: u32,
     },
 }
 
@@ -100,28 +77,14 @@ impl ArtifactKey {
             Self::ScatterIds { .. } => 5,
             Self::ScatterSummary => 6,
             Self::ShardMap => 7,
-            Self::ShardState { .. } => 8,
-            Self::ShardCenters { .. } => 9,
-            Self::ShardLocations { .. } => 10,
-            Self::ShardSummary => 11,
-            Self::UnitPlan => 12,
-            Self::LeafParents { .. } => 13,
-            Self::Level2 { .. } => 14,
-            Self::Level2Parents { .. } => 15,
+            Self::ShardUpper { .. } => 8,
+            Self::ShardLocations { .. } => 9,
         }
     }
 
     const fn fields(self) -> [Option<u32>; 2] {
         match self {
-            Self::BuildPlan
-            | Self::ScatterSummary
-            | Self::ShardMap
-            | Self::ShardSummary
-            | Self::UnitPlan => [None, None],
-            Self::ShardState { shard }
-            | Self::ShardCenters { shard }
-            | Self::LeafParents { shard } => [Some(shard), None],
-            Self::Level2Parents { tree } => [Some(tree), None],
+            Self::BuildPlan | Self::ScatterSummary | Self::ShardMap => [None, None],
             Self::ScatterRows {
                 scatter: a,
                 shard: b,
@@ -130,11 +93,11 @@ impl ArtifactKey {
                 scatter: a,
                 bucket: b,
             }
+            | Self::ShardUpper { tree: a, shard: b }
             | Self::ShardLocations {
                 shard: a,
                 bucket: b,
-            }
-            | Self::Level2 { tree: a, group: b } => [Some(a), Some(b)],
+            } => [Some(a), Some(b)],
         }
     }
 
@@ -151,20 +114,14 @@ impl ArtifactKey {
             },
             6 => Self::ScatterSummary,
             7 => Self::ShardMap,
-            8 => Self::ShardState { shard: r.u32()? },
-            9 => Self::ShardCenters { shard: r.u32()? },
-            10 => Self::ShardLocations {
+            8 => Self::ShardUpper {
+                tree: r.u32()?,
+                shard: r.u32()?,
+            },
+            9 => Self::ShardLocations {
                 shard: r.u32()?,
                 bucket: r.u32()?,
             },
-            11 => Self::ShardSummary,
-            12 => Self::UnitPlan,
-            13 => Self::LeafParents { shard: r.u32()? },
-            14 => Self::Level2 {
-                tree: r.u32()?,
-                group: r.u32()?,
-            },
-            15 => Self::Level2Parents { tree: r.u32()? },
             _ => return Err(corrupt()),
         };
         Ok(key)

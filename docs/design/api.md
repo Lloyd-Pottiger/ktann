@@ -409,28 +409,13 @@ impl<B: Backend> BulkBuildJob<B> {
         plan: &BuildPlan,
         scatter_summaries: Vec<StageArtifact>,
     ) -> Result<ShardMap>;
-    pub async fn leaves(
-        &self,
-        plan: &BuildPlan,
-        shard_map: &ShardMap,
-        shard: u32,
-        rows: Vec<StageArtifact>,
-        options: &BulkWorkerOptions,
-    ) -> Result<Vec<StageArtifact>>;
-    pub async fn unit_plan(
-        &self,
-        plan: &BuildPlan,
-        shard_map: &ShardMap,
-        shard_summaries: Vec<StageArtifact>,
-        options: &BulkWorkerOptions,
-    ) -> Result<UnitPlan>;
 
     // Epoch, emission, and publication.
-    pub async fn claim(&self, units: &UnitPlan) -> Result<WriterGrant>;
+    pub async fn claim(&self, shard_map: &ShardMap) -> Result<WriterGrant>;
     pub async fn run_unit(
         &self,
         grant: &WriterGrant,
-        units: &UnitPlan,
+        shard_map: &ShardMap,
         unit: u32,
         inputs: Vec<StageArtifact>,
         input: &InputSnapshot,
@@ -454,18 +439,11 @@ pub enum ArtifactKey {
     ScatterIds { scatter: u32, bucket: u32 },
     ScatterSummary,
     ShardMap,
-    ShardState { shard: u32 },
-    ShardCenters { shard: u32 },
+    ShardUpper { tree: u32, shard: u32 },
     ShardLocations { shard: u32, bucket: u32 },
-    ShardSummary,
-    UnitPlan,
-    LeafParents { shard: u32 },
-    Level2 { tree: u32, group: u32 },
-    Level2Parents { tree: u32 },
 }
 
-/// `BuildPlan`, `ShardMap`, and `UnitPlan` each wrap one barrier artifact and are cheap
-/// to clone.
+/// `BuildPlan` and `ShardMap` each wrap one barrier artifact and are cheap to clone.
 impl BuildPlan {
     pub fn digest(&self) -> [u8; 32];
     pub fn scatter_units(&self) -> u32;
@@ -473,16 +451,9 @@ impl BuildPlan {
     pub fn from_artifact(artifact: StageArtifact) -> Result<Self>;
 }
 impl ShardMap {
-    /// Destination shard whose `leaves` call consumes a `ScatterRows` key.
-    pub fn route(&self, key: &ArtifactKey) -> Option<u32>;
-    pub fn leaf_shards(&self) -> impl Iterator<Item = u32> + '_;
-    pub fn to_artifact(&self) -> StageArtifact;
-    pub fn from_artifact(artifact: StageArtifact) -> Result<Self>;
-}
-impl UnitPlan {
     pub fn digest(&self) -> [u8; 32];
     pub fn units(&self) -> &[UnitSpec];
-    /// Units that consume an artifact (scatter, leaves, or unit output).
+    /// Build Units that consume an artifact produced by `scatter` or Wave 0 `EmitShard`.
     pub fn consumers(&self, key: &ArtifactKey) -> Vec<u32>;
     pub fn to_artifact(&self) -> StageArtifact;
     pub fn from_artifact(artifact: StageArtifact) -> Result<Self>;
@@ -492,20 +463,16 @@ pub struct UnitSpec { pub id: u32, pub wave: u8, pub kind: UnitKind }
 
 #[non_exhaustive]
 pub enum UnitKind {
-    Records { bucket: u32 },
-    HeavyTree { tree: u32 },
-    Level2Plan { tree: u32, group: u32 },
-    LightTrees { shard: u32 },
-    TreeTop { tree: u32 },
-    Leaves { shard: u32 },
-    Level2Emit { tree: u32, group: u32 },
+    EmitShard { shard: u32 },
+    EmitTreeTop { tree: u32 },
+    EmitRecords { bucket: u32 },
 }
 
 /// Fence for one claimed epoch.
-pub struct WriterGrant { /* epoch, unit_plan digest */ }
+pub struct WriterGrant { /* epoch, shard_map digest */ }
 impl WriterGrant {
     pub fn epoch(&self) -> u64;
-    pub fn unit_plan(&self) -> [u8; 32];
+    pub fn shard_map(&self) -> [u8; 32];
     pub fn to_bytes(&self) -> Bytes;
     pub fn from_bytes(bytes: &[u8]) -> Result<Self>;
 }
@@ -520,7 +487,7 @@ pub struct UnitOutput {
 pub struct UnitReceipt { /* private */ }
 impl UnitReceipt {
     pub fn epoch(&self) -> u64;
-    pub fn unit_plan(&self) -> [u8; 32];
+    pub fn shard_map(&self) -> [u8; 32];
     pub fn unit(&self) -> u32;
     pub fn records(&self) -> u64;
     pub fn leaf_entries(&self) -> u64;
@@ -537,9 +504,8 @@ cancel when their future is dropped. Repeating an identical
 in-flight `Building` job without source I/O and rejects already-`Active`
 indexes with `InvalidArgument`. Incomplete builds are rejected by ordinary
 serving calls with `IndexBuilding`. Primitive argument errors (another job's
-or plan's artifacts or Unit Plan, a grant of another plan, an unknown unit or
-shard, missing or misrouted inputs) return `InvalidArgument` and are never
-persisted.
+or plan's artifacts or Shard Map, a grant of another map, an unknown unit,
+missing or misrouted inputs) return `InvalidArgument` and are never persisted.
 
 - **`BulkBuildOptions`** (`new()` / `Default`): immutable preparation options
   persisted with the reservation — `with_sample_items` (default `1,024`,
@@ -567,7 +533,7 @@ persisted.
   `peak_scratch_bytes`), `in_memory_mode`, and `rotation_seed`.
 
 The [Bulk Build design](bulk-build.md) defines segmented snapshot capture,
-stages, artifacts, the Unit Plan, receipts, failure recovery, and publication.
+stages, artifacts, the Shard Map, receipts, failure recovery, and publication.
 
 ### 7.3 Verification
 

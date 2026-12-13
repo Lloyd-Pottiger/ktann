@@ -211,9 +211,9 @@ RaBitQ codes per leaf within one short snapshot.
 [Bulk Build](bulk-build.md) constructs a new Logical Index from an immutable
 segmented Input Snapshot. Reservation hides it in Building state with an
 index-scoped Build State. Deterministic stage primitives partition work into
-Coarse Shards, Record-ID buckets, and the Build Units of one Unit Plan; they run
-bounded intra-shard balanced Lloyd refinement inside leaf construction without
-whole-tree residency, plan upper trees within the memory budget, and emit
+Coarse Shards, Record-ID buckets, and the two-wave Build Units of one Shard Map;
+they run bounded intra-shard balanced Lloyd refinement and shard-local level-2
+planning inside single-pass shard emission without whole-tree residency, and emit
 canonical serving KV records directly across fenced pipelined writer lanes.
 Publication verifies the units' exact-membership and tree-closure homomorphic
 multiset digests and atomically publishes the original identity as Active. The
