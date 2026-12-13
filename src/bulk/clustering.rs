@@ -2,7 +2,8 @@
 //!
 //! These deterministic eight-chain `f32` assignment loops are used exclusively
 //! by Bulk Build shard planning and intra-shard balanced Lloyd refinement.
-//! They share [`crate::search::numeric::distance_f32_8`] (two contiguous
+//! They share [`crate::search::numeric::distance_f32_8_l2`] and
+//! [`crate::search::numeric::distance_f32_8_neg_dot`] (two contiguous
 //! `[f32; 4]` SIMD accumulators) after gating `f32` dispatch through
 //! [`safe_for_f32_pair`] so exact-zero self-distances stay in `f32`, and fall
 //! back directly to [`VectorKernel::placement_distance_f64`] whenever
@@ -10,7 +11,7 @@
 
 use std::cmp::Ordering;
 
-use crate::search::numeric::{VectorKernel, compare_finite, distance_f32_8};
+use crate::search::numeric::{VectorKernel, compare_finite};
 
 /// Maximum finite component magnitude allowed for fixed-order `f32` bulk
 /// distance kernels. Together with [`crate::api::MAX_DIMENSION`], worst-case L2
@@ -142,12 +143,16 @@ pub(super) fn safe_for_f32_pair(kernel: &VectorKernel, max_abs_a: f32, max_abs_b
 
 /// Scores one validated clustering/placement pair in fixed eight-chain non-FMA `f32` order.
 ///
-/// Uses [`VectorKernel::clustering_metric`]. Callers must verify [`safe_for_f32_pair`]
-/// first and fall back to [`VectorKernel::placement_distance_f64`] when inputs
-/// exceed safe `f32` range.
+/// Test helper mirroring [`dispatch_clustering_metric!`] on the `use_f32 = true` path.
+#[cfg(test)]
 #[inline]
 pub(super) fn placement_distance_f32(kernel: &VectorKernel, a: &[f32], b: &[f32]) -> f32 {
-    distance_f32_8(kernel.clustering_metric(), a, b)
+    match kernel.clustering_metric() {
+        crate::api::Metric::L2 => crate::search::numeric::distance_f32_8_l2(a, b),
+        crate::api::Metric::Cosine | crate::api::Metric::InnerProduct => {
+            crate::search::numeric::distance_f32_8_neg_dot(a, b)
+        }
+    }
 }
 
 /// Finds the nearest flat center index for one vector under

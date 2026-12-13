@@ -811,11 +811,7 @@ mod tests {
     fn seed_distance_ties_choose_the_smaller_id() {
         let kernel = kernel(1, Metric::L2);
         let distance = |vector: &[f32], centroid: &[f32]| {
-            crate::search::numeric::distance_validated(
-                kernel.metric_kernel().metric(),
-                vector,
-                centroid,
-            )
+            kernel.placement_distance_validated(vector, centroid)
         };
 
         // Entries 10.0 ("a") and 0.0 ("b") tie at distance 25 from 5.0; the

@@ -402,7 +402,7 @@ pub(crate) fn compute_shard_remap(
                 .min_by(|&a, &b| {
                     let da = kernel.placement_distance_f64(heavy.center(a), origin);
                     let db = kernel.placement_distance_f64(heavy.center(b), origin);
-                    da.total_cmp(&db).then_with(|| a.cmp(&b))
+                    compare_finite(da, db).then_with(|| a.cmp(&b))
                 });
             let Some(target) = best_target else {
                 break;
@@ -774,42 +774,19 @@ fn migrate_boundary_points<T: PartitionItem>(
     can_receive: impl Fn(usize, &[usize]) -> bool,
 ) -> bool {
     let dim = kernel.dimension();
-    let k = centers.len() / dim;
-    let mut cands: Vec<(f64, usize, usize)> = Vec::new();
-    for (pos, (label, it)) in items.iter().enumerate() {
-        let src = *label;
-        if !can_donate(src, counts) {
-            continue;
-        }
-        let vec = it.vec();
-        let src_center = &centers[src * dim..(src + 1) * dim];
-        let d_src = if use_f32 {
-            f64::from(clustering::placement_distance_f32(kernel, vec, src_center))
-        } else {
-            kernel.placement_distance_f64(src_center, vec)
-        };
-        let mut best = (f64::INFINITY, usize::MAX);
-        for c in 0..k {
-            if c == src || !can_receive(c, counts) {
-                continue;
-            }
-            let center = &centers[c * dim..(c + 1) * dim];
-            let d = if use_f32 {
-                f64::from(clustering::placement_distance_f32(kernel, vec, center))
-            } else {
-                kernel.placement_distance_f64(center, vec)
-            };
-            let ord = compare_finite(d, best.0);
-            if ord.is_lt() || (ord.is_eq() && c < best.1) {
-                best = (d, c);
-            }
-        }
-        if best.1 != usize::MAX {
-            cands.push((best.0 - d_src, best.1, pos));
-        }
-    }
+    let mut cands = dispatch_clustering_metric!(kernel, use_f32, |dist| {
+        collect_rebalance_candidates_with(
+            dim,
+            centers,
+            items,
+            counts,
+            &can_donate,
+            &can_receive,
+            dist,
+        )
+    });
     cands.sort_unstable_by(|a, b| {
-        a.0.total_cmp(&b.0)
+        compare_finite(a.0, b.0)
             .then_with(|| a.1.cmp(&b.1))
             .then_with(|| items[a.2].1.cmp_tie(&items[b.2].1))
     });
@@ -824,6 +801,44 @@ fn migrate_boundary_points<T: PartitionItem>(
         }
     }
     moved
+}
+
+fn collect_rebalance_candidates_with<T: PartitionItem, S: DistScalar>(
+    dim: usize,
+    centers: &[f32],
+    items: &[(usize, T)],
+    counts: &[usize],
+    can_donate: &impl Fn(usize, &[usize]) -> bool,
+    can_receive: &impl Fn(usize, &[usize]) -> bool,
+    dist: impl Fn(&[f32], &[f32]) -> S,
+) -> Vec<(f64, usize, usize)> {
+    let k = centers.len() / dim;
+    let mut cands = Vec::new();
+    for (pos, (label, it)) in items.iter().enumerate() {
+        let src = *label;
+        if !can_donate(src, counts) {
+            continue;
+        }
+        let vec = it.vec();
+        let src_center = &centers[src * dim..(src + 1) * dim];
+        let d_src = dist(vec, src_center);
+        let mut best = (S::INFINITY, usize::MAX);
+        for c in 0..k {
+            if c == src || !can_receive(c, counts) {
+                continue;
+            }
+            let center = &centers[c * dim..(c + 1) * dim];
+            let d = dist(vec, center);
+            let ord = d.cmp_finite(best.0);
+            if ord.is_lt() || (ord.is_eq() && c < best.1) {
+                best = (d, c);
+            }
+        }
+        if best.1 != usize::MAX {
+            cands.push((best.0.to_f64() - d_src.to_f64(), best.1, pos));
+        }
+    }
+    cands
 }
 
 /// Rebalances cluster labels so every cluster satisfies `min <= counts[c] <= n - ceil(n / 4)`
@@ -1184,22 +1199,9 @@ fn bucketed_top_k_neighbors(
 
         for &g in chunk {
             check()?;
-            let origin = &bucket_centers[g * dim..(g + 1) * dim];
-            ranked_buckets.clear();
-            for h in 0..b_count {
-                if h == g {
-                    continue;
-                }
-                let hc = &bucket_centers[h * dim..(h + 1) * dim];
-                let d = if use_f32_coarse {
-                    f64::from(clustering::placement_distance_f32(kernel, origin, hc))
-                } else {
-                    kernel.placement_distance_validated(hc, origin)
-                };
-                ranked_buckets.push((d, h));
-            }
-            ranked_buckets
-                .sort_unstable_by(|a, b| compare_finite(a.0, b.0).then_with(|| a.1.cmp(&b.1)));
+            dispatch_clustering_metric!(kernel, use_f32_coarse, |dist| {
+                fill_ranked_buckets_with(dim, g, &bucket_centers, &mut ranked_buckets, dist);
+            });
 
             cand_ids.clear();
             cand_ids.extend_from_slice(&buckets[g]);
@@ -1249,6 +1251,26 @@ fn bucketed_top_k_neighbors(
         }
     }
     Ok(IntraShardNeighbors::Lists { k_nbr, flat })
+}
+
+fn fill_ranked_buckets_with<S: DistScalar>(
+    dim: usize,
+    origin_idx: usize,
+    bucket_centers: &[f32],
+    ranked: &mut Vec<(f64, usize)>,
+    dist: impl Fn(&[f32], &[f32]) -> S,
+) {
+    let b_count = bucket_centers.len() / dim;
+    let origin = &bucket_centers[origin_idx * dim..(origin_idx + 1) * dim];
+    ranked.clear();
+    for h in 0..b_count {
+        if h == origin_idx {
+            continue;
+        }
+        let hc = &bucket_centers[h * dim..(h + 1) * dim];
+        ranked.push((dist(origin, hc).to_f64(), h));
+    }
+    ranked.sort_unstable_by(|a, b| compare_finite(a.0, b.0).then_with(|| a.1.cmp(&b.1)));
 }
 
 #[inline]
@@ -1522,7 +1544,7 @@ fn refine_tree_leaves_flat(
         }
 
         moves.sort_unstable_by(|a, b| {
-            b.g1.total_cmp(&a.g1).then_with(|| {
+            compare_finite(b.g1, a.g1).then_with(|| {
                 rows.rows[a.row_idx as usize]
                     .id
                     .cmp(&rows.rows[b.row_idx as usize].id)
@@ -1579,7 +1601,7 @@ fn refine_tree_leaves_flat(
                     .cmp(&b.pair_lo)
                     .then_with(|| a.pair_hi.cmp(&b.pair_hi))
                     .then_with(|| a.forward.cmp(&b.forward))
-                    .then_with(|| b.gain.total_cmp(&a.gain))
+                    .then_with(|| compare_finite(b.gain, a.gain))
                     .then_with(|| {
                         rows.rows[a.row_idx as usize]
                             .id
@@ -2839,7 +2861,8 @@ mod tests {
             assert_eq!(&fs[src * ks..(src + 1) * ks], exp_ids.as_slice());
         }
 
-        // 4. Verify 2-level bucketed neighbor discovery (`L_s > 4,096` path) directly.
+        // 4. Verify 2-level bucketed neighbor discovery (`L_s > 4,096` path) directly,
+        //    on both the `f32` path and the `!use_f32` exact `f64` fallback path.
         let bucketed =
             bucketed_top_k_neighbors(&kernel12, &flat_centers, true, 2, &|| Ok(())).unwrap();
         let IntraShardNeighbors::Lists {
@@ -2851,5 +2874,31 @@ mod tests {
         };
         assert_eq!(kb, FLAT_LLOYD_K_NBR);
         assert_eq!(fb, fs);
+
+        let scaled_centers: Vec<f32> = flat_centers.iter().map(|&x| x * 1.0e18_f32).collect();
+        assert!(!clustering::safe_for_f32_pair(
+            &kernel12,
+            max_abs_finite(&scaled_centers),
+            max_abs_finite(&scaled_centers)
+        ));
+        let exact_f64 =
+            exact_top_k_neighbors(&kernel12, &scaled_centers, false, 2, &|| Ok(())).unwrap();
+        let bucketed_f64 =
+            bucketed_top_k_neighbors(&kernel12, &scaled_centers, false, 2, &|| Ok(())).unwrap();
+        let (
+            IntraShardNeighbors::Lists {
+                k_nbr: ke64,
+                flat: fe64,
+            },
+            IntraShardNeighbors::Lists {
+                k_nbr: kb64,
+                flat: fb64,
+            },
+        ) = (exact_f64, bucketed_f64)
+        else {
+            panic!("expected Lists");
+        };
+        assert_eq!((ke64, kb64), (FLAT_LLOYD_K_NBR, FLAT_LLOYD_K_NBR));
+        assert_eq!(fb64, fe64);
     }
 }

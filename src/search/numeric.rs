@@ -88,16 +88,6 @@ impl MetricKernel {
         validate_vector(vector, self.dimension, VectorSource::Caller)
     }
 
-    /// Scores one validated finite vector pair under [`Self::clustering_metric`]
-    /// in ADR 0031's bit-deterministic fixed eight-chain non-FMA `f32`
-    /// reduction, falling back to fixed eight-chain `f64` when the result
-    /// risks overflow or material subnormal loss. Used by training over
-    /// `f32` centroids.
-    #[inline]
-    pub(crate) fn placement_distance_validated(self, routing: &[f32], centroid: &[f32]) -> f64 {
-        distance_validated(self.clustering_metric(), routing, centroid)
-    }
-
     /// Converts one exact integer dot from [`CentroidQuery::dot_batch`] into
     /// the routing distance under the routing metric (squared Euclidean for
     /// `L2`, negated dot product otherwise). Exact integer arithmetic makes it
@@ -116,25 +106,6 @@ impl MetricKernel {
             code_norm_squared,
             dot,
         )
-    }
-
-    /// Scores one quantized query against a persisted `i8` centroid code under
-    /// [`Self::clustering_metric`], for write routing and placement (matching
-    /// [`Self::routing_distance_from_dot`] on integer dot conversion).
-    #[inline]
-    pub(crate) fn placement_distance_code(self, query: &CentroidQuery, code: CodeRef<'_>) -> f64 {
-        query.distance(matches!(self.clustering_metric(), Metric::L2), code)
-    }
-
-    /// Scores one validated finite vector pair directly in fixed eight-chain
-    /// non-FMA `f64` order under [`Self::clustering_metric`], without running
-    /// the `f32` fast path first.
-    ///
-    /// Used by bulk `!use_f32` overflow/subnormal fallback paths, underfull
-    /// shard remapping, and exact `f64` Lloyd mover verification (ADR 0031).
-    #[inline]
-    pub(crate) fn placement_distance_f64(self, routing: &[f32], centroid: &[f32]) -> f64 {
-        distance_validated_f64(self.clustering_metric(), routing, centroid)
     }
 
     /// Computes the deterministic `f64` Euclidean norm of a validated finite vector.
@@ -366,23 +337,32 @@ impl VectorKernel {
     }
 
     /// Scores one validated finite vector pair under [`Self::clustering_metric`]
-    /// using [`MetricKernel::placement_distance_validated`].
+    /// in ADR 0031's bit-deterministic fixed eight-chain non-FMA `f32`
+    /// reduction, falling back to fixed eight-chain `f64` when the result
+    /// risks overflow or material subnormal loss. Used by split training over
+    /// `f32` centroids.
     #[inline]
     pub(crate) fn placement_distance_validated(&self, routing: &[f32], centroid: &[f32]) -> f64 {
-        self.metric.placement_distance_validated(routing, centroid)
+        distance_validated(self.clustering_metric(), routing, centroid)
     }
 
     /// Scores one validated finite vector pair directly in fixed eight-chain
-    /// non-FMA `f64` order under [`Self::clustering_metric`].
+    /// non-FMA `f64` order under [`Self::clustering_metric`], without running
+    /// the `f32` fast path first.
+    ///
+    /// Used by bulk `!use_f32` overflow/subnormal fallback paths, underfull
+    /// shard remapping, and exact `f64` Lloyd mover verification (ADR 0031).
     #[inline]
     pub(crate) fn placement_distance_f64(&self, routing: &[f32], centroid: &[f32]) -> f64 {
-        self.metric.placement_distance_f64(routing, centroid)
+        distance_validated_f64(self.clustering_metric(), routing, centroid)
     }
 
-    /// [`MetricKernel::placement_distance_code`] for this kernel's metric.
+    /// Scores one quantized query against a persisted `i8` centroid code under
+    /// [`Self::clustering_metric`], for write routing and placement (matching
+    /// [`MetricKernel::routing_distance_from_dot`] on integer dot conversion).
     #[inline]
     pub(crate) fn placement_distance_code(&self, query: &CentroidQuery, code: CodeRef<'_>) -> f64 {
-        self.metric.placement_distance_code(query, code)
+        query.distance(matches!(self.clustering_metric(), Metric::L2), code)
     }
 }
 
@@ -422,7 +402,7 @@ fn reduce_f32_8(s0: [f32; 4], s1: [f32; 4]) -> f32 {
 /// to [`distance_validated_f64`] on non-finite overflow or subnormal-risk
 /// magnitudes (`|result| < 1e-24`).
 #[inline]
-pub(crate) fn distance_validated(metric: Metric, routing: &[f32], centroid: &[f32]) -> f64 {
+fn distance_validated(metric: Metric, routing: &[f32], centroid: &[f32]) -> f64 {
     let approx = distance_f32_8(metric, routing, centroid);
     let mag_bits = approx.to_bits() & 0x7fff_ffff;
     if (F32_MIN_SAFE_RESULT_BITS..F32_INFINITY_BITS).contains(&mag_bits) {
@@ -439,7 +419,7 @@ pub(crate) fn distance_validated(metric: Metric, routing: &[f32], centroid: &[f3
 /// cold register-passed helper so LLVM emits a leaf `2 x 4`-lane SIMD loop
 /// with zero stack spills and no scalarization of the upper four lanes. Callers
 /// must ensure finite inputs within overflow/subnormal-safe magnitude bounds or
-/// use [`MetricKernel::placement_distance_validated`]'s `f64` fallback gate.
+/// use [`VectorKernel::placement_distance_validated`]'s `f64` fallback gate.
 #[inline]
 pub(crate) fn distance_f32_8_l2(routing: &[f32], centroid: &[f32]) -> f32 {
     let mut s0 = [0.0_f32; 4];
@@ -513,7 +493,7 @@ fn finish_f32_8_l2_tail(
 /// cold register-passed helper so LLVM emits a leaf `2 x 4`-lane SIMD loop
 /// with zero stack spills. Callers must ensure finite inputs within
 /// overflow/subnormal-safe magnitude bounds or use
-/// [`MetricKernel::placement_distance_validated`]'s `f64` fallback gate.
+/// [`VectorKernel::placement_distance_validated`]'s `f64` fallback gate.
 #[inline]
 pub(crate) fn distance_f32_8_neg_dot(routing: &[f32], centroid: &[f32]) -> f32 {
     let mut s0 = [0.0_f32; 4];
@@ -580,7 +560,7 @@ fn finish_f32_8_neg_dot_tail(
 /// Fixed eight-chain non-FMA `f32` distance kernel matching ADR 0031's exact
 /// pairwise reduction order across x86 and ARM ISAs.
 #[inline]
-pub(crate) fn distance_f32_8(metric: Metric, routing: &[f32], centroid: &[f32]) -> f32 {
+fn distance_f32_8(metric: Metric, routing: &[f32], centroid: &[f32]) -> f32 {
     match metric {
         Metric::L2 => distance_f32_8_l2(routing, centroid),
         Metric::Cosine | Metric::InnerProduct => distance_f32_8_neg_dot(routing, centroid),
@@ -1032,6 +1012,7 @@ pub(crate) fn finish_centroid_mean_raw(sum: &[f64], count: usize) -> Result<Box<
 
 /// Orders two finite ranking values so `-0.0` and `0.0` tie and fall through
 /// to the caller's deterministic tie-breaker.
+#[inline(always)]
 pub(crate) fn compare_finite<T: PartialOrd>(left: T, right: T) -> Ordering {
     if left < right {
         Ordering::Less
@@ -1421,7 +1402,7 @@ mod tests {
                 );
                 assert_eq!(
                     vk.placement_distance_validated(&lane, &shared).to_bits(),
-                    mk.placement_distance_validated(&lane, &shared).to_bits()
+                    distance_validated(vk.clustering_metric(), &lane, &shared).to_bits()
                 );
             }
         }
