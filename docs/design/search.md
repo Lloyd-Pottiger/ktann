@@ -381,11 +381,12 @@ deterministic selection.
 
 ## 8. Partition cache
 
-`Runtime` owns a 16-way cache-line-aligned sharded S3-FIFO `PartitionCache`
-(`NUM_SHARDS = 16`) sharing one global `total_bytes: AtomicU64` capacity budget
-and per-queue byte counters (zero disables all caching), with XXH3-64 intrusive
-buckets, `u64` ghost digests reserved for `Leaf`, and a lock-free
-two-generation Bloom doorkeeper for `Record` admission:
+`Runtime` owns a byte-bounded `PartitionCache` split into three independent
+typed 2-bit Clock tiers sharing one global `capacity_bytes` budget (zero
+disables all caching) — 1-shard `Internal`, 16-shard cache-line-aligned `Leaf`,
+and 16-shard `Record` gated by a lock-free two-generation Bloom doorkeeper —
+each backed by a dense `Vec` slot table with XXH3-64 intrusive buckets and
+`swap_remove` eviction (zero sparse-arena fragmentation or ghost sets):
 
 | `PartitionKind` | `level` label | Cached payload | Epoch validation / scope |
 | --- | --- | --- | --- |
@@ -394,22 +395,24 @@ two-generation Bloom doorkeeper for `Record` admission:
 | `Record` | `"record"` | Validated `Arc<[f32]>` canonical vector (`dim` floats; no payload/fields) | Keyed by `(index_id, tree_key, pk, record_id)` + the leaf's `LeafCounter` `cache_epoch` |
 
 Entries are immutable and never pinned. Eviction strictly prioritizes
-`Record` -> `Leaf` (`Small`/`Main`) -> `Internal`, skipping empty
-lower tiers directly via per-queue counters (accounting for protected batch
-bytes so full-`Internal` installs never scan empty non-internal queues).
-`Record` entries use only residual capacity remaining after
-`Internal`/`Leaf`, bypass shard read locks when zero records are
-resident, and require a second doorkeeper touch once capacity is full so 1-hit
-rerank churn never displaces leaves or triggers 16-shard write-lock storms.
-Sparse shard arenas compact once live occupancy falls below 50%. Lookups take
-only the shard read lock
-with saturating 2-bit atomic frequency counters (reporting older epochs lazily as
-`StaleMiss` without a write lock, while newer epochs remain `Miss` for
-historical snapshots). A `StaleMiss` on an internal body also returns that body
-for `ChildDelta` catch-up, so each visit records exactly one lookup. Batch APIs lock each touched shard once per batch and emit
-`ktann.cache.lookup` / `ktann.cache.install` outside locks. Concurrent misses may
-race to install; items exceeding capacity are served without installation;
-corruption is never cached.
+`Record` -> `Leaf` -> `Internal`, reclaiming lower tiers directly via per-tier
+atomic byte counters so full-`Internal` installs evict inside the single
+`Internal` lock without scanning `Leaf` or `Record` shards, and single large
+`Internal` bodies fit up to full `capacity_bytes` without per-shard cap skew.
+`Record` entries use only residual capacity remaining after `Internal` and
+`Leaf`, bypass shard read locks when zero records are resident, and require a
+second doorkeeper touch once capacity is full so 1-hit rerank churn never
+displaces leaves or triggers 16-shard write-lock storms. `has_leaf_batch`
+exposes a read-only presence probe without mutating frequency counters or
+emitting lookup metrics. Lookups take only shard read locks with saturating
+2-bit atomic frequency counters (reporting older epochs lazily as `StaleMiss`
+without a write lock, while newer epochs remain `Miss` for historical
+snapshots). A `StaleMiss` on an internal body also returns that body for
+`ChildDelta` catch-up, so each visit records exactly one lookup. Batch APIs
+lock each touched shard once per batch, drop evicted payloads outside locks,
+and emit `ktann.cache.lookup` / `ktann.cache.install` outside locks. Concurrent
+misses may race to install; items exceeding capacity are served without
+installation; corruption is never cached.
 
 ### Graph index bodies and `ChildDelta` catch-up
 
