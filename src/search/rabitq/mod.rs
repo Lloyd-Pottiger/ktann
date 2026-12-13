@@ -12,10 +12,10 @@ mod blocks;
 mod centroid;
 mod codec;
 #[cfg_attr(
-    target_arch = "x86_64",
+    any(target_arch = "x86_64", target_arch = "aarch64"),
     expect(
         unsafe_code,
-        reason = "runtime-dispatched x86 SIMD integer and leaf-scan kernels"
+        reason = "runtime-dispatched x86/ARM64 SIMD integer and leaf-scan kernels"
     )
 )]
 mod dot;

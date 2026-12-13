@@ -105,6 +105,25 @@ impl MetricKernel {
         query.distance(matches!(self.metric, Metric::L2), code)
     }
 
+    /// Converts one exact integer dot from [`CentroidQuery::dot_batch`] into
+    /// the bit-identical routing distance returned by
+    /// [`Self::routing_distance_code`].
+    #[inline(always)]
+    pub(crate) fn routing_distance_from_dot(
+        self,
+        query: &CentroidQuery,
+        scale: f32,
+        code_norm_squared: u32,
+        dot: i32,
+    ) -> f64 {
+        query.distance_from_dot(
+            matches!(self.metric, Metric::L2),
+            scale,
+            code_norm_squared,
+            dot,
+        )
+    }
+
     /// [`Self::routing_distance_code`] under [`Self::clustering_metric`], for
     /// write routing and placement.
     #[inline]

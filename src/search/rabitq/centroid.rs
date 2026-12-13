@@ -69,6 +69,9 @@ impl CodeRef<'_> {
 #[derive(Clone)]
 pub(crate) struct CentroidQuery {
     code: CentroidCode,
+    /// Exact `sum(a_i)` of quantized components in `[-127, 127]`, used by
+    /// AVX-512 VNNI kernels to avoid recomputing the query bias per centroid.
+    code_sum: i32,
     /// Exact `||x||^2` of the unquantized vector.
     norm_sq: f64,
     kernel: CodeDot,
@@ -78,9 +81,11 @@ impl CentroidQuery {
     /// Quantizes a finite preprocessed vector.
     pub(crate) fn new(vector: &[f32]) -> crate::api::Result<Self> {
         let code = CentroidCode::quantize(vector)?;
+        let code_sum = code.code_ref().codes.iter().map(|&c| i32::from(c)).sum();
         let norm_sq = vector.iter().map(|&v| f64::from(v) * f64::from(v)).sum();
         Ok(Self {
             code,
+            code_sum,
             norm_sq,
             kernel: CodeDot::detect(),
         })
@@ -108,8 +113,40 @@ impl CentroidQuery {
     /// `-<x̂, ĉ>`.
     #[inline(always)]
     pub(crate) fn distance(&self, l2: bool, code: CodeRef<'_>) -> f64 {
-        let dot = scaled_dot(self.kernel, self.code.code_ref(), code);
-        finish(l2, self.norm_sq, dot, code.norm_sq())
+        let left = self.code.code_ref();
+        let dot = self
+            .kernel
+            .dot_with_left_sum(left.codes, self.code_sum, code.codes);
+        self.distance_from_dot(l2, code.scale, code.code_norm_squared, dot)
+    }
+
+    /// Computes exact integer dots against `out.len()` contiguous centroid
+    /// codes packed in `codes` (`codes.len() == out.len() * self.dimension()`).
+    #[inline]
+    pub(crate) fn dot_batch(&self, codes: &[i8], out: &mut [i32]) {
+        self.kernel
+            .dot_batch(self.code.code_ref().codes, self.code_sum, codes, out);
+    }
+
+    /// Converts one exact integer dot from [`Self::dot_batch`] into the
+    /// bit-identical routing distance returned by [`Self::distance`].
+    #[inline(always)]
+    pub(crate) fn distance_from_dot(
+        &self,
+        l2: bool,
+        right_scale: f32,
+        right_code_norm_squared: u32,
+        dot: i32,
+    ) -> f64 {
+        let scaled =
+            f64::from(self.code.code_ref().scale) * f64::from(right_scale) * f64::from(dot);
+        if l2 {
+            let s = f64::from(right_scale);
+            let right_norm_sq = s * s * f64::from(right_code_norm_squared);
+            (self.norm_sq - 2.0 * scaled + right_norm_sq).max(0.0)
+        } else {
+            -scaled
+        }
     }
 }
 
@@ -200,11 +237,17 @@ mod tests {
                     .zip(r)
                     .map(|(&a, &b)| i32::from(a) * i32::from(b))
                     .sum();
+                let left_sum: i32 = l.iter().map(|&v| i32::from(v)).sum();
                 for kernel in CodeDot::supported() {
                     assert_eq!(
                         kernel.dot(l, r),
                         expected,
                         "{kernel:?} dimension={dimension}"
+                    );
+                    assert_eq!(
+                        kernel.dot_with_left_sum(l, left_sum, r),
+                        expected,
+                        "{kernel:?} dot_with_left_sum dimension={dimension}"
                     );
                 }
             }
@@ -266,6 +309,97 @@ mod tests {
                     .distance(l2, other.code_ref(), centroid.code_ref())
                     .to_bits()
             );
+        }
+    }
+
+    #[test]
+    fn batch_dots_and_distances_match_single_across_every_kernel() {
+        let extreme = |sign: i8, dimension: usize| vec![127 * sign; dimension];
+        for dimension in [
+            1,
+            3,
+            15,
+            16,
+            17,
+            31,
+            32,
+            33,
+            63,
+            64,
+            65,
+            128,
+            768,
+            MAX_DIMENSION,
+        ] {
+            let query_vec = vector(41 + dimension as u64, dimension);
+            let query = CentroidQuery::new(&query_vec).unwrap();
+            let q_codes = query.code.code_ref().codes;
+            let q_sum = query.code_sum;
+            let counts: &[usize] = if dimension == MAX_DIMENSION {
+                &[0, 1, 4, 5]
+            } else {
+                &[0, 1, 2, 3, 4, 5, 7, 8, 65]
+            };
+            let max_count = *counts.last().unwrap();
+            let mut centroids = Vec::with_capacity(max_count);
+            let mut packed = Vec::with_capacity(max_count * dimension);
+            for i in 0..max_count {
+                let code = match i {
+                    0 => CentroidCode::quantize(&vector(100 + i as u64, dimension)).unwrap(),
+                    1 => {
+                        let v: Vec<f32> =
+                            extreme(1, dimension).into_iter().map(f32::from).collect();
+                        CentroidCode::quantize(&v).unwrap()
+                    }
+                    2 => {
+                        let v: Vec<f32> =
+                            extreme(-1, dimension).into_iter().map(f32::from).collect();
+                        CentroidCode::quantize(&v).unwrap()
+                    }
+                    _ => CentroidCode::quantize(&vector(100 + i as u64, dimension)).unwrap(),
+                };
+                packed.extend_from_slice(code.code_ref().codes);
+                centroids.push(code);
+            }
+
+            let expected_dots: Vec<i32> = centroids
+                .iter()
+                .map(|c| {
+                    q_codes
+                        .iter()
+                        .zip(c.code_ref().codes)
+                        .map(|(&a, &b)| i32::from(a) * i32::from(b))
+                        .sum()
+                })
+                .collect();
+
+            for &count in counts {
+                let slice = &packed[..count * dimension];
+                for kernel in CodeDot::supported() {
+                    let mut out = vec![i32::MIN; count];
+                    kernel.dot_batch(q_codes, q_sum, slice, &mut out);
+                    assert_eq!(
+                        out,
+                        expected_dots[..count],
+                        "{kernel:?} dim={dimension} count={count}"
+                    );
+                    let qk = CentroidQuery::new(&query_vec).unwrap().with_kernel(kernel);
+                    let mut q_out = vec![0_i32; count];
+                    qk.dot_batch(slice, &mut q_out);
+                    assert_eq!(q_out, expected_dots[..count]);
+                    for (idx, &dot) in q_out.iter().enumerate() {
+                        let cr = centroids[idx].code_ref();
+                        for l2 in [false, true] {
+                            assert_eq!(
+                                qk.distance_from_dot(l2, cr.scale, cr.code_norm_squared, dot)
+                                    .to_bits(),
+                                qk.distance(l2, cr).to_bits(),
+                                "{kernel:?} dim={dimension} idx={idx} l2={l2}"
+                            );
+                        }
+                    }
+                }
+            }
         }
     }
 

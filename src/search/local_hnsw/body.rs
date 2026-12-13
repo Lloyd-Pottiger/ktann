@@ -310,8 +310,15 @@ impl InternalGraphBody {
     /// tombstones or overlay additions, or `None` when compaction is needed.
     #[must_use]
     pub(crate) fn clean_anchor(&self) -> Option<Arc<InternalBody>> {
+        self.clean_anchor_ref().map(|_| Arc::clone(&self.anchor))
+    }
+
+    /// Borrows the contiguous anchor [`InternalBody`] when this graph body has
+    /// no tombstones or overlay additions.
+    #[must_use]
+    pub(crate) fn clean_anchor_ref(&self) -> Option<&InternalBody> {
         if self.live_count == self.anchor.len() && self.overlay_added.is_empty() {
-            Some(Arc::clone(&self.anchor))
+            Some(&self.anchor)
         } else {
             None
         }

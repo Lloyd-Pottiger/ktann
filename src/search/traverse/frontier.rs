@@ -13,8 +13,8 @@ use std::collections::{BTreeMap, BinaryHeap, HashSet};
 use std::num::NonZeroU32;
 
 use crate::api::{Error, ErrorKind, PartitionKey, Result};
-use crate::search::cache::CachedBody;
 use crate::search::cache::graph::{BatchMemory, GraphRead, QueryWorkspace};
+use crate::search::cache::{CachedBody, InternalLiveView};
 use crate::search::numeric::compare_finite;
 use crate::search::{CoopBudget, beam_width};
 use crate::storage::keys::TreeKey;
@@ -474,25 +474,19 @@ impl Frontier {
             None
         };
         let mut uncharged = 0_usize;
-        for &(child, distance) in workspace.candidates() {
-            if uncharged >= 64 {
-                coop.consume(uncharged * 64, &|| context.execution.checkpoint())
-                    .await?;
-                uncharged = 0;
+        if let Some(mut writer) = bucket.writer(cap) {
+            for &(child, distance) in workspace.candidates() {
+                if uncharged >= 64 {
+                    coop.consume(uncharged * 64, &|| context.execution.checkpoint())
+                        .await?;
+                    uncharged = 0;
+                }
+                if let Some(ids) = &mut hnsw_emitted {
+                    ids.push(child);
+                }
+                writer.push(distance, child, entry.tree, child_level)?;
+                uncharged += 1;
             }
-            if let Some(ids) = &mut hnsw_emitted {
-                ids.push(child);
-            }
-            bucket.push_bounded(
-                FrontierEntry {
-                    distance,
-                    partition: child,
-                    tree: entry.tree,
-                    expected_level: Some(child_level),
-                },
-                cap,
-            )?;
-            uncharged += 1;
         }
         let (after, empty) = (bucket.capacity(), bucket.is_empty());
         pending.close_bucket((child_level.get(), entry.tree), before, after, empty);
@@ -536,7 +530,8 @@ impl Frontier {
         coop: &mut CoopBudget,
     ) -> Result<()> {
         let child_level = child_level_of(header)?;
-        let (n, iter) = body.internal_live_iter(*header, context.kernel.dimension())?;
+        let view = body.internal_live_view(*header, context.kernel.dimension())?;
+        let n = view.len();
         let cap = self
             .pending
             .cap_for(child_level.get(), context.request.leaf_beam, remaining);
@@ -554,32 +549,88 @@ impl Frontier {
             return Ok(());
         };
         let mut uncharged = 0_usize;
-        let mut skip_idx = 0_usize;
-        for (partition, centroid, dispersion) in iter {
-            if uncharged >= 64 {
-                coop.consume(uncharged * child_work, &|| context.execution.checkpoint())
-                    .await?;
-                uncharged = 0;
+        if let Some(mut writer) = bucket.writer(cap) {
+            let mut skip_idx = 0_usize;
+            match view {
+                InternalLiveView::Contiguous(flat) => {
+                    const DOT_TILE: usize = 64;
+                    let mut dots = [0_i32; DOT_TILE];
+                    let dim = flat.dimension();
+                    let keys = flat.keys();
+                    let codes = flat.codes();
+                    let scales = flat.scales();
+                    let norms = flat.code_norms();
+                    let has_disp = flat.has_dispersions();
+                    let has_skip = !skip_sorted.is_empty();
+                    let mut start = 0_usize;
+                    while start < n {
+                        if uncharged >= DOT_TILE {
+                            coop.consume(uncharged * child_work, &|| {
+                                context.execution.checkpoint()
+                            })
+                            .await?;
+                            uncharged = 0;
+                        }
+                        let end = (start + DOT_TILE).min(n);
+                        let count = end - start;
+                        query.dot_batch(&codes[start * dim..end * dim], &mut dots[..count]);
+                        for (j, &dot) in dots[..count].iter().enumerate() {
+                            let idx = start + j;
+                            let partition = keys[idx];
+                            if has_skip {
+                                while skip_idx < skip_sorted.len()
+                                    && skip_sorted[skip_idx] < partition
+                                {
+                                    skip_idx += 1;
+                                }
+                                if skip_idx < skip_sorted.len()
+                                    && skip_sorted[skip_idx] == partition
+                                {
+                                    skip_idx += 1;
+                                    continue;
+                                }
+                            }
+                            let distance = kernel.routing_distance_from_dot(
+                                query,
+                                scales[idx],
+                                norms[idx],
+                                dot,
+                            );
+                            let score = if has_disp {
+                                kernel.leaf_routing_score(distance, flat.dispersion(idx))
+                            } else {
+                                distance
+                            };
+                            writer.push(score, partition, tree, child_level)?;
+                        }
+                        uncharged += count;
+                        start = end;
+                    }
+                }
+                InternalLiveView::Iter { iter, .. } => {
+                    for (partition, centroid, dispersion) in iter {
+                        if uncharged >= 64 {
+                            coop.consume(uncharged * child_work, &|| {
+                                context.execution.checkpoint()
+                            })
+                            .await?;
+                            uncharged = 0;
+                        }
+                        while skip_idx < skip_sorted.len() && skip_sorted[skip_idx] < partition {
+                            skip_idx += 1;
+                        }
+                        if skip_idx < skip_sorted.len() && skip_sorted[skip_idx] == partition {
+                            skip_idx += 1;
+                            uncharged += 1;
+                            continue;
+                        }
+                        let distance = kernel.routing_distance_code(query, centroid);
+                        let score = kernel.leaf_routing_score(distance, dispersion);
+                        writer.push(score, partition, tree, child_level)?;
+                        uncharged += 1;
+                    }
+                }
             }
-            while skip_idx < skip_sorted.len() && skip_sorted[skip_idx] < partition {
-                skip_idx += 1;
-            }
-            if skip_idx < skip_sorted.len() && skip_sorted[skip_idx] == partition {
-                skip_idx += 1;
-                uncharged += 1;
-                continue;
-            }
-            let distance = kernel.routing_distance_code(query, centroid);
-            bucket.push_bounded(
-                FrontierEntry {
-                    distance: kernel.leaf_routing_score(distance, dispersion),
-                    partition,
-                    tree,
-                    expected_level: Some(child_level),
-                },
-                cap,
-            )?;
-            uncharged += 1;
         }
         let (after, empty) = (bucket.capacity(), bucket.is_empty());
         self.pending
@@ -1347,11 +1398,12 @@ impl PendingBucket {
         }
     }
 
-    /// Inserts `entry`, keeping only the nearest `cap` elements without
-    /// eagerly allocating `cap` slots for tiny trees.
-    fn push_bounded(&mut self, entry: FrontierEntry, cap: usize) -> Result<()> {
+    /// Opens a bounded top-`cap` writer over this bucket's heap, hoisting the
+    /// `SortedDesc -> Heap` transition, capacity trim, and scalar worst-distance
+    /// threshold outside per-child scoring loops.
+    fn writer(&mut self, cap: usize) -> Option<BoundedBucketWriter<'_>> {
         if cap == 0 {
-            return Ok(());
+            return None;
         }
         if let Self::SortedDesc(vec) = self {
             let owned = std::mem::take(vec);
@@ -1363,28 +1415,25 @@ impl PendingBucket {
         while heap.len() > cap {
             heap.pop();
         }
-        if heap.len() < cap {
-            if heap.len() == heap.capacity() {
-                let target = cap.min(heap.capacity().saturating_mul(2).max(4));
-                heap.try_reserve_exact(target - heap.len())
-                    .map_err(|_| limit())?;
-            }
-            heap.push(entry);
-            return Ok(());
-        }
-        let Some(mut worst) = heap.peek_mut() else {
+        let worst_distance = if heap.len() == cap {
+            heap.peek().map_or(f64::INFINITY, |entry| entry.distance)
+        } else {
+            f64::INFINITY
+        };
+        Some(BoundedBucketWriter {
+            heap,
+            cap,
+            worst_distance,
+        })
+    }
+
+    /// Inserts `entry`, keeping only the nearest `cap` elements without
+    /// eagerly allocating `cap` slots for tiny trees.
+    fn push_bounded(&mut self, entry: FrontierEntry, cap: usize) -> Result<()> {
+        let Some(mut writer) = self.writer(cap) else {
             return Ok(());
         };
-        match entry.cmp(&*worst) {
-            Ordering::Greater => Ok(()),
-            // `FrontierEntry::cmp` is a total order on `(distance, tree, partition)`,
-            // so `Ordering::Equal` guarantees an identical `(tree, partition)` edge.
-            Ordering::Equal => Err(Error::new(ErrorKind::Corruption)),
-            Ordering::Less => {
-                *worst = entry;
-                Ok(())
-            }
-        }
+        writer.push_entry(entry)
     }
 
     /// Transitions to descending-sorted storage once for O(1) nearest extraction.
@@ -1415,6 +1464,86 @@ impl PendingBucket {
         match self {
             Self::Heap(heap) => heap.into_vec(),
             Self::SortedDesc(vec) => vec,
+        }
+    }
+}
+
+/// Hot-loop bounded top-`cap` writer over one [`PendingBucket`] max-heap.
+///
+/// Tracks `worst_distance` in a register (`f64::INFINITY` while under `cap`) so
+/// strictly farther children skip `FrontierEntry` construction and heap peeks
+/// while exact ties (`distance == worst_distance`) still go through
+/// [`FrontierEntry::cmp`] for deterministic tie-breaking and duplicate-edge
+/// `Corruption` detection.
+struct BoundedBucketWriter<'a> {
+    heap: &'a mut BinaryHeap<FrontierEntry>,
+    cap: usize,
+    worst_distance: f64,
+}
+
+impl BoundedBucketWriter<'_> {
+    #[inline(always)]
+    fn push(
+        &mut self,
+        distance: f64,
+        partition: PartitionKey,
+        tree: u32,
+        expected_level: NonZeroU32,
+    ) -> Result<()> {
+        if distance > self.worst_distance {
+            return Ok(());
+        }
+        self.push_admitted(FrontierEntry {
+            distance,
+            partition,
+            tree,
+            expected_level: Some(expected_level),
+        })
+    }
+
+    #[inline(always)]
+    fn push_entry(&mut self, entry: FrontierEntry) -> Result<()> {
+        if entry.distance > self.worst_distance {
+            return Ok(());
+        }
+        self.push_admitted(entry)
+    }
+
+    #[inline(never)]
+    fn push_admitted(&mut self, entry: FrontierEntry) -> Result<()> {
+        if self.heap.len() < self.cap {
+            if self.heap.len() == self.heap.capacity() {
+                let target = self.cap.min(self.heap.capacity().saturating_mul(2).max(4));
+                self.heap
+                    .try_reserve_exact(target - self.heap.len())
+                    .map_err(|_| limit())?;
+            }
+            self.heap.push(entry);
+            if self.heap.len() == self.cap {
+                self.worst_distance = self
+                    .heap
+                    .peek()
+                    .map_or(f64::INFINITY, |worst| worst.distance);
+            }
+            return Ok(());
+        }
+        let Some(mut worst) = self.heap.peek_mut() else {
+            return Ok(());
+        };
+        match entry.cmp(&*worst) {
+            Ordering::Greater => Ok(()),
+            // `FrontierEntry::cmp` is a total order on `(distance, tree, partition)`,
+            // so `Ordering::Equal` guarantees an identical `(tree, partition)` edge.
+            Ordering::Equal => Err(Error::new(ErrorKind::Corruption)),
+            Ordering::Less => {
+                *worst = entry;
+                drop(worst);
+                self.worst_distance = self
+                    .heap
+                    .peek()
+                    .map_or(f64::INFINITY, |worst| worst.distance);
+                Ok(())
+            }
         }
     }
 }
