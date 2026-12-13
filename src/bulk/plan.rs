@@ -17,7 +17,7 @@ use crate::search::numeric::{VectorKernel, add_to_centroid_sum, compare_finite};
 use crate::storage::keys::TreeKey;
 use crate::storage::values::{IndexManifest, source};
 
-use super::clustering::{self, max_abs_finite};
+use super::clustering::{self, DistScalar, dispatch_clustering_metric, max_abs_finite};
 
 pub(super) const SAMPLE_SEED: u64 = 0x6b74_616e_6e62_756c;
 const SHARD_PLAN_SAMPLES_PER_SHARD: usize = 128;
@@ -804,7 +804,7 @@ pub(crate) fn train_centers_flat_with_profile(
                 let mut max_d = f64::NEG_INFINITY;
                 for (i, (min_d, &d)) in min_dists.iter_mut().zip(&dists).enumerate() {
                     *min_d = if seed_idx <= 1 { d } else { min_d.min(d) };
-                    if min_d.total_cmp(&max_d).is_gt() {
+                    if compare_finite(*min_d, max_d).is_gt() {
                         max_d = *min_d;
                         farthest = i;
                     }
@@ -1347,68 +1347,23 @@ fn run_super_lloyd_passes_flat(
 
     for iter in 0..max_iters {
         check()?;
-        let use_f32_centers =
-            clustering::safe_for_f32_pair(kernel, vecs_max_abs, max_abs_finite(flat_centers));
+        let use_f32 = use_f32_super
+            && clustering::safe_for_f32_pair(kernel, vecs_max_abs, max_abs_finite(flat_centers));
         let centers_ref: &[f32] = flat_centers;
         let assign_slice = |row_base: usize, dst_slice: &mut [usize]| -> Result<()> {
-            for (offset, dst) in dst_slice.iter_mut().enumerate() {
-                if offset.is_multiple_of(256) {
-                    check()?;
-                }
-                let row = &flat_vecs[(row_base + offset) * dim..(row_base + offset + 1) * dim];
-                let mut top = [(f64::INFINITY, usize::MAX); PROBE_BUCKETS];
-                for b in 0..b_count {
-                    let sc = &bucket_super_centers[b * dim..(b + 1) * dim];
-                    let d = if use_f32_super {
-                        f64::from(clustering::placement_distance_f32(kernel, row, sc))
-                    } else {
-                        kernel.placement_distance_validated(sc, row)
-                    };
-                    if compare_finite(d, top[PROBE_BUCKETS - 1].0).is_lt() {
-                        let pos = top.partition_point(|&(bd, _)| compare_finite(bd, d).is_le());
-                        if pos < PROBE_BUCKETS {
-                            top.copy_within(pos..PROBE_BUCKETS - 1, pos + 1);
-                            top[pos] = (d, b);
-                        }
-                    }
-                }
-                let mut best_d = f64::INFINITY;
-                let mut best_c = usize::MAX;
-                for &(_, b) in &top {
-                    if b >= b_count {
-                        continue;
-                    }
-                    let range = &bucket_center_ranges[b];
-                    if use_f32_centers {
-                        for c in range.start..range.end {
-                            let d = f64::from(clustering::placement_distance_f32(
-                                kernel,
-                                row,
-                                &centers_ref[c * dim..(c + 1) * dim],
-                            ));
-                            let ord = compare_finite(d, best_d);
-                            if ord.is_lt() || (ord.is_eq() && c < best_c) {
-                                best_d = d;
-                                best_c = c;
-                            }
-                        }
-                    } else {
-                        for c in range.start..range.end {
-                            let d = kernel.placement_distance_validated(
-                                &centers_ref[c * dim..(c + 1) * dim],
-                                row,
-                            );
-                            let ord = compare_finite(d, best_d);
-                            if ord.is_lt() || (ord.is_eq() && c < best_c) {
-                                best_d = d;
-                                best_c = c;
-                            }
-                        }
-                    }
-                }
-                *dst = if best_c == usize::MAX { 0 } else { best_c };
-            }
-            Ok(())
+            dispatch_clustering_metric!(kernel, use_f32, |dist| {
+                assign_super_lloyd_slice_with::<PROBE_BUCKETS, _>(
+                    dim,
+                    flat_vecs,
+                    row_base,
+                    bucket_super_centers,
+                    centers_ref,
+                    bucket_center_ranges,
+                    dst_slice,
+                    check,
+                    dist,
+                )
+            })
         };
 
         assign_rows_parallel(&mut labels, b_count, dim, parallelism, assign_slice)?;
@@ -1431,6 +1386,60 @@ fn run_super_lloyd_passes_flat(
     Ok(())
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "monomorphized super-bucket Lloyd row assignment keeps each row hot in L1 across bucket probing and fine center scoring"
+)]
+fn assign_super_lloyd_slice_with<const PROBE_BUCKETS: usize, S: DistScalar>(
+    dim: usize,
+    flat_vecs: &[f32],
+    row_base: usize,
+    bucket_super_centers: &[f32],
+    centers: &[f32],
+    bucket_center_ranges: &[std::ops::Range<usize>],
+    dst_slice: &mut [usize],
+    check: &(dyn Fn() -> Result<()> + Sync),
+    dist: impl Fn(&[f32], &[f32]) -> S,
+) -> Result<()> {
+    let b_count = bucket_center_ranges.len();
+    for (offset, dst) in dst_slice.iter_mut().enumerate() {
+        if offset.is_multiple_of(256) {
+            check()?;
+        }
+        let row = &flat_vecs[(row_base + offset) * dim..(row_base + offset + 1) * dim];
+        let mut top = [(S::INFINITY, usize::MAX); PROBE_BUCKETS];
+        for b in 0..b_count {
+            let sc = &bucket_super_centers[b * dim..(b + 1) * dim];
+            let d = dist(row, sc);
+            if d.cmp_finite(top[PROBE_BUCKETS - 1].0).is_lt() {
+                let pos = top.partition_point(|&(bd, _)| bd.cmp_finite(d).is_le());
+                if pos < PROBE_BUCKETS {
+                    top.copy_within(pos..PROBE_BUCKETS - 1, pos + 1);
+                    top[pos] = (d, b);
+                }
+            }
+        }
+        let mut best_d = S::INFINITY;
+        let mut best_c = usize::MAX;
+        for &(_, b) in &top {
+            if b >= b_count {
+                continue;
+            }
+            let range = &bucket_center_ranges[b];
+            for c in range.start..range.end {
+                let d = dist(row, &centers[c * dim..(c + 1) * dim]);
+                let ord = d.cmp_finite(best_d);
+                if ord.is_lt() || (ord.is_eq() && c < best_c) {
+                    best_d = d;
+                    best_c = c;
+                }
+            }
+        }
+        *dst = if best_c == usize::MAX { 0 } else { best_c };
+    }
+    Ok(())
+}
+
 fn build_super_index(
     kernel: &VectorKernel,
     centers: &[f32],
@@ -1445,12 +1454,31 @@ fn build_super_index(
     let super_k = (k as f64).sqrt().ceil() as usize;
     let super_centers =
         train_centers_hierarchical_flat(kernel, centers, super_k, 8, parallelism, check)?;
-    let actual_super_k = super_centers.len() / dim;
     let use_f32 = clustering::safe_for_f32_pair(
         kernel,
         max_abs_finite(centers),
         max_abs_finite(&super_centers),
     );
+    let mut super_children = dispatch_clustering_metric!(kernel, use_f32, |dist| {
+        assign_super_children_with(dim, centers, &super_centers, check, dist)?
+    });
+    for list in &mut super_children {
+        if list.is_empty() {
+            list.push(0);
+        }
+    }
+    Ok((super_centers, super_children))
+}
+
+fn assign_super_children_with<S: DistScalar>(
+    dim: usize,
+    centers: &[f32],
+    super_centers: &[f32],
+    check: &(dyn Fn() -> Result<()> + Sync),
+    dist: impl Fn(&[f32], &[f32]) -> S,
+) -> Result<Vec<Vec<u32>>> {
+    let k = centers.len() / dim;
+    let actual_super_k = super_centers.len() / dim;
     let mut super_children = vec![Vec::new(); actual_super_k];
     for idx in 0..k {
         if idx.is_multiple_of(256) {
@@ -1458,16 +1486,12 @@ fn build_super_index(
         }
         let c = &centers[idx * dim..(idx + 1) * dim];
         // Assign each coarse center to its 3 nearest super-centers to mitigate Voronoi boundary loss.
-        let mut best = [(f64::INFINITY, usize::MAX); 3];
+        let mut best = [(S::INFINITY, usize::MAX); 3];
         for sc_idx in 0..actual_super_k {
             let sc = &super_centers[sc_idx * dim..(sc_idx + 1) * dim];
-            let d = if use_f32 {
-                f64::from(clustering::placement_distance_f32(kernel, c, sc))
-            } else {
-                kernel.placement_distance_f64(c, sc)
-            };
-            if compare_finite(d, best[2].0).is_lt() {
-                let pos = best.partition_point(|&(bd, _)| compare_finite(bd, d).is_le());
+            let d = dist(c, sc);
+            if d.cmp_finite(best[2].0).is_lt() {
+                let pos = best.partition_point(|&(bd, _)| bd.cmp_finite(d).is_le());
                 if pos < 3 {
                     best.copy_within(pos..2, pos + 1);
                     best[pos] = (d, sc_idx);
@@ -1480,12 +1504,7 @@ fn build_super_index(
             }
         }
     }
-    for list in &mut super_children {
-        if list.is_empty() {
-            list.push(0);
-        }
-    }
-    Ok((super_centers, super_children))
+    Ok(super_children)
 }
 
 struct HeavyCandidate<T> {
@@ -2156,5 +2175,80 @@ mod tests {
                 "Coarse profile must avoid singletons for {metric:?}, got {trained_counts:?}"
             );
         }
+    }
+
+    #[test]
+    fn super_lloyd_and_super_index_use_exact_f64_when_magnitudes_exceed_f32_range() {
+        let dim = 4;
+        let kernel = VectorKernel::new(dim, Metric::L2, [0x42; 32]).unwrap();
+        // Two super-buckets with 2 centers each at `1e19` scale (forces `!use_f32`).
+        let super_centers: Vec<f32> = vec![
+            1.0e19, 0.0, 0.0, 0.0, // bucket 0
+            -1.0e19, 0.0, 0.0, 0.0, // bucket 1
+        ];
+        let bucket_ranges = vec![0..2, 2..4];
+        let mut flat_centers: Vec<f32> = vec![
+            1.0e19, 1.0e18, 0.0, 0.0, // center 0 (bucket 0)
+            1.0e19, -1.0e18, 0.0, 0.0, // center 1 (bucket 0)
+            -1.0e19, 1.0e18, 0.0, 0.0, // center 2 (bucket 1)
+            -1.0e19, -1.0e18, 0.0, 0.0, // center 3 (bucket 1)
+        ];
+        // One cluster per center, 8 points each -> 32+ rows to exercise strip tiling too.
+        let mut flat_vecs = Vec::new();
+        for c in 0..4 {
+            let base = &flat_centers[c * dim..(c + 1) * dim];
+            for j in 0..9 {
+                let jitter = (j as f32 - 4.0) * 1.0e16;
+                flat_vecs.extend_from_slice(&[base[0], base[1] + jitter, base[2], base[3]]);
+            }
+        }
+        let vecs_max_abs = max_abs_finite(&flat_vecs);
+        assert!(!clustering::safe_for_f32_pair(
+            &kernel,
+            vecs_max_abs,
+            max_abs_finite(&super_centers)
+        ));
+
+        let mut centers_par = flat_centers.clone();
+        run_super_lloyd_passes_flat(
+            &kernel,
+            &flat_vecs,
+            vecs_max_abs,
+            &super_centers,
+            &bucket_ranges,
+            &mut flat_centers,
+            2,
+            1,
+            &|| Ok(()),
+        )
+        .unwrap();
+        run_super_lloyd_passes_flat(
+            &kernel,
+            &flat_vecs,
+            vecs_max_abs,
+            &super_centers,
+            &bucket_ranges,
+            &mut centers_par,
+            2,
+            2,
+            &|| Ok(()),
+        )
+        .unwrap();
+        assert!(flat_centers.iter().all(|v| v.is_finite()));
+        assert!(
+            flat_centers
+                .iter()
+                .zip(&centers_par)
+                .all(|(a, b)| a.to_bits() == b.to_bits())
+        );
+
+        // Verify `assign_super_children_with` directly on the exact `f64` path too.
+        let children =
+            assign_super_children_with(dim, &flat_centers, &super_centers, &|| Ok(()), |a, b| {
+                kernel.placement_distance_f64(a, b)
+            })
+            .unwrap();
+        assert_eq!(children.len(), 2);
+        assert!(children.iter().all(|list| list.len() == 4));
     }
 }
