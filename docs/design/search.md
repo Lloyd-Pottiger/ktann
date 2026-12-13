@@ -161,8 +161,8 @@ contiguously, and the factors and per-entry weighted set-bit counts
 `sum_p (2^p * ones_p)` become per-block columns; the persistent per-entry code
 is unchanged. Kernels accumulate `sum(u_i * c_i) - 128 * weighted_ones` over
 `u = a + 128` via Horner accumulation across bit-planes (`MSB` to `LSB`):
-AVX-512BW and AVX2 split `u = 16 h + l` and look up per-nibble 16-entry tables
-of `sum(l)` and `sum(h)` with `vpshufb`, widening to exact `u16` and `u32`
+AVX-512BW, AVX2, and ARM64 NEON split `u = 16 h + l` and look up per-nibble 16-entry tables
+of `sum(l)` and `sum(h)` with `vpshufb` / `vqtbl1q_u8`, widening to exact `u16` and `u32`
 sums; the portable kernel uses byte-plane popcounts. Every kernel returns the
 same integers, and the bound arithmetic is the same element-wise `f64` code
 (no FMA, fixed reduction order) compiled with the selected kernel's target
@@ -250,7 +250,7 @@ End-to-end search critical path (`src/runtime/search.rs` -> `src/search/plan.rs`
      anti-starvation re-evaluates before draining one subtree), while `visit_beam`
      sub-batches charge unfiltered (`MatchAll`) trees full credit and filtered
      leaves the sub-batch-start observed credit-per-leaf (capped at
-     `BODY_PREFETCH_BATCH = 256` leaves per wave, with `1_024` assumed on
+     `BODY_PREFETCH_BATCH = 512` leaves per wave, with `1_024` assumed on
      Wave 1) so cold body scans run in O(1) lockstep `batch_scan` waves
      independently of cache warmth.
 5. **Candidate Screening**: Decode/validate visited leaf bodies, evaluate exact
@@ -306,9 +306,9 @@ completely state-blind and coalesces multi-tree roots into the ordinary
 metadata/body batching path while preserving deterministic visit order.
 
 Cache body misses load via unified `scan_bodies_lockstep`: up to
-`BODY_PREFETCH_BATCH = 256` misses per wave (soft byte cap
-`BODY_PREFETCH_MAX_BYTES = 32 MiB`) issue `batch_scan_raw_validated` in lockstep
-across continuation pages (`BODY_SCAN_LIMITS`: 2,048 items / 1 MiB per leg, so a whole default-capacity leaf is one page),
+`BODY_PREFETCH_BATCH = 512` misses per wave (soft byte cap
+`BODY_PREFETCH_MAX_BYTES = 64 MiB`) issue `batch_scan_raw_validated` in lockstep
+across continuation pages (`BODY_SCAN_LIMITS`: 8,192 items / 4 MiB per leg, so both default-capacity leaves and 4,096-child 768D internal partitions load in one page),
 validating complete body counts before batch-installing into `PartitionCache`.
 CPU work scheduling (`CoopBudget` yielding) is governed by
 [Runtime ownership](runtime-operations.md#1-runtime-ownership).
@@ -350,10 +350,10 @@ among the rank `M = min(max(16, k + ceil(k / 4)), 65_536)` nearest:
   ascending `(optimistic bound, Record ID)` order, in chunks reordered by
   Record ID for KV locality (the first `min(record_load_batch, max(5 * k, 32))`,
   later ones starting at `max(2 * k, 32)` and doubling up to
-  `record_load_batch`),
-  stopping before a chunk whose smallest optimistic bound exceeds the `k`-th
-  exact ranking so far; `exact_rerank_candidates` counts the evaluated
-  candidates.
+  `record_load_batch`); before each follow-up chunk, remaining candidates whose
+  optimistic bound exceeds the `k`-th exact ranking so far are truncated in RAM
+  via `partition_point`, stopping once none remain; `exact_rerank_candidates`
+  counts the evaluated candidates.
 - **Provenance & exact reranking (`exact_rerank_validated`)**: Certified
   `LeafCandidate`s retain only Record ID, optimistic bound, and their leaf's
   `(tree_index, partition_key, cache_epoch)` provenance (`LeafRef`), never

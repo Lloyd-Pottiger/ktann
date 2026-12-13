@@ -1445,3 +1445,87 @@ fn leaf_center_cache_serves_hits_falls_back_to_leaf_bodies_respects_bounds_and_e
     assert!(small.leaf_center_bytes() <= 2048);
     small.assert_invariants();
 }
+
+/// A cold 768D `InternalBody` exceeding both 2 MiB wire bytes and 2,048 items
+/// loads in a single `batch_scan` page under `BODY_SCAN_LIMITS` without 1 MiB
+/// lockstep continuation stalls.
+#[tokio::test]
+async fn large_cold_internal_body_loads_in_one_scan_page() {
+    let manifest = test_manifest(
+        7,
+        IndexConfig::new(768, Metric::L2).expect("768D config"),
+        [7; 32],
+    );
+    let codec = ValueCodec::for_index(&manifest);
+    let tree = tree_key();
+    let count = 3_000_usize;
+    let centroid = PartitionCentroid::new(&vec![0.25_f32; 768]).expect("centroid");
+    let raw_value = codec
+        .encode(&PersistentValue::ChildEntry(ChildEntry::from_centroid(
+            centroid.clone(),
+        )))
+        .expect("encode child entry");
+    let mut data = BTreeMap::new();
+    let mut digest = 0_u128;
+    let mut wire_bytes = 0_usize;
+    for idx in 0..count {
+        let child = pk(100 + idx as u64);
+        let key = keys::child_entry_key(manifest.logical_index_id(), &tree, pk(1), child);
+        wire_bytes += key.len() + raw_value.len();
+        data.insert(key, raw_value.clone());
+        digest = digest.wrapping_add(crate::storage::values::child_code_digest_u128(
+            child,
+            centroid.code().code_ref(),
+            centroid.dispersion(),
+        ));
+    }
+    assert!(
+        wire_bytes > 2 * 1024 * 1024,
+        "fixture must exceed 2 MiB wire bytes (got {wire_bytes})"
+    );
+
+    let header = PartitionHeader::new_internal(
+        2,
+        count as u32,
+        1,
+        None,
+        PartitionTransition::Ready,
+        digest.to_be_bytes(),
+    )
+    .expect("internal header");
+    let scan = BodyScan::new(
+        &manifest,
+        &BodyRequest {
+            tree_key: &tree,
+            partition: pk(1),
+            header: &header,
+        },
+        None,
+    )
+    .expect("body scan");
+    let cache = PartitionCache::new(16 * 1024 * 1024);
+    let mut txn = ReadLogicalTxn::for_index(mock_txn(data), &manifest);
+    let loaded = load_bodies_lockstep(
+        &mut txn,
+        &manifest,
+        vec![scan],
+        Some(&cache),
+        BODY_SCAN_LIMITS,
+        &|| Ok(()),
+    )
+    .await
+    .expect("load large cold internal body");
+    let raw = txn.into_raw();
+    assert_eq!(loaded.len(), 1);
+    assert_eq!(
+        loaded[0]
+            .internal_body(header, 768)
+            .expect("internal body")
+            .len(),
+        count
+    );
+    assert_eq!(
+        raw.scans, 1,
+        "expected one single-page scan without 1 MiB or 2,048-item pagination stalls"
+    );
+}

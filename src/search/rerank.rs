@@ -79,11 +79,12 @@ impl ExactRerankOutcome {
 /// vector. Every load reads only `LogicalKey::Record` from `txn`'s one
 /// consistent snapshot in bounded batches.
 ///
-/// Candidates are reranked in chunks of that order, stopping before a chunk
-/// whose smallest optimistic bound exceeds the `k`-th exact ranking so far:
-/// no later candidate can then enter the top `k` (within the bounds'
-/// confidence). Each evaluated candidate is loaded exactly once and counted
-/// in `exact_rerank_candidates`.
+/// Candidates are reranked in chunks of that order. Before each follow-up
+/// chunk, remaining candidates whose optimistic bound exceeds the `k`-th exact
+/// ranking so far are truncated in RAM (no later candidate can enter the top
+/// `k` within the bounds' confidence), stopping once none remain. Each
+/// evaluated candidate is loaded exactly once and counted in
+/// `exact_rerank_candidates`.
 ///
 /// The stage fails closed. A missing `VectorRecord` or any malformed or
 /// noncanonical `VectorRecord` bytes (including trailing filter fields) are
@@ -141,10 +142,13 @@ pub(crate) async fn exact_rerank_validated<T: ReadOps>(
         while start < candidates.len() {
             check()?;
             if start > 0 {
-                if scored.len() >= k
-                    && candidates[start].optimistic() > kth_ranking(&mut kth_scratch, &scored, k)
-                {
-                    break;
+                if scored.len() >= k {
+                    let kth = kth_ranking(&mut kth_scratch, &scored, k);
+                    let remaining = candidates[start..].partition_point(|c| c.optimistic() <= kth);
+                    if remaining == 0 {
+                        break;
+                    }
+                    candidates.truncate(start + remaining);
                 }
                 coop.yield_now(check).await?;
             }
@@ -1068,5 +1072,66 @@ mod tests {
             .expect("zero-capacity rerank");
             assert_eq!(txn.into_raw().batch_sizes, vec![records.len()]);
         }
+    }
+
+    #[tokio::test]
+    async fn followup_wave_truncates_tail_candidates_pruned_by_kth_in_ram() {
+        let manifest = manifest(Metric::L2);
+        let k = 10;
+        let chunk1 = 5 * k; // 50
+        let survivors_after_chunk1 = 7;
+        let total = chunk1 + 40;
+        let records: Vec<TestRecord> = (0..total)
+            .map(|i| TestRecord {
+                id: format!("r{i:03}"),
+                vector: [QUERY[0] + i as f32, QUERY[1], QUERY[2]],
+                bucket: 0,
+                tag: None,
+                score: None,
+            })
+            .collect();
+        let data = record_data(&manifest, &records);
+        let expected = oracle_topk(Metric::L2, &records.iter().collect::<Vec<_>>(), k);
+        // True k-th squared L2 distance is `(k - 1)^2 = 81.0`.
+        // Give chunk1 + 7 candidates optimistic bounds `<= 81.0` and the rest
+        // `> 81.0` so Wave 2 must fetch only the 7 surviving candidates rather
+        // than a full `2 * k = 20` chunk.
+        let candidates: Vec<LeafCandidate> = records
+            .iter()
+            .enumerate()
+            .map(|(i, record)| {
+                let rough = if i < chunk1 + survivors_after_chunk1 {
+                    i as f64
+                } else {
+                    100.0 + i as f64
+                };
+                candidate(record, rough)
+            })
+            .collect();
+        let mut txn = ReadLogicalTxn::for_index(mock_txn(data), &manifest);
+        let kernel = MetricKernel::new(DIMENSION, Metric::L2).expect("valid kernel");
+        let mut coop = CoopBudget::new();
+        let outcome = exact_rerank_validated(
+            &mut txn,
+            &PartitionCache::new(0),
+            &[],
+            exact_query(kernel, &QUERY),
+            candidates,
+            k,
+            &mut coop,
+            &|| Ok(()),
+        )
+        .await
+        .expect("tail-pruned rerank succeeds");
+        assert_hits(&outcome, &expected);
+        assert_eq!(
+            txn.into_raw().batch_sizes,
+            vec![chunk1, survivors_after_chunk1],
+            "Wave 2 must truncate provably-pruned tail candidates before KV batch_get"
+        );
+        assert_eq!(
+            outcome.exact_rerank_candidates(),
+            (chunk1 + survivors_after_chunk1) as u32
+        );
     }
 }

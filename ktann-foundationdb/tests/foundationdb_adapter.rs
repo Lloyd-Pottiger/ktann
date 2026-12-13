@@ -175,7 +175,7 @@ impl BackendHarness for FoundationDbHarness {
 async fn check_scan_page_cap(backend: &FoundationDbBackend) {
     let mut seed = backend.begin_write().await.expect("begin scan cap seed");
     let value = Bytes::from(vec![5_u8; 90_000]);
-    for idx in 0_u8..12 {
+    for idx in 0_u8..47 {
         seed.put(Bytes::from(format!("cap/{idx:02}")), value.clone())
             .await
             .expect("seed cap key");
@@ -192,7 +192,7 @@ async fn check_scan_page_cap(backend: &FoundationDbBackend) {
             },
         )
         .await
-        .expect("medium scan fits in 1 MiB");
+        .expect("medium scan fits in 4 MiB");
     assert_eq!(medium_page.items().len(), 2);
     assert!(medium_page.is_terminal());
 
@@ -200,28 +200,28 @@ async fn check_scan_page_cap(backend: &FoundationDbBackend) {
         .scan(
             &range(b"cap/", b"cap0"),
             ScanLimits {
-                item_limit: 20,
+                item_limit: 50,
                 byte_limit: usize::MAX,
             },
         )
         .await
         .expect("adapter-capped scan");
-    assert_eq!(capped_page.items().len(), 11);
+    assert_eq!(capped_page.items().len(), 46);
     let next_start = capped_page.next_start().expect("adapter cursor");
-    assert_eq!(next_start.as_ref(), b"cap/10\x00");
+    assert_eq!(next_start.as_ref(), b"cap/45\x00");
 
     let tail_page = read
         .scan(
             &range(next_start.as_ref(), b"cap0"),
             ScanLimits {
-                item_limit: 20,
+                item_limit: 50,
                 byte_limit: usize::MAX,
             },
         )
         .await
         .expect("tail scan");
     assert_eq!(tail_page.items().len(), 1);
-    assert_eq!(tail_page.items()[0].key().as_ref(), b"cap/11");
+    assert_eq!(tail_page.items()[0].key().as_ref(), b"cap/46");
     assert!(tail_page.is_terminal());
 }
 

@@ -14,19 +14,19 @@
 //! `sum(a_i) = sum(u_i) - 128 * ones`:
 //! - The portable kernel is safe Rust over byte planes of `u`, whose
 //!   per-byte popcounts auto-vectorize (ARM64 NEON `cnt`).
-//! - The x86 kernels split `u_i = 16 h_i + l_i` and look up, per 4-dimension
-//!   nibble, 16-entry tables of `sum(l)` and `sum(h)` (each at most 60) with
-//!   `vpshufb`, summing bytes before widening to exact `u16` lanes that are
-//!   flushed to `u32` well before they could wrap.
+//! - The x86 and ARM64 NEON kernels split `u_i = 16 h_i + l_i` and look up,
+//!   per 4-dimension nibble, 16-entry tables of `sum(l)` and `sum(h)` (each at
+//!   most 60) with `vpshufb` / `vqtbl1q_u8`, summing bytes before widening to
+//!   exact `u16` lanes that are flushed to `u32` well before they could wrap.
 //!
 //! On `x86_64` and `aarch64` this module also holds runtime-dispatched SIMD
-//! kernels: the x86 AVX2 and AVX-512BW bit-sum kernels, the leaf-scan entry
-//! points compiled with those target features so the shared bound arithmetic
-//! vectorizes, and the AVX2 / AVX-512 VNNI / ARM64 NEON `sdot` centroid-code
-//! dots (single-vector and 4-way tiled batch). Bound and probe arithmetic is
-//! the same safe Rust on every path (IEEE element-wise operations, no FMA
-//! contraction, fixed reduction order), so results stay bit-identical to the
-//! portable kernel.
+//! kernels: the x86 AVX2 / AVX-512BW and ARM64 NEON bit-sum kernels, the
+//! leaf-scan entry points compiled with those target features so the shared
+//! bound arithmetic vectorizes, and the AVX2 / AVX-512 VNNI / ARM64 NEON
+//! `sdot` centroid-code dots (single-vector and 4-way tiled batch). Bound and
+//! probe arithmetic is the same safe Rust on every path (IEEE element-wise
+//! operations, no FMA contraction, fixed reduction order), so results stay
+//! bit-identical to the portable kernel.
 
 use super::CodeRef;
 use super::blocks::{BLOCK, SignBlock, UNIT_BYTES, UNIT_ROW_BYTES};
@@ -43,6 +43,9 @@ pub(super) struct DotKernel(Isa);
 enum Isa {
     /// Safe byte-plane popcounts for every target.
     Portable,
+    /// 128-bit ARM64 NEON `vqtbl1q_u8` table lookups.
+    #[cfg(target_arch = "aarch64")]
+    Neon,
     /// 256-bit `vpshufb` table lookups.
     #[cfg(target_arch = "x86_64")]
     Avx2,
@@ -55,6 +58,8 @@ impl Isa {
     /// Every kernel in ascending preference.
     const ALL: &[Self] = &[
         Self::Portable,
+        #[cfg(target_arch = "aarch64")]
+        Self::Neon,
         #[cfg(target_arch = "x86_64")]
         Self::Avx2,
         #[cfg(target_arch = "x86_64")]
@@ -65,6 +70,8 @@ impl Isa {
     fn is_supported(self) -> bool {
         match self {
             Self::Portable => true,
+            #[cfg(target_arch = "aarch64")]
+            Self::Neon => std::arch::is_aarch64_feature_detected!("neon"),
             #[cfg(target_arch = "x86_64")]
             Self::Avx2 => std::arch::is_x86_feature_detected!("avx2"),
             #[cfg(target_arch = "x86_64")]
@@ -104,8 +111,10 @@ impl DotKernel {
         debug_assert_eq!(query.len() % 64, 0);
         match self.0 {
             Isa::Portable => portable::byte_planes(query),
+            #[cfg(target_arch = "aarch64")]
+            Isa::Neon => lut::nibble_tables(query),
             #[cfg(target_arch = "x86_64")]
-            Isa::Avx2 | Isa::Avx512 => x86::nibble_tables(query),
+            Isa::Avx2 | Isa::Avx512 => lut::nibble_tables(query),
         }
     }
 
@@ -115,6 +124,9 @@ impl DotKernel {
     pub(super) fn block_sums(self, tables: &[u8], block: SignBlock<'_>) -> [i32; BLOCK] {
         match self.0 {
             Isa::Portable => portable::block_sums(tables, block),
+            // SAFETY: `detect` or `supported` confirmed NEON.
+            #[cfg(target_arch = "aarch64")]
+            Isa::Neon => unsafe { aarch64::block_sums_neon(tables, block) },
             // SAFETY: `detect` or `supported` confirmed the target features.
             #[cfg(target_arch = "x86_64")]
             Isa::Avx2 => unsafe { x86::block_sums_avx2(tables, block) },
@@ -138,6 +150,9 @@ impl DotKernel {
                 let sums = portable::block_sums(query.tables(), block);
                 score::block_bounds(query, probe, &sums, block.factors, block.bits, out);
             }
+            // SAFETY: `detect` or `supported` confirmed NEON.
+            #[cfg(target_arch = "aarch64")]
+            Isa::Neon => unsafe { aarch64::block_bounds_neon(query, probe, block, out) },
             // SAFETY: `detect` or `supported` confirmed the target features.
             #[cfg(target_arch = "x86_64")]
             Isa::Avx2 => unsafe { x86::block_bounds_avx2(query, probe, block, out) },
@@ -152,6 +167,8 @@ impl DotKernel {
     pub(super) fn probe(self, query: &RaBitQQuery, center: CodeRef<'_>) -> LeafProbe {
         match self.0 {
             Isa::Portable => score::probe(query, center),
+            #[cfg(target_arch = "aarch64")]
+            Isa::Neon => score::probe(query, center),
             // SAFETY: `detect` or `supported` confirmed the target features.
             #[cfg(target_arch = "x86_64")]
             Isa::Avx2 => unsafe { x86::probe_avx2(query, center) },
@@ -227,32 +244,15 @@ mod portable {
     }
 }
 
-/// x86 SIMD kernels; each requires its target features at runtime (callers
-/// must check) and reads only within `block.codes` and the query tables.
-#[cfg(target_arch = "x86_64")]
-mod x86 {
-    use std::arch::x86_64::{
-        __m256i, __m512i, _mm256_add_epi8, _mm256_add_epi16, _mm256_add_epi32, _mm256_and_si256,
-        _mm256_castsi256_si128, _mm256_cvtepu16_epi32, _mm256_extracti128_si256,
-        _mm256_loadu_si256, _mm256_permute2x128_si256, _mm256_set1_epi8, _mm256_setzero_si256,
-        _mm256_shuffle_epi8, _mm256_slli_epi16, _mm256_slli_epi32, _mm256_srli_epi16,
-        _mm256_storeu_si256, _mm256_sub_epi16, _mm256_sub_epi32, _mm256_unpackhi_epi32,
-        _mm256_unpacklo_epi32, _mm512_add_epi8, _mm512_add_epi16, _mm512_add_epi32,
-        _mm512_and_si512, _mm512_castsi512_si256, _mm512_cvtepu16_epi32, _mm512_extracti64x4_epi64,
-        _mm512_loadu_si512, _mm512_set1_epi8, _mm512_setzero_si512, _mm512_shuffle_epi8,
-        _mm512_slli_epi16, _mm512_srli_epi16, _mm512_sub_epi16,
-    };
-
-    use super::{BLOCK, BlockBounds, CodeRef, LeafProbe, RaBitQQuery, SignBlock, UNIT_BYTES};
-    use crate::search::rabitq::score;
+/// Shared 4-bit nibble lookup tables for x86 (`vpshufb`) and ARM64 NEON
+/// (`vqtbl1q_u8`) FastScan kernels.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+mod lut {
+    use super::{BLOCK, UNIT_BYTES, UNIT_ROW_BYTES};
 
     /// Table bytes per unit: `sum(l)` and `sum(h)` tables for the low- and
     /// high-nibble group of each of the unit's four row bytes.
-    const TABLE_UNIT_BYTES: usize = 4 * UNIT_BYTES;
-
-    /// Byte sums added per `u16` lane between flushes. Each step adds at most
-    /// `4 * 60 = 240` to a byte, so 256 steps stay below `u16::MAX`.
-    const STEPS_PER_FLUSH: usize = 256;
+    pub(super) const TABLE_UNIT_BYTES: usize = 4 * UNIT_BYTES;
 
     /// Builds per-unit nibble tables. For unit `u` and row byte `k`, the
     /// low-nibble group is `g = 8u + 2k` and the high-nibble group `g + 1`;
@@ -260,7 +260,7 @@ mod x86 {
     /// `k`), `[64, 128)` their `sum(h)` tables, and `[128, 256)` the same for
     /// the high-nibble groups, matching the 128-bit lanes of the block codes.
     pub(super) fn nibble_tables(query: &[i8]) -> Vec<u8> {
-        let units = query.len() / (8 * super::UNIT_ROW_BYTES);
+        let units = query.len() / (8 * UNIT_ROW_BYTES);
         let mut tables = vec![0_u8; units * TABLE_UNIT_BYTES];
         for (group, dims) in query.as_chunks::<4>().0.iter().enumerate() {
             let (unit, slot) = (group / 8, group % 8);
@@ -281,6 +281,195 @@ mod x86 {
         }
         tables
     }
+}
+
+/// ARM64 NEON FastScan kernels; each requires NEON at runtime (callers must
+/// check) and reads only within `block.codes` and the query tables.
+#[cfg(target_arch = "aarch64")]
+mod aarch64 {
+    use std::arch::aarch64::{
+        uint16x8_t, uint32x4_t, vaddq_u8, vaddq_u32, vaddw_high_u8, vaddw_u8, vandq_u8, vdupq_n_u8,
+        vdupq_n_u16, vdupq_n_u32, vget_low_u8, vget_low_u16, vld1q_u8, vld1q_u32, vmovl_high_u16,
+        vmovl_u16, vqtbl1q_u8, vreinterpretq_s32_u32, vshlq_n_u32, vshrq_n_u8, vst1q_s32,
+        vsubq_u32,
+    };
+
+    use super::lut::TABLE_UNIT_BYTES;
+    use super::{BLOCK, BlockBounds, LeafProbe, RaBitQQuery, SignBlock, UNIT_BYTES};
+    use crate::search::rabitq::score;
+
+    /// Units summed in `u16` lanes between `u32` flushes. Each unit holds 4 row
+    /// bytes (8 nibbles), adding at most `8 * 60 = 480` per entry, so 136 units
+    /// (`65,280`) stay strictly below `u16::MAX`.
+    const UNITS_PER_FLUSH: usize = 136;
+
+    /// Folds one flush of `u16` accumulators (`low_lo/low_hi` for entries
+    /// `0..8`/`8..16` low nibble sums, `high_lo/high_hi` for high nibble sums)
+    /// into `u32` totals `total += low + 16 * high`.
+    #[inline]
+    #[target_feature(enable = "neon")]
+    fn fold_u16(
+        total: &mut [uint32x4_t; 4],
+        low_lo: uint16x8_t,
+        low_hi: uint16x8_t,
+        high_lo: uint16x8_t,
+        high_hi: uint16x8_t,
+    ) {
+        let combine = |acc: uint32x4_t, lo: uint32x4_t, hi: uint32x4_t| {
+            vaddq_u32(acc, vaddq_u32(lo, vshlq_n_u32::<4>(hi)))
+        };
+        total[0] = combine(
+            total[0],
+            vmovl_u16(vget_low_u16(low_lo)),
+            vmovl_u16(vget_low_u16(high_lo)),
+        );
+        total[1] = combine(total[1], vmovl_high_u16(low_lo), vmovl_high_u16(high_lo));
+        total[2] = combine(
+            total[2],
+            vmovl_u16(vget_low_u16(low_hi)),
+            vmovl_u16(vget_low_u16(high_hi)),
+        );
+        total[3] = combine(total[3], vmovl_high_u16(low_hi), vmovl_high_u16(high_hi));
+    }
+
+    /// # Safety
+    ///
+    /// The CPU must support ARM64 NEON. Sums are exact when `tables` come from
+    /// [`super::lut::nibble_tables`] for the block's padded dimension; reads
+    /// stay within both slices for any lengths.
+    #[target_feature(enable = "neon")]
+    pub(super) unsafe fn block_sums_neon(tables: &[u8], block: SignBlock<'_>) -> [i32; BLOCK] {
+        let bits = usize::from(block.bits);
+        let plane_bytes = block.codes.len() / bits;
+        debug_assert_eq!(tables.len(), 4 * plane_bytes);
+        let units = (plane_bytes / UNIT_BYTES).min(tables.len() / TABLE_UNIT_BYTES);
+        let tables_ptr = tables.as_ptr();
+        let nibble = vdupq_n_u8(0x0f);
+        let zero16 = vdupq_n_u16(0);
+        let zero32 = vdupq_n_u32(0);
+        let mut grand = [zero32; 4];
+
+        for bit_plane in (0..bits).rev() {
+            // SAFETY: `bit_plane < bits` and `bits * plane_bytes <= block.codes.len()`.
+            let codes = unsafe { block.codes.as_ptr().add(bit_plane * plane_bytes) };
+            let mut total = [zero32; 4];
+            for first in (0..units).step_by(UNITS_PER_FLUSH) {
+                let (mut low_lo, mut low_hi, mut high_lo, mut high_hi) =
+                    (zero16, zero16, zero16, zero16);
+                for unit in first..(first + UNITS_PER_FLUSH).min(units) {
+                    let code_base = unit * UNIT_BYTES;
+                    let table_base = unit * TABLE_UNIT_BYTES;
+                    // Accumulate pairs of row bytes in `u8` (max `4 * 60 = 240 <= 255`)
+                    // before widening into `u16` accumulators.
+                    let mut pair_l = [vdupq_n_u8(0); 2];
+                    let mut pair_h = [vdupq_n_u8(0); 2];
+                    for half in 0..2 {
+                        let k0 = half * 2;
+                        let k1 = k0 + 1;
+                        // SAFETY: `unit < units` bounds every `code_base + k * 16`
+                        // within `plane_bytes` and every `table_base + offset`
+                        // within `tables.len()`.
+                        let (c0, tl0, th0, tl0_hi, th0_hi, c1, tl1, th1, tl1_hi, th1_hi) = unsafe {
+                            let c0 = vld1q_u8(codes.add(code_base + k0 * BLOCK));
+                            let t0 = tables_ptr.add(table_base + k0 * BLOCK);
+                            let c1 = vld1q_u8(codes.add(code_base + k1 * BLOCK));
+                            let t1 = tables_ptr.add(table_base + k1 * BLOCK);
+                            (
+                                c0,
+                                vld1q_u8(t0),
+                                vld1q_u8(t0.add(64)),
+                                vld1q_u8(t0.add(128)),
+                                vld1q_u8(t0.add(192)),
+                                c1,
+                                vld1q_u8(t1),
+                                vld1q_u8(t1.add(64)),
+                                vld1q_u8(t1.add(128)),
+                                vld1q_u8(t1.add(192)),
+                            )
+                        };
+                        let lo0 = vandq_u8(c0, nibble);
+                        let hi0 = vshrq_n_u8::<4>(c0);
+                        let lo1 = vandq_u8(c1, nibble);
+                        let hi1 = vshrq_n_u8::<4>(c1);
+                        pair_l[half] = vaddq_u8(
+                            vaddq_u8(vqtbl1q_u8(tl0, lo0), vqtbl1q_u8(tl0_hi, hi0)),
+                            vaddq_u8(vqtbl1q_u8(tl1, lo1), vqtbl1q_u8(tl1_hi, hi1)),
+                        );
+                        pair_h[half] = vaddq_u8(
+                            vaddq_u8(vqtbl1q_u8(th0, lo0), vqtbl1q_u8(th0_hi, hi0)),
+                            vaddq_u8(vqtbl1q_u8(th1, lo1), vqtbl1q_u8(th1_hi, hi1)),
+                        );
+                    }
+                    low_lo = vaddw_u8(low_lo, vget_low_u8(pair_l[0]));
+                    low_lo = vaddw_u8(low_lo, vget_low_u8(pair_l[1]));
+                    low_hi = vaddw_high_u8(low_hi, pair_l[0]);
+                    low_hi = vaddw_high_u8(low_hi, pair_l[1]);
+                    high_lo = vaddw_u8(high_lo, vget_low_u8(pair_h[0]));
+                    high_lo = vaddw_u8(high_lo, vget_low_u8(pair_h[1]));
+                    high_hi = vaddw_high_u8(high_hi, pair_h[0]);
+                    high_hi = vaddw_high_u8(high_hi, pair_h[1]);
+                }
+                fold_u16(&mut total, low_lo, low_hi, high_lo, high_hi);
+            }
+            for (g, t) in grand.iter_mut().zip(total) {
+                *g = vaddq_u32(vshlq_n_u32::<1>(*g), t);
+            }
+        }
+
+        let mut sums = [0_i32; BLOCK];
+        for (i, &g) in grand.iter().enumerate() {
+            // SAFETY: `i < 4` keeps 4-element `u32`/`i32` vector loads and
+            // stores inside the 16-element `ones` and `sums` arrays.
+            unsafe {
+                let ones = vld1q_u32(block.factors.ones.as_ptr().add(4 * i));
+                let diff = vsubq_u32(g, vshlq_n_u32::<7>(ones));
+                vst1q_s32(sums.as_mut_ptr().add(4 * i), vreinterpretq_s32_u32(diff));
+            }
+        }
+        sums
+    }
+
+    /// Leaf-scan entry point compiled with ARM64 NEON.
+    ///
+    /// # Safety
+    ///
+    /// The CPU must support ARM64 NEON.
+    #[target_feature(enable = "neon")]
+    pub(super) unsafe fn block_bounds_neon(
+        query: &RaBitQQuery,
+        probe: LeafProbe,
+        block: SignBlock<'_>,
+        out: &mut BlockBounds,
+    ) {
+        // SAFETY: this function's contract.
+        let sums = unsafe { block_sums_neon(query.tables(), block) };
+        score::block_bounds(query, probe, &sums, block.factors, block.bits, out);
+    }
+}
+
+/// x86 SIMD kernels; each requires its target features at runtime (callers
+/// must check) and reads only within `block.codes` and the query tables.
+#[cfg(target_arch = "x86_64")]
+mod x86 {
+    use std::arch::x86_64::{
+        __m256i, __m512i, _mm256_add_epi8, _mm256_add_epi16, _mm256_add_epi32, _mm256_and_si256,
+        _mm256_castsi256_si128, _mm256_cvtepu16_epi32, _mm256_extracti128_si256,
+        _mm256_loadu_si256, _mm256_permute2x128_si256, _mm256_set1_epi8, _mm256_setzero_si256,
+        _mm256_shuffle_epi8, _mm256_slli_epi16, _mm256_slli_epi32, _mm256_srli_epi16,
+        _mm256_storeu_si256, _mm256_sub_epi16, _mm256_sub_epi32, _mm256_unpackhi_epi32,
+        _mm256_unpacklo_epi32, _mm512_add_epi8, _mm512_add_epi16, _mm512_add_epi32,
+        _mm512_and_si512, _mm512_castsi512_si256, _mm512_cvtepu16_epi32, _mm512_extracti64x4_epi64,
+        _mm512_loadu_si512, _mm512_set1_epi8, _mm512_setzero_si512, _mm512_shuffle_epi8,
+        _mm512_slli_epi16, _mm512_srli_epi16, _mm512_sub_epi16,
+    };
+
+    use super::lut::TABLE_UNIT_BYTES;
+    use super::{BLOCK, BlockBounds, CodeRef, LeafProbe, RaBitQQuery, SignBlock, UNIT_BYTES};
+    use crate::search::rabitq::score;
+
+    /// Byte sums added per `u16` lane between flushes. Each step adds at most
+    /// `4 * 60 = 240` to a byte, so 256 steps stay below `u16::MAX`.
+    const STEPS_PER_FLUSH: usize = 256;
 
     /// Folds one flush of `u16` byte-pair accumulators of a 256-bit register
     /// into `u32` totals. `even` holds `sum(byte 2i) + 256 * sum(byte 2i + 1)`
@@ -361,7 +550,7 @@ mod x86 {
     /// # Safety
     ///
     /// The CPU must support AVX2. Sums are exact when `tables` come from
-    /// [`nibble_tables`] for the block's padded dimension; reads stay within
+    /// [`super::lut::nibble_tables`] for the block's padded dimension; reads stay within
     /// both slices for any lengths.
     #[target_feature(enable = "avx2")]
     pub(super) unsafe fn block_sums_avx2(tables: &[u8], block: SignBlock<'_>) -> [i32; BLOCK] {
@@ -433,7 +622,7 @@ mod x86 {
     /// # Safety
     ///
     /// The CPU must support AVX-512F and AVX-512BW. Sums are exact when
-    /// `tables` come from [`nibble_tables`] for the block's padded dimension
+    /// `tables` come from [`super::lut::nibble_tables`] for the block's padded dimension
     /// (always a whole number of unit pairs); reads stay within both slices
     /// for any lengths.
     #[target_feature(enable = "avx512f,avx512bw")]
