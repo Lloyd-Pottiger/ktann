@@ -36,7 +36,8 @@ true` validates base-vector identity, capacities, refinement, and sample size,
 while allowing independent `--query-offset` / `--query-vectors`, cache
 capacities, concurrency, and beam sweeps. Compare
 `routing_setup.leaf_layout_sha256` (supports one Tree Key and up to `262,144`
-allocated Header slots) to verify identical leaf layouts across runs.
+reachable partitions, independent of Partition Key gaps) to verify identical
+leaf layouts across runs.
 
 | Field | Default | Meaning |
 | --- | ---: | --- |
