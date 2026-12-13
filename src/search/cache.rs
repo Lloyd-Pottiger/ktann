@@ -10,7 +10,7 @@
 //!
 //! An entry is reusable only when its kind and epoch match the snapshot Header.
 //! Older cached epochs are reported as stale misses under the shard read lock
-//! and superseded naturally by installation or S3-FIFO eviction; a stale
+//! and superseded naturally by installation or 2-bit Clock eviction; a stale
 //! internal body is also returned so the caller can advance it through its
 //! `ChildDelta` window. Newer epochs survive historical reads. Misses load and
 //! validate complete bodies in the same transaction. Corrupt bodies are never
@@ -21,6 +21,7 @@
 //! internal bodies; write transactions must never publish read-your-writes
 //! bodies (ADR 0023).
 
+mod clock;
 pub(crate) mod graph;
 mod internal;
 mod leaf;

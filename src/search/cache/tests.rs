@@ -1273,16 +1273,11 @@ fn one_hit_record_churn_preserves_leaves_avoids_write_locks_and_bounds_metadata(
     let hit = cache.lookup_record_batch(index(), &[(&tree, pk(1), &hot_id, 1)]);
     assert_eq!(hit[0].as_deref(), Some(vec_data.as_ref()));
 
-    // Ghost history stays strictly bounded (Record never enters Small/ghost_set)
-    // and arena compaction keeps vacant slots bounded.
-    let (live, arena, ghost) = cache.arena_and_ghost_stats();
+    // Dense slot tables keep spare capacity strictly bounded under Record churn.
+    let (live, slot_cap) = cache.slot_capacity_stats();
     assert!(
-        ghost <= NUM_SHARDS * 64 + (leaf_count as usize) * 2,
-        "ghost_set inflated to {ghost} entries under Record churn"
-    );
-    assert!(
-        arena <= live * 2 + NUM_SHARDS * 256,
-        "arena ({arena}) grew unbounded relative to live slots ({live})"
+        slot_cap <= live * 4 + NUM_SHARDS * 256,
+        "slot capacity ({slot_cap}) grew unbounded relative to live slots ({live})"
     );
     cache.assert_invariants();
 
@@ -1312,4 +1307,74 @@ fn one_hit_record_churn_preserves_leaves_avoids_write_locks_and_bounds_metadata(
         assert!(lookup(&tight, key(p, PartitionKind::Leaf).as_ref(), 1).is_some());
     }
     tight.assert_invariants();
+}
+
+#[test]
+fn has_leaf_batch_probes_presence_without_metrics_or_cross_tier_leakage() {
+    let tree = tree_key();
+    let cache = PartitionCache::new(1 << 20);
+    let vec_data: Arc<[f32]> = Arc::from([1.0_f32; 8]);
+    cache.install(key(1, PartitionKind::Leaf), cached_leaf_body(5, &[b"a"]));
+    cache.install(
+        key(2, PartitionKind::Internal),
+        cached_internal_body(5, &[10]),
+    );
+    cache.install_record_batch(vec![record_install(&tree, 3, b"r1", 5, &vec_data)]);
+
+    let recorder = DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    let present = metrics::with_local_recorder(&recorder, || {
+        cache.has_leaf_batch(
+            index(),
+            &[
+                (&tree, pk(1)),
+                (&tree, pk(2)),
+                (&tree, pk(3)),
+                (&tree, pk(4)),
+            ],
+        )
+    });
+    assert_eq!(present, vec![true, false, false, false]);
+    assert_eq!(
+        counter_sum(&snapshot_counters(&snapshotter), "ktann.cache.lookup", &[]),
+        0,
+        "has_leaf_batch must not emit cache lookup metrics"
+    );
+
+    let disabled = PartitionCache::new(0);
+    assert_eq!(
+        disabled.has_leaf_batch(index(), &[(&tree, pk(1)), (&tree, pk(2))]),
+        vec![false, false]
+    );
+    cache.assert_invariants();
+}
+
+#[test]
+fn internal_growth_evicts_records_then_leaves_before_internal() {
+    let tree = tree_key();
+    let vec_data: Arc<[f32]> = Arc::from([1.0_f32; 64]);
+    let rec_bytes = record_entry_bytes(0, 2, vec_data.len());
+    let leaf = cached_leaf_body(1, &[b"a", b"b", b"c", b"d"]);
+    let leaf_bytes = empty_tree_body_bytes(&leaf);
+    let internal = cached_internal_body(1, &[10, 11, 12, 13]);
+    let internal_bytes = empty_tree_body_bytes(&internal);
+
+    // Capacity holds 1 Internal + 2 Leaves + 4 Records.
+    let capacity = internal_bytes + leaf_bytes * 2 + rec_bytes * 4;
+    let cache = PartitionCache::new(capacity);
+    cache.install(key(1, PartitionKind::Internal), Arc::clone(&internal));
+    cache.install(key(10, PartitionKind::Leaf), Arc::clone(&leaf));
+    cache.install(key(11, PartitionKind::Leaf), Arc::clone(&leaf));
+    for i in 0..4_u8 {
+        cache.install_record_batch(vec![record_install(&tree, 10, &[b'r', i], 1, &vec_data)]);
+    }
+    cache.assert_invariants();
+
+    // Installing a second Internal body must reclaim Records and Leaves first,
+    // preserving the existing Internal body.
+    cache.install(key(2, PartitionKind::Internal), Arc::clone(&internal));
+    assert!(lookup(&cache, key(1, PartitionKind::Internal).as_ref(), 1).is_some());
+    assert!(lookup(&cache, key(2, PartitionKind::Internal).as_ref(), 1).is_some());
+    assert!(cache.total_bytes() <= capacity);
+    cache.assert_invariants();
 }
