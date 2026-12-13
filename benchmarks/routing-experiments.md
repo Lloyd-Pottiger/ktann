@@ -8,7 +8,7 @@ comparison rules, see the [benchmark guide](README.md).
 
 `ktann-bench run --routing-experiment JSON` holds the dataset and leaf layout
 fixed across query comparisons while using production Bulk Build (including
-Stage 3 intra-shard refinement). Indexes built by these runs still support
+intra-shard balanced Lloyd refinement). Indexes built by these runs still support
 online writes after publication; the frozen workload is an experimental control.
 
 Supported on `large` quality scenarios and `quality-routing-smoke`. JSON rejects
@@ -48,22 +48,20 @@ allocated Header slots) to verify identical leaf layouts across runs.
 ### Measurement semantics
 
 Reports record construction phases, process peak RSS, topology, and query
-latency/QPS/CPU. Routing counters record distances, per-level parent visits
-(`33+` aggregates levels above 32), tree-beam merge candidates, and per-parent
-compute/merge timing. Untimed `quality_diagnostics` run after all timed
-snapshots and record per-query true-neighbor leaf coverage, RaBitQ candidate
-coverage, rerank coverage, final recall, and `truth_leaves`.
-`summarize-routing` emits TSV rows for matched recall comparisons (without
-automatically declaring a winner).
+latency/QPS/CPU. Routing counters record exact internal routing distances.
+Untimed `quality_diagnostics` run after all timed snapshots and record per-query
+true-neighbor leaf coverage, rerank candidate coverage, final recall, and
+`truth_leaves`. `summarize-routing` emits TSV rows for matched recall
+comparisons (without automatically declaring a winner).
 
-## Mutable-tree update history (`ktann-mutable-graph`)
+## Mutable-tree update history (`ktann-mutable-tree`)
 
-`ktann-mutable-graph` exercises ordinary online writes and real background
+`ktann-mutable-tree` exercises ordinary online writes and real background
 split/merge maintenance on a bounded prefix of `sift-1m` or `cohere-1m`:
 
 ```sh
-KTANN_BENCH_DATASET_CACHE=/Users/lloyd/projects/ktann/.benchmark-data/vectordb_bench/dataset \
-  cargo run --release -p ktann-benchmarks --bin ktann-mutable-graph -- \
+KTANN_BENCH_DATASET_CACHE=.benchmark-data/vectordb_bench/dataset \
+  cargo run --release -p ktann-benchmarks --bin ktann-mutable-tree -- \
   sift-1m .benchmark-data/results/mutable-sift-65536 65536 8
 ```
 

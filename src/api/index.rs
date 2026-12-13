@@ -208,8 +208,8 @@ impl<B: Backend> Index<B> {
     /// before admission: the vector dimension must match,
     /// the Filter Predicate must be schema-correct, and the effective Search
     /// Budgets resolve from the Runtime defaults and the request overrides
-    /// within hard caps. Search derives the exact-rerank candidate pool
-    /// capacity from `k` (`min(max(16, k + ceil(k / 4)), 65_536)`). Manifest
+    /// within hard caps. Search derives an engine-owned exact-rerank candidate
+    /// pool capacity from `k` (see design `search.md` section 6). Manifest
     /// validation, Tree Key enumeration, traversal, filtering, Vector Record
     /// loading, and exact reranking then read from one consistent backend
     /// snapshot, while partition bodies and leaf validated record vectors are

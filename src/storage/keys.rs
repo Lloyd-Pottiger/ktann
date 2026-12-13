@@ -6,50 +6,8 @@
 //! values and no backend physical prefixes; adapters prepend their own bounded
 //! prefix and value codecs live in a sibling module.
 //!
-//! # Layout
-//!
-//! Every logical key begins with a one-byte scope tag:
-//!
-//! ```text
-//! [ scope: u8 ]
-//! ```
-//!
-//! `Namespace` scope (`0x00`) keys address the whole Backend Namespace:
-//!
-//! ```text
-//! [ 0x00 ][ 0x00 ]                       IndexIdAllocator
-//! [ 0x00 ][ 0x01 ][ name ]               IndexNameDirectory(name)
-//! ```
-//!
-//! `Index` scope (`0x01`) keys begin with a big-endian Logical Index ID, so one
-//! Logical Index owns one contiguous logical range for drop:
-//!
-//! ```text
-//! [ 0x01 ][ index_id: u64 BE ][ kind ][ ... ]
-//! ```
-//!
-//! The index-scoped `kind` byte selects the family:
-//! - `0x00` `Manifest`: index configuration and lifecycle.
-//! - `0x01` `RecordGroup`: one self-terminating Record ID followed by the
-//!   `Record`, `Location`, or `Payload` subkind, keeping all three values
-//!   adjacent by Record ID.
-//! - `0x02` `LeafCounter`: canonical Tree Key and big-endian Partition Key of
-//!   one leaf. Counters live in their own dense family, outside the partition
-//!   bodies, so the per-leaf point read on every search touches compact,
-//!   cache-resident blocks even when commutative adds leave operands across
-//!   LSM levels.
-//! - `0x03` `TreeManifest`: ends with the canonical Tree Key.
-//! - `0x04` `Partition`: canonical Tree Key, big-endian Partition Key, subkind
-//!   byte (`Header`, `LeafCenter`, `LeafEntry`, `ChildEntry`, `ChildDelta`),
-//!   and — only for `LeafEntry`, `ChildEntry`, and `ChildDelta`
-//!   — a terminal Record ID, child Partition Key, or cache epoch.
-//! - `0x05` `BuildState`: Bulk Build request identity, claimed epoch, writer
-//!   fence, Unit Plan binding, and failure state.
-//! - `0x06` `PartitionKeyAllocator`: index-scoped monotonic Partition Key
-//!   high-water mark.
-//! - `0x07` `MaintenanceHint`: `[bucket: u16 BE][tree_key][partition: u64 BE]`
-//!   identifying a partition with pending Structure Maintenance work, where
-//!   `bucket = xxh3_64(tree_key || partition_be) as u16`.
+//! See `docs/design/storage.md` section 5 for the authoritative logical
+//! keyspace byte layout, scope/kind/subkind tags, and ordering contract.
 //!
 //! # Fail closed
 //!
@@ -116,8 +74,7 @@ const SUB_HEADER: u8 = 0x00;
 const SUB_LEAF_CENTER: u8 = 0x03;
 const SUB_LEAF_ENTRY: u8 = 0x04;
 const SUB_CHILD_ENTRY: u8 = 0x05;
-// Subkinds `0x06` (`GraphDescriptor`), `0x07` (`GraphChunk`), and `0x08`
-// (`Centroid`) are retired and rejected fail-closed.
+// Unassigned partition subkinds fail closed as `Corruption`.
 const SUB_CHILD_DELTA: u8 = 0x0A;
 
 /// A storage-corruption error for a malformed or noncanonical decoded key.
@@ -138,7 +95,7 @@ pub enum LogicalKey {
     IndexNameDirectory(IndexName),
     /// The Index Manifest of one Logical Index.
     Manifest(LogicalIndexId),
-    /// Bulk Build request identity, epoch, writer fence, Unit Plan binding, and failure.
+    /// Bulk Build request identity, claimed epoch, Shard Map binding, and unit count.
     BuildState(LogicalIndexId),
     /// The index-scoped Partition Key allocator high-water mark.
     PartitionKeyAllocator(LogicalIndexId),
@@ -689,7 +646,7 @@ fn push_leaf_counter_suffix(bytes: &mut impl BufMut, tree_key: &TreeKey, partiti
 }
 
 /// Returns one `LeafCounter` key's exact encoded length.
-pub(crate) fn leaf_counter_key_len(tree_key: &TreeKey) -> usize {
+fn leaf_counter_key_len(tree_key: &TreeKey) -> usize {
     INDEX_PREFIX_BYTES + 1 + tree_key.as_bytes().len() + PARTITION_KEY_BYTES
 }
 
@@ -903,7 +860,7 @@ pub fn child_delta_key(
 
 /// Range containing every persisted `ChildDelta` key for one internal partition.
 #[must_use]
-pub fn child_delta_range(
+fn child_delta_range(
     index: LogicalIndexId,
     tree_key: &TreeKey,
     partition: PartitionKey,

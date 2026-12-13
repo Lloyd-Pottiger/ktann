@@ -131,11 +131,11 @@ impl Fixture {
         }
     }
 
-    fn graphless() -> Self {
+    fn new() -> Self {
         Self::with_manifest(default_manifest())
     }
 
-    fn graphless_with_max_internal(max_internal: u32) -> Self {
+    fn with_max_internal(max_internal: u32) -> Self {
         let base = default_manifest();
         let config = base
             .config()
@@ -148,7 +148,7 @@ impl Fixture {
         )
     }
 
-    fn graphless_with_leaf_bounds(min_leaf: u32, max_leaf: u32) -> Self {
+    fn with_leaf_bounds(min_leaf: u32, max_leaf: u32) -> Self {
         Self::with_manifest(manifest_with_leaf_bounds(min_leaf, max_leaf))
     }
 
@@ -504,7 +504,7 @@ impl<'a> Query<'a> {
 
 #[tokio::test]
 async fn mixed_depth_traversal_preserves_routing_budgets_and_admission() {
-    let mut f = Fixture::graphless();
+    let mut f = Fixture::new();
     let a = f.tree(0);
     let b = f.tree(1);
     f.header(&a, 1, 2, 1, PartitionState::Ready);
@@ -545,7 +545,7 @@ async fn mixed_depth_traversal_preserves_routing_budgets_and_admission() {
     // Working-resource admission at a mixed root frontier (tree A root leaf
     // before tree B root internal): leaf visits before the internal partition
     // trips `routing_working_bytes = 1`.
-    let mut mixed = Fixture::graphless();
+    let mut mixed = Fixture::new();
     let ma = mixed.tree(0);
     let mb = mixed.tree(1);
     mixed.header(&ma, 1, 1, 1, PartitionState::Ready);
@@ -607,7 +607,7 @@ async fn mixed_depth_traversal_preserves_routing_budgets_and_admission() {
 
 #[tokio::test]
 async fn traversal_reads_each_header_once_across_cache_modes() {
-    let mut f = Fixture::graphless();
+    let mut f = Fixture::new();
     let tree = f.tree(1);
     f.header(&tree, 1, 2, 2, PartitionState::Ready);
     f.child_leaf(&tree, 1, 2, "a", 1, 1.0);
@@ -642,9 +642,9 @@ async fn traversal_reads_each_header_once_across_cache_modes() {
 #[tokio::test]
 async fn metadata_batches_are_bounded_and_read_each_key_once() {
     let children = PARTITION_METADATA_BATCH as u32 + 6;
-    let pred_holder = Fixture::graphless().eq_x(1);
+    let pred_holder = Fixture::new().eq_x(1);
     for (level, pred) in [(2, None), (1, None), (1, Some(&pred_holder))] {
-        let mut f = Fixture::graphless_with_max_internal(64);
+        let mut f = Fixture::with_max_internal(64);
         let tree = f.tree(1);
         f.header(&tree, 1, level + 1, children, PartitionState::Ready);
         for partition in 2..u64::from(children) + 2 {
@@ -692,7 +692,7 @@ async fn metadata_batches_are_bounded_and_read_each_key_once() {
 async fn metadata_batch_respects_partition_budget_for_headers() {
     // Unfunded missing Header (levels 1 and 2) is never read until funded.
     for level in [1, 2] {
-        let mut f = Fixture::graphless();
+        let mut f = Fixture::new();
         let tree = f.tree(1);
         f.header(&tree, 1, level + 1, 3, PartitionState::Ready);
         for partition in 2..5 {
@@ -712,8 +712,8 @@ async fn metadata_batch_respects_partition_budget_for_headers() {
 
 #[tokio::test]
 async fn prefetched_root_header_and_empty_internal_skip_redundant_kv_reads() {
-    // Empty internal root skips its body scan on a graphless index.
-    let mut empty = Fixture::graphless();
+    // Empty internal root skips its body scan.
+    let mut empty = Fixture::new();
     let empty_tree = empty.tree(1);
     empty.header(&empty_tree, 1, 2, 0, PartitionState::Ready);
     let (out, raw) = empty.query(&[empty_tree], 8, LEAF_BEAM).run().await;
@@ -723,7 +723,7 @@ async fn prefetched_root_header_and_empty_internal_skip_redundant_kv_reads() {
     assert_eq!(raw.scans, 0);
 
     // Prefetched root Header avoids reading the root Header from KV (omitted from KV to prove it).
-    let mut f = Fixture::graphless();
+    let mut f = Fixture::new();
     let tree = f.tree(1);
     let root_digest = [(pk(2), [1.0_f32, 0.0]), (pk(3), [2.0_f32, 0.0])]
         .into_iter()
@@ -760,7 +760,7 @@ async fn prefetched_root_header_and_empty_internal_skip_redundant_kv_reads() {
 async fn multi_tree_root_batching_coalesces_scans_and_respects_draining_budget() {
     // 1. 16 Ready level-1 roots coalesce into one Header/LeafCounter batch_get
     //    and one body batch_scan.
-    let mut ready = Fixture::graphless();
+    let mut ready = Fixture::new();
     let ready_trees: Vec<_> = (1..=16_i64)
         .map(|t| {
             let tree = ready.tree(t);
@@ -780,7 +780,7 @@ async fn multi_tree_root_batching_coalesces_scans_and_respects_draining_budget()
 
     // 2. Funded root batching respects exact remaining budget without touching
     //    unfunded corrupt trailing trees.
-    let mut partial = Fixture::graphless();
+    let mut partial = Fixture::new();
     let (a, b, c) = (partial.tree(1), partial.tree(2), partial.tree(3));
     partial.header(&a, 1, 1, 1, PartitionState::Ready);
     partial.entry(&a, 1, "a1", 100, [1.0, 0.0]);
@@ -799,7 +799,7 @@ async fn multi_tree_root_batching_coalesces_scans_and_respects_draining_budget()
 async fn receiving_split_leaves_batch_counters_and_filter_exactly() {
     // 1. Beam batching: mixed ReceivingSplit, Ready, and non-root DrainingSplit
     //    leaves read only their LeafCounter in one batch, filtered or unfiltered.
-    let mut beam = Fixture::graphless();
+    let mut beam = Fixture::new();
     let tree = beam.tree(1);
     beam.header(&tree, 1, 2, 4, PartitionState::Ready);
     for (leaf, transition, dist) in [
@@ -851,7 +851,7 @@ async fn receiving_split_leaves_batch_counters_and_filter_exactly() {
 
     // 2. ReceivingSplit leaves evaluate exact predicates and cache their bodies
     //    identically to Ready leaves.
-    let mut filtered = Fixture::graphless();
+    let mut filtered = Fixture::new();
     let tree = filtered.tree(1);
     filtered.header(&tree, 1, 2, 2, PartitionState::Ready);
     for (leaf, rid, x, dist) in [(2_u64, "match", 100, 1.0), (3, "miss", 10, 2.0)] {
@@ -886,7 +886,7 @@ async fn receiving_split_leaves_batch_counters_and_filter_exactly() {
 
 #[tokio::test]
 async fn trees_advance_fairly_under_one_shared_budget() {
-    let mut f = Fixture::graphless();
+    let mut f = Fixture::new();
     let first = f.tree(1);
     f.header(&first, 1, 1, 2, PartitionState::Ready);
     f.entry(&first, 1, "a4", 0, [2.0, 0.0]);
@@ -913,7 +913,7 @@ async fn trees_advance_fairly_under_one_shared_budget() {
 
 #[tokio::test]
 async fn internal_distance_ties_break_to_the_smaller_partition_key() {
-    let mut f = Fixture::graphless();
+    let mut f = Fixture::new();
     let tree = f.tree(1);
     f.header(&tree, 1, 2, 2, PartitionState::Ready);
     for (leaf, rid, vector) in [(2, "p2", [1.0, 0.0]), (3, "p3", [2.0, 0.0])] {
@@ -936,7 +936,7 @@ async fn internal_distance_ties_break_to_the_smaller_partition_key() {
 
 #[tokio::test]
 async fn beam_selects_children_globally_and_prunes_without_exhaustion() {
-    let mut f = Fixture::graphless();
+    let mut f = Fixture::new();
     let tree = f.tree(1);
     f.header(&tree, 1, 3, 2, PartitionState::Ready);
     f.header(&tree, 2, 2, 4, PartitionState::Ready);
@@ -990,7 +990,7 @@ async fn beam_selects_children_globally_and_prunes_without_exhaustion() {
 
 #[tokio::test]
 async fn tied_entries_are_all_certified_for_exact_record_id_tie_breaking() {
-    let mut f = Fixture::graphless();
+    let mut f = Fixture::new();
     let tree = f.tree(1);
     f.header(&tree, 1, 1, 3, PartitionState::Ready);
     f.entry(&tree, 1, "b", 0, [1.0, 0.0]);
@@ -1021,7 +1021,7 @@ async fn corrupt_topology_headers_states_and_entries_fail_closed() {
         ("missing child Header", Some(2), None),
         ("child level mismatch", Some(2), Some(2)),
     ] {
-        let mut f = Fixture::graphless();
+        let mut f = Fixture::new();
         let tree = f.tree(1);
         if let Some(level) = root_level {
             f.header(&tree, 1, level, 1, PartitionState::Ready);
@@ -1043,7 +1043,7 @@ async fn corrupt_topology_headers_states_and_entries_fail_closed() {
 
     // Second incoming Child Entry for one non-root partition.
     {
-        let mut f = Fixture::graphless();
+        let mut f = Fixture::new();
         let tree = f.tree(1);
         f.header(&tree, 1, 3, 2, PartitionState::Ready);
         f.header(&tree, 2, 2, 1, PartitionState::Ready);
@@ -1057,14 +1057,14 @@ async fn corrupt_topology_headers_states_and_entries_fail_closed() {
 
     // Illegal root states (ReceivingSplit / Merging) and illegal parent_hint invariants.
     for state in [PartitionState::ReceivingSplit, PartitionState::Merging] {
-        let mut f = Fixture::graphless();
+        let mut f = Fixture::new();
         let tree = f.tree(1);
         f.header(&tree, 1, 1, 0, state);
         f.assert_corrupt(&[tree]).await;
     }
     // Root with non-zero parent_hint or non-root with zero parent_hint fails closed.
     {
-        let mut f = Fixture::graphless();
+        let mut f = Fixture::new();
         let tree = f.tree(1);
         f.upsert(
             keys::header_key(f.index(), &tree, pk(1)),
@@ -1075,7 +1075,7 @@ async fn corrupt_topology_headers_states_and_entries_fail_closed() {
         f.assert_corrupt(&[tree]).await;
     }
     {
-        let mut f = Fixture::graphless();
+        let mut f = Fixture::new();
         let tree = f.tree(1);
         f.header(&tree, 1, 2, 1, PartitionState::Ready);
         f.child(&tree, 1, 2, [0.0, 0.0]);
@@ -1090,7 +1090,7 @@ async fn corrupt_topology_headers_states_and_entries_fail_closed() {
 
     // Truncated Leaf Entry (unfiltered and filtered) and truncated Child Entry.
     {
-        let mut f = Fixture::graphless();
+        let mut f = Fixture::new();
         let tree = f.tree(1);
         f.header(&tree, 1, 1, 1, PartitionState::Ready);
         let mut value = encode(
@@ -1104,7 +1104,7 @@ async fn corrupt_topology_headers_states_and_entries_fail_closed() {
         let pred = f.eq_x(1);
         assert_corruption(f.query(&trees, 16, LEAF_BEAM).pred(&pred).outcome().await);
 
-        let mut cf = Fixture::graphless();
+        let mut cf = Fixture::new();
         let tree = cf.tree(1);
         cf.header(&tree, 1, 2, 1, PartitionState::Ready);
         let mut value = encode(
@@ -1119,7 +1119,7 @@ async fn corrupt_topology_headers_states_and_entries_fail_closed() {
 
 #[tokio::test]
 async fn duplicate_record_ids_across_leaves_are_corruption() {
-    let mut f = Fixture::graphless();
+    let mut f = Fixture::new();
     let first = f.tree(1);
     f.header(&first, 1, 1, 1, PartitionState::Ready);
     f.entry(&first, 1, "dup", 0, [1.0, 0.0]);
@@ -1136,7 +1136,7 @@ async fn duplicate_record_ids_across_leaves_are_corruption() {
 
 #[tokio::test]
 async fn unselected_duplicate_sibling_is_deferred_to_verify_while_selected_fails_closed() {
-    let mut f = Fixture::graphless();
+    let mut f = Fixture::new();
     let tree = f.tree(1);
     f.header(&tree, 1, 3, 2, PartitionState::Ready);
     f.header(&tree, 2, 2, 3, PartitionState::Ready);
@@ -1181,7 +1181,7 @@ async fn unselected_duplicate_sibling_is_deferred_to_verify_while_selected_fails
 #[tokio::test]
 async fn filtered_tree_allowances_are_independent_and_share_the_visit_budget() {
     for matching in [false, true] {
-        let mut f = Fixture::graphless();
+        let mut f = Fixture::new();
         let (a, b) = (f.tree(1), f.tree(2));
         f.header(&a, 1, 2, 2, PartitionState::Ready);
         for leaf in [2_u64, 3] {
@@ -1215,7 +1215,7 @@ async fn filtered_tree_allowances_are_independent_and_share_the_visit_budget() {
 
 #[tokio::test]
 async fn filtered_pending_growth_obeys_routing_working_bytes() {
-    let mut f = Fixture::graphless();
+    let mut f = Fixture::new();
     let tree = f.tree(1);
     f.header(&tree, 1, 2, 200, PartitionState::Ready);
     for child in 2..202 {
@@ -1237,7 +1237,7 @@ async fn filtered_pending_growth_obeys_routing_working_bytes() {
 async fn effective_leaves_allowance_refill_and_parent_resumption() {
     // 1. Filtered leaves without hits do not consume effective-leaf allowance.
     {
-        let mut f = Fixture::graphless();
+        let mut f = Fixture::new();
         let tree = f.tree(1);
         f.header(&tree, 1, 2, 3, PartitionState::Ready);
         for leaf in 2..=4_u64 {
@@ -1255,7 +1255,7 @@ async fn effective_leaves_allowance_refill_and_parent_resumption() {
     //    batches leaves 4 & 5 to satisfy remaining allowance and never visits
     //    leaf 6 even under generous visit budgets).
     {
-        let mut f = Fixture::graphless();
+        let mut f = Fixture::new();
         let tree = f.tree(1);
         f.header(&tree, 1, 2, 5, PartitionState::Ready);
         f.child_leaf(&tree, 1, 2, "r2", 0, 2.0);
@@ -1275,7 +1275,7 @@ async fn effective_leaves_allowance_refill_and_parent_resumption() {
     // 3. Parent resumption across branches discarded by ordinary beam=1, visit-limit exhaustion,
     //    and natural completion when all leaves are rejected at the exact visit limit.
     for matching in [true, false] {
-        let mut f = Fixture::graphless();
+        let mut f = Fixture::new();
         let tree = f.tree(1);
         f.header(&tree, 1, 3, 2, PartitionState::Ready);
         for (parent, leaf, dist, val) in
@@ -1313,7 +1313,7 @@ async fn effective_leaves_allowance_refill_and_parent_resumption() {
 async fn effective_leaves_wave_floor_anti_starvation_and_level_three_expansion() {
     // 1. Wave floor prevents geometric Zeno collapse on 50% selectivity (100 leaves, beam=40).
     {
-        let mut f = Fixture::graphless();
+        let mut f = Fixture::new();
         let tree = f.tree(1);
         f.header(&tree, 1, 2, 100, PartitionState::Ready);
         for i in 0..100_u64 {
@@ -1348,7 +1348,7 @@ async fn effective_leaves_wave_floor_anti_starvation_and_level_three_expansion()
 
     // 2. Anti-starvation: parent 3 (dist=2.5) expands before draining parent 2's 20 far misses.
     {
-        let mut f = Fixture::graphless();
+        let mut f = Fixture::new();
         let tree = f.tree(1);
         f.header(&tree, 1, 3, 2, PartitionState::Ready);
         f.child(&tree, 1, 2, [1.0, 0.0]);
@@ -1366,7 +1366,7 @@ async fn effective_leaves_wave_floor_anti_starvation_and_level_three_expansion()
     // 3. Generalized farther-than-parent expands level-3 ancestor B (dist=4.5) before scanning
     //    A1's dist-5+ leaves even when wasted=1 < leaf_beam=4 (drained_cap=false).
     {
-        let mut f = Fixture::graphless();
+        let mut f = Fixture::new();
         let tree = f.tree(1);
         f.header(&tree, 1, 4, 2, PartitionState::Ready);
         f.child(&tree, 1, 2, [1.0, 0.0]);
@@ -1400,7 +1400,7 @@ async fn may_match_refill_waves_batch_body_scans_in_constant_rounds_and_match_wa
     // leaves. Wave 1 visits 20 leaves; Wave 2 must scan the remaining ~21
     // filtered leaves in ONE lockstep body batch_scan rather than a geometric
     // tail, and warm vs cold results must be bit-identical.
-    let mut f = Fixture::graphless_with_leaf_bounds(64, 512);
+    let mut f = Fixture::with_leaf_bounds(64, 512);
     let tree = f.tree(1);
     let leaf_count = 60_u64;
     f.header(&tree, 1, 2, leaf_count as u32, PartitionState::Ready);
@@ -1460,7 +1460,7 @@ async fn receiving_split_single_entry_leaf_does_not_claim_full_leaf_credit() {
     // ~279/1024 credit even when its single entry matches. With beam=1,
     // traversal must not stop after the 1-entry split target and must continue
     // to the next matching Ready leaf.
-    let mut f = Fixture::graphless_with_leaf_bounds(64, 512);
+    let mut f = Fixture::with_leaf_bounds(64, 512);
     let tree = f.tree(1);
     f.header(&tree, 1, 2, 2, PartitionState::Ready);
 
@@ -1500,7 +1500,7 @@ async fn fractional_credit_anti_starvation_expands_sibling_branch_under_low_matc
     // at leaf_beam while sibling parent 3 remains unexpanded) waste 2980 >= 2048
     // and trigger anti-starvation on Wave 3 to expand sibling parent 3
     // (dist=20.0) well before draining parent 2's remaining 16 leaves.
-    let mut f = Fixture::graphless_with_leaf_bounds(64, 512);
+    let mut f = Fixture::with_leaf_bounds(64, 512);
     let tree = f.tree(1);
     f.header(&tree, 1, 3, 2, PartitionState::Ready);
 
@@ -1553,7 +1553,7 @@ async fn multi_tree_filtered_fanout_under_heterogeneous_selectivities_is_fair_an
     // Tree B has 1/64-matching leaves (~0.27 credit/leaf) and continues across
     // refill waves without being starved by Tree A or causing Tree A to
     // over-scan past beam=2.
-    let mut f = Fixture::graphless_with_leaf_bounds(64, 512);
+    let mut f = Fixture::with_leaf_bounds(64, 512);
     let (tree_a, tree_b) = (f.tree(1), f.tree(2));
 
     f.header(&tree_a, 1, 2, 6, PartitionState::Ready);
@@ -1629,7 +1629,7 @@ async fn multi_tree_filtered_fanout_under_heterogeneous_selectivities_is_fair_an
 
 #[tokio::test]
 async fn per_tree_predicates_apply_only_to_residual_trees() {
-    let mut f = Fixture::graphless();
+    let mut f = Fixture::new();
     let (a, b) = (f.tree(1), f.tree(2));
     // Tree A collapses to MatchAll (`None`); tree B carries a residual filter.
     f.header(&a, 1, 2, 1, PartitionState::Ready);
@@ -1752,7 +1752,7 @@ async fn filtered_leaf_scan_handles_nullable_64_row_chunk_boundaries() {
 
 #[tokio::test]
 async fn speculative_cold_leaf_fetch_pipelines_in_one_rtt_and_matches_warm_cache() {
-    let mut f = Fixture::graphless();
+    let mut f = Fixture::new();
     let tree = f.tree(1);
     // 2-level tree with 3 non-empty leaves + 1 empty draining leaf.
     f.header(&tree, 1, 2, 4, PartitionState::Ready);
@@ -1842,7 +1842,7 @@ async fn speculative_cold_leaf_fetch_pipelines_in_one_rtt_and_matches_warm_cache
 
 #[tokio::test]
 async fn traversal_tags_leaf_provenance_in_every_leaf_state() {
-    let mut f = Fixture::graphless();
+    let mut f = Fixture::new();
     let tree = f.tree(1);
     f.header(&tree, 1, 2, 2, PartitionState::Ready);
     f.child(&tree, 1, 2, [1.0, 0.0]);
@@ -1884,7 +1884,7 @@ async fn traversal_tags_leaf_provenance_in_every_leaf_state() {
 #[tokio::test]
 async fn three_level_fanout_aware_beam_and_small_effective_leaves_refill() {
     let build_fixture = |max_internal: u32, matching_from: u64| {
-        let mut f = Fixture::graphless_with_max_internal(max_internal);
+        let mut f = Fixture::with_max_internal(max_internal);
         let tree = f.tree(1);
         f.header(&tree, 1, 3, 40, PartitionState::Ready);
         for i in 1..=40_u64 {

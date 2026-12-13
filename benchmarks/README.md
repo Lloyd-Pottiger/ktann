@@ -13,7 +13,7 @@ comparisons. Results are empirical measurements, not an SLA.
 | `ktann-bench run --profile large` | Cohere 1M / SIFT1M recall versus query cost | Main evidence for ANN quality and routing decisions |
 | `ktann-bench run --profile diagnostic` | Fashion-MNIST high-dimensional queries and sustained admission saturation | On demand for relevant query or admission changes |
 | [`ktann-vdbbench-bridge`](vdbbench.md) | Bulk Build phase costs and VectorDBBench query/filter workloads | Construction changes and external benchmark comparisons |
-| [`ktann-mutable-graph`](routing-experiments.md#mutable-tree-update-history-ktann-mutable-graph) | Recall and resource costs after repeated updates, deletes, inserts, and maintenance | Changes to routing or maintenance |
+| [`ktann-mutable-tree`](routing-experiments.md#mutable-tree-update-history-ktann-mutable-tree) | Recall and resource costs after repeated updates, deletes, inserts, and maintenance | Changes to routing or maintenance |
 
 Frozen-layout routing sweeps are documented in
 [Routing experiments](routing-experiments.md). Keep exact-rerank budgets fixed
@@ -23,7 +23,7 @@ Note on workload focus: `SIFTsmall` provides a quick real-data lifecycle signal,
 `Fashion-MNIST` has only 20 queries in `diagnostic`, and the mixed 95/5 and hot
 50/50 workloads toggle one vector component on at most eight hot keys to measure
 transaction contention rather than sustained topology evolution (use
-`ktann-mutable-graph` for topology evolution).
+`ktann-mutable-tree` for topology evolution).
 
 ## Run
 
@@ -99,9 +99,9 @@ GitHub Actions.
 - **Concurrency, beams, & counts**: `--query-concurrency 1,4,16,4,1`,
   `--leaf-beam-size N`, `--measured-operations N`, and `--warmup-operations N`.
 - **Caches & IO**: `--partition-cache-bytes N` (`0` disables `PartitionCache`,
-  which caches decoded partition bodies and `Ready`-leaf
-  validated `Arc<[f32]>` record vectors, independently of RocksDB's block/row
-  cache and FoundationDB's server cache); `--rocksdb-block-cache-bytes N`
+  which caches decoded partition bodies, leaf validated `Arc<[f32]>` record
+  vectors, and immutable `LeafCenter`s, independently of RocksDB's block cache
+  and FoundationDB's server cache); `--rocksdb-block-cache-bytes N`
   (default `8 MiB`). Process `physical_read_bytes` and `physical_write_bytes`
   come from OS accounting (excluding separate FoundationDB server processes and
   OS page-cache hits).
@@ -126,8 +126,8 @@ waits, and Fixup drain counts.
 Steady-state timing excludes setup, import, oracle construction, warmup, and
 warmup drain. Search Budget limits distinguish defaults, overrides, and effective
 limits for `scanned_tree_keys` and `visited_partitions`; exact reranking is
-engine-sized (`min(max(16, k + ceil(k / 4)), 65,536)`) and reported
-observationally in `exact_rerank_candidates`.
+engine-sized ([Search](../docs/design/search.md#63-candidate-selection)) and
+reported observationally in `exact_rerank_candidates`.
 
 - **`quality_sweep`**: Construction spans import through the first converged
   audit. Compare actual operating points at equal or better recall (excluding
@@ -168,7 +168,7 @@ Default regression thresholds (overridable via
   split into `runner/construction.rs`, `runner/workload.rs`,
   `runner/lifecycle.rs`, and `runner/quality.rs`.
 - `src/bridge.rs` and `src/bridge/bulk.rs`: VectorDBBench Unix socket bridge.
-- `src/bin/mutable_graph.rs`: multi-round mutable tree lifecycle runner.
+- `src/bin/mutable_tree.rs`: multi-round mutable tree lifecycle runner.
 
 Keep setup, warmup, timed execution, resource sampling, maintenance waits, and
 verification in order so report comparability stays intact.

@@ -275,9 +275,7 @@ impl LockstepDecoder for BodyDecoder {
 
 /// Awaits `future` and reports whether it resolved synchronously on its first
 /// poll (ready-only storage) without ever yielding to the async executor.
-pub(super) async fn await_observing_readiness<F: std::future::Future>(
-    future: F,
-) -> (F::Output, bool) {
+async fn await_observing_readiness<F: std::future::Future>(future: F) -> (F::Output, bool) {
     let mut future = std::pin::pin!(future);
     let mut polls = 0usize;
     std::future::poll_fn(|cx| {
@@ -379,12 +377,12 @@ async fn scan_bodies_lockstep<R: LogicalReader>(
 
 /// Net membership change folded from one contiguous `ChildDelta` epoch window.
 ///
-/// Owns the replay rules shared by search catch-up and `Index::verify`:
+/// Owns the replay rules for internal `ChildDelta` catch-up:
 /// epochs are folded contiguously from the window start through its end,
 /// Partition Keys are never reused (a key is added at most once, removed at
 /// most once, and never re-added after removal), and a key added then removed
 /// inside the window cancels out. Every violation is `Corruption`.
-pub(crate) struct ChildDeltaFold {
+struct ChildDeltaFold {
     next_epoch: u64,
     end_epoch: u64,
     added: BTreeSet<PartitionKey>,
@@ -393,7 +391,7 @@ pub(crate) struct ChildDeltaFold {
 
 impl ChildDeltaFold {
     /// Starts a fold over `ChildDelta(from_epoch..=end_epoch)`.
-    pub(crate) const fn new(from_epoch: u64, end_epoch: u64) -> Self {
+    const fn new(from_epoch: u64, end_epoch: u64) -> Self {
         Self {
             next_epoch: from_epoch,
             end_epoch,
@@ -404,7 +402,7 @@ impl ChildDeltaFold {
 
     /// Folds the delta committed at `epoch`, which must be the next epoch of
     /// the window.
-    pub(crate) fn push(&mut self, epoch: u64, delta: &ChildDelta) -> Result<()> {
+    fn push(&mut self, epoch: u64, delta: &ChildDelta) -> Result<()> {
         if epoch != self.next_epoch || epoch > self.end_epoch {
             return Err(Error::new(ErrorKind::Corruption));
         }
@@ -426,7 +424,7 @@ impl ChildDeltaFold {
 
     /// Verifies every epoch through the window end was folded and returns the
     /// disjoint `(net_added, net_removed)` key sets.
-    pub(crate) fn finish(self) -> Result<(BTreeSet<PartitionKey>, BTreeSet<PartitionKey>)> {
+    fn finish(self) -> Result<(BTreeSet<PartitionKey>, BTreeSet<PartitionKey>)> {
         if self.end_epoch.checked_add(1) != Some(self.next_epoch) {
             return Err(Error::new(ErrorKind::Corruption));
         }
@@ -436,11 +434,11 @@ impl ChildDeltaFold {
 
 /// One stale cached internal body to advance to `header` through its
 /// `ChildDelta` window.
-pub(super) struct CatchUp<'a> {
-    pub(super) tree_key: &'a TreeKey,
-    pub(super) partition: PartitionKey,
-    pub(super) header: PartitionHeader,
-    pub(super) cached: Arc<CachedBody>,
+struct CatchUp<'a> {
+    tree_key: &'a TreeKey,
+    partition: PartitionKey,
+    header: PartitionHeader,
+    cached: Arc<CachedBody>,
 }
 
 /// Net strictly-ascending, pairwise-disjoint changes replayed from a contiguous
@@ -455,7 +453,7 @@ struct ReplayedDelta {
 ///
 /// Callers own cache installation, which differs between search waves and
 /// maintenance loads.
-pub(super) async fn catch_up_bodies<R: LogicalReader>(
+async fn catch_up_bodies<R: LogicalReader>(
     reader: &mut R,
     manifest: &IndexManifest,
     items: &[CatchUp<'_>],

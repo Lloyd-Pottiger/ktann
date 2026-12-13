@@ -34,7 +34,7 @@ is left disabled; its block cache remains independent).
   automatically.
 - **Optimize**: Checks expected record count, seals the captured record stream,
   reserves the Bulk Build via `Runtime::start_bulk_build`, and runs sharded leaf
-  construction with Stage 3 intra-shard balanced Lloyd refinement before direct
+  construction with intra-shard balanced Lloyd refinement before direct
   serving KV emission, pipelined multi-lane loading, and atomic publication.
   Repeated successful Optimize returns the existing result without rebuilding.
   Captured input and the same Bulk Build job are retained for transient retries;
@@ -54,10 +54,10 @@ Optional capacity overrides (`min_leaf_partition_entries`,
 `max_internal_partition_entries`) default to `IndexConfig` defaults; lowering a
 maximum below twice its minimum requires lowering that minimum explicitly.
 
-Construction uses a training sample cap of `1,024`, `1 GiB` tree memory, and
-`64 GiB` scratch ceiling. Search uses exact internal routing with
-`DEFAULT_LEAF_BEAM_SIZE = 192` unless overridden, with engine-owned
-exact-rerank sizing for `k`.
+Construction uses a training sample cap of `1,024`, worker memory budget from
+`refinement_memory_bytes`, and a `64 GiB` scratch ceiling. Search uses exact
+internal routing with `DEFAULT_LEAF_BEAM_SIZE = 192` unless overridden, with
+engine-owned exact-rerank sizing for `k`.
 
 ## Running
 
@@ -114,7 +114,7 @@ cache is warm, searches with a `PartitionCache` smaller than the working set
 are bound by random disk reads. They can take seconds and fail with `Backend`
 (`1007 transaction_too_old`) when the snapshot outlives FoundationDB's
 read window. On the local redwood setup with 8c32g offload disks, warming took
-4–7 minutes ([#308](https://github.com/Lloyd-Pottiger/ktann/issues/308)).
+4–7 minutes.
 
 ## Private wire protocol
 

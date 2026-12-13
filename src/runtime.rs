@@ -4,9 +4,11 @@
 //!
 //! `Runtime`, `Index`, and `BulkBuildJob` handles hold `Arc<RuntimeHandle>`,
 //! retaining `RuntimeInner` (backend, configuration, `PartitionCache`,
-//! bounded `FixupQueue`, retry policy, and shutdown state). Maintenance workers
-//! retain only `Weak` references so they cannot keep resources alive after the
-//! final public handle drops.
+//! optional `FixupMaintenance`, `PartitionKeyPool`, `RootHintCache`, and
+//! shutdown state). Maintenance workers hold `Arc<RuntimeInner>` through
+//! `WorkerGuard`; dropping the final public `RuntimeHandle` initiates
+//! shutdown, cancelling maintenance workers so they exit and release
+//! `RuntimeInner`.
 //!
 //! Hot foreground admission packs the lifecycle phase and active-operation
 //! count into one lock-free `AtomicUsize` (bounded running and waiting limits,
@@ -408,7 +410,7 @@ impl<B: Backend> Drop for RuntimeHandle<B> {
 }
 
 /// Type-erased shared foreground admission guard kept alive by offloaded CPU work.
-pub(crate) type AdmissionToken = Arc<dyn std::any::Any + Send + Sync>;
+type AdmissionToken = Arc<dyn std::any::Any + Send + Sync>;
 
 /// Typed shared foreground admission handle retained by background CPU tasks.
 pub(crate) struct CpuAdmission<B: Backend>(
@@ -468,7 +470,7 @@ impl<B: Backend> OperationContext<B> {
         self.backend.as_ref()
     }
 
-    /// Shares the bounded cache for committed internal routing bodies.
+    /// Returns a shared handle to this Runtime's snapshot-validated Partition Cache.
     pub(crate) fn partition_cache(&self) -> Arc<PartitionCache> {
         self.runtime.partition_cache()
     }
@@ -504,7 +506,7 @@ impl<B: Backend> OperationContext<B> {
 
     /// Returns a shared foreground admission token, lazily promoting a
     /// stack-resident [`InlineAdmission`] on first blocking offload.
-    pub(crate) fn admission_token(&self) -> Option<AdmissionToken> {
+    fn admission_token(&self) -> Option<AdmissionToken> {
         match &self.admission {
             ContextAdmission::LazySlot(slot) => {
                 let token = slot.get_or_init(|| self.runtime.promote_slot_admission());

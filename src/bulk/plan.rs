@@ -1,11 +1,11 @@
 //! Deterministic coarse-shard and Record-ID-bucket planning from a bounded sample.
 //!
-//! Samples segments deterministically (`128` rows per desired Coarse Shard, bounded only by
-//! `memory_bytes / 2`) to build quantile Record-ID buckets and
-//! up to `65,536` Coarse Shards (`HeavyTreePlan` via deterministic uniform
-//! seeding + fixed-order eight-chain `f32` Lloyd with donor-split revival of
-//! empty/starved clusters and optional two-level `super_index` when `k >= 256`,
-//! plus hashed light Tree Keys).
+//! Samples record streams deterministically ([`SHARD_PLAN_SAMPLES_PER_SHARD`] rows per
+//! desired Coarse Shard, bounded only by `memory_bytes / 2`) to build quantile Record-ID
+//! buckets and up to [`MAX_TOTAL_SHARDS`] Coarse Shards (`HeavyTreePlan` via deterministic
+//! uniform seeding + fixed-order eight-chain `f32` Lloyd with donor-split revival of
+//! empty/starved clusters and optional two-level `super_index` when
+//! `k >= SUPER_INDEX_MIN_CENTERS`, plus hashed light Tree Keys).
 
 use std::collections::{BTreeMap, BinaryHeap};
 
@@ -519,12 +519,7 @@ impl ShardPlan {
 
     #[cfg(test)]
     #[must_use]
-    pub(crate) fn route_shard(
-        &self,
-        kernel: &VectorKernel,
-        tree_key: &TreeKey,
-        rot_vec: &[f32],
-    ) -> u32 {
+    fn route_shard(&self, kernel: &VectorKernel, tree_key: &TreeKey, rot_vec: &[f32]) -> u32 {
         if let Some(idx) = self.heavy_tree_index(tree_key) {
             let mut shard = [0_u32; 1];
             self.route_heavy_batch(kernel, idx, rot_vec, &mut shard);

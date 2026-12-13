@@ -111,7 +111,7 @@ CI both follow stable. Production code uses no nightly features.
 | Module design | Sole owner of |
 | --- | --- |
 | [Public API](api.md) | caller-visible types, validation, configuration, errors, lifecycle calls |
-| [Bulk Build](bulk-build.md) | segmented input snapshots, coarse-shard planning, intra-shard balanced Lloyd refinement, memory-bounded upper trees, direct KV loading, local spill scratch, exact publication |
+| [Bulk Build](bulk-build.md) | source-agnostic record streams, coarse-shard planning, intra-shard balanced Lloyd refinement, memory-bounded upper trees, direct KV loading, local spill scratch, exact publication |
 | [Storage](storage.md) | backend transaction contract, logical keys/codecs, typed atomic operations, manifests |
 | [Filtering](filtering.md) | predicate semantics, exact columnar evaluation, Tree Key range planning |
 | [Search](search.md) | numeric semantics, RaBitQ, traversal, rerank, budgets, cache correctness |
@@ -232,9 +232,9 @@ Bulk Build does not replace an existing Active index.
   Tree Key budget before traversal, so tree count cannot create unbounded query
   memory.
 - Caches are process-local and byte-bounded. Persistent `cache_epoch` counters
-  make cached decoded partition bodies and leaf validated `Arc<[f32]>` record
-  vectors snapshot-safe; eviction policy is an
-  internal, benchmark-driven choice rather than a stable contract.
+  make cached decoded partition bodies and leaf record vectors snapshot-safe;
+  eviction policy is an internal, benchmark-driven choice rather than a stable
+  contract.
 - Logs and metrics never contain raw Index Names, Tree Keys, Record IDs, field
   values, vectors, or payloads. Traces may use the explicitly allowed stable
   identifiers and hashes defined by

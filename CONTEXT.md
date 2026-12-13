@@ -117,7 +117,7 @@ A successful search response containing Search Hits, observational work usage, a
 _Avoid_: Exact top-k result, timeout error
 
 **Partition Header**:
-Small mutable operational metadata recording a partition's structure (level, advisory parent hint, inline transition state), exact entry count, and monotonic cache epoch, plus internal child-membership and graph-freshness metadata. Only Structure Maintenance changes a partition's structure; a Leaf Partition's count and epoch live in its Leaf Counter.
+Small mutable operational metadata recording a partition's structure (level, advisory parent hint, inline transition state), exact entry count, and monotonic cache epoch, plus internal child-membership metadata. Only Structure Maintenance changes a partition's structure.
 _Avoid_: Weak count hint, separate state key
 
 **Leaf Counter**:
@@ -125,7 +125,7 @@ The part of a Leaf Partition's Partition Header holding its exact entry count an
 _Avoid_: Approximate count, sharded counter
 
 **Partition Cache**:
-A runtime-owned, byte-bounded cache of snapshot-epoch-validated decoded partition bodies and validated `Ready`-leaf record vectors.
+A runtime-owned, byte-bounded cache of snapshot-epoch-validated decoded partition bodies, leaf record vectors, and immutable leaf encoding centers.
 _Avoid_: Persistent cache, pinned-root map
 
 **Fixup Worker**:
@@ -169,7 +169,7 @@ One deterministic emission task of a Shard Map whose every attempt writes the sa
 _Avoid_: Lease, task attempt
 
 **Unit Receipt**:
-The plain record of what one Build Unit wrote under an epoch — Record-ID interval, Partition Key spans, Tree Manifest high-water marks, counts, and conservation digests — checked as a complete set before publication.
+The plain record of what one Build Unit wrote under an epoch — Record-ID interval, Partition Key spans, Tree Manifest roots, counts, and conservation digests — checked as a complete set before publication.
 _Avoid_: Signed token, checkpoint
 
 ## Relationships

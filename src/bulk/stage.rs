@@ -28,7 +28,7 @@ use super::plan::{HeavyTreePlan, MAX_TOTAL_SHARDS, ShardPlan};
 use super::sharded::{ScratchCursor, ScratchWriter, compute_shard_remap};
 
 /// Maximum scatter units in one [`BuildPlan`] (bounds `ScatterSummary` bitset memory).
-pub(crate) const MAX_SCATTER_UNITS: u32 = 1_000_000;
+const MAX_SCATTER_UNITS: u32 = 1_000_000;
 
 /// Partition Key stride reserved for each Coarse Shard inside a multi-shard heavy tree.
 ///
@@ -255,7 +255,7 @@ impl BuildPlan {
     }
 
     /// Checks that `artifact` was derived from this plan.
-    pub(crate) fn check_derived(&self, artifact: &StageArtifact) -> Result<()> {
+    fn check_derived(&self, artifact: &StageArtifact) -> Result<()> {
         if artifact.plan() == self.digest {
             Ok(())
         } else {
@@ -685,14 +685,6 @@ pub(crate) enum ShardRole {
 #[derive(Clone)]
 pub struct ShardMap(Arc<ShardMapData>);
 
-impl std::ops::Deref for ShardMap {
-    type Target = ShardMapData;
-
-    fn deref(&self) -> &ShardMapData {
-        &self.0
-    }
-}
-
 impl ShardMap {
     /// Decodes a Shard Map artifact.
     ///
@@ -738,6 +730,42 @@ impl ShardMap {
     pub fn id_bucket(&self, record_id: &[u8]) -> u32 {
         self.0.id_bucket(record_id)
     }
+
+    pub(crate) fn options(&self) -> BulkBuildOptions {
+        self.0.options()
+    }
+
+    pub(crate) fn unit(&self, id: u32) -> Result<UnitSpec> {
+        self.0.unit(id)
+    }
+
+    pub(crate) fn plan_digest(&self) -> [u8; 32] {
+        self.0.plan_digest()
+    }
+
+    pub(crate) fn shard_rows(&self) -> &[u64] {
+        &self.0.shard_rows
+    }
+
+    pub(crate) fn bucket_ids(&self) -> &[u64] {
+        &self.0.bucket_ids
+    }
+
+    pub(crate) fn remap(&self) -> &[u32] {
+        &self.0.remap
+    }
+
+    pub(crate) fn shard_role(&self, shard: u32) -> Result<ShardRole> {
+        self.0.shard_role(shard)
+    }
+
+    pub(crate) fn heavy_tree(&self, tree: u32) -> Result<&HeavyTreeEntry> {
+        self.0.heavy_tree(tree)
+    }
+
+    pub(crate) fn bind(&self, manifest: &IndexManifest) -> Result<Arc<Vec<TreeKey>>> {
+        self.0.bind(manifest)
+    }
 }
 
 impl fmt::Debug for ShardMap {
@@ -758,7 +786,7 @@ struct UnitIndex {
 }
 
 /// Decoded content of a [`ShardMap`].
-pub struct ShardMapData {
+pub(crate) struct ShardMapData {
     artifact: StageArtifact,
     digest: [u8; 32],
     /// Logical Index the map belongs to; claims and units of another job reject it.
@@ -766,15 +794,15 @@ pub struct ShardMapData {
     /// Deterministic construction and refinement options pinned for every Build Unit.
     options: BulkBuildOptions,
     /// Strict ascending Record ID splitters defining `id_bounds.len() + 1` buckets.
-    pub(crate) id_bounds: Vec<Bytes>,
+    id_bounds: Vec<Bytes>,
     /// Heavy trees sorted by `tree_key` bytes; index `h` is the `tree: u32` unit/artifact ID.
-    pub(crate) heavy_trees: Vec<HeavyTreeEntry>,
+    heavy_trees: Vec<HeavyTreeEntry>,
     /// Remapping from scatter shard to destination shard.
-    pub(crate) remap: Vec<u32>,
+    remap: Vec<u32>,
     /// Expected rows per destination shard.
-    pub(crate) shard_rows: Vec<u64>,
+    shard_rows: Vec<u64>,
     /// Expected Record IDs per bucket.
-    pub(crate) bucket_ids: Vec<u64>,
+    bucket_ids: Vec<u64>,
     /// Per-shard emission role derived from `heavy_trees` and `shard_rows`.
     shard_roles: Vec<ShardRole>,
     units: Vec<UnitSpec>,
@@ -1037,40 +1065,40 @@ impl ShardMapData {
         }
     }
 
-    pub(crate) const fn options(&self) -> BulkBuildOptions {
+    const fn options(&self) -> BulkBuildOptions {
         self.options
     }
 
-    pub(crate) fn unit(&self, id: u32) -> Result<UnitSpec> {
+    fn unit(&self, id: u32) -> Result<UnitSpec> {
         self.units.get(id as usize).copied().ok_or_else(invalid)
     }
 
-    pub(crate) fn plan_digest(&self) -> [u8; 32] {
+    fn plan_digest(&self) -> [u8; 32] {
         self.artifact.plan()
     }
 
-    pub(crate) fn id_bucket(&self, id: &[u8]) -> u32 {
+    fn id_bucket(&self, id: &[u8]) -> u32 {
         self.id_bounds.partition_point(|bound| bound.as_ref() <= id) as u32
     }
 
-    pub(crate) fn id_bucket_count(&self) -> u32 {
+    fn id_bucket_count(&self) -> u32 {
         self.bucket_ids.len() as u32
     }
 
-    pub(crate) fn shard_role(&self, shard: u32) -> Result<ShardRole> {
+    fn shard_role(&self, shard: u32) -> Result<ShardRole> {
         self.shard_roles
             .get(shard as usize)
             .copied()
             .ok_or_else(corrupt)
     }
 
-    pub(crate) fn heavy_tree(&self, tree: u32) -> Result<&HeavyTreeEntry> {
+    fn heavy_tree(&self, tree: u32) -> Result<&HeavyTreeEntry> {
         self.heavy_trees.get(tree as usize).ok_or_else(corrupt)
     }
 
     /// Requires the map to belong to `manifest`'s Logical Index and validates every heavy
     /// Tree Key against it once.
-    pub(crate) fn bind(&self, manifest: &IndexManifest) -> Result<Arc<Vec<TreeKey>>> {
+    fn bind(&self, manifest: &IndexManifest) -> Result<Arc<Vec<TreeKey>>> {
         if self.index_id != manifest.logical_index_id().get() {
             return Err(invalid());
         }

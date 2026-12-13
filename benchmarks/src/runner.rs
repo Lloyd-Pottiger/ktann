@@ -341,9 +341,6 @@ fn git_revision() -> String {
 }
 
 /// Identifies a failed benchmark phase without exposing caller-derived data.
-///
-/// Keep arbitrary source messages private, but retain FoundationDB's numeric
-/// error code so snapshot expiry is distinguishable from other backend failures.
 pub(crate) fn error_at(phase: &str, error: ktann::api::Error) -> String {
     format!("{phase}: {:?}", error.kind())
 }

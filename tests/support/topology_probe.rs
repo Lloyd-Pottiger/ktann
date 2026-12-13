@@ -314,12 +314,11 @@ pub async fn leaf_member_ids(
 
 /// The set of leaves a traversal can reach, with exact-count validation.
 ///
-/// Descent follows Child Entries from the root; while the root is
-/// `DrainingSplit` its targets are reachable only through the root's inline
-/// header transition, so they join the frontier there (ADR 0006). A `Merging`
-/// partition keeps its incoming edge until completion, so it is covered
-/// unchanged. Every internal body's scanned Child Entry count must equal its
-/// exact Header count, and no partition may be discovered twice.
+/// Descent follows Child Entries from `TreeManifest.root`; both split targets
+/// and `Merging` partitions remain reachable via their parent's Child Entries
+/// until transition completion (ADR 0006). Every internal body's scanned Child
+/// Entry count must equal its exact Header count, and no partition may be
+/// discovered twice.
 pub async fn reachable_leaves(
     backend: &MemoryBackend,
     manifest: &IndexManifest,

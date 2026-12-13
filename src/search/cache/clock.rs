@@ -96,7 +96,7 @@ impl<K: SlotKey, V: Clone> ClockShard<K, V> {
     }
 
     #[inline]
-    pub(super) fn find_slot(&self, hash: u64, key: K::Ref<'_>) -> Option<usize> {
+    fn find_slot(&self, hash: u64, key: K::Ref<'_>) -> Option<usize> {
         if self.buckets.is_empty() {
             return None;
         }

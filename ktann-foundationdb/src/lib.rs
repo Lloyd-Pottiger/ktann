@@ -1,7 +1,7 @@
 //! FoundationDB storage adapter for KTANN.
 //!
 //! This crate owns FoundationDB transaction mechanics, physical key prefixes,
-//! backend limits, error classification, and capabilities. Logical index
+//! backend limits, and error classification. Logical index
 //! algorithms and persistent values remain in [`ktann`].
 //!
 //! # Ownership and lifecycle

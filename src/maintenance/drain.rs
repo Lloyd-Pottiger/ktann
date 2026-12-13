@@ -4,8 +4,9 @@
 //! current smallest entries across bounded pages, cutting each batch dynamically
 //! against actual scanned key/value byte lengths, distinct target count,
 //! `AdmissionBudget`, and [`MAX_TXN_AFFECTED_BYTES`]. Routing vectors are loaded
-//! in that read snapshot so write transactions copy raw `LeafEntry` bytes
-//! verbatim without reading `VectorRecord`s or running FWHT.
+//! in that read snapshot so write transactions relocate `LeafEntry` rows
+//! (preserving field bytes and re-encoding each sign code against its target
+//! `LeafCenter`) without reading `VectorRecord`s or running FWHT.
 //!
 //! Both state machines share key warming ([`warm_drain_keys`]), remaining-count
 //! accounting ([`checked_remaining`]), and `remaining == 0` completion chaining
@@ -355,7 +356,7 @@ fn extract_raw_leaf_id(prefix: &[u8], raw_key: Bytes) -> Result<Bytes> {
 /// Validates and extracts one child Partition Key and appends its dequantized
 /// centroid components into `flat_centroids` from a raw scanned `ChildEntry`
 /// pair.
-pub(super) fn parse_raw_child_entry(
+fn parse_raw_child_entry(
     prefix: &[u8],
     raw_key: &[u8],
     raw_value: &[u8],
@@ -460,8 +461,7 @@ pub(super) async fn next_drain_batch<T: ReadOps>(
     let cost = DrainCostModel::new(tree_key, is_leaf, mode, budget)?;
     let (range, max_items) = if is_leaf {
         // Capping at `2 * max_leaf_partition_entries` drains a newly-split leaf
-        // (e.g. max + 1 = 129 entries) in one batch while keeping conflict blast
-        // radius bounded.
+        // in one batch while keeping conflict blast radius bounded.
         let limit = (manifest.config().max_leaf_partition_entries() as usize)
             .saturating_mul(2)
             .min(header.entry_count() as usize);

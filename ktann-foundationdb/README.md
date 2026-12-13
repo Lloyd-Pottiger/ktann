@@ -90,7 +90,7 @@ by the real cluster while the client reports `CommitOutcomeUnknown`; the test
 then disables fault injection, verifies the committed key, and clears the
 namespace. FoundationDB cannot deterministically stage each exact commit result,
 so the shared suite declares controlled fault injection unavailable for this
-adapter. The deterministic backend remains the exhaustive evidence for both
+adapter. `ktann-memory` (with `test-support`) remains the exhaustive evidence for both
 applied and unapplied unknown outcomes.
 
 Durability uses a separate two-phase test because restarting a client handle is

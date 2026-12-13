@@ -1,11 +1,11 @@
 //! Opaque, versioned, checksummed Stage Artifacts exchanged between Bulk Build primitives.
 //!
-//! Every artifact, Writer Grant, and Unit Receipt shares one frame:
-//! `KTANNBF | u16 FORMAT_VERSION | u8 kind | body | u64 xxh3_64(everything before)`.
-//! An artifact body starts with the 32-byte digest of the Build Plan that produced it (zeros
-//! for the Build Plan itself) and its routing key; the payload after it is internal and
-//! changes freely with `FORMAT_VERSION`. A version mismatch is `UnsupportedFormat`; a bad
-//! checksum, unknown kind, truncation, or trailing bytes are `Corruption`.
+//! Every artifact, Writer Grant, and Unit Receipt shares one `FORMAT_VERSION`-tagged,
+//! `xxh3_64`-checksummed frame (see `docs/design/storage.md` §6.3 and
+//! `docs/design/bulk-build.md` §3.1). An artifact binds its payload to its Build Plan
+//! digest (zeros for the Build Plan itself) and routing key; a version mismatch is
+//! `UnsupportedFormat`, and a bad checksum, unknown kind, truncation, or trailing bytes
+//! are `Corruption`.
 
 use std::fmt;
 

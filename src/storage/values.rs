@@ -13,58 +13,9 @@
 //! [`ValueCodec::bootstrap`] handles namespace values, Index Manifests, and
 //! schema-independent Bulk Build metadata.
 //! [`ValueCodec::for_index`] binds all remaining codecs to the Manifest's exact
-//! dimension, schema, and Tree Key definition. Adapters own
-//! backend physical prefixes.
-//!
-//! # Value layout
-//!
-//! `u16`, `u32`, `u64`, `i64`, and `f64` below are fixed-width big-endian
-//! values; `f32` vector components (`VectorComponent`) and RaBitQ headers are
-//! little-endian. `bytes32` and `bytes64` are fixed 32- and 64-byte arrays.
-//! `sizedN<T>` is an unsigned `N`-bit element count followed by that many `T`
-//! values; bare `sized<T>` uses a `u32` count. Every row starts with `[tag: u8]`:
-//!
-//! ```text
-//! 00 IndexIdAllocator   u64 high_water
-//! 01 IndexNameEntry     u64 logical_index_id
-//! 02 IndexManifest      u16 format, u8 lifecycle,
-//!                       u64 id, u32 dimension, u8 metric,
-//!                       sized16<FieldSchema>, sized16<u16 tree_field>,
-//!                       u32 leaf_min, u32 leaf_max,
-//!                       u32 internal_min, u32 internal_max, bytes32 seed
-//! 03 TreeManifest       u64 root
-//! 04 VectorRecord       [f32 LE; dim], [TypedValue; fields]
-//! 05 OpaquePayload      sized<u8>
-//! 06 RecordLocation     sized<u8 tree_key>, u64 leaf
-//! 07 PartitionHeader    u32 level, u64 parent_hint,
-//!                       u8 state_tag, state-specific u64 keys
-//!                       [, u32 count, u64 epoch, bytes16 child_digest when level > 1]
-//! 09 ChildEntry         [u8; 8 + dim] i8 centroid code, f64 dispersion
-//! 0a LeafEntry          [TypedValue; leaf_fields], [u8; 20 + 8 * ceil(dim / 64)] sign code
-//! 0c LeafCenter         [u8; 8 + dim] absolute i8 RaBitQ encoding center
-//! 0d BuildState         sized<u8 source>, sized<u8 input_manifest>,
-//!                       u64 sample_items, u8 refinement_rounds,
-//!                       u64 epoch, bytes32 shard_map, u32 units
-//! 15 ChildDelta         sized<u64 added>, sized<u64 removed>
-//! 16 LeafCounter        u64 LE count, u64 LE epoch (little-endian so
-//!                       commutative adds update it in place)
-//! 17 PartitionKeyAllocator u64 high_water
-//! -- MaintenanceHint    (0-byte empty payload, no tag byte)
-//! ```
-//!
-//! Vector lengths (`dim` little-endian `f32` components), schema field counts
-//! (`IndexManifest::config().fields().len()`), and RaBitQ code lengths
-//! (`8 + dim` bytes for `i8` centroid codes, `20 + 8 * ceil(dim / 64)` for
-//! sign codes) are fixed by `IndexManifest` without repeating a length prefix
-//! or key-carried identity (`record_id`, `child`). A typed value uses tag `0=NULL`, `1=Bool`,
-//! `2=I64`, `3=F64`, or `4=String`; Bool has one canonical byte and String is
-//! `sized<u8>`. A Field Schema stores its `sized8<u8>` name, type, and nullable
-//! byte. A Leaf Entry omits declared Tree Key fields and stores only non-Tree-Key
-//! typed values in ascending schema order without a count prefix (0 field bytes
-//! on pure-vector and Tree-Key-only indexes). A nested `i8` centroid code is an 8-byte little-endian header
-//! followed by `dim` contiguous `i8` codes in `[-127, 127]` (`-128` is
-//! rejected fail-closed); a Leaf Entry sign code is relative to its leaf's
-//! `LeafCenter`.
+//! dimension, schema, and Tree Key definition. Adapters own backend physical
+//! prefixes. See `docs/design/storage.md` section 6 for the authoritative value
+//! wire layout and type tags.
 
 use bytes::Bytes;
 
@@ -135,12 +86,11 @@ const TAG_VECTOR_RECORD: u8 = 0x04;
 const TAG_OPAQUE_PAYLOAD: u8 = 0x05;
 const TAG_RECORD_LOCATION: u8 = 0x06;
 const TAG_PARTITION_HEADER: u8 = 0x07;
-// Tag `0x08` (legacy transient `PartitionCentroid`) is removed and rejected fail-closed.
 const TAG_CHILD_ENTRY: u8 = 0x09;
 const TAG_LEAF_ENTRY: u8 = 0x0a;
 const TAG_LEAF_CENTER: u8 = 0x0c;
 const TAG_BUILD_STATE: u8 = 0x0d;
-// Tags `0x12` (`GraphDescriptor`) and `0x13` (`GraphChunk`) are retired and rejected fail-closed.
+// Unassigned type tags fail closed as `Corruption`.
 const TAG_CHILD_DELTA: u8 = 0x15;
 const TAG_LEAF_COUNTER: u8 = 0x16;
 const TAG_PARTITION_KEY_ALLOCATOR: u8 = 0x17;
@@ -149,7 +99,7 @@ const TAG_PARTITION_KEY_ALLOCATOR: u8 = 0x17;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum ValueKind {
-    /// Bulk Build request identity, epoch, writer fence, Unit Plan binding, and failure.
+    /// Bulk Build request identity, claimed epoch, Shard Map binding, and unit count.
     BuildState,
     /// The namespace Logical Index ID allocator.
     IndexIdAllocator,
@@ -211,7 +161,7 @@ impl ValueKind {
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub enum PersistentValue {
-    /// Bulk Build request identity, epoch, writer fence, Unit Plan binding, and failure.
+    /// Bulk Build request identity, claimed epoch, Shard Map binding, and unit count.
     BuildState(Box<BuildState>),
     /// The namespace Logical Index ID allocator.
     IndexIdAllocator(IndexIdAllocator),

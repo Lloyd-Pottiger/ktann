@@ -113,7 +113,7 @@ define_label_enum! {
     /// write-only metric tables prebuild only reachable series:
     /// - `0..8`: read-only or wrapper foreground operations (`FOREGROUND` only)
     /// - `8..17`: mutating foreground operations (`FOREGROUND` and `WRITE`)
-    /// - `17..20`: background maintenance write steps (`WRITE` only)
+    /// - `17..19`: background maintenance write steps (`WRITE` only)
     pub(crate) enum Operation {
         /// Bulk Build lifecycle operation.
         AbortBulkBuild => "abort_bulk_build",
@@ -210,7 +210,7 @@ impl WriteAttemptOutcome {
     }
 
     /// Classifies one failed step or commit result.
-    pub(crate) const fn from_error(kind: ErrorKind) -> Self {
+    const fn from_error(kind: ErrorKind) -> Self {
         match kind {
             ErrorKind::RetryableAbort => Self::RetryableAbort,
             ErrorKind::CommitOutcomeUnknown => Self::CommitOutcomeUnknown,

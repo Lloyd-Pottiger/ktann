@@ -1,16 +1,15 @@
 //! `O(1)`-RAM streaming Record Group validation and Record–Location–Leaf
 //! multiset conservation.
 //!
-//! Within `RecordGroup` (`0x01`), `Record` (`0x00`), `Location` (`0x01`), and
-//! `Payload` (`0x02`) keys for a given Record ID are strictly adjacent in key
-//! order, so group-internal invariants (exact `Record` + `Location` pairing, no
-//! orphan `Payload`, and canonical `TreeKey` agreement between `VectorRecord`
-//! and `RecordLocation`) are validated in `O(1)` memory by tracking only the
-//! active Record ID.
+//! Within `RecordGroup`, `Record`, `Location`, and `Payload` keys for a given
+//! Record ID are strictly adjacent in key order, so group-internal invariants
+//! (exact `Record` + `Location` pairing, no orphan `Payload`, and canonical
+//! `TreeKey` agreement between `VectorRecord` and `RecordLocation`) are
+//! validated in `O(1)` memory by tracking only the active Record ID.
 //!
-//! Cross-range conservation between `RecordGroup` (`0x01`) and `LeafEntry`
-//! (`0x04`) uses two commutative 128-bit wrapping sums (`u128` wrapping add of
-//! domain-separated `xxh3_128` digests) plus exact entry counts:
+//! Cross-range conservation between `RecordGroup` and `LeafEntry` uses two
+//! commutative 128-bit wrapping sums (`u128` wrapping add of domain-separated
+//! `xxh3_128` digests) plus exact entry counts:
 //! - `membership_sum` hashes `(tree_key, leaf_partition, record_id)` to prove
 //!   exact 1-to-1 `(Record, Location, LeafEntry)` membership without buffering
 //!   per-record state.
@@ -37,7 +36,7 @@ const MEMBERSHIP_SUM_DOMAIN: u64 = 0x4b54_414e_4e01_b1a3;
 const PROJECTION_SUM_DOMAIN: u64 = 0x4b54_414e_4e01_b1a4;
 
 /// Streaming accumulator for the single Record ID currently being scanned in
-/// `RecordGroup` (`0x01`).
+/// `RecordGroup`.
 struct CurrentGroup {
     id: Bytes,
     has_record: bool,
@@ -123,7 +122,7 @@ impl RecordLedger {
         group.has_payload = true;
     }
 
-    /// Flushes the final pending Record Group when `RecordGroup` (`0x01`) ends.
+    /// Flushes the final pending Record Group when `RecordGroup` ends.
     /// Idempotent across the key-order trigger and end-of-scan fallback.
     pub(super) fn finalize_groups(&mut self, cx: &mut Context<'_>) {
         if self.groups_finalized {

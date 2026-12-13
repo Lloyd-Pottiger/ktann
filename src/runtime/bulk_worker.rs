@@ -111,7 +111,7 @@ impl<'a, B: Backend> BulkContext<'a, B> {
 
     /// Commits an optional prepared write transaction through the foreground commit boundary,
     /// classifying prepare-time aborts separately from commit-time errors for retry loops.
-    pub(crate) async fn commit_prepared<W, T>(
+    async fn commit_prepared<W, T>(
         &mut self,
         prepared: Result<(Option<WriteLogicalTxn<'_, W>>, T)>,
     ) -> CommitStep<T>
@@ -280,7 +280,7 @@ fn check_building_in_flight(lifecycle: IndexLifecycle) -> Result<()> {
 }
 
 /// Classifies a read-only `Manifest` lookup for an in-flight worker.
-pub(crate) fn check_manifest_building_in_flight(
+fn check_manifest_building_in_flight(
     value: Option<&PersistentValue>,
     expected: &IndexManifest,
 ) -> Result<()> {
@@ -294,7 +294,7 @@ pub(crate) fn check_manifest_building_in_flight(
 }
 
 /// In-flight lifecycle check (`Active` means a peer already published and supersedes this attempt).
-pub(crate) async fn building_in_flight<T: WriteTxn>(
+async fn building_in_flight<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
     expected: &IndexManifest,
 ) -> Result<()> {
@@ -305,7 +305,7 @@ pub(crate) async fn building_in_flight<T: WriteTxn>(
 pub(crate) enum BuildView {
     /// The index is already published.
     Active(IndexManifest),
-    /// The index is `Building` under `descriptor`.
+    /// The index is `Building` under the returned `BuildState`.
     Building(BuildState),
 }
 
@@ -488,7 +488,7 @@ pub(crate) async fn claim_epoch<B: Backend>(
     .await?;
     // An earlier epoch may have committed units of another plan.
     if fence.epoch > 1 {
-        clear_stale_serving_data(bulk, index, fence, budget).await?;
+        clear_stale_serving_data(bulk, index, fence).await?;
     }
     Ok(fence)
 }
@@ -506,12 +506,11 @@ pub(crate) fn effective_budget(
     Ok(budget)
 }
 
-/// Atomically clears serving KV keys (`0x01..0x05`) left by an earlier epoch before rewriting.
-pub(crate) async fn clear_stale_serving_data<B: Backend>(
+/// Atomically clears serving KV keys (`LogicalRange::serving_data`) left by an earlier epoch before rewriting.
+async fn clear_stale_serving_data<B: Backend>(
     bulk: &mut BulkContext<'_, B>,
     index: &IndexManifest,
     fence: WriteFence,
-    _budget: AdmissionBudget,
 ) -> Result<()> {
     let backend = bulk.backend();
     let hard_limits = backend.hard_limits();
@@ -600,7 +599,7 @@ pub(super) fn split_into_chunks(
 ///
 /// Validates that `manifest_val` matches `expected` in `Building` lifecycle, `state_val`
 /// is a valid `BuildState`, and its epoch and bound Shard Map still match `fence`.
-pub(crate) fn check_in_flight_fence<'a>(
+fn check_in_flight_fence<'a>(
     manifest_val: Option<&PersistentValue>,
     state_val: Option<&'a PersistentValue>,
     expected: &IndexManifest,

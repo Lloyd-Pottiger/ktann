@@ -265,6 +265,8 @@ const ALLOWED_LABEL_VALUES: &[(&str, &[&str])] = &[
             "open_bulk_build",
             "bulk_build_status",
             "abort_bulk_build",
+            "run_bulk_build",
+            "publish_bulk_build",
             "open_index",
             "drop_index",
             "insert",
@@ -277,7 +279,6 @@ const ALLOWED_LABEL_VALUES: &[(&str, &[&str])] = &[
             "verify",
             "split_fixup",
             "merge_fixup",
-            "graph_fixup",
         ],
     ),
     (
@@ -288,6 +289,8 @@ const ALLOWED_LABEL_VALUES: &[(&str, &[&str])] = &[
             "invalid_argument",
             "index_already_exists",
             "index_building",
+            "bulk_build_superseded",
+            "bulk_build_busy",
             "index_not_found",
             "record_already_exists",
             "unsupported_format",
@@ -367,7 +370,6 @@ const ALLOWED_LABEL_VALUES: &[(&str, &[&str])] = &[
         &[
             "split",
             "merge",
-            "graph",
             "invalid_encoding",
             "reachability",
             "membership",
@@ -375,7 +377,6 @@ const ALLOWED_LABEL_VALUES: &[(&str, &[&str])] = &[
             "record_projection_mismatch",
         ],
     ),
-    ("gate", &["in_flight_slot", "backlog"]),
 ];
 
 /// The documented bounded trace field allowlist: Logical Index ID, Partition

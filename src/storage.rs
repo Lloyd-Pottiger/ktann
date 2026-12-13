@@ -32,13 +32,6 @@ pub(crate) mod test_support;
 pub mod topology;
 #[cfg(not(feature = "test-support"))]
 pub(crate) mod topology;
-#[cfg_attr(
-    not(any(test, feature = "test-support")),
-    expect(
-        dead_code,
-        reason = "TreeKey::values is exposed for integration tests under feature = \"test-support\""
-    )
-)]
 mod tree_key;
 #[cfg(feature = "test-support")]
 #[doc(hidden)]
@@ -67,20 +60,20 @@ pub mod keys {
     pub use super::logical_keys::{
         LOGICAL_INDEX_ID_BYTES, LogicalKey, MAX_RECORD_ID_BYTES, MAX_STRING_BYTES,
         MAX_TREE_KEY_BYTES, PARTITION_KEY_BYTES, TreeKey, build_state_key, child_delta_key,
-        child_delta_range, child_entry_key, decode_key, header_key, index_id_allocator_key,
-        index_range, leaf_center_key, leaf_counter_key, leaf_counter_range, leaf_entry_key,
-        location_key, maintenance_hint_bucket, maintenance_hint_bucket_range, maintenance_hint_key,
+        child_entry_key, decode_key, header_key, index_id_allocator_key, index_range,
+        leaf_center_key, leaf_counter_key, leaf_counter_range, leaf_entry_key, location_key,
+        maintenance_hint_bucket, maintenance_hint_bucket_range, maintenance_hint_key,
         maintenance_hint_range, manifest_key, name_directory_key, partition_key_allocator_key,
         partition_range, payload_key, record_key, tree_manifest_key, tree_manifest_range,
     };
 
     #[cfg(not(feature = "test-support"))]
     pub(crate) use super::logical_keys::{
-        LogicalKey, MAX_RECORD_ID_BYTES, MAX_TREE_KEY_BYTES, TreeKey, child_delta_range,
-        decode_key, header_key, index_id_allocator_key, index_range, leaf_counter_key,
-        leaf_counter_range, location_key, maintenance_hint_bucket_range, maintenance_hint_key,
-        maintenance_hint_range, manifest_key, partition_key_allocator_key, partition_range,
-        payload_key, record_key, tree_manifest_key, tree_manifest_range,
+        LogicalKey, MAX_RECORD_ID_BYTES, MAX_TREE_KEY_BYTES, TreeKey, decode_key, header_key,
+        index_id_allocator_key, index_range, leaf_counter_key, leaf_counter_range, location_key,
+        maintenance_hint_bucket_range, maintenance_hint_key, maintenance_hint_range, manifest_key,
+        partition_key_allocator_key, partition_range, payload_key, record_key, tree_manifest_key,
+        tree_manifest_range,
     };
 
     #[cfg(all(not(feature = "test-support"), test))]

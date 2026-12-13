@@ -103,11 +103,10 @@ pub struct HistoryEntry {
 
 /// Test-only limits and simulated capabilities for a [`MemoryBackend`].
 ///
-/// The three public contract values (`hard_limits`, `admission_budget`, and
-/// `capabilities`) mirror the [`Backend`](ktann::storage::backend::Backend)
-/// accessors; the remaining fields are
-/// explicit test-backend resource bounds so every unbounded dimension of the
-/// model has a configurable ceiling and a boundary test.
+/// The two public contract values (`hard_limits` and `admission_budget`) mirror
+/// the [`Backend`](ktann::storage::backend::Backend) accessors; the remaining
+/// fields are explicit test-backend resource bounds so every unbounded
+/// dimension of the model has a configurable ceiling and a boundary test.
 #[derive(Clone, Copy, Debug)]
 pub struct TestConfig {
     /// Stable hard key/value ceilings (see [`HardLimits`]).

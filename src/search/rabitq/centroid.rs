@@ -1,7 +1,7 @@
 //! Routing distances between preprocessed vectors and `i8` centroid codes.
 //!
-//! Every persisted routing centroid (Child Entry, transient split Centroid,
-//! and leaf encoding center) is an absolute `i8` RaBitQ code `ĉ = t * c`.
+//! Every persisted routing centroid (`ChildEntry` and `LeafCenter`) is an
+//! absolute `i8` RaBitQ code `ĉ = t * c`.
 //! A [`CentroidQuery`] quantizes one preprocessed vector `x` the same way
 //! (`x̂ = s * a`) so routing compares codes with an exact integer dot:
 //! `<x̂, ĉ> = s * t * sum(a_i c_i)`. The integer is identical on every kernel

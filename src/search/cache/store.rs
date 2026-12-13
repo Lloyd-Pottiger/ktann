@@ -1,7 +1,9 @@
 //! Byte-bounded tiered partition cache for [`super::PartitionCache`].
 //!
 //! Three independent typed [`ShardedClock`] tiers share one `capacity_bytes`
-//! budget under strict eviction priority (`Internal` > `Leaf` > `Record`):
+//! budget under strict eviction priority (`Internal` > `Leaf` > `Record`), plus
+//! a bounded immutable `LeafCenter` tier sized proportionally to
+//! `capacity_bytes` for foreground mutations and split drains:
 //! - **Internal tier** (`N = 1`): internal routing bodies. A single shard
 //!   eliminates per-shard bin skew and oversized rejection for multi-MiB
 //!   roots/L2 nodes and returns older cached epochs on `StaleMiss` for
@@ -12,6 +14,8 @@
 //!   `f32` rerank vectors using only residual capacity left after `Internal`
 //!   and `Leaf`, gated lock-free before decoding so 1-hit rerank misses avoid
 //!   heap allocations and shard write locks.
+//! - **LeafCenter tier** (`N = 16`): immutable per-leaf encoding centers
+//!   installed on post-commit write misses and split starts/drains.
 //!
 //! Lock ordering: at most one shard lock is ever held at a time, and evicted
 //! payloads are always dropped outside every lock.
@@ -1109,14 +1113,8 @@ impl PartitionCache {
     }
 
     /// Publishes a batch of record vectors gated through [`Self::should_admit_record`].
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "rerank calls should_admit_record before decoding and install_admitted_record_batch after"
-        )
-    )]
-    pub(crate) fn install_record_batch(&self, items: Vec<CachedRecordInstall>) {
+    #[cfg(test)]
+    pub(super) fn install_record_batch(&self, items: Vec<CachedRecordInstall>) {
         if items.is_empty() {
             return;
         }

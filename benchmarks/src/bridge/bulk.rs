@@ -364,7 +364,7 @@ impl<B: Backend> Build<B> {
             options = experiment.bulk_options(Some(rounds));
             worker = experiment.worker(root.join("workspace"));
         }
-        // Reset owns the worker memory ceiling across both routing modes.
+        // Reset owns the worker memory ceiling.
         worker = worker.with_memory_bytes(refinement_memory_bytes)?;
         let capture = CaptureSink::new(root.join("records.bin"), refinement_memory_bytes / 2);
         let mut report = JsonValue::Object(crate::report::bulk_build_settings(&options, &worker));

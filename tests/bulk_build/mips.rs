@@ -1,6 +1,6 @@
 //! End-to-end `Metric::InnerProduct` Option A+ (Metric-Separated MIPS) tests:
-//! multi-shell Bulk Build + Stage 3 flat balanced Lloyd and continuous 10x-norm
-//! online inserts and background split/merge maintenance.
+//! multi-shell Bulk Build with intra-shard flat balanced Lloyd refinement and
+//! continuous 10x-norm online inserts and background split/merge maintenance.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -233,7 +233,7 @@ async fn varying_norm_inner_product_bulk_build_separates_shells_and_preserves_mi
     let shell_purity = pure_members as f64 / total_members as f64;
     assert!(
         shell_purity >= 0.90,
-        "Euclidean L2 clustering + Stage 3 flat Lloyd must cleanly separate IP norm shells, got purity={shell_purity:.4}"
+        "Euclidean L2 clustering with intra-shard flat balanced Lloyd refinement must cleanly separate IP norm shells, got purity={shell_purity:.4}"
     );
 
     // Query MIPS recall@10 with bounded non-exhaustive leaf beam (16 out of >= 64 leaves).
@@ -336,8 +336,8 @@ async fn continuous_online_inserts_at_10x_max_norm_after_bulk_build_maintain_mip
         .unwrap();
 
     // Continuously insert 10x initial max norm (radius = 40.0 vs initial max 4.0)
-    // across half the directions, triggering online leaf splits and internal graph
-    // updates where parent M_p grows 10x.
+    // across half the directions, triggering online leaf splits and internal
+    // partition updates with mixed-norm child centroids.
     let high_norm_dirs = &directions[..8];
     let mut batch = Vec::new();
     for direction in high_norm_dirs {
@@ -383,8 +383,8 @@ async fn continuous_online_inserts_at_10x_max_norm_after_bulk_build_maintain_mip
         tokio::time::sleep(Duration::from_millis(25)).await;
     };
 
-    // Confirm an internal graph partition now holds both original-norm (<= 5) and
-    // 10x-norm (>= 30) child centroids, proving M_p-growth graph rebuild ran.
+    // Confirm an internal partition now holds both original-norm (<= 5) and
+    // 10x-norm (>= 30) child centroids after online splits.
     let mixed_parent = state.child_entries.values().any(|entries| {
         let has_original = entries.iter().any(|c| vec_norm(&c.centroid()) <= 5.0);
         let has_ten_x = entries.iter().any(|c| vec_norm(&c.centroid()) >= 30.0);

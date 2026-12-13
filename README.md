@@ -120,9 +120,9 @@ The design combines
 partitioned trees with the broader centroid exploration of
 [SPANN](https://www.microsoft.com/en-us/research/wp-content/uploads/2021/11/SPANN_finalversion1.pdf)
 and [SPFresh](https://arxiv.org/html/2410.14452v1). KTANN uses wide internal
-partitions (`4,096` child centroids by default) scored directly with tiled `i8`
-SIMD so more child centroids compete at each routing step while keeping the tree
-as the sole storage and maintenance unit.
+partitions (see [index configuration](docs/design/api.md#41-index-configuration))
+scored directly with tiled `i8` SIMD so more child centroids compete at each
+routing step while keeping the tree as the sole storage and maintenance unit.
 
 Search is approximate: exact `f64` reranking scores an engine-sized candidate
 pool rather than guaranteeing global top-k results. Caller-configurable

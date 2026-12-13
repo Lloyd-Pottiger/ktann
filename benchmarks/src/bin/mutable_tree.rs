@@ -1,7 +1,7 @@
 //! Repeated mutable tree quality experiment on held-out SIFT/Cohere queries.
 //! Usage:
 //! ```text
-//! ktann-mutable-graph DATASET NEW_OUTPUT_DIRECTORY [RECORDS] [ROUNDS] [INTERNAL_MIN:MAX]
+//! ktann-mutable-tree DATASET NEW_OUTPUT_DIRECTORY [RECORDS] [ROUNDS] [INTERNAL_MIN:MAX]
 //! ```
 #[path = "../../../tests/support/oracle.rs"]
 #[expect(
@@ -190,7 +190,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     if !(2..=5).contains(&args.len()) {
         return Err(
-            "usage: ktann-mutable-graph DATASET NEW_OUTPUT [RECORDS] [ROUNDS] [INTERNAL_MIN:MAX]"
+            "usage: ktann-mutable-tree DATASET NEW_OUTPUT [RECORDS] [ROUNDS] [INTERNAL_MIN:MAX]"
                 .into(),
         );
     }
@@ -231,7 +231,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         &options,
         output.join("database"),
     )?);
-    let raw = RocksDbBackend::new(database, BackendNamespace::new("mutable-graph-experiment")?)?;
+    let raw = RocksDbBackend::new(database, BackendNamespace::new("mutable-tree-experiment")?)?;
     let (raw, counters) = MeasuredBackend::new(raw);
     let runtime_config = RuntimeConfig::default()
         .with_maintenance(2, 1024)?

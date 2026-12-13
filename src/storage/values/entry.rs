@@ -115,9 +115,8 @@ impl PartialEq for LeafRaBitQ {
 /// A leaf-partition entry envelope (its Record ID is carried solely by the
 /// logical key).
 ///
-/// The sign-code payload length (`20 + 8 * ceil(dimension / 64)`) is fixed by `IndexManifest`;
-/// its canonicality (including rejecting `-128` code bytes) is owned by the
-/// `rabitq` module.
+/// The sign-code payload length (`20 + 8 * ceil(dimension / 64)`) is fixed by
+/// `IndexManifest`; its canonicality is owned by the `rabitq` module.
 #[derive(Clone, PartialEq)]
 pub struct LeafEntry {
     fields: Box<[Value]>,

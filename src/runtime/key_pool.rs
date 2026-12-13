@@ -34,7 +34,7 @@ use super::lifecycle::RetryPolicy;
 use super::writes::{self, StepControl};
 
 /// Partition Keys reserved per index-wide `PartitionKeyAllocator` advance (ADR 0013).
-pub(crate) const RESERVATION_CHUNK: u32 = 65_536;
+const RESERVATION_CHUNK: u32 = 65_536;
 
 /// Non-empty inclusive range `[next, last]` of unissued local Partition Keys.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -213,7 +213,7 @@ mod tests {
     use std::collections::BTreeSet;
     use std::sync::Arc;
 
-    use crate::api::{ErrorKind, IndexConfig, LogicalIndexId, Metric, PartitionKey, RuntimeConfig};
+    use crate::api::{ErrorKind, IndexConfig, Metric, PartitionKey, RuntimeConfig};
     use crate::runtime::Runtime;
     use crate::runtime::lifecycle::RetryPolicy;
     use crate::runtime::writes::test_backend::{Fault, MiniBackend};
@@ -405,7 +405,6 @@ mod tests {
             .expect_err("not enough for root split");
         assert_eq!(err.kind(), ErrorKind::IdExhausted);
 
-        let _ = LogicalIndexId::new(1).unwrap();
         runtime.shutdown().await.expect("shutdown");
     }
 }

@@ -4,14 +4,14 @@
 //! verification contracts of ADR 0019 and `docs/design/runtime-operations.md` §6:
 //!
 //! - [`verify`] streams the full index-owned keyspace in `O(1)` record-ledger
-//!   memory: adjacent `RecordGroup` (`0x01`) entries validate exact
-//!   `Record`+`Location` pairing, orphan `Payload` absence, and canonical
-//!   `TreeKey` agreement immediately, while dual commutative 128-bit wrapping
-//!   sums (`membership_sum` and `projection_sum`) plus exact counts prove
-//!   1-to-1 `(Record, Location, LeafEntry)` membership and non-Tree-Key field
-//!   projection equality across `0x01` and `0x04`. Tree topology, exact counts,
-//!   `ChildEntry` digests, `ChildDelta` windows, and
-//!   allocator high-water marks are audited in the same ordered pass. Under
+//!   memory: adjacent `RecordGroup` entries validate exact `Record`+`Location`
+//!   pairing, orphan `Payload` absence, and canonical `TreeKey` agreement
+//!   immediately, while dual commutative 128-bit wrapping sums
+//!   (`membership_sum` and `projection_sum`) plus exact counts prove 1-to-1
+//!   `(Record, Location, LeafEntry)` membership and non-Tree-Key field
+//!   projection equality across `RecordGroup` and `Partition`. Tree topology,
+//!   exact counts, `ChildEntry` digests, `ChildDelta` windows, and allocator
+//!   high-water marks are audited in the same ordered pass. Under
 //!   [`VerifyMode::SingleSnapshot`], one backend read transaction pins the whole
 //!   audit; under [`VerifyMode::Quiescent`], [`SnapshotReader`] proactively
 //!   renews the read snapshot at scan-page boundaries (re-validating the Active
@@ -82,8 +82,8 @@ const QUIESCENT_RENEWAL_INTERVAL: Duration = Duration::from_secs(2);
 const QUIESCENT_RENEWAL_PAGES: usize = 16;
 
 /// Maximum leaf entries checked per batched `Record`+`Location` lookup in
-/// [`verify_partition`]. Covers typical `leaf_max = 512` leaves in one RTT
-/// while keeping over-full leaves bounded in memory.
+/// [`verify_partition`]. Covers typical default-sized leaves in one RTT while
+/// keeping over-full leaves bounded in memory.
 const PARTITION_RECORD_BATCH: usize = 512;
 
 /// Runs the bounded read-only audit of one Logical Index.
@@ -1274,8 +1274,8 @@ fn process_item(
         (LogicalKey::MaintenanceHint { .. }, PersistentValue::MaintenanceHint) => {}
         // The Manifest was validated before the scan; namespace keys cannot
         // sort inside the index-owned range, and a successful typed decode
-        // always yields the key's value family. `BuildState` (`0x05`) is
-        // deleted atomically on activation, so it is reported below.
+        // always yields the key's value family. `BuildState` is deleted
+        // atomically on activation, so any leftover key is reported below.
         (LogicalKey::Manifest(_), _)
         | (LogicalKey::PartitionKeyAllocator(_), PersistentValue::PartitionKeyAllocator(_))
         | (LogicalKey::IndexIdAllocator, _)

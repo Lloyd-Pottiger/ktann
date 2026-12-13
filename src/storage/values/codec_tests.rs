@@ -321,7 +321,7 @@ fn index_value_family_golden_bytes() {
             .expect("encode"),
         b"\x09\x04\x02\x81\x3c\x01\x3f\x00\x00\x7f\x00\x00\x00\x00\x00\x00\x00\x00"
     );
-    // Removed legacy tag 0x08 (`PartitionCentroid`) is rejected fail-closed.
+    // Unassigned value tag 0x08 is rejected fail-closed.
     assert_corrupt(codec.decode(
         &LogicalKey::ChildEntry {
             index: id(1),
@@ -334,7 +334,7 @@ fn index_value_family_golden_bytes() {
         ),
     ));
 
-    // LeafEntry: no embedded Record ID, 0 field bytes on pure-vector indexes, 9B RaBitQ at dim=1.
+    // LeafEntry: no embedded Record ID, 0 field bytes on pure-vector indexes, 28B RaBitQ sign code at dim=1.
     let mut leaf = vec![0x0a];
     leaf.extend_from_slice(&ZERO_CODE);
     assert_eq!(
@@ -1013,7 +1013,7 @@ fn claimed_build_state_golden_and_malformed_values() {
 }
 
 #[test]
-fn internal_header_golden_bounds_and_retired_graph_tags_fail_closed() {
+fn internal_header_golden_bounds_and_unassigned_tags_fail_closed() {
     let valid_internal =
         PartitionHeader::new_internal(2, 64, 5, Some(pk(1)), PartitionTransition::Ready, [2; 16])
             .expect("valid internal header");
@@ -1049,9 +1049,11 @@ fn internal_header_golden_bounds_and_retired_graph_tags_fail_closed() {
     assert_corrupt(
         StoredHeader::decode_raw(Bytes::from(bad_empty)).map(PersistentValue::PartitionHeader),
     );
-    // Retired graph value tags (0x12, 0x13) fail closed on decode.
-    for retired_tag in [0x12_u8, 0x13_u8] {
-        assert_corrupt(index_codec.decode(&header_key, Bytes::from(vec![retired_tag, 0, 0, 0, 0])));
+    // Unassigned value tags (0x12, 0x13) fail closed on decode.
+    for unassigned_tag in [0x12_u8, 0x13_u8] {
+        assert_corrupt(
+            index_codec.decode(&header_key, Bytes::from(vec![unassigned_tag, 0, 0, 0, 0])),
+        );
     }
 }
 

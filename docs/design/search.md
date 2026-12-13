@@ -156,28 +156,28 @@ and hosts.
 ## 4. Tree Key enumeration
 
 [Filtering](filtering.md#4-conservative-tree-key-planning) derives exact Tree Key
-sets (`TreeKeyPlan::ExactKeys`) or conservative disjoint directory ranges
-(`MAX_TREE_KEY_SCAN_RANGES = 1_024`). For zero-Tree-Key indexes and single-key
-`ExactKeys` plans, search coalesces `Manifest`, `TreeManifest`, and the
-speculative root view (`Header` and `LeafCounter` of the Runtime's advisory
-`RootHintCache` entry, defaulting to `PartitionKey(1)`) into one startup
-`batch_get`, validating `Manifest` via zero-allocation
-`expected_active_manifest_bytes` `memcmp` (and falling back to full decode on
-mismatch). When the decoded `TreeManifest.root` matches the hinted root, the
-prefetched root header is reused with zero extra round trips; on a stale hint
-(after a root split), traversal fetches the authoritative root cleanly and
-refreshes `RootHintCache`.
+sets (`TreeKeyPlan::ExactKeys`) or conservative disjoint directory ranges. For
+zero-Tree-Key indexes and single-key `ExactKeys` plans, search coalesces
+`Manifest`, `TreeManifest`, and the speculative root view (`Header` and
+`LeafCounter` of the Runtime's advisory `RootHintCache` entry, defaulting to
+`PartitionKey(1)`) into one startup `batch_get`, validating `Manifest` via
+zero-allocation `expected_active_manifest_bytes` `memcmp` (and falling back to
+full decode on mismatch). When the decoded `TreeManifest.root` matches the
+hinted root, the prefetched root header is reused with zero extra round trips;
+on a stale hint (after a root split), traversal fetches the authoritative root
+cleanly and refreshes `RootHintCache`.
 
 When planning yields multi-key `ExactKeys`, startup coalesces `Manifest`
 validation with the first `TreeManifest` `batch_get` chunk (always validating
 `Manifest` first before decoding any directory key); otherwise startup
 coalesces `Manifest` validation with the first directory scan wave
-(`DIRECTORY_BATCH_SCAN = 32`) via `batch_get_and_scan`, continuing remaining
-pages with `scan_raw_validated` or `batch_scan_raw_validated` waves, capturing
-each tree's authoritative `root` `PartitionKey` and counting every decoded key
-against one global `scanned_tree_keys` budget. Non-mixed filters share one
-`TreePredicates::Shared` residual without per-tree AST cloning while mixed
-filters specialize per tree. Enumeration finishes before partition traversal.
+([Filtering](filtering.md#4-conservative-tree-key-planning)) via
+`batch_get_and_scan`, continuing remaining pages with `scan_raw_validated` or
+`batch_scan_raw_validated` waves, capturing each tree's authoritative `root`
+`PartitionKey` and counting every decoded key against one global
+`scanned_tree_keys` budget. Non-mixed filters share one `TreePredicates::Shared`
+residual without per-tree AST cloning while mixed filters specialize per tree.
+Enumeration finishes before partition traversal.
 
 ## 5. Filter integration
 
@@ -251,8 +251,8 @@ End-to-end search critical path (`src/runtime/search.rs` -> `src/search/plan.rs`
 Search is **strictly read-only**: it performs no storage writes and makes no
 `FixupQueue` offers or locks. Transient `RetryableAbort` restarts the attempt against a fresh
 snapshot (reusing `PreparedSearch` and warm `PartitionCache` entries) under the
-configured retry policy; non-retryable errors such as FoundationDB `1007
-transaction_too_old` propagate immediately as `ErrorKind::Backend`.
+configured retry policy; non-retryable backend errors (such as snapshot expiry,
+see [Storage](storage.md#32-foundationdb)) propagate immediately.
 
 Ties resolve by distance, Tree Key ordinal, and Partition Key. Following
 [ADR 0019](../adr/0019-fail-closed-and-verify-offline.md), incoming-edge
@@ -295,8 +295,8 @@ Cache body misses load via unified `scan_bodies_lockstep`: up to
 `BODY_PREFETCH_MAX_BYTES = 32 MiB`) issue `batch_scan_raw_validated` in lockstep
 across continuation pages (`BODY_SCAN_LIMITS`: 2,048 items / 1 MiB per leg, so a whole default-capacity leaf is one page),
 validating complete body counts before batch-installing into `PartitionCache`.
-CPU work scheduling (`CoopBudget` yielding and inline vs blocking-pool HNSW
-offload) is governed by [Runtime ownership](runtime-operations.md#1-runtime-ownership).
+CPU work scheduling (`CoopBudget` yielding) is governed by
+[Runtime ownership](runtime-operations.md#1-runtime-ownership).
 
 ### 6.3 Candidate selection
 
@@ -458,8 +458,8 @@ size, reserved once at traversal start). Exceeding it returns `LimitExceeded`.
 - Predicate tests verify NNF and columnar evaluation against a SQL
   three-valued oracle.
 - Deterministic tests verify DNF planning, traversal ordering, filtered
-  `EffectiveLeaves` wave floor/anti-starvation, lazy HNSW->Exact fallback, all
-  exhaustion flags, and intermediate topology traversal.
+  `EffectiveLeaves` wave floor/anti-starvation, all exhaustion flags, and
+  intermediate topology traversal.
 - Cache tests prove snapshot-epoch validation across `leaf`, `internal`, and
   leaf `record` levels, invalidation across upserts and
   deletes, cold-vs-warm parity, and fail-closed corruption handling.

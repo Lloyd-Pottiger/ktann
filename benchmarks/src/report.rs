@@ -419,7 +419,7 @@ pub struct ConstructionMeasurements {
 pub struct ConstructionPhase {
     /// Wall time, process resources, logical IO and write/maintenance work.
     pub resources: PhaseResources,
-    /// Gate waits and native actor occupancy; these can overlap wall time.
+    /// Blocking-slot waits and native call hold times; these can overlap wall time.
     pub admission: AdmissionSummary,
     /// Cache activity and accounted bytes at the phase boundary.
     pub cache: CacheSummary,
@@ -443,7 +443,7 @@ pub struct SteadyStateMeasurements {
     pub per_query_recall: Vec<f64>,
     /// Independent replay after timing and resource snapshots; no oracle IO is timed.
     pub quality_diagnostics: Option<QualityDiagnostics>,
-    /// Routing-only counters and elapsed compute/merge samples, excluding body IO.
+    /// Routing-only counters, excluding body IO.
     pub routing: RoutingMeasurements,
     /// Timed-region wall-clock duration.
     pub wall_seconds: f64,
@@ -887,9 +887,9 @@ pub struct CacheSummary {
 /// Backend resource admission distributions.
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct AdmissionSummary {
-    /// RocksDB wait for a native actor slot, milliseconds.
+    /// RocksDB wait for a native blocking slot, milliseconds.
     pub blocking_wait_ms: Distribution,
-    /// RocksDB native actor hold time, milliseconds.
+    /// RocksDB native blocking-slot hold time, milliseconds.
     pub blocking_held_ms: Distribution,
 }
 
@@ -1065,14 +1065,6 @@ mod tests {
 pub struct RoutingMeasurements {
     /// Distances evaluated by exact internal routing, excluding leaf work.
     pub distances: u64,
-    /// Complete internal partitions consumed, grouped by actual tree level.
-    pub parent_visits_by_level: BTreeMap<String, u64>,
-    /// Candidates presented to the per-tree/level beam container.
-    pub merge_candidates: u64,
-    /// Per-parent compute wall time in milliseconds; this is not thread CPU time.
-    pub compute_ms: Distribution,
-    /// Per-parent candidate merge wall time in milliseconds.
-    pub merge_ms: Distribution,
 }
 
 /// Per-query quality decomposition, separate from measured latency/QPS.

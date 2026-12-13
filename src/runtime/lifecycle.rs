@@ -79,7 +79,7 @@ pub(crate) fn full_jitter(interval: Duration, sample: u64) -> Duration {
 
 /// Computes one full-jittered exponential backoff delay in
 /// `[0, min(initial * 2^attempt, max)]`.
-pub(crate) fn backoff_delay(initial: Duration, max: Duration, attempt: u32) -> Duration {
+fn backoff_delay(initial: Duration, max: Duration, attempt: u32) -> Duration {
     let interval = backoff_interval(initial, max, attempt);
     if interval.is_zero() {
         return Duration::ZERO;
@@ -123,7 +123,7 @@ impl RetryPolicy {
     }
 
     /// Whether one more failed attempt would exhaust the policy.
-    pub fn would_exhaust(self, failed_attempts: u32) -> bool {
+    pub(crate) fn would_exhaust(self, failed_attempts: u32) -> bool {
         failed_attempts.saturating_add(1) >= self.attempts
     }
 
@@ -143,7 +143,7 @@ impl RetryPolicy {
 
     /// Waits the jittered backoff interval for one failed attempt, aborting
     /// immediately with `ErrorKind::Cancelled` if `cancel` triggers.
-    pub(crate) async fn wait_cancellable(
+    async fn wait_cancellable(
         self,
         failed_attempts: u32,
         cancel: Option<&CancellationToken>,

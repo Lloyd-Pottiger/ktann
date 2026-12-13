@@ -6,9 +6,6 @@ use support::{boot_foundationdb, clear_test_keys};
 
 #[path = "../../tests/support/bulk_load_adapter.rs"]
 mod bulk_load_adapter;
-#[path = "../../tests/support/oracle.rs"]
-#[allow(dead_code)]
-mod oracle;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires a local FoundationDB 7.3 client and cluster"]

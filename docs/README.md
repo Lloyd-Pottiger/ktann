@@ -37,19 +37,19 @@ are the single source of truth for current contracts and constants.
 | 0005 | [Keep exact filter projections in Leaf Entries without leaf synopses](adr/0005-strong-leaf-prefilter.md) |
 | 0006 | [Maintain topology through searchable incremental states](adr/0006-incremental-searchable-topology.md) |
 | 0007 | [Keep exact child membership without authoritative reverse parent pointers](adr/0007-exact-internal-membership-without-parent-pointers.md) |
-| 0008 | [Reselect merge targets through same-level routing](adr/0008-reselect-merge-targets.md) |
-| 0009 | [Use absolute RaBitQ leaves with exact reranking](adr/0009-rabitq-with-exact-reranking.md) |
+| 0008 | [Reselect merge targets through bounded same-level routing](adr/0008-reselect-merge-targets.md) |
+| 0009 | [Use center-relative 1-bit RaBitQ leaves with certified exact reranking](adr/0009-rabitq-with-exact-reranking.md) |
 | 0010 | [Cache decoded search bodies with snapshot validation](adr/0010-snapshot-validated-partition-cache.md) |
 | 0011 | [Expose bounded approximate search](adr/0011-bounded-deterministic-approximate-search.md) |
 | 0012 | [Retry whole mutations without record revisions](adr/0012-retry-whole-mutations-without-record-revisions.md) |
-| 0013 | [Allocate stable partition identities in per-tree ranges](adr/0013-stable-partition-identity.md) |
-| 0014 | [Expose split targets before draining their source](adr/0014-expose-then-drain-splits.md) |
+| 0013 | [Allocate stable partition identities from an index-wide allocator](adr/0013-stable-partition-identity.md) |
+| 0014 | [Atomic leaf splits with expose-then-drain fallback](adr/0014-expose-then-drain-splits.md) |
 | 0015 | [Grow an incremental binary K-means tree from an empty root](adr/0015-incremental-binary-kmeans-tree.md) |
 | 0016 | [Store partition authority and entries as independent KV values](adr/0016-fine-grained-partition-storage.md) |
 | 0017 | [Allocate non-reusable Logical Index IDs and govern them with manifests](adr/0017-manifest-governed-index-lifecycle.md) |
-| 0018 | [Store the persistent format version in the Index Manifest](adr/0018-version-the-persistent-index-format.md) |
+| 0018 | [Share one persistent format version across index storage and bulk artifacts](adr/0018-version-the-persistent-index-format.md) |
 | 0019 | [Fail closed and verify invariants outside hot paths](adr/0019-fail-closed-and-verify-offline.md) |
-| 0020 | [Use Tree Manifests as the forest directory](adr/0020-tree-manifest-directory.md) |
+| 0020 | [Use Tree Manifests as the forest directory and root authority](adr/0020-tree-manifest-directory.md) |
 | 0023 | [Reuse committed internal bodies during foreground routing](adr/0023-committed-internal-routing-cache.md) |
 | 0024 | [Support an ephemeral production Memory adapter](adr/0024-production-memory-adapter.md) |
 | 0026 | [Reserve Bulk Builds through the Index lifecycle](adr/0026-building-reservations.md) |

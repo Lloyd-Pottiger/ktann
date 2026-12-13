@@ -24,9 +24,11 @@
 //!   same-level `Ready` target via bounded O(log N) descent (ADR 0008); when
 //!   no `Ready` target exists the attempt rolls back and retries under the
 //!   shared [`RetryPolicy`], surfacing `ContentionExhausted` on exhaustion.
-//! - **Writes.** Immutable `VectorRecord`, `OpaquePayload`, and `LeafEntry`
-//!   bytes are pre-encoded once per operation in `PreparedRecord` and queued
-//!   via `put_raw_validated` without cloning or re-encoding across retries.
+//! - **Writes.** Immutable `VectorRecord` and `OpaquePayload` bytes are
+//!   pre-encoded once per operation in `PreparedRecord` (each `LeafEntry` is
+//!   encoded per attempt against its routed target's `LeafCenter`) and queued
+//!   via `put_raw_validated` without cloning or re-encoding vectors or payloads
+//!   across retries.
 //!   Commutative `LeafCounter` adds and `MaintenanceHint` puts accumulate per
 //!   leaf in `LeafAccumulator::flush_actionable` and commit via `apply_final`
 //!   in canonical key order, so concurrent batches writing the same leaf do

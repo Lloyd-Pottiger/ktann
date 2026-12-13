@@ -1,10 +1,6 @@
-//! Sharded segment ingestion, leaf construction, intra-shard flat balanced Lloyd,
-//! direct serving KV encoding, and shared stage codecs.
-//!
-//! Implements the scatter and leaves stages (underfull shard remapping, recursive
-//! balanced leaf building, and intra-shard flat balanced Lloyd refinement) and the
-//! sorted serving KV encoding of the Build Units (Records with global Record-ID
-//! verification, upper trees, and leaves).
+//! Record-stream scatter ingestion, leaf construction, intra-shard flat balanced
+//! Lloyd refinement, upper-tree planning and encoding, bucket location
+//! verification, and shared stage/spill codecs.
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BinaryHeap, HashMap, VecDeque};
@@ -75,7 +71,7 @@ fn run_scoped_workers<R: Send>(
 
 /// Runs `f` over dynamically work-stolen immutable slice chunks using `workers`-bounded
 /// scoped OS threads, returning chunk outputs in exact ascending input order.
-pub(crate) fn parallel_chunks<T, R, F>(items: &[T], workers: usize, f: F) -> Result<Vec<R>>
+fn parallel_chunks<T, R, F>(items: &[T], workers: usize, f: F) -> Result<Vec<R>>
 where
     T: Sync,
     R: Send,
@@ -145,13 +141,7 @@ impl ShardRows {
         }
     }
 
-    pub(crate) fn push_packed(
-        &mut self,
-        tree_key: TreeKey,
-        id: Bytes,
-        fields: Bytes,
-        rot_vec: &[f32],
-    ) {
+    fn push_packed(&mut self, tree_key: TreeKey, id: Bytes, fields: Bytes, rot_vec: &[f32]) {
         self.vectors.extend_from_slice(rot_vec);
         self.rows.push(CompactMeta {
             tree_key,
@@ -354,7 +344,7 @@ pub(crate) fn verify_bucket_locations(
     map: &ShardMap,
     locs: &mut [ShardLocation],
 ) -> Result<()> {
-    let expected = map.bucket_ids.get(bucket as usize).copied().unwrap_or(0);
+    let expected = map.bucket_ids().get(bucket as usize).copied().unwrap_or(0);
     if expected == 0 || locs.len() as u64 != expected {
         return Err(corrupt());
     }
@@ -766,7 +756,7 @@ pub(crate) fn build_shard_leaves_with_parallelism(
     Ok(BuiltShard { rows, leaves })
 }
 
-pub(crate) fn compute_leaf_centroid(
+fn compute_leaf_centroid(
     kernel: &VectorKernel,
     rows: &ShardRows,
     members: &[usize],
@@ -1690,9 +1680,6 @@ pub(crate) struct InternalNodePlan {
 
 type EncodedNodeBatch = (Vec<(Bytes, Bytes)>, ConservationDigest, ConservationDigest);
 
-/// Encoded outputs from a slice of Leaf Partitions.
-pub(crate) type EncodedLeafShard = EncodedLeafBatch;
-
 /// Encodes a slice of Leaf Partitions into canonical KV bytes via [`LeafBatchEmitter`].
 pub(crate) fn encode_leaf_slice(
     manifest: &IndexManifest,
@@ -1701,7 +1688,7 @@ pub(crate) fn encode_leaf_slice(
     assignments: &[LeafAssignment],
     hard_limits: HardLimits,
     check: &(dyn Fn() -> Result<()> + Sync),
-) -> Result<EncodedLeafShard> {
+) -> Result<EncodedLeafBatch> {
     if leaves.len() != assignments.len() {
         return Err(corrupt());
     }
@@ -2101,7 +2088,7 @@ impl ScratchWriter {
         Ok(())
     }
 
-    pub(crate) fn f32s(&mut self, values: &[f32]) -> Result<()> {
+    fn f32s(&mut self, values: &[f32]) -> Result<()> {
         for &v in values {
             if !v.is_finite() {
                 return Err(corrupt());
@@ -2154,7 +2141,7 @@ impl<'a> ScratchCursor<'a> {
         self.buf.len()
     }
 
-    pub(crate) fn check_min_items(&self, count: usize, min_item_bytes: usize) -> Result<()> {
+    fn check_min_items(&self, count: usize, min_item_bytes: usize) -> Result<()> {
         if (count as u64).saturating_mul(min_item_bytes as u64) > (self.buf.len() as u64) {
             return Err(corrupt());
         }
@@ -2224,7 +2211,7 @@ impl<'a> ScratchCursor<'a> {
         TreeKey::from_encoded(tree_types, self.bytes(0, MAX_TREE_KEY_BYTES)?)
     }
 
-    pub(crate) fn f32s_into(&mut self, dst: &mut [f32]) -> Result<()> {
+    fn f32s_into(&mut self, dst: &mut [f32]) -> Result<()> {
         let raw = self.take(dst.len().checked_mul(4).ok_or_else(corrupt)?)?;
         for (slot, chunk) in dst.iter_mut().zip(raw.as_chunks::<4>().0.iter()) {
             let bits = u32::from_be_bytes(*chunk);
@@ -2237,7 +2224,7 @@ impl<'a> ScratchCursor<'a> {
         Ok(())
     }
 
-    pub(crate) fn f32s(&mut self, dim: usize) -> Result<Box<[f32]>> {
+    fn f32s(&mut self, dim: usize) -> Result<Box<[f32]>> {
         let mut dst = vec![0.0_f32; dim];
         self.f32s_into(&mut dst)?;
         Ok(dst.into_boxed_slice())
@@ -2379,7 +2366,7 @@ pub(crate) fn shard_locations_by_bucket(
     if built.leaves.len() != leaf_pks.len() {
         return Err(corrupt());
     }
-    let mut by_bucket = vec![Vec::new(); map.id_bucket_count() as usize];
+    let mut by_bucket = vec![Vec::new(); map.id_buckets() as usize];
     for (leaf, &pk) in built.leaves.iter().zip(leaf_pks) {
         for &row_idx in &leaf.members {
             let id = &built.rows.rows.get(row_idx).ok_or_else(corrupt)?.id;

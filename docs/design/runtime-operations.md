@@ -7,14 +7,13 @@ whole-system validation matrix.
 ## 1. Runtime ownership
 
 `RuntimeInner` owns backend access, configuration, `PartitionCache`, optional
-bounded `FixupQueue` and `GraphMaintenance` (omitted when
-`maintenance_workers == 0`, including `RuntimeConfig::read_only()`), the
-bounded ADR 0013 process-local `PartitionKeyPool`, maintenance workers,
-`RetryPolicy`, shutdown state, and foreground in-flight tracking. `Runtime`,
-`Index`, and `BulkBuildJob` handles share an `Arc<RuntimeHandle>` retaining
-`RuntimeInner`; internal workers hold only `Weak` references so they cannot
-keep resources alive after the final public handle drops. Explicit `shutdown`
-closes admission across all handles.
+bounded `FixupMaintenance` (omitted when `maintenance_workers == 0`, including
+`RuntimeConfig::read_only()`), the bounded ADR 0013 process-local
+`PartitionKeyPool`, advisory `RootHintCache`, maintenance workers, shutdown
+state, and foreground in-flight tracking. `Runtime`, `Index`, and `BulkBuildJob`
+handles share an `Arc<RuntimeHandle>` retaining `RuntimeInner`; dropping the
+final public handle triggers shutdown so background workers exit rather than
+keeping resources alive. Explicit `shutdown` closes admission across all handles.
 
 Foreground admission and CPU/IO scheduling follow one bounded pipeline:
 
@@ -258,8 +257,9 @@ caps stops the audit with `complete: false`.
 ## 7. Operational limitations
 
 - Demand-driven maintenance offers no cluster-wide time-bound convergence SLA.
-- `Runtime::shutdown` awaits backend native cleanup (`RocksDbBackend` actor
-  drain); dropping a final handle without `shutdown` detaches native cleanup.
+- `Runtime::shutdown` awaits backend native cleanup (`RocksDbBackend`
+  `BlockingPool::wait_for_idle`); dropping a final handle without `shutdown`
+  detaches native cleanup.
 - Verification has no repair mode; full-index `VerifyMode::Quiescent` audits
   assume writes are paused (or target a read-only/restored cluster), while live
   FoundationDB audits use scoped `verify_partition` and `verify_tree`.

@@ -587,9 +587,8 @@ async fn rollback_discards_the_whole_mutation() {
 }
 
 /// Concurrent foreground inserts with strictly increasing monotonic
-/// non-Tree-Key fields into the same leaf must commit with zero conflicts
-/// because no mutable per-leaf Synopsis exists and Leaf Counter updates
-/// commute.
+/// non-Tree-Key fields into the same leaf commit with zero conflicts
+/// because Leaf Counter updates commute via atomic adds.
 #[tokio::test]
 async fn concurrent_monotonic_field_inserts_into_same_leaf_commit_without_conflict() {
     let backend = MemoryBackend::new();

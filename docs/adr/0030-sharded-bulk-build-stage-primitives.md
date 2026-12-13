@@ -40,20 +40,21 @@ index does not account for.
    then `EmitTreeTop` + `EmitRecords`) are deterministic functions of the build
    inputs and the plan's pinned memory budget. Multi-shard heavy trees above the
    3-level threshold emit shard-local level-2 partitions directly inside
-   `EmitShard`, eliminating cross-wave `ShardState` materialization and a second
-   barrier. Every attempt of a Build Unit writes the same key set with the same
+   `EmitShard`, keeping level-2 construction single-pass without persisting
+   intermediate shard state across waves. Every attempt of a Build Unit writes the same key set with the same
    bytes. A claimed monotonic epoch binds the Shard Map digest under
    `get_for_update`, and every write conflict-protects `(IndexManifest, BuildState)`
    against that epoch and map digest, so stale writers cannot commit.
 4. **Publish from opaque Unit Receipts.** Each unit returns an opaque canonical
    receipt carrying its Record-ID interval, Partition Key spans, Tree Manifest
-   high-water marks, counts, and 128-bit wrapping `xxh3_128` membership and
+   roots, counts, and 128-bit wrapping `xxh3_128` membership and
    closure digests. Publication requires one receipt per unit of the claimed
-   epoch, disjoint intervals and spans, one `ROOT` per tree under its
-   high-water mark, exact `expected_items` counts, and both conservation
-   equations, then flips `Building -> Active` atomically. Receipts carry no MAC:
-   a caller that could forge one can already write the backend; the checks catch
-   driver and builder errors.
+   epoch, disjoint intervals and spans, one `ROOT` per tree covered by a written
+   partition span, exact `expected_items` counts, and both conservation
+   equations, then initializes the index-wide `PartitionKeyAllocator` to the
+   maximum allocated `PartitionKey` and flips `Building -> Active` atomically.
+   Receipts carry no MAC: a caller that could forge one can already write the
+   backend; the checks catch driver and builder errors.
 5. **Run the single-machine build as a local driver over the same
    primitives.** `complete` passes typed values directly when resident, but
    shares stage code, unit planning, fencing, receipts, and publication

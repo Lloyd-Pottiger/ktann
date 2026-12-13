@@ -2,9 +2,9 @@
 
 KTANN supports temporary and rebuildable indexes without a native storage
 library or external service. Provide `ktann-memory` as a production adapter
-beside `ktann-rocksdb` and `ktann-foundationdb`. This supersedes only ADR 0002's
-restriction that in-memory backends exist exclusively in tests. It does not
-change the backend-neutral transactional interface or persistent formats.
+beside `ktann-rocksdb` and `ktann-foundationdb` implementing the same
+backend-neutral transactional interface and persistent formats
+([ADR 0002](0002-transactional-kv-interface.md)).
 
 A new `MemoryBackend` creates an isolated Backend Namespace; cloning shares
 the same keyspace. Data survives while the backend is retained, but never
@@ -26,8 +26,8 @@ Use this same implementation in core functional and fault-injection tests.
 The optional `test-support` feature adds explicit commit outcomes, crash replay,
 resource instrumentation, and simulated adapter limits at the
 actual transaction and commit boundaries. Default builds compile out these
-controls and their state. The former deterministic test backend and its shared
-wrapper are removed, so tests exercise the production snapshot, staging,
-conflict-validation, and publication paths. Durable restart remains only a
+controls and their state. Tests exercise the production snapshot, staging,
+conflict-validation, and publication paths directly without a separate
+test-only transaction engine. Durable restart remains only a
 test simulation, never a persistence promise. The adapter also runs the shared
 backend contract and real-vector recall/lifecycle suites.

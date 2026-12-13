@@ -449,7 +449,7 @@ impl RuntimeConfig {
     }
 
     /// Sets default Search Budgets; [`SearchBudgets`] constructors already
-    /// enforce the v1 hard caps.
+    /// enforce the hard caps.
     #[must_use]
     pub const fn with_default_search_budgets(mut self, budgets: SearchBudgets) -> Self {
         self.default_search_budgets = budgets;

@@ -298,7 +298,7 @@ async fn telemetry_redaction_and_metric_contract_cover_all_paths() {
     // settle all 20 live records.
     audit::settle(&index, &backend, 20).await;
 
-    // Two filtered searches exercise MinMax pruning + cache miss/hit; the tight
+    // Two filtered searches exercise exact leaf filtering + cache miss/hit; the tight
     // budget search deterministically exhausts `visited_partitions`.
     index
         .search(search_request(3))

@@ -79,6 +79,7 @@ impl TreeKey {
     ///
     /// Malformed, truncated, noncanonical, overlong, or trailing bytes fail as
     /// [`ErrorKind::Corruption`].
+    #[cfg(any(test, feature = "test-support"))]
     pub fn values(&self, types: &[DataType]) -> Result<Vec<Value>> {
         decode_complete(types, &self.0)
     }
@@ -89,11 +90,7 @@ impl TreeKey {
     }
 
     /// Appends an ordered field sequence without an intermediate key buffer.
-    pub(super) fn append_fields(
-        types: &[DataType],
-        values: &[Value],
-        out: &mut Vec<u8>,
-    ) -> Result<()> {
+    fn append_fields(types: &[DataType], values: &[Value], out: &mut Vec<u8>) -> Result<()> {
         if types.len() != values.len() {
             return Err(Error::invalid_argument());
         }
@@ -190,7 +187,7 @@ impl TreeKey {
     /// Validates and decodes a complete encoded Tree Key slice into
     /// stack-resident borrowed scalars (allocating only for strings containing
     /// escaped NULs), then invokes `f` on the decoded slice.
-    pub(crate) fn with_decoded_bytes<R>(
+    fn with_decoded_bytes<R>(
         types: &[DataType],
         bytes: &[u8],
         f: impl FnOnce(&[TypedScalarRef<'_>]) -> Result<R>,
@@ -252,7 +249,7 @@ pub(super) fn take_array<const N: usize>(bytes: &[u8]) -> Result<[u8; N]> {
     slice.try_into().map_err(|_| corrupt())
 }
 
-/// Appends `bytes` with the v1 tuple escaping: `0x00` becomes `0x00 0xFF` and
+/// Appends `bytes` with canonical tuple escaping: `0x00` becomes `0x00 0xFF` and
 /// `0x00 0x00` terminates the string. Other bytes after `0x00` are invalid.
 pub(crate) fn push_escaped_terminated(out: &mut Vec<u8>, bytes: &[u8]) {
     for &byte in bytes {
@@ -333,7 +330,7 @@ pub(crate) fn scan_escaped_terminated(bytes: &[u8], maximum: usize) -> Result<Es
 /// sequence contains, so the decoded string is valid UTF-8 exactly when every
 /// literal segment between escapes is; validating the borrowed segments keeps
 /// the check allocation-free while accepting the same encodings as
-/// [`decode_scalar`].
+/// [`decode_scalar_borrowed`].
 fn check_string(bytes: &[u8]) -> Result<usize> {
     let mut decoded = 0;
     let mut offset = 0;
@@ -444,6 +441,7 @@ impl DecodedScalar<'_> {
         }
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     fn into_value(self) -> Value {
         match self {
             Self::Bool(v) => Value::Bool(v),
@@ -498,6 +496,7 @@ fn decode_scalar_borrowed(ty: DataType, bytes: &[u8]) -> Result<(DecodedScalar<'
 }
 
 /// Decodes a complete Tree Key encoding, rejecting trailing bytes.
+#[cfg(any(test, feature = "test-support"))]
 fn decode_complete(types: &[DataType], bytes: &[u8]) -> Result<Vec<Value>> {
     if bytes.len() > MAX_TREE_KEY_BYTES {
         return Err(corrupt());
