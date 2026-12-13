@@ -1,10 +1,10 @@
 //! The local Bulk Build driver: the stage primitives run in one process.
 //!
 //! It plans over the opened `InputSnapshot`, selects resident or spill mode from exact
-//! segment metadata and sampled row sizes, runs `Scatter -> Shard Map -> Leaves -> Unit Plan`
-//! over [`StageStore`], drops the planning structures before claiming an epoch, executes
-//! every Build Unit through [`super::bulk_units`] in dependency order, and publishes the
-//! collected receipts.
+//! segment metadata and sampled row sizes, runs `Scatter -> Shard Map` over [`StageStore`],
+//! drops the planning structures before claiming an epoch, executes the two Build Unit waves
+//! (`EmitShard`, then `EmitTreeTop` + `EmitRecords`) through [`super::bulk_units`], and
+//! publishes the collected receipts.
 
 use std::collections::HashMap;
 use std::fs;
@@ -21,19 +21,15 @@ use crate::api::{
 use crate::bulk::graphs::GraphMemoryBudget;
 use crate::bulk::plan::ID_BUCKET_ENTRY_OVERHEAD;
 use crate::bulk::sharded::{
-    IdFrameEntry, Level2Node, ScratchWriter, SegmentIngest, ShardLocation, ShardRows, ShardState,
-    decode_id_entries, decode_leaf_parents, decode_level2, decode_level2_centroids,
-    decode_shard_centers, decode_shard_locations, decode_shard_slice, decode_shard_state_stream,
-    encode_shard_centers, ingest_segment_range, shard_body_len, shard_locations_by_bucket,
-    write_id_entries, write_leaf_parents, write_level2, write_shard_body, write_shard_locations,
-    write_shard_rows,
+    IdFrameEntry, ScratchWriter, SegmentIngest, ShardLocation, ShardRows, decode_id_entries,
+    decode_shard_locations, decode_shard_slice, decode_shard_upper, ingest_segment_range,
+    write_id_entries, write_shard_locations, write_shard_rows, write_shard_upper,
 };
 use crate::bulk::spill::{
     SCATTER_SPILL_FANOUT, ScratchQuota, SpillBuckets, SpillGroupCursor, SpillLeafBatch,
-    read_checksummed_bytes, read_checksummed_stream, remove_scratch_file, write_checksummed_bytes,
-    write_checksummed_stream,
+    read_checksummed_bytes, remove_scratch_file, write_checksummed_bytes,
 };
-use crate::bulk::stage::{BuildPlan, ShardMap, UnitKind, UnitPlan, UnitPlanData};
+use crate::bulk::stage::{BuildPlan, ShardMap, ShardMapData, UnitKind};
 use crate::bulk::{InputSnapshot, ShardPlan, UnitReceipt, lock_mutex};
 use crate::search::numeric::{TrainedCentroid, VectorKernel};
 use crate::storage::backend::{Backend, HardLimits};
@@ -42,7 +38,7 @@ use crate::storage::values::{BuildDescriptor, IndexManifest};
 
 use super::bulk_units::{
     ChunkCommitPipeline, ChunkCommitSender, StageEnv, UnitContext, UnitSink, UnitSource, UnitTally,
-    build_shard, records_per_batch, run_unit_body,
+    records_per_batch, run_unit_body,
 };
 use super::{BulkContext, CpuAdmission, claim_epoch, corrupt, effective_budget};
 
@@ -208,25 +204,14 @@ fn fits_in_memory(
             .saturating_add(avg_frame_bytes),
     );
 
-    // Account for resident leaf centroids, `MemoryStore` tree outputs (`leaf_parents` and
-    // grouped level-2 nodes), plus concurrent intra-shard flat balanced Lloyd scratch.
+    // Single-pass `EmitShard` retains only compact `ShardUpper` centroids across waves plus
+    // concurrent intra-shard refinement scratch; `BuiltShard` is dropped after each unit.
     let min_leaf = u64::from(config.min_leaf_partition_entries()).max(1);
     let max_leaf = u64::from(config.max_leaf_partition_entries()).max(min_leaf);
     let avg_leaf_rows = min_leaf.saturating_add(max_leaf).div_ceil(2).max(1);
     let est_total_leaves = items.div_ceil(avg_leaf_rows).max(1);
-    let leaf_centroid_bytes =
+    let shard_upper_bytes =
         est_total_leaves.saturating_mul(dim.saturating_mul(4).saturating_add(64));
-    let leaf_parent_bytes = est_total_leaves.saturating_mul(8);
-    let max_internal = u64::from(config.max_internal_partition_entries()).max(1);
-    let level2_bytes = if est_total_leaves > max_internal {
-        let avg_internal = max_internal.div_ceil(2).max(1);
-        let est_l2 = est_total_leaves.div_ceil(avg_internal).max(1);
-        est_l2
-            .saturating_mul(dim.saturating_mul(4).saturating_add(64))
-            .saturating_add(est_total_leaves.saturating_mul(8))
-    } else {
-        0
-    };
     let refine_bytes = if descriptor.refinement_rounds() > 0 {
         let est_shards = total_shards.max(1);
         let conc_shards = (options.parallelism.clamp(1, 8) as u64).min(est_shards);
@@ -245,9 +230,7 @@ fn fits_in_memory(
         .saturating_add(plan_footprint as u64)
         .saturating_add(matrix_headers)
         .saturating_add(scatter_io_bytes)
-        .saturating_add(leaf_centroid_bytes)
-        .saturating_add(leaf_parent_bytes)
-        .saturating_add(level2_bytes)
+        .saturating_add(shard_upper_bytes)
         .saturating_add(refine_bytes)
         .saturating_add(4096);
     needed <= effective_mem
@@ -257,15 +240,16 @@ fn fits_in_memory(
 // Split Intermediate Stage Storage: Resident `MemoryStore` & Checksummed `DiskStore`
 // ============================================================================
 
+type ShardUpperEntries = Vec<(PartitionKey, TrainedCentroid)>;
+
 /// Resident per-slot intermediate storage for zero-disk builds.
 struct MemoryStore {
     scatter_ids: Vec<Mutex<Vec<Vec<IdFrameEntry>>>>,
     scatter_shards: Vec<Mutex<Vec<ShardRows>>>,
-    shards: Vec<Mutex<Option<ShardState>>>,
-    /// Per Coarse Shard, its [`shard_locations_by_bucket`] lists (empty for leafless shards).
+    /// Per destination Coarse Shard, its [`shard_locations_by_bucket`] lists.
     shard_locations: Vec<Mutex<Vec<Vec<ShardLocation>>>>,
-    leaf_parents: Mutex<HashMap<u32, Vec<Option<PartitionKey>>>>,
-    level2: Mutex<HashMap<(u32, u32), Vec<Level2Node>>>,
+    /// Compact `ShardUpper` centroids passed from Wave 0 (`EmitShard`) to Wave 1 (`EmitTreeTop`).
+    shard_upper: Mutex<HashMap<(u32, u32), ShardUpperEntries>>,
 }
 
 impl MemoryStore {
@@ -273,10 +257,8 @@ impl MemoryStore {
         Self {
             scatter_ids: slots(scatter_units as usize),
             scatter_shards: slots(scatter_units as usize),
-            shards: slots(coarse_shards as usize),
             shard_locations: slots(coarse_shards as usize),
-            leaf_parents: Mutex::new(HashMap::new()),
-            level2: Mutex::new(HashMap::new()),
+            shard_upper: Mutex::new(HashMap::new()),
         }
     }
 }
@@ -284,8 +266,8 @@ impl MemoryStore {
 /// Checksummed, quota-tracked scratch files in one process-private spill directory.
 ///
 /// All-to-all shuffles (`vec`, `ids`, `loc`) flow through bounded-fan-out [`SpillBuckets`]
-/// (at most 64 simultaneous open FDs); derived tree outputs (`lpar-*`, `l2-*`) and final
-/// `shard-*` / `centers-*` files unlink immediately on final consumption.
+/// (at most 64 simultaneous open FDs); compact `upper-*` files unlink immediately when
+/// `EmitTreeTop` consumes them.
 struct DiskStore {
     dir: PathBuf,
     quota: Arc<ScratchQuota>,
@@ -327,66 +309,37 @@ impl DiskStore {
         }
     }
 
-    fn key_path(&self, prefix: &str, idx: u32) -> PathBuf {
-        self.dir.join(format!("{prefix}-{idx:06}.bin"))
-    }
-
-    fn level2_path(&self, tree: u32, group: u32) -> PathBuf {
-        self.dir.join(format!("l2-{tree:06}-{group:06}.bin"))
-    }
-
-    /// Streams `shard-{s}` without buffering the raw file in memory and unlinks both
-    /// `shard-{s}` and `centers-{s}` (`Leaves` is their final consumer).
-    fn take_shard_state(&self, s: u32, manifest: &IndexManifest) -> Result<ShardState> {
-        let c_path = self.key_path("centers", s);
-        let centers_raw = read_checksummed_bytes(&c_path)?;
-        let centers = decode_shard_centers(&centers_raw, manifest)?;
-        if centers.is_empty() {
-            remove_scratch_file(&c_path, &self.quota)?;
-            return Ok(ShardState {
-                rows: ShardRows::new(manifest.config().dimension()),
-                leaves: Vec::new(),
-            });
-        }
-        let s_path = self.key_path("shard", s);
-        let state = read_checksummed_stream(&s_path, |r, body_len| {
-            decode_shard_state_stream(centers, r, body_len, manifest)
-        })?;
-        remove_scratch_file(&s_path, &self.quota)?;
-        remove_scratch_file(&c_path, &self.quota)?;
-        Ok(state)
+    fn upper_path(&self, tree: u32, shard: u32) -> PathBuf {
+        self.dir.join(format!("upper-{tree:06}-{shard:06}.bin"))
     }
 }
 
 enum StoreBackend {
     Memory(MemoryStore),
-    Disk(DiskStore),
+    Disk(Box<DiskStore>),
 }
 
 /// Unified local stage store hiding resident vs. spill mechanics behind stage-lifecycle
 /// operations and uniform batch cursors.
 struct StageStore {
-    level2_parents: Mutex<HashMap<u32, Arc<HashMap<PartitionKey, PartitionKey>>>>,
     backend: StoreBackend,
 }
 
 impl StageStore {
     fn resident(scatter_units: u32, total_shards: u32) -> Self {
         Self {
-            level2_parents: Mutex::new(HashMap::new()),
             backend: StoreBackend::Memory(MemoryStore::new(scatter_units, total_shards)),
         }
     }
 
     fn disk(dir: PathBuf, scratch_bytes: u64, total_shards: u32, id_buckets: u32) -> Self {
         Self {
-            level2_parents: Mutex::new(HashMap::new()),
-            backend: StoreBackend::Disk(DiskStore::new(
+            backend: StoreBackend::Disk(Box::new(DiskStore::new(
                 dir,
                 scratch_bytes,
                 total_shards,
                 id_buckets,
-            )),
+            ))),
         }
     }
 
@@ -490,58 +443,78 @@ impl StageStore {
         }
     }
 
-    fn put_shard_state(
+    fn put_shard_locations(
         &self,
-        s: u32,
-        manifest: &IndexManifest,
-        plan: &ShardPlan,
-        mut state: ShardState,
-        check: &(dyn Fn() -> Result<()> + Sync),
+        shard: u32,
+        by_bucket: Vec<Vec<ShardLocation>>,
+        check: &dyn Fn() -> Result<()>,
     ) -> Result<()> {
         match &self.backend {
             StoreBackend::Memory(m) => {
-                let locations = if state.leaves.is_empty() {
-                    Vec::new()
-                } else {
-                    shard_locations_by_bucket(plan, &state)?
-                };
-                *slot_guard(&m.shard_locations, s)? = locations;
-                *slot_guard(&m.shards, s)? = Some(state);
+                *slot_guard(&m.shard_locations, shard)? = by_bucket;
                 Ok(())
             }
             StoreBackend::Disk(d) => {
-                let (s_path, c_path) = (d.key_path("shard", s), d.key_path("centers", s));
-                let centers_buf = encode_shard_centers(manifest, &state)?;
-                write_checksummed_bytes(&c_path, &centers_buf, &d.quota, check)?;
-                if state.leaves.is_empty() {
-                    return Ok(());
-                }
-                let body_len = shard_body_len(manifest, &state)?;
-                write_checksummed_stream(&s_path, body_len, &d.quota, check, |w| {
-                    write_shard_body(w, manifest, &state)
-                })?;
-                // Drop rotated vectors (`dim * 4 * rows`) before allocating per-bucket
-                // location lists to minimize peak shard memory.
-                let _ = std::mem::take(&mut state.rows.vectors);
-                let locations = shard_locations_by_bucket(plan, &state)?;
                 let mut buf = ScratchWriter::new();
                 let guard = lock_mutex(&d.loc_buckets);
                 let buckets = guard.as_ref().ok_or_else(corrupt)?;
-                for (b, list) in locations.into_iter().enumerate() {
+                for (b, list) in by_bucket.into_iter().enumerate() {
                     if list.is_empty() {
                         continue;
                     }
                     buf.clear();
                     write_shard_locations(&mut buf, &list)?;
-                    buckets.append(b as u32, s, 0, buf.as_bytes(), check)?;
+                    buckets.append(b as u32, shard, 0, buf.as_bytes(), check)?;
                 }
                 Ok(())
             }
         }
     }
 
-    /// Reclaims scatter rows in memory or flushes `loc` spill writers after `Leaves`.
-    fn finish_leaves(&self) -> Result<()> {
+    fn put_shard_upper(
+        &self,
+        tree: u32,
+        shard: u32,
+        dim: usize,
+        entries: Vec<(PartitionKey, TrainedCentroid)>,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<()> {
+        match &self.backend {
+            StoreBackend::Memory(m) => {
+                lock_mutex(&m.shard_upper).insert((tree, shard), entries);
+                Ok(())
+            }
+            StoreBackend::Disk(d) => {
+                let mut w = ScratchWriter::new();
+                write_shard_upper(&mut w, dim, &entries)?;
+                write_checksummed_bytes(&d.upper_path(tree, shard), w.as_bytes(), &d.quota, check)?;
+                Ok(())
+            }
+        }
+    }
+
+    fn take_shard_upper(
+        &self,
+        tree: u32,
+        shard: u32,
+        dim: usize,
+    ) -> Result<Vec<(PartitionKey, TrainedCentroid)>> {
+        match &self.backend {
+            StoreBackend::Memory(m) => lock_mutex(&m.shard_upper)
+                .remove(&(tree, shard))
+                .ok_or_else(corrupt),
+            StoreBackend::Disk(d) => {
+                let path = d.upper_path(tree, shard);
+                let raw = read_checksummed_bytes(&path)?;
+                let entries = decode_shard_upper(&raw, dim)?;
+                remove_scratch_file(&path, &d.quota)?;
+                Ok(entries)
+            }
+        }
+    }
+
+    /// Reclaims scatter rows in memory or flushes `loc` spill writers after Wave 0 (`EmitShard`).
+    fn finish_emit_shards(&self) -> Result<()> {
         match &self.backend {
             StoreBackend::Memory(m) => {
                 clear_slots(&m.scatter_shards);
@@ -561,14 +534,14 @@ impl StageStore {
         &self,
         id_buckets: u32,
         scatter_units: u32,
-        leaf_shards: Arc<Vec<u32>>,
+        active_shards: Arc<Vec<u32>>,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<RecordBatchCursor> {
         match &self.backend {
             StoreBackend::Memory(_) => Ok(RecordBatchCursor::Memory(Some(MemoryRecordBatch {
                 range: 0..id_buckets,
                 scatter_units,
-                leaf_shards,
+                active_shards,
             }))),
             StoreBackend::Disk(d) => {
                 let ids = lock_mutex(&d.id_buckets).take().ok_or_else(corrupt)?;
@@ -581,161 +554,13 @@ impl StageStore {
         }
     }
 
-    /// Reclaims resident Record-ID inputs once all `Records` units complete.
-    fn finish_records(&self) {
-        if let StoreBackend::Memory(m) = &self.backend {
-            clear_slots(&m.scatter_ids);
-            clear_slots(&m.shard_locations);
-        }
-    }
-
-    fn read_shard_centers(
-        &self,
-        s: u32,
-        manifest: &IndexManifest,
-    ) -> Result<Vec<(TreeKey, TrainedCentroid)>> {
-        match &self.backend {
-            StoreBackend::Memory(m) => Ok(slot_guard(&m.shards, s)?
-                .as_ref()
-                .ok_or_else(corrupt)?
-                .leaves
-                .iter()
-                .map(|l| (l.tree_key.clone(), l.centroid.clone()))
-                .collect()),
-            StoreBackend::Disk(d) => decode_shard_centers(
-                &read_checksummed_bytes(&d.key_path("centers", s))?,
-                manifest,
-            ),
-        }
-    }
-
-    fn take_shard_state(&self, s: u32, manifest: &IndexManifest) -> Result<ShardState> {
-        match &self.backend {
-            StoreBackend::Memory(m) => slot_guard(&m.shards, s)?.take().ok_or_else(corrupt),
-            StoreBackend::Disk(d) => d.take_shard_state(s, manifest),
-        }
-    }
-
-    fn put_leaf_parents(
-        &self,
-        shard: u32,
-        parents: Vec<Option<PartitionKey>>,
-        check: &dyn Fn() -> Result<()>,
-    ) -> Result<()> {
-        match &self.backend {
-            StoreBackend::Memory(m) => {
-                lock_mutex(&m.leaf_parents).insert(shard, parents);
-                Ok(())
-            }
-            StoreBackend::Disk(d) => {
-                let mut w = ScratchWriter::with_capacity(4 + parents.len() * 8);
-                write_leaf_parents(&mut w, &parents)?;
-                write_checksummed_bytes(&d.key_path("lpar", shard), w.as_bytes(), &d.quota, check)?;
-                Ok(())
-            }
-        }
-    }
-
-    fn take_leaf_parents(&self, shard: u32) -> Result<Vec<Option<PartitionKey>>> {
-        match &self.backend {
-            StoreBackend::Memory(m) => lock_mutex(&m.leaf_parents)
-                .remove(&shard)
-                .ok_or_else(corrupt),
-            StoreBackend::Disk(d) => {
-                let path = d.key_path("lpar", shard);
-                let raw = read_checksummed_bytes(&path)?;
-                let parents = decode_leaf_parents(&raw)?;
-                remove_scratch_file(&path, &d.quota)?;
-                Ok(parents)
-            }
-        }
-    }
-
-    fn put_level2(
-        &self,
-        tree: u32,
-        group: u32,
-        dim: usize,
-        nodes: Vec<Level2Node>,
-        check: &dyn Fn() -> Result<()>,
-    ) -> Result<()> {
-        match &self.backend {
-            StoreBackend::Memory(m) => {
-                lock_mutex(&m.level2).insert((tree, group), nodes);
-                Ok(())
-            }
-            StoreBackend::Disk(d) => {
-                let mut w = ScratchWriter::new();
-                write_level2(&mut w, dim, &nodes)?;
-                write_checksummed_bytes(
-                    &d.level2_path(tree, group),
-                    w.as_bytes(),
-                    &d.quota,
-                    check,
-                )?;
-                Ok(())
-            }
-        }
-    }
-
-    fn level2_centroids(
-        &self,
-        tree: u32,
-        group: u32,
-        dim: usize,
-    ) -> Result<Vec<(PartitionKey, TrainedCentroid)>> {
-        match &self.backend {
-            StoreBackend::Memory(m) => Ok(lock_mutex(&m.level2)
-                .get(&(tree, group))
-                .ok_or_else(corrupt)?
-                .iter()
-                .map(|n| (n.partition, n.centroid.clone()))
-                .collect()),
-            StoreBackend::Disk(d) => {
-                let raw = read_checksummed_bytes(&d.level2_path(tree, group))?;
-                decode_level2_centroids(&raw, dim)
-            }
-        }
-    }
-
-    fn take_level2(&self, tree: u32, group: u32, dim: usize) -> Result<Vec<Level2Node>> {
-        match &self.backend {
-            StoreBackend::Memory(m) => lock_mutex(&m.level2)
-                .remove(&(tree, group))
-                .ok_or_else(corrupt),
-            StoreBackend::Disk(d) => {
-                let path = d.level2_path(tree, group);
-                let raw = read_checksummed_bytes(&path)?;
-                let nodes = decode_level2(&raw, dim)?;
-                remove_scratch_file(&path, &d.quota)?;
-                Ok(nodes)
-            }
-        }
-    }
-
-    fn put_level2_parents(&self, tree: u32, parents: HashMap<PartitionKey, PartitionKey>) {
-        lock_mutex(&self.level2_parents).insert(tree, Arc::new(parents));
-    }
-
-    fn level2_parents(&self, tree: u32) -> Result<Arc<HashMap<PartitionKey, PartitionKey>>> {
-        lock_mutex(&self.level2_parents)
-            .get(&tree)
-            .cloned()
-            .ok_or_else(corrupt)
-    }
-
-    fn clear_level2_parents(&self) {
-        lock_mutex(&self.level2_parents).clear();
-    }
-
     /// Clears remaining resident state after all Build Units complete; disk scratch files
     /// have already been unlinked as each unit consumed them.
     fn finish_units(&self) {
-        self.clear_level2_parents();
         if let StoreBackend::Memory(m) = &self.backend {
-            clear_slots(&m.shards);
-            lock_mutex(&m.leaf_parents).clear();
-            lock_mutex(&m.level2).clear();
+            clear_slots(&m.scatter_ids);
+            clear_slots(&m.shard_locations);
+            lock_mutex(&m.shard_upper).clear();
         }
     }
 }
@@ -819,7 +644,7 @@ impl VecBatchCursor {
 struct MemoryRecordBatch {
     range: Range<u32>,
     scatter_units: u32,
-    leaf_shards: Arc<Vec<u32>>,
+    active_shards: Arc<Vec<u32>>,
 }
 
 enum RecordBatch {
@@ -871,31 +696,32 @@ impl RecordBatch {
         &self,
         store: &StageStore,
         bucket: u32,
-        visit: &mut dyn FnMut(u32, Vec<ShardLocation>) -> Result<()>,
+        manifest: &IndexManifest,
+        out: &mut Vec<ShardLocation>,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<()> {
         match (self, &store.backend) {
             (Self::Memory(batch), StoreBackend::Memory(m)) => {
-                for &s in batch.leaf_shards.iter() {
+                for &s in batch.active_shards.iter() {
                     let list = std::mem::take(
                         slot_guard(&m.shard_locations, s)?
                             .get_mut(bucket as usize)
                             .ok_or_else(corrupt)?,
                     );
-                    visit(s, list)?;
+                    out.extend(list);
                 }
                 Ok(())
             }
             (Self::Disk(_, loc), StoreBackend::Disk(d)) => {
-                loc.consume_stream(bucket, &d.quota, check, |shard_id, _, raw| {
-                    visit(shard_id, decode_shard_locations(raw)?)
+                loc.consume_stream(bucket, &d.quota, check, |_, _, raw| {
+                    decode_shard_locations(raw, manifest, out)
                 })
             }
             _ => Err(corrupt()),
         }
     }
 
-    /// Fails closed if an empty bucket omitted from the Unit Plan somehow has spill files.
+    /// Fails closed if an empty bucket omitted from the Shard Map somehow has spill files.
     fn assert_empty_bucket(&self, bucket: u32) -> Result<()> {
         if let Self::Disk(ids, loc) = self
             && (!ids.files_for(bucket)?.is_empty() || !loc.files_for(bucket)?.is_empty())
@@ -939,80 +765,62 @@ impl RecordBatchCursor {
 struct LocalUnits<'a> {
     store: &'a StageStore,
     manifest: &'a IndexManifest,
+    vec_batch: Option<&'a VecBatch>,
     record_batch: Option<&'a RecordBatch>,
     check: &'a (dyn Fn() -> Result<()> + Sync),
 }
 
 impl UnitSource for LocalUnits<'_> {
+    fn take_shard_rows(&self, shard: u32) -> Result<ShardRows> {
+        self.vec_batch
+            .ok_or_else(corrupt)?
+            .take_rows(self.store, shard, self.manifest, self.check)
+    }
+
+    fn take_shard_upper(
+        &self,
+        tree: u32,
+        shard: u32,
+    ) -> Result<Vec<(PartitionKey, TrainedCentroid)>> {
+        self.store
+            .take_shard_upper(tree, shard, self.manifest.config().dimension())
+    }
+
     fn bucket_ids(&self, bucket: u32, out: &mut Vec<IdFrameEntry>) -> Result<()> {
         self.record_batch
             .ok_or_else(corrupt)?
             .take_ids(self.store, bucket, out, self.check)
     }
 
-    fn bucket_locations(
-        &self,
-        bucket: u32,
-        visit: &mut dyn FnMut(u32, Vec<ShardLocation>) -> Result<()>,
-    ) -> Result<()> {
-        self.record_batch
-            .ok_or_else(corrupt)?
-            .take_locations(self.store, bucket, visit, self.check)
-    }
-
-    fn shard_centers(&self, shard: u32) -> Result<Vec<(TreeKey, TrainedCentroid)>> {
-        self.store.read_shard_centers(shard, self.manifest)
-    }
-
-    fn take_shard_state(&self, shard: u32) -> Result<ShardState> {
-        self.store.take_shard_state(shard, self.manifest)
-    }
-
-    fn take_leaf_parents(&self, shard: u32) -> Result<Vec<Option<PartitionKey>>> {
-        self.store.take_leaf_parents(shard)
-    }
-
-    fn level2_centroids(
-        &self,
-        tree: u32,
-        group: u32,
-    ) -> Result<Vec<(PartitionKey, TrainedCentroid)>> {
-        self.store
-            .level2_centroids(tree, group, self.manifest.config().dimension())
-    }
-
-    fn take_level2(&self, tree: u32, group: u32) -> Result<Vec<Level2Node>> {
-        self.store
-            .take_level2(tree, group, self.manifest.config().dimension())
-    }
-
-    fn level2_parents(&self, tree: u32) -> Result<Arc<HashMap<PartitionKey, PartitionKey>>> {
-        self.store.level2_parents(tree)
+    fn bucket_locations(&self, bucket: u32, out: &mut Vec<ShardLocation>) -> Result<()> {
+        self.record_batch.ok_or_else(corrupt)?.take_locations(
+            self.store,
+            bucket,
+            self.manifest,
+            out,
+            self.check,
+        )
     }
 }
 
 impl UnitSink for LocalUnits<'_> {
-    fn put_leaf_parents(&self, shard: u32, parents: Vec<Option<PartitionKey>>) -> Result<()> {
-        self.store.put_leaf_parents(shard, parents, self.check)
+    fn put_shard_locations(&self, shard: u32, by_bucket: Vec<Vec<ShardLocation>>) -> Result<()> {
+        self.store.put_shard_locations(shard, by_bucket, self.check)
     }
 
-    fn put_level2(&self, tree: u32, group: u32, nodes: Vec<Level2Node>) -> Result<()> {
-        self.store.put_level2(
-            tree,
-            group,
-            self.manifest.config().dimension(),
-            nodes,
-            self.check,
-        )
-    }
-
-    fn put_level2_parents(
+    fn put_shard_upper(
         &self,
         tree: u32,
-        parents: HashMap<PartitionKey, PartitionKey>,
+        shard: u32,
+        entries: Vec<(PartitionKey, TrainedCentroid)>,
     ) -> Result<()> {
-        self.store.put_level2_parents(tree, parents);
-        Ok(())
+        self.store.put_shard_upper(
+            tree,
+            shard,
+            self.manifest.config().dimension(),
+            entries,
+            self.check,
+        )
     }
 }
 
@@ -1057,13 +865,10 @@ impl ConcurrencyLimits {
         by_memory.min(max_conc).min(scatter_units as usize).max(1)
     }
 
-    /// Concurrent `Leaves` construction tasks sized to actual maximum shard working bytes.
-    fn leaves_build(
-        self,
-        max_shard_rows: u64,
-        plan_footprint: usize,
-        non_empty_shards: usize,
-    ) -> usize {
+    /// Concurrent Wave 0 `EmitShard` units sized to actual maximum shard working bytes
+    /// (rows + leaves + refinement scratch + encoded KV batch). `BuildPlan` and `ShardPlan`
+    /// have already been dropped before Wave 0 starts.
+    fn emit_shards(self, max_shard_rows: u64, non_empty_shards: usize) -> usize {
         let cap = self.parallelism.clamp(1, 8).min(non_empty_shards.max(1));
         if self.mode.is_resident() || max_shard_rows == 0 {
             return cap;
@@ -1074,10 +879,14 @@ impl ConcurrencyLimits {
         } else {
             0
         };
+        let kv_per_row = ((self.dim as u64).div_ceil(8))
+            .saturating_add(self.mean_meta_bytes)
+            .saturating_add(96);
         let per_row = vec_bytes
             .saturating_add(self.mean_meta_bytes)
             .saturating_add(96)
-            .saturating_add(refine_per_row);
+            .saturating_add(refine_per_row)
+            .saturating_add(kv_per_row);
         let est_leaves = max_shard_rows
             .div_ceil(u64::from(self.min_leaf).max(1))
             .max(1);
@@ -1086,13 +895,12 @@ impl ConcurrencyLimits {
             .saturating_mul(per_row)
             .saturating_add(leaf_bytes)
             .max(1);
-        let avail = (self.effective_mem.saturating_sub(plan_footprint).max(1)) as u64;
-        usize::try_from(avail / shard_bytes)
+        usize::try_from((self.effective_mem as u64) / shard_bytes)
             .unwrap_or(usize::MAX)
             .clamp(1, cap)
     }
 
-    /// Concurrent `Records` emission units sized to actual maximum ID-bucket working bytes.
+    /// Concurrent Wave 1 `EmitRecords` units sized to actual maximum ID-bucket working bytes.
     fn records_emit(self, max_bucket_ids: u64) -> usize {
         let cap = self.parallelism.clamp(1, 8);
         if self.mode.is_resident() || max_bucket_ids == 0 {
@@ -1108,27 +916,6 @@ impl ConcurrencyLimits {
             .unwrap_or(usize::MAX)
             .clamp(1, cap)
     }
-
-    /// Concurrent `Leaves` emission units sized to streamed `ShardState` + encoded KV bytes.
-    fn leaves_emit(self, max_shard_rows: u64) -> usize {
-        let cap = self.parallelism.clamp(1, 8);
-        if self.mode.is_resident() || max_shard_rows == 0 {
-            return cap;
-        }
-        let state_per_row = (self.dim as u64)
-            .saturating_mul(4)
-            .saturating_add(self.mean_meta_bytes)
-            .saturating_add(96);
-        let kv_per_row = ((self.dim as u64).div_ceil(8))
-            .saturating_add(self.mean_meta_bytes)
-            .saturating_add(96);
-        let shard_bytes = max_shard_rows
-            .saturating_mul(state_per_row.saturating_add(kv_per_row))
-            .max(1);
-        usize::try_from((self.effective_mem as u64) / shard_bytes)
-            .unwrap_or(usize::MAX)
-            .clamp(1, cap)
-    }
 }
 
 // ============================================================================
@@ -1137,8 +924,8 @@ impl ConcurrencyLimits {
 
 /// Shared immutable execution state for one local driver attempt.
 ///
-/// `BuildPlan` and `ShardPlan` are passed into construction stages and dropped before
-/// emission so their coarse centers do not stay pinned in memory.
+/// `BuildPlan` and `ShardPlan` are dropped right after building `ShardMap`, before claiming
+/// an epoch or running Wave 0 (`EmitShard`), so coarse routing centers never stay pinned.
 struct PipelineContext<B: Backend> {
     control: OperationOptions,
     admission: CpuAdmission<B>,
@@ -1146,8 +933,6 @@ struct PipelineContext<B: Backend> {
     kernel: Arc<VectorKernel>,
     snapshot: InputSnapshot,
     store: StageStore,
-    /// Per destination Coarse Shard, its final leaves' `(Tree Key, leaf count)` runs.
-    leaf_tree_runs: Vec<Mutex<Vec<(TreeKey, u32)>>>,
     hard_limits: HardLimits,
     sample_items: usize,
     refinement_rounds: u8,
@@ -1162,8 +947,8 @@ struct PipelineContext<B: Backend> {
 /// Shared immutable state across all Build Units in one epoch's emission phase.
 struct EmitContext<B: Backend> {
     ctx: Arc<PipelineContext<B>>,
-    units: Arc<UnitPlan>,
-    trees: Arc<Vec<TreeKey>>,
+    map: Arc<ShardMap>,
+    heavy_trees: Arc<Vec<TreeKey>>,
     graph_budget: Arc<GraphMemoryBudget>,
 }
 
@@ -1207,7 +992,6 @@ impl<B: Backend> PipelineContext<B> {
             kernel: manifest.vector_kernel_arc()?,
             snapshot,
             store,
-            leaf_tree_runs: slots(shard.total_shards as usize),
             hard_limits: bulk.backend().hard_limits(),
             sample_items: descriptor.options().sample_items,
             refinement_rounds: descriptor.refinement_rounds(),
@@ -1291,176 +1075,105 @@ impl<B: Backend> PipelineContext<B> {
         self.spawn_cpu(move |_| ctx.store.finish_scatter()).await?;
         Ok(counts)
     }
-
-    /// Builds and refines leaves for every non-empty destination Coarse Shard, skipping
-    /// empty shards cleanly in both resident and spill modes.
-    async fn run_leaves_stage(
-        self: &Arc<Self>,
-        shard: Arc<ShardPlan>,
-        map: Arc<ShardMap>,
-        leaf_conc: usize,
-    ) -> Result<()> {
-        let (ctx_c, map_c) = (Arc::clone(self), Arc::clone(&map));
-        let cursor = Arc::new(Mutex::new(
-            self.spawn_cpu(move |ctrl| {
-                let check = || crate::runtime::check_control(ctrl);
-                ctx_c
-                    .store
-                    .open_vec_batches(ctx_c.scatter_units, &map_c, &check)
-            })
-            .await?,
-        ));
-        loop {
-            let cursor_c = Arc::clone(&cursor);
-            let batch = self
-                .spawn_cpu(move |ctrl| {
-                    let check = || crate::runtime::check_control(ctrl);
-                    lock_mutex(&cursor_c).next_batch(&check)
-                })
-                .await?;
-            let Some(batch) = batch else {
-                break;
-            };
-            let active_shards: Vec<u32> = batch
-                .range()
-                .filter(|&s| map.shard_rows[s as usize] > 0)
-                .collect();
-            if active_shards.is_empty() {
-                continue;
-            }
-            let active_shards = Arc::new(active_shards);
-            let batch = Arc::new(batch);
-            let (ctx_c, shard_c, batch_c, active_c) = (
-                Arc::clone(self),
-                Arc::clone(&shard),
-                Arc::clone(&batch),
-                Arc::clone(&active_shards),
-            );
-            self.drive_cpu_stage(active_shards.len() as u32, leaf_conc, move |i, check| {
-                let s = active_c[i as usize];
-                let rows = batch_c.take_rows(&ctx_c.store, s, &ctx_c.manifest, check)?;
-                let intra_shard_parallelism = (ctx_c.parallelism / leaf_conc.max(1)).max(1);
-                let (state, runs) = build_shard(
-                    &ctx_c.manifest,
-                    &ctx_c.kernel,
-                    ctx_c.sample_items,
-                    ctx_c.refinement_rounds,
-                    intra_shard_parallelism,
-                    rows,
-                    check,
-                )?;
-                *slot_guard(&ctx_c.leaf_tree_runs, s)? = runs;
-                ctx_c
-                    .store
-                    .put_shard_state(s, &ctx_c.manifest, &shard_c, state, check)
-            })
-            .await?;
-        }
-        let ctx = Arc::clone(self);
-        self.spawn_cpu(move |_| ctx.store.finish_leaves()).await
-    }
-
-    /// Runs every Build Unit in dependency order and returns their receipts.
-    async fn run_units(
-        self: &Arc<Self>,
-        env: &StageEnv<B>,
-        units: Arc<UnitPlan>,
-        leaf_shards: Arc<Vec<u32>>,
-        records_conc: usize,
-        leaves_emit_conc: usize,
-    ) -> Result<Vec<UnitReceipt>> {
-        let emit = Arc::new(EmitContext {
-            ctx: Arc::clone(self),
-            trees: units.bind(&self.manifest)?,
-            units,
-            graph_budget: Arc::new(GraphMemoryBudget::new(self.graph_memory_bytes)),
-        });
-        let of = |pred: fn(&UnitKind) -> bool| -> Vec<u32> {
-            emit.units
-                .units()
-                .iter()
-                .filter(|u| pred(&u.kind))
-                .map(|u| u.id)
-                .collect()
-        };
-        let mut receipts = Vec::with_capacity(emit.units.units().len());
-
-        // Wave 0a: Records over uniform resident or lockstep spill batches.
-        receipts.extend(emit.run_records(env, leaf_shards, records_conc).await?);
-        self.store.finish_records();
-
-        let full = self.parallelism;
-        let schedule: [(Vec<u32>, usize, usize, bool); 5] = [
-            (
-                of(|k| matches!(k, UnitKind::HeavyTree { .. } | UnitKind::Level2Plan { .. })),
-                1,
-                full,
-                false,
-            ),
-            (
-                of(|k| matches!(k, UnitKind::LightTrees { .. })),
-                full.min(8),
-                1,
-                false,
-            ),
-            (
-                of(|k| matches!(k, UnitKind::TreeTop { .. })),
-                1,
-                full,
-                false,
-            ),
-            (
-                of(|k| matches!(k, UnitKind::Level2Emit { .. })),
-                1,
-                full,
-                true,
-            ),
-            (
-                of(|k| matches!(k, UnitKind::Leaves { .. })),
-                leaves_emit_conc,
-                1,
-                false,
-            ),
-        ];
-        for (ids, concurrency, unit_parallelism, clear_l2_parents) in schedule {
-            receipts.extend(
-                emit.drive_units(env, ids, concurrency, unit_parallelism)
-                    .await?,
-            );
-            if clear_l2_parents {
-                self.store.clear_level2_parents();
-            }
-        }
-        self.store.finish_units();
-        Ok(receipts)
-    }
 }
 
 impl<B: Backend> EmitContext<B> {
-    /// Runs `ids` through one shared commit pipeline, returning each unit's receipt.
-    async fn drive_units(
+    /// Wave 0: builds and emits every non-empty destination Coarse Shard over uniform
+    /// resident or spill `vec` batches while keeping one commit pipeline hot across batches.
+    async fn run_emit_shards(
         self: &Arc<Self>,
         env: &StageEnv<B>,
-        ids: Vec<u32>,
-        concurrency: usize,
-        unit_parallelism: usize,
+        shard_conc: usize,
     ) -> Result<Vec<UnitReceipt>> {
+        let mut shard_to_unit: HashMap<u32, u32> = HashMap::new();
+        for spec in self.map.units() {
+            if let UnitKind::EmitShard { shard } = spec.kind {
+                shard_to_unit.insert(shard, spec.id);
+            }
+        }
+        if shard_to_unit.is_empty() {
+            return Ok(Vec::new());
+        }
+        let (ctx_c, map_c) = (Arc::clone(&self.ctx), Arc::clone(&self.map));
+        let cursor = Arc::new(Mutex::new(
+            self.ctx
+                .spawn_cpu(move |ctrl| {
+                    let check = || crate::runtime::check_control(ctrl);
+                    ctx_c
+                        .store
+                        .open_vec_batches(ctx_c.scatter_units, &map_c, &check)
+                })
+                .await?,
+        ));
+        let (pipeline, sender) = ChunkCommitPipeline::new(env);
+        let eff_conc = shard_conc.min(shard_to_unit.len()).max(1);
+        let intra_shard_parallelism = (self.ctx.parallelism / eff_conc).max(1);
+        let mut all_tallies = Vec::with_capacity(shard_to_unit.len());
+        let body: Result<Vec<(u32, UnitTally)>> = async {
+            loop {
+                let cursor_c = Arc::clone(&cursor);
+                let batch = self
+                    .ctx
+                    .spawn_cpu(move |ctrl| {
+                        let check = || crate::runtime::check_control(ctrl);
+                        lock_mutex(&cursor_c).next_batch(&check)
+                    })
+                    .await?;
+                let Some(batch) = batch else {
+                    break;
+                };
+                let batch_units: Vec<u32> = batch
+                    .range()
+                    .filter_map(|s| shard_to_unit.get(&s).copied())
+                    .collect();
+                if batch_units.is_empty() {
+                    continue;
+                }
+                let batch = Arc::new(batch);
+                let tallies = self
+                    .run_unit_batch(
+                        batch_units,
+                        eff_conc,
+                        intra_shard_parallelism,
+                        1,
+                        &sender,
+                        Some(batch),
+                        None,
+                    )
+                    .await?;
+                all_tallies.extend(tallies);
+            }
+            Ok(all_tallies)
+        }
+        .await;
+        drop(sender);
+        let outputs = pipeline.finish(body).await?;
+        let ctx_c = Arc::clone(&self.ctx);
+        self.ctx
+            .spawn_cpu(move |_| ctx_c.store.finish_emit_shards())
+            .await?;
+        Ok(outputs
+            .into_iter()
+            .map(|(unit, tally)| tally.into_receipt(env.fence, unit))
+            .collect())
+    }
+
+    /// Wave 1a: emits `TreeManifest`, `ROOT`, and upper internal levels for every
+    /// multi-shard heavy tree through one shared commit pipeline.
+    async fn run_tree_tops(self: &Arc<Self>, env: &StageEnv<B>) -> Result<Vec<UnitReceipt>> {
+        let ids: Vec<u32> = self
+            .map
+            .units()
+            .iter()
+            .filter(|u| matches!(u.kind, UnitKind::EmitTreeTop { .. }))
+            .map(|u| u.id)
+            .collect();
         if ids.is_empty() {
             return Ok(Vec::new());
         }
         let (pipeline, sender) = ChunkCommitPipeline::new(env);
-        let eff_conc = concurrency.min(ids.len()).max(1);
-        let records_batch =
-            records_per_batch(&self.ctx.snapshot, self.ctx.effective_mem / eff_conc);
         let outputs = self
-            .run_unit_batch(
-                ids,
-                eff_conc,
-                unit_parallelism,
-                records_batch,
-                &sender,
-                None,
-            )
+            .run_unit_batch(ids, 1, self.ctx.parallelism, 1, &sender, None, None)
             .await;
         drop(sender);
         let outputs = pipeline.finish(outputs).await?;
@@ -1470,17 +1183,17 @@ impl<B: Backend> EmitContext<B> {
             .collect())
     }
 
-    /// Runs all `Records` units over resident or lockstep spill batches while keeping one
-    /// commit pipeline hot across batches.
+    /// Wave 1b: runs all `EmitRecords` units over resident or lockstep spill batches while
+    /// keeping one commit pipeline hot across batches.
     async fn run_records(
         self: &Arc<Self>,
         env: &StageEnv<B>,
-        leaf_shards: Arc<Vec<u32>>,
+        active_shards: Arc<Vec<u32>>,
         records_conc: usize,
     ) -> Result<Vec<UnitReceipt>> {
         let mut bucket_to_unit: HashMap<u32, u32> = HashMap::new();
-        for spec in self.units.units() {
-            if let UnitKind::Records { bucket } = spec.kind {
+        for spec in self.map.units() {
+            if let UnitKind::EmitRecords { bucket } = spec.kind {
                 bucket_to_unit.insert(bucket, spec.id);
             }
         }
@@ -1495,7 +1208,7 @@ impl<B: Backend> EmitContext<B> {
                     ctx_c.store.open_record_batches(
                         ctx_c.id_buckets,
                         ctx_c.scatter_units,
-                        leaf_shards,
+                        active_shards,
                         &check,
                     )
                 })
@@ -1535,6 +1248,7 @@ impl<B: Backend> EmitContext<B> {
                         1,
                         records_batch,
                         &sender,
+                        None,
                         Some(batch),
                     )
                     .await?;
@@ -1552,6 +1266,10 @@ impl<B: Backend> EmitContext<B> {
     }
 
     /// Executes one batch of unit IDs onto an existing `ChunkCommitSender`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "drives a homogeneous batch of units onto one shared commit sender with optional vec or record batch"
+    )]
     async fn run_unit_batch(
         self: &Arc<Self>,
         ids: Vec<u32>,
@@ -1559,6 +1277,7 @@ impl<B: Backend> EmitContext<B> {
         unit_parallelism: usize,
         records_batch: usize,
         sender: &ChunkCommitSender,
+        vec_batch: Option<Arc<VecBatch>>,
         record_batch: Option<Arc<RecordBatch>>,
     ) -> Result<Vec<(u32, UnitTally)>> {
         if ids.is_empty() {
@@ -1570,6 +1289,7 @@ impl<B: Backend> EmitContext<B> {
         drive_local_stage(&self.ctx.control, ids.len() as u32, concurrency, move |i| {
             let emit = Arc::clone(&emit);
             let sender = sender.clone();
+            let vec_batch = vec_batch.clone();
             let record_batch = record_batch.clone();
             let unit = ids[i as usize];
             async move {
@@ -1577,14 +1297,15 @@ impl<B: Backend> EmitContext<B> {
                 emit.ctx
                     .spawn_cpu(move |ctrl| {
                         let check = || crate::runtime::check_control(ctrl);
-                        let spec = emit_c.units.unit(unit)?;
+                        let spec = emit_c.map.unit(unit)?;
                         let unit_ctx = UnitContext {
                             manifest: &emit_c.ctx.manifest,
                             kernel: &emit_c.ctx.kernel,
-                            units: &emit_c.units,
-                            trees: &emit_c.trees,
+                            map: &emit_c.map,
+                            heavy_trees: &emit_c.heavy_trees,
                             hard_limits: emit_c.ctx.hard_limits,
                             sample_items: emit_c.ctx.sample_items,
+                            refinement_rounds: emit_c.ctx.refinement_rounds,
                             parallelism: unit_parallelism,
                             graph_budget: &emit_c.graph_budget,
                             records_per_batch: records_batch,
@@ -1593,6 +1314,7 @@ impl<B: Backend> EmitContext<B> {
                         let local = LocalUnits {
                             store: &emit_c.ctx.store,
                             manifest: &emit_c.ctx.manifest,
+                            vec_batch: vec_batch.as_deref(),
                             record_batch: record_batch.as_deref(),
                             check: &check,
                         };
@@ -1639,11 +1361,11 @@ async fn open_snapshot_and_plan<B: Backend>(
     .await
 }
 
-/// Runs the local driver: plans, selects resident vs. spill mode, runs pure stages, claims
-/// an epoch, executes every Build Unit, and publishes.
+/// Runs the local driver: plans, selects resident vs. spill mode, scatters, builds the
+/// Shard Map, claims an epoch, executes the two Build Unit waves, and publishes.
 ///
-/// Terminal unit failures are recorded under the claimed epoch; pure-stage failures are
-/// returned without being persisted. Any spill directory is removed before returning.
+/// Pure-stage failures are returned without being persisted. Any spill directory is removed
+/// before returning.
 pub(crate) async fn run_pipeline<B: Backend>(
     bulk: &mut BulkContext<'_, B>,
     index: &IndexManifest,
@@ -1751,12 +1473,9 @@ async fn run_pipeline_body<B: Backend>(
     let counts = ctx
         .run_scatter_stage(Arc::clone(&plan), Arc::clone(&shard), scatter_conc)
         .await?;
-    report.ingest = ingest_start.elapsed();
-
-    let construct_start = Instant::now();
-    let (map, units) = {
+    let map = {
         let (ctx_c, plan_c, shard_c) = (Arc::clone(&ctx), Arc::clone(&plan), Arc::clone(&shard));
-        let map = Arc::new(
+        Arc::new(
             ctx.spawn_cpu(move |_| {
                 let mut rows = vec![0_u64; shard_c.total_shards as usize];
                 let mut ids = vec![0_u64; shard_c.id_bucket_count() as usize];
@@ -1765,7 +1484,7 @@ async fn run_pipeline_body<B: Backend>(
                         *acc = acc.checked_add(*n).ok_or_else(corrupt)?;
                     }
                 }
-                ShardMap::build(
+                ShardMapData::build(
                     &plan_c,
                     &shard_c,
                     &ctx_c.manifest,
@@ -1775,61 +1494,43 @@ async fn run_pipeline_body<B: Backend>(
                 )
             })
             .await?,
-        );
-        let max_shard_rows = map.shard_rows.iter().copied().max().unwrap_or(0);
-        let non_empty_shards = map.leaf_shards().count();
-        let leaf_conc = ctx
-            .limits
-            .leaves_build(max_shard_rows, plan_footprint, non_empty_shards);
-        ctx.run_leaves_stage(Arc::clone(&shard), Arc::clone(&map), leaf_conc)
-            .await?;
-
-        let (ctx_c, map_c, plan_c, shard_c) = (
-            Arc::clone(&ctx),
-            Arc::clone(&map),
-            Arc::clone(&plan),
-            Arc::clone(&shard),
-        );
-        let units = ctx
-            .spawn_cpu(move |ctrl| {
-                let runs: Vec<Vec<(TreeKey, u32)>> = ctx_c
-                    .leaf_tree_runs
-                    .iter()
-                    .map(|slot| std::mem::take(&mut *lock_mutex(slot)))
-                    .collect();
-                UnitPlanData::build(
-                    &plan_c,
-                    &shard_c,
-                    &map_c,
-                    &runs,
-                    &ctx_c.manifest,
-                    &ctx_c.kernel,
-                    ctx_c.sample_items,
-                    ctx_c.parallelism,
-                    &|| crate::runtime::check_control(ctrl),
-                )
-            })
-            .await?;
-        (map, Arc::new(units))
+        )
     };
-    // Release `BuildPlan` + `ShardPlan` before emission.
+    // Release `BuildPlan` + `ShardPlan` before claiming an epoch or running Wave 0.
     drop(plan);
     drop(shard);
+    report.ingest = ingest_start.elapsed();
+
+    let active_shards: Vec<u32> = map
+        .shard_rows
+        .iter()
+        .enumerate()
+        .filter_map(|(s, &n)| (n > 0).then_some(s as u32))
+        .collect();
+    let max_shard_rows = map.shard_rows.iter().copied().max().unwrap_or(0);
+    let max_bucket_ids = map.bucket_ids.iter().copied().max().unwrap_or(0);
+    let shard_conc = ctx.limits.emit_shards(max_shard_rows, active_shards.len());
+    let records_conc = ctx.limits.records_emit(max_bucket_ids);
+    let active_shards = Arc::new(active_shards);
+
+    let fence = claim_epoch(bulk, index, descriptor, &map).await?;
+    let env = StageEnv::new(bulk, index, fence, options)?;
+    let emit = Arc::new(EmitContext {
+        ctx: Arc::clone(&ctx),
+        heavy_trees: map.bind(index)?,
+        map: Arc::clone(&map),
+        graph_budget: Arc::new(GraphMemoryBudget::new(ctx.graph_memory_bytes)),
+    });
+
+    let mut receipts = Vec::with_capacity(map.units().len());
+    let construct_start = Instant::now();
+    receipts.extend(emit.run_emit_shards(&env, shard_conc).await?);
     report.construct = construct_start.elapsed();
 
-    let max_bucket_ids = map.bucket_ids.iter().copied().max().unwrap_or(0);
-    let max_shard_rows = map.shard_rows.iter().copied().max().unwrap_or(0);
-    let records_conc = ctx.limits.records_emit(max_bucket_ids);
-    let leaves_emit_conc = ctx.limits.leaves_emit(max_shard_rows);
-    let leaf_shards = Arc::new(map.leaf_shards().collect::<Vec<_>>());
-    drop(map);
-
-    let fence = claim_epoch(bulk, index, descriptor, &units).await?;
     let emit_start = Instant::now();
-    let env = StageEnv::new(bulk, index, fence, options)?;
-    let receipts = ctx
-        .run_units(&env, units, leaf_shards, records_conc, leaves_emit_conc)
-        .await?;
+    receipts.extend(emit.run_tree_tops(&env).await?);
+    receipts.extend(emit.run_records(&env, active_shards, records_conc).await?);
+    ctx.store.finish_units();
     report.emit = emit_start.elapsed();
 
     let publish_start = Instant::now();
@@ -1891,120 +1592,30 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bulk::sharded::ShardLeaf;
-
-    fn sample_shard_state() -> (IndexManifest, ShardPlan, ShardState) {
-        let manifest = IndexManifest::new(
-            crate::storage::values::IndexLifecycle::Building,
-            crate::api::LogicalIndexId::new(1).unwrap(),
-            crate::api::IndexConfig::new(2, crate::api::Metric::L2).unwrap(),
-            [9; 32],
-        )
-        .unwrap();
-        let tk = TreeKey::encode(&[], &[]).unwrap();
-        let mut rows = ShardRows::new(2);
-        rows.push_packed(
-            tk.clone(),
-            bytes::Bytes::from_static(b"a"),
-            bytes::Bytes::new(),
-            &[1.0, 0.0],
-        );
-        let state = ShardState {
-            rows,
-            leaves: vec![ShardLeaf {
-                tree_key: tk,
-                centroid: TrainedCentroid::new(vec![1.0, 0.0], 0.0).unwrap(),
-                members: vec![0],
-            }],
-        };
-        let plan = ShardPlan {
-            id_bounds: vec![bytes::Bytes::from_static(b"m")],
-            heavy_trees: Vec::new(),
-            light_shard_start: 0,
-            light_shard_count: 1,
-            total_shards: 1,
-            sampled_mean_id_bytes: 1,
-            sampled_mean_meta_bytes: 1,
-        };
-        (manifest, plan, state)
-    }
 
     #[test]
-    fn resident_and_disk_stores_take_shard_once_and_reclaim_scratch() {
+    fn resident_and_disk_stores_consume_shard_upper_once_and_reclaim_scratch() {
         let ok = || Ok(());
-        let (manifest, plan, state) = sample_shard_state();
+        let entries = vec![(
+            PartitionKey::new(20).unwrap(),
+            TrainedCentroid::new(vec![1.0, 2.0], 0.5).unwrap(),
+        )];
 
-        // Resident store takes a shard once and fails closed on a second take.
-        let mem = StageStore::resident(1, 1);
-        mem.put_shard_state(0, &manifest, &plan, state, &ok)
-            .unwrap();
+        let mem = StageStore::resident(1, 2);
+        mem.put_shard_upper(0, 1, 2, entries.clone(), &ok).unwrap();
+        assert_eq!(mem.take_shard_upper(0, 1, 2).unwrap(), entries);
         assert_eq!(
-            mem.take_shard_state(0, &manifest).unwrap().rows.rows.len(),
-            1
-        );
-        assert_eq!(
-            mem.take_shard_state(0, &manifest).err().unwrap().kind(),
+            mem.take_shard_upper(0, 1, 2).unwrap_err().kind(),
             ErrorKind::Corruption
         );
 
-        // Disk store streams `shard-*`, unlinks both `shard-*` and `centers-*` on take, and
-        // releases all quota once consumed.
         let dir = tempfile::tempdir().unwrap();
-        let disk = StageStore::disk(dir.path().to_path_buf(), 64 * 1024, 1, 2);
-        let (_, _, disk_state) = sample_shard_state();
-        disk.put_shard_state(0, &manifest, &plan, disk_state, &ok)
-            .unwrap();
-        let taken = disk.take_shard_state(0, &manifest).unwrap();
-        assert_eq!(taken.rows.rows.len(), 1);
-        assert_eq!(taken.leaves.len(), 1);
-        assert_eq!(
-            disk.take_shard_state(0, &manifest).err().unwrap().kind(),
-            ErrorKind::Backend
-        );
-
-        // Missing `shard-*` for a non-empty `centers-*` fails closed as `Corruption`.
-        let dir2 = tempfile::tempdir().unwrap();
-        let disk2 = StageStore::disk(dir2.path().to_path_buf(), 64 * 1024, 1, 2);
-        let (_, _, state2) = sample_shard_state();
-        disk2
-            .put_shard_state(0, &manifest, &plan, state2, &ok)
-            .unwrap();
-        fs::remove_file(dir2.path().join("shard-000000.bin")).unwrap();
-        assert_eq!(
-            disk2.take_shard_state(0, &manifest).err().unwrap().kind(),
-            ErrorKind::Corruption
-        );
-    }
-
-    #[test]
-    fn disk_store_spills_and_reclaims_leaf_parents_and_level2() {
-        let ok = || Ok(());
-        let dir = tempfile::tempdir().unwrap();
-        let store = StageStore::disk(dir.path().to_path_buf(), 64 * 1024, 2, 2);
-
-        let parents = vec![Some(PartitionKey::new(10).unwrap()), None];
-        store.put_leaf_parents(0, parents.clone(), &ok).unwrap();
+        let disk = StageStore::disk(dir.path().to_path_buf(), 64 * 1024, 2, 2);
+        disk.put_shard_upper(0, 1, 2, entries.clone(), &ok).unwrap();
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
-        assert_eq!(store.take_leaf_parents(0).unwrap(), parents);
+        assert_eq!(disk.take_shard_upper(0, 1, 2).unwrap(), entries);
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
-
-        let nodes = vec![Level2Node {
-            partition: PartitionKey::new(20).unwrap(),
-            centroid: TrainedCentroid::new(vec![1.0, 2.0], 0.5).unwrap(),
-            children: vec![PartitionKey::new(2).unwrap(), PartitionKey::new(3).unwrap()],
-        }];
-        store.put_level2(0, 1, 2, nodes.clone(), &ok).unwrap();
-        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
-        let centroids = store.level2_centroids(0, 1, 2).unwrap();
-        assert_eq!(centroids.len(), 1);
-        assert_eq!(centroids[0].0, nodes[0].partition);
-        // `TreeTop` reads centroids without removing the spill file; `Level2Emit` consumes it.
-        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
-        let taken = store.take_level2(0, 1, 2).unwrap();
-        assert_eq!(taken.len(), 1);
-        assert_eq!(taken[0].children, nodes[0].children);
-        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
-        let (written, peak) = store.scratch_stats();
+        let (written, peak) = disk.scratch_stats();
         assert!(written > 0 && peak > 0);
     }
 
@@ -2056,16 +1667,14 @@ mod tests {
             parallelism: 8,
             mode: BuildMode::Spill,
         };
-        assert_eq!(tight.leaves_build(152_588, 192 * mib, 65_536), 1);
-        assert_eq!(tight.leaves_emit(152_588), 1);
+        assert_eq!(tight.emit_shards(152_588, 65_536), 1);
         assert!(tight.records_emit(600_000) <= 2);
 
         let ample = ConcurrencyLimits {
             effective_mem: 16 * 1024 * mib,
             ..tight
         };
-        assert_eq!(ample.leaves_build(16_384, 32 * mib, 6_104), 8);
+        assert_eq!(ample.emit_shards(16_384, 6_104), 8);
         assert_eq!(ample.records_emit(16_384), 8);
-        assert_eq!(ample.leaves_emit(16_384), 8);
     }
 }

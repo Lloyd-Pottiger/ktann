@@ -2,7 +2,7 @@
 //!
 //! Publication trusts the transactional durability of the serving KVs the claimed epoch
 //! committed, exactly like online mutations. It verifies the epoch's complete Unit Receipt
-//! set in memory, then one transaction re-checks the epoch and Unit Plan, deletes
+//! set in memory, then one transaction re-checks the epoch and Shard Map, deletes
 //! `BuildState`, and flips the Index Manifest to `Active`. Offline
 //! [`Index::verify`](crate::api::Index::verify) audits persistent invariants on demand.
 
@@ -42,7 +42,7 @@ pub(crate) async fn publish_receipts<B: Backend>(
     }
     let binding = ReceiptBinding {
         epoch: state.epoch,
-        unit_plan: state.unit_plan,
+        shard_map: state.shard_map,
         units: state.units,
         items: descriptor.input().items(),
     };
@@ -76,7 +76,7 @@ pub(crate) async fn publish_receipts<B: Backend>(
                 Some(PersistentValue::BuildState(s)) if s.descriptor == *descriptor_ref => *s,
                 _ => return Err(corrupt()),
             };
-            if current.epoch != binding.epoch || current.unit_plan != binding.unit_plan {
+            if current.epoch != binding.epoch || current.shard_map != binding.shard_map {
                 return Err(Error::new(ErrorKind::BulkBuildSuperseded));
             }
             txn.delete(LogicalKey::BuildState(id)).await?;

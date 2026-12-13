@@ -2,7 +2,7 @@
 //!
 //! Input snapshots remain caller owned. Bulk Build runs as deterministic stage primitives
 //! that exchange Stage Artifacts, partition serving emission into the Build Units of one
-//! Unit Plan, and publish once the complete set of Unit Receipts verifies.
+//! Shard Map, and publish once the complete set of Unit Receipts verifies.
 
 pub(crate) mod artifact;
 pub(crate) mod clustering;
@@ -21,7 +21,7 @@ pub use files::{INPUT_MANIFEST_BYTES, InputManifest};
 pub use input::{InputReader, InputSnapshot, InputSnapshotWriter};
 pub(crate) use plan::ShardPlan;
 pub use receipt::{UnitReceipt, WriterGrant};
-pub use stage::{BuildPlan, ShardMap, UnitKind, UnitPlan, UnitSpec};
+pub use stage::{BuildPlan, ShardMap, UnitKind, UnitSpec};
 
 /// Locks `m`, recovering the guard if a panicking holder poisoned it.
 ///

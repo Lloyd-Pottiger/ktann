@@ -154,6 +154,17 @@ impl ShardPlan {
             .min(DEFAULT_SHARD_TARGET_ROWS as usize)
             .max(scale_floor)
             .max(min_shard_rows);
+        let three_level_threshold = super::stage::three_level_row_threshold(config);
+        let l2_floor = (config.min_internal_partition_entries() as usize)
+            .saturating_mul(config.max_leaf_partition_entries() as usize);
+        // Three-level heavy trees emit shard-local level-2 nodes in Wave 0, so each shard
+        // needs at least `l2_floor` rows (`>= min_internal` leaves) and targets `4 * l2_floor`
+        // for healthy L2 fanout without exceeding working memory.
+        let heavy_3l_target = l2_floor
+            .saturating_mul(4)
+            .max(target_shard_rows)
+            .min(mem_shard_rows.max(l2_floor))
+            .max(scale_floor);
 
         // Sample `128` rows per desired coarse center, bounded only by working memory: fewer
         // samples per center leave coarse shards unbalanced and lower recall at large `N`.
@@ -274,9 +285,14 @@ impl ShardPlan {
         for (_, (tree_key, tree_samples)) in by_tree {
             let est_rows =
                 ((tree_samples.len() as u128 * total_items as u128) / sample_len as u128) as u64;
-            if est_rows > target_shard_rows as u64 && tree_samples.len() >= 2 {
+            let tree_target = if est_rows > three_level_threshold {
+                heavy_3l_target
+            } else {
+                target_shard_rows
+            };
+            if est_rows > tree_target as u64 && tree_samples.len() >= 2 {
                 let desired = est_rows
-                    .div_ceil(target_shard_rows as u64)
+                    .div_ceil(tree_target as u64)
                     .clamp(2, initial_heavy_cap as u64) as usize;
                 let shards = desired.min(tree_samples.len()).max(2);
                 heavy_candidates.push(HeavyCandidate {

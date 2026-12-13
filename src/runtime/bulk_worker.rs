@@ -1,9 +1,9 @@
 //! Bulk Build epoch claims, writer fencing, transaction chunking, and local-driver retry
 //! coordination.
 //!
-//! A driver claims a fresh monotonic epoch bound to one Unit Plan under `get_for_update`,
+//! A driver claims a fresh monotonic epoch bound to one Shard Map under `get_for_update`,
 //! and every later write transaction conflict-protects `(IndexManifest, BuildState)` against
-//! that epoch and plan digest, so a newer claim, an abort, or publication fences out any
+//! that epoch and map digest, so a newer claim, an abort, or publication fences out any
 //! stale writer.
 
 use std::future::Future;
@@ -32,18 +32,18 @@ pub(crate) mod bulk_units;
 pub(super) const MAX_WRITER_LANES: usize = 64;
 const MAX_TXN_AFFECTED_BYTES: usize = 8 * 1024 * 1024;
 
-/// One claimed build epoch and its bound Unit Plan; every serving write re-checks both.
+/// One claimed build epoch and its bound Shard Map; every serving write re-checks both.
 #[derive(Clone, Copy)]
 pub(crate) struct WriteFence {
     pub epoch: u64,
-    pub unit_plan: [u8; 32],
+    pub shard_map: [u8; 32],
 }
 
 impl From<crate::bulk::WriterGrant> for WriteFence {
     fn from(grant: crate::bulk::WriterGrant) -> Self {
         Self {
             epoch: grant.epoch,
-            unit_plan: grant.unit_plan,
+            shard_map: grant.shard_map,
         }
     }
 }
@@ -52,7 +52,7 @@ impl From<WriteFence> for crate::bulk::WriterGrant {
     fn from(fence: WriteFence) -> Self {
         Self {
             epoch: fence.epoch,
-            unit_plan: fence.unit_plan,
+            shard_map: fence.shard_map,
         }
     }
 }
@@ -407,7 +407,7 @@ pub(crate) async fn complete<B: Backend>(
     }
 }
 
-/// Claims a fresh monotonic epoch bound to `unit_plan`, fencing out every earlier writer,
+/// Claims a fresh monotonic epoch bound to `shard_map`, fencing out every earlier writer,
 /// then clears serving data an earlier epoch may have committed.
 ///
 /// The claim is not idempotent, so an unknown commit outcome is returned rather than
@@ -416,15 +416,15 @@ pub(crate) async fn claim_epoch<B: Backend>(
     bulk: &mut BulkContext<'_, B>,
     index: &IndexManifest,
     descriptor: &BuildDescriptor,
-    unit_plan: &crate::bulk::UnitPlan,
+    shard_map: &crate::bulk::ShardMap,
 ) -> Result<WriteFence> {
-    unit_plan.bind(index)?;
+    shard_map.bind(index)?;
     let backend = bulk.backend();
     let budget = backend.admission_budget();
     let id = index.logical_index_id();
     let (digest, units) = (
-        unit_plan.digest(),
-        u32::try_from(unit_plan.units().len()).map_err(|_| Error::new(ErrorKind::LimitExceeded))?,
+        shard_map.digest(),
+        u32::try_from(shard_map.units().len()).map_err(|_| Error::new(ErrorKind::LimitExceeded))?,
     );
     let fence = retry_ctx_write(
         bulk,
@@ -443,11 +443,11 @@ pub(crate) async fn claim_epoch<B: Backend>(
                     .epoch
                     .checked_add(1)
                     .ok_or_else(|| Error::new(ErrorKind::IdExhausted))?,
-                unit_plan: digest,
+                shard_map: digest,
             };
             let state = BuildState {
                 epoch: fence.epoch,
-                unit_plan: digest,
+                shard_map: digest,
                 units,
                 ..BuildState::reserved(existing.descriptor)
             };
@@ -573,7 +573,7 @@ pub(super) fn split_into_chunks(
 /// Authoritative in-flight fence check operating on `(IndexManifest, BuildState)`.
 ///
 /// Validates that `manifest_val` matches `expected` in `Building` lifecycle, `state_val`
-/// is a valid `BuildState`, and its epoch and bound Unit Plan still match `fence`.
+/// is a valid `BuildState`, and its epoch and bound Shard Map still match `fence`.
 pub(crate) fn check_in_flight_fence<'a>(
     manifest_val: Option<&PersistentValue>,
     state_val: Option<&'a PersistentValue>,
@@ -586,7 +586,7 @@ pub(crate) fn check_in_flight_fence<'a>(
         None => return Err(Error::new(ErrorKind::BulkBuildSuperseded)),
         _ => return Err(corrupt()),
     };
-    if state.epoch != fence.epoch || state.unit_plan != fence.unit_plan {
+    if state.epoch != fence.epoch || state.shard_map != fence.shard_map {
         return Err(Error::new(ErrorKind::BulkBuildSuperseded));
     }
     Ok(state)
