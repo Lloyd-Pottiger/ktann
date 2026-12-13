@@ -159,7 +159,7 @@ async fn exercise_mode<B: Backend>(
     .unwrap();
     let reopened = runtime.open_bulk_build("bulk-loader").await.unwrap();
     assert_eq!(reopened.logical_index_id(), id);
-    assert_eq!(reopened.status().await.unwrap(), BulkBuildStatus::Loading);
+    assert_eq!(reopened.status().await.unwrap(), BulkBuildStatus::Building);
     assert_eq!(
         runtime.open_index("bulk-loader").await.unwrap_err().kind(),
         ErrorKind::IndexBuilding

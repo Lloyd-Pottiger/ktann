@@ -17,11 +17,10 @@ pub(crate) mod spill;
 pub(crate) mod stage;
 
 pub use artifact::{ArtifactKey, StageArtifact};
-pub use digest::LtHash;
 pub use files::{INPUT_MANIFEST_BYTES, InputManifest};
 pub use input::{InputReader, InputSnapshot, InputSnapshotWriter};
 pub(crate) use plan::ShardPlan;
-pub use receipt::{PartitionSpan, UnitReceipt, WriterGrant};
+pub use receipt::{UnitReceipt, WriterGrant};
 pub use stage::{BuildPlan, ShardMap, UnitKind, UnitPlan, UnitSpec};
 
 /// Locks `m`, recovering the guard if a panicking holder poisoned it.

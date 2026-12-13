@@ -32,7 +32,7 @@ use super::bulk_units::{
     ChunkCommitPipeline, StageEnv, UnitContext, UnitSink, UnitSource, build_shard,
     records_per_batch, run_unit_body,
 };
-use super::{BulkContext, WriteFence, corrupt, record_failure};
+use super::{BulkContext, WriteFence, corrupt};
 
 type Check<'a> = &'a (dyn Fn() -> Result<()> + Sync);
 
@@ -611,13 +611,7 @@ pub(crate) async fn run_unit<B: Backend>(
             )
         })
         .await;
-    let tally = match pipeline.finish(body).await {
-        Ok(tally) => tally,
-        Err(error) => {
-            record_failure(bulk, index, fence, error.kind()).await;
-            return Err(error);
-        }
-    };
+    let tally = pipeline.finish(body).await?;
     let artifacts = std::mem::take(&mut *lock_mutex(&outputs.out));
     Ok((tally.into_receipt(fence, unit), artifacts))
 }

@@ -161,7 +161,7 @@ The process-local count of pending plus running actionable Fixups used to observ
 _Avoid_: Partition count, convergence state
 
 **Build State**:
-The index-scoped authoritative record for one `Building` Logical Index combining its immutable request identity with the claimed epoch, writer fence, bound Unit Plan, and terminal failure.
+The index-scoped authoritative record for one `Building` Logical Index combining its immutable request identity with the monotonic claimed epoch and bound Unit Plan.
 _Avoid_: Active manifest, durable work queue
 
 **Stage Artifact**:

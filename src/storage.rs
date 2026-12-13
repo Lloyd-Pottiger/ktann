@@ -6,6 +6,7 @@
 //! partition transition primitives remain internal to the crate.
 
 pub mod backend;
+pub(crate) mod bulk_emit;
 #[cfg(test)]
 mod keys_tests;
 #[path = "storage/keys.rs"]

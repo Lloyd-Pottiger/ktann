@@ -9,21 +9,17 @@ use std::collections::VecDeque;
 use std::sync::{Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use bytes::Bytes;
-
 use crate::api::{Error, ErrorKind, LocalGraphConfig, PartitionKey, Result};
 use crate::search::cache::InternalBody;
 use crate::search::local_hnsw::{
     GraphMemoryModel,
-    persistence::{GraphSource, build_records_direct},
+    persistence::{GraphRecords, GraphSource, build_records_direct},
 };
 use crate::search::numeric::VectorKernel;
-use crate::storage::backend::HardLimits;
-use crate::storage::keys::{LogicalKey, TreeKey};
-use crate::storage::values::{IndexManifest, PartitionHeader, PersistentValue, ValueCodec};
+use crate::storage::keys::TreeKey;
+use crate::storage::values::{IndexManifest, PartitionHeader};
 
 use super::lock_mutex;
-use super::sharded::encode_kv;
 
 /// Worker-wide dynamic memory budget governing concurrent local HNSW builds.
 ///
@@ -108,8 +104,7 @@ impl Drop for GraphMemoryPermit<'_> {
     }
 }
 
-/// Builds and streams one internal partition's local HNSW graph directly into encoded
-/// `(key, value)` KV bytes.
+/// Builds one internal partition's local HNSW graph records under `budget`.
 ///
 /// The caller decides graph eligibility and passes the index's `local_graph`
 /// configuration; `header` and `children` consistency is validated by the graph builder.
@@ -120,7 +115,7 @@ impl Drop for GraphMemoryPermit<'_> {
 /// stays within `graph_memory_bytes`.
 #[expect(
     clippy::too_many_arguments,
-    reason = "internal graph construction takes manifest, kernel, graph configuration, partition identity, children, shared budget, limits, cancellation check, and KV sink"
+    reason = "internal graph construction takes manifest, kernel, graph configuration, partition identity, children, shared budget, and cancellation check"
 )]
 pub(crate) fn build_internal_graph(
     index: &IndexManifest,
@@ -131,10 +126,8 @@ pub(crate) fn build_internal_graph(
     header: PartitionHeader,
     children: &InternalBody,
     budget: &GraphMemoryBudget,
-    hard_limits: HardLimits,
     check: &(dyn Fn() -> Result<()> + Sync),
-    mut emit: impl FnMut((Bytes, Bytes)),
-) -> Result<()> {
+) -> Result<GraphRecords> {
     if children.len() > index.config().max_internal_partition_entries() as usize {
         return Err(Error::invalid_argument());
     }
@@ -162,34 +155,7 @@ pub(crate) fn build_internal_graph(
     drop(permit);
     ::metrics::histogram!("ktann.routing.build_seconds").record(started.elapsed().as_secs_f64());
     ::metrics::counter!("ktann.routing.stored_graph_bytes").increment(records.descriptor.bytes);
-
-    let index_id = index.logical_index_id();
-    let codec = ValueCodec::for_index(index);
-    emit(encode_kv(
-        codec,
-        hard_limits,
-        LogicalKey::GraphDescriptor {
-            index: index_id,
-            tree_key: tree_key.clone(),
-            partition,
-        },
-        PersistentValue::GraphDescriptor(records.descriptor.clone()),
-    )?);
-    for (chunk, value) in records.chunks() {
-        check()?;
-        emit(encode_kv(
-            codec,
-            hard_limits,
-            LogicalKey::GraphChunk {
-                index: index_id,
-                tree_key: tree_key.clone(),
-                partition,
-                chunk,
-            },
-            PersistentValue::GraphChunk(value),
-        )?);
-    }
-    Ok(())
+    Ok(records)
 }
 
 #[cfg(test)]

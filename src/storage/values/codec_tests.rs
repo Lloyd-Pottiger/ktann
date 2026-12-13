@@ -972,10 +972,8 @@ fn building_manifest_and_reserved_build_state_have_canonical_bytes() {
     expected.extend_from_slice(&8_u64.to_be_bytes());
     expected.push(4); // default refinement_rounds = 4
     expected.extend_from_slice(&0_u64.to_be_bytes()); // epoch = 0 (reserved)
-    expected.extend_from_slice(&[0_u8; 32]); // writer_token = zero
     expected.extend_from_slice(&[0_u8; 32]); // unit_plan = zero
     expected.extend_from_slice(&0_u32.to_be_bytes()); // units = 0
-    expected.push(0); // failure = None
     assert_eq!(bytes.as_slice(), expected.as_slice());
     assert_eq!(decode(codec, &key, &bytes).unwrap(), value);
     for end in 0..bytes.len() {
@@ -987,9 +985,9 @@ fn building_manifest_and_reserved_build_state_have_canonical_bytes() {
     let mut invalid = bytes.to_vec();
     invalid[5] = b'x'; // relative path must fail closed
     assert_corrupt(decode(codec, &key, &invalid));
-    // Reserved state (epoch = 0) keeps a zero writer token, Unit Plan, and unit count.
-    let token_offset = 1 + 4 + 7 + 4 + 90 + 8 + 1 + 8;
-    for offset in [token_offset, token_offset + 32, token_offset + 64 + 3] {
+    // Reserved state (epoch = 0) keeps a zero Unit Plan and unit count.
+    let plan_offset = 1 + 4 + 7 + 4 + 90 + 8 + 1 + 8;
+    for offset in [plan_offset, plan_offset + 32 + 3] {
         let mut reserved_claimed = bytes.to_vec();
         reserved_claimed[offset] = 1;
         assert_corrupt(decode(codec, &key, &reserved_claimed));
@@ -1034,12 +1032,9 @@ fn claimed_build_state_golden_and_malformed_values() {
     s_golden.push(0); // refinement_rounds = 0 (disabled)
     let epoch_offset = s_golden.len();
     s_golden.extend_from_slice(&1_u64.to_be_bytes()); // epoch
-    let writer_token_offset = s_golden.len();
-    s_golden.extend_from_slice(&[2_u8; 32]); // writer_token
+    let plan_offset = s_golden.len();
     s_golden.extend_from_slice(&[3_u8; 32]); // unit_plan
     s_golden.extend_from_slice(&19_u32.to_be_bytes()); // units
-    let failure_offset = s_golden.len();
-    s_golden.push(0); // failure = None
     let svalue = codec.decode(&skey, Bytes::from(s_golden.clone())).unwrap();
     assert_eq!(codec.encode(&svalue).unwrap(), s_golden);
     for length in 0..s_golden.len() {
@@ -1049,10 +1044,6 @@ fn claimed_build_state_golden_and_malformed_values() {
                 .is_err()
         );
     }
-    let mut failed = s_golden.clone();
-    failed[failure_offset] = 4; // RecordAlreadyExists
-    let failed_value = codec.decode(&skey, Bytes::from(failed.clone())).unwrap();
-    assert_eq!(codec.encode(&failed_value).unwrap(), failed);
     let mut zero_epoch_claimed = s_golden.clone();
     zero_epoch_claimed[epoch_offset..epoch_offset + 8].fill(0);
     assert!(
@@ -1060,16 +1051,9 @@ fn claimed_build_state_golden_and_malformed_values() {
             .decode(&skey, Bytes::from(zero_epoch_claimed))
             .is_err()
     );
-    let mut zero_writer_when_claimed = s_golden.clone();
-    zero_writer_when_claimed[writer_token_offset..writer_token_offset + 32].fill(0);
-    assert!(
-        codec
-            .decode(&skey, Bytes::from(zero_writer_when_claimed))
-            .is_err()
-    );
-    let mut bad_failure = s_golden.clone();
-    bad_failure[failure_offset] = 5; // not a terminal build failure
-    assert!(codec.decode(&skey, Bytes::from(bad_failure)).is_err());
+    let mut zero_plan_claimed = s_golden.clone();
+    zero_plan_claimed[plan_offset..plan_offset + 32].fill(0);
+    assert!(codec.decode(&skey, Bytes::from(zero_plan_claimed)).is_err());
     s_golden.push(0);
     assert!(codec.decode(&skey, Bytes::from(s_golden)).is_err());
 }

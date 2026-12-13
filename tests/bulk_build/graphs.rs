@@ -228,14 +228,7 @@ async fn graph_resource_failure_is_restartable_hidden_and_identity_bound() {
             ErrorKind::LimitExceeded
         );
         // Worker resource limits are returned, not persisted: another worker may succeed.
-        assert_eq!(
-            job.status().await.unwrap(),
-            if refinement {
-                BulkBuildStatus::Preparing
-            } else {
-                BulkBuildStatus::Loading
-            }
-        );
+        assert_eq!(job.status().await.unwrap(), BulkBuildStatus::Building);
         assert_eq!(
             runtime.open_index("graph").await.unwrap_err().kind(),
             ErrorKind::IndexBuilding

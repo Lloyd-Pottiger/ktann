@@ -6,7 +6,7 @@ use bytes::Bytes;
 use ktann::api::{
     BulkBuildJob, BulkBuildStatus, BulkWorkerOptions, DataType, ErrorKind, LogicalIndexId, Metric,
 };
-use ktann::bulk::{ArtifactKey, InputSnapshot, StageArtifact, UnitKind, UnitPlan, UnitReceipt};
+use ktann::bulk::{ArtifactKey, InputSnapshot, StageArtifact, UnitKind, UnitReceipt};
 use ktann::runtime::Runtime;
 use ktann::storage::backend::{Backend, ReadOps, ScanLimits};
 use ktann::storage::keys::{self, KeyRange, LogicalKey};
@@ -129,10 +129,6 @@ impl Cluster {
     }
 }
 
-fn kind_of(units: &UnitPlan, receipt: &UnitReceipt) -> UnitKind {
-    units.units()[receipt.unit as usize].kind
-}
-
 /// The engine, with speculative duplicates and interrupted retries across workers of
 /// different parallelism, writes exactly the local driver's bytes and publishes them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -188,7 +184,7 @@ async fn lost_receipts_block_publication_until_units_rerun() {
         .collect();
     let kept: Vec<UnitReceipt> = receipts
         .into_iter()
-        .filter(|r| !lost.contains(&r.unit))
+        .filter(|r| !lost.contains(&r.unit()))
         .collect();
     assert_eq!(
         cluster
@@ -201,7 +197,7 @@ async fn lost_receipts_block_publication_until_units_rerun() {
     );
     assert_eq!(
         cluster.job().status().await.unwrap(),
-        BulkBuildStatus::Loading
+        BulkBuildStatus::Building
     );
     let mut recovered = kept;
     for (w, &unit) in lost.iter().enumerate() {
@@ -217,53 +213,25 @@ async fn lost_receipts_block_publication_until_units_rerun() {
     cluster.shutdown().await;
 }
 
-/// Adversarial receipt sets fail through `publish` before `Active` (the full matrix is
-/// covered by the receipt verifier's unit tests), and the genuine set then publishes.
+/// Incomplete and stale-epoch receipt sets fail through `publish` before `Active` (the
+/// full forged-receipt matrix is covered by the receipt verifier's unit tests), and the
+/// genuine set then publishes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn adversarial_receipts_fail_before_activation() {
     let cluster = Cluster::new(true, 200).await;
     let (prepared, _, receipts) = cluster.engine.load(Faults::default()).await.unwrap();
     let units = &prepared.units;
-    let unit_of = |pred: fn(&UnitKind) -> bool| {
-        (0..receipts.len())
-            .find(|&i| pred(&kind_of(units, &receipts[i])))
-            .unwrap()
-    };
-    let rec = unit_of(|k| matches!(k, UnitKind::Records { .. }));
-    let leaf = unit_of(|k| matches!(k, UnitKind::Leaves { .. }));
 
-    type Mutate = Box<dyn Fn(&mut Vec<UnitReceipt>)>;
-    let cases: Vec<(&str, ErrorKind, Mutate)> = vec![
-        (
-            // Another unit claims one of the records unit's records: counts and digests
-            // still balance, only the interval overlap reveals it.
-            "duplicate record id",
-            ErrorKind::Corruption,
-            Box::new(move |r| {
-                r[leaf].record_ids = r[rec].record_ids.clone();
-                r[leaf].records = 1;
-                r[rec].records -= 1;
-            }),
-        ),
-        (
-            "missing unit",
-            ErrorKind::InvalidArgument,
-            Box::new(|r| {
-                r.pop();
-            }),
-        ),
-    ];
-    for (name, kind, mutate) in &cases {
-        let mut forged = receipts.clone();
-        mutate(&mut forged);
-        let error = cluster.job().publish(forged).await.unwrap_err();
-        assert_eq!(error.kind(), *kind, "{name}");
-        assert_eq!(
-            cluster.job().status().await.unwrap(),
-            BulkBuildStatus::Loading,
-            "{name}"
-        );
-    }
+    let mut missing = receipts.clone();
+    missing.pop();
+    assert_eq!(
+        cluster.job().publish(missing).await.unwrap_err().kind(),
+        ErrorKind::InvalidArgument
+    );
+    assert_eq!(
+        cluster.job().status().await.unwrap(),
+        BulkBuildStatus::Building
+    );
 
     // Receipts of a superseded epoch fail binding; its writers are fenced.
     let (old_prepared, old_grant) = (&prepared, cluster.job().claim(units).await.unwrap());
@@ -503,7 +471,7 @@ async fn primitives_reject_bad_artifacts_before_writing() {
         ErrorKind::InvalidArgument
     );
     assert!(cluster.serving().await.is_empty());
-    assert_eq!(job.status().await.unwrap(), BulkBuildStatus::Loading);
+    assert_eq!(job.status().await.unwrap(), BulkBuildStatus::Building);
 
     let receipts = cluster
         .engine

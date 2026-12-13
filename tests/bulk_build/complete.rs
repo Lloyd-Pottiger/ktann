@@ -137,7 +137,7 @@ async fn build_publish_reopen_and_online_mutations_are_complete() {
         // The driver crashes after every unit committed but before publication.
         let receipts = load(&job, &input, &opts).await.unwrap();
         let id = job.logical_index_id();
-        assert_eq!(job.status().await.unwrap(), BulkBuildStatus::Loading);
+        assert_eq!(job.status().await.unwrap(), BulkBuildStatus::Building);
         fs::rename(
             dir.path().join("source"),
             dir.path().join("relocated-source"),
@@ -309,7 +309,7 @@ async fn preparation_failure_is_not_persisted_and_removes_spill_scratch() {
             .status()
             .await
             .unwrap(),
-        BulkBuildStatus::Preparing
+        BulkBuildStatus::Building
     );
     assert_eq!(
         job.publish(Vec::new()).await.unwrap_err().kind(),
@@ -384,10 +384,7 @@ async fn premature_publish_does_not_fail_an_in_progress_load() {
                 ErrorKind::InvalidArgument
             }
         );
-        assert!(!matches!(
-            job.status().await.unwrap(),
-            BulkBuildStatus::Failed { .. }
-        ));
+        assert_eq!(job.status().await.unwrap(), BulkBuildStatus::Building);
         gate.release.notify_one();
         let receipts = pending.await.unwrap().unwrap();
         assert_verified(&job.publish(receipts).await.unwrap(), None).await;

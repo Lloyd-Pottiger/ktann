@@ -1,143 +1,142 @@
-//! Homomorphic multiset digests for order-independent Bulk Build verification.
+//! Homomorphic 128-bit multiset digests for order-independent Bulk Build verification.
 //!
-//! Each item is mapped into eight 64-bit lanes (`512` bits total) and combined
-//! with wrapping lane-wise addition (`LtHash` over `(Z / 2^64 Z)^8`). Addition
-//! is commutative and associative, allowing disjoint shards to prove exact set
-//! equality without materializing or sorting a global artifact.
-//!
-//! Stage-to-stage conservation digests ([`LtHash::from_membership`] and
-//! [`LtHash::from_edge`]) use four seeded `xxh3_128` evaluations over a
-//! canonical domain-separated encoding. They detect builder bugs, not
-//! adversarial tampering.
+//! Each item is mapped to one domain-separated `xxh3_128` hash and combined with
+//! wrapping `u128` addition — matching `PartitionHeader::child_digest`. Addition is
+//! commutative and associative, allowing disjoint Build Units to prove exact set
+//! equality without materializing or sorting a global artifact. These digests detect
+//! builder bugs, not adversarial tampering.
 
-use xxhash_rust::xxh3::xxh3_128_with_seed;
+use xxhash_rust::xxh3::Xxh3;
 
 use crate::api::PartitionKey;
+use crate::search::rabitq::CodeRef;
 
 const DOMAIN_MEMBERSHIP: u8 = 0x03;
 const DOMAIN_EDGE: u8 = 0x04;
+const DIGEST_SEED: u64 = 0x9e37_79b9_7f4a_7c15;
 
-/// Four independent 64-bit seeds expanding one canonical internal record into
-/// eight 64-bit `LtHash` lanes via `xxh3_128_with_seed`.
-const FAST_SEEDS: [u64; 4] = [
-    0x9e37_79b9_7f4a_7c15,
-    0xbf58_476d_1ce4_e5b9,
-    0x94d0_49bb_1331_11eb,
-    0x2545_f491_4f6c_dd1d,
-];
-
-/// Stack buffer size avoiding heap allocation on typical internal conservation hashes.
-const FAST_STACK_BYTES: usize = 512;
-
-/// A 512-bit commutative multiset digest over eight `u64` lanes.
+/// A 128-bit commutative multiset digest under wrapping `u128` addition.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct LtHash([u64; 8]);
+pub(crate) struct ConservationDigest(u128);
 
-impl LtHash {
+impl ConservationDigest {
     /// Identity digest of an empty multiset.
-    pub const ZERO: Self = Self([0; 8]);
+    pub(crate) const ZERO: Self = Self(0);
 
     /// Hashes one `(Record ID, Tree Key, Leaf Partition Key, canonical fields)` membership binding.
     #[must_use]
-    pub fn from_membership(
+    pub(crate) fn from_membership(
         tree_key: &[u8],
         partition: PartitionKey,
         id: &[u8],
         fields_bytes: &[u8],
     ) -> Self {
-        let pk_bytes = partition.get().to_be_bytes();
-        Self::hash_fast(DOMAIN_MEMBERSHIP, &[tree_key, &pk_bytes, id, fields_bytes])
+        let mut hasher = Xxh3::with_seed(DIGEST_SEED);
+        hasher.update(&[DOMAIN_MEMBERSHIP]);
+        hash_part(&mut hasher, tree_key);
+        hasher.update(&partition.get().to_be_bytes());
+        hash_part(&mut hasher, id);
+        hash_part(&mut hasher, fields_bytes);
+        Self(hasher.digest128())
     }
 
-    /// Hashes one `(Tree Key, child Partition Key, encoded centroid)` parent-child binding.
+    /// Hashes one `(Tree Key, child Partition Key, centroid code, dispersion)` parent-child binding.
     #[must_use]
-    pub fn from_edge(tree_key: &[u8], child: PartitionKey, centroid_bytes: &[u8]) -> Self {
-        let pk_bytes = child.get().to_be_bytes();
-        Self::hash_fast(DOMAIN_EDGE, &[tree_key, &pk_bytes, centroid_bytes])
+    pub(crate) fn from_edge(
+        tree_key: &[u8],
+        child: PartitionKey,
+        code: CodeRef<'_>,
+        dispersion: f64,
+    ) -> Self {
+        let mut hasher = Xxh3::with_seed(DIGEST_SEED);
+        hasher.update(&[DOMAIN_EDGE]);
+        hash_part(&mut hasher, tree_key);
+        hasher.update(&child.get().to_be_bytes());
+        code.for_each_wire_chunk(|chunk| hasher.update(chunk));
+        let disp_bits = if dispersion == 0.0 {
+            0_u64
+        } else {
+            dispersion.to_bits()
+        };
+        hasher.update(&disp_bits.to_be_bytes());
+        Self(hasher.digest128())
     }
 
-    /// Returns the eight wrapping `u64` lanes.
+    /// Returns the raw 128-bit digest value.
     #[must_use]
-    pub const fn lanes(self) -> [u64; 8] {
+    pub(crate) const fn raw(self) -> u128 {
         self.0
     }
 
-    /// Rebuilds a digest from [`Self::lanes`].
+    /// Rebuilds a digest from [`Self::raw`].
     #[must_use]
-    pub const fn from_lanes(lanes: [u64; 8]) -> Self {
-        Self(lanes)
+    pub(crate) const fn from_raw(raw: u128) -> Self {
+        Self(raw)
     }
 
     /// Combines another multiset digest in-place.
-    pub fn add_assign(&mut self, other: Self) {
-        for (dst, src) in self.0.iter_mut().zip(other.0) {
-            *dst = dst.wrapping_add(src);
-        }
+    pub(crate) fn add_assign(&mut self, other: Self) {
+        self.0 = self.0.wrapping_add(other.0);
     }
+}
 
-    fn hash_fast(domain: u8, parts: &[&[u8]]) -> Self {
-        let total_len = 1 + parts.iter().map(|p| 4 + p.len()).sum::<usize>();
-        let mut stack = [0_u8; FAST_STACK_BYTES];
-        let mut heap = Vec::new();
-        let buf: &mut [u8] = if total_len <= FAST_STACK_BYTES {
-            &mut stack[..total_len]
-        } else {
-            heap.resize(total_len, 0);
-            &mut heap
-        };
-        buf[0] = domain;
-        let mut pos = 1;
-        for part in parts {
-            buf[pos..pos + 4].copy_from_slice(&(part.len() as u32).to_be_bytes());
-            pos += 4;
-            buf[pos..pos + part.len()].copy_from_slice(part);
-            pos += part.len();
-        }
-        debug_assert_eq!(pos, buf.len());
-        let mut lanes = [0_u64; 8];
-        for (i, &seed) in FAST_SEEDS.iter().enumerate() {
-            let h = xxh3_128_with_seed(buf, seed);
-            lanes[i * 2] = h as u64;
-            lanes[i * 2 + 1] = (h >> 64) as u64;
-        }
-        Self(lanes)
-    }
+fn hash_part(hasher: &mut Xxh3, bytes: &[u8]) {
+    hasher.update(&(bytes.len() as u64).to_be_bytes());
+    hasher.update(bytes);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::search::rabitq::CentroidCode;
 
     #[test]
     fn digests_are_commutative_domain_separated_and_sensitive_to_edits() {
-        let sum = |items: &[LtHash]| {
-            items.iter().fold(LtHash::ZERO, |mut acc, &it| {
+        let sum = |items: &[ConservationDigest]| {
+            items.iter().fold(ConservationDigest::ZERO, |mut acc, &it| {
                 acc.add_assign(it);
                 acc
             })
         };
         let (pk1, pk2) = (PartitionKey::new(1).unwrap(), PartitionKey::new(2).unwrap());
-        let m1 = LtHash::from_membership(b"tk", pk1, b"id1", b"fields-a");
-        let m2 = LtHash::from_membership(b"tk", pk2, b"id2", b"fields-b");
+        let m1 = ConservationDigest::from_membership(b"tk", pk1, b"id1", b"fields-a");
+        let m2 = ConservationDigest::from_membership(b"tk", pk2, b"id2", b"fields-b");
         assert_eq!(sum(&[m1, m2]), sum(&[m2, m1]));
         assert_ne!(
             m1,
-            LtHash::from_membership(b"tk2", pk1, b"id1", b"fields-a")
+            ConservationDigest::from_membership(b"tk2", pk1, b"id1", b"fields-a")
         );
-        assert_ne!(m1, LtHash::from_membership(b"tk", pk2, b"id1", b"fields-a"));
-        assert_ne!(m1, LtHash::from_membership(b"tk", pk1, b"id2", b"fields-a"));
-        assert_ne!(m1, LtHash::from_membership(b"tk", pk1, b"id1", b"fields-x"));
+        assert_ne!(
+            m1,
+            ConservationDigest::from_membership(b"tk", pk2, b"id1", b"fields-a")
+        );
+        assert_ne!(
+            m1,
+            ConservationDigest::from_membership(b"tk", pk1, b"id2", b"fields-a")
+        );
+        assert_ne!(
+            m1,
+            ConservationDigest::from_membership(b"tk", pk1, b"id1", b"fields-x")
+        );
 
-        let large = vec![0x42_u8; FAST_STACK_BYTES + 256];
-        let mut large_mut = large.clone();
-        large_mut[FAST_STACK_BYTES + 100] ^= 1;
+        let c1 = CentroidCode::quantize(&[1.0, 2.0, 3.0, 4.0]).unwrap();
+        let c2 = CentroidCode::quantize(&[1.0, 2.0, 3.0, 5.0]).unwrap();
+        let e1 = ConservationDigest::from_edge(b"tk", pk1, c1.code_ref(), 0.25);
         assert_ne!(
-            LtHash::from_edge(b"tk", pk1, &large),
-            LtHash::from_edge(b"tk", pk1, &large_mut)
+            e1,
+            ConservationDigest::from_edge(b"tk", pk1, c2.code_ref(), 0.25)
         );
         assert_ne!(
-            LtHash::from_membership(b"tk", pk1, b"", b""),
-            LtHash::from_edge(b"tk", pk1, b"")
+            e1,
+            ConservationDigest::from_edge(b"tk", pk1, c1.code_ref(), 0.5)
+        );
+        assert_eq!(
+            ConservationDigest::from_edge(b"tk", pk1, c1.code_ref(), 0.0),
+            ConservationDigest::from_edge(b"tk", pk1, c1.code_ref(), -0.0)
+        );
+        assert_ne!(
+            ConservationDigest::from_membership(b"tk", pk1, b"", b""),
+            ConservationDigest::from_edge(b"tk", pk1, c1.code_ref(), 0.0)
         );
     }
 }

@@ -11,7 +11,7 @@ r2: [1,0] f0=1
 r3: [10,10] f0=1
 r4: [11,10] f0=1
 ----
-reserved index "staging" status=Preparing
+reserved index "staging" status=Building
 
 # An unpublished Bulk Build is hidden from normal open_index calls.
 open-index name=staging

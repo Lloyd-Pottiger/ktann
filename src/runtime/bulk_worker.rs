@@ -1,9 +1,10 @@
 //! Bulk Build epoch claims, writer fencing, transaction chunking, and local-driver retry
 //! coordination.
 //!
-//! A driver claims a fresh epoch bound to one Unit Plan by installing a random
-//! `BuildState.writer_token`, which every later write transaction conflict-protects, so a
-//! newer claim, an abort, or publication fences out any stale writer.
+//! A driver claims a fresh monotonic epoch bound to one Unit Plan under `get_for_update`,
+//! and every later write transaction conflict-protects `(IndexManifest, BuildState)` against
+//! that epoch and plan digest, so a newer claim, an abort, or publication fences out any
+//! stale writer.
 
 use std::future::Future;
 use std::sync::Arc;
@@ -28,24 +29,13 @@ pub(crate) mod bulk_primitives;
 #[path = "bulk_units.rs"]
 pub(crate) mod bulk_units;
 
-pub(super) const MAX_WRITER_LANES: usize = 8;
+pub(super) const MAX_WRITER_LANES: usize = 64;
 const MAX_TXN_AFFECTED_BYTES: usize = 8 * 1024 * 1024;
 
-pub(crate) fn non_zero_token() -> Result<[u8; 32]> {
-    let mut token = [0_u8; 32];
-    getrandom::fill(&mut token).map_err(|e| Error::with_source(ErrorKind::Other, e))?;
-    if token == [0_u8; 32] {
-        token[0] = 1;
-    }
-    Ok(token)
-}
-
-/// One claimed build epoch, its writer token, and its bound Unit Plan; every serving write
-/// re-checks all three.
+/// One claimed build epoch and its bound Unit Plan; every serving write re-checks both.
 #[derive(Clone, Copy)]
 pub(crate) struct WriteFence {
     pub epoch: u64,
-    pub owner: [u8; 32],
     pub unit_plan: [u8; 32],
 }
 
@@ -53,7 +43,6 @@ impl From<crate::bulk::WriterGrant> for WriteFence {
     fn from(grant: crate::bulk::WriterGrant) -> Self {
         Self {
             epoch: grant.epoch,
-            owner: grant.writer_token,
             unit_plan: grant.unit_plan,
         }
     }
@@ -63,7 +52,6 @@ impl From<WriteFence> for crate::bulk::WriterGrant {
     fn from(fence: WriteFence) -> Self {
         Self {
             epoch: fence.epoch,
-            writer_token: fence.owner,
             unit_plan: fence.unit_plan,
         }
     }
@@ -281,22 +269,11 @@ pub(crate) async fn manifest<T: WriteTxn>(
     }
 }
 
-fn check_building_lifecycle(lifecycle: IndexLifecycle, active_err: ErrorKind) -> Result<()> {
+fn check_building_in_flight(lifecycle: IndexLifecycle) -> Result<()> {
     match lifecycle {
         IndexLifecycle::Building => Ok(()),
-        IndexLifecycle::Active => Err(Error::new(active_err)),
+        IndexLifecycle::Active => Err(Error::new(ErrorKind::BulkBuildSuperseded)),
     }
-}
-
-/// Entry-point lifecycle check (`Active` rejects reservation/manual restart with `InvalidArgument`).
-pub(crate) async fn building<T: WriteTxn>(
-    txn: &mut WriteLogicalTxn<'_, T>,
-    expected: &IndexManifest,
-) -> Result<()> {
-    check_building_lifecycle(
-        manifest(txn, expected).await?.lifecycle(),
-        ErrorKind::InvalidArgument,
-    )
 }
 
 /// Classifies a read-only `Manifest` lookup for an in-flight worker.
@@ -307,7 +284,7 @@ pub(crate) fn check_manifest_building_in_flight(
     match value {
         None => Err(Error::new(ErrorKind::IndexNotFound)),
         Some(PersistentValue::IndexManifest(m)) if m.has_same_immutable_identity(expected) => {
-            check_building_lifecycle(m.lifecycle(), ErrorKind::BulkBuildSuperseded)
+            check_building_in_flight(m.lifecycle())
         }
         _ => Err(corrupt()),
     }
@@ -318,24 +295,21 @@ pub(crate) async fn building_in_flight<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
     expected: &IndexManifest,
 ) -> Result<()> {
-    check_building_lifecycle(
-        manifest(txn, expected).await?.lifecycle(),
-        ErrorKind::BulkBuildSuperseded,
-    )
+    check_building_in_flight(manifest(txn, expected).await?.lifecycle())
 }
 
 /// One snapshot of a Bulk Build's `(Index Manifest, BuildState)`.
 pub(crate) enum BuildView {
     /// The index is already published.
     Active(IndexManifest),
-    /// The index is `Building` under `descriptor` without a recorded failure.
+    /// The index is `Building` under `descriptor`.
     Building(BuildState),
 }
 
 /// Reads `(Index Manifest, BuildState)` in one snapshot with retry.
 ///
-/// An absent manifest or a recorded unit failure surfaces as an error;
-/// a foreign identity or `BuildState` is `Corruption`.
+/// An absent manifest surfaces as `IndexNotFound`; a foreign identity or `BuildState` is
+/// `Corruption`.
 pub(crate) async fn read_build_view<B: Backend>(
     bulk: &BulkContext<'_, B>,
     expected: &IndexManifest,
@@ -366,10 +340,9 @@ pub(crate) async fn read_build_view<B: Backend>(
         _ => return Err(corrupt()),
     }
     match state {
-        Some(PersistentValue::BuildState(s)) if s.descriptor == *descriptor => match s.failure {
-            Some(kind) => Err(Error::new(kind)),
-            None => Ok(BuildView::Building(*s)),
-        },
+        Some(PersistentValue::BuildState(s)) if s.descriptor == *descriptor => {
+            Ok(BuildView::Building(*s))
+        }
         _ => Err(corrupt()),
     }
 }
@@ -434,9 +407,8 @@ pub(crate) async fn complete<B: Backend>(
     }
 }
 
-/// Claims a fresh epoch bound to `unit_plan`, installing a new `BuildState.writer_token`
-/// that fences out every earlier writer, then clears serving data an earlier epoch may have
-/// committed.
+/// Claims a fresh monotonic epoch bound to `unit_plan`, fencing out every earlier writer,
+/// then clears serving data an earlier epoch may have committed.
 ///
 /// The claim is not idempotent, so an unknown commit outcome is returned rather than
 /// retried; a caller that claims again simply fences the uncertain claim.
@@ -447,7 +419,6 @@ pub(crate) async fn claim_epoch<B: Backend>(
     unit_plan: &crate::bulk::UnitPlan,
 ) -> Result<WriteFence> {
     unit_plan.bind(index)?;
-    let writer_token = non_zero_token()?;
     let backend = bulk.backend();
     let budget = backend.admission_budget();
     let id = index.logical_index_id();
@@ -467,20 +438,15 @@ pub(crate) async fn claim_epoch<B: Backend>(
                 Some(PersistentValue::BuildState(s)) if s.descriptor == *descriptor => *s,
                 _ => return Err(corrupt()),
             };
-            if let Some(kind) = existing.failure {
-                return Err(Error::new(kind));
-            }
             let fence = WriteFence {
                 epoch: existing
                     .epoch
                     .checked_add(1)
                     .ok_or_else(|| Error::new(ErrorKind::IdExhausted))?,
-                owner: writer_token,
                 unit_plan: digest,
             };
             let state = BuildState {
                 epoch: fence.epoch,
-                writer_token: fence.owner,
                 unit_plan: digest,
                 units,
                 ..BuildState::reserved(existing.descriptor)
@@ -607,8 +573,7 @@ pub(super) fn split_into_chunks(
 /// Authoritative in-flight fence check operating on `(IndexManifest, BuildState)`.
 ///
 /// Validates that `manifest_val` matches `expected` in `Building` lifecycle, `state_val`
-/// is a valid `BuildState` without terminal failure, and its epoch and `writer_token`
-/// still match `fence`.
+/// is a valid `BuildState`, and its epoch and bound Unit Plan still match `fence`.
 pub(crate) fn check_in_flight_fence<'a>(
     manifest_val: Option<&PersistentValue>,
     state_val: Option<&'a PersistentValue>,
@@ -621,13 +586,7 @@ pub(crate) fn check_in_flight_fence<'a>(
         None => return Err(Error::new(ErrorKind::BulkBuildSuperseded)),
         _ => return Err(corrupt()),
     };
-    if let Some(kind) = state.failure {
-        return Err(Error::new(kind));
-    }
-    if state.epoch != fence.epoch
-        || state.writer_token != fence.owner
-        || state.unit_plan != fence.unit_plan
-    {
+    if state.epoch != fence.epoch || state.unit_plan != fence.unit_plan {
         return Err(Error::new(ErrorKind::BulkBuildSuperseded));
     }
     Ok(state)
@@ -643,66 +602,6 @@ pub(crate) async fn check_txn_fence<T: WriteTxn>(
     let m = txn.get_for_update(LogicalKey::Manifest(id)).await?;
     let s = txn.get_for_update(LogicalKey::BuildState(id)).await?;
     Ok(check_in_flight_fence(m.as_ref(), s.as_ref(), expected, fence)?.clone())
-}
-
-/// Persists a Build Unit failure that follows from the build identity
-/// ([`BuildState::is_build_failure`]) under `fence`'s epoch; worker-local, transient,
-/// cancellation, contention, and superseded-ownership errors leave the build resumable.
-///
-/// Best effort: callers return the unit's own error, and failing to persist it leaves the
-/// build restartable.
-pub(crate) async fn record_failure<B: Backend>(
-    bulk: &mut BulkContext<'_, B>,
-    index: &IndexManifest,
-    fence: WriteFence,
-    kind: ErrorKind,
-) {
-    if !BuildState::is_build_failure(kind) {
-        return;
-    }
-    let id = index.logical_index_id();
-    let backend = bulk.backend();
-    let budget = backend.admission_budget();
-    let _ = retry_ctx_write(
-        bulk,
-        backend.as_ref(),
-        budget,
-        Operation::RunBulkBuild,
-        UnknownCommit::Retry,
-        |mut txn| async move {
-            match building(&mut txn, index).await {
-                Ok(()) => {}
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        ErrorKind::IndexNotFound | ErrorKind::InvalidArgument
-                    ) =>
-                {
-                    txn.rollback().await;
-                    return Ok((None, ()));
-                }
-                Err(e) => return Err(e),
-            }
-            let key = LogicalKey::BuildState(id);
-            let Some(PersistentValue::BuildState(mut current)) =
-                txn.get_for_update(key.clone()).await?
-            else {
-                txn.rollback().await;
-                return Ok((None, ()));
-            };
-            let superseded = current.failure.is_some()
-                || current.epoch != fence.epoch
-                || current.writer_token != fence.owner;
-            if superseded {
-                txn.rollback().await;
-                return Ok((None, ()));
-            }
-            current.failure = Some(kind);
-            txn.put(key, PersistentValue::BuildState(current)).await?;
-            Ok((Some(txn), ()))
-        },
-    )
-    .await;
 }
 
 pub(crate) fn corrupt() -> Error {

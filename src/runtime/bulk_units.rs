@@ -17,6 +17,8 @@ use bytes::Bytes;
 use tokio::sync::Semaphore;
 
 use crate::api::{BulkWorkerOptions, Error, ErrorKind, OperationOptions, PartitionKey, Result};
+use crate::bulk::InputSnapshot;
+use crate::bulk::digest::ConservationDigest;
 use crate::bulk::graphs::GraphMemoryBudget;
 use crate::bulk::receipt::{PartitionSpan, UnitReceipt};
 use crate::bulk::sharded::{
@@ -26,7 +28,6 @@ use crate::bulk::sharded::{
     verify_id_bucket,
 };
 use crate::bulk::stage::{UnitKind, UnitPlan};
-use crate::bulk::{InputSnapshot, LtHash};
 use crate::observe::labels::Operation;
 use crate::search::numeric::{TrainedCentroid, VectorKernel};
 use crate::storage::WriteLogicalTxn;
@@ -143,7 +144,7 @@ impl<B: Backend> StageEnv<B> {
             .acquire()
             .await
             .map_err(|_| Error::new(ErrorKind::Other))?;
-        let chunk_ref = &chunk;
+        let chunk_ref = chunk.as_slice();
         retry_raw_write(
             &self.control,
             Operation::RunBulkBuild,
@@ -151,7 +152,7 @@ impl<B: Backend> StageEnv<B> {
             || async {
                 let prepared = async {
                     let mut txn = self.begin_fenced_txn().await?;
-                    txn.apply_sorted_blind_puts(chunk_ref.to_vec()).await?;
+                    txn.apply_sorted_blind_puts(chunk_ref).await?;
                     Ok((Some(txn), ()))
                 }
                 .await;
@@ -330,10 +331,10 @@ pub(crate) struct UnitTally {
     pub record_ids: Option<(Bytes, Bytes)>,
     pub partitions: Vec<PartitionSpan>,
     pub manifests: Vec<(Bytes, PartitionKey)>,
-    pub location: LtHash,
-    pub entry: LtHash,
-    pub partition: LtHash,
-    pub child: LtHash,
+    pub location: ConservationDigest,
+    pub entry: ConservationDigest,
+    pub partition: ConservationDigest,
+    pub child: ConservationDigest,
 }
 
 impl UnitTally {
@@ -369,8 +370,8 @@ impl UnitTally {
         sender: &ChunkCommitSender,
     ) -> Result<bool> {
         self.kvs += enc.kvs.len() as u64;
-        self.partition.add_assign(enc.edge_def_lthash);
-        self.child.add_assign(enc.edge_ref_lthash);
+        self.partition.add_assign(enc.edge_def_digest);
+        self.child.add_assign(enc.edge_ref_digest);
         sender.send_kvs_blocking(enc.kvs)
     }
 
@@ -838,8 +839,8 @@ impl UnitContext<'_> {
                 check,
             )?;
             tally.kvs += enc.kvs.len() as u64;
-            tally.partition.add_assign(enc.edge_def_lthash);
-            tally.child.add_assign(enc.edge_ref_lthash);
+            tally.partition.add_assign(enc.edge_def_digest);
+            tally.child.add_assign(enc.edge_ref_digest);
             kvs.extend(enc.kvs);
             deep.insert(tree, planned.leaf_parents);
         }
@@ -874,8 +875,8 @@ impl UnitContext<'_> {
         let mut tally = UnitTally {
             leaf_entries: enc.records,
             kvs: enc.kvs.len() as u64,
-            entry: enc.membership_lthash,
-            partition: enc.edge_def_lthash,
+            entry: enc.membership_digest,
+            partition: enc.edge_def_digest,
             ..UnitTally::default()
         };
         for run in self.units.runs(shard)? {
