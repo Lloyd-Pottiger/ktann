@@ -15,7 +15,7 @@
 //! Two-phase dynamic draining, key warming, and `remaining == 0` finalization
 //! chaining are shared with [`super::merge`] via `super::drain`.
 
-use crate::search::rabitq::CentroidQuery;
+use std::sync::Arc;
 
 use bytes::Bytes;
 
@@ -24,13 +24,14 @@ use crate::observe::labels::{FixupKind, Operation};
 #[cfg(feature = "test-support")]
 use crate::runtime::RetryPolicy;
 use crate::runtime::{reads, writes};
-use crate::storage::backend::{Backend, WriteTxn};
+use crate::search::rabitq::{CentroidQuery, LeafCenter};
+use crate::storage::backend::{Backend, ReadOps, WriteTxn};
 use crate::storage::keys::{LogicalKey, TreeKey};
 use crate::storage::topology::Fence;
 use crate::storage::values::{
-    IndexManifest, PartitionTransition, PersistentValue, expect_leaf_center,
+    IndexManifest, PartitionHeader, PartitionTransition, expect_leaf_center,
 };
-use crate::storage::{WriteLogicalTxn, maintenance_hints, topology, tree_manifest};
+use crate::storage::{ReadLogicalTxn, WriteLogicalTxn, maintenance_hints, topology, tree_manifest};
 
 use super::drain::{
     self, DrainBatch, DrainMode, DrainOutcome, FinalizeStep, WarmCandidates, WarmTargets,
@@ -163,6 +164,80 @@ pub async fn expose_targets<B: Backend>(
     }
 }
 
+/// Ephemeral per-worker-turn routing cache carried from a leaf split exposure
+/// into subsequent `DrainingSplit` drain batches for the same source leaf.
+///
+/// Reusing training-time preprocessed routing vectors is sound only once a
+/// `DrainingSplit` snapshot proves
+/// `drain_epoch - train_epoch == drain_count - train_count`. Because every
+/// `LeafCounterDelta` advances `Δcount = added - removed` and
+/// `Δepoch = added + removed + touched`, equality implies `removed == 0` and
+/// `touched == 0` (zero deletes, zero cross-leaf moves out, and zero in-place
+/// upserts since training). Once verified in `DrainingSplit`, foreground writes
+/// cannot insert or upsert in place into the draining source, so every ID
+/// remaining in the source that is present in `ids` keeps its exact
+/// training-time routing vector across all drain batches of the turn.
+pub(crate) struct SplitDrainCache {
+    train_epoch: u64,
+    train_count: u32,
+    verified_immutable: bool,
+    /// Strictly ascending Record IDs from the training snapshot.
+    ids: Vec<Bytes>,
+    /// Row-major preprocessed routing vectors (`ids.len() * dim`) aligned with `ids`.
+    routings: Vec<f32>,
+    dim: usize,
+}
+
+impl SplitDrainCache {
+    fn from_trained(trained: training::TrainedLeafSplit, dim: usize) -> Option<Self> {
+        let count = trained.entries.len();
+        if count != trained.snapshot_count as usize || trained.routings.len() != count * dim {
+            return None;
+        }
+        let ids: Vec<Bytes> = trained.entries.into_iter().map(|(id, _)| id).collect();
+        Some(Self {
+            train_epoch: trained.snapshot_epoch,
+            train_count: trained.snapshot_count,
+            verified_immutable: false,
+            ids,
+            routings: trained.routings,
+            dim,
+        })
+    }
+
+    /// Validates that no delete or in-place upsert occurred between the
+    /// training snapshot and `DrainingSplit` exposure.
+    pub(crate) fn verify_for_drain(&mut self, source_header: PartitionHeader) -> bool {
+        if self.verified_immutable {
+            return true;
+        }
+        let Some(d_epoch) = source_header.cache_epoch().checked_sub(self.train_epoch) else {
+            return false;
+        };
+        let Some(d_count) =
+            u64::from(source_header.entry_count()).checked_sub(u64::from(self.train_count))
+        else {
+            return false;
+        };
+        if d_epoch == d_count {
+            self.verified_immutable = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Looks up the preprocessed routing vector for `id` in O(log n).
+    fn lookup(&self, id: &[u8]) -> Option<&[f32]> {
+        let idx = self
+            .ids
+            .binary_search_by(|candidate| candidate.as_ref().cmp(id))
+            .ok()?;
+        let start = idx * self.dim;
+        Some(&self.routings[start..start + self.dim])
+    }
+}
+
 /// Trains a 1-transaction atomic split of one over-maximum `Ready` leaf from
 /// the caller's validated snapshot and executes [`start_split_txn`], which
 /// exposes instead when the leaf changed since the snapshot or the split
@@ -174,7 +249,7 @@ async fn split_leaf_start<B: Backend>(
     source: PartitionKey,
     ctx: StepContext<'_, B>,
     observed: reads::PartitionRead<'_, B::ReadTxn<'_>>,
-) -> Result<topology::SplitStart> {
+) -> Result<(topology::SplitStart, Option<SplitDrainCache>)> {
     let is_root = observed.header.is_root();
     let trained = training::train_leaf_split_snapshot(
         observed.txn,
@@ -190,7 +265,7 @@ async fn split_leaf_start<B: Backend>(
         assign_left: &trained.assign_left,
         routings: &trained.routings,
     };
-    start_split_txn(
+    let outcome = start_split_txn(
         backend,
         manifest,
         tree_key,
@@ -200,7 +275,44 @@ async fn split_leaf_start<B: Backend>(
         &trained.centroids,
         Some(&plan),
     )
-    .await
+    .await?;
+    // Install newly committed immutable target `LeafCenter`s into the cache
+    // when this call persisted `trained.centroids`.
+    if let Some(cache) = ctx.cache {
+        match outcome {
+            topology::SplitStart::CompletedAtomic { left, right, .. }
+            | topology::SplitStart::Exposure(topology::ExposeOutcome::Exposed {
+                left,
+                right,
+                ..
+            }) => {
+                cache.install_leaf_centers(
+                    manifest.logical_index_id(),
+                    [
+                        (
+                            tree_key.clone(),
+                            left,
+                            Arc::new(trained.centroids.left().code().clone()),
+                        ),
+                        (
+                            tree_key.clone(),
+                            right,
+                            Arc::new(trained.centroids.right().code().clone()),
+                        ),
+                    ],
+                );
+            }
+            _ => {}
+        }
+    }
+    let drain_cache = match outcome {
+        topology::SplitStart::Exposure(
+            topology::ExposeOutcome::Exposed { .. }
+            | topology::ExposeOutcome::AlreadyExposed { .. },
+        ) => SplitDrainCache::from_trained(trained, manifest.config().dimension()),
+        _ => None,
+    };
+    Ok((outcome, drain_cache))
 }
 
 /// Runs one split-start write step with trained `centroids`: a complete atomic
@@ -348,6 +460,7 @@ pub async fn drain_batch<B: Backend>(
         source,
         StepContext::standalone(retry),
         observed,
+        &mut None,
     )
     .await?
     {
@@ -360,6 +473,64 @@ pub async fn drain_batch<B: Backend>(
     }
 }
 
+/// Resolves the two immutable target `LeafCenter`s for a `DrainingSplit` leaf,
+/// hitting `PartitionCache` first and reading only misses from `read` (and
+/// publishing fetched misses back into `PartitionCache`).
+async fn load_split_leaf_centers<T: ReadOps>(
+    read: &mut ReadLogicalTxn<'_, T>,
+    manifest: &IndexManifest,
+    tree_key: &TreeKey,
+    left: PartitionKey,
+    right: PartitionKey,
+    cache: Option<&crate::search::cache::PartitionCache>,
+) -> Result<(Arc<LeafCenter>, Arc<LeafCenter>)> {
+    let index = manifest.logical_index_id();
+    let mut left_center = cache.and_then(|c| c.lookup_leaf_center(index, tree_key, left));
+    let mut right_center = cache.and_then(|c| c.lookup_leaf_center(index, tree_key, right));
+
+    let mut missing = Vec::new();
+    if left_center.is_none() {
+        missing.push(left);
+    }
+    if right_center.is_none() {
+        missing.push(right);
+    }
+    if !missing.is_empty() {
+        let keys = missing
+            .iter()
+            .map(|&partition| LogicalKey::LeafCenter {
+                index,
+                tree_key: tree_key.clone(),
+                partition,
+            })
+            .collect();
+        let values = read.batch_get(keys).await?;
+        if values.len() != missing.len() {
+            return Err(Error::new(ErrorKind::Backend));
+        }
+        let mut to_install = Vec::with_capacity(missing.len());
+        for (partition, raw) in missing.into_iter().zip(values) {
+            let center = expect_leaf_center(raw)?
+                .ok_or_else(|| Error::new(ErrorKind::Corruption))?
+                .into_center();
+            let center = Arc::new(center);
+            to_install.push((tree_key.clone(), partition, Arc::clone(&center)));
+            if partition == left {
+                left_center = Some(center);
+            } else {
+                right_center = Some(center);
+            }
+        }
+        if let Some(cache) = cache {
+            cache.install_leaf_centers(index, to_install);
+        }
+    }
+    match (left_center, right_center) {
+        (Some(l), Some(r)) => Ok((l, r)),
+        _ => Err(Error::new(ErrorKind::Backend)),
+    }
+}
+
 /// Fixes the drain candidates in the snapshot that classified the source and
 /// executes one bounded split drain write transaction.
 async fn drain_observed<B: Backend>(
@@ -369,6 +540,7 @@ async fn drain_observed<B: Backend>(
     source: PartitionKey,
     ctx: StepContext<'_, B>,
     observed: reads::PartitionRead<'_, B::ReadTxn<'_>>,
+    split_cache: &mut Option<SplitDrainCache>,
 ) -> Result<DrainOutcome> {
     let reads::PartitionRead {
         txn: mut read,
@@ -396,43 +568,78 @@ async fn drain_observed<B: Backend>(
         });
     };
     // Target centroids are immutable once exposed (ADR 0014): leaves read
-    // their immutable `LeafCenter`s; internal partitions read `ChildEntry`
-    // from their parent via O(1) `parent_hint` (with root-down fallback if the
-    // parent concurrently split or merged). Precompute exact left/right routing
-    // distances so the write transaction reads zero `VectorRecord`s and runs zero FWHT.
-    let index = manifest.logical_index_id();
+    // their immutable `LeafCenter`s (hitting `PartitionCache` when warm);
+    // internal partitions read `ChildEntry` from their parent via O(1)
+    // `parent_hint` (with root-down fallback if the parent concurrently split
+    // or merged). Precompute exact left/right routing distances so the write
+    // transaction reads zero `VectorRecord`s and runs zero FWHT.
     let kernel = manifest.vector_kernel()?;
     let dim = manifest.config().dimension();
 
     let scored_batch = match scanned.kind {
         DrainBatch::Leaf(ids) => {
-            let meta_keys = [left, right]
-                .map(|partition| LogicalKey::LeafCenter {
-                    index,
-                    tree_key: tree_key.clone(),
-                    partition,
-                })
-                .into();
-            let mut meta_values = read.batch_get(meta_keys).await?.into_iter();
             let (left_center, right_center) =
-                take_required_pair(&mut meta_values, expect_leaf_center)?;
-            let (left_center, right_center) =
-                (left_center.into_center(), right_center.into_center());
+                load_split_leaf_centers(&mut read, manifest, tree_key, left, right, ctx.cache)
+                    .await?;
             if left_center.dimension() != dim || right_center.dimension() != dim {
                 return Err(Error::new(ErrorKind::Corruption));
             }
             let (left_code, right_code) = (left_center.code_ref(), right_center.code_ref());
             let mut distances = Vec::with_capacity(ids.len());
-            let mut routings = Vec::with_capacity(ids.len() * dim);
-            drain::for_each_leaf_routing_vector(&mut read, manifest, ids.iter(), |_, routing| {
+            let total_floats = ids
+                .len()
+                .checked_mul(dim)
+                .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
+            if let Some(cache) = split_cache.as_mut()
+                && !cache.verify_for_drain(source_header)
+            {
+                *split_cache = None;
+            }
+            let routings = if let Some(cache) = split_cache.as_ref() {
+                let mut routings = vec![0.0_f32; total_floats];
+                let mut missing_slots = Vec::new();
+                for (slot, id) in ids.iter().enumerate() {
+                    if let Some(cached) = cache.lookup(id.as_ref()) {
+                        routings[slot * dim..(slot + 1) * dim].copy_from_slice(cached);
+                    } else {
+                        missing_slots.push(slot);
+                    }
+                }
+                if !missing_slots.is_empty() {
+                    let missing_ids = missing_slots.iter().map(|&slot| &ids[slot]);
+                    drain::for_each_leaf_routing_vector(
+                        &mut read,
+                        manifest,
+                        missing_ids,
+                        |miss_idx, routing| {
+                            let slot = missing_slots[miss_idx];
+                            routings[slot * dim..(slot + 1) * dim].copy_from_slice(routing);
+                            Ok(())
+                        },
+                    )
+                    .await?;
+                }
+                routings
+            } else {
+                let mut routings = Vec::with_capacity(total_floats);
+                drain::for_each_leaf_routing_vector(
+                    &mut read,
+                    manifest,
+                    ids.iter(),
+                    |_, routing| {
+                        routings.extend_from_slice(routing);
+                        Ok(())
+                    },
+                )
+                .await?;
+                routings
+            };
+            for routing in routings.chunks_exact(dim) {
                 let query = CentroidQuery::new(routing)?;
                 let left_distance = kernel.placement_distance_code(&query, left_code);
                 let right_distance = kernel.placement_distance_code(&query, right_code);
                 distances.push((left_distance, right_distance));
-                routings.extend_from_slice(routing);
-                Ok(())
-            })
-            .await?;
+            }
             SplitDrainBatch::Leaf {
                 ids,
                 distances,
@@ -658,20 +865,6 @@ async fn drain_attempt<T: WriteTxn>(
     })
 }
 
-/// Extracts a required `(left, right)` pair from the head of a batch-read iterator.
-fn take_required_pair<T>(
-    values: &mut impl Iterator<Item = Option<PersistentValue>>,
-    expect: fn(Option<PersistentValue>) -> Result<Option<T>>,
-) -> Result<(T, T)> {
-    let (Some(left), Some(right)) = (values.next(), values.next()) else {
-        return Err(Error::new(ErrorKind::Backend));
-    };
-    match (expect(left)?, expect(right)?) {
-        (Some(left), Some(right)) => Ok((left, right)),
-        _ => Err(Error::new(ErrorKind::Corruption)),
-    }
-}
-
 /// Runs [`topology::finalize_split`] as one bounded whole-retrying step,
 /// transactionally range-clearing the retired source prefix.
 #[cfg(feature = "test-support")]
@@ -728,7 +921,7 @@ async fn start_split<B: Backend>(
     partition: PartitionKey,
     ctx: StepContext<'_, B>,
     authority: reads::PartitionRead<'_, B::ReadTxn<'_>>,
-) -> Result<Option<topology::SplitStart>> {
+) -> Result<Option<(topology::SplitStart, Option<SplitDrainCache>)>> {
     let header = authority.header;
     if header.entry_count() <= manifest.config().max_partition_entries(header.level()) {
         return Ok(None);
@@ -745,7 +938,7 @@ async fn start_split<B: Backend>(
             ctx.cancel,
         )
         .await?;
-        start_split_txn(
+        let outcome = start_split_txn(
             backend,
             manifest,
             tree_key,
@@ -755,7 +948,8 @@ async fn start_split<B: Backend>(
             &centroids,
             None,
         )
-        .await?
+        .await?;
+        (outcome, None)
     };
     Ok(Some(started))
 }
@@ -781,26 +975,36 @@ pub async fn advance<B: Backend>(
     match header.transition() {
         PartitionTransition::Ready => Ok(
             match start_split(backend, manifest, tree_key, partition, ctx, authority).await? {
-                Some(topology::SplitStart::CompletedAtomic {
-                    left,
-                    right,
-                    new_root,
-                    updated_parent,
-                    ..
-                }) => Advance::Completed {
+                Some((
+                    topology::SplitStart::CompletedAtomic {
+                        left,
+                        right,
+                        new_root,
+                        updated_parent,
+                        ..
+                    },
+                    _,
+                )) => Advance::Completed {
                     left,
                     right,
                     parent: updated_parent.map(|(p, _, _)| p).or(new_root),
                 },
-                Some(topology::SplitStart::Exposure(
-                    topology::ExposeOutcome::Exposed { left, right, .. }
-                    | topology::ExposeOutcome::AlreadyExposed { left, right },
+                Some((
+                    topology::SplitStart::Exposure(
+                        topology::ExposeOutcome::Exposed { left, right, .. }
+                        | topology::ExposeOutcome::AlreadyExposed { left, right },
+                    ),
+                    _,
                 )) => Advance::Exposed { left, right },
-                Some(topology::SplitStart::Exposure(_)) | None => Advance::Idle,
+                Some((topology::SplitStart::Exposure(_), _)) | None => Advance::Idle,
             },
         ),
         PartitionTransition::DrainingSplit { left, right } => {
-            match drain_observed(backend, manifest, tree_key, partition, ctx, authority).await? {
+            match drain_observed(
+                backend, manifest, tree_key, partition, ctx, authority, &mut None,
+            )
+            .await?
+            {
                 DrainOutcome::Drained {
                     moved,
                     remaining: 0,
@@ -850,11 +1054,19 @@ pub(crate) async fn advance_observed<B: Backend>(
     partition: PartitionKey,
     ctx: StepContext<'_, B>,
     authority: reads::PartitionRead<'_, B::ReadTxn<'_>>,
+    split_cache: &mut Option<SplitDrainCache>,
 ) -> StepResult {
     let header = authority.header;
     match header.transition() {
-        PartitionTransition::Ready => Ok(
-            match start_split(backend, manifest, tree_key, partition, ctx, authority).await? {
+        PartitionTransition::Ready => {
+            let started =
+                start_split(backend, manifest, tree_key, partition, ctx, authority).await?;
+            let (outcome, next_cache) = match started {
+                Some((outcome, next_cache)) => (Some(outcome), next_cache),
+                None => (None, None),
+            };
+            *split_cache = next_cache;
+            Ok(match outcome {
                 Some(topology::SplitStart::CompletedAtomic {
                     left,
                     right,
@@ -897,11 +1109,19 @@ pub(crate) async fn advance_observed<B: Backend>(
                 Some(topology::SplitStart::Exposure(_)) | None => {
                     StepOutcome::status(StepStatus::IDLE)
                 }
-            },
-        ),
+            })
+        }
         PartitionTransition::DrainingSplit { left, right } => {
-            let drain =
-                drain_observed(backend, manifest, tree_key, partition, ctx, authority).await?;
+            let drain = drain_observed(
+                backend,
+                manifest,
+                tree_key,
+                partition,
+                ctx,
+                authority,
+                split_cache,
+            )
+            .await?;
             drain::finish_drain_step(
                 drain,
                 || super::fixup::split_followups(manifest.config(), left, right, None),
@@ -1030,5 +1250,65 @@ mod tests {
         }
 
         assert_eq!(counts, (6, 3));
+    }
+
+    #[test]
+    fn split_drain_cache_guard_allows_pure_inserts_and_rejects_deletes_or_upserts() {
+        use crate::storage::values::{LeafCounter, LeafHeader};
+
+        let header = |count: u64, epoch: u64| {
+            LeafHeader::new(
+                None,
+                PartitionTransition::DrainingSplit {
+                    left: partition(2),
+                    right: partition(3),
+                },
+            )
+            .expect("leaf header")
+            .with_counter(LeafCounter::new(count, epoch))
+            .expect("view")
+        };
+        let make_cache = || SplitDrainCache {
+            train_epoch: 100,
+            train_count: 10,
+            verified_immutable: false,
+            ids: vec![Bytes::from_static(b"a"), Bytes::from_static(b"c")],
+            routings: vec![1.0, 2.0, 3.0, 4.0],
+            dim: 2,
+        };
+
+        // Zero concurrent mutations (e.g., tight-budget expose): accepted.
+        let mut c0 = make_cache();
+        assert!(c0.verify_for_drain(header(10, 100)));
+        assert_eq!(c0.lookup(b"a"), Some([1.0, 2.0].as_slice()));
+        assert_eq!(c0.lookup(b"b"), None);
+        assert_eq!(c0.lookup(b"c"), Some([3.0, 4.0].as_slice()));
+
+        // Pure concurrent inserts (added = 5, removed = 0, touched = 0):
+        // Δepoch == Δcount == 5 -> accepted, and subsequent drain batches with
+        // lower counts stay valid because `DrainingSplit` rejects writes.
+        let mut c1 = make_cache();
+        assert!(c1.verify_for_drain(header(15, 105)));
+        assert!(c1.verify_for_drain(header(7, 113)));
+
+        // Concurrent in-place upsert (added = 0, removed = 0, touched = 1):
+        // Δepoch = 1 != Δcount = 0 -> rejected.
+        let mut c2 = make_cache();
+        assert!(!c2.verify_for_drain(header(10, 101)));
+
+        // Concurrent delete (added = 0, removed = 1, touched = 0):
+        // count dropped -> rejected.
+        let mut c3 = make_cache();
+        assert!(!c3.verify_for_drain(header(9, 101)));
+
+        // Mixed concurrent insert + delete (added = 2, removed = 1):
+        // Δepoch = 3 != Δcount = 1 -> rejected.
+        let mut c4 = make_cache();
+        assert!(!c4.verify_for_drain(header(11, 103)));
+
+        // Mixed concurrent insert + in-place upsert (added = 2, touched = 1):
+        // Δepoch = 3 != Δcount = 2 -> rejected.
+        let mut c5 = make_cache();
+        assert!(!c5.verify_for_drain(header(12, 103)));
     }
 }

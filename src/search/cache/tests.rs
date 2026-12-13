@@ -1378,3 +1378,72 @@ fn internal_growth_evicts_records_then_leaves_before_internal() {
     assert!(cache.total_bytes() <= capacity);
     cache.assert_invariants();
 }
+
+#[test]
+fn leaf_center_cache_serves_hits_falls_back_to_leaf_bodies_respects_bounds_and_evicts_by_index() {
+    let tree = tree_key();
+    let other_index = LogicalIndexId::new(99).expect("nonzero index");
+    let c1 = Arc::new(LeafCenter::quantize(&[1.0_f32, 2.0, 3.0, 4.0]).expect("c1"));
+    let c2 = Arc::new(LeafCenter::quantize(&[-5.0_f32, 0.5, 2.0, -1.0]).expect("c2"));
+
+    // Disabled cache (`capacity_bytes == 0`) ignores installs and returns None.
+    let disabled = PartitionCache::new(0);
+    disabled.install_leaf_centers(index(), [(tree.clone(), pk(1), Arc::clone(&c1))]);
+    assert!(disabled.lookup_leaf_center(index(), &tree, pk(1)).is_none());
+    assert_eq!(disabled.leaf_center_len(), 0);
+    assert_eq!(disabled.leaf_center_bytes(), 0);
+    disabled.assert_invariants();
+
+    // Fallback to resident `LeafBody` serves its immutable center even before
+    // any dedicated center entry is installed.
+    let cache = PartitionCache::new(1 << 20);
+    let leaf_body = cached_leaf_body(5, &[b"a"]);
+    cache.install(key(10, PartitionKind::Leaf), Arc::clone(&leaf_body));
+    let from_body = cache
+        .lookup_leaf_center(index(), &tree, pk(10))
+        .expect("fallback to LeafBody center");
+    let BodyEntries::Leaf { body: leaf } = leaf_body.entries() else {
+        panic!("expected leaf body");
+    };
+    assert_eq!(from_body.as_ref(), leaf.center());
+    assert_eq!(cache.leaf_center_len(), 0);
+
+    // Dedicated immutable `LeafCenter` tier stores entries independently of
+    // search body accounting and evicts strictly by LogicalIndexId.
+    let before_body_bytes = cache.total_bytes();
+    cache.install_leaf_centers(index(), [(tree.clone(), pk(1), Arc::clone(&c1))]);
+    cache.install_leaf_centers(other_index, [(tree.clone(), pk(1), Arc::clone(&c2))]);
+    assert_eq!(cache.total_bytes(), before_body_bytes);
+    assert_eq!(cache.leaf_center_len(), 2);
+    assert!(cache.leaf_center_bytes() > 0);
+    assert_eq!(
+        cache.lookup_leaf_center(index(), &tree, pk(1)).as_deref(),
+        Some(c1.as_ref())
+    );
+    assert_eq!(
+        cache
+            .lookup_leaf_center(other_index, &tree, pk(1))
+            .as_deref(),
+        Some(c2.as_ref())
+    );
+
+    cache.evict_index_leaf_centers(index());
+    assert!(cache.lookup_leaf_center(index(), &tree, pk(1)).is_none());
+    assert_eq!(
+        cache
+            .lookup_leaf_center(other_index, &tree, pk(1))
+            .as_deref(),
+        Some(c2.as_ref())
+    );
+    assert_eq!(cache.leaf_center_len(), 1);
+    cache.assert_invariants();
+
+    // Small capacity stays strictly bounded under churn.
+    let small = PartitionCache::new(2048);
+    let big_center = Arc::new(LeafCenter::quantize(&vec![1.0_f32; 256]).expect("big center"));
+    for p in 1..=64_u64 {
+        small.install_leaf_centers(index(), [(tree.clone(), pk(p), Arc::clone(&big_center))]);
+    }
+    assert!(small.leaf_center_bytes() <= 2048);
+    small.assert_invariants();
+}

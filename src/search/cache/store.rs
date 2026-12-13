@@ -25,13 +25,21 @@ use xxhash_rust::xxh3::{Xxh3, xxh3_64};
 use crate::api::{LogicalIndexId, PartitionKey};
 use crate::observe::labels::{CacheInstallResult, CacheLookupResult};
 use crate::observe::metrics;
+use crate::search::rabitq::LeafCenter;
 use crate::storage::keys::TreeKey;
 
-use super::clock::{ClockSlot, ShardedClock, SlotItem, SlotKey, for_each_shard_group};
+use super::clock::{ClockSlot, ShardedClock, SlotItem, SlotKey, for_each_shard_group, shard_index};
 use super::internal::{BodyEntries, CachedBody};
 
-/// Number of cache-line-aligned shards for `Leaf` and `Record` tiers.
+/// Number of cache-line-aligned shards for `Leaf`, `Record`, and `LeafCenter` tiers.
 pub(super) const NUM_SHARDS: usize = 16;
+
+/// Bounded immutable `LeafCenter` cache limits derived from `capacity_bytes`
+/// (`0` disables caching; otherwise `capacity_bytes / 16` clamped to
+/// `[16 KiB, 16 MiB]` and never exceeding `capacity_bytes`).
+const LEAF_CENTER_MIN_BYTES: u64 = 16 * 1024;
+const LEAF_CENTER_MAX_BYTES: u64 = 16 * 1024 * 1024;
+const LEAF_CENTER_CAPACITY_DIVISOR: u64 = 16;
 
 /// Doorkeeper bitset bounds (`512 B` min, `512 KiB` max per generation, `1 MiB` total).
 const DOORKEEPER_MIN_BITS: usize = 4_096;
@@ -378,6 +386,15 @@ pub(crate) const fn record_entry_bytes(
         .saturating_add((dimension as u64).saturating_mul(size_of::<f32>() as u64))
 }
 
+/// Accounted byte footprint of one cached immutable `LeafCenter` entry.
+#[inline]
+const fn leaf_center_entry_bytes(tree_key_bytes: usize, center_heap_bytes: usize) -> u64 {
+    (size_of::<ClockSlot<BodyKey, Arc<LeafCenter>>>() as u64)
+        .saturating_add(tree_key_bytes as u64)
+        .saturating_add(size_of::<LeafCenter>() as u64)
+        .saturating_add(center_heap_bytes as u64)
+}
+
 /// Lock-free two-generation Bloom doorkeeper gating `PartitionKind::Record`
 /// admission once the cache reaches capacity.
 struct RecordDoorkeeper {
@@ -515,9 +532,11 @@ type BodySlotItem = Option<SlotItem<BodyKey, Arc<CachedBody>>>;
 /// dynamic `capacity_bytes` budget.
 pub(crate) struct PartitionCache {
     capacity_bytes: u64,
+    leaf_center_capacity_bytes: u64,
     internal: ShardedClock<BodyKey, Arc<CachedBody>, 1>,
     leaves: ShardedClock<BodyKey, Arc<CachedBody>, NUM_SHARDS>,
     records: ShardedClock<RecordKey, Arc<[f32]>, NUM_SHARDS>,
+    leaf_centers: ShardedClock<BodyKey, Arc<LeafCenter>, NUM_SHARDS>,
     doorkeeper: RecordDoorkeeper,
 }
 
@@ -526,11 +545,20 @@ impl PartitionCache {
     /// Zero disables caching (lookups and installs skip locking and hashing).
     #[must_use]
     pub(crate) fn new(capacity_bytes: u64) -> Self {
+        let leaf_center_capacity_bytes = if capacity_bytes == 0 {
+            0
+        } else {
+            (capacity_bytes / LEAF_CENTER_CAPACITY_DIVISOR)
+                .clamp(LEAF_CENTER_MIN_BYTES, LEAF_CENTER_MAX_BYTES)
+                .min(capacity_bytes)
+        };
         Self {
             capacity_bytes,
+            leaf_center_capacity_bytes,
             internal: ShardedClock::new(),
             leaves: ShardedClock::new(),
             records: ShardedClock::new(),
+            leaf_centers: ShardedClock::new(),
             doorkeeper: RecordDoorkeeper::new(capacity_bytes),
         }
     }
@@ -568,6 +596,103 @@ impl PartitionCache {
             let (tree_key, partition) = requests[i];
             (index, tree_key.as_bytes(), partition)
         })
+    }
+
+    /// Looks up one immutable `LeafCenter`, checking the dedicated bounded
+    /// center cache first and falling back to any resident `LeafBody` (even
+    /// stale-epoch, because a leaf's center never changes until retirement).
+    #[must_use]
+    pub(crate) fn lookup_leaf_center(
+        &self,
+        index: LogicalIndexId,
+        tree_key: &TreeKey,
+        partition: PartitionKey,
+    ) -> Option<Arc<LeafCenter>> {
+        if self.leaf_center_capacity_bytes == 0 {
+            return None;
+        }
+        let bkey = (index, tree_key.as_bytes(), partition);
+        let hash = BodyKey::hash_ref(bkey);
+        let shard = shard_index::<NUM_SHARDS>(hash);
+        if self.leaf_centers.used_bytes() > 0
+            && let Some(center) = self
+                .leaf_centers
+                .read_shard(shard)
+                .lookup_any_epoch(hash, bkey)
+        {
+            return Some(center);
+        }
+        if self.leaves.used_bytes() > 0
+            && let Some(body) = self.leaves.read_shard(shard).lookup_any_epoch(hash, bkey)
+            && let BodyEntries::Leaf { body: leaf } = body.entries()
+        {
+            return Some(Arc::clone(leaf.center_arc()));
+        }
+        None
+    }
+
+    /// Publishes committed immutable `LeafCenter`s into the bounded center
+    /// cache, locking each touched shard at most once.
+    ///
+    /// Callers must pass only centers read from or committed to durable storage
+    /// (never uncommitted speculative writes from an in-flight transaction).
+    pub(crate) fn install_leaf_centers(
+        &self,
+        index: LogicalIndexId,
+        items: impl IntoIterator<Item = (TreeKey, PartitionKey, Arc<LeafCenter>)>,
+    ) {
+        let cap = self.leaf_center_capacity_bytes;
+        if cap == 0 {
+            return;
+        }
+        let mut slots = Vec::new();
+        for (tree_key, partition, center) in items {
+            let bytes = leaf_center_entry_bytes(tree_key.as_bytes().len(), center.heap_bytes());
+            if bytes > cap {
+                continue;
+            }
+            let key = BodyKey::from_parts(index, tree_key.as_bytes(), partition);
+            slots.push(Some(SlotItem {
+                key,
+                epoch: 0,
+                bytes,
+                value: center,
+            }));
+        }
+        if slots.is_empty() {
+            return;
+        }
+        let mut evicted = Vec::new();
+        let total = || self.leaf_centers.used_bytes();
+        let summary = self.leaf_centers.install_slots(
+            &mut slots,
+            cap,
+            &total,
+            &|| true,
+            |_, _| true,
+            &mut evicted,
+        );
+        if summary.installed > 0 && total() > cap {
+            let defer = (summary.touched_shards == 1).then_some(summary.last_shard);
+            if self.leaf_centers.used_bytes() > summary.installed_bytes {
+                self.leaf_centers.trim_excess(
+                    cap,
+                    &total,
+                    defer,
+                    Some(&summary.protected),
+                    &mut evicted,
+                );
+            }
+            self.leaf_centers
+                .trim_excess(cap, &total, None, None, &mut evicted);
+        }
+        drop(evicted);
+    }
+
+    /// Evicts cached immutable `LeafCenter`s belonging to a dropped Logical
+    /// Index.
+    pub(crate) fn evict_index_leaf_centers(&self, index: LogicalIndexId) {
+        self.leaf_centers.remove_matching(|key| key.index == index);
     }
 
     /// Looks up a batch of `Leaf` and/or `Internal` bodies, locking each
@@ -1092,10 +1217,22 @@ impl PartitionCache {
     }
 
     #[cfg(test)]
+    pub(super) fn leaf_center_len(&self) -> usize {
+        self.leaf_centers.len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn leaf_center_bytes(&self) -> u64 {
+        self.leaf_centers.used_bytes()
+    }
+
+    #[cfg(test)]
     pub(super) fn assert_invariants(&self) {
         self.internal.assert_invariants();
         self.leaves.assert_invariants();
         self.records.assert_invariants();
+        self.leaf_centers.assert_invariants();
         assert!(self.current_total_bytes() <= self.capacity_bytes);
+        assert!(self.leaf_centers.used_bytes() <= self.leaf_center_capacity_bytes);
     }
 }

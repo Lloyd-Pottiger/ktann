@@ -398,7 +398,11 @@ deterministic selection.
 typed 2-bit Clock tiers sharing one global `capacity_bytes` budget (zero
 disables all caching) — 1-shard `Internal`, 16-shard cache-line-aligned `Leaf`,
 and 16-shard `Record` gated by a lock-free two-generation Bloom doorkeeper —
-each backed by a dense `Vec` slot table with XXH3-64 intrusive buckets and
+plus a bounded 16-shard immutable `LeafCenter` cache (`(capacity_bytes / 16).clamp(16 KiB, 16 MiB).min(capacity_bytes)`,
+disabled when `capacity_bytes == 0`, evicted on index drop) that also falls
+back to resident `LeafBody` centers so foreground writes and split drains reuse
+immutable `LeafCenter`s without KV reads or disturbing `Internal > Leaf > Record`
+eviction accounting. Each tier is backed by a dense `Vec` slot table with XXH3-64 intrusive buckets and
 `swap_remove` eviction (zero sparse-arena fragmentation or ghost sets):
 
 | `PartitionKind` | `level` label | Cached payload | Epoch validation / scope |

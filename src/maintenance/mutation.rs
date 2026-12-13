@@ -41,6 +41,7 @@
 //!   real result wins.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
 
 use bytes::Bytes;
 
@@ -97,7 +98,7 @@ pub(crate) async fn mutate<B: Backend>(
     let cache = context.partition_cache();
     let root_hints = context.root_hints_arc();
     let backend = context.backend();
-    writes::run_write_step_with_prefetch(
+    let (report, loaded_centers) = writes::run_write_step_with_prefetch(
         backend.as_ref(),
         writes::WriteControl::Foreground(&mut *context),
         handle_manifest,
@@ -117,15 +118,21 @@ pub(crate) async fn mutate<B: Backend>(
             ))
         },
     )
-    .await
+    .await?;
+    if !loaded_centers.is_empty() {
+        // Install immutable `LeafCenter`s only after the transaction definitely
+        // committed, so uncommitted lazy tree creations never enter the cache.
+        cache.install_leaf_centers(handle_manifest.logical_index_id(), loaded_centers);
+    }
+    Ok(report)
 }
 
 /// Builds the RTT-1 snapshot keys coalesced with Active Manifest validation for
 /// one foreground mutation attempt:
-/// - For batches with any `Upsert` or `Delete`, the hoisted `[Record, Location]`
-///   keys (and piggybacked `Insert` `Record` keys) up to one read chunk.
 /// - For every distinct `TreeKey` routed by `Insert`/`Upsert`, its hinted root
 ///   `Header` and `LeafCounter` view keys.
+/// - `Insert` `Record` keys and `Upsert`/`Delete` `[Record, Location]` keys up
+///   to one read chunk.
 ///
 /// The combined count stays bounded by [`membership::MEMBERSHIP_READ_CHUNK`]
 /// (leaving room for the prepended `Manifest` key); overflow keys still resolve
@@ -140,35 +147,6 @@ fn initial_prefetch_keys(
     // Reserve 1 slot for Manifest so the coalesced batch stays within one chunk.
     let cap = membership::MEMBERSHIP_READ_CHUNK.saturating_sub(1);
     let mut keys = Vec::new();
-    let has_lookup = mutations
-        .iter()
-        .any(|mutation| matches!(mutation, Mutation::Upsert(_) | Mutation::Delete(_)));
-    if has_lookup {
-        for mutation in mutations {
-            match mutation {
-                Mutation::Insert(record) => {
-                    if keys.len() + 1 > cap {
-                        break;
-                    }
-                    keys.push(keys::record_key(index, record.id())?.into());
-                }
-                Mutation::Upsert(record) => {
-                    if keys.len() + 2 > cap {
-                        break;
-                    }
-                    keys.push(keys::record_key(index, record.id())?.into());
-                    keys.push(keys::location_key(index, record.id())?.into());
-                }
-                Mutation::Delete(id) => {
-                    if keys.len() + 2 > cap {
-                        break;
-                    }
-                    keys.push(keys::record_key(index, id)?.into());
-                    keys.push(keys::location_key(index, id)?.into());
-                }
-            }
-        }
-    }
     let mut seen_trees: BTreeSet<&[u8]> = BTreeSet::new();
     for item in prepared.iter().flatten() {
         if !seen_trees.insert(item.tree_key.as_bytes()) {
@@ -180,6 +158,30 @@ fn initial_prefetch_keys(
         let hint = root_hints.get(index, &item.tree_key);
         keys.push(keys::header_key(index, &item.tree_key, hint).into());
         keys.push(keys::leaf_counter_key(index, &item.tree_key, hint).into());
+    }
+    for mutation in mutations {
+        match mutation {
+            Mutation::Insert(record) => {
+                if keys.len() + 1 > cap {
+                    break;
+                }
+                keys.push(keys::record_key(index, record.id())?.into());
+            }
+            Mutation::Upsert(record) => {
+                if keys.len() + 2 > cap {
+                    break;
+                }
+                keys.push(keys::record_key(index, record.id())?.into());
+                keys.push(keys::location_key(index, record.id())?.into());
+            }
+            Mutation::Delete(id) => {
+                if keys.len() + 2 > cap {
+                    break;
+                }
+                keys.push(keys::record_key(index, id)?.into());
+                keys.push(keys::location_key(index, id)?.into());
+            }
+        }
     }
     Ok(keys)
 }
@@ -200,6 +202,10 @@ struct HoistedLocations {
     piggybacked_inserts: bool,
 }
 
+/// Newly decoded `LeafCenter`s collected during one write attempt for
+/// post-commit publication into [`crate::search::cache::PartitionCache`].
+type LoadedLeafCenters = Vec<(TreeKey, PartitionKey, Arc<LeafCenter>)>;
+
 /// Applies every mutation in input order inside the attempt transaction.
 #[expect(
     clippy::too_many_arguments,
@@ -214,7 +220,7 @@ async fn apply_all<T: WriteTxn>(
     cache: &crate::search::cache::PartitionCache,
     root_hints: &crate::runtime::root_hints::RootHintCache,
     control: Option<&crate::runtime::routing_graph::RoutingExecution<'_>>,
-) -> Result<writes::StepControl<MutationReport>> {
+) -> Result<writes::StepControl<(MutationReport, LoadedLeafCenters)>> {
     debug_assert_eq!(mutations.len(), prepared.len());
     let manifest = txn.require_manifest()?;
 
@@ -246,20 +252,23 @@ async fn apply_all<T: WriteTxn>(
     };
     drop(routing_timer);
 
-    // One combined snapshot read of ALL route validation keys
-    // (`Header(target)`) and ALL remaining membership keys (`Record(id)` on
-    // Insert-only batches, target `LeafCenter`, target and source
-    // `LeafCounter`, source `LeafEntry`, cross-leaf / delete source `Header`). The checked paths below then protect exactly
-    // the keys their outcome depends on, served from `read_cache` without
-    // another backend read.
+    // One combined snapshot read of ALL remaining uncached route validation and
+    // membership keys (`Header(target)`, uncached target `LeafCenter`, target
+    // and source `LeafCounter`, source `LeafEntry`, cross-leaf / delete source
+    // `Header`, and any overflow `Record(id)` beyond RTT 1). Warm inserts and
+    // new-ID upserts with cached `LeafCenter`s satisfy every key from
+    // `read_cache` and issue zero backend reads here.
+    let mut centers = LeafCenters::new();
     warm_combined(
         txn,
         manifest,
+        cache,
         mutations,
         &routed_groups,
         &targets,
         &hoisted.expected,
         hoisted.piggybacked_inserts,
+        &mut centers,
         &mut prefetch_timer,
     )
     .await;
@@ -280,21 +289,32 @@ async fn apply_all<T: WriteTxn>(
         leaves: &mut leaves,
     };
     let mut outcomes = Vec::with_capacity(mutations.len());
-    let mut centers = LeafCenters::new();
+    let mut loaded_centers = LoadedLeafCenters::new();
     for (position, (mutation, expected)) in mutations.iter().zip(hoisted.expected).enumerate() {
         let expected = expected.map_err(|error| error.at_position(position))?;
         let routed = prepared[position].as_ref().zip(targets[position].as_ref());
-        let outcome = apply_one(txn, mutation, routed, expected, &mut writes, &mut centers)
-            .await
-            .map_err(|error| error.at_position(position))?;
+        let outcome = apply_one(
+            txn,
+            mutation,
+            routed,
+            expected,
+            &mut writes,
+            &mut centers,
+            &mut loaded_centers,
+        )
+        .await
+        .map_err(|error| error.at_position(position))?;
         outcomes.push(outcome);
     }
     let maintenance = leaves.flush_actionable(txn, &mut deferred)?;
     txn.apply_final(deferred).await?;
-    Ok(writes::StepControl::Commit(MutationReport {
-        outcomes,
-        maintenance,
-    }))
+    Ok(writes::StepControl::Commit((
+        MutationReport {
+            outcomes,
+            maintenance,
+        },
+        loaded_centers,
+    )))
 }
 
 /// Hoists `[Record(id), Location(id)]` `for_update` into the earliest RTT for
@@ -521,16 +541,18 @@ async fn route_all<'a, T: WriteTxn>(
 /// warming `read_cache` without protecting any key.
 #[expect(
     clippy::too_many_arguments,
-    reason = "coalesces route validation and remaining membership keys into one batch"
+    reason = "coalesces route validation and remaining membership keys into one batch while skipping cached LeafCenters"
 )]
 async fn warm_combined<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
     manifest: &IndexManifest,
+    cache: &crate::search::cache::PartitionCache,
     mutations: &[Mutation],
     routed_groups: &[(&TreeKey, usize, Vec<routing::Route>)],
     targets: &[Option<RecordLocation>],
     expected: &[Result<Option<RecordLocation>>],
     piggybacked_inserts: bool,
+    centers: &mut LeafCenters,
     prefetch_timer: &mut metrics::MutationStageAccumulator,
 ) {
     let index = manifest.logical_index_id();
@@ -590,12 +612,17 @@ async fn warm_combined<T: WriteTxn>(
     }
     for &(tree_key, partition) in &target_leaves {
         keys.push(topology::leaf_counter_key(index, tree_key, partition));
-        // Written entries are encoded against the target's center.
-        keys.push(LogicalKey::LeafCenter {
-            index,
-            tree_key: tree_key.clone(),
-            partition,
-        });
+        // Written entries are encoded against the target's immutable center;
+        // serve from `PartitionCache` when resident to avoid a KV read.
+        if let Some(center) = cache.lookup_leaf_center(index, tree_key, partition) {
+            centers.insert((tree_key.clone(), partition), center);
+        } else {
+            keys.push(LogicalKey::LeafCenter {
+                index,
+                tree_key: tree_key.clone(),
+                partition,
+            });
+        }
     }
     for &(tree_key, partition) in source_leaves.difference(&target_leaves) {
         keys.extend(topology::header_keys(index, tree_key, partition));
@@ -608,17 +635,20 @@ async fn warm_combined<T: WriteTxn>(
     }
 }
 
-/// Decoded `LeafCenter`s of the attempt's target leaves, read once per leaf.
-type LeafCenters = HashMap<(TreeKey, PartitionKey), LeafCenter>;
+/// Decoded `LeafCenter`s of the attempt's target leaves, populated from
+/// `PartitionCache` hits or read once per leaf from KV.
+type LeafCenters = HashMap<(TreeKey, PartitionKey), Arc<LeafCenter>>;
 
 /// Encodes a routed record's Leaf Entry against its target leaf's
-/// `LeafCenter`, read through the attempt's warmed cache.
+/// `LeafCenter`, served from `PartitionCache` or read through the attempt's
+/// warmed cache.
 ///
 /// The center is not protected: it is immutable until the leaf retires, and
 /// retirement clears the leaf `Header` that route validation protects.
 async fn encode_routed_entry<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
     centers: &mut LeafCenters,
+    loaded_centers: &mut LoadedLeafCenters,
     prepared: &PreparedRecord,
     target: &RecordLocation,
 ) -> Result<Bytes> {
@@ -634,7 +664,9 @@ async fn encode_routed_entry<T: WriteTxn>(
             .await?,
         )?
         .ok_or_else(|| Error::new(ErrorKind::Corruption))?;
-        centers.insert(slot.clone(), center.into_center());
+        let center = Arc::new(center.into_center());
+        loaded_centers.push((slot.0.clone(), slot.1, Arc::clone(&center)));
+        centers.insert(slot.clone(), center);
     }
     prepared.encode_entry(manifest, &centers[&slot])
 }
@@ -648,18 +680,19 @@ async fn apply_one<T: WriteTxn>(
     expected: Option<RecordLocation>,
     writes: &mut membership::WriteSinks<'_, '_>,
     centers: &mut LeafCenters,
+    loaded_centers: &mut LoadedLeafCenters,
 ) -> Result<MutationOutcome> {
     match mutation {
         Mutation::Insert(_) => {
             let (prepared, target) = routed.ok_or_else(|| Error::new(ErrorKind::Backend))?;
-            let entry = encode_routed_entry(txn, centers, prepared, target).await?;
+            let entry = encode_routed_entry(txn, centers, loaded_centers, prepared, target).await?;
             membership::insert_prepared_record(txn, writes, prepared.as_write(&entry), target)
                 .await?;
             Ok(MutationOutcome::Inserted)
         }
         Mutation::Upsert(_) => {
             let (prepared, target) = routed.ok_or_else(|| Error::new(ErrorKind::Backend))?;
-            let entry = encode_routed_entry(txn, centers, prepared, target).await?;
+            let entry = encode_routed_entry(txn, centers, loaded_centers, prepared, target).await?;
             match expected.as_ref() {
                 None => {
                     membership::insert_prepared_record(

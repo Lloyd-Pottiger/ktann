@@ -23,6 +23,8 @@ use crate::storage::values::{IndexManifest, PartitionHeader, PartitionState};
 
 use super::{graph, merge, split};
 
+pub(crate) use super::split::SplitDrainCache;
+
 /// Preflight read result separating absent/non-actionable partitions from an
 /// actionable partition snapshot ready for progress probing or execution.
 pub(crate) enum Preflight<'m, T> {
@@ -217,7 +219,12 @@ pub(crate) async fn preflight<'b, 'm, B: Backend>(
 }
 
 /// Dispatches one preflighted actionable partition directly to its owning
-/// state machine, reusing the preflight read snapshot.
+/// state machine, reusing the preflight read snapshot and optional per-turn
+/// split routing cache.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "direct Fixup dispatch binds backend, manifest, partition identity, action, snapshot authority, context, and optional split routing cache"
+)]
 pub(crate) async fn execute<'a, B: Backend>(
     backend: &'a B,
     manifest: &IndexManifest,
@@ -226,15 +233,27 @@ pub(crate) async fn execute<'a, B: Backend>(
     selected: FixupKind,
     authority: reads::PartitionRead<'_, B::ReadTxn<'a>>,
     ctx: StepContext<'_, B>,
+    split_cache: &mut Option<SplitDrainCache>,
 ) -> StepResult {
     match selected {
         FixupKind::Split => {
-            split::advance_observed(backend, manifest, tree_key, partition, ctx, authority).await
+            split::advance_observed(
+                backend,
+                manifest,
+                tree_key,
+                partition,
+                ctx,
+                authority,
+                split_cache,
+            )
+            .await
         }
         FixupKind::Merge => {
+            *split_cache = None;
             merge::advance_observed(backend, manifest, tree_key, partition, ctx, authority).await
         }
         FixupKind::Graph => {
+            *split_cache = None;
             graph::advance_observed(backend, manifest, tree_key, partition, ctx, authority).await
         }
     }
@@ -263,8 +282,16 @@ pub async fn advance_partition<B: Backend>(
         ctx.cancel = Some(graph.cancellation());
         ctx.working_bytes = graph.working_bytes();
     }
+    let mut split_cache = None;
     execute(
-        backend, manifest, tree_key, partition, action, authority, ctx,
+        backend,
+        manifest,
+        tree_key,
+        partition,
+        action,
+        authority,
+        ctx,
+        &mut split_cache,
     )
     .await
     .map(drop)

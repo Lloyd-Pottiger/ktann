@@ -313,6 +313,7 @@ impl<B: Backend> RuntimeInner<B> {
     fn evict_index_caches(&self, index: LogicalIndexId) {
         self.key_pool.evict_index(index);
         self.root_hints.evict_index(index);
+        self.partition_cache.evict_index_leaf_centers(index);
     }
 
     /// Offers one batch of discovered partitions to the bounded Fixup queue.

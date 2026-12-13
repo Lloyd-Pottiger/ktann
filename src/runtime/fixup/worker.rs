@@ -216,6 +216,7 @@ async fn drive<B: Backend>(inner: &Arc<RuntimeInner<B>>, offer: &FixupOffer) -> 
         return out;
     };
     let retry = RetryPolicy::for_fixup(inner.config());
+    let mut split_cache = None;
     for _ in 0..MAX_STEPS_PER_TURN {
         if inner.maintenance_cancel.is_cancelled() {
             return out.finish(FixupExecution::Retired, WorkerAction::None);
@@ -256,6 +257,7 @@ async fn drive<B: Backend>(inner: &Arc<RuntimeInner<B>>, offer: &FixupOffer) -> 
             kind,
             authority,
             inner.step_context(&retry),
+            &mut split_cache,
         )
         .await;
         observe_step(kind, &step);
