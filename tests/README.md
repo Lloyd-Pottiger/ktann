@@ -11,12 +11,12 @@ coverage even when their setup looks similar.
 | Binary | Responsibility |
 | --- | --- |
 | `tests/public_api/` | Public `Runtime` / `Index` contracts: API validation, lifecycle, reads, mutations, retries, search, `verify` |
-| `tests/bulk_build/` | Sharded Bulk Build local driver (`parity`, `complete`, `graphs`, `load`, `mips`, `routing`, `routing_verify`) and source-agnostic external-engine stage primitives ([`support/bulk_driver.rs`](support/bulk_driver.rs)) with adversarial receipts (`distributed`) |
+| `tests/bulk_build/` | Sharded Bulk Build local driver (`parity`, `complete`, `load`, `mips`, `routing`) and source-agnostic external-engine stage primitives ([`support/bulk_driver.rs`](support/bulk_driver.rs)) with adversarial receipts (`distributed`) |
 | `tests/runtime_ops/` | Concurrency, demand-driven maintenance scheduling & `MaintenanceHint` recovery |
 | `tests/observability.rs` | Privacy-safe metrics/tracing redaction and metric contracts (isolated process for global recorder) |
-| `tests/whitebox/` | `MemoryBackend`-backed internal contracts: storage operations, manifests, membership, split/merge state machines, local graph maintenance |
+| `tests/whitebox/` | `MemoryBackend`-backed internal contracts: storage operations, manifests, membership, split/merge state machines |
 | `tests/model_history.rs` | Seeded crash/recovery and interleaved mutation/maintenance history replay (pinned by nightly CI) |
-| `tests/adapter_contract.rs` | Shared adapter graph-update contract and real-dataset ground-truth cross-check |
+| `tests/adapter_contract.rs` | Shared adapter `ChildDelta`-update contract and real-dataset ground-truth cross-check |
 | `tests/e2e/` | Parallel data-driven corpus (`tests/datadriven/*.kddt`); `KTANN_REWRITE=1 cargo test --test e2e` |
 
 ## Shared helpers

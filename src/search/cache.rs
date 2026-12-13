@@ -2,10 +2,8 @@
 //! bodies and leaf canonical record vectors.
 //!
 //! Bodies contain Child Entries or Leaf Entries, including empty partitions.
-//! Explicit graph-index reads can attach a restored graph sharing the Child
-//! Entries (`Arc<InternalBody>`). Validated canonical `f32` vectors from
-//! leaves are cached under [`PartitionKind::Record`] keyed by `(index,
-//! tree_key, partition, record_id)` and validated against the leaf's monotonic
+//! Validated canonical `f32` vectors from leaves are cached under
+//! [`PartitionKind::Record`] keyed by `(index, tree_key, partition, record_id)` and validated against the leaf's monotonic
 //! `cache_epoch`; `OpaquePayload` and filter fields are never cached.
 //!
 //! An entry is reusable only when its kind and epoch match the snapshot Header.
@@ -22,7 +20,6 @@
 //! bodies (ADR 0023).
 
 mod clock;
-pub(crate) mod graph;
 mod internal;
 mod leaf;
 mod loader;
@@ -31,19 +28,19 @@ mod store;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use internal::{
-    BodyEntries, CachedBody, InternalBody, InternalBodyBuilder, InternalLiveView,
-};
+pub(crate) use internal::{BodyEntries, CachedBody, InternalBody};
 pub(crate) use leaf::{LeafBody, LeafColumn, LeafColumns, LeafColumnsBuilder};
 pub(crate) use loader::{
     BODY_PREFETCH_BATCH, BODY_PREFETCH_MAX_BYTES, BODY_SCAN_LIMITS, BodyRequest, BodyScan,
-    ChildDeltaFold, estimated_leaf_body_bytes, load_bodies_lockstep, load_internal_body,
-    visit_internal_bodies,
+    estimated_leaf_body_bytes, load_bodies_lockstep, load_internal_body, visit_internal_bodies,
 };
 pub(crate) use store::{
-    CacheKey, CacheKeyRef, CachedRecordInstall, PartitionCache, PartitionKind, record_entry_bytes,
+    CacheKeyRef, CachedRecordInstall, PartitionCache, PartitionKind, record_entry_bytes,
 };
 
-use loader::{CatchUp, await_observing_readiness, catch_up_bodies};
+#[cfg(test)]
+use internal::InternalBodyBuilder;
+#[cfg(test)]
+pub(crate) use store::CacheKey;
 #[cfg(test)]
 use store::{NUM_SHARDS, body_entry_bytes};

@@ -32,7 +32,7 @@ use bytes::Bytes;
 use crate::api::{Error, ErrorKind, MAX_DIMENSION, Result};
 
 pub(crate) use blocks::{BLOCK, SignBlocks, SignBlocksBuilder};
-pub(crate) use centroid::{CentroidQuery, CodeDistance, CodeRef};
+pub(crate) use centroid::{CentroidQuery, CodeRef};
 pub(crate) use score::{BlockBounds, DistanceBounds, RaBitQQuery};
 pub(crate) use sign::SignFactors;
 

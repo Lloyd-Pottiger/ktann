@@ -1,23 +1,20 @@
-//! Production routing through published graph indexes and multi-level filtered search.
+//! Production routing through published indexes and multi-level filtered search.
 //!
 //! Routing quality is not an exactness promise; exact oracle checks apply only
 //! where configured beams cover every eligible partition.
 
 use std::collections::{BTreeMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Instant;
 
 use bytes::Bytes;
 use ktann::api::{
-    BulkWorkerOptions, CompareOp, DataType, ErrorKind, FieldId, FieldSchema, IndexConfig,
-    LocalGraphConfig, Metric, OperationOptions, PartitionKey, Predicate, Record, Result,
-    RoutingMode, RuntimeConfig, SearchOptions, SearchOutcome, SearchRequest, Value,
-    VerifyIssueKind, VerifyOptions,
+    BulkWorkerOptions, CompareOp, DataType, ErrorKind, FieldId, FieldSchema, IndexConfig, Metric,
+    OperationOptions, PartitionKey, Predicate, Record, RuntimeConfig, SearchOptions, SearchOutcome,
+    SearchRequest, Value, VerifyIssueKind, VerifyOptions,
 };
 use ktann::runtime::Runtime;
-use ktann::storage::backend::{
-    AdmissionBudget, Backend, HardLimits, ReadOps, ScanLimits, WriteTxn,
-};
+use ktann::storage::backend::{Backend, ReadOps, ScanLimits, WriteTxn};
 use ktann::storage::keys::{self, LogicalKey, TreeKey};
 use ktann::storage::values::{ChildEntry, PersistentValue, ValueCodec};
 use ktann::storage::{LogicalRange, ReadLogicalTxn};
@@ -25,9 +22,6 @@ use ktann_memory::MemoryBackend;
 use tokio_util::sync::CancellationToken;
 
 use crate::common::{assert_verified, config, construction_options, runtime};
-
-const EXACT: (RoutingMode, Option<usize>) = (RoutingMode::Exact, None);
-pub(crate) const HNSW: (RoutingMode, Option<usize>) = (RoutingMode::PartitionLocalHnsw, Some(1));
 
 fn vector(id: u64) -> Vec<f32> {
     // Repeated vectors exercise centroid and final-hit ties independently of IDs.
@@ -55,8 +49,7 @@ async fn build(
     count: u64,
 ) -> Runtime<MemoryBackend> {
     let runtime = runtime(backend);
-    let cfg =
-        config(metric, keyed).with_local_graph(LocalGraphConfig::new(2, 8, [41; 32]).unwrap());
+    let cfg = config(metric, keyed);
     let records: Arc<Vec<Record>> = Arc::new((0..count).map(row).collect());
     let job = runtime
         .start_bulk_build("routing", cfg, count, [1; 32])
@@ -74,7 +67,7 @@ async fn build(
     runtime
 }
 
-pub(crate) async fn build_graph_bearing(
+async fn build_wide(
     backend: MemoryBackend,
     metric: Metric,
     count: u64,
@@ -91,8 +84,7 @@ pub(crate) async fn build_graph_bearing(
             FieldSchema::new("bucket", DataType::I64).unwrap(),
             FieldSchema::new("name", DataType::String).unwrap(),
         ])
-        .unwrap()
-        .with_local_graph(LocalGraphConfig::new(4, 32, [41; 32]).unwrap());
+        .unwrap();
     let records: Arc<Vec<Record>> = Arc::new((0..count).map(row).collect());
     let job = runtime
         .start_bulk_build("routing", cfg, count, [2; 32])
@@ -110,18 +102,8 @@ pub(crate) async fn build_graph_bearing(
     runtime
 }
 
-pub(crate) fn request(
-    routing: (RoutingMode, Option<usize>),
-    beam: u32,
-    filtered: bool,
-) -> SearchRequest {
-    let mut options = SearchOptions::default()
-        .with_routing_mode(routing.0)
-        .with_leaf_beam_size(beam)
-        .unwrap();
-    if let Some(ef_search) = routing.1 {
-        options = options.with_ef_search(ef_search).unwrap();
-    }
+fn request(beam: u32, filtered: bool) -> SearchRequest {
+    let options = SearchOptions::default().with_leaf_beam_size(beam).unwrap();
     let request = SearchRequest::new(vec![1.0, 2.0, 3.0], 9)
         .unwrap()
         .with_options(options);
@@ -212,33 +194,28 @@ async fn public_modes_metrics_filters_ties_and_cache_turnover() {
             let mut signatures = Vec::new();
             for filtered in [false, true] {
                 for beam in [2, 128] {
-                    for mode in [EXACT, HNSW] {
-                        let cold = index.search(request(mode, beam, filtered)).await.unwrap();
-                        let warm = index.search(request(mode, beam, filtered)).await.unwrap();
-                        assert_valid(&cold, metric, filtered);
-                        assert_eq!(signature(&cold), signature(&warm));
-                        assert_eq!(cold.usage, warm.usage);
-                        assert_eq!(cold.exhausted, warm.exhausted);
-                        // Wide local beams enumerate every child in this fixture.
-                        // This is a deterministic exhaustive case, not an ANN recall assertion.
-                        if beam == 128 {
-                            let mut oracle: Vec<_> = (0..129_u64)
-                                .filter(|id| !filtered || id % 3 == 1)
-                                .map(|id| (id, distance(metric, &[1.0, 2.0, 3.0], &vector(id))))
-                                .collect();
-                            oracle
-                                .sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap().then(a.0.cmp(&b.0)));
-                            let ids: Vec<_> = cold
-                                .hits
-                                .iter()
-                                .map(|hit| {
-                                    u64::from_be_bytes(hit.id().as_ref().try_into().unwrap())
-                                })
-                                .collect();
-                            assert_eq!(ids, oracle.iter().take(9).map(|x| x.0).collect::<Vec<_>>());
-                        }
-                        signatures.push((signature(&cold), cold.usage, cold.exhausted));
+                    let cold = index.search(request(beam, filtered)).await.unwrap();
+                    let warm = index.search(request(beam, filtered)).await.unwrap();
+                    assert_valid(&cold, metric, filtered);
+                    assert_eq!(signature(&cold), signature(&warm));
+                    assert_eq!(cold.usage, warm.usage);
+                    assert_eq!(cold.exhausted, warm.exhausted);
+                    // Wide local beams enumerate every child in this fixture.
+                    // This is a deterministic exhaustive case, not an ANN recall assertion.
+                    if beam == 128 {
+                        let mut oracle: Vec<_> = (0..129_u64)
+                            .filter(|id| !filtered || id % 3 == 1)
+                            .map(|id| (id, distance(metric, &[1.0, 2.0, 3.0], &vector(id))))
+                            .collect();
+                        oracle.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap().then(a.0.cmp(&b.0)));
+                        let ids: Vec<_> = cold
+                            .hits
+                            .iter()
+                            .map(|hit| u64::from_be_bytes(hit.id().as_ref().try_into().unwrap()))
+                            .collect();
+                        assert_eq!(ids, oracle.iter().take(9).map(|x| x.0).collect::<Vec<_>>());
                     }
+                    signatures.push((signature(&cold), cold.usage, cold.exhausted));
                 }
             }
             if baselines.is_empty() {
@@ -254,21 +231,11 @@ async fn public_modes_metrics_filters_ties_and_cache_turnover() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn validation_empty_leaf_only_budgets_and_control() {
-    assert_eq!(SearchOptions::default().routing_mode(), None);
-    assert_eq!(SearchOptions::default().ef_search(), None);
-    assert_eq!(
-        SearchOptions::default()
-            .with_ef_search(0)
-            .unwrap_err()
-            .kind(),
-        ErrorKind::InvalidArgument
-    );
     let ordinary = runtime(MemoryBackend::new());
     let index = ordinary
-        .create_index("ordinary", config(Metric::L2, false).without_local_graph())
+        .create_index("ordinary", config(Metric::L2, false))
         .await
         .unwrap();
-    // Graphless indexes succeed with SearchOptions::default() (auto selects Exact).
     assert!(
         index
             .search(SearchRequest::new(vec![1.0, 2.0, 3.0], 9).unwrap())
@@ -277,95 +244,48 @@ async fn validation_empty_leaf_only_budgets_and_control() {
             .hits
             .is_empty()
     );
-    assert_eq!(
-        index
-            .search(request(HNSW, 2, false))
-            .await
-            .unwrap_err()
-            .kind(),
-        ErrorKind::InvalidArgument
-    );
-    assert_eq!(
-        index
-            .search(
-                SearchRequest::new(vec![1.0, 2.0, 3.0], 9)
-                    .unwrap()
-                    .with_options(SearchOptions::default().with_ef_search(16).unwrap()),
-            )
-            .await
-            .unwrap_err()
-            .kind(),
-        ErrorKind::InvalidArgument
-    );
     ordinary.shutdown().await.unwrap();
     for count in [0, 1, 73] {
         let memory = MemoryBackend::new();
         let builder = build(memory.clone(), Metric::L2, true, count).await;
         let index = builder.open_index("routing").await.unwrap();
+        let result = index.search(request(128, false)).await.unwrap();
+        assert_eq!(result.hits.len(), (count as usize).min(9));
+        let limited_options = SearchOptions::default()
+            .with_leaf_beam_size(2)
+            .unwrap()
+            .with_visited_partitions(1)
+            .unwrap();
+        let limited = request(2, false).with_options(limited_options);
+        let result = index.search(limited).await.unwrap();
+        if count == 73 {
+            assert_eq!(result.usage.visited_partitions, 1);
+            assert!(result.exhausted.visited_partitions);
+        }
+        let cancellation = CancellationToken::new();
+        cancellation.cancel();
         assert_eq!(
             index
-                .search(
-                    SearchRequest::new(vec![1.0, 2.0, 3.0], 9)
-                        .unwrap()
-                        .with_options(
-                            SearchOptions::default()
-                                .with_routing_mode(RoutingMode::Exact)
-                                .with_ef_search(16)
-                                .unwrap(),
-                        ),
+                .search_with_control(
+                    request(2, false),
+                    OperationOptions::default().with_cancellation(cancellation)
                 )
                 .await
                 .unwrap_err()
                 .kind(),
-            ErrorKind::InvalidArgument
+            ErrorKind::Cancelled
         );
-        for mode in [
-            EXACT,
-            HNSW,
-            (RoutingMode::PartitionLocalHnsw, Some(usize::MAX)),
-        ] {
-            let result = index.search(request(mode, 128, false)).await.unwrap();
-            assert_eq!(result.hits.len(), (count as usize).min(9));
-            let mut limited_options = SearchOptions::default()
-                .with_routing_mode(mode.0)
-                .with_leaf_beam_size(2)
-                .unwrap()
-                .with_visited_partitions(1)
-                .unwrap();
-            if let Some(ef_search) = mode.1 {
-                limited_options = limited_options.with_ef_search(ef_search).unwrap();
-            }
-            let limited = request(mode, 2, false).with_options(limited_options);
-            let result = index.search(limited).await.unwrap();
-            if count == 73 {
-                assert_eq!(result.usage.visited_partitions, 1);
-                assert!(result.exhausted.visited_partitions);
-            }
-            let cancellation = CancellationToken::new();
-            cancellation.cancel();
-            assert_eq!(
-                index
-                    .search_with_control(
-                        request(mode, 2, false),
-                        OperationOptions::default().with_cancellation(cancellation)
-                    )
-                    .await
-                    .unwrap_err()
-                    .kind(),
-                ErrorKind::Cancelled
-            );
-            assert_eq!(
-                index
-                    .search_with_control(
-                        request(mode, 2, false),
-                        OperationOptions::default().with_deadline(Instant::now())
-                    )
-                    .await
-                    .unwrap_err()
-                    .kind(),
-                ErrorKind::DeadlineExceeded
-            );
-        }
+        assert_eq!(
+            index
+                .search_with_control(
+                    request(2, false),
+                    OperationOptions::default().with_deadline(Instant::now())
+                )
+                .await
+                .unwrap_err()
+                .kind(),
+            ErrorKind::DeadlineExceeded
+        );
         let bounded = Runtime::new(
             memory,
             RuntimeConfig::default()
@@ -376,107 +296,13 @@ async fn validation_empty_leaf_only_budgets_and_control() {
         )
         .unwrap();
         let index = bounded.open_index("routing").await.unwrap();
-        for mode in [EXACT, HNSW] {
-            let result = index.search(request(mode, 2, false)).await;
-            if count == 73 {
-                assert_eq!(result.unwrap_err().kind(), ErrorKind::LimitExceeded);
-            } else {
-                assert_eq!(result.unwrap().hits.len(), count as usize);
-            }
+        let result = index.search(request(2, false)).await;
+        if count == 73 {
+            assert_eq!(result.unwrap_err().kind(), ErrorKind::LimitExceeded);
+        } else {
+            assert_eq!(result.unwrap().hits.len(), count as usize);
         }
         bounded.shutdown().await.unwrap();
-        builder.shutdown().await.unwrap();
-    }
-}
-
-/// Removes a mandatory graph immediately after a search acquires its snapshot.
-/// The old snapshot must succeed; a later cold search must fail closed.
-pub(crate) struct SnapshotCut {
-    pub(crate) memory: MemoryBackend,
-    pub(crate) delete: Arc<Mutex<Option<Bytes>>>,
-}
-
-impl Backend for SnapshotCut {
-    type ReadTxn<'a> = <MemoryBackend as Backend>::ReadTxn<'a>;
-    type WriteTxn<'a> = <MemoryBackend as Backend>::WriteTxn<'a>;
-
-    fn hard_limits(&self) -> HardLimits {
-        self.memory.hard_limits()
-    }
-
-    fn admission_budget(&self) -> AdmissionBudget {
-        self.memory.admission_budget()
-    }
-
-    async fn begin_read(&self) -> Result<Self::ReadTxn<'_>> {
-        let snapshot = self.memory.begin_read().await?;
-        let delete = self.delete.lock().unwrap().take();
-        if let Some(key) = delete {
-            let mut write = self.memory.begin_write().await?;
-            write.delete(key).await?;
-            write.commit().await?;
-        }
-        Ok(snapshot)
-    }
-
-    async fn begin_write(&self) -> Result<Self::WriteTxn<'_>> {
-        self.memory.begin_write().await
-    }
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn public_search_graph_reads_share_snapshot_and_missing_graph_is_corruption() {
-    for mode in [EXACT, HNSW] {
-        let memory = MemoryBackend::new();
-        let builder = build_graph_bearing(memory.clone(), Metric::L2, 2_560, 64, 2_048).await;
-        let delete = Arc::new(Mutex::new(None));
-        let runtime = Runtime::new(
-            SnapshotCut {
-                memory: memory.clone(),
-                delete: delete.clone(),
-            },
-            RuntimeConfig::default()
-                .with_maintenance(0, 1)
-                .unwrap()
-                .with_partition_cache_bytes(0)
-                .unwrap(),
-        )
-        .unwrap();
-        let index = runtime.open_index("routing").await.unwrap();
-        let tree = TreeKey::encode(&[], &[]).unwrap();
-        let key = Bytes::from(keys::graph_chunk_key(
-            index.logical_index_id(),
-            &tree,
-            PartitionKey::new(1).unwrap(),
-            0,
-        ));
-        *delete.lock().unwrap() = Some(key);
-        let result = index.search(request(mode, 128, false)).await.unwrap();
-        assert_eq!(result.hits.len(), 9);
-        assert!(delete.lock().unwrap().is_none());
-        match mode.0 {
-            RoutingMode::PartitionLocalHnsw => {
-                assert_eq!(
-                    index
-                        .search(request(mode, 128, false))
-                        .await
-                        .unwrap_err()
-                        .kind(),
-                    ErrorKind::Corruption
-                );
-            }
-            RoutingMode::Exact => {
-                // ADR 0019 #2c: Exact routing reads SoA Child Entries directly
-                // without loading GraphDescriptor/GraphChunk; Index::verify and
-                // PartitionLocalHnsw audit persisted graph integrity.
-                let exact = index.search(request(mode, 128, false)).await.unwrap();
-                assert_eq!(exact.hits.len(), 9);
-                let report = index.verify(VerifyOptions::default()).await.unwrap();
-                assert!(report.complete && !report.issues.is_empty());
-            }
-            _ => unreachable!(),
-        }
-        runtime.shutdown().await.unwrap();
         builder.shutdown().await.unwrap();
     }
 }
@@ -583,93 +409,64 @@ async fn public_shared_beam_preserves_concentrated_parent_candidates() {
             .unwrap()
             .then(a.cmp(b))
     });
-    for mode in [RoutingMode::Exact, RoutingMode::PartitionLocalHnsw] {
-        let outcome = index
-            .search(
-                SearchRequest::new(vec![0.0; 3], 32).unwrap().with_options(
-                    SearchOptions::default()
-                        .with_routing_mode(mode)
-                        .with_leaf_beam_size(4)
-                        .unwrap(),
-                ),
-            )
-            .await
-            .unwrap();
-        let actual: Vec<_> = outcome
-            .hits
-            .iter()
-            .map(|hit| u64::from_be_bytes(hit.id().as_ref().try_into().unwrap()))
-            .collect();
-        assert_eq!(actual, expected);
-    }
+    let outcome = index
+        .search(
+            SearchRequest::new(vec![0.0; 3], 32)
+                .unwrap()
+                .with_options(SearchOptions::default().with_leaf_beam_size(4).unwrap()),
+        )
+        .await
+        .unwrap();
+    let actual: Vec<_> = outcome
+        .hits
+        .iter()
+        .map(|hit| u64::from_be_bytes(hit.id().as_ref().try_into().unwrap()))
+        .collect();
+    assert_eq!(actual, expected);
     runtime.shutdown().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn warm_public_routing_reuses_bodies_without_changing_logical_work() {
     let memory = MemoryBackend::new();
-    let builder = build_graph_bearing(memory.clone(), Metric::L2, 2_560, 64, 2_048).await;
-    for mode in [EXACT, HNSW] {
-        let runtime = Runtime::new(
-            memory.clone(),
-            RuntimeConfig::default()
-                .with_maintenance(0, 1)
-                .unwrap()
-                .with_partition_cache_bytes(16 << 20)
-                .unwrap(),
-        )
-        .unwrap();
-        let index = runtime.open_index("routing").await.unwrap();
-        memory.reset_operation_counts();
-        let cold = index.search(request(mode, 4, false)).await.unwrap();
-        let cold_reads = memory.operation_counts();
-        memory.reset_operation_counts();
-        let warm = index.search(request(mode, 4, false)).await.unwrap();
-        let warm_reads = memory.operation_counts();
-        assert_eq!(signature(&cold), signature(&warm));
-        assert_eq!(cold.usage, warm.usage);
-        assert!(
-            cold_reads.scan + cold_reads.batch_scan + cold_reads.batch_get_and_scan
-                > warm_reads.scan + warm_reads.batch_scan + warm_reads.batch_get_and_scan
-        );
-        assert_eq!(
-            cold_reads.batch_get_and_scan, 1,
-            "cold leaf wave pipelines LeafCounter + body scans in 1 RTT: {cold_reads:?}"
-        );
-        assert_eq!(
-            cold_reads.batch_get + cold_reads.batch_get_and_scan,
-            warm_reads.batch_get + warm_reads.batch_get_and_scan + 1,
-            "warm search keeps snapshot Header authority while skipping the Ready-leaf record rerank batch_get"
-        );
-        // Cold graph loads read each GraphDescriptor in the same scan as its
-        // chunks, so neither mode issues extra point gets when cold.
-        assert_eq!(cold_reads.get, warm_reads.get);
-        assert_eq!(
-            warm_reads.scan + warm_reads.batch_scan + warm_reads.batch_get_and_scan,
-            0
-        );
-        // ADR 0019 #2c: warm InternalGraph entries installed by HNSW are reused
-        // directly by Exact queries with zero body scans or GraphDescriptor reads.
-        if matches!(mode.0, RoutingMode::PartitionLocalHnsw) {
-            let hnsw_all = index
-                .search(request(
-                    (RoutingMode::PartitionLocalHnsw, Some(64)),
-                    128,
-                    false,
-                ))
-                .await
-                .unwrap();
-            memory.reset_operation_counts();
-            let exact_on_warm_graph = index.search(request(EXACT, 128, false)).await.unwrap();
-            let exact_reads = memory.operation_counts();
-            assert_eq!(signature(&exact_on_warm_graph), signature(&hnsw_all));
-            assert_eq!(
-                exact_reads.scan + exact_reads.batch_scan + exact_reads.batch_get_and_scan,
-                0
-            );
-        }
-        runtime.shutdown().await.unwrap();
-    }
+    let builder = build_wide(memory.clone(), Metric::L2, 2_560, 64, 2_048).await;
+    let runtime = Runtime::new(
+        memory.clone(),
+        RuntimeConfig::default()
+            .with_maintenance(0, 1)
+            .unwrap()
+            .with_partition_cache_bytes(16 << 20)
+            .unwrap(),
+    )
+    .unwrap();
+    let index = runtime.open_index("routing").await.unwrap();
+    memory.reset_operation_counts();
+    let cold = index.search(request(4, false)).await.unwrap();
+    let cold_reads = memory.operation_counts();
+    memory.reset_operation_counts();
+    let warm = index.search(request(4, false)).await.unwrap();
+    let warm_reads = memory.operation_counts();
+    assert_eq!(signature(&cold), signature(&warm));
+    assert_eq!(cold.usage, warm.usage);
+    assert!(
+        cold_reads.scan + cold_reads.batch_scan + cold_reads.batch_get_and_scan
+            > warm_reads.scan + warm_reads.batch_scan + warm_reads.batch_get_and_scan
+    );
+    assert_eq!(
+        cold_reads.batch_get_and_scan, 1,
+        "cold leaf wave pipelines LeafCounter + body scans in 1 RTT: {cold_reads:?}"
+    );
+    assert_eq!(
+        cold_reads.batch_get + cold_reads.batch_get_and_scan,
+        warm_reads.batch_get + warm_reads.batch_get_and_scan + 1,
+        "warm search keeps snapshot Header authority while skipping the Ready-leaf record rerank batch_get"
+    );
+    assert_eq!(cold_reads.get, warm_reads.get);
+    assert_eq!(
+        warm_reads.scan + warm_reads.batch_scan + warm_reads.batch_get_and_scan,
+        0
+    );
+    runtime.shutdown().await.unwrap();
     builder.shutdown().await.unwrap();
 }
 
@@ -825,35 +622,22 @@ async fn filtered_search_finds_sparse_matches_across_tree_levels() {
         op: CompareOp::GreaterOrEqual,
         value: Value::I64(i64::try_from(threshold).unwrap()),
     };
-    for (mode, ef_search) in [
-        (None, None),
-        (Some(RoutingMode::Exact), None),
-        (Some(RoutingMode::PartitionLocalHnsw), None),
-        (Some(RoutingMode::PartitionLocalHnsw), Some(2)),
-    ] {
-        let mut options = SearchOptions::default()
-            .with_leaf_beam_size(8)
-            .unwrap()
-            .with_visited_partitions(1024)
-            .unwrap();
-        if let Some(mode) = mode {
-            options = options.with_routing_mode(mode);
-        }
-        if let Some(ef_search) = ef_search {
-            options = options.with_ef_search(ef_search).unwrap();
-        }
-        let result = index
-            .search(
-                SearchRequest::new(vec![250.5], K)
-                    .unwrap()
-                    .with_options(options)
-                    .with_predicate(predicate.clone()),
-            )
-            .await
-            .unwrap();
-        let actual: Vec<_> = result.hits.iter().map(|hit| hit.id().clone()).collect();
-        assert_eq!(actual, truth);
-        assert!(!result.exhausted.visited_partitions);
-    }
+    let options = SearchOptions::default()
+        .with_leaf_beam_size(8)
+        .unwrap()
+        .with_visited_partitions(1024)
+        .unwrap();
+    let result = index
+        .search(
+            SearchRequest::new(vec![250.5], K)
+                .unwrap()
+                .with_options(options)
+                .with_predicate(predicate),
+        )
+        .await
+        .unwrap();
+    let actual: Vec<_> = result.hits.iter().map(|hit| hit.id().clone()).collect();
+    assert_eq!(actual, truth);
+    assert!(!result.exhausted.visited_partitions);
     rt.shutdown().await.unwrap();
 }

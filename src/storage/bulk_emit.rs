@@ -7,18 +7,15 @@
 
 use bytes::Bytes;
 
-use crate::api::{Error, ErrorKind, LocalGraphConfig, PartitionKey, Record, Result, Value};
+use crate::api::{Error, ErrorKind, PartitionKey, Record, Result, Value};
 use crate::bulk::digest::ConservationDigest;
-use crate::search::cache::InternalBody;
-use crate::search::local_hnsw::persistence::GraphRecords;
 use crate::search::rabitq::ValidatedRaBitQ;
 use crate::storage::backend::HardLimits;
 use crate::storage::keys::{self, LogicalKey, TreeKey};
 use crate::storage::values::{
     ChildEntry, IndexManifest, LeafCenterValue, LeafCounter, LeafEntry, LeafHeader,
     PartitionCentroid, PartitionHeader, PartitionTransition, PersistentValue, RecordLocation,
-    StoredHeader, TreeManifest, ValueCodec, child_entries_digest_u128,
-    eligible_for_persisted_graph, source,
+    StoredHeader, TreeManifest, ValueCodec, child_entries_digest_u128, source,
 };
 
 /// Ordered serving KV output buffer with hard-limit-checked push helpers.
@@ -341,11 +338,11 @@ pub(crate) struct EncodedInternalPartition {
     pub edge_ref_digest: ConservationDigest,
 }
 
-/// Encodes one internal partition (`Header`, `ChildEntry`s, and optional local HNSW
-/// `GraphDescriptor`/`GraphChunk` KVs) in strict ascending key order.
+/// Encodes one internal partition (`Header` and `ChildEntry` KVs) in strict
+/// ascending key order.
 #[expect(
     clippy::too_many_arguments,
-    reason = "internal partition emission takes manifest, partition identity, routing centroid, children, limits, cancellation check, and graph builder"
+    reason = "internal partition emission takes manifest, partition identity, routing centroid, children, and limits"
 )]
 pub(crate) fn encode_internal_partition(
     manifest: &IndexManifest,
@@ -356,40 +353,19 @@ pub(crate) fn encode_internal_partition(
     centroid: &PartitionCentroid,
     children: Vec<(PartitionKey, PartitionCentroid)>,
     hard_limits: HardLimits,
-    check: &(dyn Fn() -> Result<()> + Sync),
-    build_graph: impl FnOnce(LocalGraphConfig, PartitionHeader, &InternalBody) -> Result<GraphRecords>,
 ) -> Result<EncodedInternalPartition> {
     let index_id = manifest.logical_index_id();
     let codec = ValueCodec::for_index(manifest);
     let count = u32::try_from(children.len()).map_err(|_| Error::new(ErrorKind::LimitExceeded))?;
-    let graph = manifest
-        .config()
-        .local_graph()
-        .filter(|_| eligible_for_persisted_graph(level, count));
-    let body = graph
-        .map(|_| InternalBody::try_from_centroids(&children, manifest.config().dimension(), check))
-        .transpose()?;
-    let child_digest = match &body {
-        Some(body) => body.child_digest(),
-        None => {
-            child_entries_digest_u128(children.iter().map(|(child_pk, model)| (*child_pk, model)))
-                .to_be_bytes()
-        }
-    };
-    let (graph_epoch, graph_edits) = if graph.is_some() {
-        (1_u64, u64::from(count))
-    } else {
-        (0_u64, 0_u64)
-    };
+    let child_digest =
+        child_entries_digest_u128(children.iter().map(|(child_pk, model)| (*child_pk, model)))
+            .to_be_bytes();
     let header = PartitionHeader::new_internal(
         level,
         count,
         1,
         parent_hint,
         PartitionTransition::Ready,
-        u64::from(count),
-        graph_epoch,
-        graph_edits,
         child_digest,
     )?;
 
@@ -435,34 +411,6 @@ pub(crate) fn encode_internal_partition(
             },
             PersistentValue::ChildEntry(ChildEntry::from_centroid(child_centroid)),
         )?;
-    }
-
-    if let (Some(local_graph), Some(body)) = (graph, body) {
-        let records = build_graph(local_graph, header, &body)?;
-        acc.push_encoded(
-            codec,
-            hard_limits,
-            LogicalKey::GraphDescriptor {
-                index: index_id,
-                tree_key: tree_key.clone(),
-                partition,
-            },
-            PersistentValue::GraphDescriptor(records.descriptor.clone()),
-        )?;
-        for (chunk, value) in records.chunks() {
-            check()?;
-            acc.push_encoded(
-                codec,
-                hard_limits,
-                LogicalKey::GraphChunk {
-                    index: index_id,
-                    tree_key: tree_key.clone(),
-                    partition,
-                    chunk,
-                },
-                PersistentValue::GraphChunk(value),
-            )?;
-        }
     }
 
     debug_assert!(acc.kvs.windows(2).all(|w| w[0].0 < w[1].0));

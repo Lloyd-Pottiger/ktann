@@ -185,7 +185,6 @@ async fn merge_leaf_start<B: Backend>(
         if entries.len() as u64 != u64::from(source_header.entry_count()) {
             return Err(Error::new(ErrorKind::Corruption));
         }
-        let routing_control = ctx.routing_execution();
         let slices: Vec<&[f32]> = flat_routings.chunks_exact(dimension).collect();
         let Some(selected) = routing::select_merge_targets(
             &mut txn,
@@ -197,7 +196,7 @@ async fn merge_leaf_start<B: Backend>(
             &slices,
             TargetUse::Merge,
             ctx.cache,
-            routing_control.as_ref(),
+            ctx.cancel,
         )
         .await?
         else {
@@ -305,7 +304,6 @@ async fn drain_observed<'b, B: Backend>(
 
     let dim = manifest.config().dimension();
     let kernel = manifest.vector_kernel()?;
-    let routing_control = ctx.routing_execution();
     let (mut plan_kind, mut flat_routings) = match scanned.kind {
         DrainBatch::Leaf(ids) => {
             let flat = drain::load_leaf_routing_vectors(&mut read, manifest, &ids).await?;
@@ -331,7 +329,7 @@ async fn drain_observed<'b, B: Backend>(
             &slices,
             TargetUse::Merge,
             ctx.cache,
-            routing_control.as_ref(),
+            ctx.cancel,
         )
         .await?
         else {
@@ -424,7 +422,7 @@ async fn drain_observed<'b, B: Backend>(
                             &slices,
                             TargetUse::Merge,
                             ctx.cache,
-                            routing_control.as_ref(),
+                            ctx.cancel,
                         )
                         .await?
                         else {

@@ -35,8 +35,6 @@ pub(crate) mod names {
     pub(crate) const SEARCH_BUDGET_USAGE: &str = "ktann.search.budget.usage";
     pub(crate) const SEARCH_BUDGET_EXHAUSTED: &str = "ktann.search.budget.exhausted";
     pub(crate) const SEARCH_STAGE_DURATION: &str = "ktann.search.stage.duration";
-    pub(crate) const ROUTING_GRAPH_LOADS: &str = "ktann.routing.graph_loads";
-    pub(crate) const ROUTING_RESTORE_SECONDS: &str = "ktann.routing.restore_seconds";
     pub(crate) const MUTATION_STAGE_DURATION: &str = "ktann.mutation.stage.duration";
     pub(crate) const CACHE_LOOKUP: &str = "ktann.cache.lookup";
     pub(crate) const CACHE_INSTALL: &str = "ktann.cache.install";
@@ -129,9 +127,6 @@ mod keys {
     }
 
     // Unlabeled compile-time static keys.
-    pub(super) static ROUTING_GRAPH_LOADS: Key = Key::from_static_name(names::ROUTING_GRAPH_LOADS);
-    pub(super) static ROUTING_RESTORE_SECONDS: Key =
-        Key::from_static_name(names::ROUTING_RESTORE_SECONDS);
     pub(super) static SEARCH_LEAF_ENTRIES: Key = Key::from_static_name(names::SEARCH_LEAF_ENTRIES);
     pub(super) static CACHE_BYTES: Key = Key::from_static_name(names::CACHE_BYTES);
     pub(super) static FIXUP_BACKLOG: Key = Key::from_static_name(names::FIXUP_BACKLOG);
@@ -412,12 +407,6 @@ pub(crate) fn search_stage_finished(stage: SearchStage, duration: Duration) {
         &keys::SEARCH_STAGE_DURATION[stage.index()],
         duration.as_secs_f64(),
     );
-}
-
-/// Records one cold partition-local HNSW graph restoration and its latency.
-pub(crate) fn routing_graph_restored(duration: Duration) {
-    increment_counter(&keys::ROUTING_GRAPH_LOADS, 1);
-    record_histogram(&keys::ROUTING_RESTORE_SECONDS, duration.as_secs_f64());
 }
 
 /// Records one finished foreground operation's outcome and latency.
@@ -711,12 +700,6 @@ mod tests {
 
     #[test]
     fn static_keys_match_dynamic_names_labels_and_hashes() {
-        assert_key_matches(&keys::ROUTING_GRAPH_LOADS, names::ROUTING_GRAPH_LOADS, &[]);
-        assert_key_matches(
-            &keys::ROUTING_RESTORE_SECONDS,
-            names::ROUTING_RESTORE_SECONDS,
-            &[],
-        );
         assert_key_matches(&keys::SEARCH_LEAF_ENTRIES, names::SEARCH_LEAF_ENTRIES, &[]);
         assert_key_matches(&keys::CACHE_BYTES, names::CACHE_BYTES, &[]);
         assert_key_matches(&keys::FIXUP_BACKLOG, names::FIXUP_BACKLOG, &[]);
@@ -959,7 +942,6 @@ mod tests {
                 },
             );
             search_stage_finished(SearchStage::ApproximateSelection, Duration::from_millis(1));
-            routing_graph_restored(Duration::from_millis(2));
             drop(mutation_stage_started(MutationStage::Routing));
             cache_lookup_batch(PartitionKind::Leaf, CacheLookupResult::Hit, 1);
             cache_install_batch(PartitionKind::Internal, CacheInstallResult::SkippedStale, 1);
@@ -1010,8 +992,6 @@ mod tests {
             names::SEARCH_BUDGET_USAGE,
             names::SEARCH_BUDGET_EXHAUSTED,
             names::SEARCH_STAGE_DURATION,
-            names::ROUTING_GRAPH_LOADS,
-            names::ROUTING_RESTORE_SECONDS,
             names::MUTATION_STAGE_DURATION,
             names::CACHE_LOOKUP,
             names::CACHE_INSTALL,

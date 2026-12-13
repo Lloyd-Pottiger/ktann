@@ -394,15 +394,6 @@ fn encode_index_manifest_parts(
     encoder.u32(config.max_leaf_partition_entries());
     encoder.u32(config.min_internal_partition_entries());
     encoder.u32(config.max_internal_partition_entries());
-    match config.local_graph() {
-        None => encoder.u8(0),
-        Some(graph) => {
-            encoder.u8(1);
-            encoder.u32(graph.m());
-            encoder.u32(graph.ef_construction());
-            encoder.bytes(&graph.seed());
-        }
-    }
     encoder.bytes(rotation_seed);
     Ok(())
 }
@@ -449,18 +440,6 @@ pub(super) fn decode_index_manifest(decoder: &mut Decoder) -> Result<IndexManife
     let maximum = decoder.u32()?;
     let internal_minimum = decoder.u32()?;
     let internal_maximum = decoder.u32()?;
-    let graph = match decoder.u8()? {
-        0 => None,
-        1 => Some(
-            crate::api::LocalGraphConfig::new(
-                decoder.u32()?,
-                decoder.u32()?,
-                decoder.array::<32>()?,
-            )
-            .map_err(|_| corrupt())?,
-        ),
-        _ => return Err(corrupt()),
-    };
     let rotation_seed = decoder.array::<ROTATION_SEED_BYTES>()?;
     let config = IndexConfig::new(dimension, metric)
         .and_then(|config| config.with_tree_key_fields(tree_key_fields))
@@ -470,10 +449,6 @@ pub(super) fn decode_index_manifest(decoder: &mut Decoder) -> Result<IndexManife
             config.with_internal_partition_entries(internal_minimum, internal_maximum)
         })
         .map_err(|_| corrupt())?;
-    let config = match graph {
-        Some(graph) => config.with_local_graph(graph),
-        None => config.without_local_graph(),
-    };
     IndexManifest::new(lifecycle, logical_index_id, config, rotation_seed).map_err(|_| corrupt())
 }
 

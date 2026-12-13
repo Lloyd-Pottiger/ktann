@@ -12,8 +12,8 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use ktann::api::{
-    DataType, ErrorKind, FieldId, FieldSchema, Index, IndexConfig, LocalGraphConfig, Metric,
-    PartitionKey, Record, Value, VerifyOptions,
+    DataType, ErrorKind, FieldId, FieldSchema, Index, IndexConfig, Metric, PartitionKey, Record,
+    Value, VerifyOptions,
 };
 use ktann::maintenance::{merge, split};
 use ktann::runtime::Runtime;
@@ -2070,9 +2070,9 @@ async fn string_field_merge_drains_short_entries_without_batch_collapse() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn atomic_leaf_merge_completes_in_one_write_txn_on_local_graph_index() {
+async fn atomic_leaf_merge_completes_in_one_write_txn() {
     let backend = backend();
-    let cfg = config(2, 4).with_local_graph(LocalGraphConfig::default());
+    let cfg = config(2, 4);
     let (runtime, index, manifest, key) = open_index(&backend, cfg).await;
     let mut records = seed_records(&index, 1, 6).await;
     complete_split_via_advance(&backend, &manifest, &key, pk(1)).await;
@@ -2097,7 +2097,6 @@ async fn atomic_leaf_merge_completes_in_one_write_txn_on_local_graph_index() {
         .expect("parent header after");
     assert_eq!(parent_after.entry_count(), parent_before.entry_count() - 1);
     assert_eq!(parent_after.cache_epoch(), parent_before.cache_epoch() + 1);
-    assert_eq!(parent_after.child_edits(), parent_before.child_edits() + 1);
 
     let report = index
         .verify(VerifyOptions::default())

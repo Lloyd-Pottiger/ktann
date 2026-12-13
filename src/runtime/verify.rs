@@ -10,7 +10,7 @@
 //!   sums (`membership_sum` and `projection_sum`) plus exact counts prove
 //!   1-to-1 `(Record, Location, LeafEntry)` membership and non-Tree-Key field
 //!   projection equality across `0x01` and `0x04`. Tree topology, exact counts,
-//!   `ChildEntry` digests, `ChildDelta` windows, complete local CSR graphs, and
+//!   `ChildEntry` digests, `ChildDelta` windows, and
 //!   allocator high-water marks are audited in the same ordered pass. Under
 //!   [`VerifyMode::SingleSnapshot`], one backend read transaction pins the whole
 //!   audit; under [`VerifyMode::Quiescent`], [`SnapshotReader`] proactively
@@ -18,7 +18,7 @@
 //!   `IndexManifest` each time) so large audits complete on short-snapshot
 //!   backends such as FoundationDB when writes are paused.
 //! - [`verify_tree`] audits a single Tree Key's `TreeManifest`, `LeafCounter`s,
-//!   partition bodies, topology, counts, and local CSR graphs without scanning
+//!   partition bodies, topology, and counts without scanning
 //!   unrelated trees or the `RecordGroup` family.
 //! - [`verify_partition`] audits one partition in a single short read snapshot
 //!   and, for a Leaf Partition, performs a batched read of every entry's
@@ -54,7 +54,6 @@ use super::compute::controlled_compute;
 use super::reads::open_validated_read;
 use super::{OperationContext, check_control};
 
-mod graphs;
 mod limits;
 mod records;
 mod topology;
@@ -571,7 +570,6 @@ async fn scan_index<B: Backend>(
     let mut ledgers = Ledgers {
         records: Some(RecordLedger::new(cx.manifest)?),
         topology: TopologyLedger::new(partition_key_high_water),
-        graphs: graphs::GraphLedger::default(),
     };
     let index = keys::index_range(cx.index());
     let counter_range = keys::leaf_counter_range(cx.index());
@@ -597,7 +595,7 @@ async fn scan_index<B: Backend>(
                 if cx.truncated() {
                     break;
                 }
-                ledgers.process(cx, item, context).await?;
+                ledgers.process(cx, item);
             }
             cx.release_memory(page_bytes);
             match page.next_start() {
@@ -613,14 +611,9 @@ async fn scan_index<B: Backend>(
     let Ledgers {
         records,
         mut topology,
-        mut graphs,
     } = ledgers;
     // A truncated pass stops where it is: finalizing partial accumulators
     // would report findings the unvisited remainder could contradict.
-    if cx.truncated() {
-        return Ok(());
-    }
-    graphs.finish(cx, context).await?;
     if cx.truncated() {
         return Ok(());
     }
@@ -634,7 +627,7 @@ async fn scan_index<B: Backend>(
 }
 
 /// Scans one tree's `Partition` and `LeafCounter` key ranges in merged order,
-/// validating topology, counts, digests, deltas, and complete local CSR graphs.
+/// validating topology, counts, digests, and deltas.
 async fn scan_tree<B: Backend>(
     cx: &mut Context<'_>,
     context: &OperationContext<B>,
@@ -646,7 +639,6 @@ async fn scan_tree<B: Backend>(
     let mut ledgers = Ledgers {
         records: None,
         topology: TopologyLedger::new(partition_key_high_water),
-        graphs: graphs::GraphLedger::default(),
     };
     if let Some(manifest) = tree_manifest {
         ledgers.topology.note_tree_manifest(cx, tree_key, manifest);
@@ -671,7 +663,7 @@ async fn scan_tree<B: Backend>(
             if cx.truncated() {
                 break;
             }
-            ledgers.process(cx, item, context).await?;
+            ledgers.process(cx, item);
         }
         cx.release_memory(page_bytes);
         match page.next_start() {
@@ -686,17 +678,12 @@ async fn scan_tree<B: Backend>(
     if cx.truncated() {
         return Ok(());
     }
-    ledgers.graphs.finish(cx, context).await?;
-    if cx.truncated() {
-        return Ok(());
-    }
     ledgers.topology.finish(cx);
     Ok(())
 }
 
-/// Audits one partition's bodies, local graph, and (for Leaf Partitions)
-/// batched `VectorRecord` + `RecordLocation` + full RaBitQ agreement in one
-/// snapshot.
+/// Audits one partition's bodies and (for Leaf Partitions) batched
+/// `VectorRecord` + `RecordLocation` + full RaBitQ agreement in one snapshot.
 async fn audit_partition<B: Backend, T: ReadOps>(
     cx: &mut Context<'_>,
     context: &OperationContext<B>,
@@ -711,7 +698,6 @@ async fn audit_partition<B: Backend, T: ReadOps>(
     if cx.truncated() {
         return Ok(());
     }
-    let mut graphs = graphs::GraphLedger::default();
     let mut saw_any_key = false;
     let mut leaf_entries: Vec<(Bytes, Bytes)> = Vec::new();
     let mut leaf_entries_charged = 0_u64;
@@ -783,10 +769,6 @@ async fn audit_partition<B: Backend, T: ReadOps>(
                     continue;
                 }
             };
-            graphs.observe(cx, &key, &value, context).await?;
-            if cx.truncated() {
-                break;
-            }
             cx.count(&value);
             match (&key, value) {
                 (LogicalKey::Header { .. }, PersistentValue::PartitionHeader(header)) => {
@@ -813,8 +795,6 @@ async fn audit_partition<B: Backend, T: ReadOps>(
                 (LogicalKey::ChildDelta { epoch, .. }, PersistentValue::ChildDelta(_)) => {
                     facts.absorb_child_delta(*epoch);
                 }
-                (LogicalKey::GraphDescriptor { .. }, PersistentValue::GraphDescriptor(_))
-                | (LogicalKey::GraphChunk { .. }, PersistentValue::GraphChunk(_)) => {}
                 _ => {
                     let (_, record_id) = key_context(&key);
                     cx.issue(
@@ -840,7 +820,6 @@ async fn audit_partition<B: Backend, T: ReadOps>(
     }
     if !saw_any_key {
         cx.release_memory(facts.charged());
-        graphs.finish(cx, context).await?;
         cx.release_memory(leaf_entries_charged);
         return Ok(());
     }
@@ -853,7 +832,6 @@ async fn audit_partition<B: Backend, T: ReadOps>(
             None,
         );
     }
-    graphs.finish(cx, context).await?;
     let (_summary, leaf_center) = facts.finish_and_validate(cx, tree_key);
     if !cx.truncated() && !leaf_entries.is_empty() {
         verify_leaf_entries(
@@ -1074,25 +1052,11 @@ async fn verify_leaf_entries<B: Backend, T: ReadOps>(
 struct Ledgers {
     records: Option<RecordLedger>,
     topology: TopologyLedger,
-    graphs: graphs::GraphLedger,
 }
 
 impl Ledgers {
-    async fn process<B: Backend>(
-        &mut self,
-        cx: &mut Context<'_>,
-        item: &ScanItem,
-        context: &OperationContext<B>,
-    ) -> Result<()> {
-        process_item(
-            cx,
-            self.records.as_mut(),
-            &mut self.topology,
-            &mut self.graphs,
-            item,
-            context,
-        )
-        .await
+    fn process(&mut self, cx: &mut Context<'_>, item: &ScanItem) {
+        process_item(cx, self.records.as_mut(), &mut self.topology, item);
     }
 }
 
@@ -1152,7 +1116,7 @@ impl CounterCursor {
             if cx.truncated() {
                 return Ok(());
             }
-            ledgers.process(cx, &item, context).await?;
+            ledgers.process(cx, &item);
         }
         Ok(())
     }
@@ -1165,19 +1129,17 @@ impl CounterCursor {
 }
 
 /// Decodes and dispatches one scanned item to the ledgers.
-async fn process_item<B: Backend>(
+fn process_item(
     cx: &mut Context<'_>,
     mut records: Option<&mut RecordLedger>,
     topology: &mut TopologyLedger,
-    graphs: &mut graphs::GraphLedger,
     item: &ScanItem,
-    context: &OperationContext<B>,
-) -> Result<()> {
+) {
     let key = match keys::decode_key(cx.tree_key_types(), item.key()) {
         Ok(key) => key,
         Err(_) => {
             cx.issue(VerifyIssueKind::InvalidEncoding, None, None, None);
-            return Ok(());
+            return;
         }
     };
     let value = match cx.codec.decode(&key, item.value().clone()) {
@@ -1191,13 +1153,9 @@ async fn process_item<B: Backend>(
                 partition,
                 record_id,
             );
-            return Ok(());
+            return;
         }
     };
-    graphs.observe(cx, &key, &value, context).await?;
-    if cx.truncated() {
-        return Ok(());
-    }
     cx.count(&value);
     // Record Groups sort after the Manifest and before Tree Manifests and
     // partition bodies; their group checks finalize when the first
@@ -1310,9 +1268,6 @@ async fn process_item<B: Backend>(
         ) => {
             topology.absorb_child_delta(cx, tree_key, *partition, *epoch);
         }
-        // Graph integrity was checked by the graph ledger.
-        (LogicalKey::GraphDescriptor { .. }, PersistentValue::GraphDescriptor(_))
-        | (LogicalKey::GraphChunk { .. }, PersistentValue::GraphChunk(_)) => {}
         // Persistent Structure Maintenance hints are advisory scheduling
         // pointers; their key framing (`TreeKey` + nonzero `PartitionKey`) and
         // empty canonical value (`b""`) were already validated fail-closed above.
@@ -1335,10 +1290,9 @@ async fn process_item<B: Backend>(
             );
         }
     }
-    Ok(())
 }
 
-/// Returns the partition owner shared by issue context and graph-body auditing.
+/// Returns the partition owner for issue context.
 fn partition_key(key: &LogicalKey) -> Option<PartitionKey> {
     match key {
         LogicalKey::Header { partition, .. }
@@ -1346,8 +1300,6 @@ fn partition_key(key: &LogicalKey) -> Option<PartitionKey> {
         | LogicalKey::LeafCenter { partition, .. }
         | LogicalKey::LeafEntry { partition, .. }
         | LogicalKey::ChildEntry { partition, .. }
-        | LogicalKey::GraphDescriptor { partition, .. }
-        | LogicalKey::GraphChunk { partition, .. }
         | LogicalKey::ChildDelta { partition, .. } => Some(*partition),
         _ => None,
     }

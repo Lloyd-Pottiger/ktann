@@ -52,16 +52,12 @@ Foreground writes execute along a single atomic pipeline across
      insertion conflict.
    - Internal bodies load via `visit_internal_bodies` and unified
      `scan_bodies_lockstep` ([ADR 0023](../adr/0023-committed-internal-routing-cache.md)),
-     reusing epoch-validated `Arc<InternalBody>` / `InternalGraphBody` cache
-     entries during pre-mutation preparation (falling back to bounded lockstep
-     scans when cache is disabled or oversized).
+     reusing epoch-validated `Arc<InternalBody>` cache entries during
+     pre-mutation preparation (falling back to bounded lockstep scans when
+     cache is disabled or oversized).
    - Partition state is inline inside single-key `LogicalKey::Header`;
-     graph-enabled indexes score internal bodies with `< 1,024` children exactly
-     and `>= 1,024` via local HNSW, scoring centroid codes under the
-     clustering metric
-     ([Partition-local HNSW](partition-local-hnsw.md#foreground-write-routing)),
-     validating unique parent ownership only for HNSW-selected children
-     ([ADR 0019](../adr/0019-fail-closed-and-verify-offline.md)).
+     internal bodies score child centroid codes directly under the clustering
+     metric ([Search](search.md#1-vector-and-distance-semantics)).
    - All descent authority reads stay plain (`Snapshot`) regardless of
      `write_beam_size` or wave size so unchosen sibling leaves and
      `DrainingSplit` / `Merging` sources are never protected; only the final
@@ -210,14 +206,13 @@ When `split::advance_observed` observes an over-maximum `Ready` leaf
    (which lives outside the prefix):
    - **Non-root (`L.parent_hint.is_some()`)**: deletes `ChildEntry(P, L)`,
      installs `ChildEntry(P, left)` and `ChildEntry(P, right)`, updates
-     `Header(P)` (`entry_count + 1`, `cache_epoch + 1`, `child_edits + 3`,
+     `Header(P)` (`entry_count + 1`, `cache_epoch + 1`,
      homomorphic `child_digest - H(L) + H(left) + H(right)`), stages ONE
      `ChildDelta(P, new_epoch) = { added: [left, right], removed: [L] }` (plus
      rolling-window expiry delete), and updates `MaintenanceHint(P)` on
-     actionable or graph-drift boundary crossings.
+     actionable boundary crossings.
    - **Root (`L.parent_hint.is_none()`)**: installs fresh level-2 `Ready`
      `new_root` (`entry_count=2`, `cache_epoch=1`, `parent_hint=None`,
-     `child_edits=2`, `graph_epoch=0`, `graph_edits=0`,
      `child_digest = H(left) + H(right)`) holding `ChildEntry(new_root, left)`
      and `ChildEntry(new_root, right)`, updates `TreeManifest.root = new_root`,
      and retires `L` cleanly via the same transactional `clear_range` path.
@@ -338,13 +333,13 @@ exact same non-root path: it promotes both targets to `Ready` (protecting and
 rewriting only their structural `Header`s so their counters keep accepting
 concurrent writes), resolves and update-protects the source's unique incoming
 `ChildEntry` via `resolve_and_lock_parent`, updates the parent's `Header`
-(`cache_epoch + 1`, `child_edits + 1`, `child_digest`, `ChildDelta` rolling
+(`cache_epoch + 1`, `child_digest`, `ChildDelta` rolling
 window), and removes the source atomically via transactional `clear_range` (plus
 a point delete of `MaintenanceHint` and, for a leaf, `LeafCounter`, which live
 outside the partition prefix; see [Storage](storage.md#8-partition-deletion)). Every internal membership commit
 (`split_or_expose`, `relocate_child_entries`, `finalize_split`,
 `merge_or_begin`, and `finalize_merge`) maintains the parent's `cache_epoch`,
-`child_edits`, `child_digest`, and `ChildDelta` rolling window. Ancestor splits
+`child_digest`, and `ChildDelta` rolling window. Ancestor splits
 and merges never rewrite children's advisory `parent_hint` fields
 ([ADR 0007](../adr/0007-exact-internal-membership-without-parent-pointers.md)).
 
@@ -459,38 +454,7 @@ cleanup.
 Natural invariant violations fail closed as `Corruption` without automatic
 repair.
 
-## 7. Decoupled asynchronous local graph maintenance
-
-All indexes — both Local Graph Indexes and non-graph indexes — run the exact
-same unified `split` and `merge` topology engine
-([ADR 0029](../adr/0029-asynchronous-local-graph-maintenance.md)). Topology transactions
-never synchronously build, patch, or rewrite persisted HNSW graphs, and a
-`ReceivingSplit` internal parent accepts child splits.
-
-Instead, [`maintenance::graph`](../../src/maintenance/graph.rs) executes local
-graph builds, soft-drift rebuilds, and below-`GRAPH_MIN_NODES` drops asynchronously as
-single-partition write transactions:
-
-1. **`Ready` graph fixups**: `storage::maintenance_hints::classify`
-   dispatches `Ready` internal partitions with `needs_graph_maintenance`
-   (missing graph at `>= GRAPH_MIN_NODES` entries, edit drift
-   `child_edits - graph_edits >= graph_drift_soft`, or stale graph at `< GRAPH_MIN_NODES`
-   entries) to `graph::advance_observed` whenever the partition is not already
-   eligible for split or merge. `finalize_split` promotes internal split targets
-   at `graph_epoch = 0`, marking the hint of every eligible target and returning
-   it as a Fixup follow-up, so a split finalizes without waiting for any graph
-   build and its targets route exactly until their builds commit.
-2. **Livelock-free single-partition publication**: `GraphMaintenance` deduplicates
-   local rebuilds per partition and bounds concurrent blocking builds by
-   worker count. Builds load the snapshot internal body (reusing warm
-   `PartitionCache` and `ChildDelta` catch-up), construct `GraphRecords`
-   off-transaction, and commit under monotonic `header.graph_epoch < build_epoch`
-   fencing without bumping `cache_epoch` or writing a `ChildDelta` — reusing the
-   prebuilt `GraphRecords` in RAM across `RetryableAbort` retries with zero CPU
-   redo, and seeding `PartitionCache` only after known commit success
-   ([Partition-local HNSW](partition-local-hnsw.md#decoupled-asynchronous-graph-maintenance)).
-
-## 8. Validation
+## 7. Validation
 
 - State-machine tables test every state, transition, traversal rule, retry
   point, and adapter capability branch.

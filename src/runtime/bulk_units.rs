@@ -21,7 +21,6 @@ use crate::api::{
     BulkWorkerOptions, Error, ErrorKind, OperationOptions, PartitionKey, Record, Result,
 };
 use crate::bulk::digest::ConservationDigest;
-use crate::bulk::graphs::GraphMemoryBudget;
 use crate::bulk::receipt::{PartitionSpan, UnitReceipt};
 use crate::bulk::sharded::{
     InternalNodePlan, LeafAssignment, ShardLocation, ShardRows, UpperTreeParams,
@@ -46,7 +45,7 @@ use super::{
     commit_raw_prepared, corrupt, effective_budget, retry_raw_write,
 };
 
-/// Internal nodes encoded (with their local graphs) per streamed upper-tree KV batch.
+/// Internal nodes encoded per streamed upper-tree KV batch.
 const UPPER_NODE_BATCH: usize = 64;
 
 /// Flush threshold (in KV entries) for batching multiple small light trees inside a
@@ -404,7 +403,6 @@ pub(crate) struct UnitContext<'a> {
     pub heavy_trees: &'a [TreeKey],
     pub hard_limits: HardLimits,
     pub parallelism: usize,
-    pub graph_budget: &'a GraphMemoryBudget,
 }
 
 type Check<'a> = &'a (dyn Fn() -> Result<()> + Sync);
@@ -451,10 +449,8 @@ impl UnitContext<'_> {
         for batch in nodes.chunks(UPPER_NODE_BATCH) {
             let enc = encode_upper_tree_nodes(
                 self.manifest,
-                self.kernel,
                 tree_key,
                 batch,
-                self.graph_budget,
                 self.hard_limits,
                 threads,
                 check,
@@ -592,10 +588,8 @@ impl UnitContext<'_> {
 
                         let enc_root = encode_upper_tree_nodes(
                             self.manifest,
-                            self.kernel,
                             tree_key,
                             &planned.internal_nodes[..1],
-                            self.graph_budget,
                             self.hard_limits,
                             self.parallelism,
                             check,
@@ -632,10 +626,8 @@ impl UnitContext<'_> {
                         if planned.internal_nodes.len() > 1 {
                             let enc_rest = encode_upper_tree_nodes(
                                 self.manifest,
-                                self.kernel,
                                 tree_key,
                                 &planned.internal_nodes[1..],
-                                self.graph_budget,
                                 self.hard_limits,
                                 self.parallelism,
                                 check,

@@ -203,19 +203,6 @@ impl LogicalRange {
         )
     }
 
-    /// Scans one partition-local graph: its descriptor, then its numbered chunks.
-    pub fn graph_records(
-        manifest: &IndexManifest,
-        tree_key: &TreeKey,
-        partition: crate::api::PartitionKey,
-    ) -> Result<Self> {
-        Self::bind_partition(
-            manifest,
-            tree_key,
-            keys::graph_record_range(manifest.logical_index_id(), tree_key, partition),
-        )
-    }
-
     /// Selects every persisted `ChildDelta` owned by one internal partition.
     pub fn child_deltas(
         manifest: &IndexManifest,

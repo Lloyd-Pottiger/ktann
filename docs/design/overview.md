@@ -99,7 +99,7 @@ mutually compatible.
 The serving implementation spans the core and three storage adapters:
 
 ```text
-ktann/                  public API, algorithms (including pure-Rust local HNSW), logical storage and codecs
+ktann/                  public API, algorithms, logical storage and codecs
 ktann-foundationdb/     FoundationDB distributed transactional adapter (primary target)
 ktann-rocksdb/          RocksDB embedded single-node adapter (plain rocksdb::DB)
 ktann-memory/           ephemeral in-process transactional adapter
@@ -114,7 +114,6 @@ CI both follow stable. Production code uses no nightly features.
 | [Bulk Build](bulk-build.md) | segmented input snapshots, coarse-shard planning, intra-shard balanced Lloyd refinement, memory-bounded upper trees, direct KV loading, local spill scratch, exact publication |
 | [Storage](storage.md) | backend transaction contract, logical keys/codecs, typed atomic operations, manifests |
 | [Filtering](filtering.md) | predicate semantics, exact columnar evaluation, Tree Key range planning |
-| [Partition-local HNSW](partition-local-hnsw.md) | local graph model, source binding, deterministic tombstone bridging, and decoupled async graph maintenance |
 | [Search](search.md) | numeric semantics, RaBitQ, traversal, rerank, budgets, cache correctness |
 | [Maintenance](maintenance.md) | foreground routing and mutation protocol, tree shape, split/merge state machines |
 | [Runtime and operations](runtime-operations.md) | admission, workers, progress-probe recovery, shutdown, observability, verification and validation |

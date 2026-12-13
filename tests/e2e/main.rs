@@ -18,16 +18,16 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use ktann::api::{
     BulkBuildJob, BulkBuildOptions, BulkWorkerOptions, DataType, ErrorKind, FieldId, FieldSchema,
-    GetOptions, Index, IndexConfig, LocalGraphConfig, LogicalIndexId, Metric, Mutation,
-    MutationOutcome, PartitionKey, PayloadProjection, Predicate, Record, RoutingMode,
-    RuntimeConfig, SearchOptions, SearchRequest, UpsertResult, Value, VerifyOptions,
+    GetOptions, Index, IndexConfig, LogicalIndexId, Metric, Mutation, MutationOutcome,
+    PartitionKey, PayloadProjection, Predicate, Record, RuntimeConfig, SearchOptions,
+    SearchRequest, UpsertResult, Value, VerifyOptions,
 };
 use ktann::maintenance::merge::{self, Advance as MergeAdvance};
 use ktann::maintenance::split::{self, Advance as SplitAdvance, TargetExposure};
 use ktann::runtime::Runtime;
 use ktann::storage::LogicalRange;
 use ktann::storage::backend::HardLimits;
-use ktann::storage::keys::{LogicalKey, TreeKey};
+use ktann::storage::keys::TreeKey;
 use ktann::storage::topology::MergeStart;
 use ktann::storage::values::PartitionState;
 
@@ -61,7 +61,6 @@ const CORPUS_FILES: &[&str] = &[
     "fanout",
     "faults",
     "filtering",
-    "local_hnsw",
     "maintenance_hints",
     "merge_steps",
     "search",
@@ -82,7 +81,6 @@ kddt_test!(crud);
 kddt_test!(fanout);
 kddt_test!(faults);
 kddt_test!(filtering);
-kddt_test!(local_hnsw);
 kddt_test!(maintenance_hints);
 kddt_test!(merge_steps);
 kddt_test!(search);
@@ -272,9 +270,6 @@ impl Harness {
                 "leaf-max",
                 "internal-min",
                 "internal-max",
-                "local-graph",
-                "graph-m",
-                "graph-ef",
                 "workers",
             ],
             &[],
@@ -320,9 +315,6 @@ impl Harness {
                 "leaf-max",
                 "internal-min",
                 "internal-max",
-                "local-graph",
-                "graph-m",
-                "graph-ef",
                 "dataset",
                 "seed",
                 "tree",
@@ -719,8 +711,6 @@ impl Harness {
                 "k",
                 "vector",
                 "where",
-                "routing",
-                "ef-search",
                 "beam-size",
                 "scanned-tree-keys",
                 "visited-partitions",
@@ -864,11 +854,6 @@ impl Harness {
             report.topology.partitions,
             report.topology.max_level.unwrap_or(0),
         );
-        if self.index().config().local_graph().is_some() {
-            let graphs =
-                count_persisted_graphs(self.backend(), self.index().logical_index_id()).await;
-            line.push_str(&format!(" graphs={graphs}"));
-        }
         if directive.flag("hints") {
             let hints =
                 maintenance_hint_count(self.backend(), self.index().logical_index_id()).await;
@@ -1259,15 +1244,6 @@ fn parse_index_config(directive: &Directive) -> ktann::api::Result<IndexConfig> 
         other => panic!("unknown metric `{other}` at line {}", directive.line),
     };
     let mut config = IndexConfig::new(dimension, metric)?;
-    match directive.arg("local-graph").unwrap_or("off") {
-        "off" => config = config.without_local_graph(),
-        "on" => {
-            let m = u32::try_from(directive.arg_usize("graph-m", 4)).expect("graph-m u32");
-            let ef = u32::try_from(directive.arg_usize("graph-ef", 32)).expect("graph-ef u32");
-            config = config.with_local_graph(LocalGraphConfig::new(m, ef, [9; 32])?);
-        }
-        other => panic!("unknown local-graph `{other}` at line {}", directive.line),
-    }
 
     let fields = parse_fields(directive)?;
     if !fields.is_empty() {
@@ -1594,21 +1570,6 @@ fn build_search_options(directive: &Directive) -> ktann::api::Result<SearchOptio
     let beam = u32::try_from(directive.arg_usize("beam-size", TEST_DEFAULT_LEAF_BEAM as usize))
         .expect("beam-size u32");
     let mut options = SearchOptions::default().with_leaf_beam_size(beam)?;
-    if let Some(routing) = directive.arg("routing") {
-        match routing {
-            "auto" => {}
-            "exact" => options = options.with_routing_mode(RoutingMode::Exact),
-            "hnsw" => options = options.with_routing_mode(RoutingMode::PartitionLocalHnsw),
-            other => panic!(
-                "line {}: unknown routing `{other}` (use auto, exact, or hnsw)",
-                directive.line
-            ),
-        }
-    }
-    if let Some(ef) = directive.arg("ef-search") {
-        let val: usize = ef.parse().expect("ef-search");
-        options = options.with_ef_search(val)?;
-    }
     if let Some(value) = directive.arg("scanned-tree-keys") {
         options = options.with_scanned_tree_keys(value.parse().expect("scanned-tree-keys"))?;
     }
@@ -1708,17 +1669,6 @@ async fn maintenance_hint_count(backend: &MemoryBackend, index_id: LogicalIndexI
         .await
         .expect("scan maintenance hints")
         .len()
-}
-
-async fn count_persisted_graphs(backend: &MemoryBackend, index_id: LogicalIndexId) -> usize {
-    let manifest = support::read_manifest(backend, index_id).await;
-    let mut txn = support::builders::read_txn(backend, &manifest).await;
-    support::audit::scan_all(&mut txn, &LogicalRange::index(&manifest))
-        .await
-        .expect("scan index")
-        .into_iter()
-        .filter(|item| matches!(item.key(), LogicalKey::GraphDescriptor { .. }))
-        .count()
 }
 
 async fn wait_for_settled(index: &Index<MemoryBackend>, backend: &MemoryBackend, expected: u32) {

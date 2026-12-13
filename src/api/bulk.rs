@@ -216,7 +216,6 @@ pub struct BulkWorkerOptions {
     pub(crate) workspace: Option<PathBuf>,
     pub(crate) parallelism: usize,
     pub(crate) memory_bytes: usize,
-    pub(crate) graph_memory_bytes: usize,
     pub(crate) scratch_bytes: u64,
     pub(crate) max_txn_mutations: usize,
     pub(crate) max_txn_bytes: usize,
@@ -239,7 +238,6 @@ impl BulkWorkerOptions {
             workspace: None,
             parallelism,
             memory_bytes: 512 * 1024 * 1024,
-            graph_memory_bytes: 256 * 1024 * 1024,
             scratch_bytes: 64 * 1024 * 1024 * 1024,
             max_txn_mutations: DEFAULT_MAX_TXN_MUTATIONS,
             max_txn_bytes: DEFAULT_MAX_TXN_BYTES,
@@ -268,13 +266,6 @@ impl BulkWorkerOptions {
         Ok(self)
     }
 
-    /// Sets the worker-wide concurrent working memory ceiling in bytes for local HNSW builds.
-    pub fn with_graph_memory_bytes(mut self, graph_memory_bytes: usize) -> Result<Self> {
-        self.graph_memory_bytes = graph_memory_bytes;
-        self.validate_bounds()?;
-        Ok(self)
-    }
-
     /// Sets the workspace scratch-file ceiling in bytes.
     pub fn with_scratch_bytes(mut self, scratch_bytes: u64) -> Result<Self> {
         self.scratch_bytes = scratch_bytes;
@@ -293,7 +284,6 @@ impl BulkWorkerOptions {
     fn validate_bounds(&self) -> Result<()> {
         if !(1..=256).contains(&self.parallelism)
             || self.memory_bytes == 0
-            || self.graph_memory_bytes == 0
             || self.scratch_bytes == 0
             || self.max_txn_mutations < 2
             || self.max_txn_bytes == 0
@@ -327,12 +317,6 @@ impl BulkWorkerOptions {
     #[must_use]
     pub const fn memory_bytes(&self) -> usize {
         self.memory_bytes
-    }
-
-    /// Returns the worker-wide graph construction memory ceiling in bytes.
-    #[must_use]
-    pub const fn graph_memory_bytes(&self) -> usize {
-        self.graph_memory_bytes
     }
 
     /// Returns the workspace scratch-file ceiling in bytes.

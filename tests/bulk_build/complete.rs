@@ -6,8 +6,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use bytes::Bytes;
 use ktann::api::{
-    BulkBuildStatus, BulkWorkerOptions, ErrorKind, GetOptions, LocalGraphConfig, Metric, Mutation,
-    PayloadProjection, Record, Result, RuntimeConfig, SearchRequest,
+    BulkBuildStatus, BulkWorkerOptions, ErrorKind, GetOptions, Metric, Mutation, PayloadProjection,
+    Record, Result, RuntimeConfig, SearchRequest,
 };
 use ktann::runtime::Runtime;
 use ktann::storage::backend::{
@@ -150,10 +150,6 @@ async fn build_publish_reopen_and_online_mutations_are_complete() {
             .await
             .unwrap();
         assert_eq!(index.logical_index_id(), id);
-        assert_eq!(
-            index.config().local_graph(),
-            Some(LocalGraphConfig::default())
-        );
         let reopened = rt.open_index("bulk").await.unwrap();
         assert_eq!(reopened.logical_index_id(), id);
         let hits = reopened

@@ -91,10 +91,6 @@ pub(crate) async fn mutate<B: Backend>(
     let kernel = handle_manifest.vector_kernel()?;
     let prepared = prepare_all(handle_manifest, kernel, mutations)?;
     let write_beam_size = context.write_beam_size();
-    let routing_control = handle_manifest
-        .config()
-        .local_graph()
-        .map(|_| context.write_routing_control());
     let cache = context.partition_cache();
     let root_hints = context.root_hints_arc();
     let backend = context.backend();
@@ -114,7 +110,6 @@ pub(crate) async fn mutate<B: Backend>(
                 write_beam_size,
                 &cache,
                 &root_hints,
-                routing_control.as_ref(),
             ))
         },
     )
@@ -207,10 +202,6 @@ struct HoistedLocations {
 type LoadedLeafCenters = Vec<(TreeKey, PartitionKey, Arc<LeafCenter>)>;
 
 /// Applies every mutation in input order inside the attempt transaction.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "foreground mutation attempt binds transaction, kernel, request slice, prepared records, beam, cache, root hints, and graph control"
-)]
 async fn apply_all<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
     kernel: &VectorKernel,
@@ -219,7 +210,6 @@ async fn apply_all<T: WriteTxn>(
     write_beam_size: u32,
     cache: &crate::search::cache::PartitionCache,
     root_hints: &crate::runtime::root_hints::RootHintCache,
-    control: Option<&crate::runtime::routing_graph::RoutingExecution<'_>>,
 ) -> Result<writes::StepControl<(MutationReport, LoadedLeafCenters)>> {
     debug_assert_eq!(mutations.len(), prepared.len());
     let manifest = txn.require_manifest()?;
@@ -234,22 +224,13 @@ async fn apply_all<T: WriteTxn>(
     // Grouped tree descent per distinct Tree Key (without issuing a separate
     // per-tree validation RTT yet).
     let routing_timer = metrics::mutation_stage_started(MutationStage::Routing);
-    let (routed_groups, targets) = match route_all(
-        txn,
-        kernel,
-        prepared,
-        write_beam_size,
-        cache,
-        root_hints,
-        control,
-    )
-    .await?
-    {
-        RouteAll::Routed { groups, targets } => (groups, targets),
-        // Routing queued no writes (except possibly lazy tree creation which
-        // rolls back with the attempt); retry under the shared bounded policy.
-        RouteAll::NoReadyMergeTarget => return Ok(writes::StepControl::Retry),
-    };
+    let (routed_groups, targets) =
+        match route_all(txn, kernel, prepared, write_beam_size, cache, root_hints).await? {
+            RouteAll::Routed { groups, targets } => (groups, targets),
+            // Routing queued no writes (except possibly lazy tree creation which
+            // rolls back with the attempt); retry under the shared bounded policy.
+            RouteAll::NoReadyMergeTarget => return Ok(writes::StepControl::Retry),
+        };
     drop(routing_timer);
 
     // One combined snapshot read of ALL remaining uncached route validation and
@@ -450,7 +431,6 @@ async fn route_all<'a, T: WriteTxn>(
     write_beam_size: u32,
     cache: &crate::search::cache::PartitionCache,
     root_hints: &crate::runtime::root_hints::RootHintCache,
-    control: Option<&crate::runtime::routing_graph::RoutingExecution<'_>>,
 ) -> Result<RouteAll<'a>> {
     let mut targets: Vec<Option<RecordLocation>> = vec![None; prepared.len()];
     let mut group_index: BTreeMap<&[u8], usize> = BTreeMap::new();
@@ -512,7 +492,6 @@ async fn route_all<'a, T: WriteTxn>(
             write_beam_size,
             hint,
             cache,
-            control,
         )
         .await
         .map_err(|error| error.at_position(group.first_position))?;

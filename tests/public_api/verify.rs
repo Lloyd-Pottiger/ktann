@@ -50,7 +50,6 @@ fn config() -> IndexConfig {
 fn config_with(dimension: usize, partition_entries: Option<(u32, u32)>) -> IndexConfig {
     let config = IndexConfig::new(dimension, Metric::L2)
         .expect("valid config")
-        .without_local_graph()
         .with_fields(vec![
             FieldSchema::new("bucket", DataType::I64).expect("valid field"),
             FieldSchema::new("score", DataType::I64)
@@ -697,9 +696,6 @@ async fn duplicate_incoming_child_reference_is_membership() {
                 1,
                 parent_hint,
                 PartitionTransition::Ready,
-                u64::from(count),
-                0,
-                0,
                 digest.to_be_bytes(),
             )
             .expect("header"),
@@ -1236,7 +1232,6 @@ async fn schemas_omit_synopses_and_reject_retired_synopsis_subkind_keys() {
             "pure-vector",
             IndexConfig::new(1, Metric::L2)
                 .unwrap()
-                .without_local_graph()
                 .with_leaf_partition_entries(2, 4)
                 .and_then(|c| c.with_internal_partition_entries(1, 2))
                 .unwrap(),
@@ -1249,7 +1244,6 @@ async fn schemas_omit_synopses_and_reject_retired_synopsis_subkind_keys() {
             "tree-key-only",
             IndexConfig::new(1, Metric::L2)
                 .unwrap()
-                .without_local_graph()
                 .with_fields(vec![FieldSchema::new("tenant", DataType::I64).unwrap()])
                 .unwrap()
                 .with_tree_key_fields(vec![FieldId(0)])
@@ -1270,7 +1264,6 @@ async fn schemas_omit_synopses_and_reject_retired_synopsis_subkind_keys() {
             "with-leaf-fields",
             IndexConfig::new(1, Metric::L2)
                 .unwrap()
-                .without_local_graph()
                 .with_fields(vec![
                     FieldSchema::new("tenant", DataType::I64).unwrap(),
                     FieldSchema::new("label", DataType::String).unwrap(),
@@ -1440,7 +1433,6 @@ async fn schemas_omit_synopses_and_reject_retired_synopsis_subkind_keys() {
 async fn nullable_and_non_nullable_leaf_fields_search_and_verify_clean() {
     let cfg = IndexConfig::new(1, Metric::L2)
         .expect("config")
-        .without_local_graph()
         .with_fields(vec![
             FieldSchema::new("bucket", DataType::I64).expect("field"),
             FieldSchema::new("label", DataType::String)

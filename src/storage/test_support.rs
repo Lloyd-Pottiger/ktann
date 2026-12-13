@@ -94,8 +94,6 @@ pub(crate) struct MockReadTxn {
     record_keys: bool,
     scans_fail: bool,
     batch_gets_fail: bool,
-    scan_item_cap: Option<usize>,
-    fail_at_scan: Option<usize>,
 }
 
 impl MockReadTxn {
@@ -115,8 +113,6 @@ impl MockReadTxn {
             record_keys: false,
             scans_fail: false,
             batch_gets_fail: false,
-            scan_item_cap: None,
-            fail_at_scan: None,
         }
     }
 
@@ -135,18 +131,6 @@ impl MockReadTxn {
     /// Fails every batched get: the stage under test must not batch reads.
     pub(crate) fn with_failing_batch_gets(mut self) -> Self {
         self.batch_gets_fail = true;
-        self
-    }
-
-    /// Caps each scan page's item limit to force multi-page continuations.
-    pub(crate) fn with_scan_item_cap(mut self, cap: usize) -> Self {
-        self.scan_item_cap = Some(cap);
-        self
-    }
-
-    /// Returns `RetryableAbort` once `self.scans` reaches `at`.
-    pub(crate) fn with_fail_at_scan(mut self, at: Option<usize>) -> Self {
-        self.fail_at_scan = at;
         self
     }
 
@@ -186,15 +170,9 @@ impl ReadOps for MockReadTxn {
             .collect())
     }
 
-    async fn scan(&mut self, range: &KeyRange, mut limits: ScanLimits) -> Result<ScanPage> {
+    async fn scan(&mut self, range: &KeyRange, limits: ScanLimits) -> Result<ScanPage> {
         if self.scans_fail {
             return Err(Error::new(ErrorKind::Backend));
-        }
-        if self.fail_at_scan == Some(self.scans) {
-            return Err(Error::new(ErrorKind::RetryableAbort));
-        }
-        if let Some(cap) = self.scan_item_cap {
-            limits.item_limit = limits.item_limit.min(cap);
         }
         self.scans += 1;
         if self.record_keys {
@@ -217,15 +195,9 @@ impl ReadOps for MockReadTxn {
     async fn batch_scan(
         &mut self,
         ranges: &[KeyRange],
-        mut limits: ScanLimits,
+        limits: ScanLimits,
     ) -> Result<Vec<ScanPage>> {
         limits.validate()?;
-        if self.fail_at_scan.is_some_and(|at| self.scans >= at) {
-            return Err(Error::new(ErrorKind::RetryableAbort));
-        }
-        if let Some(cap) = self.scan_item_cap {
-            limits.item_limit = limits.item_limit.min(cap);
-        }
         self.batch_scan_sizes.push(ranges.len());
         let mut pages = Vec::with_capacity(ranges.len());
         for range in ranges {

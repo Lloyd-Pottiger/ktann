@@ -98,11 +98,6 @@ impl CentroidQuery {
         self
     }
 
-    /// Returns the vector dimension.
-    pub(crate) fn dimension(&self) -> usize {
-        self.code.dimension()
-    }
-
     /// Heap bytes owned by this query.
     pub(crate) fn heap_bytes(&self) -> usize {
         self.code.heap_bytes()
@@ -156,41 +151,6 @@ impl fmt::Debug for CentroidQuery {
     }
 }
 
-/// Code-to-code distances with the dot kernel detected once, for Local HNSW
-/// construction over a body's centroid codes.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct CodeDistance(CodeDot);
-
-impl CodeDistance {
-    /// Detects the dot kernel for this host.
-    pub(crate) fn detect() -> Self {
-        Self(CodeDot::detect())
-    }
-
-    /// Distance between two centroid codes of one dimension, with the same
-    /// metric convention as [`CentroidQuery::distance`] (both norms exact).
-    #[inline(always)]
-    pub(crate) fn distance(self, l2: bool, left: CodeRef<'_>, right: CodeRef<'_>) -> f64 {
-        let dot = scaled_dot(self.0, left, right);
-        finish(l2, left.norm_sq(), dot, right.norm_sq())
-    }
-}
-
-/// `<l̂, r̂> = t_l * t_r * sum(l_i r_i)` from the exact integer dot.
-#[inline(always)]
-fn scaled_dot(kernel: CodeDot, left: CodeRef<'_>, right: CodeRef<'_>) -> f64 {
-    f64::from(left.scale) * f64::from(right.scale) * f64::from(kernel.dot(left.codes, right.codes))
-}
-
-#[inline(always)]
-fn finish(l2: bool, left_norm_sq: f64, dot: f64, right_norm_sq: f64) -> f64 {
-    if l2 {
-        (left_norm_sq - 2.0 * dot + right_norm_sq).max(0.0)
-    } else {
-        -dot
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -239,11 +199,6 @@ mod tests {
                     .sum();
                 let left_sum: i32 = l.iter().map(|&v| i32::from(v)).sum();
                 for kernel in CodeDot::supported() {
-                    assert_eq!(
-                        kernel.dot(l, r),
-                        expected,
-                        "{kernel:?} dimension={dimension}"
-                    );
                     assert_eq!(
                         kernel.dot_with_left_sum(l, left_sum, r),
                         expected,
@@ -295,19 +250,6 @@ mod tests {
             assert!(
                 (want - exact).abs() <= bound + 1e-9,
                 "l2={l2} {want} vs {exact}"
-            );
-        }
-        // Code-to-code distances are symmetric.
-        let other = CentroidCode::quantize(&vector(13, dimension)).unwrap();
-        let codes = CodeDistance::detect();
-        for l2 in [false, true] {
-            assert_eq!(
-                codes
-                    .distance(l2, centroid.code_ref(), other.code_ref())
-                    .to_bits(),
-                codes
-                    .distance(l2, other.code_ref(), centroid.code_ref())
-                    .to_bits()
             );
         }
     }

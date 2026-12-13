@@ -984,7 +984,6 @@ pub(crate) fn bulk_build_settings(
         ("refinement_rounds", json!(options.refinement_rounds())),
         ("parallelism", json!(worker.parallelism())),
         ("worker_memory_bytes", json!(worker.memory_bytes())),
-        ("graph_memory_bytes", json!(worker.graph_memory_bytes())),
         ("scratch_bytes", json!(worker.scratch_bytes())),
         ("load_max_mutations", json!(worker.max_txn_mutations())),
         ("load_max_bytes", json!(worker.max_txn_bytes())),
@@ -1064,20 +1063,8 @@ mod tests {
 /// Work observed in the timed routing interval; zero means no work was recorded.
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct RoutingMeasurements {
-    /// Native search expansion actually used, bounded by local beam and node count.
-    pub effective_ef: Distribution,
-    /// Complete local graph bodies restored during this interval.
-    pub graph_loads: u64,
-    /// Encoded graph bytes consumed on misses (can count the same graph repeatedly).
-    pub graph_encoded_bytes: u64,
-    /// Accounted complete decoded body bytes restored, including repeated misses.
-    pub graph_decoded_bytes: u64,
-    /// Restore CPU-task elapsed milliseconds, excluding backend reads.
-    pub restore_ms: Distribution,
-    /// Distances evaluated by exact or graph routing, excluding leaf work.
+    /// Distances evaluated by exact internal routing, excluding leaf work.
     pub distances: u64,
-    /// Native graph expansion iterations.
-    pub graph_visits: u64,
     /// Complete internal partitions consumed, grouped by actual tree level.
     pub parent_visits_by_level: BTreeMap<String, u64>,
     /// Candidates presented to the per-tree/level beam container.

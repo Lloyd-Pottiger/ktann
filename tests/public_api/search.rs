@@ -479,18 +479,8 @@ async fn a_draining_root_split_stays_searchable_with_exact_membership() {
             iid,
             &key,
             pk(10),
-            PartitionHeader::new_internal(
-                2,
-                3,
-                1,
-                None,
-                PartitionTransition::Ready,
-                3,
-                0,
-                0,
-                root_digest,
-            )
-            .expect("root header"),
+            PartitionHeader::new_internal(2, 3, 1, None, PartitionTransition::Ready, root_digest)
+                .expect("root header"),
         ),
         edge(pk(1), 0.0),
         edge(pk(2), 1.0),
@@ -857,18 +847,8 @@ async fn a_duplicate_record_id_across_partitions_fails_closed() {
             iid,
             &key,
             pk(10),
-            PartitionHeader::new_internal(
-                2,
-                3,
-                1,
-                None,
-                PartitionTransition::Ready,
-                3,
-                0,
-                0,
-                root_digest,
-            )
-            .expect("root header"),
+            PartitionHeader::new_internal(2, 3, 1, None, PartitionTransition::Ready, root_digest)
+                .expect("root header"),
         ),
         edge(pk(1), 0.0),
         edge(pk(2), 1.0),
@@ -1223,7 +1203,6 @@ async fn receiving_split_leaf_serves_drained_and_foreground_entries_without_stal
         .create_index(
             "receiving-split-search",
             config()
-                .without_local_graph()
                 .with_leaf_partition_entries(1, 2)
                 .unwrap()
                 .with_internal_partition_entries(1, 2)
@@ -1250,11 +1229,7 @@ async fn receiving_split_leaf_serves_drained_and_foreground_entries_without_stal
     // and insert a foreground record, each advancing the target's Leaf Counter.
     // Every search must reflect both unfiltered and filtered results without
     // stale cache hits.
-    let exact = || {
-        search_request(10).with_options(
-            SearchOptions::default().with_routing_mode(ktann::api::RoutingMode::Exact),
-        )
-    };
+    let exact = || search_request(10);
     let initial = index.search(exact()).await.expect("initial");
     assert_eq!(initial.hits.len(), 4);
 
@@ -1568,9 +1543,7 @@ async fn cross_field_tree_key_disjunction_and_negated_or_match_oracle() {
 async fn zero_tree_key_startup_batches_reads_and_fails_closed_when_dropped() {
     let backend = shared_backend(TestConfig::default());
     let runtime = make_runtime(backend.clone());
-    let cfg = IndexConfig::new(2, Metric::L2)
-        .expect("valid config")
-        .without_local_graph();
+    let cfg = IndexConfig::new(2, Metric::L2).expect("valid config");
     let index = runtime
         .create_index("zero-tk-startup", cfg)
         .await
@@ -1625,7 +1598,6 @@ async fn leaf_body_preserves_non_tree_key_fields_across_cold_and_warm_cache() {
     let runtime = make_runtime(backend.clone());
     let cfg = IndexConfig::new(2, Metric::L2)
         .expect("config")
-        .without_local_graph()
         .with_fields(vec![
             FieldSchema::new("tenant", DataType::I64).expect("tenant"),
             FieldSchema::new("note", DataType::String)
@@ -1805,9 +1777,7 @@ async fn warm_record_cache_skips_kv_record_reads_and_invalidates_on_mutations() 
     //    upsert invalidation, delete invalidation, and zero-capacity bypass.
     let backend = shared_backend(TestConfig::default());
     let runtime = make_runtime(backend.clone());
-    let cfg = IndexConfig::new(2, Metric::L2)
-        .expect("config")
-        .without_local_graph();
+    let cfg = IndexConfig::new(2, Metric::L2).expect("config");
     let index = runtime
         .create_index("record-cache-ready", cfg.clone())
         .await
@@ -2091,18 +2061,8 @@ async fn split_transition_leaves_serve_reranking_from_the_record_cache() {
         iid,
         &key,
         pk(10),
-        PartitionHeader::new_internal(
-            2,
-            3,
-            1,
-            None,
-            PartitionTransition::Ready,
-            3,
-            0,
-            0,
-            root_digest,
-        )
-        .expect("root header"),
+        PartitionHeader::new_internal(2, 3, 1, None, PartitionTransition::Ready, root_digest)
+            .expect("root header"),
     ) {
         mutations.put(entry_key, value).expect("root header");
     }
@@ -2190,9 +2150,7 @@ async fn corrupt_vector_record_fails_closed_and_is_never_cached() {
     let index = runtime
         .create_index(
             "corrupt-record-cache",
-            IndexConfig::new(2, Metric::L2)
-                .expect("config")
-                .without_local_graph(),
+            IndexConfig::new(2, Metric::L2).expect("config"),
         )
         .await
         .expect("create");
@@ -2357,7 +2315,6 @@ async fn stale_root_hint_recovers_on_reads_and_writes_and_returns_to_steady_stat
     let backend = shared_backend(TestConfig::default());
     let cfg = IndexConfig::new(2, Metric::L2)
         .expect("config")
-        .without_local_graph()
         .with_fields(vec![
             FieldSchema::new("bucket", DataType::I64).expect("field"),
         ])
@@ -2617,8 +2574,7 @@ async fn cold_leaf_search_pipelines_counter_and_body_in_one_rtt_with_warm_parity
     let cfg = IndexConfig::new(2, Metric::L2)
         .expect("config")
         .with_leaf_partition_entries(2, 4)
-        .expect("leaf thresholds")
-        .without_local_graph();
+        .expect("leaf thresholds");
     let index = runtime
         .create_index("cold-leaf-1rtt", cfg)
         .await

@@ -1,6 +1,6 @@
 //! Contiguous Structure-of-Arrays internal partition projections and decoded
-//! [`CachedBody`] wrappers shared by [`super::PartitionCache`], lockstep body
-//! loaders, and local HNSW routing.
+//! [`CachedBody`] wrappers shared by [`super::PartitionCache`] and lockstep
+//! body loaders.
 
 use std::sync::Arc;
 
@@ -11,7 +11,7 @@ use crate::search::rabitq::CodeRef;
 #[cfg(test)]
 use crate::storage::values::ChildEntry;
 use crate::storage::values::{
-    CHILD_DELTA_WINDOW, PartitionCentroid, PartitionHeader, ValueCodec, child_code_digest_u128,
+    CHILD_DELTA_WINDOW, PartitionHeader, ValueCodec, child_code_digest_u128,
     child_entry_digest_from_raw,
 };
 
@@ -100,20 +100,6 @@ impl SoaBuffers {
 }
 
 impl InternalBody {
-    /// Creates an empty SoA internal body with zero heap allocations.
-    #[must_use]
-    pub(crate) fn empty(dimension: usize) -> Self {
-        Self {
-            dimension,
-            keys: Box::new([]),
-            codes: Box::new([]),
-            scales: Box::new([]),
-            code_norms: Box::new([]),
-            dispersions: Box::new([]),
-            child_digest: [0; 16],
-        }
-    }
-
     /// Validates dimension and strictly ascending child Partition Keys,
     /// converting `(child, ChildEntry)` pairs into contiguous SoA storage.
     #[cfg(test)]
@@ -122,51 +108,22 @@ impl InternalBody {
         dimension: usize,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<Self> {
-        Self::try_from_model_iter(
-            entries.len(),
-            dimension,
-            entries.iter().map(|(child, entry)| (*child, entry.model())),
-            check,
-        )
-    }
-
-    /// Validates dimension and strictly ascending child Partition Keys,
-    /// converting `(PartitionKey, PartitionCentroid)` pairs directly into
-    /// contiguous SoA storage without materializing `Vec<ChildEntry>`.
-    pub(crate) fn try_from_centroids(
-        entries: &[(PartitionKey, PartitionCentroid)],
-        dimension: usize,
-        check: &dyn Fn() -> Result<()>,
-    ) -> Result<Self> {
-        Self::try_from_model_iter(
-            entries.len(),
-            dimension,
-            entries.iter().map(|(child, model)| (*child, model)),
-            check,
-        )
-    }
-
-    fn try_from_model_iter<'a>(
-        count: usize,
-        dimension: usize,
-        entries: impl Iterator<Item = (PartitionKey, &'a PartitionCentroid)>,
-        check: &dyn Fn() -> Result<()>,
-    ) -> Result<Self> {
         check()?;
-        let mut buffers = SoaBuffers::try_with_capacity(count, dimension)?;
+        let mut buffers = SoaBuffers::try_with_capacity(entries.len(), dimension)?;
         let mut digest = 0_u128;
-        for (index, (child, model)) in entries.enumerate() {
+        for (index, (child, entry)) in entries.iter().enumerate() {
+            let model = entry.model();
             if index % 64 == 0 {
                 check()?;
             }
-            if buffers.keys.last().is_some_and(|&prev| prev >= child)
+            if buffers.keys.last().is_some_and(|&prev| prev >= *child)
                 || model.dimension() != dimension
             {
                 return Err(Error::invalid_argument());
             }
             let code = model.code().code_ref();
-            digest = digest.wrapping_add(child_code_digest_u128(child, code, model.dispersion()));
-            buffers.push(child, code, model.dispersion());
+            digest = digest.wrapping_add(child_code_digest_u128(*child, code, model.dispersion()));
+            buffers.push(*child, code, model.dispersion());
         }
         Ok(buffers.finish(dimension, digest.to_be_bytes()))
     }
@@ -436,17 +393,6 @@ impl InternalBodyBuilder {
         }
     }
 
-    /// Reserves exact SoA buffers for an already-admitted child count so
-    /// multi-page cold graph loads avoid code reallocations and shrink
-    /// copies in [`Self::finish`].
-    pub(crate) fn try_with_exact_capacity(dimension: usize, exact_items: usize) -> Result<Self> {
-        Ok(Self {
-            dimension,
-            buffers: SoaBuffers::try_with_capacity(exact_items, dimension)?,
-            digest_sum: 0,
-        })
-    }
-
     pub(crate) fn push_raw_page(
         &mut self,
         prefix: &[u8],
@@ -495,8 +441,6 @@ pub(crate) enum BodyEntries {
     Leaf { body: LeafBody },
     /// Shared contiguous SoA Child Entries of an internal partition at `level`.
     Internal { level: u32, body: Arc<InternalBody> },
-    /// A complete internal graph body; graph and projections have one owner.
-    InternalGraph(Box<crate::search::local_hnsw::body::InternalGraphBody>),
 }
 
 /// One immutable decoded partition body with its validation epoch.
@@ -538,19 +482,6 @@ impl CachedBody {
         }
     }
 
-    /// Wraps an [`crate::search::local_hnsw::body::InternalGraphBody`] into a cached entry.
-    pub(crate) fn from_internal_graph_body(
-        graph: crate::search::local_hnsw::body::InternalGraphBody,
-    ) -> Self {
-        let epoch = graph.cache_epoch();
-        let bytes = (size_of::<Self>() as u64).saturating_add(graph.heap_bytes() as u64);
-        Self {
-            epoch,
-            bytes,
-            entries: BodyEntries::InternalGraph(Box::new(graph)),
-        }
-    }
-
     /// Wraps a complete, count-validated compact SoA leaf body.
     pub(crate) fn from_leaf_body(epoch: u64, body: LeafBody) -> Self {
         let bytes = (size_of::<Self>() as u64).saturating_add(body.heap_bytes());
@@ -572,7 +503,6 @@ impl CachedBody {
     pub(crate) fn internal_level(&self) -> Option<u32> {
         match &self.entries {
             BodyEntries::Internal { level, .. } => Some(*level),
-            BodyEntries::InternalGraph(graph) => Some(graph.level()),
             BodyEntries::Leaf { .. } => None,
         }
     }
@@ -581,7 +511,6 @@ impl CachedBody {
     /// live membership (`level`, `cache_epoch`, `entry_count`, `child_digest`).
     #[must_use]
     pub(crate) fn matches_internal_header(&self, header: PartitionHeader) -> bool {
-        // A graph body's own `cache_epoch` is this entry's epoch by construction.
         if self.epoch != header.cache_epoch() {
             return false;
         }
@@ -590,11 +519,6 @@ impl CachedBody {
                 *level == header.level()
                     && body.len() == header.entry_count() as usize
                     && body.child_digest() == header.child_digest()
-            }
-            BodyEntries::InternalGraph(graph) => {
-                graph.level() == header.level()
-                    && graph.live_len() == header.entry_count() as usize
-                    && graph.child_digest() == header.child_digest()
             }
             BodyEntries::Leaf { .. } => false,
         }
@@ -610,130 +534,29 @@ impl CachedBody {
             && self.internal_level() == Some(header.level())
     }
 
-    /// Returns a contiguous `Arc<InternalBody>` of all live children, zero-copy
-    /// for plain `Internal` and clean `InternalGraph` entries and compacting
-    /// overlaid `InternalGraph` entries on demand.
+    /// Returns the contiguous `Arc<InternalBody>` of all live children.
     pub(crate) fn compact_internal_body(&self) -> Result<Arc<InternalBody>> {
         match &self.entries {
             BodyEntries::Internal { body, .. } => Ok(Arc::clone(body)),
-            BodyEntries::InternalGraph(graph) => match graph.clean_anchor() {
-                Some(anchor) => Ok(anchor),
-                None => Ok(Arc::new(graph.compact_internal_body()?)),
-            },
             BodyEntries::Leaf { .. } => Err(Error::new(ErrorKind::Corruption)),
         }
     }
 
-    /// Returns a validated live-child view: contiguous SoA storage for plain
-    /// `Internal` bodies and clean `InternalGraph` anchors (enabling tiled SIMD
-    /// batch scoring), or a zero-allocation iterator for overlaid graph bodies.
-    pub(crate) fn internal_live_view(
+    /// Returns the validated contiguous [`InternalBody`] matching `header` and
+    /// `dimension`, failing closed with `Corruption` on mismatch.
+    pub(crate) fn internal_body(
         &self,
         header: PartitionHeader,
         dimension: usize,
-    ) -> Result<InternalLiveView<'_>> {
+    ) -> Result<&InternalBody> {
         if !self.matches_internal_header(header) {
             return Err(Error::new(ErrorKind::Corruption));
         }
         match &self.entries {
-            BodyEntries::Internal { body, .. } => {
-                if body.dimension() != dimension {
-                    return Err(Error::new(ErrorKind::Corruption));
-                }
-                Ok(InternalLiveView::Contiguous(body))
+            BodyEntries::Internal { body, .. } if body.dimension() == dimension => Ok(body),
+            BodyEntries::Internal { .. } | BodyEntries::Leaf { .. } => {
+                Err(Error::new(ErrorKind::Corruption))
             }
-            BodyEntries::InternalGraph(graph) => {
-                if graph.dimension() != dimension {
-                    return Err(Error::new(ErrorKind::Corruption));
-                }
-                match graph.clean_anchor_ref() {
-                    Some(anchor) => Ok(InternalLiveView::Contiguous(anchor)),
-                    None => Ok(InternalLiveView::Iter {
-                        len: graph.live_len(),
-                        iter: graph.live_children(),
-                    }),
-                }
-            }
-            BodyEntries::Leaf { .. } => Err(Error::new(ErrorKind::Corruption)),
-        }
-    }
-
-    /// Returns a zero-allocation iterator over every live child
-    /// `(PartitionKey, centroid, dispersion)` in strictly ascending
-    /// `PartitionKey` order after validating `header` and `dimension`.
-    pub(crate) fn internal_live_iter(
-        &self,
-        header: PartitionHeader,
-        dimension: usize,
-    ) -> Result<(usize, InternalLiveIter<'_>)> {
-        if !self.matches_internal_header(header) {
-            return Err(Error::new(ErrorKind::Corruption));
-        }
-        match &self.entries {
-            BodyEntries::Internal { body, .. } => {
-                if body.dimension() != dimension {
-                    return Err(Error::new(ErrorKind::Corruption));
-                }
-                Ok((body.len(), InternalLiveIter::Flat { body, idx: 0 }))
-            }
-            BodyEntries::InternalGraph(graph) => {
-                if graph.dimension() != dimension {
-                    return Err(Error::new(ErrorKind::Corruption));
-                }
-                Ok((
-                    graph.live_len(),
-                    InternalLiveIter::Graph(graph.live_children()),
-                ))
-            }
-            BodyEntries::Leaf { .. } => Err(Error::new(ErrorKind::Corruption)),
-        }
-    }
-}
-
-/// Live-child view of a validated cached internal body: contiguous SoA storage
-/// whenever un-overlaid, or a zero-allocation merge iterator when a cached
-/// `InternalGraphBody` carries tombstones or overlay additions.
-pub(crate) enum InternalLiveView<'a> {
-    Contiguous(&'a InternalBody),
-    Iter {
-        len: usize,
-        iter: crate::search::local_hnsw::body::LiveChildIter<'a>,
-    },
-}
-
-impl InternalLiveView<'_> {
-    /// Returns the exact count of live children in this view.
-    #[must_use]
-    pub(crate) fn len(&self) -> usize {
-        match self {
-            Self::Contiguous(body) => body.len(),
-            Self::Iter { len, .. } => *len,
-        }
-    }
-}
-
-/// Zero-allocation iterator over all live children of a cached internal body
-/// (`Internal` or `InternalGraph`) in strictly ascending `PartitionKey` order.
-pub(crate) enum InternalLiveIter<'a> {
-    Flat { body: &'a InternalBody, idx: usize },
-    Graph(crate::search::local_hnsw::body::LiveChildIter<'a>),
-}
-
-impl<'a> Iterator for InternalLiveIter<'a> {
-    type Item = (PartitionKey, CodeRef<'a>, f64);
-
-    #[inline]
-    fn next(&mut self) -> Option<Self::Item> {
-        match self {
-            Self::Flat { body, idx } => {
-                let i = *idx;
-                if i >= body.len() {
-                    return None;
-                }
-                *idx = i + 1;
-                Some((body.keys()[i], body.centroid(i), body.dispersion(i)))
-            }
-            Self::Graph(iter) => iter.next(),
         }
     }
 }

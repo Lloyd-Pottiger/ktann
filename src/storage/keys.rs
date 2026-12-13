@@ -40,11 +40,9 @@
 //!   LSM levels.
 //! - `0x03` `TreeManifest`: ends with the canonical Tree Key.
 //! - `0x04` `Partition`: canonical Tree Key, big-endian Partition Key, subkind
-//!   byte (`Header`, `LeafCenter`, `LeafEntry`, `ChildEntry`,
-//!   `GraphDescriptor`, `GraphChunk`, `ChildDelta`),
-//!   and — only for `LeafEntry`, `ChildEntry`, `GraphChunk`, and `ChildDelta`
-//!   — a terminal Record ID, child Partition Key, chunk ordinal, or cache
-//!   epoch.
+//!   byte (`Header`, `LeafCenter`, `LeafEntry`, `ChildEntry`, `ChildDelta`),
+//!   and — only for `LeafEntry`, `ChildEntry`, and `ChildDelta`
+//!   — a terminal Record ID, child Partition Key, or cache epoch.
 //! - `0x05` `BuildState`: Bulk Build request identity, claimed epoch, writer
 //!   fence, Unit Plan binding, and failure state.
 //! - `0x06` `PartitionKeyAllocator`: index-scoped monotonic Partition Key
@@ -118,9 +116,8 @@ const SUB_HEADER: u8 = 0x00;
 const SUB_LEAF_CENTER: u8 = 0x03;
 const SUB_LEAF_ENTRY: u8 = 0x04;
 const SUB_CHILD_ENTRY: u8 = 0x05;
-const SUB_GRAPH_DESCRIPTOR: u8 = 0x06;
-const SUB_GRAPH_CHUNK: u8 = 0x07;
-// Subkind `0x08` (legacy transient `Centroid`) is removed and rejected fail-closed.
+// Subkinds `0x06` (`GraphDescriptor`), `0x07` (`GraphChunk`), and `0x08`
+// (`Centroid`) are retired and rejected fail-closed.
 const SUB_CHILD_DELTA: u8 = 0x0A;
 
 /// A storage-corruption error for a malformed or noncanonical decoded key.
@@ -212,26 +209,6 @@ pub enum LogicalKey {
         /// The raw Record ID.
         id: Bytes,
     },
-    /// Integrity metadata of a partition-local graph.
-    GraphDescriptor {
-        /// The owning Logical Index ID.
-        index: LogicalIndexId,
-        /// The canonical Tree Key.
-        tree_key: TreeKey,
-        /// The owning internal Partition Key.
-        partition: PartitionKey,
-    },
-    /// One format-sized topology chunk.
-    GraphChunk {
-        /// The owning Logical Index ID.
-        index: LogicalIndexId,
-        /// The canonical Tree Key.
-        tree_key: TreeKey,
-        /// The owning internal Partition Key.
-        partition: PartitionKey,
-        /// Zero-based contiguous chunk ordinal.
-        chunk: u32,
-    },
     /// A Child Entry.
     ChildEntry {
         /// The owning Logical Index ID.
@@ -281,8 +258,6 @@ impl LogicalKey {
             | Self::LeafCounter { index, .. }
             | Self::LeafCenter { index, .. }
             | Self::LeafEntry { index, .. }
-            | Self::GraphDescriptor { index, .. }
-            | Self::GraphChunk { index, .. }
             | Self::ChildEntry { index, .. }
             | Self::ChildDelta { index, .. }
             | Self::MaintenanceHint { index, .. } => Some(*index),
@@ -297,8 +272,6 @@ impl LogicalKey {
             | Self::LeafCounter { tree_key, .. }
             | Self::LeafCenter { tree_key, .. }
             | Self::LeafEntry { tree_key, .. }
-            | Self::GraphDescriptor { tree_key, .. }
-            | Self::GraphChunk { tree_key, .. }
             | Self::ChildEntry { tree_key, .. }
             | Self::ChildDelta { tree_key, .. }
             | Self::MaintenanceHint { tree_key, .. } => Some(tree_key),
@@ -377,26 +350,6 @@ impl fmt::Debug for LogicalKey {
                 .field("tree_key", &"[REDACTED]")
                 .field("partition", partition)
                 .field("id", &"[REDACTED]")
-                .finish(),
-            Self::GraphDescriptor {
-                index, partition, ..
-            } => formatter
-                .debug_struct("GraphDescriptor")
-                .field("index", index)
-                .field("tree_key", &"[REDACTED]")
-                .field("partition", partition)
-                .finish(),
-            Self::GraphChunk {
-                index,
-                partition,
-                chunk,
-                ..
-            } => formatter
-                .debug_struct("GraphChunk")
-                .field("index", index)
-                .field("tree_key", &"[REDACTED]")
-                .field("partition", partition)
-                .field("chunk", chunk)
                 .finish(),
             Self::ChildEntry {
                 index, partition, ..
@@ -868,25 +821,6 @@ pub(crate) fn encode_partition_meta_keys_slab(
     Ok(encoded)
 }
 
-/// Classifies one raw key from a [`graph_record_range`] scan whose inclusive
-/// start is `descriptor_key`, without allocating a [`LogicalKey`]: `None` for
-/// the `GraphDescriptor`, or the big-endian `u32` `GraphChunk` ordinal.
-pub(crate) fn parse_raw_graph_record_key(
-    descriptor_key: &[u8],
-    raw_key: &[u8],
-) -> Result<Option<u32>> {
-    if raw_key == descriptor_key {
-        return Ok(None);
-    }
-    let partition = descriptor_key
-        .strip_suffix(&[SUB_GRAPH_DESCRIPTOR])
-        .ok_or_else(corrupt)?;
-    match raw_key.strip_prefix(partition).ok_or_else(corrupt)? {
-        &[SUB_GRAPH_CHUNK, a, b, c, d] => Ok(Some(u32::from_be_bytes([a, b, c, d]))),
-        _ => Err(corrupt()),
-    }
-}
-
 /// Validates one raw `ChildDelta` key against its `SUB_CHILD_DELTA` prefix and
 /// returns the nonzero big-endian `u64` epoch without allocating a [`LogicalKey`].
 pub(crate) fn parse_raw_child_delta_key(prefix: &[u8], raw_key: &[u8]) -> Result<u64> {
@@ -923,46 +857,6 @@ pub fn leaf_center_key(
     partition: PartitionKey,
 ) -> Vec<u8> {
     partition_subkind_key(index, tree_key, partition, SUB_LEAF_CENTER)
-}
-
-/// The partition-local graph descriptor key.
-#[must_use]
-pub fn graph_descriptor_key(
-    index: LogicalIndexId,
-    tree_key: &TreeKey,
-    partition: PartitionKey,
-) -> Vec<u8> {
-    partition_subkind_key(index, tree_key, partition, SUB_GRAPH_DESCRIPTOR)
-}
-
-/// One partition-local graph chunk key, ordered by its numeric ordinal.
-#[must_use]
-pub fn graph_chunk_key(
-    index: LogicalIndexId,
-    tree_key: &TreeKey,
-    partition: PartitionKey,
-    chunk: u32,
-) -> Vec<u8> {
-    let mut bytes = partition_prefix_with_extra(index, tree_key, partition, 1 + 4);
-    bytes.push(SUB_GRAPH_CHUNK);
-    bytes.extend_from_slice(&chunk.to_be_bytes());
-    bytes
-}
-
-/// Range holding one partition's persisted graph: its `GraphDescriptor`
-/// (the inclusive start key) followed by its ordered `GraphChunk`s, so one
-/// scan reads a complete graph without a separate descriptor round trip.
-#[must_use]
-pub fn graph_record_range(
-    index: LogicalIndexId,
-    tree_key: &TreeKey,
-    partition: PartitionKey,
-) -> KeyRange {
-    let chunks = partition_subkind_range(index, tree_key, partition, SUB_GRAPH_CHUNK);
-    KeyRange::new(
-        graph_descriptor_key(index, tree_key, partition),
-        chunks.end().to_vec(),
-    )
 }
 
 /// The Leaf Entry key for `id` in `partition`.
@@ -1123,17 +1017,6 @@ pub(crate) fn encode_key(key: &LogicalKey) -> Result<Vec<u8>> {
             partition,
             id,
         } => leaf_entry_key(*index, tree_key, *partition, id),
-        LogicalKey::GraphDescriptor {
-            index,
-            tree_key,
-            partition,
-        } => Ok(graph_descriptor_key(*index, tree_key, *partition)),
-        LogicalKey::GraphChunk {
-            index,
-            tree_key,
-            partition,
-            chunk,
-        } => Ok(graph_chunk_key(*index, tree_key, *partition, *chunk)),
         LogicalKey::ChildEntry {
             index,
             tree_key,
@@ -1273,17 +1156,6 @@ fn decode_partition_key(
             index,
             tree_key,
             partition,
-        }),
-        SUB_GRAPH_DESCRIPTOR if terminal.is_empty() => Ok(LogicalKey::GraphDescriptor {
-            index,
-            tree_key,
-            partition,
-        }),
-        SUB_GRAPH_CHUNK if terminal.len() == 4 => Ok(LogicalKey::GraphChunk {
-            index,
-            tree_key,
-            partition,
-            chunk: u32::from_be_bytes(terminal.try_into().map_err(|_| corrupt())?),
         }),
         SUB_LEAF_CENTER if terminal.is_empty() => Ok(LogicalKey::LeafCenter {
             index,

@@ -8,7 +8,6 @@
 #[allow(dead_code)]
 mod support;
 
-mod local_graph_maintenance;
 mod membership;
 mod merge_state_machine;
 mod split_state_machine;

@@ -15,8 +15,8 @@ use std::time::Instant;
 use bytes::Bytes;
 use ktann::api::{
     CompareOp, DataType, ErrorKind, FieldId, FieldSchema, IndexConfig, Metric, Mutation,
-    OperationOptions, Predicate, Record, RoutingMode, RuntimeConfig, SearchOptions, SearchRequest,
-    UpsertResult, Value, VerifyOptions,
+    OperationOptions, Predicate, Record, RuntimeConfig, SearchOptions, SearchRequest, UpsertResult,
+    Value, VerifyOptions,
 };
 use ktann::runtime::Runtime;
 use ktann::storage::backend::{Backend, WriteTxn};
@@ -58,7 +58,6 @@ const VECTOR_CANARY: &str = "98304.5";
 fn index_config() -> IndexConfig {
     IndexConfig::new(2, Metric::L2)
         .expect("valid dimension")
-        .without_local_graph()
         .with_fields(vec![
             FieldSchema::new("bucket", DataType::I64).expect("valid field"),
             FieldSchema::new("tag", DataType::String)
@@ -90,7 +89,6 @@ fn record(n: u32, bucket: i64) -> Record {
 fn search_request(k: usize) -> SearchRequest {
     SearchRequest::new([1.0_f32, 0.5], k)
         .expect("valid request")
-        .with_options(SearchOptions::default().with_routing_mode(RoutingMode::Exact))
         .with_predicate(Predicate::Compare {
             field: FieldId(1),
             op: CompareOp::Eq,
@@ -314,7 +312,6 @@ async fn telemetry_redaction_and_metric_contract_cover_all_paths() {
         .expect("valid request")
         .with_options(
             SearchOptions::default()
-                .with_routing_mode(RoutingMode::Exact)
                 .with_visited_partitions(1)
                 .expect("valid budget"),
         );

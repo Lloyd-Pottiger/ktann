@@ -37,18 +37,9 @@ Foreground admission and CPU/IO scheduling follow one bounded pipeline:
   `1,000,000` work units (plus explicit yields across synchronous multi-page
   ready-only scans) so reads never starve Tokio workers while retaining one
   consistent snapshot.
-- **Inline vs offloaded HNSW & blocking CPU (`compute.rs`, `routing_graph.rs`)**:
-  Warm pure-Rust HNSW routing with estimated work `<= INLINE_GRAPH_MAX_FLOATS`
-  (`8 * 1024 * 1024` floats via `should_run_hnsw_inline`) runs inline on the
-  Tokio worker without thread hops; larger warm searches, cold graph
-  restorations, and offline graph verification offload through the cooperative
-  blocking-CPU boundary, retaining `OwnedAdmission` until actual task exit.
-- **Working memory & maintenance admission**: Filtered `EffectiveLeaves`
-  traversal and graph routing enforce `RuntimeConfig::routing_working_bytes` via
-  `GraphMemoryModel` ([Search](search.md#graph-index-bodies-and-childdelta-catch-up)).
-  `GraphMaintenance` bounds concurrent private graph builds by maintenance-worker
-  count, deduplicates local per-partition rebuilds, and holds admission through
-  detached CPU exit.
+- **Working memory (`routing_working_bytes`)**: Search traversal enforces
+  `RuntimeConfig::routing_working_bytes` across retained frontier state and the
+  candidate pool ([Search](search.md#internal-bodies-and-childdelta-catch-up)).
 
 ## 2. Shutdown
 
@@ -127,7 +118,7 @@ deferred or stalled intermediate states.
 
 Stateless `FixupWorker` tasks pop from `FixupQueue`, read one single-key
 `PartitionHeader`, classify it via `maintenance_hints::classify`, dispatch to
-the split, merge, or decoupled async graph driver, observe every flat
+the split or merge driver, observe every flat
 `StepOutcome` uniformly at one hook, and run at most `8` steps per worker turn
 (`MAX_STEPS_PER_TURN = 8`, independent of `RuntimeConfig::fixup_attempts`,
 which strictly bounds per-transaction conflict retries) before yielding
@@ -198,8 +189,7 @@ Prebuilt `ktann.*` metric families cover:
   `ktann.foreground.admission`;
 - **Writes & mutations**: `ktann.write.{retries, attempts, mutations, mutation_bytes, commit.duration}`,
   `ktann.mutation.stage.duration`;
-- **Search & routing**: `ktann.search.{leaf_entries, budget.usage, budget.exhausted, stage.duration}`,
-  `ktann.routing.{graph_loads, restore_seconds}`;
+- **Search & routing**: `ktann.search.{leaf_entries, budget.usage, budget.exhausted, stage.duration}`;
 - **Cache, maintenance & verify**: `ktann.cache.{lookup, install, bytes}`,
   `ktann.fixup.{admission, backlog, execution, steps, drain.entries, recovery.saturated}`,
   `ktann.verify.{reports, issues}`;
@@ -216,8 +206,8 @@ visited object, reported issue, and resident buffer byte charges
 
 - **`Index::verify` (`O(1)`-RAM streaming full audit)**: scans the ordered
   index keyspace (`RecordGroup` -> `TreeManifest` -> `Partition` subkeys
-  `Header`, `LeafCenter`, `LeafEntry`, `ChildEntry`, `GraphDescriptor`,
-  `GraphChunk`, `ChildDelta`, merged with the separate `LeafCounter` family):
+  `Header`, `LeafCenter`, `LeafEntry`, `ChildEntry`, `ChildDelta`, merged with
+  the separate `LeafCounter` family):
   - canonical decodability of all keys and values (including `MaintenanceHint`
     bucket hash consistency, `parent_hint == 0` iff root, structural RaBitQ
     validation, and absent leftover `BuildState` keys on `Active` indexes);
@@ -238,21 +228,13 @@ visited object, reported issue, and resident buffer byte charges
     references;
   - internal `Header::child_digest` exact agreement with folded `ChildEntry`
     digests, contiguous bounded `ChildDelta` epoch windows
-    (`<= CHILD_DELTA_WINDOW`), and absence of `ChildDelta` keys on leaves;
-  - for graph-enabled indexes, valid complete CSR graphs on every internal
-    partition with `Header::graph_epoch > 0` via streaming `ChunkAssembler` +
-    `validate_encoded_payload` (offline `base_keys` binding, XXH3-128 checksum,
-    and full layer-0 reachability DFS), exact conservation
-    `base_keys + Σ added - Σ removed == live_keys` whenever
-    `graph_epoch == cache_epoch` or the `ChildDelta` window covers
-    `(graph_epoch + 1)..=cache_epoch`, and zero graph keys when
-    `graph_epoch == 0` or on non-graph/leaf partitions.
+    (`<= CHILD_DELTA_WINDOW`), and absence of `ChildDelta` keys on leaves.
 - **`Index::verify_tree`**: audits one Tree Key's `TreeManifest`,
-  `LeafCounter`s, partition bodies, topology, counts, digests, deltas, and
-  complete local CSR graphs without scanning unrelated trees or `RecordGroup`.
+  `LeafCounter`s, partition bodies, topology, counts, digests, and deltas
+  without scanning unrelated trees or `RecordGroup`.
 - **`Index::verify_partition`**: audits one partition in a single short
-  snapshot (Header, `LeafCounter`, `LeafCenter`, counts, digests, deltas, and
-  local CSR graph) and, for a Leaf Partition, performs batched `batch_get`
+  snapshot (Header, `LeafCounter`, `LeafCenter`, counts, digests, and deltas)
+  and, for a Leaf Partition, performs batched `batch_get`
   reads of every entry's `VectorRecord` and `RecordLocation` to prove
   bidirectional `RecordLocation == (tree_key, partition)` agreement, exact Tree
   Key and non-Tree-Key field projection equality, and **100% bit-exact RaBitQ

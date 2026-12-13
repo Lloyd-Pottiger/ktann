@@ -105,7 +105,7 @@ fn leaf_ids(body: &CachedBody) -> Vec<Bytes> {
         BodyEntries::Leaf { body } => (0..body.len())
             .map(|row| Bytes::copy_from_slice(body.record_id(row)))
             .collect(),
-        BodyEntries::Internal { .. } | BodyEntries::InternalGraph(_) => {
+        BodyEntries::Internal { .. } => {
             panic!("expected a leaf body")
         }
     }
@@ -242,16 +242,17 @@ fn internal_body_omits_dispersions_when_all_zero_and_merges_edits() {
 
     let shared = Arc::new(zero);
     let body = |entries: &[(u64, f32, f64)]| {
-        let centroids: Vec<_> = entries
+        let child_entries: Vec<_> = entries
             .iter()
             .map(|&(child, x, dispersion)| {
-                let centroid = PartitionCentroid::with_dispersion(&[x], dispersion);
-                (pk(child), centroid.expect("centroid"))
+                let centroid =
+                    PartitionCentroid::with_dispersion(&[x], dispersion).expect("centroid");
+                (pk(child), ChildEntry::from_centroid(centroid))
             })
             .collect();
-        InternalBody::try_from_centroids(&centroids, 1, &|| Ok(())).expect("body")
+        InternalBody::try_from_child_entries(&child_entries, 1, &|| Ok(())).expect("body")
     };
-    let empty = InternalBody::empty(1);
+    let empty = body(&[]);
     let unchanged = shared
         .apply_delta(&[], &empty, 3, shared.child_digest())
         .expect("unchanged");
@@ -761,9 +762,6 @@ async fn internal_bodies_decode_soa_child_entries_and_preserve_dispersion() {
         7,
         None,
         PartitionTransition::Ready,
-        2,
-        0,
-        0,
         expected_body.child_digest(),
     )
     .unwrap();
@@ -785,7 +783,7 @@ async fn internal_bodies_decode_soa_child_entries_and_preserve_dispersion() {
             assert_eq!(entries.dispersion(0), 0.0);
             assert_eq!(entries.dispersion(1), 0.375);
         }
-        BodyEntries::Leaf { .. } | BodyEntries::InternalGraph(_) => {
+        BodyEntries::Leaf { .. } => {
             panic!("expected an internal body")
         }
     }
@@ -1093,7 +1091,7 @@ fn internal_body_builder_exact_capacity_preserves_values() {
         crate::storage::LogicalRange::child_entries(&manifest, &tree, pk(1)).expect("child range");
     let codec = ValueCodec::for_index(&manifest);
     let n = 300_usize;
-    let mut builder = InternalBodyBuilder::try_with_exact_capacity(1, n).expect("exact cap");
+    let mut builder = InternalBodyBuilder::new(1, n);
 
     let items: Vec<_> = (2..2 + n as u64)
         .map(|child| {

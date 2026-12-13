@@ -244,36 +244,31 @@ fn refinement_limit_failure_stays_terminal_and_keeps_search_closed() {
 
 #[test]
 fn fixed_bridge_routes_after_artifact_refinement() {
-    for mode in ["exact", "partition-local-hnsw"] {
-        let mut bridge = Bridge::start_with(Some(
-            json!({"mode":mode, "m":8, "ef_construction":40, "graph_seed":9, "ef_search":16, "build_memory_bytes":33554432}),
-        ));
-        let reset = bridge.request(json!({"op":"reset","dimension":4,"metric":"L2","refinement_rounds":1,
-            "refinement_memory_bytes":8388608,"dataset":"fixed", "min_leaf_partition_entries":4,
-            "max_leaf_partition_entries":16,"min_internal_partition_entries":4,"max_internal_partition_entries":16,"leaf_beam":4}));
-        assert_eq!(reset["ok"], true, "{reset}");
-        for start in [0, 50, 100, 150] {
-            let ids: Vec<_> = (start..start + 50).collect();
-            let vectors: Vec<_> = ids.iter().map(|id| vec![*id as f32, 1., 2., 3.]).collect();
-            assert_eq!(bridge.insert(&ids, &vectors)["ok"], true);
-        }
-        let optimize = bridge.request(json!({"op":"optimize","records":200}));
-        assert_eq!(optimize["ok"], true, "{optimize}");
-        let result = bridge.request(json!({"op":"search","vector":[7.,1.,2.,3.],"k":1}));
-        assert_eq!(result["result"]["ids"], json!([7]), "{result}");
-        bridge.stop();
-        let report: Value = serde_json::from_slice(
-            &std::fs::read(bridge.directory.path().join("report.json")).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(report["configuration"]["routing_experiment"]["mode"], mode);
-        assert_eq!(report["bulk_build"]["refinement_memory_bytes"], 8388608);
-        assert_eq!(report["bulk_build"]["worker_memory_bytes"], 8388608);
-        assert_eq!(
-            report["bulk_build"]["graph_memory_bytes"], 33554432,
-            "{report}"
-        );
+    let mut bridge = Bridge::start_with(Some(json!({"build_memory_bytes": 33554432})));
+    let reset = bridge.request(json!({"op":"reset","dimension":4,"metric":"L2","refinement_rounds":1,
+        "refinement_memory_bytes":8388608,"dataset":"fixed", "min_leaf_partition_entries":4,
+        "max_leaf_partition_entries":16,"min_internal_partition_entries":4,"max_internal_partition_entries":16,"leaf_beam":4}));
+    assert_eq!(reset["ok"], true, "{reset}");
+    for start in [0, 50, 100, 150] {
+        let ids: Vec<_> = (start..start + 50).collect();
+        let vectors: Vec<_> = ids.iter().map(|id| vec![*id as f32, 1., 2., 3.]).collect();
+        assert_eq!(bridge.insert(&ids, &vectors)["ok"], true);
     }
+    let optimize = bridge.request(json!({"op":"optimize","records":200}));
+    assert_eq!(optimize["ok"], true, "{optimize}");
+    let result = bridge.request(json!({"op":"search","vector":[7.,1.,2.,3.],"k":1}));
+    assert_eq!(result["result"]["ids"], json!([7]), "{result}");
+    bridge.stop();
+    let report: Value = serde_json::from_slice(
+        &std::fs::read(bridge.directory.path().join("report.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        report["configuration"]["routing_experiment"]["build_memory_bytes"],
+        33554432
+    );
+    assert_eq!(report["bulk_build"]["refinement_memory_bytes"], 8388608);
+    assert_eq!(report["bulk_build"]["worker_memory_bytes"], 8388608);
 }
 
 #[test]

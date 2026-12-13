@@ -60,7 +60,7 @@ struct DeterministicHarness {
 
 impl DeterministicHarness {
     fn new(mut config: TestConfig) -> Self {
-        config.hard_limits.max_value_bytes = ktann::storage::values::MAX_GRAPH_VALUE_BYTES;
+        config.hard_limits.max_value_bytes = 100_000;
         let restart = match config.durability {
             Durability::Durable => RestartMode::Durable,
             Durability::Ephemeral => RestartMode::Ephemeral,

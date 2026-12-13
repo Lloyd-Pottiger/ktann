@@ -26,7 +26,7 @@ use crate::storage::{LogicalRange, ReadLogicalTxn};
 /// Bounded point-read chunk size for untimed diagnostic lookups.
 const DIAGNOSTIC_BATCH: usize = 256;
 
-/// Untimed quality diagnostics for one graph-index query.
+/// Untimed quality diagnostics for one single-tree benchmark query.
 ///
 /// Retains only scanned leaf identities and aggregate truth-neighbor counts,
 /// never a second copy of the candidate pool or a shared mutex.
@@ -71,16 +71,13 @@ impl SearchObserver for DiagnosticObserver {
 }
 
 /// Executes production search with untimed truth-coverage diagnostics on a
-/// caller-frozen single-tree graph fixture.
+/// caller-frozen single-tree benchmark fixture.
 pub async fn search_diagnostics<B: Backend>(
     index: &Index<B>,
     request: SearchRequest,
     truth: Vec<Bytes>,
 ) -> Result<(SearchOutcome, SearchDiagnostics)> {
-    if index.config().local_graph().is_none()
-        || !index.config().tree_key_fields().is_empty()
-        || truth.len() > request.k()
-    {
+    if !index.config().tree_key_fields().is_empty() || truth.len() > request.k() {
         return Err(Error::invalid_argument());
     }
     let prepared = index.prepare_search(request)?;
@@ -114,7 +111,7 @@ pub async fn search_diagnostics<B: Backend>(
     Ok((outcome, diagnostics))
 }
 
-/// Resolves truth memberships in one snapshot of a caller-frozen graph fixture.
+/// Resolves truth memberships in one snapshot of a caller-frozen benchmark fixture.
 /// This bounded, untimed diagnostic is deliberately outside ordinary search.
 pub async fn truth_leaves<B: Backend>(
     index: &Index<B>,
@@ -165,7 +162,7 @@ pub async fn partition_settlement<B: Backend>(index: &Index<B>) -> Result<Partit
 /// comparability checks.
 ///
 /// Partition identities and raw membership bytes are included; internal
-/// grouping and graph parameters are deliberately excluded.
+/// grouping is deliberately excluded.
 pub async fn leaf_layout_fingerprint<B: Backend>(index: &Index<B>) -> Result<[u8; 32]> {
     let id = index.logical_index_id();
     index
@@ -245,8 +242,7 @@ async fn truth_leaves_from_backend<B: Backend>(
     else {
         return Err(corrupt());
     };
-    if manifest.config().local_graph().is_none() || !manifest.config().tree_key_fields().is_empty()
-    {
+    if !manifest.config().tree_key_fields().is_empty() {
         return Err(Error::invalid_argument());
     }
     let codec = ValueCodec::for_index(&manifest);
@@ -329,8 +325,7 @@ async fn leaf_layout_fingerprint_from_backend<B: Backend>(
     else {
         return Err(corrupt());
     };
-    if manifest.config().local_graph().is_none() || !manifest.config().tree_key_fields().is_empty()
-    {
+    if !manifest.config().tree_key_fields().is_empty() {
         return Err(Error::invalid_argument());
     }
     let codec = ValueCodec::for_index(&manifest);

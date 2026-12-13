@@ -1,12 +1,10 @@
-//! Foreground routing, searchable split/merge state machines, and decoupled
-//! asynchronous partition-local graph maintenance.
+//! Foreground routing and searchable split/merge state machines.
 //!
 //! This module owns record routing, exact foreground membership changes,
-//! binary K-means tree shape, the unified persistent split/merge state
-//! machines, and decoupled asynchronous local HNSW graph maintenance
-//! (design `maintenance.md`, `partition-local-hnsw.md`). `routing` implements
-//! state-aware descent from a tree root to one write-accepting Leaf Partition
-//! with observed-parent and root-slot validation, plus lazy empty-root tree
+//! binary K-means tree shape, and the unified persistent split/merge state
+//! machines (design `maintenance.md`). `routing` implements state-aware
+//! descent from a tree root to one write-accepting Leaf Partition with
+//! observed-parent and root-slot validation, plus lazy empty-root tree
 //! creation. `mutation` orchestrates public insert, replacement upsert, delete,
 //! and atomic batches over the storage module's typed membership operations
 //! with whole-operation retries. `training` implements the deterministic binary
@@ -15,9 +13,7 @@
 //! both state machines share. `split` drives the bounded expose-then-drain
 //! split state machine (ADR 0014) that `routing` routes through; `merge` drives
 //! the bounded reselect-then-drain merge state machine (ADR 0008), extending
-//! the same rules to `Merging`. `graph` drives decoupled asynchronous
-//! single-partition graph builds (including for newly promoted split
-//! targets), drift rebuilds, and below-threshold stale-graph drops.
+//! the same rules to `Merging`.
 
 pub(crate) mod drain;
 #[cfg(feature = "test-support")]
@@ -25,7 +21,6 @@ pub(crate) mod drain;
 pub mod fixup;
 #[cfg(not(feature = "test-support"))]
 pub(crate) mod fixup;
-pub(crate) mod graph;
 #[cfg(feature = "test-support")]
 #[doc(hidden)]
 pub mod merge;

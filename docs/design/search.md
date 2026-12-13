@@ -25,22 +25,21 @@ Internal centroids persist as absolute `i8` centroid codes `ĉ = t * c`
 distance `max(0, ||x||^2 - 2 <x̂, ĉ> + ||ĉ||^2)` for L2 and the negated dot
 product `-<x̂, ĉ>` for inner product and cosine, where
 `<x̂, ĉ> = s * t * sum(a_i c_i)` is an exact integer dot (AVX-512 VNNI, AVX2,
-or portable kernel) and `||ĉ||^2 = t^2 * sum(c_i^2)` is exact. Results are
-bit-identical across ISAs. Search routing quantizes the preprocessed query once
-per search; foreground write routing, split drain placement, and merge target
-selection quantize each routing vector and use the clustering metric below;
-local graph construction scores code pairs. Training (Bulk Build clustering and
-split training) runs on `f32` centroids with the bit-deterministic fixed
-eight-chain non-FMA `f32` kernel and `f64` fallback of
+ARM64 NEON `sdot`, or portable kernel) and `||ĉ||^2 = t^2 * sum(c_i^2)` is exact.
+Results are bit-identical across ISAs. Search routing quantizes the preprocessed
+query once per search and scores internal partitions in 64-child tiled `i8`
+batches; foreground write routing, split drain placement, and merge target
+selection quantize each routing vector and use the clustering metric below.
+Training (Bulk Build clustering and split training) runs on `f32` centroids with
+the bit-deterministic fixed eight-chain non-FMA `f32` kernel and `f64` fallback of
 [ADR 0031](../adr/0031-intra-shard-bulk-refinement-and-fixed-f32-clustering.md);
 only its result is quantized for persistence, and internal splits train on the
 dequantized child codes.
 
-For cosine leaf selection, both Exact and HNSW query routing add
+For cosine leaf selection, query routing adds
 `0.1 * sigma` to the negated dot product (`sigma = sqrt(clamp(1 - ||mean(unit members)||^2, 0, 1))`,
-computed before normalizing a leaf centroid). HNSW uses this score during
-navigation rather than as a second candidate rerank. Other metrics, internal
-partition models, graph construction, and foreground write routing use the
+computed before normalizing a leaf centroid). Other metrics, internal
+partition models, and foreground write routing use the
 uncorrected geometric distance. `sigma` is a training-snapshot model computed
 from the same members as the centroid; a zero scalar preserves the original
 distance bits, including signed zero.
@@ -202,18 +201,16 @@ End-to-end search critical path (`src/runtime/search.rs` -> `src/search/plan.rs`
 3. **Tree Key Enumeration**: Materialize eligible trees within
    `scanned_tree_keys` (§4).
 4. **Bounded Frontier Traversal**: Traverse eligible trees in deterministic
-   order under the global `visited_partitions` budget (`DEFAULT_VISITED_PARTITIONS = 4_096`).
-   Routing policy (`RoutingMode::Exact` vs `RoutingMode::PartitionLocalHnsw`,
-   see [API](api.md#5-search-contract)) is strictly orthogonal to predicate
-   policy:
+   order under the global `visited_partitions` budget (`DEFAULT_VISITED_PARTITIONS = 4_096`),
+   scoring every visited internal partition directly via 64-child tiled `i8`
+   SIMD over its `InternalBody`:
    - **Unfiltered (`TopB`)**: Including pure Tree Key filters folding to
      `MatchAll`, each parent contributes up to the fanout-aware next-level beam
      `B = beam_width(leaf_beam, child_level, max_internal)`, merged per
      `(level, tree)`. Level 1 uses `leaf_beam`; level 2 uses
      `min(max(1, leaf_beam / 2), max(isqrt(3 * leaf_beam / 2), ceil(leaf_beam / max(2, max_internal / 32))))`;
      levels `>= 3` halve from level 2 (`max(1, l2_beam >> (level - 2))`).
-   - **Filtered (`EffectiveLeaves`)**: Under either `Exact` or
-     `PartitionLocalHnsw`, `leaf_beam` (default `192`) targets
+   - **Filtered (`EffectiveLeaves`)**: `leaf_beam` (default `192`) targets
      `leaf_beam * CREDIT_SCALE` (`CREDIT_SCALE = 1_024`) fixed-point
      effective-leaf credit **per Tree Key** (before rough candidate pruning).
      Each scanned leaf with `m >= 1` SQL `TRUE` entries out of `n` entries
@@ -240,13 +237,7 @@ End-to-end search critical path (`src/runtime/search.rs` -> `src/search/plan.rs`
      leaves the sub-batch-start observed credit-per-leaf (capped at
      `BODY_PREFETCH_BATCH = 256` leaves per wave, with `1_024` assumed on
      Wave 1) so cold body scans run in O(1) lockstep `batch_scan` waves
-     independently of cache warmth. Under `PartitionLocalHnsw`, internal
-     partitions route via HNSW first (`effective_ef = min(n, max(ef_search, B))`),
-     retaining `HnswFallbackParent` (sorted `hnsw_emitted` child keys) and
-     lazily falling back per parent to Exact SoA scan (skipping `hnsw_emitted`
-     children) only when HNSW leaves run dry before `leaf_beam` or
-     anti-starvation fires. Corrupt persisted graphs always fail closed as
-     `Corruption`.
+     independently of cache warmth.
 5. **Candidate Screening**: Decode/validate visited leaf bodies, evaluate exact
    columnar predicates, and score matching entries via `GlobalCandidatePool`
    (§6.3).
@@ -408,7 +399,7 @@ eviction accounting. Each tier is backed by a dense `Vec` slot table with XXH3-6
 | `PartitionKind` | `level` label | Cached payload | Epoch validation / scope |
 | --- | --- | --- | --- |
 | `Leaf` | `"leaf"` | Columnar SoA `LeafBody` (packed IDs, decoded `LeafCenter`, sign codes and factor columns in 16-entry FastScan blocks, columnar `LeafColumns`), read in one range from the `LeafCenter` key through every Leaf Entry | Validated against the snapshot `LeafCounter` `cache_epoch`; body counts verified before install |
-| `Internal` / `InternalGraph` | `"internal"` | Shared `Arc<InternalBody>` (child keys, centroids, optional dispersions) or `InternalGraphBody` (`Arc<InternalBody>` anchor + `Arc<Graph>` with embedded `base_keys` + lightweight catch-up overlay) | Validated against snapshot `(Header::cache_epoch, Header::graph_epoch, Header::child_digest)`; supports O(delta) `ChildDelta` catch-up from the stale body a lookup returns and sharing across `Internal -> InternalGraph` upgrades and maintenance ([ADR 0023](../adr/0023-committed-internal-routing-cache.md), [ADR 0029](../adr/0029-asynchronous-local-graph-maintenance.md)) |
+| `Internal` | `"internal"` | Shared `Arc<InternalBody>` (child keys, quantized `i8` centroids, optional dispersions) | Validated against snapshot `(Header::cache_epoch, Header::child_digest)`; supports O(delta) `ChildDelta` catch-up from the stale body a lookup returns and sharing with write routing and maintenance ([ADR 0023](../adr/0023-committed-internal-routing-cache.md)) |
 | `Record` | `"record"` | Validated `Arc<[f32]>` canonical vector (`dim` floats; no payload/fields) | Keyed by `(index_id, tree_key, pk, record_id)` + the leaf's `LeafCounter` `cache_epoch` |
 
 Entries are immutable and never pinned. Eviction strictly prioritizes
@@ -431,70 +422,32 @@ and emit `ktann.cache.lookup` / `ktann.cache.install` outside locks. Concurrent
 misses may race to install; items exceeding capacity are served without
 installation; corruption is never cached.
 
-### Graph index bodies and `ChildDelta` catch-up
+### Internal bodies and `ChildDelta` catch-up
 
-The graph reader reuses the query's validated transaction and snapshot Header.
-`Header::graph_epoch` (`0` = no persisted graph; `> 0` = persisted graph
-required) and `Header::cache_epoch` govern cache reuse and loading:
+Internal body loading reuses the query's validated transaction and snapshot
+Header. `Header::cache_epoch` and `Header::child_digest` govern cache reuse and
+loading:
 
-- **Exact cache hit (`cached.cache_epoch == snap.cache_epoch` and `cached.graph_epoch == snap.graph_epoch`)**:
-  Skips `GraphDescriptor`, `GraphChunk`, `ChildDelta`, and `ChildEntry` reads
+- **Exact cache hit (`cached.cache_epoch == snap.cache_epoch`)**:
+  Skips `ChildDelta` and `ChildEntry` reads
   ([ADR 0019](../adr/0019-fail-closed-and-verify-offline.md)).
-- **Warm remote-reader `ChildDelta` catch-up (`cached.cache_epoch <= snap.cache_epoch` and `snap.cache_epoch - cached.cache_epoch <= CHILD_DELTA_WINDOW`)**:
+- **Warm remote-reader `ChildDelta` catch-up (`cached.cache_epoch < snap.cache_epoch` and `snap.cache_epoch - cached.cache_epoch <= CHILD_DELTA_WINDOW`)**:
   The visit's single `PartitionCache::lookup_batch` probe returns the cached
-  internal body whenever its epoch is at or below the snapshot epoch. When
-  `cached.cache_epoch < snap.cache_epoch`, the reader scans
-  `ChildDelta(P, cached_epoch + 1 ..= snap_epoch)`, verifies exact contiguous
-  epochs fail-closed, replays into net `(added, removed)` canceling add-then-delete
-  pairs, `batch_get`s `ChildEntry(P, net_added)`, updates the homomorphic
-  `child_digest`, and asserts `== header.child_digest` fail-closed (`Corruption`
-  on mismatch):
-  - If `header.graph_epoch == cached.graph_epoch` (and `> 0`): shares the
-    existing `Arc<InternalBody>` anchor and `Arc<Graph>` with zero `GraphChunk`
-    reads and zero full-body copies, attaching only the updated overlay
-    (`anchor_live` bitset + sorted `overlay_added` SoA) at `snap_epoch`.
-  - If `header.graph_epoch > cached.graph_epoch`: scans only the new graph
-    records (streamed via `ChunkAssembler`), compacts
-    `InternalBody` from the cached body + deltas without scanning all
-    `ChildEntry`s, aligns `graph.base_keys`, and attaches the new `Arc<Graph>`.
+  `Arc<InternalBody>` whenever its epoch is at or below the snapshot epoch. The
+  reader scans `ChildDelta(P, cached_epoch + 1 ..= snap_epoch)`, verifies exact
+  contiguous epochs fail-closed, replays into net `(added, removed)` canceling
+  add-then-delete pairs, `batch_get`s `ChildEntry(P, net_added)`, updates the
+  homomorphic `child_digest`, and asserts `== header.child_digest` fail-closed
+  (`Corruption` on mismatch), installing the updated `Arc<InternalBody>` at
+  `snap_epoch`.
 - **Cold load (or delta gap `> CHILD_DELTA_WINDOW`)**:
-  Scans `ChildEntry`s (asserting `child_digest` == `header.child_digest`). When
-  `header.graph_epoch > 0` under `PartitionLocalHnsw` (or write HNSW routing),
-  pipelines the `ChildEntry` scan and one graph record scan (the
-  `GraphDescriptor` key, which sorts immediately before the partition's
-  `GraphChunk`s, through the last chunk) via `batch_scan_raw_validated`, so no
-  point read precedes the first scan wave. Working memory is admitted before
-  the descriptor arrives from Header-derived bounds: the base graph holds at
-  most `min(16,386, entry_count + child_edits - graph_edits)` nodes, and its
-  payload at most the connectivity-`M` encoded bound for that count; a
-  descriptor exceeding either is `Corruption`. The load restores the flat-CSR
-  graph (`restore_graph_from_bytes`), verifies descriptor envelope, offline
-  `base_keys` binding, XXH3-128 payload checksum, and
-  structural CSR invariants fail-closed (missing or corrupt graphs when
-  `graph_epoch > 0` fail closed as `Corruption`), and aligns `graph.base_keys`
-  against the scanned `InternalBody` in one `O(n)` merge (`base_to_anchor` +
-  `anchor_extra_ordinals`). Full layer-0 reachability DFS remains deferred to
-  `Index::verify`. When `header.graph_epoch == 0`, or when the parent is too
-  small for the request's exploration width
-  ([Query execution](partition-local-hnsw.md#query-execution-and-cache)),
-  routing runs exact scan over `InternalBody` without graph reads.
-- **Cache-warmth determinism**: Both warm (`Base + Overlay`) and cold
-  (`base_to_anchor`) `InternalGraphBody` views execute bit-identical
-  tombstone-bridged HNSW search (never scoring tombstoned base nodes),
-  deterministic `added` child scoring, and snapshot-determined
-  `Δ_hard = max(256, n_base / 8)` Exact fallback
-  ([Partition-local HNSW](partition-local-hnsw.md#deterministic-1-hop-tombstone-bridging-and-hard-drift-fallback)).
+  Scans `ChildEntry`s in lockstep across the active wave, asserting exact count
+  and `child_digest == header.child_digest` fail-closed.
 
 `RuntimeConfig::routing_working_bytes` (default `512 MiB`) bounds one query's
-retained routing state and graph work independently of cache capacity, admitted
-before each parent expansion via unified `GraphMemoryModel` (`warm_search`,
-`cold_restore_for_live`, `restore_bytes`, `build_or_update`, `validate_only`)
-alongside frontier and fallback-parent state; the candidate pool's worst case
-(rerank capacity × maximum Record ID size) is reserved and charged once at
-traversal start. Exceeding it returns `LimitExceeded`. Each parent handle is
-consumed before loading the next; `QueryWorkspace` scratch is private to each
-query and reused across internal visits. Graph exploration consumes no logical
-partition visits.
+retained traversal state independently of cache capacity, including frontier
+queues and the candidate pool's worst case (rerank capacity × maximum Record ID
+size, reserved once at traversal start). Exceeding it returns `LimitExceeded`.
 
 ## 9. Validation
 

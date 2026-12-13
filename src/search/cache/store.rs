@@ -2,10 +2,10 @@
 //!
 //! Three independent typed [`ShardedClock`] tiers share one `capacity_bytes`
 //! budget under strict eviction priority (`Internal` > `Leaf` > `Record`):
-//! - **Internal tier** (`N = 1`): internal routing bodies and HNSW graphs. A
-//!   single shard eliminates per-shard bin skew and oversized rejection for
-//!   multi-MiB roots/L2 nodes, returns older cached epochs on `StaleMiss` for
-//!   `ChildDelta` catch-up, and preserves same-epoch `InternalGraph` entries.
+//! - **Internal tier** (`N = 1`): internal routing bodies. A single shard
+//!   eliminates per-shard bin skew and oversized rejection for multi-MiB
+//!   roots/L2 nodes and returns older cached epochs on `StaleMiss` for
+//!   `ChildDelta` catch-up.
 //! - **Leaf tier** (`N = 16`): decoded `LeafBody` entries with read-only
 //!   presence probes (`has_leaf_batch`) for cold-leaf pipelining.
 //! - **Record tier** (`N = 16` + [`RecordDoorkeeper`]): validated canonical
@@ -53,7 +53,7 @@ const DOORKEEPER_FILL_DIVISOR: usize = 8;
 pub(crate) enum PartitionKind {
     /// A level-one partition holding Leaf Entries.
     Leaf = 0,
-    /// A partition above level one holding Child Entries (or an attached graph).
+    /// A partition above level one holding Child Entries.
     Internal = 1,
     /// Validated canonical `f32` vector for one `VectorRecord` belonging to a leaf epoch.
     Record = 2,
@@ -125,12 +125,6 @@ impl<'a> CacheKeyRef<'a> {
         }
     }
 
-    /// Converts this borrowed key into an owned key when installing on a miss.
-    #[must_use]
-    pub(crate) fn to_owned(self) -> CacheKey {
-        CacheKey::new(self.index, self.tree_key.clone(), self.partition, self.kind)
-    }
-
     #[inline]
     fn as_body_key(self) -> BodyKeyRef<'a> {
         (self.index, self.tree_key.as_bytes(), self.partition)
@@ -177,11 +171,6 @@ impl CacheKey {
     #[must_use]
     pub(crate) fn as_ref(&self) -> CacheKeyRef<'_> {
         CacheKeyRef::new(self.index, &self.tree_key, self.partition, self.kind)
-    }
-
-    #[inline]
-    pub(super) const fn index(&self) -> LogicalIndexId {
-        self.index
     }
 
     #[inline]
@@ -508,19 +497,6 @@ fn emit_oversized_metrics(kinds: impl IntoIterator<Item = PartitionKind>) {
             CacheInstallResult::SkippedOversized,
             oversized[kind.index()],
         );
-    }
-}
-
-/// Prevents a racing projections-only fill or older graph epoch from downgrading
-/// an already cached same-epoch `InternalGraph`.
-#[inline]
-fn reject_same_epoch_internal(existing: &Arc<CachedBody>, incoming: &Arc<CachedBody>) -> bool {
-    match (existing.entries(), incoming.entries()) {
-        (BodyEntries::InternalGraph(_), BodyEntries::Internal { .. }) => true,
-        (BodyEntries::InternalGraph(old_g), BodyEntries::InternalGraph(new_g)) => {
-            old_g.graph_epoch() > new_g.graph_epoch()
-        }
-        _ => false,
     }
 }
 
@@ -930,7 +906,7 @@ impl PartitionCache {
                 cap,
                 &total,
                 &|| self.records.used_bytes() == 0 && self.leaves.used_bytes() == 0,
-                reject_same_epoch_internal,
+                |_, _| false,
                 &mut evicted_bodies,
             );
             counts[PartitionKind::Internal.index()][CacheInstallResult::Installed.index()] +=

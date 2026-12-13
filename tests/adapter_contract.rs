@@ -1,4 +1,4 @@
-//! Shared adapter bulk-load, graph-update, and oracle ground-truth verification.
+//! Shared adapter bulk-load and oracle ground-truth verification.
 
 #[path = "support/bulk_load_adapter.rs"]
 mod bulk_load_adapter;
@@ -10,7 +10,6 @@ mod oracle;
 
 use std::collections::BTreeSet;
 
-use bulk_load_adapter::graph_history;
 use bytes::Bytes;
 use ktann::api::Metric;
 use ktann_memory::{MemoryBackend, test_support::CommitFault};
@@ -22,7 +21,7 @@ fn backend() -> MemoryBackend {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn memory_graph_updates_and_commit_recovery() {
+async fn memory_bulk_load_updates_and_commit_recovery() {
     let root = tempfile::tempdir().unwrap();
     let backend = backend();
     bulk_load_adapter::exercise(|| backend.clone(), root.path()).await;
@@ -41,25 +40,6 @@ async fn memory_graph_updates_and_commit_recovery() {
                 }
             },
         )
-        .await;
-    }
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn graph_maintenance_commit_faults() {
-    for fault in [
-        CommitFault::Abort,
-        CommitFault::UnknownApplied,
-        CommitFault::UnknownNotApplied,
-    ] {
-        let backend = self::backend();
-        graph_history::exercise(|| backend.clone(), &|phase, attempt| {
-            if phase == "topology-finished" {
-                backend.set_fault_plan(Vec::new()).unwrap();
-            } else if attempt == 0 {
-                backend.push_fault(fault).unwrap();
-            }
-        })
         .await;
     }
 }

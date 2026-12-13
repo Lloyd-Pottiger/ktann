@@ -205,8 +205,7 @@ impl<B: Backend> Index<B> {
     /// Runs one bounded approximate search over one consistent snapshot.
     ///
     /// The request is validated against this index's immutable configuration
-    /// before admission: the vector dimension must match, `RoutingMode` and
-    /// `ef_search` must be compatible with whether local graphs are enabled,
+    /// before admission: the vector dimension must match,
     /// the Filter Predicate must be schema-correct, and the effective Search
     /// Budgets resolve from the Runtime defaults and the request overrides
     /// within hard caps. Search derives the exact-rerank candidate pool
@@ -329,7 +328,7 @@ impl<B: Backend> Index<B> {
     /// encodings, tree reachability and unique incoming references, exact
     /// Header counts and legal transition references, `O(1)`-RAM streaming
     /// Record–Location–Leaf membership and non-Tree-Key field projection
-    /// conservation, structural RaBitQ validity, partition-local graphs, and
+    /// conservation, structural RaBitQ validity, and
     /// allocator high-water marks. Full bit-exact RaBitQ verification against
     /// original vectors is performed per leaf by [`Self::verify_partition`].
     /// It never mutates or repairs persistent data.
@@ -368,7 +367,7 @@ impl<B: Backend> Index<B> {
     /// Tree Key fields (`&[]` for an index without Tree Key fields). The audit
     /// checks the tree's `TreeManifest`, partition Headers, exact counts,
     /// `LeafCenter` presence, `ChildEntry` digests, `ChildDelta` windows,
-    /// complete local CSR graphs, allocator high-water mark, unique incoming
+    /// allocator high-water mark, unique incoming
     /// edges, transition references, and root-down reachability without
     /// scanning unrelated Tree Keys or the `RecordGroup` family.
     ///
@@ -402,7 +401,7 @@ impl<B: Backend> Index<B> {
     /// reads the partition's Header, `LeafCounter`, `LeafCenter`, and entries
     /// in one short read snapshot (always single-snapshot regardless of
     /// [`VerifyOptions::mode`]), verifying exact counts, structural framing,
-    /// `ChildEntry` digests, `ChildDelta` windows, and local CSR graphs.
+    /// `ChildEntry` digests and `ChildDelta` windows.
     ///
     /// For a Leaf Partition, the audit additionally performs a batched read of
     /// every entry's `VectorRecord` and `RecordLocation` in the same snapshot

@@ -245,22 +245,8 @@ fn search_rejects_invalid_k_dimension_and_budgets() -> ktann::api::Result<()> {
         Some(8)
     );
     assert_eq!(SearchOptions::default().leaf_beam_size(), None);
-    assert_eq!(SearchOptions::default().routing_mode(), None);
-    assert_eq!(SearchOptions::default().ef_search(), None);
-    assert_invalid(SearchOptions::default().with_ef_search(0));
-    assert_eq!(
-        SearchOptions::default().with_ef_search(32)?.ef_search(),
-        Some(32)
-    );
-    assert_eq!(
-        SearchOptions::default()
-            .with_routing_mode(ktann::api::RoutingMode::PartitionLocalHnsw)
-            .routing_mode(),
-        Some(ktann::api::RoutingMode::PartitionLocalHnsw)
-    );
 
     let config = IndexConfig::new(2, Metric::L2)?;
-    let graphless = config.clone().without_local_graph();
 
     let custom_budgets = SearchBudgets::new(512, 64)?;
     assert_eq!(custom_budgets.scanned_tree_keys(), 512);
@@ -279,25 +265,6 @@ fn search_rejects_invalid_k_dimension_and_budgets() -> ktann::api::Result<()> {
         );
     }
 
-    // Graphless indexes accept default (auto) routing and reject explicit HNSW
-    // or explicit ef_search. Explicit Exact also rejects ef_search.
-    let default_on_graphless = SearchRequest::new([1.0_f32, 2.0], 4)?;
-    default_on_graphless.validate(&graphless, SearchBudgets::default())?;
-    let hnsw_on_graphless = SearchRequest::new([1.0_f32, 2.0], 4)?.with_options(
-        SearchOptions::default()
-            .with_routing_mode(ktann::api::RoutingMode::PartitionLocalHnsw)
-            .with_ef_search(32)?,
-    );
-    assert_invalid(hnsw_on_graphless.validate(&graphless, SearchBudgets::default()));
-    let ef_on_graphless = SearchRequest::new([1.0_f32, 2.0], 4)?
-        .with_options(SearchOptions::default().with_ef_search(32)?);
-    assert_invalid(ef_on_graphless.validate(&graphless, SearchBudgets::default()));
-    let exact_with_ef = SearchRequest::new([1.0_f32, 2.0], 4)?.with_options(
-        SearchOptions::default()
-            .with_routing_mode(ktann::api::RoutingMode::Exact)
-            .with_ef_search(32)?,
-    );
-    assert_invalid(exact_with_ef.validate(&config, SearchBudgets::default()));
     assert_eq!(
         SearchOptions::default().resolve(custom_budgets),
         custom_budgets
@@ -508,7 +475,7 @@ fn independent_partition_capacity_bounds_and_recovery_age() {
             config.min_internal_partition_entries(),
             config.max_internal_partition_entries()
         ),
-        (64, 16_384)
+        (64, 4_096)
     );
     for (minimum, maximum) in [(0, 2), (2, 3), (1, 65_537), (u32::MAX, u32::MAX)] {
         assert_invalid(config.clone().with_leaf_partition_entries(minimum, maximum));
@@ -523,7 +490,7 @@ fn independent_partition_capacity_bounds_and_recovery_age() {
             .clone()
             .with_leaf_partition_entries(minimum, maximum)
             .unwrap();
-        assert_eq!(changed.max_internal_partition_entries(), 16_384);
+        assert_eq!(changed.max_internal_partition_entries(), 4_096);
         changed
             .with_internal_partition_entries(minimum.min(128), maximum.min(16_384))
             .unwrap()
@@ -557,9 +524,8 @@ fn independent_partition_capacity_bounds_and_recovery_age() {
 }
 
 #[test]
-fn internal_graph_configuration_has_atomic_publication_bounds() {
-    use ktann::api::LocalGraphConfig;
-    for capacity in [8192, 16384] {
+fn internal_partition_configuration_enforces_fanout_bounds() {
+    for capacity in [4_096, 8_192, 16_384] {
         IndexConfig::new(768, Metric::L2)
             .unwrap()
             .with_internal_partition_entries(128, capacity)
@@ -570,18 +536,16 @@ fn internal_graph_configuration_has_atomic_publication_bounds() {
     assert_invalid(
         IndexConfig::new(128, Metric::L2)
             .unwrap()
-            .with_internal_partition_entries(129, 16384),
+            .with_internal_partition_entries(129, 16_384),
     );
     assert_invalid(
         IndexConfig::new(128, Metric::L2)
             .unwrap()
-            .with_internal_partition_entries(128, 16385),
+            .with_internal_partition_entries(128, 16_385),
     );
-    assert_invalid(LocalGraphConfig::new(17, 200, [0; 32]));
-    LocalGraphConfig::new(16, 200, [0; 32]).unwrap();
-    // Leaf occupancy is independent of the internal routing-graph envelope.
+    // Leaf occupancy is independent of the internal fan-out ceiling.
     IndexConfig::new(128, Metric::L2)
         .unwrap()
-        .with_leaf_partition_entries(1024, 65536)
+        .with_leaf_partition_entries(1_024, 65_536)
         .unwrap();
 }

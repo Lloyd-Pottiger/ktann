@@ -31,26 +31,20 @@
 //!                       u64 id, u32 dimension, u8 metric,
 //!                       sized16<FieldSchema>, sized16<u16 tree_field>,
 //!                       u32 leaf_min, u32 leaf_max,
-//!                       u32 internal_min, u32 internal_max,
-//!                       optional LocalGraphConfig, bytes32 seed
+//!                       u32 internal_min, u32 internal_max, bytes32 seed
 //! 03 TreeManifest       u64 root
 //! 04 VectorRecord       [f32 LE; dim], [TypedValue; fields]
 //! 05 OpaquePayload      sized<u8>
 //! 06 RecordLocation     sized<u8 tree_key>, u64 leaf
 //! 07 PartitionHeader    u32 level, u64 parent_hint,
 //!                       u8 state_tag, state-specific u64 keys
-//!                       [, u32 count, u64 epoch, u64 child_edits,
-//!                        u64 graph_epoch, u64 graph_edits,
-//!                        bytes16 child_digest when level > 1]
+//!                       [, u32 count, u64 epoch, bytes16 child_digest when level > 1]
 //! 09 ChildEntry         [u8; 8 + dim] i8 centroid code, f64 dispersion
 //! 0a LeafEntry          [TypedValue; leaf_fields], [u8; 20 + 8 * ceil(dim / 64)] sign code
 //! 0c LeafCenter         [u8; 8 + dim] absolute i8 RaBitQ encoding center
 //! 0d BuildState         sized<u8 source>, sized<u8 input_manifest>,
 //!                       u64 sample_items, u8 refinement_rounds,
 //!                       u64 epoch, bytes32 shard_map, u32 units
-//! 12 GraphDescriptor    u32 nodes, u64 bytes,
-//!                       bytes16 binding, bytes16 checksum
-//! 13 GraphChunk         sized<u8>
 //! 15 ChildDelta         sized<u64 added>, sized<u64 removed>
 //! 16 LeafCounter        u64 LE count, u64 LE epoch (little-endian so
 //!                       commutative adds update it in place)
@@ -82,7 +76,6 @@ mod authority;
 mod build;
 mod data;
 mod entry;
-mod graph;
 mod manifest;
 mod record;
 pub(crate) mod source;
@@ -103,12 +96,6 @@ pub(crate) use data::TypedScalarRef;
 pub(crate) use data::canonical_f64;
 #[doc(inline)]
 pub use entry::{ChildEntry, LeafCenterValue, LeafEntry};
-#[cfg(any(test, feature = "test-support"))]
-pub use graph::MAX_GRAPH_VALUE_BYTES;
-pub use graph::{
-    GRAPH_CHUNK_BYTES, GRAPH_MIN_NODES, GraphChunk, GraphDescriptor, MAX_GRAPH_NODES,
-    eligible_for_persisted_graph, graph_drift_soft,
-};
 #[doc(inline)]
 pub use manifest::{IndexIdAllocator, IndexLifecycle, IndexManifest, IndexNameEntry};
 #[doc(inline)]
@@ -153,8 +140,7 @@ const TAG_CHILD_ENTRY: u8 = 0x09;
 const TAG_LEAF_ENTRY: u8 = 0x0a;
 const TAG_LEAF_CENTER: u8 = 0x0c;
 const TAG_BUILD_STATE: u8 = 0x0d;
-const TAG_GRAPH_DESCRIPTOR: u8 = 0x12;
-const TAG_GRAPH_CHUNK: u8 = 0x13;
+// Tags `0x12` (`GraphDescriptor`) and `0x13` (`GraphChunk`) are retired and rejected fail-closed.
 const TAG_CHILD_DELTA: u8 = 0x15;
 const TAG_LEAF_COUNTER: u8 = 0x16;
 const TAG_PARTITION_KEY_ALLOCATOR: u8 = 0x17;
@@ -163,10 +149,6 @@ const TAG_PARTITION_KEY_ALLOCATOR: u8 = 0x17;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum ValueKind {
-    /// Local graph integrity metadata.
-    GraphDescriptor,
-    /// Local graph topology chunk.
-    GraphChunk,
     /// Bulk Build request identity, epoch, writer fence, Unit Plan binding, and failure.
     BuildState,
     /// The namespace Logical Index ID allocator.
@@ -204,8 +186,6 @@ pub enum ValueKind {
 impl ValueKind {
     const fn tag(self) -> Option<u8> {
         match self {
-            Self::GraphDescriptor => Some(TAG_GRAPH_DESCRIPTOR),
-            Self::GraphChunk => Some(TAG_GRAPH_CHUNK),
             Self::BuildState => Some(TAG_BUILD_STATE),
             Self::IndexIdAllocator => Some(TAG_INDEX_ID_ALLOCATOR),
             Self::IndexNameEntry => Some(TAG_INDEX_NAME_ENTRY),
@@ -231,10 +211,6 @@ impl ValueKind {
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub enum PersistentValue {
-    /// Local graph integrity metadata.
-    GraphDescriptor(GraphDescriptor),
-    /// Local graph topology chunk.
-    GraphChunk(GraphChunk),
     /// Bulk Build request identity, epoch, writer fence, Unit Plan binding, and failure.
     BuildState(Box<BuildState>),
     /// The namespace Logical Index ID allocator.
@@ -274,8 +250,6 @@ impl PersistentValue {
     #[must_use]
     pub const fn kind(&self) -> ValueKind {
         match self {
-            Self::GraphDescriptor(_) => ValueKind::GraphDescriptor,
-            Self::GraphChunk(_) => ValueKind::GraphChunk,
             Self::BuildState(_) => ValueKind::BuildState,
             Self::IndexIdAllocator(_) => ValueKind::IndexIdAllocator,
             Self::IndexNameEntry(_) => ValueKind::IndexNameEntry,
@@ -323,7 +297,6 @@ expect_variant!(expect_location, RecordLocation, RecordLocation);
 expect_variant!(expect_stored_header, PartitionHeader, StoredHeader);
 expect_variant!(expect_leaf_counter, LeafCounter, LeafCounter);
 expect_variant!(expect_child_entry, ChildEntry, ChildEntry);
-expect_variant!(expect_graph_descriptor, GraphDescriptor, GraphDescriptor);
 expect_variant!(expect_leaf_center, LeafCenter, LeafCenterValue);
 
 /// A canonical value codec, optionally bound to one supported Index Manifest.
@@ -361,10 +334,6 @@ impl<'a> ValueCodec<'a> {
         }
         let mut encoder = Encoder::new(value.kind());
         match value {
-            PersistentValue::GraphDescriptor(value) => {
-                graph::encode_descriptor(&mut encoder, value)?
-            }
-            PersistentValue::GraphChunk(value) => graph::encode_chunk(&mut encoder, value)?,
             PersistentValue::BuildState(value) => build::encode(&mut encoder, value)?,
             PersistentValue::IndexIdAllocator(value) => {
                 manifest::encode_index_id_allocator(&mut encoder, *value);
@@ -501,12 +470,6 @@ impl<'a> ValueCodec<'a> {
         let value = match expected {
             ValueKind::BuildState => {
                 PersistentValue::BuildState(Box::new(build::decode(&mut decoder)?))
-            }
-            ValueKind::GraphDescriptor => {
-                PersistentValue::GraphDescriptor(graph::decode_descriptor(&mut decoder)?)
-            }
-            ValueKind::GraphChunk => {
-                PersistentValue::GraphChunk(graph::decode_chunk(&mut decoder)?)
             }
             ValueKind::IndexIdAllocator => PersistentValue::IndexIdAllocator(
                 manifest::decode_index_id_allocator(&mut decoder)?,
@@ -716,8 +679,6 @@ impl<'a> ValueCodec<'a> {
 
 const fn value_kind_for_key(key: &LogicalKey) -> ValueKind {
     match key {
-        LogicalKey::GraphDescriptor { .. } => ValueKind::GraphDescriptor,
-        LogicalKey::GraphChunk { .. } => ValueKind::GraphChunk,
         LogicalKey::IndexIdAllocator => ValueKind::IndexIdAllocator,
         LogicalKey::IndexNameDirectory(_) => ValueKind::IndexNameEntry,
         LogicalKey::Manifest(_) => ValueKind::IndexManifest,

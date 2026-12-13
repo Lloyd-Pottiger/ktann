@@ -32,7 +32,6 @@ pub fn backend() -> MemoryBackend {
 pub fn config(minimum: u32, maximum: u32) -> IndexConfig {
     IndexConfig::new(1, Metric::L2)
         .expect("valid dimension")
-        .without_local_graph()
         .with_fields(vec![
             FieldSchema::new("bucket", DataType::I64).expect("field"),
             FieldSchema::new("score", DataType::I64).expect("field"),
@@ -608,18 +607,9 @@ pub async fn stage_drained_branch<T: WriteTxn>(
             &PartitionCentroid::new(&[10.0]).unwrap(),
         ))
         .to_be_bytes();
-    let root = PartitionHeader::new_internal(
-        2,
-        2,
-        0,
-        None,
-        PartitionTransition::Ready,
-        2,
-        0,
-        0,
-        root_digest,
-    )
-    .unwrap();
+    let root =
+        PartitionHeader::new_internal(2, 2, 0, None, PartitionTransition::Ready, root_digest)
+            .unwrap();
     let mut entries = header_entries(index, key, pk(1), root);
     for (partition, epoch, transition) in [
         (pk(2), 3, source_state),
@@ -765,9 +755,6 @@ pub fn populate_internal_digests(entries: &mut [(LogicalKey, PersistentValue)]) 
                 hdr.cache_epoch(),
                 hdr.parent_hint(),
                 hdr.transition(),
-                hdr.child_edits().max(u64::from(hdr.entry_count())),
-                hdr.graph_epoch(),
-                hdr.graph_edits(),
                 sum.to_be_bytes(),
             )
             .expect("valid internal header");
@@ -806,9 +793,6 @@ pub async fn sync_internal_digests(
             hdr.cache_epoch(),
             hdr.parent_hint(),
             hdr.transition(),
-            hdr.child_edits().max(u64::from(hdr.entry_count())),
-            hdr.graph_epoch(),
-            hdr.graph_edits(),
             sum.to_be_bytes(),
         )
         .expect("internal header");

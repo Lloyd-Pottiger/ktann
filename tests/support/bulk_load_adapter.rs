@@ -13,40 +13,35 @@ use ktann::storage::backend::Backend;
 
 #[path = "bulk_driver.rs"]
 pub mod bulk_driver;
-#[path = "graph_history.rs"]
-pub mod graph_history;
 
 /// Exercises worker execution, reopen recovery, verification, and online
 /// mutations across real storage adapters.
 pub async fn exercise<B: Backend>(backend: impl Fn() -> B, directory: &Path) {
-    for (name, graph, metric) in [
-        ("ordinary", false, Metric::L2),
-        ("graph-l2", true, Metric::L2),
-        ("graph-cosine", true, Metric::Cosine),
-        ("graph-ip", true, Metric::InnerProduct),
+    for (name, metric) in [
+        ("l2", Metric::L2),
+        ("cosine", Metric::Cosine),
+        ("ip", Metric::InnerProduct),
     ] {
         let path = directory.join(name);
         std::fs::create_dir(&path).unwrap();
-        exercise_mode(&backend, &path, graph, metric, false, &|_, _| {}).await;
+        exercise_mode(&backend, &path, metric, false, &|_, _| {}).await;
     }
-    exercise_updates(&backend, &directory.join("graph-updates"), &|_, _| {}).await;
-    graph_history::exercise(&backend, &|_, _| {}).await;
+    exercise_updates(&backend, &directory.join("online-updates"), &|_, _| {}).await;
 }
 
-/// The same graph-update corpus is used by all adapters; Memory adds commit faults.
+/// The same online-update corpus is used by all adapters; Memory adds commit faults.
 pub async fn exercise_updates<B: Backend>(
     backend: &impl Fn() -> B,
     directory: &Path,
     fault: &dyn Fn(&'static str, usize),
 ) {
     std::fs::create_dir(directory).unwrap();
-    exercise_mode(backend, directory, true, Metric::L2, true, fault).await;
+    exercise_mode(backend, directory, Metric::L2, true, fault).await;
 }
 
 async fn exercise_mode<B: Backend>(
     backend: &impl Fn() -> B,
     directory: &Path,
-    graph: bool,
     metric: Metric,
     updates: bool,
     fault: &dyn Fn(&'static str, usize),
@@ -86,19 +81,7 @@ async fn exercise_mode<B: Backend>(
         .unwrap()
         .with_tree_key_fields(vec![FieldId(0)])
         .unwrap();
-    let config = if graph {
-        config.with_local_graph(
-            ktann::api::LocalGraphConfig::new(
-                if updates { 16 } else { 4 },
-                if updates { 64 } else { 16 },
-                [3; 32],
-            )
-            .unwrap(),
-        )
-    } else {
-        config.without_local_graph()
-    };
-    let record_count: u64 = if updates { 4000 } else { 128 };
+    let record_count: u64 = if updates { 512 } else { 128 };
     let records: Arc<Vec<Record>> = Arc::new(
         (0..record_count)
             .map(|id| {
@@ -202,7 +185,7 @@ async fn exercise_mode<B: Backend>(
     );
     assert_eq!(verified.objects.vector_records, record_count);
     if updates {
-        exercise_decoupled_graph_updates(&raw, &index, id, fault).await;
+        exercise_child_delta_updates(&raw, &index, id, fault).await;
     }
 
     let mut query_vec = vec![0.0_f32; dim];
@@ -212,105 +195,87 @@ async fn exercise_mode<B: Backend>(
         query_vec[0] = 1.0;
     }
     query_vec[1] = 1.0;
-    let modes = if graph {
-        vec![
-            (ktann::api::RoutingMode::Exact, None),
-            (
-                ktann::api::RoutingMode::PartitionLocalHnsw,
-                Some(if updates { 128 } else { 1 }),
-            ),
-        ]
-    } else {
-        vec![(ktann::api::RoutingMode::Exact, None)]
-    };
-    for (mode, ef_search) in modes {
-        for _ in 0..2 {
-            let mut search_opts = ktann::api::SearchOptions::default().with_routing_mode(mode);
-            if let Some(ef_search) = ef_search {
-                search_opts = search_opts.with_ef_search(ef_search).unwrap();
-            }
-            if updates {
-                search_opts = search_opts.with_leaf_beam_size(128).unwrap();
-            }
-            let result = index
-                .search(
-                    ktann::api::SearchRequest::new(query_vec.clone(), 8)
-                        .unwrap()
-                        .with_options(search_opts),
+    for _ in 0..2 {
+        let mut search_opts = ktann::api::SearchOptions::default();
+        if updates {
+            search_opts = search_opts.with_leaf_beam_size(128).unwrap();
+        }
+        let result = index
+            .search(
+                ktann::api::SearchRequest::new(query_vec.clone(), 8)
+                    .unwrap()
+                    .with_options(search_opts),
+            )
+            .await
+            .unwrap();
+        let actual: Vec<_> = result
+            .hits
+            .iter()
+            .map(|hit| {
+                (
+                    u64::from_be_bytes(hit.id().as_ref().try_into().unwrap()),
+                    hit.distance(),
                 )
-                .await
-                .unwrap();
-            let actual: Vec<_> = result
-                .hits
-                .iter()
-                .map(|hit| {
-                    (
-                        u64::from_be_bytes(hit.id().as_ref().try_into().unwrap()),
-                        hit.distance(),
-                    )
-                })
-                .collect();
-            let mut expected: Vec<_> = (0..record_count)
-                .map(|id| {
-                    let v = vector_for(id);
-                    let distance = match metric {
-                        Metric::L2 => v
-                            .iter()
-                            .zip(&query_vec)
-                            .map(|(&a, &b)| (f64::from(a) - f64::from(b)).powi(2))
-                            .sum::<f64>()
-                            .sqrt(),
-                        Metric::Cosine => {
-                            let dot: f64 = v
-                                .iter()
-                                .zip(&query_vec)
-                                .map(|(&a, &b)| f64::from(a) * f64::from(b))
-                                .sum();
-                            let norm = v.iter().map(|&a| f64::from(a).powi(2)).sum::<f64>().sqrt();
-                            1.0 - dot / norm
-                        }
-                        Metric::InnerProduct => -v
+            })
+            .collect();
+        let mut expected: Vec<_> = (0..record_count)
+            .map(|id| {
+                let v = vector_for(id);
+                let distance = match metric {
+                    Metric::L2 => v
+                        .iter()
+                        .zip(&query_vec)
+                        .map(|(&a, &b)| (f64::from(a) - f64::from(b)).powi(2))
+                        .sum::<f64>()
+                        .sqrt(),
+                    Metric::Cosine => {
+                        let dot: f64 = v
                             .iter()
                             .zip(&query_vec)
                             .map(|(&a, &b)| f64::from(a) * f64::from(b))
-                            .sum::<f64>(),
-                        _ => unreachable!(),
-                    };
-                    (id, distance)
-                })
-                .collect();
-            expected.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
-            assert_eq!(actual.len(), 8);
-            for (actual, expected) in actual.iter().zip(expected.iter().take(8)) {
-                assert_eq!(actual.0, expected.0);
-                assert!((actual.1 - expected.1).abs() < 1e-12);
-            }
+                            .sum();
+                        let norm = v.iter().map(|&a| f64::from(a).powi(2)).sum::<f64>().sqrt();
+                        1.0 - dot / norm
+                    }
+                    Metric::InnerProduct => -v
+                        .iter()
+                        .zip(&query_vec)
+                        .map(|(&a, &b)| f64::from(a) * f64::from(b))
+                        .sum::<f64>(),
+                    _ => unreachable!(),
+                };
+                (id, distance)
+            })
+            .collect();
+        expected.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
+        assert_eq!(actual.len(), 8);
+        for (actual, expected) in actual.iter().zip(expected.iter().take(8)) {
+            assert_eq!(actual.0, expected.0);
+            assert!((actual.1 - expected.1).abs() < 1e-12);
         }
     }
 
-    if graph {
-        let id = Bytes::from_static(b"post-publication");
-        let mut insert_vec = vec![0.0_f32; dim];
-        insert_vec[0] = 0.25;
-        insert_vec[1] = 1.0;
-        index
-            .insert(Record::new(id.clone(), insert_vec, vec![Value::I64(0)]).unwrap())
-            .await
-            .unwrap();
-        let mut upsert_vec = vec![0.0_f32; dim];
-        upsert_vec[0] = 0.5;
-        upsert_vec[1] = 1.0;
-        index
-            .upsert(Record::new(id.clone(), upsert_vec, vec![Value::I64(0)]).unwrap())
-            .await
-            .unwrap();
-        assert!(index.delete(id).await.unwrap());
-        let report = index
-            .verify(ktann::api::VerifyOptions::default())
-            .await
-            .unwrap();
-        assert!(report.complete && report.issues.is_empty());
-    }
+    let id = Bytes::from_static(b"post-publication");
+    let mut insert_vec = vec![0.0_f32; dim];
+    insert_vec[0] = 0.25;
+    insert_vec[1] = 1.0;
+    index
+        .insert(Record::new(id.clone(), insert_vec, vec![Value::I64(0)]).unwrap())
+        .await
+        .unwrap();
+    let mut upsert_vec = vec![0.0_f32; dim];
+    upsert_vec[0] = 0.5;
+    upsert_vec[1] = 1.0;
+    index
+        .upsert(Record::new(id.clone(), upsert_vec, vec![Value::I64(0)]).unwrap())
+        .await
+        .unwrap();
+    assert!(index.delete(id).await.unwrap());
+    let report = index
+        .verify(ktann::api::VerifyOptions::default())
+        .await
+        .unwrap();
+    assert!(report.complete && report.issues.is_empty());
     assert_eq!(reopened.status().await.unwrap(), BulkBuildStatus::Published);
     runtime.drop_index("bulk-loader").await.unwrap();
     // Every attempt removes its private spill directory when it ends.
@@ -318,24 +283,22 @@ async fn exercise_mode<B: Backend>(
     runtime.shutdown().await.unwrap();
 }
 
-/// Exercises decoupled asynchronous local-HNSW updates, `ChildDelta` catch-up,
-/// and commit-fault recovery on a bulk-loaded Local Graph Index across every
-/// storage adapter (`MemoryBackend`, `RocksDbBackend`, `FoundationDbBackend`).
-async fn exercise_decoupled_graph_updates<B: Backend>(
+/// Exercises online leaf splits, `ChildDelta` cache catch-up, and commit-fault
+/// recovery on a bulk-loaded index across every storage adapter
+/// (`MemoryBackend`, `RocksDbBackend`, `FoundationDbBackend`).
+async fn exercise_child_delta_updates<B: Backend>(
     backend: &B,
     index: &ktann::api::Index<B>,
     index_id: ktann::api::LogicalIndexId,
     fault: &dyn Fn(&'static str, usize),
 ) {
-    use ktann::api::{
-        IndexConfig, PartitionKey, RoutingMode, SearchOptions, SearchRequest, VerifyOptions,
-    };
+    use ktann::api::{IndexConfig, PartitionKey, SearchOptions, SearchRequest, VerifyOptions};
     use ktann::maintenance::fixup;
-    use ktann::runtime::{GraphMaintenance, RetryPolicy};
+    use ktann::runtime::RetryPolicy;
     use ktann::storage::ReadLogicalTxn;
     use ktann::storage::keys::{LogicalKey, TreeKey};
     use ktann::storage::topology;
-    use ktann::storage::values::{PartitionState, PersistentValue, graph_drift_soft};
+    use ktann::storage::values::{PartitionState, PersistentValue};
 
     let mut read = ReadLogicalTxn::bootstrap(backend.begin_read().await.unwrap());
     let Some(PersistentValue::IndexManifest(manifest)) =
@@ -362,53 +325,35 @@ async fn exercise_decoupled_graph_updates<B: Backend>(
     };
     let root_before = header_of(root).await.expect("root header");
     assert_eq!(root_before.level(), 2);
-    assert_eq!(root_before.graph_epoch(), 1);
     assert_eq!(root_before.cache_epoch(), 1);
 
-    // Warm the handle's PartitionCache at (cache_epoch = 1, graph_epoch = 1).
+    // Warm the handle's PartitionCache at `cache_epoch = 1`.
     let mut query = vec![0.0_f32; dim];
     query[1] = 1.0;
-    let hnsw_opts = SearchOptions::default()
-        .with_routing_mode(RoutingMode::PartitionLocalHnsw)
-        .with_ef_search(64)
-        .unwrap()
-        .with_leaf_beam_size(32)
-        .unwrap();
+    let search_opts = SearchOptions::default().with_leaf_beam_size(32).unwrap();
     let _ = index
         .search(
             SearchRequest::new(query.clone(), 4)
                 .unwrap()
-                .with_options(hnsw_opts),
+                .with_options(search_opts),
         )
         .await
         .unwrap();
 
-    // Insert temporary records far from the query to force enough leaf splits
-    // that root pk(1) accumulates `ChildDelta`s and crosses `graph_drift_soft`
-    // at its updated post-split `entry_count`.
+    // Insert temporary records far from the query to force leaf splits that
+    // advance root pk(1)'s `cache_epoch` via `ChildDelta`s under fault injection.
     let mut temp_ids = Vec::new();
     let mut seq = 0_u64;
     let runtime_config = RuntimeConfig::default().with_maintenance(0, 1).unwrap();
     let retry = RetryPolicy::for_fixup(&runtime_config);
-    let graph_maint =
-        GraphMaintenance::new(&runtime_config, tokio_util::sync::CancellationToken::new());
 
     let advance_under_fault = |pk: PartitionKey, phase: &'static str, attempt: usize| {
         let manifest = manifest.clone();
         let tree = tree.clone();
-        let graph_maint = &graph_maint;
         async move {
             for round in 0..16_usize {
                 fault(phase, attempt.saturating_add(round));
-                let res = fixup::advance_partition(
-                    backend,
-                    &manifest,
-                    &tree,
-                    pk,
-                    &retry,
-                    Some(graph_maint),
-                )
-                .await;
+                let res = fixup::advance_partition(backend, &manifest, &tree, pk, &retry).await;
                 match res {
                     Ok(()) => return,
                     Err(err)
@@ -425,20 +370,12 @@ async fn exercise_decoupled_graph_updates<B: Backend>(
         }
     };
 
-    let mut splits_done = 0_usize;
     let mut fault_attempt = 0_usize;
-    loop {
-        let current = header_of(root).await.expect("root header");
-        if current.child_edits().saturating_sub(current.graph_edits())
-            >= graph_drift_soft(current.entry_count())
-        {
-            break;
-        }
-        assert!(splits_done < 128, "root did not cross soft drift threshold");
+    for splits_done in 0..4_usize {
         // Insert 3 far-away records targeting the same leaf to exceed max_leaf = 2.
         let mut batch_ids = Vec::new();
         for k in 0..3_u64 {
-            let rid = Bytes::from(format!("tmp-graph-update-{seq}"));
+            let rid = Bytes::from(format!("tmp-split-update-{seq}"));
             seq += 1;
             let mut v = vec![500.0 + (splits_done as f32) * 10.0; dim];
             v[0] += k as f32 * 0.01;
@@ -464,7 +401,6 @@ async fn exercise_decoupled_graph_updates<B: Backend>(
         let leaf = loc.leaf();
         temp_ids.extend(batch_ids);
 
-        // Drive leaf split to completion; root pk(1)'s graph stays untouched at epoch 1!
         for _ in 0..16 {
             let Some(h) = header_of(leaf).await else {
                 break;
@@ -477,44 +413,20 @@ async fn exercise_decoupled_graph_updates<B: Backend>(
             advance_under_fault(leaf, "leaf-split", fault_attempt).await;
             fault_attempt += 1;
         }
-        splits_done += 1;
     }
 
-    let root_drifted = header_of(root).await.expect("drifted root header");
-    assert!(root_drifted.cache_epoch() > root_before.cache_epoch());
-    assert_eq!(
-        root_drifted.graph_epoch(),
-        1,
-        "leaf splits must never synchronously rewrite parent graph"
-    );
-    assert!(
-        root_drifted
-            .child_edits()
-            .saturating_sub(root_drifted.graph_edits())
-            >= graph_drift_soft(root_drifted.entry_count()),
-        "root must cross soft drift threshold"
-    );
+    let root_after = header_of(root).await.expect("updated root header");
+    assert!(root_after.cache_epoch() > root_before.cache_epoch());
 
-    // Warm search catches up via `ChildDelta` with zero graph rewrite.
+    // Warm search catches up via `ChildDelta`.
     let _ = index
         .search(
             SearchRequest::new(query.clone(), 4)
                 .unwrap()
-                .with_options(hnsw_opts),
+                .with_options(search_opts),
         )
         .await
         .unwrap();
-
-    // Asynchronous graph rebuild updates `graph_epoch` without bumping `cache_epoch`.
-    advance_under_fault(root, "graph-rebuild", 0).await;
-    let root_rebuilt = header_of(root).await.expect("rebuilt root header");
-    assert_eq!(
-        root_rebuilt.cache_epoch(),
-        root_drifted.cache_epoch(),
-        "async graph publish must not bump cache_epoch"
-    );
-    assert_eq!(root_rebuilt.graph_epoch(), root_drifted.cache_epoch());
-    assert_eq!(root_rebuilt.graph_edits(), root_drifted.child_edits());
 
     // Delete temporary records so caller's exact `0..record_count` check matches.
     for rid in temp_ids {

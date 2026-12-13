@@ -623,30 +623,13 @@ impl AddedChildren {
     }
 }
 
-/// Applies one replayed delta to a cached internal body (`Internal` or
-/// `InternalGraph`), preserving `Arc<Base>` + `Arc<Graph>` zero-copy when
-/// `header.graph_epoch()` matches the cached graph and compacting otherwise.
+/// Applies one replayed delta to a cached internal body.
 fn apply_cached_internal_delta(
     cached: &CachedBody,
     delta: &ReplayedDelta,
     header: PartitionHeader,
 ) -> Result<Arc<CachedBody>> {
     match cached.entries() {
-        BodyEntries::InternalGraph(graph)
-            if header.graph_epoch() > 0 && graph.graph_epoch() == header.graph_epoch() =>
-        {
-            let next = graph.apply_delta(&delta.net_removed, &delta.fetched_added, header)?;
-            Ok(Arc::new(CachedBody::from_internal_graph_body(next)))
-        }
-        BodyEntries::InternalGraph(graph) => {
-            let compacted =
-                graph.compact_with_delta(&delta.net_removed, &delta.fetched_added, header)?;
-            Ok(Arc::new(CachedBody::from_internal_body(
-                header.cache_epoch(),
-                header.level(),
-                compacted,
-            )))
-        }
         BodyEntries::Internal { level, body } if *level == header.level() => {
             let next = body.apply_delta(
                 &delta.net_removed,
@@ -799,8 +782,7 @@ async fn resolve_internal_bodies<R: LogicalReader>(
 }
 
 /// Loads one internal partition's contiguous `Arc<InternalBody>` for
-/// maintenance (training or asynchronous graph builds) through
-/// [`resolve_internal_bodies`], compacting an overlaid graph body on demand.
+/// maintenance training through [`resolve_internal_bodies`].
 #[expect(
     clippy::too_many_arguments,
     reason = "shared single-partition internal body loader with cache catch-up and scan limits"
@@ -848,9 +830,9 @@ pub(crate) async fn visit_internal_bodies<R: LogicalReader>(
         resolve_internal_bodies(reader, manifest, tree_key, bodies, cache, limits, check).await?;
     let dimension = manifest.config().dimension();
     for (index, (body, &(_, header))) in resolved.iter().zip(bodies).enumerate() {
-        let (_, children) = body.internal_live_iter(header, dimension)?;
+        let flat = body.internal_body(header, dimension)?;
         check()?;
-        for (ordinal, (child, centroid, _)) in children.enumerate() {
+        for (ordinal, (child, centroid, _)) in flat.iter().enumerate() {
             if ordinal > 0 && ordinal % 64 == 0 {
                 check()?;
             }

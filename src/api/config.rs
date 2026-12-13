@@ -15,12 +15,12 @@ pub(crate) const MAX_DIMENSION: usize = 16_384;
 const MAX_TREE_KEY_BYTES: usize = 8 * 1_024;
 // Compact 1-bit leaf codes make per-leaf overhead (metadata reads, cache
 // lookups, frontier work) cost more than scanning entries, so leaves are large;
-// wide internal partitions expose routing work to partition-local graphs
-// without adding unnecessary tree levels.
+// 4,096-entry internal partitions keep 1M at 2 levels and 10M–1B at 3 levels
+// while keeping exact tiled i8 SIMD scans fast and cold internal reads bounded.
 const DEFAULT_MIN_LEAF_PARTITION_ENTRIES: u32 = 64;
 const DEFAULT_MAX_LEAF_PARTITION_ENTRIES: u32 = 512;
 const DEFAULT_MIN_INTERNAL_PARTITION_ENTRIES: u32 = 64;
-const DEFAULT_MAX_INTERNAL_PARTITION_ENTRIES: u32 = 16_384;
+const DEFAULT_MAX_INTERNAL_PARTITION_ENTRIES: u32 = 4_096;
 /// Format and configuration ceiling for one partition, not an entire tree.
 pub(crate) const MAX_PARTITION_ENTRIES: u32 = 65_536;
 const DEFAULT_FIXUP_QUEUE_CAPACITY: usize = 1_024;
@@ -34,69 +34,10 @@ const DEFAULT_BACKGROUND_HINT_SWEEP: Duration = Duration::from_secs(30);
 const DEFAULT_RECOVERY_PROBE_INTERVAL: Duration = Duration::from_millis(500);
 const MAX_INTERNAL_RECOVERY_PROBE_CAP: Duration = Duration::from_secs(30);
 
-/// Immutable construction parameters for partition-local HNSW graphs.
-/// Defaults are M=16, ef_construction=200, and little-endian seed 7.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct LocalGraphConfig {
-    m: u32,
-    ef_construction: u32,
-    seed: [u8; 32],
-}
-
-impl Default for LocalGraphConfig {
-    fn default() -> Self {
-        let mut seed = [0; 32];
-        seed[..8].copy_from_slice(&7_u64.to_le_bytes());
-        Self {
-            m: 16,
-            ef_construction: 200,
-            seed,
-        }
-    }
-}
-
-impl LocalGraphConfig {
-    /// Creates graph parameters for bounded atomic internal-graph publication.
-    pub fn new(m: u32, ef_construction: u32, seed: [u8; 32]) -> Result<Self> {
-        if !(2..=16).contains(&m) || ef_construction < m {
-            return Err(Error::invalid_argument());
-        }
-        Ok(Self {
-            m,
-            ef_construction,
-            seed,
-        })
-    }
-
-    /// Maximum upper-layer degree.
-    pub const fn m(self) -> u32 {
-        self.m
-    }
-
-    /// Construction candidate budget.
-    pub const fn ef_construction(self) -> u32 {
-        self.ef_construction
-    }
-
-    /// Deterministic seed, further scoped by Tree Key and Partition Key.
-    pub const fn seed(self) -> [u8; 32] {
-        self.seed
-    }
-
-    pub(crate) fn parameters(self) -> crate::search::local_hnsw::Parameters {
-        crate::search::local_hnsw::Parameters {
-            m: self.m as usize,
-            ef_construction: self.ef_construction as usize,
-            seed: self.seed,
-        }
-    }
-}
-
 /// Immutable configuration persisted in an Index Manifest.
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct IndexConfig {
-    graph: Option<LocalGraphConfig>,
     dimension: usize,
     metric: Metric,
     fields: Box<[FieldSchema]>,
@@ -108,41 +49,9 @@ pub struct IndexConfig {
 }
 
 impl IndexConfig {
-    /// Enables atomically maintained partition-local graphs for internal routing.
-    /// Foreground writes score internal bodies below 1024 nodes exactly and
-    /// use HNSW for bodies with at least 1024 nodes.
-    #[must_use]
-    pub fn with_local_graph(mut self, graph: LocalGraphConfig) -> Self {
-        self.graph = Some(graph);
-        self
-    }
-
-    /// Disables local graphs. Default searches automatically use Exact routing;
-    /// explicit `RoutingMode::PartitionLocalHnsw` or `ef_search` requests
-    /// return `InvalidArgument`.
-    ///
-    /// ```
-    /// use ktann::api::{IndexConfig, Metric, SearchOptions};
-    /// let config = IndexConfig::new(3, Metric::L2)?.without_local_graph();
-    /// let search = SearchOptions::default();
-    /// # let _ = (config, search);
-    /// # Ok::<(), ktann::api::Error>(())
-    /// ```
-    #[must_use]
-    pub fn without_local_graph(mut self) -> Self {
-        self.graph = None;
-        self
-    }
-
-    /// Construction parameters for partition-local HNSW graphs.
-    pub const fn local_graph(&self) -> Option<LocalGraphConfig> {
-        self.graph
-    }
-
-    /// Creates an immutable Logical Index configuration with local graphs enabled.
+    /// Creates an immutable Logical Index configuration.
     pub fn new(dimension: usize, metric: Metric) -> Result<Self> {
         let config = Self {
-            graph: Some(LocalGraphConfig::default()),
             dimension,
             metric,
             fields: Box::new([]),
@@ -434,8 +343,8 @@ impl RuntimeConfig {
     /// capacity, no periodic hint sweep).
     ///
     /// A Runtime constructed with `read_only()` skips allocating the process-local
-    /// Fixup queue, maintenance workers, and graph-maintenance coordinator while
-    /// keeping the full read/search/verify API available.
+    /// Fixup queue and maintenance workers while keeping the full read/search/verify
+    /// API available.
     #[must_use]
     pub fn read_only() -> Self {
         Self {
@@ -446,11 +355,10 @@ impl RuntimeConfig {
         }
     }
 
-    /// Sets the per-query retained traversal and graph working-byte ceiling (default 512 MiB).
+    /// Sets the per-query retained traversal working-byte ceiling (default 512 MiB).
     /// Filtered searches also charge pending branches and candidate/identity
     /// state before growth; exceeding the ceiling returns `LimitExceeded`.
-    /// Includes held graph bodies, restoration buffers, native scratch and caller-reserved
-    /// candidate/identity state. Cache capacity controls retention independently.
+    /// Cache capacity controls retention independently.
     pub fn with_routing_working_bytes(mut self, bytes: usize) -> Result<Self> {
         if bytes == 0 {
             return Err(Error::invalid_argument());
@@ -459,7 +367,7 @@ impl RuntimeConfig {
         Ok(self)
     }
 
-    /// Returns the retained traversal and graph working-byte ceiling.
+    /// Returns the retained traversal working-byte ceiling.
     pub const fn routing_working_bytes(&self) -> usize {
         self.routing_working_bytes
     }

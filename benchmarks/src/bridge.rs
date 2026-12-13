@@ -561,12 +561,9 @@ impl<B: Backend> Service<B> {
                 if dataset.is_empty() || dataset.len() > 1024 {
                     return Err(invalid("dataset identity required (at most 1024 bytes)"));
                 }
-                let mut search = SearchOptions::default()
+                let search = SearchOptions::default()
                     .with_leaf_beam_size(leaf_beam)
                     .map_err(api_error)?;
-                if let Some(experiment) = &self.experiment {
-                    search = experiment.apply_search_options(search).map_err(api_error)?;
-                }
                 let mut state = self.state.write().await;
                 if state.dimension != 0 {
                     return Err(invalid("one case per bridge; restart before resume"));
@@ -647,15 +644,7 @@ impl<B: Backend> Service<B> {
                         c.with_fields(fields)
                     })
                     .map_err(api_error)?;
-                let config = if let Some(experiment) = &self.experiment {
-                    config.with_local_graph(experiment.graph().map_err(api_error)?)
-                } else {
-                    config
-                };
                 let mut search = SearchOptions::default();
-                if let Some(experiment) = &self.experiment {
-                    search = experiment.apply_search_options(search).map_err(api_error)?;
-                }
                 if let Some(beam) = leaf_beam {
                     search = search.with_leaf_beam_size(beam).map_err(api_error)?;
                 }

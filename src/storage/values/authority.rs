@@ -18,10 +18,9 @@ use super::wire::{Decoder, Encoder};
 pub(super) const MAX_LEAF_PARTITION_HEADER_ENCODED_LEN: usize = 1 + 4 + 8 + 1 + 16;
 
 /// The maximum encoded length of any internal Partition Header: the leaf
-/// maximum plus `4 count + 8 epoch + 8 child_edits + 8 graph_epoch +
-/// 8 graph_edits + 16 child_digest`.
+/// maximum plus `4 count + 8 epoch + 16 child_digest`.
 pub(super) const MAX_INTERNAL_PARTITION_HEADER_ENCODED_LEN: usize =
-    MAX_LEAF_PARTITION_HEADER_ENCODED_LEN + 4 + 8 + 8 + 8 + 8 + 16;
+    MAX_LEAF_PARTITION_HEADER_ENCODED_LEN + 4 + 8 + 16;
 
 /// The exact encoded length of every Leaf Counter
 /// (`1 tag + 8 entry_count LE + 8 cache_epoch LE`).
@@ -188,11 +187,11 @@ impl PartitionState {
 /// Structure — `level`, advisory `parent_hint` (`None` = root), and inline
 /// [`PartitionTransition`] — persists in the partition's `Header`
 /// ([`StoredHeader`]), written only by Structure Maintenance. An internal
-/// partition's `Header` also carries its `entry_count`, `cache_epoch`,
-/// `child_edits`, `graph_epoch`, `graph_edits`, and 16-byte homomorphic
-/// `child_digest`. A leaf's `entry_count` and `cache_epoch` instead persist in
-/// its separate [`LeafCounter`], which concurrent membership changes update
-/// with commutative adds; a leaf view is the combination of both values.
+/// partition's `Header` also carries its `entry_count`, `cache_epoch`, and
+/// 16-byte homomorphic `child_digest`. A leaf's `entry_count` and
+/// `cache_epoch` instead persist in its separate [`LeafCounter`], which
+/// concurrent membership changes update with commutative adds; a leaf view is
+/// the combination of both values.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PartitionHeader {
     level: u32,
@@ -200,16 +199,11 @@ pub struct PartitionHeader {
     cache_epoch: u64,
     parent_hint: Option<PartitionKey>,
     transition: PartitionTransition,
-    child_edits: u64,
-    graph_epoch: u64,
-    graph_edits: u64,
     child_digest: [u8; 16],
 }
 
 impl PartitionHeader {
-    /// Creates a structurally valid Partition Header with zeroed graph metadata
-    /// and zeroed `child_digest` (initializing `child_edits` to `entry_count`
-    /// for internal partitions and `0` for leaves).
+    /// Creates a structurally valid Partition Header with zeroed `child_digest`.
     pub fn new(
         level: u32,
         entry_count: u32,
@@ -227,41 +221,22 @@ impl PartitionHeader {
             cache_epoch,
             parent_hint,
             transition,
-            child_edits: if level > 1 { u64::from(entry_count) } else { 0 },
-            graph_epoch: 0,
-            graph_edits: 0,
             child_digest: [0; 16],
         })
     }
 
     /// Creates a structurally valid internal (`level > 1`) Partition Header
-    /// with explicit membership-edit, graph-epoch, and homomorphic digest
-    /// authority fields.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "typed internal PartitionHeader authority constructor with explicit persisted fields"
-    )]
+    /// with explicit homomorphic digest authority.
     pub fn new_internal(
         level: u32,
         entry_count: u32,
         cache_epoch: u64,
         parent_hint: Option<PartitionKey>,
         transition: PartitionTransition,
-        child_edits: u64,
-        graph_epoch: u64,
-        graph_edits: u64,
         child_digest: [u8; 16],
     ) -> Result<Self> {
         validate_transition(transition)?;
-        if level <= 1
-            || child_edits < u64::from(entry_count)
-            || graph_epoch > cache_epoch
-            || graph_edits > child_edits
-            || (graph_epoch == 0 && graph_edits != 0)
-            || (graph_epoch > 0
-                && (graph_edits == 0 || (graph_epoch == cache_epoch && graph_edits != child_edits)))
-            || (entry_count == 0 && child_digest != [0; 16])
-        {
+        if level <= 1 || (entry_count == 0 && child_digest != [0; 16]) {
             return Err(Error::invalid_argument());
         }
         Ok(Self {
@@ -270,9 +245,6 @@ impl PartitionHeader {
             cache_epoch,
             parent_hint,
             transition,
-            child_edits,
-            graph_epoch,
-            graph_edits,
             child_digest,
         })
     }
@@ -321,27 +293,6 @@ impl PartitionHeader {
         self.transition.state()
     }
 
-    /// Returns the cumulative internal `ChildEntry` add/remove edit counter
-    /// (`0` for level-1 leaves).
-    #[must_use]
-    pub const fn child_edits(self) -> u64 {
-        self.child_edits
-    }
-
-    /// Returns the persisted local-graph epoch (`0` = no persisted graph;
-    /// monotonic `<= cache_epoch`, always `0` for level-1 leaves).
-    #[must_use]
-    pub const fn graph_epoch(self) -> u64 {
-        self.graph_epoch
-    }
-
-    /// Returns the `child_edits` snapshot count at which the persisted graph
-    /// was built (`0` when `graph_epoch == 0`).
-    #[must_use]
-    pub const fn graph_edits(self) -> u64 {
-        self.graph_edits
-    }
-
     /// Returns the 16-byte commutative homomorphic digest over all live
     /// `ChildEntry` values (`[0; 16]` for empty internals and level-1 leaves).
     #[must_use]
@@ -350,8 +301,7 @@ impl PartitionHeader {
     }
 
     /// Returns this Header with only its inline transition replaced,
-    /// preserving `parent_hint` and all internal edit, graph, and digest
-    /// authority fields.
+    /// preserving `parent_hint` and `child_digest`.
     pub fn with_transition(mut self, transition: PartitionTransition) -> Result<Self> {
         validate_transition(transition)?;
         self.transition = transition;
@@ -359,8 +309,7 @@ impl PartitionHeader {
     }
 
     /// Returns this Header with both its advisory `parent_hint` and inline
-    /// transition replaced, preserving `level` and all internal edit, graph,
-    /// and digest authority fields.
+    /// transition replaced, preserving `level` and `child_digest`.
     pub(crate) fn with_parent_hint_and_transition(
         mut self,
         parent_hint: Option<PartitionKey>,
@@ -416,18 +365,14 @@ impl PartitionHeader {
             self.cache_epoch,
             self.parent_hint,
             self.transition,
-            self.child_edits,
-            self.graph_epoch,
-            self.graph_edits,
             self.child_digest,
         )
         .map_err(|_| corrupt())
     }
 
     /// Applies one atomic internal membership commit: adjusts `entry_count`,
-    /// increments `cache_epoch` by exactly `+1`, increments `child_edits` by
-    /// `added_count + removed_count`, and homomorphically updates `child_digest`
-    /// while preserving `parent_hint`, `transition`, `graph_epoch`, and `graph_edits`.
+    /// increments `cache_epoch` by exactly `+1`, and homomorphically updates
+    /// `child_digest` while preserving `parent_hint` and `transition`.
     pub(crate) fn apply_internal_membership_commit(
         self,
         added_count: u32,
@@ -444,13 +389,6 @@ impl PartitionHeader {
             .and_then(|remaining| remaining.checked_add(added_count))
             .ok_or_else(corrupt)?;
         let cache_epoch = self.cache_epoch.checked_add(1).ok_or_else(corrupt)?;
-        let edit_delta = u64::from(added_count)
-            .checked_add(u64::from(removed_count))
-            .ok_or_else(corrupt)?;
-        let child_edits = self
-            .child_edits
-            .checked_add(edit_delta)
-            .ok_or_else(corrupt)?;
         let child_digest = u128::from_be_bytes(self.child_digest)
             .wrapping_add(digest_added)
             .wrapping_sub(digest_removed)
@@ -458,36 +396,7 @@ impl PartitionHeader {
         Self {
             entry_count,
             cache_epoch,
-            child_edits,
             child_digest,
-            ..self
-        }
-        .revalidated_internal()
-    }
-
-    /// Publishes an asynchronously built graph snapshot without bumping
-    /// `cache_epoch` or altering membership state.
-    pub(crate) fn with_graph_published(self, graph_epoch: u64, graph_edits: u64) -> Result<Self> {
-        if self.level <= 1 || graph_epoch <= self.graph_epoch {
-            return Err(corrupt());
-        }
-        Self {
-            graph_epoch,
-            graph_edits,
-            ..self
-        }
-        .revalidated_internal()
-    }
-
-    /// Clears persisted graph metadata when dropping a below-threshold graph
-    /// without bumping `cache_epoch`.
-    pub(crate) fn with_graph_dropped(self) -> Result<Self> {
-        if self.level <= 1 || self.graph_epoch == 0 {
-            return Err(corrupt());
-        }
-        Self {
-            graph_epoch: 0,
-            graph_edits: 0,
             ..self
         }
         .revalidated_internal()
@@ -1064,9 +973,6 @@ pub(super) fn encode_partition_header(encoder: &mut Encoder, header: StoredHeade
     if let StoredHeader::Internal(header) = header {
         encoder.u32(header.entry_count);
         encoder.u64(header.cache_epoch);
-        encoder.u64(header.child_edits);
-        encoder.u64(header.graph_epoch);
-        encoder.u64(header.graph_edits);
         encoder.bytes(&header.child_digest);
     }
     Ok(())
@@ -1101,9 +1007,6 @@ pub(super) fn decode_partition_header(decoder: &mut Decoder) -> Result<StoredHea
         _ => {
             let entry_count = decoder.u32()?;
             let cache_epoch = decoder.u64()?;
-            let child_edits = decoder.u64()?;
-            let graph_epoch = decoder.u64()?;
-            let graph_edits = decoder.u64()?;
             let child_digest = decoder.array::<16>()?;
             PartitionHeader::new_internal(
                 level,
@@ -1111,9 +1014,6 @@ pub(super) fn decode_partition_header(decoder: &mut Decoder) -> Result<StoredHea
                 cache_epoch,
                 parent_hint,
                 transition,
-                child_edits,
-                graph_epoch,
-                graph_edits,
                 child_digest,
             )
             .map(StoredHeader::Internal)

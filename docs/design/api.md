@@ -207,24 +207,15 @@ immutable identity comparisons. Limits are:
 | Fields | at most 16 |
 | Encoded Tree Key | schema worst case at most 8 KiB |
 | Leaf partition capacity pair | `1 <= min`, `2 * min <= max <= 65,536`; defaults `64 / 512` |
-| Internal partition capacity pair | `1 <= min <= 128`, `2 * min <= max <= 16,384`; defaults `64 / 16,384` |
+| Internal partition capacity pair | `1 <= min <= 128`, `2 * min <= max <= 16,384`; defaults `64 / 4,096` |
 
 Level 1 selects leaf bounds; higher levels select internal bounds, including
 roots. Roots are exempt from minimum occupancy. Maxima are asynchronous split
 thresholds during online mutation and hard occupancy bounds for settled offline
-construction/refinement. Enabling local graphs does not change these capacity
-pairs.
+construction/refinement.
 
 RaBitQ, online split arity, Lloyd rounds, rotation algorithm, logical codecs, and
 hard safety caps are defined by the Persistent Format in [Storage](storage.md).
-
-`IndexConfig::new` enables partition-local graphs with `M = 16`, construction
-effort `200`, and seed `7`. `with_local_graph(LocalGraphConfig)` overrides those
-parameters (`2 <= M <= 16`, `ef_construction >= M`); `without_local_graph()`
-explicitly disables graphs and requires `Exact` query routing. `local_graph()`
-returns the optional persisted construction parameters. See
-[Partition-local HNSW](partition-local-hnsw.md#foreground-write-routing) for
-foreground write routing over graph-enabled indexes.
 
 ### 4.2 Runtime configuration
 
@@ -274,8 +265,7 @@ ranges before conservative widening; it is not a public Runtime knob.
 `SearchRequest` owns its finite query vector as `Vec<f32>`
 (`SearchRequest::new(vector: impl Into<Vec<f32>>, k: usize)`), `k` in
 `1..=65,536`, an optional `Predicate`, and `SearchOptions`.
-`SearchRequest::validate(&self, config, defaults)` validates dimension,
-`RoutingMode`/`ef_search` compatibility against `config.local_graph()`, the
+`SearchRequest::validate(&self, config, defaults)` validates dimension, the
 optional `Predicate`, and resolves effective `SearchBudgets` by shared
 reference without mutating the request.
 
@@ -287,20 +277,10 @@ search reranks every certified candidate (see
 the count in `SearchBudgetUsage::exact_rerank_candidates`, and sets
 `SearchBudgetExhaustion::exact_rerank_candidates` when the cap trimmed
 candidates.
-`SearchOptions` may override `scanned_tree_keys`, `visited_partitions`,
-`leaf_beam_size`, `routing_mode`, and `ef_search` per request (`leaf_beam_size`
-controls traversal width while `visited_partitions` still bounds total work).
-
-`RoutingMode` has two unit variants — `Exact` and `PartitionLocalHnsw` — and
-does not implement `Default`. `SearchOptions::routing_mode` defaults to `None`
-(automatic policy: `Exact` on graphless indexes, `PartitionLocalHnsw` on
-graph-enabled indexes). `SearchOptions::with_ef_search` sets an optional
-positive HNSW expansion knob (defaulting to `64` when routing via
-`PartitionLocalHnsw`). Explicit `PartitionLocalHnsw` or explicit `ef_search`
-requires a graph-enabled index, and explicit `Exact` rejects an explicit
-`ef_search`; invalid combinations return `InvalidArgument` before foreground
-admission, including on empty indexes. See [Search](search.md#6-search-algorithm)
-for filtered vs unfiltered traversal and local HNSW routing details.
+`SearchOptions` may override `scanned_tree_keys`, `visited_partitions`, and
+`leaf_beam_size` per request (`leaf_beam_size` controls traversal width while
+`visited_partitions` still bounds total work). See
+[Search](search.md#6-search-algorithm) for filtered vs unfiltered traversal.
 
 Leaf Entry scans have no separate budget; all entries in an admitted leaf are
 considered and counted in a 64-bit counter with no exhaustion flag.
@@ -560,7 +540,6 @@ missing or misrouted inputs) return `InvalidArgument` and are never persisted.
 | `workspace` (`with_workspace`) | `None` | Local driver only. `None` enforces zero-disk resident execution (`LimitExceeded` if spill is needed). `Some(dir)` supplies an existing absolute local directory (`<= 3,900` UTF-8 bytes) under which each spilling attempt creates and removes a private `ktann-bulk-*` scratch directory |
 | `parallelism` (`with_parallelism`) | `available_parallelism.clamp(1, 32)` | `1..=256`; per-call CPU and backend-write concurrency; never changes output bytes |
 | `memory_bytes` (`with_memory_bytes`) | `512 MiB` | `> 0`; read by `plan_from_sample`, `emit_records`, and `complete`; sizes shards, ID buckets, and streamed record sub-batches |
-| `graph_memory_bytes` (`with_graph_memory_bytes`) | `256 MiB` | `> 0`; per-call concurrent local HNSW construction ceiling |
 | `scratch_bytes` (`with_scratch_bytes`) | `64 GiB` | Local driver only. `> 0`; workspace disk-scratch ceiling |
 | `max_txn_mutations` / `max_txn_bytes` (`with_txn_limits`) | `5,000` / `4 MiB` | `max_mutations >= 2`, `max_bytes > 0`; capped by adapter admission budgets |
 

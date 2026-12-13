@@ -96,18 +96,10 @@ impl MetricKernel {
         distance_validated(self.clustering_metric(), routing, centroid)
     }
 
-    /// Routing distance from a prepared vector to one persisted centroid code
-    /// under the routing metric (squared Euclidean for `L2`, negated dot
-    /// product otherwise). Exact integer arithmetic makes it bit-identical
-    /// across ISAs.
-    #[inline]
-    pub(crate) fn routing_distance_code(self, query: &CentroidQuery, code: CodeRef<'_>) -> f64 {
-        query.distance(matches!(self.metric, Metric::L2), code)
-    }
-
     /// Converts one exact integer dot from [`CentroidQuery::dot_batch`] into
-    /// the bit-identical routing distance returned by
-    /// [`Self::routing_distance_code`].
+    /// the routing distance under the routing metric (squared Euclidean for
+    /// `L2`, negated dot product otherwise). Exact integer arithmetic makes it
+    /// bit-identical across ISAs.
     #[inline(always)]
     pub(crate) fn routing_distance_from_dot(
         self,
