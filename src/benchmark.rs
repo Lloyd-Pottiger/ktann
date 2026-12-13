@@ -344,92 +344,83 @@ async fn leaf_layout_fingerprint_from_backend<B: Backend>(
     else {
         return Err(corrupt());
     };
-    let raw_allocator = txn
-        .get(Bytes::from(keys::partition_key_allocator_key(index)))
-        .await?
-        .ok_or_else(corrupt)?;
-    let PersistentValue::PartitionKeyAllocator(allocator) =
-        codec.decode(&LogicalKey::PartitionKeyAllocator(index), raw_allocator)?
-    else {
-        return Err(corrupt());
-    };
-    let high_water = allocator.high_water().get();
-    if high_water > 262_144 {
-        return Err(Error::new(ErrorKind::LimitExceeded));
-    }
-
     let dimension = manifest.config().dimension();
     let mut all_leaves: Vec<(PartitionKey, u32)> = Vec::new();
-    let mut level2_parents: Vec<PartitionKey> = Vec::new();
-    let mut start = 1_u64;
-    while start <= high_water {
-        let end = start
-            .saturating_add(DIAGNOSTIC_BATCH as u64 - 1)
-            .min(high_water);
-        let chunk_len =
-            usize::try_from(end - start + 1).map_err(|_| Error::new(ErrorKind::LimitExceeded))?;
-        let mut header_keys = Vec::with_capacity(chunk_len);
-        let mut partitions = Vec::with_capacity(chunk_len);
-        for id in start..=end {
-            let partition = PartitionKey::new(id)?;
-            partitions.push(partition);
-            header_keys.push(keys::header_key(index, &tree_key, partition).into());
-            header_keys.push(keys::leaf_counter_key(index, &tree_key, partition).into());
-        }
-        let header_values = txn.batch_get(header_keys).await?;
-        if header_values.len() != 2 * partitions.len() {
-            return Err(Error::new(ErrorKind::Backend));
-        }
-
-        let mut header_values = header_values.into_iter();
-        for partition in partitions {
-            let (Some(raw), Some(raw_counter)) = (header_values.next(), header_values.next())
-            else {
-                return Err(Error::new(ErrorKind::Backend));
-            };
-            let Some(raw) = raw else {
-                continue;
-            };
-            let counter = raw_counter.map(LeafCounter::decode_raw).transpose()?;
-            let header = StoredHeader::decode_raw(raw)?.with_counter(counter)?;
-            if header.level() == 1 {
-                all_leaves.push((partition, header.entry_count()));
-            } else if header.level() == 2 {
-                level2_parents.push(partition);
-            }
-        }
-        start = end.saturating_add(1);
-    }
-
-    // Collect every leaf's routing centroid from its parent's `ChildEntry`
-    // (a `Ready` leaf's routing centroid lives only in that `ChildEntry`).
     let mut leaf_centroids: BTreeMap<PartitionKey, Vec<u8>> = BTreeMap::new();
-    for parent in level2_parents {
-        let mut range = keys::child_entry_range(index, &tree_key, parent);
-        loop {
-            let page = txn
-                .scan(
-                    &range,
-                    ScanLimits {
-                        item_limit: 256,
-                        byte_limit: 1 << 20,
-                    },
-                )
-                .await?;
-            for item in page.items() {
-                let LogicalKey::ChildEntry { child, .. } = keys::decode_key(&[], item.key())?
+    let mut seen: HashSet<PartitionKey> = HashSet::from([tree.root()]);
+    let mut frontier: Vec<PartitionKey> = vec![tree.root()];
+    let mut visited_partitions = 0_usize;
+
+    while !frontier.is_empty() {
+        let mut next_frontier = Vec::new();
+        for chunk in frontier.chunks(DIAGNOSTIC_BATCH) {
+            visited_partitions = visited_partitions.saturating_add(chunk.len());
+            if visited_partitions > 262_144 {
+                return Err(Error::new(ErrorKind::LimitExceeded));
+            }
+            let mut header_keys = Vec::with_capacity(chunk.len() * 2);
+            for &partition in chunk {
+                header_keys.push(keys::header_key(index, &tree_key, partition).into());
+                header_keys.push(keys::leaf_counter_key(index, &tree_key, partition).into());
+            }
+            let header_values = txn.batch_get(header_keys).await?;
+            if header_values.len() != 2 * chunk.len() {
+                return Err(Error::new(ErrorKind::Backend));
+            }
+
+            let mut header_values = header_values.into_iter();
+            for &partition in chunk {
+                let (Some(raw), Some(raw_counter)) = (header_values.next(), header_values.next())
                 else {
+                    return Err(Error::new(ErrorKind::Backend));
+                };
+                let Some(raw) = raw else {
                     return Err(corrupt());
                 };
-                let centroid = ChildEntry::encoded_centroid_slice(item.value(), dimension)?;
-                leaf_centroids.insert(child, centroid.to_vec());
+                let counter = raw_counter.map(LeafCounter::decode_raw).transpose()?;
+                let header = StoredHeader::decode_raw(raw)?.with_counter(counter)?;
+                if header.level() == 1 {
+                    all_leaves.push((partition, header.entry_count()));
+                } else {
+                    let is_level2 = header.level() == 2;
+                    let mut range = keys::child_entry_range(index, &tree_key, partition);
+                    loop {
+                        let page = txn
+                            .scan(
+                                &range,
+                                ScanLimits {
+                                    item_limit: 256,
+                                    byte_limit: 1 << 20,
+                                },
+                            )
+                            .await?;
+                        for item in page.items() {
+                            let LogicalKey::ChildEntry { child, .. } =
+                                keys::decode_key(&[], item.key())?
+                            else {
+                                return Err(corrupt());
+                            };
+                            if !seen.insert(child) {
+                                return Err(corrupt());
+                            }
+                            if is_level2 {
+                                let centroid =
+                                    ChildEntry::encoded_centroid_slice(item.value(), dimension)?;
+                                leaf_centroids.insert(child, centroid.to_vec());
+                            }
+                            next_frontier.push(child);
+                        }
+                        let Some(next) = page.next_start() else {
+                            break;
+                        };
+                        range = KeyRange::new(next.to_vec(), range.end().to_vec());
+                    }
+                }
             }
-            let Some(next) = page.next_start() else {
-                break;
-            };
-            range = KeyRange::new(next.to_vec(), range.end().to_vec());
         }
+        frontier = next_frontier;
     }
+    all_leaves.sort_unstable_by_key(|&(partition, _)| partition);
 
     let mut hash = Sha256::new();
     hash.update(b"ktann-benchmark-leaf-layout-v1");
