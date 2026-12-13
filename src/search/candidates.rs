@@ -180,8 +180,8 @@ impl PartialOrd for Distance {
 
 /// Vector dimension at which the cap allows `16 * rank` candidates; lower
 /// dimensions allow proportionally more (up to `MAX_LOW_DIMENSION_SCALE`
-/// times), since their 1-bit estimates are looser while their record vectors
-/// are cheaper to rerank.
+/// times), since statistical bounds widen as `1 / sqrt(D - 1)` while record
+/// vectors are cheaper to rerank.
 const CAP_REFERENCE_DIMENSION: usize = 768;
 
 /// Largest low-dimension multiplier on the per-rank candidate allowance.

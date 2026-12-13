@@ -52,7 +52,15 @@ fn malformed_centers_fail_closed() {
 
 #[test]
 fn sign_code_lengths_follow_whole_words() {
-    for (dimension, expected) in [(1, 28), (64, 28), (65, 36), (768, 116)] {
+    for (dimension, expected) in [
+        (1, 36),
+        (64, 36),
+        (65, 52),
+        (128, 52),
+        (256, 84),
+        (257, 60),
+        (768, 116),
+    ] {
         assert_eq!(super::encoded_len(dimension).unwrap(), expected);
     }
     assert_kind(super::encoded_len(0), ErrorKind::InvalidArgument);
@@ -64,29 +72,61 @@ fn sign_code_lengths_follow_whole_words() {
 
 #[test]
 fn sign_codes_round_trip_with_exact_signs_and_zero_padding() {
-    let dimension = 70;
-    let (vectors, center) = seeded_leaf(dimension, 4, 3, 1.0);
-    for vector in &vectors {
-        let code = ValidatedRaBitQ::encode(vector, &center).expect("finite vector encodes");
-        let bytes = code.as_bytes();
-        let (bits, factors) = decode_bits(&code, dimension);
-        assert_eq!(bits.len(), 2);
-        assert_eq!(bits[1] >> (dimension % 64), 0, "padding bits are zero");
-        let view = center.code_ref();
-        for (i, &x) in vector.iter().enumerate() {
-            let residual = f64::from(x) - view.component(i);
-            let bit = bits[i / 64] >> (i % 64) & 1 == 1;
-            assert_eq!(bit, !residual.is_sign_negative());
+    for dimension in [70_usize, 300_usize] {
+        let planes = usize::from(sign::bits_for_dimension(dimension));
+        let words = dimension.div_ceil(64);
+        let (vectors, center) = seeded_leaf(dimension, 4, 3, 1.0);
+        for vector in &vectors {
+            let code = ValidatedRaBitQ::encode(vector, &center).expect("finite vector encodes");
+            let bytes = code.as_bytes();
+            let (bits, factors) = decode_bits(&code, dimension);
+            assert_eq!(bits.len(), planes * words);
+            for plane in 0..planes {
+                let tail_word = bits[(plane + 1) * words - 1];
+                assert_eq!(
+                    tail_word >> (dimension % 64),
+                    0,
+                    "padding bits are zero in plane {plane}"
+                );
+            }
+            let view = center.code_ref();
+            for (i, &x) in vector.iter().enumerate() {
+                let residual = f64::from(x) - view.component(i);
+                // The MSB plane carries the sign bit for both 1-bit and 2-bit codes.
+                let msb_word = bits[(planes - 1) * words + i / 64];
+                let bit = msb_word >> (i % 64) & 1 == 1;
+                assert_eq!(bit, !residual.is_sign_negative());
+            }
+            let norm: f64 = (0..dimension)
+                .map(|i| (f64::from(vector[i]) - view.component(i)).powi(2))
+                .sum::<f64>()
+                .sqrt();
+            assert!((f64::from(factors.residual_norm) - norm).abs() <= 1e-6 * norm);
+            assert!(factors.error_unit.is_finite());
+            let again = ValidatedRaBitQ::validate_bytes(bytes.clone(), dimension).unwrap();
+            assert_eq!(again, code);
         }
-        let norm: f64 = (0..dimension)
-            .map(|i| (f64::from(vector[i]) - view.component(i)).powi(2))
-            .sum::<f64>()
-            .sqrt();
-        assert!((f64::from(factors.residual_norm) - norm).abs() <= 1e-6 * norm);
-        assert!(factors.error_unit.is_finite());
-        let again = ValidatedRaBitQ::validate_bytes(bytes.clone(), dimension).unwrap();
-        assert_eq!(again, code);
     }
+}
+
+#[test]
+fn two_bit_golden_encoding_is_deterministic_and_exact_on_magnitudes() {
+    let center = LeafCenter::origin(4).unwrap();
+    // Magnitudes [4, 4, 1, 1] uniquely select u = [3, 3, 1, 1]:
+    // f(all-1) = 10 / (sqrt(34)*2) = 0.8575 vs f(top-2=3) = 26 / (sqrt(34)*sqrt(20)) = 0.9971.
+    // g = [+3, -3, +1, -1] -> code_val = [3, 0, 2, 1] -> plane0 = 0b1001, plane1 = 0b0101.
+    let vector = [4.0_f32, -4.0, 1.0, -1.0];
+    let code = ValidatedRaBitQ::encode(&vector, &center).unwrap();
+    let (words, factors) = decode_bits(&code, 4);
+    assert_eq!(words, vec![0b1001_u64, 0b0101_u64]);
+    assert_eq!(factors.center_residual, 0.0);
+    assert!((f64::from(factors.residual_norm) - 34.0_f64.sqrt()).abs() < 1e-5);
+    assert!((f64::from(factors.alpha) - (34.0 / 26.0)).abs() < 1e-5);
+    assert_eq!(factors.center_signs, 0.0);
+    assert!(factors.error_unit > 0.0 && factors.error_unit.is_finite());
+    // Re-encoding produces byte-identical persistent output.
+    let again = ValidatedRaBitQ::encode(&vector, &center).unwrap();
+    assert_eq!(code.as_bytes(), again.as_bytes());
 }
 
 #[test]
@@ -140,10 +180,25 @@ fn malformed_sign_codes_fail_closed() {
     // An unscreenable marker must zero `alpha` and `center_signs`.
     assert_corruption(super::validate(&patch(4, f32::INFINITY), 65));
 
-    let mut padded = good.clone();
-    let last = padded.len() - 1;
-    padded[last] |= 0x80;
-    assert_corruption(super::validate(&padded, 65));
+    // Nonzero padding bits in either bit-plane fail closed for 2-bit codes.
+    let plane_bytes = 8 * 65_usize.div_ceil(64);
+    for plane in 0..2 {
+        let mut padded = good.clone();
+        let tail_byte = sign::SIGN_FACTOR_BYTES + (plane + 1) * plane_bytes - 1;
+        padded[tail_byte] |= 0x80;
+        assert_corruption(super::validate(&padded, 65));
+    }
+
+    // High-dimension 1-bit codes also reject nonzero padding bits.
+    let center_hi = LeafCenter::quantize(&[0.25; 300]).unwrap();
+    let vec_hi: Vec<f32> = (0..300).map(|i| (i as f32 * 0.37).sin()).collect();
+    let mut padded_hi = ValidatedRaBitQ::encode(&vec_hi, &center_hi)
+        .unwrap()
+        .into_bytes()
+        .to_vec();
+    let last = padded_hi.len() - 1;
+    padded_hi[last] |= 0x80;
+    assert_corruption(super::validate(&padded_hi, 300));
 }
 
 #[test]
@@ -178,32 +233,39 @@ fn debug_output_redacts_codes_centers_and_queries() {
 
 #[test]
 fn bounds_bracket_exact_distances_for_nearly_every_entry() {
-    let dimension = 256;
-    let (vectors, center) = seeded_leaf(dimension, 512, 11, 1.0);
-    let (queries, _) = seeded_leaf(dimension, 1, 12, 1.0);
-    for metric in [Metric::L2, Metric::Cosine, Metric::InnerProduct] {
-        let query = RaBitQQuery::new(&queries[0], metric).unwrap();
-        let mut violations = 0;
-        let mut width = 0.0;
-        for vector in &vectors {
-            let (optimistic, pessimistic) = entry_bounds(&query, &center, vector);
-            let exact = exact_distance(metric, &queries[0], vector);
-            assert!(optimistic <= pessimistic, "{metric:?}");
-            violations += usize::from(!(optimistic <= exact && exact <= pessimistic));
-            width += pessimistic - optimistic;
+    for dimension in [128_usize, 384_usize] {
+        let (vectors, center) = seeded_leaf(dimension, 512, 11, 1.0);
+        let (queries, _) = seeded_leaf(dimension, 1, 12, 1.0);
+        for metric in [Metric::L2, Metric::Cosine, Metric::InnerProduct] {
+            let query = RaBitQQuery::new(&queries[0], metric).unwrap();
+            let mut violations = 0;
+            let mut width = 0.0;
+            for vector in &vectors {
+                let (optimistic, pessimistic) = entry_bounds(&query, &center, vector);
+                let exact = exact_distance(metric, &queries[0], vector);
+                assert!(optimistic <= pessimistic, "{dimension}D {metric:?}");
+                violations += usize::from(!(optimistic <= exact && exact <= pessimistic));
+                width += pessimistic - optimistic;
+            }
+            // `eps = 2` leaves about 4.6% two-sided violations under the
+            // estimator's near-Gaussian error.
+            assert!(
+                violations <= vectors.len() / 10,
+                "{dimension}D {metric:?}: {violations}"
+            );
+            // Bounds are informative: the mean width is a small fraction of the
+            // spread of exact distances.
+            let exact: Vec<f64> = vectors
+                .iter()
+                .map(|v| exact_distance(metric, &queries[0], v))
+                .collect();
+            let spread = exact.iter().cloned().fold(f64::NEG_INFINITY, f64::max)
+                - exact.iter().cloned().fold(f64::INFINITY, f64::min);
+            assert!(
+                width / vectors.len() as f64 <= spread,
+                "{dimension}D {metric:?}"
+            );
         }
-        // `eps = 2` leaves about 4.6% two-sided violations under the
-        // estimator's near-Gaussian error.
-        assert!(violations <= vectors.len() / 10, "{metric:?}: {violations}");
-        // Bounds are informative: the mean width is a small fraction of the
-        // spread of exact distances.
-        let exact: Vec<f64> = vectors
-            .iter()
-            .map(|v| exact_distance(metric, &queries[0], v))
-            .collect();
-        let spread = exact.iter().cloned().fold(f64::NEG_INFINITY, f64::max)
-            - exact.iter().cloned().fold(f64::INFINITY, f64::min);
-        assert!(width / vectors.len() as f64 <= spread, "{metric:?}");
     }
 }
 
@@ -231,7 +293,7 @@ fn unscreenable_entries_get_unbounded_distances() {
     let center = LeafCenter::quantize(&[0.0; 4]).unwrap();
     for kernel in DotKernel::supported() {
         let query = RaBitQQuery::with_kernel(&[0.3, 0.1, -0.2, 0.4], Metric::L2, kernel);
-        let bounds = rows_bounds(&query, &center, &[vec![0_u64]], &[factors]);
+        let bounds = rows_bounds(&query, &center, &[vec![0_u64, 0_u64]], &[factors]);
         assert_eq!(bounds, [(f64::NEG_INFINITY, f64::INFINITY)]);
     }
 }
@@ -274,10 +336,11 @@ proptest! {
         assert_bit_sums(&query, rows);
     }
 
-    /// Prepared queries produce bit-identical bounds under every kernel.
+    /// Prepared queries produce bit-identical bounds under every kernel across
+    /// both 2-bit (`D <= 256`) and 1-bit (`D > 256`) dimensions.
     #[test]
     fn bounds_agree_across_kernels(
-        entries in prop::collection::vec((-1e3_f32..1e3, -1e3_f32..1e3, -1e3_f32..1e3), 2..200),
+        entries in prop::collection::vec((-1e3_f32..1e3, -1e3_f32..1e3, -1e3_f32..1e3), 2..=320),
     ) {
         let query: Vec<f32> = entries.iter().map(|e| e.0).collect();
         let vector: Vec<f32> = entries.iter().map(|e| e.1).collect();
@@ -317,41 +380,42 @@ fn bit_sums_stay_exact_at_the_largest_dimension() {
 /// kernel and metric, equal to the per-entry estimator evaluated directly.
 #[test]
 fn block_bounds_match_the_scalar_estimator_across_kernels() {
-    let dimension = 200;
-    let (vectors, center) = seeded_leaf(dimension, 37, 21, 1.0);
-    let (queries, _) = seeded_leaf(dimension, 1, 22, 1.0);
-    let mut rows = Vec::new();
-    let mut factors = Vec::new();
-    for vector in &vectors {
-        let code = ValidatedRaBitQ::encode(vector, &center).unwrap();
-        let (bits, entry_factors) = decode_bits(&code, dimension);
-        factors.push(entry_factors);
-        rows.push(bits);
-    }
-    factors[5] = SignFactors {
-        error_unit: f32::INFINITY,
-        ..SignFactors::default()
-    };
-    let as_bits = |bounds: &[(f64, f64)]| -> Vec<(u64, u64)> {
-        bounds
-            .iter()
-            .map(|b| (b.0.to_bits(), b.1.to_bits()))
-            .collect()
-    };
-    for metric in [Metric::L2, Metric::Cosine, Metric::InnerProduct] {
-        let reference: Vec<(f64, f64)> = rows
-            .iter()
-            .zip(&factors)
-            .map(|(row, &factor)| scalar_bounds(metric, &queries[0], &center, row, factor))
-            .collect();
-        for kernel in DotKernel::supported() {
-            let query = RaBitQQuery::with_kernel(&queries[0], metric, kernel);
-            let bounds = rows_bounds(&query, &center, &rows, &factors);
-            assert_eq!(
-                as_bits(&bounds),
-                as_bits(&reference),
-                "{kernel:?} {metric:?}"
-            );
+    for dimension in [200_usize, 320_usize] {
+        let (vectors, center) = seeded_leaf(dimension, 37, 21, 1.0);
+        let (queries, _) = seeded_leaf(dimension, 1, 22, 1.0);
+        let mut rows = Vec::new();
+        let mut factors = Vec::new();
+        for vector in &vectors {
+            let code = ValidatedRaBitQ::encode(vector, &center).unwrap();
+            let (bits, entry_factors) = decode_bits(&code, dimension);
+            factors.push(entry_factors);
+            rows.push(bits);
+        }
+        factors[5] = SignFactors {
+            error_unit: f32::INFINITY,
+            ..SignFactors::default()
+        };
+        let as_bits = |bounds: &[(f64, f64)]| -> Vec<(u64, u64)> {
+            bounds
+                .iter()
+                .map(|b| (b.0.to_bits(), b.1.to_bits()))
+                .collect()
+        };
+        for metric in [Metric::L2, Metric::Cosine, Metric::InnerProduct] {
+            let reference: Vec<(f64, f64)> = rows
+                .iter()
+                .zip(&factors)
+                .map(|(row, &factor)| scalar_bounds(metric, &queries[0], &center, row, factor))
+                .collect();
+            for kernel in DotKernel::supported() {
+                let query = RaBitQQuery::with_kernel(&queries[0], metric, kernel);
+                let bounds = rows_bounds(&query, &center, &rows, &factors);
+                assert_eq!(
+                    as_bits(&bounds),
+                    as_bits(&reference),
+                    "{dimension}D {kernel:?} {metric:?}"
+                );
+            }
         }
     }
 }
@@ -429,7 +493,8 @@ fn rows_bounds(
     factors: &[SignFactors],
 ) -> Vec<(f64, f64)> {
     let words = query.dimension().div_ceil(64);
-    let blocks = SignBlocks::from_rows(words, &rows.concat(), factors).unwrap();
+    let planes = sign::bits_for_dimension(query.dimension());
+    let blocks = SignBlocks::from_plane_rows(words, planes, &rows.concat(), factors).unwrap();
     for (entry, row) in rows.iter().enumerate() {
         assert_eq!(&blocks.row(entry), row);
     }
@@ -473,10 +538,19 @@ fn scalar_bounds(
         })
         .sum::<f64>()
         .sqrt();
-    let bit_sum: i32 = (0..q.len())
-        .filter(|&i| row[i / 64] >> (i % 64) & 1 == 1)
-        .map(|i| a[i])
-        .sum();
+    let planes = sign::bits_for_dimension(q.len());
+    let words = q.len().div_ceil(64);
+    let mut bit_sum = 0_i32;
+    for i in 0..q.len() {
+        let mut code_val = 0_i32;
+        for plane in 0..usize::from(planes) {
+            if row[plane * words + i / 64] >> (i % 64) & 1 == 1 {
+                code_val |= 1 << plane;
+            }
+        }
+        bit_sum += a[i] * code_val;
+    }
+    let max_level = (1_i32 << planes) - 1;
     // `<q, ĉ>` in the probe's fixed eight-lane order.
     let view = center.code_ref();
     let mut lanes = [0.0_f64; 8];
@@ -491,7 +565,7 @@ fn scalar_bounds(
     let distance = (norm_sq - 2.0 * query_center + center.code_ref().norm_sq())
         .max(0.0)
         .sqrt();
-    let sign_dot = scale * f64::from(2 * bit_sum - a.iter().sum::<i32>());
+    let sign_dot = scale * f64::from(2 * bit_sum - max_level * a.iter().sum::<i32>());
     let center_residual = f64::from(factors.center_residual);
     let residual_norm = f64::from(factors.residual_norm);
     let correction = f64::from(factors.alpha) * (sign_dot - f64::from(factors.center_signs));

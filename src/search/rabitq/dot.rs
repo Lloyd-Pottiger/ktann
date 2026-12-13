@@ -136,7 +136,7 @@ impl DotKernel {
         match self.0 {
             Isa::Portable => {
                 let sums = portable::block_sums(query.tables(), block);
-                score::block_bounds(query, probe, &sums, block.factors, out);
+                score::block_bounds(query, probe, &sums, block.factors, block.bits, out);
             }
             // SAFETY: `detect` or `supported` confirmed the target features.
             #[cfg(target_arch = "x86_64")]
@@ -183,35 +183,45 @@ mod portable {
         planes
     }
 
-    /// Byte-plane popcounts: `sum(u * b) = sum_m 2^m popcount(P_m & b)`.
+    /// Byte-plane popcounts across all bit-planes:
+    /// `sum_p 2^p sum(u * b_p) - 128 * weighted_ones`.
     #[inline(always)]
     pub(super) fn block_sums(planes: &[u8], block: SignBlock<'_>) -> [i32; BLOCK] {
         let row_bytes = planes.len() / 8;
         let units = row_bytes / UNIT_ROW_BYTES;
-        let mut totals = [0_u32; BLOCK];
-        for first in (0..units).step_by(UNITS_PER_FLUSH) {
-            let mut counts = [[0_u8; BLOCK]; 8];
-            for unit in first..(first + UNITS_PER_FLUSH).min(units) {
-                let codes = &block.codes[unit * UNIT_BYTES..(unit + 1) * UNIT_BYTES];
-                for (k, lanes) in codes.as_chunks::<BLOCK>().0.iter().enumerate() {
-                    let p = unit * UNIT_ROW_BYTES + k;
-                    for (plane, counts) in counts.iter_mut().enumerate() {
-                        let mask = planes[plane * row_bytes + p];
-                        for (count, &byte) in counts.iter_mut().zip(lanes) {
-                            *count += (byte & mask).count_ones() as u8;
+        let plane_block_bytes = row_bytes * BLOCK;
+        let mut grand = [0_u32; BLOCK];
+        for bit_plane in (0..usize::from(block.bits)).rev() {
+            let plane_codes =
+                &block.codes[bit_plane * plane_block_bytes..(bit_plane + 1) * plane_block_bytes];
+            let mut totals = [0_u32; BLOCK];
+            for first in (0..units).step_by(UNITS_PER_FLUSH) {
+                let mut counts = [[0_u8; BLOCK]; 8];
+                for unit in first..(first + UNITS_PER_FLUSH).min(units) {
+                    let codes = &plane_codes[unit * UNIT_BYTES..(unit + 1) * UNIT_BYTES];
+                    for (k, lanes) in codes.as_chunks::<BLOCK>().0.iter().enumerate() {
+                        let p = unit * UNIT_ROW_BYTES + k;
+                        for (plane, counts) in counts.iter_mut().enumerate() {
+                            let mask = planes[plane * row_bytes + p];
+                            for (count, &byte) in counts.iter_mut().zip(lanes) {
+                                *count += (byte & mask).count_ones() as u8;
+                            }
                         }
                     }
                 }
-            }
-            for (plane, counts) in counts.iter().enumerate() {
-                for (total, &count) in totals.iter_mut().zip(counts) {
-                    *total += u32::from(count) << plane;
+                for (plane, counts) in counts.iter().enumerate() {
+                    for (total, &count) in totals.iter_mut().zip(counts) {
+                        *total += u32::from(count) << plane;
+                    }
                 }
+            }
+            for (g, &t) in grand.iter_mut().zip(&totals) {
+                *g = (*g << 1) + t;
             }
         }
         let mut sums = [0_i32; BLOCK];
-        for ((sum, &total), &ones) in sums.iter_mut().zip(&totals).zip(&block.factors.ones) {
-            *sum = total as i32 - 128 * i32::from(ones);
+        for ((sum, &total), &ones) in sums.iter_mut().zip(&grand).zip(&block.factors.ones) {
+            *sum = total as i32 - 128 * (ones as i32);
         }
         sums
     }
@@ -222,8 +232,8 @@ mod portable {
 #[cfg(target_arch = "x86_64")]
 mod x86 {
     use std::arch::x86_64::{
-        __m128i, __m256i, __m512i, _mm256_add_epi8, _mm256_add_epi16, _mm256_add_epi32,
-        _mm256_and_si256, _mm256_castsi256_si128, _mm256_cvtepu16_epi32, _mm256_extracti128_si256,
+        __m256i, __m512i, _mm256_add_epi8, _mm256_add_epi16, _mm256_add_epi32, _mm256_and_si256,
+        _mm256_castsi256_si128, _mm256_cvtepu16_epi32, _mm256_extracti128_si256,
         _mm256_loadu_si256, _mm256_permute2x128_si256, _mm256_set1_epi8, _mm256_setzero_si256,
         _mm256_shuffle_epi8, _mm256_slli_epi16, _mm256_slli_epi32, _mm256_srli_epi16,
         _mm256_storeu_si256, _mm256_sub_epi16, _mm256_sub_epi32, _mm256_unpackhi_epi32,
@@ -317,23 +327,27 @@ mod x86 {
         _mm256_add_epi32(total, _mm256_add_epi32(low, _mm256_slli_epi32::<4>(high)))
     }
 
-    /// Interleaves even- and odd-entry totals of `sum(u * b)` into entry
-    /// order and subtracts `128 * ones`.
+    /// Interleaves even- and odd-entry totals of `sum(u * c)` into entry
+    /// order and subtracts `128 * weighted_ones`.
     #[inline]
     #[target_feature(enable = "avx2")]
-    fn finish256(even: __m256i, odd: __m256i, ones: &[u16; BLOCK]) -> [i32; BLOCK] {
+    fn finish256(even: __m256i, odd: __m256i, ones: &[u32; BLOCK]) -> [i32; BLOCK] {
         let first = _mm256_unpacklo_epi32(even, odd);
         let second = _mm256_unpackhi_epi32(even, odd);
-        // SAFETY: the 32-byte load reads exactly `ones`.
-        let ones = unsafe { _mm256_loadu_si256(ones.as_ptr().cast::<__m256i>()) };
-        let bias = |ones: __m128i| _mm256_slli_epi32::<7>(_mm256_cvtepu16_epi32(ones));
+        // SAFETY: the two 32-byte loads read exactly `ones`.
+        let (ones_lo, ones_hi) = unsafe {
+            (
+                _mm256_loadu_si256(ones.as_ptr().cast::<__m256i>()),
+                _mm256_loadu_si256(ones.as_ptr().add(8).cast::<__m256i>()),
+            )
+        };
         let low = _mm256_sub_epi32(
             _mm256_permute2x128_si256::<0x20>(first, second),
-            bias(_mm256_castsi256_si128(ones)),
+            _mm256_slli_epi32::<7>(ones_lo),
         );
         let high = _mm256_sub_epi32(
             _mm256_permute2x128_si256::<0x31>(first, second),
-            bias(_mm256_extracti128_si256::<1>(ones)),
+            _mm256_slli_epi32::<7>(ones_hi),
         );
         let mut sums = [0_i32; BLOCK];
         // SAFETY: the two 32-byte stores fill exactly `sums`.
@@ -351,60 +365,69 @@ mod x86 {
     /// both slices for any lengths.
     #[target_feature(enable = "avx2")]
     pub(super) unsafe fn block_sums_avx2(tables: &[u8], block: SignBlock<'_>) -> [i32; BLOCK] {
-        debug_assert_eq!(tables.len(), 4 * block.codes.len());
-        let units = (block.codes.len() / UNIT_BYTES).min(tables.len() / TABLE_UNIT_BYTES);
-        let codes = block.codes.as_ptr();
-        let tables = tables.as_ptr();
+        let bits = usize::from(block.bits);
+        let plane_bytes = block.codes.len() / bits;
+        debug_assert_eq!(tables.len(), 4 * plane_bytes);
+        let units = (plane_bytes / UNIT_BYTES).min(tables.len() / TABLE_UNIT_BYTES);
+        let tables_ptr = tables.as_ptr();
         let nibble = _mm256_set1_epi8(0x0f);
         let zero = _mm256_setzero_si256();
-        let (mut total_even, mut total_odd) = (zero, zero);
-        for first in (0..units).step_by(STEPS_PER_FLUSH) {
-            let (mut low_even, mut low_odd, mut high_even, mut high_odd) = (zero, zero, zero, zero);
-            for unit in first..(first + STEPS_PER_FLUSH).min(units) {
-                let (mut l, mut h) = (zero, zero);
-                for half in 0..2 {
-                    let offset = unit * UNIT_BYTES + half * 32;
-                    let table = unit * TABLE_UNIT_BYTES + half * 32;
-                    // SAFETY: `unit < units` bounds the unit by both
-                    // `block.codes.len() / 64` and `tables.len() / 256`, so
-                    // every 32-byte read stays inside its slice.
-                    let (c, tl, th, tl_hi, th_hi) = unsafe {
-                        (
-                            _mm256_loadu_si256(codes.add(offset).cast::<__m256i>()),
-                            _mm256_loadu_si256(tables.add(table).cast::<__m256i>()),
-                            _mm256_loadu_si256(tables.add(table + 64).cast::<__m256i>()),
-                            _mm256_loadu_si256(tables.add(table + 128).cast::<__m256i>()),
-                            _mm256_loadu_si256(tables.add(table + 192).cast::<__m256i>()),
-                        )
-                    };
-                    let lo = _mm256_and_si256(c, nibble);
-                    let hi = _mm256_and_si256(_mm256_srli_epi16::<4>(c), nibble);
-                    l = _mm256_add_epi8(
-                        l,
-                        _mm256_add_epi8(
-                            _mm256_shuffle_epi8(tl, lo),
-                            _mm256_shuffle_epi8(tl_hi, hi),
-                        ),
-                    );
-                    h = _mm256_add_epi8(
-                        h,
-                        _mm256_add_epi8(
-                            _mm256_shuffle_epi8(th, lo),
-                            _mm256_shuffle_epi8(th_hi, hi),
-                        ),
-                    );
+        let (mut grand_even, mut grand_odd) = (zero, zero);
+        for bit_plane in (0..bits).rev() {
+            // SAFETY: `bit_plane < bits` and `bits * plane_bytes <= block.codes.len()`.
+            let codes = unsafe { block.codes.as_ptr().add(bit_plane * plane_bytes) };
+            let (mut total_even, mut total_odd) = (zero, zero);
+            for first in (0..units).step_by(STEPS_PER_FLUSH) {
+                let (mut low_even, mut low_odd, mut high_even, mut high_odd) =
+                    (zero, zero, zero, zero);
+                for unit in first..(first + STEPS_PER_FLUSH).min(units) {
+                    let (mut l, mut h) = (zero, zero);
+                    for half in 0..2 {
+                        let offset = unit * UNIT_BYTES + half * 32;
+                        let table = unit * TABLE_UNIT_BYTES + half * 32;
+                        // SAFETY: `unit < units` bounds the unit by both
+                        // `plane_bytes / 64` and `tables.len() / 256`, so
+                        // every 32-byte read stays inside its slice.
+                        let (c, tl, th, tl_hi, th_hi) = unsafe {
+                            (
+                                _mm256_loadu_si256(codes.add(offset).cast::<__m256i>()),
+                                _mm256_loadu_si256(tables_ptr.add(table).cast::<__m256i>()),
+                                _mm256_loadu_si256(tables_ptr.add(table + 64).cast::<__m256i>()),
+                                _mm256_loadu_si256(tables_ptr.add(table + 128).cast::<__m256i>()),
+                                _mm256_loadu_si256(tables_ptr.add(table + 192).cast::<__m256i>()),
+                            )
+                        };
+                        let lo = _mm256_and_si256(c, nibble);
+                        let hi = _mm256_and_si256(_mm256_srli_epi16::<4>(c), nibble);
+                        l = _mm256_add_epi8(
+                            l,
+                            _mm256_add_epi8(
+                                _mm256_shuffle_epi8(tl, lo),
+                                _mm256_shuffle_epi8(tl_hi, hi),
+                            ),
+                        );
+                        h = _mm256_add_epi8(
+                            h,
+                            _mm256_add_epi8(
+                                _mm256_shuffle_epi8(th, lo),
+                                _mm256_shuffle_epi8(th_hi, hi),
+                            ),
+                        );
+                    }
+                    low_even = _mm256_add_epi16(low_even, l);
+                    low_odd = _mm256_add_epi16(low_odd, _mm256_srli_epi16::<8>(l));
+                    high_even = _mm256_add_epi16(high_even, h);
+                    high_odd = _mm256_add_epi16(high_odd, _mm256_srli_epi16::<8>(h));
                 }
-                low_even = _mm256_add_epi16(low_even, l);
-                low_odd = _mm256_add_epi16(low_odd, _mm256_srli_epi16::<8>(l));
-                high_even = _mm256_add_epi16(high_even, h);
-                high_odd = _mm256_add_epi16(high_odd, _mm256_srli_epi16::<8>(h));
+                let (low_even, low_odd) = fold256(low_even, low_odd);
+                let (high_even, high_odd) = fold256(high_even, high_odd);
+                total_even = combine(total_even, low_even, high_even);
+                total_odd = combine(total_odd, low_odd, high_odd);
             }
-            let (low_even, low_odd) = fold256(low_even, low_odd);
-            let (high_even, high_odd) = fold256(high_even, high_odd);
-            total_even = combine(total_even, low_even, high_even);
-            total_odd = combine(total_odd, low_odd, high_odd);
+            grand_even = _mm256_add_epi32(_mm256_slli_epi32::<1>(grand_even), total_even);
+            grand_odd = _mm256_add_epi32(_mm256_slli_epi32::<1>(grand_odd), total_odd);
         }
-        finish256(total_even, total_odd, &block.factors.ones)
+        finish256(grand_even, grand_odd, &block.factors.ones)
     }
 
     /// # Safety
@@ -415,61 +438,70 @@ mod x86 {
     /// for any lengths.
     #[target_feature(enable = "avx512f,avx512bw")]
     pub(super) unsafe fn block_sums_avx512(tables: &[u8], block: SignBlock<'_>) -> [i32; BLOCK] {
-        debug_assert_eq!(tables.len(), 4 * block.codes.len());
-        let units = (block.codes.len() / UNIT_BYTES).min(tables.len() / TABLE_UNIT_BYTES);
+        let bits = usize::from(block.bits);
+        let plane_bytes = block.codes.len() / bits;
+        debug_assert_eq!(tables.len(), 4 * plane_bytes);
+        let units = (plane_bytes / UNIT_BYTES).min(tables.len() / TABLE_UNIT_BYTES);
         debug_assert_eq!(units % 2, 0);
-        let codes = block.codes.as_ptr();
-        let tables = tables.as_ptr();
+        let tables_ptr = tables.as_ptr();
         let nibble = _mm512_set1_epi8(0x0f);
         let pairs = units / 2;
         let zero = _mm512_setzero_si512();
-        let (mut total_even, mut total_odd) = (_mm256_setzero_si256(), _mm256_setzero_si256());
-        for first in (0..pairs).step_by(STEPS_PER_FLUSH) {
-            let (mut low_even, mut low_odd, mut high_even, mut high_odd) = (zero, zero, zero, zero);
-            for pair in first..(first + STEPS_PER_FLUSH).min(pairs) {
-                let (mut l, mut h) = (zero, zero);
-                for unit in [2 * pair, 2 * pair + 1] {
-                    let table = unit * TABLE_UNIT_BYTES;
-                    // SAFETY: `unit < 2 * pairs <= units` bounds the unit by
-                    // both `block.codes.len() / 64` and `tables.len() / 256`,
-                    // so every 64-byte read stays inside its slice.
-                    let (c, tl, th, tl_hi, th_hi) = unsafe {
-                        (
-                            _mm512_loadu_si512(codes.add(unit * UNIT_BYTES).cast::<__m512i>()),
-                            _mm512_loadu_si512(tables.add(table).cast::<__m512i>()),
-                            _mm512_loadu_si512(tables.add(table + 64).cast::<__m512i>()),
-                            _mm512_loadu_si512(tables.add(table + 128).cast::<__m512i>()),
-                            _mm512_loadu_si512(tables.add(table + 192).cast::<__m512i>()),
-                        )
-                    };
-                    let lo = _mm512_and_si512(c, nibble);
-                    let hi = _mm512_and_si512(_mm512_srli_epi16::<4>(c), nibble);
-                    l = _mm512_add_epi8(
-                        l,
-                        _mm512_add_epi8(
-                            _mm512_shuffle_epi8(tl, lo),
-                            _mm512_shuffle_epi8(tl_hi, hi),
-                        ),
-                    );
-                    h = _mm512_add_epi8(
-                        h,
-                        _mm512_add_epi8(
-                            _mm512_shuffle_epi8(th, lo),
-                            _mm512_shuffle_epi8(th_hi, hi),
-                        ),
-                    );
+        let (mut grand_even, mut grand_odd) = (_mm256_setzero_si256(), _mm256_setzero_si256());
+        for bit_plane in (0..bits).rev() {
+            // SAFETY: `bit_plane < bits` and `bits * plane_bytes <= block.codes.len()`.
+            let codes = unsafe { block.codes.as_ptr().add(bit_plane * plane_bytes) };
+            let (mut total_even, mut total_odd) = (_mm256_setzero_si256(), _mm256_setzero_si256());
+            for first in (0..pairs).step_by(STEPS_PER_FLUSH) {
+                let (mut low_even, mut low_odd, mut high_even, mut high_odd) =
+                    (zero, zero, zero, zero);
+                for pair in first..(first + STEPS_PER_FLUSH).min(pairs) {
+                    let (mut l, mut h) = (zero, zero);
+                    for unit in [2 * pair, 2 * pair + 1] {
+                        let table = unit * TABLE_UNIT_BYTES;
+                        // SAFETY: `unit < 2 * pairs <= units` bounds the unit by
+                        // both `plane_bytes / 64` and `tables.len() / 256`,
+                        // so every 64-byte read stays inside its slice.
+                        let (c, tl, th, tl_hi, th_hi) = unsafe {
+                            (
+                                _mm512_loadu_si512(codes.add(unit * UNIT_BYTES).cast::<__m512i>()),
+                                _mm512_loadu_si512(tables_ptr.add(table).cast::<__m512i>()),
+                                _mm512_loadu_si512(tables_ptr.add(table + 64).cast::<__m512i>()),
+                                _mm512_loadu_si512(tables_ptr.add(table + 128).cast::<__m512i>()),
+                                _mm512_loadu_si512(tables_ptr.add(table + 192).cast::<__m512i>()),
+                            )
+                        };
+                        let lo = _mm512_and_si512(c, nibble);
+                        let hi = _mm512_and_si512(_mm512_srli_epi16::<4>(c), nibble);
+                        l = _mm512_add_epi8(
+                            l,
+                            _mm512_add_epi8(
+                                _mm512_shuffle_epi8(tl, lo),
+                                _mm512_shuffle_epi8(tl_hi, hi),
+                            ),
+                        );
+                        h = _mm512_add_epi8(
+                            h,
+                            _mm512_add_epi8(
+                                _mm512_shuffle_epi8(th, lo),
+                                _mm512_shuffle_epi8(th_hi, hi),
+                            ),
+                        );
+                    }
+                    low_even = _mm512_add_epi16(low_even, l);
+                    low_odd = _mm512_add_epi16(low_odd, _mm512_srli_epi16::<8>(l));
+                    high_even = _mm512_add_epi16(high_even, h);
+                    high_odd = _mm512_add_epi16(high_odd, _mm512_srli_epi16::<8>(h));
                 }
-                low_even = _mm512_add_epi16(low_even, l);
-                low_odd = _mm512_add_epi16(low_odd, _mm512_srli_epi16::<8>(l));
-                high_even = _mm512_add_epi16(high_even, h);
-                high_odd = _mm512_add_epi16(high_odd, _mm512_srli_epi16::<8>(h));
+                let (low_even, low_odd) = fold512(low_even, low_odd);
+                let (high_even, high_odd) = fold512(high_even, high_odd);
+                total_even = combine(total_even, low_even, high_even);
+                total_odd = combine(total_odd, low_odd, high_odd);
             }
-            let (low_even, low_odd) = fold512(low_even, low_odd);
-            let (high_even, high_odd) = fold512(high_even, high_odd);
-            total_even = combine(total_even, low_even, high_even);
-            total_odd = combine(total_odd, low_odd, high_odd);
+            grand_even = _mm256_add_epi32(_mm256_slli_epi32::<1>(grand_even), total_even);
+            grand_odd = _mm256_add_epi32(_mm256_slli_epi32::<1>(grand_odd), total_odd);
         }
-        finish256(total_even, total_odd, &block.factors.ones)
+        finish256(grand_even, grand_odd, &block.factors.ones)
     }
 
     /// Leaf-scan entry point compiled with AVX2 so the shared bound
@@ -487,7 +519,7 @@ mod x86 {
     ) {
         // SAFETY: this function's contract.
         let sums = unsafe { block_sums_avx2(query.tables(), block) };
-        score::block_bounds(query, probe, &sums, block.factors, out);
+        score::block_bounds(query, probe, &sums, block.factors, block.bits, out);
     }
 
     /// Leaf-scan entry point compiled with AVX-512 so the shared bound
@@ -505,7 +537,7 @@ mod x86 {
     ) {
         // SAFETY: this function's contract.
         let sums = unsafe { block_sums_avx512(query.tables(), block) };
-        score::block_bounds(query, probe, &sums, block.factors, out);
+        score::block_bounds(query, probe, &sums, block.factors, block.bits, out);
     }
 
     /// # Safety

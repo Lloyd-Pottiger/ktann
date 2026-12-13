@@ -1,25 +1,38 @@
-//! Center-relative 1-bit RaBitQ codes: the persistent Leaf Entry code.
+//! Center-relative dimension-adaptive 1/2-bit RaBitQ codes: the persistent Leaf
+//! Entry code.
 //!
 //! Every Leaf Entry of one leaf is encoded against that leaf's immutable
 //! encoding center `ĉ` (an `i8` RaBitQ code of a nearby point, stored once per
 //! leaf). For the preprocessed rotated vector `x` and residual `r = x - ĉ`,
-//! the code keeps the sign bits `b_i = [r_i >= 0]` plus five `f32` factors, so
-//! a 768-dimensional entry costs 116 bytes instead of a full `i8` code.
+//! the code keeps `B` bit-planes per coordinate (`B = 2` for `D <= 256`,
+//! `B = 1` for `D > 256`) plus five `f32` factors:
+//!
+//! - **High dimensions (`D > 256`, `B = 1`)**: 1-bit sign codes `c_i ∈ {0, 1}`
+//!   mapping to symmetric levels `g_i = 2 c_i - 1 ∈ {-1, +1}` (116 bytes at
+//!   `D = 768`).
+//! - **Low dimensions (`D <= 256`, `B = 2`)**: Extended RaBitQ 2-bit codes
+//!   `c_i ∈ {0, 1, 2, 3}` mapping to symmetric odd levels
+//!   `g_i = 2 c_i - 3 ∈ {-3, -1, +1, +3}` (52 bytes at `D = 128`). Each
+//!   vector's magnitude assignment `|g_i| ∈ {1, 3}` is chosen via an exact
+//!   deterministic `O(D log D)` sweep maximizing `<r, g> / ||g||`, cutting the
+//!   `1 / sqrt(D - 1)` statistical error more than twofold where 1-bit bounds
+//!   otherwise amplify random `VectorRecord` reads.
 //!
 //! For a query `q` (and its `i8` quantization `q̂ = s * a`), the RaBitQ
-//! estimator (Gao & Long, SIGMOD 2024) gives
+//! estimator (Gao & Long, SIGMOD 2024/2025) gives
 //! `<q, x> = <q, ĉ> + <ĉ, r> + <q - ĉ, r>`, estimating the last term by
-//! `alpha * (<q̂, 2b - 1> - <ĉ, 2b - 1>)` with `alpha = ||r||^2 / sum(|r_i|)`.
-//! With `f = sum(|r_i|) / (sqrt(D) * ||r||)`, its error is at most
+//! `alpha * (<q̂, g> - <ĉ, g>)` with `alpha = ||r||^2 / <r, g>`.
+//! With `f = <r, g> / (||r|| * ||g||)`, its error is at most
 //! `eps * ||q - ĉ|| * ||r|| * sqrt(1 - f^2) / (f * sqrt(D - 1))` with high
 //! probability, and replacing `q` by `q̂` adds at most `||q - q̂|| * ||r||`.
 //! Search turns these into optimistic and pessimistic distances.
 //!
-//! Layout (`SIGN_FACTOR_BYTES + 8 * ceil(D / 64)` bytes, little-endian):
+//! Layout (`SIGN_FACTOR_BYTES + B * 8 * ceil(D / 64)` bytes, little-endian):
 //! `center_residual = <ĉ, r>`, `residual_norm = ||r||`, `alpha`,
-//! `center_signs = <ĉ, 2b - 1>`, `error_unit = ||r|| sqrt(1 - f^2) / (f
-//! sqrt(D - 1))` as `f32`, then the sign words (bit `i` of word `w` is
-//! dimension `64 w + i`; padding bits are zero). The estimate is exact
+//! `center_signs = <ĉ, g>`, `error_unit = ||r|| sqrt(1 - f^2) / (f
+//! sqrt(D - 1))` as `f32`, followed by `B` contiguous bit-planes in LSB-first
+//! order (plane `p` holds bit `p` of `c_i` at bit `i % 64` of word `i / 64`;
+//! padding bits above `D` are zero in every plane). The estimate is exact
 //! (`error_unit = 0`) when `r = 0` or every `|r_i|` is equal (`f >= 1`,
 //! including `D = 1`). An entry whose factors lose `f32` precision stores
 //! zeros and `error_unit = +inf`, so search always scores it exactly.
@@ -29,31 +42,46 @@ use bytes::Bytes;
 use super::CodeRef;
 use crate::api::{Error, ErrorKind, MAX_DIMENSION, Result};
 
-/// Bytes of the five `f32` factors preceding the sign words.
+/// Bytes of the five `f32` factors preceding the bit-plane words.
 pub(crate) const SIGN_FACTOR_BYTES: usize = 20;
 
-/// Decoded per-entry factors of one sign code.
+/// Maximum vector dimension using 2-bit Extended RaBitQ leaf codes; higher
+/// dimensions use 1-bit sign codes to minimize sequential leaf-scan bytes.
+pub(crate) const TWO_BIT_MAX_DIMENSION: usize = 256;
+
+/// Returns the Leaf Entry RaBitQ bit-width (`2` for `D <= 256`, `1` for
+/// `D > 256`) determined purely by vector dimension.
+pub(crate) const fn bits_for_dimension(dimension: usize) -> u8 {
+    if dimension <= TWO_BIT_MAX_DIMENSION {
+        2
+    } else {
+        1
+    }
+}
+
+/// Decoded per-entry factors of one Leaf Entry RaBitQ code.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct SignFactors {
     /// `<ĉ, r>`.
     pub(crate) center_residual: f32,
     /// `||r||`.
     pub(crate) residual_norm: f32,
-    /// `||r||^2 / sum(|r_i|)`; zero for unscreenable entries.
+    /// `||r||^2 / <r, g>`; zero for unscreenable entries.
     pub(crate) alpha: f32,
-    /// `<ĉ, 2b - 1>`; zero for unscreenable entries.
+    /// `<ĉ, g>`; zero for unscreenable entries.
     pub(crate) center_signs: f32,
     /// Estimator error per unit `||q - ĉ||` before `eps`; `+inf` when the
     /// entry must always be scored exactly.
     pub(crate) error_unit: f32,
 }
 
-/// Returns the encoded sign-code length for `dimension`.
+/// Returns the encoded Leaf Entry code length for `dimension`.
 pub(crate) fn encoded_len(dimension: usize) -> Result<usize> {
     if !(1..=MAX_DIMENSION).contains(&dimension) {
         return Err(Error::invalid_argument());
     }
-    Ok(SIGN_FACTOR_BYTES + 8 * dimension.div_ceil(64))
+    let bits = usize::from(bits_for_dimension(dimension));
+    Ok(SIGN_FACTOR_BYTES + bits * 8 * dimension.div_ceil(64))
 }
 
 /// Encodes a finite preprocessed rotated `vector` against `center`.
@@ -63,6 +91,16 @@ pub(crate) fn encode(vector: &[f32], center: CodeRef<'_>) -> Result<Bytes> {
     if center.codes.len() != dimension || vector.iter().any(|v| !v.is_finite()) {
         return Err(Error::invalid_argument());
     }
+    match bits_for_dimension(dimension) {
+        1 => encode_1bit(vector, center, len),
+        2 => encode_2bit(vector, center, len),
+        _ => unreachable!("bits_for_dimension returns only 1 or 2"),
+    }
+}
+
+/// Encodes a 1-bit sign code (`g_i ∈ {-1, +1}`) for `D > 256`.
+fn encode_1bit(vector: &[f32], center: CodeRef<'_>, len: usize) -> Result<Bytes> {
+    let dimension = vector.len();
     let words = dimension.div_ceil(64);
     let mut bits = vec![0_u64; words];
     let (mut abs_sum, mut norm_sq, mut center_residual, mut center_signs) =
@@ -82,8 +120,8 @@ pub(crate) fn encode(vector: &[f32], center: CodeRef<'_>) -> Result<Bytes> {
     }
     let norm = norm_sq.sqrt();
     // The estimator is exact (up to query quantization) when `r = 0` or when
-    // every `|r_i|` is equal (`f >= 1`, always so at `D = 1`): then
-    // `r = alpha * (2b - 1)` and the error term vanishes.
+    // every `|r_i|` is equal (`f >= 1`): then `r = alpha * (2b - 1)` and the
+    // error term vanishes.
     let exact = if norm_sq == 0.0 {
         [center_residual, 0.0, 0.0, 0.0, 0.0]
     } else {
@@ -101,6 +139,114 @@ pub(crate) fn encode(vector: &[f32], center: CodeRef<'_>) -> Result<Bytes> {
             error_unit,
         ]
     };
+    pack_encoded(exact, &bits, len)
+}
+
+/// Encodes a 2-bit Extended RaBitQ code (`g_i ∈ {-3, -1, +1, +3}`) for
+/// `D <= 256`.
+///
+/// Finds the exact global maximum of `<r, g> / ||g||` over all threshold-cut
+/// magnitude assignments `|g_i| ∈ {1, 3}` in `O(D log D)` by sorting
+/// coordinates by descending `|r_i| / ||r||` (breaking ties by ascending
+/// coordinate index for cross-process determinism).
+fn encode_2bit(vector: &[f32], center: CodeRef<'_>, len: usize) -> Result<Bytes> {
+    let dimension = vector.len();
+    let words = dimension.div_ceil(64);
+    let mut planes = vec![0_u64; 2 * words];
+    let mut residuals = Vec::with_capacity(dimension);
+    let (mut norm_sq, mut center_residual) = (0.0_f64, 0.0_f64);
+    for (i, &component) in vector.iter().enumerate() {
+        let c = center.component(i);
+        let r = f64::from(component) - c;
+        residuals.push(r);
+        norm_sq += r * r;
+        center_residual += c * r;
+    }
+    if norm_sq == 0.0 {
+        return pack_encoded([center_residual, 0.0, 0.0, 0.0, 0.0], &planes, len);
+    }
+
+    let norm = norm_sq.sqrt();
+    let mut order: Vec<(f64, usize)> = residuals
+        .iter()
+        .enumerate()
+        .map(|(i, &r)| (r.abs() / norm, i))
+        .collect();
+    order.sort_unstable_by(|left, right| {
+        right
+            .0
+            .total_cmp(&left.0)
+            .then_with(|| left.1.cmp(&right.1))
+    });
+
+    // Evaluating prefixes `0..dimension` skips the all-3 assignment, which is
+    // collinear with all-1 and would only scale `g` by 3 without raising `f`.
+    let mut ip: f64 = order.iter().map(|&(a, _)| a).sum();
+    let mut g_sq = dimension as f64;
+    let mut best_score = ip / g_sq.sqrt();
+    let mut best_k = 0_usize;
+    for (k, &(a, _)) in order[..dimension - 1].iter().enumerate() {
+        ip += 2.0 * a;
+        g_sq += 8.0; // 3^2 - 1^2
+        let score = ip / g_sq.sqrt();
+        if score > best_score {
+            best_score = score;
+            best_k = k + 1;
+        }
+    }
+
+    let mut magnitudes = vec![1_i32; dimension];
+    for &(_, idx) in &order[..best_k] {
+        magnitudes[idx] = 3;
+    }
+
+    let (mut rg_dot, mut g_norm_sq, mut center_signs) = (0.0_f64, 0.0_f64, 0.0_f64);
+    for (i, &r) in residuals.iter().enumerate() {
+        let c = center.component(i);
+        let g = if r.is_sign_negative() {
+            -magnitudes[i]
+        } else {
+            magnitudes[i]
+        };
+        // Bijection `{-3, -1, +1, +3} -> {0, 1, 2, 3}` packed into 2 bit-planes.
+        let code_val = ((g + 3) / 2) as u8;
+        let word = i / 64;
+        let bit = 1_u64 << (i % 64);
+        if code_val & 1 != 0 {
+            planes[word] |= bit;
+        }
+        if code_val & 2 != 0 {
+            planes[words + word] |= bit;
+        }
+        let gf = f64::from(g);
+        rg_dot += r * gf;
+        g_norm_sq += gf * gf;
+        center_signs += c * gf;
+    }
+
+    let f = rg_dot / (norm * g_norm_sq.sqrt());
+    let error_unit = if dimension == 1 || f >= 1.0 {
+        0.0
+    } else {
+        norm * (1.0 - f * f).sqrt() / (f * ((dimension - 1) as f64).sqrt())
+    };
+    pack_encoded(
+        [
+            center_residual,
+            norm,
+            norm_sq / rg_dot,
+            center_signs,
+            error_unit,
+        ],
+        &planes,
+        len,
+    )
+}
+
+/// Rounds the five exact `f64` factors canonically (or marks the entry
+/// unscreenable on overflow/subnormal loss) and serializes factors plus
+/// little-endian bit-plane words.
+fn pack_encoded(exact: [f64; 5], words: &[u64], len: usize) -> Result<Bytes> {
     let stored = exact.map(|value| canonical(value as f32));
     // Bounds assume every factor kept `f32` relative precision. A factor that
     // overflowed, or underflowed into the subnormal range or to zero from a
@@ -138,17 +284,17 @@ pub(crate) fn encode(vector: &[f32], center: CodeRef<'_>) -> Result<Bytes> {
     ] {
         encoded.extend_from_slice(&factor.to_le_bytes());
     }
-    for word in bits {
+    for &word in words {
         encoded.extend_from_slice(&word.to_le_bytes());
     }
     Ok(Bytes::from(encoded))
 }
 
-/// Validates a persistent sign code and returns its factors.
+/// Validates a persistent Leaf Entry code and returns its factors.
 ///
 /// Rejects wrong lengths, NaN, `-0.0`, negative norms or `alpha`, infinite
 /// factors other than an unscreenable `error_unit`, inconsistent unscreenable
-/// markers, and nonzero padding bits as `Corruption`.
+/// markers, and nonzero padding bits in any bit-plane as `Corruption`.
 pub(crate) fn validate(encoded: &[u8], dimension: usize) -> Result<SignFactors> {
     let expected = encoded_len(dimension).map_err(|_| corrupt())?;
     if encoded.len() != expected {
@@ -175,10 +321,15 @@ pub(crate) fn validate(encoded: &[u8], dimension: usize) -> Result<SignFactors> 
     }
     let tail = dimension % 64;
     if tail != 0 {
-        let last = &encoded[expected - 8..];
-        let word = u64::from_le_bytes(last.try_into().map_err(|_| corrupt())?);
-        if word >> tail != 0 {
-            return Err(corrupt());
+        let bits = usize::from(bits_for_dimension(dimension));
+        let plane_bytes = 8 * dimension.div_ceil(64);
+        for plane in 0..bits {
+            let end = SIGN_FACTOR_BYTES + (plane + 1) * plane_bytes;
+            let last = &encoded[end - 8..end];
+            let word = u64::from_le_bytes(last.try_into().map_err(|_| corrupt())?);
+            if word >> tail != 0 {
+                return Err(corrupt());
+            }
         }
     }
     Ok(factors)

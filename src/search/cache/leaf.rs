@@ -3,8 +3,8 @@
 //! Every entry lives in flat contiguous arrays rather than per-entry allocations:
 //! - Record IDs packed into `(id_bytes, id_offsets)` and cloned as `Bytes` only
 //!   for the small fraction admitted to `GlobalCandidatePool`.
-//! - The leaf's `LeafCenter` plus the center-relative 1-bit codes in the
-//!   FastScan block layout (`SignBlocks`).
+//! - The leaf's `LeafCenter` plus the center-relative dimension-adaptive 1/2-bit
+//!   RaBitQ codes in the FastScan block layout (`SignBlocks`).
 //! - Typed columnar non-Tree-Key fields (`LeafColumns`, 0 bytes on pure-vector
 //!   and Tree-Key-only indexes) with lazy per-column null bitmaps (0 bytes when
 //!   no NULLs occur in the leaf).

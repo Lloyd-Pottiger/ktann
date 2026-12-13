@@ -1800,7 +1800,7 @@ async fn warm_record_cache_skips_kv_record_reads_and_invalidates_on_mutations() 
     let query = || SearchRequest::new([1.0_f32, 0.0], 5).expect("request");
 
     // Cold search: 1 startup batch_get (Manifest + root Header), 1 leaf scan,
-    // 1 rerank record batch_get (every certified candidate: the 1-bit bounds
+    // 1 rerank record batch_get (every certified candidate: the RaBitQ bounds
     // of these 2-dimensional vectors certify 16 of 20 for k = 5).
     backend.reset_operation_counts();
     let cold = index.search(query()).await.expect("cold search");
