@@ -38,8 +38,8 @@ pub use search::{
     SearchOptions, SearchOutcome, SearchRequest,
 };
 pub use verify::{
-    VerifyIssue, VerifyIssueKind, VerifyObjectCounts, VerifyOptions, VerifyPartitionStateCounts,
-    VerifyReport, VerifyTopology,
+    VerifyIssue, VerifyIssueKind, VerifyMode, VerifyObjectCounts, VerifyOptions,
+    VerifyPartitionStateCounts, VerifyReport, VerifyTopology,
 };
 
 pub(crate) use record::{MAX_PAYLOAD_BYTES, MAX_RECORD_ID_BYTES};

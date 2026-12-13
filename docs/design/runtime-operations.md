@@ -198,57 +198,78 @@ Metric names and span nesting are internal observability details, not public API
 
 ## 6. Verification
 
-`Index::verify` runs one bounded, strictly read-only audit over one `ReadTxn`
-snapshot (`src/runtime/verify/`). Following the ordered index keyspace, one
-streaming merge pass processes `RecordGroup` -> `TreeManifest` -> `Partition`
-subkeys (`Header`, `LeafCounter`, `LeafCenter`, `Centroid`, `LeafEntry`,
-`ChildEntry`, `GraphDescriptor`, `GraphChunk`, `ChildDelta`)
-while charging every visited object, issue, and resident buffer/map byte against
+`Index::verify`, `Index::verify_tree`, and `Index::verify_partition` provide
+bounded, strictly read-only persistent audits (`src/runtime/verify/`). Every
+visited object, reported issue, and resident buffer byte charges
 `VerifyOptions` limits ([Public API](api.md#73-verification)):
 
-- canonical decodability of all keys and values (including `MaintenanceHint`
-  bucket hash consistency and `parent_hint == 0` iff root);
-- `TreeManifest`/root reachability (including zero-Tree-Key `TreeManifest`
-  presence and allocator high-water mark skipped on search startup per
-  [ADR 0019](../adr/0019-fail-closed-and-verify-offline.md)) and unique
-  incoming child edges;
-- exact counts (from `LeafCounter` for leaves, `Header` for internal
-  partitions), `LeafCounter` presence **iff** level 1, legal inline transition
-  state references, and transient `LogicalKey::Centroid` presence **iff**
-  `state == ReceivingSplit` (matching non-root parent `ChildEntry`
-  centroid/dispersion);
-- exact 1-to-1 `VectorRecord`–`RecordLocation`–`LeafEntry` membership, `LeafEntry`
-  non-Tree-Key fields + RaBitQ agreement, and `LogicalKey::LeafEntry` Tree Key
-  agreement against `VectorRecord`;
-- absent leftover `BuildState` keys on `Active` indexes, valid canonical
-  `MaintenanceHint` framing and
-  `b""` values (tolerating stale advisory hints);
-- internal `Header::child_digest` exact agreement with folded `ChildEntry`
-  digests, contiguous bounded `ChildDelta` epoch windows (`<= CHILD_DELTA_WINDOW`),
-  and absence of `ChildDelta` keys on leaf partitions;
-- for graph-enabled indexes, valid complete CSR graphs on every internal
-  partition with `Header::graph_epoch > 0` via streaming `ChunkAssembler` +
-  `validate_encoded_payload` (checking offline `base_keys` binding, XXH3-128
-  checksum, and full layer-0 reachability DFS deferred from cold search load),
-  exact conservation `base_keys + Σ added - Σ removed == live_keys` whenever
-  `graph_epoch == cache_epoch` or the `ChildDelta` window covers
-  `(graph_epoch + 1)..=cache_epoch`, and zero graph keys when `graph_epoch == 0`
-  or on non-graph/leaf partitions.
+- **`Index::verify` (`O(1)`-RAM streaming full audit)**: scans the ordered
+  index keyspace (`RecordGroup` -> `TreeManifest` -> `Partition` subkeys
+  `Header`, `LeafCenter`, `LeafEntry`, `ChildEntry`, `GraphDescriptor`,
+  `GraphChunk`, `ChildDelta`, merged with the separate `LeafCounter` family):
+  - canonical decodability of all keys and values (including `MaintenanceHint`
+    bucket hash consistency, `parent_hint == 0` iff root, structural RaBitQ
+    validation, and absent leftover `BuildState` keys on `Active` indexes);
+  - `O(1)`-RAM adjacent `RecordGroup` (`0x01`) validation of exact
+    `VectorRecord` + `RecordLocation` pairing, no orphan `OpaquePayload`, and
+    canonical `TreeKey` agreement between `VectorRecord` and `RecordLocation`;
+  - `O(1)`-RAM cross-range conservation between `RecordGroup` (`0x01`) and
+    `LeafEntry` (`0x04`) via dual commutative 128-bit wrapping sums
+    (`membership_sum` over `(tree_key, leaf, record_id)` and `projection_sum`
+    over `(tree_key, leaf, record_id, leaf_fields_fingerprint)`) plus exact
+    counts, proving 1-to-1 `(Record, Location, LeafEntry)` membership and exact
+    non-Tree-Key field projection equality without buffering per-record state;
+  - `TreeManifest`/root reachability (including zero-Tree-Key `TreeManifest`
+    presence and allocator high-water mark skipped on search startup per
+    [ADR 0019](../adr/0019-fail-closed-and-verify-offline.md)), unique incoming
+    child edges, exact counts (`LeafCounter` presence **iff** level 1),
+    `LeafCenter` presence **iff** level 1, and legal inline transition state
+    references;
+  - internal `Header::child_digest` exact agreement with folded `ChildEntry`
+    digests, contiguous bounded `ChildDelta` epoch windows
+    (`<= CHILD_DELTA_WINDOW`), and absence of `ChildDelta` keys on leaves;
+  - for graph-enabled indexes, valid complete CSR graphs on every internal
+    partition with `Header::graph_epoch > 0` via streaming `ChunkAssembler` +
+    `validate_encoded_payload` (offline `base_keys` binding, XXH3-128 checksum,
+    and full layer-0 reachability DFS), exact conservation
+    `base_keys + Σ added - Σ removed == live_keys` whenever
+    `graph_epoch == cache_epoch` or the `ChildDelta` window covers
+    `(graph_epoch + 1)..=cache_epoch`, and zero graph keys when
+    `graph_epoch == 0` or on non-graph/leaf partitions.
+- **`Index::verify_tree`**: audits one Tree Key's `TreeManifest`,
+  `LeafCounter`s, partition bodies, topology, counts, digests, deltas, and
+  complete local CSR graphs without scanning unrelated trees or `RecordGroup`.
+- **`Index::verify_partition`**: audits one partition in a single short
+  snapshot (Header, `LeafCounter`, `LeafCenter`, counts, digests, deltas, and
+  local CSR graph) and, for a Leaf Partition, performs batched `batch_get`
+  reads of every entry's `VectorRecord` and `RecordLocation` to prove
+  bidirectional `RecordLocation == (tree_key, partition)` agreement, exact Tree
+  Key and non-Tree-Key field projection equality, and **100% bit-exact RaBitQ
+  code bytes** re-encoded against `LeafCenter`.
+
+Under the default `VerifyMode::SingleSnapshot`, `verify` and `verify_tree` pin
+one consistent backend snapshot and fail closed on snapshot expiry, deadline,
+or cancellation without returning a cross-snapshot conclusion. Under
+`VerifyMode::Quiescent`, the scan proactively renews its `ReadTxn` snapshot at
+scan-page boundaries (re-validating the Active `IndexManifest` on each renewal)
+so large audits complete on short-snapshot backends like FoundationDB when
+writes are paused or against a read-only/restored cluster; concurrent writes or
+maintenance may produce transient false positives in `Quiescent` mode.
+`verify_partition` always runs in one single snapshot.
 
 `VerifyReport` includes `complete`, coarse issue kinds (`InvalidEncoding`,
 `Reachability`, `Membership`, `CountMismatch`, `RecordProjectionMismatch`) with
-safe identifiers, and snapshot-consistent topology/actionable counts. Exhausting object/issue/memory caps stops the audit
-with `complete: false`; snapshot expiry, deadline, or cancellation returns an
-error with no cross-snapshot conclusion. Large FoundationDB audits run against
-an offline copy or instance able to retain the snapshot.
+safe identifiers, and topology/actionable counts. Exhausting object/issue/memory
+caps stops the audit with `complete: false`.
 
 ## 7. Operational limitations
 
 - Demand-driven maintenance offers no cluster-wide time-bound convergence SLA.
 - `Runtime::shutdown` awaits backend native cleanup (`RocksDbBackend` actor
   drain); dropping a final handle without `shutdown` detaches native cleanup.
-- `Index::verify` has no repair mode and may require an offline copy for large
-  FoundationDB indexes.
+- Verification has no repair mode; full-index `VerifyMode::Quiescent` audits
+  assume writes are paused (or target a read-only/restored cluster), while live
+  FoundationDB audits use scoped `verify_partition` and `verify_tree`.
 - Search quality depends on budgets and distribution; KTANN publishes measured
   baselines rather than an unsupported SLA.
 - Rollback means switching externally to a separate Logical Index; persistent

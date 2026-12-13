@@ -1,17 +1,16 @@
-//! `Index::verify` against a local FoundationDB 7.3 cluster.
+//! `Index::verify`, `verify_tree`, and `verify_partition` against a local
+//! FoundationDB 7.3 cluster.
 //!
-//! ADR 0019 bounds one audit to exactly one snapshot lifetime, so a large
-//! audit may exceed FoundationDB's ordinary transaction lifetime and must run
-//! against an offline copy. This test's index is small enough to verify well
-//! within it: the audit completes, reports no issues, and writes nothing.
+//! Covers single-snapshot full verification, scoped single-tree and
+//! single-partition audits, and `VerifyMode::Quiescent` snapshot renewal.
 
 use std::sync::Arc;
 
 use bytes::Bytes;
 use foundationdb::Database;
 use ktann::api::{
-    DataType, ErrorKind, FieldId, FieldSchema, IndexConfig, Metric, Mutation, Record,
-    RuntimeConfig, Value, VerifyOptions,
+    DataType, ErrorKind, FieldId, FieldSchema, IndexConfig, Metric, Mutation, PartitionKey, Record,
+    RuntimeConfig, Value, VerifyMode, VerifyOptions,
 };
 use ktann::runtime::Runtime;
 use ktann_foundationdb::{BackendNamespace, FoundationDbBackend};
@@ -79,6 +78,49 @@ async fn foundationdb_verify_completes_within_one_snapshot() {
     assert_eq!(report.objects.vector_records, 12);
     assert_eq!(report.objects.record_locations, 12);
     assert_eq!(report.objects.entries, 12);
+
+    // Scoped single-tree and single-partition audits complete cleanly inside
+    // one short FoundationDB snapshot.
+    let tree_report = index
+        .verify_tree(&[Value::I64(0)], VerifyOptions::default())
+        .await
+        .expect("verify_tree");
+    assert!(
+        tree_report.complete && tree_report.issues.is_empty(),
+        "tree issues: {:?}",
+        tree_report.issues
+    );
+    assert_eq!(tree_report.topology.trees, 1);
+    assert_eq!(tree_report.objects.entries, 4);
+
+    let part_report = index
+        .verify_partition(
+            &[Value::I64(0)],
+            PartitionKey::new(1).expect("nonzero partition key"),
+            VerifyOptions::default(),
+        )
+        .await
+        .expect("verify_partition");
+    assert!(
+        part_report.complete && part_report.issues.is_empty(),
+        "partition issues: {:?}",
+        part_report.issues
+    );
+    assert_eq!(part_report.objects.vector_records, 4);
+    assert_eq!(part_report.objects.record_locations, 4);
+    assert_eq!(part_report.objects.entries, 4);
+
+    // Quiescent mode completes cleanly across multi-page snapshot renewals.
+    let quiescent = index
+        .verify(VerifyOptions::default().with_mode(VerifyMode::Quiescent))
+        .await
+        .expect("quiescent verify");
+    assert!(
+        quiescent.complete && quiescent.issues.is_empty(),
+        "quiescent issues: {:?}",
+        quiescent.issues
+    );
+    assert_eq!(quiescent.objects, report.objects);
 
     // A dropped index fails closed rather than auditing a missing Manifest.
     runtime.drop_index("verify").await.expect("drop index");

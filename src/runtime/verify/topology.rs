@@ -36,7 +36,7 @@ pub(super) struct LeafEntryItem<'a> {
 }
 
 /// The accumulated bodies of the partition currently being scanned.
-struct PartitionFacts {
+pub(super) struct PartitionFacts {
     partition: PartitionKey,
     header: Option<StoredHeader>,
     /// The Leaf Counter, valid iff the partition is a leaf.
@@ -57,7 +57,7 @@ struct PartitionFacts {
 }
 
 impl PartitionFacts {
-    fn new(partition: PartitionKey) -> Self {
+    pub(super) fn new(partition: PartitionKey) -> Self {
         Self {
             partition,
             header: None,
@@ -73,12 +73,217 @@ impl PartitionFacts {
             charged: size_of::<PartitionFacts>() as u64,
         }
     }
+
+    pub(super) const fn charged(&self) -> u64 {
+        self.charged
+    }
+
+    pub(super) fn absorb_header(&mut self, header: StoredHeader) {
+        self.header = Some(header);
+    }
+
+    pub(super) fn absorb_leaf_counter(&mut self, counter: LeafCounter) {
+        self.counter = Some(counter);
+    }
+
+    pub(super) fn absorb_leaf_center(&mut self, center: LeafCenter) {
+        self.center = Some(center);
+    }
+
+    pub(super) fn absorb_leaf_entry(
+        &mut self,
+        cx: &mut Context<'_>,
+        tree_key: &TreeKey,
+        id: &Bytes,
+    ) {
+        self.leaf_entries = self.leaf_entries.saturating_add(1);
+        if self.header.is_some_and(|header| header.level() != 1) {
+            cx.issue(
+                VerifyIssueKind::Membership,
+                Some(tree_key),
+                Some(self.partition),
+                Some(id.clone()),
+            );
+        }
+    }
+
+    /// Absorbs one `ChildEntry`, returning `true` if the edge is structurally
+    /// valid for tree-level topology checks.
+    pub(super) fn absorb_child_entry(
+        &mut self,
+        cx: &mut Context<'_>,
+        tree_key: &TreeKey,
+        child: PartitionKey,
+        raw_value: &[u8],
+    ) -> bool {
+        self.child_entries = self.child_entries.saturating_add(1);
+        self.child_digest_sum = self
+            .child_digest_sum
+            .wrapping_add(child_entry_digest_from_raw(child, raw_value));
+        if self.header.is_some_and(|header| header.level() == 1) || child == self.partition {
+            // A leaf holds a Child Entry, or a partition parents itself.
+            cx.issue(
+                VerifyIssueKind::Membership,
+                Some(tree_key),
+                Some(self.partition),
+                None,
+            );
+            return false;
+        }
+        true
+    }
+
+    pub(super) fn absorb_child_delta(&mut self, epoch: u64) {
+        if let Some(prev) = self.child_delta_last
+            && prev.checked_add(1) != Some(epoch)
+        {
+            self.child_delta_noncontiguous = true;
+        }
+        if self.child_delta_first.is_none() {
+            self.child_delta_first = Some(epoch);
+        }
+        self.child_delta_last = Some(epoch);
+        self.child_delta_count = self.child_delta_count.saturating_add(1);
+    }
+
+    /// Validates partition-local invariants (authoritative Header, Leaf Counter
+    /// and `LeafCenter` presence iff leaf, exact entry counts, `child_digest`,
+    /// and `ChildDelta` window contiguity), releases its memory charge, and
+    /// returns the retained summary plus any decoded `LeafCenter`.
+    pub(super) fn finish_and_validate(
+        self,
+        cx: &mut Context<'_>,
+        tree_key: &TreeKey,
+    ) -> (PartitionSummary, Option<LeafCenter>) {
+        let partition = self.partition;
+        // Every partition with any body keys must carry its authoritative Header.
+        if self.header.is_none() {
+            cx.issue(
+                VerifyIssueKind::Reachability,
+                Some(tree_key),
+                Some(partition),
+                None,
+            );
+        }
+        // A leaf's view needs its Leaf Counter, and an internal partition has
+        // none; either mismatch leaves no exact view to check.
+        let header = self
+            .header
+            .and_then(|stored| match stored.with_counter(self.counter) {
+                Ok(header) => Some(header),
+                Err(_) => {
+                    cx.issue(
+                        VerifyIssueKind::Reachability,
+                        Some(tree_key),
+                        Some(partition),
+                        None,
+                    );
+                    None
+                }
+            });
+        if self.header.is_none() && self.counter.is_some() {
+            cx.issue(
+                VerifyIssueKind::Reachability,
+                Some(tree_key),
+                Some(partition),
+                None,
+            );
+        }
+        if let Some(header) = header {
+            cx.note_actionable_partition(header);
+            if header.validate_for_partition(partition).is_err() {
+                cx.issue(
+                    VerifyIssueKind::InvalidEncoding,
+                    Some(tree_key),
+                    Some(partition),
+                    None,
+                );
+            }
+            // `LeafCenter` exists if and only if the partition is a leaf.
+            if self.center.is_some() != (header.level() == 1) {
+                cx.issue(
+                    VerifyIssueKind::Reachability,
+                    Some(tree_key),
+                    Some(partition),
+                    None,
+                );
+            }
+            if header.level() == 1 {
+                if self.leaf_entries != u64::from(header.entry_count()) {
+                    cx.issue(
+                        VerifyIssueKind::CountMismatch,
+                        Some(tree_key),
+                        Some(partition),
+                        None,
+                    );
+                }
+
+                if self.child_delta_count > 0 {
+                    // Leaves never carry `ChildDelta` keys.
+                    cx.issue(
+                        VerifyIssueKind::Membership,
+                        Some(tree_key),
+                        Some(partition),
+                        None,
+                    );
+                }
+            } else {
+                let expected = u64::from(header.entry_count());
+                if self.child_entries != expected {
+                    cx.issue(
+                        VerifyIssueKind::CountMismatch,
+                        Some(tree_key),
+                        Some(partition),
+                        None,
+                    );
+                }
+                if self.child_digest_sum.to_be_bytes() != header.child_digest() {
+                    cx.issue(
+                        VerifyIssueKind::Membership,
+                        Some(tree_key),
+                        Some(partition),
+                        None,
+                    );
+                }
+                let ce = header.cache_epoch();
+                let deltas_valid = if ce == 0 {
+                    self.child_delta_count == 0
+                } else if self.child_delta_count == 0 {
+                    // Bulk-built internal partitions start at `cache_epoch = 1`
+                    // with zero `ChildDelta`s; every subsequent epoch writes one.
+                    ce == 1
+                } else {
+                    let min_epoch = ce.saturating_sub(CHILD_DELTA_WINDOW).saturating_add(1);
+                    !self.child_delta_noncontiguous
+                        && self
+                            .child_delta_first
+                            .is_some_and(|first| first >= min_epoch)
+                        && self.child_delta_last == Some(ce)
+                };
+                if !deltas_valid {
+                    cx.issue(
+                        VerifyIssueKind::Membership,
+                        Some(tree_key),
+                        Some(partition),
+                        None,
+                    );
+                }
+            }
+        }
+        cx.release_memory(self.charged);
+        let summary = PartitionSummary {
+            level: self.header.map(|header| header.level()),
+            is_root: self.header.map(|header| header.is_root()),
+            transition: self.header.map(|header| header.transition()),
+        };
+        (summary, self.center)
+    }
 }
 
 /// The topology facts one closed partition retains for the tree-level
 /// checks.
 #[derive(Clone, Copy)]
-struct PartitionSummary {
+pub(super) struct PartitionSummary {
     /// The level from the Header; `None` when the Header is missing.
     level: Option<u32>,
     /// Whether `header.is_root()` (`parent_hint == None`); `None` when Header is missing.
@@ -144,7 +349,7 @@ impl TopologyLedger {
     ) {
         self.open_partition(cx, tree_key, partition);
         if let Some(facts) = self.current_facts() {
-            facts.header = Some(header);
+            facts.absorb_header(header);
         }
     }
 
@@ -158,7 +363,7 @@ impl TopologyLedger {
     ) {
         self.open_partition(cx, tree_key, partition);
         if let Some(facts) = self.current_facts() {
-            facts.counter = Some(counter);
+            facts.absorb_leaf_counter(counter);
         }
     }
 
@@ -172,16 +377,16 @@ impl TopologyLedger {
     ) {
         self.open_partition(cx, tree_key, partition);
         if let Some(facts) = self.current_facts() {
-            facts.center = Some(center);
+            facts.absorb_leaf_center(center);
         }
     }
 
-    /// Notes one decoded Leaf Entry: counts it and joins it against the record
-    /// ledger.
+    /// Notes one decoded Leaf Entry: counts it and, when a full-index record
+    /// ledger is active, folds it into the streaming conservation sums.
     pub(super) fn absorb_leaf_entry(
         &mut self,
         cx: &mut Context<'_>,
-        records: &mut RecordLedger,
+        records: Option<&mut RecordLedger>,
         item: LeafEntryItem<'_>,
     ) {
         let (tree_key, partition, id) = (item.tree_key, item.partition, item.id);
@@ -190,18 +395,11 @@ impl TopologyLedger {
             return;
         }
         if let Some(facts) = self.current_facts() {
-            facts.leaf_entries = facts.leaf_entries.saturating_add(1);
-            if facts.header.is_some_and(|header| header.level() != 1) {
-                cx.issue(
-                    VerifyIssueKind::Membership,
-                    Some(tree_key),
-                    Some(partition),
-                    Some(id.clone()),
-                );
-            }
+            facts.absorb_leaf_entry(cx, tree_key, id);
         }
-        let center = self.current_facts().and_then(|facts| facts.center.as_ref());
-        records.join_leaf_entry(cx, tree_key, partition, id, item.raw_value, center);
+        if let Some(records) = records {
+            records.observe_leaf_entry(cx, tree_key, partition, id, item.raw_value);
+        }
     }
 
     /// Notes one decoded Child Entry: counts it, folds its homomorphic digest,
@@ -224,18 +422,7 @@ impl TopologyLedger {
         let Some(facts) = walk.current.as_mut() else {
             return;
         };
-        facts.child_entries = facts.child_entries.saturating_add(1);
-        facts.child_digest_sum = facts
-            .child_digest_sum
-            .wrapping_add(child_entry_digest_from_raw(child, raw_value));
-        if facts.header.is_some_and(|header| header.level() == 1) || child == partition {
-            // A leaf holds a Child Entry, or a partition parents itself.
-            cx.issue(
-                VerifyIssueKind::Membership,
-                Some(tree_key),
-                Some(partition),
-                None,
-            );
+        if !facts.absorb_child_entry(cx, tree_key, child, raw_value) {
             return;
         }
         cx.charge_memory(edge_bytes());
@@ -259,16 +446,7 @@ impl TopologyLedger {
             return;
         }
         if let Some(facts) = self.current_facts() {
-            if let Some(prev) = facts.child_delta_last
-                && prev.checked_add(1) != Some(epoch)
-            {
-                facts.child_delta_noncontiguous = true;
-            }
-            if facts.child_delta_first.is_none() {
-                facts.child_delta_first = Some(epoch);
-            }
-            facts.child_delta_last = Some(epoch);
-            facts.child_delta_count = facts.child_delta_count.saturating_add(1);
+            facts.absorb_child_delta(epoch);
         }
     }
 
@@ -375,135 +553,14 @@ impl TreeWalk {
             return;
         };
         let partition = facts.partition;
-        // Every partition with any body keys must carry its authoritative Header.
-        if facts.header.is_none() {
-            cx.issue(
-                VerifyIssueKind::Reachability,
-                Some(&self.tree_key),
-                Some(partition),
-                None,
-            );
-        }
-        // A leaf's view needs its Leaf Counter, and an internal partition has
-        // none; either mismatch leaves no exact view to check.
-        let header = facts
-            .header
-            .and_then(|stored| match stored.with_counter(facts.counter) {
-                Ok(header) => Some(header),
-                Err(_) => {
-                    cx.issue(
-                        VerifyIssueKind::Reachability,
-                        Some(&self.tree_key),
-                        Some(partition),
-                        None,
-                    );
-                    None
-                }
-            });
-        if facts.header.is_none() && facts.counter.is_some() {
-            cx.issue(
-                VerifyIssueKind::Reachability,
-                Some(&self.tree_key),
-                Some(partition),
-                None,
-            );
-        }
-        if let Some(header) = header {
-            cx.note_actionable_partition(header);
-            if header.validate_for_partition(partition).is_err() {
-                cx.issue(
-                    VerifyIssueKind::InvalidEncoding,
-                    Some(&self.tree_key),
-                    Some(partition),
-                    None,
-                );
-            }
-            // `LeafCenter` exists if and only if the partition is a leaf.
-            if facts.center.is_some() != (header.level() == 1) {
-                cx.issue(
-                    VerifyIssueKind::Reachability,
-                    Some(&self.tree_key),
-                    Some(partition),
-                    None,
-                );
-            }
-            if header.level() == 1 {
-                if facts.leaf_entries != u64::from(header.entry_count()) {
-                    cx.issue(
-                        VerifyIssueKind::CountMismatch,
-                        Some(&self.tree_key),
-                        Some(partition),
-                        None,
-                    );
-                }
-
-                if facts.child_delta_count > 0 {
-                    // Leaves never carry `ChildDelta` keys.
-                    cx.issue(
-                        VerifyIssueKind::Membership,
-                        Some(&self.tree_key),
-                        Some(partition),
-                        None,
-                    );
-                }
-            } else {
-                let expected = u64::from(header.entry_count());
-                if facts.child_entries != expected {
-                    cx.issue(
-                        VerifyIssueKind::CountMismatch,
-                        Some(&self.tree_key),
-                        Some(partition),
-                        None,
-                    );
-                }
-                if facts.child_digest_sum.to_be_bytes() != header.child_digest() {
-                    cx.issue(
-                        VerifyIssueKind::Membership,
-                        Some(&self.tree_key),
-                        Some(partition),
-                        None,
-                    );
-                }
-                let ce = header.cache_epoch();
-                let deltas_valid = if ce == 0 {
-                    facts.child_delta_count == 0
-                } else if facts.child_delta_count == 0 {
-                    // Bulk-built internal partitions start at `cache_epoch = 1`
-                    // with zero `ChildDelta`s; every subsequent epoch writes one.
-                    ce == 1
-                } else {
-                    let min_epoch = ce.saturating_sub(CHILD_DELTA_WINDOW).saturating_add(1);
-                    !facts.child_delta_noncontiguous
-                        && facts
-                            .child_delta_first
-                            .is_some_and(|first| first >= min_epoch)
-                        && facts.child_delta_last == Some(ce)
-                };
-                if !deltas_valid {
-                    cx.issue(
-                        VerifyIssueKind::Membership,
-                        Some(&self.tree_key),
-                        Some(partition),
-                        None,
-                    );
-                }
-            }
-        }
-        cx.release_memory(facts.charged);
+        let (summary, _center) = facts.finish_and_validate(cx, &self.tree_key);
         let charged = summary_bytes();
         cx.charge_memory(charged);
         if cx.truncated() {
             return;
         }
         self.charged = self.charged.saturating_add(charged);
-        self.partitions.insert(
-            partition,
-            PartitionSummary {
-                level: facts.header.map(|header| header.level()),
-                is_root: facts.header.map(|header| header.is_root()),
-                transition: facts.header.map(|header| header.transition()),
-            },
-        );
+        self.partitions.insert(partition, summary);
     }
 
     /// Closes the last partition, charges the transient tree-check state,

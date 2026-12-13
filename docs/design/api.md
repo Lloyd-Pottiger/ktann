@@ -44,6 +44,14 @@ impl<B: Backend> Index<B> {
         -> Result<Vec<Option<StoredRecord>>>;
     pub async fn search(&self, request: SearchRequest) -> Result<SearchOutcome>;
     pub async fn verify(&self, options: VerifyOptions) -> Result<VerifyReport>;
+    pub async fn verify_tree(&self, tree_key: &[Value], options: VerifyOptions)
+        -> Result<VerifyReport>;
+    pub async fn verify_partition(
+        &self,
+        tree_key: &[Value],
+        partition: PartitionKey,
+        options: VerifyOptions,
+    ) -> Result<VerifyReport>;
 }
 ```
 
@@ -563,11 +571,19 @@ stages, artifacts, the Unit Plan, receipts, failure recovery, and publication.
 
 ### 7.3 Verification
 
-Verify returns a bounded report with `complete`, coarse issue kinds, safe
-identifiers, and logical-object counts. Options bound issues, objects, memory,
-deadline, and cancellation. Defaults/hard caps are 100/10,000 issues,
-1,000,000/100,000,000 logical objects, and 64 MiB/1 GiB resident memory. There
-is no continuation or repair API.
+`Index::verify`, `Index::verify_tree`, and `Index::verify_partition` return a
+bounded `VerifyReport` with `complete`, coarse issue kinds, safe redacted
+identifiers, decoded logical-object counts, and topology counts. Scoped
+`verify_tree` and `verify_partition` accept `tree_key: &[Value]` (matching
+`config.tree_key_fields()`, `&[]` for zero-Tree-Key indexes) and validate it
+before touching storage.
+
+`VerifyOptions` bounds issues, visited logical objects, resident memory,
+snapshot mode (`VerifyMode::SingleSnapshot` default or
+`VerifyMode::Quiescent`), deadline, and cancellation. Defaults/hard caps are
+100/10,000 issues, 1,000,000/`u64::MAX` visited logical objects, and
+64 MiB/1 GiB resident memory. `verify_partition` always audits one single
+snapshot regardless of `VerifyMode`. There is no continuation or repair API.
 
 ## 8. Contract validation
 
