@@ -953,10 +953,7 @@ impl FixupQueue {
         batch: &mut AdmissionBatch,
     ) -> OutcomeEffect {
         let index = manifest.logical_index_id();
-        if matches!(
-            action,
-            RecoveryAction::Error(ErrorKind::IndexNotFound | ErrorKind::IndexDropping)
-        ) {
+        if matches!(action, RecoveryAction::Error(ErrorKind::IndexNotFound)) {
             self.unregister_index(index);
             return OutcomeEffect {
                 saturated: None,
@@ -1489,12 +1486,7 @@ impl<B: Backend> RuntimeInner<B> {
                     }
                     batch
                 }
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        ErrorKind::IndexNotFound | ErrorKind::IndexDropping
-                    ) =>
-                {
+                Err(error) if error.kind() == ErrorKind::IndexNotFound => {
                     queue.unregister_index(job.index);
                     unregistered = Some(job.index);
                     AdmissionBatch::default()

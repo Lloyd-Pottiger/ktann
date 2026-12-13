@@ -11,7 +11,7 @@ use ktann::api::{
 use ktann::maintenance::routing::route_leaf;
 use ktann::maintenance::{merge, split};
 use ktann::runtime::{RetryPolicy, Runtime};
-use ktann::storage::backend::{Backend, Capabilities, ScanLimits, WriteTxn};
+use ktann::storage::backend::{Backend, ScanLimits, WriteTxn};
 use ktann::storage::keys::{LogicalKey, TreeKey};
 use ktann::storage::values::{
     ChildEntry, IndexManifest, LeafEntry, PartitionCentroid, PartitionHeader, PartitionState,
@@ -25,16 +25,6 @@ use super::{CommitFault, MemoryBackend, TestConfig};
 
 pub fn backend() -> MemoryBackend {
     MemoryBackend::with_test_config(TestConfig::default())
-}
-
-pub fn backend_with_clear() -> MemoryBackend {
-    let config = TestConfig {
-        capabilities: Capabilities {
-            transactional_clear_range: true,
-        },
-        ..TestConfig::default()
-    };
-    MemoryBackend::with_test_config(config)
 }
 
 /// A one-dimensional L2 index over one i64 tree-key field and one non-tree-key

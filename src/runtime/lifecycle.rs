@@ -3,10 +3,9 @@
 //! Create, open, and drop compose the storage module's typed transactions into
 //! idempotent persistent state machines. Create reserves one never-reused
 //! Logical Index ID and installs the Index Name mapping with an Active Index
-//! Manifest. Open validates one named Manifest. Drop first persists the
-//! Dropping lifecycle state, then removes the complete index-owned range with
-//! transactional range clear when the backend advertises it, or with bounded
-//! point-delete pages otherwise, and removes the Index Name mapping last.
+//! Manifest. Open validates one named Manifest. Drop atomically range-clears
+//! the complete index-owned keyspace (including its Manifest) and deletes the
+//! Index Name mapping in a single transaction.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -21,12 +20,12 @@ use crate::api::{
 };
 use crate::observe::labels::Operation;
 use crate::observe::{metrics, trace};
-use crate::storage::backend::{Backend, Capabilities, ScanLimits, WriteTxn};
+use crate::storage::backend::{Backend, WriteTxn};
 use crate::storage::keys::LogicalKey;
 use crate::storage::values::{
     IndexIdAllocator, IndexLifecycle, IndexManifest, IndexNameEntry, PersistentValue,
 };
-use crate::storage::{LogicalRange, LogicalScanCursor, ReadLogicalTxn, WriteLogicalTxn};
+use crate::storage::{LogicalRange, ReadLogicalTxn, WriteLogicalTxn};
 
 use super::OperationContext;
 use super::reads::retry_read;
@@ -240,7 +239,7 @@ pub(crate) struct CreateOutcome {
 /// A definite transaction abort restarts the complete create attempt from a
 /// fresh snapshot. A commit of unknown outcome is never retried blindly:
 /// recovery reads the Index Name once from a fresh snapshot and either returns
-/// the current matching index, reports the current conflicting or Dropping
+/// the current matching index, reports the current conflicting or Building
 /// state, or — when the Name is absent — returns `CommitOutcomeUnknown`
 /// without reserving another ID.
 pub(crate) async fn create_index<B: Backend>(
@@ -432,7 +431,6 @@ fn classify_build(
     stored: Option<PersistentValue>,
 ) -> Result<IndexManifest> {
     match manifest.lifecycle() {
-        IndexLifecycle::Dropping => Err(Error::new(ErrorKind::IndexDropping)),
         IndexLifecycle::Active => Err(Error::new(ErrorKind::IndexAlreadyExists)),
         IndexLifecycle::Building => match stored {
             Some(PersistentValue::BuildState(actual))
@@ -449,7 +447,6 @@ fn classify_build(
 fn classify_existing(manifest: IndexManifest, config: &IndexConfig) -> Result<IndexManifest> {
     match manifest.lifecycle() {
         IndexLifecycle::Building => Err(Error::new(ErrorKind::IndexBuilding)),
-        IndexLifecycle::Dropping => Err(Error::new(ErrorKind::IndexDropping)),
         IndexLifecycle::Active if manifest.config() == config => Ok(manifest),
         IndexLifecycle::Active => Err(Error::new(ErrorKind::IndexAlreadyExists)),
     }
@@ -477,24 +474,18 @@ pub(crate) async fn open_index<B: Backend>(
         match manifest.lifecycle() {
             IndexLifecycle::Active => Ok(manifest),
             IndexLifecycle::Building => Err(Error::new(ErrorKind::IndexBuilding)),
-            IndexLifecycle::Dropping => Err(Error::new(ErrorKind::IndexDropping)),
         }
     })
     .await
 }
 
-/// Drops one Logical Index idempotently.
+/// Drops one Logical Index idempotently in a single atomic transaction.
 ///
 /// The initially resolved Logical Index ID remains the target across retries
 /// and recovery; removal or replacement of its name mapping completes the drop.
-/// The first committed transaction changes Active to Dropping. A range-clear
-/// backend then atomically clears the index-owned range and removes the Index
-/// Name mapping. A point-delete backend repeatedly deletes one bounded scan
-/// page, preserving the Dropping Manifest, and finally removes the empty
-/// Manifest and Index Name mapping atomically. After a commit of unknown
-/// outcome the next step starts from a fresh snapshot and, for point deletion,
-/// restarts the remaining range from its prefix beginning because no page
-/// cursor is persisted.
+/// One write transaction atomically range-clears the complete index-owned
+/// range (including its Manifest) and deletes the Index Name mapping. After a
+/// commit of unknown outcome the next attempt starts from a fresh snapshot.
 pub(crate) async fn drop_index<B: Backend>(
     context: &mut OperationContext<B>,
     name: IndexName,
@@ -511,7 +502,6 @@ pub(crate) async fn drop_index_bound<B: Backend>(
     build_id: Option<LogicalIndexId>,
 ) -> Result<Option<LogicalIndexId>> {
     let name_key = LogicalKey::IndexNameDirectory(name);
-    let mut cursor: Option<LogicalScanCursor> = None;
     let mut failed_attempts = 0_u32;
     let mut unknown_attempts = 0_u32;
     // Bind before the first commit attempt, including attempts that abort or
@@ -522,7 +512,6 @@ pub(crate) async fn drop_index_bound<B: Backend>(
         context.checkpoint()?;
         let backend = context.backend();
         let attempted = async {
-            let capabilities = backend.capabilities();
             let hard_limits = backend.hard_limits();
             let budget = backend.admission_budget();
 
@@ -544,71 +533,26 @@ pub(crate) async fn drop_index_bound<B: Backend>(
             if build_id.is_some() && manifest.lifecycle() == IndexLifecycle::Active {
                 return Err(Error::invalid_argument());
             }
-            let (txn, step) = match manifest.lifecycle() {
-                IndexLifecycle::Active | IndexLifecycle::Building => {
-                    let dropping = manifest.with_lifecycle(IndexLifecycle::Dropping);
-                    txn.put(
-                        LogicalKey::Manifest(manifest.logical_index_id()),
-                        PersistentValue::IndexManifest(Box::new(dropping)),
-                    )
-                    .await?;
-                    (
-                        txn,
-                        DropStep::Commit {
-                            cursor: None,
-                            complete: false,
-                        },
-                    )
+            let mut txn = txn.rebind_for_drop(&manifest);
+            txn.clear_range(&LogicalRange::index(&manifest)).await?;
+            txn.delete(name_key.clone()).await?;
+            match context.commit(move |start| txn.commit_with(start)).await {
+                Ok(()) => Ok(DropAttempt::Complete),
+                Err(error) if error.kind() == ErrorKind::CommitOutcomeUnknown => {
+                    Ok(DropAttempt::Recover(id))
                 }
-                IndexLifecycle::Dropping => {
-                    let mut txn = txn.rebind_for_drop(&manifest)?;
-                    let step = prepare_delete_step(
-                        &mut txn,
-                        &name_key,
-                        &manifest,
-                        capabilities,
-                        cursor.as_ref(),
-                    )
-                    .await?;
-                    (txn, step)
-                }
-            };
-            match step {
-                DropStep::Advance { cursor: next } => {
-                    txn.rollback().await;
-                    cursor = Some(next);
-                    Ok(DropAttempt::Continue)
-                }
-                DropStep::Commit {
-                    cursor: next,
-                    complete,
-                } => match context.commit(move |start| txn.commit_with(start)).await {
-                    Ok(()) => {
-                        cursor = next;
-                        Ok(if complete {
-                            DropAttempt::Complete
-                        } else {
-                            DropAttempt::Continue
-                        })
-                    }
-                    Err(error) if error.kind() == ErrorKind::CommitOutcomeUnknown => {
-                        Ok(DropAttempt::Recover(id))
-                    }
-                    Err(error) => Err(error),
-                },
+                Err(error) => Err(error),
             }
         }
         .await;
         match attempted {
             Ok(DropAttempt::Complete) => return Ok(target_id),
-            Ok(DropAttempt::Continue) => {}
             Err(error) if error.kind() == ErrorKind::RetryableAbort => {
                 retry
                     .wait_or_exhaust(Operation::DropIndex, &mut failed_attempts)
                     .await?;
             }
             Ok(DropAttempt::Recover(id)) => {
-                cursor = None;
                 unknown_attempts += 1;
                 if unknown_attempts >= retry.attempts {
                     recover_drop_after_unknown(backend.as_ref(), &name_key, id).await?;
@@ -622,134 +566,8 @@ pub(crate) async fn drop_index_bound<B: Backend>(
 
 /// Result of one drop attempt, retaining the target for uncertain-commit recovery.
 enum DropAttempt {
-    Continue,
     Complete,
     Recover(LogicalIndexId),
-}
-
-/// Separates scan-only progress from a deletion batch that must commit before advancing.
-enum DropStep {
-    Advance {
-        cursor: LogicalScanCursor,
-    },
-    Commit {
-        cursor: Option<LogicalScanCursor>,
-        complete: bool,
-    },
-}
-
-/// Result of staging one bounded transactional range-clear or point-delete step.
-pub(crate) enum RangeClearStep {
-    /// Transactional `clear_range` cleared the entire range in this transaction.
-    ClearedAll,
-    /// One bounded point-delete batch was staged; `more` indicates keys may remain.
-    DeletedBatch {
-        next_cursor: Option<LogicalScanCursor>,
-        more: bool,
-    },
-    /// The scanned page contained only skipped keys; advance without committing.
-    Advance { cursor: LogicalScanCursor },
-    /// No deletable keys remain in the range.
-    Empty,
-}
-
-/// Stages either one transactional `clear_range` or one budget-bounded point-delete
-/// page from `range` onto `txn`, skipping keys where `skip(key)` returns `true`.
-pub(crate) async fn prepare_range_clear_step<T: WriteTxn>(
-    txn: &mut WriteLogicalTxn<'_, T>,
-    range: &LogicalRange,
-    capabilities: Capabilities,
-    cursor: Option<&LogicalScanCursor>,
-    mut skip: impl FnMut(&LogicalKey) -> bool,
-) -> Result<RangeClearStep> {
-    if capabilities.transactional_clear_range {
-        txn.clear_range(range).await?;
-        return Ok(RangeClearStep::ClearedAll);
-    }
-
-    let budget = txn.admission_budget();
-    let page = txn
-        .scan(
-            range,
-            cursor,
-            ScanLimits {
-                item_limit: budget.max_mutations.max(1),
-                byte_limit: budget.max_mutation_bytes.max(1),
-            },
-        )
-        .await?;
-    let page_next = page.next_cursor().cloned();
-    let mut batch = txn.mutations();
-    let mut deleted = 0_usize;
-    let mut stopped_early = false;
-    for item in page.items() {
-        if skip(item.key()) {
-            continue;
-        }
-        match batch.delete(item.key().clone()) {
-            Ok(()) => deleted += 1,
-            Err(e) if e.kind() == ErrorKind::LimitExceeded && deleted > 0 => {
-                stopped_early = true;
-                break;
-            }
-            Err(e) => return Err(e),
-        }
-    }
-
-    if deleted == 0 {
-        return Ok(match page_next {
-            Some(cursor) => RangeClearStep::Advance { cursor },
-            None => RangeClearStep::Empty,
-        });
-    }
-    txn.apply(batch).await?;
-    let more = stopped_early || page_next.is_some();
-    Ok(RangeClearStep::DeletedBatch {
-        next_cursor: if stopped_early {
-            cursor.cloned()
-        } else {
-            page_next
-        },
-        more,
-    })
-}
-
-/// Prepares one bounded deletion step, removing the name and manifest only when deletion is complete.
-async fn prepare_delete_step<T: WriteTxn>(
-    txn: &mut WriteLogicalTxn<'_, T>,
-    name_key: &LogicalKey,
-    manifest: &IndexManifest,
-    capabilities: Capabilities,
-    cursor: Option<&LogicalScanCursor>,
-) -> Result<DropStep> {
-    let range = LogicalRange::index(manifest);
-    match prepare_range_clear_step(txn, &range, capabilities, cursor, |key| {
-        matches!(key, LogicalKey::Manifest(_))
-    })
-    .await?
-    {
-        RangeClearStep::ClearedAll => {
-            txn.delete(name_key.clone()).await?;
-            Ok(DropStep::Commit {
-                cursor: None,
-                complete: true,
-            })
-        }
-        RangeClearStep::Advance { cursor } => Ok(DropStep::Advance { cursor }),
-        RangeClearStep::Empty => {
-            txn.delete(LogicalKey::Manifest(manifest.logical_index_id()))
-                .await?;
-            txn.delete(name_key.clone()).await?;
-            Ok(DropStep::Commit {
-                cursor: None,
-                complete: true,
-            })
-        }
-        RangeClearStep::DeletedBatch { next_cursor, .. } => Ok(DropStep::Commit {
-            cursor: next_cursor,
-            complete: false,
-        }),
-    }
 }
 
 /// Resolves an unknown drop outcome against its original Logical Index ID.
@@ -832,7 +650,6 @@ pub(crate) async fn open_build<B: Backend>(
         };
         let manifest = read_manifest(&mut txn, entry.logical_index_id()).await?;
         match manifest.lifecycle() {
-            IndexLifecycle::Dropping => return Err(Error::new(ErrorKind::IndexDropping)),
             IndexLifecycle::Active => return Err(Error::invalid_argument()),
             IndexLifecycle::Building => {}
         }
@@ -869,7 +686,6 @@ pub(crate) async fn build_status<B: Backend>(
             return Err(Error::new(ErrorKind::Corruption));
         }
         match manifest.lifecycle() {
-            IndexLifecycle::Dropping => return Ok(BulkBuildStatus::Dropping),
             IndexLifecycle::Active => return Ok(BulkBuildStatus::Published),
             IndexLifecycle::Building => {}
         }

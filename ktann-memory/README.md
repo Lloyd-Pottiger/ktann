@@ -47,8 +47,8 @@ async fn main() -> ktann::api::Result<()> {
 - There is no persistence, export format, or eviction. Dropping all backend
   handles loses the keyspace; outstanding read snapshots retain their own data
   until dropped. Process restart always starts empty.
-- Transactional range clear is unsupported. KTANN drops indexes through its
-  existing bounded point-delete path. Shutdown needs no native cleanup.
+- Transactional `clear_range` is supported directly, composing with
+  read-your-writes and conflict detection. Shutdown needs no native cleanup.
 
 ## Resource behavior
 
@@ -86,10 +86,10 @@ ktann-memory = { path = "../ktann-memory", features = ["test-support"] }
 ```
 
 `MemoryBackend::with_test_config(TestConfig)` accepts simulated hard limits,
-admission budgets, scan/batch ceilings, database capacity, and range-clear
-capability. `MemoryBackend::new()` keeps the production limits even when the
-feature is enabled. The `test_support` module exports the configuration and
-fault/history types.
+admission budgets, scan/batch ceilings, and database capacity.
+`MemoryBackend::new()` keeps the production limits even when the feature is
+enabled. The `test_support` module exports the configuration and fault/history
+types.
 
 `push_fault` and `set_fault_plan` resolve commits as normal, definitely aborted,
 unknown-but-applied, or unknown-and-not-applied. An unknown-but-applied step
@@ -103,8 +103,8 @@ snapshot handle into a fresh instance and never writes to disk.
 
 Core functional tests, failure tests, and adapter tests all use `MemoryBackend`.
 There is no second in-memory transaction engine. Without `test-support`, fault
-plans, control APIs, counters, diagnostics, and simulated capabilities are
-compiled out. Cargo features are additive: enable this feature only for tests.
+plans, control APIs, counters, and diagnostics are compiled out. Cargo features
+are additive: enable this feature only for tests.
 
 ## Validation
 

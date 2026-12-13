@@ -62,7 +62,7 @@ they are not normalized. The fixed bound permits create admission to prove
 physical-key limits on all supported backends.
 
 Create is idempotent for the same name and configuration after an unknown commit
-outcome. Open rejects a Building or Dropping index, unsupported format, backend
+outcome. Open rejects a Building index, unsupported format, backend
 mismatch, or configuration mismatch. Drop is idempotent and follows the storage
 lifecycle. Each drop remains bound to the Logical Index ID initially resolved
 from its Index Name, including retries and unknown-commit recovery. If another
@@ -123,8 +123,8 @@ once. Record Location is never public.
 
 Point reads open one consistent read snapshot and validate the persisted
 Manifest first: an Active Manifest with the handle's exact immutable identity
-proceeds, a Building Manifest returns `IndexBuilding`, a Dropping Manifest
-returns `IndexDropping`, a missing Manifest returns `IndexNotFound`, and any
+proceeds, a Building Manifest returns `IndexBuilding`, a missing Manifest
+returns `IndexNotFound`, and any
 other mismatch is `Corruption`. Each read then loads the requested Record Group
 — the Vector Record and Record Location pair, plus the Opaque Payload when
 requested — from the same snapshot. An absent Record ID means neither the Record
@@ -333,7 +333,7 @@ result wins.
 Errors are non-exhaustive and preserve a diagnostic source. Stable kinds are:
 
 - `InvalidArgument`, `IndexAlreadyExists`, `IndexNotFound`, `IndexBuilding`,
-  `IndexDropping`, `RecordAlreadyExists`, and `UnsupportedFormat`;
+  `RecordAlreadyExists`, and `UnsupportedFormat`;
 - `BulkBuildBusy` and `BulkBuildSuperseded`;
 - `TransactionTooLarge`, `LimitExceeded`, `ContentionExhausted`,
   `RetryableAbort`, `CommitOutcomeUnknown`, and `IdExhausted`;
@@ -577,7 +577,7 @@ KTANN build, an unknown unit or shard, missing or misrouted inputs) return
 | `max_txn_mutations` / `max_txn_bytes` (`with_txn_limits`) | `5,000` / `4 MiB` | `max_mutations >= 2`, `max_bytes > 0`; capped by adapter admission budgets |
 
 - **`BulkBuildStatus`**: `Preparing`, `Loading` (unit variant),
-  `Failed { kind }`, `Published`, `Dropping`, and `Aborted`.
+  `Failed { kind }`, `Published`, and `Aborted`.
 - **`BulkBuildReport`** exposes per-phase durations (`plan`, `ingest`,
   `construct`, `emit`, `publish`), emitted counts (`records`, `trees`,
   `partitions`, `entries`), scratch bytes (`scratch_written_bytes`,

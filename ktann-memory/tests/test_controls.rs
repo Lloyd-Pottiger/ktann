@@ -7,7 +7,7 @@
 use bytes::Bytes;
 use ktann::api::ErrorKind;
 use ktann::storage::backend::{
-    AdmissionBudget, Backend, Capabilities, HardLimits, ReadOps, ScanLimits, ScanPage, WriteTxn,
+    AdmissionBudget, Backend, HardLimits, ReadOps, ScanLimits, ScanPage, WriteTxn,
 };
 use ktann::storage::keys::KeyRange;
 use ktann_memory::MemoryBackend;
@@ -30,15 +30,6 @@ fn range(start: &[u8], end: &[u8]) -> KeyRange {
 
 fn mock() -> MemoryBackend {
     MemoryBackend::with_test_config(TestConfig::default())
-}
-
-fn mock_with_clear() -> MemoryBackend {
-    MemoryBackend::with_test_config(TestConfig {
-        capabilities: Capabilities {
-            transactional_clear_range: true,
-        },
-        ..Default::default()
-    })
 }
 
 async fn seed(backend: &MemoryBackend, entries: &[(&'static [u8], &'static [u8])]) {
@@ -119,9 +110,6 @@ impl BackendHarness for DeterministicHarness {
 async fn memory_backend_runs_the_shared_contract_suite_durable() {
     let harness = DeterministicHarness::new(TestConfig {
         durability: Durability::Durable,
-        capabilities: Capabilities {
-            transactional_clear_range: true,
-        },
         ..Default::default()
     });
     shared_backend_contract::run_suite(&harness).await;
@@ -602,9 +590,6 @@ async fn clear_range_budget_conflicts_and_union_normalization() {
             max_mutation_bytes: 2,
             mutation_key_overhead_bytes: 0,
         },
-        capabilities: Capabilities {
-            transactional_clear_range: true,
-        },
         max_mutation_buffer: 1,
         ..Default::default()
     });
@@ -620,7 +605,7 @@ async fn clear_range_budget_conflicts_and_union_normalization() {
     assert_eq!(reader.get(key(b"b")).await.expect("get b"), None);
 
     // Committed range clear conflicts with a protected point read.
-    let conflict_backend = mock_with_clear();
+    let conflict_backend = mock();
     let mut stale = conflict_backend.begin_write().await.expect("begin stale");
     stale
         .get_for_update(key(b"middle"))
@@ -640,9 +625,6 @@ async fn clear_range_budget_conflicts_and_union_normalization() {
 
     // Overlapping, adjacent, and out-of-order range clears normalize into one union entry.
     let union_backend = MemoryBackend::with_test_config(TestConfig {
-        capabilities: Capabilities {
-            transactional_clear_range: true,
-        },
         max_mutation_buffer: 1,
         ..Default::default()
     });

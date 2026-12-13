@@ -101,7 +101,7 @@ The serving implementation spans the core and three storage adapters:
 ```text
 ktann/                  public API, algorithms (including pure-Rust local HNSW), logical storage and codecs
 ktann-foundationdb/     FoundationDB distributed transactional adapter (primary target)
-ktann-rocksdb/          RocksDB embedded single-node adapter (OptimisticTransactionDB)
+ktann-rocksdb/          RocksDB embedded single-node adapter (plain rocksdb::DB)
 ktann-memory/           ephemeral in-process transactional adapter
 ```
 
@@ -120,8 +120,8 @@ CI both follow stable. Production code uses no nightly features.
 | [Runtime and operations](runtime-operations.md) | admission, workers, progress-probe recovery, shutdown, observability, verification and validation |
 
 Backend crates own transaction mechanics, physical prefixes, backend limits,
-error classification, and declared capabilities. They do not specialize index
-algorithms. The core storage module owns all logical values and invariants.
+and error classification. They do not specialize index algorithms. The core
+storage module owns all logical values and invariants.
 
 ## 6. End-to-end behavior
 
@@ -195,10 +195,10 @@ operation's real result, including `CommitOutcomeUnknown`. New calls fail with
 
 ### 6.6 Drop and verify
 
-Drop first marks the Manifest `Dropping`, making open and data operations fail
-closed. It then deletes only the Logical Index's owned range and finally removes
-the Manifest and Index Name mapping. Retries recover from persistent lifecycle
-state.
+Drop atomically range-clears the Logical Index's entire owned keyspace
+(including its Manifest) and deletes the Index Name mapping in one transaction.
+Retries recover from persistent lifecycle state without affecting a same-name
+replacement.
 
 Verify is a bounded, read-only audit of one consistent snapshot. It never
 repairs data. Large FoundationDB audits run against a caller-provided offline

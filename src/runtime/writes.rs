@@ -259,8 +259,8 @@ pub(super) mod test_backend {
 
     use crate::api::{Error, ErrorKind, Result};
     use crate::storage::backend::{
-        AdmissionBudget, Backend, Capabilities, CommitStart, HardLimits, Mutation, ReadOps,
-        ReadTxn, ScanLimits, ScanPage, ScanPageBuilder, WriteTxn,
+        AdmissionBudget, Backend, CommitStart, HardLimits, Mutation, ReadOps, ReadTxn, ScanLimits,
+        ScanPage, ScanPageBuilder, WriteTxn,
     };
     use crate::storage::keys::{self, KeyRange};
 
@@ -570,12 +570,6 @@ pub(super) mod test_backend {
             }
         }
 
-        fn capabilities(&self) -> Capabilities {
-            Capabilities {
-                transactional_clear_range: true,
-            }
-        }
-
         async fn shutdown(&self) {}
 
         fn begin_read(
@@ -671,28 +665,28 @@ mod tests {
         );
         assert_eq!(backend.active_txns(), 0);
 
-        // Dropping manifest fails closed and rolls back raw transaction.
+        // Building manifest fails closed and rolls back raw transaction.
         let raw = backend.begin_write().await.expect("begin write");
         let mut boot = crate::storage::WriteLogicalTxn::bootstrap(
             raw,
             backend.hard_limits(),
             backend.admission_budget(),
         );
-        let dropping = manifest.clone().with_lifecycle(IndexLifecycle::Dropping);
+        let building = manifest.clone().with_lifecycle(IndexLifecycle::Building);
         boot.put(
             crate::storage::keys::LogicalKey::Manifest(manifest.logical_index_id()),
-            PersistentValue::IndexManifest(Box::new(dropping)),
+            PersistentValue::IndexManifest(Box::new(building)),
         )
         .await
-        .expect("put dropping");
-        boot.commit().await.expect("commit dropping");
+        .expect("put building");
+        boot.commit().await.expect("commit building");
 
         assert_eq!(
             open_validated_write(&backend, &manifest)
                 .await
-                .expect_err("dropping")
+                .expect_err("building")
                 .kind(),
-            ErrorKind::IndexDropping
+            ErrorKind::IndexBuilding
         );
         assert_eq!(backend.active_txns(), 0);
 

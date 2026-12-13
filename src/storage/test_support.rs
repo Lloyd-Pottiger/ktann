@@ -11,8 +11,8 @@ use crate::api::{
 };
 
 use super::backend::{
-    AdmissionBudget, Backend, Capabilities, CommitStart, HardLimits, Mutation, ReadOps, ReadTxn,
-    ScanLimits, ScanPage, ScanPageBuilder, WriteTxn,
+    AdmissionBudget, Backend, CommitStart, HardLimits, Mutation, ReadOps, ReadTxn, ScanLimits,
+    ScanPage, ScanPageBuilder, WriteTxn,
 };
 use super::keys::{self, KeyRange, TreeKey};
 use super::values::{IndexLifecycle, IndexManifest};
@@ -393,12 +393,6 @@ impl Backend for FailingBackend {
             max_mutations: usize::MAX,
             max_mutation_bytes: usize::MAX,
             mutation_key_overhead_bytes: 0,
-        }
-    }
-
-    fn capabilities(&self) -> Capabilities {
-        Capabilities {
-            transactional_clear_range: false,
         }
     }
 

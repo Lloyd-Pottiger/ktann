@@ -26,8 +26,6 @@ pub enum IndexLifecycle {
     Building,
     /// The Logical Index accepts ordinary operations.
     Active,
-    /// The Logical Index is being deleted.
-    Dropping,
 }
 
 /// Lazy cached [`VectorKernel`] shared across clones of one [`IndexManifest`].
@@ -433,9 +431,8 @@ fn encode_index_manifest_parts(
 ) -> Result<()> {
     encoder.u16(FORMAT_VERSION);
     encoder.u8(match lifecycle {
-        IndexLifecycle::Building => 2,
         IndexLifecycle::Active => 0,
-        IndexLifecycle::Dropping => 1,
+        IndexLifecycle::Building => 1,
     });
     encoder.u64(logical_index_id.get());
     encoder.u32(u32::try_from(config.dimension()).map_err(|_| Error::invalid_argument())?);
@@ -480,8 +477,7 @@ pub(super) fn decode_index_manifest(decoder: &mut Decoder) -> Result<IndexManife
     }
     let lifecycle = match decoder.u8()? {
         0 => IndexLifecycle::Active,
-        1 => IndexLifecycle::Dropping,
-        2 => IndexLifecycle::Building,
+        1 => IndexLifecycle::Building,
         _ => return Err(corrupt()),
     };
     let logical_index_id = decoder.logical_index_id()?;
@@ -617,18 +613,15 @@ mod tests {
         let id = LogicalIndexId::new(9).expect("id");
         let seed = [0xAB_u8; ROTATION_SEED_BYTES];
 
-        let active = IndexManifest::new(IndexLifecycle::Active, id, config.clone(), seed)
-            .expect("active manifest");
+        let active =
+            IndexManifest::new(IndexLifecycle::Active, id, config, seed).expect("active manifest");
         let building = active.with_lifecycle(IndexLifecycle::Building);
-        let dropping = IndexManifest::new(IndexLifecycle::Dropping, id, config, seed)
-            .expect("dropping manifest");
 
         let encoded_active = ValueCodec::bootstrap()
             .encode(&PersistentValue::IndexManifest(Box::new(active.clone())))
             .expect("encode active");
         assert_eq!(active.expected_active_manifest_bytes(), encoded_active);
         assert_eq!(building.expected_active_manifest_bytes(), encoded_active);
-        assert_eq!(dropping.expected_active_manifest_bytes(), encoded_active);
         assert_eq!(active.manifest_key().as_ref(), keys::manifest_key(id));
         assert_eq!(active.zero_tree_root_header_keys(), None);
 
@@ -738,7 +731,7 @@ mod tests {
         assert_eq!(fresh, uninitialized);
         assert_eq!(
             fresh
-                .with_lifecycle(IndexLifecycle::Dropping)
+                .with_lifecycle(IndexLifecycle::Building)
                 .vector_kernel()
                 .expect("lifecycle clone") as *const _,
             first_ptr

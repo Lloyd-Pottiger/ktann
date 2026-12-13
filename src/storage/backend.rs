@@ -174,13 +174,6 @@ impl TransactionSize {
     }
 }
 
-/// Backend capabilities that adapters declare explicitly.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Capabilities {
-    /// Whether [`WriteTxn::clear_range`] is supported.
-    pub transactional_clear_range: bool,
-}
-
 /// The adapter-side right to cross an irreversible commit point.
 ///
 /// A backend adapter must consume this handle with [`CommitStart::begin`]
@@ -742,9 +735,9 @@ pub trait WriteTxn: ReadOps {
 
     /// Clears every key in the half-open `[start, end)` range transactionally.
     ///
-    /// Returns `ErrorKind::Unsupported` when the backend does not advertise
-    /// transactional range clear. When supported, the clear composes with the
-    /// transaction's other reads and mutations and takes effect on commit.
+    /// The clear composes with the transaction's other reads and mutations,
+    /// takes effect atomically on commit, and conflicts with any concurrent
+    /// transaction that protected a key within `[start, end)`.
     fn clear_range(&mut self, range: &KeyRange) -> impl Future<Output = Result<()>> + Send;
 
     /// Commits this transaction's mutations atomically, consuming it.
@@ -795,9 +788,6 @@ pub trait Backend: Send + Sync + 'static {
 
     /// The backend's conservative admission budget.
     fn admission_budget(&self) -> AdmissionBudget;
-
-    /// The backend's declared capabilities.
-    fn capabilities(&self) -> Capabilities;
 
     /// Waits for backend-native resources detached from transaction handles.
     ///

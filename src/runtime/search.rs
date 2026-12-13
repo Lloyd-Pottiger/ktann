@@ -359,7 +359,7 @@ async fn search_attempt<B: Backend>(
 ///
 /// Validates the persisted Manifest first via zero-allocation `memcmp`
 /// (falling back to full decode on mismatch) so lifecycle errors
-/// (`IndexNotFound` / `IndexDropping` / `IndexBuilding`) and identity
+/// (`IndexNotFound` / `IndexBuilding`) and identity
 /// mismatches always take strict precedence over missing or corrupt data keys.
 async fn open_coalesced_search<'b, 'm, 'f, B: Backend>(
     backend: &'b B,

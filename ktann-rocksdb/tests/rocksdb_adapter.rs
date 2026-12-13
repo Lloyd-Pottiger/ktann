@@ -14,7 +14,7 @@ use ktann::api::ErrorKind;
 use ktann::storage::backend::{Backend, Mutation, ReadOps, ScanLimits, WriteTxn};
 use ktann::storage::keys::KeyRange;
 use ktann_rocksdb::{BackendNamespace, RocksDbBackend, RocksDbConfig};
-use rocksdb::{MemtableFactory, OptimisticTransactionDB, Options, SliceTransform};
+use rocksdb::{DB, MemtableFactory, Options, SliceTransform};
 
 #[path = "../../tests/support/backend_contract.rs"]
 mod shared_backend_contract;
@@ -86,7 +86,6 @@ async fn rocksdb_adapter_preserves_the_backend_contract() {
         assert_eq!(primary.admission_budget().max_mutations, 10_000);
         assert_eq!(primary.admission_budget().max_mutation_bytes, 9_000_000);
         assert_eq!(primary.hard_limits().max_value_bytes, u32::MAX as usize);
-        assert!(!primary.capabilities().transactional_clear_range);
 
         let harness = RocksDbHarness { backend: primary };
         shared_backend_contract::run_suite(&harness).await;
@@ -194,19 +193,62 @@ async fn rocksdb_adapter_preserves_the_backend_contract() {
             ErrorKind::LimitExceeded,
         );
         bytes_limited.rollback().await;
+        // Adapter-specific: range clears persist durably across reopen.
+        let mut clear_seed = primary.begin_write().await.expect("begin clear seed");
+        clear_seed
+            .put(key(b"durable_clear/a"), key(b"gone"))
+            .await
+            .expect("put a");
+        clear_seed
+            .put(key(b"durable_clear/b"), key(b"gone"))
+            .await
+            .expect("put b");
+        clear_seed
+            .put(key(b"durable_keep"), key(b"kept"))
+            .await
+            .expect("put keep");
+        clear_seed.commit().await.expect("commit clear seed");
+        let mut clearer = primary.begin_write().await.expect("begin clear");
+        clearer
+            .clear_range(&range(b"durable_clear/", b"durable_clear0"))
+            .await
+            .expect("clear range");
+        clearer.commit().await.expect("commit clear");
+
         drop(scan);
         drop(isolated_read);
         primary.shutdown().await;
         isolated.shutdown().await;
     }
 
-    // Adapter-specific: committed data survives a real reopen at the same path.
+    // Adapter-specific: committed data and range clears survive a real reopen at the same path.
     let reopened =
         RocksDbBackend::new(open_database(&database_path), primary_namespace).expect("backend");
     let mut durable = reopened.begin_read().await.expect("begin durable read");
     assert_eq!(
         durable.get(key(b"shared")).await.expect("durable get"),
         Some(key(b"primary")),
+    );
+    assert_eq!(
+        durable
+            .get(key(b"durable_clear/a"))
+            .await
+            .expect("durable cleared a"),
+        None,
+    );
+    assert_eq!(
+        durable
+            .get(key(b"durable_clear/b"))
+            .await
+            .expect("durable cleared b"),
+        None,
+    );
+    assert_eq!(
+        durable
+            .get(key(b"durable_keep"))
+            .await
+            .expect("durable keep"),
+        Some(key(b"kept")),
     );
     drop(durable);
     reopened.shutdown().await;
@@ -350,9 +392,9 @@ async fn open_snapshot_paginates_consistently_across_concurrent_commits() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn blocking_resource_limit_waits_for_a_live_transaction_slot() {
+async fn write_snapshots_do_not_pin_blocking_slots_across_awaits() {
     let directory = tempfile::tempdir().expect("temporary database directory");
-    let namespace = BackendNamespace::new("ktann-issue-34-blocking-limit").expect("namespace");
+    let namespace = BackendNamespace::new("ktann-issue-347-decoupled-writes").expect("namespace");
     let config = RocksDbConfig::default()
         .with_blocking_resource_limit(1)
         .expect("blocking limit");
@@ -365,28 +407,35 @@ async fn blocking_resource_limit_waits_for_a_live_transaction_slot() {
         seed.commit().await.expect("commit seed");
     }
 
-    let mut holder = backend.begin_write().await.expect("first write slot");
-    // The one native actor slot is held by the live write transaction, so the
-    // next admission must wait asynchronously instead of failing or overtaking
-    // the live transaction.
-    assert!(
-        tokio::time::timeout(Duration::from_millis(100), backend.begin_write())
-            .await
-            .is_err(),
-        "second write open must wait while the only slot is held",
-    );
-    assert_eq!(
-        holder.get(key(b"seed")).await.expect("holder get"),
-        Some(key(b"1")),
-        "the live write transaction keeps making progress while another open waits",
-    );
-
-    holder.rollback().await;
-    let successor = tokio::time::timeout(Duration::from_secs(1), backend.begin_write())
+    // Multiple open write transactions must coexist under a single blocking
+    // permit without starving each other or concurrent reads.
+    let mut first = backend.begin_write().await.expect("first write");
+    let mut second = tokio::time::timeout(Duration::from_secs(1), backend.begin_write())
         .await
-        .expect("native cleanup releases the slot")
-        .expect("successor admits after release");
-    successor.rollback().await;
+        .expect("second write open must not block on idle write snapshots")
+        .expect("second write");
+    assert_eq!(
+        first.get(key(b"seed")).await.expect("first get"),
+        Some(key(b"1")),
+    );
+    second
+        .put(key(b"seed"), key(b"2"))
+        .await
+        .expect("second put");
+    second.commit().await.expect("second commit");
+
+    // `first` keeps its pre-commit snapshot while concurrent reads see the commit.
+    assert_eq!(
+        first.get(key(b"seed")).await.expect("first snapshot"),
+        Some(key(b"1")),
+    );
+    let mut reader = backend.begin_read().await.expect("begin read");
+    assert_eq!(
+        reader.get(key(b"seed")).await.expect("reader get"),
+        Some(key(b"2")),
+    );
+    first.rollback().await;
+    drop(reader);
     backend.shutdown().await;
 }
 
@@ -492,15 +541,15 @@ async fn current_thread_runtime_supports_reads_and_writes_without_panicking() {
     backend.shutdown().await;
 }
 
-/// Snapshot batch reads require the default column family handle, which
-/// `OptimisticTransactionDB::open` leaves unpopulated; construction must reject
-/// such a database rather than serve reads through a slower path.
+/// Snapshot batch reads and range deletes require the default column family
+/// handle, which `DB::open` leaves unpopulated; construction must reject such
+/// a database rather than serve reads through a slower path.
 #[test]
 fn construction_rejects_a_database_without_the_default_column_family_handle() {
     let directory = tempfile::tempdir().expect("temporary database directory");
     let mut options = Options::default();
     options.create_if_missing(true);
-    let database = OptimisticTransactionDB::open(&options, directory.path()).expect("open RocksDB");
+    let database = DB::open(&options, directory.path()).expect("open RocksDB");
     let namespace = BackendNamespace::new("ktann-default-cf").expect("namespace");
     let error = RocksDbBackend::new(database, namespace).expect_err("missing default handle");
     assert_eq!(error.kind(), ErrorKind::InvalidArgument);
@@ -883,14 +932,29 @@ async fn batch_scan_matches_single_scan_oracle_across_edge_cases() {
     drop(read);
 
     // Write transaction read-your-writes parity (uncommitted puts, overwrites,
-    // and deletes across unsorted, overlapping, adjacent, duplicate, and empty
-    // ranges).
+    // deletes, range clears, post-clear writes, and adds across unsorted,
+    // overlapping, adjacent, duplicate, and empty ranges).
     let mut write = backend.begin_write().await.expect("begin write");
     write
         .put(key(b"p0/2"), key(b"overwritten"))
         .await
         .expect("overwrite p0/2");
     write.delete(key(b"p0/3")).await.expect("delete boundary");
+    write
+        .clear_range(&range(b"p1/1", b"p1/4"))
+        .await
+        .expect("clear subrange");
+    write
+        .put(key(b"p1/2"), key(b"revived"))
+        .await
+        .expect("revive cleared key");
+    write
+        .batch_mutate(vec![Mutation::Add {
+            key: key(b"p2/1"),
+            operand: Bytes::copy_from_slice(&1_u64.to_le_bytes()),
+        }])
+        .await
+        .expect("stage add");
     write
         .put(key(b"p3/1"), key(b"staged-gap"))
         .await

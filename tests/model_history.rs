@@ -1301,11 +1301,9 @@ impl Driver {
             .get(record_id(0), GetOptions::default())
             .await
             .expect_err("step {n}: the dropped Index handle must reject operations");
-        assert!(
-            matches!(
-                error.kind(),
-                ErrorKind::IndexNotFound | ErrorKind::IndexDropping
-            ),
+        assert_eq!(
+            error.kind(),
+            ErrorKind::IndexNotFound,
             "step {n}: the dropped Index handle must fail closed, not silently retarget"
         );
         drop(stale);

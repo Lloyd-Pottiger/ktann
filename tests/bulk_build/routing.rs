@@ -17,7 +17,7 @@ use ktann::api::{
 use ktann::bulk::InputSnapshot;
 use ktann::runtime::Runtime;
 use ktann::storage::backend::{
-    AdmissionBudget, Backend, Capabilities, HardLimits, ReadOps, ScanLimits, WriteTxn,
+    AdmissionBudget, Backend, HardLimits, ReadOps, ScanLimits, WriteTxn,
 };
 use ktann::storage::keys::{self, LogicalKey, TreeKey};
 use ktann::storage::values::{ChildEntry, PersistentValue, ValueCodec};
@@ -405,10 +405,6 @@ impl Backend for SnapshotCut {
 
     fn admission_budget(&self) -> AdmissionBudget {
         self.memory.admission_budget()
-    }
-
-    fn capabilities(&self) -> Capabilities {
-        self.memory.capabilities()
     }
 
     async fn begin_read(&self) -> Result<Self::ReadTxn<'_>> {

@@ -7,13 +7,14 @@
 //! # Ownership and lifecycle
 //!
 //! The caller configures `rocksdb::Options`, opens the database with
-//! [`open_database`], then passes it (or an `Arc<OptimisticTransactionDB>`) to [`RocksDbBackend::new`] with a
-//! [`BackendNamespace`]. [`RocksDbReadTxn`] owns its immutable native
-//! snapshot directly without pinning a worker thread across `.await`, while
-//! [`RocksDbWriteTxn`] runs on a lazily spawned reusable native actor bound by
+//! [`open_database`], then passes it (or an `Arc<rocksdb::DB>`) to
+//! [`RocksDbBackend::new`] with a [`BackendNamespace`]. Both [`RocksDbReadTxn`]
+//! and [`RocksDbWriteTxn`] own immutable native snapshots directly without
+//! pinning a worker thread or blocking permit across `.await`; each synchronous
+//! native read or group commit acquires one short-lived permit bounded by
 //! [`RocksDbConfig::blocking_resource_limit`]. Call `Runtime::shutdown` (or
 //! [`RocksDbBackend::shutdown`] when driving the adapter directly) to await
-//! native cleanup before reopening or destroying the database.
+//! in-flight native calls before reopening or destroying the database.
 //!
 //! # Example
 //!

@@ -195,7 +195,6 @@ async fn split_leaf_start<B: Backend>(
         assign_left: &trained.assign_left,
         routings: &trained.routings,
         target_synopses: target_synopses.as_ref(),
-        source_removal: topology::SourceRemoval::for_capabilities(backend.capabilities()),
     };
     start_split_txn(
         backend,
@@ -649,7 +648,6 @@ async fn complete_split_txn<B: Backend>(
     source: PartitionKey,
     ctx: StepContext<'_, B>,
 ) -> Result<topology::FinalizeOutcome> {
-    let removal = topology::SourceRemoval::for_capabilities(backend.capabilities());
     writes::run_write_step(
         backend,
         writes::WriteControl::Background(ctx.cancel),
@@ -658,7 +656,7 @@ async fn complete_split_txn<B: Backend>(
         Operation::SplitFixup,
         |txn| {
             writes::boxed_step(async move {
-                topology::finalize_split(txn, tree_key, source, removal)
+                topology::finalize_split(txn, tree_key, source)
                     .await
                     .map(writes::StepControl::Commit)
             })

@@ -1,25 +1,26 @@
 # KTANN RocksDB adapter
 
-This crate maps KTANN's backend-neutral transactional KV interface onto
-RocksDB's `OptimisticTransactionDB`. It uses explicit snapshots, adapter-validated
-protected-key conflicts, merge-operator adds, WAL-backed writes, and synchronous
-commits. Each live
-write transaction holds one permit of a bounded native worker pool through
-cleanup, while read transactions own their snapshot directly and acquire a
-blocking permit only across each short native read call without pinning a
-worker thread across `.await` points.
+This crate maps KTANN's backend-neutral transactional KV interface onto plain
+`rocksdb::DB`. It uses explicit immutable snapshots, an in-memory
+read-your-writes overlay, adapter-validated protected-key conflicts (including
+range clears), merge-operator adds, atomic `WriteBatch::delete_range_cf` range
+clears, WAL-backed writes, and synchronous async leader-follower group commits.
+Both read and write transactions own their native snapshot directly and acquire
+a short-lived blocking permit only across each synchronous native read or group
+commit without pinning a permit or worker thread across `.await` points.
 
-The caller opens an `OptimisticTransactionDB` with an explicit default column
-family and passes it, or a shared `Arc` containing it, to `RocksDbBackend`. Each adapter instance adds a
-RocksDB-specific physical prefix containing its caller-selected Backend
-Namespace; logical codecs and index algorithms remain in `ktann`.
+The caller opens a `rocksdb::DB` with an explicit default column family via
+`ktann_rocksdb::open_database` and passes it, or a shared `Arc<rocksdb::DB>`,
+to `RocksDbBackend`. Each adapter instance adds a RocksDB-specific physical
+prefix containing its caller-selected Backend Namespace; logical codecs and
+index algorithms remain in `ktann`.
 
 ## Quick start
 
 Add `ktann`, `ktann-rocksdb`, `rocksdb`, `bytes`, and Tokio (with `macros` and
-`rt-multi-thread`) to your application. Open a RocksDB `OptimisticTransactionDB`,
-wrap it in `RocksDbBackend`, create a `Runtime`, and call `runtime.shutdown().await`
-before dropping or reopening the database:
+`rt-multi-thread`) to your application. Open a `rocksdb::DB` with
+`ktann_rocksdb::open_database`, wrap it in `RocksDbBackend`, create a `Runtime`,
+and call `runtime.shutdown().await` before dropping or reopening the database:
 
 ```rust
 use bytes::Bytes;
@@ -65,9 +66,10 @@ disjoint. The logical key bytes follow the namespace unchanged.
 ## Database configuration
 
 Open the database with `ktann_rocksdb::open_database`, as in the quick start.
-It opens an explicit default column family handle. Read-snapshot `batch_get`
-uses RocksDB's batched `MultiGet` (sorted input, pinned values) on that handle,
-and `OptimisticTransactionDB::open` or `open_default` leaves it unavailable, so
+It opens an explicit default column family handle. Both read and write
+`batch_get` calls use RocksDB's batched `MultiGet` (sorted input, pinned
+values) on that handle, and `clear_range` uses `WriteBatch::delete_range_cf`;
+`DB::open` or `DB::open_default` leaves the handle unavailable, so
 `RocksDbBackend` construction rejects such a database with `InvalidArgument`.
 `open_database` applies the given `Options` to both the database and the
 default column family, so block-based table, memtable, and prefix-extractor
@@ -77,17 +79,17 @@ without the operator fails, so always reopen the database through it.
 
 ## Transactions and conflicts
 
-A write transaction reads one snapshot with read-your-writes through a native
-`OptimisticTransaction`, but the adapter never commits that native
-transaction. Commit instead validates the transaction's protected keys
-against the adapter's in-process conflict history and publishes validated
-mutations through a leader-follower group commit with WAL enabled and
-`sync=true`, merging queued commits into one ordered write batch per WAL sync
-while keeping transaction opens off the sync path. A commit aborts with
-`RetryableAbort` only when another commit wrote a protected key after its
-snapshot; blind writes and adds never conflict, matching FoundationDB. Every
-write to the adapter's Backend Namespace must therefore go through one
-`RocksDbBackend` instance.
+A write transaction captures a native `rocksdb::DB` snapshot and stages puts,
+deletes, adds, and range clears in an in-memory read-your-writes overlay.
+Commit validates the transaction's protected keys against the adapter's
+in-process conflict history (covering both point writes and cleared ranges) and
+publishes validated mutations through an async leader-follower group commit
+with WAL enabled and `sync=true`, merging queued commits into one ordered
+`WriteBatch` per WAL sync while keeping transaction opens and queued followers
+off the sync path. A commit aborts with `RetryableAbort` only when another
+commit wrote or cleared a protected key after its snapshot; blind writes and
+adds never conflict, matching FoundationDB. Every write to the adapter's
+Backend Namespace must therefore go through one `RocksDbBackend` instance.
 
 The database must use a comparator whose ordering and equality exactly match
 lexicographic byte ordering. A comparator with different semantics is
@@ -96,56 +98,38 @@ the ordered ranges required by KTANN scans. Prefix extractors and hash-based
 memtables are supported; the adapter forces total-order seeks for every
 contractual range scan.
 
-For repeated point reads, the caller can set a RocksDB row cache with
-`rocksdb::Options::set_row_cache`. It stores encoded record results and avoids
-repeated SST/block lookups, including in MultiGet. RocksDB owns snapshot
-visibility and invalidation; KTANN still decodes and validates authoritative
-records. Charge this cache alongside the native block cache and
-`RuntimeConfig::partition_cache_bytes` when choosing the total memory budget.
-A larger row cache can consume more resident memory as it warms, and its value
-depends on record reuse.
+Do not configure a RocksDB row cache (`rocksdb::Options::set_row_cache`):
+RocksDB rejects `WriteBatch::delete_range_cf` with `NotSupported` whenever a
+row cache is enabled, which breaks `WriteTxn::clear_range`. Use RocksDB's block
+cache alongside KTANN's `RuntimeConfig::partition_cache_bytes` instead.
 
 The adapter keeps WAL enabled and sets `sync=true` for every transaction. It
-uses conservative defaults of 10,000 mutations, 9,000,000 bytes of physical mutation
-bytes, and 1 MiB per scan page. RocksDB v1 reports transactional range clear
-as unsupported, so higher layers use bounded point deletes.
+uses conservative defaults of 10,000 mutations, 9,000,000 bytes of physical
+mutation bytes, and 1 MiB per scan page. Transactional `clear_range` is
+supported natively via `WriteBatch::delete_range_cf` in the same synced WAL
+write as puts, deletes, and merges.
 
 The adapter requires a Tokio runtime; both multi-thread and current-thread
-runtimes are supported (write transactions also support `LocalSet` callers and
-nonblocking drop). `RocksDbConfig::blocking_resource_limit` bounds
-concurrent native blocking work (live write actors plus in-flight blocking read
-calls) and defaults to the host's available parallelism. For write transactions,
-the adapter spawns worker threads on demand up to that limit and reuses them:
-each write transaction's actor lifecycle is one job on one pooled thread,
-keeping one permit from admission through native cleanup. Existing write
-transactions hold their permit for ordinary calls, commit, rollback, and
-destruction, so retaining the configured maximum cannot deadlock those
-transactions; only another admission waits asynchronously. Read transactions
-own their native snapshot directly and execute each short RocksDB read under a
-bounded blocking permit via `tokio::task::block_in_place` on multi-threaded
-runtimes (or inline on `current_thread` runtimes), releasing the permit
-immediately when each call returns.
+runtimes are supported. `RocksDbConfig::blocking_resource_limit` bounds
+concurrent in-flight native RocksDB calls (snapshot reads and active
+group-commit leaders) and defaults to the host's available parallelism. Each
+short native call executes under a bounded blocking permit via
+`tokio::task::block_in_place` on multi-threaded runtimes (or inline on
+`current_thread` runtimes), releasing the permit immediately when the call
+returns. Queued group-commit followers await an async `oneshot` without holding
+a blocking permit or worker thread, so concurrent reads are not starved during
+WAL syncs.
 
-Cancelling before admission removes the semaphore waiter and queues no job.
-Dropping an ordinary operation may discard a native call that already started;
-if the worker observes a cancelled call it abandons that transaction. This
-applies to reads issued through a write transaction as well as mutations: the
-job retires on any closed response, so a cancelled read-through-write
-does not leave the transaction in an ambiguous partially-mutated state.
-Dropping a commit future before its job claims commit ownership abandons the
-transaction. After the claim, commit runs to completion and the usual
-unknown-outcome rule applies to the dropped caller. Handle `Drop` only closes
-the bounded command channel. Snapshot or transaction destruction therefore never
-waits synchronously on an async executor thread, including from a `LocalSet`,
-task cancellation, panic unwinding, or Tokio runtime shutdown.
+Cancelling a write transaction before commit begins drops its snapshot and
+staged overlay without writing. Dropping a commit future while waiting in the
+group-commit queue cancels admission (and hands off leadership if needed); once
+a leader enters synchronous `DB::write_opt`, commit runs to completion.
 
 Call `RocksDbBackend::shutdown().await` before immediately reopening or
-destroying the underlying database when deterministic cleanup completion is
-required by a direct adapter user. KTANN Runtime invokes the backend cleanup
-hook automatically after foreground drain, so successful `Runtime::shutdown`
-already includes this barrier. Native worker threads are detached from Tokio
-and may outlive an ungraceful runtime drop; they exit when the pool closes
-with the adapter.
+destroying the underlying database when deterministic teardown is required by a
+direct adapter user. KTANN Runtime invokes the backend cleanup hook
+automatically after foreground drain, so successful `Runtime::shutdown` already
+includes this barrier.
 
 ## Local tests
 
@@ -161,30 +145,17 @@ cargo test -p ktann-rocksdb
 ```
 
 The tests use temporary databases and cover namespace isolation, snapshot
-consistency, read-your-writes, point conflicts, item/byte-bounded ordered scan
-pagination, rollback, unsupported range clear, admission limits, cancellation and slow-cleanup scheduling, runtime shutdown, panic
-cleanup, and visibility after orderly adapter shutdown and database reopening.
-
-Each test owns a `tempfile` directory that is removed when the test finishes
-and binds a dedicated Backend Namespace, so databases are isolated from each
-other and from any caller-owned database; keys and values are bounded and
-small. The adapter test runs every in-process case from the unchanged shared
-backend suite and adds adapter-specific checks: namespace isolation across one
-database, the 1 MiB scan-page ceiling, admission-budget rejection, a real
-optimistic protected-create conflict mapping to `RetryableAbort`, one open
-snapshot paginating consistently across concurrent commits, decoupled read
-snapshots under a single blocking slot, `current_thread` runtime support,
-sorted `batch_get` result ordering with duplicates, rejection of a database
-opened without the default column family handle, and the blocking resource
-limit delaying a new write transaction until a live one releases its slot.
+consistency, read-your-writes (including range clears and adds), point and
+range-clear conflicts, item/byte-bounded ordered scan pagination, rollback,
+admission limits, group-commit serializability and leadership handoff,
+`DeleteRange` + merge-operator interaction across flush and compaction, and
+visibility after orderly adapter shutdown and database reopening.
 
 The fault test flushes one value into an on-disk SST, truncates the file, and
 requires both a point read and a range scan to surface `Corruption`, proving
 the adapter's error classification against a real RocksDB failure. RocksDB
 cannot deterministically stage a controlled commit outcome, so the shared suite
-declares controlled fault injection unavailable for this adapter. The
-deterministic backend remains the exhaustive evidence for both applied and
-unapplied unknown outcomes, and the commit-error mapping table is unit-tested.
+declares controlled fault injection unavailable for this adapter.
 
 Durability uses a separate two-phase test because only a fresh process proves
 that an acknowledged WAL-synced commit is recovered on open. Run the write
@@ -199,10 +170,3 @@ KTANN_ROCKSDB_DURABILITY_PHASE=verify \
   KTANN_ROCKSDB_DURABILITY_PATH=/tmp/ktann-rocksdb-durability \
   cargo test -p ktann-rocksdb --test rocksdb_durability -- --ignored
 ```
-
-The write phase clears any previous database at the path before writing two
-bounded keys; the verify phase destroys the database directory when it
-finishes. CI runs both phases explicitly. The in-process shared harness
-therefore declares controlled fault injection and backend restart unsupported;
-the fault and durability binaries provide the adapter-specific evidence instead
-of silently weakening those shared cases.

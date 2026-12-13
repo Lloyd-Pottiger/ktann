@@ -11,7 +11,7 @@ use std::path::Path;
 
 use bytes::Bytes;
 use ktann::storage::keys::KeyRange;
-use rocksdb::{OptimisticTransactionDB, Options};
+use rocksdb::{DB, Options};
 
 /// Builds a static key or value fixture.
 pub fn key(value: &'static [u8]) -> Bytes {
@@ -24,13 +24,13 @@ pub fn range(start: &[u8], end: &[u8]) -> KeyRange {
 }
 
 /// Opens one database at `path`, creating it when missing.
-pub fn open_database(path: &Path) -> OptimisticTransactionDB {
+pub fn open_database(path: &Path) -> DB {
     let mut options = Options::default();
     options.create_if_missing(true);
     open_database_with(path, &options)
 }
 
 /// Opens one database at `path` configured by `options`.
-pub fn open_database_with(path: &Path, options: &Options) -> OptimisticTransactionDB {
+pub fn open_database_with(path: &Path, options: &Options) -> DB {
     ktann_rocksdb::open_database(options, path).expect("open RocksDB")
 }

@@ -48,7 +48,6 @@ impl<B: Backend> Index<B> {
         match manifest.lifecycle() {
             IndexLifecycle::Active => {}
             IndexLifecycle::Building => return Err(Error::new(ErrorKind::IndexBuilding)),
-            IndexLifecycle::Dropping => return Err(Error::new(ErrorKind::IndexDropping)),
         }
         let manifest = Arc::new(manifest);
         runtime
@@ -423,8 +422,7 @@ impl<B: Backend> Index<B> {
     /// Record Group from one consistent backend snapshot. It returns
     /// `Ok(None)` when the Record ID is absent. A partial Record Group or a
     /// Manifest that no longer matches this handle fails with
-    /// [`ErrorKind::Corruption`]; a Dropping Logical Index fails with
-    /// [`ErrorKind::IndexDropping`] and a dropped one with
+    /// [`ErrorKind::Corruption`]; a dropped Logical Index fails with
     /// [`ErrorKind::IndexNotFound`]. A transient [`ErrorKind::RetryableAbort`]
     /// restarts the read on a fresh snapshot under the Runtime's bounded retry
     /// policy; non-retryable errors including [`ErrorKind::Backend`] propagate

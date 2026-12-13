@@ -25,8 +25,8 @@ use futures_util::future::try_join_all;
 use ktann::api::{Error, ErrorKind, Result};
 use ktann::storage::TransactionSize;
 use ktann::storage::backend::{
-    AdmissionBudget, Backend, Capabilities, CommitStart, HardLimits, Mutation, MutationOp,
-    PreparedMutation, ReadOps, ReadTxn, ScanLimits, ScanPage, ScanPageBuilder, WriteTxn,
+    AdmissionBudget, Backend, CommitStart, HardLimits, Mutation, MutationOp, PreparedMutation,
+    ReadOps, ReadTxn, ScanLimits, ScanPage, ScanPageBuilder, WriteTxn,
 };
 use ktann::storage::keys::KeyRange;
 
@@ -221,12 +221,6 @@ impl Backend for FoundationDbBackend {
 
     fn admission_budget(&self) -> AdmissionBudget {
         self.prefix.admission_budget()
-    }
-
-    fn capabilities(&self) -> Capabilities {
-        Capabilities {
-            transactional_clear_range: true,
-        }
     }
 
     async fn begin_read(&self) -> Result<FoundationDbReadTxn<'_>> {

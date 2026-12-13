@@ -68,7 +68,6 @@ pub(crate) async fn publish_receipts<B: Backend>(
                     txn.rollback().await;
                     return Ok((None, current));
                 }
-                IndexLifecycle::Dropping => return Err(Error::new(ErrorKind::IndexDropping)),
                 IndexLifecycle::Building => {}
             }
             let current = match txn.get_for_update(LogicalKey::BuildState(id)).await? {
@@ -122,7 +121,6 @@ async fn read_active<T: ReadTxn>(
             match m.lifecycle() {
                 IndexLifecycle::Active => Ok(Some(*m)),
                 IndexLifecycle::Building => Ok(None),
-                IndexLifecycle::Dropping => Err(Error::new(ErrorKind::IndexDropping)),
             }
         }
         None => Err(Error::new(ErrorKind::IndexNotFound)),

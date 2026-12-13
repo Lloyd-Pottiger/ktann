@@ -19,7 +19,7 @@ const BACKEND: &str = "rocksdb";
 const COMMIT: &str = "ktann.backend.commit";
 /// Async wait for a bounded native blocking slot, in seconds.
 const BLOCKING_WAIT: &str = "ktann.backend.blocking.wait";
-/// Duration a native write actor or blocking read call held its slot, in seconds.
+/// Duration an in-flight native RocksDB call held its blocking permit, in seconds.
 const BLOCKING_HELD: &str = "ktann.backend.blocking.held";
 
 static METADATA: Metadata<'static> =
@@ -101,13 +101,13 @@ pub(crate) fn commit(result: &ktann::api::Result<()>) {
     metrics::with_recorder(|recorder| recorder.register_counter(key, &METADATA)).increment(1);
 }
 
-/// Records one async wait for a native actor slot.
+/// Records one async wait for a native blocking permit.
 pub(crate) fn blocking_wait(duration: Duration) {
     metrics::with_recorder(|recorder| recorder.register_histogram(&BLOCKING_WAIT_KEY, &METADATA))
         .record(duration.as_secs_f64());
 }
 
-/// Records the duration one native actor held its slot.
+/// Records the duration an in-flight native call held its blocking permit.
 pub(crate) fn blocking_held(duration: Duration) {
     metrics::with_recorder(|recorder| recorder.register_histogram(&BLOCKING_HELD_KEY, &METADATA))
         .record(duration.as_secs_f64());

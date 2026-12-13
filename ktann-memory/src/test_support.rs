@@ -6,7 +6,7 @@
 use crate::{BUDGET, HARD_LIMITS, MemoryBackend, State};
 use bytes::Bytes;
 use ktann::api::{Error, ErrorKind, Result};
-use ktann::storage::backend::{AdmissionBudget, Capabilities, HardLimits, ScanLimits};
+use ktann::storage::backend::{AdmissionBudget, HardLimits, ScanLimits};
 use ktann::storage::keys::KeyRange;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -114,8 +114,6 @@ pub struct TestConfig {
     pub hard_limits: HardLimits,
     /// Conservative admission budget (see [`AdmissionBudget`]).
     pub admission_budget: AdmissionBudget,
-    /// Declared capabilities (see [`Capabilities`]).
-    pub capabilities: Capabilities,
     /// Whether committed data survives [`MemoryBackend::reopen`].
     pub durability: Durability,
     /// Maximum number of simultaneously open transactions (reads and writes).
@@ -152,15 +150,10 @@ impl TestConfig {
     /// Constructs a configuration from the public contract values, applying
     /// generous defaults for every test-backend resource bound.
     #[must_use]
-    pub fn new(
-        hard_limits: HardLimits,
-        admission_budget: AdmissionBudget,
-        capabilities: Capabilities,
-    ) -> Self {
+    pub fn new(hard_limits: HardLimits, admission_budget: AdmissionBudget) -> Self {
         Self {
             hard_limits,
             admission_budget,
-            capabilities,
             durability: Durability::Ephemeral,
             max_active_transactions: 1_024,
             max_retained_versions: 1_024,
@@ -188,9 +181,6 @@ impl Default for TestConfig {
                 max_mutations: 1_000,
                 max_mutation_bytes: 1 << 20,
                 mutation_key_overhead_bytes: 0,
-            },
-            Capabilities {
-                transactional_clear_range: false,
             },
         )
     }
@@ -240,13 +230,7 @@ impl TestConfig {
             max_mutation_buffer: usize::MAX,
             max_db_keys: usize::MAX,
             max_db_bytes: usize::MAX,
-            ..Self::new(
-                HARD_LIMITS,
-                BUDGET,
-                Capabilities {
-                    transactional_clear_range: false,
-                },
-            )
+            ..Self::new(HARD_LIMITS, BUDGET)
         }
     }
 }
@@ -469,42 +453,6 @@ impl MemoryBackend {
 
 pub(crate) fn limit_exceeded() -> Error {
     Error::new(ErrorKind::LimitExceeded)
-}
-
-/// Coalesces overlapping or touching clear ranges into an ordered, disjoint inventory.
-pub(crate) fn merge_clear_range(clear_ranges: &[KeyRange], added: &KeyRange) -> Vec<KeyRange> {
-    let mut merged = Vec::with_capacity(clear_ranges.len().saturating_add(1));
-    let mut start = added.start().to_vec();
-    let mut end = added.end().to_vec();
-    let mut inserted = false;
-
-    for range in clear_ranges {
-        if range.end() < start.as_slice() {
-            merged.push(range.clone());
-        } else if end.as_slice() < range.start() {
-            if !inserted {
-                merged.push(KeyRange::new(start.clone(), end.clone()));
-                inserted = true;
-            }
-            merged.push(range.clone());
-        } else {
-            if range.start() < start.as_slice() {
-                start = range.start().to_vec();
-            }
-            if range.end() > end.as_slice() {
-                end = range.end().to_vec();
-            }
-        }
-    }
-
-    if !inserted {
-        merged.push(KeyRange::new(start, end));
-    }
-    merged
-}
-
-pub(crate) fn range_contains(range: &KeyRange, key: &[u8]) -> bool {
-    range.start() <= key && key < range.end()
 }
 
 /// A deterministic 64-bit FNV-1a hasher for history fingerprints.

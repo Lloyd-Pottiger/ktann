@@ -25,8 +25,8 @@ use super::backend::{
 };
 use super::keys::{self, KeyRange, LogicalKey, TreeKey};
 use super::values::{
-    IndexLifecycle, IndexManifest, LeafCounterDelta, OpaquePayload, PersistentValue,
-    RecordLocation, ValueCodec, VectorRecord,
+    IndexManifest, LeafCounterDelta, OpaquePayload, PersistentValue, RecordLocation, ValueCodec,
+    VectorRecord,
 };
 
 /// The ordered Tree Key field types of one Logical Index.
@@ -1434,16 +1434,13 @@ impl<T> WriteLogicalTxn<'static, T> {
         }
     }
 
-    /// Rebinds a bootstrap write transaction to one Dropping Manifest transition,
+    /// Rebinds a bootstrap write transaction to atomically drop one Logical Index,
     /// preserving already-established read conflicts, cached reads, and budget accounting.
     pub(crate) fn rebind_for_drop<'manifest>(
         self,
         manifest: &'manifest IndexManifest,
-    ) -> Result<WriteLogicalTxn<'manifest, T>> {
-        if manifest.lifecycle() != IndexLifecycle::Dropping {
-            return Err(Error::invalid_argument());
-        }
-        Ok(WriteLogicalTxn {
+    ) -> WriteLogicalTxn<'manifest, T> {
+        WriteLogicalTxn {
             raw: self.raw,
             binding: LogicalBinding::for_drop(manifest),
             hard_limits: self.hard_limits,
@@ -1452,7 +1449,7 @@ impl<T> WriteLogicalTxn<'static, T> {
             affected_bytes: self.affected_bytes,
             read_cache: self.read_cache,
             protected: self.protected,
-        })
+        }
     }
 }
 
@@ -1513,12 +1510,6 @@ impl<'manifest, T> WriteLogicalTxn<'manifest, T> {
     /// Returns the bound Index Manifest, rejecting a bootstrap binding.
     pub(crate) fn require_manifest(&self) -> Result<&'manifest IndexManifest> {
         self.bound_manifest().ok_or_else(Error::invalid_argument)
-    }
-
-    /// Returns the conservative admission budget bound to this transaction.
-    #[must_use]
-    pub(crate) const fn admission_budget(&self) -> AdmissionBudget {
-        self.budget
     }
 
     /// Unwraps the raw transaction so a lifecycle transition can rebind it.
@@ -1981,7 +1972,7 @@ impl<T: WriteTxn> WriteLogicalTxn<'_, T> {
         }
     }
 
-    /// Clears one typed range when the backend supports transactional clear.
+    /// Clears one typed range transactionally.
     pub async fn clear_range(&mut self, range: &LogicalRange) -> Result<()> {
         self.binding.validate_range(range)?;
         let bytes = range
@@ -2090,6 +2081,7 @@ impl<T: WriteTxn> LogicalReader for WriteLogicalTxn<'_, T> {
 #[cfg(test)]
 mod tests {
     use crate::api::IndexName;
+    use crate::storage::values::IndexLifecycle;
 
     use super::*;
 
