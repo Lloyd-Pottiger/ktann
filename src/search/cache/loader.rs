@@ -37,7 +37,7 @@ pub(crate) const BODY_PREFETCH_BATCH: usize = 256;
 
 /// Soft decoded-byte cap for multi-miss lockstep prefetch batches; a single
 /// larger partition always makes progress on its own.
-pub(crate) const BODY_PREFETCH_MAX_BYTES: usize = 16 * 1024 * 1024;
+pub(crate) const BODY_PREFETCH_MAX_BYTES: usize = 32 * 1024 * 1024;
 
 /// Per-page byte bound for `ChildDelta` window scans; one window holds at most
 /// `CHILD_DELTA_WINDOW` key-only deltas.

@@ -28,6 +28,11 @@ use super::partition::PreparedVisit;
 /// wave collapse (`192 -> 96 -> 48 -> ... -> 1`) on moderate-selectivity filters.
 const MIN_EFFECTIVE_LEAF_WAVE: u32 = 16;
 
+/// Minimum upper-level parent count promoted per `EffectiveLeaves` refill wave
+/// once leaves have been visited (bounded by the level's fanout-aware beam).
+/// Batches wide internal misses per wave without re-expanding a full upper beam.
+const MIN_EFFECTIVE_UPPER_REFILL: u32 = 2;
+
 /// Fixed-point unit representing one full effective leaf (`1.0`).
 pub(super) const CREDIT_SCALE: u64 = 1_024;
 
@@ -180,7 +185,7 @@ pub(super) struct Frontier {
 impl Frontier {
     /// Seeds the frontier with every eligible tree's root (`PartitionKey::ROOT`)
     /// in descending order so tree `0` pops first in O(1).
-    pub(super) fn seed(trees: &[TreeKey]) -> Result<Self> {
+    pub(super) fn seed(trees: &[TreeKey], max_internal: u32) -> Result<Self> {
         let mut frontier = Vec::new();
         frontier
             .try_reserve_exact(trees.len())
@@ -204,7 +209,7 @@ impl Frontier {
         Ok(Self {
             frontier,
             mandatory_root_targets: 0,
-            pending: PendingLevels::top_b(),
+            pending: PendingLevels::top_b(max_internal),
             referenced,
             workspace: QueryWorkspace::default(),
         })
@@ -299,7 +304,8 @@ impl Frontier {
         trees: usize,
         visits: u32,
     ) -> Result<()> {
-        self.pending = PendingLevels::effective_leaves(leaf_beam, trees, visits)?;
+        let max_internal = self.pending.max_internal;
+        self.pending = PendingLevels::effective_leaves(leaf_beam, max_internal, trees, visits)?;
         Ok(())
     }
 
@@ -434,7 +440,11 @@ impl Frontier {
         remaining: u32,
     ) -> Result<usize> {
         let child_level = child_level_of(header)?;
-        let beam = beam_width(context.request.leaf_beam, child_level.get()) as usize;
+        let beam = beam_width(
+            context.request.leaf_beam,
+            child_level.get(),
+            context.max_internal(),
+        ) as usize;
         let cap = self
             .pending
             .cap_for(child_level.get(), context.request.leaf_beam, remaining);
@@ -507,7 +517,11 @@ impl Frontier {
         let ef_search = context.request.ef_search;
         let retain_fallback = self.retains_branches();
         let child_level = child_level_of(header)?;
-        let beam = beam_width(context.request.leaf_beam, child_level.get()) as usize;
+        let beam = beam_width(
+            context.request.leaf_beam,
+            child_level.get(),
+            context.max_internal(),
+        ) as usize;
         let cap = self
             .pending
             .cap_for(child_level.get(), context.request.leaf_beam, remaining);
@@ -816,22 +830,30 @@ impl EffectiveLeavesState {
 /// retains branches per `(level, tree)` and promotes deepest levels with
 /// anti-starvation and lazy HNSW fallback until each tree reaches `leaf_beam`.
 struct PendingLevels {
+    max_internal: u32,
     effective: Option<EffectiveLeavesState>,
     buckets: BTreeMap<(u32, u32), PendingBucket>,
     pending_capacity: usize,
 }
 
 impl PendingLevels {
-    fn top_b() -> Self {
+    fn top_b(max_internal: u32) -> Self {
         Self {
+            max_internal,
             effective: None,
             buckets: BTreeMap::new(),
             pending_capacity: 0,
         }
     }
 
-    fn effective_leaves(leaf_beam: u32, trees: usize, visit_limit: u32) -> Result<Self> {
+    fn effective_leaves(
+        leaf_beam: u32,
+        max_internal: u32,
+        trees: usize,
+        visit_limit: u32,
+    ) -> Result<Self> {
         Ok(Self {
+            max_internal,
             effective: Some(EffectiveLeavesState::new(leaf_beam, trees, visit_limit)?),
             buckets: BTreeMap::new(),
             pending_capacity: 0,
@@ -862,7 +884,7 @@ impl PendingLevels {
 
     fn cap_for(&self, level: u32, leaf_beam: u32, remaining: u32) -> usize {
         match &self.effective {
-            None => beam_width(leaf_beam, level) as usize,
+            None => beam_width(leaf_beam, level, self.max_internal) as usize,
             Some(state) => (remaining as usize)
                 .saturating_add(1)
                 .min(state.visit_limit),
@@ -1229,7 +1251,17 @@ impl PendingLevels {
                     raw
                 }
             } else {
-                beam_width(leaf_beam, chosen_level)
+                let remaining_leaves = target_credit
+                    .saturating_sub(progress.effective_credit)
+                    .div_ceil(CREDIT_SCALE);
+                let remaining_leaves = u32::try_from(remaining_leaves).unwrap_or(leaf_beam);
+                effective_upper_wave_width(
+                    leaf_beam,
+                    chosen_level,
+                    self.max_internal,
+                    remaining_leaves,
+                    progress.leaf_visits,
+                )
             };
             targets.push((chosen_level, tree, (width as usize).min(global_cap)));
         }
@@ -1325,6 +1357,32 @@ fn effective_leaf_wave_width(leaf_beam: u32, done_credit: u64, leaf_visits: u32)
     };
     let cap = super::PARTITION_METADATA_BATCH as u64;
     u32::try_from(est.clamp(floor, cap)).unwrap_or(super::PARTITION_METADATA_BATCH as u32)
+}
+
+/// Computes the next upper-level (`level >= 2`) wave width for one tree in
+/// `EffectiveLeaves`.
+///
+/// Initial descent (`leaf_visits == 0`) promotes the full fanout-aware
+/// [`beam_width`] so Wave 1 matches unfiltered boundary coverage. Refills
+/// (`leaf_visits > 0`) promote a bounded wave sized to remaining leaf need over
+/// half the configured internal fan-out, floored at [`MIN_EFFECTIVE_UPPER_REFILL`]
+/// and capped at the level's beam width.
+fn effective_upper_wave_width(
+    leaf_beam: u32,
+    level: u32,
+    max_internal: u32,
+    remaining_leaves: u32,
+    leaf_visits: u32,
+) -> u32 {
+    let upper = beam_width(leaf_beam, level, max_internal);
+    if leaf_visits == 0 {
+        return upper;
+    }
+    let half_fanout = (max_internal / 2).max(1);
+    remaining_leaves
+        .div_ceil(half_fanout)
+        .max(MIN_EFFECTIVE_UPPER_REFILL)
+        .min(upper)
 }
 
 /// Two-phase bounded bucket over `FrontierEntry` backed by stdlib `BinaryHeap`
@@ -1488,7 +1546,7 @@ mod tests {
 
     #[test]
     fn bounded_merge_matches_full_exposure_without_full_beam_allocation() {
-        let mut state = Frontier::seed(&[]).unwrap();
+        let mut state = Frontier::seed(&[], 16_384).unwrap();
         // A very wide request over many tiny trees must grow with actual entries.
         for tree in 0..4096 {
             let cap = state.pending.cap_for(1, 16_384, 16_384);
@@ -1524,7 +1582,7 @@ mod tests {
         );
 
         for width in [1, 4, 17, 128] {
-            let mut state = Frontier::seed(&[]).unwrap();
+            let mut state = Frontier::seed(&[], 16_384).unwrap();
             let mut all = Vec::new();
             // Deliberately interleave parents and ties; the independent oracle
             // materializes every candidate and sorts once after full exposure.
@@ -1596,7 +1654,7 @@ mod tests {
     fn visit_bound_preserves_every_funded_candidate() {
         for budget in 1..=16 {
             for beam in [1, 3, 20] {
-                let mut state = PendingLevels::effective_leaves(beam, 1, budget).unwrap();
+                let mut state = PendingLevels::effective_leaves(beam, 16_384, 1, budget).unwrap();
                 let mut all = Vec::new();
                 let remaining = budget - 1;
                 let cap = state.cap_for(1, beam, remaining);
@@ -1633,7 +1691,7 @@ mod tests {
     #[test]
     fn later_parents_preserve_the_remaining_funded_prefix() {
         let budget = 20;
-        let mut state = PendingLevels::effective_leaves(1, 1, budget).unwrap();
+        let mut state = PendingLevels::effective_leaves(1, 16_384, 1, budget).unwrap();
         let mut reference = BTreeSet::new();
         let mut referenced = HashSet::new();
         let mut remaining = budget - 1;
@@ -1670,7 +1728,7 @@ mod tests {
 
     #[test]
     fn top_b_promote_bounds_by_remaining_in_global_distance_order() {
-        let mut state = PendingLevels::top_b();
+        let mut state = PendingLevels::top_b(16_384);
         let mut all = Vec::new();
         // Interleave distances across 10 trees so naive `(level, tree)` truncation
         // would pick the wrong global prefix.
@@ -1700,7 +1758,7 @@ mod tests {
 
     #[test]
     fn promote_rejects_duplicate_selected_edge_and_ancestor_cycle() {
-        let mut state = PendingLevels::top_b();
+        let mut state = PendingLevels::top_b(16_384);
         state.push_bounded(1, 0, entry(0, 1, 4, 0.0), 8).unwrap();
         state.push_bounded(1, 0, entry(0, 1, 4, 0.0), 8).unwrap();
         let mut frontier = Vec::new();
@@ -1714,7 +1772,7 @@ mod tests {
         );
 
         // A child edge pointing back to an already-admitted root fails closed.
-        let mut state = PendingLevels::top_b();
+        let mut state = PendingLevels::top_b(16_384);
         state.push_bounded(1, 0, entry(0, 1, 1, 0.0), 8).unwrap();
         let mut frontier = Vec::new();
         let mut referenced = HashSet::from([(0, pk(1))]);
@@ -1732,7 +1790,7 @@ mod tests {
         use super::HnswFallbackParent;
         use crate::storage::values::{PartitionHeader, PartitionTransition};
 
-        let mut state = PendingLevels::effective_leaves(4, 1, 128).unwrap();
+        let mut state = PendingLevels::effective_leaves(4, 16_384, 1, 128).unwrap();
         // Queue 12 HNSW leaves (3 parents * 4 leaves).
         for i in 1..=12_u64 {
             state
@@ -1836,7 +1894,7 @@ mod tests {
         // beam = 2 -> target_credit = 2048. Each 1/64 leaf earns ~279 credit and
         // wastes 745 credit, so 3 such leaves waste 2235 >= 2048 and trigger
         // upper-branch anti-starvation even though every leaf matched once.
-        let mut state = PendingLevels::effective_leaves(2, 1, 64).unwrap();
+        let mut state = PendingLevels::effective_leaves(2, 16_384, 1, 64).unwrap();
         let low = leaf_credit(1, 64, 64);
         assert!(low < CREDIT_SCALE / 3);
         for _ in 0..3 {
@@ -1846,5 +1904,39 @@ mod tests {
         let progress = state.effective.as_ref().unwrap().trees[0];
         assert!(progress.effective_credit < 2 * CREDIT_SCALE);
         assert!(progress.wasted_credit_since_expand >= 2 * CREDIT_SCALE);
+    }
+
+    #[test]
+    fn effective_leaves_upper_refills_promote_small_waves_for_wide_parents() {
+        use super::effective_upper_wave_width;
+
+        assert_eq!(effective_upper_wave_width(192, 2, 16_384, 192, 0), 16);
+        assert_eq!(effective_upper_wave_width(192, 2, 16_384, 192, 192), 2);
+        assert_eq!(effective_upper_wave_width(192, 2, 8, 192, 192), 48);
+        assert_eq!(effective_upper_wave_width(1, 2, 16_384, 1, 1), 1);
+
+        let mut state = PendingLevels::effective_leaves(192, 16_384, 1, 4_096).unwrap();
+        for i in 1..=40_u64 {
+            state
+                .push_bounded(2, 0, entry(0, 2, 100 + i, i as f64), 4_096)
+                .unwrap();
+        }
+        let mut frontier = Vec::new();
+        let mut referenced = HashSet::new();
+        state
+            .promote(&mut frontier, &mut referenced, 4_096)
+            .unwrap();
+        assert_eq!(frontier.len(), 16, "Wave 1 promotes fanout-aware L2 beam");
+        frontier.clear();
+
+        state.record_leaf_visit(0);
+        state
+            .promote(&mut frontier, &mut referenced, 4_096)
+            .unwrap();
+        assert_eq!(
+            frontier.len(),
+            2,
+            "L2 refill promotes a 2-parent wave instead of another full L2 beam"
+        );
     }
 }

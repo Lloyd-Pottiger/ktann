@@ -469,7 +469,7 @@ impl Default for RuntimeConfig {
             fixup_attempts: DEFAULT_ATTEMPTS,
             foreground_attempts: DEFAULT_ATTEMPTS,
             partition_cache_bytes: None,
-            routing_working_bytes: 256 * 1024 * 1024,
+            routing_working_bytes: 512 * 1024 * 1024,
             default_search_budgets: SearchBudgets::default(),
             default_leaf_beam_size: DEFAULT_LEAF_BEAM_SIZE,
             write_beam_size: DEFAULT_WRITE_BEAM_SIZE,
@@ -499,7 +499,7 @@ impl RuntimeConfig {
         }
     }
 
-    /// Sets the per-query retained traversal and graph working-byte ceiling (default 256 MiB).
+    /// Sets the per-query retained traversal and graph working-byte ceiling (default 512 MiB).
     /// Filtered searches also charge pending branches and candidate/identity
     /// state before growth; exceeding the ceiling returns `LimitExceeded`.
     /// Includes held graph bodies, restoration buffers, native scratch and caller-reserved

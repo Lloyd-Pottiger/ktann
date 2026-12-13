@@ -331,11 +331,13 @@ async fn write_beam_is_global_across_parents_at_each_level() {
     create_committed_tree(&backend, &manifest, &key).await;
 
     let mut values = vec![
-        (header_key_at(&key, pk(1)), header(pk(1), 4, 2)),
+        (header_key_at(&key, pk(1)), header(pk(1), 4, 3)),
         (header_key_at(&key, pk(2)), header(pk(2), 3, 4)),
         (header_key_at(&key, pk(3)), header(pk(3), 3, 4)),
+        (header_key_at(&key, pk(4)), header(pk(4), 3, 1)),
         (edge_key_at(&key, pk(1), pk(2)), edge(0.0)),
         (edge_key_at(&key, pk(1), pk(3)), edge(100.0)),
+        (edge_key_at(&key, pk(1), pk(4)), edge(200.0)),
     ];
     for (parent, children, leaf_start, centroid) in [
         (pk(2), [pk(10), pk(11), pk(12), pk(13)], 30_u64, 9.0_f32),
@@ -356,6 +358,13 @@ async fn write_beam_is_global_across_parents_at_each_level() {
             values.push((edge_key_at(&key, child, leaf), edge(centroid)));
         }
     }
+    // Third root branch hides an exact-match leaf behind a capped-out L3 parent.
+    values.extend([
+        (header_key_at(&key, pk(29)), header(pk(29), 2, 1)),
+        (edge_key_at(&key, pk(4), pk(29)), edge(9.0)),
+        (header_key_at(&key, pk(39)), header(pk(39), 1, 0)),
+        (edge_key_at(&key, pk(29), pk(39)), edge(9.0)),
+    ]);
     write_topology(&backend, &manifest, values).await;
 
     // Top-1 follows the root's nearest branch and reaches the leaf at 9.
@@ -366,15 +375,17 @@ async fn write_beam_is_global_across_parents_at_each_level() {
     assert_eq!(greedy_route.leaf(), pk(30));
     greedy.rollback().await;
 
-    // At write beam 8, the root retains both branches, but the next level
-    // keeps only the four nearest children globally. All four therefore come
-    // from the second root branch, matching search's per-level beam policy.
-    let mut beam = write_txn(&backend, &manifest).await;
-    let beam_route = route_leaf_for_write_with_beam(&mut beam, &key, &[9.0], 8)
-        .await
-        .expect("beam write route");
-    assert_eq!(beam_route.leaf(), pk(34));
-    beam.rollback().await;
+    // At write beam 8 (and 64), upper levels stay capped at 2: the root retains
+    // only pk(2) and pk(3) (never loading pk(4)), and level 2 keeps the 2
+    // nearest children globally — pk(22) and pk(23) from pk(3) — reaching pk(36).
+    for beam_size in [8_u32, 64] {
+        let mut beam = write_txn(&backend, &manifest).await;
+        let beam_route = route_leaf_for_write_with_beam(&mut beam, &key, &[9.0], beam_size)
+            .await
+            .expect("beam write route");
+        assert_eq!(beam_route.leaf(), pk(36), "write_beam_size={beam_size}");
+        beam.rollback().await;
+    }
 }
 
 /// Overlapping split-family hops deduplicate members per body so the write
@@ -411,8 +422,8 @@ async fn split_family_distance_reuse_explores_distinct_beam_candidates() {
     }
     for (parent, child, leaf, centroid, leaf_centroid) in [
         (2, 4, 10, 0.0, 100.0),
-        (2, 5, 11, 1.0, 101.0),
-        (3, 6, 12, 2.0, 0.0),
+        (2, 5, 11, 5.0, 101.0),
+        (3, 6, 12, 1.0, 0.0),
     ] {
         values.extend([
             (edge_key_at(&key, pk(parent), pk(child)), edge(centroid)),
@@ -425,7 +436,8 @@ async fn split_family_distance_reuse_explores_distinct_beam_candidates() {
 
     // The root beam retains source 2 and target 3. Both resolve the same split
     // family, and deduplicating members per body admits distinct children
-    // [4, 5, 6] into the beam, finding the nearer leaf 12 under parent 6.
+    // [4, 6] into the size-2 level-2 beam (instead of repeating child 4 twice),
+    // finding the nearer leaf 12 under parent 6.
     let mut txn = write_txn(&backend, &manifest).await;
     let route = route_leaf_for_write_with_beam(&mut txn, &key, &[0.0], 8)
         .await

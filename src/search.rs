@@ -29,14 +29,40 @@ const COOP_WORK_BUDGET: usize = 1_000_000;
 /// Minimum accumulated work between clock polls, avoiding per-item clock overhead.
 const COOP_TIME_CHECK_THRESHOLD: usize = 65_536;
 
-/// Returns the level-scaled beam width shared by search and foreground writes.
-/// The configured leaf-level width halves toward the root and never drops
-/// below one.
-pub(crate) fn beam_width(leaf_beam: u32, level: u32) -> u32 {
-    leaf_beam
-        .checked_shr(level.saturating_sub(1))
-        .unwrap_or(0)
-        .max(1)
+/// Returns the fanout-aware level-scaled beam width for search traversal.
+///
+/// Level 1 returns `leaf_beam` (at least 1). Level 2 balances sublinear
+/// boundary probing (`isqrt(3 * leaf_beam / 2)`) against narrow-partition
+/// capacity need (`ceil(leaf_beam / max(2, max_internal / 32))`), capped at
+/// `leaf_beam / 2`. Levels `>= 3` halve gently from level 2 so deep trees
+/// retain upper-level boundary coverage without over-expanding wide internal
+/// partitions. Never drops below one.
+pub(crate) const fn beam_width(leaf_beam: u32, level: u32, max_internal: u32) -> u32 {
+    let base = if leaf_beam == 0 { 1 } else { leaf_beam };
+    if level <= 1 {
+        return base;
+    }
+    let half = base >> 1;
+    let half = if half == 0 { 1 } else { half };
+    let boundary = ((base as u64 * 3) / 2).isqrt() as u32;
+    let capacity_div = max_internal / 32;
+    let capacity_div = if capacity_div < 2 { 2 } else { capacity_div };
+    let capacity_need = (base as u64).div_ceil(capacity_div as u64) as u32;
+    let needed = if boundary > capacity_need {
+        boundary
+    } else {
+        capacity_need
+    };
+    let l2 = if needed < half { needed } else { half };
+    let width = if level == 2 {
+        l2
+    } else {
+        match l2.checked_shr(level - 2) {
+            Some(v) => v,
+            None => 0,
+        }
+    };
+    if width == 0 { 1 } else { width }
 }
 
 /// Gives ready-only backends and cached CPU loops an explicit scheduling boundary.
@@ -108,5 +134,60 @@ impl CoopBudget {
         self.next_clock_check = COOP_TIME_CHECK_THRESHOLD;
         self.last_yield = Some(Instant::now());
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::beam_width;
+
+    #[test]
+    fn fanout_aware_beam_width_scales_across_fanout_beam_and_depth() {
+        // Level 1 always preserves `leaf_beam` (floored at 1).
+        for max_internal in [2_u32, 64, 512, 4_096, 8_192, 16_384] {
+            assert_eq!(beam_width(0, 1, max_internal), 1);
+            assert_eq!(beam_width(192, 1, max_internal), 192);
+        }
+
+        // Narrow internal partitions (<= 64) retain halving across all levels.
+        for max_internal in [2_u32, 4, 64] {
+            assert_eq!(beam_width(192, 2, max_internal), 96);
+            assert_eq!(beam_width(192, 3, max_internal), 48);
+            assert_eq!(beam_width(4, 2, max_internal), 2);
+            assert_eq!(beam_width(4, 3, max_internal), 1);
+        }
+
+        // Wide internal partitions scale sublinearly at L2 across small and large
+        // leaf beams, then halve gently across deeper levels.
+        assert_eq!(beam_width(4, 2, 16_384), 2);
+        assert_eq!(beam_width(16, 2, 16_384), 4);
+        assert_eq!(beam_width(64, 2, 16_384), 9);
+        assert_eq!(beam_width(64, 3, 16_384), 4);
+        assert_eq!(beam_width(192, 2, 16_384), 16);
+        assert_eq!(beam_width(192, 3, 16_384), 8);
+        assert_eq!(beam_width(192, 4, 16_384), 4);
+        assert_eq!(beam_width(384, 2, 16_384), 24);
+        assert_eq!(beam_width(1_024, 2, 16_384), 39);
+        assert_eq!(beam_width(1_024, 2, 256), 128);
+
+        // Extreme levels and maximum u32 beams never overflow.
+        assert_eq!(beam_width(16_384, u32::MAX, 16_384), 1);
+        assert!(beam_width(u32::MAX, 2, 16_384) >= 1);
+
+        // Monotonic: non-decreasing in `leaf_beam`, non-increasing in `max_internal`.
+        let widths = [1_u32, 4, 16, 64, 192, 384, 1_024, 4_096];
+        let fanouts = [2_u32, 64, 256, 512, 1_024, 4_096, 8_192, 16_384];
+        for level in 1..=5 {
+            for &m in &fanouts {
+                for pair in widths.windows(2) {
+                    assert!(beam_width(pair[0], level, m) <= beam_width(pair[1], level, m));
+                }
+            }
+            for &lb in &widths {
+                for pair in fanouts.windows(2) {
+                    assert!(beam_width(lb, level, pair[0]) >= beam_width(lb, level, pair[1]));
+                }
+            }
+        }
     }
 }

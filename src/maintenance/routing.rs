@@ -72,7 +72,6 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::api::{Error, ErrorKind, LogicalIndexId, PartitionKey, Result};
 use crate::runtime::routing_graph::RoutingExecution;
-use crate::search::beam_width;
 use crate::search::cache::graph::{BatchMemory, GraphBatch, QueryWorkspace};
 use crate::search::cache::{BodyRequest, PartitionCache, visit_internal_bodies};
 use crate::search::numeric::{VectorKernel, compare_finite};
@@ -529,6 +528,34 @@ enum WaveResolution {
     NoReadyMergeTarget,
 }
 
+/// Upper-level (`level >= 2`) beam ceiling for foreground write descent.
+/// Keeps boundary branching bounded when `write_beam_size` is raised.
+const MAX_WRITE_UPPER_BEAM: u32 = 2;
+
+/// Returns the level-scaled beam width for foreground write descent.
+/// Level 1 keeps `write_beam_size` (at least 1); higher levels halve per level
+/// and cap at [`MAX_WRITE_UPPER_BEAM`].
+pub(crate) const fn write_beam_width(write_beam_size: u32, level: u32) -> u32 {
+    if level <= 1 {
+        return if write_beam_size == 0 {
+            1
+        } else {
+            write_beam_size
+        };
+    }
+    let shifted = match write_beam_size.checked_shr(level - 1) {
+        Some(v) => v,
+        None => 0,
+    };
+    if shifted == 0 {
+        1
+    } else if shifted > MAX_WRITE_UPPER_BEAM {
+        MAX_WRITE_UPPER_BEAM
+    } else {
+        shifted
+    }
+}
+
 /// Resolves every partition in one level `wave`, batch-reading its plain
 /// `Header`s, recording terminal leaf / drain-redirect routes, handling
 /// `Merging` reroutes, and collecting internal child bodies for batched scoring.
@@ -630,7 +657,7 @@ async fn resolve_wave_hops<R: LogicalReader>(
                 nearest.get_or_insert_with(|| {
                     vec![
                         NearestChildren::new(
-                            usize::try_from(beam_width(write_beam_size, next_level))
+                            usize::try_from(write_beam_width(write_beam_size, next_level))
                                 .unwrap_or(usize::MAX),
                         );
                         routings.len()
@@ -2020,7 +2047,7 @@ mod tests {
         let cache = PartitionCache::new(64 * 1024 * 1024);
         let control = RoutingExecution::for_tests(64 * 1024 * 1024);
 
-        // With `write_beam_size = 4`, `beam_width(4, level = 2) == 2`, so both
+        // With `write_beam_size = 4`, `write_beam_width(4, level = 2) == 2`, so both
         // 1024-node HNSW parents are visited in the same wave. Query near 0.0:
         // neither HNSW parent selects the far-away duplicate sibling
         // `shared_child`, so hot write routing succeeds without an O(N)
@@ -2917,7 +2944,7 @@ mod tests {
         let query = kernel.preprocess(&[0.0]).unwrap();
 
         // The beam at the empty partitions' level keeps only the nearest
-        // child: `beam_width(1, 2) == 1` and `beam_width(4, 3) == 1`. The
+        // child: `write_beam_width(1, 2) == 1` and `write_beam_width(4, 3) == 1`. The
         // reroute skips the other, nearer empty peer instead of bouncing
         // between the two.
         for (height, write_beam_size) in [(3, 1), (4, 4)] {
@@ -2972,5 +2999,26 @@ mod tests {
         .err()
         .expect("an empty root fails closed");
         assert_eq!(error.kind(), ErrorKind::Corruption);
+    }
+
+    #[test]
+    fn write_beam_width_caps_upper_levels() {
+        use super::write_beam_width;
+        assert_eq!(write_beam_width(0, 1), 1);
+        assert_eq!(write_beam_width(1, 1), 1);
+        assert_eq!(write_beam_width(1, 2), 1);
+        assert_eq!(write_beam_width(2, 2), 1);
+        assert_eq!(write_beam_width(4, 1), 4);
+        assert_eq!(write_beam_width(4, 2), 2);
+        assert_eq!(write_beam_width(4, 3), 1);
+        assert_eq!(write_beam_width(8, 2), 2);
+        assert_eq!(write_beam_width(8, 3), 2);
+        assert_eq!(write_beam_width(8, 4), 1);
+        for beam in [16_u32, 64, 192, 16_384] {
+            assert_eq!(write_beam_width(beam, 1), beam);
+            assert_eq!(write_beam_width(beam, 2), 2);
+            assert_eq!(write_beam_width(beam, 3), 2);
+            assert_eq!(write_beam_width(beam, 32), 1);
+        }
     }
 }

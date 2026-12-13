@@ -529,7 +529,12 @@ pub(crate) async fn traverse<T: ReadOps>(
         context.request.rerank_capacity,
         context.request.routing.len(),
     )?;
-    let mut state = Traversal::seed(context.request.trees, candidates, prefetched_root_header)?;
+    let mut state = Traversal::seed(
+        context.request.trees,
+        context.max_internal(),
+        candidates,
+        prefetched_root_header,
+    )?;
     state._on_leaf = on_leaf;
     if enable_continuation {
         state.frontier.enable_continuation(
@@ -562,6 +567,12 @@ impl<'a> VisitContext<'a> {
         self.request.predicates.for_tree(tree)
     }
 
+    /// Returns the index's configured internal partition fan-out ceiling.
+    #[inline]
+    fn max_internal(&self) -> u32 {
+        self.manifest.config().max_internal_partition_entries()
+    }
+
     /// Returns whether `tree` has a residual predicate that can prune via
     /// persisted `PartitionSynopsis` metadata.
     fn uses_synopsis_for_tree(&self, tree: u32) -> bool {
@@ -590,11 +601,12 @@ impl Traversal<'_> {
     /// Seeds all eligible roots without charging visits before metadata is read.
     fn seed(
         trees: &[TreeKey],
+        max_internal: u32,
         candidates: GlobalCandidatePool,
         prefetched_root_header: Option<PartitionHeader>,
     ) -> Result<Self> {
         Ok(Self {
-            frontier: Frontier::seed(trees)?,
+            frontier: Frontier::seed(trees, max_internal)?,
             visited_partitions: 0,
             candidates,
             visited_leaf_entries: 0,
@@ -869,7 +881,7 @@ impl Traversal<'_> {
                 && visit.header.graph_epoch() > 0
                 && search_routes_by_graph(
                     visit.header.entry_count(),
-                    beam_width(context.request.leaf_beam, level - 1),
+                    beam_width(context.request.leaf_beam, level - 1, context.max_internal()),
                     context.request.ef_search,
                 )
         };

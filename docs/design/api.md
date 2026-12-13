@@ -261,7 +261,7 @@ The runtime defaults and caps are:
 | Recovery probe interval | `500 ms` leaf (`4x` = `2 s` internal, capped at `30 s`) | `Duration::ZERO` disables external-rediscovery deferral |
 | Fixup / foreground attempts | `8` each | `1..=256` each (per-transaction conflict retries; independent of the fixed 8-step Fixup worker turn quantum) |
 | Partition cache | Lazy 25% of machine total physical memory | `0` disables; must fit `usize` |
-| Routing working bytes | `256 MiB` | positive (`>= 1`) |
+| Routing working bytes | `512 MiB` | positive (`>= 1`) |
 | Scanned Tree Keys | `4,096` | `65,536` |
 | Visited partitions | `4,096` (`DEFAULT_VISITED_PARTITIONS`) | `16,384` |
 | Exact rerank pool capacity (engine-sized) | `min(max(16, k + ceil(k / 4)), 65,536)` (`DEFAULT_EXACT_RERANK_FLOOR = 16`) | engine-owned for `k`; observational only |
