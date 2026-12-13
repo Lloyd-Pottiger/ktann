@@ -12,12 +12,13 @@
 use std::future::Future;
 use std::time::Instant;
 
+use bytes::Bytes;
 use tokio_util::sync::CancellationToken;
 
 use crate::api::{Error, ErrorKind, Result};
 use crate::observe::labels::{Operation, WriteAttemptOutcome};
 use crate::observe::metrics;
-use crate::storage::backend::{Backend, WriteTxn};
+use crate::storage::backend::{Backend, ReadOps, WriteTxn};
 use crate::storage::values::IndexManifest;
 use crate::storage::{TransactionSize, WriteLogicalTxn};
 
@@ -57,21 +58,82 @@ pub(crate) async fn open_validated_write<'b, 'm, B: Backend>(
     backend: &'b B,
     handle_manifest: &'m IndexManifest,
 ) -> Result<WriteLogicalTxn<'m, B::WriteTxn<'b>>> {
+    open_validated_write_with_prefetch(backend, handle_manifest, Vec::new()).await
+}
+
+/// Opens one write transaction bound to the Logical Index, coalescing Active
+/// Manifest validation with optional initial snapshot keys (`prefetch_keys`)
+/// into RTT 1.
+///
+/// Always validates the persisted Manifest first (via `memcmp`, falling back to
+/// full decode on mismatch) and protects it before seeding any prefetched keys
+/// into [`WriteLogicalTxn`]'s read cache; prefetched keys are not protected
+/// until the caller's checked paths read or protect them.
+pub(crate) async fn open_validated_write_with_prefetch<'b, 'm, B: Backend>(
+    backend: &'b B,
+    handle_manifest: &'m IndexManifest,
+    mut prefetch_keys: Vec<Bytes>,
+) -> Result<WriteLogicalTxn<'m, B::WriteTxn<'b>>> {
+    let manifest_key = handle_manifest.manifest_key();
+    let max_key_bytes = backend.hard_limits().max_key_bytes;
+    prefetch_keys.retain(|key| key.len() <= max_key_bytes);
+    prefetch_keys.sort_unstable();
+    prefetch_keys.dedup();
+    if let Ok(pos) = prefetch_keys.binary_search(&manifest_key) {
+        prefetch_keys.remove(pos);
+    }
+
     let mut raw = backend.begin_write().await?;
-    let validated = match raw.get_for_update(handle_manifest.manifest_key()).await {
-        Ok(bytes) => reads::validate_raw_active_manifest(bytes, handle_manifest),
+    if prefetch_keys.is_empty() {
+        let validated = match raw.get_for_update(manifest_key).await {
+            Ok(bytes) => reads::validate_raw_active_manifest(bytes, handle_manifest),
+            Err(error) => Err(error),
+        };
+        if let Err(error) = validated {
+            raw.rollback().await;
+            return Err(error);
+        }
+        return Ok(WriteLogicalTxn::for_index(
+            raw,
+            handle_manifest,
+            backend.hard_limits(),
+            backend.admission_budget(),
+        ));
+    }
+
+    let mut all_keys = Vec::with_capacity(1 + prefetch_keys.len());
+    all_keys.push(manifest_key.clone());
+    all_keys.extend(prefetch_keys.iter().cloned());
+    let expected_len = all_keys.len();
+    let validated = match raw.batch_get(all_keys).await {
+        Ok(mut values) => {
+            if values.len() != expected_len {
+                Err(Error::new(ErrorKind::Backend))
+            } else {
+                let manifest_raw = values.remove(0);
+                reads::validate_raw_active_manifest(manifest_raw, handle_manifest).and_then(|()| {
+                    raw.protect(std::slice::from_ref(&manifest_key))?;
+                    Ok(values)
+                })
+            }
+        }
         Err(error) => Err(error),
     };
-    if let Err(error) = validated {
-        raw.rollback().await;
-        return Err(error);
-    }
-    Ok(WriteLogicalTxn::for_index(
+    let prefetched_values = match validated {
+        Ok(values) => values,
+        Err(error) => {
+            raw.rollback().await;
+            return Err(error);
+        }
+    };
+    let mut txn = WriteLogicalTxn::for_index(
         raw,
         handle_manifest,
         backend.hard_limits(),
         backend.admission_budget(),
-    ))
+    );
+    txn.seed_read_cache(prefetch_keys, prefetched_values);
+    Ok(txn)
 }
 
 /// Records the native commit wait and outcome of one finished commit call.
@@ -142,10 +204,34 @@ pub(crate) async fn run_write_attempt<'b, 'm, B: Backend, O>(
         &'a mut WriteLogicalTxn<'m, B::WriteTxn<'b>>,
     ) -> StepFuture<'a, StepControl<O>>,
 ) -> Result<AttemptOutcome<O>> {
+    run_write_attempt_with_prefetch(
+        backend,
+        control,
+        handle_manifest,
+        operation,
+        Vec::new(),
+        step,
+    )
+    .await
+}
+
+/// Executes one manifest-validated write attempt with optional RTT-1 snapshot
+/// keys coalesced alongside Manifest validation.
+async fn run_write_attempt_with_prefetch<'b, 'm, B: Backend, O>(
+    backend: &'b B,
+    control: &mut WriteControl<'_, B>,
+    handle_manifest: &'m IndexManifest,
+    operation: Operation,
+    prefetch_keys: Vec<Bytes>,
+    step: impl for<'a> FnOnce(
+        &'a mut WriteLogicalTxn<'m, B::WriteTxn<'b>>,
+    ) -> StepFuture<'a, StepControl<O>>,
+) -> Result<AttemptOutcome<O>> {
     control.checkpoint()?;
     let mut size = TransactionSize::default();
     let attempted = async {
-        let mut txn = open_validated_write(backend, handle_manifest).await?;
+        let mut txn =
+            open_validated_write_with_prefetch(backend, handle_manifest, prefetch_keys).await?;
         let stepped = step(&mut txn).await;
         size = txn.size();
         match stepped {
@@ -213,18 +299,52 @@ pub(crate) async fn run_write_attempt<'b, 'm, B: Backend, O>(
 /// waiting per `retry` between retryable attempts until it exhausts.
 pub(crate) async fn run_write_step<'b, 'm, B: Backend, O>(
     backend: &'b B,
+    control: WriteControl<'_, B>,
+    handle_manifest: &'m IndexManifest,
+    retry: &RetryPolicy,
+    operation: Operation,
+    step: impl for<'a> FnMut(
+        &'a mut WriteLogicalTxn<'m, B::WriteTxn<'b>>,
+    ) -> StepFuture<'a, StepControl<O>>,
+) -> Result<O> {
+    run_write_step_with_prefetch(
+        backend,
+        control,
+        handle_manifest,
+        retry,
+        operation,
+        || Ok(Vec::new()),
+        step,
+    )
+    .await
+}
+
+/// Runs one bounded write operation as a single-loop sequence of whole
+/// attempts, coalescing `prefetch()` keys alongside Active Manifest validation
+/// in RTT 1 of every attempt.
+pub(crate) async fn run_write_step_with_prefetch<'b, 'm, B: Backend, O>(
+    backend: &'b B,
     mut control: WriteControl<'_, B>,
     handle_manifest: &'m IndexManifest,
     retry: &RetryPolicy,
     operation: Operation,
+    mut prefetch: impl FnMut() -> Result<Vec<Bytes>>,
     mut step: impl for<'a> FnMut(
         &'a mut WriteLogicalTxn<'m, B::WriteTxn<'b>>,
     ) -> StepFuture<'a, StepControl<O>>,
 ) -> Result<O> {
     let mut failed_attempts = 0_u32;
     loop {
-        match run_write_attempt(backend, &mut control, handle_manifest, operation, &mut step)
-            .await?
+        let prefetch_keys = prefetch()?;
+        match run_write_attempt_with_prefetch(
+            backend,
+            &mut control,
+            handle_manifest,
+            operation,
+            prefetch_keys,
+            &mut step,
+        )
+        .await?
         {
             AttemptOutcome::Done(outcome) => return Ok(outcome),
             AttemptOutcome::Retry => {

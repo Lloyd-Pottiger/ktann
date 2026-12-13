@@ -46,7 +46,9 @@ use crate::search::cache::PartitionCache;
 use crate::search::candidates::LeafCandidate;
 use crate::search::candidates::exact_rerank_capacity;
 use crate::search::numeric::{MetricKernel, VectorKernel};
-use crate::search::plan::{TreeKeyEnumeration, TreeKeyPlan, enumerate_tree_keys, plan_tree_keys};
+use crate::search::plan::{
+    TreeKeyEnumeration, TreeKeyPlan, open_coalesced_enumeration, plan_tree_keys,
+};
 use crate::search::predicate::CompiledFilter;
 use crate::search::rerank::exact_rerank_validated;
 use crate::search::traverse::{LeafObserver, TraversalRequest, traverse};
@@ -59,7 +61,7 @@ use crate::storage::values::{
 
 use super::OperationContext;
 use super::lifecycle::RetryPolicy;
-use super::reads::{open_validated_read, retry_read, validate_raw_active_manifest};
+use super::reads::{retry_read, validate_raw_active_manifest};
 
 /// The page bounds for Tree Manifest directory enumeration.
 ///
@@ -264,12 +266,11 @@ async fn search_attempt<B: Backend>(
             .await?
         }
         Some((plan, None)) => {
-            let mut txn = open_validated_read(backend, handle_manifest).await?;
-            context.checkpoint()?;
-            // Bounded Tree Key enumeration finishes before traversal so budget
-            // use and per-tree predicate specialization are deterministic.
-            let enumeration = enumerate_tree_keys(
-                &mut txn,
+            // Coalesce Manifest validation with the first Tree Manifest
+            // batch_get / batch_get_and_scan wave; enumeration still finishes
+            // before traversal so budget use and specialization stay exact.
+            let (txn, enumeration) = open_coalesced_enumeration(
+                backend,
                 handle_manifest,
                 plan,
                 &prepared.filter,

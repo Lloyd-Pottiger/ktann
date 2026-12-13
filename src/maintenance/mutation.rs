@@ -54,7 +54,7 @@ use crate::runtime::{OperationContext, writes};
 use crate::search::numeric::VectorKernel;
 use crate::search::rabitq::{LeafCenter, ValidatedRaBitQ};
 use crate::storage::backend::{Backend, WriteTxn};
-use crate::storage::keys::{LogicalKey, TreeKey};
+use crate::storage::keys::{self, LogicalKey, TreeKey};
 use crate::storage::values::{
     IndexManifest, RecordLocation, ValueCodec, expect_leaf_center, source,
 };
@@ -97,12 +97,13 @@ pub(crate) async fn mutate<B: Backend>(
     let cache = context.partition_cache();
     let root_hints = context.root_hints_arc();
     let backend = context.backend();
-    writes::run_write_step(
+    writes::run_write_step_with_prefetch(
         backend.as_ref(),
         writes::WriteControl::Foreground(&mut *context),
         handle_manifest,
         &retry,
         operation,
+        || initial_prefetch_keys(handle_manifest, mutations, &prepared, &root_hints),
         |txn| {
             writes::boxed_step(apply_all(
                 txn,
@@ -117,6 +118,70 @@ pub(crate) async fn mutate<B: Backend>(
         },
     )
     .await
+}
+
+/// Builds the RTT-1 snapshot keys coalesced with Active Manifest validation for
+/// one foreground mutation attempt:
+/// - For batches with any `Upsert` or `Delete`, the hoisted `[Record, Location]`
+///   keys (and piggybacked `Insert` `Record` keys) up to one read chunk.
+/// - For every distinct `TreeKey` routed by `Insert`/`Upsert`, its hinted root
+///   `Header` and `LeafCounter` view keys.
+///
+/// The combined count stays bounded by [`membership::MEMBERSHIP_READ_CHUNK`]
+/// (leaving room for the prepended `Manifest` key); overflow keys still resolve
+/// cleanly through the normal chunked paths.
+fn initial_prefetch_keys(
+    manifest: &IndexManifest,
+    mutations: &[Mutation],
+    prepared: &[Option<PreparedRecord>],
+    root_hints: &crate::runtime::root_hints::RootHintCache,
+) -> Result<Vec<Bytes>> {
+    let index = manifest.logical_index_id();
+    // Reserve 1 slot for Manifest so the coalesced batch stays within one chunk.
+    let cap = membership::MEMBERSHIP_READ_CHUNK.saturating_sub(1);
+    let mut keys = Vec::new();
+    let has_lookup = mutations
+        .iter()
+        .any(|mutation| matches!(mutation, Mutation::Upsert(_) | Mutation::Delete(_)));
+    if has_lookup {
+        for mutation in mutations {
+            match mutation {
+                Mutation::Insert(record) => {
+                    if keys.len() + 1 > cap {
+                        break;
+                    }
+                    keys.push(keys::record_key(index, record.id())?.into());
+                }
+                Mutation::Upsert(record) => {
+                    if keys.len() + 2 > cap {
+                        break;
+                    }
+                    keys.push(keys::record_key(index, record.id())?.into());
+                    keys.push(keys::location_key(index, record.id())?.into());
+                }
+                Mutation::Delete(id) => {
+                    if keys.len() + 2 > cap {
+                        break;
+                    }
+                    keys.push(keys::record_key(index, id)?.into());
+                    keys.push(keys::location_key(index, id)?.into());
+                }
+            }
+        }
+    }
+    let mut seen_trees: BTreeSet<&[u8]> = BTreeSet::new();
+    for item in prepared.iter().flatten() {
+        if !seen_trees.insert(item.tree_key.as_bytes()) {
+            continue;
+        }
+        if keys.len() + 2 > cap {
+            break;
+        }
+        let hint = root_hints.get(index, &item.tree_key);
+        keys.push(keys::header_key(index, &item.tree_key, hint).into());
+        keys.push(keys::leaf_counter_key(index, &item.tree_key, hint).into());
+    }
+    Ok(keys)
 }
 
 /// Pre-routed Record/Location lookup state hoisted into the earliest RTT for

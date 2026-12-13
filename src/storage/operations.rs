@@ -673,7 +673,7 @@ fn decode_scan_page(
 /// Validates one raw page against its effective range and logical range
 /// without decoding `LogicalKey` or `PersistentValue` wrappers and without
 /// cloning any [`Bytes`] items.
-fn validate_raw_scan_page(
+pub(crate) fn validate_raw_scan_page(
     range: &LogicalRange,
     raw_range: &KeyRange,
     raw_page: ScanPage,
@@ -801,6 +801,96 @@ impl RecordGroupRead {
     }
 }
 
+/// Builds and encodes the logical keys of every requested Record Group for
+/// `ids`, checking batch key count and total encoded bytes.
+pub(crate) fn encode_record_group_keys(
+    manifest: &IndexManifest,
+    ids: &[Bytes],
+    include_payload: bool,
+) -> Result<(Vec<LogicalKey>, Vec<Bytes>)> {
+    let binding = LogicalBinding::for_index(manifest);
+    let index = manifest.logical_index_id();
+    let keys_per_id = if include_payload { 3 } else { 2 };
+    let key_count = ids
+        .len()
+        .checked_mul(keys_per_id)
+        .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
+    let mut keys = Vec::with_capacity(key_count);
+    for id in ids {
+        keys.push(LogicalKey::Record {
+            index,
+            id: id.clone(),
+        });
+        keys.push(LogicalKey::Location {
+            index,
+            id: id.clone(),
+        });
+        if include_payload {
+            keys.push(LogicalKey::Payload {
+                index,
+                id: id.clone(),
+            });
+        }
+    }
+    let encoded = keys
+        .iter()
+        .map(|key| encode_input_key(&binding, key))
+        .collect::<Result<Vec<_>>>()?;
+    // Guard the batch byte accounting with checked arithmetic; the backend
+    // enforces its own hard key limits and batch ceiling on the raw call.
+    encoded
+        .iter()
+        .try_fold(0_usize, |bytes, key| bytes.checked_add(key.len()))
+        .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
+    Ok((keys, encoded))
+}
+
+/// Decodes and validates Record Groups from raw backend values matching
+/// [`encode_record_group_keys`], enforcing exact Record/Location/Payload
+/// presence invariants fail-closed.
+pub(crate) fn decode_record_groups(
+    manifest: &IndexManifest,
+    keys: &[LogicalKey],
+    values: Vec<Option<Bytes>>,
+    ids_len: usize,
+    include_payload: bool,
+) -> Result<Vec<Option<RecordGroupRead>>> {
+    let binding = LogicalBinding::for_index(manifest);
+    let values = decode_batch(&binding, keys, values)?;
+    let mut iter = values.into_iter();
+    let mut groups = Vec::with_capacity(ids_len);
+    for _ in 0..ids_len {
+        let record = iter.next().ok_or_else(|| Error::new(ErrorKind::Backend))?;
+        let location = iter.next().ok_or_else(|| Error::new(ErrorKind::Backend))?;
+        let payload = if include_payload {
+            iter.next().ok_or_else(|| Error::new(ErrorKind::Backend))?
+        } else {
+            None
+        };
+        groups.push(match (record, location, payload) {
+            (None, None, None) => None,
+            (
+                Some(PersistentValue::VectorRecord(record)),
+                Some(PersistentValue::RecordLocation(location)),
+                payload,
+            ) => {
+                let payload = match payload {
+                    Some(PersistentValue::OpaquePayload(payload)) => Some(payload),
+                    None => None,
+                    Some(_) => return Err(Error::new(ErrorKind::Corruption)),
+                };
+                Some(RecordGroupRead {
+                    record,
+                    location,
+                    payload,
+                })
+            }
+            _ => return Err(Error::new(ErrorKind::Corruption)),
+        });
+    }
+    Ok(groups)
+}
+
 /// A read transaction that exposes only typed logical operations.
 pub struct ReadLogicalTxn<'manifest, T> {
     raw: T,
@@ -916,6 +1006,24 @@ impl<T: ReadOps> ReadLogicalTxn<'_, T> {
         Ok(values)
     }
 
+    /// Encodes `meta_keys` into one contiguous key slab after validating every
+    /// Tree Key against this transaction's Manifest.
+    fn encode_meta_keys_slab(
+        &self,
+        index: LogicalIndexId,
+        meta_keys: &[keys::PartitionMetaKey<'_>],
+    ) -> Result<Vec<Bytes>> {
+        let mut tree_keys = TreeKeyValidator::new(&self.binding);
+        let mut slab_bytes = 0_usize;
+        for meta in meta_keys {
+            tree_keys.validate(meta.tree_key)?;
+            slab_bytes = slab_bytes
+                .checked_add(meta.encoded_len())
+                .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
+        }
+        keys::encode_partition_meta_keys_slab(index, meta_keys, slab_bytes)
+    }
+
     /// Reads raw partition-metadata values (`Header` or `LeafCounter`) in input
     /// order from this transaction's snapshot without allocating `LogicalKey`
     /// or `PersistentValue` wrappers.
@@ -938,15 +1046,7 @@ impl<T: ReadOps> ReadLogicalTxn<'_, T> {
                 Ok(vec![self.raw.get(encoded).await?])
             }
             many => {
-                let mut tree_keys = TreeKeyValidator::new(&self.binding);
-                let mut slab_bytes = 0_usize;
-                for meta in many {
-                    tree_keys.validate(meta.tree_key)?;
-                    slab_bytes = slab_bytes
-                        .checked_add(meta.encoded_len())
-                        .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
-                }
-                let encoded = keys::encode_partition_meta_keys_slab(index, many, slab_bytes)?;
+                let encoded = self.encode_meta_keys_slab(index, many)?;
                 let expected_len = encoded.len();
                 let values = self.raw.batch_get(encoded).await?;
                 if values.len() != expected_len {
@@ -955,6 +1055,46 @@ impl<T: ReadOps> ReadLogicalTxn<'_, T> {
                 Ok(values)
             }
         }
+    }
+
+    /// Reads raw partition-metadata values and scans one bounded raw page per
+    /// `(range, cursor)` leg in a single pipelined backend round trip.
+    pub(crate) async fn batch_get_and_scan_raw(
+        &mut self,
+        meta_keys: &[keys::PartitionMetaKey<'_>],
+        legs: &[(&LogicalRange, Option<&LogicalScanCursor>)],
+        limits: ScanLimits,
+    ) -> Result<(Vec<Option<Bytes>>, Vec<RawScanPage>)> {
+        let index = match self.binding.manifest {
+            Some(manifest) => manifest.logical_index_id(),
+            None => return Err(Error::invalid_argument()),
+        };
+        let encoded_keys = if meta_keys.is_empty() {
+            Vec::new()
+        } else {
+            self.encode_meta_keys_slab(index, meta_keys)?
+        };
+        let expected_keys = encoded_keys.len();
+        let mut raw_ranges = Vec::with_capacity(legs.len());
+        for (range, cursor) in legs {
+            raw_ranges.push(scan_raw_range(&self.binding, range, *cursor)?);
+        }
+        let (values, raw_pages) = self
+            .raw
+            .batch_get_and_scan(encoded_keys, &raw_ranges, limits)
+            .await?;
+        if values.len() != expected_keys || raw_pages.len() != legs.len() {
+            return Err(Error::new(ErrorKind::Backend));
+        }
+        let pages = legs
+            .iter()
+            .zip(&raw_ranges)
+            .zip(raw_pages)
+            .map(|((&(range, _), raw_range), raw_page)| {
+                validate_raw_scan_page(range, raw_range, raw_page)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok((values, pages))
     }
 
     /// Reads one Vector Record group from this transaction's snapshot.
@@ -986,78 +1126,13 @@ impl<T: ReadOps> ReadLogicalTxn<'_, T> {
         ids: &[Bytes],
         include_payload: bool,
     ) -> Result<Vec<Option<RecordGroupRead>>> {
-        let index = match self.binding.manifest {
-            Some(manifest) => manifest.logical_index_id(),
+        let manifest = match self.binding.manifest {
+            Some(manifest) => manifest,
             None => return Err(Error::invalid_argument()),
         };
-        let keys_per_id = if include_payload { 3 } else { 2 };
-        let key_count = ids
-            .len()
-            .checked_mul(keys_per_id)
-            .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
-        let mut keys = Vec::with_capacity(key_count);
-        for id in ids {
-            keys.push(LogicalKey::Record {
-                index,
-                id: id.clone(),
-            });
-            keys.push(LogicalKey::Location {
-                index,
-                id: id.clone(),
-            });
-            if include_payload {
-                keys.push(LogicalKey::Payload {
-                    index,
-                    id: id.clone(),
-                });
-            }
-        }
-
-        let encoded = keys
-            .iter()
-            .map(|key| encode_input_key(&self.binding, key))
-            .collect::<Result<Vec<_>>>()?;
-        // Guard the batch byte accounting with checked arithmetic; the backend
-        // enforces its own hard key limits and batch ceiling on the raw call.
-        encoded
-            .iter()
-            .try_fold(0_usize, |bytes, key| bytes.checked_add(key.len()))
-            .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
+        let (keys, encoded) = encode_record_group_keys(manifest, ids, include_payload)?;
         let values = self.raw.batch_get(encoded).await?;
-        let values = decode_batch(&self.binding, &keys, values)?;
-
-        let mut iter = values.into_iter();
-        let mut groups = Vec::with_capacity(ids.len());
-        for _ in ids {
-            let record = iter.next().ok_or_else(|| Error::new(ErrorKind::Backend))?;
-            let location = iter.next().ok_or_else(|| Error::new(ErrorKind::Backend))?;
-            let payload = if include_payload {
-                iter.next().ok_or_else(|| Error::new(ErrorKind::Backend))?
-            } else {
-                None
-            };
-            groups.push(match (record, location, payload) {
-                (None, None, None) => None,
-                (
-                    Some(PersistentValue::VectorRecord(record)),
-                    Some(PersistentValue::RecordLocation(location)),
-                    payload,
-                ) => {
-                    let payload = match payload {
-                        Some(PersistentValue::OpaquePayload(payload)) => Some(payload),
-                        None => None,
-                        Some(_) => return Err(Error::new(ErrorKind::Corruption)),
-                    };
-                    Some(RecordGroupRead {
-                        record,
-                        location,
-                        payload,
-                    })
-                }
-                _ => return Err(Error::new(ErrorKind::Corruption)),
-            });
-        }
-        Ok(groups)
+        decode_record_groups(manifest, &keys, values, ids.len(), include_payload)
     }
 
     /// Scans one bounded typed page from an exact Logical Range.
@@ -1476,6 +1551,19 @@ impl<'manifest, T> WriteLogicalTxn<'manifest, T> {
             affected_bytes: 0,
             read_cache: BTreeMap::new(),
             protected: BTreeSet::new(),
+        }
+    }
+
+    /// Seeds the transaction-local read cache with raw snapshot values fetched
+    /// alongside Manifest validation in RTT 1.
+    ///
+    /// Seeded keys are not update-protected; later `for_update` reads serve
+    /// cached bytes and establish conflicts locally without another backend
+    /// round trip.
+    pub(crate) fn seed_read_cache(&mut self, keys: Vec<Bytes>, values: Vec<Option<Bytes>>) {
+        debug_assert_eq!(keys.len(), values.len());
+        for (key, value) in keys.into_iter().zip(values) {
+            self.read_cache.insert(key, value);
         }
     }
 

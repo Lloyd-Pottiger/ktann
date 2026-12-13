@@ -702,9 +702,10 @@ async fn invalid_ids_fail_validation_with_position() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn batch_reads_enforce_backend_batch_and_key_limits() {
-    // The backend caps one batch_get at six keys: two IDs with payloads fit
-    // exactly, three IDs with payloads exceed the cap.
-    let shared = backend(batch_config(6));
+    // The backend caps one batch_get at seven keys: Manifest plus two IDs with
+    // payloads (`1 + 2 * 3 = 7`) fit exactly, three IDs (`1 + 3 * 3 = 10`)
+    // exceed the cap.
+    let shared = backend(batch_config(7));
     let manifest = seed_named_index(
         &shared,
         &name("docs"),
@@ -847,6 +848,7 @@ enum ReadFaultPoint {
     BatchGet,
     Scan,
     BatchScan,
+    BatchGetAndScan,
 }
 
 #[derive(Default)]
@@ -978,6 +980,16 @@ impl ReadOps for FaultingReadTxn<'_> {
         self.controls.check(ReadFaultPoint::BatchScan)?;
         self.inner.batch_scan(ranges, limits).await
     }
+
+    async fn batch_get_and_scan(
+        &mut self,
+        keys: Vec<Bytes>,
+        ranges: &[KeyRange],
+        limits: ScanLimits,
+    ) -> ktann::api::Result<(Vec<Option<Bytes>>, Vec<ScanPage>)> {
+        self.controls.check(ReadFaultPoint::BatchGetAndScan)?;
+        self.inner.batch_get_and_scan(keys, ranges, limits).await
+    }
 }
 
 impl ReadTxn for FaultingReadTxn<'_> {}
@@ -1072,11 +1084,7 @@ fn flat_record(id: &'static [u8], vector: [f32; 2], payload: Option<&'static [u8
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn get_and_batch_get_retry_transient_retryable_abort_on_fresh_snapshot() {
-    for stage in [
-        ReadFaultPoint::BeginRead,
-        ReadFaultPoint::Get,
-        ReadFaultPoint::BatchGet,
-    ] {
+    for stage in [ReadFaultPoint::BeginRead, ReadFaultPoint::BatchGet] {
         let backend = FaultingReadBackend::new(single_txn_memory_backend());
         let runtime = retry_runtime(backend.clone(), 3, Duration::from_nanos(1));
         let index = runtime
@@ -1131,17 +1139,25 @@ async fn get_and_batch_get_retry_transient_retryable_abort_on_fresh_snapshot() {
         assert_eq!(backend.begin_read_calls(), 2, "stage {stage:?}");
         assert_eq!(backend.active_transactions(), 0);
 
-        if matches!(stage, ReadFaultPoint::BeginRead | ReadFaultPoint::Get) {
-            backend.arm(stage, 1, ErrorKind::RetryableAbort);
-            let reopened = runtime
-                .open_index("docs")
-                .await
-                .expect("open_index retries transient RetryableAbort");
-            assert_eq!(reopened.name().as_str(), "docs");
-            assert_eq!(backend.begin_read_calls(), 2, "open_index stage {stage:?}");
-            assert_eq!(backend.active_transactions(), 0);
-        }
+        runtime.shutdown().await.expect("shutdown");
+    }
 
+    // `open_index` reads namespace + Manifest via point `Get`.
+    for stage in [ReadFaultPoint::BeginRead, ReadFaultPoint::Get] {
+        let backend = FaultingReadBackend::new(single_txn_memory_backend());
+        let runtime = retry_runtime(backend.clone(), 3, Duration::from_nanos(1));
+        let _index = runtime
+            .create_index("docs", flat_config())
+            .await
+            .expect("create index");
+        backend.arm(stage, 1, ErrorKind::RetryableAbort);
+        let reopened = runtime
+            .open_index("docs")
+            .await
+            .expect("open_index retries transient RetryableAbort");
+        assert_eq!(reopened.name().as_str(), "docs");
+        assert_eq!(backend.begin_read_calls(), 2, "open_index stage {stage:?}");
+        assert_eq!(backend.active_transactions(), 0);
         runtime.shutdown().await.expect("shutdown");
     }
 
@@ -1267,13 +1283,13 @@ async fn search_retries_transient_retryable_abort_on_fresh_snapshot() {
         runtime.shutdown().await.expect("shutdown");
     }
 
-    // Multi-tree sharded index additionally exercises Get (Manifest read),
-    // Scan (Tree Manifest directory enumeration), and BatchScan (multi-root
-    // leaf body scan).
+    // Multi-tree sharded index exercises BeginRead, BatchGetAndScan (coalesced
+    // Manifest + Tree Manifest directory enumeration), BatchGet (multi-root
+    // Headers), and BatchScan (multi-root leaf body scan).
     for stage in [
         ReadFaultPoint::BeginRead,
-        ReadFaultPoint::Get,
-        ReadFaultPoint::Scan,
+        ReadFaultPoint::BatchGetAndScan,
+        ReadFaultPoint::BatchGet,
         ReadFaultPoint::BatchScan,
     ] {
         let backend = FaultingReadBackend::new(single_txn_memory_backend());
@@ -1478,4 +1494,119 @@ async fn cancellation_and_deadline_stop_read_and_search_retries_cleanly() {
 
         runtime.shutdown().await.expect("shutdown");
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn get_and_batch_get_coalesce_manifest_into_one_rtt_and_fail_closed_first() {
+    let shared = backend(TestConfig::default());
+    let runtime = make_runtime(shared.clone());
+    let index = runtime
+        .create_index("coalesced-get", flat_config())
+        .await
+        .expect("create index");
+    index
+        .insert(flat_record(b"alpha", [1.0, 2.0], Some(b"p1")))
+        .await
+        .expect("insert alpha");
+    index
+        .insert(flat_record(b"beta", [3.0, 4.0], None))
+        .await
+        .expect("insert beta");
+
+    // 1. Single `get` executes in 1 `batch_get` RTT (`get == 0`).
+    shared.reset_operation_counts();
+    let got = index
+        .get(
+            Bytes::from_static(b"alpha"),
+            GetOptions::default().with_payload(),
+        )
+        .await
+        .expect("get alpha")
+        .expect("alpha present");
+    assert_eq!(got.vector(), &[1.0_f32, 2.0]);
+    let counts = shared.operation_counts();
+    assert_eq!(
+        counts.get, 0,
+        "Manifest coalesced into batch_get: {counts:?}"
+    );
+    assert_eq!(counts.batch_get, 1, "1 RTT for get: {counts:?}");
+
+    // 2. `batch_get` executes in 1 `batch_get` RTT (`get == 0`).
+    shared.reset_operation_counts();
+    let batch = index
+        .batch_get(
+            vec![
+                Bytes::from_static(b"alpha"),
+                Bytes::from_static(b"missing"),
+                Bytes::from_static(b"beta"),
+            ],
+            GetOptions::default().with_payload(),
+        )
+        .await
+        .expect("batch_get");
+    assert_eq!(batch.len(), 3);
+    let counts = shared.operation_counts();
+    assert_eq!(
+        counts.get, 0,
+        "Manifest coalesced into batch_get: {counts:?}"
+    );
+    assert_eq!(counts.batch_get, 1, "1 RTT for batch_get: {counts:?}");
+
+    // 3. Corrupt record bytes + Building/absent Manifest: Manifest lifecycle
+    //    errors must always win before any record key is decoded.
+    let index_id = index.logical_index_id();
+    let corrupt_rec_key = keys::record_key(index_id, &Bytes::from_static(b"alpha")).expect("key");
+    {
+        let mut raw = shared.begin_write().await.expect("begin corrupt write");
+        raw.put(Bytes::from(corrupt_rec_key), Bytes::from_static(b"corrupt"))
+            .await
+            .expect("corrupt record");
+        let building =
+            IndexManifest::new(IndexLifecycle::Building, index_id, flat_config(), [0; 32])
+                .expect("building manifest");
+        let manifest_key = keys::manifest_key(index_id);
+        let encoded_building = ValueCodec::bootstrap()
+            .encode(&PersistentValue::IndexManifest(Box::new(building)))
+            .expect("encode building");
+        raw.put(Bytes::from(manifest_key), Bytes::from(encoded_building))
+            .await
+            .expect("put building");
+        raw.commit().await.expect("commit building");
+    }
+    assert_eq!(
+        index
+            .get(Bytes::from_static(b"alpha"), GetOptions::default())
+            .await
+            .expect_err("building beats corrupt record")
+            .kind(),
+        ErrorKind::IndexBuilding
+    );
+    assert_eq!(
+        index
+            .batch_get(vec![Bytes::from_static(b"alpha")], GetOptions::default())
+            .await
+            .expect_err("building beats corrupt record in batch_get")
+            .kind(),
+        ErrorKind::IndexBuilding
+    );
+
+    delete_raw(&shared, keys::manifest_key(index_id)).await;
+    assert_eq!(
+        index
+            .get(Bytes::from_static(b"alpha"), GetOptions::default())
+            .await
+            .expect_err("not found beats corrupt record")
+            .kind(),
+        ErrorKind::IndexNotFound
+    );
+    assert_eq!(
+        index
+            .batch_get(vec![Bytes::from_static(b"alpha")], GetOptions::default())
+            .await
+            .expect_err("not found beats corrupt record in batch_get")
+            .kind(),
+        ErrorKind::IndexNotFound
+    );
+
+    runtime.shutdown().await.expect("shutdown");
 }

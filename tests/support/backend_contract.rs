@@ -131,6 +131,7 @@ pub async fn run_suite<H: BackendHarness>(harness: &H) {
     case_scan_no_skip(harness, "scan_no_skip").await;
     case_scan_empty_range(harness, "scan_empty_range").await;
     case_batch_scan(harness, "batch_scan").await;
+    case_batch_get_and_scan(harness, "batch_get_and_scan").await;
     case_graph_storage(harness, "graph_storage").await;
 }
 
@@ -770,6 +771,158 @@ async fn case_batch_scan<H: BackendHarness>(harness: &H, ctx: &str) {
         "case `{ctx}`: committed range count"
     );
     txn.rollback().await;
+}
+
+/// Combined `batch_get_and_scan` reads point keys and range pages from one
+/// consistent snapshot, preserves order and duplicates, validates limits, and
+/// observes staged writes on write transactions.
+async fn case_batch_get_and_scan<H: BackendHarness>(harness: &H, ctx: &str) {
+    let backend = harness.backend();
+    let k1 = case_key(ctx, "pt/1");
+    let k2 = case_key(ctx, "pt/2");
+    let k_missing = case_key(ctx, "pt/missing");
+    {
+        let mut txn = backend.begin_write().await.expect("begin seed");
+        txn.put(k1.clone(), value(b"v1")).await.expect("put k1");
+        txn.put(k2.clone(), value(b"v2")).await.expect("put k2");
+        txn.put(case_key(ctx, "a/1"), value(b"a1"))
+            .await
+            .expect("put a1");
+        txn.put(case_key(ctx, "a/2"), value(b"a2"))
+            .await
+            .expect("put a2");
+        txn.put(case_key(ctx, "b/1"), value(b"b1"))
+            .await
+            .expect("put b1");
+        txn.commit().await.expect("commit seed");
+    }
+
+    let range_a = case_subrange(ctx, "a/");
+    let range_b = case_subrange(ctx, "b/");
+    let limits = ScanLimits {
+        item_limit: 1,
+        byte_limit: 1_024,
+    };
+
+    let mut read = backend.begin_read().await.expect("begin read");
+
+    // A later commit must not leak into either side of the open snapshot.
+    {
+        let mut writer = backend.begin_write().await.expect("begin concurrent");
+        writer
+            .put(k1.clone(), value(b"v1-new"))
+            .await
+            .expect("update k1");
+        writer
+            .put(case_key(ctx, "b/2"), value(b"b2-new"))
+            .await
+            .expect("insert b2");
+        writer.commit().await.expect("commit concurrent");
+    }
+
+    // Empty inputs succeed with empty outputs.
+    let (empty_vals, empty_pages) = read
+        .batch_get_and_scan(Vec::new(), &[], limits)
+        .await
+        .expect("empty batch_get_and_scan");
+    assert!(empty_vals.is_empty(), "case `{ctx}`: empty values");
+    assert!(empty_pages.is_empty(), "case `{ctx}`: empty pages");
+
+    // Combined gets (with duplicates and gaps) + scans (with pagination and
+    // inverted ranges) preserve order against the pinned snapshot.
+    let inverted = KeyRange::new(case_key(ctx, "b/2").to_vec(), case_key(ctx, "b/1").to_vec());
+    let (vals, pages) = read
+        .batch_get_and_scan(
+            vec![k2.clone(), k_missing.clone(), k1.clone(), k2.clone()],
+            &[range_a.clone(), inverted, range_b.clone()],
+            limits,
+        )
+        .await
+        .expect("combined read");
+    check_batch(
+        ctx,
+        "combined point gets",
+        &vals,
+        &[Some(b"v2"), None, Some(b"v1"), Some(b"v2")],
+    );
+    assert_eq!(pages.len(), 3, "case `{ctx}`: combined page count");
+    assert_eq!(pages[0].items().len(), 1, "case `{ctx}`: range a page 1");
+    assert!(
+        !pages[0].is_terminal(),
+        "case `{ctx}`: range a page 1 continues"
+    );
+    check_value(
+        ctx,
+        "range a first item",
+        Some(pages[0].items()[0].value().as_ref()),
+        Some(b"a1"),
+    );
+    assert!(
+        pages[1].items().is_empty() && pages[1].is_terminal(),
+        "case `{ctx}`: inverted range is empty terminal"
+    );
+    assert_eq!(pages[2].items().len(), 1, "case `{ctx}`: range b snapshot");
+    assert!(
+        pages[2].is_terminal(),
+        "case `{ctx}`: range b excludes post-snapshot write"
+    );
+
+    // Zero limits fail closed even when ranges are empty.
+    let err = read
+        .batch_get_and_scan(
+            vec![k1.clone()],
+            &[],
+            ScanLimits {
+                item_limit: 0,
+                byte_limit: 1,
+            },
+        )
+        .await
+        .expect_err("zero limit rejected");
+    assert_eq!(
+        err.kind(),
+        ErrorKind::InvalidArgument,
+        "case `{ctx}`: zero limit is InvalidArgument"
+    );
+    drop(read);
+
+    // Write transaction observes its own staged writes on both point gets and scans.
+    let mut write = backend.begin_write().await.expect("begin write");
+    let k_staged = case_key(ctx, "pt/staged");
+    write
+        .put(k_staged.clone(), value(b"staged-pt"))
+        .await
+        .expect("put staged pt");
+    write
+        .put(case_key(ctx, "c/1"), value(b"staged-scan"))
+        .await
+        .expect("put staged scan");
+    let (vals, pages) = write
+        .batch_get_and_scan(
+            vec![k_staged, k1],
+            &[case_subrange(ctx, "c/")],
+            ScanLimits {
+                item_limit: 4,
+                byte_limit: 1_024,
+            },
+        )
+        .await
+        .expect("write batch_get_and_scan");
+    check_batch(
+        ctx,
+        "write transaction combined gets",
+        &vals,
+        &[Some(b"staged-pt"), Some(b"v1-new")],
+    );
+    assert_eq!(pages.len(), 1, "case `{ctx}`: write scan count");
+    assert_eq!(pages[0].items().len(), 1, "case `{ctx}`: staged scan item");
+    check_value(
+        ctx,
+        "staged scan value",
+        Some(pages[0].items()[0].value().as_ref()),
+        Some(b"staged-scan"),
+    );
+    write.rollback().await;
 }
 
 /// An update-protected read conflicts with a concurrent write.

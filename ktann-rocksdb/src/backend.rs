@@ -484,6 +484,24 @@ impl ReadOps for RocksDbReadTxn<'_> {
             )
         })
     }
+
+    async fn batch_get_and_scan(
+        &mut self,
+        keys: Vec<Bytes>,
+        ranges: &[KeyRange],
+        limits: ScanLimits,
+    ) -> Result<(Vec<Option<Bytes>>, Vec<ScanPage>)> {
+        snapshot_batch_get_and_scan(
+            &self.snapshot,
+            (self.database, self.default_cf),
+            self.prefix,
+            self.blocking,
+            &keys,
+            ranges,
+            limits,
+        )
+        .await
+    }
 }
 
 impl ReadTxn for RocksDbReadTxn<'_> {}
@@ -677,6 +695,76 @@ impl ReadOps for RocksDbWriteTxn<'_> {
                 limits,
             )
         })
+    }
+
+    async fn batch_get_and_scan(
+        &mut self,
+        keys: Vec<Bytes>,
+        ranges: &[KeyRange],
+        limits: ScanLimits,
+    ) -> Result<(Vec<Option<Bytes>>, Vec<ScanPage>)> {
+        if self.has_overlay() {
+            limits.validate()?;
+            let values = if keys.is_empty() {
+                Vec::new()
+            } else {
+                self.batch_get(keys).await?
+            };
+            let pages = if ranges.is_empty() {
+                Vec::new()
+            } else {
+                self.batch_scan(ranges, limits).await?
+            };
+            return Ok((values, pages));
+        }
+        snapshot_batch_get_and_scan(
+            &self.snapshot,
+            (self.database, self.default_cf),
+            self.prefix,
+            self.blocking,
+            &keys,
+            ranges,
+            limits,
+        )
+        .await
+    }
+}
+
+/// Runs `batch_get` and `batch_scan` against one plain RocksDB snapshot under
+/// a single [`BlockingPool`] permit.
+async fn snapshot_batch_get_and_scan(
+    snapshot: &SnapshotWithThreadMode<'_, DB>,
+    db_cf: (&DB, &ColumnFamily),
+    prefix: &PhysicalPrefix,
+    blocking: &BlockingPool,
+    keys: &[Bytes],
+    ranges: &[KeyRange],
+    limits: ScanLimits,
+) -> Result<(Vec<Option<Bytes>>, Vec<ScanPage>)> {
+    for key in keys {
+        prefix.check_key_len(key)?;
+    }
+    match prepare_batch_scan_ranges(prefix, ranges, limits)? {
+        PreparedBatchScan::Immediate(pages) => {
+            if keys.is_empty() {
+                return Ok((Vec::new(), pages));
+            }
+            let permit = blocking.acquire().await?;
+            let values = permit.run(|| batch_get(snapshot, db_cf, prefix, keys))?;
+            Ok((values, pages))
+        }
+        PreparedBatchScan::Execute(physical_ranges) => {
+            let permit = blocking.acquire().await?;
+            permit.run(|| {
+                let values = if keys.is_empty() {
+                    Vec::new()
+                } else {
+                    batch_get(snapshot, db_cf, prefix, keys)?
+                };
+                let pages = batch_scan(snapshot, prefix, &physical_ranges, limits, &|| false)?;
+                Ok((values, pages))
+            })
+        }
     }
 }
 

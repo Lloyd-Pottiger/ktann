@@ -6,9 +6,12 @@ logical key/value codecs, and typed atomic storage operations.
 ## 1. Backend contract
 
 `Backend` uses GAT transaction types and stable RPITIT futures. A `ReadTxn`
-offers snapshot `get`, same-order `batch_get`, bounded forward `scan`, and
+offers snapshot `get`, same-order `batch_get`, bounded forward `scan`,
 same-order multi-range `batch_scan` — one independently paginated page per range
-from one backend interaction. A `WriteTxn` adds I/O-free `protect`, the
+from one backend interaction — and pipelined `batch_get_and_scan`, which issues
+snapshot point reads and bounded multi-range scans in one backend interaction
+(concurrently in one network round trip on FoundationDB, and under a single
+blocking permit on RocksDB). A `WriteTxn` adds I/O-free `protect`, the
 read-and-protect conveniences `get_for_update` and `batch_get_for_update`,
 `put`, `delete`, bounded `batch_mutate` (puts, deletes, and commutative
 little-endian `Add`s), transactional `clear_range`, and consuming

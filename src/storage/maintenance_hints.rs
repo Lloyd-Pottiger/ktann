@@ -173,17 +173,22 @@ pub(crate) fn stage_transition(
     }
 }
 
-/// Returns whether a persistent hint currently exists for `partition` in `txn`'s snapshot.
-pub(crate) async fn exists<T: ReadOps>(
-    txn: &mut ReadLogicalTxn<'_, T>,
-    index: LogicalIndexId,
+/// Decodes and validates optional raw `MaintenanceHint` bytes read from one
+/// snapshot, returning whether the hint is present and failing closed on
+/// noncanonical value bytes.
+pub(crate) fn decode_raw_present(
+    manifest: &IndexManifest,
     tree_key: &TreeKey,
     partition: PartitionKey,
+    raw: Option<bytes::Bytes>,
 ) -> Result<bool> {
-    match txn.get(hint_key(index, tree_key, partition)).await? {
-        Some(PersistentValue::MaintenanceHint) => Ok(true),
-        Some(_) => Err(Error::new(ErrorKind::Corruption)),
-        None => Ok(false),
+    let Some(raw) = raw else {
+        return Ok(false);
+    };
+    let key = hint_key(manifest.logical_index_id(), tree_key, partition);
+    match crate::storage::values::ValueCodec::for_index(manifest).decode(&key, raw)? {
+        PersistentValue::MaintenanceHint => Ok(true),
+        _ => Err(Error::new(ErrorKind::Corruption)),
     }
 }
 

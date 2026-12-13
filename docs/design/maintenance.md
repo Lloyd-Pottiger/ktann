@@ -19,15 +19,23 @@ Foreground writes execute along a single atomic pipeline across
    codes are encoded per attempt after routing, against the target leaf's
    `LeafCenter`; a write that creates a
    tree centers its root leaf on the first routed vector.
-2. **Transaction & Manifest check**: Open a fresh `WriteTxn` and update-protect
-   + validate the `Active` `IndexManifest`.
-3. **Hoisted Record/Location reads**: For batches containing upserts or deletes,
-   batch-read `[VectorRecord, RecordLocation]` with update protection in the
-   earliest round trip (piggybacking insert `VectorRecord` existence checks in
-   mixed batches; pure insert batches fold `VectorRecord` into the post-descent
-   validation/prefetch batch). Deletes follow exact stored `RecordLocation`
-   without routing; upserts route via the new Tree Key (and treat a Tree Key or
-   leaf change as an atomic move).
+2. **Coalesced RTT-1 Manifest check & initial prefetch**: Open a fresh
+   `WriteTxn` and coalesce `IndexManifest` with the earliest snapshot reads into
+   RTT 1 (`open_validated_write_with_prefetch`): for batches containing upserts
+   or deletes, the hoisted `[VectorRecord, RecordLocation]` keys (plus
+   piggybacked insert `VectorRecord` keys, capped to one read chunk); for every
+   distinct routed Tree Key, its hinted root `[Header, LeafCounter]` view. The
+   persisted `Active` `IndexManifest` is always validated via `memcmp` and
+   update-protected first before seeding the remaining prefetched keys into
+   `WriteLogicalTxn`'s read cache (unprotected until the checked paths below
+   protect what their outcome depends on).
+3. **Hoisted Record/Location checks**: For batches containing upserts or
+   deletes, `hoist_record_locations` serves the prefetched `[VectorRecord,
+   RecordLocation]` pairs from the transaction-local read cache and establishes
+   update protection locally (pure insert batches fold `VectorRecord` into the
+   post-descent validation/prefetch batch). Deletes follow exact stored
+   `RecordLocation` without routing; upserts route via the new Tree Key (and
+   treat a Tree Key or leaf change as an atomic move).
 4. **Grouped tree descent (`descend_grouped_with_beam`)**: For inserts and
    upserts, group vectors by distinct Tree Key so each steady-state tree reads
    only `Header(root_hint)` (using the Runtime's advisory `RootHintCache`,

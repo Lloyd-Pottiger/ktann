@@ -81,6 +81,8 @@ pub(crate) struct MockReadTxn {
     pub(crate) scans: usize,
     /// Number of ranges submitted in each batched scan.
     pub(crate) batch_scan_sizes: Vec<usize>,
+    /// `(keys, ranges)` counts of each pipelined `batch_get_and_scan` call.
+    pub(crate) batch_get_and_scan_sizes: Vec<(usize, usize)>,
     /// The maximum number of keys one batched get accepts.
     pub(crate) max_batch_size: usize,
     /// Recorded point-read keys when key recording is enabled.
@@ -105,6 +107,7 @@ impl MockReadTxn {
             batch_sizes: Vec::new(),
             scans: 0,
             batch_scan_sizes: Vec::new(),
+            batch_get_and_scan_sizes: Vec::new(),
             max_batch_size: 10_000,
             get_keys: Vec::new(),
             batch_keys: Vec::new(),
@@ -229,6 +232,28 @@ impl ReadOps for MockReadTxn {
             pages.push(self.scan(range, limits).await?);
         }
         Ok(pages)
+    }
+
+    async fn batch_get_and_scan(
+        &mut self,
+        keys: Vec<Bytes>,
+        ranges: &[KeyRange],
+        limits: ScanLimits,
+    ) -> Result<(Vec<Option<Bytes>>, Vec<ScanPage>)> {
+        limits.validate()?;
+        self.batch_get_and_scan_sizes
+            .push((keys.len(), ranges.len()));
+        let values = if keys.is_empty() {
+            Vec::new()
+        } else {
+            self.batch_get(keys).await?
+        };
+        let pages = if ranges.is_empty() {
+            Vec::new()
+        } else {
+            self.batch_scan(ranges, limits).await?
+        };
+        Ok((values, pages))
     }
 }
 

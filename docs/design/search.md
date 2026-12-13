@@ -169,11 +169,13 @@ prefetched root header is reused with zero extra round trips; on a stale hint
 (after a root split), traversal fetches the authoritative root cleanly and
 refreshes `RootHintCache`.
 
-When planning yields multi-key `ExactKeys`, enumeration reads `TreeManifest`s
-via point `get` or bounded `batch_get`; otherwise it scans forward directory
-pages in canonical order via `scan_raw_validated` or bounded
-`batch_scan_raw_validated` waves (`DIRECTORY_BATCH_SCAN = 32`), capturing each
-tree's authoritative `root` `PartitionKey` and counting every decoded key
+When planning yields multi-key `ExactKeys`, startup coalesces `Manifest`
+validation with the first `TreeManifest` `batch_get` chunk (always validating
+`Manifest` first before decoding any directory key); otherwise startup
+coalesces `Manifest` validation with the first directory scan wave
+(`DIRECTORY_BATCH_SCAN = 32`) via `batch_get_and_scan`, continuing remaining
+pages with `scan_raw_validated` or `batch_scan_raw_validated` waves, capturing
+each tree's authoritative `root` `PartitionKey` and counting every decoded key
 against one global `scanned_tree_keys` budget. Non-mixed filters share one
 `TreePredicates::Shared` residual without per-tree AST cloning while mixed
 filters specialize per tree. Enumeration finishes before partition traversal.
@@ -276,10 +278,21 @@ trip:
 
 - A leaf proven by its referencing edge reads only its `LeafCounter`: its
   structure never affects a visit, and one point read per leaf in the dense
-  counter family keeps metadata reads as cheap as a single-key header. Roots,
-  whose level is unknown before reading, read the `(Header, LeafCounter)` pair
-  in the same batch (reusing the startup-prefetched root header on single-tree
-  queries); entries proven internal read `Header` only.
+  counter family keeps metadata reads as cheap as a single-key header. Before
+  issuing a leaf metadata wave, traversal probes `PartitionCache::has_leaf_batch`
+  over the bounded prefix of leaf candidates (capped by `BODY_PREFETCH_BATCH`,
+  `BODY_PREFETCH_MAX_BYTES.min(working_byte_limit)`, and under `EffectiveLeaves`
+  the first sub-batch's credit ceiling): warm leaves read `LeafCounter` only,
+  while cold leaves pipeline `LeafCounter` point gets and first-page
+  `LeafCenter..LeafEntries` scans concurrently in one round trip via
+  `ReadLogicalTxn::batch_get_and_scan_raw`. `LeafCounter` validation and
+  `prepare_visit` still execute first in exact deterministic frontier order so
+  fail-closed ordering and `SearchBudgetUsage` remain bit-identical to
+  serialized loading; stale warm misses and multi-page leaves finish through
+  `scan_bodies_lockstep`. Roots, whose level is unknown before reading, read
+  the `(Header, LeafCounter)` pair in the same batch (reusing the
+  startup-prefetched root header on single-tree queries); entries proven
+  internal read `Header` only.
 
 Because every tree root named by `TreeManifest` is always `Ready` and every
 non-root partition is reached via its parent `ChildEntry`, traversal is

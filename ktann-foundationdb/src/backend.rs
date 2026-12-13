@@ -21,7 +21,7 @@ use bytes::{Bytes, BytesMut};
 use foundationdb::options::{ConflictRangeType, MutationType, StreamingMode, TransactionOption};
 use foundationdb::{Database, FdbError, RangeOption, Transaction};
 use futures_util::TryStreamExt;
-use futures_util::future::try_join_all;
+use futures_util::future::{try_join, try_join_all};
 use ktann::api::{Error, ErrorKind, Result};
 use ktann::storage::TransactionSize;
 use ktann::storage::backend::{
@@ -268,6 +268,15 @@ macro_rules! impl_read_ops {
                 limits: ScanLimits,
             ) -> Result<Vec<ScanPage>> {
                 batch_scan(&self.transaction, self.prefix, ranges, limits).await
+            }
+
+            async fn batch_get_and_scan(
+                &mut self,
+                keys: Vec<Bytes>,
+                ranges: &[KeyRange],
+                limits: ScanLimits,
+            ) -> Result<(Vec<Option<Bytes>>, Vec<ScanPage>)> {
+                batch_get_and_scan(&self.transaction, self.prefix, keys, ranges, limits).await
             }
         }
     };
@@ -593,6 +602,53 @@ async fn batch_scan(
         pages.extend(try_join_all(scans).await?);
     }
     Ok(pages)
+}
+
+/// Dispatches snapshot point reads and range scans concurrently on one
+/// transaction in a single network round trip while keeping combined in-flight
+/// native futures within [`MAX_CONCURRENT_READS`].
+async fn batch_get_and_scan(
+    transaction: &Transaction,
+    prefix: &PhysicalPrefix,
+    keys: Vec<Bytes>,
+    ranges: &[KeyRange],
+    limits: ScanLimits,
+) -> Result<(Vec<Option<Bytes>>, Vec<ScanPage>)> {
+    limits.validate()?;
+    if keys.is_empty() {
+        let pages = batch_scan(transaction, prefix, ranges, limits).await?;
+        return Ok((Vec::new(), pages));
+    }
+    if ranges.is_empty() {
+        let values = batch_get(transaction, prefix, keys).await?;
+        return Ok((values, Vec::new()));
+    }
+    if keys.len().saturating_add(ranges.len()) <= MAX_CONCURRENT_READS {
+        return try_join(
+            batch_get(transaction, prefix, keys),
+            batch_scan(transaction, prefix, ranges, limits),
+        )
+        .await;
+    }
+    let half = MAX_CONCURRENT_READS / 2;
+    let mut values = Vec::with_capacity(keys.len());
+    let mut pages = Vec::with_capacity(ranges.len());
+    let mut key_iter = keys.into_iter();
+    let mut range_offset = 0;
+    while key_iter.len() > 0 || range_offset < ranges.len() {
+        let key_chunk: Vec<Bytes> = key_iter.by_ref().take(half).collect();
+        let range_end = range_offset.saturating_add(half).min(ranges.len());
+        let range_chunk = &ranges[range_offset..range_end];
+        range_offset = range_end;
+        let (chunk_values, chunk_pages) = try_join(
+            batch_get(transaction, prefix, key_chunk),
+            batch_scan(transaction, prefix, range_chunk, limits),
+        )
+        .await?;
+        values.extend(chunk_values);
+        pages.extend(chunk_pages);
+    }
+    Ok((values, pages))
 }
 
 fn map_operation_error(error: FdbError) -> Error {
