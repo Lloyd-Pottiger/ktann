@@ -40,13 +40,6 @@ pub enum ArtifactKey {
         /// Coarse Shard the rows were routed to before remapping.
         shard: u32,
     },
-    /// `(Record ID, source frame)` references one scatter unit read for one Record-ID bucket.
-    ScatterIds {
-        /// Producing scatter unit.
-        scatter: u32,
-        /// Record-ID bucket.
-        bucket: u32,
-    },
     /// Mergeable per-shard row and per-bucket ID counts of a set of scatter units.
     ScatterSummary,
     /// The Shard Map (also the Build Unit schedule).
@@ -72,13 +65,12 @@ pub enum ArtifactKey {
 impl ArtifactKey {
     const fn kind(self) -> u8 {
         match self {
-            Self::BuildPlan => 3,
-            Self::ScatterRows { .. } => 4,
-            Self::ScatterIds { .. } => 5,
-            Self::ScatterSummary => 6,
-            Self::ShardMap => 7,
-            Self::ShardUpper { .. } => 8,
-            Self::ShardLocations { .. } => 9,
+            Self::BuildPlan => 1,
+            Self::ScatterRows { .. } => 2,
+            Self::ScatterSummary => 3,
+            Self::ShardMap => 4,
+            Self::ShardUpper { .. } => 5,
+            Self::ShardLocations { .. } => 6,
         }
     }
 
@@ -88,10 +80,6 @@ impl ArtifactKey {
             Self::ScatterRows {
                 scatter: a,
                 shard: b,
-            }
-            | Self::ScatterIds {
-                scatter: a,
-                bucket: b,
             }
             | Self::ShardUpper { tree: a, shard: b }
             | Self::ShardLocations {
@@ -103,22 +91,18 @@ impl ArtifactKey {
 
     fn decode(kind: u8, r: &mut ScratchCursor<'_>) -> Result<Self> {
         let key = match kind {
-            3 => Self::BuildPlan,
-            4 => Self::ScatterRows {
+            1 => Self::BuildPlan,
+            2 => Self::ScatterRows {
                 scatter: r.u32()?,
                 shard: r.u32()?,
             },
-            5 => Self::ScatterIds {
-                scatter: r.u32()?,
-                bucket: r.u32()?,
-            },
-            6 => Self::ScatterSummary,
-            7 => Self::ShardMap,
-            8 => Self::ShardUpper {
+            3 => Self::ScatterSummary,
+            4 => Self::ShardMap,
+            5 => Self::ShardUpper {
                 tree: r.u32()?,
                 shard: r.u32()?,
             },
-            9 => Self::ShardLocations {
+            6 => Self::ShardLocations {
                 shard: r.u32()?,
                 bucket: r.u32()?,
             },

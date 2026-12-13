@@ -2,11 +2,14 @@
 //! driver under duplicated, interrupted, and lost tasks, epoch fencing, and adversarial
 //! receipt and artifact sets that must fail before the index becomes Active.
 
+use std::sync::Arc;
+
 use bytes::Bytes;
 use ktann::api::{
     BulkBuildJob, BulkBuildStatus, BulkWorkerOptions, DataType, ErrorKind, LogicalIndexId, Metric,
+    Record,
 };
-use ktann::bulk::{ArtifactKey, InputSnapshot, StageArtifact, UnitKind, UnitReceipt};
+use ktann::bulk::{ArtifactKey, StageArtifact, UnitKind, UnitReceipt};
 use ktann::runtime::Runtime;
 use ktann::storage::backend::{Backend, ReadOps, ScanLimits};
 use ktann::storage::keys::{self, KeyRange, LogicalKey};
@@ -17,7 +20,6 @@ use crate::common::{assert_verified, config, construction_options, record, runti
 
 /// One reservation shared by several worker Runtimes over one backend.
 struct Cluster {
-    _dir: tempfile::TempDir,
     memory: MemoryBackend,
     runtimes: Vec<Runtime<MemoryBackend>>,
     engine: Engine<MemoryBackend>,
@@ -27,18 +29,11 @@ struct Cluster {
 impl Cluster {
     /// `keyed` builds many light trees; unkeyed with `8 KiB` builds one grouped heavy tree.
     async fn new(keyed: bool, count: u64) -> Self {
-        let dir = tempfile::tempdir().unwrap();
         let memory = MemoryBackend::new();
-        let input = InputSnapshot::create(
-            &dir.path().join("source"),
-            config(Metric::L2, keyed),
-            1 << 20,
-            (0..count).rev().map(|id| Ok(record(id))),
-        )
-        .unwrap();
+        let records: Arc<Vec<Record>> = Arc::new((0..count).rev().map(record).collect());
         let first = runtime(memory.clone());
         let job = first
-            .start_bulk_build("bulk", &input, construction_options())
+            .start_bulk_build("bulk", config(Metric::L2, keyed), count, [1; 32])
             .await
             .unwrap();
         let mut runtimes = vec![first];
@@ -62,12 +57,12 @@ impl Cluster {
             })
             .to_vec();
         Self {
-            _dir: dir,
             memory,
             runtimes,
             engine: Engine {
                 workers,
-                input,
+                records,
+                build_options: construction_options(),
                 options,
             },
             keyed,
@@ -158,9 +153,12 @@ async fn engine_writes_local_driver_bytes_under_duplicates_and_retries() {
         // The local driver (spilling to a private workspace) rebuilds the same reservation
         // in a new epoch.
         let workspace = tempfile::tempdir().unwrap();
+        let recs = Arc::clone(&cluster.engine.records);
         let local = cluster
             .job()
             .complete(
+                super::common::record_stream(recs),
+                cluster.engine.build_options,
                 cluster.engine.options[1]
                     .clone()
                     .with_workspace(workspace.path().to_path_buf())
@@ -318,7 +316,8 @@ async fn stale_writers_and_foreign_plans_leave_no_extra_kvs() {
     // A Shard Map of a different memory budget is refused before any write.
     let other = Engine {
         workers: cluster.engine.workers.clone(),
-        input: cluster.engine.input.clone(),
+        records: Arc::clone(&cluster.engine.records),
+        build_options: cluster.engine.build_options,
         options: vec![
             cluster.engine.options[0]
                 .clone()
@@ -330,12 +329,18 @@ async fn stale_writers_and_foreign_plans_leave_no_extra_kvs() {
     // Neither job accepts the other's Shard Map.
     let rt = &cluster.runtimes[0];
     let twin = rt
-        .start_bulk_build("twin", &cluster.engine.input, construction_options())
+        .start_bulk_build(
+            "twin",
+            config(Metric::L2, true),
+            cluster.engine.records.len() as u64,
+            [2; 32],
+        )
         .await
         .unwrap();
     let twin_map = Engine {
         workers: vec![twin.clone()],
-        input: cluster.engine.input.clone(),
+        records: Arc::clone(&cluster.engine.records),
+        build_options: cluster.engine.build_options,
         options: cluster.engine.options.clone(),
     }
     .prepare()
@@ -418,7 +423,12 @@ async fn primitives_reject_bad_artifacts_before_writing() {
     );
 
     // Summaries: speculative duplicate collapses; empty summary list fails shard_map.
-    let summary = job.scatter(plan, &cluster.engine.input, 0).await.unwrap();
+    let split0: Vec<_> = cluster.engine.records[..100]
+        .iter()
+        .cloned()
+        .map(Ok)
+        .collect();
+    let summary = job.scatter_records(plan, 0, split0).await.unwrap();
     let summary = summary
         .into_iter()
         .find(|a| a.key() == ArtifactKey::ScatterSummary)
@@ -439,7 +449,7 @@ async fn primitives_reject_bad_artifacts_before_writing() {
     with_misrouted.push(misrouted);
     for bad in [with_misrouted, Vec::new()] {
         assert_eq!(
-            job.run_unit(&grant, map, shard_unit, bad, &cluster.engine.input, options,)
+            job.run_unit(&grant, map, shard_unit, bad, options)
                 .await
                 .unwrap_err()
                 .kind(),
@@ -452,16 +462,24 @@ async fn primitives_reject_bad_artifacts_before_writing() {
     // Exact duplicate inputs are accepted cleanly.
     let mut doubled = rows.clone();
     doubled.extend(rows.iter().cloned());
-    job.run_unit(
-        &grant,
-        map,
-        shard_unit,
-        doubled,
-        &cluster.engine.input,
-        options,
-    )
-    .await
-    .unwrap();
+    job.run_unit(&grant, map, shard_unit, doubled, options)
+        .await
+        .unwrap();
+
+    // Passing an EmitRecords unit to `run_unit` fails with InvalidArgument.
+    let rec_unit = map
+        .units()
+        .iter()
+        .find(|u| matches!(u.kind, UnitKind::EmitRecords { .. }))
+        .unwrap()
+        .id;
+    assert_eq!(
+        job.run_unit(&grant, map, rec_unit, Vec::new(), options)
+            .await
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidArgument
+    );
 
     // A Wave 1 unit missing an input fails before writing.
     let top_unit = map
@@ -471,17 +489,10 @@ async fn primitives_reject_bad_artifacts_before_writing() {
         .unwrap()
         .id;
     assert_eq!(
-        job.run_unit(
-            &grant,
-            map,
-            top_unit,
-            Vec::new(),
-            &cluster.engine.input,
-            options,
-        )
-        .await
-        .unwrap_err()
-        .kind(),
+        job.run_unit(&grant, map, top_unit, Vec::new(), options)
+            .await
+            .unwrap_err()
+            .kind(),
         ErrorKind::InvalidArgument
     );
 

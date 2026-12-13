@@ -22,7 +22,6 @@ use ktann::api::{
     MutationOutcome, PartitionKey, PayloadProjection, Predicate, Record, RoutingMode,
     RuntimeConfig, SearchOptions, SearchRequest, UpsertResult, Value, VerifyOptions,
 };
-use ktann::bulk::InputSnapshot;
 use ktann::maintenance::merge::{self, Advance as MergeAdvance};
 use ktann::maintenance::split::{self, Advance as SplitAdvance, TargetExposure};
 use ktann::runtime::Runtime;
@@ -347,18 +346,8 @@ impl Harness {
             Err(error) => return format!("error: {:?}\n", error.kind()),
         };
 
-        let records = build_bulk_records(directive, &config);
+        let records = Arc::new(build_bulk_records(directive, &config));
         let temp_dir = tempfile::tempdir().expect("bulk temp dir");
-        let source_dir = temp_dir.path().join("source");
-        let input = match InputSnapshot::create(
-            &source_dir,
-            config.clone(),
-            64 << 20,
-            records.iter().cloned().map(Ok),
-        ) {
-            Ok(input) => input,
-            Err(error) => return format!("error: {:?}\n", error.kind()),
-        };
 
         let build_opts = BulkBuildOptions::new()
             .with_sample_items(directive.arg_usize("sample-items", 8))
@@ -380,7 +369,7 @@ impl Harness {
 
         let job = match self
             .runtime()
-            .start_bulk_build(&name, &input, build_opts)
+            .start_bulk_build(&name, config, records.len() as u64, [0; 32])
             .await
         {
             Ok(job) => job,
@@ -414,8 +403,17 @@ impl Harness {
                 .expect("disk spill memory budget");
         }
 
+        let stream_records = Arc::clone(&records);
         match job
-            .complete_with_report(worker_opts, Default::default())
+            .complete_with_report(
+                move || {
+                    let recs = Arc::clone(&stream_records);
+                    (0..recs.len()).map(move |i| Ok(recs[i].clone()))
+                },
+                build_opts,
+                worker_opts,
+                Default::default(),
+            )
             .await
         {
             Ok((index, report)) => {

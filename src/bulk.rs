@@ -1,15 +1,13 @@
-//! Segmented input snapshots, deterministic shard planning, and bounded bulk construction.
+//! Deterministic shard planning, bounded local shuffle storage, and Bulk Build stage primitives.
 //!
-//! Input snapshots remain caller owned. Bulk Build runs as deterministic stage primitives
-//! that exchange Stage Artifacts, partition serving emission into the Build Units of one
-//! Shard Map, and publish once the complete set of Unit Receipts verifies.
+//! Bulk Build runs as deterministic, source-agnostic stage primitives that exchange opaque
+//! Stage Artifacts, partition serving emission into the Build Units of one Shard Map, and
+//! publish once the complete set of Unit Receipts verifies.
 
 pub(crate) mod artifact;
 pub(crate) mod clustering;
 pub(crate) mod digest;
-pub(crate) mod files;
 pub(crate) mod graphs;
-mod input;
 pub(crate) mod plan;
 pub(crate) mod receipt;
 pub(crate) mod sharded;
@@ -17,8 +15,6 @@ pub(crate) mod spill;
 pub(crate) mod stage;
 
 pub use artifact::{ArtifactKey, StageArtifact};
-pub use files::{INPUT_MANIFEST_BYTES, InputManifest};
-pub use input::{InputReader, InputSnapshot, InputSnapshotWriter};
 pub(crate) use plan::ShardPlan;
 pub use receipt::{UnitReceipt, WriterGrant};
 pub use stage::{BuildPlan, ShardMap, UnitKind, UnitSpec};

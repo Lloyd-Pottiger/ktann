@@ -7,7 +7,7 @@
 
 use bytes::Bytes;
 
-use crate::api::{Error, ErrorKind, LocalGraphConfig, PartitionKey, Result, Value};
+use crate::api::{Error, ErrorKind, LocalGraphConfig, PartitionKey, Record, Result, Value};
 use crate::bulk::digest::ConservationDigest;
 use crate::search::cache::InternalBody;
 use crate::search::local_hnsw::persistence::GraphRecords;
@@ -66,16 +66,15 @@ fn encode_kv(
     Ok((Bytes::from(k), Bytes::from(v)))
 }
 
-/// Validates that one source record's `Record` and optional `OpaquePayload` serving KVs fit
-/// `hard_limits`, failing fast during Scatter before emission.
+/// Validates that one validated source record's `Record` and optional `OpaquePayload`
+/// serving KVs fit `hard_limits`, failing fast during Scatter before emission.
 pub(crate) fn validate_record_limits(
     manifest: &IndexManifest,
     hard_limits: HardLimits,
-    id: &Bytes,
-    body_len: u32,
-    payload_len: Option<usize>,
+    record: &Record,
 ) -> Result<()> {
     let index_id = manifest.logical_index_id();
+    let id = record.id();
     let check_limit = |val_len: usize, key_fn: fn(_, &Bytes) -> Result<Vec<u8>>| -> Result<()> {
         let worst_key_len = 16 + id.len() * 2;
         if val_len > hard_limits.max_value_bytes
@@ -86,10 +85,10 @@ pub(crate) fn validate_record_limits(
         }
         Ok(())
     };
-    let rec_val_len = (body_len as usize).saturating_sub(payload_len.map_or(1, |p| 5 + p));
+    let rec_val_len = source::encoded_vector_record_len(manifest.config(), record)?;
     check_limit(rec_val_len, keys::record_key)?;
-    if let Some(plen) = payload_len {
-        check_limit(plen.saturating_add(5), keys::payload_key)?;
+    if let Some(payload) = record.payload() {
+        check_limit(payload.len().saturating_add(5), keys::payload_key)?;
     }
     Ok(())
 }

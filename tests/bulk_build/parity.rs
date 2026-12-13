@@ -2,13 +2,13 @@
 //! canonical key ordering, cross-segment deduplication, and payload residency.
 
 use std::fs;
+use std::sync::Arc;
 
 use bytes::Bytes;
 use ktann::api::{
     BulkBuildStatus, BulkWorkerOptions, DataType, ErrorKind, FieldSchema, GetOptions, IndexConfig,
     Metric, Mutation, PayloadProjection, Record, Value,
 };
-use ktann::bulk::InputSnapshot;
 use ktann::storage::ReadLogicalTxn;
 use ktann::storage::backend::{Backend, ReadOps, ScanLimits, WriteTxn};
 use ktann::storage::keys::{self, LogicalKey};
@@ -65,7 +65,6 @@ async fn stored_leaf(backend: &MemoryBackend, manifest: &IndexManifest, id: u64)
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn bulk_emits_record_groups_in_canonical_escaped_id_order() {
-    let directory = tempfile::tempdir().unwrap();
     let backend = MemoryBackend::new();
     let rt = runtime(backend.clone());
     let cfg = IndexConfig::new(3, Metric::L2)
@@ -74,21 +73,28 @@ async fn bulk_emits_record_groups_in_canonical_escaped_id_order() {
         .and_then(|c| c.with_internal_partition_entries(2, 4))
         .unwrap();
     let ids: &[&[u8]] = &[b"a\xff", b"\0\0", b"a", b"\xff", b"a\0", b"\0"];
-    let input = InputSnapshot::create(
-        &directory.path().join("input"),
-        cfg,
-        1 << 20,
-        ids.iter().map(|id| {
-            Record::new(Bytes::copy_from_slice(id), vec![1.0, 2.0, 3.0], vec![])?
-                .with_payload(Bytes::from_static(b"payload"))
-        }),
-    )
-    .unwrap();
+    let records: Arc<Vec<Record>> = Arc::new(
+        ids.iter()
+            .map(|id| {
+                Record::new(Bytes::copy_from_slice(id), vec![1.0, 2.0, 3.0], vec![])
+                    .unwrap()
+                    .with_payload(Bytes::from_static(b"payload"))
+                    .unwrap()
+            })
+            .collect(),
+    );
     let job = rt
-        .start_bulk_build("escaped", &input, construction_options())
+        .start_bulk_build("escaped", cfg, records.len() as u64, [1; 32])
         .await
         .unwrap();
-    let index = job.complete(BulkWorkerOptions::new()).await.unwrap();
+    let index = job
+        .complete(
+            super::common::record_stream(records),
+            construction_options(),
+            BulkWorkerOptions::new(),
+        )
+        .await
+        .unwrap();
     assert_verified(&index, None).await;
 
     let id_num = index.logical_index_id();
@@ -138,23 +144,20 @@ async fn in_memory_and_disk_modes_match_each_other_and_online_leaf_values() {
         let backend = MemoryBackend::new();
         let rt = runtime(backend.clone());
         let cfg = config(metric, keyed);
-        let input = InputSnapshot::create(
-            &directory.path().join("input"),
-            cfg.clone(),
-            1024 * 1024,
-            (0..73).rev().map(|id| Ok(record(id))),
-        )
-        .unwrap();
+        let records: Arc<Vec<Record>> = Arc::new((0..73).rev().map(record).collect());
 
         // Build 1: zero-disk in-memory mode with workspace supplied (still zero disk I/O).
         let job_mem = rt
-            .start_bulk_build("bulk-mem", &input, construction_options())
+            .start_bulk_build("bulk-mem", cfg.clone(), 73, [1; 32])
             .await
             .unwrap();
         let work_mem = directory.path().join("work-mem");
         fs::create_dir(&work_mem).unwrap();
+        let recs_mem = Arc::clone(&records);
         let (idx_mem, rep_mem) = job_mem
             .complete_with_report(
+                super::common::record_stream(recs_mem),
+                construction_options(),
                 BulkWorkerOptions::new()
                     .with_workspace(work_mem.clone())
                     .unwrap(),
@@ -171,7 +174,7 @@ async fn in_memory_and_disk_modes_match_each_other_and_online_leaf_values() {
 
         // Build 2: constrained spill mode (`memory_bytes` forces disk spill).
         let job_disk = rt
-            .start_bulk_build("bulk-disk", &input, construction_options())
+            .start_bulk_build("bulk-disk", cfg.clone(), 73, [2; 32])
             .await
             .unwrap();
         let work_disk = directory.path().join("work-disk");
@@ -181,8 +184,14 @@ async fn in_memory_and_disk_modes_match_each_other_and_online_leaf_values() {
             .unwrap()
             .with_memory_bytes(8 * 1024) // < needed resident footprint, >= 16 rows
             .unwrap();
+        let recs_disk = Arc::clone(&records);
         let (idx_disk, rep_disk) = job_disk
-            .complete_with_report(disk_opts, Default::default())
+            .complete_with_report(
+                super::common::record_stream(recs_disk),
+                construction_options(),
+                disk_opts,
+                Default::default(),
+            )
             .await
             .unwrap();
         assert!(!rep_disk.in_memory_mode());
@@ -190,11 +199,7 @@ async fn in_memory_and_disk_modes_match_each_other_and_online_leaf_values() {
 
         // Build 3: spill mode with multi-round refinement (heavy + light shards).
         let job_disk_ref = rt
-            .start_bulk_build(
-                "bulk-disk-ref",
-                &input,
-                construction_options().with_refinement_rounds(2).unwrap(),
-            )
+            .start_bulk_build("bulk-disk-ref", cfg.clone(), 73, [3; 32])
             .await
             .unwrap();
         let work_disk_ref = directory.path().join("work-disk-ref");
@@ -204,8 +209,14 @@ async fn in_memory_and_disk_modes_match_each_other_and_online_leaf_values() {
             .unwrap()
             .with_memory_bytes(16 * 1024)
             .unwrap();
+        let recs_ref = Arc::clone(&records);
         let (idx_disk_ref, rep_disk_ref) = job_disk_ref
-            .complete_with_report(disk_ref_opts, Default::default())
+            .complete_with_report(
+                super::common::record_stream(recs_ref),
+                construction_options().with_refinement_rounds(2).unwrap(),
+                disk_ref_opts,
+                Default::default(),
+            )
             .await
             .unwrap();
         assert!(!rep_disk_ref.in_memory_mode());
@@ -243,9 +254,14 @@ async fn in_memory_and_disk_modes_match_each_other_and_online_leaf_values() {
         }
 
         // Idempotent `complete_with_report` after publication returns the Active index
-        // without reading reclaimed `BuildState` counts.
+        // without reading reclaimed `BuildState` counts or re-reading the source.
         let (idx_again, rep_again) = job_mem
-            .complete_with_report(BulkWorkerOptions::new(), Default::default())
+            .complete_with_report(
+                std::iter::empty,
+                construction_options(),
+                BulkWorkerOptions::new(),
+                Default::default(),
+            )
             .await
             .unwrap();
         assert_eq!(idx_again.logical_index_id(), idx_mem.logical_index_id());
@@ -289,7 +305,7 @@ async fn in_memory_and_disk_modes_match_each_other_and_online_leaf_values() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn cross_segment_duplicate_ids_fail_with_record_already_exists() {
+async fn duplicate_ids_fail_with_record_already_exists() {
     let dir = tempfile::tempdir().unwrap();
     let rt = runtime(MemoryBackend::new());
     let cfg = IndexConfig::new(2, Metric::L2)
@@ -297,23 +313,21 @@ async fn cross_segment_duplicate_ids_fail_with_record_already_exists() {
         .with_leaf_partition_entries(2, 4)
         .and_then(|c| c.with_internal_partition_entries(2, 4))
         .unwrap();
-    // 17,000 items span two segments (`seg-00000000.bin` and `seg-00000001.bin`);
-    // duplicate ID `42` in segment 1 shares its Tree Key, so Leaves sees both copies before
-    // Records emission rejects them.
-    let input = InputSnapshot::create(
-        &dir.path().join("source"),
-        cfg,
-        64 << 20,
-        (0..17_000_u64).map(|i| {
-            let id = if i == 16_900 { 42 } else { i };
-            Record::new(
-                Bytes::copy_from_slice(&id.to_be_bytes()),
-                vec![i as f32 + 1.0, 1.0],
-                vec![],
-            )
-        }),
-    )
-    .unwrap();
+    // 17,000 items span multiple scatter chunks; duplicate ID `42` shares its Tree Key,
+    // so EmitShard processes both copies before EmitRecords rejects them.
+    let records: Arc<Vec<Record>> = Arc::new(
+        (0..17_000_u64)
+            .map(|i| {
+                let id = if i == 16_900 { 42 } else { i };
+                Record::new(
+                    Bytes::copy_from_slice(&id.to_be_bytes()),
+                    vec![i as f32 + 1.0, 1.0],
+                    vec![],
+                )
+                .unwrap()
+            })
+            .collect(),
+    );
     let work = dir.path().join("work");
     fs::create_dir(&work).unwrap();
     let spill = BulkWorkerOptions::new()
@@ -323,17 +337,33 @@ async fn cross_segment_duplicate_ids_fail_with_record_already_exists() {
         .unwrap();
     for (name, opts) in [("dup", BulkWorkerOptions::new()), ("dup-spill", spill)] {
         let job = rt
-            .start_bulk_build(name, &input, construction_options())
+            .start_bulk_build(name, cfg.clone(), 17_000, [1; 32])
             .await
             .unwrap();
+        let r1 = Arc::clone(&records);
         assert_eq!(
-            job.complete(opts.clone()).await.unwrap_err().kind(),
+            job.complete(
+                super::common::record_stream(r1),
+                construction_options(),
+                opts.clone(),
+            )
+            .await
+            .unwrap_err()
+            .kind(),
             ErrorKind::RecordAlreadyExists
         );
         // The failed attempt produces no complete receipt set, so the index stays Building.
         assert_eq!(job.status().await.unwrap(), BulkBuildStatus::Building);
+        let r2 = Arc::clone(&records);
         assert_eq!(
-            job.complete(opts).await.unwrap_err().kind(),
+            job.complete(
+                super::common::record_stream(r2),
+                construction_options(),
+                opts,
+            )
+            .await
+            .unwrap_err()
+            .kind(),
             ErrorKind::RecordAlreadyExists
         );
         assert_eq!(
@@ -348,18 +378,11 @@ async fn cross_segment_duplicate_ids_fail_with_record_already_exists() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn optional_workspace_runs_resident_and_rejects_spill_cleanly() {
-    let dir = tempfile::tempdir().unwrap();
     let rt = runtime(MemoryBackend::new());
     let cfg = config(Metric::L2, false);
-    let input = InputSnapshot::create(
-        &dir.path().join("source"),
-        cfg,
-        1 << 20,
-        (0..40).map(|id| Ok(record(id))),
-    )
-    .unwrap();
+    let records: Arc<Vec<Record>> = Arc::new((0..40).map(record).collect());
     let job = rt
-        .start_bulk_build("no-ws", &input, construction_options())
+        .start_bulk_build("no-ws", cfg, 40, [1; 32])
         .await
         .unwrap();
 
@@ -367,15 +390,28 @@ async fn optional_workspace_runs_resident_and_rejects_spill_cleanly() {
     let spill_no_ws = BulkWorkerOptions::new()
         .with_memory_bytes(8 * 1024)
         .unwrap();
+    let r1 = Arc::clone(&records);
     assert_eq!(
-        job.complete(spill_no_ws).await.unwrap_err().kind(),
+        job.complete(
+            super::common::record_stream(r1),
+            construction_options(),
+            spill_no_ws,
+        )
+        .await
+        .unwrap_err()
+        .kind(),
         ErrorKind::LimitExceeded
     );
     assert_eq!(job.status().await.unwrap(), BulkBuildStatus::Building);
 
     // Ample memory with `workspace = None` completes with zero disk I/O.
     let (idx, rep) = job
-        .complete_with_report(BulkWorkerOptions::new(), Default::default())
+        .complete_with_report(
+            super::common::record_stream(records),
+            construction_options(),
+            BulkWorkerOptions::new(),
+            Default::default(),
+        )
         .await
         .unwrap();
     assert!(rep.in_memory_mode());
@@ -386,7 +422,7 @@ async fn optional_workspace_runs_resident_and_rejects_spill_cleanly() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn fits_in_memory_spills_wide_string_schema_and_keeps_rolled_payload_segments_resident() {
+async fn fits_in_memory_accounts_for_wide_strings_and_large_payloads() {
     let dir = tempfile::tempdir().unwrap();
     let rt = runtime(MemoryBackend::new());
 
@@ -405,32 +441,33 @@ async fn fits_in_memory_spills_wide_string_schema_and_keeps_rolled_payload_segme
         .and_then(|c| c.with_internal_partition_entries(4, 16))
         .unwrap();
     let wide_val = Value::string("x".repeat(512)).unwrap();
-    let wide_input = InputSnapshot::create(
-        &dir.path().join("wide-source"),
-        wide_cfg,
-        64 << 20,
-        (0..2_000_u64).map(|i| {
-            Record::new(
-                Bytes::copy_from_slice(&i.to_be_bytes()),
-                vec![i as f32, 1.0, 2.0, 3.0],
-                vec![
-                    wide_val.clone(),
-                    wide_val.clone(),
-                    wide_val.clone(),
-                    wide_val.clone(),
-                ],
-            )
-        }),
-    )
-    .unwrap();
+    let wide_records: Arc<Vec<Record>> = Arc::new(
+        (0..2_000_u64)
+            .map(|i| {
+                Record::new(
+                    Bytes::copy_from_slice(&i.to_be_bytes()),
+                    vec![i as f32, 1.0, 2.0, 3.0],
+                    vec![
+                        wide_val.clone(),
+                        wide_val.clone(),
+                        wide_val.clone(),
+                        wide_val.clone(),
+                    ],
+                )
+                .unwrap()
+            })
+            .collect(),
+    );
     let work = dir.path().join("wide-work");
     fs::create_dir(&work).unwrap();
     let wide_job = rt
-        .start_bulk_build("wide-strings", &wide_input, construction_options())
+        .start_bulk_build("wide-strings", wide_cfg, 2_000, [1; 32])
         .await
         .unwrap();
     let (wide_idx, wide_rep) = wide_job
         .complete_with_report(
+            super::common::record_stream(wide_records),
+            construction_options(),
             BulkWorkerOptions::new()
                 .with_workspace(work.clone())
                 .unwrap()
@@ -446,54 +483,79 @@ async fn fits_in_memory_spills_wide_string_schema_and_keeps_rolled_payload_segme
     assert_eq!(fs::read_dir(&work).unwrap().count(), 0);
     assert_verified(&wide_idx, Some(2_000)).await;
 
-    // 2. Large payloads rolling across `SEGMENT_MAX_BYTES` (64 MiB): 2,200 x 32 KiB (~70 MiB,
-    // 2 rolled segments) with `workspace = None` and an 8 MiB budget stays resident because
-    // `OpaquePayload` frames stream without pinning in `MemoryStore`.
+    // 2. Large payloads (~32 MiB total): 1,000 x 32 KiB exceeds an 8 MiB budget and spills
+    // cleanly via bounded-memory `SortedSpillRecords`, while a 64 MiB budget runs resident.
     let payload_cfg = IndexConfig::new(4, Metric::L2)
         .unwrap()
         .with_leaf_partition_entries(8, 32)
         .and_then(|c| c.with_internal_partition_entries(4, 16))
         .unwrap();
     let big_payload = Bytes::from(vec![0xCD_u8; 32 * 1024]);
-    let payload_input = InputSnapshot::create(
-        &dir.path().join("payload-source"),
-        payload_cfg,
-        128 << 20,
-        (0..2_200_u64).map(|i| {
-            Record::new(
-                Bytes::copy_from_slice(&i.to_be_bytes()),
-                vec![i as f32, 0.5, 1.0, 2.0],
-                vec![],
-            )
-            .and_then(|r| r.with_payload(big_payload.clone()))
-        }),
-    )
-    .unwrap();
+    let payload_records: Arc<Vec<Record>> = Arc::new(
+        (0..1_000_u64)
+            .map(|i| {
+                Record::new(
+                    Bytes::copy_from_slice(&i.to_be_bytes()),
+                    vec![i as f32, 0.5, 1.0, 2.0],
+                    vec![],
+                )
+                .unwrap()
+                .with_payload(big_payload.clone())
+                .unwrap()
+            })
+            .collect(),
+    );
+    let pay_work = dir.path().join("payload-work");
+    fs::create_dir(&pay_work).unwrap();
     let payload_job = rt
-        .start_bulk_build("rolled-payload", &payload_input, construction_options())
+        .start_bulk_build("spilled-payload", payload_cfg.clone(), 1_000, [2; 32])
         .await
         .unwrap();
+    let recs_spill = Arc::clone(&payload_records);
     let (payload_idx, payload_rep) = payload_job
         .complete_with_report(
+            super::common::record_stream(recs_spill),
+            construction_options(),
             BulkWorkerOptions::new()
+                .with_workspace(pay_work.clone())
+                .unwrap()
                 .with_memory_bytes(8 * 1024 * 1024)
                 .unwrap(),
             Default::default(),
         )
         .await
         .unwrap();
-    assert!(payload_rep.in_memory_mode());
-    assert_eq!(payload_rep.scratch_written_bytes(), 0);
-    assert_eq!(payload_rep.records(), 2_200);
+    assert!(!payload_rep.in_memory_mode());
+    assert!(payload_rep.scratch_written_bytes() > 0);
+    assert_eq!(payload_rep.records(), 1_000);
+    assert_eq!(fs::read_dir(&pay_work).unwrap().count(), 0);
     let sample = payload_idx
         .get(
-            Bytes::copy_from_slice(&2_199_u64.to_be_bytes()),
+            Bytes::copy_from_slice(&999_u64.to_be_bytes()),
             GetOptions::default().with_payload(),
         )
         .await
         .unwrap()
         .unwrap();
     assert_eq!(sample.payload(), &PayloadProjection::Present(big_payload));
+
+    let res_job = rt
+        .start_bulk_build("resident-payload", payload_cfg, 1_000, [3; 32])
+        .await
+        .unwrap();
+    let (_, res_rep) = res_job
+        .complete_with_report(
+            super::common::record_stream(payload_records),
+            construction_options(),
+            BulkWorkerOptions::new()
+                .with_memory_bytes(64 * 1024 * 1024)
+                .unwrap(),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    assert!(res_rep.in_memory_mode());
+    assert_eq!(res_rep.scratch_written_bytes(), 0);
     rt.shutdown().await.unwrap();
 }
 
@@ -507,29 +569,30 @@ async fn multi_level_spill_over_64_shards_and_grouped_upper_tree_verifies() {
         .and_then(|c| c.with_internal_partition_entries(2, 4))
         .unwrap();
     // 4,400 items with `max_leaf = 8` (`min_shard_rows = 64`) under `32 KiB` produces > 64
-    // Coarse Shards, exercising multi-level `SpillBuckets` splits, remapping, single-pass
+    // Coarse Shards, exercising 2-level `ShuffleStore` splits, remapping, single-pass
     // shard-local level-2 emission, and multi-level `EmitTreeTop` end to end.
-    let input = InputSnapshot::create(
-        &dir.path().join("source"),
-        cfg,
-        64 << 20,
-        (0..4_400_u64).map(|i| {
-            Record::new(
-                Bytes::copy_from_slice(&i.to_be_bytes()),
-                vec![(i % 97) as f32 * 0.25, (i / 97) as f32 * 0.5],
-                vec![],
-            )
-        }),
-    )
-    .unwrap();
+    let records: Arc<Vec<Record>> = Arc::new(
+        (0..4_400_u64)
+            .map(|i| {
+                Record::new(
+                    Bytes::copy_from_slice(&i.to_be_bytes()),
+                    vec![(i % 97) as f32 * 0.25, (i / 97) as f32 * 0.5],
+                    vec![],
+                )
+                .unwrap()
+            })
+            .collect(),
+    );
     let work = dir.path().join("work");
     fs::create_dir(&work).unwrap();
     let job = rt
-        .start_bulk_build("multi-level-spill", &input, construction_options())
+        .start_bulk_build("multi-level-spill", cfg, 4_400, [1; 32])
         .await
         .unwrap();
     let (index, report) = job
         .complete_with_report(
+            super::common::record_stream(records),
+            construction_options(),
             BulkWorkerOptions::new()
                 .with_workspace(work.clone())
                 .unwrap()

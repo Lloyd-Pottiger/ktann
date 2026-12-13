@@ -26,19 +26,19 @@ is left disabled; its block cache remains independent).
 
 ## Lifecycle and controls
 
-- **Insert**: Requests capture bounded batches through `InputSnapshotWriter`,
-  writing segmented canonical source frames and whole-segment SHA-256 digests
-  ([bulk file formats](../docs/design/storage.md#63-build-metadata-and-bulk-file-formats)).
-  A successful insert acknowledges capture, not per-batch durability or
-  publication. Duplicate IDs are detected globally across segments during
-  Optimize; unknown inserts must not be replayed automatically.
-- **Optimize**: Checks expected record count and seals the `InputSnapshot`,
-  then runs sharded leaf construction with Stage 3 intra-shard balanced Lloyd
-  refinement before direct serving KV emission, pipelined multi-lane loading,
-  and atomic publication. Repeated successful Optimize returns the
-  existing result without rebuilding. Sealed input and the same Bulk Build job
-  are retained for transient retries; terminal preparation errors require a
-  fresh case.
+- **Insert**: Requests capture bounded batches into the bridge's in-memory buffer,
+  spilling sequentially to an un-fsynced local `records.bin` file only when the
+  captured bytes exceed half of `refinement_memory_bytes`. A successful insert
+  acknowledges capture, not per-batch durability or publication. Duplicate IDs
+  are detected globally during Optimize; unknown inserts must not be replayed
+  automatically.
+- **Optimize**: Checks expected record count, seals the captured record stream,
+  reserves the Bulk Build via `Runtime::start_bulk_build`, and runs sharded leaf
+  construction with Stage 3 intra-shard balanced Lloyd refinement before direct
+  serving KV emission, pipelined multi-lane loading, and atomic publication.
+  Repeated successful Optimize returns the existing result without rebuilding.
+  Captured input and the same Bulk Build job are retained for transient retries;
+  terminal preparation errors require a fresh case.
 - **Shutdown**: Cancels at operation checkpoints and waits for admitted work
   before dropping the index (unless `--preserve-index true`); socket timeouts do
   not release exclusive access.

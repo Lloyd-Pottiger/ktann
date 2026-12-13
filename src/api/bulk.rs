@@ -5,13 +5,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::bulk::{BuildPlan, InputSnapshot, ShardMap, StageArtifact, UnitReceipt, WriterGrant};
+use crate::bulk::{BuildPlan, ShardMap, StageArtifact, UnitReceipt, WriterGrant};
 use crate::observe::labels::Operation;
 use crate::runtime::{RuntimeHandle, lifecycle};
 use crate::storage::backend::{Backend, HardLimits};
-use crate::storage::values::{BuildDescriptor, IndexManifest};
+use crate::storage::values::{BuildRequest, IndexManifest};
 
-use super::{Error, IndexName, LogicalIndexId, OperationOptions, Result};
+use super::{Error, IndexConfig, IndexName, LogicalIndexId, OperationOptions, Record, Result};
 
 const DEFAULT_MAX_TXN_MUTATIONS: usize = 5_000;
 const DEFAULT_MAX_TXN_BYTES: usize = 4 * 1024 * 1024;
@@ -377,12 +377,11 @@ impl fmt::Debug for BulkWorkerOptions {
 /// public Runtime, Index, or BulkBuildJob handle is dropped.
 /// This handle never follows a reused Index Name. Reservation launches no work;
 /// callers explicitly drive completion.
-/// Source snapshots remain caller owned, including after abort.
 pub struct BulkBuildJob<B: Backend> {
     runtime: Arc<RuntimeHandle<B>>,
     name: IndexName,
     manifest: IndexManifest,
-    descriptor: BuildDescriptor,
+    request: BuildRequest,
 }
 
 impl<B: Backend> BulkBuildJob<B> {
@@ -390,13 +389,13 @@ impl<B: Backend> BulkBuildJob<B> {
         runtime: Arc<RuntimeHandle<B>>,
         name: IndexName,
         manifest: IndexManifest,
-        descriptor: BuildDescriptor,
+        request: BuildRequest,
     ) -> Self {
         Self {
             runtime,
             name,
             manifest,
-            descriptor,
+            request,
         }
     }
 
@@ -412,6 +411,24 @@ impl<B: Backend> BulkBuildJob<B> {
         self.manifest.logical_index_id()
     }
 
+    /// The validated Index Configuration bound to this reservation.
+    #[must_use]
+    pub fn config(&self) -> &IndexConfig {
+        self.manifest.config()
+    }
+
+    /// Caller-supplied opaque idempotency identity bound to this reservation.
+    #[must_use]
+    pub const fn request_id(&self) -> [u8; 32] {
+        self.request.request_id()
+    }
+
+    /// Exact number of Vector Records that must be published by this build.
+    #[must_use]
+    pub const fn expected_items(&self) -> u64 {
+        self.request.expected_items()
+    }
+
     /// Immutable index identity, configuration, and persisted construction seed.
     /// The lifecycle here is the handle's opening snapshot; use `status` for
     /// current lifecycle. Reading it confers no backend write authority.
@@ -419,13 +436,6 @@ impl<B: Backend> BulkBuildJob<B> {
     #[must_use]
     pub fn index_manifest(&self) -> &IndexManifest {
         &self.manifest
-    }
-
-    /// Immutable input locator, checksum, and construction parameters.
-    #[cfg(any(test, feature = "test-support"))]
-    #[must_use]
-    pub fn descriptor(&self) -> &BuildDescriptor {
-        &self.descriptor
     }
 
     fn retry_policy(&self) -> lifecycle::RetryPolicy {
@@ -457,6 +467,7 @@ impl<B: Backend> BulkBuildJob<B> {
     /// Reads status with explicit cancellation and deadline control.
     pub async fn status_with_control(&self, options: OperationOptions) -> Result<BulkBuildStatus> {
         let retry = self.retry_policy();
+        let request = self.request;
         self.runtime
             .inner
             .run_borrowed_read_inline(
@@ -464,51 +475,81 @@ impl<B: Backend> BulkBuildJob<B> {
                 Some(self.logical_index_id()),
                 options,
                 async |backend, opts| {
-                    lifecycle::build_status(backend, opts, &self.manifest, &self.descriptor, retry)
-                        .await
+                    lifecycle::build_status(backend, opts, &self.manifest, request, retry).await
                 },
             )
             .await
     }
 
-    /// Runs every stage primitive locally (the local driver) through atomic publication.
+    /// Runs the local driver over a finite, immutable, re-iterable record source through
+    /// atomic publication.
+    ///
     /// A retry after an unknown commit or a publication by another caller returns the
-    /// `Active` index; otherwise it rebuilds in a new epoch.
-    pub async fn complete(&self, options: BulkWorkerOptions) -> Result<super::Index<B>> {
-        self.complete_with_control(options, OperationOptions::default())
-            .await
+    /// `Active` index without re-reading `source`; otherwise it rebuilds in a new epoch.
+    pub async fn complete<F, I>(
+        &self,
+        source: F,
+        build_options: BulkBuildOptions,
+        worker_options: BulkWorkerOptions,
+    ) -> Result<super::Index<B>>
+    where
+        F: Fn() -> I + Send + Sync + 'static,
+        I: Iterator<Item = Result<Record>>,
+    {
+        self.complete_with_control(
+            source,
+            build_options,
+            worker_options,
+            OperationOptions::default(),
+        )
+        .await
     }
 
     /// Completes the build under one cancellation, deadline, and admission scope.
-    pub async fn complete_with_control(
+    pub async fn complete_with_control<F, I>(
         &self,
-        options: BulkWorkerOptions,
+        source: F,
+        build_options: BulkBuildOptions,
+        worker_options: BulkWorkerOptions,
         control: OperationOptions,
-    ) -> Result<super::Index<B>> {
-        self.complete_with_report(options, control)
+    ) -> Result<super::Index<B>>
+    where
+        F: Fn() -> I + Send + Sync + 'static,
+        I: Iterator<Item = Result<Record>>,
+    {
+        self.complete_with_report(source, build_options, worker_options, control)
             .await
             .map(|(index, _)| index)
     }
 
     /// Completes the build and reports per-stage timings and resource metrics.
-    pub async fn complete_with_report(
+    pub async fn complete_with_report<F, I>(
         &self,
-        options: BulkWorkerOptions,
+        source: F,
+        build_options: BulkBuildOptions,
+        worker_options: BulkWorkerOptions,
         control: OperationOptions,
-    ) -> Result<(super::Index<B>, BulkBuildReport)> {
+    ) -> Result<(super::Index<B>, BulkBuildReport)>
+    where
+        F: Fn() -> I + Send + Sync + 'static,
+        I: Iterator<Item = Result<Record>>,
+    {
         let (control, _drop_guard) = crate::runtime::compute::drop_guarded_options(&control);
-        let (manifest, descriptor, retry) = (
-            self.manifest.clone(),
-            self.descriptor.clone(),
-            self.retry_policy(),
-        );
+        let (manifest, request, retry) = (self.manifest.clone(), self.request, self.retry_policy());
+        let source = Arc::new(source);
         let (active, report) = self
             .run_op(
                 Operation::RunBulkBuild,
                 control,
                 move |mut ctx| async move {
                     crate::runtime::bulk_worker::complete(
-                        &mut ctx, manifest, descriptor, options, retry,
+                        &mut ctx,
+                        manifest,
+                        request,
+                        source,
+                        build_options,
+                        worker_options,
+                        retry,
                     )
                     .await
                 },
@@ -526,7 +567,7 @@ impl<B: Backend> BulkBuildJob<B> {
         T: Send + 'static,
         F: FnOnce(
                 &IndexManifest,
-                &BuildDescriptor,
+                BuildRequest,
                 HardLimits,
                 &(dyn Fn() -> Result<()> + Sync),
             ) -> Result<T>
@@ -535,11 +576,11 @@ impl<B: Backend> BulkBuildJob<B> {
     {
         let (control, _drop_guard) =
             crate::runtime::compute::drop_guarded_options(&OperationOptions::default());
-        let (manifest, descriptor) = (self.manifest.clone(), self.descriptor.clone());
+        let (manifest, request) = (self.manifest.clone(), self.request);
         self.run_op(Operation::RunBulkBuild, control, move |ctx| async move {
             let limits = ctx.backend_ref().hard_limits();
             ctx.compute(move |opts| {
-                work(&manifest, &descriptor, limits, &|| {
+                work(&manifest, request, limits, &|| {
                     crate::runtime::check_control(opts)
                 })
             })
@@ -548,27 +589,34 @@ impl<B: Backend> BulkBuildJob<B> {
         .await
     }
 
-    /// Samples `input` and builds the deterministic Build Plan, pinning
-    /// `options.memory_bytes`. Pure: writes nothing.
+    /// Builds the deterministic Build Plan from a caller-provided sample of source records,
+    /// pinning `scatter_units`, `build_options`, and `worker_options.memory_bytes`. Pure:
+    /// writes nothing.
     ///
-    /// # Errors
-    /// `InvalidArgument` when `input` is not this reservation's snapshot.
-    pub async fn plan(
+    /// `scatter_units` must be `0` when `expected_items == 0`, and `1..=1_000_000` otherwise.
+    pub async fn plan_from_sample<I>(
         &self,
-        input: &InputSnapshot,
-        options: &BulkWorkerOptions,
-    ) -> Result<BuildPlan> {
-        options.validate()?;
-        let (input, memory, parallelism) = (
-            input.clone(),
-            options.memory_bytes,
-            options.parallelism.max(1),
+        sample: I,
+        scatter_units: u32,
+        build_options: BulkBuildOptions,
+        worker_options: &BulkWorkerOptions,
+    ) -> Result<BuildPlan>
+    where
+        I: IntoIterator<Item = Result<Record>> + Send + 'static,
+    {
+        build_options.validate()?;
+        worker_options.validate()?;
+        let (memory, parallelism) = (
+            worker_options.memory_bytes,
+            worker_options.parallelism.max(1),
         );
-        self.run_pure(move |manifest, descriptor, _, check| {
-            crate::runtime::bulk_worker::bulk_primitives::build_plan(
-                &input,
+        self.run_pure(move |manifest, request, _, check| {
+            crate::runtime::bulk_worker::bulk_primitives::plan_from_sample(
                 manifest,
-                descriptor,
+                request.expected_items(),
+                sample,
+                scatter_units,
+                build_options,
                 memory,
                 parallelism,
                 check,
@@ -577,22 +625,25 @@ impl<B: Backend> BulkBuildJob<B> {
         .await
     }
 
-    /// Scatters scatter unit `scatter_unit` into `ScatterRows`, `ScatterIds`, and one
-    /// `ScatterSummary` artifact. Pure: writes nothing.
-    pub async fn scatter(
+    /// Scatters one split (`scatter_unit`) of source records into `ScatterRows` artifacts and
+    /// one `ScatterSummary` artifact. Pure: writes nothing.
+    pub async fn scatter_records<I>(
         &self,
         plan: &BuildPlan,
-        input: &InputSnapshot,
         scatter_unit: u32,
-    ) -> Result<Vec<StageArtifact>> {
-        let (plan, input) = (plan.clone(), input.clone());
-        self.run_pure(move |manifest, descriptor, limits, check| {
-            crate::runtime::bulk_worker::bulk_primitives::scatter(
+        records: I,
+    ) -> Result<Vec<StageArtifact>>
+    where
+        I: IntoIterator<Item = Result<Record>> + Send + 'static,
+    {
+        let plan = plan.clone();
+        self.run_pure(move |manifest, request, limits, check| {
+            crate::runtime::bulk_worker::bulk_primitives::scatter_records(
                 manifest,
-                descriptor,
+                request.expected_items(),
                 &plan,
-                &input,
                 scatter_unit,
+                records,
                 limits,
                 check,
             )
@@ -608,8 +659,8 @@ impl<B: Backend> BulkBuildJob<B> {
         summaries: Vec<StageArtifact>,
     ) -> Result<StageArtifact> {
         let plan = plan.clone();
-        self.run_pure(move |manifest, descriptor, _, _| {
-            plan.bind(manifest, descriptor)?;
+        self.run_pure(move |manifest, request, _, _| {
+            plan.bind(manifest, request.expected_items())?;
             crate::runtime::bulk_worker::bulk_primitives::merge_summaries(&plan, &summaries)
         })
         .await
@@ -623,10 +674,10 @@ impl<B: Backend> BulkBuildJob<B> {
         scatter_summaries: Vec<StageArtifact>,
     ) -> Result<ShardMap> {
         let plan = plan.clone();
-        self.run_pure(move |manifest, descriptor, _, _| {
+        self.run_pure(move |manifest, request, _, _| {
             crate::runtime::bulk_worker::bulk_primitives::shard_map(
                 manifest,
-                descriptor,
+                request.expected_items(),
                 &plan,
                 &scatter_summaries,
             )
@@ -643,9 +694,9 @@ impl<B: Backend> BulkBuildJob<B> {
     pub async fn claim(&self, shard_map: &ShardMap) -> Result<WriterGrant> {
         let (control, _drop_guard) =
             crate::runtime::compute::drop_guarded_options(&OperationOptions::default());
-        let (manifest, descriptor, retry, shard_map) = (
+        let (manifest, request, retry, shard_map) = (
             self.manifest.clone(),
-            self.descriptor.clone(),
+            self.request,
             self.retry_policy(),
             shard_map.clone(),
         );
@@ -654,42 +705,33 @@ impl<B: Backend> BulkBuildJob<B> {
             control,
             move |mut ctx| async move {
                 let mut bulk = crate::runtime::bulk_worker::BulkContext::new(&mut ctx, retry);
-                crate::runtime::bulk_worker::claim_epoch(
-                    &mut bulk,
-                    &manifest,
-                    &descriptor,
-                    &shard_map,
-                )
-                .await
-                .map(WriterGrant::from)
+                crate::runtime::bulk_worker::claim_epoch(&mut bulk, &manifest, request, &shard_map)
+                    .await
+                    .map(WriterGrant::from)
             },
         )
         .await
     }
 
-    /// Runs Build Unit `unit` under `grant` and returns its receipt and derived artifacts.
+    /// Runs one `EmitShard` (Wave 0) or `EmitTreeTop` (Wave 1) Build Unit under `grant` and
+    /// returns its receipt and derived artifacts.
     ///
     /// Every attempt of one unit under one epoch writes identical bytes and returns an
     /// identical receipt, so retries and speculative duplicates are safe. Missing, foreign,
-    /// or misrouted inputs fail with `InvalidArgument` before any write.
+    /// or misrouted inputs (or passing an `EmitRecords` unit; use [`emit_records`](Self::emit_records))
+    /// fail with `InvalidArgument` before any write.
     pub async fn run_unit(
         &self,
         grant: &WriterGrant,
         shard_map: &ShardMap,
         unit: u32,
         inputs: Vec<StageArtifact>,
-        input: &InputSnapshot,
         options: &BulkWorkerOptions,
     ) -> Result<UnitOutput> {
         let (control, _drop_guard) =
             crate::runtime::compute::drop_guarded_options(&OperationOptions::default());
-        let (manifest, descriptor, retry) = (
-            self.manifest.clone(),
-            self.descriptor.clone(),
-            self.retry_policy(),
-        );
-        let (grant, shard_map, input, options) =
-            (*grant, shard_map.clone(), input.clone(), options.clone());
+        let (manifest, retry) = (self.manifest.clone(), self.retry_policy());
+        let (grant, shard_map, options) = (*grant, shard_map.clone(), options.clone());
         let (receipt, artifacts) = self
             .run_op(
                 Operation::RunBulkBuild,
@@ -697,21 +739,49 @@ impl<B: Backend> BulkBuildJob<B> {
                 move |mut ctx| async move {
                     let mut bulk = crate::runtime::bulk_worker::BulkContext::new(&mut ctx, retry);
                     crate::runtime::bulk_worker::bulk_primitives::run_unit(
-                        &mut bulk,
-                        &manifest,
-                        &descriptor,
-                        grant,
-                        shard_map,
-                        unit,
-                        inputs,
-                        input,
-                        &options,
+                        &mut bulk, &manifest, grant, shard_map, unit, inputs, &options,
                     )
                     .await
                 },
             )
             .await?;
         Ok(UnitOutput { receipt, artifacts })
+    }
+
+    /// Runs one Wave 1 `EmitRecords` Build Unit under `grant`, joining its `ShardLocations`
+    /// artifacts against `records` streamed in strictly ascending Record-ID order.
+    ///
+    /// Partition source records by [`ShardMap::id_bucket`] and sort each bucket ascending by
+    /// `Record::id()` before invoking this primitive. Duplicate Record IDs fail with
+    /// `RecordAlreadyExists` before any bucket KV is committed.
+    pub async fn emit_records<I>(
+        &self,
+        grant: &WriterGrant,
+        shard_map: &ShardMap,
+        unit: u32,
+        locations: Vec<StageArtifact>,
+        records: I,
+        options: &BulkWorkerOptions,
+    ) -> Result<UnitReceipt>
+    where
+        I: IntoIterator<Item = Result<Record>> + Send + 'static,
+    {
+        let (control, _drop_guard) =
+            crate::runtime::compute::drop_guarded_options(&OperationOptions::default());
+        let (manifest, retry) = (self.manifest.clone(), self.retry_policy());
+        let (grant, shard_map, options) = (*grant, shard_map.clone(), options.clone());
+        self.run_op(
+            Operation::RunBulkBuild,
+            control,
+            move |mut ctx| async move {
+                let mut bulk = crate::runtime::bulk_worker::BulkContext::new(&mut ctx, retry);
+                crate::runtime::bulk_worker::bulk_primitives::emit_records(
+                    &mut bulk, &manifest, grant, shard_map, unit, locations, records, &options,
+                )
+                .await
+            },
+        )
+        .await
     }
 
     /// Verifies the claimed epoch's complete receipt set and atomically publishes the index.
@@ -724,11 +794,7 @@ impl<B: Backend> BulkBuildJob<B> {
     pub async fn publish(&self, receipts: Vec<UnitReceipt>) -> Result<super::Index<B>> {
         let (control, _drop_guard) =
             crate::runtime::compute::drop_guarded_options(&OperationOptions::default());
-        let (manifest, descriptor, retry) = (
-            self.manifest.clone(),
-            self.descriptor.clone(),
-            self.retry_policy(),
-        );
+        let (manifest, request, retry) = (self.manifest.clone(), self.request, self.retry_policy());
         let active = self
             .run_op(
                 Operation::PublishBulkBuild,
@@ -736,10 +802,7 @@ impl<B: Backend> BulkBuildJob<B> {
                 move |mut ctx| async move {
                     let mut bulk = crate::runtime::bulk_worker::BulkContext::new(&mut ctx, retry);
                     crate::runtime::bulk_publish::publish_receipts(
-                        &mut bulk,
-                        &manifest,
-                        &descriptor,
-                        receipts,
+                        &mut bulk, &manifest, request, receipts,
                     )
                     .await
                     .map(|(active, _)| active)
@@ -751,8 +814,8 @@ impl<B: Backend> BulkBuildJob<B> {
 
     /// Removes an unpublished reservation and its backend data idempotently.
     ///
-    /// Caller-owned input files are retained. A published index cannot be
-    /// aborted; use the normal Runtime drop operation to remove it explicitly.
+    /// A published index cannot be aborted; use the normal Runtime drop operation to remove
+    /// it explicitly.
     pub async fn abort(&self) -> Result<()> {
         self.abort_with_control(OperationOptions::default()).await
     }
@@ -784,7 +847,7 @@ impl<B: Backend> Clone for BulkBuildJob<B> {
             Arc::clone(&self.runtime),
             self.name.clone(),
             self.manifest.clone(),
-            self.descriptor.clone(),
+            self.request,
         )
     }
 }

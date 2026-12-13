@@ -10,8 +10,8 @@
 //!   [`Index`](api::Index) / [`BulkBuildJob`](api::BulkBuildJob) handles.
 //! - [`runtime`]: process-local [`Runtime`](runtime::Runtime) admission,
 //!   lifecycle, maintenance scheduling, and orderly shutdown.
-//! - [`bulk`]: caller-owned segmented [`InputSnapshot`](bulk::InputSnapshot)
-//!   capture and Bulk Build verification helpers.
+//! - [`bulk`]: deterministic Bulk Build stage artifacts, plans, Shard Maps,
+//!   writer grants, and unit receipts.
 //! - [`storage`]: the backend-neutral transactional KV seam
 //!   ([`storage::backend`], [`storage::TransactionSize`], and
 //!   [`storage::keys::KeyRange`]) implemented by storage adapters.

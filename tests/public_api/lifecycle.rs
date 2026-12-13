@@ -607,18 +607,7 @@ fn bulk_options() -> ktann::api::BulkBuildOptions {
         .unwrap()
 }
 
-/// Owns the source directory for as long as its artifact is used.
-fn bulk_source() -> (tempfile::TempDir, ktann::bulk::InputSnapshot) {
-    let directory = tempfile::tempdir().unwrap();
-    let input = ktann::bulk::InputSnapshot::create(
-        &directory.path().join("source"),
-        config(),
-        1024 * 1024,
-        std::iter::empty(),
-    )
-    .unwrap();
-    (directory, input)
-}
+const REQUEST_ID: [u8; 32] = [0x42; 32];
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn bulk_reservation_reopens_blocks_serving_and_never_retargets_abort() {
@@ -626,13 +615,13 @@ async fn bulk_reservation_reopens_blocks_serving_and_never_retargets_abort() {
     {
         let shared = backend(durable_config());
         let runtime = make_runtime(shared.clone());
-        let (source, input) = bulk_source();
-        let options = bulk_options();
         let job = runtime
-            .start_bulk_build("bulk", &input, options)
+            .start_bulk_build("bulk", config(), 0, REQUEST_ID)
             .await
             .unwrap();
         assert_eq!(job.status().await.unwrap(), BulkBuildStatus::Building);
+        assert_eq!(job.expected_items(), 0);
+        assert_eq!(job.request_id(), REQUEST_ID);
         assert_eq!(
             runtime.open_index("bulk").await.unwrap_err().kind(),
             ErrorKind::IndexBuilding
@@ -646,16 +635,21 @@ async fn bulk_reservation_reopens_blocks_serving_and_never_retargets_abort() {
             ErrorKind::IndexBuilding
         );
         let repeated = runtime
-            .start_bulk_build("bulk", &input, options)
+            .start_bulk_build("bulk", config(), 0, REQUEST_ID)
             .await
             .unwrap();
         assert_eq!(job.logical_index_id(), repeated.logical_index_id());
-        let other = options
-            .with_sample_items(options.sample_items() + 1)
-            .unwrap();
         assert_eq!(
             runtime
-                .start_bulk_build("bulk", &input, other)
+                .start_bulk_build("bulk", config(), 0, [0x99; 32])
+                .await
+                .unwrap_err()
+                .kind(),
+            ErrorKind::IndexAlreadyExists
+        );
+        assert_eq!(
+            runtime
+                .start_bulk_build("bulk", config(), 1, REQUEST_ID)
                 .await
                 .unwrap_err()
                 .kind(),
@@ -665,12 +659,11 @@ async fn bulk_reservation_reopens_blocks_serving_and_never_retargets_abort() {
         let reopened_runtime = make_runtime(shared.clone());
         let reopened = reopened_runtime.open_bulk_build("bulk").await.unwrap();
         assert_eq!(job.logical_index_id(), reopened.logical_index_id());
-        assert_eq!(reopened.descriptor().input(), input.manifest());
+        assert_eq!(reopened.request_id(), REQUEST_ID);
+        assert_eq!(reopened.expected_items(), 0);
         reopened.abort().await.unwrap();
         assert_drop_complete(&shared, &name("bulk")).await;
         assert_eq!(reopened.status().await.unwrap(), BulkBuildStatus::Aborted);
-        assert!(source.path().join("source/manifest.bin").exists());
-        assert!(source.path().join("source/segments.bin").exists());
         let replacement = reopened_runtime
             .create_index("bulk", config())
             .await
@@ -699,7 +692,6 @@ async fn bulk_reservation_commit_recovery_and_validation_are_atomic() {
     ] {
         let shared = backend(durable_config());
         let runtime = make_runtime(shared.clone());
-        let (_source, input) = bulk_source();
         let options = bulk_options();
         assert_eq!(
             options.with_sample_items(1).unwrap_err().kind(),
@@ -711,7 +703,9 @@ async fn bulk_reservation_commit_recovery_and_validation_are_atomic() {
         );
         assert_eq!(read_allocator(&shared).await, 0);
         shared.set_fault_plan(vec![fault]).unwrap();
-        let started = runtime.start_bulk_build("bulk", &input, options).await;
+        let started = runtime
+            .start_bulk_build("bulk", config(), 0, REQUEST_ID)
+            .await;
         if matches!(fault, CommitFault::UnknownNotApplied) {
             assert_eq!(started.unwrap_err().kind(), ErrorKind::CommitOutcomeUnknown);
             assert_eq!(read_allocator(&shared).await, 0);
@@ -722,10 +716,9 @@ async fn bulk_reservation_commit_recovery_and_validation_are_atomic() {
         } else {
             let job = started.unwrap();
             assert_eq!(job.logical_index_id(), id(1));
-            assert_eq!(
-                runtime.open_bulk_build("bulk").await.unwrap().descriptor(),
-                job.descriptor()
-            );
+            let opened = runtime.open_bulk_build("bulk").await.unwrap();
+            assert_eq!(opened.request_id(), job.request_id());
+            assert_eq!(opened.expected_items(), job.expected_items());
             shared
                 .set_fault_plan(vec![CommitFault::UnknownApplied])
                 .unwrap();
@@ -739,13 +732,12 @@ async fn bulk_reservation_commit_recovery_and_validation_are_atomic() {
 async fn bulk_controls_cancel_before_lifecycle_changes() {
     let shared = backend(durable_config());
     let runtime = make_runtime(shared.clone());
-    let (_source, input) = bulk_source();
     let cancelled = tokio_util::sync::CancellationToken::new();
     cancelled.cancel();
     let control = ktann::api::OperationOptions::default().with_cancellation(cancelled);
     assert_eq!(
         runtime
-            .start_bulk_build_with_control("bulk", &input, bulk_options(), control.clone())
+            .start_bulk_build_with_control("bulk", config(), 0, REQUEST_ID, control.clone())
             .await
             .unwrap_err()
             .kind(),
@@ -753,7 +745,7 @@ async fn bulk_controls_cancel_before_lifecycle_changes() {
     );
     assert_eq!(read_allocator(&shared).await, 0);
     let job = runtime
-        .start_bulk_build("bulk", &input, bulk_options())
+        .start_bulk_build("bulk", config(), 0, REQUEST_ID)
         .await
         .unwrap();
     assert_eq!(
@@ -921,9 +913,8 @@ async fn index_retains_helper_local_runtime() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn bulk_job_retains_runtime_and_explicit_shutdown_closes_all_handles() {
     let runtime = make_runtime(backend(durable_config()));
-    let (_source, input) = bulk_source();
     let job = runtime
-        .start_bulk_build("retained-bulk", &input, bulk_options())
+        .start_bulk_build("retained-bulk", config(), 0, REQUEST_ID)
         .await
         .unwrap();
     let reopened = runtime.open_bulk_build("retained-bulk").await.unwrap();
@@ -953,7 +944,7 @@ async fn bulk_job_retains_runtime_and_explicit_shutdown_closes_all_handles() {
 
     let runtime = make_runtime(backend(durable_config()));
     let job = runtime
-        .start_bulk_build("retained-bulk", &input, bulk_options())
+        .start_bulk_build("retained-bulk", config(), 0, REQUEST_ID)
         .await
         .unwrap();
     let reopened = runtime.open_bulk_build("retained-bulk").await.unwrap();

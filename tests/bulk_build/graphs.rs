@@ -1,6 +1,7 @@
 //! Writable graph publication, resource budget, and mutation tests through public entrypoints.
 
 use std::fs;
+use std::sync::Arc;
 
 use bytes::Bytes;
 use ktann::api::{
@@ -8,7 +9,6 @@ use ktann::api::{
     GetOptions, IndexConfig, LocalGraphConfig, Metric, Mutation, MutationOutcome, PartitionKey,
     Record, RoutingMode, SearchOptions, SearchRequest, UpsertResult, Value,
 };
-use ktann::bulk::InputSnapshot;
 use ktann::storage::backend::{Backend, ReadOps, ScanLimits};
 use ktann::storage::keys::{self, LogicalKey, TreeKey};
 use ktann_memory::MemoryBackend;
@@ -56,18 +56,12 @@ async fn graph_publication_preserves_membership_and_supports_mutations() {
         let runtime = runtime(backend.clone());
         let config =
             config(metric, true).with_local_graph(LocalGraphConfig::new(2, 8, [9; 32]).unwrap());
-        let input = InputSnapshot::create(
-            &dir.path().join("source"),
-            config,
-            1 << 20,
-            (0..count).map(|id| Ok(record(id))),
-        )
-        .unwrap();
-        let request = construction_options()
+        let records: Arc<Vec<Record>> = Arc::new((0..count).map(record).collect());
+        let build_opts = construction_options()
             .with_refinement_rounds(rounds)
             .unwrap();
         let job = runtime
-            .start_bulk_build("graph", &input, request)
+            .start_bulk_build("graph", config, count, [1; 32])
             .await
             .unwrap();
         assert_eq!(
@@ -75,10 +69,18 @@ async fn graph_publication_preserves_membership_and_supports_mutations() {
             ErrorKind::IndexBuilding
         );
         let options = worker(&dir);
-        job.complete(options.clone()).await.unwrap();
-        // A published index survives loss of the source and a repeated completion.
-        fs::remove_dir_all(dir.path().join("source")).unwrap();
-        let index = job.complete(options.clone()).await.unwrap();
+        job.complete(
+            super::common::record_stream(records),
+            build_opts,
+            options.clone(),
+        )
+        .await
+        .unwrap();
+        // Repeated completion after publication returns the Active index without re-reading source.
+        let index = job
+            .complete(std::iter::empty, build_opts, options.clone())
+            .await
+            .unwrap();
         assert_verified(&index, Some(count)).await;
         // All internal partitions here have <= 4 children (< GRAPH_MIN_NODES),
         // so zero GraphDescriptor or GraphChunk keys may be persisted.
@@ -181,7 +183,10 @@ async fn graph_publication_preserves_membership_and_supports_mutations() {
             index.logical_index_id()
         );
         assert_eq!(
-            job.complete(options).await.unwrap().logical_index_id(),
+            job.complete(std::iter::empty, build_opts, options)
+                .await
+                .unwrap()
+                .logical_index_id(),
             index.logical_index_id()
         );
         runtime.drop_index("graph").await.unwrap();
@@ -195,26 +200,17 @@ async fn graph_resource_failure_is_restartable_hidden_and_identity_bound() {
         let dir = tempfile::tempdir().unwrap();
         let runtime = runtime(MemoryBackend::new());
         let config = graph_bearing_config(Metric::L2);
-        let input = InputSnapshot::create(
-            &dir.path().join("source"),
-            config,
-            1 << 20,
-            (0..GRAPH_RECORDS).map(|id| Ok(record(id))),
-        )
-        .unwrap();
-        let request = construction_options()
+        let records: Arc<Vec<Record>> = Arc::new((0..GRAPH_RECORDS).map(record).collect());
+        let build_opts = construction_options()
             .with_refinement_rounds(if refinement { 2 } else { 0 })
             .unwrap();
         let job = runtime
-            .start_bulk_build("graph", &input, request)
+            .start_bulk_build("graph", config.clone(), GRAPH_RECORDS, [1; 32])
             .await
-            .unwrap();
-        let different = request
-            .with_refinement_rounds(if refinement { 0 } else { 2 })
             .unwrap();
         assert!(
             runtime
-                .start_bulk_build("graph", &input, different)
+                .start_bulk_build("graph", config, GRAPH_RECORDS, [2; 32])
                 .await
                 .is_err()
         );
@@ -223,8 +219,16 @@ async fn graph_resource_failure_is_restartable_hidden_and_identity_bound() {
         } else {
             worker(&dir).with_graph_memory_bytes(1).unwrap()
         };
+        let r1 = Arc::clone(&records);
         assert_eq!(
-            job.complete(options.clone()).await.unwrap_err().kind(),
+            job.complete(
+                super::common::record_stream(r1),
+                build_opts,
+                options.clone(),
+            )
+            .await
+            .unwrap_err()
+            .kind(),
             ErrorKind::LimitExceeded
         );
         // Worker resource limits are returned, not persisted: another worker may succeed.
@@ -234,7 +238,10 @@ async fn graph_resource_failure_is_restartable_hidden_and_identity_bound() {
             ErrorKind::IndexBuilding
         );
         assert_eq!(
-            job.complete(options).await.unwrap_err().kind(),
+            job.complete(super::common::record_stream(records), build_opts, options,)
+                .await
+                .unwrap_err()
+                .kind(),
             ErrorKind::LimitExceeded
         );
         job.abort().await.unwrap();
@@ -247,7 +254,7 @@ async fn high_parallelism_single_tree_graph_build_uses_full_worker_budget() {
     let dir = tempfile::tempdir().unwrap();
     let backend = MemoryBackend::new();
     let runtime = runtime(backend.clone());
-    // Single unkeyed 32D tree spanning two segments and two ID buckets (`16,500 > 16,384`)
+    // Single unkeyed 32D tree spanning multiple chunks and two ID buckets (`16,500 > 16,384`)
     // with `>= GRAPH_MIN_NODES` leaves under one root internal node. Under
     // static `graph_memory_bytes / (tree_conc * graph_threads)` subdivision with
     // `parallelism = 16`, a `2 MiB` ceiling collapsed to `128 KiB`/thread and failed with
@@ -263,34 +270,29 @@ async fn high_parallelism_single_tree_graph_build_uses_full_worker_budget() {
         .with_local_graph(LocalGraphConfig::new(16, 16, [7; 32]).unwrap());
     let count: u64 = 16_500;
     let mut vec_buf = vec![0.0_f32; dim];
-    let input = InputSnapshot::create(
-        &dir.path().join("source"),
-        config,
-        1 << 30,
-        (0..count).map(|id| {
-            let bucket = (id as usize) % dim;
-            vec_buf.fill(0.01);
-            vec_buf[bucket] = 1.0 + ((id / dim as u64) as f32) * 0.001;
-            Ok(Record::new(
-                Bytes::from(format!("r{id:08}")),
-                vec_buf.clone(),
-                Vec::new(),
-            )
-            .unwrap())
-        }),
-    )
-    .unwrap();
-    let job = runtime
-        .start_bulk_build(
-            "single_tree_graph_budget",
-            &input,
-            BulkBuildOptions::new()
-                .with_sample_items(1024)
+    let records: Arc<Vec<Record>> = Arc::new(
+        (0..count)
+            .map(|id| {
+                let bucket = (id as usize) % dim;
+                vec_buf.fill(0.01);
+                vec_buf[bucket] = 1.0 + ((id / dim as u64) as f32) * 0.001;
+                Record::new(
+                    Bytes::from(format!("r{id:08}")),
+                    vec_buf.clone(),
+                    Vec::new(),
+                )
                 .unwrap()
-                .with_refinement_rounds(0)
-                .unwrap(),
-        )
+            })
+            .collect(),
+    );
+    let job = runtime
+        .start_bulk_build("single_tree_graph_budget", config, count, [1; 32])
         .await
+        .unwrap();
+    let build_opts = BulkBuildOptions::new()
+        .with_sample_items(1024)
+        .unwrap()
+        .with_refinement_rounds(0)
         .unwrap();
     let options = worker(&dir)
         .with_parallelism(16)
@@ -299,7 +301,10 @@ async fn high_parallelism_single_tree_graph_build_uses_full_worker_budget() {
         .unwrap()
         .with_memory_bytes(512 * 1024 * 1024)
         .unwrap();
-    let index = job.complete(options).await.unwrap();
+    let index = job
+        .complete(super::common::record_stream(records), build_opts, options)
+        .await
+        .unwrap();
     assert_verified(&index, Some(count)).await;
     // Confirm the single root internal partition actually built and persisted a local graph.
     let tree = TreeKey::encode(&[], &[]).unwrap();

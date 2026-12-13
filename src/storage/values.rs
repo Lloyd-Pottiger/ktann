@@ -97,7 +97,7 @@ pub(crate) use authority::{
     child_code_digest_u128, child_entries_digest_u128, child_entry_digest_from_raw,
 };
 #[doc(inline)]
-pub use build::{BuildDescriptor, BuildState};
+pub use build::{BuildRequest, BuildState};
 pub(crate) use data::TypedScalarRef;
 #[cfg(test)]
 pub(crate) use data::canonical_f64;

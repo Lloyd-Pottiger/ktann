@@ -1,86 +1,63 @@
-//! Unified index-scoped Bulk Build request identity, claimed epoch, and bound Unit Plan.
+//! Index-scoped Bulk Build request identity, claimed epoch, and bound Shard Map digest.
 
 use std::fmt;
-use std::path::{Path, PathBuf};
 
-use crate::api::{BulkBuildOptions, Error, Result};
-use crate::bulk::{INPUT_MANIFEST_BYTES, InputManifest};
+use crate::api::{Error, Result};
 
 use super::corrupt;
 use super::wire::{Decoder, Encoder};
 
-const MAX_SOURCE_PATH_BYTES: usize = 4096;
-
-/// The immutable request identity that owns a reserved `Building` Logical Index.
+/// Immutable reservation identity of one `Building` Logical Index.
 ///
-/// Config and rotation parameters belong to the Index Manifest. This
-/// descriptor is embedded in [`BuildState`] so ordinary serving reads do not
-/// load source locators or construction options, and is deleted atomically on
-/// publication.
-#[derive(Clone, Eq, PartialEq)]
-pub struct BuildDescriptor {
-    source: PathBuf,
-    input: InputManifest,
-    options: BulkBuildOptions,
+/// Carries the caller-chosen idempotency token (`request_id`) and exact expected
+/// record count (`expected_items`). Config and rotation parameters belong to the
+/// Index Manifest; this request identity is embedded in [`BuildState`] and
+/// deleted atomically on publication.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub struct BuildRequest {
+    request_id: [u8; 32],
+    expected_items: u64,
 }
 
-impl BuildDescriptor {
-    /// Creates a bounded request descriptor with an absolute UTF-8 source path.
-    pub fn new(source: PathBuf, input: InputManifest, options: BulkBuildOptions) -> Result<Self> {
-        if !source.is_absolute()
-            || source
-                .to_str()
-                .is_none_or(|path| path.len() > MAX_SOURCE_PATH_BYTES || path.contains('\0'))
-        {
-            return Err(Error::invalid_argument());
+impl BuildRequest {
+    /// Creates an immutable Bulk Build request identity.
+    #[must_use]
+    pub const fn new(request_id: [u8; 32], expected_items: u64) -> Self {
+        Self {
+            request_id,
+            expected_items,
         }
-        options.validate()?;
-        Ok(Self {
-            source,
-            input,
-            options,
-        })
     }
 
-    /// Requested intra-shard leaf refinement rounds (`0..=5`), before serving emission.
+    /// Caller-supplied opaque idempotency identity for `start_bulk_build`.
     #[must_use]
-    pub const fn refinement_rounds(&self) -> u8 {
-        self.options.refinement_rounds
+    pub const fn request_id(&self) -> [u8; 32] {
+        self.request_id
     }
 
-    /// Absolute source snapshot directory; its contents must match `input`.
+    /// Exact number of Vector Records that must be published.
     #[must_use]
-    pub fn source(&self) -> &Path {
-        &self.source
-    }
-
-    /// Expected immutable source identity.
-    #[must_use]
-    pub const fn input(&self) -> &InputManifest {
-        &self.input
-    }
-
-    /// Deterministic construction and refinement semantics.
-    #[must_use]
-    pub const fn options(&self) -> BulkBuildOptions {
-        self.options
+    pub const fn expected_items(&self) -> u64 {
+        self.expected_items
     }
 }
 
-impl fmt::Debug for BuildDescriptor {
+impl fmt::Debug for BuildRequest {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("BuildDescriptor([REDACTED])")
+        f.debug_struct("BuildRequest")
+            .field("expected_items", &self.expected_items)
+            .finish_non_exhaustive()
     }
 }
 
 /// Authoritative index-scoped state of one `Building` Logical Index (`0x05`).
 ///
-/// Combines the immutable [`BuildDescriptor`] with the monotonic claimed epoch (`0` while
-/// unclaimed, `>= 1` once claimed under `get_for_update`) and the bound Shard Map digest and
-/// unit count. Deleted atomically when the Index Manifest transitions to `Active`.
+/// Combines the immutable [`BuildRequest`] with the monotonic claimed epoch (`0` while
+/// unclaimed, `>= 1` once claimed under `get_for_update`) and the bound Shard Map digest
+/// and unit count. Deleted atomically when the Index Manifest transitions to `Active`.
 #[derive(Clone, Eq, PartialEq)]
 pub struct BuildState {
-    pub(crate) descriptor: BuildDescriptor,
+    pub(crate) request: BuildRequest,
     /// `0` when freshly reserved (unclaimed); `>= 1` once a driver claims an epoch.
     pub(crate) epoch: u64,
     /// SHA-256 of the Shard Map the epoch is bound to; `[0; 32]` while reserved.
@@ -92,19 +69,19 @@ pub struct BuildState {
 impl BuildState {
     /// Creates the initial reserved (unclaimed) state for a newly reserved `Building` index.
     #[must_use]
-    pub fn reserved(descriptor: BuildDescriptor) -> Self {
+    pub const fn reserved(request: BuildRequest) -> Self {
         Self {
-            descriptor,
+            request,
             epoch: 0,
             shard_map: [0; 32],
             units: 0,
         }
     }
 
-    /// Immutable request descriptor embedded in this build state.
+    /// Immutable request identity embedded in this build state.
     #[must_use]
-    pub const fn descriptor(&self) -> &BuildDescriptor {
-        &self.descriptor
+    pub const fn request(&self) -> BuildRequest {
+        self.request
     }
 
     pub(crate) fn validate(&self) -> Result<()> {
@@ -122,6 +99,7 @@ impl BuildState {
 impl fmt::Debug for BuildState {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("BuildState")
+            .field("expected_items", &self.request.expected_items)
             .field("epoch", &self.epoch)
             .field("units", &self.units)
             .finish_non_exhaustive()
@@ -130,15 +108,8 @@ impl fmt::Debug for BuildState {
 
 pub(super) fn encode(encoder: &mut Encoder, state: &BuildState) -> Result<()> {
     state.validate()?;
-    let desc = &state.descriptor;
-    encoder.sized_bytes(
-        desc.source.to_str().expect("validated UTF-8").as_bytes(),
-        MAX_SOURCE_PATH_BYTES,
-    )?;
-    encoder.sized_bytes(&desc.input.encode(), INPUT_MANIFEST_BYTES)?;
-    encoder.u64(desc.options.sample_items as u64);
-    encoder.u8(desc.options.refinement_rounds);
-
+    encoder.bytes(&state.request.request_id);
+    encoder.u64(state.request.expected_items);
     encoder.u64(state.epoch);
     encoder.bytes(&state.shard_map);
     encoder.u32(state.units);
@@ -146,26 +117,13 @@ pub(super) fn encode(encoder: &mut Encoder, state: &BuildState) -> Result<()> {
 }
 
 pub(super) fn decode(decoder: &mut Decoder) -> Result<BuildState> {
-    let path = decoder.sized_bytes(MAX_SOURCE_PATH_BYTES)?;
-    let source = PathBuf::from(std::str::from_utf8(&path).map_err(|_| corrupt())?);
-    let input = InputManifest::decode(&decoder.sized_bytes(INPUT_MANIFEST_BYTES)?)?;
-    let sample_items = usize::try_from(decoder.u64()?).map_err(|_| corrupt())?;
-    let refinement_rounds = decoder.u8()?;
-    let descriptor = BuildDescriptor::new(
-        source,
-        input,
-        BulkBuildOptions {
-            sample_items,
-            refinement_rounds,
-        },
-    )
-    .map_err(|_| corrupt())?;
-
+    let request_id = decoder.array()?;
+    let expected_items = decoder.u64()?;
     let epoch = decoder.u64()?;
     let shard_map = decoder.array()?;
     let units = decoder.u32()?;
     let value = BuildState {
-        descriptor,
+        request: BuildRequest::new(request_id, expected_items),
         epoch,
         shard_map,
         units,

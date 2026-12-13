@@ -7,9 +7,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use bytes::Bytes;
 use ktann::api::{
     BulkBuildStatus, BulkWorkerOptions, ErrorKind, GetOptions, LocalGraphConfig, Metric, Mutation,
-    PayloadProjection, Result, RuntimeConfig, SearchRequest,
+    PayloadProjection, Record, Result, RuntimeConfig, SearchRequest,
 };
-use ktann::bulk::InputSnapshot;
 use ktann::runtime::Runtime;
 use ktann::storage::backend::{
     AdmissionBudget, Backend, HardLimits, ReadOps, ReadTxn, ScanLimits, ScanPage,
@@ -132,24 +131,24 @@ async fn build_publish_reopen_and_online_mutations_are_complete() {
         let dir = tempfile::tempdir().unwrap();
         let memory = MemoryBackend::new();
         let first = runtime(memory.clone());
-        let (job, input) = reservation(&first, &dir, count).await;
+        let (job, records) = reservation(&first, count).await;
         let opts = worker_options(&dir);
         // The driver crashes after every unit committed but before publication.
-        let receipts = load(&job, &input, &opts).await.unwrap();
+        let receipts = load(&job, Arc::clone(&records), construction_options(), &opts)
+            .await
+            .unwrap();
         let id = job.logical_index_id();
         assert_eq!(job.status().await.unwrap(), BulkBuildStatus::Building);
-        fs::rename(
-            dir.path().join("source"),
-            dir.path().join("relocated-source"),
-        )
-        .unwrap();
         first.shutdown().await.unwrap();
 
         let rt = runtime(memory.clone());
         let job = rt.open_bulk_build("bulk").await.unwrap();
         // Publication needs only the receipts, not the source.
         job.publish(receipts).await.unwrap();
-        let index = job.complete(opts.clone()).await.unwrap();
+        let index = job
+            .complete(std::iter::empty, construction_options(), opts.clone())
+            .await
+            .unwrap();
         assert_eq!(index.logical_index_id(), id);
         assert_eq!(
             index.config().local_graph(),
@@ -172,7 +171,6 @@ async fn build_publish_reopen_and_online_mutations_are_complete() {
             ErrorKind::InvalidArgument
         );
         assert_eq!(artifact_directories(opts.workspace().unwrap()), 0);
-        assert!(dir.path().join("relocated-source/manifest.bin").exists());
         assert_verified(&index, Some(count)).await;
 
         for n in 0..count {
@@ -227,12 +225,20 @@ async fn build_publish_reopen_and_online_mutations_are_complete() {
 async fn abort_during_worker_execution_fences_writes_and_reclaims_workspace() {
     let dir = tempfile::tempdir().unwrap();
     let (_, gate, rt) = gated_runtime();
-    let (job, _) = reservation(&rt, &dir, 19).await;
+    let (job, records) = reservation(&rt, 19).await;
     let opts = worker_options(&dir).with_parallelism(1).unwrap();
     gate.arm(2);
     let worker = job.clone();
     let args = opts.clone();
-    let pending = tokio::spawn(async move { worker.complete(args).await });
+    let pending = tokio::spawn(async move {
+        worker
+            .complete(
+                super::common::record_stream(records),
+                construction_options(),
+                args,
+            )
+            .await
+    });
     gate.wait().await;
     job.abort().await.unwrap();
     assert_eq!(job.status().await.unwrap(), BulkBuildStatus::Aborted);
@@ -242,7 +248,6 @@ async fn abort_during_worker_execution_fences_writes_and_reclaims_workspace() {
         ErrorKind::IndexNotFound
     );
     assert_eq!(artifact_directories(opts.workspace().unwrap()), 0);
-    assert!(dir.path().join("source/manifest.bin").exists());
     rt.shutdown().await.unwrap();
 }
 
@@ -256,8 +261,10 @@ async fn unknown_outcomes_at_publication_are_idempotent() {
         let dir = tempfile::tempdir().unwrap();
         let memory = MemoryBackend::with_test_config(TestConfig::default());
         let rt = runtime(memory.clone());
-        let (job, input) = reservation(&rt, &dir, 19).await;
-        let receipts = load(&job, &input, &worker_options(&dir)).await.unwrap();
+        let (job, records) = reservation(&rt, 19).await;
+        let receipts = load(&job, records, construction_options(), &worker_options(&dir))
+            .await
+            .unwrap();
         memory.set_fault_plan(vec![fault]).unwrap();
         let index = job.publish(receipts).await.unwrap();
         assert_verified(&index, None).await;
@@ -270,9 +277,11 @@ async fn unknown_outcomes_at_publication_are_idempotent() {
 async fn abort_wins_against_a_prepared_publication_transaction() {
     let dir = tempfile::tempdir().unwrap();
     let (_, gate, rt) = gated_runtime();
-    let (job, input) = reservation(&rt, &dir, 19).await;
+    let (job, records) = reservation(&rt, 19).await;
     let opts = worker_options(&dir);
-    let receipts = load(&job, &input, &opts).await.unwrap();
+    let receipts = load(&job, records, construction_options(), &opts)
+        .await
+        .unwrap();
     gate.arm(1); // hold the activation commit
     let publisher = job.clone();
     let pending = tokio::spawn(async move { publisher.publish(receipts).await });
@@ -291,14 +300,21 @@ async fn abort_wins_against_a_prepared_publication_transaction() {
 async fn preparation_failure_is_not_persisted_and_removes_spill_scratch() {
     let dir = tempfile::tempdir().unwrap();
     let rt = runtime(MemoryBackend::new());
-    let (job, _) = reservation(&rt, &dir, 19).await;
+    let (job, records) = reservation(&rt, 19).await;
     let opts = worker_options(&dir)
         .with_memory_bytes(8 * 1024)
         .unwrap()
         .with_scratch_bytes(100)
         .unwrap();
     assert_eq!(
-        job.complete(opts.clone()).await.unwrap_err().kind(),
+        job.complete(
+            super::common::record_stream(records),
+            construction_options(),
+            opts.clone(),
+        )
+        .await
+        .unwrap_err()
+        .kind(),
         ErrorKind::LimitExceeded
     );
     // A pure-stage failure is returned to the driver; nothing was claimed or written.
@@ -317,7 +333,6 @@ async fn preparation_failure_is_not_persisted_and_removes_spill_scratch() {
     );
     assert_eq!(artifact_directories(opts.workspace().unwrap()), 0);
     job.abort().await.unwrap();
-    assert!(dir.path().join("source/manifest.bin").exists());
     rt.shutdown().await.unwrap();
 }
 
@@ -325,8 +340,10 @@ async fn preparation_failure_is_not_persisted_and_removes_spill_scratch() {
 async fn concurrent_publishers_resolve_the_same_active_identity() {
     let dir = tempfile::tempdir().unwrap();
     let (_, gate, rt) = gated_runtime();
-    let (job, input) = reservation(&rt, &dir, 19).await;
-    let receipts = load(&job, &input, &worker_options(&dir)).await.unwrap();
+    let (job, records) = reservation(&rt, 19).await;
+    let receipts = load(&job, records, construction_options(), &worker_options(&dir))
+        .await
+        .unwrap();
     gate.arm(1);
     let (other, other_receipts) = (job.clone(), receipts.clone());
     let pending = tokio::spawn(async move { other.publish(other_receipts).await });
@@ -344,13 +361,18 @@ async fn concurrent_publishers_resolve_the_same_active_identity() {
 async fn single_worker_takeover_fences_stale_writer_lanes() {
     let dir = tempfile::tempdir().unwrap();
     let (_, gate, rt) = gated_runtime();
-    let (job, input) = reservation(&rt, &dir, 19).await;
+    let (job, records) = reservation(&rt, 19).await;
     let opts = worker_options(&dir).with_parallelism(1).unwrap();
     gate.arm(2);
-    let (old, old_input, old_opts) = (job.clone(), input.clone(), opts.clone());
-    let pending = tokio::spawn(async move { load(&old, &old_input, &old_opts).await });
+    let (old, old_records, old_opts) = (job.clone(), Arc::clone(&records), opts.clone());
+    let pending =
+        tokio::spawn(
+            async move { load(&old, old_records, construction_options(), &old_opts).await },
+        );
     gate.wait().await;
-    let receipts = load(&job, &input, &opts).await.unwrap();
+    let receipts = load(&job, records, construction_options(), &opts)
+        .await
+        .unwrap();
     gate.release.notify_one();
     assert_eq!(
         pending.await.unwrap().unwrap_err().kind(),
@@ -365,15 +387,17 @@ async fn premature_publish_does_not_fail_an_in_progress_load() {
     for commit in [1, 2, 3] {
         let dir = tempfile::tempdir().unwrap();
         let (_, gate, rt) = gated_runtime();
-        let (job, input) = reservation(&rt, &dir, 19).await;
+        let (job, records) = reservation(&rt, 19).await;
         assert_eq!(
             job.publish(Vec::new()).await.unwrap_err().kind(),
             ErrorKind::BulkBuildBusy
         );
         let opts = worker_options(&dir).with_parallelism(1).unwrap();
         gate.arm(commit);
-        let (worker, worker_input) = (job.clone(), input.clone());
-        let pending = tokio::spawn(async move { load(&worker, &worker_input, &opts).await });
+        let (worker, worker_records) = (job.clone(), records);
+        let pending = tokio::spawn(async move {
+            load(&worker, worker_records, construction_options(), &opts).await
+        });
         gate.wait().await;
         // Before the claim commits nothing is claimed; afterwards the receipts are missing.
         assert_eq!(
@@ -396,21 +420,39 @@ async fn premature_publish_does_not_fail_an_in_progress_load() {
 async fn complete_resumes_after_concurrent_publication_and_reclaimed_paths() {
     let dir = tempfile::tempdir().unwrap();
     let (_, gate, rt) = gated_runtime();
-    let (job, _) = reservation(&rt, &dir, 73).await;
+    let (job, records) = reservation(&rt, 73).await;
     let options = worker_options(&dir).with_parallelism(1).unwrap();
     gate.arm(1);
-    let (worker, first_options) = (job.clone(), options.clone());
-    let pending = tokio::spawn(async move { worker.complete(first_options).await });
+    let (worker, first_options, first_records) =
+        (job.clone(), options.clone(), Arc::clone(&records));
+    let pending = tokio::spawn(async move {
+        worker
+            .complete(
+                super::common::record_stream(first_records),
+                construction_options(),
+                first_options,
+            )
+            .await
+    });
     gate.wait().await;
-    let first = job.complete(options.clone()).await.unwrap();
+    let first = job
+        .complete(
+            super::common::record_stream(records),
+            construction_options(),
+            options.clone(),
+        )
+        .await
+        .unwrap();
     gate.release.notify_one();
     assert_eq!(
         first.logical_index_id(),
         pending.await.unwrap().unwrap().logical_index_id()
     );
-    fs::remove_dir_all(dir.path().join("source")).unwrap();
     fs::remove_dir_all(options.workspace().unwrap()).unwrap();
-    let recovered = job.complete(options).await.unwrap();
+    let recovered = job
+        .complete(std::iter::empty, construction_options(), options)
+        .await
+        .unwrap();
     assert_eq!(recovered.logical_index_id(), first.logical_index_id());
     assert_verified(&recovered, Some(73)).await;
     rt.shutdown().await.unwrap();
@@ -420,20 +462,20 @@ async fn complete_resumes_after_concurrent_publication_and_reclaimed_paths() {
 async fn unkeyed_build_reports_real_stage_metrics_and_reuses_published_index() {
     let dir = tempfile::tempdir().unwrap();
     let rt = runtime(MemoryBackend::new());
-    let input = InputSnapshot::create(
-        &dir.path().join("source"),
-        config(Metric::Cosine, false),
-        4_000_000,
-        (0..73).rev().map(|id| Ok(record(id))),
-    )
-    .unwrap();
+    let records: Arc<Vec<Record>> = Arc::new((0..73).rev().map(record).collect());
     let job = rt
-        .start_bulk_build("bulk", &input, construction_options())
+        .start_bulk_build("bulk", config(Metric::Cosine, false), 73, [4; 32])
         .await
         .unwrap();
     let opts = worker_options(&dir);
+    let recs = Arc::clone(&records);
     let (index, report) = job
-        .complete_with_report(opts.clone(), Default::default())
+        .complete_with_report(
+            super::common::record_stream(recs),
+            construction_options(),
+            opts.clone(),
+            Default::default(),
+        )
         .await
         .unwrap();
     assert!(!report.ingest().is_zero() && !report.construct().is_zero());
@@ -443,7 +485,12 @@ async fn unkeyed_build_reports_real_stage_metrics_and_reuses_published_index() {
     assert_eq!(report.rotation_seed(), job.index_manifest().rotation_seed());
 
     let (_, reused) = job
-        .complete_with_report(opts, Default::default())
+        .complete_with_report(
+            std::iter::empty,
+            construction_options(),
+            opts,
+            Default::default(),
+        )
         .await
         .unwrap();
     assert!(reused.ingest().is_zero() && reused.construct().is_zero() && reused.emit().is_zero());
@@ -474,8 +521,15 @@ async fn publication_does_not_read_back_serving_data() {
         RuntimeConfig::default().with_maintenance(0, 1).unwrap(),
     )
     .unwrap();
-    let (job, _) = reservation(&rt, &dir, 73).await;
-    let index = job.complete(worker_options(&dir)).await.unwrap();
+    let (job, records) = reservation(&rt, 73).await;
+    let index = job
+        .complete(
+            super::common::record_stream(records),
+            construction_options(),
+            worker_options(&dir),
+        )
+        .await
+        .unwrap();
     assert_eq!(counters.serving_scans.load(Ordering::SeqCst), 0);
     assert_verified(&index, Some(73)).await;
     rt.shutdown().await.unwrap();
@@ -487,21 +541,20 @@ async fn publication_does_not_read_back_serving_data() {
 async fn memory_bounded_upper_tree_plans_level2_per_shard_group() {
     let dir = tempfile::tempdir().unwrap();
     let rt = runtime(MemoryBackend::new());
-    let input = InputSnapshot::create(
-        &dir.path().join("source"),
-        config(Metric::L2, false),
-        1 << 20,
-        (0..1_500).map(|id| Ok(record(id))),
-    )
-    .unwrap();
+    let records: Arc<Vec<Record>> = Arc::new((0..1_500).map(record).collect());
     let job = rt
-        .start_bulk_build("grouped", &input, construction_options())
+        .start_bulk_build("grouped", config(Metric::L2, false), 1_500, [5; 32])
         .await
         .unwrap();
     // 8 KiB allows ~26 resident leaf centroids per plan, far below this tree's leaves.
     let opts = worker_options(&dir).with_memory_bytes(8 * 1024).unwrap();
     let (index, report) = job
-        .complete_with_report(opts.clone(), Default::default())
+        .complete_with_report(
+            super::common::record_stream(records),
+            construction_options(),
+            opts.clone(),
+            Default::default(),
+        )
         .await
         .unwrap();
     assert!(!report.in_memory_mode());

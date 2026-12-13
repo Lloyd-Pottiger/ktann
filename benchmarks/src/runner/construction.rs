@@ -440,7 +440,6 @@ async fn prepare_bulk_index<B: Backend>(
     ),
     String,
 > {
-    use ktann::bulk::InputSnapshot;
     let experiment = spec
         .routing_experiment
         .as_ref()
@@ -451,21 +450,19 @@ async fn prepare_bulk_index<B: Backend>(
     let before = backend_counters.snapshot();
     let resources = ResourceSnapshot::capture()?;
     let started = Instant::now();
-    let source = InputSnapshot::create(
-        &root.path().join("input"),
-        config,
-        experiment.build_scratch_bytes,
+    let records: Arc<Vec<Record>> = Arc::new(
         dataset
             .ids
             .iter()
             .zip(&dataset.base)
-            .map(|(id, vector)| Record::new(id.clone(), Arc::clone(vector), vec![])),
-    )
-    .map_err(|e| error_at("capture bulk source", e))?;
+            .map(|(id, vector)| Record::new(id.clone(), Arc::clone(vector), vec![]))
+            .collect::<ktann::api::Result<Vec<_>>>()
+            .map_err(|e| error_at("capture bulk source", e))?,
+    );
     let capture_seconds = started.elapsed().as_secs_f64();
     let bulk_options = experiment.bulk_options(spec.refinement_rounds.map(|rounds| rounds as u8));
     let job = runtime
-        .start_bulk_build("benchmark", &source, bulk_options)
+        .start_bulk_build("benchmark", config, records.len() as u64, [0; 32])
         .await
         .map_err(|e| error_at("reserve bulk index", e))?;
     let workspace = root.path().join("workspace");
@@ -473,7 +470,15 @@ async fn prepare_bulk_index<B: Backend>(
     let settings = crate::report::bulk_build_settings(&bulk_options, &worker);
     std::fs::create_dir(&workspace).map_err(|e| e.to_string())?;
     let (index, stages) = job
-        .complete_with_report(worker, OperationOptions::default())
+        .complete_with_report(
+            move || {
+                let recs = Arc::clone(&records);
+                (0..recs.len()).map(move |i| Ok(recs[i].clone()))
+            },
+            bulk_options,
+            worker,
+            OperationOptions::default(),
+        )
         .await
         .map_err(|e| error_at("complete bulk index", e))?;
     let imported = ResourceSnapshot::capture()?;
@@ -527,8 +532,6 @@ async fn prepare_bulk_index<B: Backend>(
         "in_memory_mode": stages.in_memory_mode(),
         "scratch_written_bytes": stages.scratch_written_bytes(),
         "peak_scratch_bytes": stages.peak_scratch_bytes(),
-        "source_sha256": source.manifest().sha256(),
-        "source_bytes": source.manifest().bytes(),
         "rotation_seed": stages.rotation_seed(),
         "graph_build_seconds": graph_build_seconds,
         "graph_native_peak_bytes": graph_native_peak_bytes,

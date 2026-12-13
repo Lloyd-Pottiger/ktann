@@ -74,10 +74,11 @@ updates, and search options. For initial datasets, see
   transactional storage, RocksDB for embedded persistence on smaller datasets,
   or Memory for ephemeral indexes, through the same index API and logical
   transaction contract.
-- **Load existing datasets with restartable builds.** Bulk Build prepares an index
-  from an immutable `InputSnapshot`, verifies exact-membership and tree-closure
-  digests, and publishes the index atomically. A crashed build restarts from the
-  snapshot, and a distributed build re-runs only lost deterministic units.
+- **Load existing datasets with restartable builds.** Bulk Build constructs an index
+  directly from source-agnostic record streams, verifies exact-membership and
+  tree-closure digests, and publishes the index atomically. Local builds run zero-disk
+  when resident or spill to private local scratch, and distributed engines re-run only
+  lost deterministic units.
 
 ## Architecture
 
@@ -92,7 +93,7 @@ writes update them atomically; background maintenance splits and merges partitio
 without making committed data unsearchable. Queries run strictly read-only over
 one consistent snapshot while pending maintenance recovers from persistent
 advisory hints across restarts. Bulk Build loads a hidden `Building` Logical
-Index directly from an immutable `InputSnapshot`, verifies internal conservation
+Index directly from finite record streams, verifies internal conservation
 digests, and atomically publishes it as `Active`.
 
 See the [architecture overview](docs/design/overview.md) for component ownership

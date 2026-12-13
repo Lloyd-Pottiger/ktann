@@ -7,10 +7,9 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use ktann::api::{
-    BulkBuildJob, BulkBuildStatus, BulkWorkerOptions, ErrorKind, Metric, OperationOptions, Result,
-    RuntimeConfig, VerifyOptions,
+    BulkBuildJob, BulkBuildStatus, BulkWorkerOptions, Error, ErrorKind, Metric, OperationOptions,
+    Record, Result, RuntimeConfig, VerifyOptions,
 };
-use ktann::bulk::InputSnapshot;
 use ktann::runtime::Runtime;
 use ktann::storage::backend::{
     AdmissionBudget, Backend, CommitStart, HardLimits, Mutation as RawMutation, ReadOps,
@@ -30,21 +29,14 @@ pub(crate) const TEST_MAX_TXN_BYTES: usize = 2048;
 
 pub(crate) async fn reservation<B: Backend>(
     runtime: &Runtime<B>,
-    dir: &tempfile::TempDir,
     count: u64,
-) -> (BulkBuildJob<B>, InputSnapshot) {
-    let input = InputSnapshot::create(
-        &dir.path().join("source"),
-        config(Metric::L2, true),
-        1024 * 1024,
-        (0..count).map(|id| Ok(record(id))),
-    )
-    .unwrap();
+) -> (BulkBuildJob<B>, Arc<Vec<Record>>) {
+    let records: Arc<Vec<Record>> = Arc::new((0..count).map(record).collect());
     let job = runtime
-        .start_bulk_build("bulk", &input, construction_options())
+        .start_bulk_build("bulk", config(Metric::L2, true), count, [3; 32])
         .await
         .unwrap();
-    (job, input)
+    (job, records)
 }
 
 /// Pauses one chosen commit without sleeps or scheduler assumptions.
@@ -192,7 +184,7 @@ async fn claims_and_chunks_respect_budgets_and_recover_unknown_outcomes() {
             let dir = tempfile::tempdir().unwrap();
             let memory = MemoryBackend::with_test_config(TestConfig::default());
             let rt = runtime(memory.clone());
-            let (job, input) = reservation(&rt, &dir, 19).await;
+            let (job, records) = reservation(&rt, 19).await;
             let work = dir.path().join("work");
             fs::create_dir(&work).unwrap();
             let opts = BulkWorkerOptions::new()
@@ -209,11 +201,13 @@ async fn claims_and_chunks_respect_budgets_and_recover_unknown_outcomes() {
             }
             faults.push(fault);
             memory.set_fault_plan(faults).unwrap();
-            let result = load(&job, &input, &opts).await;
+            let result = load(&job, Arc::clone(&records), construction_options(), &opts).await;
             let receipts = if at_claim && fault != CommitFault::Abort {
                 assert_eq!(result.unwrap_err().kind(), ErrorKind::CommitOutcomeUnknown);
                 let reopened = rt.open_bulk_build("bulk").await.unwrap();
-                load(&reopened, &input, &opts).await.unwrap()
+                load(&reopened, records, construction_options(), &opts)
+                    .await
+                    .unwrap()
             } else {
                 result.unwrap()
             };
@@ -248,7 +242,7 @@ async fn cancellation_mid_load_recovers_cleanly_on_reopen() {
         RuntimeConfig::default().with_maintenance(0, 1).unwrap(),
     )
     .unwrap();
-    let (job, _) = reservation(&rt, &dir, 19).await;
+    let (job, records) = reservation(&rt, 19).await;
     let work = dir.path().join("work");
     fs::create_dir(&work).unwrap();
     let opts = BulkWorkerOptions::new()
@@ -264,7 +258,17 @@ async fn cancellation_mid_load_recovers_cleanly_on_reopen() {
     let ctrl = OperationOptions::default().with_cancellation(cancel.clone());
     let worker_job = job.clone();
     let opts_c = opts.clone();
-    let pending = tokio::spawn(async move { worker_job.complete_with_control(opts_c, ctrl).await });
+    let recs_c = Arc::clone(&records);
+    let pending = tokio::spawn(async move {
+        worker_job
+            .complete_with_control(
+                super::common::record_stream(recs_c),
+                construction_options(),
+                opts_c,
+                ctrl,
+            )
+            .await
+    });
     gate.wait().await;
     cancel.cancel();
     gate.release.notify_one();
@@ -274,31 +278,45 @@ async fn cancellation_mid_load_recovers_cleanly_on_reopen() {
     );
 
     let reopened = rt.open_bulk_build("bulk").await.unwrap();
-    let index = reopened.complete(opts).await.unwrap();
+    let index = reopened
+        .complete(
+            super::common::record_stream(records),
+            construction_options(),
+            opts,
+        )
+        .await
+        .unwrap();
     assert_verified(&index, Some(19)).await;
     rt.shutdown().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn corrupt_input_segment_fails_closed_before_publication() {
+async fn failing_record_stream_fails_closed_before_publication() {
     let dir = tempfile::tempdir().unwrap();
     let memory = MemoryBackend::new();
     let rt = runtime(memory);
-    let (job, _) = reservation(&rt, &dir, 19).await;
-    let seg_path = dir.path().join("source/seg-00000000.bin");
-    let orig = fs::read(&seg_path).unwrap();
-    let mut damaged = orig.clone();
-    *damaged.last_mut().unwrap() ^= 0xff;
-    fs::write(&seg_path, damaged).unwrap();
+    let (job, records) = reservation(&rt, 19).await;
 
     let work = dir.path().join("work");
     fs::create_dir(&work).unwrap();
     let opts = BulkWorkerOptions::new().with_workspace(work).unwrap();
     assert_eq!(
-        job.complete(opts).await.unwrap_err().kind(),
+        job.complete(
+            move || {
+                let recs = Arc::clone(&records);
+                (0..5)
+                    .map(move |i| Ok(recs[i].clone()))
+                    .chain(std::iter::once(Err(Error::new(ErrorKind::Corruption))))
+            },
+            construction_options(),
+            opts,
+        )
+        .await
+        .unwrap_err()
+        .kind(),
         ErrorKind::Corruption
     );
-    // Scatter detects the damaged segment before any claim or write.
+    // Stream errors surface before any claim or write.
     assert_eq!(job.status().await.unwrap(), BulkBuildStatus::Building);
     job.abort().await.unwrap();
     rt.shutdown().await.unwrap();
@@ -318,7 +336,7 @@ async fn dropping_in_flight_worker_future_cancels_background_execution() {
             RuntimeConfig::default().with_maintenance(0, 1).unwrap(),
         )
         .unwrap();
-        let (job, _) = reservation(&rt, &dir, 40).await;
+        let (job, records) = reservation(&rt, 40).await;
         let work = dir.path().join("work");
         fs::create_dir(&work).unwrap();
         let opts = BulkWorkerOptions::new()
@@ -335,7 +353,16 @@ async fn dropping_in_flight_worker_future_cancels_background_execution() {
         gate.arm(3);
         let fut_job = job.clone();
         let fut_opts = opts.clone();
-        let mut worker_fut = Box::pin(async move { fut_job.complete(fut_opts).await });
+        let fut_recs = Arc::clone(&records);
+        let mut worker_fut = Box::pin(async move {
+            fut_job
+                .complete(
+                    super::common::record_stream(fut_recs),
+                    construction_options(),
+                    fut_opts,
+                )
+                .await
+        });
         tokio::select! {
             res = &mut worker_fut => panic!("unexpected early completion: {res:?}"),
             () = gate.wait() => {}
@@ -354,7 +381,14 @@ async fn dropping_in_flight_worker_future_cancels_background_execution() {
         })
         .await
         .expect("cancelled attempt removes its spill directory");
-        let index = job.complete(opts).await.unwrap();
+        let index = job
+            .complete(
+                super::common::record_stream(records),
+                construction_options(),
+                opts,
+            )
+            .await
+            .unwrap();
         assert_eq!(
             index
                 .verify(VerifyOptions::default())

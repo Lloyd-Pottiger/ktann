@@ -1,24 +1,33 @@
-//! Reference external-engine driver for the Bulk Build stage primitives.
+//! Reference external-engine driver for the source-agnostic Bulk Build stage primitives.
 //!
 //! Simulates an engine with several workers — each its own `Runtime` and job handle over one
 //! shared backend — that exchange only artifact bytes, writer grants, and receipt bytes, the
-//! way Spark or Ray tasks would. Pure stages and Build Units run concurrently as tokio tasks;
-//! [`Faults`] injects speculative duplicates and interrupted (cancelled, then retried) units.
+//! way Spark or Ray tasks would over Parquet/S3/Iceberg splits without any POSIX snapshot
+//! directory. Pure stages and Build Units run concurrently as tokio tasks; [`Faults`] injects
+//! speculative duplicates and interrupted (cancelled, then retried) units.
 #![allow(
     dead_code,
     reason = "each suite drives a different subset of the engine"
 )]
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use ktann::api::{BulkBuildJob, BulkWorkerOptions, Result, UnitOutput};
+use ktann::api::{BulkBuildJob, BulkBuildOptions, BulkWorkerOptions, Record, Result};
 use ktann::bulk::{
-    ArtifactKey, BuildPlan, InputSnapshot, ShardMap, StageArtifact, UnitReceipt, WriterGrant,
+    ArtifactKey, BuildPlan, ShardMap, StageArtifact, UnitKind, UnitReceipt, WriterGrant,
 };
 use ktann::storage::backend::Backend;
 use tokio::task::JoinSet;
+
+/// Uniform unit output returned by [`Engine::run_unit`] across both `run_unit` and `emit_records`.
+#[derive(Debug)]
+pub struct DriverUnitOutput {
+    pub receipt: UnitReceipt,
+    pub artifacts: Vec<StageArtifact>,
+}
 
 /// Engine-side object store: artifacts addressed by routing key, plus scatter summaries.
 #[derive(Default)]
@@ -71,10 +80,11 @@ pub struct Faults {
     pub interrupt: bool,
 }
 
-/// A reference engine over `workers` job handles for one build.
+/// A reference engine over `workers` job handles and an in-memory record dataset.
 pub struct Engine<B: Backend> {
     pub workers: Vec<BulkBuildJob<B>>,
-    pub input: InputSnapshot,
+    pub records: Arc<Vec<Record>>,
+    pub build_options: BulkBuildOptions,
     /// Per-worker options, cycling over workers (parallelism may differ per worker).
     pub options: Vec<BulkWorkerOptions>,
 }
@@ -85,6 +95,35 @@ impl<B: Backend> Engine<B> {
             self.workers[i % self.workers.len()].clone(),
             self.options[i % self.options.len()].clone(),
         )
+    }
+
+    /// Number of splits this simulated engine divides `records` into during Scatter.
+    fn scatter_units(&self) -> u32 {
+        if self.records.is_empty() {
+            0
+        } else {
+            (self.records.len().div_ceil(64)).clamp(1, 8) as u32
+        }
+    }
+
+    fn split_records(&self, split: u32, splits: u32) -> Vec<Record> {
+        let total = self.records.len();
+        let chunk = total.div_ceil(splits as usize).max(1);
+        let start = (split as usize * chunk).min(total);
+        let end = (start + chunk).min(total);
+        self.records[start..end].to_vec()
+    }
+
+    /// Extracts and sorts all records belonging to Record-ID `bucket` (simulating an
+    /// engine's native SortShuffle partitioned by `ShardMap::id_bucket`).
+    pub fn bucket_records(records: &[Record], map: &ShardMap, bucket: u32) -> Vec<Record> {
+        let mut out: Vec<Record> = records
+            .iter()
+            .filter(|r| map.id_bucket(r.id()) == bucket)
+            .cloned()
+            .collect();
+        out.sort_unstable_by(|a, b| a.id().cmp(b.id()));
+        out
     }
 
     /// Tree-reduces scatter summaries pairwise on workers, as an engine would before the driver.
@@ -110,7 +149,11 @@ impl<B: Backend> Engine<B> {
     /// Runs Plan, Scatter, and Shard Map across the workers.
     pub async fn prepare(&self) -> Result<Prepared> {
         let (driver, options) = self.worker(0);
-        let plan = driver.plan(&self.input, &options).await?;
+        let splits = self.scatter_units();
+        let sample: Vec<Result<Record>> = self.records.iter().cloned().map(Ok).collect();
+        let plan = driver
+            .plan_from_sample(sample, splits, self.build_options, &options)
+            .await?;
         // Workers receive the plan as bytes.
         let plan = BuildPlan::from_artifact(ship(plan.to_artifact().as_bytes())).unwrap();
         let mut store = Store::default();
@@ -118,8 +161,13 @@ impl<B: Backend> Engine<B> {
         let mut tasks = JoinSet::new();
         for unit in 0..plan.scatter_units() {
             let (job, _) = self.worker(unit as usize);
-            let (plan, input) = (plan.clone(), self.input.clone());
-            tasks.spawn(async move { job.scatter(&plan, &input, unit).await });
+            let plan = plan.clone();
+            let batch: Vec<Result<Record>> = self
+                .split_records(unit, splits)
+                .into_iter()
+                .map(Ok)
+                .collect();
+            tasks.spawn(async move { job.scatter_records(&plan, unit, batch).await });
         }
         for artifacts in tasks.join_all().await {
             for artifact in artifacts? {
@@ -149,19 +197,42 @@ impl<B: Backend> Engine<B> {
         grant: &WriterGrant,
         unit: u32,
         w: usize,
-    ) -> Result<UnitOutput> {
+    ) -> Result<DriverUnitOutput> {
         let (job, options) = self.worker(w);
         let grant = WriterGrant::from_bytes(&grant.to_bytes()).unwrap();
-        let mut out = job
-            .run_unit(
-                &grant,
-                &p.map,
-                unit,
-                Self::inputs(p, unit),
-                &self.input,
-                &options,
-            )
-            .await?;
+        let spec = p.map.units()[unit as usize];
+        let mut out = match spec.kind {
+            UnitKind::EmitRecords { bucket } => {
+                let bucket_recs: Vec<Result<Record>> =
+                    Self::bucket_records(&self.records, &p.map, bucket)
+                        .into_iter()
+                        .map(Ok)
+                        .collect();
+                let receipt = job
+                    .emit_records(
+                        &grant,
+                        &p.map,
+                        unit,
+                        Self::inputs(p, unit),
+                        bucket_recs,
+                        &options,
+                    )
+                    .await?;
+                DriverUnitOutput {
+                    receipt,
+                    artifacts: Vec::new(),
+                }
+            }
+            _ => {
+                let out = job
+                    .run_unit(&grant, &p.map, unit, Self::inputs(p, unit), &options)
+                    .await?;
+                DriverUnitOutput {
+                    receipt: out.receipt,
+                    artifacts: out.artifacts,
+                }
+            }
+        };
         out.receipt = UnitReceipt::from_bytes(&out.receipt.to_bytes().unwrap()).unwrap();
         Ok(out)
     }
@@ -176,32 +247,79 @@ impl<B: Backend> Engine<B> {
     ) -> Result<Vec<UnitReceipt>> {
         let mut receipts = Vec::new();
         for wave in 0..=1_u8 {
-            let ids: Vec<u32> = p
+            let specs: Vec<_> = p
                 .map
                 .units()
                 .iter()
+                .copied()
                 .filter(|u| u.wave == wave)
-                .map(|u| u.id)
                 .collect();
             let mut tasks = JoinSet::new();
-            for (i, &unit) in ids.iter().enumerate() {
+            for (i, spec) in specs.iter().enumerate() {
                 let attempts = if faults.duplicate { 2 } else { 1 };
                 for attempt in 0..attempts {
                     let (job, options) = self.worker(i + attempt);
-                    let (grant, map, input) = (*grant, p.map.clone(), self.input.clone());
-                    let inputs = Self::inputs(p, unit);
+                    let (grant, map) = (*grant, p.map.clone());
+                    let inputs = Self::inputs(p, spec.id);
+                    let records = Arc::clone(&self.records);
                     let interrupt = faults.interrupt;
+                    let spec = *spec;
                     tasks.spawn(async move {
-                        if interrupt {
-                            // A first attempt cancelled mid-way leaves a committed prefix.
-                            let _ = tokio::time::timeout(
-                                Duration::from_millis(2),
-                                job.run_unit(&grant, &map, unit, inputs.clone(), &input, &options),
-                            )
-                            .await;
+                        match spec.kind {
+                            UnitKind::EmitRecords { bucket } => {
+                                let bucket_recs = Self::bucket_records(&records, &map, bucket);
+                                if interrupt {
+                                    let _ = tokio::time::timeout(
+                                        Duration::from_millis(2),
+                                        job.emit_records(
+                                            &grant,
+                                            &map,
+                                            spec.id,
+                                            inputs.clone(),
+                                            bucket_recs.iter().cloned().map(Ok).collect::<Vec<_>>(),
+                                            &options,
+                                        ),
+                                    )
+                                    .await;
+                                }
+                                let receipt = job
+                                    .emit_records(
+                                        &grant,
+                                        &map,
+                                        spec.id,
+                                        inputs,
+                                        bucket_recs.into_iter().map(Ok).collect::<Vec<_>>(),
+                                        &options,
+                                    )
+                                    .await?;
+                                Ok(DriverUnitOutput {
+                                    receipt,
+                                    artifacts: Vec::new(),
+                                })
+                            }
+                            _ => {
+                                if interrupt {
+                                    let _ = tokio::time::timeout(
+                                        Duration::from_millis(2),
+                                        job.run_unit(
+                                            &grant,
+                                            &map,
+                                            spec.id,
+                                            inputs.clone(),
+                                            &options,
+                                        ),
+                                    )
+                                    .await;
+                                }
+                                let out = job
+                                    .run_unit(&grant, &map, spec.id, inputs, &options)
+                                    .await?;
+                                Ok(DriverUnitOutput {
+                                    receipt: out.receipt,
+                                    artifacts: out.artifacts,
+                                })
+                            }
                         }
-                        job.run_unit(&grant, &map, unit, inputs, &input, &options)
-                            .await
                     });
                 }
             }
@@ -229,12 +347,14 @@ impl<B: Backend> Engine<B> {
 /// Loads one build on a single worker, stopping before publication.
 pub async fn load<B: Backend>(
     job: &BulkBuildJob<B>,
-    input: &InputSnapshot,
+    records: Arc<Vec<Record>>,
+    build_options: BulkBuildOptions,
     options: &BulkWorkerOptions,
 ) -> Result<Vec<UnitReceipt>> {
     let engine = Engine {
         workers: vec![job.clone()],
-        input: input.clone(),
+        records,
+        build_options,
         options: vec![options.clone()],
     };
     Ok(engine.load(Faults::default()).await?.2)

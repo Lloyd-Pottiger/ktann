@@ -115,7 +115,7 @@ A Backend Namespace contains name mappings and never-reused Logical Index IDs.
 Create reserves an ID and atomically inserts the name mapping and Active
 Manifest. Bulk Build instead reserves a hidden Building Manifest and an initial
 `BuildState` (`0x05`) embedding the immutable source identity and construction
-options; [publication](bulk-build.md#45-unit-receipts-and-publication)
+options; [publication](bulk-build.md#35-unit-receipts-and-publication)
 transitions it to Active after exact conservation checks. ID gaps are valid.
 Drop executes as a single atomic transaction that range-clears the index's
 complete owned keyspace (including its Manifest) via `clear_range` and deletes
@@ -204,7 +204,7 @@ encodings return `Corruption`.
 | `0x09` | `ChildEntry` | `[u8; 8 + dim]` absolute `i8` centroid code ([Search](search.md#1-vector-and-distance-semantics)), `f64 BE` dispersion in `[0, 1]` (`-0.0` rejected; child `PartitionKey` is in the key; tag `0x08` unused) |
 | `0x0a` | `LeafEntry` | `[TypedValue; non_tree_key_fields]` (no count prefix; 0B on pure-vector/TK-only), `[u8; 20 + 8 * ceil(dim / 64)]` center-relative 1-bit RaBitQ code ([Search](search.md#22-leaf-entry-code); Record ID is in the key; `0x0b` unused) |
 | `0x0c` | `LeafCenter` | `[u8; 8 + dim]` absolute `i8` RaBitQ code of the leaf's encoding center ([Search](search.md#21-leaf-encoding-center)) |
-| `0x0d` | `BuildState` | Immutable `BuildDescriptor` + `u64` epoch (`0` = unclaimed), 32B Shard Map digest, `u32` unit count (digest and count are zero when `epoch == 0`; digest is non-zero when `epoch >= 1`) (`0x0e..=0x11` unused) |
+| `0x0d` | `BuildState` | Fixed 84B body: 32B `request_id`, `u64 BE` `expected_items`, `u64 BE` `epoch` (`0` = unclaimed), 32B Shard Map digest, `u32 BE` unit count (digest and count are zero when `epoch == 0`; digest is non-zero when `epoch >= 1`) (`0x0e..=0x11` unused) |
 | `0x12` | `GraphDescriptor` | `u32` nodes (`1_024..=16_386`), `u64` payload bytes, 16B offline binding (covers the Header `graph_epoch`), 16B checksum |
 | `0x13` | `GraphChunk` | `sized32` chunk bytes (complete KV value `<= 100,000` bytes; embeds `base_keys`) |
 | `0x15` | `ChildDelta` | `sized32<u64 BE>` `added`, `sized32<u64 BE>` `removed` (strictly ascending, disjoint, non-empty; `0x14` unused) |
@@ -215,9 +215,9 @@ encodings return `Corruption`.
 Key structural invariants on serving values:
 
 - **Deduplicated value bodies & advisory `parent_hint`**: `VectorRecord`,
-  `LeafEntry`, `ChildEntry`, and Input Snapshot frames omit
-  redundant vector dimension prefixes, field counts, and key-carried identities
-  (`record_id` / `child_pk`); `IndexManifest` and the key provide them.
+  `LeafEntry`, and `ChildEntry` omit redundant vector dimension prefixes, field
+  counts, and key-carried identities (`record_id` / `child_pk`); `IndexManifest`
+  and the key provide them.
   `level == 0` is rejected fail-closed, `parent_hint == 0` iff the partition is
   the tree's current `Ready` root named by `TreeManifest` (any non-zero
   `PartitionKey` may be root; a root in `DrainingSplit`, `ReceivingSplit`, or
@@ -295,35 +295,19 @@ Codec golden vectors fix these constants and steps. Processes and restarts must
 produce equivalent summaries and codes; implementation-defined randomness or
 hashing is not permitted.
 
-### 6.3 Build metadata and bulk file formats
+### 6.3 Build metadata and bulk artifact formats
 
-Bulk Build binary files use `storage::FORMAT_VERSION = 1`:
+Bulk Build stage artifacts and tokens use `storage::FORMAT_VERSION = 1`:
 
-- **Input Snapshot** (caller-owned directory):
-  - Segment files (`seg-{i:08x}.bin`, active unsealed `data.partial`) roll at
-    `16,384` items or `64 MiB` of framed data. Each file starts with `KTANNBF`,
-    big-endian `FORMAT_VERSION`, kind byte `2`, and a 32-byte schema binding
-    over dimension and ordered field schemas. Each frame encodes a big-endian
-    `u32` payload length, canonical source bytes
-    (`[sized16<record_id>][0x04][vector][fields][has_payload][optional payload]`,
-    allowing Bulk Build to slice `[0x04][vector][fields]` zero-copy directly
-    into serving `LogicalKey::Record`), and an 8-byte big-endian `xxh3_64`
-    per-frame checksum.
-  - `segments.bin` (kind byte `1`) binds every segment's item count, byte
-    length, and whole-segment SHA-256 digest.
-  - `manifest.bin` (`InputManifest`, 90 bytes, kind byte `0`) binds the schema
-    hash, total item count, total byte length, and SHA-256 of `segments.bin`.
-    Version mismatch returns `UnsupportedFormat`; unknown kinds, checksum
-    mismatches, truncation, or trailing bytes return `Corruption`.
 - **Stage Artifacts**: `KTANNBF`, big-endian `FORMAT_VERSION`, kind byte
-  (`3..=15`, one per `ArtifactKey` variant), the 32-byte SHA-256 Build Plan
+  (`1..=6`, one per `ArtifactKey` variant), the 32-byte SHA-256 Build Plan
   digest (the Build Plan's own artifact carries zeros), the routing key's
   big-endian `u32` fields, an opaque body, and a trailing 8-byte big-endian
-  `xxh3_64` over everything before it. Bodies are
-  internal and change with `FORMAT_VERSION`; decoding follows the
-  [artifact rules](bulk-build.md#41-stage-artifacts). The local driver's
-  spill files reuse the same codecs under one attempt's private
-  `ktann-bulk-*` directory.
+  `xxh3_64` over everything before it. Bodies are internal and change with
+  `FORMAT_VERSION`; decoding follows the
+  [artifact rules](bulk-build.md#31-stage-artifacts). The local driver's
+  process-private spill files under `ktann-bulk-*` reuse the internal payload
+  codecs without redundant per-frame or per-file checksumming.
 - **Writer Grant and Unit Receipt**: the same frame with kind bytes `17` and
   `16` and canonical big-endian bodies; receipts sort partition spans by
   `(Tree Key, first)` and Tree Manifests by Tree Key, and decoding rejects
@@ -332,11 +316,11 @@ Bulk Build binary files use `storage::FORMAT_VERSION = 1`:
   domain-separated `xxh3_128` evaluations (matching `PartitionHeader::child_digest`),
   carried inside opaque Unit Receipts and never persisted in the backend.
 
-Build metadata `Debug` output redacts source and workspace locators and worker
-options. Canonical codecs live in
+Build metadata `Debug` output redacts workspace locators and worker options.
+Canonical codecs live in
 [`build.rs`](../../src/storage/values/build.rs),
 [`bulk_emit.rs`](../../src/storage/bulk_emit.rs),
-[`files.rs`](../../src/bulk/files.rs), and
+[`artifact.rs`](../../src/bulk/artifact.rs), and
 [`digest.rs`](../../src/bulk/digest.rs).
 
 ## 7. Typed atomic operations

@@ -1,38 +1,54 @@
-//! Process-private spill scratch: quota tracking, checksummed streams, and bounded-fan-out
-//! multi-level partition shuffles for the local Bulk Build driver.
+//! Unified local Bulk Build shuffle storage (`InMemory` vs. 2-level `Spilled`),
+//! `ScratchQuota`, and RAII `ScratchDir` cleanup.
 //!
-//! All files live in one process-private spill directory removed when the attempt ends, so
-//! writes skip temporary renames and `fsync` while protecting every frame (header and body)
-//! and every file with an `xxh3_64` checksum. [`SpillBuckets`] bounds simultaneous open
-//! spill descriptors to at most 64, peak split scratch overhead to `~1 / SPILL_FANOUT`, and
-//! total file opens to `O(partitions)`.
+//! Process-private spill files live inside `{workspace}/ktann-bulk-{id}-{random}` and are
+//! deleted when the attempt ends, so they skip temporary renames, `fsync`, and redundant
+//! per-frame/per-file `xxh3_64` checksumming (end-to-end correctness is verified by
+//! `publish` receipts). [`SpilledShuffle`] supports up to [`MAX_LOCAL_PARTITIONS`] (`4,096`)
+//! local partitions in at most 2 levels (`<= 64` direct, `65..=4,096` one split pass) while
+//! strictly bounding simultaneous open file descriptors to `<= 64`. Datasets requiring
+//! `> 4,096` shards or ID buckets use external engines via the stage primitives.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use xxhash_rust::xxh3::xxh3_64;
+use bytes::Bytes;
 
-use crate::api::{Error, ErrorKind, Result};
+use crate::api::{Error, ErrorKind, LogicalIndexId, PartitionKey, Record, Result};
+use crate::search::numeric::TrainedCentroid;
+use crate::storage::values::{IndexManifest, source};
 
-use super::files::{corrupt, io_error, read_at_exact};
 use super::lock_mutex;
-use super::sharded::ScratchCursor;
+use super::sharded::{
+    ScratchWriter, ShardLocation, ShardRows, decode_shard_locations, decode_shard_slice,
+    decode_shard_upper, write_shard_locations, write_shard_rows, write_shard_upper,
+};
+use super::stage::ShardMap;
 
-/// Maximum writers open during one split pass (`63 writers + 1 reader = 64` open FDs).
-pub(crate) const SPILL_FANOUT: usize = 63;
+/// Maximum simultaneous open spill file descriptors across any single phase.
+pub(crate) const MAX_OPEN_FDS: usize = 64;
 
-/// Per-shuffle fan-out during Scatter where `vec` and `ids` stay open simultaneously
-/// (`32 + 32 = 64` open FDs).
-pub(crate) const SCATTER_SPILL_FANOUT: usize = 32;
+/// Maximum fan-out per spill level (`64 * 64 = 4,096` local partitions in 2 levels).
+pub(crate) const SPILL_FANOUT: usize = 64;
 
-/// Per-frame header size: `partition(4) + tag_a(4) + tag_b(4) + len(8) + checksum(8)`.
-const FRAME_HEADER_BYTES: usize = 28;
+/// Maximum partitions supported by the local 2-level spill shuffle (`64 * 64`).
+pub(crate) const MAX_LOCAL_PARTITIONS: u32 = (SPILL_FANOUT * SPILL_FANOUT) as u32;
 
-/// Buffered writer size per open spill group (`64 * 32 KiB = 2 MiB` worst case).
+/// Maximum open writers during a split or cross-group remap pass (`1 reader + 63 writers = 64`).
+const SPLIT_WRITER_CAP: usize = MAX_OPEN_FDS - 1;
+
+/// Maximum open `loc` writers during Wave 0 alongside up to `8` concurrent `vec` shard readers
+/// (`56 + 8 = 64` open FDs).
+const LOC_WRITER_CAP: usize = MAX_OPEN_FDS - 8;
+
+/// Unchecksummed spill frame header: `partition(u32 BE) + len(u64 BE)`.
+const FRAME_HEADER_BYTES: usize = 12;
+
+/// Buffered writer size per open spill slot (`64 * 32 KiB = 2 MiB` worst case).
 const SPILL_WRITE_BUF_BYTES: usize = 32 * 1024;
 
 /// Buffered reader size for sequential spill split and read passes.
@@ -41,23 +57,175 @@ const SPILL_READ_BUF_BYTES: usize = 64 * 1024;
 /// Upper cap for whole-file scratch write buffers.
 const SCRATCH_WRITE_BUF_MAX: usize = 256 * 1024;
 
-/// Test-only file-open counter (zero-sized in production builds).
-#[derive(Clone, Default)]
-struct OpenCounter {
-    #[cfg(test)]
-    count: Arc<std::sync::atomic::AtomicU64>,
+pub(crate) fn corrupt() -> Error {
+    Error::new(ErrorKind::Corruption)
 }
 
-impl OpenCounter {
-    fn record(&self) {
+pub(crate) fn io_error(error: std::io::Error) -> Error {
+    Error::with_source(ErrorKind::Other, error)
+}
+
+/// Reads `buf.len()` bytes starting at `offset` from `file` without mutating the cursor on Unix.
+pub(crate) fn read_at_exact(file: &File, mut buf: &mut [u8], mut offset: u64) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        while !buf.is_empty() {
+            match file.read_at(buf, offset) {
+                Ok(0) => return Err(corrupt()),
+                Ok(n) => {
+                    buf = &mut buf[n..];
+                    offset = offset.checked_add(n as u64).ok_or_else(corrupt)?;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(io_error(e)),
+            }
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        let mut reader = file;
+        reader.seek(SeekFrom::Start(offset)).map_err(io_error)?;
+        reader.read_exact(buf).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::UnexpectedEof {
+                corrupt()
+            } else {
+                io_error(e)
+            }
+        })
+    }
+}
+
+/// Test-only file-open and peak-simultaneous-FD tracker (zero-sized in production builds).
+#[derive(Clone, Default)]
+pub(crate) struct FdTracker {
+    #[cfg(test)]
+    state: Arc<FdTrackerState>,
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct FdTrackerState {
+    opens: std::sync::atomic::AtomicU64,
+    live: std::sync::atomic::AtomicUsize,
+    peak: std::sync::atomic::AtomicUsize,
+}
+
+impl FdTracker {
+    fn open(&self) {
         #[cfg(test)]
-        self.count
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        {
+            use std::sync::atomic::Ordering;
+            self.state.opens.fetch_add(1, Ordering::Relaxed);
+            let live = self.state.live.fetch_add(1, Ordering::AcqRel) + 1;
+            self.state.peak.fetch_max(live, Ordering::AcqRel);
+        }
+    }
+
+    fn close(&self) {
+        #[cfg(test)]
+        {
+            self.state
+                .live
+                .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        }
     }
 
     #[cfg(test)]
-    fn get(&self) -> u64 {
-        self.count.load(std::sync::atomic::Ordering::Relaxed)
+    fn opens(&self) -> u64 {
+        self.state.opens.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    fn peak_live(&self) -> usize {
+        self.state.peak.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
+/// RAII guard for a tracked open reader FD so `FdTracker::close` runs on every exit path.
+struct TrackedReader {
+    file: File,
+    fds: FdTracker,
+}
+
+impl TrackedReader {
+    fn open(path: &Path, fds: &FdTracker) -> Result<Self> {
+        let file = File::open(path).map_err(io_error)?;
+        fds.open();
+        Ok(Self {
+            file,
+            fds: fds.clone(),
+        })
+    }
+}
+
+impl Drop for TrackedReader {
+    fn drop(&mut self) {
+        self.fds.close();
+    }
+}
+
+// ============================================================================
+// Process-Private Spill Directory Guard & Quota
+// ============================================================================
+
+/// Process-private spill directory `{workspace}/ktann-bulk-{id}-{random}` for one attempt.
+///
+/// Nothing outside the attempt reads it, so no ledger or lock guards it: the attempt removes
+/// it when it ends, and a dropped (cancelled) attempt removes it on the blocking pool. Only
+/// a process crash leaves a `ktann-bulk-*` directory behind for the caller to delete.
+pub(crate) struct ScratchDir(Option<PathBuf>);
+
+impl ScratchDir {
+    pub(crate) fn create(root: &Path, id: LogicalIndexId) -> Result<Self> {
+        if !fs::metadata(root).map_err(io_error)?.is_dir() {
+            return Err(Error::invalid_argument());
+        }
+        for _ in 0..16 {
+            let suffix = crate::runtime::lifecycle::next_jitter_word();
+            let path = root.join(format!("ktann-bulk-{}-{suffix:016x}", id.get()));
+            match fs::create_dir(&path) {
+                Ok(()) => return Ok(Self(Some(path))),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(io_error(err)),
+            }
+        }
+        Err(Error::new(ErrorKind::Other))
+    }
+
+    pub(crate) fn path(&self) -> Option<&Path> {
+        self.0.as_deref()
+    }
+
+    pub(crate) fn remove_now(mut self) -> Result<()> {
+        match self.0.take() {
+            Some(path) => remove_dir_if_exists(&path),
+            None => Ok(()),
+        }
+    }
+}
+
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        let Some(path) = self.0.take() else {
+            return;
+        };
+        let remove = move || {
+            let _ = remove_dir_if_exists(&path);
+        };
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) => drop(handle.spawn_blocking(remove)),
+            Err(_) => remove(),
+        }
+    }
+}
+
+fn remove_dir_if_exists(path: &Path) -> Result<()> {
+    match fs::remove_dir_all(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(io_error(e)),
     }
 }
 
@@ -98,7 +266,6 @@ impl ScratchQuota {
         lock_mutex(&self.state)
     }
 
-    /// Reserves `additional_bytes` for an append without committing until the write succeeds.
     fn reserve_append(&self, additional_bytes: u64) -> Result<()> {
         let mut st = self.lock_state();
         let projected = st
@@ -114,7 +281,6 @@ impl ScratchQuota {
         Ok(())
     }
 
-    /// Commits a previously reserved append on success, or releases the reservation on error.
     fn finish_append(&self, path: &Path, additional_bytes: u64, ok: bool) {
         let mut st = self.lock_state();
         st.reserved = st.reserved.saturating_sub(additional_bytes);
@@ -218,36 +384,21 @@ fn write_scratch_file(
     result
 }
 
-/// Writes `body` followed by an 8-byte big-endian `xxh3_64` trailer.
-pub(crate) fn write_checksummed_bytes(
+/// Writes `body` into one process-private scratch file under `quota` without checksumming.
+pub(crate) fn write_scratch_bytes(
     path: &Path,
     body: &[u8],
     quota: &ScratchQuota,
     check: &dyn Fn() -> Result<()>,
 ) -> Result<u64> {
-    let total_len = (body.len() as u64)
-        .checked_add(8)
-        .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
-    let checksum = xxh3_64(body).to_be_bytes();
-    quota.write_exact(path, total_len, check, |w| {
-        w.write_all(body).map_err(io_error)?;
-        w.write_all(&checksum).map_err(io_error)
+    quota.write_exact(path, body.len() as u64, check, |w| {
+        w.write_all(body).map_err(io_error)
     })
 }
 
-/// Reads an entire scratch file and verifies its trailing 8-byte `xxh3_64` trailer.
-pub(crate) fn read_checksummed_bytes(path: &Path) -> Result<Vec<u8>> {
-    let mut raw = fs::read(path).map_err(io_error)?;
-    if raw.len() < 8 {
-        return Err(corrupt());
-    }
-    let body_len = raw.len() - 8;
-    let expected = ScratchCursor::new(&raw[body_len..]).u64()?;
-    if xxh3_64(&raw[..body_len]) != expected {
-        return Err(corrupt());
-    }
-    raw.truncate(body_len);
-    Ok(raw)
+/// Reads an entire process-private scratch file.
+pub(crate) fn read_scratch_bytes(path: &Path) -> Result<Vec<u8>> {
+    fs::read(path).map_err(io_error)
 }
 
 /// Removes `path` if it exists and releases its quota bytes.
@@ -261,82 +412,19 @@ pub(crate) fn remove_scratch_file(path: &Path, quota: &ScratchQuota) -> Result<(
     Ok(())
 }
 
-/// Partition span for subdividing `len` partitions under `fanout`:
-/// - `<= fanout`: span `1` (direct per-partition files, zero split passes);
-/// - `<= fanout^2`: span `fanout` (one split pass, full leaf groups of `fanout`);
-/// - `> fanout^2`: span `ceil(len / fanout)` (balanced `fanout` groups so each split touches
-///   at most `1 / fanout` of the data).
-fn partition_span(len: u32, fanout: usize) -> u32 {
-    let f = fanout as u32;
-    if len <= f {
-        1
-    } else if u64::from(len) <= u64::from(f) * u64::from(f) {
-        f
-    } else {
-        len.div_ceil(f)
-    }
-}
+// ============================================================================
+// 2-Level Bounded-FD Spilled Partition Shuffle (<= 4,096 Partitions, <= 64 FDs)
+// ============================================================================
 
-/// Computes the whole-frame checksum over `(partition, tag_a, tag_b, len, body_hash)`.
-///
-/// Protecting both the 20-byte header and the body digest detects corrupted partition IDs or
-/// ordering tags while allowing splits to re-tag `partition` without re-hashing `body`.
-fn frame_checksum(partition: u32, tag_a: u32, tag_b: u32, len: u64, body_hash: u64) -> u64 {
-    let mut material = [0_u8; 28];
-    material[0..4].copy_from_slice(&partition.to_be_bytes());
-    material[4..8].copy_from_slice(&tag_a.to_be_bytes());
-    material[8..12].copy_from_slice(&tag_b.to_be_bytes());
-    material[12..20].copy_from_slice(&len.to_be_bytes());
-    material[20..28].copy_from_slice(&body_hash.to_be_bytes());
-    xxh3_64(&material)
-}
-
-fn write_frame(
-    w: &mut BufWriter<File>,
-    partition: u32,
-    tag_a: u32,
-    tag_b: u32,
-    body: &[u8],
-    body_hash: u64,
-) -> Result<()> {
-    let len = body.len() as u64;
-    let checksum = frame_checksum(partition, tag_a, tag_b, len, body_hash);
+fn write_frame(w: &mut BufWriter<File>, partition: u32, body: &[u8]) -> Result<()> {
     let mut header = [0_u8; FRAME_HEADER_BYTES];
     header[0..4].copy_from_slice(&partition.to_be_bytes());
-    header[4..8].copy_from_slice(&tag_a.to_be_bytes());
-    header[8..12].copy_from_slice(&tag_b.to_be_bytes());
-    header[12..20].copy_from_slice(&len.to_be_bytes());
-    header[20..28].copy_from_slice(&checksum.to_be_bytes());
+    header[4..12].copy_from_slice(&(body.len() as u64).to_be_bytes());
     w.write_all(&header).map_err(io_error)?;
     w.write_all(body).map_err(io_error)
 }
 
-struct FrameHeader {
-    partition: u32,
-    tag_a: u32,
-    tag_b: u32,
-    len: usize,
-    checksum: u64,
-}
-
-impl FrameHeader {
-    fn verify_body(&self, body: &[u8]) -> Result<u64> {
-        let body_hash = xxh3_64(body);
-        let expected = frame_checksum(
-            self.partition,
-            self.tag_a,
-            self.tag_b,
-            self.len as u64,
-            body_hash,
-        );
-        if expected != self.checksum {
-            return Err(corrupt());
-        }
-        Ok(body_hash)
-    }
-}
-
-fn read_frame_header(r: &mut impl Read) -> Result<Option<FrameHeader>> {
+fn read_frame_header(r: &mut impl Read) -> Result<Option<(u32, usize)>> {
     let mut header = [0_u8; FRAME_HEADER_BYTES];
     let mut read = 0;
     while read < FRAME_HEADER_BYTES {
@@ -350,97 +438,68 @@ fn read_frame_header(r: &mut impl Read) -> Result<Option<FrameHeader>> {
         }
     }
     let partition = u32::from_be_bytes(header[0..4].try_into().expect("4 bytes"));
-    let tag_a = u32::from_be_bytes(header[4..8].try_into().expect("4 bytes"));
-    let tag_b = u32::from_be_bytes(header[8..12].try_into().expect("4 bytes"));
-    let len_u64 = u64::from_be_bytes(header[12..20].try_into().expect("8 bytes"));
-    let checksum = u64::from_be_bytes(header[20..28].try_into().expect("8 bytes"));
+    let len_u64 = u64::from_be_bytes(header[4..12].try_into().expect("8 bytes"));
     if len_u64 == 0 {
         return Err(corrupt());
     }
     let len = usize::try_from(len_u64).map_err(|_| corrupt())?;
-    Ok(Some(FrameHeader {
-        partition,
-        tag_a,
-        tag_b,
-        len,
-        checksum,
-    }))
+    Ok(Some((partition, len)))
 }
 
 fn stream_frames(
     path: &Path,
-    opens: &OpenCounter,
+    fds: &FdTracker,
     check: &dyn Fn() -> Result<()>,
-    mut visit: impl FnMut(&FrameHeader, &[u8], u64) -> Result<()>,
+    mut visit: impl FnMut(u32, &[u8]) -> Result<()>,
 ) -> Result<()> {
-    let file = File::open(path).map_err(io_error)?;
-    opens.record();
-    let file_len = file.metadata().map_err(io_error)?.len();
-    let mut reader = BufReader::with_capacity(SPILL_READ_BUF_BYTES, file);
+    let tracked = TrackedReader::open(path, fds)?;
+    let file_len = tracked.file.metadata().map_err(io_error)?.len();
+    let mut reader = BufReader::with_capacity(SPILL_READ_BUF_BYTES, &tracked.file);
     let mut body = Vec::new();
     let mut frames = 0_u64;
     let mut consumed = 0_u64;
-    while let Some(hdr) = read_frame_header(&mut reader)? {
+    while let Some((partition, len)) = read_frame_header(&mut reader)? {
         if frames.is_multiple_of(64) {
             check()?;
         }
         frames += 1;
         let frame_bytes = (FRAME_HEADER_BYTES as u64)
-            .checked_add(hdr.len as u64)
+            .checked_add(len as u64)
             .ok_or_else(corrupt)?;
         consumed = consumed.checked_add(frame_bytes).ok_or_else(corrupt)?;
         if consumed > file_len {
             return Err(corrupt());
         }
-        body.resize(hdr.len, 0);
+        body.resize(len, 0);
         reader.read_exact(&mut body).map_err(io_error)?;
-        let body_hash = hdr.verify_body(&body)?;
-        visit(&hdr, &body, body_hash)?;
+        visit(partition, &body)?;
     }
     Ok(())
 }
 
-/// Lazily opened, quota-accounted append writer for one spill slot.
-///
-/// Caches its `PathBuf` once and records `created` so downstream consumers never rely on
-/// `Path::exists()` prechecks and never leak quota on open/write failure.
+/// Lazily opened, quota-accounted append writer for one spill file.
 struct SpillFileWriter {
     path: PathBuf,
     writer: Option<BufWriter<File>>,
     created: bool,
-}
-
-/// Tag and content digest carried alongside a spill frame body.
-#[derive(Clone, Copy)]
-struct FrameMeta {
-    partition: u32,
-    tag_a: u32,
-    tag_b: u32,
-    body_hash: u64,
-}
-
-fn group_range(group: usize, span: u32, total: u32) -> Range<u32> {
-    let start = (group as u32).saturating_mul(span);
-    let end = start.saturating_add(span).min(total);
-    start..end
+    fds: FdTracker,
 }
 
 impl SpillFileWriter {
-    fn new(path: PathBuf) -> Self {
+    fn new(path: PathBuf, fds: FdTracker) -> Self {
         Self {
             path,
             writer: None,
             created: false,
+            fds,
         }
     }
 
-    fn append_frame(
-        &mut self,
-        meta: FrameMeta,
-        body: &[u8],
-        quota: &ScratchQuota,
-        opens: &OpenCounter,
-    ) -> Result<()> {
+    fn is_open(&self) -> bool {
+        self.writer.is_some()
+    }
+
+    fn append_frame(&mut self, partition: u32, body: &[u8], quota: &ScratchQuota) -> Result<()> {
         let frame_bytes = (FRAME_HEADER_BYTES as u64)
             .checked_add(body.len() as u64)
             .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
@@ -452,19 +511,12 @@ impl SpillFileWriter {
                     .append(true)
                     .open(&self.path)
                     .map_err(io_error)?;
-                opens.record();
+                self.fds.open();
                 self.writer = Some(BufWriter::with_capacity(SPILL_WRITE_BUF_BYTES, file));
                 self.created = true;
             }
             let writer = self.writer.as_mut().ok_or_else(corrupt)?;
-            write_frame(
-                writer,
-                meta.partition,
-                meta.tag_a,
-                meta.tag_b,
-                body,
-                meta.body_hash,
-            )
+            write_frame(writer, partition, body)
         })();
         quota.finish_append(&self.path, frame_bytes, write_res.is_ok());
         write_res
@@ -472,97 +524,223 @@ impl SpillFileWriter {
 
     fn flush_and_close(&mut self) -> Result<()> {
         if let Some(mut writer) = self.writer.take() {
-            writer.flush().map_err(io_error)?;
+            let res = writer.flush().map_err(io_error);
+            drop(writer);
+            self.fds.close();
+            res?;
         }
         Ok(())
     }
 
     fn into_created_path(mut self) -> Result<Option<PathBuf>> {
         self.flush_and_close()?;
-        Ok(self.created.then_some(self.path))
+        Ok(self.created.then_some(self.path.clone()))
     }
 }
 
-/// Bounded-fan-out append-only partition writer for one spill shuffle (`vec`, `ids`, `loc`).
-///
-/// Producers append non-empty tagged slices concurrently into at most `fanout` top-level
-/// group files (`l0`). Calling [`into_cursor`](Self::into_cursor) consumes the writer and
-/// yields leaf batches of per-partition files while unlinking consumed parent files
-/// immediately.
-pub(crate) struct SpillBuckets {
+impl Drop for SpillFileWriter {
+    fn drop(&mut self) {
+        if self.writer.take().is_some() {
+            self.fds.close();
+        }
+    }
+}
+
+/// Bounded-FD pool of spill writers evicting the oldest open handle before opening beyond `max_open`.
+struct WriterPool {
+    writers: Vec<SpillFileWriter>,
+    open: VecDeque<usize>,
+    max_open: usize,
+}
+
+impl WriterPool {
+    fn new(paths: Vec<PathBuf>, max_open: usize, fds: &FdTracker) -> Self {
+        let writers = paths
+            .into_iter()
+            .map(|p| SpillFileWriter::new(p, fds.clone()))
+            .collect();
+        Self {
+            writers,
+            open: VecDeque::with_capacity(max_open.min(SPILL_FANOUT)),
+            max_open: max_open.max(1),
+        }
+    }
+
+    fn append(
+        &mut self,
+        slot: usize,
+        partition: u32,
+        body: &[u8],
+        quota: &ScratchQuota,
+    ) -> Result<()> {
+        let writer = self.writers.get_mut(slot).ok_or_else(corrupt)?;
+        if !writer.is_open() {
+            while self.open.len() >= self.max_open {
+                let Some(evict) = self.open.pop_front() else {
+                    break;
+                };
+                self.writers[evict].flush_and_close()?;
+            }
+            let res = self.writers[slot].append_frame(partition, body, quota);
+            if self.writers[slot].is_open() {
+                self.open.push_back(slot);
+            }
+            return res;
+        }
+        writer.append_frame(partition, body, quota)
+    }
+
+    fn flush_and_close(&mut self) -> Result<()> {
+        while let Some(slot) = self.open.pop_front() {
+            self.writers[slot].flush_and_close()?;
+        }
+        Ok(())
+    }
+
+    fn into_created_paths(mut self) -> Result<Vec<Option<PathBuf>>> {
+        self.flush_and_close()?;
+        self.writers
+            .into_iter()
+            .map(SpillFileWriter::into_created_path)
+            .collect()
+    }
+}
+
+/// Either per-slot mutexes (when `groups <= max_open`, zero cross-slot lock contention) or a
+/// FD-capped [`WriterPool`] when fewer FDs than groups are permitted.
+enum SpillWriters {
+    Direct(Vec<Mutex<SpillFileWriter>>),
+    Pooled(Mutex<WriterPool>),
+}
+
+impl SpillWriters {
+    fn new(paths: Vec<PathBuf>, max_open: usize, fds: &FdTracker) -> Self {
+        if paths.len() <= max_open {
+            Self::Direct(
+                paths
+                    .into_iter()
+                    .map(|p| Mutex::new(SpillFileWriter::new(p, fds.clone())))
+                    .collect(),
+            )
+        } else {
+            Self::Pooled(Mutex::new(WriterPool::new(paths, max_open, fds)))
+        }
+    }
+
+    fn append(
+        &self,
+        group: usize,
+        partition: u32,
+        body: &[u8],
+        quota: &ScratchQuota,
+    ) -> Result<()> {
+        match self {
+            Self::Direct(slots) => lock_mutex(slots.get(group).ok_or_else(corrupt)?)
+                .append_frame(partition, body, quota),
+            Self::Pooled(pool) => lock_mutex(pool).append(group, partition, body, quota),
+        }
+    }
+
+    fn flush_and_close(&self) -> Result<()> {
+        match self {
+            Self::Direct(slots) => {
+                for slot in slots {
+                    lock_mutex(slot).flush_and_close()?;
+                }
+                Ok(())
+            }
+            Self::Pooled(pool) => lock_mutex(pool).flush_and_close(),
+        }
+    }
+
+    fn into_created_paths(self) -> Result<Vec<Option<PathBuf>>> {
+        match self {
+            Self::Direct(slots) => slots
+                .into_iter()
+                .map(|slot| {
+                    slot.into_inner()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .into_created_path()
+                })
+                .collect(),
+            Self::Pooled(pool) => pool
+                .into_inner()
+                .unwrap_or_else(|e| e.into_inner())
+                .into_created_paths(),
+        }
+    }
+}
+
+fn partition_path(dir: &Path, prefix: &str, partition: u32) -> PathBuf {
+    dir.join(format!("{prefix}-p-{partition:04}.bin"))
+}
+
+fn group_range(group: usize, span: u32, total: u32) -> Range<u32> {
+    let start = (group as u32).saturating_mul(span);
+    let end = start.saturating_add(span).min(total);
+    start..end
+}
+
+/// 2-level bounded-FD append-only partition writer (`<= 4,096` partitions, `<= 64` open FDs).
+pub(crate) struct SpilledShuffle {
     dir: PathBuf,
     prefix: String,
     num_partitions: u32,
-    split_fanout: usize,
     l0_span: u32,
     quota: Arc<ScratchQuota>,
-    writers: Vec<Mutex<SpillFileWriter>>,
-    opens: OpenCounter,
+    writers: SpillWriters,
+    fds: FdTracker,
 }
 
-impl SpillBuckets {
+impl SpilledShuffle {
     pub(crate) fn new(
         dir: PathBuf,
         prefix: impl Into<String>,
         num_partitions: u32,
-        write_fanout: usize,
+        max_open_writers: usize,
         quota: Arc<ScratchQuota>,
-    ) -> Self {
-        Self::with_fanouts(
-            dir,
-            prefix,
-            num_partitions,
-            write_fanout,
-            SPILL_FANOUT,
-            quota,
-        )
-    }
-
-    fn with_fanouts(
-        dir: PathBuf,
-        prefix: impl Into<String>,
-        num_partitions: u32,
-        write_fanout: usize,
-        split_fanout: usize,
-        quota: Arc<ScratchQuota>,
-    ) -> Self {
+    ) -> Result<Self> {
+        if num_partitions > MAX_LOCAL_PARTITIONS {
+            return Err(Error::new(ErrorKind::LimitExceeded));
+        }
         let prefix = prefix.into();
-        let write_fanout = write_fanout.max(2);
-        let split_fanout = split_fanout.max(2);
-        let l0_span = partition_span(num_partitions, write_fanout);
+        let fds = FdTracker::default();
+        let l0_span = if num_partitions == 0 {
+            0
+        } else if num_partitions <= SPILL_FANOUT as u32 {
+            1
+        } else {
+            num_partitions.div_ceil(SPILL_FANOUT as u32)
+        };
         let l0_groups = if num_partitions == 0 {
             0
         } else {
             num_partitions.div_ceil(l0_span) as usize
         };
-        let writers = (0..l0_groups)
+        let paths: Vec<PathBuf> = (0..l0_groups)
             .map(|group| {
-                let path = if l0_span == 1 {
+                if l0_span == 1 {
                     partition_path(&dir, &prefix, group as u32)
                 } else {
-                    dir.join(format!("{prefix}-l0-{group:03}.bin"))
-                };
-                Mutex::new(SpillFileWriter::new(path))
+                    dir.join(format!("{prefix}-l0-{group:02}.bin"))
+                }
             })
             .collect();
-        Self {
+        let writers = SpillWriters::new(paths, max_open_writers.clamp(1, MAX_OPEN_FDS), &fds);
+        Ok(Self {
             dir,
             prefix,
             num_partitions,
-            split_fanout,
             l0_span,
             quota,
             writers,
-            opens: OpenCounter::default(),
-        }
+            fds,
+        })
     }
 
-    /// Appends one non-empty tagged slice for `partition` to its top-level spill group.
     pub(crate) fn append(
         &self,
         partition: u32,
-        tag_a: u32,
-        tag_b: u32,
         body: &[u8],
         check: &dyn Fn() -> Result<()>,
     ) -> Result<()> {
@@ -574,62 +752,31 @@ impl SpillBuckets {
         }
         check()?;
         let group = (partition / self.l0_span) as usize;
-        let meta = FrameMeta {
-            partition,
-            tag_a,
-            tag_b,
-            body_hash: xxh3_64(body),
-        };
-        let mut slot = lock_mutex(self.writers.get(group).ok_or_else(corrupt)?);
-        slot.append_frame(meta, body, &self.quota, &self.opens)
+        self.writers.append(group, partition, body, &self.quota)
     }
 
-    /// Flushes and closes every open top-level writer handle, releasing FDs before later
-    /// stages open new spill files.
     pub(crate) fn flush_and_close(&self) -> Result<()> {
-        for slot in &self.writers {
-            lock_mutex(slot).flush_and_close()?;
-        }
-        Ok(())
+        self.writers.flush_and_close()
     }
 
-    /// Consumes this writer and transitions its top-level files into a [`SpillGroupCursor`],
-    /// optionally routing cross-group `remap` entries so every group holds only its
-    /// destination range.
-    pub(crate) fn into_cursor(
+    /// Transitions top-level spill files into a flat 2-level [`SpillBatchIter`], rewriting
+    /// only L0 groups with cross-group `remap` entries.
+    pub(crate) fn into_batches(
         self,
         remap: Option<&[u32]>,
         check: &dyn Fn() -> Result<()>,
-    ) -> Result<SpillGroupCursor> {
+    ) -> Result<SpillBatchIter> {
         if let Some(map) = remap
             && (map.len() != self.num_partitions as usize
                 || map.iter().any(|&dst| dst >= self.num_partitions))
         {
             return Err(corrupt());
         }
-        let l0_paths: Vec<Option<PathBuf>> = self
-            .writers
-            .into_iter()
-            .map(|slot| {
-                slot.into_inner()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .into_created_path()
-            })
-            .collect::<Result<_>>()?;
+        let l0_paths = self.writers.into_created_paths()?;
         if self.num_partitions == 0 {
-            return Ok(SpillGroupCursor {
-                dir: self.dir,
-                prefix: self.prefix,
-                fanout: self.split_fanout,
-                quota: self.quota,
-                stack: Vec::new(),
-                remap: None,
-                opens: self.opens,
-            });
+            return Ok(SpillBatchIter::Direct(None));
         }
         if self.l0_span == 1 {
-            // Direct per-partition files already exist: emit one ready leaf batch with zero
-            // split passes.
             let mut per_dst: Vec<Vec<PathBuf>> = vec![Vec::new(); self.num_partitions as usize];
             for (orig, path) in l0_paths.into_iter().enumerate() {
                 if let Some(path) = path {
@@ -637,34 +784,20 @@ impl SpillBuckets {
                     per_dst[dst].push(path);
                 }
             }
-            return Ok(SpillGroupCursor {
-                dir: self.dir,
-                prefix: self.prefix,
-                fanout: self.split_fanout,
-                quota: self.quota,
-                stack: vec![CursorEntry::Ready(SpillLeafBatch {
-                    range: 0..self.num_partitions,
-                    files: per_dst,
-                    opens: self.opens.clone(),
-                })],
-                remap: None,
-                opens: self.opens,
-            });
+            return Ok(SpillBatchIter::Direct(Some(SpillBatch {
+                range: 0..self.num_partitions,
+                files: per_dst,
+                fds: self.fds,
+            })));
         }
 
         let group_count = l0_paths.len();
         let mut l0_inputs: Vec<Vec<PathBuf>> = vec![Vec::new(); group_count];
         if let Some(map) = remap {
-            // Only rewrite top-level groups that have a cross-group outgoing remap; frames
-            // staying in `g` route to `rm_writers[g]` alongside incoming remaps so no
-            // separate `keep-*` writer or FD is needed.
-            let mut rm_writers: Vec<SpillFileWriter> = (0..group_count)
-                .map(|dst_g| {
-                    SpillFileWriter::new(
-                        self.dir.join(format!("{}-rm-{dst_g:03}.bin", self.prefix)),
-                    )
-                })
+            let rm_paths: Vec<PathBuf> = (0..group_count)
+                .map(|g| self.dir.join(format!("{}-rm-{g:02}.bin", self.prefix)))
                 .collect();
+            let mut rm_pool = WriterPool::new(rm_paths, SPLIT_WRITER_CAP, &self.fds);
             for (g, (path, inputs)) in l0_paths.into_iter().zip(&mut l0_inputs).enumerate() {
                 check()?;
                 let Some(path) = path else {
@@ -676,26 +809,15 @@ impl SpillBuckets {
                     inputs.push(path);
                     continue;
                 }
-                stream_frames(&path, &self.opens, check, |hdr, body, body_hash| {
-                    let orig = hdr.partition;
+                stream_frames(&path, &self.fds, check, |orig, body| {
                     let dst = *map.get(orig as usize).ok_or_else(corrupt)?;
                     let dst_g = (dst / self.l0_span) as usize;
-                    rm_writers[dst_g].append_frame(
-                        FrameMeta {
-                            partition: orig,
-                            tag_a: hdr.tag_a,
-                            tag_b: hdr.tag_b,
-                            body_hash,
-                        },
-                        body,
-                        &self.quota,
-                        &self.opens,
-                    )
+                    rm_pool.append(dst_g, orig, body, &self.quota)
                 })?;
                 remove_scratch_file(&path, &self.quota)?;
             }
-            for (dst_g, writer) in rm_writers.into_iter().enumerate() {
-                if let Some(rm_path) = writer.into_created_path()? {
+            for (dst_g, rm_path) in rm_pool.into_created_paths()?.into_iter().enumerate() {
+                if let Some(rm_path) = rm_path {
                     l0_inputs[dst_g].push(rm_path);
                 }
             }
@@ -707,50 +829,30 @@ impl SpillBuckets {
             }
         }
 
-        // Push in reverse so `pop()` visits groups `0..group_count` in ascending order.
-        let mut stack = Vec::with_capacity(group_count);
-        for g in (0..group_count).rev() {
-            stack.push(CursorEntry::Group {
-                level: 0,
-                range: group_range(g, self.l0_span, self.num_partitions),
-                inputs: std::mem::take(&mut l0_inputs[g]),
-            });
-        }
-        Ok(SpillGroupCursor {
+        let groups = l0_inputs
+            .into_iter()
+            .enumerate()
+            .map(|(g, inputs)| (group_range(g, self.l0_span, self.num_partitions), inputs))
+            .collect();
+        Ok(SpillBatchIter::TwoLevel {
             dir: self.dir,
             prefix: self.prefix,
-            fanout: self.split_fanout,
             quota: self.quota,
-            stack,
+            groups,
             remap: remap.map(|m| m.to_vec()),
-            opens: self.opens,
+            fds: self.fds,
         })
     }
 }
 
-fn partition_path(dir: &Path, prefix: &str, partition: u32) -> PathBuf {
-    dir.join(format!("{prefix}-p-{partition:06}.bin"))
-}
-
-enum CursorEntry {
-    Ready(SpillLeafBatch),
-    Group {
-        level: u32,
-        range: Range<u32>,
-        inputs: Vec<PathBuf>,
-    },
-}
-
-/// One materialized leaf batch of consecutive partitions (`range`), with each partition's
-/// ready-to-read spill file(s) indexed by `partition - range.start`.
-pub(crate) struct SpillLeafBatch {
+/// One materialized batch of `<= 64` consecutive partitions with ready-to-read spill files.
+pub(crate) struct SpillBatch {
     pub range: Range<u32>,
     files: Vec<Vec<PathBuf>>,
-    opens: OpenCounter,
+    fds: FdTracker,
 }
 
-impl SpillLeafBatch {
-    /// Returns the spill file(s) belonging to `partition` within this batch.
+impl SpillBatch {
     pub(crate) fn files_for(&self, partition: u32) -> Result<&[PathBuf]> {
         let idx = partition
             .checked_sub(self.range.start)
@@ -758,356 +860,840 @@ impl SpillLeafBatch {
         self.files.get(idx).map(Vec::as_slice).ok_or_else(corrupt)
     }
 
-    /// Streams all frames for `partition` in file order (verifying whole-frame checksums),
-    /// then unlinks the partition's spill files and releases their quota.
-    pub(crate) fn consume_stream(
+    /// Streams every frame of `partition` sequentially and immediately unlinks its spill files.
+    pub(crate) fn consume_frames(
         &self,
         partition: u32,
         quota: &ScratchQuota,
         check: &dyn Fn() -> Result<()>,
-        mut visit: impl FnMut(u32, u32, &[u8]) -> Result<()>,
+        mut visit: impl FnMut(&[u8]) -> Result<()>,
     ) -> Result<()> {
         for path in self.files_for(partition)? {
-            stream_frames(path, &self.opens, check, |hdr, body, _| {
-                visit(hdr.tag_a, hdr.tag_b, body)
-            })?;
+            stream_frames(path, &self.fds, check, |_, body| visit(body))?;
             remove_scratch_file(path, quota)?;
         }
         Ok(())
     }
 
-    /// Reads all frames for `partition` in strictly ascending `(tag_a, tag_b)` order without
-    /// buffering raw bodies in memory, verifies whole-frame checksums, and unlinks the files.
-    pub(crate) fn consume_ordered(
+    /// Indexes spilled canonical source records for `partition` by Record ID without loading
+    /// record bodies into memory, rejects duplicate Record IDs with `RecordAlreadyExists`,
+    /// and yields raw source frames in strict ascending Record-ID order while unlinking files
+    /// on drop.
+    pub(crate) fn open_sorted_records(
         &self,
         partition: u32,
-        quota: &ScratchQuota,
+        quota: Arc<ScratchQuota>,
         check: &dyn Fn() -> Result<()>,
-        visit: impl FnMut(&[u8]) -> Result<()>,
-    ) -> Result<()> {
-        consume_partition_ordered(self.files_for(partition)?, quota, &self.opens, check, visit)
-    }
-}
-
-/// Iterative multi-level splitter yielding consecutive leaf batches of at most `fanout`
-/// per-partition files while unlinking every parent group file immediately after splitting.
-pub(crate) struct SpillGroupCursor {
-    dir: PathBuf,
-    prefix: String,
-    fanout: usize,
-    quota: Arc<ScratchQuota>,
-    stack: Vec<CursorEntry>,
-    remap: Option<Vec<u32>>,
-    opens: OpenCounter,
-}
-
-impl SpillGroupCursor {
-    /// Materializes the next leaf batch of `<= fanout` partitions, returning `Ok(None)` once
-    /// all partitions have been yielded.
-    pub(crate) fn next_leaf_batch(
-        &mut self,
-        check: &dyn Fn() -> Result<()>,
-    ) -> Result<Option<SpillLeafBatch>> {
-        while let Some(entry) = self.stack.pop() {
+    ) -> Result<SortedSpillRecords> {
+        let paths = self.files_for(partition)?.to_vec();
+        let mut reader = SortedSpillRecords {
+            paths: paths.clone(),
+            files: Vec::with_capacity(paths.len()),
+            entries: Vec::new(),
+            pos: 0,
+            quota,
+        };
+        for (file_idx, path) in paths.iter().enumerate() {
             check()?;
-            match entry {
-                CursorEntry::Ready(batch) => return Ok(Some(batch)),
-                CursorEntry::Group {
-                    level,
-                    range,
-                    inputs,
-                } => {
-                    let len = range.end.saturating_sub(range.start);
-                    if len as usize <= self.fanout {
-                        let count = len as usize;
-                        let files = self
-                            .split_inputs(
-                                level,
-                                &range,
-                                count,
-                                &inputs,
-                                check,
-                                |dst| (dst - range.start) as usize,
-                                |idx| {
-                                    partition_path(
-                                        &self.dir,
-                                        &self.prefix,
-                                        range.start + idx as u32,
-                                    )
-                                },
-                            )?
-                            .into_iter()
-                            .map(|p| p.into_iter().collect())
-                            .collect();
-                        for p in &inputs {
-                            remove_scratch_file(p, &self.quota)?;
-                        }
-                        return Ok(Some(SpillLeafBatch {
-                            range,
-                            files,
-                            opens: self.opens.clone(),
-                        }));
-                    }
-                    let child_span = partition_span(len, self.fanout);
-                    let child_count = len.div_ceil(child_span) as usize;
-                    let next_level = level + 1;
-                    let child_paths = self.split_inputs(
-                        level,
-                        &range,
-                        child_count,
-                        &inputs,
-                        check,
-                        |dst| ((dst - range.start) / child_span) as usize,
-                        |c| {
-                            self.dir.join(format!(
-                                "{}-l{next_level}-{:06}-{c:03}.bin",
-                                self.prefix, range.start
-                            ))
-                        },
-                    )?;
-                    for p in &inputs {
-                        remove_scratch_file(p, &self.quota)?;
-                    }
-                    for c in (0..child_count).rev() {
-                        let c_start = range.start + (c as u32) * child_span;
-                        let c_end = c_start.saturating_add(child_span).min(range.end);
-                        let files = child_paths[c].clone().into_iter().collect();
-                        self.stack.push(CursorEntry::Group {
-                            level: next_level,
-                            range: c_start..c_end,
-                            inputs: files,
-                        });
-                    }
+            let mut tracked = TrackedReader::open(path, &self.fds)?;
+            let file_len = tracked.file.metadata().map_err(io_error)?.len();
+            let mut offset = 0_u64;
+            let mut seen = 0_u64;
+            while let Some((_part, body_len)) = read_frame_header(&mut tracked.file)? {
+                if seen.is_multiple_of(64) {
+                    check()?;
                 }
-            }
-        }
-        Ok(None)
-    }
-
-    fn resolve_partition(&self, level: u32, raw_partition: u32) -> Result<u32> {
-        if level == 0
-            && let Some(map) = self.remap.as_deref()
-        {
-            return map.get(raw_partition as usize).copied().ok_or_else(corrupt);
-        }
-        Ok(raw_partition)
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "shared bounded-fan-out splitter for both leaf partition files and intermediate child groups"
-    )]
-    fn split_inputs(
-        &self,
-        level: u32,
-        range: &Range<u32>,
-        slot_count: usize,
-        inputs: &[PathBuf],
-        check: &dyn Fn() -> Result<()>,
-        slot_of: impl Fn(u32) -> usize,
-        path_of: impl Fn(usize) -> PathBuf,
-    ) -> Result<Vec<Option<PathBuf>>> {
-        let mut writers: Vec<SpillFileWriter> = (0..slot_count)
-            .map(|idx| SpillFileWriter::new(path_of(idx)))
-            .collect();
-        for input in inputs {
-            stream_frames(input, &self.opens, check, |hdr, body, body_hash| {
-                let dst = self.resolve_partition(level, hdr.partition)?;
-                if dst < range.start || dst >= range.end {
+                seen += 1;
+                let body_offset = offset
+                    .checked_add(FRAME_HEADER_BYTES as u64)
+                    .ok_or_else(corrupt)?;
+                let next_offset = body_offset
+                    .checked_add(body_len as u64)
+                    .ok_or_else(corrupt)?;
+                if next_offset > file_len {
                     return Err(corrupt());
                 }
-                let idx = slot_of(dst);
-                writers.get_mut(idx).ok_or_else(corrupt)?.append_frame(
-                    FrameMeta {
-                        partition: dst,
-                        tag_a: hdr.tag_a,
-                        tag_b: hdr.tag_b,
-                        body_hash,
-                    },
-                    body,
-                    &self.quota,
-                    &self.opens,
-                )
-            })?;
+                let id = source::peek_record_id(&mut tracked.file)?;
+                reader.entries.push((id, file_idx, body_offset, body_len));
+                tracked
+                    .file
+                    .seek(SeekFrom::Start(next_offset))
+                    .map_err(io_error)?;
+                offset = next_offset;
+            }
+            reader.files.push(tracked);
         }
-        writers
-            .into_iter()
-            .map(SpillFileWriter::into_created_path)
-            .collect()
+        reader.entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        if reader.entries.windows(2).any(|w| w[0].0 == w[1].0) {
+            return Err(Error::new(ErrorKind::RecordAlreadyExists));
+        }
+        Ok(reader)
+    }
+}
+
+/// Streams spilled source records for one Record-ID bucket in strictly ascending ID order
+/// with bounded memory (`O(batch)` body bytes) and unlinks the bucket's spill files on drop.
+pub(crate) struct SortedSpillRecords {
+    paths: Vec<PathBuf>,
+    files: Vec<TrackedReader>,
+    entries: Vec<(Bytes, usize, u64, usize)>,
+    pos: usize,
+    quota: Arc<ScratchQuota>,
+}
+
+impl SortedSpillRecords {
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Reads the next raw canonical source frame in strict ascending Record-ID order.
+    pub(crate) fn next_frame(&mut self) -> Result<Option<(Bytes, Bytes)>> {
+        let Some((id, file_idx, offset, len)) = self.entries.get(self.pos) else {
+            return Ok(None);
+        };
+        let mut buf = vec![0_u8; *len];
+        read_at_exact(&self.files[*file_idx].file, &mut buf, *offset)?;
+        let id = id.clone();
+        self.pos += 1;
+        Ok(Some((id, Bytes::from(buf))))
+    }
+}
+
+impl Drop for SortedSpillRecords {
+    fn drop(&mut self) {
+        self.files.clear();
+        for path in &self.paths {
+            let _ = remove_scratch_file(path, &self.quota);
+        }
+    }
+}
+
+/// Flat 2-level spill batch iterator (zero recursion; at most 1 split pass per L0 group).
+pub(crate) enum SpillBatchIter {
+    Direct(Option<SpillBatch>),
+    TwoLevel {
+        dir: PathBuf,
+        prefix: String,
+        quota: Arc<ScratchQuota>,
+        groups: VecDeque<(Range<u32>, Vec<PathBuf>)>,
+        remap: Option<Vec<u32>>,
+        fds: FdTracker,
+    },
+}
+
+impl SpillBatchIter {
+    pub(crate) fn next_batch(
+        &mut self,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<Option<SpillBatch>> {
+        match self {
+            Self::Direct(slot) => Ok(slot.take()),
+            Self::TwoLevel {
+                dir,
+                prefix,
+                quota,
+                groups,
+                remap,
+                fds,
+            } => {
+                let Some((range, inputs)) = groups.pop_front() else {
+                    return Ok(None);
+                };
+                check()?;
+                let count = (range.end - range.start) as usize;
+                let paths: Vec<PathBuf> = (0..count)
+                    .map(|idx| partition_path(dir, prefix, range.start + idx as u32))
+                    .collect();
+                let mut pool = WriterPool::new(paths, SPLIT_WRITER_CAP, fds);
+                for input in &inputs {
+                    stream_frames(input, fds, check, |raw_part, body| {
+                        let dst = match remap.as_deref() {
+                            Some(map) => *map.get(raw_part as usize).ok_or_else(corrupt)?,
+                            None => raw_part,
+                        };
+                        if dst < range.start || dst >= range.end {
+                            return Err(corrupt());
+                        }
+                        pool.append((dst - range.start) as usize, dst, body, quota)
+                    })?;
+                }
+                let files = pool
+                    .into_created_paths()?
+                    .into_iter()
+                    .map(|p| p.into_iter().collect())
+                    .collect();
+                for p in &inputs {
+                    remove_scratch_file(p, quota)?;
+                }
+                Ok(Some(SpillBatch {
+                    range,
+                    files,
+                    fds: fds.clone(),
+                }))
+            }
+        }
     }
 
     #[cfg(test)]
-    fn file_opens(&self) -> u64 {
-        self.opens.get()
+    fn fds(&self) -> Option<&FdTracker> {
+        match self {
+            Self::Direct(Some(b)) => Some(&b.fds),
+            Self::Direct(None) => None,
+            Self::TwoLevel { fds, .. } => Some(fds),
+        }
     }
 }
 
-struct IndexedFrame {
-    partition: u32,
-    tag_a: u32,
-    tag_b: u32,
-    path_idx: usize,
-    body_offset: u64,
-    len: usize,
-    checksum: u64,
+// ============================================================================
+// Unified `ShuffleStore` (`InMemory` vs. 2-Level `Spilled`)
+// ============================================================================
+
+type ShardUpperEntries = Vec<(PartitionKey, TrainedCentroid)>;
+
+enum ShuffleBackend {
+    InMemory {
+        dim: usize,
+        vec_shards: Vec<Mutex<ShardRows>>,
+        loc_buckets: Vec<Mutex<Vec<ShardLocation>>>,
+        rec_buckets: Mutex<Vec<Vec<Record>>>,
+        shard_upper: Mutex<HashMap<(u32, u32), ShardUpperEntries>>,
+    },
+    Spilled {
+        dir: PathBuf,
+        quota: Arc<ScratchQuota>,
+        vec_shuffle: Mutex<Option<Box<SpilledShuffle>>>,
+        loc_shuffle: Mutex<Option<Box<SpilledShuffle>>>,
+        rec_shuffle: Mutex<Option<Box<SpilledShuffle>>>,
+    },
 }
 
-fn consume_partition_ordered(
-    paths: &[PathBuf],
-    quota: &ScratchQuota,
-    opens: &OpenCounter,
-    check: &dyn Fn() -> Result<()>,
-    mut visit: impl FnMut(&[u8]) -> Result<()>,
-) -> Result<()> {
-    if paths.is_empty() {
-        return Ok(());
-    }
-    let mut files = Vec::with_capacity(paths.len());
-    let mut index: Vec<IndexedFrame> = Vec::new();
-    let mut already_sorted = true;
-    let mut prev_key: Option<(u32, u32)> = None;
+/// Unified local stage-shuffle store abstracting zero-disk `InMemory` storage and
+/// 2-level bounded-FD `Spilled` scratch behind one lifecycle interface.
+pub(crate) struct ShuffleStore {
+    backend: ShuffleBackend,
+}
 
-    for (path_idx, path) in paths.iter().enumerate() {
-        check()?;
-        let mut file = File::open(path).map_err(io_error)?;
-        opens.record();
-        let file_len = file.metadata().map_err(io_error)?.len();
-        let mut offset = 0_u64;
-        let mut seen = 0_u64;
-        while let Some(hdr) = read_frame_header(&mut file)? {
-            if seen.is_multiple_of(64) {
-                check()?;
-            }
-            seen += 1;
-            let body_offset = offset
-                .checked_add(FRAME_HEADER_BYTES as u64)
-                .ok_or_else(corrupt)?;
-            let next_offset = body_offset
-                .checked_add(hdr.len as u64)
-                .ok_or_else(corrupt)?;
-            if next_offset > file_len {
-                return Err(corrupt());
-            }
-            let key = (hdr.tag_a, hdr.tag_b);
-            if prev_key.is_some_and(|p| key < p) {
-                already_sorted = false;
-            }
-            prev_key = Some(key);
-            index.push(IndexedFrame {
-                partition: hdr.partition,
-                tag_a: hdr.tag_a,
-                tag_b: hdr.tag_b,
-                path_idx,
-                body_offset,
-                len: hdr.len,
-                checksum: hdr.checksum,
-            });
-            file.seek(SeekFrom::Start(next_offset)).map_err(io_error)?;
-            offset = next_offset;
+impl ShuffleStore {
+    pub(crate) fn in_memory(total_shards: u32, id_buckets: u32, dim: usize) -> Self {
+        Self {
+            backend: ShuffleBackend::InMemory {
+                dim,
+                vec_shards: (0..total_shards as usize)
+                    .map(|_| Mutex::new(ShardRows::new(dim)))
+                    .collect(),
+                loc_buckets: (0..id_buckets as usize)
+                    .map(|_| Mutex::new(Vec::new()))
+                    .collect(),
+                rec_buckets: Mutex::new(Vec::new()),
+                shard_upper: Mutex::new(HashMap::new()),
+            },
         }
-        files.push(file);
     }
 
-    if already_sorted {
-        // Sequential buffered read without per-frame seeks.
-        drop(files);
-        for path in paths {
-            stream_frames(path, opens, check, |_, body, _| visit(body))?;
-            remove_scratch_file(path, quota)?;
+    pub(crate) fn spilled(
+        dir: PathBuf,
+        scratch_bytes: u64,
+        total_shards: u32,
+        id_buckets: u32,
+    ) -> Result<Self> {
+        if total_shards > MAX_LOCAL_PARTITIONS || id_buckets > MAX_LOCAL_PARTITIONS {
+            return Err(Error::new(ErrorKind::LimitExceeded));
         }
-        return Ok(());
+        let quota = Arc::new(ScratchQuota::new(scratch_bytes));
+        let vec_shuffle = SpilledShuffle::new(
+            dir.clone(),
+            "vec",
+            total_shards,
+            MAX_OPEN_FDS,
+            Arc::clone(&quota),
+        )?;
+        let loc_shuffle = SpilledShuffle::new(
+            dir.clone(),
+            "loc",
+            id_buckets,
+            LOC_WRITER_CAP,
+            Arc::clone(&quota),
+        )?;
+        Ok(Self {
+            backend: ShuffleBackend::Spilled {
+                dir,
+                quota,
+                vec_shuffle: Mutex::new(Some(Box::new(vec_shuffle))),
+                loc_shuffle: Mutex::new(Some(Box::new(loc_shuffle))),
+                rec_shuffle: Mutex::new(None),
+            },
+        })
     }
 
-    index.sort_by_key(|f| (f.tag_a, f.tag_b));
-    let mut buf = Vec::new();
-    for (i, entry) in index.iter().enumerate() {
-        if i.is_multiple_of(32) {
-            check()?;
+    pub(crate) const fn is_in_memory(&self) -> bool {
+        matches!(self.backend, ShuffleBackend::InMemory { .. })
+    }
+
+    pub(crate) fn scratch_stats(&self) -> (u64, u64) {
+        match &self.backend {
+            ShuffleBackend::InMemory { .. } => (0, 0),
+            ShuffleBackend::Spilled { quota, .. } => (quota.written(), quota.peak()),
         }
-        let file = files.get(entry.path_idx).ok_or_else(corrupt)?;
-        buf.resize(entry.len, 0);
-        read_at_exact(file, &mut buf, entry.body_offset)?;
-        let hdr = FrameHeader {
-            partition: entry.partition,
-            tag_a: entry.tag_a,
-            tag_b: entry.tag_b,
-            len: entry.len,
-            checksum: entry.checksum,
-        };
-        hdr.verify_body(&buf)?;
-        visit(&buf)?;
     }
-    drop(files);
-    for path in paths {
-        remove_scratch_file(path, quota)?;
+
+    /// Appends one scatter chunk's routed `ShardRows` into the `vec` shuffle.
+    pub(crate) fn put_scatter_shards(
+        &self,
+        manifest: &IndexManifest,
+        rows_by_shard: Vec<ShardRows>,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<()> {
+        match &self.backend {
+            ShuffleBackend::InMemory { vec_shards, .. } => {
+                for (s, rows) in rows_by_shard.into_iter().enumerate() {
+                    if !rows.rows.is_empty() {
+                        lock_mutex(vec_shards.get(s).ok_or_else(corrupt)?).append(rows);
+                    }
+                }
+                Ok(())
+            }
+            ShuffleBackend::Spilled { vec_shuffle, .. } => {
+                let mut buf = ScratchWriter::new();
+                let guard = lock_mutex(vec_shuffle);
+                let shuffle = guard.as_ref().ok_or_else(corrupt)?;
+                for (s, rows) in rows_by_shard.into_iter().enumerate() {
+                    if rows.rows.is_empty() {
+                        continue;
+                    }
+                    buf.clear();
+                    write_shard_rows(&mut buf, manifest, &rows)?;
+                    shuffle.append(s as u32, buf.as_bytes(), check)?;
+                }
+                Ok(())
+            }
+        }
     }
-    Ok(())
+
+    /// Flushes scatter writers so later stages do not share FDs with them.
+    pub(crate) fn finish_scatter(&self) -> Result<()> {
+        if let ShuffleBackend::Spilled { vec_shuffle, .. } = &self.backend
+            && let Some(s) = lock_mutex(vec_shuffle).as_ref()
+        {
+            s.flush_and_close()?;
+        }
+        Ok(())
+    }
+
+    /// Opens a uniform batch cursor over scattered `vec` rows remapped by `map.remap`.
+    pub(crate) fn open_vec_batches(
+        &self,
+        map: &ShardMap,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<VecShuffleCursor> {
+        match &self.backend {
+            ShuffleBackend::InMemory { .. } => {
+                let mut src_by_dst: Vec<Vec<u32>> = vec![Vec::new(); map.remap.len()];
+                for (orig, &dst) in map.remap.iter().enumerate() {
+                    src_by_dst[dst as usize].push(orig as u32);
+                }
+                Ok(VecShuffleCursor::InMemory(Some(src_by_dst)))
+            }
+            ShuffleBackend::Spilled { vec_shuffle, .. } => {
+                let shuffle = lock_mutex(vec_shuffle).take().ok_or_else(corrupt)?;
+                Ok(VecShuffleCursor::Spilled(
+                    shuffle.into_batches(Some(&map.remap), check)?,
+                ))
+            }
+        }
+    }
+
+    /// Closes open `loc` writers before splitting the next `vec` L0 group so total FDs stay `<= 64`.
+    pub(crate) fn flush_locations(&self) -> Result<()> {
+        if let ShuffleBackend::Spilled { loc_shuffle, .. } = &self.backend
+            && let Some(s) = lock_mutex(loc_shuffle).as_ref()
+        {
+            s.flush_and_close()?;
+        }
+        Ok(())
+    }
+
+    /// Appends per-Record-ID-bucket final locations produced by one `EmitShard` unit.
+    pub(crate) fn put_shard_locations(
+        &self,
+        by_bucket: Vec<Vec<ShardLocation>>,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<()> {
+        match &self.backend {
+            ShuffleBackend::InMemory { loc_buckets, .. } => {
+                for (b, list) in by_bucket.into_iter().enumerate() {
+                    if !list.is_empty() {
+                        lock_mutex(loc_buckets.get(b).ok_or_else(corrupt)?).extend(list);
+                    }
+                }
+                Ok(())
+            }
+            ShuffleBackend::Spilled { loc_shuffle, .. } => {
+                let mut buf = ScratchWriter::new();
+                let guard = lock_mutex(loc_shuffle);
+                let shuffle = guard.as_ref().ok_or_else(corrupt)?;
+                for (b, list) in by_bucket.into_iter().enumerate() {
+                    if list.is_empty() {
+                        continue;
+                    }
+                    buf.clear();
+                    write_shard_locations(&mut buf, &list)?;
+                    shuffle.append(b as u32, buf.as_bytes(), check)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    pub(crate) fn put_shard_upper(
+        &self,
+        tree: u32,
+        shard: u32,
+        dim: usize,
+        entries: ShardUpperEntries,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<()> {
+        match &self.backend {
+            ShuffleBackend::InMemory { shard_upper, .. } => {
+                lock_mutex(shard_upper).insert((tree, shard), entries);
+                Ok(())
+            }
+            ShuffleBackend::Spilled { dir, quota, .. } => {
+                let path = dir.join(format!("upper-{tree:06}-{shard:06}.bin"));
+                let mut w = ScratchWriter::new();
+                write_shard_upper(&mut w, dim, &entries)?;
+                write_scratch_bytes(&path, w.as_bytes(), quota, check)?;
+                Ok(())
+            }
+        }
+    }
+
+    pub(crate) fn take_shard_upper(
+        &self,
+        tree: u32,
+        shard: u32,
+        dim: usize,
+    ) -> Result<ShardUpperEntries> {
+        match &self.backend {
+            ShuffleBackend::InMemory { shard_upper, .. } => lock_mutex(shard_upper)
+                .remove(&(tree, shard))
+                .ok_or_else(corrupt),
+            ShuffleBackend::Spilled { dir, quota, .. } => {
+                let path = dir.join(format!("upper-{tree:06}-{shard:06}.bin"));
+                let raw = read_scratch_bytes(&path)?;
+                let entries = decode_shard_upper(&raw, dim)?;
+                remove_scratch_file(&path, quota)?;
+                Ok(entries)
+            }
+        }
+    }
+
+    /// Reclaims `vec` memory or closes `loc` spill writers after Wave 0 (`EmitShard`).
+    pub(crate) fn finish_emit_shards(&self) -> Result<()> {
+        match &self.backend {
+            ShuffleBackend::InMemory {
+                dim, vec_shards, ..
+            } => {
+                for slot in vec_shards {
+                    *lock_mutex(slot) = ShardRows::new(*dim);
+                }
+                Ok(())
+            }
+            ShuffleBackend::Spilled { loc_shuffle, .. } => {
+                if let Some(s) = lock_mutex(loc_shuffle).as_ref() {
+                    s.flush_and_close()?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Buckets the source record stream by `ShardMap::id_bucket` for Wave 1b `EmitRecords`
+    /// after Wave 0 has released `vec` memory and scratch.
+    pub(crate) fn scatter_records_for_emit(
+        &self,
+        manifest: &IndexManifest,
+        map: &ShardMap,
+        records: impl Iterator<Item = Result<Record>>,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<u64> {
+        let id_buckets = map.id_bucket_count();
+        let config = manifest.config();
+        let mut count = 0_u64;
+        match &self.backend {
+            ShuffleBackend::InMemory { rec_buckets, .. } => {
+                let mut buckets: Vec<Vec<Record>> = (0..id_buckets as usize)
+                    .map(|b| {
+                        Vec::with_capacity(
+                            usize::try_from(map.bucket_ids[b]).unwrap_or(0).min(16_384),
+                        )
+                    })
+                    .collect();
+                for item in records {
+                    if count.is_multiple_of(256) {
+                        check()?;
+                    }
+                    let mut record = item?;
+                    record.validate(config.dimension(), config.fields())?;
+                    let b = map.id_bucket(record.id()) as usize;
+                    buckets.get_mut(b).ok_or_else(corrupt)?.push(record);
+                    count = count
+                        .checked_add(1)
+                        .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
+                }
+                *lock_mutex(rec_buckets) = buckets;
+                Ok(count)
+            }
+            ShuffleBackend::Spilled {
+                dir,
+                quota,
+                rec_shuffle,
+                ..
+            } => {
+                let shuffle = SpilledShuffle::new(
+                    dir.clone(),
+                    "rec",
+                    id_buckets,
+                    MAX_OPEN_FDS,
+                    Arc::clone(quota),
+                )?;
+                for item in records {
+                    if count.is_multiple_of(256) {
+                        check()?;
+                    }
+                    let mut record = item?;
+                    let encoded = source::encode(config, &mut record)?;
+                    let b = map.id_bucket(record.id());
+                    shuffle.append(b, &encoded, check)?;
+                    count = count
+                        .checked_add(1)
+                        .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
+                }
+                shuffle.flush_and_close()?;
+                *lock_mutex(rec_shuffle) = Some(Box::new(shuffle));
+                Ok(count)
+            }
+        }
+    }
+
+    /// Opens a lockstep batch cursor over `(rec, loc)` for Wave 1b `EmitRecords`.
+    pub(crate) fn open_record_batches(
+        &self,
+        id_buckets: u32,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<RecordShuffleCursor> {
+        match &self.backend {
+            ShuffleBackend::InMemory { .. } => {
+                Ok(RecordShuffleCursor::InMemory(Some(0..id_buckets)))
+            }
+            ShuffleBackend::Spilled {
+                loc_shuffle,
+                rec_shuffle,
+                ..
+            } => {
+                let rec = lock_mutex(rec_shuffle).take().ok_or_else(corrupt)?;
+                let loc = lock_mutex(loc_shuffle).take().ok_or_else(corrupt)?;
+                Ok(RecordShuffleCursor::Spilled(Box::new((
+                    rec.into_batches(None, check)?,
+                    loc.into_batches(None, check)?,
+                ))))
+            }
+        }
+    }
+
+    /// Clears remaining resident state after all Build Units complete.
+    pub(crate) fn finish_units(&self) {
+        if let ShuffleBackend::InMemory {
+            loc_buckets,
+            rec_buckets,
+            shard_upper,
+            ..
+        } = &self.backend
+        {
+            for slot in loc_buckets {
+                lock_mutex(slot).clear();
+            }
+            lock_mutex(rec_buckets).clear();
+            lock_mutex(shard_upper).clear();
+        }
+    }
+}
+
+// ============================================================================
+// Uniform Batch Cursors (`VecShuffleCursor` & `RecordShuffleCursor`)
+// ============================================================================
+
+pub(crate) enum VecShuffleBatch {
+    InMemory(Vec<Vec<u32>>),
+    Spilled(SpillBatch),
+}
+
+impl VecShuffleBatch {
+    pub(crate) fn range(&self) -> Range<u32> {
+        match self {
+            Self::InMemory(src_by_dst) => 0..src_by_dst.len() as u32,
+            Self::Spilled(b) => b.range.clone(),
+        }
+    }
+
+    pub(crate) fn take_rows(
+        &self,
+        store: &ShuffleStore,
+        shard: u32,
+        manifest: &IndexManifest,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<ShardRows> {
+        let dim = manifest.config().dimension();
+        let mut rows = ShardRows::new(dim);
+        match (self, &store.backend) {
+            (Self::InMemory(src_by_dst), ShuffleBackend::InMemory { vec_shards, .. }) => {
+                for &src in src_by_dst.get(shard as usize).ok_or_else(corrupt)? {
+                    let taken = {
+                        let mut guard =
+                            lock_mutex(vec_shards.get(src as usize).ok_or_else(corrupt)?);
+                        std::mem::replace(&mut *guard, ShardRows::new(dim))
+                    };
+                    rows.append(taken);
+                }
+                Ok(rows)
+            }
+            (Self::Spilled(batch), ShuffleBackend::Spilled { quota, .. }) => {
+                batch.consume_frames(shard, quota, check, |raw| {
+                    decode_shard_slice(raw, manifest, &mut rows)
+                })?;
+                Ok(rows)
+            }
+            _ => Err(corrupt()),
+        }
+    }
+}
+
+pub(crate) enum VecShuffleCursor {
+    InMemory(Option<Vec<Vec<u32>>>),
+    Spilled(SpillBatchIter),
+}
+
+impl VecShuffleCursor {
+    pub(crate) fn next_batch(
+        &mut self,
+        store: &ShuffleStore,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<Option<VecShuffleBatch>> {
+        match self {
+            Self::InMemory(slot) => Ok(slot.take().map(VecShuffleBatch::InMemory)),
+            Self::Spilled(iter) => {
+                store.flush_locations()?;
+                Ok(iter.next_batch(check)?.map(VecShuffleBatch::Spilled))
+            }
+        }
+    }
+}
+
+/// Bucket record source handed to Wave 1b `EmitRecords`: either in-memory `Vec<Record>` or
+/// bounded-memory sorted spill frames.
+pub(crate) enum BucketRecords {
+    InMemory(Vec<Record>),
+    Spilled(SortedSpillRecords),
+}
+
+pub(crate) enum RecordShuffleBatch {
+    InMemory(Range<u32>),
+    Spilled(SpillBatch, SpillBatch),
+}
+
+impl RecordShuffleBatch {
+    pub(crate) fn range(&self) -> Range<u32> {
+        match self {
+            Self::InMemory(r) => r.clone(),
+            Self::Spilled(rec, _) => rec.range.clone(),
+        }
+    }
+
+    pub(crate) fn take_locations(
+        &self,
+        store: &ShuffleStore,
+        bucket: u32,
+        manifest: &IndexManifest,
+        out: &mut Vec<ShardLocation>,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<()> {
+        match (self, &store.backend) {
+            (Self::InMemory(_), ShuffleBackend::InMemory { loc_buckets, .. }) => {
+                let mut taken = std::mem::take(&mut *lock_mutex(
+                    loc_buckets.get(bucket as usize).ok_or_else(corrupt)?,
+                ));
+                if out.is_empty() {
+                    *out = taken;
+                } else {
+                    out.append(&mut taken);
+                }
+                Ok(())
+            }
+            (Self::Spilled(_, loc), ShuffleBackend::Spilled { quota, .. }) => {
+                loc.consume_frames(bucket, quota, check, |raw| {
+                    decode_shard_locations(raw, manifest, out)
+                })
+            }
+            _ => Err(corrupt()),
+        }
+    }
+
+    pub(crate) fn take_records(
+        &self,
+        store: &ShuffleStore,
+        bucket: u32,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<BucketRecords> {
+        match (self, &store.backend) {
+            (Self::InMemory(_), ShuffleBackend::InMemory { rec_buckets, .. }) => {
+                let mut guard = lock_mutex(rec_buckets);
+                let mut recs = std::mem::take(guard.get_mut(bucket as usize).ok_or_else(corrupt)?);
+                recs.sort_unstable_by(|a, b| a.id().cmp(b.id()));
+                if recs.windows(2).any(|w| w[0].id() == w[1].id()) {
+                    return Err(Error::new(ErrorKind::RecordAlreadyExists));
+                }
+                Ok(BucketRecords::InMemory(recs))
+            }
+            (Self::Spilled(rec, _), ShuffleBackend::Spilled { quota, .. }) => {
+                Ok(BucketRecords::Spilled(rec.open_sorted_records(
+                    bucket,
+                    Arc::clone(quota),
+                    check,
+                )?))
+            }
+            _ => Err(corrupt()),
+        }
+    }
+
+    /// Fails closed if an empty bucket omitted from the Shard Map somehow has spill files.
+    pub(crate) fn assert_empty_bucket(&self, bucket: u32) -> Result<()> {
+        if let Self::Spilled(rec, loc) = self
+            && (!rec.files_for(bucket)?.is_empty() || !loc.files_for(bucket)?.is_empty())
+        {
+            return Err(corrupt());
+        }
+        Ok(())
+    }
+}
+
+pub(crate) enum RecordShuffleCursor {
+    InMemory(Option<Range<u32>>),
+    Spilled(Box<(SpillBatchIter, SpillBatchIter)>),
+}
+
+impl RecordShuffleCursor {
+    pub(crate) fn next_batch(
+        &mut self,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<Option<RecordShuffleBatch>> {
+        match self {
+            Self::InMemory(slot) => Ok(slot.take().map(RecordShuffleBatch::InMemory)),
+            Self::Spilled(pair) => {
+                let rec = pair.0.next_batch(check)?;
+                let loc = pair.1.next_batch(check)?;
+                match (rec, loc) {
+                    (Some(r), Some(l)) if r.range == l.range => {
+                        Ok(Some(RecordShuffleBatch::Spilled(r, l)))
+                    }
+                    (None, None) => Ok(None),
+                    _ => Err(corrupt()),
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::api::{IndexConfig, Metric};
 
     #[test]
-    fn spill_buckets_cover_empty_direct_two_level_three_level_remap_and_ordering() {
+    fn spilled_shuffle_covers_empty_direct_two_level_remap_and_fd_bounds() {
         let ok = || Ok(());
 
-        // Zero-partition edge case yields no batches and leaks no quota.
+        // Zero partitions yields no batches and leaks no quota.
         let empty_dir = tempfile::tempdir().unwrap();
         let empty_quota = Arc::new(ScratchQuota::new(4096));
-        let empty = SpillBuckets::with_fanouts(
+        let empty = SpilledShuffle::new(
             empty_dir.path().to_path_buf(),
             "empty",
             0,
-            4,
-            4,
+            MAX_OPEN_FDS,
             Arc::clone(&empty_quota),
+        )
+        .unwrap();
+        assert!(
+            empty
+                .into_batches(None, &ok)
+                .unwrap()
+                .next_batch(&ok)
+                .unwrap()
+                .is_none()
         );
-        let mut empty_cursor = empty.into_cursor(None, &ok).unwrap();
-        assert!(empty_cursor.next_leaf_batch(&ok).unwrap().is_none());
         assert_eq!(empty_quota.live(), 0);
 
-        // Direct (3 <= 4), 2-level (10 <= 16), 3-level (25 > 16) with fanout=4.
-        for (partitions, with_remap) in [(3_u32, false), (3, true), (10, false), (25, true)] {
+        // Over MAX_LOCAL_PARTITIONS (4,096) fails closed with LimitExceeded.
+        assert_eq!(
+            SpilledShuffle::new(
+                empty_dir.path().to_path_buf(),
+                "too-many",
+                MAX_LOCAL_PARTITIONS + 1,
+                MAX_OPEN_FDS,
+                Arc::clone(&empty_quota),
+            )
+            .err()
+            .unwrap()
+            .kind(),
+            ErrorKind::LimitExceeded
+        );
+
+        // Direct (16 <= 64), 2-level (200), and full 4,096 max partitions with cross-group remap.
+        for (partitions, with_remap) in [
+            (16_u32, false),
+            (16, true),
+            (200, true),
+            (MAX_LOCAL_PARTITIONS, true),
+        ] {
             let dir = tempfile::tempdir().unwrap();
-            let quota = Arc::new(ScratchQuota::new(64 * 1024 * 1024));
-            let buckets = SpillBuckets::with_fanouts(
+            let quota = Arc::new(ScratchQuota::new(128 * 1024 * 1024));
+            let shuffle = SpilledShuffle::new(
                 dir.path().to_path_buf(),
                 "vec",
                 partitions,
-                4,
-                4,
+                LOC_WRITER_CAP,
                 Arc::clone(&quota),
-            );
+            )
+            .unwrap();
             let mut remap: Vec<u32> = (0..partitions).collect();
-            if with_remap && partitions >= 3 {
+            if with_remap {
                 remap[0] = partitions - 1;
-                remap[1] = 2;
+                remap[1] = partitions / 2;
+                remap[partitions as usize - 2] = 2;
             }
-            let mut expected: Vec<Vec<(u32, u32, Vec<u8>)>> = vec![Vec::new(); partitions as usize];
-            for run in [2_u32, 0, 1] {
-                for p in (0..partitions).rev() {
-                    if (run + p) % 2 == 0 {
-                        let body = format!("r{run}-p{p}").into_bytes();
-                        buckets.append(p, run, p, &body, &ok).unwrap();
-                        let dst = remap[p as usize] as usize;
-                        expected[dst].push((run, p, body));
-                    }
+            let mut expected: Vec<Vec<Vec<u8>>> = vec![Vec::new(); partitions as usize];
+            let step = (partitions / 128).max(1);
+            for p in (0..partitions).step_by(step as usize) {
+                for run in 0..2_u32 {
+                    let body = format!("r{run}-p{p}").into_bytes();
+                    shuffle.append(p, &body, &ok).unwrap();
+                    expected[remap[p as usize] as usize].push(body);
                 }
             }
             for list in &mut expected {
-                list.sort_by_key(|(r, p, _)| (*r, *p));
+                list.sort();
             }
-            let mut cursor = buckets
-                .into_cursor(with_remap.then_some(remap.as_slice()), &ok)
+
+            let mut iter = shuffle
+                .into_batches(with_remap.then_some(remap.as_slice()), &ok)
                 .unwrap();
+            let fds = iter.fds().cloned();
             let mut got: Vec<Vec<Vec<u8>>> = vec![Vec::new(); partitions as usize];
             let mut seen = 0_u32;
-            while let Some(batch) = cursor.next_leaf_batch(&ok).unwrap() {
-                assert!(batch.range.len() <= 4 || partitions <= 4);
+            while let Some(batch) = iter.next_batch(&ok).unwrap() {
+                assert!(batch.range.len() <= SPILL_FANOUT);
                 for p in batch.range.clone() {
                     batch
-                        .consume_ordered(p, &quota, &ok, |body| {
+                        .consume_frames(p, &quota, &ok, |body| {
                             got[p as usize].push(body.to_vec());
                             Ok(())
                         })
@@ -1117,8 +1703,21 @@ mod tests {
             }
             assert_eq!(seen, partitions);
             for p in 0..partitions as usize {
-                let exp: Vec<Vec<u8>> = expected[p].iter().map(|(_, _, b)| b.clone()).collect();
-                assert_eq!(got[p], exp, "mismatch at partition {p} (P={partitions})");
+                got[p].sort();
+                assert_eq!(
+                    got[p], expected[p],
+                    "mismatch at partition {p} (P={partitions})"
+                );
+            }
+            if let Some(fds) = fds {
+                assert!(
+                    fds.peak_live() <= MAX_OPEN_FDS,
+                    "peak open FDs {} exceeded {MAX_OPEN_FDS}",
+                    fds.peak_live()
+                );
+                if partitions == 200 {
+                    assert!(fds.opens() < 1_000, "unexpected open count {}", fds.opens());
+                }
             }
             assert_eq!(quota.live(), 0, "all spill scratch must be released");
             assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
@@ -1126,182 +1725,98 @@ mod tests {
     }
 
     #[test]
-    fn spill_buckets_bound_file_opens_and_support_over_65536_partitions() {
+    fn sorted_spill_records_yield_ascending_ids_reject_duplicates_and_release_quota() {
         let ok = || Ok(());
+        let cfg = IndexConfig::new(2, Metric::L2).unwrap();
         let dir = tempfile::tempdir().unwrap();
-        let quota = Arc::new(ScratchQuota::new(64 * 1024 * 1024));
-        let buckets = SpillBuckets::new(
+        let quota = Arc::new(ScratchQuota::new(4 * 1024 * 1024));
+        let shuffle = SpilledShuffle::new(
             dir.path().to_path_buf(),
-            "ids",
-            300,
-            SCATTER_SPILL_FANOUT,
+            "rec",
+            4,
+            MAX_OPEN_FDS,
             Arc::clone(&quota),
-        );
-        for run in 0..200_u32 {
-            for p in 0..300_u32 {
-                buckets.append(p, run, 0, b"xy", &ok).unwrap();
-            }
+        )
+        .unwrap();
+
+        for id in [b"z".as_slice(), b"a", b"m"] {
+            let mut rec = Record::new(Bytes::copy_from_slice(id), vec![1.0, 2.0], vec![])
+                .unwrap()
+                .with_payload(Bytes::from_static(b"payload"))
+                .unwrap();
+            let encoded = source::encode(&cfg, &mut rec).unwrap();
+            shuffle.append(1, &encoded, &ok).unwrap();
         }
-        let mut cursor = buckets.into_cursor(None, &ok).unwrap();
-        let mut total = 0_usize;
-        while let Some(batch) = cursor.next_leaf_batch(&ok).unwrap() {
-            for p in batch.range.clone() {
-                batch
-                    .consume_stream(p, &quota, &ok, |_, _, b| {
-                        assert_eq!(b, b"xy");
-                        total += 1;
-                        Ok(())
-                    })
-                    .unwrap();
-            }
+        // Bucket 2 gets a duplicate Record ID.
+        for _ in 0..2 {
+            let mut rec = Record::new(Bytes::from_static(b"dup"), vec![1.0, 2.0], vec![]).unwrap();
+            let encoded = source::encode(&cfg, &mut rec).unwrap();
+            shuffle.append(2, &encoded, &ok).unwrap();
         }
-        assert_eq!(total, 200 * 300);
-        // Total opens across write, split, and consumption stay O(partitions), not O(runs * P).
-        assert!(
-            cursor.file_opens() < 1_000,
-            "expected O(partitions) opens, got {}",
-            cursor.file_opens()
+
+        let mut iter = shuffle.into_batches(None, &ok).unwrap();
+        let batch = iter.next_batch(&ok).unwrap().unwrap();
+        {
+            let mut sorted = batch
+                .open_sorted_records(1, Arc::clone(&quota), &ok)
+                .unwrap();
+            assert_eq!(sorted.len(), 3);
+            let mut ids = Vec::new();
+            while let Some((id, _)) = sorted.next_frame().unwrap() {
+                ids.push(id);
+            }
+            assert_eq!(
+                ids,
+                vec![
+                    Bytes::from_static(b"a"),
+                    Bytes::from_static(b"m"),
+                    Bytes::from_static(b"z")
+                ]
+            );
+        }
+        assert_eq!(
+            batch
+                .open_sorted_records(2, Arc::clone(&quota), &ok)
+                .err()
+                .unwrap()
+                .kind(),
+            ErrorKind::RecordAlreadyExists
         );
         assert_eq!(quota.live(), 0);
-
-        // Over 65,536 partitions (e.g., tight-memory ID buckets) splits cleanly.
-        let dir2 = tempfile::tempdir().unwrap();
-        let quota2 = Arc::new(ScratchQuota::new(64 * 1024 * 1024));
-        let many = 70_000_u32;
-        let b2 = SpillBuckets::new(
-            dir2.path().to_path_buf(),
-            "big",
-            many,
-            SPILL_FANOUT,
-            Arc::clone(&quota2),
-        );
-        for p in [0, 123, 65_535, 65_536, 69_999] {
-            b2.append(p, 7, 0, &p.to_be_bytes(), &ok).unwrap();
-        }
-        let mut c2 = b2.into_cursor(None, &ok).unwrap();
-        let mut found = Vec::new();
-        while let Some(batch) = c2.next_leaf_batch(&ok).unwrap() {
-            for p in batch.range.clone() {
-                batch
-                    .consume_stream(p, &quota2, &ok, |t, _, b| {
-                        assert_eq!(t, 7);
-                        found.push((p, u32::from_be_bytes(b.try_into().unwrap())));
-                        Ok(())
-                    })
-                    .unwrap();
-            }
-        }
-        assert_eq!(
-            found,
-            vec![
-                (0, 0),
-                (123, 123),
-                (65_535, 65_535),
-                (65_536, 65_536),
-                (69_999, 69_999),
-            ]
-        );
-        assert_eq!(quota2.live(), 0);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 
     #[test]
-    fn spill_buckets_detect_header_and_body_tamper_truncation_and_enforce_quota() {
+    fn scratch_quota_rejects_oversized_writes_and_reclaims_upper_files() {
         let ok = || Ok(());
         let dir = tempfile::tempdir().unwrap();
-        let quota = Arc::new(ScratchQuota::new(40));
-        let buckets = SpillBuckets::new(
-            dir.path().to_path_buf(),
-            "q",
-            4,
-            SPILL_FANOUT,
-            Arc::clone(&quota),
-        );
-        // 28-byte header + 12-byte body = 40 bytes fits; next append exceeds 40-byte quota.
-        buckets.append(0, 5, 9, &[1_u8; 12], &ok).unwrap();
+        let entries = vec![(
+            PartitionKey::new(20).unwrap(),
+            TrainedCentroid::new(vec![1.0, 2.0], 0.5).unwrap(),
+        )];
+
+        let mem = ShuffleStore::in_memory(2, 2, 2);
+        mem.put_shard_upper(0, 1, 2, entries.clone(), &ok).unwrap();
+        assert_eq!(mem.take_shard_upper(0, 1, 2).unwrap(), entries);
         assert_eq!(
-            buckets.append(1, 0, 0, &[2_u8; 1], &ok).unwrap_err().kind(),
+            mem.take_shard_upper(0, 1, 2).unwrap_err().kind(),
+            ErrorKind::Corruption
+        );
+
+        let disk = ShuffleStore::spilled(dir.path().to_path_buf(), 64 * 1024, 2, 2).unwrap();
+        disk.put_shard_upper(0, 1, 2, entries.clone(), &ok).unwrap();
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+        assert_eq!(disk.take_shard_upper(0, 1, 2).unwrap(), entries);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+        let (written, peak) = disk.scratch_stats();
+        assert!(written > 0 && peak > 0);
+
+        let tiny = ShuffleStore::spilled(dir.path().to_path_buf(), 4, 2, 2).unwrap();
+        assert_eq!(
+            tiny.put_shard_upper(0, 1, 2, entries, &ok)
+                .unwrap_err()
+                .kind(),
             ErrorKind::LimitExceeded
-        );
-        // Failed append must not leak quota.
-        assert_eq!(quota.live(), 40);
-        let mut cursor = buckets.into_cursor(None, &ok).unwrap();
-        let batch = cursor.next_leaf_batch(&ok).unwrap().unwrap();
-        let p0 = batch.files_for(0).unwrap()[0].clone();
-        let orig = fs::read(&p0).unwrap();
-
-        // Tamper a header tag byte (`tag_a` at offset 4) and verify fail-closed `Corruption`.
-        let mut bad_hdr = orig.clone();
-        bad_hdr[7] ^= 0x01;
-        fs::write(&p0, &bad_hdr).unwrap();
-        assert_eq!(
-            batch
-                .consume_stream(0, &quota, &ok, |_, _, _| Ok(()))
-                .unwrap_err()
-                .kind(),
-            ErrorKind::Corruption
-        );
-
-        // Tamper one payload byte and verify fail-closed `Corruption`.
-        let mut bad_body = orig.clone();
-        *bad_body.last_mut().unwrap() ^= 0xff;
-        fs::write(&p0, &bad_body).unwrap();
-        assert_eq!(
-            batch
-                .consume_stream(0, &quota, &ok, |_, _, _| Ok(()))
-                .unwrap_err()
-                .kind(),
-            ErrorKind::Corruption
-        );
-
-        // Truncate inside the header and verify fail-closed `Corruption`.
-        let mut trunc = orig;
-        trunc.truncate(10);
-        fs::write(&p0, &trunc).unwrap();
-        assert_eq!(
-            batch
-                .consume_ordered(0, &quota, &ok, |_| Ok(()))
-                .unwrap_err()
-                .kind(),
-            ErrorKind::Corruption
-        );
-
-        // Quota exceeded during a multi-level split fails with `LimitExceeded`:
-        // 2 * 36 = 72 bytes fit initially, then splitting needs 72 + 36 > 80 before parent unlink.
-        let split_dir = tempfile::tempdir().unwrap();
-        let split_quota = Arc::new(ScratchQuota::new(80));
-        let split_b = SpillBuckets::with_fanouts(
-            split_dir.path().to_path_buf(),
-            "sp",
-            8,
-            4,
-            4,
-            Arc::clone(&split_quota),
-        );
-        split_b.append(0, 0, 0, &[7_u8; 8], &ok).unwrap();
-        split_b.append(1, 0, 0, &[8_u8; 8], &ok).unwrap();
-        let mut split_c = split_b.into_cursor(None, &ok).unwrap();
-        assert_eq!(
-            split_c.next_leaf_batch(&ok).err().unwrap().kind(),
-            ErrorKind::LimitExceeded
-        );
-    }
-
-    #[test]
-    fn checksummed_bytes_round_trip_and_reject_tamper() {
-        let ok = || Ok(());
-        let dir = tempfile::tempdir().unwrap();
-        let quota = ScratchQuota::new(4096);
-        let p_buf = dir.path().join("buf.bin");
-        let payload = b"checksummed shard upper payload";
-        write_checksummed_bytes(&p_buf, payload, &quota, &ok).unwrap();
-        assert_eq!(read_checksummed_bytes(&p_buf).unwrap(), payload);
-
-        let mut bad = fs::read(&p_buf).unwrap();
-        bad[0] ^= 0xff;
-        fs::write(&p_buf, &bad).unwrap();
-        assert_eq!(
-            read_checksummed_bytes(&p_buf).unwrap_err().kind(),
-            ErrorKind::Corruption
         );
     }
 }

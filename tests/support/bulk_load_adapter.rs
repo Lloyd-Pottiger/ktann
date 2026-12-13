@@ -1,13 +1,13 @@
 //! Real-adapter persistence, reopen recovery, and update checks for sharded Bulk Build.
 
 use std::path::Path;
+use std::sync::Arc;
 
 use bytes::Bytes;
 use ktann::api::{
     BulkBuildOptions, BulkBuildStatus, BulkWorkerOptions, DataType, ErrorKind, FieldId,
     FieldSchema, IndexConfig, Metric, Record, RuntimeConfig, Value,
 };
-use ktann::bulk::InputSnapshot;
 use ktann::runtime::Runtime;
 use ktann::storage::backend::Backend;
 
@@ -99,21 +99,20 @@ async fn exercise_mode<B: Backend>(
         config.without_local_graph()
     };
     let record_count: u64 = if updates { 4000 } else { 128 };
-    let source = InputSnapshot::create(
-        &directory.join("source"),
-        config,
-        2 * 1024 * 1024,
-        (0..record_count).map(|id| {
-            let bucket = if updates { 0 } else { (id % 2) as i64 };
-            Record::new(
-                Bytes::copy_from_slice(&id.to_be_bytes()),
-                vector_for(id),
-                vec![Value::I64(bucket)],
-            )
-            .and_then(|r| r.with_payload(Bytes::from_static(b"data")))
-        }),
-    )
-    .unwrap();
+    let records: Arc<Vec<Record>> = Arc::new(
+        (0..record_count)
+            .map(|id| {
+                let bucket = if updates { 0 } else { (id % 2) as i64 };
+                Record::new(
+                    Bytes::copy_from_slice(&id.to_be_bytes()),
+                    vector_for(id),
+                    vec![Value::I64(bucket)],
+                )
+                .and_then(|r| r.with_payload(Bytes::from_static(b"data")))
+                .unwrap()
+            })
+            .collect(),
+    );
     let tree = BulkBuildOptions::new().with_sample_items(16).unwrap();
     let runtime = Runtime::new(
         backend(),
@@ -121,7 +120,7 @@ async fn exercise_mode<B: Backend>(
     )
     .unwrap();
     let job = runtime
-        .start_bulk_build("bulk-loader", &source, tree)
+        .start_bulk_build("bulk-loader", config, record_count, [7; 32])
         .await
         .unwrap();
     let id = job.logical_index_id();
@@ -146,7 +145,8 @@ async fn exercise_mode<B: Backend>(
     // An engine runs every unit, then its driver crashes before publication.
     let engine = bulk_driver::Engine {
         workers: vec![job.clone()],
-        input: source.clone(),
+        records: Arc::clone(&records),
+        build_options: tree,
         options: vec![worker.clone()],
     };
     let (prepared, grant, receipts) = engine.load(bulk_driver::Faults::default()).await.unwrap();
@@ -179,7 +179,18 @@ async fn exercise_mode<B: Backend>(
 
     let raw = backend();
     reopened.publish(receipts).await.unwrap();
-    let index = reopened.complete(worker.clone()).await.unwrap();
+    let recs = Arc::clone(&records);
+    let index = reopened
+        .complete(
+            move || {
+                let r = Arc::clone(&recs);
+                (0..r.len()).map(move |i| Ok(r[i].clone()))
+            },
+            tree,
+            worker.clone(),
+        )
+        .await
+        .unwrap();
     let verified = index
         .verify(ktann::api::VerifyOptions::default())
         .await

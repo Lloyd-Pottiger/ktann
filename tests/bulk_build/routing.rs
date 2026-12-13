@@ -14,7 +14,6 @@ use ktann::api::{
     RoutingMode, RuntimeConfig, SearchOptions, SearchOutcome, SearchRequest, Value,
     VerifyIssueKind, VerifyOptions,
 };
-use ktann::bulk::InputSnapshot;
 use ktann::runtime::Runtime;
 use ktann::storage::backend::{
     AdmissionBudget, Backend, HardLimits, ReadOps, ScanLimits, WriteTxn,
@@ -55,20 +54,22 @@ async fn build(
     keyed: bool,
     count: u64,
 ) -> Runtime<MemoryBackend> {
-    let dir = tempfile::tempdir().unwrap();
     let runtime = runtime(backend);
-    let input = InputSnapshot::create(
-        &dir.path().join("input"),
-        config(metric, keyed).with_local_graph(LocalGraphConfig::new(2, 8, [41; 32]).unwrap()),
-        1 << 20,
-        (0..count).map(|id| Ok(row(id))),
-    )
-    .unwrap();
+    let cfg =
+        config(metric, keyed).with_local_graph(LocalGraphConfig::new(2, 8, [41; 32]).unwrap());
+    let records: Arc<Vec<Record>> = Arc::new((0..count).map(row).collect());
     let job = runtime
-        .start_bulk_build("routing", &input, construction_options())
+        .start_bulk_build("routing", cfg, count, [1; 32])
         .await
         .unwrap();
-    let index = job.complete(BulkWorkerOptions::new()).await.unwrap();
+    let index = job
+        .complete(
+            super::common::record_stream(records),
+            construction_options(),
+            BulkWorkerOptions::new(),
+        )
+        .await
+        .unwrap();
     assert_verified(&index, None).await;
     runtime
 }
@@ -80,7 +81,6 @@ pub(crate) async fn build_graph_bearing(
     min_internal: u32,
     max_internal: u32,
 ) -> Runtime<MemoryBackend> {
-    let dir = tempfile::tempdir().unwrap();
     let runtime = runtime(backend);
     let cfg = IndexConfig::new(3, metric)
         .unwrap()
@@ -93,18 +93,19 @@ pub(crate) async fn build_graph_bearing(
         ])
         .unwrap()
         .with_local_graph(LocalGraphConfig::new(4, 32, [41; 32]).unwrap());
-    let input = InputSnapshot::create(
-        &dir.path().join("input"),
-        cfg,
-        1 << 20,
-        (0..count).map(|id| Ok(row(id))),
-    )
-    .unwrap();
+    let records: Arc<Vec<Record>> = Arc::new((0..count).map(row).collect());
     let job = runtime
-        .start_bulk_build("routing", &input, construction_options())
+        .start_bulk_build("routing", cfg, count, [2; 32])
         .await
         .unwrap();
-    let index = job.complete(BulkWorkerOptions::new()).await.unwrap();
+    let index = job
+        .complete(
+            super::common::record_stream(records),
+            construction_options(),
+            BulkWorkerOptions::new(),
+        )
+        .await
+        .unwrap();
     assert_verified(&index, None).await;
     runtime
 }
@@ -759,7 +760,6 @@ async fn verify_detects_unvisited_multi_parent_dag_edge() {
 async fn filtered_search_finds_sparse_matches_across_tree_levels() {
     const COUNT: u64 = 512;
     const K: usize = 5;
-    let dir = tempfile::tempdir().unwrap();
     let rt = runtime(MemoryBackend::new());
     let cfg = IndexConfig::new(1, Metric::L2)
         .unwrap()
@@ -770,24 +770,27 @@ async fn filtered_search_finds_sparse_matches_across_tree_levels() {
         .with_internal_partition_entries(2, 4)
         .unwrap();
     let vector = |id: u64| ((id * 73) % COUNT) as f32;
-    let input = InputSnapshot::create(
-        &dir.path().join("input"),
-        cfg,
-        1 << 20,
-        (0..COUNT).map(|id| {
-            Record::new(
-                Bytes::copy_from_slice(&id.to_be_bytes()),
-                vec![vector(id)],
-                vec![Value::I64(i64::try_from(id).unwrap())],
-            )
-        }),
-    )
-    .unwrap();
+    let records: Arc<Vec<Record>> = Arc::new(
+        (0..COUNT)
+            .map(|id| {
+                Record::new(
+                    Bytes::copy_from_slice(&id.to_be_bytes()),
+                    vec![vector(id)],
+                    vec![Value::I64(i64::try_from(id).unwrap())],
+                )
+                .unwrap()
+            })
+            .collect(),
+    );
     let index = rt
-        .start_bulk_build("filtered", &input, construction_options())
+        .start_bulk_build("filtered", cfg, COUNT, [3; 32])
         .await
         .unwrap()
-        .complete(BulkWorkerOptions::new())
+        .complete(
+            super::common::record_stream(records),
+            construction_options(),
+            BulkWorkerOptions::new(),
+        )
         .await
         .unwrap();
 

@@ -12,14 +12,12 @@ use std::collections::{BTreeMap, BinaryHeap};
 use bytes::Bytes;
 use xxhash_rust::xxh3::{xxh3_64, xxh3_128_with_seed};
 
-use crate::api::{Error, ErrorKind, Result};
+use crate::api::{Error, ErrorKind, Record, Result};
 use crate::search::numeric::{VectorKernel, add_to_centroid_sum, compare_finite};
 use crate::storage::keys::TreeKey;
 use crate::storage::values::{IndexManifest, source};
 
 use super::clustering::{self, max_abs_finite};
-
-use super::input::InputSnapshot;
 
 pub(super) const SAMPLE_SEED: u64 = 0x6b74_616e_6e62_756c;
 const SHARD_PLAN_SAMPLES_PER_SHARD: usize = 128;
@@ -94,6 +92,9 @@ pub(crate) struct ShardPlan {
     /// Mean sampled resident row metadata bytes (`tree_key + id + encoded non-Tree-Key fields`,
     /// excluding `OpaquePayload`; local sizing hint, not serialized).
     pub sampled_mean_meta_bytes: u64,
+    /// Mean sampled raw record footprint (`id + VectorRecord + OpaquePayload`; local sizing hint,
+    /// not serialized).
+    pub sampled_mean_record_bytes: u64,
 }
 
 /// Record-ID bucket count before the sample's distinct-ID limit: about `16,384` rows per
@@ -113,16 +114,21 @@ fn id_bucket_target(total_items: u64, mean_id_bytes: u64, memory_bytes: usize) -
 struct SampleKey(u128, Bytes, usize);
 
 impl ShardPlan {
-    /// Samples uniformly across segments and constructs a deterministic coarse shard plan
-    /// whose shard size adapts to `worker_memory_bytes`.
-    pub(crate) fn build(
-        snapshot: &InputSnapshot,
+    /// Builds a deterministic coarse shard and Record-ID-bucket plan from a caller-provided
+    /// sample stream of source records, returning `(plan, seen_records)`.
+    ///
+    /// Keeps the `sample_cap` records with smallest `(xxh3_128(id, SAMPLE_SEED), id)`, so
+    /// feeding either a pre-drawn sample or the full dataset is deterministic and bounded by
+    /// `worker_memory_bytes / 2`.
+    pub(crate) fn build_from_sample(
+        sample: impl IntoIterator<Item = Result<Record>>,
+        total_items: u64,
         manifest: &IndexManifest,
         sample_items: usize,
         worker_memory_bytes: usize,
         parallelism: usize,
         check: &(dyn Fn() -> Result<()> + Sync),
-    ) -> Result<Self> {
+    ) -> Result<(Self, u64)> {
         check()?;
         let config = manifest.config();
         let row_bytes = config.dimension().saturating_mul(4).saturating_add(128);
@@ -130,17 +136,24 @@ impl ShardPlan {
             return Err(Error::new(ErrorKind::LimitExceeded));
         }
 
-        let total_items = snapshot.manifest().items();
         if total_items == 0 {
-            return Ok(Self {
-                id_bounds: Vec::new(),
-                heavy_trees: Vec::new(),
-                light_shard_start: 0,
-                light_shard_count: 0,
-                total_shards: 0,
-                sampled_mean_id_bytes: 0,
-                sampled_mean_meta_bytes: 0,
-            });
+            if let Some(first) = sample.into_iter().next() {
+                first?;
+                return Err(Error::invalid_argument());
+            }
+            return Ok((
+                Self {
+                    id_bounds: Vec::new(),
+                    heavy_trees: Vec::new(),
+                    light_shard_start: 0,
+                    light_shard_count: 0,
+                    total_shards: 0,
+                    sampled_mean_id_bytes: 0,
+                    sampled_mean_meta_bytes: 0,
+                    sampled_mean_record_bytes: 0,
+                },
+                0,
+            ));
         }
 
         let kernel = manifest.vector_kernel()?;
@@ -176,75 +189,67 @@ impl ShardPlan {
             .max(desired_shards.saturating_mul(SHARD_PLAN_SAMPLES_PER_SHARD))
             .min(mem_sample_cap);
 
-        type SamplePayload = (TreeKey, Box<[f32]>, u64);
+        type SamplePayload = (TreeKey, Box<[f32]>, u64, u64);
         let has_leaf_fields = !manifest.leaf_field_schemas().is_empty();
-        let segments = snapshot.segments();
         let mut heap: BinaryHeap<SampleKey> = BinaryHeap::new();
         let mut payloads: Vec<Option<SamplePayload>> = Vec::new();
-        let mut vec_buf = vec![0.0_f32; config.dimension()];
+        let mut seen = 0_u64;
 
-        let seg_stride = if segments.len() > sample_cap {
-            (segments.len() / sample_cap.max(1)).max(1)
-        } else {
-            1
-        };
-        let visited_segs = segments.len().div_ceil(seg_stride).max(1);
-        for seg_idx in (0..segments.len()).step_by(seg_stride) {
-            check()?;
-            let stride = if total_items <= sample_cap as u64 {
-                1
+        for item in sample {
+            if seen.is_multiple_of(256) {
+                check()?;
+            }
+            let mut record = item?;
+            record.validate(config.dimension(), config.fields())?;
+            seen = seen
+                .checked_add(1)
+                .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
+            if seen > total_items {
+                return Err(Error::invalid_argument());
+            }
+            let id = record.id();
+            let hash = xxh3_128_with_seed(id, SAMPLE_SEED);
+            if heap.len() == sample_cap
+                && heap.peek().is_some_and(|max| (hash, id) >= (max.0, &max.1))
+            {
+                continue;
+            }
+            let tree_key = source::project_tree_key(manifest, record.fields())?;
+            let leaf_fields_len = if has_leaf_fields {
+                source::encoded_leaf_row_fields_len(manifest, record.fields())? as u64
             } else {
-                let per_seg = ((sample_cap as u128 * 2) / visited_segs as u128).max(1) as u64;
-                (segments[seg_idx].items / per_seg).max(1)
+                0
             };
-            let mut visited = 0_u64;
-            snapshot
-                .encoded_segment(seg_idx)?
-                .visit_strided_frames(stride, |frame_bytes| {
-                    if visited.is_multiple_of(64) {
-                        check()?;
-                    }
-                    visited += 1;
-                    let (id, fields, _) =
-                        source::decode_into_buf(config, frame_bytes, &mut vec_buf)?;
-                    let hash = xxh3_128_with_seed(&id, SAMPLE_SEED);
-                    if heap.len() == sample_cap
-                        && heap
-                            .peek()
-                            .is_some_and(|max| (hash, &id) >= (max.0, &max.1))
-                    {
-                        return Ok(());
-                    }
-                    let tree_key = source::project_tree_key(manifest, &fields)?;
-                    let leaf_fields_len = if has_leaf_fields {
-                        source::encoded_leaf_row_fields_len(manifest, &fields)? as u64
-                    } else {
-                        0
-                    };
-                    let meta_len = (tree_key.as_bytes().len() as u64)
-                        .saturating_add(id.len() as u64)
-                        .saturating_add(leaf_fields_len);
-                    let rot_vec = kernel.preprocess(&vec_buf)?;
-                    let slot = if heap.len() < sample_cap {
-                        payloads.push(Some((tree_key, rot_vec, meta_len)));
-                        payloads.len() - 1
-                    } else {
-                        let evicted = heap.pop().expect("non-empty heap").2;
-                        payloads[evicted] = Some((tree_key, rot_vec, meta_len));
-                        evicted
-                    };
-                    heap.push(SampleKey(hash, id, slot));
-                    Ok(())
-                })?;
+            let meta_len = (tree_key.as_bytes().len() as u64)
+                .saturating_add(id.len() as u64)
+                .saturating_add(leaf_fields_len);
+            let rec_len = source::estimated_record_bytes(config, &record)? as u64;
+            let rot_vec = kernel.preprocess(record.vector())?;
+            let id_owned = id.clone();
+            let slot = if heap.len() < sample_cap {
+                payloads.push(Some((tree_key, rot_vec, meta_len, rec_len)));
+                payloads.len() - 1
+            } else {
+                let evicted = heap.pop().expect("non-empty heap").2;
+                payloads[evicted] = Some((tree_key, rot_vec, meta_len, rec_len));
+                evicted
+            };
+            heap.push(SampleKey(hash, id_owned, slot));
+        }
+
+        if seen == 0 {
+            return Err(Error::invalid_argument());
         }
 
         let mut sample_meta_bytes = 0_u64;
+        let mut sample_record_bytes = 0_u64;
         let mut samples: Vec<(Bytes, TreeKey, Box<[f32]>)> = heap
             .into_vec()
             .into_iter()
             .map(|SampleKey(_, id, slot)| {
-                let (tk, rv, meta_len) = payloads[slot].take().expect("occupied slot");
+                let (tk, rv, meta_len, rec_len) = payloads[slot].take().expect("occupied slot");
                 sample_meta_bytes = sample_meta_bytes.saturating_add(meta_len);
+                sample_record_bytes = sample_record_bytes.saturating_add(rec_len);
                 (id, tk, rv)
             })
             .collect();
@@ -255,6 +260,7 @@ impl ShardPlan {
         let sample_id_bytes: u64 = samples.iter().map(|(id, _, _)| id.len() as u64).sum();
         let sampled_mean_id_bytes = sample_id_bytes / sample_len as u64;
         let sampled_mean_meta_bytes = sample_meta_bytes / sample_len as u64;
+        let sampled_mean_record_bytes = sample_record_bytes / sample_len as u64;
         let desired_buckets =
             id_bucket_target(total_items, sampled_mean_id_bytes, worker_memory_bytes);
         let mut unique_ids: Vec<&Bytes> = samples.iter().map(|(id, _, _)| id).collect();
@@ -363,15 +369,19 @@ impl ShardPlan {
             .filter(|&tot| (tot as usize) <= MAX_TOTAL_SHARDS)
             .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
 
-        Ok(Self {
-            id_bounds,
-            heavy_trees,
-            light_shard_start,
-            light_shard_count,
-            total_shards,
-            sampled_mean_id_bytes,
-            sampled_mean_meta_bytes,
-        })
+        Ok((
+            Self {
+                id_bounds,
+                heavy_trees,
+                light_shard_start,
+                light_shard_count,
+                total_shards,
+                sampled_mean_id_bytes,
+                sampled_mean_meta_bytes,
+                sampled_mean_record_bytes,
+            },
+            seen,
+        ))
     }
 
     /// Resident heap bytes held by decoded coarse centers, super-centers, and ID splitters.
@@ -1606,6 +1616,7 @@ mod tests {
             total_shards: n,
             sampled_mean_id_bytes: 0,
             sampled_mean_meta_bytes: 0,
+            sampled_mean_record_bytes: 0,
         }
     }
 
