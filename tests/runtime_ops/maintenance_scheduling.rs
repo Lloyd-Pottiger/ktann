@@ -536,7 +536,7 @@ async fn queue_loss_leaves_searchable_state_and_reopen_resumes_it() {
     let before = topology(&backend, &waiting_index).await;
     wait_for_runtime_debug(
         &waiting_runtime,
-        "settled: 1",
+        "deferred: 1",
         "startup hint scan finishes its first progress probe",
     )
     .await;
@@ -696,7 +696,20 @@ async fn unknown_outcome_applied_is_resumed_idempotently() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unknown_outcome_recovers_in_process_after_backoff() {
-    let backend = backend();
+    // Tight `max_mutations = 20` forces `expose_split` (`Ready -> DrainingSplit`)
+    // so `UnknownApplied` leaves a durable `DrainingSplit` source that must
+    // resume in-process without deferring behind the 24h probe interval.
+    let backend = MemoryBackend::with_test_config(TestConfig::new(
+        HardLimits {
+            max_key_bytes: 1_024,
+            max_value_bytes: 4_096,
+        },
+        AdmissionBudget {
+            max_mutations: 20,
+            max_mutation_bytes: 1 << 20,
+            mutation_key_overhead_bytes: 0,
+        },
+    ));
     let seed_runtime = Runtime::new(backend.clone(), runtime_config(0, 4, 1)).expect("runtime");
     let seed_index = seed_runtime
         .create_index("backoff-recover", index_config(1, 4))
@@ -736,7 +749,9 @@ async fn unknown_outcome_recovers_in_process_after_backoff() {
         "worker did not recover automatically after bounded backoff",
     )
     .await;
-    assert!(format!("{runtime:?}").contains("retired: 1"));
+    let rendered = format!("{runtime:?}");
+    assert!(rendered.contains("retired: 1"), "{rendered}");
+    assert!(rendered.contains("deferred: 0"), "{rendered}");
     assert_converged(&backend, &index, &model).await;
     assert_records(&index, &model).await;
     runtime.shutdown().await.expect("shutdown");
@@ -1039,13 +1054,13 @@ async fn search_is_strictly_read_only_and_enqueues_no_fixups() {
         .expect("open");
     wait_for_runtime_debug(
         &active_runtime,
-        "settled: 1",
+        "deferred: 1",
         "startup scan completes initial progress probe",
     )
     .await;
 
     let debug_before = format!("{active_runtime:?}");
-    assert!(debug_before.contains("enqueued: 1"), "{debug_before}");
+    assert!(debug_before.contains("enqueued: 0"), "{debug_before}");
     backend.reset_operation_counts();
     let history_before = backend.history().len();
     for query in [0.1_f32, 1.1, 2.1, 3.1, 4.1] {
