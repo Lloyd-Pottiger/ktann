@@ -269,7 +269,7 @@ impl Frontier {
         }
     }
 
-    pub(super) fn total_retained_bytes(
+    fn total_retained_bytes(
         &self,
         context: &VisitContext<'_>,
         children: usize,

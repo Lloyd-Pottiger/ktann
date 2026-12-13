@@ -97,8 +97,7 @@ impl SearchOptions {
     ///
     /// With a residual leaf predicate, each Tree Key targets this much
     /// effective-leaf credit (`EffectiveLeaves`, concave in per-leaf match
-    /// density), continuing across upper branches (and falling back lazily to
-    /// Exact on HNSW parents whose selected leaves run dry) as needed.
+    /// density), continuing across upper branches as needed.
     /// Unfiltered searches retain level-scaled top-B selection. All searches
     /// still share the total visited-partition budget.
     ///
@@ -188,17 +187,15 @@ impl SearchRequest {
         self
     }
 
-    /// Sets request Search Budgets, beam width, internal routing mode, and HNSW
-    /// exploration width.
+    /// Sets request Search Budgets and leaf-level base beam width.
     #[must_use]
     pub const fn with_options(mut self, options: SearchOptions) -> Self {
         self.options = options;
         self
     }
 
-    /// Validates dimension, routing compatibility, Filter Predicate, and
-    /// effective Search Budgets against `config` and `defaults` without
-    /// mutating this request.
+    /// Validates dimension, Filter Predicate, and effective Search Budgets
+    /// against `config` and `defaults` without mutating this request.
     pub fn validate(&self, config: &IndexConfig, defaults: SearchBudgets) -> Result<SearchBudgets> {
         let budgets = Self::validate_shape(self.vector.len(), self.options, config, defaults)?;
         if let Some(predicate) = &self.predicate {

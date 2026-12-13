@@ -8,41 +8,10 @@
 //! Series use the `ktann.*` namespace. Durations are seconds, sizes are bytes,
 //! and ratios are in `0.0..=1.0`. Names and span nesting are internal details.
 //!
-//! # Metric inventory
-//!
-//! | Name | Kind | Labels |
-//! | --- | --- | --- |
-//! | `ktann.operation.total` | counter | operation, outcome |
-//! | `ktann.operation.duration` | histogram | operation, outcome |
-//! | `ktann.foreground.admission` | counter | operation, outcome |
-//! | `ktann.write.retries` | counter | operation |
-//! | `ktann.mutation.stage.duration` | histogram | stage |
-//! | `ktann.write.attempts` | counter | operation, outcome |
-//! | `ktann.write.mutations` | counter | operation, outcome |
-//! | `ktann.write.mutation_bytes` | counter | operation, outcome |
-//! | `ktann.write.commit.duration` | histogram | operation, outcome |
-//! | `ktann.search.leaf_entries` | histogram | — |
-//! | `ktann.search.budget.usage` | histogram | dimension |
-//! | `ktann.search.budget.exhausted` | counter | dimension |
-//! | `ktann.search.stage.duration` | histogram | stage |
-//! | `ktann.routing.graph_loads` | counter | — |
-//! | `ktann.routing.restore_seconds` | histogram | — |
-//! | `ktann.cache.lookup` | counter | level, result |
-//! | `ktann.cache.install` | counter | level, result |
-//! | `ktann.cache.bytes` | gauge | — |
-//! | `ktann.fixup.admission` | counter | outcome |
-//! | `ktann.fixup.backlog` | gauge | — |
-//! | `ktann.fixup.execution` | counter | outcome |
-//! | `ktann.fixup.steps` | counter | kind, result |
-//! | `ktann.fixup.drain.entries` | histogram | kind |
-//! | `ktann.fixup.recovery.saturated` | counter | outcome |
-//! | `ktann.verify.reports` | counter | outcome |
-//! | `ktann.verify.issues` | counter | kind |
-//!
-//! Backend adapters additionally emit `ktann.backend.commit`
-//! {backend, outcome} and, for RocksDB, `ktann.backend.blocking.wait` and
-//! `ktann.backend.blocking.held` {backend}; those names are adapter-local
-//! because adapters are separate crates.
+//! See `docs/design/runtime-operations.md` section 5 for the authoritative
+//! `ktann.*` metric inventory, label allowlist, and redaction contract;
+//! `metrics::names` defines the crate-emitted series names. Backend adapters
+//! additionally emit adapter-local `ktann.backend.*` series.
 
 pub(crate) mod labels;
 pub(crate) mod metrics;

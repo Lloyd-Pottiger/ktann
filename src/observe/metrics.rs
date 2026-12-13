@@ -20,8 +20,8 @@ use super::labels::{
     SearchStage, VerifyCompletion, WriteAttemptOutcome, verify_issue_index,
 };
 
-/// The metric names of the `ktann.*` namespace; the inventory table in
-/// [`super`](crate::observe) documents kind and labels of each series.
+/// The metric names of the `ktann.*` namespace (documented in
+/// `docs/design/runtime-operations.md` section 5).
 pub(crate) mod names {
     pub(crate) const OPERATION_TOTAL: &str = "ktann.operation.total";
     pub(crate) const OPERATION_DURATION: &str = "ktann.operation.duration";

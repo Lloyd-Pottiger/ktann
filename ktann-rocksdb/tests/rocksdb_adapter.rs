@@ -114,9 +114,9 @@ async fn rocksdb_adapter_preserves_the_backend_contract() {
             Some(key(b"isolated")),
         );
 
-        // Adapter-specific: pages above the previous 80 KiB ceiling fit in one
-        // page while a scan page is capped at the adapter's 1 MiB byte ceiling
-        // even when the caller requests an unbounded byte limit.
+        // Adapter-specific: multi-entry pages fit within the adapter's 1 MiB
+        // scan-page byte ceiling, while larger scans cap at 1 MiB even when
+        // the caller requests an unbounded byte limit.
         let mut seed = primary.begin_write().await.expect("begin scan seed");
         let medium_value = Bytes::from(vec![5; 60_000]);
         seed.put(key(b"med/a"), medium_value.clone())
@@ -302,8 +302,8 @@ async fn concurrent_protected_create_conflicts_instead_of_overwriting() {
         .expect("second put");
 
     first.commit().await.expect("first commit wins");
-    // The loser observes RocksDB's real optimistic-conflict error, classified
-    // as a retryable abort rather than a silent overwrite.
+    // The loser conflicts in the adapter's ConflictTracker and aborts with a
+    // retryable abort rather than silently overwriting the winner.
     let error = second.commit().await.expect_err("second create conflicts");
     assert_eq!(error.kind(), ErrorKind::RetryableAbort);
 

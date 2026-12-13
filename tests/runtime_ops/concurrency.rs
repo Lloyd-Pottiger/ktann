@@ -148,11 +148,11 @@ async fn seeded_interleaving_converges_with_exact_membership() {
 }
 
 /// The same seeded interleaving, but with the Runtime's real background Fixup
-/// workers performing all Structure Maintenance: foreground mutations and
-/// searches offer discovered partitions to the demand-driven queue and the
-/// workers settle the tree with no manual drive. The scripts are unchanged,
-/// so the final model stays interleaving-independent and the same
-/// exact-membership audit must pass.
+/// workers performing all Structure Maintenance: foreground mutations offer
+/// actionable partitions to the demand-driven queue (and persisted
+/// `MaintenanceHint`s backstop recovery), so the workers settle the tree with
+/// no manual drive. The scripts are unchanged, so the final model stays
+/// interleaving-independent and the same exact-membership audit must pass.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn seeded_interleaving_with_background_fixups_converges() {
     let backend = MemoryBackend::with_test_config(TestConfig::default());
@@ -170,8 +170,7 @@ async fn seeded_interleaving_with_background_fixups_converges() {
     let tasks = spawn_scripts(&index);
     let model = join_models(tasks).await;
 
-    // Background workers settle the topology; each settle poll offers cold
-    // work through an ordinary search.
+    // Background workers and persisted MaintenanceHint recovery settle the topology.
     audit::settle(&index, &backend, model.len() as u32).await;
 
     let report = audit::run(&backend, logical_index_id, &model)

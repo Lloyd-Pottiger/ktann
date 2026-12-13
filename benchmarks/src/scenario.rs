@@ -47,7 +47,7 @@ pub struct ScenarioSpec {
     pub partition_cache_bytes: u64,
     /// Runtime foreground concurrency and wait bound.
     pub foreground_limit: usize,
-    /// RocksDB native actor bound; ignored by other Backends.
+    /// RocksDB native blocking-permit pool bound; ignored by other Backends.
     pub blocking_resource_limit: Option<usize>,
     /// Retained RocksDB fixture directory for controlled search comparisons.
     pub persisted_index: Option<std::path::PathBuf>,

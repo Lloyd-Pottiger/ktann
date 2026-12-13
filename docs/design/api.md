@@ -252,7 +252,7 @@ The runtime defaults and caps are:
 | Routing working bytes | `512 MiB` | positive (`>= 1`) |
 | Scanned Tree Keys | `4,096` | `65,536` |
 | Visited partitions | `4,096` (`DEFAULT_VISITED_PARTITIONS`) | `16,384` |
-| Exact rerank pool capacity (engine-sized) | `min(max(16, k + ceil(k / 4)), 65,536)` (`DEFAULT_EXACT_RERANK_FLOOR = 16`) | engine-owned for `k`; observational only |
+| Exact rerank pool capacity (engine-sized) | Engine-sized from `k` ([Search](search.md#63-candidate-selection)) | engine-owned for `k`; observational only |
 | Leaf beam size | `192` (`DEFAULT_LEAF_BEAM_SIZE`) | `16,384` |
 | Write beam size | `4` | `16,384` |
 
@@ -271,10 +271,9 @@ reference without mutating the request.
 
 `SearchBudgets` cover only the two caller-controlled dimensions
 (`scanned_tree_keys` and `visited_partitions`). Exact reranking is engine-owned:
-search reranks every certified candidate (see
-[Search](search.md#63-candidate-selection)) up to a cap derived from
-`M = min(max(16, k + ceil(k / 4)), 65,536)` and the vector dimension, reports
-the count in `SearchBudgetUsage::exact_rerank_candidates`, and sets
+search reranks certified candidates up to its `k`- and dimension-derived cap
+([Search](search.md#63-candidate-selection)), reports the count in
+`SearchBudgetUsage::exact_rerank_candidates`, and sets
 `SearchBudgetExhaustion::exact_rerank_candidates` when the cap trimmed
 candidates.
 `SearchOptions` may override `scanned_tree_keys`, `visited_partitions`, and
@@ -549,7 +548,7 @@ missing or misrouted inputs) return `InvalidArgument` and are never persisted.
   `partitions`, `entries`), scratch bytes (`scratch_written_bytes`,
   `peak_scratch_bytes`), `in_memory_mode`, and `rotation_seed`.
 
-The [Bulk Build design](bulk-build.md) defines segmented snapshot capture,
+The [Bulk Build design](bulk-build.md) defines source-agnostic record streams,
 stages, artifacts, the Shard Map, receipts, failure recovery, and publication.
 
 ### 7.3 Verification

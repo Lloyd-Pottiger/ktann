@@ -8,8 +8,8 @@
 //!   across pending and running work, with zero timers, hint scans, or
 //!   remote-progress tracking.
 //! - [`worker`]: `W` stateless worker tasks that pop from `FixupQueue`, drive
-//!   [`crate::maintenance::fixup`] up to 8 steps per turn, and forward rare
-//!   recovery signals to [`scanner::ScannerControl`].
+//!   [`crate::maintenance::fixup`] for a bounded number of steps per turn, and
+//!   forward rare recovery signals to [`scanner::ScannerControl`].
 //! - [`scanner`]: one dedicated single-owner `HintScanner` task that owns
 //!   wraparound `MaintenanceHint` ring scans, confirmation/backoff/periodic
 //!   timers, per-tree stall recovery, and private clock-free remote-progress
@@ -302,7 +302,7 @@ impl<B: Backend> RuntimeInner<B> {
     }
 
     /// Unregisters a dropped Logical Index from persistent hint recovery and
-    /// evicts its pooled Partition Key and root-hint caches.
+    /// evicts its pooled Partition Key, root-hint, and leaf-center caches.
     pub(crate) fn unregister_index_for_maintenance(&self, index: LogicalIndexId) {
         if let Some(maint) = &self.fixups {
             lock(&maint.control).unregister_index(index);
@@ -343,7 +343,7 @@ impl<B: Backend> RuntimeInner<B> {
         }
     }
 
-    /// Schedules a coalesced `1 s` hint scan confirming recently marked Leaf
+    /// Schedules a coalesced hint confirmation scan for recently marked Leaf
     /// Counter hints.
     pub(crate) fn request_hint_confirmation(&self, index: LogicalIndexId) {
         let Some(maint) = &self.fixups else {

@@ -16,7 +16,7 @@ intermediate transitions atomically maintain lightweight advisory hash-sharded
 pending work into the bounded FIFO `FixupQueue` (consumed by stateless worker
 tasks) from bounded wraparound ring hint scans on index open, queue saturation,
 or periodic sweep, and deletes stale hints only after update-protecting
-`Header`.
+`Header` (and `LeafCounter` for leaves).
 
 Externally rediscovered intermediate states use a clock-free
 `(state, entry_count)` progress probe inside `HintScanner` governed by

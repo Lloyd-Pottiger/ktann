@@ -1,7 +1,8 @@
 //! Tree routing through stable and split-intermediate topology states.
 //!
-//! Routing descends one tree of a Logical Index from its stable root
-//! Partition Key 1 to the Leaf Partition nearest to a preprocessed routing
+//! Routing descends one tree of a Logical Index from its authoritative root
+//! (initially `PartitionKey::INITIAL_ROOT`, updated in `TreeManifest` on root
+//! splits) to the Leaf Partition nearest to a preprocessed routing
 //! vector. The expose-then-drain split protocol (ADR 0014) keeps every
 //! committed state routable: each `ReceivingSplit` target participates through
 //! its own incoming reference, and a `DrainingSplit` source is covered by the
@@ -31,10 +32,10 @@
 //!   a pure function of the snapshot and the canonical tie-breakers.
 //! - **Split states.** A write-accepting leaf is `Ready` or `ReceivingSplit`.
 //!   A `DrainingSplit` leaf accepts no writes: the route redirects to the
-//!   nearer of the two persisted transient target centroids with the Partition
+//!   nearer of the two persisted target `LeafCenter`s with the Partition
 //!   Key tie-break, and validates ONLY the target's update-protected Header
 //!   (`ReceivingSplit { source }`), never locking the draining source Header
-//!   (preserving ADR 0014 conflict isolation against `relocate_split_raw_leaf_entries`).
+//!   (preserving ADR 0014 conflict isolation against `relocate_raw_leaf_entries`).
 //!   A `DrainingSplit` internal partition is descended through the union of
 //!   its own remaining Child Entries and both targets', whose exact ownership
 //!   is disjoint and complete. An internal `ReceivingSplit` partition is
@@ -60,7 +61,7 @@
 //!   reroute hop runs bounded `O(log N)` top-`K` descent reading `Header`s only
 //!   for the top-`K` peers, falling back to a bounded stop-on-first-`Ready`
 //!   peer scan only when every top-`K` candidate is non-`Ready` (ADR 0008).
-//! - **Fail closed.** A missing Header or transient centroid, a wrong-kind
+//! - **Fail closed.** A missing Header or `LeafCenter`, a wrong-kind
 //!   value, a level mismatch, an incomplete split family, or a malformed
 //!   centroid is Corruption; malformed caller vectors are InvalidArgument.
 
@@ -90,7 +91,7 @@ const CHILD_SCAN_PAGE: usize = 256;
 
 /// Bounded per-vector top-`K` candidate width for O(log N) merge target
 /// selection (ADR 0008).
-pub(crate) const MERGE_TARGET_TOP_K: usize = 16;
+const MERGE_TARGET_TOP_K: usize = 16;
 
 /// Intermediate-level beam width used by O(log N) merge target descent before
 /// reaching `target_level + 1`.
@@ -119,7 +120,7 @@ pub struct Route {
     ///
     /// Validation checks the target's inline `ReceivingSplit { source }` and
     /// never locks `Header(source)`, which would conflict with
-    /// `relocate_split_raw_leaf_entries`. `finalize_split` cannot retire the
+    /// `relocate_raw_leaf_entries`. `finalize_split` cannot retire the
     /// source or promote the target without writing `Header(target)`, so the
     /// protected target Header keeps the redirect serializable (ADR 0014).
     drain_source: Option<PartitionKey>,
@@ -226,9 +227,10 @@ pub(crate) enum GroupedDescent {
 /// foreground write without issuing the post-descent validation round trip yet.
 ///
 /// The caller collects validation keys via [`collect_write_validation_keys`]
-/// alongside membership prefetch keys into one combined `warm_for_update` RTT,
-/// then validates every group via [`validate_routes_for_write`] from
-/// `txn.read_cache` with zero additional backend round trips.
+/// alongside membership prefetch keys into one combined plain snapshot read
+/// (`membership::warm_keys`), then validates every group via
+/// [`validate_routes_for_write`] from `txn.read_cache` with zero additional
+/// backend round trips.
 ///
 /// Every routing vector must be the exact output of
 /// [`VectorKernel::preprocess`] under `kernel` for the bound Logical Index.
@@ -424,7 +426,7 @@ async fn descend_grouped_with_beam<R: LogicalReader>(
     )]);
     let mut expected_level: Option<u32> = None;
     // Track the owner of every child reference observed across multi-body waves.
-    // `PartitionKey::ROOT` and direct self-loops are always rejected inline, so
+    // `root` and direct self-loops are always rejected inline, so
     // single-body waves leave this map empty with zero heap allocation or inserts.
     let mut incoming_owners: HashMap<PartitionKey, PartitionKey> = HashMap::new();
 
@@ -529,7 +531,7 @@ const MAX_WRITE_UPPER_BEAM: u32 = 2;
 /// Returns the level-scaled beam width for foreground write descent.
 /// Level 1 keeps `write_beam_size` (at least 1); higher levels halve per level
 /// and cap at [`MAX_WRITE_UPPER_BEAM`].
-pub(crate) const fn write_beam_width(write_beam_size: u32, level: u32) -> u32 {
+const fn write_beam_width(write_beam_size: u32, level: u32) -> u32 {
     if level <= 1 {
         return if write_beam_size == 0 {
             1
@@ -804,7 +806,7 @@ enum Hop {
     Leaf,
     /// A draining leaf accepts no writes: each vector redirects to its nearer
     /// persisted target, validated via the target's `ReceivingSplit { source }`
-    /// Header transition. Both targets' Headers and transient Centroids were
+    /// Header transition. Both targets' Headers and `LeafCenter`s were
     /// read in one batch.
     DrainRedirect {
         /// The draining source named in both targets' `ReceivingSplit { source }`.
@@ -2170,7 +2172,7 @@ mod tests {
 
         // DrainingSplit redirect validation locks ONLY `Header(target)` and
         // NEVER locks `Header(source)`, preserving conflict isolation against
-        // concurrent `relocate_split_raw_leaf_entries` batches (ADR 0014).
+        // concurrent `relocate_raw_leaf_entries` batches (ADR 0014).
         // Under Invariant 3, `pk(1)` is a level-2 Ready root parenting `pk(2)`
         // (DrainingSplit { left: 3, right: 4 }) and its two ReceivingSplit targets.
         let mut draining_data = BTreeMap::new();

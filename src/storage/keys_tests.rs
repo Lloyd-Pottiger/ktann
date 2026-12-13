@@ -163,13 +163,13 @@ fn partition_family_golden_bytes() {
         }
     );
     assert!(is_corrupt(&types, &[counter.as_slice(), &[0x00]].concat()));
-    // The retired partition subkinds 0x01 and 0x02 (Synopsis) must fail closed.
+    // Unassigned partition subkinds 0x01 and 0x02 fail closed.
     assert!(is_corrupt(&types, &expected(&[0x01])));
     assert!(is_corrupt(&types, &expected(&[0x02])));
     assert_eq!(leaf_center_key(id(1), &tree_key, pk(1)), expected(&[0x03]));
     // A trailing byte after a fixed subkind is not a key.
     assert!(is_corrupt(&types, &expected(&[0x03, 0x00])));
-    // The retired partition subkind 0x08 (`Centroid`) must fail closed.
+    // Unassigned partition subkind 0x08 fails closed.
     assert!(is_corrupt(&types, &expected(&[0x08])));
     assert_eq!(
         leaf_entry_key(id(1), &tree_key, pk(1), &Bytes::from_static(b"x")).expect("valid id"),
@@ -867,7 +867,7 @@ fn build_state_key_is_canonical_and_index_owned() {
     overlong.push(0);
     assert!(decode_key(&[], &Bytes::from(overlong)).is_err());
 
-    // The retired `0x06` index kind and `0x02` namespace kind fail closed.
+    // Trailing bytes on `PartitionKeyAllocator` (0x06) and unassigned namespace kind 0x02 fail closed.
     assert!(is_corrupt(
         &[],
         b"\x01\x00\x00\x00\x00\x00\x00\x00\x01\x06\x28\x00\x00\x00\x07"
@@ -881,7 +881,7 @@ fn build_state_key_is_canonical_and_index_owned() {
 }
 
 #[test]
-fn retired_graph_subkinds_fail_closed() {
+fn unassigned_partition_subkinds_fail_closed() {
     let mut prefix = vec![1];
     prefix.extend_from_slice(&1_u64.to_be_bytes());
     prefix.push(4);
@@ -893,9 +893,9 @@ fn retired_graph_subkinds_fail_closed() {
         vec![7, 0, 0, 0, 0],
         vec![7, 0, 0, 0, 1],
     ] {
-        let mut retired = prefix.clone();
-        retired.extend(suffix);
-        assert!(is_corrupt(&[], &retired));
+        let mut unassigned = prefix.clone();
+        unassigned.extend(suffix);
+        assert!(is_corrupt(&[], &unassigned));
     }
 }
 
@@ -1085,9 +1085,9 @@ fn partition_key_allocator_and_removed_centroid_subkind() {
     with_trailing.push(0x00);
     assert!(is_corrupt(&[], &with_trailing));
 
-    // Legacy partition subkind 0x08 (`Centroid`) is rejected fail-closed.
+    // Unassigned partition subkind 0x08 is rejected fail-closed.
     let empty_tk = TreeKey::encode(&[], &[]).expect("empty tree key");
-    let mut legacy_centroid = header_key(index, &empty_tk, pk(2));
-    *legacy_centroid.last_mut().expect("subkind byte") = 0x08;
-    assert!(is_corrupt(&[], &legacy_centroid));
+    let mut unassigned_subkind = header_key(index, &empty_tk, pk(2));
+    *unassigned_subkind.last_mut().expect("subkind byte") = 0x08;
+    assert!(is_corrupt(&[], &unassigned_subkind));
 }

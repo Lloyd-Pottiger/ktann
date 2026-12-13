@@ -37,7 +37,7 @@ const MIN_RECORD_LOAD_BATCH: usize = 32;
 /// Dimension-aware rerank batch size: up to 1,024 records for compact vectors
 /// (avoiding extra FDB RTTs at large `k`) while keeping raw in-flight record
 /// bytes near 4 MiB at extreme dimensions.
-pub(crate) const fn record_load_batch(dimension: usize) -> usize {
+const fn record_load_batch(dimension: usize) -> usize {
     let per_record = dimension.saturating_mul(4).saturating_add(64);
     let by_bytes = TARGET_RECORD_BATCH_BYTES / per_record;
     if by_bytes < MIN_RECORD_LOAD_BATCH {

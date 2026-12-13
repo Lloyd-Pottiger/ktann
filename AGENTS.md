@@ -36,8 +36,8 @@ code, designs, and decisions explicitly; do not silently choose one as authority
   ownership, and end-to-end flow.
 - `docs/design/`: sole source of truth for detailed module contracts, constants,
   formulas, wire formats, and state machines (`api`, `storage`, `filtering`,
-  `search`, `partition-local-hnsw`, `maintenance`, `runtime-operations`,
-  `bulk-build`). Other docs link here instead of repeating specifications.
+  `search`, `maintenance`, `runtime-operations`, `bulk-build`). Other docs link
+  here instead of repeating specifications.
 - `docs/adr/`: concise architectural rationale (*why*) for hard-to-reverse
   choices. Update in place or remove superseded ADRs pre-release; do not stack
   `Amendment` or changelog patches across any document, and do not rewrite
@@ -197,7 +197,7 @@ fixtures or happy-path checks across layers:
   freeze trivial constants and private eviction internals.
 - Data-driven corpus (`tests/datadriven/*.kddt`): default home for new
   user-visible capabilities and deterministic end-to-end flows (CRUD, filtering,
-  routing, Bulk Build, Local HNSW, split/merge/hint lifecycles).
+  routing, Bulk Build, split/merge/hint lifecycles).
 - Integration suites (`tests/`): add to an existing suite in
   [tests/README.md](tests/README.md) instead of creating new top-level
   `tests/*.rs` binaries or extra seeded model-history loops. Reserve these for

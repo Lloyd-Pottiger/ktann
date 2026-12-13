@@ -69,7 +69,7 @@ pub(crate) async fn open_validated_write<'b, 'm, B: Backend>(
 /// full decode on mismatch) and protects it before seeding any prefetched keys
 /// into [`WriteLogicalTxn`]'s read cache; prefetched keys are not protected
 /// until the caller's checked paths read or protect them.
-pub(crate) async fn open_validated_write_with_prefetch<'b, 'm, B: Backend>(
+async fn open_validated_write_with_prefetch<'b, 'm, B: Backend>(
     backend: &'b B,
     handle_manifest: &'m IndexManifest,
     mut prefetch_keys: Vec<Bytes>,

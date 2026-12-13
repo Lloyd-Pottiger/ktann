@@ -170,7 +170,7 @@ impl BackendHarness for FoundationDbHarness {
     }
 }
 
-/// Proves that pages above the old 80 KiB ceiling fit in one scan page while
+/// Proves that multi-entry ranges within 1 MiB fit in one scan page while
 /// unbounded scan requests still cap at the adapter's 1 MiB ceiling.
 async fn check_scan_page_cap(backend: &FoundationDbBackend) {
     let mut seed = backend.begin_write().await.expect("begin scan cap seed");

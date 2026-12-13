@@ -147,13 +147,6 @@ impl CapturedMetrics {
     pub fn routing_summary(&self) -> crate::report::RoutingMeasurements {
         crate::report::RoutingMeasurements {
             distances: self.counter("ktann.routing.distances", &[]),
-            parent_visits_by_level: BTreeMap::new(),
-            merge_candidates: 0,
-            compute_ms: Distribution::from_samples(
-                self.histogram("ktann.routing.compute_seconds", &[]),
-            )
-            .seconds_to_milliseconds(),
-            merge_ms: Distribution::default(),
         }
     }
 

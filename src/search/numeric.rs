@@ -1,6 +1,8 @@
 //! Search vector validation, distance, normalization, and centroid math.
 //!
-//! Approximate routing and placement use ADR 0031's bit-deterministic fixed
+//! Search and write routing over persisted `i8` centroid codes uses exact
+//! integer SIMD dot products ([`CentroidQuery`]). Split training and Bulk Build
+//! clustering over `f32` centroids use ADR 0031's bit-deterministic fixed
 //! eight-chain non-FMA `f32` reduction (structured as two contiguous `[f32; 4]`
 //! vectors so LLVM emits full 4-lane SIMD without scalar splitting), falling
 //! back fail-closed to the fixed eight-chain `f64` reduction on overflow or
@@ -24,7 +26,7 @@ const _: () = assert!(
         .is_some()
 );
 
-/// Lightweight, rotation-free numeric kernel for routing, graphs, and exact reranking.
+/// Lightweight, rotation-free numeric kernel for routing, placement, and exact reranking.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct MetricKernel {
     dimension: usize,
@@ -38,7 +40,7 @@ impl MetricKernel {
         Ok(Self { dimension, metric })
     }
 
-    /// Returns the routing metric for persisted graph source binding.
+    /// Returns the index distance metric.
     pub(crate) const fn metric(self) -> Metric {
         self.metric
     }
@@ -116,8 +118,9 @@ impl MetricKernel {
         )
     }
 
-    /// [`Self::routing_distance_code`] under [`Self::clustering_metric`], for
-    /// write routing and placement.
+    /// Scores one quantized query against a persisted `i8` centroid code under
+    /// [`Self::clustering_metric`], for write routing and placement (matching
+    /// [`Self::routing_distance_from_dot`] on integer dot conversion).
     #[inline]
     pub(crate) fn placement_distance_code(self, query: &CentroidQuery, code: CodeRef<'_>) -> f64 {
         query.distance(matches!(self.clustering_metric(), Metric::L2), code)
@@ -158,6 +161,7 @@ impl MetricKernel {
             components: query,
             metric: self.metric,
             norm,
+            #[cfg(target_arch = "x86_64")]
             isa: WideIsa::detect(),
         }
     }
@@ -230,7 +234,7 @@ impl VectorKernel {
         self.metric
     }
 
-    /// Returns the routing metric for persisted graph source binding.
+    /// Returns the index distance metric.
     pub(crate) const fn metric(&self) -> Metric {
         self.metric.metric()
     }
@@ -387,7 +391,7 @@ const COSINE_DISPERSION_WEIGHT: f64 = 0.1;
 
 /// Applies the Cosine leaf-dispersion routing penalty to a raw distance.
 #[inline]
-pub(crate) fn apply_cosine_dispersion(distance: f64, dispersion: f64) -> f64 {
+fn apply_cosine_dispersion(distance: f64, dispersion: f64) -> f64 {
     if dispersion > 0.0 {
         distance + COSINE_DISPERSION_WEIGHT * dispersion
     } else {
@@ -693,13 +697,14 @@ fn squared_norm_8(vector: &[f32]) -> f64 {
 /// `<= k` winners via [`Self::public_distance`].
 ///
 /// Scoring runs the same safe Rust on every path; on `x86_64` with AVX2 it is
-/// compiled under that target feature ([`WideIsa`]) so the `f64` lanes
+/// compiled under that target feature (`WideIsa`) so the `f64` lanes
 /// vectorize 4-wide. IEEE element-wise operations without FMA contraction and
 /// the fixed reduction order keep rankings bit-identical across paths.
 pub(crate) struct ExactQuery<'a> {
     components: &'a [f32],
     metric: Metric,
     norm: f64,
+    #[cfg(target_arch = "x86_64")]
     isa: WideIsa,
 }
 
@@ -735,9 +740,16 @@ impl ExactQuery<'_> {
 
     /// Replaces the detected path, for cross-path parity tests.
     #[cfg(test)]
-    fn with_isa(mut self, isa: WideIsa) -> Self {
-        self.isa = isa;
-        self
+    fn with_isa(self, isa: WideIsa) -> Self {
+        #[cfg(target_arch = "x86_64")]
+        {
+            Self { isa, ..self }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let WideIsa::Portable = isa;
+            self
+        }
     }
 
     #[inline(always)]
@@ -790,6 +802,7 @@ impl ExactQuery<'_> {
 /// slower than AVX2 (the chains are add-latency bound, so wider vectors do
 /// not help). The variant is private to this module so the AVX2 path is only
 /// selected after runtime detection.
+#[cfg(any(test, target_arch = "x86_64"))]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum WideIsa {
     Portable,
@@ -797,6 +810,7 @@ enum WideIsa {
     Avx2,
 }
 
+#[cfg(any(test, target_arch = "x86_64"))]
 impl WideIsa {
     /// Returns the AVX2 path when the running CPU supports it; `std` caches
     /// detection.

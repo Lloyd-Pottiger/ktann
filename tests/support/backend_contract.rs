@@ -112,7 +112,7 @@ pub trait BackendHarness: Send + Sync {
 /// adapter. Case order is stable so a replay against a fresh harness observes
 /// the same sequence of operations.
 pub async fn run_suite<H: BackendHarness>(harness: &H) {
-    case_declared_limits_and_capabilities(harness, "declared_limits").await;
+    case_declared_limits(harness, "declared_limits").await;
     case_snapshot_consistency(harness, "snapshot_consistency").await;
     case_read_your_writes(harness, "read_your_writes").await;
     case_ordered_writes(harness, "ordered_writes").await;
@@ -209,7 +209,7 @@ fn value(value: &'static [u8]) -> Bytes {
 // ---------------------------------------------------------------------------
 
 /// Every backend declares positive hard limits and admission budgets.
-async fn case_declared_limits_and_capabilities<H: BackendHarness>(harness: &H, ctx: &str) {
+async fn case_declared_limits<H: BackendHarness>(harness: &H, ctx: &str) {
     let backend = harness.backend();
     let hard_limits = backend.hard_limits();
     let budget = backend.admission_budget();

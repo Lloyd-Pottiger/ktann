@@ -15,7 +15,7 @@ use super::wire::{Decoder, Encoder};
 /// The maximum encoded length of any level-1 (leaf) Partition Header
 /// (`DrainingSplit` carries two 8-byte target Partition Keys:
 /// `1 tag + 4 level + 8 parent_hint + 1 state + 16 targets`).
-pub(super) const MAX_LEAF_PARTITION_HEADER_ENCODED_LEN: usize = 1 + 4 + 8 + 1 + 16;
+const MAX_LEAF_PARTITION_HEADER_ENCODED_LEN: usize = 1 + 4 + 8 + 1 + 16;
 
 /// The maximum encoded length of any internal Partition Header: the leaf
 /// maximum plus `4 count + 8 epoch + 16 child_digest`.
@@ -423,7 +423,7 @@ impl PartitionHeader {
     }
 
     /// Returns this leaf view's structural `Header` value.
-    pub(crate) fn leaf_header(self) -> Result<LeafHeader> {
+    fn leaf_header(self) -> Result<LeafHeader> {
         match self.into_stored() {
             (StoredHeader::Leaf(header), _) => Ok(header),
             (StoredHeader::Internal(_), _) => Err(corrupt()),
@@ -719,9 +719,8 @@ impl LeafCounterDelta {
 /// An immutable routing model: an absolute `i8` centroid code and the
 /// training-time leaf dispersion.
 ///
-/// Persisted as the transient split `Centroid` value and projected verbatim
-/// into the parent's [`ChildEntry`](super::ChildEntry). A split target's
-/// leaf encoding center is the same code.
+/// Persisted in the parent's [`ChildEntry`](super::ChildEntry). A split
+/// target's leaf encoding center uses the same `i8` code.
 #[derive(Clone, PartialEq)]
 pub struct PartitionCentroid {
     code: CentroidCode,

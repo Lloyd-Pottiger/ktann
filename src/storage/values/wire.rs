@@ -192,7 +192,7 @@ impl<B: AsRef<[u8]>> Decoder<B> {
     /// Validates `count` canonical little-endian `f32` values (rejecting `NaN`,
     /// `±Inf`, and `-0.0`) and appends them directly into `out` without
     /// pre-zeroing; leaves `out` unchanged on error.
-    pub(super) fn canonical_f32s_extend(&mut self, count: usize, out: &mut Vec<f32>) -> Result<()> {
+    fn canonical_f32s_extend(&mut self, count: usize, out: &mut Vec<f32>) -> Result<()> {
         let byte_count = count.checked_mul(4).ok_or_else(corrupt)?;
         let chunks = self.take(byte_count)?.as_chunks::<4>().0;
         let mut invalid = 0_u32;

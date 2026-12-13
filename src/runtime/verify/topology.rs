@@ -1,9 +1,10 @@
 //! Tree Manifest, topology, exact-count, and transition-reference checks.
 //!
 //! Partition bodies sort by Tree Key, Partition Key, then subkind — Header,
-//! Leaf Counter (leaves only), LeafCenter (leaves only), Leaf Entries, Child
-//! Entries — so the ordered scan accumulates at most one partition and one
-//! tree at a time. Closing a partition checks its authoritative Header, Leaf
+//! `LeafCenter` (leaves only), Leaf Entries, Child Entries, and `ChildDelta`s
+//! — with the separate `LeafCounter` family merged in ahead of each partition,
+//! so the ordered scan accumulates at most one partition and one tree at a
+//! time. Closing a partition checks its authoritative Header, Leaf Counter
 //! Counter presence (`iff level == 1`), `LeafCenter` presence (`iff level == 1`),
 //! and exact entry count. Closing a tree checks the index-wide Partition Key
 //! allocator high-water mark, the unique incoming Child Entry of every non-root

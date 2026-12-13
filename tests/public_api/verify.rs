@@ -566,19 +566,19 @@ async fn wrong_header_count_is_count_mismatch() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn invalid_parent_hint_and_stray_ready_centroid_are_verified() {
+async fn invalid_parent_hint_and_unknown_subkind_are_verified() {
     let (backend, runtime, index, manifest) = two_record_setup().await;
-    // Removed legacy subkind 0x08 (`Centroid`) key fails closed as InvalidEncoding.
-    let mut legacy_centroid_key = keys::header_key(index.logical_index_id(), &tree_key(1), pk(1));
-    *legacy_centroid_key.last_mut().unwrap() = 0x08;
+    // Unassigned partition subkind 0x08 fails closed as InvalidEncoding.
+    let mut unknown_subkind_key = keys::header_key(index.logical_index_id(), &tree_key(1), pk(1));
+    *unknown_subkind_key.last_mut().unwrap() = 0x08;
     {
         let mut raw = backend.begin_write().await.expect("begin write");
         raw.put(
-            Bytes::from(legacy_centroid_key.clone()),
+            Bytes::from(unknown_subkind_key.clone()),
             Bytes::from_static(b"\x08"),
         )
         .await
-        .expect("put legacy centroid");
+        .expect("put unknown subkind key");
         raw.commit().await.expect("commit");
     }
     let report = index
@@ -586,9 +586,9 @@ async fn invalid_parent_hint_and_stray_ready_centroid_are_verified() {
         .await
         .expect("verify");
     assert_eq!(kinds(&report), vec![VerifyIssueKind::InvalidEncoding]);
-    raw_delete(&backend, legacy_centroid_key).await;
+    raw_delete(&backend, unknown_subkind_key).await;
 
-    // Non-zero parent_hint on root fails closed on decode as InvalidEncoding.
+    // Non-zero parent_hint on root reports a Membership issue.
     let bad_root = ktann::storage::values::ValueCodec::for_index(&manifest)
         .encode(&PersistentValue::PartitionHeader(
             ktann::storage::values::StoredHeader::from(
@@ -1224,7 +1224,7 @@ async fn leaf_counter_and_receiving_split_invariants_are_verified() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn schemas_omit_synopses_and_reject_retired_synopsis_subkind_keys() {
+async fn schemas_preserve_canonical_keys_and_reject_unknown_subkind_keys() {
     use ktann::storage::backend::{ReadOps, ScanLimits};
 
     for (name, cfg, tk_types, tk, fields, tk_predicate) in [
@@ -1401,8 +1401,8 @@ async fn schemas_omit_synopses_and_reject_retired_synopsis_subkind_keys() {
             "{name}: {clean:?}"
         );
 
-        // Injecting a retired partition subkind 0x02 (former Synopsis) key on
-        // the surviving leaf must fail closed as InvalidEncoding in verify.
+        // Injecting an unassigned partition subkind 0x02 key on the surviving
+        // leaf must fail closed as InvalidEncoding in verify.
         let mut stray_key = keys::header_key(index.logical_index_id(), &tk, pk(3));
         *stray_key.last_mut().expect("subkind byte") = 0x02;
         raw_put(
@@ -1414,14 +1414,14 @@ async fn schemas_omit_synopses_and_reject_retired_synopsis_subkind_keys() {
         let report = index
             .verify(VerifyOptions::default())
             .await
-            .expect("verify retired subkind");
+            .expect("verify unassigned subkind");
         assert!(
             !report.issues.is_empty(),
-            "{name}: retired synopsis subkind key must fail closed in verify"
+            "{name}: unassigned partition subkind 0x02 key must fail closed in verify"
         );
         assert!(
             kinds(&report).contains(&VerifyIssueKind::InvalidEncoding),
-            "{name}: expected InvalidEncoding for retired synopsis subkind, got {:?}",
+            "{name}: expected InvalidEncoding for unassigned subkind 0x02, got {:?}",
             report.issues
         );
         raw_delete(&backend, stray_key).await;
@@ -1650,9 +1650,9 @@ async fn verify_partition_detects_single_flipped_rabitq_sign_bit_beyond_index_8(
     assert_eq!(clean.objects.entries, 2);
     assert_eq!(clean.topology.partitions, 1);
 
-    // Flip a single RaBitQ sign bit at dimension 42 (well beyond the legacy
-    // 8-bit `SAMPLED_SIGNS` window). The code stays structurally canonical for
-    // `rabitq::validate`, so only full re-encoding catches it.
+    // Flip a single RaBitQ sign bit at dimension 42. The code stays
+    // structurally canonical for `rabitq::validate`, so only full re-encoding
+    // catches it.
     let original = read_leaf_entry(&backend, &manifest, 1, pk(1), rid(0)).await;
     let mut flipped = original.rabitq().to_vec();
     let sign_byte = 20 + (42 / 8);

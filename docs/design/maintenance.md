@@ -149,7 +149,7 @@ searchable:
 
 | `PartitionTransition` | Entry trigger | Search traversal | Foreground Insert / Upsert / Delete | `MaintenanceHint` |
 | --- | --- | --- | --- | --- |
-| `Ready` | Initial root, new root on root split, 1-txn atomic leaf split targets, split target promotion | Visited via `TreeManifest.root` or incoming `ChildEntry` | Accepts all; adds to `LeafCounter` | Present when oversized, undersized non-root, or graph-actionable internal; also marks unconfirmed leaf count changes |
+| `Ready` | Initial root, new root on root split, 1-txn atomic leaf split targets, split target promotion | Visited via `TreeManifest.root` or incoming `ChildEntry` | Accepts all; adds to `LeafCounter` | Present when oversized or undersized non-root; also marks unconfirmed leaf count changes |
 | `ReceivingSplit { source }` | Atomic split exposure | Visited via own incoming `ChildEntry` | Accepts all, exactly as `Ready` | Only unconfirmed foreground marks (the draining source owns maintenance) |
 | `DrainingSplit { left, right }` | Atomic split exposure from over-max `Ready` (never on root) | Visited via own incoming `ChildEntry` | Redirects leaf inserts/upserts to nearer target `LeafCenter`; deletes follow `RecordLocation` | Present on source |
 | `Merging` | Undersized non-root `Ready` with `>= 1` `Ready` peer | Visited normally | Rejects inserts; relocates upserts to `Ready` peer; deletes follow `RecordLocation` | Present on source |
@@ -398,7 +398,7 @@ short-circuiting on the first `Ready` peer). The witness fence keeps a
 their only peer cannot both start merging, so no level is left with only
 `Merging` partitions and a tree never retires its last partition at a level. `Merging` stores no fixed target
 and no drain cursor: each batch selects current `Ready` targets via bounded
-O(log N) cached/HNSW top-`K` (`K = 16`) descent under `clustering_metric`
+O(log N) cached top-`K` (`K = 16`) descent under `clustering_metric`
 (reading `Header`s only for top-`K` peers, falling back to a
 stop-on-first-`Ready` peer scan only when all top-`K` candidates are
 non-`Ready`) and moves entries atomically using the raw zero-`VectorRecord`
@@ -408,8 +408,8 @@ reverts to `Ready`. `begin_merge` and drain batches protect only the
 source's structural `Header`, so concurrent deletes from a `Merging` source
 never conflict with them. Once the exact count (read with the source's
 `LeafCounter` protected for a leaf) hits `0`, completion resolves and validates
-the incoming edge via `resolve_and_lock_parent` and removes the source prefix or
-fixed metadata keys atomically without changing target state.
+the incoming edge via `resolve_and_lock_parent` and removes the source prefix
+atomically via transactional `clear_range` without changing target state.
 
 ## 6. Contention and recovery
 
@@ -431,8 +431,7 @@ or merge.
 
 All transitions update hash-sharded `MaintenanceHint` keys atomically in the
 same transaction (`split_or_expose`, `merge_or_begin`,
-`begin_merge`, merge relocations, and completion/retirement across both
-clear-range and point-delete branches). Because writers do not protect leaf
+`begin_merge`, merge relocations, and completion/retirement). Because writers do not protect leaf
 counts, concurrent writers can jointly push a leaf across a threshold without
 any of them observing it. Every `LeafCounter` count change whose writer does
 not protect the counter therefore also marks the leaf's hint, so the hint set

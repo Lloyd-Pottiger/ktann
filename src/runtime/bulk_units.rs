@@ -1,7 +1,7 @@
-//! Shared execution of Bulk Build Build Units over typed inputs and fenced commit lanes.
+//! Shared execution of Bulk Build Units over typed inputs and fenced commit lanes.
 //!
 //! Each unit kind is one function here, used verbatim by the local driver (typed inputs from
-//! its stage store) and by the public `run_unit` primitive (inputs decoded from Stage
+//! its `ShuffleStore`) and by the public `run_unit` primitive (inputs decoded from Stage
 //! Artifacts). A unit reads its inputs through [`UnitSource`], hands derived artifacts to
 //! [`UnitSink`], streams its serving KVs into a [`ChunkCommitSender`], and returns a
 //! [`UnitTally`] that becomes its Unit Receipt once every chunk committed.
@@ -190,7 +190,7 @@ pub(crate) struct ChunkCommitSender {
 impl ChunkCommitSender {
     /// Queues `kvs` for commit, returning `Ok(false)` once a commit lane has failed so the
     /// producer stops early; [`ChunkCommitPipeline::finish`] then reports the lane's error.
-    pub(crate) fn send_kvs_blocking(&self, kvs: Vec<(Bytes, Bytes)>) -> Result<bool> {
+    fn send_kvs_blocking(&self, kvs: Vec<(Bytes, Bytes)>) -> Result<bool> {
         if kvs.is_empty() {
             return Ok(!self.failed.load(Ordering::Acquire));
         }
@@ -476,7 +476,7 @@ impl UnitContext<'_> {
         let rows = source.take_shard_rows(shard)?;
         let expected = self
             .map
-            .shard_rows
+            .shard_rows()
             .get(shard as usize)
             .copied()
             .unwrap_or(0);
@@ -578,9 +578,9 @@ impl UnitContext<'_> {
                         let max_pk = PartitionKey::new((1 + count).max(max_internal))
                             .map_err(|_| corrupt())?;
 
-                        // Accumulate this tree's TreeManifest (`0x03`), LeafCounters (`0x02`),
-                        // and Partition KVs (`0x04`); the batch sorts strictly by raw key
-                        // before flushing to `apply_sorted_blind_puts`.
+                        // Accumulate this tree's TreeManifest, LeafCounters, and Partition KVs;
+                        // the batch sorts strictly by raw key before flushing to
+                        // `apply_sorted_blind_puts`.
                         tally.add_manifest(tree_key, PartitionKey::INITIAL_ROOT);
                         tally.add_span(tree_key, PartitionKey::INITIAL_ROOT, max_pk);
                         tally.kvs += 1;

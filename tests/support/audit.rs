@@ -471,9 +471,8 @@ pub async fn list_partitions<B: Backend>(
 /// One line per tree, then one line per partition indented by depth:
 /// `pk=N level=L state=State count=C`, extended with `left=L right=R` for a
 /// split in flight. Split targets render under their source until the split
-/// completes (a root source has no parent to link them); each partition
-/// renders once even when a non-root target is also reachable through its
-/// parent's Child Entry. With `entries`, each leaf's Record IDs follow, one
+/// completes; each partition renders once even when a target is also reachable
+/// through its parent's Child Entry. With `entries`, each leaf's Record IDs follow, one
 /// per line; corpus authors use that flag only on small fixtures. With
 /// `filter`, only the named tree renders, keeping its ordinal in the
 /// canonical directory order so the output stays comparable across calls.

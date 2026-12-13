@@ -13,8 +13,8 @@ use std::cmp::Ordering;
 use crate::search::numeric::{VectorKernel, compare_finite, distance_f32_8};
 
 /// Maximum finite component magnitude allowed for fixed-order `f32` bulk
-/// distance kernels. Together with `MAX_DIMENSION = 16,384`, worst-case L2
-/// sums stay bounded by `4 * (1e16)^2 * 16,384 ~= 6.6e36 << f32::MAX`.
+/// distance kernels. Together with [`crate::api::MAX_DIMENSION`], worst-case L2
+/// sums stay well below `f32::MAX`.
 const F32_KERNEL_MAX_ABS: f32 = 1.0e16_f32;
 /// Minimum nonzero finite magnitude allowed for `f32` bulk distance kernels so
 /// tiny vectors do not silently collapse to zero under squaring.

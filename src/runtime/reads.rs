@@ -286,7 +286,7 @@ async fn open_authority_read_inner<'b, 'm, B: Backend>(
 /// The handle never retargets to a newer Logical Index, so the persisted
 /// Manifest must be Active and carry the handle's exact immutable identity.
 /// An absent Manifest means the Logical Index no longer exists.
-pub(crate) fn opened_manifest(
+fn opened_manifest(
     value: Option<PersistentValue>,
     handle: &IndexManifest,
 ) -> Result<IndexManifest> {

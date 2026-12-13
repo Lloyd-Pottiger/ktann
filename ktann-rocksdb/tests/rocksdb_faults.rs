@@ -5,8 +5,8 @@
 //! like FoundationDB's Client Buggify. This file instead corrupts a flushed
 //! SST on disk and proves that real native failures reach the adapter's stable
 //! error categories on both the point-read and the scan path. The shared suite
-//! covers the real optimistic-conflict (`Busy`) classification against this
-//! database, the commit-error mapping table is unit-tested, and the
+//! covers in-process protected-key conflict detection (`RetryableAbort`)
+//! against this adapter, the commit-error mapping table is unit-tested, and the
 //! deterministic backend remains the exhaustive evidence for both applied and
 //! unapplied unknown commit outcomes.
 //!

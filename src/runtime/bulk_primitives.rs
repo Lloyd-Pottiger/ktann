@@ -199,7 +199,7 @@ impl ArtifactInputs {
 
         let complete = match kind {
             UnitKind::EmitShard { shard } => {
-                let expected = map.shard_rows.get(shard as usize).copied();
+                let expected = map.shard_rows().get(shard as usize).copied();
                 rows.as_ref()
                     .is_some_and(|r| expected == Some(r.rows.len() as u64) && !r.rows.is_empty())
             }
@@ -255,7 +255,7 @@ fn decode_record_locations(
             _ => return Err(invalid()),
         }
     }
-    let expected = map.bucket_ids.get(bucket as usize).copied();
+    let expected = map.bucket_ids().get(bucket as usize).copied();
     if expected != Some(locations.len() as u64) || locations.is_empty() {
         return Err(invalid());
     }

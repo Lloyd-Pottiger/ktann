@@ -424,7 +424,7 @@ async fn wait_for_maintenance_until(
     Ok(())
 }
 
-/// Bulk Build uses final refined centroids before graph encoding/publication.
+/// Bulk Build uses final refined centroids before partition encoding and publication.
 /// All construction and verification are outside the measured query interval.
 async fn prepare_bulk_index<B: Backend>(
     runtime: &Runtime<MeasuredBackend<B>>,

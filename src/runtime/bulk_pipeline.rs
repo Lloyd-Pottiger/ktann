@@ -967,9 +967,9 @@ where
     drop(shard);
     report.ingest = ingest_start.elapsed();
 
-    let non_empty_shards = map.shard_rows.iter().filter(|&&n| n > 0).count();
-    let max_shard_rows = map.shard_rows.iter().copied().max().unwrap_or(0);
-    let max_bucket_ids = map.bucket_ids.iter().copied().max().unwrap_or(0);
+    let non_empty_shards = map.shard_rows().iter().filter(|&&n| n > 0).count();
+    let max_shard_rows = map.shard_rows().iter().copied().max().unwrap_or(0);
+    let max_bucket_ids = map.bucket_ids().iter().copied().max().unwrap_or(0);
     let shard_conc = ctx.limits.emit_shards(max_shard_rows, non_empty_shards);
     let records_conc = ctx.limits.records_emit(max_bucket_ids);
 

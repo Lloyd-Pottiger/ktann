@@ -288,9 +288,9 @@ async fn assert_records(index: &Index<MemoryBackend>, model: &Model) {
     }
 }
 
-/// Drives demand-driven rediscovery until the topology settles: every search
-/// visits and offers cold partitions, so repeated searches converge the
-/// forest without any manual state-machine drive.
+/// Polls until background Fixup workers and persisted `MaintenanceHint`
+/// recovery converge the forest to a quiet topology without any manual
+/// state-machine drive.
 async fn settle(index: &Index<MemoryBackend>, backend: &MemoryBackend, model: &Model) {
     audit::settle(index, backend, model.len() as u32).await;
 }
@@ -613,10 +613,11 @@ async fn lost_oversized_ready_offer_is_rediscovered_after_reopen() {
     runtime_b.shutdown().await.expect("shutdown");
 }
 
-/// Injects an unknown outcome into the atomic expose_split step and proves the
-/// worker retires without losing searchable state. Both in-process backoff
-/// rescanning and reopen-time hint recovery complete from either the unapplied
-/// Ready state or applied DrainingSplit state without any search or write.
+/// Injects an unknown outcome into the 1-transaction atomic leaf split commit
+/// and proves the worker retires without losing searchable state. Both
+/// in-process backoff rescanning and reopen-time hint recovery converge
+/// idempotently whether the atomic split applied or not, without any search or
+/// write.
 async fn unknown_outcome_retires_and_rediscovery_resumes(fault: CommitFault, name: &str) {
     let backend = backend();
     let seed_runtime = Runtime::new(backend.clone(), runtime_config(0, 4, 1)).expect("runtime");
@@ -638,7 +639,7 @@ async fn unknown_outcome_retires_and_rediscovery_resumes(fault: CommitFault, nam
     )
     .expect("runtime");
     // Let the cold Runtime's first PartitionKeyPool refill commit succeed
-    // normally so the injected fault lands on the expose_split commit.
+    // normally so the injected fault lands on the atomic leaf-split commit.
     backend.push_fault(CommitFault::Normal).expect("refill");
     backend.push_fault(fault).expect("fault");
     let commits = backend.history().len();
@@ -660,7 +661,7 @@ async fn unknown_outcome_retires_and_rediscovery_resumes(fault: CommitFault, nam
     runtime_a.shutdown().await.expect("shutdown");
 
     // Reopening recovers from persisted MaintenanceHints without any search or
-    // write, and completes idempotently from either Ready or DrainingSplit
+    // write, and converges idempotently whether the split applied or not
     // immediately when recovery probe deferral is disabled (`Duration::ZERO`).
     let runtime_b = Runtime::new(
         backend.clone(),
@@ -731,7 +732,7 @@ async fn unknown_outcome_recovers_in_process_after_backoff() {
     )
     .expect("runtime");
     // Let the cold Runtime's first PartitionKeyPool refill commit succeed
-    // normally so the injected fault lands on the expose_split commit.
+    // normally so the injected fault lands on the atomic leaf-split commit.
     backend.push_fault(CommitFault::Normal).expect("refill");
     backend
         .push_fault(CommitFault::UnknownApplied)

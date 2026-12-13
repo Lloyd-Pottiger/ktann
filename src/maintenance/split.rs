@@ -3,8 +3,8 @@
 //!
 //! Cold and warm `Ready` leaves (`level == 1`) attempt a 1-transaction atomic
 //! split that commits both `Ready` targets, relocated `LeafEntry`s, repointed
-//! `RecordLocation`s, and the single `+2/-1` parent `ChildDelta` (or in-place
-//! root promotion) in one write transaction whenever
+//! `RecordLocation`s, and the single `+2/-1` parent `ChildDelta` (or fresh
+//! root installation) in one write transaction whenever
 //! `Header(source).cache_epoch()` is unchanged since the planning snapshot and
 //! the mutation set fits the transaction budget. Hot leaves mutated
 //! concurrently or leaves exceeding the budget instead expose their targets in
@@ -105,7 +105,8 @@ pub enum Advance {
         left: PartitionKey,
         /// The promoted right target.
         right: PartitionKey,
-        /// The updated parent, or `None` when the root split in place.
+        /// The updated parent (or newly installed root on a root split), or
+        /// `None` when a competing worker already finalized the split.
         parent: Option<PartitionKey>,
     },
 }
@@ -207,7 +208,7 @@ impl SplitDrainCache {
 
     /// Validates that no delete or in-place upsert occurred between the
     /// training snapshot and `DrainingSplit` exposure.
-    pub(crate) fn verify_for_drain(&mut self, source_header: PartitionHeader) -> bool {
+    fn verify_for_drain(&mut self, source_header: PartitionHeader) -> bool {
         if self.verified_immutable {
             return true;
         }
@@ -1172,7 +1173,7 @@ impl SplitBalance {
     }
 
     /// Places one source entry between persisted targets `left` and `right`.
-    pub(super) fn choose(
+    fn choose(
         &mut self,
         left: PartitionKey,
         left_distance: f64,

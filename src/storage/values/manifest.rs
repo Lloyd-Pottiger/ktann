@@ -152,12 +152,6 @@ impl IndexManifest {
         })
     }
 
-    /// Returns the persistent format version.
-    #[must_use]
-    pub const fn format_version(&self) -> u16 {
-        FORMAT_VERSION
-    }
-
     /// Returns the persistent lifecycle state.
     #[must_use]
     pub const fn lifecycle(&self) -> IndexLifecycle {

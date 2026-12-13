@@ -32,9 +32,8 @@ exposing both `ReceivingSplit { source }` targets, installing their incoming
 installed level `L + 1` `Ready` root holding `[old_root, left, right]` with
 `TreeManifest.root = new_root` and `old_root.parent_hint = Some(new_root)` for
 root), and transitioning `source` directly to `DrainingSplit { left, right }`.
-Because targets always have incoming `ChildEntry` edges (and leaf targets have
-immutable `LeafCenter`s quantized from their trained centroids), no transient
-`Centroid` key is needed.
+Routing centroids live solely in parent `ChildEntry` edges and leaf encoding
+centers in immutable `LeafCenter` keys.
 Because concurrent foreground writes may commit while training runs, exposed
 centroids are routing models rather than exact snapshots of later membership,
 and exact atomic moves during draining preserve membership correctness.

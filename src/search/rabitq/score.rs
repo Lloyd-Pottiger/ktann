@@ -281,6 +281,10 @@ pub(super) fn block_bounds(
 /// `q -> q̂` and `f32`-rounding slack. Each lane is independent, so the loop
 /// vectorizes without changing any result.
 #[inline(always)]
+#[expect(
+    clippy::needless_range_loop,
+    reason = "indexes eight parallel fixed-size block arrays for SIMD auto-vectorization"
+)]
 fn lanes<R: Ranking>(
     query: &RaBitQQuery,
     probe: LeafProbe,

@@ -39,10 +39,9 @@ const _: () = assert!(MAX_DIMENSION <= (1 << 20));
 /// left by 24 bits into the IEEE-754 sign bit during SIMD butterflies; zero
 /// bytes when `dimension == 1`, where rotation is the exact identity).
 ///
-/// Dimensions `d >= 32` execute two rounds (`2 * d` bytes — 3x smaller than
-/// three-round `u16` Givens pair tables); small dimensions `2 <= d < 32`
-/// execute three rounds (`3 * d` bytes) so tiny sign spaces never collapse to
-/// a signed permutation.
+/// Dimensions `d >= 32` execute two rounds (`2 * d` bytes); small dimensions
+/// `2 <= d < 32` execute three rounds (`3 * d` bytes) so tiny sign spaces never
+/// collapse to a signed permutation.
 ///
 /// For power-of-2 dimensions `d >= 2`, each round fuses sign flips with a
 /// normalized `d`-point Walsh-Hadamard transform (`H_d · D_r`). For arbitrary

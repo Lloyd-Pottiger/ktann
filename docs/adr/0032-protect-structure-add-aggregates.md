@@ -1,11 +1,10 @@
 # Protect structure, update aggregates commutatively
 
-Every insert used to read-modify-write its target leaf's single-key `Header`
-to advance the exact count and cache epoch. Under concurrent online import on
-FoundationDB, nearly every foreground abort came from two writers touching the
-same leaf `Header`, so throughput collapsed with writer count even though the
-writers never touched the same records. Maintenance hit the same key, so a
-continuously written leaf also delayed its own split.
+Read-modify-writing a target leaf's single-key `Header` on every insert to
+advance its exact count and cache epoch causes nearly every concurrent online
+write to the same leaf to conflict on FoundationDB, collapsing throughput with
+writer count even when writers touch disjoint records and delaying maintenance
+splits on continuously written leaves.
 
 The backend contract therefore separates conflicts from writes: a commit aborts
 only when another transaction changed a key it explicitly protected. Blind
@@ -31,7 +30,7 @@ Storage follows one rule: structure is protected, aggregates are commutative.
 - Exposure, `begin_merge`, and drain batches protect only structure. Atomic
   split and merge, which move a snapshot's exact entries, and completion,
   which needs an exact zero, additionally protect the source's counter.
-- Writers no longer see exact counts, so concurrent writers can jointly push
+- Because writers do not protect exact counts, concurrent writers can jointly push
   a leaf across a threshold without any of them observing it. Every count
   change whose writer does not protect the counter therefore also marks the
   leaf's Maintenance Hint, keeping the hint set a superset of the actionable
@@ -43,17 +42,18 @@ Storage follows one rule: structure is protected, aggregates are commutative.
   count every drain batch changes, so promotion sees the drained counts.
 
 Split targets need no separate drain accounting: draining and foreground writes
-add to the same counter, so the former `DrainHeader` sidecars are gone. Internal partitions keep their
+add to the same `LeafCounter` without a second count sidecar. Internal partitions keep their
 counts in a protected `Header`: their `ChildDelta` log needs a serial epoch per
 membership commit, and internal membership changes only through maintenance.
 
 Alternatives rejected: routing before the write snapshot or larger batches
 reduced aborts only partially in emulation; sharded counters multiply reads on
-every search; keeping drain sidecars preserves a second count authority that
+every search; separate drain sidecars maintain a second count authority that
 the shared counter makes unnecessary.
 
-Consequences: writers and maintenance read a leaf view as two adjacent keys in
-one batch, while search reads only the counter of a leaf its parent's Child
+Consequences: writers and maintenance read a leaf view as two point reads
+(`Header` and `LeafCounter`) in one batch, while search reads only the counter
+of a leaf its parent's Child
 Entry proves (a leaf's structure never affects a visit), keeping one point read
 per leaf; each foreground batch writes
 one empty hint key per touched leaf, and background scans confirm and clear

@@ -3,7 +3,7 @@
 //! A Unit Receipt records what one Build Unit wrote under one epoch. Receipts carry no MAC:
 //! any caller able to forge one can already write the backend. [`verify_receipts`] checks the
 //! complete receipt set of an epoch — binding, completeness, disjoint Record-ID intervals and
-//! Partition Key spans, one `ROOT` per tree under its Tree Manifest high-water mark, exact
+//! Partition Key spans, one Tree Manifest root per tree covered by its emitted spans, exact
 //! counts, and the 128-bit membership and tree-closure conservation digests — before publication.
 
 use std::fmt;
@@ -200,9 +200,9 @@ impl UnitReceipt {
             w.u64(span.last.get());
         }
         w.len_u32(self.tree_manifests.len())?;
-        for (tree_key, high_water) in &self.tree_manifests {
+        for (tree_key, root) in &self.tree_manifests {
             w.sized(tree_key)?;
-            w.u64(high_water.get());
+            w.u64(root.get());
         }
         for digest in [
             self.location_digest,
@@ -324,8 +324,8 @@ pub(crate) struct ReceiptBinding {
 ///
 /// Binding and completeness failures (another epoch or Shard Map, a missing unit, or two
 /// different receipts for one unit) are `InvalidArgument`; overlapping intervals or spans,
-/// missing or duplicate roots and Tree Manifests, stale high-water marks, count mismatches,
-/// and digest inequalities are `Corruption`.
+/// missing or duplicate roots and Tree Manifests, uncovered Tree Manifest roots, count
+/// mismatches, and digest inequalities are `Corruption`.
 pub(crate) fn verify_receipts(
     binding: ReceiptBinding,
     mut receipts: Vec<UnitReceipt>,
@@ -377,7 +377,7 @@ pub(crate) fn verify_receipts(
         return Err(corrupt());
     }
 
-    // Partitions: per Tree Key, disjoint spans containing `ROOT` under one high-water mark.
+    // Partitions: per Tree Key, disjoint spans covering the tree's `TreeManifest` root.
     let mut spans: Vec<&PartitionSpan> = unique.iter().flat_map(|r| &r.partitions).collect();
     let mut manifests: Vec<&(Bytes, PartitionKey)> =
         unique.iter().flat_map(|r| &r.tree_manifests).collect();

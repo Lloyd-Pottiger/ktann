@@ -87,9 +87,8 @@ pub(crate) trait SearchObserver: Send {
 /// A validated search request prepared for snapshot execution.
 ///
 /// Construction validates the request against the handle's immutable Manifest
-/// in a single pass, resolves the effective Search Budgets, routing policy, and
-/// beam width, preprocesses the routing vector and Cosine exact-rerank norm
-/// once, validates and compiles the Filter Predicate into NNF in one pass, and
+/// in a single pass, resolves the effective Search Budgets and leaf beam width,
+/// preprocesses the routing vector and Cosine exact-rerank norm once, validates and compiles the Filter Predicate into NNF in one pass, and
 /// builds the Tree Key plan. Every captured input is immutable, so the
 /// prepared artifacts stay valid for the snapshot that later revalidates the
 /// same Manifest identity.

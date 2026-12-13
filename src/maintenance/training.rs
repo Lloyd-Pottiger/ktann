@@ -404,8 +404,8 @@ pub(super) async fn load_leaf_source<T: ReadOps>(
 /// `PartitionKey` order through the shared count- and digest-validated
 /// [`crate::search::cache::load_internal_body`] path.
 ///
-/// Warm cached bodies (including `InternalGraphBody`) are borrowed without a
-/// KV scan or async-thread copy; caught-up and scanned bodies populate `cache`.
+/// Warm cached internal bodies are borrowed without a KV scan or async-thread
+/// copy; caught-up and scanned bodies populate `cache`.
 async fn load_internal_source<T: ReadOps>(
     txn: &mut ReadLogicalTxn<'_, T>,
     manifest: &IndexManifest,

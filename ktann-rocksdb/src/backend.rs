@@ -461,7 +461,7 @@ impl ReadOps for RocksDbReadTxn<'_> {
             return empty_scan_page(limits);
         }
         let permit = self.blocking.acquire().await?;
-        permit.run(|| scan(&self.snapshot, self.prefix, &range, limits, &|| false))
+        permit.run(|| scan(&self.snapshot, self.prefix, &range, limits))
     }
 
     async fn batch_scan(
@@ -474,15 +474,7 @@ impl ReadOps for RocksDbReadTxn<'_> {
             PreparedBatchScan::Execute(ranges) => ranges,
         };
         let permit = self.blocking.acquire().await?;
-        permit.run(|| {
-            batch_scan(
-                &self.snapshot,
-                self.prefix,
-                &physical_ranges,
-                limits,
-                &|| false,
-            )
-        })
+        permit.run(|| batch_scan(&self.snapshot, self.prefix, &physical_ranges, limits))
     }
 
     async fn batch_get_and_scan(
@@ -650,7 +642,7 @@ impl ReadOps for RocksDbWriteTxn<'_> {
         }
         let permit = self.blocking.acquire().await?;
         if !self.has_overlay() {
-            return permit.run(|| scan(&self.snapshot, self.prefix, &range, limits, &|| false));
+            return permit.run(|| scan(&self.snapshot, self.prefix, &range, limits));
         }
         permit.run(|| {
             scan_with_overlay(
@@ -675,15 +667,8 @@ impl ReadOps for RocksDbWriteTxn<'_> {
         };
         let permit = self.blocking.acquire().await?;
         if !self.has_overlay() {
-            return permit.run(|| {
-                batch_scan(
-                    &self.snapshot,
-                    self.prefix,
-                    &physical_ranges,
-                    limits,
-                    &|| false,
-                )
-            });
+            return permit
+                .run(|| batch_scan(&self.snapshot, self.prefix, &physical_ranges, limits));
         }
         permit.run(|| {
             batch_scan_with_overlay(
@@ -761,7 +746,7 @@ async fn snapshot_batch_get_and_scan(
                 } else {
                     batch_get(snapshot, db_cf, prefix, keys)?
                 };
-                let pages = batch_scan(snapshot, prefix, &physical_ranges, limits, &|| false)?;
+                let pages = batch_scan(snapshot, prefix, &physical_ranges, limits)?;
                 Ok((values, pages))
             })
         }
@@ -1114,7 +1099,6 @@ fn scan<D: DBAccess>(
     prefix: &PhysicalPrefix,
     range: &PhysicalRange,
     limits: ScanLimits,
-    is_cancelled: &(impl Fn() -> bool + ?Sized),
 ) -> Result<ScanPage> {
     let byte_limit = limits.byte_limit.min(MAX_SCAN_PAGE_BYTES);
     let mut read_options = ReadOptions::default();
@@ -1123,15 +1107,7 @@ fn scan<D: DBAccess>(
     read_options.set_total_order_seek(true);
     let mut iterator = snapshot.raw_iterator_opt(read_options);
     let mut spans = Vec::new();
-    scan_range_with_iterator(
-        &mut iterator,
-        prefix,
-        range,
-        limits,
-        byte_limit,
-        &mut spans,
-        is_cancelled,
-    )
+    scan_range_with_iterator(&mut iterator, prefix, range, limits, byte_limit, &mut spans)
 }
 
 /// Scans one non-empty half-open physical range using an already-open RocksDB
@@ -1143,10 +1119,7 @@ fn scan_range_with_iterator<D: DBAccess>(
     limits: ScanLimits,
     byte_limit: usize,
     spans: &mut Vec<(usize, usize)>,
-    is_cancelled: &(impl Fn() -> bool + ?Sized),
 ) -> Result<ScanPage> {
-    const CANCEL_CHECK_INTERVAL: usize = 256;
-
     let page = ScanPageBuilder::new(ScanLimits {
         byte_limit,
         ..limits
@@ -1162,10 +1135,6 @@ fn scan_range_with_iterator<D: DBAccess>(
     while let Some((physical_key, value)) = iterator.item() {
         if physical_key >= range.end.as_ref() {
             break;
-        }
-        if !spans.is_empty() && spans.len().is_multiple_of(CANCEL_CHECK_INTERVAL) && is_cancelled()
-        {
-            return Err(Error::new(ErrorKind::Cancelled));
         }
         if !admit_scan_item(
             prefix,
@@ -1442,23 +1411,13 @@ fn batch_scan<D: DBAccess>(
     prefix: &PhysicalPrefix,
     ranges: &[PhysicalRange],
     limits: ScanLimits,
-    is_cancelled: &(impl Fn() -> bool + ?Sized),
 ) -> Result<Vec<ScanPage>> {
     batch_scan_with(
         snapshot,
         ranges,
         limits,
-        is_cancelled,
         |iterator, range, byte_limit, spans| {
-            scan_range_with_iterator(
-                iterator,
-                prefix,
-                range,
-                limits,
-                byte_limit,
-                spans,
-                is_cancelled,
-            )
+            scan_range_with_iterator(iterator, prefix, range, limits, byte_limit, spans)
         },
     )
 }
@@ -1476,7 +1435,6 @@ fn batch_scan_with_overlay(
         snapshot,
         ranges,
         limits,
-        &|| false,
         |iterator, range, byte_limit, spans| {
             scan_range_with_overlay(
                 iterator, prefix, writes, clears, range, limits, byte_limit, spans,
@@ -1489,7 +1447,6 @@ fn batch_scan_with<D: DBAccess>(
     snapshot: &SnapshotWithThreadMode<'_, D>,
     ranges: &[PhysicalRange],
     limits: ScanLimits,
-    is_cancelled: &(impl Fn() -> bool + ?Sized),
     mut scan_one: impl FnMut(
         &mut DBRawIteratorWithThreadMode<'_, D>,
         &PhysicalRange,
@@ -1535,9 +1492,6 @@ fn batch_scan_with<D: DBAccess>(
 
         let mut group_start = 0;
         while group_start < non_empty.len() {
-            if is_cancelled() {
-                return Err(Error::new(ErrorKind::Cancelled));
-            }
             let index = non_empty[group_start];
             let range = &ranges[index];
             let mut group_end = group_start + 1;
@@ -1817,58 +1771,6 @@ mod tests {
                 .expect("get cleared"),
             None
         );
-        drop(reader);
-        backend.shutdown().await;
-    }
-
-    #[tokio::test]
-    async fn batch_scan_honors_mid_batch_cancellation() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let mut options = rocksdb::Options::default();
-        options.create_if_missing(true);
-        let db = open_database(&options, dir.path()).expect("open rocksdb");
-        let namespace = BackendNamespace::new("batch-cancel-test").expect("namespace");
-        let backend = RocksDbBackend::new(db, namespace).expect("backend");
-
-        let mut writer = backend.begin_write().await.expect("begin write");
-        for prefix in ["a", "b"] {
-            for idx in 0_u8..3 {
-                writer
-                    .put(
-                        Bytes::from(format!("{prefix}-{idx:02}")),
-                        Bytes::from(format!("val-{prefix}-{idx:02}")),
-                    )
-                    .await
-                    .expect("put");
-            }
-        }
-        writer.commit().await.expect("commit");
-
-        let reader = backend.begin_read().await.expect("begin read");
-        let physical_ranges = vec![
-            backend
-                .prefix
-                .encode_range(&KeyRange::new(b"a-".to_vec(), b"a.".to_vec()))
-                .expect("encode a"),
-            backend
-                .prefix
-                .encode_range(&KeyRange::new(b"b-".to_vec(), b"b.".to_vec()))
-                .expect("encode b"),
-        ];
-        let checks = std::sync::atomic::AtomicUsize::new(0);
-        let error = batch_scan(
-            &reader.snapshot,
-            &backend.prefix,
-            &physical_ranges,
-            ScanLimits {
-                item_limit: 16,
-                byte_limit: 4096,
-            },
-            &|| checks.fetch_add(1, Ordering::Relaxed) >= 1,
-        )
-        .expect_err("cancelled mid-batch");
-        assert_eq!(error.kind(), ErrorKind::Cancelled);
-        assert_eq!(checks.load(Ordering::Relaxed), 2);
         drop(reader);
         backend.shutdown().await;
     }

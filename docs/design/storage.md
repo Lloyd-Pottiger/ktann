@@ -156,11 +156,11 @@ without a second escaping pass.
 | `0x01 / 0x01` `RecordGroup` | `0x02` `Payload` | `[escaped_id][0x02]` | Optional `OpaquePayload` |
 | `0x01 / 0x02` `LeafCounter` | — | `[tree_key][pk: u64 BE]` | Level-1 exact entry count and cache epoch, updated by commutative adds; a dense family outside partition bodies so per-leaf search reads stay block-cache resident even when adds leave operands across LSM levels |
 | `0x01 / 0x03` `TreeManifest` | — | `[tree_key]` | Per-tree directory entry & authoritative root `PartitionKey` |
-| `0x01 / 0x04` `Partition` | `0x00` `Header` | `[tree_key][pk: u64 BE][0x00]` | Partition structure (level, advisory `parent_hint`, inline transition); internal partitions also hold count, cache epoch, and `child_digest` (`0x01`, `0x02` unused) |
+| `0x01 / 0x04` `Partition` | `0x00` `Header` | `[tree_key][pk: u64 BE][0x00]` | Partition structure (level, advisory `parent_hint`, inline transition); internal partitions also hold count, cache epoch, and `child_digest` |
 | `0x01 / 0x04` `Partition` | `0x03` `LeafCenter` | `[tree_key][pk: u64 BE][0x03]` | Immutable leaf encoding center (exists **iff** `level == 1`); sorts directly before the leaf's entries so one range read returns a whole leaf body |
 | `0x01 / 0x04` `Partition` | `0x04` `LeafEntry` | `[tree_key][pk: u64 BE][0x04][escaped_id]` | Searchable leaf entry (non-Tree-Key fields + center-relative RaBitQ code; ID in key) |
 | `0x01 / 0x04` `Partition` | `0x05` `ChildEntry` | `[tree_key][pk: u64 BE][0x05][child_pk: u64 BE]` | Child centroid & dispersion (`child_pk` in key) |
-| `0x01 / 0x04` `Partition` | `0x0A` `ChildDelta` | `[tree_key][pk: u64 BE][0x0A][epoch: u64 BE]` | Internal membership commit delta (`added`/`removed` keys, rolling window `256`; `0x06..=0x09` unused) |
+| `0x01 / 0x04` `Partition` | `0x0A` `ChildDelta` | `[tree_key][pk: u64 BE][0x0A][epoch: u64 BE]` | Internal membership commit delta (`added`/`removed` keys, rolling window `256`) |
 | `0x01 / 0x05` `BuildState` | — | `—` | Authoritative Bulk Build request identity, epoch, writer fence, Shard Map binding |
 | `0x01 / 0x06` `PartitionKeyAllocator` | — | `—` | Index-wide monotonic `PartitionKey` allocator high-water mark (reserved in chunks of `65,536`) |
 | `0x01 / 0x07` `MaintenanceHint` | — | `[bucket: u16 BE][tree_key][pk: u64 BE]` | Hash-sharded advisory zero-value key (`bucket = xxh3_64(tree_key \|\| pk_be) as u16`; mismatched bucket is `Corruption`) |
@@ -202,10 +202,10 @@ encodings return `Corruption`.
 | `0x05` | `OpaquePayload` | `sized32` raw bytes |
 | `0x06` | `RecordLocation` | `sized32` `TreeKey`, `u64 BE` leaf `PartitionKey` |
 | `0x07` | `PartitionHeader` | Structure (13B + transition): `u32` level (immutable), `u64` advisory `parent_hint` (`0` iff current tree root, which must be `Ready`), `u8` state (`0=Ready` +0B, `1=ReceivingSplit` +`u64 source`, `2=DrainingSplit` +`u64 left, right`, `3=Merging` +0B); internal (`level > 1`): +28B (`u32` count, `u64` `cache_epoch`, 16B big-endian homomorphic `child_digest`) |
-| `0x09` | `ChildEntry` | `[u8; 8 + dim]` absolute `i8` centroid code ([Search](search.md#1-vector-and-distance-semantics)), `f64 BE` dispersion in `[0, 1]` (`-0.0` rejected; child `PartitionKey` is in the key; tag `0x08` unused) |
-| `0x0a` | `LeafEntry` | `[TypedValue; non_tree_key_fields]` (no count prefix; 0B on pure-vector/TK-only), `[u8; 20 + 8 * ceil(dim / 64)]` center-relative 1-bit RaBitQ code ([Search](search.md#22-leaf-entry-code); Record ID is in the key; `0x0b` unused) |
+| `0x09` | `ChildEntry` | `[u8; 8 + dim]` absolute `i8` centroid code ([Search](search.md#1-vector-and-distance-semantics)), `f64 BE` dispersion in `[0, 1]` (`-0.0` rejected; child `PartitionKey` is in the key) |
+| `0x0a` | `LeafEntry` | `[TypedValue; non_tree_key_fields]` (no count prefix; 0B on pure-vector/TK-only), `[u8; 20 + 8 * ceil(dim / 64)]` center-relative 1-bit RaBitQ code ([Search](search.md#22-leaf-entry-code); Record ID is in the key) |
 | `0x0c` | `LeafCenter` | `[u8; 8 + dim]` absolute `i8` RaBitQ code of the leaf's encoding center ([Search](search.md#21-leaf-encoding-center)) |
-| `0x0d` | `BuildState` | Fixed 84B body: 32B `request_id`, `u64 BE` `expected_items`, `u64 BE` `epoch` (`0` = unclaimed), 32B Shard Map digest, `u32 BE` unit count (digest and count are zero when `epoch == 0`; digest is non-zero when `epoch >= 1`) (`0x0e..=0x14` unused) |
+| `0x0d` | `BuildState` | Fixed 84B body: 32B `request_id`, `u64 BE` `expected_items`, `u64 BE` `epoch` (`0` = unclaimed), 32B Shard Map digest, `u32 BE` unit count (digest and count are zero when `epoch == 0`; digest is non-zero when `epoch >= 1`) |
 | `0x15` | `ChildDelta` | `sized32<u64 BE>` `added`, `sized32<u64 BE>` `removed` (strictly ascending, disjoint, non-empty) |
 | `0x16` | `LeafCounter` | `u64 LE` entry count, `u64 LE` `cache_epoch` (17B with tag) |
 | `0x17` | `PartitionKeyAllocator` | `u64 BE` index-wide high-water mark (9B total; initialized to `1` on `create_index` and to `max_partition_key` on Bulk Build publication) |
@@ -239,9 +239,9 @@ Key structural invariants on serving values:
   Readers decode the composed value and fail closed if the count leaves the
   `u32` range that `PartitionHeader` exposes.
 - **Routing centroids invariant**: Routing centroids live solely in parent
-  `ChildEntry` values (and leaf encoding centers in immutable `LeafCenter`
-  keys); partition subkind `0x08` and value tag `0x08` are unused and rejected
-  fail-closed.
+  `ChildEntry` values, and leaf encoding centers live in immutable `LeafCenter`
+  keys; unassigned key subkinds and value tags are rejected fail-closed as
+  `Corruption`.
 - **Internal `PartitionHeader`, `child_digest`, and `ChildDelta` epoch log**:
   Internal (`level > 1`) headers increment `cache_epoch` by exactly `+1` per
   membership commit (never `+1` per child). `child_digest` is the 16-byte
@@ -252,8 +252,7 @@ Key structural invariants on serving values:
   at `new_cache_epoch` and one point delete at
   `new_cache_epoch.checked_sub(CHILD_DELTA_WINDOW)` (`CHILD_DELTA_WINDOW = 256`,
   when `> 0`) in the same `MutationBuilder`. Leaves (`level == 1`) never write
-  `ChildDelta` keys. Partition subkinds `0x06`/`0x07` and value tags
-  `0x12`/`0x13` are unused and rejected fail-closed as `Corruption`.
+  `ChildDelta` keys.
 
 ### 6.2 Deterministic persistent algorithms
 
@@ -329,7 +328,6 @@ typed operations via `ReadLogicalTxn` and `WriteLogicalTxn` for:
   their `MaintenanceHint` marks;
 - installing and advancing split/merge states, `ChildDelta` epoch logs, and
   batched, exactly fenced stale `MaintenanceHint` cleanup;
-- single-partition decoupled graph publication and stale-graph deletion;
 - applying pre-encoded, strictly key-sorted Bulk Build serving KV batches via
   `WriteLogicalTxn::apply_sorted_blind_puts`, enforcing strict ascending key
   order, uniqueness, hard limits, mutation/byte and affected-bytes budgets, and
@@ -344,14 +342,13 @@ keys/values, range endpoints, and physical key overhead.
 Split and merge drain a source while its committed transition state remains
 searchable. The exact zero source count (read with its `LeafCounter` protected
 for a leaf) proves that all entries have drained; only fixed source metadata
-(plus any `ChildDelta` window and persisted graph keys on an internal source)
-remains. One final transaction validates that proof, changes topology, deletes
-any out-of-prefix keys (`MaintenanceHint` and, for a leaf, `LeafCounter`), and
-atomically removes the complete source prefix in O(1) via transactional
-`clear_range`, without rescanning entries or leaving a terminal state awaiting
-paged cleanup — for both root splits (which install a new level `L + 1` root and
-retire the former root through the same non-root path) and ordinary non-root
-splits/merges.
+(plus any `ChildDelta` window on an internal source) remains. One final
+transaction validates that proof, changes topology, deletes any out-of-prefix
+keys (`MaintenanceHint` and, for a leaf, `LeafCounter`), and atomically removes
+the complete source prefix in O(1) via transactional `clear_range`, without
+rescanning entries or leaving a terminal state awaiting paged cleanup — for both
+root splits (which install a new level `L + 1` root and retire the prior root
+through the same non-root path) and ordinary non-root splits/merges.
 
 Full index drop likewise executes as a single atomic `clear_range` over the
 index prefix; see

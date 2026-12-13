@@ -15,7 +15,7 @@ Per-leaf synopses (`MinMax` and Bloom) are intentionally omitted:
   categorical inserts similarly expand Bloom bits on almost every write.
 - **Weak pruning and cold-read overhead**: At leaf capacity `64/512`,
   uncorrelated non-Tree-Key range and equality filters rarely produce empty
-  leaves, `NoMatch` leaves still consume `visited_partitions` (so synopses never
+  leaves, zero-match leaves still consume `visited_partitions` (so synopses never
   improve recall under tight visit budgets), and cold filtered scans pay extra
   synopsis point reads and follow-up RTTs without improving recall or latency.
 - **Where coarse partitioning belongs**: Primary categorical and range

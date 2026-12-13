@@ -388,7 +388,7 @@ receipts cannot see, so determinism is tested directly (§6).
 | Shard Map not matching the grant | `run_unit` / `emit_records` fails before writing |
 | Driver crash | Re-run pure stages or reuse stored artifacts; either keep the stored grant and re-run units without receipts, or claim a new epoch and re-run all units |
 | Input/integrity unit failure (`RecordAlreadyExists`, `Corruption`, `UnsupportedFormat`, `IdExhausted`) | Returned to the driver without a receipt (so `publish` cannot succeed); build stays `Building` until aborted |
-| Worker resource or environment failure in a unit (`LimitExceeded` from that worker's graph memory or transaction limits, `Other`) | Returned, not persisted; re-run the unit on an adequate worker |
+| Worker resource or environment failure in a unit (`LimitExceeded` from that worker's transaction limits, `Other`) | Returned, not persisted; re-run the unit on an adequate worker |
 | Failure in a pure stage | Returned to the driver, not persisted; the driver retries or aborts |
 
 ### 3.7 Local driver and `ShuffleStore`
@@ -501,12 +501,11 @@ widen that spread.
   foreign Shard Map refused before writing; misrouted, missing, double-counted,
   conflicting, tampered, and foreign-version artifacts rejected without failing
   the build; and incomplete or stale-epoch receipts rejected before `Active`.
-- `tests/bulk_build/` (`parity.rs`, `complete.rs`, `graphs.rs`, `load.rs`,
-  `mips.rs`, `routing.rs`, `routing_verify.rs`): direct activation, resident vs.
-  2-level spill layout parity, multi-level single-pass shard-local level-2
-  trees, writer fencing and takeover, unknown commits, spill-directory removal
-  on success, failure, and cancellation, graph publication and serving, MIPS
-  geometry, filtered multi-level routing, and abort.
+- `tests/bulk_build/` (`parity.rs`, `complete.rs`, `load.rs`, `mips.rs`,
+  `routing.rs`): direct activation, resident vs. 2-level spill layout parity,
+  multi-level single-pass shard-local level-2 trees, writer fencing and
+  takeover, unknown commits, spill-directory removal on success, failure, and
+  cancellation, MIPS geometry, filtered multi-level routing, and abort.
 - `tests/support/bulk_load_adapter.rs`: shared RocksDB and FoundationDB durable
   reopen of a claimed epoch, idempotent unit re-runs, receipt publication,
   `Index::verify`, and spill-directory removal.

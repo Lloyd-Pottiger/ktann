@@ -3,7 +3,8 @@
 //!
 //! Quiet undersized non-root `Ready` leaves (`level == 1`) attempt a
 //! 1-transaction atomic merge — retiring empty leaves or relocating all entries
-//! verbatim to snapshot-selected `Ready` targets, updating target Leaf Counters,
+//! (preserving field bytes and re-encoding sign codes against target
+//! `LeafCenter`s) to snapshot-selected `Ready` targets, updating target Leaf Counters,
 //! removing the incoming `ChildEntry` with one parent `ChildDelta`,
 //! and retiring the source in one write transaction whenever
 //! `Header(source).cache_epoch()` is unchanged, all targets remain `Ready`, and
@@ -453,8 +454,7 @@ async fn drain_observed<'b, B: Backend>(
 }
 
 /// Runs [`topology::finalize_merge`] as one bounded whole-retrying step,
-/// clearing the source prefix transactionally when the backend supports it
-/// and with bounded point deletes otherwise.
+/// transactionally range-clearing the retired source prefix.
 #[cfg(feature = "test-support")]
 pub async fn complete_merge<B: Backend>(
     backend: &B,

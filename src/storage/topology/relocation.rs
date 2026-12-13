@@ -66,7 +66,7 @@ impl LockedTargets {
 
 /// The protocol one drain batch's targets belong to.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum TargetRole {
+enum TargetRole {
     /// The fixed `ReceivingSplit` pair of a `DrainingSplit` source (ADR 0014).
     /// Their counts change without hint marks, because promotion fences the
     /// source count every batch changes, and they never need follow-up.

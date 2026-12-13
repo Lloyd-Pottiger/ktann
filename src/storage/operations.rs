@@ -82,8 +82,9 @@ impl LogicalRange {
         Self::bind(manifest, keys::index_range(manifest.logical_index_id()))
     }
 
-    /// Selects serving data (`RecordGroup`, `TreeManifest`, and `Partition` keys `[0x01..0x05)`)
-    /// owned by one Logical Index, excluding `Manifest` (`0x00`) and `BuildState` (`0x05`).
+    /// Selects serving data (`RecordGroup`, `LeafCounter`, `TreeManifest`, and
+    /// `Partition` keys `[0x01..0x05)`) owned by one Logical Index, excluding
+    /// `Manifest` (`0x00`) and `BuildState` (`0x05`).
     #[must_use]
     pub(crate) fn serving_data(manifest: &IndexManifest) -> Self {
         Self::bind(
@@ -200,19 +201,6 @@ impl LogicalRange {
             manifest,
             tree_key,
             keys::child_entry_range(manifest.logical_index_id(), tree_key, partition),
-        )
-    }
-
-    /// Selects every persisted `ChildDelta` owned by one internal partition.
-    pub fn child_deltas(
-        manifest: &IndexManifest,
-        tree_key: &TreeKey,
-        partition: crate::api::PartitionKey,
-    ) -> Result<Self> {
-        Self::bind_partition(
-            manifest,
-            tree_key,
-            keys::child_delta_range(manifest.logical_index_id(), tree_key, partition),
         )
     }
 

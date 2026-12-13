@@ -123,7 +123,7 @@ impl<'a> TypedScalarRef<'a> {
     }
 
     /// Materializes an owned [`Value`].
-    pub(crate) fn to_value(self) -> Value {
+    fn to_value(self) -> Value {
         match self {
             Self::Bool(v) => Value::Bool(v),
             Self::I64(v) => Value::I64(v),
@@ -137,7 +137,7 @@ impl<'a> TypedScalarRef<'a> {
 ///
 /// Canonicalizes `-0.0` to `+0.0`; callers must pass finite `F64` values and
 /// UTF-8 strings bounded by [`MAX_STRING_BYTES`].
-pub(super) fn visit_scalar_bytes(scalar: TypedScalarRef<'_>, mut visit: impl FnMut(&[u8])) {
+fn visit_scalar_bytes(scalar: TypedScalarRef<'_>, mut visit: impl FnMut(&[u8])) {
     match scalar {
         TypedScalarRef::Bool(value) => visit(&[1, u8::from(value)]),
         TypedScalarRef::I64(value) => {
@@ -202,11 +202,7 @@ pub(super) fn decode_field_scalar<'a, B: AsRef<[u8]>>(
     }
 }
 
-pub(super) fn decode_typed_value(
-    decoder: &mut Decoder,
-    data_type: DataType,
-    nullable: bool,
-) -> Result<Value> {
+fn decode_typed_value(decoder: &mut Decoder, data_type: DataType, nullable: bool) -> Result<Value> {
     Ok(decode_field_scalar(decoder, data_type, nullable)?
         .map_or(Value::Null, TypedScalarRef::to_value))
 }

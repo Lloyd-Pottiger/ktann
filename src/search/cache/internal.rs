@@ -369,9 +369,6 @@ fn push_lazy_dispersion(dispersions: &mut Vec<f64>, index: usize, dispersion: f6
 
 /// Incremental SoA decoder accumulating one internal partition's validated
 /// Child Entries and homomorphic `child_digest` across bounded raw-scan pages.
-///
-/// Shared by ordinary internal body scans (`BodyDecoder`) and pipelined cold
-/// graph loads (`cache::graph::GraphBatch`).
 pub(crate) struct InternalBodyBuilder {
     dimension: usize,
     buffers: SoaBuffers,

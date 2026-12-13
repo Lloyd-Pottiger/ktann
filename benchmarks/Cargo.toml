@@ -47,6 +47,6 @@ missing_docs = "deny"
 unsafe_code = "deny"
 
 [[bin]]
-name = "ktann-mutable-graph"
-path = "src/bin/mutable_graph.rs"
+name = "ktann-mutable-tree"
+path = "src/bin/mutable_tree.rs"
 required-features = ["rocksdb"]

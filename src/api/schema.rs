@@ -76,7 +76,7 @@ impl Value {
         Ok(Self::F64(if value == 0.0 { 0.0 } else { value }))
     }
 
-    /// Constructs a string value within the v1 size limit.
+    /// Constructs a string value within the maximum string size limit.
     pub fn string(value: impl Into<String>) -> Result<Self> {
         let value = value.into();
         if value.len() > MAX_STRING_BYTES {
