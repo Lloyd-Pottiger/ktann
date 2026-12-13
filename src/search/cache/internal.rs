@@ -310,6 +310,27 @@ impl InternalBody {
         &self.keys
     }
 
+    /// Returns the contiguous packed `i8` centroid codes (`len() * dimension()`).
+    #[inline]
+    #[must_use]
+    pub(crate) fn codes(&self) -> &[i8] {
+        &self.codes
+    }
+
+    /// Returns the per-child centroid dequantization scales.
+    #[inline]
+    #[must_use]
+    pub(crate) fn scales(&self) -> &[f32] {
+        &self.scales
+    }
+
+    /// Returns the per-child exact integer squared code norms.
+    #[inline]
+    #[must_use]
+    pub(crate) fn code_norms(&self) -> &[u32] {
+        &self.code_norms
+    }
+
     /// Returns the centroid code of child ordinal `index`.
     #[inline]
     #[must_use]
@@ -603,6 +624,40 @@ impl CachedBody {
         }
     }
 
+    /// Returns a validated live-child view: contiguous SoA storage for plain
+    /// `Internal` bodies and clean `InternalGraph` anchors (enabling tiled SIMD
+    /// batch scoring), or a zero-allocation iterator for overlaid graph bodies.
+    pub(crate) fn internal_live_view(
+        &self,
+        header: PartitionHeader,
+        dimension: usize,
+    ) -> Result<InternalLiveView<'_>> {
+        if !self.matches_internal_header(header) {
+            return Err(Error::new(ErrorKind::Corruption));
+        }
+        match &self.entries {
+            BodyEntries::Internal { body, .. } => {
+                if body.dimension() != dimension {
+                    return Err(Error::new(ErrorKind::Corruption));
+                }
+                Ok(InternalLiveView::Contiguous(body))
+            }
+            BodyEntries::InternalGraph(graph) => {
+                if graph.dimension() != dimension {
+                    return Err(Error::new(ErrorKind::Corruption));
+                }
+                match graph.clean_anchor_ref() {
+                    Some(anchor) => Ok(InternalLiveView::Contiguous(anchor)),
+                    None => Ok(InternalLiveView::Iter {
+                        len: graph.live_len(),
+                        iter: graph.live_children(),
+                    }),
+                }
+            }
+            BodyEntries::Leaf { .. } => Err(Error::new(ErrorKind::Corruption)),
+        }
+    }
+
     /// Returns a zero-allocation iterator over every live child
     /// `(PartitionKey, centroid, dispersion)` in strictly ascending
     /// `PartitionKey` order after validating `header` and `dimension`.
@@ -631,6 +686,28 @@ impl CachedBody {
                 ))
             }
             BodyEntries::Leaf { .. } => Err(Error::new(ErrorKind::Corruption)),
+        }
+    }
+}
+
+/// Live-child view of a validated cached internal body: contiguous SoA storage
+/// whenever un-overlaid, or a zero-allocation merge iterator when a cached
+/// `InternalGraphBody` carries tombstones or overlay additions.
+pub(crate) enum InternalLiveView<'a> {
+    Contiguous(&'a InternalBody),
+    Iter {
+        len: usize,
+        iter: crate::search::local_hnsw::body::LiveChildIter<'a>,
+    },
+}
+
+impl InternalLiveView<'_> {
+    /// Returns the exact count of live children in this view.
+    #[must_use]
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Self::Contiguous(body) => body.len(),
+            Self::Iter { len, .. } => *len,
         }
     }
 }
