@@ -8,7 +8,7 @@ use bytes::Bytes;
 use ktann::api::{
     CompareOp, DataType, Error, ErrorKind, FieldId, FieldSchema, IndexConfig, IndexName, Metric,
     Mutation, PayloadProjection, Predicate, Record, RuntimeConfig, SearchBudgets, SearchOptions,
-    SearchRequest, Value, VerifyOptions, validate_mutations,
+    SearchRequest, Value, VerifyMode, VerifyOptions, validate_mutations,
 };
 
 fn assert_invalid<T>(result: ktann::api::Result<T>) {
@@ -415,6 +415,21 @@ fn runtime_and_verify_limits_fail_closed() {
     assert_eq!(attempts.fixup_attempts(), 1);
     assert_eq!(attempts.foreground_attempts(), 256);
     assert_invalid(VerifyOptions::default().with_issue_limit(10_001));
+    assert_invalid(VerifyOptions::default().with_object_limit(0));
+    assert_eq!(
+        VerifyOptions::default()
+            .with_object_limit(u64::MAX)
+            .expect("unbounded positive object limit")
+            .object_limit(),
+        u64::MAX
+    );
+    assert_eq!(VerifyOptions::default().mode(), VerifyMode::SingleSnapshot);
+    assert_eq!(
+        VerifyOptions::default()
+            .with_mode(VerifyMode::Quiescent)
+            .mode(),
+        VerifyMode::Quiescent
+    );
     assert_invalid(VerifyOptions::default().with_memory_limit_bytes(1_073_741_825));
 }
 
@@ -473,6 +488,8 @@ fn owned_public_values_are_send_and_sync() {
     assert_send_sync::<Record>();
     assert_send_sync::<SearchRequest>();
     assert_send_sync::<RuntimeConfig>();
+    assert_send_sync::<VerifyMode>();
+    assert_send_sync::<VerifyOptions>();
     assert_send_sync::<Error>();
 }
 

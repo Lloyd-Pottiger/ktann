@@ -204,11 +204,6 @@ pub(crate) fn validate(encoded: &[u8], dimension: usize) -> Result<SignFactors> 
     sign::validate(encoded, dimension)
 }
 
-/// Sign bit of dimension `i` of a code validated for a larger dimension.
-pub(crate) fn sign_bit(encoded: &[u8], i: usize) -> bool {
-    sign::sign_bit(encoded, i)
-}
-
 /// Validates a persistent [`CentroidCode`] payload and appends its codes to
 /// `codes_out`, returning its `(scale, code_norm_squared)`. `codes_out` is
 /// untouched on corruption.

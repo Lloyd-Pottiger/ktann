@@ -145,7 +145,7 @@ Asynchronous Structure Maintenance driven from committed actionable state and ad
 _Avoid_: Global maintenance owner, lease
 
 **Index Verification**:
-A bounded read-only audit of one Logical Index's persistent invariants that completes within one backend snapshot or returns no cross-snapshot conclusion.
+A bounded read-only audit of a Logical Index, single tree, or single partition's persistent invariants (single-snapshot alongside live mutations, or quiescent snapshot-renewing for large full scans).
 _Avoid_: Search-time validation, automatic repair
 
 **Input Snapshot**:
@@ -194,4 +194,4 @@ _Avoid_: Signed token, checkpoint
 - A **Local Graph Index** binds an asynchronously maintained, snapshot-validated local HNSW graph to each sufficiently large internal partition while preserving the tree as the authoritative storage and maintenance structure.
 - A **Search Outcome** is governed by one **Search Budget** across **Tree Fan-out**, traversal, and exact reranking over one consistent backend snapshot; results depend only on the snapshot and budgets, not on **Partition Cache** warmth.
 - **Bulk Build** reserves a hidden `Building` **Logical Index** with a **Build State**, exchanges **Stage Artifacts** across **Coarse Shards**, writes serving data through the **Build Units** of one claimed **Unit Plan**, and atomically transitions the index to Active once one **Unit Receipt** per unit verifies exact membership and tree closure.
-- **Index Verification** runs read-only within one snapshot alongside foreground work and never mutates or repairs persistent state.
+- **Index Verification** runs read-only (single-snapshot alongside live foreground work, or quiescent across renewed snapshots) and never mutates or repairs persistent state.

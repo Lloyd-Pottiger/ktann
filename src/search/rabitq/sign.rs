@@ -184,12 +184,6 @@ pub(crate) fn validate(encoded: &[u8], dimension: usize) -> Result<SignFactors> 
     Ok(factors)
 }
 
-/// Sign bit `b_i = [r_i >= 0]` of dimension `i` of a code already proven
-/// canonical by [`validate`] for a dimension greater than `i`.
-pub(crate) fn sign_bit(encoded: &[u8], i: usize) -> bool {
-    encoded[SIGN_FACTOR_BYTES + i / 8] >> (i % 8) & 1 == 1
-}
-
 /// Whether decoded factors are in a state [`encode`] produces: no NaN, `-0.0`,
 /// or subnormal values; finite factors except an unscreenable `error_unit`;
 /// an unscreenable entry with every other factor zero; a zero residual with

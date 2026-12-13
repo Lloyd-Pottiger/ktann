@@ -15,7 +15,7 @@ use bytes::Bytes;
 use ktann::api::{
     CompareOp, DataType, ErrorKind, FieldId, FieldSchema, Index, IndexConfig, Metric, Mutation,
     OperationOptions, PartitionKey, Predicate, Record, RuntimeConfig, SearchRequest, Value,
-    VerifyIssueKind, VerifyOptions, VerifyReport,
+    VerifyIssueKind, VerifyMode, VerifyOptions, VerifyReport,
 };
 use ktann::maintenance::merge;
 use ktann::maintenance::split::{self, Advance};
@@ -450,12 +450,18 @@ async fn dangling_location_and_orphan_entry_are_membership() {
         kinds(&report),
         vec![VerifyIssueKind::Membership, VerifyIssueKind::Membership]
     );
-    assert!(
-        report
-            .issues
-            .iter()
-            .all(|issue| issue.record_id == Some(rid(0)))
-    );
+    // Group validation pinpoints the dangling Location; cross-range
+    // conservation detects the unmatched Leaf Entry with sentinel context.
+    assert_eq!(report.issues[0].record_id, Some(rid(0)));
+    assert_eq!(report.issues[1].record_id, None);
+    // Scoped partition verification pinpoints the orphan Leaf Entry directly.
+    let part = index
+        .verify_partition(&[Value::I64(1)], pk(1), VerifyOptions::default())
+        .await
+        .expect("verify partition");
+    assert!(part.complete);
+    assert_eq!(kinds(&part), vec![VerifyIssueKind::Membership]);
+    assert_eq!(part.issues[0].record_id, Some(rid(0)));
     runtime.shutdown().await.expect("shutdown");
 }
 
@@ -475,10 +481,13 @@ async fn record_without_location_is_membership() {
         kinds(&report),
         vec![VerifyIssueKind::Membership, VerifyIssueKind::Membership]
     );
-    // The record-side finding has no location context; the entry-side one
-    // names the Leaf Entry's position.
+    // Group validation reports the Record without a Location (pinpointing
+    // `rid(0)` without partition context); cross-range conservation reports the
+    // unmatched Leaf Entry with sentinel context.
     assert_eq!(report.issues[0].tree_key_hash, [0; 32]);
-    assert_ne!(report.issues[1].tree_key_hash, [0; 32]);
+    assert_eq!(report.issues[0].record_id, Some(rid(0)));
+    assert_eq!(report.issues[1].tree_key_hash, [0; 32]);
+    assert_eq!(report.issues[1].record_id, None);
     runtime.shutdown().await.expect("shutdown");
 }
 
@@ -523,12 +532,17 @@ async fn divergent_location_is_membership_on_both_sides() {
         .verify(VerifyOptions::default())
         .await
         .expect("verify");
-    assert_eq!(
-        kinds(&report),
-        vec![VerifyIssueKind::Membership, VerifyIssueKind::Membership]
-    );
-    assert_eq!(report.issues[0].partition_key, pk(1));
-    assert_eq!(report.issues[1].partition_key, pk(99));
+    assert!(report.complete);
+    assert_eq!(kinds(&report), vec![VerifyIssueKind::Membership]);
+    // Scoped partition verification pinpoints the divergent Record Location.
+    let part = index
+        .verify_partition(&[Value::I64(1)], pk(1), VerifyOptions::default())
+        .await
+        .expect("verify partition");
+    assert!(part.complete);
+    assert_eq!(kinds(&part), vec![VerifyIssueKind::Membership]);
+    assert_eq!(part.issues[0].partition_key, pk(1));
+    assert_eq!(part.issues[0].record_id, Some(rid(0)));
     runtime.shutdown().await.expect("shutdown");
 }
 
@@ -840,11 +854,23 @@ async fn edited_leaf_projection_is_record_projection_mismatch() {
         .verify(VerifyOptions::default())
         .await
         .expect("verify");
+    assert!(report.complete);
     assert_eq!(
         kinds(&report),
         vec![VerifyIssueKind::RecordProjectionMismatch]
     );
-    assert_eq!(report.issues[0].record_id, Some(rid(0)));
+    // Scoped partition verification pinpoints the exact record whose Leaf Entry
+    // fields drifted from its Vector Record.
+    let part = index
+        .verify_partition(&[Value::I64(1)], pk(1), VerifyOptions::default())
+        .await
+        .expect("verify partition");
+    assert!(part.complete);
+    assert_eq!(
+        kinds(&part),
+        vec![VerifyIssueKind::RecordProjectionMismatch]
+    );
+    assert_eq!(part.issues[0].record_id, Some(rid(0)));
     runtime.shutdown().await.expect("shutdown");
 }
 
@@ -974,9 +1000,8 @@ async fn cancellation_stops_a_long_audit() {
         let index = index.clone();
         async move { index.verify(options).await }
     });
-    // The audit recomputes every record's quantization; four thousand
-    // records take far longer than this delay, so the token fires mid-walk.
-    tokio::time::sleep(Duration::from_millis(10)).await;
+    // The audit traverses many scan pages; cancelling mid-walk stops it cleanly.
+    tokio::time::sleep(Duration::from_millis(1)).await;
     cancellation.cancel();
     let error = audit
         .await
@@ -1509,11 +1534,23 @@ async fn mismatched_record_tree_key_field_is_record_projection_mismatch() {
         .verify(VerifyOptions::default())
         .await
         .expect("verify");
+    assert!(report.complete);
     assert_eq!(
         kinds(&report),
         vec![VerifyIssueKind::RecordProjectionMismatch]
     );
-    assert_eq!(report.issues[0].record_id, Some(rid(0)));
+    // Scoped partition verification pinpoints the exact record whose Leaf Entry
+    // fields drifted from its Vector Record.
+    let part = index
+        .verify_partition(&[Value::I64(1)], pk(1), VerifyOptions::default())
+        .await
+        .expect("verify partition");
+    assert!(part.complete);
+    assert_eq!(
+        kinds(&part),
+        vec![VerifyIssueKind::RecordProjectionMismatch]
+    );
+    assert_eq!(part.issues[0].record_id, Some(rid(0)));
     runtime.shutdown().await.expect("shutdown");
 }
 
@@ -1570,5 +1607,393 @@ async fn maintenance_hints_verify_clean_and_reject_corrupt_framing() {
     assert_eq!(kinds(&report), vec![VerifyIssueKind::InvalidEncoding]);
     raw_delete(&backend, trailing_key).await;
 
+    runtime.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn o1_record_ledger_completes_under_tight_memory_limit() {
+    // 2,000 records would require >320 KiB under a per-record `BTreeMap`
+    // (~160 B/record); streaming `u128` conservation completes cleanly within
+    // a 128 KiB resident-memory budget.
+    let (_backend, runtime, index) = setup(config()).await;
+    let total = 2_000_u32;
+    insert_all(
+        &index,
+        (0..total)
+            .map(|id| record(id, id as f32, i64::from(id % 4)))
+            .collect(),
+    )
+    .await;
+
+    let report = index
+        .verify(
+            VerifyOptions::default()
+                .with_memory_limit_bytes(128 * 1024)
+                .expect("valid memory limit"),
+        )
+        .await
+        .expect("verify");
+    assert!(report.complete, "truncated with tight memory limit");
+    assert!(report.issues.is_empty(), "issues: {:?}", report.issues);
+    assert_eq!(report.objects.vector_records, u64::from(total));
+    assert_eq!(report.objects.record_locations, u64::from(total));
+    assert_eq!(report.objects.entries, u64::from(total));
+    runtime.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn verify_partition_detects_single_flipped_rabitq_sign_bit_beyond_index_8() {
+    let (backend, runtime, index) = setup(config_with(64, None)).await;
+    insert_all(&index, vec![record_wide(0, 64, 1), record_wide(1, 64, 1)]).await;
+    let manifest = crate::support::read_manifest(&backend, index.logical_index_id()).await;
+
+    // Healthy leaf verifies clean with exact record/location counts.
+    let clean = index
+        .verify_partition(&[Value::I64(1)], pk(1), VerifyOptions::default())
+        .await
+        .expect("verify clean partition");
+    assert!(clean.complete && clean.issues.is_empty(), "{clean:?}");
+    assert_eq!(clean.objects.vector_records, 2);
+    assert_eq!(clean.objects.record_locations, 2);
+    assert_eq!(clean.objects.entries, 2);
+    assert_eq!(clean.topology.partitions, 1);
+
+    // Flip a single RaBitQ sign bit at dimension 42 (well beyond the legacy
+    // 8-bit `SAMPLED_SIGNS` window). The code stays structurally canonical for
+    // `rabitq::validate`, so only full re-encoding catches it.
+    let original = read_leaf_entry(&backend, &manifest, 1, pk(1), rid(0)).await;
+    let mut flipped = original.rabitq().to_vec();
+    let sign_byte = 20 + (42 / 8);
+    flipped[sign_byte] ^= 1_u8 << (42 % 8);
+    typed_put(
+        &backend,
+        &manifest,
+        LogicalKey::LeafEntry {
+            index: index.logical_index_id(),
+            tree_key: tree_key(1),
+            partition: pk(1),
+            id: rid(0),
+        },
+        PersistentValue::LeafEntry(LeafEntry::new(
+            original.fields().to_vec(),
+            Bytes::from(flipped),
+        )),
+    )
+    .await;
+
+    let report = index
+        .verify_partition(&[Value::I64(1)], pk(1), VerifyOptions::default())
+        .await
+        .expect("verify flipped rabitq");
+    assert!(report.complete);
+    assert_eq!(
+        kinds(&report),
+        vec![VerifyIssueKind::RecordProjectionMismatch]
+    );
+    assert_eq!(report.issues[0].partition_key, pk(1));
+    assert_eq!(report.issues[0].record_id, Some(rid(0)));
+
+    // Nonexistent partition returns an empty complete report.
+    let absent = index
+        .verify_partition(&[Value::I64(1)], pk(99), VerifyOptions::default())
+        .await
+        .expect("verify absent partition");
+    assert!(absent.complete && absent.issues.is_empty());
+    assert_eq!(absent.topology.partitions, 0);
+
+    // Invalid Tree Key inputs fail closed as InvalidArgument.
+    for bad_tk in [
+        vec![],
+        vec![Value::Null],
+        vec![Value::Bool(true)],
+        vec![Value::I64(1), Value::I64(2)],
+    ] {
+        let err = index
+            .verify_partition(&bad_tk, pk(1), VerifyOptions::default())
+            .await
+            .expect_err("invalid tree key");
+        assert_eq!(err.kind(), ErrorKind::InvalidArgument);
+    }
+
+    runtime.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn verify_tree_audits_single_tree_without_touching_others_or_records() {
+    let (backend, runtime, index) = setup(config_with(1, Some((1, 2)))).await;
+    insert_all(
+        &index,
+        vec![
+            record(0, 0.0, 1),
+            record(1, 1.0, 1),
+            record(2, 2.0, 1),
+            record(3, 3.0, 1),
+            record(10, 0.0, 2),
+            record(20, 0.0, 3),
+        ],
+    )
+    .await;
+    let manifest = crate::support::read_manifest(&backend, index.logical_index_id()).await;
+    let retry = RetryPolicy::for_fixup(&RuntimeConfig::default());
+    for _ in 0..16 {
+        let outcome = split::advance(&backend, &manifest, &tree_key(1), pk(1), &retry)
+            .await
+            .expect("advance split");
+        if matches!(outcome, Advance::Idle | Advance::Completed { .. }) {
+            break;
+        }
+    }
+
+    // Corrupt tree 2's LeafCounter and inject an orphan Payload in RecordGroup.
+    let tree2_leaf = audit::list_partitions(&backend, index.logical_index_id())
+        .await
+        .expect("list partitions")
+        .into_iter()
+        .find(|(tk, _, _)| *tk == tree_key(2))
+        .map(|(_, pk, _)| pk)
+        .expect("tree 2 partition");
+    typed_put(
+        &backend,
+        &manifest,
+        LogicalKey::LeafCounter {
+            index: index.logical_index_id(),
+            tree_key: tree_key(2),
+            partition: tree2_leaf,
+        },
+        PersistentValue::LeafCounter(LeafCounter::new(99, 1)),
+    )
+    .await;
+    let payload = ValueCodec::for_index(&manifest)
+        .encode(&PersistentValue::OpaquePayload(
+            OpaquePayload::new(Bytes::from_static(b"orphan")).expect("payload"),
+        ))
+        .expect("encode payload");
+    raw_put(
+        &backend,
+        keys::payload_key(index.logical_index_id(), &rid(999)).expect("payload key"),
+        Bytes::from(payload),
+    )
+    .await;
+
+    // Tree 1 verifies clean without touching tree 2 or RecordGroup.
+    let tree1 = index
+        .verify_tree(&[Value::I64(1)], VerifyOptions::default())
+        .await
+        .expect("verify tree 1");
+    assert!(tree1.complete && tree1.issues.is_empty(), "{tree1:?}");
+    assert_eq!(tree1.topology.trees, 1);
+    assert_eq!(tree1.topology.max_level, Some(2));
+    assert_eq!(tree1.objects.vector_records, 0);
+
+    // Tree 2 surfaces its own CountMismatch.
+    let tree2 = index
+        .verify_tree(&[Value::I64(2)], VerifyOptions::default())
+        .await
+        .expect("verify tree 2");
+    assert!(tree2.complete);
+    assert_eq!(kinds(&tree2), vec![VerifyIssueKind::CountMismatch]);
+    assert_eq!(tree2.issues[0].partition_key, tree2_leaf);
+
+    // Nonexistent tree returns a clean empty report.
+    let absent = index
+        .verify_tree(&[Value::I64(999)], VerifyOptions::default())
+        .await
+        .expect("verify absent tree");
+    assert!(absent.complete && absent.issues.is_empty());
+    assert_eq!(absent.topology.trees, 0);
+
+    // Invalid Tree Key input fails closed as InvalidArgument.
+    let err = index
+        .verify_tree(&[], VerifyOptions::default())
+        .await
+        .expect_err("empty tree key on keyed index");
+    assert_eq!(err.kind(), ErrorKind::InvalidArgument);
+
+    runtime.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn quiescent_mode_renews_snapshots_across_pages() {
+    // 2,000 records span >16 scan pages (256 items/page across RecordGroup and
+    // Partition families), triggering proactive snapshot renewal in Quiescent
+    // mode while SingleSnapshot pins exactly one read snapshot.
+    let (backend, runtime, index) = setup(config()).await;
+    let total = 2_000_u32;
+    insert_all(
+        &index,
+        (0..total).map(|id| record(id, id as f32, 1)).collect(),
+    )
+    .await;
+
+    backend.reset_operation_counts();
+    let single = index
+        .verify(VerifyOptions::default().with_mode(VerifyMode::SingleSnapshot))
+        .await
+        .expect("single-snapshot verify");
+    assert!(single.complete && single.issues.is_empty());
+    let single_gets = backend.operation_counts().get;
+    assert_eq!(single_gets, 1, "SingleSnapshot opens exactly one snapshot");
+
+    backend.reset_operation_counts();
+    let quiescent = index
+        .verify(VerifyOptions::default().with_mode(VerifyMode::Quiescent))
+        .await
+        .expect("quiescent verify");
+    assert!(quiescent.complete && quiescent.issues.is_empty());
+    assert_eq!(quiescent.objects, single.objects);
+    assert_eq!(quiescent.topology, single.topology);
+    let quiescent_gets = backend.operation_counts().get;
+    assert!(
+        quiescent_gets >= 2,
+        "Quiescent mode must renew snapshots and re-validate Manifest across pages, got {quiescent_gets} gets"
+    );
+
+    // Verify a single tree in Quiescent mode also completes cleanly.
+    let tree_q = index
+        .verify_tree(
+            &[Value::I64(1)],
+            VerifyOptions::default().with_mode(VerifyMode::Quiescent),
+        )
+        .await
+        .expect("quiescent verify_tree");
+    assert!(tree_q.complete && tree_q.issues.is_empty());
+    assert_eq!(tree_q.objects.entries, u64::from(total));
+
+    runtime.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn streaming_verify_catches_duplicate_leaf_entry_and_leftover_build_state() {
+    let (backend, runtime, index) = setup(config_with(1, Some((1, 2)))).await;
+    insert_all(
+        &index,
+        (0..4_u32).map(|id| record(id, id as f32, 1)).collect(),
+    )
+    .await;
+    let manifest = crate::support::read_manifest(&backend, index.logical_index_id()).await;
+    let retry = RetryPolicy::for_fixup(&RuntimeConfig::default());
+    for _ in 0..16 {
+        let outcome = split::advance(&backend, &manifest, &tree_key(1), pk(1), &retry)
+            .await
+            .expect("advance split");
+        if matches!(outcome, Advance::Idle | Advance::Completed { .. }) {
+            break;
+        }
+    }
+
+    // Find r0's leaf and a sibling leaf, then clone r0's LeafEntry into the
+    // sibling leaf while bumping that sibling's LeafCounter so only duplicate
+    // membership (not CountMismatch) fires.
+    let leaves: Vec<PartitionKey> = audit::list_partitions(&backend, index.logical_index_id())
+        .await
+        .expect("list partitions")
+        .into_iter()
+        .filter(|(_, _, hdr)| hdr.level() == 1)
+        .map(|(_, p, _)| p)
+        .collect();
+    assert_eq!(leaves.len(), 2);
+    let r0_loc = {
+        let raw = backend.begin_read().await.expect("read");
+        let mut txn = ReadLogicalTxn::for_index(raw, &manifest);
+        match txn
+            .get(LogicalKey::Location {
+                index: index.logical_index_id(),
+                id: rid(0),
+            })
+            .await
+            .expect("get loc")
+        {
+            Some(PersistentValue::RecordLocation(loc)) => loc,
+            other => panic!("expected location, got {other:?}"),
+        }
+    };
+    let other_leaf = leaves
+        .into_iter()
+        .find(|&p| p != r0_loc.leaf())
+        .expect("sibling leaf");
+    let dup_entry = read_leaf_entry(&backend, &manifest, 1, r0_loc.leaf(), rid(0)).await;
+    let other_counter = {
+        let raw = backend.begin_read().await.expect("read");
+        let mut txn = ReadLogicalTxn::for_index(raw, &manifest);
+        match txn
+            .get(LogicalKey::LeafCounter {
+                index: index.logical_index_id(),
+                tree_key: tree_key(1),
+                partition: other_leaf,
+            })
+            .await
+            .expect("get counter")
+        {
+            Some(PersistentValue::LeafCounter(counter)) => counter,
+            other => panic!("expected counter, got {other:?}"),
+        }
+    };
+    typed_put(
+        &backend,
+        &manifest,
+        LogicalKey::LeafEntry {
+            index: index.logical_index_id(),
+            tree_key: tree_key(1),
+            partition: other_leaf,
+            id: rid(0),
+        },
+        PersistentValue::LeafEntry(dup_entry),
+    )
+    .await;
+    typed_put(
+        &backend,
+        &manifest,
+        LogicalKey::LeafCounter {
+            index: index.logical_index_id(),
+            tree_key: tree_key(1),
+            partition: other_leaf,
+        },
+        PersistentValue::LeafCounter(LeafCounter::new(
+            other_counter.entry_count() + 1,
+            other_counter.cache_epoch(),
+        )),
+    )
+    .await;
+
+    let report = index
+        .verify(VerifyOptions::default())
+        .await
+        .expect("verify duplicate leaf entry");
+    assert!(report.complete);
+    assert_eq!(kinds(&report), vec![VerifyIssueKind::Membership]);
+
+    // Clean up duplicate and inject a leftover BuildState key (0x05).
+    raw_delete(
+        &backend,
+        keys::leaf_entry_key(index.logical_index_id(), &tree_key(1), other_leaf, &rid(0))
+            .expect("dup key"),
+    )
+    .await;
+    typed_put(
+        &backend,
+        &manifest,
+        LogicalKey::LeafCounter {
+            index: index.logical_index_id(),
+            tree_key: tree_key(1),
+            partition: other_leaf,
+        },
+        PersistentValue::LeafCounter(other_counter),
+    )
+    .await;
+    raw_put(
+        &backend,
+        keys::build_state_key(index.logical_index_id()),
+        Bytes::from_static(b"leftover"),
+    )
+    .await;
+    let build_state_report = index
+        .verify(VerifyOptions::default())
+        .await
+        .expect("verify build state");
+    assert!(build_state_report.complete);
+    assert_eq!(
+        kinds(&build_state_report),
+        vec![VerifyIssueKind::InvalidEncoding]
+    );
     runtime.shutdown().await.expect("shutdown");
 }

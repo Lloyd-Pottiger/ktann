@@ -10,9 +10,29 @@ use super::{Error, LogicalIndexId, OperationOptions, PartitionKey, Result};
 const DEFAULT_ISSUES: usize = 100;
 const MAX_ISSUES: usize = 10_000;
 const DEFAULT_OBJECTS: u64 = 1_000_000;
-const MAX_OBJECTS: u64 = 100_000_000;
 const DEFAULT_MEMORY_BYTES: u64 = 64 * 1_024 * 1_024;
 const MAX_MEMORY_BYTES: u64 = 1_024 * 1_024 * 1_024;
+
+/// Snapshot consistency mode for a verification audit.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum VerifyMode {
+    /// Audits one single backend read snapshot end to end.
+    ///
+    /// Safe alongside concurrent Foreground Mutations and Structure
+    /// Maintenance. Fails closed on snapshot expiry, deadline, or cancellation
+    /// without returning a cross-snapshot conclusion.
+    #[default]
+    SingleSnapshot,
+    /// Renews the read snapshot proactively at scan-page boundaries.
+    ///
+    /// Re-validates the Active Index Manifest on each renewal so large
+    /// full-index and single-tree audits complete on short-snapshot backends
+    /// such as FoundationDB when writes are paused or against a read-only or
+    /// restored cluster. Assumes no concurrent mutations; concurrent writes or
+    /// maintenance may produce transient false positives.
+    Quiescent,
+}
 
 /// Resource and operation-control limits for one read-only verification.
 #[derive(Clone, Debug)]
@@ -21,6 +41,7 @@ pub struct VerifyOptions {
     issue_limit: usize,
     object_limit: u64,
     memory_limit_bytes: u64,
+    mode: VerifyMode,
     operation: OperationOptions,
 }
 
@@ -30,6 +51,7 @@ impl Default for VerifyOptions {
             issue_limit: DEFAULT_ISSUES,
             object_limit: DEFAULT_OBJECTS,
             memory_limit_bytes: DEFAULT_MEMORY_BYTES,
+            mode: VerifyMode::default(),
             operation: OperationOptions::default(),
         }
     }
@@ -43,7 +65,7 @@ impl VerifyOptions {
         Ok(self)
     }
 
-    /// Sets the independent positive decoded logical-object limit.
+    /// Sets the independent positive visited logical-object limit.
     pub fn with_object_limit(mut self, limit: u64) -> Result<Self> {
         self.object_limit = limit;
         self.validate()?;
@@ -57,7 +79,14 @@ impl VerifyOptions {
         Ok(self)
     }
 
-    /// Sets deadline and cancellation control for the verification snapshot.
+    /// Sets the snapshot consistency mode for full-index and single-tree audits.
+    #[must_use]
+    pub const fn with_mode(mut self, mode: VerifyMode) -> Self {
+        self.mode = mode;
+        self
+    }
+
+    /// Sets deadline and cancellation control for the verification audit.
     #[must_use]
     pub fn with_operation_options(mut self, operation: OperationOptions) -> Self {
         self.operation = operation;
@@ -69,7 +98,6 @@ impl VerifyOptions {
         if self.issue_limit == 0
             || self.issue_limit > MAX_ISSUES
             || self.object_limit == 0
-            || self.object_limit > MAX_OBJECTS
             || self.memory_limit_bytes == 0
             || self.memory_limit_bytes > MAX_MEMORY_BYTES
             || usize::try_from(self.memory_limit_bytes).is_err()
@@ -85,7 +113,7 @@ impl VerifyOptions {
         self.issue_limit
     }
 
-    /// Returns the maximum decoded logical-object count.
+    /// Returns the maximum visited logical-object count.
     #[must_use]
     pub const fn object_limit(&self) -> u64 {
         self.object_limit
@@ -95,6 +123,12 @@ impl VerifyOptions {
     #[must_use]
     pub const fn memory_limit_bytes(&self) -> u64 {
         self.memory_limit_bytes
+    }
+
+    /// Returns the snapshot consistency mode.
+    #[must_use]
+    pub const fn mode(&self) -> VerifyMode {
+        self.mode
     }
 
     /// Returns deadline and cancellation control.

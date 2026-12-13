@@ -199,10 +199,12 @@ Drop atomically range-clears the Logical Index's entire owned keyspace
 Retries recover from persistent lifecycle state without affecting a same-name
 replacement.
 
-Verify is a bounded, read-only audit of one consistent snapshot. It never
-repairs data. Large FoundationDB audits run against a caller-provided offline
-copy or another backend instance that can keep the required snapshot; the
-common Backend API does not invent a long-lived snapshot facility.
+Verify provides bounded, read-only audits (`verify`, `verify_tree`, and
+`verify_partition`) and never repairs data. Full-index `verify` streams
+record-to-leaf conservation in `O(1)` record memory and supports both
+single-snapshot live audits and `Quiescent` page-boundary snapshot renewal for
+paused or read-only large clusters; `verify_partition` verifies 100% bit-exact
+RaBitQ codes per leaf within one short snapshot.
 
 ### 6.7 Bulk Build
 

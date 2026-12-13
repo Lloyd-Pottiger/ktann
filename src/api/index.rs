@@ -10,12 +10,14 @@ use crate::observe::labels::Operation;
 use crate::runtime::{OperationContext, RuntimeHandle};
 use crate::runtime::{lifecycle, reads, search, verify};
 use crate::storage::backend::Backend;
+use crate::storage::keys::TreeKey;
 use crate::storage::values::{IndexLifecycle, IndexManifest};
 
 use super::{
     Error, ErrorKind, GetOptions, IndexConfig, IndexName, LogicalIndexId, Mutation,
-    MutationOutcome, OperationOptions, Record, Result, SearchOutcome, SearchRequest, StoredRecord,
-    UpsertResult, VerifyOptions, VerifyReport, validate_id, validate_ids, validate_mutations,
+    MutationOutcome, OperationOptions, PartitionKey, Record, Result, SearchOutcome, SearchRequest,
+    StoredRecord, UpsertResult, Value, VerifyOptions, VerifyReport, validate_id, validate_ids,
+    validate_mutations,
 };
 
 /// A cheap cloneable handle to one Active Logical Index.
@@ -322,24 +324,30 @@ impl<B: Backend> Index<B> {
 
     /// Runs one bounded, read-only verification of this index.
     ///
-    /// The audit validates the persisted Active Manifest and then checks one
-    /// consistent backend snapshot: canonical encodings, tree reachability
-    /// and unique incoming references, exact Header counts and legal transition
-    /// references, Record–Location–Leaf membership, Leaf Entry projection
-    /// agreement, partition-local graphs, and allocator high-water marks. It
-    /// never mutates or repairs persistent data, and
-    /// there is no continuation, spill, sampling, or repair mode.
+    /// The audit validates the persisted Active Manifest and streams the
+    /// index-owned keyspace in `O(1)` record-ledger memory: canonical
+    /// encodings, tree reachability and unique incoming references, exact
+    /// Header counts and legal transition references, `O(1)`-RAM streaming
+    /// Record–Location–Leaf membership and non-Tree-Key field projection
+    /// conservation, structural RaBitQ validity, partition-local graphs, and
+    /// allocator high-water marks. Full bit-exact RaBitQ verification against
+    /// original vectors is performed per leaf by [`Self::verify_partition`].
+    /// It never mutates or repairs persistent data.
+    ///
+    /// Under the default [`VerifyMode::SingleSnapshot`](super::VerifyMode::SingleSnapshot),
+    /// the audit pins one consistent backend snapshot and fails closed on
+    /// snapshot expiry, deadline, or cancellation. Under
+    /// [`VerifyMode::Quiescent`](super::VerifyMode::Quiescent), the audit
+    /// proactively renews its snapshot at scan-page boundaries (re-validating
+    /// the Active Manifest each time) so large audits complete on
+    /// short-snapshot backends such as FoundationDB when writes are paused.
     ///
     /// [`VerifyOptions`] bounds the reported issues, the visited logical
     /// objects, and the resident memory independently, and carries the
     /// deadline and cancellation control other operations take through their
     /// `_with_control` companion. Reaching any limit stops the audit and
     /// returns the collected issues with [`VerifyReport::complete`] set to
-    /// `false`; only a complete report is conclusive. Cancellation,
-    /// deadline, and snapshot failure return errors rather than a partial
-    /// cross-snapshot conclusion, so on a backend with a short snapshot
-    /// lifetime — FoundationDB — a large audit must run against an offline
-    /// copy or another instance able to hold the snapshot.
+    /// `false`; only a complete report is conclusive.
     ///
     /// Issues are deliberately coarse and redacted: they carry only the
     /// Logical Index ID, a stable hash of the Tree Key, the Partition Key,
@@ -352,6 +360,87 @@ impl<B: Backend> Index<B> {
             verify::verify(context, &self.manifest, options).await
         })
         .await
+    }
+
+    /// Runs one bounded, read-only verification of a single tree in this index.
+    ///
+    /// `tree_key` supplies the ordered non-null values of the index's declared
+    /// Tree Key fields (`&[]` for an index without Tree Key fields). The audit
+    /// checks the tree's `TreeManifest`, partition Headers, exact counts,
+    /// `LeafCenter` presence, `ChildEntry` digests, `ChildDelta` windows,
+    /// complete local CSR graphs, allocator high-water mark, unique incoming
+    /// edges, transition references, and root-down reachability without
+    /// scanning unrelated Tree Keys or the `RecordGroup` family.
+    ///
+    /// Respects [`VerifyOptions::mode`]: [`VerifyMode::SingleSnapshot`](super::VerifyMode::SingleSnapshot)
+    /// pins one consistent snapshot, while [`VerifyMode::Quiescent`](super::VerifyMode::Quiescent)
+    /// renews snapshots at scan-page boundaries for very large single trees.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::InvalidArgument`] when `options` or `tree_key`
+    /// fails validation, or surfaces backend, lifecycle, deadline, or
+    /// cancellation errors fail-closed.
+    pub async fn verify_tree(
+        &self,
+        tree_key: &[Value],
+        options: VerifyOptions,
+    ) -> Result<VerifyReport> {
+        options.validate()?;
+        let encoded_tree_key = self.encode_tree_key(tree_key)?;
+        let operation_options = options.operation_options().clone();
+        self.run_context_read_inline(Operation::Verify, operation_options, async |context| {
+            verify::verify_tree(context, &self.manifest, &encoded_tree_key, options).await
+        })
+        .await
+    }
+
+    /// Runs one bounded, read-only single-snapshot audit of one partition.
+    ///
+    /// `tree_key` supplies the ordered non-null values of the index's declared
+    /// Tree Key fields (`&[]` for an index without Tree Key fields). The audit
+    /// reads the partition's Header, `LeafCounter`, `LeafCenter`, and entries
+    /// in one short read snapshot (always single-snapshot regardless of
+    /// [`VerifyOptions::mode`]), verifying exact counts, structural framing,
+    /// `ChildEntry` digests, `ChildDelta` windows, and local CSR graphs.
+    ///
+    /// For a Leaf Partition, the audit additionally performs a batched read of
+    /// every entry's `VectorRecord` and `RecordLocation` in the same snapshot
+    /// to verify bidirectional `RecordLocation == (tree_key, partition)`
+    /// agreement, exact Tree Key and non-Tree-Key field projection equality,
+    /// and 100% bit-exact RaBitQ code bytes against the leaf's `LeafCenter`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::InvalidArgument`] when `options` or `tree_key`
+    /// fails validation, or surfaces backend, lifecycle, deadline, or
+    /// cancellation errors fail-closed.
+    pub async fn verify_partition(
+        &self,
+        tree_key: &[Value],
+        partition: PartitionKey,
+        options: VerifyOptions,
+    ) -> Result<VerifyReport> {
+        options.validate()?;
+        let encoded_tree_key = self.encode_tree_key(tree_key)?;
+        let operation_options = options.operation_options().clone();
+        self.run_context_read_inline(Operation::Verify, operation_options, async |context| {
+            verify::verify_partition(
+                context,
+                &self.manifest,
+                &encoded_tree_key,
+                partition,
+                options,
+            )
+            .await
+        })
+        .await
+    }
+
+    /// Validates and canonically encodes caller-supplied Tree Key field values.
+    fn encode_tree_key(&self, tree_key: &[Value]) -> Result<TreeKey> {
+        let (types, count) = self.manifest.tree_key_types();
+        TreeKey::encode(&types[..count], tree_key)
     }
 
     /// Validates one mutation batch against this index's immutable

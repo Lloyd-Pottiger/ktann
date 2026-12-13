@@ -749,6 +749,17 @@ pub fn leaf_counter_range(index: LogicalIndexId) -> KeyRange {
     KeyRange::for_prefix(start)
 }
 
+/// The contiguous range of every `LeafCounter` belonging to one Tree Key.
+///
+/// Canonical Tree Keys are prefix-free for one index schema, so prefixing the
+/// `LeafCounter` family with `tree_key` selects exactly that tree's counters.
+pub(crate) fn tree_leaf_counter_range(index: LogicalIndexId, tree_key: &TreeKey) -> KeyRange {
+    let mut start = index_prefix_with_extra(index, 1 + tree_key.as_bytes().len());
+    start.push(KIND_LEAF_COUNTER);
+    start.extend_from_slice(tree_key.as_bytes());
+    KeyRange::for_prefix(start)
+}
+
 /// Whether the scanned `LeafCounter` key `counter` belongs at or before the
 /// index-owned key `key` in a merged `(tree key, partition key)` walk of the
 /// partition bodies.
@@ -1387,6 +1398,17 @@ fn hint_bucket_prefix(index: LogicalIndexId, bucket: Option<u16>) -> Vec<u8> {
         prefix.extend_from_slice(&bucket.to_be_bytes());
     }
     prefix
+}
+
+/// The contiguous range of every partition body owned by one Tree Key.
+///
+/// Canonical Tree Keys are prefix-free for one index schema, so prefixing the
+/// `Partition` family with `tree_key` selects exactly that tree's partitions.
+pub(crate) fn tree_partition_range(index: LogicalIndexId, tree_key: &TreeKey) -> KeyRange {
+    let mut start = index_prefix_with_extra(index, 1 + tree_key.as_bytes().len());
+    start.push(KIND_PARTITION);
+    start.extend_from_slice(tree_key.as_bytes());
+    KeyRange::for_prefix(start)
 }
 
 /// The contiguous range of every key owned by one partition.
