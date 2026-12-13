@@ -11,12 +11,15 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 
-use crate::api::{BulkBuildReport, BulkWorkerOptions, Error, ErrorKind, OperationOptions, Result};
+use crate::api::{
+    BulkBuildOptions, BulkBuildReport, BulkWorkerOptions, Error, ErrorKind, OperationOptions,
+    Record, Result,
+};
 use crate::observe::labels::Operation;
 use crate::storage::backend::{AdmissionBudget, Backend, WriteTxn};
 use crate::storage::keys::LogicalKey;
 use crate::storage::values::{
-    BuildDescriptor, BuildState, IndexLifecycle, IndexManifest, PersistentValue,
+    BuildRequest, BuildState, IndexLifecycle, IndexManifest, PersistentValue,
 };
 use crate::storage::{LogicalRange, ReadLogicalTxn, WriteLogicalTxn};
 
@@ -313,7 +316,7 @@ pub(crate) enum BuildView {
 pub(crate) async fn read_build_view<B: Backend>(
     bulk: &BulkContext<'_, B>,
     expected: &IndexManifest,
-    descriptor: &BuildDescriptor,
+    request: BuildRequest,
 ) -> Result<BuildView> {
     let id = expected.logical_index_id();
     let backend = bulk.backend();
@@ -340,24 +343,30 @@ pub(crate) async fn read_build_view<B: Backend>(
         _ => return Err(corrupt()),
     }
     match state {
-        Some(PersistentValue::BuildState(s)) if s.descriptor == *descriptor => {
-            Ok(BuildView::Building(*s))
-        }
+        Some(PersistentValue::BuildState(s)) if s.request == request => Ok(BuildView::Building(*s)),
         _ => Err(corrupt()),
     }
 }
 
-async fn complete_attempt<B: Backend>(
+async fn complete_attempt<B, F, I>(
     bulk: &mut BulkContext<'_, B>,
     index: &IndexManifest,
-    descriptor: &BuildDescriptor,
+    request: BuildRequest,
+    source: Arc<F>,
+    build_options: BulkBuildOptions,
     options: &BulkWorkerOptions,
     report: &mut BulkBuildReport,
-) -> Result<IndexManifest> {
-    if let BuildView::Active(m) = read_build_view(bulk, index, descriptor).await? {
+) -> Result<IndexManifest>
+where
+    B: Backend,
+    F: Fn() -> I + Send + Sync + 'static,
+    I: Iterator<Item = Result<Record>>,
+{
+    if let BuildView::Active(m) = read_build_view(bulk, index, request).await? {
         return Ok(m);
     }
-    let (active, attempt) = bulk_pipeline::run_pipeline(bulk, index, descriptor, options).await?;
+    let (active, attempt) =
+        bulk_pipeline::run_pipeline(bulk, index, request, source, build_options, options).await?;
     *report = attempt;
     Ok(active)
 }
@@ -368,20 +377,37 @@ async fn complete_attempt<B: Backend>(
 /// by a newer claim or a publication returns `BulkBuildSuperseded`, and the next attempt
 /// re-reads `(IndexManifest, BuildState)` to return the `Active` index or rebuild in a new
 /// epoch. Any other error is checked once against a concurrent publication before surfacing.
-pub(crate) async fn complete<B: Backend>(
+pub(crate) async fn complete<B, F, I>(
     context: &mut OperationContext<B>,
     index: IndexManifest,
-    descriptor: BuildDescriptor,
+    request: BuildRequest,
+    source: Arc<F>,
+    build_options: BulkBuildOptions,
     options: BulkWorkerOptions,
     retry: RetryPolicy,
-) -> Result<(IndexManifest, BulkBuildReport)> {
+) -> Result<(IndexManifest, BulkBuildReport)>
+where
+    B: Backend,
+    F: Fn() -> I + Send + Sync + 'static,
+    I: Iterator<Item = Result<Record>>,
+{
+    build_options.validate()?;
     options.validate()?;
     let mut bulk = BulkContext::new(context, retry);
     let mut attempts = 0;
     let mut report = BulkBuildReport::default();
     loop {
         bulk.checkpoint()?;
-        let result = complete_attempt(&mut bulk, &index, &descriptor, &options, &mut report).await;
+        let result = complete_attempt(
+            &mut bulk,
+            &index,
+            request,
+            Arc::clone(&source),
+            build_options,
+            &options,
+            &mut report,
+        )
+        .await;
 
         let result = match result {
             Ok(active) => Ok(active),
@@ -415,7 +441,7 @@ pub(crate) async fn complete<B: Backend>(
 pub(crate) async fn claim_epoch<B: Backend>(
     bulk: &mut BulkContext<'_, B>,
     index: &IndexManifest,
-    descriptor: &BuildDescriptor,
+    request: BuildRequest,
     shard_map: &crate::bulk::ShardMap,
 ) -> Result<WriteFence> {
     shard_map.bind(index)?;
@@ -435,7 +461,7 @@ pub(crate) async fn claim_epoch<B: Backend>(
         |mut txn| async move {
             building_in_flight(&mut txn, index).await?;
             let existing = match txn.get_for_update(LogicalKey::BuildState(id)).await? {
-                Some(PersistentValue::BuildState(s)) if s.descriptor == *descriptor => *s,
+                Some(PersistentValue::BuildState(s)) if s.request == request => *s,
                 _ => return Err(corrupt()),
             };
             let fence = WriteFence {
@@ -449,7 +475,7 @@ pub(crate) async fn claim_epoch<B: Backend>(
                 epoch: fence.epoch,
                 shard_map: digest,
                 units,
-                ..BuildState::reserved(existing.descriptor)
+                ..BuildState::reserved(existing.request)
             };
             txn.put(
                 LogicalKey::BuildState(id),

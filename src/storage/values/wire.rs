@@ -27,6 +27,10 @@ impl Encoder {
         self.bytes.reserve(additional);
     }
 
+    pub(super) fn len(&self) -> usize {
+        self.bytes.len()
+    }
+
     pub(super) fn u8(&mut self, value: u8) {
         self.bytes.push(value);
     }
@@ -201,23 +205,6 @@ impl<B: AsRef<[u8]>> Decoder<B> {
             return Err(corrupt());
         }
         out.extend(chunks.iter().copied().map(f32::from_le_bytes));
-        Ok(())
-    }
-
-    /// Decodes a contiguous little-endian vector into caller-provided storage and validates canonical bits.
-    pub(super) fn canonical_f32s_into(&mut self, dst: &mut [f32]) -> Result<()> {
-        let byte_count = dst.len().checked_mul(4).ok_or_else(corrupt)?;
-        let chunks = self.take(byte_count)?.as_chunks::<4>().0;
-        let mut invalid = false;
-        for (out, bytes) in dst.iter_mut().zip(chunks.iter()) {
-            let bits = u32::from_le_bytes(*bytes);
-            let value = f32::from_bits(bits);
-            invalid |= !value.is_finite() | (bits == 0x8000_0000);
-            *out = value;
-        }
-        if invalid {
-            return Err(corrupt());
-        }
         Ok(())
     }
 

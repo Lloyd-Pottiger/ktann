@@ -3,6 +3,7 @@
 //! online inserts with partition-local HNSW graph updates.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -10,7 +11,6 @@ use ktann::api::{
     BulkBuildOptions, BulkWorkerOptions, IndexConfig, LocalGraphConfig, LogicalIndexId, Metric,
     Mutation, PartitionKey, Record, RoutingMode, RuntimeConfig, SearchOptions, SearchRequest,
 };
-use ktann::bulk::InputSnapshot;
 use ktann::runtime::Runtime;
 use ktann::storage::backend::{Backend, ScanLimits};
 use ktann::storage::keys::LogicalKey;
@@ -142,7 +142,6 @@ async fn scan_tree_state(memory: &MemoryBackend, index_id: LogicalIndexId) -> Pe
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn varying_norm_inner_product_bulk_build_separates_shells_and_preserves_mips_recall() {
-    let dir = tempfile::tempdir().unwrap();
     let memory = MemoryBackend::new();
     let rt = runtime(memory.clone());
 
@@ -175,30 +174,29 @@ async fn varying_norm_inner_product_bulk_build_separates_shells_and_preserves_mi
         .unwrap()
         .with_local_graph(LocalGraphConfig::new(12, 128, [17; 32]).unwrap());
 
-    let input = InputSnapshot::create(
-        &dir.path().join("input"),
-        cfg,
-        16 << 20,
-        dataset.iter().map(|(id, v)| {
-            Ok(Record::new(Bytes::copy_from_slice(&id.to_be_bytes()), v.clone(), vec![]).unwrap())
-        }),
-    )
-    .unwrap();
+    let records: Arc<Vec<Record>> = Arc::new(
+        dataset
+            .iter()
+            .map(|(id, v)| {
+                Record::new(Bytes::copy_from_slice(&id.to_be_bytes()), v.clone(), vec![]).unwrap()
+            })
+            .collect(),
+    );
 
     let job = rt
-        .start_bulk_build(
-            "ip_shells",
-            &input,
+        .start_bulk_build("ip_shells", cfg, records.len() as u64, [1; 32])
+        .await
+        .unwrap();
+    let index = job
+        .complete(
+            super::common::record_stream(records),
             BulkBuildOptions::new()
                 .with_sample_items(512)
                 .unwrap()
                 .with_refinement_rounds(4)
                 .unwrap(),
+            BulkWorkerOptions::new().with_parallelism(2).unwrap(),
         )
-        .await
-        .unwrap();
-    let index = job
-        .complete(BulkWorkerOptions::new().with_parallelism(2).unwrap())
         .await
         .unwrap();
 
@@ -284,7 +282,6 @@ async fn varying_norm_inner_product_bulk_build_separates_shells_and_preserves_mi
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn continuous_online_inserts_at_10x_max_norm_after_bulk_build_maintain_mips_recall() {
-    let dir = tempfile::tempdir().unwrap();
     let memory = MemoryBackend::new();
     let rt = Runtime::new(
         memory.clone(),
@@ -319,30 +316,29 @@ async fn continuous_online_inserts_at_10x_max_norm_after_bulk_build_maintain_mip
         .unwrap()
         .with_local_graph(LocalGraphConfig::new(12, 128, [23; 32]).unwrap());
 
-    let input = InputSnapshot::create(
-        &dir.path().join("input"),
-        cfg,
-        16 << 20,
-        dataset.iter().map(|(id, v)| {
-            Ok(Record::new(Bytes::copy_from_slice(&id.to_be_bytes()), v.clone(), vec![]).unwrap())
-        }),
-    )
-    .unwrap();
+    let records: Arc<Vec<Record>> = Arc::new(
+        dataset
+            .iter()
+            .map(|(id, v)| {
+                Record::new(Bytes::copy_from_slice(&id.to_be_bytes()), v.clone(), vec![]).unwrap()
+            })
+            .collect(),
+    );
 
     let job = rt
-        .start_bulk_build(
-            "ip_online_10x",
-            &input,
+        .start_bulk_build("ip_online_10x", cfg, records.len() as u64, [2; 32])
+        .await
+        .unwrap();
+    let index = job
+        .complete(
+            super::common::record_stream(records),
             BulkBuildOptions::new()
                 .with_sample_items(256)
                 .unwrap()
                 .with_refinement_rounds(4)
                 .unwrap(),
+            BulkWorkerOptions::new().with_parallelism(2).unwrap(),
         )
-        .await
-        .unwrap();
-    let index = job
-        .complete(BulkWorkerOptions::new().with_parallelism(2).unwrap())
         .await
         .unwrap();
 

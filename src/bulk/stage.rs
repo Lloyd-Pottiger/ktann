@@ -21,15 +21,14 @@ use sha2::{Digest, Sha256};
 use crate::api::{BulkBuildOptions, Error, ErrorKind, IndexConfig, Result};
 use crate::search::numeric::VectorKernel;
 use crate::storage::keys::{MAX_RECORD_ID_BYTES, MAX_TREE_KEY_BYTES, TreeKey};
-use crate::storage::values::{BuildDescriptor, IndexManifest};
+use crate::storage::values::IndexManifest;
 
 use super::artifact::{ArtifactKey, StageArtifact};
-use super::files::{INPUT_MANIFEST_BYTES, InputManifest};
 use super::plan::{HeavyTreePlan, MAX_TOTAL_SHARDS, ShardPlan};
 use super::sharded::{ScratchCursor, ScratchWriter, compute_shard_remap};
 
-/// Rows per input segment, the unit of scatter memory accounting.
-const SEGMENT_ROWS: usize = 16_384;
+/// Maximum scatter units in one [`BuildPlan`] (bounds `ScatterSummary` bitset memory).
+pub(crate) const MAX_SCATTER_UNITS: u32 = 1_000_000;
 
 /// Partition Key stride reserved for each Coarse Shard inside a multi-shard heavy tree.
 ///
@@ -77,40 +76,26 @@ fn sha256(bytes: &[u8]) -> [u8; 32] {
     Sha256::digest(bytes).into()
 }
 
-/// Scatter memory of one full input segment's rows at dimension `dim` (at least 1).
-pub(crate) fn segment_bytes(dim: usize) -> usize {
-    SEGMENT_ROWS
-        .saturating_mul(dim.saturating_mul(4).saturating_add(256))
-        .max(1)
-}
-
-/// Segments per scatter unit: about `S / 2,048` so inputs keep at least `~2,048` units of
-/// parallelism, capped only so one unit's rows fit `memory_bytes / 2`. The Scatter-to-Emit
-/// shuffle has up to `scatter units x Coarse Shards` fragments, so a larger pinned
-/// `memory_bytes` means proportionally fewer, larger fragments.
-pub(crate) fn segments_per_scatter_unit(segments: usize, dim: usize, memory_bytes: u64) -> u32 {
-    let desired = segments.div_ceil(2_048).max(1);
-    let cap = (usize::try_from(memory_bytes / 2).unwrap_or(usize::MAX) / segment_bytes(dim)).max(1);
-    desired.min(cap) as u32
-}
-
 // ============================================================================
 // Build Plan
 // ============================================================================
 
-/// The deterministic plan of one build: `ShardPlan`, scatter layout, and pinned memory.
+/// The deterministic plan of one build: `ShardPlan`, scatter unit count, build options,
+/// and pinned memory budget.
 ///
-/// Its digest binds every other Stage Artifact. The header decodes context-free; the
-/// `ShardPlan` is decoded and validated once against the owning job's Index Manifest.
+/// Its digest binds every other Stage Artifact. The header and Record-ID bucket splitters
+/// decode context-free so external engines can partition records by ID without binding to an
+/// Index Manifest; the `ShardPlan` is decoded and validated once against the owning job's
+/// Index Manifest.
 #[derive(Clone)]
 pub struct BuildPlan {
     artifact: StageArtifact,
     digest: [u8; 32],
     index_id: u64,
-    input: InputManifest,
+    expected_items: u64,
     options: BulkBuildOptions,
-    segments: u32,
-    segments_per_unit: u32,
+    scatter_units: u32,
+    id_bounds: Vec<Bytes>,
     shard_offset: usize,
     bound: OnceLock<Arc<ShardPlan>>,
 }
@@ -119,22 +104,27 @@ impl BuildPlan {
     /// Encodes a freshly built plan.
     pub(crate) fn new(
         index_id: u64,
-        descriptor: &BuildDescriptor,
+        expected_items: u64,
+        options: BulkBuildOptions,
         memory_bytes: u64,
-        segments: u32,
-        dim: usize,
+        scatter_units: u32,
         shard: ShardPlan,
     ) -> Result<Self> {
-        let segments_per_unit = segments_per_scatter_unit(segments as usize, dim, memory_bytes);
+        options.validate()?;
+        if (expected_items == 0 && scatter_units != 0)
+            || (expected_items > 0 && (scatter_units == 0 || scatter_units > MAX_SCATTER_UNITS))
+        {
+            return Err(invalid());
+        }
         let artifact = StageArtifact::build([0; 32], ArtifactKey::BuildPlan, |w| {
             w.u64(index_id);
-            w.raw(&descriptor.input().encode());
-            w.u64(descriptor.options().sample_items as u64);
-            w.u8(descriptor.options().refinement_rounds);
+            w.u64(expected_items);
+            w.u64(options.sample_items as u64);
+            w.u8(options.refinement_rounds);
             w.u64(memory_bytes);
-            w.u32(segments);
-            w.u32(segments_per_unit);
-            encode_shard_plan(w, &shard)
+            w.u32(scatter_units);
+            encode_id_bounds(w, &shard.id_bounds)?;
+            encode_shard_plan_body(w, &shard)
         })?;
         let plan = Self::parse(artifact)?;
         let _ = plan.bound.set(Arc::new(shard));
@@ -156,7 +146,7 @@ impl BuildPlan {
         let payload = artifact.payload();
         let mut r = ScratchCursor::new(payload);
         let index_id = r.u64()?;
-        let input = InputManifest::decode(r.take(INPUT_MANIFEST_BYTES)?)?;
+        let expected_items = r.u64()?;
         let sample_items = usize::try_from(r.u64()?).map_err(|_| corrupt())?;
         let refinement_rounds = r.u8()?;
         let options = BulkBuildOptions {
@@ -165,9 +155,14 @@ impl BuildPlan {
         };
         options.validate().map_err(|_| corrupt())?;
         let _memory_bytes = r.u64()?;
-        let segments = r.u32()?;
-        let segments_per_unit = r.u32()?;
-        if segments_per_unit == 0 {
+        let scatter_units = r.u32()?;
+        if (expected_items == 0 && scatter_units != 0)
+            || (expected_items > 0 && (scatter_units == 0 || scatter_units > MAX_SCATTER_UNITS))
+        {
+            return Err(corrupt());
+        }
+        let id_bounds = decode_id_bounds(&mut r)?;
+        if expected_items == 0 && !id_bounds.is_empty() {
             return Err(corrupt());
         }
         let shard_offset = payload.len() - r.remaining();
@@ -176,10 +171,10 @@ impl BuildPlan {
             artifact,
             digest,
             index_id,
-            input,
+            expected_items,
             options,
-            segments,
-            segments_per_unit,
+            scatter_units,
+            id_bounds,
             shard_offset,
             bound: OnceLock::new(),
         })
@@ -191,10 +186,33 @@ impl BuildPlan {
         self.digest
     }
 
-    /// Number of scatter units (`0` for an empty input).
+    /// Number of scatter units (`0` for an empty build).
     #[must_use]
     pub const fn scatter_units(&self) -> u32 {
-        self.segments.div_ceil(self.segments_per_unit)
+        self.scatter_units
+    }
+
+    /// Deterministic construction and refinement options pinned in this plan.
+    #[must_use]
+    pub const fn options(&self) -> BulkBuildOptions {
+        self.options
+    }
+
+    /// Number of Record-ID buckets (`0` for an empty build).
+    #[must_use]
+    pub fn id_buckets(&self) -> u32 {
+        if self.expected_items == 0 {
+            0
+        } else {
+            (self.id_bounds.len() + 1) as u32
+        }
+    }
+
+    /// Returns the Record-ID bucket ordinal owning `record_id`.
+    #[must_use]
+    pub fn id_bucket(&self, record_id: &[u8]) -> u32 {
+        self.id_bounds
+            .partition_point(|bound| bound.as_ref() <= record_id) as u32
     }
 
     /// The encoded plan.
@@ -212,24 +230,14 @@ impl BuildPlan {
             .saturating_add(shard.memory_footprint_bytes())
     }
 
-    /// Input segment range of `unit`.
-    pub(crate) fn segment_range(&self, unit: u32) -> Result<std::ops::Range<usize>> {
-        if unit >= self.scatter_units() {
-            return Err(invalid());
-        }
-        let start = unit as usize * self.segments_per_unit as usize;
-        Ok(start..(start + self.segments_per_unit as usize).min(self.segments as usize))
-    }
-
     /// Validates that the plan belongs to this job and returns its decoded `ShardPlan`.
     pub(crate) fn bind(
         &self,
         manifest: &IndexManifest,
-        descriptor: &BuildDescriptor,
+        expected_items: u64,
     ) -> Result<Arc<ShardPlan>> {
         if self.index_id != manifest.logical_index_id().get()
-            || self.input != *descriptor.input()
-            || self.options != descriptor.options()
+            || self.expected_items != expected_items
         {
             return Err(invalid());
         }
@@ -237,7 +245,11 @@ impl BuildPlan {
             return Ok(Arc::clone(plan));
         }
         let mut r = ScratchCursor::new(&self.artifact.payload()[self.shard_offset..]);
-        let plan = Arc::new(decode_shard_plan(&mut r, manifest)?);
+        let plan = Arc::new(decode_shard_plan_body(
+            &mut r,
+            manifest,
+            self.id_bounds.clone(),
+        )?);
         r.finish()?;
         Ok(Arc::clone(self.bound.get_or_init(|| plan)))
     }
@@ -305,11 +317,28 @@ fn read_tree_key(r: &mut ScratchCursor<'_>, manifest: &IndexManifest) -> Result<
     .map_err(|_| corrupt())
 }
 
-fn encode_shard_plan(w: &mut ScratchWriter, plan: &ShardPlan) -> Result<()> {
-    w.len_u32(plan.id_bounds.len())?;
-    for bound in &plan.id_bounds {
+fn encode_id_bounds(w: &mut ScratchWriter, id_bounds: &[Bytes]) -> Result<()> {
+    w.len_u32(id_bounds.len())?;
+    for bound in id_bounds {
         w.sized(bound)?;
     }
+    Ok(())
+}
+
+fn decode_id_bounds(r: &mut ScratchCursor<'_>) -> Result<Vec<Bytes>> {
+    let n = r.count(4)?;
+    let mut id_bounds: Vec<Bytes> = Vec::with_capacity(n);
+    for _ in 0..n {
+        let bound = Bytes::copy_from_slice(r.sized(MAX_RECORD_ID_BYTES)?);
+        if id_bounds.last().is_some_and(|prev| *prev >= bound) {
+            return Err(corrupt());
+        }
+        id_bounds.push(bound);
+    }
+    Ok(id_bounds)
+}
+
+fn encode_shard_plan_body(w: &mut ScratchWriter, plan: &ShardPlan) -> Result<()> {
     w.len_u32(plan.heavy_trees.len())?;
     for h in &plan.heavy_trees {
         w.sized(h.tree_key.as_bytes())?;
@@ -328,17 +357,12 @@ fn encode_shard_plan(w: &mut ScratchWriter, plan: &ShardPlan) -> Result<()> {
     Ok(())
 }
 
-fn decode_shard_plan(r: &mut ScratchCursor<'_>, manifest: &IndexManifest) -> Result<ShardPlan> {
+fn decode_shard_plan_body(
+    r: &mut ScratchCursor<'_>,
+    manifest: &IndexManifest,
+    id_bounds: Vec<Bytes>,
+) -> Result<ShardPlan> {
     let dim = manifest.config().dimension();
-    let n = r.count(4)?;
-    let mut id_bounds: Vec<Bytes> = Vec::with_capacity(n);
-    for _ in 0..n {
-        let bound = Bytes::copy_from_slice(r.sized(MAX_RECORD_ID_BYTES)?);
-        if id_bounds.last().is_some_and(|prev| *prev >= bound) {
-            return Err(corrupt());
-        }
-        id_bounds.push(bound);
-    }
     let n = r.count(16)?;
     let mut heavy_trees: Vec<HeavyTreePlan> = Vec::with_capacity(n);
     let mut next_shard = 0_u32;
@@ -395,6 +419,7 @@ fn decode_shard_plan(r: &mut ScratchCursor<'_>, manifest: &IndexManifest) -> Res
         total_shards,
         sampled_mean_id_bytes: 0,
         sampled_mean_meta_bytes: 0,
+        sampled_mean_record_bytes: 0,
     })
 }
 
@@ -452,6 +477,9 @@ impl Bitset {
 
     fn decode(r: &mut ScratchCursor<'_>) -> Result<Self> {
         let len = r.u32()?;
+        if len > MAX_SCATTER_UNITS {
+            return Err(corrupt());
+        }
         let n = (len as usize).div_ceil(64);
         if n.saturating_mul(8) > r.remaining() {
             return Err(corrupt());
@@ -603,7 +631,7 @@ pub enum UnitKind {
         tree: u32,
     },
     /// Emits `VectorRecord`, `OpaquePayload`, and `RecordLocation` of one Record-ID bucket
-    /// in Wave 1 from `ScatterIds` and `ShardLocations`.
+    /// in Wave 1 from `ShardLocations` and the bucket's sorted record stream.
     EmitRecords {
         /// Record-ID bucket.
         bucket: u32,
@@ -693,10 +721,22 @@ impl ShardMap {
         &self.0.units
     }
 
-    /// Units that consume an artifact produced by `scatter` or a Wave 0 `EmitShard` unit.
+    /// Units that consume an artifact produced by `scatter_records` or a Wave 0 `EmitShard` unit.
     #[must_use]
     pub fn consumers(&self, key: &ArtifactKey) -> Vec<u32> {
         self.0.consumers(key)
+    }
+
+    /// Number of Record-ID buckets (`0` for an empty build).
+    #[must_use]
+    pub fn id_buckets(&self) -> u32 {
+        self.0.id_bucket_count()
+    }
+
+    /// Returns the Record-ID bucket ordinal owning `record_id`.
+    #[must_use]
+    pub fn id_bucket(&self, record_id: &[u8]) -> u32 {
+        self.0.id_bucket(record_id)
     }
 }
 
@@ -723,6 +763,8 @@ pub struct ShardMapData {
     digest: [u8; 32],
     /// Logical Index the map belongs to; claims and units of another job reject it.
     index_id: u64,
+    /// Deterministic construction and refinement options pinned for every Build Unit.
+    options: BulkBuildOptions,
     /// Strict ascending Record ID splitters defining `id_bounds.len() + 1` buckets.
     pub(crate) id_bounds: Vec<Bytes>,
     /// Heavy trees sorted by `tree_key` bytes; index `h` is the `tree: u32` unit/artifact ID.
@@ -789,6 +831,7 @@ impl ShardMapData {
             encode_shard_map(
                 w,
                 plan.index_id,
+                plan.options,
                 &shard.id_bounds,
                 &heavy_trees,
                 &remap,
@@ -801,9 +844,14 @@ impl ShardMapData {
         Ok(ShardMap(Arc::new(map)))
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "assembles the validated ShardMap fields and dense unit schedule"
+    )]
     fn assemble(
         artifact: StageArtifact,
         index_id: u64,
+        options: BulkBuildOptions,
         id_bounds: Vec<Bytes>,
         mut heavy_trees: Vec<HeavyTreeEntry>,
         remap: Vec<u32>,
@@ -871,6 +919,7 @@ impl ShardMapData {
             digest: sha256(artifact.as_bytes()),
             artifact,
             index_id,
+            options,
             id_bounds,
             heavy_trees,
             remap,
@@ -889,15 +938,14 @@ impl ShardMapData {
         }
         let mut r = ScratchCursor::new(artifact.payload());
         let index_id = r.u64()?;
-        let n = r.count(4)?;
-        let mut id_bounds: Vec<Bytes> = Vec::with_capacity(n);
-        for _ in 0..n {
-            let bound = Bytes::copy_from_slice(r.sized(MAX_RECORD_ID_BYTES)?);
-            if id_bounds.last().is_some_and(|prev| *prev >= bound) {
-                return Err(corrupt());
-            }
-            id_bounds.push(bound);
-        }
+        let sample_items = usize::try_from(r.u64()?).map_err(|_| corrupt())?;
+        let refinement_rounds = r.u8()?;
+        let options = BulkBuildOptions {
+            sample_items,
+            refinement_rounds,
+        };
+        options.validate().map_err(|_| corrupt())?;
+        let id_bounds = decode_id_bounds(&mut r)?;
         let n = r.count(13)?;
         let mut heavy_trees: Vec<HeavyTreeEntry> = Vec::with_capacity(n);
         let mut heavy_end = 0_u32;
@@ -963,6 +1011,7 @@ impl ShardMapData {
         Self::assemble(
             artifact,
             index_id,
+            options,
             id_bounds,
             heavy_trees,
             remap,
@@ -982,12 +1031,14 @@ impl ShardMapData {
                 .copied()
                 .into_iter()
                 .collect(),
-            ArtifactKey::ScatterIds { bucket, .. } | ArtifactKey::ShardLocations { bucket, .. } => {
-                one(i.emit_records.get(&bucket))
-            }
+            ArtifactKey::ShardLocations { bucket, .. } => one(i.emit_records.get(&bucket)),
             ArtifactKey::ShardUpper { tree, .. } => one(i.emit_tree_top.get(&tree)),
             _ => Vec::new(),
         }
+    }
+
+    pub(crate) const fn options(&self) -> BulkBuildOptions {
+        self.options
     }
 
     pub(crate) fn unit(&self, id: u32) -> Result<UnitSpec> {
@@ -1038,9 +1089,14 @@ impl ShardMapData {
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "encodes all canonical ShardMap payload fields in one pass"
+)]
 fn encode_shard_map(
     w: &mut ScratchWriter,
     index_id: u64,
+    options: BulkBuildOptions,
     id_bounds: &[Bytes],
     heavy_trees: &[HeavyTreeEntry],
     remap: &[u32],
@@ -1048,10 +1104,9 @@ fn encode_shard_map(
     bucket_ids: &[u64],
 ) -> Result<()> {
     w.u64(index_id);
-    w.len_u32(id_bounds.len())?;
-    for bound in id_bounds {
-        w.sized(bound)?;
-    }
+    w.u64(options.sample_items as u64);
+    w.u8(options.refinement_rounds);
+    encode_id_bounds(w, id_bounds)?;
     w.len_u32(heavy_trees.len())?;
     for h in heavy_trees {
         w.sized(&h.tree_key)?;
@@ -1100,24 +1155,5 @@ mod tests {
                 .kind(),
             ErrorKind::Corruption
         );
-    }
-
-    /// Plan-only sizing at `10^10` 768-d rows: scatter units scale with `memory_bytes`
-    /// rather than a fixed segment cap, bounding the Scatter-to-Emit fragment count.
-    #[test]
-    fn scatter_units_scale_with_memory_at_ten_billion_rows() {
-        const GIB: u64 = 1 << 30;
-        let segments = 10_000_000_000_usize.div_ceil(SEGMENT_ROWS);
-        let units = |memory_bytes: u64| {
-            let k = segments_per_scatter_unit(segments, 768, memory_bytes) as usize;
-            assert!((k * segment_bytes(768)) as u64 <= memory_bytes / 2);
-            segments.div_ceil(k)
-        };
-        assert_eq!(units(512 << 20), 152_588);
-        // At most `units x MAX_TOTAL_SHARDS` `ScatterRows` fragments: ~2.6e8 at 16 GiB.
-        assert_eq!(units(16 * GIB), 3_888);
-        // The `~S / 2,048` parallelism floor binds once memory stops doing so.
-        assert_eq!(units(64 * GIB), 2_042);
-        assert_eq!(segments_per_scatter_unit(61, 768, 64 * GIB), 1);
     }
 }

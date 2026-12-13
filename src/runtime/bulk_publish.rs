@@ -16,7 +16,7 @@ use crate::storage::ReadLogicalTxn;
 use crate::storage::backend::{Backend, ReadTxn};
 use crate::storage::keys::LogicalKey;
 use crate::storage::values::{
-    BuildDescriptor, IndexLifecycle, IndexManifest, PartitionKeyAllocator, PersistentValue,
+    BuildRequest, IndexLifecycle, IndexManifest, PartitionKeyAllocator, PersistentValue,
 };
 
 use super::bulk_worker::{
@@ -29,11 +29,11 @@ use super::bulk_worker::{
 pub(crate) async fn publish_receipts<B: Backend>(
     bulk: &mut BulkContext<'_, B>,
     index: &IndexManifest,
-    descriptor: &BuildDescriptor,
+    request: BuildRequest,
     receipts: Vec<UnitReceipt>,
 ) -> Result<(IndexManifest, ReceiptTotals)> {
     bulk.checkpoint()?;
-    let state = match bulk_worker::read_build_view(bulk, index, descriptor).await? {
+    let state = match bulk_worker::read_build_view(bulk, index, request).await? {
         BuildView::Active(m) => return Ok((m, ReceiptTotals::default())),
         BuildView::Building(state) => state,
     };
@@ -44,7 +44,7 @@ pub(crate) async fn publish_receipts<B: Backend>(
         epoch: state.epoch,
         shard_map: state.shard_map,
         units: state.units,
-        items: descriptor.input().items(),
+        items: request.expected_items(),
     };
     let totals = bulk
         .blocking(move || verify_receipts(binding, receipts))
@@ -53,7 +53,7 @@ pub(crate) async fn publish_receipts<B: Backend>(
     let id = index.logical_index_id();
     let backend = bulk.backend();
     let active = index.clone().with_lifecycle(IndexLifecycle::Active);
-    let (index_ref, descriptor_ref, active_ref) = (index, descriptor, &active);
+    let (index_ref, active_ref) = (index, &active);
     let budget = backend.admission_budget();
     let published = retry_ctx_write(
         bulk,
@@ -73,7 +73,7 @@ pub(crate) async fn publish_receipts<B: Backend>(
                 IndexLifecycle::Building => {}
             }
             let current = match txn.get_for_update(LogicalKey::BuildState(id)).await? {
-                Some(PersistentValue::BuildState(s)) if s.descriptor == *descriptor_ref => *s,
+                Some(PersistentValue::BuildState(s)) if s.request == request => *s,
                 _ => return Err(corrupt()),
             };
             if current.epoch != binding.epoch || current.shard_map != binding.shard_map {

@@ -941,9 +941,7 @@ fn reopened_manifest_reproduces_identical_index_value_bytes() {
 
 #[test]
 fn building_manifest_and_reserved_build_state_have_canonical_bytes() {
-    use crate::api::BulkBuildOptions;
-    use crate::bulk::InputManifest;
-    use crate::storage::values::{BuildDescriptor, BuildState};
+    use crate::storage::values::{BuildRequest, BuildState};
     let codec = ValueCodec::bootstrap();
     let building = minimal_manifest().with_lifecycle(IndexLifecycle::Building);
     let bytes = codec
@@ -955,22 +953,13 @@ fn building_manifest_and_reserved_build_state_have_canonical_bytes() {
         PersistentValue::IndexManifest(Box::new(building))
     );
 
-    let mut input_bytes = [0; 90];
-    input_bytes[..9].copy_from_slice(b"KTANNBF\x00\x01");
-    input_bytes[50..58].copy_from_slice(&46_u64.to_be_bytes());
-    let input = InputManifest::decode(&input_bytes).unwrap();
-    let options = BulkBuildOptions::new().with_sample_items(8).unwrap();
-    let descriptor = BuildDescriptor::new("/source".into(), input.clone(), options).unwrap();
-    let value = PersistentValue::BuildState(Box::new(BuildState::reserved(descriptor)));
+    let request = BuildRequest::new([7_u8; 32], 42);
+    let value = PersistentValue::BuildState(Box::new(BuildState::reserved(request)));
     let key = LogicalKey::BuildState(id(1));
     let bytes = codec.encode(&value).unwrap();
     let mut expected = vec![0x0d];
-    expected.extend_from_slice(&7_u32.to_be_bytes());
-    expected.extend_from_slice(b"/source");
-    expected.extend_from_slice(&90_u32.to_be_bytes());
-    expected.extend_from_slice(&input_bytes);
-    expected.extend_from_slice(&8_u64.to_be_bytes());
-    expected.push(4); // default refinement_rounds = 4
+    expected.extend_from_slice(&[7_u8; 32]); // request_id
+    expected.extend_from_slice(&42_u64.to_be_bytes()); // expected_items
     expected.extend_from_slice(&0_u64.to_be_bytes()); // epoch = 0 (reserved)
     expected.extend_from_slice(&[0_u8; 32]); // shard_map = zero
     expected.extend_from_slice(&0_u32.to_be_bytes()); // units = 0
@@ -982,37 +971,12 @@ fn building_manifest_and_reserved_build_state_have_canonical_bytes() {
     let mut trailing = bytes.to_vec();
     trailing.push(0);
     assert_corrupt(decode(codec, &key, &trailing));
-    let mut invalid = bytes.to_vec();
-    invalid[5] = b'x'; // relative path must fail closed
-    assert_corrupt(decode(codec, &key, &invalid));
-    // Reserved state (epoch = 0) keeps a zero Unit Plan and unit count.
-    let plan_offset = 1 + 4 + 7 + 4 + 90 + 8 + 1 + 8;
+    // Reserved state (epoch = 0) keeps a zero Shard Map digest and unit count.
+    let plan_offset = 1 + 32 + 8 + 8;
     for offset in [plan_offset, plan_offset + 32 + 3] {
         let mut reserved_claimed = bytes.to_vec();
         reserved_claimed[offset] = 1;
         assert_corrupt(decode(codec, &key, &reserved_claimed));
-    }
-    // All valid refinement_rounds (0..=5) round-trip canonically; >= 6 fails closed as Corruption.
-    for rounds in 0..=5_u8 {
-        let opts = BulkBuildOptions::new()
-            .with_sample_items(8)
-            .unwrap()
-            .with_refinement_rounds(rounds)
-            .unwrap();
-        let desc = BuildDescriptor::new("/source".into(), input.clone(), opts).unwrap();
-        let state_val = PersistentValue::BuildState(Box::new(BuildState::reserved(desc)));
-        let enc = codec.encode(&state_val).unwrap();
-        assert_eq!(enc[1 + 4 + 7 + 4 + 90 + 8], rounds);
-        assert_eq!(decode(codec, &key, &enc).unwrap(), state_val);
-    }
-    for invalid_rounds in [6_u8, 7, 255] {
-        let mut bad_rounds = bytes.to_vec();
-        bad_rounds[1 + 4 + 7 + 4 + 90 + 8] = invalid_rounds;
-        assert_corrupt(decode(codec, &key, &bad_rounds));
-    }
-    for kind in [1, 2, 3] {
-        input_bytes[9] = kind;
-        assert!(InputManifest::decode(&input_bytes).is_err());
     }
 }
 
@@ -1020,16 +984,9 @@ fn building_manifest_and_reserved_build_state_have_canonical_bytes() {
 fn claimed_build_state_golden_and_malformed_values() {
     let codec = ValueCodec::bootstrap();
     let skey = LogicalKey::BuildState(id(1));
-    let mut input_bytes = [0; 90];
-    input_bytes[..9].copy_from_slice(b"KTANNBF\x00\x01");
-    input_bytes[50..58].copy_from_slice(&46_u64.to_be_bytes());
     let mut s_golden = vec![0x0d];
-    s_golden.extend_from_slice(&7_u32.to_be_bytes());
-    s_golden.extend_from_slice(b"/source");
-    s_golden.extend_from_slice(&90_u32.to_be_bytes());
-    s_golden.extend_from_slice(&input_bytes);
-    s_golden.extend_from_slice(&8_u64.to_be_bytes());
-    s_golden.push(0); // refinement_rounds = 0 (disabled)
+    s_golden.extend_from_slice(&[9_u8; 32]); // request_id
+    s_golden.extend_from_slice(&1_000_u64.to_be_bytes()); // expected_items
     let epoch_offset = s_golden.len();
     s_golden.extend_from_slice(&1_u64.to_be_bytes()); // epoch
     let plan_offset = s_golden.len();

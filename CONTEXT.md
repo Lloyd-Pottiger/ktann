@@ -148,10 +148,6 @@ _Avoid_: Global maintenance owner, lease
 A bounded read-only audit of a Logical Index, single tree, or single partition's persistent invariants (single-snapshot alongside live mutations, or quiescent snapshot-renewing for large full scans).
 _Avoid_: Search-time validation, automatic repair
 
-**Input Snapshot**:
-A finite, immutable, caller-owned directory of segmented canonical source records and an Input Manifest bound to an Index Configuration for Bulk Build.
-_Avoid_: Backend snapshot, serving index
-
 **Coarse Shard**:
 A deterministic build-time partition of routing work produced from a bounded sample, existing only during Bulk Build and not as a serving partition.
 _Avoid_: Leaf Partition, Tree Key

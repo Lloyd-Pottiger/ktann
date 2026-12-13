@@ -208,8 +208,8 @@ RaBitQ codes per leaf within one short snapshot.
 
 ### 6.7 Bulk Build
 
-[Bulk Build](bulk-build.md) constructs a new Logical Index from an immutable
-segmented Input Snapshot. Reservation hides it in Building state with an
+[Bulk Build](bulk-build.md) constructs a new Logical Index from finite,
+source-agnostic record streams. Reservation hides it in Building state with an
 index-scoped Build State. Deterministic stage primitives partition work into
 Coarse Shards, Record-ID buckets, and the two-wave Build Units of one Shard Map;
 they run bounded intra-shard balanced Lloyd refinement and shard-local level-2
@@ -222,7 +222,7 @@ perform zero filesystem I/O; larger builds spill to a process-private local
 directory removed when the attempt ends. External engines schedule the same
 primitives across machines; KTANN embeds no scheduler.
 Public options and methods live in [Public API](api.md#72-bulk-build) and
-persistent layouts in [Storage](storage.md#63-build-metadata-and-bulk-file-formats).
+persistent layouts in [Storage](storage.md#63-build-metadata-and-bulk-artifact-formats).
 Bulk Build does not replace an existing Active index.
 
 ## 7. Performance and operational constraints

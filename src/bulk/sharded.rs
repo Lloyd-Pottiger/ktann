@@ -14,25 +14,24 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
 use bytes::Bytes;
 use xxhash_rust::xxh3::xxh3_128_with_seed;
 
-use crate::api::{DataType, Error, ErrorKind, MAX_RECORD_ID_BYTES, PartitionKey, Result};
+use crate::api::{DataType, Error, ErrorKind, MAX_RECORD_ID_BYTES, PartitionKey, Record, Result};
 use crate::search::numeric::{TrainedCentroid, VectorKernel, compare_finite};
 use crate::storage::backend::HardLimits;
 use crate::storage::bulk_emit::{
-    EncodedLeafBatch, LeafBatchEmitter, RecordGroupEntry, encode_internal_partition,
-    encode_record_group, encode_tree_manifest, validate_record_limits,
+    EncodedLeafBatch, LeafBatchEmitter, encode_internal_partition, encode_tree_manifest,
+    validate_record_limits,
 };
 use crate::storage::keys::{MAX_TREE_KEY_BYTES, TreeKey};
 use crate::storage::values::{IndexManifest, MAX_VALUE_BYTES, source};
 
 use super::clustering::{self, DistScalar, dispatch_clustering_metric, max_abs_finite};
 use super::digest::ConservationDigest;
-use super::files::{SegmentFileReader, corrupt};
 use super::graphs::{GraphMemoryBudget, build_internal_graph};
-use super::input::InputSnapshot;
 use super::lock_mutex;
 use super::plan::{
     ClusteringProfile, SAMPLE_SEED, ShardPlan, train_centers_flat, train_centers_flat_with_profile,
 };
+use super::spill::corrupt;
 use super::stage::ShardMap;
 
 const PARALLEL_PARTITION_MIN_ITEMS: usize = 1_024;
@@ -179,34 +178,23 @@ impl ShardRows {
     }
 }
 
-/// Exact byte location of one canonical record frame inside an immutable `InputSnapshot` segment.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct SourceFrameRef {
-    pub seg_idx: u32,
-    pub frame_offset: u64,
-    pub body_len: u32,
-}
-
-/// Verified Record-ID bucket entry pairing a Record ID with its immutable source frame span.
-pub(crate) type IdFrameEntry = (Bytes, SourceFrameRef);
-
-/// Output of ingesting one `InputSnapshot` segment range into compact routing shards and ID buckets.
-pub(crate) struct SegmentIngest {
-    pub ids_by_bucket: Vec<Vec<IdFrameEntry>>,
+/// Output of scattering one record stream into compact routing shards and per-bucket ID counts.
+pub(crate) struct ScatterIngest {
     pub rows_by_shard: Vec<ShardRows>,
+    pub bucket_counts: Vec<u64>,
+    pub record_count: u64,
 }
 
-/// Decodes a contiguous range of input segments into one scatter run (`ceil(segments / segs_per_run)`
-/// runs total, bounded by per-run working memory).
-pub(crate) fn ingest_segment_range(
-    snapshot: &InputSnapshot,
-    seg_range: std::ops::Range<usize>,
+/// Validates and scatters one stream of source [`Record`]s into Coarse Shards and
+/// Record-ID bucket counts.
+pub(crate) fn ingest_records(
+    records: impl IntoIterator<Item = Result<Record>>,
     manifest: &IndexManifest,
     kernel: &VectorKernel,
     plan: &ShardPlan,
     hard_limits: HardLimits,
     check: &(dyn Fn() -> Result<()> + Sync),
-) -> Result<SegmentIngest> {
+) -> Result<ScatterIngest> {
     let config = manifest.config();
     let dim = config.dimension();
     let num_shards = plan.total_shards as usize;
@@ -222,9 +210,8 @@ pub(crate) fn ingest_segment_range(
     let has_leaf_fields = !manifest.leaf_field_schemas().is_empty();
 
     let mut rows_by_shard: Vec<ShardRows> = (0..num_shards).map(|_| ShardRows::new(dim)).collect();
-    let mut ids_by_bucket = vec![Vec::new(); num_buckets];
-    let mut records = 0_u64;
-    let mut vec_buf = vec![0.0_f32; dim];
+    let mut bucket_counts = vec![0_u64; num_buckets];
+    let mut record_count = 0_u64;
 
     let mut batch_meta: Vec<(TreeKey, Bytes, Bytes, Option<usize>)> =
         Vec::with_capacity(ROUTE_BATCH_ROWS);
@@ -297,61 +284,53 @@ pub(crate) fn ingest_segment_range(
         batch_vecs.clear();
     };
 
-    for seg_idx in seg_range {
-        let seg_u32 = u32::try_from(seg_idx).map_err(|_| Error::new(ErrorKind::LimitExceeded))?;
-        let mut reader = snapshot.encoded_segment(seg_idx)?;
-        while let Some(frame) = reader.next_frame_with_span() {
-            if records.is_multiple_of(256) {
-                check()?;
-            }
-            let (frame_offset, body_len, frame_bytes) = frame?;
-            let (id, fields, payload_len) =
-                source::decode_into_buf(config, frame_bytes, &mut vec_buf)?;
-            validate_record_limits(manifest, hard_limits, &id, body_len, payload_len)?;
-
-            let (tree_key, heavy_idx) = match &empty_tree_key {
-                Some(tk) => (tk.clone(), empty_heavy_idx),
-                None => {
-                    let tk = source::project_tree_key(manifest, &fields)?;
-                    let h = plan.heavy_tree_index(&tk);
-                    (tk, h)
-                }
-            };
-
-            ids_by_bucket[plan.id_bucket(&id) as usize].push((
-                id.clone(),
-                SourceFrameRef {
-                    seg_idx: seg_u32,
-                    frame_offset,
-                    body_len,
-                },
-            ));
-
-            let packed_fields = if has_leaf_fields {
-                Bytes::from(source::encode_leaf_row_fields(manifest, &fields)?)
-            } else {
-                Bytes::new()
-            };
-
-            let vec_start = batch_vecs.len();
-            batch_vecs.resize(vec_start + dim, 0.0);
-            kernel.preprocess_into(&vec_buf, &mut batch_vecs[vec_start..vec_start + dim])?;
-            batch_meta.push((tree_key, id, packed_fields, heavy_idx));
-            if batch_meta.len() == ROUTE_BATCH_ROWS {
-                flush_batch(
-                    &mut batch_meta,
-                    &mut batch_vecs,
-                    &mut batch_shards,
-                    &mut sub_vecs,
-                    &mut sub_pos,
-                    &mut sub_shards,
-                    &mut rows_by_shard,
-                );
-            }
-            records = records
-                .checked_add(1)
-                .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
+    for item in records {
+        if record_count.is_multiple_of(256) {
+            check()?;
         }
+        let mut record = item?;
+        record.validate(dim, config.fields())?;
+        validate_record_limits(manifest, hard_limits, &record)?;
+
+        let (tree_key, heavy_idx) = match &empty_tree_key {
+            Some(tk) => (tk.clone(), empty_heavy_idx),
+            None => {
+                let tk = source::project_tree_key(manifest, record.fields())?;
+                let h = plan.heavy_tree_index(&tk);
+                (tk, h)
+            }
+        };
+
+        let bucket = plan.id_bucket(record.id()) as usize;
+        let count_slot = bucket_counts.get_mut(bucket).ok_or_else(corrupt)?;
+        *count_slot = count_slot
+            .checked_add(1)
+            .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
+
+        let packed_fields = if has_leaf_fields {
+            Bytes::from(source::encode_leaf_row_fields(manifest, record.fields())?)
+        } else {
+            Bytes::new()
+        };
+
+        let vec_start = batch_vecs.len();
+        batch_vecs.resize(vec_start + dim, 0.0);
+        kernel.preprocess_into(record.vector(), &mut batch_vecs[vec_start..vec_start + dim])?;
+        batch_meta.push((tree_key, record.id().clone(), packed_fields, heavy_idx));
+        if batch_meta.len() == ROUTE_BATCH_ROWS {
+            flush_batch(
+                &mut batch_meta,
+                &mut batch_vecs,
+                &mut batch_shards,
+                &mut sub_vecs,
+                &mut sub_pos,
+                &mut sub_shards,
+                &mut rows_by_shard,
+            );
+        }
+        record_count = record_count
+            .checked_add(1)
+            .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
     }
     flush_batch(
         &mut batch_meta,
@@ -362,19 +341,32 @@ pub(crate) fn ingest_segment_range(
         &mut sub_shards,
         &mut rows_by_shard,
     );
-    Ok(SegmentIngest {
-        ids_by_bucket,
+    Ok(ScatterIngest {
         rows_by_shard,
+        bucket_counts,
+        record_count,
     })
 }
 
-/// Checks strict global Record ID uniqueness within one disjoint ID-range bucket.
-pub(crate) fn verify_id_bucket(mut ids: Vec<IdFrameEntry>) -> Result<Vec<IdFrameEntry>> {
-    ids.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-    if ids.windows(2).any(|w| w[0].0 == w[1].0) {
+/// Validates and sorts a bucket's `ShardLocations` in strict ascending Record-ID order,
+/// rejecting duplicate Record IDs with `RecordAlreadyExists` before any backend write.
+pub(crate) fn verify_bucket_locations(
+    bucket: u32,
+    map: &ShardMap,
+    locs: &mut [ShardLocation],
+) -> Result<()> {
+    let expected = map.bucket_ids.get(bucket as usize).copied().unwrap_or(0);
+    if expected == 0 || locs.len() as u64 != expected {
+        return Err(corrupt());
+    }
+    locs.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    if locs.windows(2).any(|w| w[0].0 == w[1].0) {
         return Err(Error::new(ErrorKind::RecordAlreadyExists));
     }
-    Ok(ids)
+    if locs.iter().any(|(id, _, _)| map.id_bucket(id) != bucket) {
+        return Err(corrupt());
+    }
+    Ok(())
 }
 
 /// Remaps underfull heavy-tree coarse shards into their nearest sibling shard.
@@ -1688,9 +1680,6 @@ pub(crate) struct LeafAssignment {
     pub is_single_leaf_root: bool,
 }
 
-/// Encoded Record-group KV batch together with its location membership digest.
-pub(crate) type EncodedLocationBatch = (Vec<(Bytes, Bytes)>, ConservationDigest);
-
 /// One planned internal partition node with its exact advisory `parent_hint`.
 pub(crate) struct InternalNodePlan {
     pub partition: PartitionKey,
@@ -1735,72 +1724,6 @@ pub(crate) fn encode_leaf_slice(
         )?;
     }
     Ok(emitter.finish())
-}
-
-/// Encodes all `Record`, `Payload`, and `RecordLocation` entries in one disjoint Record-ID
-/// bucket in strict ascending `[index, 0x01, escaped_id, subkind]` key order.
-///
-/// `id_refs` (already checked by [`verify_id_bucket`]) and `locations` must both be sorted by
-/// Record ID and pair up one-to-one; any mismatch or non-ascending ID is `Corruption`.
-pub(crate) fn encode_record_group_bucket(
-    manifest: &IndexManifest,
-    seg_reader: &mut SegmentFileReader,
-    id_refs: Vec<IdFrameEntry>,
-    locations: Vec<(Bytes, TreeKey, PartitionKey)>,
-    hard_limits: HardLimits,
-    check: &(dyn Fn() -> Result<()> + Sync),
-) -> Result<EncodedLocationBatch> {
-    if id_refs.len() != locations.len()
-        || id_refs.windows(2).any(|w| w[0].0 >= w[1].0)
-        || id_refs
-            .iter()
-            .zip(&locations)
-            .any(|((id_a, _), (id_b, _, _))| id_a != id_b)
-    {
-        return Err(corrupt());
-    }
-
-    let n = locations.len();
-    let mut read_order: Vec<(usize, SourceFrameRef)> = id_refs
-        .into_iter()
-        .enumerate()
-        .map(|(rank, (_, fref))| (rank, fref))
-        .collect();
-    read_order.sort_unstable_by(|a, b| {
-        a.1.seg_idx
-            .cmp(&b.1.seg_idx)
-            .then_with(|| a.1.frame_offset.cmp(&b.1.frame_offset))
-    });
-
-    let mut rec_slots: Vec<Option<(Bytes, Bytes, Option<Bytes>)>> = vec![None; n];
-    for (idx, (rank, fref)) in read_order.into_iter().enumerate() {
-        if idx.is_multiple_of(512) {
-            check()?;
-        }
-        let raw = seg_reader.read_frame(fref.seg_idx, fref.frame_offset, fref.body_len)?;
-        let (actual_id, actual_tk, fields_bytes, rec_val, pay_val) =
-            source::split_serving_bytes(manifest, raw)?;
-        let (expected_id, expected_tk, _) = &locations[rank];
-        if actual_id != *expected_id || &actual_tk != expected_tk {
-            return Err(corrupt());
-        }
-        rec_slots[rank] = Some((fields_bytes, rec_val, pay_val));
-    }
-
-    let mut entries = Vec::with_capacity(n);
-    for (rank, (id, tree_key, leaf)) in locations.into_iter().enumerate() {
-        let (fields_bytes, record_bytes, payload_bytes) =
-            rec_slots[rank].take().ok_or_else(corrupt)?;
-        entries.push(RecordGroupEntry {
-            id,
-            tree_key,
-            leaf,
-            fields_bytes,
-            record_bytes,
-            payload_bytes,
-        });
-    }
-    encode_record_group(manifest, hard_limits, entries, check)
 }
 
 /// Encoded upper-tree output (`TreeManifest` + internal partitions + local HNSW graphs).
@@ -2230,14 +2153,6 @@ impl ScratchWriter {
         self.f32s(vec)
     }
 
-    fn id_frame_ref(&mut self, id: &Bytes, fref: SourceFrameRef) -> Result<()> {
-        self.sized(id)?;
-        self.u32(fref.seg_idx);
-        self.u64(fref.frame_offset);
-        self.u32(fref.body_len);
-        Ok(())
-    }
-
     pub(crate) fn centroid(&mut self, dim: usize, centroid: &TrainedCentroid) -> Result<()> {
         if centroid.components().len() != dim {
             return Err(corrupt());
@@ -2255,10 +2170,6 @@ pub(crate) struct ScratchCursor<'a> {
 impl<'a> ScratchCursor<'a> {
     pub(crate) const fn new(buf: &'a [u8]) -> Self {
         Self { buf }
-    }
-
-    pub(crate) const fn is_empty(&self) -> bool {
-        self.buf.is_empty()
     }
 
     pub(crate) const fn remaining(&self) -> usize {
@@ -2376,17 +2287,6 @@ impl<'a> ScratchCursor<'a> {
         Ok((tree_key, id, fields))
     }
 
-    fn id_frame_ref(&mut self) -> Result<IdFrameEntry> {
-        Ok((
-            self.bytes(1, MAX_RECORD_ID_BYTES)?,
-            SourceFrameRef {
-                seg_idx: self.u32()?,
-                frame_offset: self.u64()?,
-                body_len: self.u32()?,
-            },
-        ))
-    }
-
     pub(crate) fn finish(self) -> Result<()> {
         if self.buf.is_empty() {
             Ok(())
@@ -2394,22 +2294,6 @@ impl<'a> ScratchCursor<'a> {
             Err(corrupt())
         }
     }
-}
-
-/// Writes one Record-ID bucket's `(Record ID, source frame)` references.
-pub(crate) fn write_id_entries(w: &mut ScratchWriter, items: &[IdFrameEntry]) -> Result<()> {
-    for &(ref id, fref) in items {
-        w.id_frame_ref(id, fref)?;
-    }
-    Ok(())
-}
-
-pub(crate) fn decode_id_entries(raw: &[u8], out: &mut Vec<IdFrameEntry>) -> Result<()> {
-    let mut r = ScratchCursor::new(raw);
-    while !r.is_empty() {
-        out.push(r.id_frame_ref()?);
-    }
-    r.finish()
 }
 
 fn row_codec_params(manifest: &IndexManifest, extra_bytes: usize) -> Result<(bool, usize, usize)> {

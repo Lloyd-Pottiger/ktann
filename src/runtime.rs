@@ -78,40 +78,41 @@ pub struct Runtime<B: Backend> {
 }
 
 impl<B: Backend> Runtime<B> {
-    /// Reserves a new, hidden Logical Index and its immutable source identity.
+    /// Reserves a new, hidden Logical Index bound to `expected_items` and an
+    /// idempotent caller-supplied `request_id`.
     ///
-    /// Repeating an identical request reopens the reservation. This API does
-    /// not launch workers; the source snapshot remains caller owned.
+    /// Repeating an identical `(name, config, expected_items, request_id)` request
+    /// recovers the existing `Building` reservation. This API does not launch
+    /// workers or perform source I/O.
     pub async fn start_bulk_build(
         &self,
         name: &str,
-        input: &crate::bulk::InputSnapshot,
-        options: crate::api::BulkBuildOptions,
+        config: IndexConfig,
+        expected_items: u64,
+        request_id: [u8; 32],
     ) -> Result<crate::api::BulkBuildJob<B>> {
-        self.start_bulk_build_with_control(name, input, options, OperationOptions::default())
-            .await
+        self.start_bulk_build_with_control(
+            name,
+            config,
+            expected_items,
+            request_id,
+            OperationOptions::default(),
+        )
+        .await
     }
 
     /// Reserves a Bulk Build with explicit cancellation and deadline control.
     pub async fn start_bulk_build_with_control(
         &self,
         name: &str,
-        input: &crate::bulk::InputSnapshot,
-        build_options: crate::api::BulkBuildOptions,
+        config: IndexConfig,
+        expected_items: u64,
+        request_id: [u8; 32],
         control: OperationOptions,
     ) -> Result<crate::api::BulkBuildJob<B>> {
         let name = IndexName::new(name)?;
-        let config = input.config().clone();
         config.validate()?;
-        build_options.validate()?;
-        let source =
-            std::path::absolute(input.directory()).map_err(|_| Error::invalid_argument())?;
-        let descriptor = crate::storage::values::BuildDescriptor::new(
-            source,
-            input.manifest().clone(),
-            build_options,
-        )?;
-        let request = descriptor.clone();
+        let request = crate::storage::values::BuildRequest::new(request_id, expected_items);
         let request_name = name.clone();
         let retry = lifecycle::RetryPolicy::from_config(self.config());
         let created = self
@@ -135,11 +136,11 @@ impl<B: Backend> Runtime<B> {
             Arc::clone(&self.handle),
             name,
             created.manifest,
-            descriptor,
+            request,
         ))
     }
 
-    /// Recovers a Bulk Build's persisted identity without reading source files.
+    /// Recovers a Bulk Build's persisted identity without reading source data.
     pub async fn open_bulk_build(&self, name: &str) -> Result<crate::api::BulkBuildJob<B>> {
         self.open_bulk_build_with_control(name, OperationOptions::default())
             .await
@@ -153,7 +154,7 @@ impl<B: Backend> Runtime<B> {
     ) -> Result<crate::api::BulkBuildJob<B>> {
         let name = IndexName::new(name)?;
         let retry = lifecycle::RetryPolicy::from_config(self.config());
-        let (manifest, descriptor) = self
+        let (manifest, request) = self
             .handle
             .inner
             .run_borrowed_read_inline(
@@ -167,7 +168,7 @@ impl<B: Backend> Runtime<B> {
             Arc::clone(&self.handle),
             name,
             manifest,
-            descriptor,
+            request,
         ))
     }
 

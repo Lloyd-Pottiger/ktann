@@ -358,19 +358,21 @@ whole-load atomicity contract.
 
 ### 7.2 Bulk Build
 
-Bulk Build reserves and constructs a new hidden `Building` Logical Index from a
-caller-owned immutable `InputSnapshot` and atomically publishes it as an
-ordinary Active `Index`. `complete` is the local driver; the stage primitives
-let an external engine run the same build across machines
-([Bulk Build](bulk-build.md#4-stage-primitives)):
+Bulk Build reserves and constructs a new hidden `Building` Logical Index from
+source-agnostic record streams and atomically publishes it as an ordinary Active
+`Index`. `complete` is the local driver over a re-iterable record source; the
+stage primitives let an external engine run the same build across machines over
+native splits (for example Parquet, Iceberg, S3, or GCS) without any POSIX mount
+([Bulk Build](bulk-build.md#3-stage-primitives)):
 
 ```rust
 impl<B: Backend> Runtime<B> {
     pub async fn start_bulk_build(
         &self,
         name: &str,
-        input: &InputSnapshot,
-        options: BulkBuildOptions,
+        config: IndexConfig,
+        expected_items: u64,
+        request_id: [u8; 32],
     ) -> Result<BulkBuildJob<B>>;
     pub async fn open_bulk_build(&self, name: &str) -> Result<BulkBuildJob<B>>;
 }
@@ -378,27 +380,49 @@ impl<B: Backend> Runtime<B> {
 impl<B: Backend> BulkBuildJob<B> {
     pub fn name(&self) -> &IndexName;
     pub fn logical_index_id(&self) -> LogicalIndexId;
+    pub fn config(&self) -> &IndexConfig;
+    pub fn request_id(&self) -> [u8; 32];
+    pub fn expected_items(&self) -> u64;
     pub async fn status(&self) -> Result<BulkBuildStatus>;
-    pub async fn complete(&self, options: BulkWorkerOptions) -> Result<Index<B>>;
-    pub async fn complete_with_report(
+    pub async fn complete<F, I>(
         &self,
-        options: BulkWorkerOptions,
+        source: F,
+        build_options: BulkBuildOptions,
+        worker_options: BulkWorkerOptions,
+    ) -> Result<Index<B>>
+    where
+        F: Fn() -> I + Send + Sync + 'static,
+        I: Iterator<Item = Result<Record>>;
+    pub async fn complete_with_report<F, I>(
+        &self,
+        source: F,
+        build_options: BulkBuildOptions,
+        worker_options: BulkWorkerOptions,
         control: OperationOptions,
-    ) -> Result<(Index<B>, BulkBuildReport)>;
+    ) -> Result<(Index<B>, BulkBuildReport)>
+    where
+        F: Fn() -> I + Send + Sync + 'static,
+        I: Iterator<Item = Result<Record>>;
     pub async fn abort(&self) -> Result<()>;
 
     // Pure stage primitives: no backend writes, byte-deterministic.
-    pub async fn plan(
+    pub async fn plan_from_sample<I>(
         &self,
-        input: &InputSnapshot,
-        options: &BulkWorkerOptions,
-    ) -> Result<BuildPlan>;
-    pub async fn scatter(
+        sample: I,
+        scatter_units: u32,
+        build_options: BulkBuildOptions,
+        worker_options: &BulkWorkerOptions,
+    ) -> Result<BuildPlan>
+    where
+        I: IntoIterator<Item = Result<Record>> + Send + 'static;
+    pub async fn scatter_records<I>(
         &self,
         plan: &BuildPlan,
-        input: &InputSnapshot,
         scatter_unit: u32,
-    ) -> Result<Vec<StageArtifact>>;
+        records: I,
+    ) -> Result<Vec<StageArtifact>>
+    where
+        I: IntoIterator<Item = Result<Record>> + Send + 'static;
     pub async fn merge_summaries(
         &self,
         plan: &BuildPlan,
@@ -418,9 +442,19 @@ impl<B: Backend> BulkBuildJob<B> {
         shard_map: &ShardMap,
         unit: u32,
         inputs: Vec<StageArtifact>,
-        input: &InputSnapshot,
         options: &BulkWorkerOptions,
     ) -> Result<UnitOutput>;
+    pub async fn emit_records<I>(
+        &self,
+        grant: &WriterGrant,
+        shard_map: &ShardMap,
+        unit: u32,
+        locations: Vec<StageArtifact>,
+        records: I,
+        options: &BulkWorkerOptions,
+    ) -> Result<UnitReceipt>
+    where
+        I: IntoIterator<Item = Result<Record>> + Send + 'static;
     pub async fn publish(&self, receipts: Vec<UnitReceipt>) -> Result<Index<B>>;
 }
 
@@ -436,7 +470,6 @@ impl StageArtifact {
 pub enum ArtifactKey {
     BuildPlan,
     ScatterRows { scatter: u32, shard: u32 },
-    ScatterIds { scatter: u32, bucket: u32 },
     ScatterSummary,
     ShardMap,
     ShardUpper { tree: u32, shard: u32 },
@@ -447,14 +480,19 @@ pub enum ArtifactKey {
 impl BuildPlan {
     pub fn digest(&self) -> [u8; 32];
     pub fn scatter_units(&self) -> u32;
+    pub fn options(&self) -> BulkBuildOptions;
+    pub fn id_buckets(&self) -> u32;
+    pub fn id_bucket(&self, record_id: &[u8]) -> u32;
     pub fn to_artifact(&self) -> StageArtifact;
     pub fn from_artifact(artifact: StageArtifact) -> Result<Self>;
 }
 impl ShardMap {
     pub fn digest(&self) -> [u8; 32];
     pub fn units(&self) -> &[UnitSpec];
-    /// Build Units that consume an artifact produced by `scatter` or Wave 0 `EmitShard`.
+    /// Build Units that consume an artifact produced by `scatter_records` or Wave 0 `EmitShard`.
     pub fn consumers(&self, key: &ArtifactKey) -> Vec<u32>;
+    pub fn id_buckets(&self) -> u32;
+    pub fn id_bucket(&self, record_id: &[u8]) -> u32;
     pub fn to_artifact(&self) -> StageArtifact;
     pub fn from_artifact(artifact: StageArtifact) -> Result<Self>;
 }
@@ -507,21 +545,21 @@ serving calls with `IndexBuilding`. Primitive argument errors (another job's
 or plan's artifacts or Shard Map, a grant of another map, an unknown unit,
 missing or misrouted inputs) return `InvalidArgument` and are never persisted.
 
-- **`BulkBuildOptions`** (`new()` / `Default`): immutable preparation options
-  persisted with the reservation — `with_sample_items` (default `1,024`,
+- **`BulkBuildOptions`** (`new()` / `Default`): deterministic preparation options
+  pinned into `BuildPlan` and `ShardMap` — `with_sample_items` (default `1,024`,
   `>= 2`) and `with_refinement_rounds` (`u8`, default `4`, range `0..=5`, where
   `0` disables intra-shard balanced Lloyd refinement).
 - **`BulkWorkerOptions`** (`new()` / `Default`): execution bounds for one
   driver or primitive call, with validated consuming builders and read-only
-  getters. `plan` pins `memory_bytes` into the Build Plan; later calls use the
-  pinned value, and `run_unit` also uses `memory_bytes` to size Records
-  sub-batches:
+  getters. `plan_from_sample` pins `memory_bytes` into the Build Plan; later
+  calls use the pinned value, and `emit_records` also uses `memory_bytes` to
+  size streamed Records sub-batches:
 
 | Setting | Default | Validation / contract |
 | --- | --- | --- |
 | `workspace` (`with_workspace`) | `None` | Local driver only. `None` enforces zero-disk resident execution (`LimitExceeded` if spill is needed). `Some(dir)` supplies an existing absolute local directory (`<= 3,900` UTF-8 bytes) under which each spilling attempt creates and removes a private `ktann-bulk-*` scratch directory |
 | `parallelism` (`with_parallelism`) | `available_parallelism.clamp(1, 32)` | `1..=256`; per-call CPU and backend-write concurrency; never changes output bytes |
-| `memory_bytes` (`with_memory_bytes`) | `512 MiB` | `> 0`; read by `plan` and `complete`; sizes shards, scatter units, and upper-tree groups |
+| `memory_bytes` (`with_memory_bytes`) | `512 MiB` | `> 0`; read by `plan_from_sample`, `emit_records`, and `complete`; sizes shards, ID buckets, and streamed record sub-batches |
 | `graph_memory_bytes` (`with_graph_memory_bytes`) | `256 MiB` | `> 0`; per-call concurrent local HNSW construction ceiling |
 | `scratch_bytes` (`with_scratch_bytes`) | `64 GiB` | Local driver only. `> 0`; workspace disk-scratch ceiling |
 | `max_txn_mutations` / `max_txn_bytes` (`with_txn_limits`) | `5,000` / `4 MiB` | `max_mutations >= 2`, `max_bytes > 0`; capped by adapter admission budgets |

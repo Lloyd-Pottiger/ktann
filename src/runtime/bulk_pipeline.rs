@@ -1,158 +1,58 @@
-//! The local Bulk Build driver: the stage primitives run in one process.
+//! The local Bulk Build driver: the stage primitives run in one process over a
+//! caller-provided re-iterable record source and unified [`ShuffleStore`].
 //!
-//! It plans over the opened `InputSnapshot`, selects resident or spill mode from exact
-//! segment metadata and sampled row sizes, runs `Scatter -> Shard Map` over [`StageStore`],
-//! drops the planning structures before claiming an epoch, executes the two Build Unit waves
-//! (`EmitShard`, then `EmitTreeTop` + `EmitRecords`) through [`super::bulk_units`], and
-//! publishes the collected receipts.
+//! It samples the source in Pass 1 to build `ShardPlan`, selects `InMemory` or 2-level
+//! `Spilled` mode from exact plan sizes and sampled record footprints, scatters Pass 2
+//! through [`ShuffleStore`], drops the planning structures before claiming an epoch, runs
+//! Wave 0 (`EmitShard`) and Wave 1 (`EmitTreeTop` + Pass 3 `EmitRecords`) through
+//! [`super::bulk_units`], and publishes the collected receipts.
 
 use std::collections::HashMap;
-use std::fs;
-use std::ops::Range;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use crate::api::{
-    BulkBuildReport, BulkWorkerOptions, Error, ErrorKind, LogicalIndexId, OperationOptions,
-    PartitionKey, Result,
+    BulkBuildOptions, BulkBuildReport, BulkWorkerOptions, Error, ErrorKind, OperationOptions,
+    PartitionKey, Record, Result,
 };
 use crate::bulk::graphs::GraphMemoryBudget;
 use crate::bulk::plan::ID_BUCKET_ENTRY_OVERHEAD;
-use crate::bulk::sharded::{
-    IdFrameEntry, ScratchWriter, SegmentIngest, ShardLocation, ShardRows, decode_id_entries,
-    decode_shard_locations, decode_shard_slice, decode_shard_upper, ingest_segment_range,
-    write_id_entries, write_shard_locations, write_shard_rows, write_shard_upper,
-};
+use crate::bulk::sharded::{ShardLocation, ShardRows, ingest_records};
 use crate::bulk::spill::{
-    SCATTER_SPILL_FANOUT, ScratchQuota, SpillBuckets, SpillGroupCursor, SpillLeafBatch,
-    read_checksummed_bytes, remove_scratch_file, write_checksummed_bytes,
+    BucketRecords, MAX_LOCAL_PARTITIONS, RecordShuffleBatch, ScratchDir, ShuffleStore,
+    VecShuffleBatch,
 };
 use crate::bulk::stage::{BuildPlan, ShardMap, ShardMapData, UnitKind};
-use crate::bulk::{InputSnapshot, ShardPlan, UnitReceipt, lock_mutex};
+use crate::bulk::{ShardPlan, UnitReceipt, lock_mutex};
 use crate::search::numeric::{TrainedCentroid, VectorKernel};
 use crate::storage::backend::{Backend, HardLimits};
 use crate::storage::keys::TreeKey;
-use crate::storage::values::{BuildDescriptor, IndexManifest};
+use crate::storage::values::{BuildRequest, IndexManifest};
 
 use super::bulk_units::{
-    ChunkCommitPipeline, ChunkCommitSender, StageEnv, UnitContext, UnitSink, UnitSource, UnitTally,
-    records_per_batch, run_unit_body,
+    ChunkCommitPipeline, ChunkCommitSender, SortedRecordSource, StageEnv, UnitContext, UnitSink,
+    UnitSource, UnitTally, emit_records_body, run_unit_body,
 };
 use super::{BulkContext, CpuAdmission, claim_epoch, corrupt, effective_budget};
 
-/// Streaming read buffer per concurrent scatter reader (`EncodedSegment` uses `256 KiB`).
-const SCATTER_IO_BUFFER_BYTES: u64 = 256 * 1024;
-
-/// Nominal rows per input segment used when sizing spill scatter concurrency.
-const SCATTER_SEGMENT_ROWS: u64 = 16_384;
-
-fn slots<T: Default>(n: usize) -> Vec<Mutex<T>> {
-    (0..n).map(|_| Mutex::new(T::default())).collect()
-}
-
-fn slot_guard<T>(slots: &[Mutex<T>], idx: u32) -> Result<std::sync::MutexGuard<'_, T>> {
-    Ok(lock_mutex(slots.get(idx as usize).ok_or_else(corrupt)?))
-}
-
-fn clear_slots<T: Default>(slots: &[Mutex<T>]) {
-    for slot in slots {
-        *lock_mutex(slot) = T::default();
-    }
-}
-
-fn io_other(e: std::io::Error) -> Error {
-    Error::with_source(ErrorKind::Other, e)
-}
+/// Target records per streamed scatter chunk.
+const SCATTER_CHUNK_ROWS: usize = 16_384;
 
 // ============================================================================
-// Spill Directory Guard & Resident/Spill Mode Selection
+// Resident vs. Spill Mode Selection & Concurrency Sizing
 // ============================================================================
-
-/// Execution mode of one local Bulk Build attempt, selected once after `Plan`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum BuildMode {
-    Resident,
-    Spill,
-}
-
-impl BuildMode {
-    const fn is_resident(self) -> bool {
-        matches!(self, Self::Resident)
-    }
-}
-
-/// Process-private spill directory `{workspace}/ktann-bulk-{id}-{random}` for one attempt.
-///
-/// Nothing outside the attempt reads it, so no ledger or lock guards it: the attempt removes
-/// it when it ends, and a dropped (cancelled) attempt removes it on the blocking pool. Only
-/// a process crash leaves a `ktann-bulk-*` directory behind for the caller to delete.
-struct ScratchDir(Option<PathBuf>);
-
-impl ScratchDir {
-    fn create(root: &Path, id: LogicalIndexId) -> Result<Self> {
-        if !fs::metadata(root).map_err(io_other)?.is_dir() {
-            return Err(Error::invalid_argument());
-        }
-        for _ in 0..16 {
-            let suffix = crate::runtime::lifecycle::next_jitter_word();
-            let path = root.join(format!("ktann-bulk-{}-{suffix:016x}", id.get()));
-            match fs::create_dir(&path) {
-                Ok(()) => return Ok(Self(Some(path))),
-                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(err) => return Err(io_other(err)),
-            }
-        }
-        Err(Error::new(ErrorKind::Other))
-    }
-
-    fn path(&self) -> Option<&Path> {
-        self.0.as_deref()
-    }
-
-    fn remove_now(mut self) -> Result<()> {
-        match self.0.take() {
-            Some(path) => remove_dir_if_exists(&path),
-            None => Ok(()),
-        }
-    }
-}
-
-impl Drop for ScratchDir {
-    fn drop(&mut self) {
-        let Some(path) = self.0.take() else {
-            return;
-        };
-        let remove = move || {
-            let _ = remove_dir_if_exists(&path);
-        };
-        match tokio::runtime::Handle::try_current() {
-            Ok(handle) => drop(handle.spawn_blocking(remove)),
-            Err(_) => remove(),
-        }
-    }
-}
-
-fn remove_dir_if_exists(path: &Path) -> Result<()> {
-    match fs::remove_dir_all(path) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(io_other(e)),
-    }
-}
 
 fn fits_in_memory(
     index: &IndexManifest,
-    descriptor: &BuildDescriptor,
-    snapshot: &InputSnapshot,
-    plan: &BuildPlan,
+    expected_items: u64,
     shard: &ShardPlan,
     plan_footprint: usize,
+    build_options: BulkBuildOptions,
     options: &BulkWorkerOptions,
 ) -> bool {
-    let items = descriptor.input().items();
-    if items == 0 {
+    if expected_items == 0 {
         return true;
     }
     let effective_mem = options.memory_bytes as u64;
@@ -160,62 +60,19 @@ fn fits_in_memory(
     let dim = config.dimension() as u64;
     let mean_id = shard.sampled_mean_id_bytes;
     let mean_meta = shard.sampled_mean_meta_bytes;
-    // Resident `MemoryStore` holds per row: rotated vector (`dim * 4`), `CompactMeta`
-    // (`tree_key + id + non-Tree-Key fields`, excluding `OpaquePayload`), `scatter_ids`
-    // (`IdFrameEntry`), and `shard_locations` (`ShardLocation`).
-    let per_row = dim
-        .saturating_mul(4)
-        .saturating_add(mean_meta)
-        .saturating_add(mean_id.saturating_mul(2))
-        .saturating_add(168);
+    let mean_rec = shard.sampled_mean_record_bytes;
+    let total_shards = u64::from(shard.total_shards).max(1);
 
-    // Sparse matrix Vec headers held by `MemoryStore` (`scatter_shards`, `scatter_ids`,
-    // and `shard_locations`).
-    let scatter_units = u64::from(plan.scatter_units()).max(1);
-    let total_shards = u64::from(shard.total_shards);
-    let id_buckets = u64::from(shard.id_bucket_count());
-    let matrix_headers = scatter_units
-        .saturating_mul(total_shards)
-        .saturating_mul(std::mem::size_of::<ShardRows>() as u64)
-        .saturating_add(
-            scatter_units
-                .saturating_mul(id_buckets)
-                .saturating_mul(std::mem::size_of::<Vec<IdFrameEntry>>() as u64),
-        )
-        .saturating_add(
-            total_shards
-                .saturating_mul(id_buckets)
-                .saturating_mul(std::mem::size_of::<Vec<ShardLocation>>() as u64),
-        );
-
-    // `EncodedSegment` streams one frame at a time through a bounded 256 KiB `BufReader`
-    // without buffering whole 64 MiB segments in memory.
-    let scatter_conc = (options.parallelism.clamp(1, 16) as u64).min(scatter_units);
-    let max_seg_bytes = snapshot
-        .segments()
-        .iter()
-        .map(|s| s.bytes)
-        .max()
-        .unwrap_or(0);
-    let avg_frame_bytes = descriptor.input().bytes() / items;
-    let scatter_io_bytes = scatter_conc.saturating_mul(
-        max_seg_bytes
-            .min(SCATTER_IO_BUFFER_BYTES)
-            .saturating_add(avg_frame_bytes),
-    );
-
-    // Single-pass `EmitShard` retains only compact `ShardUpper` centroids across waves plus
-    // concurrent intra-shard refinement scratch; `BuiltShard` is dropped after each unit.
     let min_leaf = u64::from(config.min_leaf_partition_entries()).max(1);
     let max_leaf = u64::from(config.max_leaf_partition_entries()).max(min_leaf);
     let avg_leaf_rows = min_leaf.saturating_add(max_leaf).div_ceil(2).max(1);
-    let est_total_leaves = items.div_ceil(avg_leaf_rows).max(1);
+    let est_total_leaves = expected_items.div_ceil(avg_leaf_rows).max(1);
     let shard_upper_bytes =
         est_total_leaves.saturating_mul(dim.saturating_mul(4).saturating_add(64));
-    let refine_bytes = if descriptor.refinement_rounds() > 0 {
-        let est_shards = total_shards.max(1);
-        let conc_shards = (options.parallelism.clamp(1, 8) as u64).min(est_shards);
-        let est_shard_rows = items.div_ceil(est_shards).max(1);
+
+    let refine_bytes = if build_options.refinement_rounds > 0 {
+        let conc_shards = (options.parallelism.clamp(1, 8) as u64).min(total_shards);
+        let est_shard_rows = expected_items.div_ceil(total_shards).max(1);
         let est_shard_leaves = est_shard_rows.div_ceil(min_leaf).max(1);
         let per_shard = est_shard_rows.saturating_mul(64).saturating_add(
             est_shard_leaves.saturating_mul(dim.saturating_mul(4).saturating_add(256)),
@@ -225,652 +82,69 @@ fn fits_in_memory(
         0
     };
 
-    let needed = items
-        .saturating_mul(per_row)
+    // Wave 0 holds rotated `vec` + `loc` + `ShardUpper` + refinement scratch (plus plan during
+    // Scatter before it drops).
+    let wave0_per_row = dim
+        .saturating_mul(4)
+        .saturating_add(mean_meta)
+        .saturating_add(mean_id)
+        .saturating_add(160);
+    let wave0_peak = expected_items
+        .saturating_mul(wave0_per_row)
         .saturating_add(plan_footprint as u64)
-        .saturating_add(matrix_headers)
-        .saturating_add(scatter_io_bytes)
         .saturating_add(shard_upper_bytes)
-        .saturating_add(refine_bytes)
-        .saturating_add(4096);
-    needed <= effective_mem
+        .saturating_add(refine_bytes);
+
+    // Wave 1 runs after `vec` is freed and holds bucketed `rec` + `loc` + `ShardUpper`.
+    let wave1_per_row = mean_rec.saturating_add(mean_id).saturating_add(112);
+    let wave1_peak = expected_items
+        .saturating_mul(wave1_per_row)
+        .saturating_add(shard_upper_bytes);
+
+    wave0_peak.max(wave1_peak).saturating_add(4096) <= effective_mem
 }
 
-// ============================================================================
-// Split Intermediate Stage Storage: Resident `MemoryStore` & Checksummed `DiskStore`
-// ============================================================================
-
-type ShardUpperEntries = Vec<(PartitionKey, TrainedCentroid)>;
-
-/// Resident per-slot intermediate storage for zero-disk builds.
-struct MemoryStore {
-    scatter_ids: Vec<Mutex<Vec<Vec<IdFrameEntry>>>>,
-    scatter_shards: Vec<Mutex<Vec<ShardRows>>>,
-    /// Per destination Coarse Shard, its [`shard_locations_by_bucket`] lists.
-    shard_locations: Vec<Mutex<Vec<Vec<ShardLocation>>>>,
-    /// Compact `ShardUpper` centroids passed from Wave 0 (`EmitShard`) to Wave 1 (`EmitTreeTop`).
-    shard_upper: Mutex<HashMap<(u32, u32), ShardUpperEntries>>,
-}
-
-impl MemoryStore {
-    fn new(scatter_units: u32, coarse_shards: u32) -> Self {
-        Self {
-            scatter_ids: slots(scatter_units as usize),
-            scatter_shards: slots(scatter_units as usize),
-            shard_locations: slots(coarse_shards as usize),
-            shard_upper: Mutex::new(HashMap::new()),
-        }
-    }
-}
-
-/// Checksummed, quota-tracked scratch files in one process-private spill directory.
-///
-/// All-to-all shuffles (`vec`, `ids`, `loc`) flow through bounded-fan-out [`SpillBuckets`]
-/// (at most 64 simultaneous open FDs); compact `upper-*` files unlink immediately when
-/// `EmitTreeTop` consumes them.
-struct DiskStore {
-    dir: PathBuf,
-    quota: Arc<ScratchQuota>,
-    vec_buckets: Mutex<Option<SpillBuckets>>,
-    id_buckets: Mutex<Option<SpillBuckets>>,
-    loc_buckets: Mutex<Option<SpillBuckets>>,
-}
-
-impl DiskStore {
-    fn new(dir: PathBuf, scratch_bytes: u64, total_shards: u32, id_buckets: u32) -> Self {
-        let quota = Arc::new(ScratchQuota::new(scratch_bytes));
-        Self {
-            // `vec` and `ids` stay open together during Scatter (`32 + 32 = 64` open FDs).
-            vec_buckets: Mutex::new(Some(SpillBuckets::new(
-                dir.clone(),
-                "vec",
-                total_shards,
-                SCATTER_SPILL_FANOUT,
-                Arc::clone(&quota),
-            ))),
-            id_buckets: Mutex::new(Some(SpillBuckets::new(
-                dir.clone(),
-                "ids",
-                id_buckets,
-                SCATTER_SPILL_FANOUT,
-                Arc::clone(&quota),
-            ))),
-            // `loc` shares `id_buckets`'s `write_fanout` so both cursors yield identical leaf
-            // batch ranges for lockstep `RecordBatchCursor` consumption.
-            loc_buckets: Mutex::new(Some(SpillBuckets::new(
-                dir.clone(),
-                "loc",
-                id_buckets,
-                SCATTER_SPILL_FANOUT,
-                Arc::clone(&quota),
-            ))),
-            dir,
-            quota,
-        }
-    }
-
-    fn upper_path(&self, tree: u32, shard: u32) -> PathBuf {
-        self.dir.join(format!("upper-{tree:06}-{shard:06}.bin"))
-    }
-}
-
-enum StoreBackend {
-    Memory(MemoryStore),
-    Disk(Box<DiskStore>),
-}
-
-/// Unified local stage store hiding resident vs. spill mechanics behind stage-lifecycle
-/// operations and uniform batch cursors.
-struct StageStore {
-    backend: StoreBackend,
-}
-
-impl StageStore {
-    fn resident(scatter_units: u32, total_shards: u32) -> Self {
-        Self {
-            backend: StoreBackend::Memory(MemoryStore::new(scatter_units, total_shards)),
-        }
-    }
-
-    fn disk(dir: PathBuf, scratch_bytes: u64, total_shards: u32, id_buckets: u32) -> Self {
-        Self {
-            backend: StoreBackend::Disk(Box::new(DiskStore::new(
-                dir,
-                scratch_bytes,
-                total_shards,
-                id_buckets,
-            ))),
-        }
-    }
-
-    const fn mode(&self) -> BuildMode {
-        match self.backend {
-            StoreBackend::Memory(_) => BuildMode::Resident,
-            StoreBackend::Disk(_) => BuildMode::Spill,
-        }
-    }
-
-    fn scratch_stats(&self) -> (u64, u64) {
-        match &self.backend {
-            StoreBackend::Memory(_) => (0, 0),
-            StoreBackend::Disk(d) => (d.quota.written(), d.quota.peak()),
-        }
-    }
-
-    fn put_scatter_run(
-        &self,
-        run: u32,
-        manifest: &IndexManifest,
-        seg: SegmentIngest,
-        check: &(dyn Fn() -> Result<()> + Sync),
-    ) -> Result<()> {
-        match &self.backend {
-            StoreBackend::Memory(m) => {
-                *slot_guard(&m.scatter_ids, run)? = seg.ids_by_bucket;
-                *slot_guard(&m.scatter_shards, run)? = seg.rows_by_shard;
-                Ok(())
-            }
-            StoreBackend::Disk(d) => {
-                // Reuse one scratch buffer across buckets and shards to avoid duplicating
-                // the scatter run in memory.
-                let mut buf = ScratchWriter::new();
-                {
-                    let guard = lock_mutex(&d.id_buckets);
-                    let buckets = guard.as_ref().ok_or_else(corrupt)?;
-                    for (b, entries) in seg.ids_by_bucket.into_iter().enumerate() {
-                        if entries.is_empty() {
-                            continue;
-                        }
-                        buf.clear();
-                        write_id_entries(&mut buf, &entries)?;
-                        buckets.append(b as u32, run, 0, buf.as_bytes(), check)?;
-                    }
-                }
-                {
-                    let guard = lock_mutex(&d.vec_buckets);
-                    let buckets = guard.as_ref().ok_or_else(corrupt)?;
-                    for (s, rows) in seg.rows_by_shard.into_iter().enumerate() {
-                        if rows.rows.is_empty() {
-                            continue;
-                        }
-                        buf.clear();
-                        write_shard_rows(&mut buf, manifest, &rows)?;
-                        buckets.append(s as u32, run, s as u32, buf.as_bytes(), check)?;
-                    }
-                }
-                Ok(())
-            }
-        }
-    }
-
-    /// Flushes top-level scatter spill writers so later stages do not share FDs with them.
-    fn finish_scatter(&self) -> Result<()> {
-        if let StoreBackend::Disk(d) = &self.backend {
-            if let Some(b) = lock_mutex(&d.id_buckets).as_ref() {
-                b.flush_and_close()?;
-            }
-            if let Some(b) = lock_mutex(&d.vec_buckets).as_ref() {
-                b.flush_and_close()?;
-            }
-        }
-        Ok(())
-    }
-
-    /// Opens a batch cursor over scattered `vec` rows routed by `map.remap`.
-    fn open_vec_batches(
-        &self,
-        scatter_units: u32,
-        map: &ShardMap,
-        check: &dyn Fn() -> Result<()>,
-    ) -> Result<VecBatchCursor> {
-        match &self.backend {
-            StoreBackend::Memory(_) => {
-                let mut src_by_dst: Vec<Vec<u32>> = vec![Vec::new(); map.remap.len()];
-                for (orig, &dst) in map.remap.iter().enumerate() {
-                    src_by_dst[dst as usize].push(orig as u32);
-                }
-                Ok(VecBatchCursor::Memory(Some(MemoryVecBatch {
-                    scatter_units,
-                    src_by_dst,
-                })))
-            }
-            StoreBackend::Disk(d) => {
-                let buckets = lock_mutex(&d.vec_buckets).take().ok_or_else(corrupt)?;
-                Ok(VecBatchCursor::Disk(
-                    buckets.into_cursor(Some(&map.remap), check)?,
-                ))
-            }
-        }
-    }
-
-    fn put_shard_locations(
-        &self,
-        shard: u32,
-        by_bucket: Vec<Vec<ShardLocation>>,
-        check: &dyn Fn() -> Result<()>,
-    ) -> Result<()> {
-        match &self.backend {
-            StoreBackend::Memory(m) => {
-                *slot_guard(&m.shard_locations, shard)? = by_bucket;
-                Ok(())
-            }
-            StoreBackend::Disk(d) => {
-                let mut buf = ScratchWriter::new();
-                let guard = lock_mutex(&d.loc_buckets);
-                let buckets = guard.as_ref().ok_or_else(corrupt)?;
-                for (b, list) in by_bucket.into_iter().enumerate() {
-                    if list.is_empty() {
-                        continue;
-                    }
-                    buf.clear();
-                    write_shard_locations(&mut buf, &list)?;
-                    buckets.append(b as u32, shard, 0, buf.as_bytes(), check)?;
-                }
-                Ok(())
-            }
-        }
-    }
-
-    fn put_shard_upper(
-        &self,
-        tree: u32,
-        shard: u32,
-        dim: usize,
-        entries: Vec<(PartitionKey, TrainedCentroid)>,
-        check: &dyn Fn() -> Result<()>,
-    ) -> Result<()> {
-        match &self.backend {
-            StoreBackend::Memory(m) => {
-                lock_mutex(&m.shard_upper).insert((tree, shard), entries);
-                Ok(())
-            }
-            StoreBackend::Disk(d) => {
-                let mut w = ScratchWriter::new();
-                write_shard_upper(&mut w, dim, &entries)?;
-                write_checksummed_bytes(&d.upper_path(tree, shard), w.as_bytes(), &d.quota, check)?;
-                Ok(())
-            }
-        }
-    }
-
-    fn take_shard_upper(
-        &self,
-        tree: u32,
-        shard: u32,
-        dim: usize,
-    ) -> Result<Vec<(PartitionKey, TrainedCentroid)>> {
-        match &self.backend {
-            StoreBackend::Memory(m) => lock_mutex(&m.shard_upper)
-                .remove(&(tree, shard))
-                .ok_or_else(corrupt),
-            StoreBackend::Disk(d) => {
-                let path = d.upper_path(tree, shard);
-                let raw = read_checksummed_bytes(&path)?;
-                let entries = decode_shard_upper(&raw, dim)?;
-                remove_scratch_file(&path, &d.quota)?;
-                Ok(entries)
-            }
-        }
-    }
-
-    /// Reclaims scatter rows in memory or flushes `loc` spill writers after Wave 0 (`EmitShard`).
-    fn finish_emit_shards(&self) -> Result<()> {
-        match &self.backend {
-            StoreBackend::Memory(m) => {
-                clear_slots(&m.scatter_shards);
-                Ok(())
-            }
-            StoreBackend::Disk(d) => {
-                if let Some(b) = lock_mutex(&d.loc_buckets).as_ref() {
-                    b.flush_and_close()?;
-                }
-                Ok(())
-            }
-        }
-    }
-
-    /// Opens a batch cursor over Record-ID bucket inputs (`ids` + `loc`).
-    fn open_record_batches(
-        &self,
-        id_buckets: u32,
-        scatter_units: u32,
-        active_shards: Arc<Vec<u32>>,
-        check: &dyn Fn() -> Result<()>,
-    ) -> Result<RecordBatchCursor> {
-        match &self.backend {
-            StoreBackend::Memory(_) => Ok(RecordBatchCursor::Memory(Some(MemoryRecordBatch {
-                range: 0..id_buckets,
-                scatter_units,
-                active_shards,
-            }))),
-            StoreBackend::Disk(d) => {
-                let ids = lock_mutex(&d.id_buckets).take().ok_or_else(corrupt)?;
-                let loc = lock_mutex(&d.loc_buckets).take().ok_or_else(corrupt)?;
-                Ok(RecordBatchCursor::Disk(Box::new((
-                    ids.into_cursor(None, check)?,
-                    loc.into_cursor(None, check)?,
-                ))))
-            }
-        }
-    }
-
-    /// Clears remaining resident state after all Build Units complete; disk scratch files
-    /// have already been unlinked as each unit consumed them.
-    fn finish_units(&self) {
-        if let StoreBackend::Memory(m) = &self.backend {
-            clear_slots(&m.scatter_ids);
-            clear_slots(&m.shard_locations);
-            lock_mutex(&m.shard_upper).clear();
-        }
-    }
-}
-
-// ============================================================================
-// Uniform Stage Batch Cursors (Resident & Spill)
-// ============================================================================
-
-struct MemoryVecBatch {
-    scatter_units: u32,
-    src_by_dst: Vec<Vec<u32>>,
-}
-
-enum VecBatch {
-    Memory(MemoryVecBatch),
-    Disk(SpillLeafBatch),
-}
-
-impl VecBatch {
-    fn range(&self) -> Range<u32> {
-        match self {
-            Self::Memory(m) => 0..m.src_by_dst.len() as u32,
-            Self::Disk(b) => b.range.clone(),
-        }
-    }
-
-    fn take_rows(
-        &self,
-        store: &StageStore,
-        shard: u32,
-        manifest: &IndexManifest,
-        check: &dyn Fn() -> Result<()>,
-    ) -> Result<ShardRows> {
-        let mut rows = ShardRows::new(manifest.config().dimension());
-        match (self, &store.backend) {
-            (Self::Memory(batch), StoreBackend::Memory(m)) => {
-                let src_shards = &batch.src_by_dst[shard as usize];
-                if !src_shards.is_empty() {
-                    for run in 0..batch.scatter_units {
-                        if run.is_multiple_of(32) {
-                            check()?;
-                        }
-                        for &src_s in src_shards {
-                            let taken = {
-                                let mut shards = slot_guard(&m.scatter_shards, run)?;
-                                let slot = shards.get_mut(src_s as usize).ok_or_else(corrupt)?;
-                                let dim = slot.dim;
-                                std::mem::replace(slot, ShardRows::new(dim))
-                            };
-                            rows.append(taken);
-                        }
-                    }
-                }
-                Ok(rows)
-            }
-            (Self::Disk(batch), StoreBackend::Disk(d)) => {
-                batch.consume_ordered(shard, &d.quota, check, |raw| {
-                    decode_shard_slice(raw, manifest, &mut rows)
-                })?;
-                Ok(rows)
-            }
-            _ => Err(corrupt()),
-        }
-    }
-}
-
-enum VecBatchCursor {
-    Memory(Option<MemoryVecBatch>),
-    Disk(SpillGroupCursor),
-}
-
-impl VecBatchCursor {
-    fn next_batch(&mut self, check: &dyn Fn() -> Result<()>) -> Result<Option<VecBatch>> {
-        match self {
-            Self::Memory(slot) => Ok(slot.take().map(VecBatch::Memory)),
-            Self::Disk(cursor) => Ok(cursor.next_leaf_batch(check)?.map(VecBatch::Disk)),
-        }
-    }
-}
-
-struct MemoryRecordBatch {
-    range: Range<u32>,
-    scatter_units: u32,
-    active_shards: Arc<Vec<u32>>,
-}
-
-enum RecordBatch {
-    Memory(MemoryRecordBatch),
-    Disk(SpillLeafBatch, SpillLeafBatch),
-}
-
-impl RecordBatch {
-    fn range(&self) -> Range<u32> {
-        match self {
-            Self::Memory(m) => m.range.clone(),
-            Self::Disk(ids, _) => ids.range.clone(),
-        }
-    }
-
-    fn take_ids(
-        &self,
-        store: &StageStore,
-        bucket: u32,
-        out: &mut Vec<IdFrameEntry>,
-        check: &dyn Fn() -> Result<()>,
-    ) -> Result<()> {
-        match (self, &store.backend) {
-            (Self::Memory(batch), StoreBackend::Memory(m)) => {
-                for run in 0..batch.scatter_units {
-                    let taken = std::mem::take(
-                        slot_guard(&m.scatter_ids, run)?
-                            .get_mut(bucket as usize)
-                            .ok_or_else(corrupt)?,
-                    );
-                    if out.is_empty() {
-                        *out = taken;
-                    } else {
-                        out.extend(taken);
-                    }
-                }
-                Ok(())
-            }
-            (Self::Disk(ids, _), StoreBackend::Disk(d)) => {
-                ids.consume_stream(bucket, &d.quota, check, |_, _, raw| {
-                    decode_id_entries(raw, out)
-                })
-            }
-            _ => Err(corrupt()),
-        }
-    }
-
-    fn take_locations(
-        &self,
-        store: &StageStore,
-        bucket: u32,
-        manifest: &IndexManifest,
-        out: &mut Vec<ShardLocation>,
-        check: &dyn Fn() -> Result<()>,
-    ) -> Result<()> {
-        match (self, &store.backend) {
-            (Self::Memory(batch), StoreBackend::Memory(m)) => {
-                for &s in batch.active_shards.iter() {
-                    let list = std::mem::take(
-                        slot_guard(&m.shard_locations, s)?
-                            .get_mut(bucket as usize)
-                            .ok_or_else(corrupt)?,
-                    );
-                    out.extend(list);
-                }
-                Ok(())
-            }
-            (Self::Disk(_, loc), StoreBackend::Disk(d)) => {
-                loc.consume_stream(bucket, &d.quota, check, |_, _, raw| {
-                    decode_shard_locations(raw, manifest, out)
-                })
-            }
-            _ => Err(corrupt()),
-        }
-    }
-
-    /// Fails closed if an empty bucket omitted from the Shard Map somehow has spill files.
-    fn assert_empty_bucket(&self, bucket: u32) -> Result<()> {
-        if let Self::Disk(ids, loc) = self
-            && (!ids.files_for(bucket)?.is_empty() || !loc.files_for(bucket)?.is_empty())
-        {
-            return Err(corrupt());
-        }
-        Ok(())
-    }
-}
-
-enum RecordBatchCursor {
-    Memory(Option<MemoryRecordBatch>),
-    Disk(Box<(SpillGroupCursor, SpillGroupCursor)>),
-}
-
-impl RecordBatchCursor {
-    fn next_batch(&mut self, check: &dyn Fn() -> Result<()>) -> Result<Option<RecordBatch>> {
-        match self {
-            Self::Memory(slot) => Ok(slot.take().map(RecordBatch::Memory)),
-            Self::Disk(pair) => {
-                match (
-                    pair.0.next_leaf_batch(check)?,
-                    pair.1.next_leaf_batch(check)?,
-                ) {
-                    (Some(ids), Some(loc)) if ids.range == loc.range => {
-                        Ok(Some(RecordBatch::Disk(ids, loc)))
-                    }
-                    (None, None) => Ok(None),
-                    _ => Err(corrupt()),
-                }
-            }
-        }
-    }
-}
-
-// ============================================================================
-// Local Unit Adapter
-// ============================================================================
-
-/// The local driver's [`UnitSource`]/[`UnitSink`] over [`StageStore`].
-struct LocalUnits<'a> {
-    store: &'a StageStore,
-    manifest: &'a IndexManifest,
-    vec_batch: Option<&'a VecBatch>,
-    record_batch: Option<&'a RecordBatch>,
-    check: &'a (dyn Fn() -> Result<()> + Sync),
-}
-
-impl UnitSource for LocalUnits<'_> {
-    fn take_shard_rows(&self, shard: u32) -> Result<ShardRows> {
-        self.vec_batch
-            .ok_or_else(corrupt)?
-            .take_rows(self.store, shard, self.manifest, self.check)
-    }
-
-    fn take_shard_upper(
-        &self,
-        tree: u32,
-        shard: u32,
-    ) -> Result<Vec<(PartitionKey, TrainedCentroid)>> {
-        self.store
-            .take_shard_upper(tree, shard, self.manifest.config().dimension())
-    }
-
-    fn bucket_ids(&self, bucket: u32, out: &mut Vec<IdFrameEntry>) -> Result<()> {
-        self.record_batch
-            .ok_or_else(corrupt)?
-            .take_ids(self.store, bucket, out, self.check)
-    }
-
-    fn bucket_locations(&self, bucket: u32, out: &mut Vec<ShardLocation>) -> Result<()> {
-        self.record_batch.ok_or_else(corrupt)?.take_locations(
-            self.store,
-            bucket,
-            self.manifest,
-            out,
-            self.check,
-        )
-    }
-}
-
-impl UnitSink for LocalUnits<'_> {
-    fn put_shard_locations(&self, shard: u32, by_bucket: Vec<Vec<ShardLocation>>) -> Result<()> {
-        self.store.put_shard_locations(shard, by_bucket, self.check)
-    }
-
-    fn put_shard_upper(
-        &self,
-        tree: u32,
-        shard: u32,
-        entries: Vec<(PartitionKey, TrainedCentroid)>,
-    ) -> Result<()> {
-        self.store.put_shard_upper(
-            tree,
-            shard,
-            self.manifest.config().dimension(),
-            entries,
-            self.check,
-        )
-    }
-}
-
-// ============================================================================
-// Memory-Bounded Stage Concurrency Sizing
-// ============================================================================
-
-/// Inputs shared by the local driver's spill concurrency formulas.
+/// Inputs shared by the local driver's memory-bounded concurrency formulas.
 #[derive(Clone, Copy)]
 struct ConcurrencyLimits {
     dim: usize,
     mean_id_bytes: u64,
     mean_meta_bytes: u64,
+    mean_record_bytes: u64,
     min_leaf: u32,
     refinement_rounds: u8,
     effective_mem: usize,
     parallelism: usize,
-    mode: BuildMode,
+    in_memory: bool,
 }
 
 impl ConcurrencyLimits {
-    /// Concurrent scatter units within `effective_mem` for the plan's fixed unit size,
-    /// live `ShardPlan` footprint, and sampled row metadata bytes.
-    fn scatter(self, scatter_units: u32, segments_per_unit: usize, plan_footprint: usize) -> usize {
+    /// Returns `(scatter_workers, rows_per_chunk)` bounded by `effective_mem` and `plan_footprint`.
+    fn scatter_chunking(self, plan_footprint: usize) -> (usize, usize) {
         let max_conc = self
             .parallelism
-            .clamp(1, if self.mode.is_resident() { 16 } else { 8 });
-        let by_memory = if self.mode.is_resident() {
-            max_conc
-        } else {
-            let row_bytes = (self.dim as u64)
-                .saturating_mul(4)
-                .saturating_add(self.mean_meta_bytes)
-                .saturating_add(256);
-            let seg_bytes = SCATTER_SEGMENT_ROWS.saturating_mul(row_bytes).max(1);
-            let unit_bytes = seg_bytes.saturating_mul(segments_per_unit.max(1) as u64);
-            let avail = (self.effective_mem.saturating_sub(plan_footprint).max(1)) as u64;
-            usize::try_from(avail / unit_bytes)
-                .unwrap_or(usize::MAX)
-                .max(1)
-        };
-        by_memory.min(max_conc).min(scatter_units as usize).max(1)
+            .clamp(1, if self.in_memory { 16 } else { 8 });
+        let per_row = (self.dim as u64)
+            .saturating_mul(4)
+            .saturating_add(self.mean_record_bytes)
+            .saturating_add(self.mean_meta_bytes)
+            .saturating_add(256)
+            .max(1);
+        let avail = (self.effective_mem.saturating_sub(plan_footprint) / 2).max(1) as u64;
+        let max_in_flight_rows = usize::try_from(avail / per_row)
+            .unwrap_or(usize::MAX)
+            .max(1);
+        let chunk_rows = (max_in_flight_rows / max_conc.saturating_mul(2).max(1))
+            .clamp(256, SCATTER_CHUNK_ROWS)
+            .min(max_in_flight_rows);
+        let conc = (max_in_flight_rows / chunk_rows.max(1)).clamp(1, max_conc);
+        (conc, chunk_rows.max(1))
     }
 
-    /// Concurrent Wave 0 `EmitShard` units sized to actual maximum shard working bytes
-    /// (rows + leaves + refinement scratch + encoded KV batch). `BuildPlan` and `ShardPlan`
-    /// have already been dropped before Wave 0 starts.
+    /// Concurrent Wave 0 `EmitShard` units (`<= 8` so `vec` readers + `loc` writers stay `<= 64` FDs).
     fn emit_shards(self, max_shard_rows: u64, non_empty_shards: usize) -> usize {
         let cap = self.parallelism.clamp(1, 8).min(non_empty_shards.max(1));
-        if self.mode.is_resident() || max_shard_rows == 0 {
+        if self.in_memory || max_shard_rows == 0 {
             return cap;
         }
         let vec_bytes = (self.dim as u64).saturating_mul(4);
@@ -903,7 +177,7 @@ impl ConcurrencyLimits {
     /// Concurrent Wave 1 `EmitRecords` units sized to actual maximum ID-bucket working bytes.
     fn records_emit(self, max_bucket_ids: u64) -> usize {
         let cap = self.parallelism.clamp(1, 8);
-        if self.mode.is_resident() || max_bucket_ids == 0 {
+        if self.in_memory || max_bucket_ids == 0 {
             return cap;
         }
         let entry_bytes = self
@@ -919,32 +193,72 @@ impl ConcurrencyLimits {
 }
 
 // ============================================================================
+// Local Unit Adapter over `ShuffleStore`
+// ============================================================================
+
+struct LocalUnits<'a> {
+    store: &'a ShuffleStore,
+    manifest: &'a IndexManifest,
+    vec_batch: Option<&'a VecShuffleBatch>,
+    check: &'a (dyn Fn() -> Result<()> + Sync),
+}
+
+impl UnitSource for LocalUnits<'_> {
+    fn take_shard_rows(&self, shard: u32) -> Result<ShardRows> {
+        self.vec_batch
+            .ok_or_else(corrupt)?
+            .take_rows(self.store, shard, self.manifest, self.check)
+    }
+
+    fn take_shard_upper(
+        &self,
+        tree: u32,
+        shard: u32,
+    ) -> Result<Vec<(PartitionKey, TrainedCentroid)>> {
+        self.store
+            .take_shard_upper(tree, shard, self.manifest.config().dimension())
+    }
+}
+
+impl UnitSink for LocalUnits<'_> {
+    fn put_shard_locations(&self, _shard: u32, by_bucket: Vec<Vec<ShardLocation>>) -> Result<()> {
+        self.store.put_shard_locations(by_bucket, self.check)
+    }
+
+    fn put_shard_upper(
+        &self,
+        tree: u32,
+        shard: u32,
+        entries: Vec<(PartitionKey, TrainedCentroid)>,
+    ) -> Result<()> {
+        self.store.put_shard_upper(
+            tree,
+            shard,
+            self.manifest.config().dimension(),
+            entries,
+            self.check,
+        )
+    }
+}
+
+// ============================================================================
 // Pipeline Orchestration (`PipelineContext` & `EmitContext`)
 // ============================================================================
 
-/// Shared immutable execution state for one local driver attempt.
-///
-/// `BuildPlan` and `ShardPlan` are dropped right after building `ShardMap`, before claiming
-/// an epoch or running Wave 0 (`EmitShard`), so coarse routing centers never stay pinned.
 struct PipelineContext<B: Backend> {
     control: OperationOptions,
     admission: CpuAdmission<B>,
     manifest: IndexManifest,
     kernel: Arc<VectorKernel>,
-    snapshot: InputSnapshot,
-    store: StageStore,
+    store: ShuffleStore,
     hard_limits: HardLimits,
-    sample_items: usize,
-    refinement_rounds: u8,
     effective_mem: usize,
     graph_memory_bytes: usize,
     parallelism: usize,
-    scatter_units: u32,
     id_buckets: u32,
     limits: ConcurrencyLimits,
 }
 
-/// Shared immutable state across all Build Units in one epoch's emission phase.
 struct EmitContext<B: Backend> {
     ctx: Arc<PipelineContext<B>>,
     map: Arc<ShardMap>,
@@ -953,52 +267,50 @@ struct EmitContext<B: Backend> {
 }
 
 impl<B: Backend> PipelineContext<B> {
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "binds the attempt context, snapshot, spill dir, plan sizing, and worker options"
-    )]
     fn new(
         bulk: &BulkContext<'_, B>,
         manifest: &IndexManifest,
-        snapshot: InputSnapshot,
-        scatter_units: u32,
         shard: &ShardPlan,
-        spill_dir: Option<PathBuf>,
-        descriptor: &BuildDescriptor,
+        spill_dir: Option<&Path>,
+        build_options: BulkBuildOptions,
         options: &BulkWorkerOptions,
     ) -> Result<Arc<Self>> {
         let id_buckets = shard.id_bucket_count();
         let store = match spill_dir {
-            None => StageStore::resident(scatter_units, shard.total_shards),
-            Some(dir) => {
-                StageStore::disk(dir, options.scratch_bytes, shard.total_shards, id_buckets)
-            }
+            None => ShuffleStore::in_memory(
+                shard.total_shards,
+                id_buckets,
+                manifest.config().dimension(),
+            ),
+            Some(dir) => ShuffleStore::spilled(
+                dir.to_path_buf(),
+                options.scratch_bytes,
+                shard.total_shards,
+                id_buckets,
+            )?,
         };
         let parallelism = options.parallelism.max(1);
         let limits = ConcurrencyLimits {
             dim: manifest.config().dimension(),
             mean_id_bytes: shard.sampled_mean_id_bytes,
             mean_meta_bytes: shard.sampled_mean_meta_bytes,
+            mean_record_bytes: shard.sampled_mean_record_bytes,
             min_leaf: manifest.config().min_leaf_partition_entries(),
-            refinement_rounds: descriptor.refinement_rounds(),
+            refinement_rounds: build_options.refinement_rounds,
             effective_mem: options.memory_bytes,
             parallelism,
-            mode: store.mode(),
+            in_memory: store.is_in_memory(),
         };
         Ok(Arc::new(Self {
             control: bulk.options().clone(),
             admission: bulk.cpu_admission(),
             manifest: manifest.clone(),
             kernel: manifest.vector_kernel_arc()?,
-            snapshot,
             store,
             hard_limits: bulk.backend().hard_limits(),
-            sample_items: descriptor.options().sample_items,
-            refinement_rounds: descriptor.refinement_rounds(),
             effective_mem: options.memory_bytes,
             graph_memory_bytes: options.graph_memory_bytes,
             parallelism,
-            scatter_units,
             id_buckets,
             limits,
         }))
@@ -1017,63 +329,166 @@ impl<B: Backend> PipelineContext<B> {
         .await
     }
 
-    /// Runs a CPU stage on the blocking pool, one unit per `spawn_cpu`.
-    async fn drive_cpu_stage<T, F>(
+    /// Pass 2: streams `source()` into bounded chunks and scatters them across `scatter_conc`
+    /// workers into `store.vec`, returning `(shard_rows, bucket_ids, total_records)`.
+    async fn run_scatter_stage<F, I>(
         self: &Arc<Self>,
-        unit_count: u32,
-        concurrency: usize,
-        work: F,
-    ) -> Result<Vec<T>>
-    where
-        T: Send + 'static,
-        F: Fn(u32, &(dyn Fn() -> Result<()> + Sync)) -> Result<T> + Send + Sync + 'static,
-    {
-        let work = Arc::new(work);
-        let ctx = Arc::clone(self);
-        drive_local_stage(&self.control, unit_count, concurrency, move |unit| {
-            let (ctx, work) = (Arc::clone(&ctx), Arc::clone(&work));
-            async move {
-                ctx.spawn_cpu(move |ctrl| work(unit, &|| crate::runtime::check_control(ctrl)))
-                    .await
-            }
-        })
-        .await
-    }
-
-    /// Scatters input segments into Coarse Shards and Record-ID buckets, returning each
-    /// unit's `(per-shard rows, per-bucket IDs)`.
-    async fn run_scatter_stage(
-        self: &Arc<Self>,
-        plan: Arc<BuildPlan>,
+        source: Arc<F>,
         shard: Arc<ShardPlan>,
         scatter_conc: usize,
-    ) -> Result<Vec<(Vec<u64>, Vec<u64>)>> {
-        let ctx = Arc::clone(self);
-        let counts = self
-            .drive_cpu_stage(self.scatter_units, scatter_conc, move |unit, check| {
-                let seg = ingest_segment_range(
-                    &ctx.snapshot,
-                    plan.segment_range(unit)?,
-                    &ctx.manifest,
-                    &ctx.kernel,
-                    &shard,
-                    ctx.hard_limits,
-                    check,
-                )?;
-                let counts = (
-                    seg.rows_by_shard
-                        .iter()
-                        .map(|r| r.rows.len() as u64)
-                        .collect(),
-                    seg.ids_by_bucket.iter().map(|b| b.len() as u64).collect(),
-                );
-                ctx.store.put_scatter_run(unit, &ctx.manifest, seg, check)?;
-                Ok(counts)
+        chunk_rows: usize,
+    ) -> Result<(Vec<u64>, Vec<u64>, u64)>
+    where
+        F: Fn() -> I + Send + Sync + 'static,
+        I: Iterator<Item = Result<Record>>,
+    {
+        let total_shards = shard.total_shards as usize;
+        let id_buckets = shard.id_bucket_count() as usize;
+        if scatter_conc <= 1 {
+            let ctx = Arc::clone(self);
+            let res = self
+                .spawn_cpu(move |ctrl| {
+                    let check = || crate::runtime::check_control(ctrl);
+                    let mut shard_rows = vec![0_u64; total_shards];
+                    let mut bucket_ids = vec![0_u64; id_buckets];
+                    let mut total = 0_u64;
+                    let mut iter = source();
+                    loop {
+                        check()?;
+                        let mut chunk = Vec::with_capacity(chunk_rows.min(16_384));
+                        for item in iter.by_ref().take(chunk_rows) {
+                            chunk.push(item?);
+                        }
+                        if chunk.is_empty() {
+                            break;
+                        }
+                        let seg = ingest_records(
+                            chunk.into_iter().map(Ok),
+                            &ctx.manifest,
+                            &ctx.kernel,
+                            &shard,
+                            ctx.hard_limits,
+                            &check,
+                        )?;
+                        for (acc, r) in shard_rows.iter_mut().zip(&seg.rows_by_shard) {
+                            *acc = acc.checked_add(r.rows.len() as u64).ok_or_else(corrupt)?;
+                        }
+                        for (acc, &c) in bucket_ids.iter_mut().zip(&seg.bucket_counts) {
+                            *acc = acc.checked_add(c).ok_or_else(corrupt)?;
+                        }
+                        total = total
+                            .checked_add(seg.record_count)
+                            .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
+                        ctx.store
+                            .put_scatter_shards(&ctx.manifest, seg.rows_by_shard, &check)?;
+                    }
+                    ctx.store.finish_scatter()?;
+                    Ok((shard_rows, bucket_ids, total))
+                })
+                .await?;
+            return Ok(res);
+        }
+
+        let (tx, rx) = tokio::sync::mpsc::channel::<Vec<Record>>(scatter_conc);
+        let rx = Arc::new(tokio::sync::Mutex::new(rx));
+        let mut workers = tokio::task::JoinSet::<Result<(Vec<u64>, Vec<u64>, u64)>>::new();
+        for _ in 0..scatter_conc {
+            let (ctx, shard, rx) = (Arc::clone(self), Arc::clone(&shard), Arc::clone(&rx));
+            workers.spawn(async move {
+                let mut shard_rows = vec![0_u64; total_shards];
+                let mut bucket_ids = vec![0_u64; id_buckets];
+                let mut total = 0_u64;
+                while let Some(chunk) = rx.lock().await.recv().await {
+                    let (ctx_c, shard_c) = (Arc::clone(&ctx), Arc::clone(&shard));
+                    let (r_counts, b_counts, n) = ctx
+                        .spawn_cpu(move |ctrl| {
+                            let check = || crate::runtime::check_control(ctrl);
+                            let seg = ingest_records(
+                                chunk.into_iter().map(Ok),
+                                &ctx_c.manifest,
+                                &ctx_c.kernel,
+                                &shard_c,
+                                ctx_c.hard_limits,
+                                &check,
+                            )?;
+                            let r_counts: Vec<u64> = seg
+                                .rows_by_shard
+                                .iter()
+                                .map(|r| r.rows.len() as u64)
+                                .collect();
+                            ctx_c.store.put_scatter_shards(
+                                &ctx_c.manifest,
+                                seg.rows_by_shard,
+                                &check,
+                            )?;
+                            Ok((r_counts, seg.bucket_counts, seg.record_count))
+                        })
+                        .await?;
+                    for (acc, c) in shard_rows.iter_mut().zip(r_counts) {
+                        *acc = acc.checked_add(c).ok_or_else(corrupt)?;
+                    }
+                    for (acc, c) in bucket_ids.iter_mut().zip(b_counts) {
+                        *acc = acc.checked_add(c).ok_or_else(corrupt)?;
+                    }
+                    total = total
+                        .checked_add(n)
+                        .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
+                }
+                Ok((shard_rows, bucket_ids, total))
+            });
+        }
+
+        let producer = self
+            .spawn_cpu(move |ctrl| {
+                let mut iter = source();
+                loop {
+                    crate::runtime::check_control(ctrl)?;
+                    let mut chunk = Vec::with_capacity(chunk_rows.min(16_384));
+                    for item in iter.by_ref().take(chunk_rows) {
+                        chunk.push(item?);
+                    }
+                    if chunk.is_empty() {
+                        return Ok(());
+                    }
+                    if tx.blocking_send(chunk).is_err() {
+                        // A worker exited early; its error is surfaced when joining `workers`.
+                        return Ok(());
+                    }
+                }
             })
-            .await?;
+            .await;
+
+        let mut shard_rows = vec![0_u64; total_shards];
+        let mut bucket_ids = vec![0_u64; id_buckets];
+        let mut total = 0_u64;
+        let mut worker_err: Option<Error> = None;
+        while let Some(res) = workers.join_next().await {
+            match res.map_err(|e| Error::with_source(ErrorKind::Other, e)) {
+                Ok(Ok((r, b, n))) => {
+                    for (acc, c) in shard_rows.iter_mut().zip(r) {
+                        *acc = acc.checked_add(c).ok_or_else(corrupt)?;
+                    }
+                    for (acc, c) in bucket_ids.iter_mut().zip(b) {
+                        *acc = acc.checked_add(c).ok_or_else(corrupt)?;
+                    }
+                    total = total
+                        .checked_add(n)
+                        .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
+                }
+                Ok(Err(e)) | Err(e) => {
+                    if worker_err.is_none() {
+                        worker_err = Some(e);
+                    }
+                }
+            }
+        }
+        producer?;
+        if let Some(err) = worker_err {
+            return Err(err);
+        }
         let ctx = Arc::clone(self);
         self.spawn_cpu(move |_| ctx.store.finish_scatter()).await?;
-        Ok(counts)
+        Ok((shard_rows, bucket_ids, total))
     }
 }
 
@@ -1099,9 +514,7 @@ impl<B: Backend> EmitContext<B> {
             self.ctx
                 .spawn_cpu(move |ctrl| {
                     let check = || crate::runtime::check_control(ctrl);
-                    ctx_c
-                        .store
-                        .open_vec_batches(ctx_c.scatter_units, &map_c, &check)
+                    ctx_c.store.open_vec_batches(&map_c, &check)
                 })
                 .await?,
         ));
@@ -1111,12 +524,12 @@ impl<B: Backend> EmitContext<B> {
         let mut all_tallies = Vec::with_capacity(shard_to_unit.len());
         let body: Result<Vec<(u32, UnitTally)>> = async {
             loop {
-                let cursor_c = Arc::clone(&cursor);
+                let (cursor_c, ctx_c) = (Arc::clone(&cursor), Arc::clone(&self.ctx));
                 let batch = self
                     .ctx
                     .spawn_cpu(move |ctrl| {
                         let check = || crate::runtime::check_control(ctrl);
-                        lock_mutex(&cursor_c).next_batch(&check)
+                        lock_mutex(&cursor_c).next_batch(&ctx_c.store, &check)
                     })
                     .await?;
                 let Some(batch) = batch else {
@@ -1135,10 +548,8 @@ impl<B: Backend> EmitContext<B> {
                         batch_units,
                         eff_conc,
                         intra_shard_parallelism,
-                        1,
                         &sender,
                         Some(batch),
-                        None,
                     )
                     .await?;
                 all_tallies.extend(tallies);
@@ -1173,7 +584,7 @@ impl<B: Backend> EmitContext<B> {
         }
         let (pipeline, sender) = ChunkCommitPipeline::new(env);
         let outputs = self
-            .run_unit_batch(ids, 1, self.ctx.parallelism, 1, &sender, None, None)
+            .run_unit_batch(ids, 1, self.ctx.parallelism, &sender, None)
             .await;
         drop(sender);
         let outputs = pipeline.finish(outputs).await?;
@@ -1183,14 +594,19 @@ impl<B: Backend> EmitContext<B> {
             .collect())
     }
 
-    /// Wave 1b: runs all `EmitRecords` units over resident or lockstep spill batches while
-    /// keeping one commit pipeline hot across batches.
-    async fn run_records(
+    /// Wave 1b: scatters `source()` into `store.rec` (after `vec` is freed) and runs all
+    /// `EmitRecords` units over uniform resident or lockstep spill batches.
+    async fn run_records<F, I>(
         self: &Arc<Self>,
         env: &StageEnv<B>,
-        active_shards: Arc<Vec<u32>>,
+        source: Arc<F>,
+        expected_items: u64,
         records_conc: usize,
-    ) -> Result<Vec<UnitReceipt>> {
+    ) -> Result<Vec<UnitReceipt>>
+    where
+        F: Fn() -> I + Send + Sync + 'static,
+        I: Iterator<Item = Result<Record>>,
+    {
         let mut bucket_to_unit: HashMap<u32, u32> = HashMap::new();
         for spec in self.map.units() {
             if let UnitKind::EmitRecords { bucket } = spec.kind {
@@ -1200,24 +616,32 @@ impl<B: Backend> EmitContext<B> {
         if bucket_to_unit.is_empty() {
             return Ok(Vec::new());
         }
+        let (ctx_c, map_c) = (Arc::clone(&self.ctx), Arc::clone(&self.map));
+        let seen = self
+            .ctx
+            .spawn_cpu(move |ctrl| {
+                let check = || crate::runtime::check_control(ctrl);
+                ctx_c
+                    .store
+                    .scatter_records_for_emit(&ctx_c.manifest, &map_c, source(), &check)
+            })
+            .await?;
+        if seen != expected_items {
+            return Err(Error::invalid_argument());
+        }
+
         let ctx_c = Arc::clone(&self.ctx);
         let cursor = Arc::new(Mutex::new(
             self.ctx
                 .spawn_cpu(move |ctrl| {
                     let check = || crate::runtime::check_control(ctrl);
-                    ctx_c.store.open_record_batches(
-                        ctx_c.id_buckets,
-                        ctx_c.scatter_units,
-                        active_shards,
-                        &check,
-                    )
+                    ctx_c.store.open_record_batches(ctx_c.id_buckets, &check)
                 })
                 .await?,
         ));
         let (pipeline, sender) = ChunkCommitPipeline::new(env);
         let eff_conc = records_conc.min(bucket_to_unit.len()).max(1);
-        let records_batch =
-            records_per_batch(&self.ctx.snapshot, self.ctx.effective_mem / eff_conc);
+        let memory_share = (self.ctx.effective_mem / eff_conc).max(1);
         let mut all_tallies = Vec::with_capacity(bucket_to_unit.len());
         let body: Result<Vec<(u32, UnitTally)>> = async {
             loop {
@@ -1235,22 +659,14 @@ impl<B: Backend> EmitContext<B> {
                 let mut batch_units = Vec::new();
                 for b in batch.range() {
                     if let Some(&unit_id) = bucket_to_unit.get(&b) {
-                        batch_units.push(unit_id);
+                        batch_units.push((b, unit_id));
                     } else {
                         batch.assert_empty_bucket(b)?;
                     }
                 }
                 let batch = Arc::new(batch);
                 let tallies = self
-                    .run_unit_batch(
-                        batch_units,
-                        eff_conc,
-                        1,
-                        records_batch,
-                        &sender,
-                        None,
-                        Some(batch),
-                    )
+                    .run_record_batch(batch_units, eff_conc, memory_share, &sender, batch)
                     .await?;
                 all_tallies.extend(tallies);
             }
@@ -1265,20 +681,13 @@ impl<B: Backend> EmitContext<B> {
             .collect())
     }
 
-    /// Executes one batch of unit IDs onto an existing `ChunkCommitSender`.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "drives a homogeneous batch of units onto one shared commit sender with optional vec or record batch"
-    )]
     async fn run_unit_batch(
         self: &Arc<Self>,
         ids: Vec<u32>,
         concurrency: usize,
         unit_parallelism: usize,
-        records_batch: usize,
         sender: &ChunkCommitSender,
-        vec_batch: Option<Arc<VecBatch>>,
-        record_batch: Option<Arc<RecordBatch>>,
+        vec_batch: Option<Arc<VecShuffleBatch>>,
     ) -> Result<Vec<(u32, UnitTally)>> {
         if ids.is_empty() {
             return Ok(Vec::new());
@@ -1290,7 +699,6 @@ impl<B: Backend> EmitContext<B> {
             let emit = Arc::clone(&emit);
             let sender = sender.clone();
             let vec_batch = vec_batch.clone();
-            let record_batch = record_batch.clone();
             let unit = ids[i as usize];
             async move {
                 let emit_c = Arc::clone(&emit);
@@ -1304,18 +712,13 @@ impl<B: Backend> EmitContext<B> {
                             map: &emit_c.map,
                             heavy_trees: &emit_c.heavy_trees,
                             hard_limits: emit_c.ctx.hard_limits,
-                            sample_items: emit_c.ctx.sample_items,
-                            refinement_rounds: emit_c.ctx.refinement_rounds,
                             parallelism: unit_parallelism,
                             graph_budget: &emit_c.graph_budget,
-                            records_per_batch: records_batch,
-                            snapshot: &emit_c.ctx.snapshot,
                         };
                         let local = LocalUnits {
                             store: &emit_c.ctx.store,
                             manifest: &emit_c.ctx.manifest,
                             vec_batch: vec_batch.as_deref(),
-                            record_batch: record_batch.as_deref(),
                             check: &check,
                         };
                         let tally =
@@ -1327,75 +730,148 @@ impl<B: Backend> EmitContext<B> {
         })
         .await
     }
+
+    async fn run_record_batch(
+        self: &Arc<Self>,
+        items: Vec<(u32, u32)>,
+        concurrency: usize,
+        memory_share: usize,
+        sender: &ChunkCommitSender,
+        batch: Arc<RecordShuffleBatch>,
+    ) -> Result<Vec<(u32, UnitTally)>> {
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+        let items = Arc::new(items);
+        let emit = Arc::clone(self);
+        let sender = sender.clone();
+        drive_local_stage(
+            &self.ctx.control,
+            items.len() as u32,
+            concurrency,
+            move |i| {
+                let emit = Arc::clone(&emit);
+                let sender = sender.clone();
+                let batch = Arc::clone(&batch);
+                let (bucket, unit) = items[i as usize];
+                async move {
+                    let emit_c = Arc::clone(&emit);
+                    emit.ctx
+                        .spawn_cpu(move |ctrl| {
+                            let check = || crate::runtime::check_control(ctrl);
+                            let mut locs = Vec::new();
+                            batch.take_locations(
+                                &emit_c.ctx.store,
+                                bucket,
+                                &emit_c.ctx.manifest,
+                                &mut locs,
+                                &check,
+                            )?;
+                            let source =
+                                match batch.take_records(&emit_c.ctx.store, bucket, &check)? {
+                                    BucketRecords::InMemory(recs) => SortedRecordSource::Records(
+                                        Box::new(recs.into_iter().map(Ok)),
+                                    ),
+                                    BucketRecords::Spilled(spilled) => {
+                                        SortedRecordSource::Spilled(spilled)
+                                    }
+                                };
+                            let tally = emit_records_body(
+                                &emit_c.ctx.manifest,
+                                &emit_c.map,
+                                bucket,
+                                emit_c.ctx.hard_limits,
+                                memory_share,
+                                locs,
+                                source,
+                                &sender,
+                                &check,
+                            )?;
+                            Ok((unit, tally))
+                        })
+                        .await
+                }
+            },
+        )
+        .await
+    }
 }
 
-/// Opens and verifies the immutable `InputSnapshot` and builds its deterministic Build Plan.
-async fn open_snapshot_and_plan<B: Backend>(
-    bulk: &BulkContext<'_, B>,
-    index: &IndexManifest,
-    descriptor: &BuildDescriptor,
-    options: &BulkWorkerOptions,
-) -> Result<(InputSnapshot, Arc<BuildPlan>, Arc<ShardPlan>)> {
-    let desc = descriptor.clone();
-    let manifest = index.clone();
-    let memory_bytes = options.memory_bytes;
-    let parallelism = options.parallelism.max(1);
-    bulk.compute(move |control| {
-        let check = || crate::runtime::check_control(control);
-        let snap = InputSnapshot::open(
-            desc.source(),
-            manifest.config().clone(),
-            desc.input().clone(),
-        )?;
-        let plan = super::bulk_primitives::build_plan(
-            &snap,
-            &manifest,
-            &desc,
-            memory_bytes,
-            parallelism,
-            &check,
-        )?;
-        let shard = plan.bind(&manifest, &desc)?;
-        Ok((snap, Arc::new(plan), shard))
-    })
-    .await
-}
-
-/// Runs the local driver: plans, selects resident vs. spill mode, scatters, builds the
-/// Shard Map, claims an epoch, executes the two Build Unit waves, and publishes.
-///
-/// Pure-stage failures are returned without being persisted. Any spill directory is removed
-/// before returning.
-pub(crate) async fn run_pipeline<B: Backend>(
+/// Runs the local driver over a finite, immutable, re-iterable record source through atomic
+/// publication. Any spill directory is removed before returning.
+pub(crate) async fn run_pipeline<B, F, I>(
     bulk: &mut BulkContext<'_, B>,
     index: &IndexManifest,
-    descriptor: &BuildDescriptor,
+    request: BuildRequest,
+    source: Arc<F>,
+    build_options: BulkBuildOptions,
     options: &BulkWorkerOptions,
-) -> Result<(IndexManifest, BulkBuildReport)> {
-    // Reject an unusable transaction budget before any stage runs.
+) -> Result<(IndexManifest, BulkBuildReport)>
+where
+    B: Backend,
+    F: Fn() -> I + Send + Sync + 'static,
+    I: Iterator<Item = Result<Record>>,
+{
     effective_budget(
         bulk.backend().admission_budget(),
         options.max_txn_mutations,
         options.max_txn_bytes,
     )?;
 
+    let expected_items = request.expected_items();
     let plan_start = Instant::now();
-    let (snapshot, plan, shard) = open_snapshot_and_plan(bulk, index, descriptor, options).await?;
+    let (plan, shard) = {
+        let manifest = index.clone();
+        let source_c = Arc::clone(&source);
+        let memory_bytes = options.memory_bytes;
+        let parallelism = options.parallelism.max(1);
+        bulk.compute(move |control| {
+            let check = || crate::runtime::check_control(control);
+            let (shard, seen) = ShardPlan::build_from_sample(
+                source_c(),
+                expected_items,
+                &manifest,
+                build_options.sample_items,
+                memory_bytes,
+                parallelism,
+                &check,
+            )?;
+            if seen != expected_items {
+                return Err(Error::invalid_argument());
+            }
+            let scatter_units = u32::from(expected_items > 0);
+            let plan = BuildPlan::new(
+                manifest.logical_index_id().get(),
+                expected_items,
+                build_options,
+                memory_bytes as u64,
+                scatter_units,
+                shard,
+            )?;
+            let shard = plan.bind(&manifest, expected_items)?;
+            Ok((Arc::new(plan), shard))
+        })
+        .await?
+    };
     let plan_elapsed = plan_start.elapsed();
     let plan_footprint = plan.footprint_bytes(&shard);
 
     let resident = fits_in_memory(
         index,
-        descriptor,
-        &snapshot,
-        &plan,
+        expected_items,
         &shard,
         plan_footprint,
+        build_options,
         options,
     );
     let scratch = if resident {
         None
     } else {
+        if shard.total_shards > MAX_LOCAL_PARTITIONS
+            || shard.id_bucket_count() > MAX_LOCAL_PARTITIONS
+        {
+            return Err(Error::new(ErrorKind::LimitExceeded));
+        }
         let root = options
             .workspace
             .clone()
@@ -1403,34 +879,19 @@ pub(crate) async fn run_pipeline<B: Backend>(
         let id = index.logical_index_id();
         Some(bulk.blocking(move || ScratchDir::create(&root, id)).await?)
     };
-    let spill_dir = scratch
-        .as_ref()
-        .and_then(ScratchDir::path)
-        .map(Path::to_path_buf);
+    let spill_dir = scratch.as_ref().and_then(ScratchDir::path);
 
-    let scatter_units = plan.scatter_units();
-    let segments_per_unit = plan.segment_range(0).map_or(1, |r| r.len());
-    let ctx = PipelineContext::new(
-        bulk,
-        index,
-        snapshot,
-        scatter_units,
-        &shard,
-        spill_dir,
-        descriptor,
-        options,
-    )?;
-
+    let ctx = PipelineContext::new(bulk, index, &shard, spill_dir, build_options, options)?;
     let mut result = run_pipeline_body(
         bulk,
         ctx,
         index,
-        descriptor,
+        request,
+        source,
         options,
         plan,
         shard,
         plan_footprint,
-        segments_per_unit,
         plan_elapsed,
     )
     .await;
@@ -1447,43 +908,53 @@ pub(crate) async fn run_pipeline<B: Backend>(
     clippy::too_many_arguments,
     reason = "runs the pipeline body inside the `ScratchDir` cleanup guard"
 )]
-async fn run_pipeline_body<B: Backend>(
+async fn run_pipeline_body<B, F, I>(
     bulk: &mut BulkContext<'_, B>,
     ctx: Arc<PipelineContext<B>>,
     index: &IndexManifest,
-    descriptor: &BuildDescriptor,
+    request: BuildRequest,
+    source: Arc<F>,
     options: &BulkWorkerOptions,
     plan: Arc<BuildPlan>,
     shard: Arc<ShardPlan>,
     plan_footprint: usize,
-    segments_per_unit: usize,
     plan_elapsed: std::time::Duration,
-) -> Result<(IndexManifest, BulkBuildReport)> {
+) -> Result<(IndexManifest, BulkBuildReport)>
+where
+    B: Backend,
+    F: Fn() -> I + Send + Sync + 'static,
+    I: Iterator<Item = Result<Record>>,
+{
+    let expected_items = request.expected_items();
     let mut report = BulkBuildReport {
-        in_memory_mode: ctx.store.mode().is_resident(),
+        in_memory_mode: ctx.store.is_in_memory(),
         rotation_seed: *index.rotation_seed(),
         plan: plan_elapsed,
         ..BulkBuildReport::default()
     };
 
-    let scatter_conc = ctx
-        .limits
-        .scatter(ctx.scatter_units, segments_per_unit, plan_footprint);
     let ingest_start = Instant::now();
-    let counts = ctx
-        .run_scatter_stage(Arc::clone(&plan), Arc::clone(&shard), scatter_conc)
-        .await?;
+    let (rows, ids) = if expected_items == 0 {
+        (Vec::new(), Vec::new())
+    } else {
+        let (scatter_conc, chunk_rows) = ctx.limits.scatter_chunking(plan_footprint);
+        let (rows, ids, total) = ctx
+            .run_scatter_stage(
+                Arc::clone(&source),
+                Arc::clone(&shard),
+                scatter_conc,
+                chunk_rows,
+            )
+            .await?;
+        if total != expected_items {
+            return Err(Error::invalid_argument());
+        }
+        (rows, ids)
+    };
     let map = {
         let (ctx_c, plan_c, shard_c) = (Arc::clone(&ctx), Arc::clone(&plan), Arc::clone(&shard));
         Arc::new(
             ctx.spawn_cpu(move |_| {
-                let mut rows = vec![0_u64; shard_c.total_shards as usize];
-                let mut ids = vec![0_u64; shard_c.id_bucket_count() as usize];
-                for (r, b) in &counts {
-                    for (acc, n) in rows.iter_mut().zip(r).chain(ids.iter_mut().zip(b)) {
-                        *acc = acc.checked_add(*n).ok_or_else(corrupt)?;
-                    }
-                }
                 ShardMapData::build(
                     &plan_c,
                     &shard_c,
@@ -1501,19 +972,13 @@ async fn run_pipeline_body<B: Backend>(
     drop(shard);
     report.ingest = ingest_start.elapsed();
 
-    let active_shards: Vec<u32> = map
-        .shard_rows
-        .iter()
-        .enumerate()
-        .filter_map(|(s, &n)| (n > 0).then_some(s as u32))
-        .collect();
+    let non_empty_shards = map.shard_rows.iter().filter(|&&n| n > 0).count();
     let max_shard_rows = map.shard_rows.iter().copied().max().unwrap_or(0);
     let max_bucket_ids = map.bucket_ids.iter().copied().max().unwrap_or(0);
-    let shard_conc = ctx.limits.emit_shards(max_shard_rows, active_shards.len());
+    let shard_conc = ctx.limits.emit_shards(max_shard_rows, non_empty_shards);
     let records_conc = ctx.limits.records_emit(max_bucket_ids);
-    let active_shards = Arc::new(active_shards);
 
-    let fence = claim_epoch(bulk, index, descriptor, &map).await?;
+    let fence = claim_epoch(bulk, index, request, &map).await?;
     let env = StageEnv::new(bulk, index, fence, options)?;
     let emit = Arc::new(EmitContext {
         ctx: Arc::clone(&ctx),
@@ -1529,13 +994,16 @@ async fn run_pipeline_body<B: Backend>(
 
     let emit_start = Instant::now();
     receipts.extend(emit.run_tree_tops(&env).await?);
-    receipts.extend(emit.run_records(&env, active_shards, records_conc).await?);
+    receipts.extend(
+        emit.run_records(&env, source, expected_items, records_conc)
+            .await?,
+    );
     ctx.store.finish_units();
     report.emit = emit_start.elapsed();
 
     let publish_start = Instant::now();
     let (active, totals) =
-        super::super::bulk_publish::publish_receipts(bulk, index, descriptor, receipts).await?;
+        super::super::bulk_publish::publish_receipts(bulk, index, request, receipts).await?;
     report.publish = publish_start.elapsed();
     report.records = totals.records;
     report.trees = totals.trees;
@@ -1551,8 +1019,6 @@ async fn run_pipeline_body<B: Backend>(
 // Stage Executor
 // ============================================================================
 
-/// Runs units `0..unit_count` across `concurrency` local tasks, returning outputs in unit
-/// order. Progress is not resumable at unit granularity: a restart begins a fresh epoch.
 async fn drive_local_stage<T, F, Fut>(
     control: &OperationOptions,
     unit_count: u32,
@@ -1594,87 +1060,31 @@ mod tests {
     use super::*;
 
     #[test]
-    fn resident_and_disk_stores_consume_shard_upper_once_and_reclaim_scratch() {
-        let ok = || Ok(());
-        let entries = vec![(
-            PartitionKey::new(20).unwrap(),
-            TrainedCentroid::new(vec![1.0, 2.0], 0.5).unwrap(),
-        )];
-
-        let mem = StageStore::resident(1, 2);
-        mem.put_shard_upper(0, 1, 2, entries.clone(), &ok).unwrap();
-        assert_eq!(mem.take_shard_upper(0, 1, 2).unwrap(), entries);
-        assert_eq!(
-            mem.take_shard_upper(0, 1, 2).unwrap_err().kind(),
-            ErrorKind::Corruption
-        );
-
-        let dir = tempfile::tempdir().unwrap();
-        let disk = StageStore::disk(dir.path().to_path_buf(), 64 * 1024, 2, 2);
-        disk.put_shard_upper(0, 1, 2, entries.clone(), &ok).unwrap();
-        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
-        assert_eq!(disk.take_shard_upper(0, 1, 2).unwrap(), entries);
-        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
-        let (written, peak) = disk.scratch_stats();
-        assert!(written > 0 && peak > 0);
-    }
-
-    #[test]
     fn spill_stage_concurrencies_scale_with_actual_shard_bucket_and_metadata_bytes() {
         let mib = 1024 * 1024;
-        for (units, spu, mem, par) in [
-            (3_125, 32, 512 * mib, 8),
-            (3_125, 32, 128 * mib, 8),
-            (4, 1, 128 * mib, 8),
-            (2_500, 2, 512 * mib, 8),
-        ] {
-            let limits = ConcurrencyLimits {
-                dim: 768,
-                mean_id_bytes: 16,
-                mean_meta_bytes: 0,
-                min_leaf: 64,
-                refinement_rounds: 4,
-                effective_mem: mem,
-                parallelism: par,
-                mode: BuildMode::Spill,
-            };
-            let conc = limits.scatter(units, spu, 0);
-            assert!(conc >= 1 && conc <= units as usize);
-            assert!(conc == 1 || conc * spu * (16_384 * (768 * 4 + 256)) <= mem);
-        }
-
-        // Wide string metadata reduces spill scatter concurrency on low-dimensional schemas.
-        let wide_limits = ConcurrencyLimits {
-            dim: 4,
-            mean_id_bytes: 16,
-            mean_meta_bytes: 2_048,
-            min_leaf: 64,
-            refinement_rounds: 0,
-            effective_mem: 64 * mib,
-            parallelism: 8,
-            mode: BuildMode::Spill,
-        };
-        assert!(wide_limits.scatter(16, 1, 0) < 8);
-
-        // Large shards and buckets clamp concurrency under tight memory; ample memory stays full.
         let tight = ConcurrencyLimits {
             dim: 768,
             mean_id_bytes: 16,
             mean_meta_bytes: 32,
+            mean_record_bytes: 768 * 4 + 64,
             min_leaf: 64,
             refinement_rounds: 4,
             effective_mem: 512 * mib,
             parallelism: 8,
-            mode: BuildMode::Spill,
+            in_memory: false,
         };
-        assert_eq!(tight.emit_shards(152_588, 65_536), 1);
+        assert_eq!(tight.emit_shards(152_588, 4_096), 1);
         assert!(tight.records_emit(600_000) <= 2);
 
         let ample = ConcurrencyLimits {
             effective_mem: 16 * 1024 * mib,
             ..tight
         };
-        assert_eq!(ample.emit_shards(16_384, 6_104), 8);
+        assert_eq!(ample.emit_shards(16_384, 4_096), 8);
         assert_eq!(ample.records_emit(16_384), 8);
+
+        let (conc, chunk) = tight.scatter_chunking(64 * mib);
+        assert!((1..=8).contains(&conc));
+        assert!((256..=SCATTER_CHUNK_ROWS).contains(&chunk));
     }
 }

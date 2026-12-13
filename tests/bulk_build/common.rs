@@ -1,8 +1,10 @@
 //! Shared fixtures and verification helpers for Bulk Build integration tests.
 
+use std::sync::Arc;
+
 use bytes::Bytes;
 use ktann::api::{
-    BulkBuildOptions, DataType, FieldId, FieldSchema, Index, IndexConfig, Metric, Record,
+    BulkBuildOptions, DataType, FieldId, FieldSchema, Index, IndexConfig, Metric, Record, Result,
     RuntimeConfig, Value, VerifyOptions,
 };
 use ktann::runtime::Runtime;
@@ -49,6 +51,15 @@ pub(crate) fn record(id: u64) -> Record {
         0 => record,
         1 => record.with_payload(Bytes::new()).unwrap(),
         _ => record.with_payload(Bytes::from_static(b"payload")).unwrap(),
+    }
+}
+
+pub(crate) fn record_stream(
+    records: Arc<Vec<Record>>,
+) -> impl Fn() -> Box<dyn Iterator<Item = Result<Record>>> + Send + Sync + 'static {
+    move || {
+        let recs = Arc::clone(&records);
+        Box::new((0..recs.len()).map(move |i| Ok(recs[i].clone())))
     }
 }
 

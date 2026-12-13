@@ -1,10 +1,8 @@
 //! Bulk Build and serving integration test suite.
 //!
-//! Covers segmented Input Snapshots, the local driver and the external-engine
-//! stage primitives, publication, graph serving, MIPS geometry, and filtered
-//! routing.
+//! Covers the local driver and source-agnostic external-engine stage primitives,
+//! publication, graph serving, MIPS geometry, and filtered routing.
 
-mod artifacts;
 #[path = "../support/bulk_driver.rs"]
 mod bulk_driver;
 mod common;

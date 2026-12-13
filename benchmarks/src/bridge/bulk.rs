@@ -1,28 +1,340 @@
-//! Bridge-owned input and retryable completion through the core Bulk Build job.
-use ktann::api::{
-    BulkBuildJob, BulkBuildOptions, BulkBuildReport, BulkWorkerOptions, Error, ErrorKind, Index,
-    IndexConfig, OperationOptions, Record, Result,
-};
-use ktann::bulk::{InputSnapshot, InputSnapshotWriter};
-use ktann::runtime::Runtime;
-use ktann::storage::backend::Backend;
-use serde_json::{Value, json};
-use std::fs;
+//! Bridge-owned streaming capture and retryable completion through the core Bulk Build job.
+use std::fs::{self, File};
+use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use bytes::Bytes;
+use ktann::api::{
+    BulkBuildJob, BulkBuildOptions, BulkBuildReport, BulkWorkerOptions, Error, ErrorKind, Index,
+    IndexConfig, OperationOptions, Record, Result, Value,
+};
+use ktann::runtime::Runtime;
+use ktann::storage::backend::Backend;
+use serde_json::{Value as JsonValue, json};
+
 const DISK_LIMIT: u64 = 64 * 1024 * 1024 * 1024;
+const IO_BUF_BYTES: usize = 256 * 1024;
+
+/// Buffers captured records in memory up to `memory_limit`, spilling sequentially to one
+/// un-fsynced local file if exceeded.
+enum CaptureSink {
+    Memory {
+        records: Vec<Record>,
+        approx_bytes: usize,
+        limit: usize,
+        spill_path: PathBuf,
+    },
+    Disk {
+        writer: BufWriter<File>,
+        path: PathBuf,
+        count: u64,
+        bytes: u64,
+    },
+}
+
+impl CaptureSink {
+    fn new(spill_path: PathBuf, limit: usize) -> Self {
+        Self::Memory {
+            records: Vec::new(),
+            approx_bytes: 0,
+            limit,
+            spill_path,
+        }
+    }
+
+    fn append(&mut self, batch: Vec<Record>) -> Result<()> {
+        let batch_bytes: usize = batch.iter().map(approx_record_bytes).sum();
+        if let Self::Memory {
+            records,
+            approx_bytes,
+            limit,
+            spill_path,
+        } = self
+        {
+            if approx_bytes.saturating_add(batch_bytes) <= *limit {
+                *approx_bytes = approx_bytes.saturating_add(batch_bytes);
+                records.extend(batch);
+                return Ok(());
+            }
+            let path = spill_path.clone();
+            let file = File::create(&path).map_err(io)?;
+            let mut writer = BufWriter::with_capacity(IO_BUF_BYTES, file);
+            let mut count = 0_u64;
+            let mut bytes = 0_u64;
+            for rec in std::mem::take(records) {
+                bytes += write_record(&mut writer, &rec)?;
+                count += 1;
+            }
+            *self = Self::Disk {
+                writer,
+                path,
+                count,
+                bytes,
+            };
+        }
+        if let Self::Disk {
+            writer,
+            count,
+            bytes,
+            ..
+        } = self
+        {
+            for rec in batch {
+                *bytes += write_record(writer, &rec)?;
+                *count += 1;
+            }
+        }
+        Ok(())
+    }
+
+    fn seal(self) -> Result<(Arc<CapturedSource>, u64)> {
+        match self {
+            Self::Memory {
+                records,
+                approx_bytes,
+                ..
+            } => Ok((
+                Arc::new(CapturedSource::Memory(records)),
+                approx_bytes as u64,
+            )),
+            Self::Disk {
+                mut writer,
+                path,
+                count,
+                bytes,
+            } => {
+                writer.flush().map_err(io)?;
+                Ok((Arc::new(CapturedSource::Disk { path, count }), bytes))
+            }
+        }
+    }
+}
+
+enum CapturedSource {
+    Memory(Vec<Record>),
+    Disk { path: PathBuf, count: u64 },
+}
+
+impl CapturedSource {
+    fn count(&self) -> u64 {
+        match self {
+            Self::Memory(v) => v.len() as u64,
+            Self::Disk { count, .. } => *count,
+        }
+    }
+
+    fn iter(self: &Arc<Self>) -> CapturedIter {
+        match self.as_ref() {
+            Self::Memory(_) => CapturedIter::Memory {
+                source: Arc::clone(self),
+                pos: 0,
+            },
+            Self::Disk { path, count } => match File::open(path) {
+                Ok(file) => CapturedIter::Disk {
+                    reader: BufReader::with_capacity(IO_BUF_BYTES, file),
+                    remaining: *count,
+                },
+                Err(e) => CapturedIter::Failed(Some(io(e))),
+            },
+        }
+    }
+}
+
+enum CapturedIter {
+    Memory {
+        source: Arc<CapturedSource>,
+        pos: usize,
+    },
+    Disk {
+        reader: BufReader<File>,
+        remaining: u64,
+    },
+    Failed(Option<Error>),
+}
+
+impl Iterator for CapturedIter {
+    type Item = Result<Record>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Memory { source, pos } => {
+                let CapturedSource::Memory(records) = source.as_ref() else {
+                    unreachable!()
+                };
+                let rec = records.get(*pos)?.clone();
+                *pos += 1;
+                Some(Ok(rec))
+            }
+            Self::Disk { reader, remaining } => {
+                if *remaining == 0 {
+                    return None;
+                }
+                *remaining -= 1;
+                Some(read_record(reader))
+            }
+            Self::Failed(err) => err.take().map(Err),
+        }
+    }
+}
+
+fn approx_record_bytes(rec: &Record) -> usize {
+    rec.id()
+        .len()
+        .saturating_add(rec.vector().len().saturating_mul(4))
+        .saturating_add(rec.payload().map_or(0, Bytes::len))
+        .saturating_add(64)
+}
+
+fn write_record(w: &mut impl Write, rec: &Record) -> Result<u64> {
+    let mut written = 0_u64;
+    let id = rec.id();
+    w.write_all(&(id.len() as u32).to_le_bytes()).map_err(io)?;
+    w.write_all(id).map_err(io)?;
+    written += 4 + id.len() as u64;
+
+    let vec = rec.vector();
+    w.write_all(&(vec.len() as u32).to_le_bytes()).map_err(io)?;
+    for &x in vec {
+        w.write_all(&x.to_le_bytes()).map_err(io)?;
+    }
+    written += 4 + (vec.len() * 4) as u64;
+
+    let fields = rec.fields();
+    w.write_all(&(fields.len() as u16).to_le_bytes())
+        .map_err(io)?;
+    written += 2;
+    for val in fields {
+        match val {
+            Value::Null => {
+                w.write_all(&[0]).map_err(io)?;
+                written += 1;
+            }
+            Value::Bool(b) => {
+                w.write_all(&[1, u8::from(*b)]).map_err(io)?;
+                written += 2;
+            }
+            Value::I64(n) => {
+                w.write_all(&[2]).map_err(io)?;
+                w.write_all(&n.to_le_bytes()).map_err(io)?;
+                written += 9;
+            }
+            Value::F64(x) => {
+                w.write_all(&[3]).map_err(io)?;
+                w.write_all(&x.to_le_bytes()).map_err(io)?;
+                written += 9;
+            }
+            Value::String(s) => {
+                let bytes = s.as_bytes();
+                w.write_all(&[4]).map_err(io)?;
+                w.write_all(&(bytes.len() as u32).to_le_bytes())
+                    .map_err(io)?;
+                w.write_all(bytes).map_err(io)?;
+                written += 5 + bytes.len() as u64;
+            }
+            _ => return Err(Error::new(ErrorKind::InvalidArgument)),
+        }
+    }
+
+    match rec.payload() {
+        None => {
+            w.write_all(&[0]).map_err(io)?;
+            written += 1;
+        }
+        Some(p) => {
+            w.write_all(&[1]).map_err(io)?;
+            w.write_all(&(p.len() as u32).to_le_bytes()).map_err(io)?;
+            w.write_all(p).map_err(io)?;
+            written += 5 + p.len() as u64;
+        }
+    }
+    Ok(written)
+}
+
+fn read_u32(r: &mut impl Read) -> Result<u32> {
+    let mut b = [0_u8; 4];
+    r.read_exact(&mut b).map_err(io)?;
+    Ok(u32::from_le_bytes(b))
+}
+
+fn read_u16(r: &mut impl Read) -> Result<u16> {
+    let mut b = [0_u8; 2];
+    r.read_exact(&mut b).map_err(io)?;
+    Ok(u16::from_le_bytes(b))
+}
+
+fn read_u8(r: &mut impl Read) -> Result<u8> {
+    let mut b = [0_u8; 1];
+    r.read_exact(&mut b).map_err(io)?;
+    Ok(b[0])
+}
+
+fn read_record(r: &mut impl Read) -> Result<Record> {
+    let id_len = read_u32(r)? as usize;
+    let mut id = vec![0_u8; id_len];
+    r.read_exact(&mut id).map_err(io)?;
+
+    let dim = read_u32(r)? as usize;
+    let mut raw_vec = vec![0_u8; dim * 4];
+    r.read_exact(&mut raw_vec).map_err(io)?;
+    let vec: Vec<f32> = raw_vec
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .copied()
+        .map(f32::from_le_bytes)
+        .collect();
+
+    let nfields = read_u16(r)? as usize;
+    let mut fields = Vec::with_capacity(nfields);
+    for _ in 0..nfields {
+        let val = match read_u8(r)? {
+            0 => Value::Null,
+            1 => Value::Bool(read_u8(r)? != 0),
+            2 => {
+                let mut b = [0_u8; 8];
+                r.read_exact(&mut b).map_err(io)?;
+                Value::I64(i64::from_le_bytes(b))
+            }
+            3 => {
+                let mut b = [0_u8; 8];
+                r.read_exact(&mut b).map_err(io)?;
+                Value::F64(f64::from_le_bytes(b))
+            }
+            4 => {
+                let len = read_u32(r)? as usize;
+                let mut b = vec![0_u8; len];
+                r.read_exact(&mut b).map_err(io)?;
+                let s = String::from_utf8(b).map_err(|_| Error::new(ErrorKind::Corruption))?;
+                Value::string(s)?
+            }
+            _ => return Err(Error::new(ErrorKind::Corruption)),
+        };
+        fields.push(val);
+    }
+
+    let mut rec = Record::new(Bytes::from(id), vec, fields)?;
+    if read_u8(r)? != 0 {
+        let plen = read_u32(r)? as usize;
+        let mut p = vec![0_u8; plen];
+        r.read_exact(&mut p).map_err(io)?;
+        rec = rec.with_payload(Bytes::from(p))?;
+    }
+    Ok(rec)
+}
 
 /// Captures one finite input and retains the core job across Optimize retries.
 pub(super) struct Build<B: Backend> {
     root: PathBuf,
+    config: IndexConfig,
     options: BulkBuildOptions,
     worker: BulkWorkerOptions,
-    writer: Option<InputSnapshotWriter>,
-    source: Option<InputSnapshot>,
+    capture: Option<CaptureSink>,
+    source: Option<Arc<CapturedSource>>,
     job: Option<BulkBuildJob<B>>,
     /// Effective controls and completed phase observations; available even on failure.
-    pub(super) report: Value,
+    pub(super) report: JsonValue,
 }
 
 fn io(error: std::io::Error) -> Error {
@@ -54,31 +366,34 @@ impl<B: Backend> Build<B> {
         }
         // Reset owns the worker memory ceiling across both routing modes.
         worker = worker.with_memory_bytes(refinement_memory_bytes)?;
-        let writer =
-            InputSnapshotWriter::new(&root.join("source"), config, worker.scratch_bytes())?;
-        let mut report = Value::Object(crate::report::bulk_build_settings(&options, &worker));
+        let capture = CaptureSink::new(root.join("records.bin"), refinement_memory_bytes / 2);
+        let mut report = JsonValue::Object(crate::report::bulk_build_settings(&options, &worker));
         report["refinement_memory_bytes"] = json!(refinement_memory_bytes);
         Ok(Self {
             root,
+            config,
             options,
             worker,
-            writer: Some(writer),
+            capture: Some(capture),
             source: None,
             job: None,
             report,
         })
     }
 
-    /// Consuming the writer closes capture on failure; unacknowledged input is not replayed.
+    /// Consuming the sink closes capture on failure; unacknowledged input is not replayed.
     pub(super) async fn append(&mut self, records: Vec<Record>) -> Result<()> {
-        let writer = self
-            .writer
+        let mut capture = self
+            .capture
             .take()
             .ok_or_else(|| Error::new(ErrorKind::InvalidArgument))?;
-        self.writer = Some(
-            tokio::task::spawn_blocking(move || writer.append(records.into_iter().map(Ok)))
-                .await
-                .map_err(|e| Error::with_source(ErrorKind::Other, e))??,
+        self.capture = Some(
+            tokio::task::spawn_blocking(move || {
+                capture.append(records)?;
+                Ok::<_, Error>(capture)
+            })
+            .await
+            .map_err(|e| Error::with_source(ErrorKind::Other, e))??,
         );
         Ok(())
     }
@@ -89,24 +404,24 @@ impl<B: Backend> Build<B> {
         runtime: &Runtime<B>,
         control: OperationOptions,
     ) -> Result<Index<B>> {
-        if let Some(writer) = self.writer.take() {
+        if let Some(capture) = self.capture.take() {
             let start = Instant::now();
-            let source = tokio::task::spawn_blocking(move || writer.seal())
+            let (source, bytes) = tokio::task::spawn_blocking(move || capture.seal())
                 .await
                 .map_err(|e| Error::with_source(ErrorKind::Other, e))??;
             self.report["snapshot_seconds"] = json!(start.elapsed().as_secs_f64());
-            self.report["source_sha256"] = json!(source.manifest().sha256());
-            self.report["source_bytes"] = json!(source.manifest().bytes());
+            self.report["source_bytes"] = json!(bytes);
             self.source = Some(source);
         }
+        let source = self
+            .source
+            .as_ref()
+            .cloned()
+            .ok_or_else(|| Error::new(ErrorKind::InvalidArgument))?;
         if self.job.is_none() {
-            let source = self
-                .source
-                .as_ref()
-                .ok_or_else(|| Error::new(ErrorKind::InvalidArgument))?;
             self.job = Some(
                 runtime
-                    .start_bulk_build("vdbbench", source, self.options)
+                    .start_bulk_build("vdbbench", self.config.clone(), source.count(), [0; 32])
                     .await?,
             );
         }
@@ -115,22 +430,33 @@ impl<B: Backend> Build<B> {
             .job
             .as_ref()
             .expect("reserved build")
-            .complete_with_report(self.worker.clone(), control)
+            .complete_with_report(
+                move || source.iter(),
+                self.options,
+                self.worker.clone(),
+                control,
+            )
             .await?;
         self.report
             .as_object_mut()
             .expect("build report object")
             .extend(completion_report(stages, start.elapsed()));
-        // Reclaim staged source segments off the Tokio executor once the Active index is published.
+        // Reclaim spilled source file off the Tokio executor once the Active index is published.
         self.source = None;
-        let source_dir = self.root.join("source");
-        let _ = tokio::task::spawn_blocking(move || fs::remove_dir_all(source_dir)).await;
+        let spill_path = self.root.join("records.bin");
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = fs::remove_file(spill_path);
+        })
+        .await;
         Ok(index)
     }
 }
 
 /// Core stage timings describe only the successful completion call, including reused stages.
-fn completion_report(stages: BulkBuildReport, elapsed: Duration) -> serde_json::Map<String, Value> {
+fn completion_report(
+    stages: BulkBuildReport,
+    elapsed: Duration,
+) -> serde_json::Map<String, JsonValue> {
     let publish_seconds = stages.publish().as_secs_f64();
     let report = json!({
         "in_memory_mode": stages.in_memory_mode(),

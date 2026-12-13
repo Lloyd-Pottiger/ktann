@@ -253,12 +253,12 @@ pub(crate) async fn create_index<B: Backend>(
 }
 
 /// Atomically allocates identity, reserves the name, and writes lifecycle metadata.
-/// A descriptor selects a hidden Building reservation; ordinary create is Active.
+/// A request selects a hidden Building reservation; ordinary create is Active.
 pub(crate) async fn reserve_index<B: Backend>(
     context: &mut OperationContext<B>,
     name: IndexName,
     config: IndexConfig,
-    descriptor: Option<crate::storage::values::BuildDescriptor>,
+    request: Option<crate::storage::values::BuildRequest>,
     retry: RetryPolicy,
 ) -> Result<CreateOutcome> {
     let mut failed_attempts = 0_u32;
@@ -283,7 +283,7 @@ pub(crate) async fn reserve_index<B: Backend>(
                     return Err(Error::new(ErrorKind::Corruption));
                 };
                 let manifest = read_manifest_for_update(&mut txn, entry.logical_index_id()).await?;
-                if let Some(expected) = &descriptor {
+                if let Some(expected) = request {
                     let stored = txn
                         .get_for_update(LogicalKey::BuildState(entry.logical_index_id()))
                         .await?;
@@ -311,7 +311,7 @@ pub(crate) async fn reserve_index<B: Backend>(
             let logical_index_id =
                 LogicalIndexId::new(next_high_water).map_err(|_| id_exhausted())?;
             let manifest = IndexManifest::new(
-                if descriptor.is_some() {
+                if request.is_some() {
                     IndexLifecycle::Building
                 } else {
                     IndexLifecycle::Active
@@ -334,11 +334,11 @@ pub(crate) async fn reserve_index<B: Backend>(
                 LogicalKey::Manifest(logical_index_id),
                 PersistentValue::IndexManifest(Box::new(manifest.clone())),
             )?;
-            if let Some(descriptor) = &descriptor {
+            if let Some(request) = request {
                 mutations.put(
                     LogicalKey::BuildState(logical_index_id),
                     PersistentValue::BuildState(Box::new(
-                        crate::storage::values::BuildState::reserved(descriptor.clone()),
+                        crate::storage::values::BuildState::reserved(request),
                     )),
                 )?;
             } else {
@@ -368,13 +368,9 @@ pub(crate) async fn reserve_index<B: Backend>(
         match attempted {
             Ok(ReservationAttempt::Complete(outcome)) => return Ok(outcome),
             Ok(ReservationAttempt::Recover(id)) => {
-                let manifest = recover_create(
-                    backend.as_ref(),
-                    &name,
-                    &config,
-                    descriptor.as_ref().map(|d| (id, d)),
-                )
-                .await?;
+                let manifest =
+                    recover_create(backend.as_ref(), &name, &config, request.map(|r| (id, r)))
+                        .await?;
                 return Ok(CreateOutcome {
                     manifest,
                     freshly_created: false,
@@ -385,7 +381,7 @@ pub(crate) async fn reserve_index<B: Backend>(
         }
         retry
             .wait_or_exhaust(
-                if descriptor.is_some() {
+                if request.is_some() {
                     Operation::StartBulkBuild
                 } else {
                     Operation::CreateIndex
@@ -408,7 +404,7 @@ async fn recover_create<B: Backend>(
     backend: &B,
     name: &IndexName,
     config: &IndexConfig,
-    build: Option<(LogicalIndexId, &crate::storage::values::BuildDescriptor)>,
+    build: Option<(LogicalIndexId, crate::storage::values::BuildRequest)>,
 ) -> Result<IndexManifest> {
     let raw = backend.begin_read().await?;
     let mut txn = ReadLogicalTxn::bootstrap(raw);
@@ -435,14 +431,14 @@ async fn recover_create<B: Backend>(
 fn classify_build(
     manifest: IndexManifest,
     config: &IndexConfig,
-    expected: &crate::storage::values::BuildDescriptor,
+    expected: crate::storage::values::BuildRequest,
     stored: Option<PersistentValue>,
 ) -> Result<IndexManifest> {
     match manifest.lifecycle() {
         IndexLifecycle::Active => Err(Error::new(ErrorKind::IndexAlreadyExists)),
         IndexLifecycle::Building => match stored {
             Some(PersistentValue::BuildState(actual))
-                if actual.descriptor() == expected && manifest.config() == config =>
+                if actual.request() == expected && manifest.config() == config =>
             {
                 Ok(manifest)
             }
@@ -639,13 +635,13 @@ fn id_exhausted() -> Error {
     Error::new(ErrorKind::IdExhausted)
 }
 
-/// Reopens durable request metadata; no source file IO runs on the executor.
+/// Reopens durable request metadata; no source I/O runs on the executor.
 pub(crate) async fn open_build<B: Backend>(
     backend: &B,
     options: &OperationOptions,
     name: &IndexName,
     retry: RetryPolicy,
-) -> Result<(IndexManifest, crate::storage::values::BuildDescriptor)> {
+) -> Result<(IndexManifest, crate::storage::values::BuildRequest)> {
     retry_read(options, retry, || async move {
         let mut txn = ReadLogicalTxn::bootstrap(backend.begin_read().await?);
         let entry = match txn
@@ -661,14 +657,14 @@ pub(crate) async fn open_build<B: Backend>(
             IndexLifecycle::Active => return Err(Error::invalid_argument()),
             IndexLifecycle::Building => {}
         }
-        let descriptor = match txn
+        let request = match txn
             .get(LogicalKey::BuildState(entry.logical_index_id()))
             .await?
         {
-            Some(PersistentValue::BuildState(state)) => state.descriptor,
+            Some(PersistentValue::BuildState(state)) => state.request,
             _ => return Err(Error::new(ErrorKind::Corruption)),
         };
-        Ok((manifest, descriptor))
+        Ok((manifest, request))
     })
     .await
 }
@@ -678,7 +674,7 @@ pub(crate) async fn build_status<B: Backend>(
     backend: &B,
     options: &OperationOptions,
     expected: &IndexManifest,
-    descriptor: &crate::storage::values::BuildDescriptor,
+    request: crate::storage::values::BuildRequest,
     retry: RetryPolicy,
 ) -> Result<crate::api::BulkBuildStatus> {
     use crate::api::BulkBuildStatus;
@@ -698,7 +694,7 @@ pub(crate) async fn build_status<B: Backend>(
             IndexLifecycle::Building => {}
         }
         let _state = match txn.get(LogicalKey::BuildState(id)).await? {
-            Some(PersistentValue::BuildState(state)) if &state.descriptor == descriptor => state,
+            Some(PersistentValue::BuildState(state)) if state.request == request => state,
             _ => return Err(Error::new(ErrorKind::Corruption)),
         };
         Ok(BulkBuildStatus::Building)

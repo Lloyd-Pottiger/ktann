@@ -25,17 +25,6 @@ pub(super) fn decode_vector(decoder: &mut Decoder, dimension: usize) -> Result<B
     decoder.canonical_f32s(dimension)
 }
 
-pub(super) fn decode_vector_into(
-    decoder: &mut Decoder,
-    dimension: usize,
-    dst: &mut [f32],
-) -> Result<()> {
-    if dst.len() != dimension {
-        return Err(corrupt());
-    }
-    decoder.canonical_f32s_into(dst)
-}
-
 pub(super) fn validate_vector<B: AsRef<[u8]>>(
     decoder: &mut Decoder<B>,
     dimension: usize,

@@ -28,5 +28,5 @@ differences if naively switched to `f32`.
    quantization, centroid means, `leaf_dispersion`, and `ExactQuery` reranking
    remain strictly in `f64`.
 
-See [Bulk Build](../design/bulk-build.md#3-sharded-pipeline) and
+See [Bulk Build](../design/bulk-build.md#2-sharded-pipeline) and
 [Search](../design/search.md#1-vector-and-distance-semantics).
