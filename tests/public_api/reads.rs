@@ -15,7 +15,7 @@ use ktann::storage::WriteLogicalTxn;
 use ktann::storage::backend::{
     AdmissionBudget, Backend, HardLimits, ReadOps, ReadTxn, ScanLimits, ScanPage, WriteTxn,
 };
-use ktann::storage::keys::{self, KeyRange, TreeKey};
+use ktann::storage::keys::{self, KeyRange};
 use ktann::storage::values::{
     IndexLifecycle, IndexManifest, OpaquePayload, PersistentValue, RecordLocation, ValueCodec,
     VectorRecord,
@@ -70,10 +70,6 @@ fn name(value: &str) -> IndexName {
     IndexName::new(value).expect("valid name")
 }
 
-fn tree_key(bucket: i64) -> TreeKey {
-    TreeKey::encode(&[DataType::I64], &[Value::I64(bucket)]).expect("valid tree key")
-}
-
 async fn seed_record(
     backend: &MemoryBackend,
     manifest: &IndexManifest,
@@ -102,7 +98,7 @@ async fn seed_record(
             id: id.clone(),
         },
         PersistentValue::RecordLocation(RecordLocation::new(
-            tree_key(bucket),
+            ktann::api::TreeId::new(1).expect("valid tree id"),
             PartitionKey::new(1).expect("valid partition key"),
         )),
     )
@@ -364,7 +360,7 @@ async fn reads_use_one_consistent_backend_snapshot() {
             id: id.clone(),
         },
         PersistentValue::RecordLocation(RecordLocation::new(
-            tree_key(7),
+            ktann::api::TreeId::new(1).expect("valid tree id"),
             PartitionKey::new(1).expect("valid partition key"),
         )),
     )
@@ -583,7 +579,7 @@ async fn partial_record_groups_are_corruption() {
             id: Bytes::from_static(b"location-only"),
         },
         PersistentValue::RecordLocation(RecordLocation::new(
-            tree_key(1),
+            ktann::api::TreeId::new(1).expect("valid tree id"),
             PartitionKey::new(1).expect("valid partition key"),
         )),
     )

@@ -4,7 +4,7 @@
 //!
 //! `Runtime`, `Index`, and `BulkBuildJob` handles hold `Arc<RuntimeHandle>`,
 //! retaining `RuntimeInner` (backend, configuration, `PartitionCache`,
-//! optional `FixupMaintenance`, `PartitionKeyPool`, `RootHintCache`, and
+//! optional `FixupMaintenance`, `KeyPool`, `RootHintCache`, and
 //! shutdown state). Maintenance workers hold `Arc<RuntimeInner>` through
 //! `WorkerGuard`; dropping the final public `RuntimeHandle` initiates
 //! shutdown, cancelling maintenance workers so they exit and release
@@ -205,7 +205,7 @@ impl<B: Backend> Runtime<B> {
                     foreground_waiting: Semaphore::new(foreground_limit),
                     fixups,
                     maintenance_cancel,
-                    key_pool: key_pool::PartitionKeyPool::new(),
+                    key_pool: Arc::new(key_pool::KeyPool::new()),
                     root_hints: Arc::new(root_hints::RootHintCache::new()),
                     activity: AtomicUsize::new(0),
                     backend: AsyncRwLock::new(Some(Arc::new(backend))),
@@ -222,6 +222,11 @@ impl<B: Backend> Runtime<B> {
     #[must_use]
     pub fn config(&self) -> &RuntimeConfig {
         &self.handle.inner.config
+    }
+
+    #[cfg(feature = "test-support")]
+    pub(crate) fn inner(&self) -> &Arc<RuntimeInner<B>> {
+        &self.handle.inner
     }
 
     /// Creates one Logical Index and returns a cloneable Active handle.
@@ -480,14 +485,19 @@ impl<B: Backend> OperationContext<B> {
         self.runtime.partition_cache.as_ref()
     }
 
-    /// Borrows the Runtime's advisory `(LogicalIndexId, TreeKey) -> root` hint cache.
+    /// Borrows the Runtime's advisory `(LogicalIndexId, TreeKey) -> (TreeId, root)` hint cache.
     pub(crate) fn root_hints(&self) -> &root_hints::RootHintCache {
         self.runtime.root_hints.as_ref()
     }
 
-    /// Shares the Runtime's advisory `(LogicalIndexId, TreeKey) -> root` hint cache.
+    /// Shares the Runtime's advisory `(LogicalIndexId, TreeKey) -> (TreeId, root)` hint cache.
     pub(crate) fn root_hints_arc(&self) -> Arc<root_hints::RootHintCache> {
         Arc::clone(&self.runtime.root_hints)
+    }
+
+    /// Shares the Runtime's process-local `TreeId` / `PartitionKey` reservation pool.
+    pub(crate) fn key_pool_arc(&self) -> Arc<key_pool::KeyPool> {
+        Arc::clone(&self.runtime.key_pool)
     }
 
     /// Returns the configured per-level beam for foreground write routing.
@@ -779,9 +789,9 @@ pub(crate) struct RuntimeInner<B: Backend> {
     /// Present only when `maintenance_workers > 0`; `None` on read-only runtimes.
     fixups: Option<FixupMaintenance>,
     maintenance_cancel: CancellationToken,
-    /// ADR 0013 process-local index-wide Partition Key reservation pool.
-    key_pool: key_pool::PartitionKeyPool,
-    /// Lightweight advisory `(LogicalIndexId, TreeKey) -> root` hint cache.
+    /// ADR 0013 process-local index-wide `TreeId` / `PartitionKey` reservation pool.
+    key_pool: Arc<key_pool::KeyPool>,
+    /// Lightweight advisory `(LogicalIndexId, TreeKey) -> (TreeId, root)` hint cache.
     root_hints: Arc<root_hints::RootHintCache>,
     /// Lock-free active operation/worker count packed with monotonic lifecycle
     /// phase bits (`PHASE_CLOSING`, `PHASE_RELEASING`, `PHASE_CLOSED`).
@@ -819,14 +829,15 @@ impl<B: Backend> RuntimeInner<B> {
             .await
     }
 
-    /// Updates the advisory root-Partition-Key hint for `(index, tree_key)`.
+    /// Updates the advisory `(TreeId, root)` hint for `(index, tree_key)`.
     pub(crate) fn note_tree_root(
         &self,
         index: LogicalIndexId,
         tree_key: &crate::storage::keys::TreeKey,
+        tree_id: crate::api::TreeId,
         root: crate::api::PartitionKey,
     ) {
-        self.root_hints.note(index, tree_key, root);
+        self.root_hints.note(index, tree_key, tree_id, root);
     }
 
     /// Builds the maintenance step context of this Runtime: its split key
@@ -1144,7 +1155,7 @@ impl<B: Backend> RuntimeInner<B> {
         Ok((admission, backend))
     }
 
-    async fn admit<'a>(
+    pub(crate) async fn admit<'a>(
         self: &'a Arc<Self>,
         operation: Operation,
         options: &OperationOptions,
@@ -1264,7 +1275,7 @@ enum Phase {
 /// transfer both permit and activity ownership to [`OwnedAdmission`] eagerly
 /// for spawned mutating operations (`into_owned`) or lazily via a stack-owned
 /// `OnceLock` slot (`finish_with_promoted`) when blocking offload occurs.
-struct InlineAdmission<'a, B: Backend> {
+pub(crate) struct InlineAdmission<'a, B: Backend> {
     inner: &'a Arc<RuntimeInner<B>>,
     permit: Option<SemaphorePermit<'a>>,
 }

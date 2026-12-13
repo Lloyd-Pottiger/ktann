@@ -22,34 +22,43 @@ Foreground writes execute along a single atomic pipeline across
 2. **Coalesced RTT-1 Manifest check & initial prefetch**: Open a fresh
    `WriteTxn` and coalesce `IndexManifest` with the earliest snapshot reads into
    RTT 1 (`open_validated_write_with_prefetch`): for every distinct routed Tree
-   Key, its hinted root `[Header, LeafCounter]` view, plus `Insert`
-   `VectorRecord` keys and `Upsert`/`Delete` `[VectorRecord, RecordLocation]`
-   keys up to one read chunk. The persisted `Active` `IndexManifest` is always
-   validated via `memcmp` and update-protected first before seeding the
-   remaining prefetched keys into `WriteLogicalTxn`'s read cache (unprotected
-   until the checked paths below protect what their outcome depends on).
+   Key with a warm `RootHintCache` entry (or zero-Tree-Key default
+   `(TreeId(1), PartitionKey(1))`), its hinted root `[Header, LeafCounter]`
+   view; for cold keyed Tree Keys, their `TreeManifest` keys (plus
+   `KeyAllocator` when the Runtime's `KeyPool` has no cached chunk for the
+   index); plus `Insert` `VectorRecord` keys and `Upsert`/`Delete`
+   `[VectorRecord, RecordLocation]` keys up to one read chunk. The persisted
+   `Active` `IndexManifest` is always validated via `memcmp` and
+   update-protected first before seeding the remaining prefetched keys into
+   `WriteLogicalTxn`'s read cache (unprotected until the checked paths below
+   protect what their outcome depends on).
 3. **Hoisted Record/Location checks**: For batches containing upserts or
    deletes, `hoist_record_locations` serves the prefetched `[VectorRecord,
    RecordLocation]` pairs from the transaction-local read cache and establishes
    update protection locally (pure insert batches serve prefetched
    `VectorRecord` existence checks directly from `read_cache`, folding only
    overflow keys beyond one chunk into the post-descent batch). Deletes follow
-   exact stored `RecordLocation` without routing; upserts route via the new Tree
-   Key (and treat a Tree Key or leaf change as an atomic move).
+   exact stored `RecordLocation` (`(TreeId, leaf)`) without routing; upserts
+   route via the new Tree Key (and treat a Tree ID or leaf change as an atomic
+   move).
 4. **Grouped tree descent (`descend_grouped_with_beam`)**: For inserts and
-   upserts, group vectors by distinct Tree Key so each steady-state tree reads
-   only `Header(root_hint)` (using the Runtime's advisory `RootHintCache`,
-   defaulting to `PartitionKey(1)`, skipping `TreeManifest` whenever the read
-   `Header` has `parent_hint == None`) and each visited internal partition once
-   per attempt; on a hint miss (missing header or demoted former root with
-   `parent_hint != None`), descent falls back to reading `TreeManifest` to
-   discover the authoritative root and updates the hint cache. Batches spanning
-   multiple Tree Keys coalesce all initial `Header(root_hint)` reads into one
-   plain `batch_get` (and coalesce missing `TreeManifest` locks into one
-   `warm_for_update` when creating multiple new trees):
-   - Missing Tree Keys lazily create the `TreeManifest` and initial empty level-1
-     root (`tree_manifest::create_tree`); concurrent racers retry on unique
-     insertion conflict.
+   upserts, group vectors by distinct Tree Key so each steady-state tree with a
+   warm `RootHintCache` entry `(TreeId, root_hint)` (or zero-Tree-Key default
+   `(TreeId(1), PartitionKey(1))`) reads only `Header(tree_id, root_hint)`
+   (skipping `TreeManifest` whenever the read `Header` has
+   `parent_hint == None`) and each visited internal partition once per attempt;
+   on a cold miss (keyed tree not yet cached) or hint miss (missing header or
+   demoted former root with `parent_hint != None`), descent reads `TreeManifest`
+   to discover the authoritative `(TreeId, root)` and updates the hint cache
+   only after commit. Batches spanning multiple Tree Keys coalesce all initial
+   root-view / `TreeManifest` reads into one plain `batch_get` (and protect
+   missing `TreeManifest`s from the transaction-local read cache when creating
+   multiple new trees):
+   - Missing Tree Keys lazily create the `TreeManifest`, immutable
+     `TreeReverse`, and initial empty level-1 root (`tree_manifest::create_tree`),
+     allocating a never-reused `TreeId` from the Runtime's pooled `KeyPool` on
+     keyed indexes (or fixed `TreeId(1)` on zero-Tree-Key indexes); concurrent
+     racers retry on unique insertion conflict.
    - Internal bodies load via `visit_internal_bodies` and unified
      `scan_bodies_lockstep` ([ADR 0023](../adr/0023-committed-internal-routing-cache.md)),
      reusing epoch-validated `Arc<InternalBody>` cache entries during
@@ -124,8 +133,9 @@ Foreground writes execute along a single atomic pipeline across
 ## 2. Tree shape
 
 Foreground insertion lazily installs one initial leaf root (`PartitionKey(1)`)
-with its `TreeManifest` (recording `root = PartitionKey(1)`) for each new Tree
-Key. Level `1` is a Leaf Partition; levels `> 1` contain Child Entries.
+with its `TreeManifest` (recording `(tree_id, root = PartitionKey(1))`) and
+immutable `TreeReverse` (`tree_id -> tree_key`) for each new Tree Key. Level
+`1` is a Leaf Partition; levels `> 1` contain Child Entries. Tree IDs and
 Partition Keys are never reused and every partition's level is immutable. An
 ordinary non-root split creates two targets under the existing parent and
 retires the source; a root split allocates a fresh level `L + 1` `Ready` root,
@@ -181,8 +191,8 @@ When `split::advance_observed` observes an over-maximum `Ready` leaf
    transaction's `MutationBuilder` admission is the single budget authority.
 2. **Reserve keys & minimal lock set**: Reserve `(left, right)` for non-root or
    `(new_root, left, right)` for root from the Runtime's ADR 0013 index-wide
-   `PartitionKeyPool` before opening the write transaction (standalone drivers
-   without a Runtime reserve them in a preceding short `PartitionKeyAllocator`
+   `KeyPool` before opening the write transaction (standalone drivers
+   without a Runtime reserve them in a preceding short `KeyAllocator`
    write; unused keys are valid gaps). The write transaction protects only 5
    keys for non-root splits (`Manifest` via `open_validated_write`,
    `Header(L)`, `LeafCounter(L)`, and O(1) `resolve_and_lock_parent` ->
@@ -240,8 +250,8 @@ protocol (`Ready -> DrainingSplit -> completed`):
    closed as `Corruption`.
 2. **Reserve keys & atomically expose (`split_or_expose`)**: Before opening
    the write transaction, reserve never-reused Partition Keys from the Runtime's
-   ADR 0013 index-wide `PartitionKeyPool` (two keys for non-root, three for
-   root; standalone drivers reserve in a preceding short `PartitionKeyAllocator`
+   ADR 0013 index-wide `KeyPool` (two keys for non-root, three for
+   root; standalone drivers reserve in a preceding short `KeyAllocator`
    write). One atomic write transaction protects the structural
    `Header(source)` (revalidating `Ready && entry_count > max` from the
    snapshot count; concurrent membership changes do not abort exposure,

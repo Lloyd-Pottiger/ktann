@@ -17,7 +17,7 @@ scan of every serving key before activation costs as much as the load itself
   its fenced epoch committed. Publication checks the complete set of Unit
   Receipts — disjoint Record-ID intervals and Partition Key spans, tree roots,
   exact item counts, and the membership and tree-closure conservation digests —
-  then atomically initializes the index-wide `PartitionKeyAllocator`, deletes
+  then atomically initializes the index-wide `KeyAllocator`, deletes
   `BuildState`, and flips the Index Manifest to `Active` without re-reading
   serving data. Offline
   [`Index::verify`](0019-fail-closed-and-verify-offline.md) audits persistent

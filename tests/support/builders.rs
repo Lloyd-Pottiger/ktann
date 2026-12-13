@@ -3,7 +3,7 @@
 use bytes::Bytes;
 use ktann::api::{
     DataType, FieldId, FieldSchema, IndexConfig, IndexName, LogicalIndexId, Metric, PartitionKey,
-    Value,
+    TreeId, Value,
 };
 use ktann::storage::backend::Backend;
 use ktann::storage::keys::{LogicalKey, TreeKey};
@@ -52,35 +52,33 @@ pub fn complete_leaf_counters(entries: &mut Vec<(LogicalKey, PersistentValue)>) 
             (
                 LogicalKey::Header {
                     index,
-                    tree_key,
+                    tree_id,
                     partition,
                 },
                 PersistentValue::PartitionHeader(StoredHeader::Leaf(_)),
             ) => {
-                leaves.insert((*index, tree_key.clone(), *partition), ());
+                leaves.insert((*index, *tree_id, *partition), ());
             }
             (
                 LogicalKey::LeafCounter {
                     index,
-                    tree_key,
+                    tree_id,
                     partition,
                 },
                 _,
             ) => {
-                counters.insert((*index, tree_key.clone(), *partition));
+                counters.insert((*index, *tree_id, *partition));
             }
             (
                 LogicalKey::LeafEntry {
                     index,
-                    tree_key,
+                    tree_id,
                     partition,
                     ..
                 },
                 _,
             ) => {
-                *counts
-                    .entry((*index, tree_key.clone(), *partition))
-                    .or_default() += 1;
+                *counts.entry((*index, *tree_id, *partition)).or_default() += 1;
             }
             _ => {}
         }
@@ -90,11 +88,11 @@ pub fn complete_leaf_counters(entries: &mut Vec<(LogicalKey, PersistentValue)>) 
             continue;
         }
         let count = counts.get(&leaf).copied().unwrap_or(0);
-        let (index, tree_key, partition) = leaf;
+        let (index, tree_id, partition) = leaf;
         entries.push((
             LogicalKey::LeafCounter {
                 index,
-                tree_key,
+                tree_id,
                 partition,
             },
             PersistentValue::LeafCounter(ktann::storage::values::LeafCounter::new(count, 0)),
@@ -113,13 +111,13 @@ pub async fn put_seed<T: ktann::storage::backend::WriteTxn>(
     if let (
         LogicalKey::Header {
             index,
-            tree_key,
+            tree_id,
             partition,
         },
         PersistentValue::PartitionHeader(StoredHeader::Internal(_)),
     ) = (&key, &value)
     {
-        let [_, counter_key] = topology::header_keys(*index, tree_key, *partition);
+        let [_, counter_key] = topology::header_keys(*index, *tree_id, *partition);
         txn.delete(counter_key).await.expect("delete leaf counter");
     }
     txn.put(key, value).await.expect("put fixture entry");
@@ -133,6 +131,36 @@ pub fn id(value: u64) -> LogicalIndexId {
 /// A nonzero Partition Key for fixtures.
 pub fn pk(value: u64) -> PartitionKey {
     PartitionKey::new(value).expect("test Partition Key is nonzero")
+}
+
+/// A nonzero Tree ID for fixtures.
+pub fn tid(value: u64) -> TreeId {
+    TreeId::new(value).expect("test Tree ID is nonzero")
+}
+
+/// Reads a committed tree's numeric `TreeId` from its `TreeManifest`, if it
+/// exists.
+pub async fn try_tree_id_of<B: Backend>(
+    backend: &B,
+    manifest: &IndexManifest,
+    key: &TreeKey,
+) -> Option<TreeId> {
+    let mut txn = read_txn(backend, manifest).await;
+    tree_manifest::read_tree_manifest(&mut txn, key)
+        .await
+        .expect("read tree manifest")
+        .map(|tm| tm.tree_id())
+}
+
+/// Reads a committed tree's numeric `TreeId` from its `TreeManifest`.
+pub async fn tree_id_of<B: Backend>(
+    backend: &B,
+    manifest: &IndexManifest,
+    key: &TreeKey,
+) -> TreeId {
+    try_tree_id_of(backend, manifest, key)
+        .await
+        .expect("tree manifest must exist")
 }
 
 /// A one-dimensional L2 index with one I64 field that is also the Tree Key.
@@ -178,18 +206,25 @@ pub async fn read_txn<'b, 'm, B: Backend>(
     ReadLogicalTxn::for_index(raw, manifest)
 }
 
-/// Installs the tree's Tree Manifest and initial leaf root so fixtures can
-/// grow the root shape from a committed empty root.
+/// Installs the tree's Tree Manifest, Tree Reverse, and initial leaf root so
+/// fixtures can grow the root shape from a committed empty root, returning the
+/// allocated `TreeId`.
 pub async fn create_committed_tree(
     backend: &MemoryBackend,
     manifest: &IndexManifest,
     key: &TreeKey,
-) {
+) -> TreeId {
     let mut txn = write_txn(backend, manifest).await;
-    tree_manifest::create_tree(&mut txn, key, &vec![0.0; manifest.config().dimension()])
-        .await
-        .expect("create tree");
+    let creation =
+        tree_manifest::create_tree(&mut txn, key, &vec![0.0; manifest.config().dimension()])
+            .await
+            .expect("create tree");
     txn.commit().await.expect("commit tree");
+    match creation {
+        tree_manifest::TreeCreation::Created(tree_id) => tree_id,
+        tree_manifest::TreeCreation::AlreadyExists(tm) => tm.tree_id(),
+        other => panic!("unexpected TreeCreation {other:?}"),
+    }
 }
 
 /// Seeds the Index ID allocator, Index Name directory, and Manifest rows of

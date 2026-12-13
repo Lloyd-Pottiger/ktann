@@ -400,13 +400,16 @@ async fn open_coalesced_search<'b, 'm, 'f, B: Backend>(
         }
         Some(tree_key) => (tree_key, keys::tree_manifest_key(index, tree_key).into()),
     };
-    let hint_root = root_hints.get(index, tree_key);
-    let keys = vec![
-        handle_manifest.manifest_key(),
-        tree_manifest_key,
-        keys::header_key(index, tree_key, hint_root).into(),
-        keys::leaf_counter_key(index, tree_key, hint_root).into(),
-    ];
+    let hint = root_hints.get(index, tree_key);
+    let keys = match hint {
+        Some((hint_tree_id, hint_root)) => vec![
+            handle_manifest.manifest_key(),
+            tree_manifest_key,
+            keys::header_key(index, hint_tree_id, hint_root).into(),
+            keys::leaf_counter_key(index, hint_tree_id, hint_root).into(),
+        ],
+        None => vec![handle_manifest.manifest_key(), tree_manifest_key],
+    };
     let expected_len = keys.len();
     let values = raw.batch_get(keys).await?;
     if values.len() != expected_len {
@@ -419,16 +422,22 @@ async fn open_coalesced_search<'b, 'm, 'f, B: Backend>(
     let Some(tree_manifest_bytes) = values.next().flatten() else {
         return Ok((txn, TreeKeyEnumeration::empty(), None));
     };
-    let tree_manifest = TreeManifest::decode_raw(tree_manifest_bytes)?;
+    let tree_manifest = TreeManifest::decode_raw_for_index(handle_manifest, tree_manifest_bytes)?;
+    let actual_tree_id = tree_manifest.tree_id();
     let actual_root = tree_manifest.root();
-    let enumeration =
-        TreeKeyEnumeration::from_present_tree(handle_manifest, tree_key, actual_root, filter)?;
+    let enumeration = TreeKeyEnumeration::from_present_tree(
+        handle_manifest,
+        tree_key,
+        actual_tree_id,
+        actual_root,
+        filter,
+    )?;
     if enumeration.trees().is_empty() {
         return Ok((txn, enumeration, None));
     }
 
-    if actual_root != hint_root {
-        root_hints.note(index, tree_key, actual_root);
+    if hint != Some((actual_tree_id, actual_root)) {
+        root_hints.note(index, tree_key, actual_tree_id, actual_root);
         return Ok((txn, enumeration, None));
     }
 

@@ -16,10 +16,9 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 
-use crate::api::{Error, ErrorKind, LogicalIndexId, Result, SearchHit};
+use crate::api::{Error, ErrorKind, LogicalIndexId, Result, SearchHit, TreeId};
 use crate::storage::ReadLogicalTxn;
 use crate::storage::backend::ReadOps;
-use crate::storage::keys::TreeKey;
 use crate::storage::values::ValueCodec;
 
 use super::CoopBudget;
@@ -104,7 +103,7 @@ impl ExactRerankOutcome {
 pub(crate) async fn exact_rerank_validated<T: ReadOps>(
     txn: &mut ReadLogicalTxn<'_, T>,
     cache: &PartitionCache,
-    trees: &[TreeKey],
+    trees: &[TreeId],
     exact_query: ExactQuery<'_>,
     mut candidates: Vec<LeafCandidate>,
     k: usize,
@@ -199,17 +198,13 @@ pub(crate) async fn exact_rerank_validated<T: ReadOps>(
                     // zero-allocation `distance_le_bytes` path and skip all
                     // shard write locks.
                     let ready_to_cache = if !cached.is_empty() {
-                        let (tree_key, ready) = provenance(candidate, trees);
+                        let (tree_id, ready) = provenance(candidate, trees);
                         let id_bytes = candidate.record_id().as_ref();
-                        let entry_bytes = record_entry_bytes(
-                            tree_key.as_bytes().len(),
-                            id_bytes.len(),
-                            dimension,
-                        );
-                        let key = CacheKeyRef::record(index, tree_key, ready.partition, id_bytes);
+                        let entry_bytes = record_entry_bytes(id_bytes.len(), dimension);
+                        let key = CacheKeyRef::record(index, tree_id, ready.partition, id_bytes);
                         cache
                             .should_admit_record(key, entry_bytes, pending_install_bytes)
-                            .then_some((tree_key, ready, entry_bytes))
+                            .then_some((tree_id, ready, entry_bytes))
                     } else {
                         None
                     };
@@ -228,13 +223,13 @@ pub(crate) async fn exact_rerank_validated<T: ReadOps>(
                             }
                         })?;
                     let id = candidate.take_record_id();
-                    if let Some(((tree_key, ready, entry_bytes), vector)) =
+                    if let Some(((tree_id, ready, entry_bytes), vector)) =
                         ready_to_cache.zip(cached_vec)
                     {
                         pending_install_bytes = pending_install_bytes.saturating_add(entry_bytes);
                         to_install.push(CachedRecordInstall {
                             index,
-                            tree_key: tree_key.clone(),
+                            tree_id,
                             partition: ready.partition,
                             // Own the key: candidate IDs share the
                             // per-search arena, which a cache entry must not pin.
@@ -303,9 +298,9 @@ fn kth_ranking(scratch: &mut Vec<f64>, scored: &[(Bytes, f64)], k: usize) -> f64
 
 /// Resolves a candidate's leaf provenance against `trees`. Traversal assigns
 /// every candidate's tree ordinal from this same `trees` slice.
-fn provenance<'a>(candidate: &LeafCandidate, trees: &'a [TreeKey]) -> (&'a TreeKey, LeafRef) {
+fn provenance(candidate: &LeafCandidate, trees: &[TreeId]) -> (TreeId, LeafRef) {
     let leaf = candidate.leaf_ref();
-    (&trees[leaf.tree as usize], leaf)
+    (trees[leaf.tree as usize], leaf)
 }
 
 /// Batch-probes `cache` for every candidate in `batch`, leaving `cached`
@@ -313,16 +308,16 @@ fn provenance<'a>(candidate: &LeafCandidate, trees: &'a [TreeKey]) -> (&'a TreeK
 fn probe_batch_cache(
     cache: &PartitionCache,
     index: LogicalIndexId,
-    trees: &[TreeKey],
+    trees: &[TreeId],
     batch: &[LeafCandidate],
     cached: &mut Vec<Option<Arc<[f32]>>>,
 ) {
     let lookup_reqs: Vec<_> = batch
         .iter()
         .map(|candidate| {
-            let (tree_key, leaf) = provenance(candidate, trees);
+            let (tree_id, leaf) = provenance(candidate, trees);
             (
-                tree_key,
+                tree_id,
                 leaf.partition,
                 candidate.record_id().as_ref(),
                 leaf.epoch,
@@ -350,11 +345,12 @@ mod tests {
     use bytes::Bytes;
 
     use crate::api::{
-        DataType, ErrorKind, FieldId, FieldSchema, IndexConfig, Metric, PartitionKey, Result, Value,
+        DataType, ErrorKind, FieldId, FieldSchema, IndexConfig, Metric, PartitionKey, Result,
+        TreeId, Value,
     };
     use crate::storage::ReadLogicalTxn;
-    use crate::storage::keys::{self, TreeKey};
-    use crate::storage::test_support::MockReadTxn;
+    use crate::storage::keys;
+    use crate::storage::test_support::{MockReadTxn, tid};
     use crate::storage::values::{
         IndexManifest, PersistentValue, RecordLocation, ValueCodec, VectorRecord,
     };
@@ -436,8 +432,8 @@ mod tests {
             .collect()
     }
 
-    fn tree_key(bucket: i64) -> TreeKey {
-        crate::storage::test_support::i64_tree_key(bucket)
+    fn tree_id(bucket: i64) -> TreeId {
+        tid(u64::try_from(bucket + 1).expect("positive bucket"))
     }
 
     fn leaf(value: u64) -> PartitionKey {
@@ -477,7 +473,7 @@ mod tests {
         let key = keys::location_key(manifest.logical_index_id(), &id).expect("location key");
         let value = ValueCodec::for_index(manifest)
             .encode(&PersistentValue::RecordLocation(RecordLocation::new(
-                tree_key(record.bucket),
+                tree_id(record.bucket),
                 self::leaf(leaf),
             )))
             .expect("encode location");
@@ -846,7 +842,7 @@ mod tests {
     #[tokio::test]
     async fn warm_leaf_ref_rerank_skips_kv_reads_and_is_bit_identical_across_metrics() {
         let records = fixture_records(24);
-        let trees = [tree_key(0)];
+        let trees = [tree_id(0)];
         for metric in [Metric::L2, Metric::InnerProduct, Metric::Cosine] {
             let manifest = manifest(metric);
             let data = record_data(&manifest, &records);
@@ -905,7 +901,7 @@ mod tests {
     async fn partial_warmth_epoch_invalidation_and_historical_snapshots_stay_consistent() {
         let mut records_v1 = fixture_records(12);
         let manifest = manifest(Metric::L2);
-        let trees = [tree_key(0)];
+        let trees = [tree_id(0)];
         let cache = PartitionCache::new(1 << 20);
         let kernel = MetricKernel::new(DIMENSION, Metric::L2).expect("valid kernel");
         let mut coop = CoopBudget::new();
@@ -1015,7 +1011,7 @@ mod tests {
     async fn corrupt_and_zero_capacity_never_cache_records() {
         let records = fixture_records(4);
         let manifest = manifest(Metric::L2);
-        let trees = [tree_key(0)];
+        let trees = [tree_id(0)];
         let kernel = MetricKernel::new(DIMENSION, Metric::L2).expect("valid kernel");
         let mut coop = CoopBudget::new();
 
@@ -1044,8 +1040,8 @@ mod tests {
                 .lookup_record_batch(
                     manifest.logical_index_id(),
                     &[
-                        (&trees[0], leaf(1), b"r00", 5),
-                        (&trees[0], leaf(1), b"r01", 5),
+                        (trees[0], leaf(1), b"r00", 5),
+                        (trees[0], leaf(1), b"r01", 5),
                     ],
                 )
                 .into_iter()

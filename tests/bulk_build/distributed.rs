@@ -105,7 +105,7 @@ impl Cluster {
                     key,
                     LogicalKey::Manifest(_)
                         | LogicalKey::BuildState(_)
-                        | LogicalKey::PartitionKeyAllocator(_)
+                        | LogicalKey::KeyAllocator(_)
                 ) {
                     out.push((item.key().clone(), item.value().clone()));
                 }

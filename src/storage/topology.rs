@@ -49,9 +49,9 @@ pub use transitions::{
     merge_or_begin, split_or_expose,
 };
 
-use crate::api::{Error, ErrorKind, LogicalIndexId, PartitionKey, Result};
+use crate::api::{Error, ErrorKind, LogicalIndexId, PartitionKey, Result, TreeId};
 use crate::storage::backend::WriteTxn;
-use crate::storage::keys::{LogicalKey, TreeKey};
+use crate::storage::keys::LogicalKey;
 use crate::storage::values::{
     CHILD_DELTA_WINDOW, ChildDelta, LeafCounterDelta, PartitionHeader, PersistentValue,
     expect_leaf_counter, expect_stored_header,
@@ -75,18 +75,18 @@ pub enum Fence {
 /// The `Header` and `LeafCounter` keys of one partition, in key order.
 pub fn header_keys(
     index: LogicalIndexId,
-    tree_key: &TreeKey,
+    tree_id: TreeId,
     partition: PartitionKey,
 ) -> [LogicalKey; 2] {
     [
         LogicalKey::Header {
             index,
-            tree_key: tree_key.clone(),
+            tree_id,
             partition,
         },
         LogicalKey::LeafCounter {
             index,
-            tree_key: tree_key.clone(),
+            tree_id,
             partition,
         },
     ]
@@ -95,12 +95,12 @@ pub fn header_keys(
 /// The `LeafCounter` key of one leaf.
 pub(crate) fn leaf_counter_key(
     index: LogicalIndexId,
-    tree_key: &TreeKey,
+    tree_id: TreeId,
     partition: PartitionKey,
 ) -> LogicalKey {
     LogicalKey::LeafCounter {
         index,
-        tree_key: tree_key.clone(),
+        tree_id,
         partition,
     }
 }
@@ -110,11 +110,11 @@ pub(crate) fn leaf_counter_key(
 #[cfg(any(test, feature = "test-support"))]
 pub fn header_entries(
     index: LogicalIndexId,
-    tree_key: &TreeKey,
+    tree_id: TreeId,
     partition: PartitionKey,
     header: PartitionHeader,
 ) -> Vec<(LogicalKey, PersistentValue)> {
-    let [header_key, counter_key] = header_keys(index, tree_key, partition);
+    let [header_key, counter_key] = header_keys(index, tree_id, partition);
     let (stored, counter) = header.into_stored();
     let mut entries = vec![(header_key, PersistentValue::PartitionHeader(stored))];
     if let Some(counter) = counter {
@@ -145,11 +145,11 @@ pub fn compose_header(
 pub(crate) async fn read_header_opt<R: LogicalReader>(
     reader: &mut R,
     index: LogicalIndexId,
-    tree_key: &TreeKey,
+    tree_id: TreeId,
     partition: PartitionKey,
 ) -> Result<Option<PartitionHeader>> {
     let mut values = reader
-        .batch_get(header_keys(index, tree_key, partition).into())
+        .batch_get(header_keys(index, tree_id, partition).into())
         .await?
         .into_iter();
     let (Some(header), Some(counter)) = (values.next(), values.next()) else {
@@ -163,13 +163,13 @@ pub(crate) async fn read_header_opt<R: LogicalReader>(
 pub(crate) async fn read_headers<R: LogicalReader>(
     reader: &mut R,
     index: LogicalIndexId,
-    tree_key: &TreeKey,
+    tree_id: TreeId,
     partitions: &[PartitionKey],
 ) -> Result<Vec<Option<PartitionHeader>>> {
     read_views(
         reader,
         index,
-        partitions.iter().map(|&partition| (tree_key, partition)),
+        partitions.iter().map(|&partition| (tree_id, partition)),
     )
     .await
 }
@@ -177,14 +177,14 @@ pub(crate) async fn read_headers<R: LogicalReader>(
 /// Reads the complete [`PartitionHeader`] views of `(tree, partition)` pairs
 /// across any trees from `reader` in one batch (each `Header` with its
 /// `LeafCounter`), `None` for absent partitions.
-pub(crate) async fn read_views<'k, R: LogicalReader>(
+pub(crate) async fn read_views<R: LogicalReader>(
     reader: &mut R,
     index: LogicalIndexId,
-    partitions: impl IntoIterator<Item = (&'k TreeKey, PartitionKey)>,
+    partitions: impl IntoIterator<Item = (TreeId, PartitionKey)>,
 ) -> Result<Vec<Option<PartitionHeader>>> {
     let keys: Vec<LogicalKey> = partitions
         .into_iter()
-        .flat_map(|(tree_key, partition)| header_keys(index, tree_key, partition))
+        .flat_map(|(tree_id, partition)| header_keys(index, tree_id, partition))
         .collect();
     let expected = keys.len() / 2;
     let values = reader.batch_get(keys).await?;
@@ -204,10 +204,10 @@ pub(crate) async fn read_views<'k, R: LogicalReader>(
 pub(crate) async fn read_header<R: LogicalReader>(
     reader: &mut R,
     index: LogicalIndexId,
-    tree_key: &TreeKey,
+    tree_id: TreeId,
     partition: PartitionKey,
 ) -> Result<PartitionHeader> {
-    read_header_opt(reader, index, tree_key, partition)
+    read_header_opt(reader, index, tree_id, partition)
         .await?
         .ok_or_else(corrupt)
 }
@@ -218,11 +218,11 @@ pub(crate) async fn read_header<R: LogicalReader>(
 pub async fn header_for_update<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
     index: LogicalIndexId,
-    tree_key: &TreeKey,
+    tree_id: TreeId,
     partition: PartitionKey,
     fence: Fence,
 ) -> Result<Option<PartitionHeader>> {
-    let [header_key, counter_key] = header_keys(index, tree_key, partition);
+    let [header_key, counter_key] = header_keys(index, tree_id, partition);
     let mut values = txn
         .batch_get(vec![header_key.clone(), counter_key.clone()])
         .await?
@@ -245,12 +245,12 @@ pub async fn header_for_update<T: WriteTxn>(
 pub(crate) fn stage_created_header(
     mutations: &mut MutationBuilder<'_>,
     index: LogicalIndexId,
-    tree_key: &TreeKey,
+    tree_id: TreeId,
     partition: PartitionKey,
     header: PartitionHeader,
 ) -> Result<()> {
     let (stored, counter) = header.into_stored();
-    let [header_key, counter_key] = header_keys(index, tree_key, partition);
+    let [header_key, counter_key] = header_keys(index, tree_id, partition);
     mutations.put(header_key, PersistentValue::PartitionHeader(stored))?;
     if let Some(counter) = counter {
         mutations.put(counter_key, PersistentValue::LeafCounter(counter))?;
@@ -266,7 +266,7 @@ pub(crate) fn stage_created_header(
 pub(crate) fn stage_header(
     mutations: &mut MutationBuilder<'_>,
     index: LogicalIndexId,
-    tree_key: &TreeKey,
+    tree_id: TreeId,
     partition: PartitionKey,
     header: PartitionHeader,
 ) -> Result<()> {
@@ -274,7 +274,7 @@ pub(crate) fn stage_header(
     mutations.put(
         LogicalKey::Header {
             index,
-            tree_key: tree_key.clone(),
+            tree_id,
             partition,
         },
         PersistentValue::PartitionHeader(stored),
@@ -291,11 +291,11 @@ pub(crate) fn stage_header(
 pub(crate) fn stage_leaf_delta(
     mutations: &mut MutationBuilder<'_>,
     index: LogicalIndexId,
-    tree_key: &TreeKey,
+    tree_id: TreeId,
     partition: PartitionKey,
     delta: LeafCounterDelta,
 ) -> Result<()> {
-    mutations.add_leaf_counter(leaf_counter_key(index, tree_key, partition), delta)
+    mutations.add_leaf_counter(leaf_counter_key(index, tree_id, partition), delta)
 }
 
 /// Stages one commutative membership change of a leaf's `LeafCounter`
@@ -311,16 +311,16 @@ pub(crate) fn stage_leaf_delta(
 pub(crate) fn stage_marked_leaf_delta(
     mutations: &mut MutationBuilder<'_>,
     index: LogicalIndexId,
-    tree_key: &TreeKey,
+    tree_id: TreeId,
     partition: PartitionKey,
     delta: LeafCounterDelta,
 ) -> Result<()> {
     if delta.is_empty() {
         return Ok(());
     }
-    stage_leaf_delta(mutations, index, tree_key, partition, delta)?;
+    stage_leaf_delta(mutations, index, tree_id, partition, delta)?;
     if delta.changes_count() {
-        crate::storage::maintenance_hints::stage_put(mutations, index, tree_key, partition)?;
+        crate::storage::maintenance_hints::stage_put(mutations, index, tree_id, partition)?;
     }
     Ok(())
 }
@@ -331,7 +331,7 @@ pub(crate) fn stage_marked_leaf_delta(
 pub(super) fn stage_child_delta(
     mutations: &mut MutationBuilder<'_>,
     index: LogicalIndexId,
-    tree_key: &TreeKey,
+    tree_id: TreeId,
     partition: PartitionKey,
     epoch: u64,
     added: Vec<PartitionKey>,
@@ -341,7 +341,7 @@ pub(super) fn stage_child_delta(
     mutations.put(
         LogicalKey::ChildDelta {
             index,
-            tree_key: tree_key.clone(),
+            tree_id,
             partition,
             epoch,
         },
@@ -352,7 +352,7 @@ pub(super) fn stage_child_delta(
     {
         mutations.delete(LogicalKey::ChildDelta {
             index,
-            tree_key: tree_key.clone(),
+            tree_id,
             partition,
             epoch: expired,
         })?;

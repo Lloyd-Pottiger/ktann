@@ -3,7 +3,7 @@
 use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
-use ktann::api::{DataType, ErrorKind, PartitionKey, Result};
+use ktann::api::{DataType, ErrorKind, PartitionKey, Result, TreeId};
 use ktann::maintenance::routing::{
     route_leaf, route_leaf_for_write, route_leaf_for_write_with_beam,
 };
@@ -20,23 +20,23 @@ use ktann::storage::{ReadLogicalTxn, WriteLogicalTxn, tree_manifest};
 
 use crate::support::MemoryBackend;
 use crate::support::builders::{
-    complete_leaf_counters, create_committed_tree, id, manifest, pk, put_seed, read_txn, tree_key,
-    write_txn,
+    complete_leaf_counters, create_committed_tree, id, manifest, pk, put_seed, read_txn,
+    tree_id_of, tree_key, write_txn,
 };
 use crate::support::topology_probe::header_of;
 
-fn header_key_at(tree_key: &TreeKey, partition: PartitionKey) -> LogicalKey {
+fn header_key_at(tree_id: TreeId, partition: PartitionKey) -> LogicalKey {
     LogicalKey::Header {
         index: id(7),
-        tree_key: tree_key.clone(),
+        tree_id,
         partition,
     }
 }
 
-fn edge_key_at(tree_key: &TreeKey, parent: PartitionKey, child: PartitionKey) -> LogicalKey {
+fn edge_key_at(tree_id: TreeId, parent: PartitionKey, child: PartitionKey) -> LogicalKey {
     LogicalKey::ChildEntry {
         index: id(7),
-        tree_key: tree_key.clone(),
+        tree_id,
         partition: parent,
         child,
     }
@@ -81,20 +81,25 @@ async fn write_topology(
 
 /// Seeds the grown root shape: root PK 1 at level 2 with leaf children PK 2
 /// (centroid 0.0) and PK 3 (centroid 10.0).
-async fn seed_grown_root(backend: &MemoryBackend, manifest: &IndexManifest, key: &TreeKey) {
-    create_committed_tree(backend, manifest, key).await;
+async fn seed_grown_root(
+    backend: &MemoryBackend,
+    manifest: &IndexManifest,
+    key: &TreeKey,
+) -> TreeId {
+    let tid = create_committed_tree(backend, manifest, key).await;
     write_topology(
         backend,
         manifest,
         vec![
-            (header_key_at(key, pk(1)), header(pk(1), 2, 2)),
-            (header_key_at(key, pk(2)), header(pk(2), 1, 0)),
-            (header_key_at(key, pk(3)), header(pk(3), 1, 0)),
-            (edge_key_at(key, pk(1), pk(2)), edge(0.0)),
-            (edge_key_at(key, pk(1), pk(3)), edge(10.0)),
+            (header_key_at(tid, pk(1)), header(pk(1), 2, 2)),
+            (header_key_at(tid, pk(2)), header(pk(2), 1, 0)),
+            (header_key_at(tid, pk(3)), header(pk(3), 1, 0)),
+            (edge_key_at(tid, pk(1), pk(2)), edge(0.0)),
+            (edge_key_at(tid, pk(1), pk(3)), edge(10.0)),
         ],
     )
     .await;
+    tid
 }
 
 /// Replaces the grown root shape with the result of a root split: the root
@@ -104,27 +109,27 @@ async fn seed_grown_root(backend: &MemoryBackend, manifest: &IndexManifest, key:
 async fn move_edge_under_new_parent(
     backend: &MemoryBackend,
     manifest: &IndexManifest,
-    key: &TreeKey,
+    tid: TreeId,
 ) {
     let mut txn = write_txn(backend, manifest).await;
-    txn.delete(edge_key_at(key, pk(1), pk(2)))
+    txn.delete(edge_key_at(tid, pk(1), pk(2)))
         .await
         .expect("delete moved edge");
-    txn.delete(edge_key_at(key, pk(1), pk(3)))
+    txn.delete(edge_key_at(tid, pk(1), pk(3)))
         .await
         .expect("delete sibling edge");
     let mut entries = vec![
-        (header_key_at(key, pk(1)), header(pk(1), 3, 2)),
-        (header_key_at(key, pk(4)), header(pk(4), 2, 2)),
-        (header_key_at(key, pk(6)), header(pk(6), 2, 2)),
-        (header_key_at(key, pk(5)), header(pk(5), 1, 0)),
-        (header_key_at(key, pk(7)), header(pk(7), 1, 0)),
-        (edge_key_at(key, pk(1), pk(4)), edge(1.0)),
-        (edge_key_at(key, pk(1), pk(6)), edge(10.0)),
-        (edge_key_at(key, pk(4), pk(2)), edge(0.0)),
-        (edge_key_at(key, pk(4), pk(5)), edge(2.0)),
-        (edge_key_at(key, pk(6), pk(3)), edge(10.0)),
-        (edge_key_at(key, pk(6), pk(7)), edge(12.0)),
+        (header_key_at(tid, pk(1)), header(pk(1), 3, 2)),
+        (header_key_at(tid, pk(4)), header(pk(4), 2, 2)),
+        (header_key_at(tid, pk(6)), header(pk(6), 2, 2)),
+        (header_key_at(tid, pk(5)), header(pk(5), 1, 0)),
+        (header_key_at(tid, pk(7)), header(pk(7), 1, 0)),
+        (edge_key_at(tid, pk(1), pk(4)), edge(1.0)),
+        (edge_key_at(tid, pk(1), pk(6)), edge(10.0)),
+        (edge_key_at(tid, pk(4), pk(2)), edge(0.0)),
+        (edge_key_at(tid, pk(4), pk(5)), edge(2.0)),
+        (edge_key_at(tid, pk(6), pk(3)), edge(10.0)),
+        (edge_key_at(tid, pk(6), pk(7)), edge(12.0)),
     ];
     crate::support::topology_probe::populate_internal_digests(&mut entries);
     complete_leaf_counters(&mut entries);
@@ -281,24 +286,24 @@ async fn write_beam_keeps_a_second_internal_path_in_play() {
     let backend = MemoryBackend::new();
     let manifest = manifest();
     let key = tree_key(1);
-    create_committed_tree(&backend, &manifest, &key).await;
+    let tid = create_committed_tree(&backend, &manifest, &key).await;
     write_topology(
         &backend,
         &manifest,
         vec![
-            (header_key_at(&key, pk(1)), header(pk(1), 3, 2)),
-            (header_key_at(&key, pk(4)), header(pk(4), 2, 2)),
-            (header_key_at(&key, pk(6)), header(pk(6), 2, 2)),
-            (header_key_at(&key, pk(2)), header(pk(2), 1, 0)),
-            (header_key_at(&key, pk(3)), header(pk(3), 1, 0)),
-            (header_key_at(&key, pk(7)), header(pk(7), 1, 0)),
-            (header_key_at(&key, pk(8)), header(pk(8), 1, 0)),
-            (edge_key_at(&key, pk(1), pk(4)), edge(0.0)),
-            (edge_key_at(&key, pk(1), pk(6)), edge(100.0)),
-            (edge_key_at(&key, pk(4), pk(2)), edge(0.0)),
-            (edge_key_at(&key, pk(4), pk(3)), edge(100.0)),
-            (edge_key_at(&key, pk(6), pk(7)), edge(10.0)),
-            (edge_key_at(&key, pk(6), pk(8)), edge(11.0)),
+            (header_key_at(tid, pk(1)), header(pk(1), 3, 2)),
+            (header_key_at(tid, pk(4)), header(pk(4), 2, 2)),
+            (header_key_at(tid, pk(6)), header(pk(6), 2, 2)),
+            (header_key_at(tid, pk(2)), header(pk(2), 1, 0)),
+            (header_key_at(tid, pk(3)), header(pk(3), 1, 0)),
+            (header_key_at(tid, pk(7)), header(pk(7), 1, 0)),
+            (header_key_at(tid, pk(8)), header(pk(8), 1, 0)),
+            (edge_key_at(tid, pk(1), pk(4)), edge(0.0)),
+            (edge_key_at(tid, pk(1), pk(6)), edge(100.0)),
+            (edge_key_at(tid, pk(4), pk(2)), edge(0.0)),
+            (edge_key_at(tid, pk(4), pk(3)), edge(100.0)),
+            (edge_key_at(tid, pk(6), pk(7)), edge(10.0)),
+            (edge_key_at(tid, pk(6), pk(8)), edge(11.0)),
         ],
     )
     .await;
@@ -327,25 +332,25 @@ async fn write_beam_is_global_across_parents_at_each_level() {
     let backend = MemoryBackend::new();
     let manifest = manifest();
     let key = tree_key(1);
-    create_committed_tree(&backend, &manifest, &key).await;
+    let tid = create_committed_tree(&backend, &manifest, &key).await;
 
     let mut values = vec![
-        (header_key_at(&key, pk(1)), header(pk(1), 4, 3)),
-        (header_key_at(&key, pk(2)), header(pk(2), 3, 4)),
-        (header_key_at(&key, pk(3)), header(pk(3), 3, 4)),
-        (header_key_at(&key, pk(4)), header(pk(4), 3, 1)),
-        (edge_key_at(&key, pk(1), pk(2)), edge(0.0)),
-        (edge_key_at(&key, pk(1), pk(3)), edge(100.0)),
-        (edge_key_at(&key, pk(1), pk(4)), edge(200.0)),
+        (header_key_at(tid, pk(1)), header(pk(1), 4, 3)),
+        (header_key_at(tid, pk(2)), header(pk(2), 3, 4)),
+        (header_key_at(tid, pk(3)), header(pk(3), 3, 4)),
+        (header_key_at(tid, pk(4)), header(pk(4), 3, 1)),
+        (edge_key_at(tid, pk(1), pk(2)), edge(0.0)),
+        (edge_key_at(tid, pk(1), pk(3)), edge(100.0)),
+        (edge_key_at(tid, pk(1), pk(4)), edge(200.0)),
     ];
     for (parent, children, leaf_start, centroid) in [
         (pk(2), [pk(10), pk(11), pk(12), pk(13)], 30_u64, 9.0_f32),
         (pk(3), [pk(20), pk(21), pk(22), pk(23)], 34_u64, 20.0_f32),
     ] {
         for (offset, child) in children.into_iter().enumerate() {
-            values.push((header_key_at(&key, child), header(child, 2, 1)));
+            values.push((header_key_at(tid, child), header(child, 2, 1)));
             values.push((
-                edge_key_at(&key, parent, child),
+                edge_key_at(tid, parent, child),
                 edge(if parent == pk(2) {
                     100.0 + offset as f32
                 } else {
@@ -353,16 +358,16 @@ async fn write_beam_is_global_across_parents_at_each_level() {
                 }),
             ));
             let leaf = pk(leaf_start + offset as u64);
-            values.push((header_key_at(&key, leaf), header(leaf, 1, 0)));
-            values.push((edge_key_at(&key, child, leaf), edge(centroid)));
+            values.push((header_key_at(tid, leaf), header(leaf, 1, 0)));
+            values.push((edge_key_at(tid, child, leaf), edge(centroid)));
         }
     }
     // Third root branch hides an exact-match leaf behind a capped-out L3 parent.
     values.extend([
-        (header_key_at(&key, pk(29)), header(pk(29), 2, 1)),
-        (edge_key_at(&key, pk(4), pk(29)), edge(9.0)),
-        (header_key_at(&key, pk(39)), header(pk(39), 1, 0)),
-        (edge_key_at(&key, pk(29), pk(39)), edge(9.0)),
+        (header_key_at(tid, pk(29)), header(pk(29), 2, 1)),
+        (edge_key_at(tid, pk(4), pk(29)), edge(9.0)),
+        (header_key_at(tid, pk(39)), header(pk(39), 1, 0)),
+        (edge_key_at(tid, pk(29), pk(39)), edge(9.0)),
     ]);
     write_topology(&backend, &manifest, values).await;
 
@@ -395,12 +400,12 @@ async fn split_family_distance_reuse_explores_distinct_beam_candidates() {
     let backend = MemoryBackend::new();
     let manifest = manifest();
     let key = tree_key(1);
-    create_committed_tree(&backend, &manifest, &key).await;
+    let tid = create_committed_tree(&backend, &manifest, &key).await;
     let mut values = vec![
-        (header_key_at(&key, pk(1)), header(pk(1), 4, 3)),
-        (edge_key_at(&key, pk(1), pk(2)), edge(0.0)),
-        (edge_key_at(&key, pk(1), pk(3)), edge(1.0)),
-        (edge_key_at(&key, pk(1), pk(8)), edge(2.0)),
+        (header_key_at(tid, pk(1)), header(pk(1), 4, 3)),
+        (edge_key_at(tid, pk(1), pk(2)), edge(0.0)),
+        (edge_key_at(tid, pk(1), pk(3)), edge(1.0)),
+        (edge_key_at(tid, pk(1), pk(8)), edge(2.0)),
     ];
     for (partition, count, state) in [
         (
@@ -415,7 +420,7 @@ async fn split_family_distance_reuse_explores_distinct_beam_candidates() {
         (8, 0, PartitionTransition::ReceivingSplit { source: pk(2) }),
     ] {
         values.push((
-            header_key_at(&key, pk(partition)),
+            header_key_at(tid, pk(partition)),
             header_with(pk(partition), 3, count, state),
         ));
     }
@@ -425,10 +430,10 @@ async fn split_family_distance_reuse_explores_distinct_beam_candidates() {
         (3, 6, 12, 1.0, 0.0),
     ] {
         values.extend([
-            (edge_key_at(&key, pk(parent), pk(child)), edge(centroid)),
-            (header_key_at(&key, pk(child)), header(pk(child), 2, 1)),
-            (edge_key_at(&key, pk(child), pk(leaf)), edge(leaf_centroid)),
-            (header_key_at(&key, pk(leaf)), header(pk(leaf), 1, 0)),
+            (edge_key_at(tid, pk(parent), pk(child)), edge(centroid)),
+            (header_key_at(tid, pk(child)), header(pk(child), 2, 1)),
+            (edge_key_at(tid, pk(child), pk(leaf)), edge(leaf_centroid)),
+            (header_key_at(tid, pk(leaf)), header(pk(leaf), 1, 0)),
         ]);
     }
     write_topology(&backend, &manifest, values).await;
@@ -450,19 +455,19 @@ async fn write_beam_rejects_duplicate_incoming_child_references() {
     let backend = MemoryBackend::new();
     let manifest = manifest();
     let key = tree_key(1);
-    create_committed_tree(&backend, &manifest, &key).await;
+    let tid = create_committed_tree(&backend, &manifest, &key).await;
     write_topology(
         &backend,
         &manifest,
         vec![
-            (header_key_at(&key, pk(1)), header(pk(1), 3, 2)),
-            (header_key_at(&key, pk(2)), header(pk(2), 2, 1)),
-            (header_key_at(&key, pk(3)), header(pk(3), 2, 1)),
-            (header_key_at(&key, pk(4)), header(pk(4), 1, 0)),
-            (edge_key_at(&key, pk(1), pk(2)), edge(0.0)),
-            (edge_key_at(&key, pk(1), pk(3)), edge(10.0)),
-            (edge_key_at(&key, pk(2), pk(4)), edge(0.0)),
-            (edge_key_at(&key, pk(3), pk(4)), edge(10.0)),
+            (header_key_at(tid, pk(1)), header(pk(1), 3, 2)),
+            (header_key_at(tid, pk(2)), header(pk(2), 2, 1)),
+            (header_key_at(tid, pk(3)), header(pk(3), 2, 1)),
+            (header_key_at(tid, pk(4)), header(pk(4), 1, 0)),
+            (edge_key_at(tid, pk(1), pk(2)), edge(0.0)),
+            (edge_key_at(tid, pk(1), pk(3)), edge(10.0)),
+            (edge_key_at(tid, pk(2), pk(4)), edge(0.0)),
+            (edge_key_at(tid, pk(3), pk(4)), edge(10.0)),
         ],
     )
     .await;
@@ -480,24 +485,24 @@ async fn descent_decrements_levels_through_ordinary_internal_partitions() {
     let backend = MemoryBackend::new();
     let manifest = manifest();
     let key = tree_key(1);
-    create_committed_tree(&backend, &manifest, &key).await;
+    let tid = create_committed_tree(&backend, &manifest, &key).await;
     write_topology(
         &backend,
         &manifest,
         vec![
-            (header_key_at(&key, pk(1)), header(pk(1), 3, 2)),
-            (header_key_at(&key, pk(2)), header(pk(2), 2, 2)),
-            (header_key_at(&key, pk(3)), header(pk(3), 2, 2)),
-            (header_key_at(&key, pk(4)), header(pk(4), 1, 0)),
-            (header_key_at(&key, pk(5)), header(pk(5), 1, 0)),
-            (header_key_at(&key, pk(6)), header(pk(6), 1, 0)),
-            (header_key_at(&key, pk(7)), header(pk(7), 1, 0)),
-            (edge_key_at(&key, pk(1), pk(2)), edge(0.0)),
-            (edge_key_at(&key, pk(1), pk(3)), edge(10.0)),
-            (edge_key_at(&key, pk(2), pk(4)), edge(0.0)),
-            (edge_key_at(&key, pk(2), pk(5)), edge(4.0)),
-            (edge_key_at(&key, pk(3), pk(6)), edge(8.0)),
-            (edge_key_at(&key, pk(3), pk(7)), edge(12.0)),
+            (header_key_at(tid, pk(1)), header(pk(1), 3, 2)),
+            (header_key_at(tid, pk(2)), header(pk(2), 2, 2)),
+            (header_key_at(tid, pk(3)), header(pk(3), 2, 2)),
+            (header_key_at(tid, pk(4)), header(pk(4), 1, 0)),
+            (header_key_at(tid, pk(5)), header(pk(5), 1, 0)),
+            (header_key_at(tid, pk(6)), header(pk(6), 1, 0)),
+            (header_key_at(tid, pk(7)), header(pk(7), 1, 0)),
+            (edge_key_at(tid, pk(1), pk(2)), edge(0.0)),
+            (edge_key_at(tid, pk(1), pk(3)), edge(10.0)),
+            (edge_key_at(tid, pk(2), pk(4)), edge(0.0)),
+            (edge_key_at(tid, pk(2), pk(5)), edge(4.0)),
+            (edge_key_at(tid, pk(3), pk(6)), edge(8.0)),
+            (edge_key_at(tid, pk(3), pk(7)), edge(12.0)),
         ],
     )
     .await;
@@ -520,7 +525,7 @@ async fn a_concurrent_edge_move_does_not_abort_a_routed_write() {
     let backend = MemoryBackend::new();
     let manifest = manifest();
     let key = tree_key(1);
-    seed_grown_root(&backend, &manifest, &key).await;
+    let tid = seed_grown_root(&backend, &manifest, &key).await;
 
     // One attempt routes and update-protects only the leaf Header.
     let mut attempt = write_txn(&backend, &manifest).await;
@@ -531,7 +536,7 @@ async fn a_concurrent_edge_move_does_not_abort_a_routed_write() {
 
     // An ancestor split moves the leaf's incoming edge under a new parent
     // without touching the leaf, which stays reachable.
-    move_edge_under_new_parent(&backend, &manifest, &key).await;
+    move_edge_under_new_parent(&backend, &manifest, tid).await;
     attempt.commit().await.expect("edge move does not conflict");
 
     let fresh = route_leaf(&mut read_txn(&backend, &manifest).await, &key, &[1.0])
@@ -546,7 +551,7 @@ async fn a_concurrent_leaf_header_change_conflicts() {
     let backend = MemoryBackend::new();
     let manifest = manifest();
     let key = tree_key(1);
-    seed_grown_root(&backend, &manifest, &key).await;
+    let tid = seed_grown_root(&backend, &manifest, &key).await;
 
     let mut attempt = write_txn(&backend, &manifest).await;
     route_leaf_for_write(&mut attempt, &key, &[1.0])
@@ -558,7 +563,7 @@ async fn a_concurrent_leaf_header_change_conflicts() {
     let mut concurrent = write_txn(&backend, &manifest).await;
     concurrent
         .put(
-            header_key_at(&key, pk(2)),
+            header_key_at(tid, pk(2)),
             PersistentValue::PartitionHeader(StoredHeader::from(
                 PartitionHeader::new(1, 1, 1, Some(pk(1)), PartitionTransition::Ready)
                     .expect("header"),
@@ -587,8 +592,9 @@ async fn a_missing_root_header_is_corruption() {
     }
 
     // Remove the root Header through the raw seam.
+    let tid = tree_id_of(&backend, &manifest, &key).await;
     let mut raw = backend.begin_write().await.expect("begin write");
-    raw.delete(Bytes::from(keys::header_key(id(7), &key, pk(1))))
+    raw.delete(Bytes::from(keys::header_key(id(7), tid, pk(1))))
         .await
         .expect("raw delete");
     raw.commit().await.expect("commit");
@@ -604,18 +610,18 @@ async fn a_child_at_the_wrong_level_is_corruption() {
     let backend = MemoryBackend::new();
     let manifest = manifest();
     let key = tree_key(1);
-    create_committed_tree(&backend, &manifest, &key).await;
+    let tid = create_committed_tree(&backend, &manifest, &key).await;
     write_topology(
         &backend,
         &manifest,
         vec![
-            (header_key_at(&key, pk(1)), header(pk(1), 2, 2)),
+            (header_key_at(tid, pk(1)), header(pk(1), 2, 2)),
             // A level-2 child of a level-2 root is not a leaf and cannot be
             // descended into; the exact one-level step is violated.
-            (header_key_at(&key, pk(2)), header(pk(2), 2, 0)),
-            (header_key_at(&key, pk(3)), header(pk(3), 1, 0)),
-            (edge_key_at(&key, pk(1), pk(2)), edge(0.0)),
-            (edge_key_at(&key, pk(1), pk(3)), edge(10.0)),
+            (header_key_at(tid, pk(2)), header(pk(2), 2, 0)),
+            (header_key_at(tid, pk(3)), header(pk(3), 1, 0)),
+            (edge_key_at(tid, pk(1), pk(2)), edge(0.0)),
+            (edge_key_at(tid, pk(1), pk(3)), edge(10.0)),
         ],
     )
     .await;
@@ -631,16 +637,16 @@ async fn a_self_loop_is_corruption_instead_of_a_cycle() {
     let backend = MemoryBackend::new();
     let manifest = manifest();
     let key = tree_key(1);
-    create_committed_tree(&backend, &manifest, &key).await;
+    let tid = create_committed_tree(&backend, &manifest, &key).await;
     write_topology(
         &backend,
         &manifest,
         vec![
-            (header_key_at(&key, pk(1)), header(pk(1), 2, 2)),
-            (header_key_at(&key, pk(2)), header(pk(2), 1, 0)),
+            (header_key_at(tid, pk(1)), header(pk(1), 2, 2)),
+            (header_key_at(tid, pk(2)), header(pk(2), 1, 0)),
             // The root references itself; descending would revisit PK 1.
-            (edge_key_at(&key, pk(1), pk(1)), edge(0.0)),
-            (edge_key_at(&key, pk(1), pk(2)), edge(10.0)),
+            (edge_key_at(tid, pk(1), pk(1)), edge(0.0)),
+            (edge_key_at(tid, pk(1), pk(2)), edge(10.0)),
         ],
     )
     .await;
@@ -659,14 +665,14 @@ async fn an_internal_partition_must_match_its_exact_header_count() {
     // One child with an exact count of one: legal for a stable internal
     // partition (an unbalanced drain can leave a single-child target).
     let one_child = tree_key(1);
-    create_committed_tree(&backend, &manifest, &one_child).await;
+    let one_tid = create_committed_tree(&backend, &manifest, &one_child).await;
     write_topology(
         &backend,
         &manifest,
         vec![
-            (header_key_at(&one_child, pk(1)), header(pk(1), 2, 1)),
-            (header_key_at(&one_child, pk(2)), header(pk(2), 1, 0)),
-            (edge_key_at(&one_child, pk(1), pk(2)), edge(0.0)),
+            (header_key_at(one_tid, pk(1)), header(pk(1), 2, 1)),
+            (header_key_at(one_tid, pk(2)), header(pk(2), 1, 0)),
+            (edge_key_at(one_tid, pk(1), pk(2)), edge(0.0)),
         ],
     )
     .await;
@@ -679,18 +685,18 @@ async fn an_internal_partition_must_match_its_exact_header_count() {
     // More entries than the exact count: the bounded scan disproves the
     // Header.
     let too_many = tree_key(2);
-    create_committed_tree(&backend, &manifest, &too_many).await;
+    let many_tid = create_committed_tree(&backend, &manifest, &too_many).await;
     write_topology(
         &backend,
         &manifest,
         vec![
-            (header_key_at(&too_many, pk(1)), header(pk(1), 2, 2)),
-            (header_key_at(&too_many, pk(2)), header(pk(2), 1, 0)),
-            (header_key_at(&too_many, pk(3)), header(pk(3), 1, 0)),
-            (header_key_at(&too_many, pk(4)), header(pk(4), 1, 0)),
-            (edge_key_at(&too_many, pk(1), pk(2)), edge(0.0)),
-            (edge_key_at(&too_many, pk(1), pk(3)), edge(5.0)),
-            (edge_key_at(&too_many, pk(1), pk(4)), edge(10.0)),
+            (header_key_at(many_tid, pk(1)), header(pk(1), 2, 2)),
+            (header_key_at(many_tid, pk(2)), header(pk(2), 1, 0)),
+            (header_key_at(many_tid, pk(3)), header(pk(3), 1, 0)),
+            (header_key_at(many_tid, pk(4)), header(pk(4), 1, 0)),
+            (edge_key_at(many_tid, pk(1), pk(2)), edge(0.0)),
+            (edge_key_at(many_tid, pk(1), pk(3)), edge(5.0)),
+            (edge_key_at(many_tid, pk(1), pk(4)), edge(10.0)),
         ],
     )
     .await;
@@ -702,14 +708,14 @@ async fn an_internal_partition_must_match_its_exact_header_count() {
     // Fewer entries than the exact count, and an empty stable internal
     // partition, are both Corruption.
     let too_few = tree_key(3);
-    create_committed_tree(&backend, &manifest, &too_few).await;
+    let few_tid = create_committed_tree(&backend, &manifest, &too_few).await;
     write_topology(
         &backend,
         &manifest,
         vec![
-            (header_key_at(&too_few, pk(1)), header(pk(1), 2, 2)),
-            (header_key_at(&too_few, pk(2)), header(pk(2), 1, 0)),
-            (edge_key_at(&too_few, pk(1), pk(2)), edge(0.0)),
+            (header_key_at(few_tid, pk(1)), header(pk(1), 2, 2)),
+            (header_key_at(few_tid, pk(2)), header(pk(2), 1, 0)),
+            (edge_key_at(few_tid, pk(1), pk(2)), edge(0.0)),
         ],
     )
     .await;
@@ -738,9 +744,10 @@ async fn a_merging_root_is_corruption() {
     let encoded = ktann::storage::values::ValueCodec::for_index(&manifest)
         .encode(&header_with(pk(1), 1, 0, PartitionTransition::Merging))
         .expect("encode merging root");
+    let tid = tree_id_of(&backend, &manifest, &key).await;
     let mut raw = backend.begin_write().await.expect("begin write");
     raw.put(
-        Bytes::from(keys::header_key(manifest.logical_index_id(), &key, pk(1))),
+        Bytes::from(keys::header_key(manifest.logical_index_id(), tid, pk(1))),
         Bytes::from(encoded),
     )
     .await
@@ -883,24 +890,24 @@ async fn steady_state_ready_routing_reads_only_headers_and_edges() {
     let backend = MemoryBackend::new();
     let manifest = manifest();
     let key = tree_key(1);
-    create_committed_tree(&backend, &manifest, &key).await;
+    let tid = create_committed_tree(&backend, &manifest, &key).await;
     write_topology(
         &backend,
         &manifest,
         vec![
-            (header_key_at(&key, pk(1)), header(pk(1), 3, 2)),
-            (header_key_at(&key, pk(2)), header(pk(2), 2, 2)),
-            (header_key_at(&key, pk(3)), header(pk(3), 2, 2)),
-            (header_key_at(&key, pk(4)), header(pk(4), 1, 0)),
-            (header_key_at(&key, pk(5)), header(pk(5), 1, 0)),
-            (header_key_at(&key, pk(6)), header(pk(6), 1, 0)),
-            (header_key_at(&key, pk(7)), header(pk(7), 1, 0)),
-            (edge_key_at(&key, pk(1), pk(2)), edge(0.0)),
-            (edge_key_at(&key, pk(1), pk(3)), edge(10.0)),
-            (edge_key_at(&key, pk(2), pk(4)), edge(0.0)),
-            (edge_key_at(&key, pk(2), pk(5)), edge(4.0)),
-            (edge_key_at(&key, pk(3), pk(6)), edge(8.0)),
-            (edge_key_at(&key, pk(3), pk(7)), edge(12.0)),
+            (header_key_at(tid, pk(1)), header(pk(1), 3, 2)),
+            (header_key_at(tid, pk(2)), header(pk(2), 2, 2)),
+            (header_key_at(tid, pk(3)), header(pk(3), 2, 2)),
+            (header_key_at(tid, pk(4)), header(pk(4), 1, 0)),
+            (header_key_at(tid, pk(5)), header(pk(5), 1, 0)),
+            (header_key_at(tid, pk(6)), header(pk(6), 1, 0)),
+            (header_key_at(tid, pk(7)), header(pk(7), 1, 0)),
+            (edge_key_at(tid, pk(1), pk(2)), edge(0.0)),
+            (edge_key_at(tid, pk(1), pk(3)), edge(10.0)),
+            (edge_key_at(tid, pk(2), pk(4)), edge(0.0)),
+            (edge_key_at(tid, pk(2), pk(5)), edge(4.0)),
+            (edge_key_at(tid, pk(3), pk(6)), edge(8.0)),
+            (edge_key_at(tid, pk(3), pk(7)), edge(12.0)),
         ],
     )
     .await;
@@ -916,9 +923,9 @@ async fn steady_state_ready_routing_reads_only_headers_and_edges() {
         .expect("tree exists");
     assert_eq!(route.leaf(), pk(5));
     let read_keys = decoded_keys(&read_log);
-    assert!(read_keys.contains(&header_key_at(&key, pk(1))));
-    assert!(read_keys.contains(&header_key_at(&key, pk(2))));
-    assert!(read_keys.contains(&header_key_at(&key, pk(5))));
+    assert!(read_keys.contains(&header_key_at(tid, pk(1))));
+    assert!(read_keys.contains(&header_key_at(tid, pk(2))));
+    assert!(read_keys.contains(&header_key_at(tid, pk(5))));
 
     // Multi-partition wave write descent (beam = 4) visits both level-2 parents
     // and all four leaves, protecting only the chosen leaf Header.
@@ -938,12 +945,12 @@ async fn steady_state_ready_routing_reads_only_headers_and_edges() {
     let write_keys = decoded_keys(&write_log);
     for partition in [pk(1), pk(2), pk(3), pk(4), pk(5), pk(6), pk(7)] {
         assert!(
-            write_keys.contains(&header_key_at(&key, partition)),
+            write_keys.contains(&header_key_at(tid, partition)),
             "expected Header read for {partition:?} in {write_keys:?}"
         );
     }
     let locked = decoded_keys(&write_locks);
-    assert_eq!(locked, vec![header_key_at(&key, pk(5))]);
+    assert_eq!(locked, vec![header_key_at(tid, pk(5))]);
 }
 
 #[tokio::test]
@@ -951,14 +958,14 @@ async fn receiving_split_with_ready_source_fails_closed() {
     let backend = MemoryBackend::new();
     let manifest = manifest();
     let key = tree_key(2);
-    create_committed_tree(&backend, &manifest, &key).await;
+    let tid = create_committed_tree(&backend, &manifest, &key).await;
     write_topology(
         &backend,
         &manifest,
         vec![
-            (header_key_at(&key, pk(1)), header(pk(1), 3, 1)),
+            (header_key_at(tid, pk(1)), header(pk(1), 3, 1)),
             (
-                header_key_at(&key, pk(2)),
+                header_key_at(tid, pk(2)),
                 header_with(
                     pk(2),
                     2,
@@ -966,8 +973,8 @@ async fn receiving_split_with_ready_source_fails_closed() {
                     PartitionTransition::ReceivingSplit { source: pk(3) },
                 ),
             ),
-            (header_key_at(&key, pk(3)), header(pk(3), 2, 0)),
-            (edge_key_at(&key, pk(1), pk(2)), edge(0.0)),
+            (header_key_at(tid, pk(3)), header(pk(3), 2, 0)),
+            (edge_key_at(tid, pk(1), pk(2)), edge(0.0)),
         ],
     )
     .await;
@@ -982,7 +989,7 @@ async fn a_receiving_split_root_is_corruption() {
     let backend = MemoryBackend::new();
     let manifest = manifest();
     let key = tree_key(1);
-    create_committed_tree(&backend, &manifest, &key).await;
+    let tid = create_committed_tree(&backend, &manifest, &key).await;
 
     // The root is the one searchable entry point: it is never a split target.
     // Inject via raw bytes because typed encode_for_key rejects illegal root states.
@@ -996,7 +1003,7 @@ async fn a_receiving_split_root_is_corruption() {
         .expect("encode receiving root");
     let mut raw = backend.begin_write().await.expect("begin write");
     raw.put(
-        Bytes::from(keys::header_key(manifest.logical_index_id(), &key, pk(1))),
+        Bytes::from(keys::header_key(manifest.logical_index_id(), tid, pk(1))),
         Bytes::from(encoded),
     )
     .await
@@ -1021,11 +1028,11 @@ async fn internal_body_without_a_route_is_corruption_for_every_entrypoint() {
     let backend = MemoryBackend::new();
     let manifest = manifest();
     let key = tree_key(1);
-    create_committed_tree(&backend, &manifest, &key).await;
+    let tid = create_committed_tree(&backend, &manifest, &key).await;
     write_topology(
         &backend,
         &manifest,
-        vec![(header_key_at(&key, pk(1)), header(pk(1), 2, 0))],
+        vec![(header_key_at(tid, pk(1)), header(pk(1), 2, 0))],
     )
     .await;
 
@@ -1048,12 +1055,12 @@ async fn malformed_child_entry_bytes_are_corruption() {
     let backend = MemoryBackend::new();
     let manifest = manifest();
     let key = tree_key(1);
-    seed_grown_root(&backend, &manifest, &key).await;
+    let tid = seed_grown_root(&backend, &manifest, &key).await;
 
     // Overwrite one Child Entry with garbage bytes through the raw seam.
     let mut raw = backend.begin_write().await.expect("begin write");
     raw.put(
-        Bytes::from(keys::child_entry_key(id(7), &key, pk(1), pk(2))),
+        Bytes::from(keys::child_entry_key(id(7), tid, pk(1), pk(2))),
         Bytes::from(vec![0xde, 0xad, 0xbe, 0xef]),
     )
     .await
@@ -1071,8 +1078,8 @@ async fn grouped_write_routing_rejects_nonfinite_child_centroids() {
     let backend = MemoryBackend::new();
     let manifest = manifest();
     let key = tree_key(1);
-    seed_grown_root(&backend, &manifest, &key).await;
-    let entry_key = Bytes::from(keys::child_entry_key(id(7), &key, pk(1), pk(2)));
+    let tid = seed_grown_root(&backend, &manifest, &key).await;
+    let entry_key = Bytes::from(keys::child_entry_key(id(7), tid, pk(1), pk(2)));
 
     for component in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
         // Keep the entry's structure valid but corrupt its sole centroid
@@ -1119,9 +1126,9 @@ async fn allocation_exhaustion_is_stable_and_the_tree_stays_routable() {
     {
         let mut txn = write_txn(&backend, &manifest).await;
         txn.put(
-            LogicalKey::PartitionKeyAllocator(id(7)),
-            PersistentValue::PartitionKeyAllocator(
-                ktann::storage::values::PartitionKeyAllocator::new(pk(u64::MAX)),
+            LogicalKey::KeyAllocator(id(7)),
+            PersistentValue::KeyAllocator(
+                ktann::storage::values::KeyAllocator::new(u64::MAX).expect("allocator"),
             ),
         )
         .await
@@ -1129,9 +1136,9 @@ async fn allocation_exhaustion_is_stable_and_the_tree_stays_routable() {
         txn.commit().await.expect("commit");
     }
 
-    // Topology growth cannot allocate another Partition Key and fails closed.
+    // Topology growth cannot allocate another key and fails closed.
     let mut txn = write_txn(&backend, &manifest).await;
-    let error = tree_manifest::reserve_partition_keys(&mut txn, 1)
+    let error = tree_manifest::reserve_keys(&mut txn, 1)
         .await
         .expect_err("space exhausted");
     assert_eq!(error.kind(), ErrorKind::IdExhausted);
@@ -1150,7 +1157,7 @@ async fn a_drain_redirect_survives_edges_moved_to_different_parents() {
     let backend = MemoryBackend::new();
     let manifest = manifest();
     let key = tree_key(1);
-    create_committed_tree(&backend, &manifest, &key).await;
+    let tid = create_committed_tree(&backend, &manifest, &key).await;
 
     // Two splits drain concurrently at adjacent levels: leaf PK 3 drains into
     // PK 4 and PK 5, and level-2 internal PK 1 drains into PK 8 and PK 9 under
@@ -1165,19 +1172,19 @@ async fn a_drain_redirect_survives_edges_moved_to_different_parents() {
                 index,
                 tree_key: key.clone(),
             },
-            PersistentValue::TreeManifest(TreeManifest::new(pk(10))),
+            PersistentValue::TreeManifest(TreeManifest::new(tid, pk(10))),
         ),
         (
-            header_key_at(&key, pk(10)),
+            header_key_at(tid, pk(10)),
             PersistentValue::PartitionHeader(ktann::storage::values::StoredHeader::from(
                 PartitionHeader::new(3, 3, 1, None, PartitionTransition::Ready).unwrap(),
             )),
         ),
-        (edge_key_at(&key, pk(10), pk(1)), edge(0.0)),
-        (edge_key_at(&key, pk(10), pk(8)), edge(0.0)),
-        (edge_key_at(&key, pk(10), pk(9)), edge(10.0)),
+        (edge_key_at(tid, pk(10), pk(1)), edge(0.0)),
+        (edge_key_at(tid, pk(10), pk(8)), edge(0.0)),
+        (edge_key_at(tid, pk(10), pk(9)), edge(10.0)),
         (
-            header_key_at(&key, pk(1)),
+            header_key_at(tid, pk(1)),
             PersistentValue::PartitionHeader(ktann::storage::values::StoredHeader::from(
                 PartitionHeader::new(
                     2,
@@ -1193,7 +1200,7 @@ async fn a_drain_redirect_survives_edges_moved_to_different_parents() {
             )),
         ),
         (
-            header_key_at(&key, pk(8)),
+            header_key_at(tid, pk(8)),
             header_with(
                 pk(8),
                 2,
@@ -1202,7 +1209,7 @@ async fn a_drain_redirect_survives_edges_moved_to_different_parents() {
             ),
         ),
         (
-            header_key_at(&key, pk(9)),
+            header_key_at(tid, pk(9)),
             header_with(
                 pk(9),
                 2,
@@ -1211,7 +1218,7 @@ async fn a_drain_redirect_survives_edges_moved_to_different_parents() {
             ),
         ),
         (
-            header_key_at(&key, pk(3)),
+            header_key_at(tid, pk(3)),
             header_with(
                 pk(3),
                 1,
@@ -1225,7 +1232,7 @@ async fn a_drain_redirect_survives_edges_moved_to_different_parents() {
     ];
     for target in [pk(4), pk(5)] {
         values.push((
-            header_key_at(&key, target),
+            header_key_at(tid, target),
             header_with(
                 target,
                 1,
@@ -1237,7 +1244,7 @@ async fn a_drain_redirect_survives_edges_moved_to_different_parents() {
     values.push((
         LogicalKey::LeafCenter {
             index,
-            tree_key: key.clone(),
+            tree_id: tid,
             partition: pk(4),
         },
         PersistentValue::LeafCenter(
@@ -1247,7 +1254,7 @@ async fn a_drain_redirect_survives_edges_moved_to_different_parents() {
     values.push((
         LogicalKey::LeafCenter {
             index,
-            tree_key: key.clone(),
+            tree_id: tid,
             partition: pk(5),
         },
         PersistentValue::LeafCenter(
@@ -1255,11 +1262,11 @@ async fn a_drain_redirect_survives_edges_moved_to_different_parents() {
         ),
     ));
     // The draining root's remaining edges, plus the moved pair.
-    values.push((edge_key_at(&key, pk(1), pk(4)), edge(0.2)));
-    values.push((edge_key_at(&key, pk(1), pk(2)), edge(20.0)));
-    values.push((edge_key_at(&key, pk(1), pk(6)), edge(30.0)));
-    values.push((edge_key_at(&key, pk(8), pk(3)), edge(0.0)));
-    values.push((edge_key_at(&key, pk(8), pk(5)), edge(9.9)));
+    values.push((edge_key_at(tid, pk(1), pk(4)), edge(0.2)));
+    values.push((edge_key_at(tid, pk(1), pk(2)), edge(20.0)));
+    values.push((edge_key_at(tid, pk(1), pk(6)), edge(30.0)));
+    values.push((edge_key_at(tid, pk(8), pk(3)), edge(0.0)));
+    values.push((edge_key_at(tid, pk(8), pk(5)), edge(9.9)));
     write_topology(&backend, &manifest, values).await;
 
     // Routing x = 0.05 descends the root's draining family to PK 3's edge in
@@ -1281,7 +1288,7 @@ async fn a_drain_redirect_survives_edges_moved_to_different_parents() {
     assert_eq!(route.leaf(), pk(4));
     assert_eq!(
         decoded_keys(&write_locks),
-        vec![header_key_at(&key, pk(4))],
+        vec![header_key_at(tid, pk(4))],
         "SourceSlot redirect must lock only Header(target), never Header(source)"
     );
 
@@ -1290,7 +1297,7 @@ async fn a_drain_redirect_survives_edges_moved_to_different_parents() {
     let mut drain_txn = write_txn(&backend, &manifest).await;
     drain_txn
         .put(
-            header_key_at(&key, pk(3)),
+            header_key_at(tid, pk(3)),
             PersistentValue::PartitionHeader(StoredHeader::from(
                 PartitionHeader::new(
                     1,
@@ -1354,19 +1361,19 @@ async fn multi_tree_batch_mutate_coalesces_root_and_tree_manifest_reads() {
     backend.reset_operation_counts();
     index.batch_mutate(cold_batch).await.expect("cold batch");
     let cold_counts = backend.operation_counts();
-    // Manifest validation coalesces with all 6 hinted root views and Insert
-    // Record keys in RTT 1 (zero standalone point reads); lazy tree creation
+    // Manifest validation coalesces with all 6 absent Tree Manifests,
+    // KeyAllocator, and Insert Record keys in RTT 1 (zero standalone point
+    // reads); lazy tree creation protects the cached Tree Manifests locally and
     // populates the new roots' Headers, LeafCounters, and LeafCenters in the
     // transaction-local read cache so post-descent warming needs 0 extra RTTs.
     assert_eq!(
         cold_counts.get, 0,
-        "expected Manifest + root views coalesced into batch_get, got {cold_counts:?}"
+        "expected Manifest + Tree Manifests + KeyAllocator coalesced into batch_get, got {cold_counts:?}"
     );
     assert_eq!(
-        cold_counts.batch_get, 2,
-        "expected coalesced Manifest+root+record and Tree Manifest batches, got {cold_counts:?}"
+        cold_counts.batch_get, 1,
+        "expected single coalesced Manifest+TreeManifest+KeyAllocator+record RTT, got {cold_counts:?}"
     );
-    // Missing Tree Manifests are protected in one coalesced warm batch.
 
     // Steady-state batch across all 6 existing trees: RTT 1 coalesces Manifest,
     // all 6 root views, and all 6 Insert Record keys, while PartitionCache

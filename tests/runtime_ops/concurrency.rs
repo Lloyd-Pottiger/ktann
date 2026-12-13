@@ -345,10 +345,11 @@ async fn drive_maintenance(
             tokio::task::yield_now().await;
             continue;
         };
+        let tree_id = crate::support::builders::tree_id_of(&backend, &manifest, &tree_key).await;
         stats.advances += 1;
         let progress = match work {
             Work::Split => {
-                match split::advance(&backend, &manifest, &tree_key, partition, &retry).await {
+                match split::advance(&backend, &manifest, tree_id, partition, &retry).await {
                     Ok(SplitAdvance::Completed { .. }) => {
                         stats.splits += 1;
                         true
@@ -360,7 +361,7 @@ async fn drive_maintenance(
                 }
             }
             Work::Merge => {
-                match merge::advance(&backend, &manifest, &tree_key, partition, &retry).await {
+                match merge::advance(&backend, &manifest, tree_id, partition, &retry).await {
                     Ok(MergeAdvance::Completed) => {
                         stats.merges += 1;
                         true

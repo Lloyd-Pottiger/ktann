@@ -15,7 +15,7 @@ use ktann::api::{
 };
 use ktann::runtime::Runtime;
 use ktann::storage::backend::{Backend, ReadOps, ScanLimits, WriteTxn};
-use ktann::storage::keys::{self, LogicalKey, TreeKey};
+use ktann::storage::keys::{self, LogicalKey};
 use ktann::storage::values::{ChildEntry, PersistentValue, ValueCodec};
 use ktann::storage::{LogicalRange, ReadLogicalTxn};
 use ktann_memory::MemoryBackend;
@@ -484,7 +484,7 @@ async fn verify_detects_unvisited_multi_parent_dag_edge() {
         panic!("manifest")
     };
     let codec = ValueCodec::for_index(&manifest);
-    let tree = TreeKey::encode(&[], &[]).unwrap();
+    let tree_id = ktann::api::TreeId::new(1).unwrap();
     let mut raw = memory.begin_read().await.unwrap();
     let page = raw
         .scan(
@@ -536,7 +536,7 @@ async fn verify_detects_unvisited_multi_parent_dag_edge() {
     // Inject a second incoming ChildEntry for `borrowed_child` under `dst_parent`.
     let dup_key = Bytes::from(keys::child_entry_key(
         index.logical_index_id(),
-        &tree,
+        tree_id,
         dst_parent,
         borrowed_pk,
     ));

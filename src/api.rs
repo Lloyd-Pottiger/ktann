@@ -22,6 +22,11 @@ pub use bulk::{
 pub(crate) use config::MAX_DIMENSION;
 pub use config::{IndexConfig, RuntimeConfig};
 pub use error::{Error, ErrorKind, Result};
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub use identifiers::TreeId;
+#[cfg(not(feature = "test-support"))]
+pub(crate) use identifiers::TreeId;
 pub use identifiers::{FieldId, IndexName, LogicalIndexId, PartitionKey};
 pub use index::Index;
 pub use operation::{

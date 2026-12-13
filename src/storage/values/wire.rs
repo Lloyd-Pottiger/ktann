@@ -2,7 +2,7 @@
 
 use bytes::Bytes;
 
-use crate::api::{Error, LogicalIndexId, PartitionKey, Result};
+use crate::api::{Error, LogicalIndexId, PartitionKey, Result, TreeId};
 
 use super::{MAX_VALUE_BYTES, ValueKind, corrupt};
 
@@ -172,6 +172,10 @@ impl<B: AsRef<[u8]>> Decoder<B> {
 
     pub(super) fn partition_key(&mut self) -> Result<PartitionKey> {
         PartitionKey::new(self.u64()?).map_err(|_| corrupt())
+    }
+
+    pub(super) fn tree_id(&mut self) -> Result<TreeId> {
+        TreeId::new(self.u64()?).map_err(|_| corrupt())
     }
 
     pub(super) fn i64(&mut self) -> Result<i64> {

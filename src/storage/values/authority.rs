@@ -1,11 +1,13 @@
 //! Persistent Tree Manifest and Partition authority values.
 
 use std::fmt;
+use std::num::NonZeroU64;
 
 use xxhash_rust::xxh3::Xxh3;
 
-use crate::api::{Error, PartitionKey, Result};
+use crate::api::{Error, PartitionKey, Result, TreeId};
 use crate::search::rabitq::{self, CentroidCode, CodeRef};
+use crate::storage::keys::{MAX_TREE_KEY_BYTES, TreeKey};
 
 use super::ValueKind;
 use super::corrupt;
@@ -100,26 +102,45 @@ pub(crate) fn child_entry_digest_from_raw(child: PartitionKey, raw_child_entry: 
     hasher.digest128()
 }
 
-/// The directory entry and active root Partition Key for one Tree Key.
+/// The directory entry, immutable Tree ID, and active root Partition Key for
+/// one Tree Key.
 ///
-/// Updated only on root splits, persisting the tree's current root Partition
-/// Key on wire (8 bytes).
+/// Installed atomically on tree creation or Bulk Build; `tree_id` is immutable
+/// for the lifetime of the Logical Index, and `root` advances only on root
+/// splits (17 bytes framed: `1 tag + 8 tree_id BE + 8 root BE`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TreeManifest {
+    tree_id: TreeId,
     root: PartitionKey,
 }
 
 impl TreeManifest {
-    /// Creates a Tree Manifest pointing to `root`.
+    /// Creates a Tree Manifest binding `tree_id` to authoritative `root`.
     #[must_use]
-    pub const fn new(root: PartitionKey) -> Self {
-        Self { root }
+    pub const fn new(tree_id: TreeId, root: PartitionKey) -> Self {
+        Self { tree_id, root }
+    }
+
+    /// Returns the tree's immutable numeric storage identity.
+    #[must_use]
+    pub const fn tree_id(self) -> TreeId {
+        self.tree_id
     }
 
     /// Returns the tree's current authoritative root Partition Key.
     #[must_use]
     pub const fn root(self) -> PartitionKey {
         self.root
+    }
+
+    /// Returns this manifest with its authoritative root advanced to `root`,
+    /// preserving the immutable `tree_id`.
+    #[must_use]
+    pub const fn with_root(self, root: PartitionKey) -> Self {
+        Self {
+            tree_id: self.tree_id,
+            root,
+        }
     }
 
     /// Decodes a canonical framed `TreeManifest` value directly from raw KV bytes.
@@ -129,29 +150,93 @@ impl TreeManifest {
         decoder.finish()?;
         Ok(manifest)
     }
+
+    /// Decodes a canonical framed `TreeManifest` value and validates that a
+    /// zero-Tree-Key index carries `TreeId::INITIAL`.
+    pub(crate) fn decode_raw_for_index(
+        manifest: &IndexManifest,
+        bytes: bytes::Bytes,
+    ) -> Result<Self> {
+        let tree_manifest = Self::decode_raw(bytes)?;
+        if manifest.config().tree_key_fields().is_empty()
+            && tree_manifest.tree_id != TreeId::INITIAL
+        {
+            return Err(corrupt());
+        }
+        Ok(tree_manifest)
+    }
 }
 
-/// The index-scoped monotonic Partition Key allocator high-water mark.
+/// The immutable reverse binding stored at `0x04 / [tree_id] / [0u64]` mapping
+/// one tree's numeric `TreeId` back to its canonical `TreeKey`.
 ///
-/// Persisted once per Logical Index at `0x01 / index_id / 0x06` (`u64 BE`,
-/// 9 bytes framed). Every allocated Partition Key is strictly `<= high_water`
-/// and never reused.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct PartitionKeyAllocator {
-    high_water: PartitionKey,
+/// Sorts strictly before every partition (`pk >= 1`) of the tree so maintenance
+/// root splits, stale-parent discovery, and streaming verification resolve
+/// `TreeId -> TreeKey` without scanning `TreeManifest`.
+#[derive(Clone, Eq, PartialEq)]
+pub struct TreeReverse {
+    tree_key: TreeKey,
 }
 
-impl PartitionKeyAllocator {
-    /// Creates an index-scoped Partition Key allocator at `high_water`.
+impl TreeReverse {
+    /// Creates an immutable reverse mapping for `tree_key`.
     #[must_use]
-    pub const fn new(high_water: PartitionKey) -> Self {
-        Self { high_water }
+    pub const fn new(tree_key: TreeKey) -> Self {
+        Self { tree_key }
     }
 
-    /// Returns the greatest Partition Key reserved across the Logical Index.
+    /// Returns the canonical Tree Key bound to this tree.
     #[must_use]
-    pub const fn high_water(self) -> PartitionKey {
-        self.high_water
+    pub const fn tree_key(&self) -> &TreeKey {
+        &self.tree_key
+    }
+
+    /// Consumes this record and returns its canonical Tree Key.
+    #[must_use]
+    pub fn into_tree_key(self) -> TreeKey {
+        self.tree_key
+    }
+}
+
+impl fmt::Debug for TreeReverse {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("TreeReverse")
+            .field("tree_key", &"[REDACTED]")
+            .finish()
+    }
+}
+
+/// The index-scoped monotonic allocator high-water mark shared by never-reused
+/// `TreeId`s and `PartitionKey`s.
+///
+/// Persisted once per Logical Index at `0x01 / index_id / 0x06` (`u64 BE`,
+/// 9 bytes framed). Every allocated `TreeId` and `PartitionKey` is strictly
+/// `<= high_water` and never reused.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct KeyAllocator {
+    high_water: NonZeroU64,
+}
+
+impl KeyAllocator {
+    /// The initial high-water mark (`1`), covering `TreeId::INITIAL` and
+    /// `PartitionKey::INITIAL_ROOT`.
+    pub(crate) const INITIAL: Self = Self {
+        high_water: NonZeroU64::MIN,
+    };
+
+    /// Creates an index-scoped Key Allocator at nonzero `high_water`.
+    pub fn new(high_water: u64) -> Result<Self> {
+        NonZeroU64::new(high_water)
+            .map(|high_water| Self { high_water })
+            .ok_or_else(Error::invalid_argument)
+    }
+
+    /// Returns the greatest `TreeId` / `PartitionKey` reserved across the
+    /// Logical Index.
+    #[must_use]
+    pub const fn high_water(self) -> u64 {
+        self.high_water.get()
     }
 }
 
@@ -928,26 +1013,45 @@ fn decode_partition_key_list<B: AsRef<[u8]>>(
 }
 
 pub(super) fn encode_tree_manifest(encoder: &mut Encoder, manifest: TreeManifest) {
+    encoder.u64(manifest.tree_id.get());
     encoder.u64(manifest.root.get());
 }
 
 pub(super) fn decode_tree_manifest(decoder: &mut Decoder) -> Result<TreeManifest> {
+    let tree_id = decoder.tree_id()?;
     let root = decoder.partition_key()?;
-    Ok(TreeManifest::new(root))
+    Ok(TreeManifest::new(tree_id, root))
 }
 
-pub(super) fn encode_partition_key_allocator(
+pub(super) fn encode_tree_reverse(
     encoder: &mut Encoder,
-    allocator: PartitionKeyAllocator,
-) {
+    manifest: &IndexManifest,
+    reverse: &TreeReverse,
+) -> Result<()> {
+    let (types, type_count) = manifest.tree_key_types();
+    reverse
+        .tree_key()
+        .validate(&types[..type_count])
+        .map_err(|_| Error::invalid_argument())?;
+    encoder.sized_bytes(reverse.tree_key().as_bytes(), MAX_TREE_KEY_BYTES)
+}
+
+pub(super) fn decode_tree_reverse(
+    decoder: &mut Decoder,
+    manifest: &IndexManifest,
+) -> Result<TreeReverse> {
+    let bytes = decoder.sized_bytes(MAX_TREE_KEY_BYTES)?;
+    let (types, type_count) = manifest.tree_key_types();
+    let tree_key = TreeKey::from_encoded(&types[..type_count], bytes)?;
+    Ok(TreeReverse::new(tree_key))
+}
+
+pub(super) fn encode_key_allocator(encoder: &mut Encoder, allocator: KeyAllocator) {
     encoder.u64(allocator.high_water.get());
 }
 
-pub(super) fn decode_partition_key_allocator(
-    decoder: &mut Decoder,
-) -> Result<PartitionKeyAllocator> {
-    let high_water = decoder.partition_key()?;
-    Ok(PartitionKeyAllocator::new(high_water))
+pub(super) fn decode_key_allocator(decoder: &mut Decoder) -> Result<KeyAllocator> {
+    KeyAllocator::new(decoder.u64()?).map_err(|_| corrupt())
 }
 
 pub(super) fn encode_partition_header(encoder: &mut Encoder, header: StoredHeader) -> Result<()> {

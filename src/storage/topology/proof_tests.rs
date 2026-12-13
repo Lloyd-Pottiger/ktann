@@ -1,13 +1,13 @@
 //! Paged discovery, incoming-edge resolution, and conflict-read coverage.
 use super::*;
-use crate::api::{IndexConfig, LogicalIndexId, Metric};
+use crate::api::{IndexConfig, LogicalIndexId, Metric, TreeId};
 use crate::storage::ReadLogicalTxn;
 use crate::storage::backend::{AdmissionBudget, HardLimits};
-use crate::storage::keys;
+use crate::storage::keys::{self, TreeKey};
 use crate::storage::test_support::{MockReadTxn, RecordingWriteTxn, pk};
 use crate::storage::topology::header_entries;
 use crate::storage::values::{
-    IndexLifecycle, PersistentValue, StoredHeader, TreeManifest, ValueCodec,
+    IndexLifecycle, PersistentValue, StoredHeader, TreeManifest, TreeReverse, ValueCodec,
 };
 use bytes::Bytes;
 
@@ -31,7 +31,12 @@ fn proof_write(
     )
 }
 
-fn fixture() -> (IndexManifest, TreeKey, Vec<(LogicalKey, PersistentValue)>) {
+fn fixture() -> (
+    IndexManifest,
+    TreeKey,
+    TreeId,
+    Vec<(LogicalKey, PersistentValue)>,
+) {
     let manifest = IndexManifest::new(
         IndexLifecycle::Active,
         LogicalIndexId::new(1).unwrap(),
@@ -40,6 +45,7 @@ fn fixture() -> (IndexManifest, TreeKey, Vec<(LogicalKey, PersistentValue)>) {
     )
     .unwrap();
     let tree = TreeKey::encode(&[], &[]).unwrap();
+    let tree_id = TreeId::INITIAL;
     let index = manifest.logical_index_id();
     let mut rows = vec![
         (
@@ -51,7 +57,11 @@ fn fixture() -> (IndexManifest, TreeKey, Vec<(LogicalKey, PersistentValue)>) {
                 index,
                 tree_key: tree.clone(),
             },
-            PersistentValue::TreeManifest(TreeManifest::new(pk(1))),
+            PersistentValue::TreeManifest(TreeManifest::new(tree_id, pk(1))),
+        ),
+        (
+            LogicalKey::TreeReverse { index, tree_id },
+            PersistentValue::TreeReverse(TreeReverse::new(tree.clone())),
         ),
     ];
     for (key, level, count, parent_hint) in [
@@ -62,7 +72,7 @@ fn fixture() -> (IndexManifest, TreeKey, Vec<(LogicalKey, PersistentValue)>) {
         rows.push((
             LogicalKey::Header {
                 index,
-                tree_key: tree.clone(),
+                tree_id,
                 partition: pk(key),
             },
             PersistentValue::PartitionHeader(StoredHeader::from(
@@ -75,14 +85,14 @@ fn fixture() -> (IndexManifest, TreeKey, Vec<(LogicalKey, PersistentValue)>) {
         rows.push((
             LogicalKey::ChildEntry {
                 index,
-                tree_key: tree.clone(),
+                tree_id,
                 partition: pk(parent),
                 child: pk(child),
             },
             PersistentValue::ChildEntry(ChildEntry::new(vec![1.0, 0.0])),
         ));
     }
-    (manifest, tree, rows)
+    (manifest, tree, tree_id, rows)
 }
 
 fn raw(manifest: &IndexManifest, rows: &[(LogicalKey, PersistentValue)]) -> MockReadTxn {
@@ -97,14 +107,14 @@ fn raw(manifest: &IndexManifest, rows: &[(LogicalKey, PersistentValue)]) -> Mock
 
 #[tokio::test]
 async fn begin_merge_peer_check_short_circuits_on_own_parent_and_falls_back_when_needed() {
-    let (manifest, tree, mut rows) = fixture();
+    let (manifest, _, tree_id, mut rows) = fixture();
     let index = manifest.logical_index_id();
     // Add leaf children under pk(2): pk(4) (source, Ready) and pk(6) (Ready sibling),
     // and under pk(3): pk(5) (Ready) and pk(7) (Ready).
     rows.push((
         LogicalKey::ChildEntry {
             index,
-            tree_key: tree.clone(),
+            tree_id,
             partition: pk(2),
             child: pk(6),
         },
@@ -113,7 +123,7 @@ async fn begin_merge_peer_check_short_circuits_on_own_parent_and_falls_back_when
     rows.push((
         LogicalKey::ChildEntry {
             index,
-            tree_key: tree.clone(),
+            tree_id,
             partition: pk(3),
             child: pk(7),
         },
@@ -127,7 +137,7 @@ async fn begin_merge_peer_check_short_circuits_on_own_parent_and_falls_back_when
     ] {
         rows.extend(header_entries(
             index,
-            &tree,
+            tree_id,
             pk(leaf),
             PartitionHeader::new(1, 1, 1, Some(parent_hint), transition).unwrap(),
         ));
@@ -144,7 +154,7 @@ async fn begin_merge_peer_check_short_circuits_on_own_parent_and_falls_back_when
     // parent pk(3).
     let mut write = make_write(&rows);
     assert_eq!(
-        lock_incoming_edge_and_ready_witness(&mut write, &tree, pk(4), leaf4_header)
+        lock_incoming_edge_and_ready_witness(&mut write, tree_id, pk(4), leaf4_header)
             .await
             .unwrap(),
         Some(pk(6))
@@ -153,20 +163,20 @@ async fn begin_merge_peer_check_short_circuits_on_own_parent_and_falls_back_when
     let locked = raw_write.protected;
     assert!(locked.contains(&Bytes::from(keys::child_entry_key(
         index,
-        &tree,
+        tree_id,
         pk(2),
         pk(4),
     ))));
     let witness_header = LogicalKey::Header {
         index,
-        tree_key: tree.clone(),
+        tree_id,
         partition: pk(6),
     };
     assert!(locked.contains(&Bytes::from(keys::encode_key(&witness_header).unwrap())));
-    let root_prefix = keys::child_entry_range(index, &tree, pk(1))
+    let root_prefix = keys::child_entry_range(index, tree_id, pk(1))
         .start()
         .to_vec();
-    let sibling_parent_prefix = keys::child_entry_range(index, &tree, pk(3))
+    let sibling_parent_prefix = keys::child_entry_range(index, tree_id, pk(3))
         .start()
         .to_vec();
     let read_mock = raw_write.read;
@@ -185,7 +195,7 @@ async fn begin_merge_peer_check_short_circuits_on_own_parent_and_falls_back_when
     ));
     let mut write = make_write(&fallback_rows);
     assert_eq!(
-        lock_incoming_edge_and_ready_witness(&mut write, &tree, pk(4), leaf4_header)
+        lock_incoming_edge_and_ready_witness(&mut write, tree_id, pk(4), leaf4_header)
             .await
             .unwrap(),
         Some(pk(5))
@@ -208,7 +218,7 @@ async fn begin_merge_peer_check_short_circuits_on_own_parent_and_falls_back_when
     }
     let mut write = make_write(&no_ready_rows);
     assert_eq!(
-        lock_incoming_edge_and_ready_witness(&mut write, &tree, pk(4), leaf4_header)
+        lock_incoming_edge_and_ready_witness(&mut write, tree_id, pk(4), leaf4_header)
             .await
             .unwrap(),
         None
@@ -217,14 +227,14 @@ async fn begin_merge_peer_check_short_circuits_on_own_parent_and_falls_back_when
 
 #[tokio::test]
 async fn resolve_and_lock_parent_fast_paths_fresh_hint_and_falls_back_on_stale_hint() {
-    let (manifest, tree, rows) = fixture();
+    let (manifest, _, tree_id, rows) = fixture();
     let make_write = || proof_write(&manifest, raw(&manifest, &rows));
 
     // Fresh hint: pk(4) points directly to pk(2) -> O(1) batch_get_for_update and no scans.
     let fresh_header =
         PartitionHeader::new(1, 1, 1, Some(pk(2)), PartitionTransition::Ready).unwrap();
     let mut write = make_write();
-    let (parent, parent_hdr, _) = resolve_and_lock_parent(&mut write, &tree, pk(4), fresh_header)
+    let (parent, parent_hdr, _) = resolve_and_lock_parent(&mut write, tree_id, pk(4), fresh_header)
         .await
         .unwrap();
     assert_eq!(parent, pk(2));
@@ -237,7 +247,7 @@ async fn resolve_and_lock_parent_fast_paths_fresh_hint_and_falls_back_on_stale_h
     let retired_hint =
         PartitionHeader::new(1, 1, 1, Some(pk(99)), PartitionTransition::Ready).unwrap();
     let mut write = make_write();
-    let (parent, parent_hdr, _) = resolve_and_lock_parent(&mut write, &tree, pk(4), retired_hint)
+    let (parent, parent_hdr, _) = resolve_and_lock_parent(&mut write, tree_id, pk(4), retired_hint)
         .await
         .unwrap();
     assert_eq!(parent, pk(2));
@@ -249,7 +259,7 @@ async fn resolve_and_lock_parent_fast_paths_fresh_hint_and_falls_back_on_stale_h
         PartitionHeader::new(1, 1, 1, Some(pk(1)), PartitionTransition::Ready).unwrap();
     let mut write = make_write();
     let (parent, parent_hdr, _) =
-        resolve_and_lock_parent(&mut write, &tree, pk(4), promoted_root_hint)
+        resolve_and_lock_parent(&mut write, tree_id, pk(4), promoted_root_hint)
             .await
             .unwrap();
     assert_eq!(parent, pk(2));
@@ -260,7 +270,7 @@ async fn resolve_and_lock_parent_fast_paths_fresh_hint_and_falls_back_on_stale_h
 async fn discovery_visits_every_edge_once_across_uneven_pages_and_waves() {
     use std::collections::BTreeMap;
 
-    let (manifest, tree_key, _) = fixture();
+    let (manifest, _, tree_id, _) = fixture();
     let mut items = Vec::new();
     let mut expected = BTreeMap::new();
     // Empty, short, exact-page and multiple-page bodies span two waves.
@@ -273,7 +283,7 @@ async fn discovery_visits_every_edge_once_across_uneven_pages_and_waves() {
             next_child += 1;
             let centroid = vec![child.get() as f32; manifest.config().dimension()];
             items.push((
-                keys::child_entry_key(manifest.logical_index_id(), &tree_key, body, child),
+                keys::child_entry_key(manifest.logical_index_id(), tree_id, body, child),
                 ValueCodec::for_index(&manifest)
                     .encode(&PersistentValue::ChildEntry(ChildEntry::new(centroid)))
                     .expect("encode child"),
@@ -283,7 +293,7 @@ async fn discovery_visits_every_edge_once_across_uneven_pages_and_waves() {
     }
     let mut read = ReadLogicalTxn::for_index(MockReadTxn::new(items), &manifest);
     let mut found = Vec::new();
-    super::scan_child_keys_raw(&mut read, &manifest, &tree_key, &bodies, &mut found)
+    super::scan_child_keys_raw(&mut read, &manifest, tree_id, &bodies, &mut found)
         .await
         .expect("raw child key discovery");
     for child in found {
@@ -301,7 +311,7 @@ async fn discovery_visits_every_edge_once_across_uneven_pages_and_waves() {
 
 #[tokio::test]
 async fn find_first_ready_peer_short_circuits_on_the_owning_parent() {
-    let (manifest, tree, _) = fixture();
+    let (manifest, tree, tree_id, _) = fixture();
     let index = manifest.logical_index_id();
     let codec = ValueCodec::for_index(&manifest);
     let mut rows = vec![
@@ -310,12 +320,16 @@ async fn find_first_ready_peer_short_circuits_on_the_owning_parent() {
                 index,
                 tree_key: tree.clone(),
             },
-            PersistentValue::TreeManifest(TreeManifest::new(pk(1))),
+            PersistentValue::TreeManifest(TreeManifest::new(tree_id, pk(1))),
+        ),
+        (
+            LogicalKey::TreeReverse { index, tree_id },
+            PersistentValue::TreeReverse(TreeReverse::new(tree)),
         ),
         (
             LogicalKey::Header {
                 index,
-                tree_key: tree.clone(),
+                tree_id,
                 partition: pk(1),
             },
             PersistentValue::PartitionHeader(StoredHeader::from(
@@ -325,7 +339,7 @@ async fn find_first_ready_peer_short_circuits_on_the_owning_parent() {
         (
             LogicalKey::ChildEntry {
                 index,
-                tree_key: tree.clone(),
+                tree_id,
                 partition: pk(1),
                 child: pk(2),
             },
@@ -334,7 +348,7 @@ async fn find_first_ready_peer_short_circuits_on_the_owning_parent() {
         (
             LogicalKey::ChildEntry {
                 index,
-                tree_key: tree.clone(),
+                tree_id,
                 partition: pk(1),
                 child: pk(3),
             },
@@ -343,7 +357,7 @@ async fn find_first_ready_peer_short_circuits_on_the_owning_parent() {
         (
             LogicalKey::Header {
                 index,
-                tree_key: tree.clone(),
+                tree_id,
                 partition: pk(2),
             },
             PersistentValue::PartitionHeader(StoredHeader::from(
@@ -353,7 +367,7 @@ async fn find_first_ready_peer_short_circuits_on_the_owning_parent() {
         (
             LogicalKey::Header {
                 index,
-                tree_key: tree.clone(),
+                tree_id,
                 partition: pk(3),
             },
             PersistentValue::PartitionHeader(StoredHeader::from(
@@ -363,7 +377,7 @@ async fn find_first_ready_peer_short_circuits_on_the_owning_parent() {
         (
             LogicalKey::ChildEntry {
                 index,
-                tree_key: tree.clone(),
+                tree_id,
                 partition: pk(2),
                 child: pk(4),
             },
@@ -372,7 +386,7 @@ async fn find_first_ready_peer_short_circuits_on_the_owning_parent() {
         (
             LogicalKey::ChildEntry {
                 index,
-                tree_key: tree.clone(),
+                tree_id,
                 partition: pk(2),
                 child: pk(6),
             },
@@ -381,7 +395,7 @@ async fn find_first_ready_peer_short_circuits_on_the_owning_parent() {
         (
             LogicalKey::ChildEntry {
                 index,
-                tree_key: tree.clone(),
+                tree_id,
                 partition: pk(3),
                 child: pk(5),
             },
@@ -402,7 +416,7 @@ async fn find_first_ready_peer_short_circuits_on_the_owning_parent() {
             PartitionHeader::new(1, 3, 1, Some(pk(3)), PartitionTransition::Ready).unwrap(),
         ),
     ] {
-        rows.extend(header_entries(index, &tree, leaf, header));
+        rows.extend(header_entries(index, tree_id, leaf, header));
     }
 
     let make_read = |entries: &[(LogicalKey, PersistentValue)]| {
@@ -412,14 +426,14 @@ async fn find_first_ready_peer_short_circuits_on_the_owning_parent() {
             .collect();
         ReadLogicalTxn::for_index(MockReadTxn::new(items), &manifest)
     };
-    let parent3_prefix = keys::child_entry_range(index, &tree, pk(3))
+    let parent3_prefix = keys::child_entry_range(index, tree_id, pk(3))
         .start()
         .to_vec();
 
     // Short-circuits on pk(6) under pk(2) without scanning pk(3).
     let mut read = make_read(&rows);
     let peer =
-        super::find_first_ready_peer(&mut read, &manifest, &tree, 1, pk(4), TargetUse::Merge)
+        super::find_first_ready_peer(&mut read, &manifest, tree_id, 1, pk(4), TargetUse::Merge)
             .await
             .unwrap()
             .expect("peer found");
@@ -433,12 +447,12 @@ async fn find_first_ready_peer_short_circuits_on_the_owning_parent() {
 
 #[tokio::test]
 async fn discovery_fails_closed_on_invalid_root_state_and_malformed_child_entry_bytes() {
-    let (manifest, tree, base_rows) = fixture();
+    let (manifest, _, tree_id, base_rows) = fixture();
     let index = manifest.logical_index_id();
     let codec = ValueCodec::for_index(&manifest);
     let root_header_key = LogicalKey::Header {
         index,
-        tree_key: tree.clone(),
+        tree_id,
         partition: pk(1),
     };
 
@@ -453,10 +467,9 @@ async fn discovery_fails_closed_on_invalid_root_state_and_malformed_child_entry_
                 )),
             ));
             for (part, hdr) in extra_headers {
-                rows.extend(header_entries(index, &tree, part, hdr));
+                rows.extend(header_entries(index, tree_id, part, hdr));
             }
             let manifest = manifest.clone();
-            let tree = tree.clone();
             async move {
                 let codec = ValueCodec::for_index(&manifest);
                 // Encode raw bytes directly so intentionally corrupt root states
@@ -466,7 +479,7 @@ async fn discovery_fails_closed_on_invalid_root_state_and_malformed_child_entry_
                 }));
                 let mut read = ReadLogicalTxn::for_index(mock, &manifest);
                 assert_eq!(
-                    level_bodies(&mut read, &manifest, &tree, 2)
+                    level_bodies(&mut read, &manifest, tree_id, 2)
                         .await
                         .unwrap_err()
                         .kind(),
@@ -539,7 +552,7 @@ async fn discovery_fails_closed_on_invalid_root_state_and_malformed_child_entry_
     // 4. Truncated or trailing-byte ChildEntry bytes during raw scan -> Corruption.
     let child_key = LogicalKey::ChildEntry {
         index,
-        tree_key: tree.clone(),
+        tree_id,
         partition: pk(1),
         child: pk(2),
     };
@@ -572,7 +585,7 @@ async fn discovery_fails_closed_on_invalid_root_state_and_malformed_child_entry_
         }
         let mut read = ReadLogicalTxn::for_index(MockReadTxn::new(raw_rows), &manifest);
         assert_eq!(
-            level_bodies(&mut read, &manifest, &tree, 2)
+            level_bodies(&mut read, &manifest, tree_id, 2)
                 .await
                 .unwrap_err()
                 .kind(),
@@ -583,7 +596,7 @@ async fn discovery_fails_closed_on_invalid_root_state_and_malformed_child_entry_
 
 #[tokio::test]
 async fn read_split_target_centroids_fast_paths_fresh_hint_and_falls_back_across_split_parents() {
-    let (manifest, tree, mut rows) = fixture();
+    let (manifest, _, tree_id, mut rows) = fixture();
     let index = manifest.logical_index_id();
     let left_c = PartitionCentroid::new(&[2.0, 3.0]).unwrap();
     let right_c = PartitionCentroid::new(&[8.0, 9.0]).unwrap();
@@ -593,7 +606,7 @@ async fn read_split_target_centroids_fast_paths_fresh_hint_and_falls_back_across
     fresh_rows.push((
         LogicalKey::ChildEntry {
             index,
-            tree_key: tree.clone(),
+            tree_id,
             partition: pk(2),
             child: pk(10),
         },
@@ -602,7 +615,7 @@ async fn read_split_target_centroids_fast_paths_fresh_hint_and_falls_back_across
     fresh_rows.push((
         LogicalKey::ChildEntry {
             index,
-            tree_key: tree.clone(),
+            tree_id,
             partition: pk(2),
             child: pk(11),
         },
@@ -621,7 +634,7 @@ async fn read_split_target_centroids_fast_paths_fresh_hint_and_falls_back_across
     .unwrap();
     let mut read = ReadLogicalTxn::for_index(raw(&manifest, &fresh_rows), &manifest);
     let centroids =
-        read_split_target_centroids(&mut read, &manifest, &tree, source_fresh, pk(10), pk(11))
+        read_split_target_centroids(&mut read, &manifest, tree_id, source_fresh, pk(10), pk(11))
             .await
             .expect("fresh parent_hint resolves both centroids");
     assert_eq!(centroids, [left_c.clone(), right_c.clone()]);
@@ -637,7 +650,7 @@ async fn read_split_target_centroids_fast_paths_fresh_hint_and_falls_back_across
     rows.push((
         LogicalKey::ChildEntry {
             index,
-            tree_key: tree.clone(),
+            tree_id,
             partition: pk(2),
             child: pk(10),
         },
@@ -646,7 +659,7 @@ async fn read_split_target_centroids_fast_paths_fresh_hint_and_falls_back_across
     rows.push((
         LogicalKey::ChildEntry {
             index,
-            tree_key: tree.clone(),
+            tree_id,
             partition: pk(3),
             child: pk(11),
         },
@@ -665,7 +678,7 @@ async fn read_split_target_centroids_fast_paths_fresh_hint_and_falls_back_across
     .unwrap();
     let mut read = ReadLogicalTxn::for_index(raw(&manifest, &rows), &manifest);
     let centroids =
-        read_split_target_centroids(&mut read, &manifest, &tree, source_stale, pk(10), pk(11))
+        read_split_target_centroids(&mut read, &manifest, tree_id, source_stale, pk(10), pk(11))
             .await
             .expect("stale parent_hint falls back across parents");
     assert_eq!(centroids, [left_c, right_c]);

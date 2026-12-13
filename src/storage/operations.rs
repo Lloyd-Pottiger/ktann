@@ -17,7 +17,7 @@ use std::future::Future;
 
 use bytes::Bytes;
 
-use crate::api::{DataType, Error, ErrorKind, LogicalIndexId, MAX_FIELDS, Result};
+use crate::api::{DataType, Error, ErrorKind, LogicalIndexId, MAX_FIELDS, Result, TreeId};
 
 use super::backend::{
     AdmissionBudget, CommitStart, HardLimits, Mutation, ReadOps, ScanItem, ScanLimits, ScanPage,
@@ -140,67 +140,55 @@ impl LogicalRange {
     }
 
     /// Selects every value owned by one partition.
-    ///
-    /// Returns `InvalidArgument` when `tree_key` does not match the Manifest's
-    /// declared Tree Key schema.
     pub fn partition(
         manifest: &IndexManifest,
-        tree_key: &TreeKey,
+        tree_id: TreeId,
         partition: crate::api::PartitionKey,
     ) -> Result<Self> {
-        Self::bind_partition(
+        Self::bind_tree(
             manifest,
-            tree_key,
-            keys::partition_range(manifest.logical_index_id(), tree_key, partition),
+            tree_id,
+            keys::partition_range(manifest.logical_index_id(), tree_id, partition),
         )
     }
 
     /// Selects every Leaf Entry owned by one partition.
-    ///
-    /// Returns `InvalidArgument` when `tree_key` does not match the Manifest's
-    /// declared Tree Key schema.
     pub fn leaf_entries(
         manifest: &IndexManifest,
-        tree_key: &TreeKey,
+        tree_id: TreeId,
         partition: crate::api::PartitionKey,
     ) -> Result<Self> {
-        Self::bind_partition(
+        Self::bind_tree(
             manifest,
-            tree_key,
-            keys::leaf_entry_range(manifest.logical_index_id(), tree_key, partition),
+            tree_id,
+            keys::leaf_entry_range(manifest.logical_index_id(), tree_id, partition),
         )
     }
 
     /// Selects one leaf's `LeafCenter` and then every Leaf Entry, so a single
     /// range read returns a complete leaf body.
-    ///
-    /// Returns `InvalidArgument` when `tree_key` does not match the Manifest's
-    /// declared Tree Key schema.
     pub(crate) fn leaf_body(
         manifest: &IndexManifest,
-        tree_key: &TreeKey,
+        tree_id: TreeId,
         partition: crate::api::PartitionKey,
     ) -> Result<Self> {
-        Self::bind_partition(
+        Self::bind_tree(
             manifest,
-            tree_key,
-            keys::leaf_body_range(manifest.logical_index_id(), tree_key, partition),
+            tree_id,
+            keys::leaf_body_range(manifest.logical_index_id(), tree_id, partition),
         )
     }
 
     /// Selects every Child Entry owned by one partition.
-    ///
-    /// Returns `InvalidArgument` when `tree_key` does not match the Manifest's
-    /// declared Tree Key schema.
     pub fn child_entries(
         manifest: &IndexManifest,
-        tree_key: &TreeKey,
+        tree_id: TreeId,
         partition: crate::api::PartitionKey,
     ) -> Result<Self> {
-        Self::bind_partition(
+        Self::bind_tree(
             manifest,
-            tree_key,
-            keys::child_entry_range(manifest.logical_index_id(), tree_key, partition),
+            tree_id,
+            keys::child_entry_range(manifest.logical_index_id(), tree_id, partition),
         )
     }
 
@@ -208,20 +196,20 @@ impl LogicalRange {
     /// owned by one internal partition.
     pub(crate) fn child_deltas_window(
         manifest: &IndexManifest,
-        tree_key: &TreeKey,
+        tree_id: TreeId,
         partition: crate::api::PartitionKey,
         from_epoch: u64,
         to_epoch: u64,
     ) -> Result<Self> {
         let raw = keys::child_delta_epoch_range(
             manifest.logical_index_id(),
-            tree_key,
+            tree_id,
             partition,
             from_epoch,
             to_epoch,
         )
         .ok_or_else(Error::invalid_argument)?;
-        Self::bind_partition(manifest, tree_key, raw)
+        Self::bind_tree(manifest, tree_id, raw)
     }
 
     /// Binds one raw range to the Manifest's Logical Index ID and Tree Key
@@ -234,12 +222,12 @@ impl LogicalRange {
         }
     }
 
-    /// Binds one partition-scoped raw range, rejecting a Tree Key that does
-    /// not match the Manifest's declared Tree Key schema.
-    fn bind_partition(manifest: &IndexManifest, tree_key: &TreeKey, raw: KeyRange) -> Result<Self> {
-        tree_key
-            .validate(TreeKeySchema::for_index(manifest).types())
-            .map_err(|_| Error::invalid_argument())?;
+    /// Binds one tree-scoped raw range, rejecting non-initial `TreeId`s on a
+    /// zero-Tree-Key index.
+    fn bind_tree(manifest: &IndexManifest, tree_id: TreeId, raw: KeyRange) -> Result<Self> {
+        if manifest.config().tree_key_fields().is_empty() && tree_id != TreeId::INITIAL {
+            return Err(Error::invalid_argument());
+        }
         Ok(Self::bind(manifest, raw))
     }
 
@@ -425,11 +413,15 @@ impl<'manifest> LogicalBinding<'manifest> {
             (None, None) => true,
             (None, Some(_)) => matches!(
                 key,
-                LogicalKey::Manifest(_)
-                    | LogicalKey::BuildState(_)
-                    | LogicalKey::PartitionKeyAllocator(_)
+                LogicalKey::Manifest(_) | LogicalKey::BuildState(_) | LogicalKey::KeyAllocator(_)
             ),
-            (Some(manifest), Some(index)) => index == manifest.logical_index_id(),
+            (Some(manifest), Some(index)) => {
+                index == manifest.logical_index_id()
+                    && !(manifest.config().tree_key_fields().is_empty()
+                        && key
+                            .tree_id()
+                            .is_some_and(|tree_id| tree_id != TreeId::INITIAL))
+            }
             (Some(_), None) => {
                 self.allow_name_mapping && matches!(key, LogicalKey::IndexNameDirectory(_))
             }
@@ -981,22 +973,24 @@ impl<T: ReadOps> ReadLogicalTxn<'_, T> {
         Ok(values)
     }
 
-    /// Encodes `meta_keys` into one contiguous key slab after validating every
-    /// Tree Key against this transaction's Manifest.
+    /// Encodes `meta_keys` into one contiguous key slab after validating tree
+    /// scope against this transaction's Manifest.
     fn encode_meta_keys_slab(
         &self,
-        index: LogicalIndexId,
-        meta_keys: &[keys::PartitionMetaKey<'_>],
+        manifest: &IndexManifest,
+        meta_keys: &[keys::PartitionMetaKey],
     ) -> Result<Vec<Bytes>> {
-        let mut tree_keys = TreeKeyValidator::new(&self.binding);
+        let zero_tree_key = manifest.config().tree_key_fields().is_empty();
         let mut slab_bytes = 0_usize;
-        for meta in meta_keys {
-            tree_keys.validate(meta.tree_key)?;
+        for &meta in meta_keys {
+            if zero_tree_key && meta.tree_id != TreeId::INITIAL {
+                return Err(Error::invalid_argument());
+            }
             slab_bytes = slab_bytes
                 .checked_add(meta.encoded_len())
                 .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
         }
-        keys::encode_partition_meta_keys_slab(index, meta_keys, slab_bytes)
+        keys::encode_partition_meta_keys_slab(manifest.logical_index_id(), meta_keys, slab_bytes)
     }
 
     /// Reads raw partition-metadata values (`Header` or `LeafCounter`) in input
@@ -1007,21 +1001,25 @@ impl<T: ReadOps> ReadLogicalTxn<'_, T> {
     /// into one contiguous `BytesMut` slab to `batch_get`.
     pub(crate) async fn batch_get_raw(
         &mut self,
-        meta_keys: &[keys::PartitionMetaKey<'_>],
+        meta_keys: &[keys::PartitionMetaKey],
     ) -> Result<Vec<Option<Bytes>>> {
-        let index = match self.binding.manifest {
-            Some(manifest) => manifest.logical_index_id(),
+        let manifest = match self.binding.manifest {
+            Some(manifest) => manifest,
             None => return Err(Error::invalid_argument()),
         };
         match meta_keys {
             [] => Ok(Vec::new()),
-            [single] => {
-                self.binding.validate_tree_key(single.tree_key)?;
-                let encoded = keys::encode_partition_meta_key(index, *single);
+            &[single] => {
+                if manifest.config().tree_key_fields().is_empty()
+                    && single.tree_id != TreeId::INITIAL
+                {
+                    return Err(Error::invalid_argument());
+                }
+                let encoded = keys::encode_partition_meta_key(manifest.logical_index_id(), single);
                 Ok(vec![self.raw.get(encoded).await?])
             }
             many => {
-                let encoded = self.encode_meta_keys_slab(index, many)?;
+                let encoded = self.encode_meta_keys_slab(manifest, many)?;
                 let expected_len = encoded.len();
                 let values = self.raw.batch_get(encoded).await?;
                 if values.len() != expected_len {
@@ -1036,18 +1034,18 @@ impl<T: ReadOps> ReadLogicalTxn<'_, T> {
     /// `(range, cursor)` leg in a single pipelined backend round trip.
     pub(crate) async fn batch_get_and_scan_raw(
         &mut self,
-        meta_keys: &[keys::PartitionMetaKey<'_>],
+        meta_keys: &[keys::PartitionMetaKey],
         legs: &[(&LogicalRange, Option<&LogicalScanCursor>)],
         limits: ScanLimits,
     ) -> Result<(Vec<Option<Bytes>>, Vec<RawScanPage>)> {
-        let index = match self.binding.manifest {
-            Some(manifest) => manifest.logical_index_id(),
+        let manifest = match self.binding.manifest {
+            Some(manifest) => manifest,
             None => return Err(Error::invalid_argument()),
         };
         let encoded_keys = if meta_keys.is_empty() {
             Vec::new()
         } else {
-            self.encode_meta_keys_slab(index, meta_keys)?
+            self.encode_meta_keys_slab(manifest, meta_keys)?
         };
         let expected_keys = encoded_keys.len();
         let mut raw_ranges = Vec::with_capacity(legs.len());
@@ -2340,11 +2338,11 @@ mod tests {
     #[tokio::test]
     async fn clear_range_invalidates_only_cached_keys_inside_cleared_range() {
         use crate::api::{IndexConfig, Metric};
-        use crate::storage::test_support::{empty_tree_key, id, pk};
+        use crate::storage::test_support::{id, pk};
 
         let config = IndexConfig::new(2, Metric::L2).expect("config");
         let manifest = IndexManifest::new(IndexLifecycle::Active, id(1), config, [1; 32]).unwrap();
-        let tree_key = empty_tree_key();
+        let tree_id = TreeId::INITIAL;
         let limits = HardLimits {
             max_key_bytes: 1_024,
             max_value_bytes: 1_024,
@@ -2356,16 +2354,16 @@ mod tests {
         };
         let mut txn = WriteLogicalTxn::for_index(StubTxn::default(), &manifest, limits, budget);
 
-        let before = Bytes::from(keys::header_key(id(1), &tree_key, pk(1)));
-        let inside_a = Bytes::from(keys::header_key(id(1), &tree_key, pk(2)));
-        let inside_b = Bytes::from(keys::leaf_center_key(id(1), &tree_key, pk(2)));
-        let after = Bytes::from(keys::header_key(id(1), &tree_key, pk(3)));
+        let before = Bytes::from(keys::header_key(id(1), tree_id, pk(1)));
+        let inside_a = Bytes::from(keys::header_key(id(1), tree_id, pk(2)));
+        let inside_b = Bytes::from(keys::leaf_center_key(id(1), tree_id, pk(2)));
+        let after = Bytes::from(keys::header_key(id(1), tree_id, pk(3)));
         for key in [&before, &inside_a, &inside_b, &after] {
             txn.read_cache
                 .insert(key.clone(), Some(Bytes::from_static(b"cached")));
         }
 
-        let range = LogicalRange::partition(&manifest, &tree_key, pk(2)).expect("partition range");
+        let range = LogicalRange::partition(&manifest, tree_id, pk(2)).expect("partition range");
         txn.clear_range(&range).await.expect("clear range");
 
         assert!(txn.read_cache.contains_key(&before));
@@ -2377,12 +2375,12 @@ mod tests {
     #[tokio::test]
     async fn apply_final_applies_mutations_without_populating_read_cache() {
         use crate::api::{IndexConfig, Metric};
-        use crate::storage::test_support::{empty_tree_key, id, pk};
+        use crate::storage::test_support::{id, pk};
         use crate::storage::values::{PartitionHeader, PartitionTransition};
 
         let config = IndexConfig::new(2, Metric::L2).expect("config");
         let manifest = IndexManifest::new(IndexLifecycle::Active, id(1), config, [3; 32]).unwrap();
-        let tree_key = empty_tree_key();
+        let tree_id = TreeId::INITIAL;
         let limits = HardLimits {
             max_key_bytes: 1_024,
             max_value_bytes: 4_096,
@@ -2395,7 +2393,7 @@ mod tests {
         let mut txn = WriteLogicalTxn::for_index(StubTxn::default(), &manifest, limits, budget);
 
         // Empty builder is a no-op and preserves existing read cache.
-        let cached_key = Bytes::from(keys::header_key(id(1), &tree_key, pk(1)));
+        let cached_key = Bytes::from(keys::header_key(id(1), tree_id, pk(1)));
         txn.read_cache
             .insert(cached_key.clone(), Some(Bytes::from_static(b"old")));
         let empty_builder = txn.mutations();
@@ -2413,7 +2411,7 @@ mod tests {
         let header = PartitionHeader::new(1, 3, 2, None, PartitionTransition::Ready).unwrap();
         let key = LogicalKey::Header {
             index: id(1),
-            tree_key: tree_key.clone(),
+            tree_id,
             partition: pk(1),
         };
         let mut builder = txn.mutations();
@@ -2446,7 +2444,7 @@ mod tests {
     async fn mutation_builder_caches_tree_key_and_stages_raw_validated_values() {
         use crate::api::{FieldId, FieldSchema, IndexConfig, Metric, Value};
         use crate::storage::test_support::{id, pk};
-        use crate::storage::values::LeafEntry;
+        use crate::storage::values::{LeafEntry, TreeManifest};
 
         let config = IndexConfig::new(2, Metric::L2)
             .expect("config")
@@ -2460,6 +2458,8 @@ mod tests {
         let tk1 = TreeKey::encode(&[DataType::I64], &[Value::I64(1)]).unwrap();
         let tk2 = TreeKey::encode(&[DataType::I64], &[Value::I64(2)]).unwrap();
         let bad_tk = TreeKey::encode(&[], &[]).unwrap();
+        let tid1 = TreeId::new(1).unwrap();
+        let tid2 = TreeId::new(2).unwrap();
         let limits = HardLimits {
             max_key_bytes: 1_024,
             max_value_bytes: 4_096,
@@ -2480,35 +2480,38 @@ mod tests {
                 .unwrap(),
         );
 
-        let key1 = LogicalKey::LeafEntry {
+        let tm1 = LogicalKey::TreeManifest {
             index: id(1),
             tree_key: tk1.clone(),
+        };
+        let tm2 = LogicalKey::TreeManifest {
+            index: id(1),
+            tree_key: tk2.clone(),
+        };
+        let bad_tm = LogicalKey::TreeManifest {
+            index: id(1),
+            tree_key: bad_tk,
+        };
+        let key1 = LogicalKey::LeafEntry {
+            index: id(1),
+            tree_id: tid1,
             partition: pk(2),
             id: Bytes::from_static(b"rec-1"),
         };
         let key2 = LogicalKey::LeafEntry {
             index: id(1),
-            tree_key: tk1.clone(),
-            partition: pk(3),
-            id: Bytes::from_static(b"rec-1"),
-        };
-        let key3 = LogicalKey::LeafEntry {
-            index: id(1),
-            tree_key: tk2.clone(),
-            partition: pk(2),
-            id: Bytes::from_static(b"rec-1"),
-        };
-        let bad_key = LogicalKey::LeafEntry {
-            index: id(1),
-            tree_key: bad_tk,
+            tree_id: tid2,
             partition: pk(2),
             id: Bytes::from_static(b"rec-1"),
         };
 
         let mut raw_builder = MutationBuilder::for_index(&manifest, limits, budget);
         raw_builder
-            .put_raw_validated(key1.clone(), raw_entry.clone())
-            .expect("first raw put");
+            .put(
+                tm1.clone(),
+                PersistentValue::TreeManifest(TreeManifest::new(tid1, pk(1))),
+            )
+            .expect("first manifest put");
         assert_eq!(
             raw_builder
                 .last_validated_tree_key
@@ -2516,27 +2519,22 @@ mod tests {
                 .map(TreeKey::as_bytes),
             Some(tk1.as_bytes())
         );
-        // Repeat same tree key hits cache; invalid tree key is still rejected.
-        raw_builder
-            .put_raw_validated(key2.clone(), raw_entry.clone())
-            .expect("second raw put same tree key");
         assert_eq!(
             raw_builder
-                .put_raw_validated(bad_key, raw_entry.clone())
+                .put(
+                    bad_tm,
+                    PersistentValue::TreeManifest(TreeManifest::new(tid1, pk(1)))
+                )
                 .unwrap_err()
                 .kind(),
             ErrorKind::InvalidArgument
         );
-        assert_eq!(
-            raw_builder
-                .last_validated_tree_key
-                .as_ref()
-                .map(TreeKey::as_bytes),
-            Some(tk1.as_bytes())
-        );
         raw_builder
-            .put_raw_validated(key3.clone(), raw_entry)
-            .expect("switch to second valid tree key");
+            .put(
+                tm2.clone(),
+                PersistentValue::TreeManifest(TreeManifest::new(tid2, pk(1))),
+            )
+            .expect("second manifest put");
         assert_eq!(
             raw_builder
                 .last_validated_tree_key
@@ -2544,9 +2542,27 @@ mod tests {
                 .map(TreeKey::as_bytes),
             Some(tk2.as_bytes())
         );
+        raw_builder
+            .put_raw_validated(key1.clone(), raw_entry.clone())
+            .expect("raw leaf put 1");
+        raw_builder
+            .put_raw_validated(key2.clone(), raw_entry)
+            .expect("raw leaf put 2");
 
         let mut typed_builder = MutationBuilder::for_index(&manifest, limits, budget);
-        for key in [key1, key2, key3] {
+        typed_builder
+            .put(
+                tm1,
+                PersistentValue::TreeManifest(TreeManifest::new(tid1, pk(1))),
+            )
+            .unwrap();
+        typed_builder
+            .put(
+                tm2,
+                PersistentValue::TreeManifest(TreeManifest::new(tid2, pk(1))),
+            )
+            .unwrap();
+        for key in [key1, key2] {
             typed_builder
                 .put(key, PersistentValue::LeafEntry(entry.clone()))
                 .expect("typed put");
@@ -2561,13 +2577,12 @@ mod tests {
     #[tokio::test]
     async fn exists_validated_for_update_validates_raw_records_and_leaf_entries_zero_alloc() {
         use crate::api::{IndexConfig, Metric, Value};
-        use crate::storage::test_support::{empty_tree_key, id, pk};
+        use crate::storage::test_support::{id, pk};
         use crate::storage::values::LeafEntry;
 
         let config = IndexConfig::new(2, Metric::L2).expect("config");
         let manifest = IndexManifest::new(IndexLifecycle::Active, id(1), config, [5; 32]).unwrap();
         let codec = ValueCodec::for_index(&manifest);
-        let tree_key = empty_tree_key();
         let rec_id = Bytes::from_static(b"rec-1");
         let rec = VectorRecord::new([1.0_f32, -2.0_f32], Vec::<Value>::new());
         let code = crate::search::rabitq::ValidatedRaBitQ::encode_origin(&[1.0_f32, -2.0_f32])
@@ -2581,7 +2596,7 @@ mod tests {
         };
         let leaf_key = LogicalKey::LeafEntry {
             index: id(1),
-            tree_key: tree_key.clone(),
+            tree_id: TreeId::INITIAL,
             partition: pk(1),
             id: rec_id.clone(),
         };
@@ -2652,7 +2667,7 @@ mod tests {
     #[test]
     fn encode_input_keys_dedups_repeated_tree_keys_and_rejects_invalid_ones() {
         use crate::api::{FieldId, FieldSchema, IndexConfig, Metric, Value};
-        use crate::storage::test_support::{id, pk};
+        use crate::storage::test_support::id;
 
         let fields = vec![FieldSchema::new("tenant", DataType::I64).expect("field")];
         let config = IndexConfig::new(2, Metric::L2)
@@ -2667,32 +2682,26 @@ mod tests {
         let tk2 = TreeKey::encode(&[DataType::I64], &[Value::I64(2)]).unwrap();
         let invalid = TreeKey::encode(&[], &[]).unwrap();
 
-        // Single-tree and interleaved multi-tree batches encode identically to single-key encoding.
         let keys = vec![
-            LogicalKey::Header {
+            LogicalKey::TreeManifest {
                 index: id(1),
                 tree_key: tk1.clone(),
-                partition: pk(1),
             },
-            LogicalKey::LeafCenter {
+            LogicalKey::TreeManifest {
                 index: id(1),
                 tree_key: tk1.clone(),
-                partition: pk(1),
             },
-            LogicalKey::Header {
+            LogicalKey::TreeManifest {
                 index: id(1),
                 tree_key: tk2.clone(),
-                partition: pk(2),
             },
-            LogicalKey::Header {
+            LogicalKey::TreeManifest {
                 index: id(1),
                 tree_key: tk1.clone(),
-                partition: pk(3),
             },
-            LogicalKey::LeafCenter {
+            LogicalKey::TreeManifest {
                 index: id(1),
                 tree_key: tk2.clone(),
-                partition: pk(2),
             },
         ];
         let batch = encode_input_keys(&binding, &keys).expect("valid batch");
@@ -2705,23 +2714,20 @@ mod tests {
         // An invalid TreeKey is rejected regardless of position in the batch.
         for pos in 0..=2 {
             let mut bad_keys = vec![
-                LogicalKey::Header {
+                LogicalKey::TreeManifest {
                     index: id(1),
                     tree_key: tk1.clone(),
-                    partition: pk(1),
                 },
-                LogicalKey::Header {
+                LogicalKey::TreeManifest {
                     index: id(1),
                     tree_key: tk2.clone(),
-                    partition: pk(2),
                 },
             ];
             bad_keys.insert(
                 pos,
-                LogicalKey::Header {
+                LogicalKey::TreeManifest {
                     index: id(1),
                     tree_key: invalid.clone(),
-                    partition: pk(3),
                 },
             );
             assert_eq!(

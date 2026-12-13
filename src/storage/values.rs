@@ -19,9 +19,9 @@
 
 use bytes::Bytes;
 
-use crate::api::{Error, ErrorKind, Result, Value};
+use crate::api::{Error, ErrorKind, Result, TreeId, Value};
 
-use super::keys::{LogicalKey, TreeKey};
+use super::keys::LogicalKey;
 
 mod authority;
 mod build;
@@ -33,9 +33,9 @@ pub(crate) mod source;
 mod wire;
 #[doc(inline)]
 pub use authority::{
-    CHILD_DELTA_WINDOW, ChildDelta, LeafCounter, LeafCounterDelta, LeafHeader, PartitionCentroid,
-    PartitionHeader, PartitionKeyAllocator, PartitionState, PartitionTransition, StoredHeader,
-    TreeManifest, child_entry_digest_u128,
+    CHILD_DELTA_WINDOW, ChildDelta, KeyAllocator, LeafCounter, LeafCounterDelta, LeafHeader,
+    PartitionCentroid, PartitionHeader, PartitionState, PartitionTransition, StoredHeader,
+    TreeManifest, TreeReverse, child_entry_digest_u128,
 };
 pub(crate) use authority::{
     child_code_digest_u128, child_entries_digest_u128, child_entry_digest_from_raw,
@@ -70,10 +70,8 @@ pub(crate) const EMPTY_CHILD_DELTA_ENCODED_LEN: usize = authority::EMPTY_CHILD_D
 /// Encoded byte length each listed child adds to a `ChildDelta` value.
 pub(crate) const CHILD_DELTA_CHILD_ENCODED_LEN: usize = authority::CHILD_DELTA_CHILD_ENCODED_LEN;
 
-/// Exact encoded byte length of a `RecordLocation` value for `tree_key`.
-pub(crate) fn record_location_encoded_len(tree_key: &TreeKey) -> usize {
-    record::record_location_encoded_len(tree_key)
-}
+/// Exact encoded byte length of every `RecordLocation` value.
+pub(crate) const RECORD_LOCATION_ENCODED_LEN: usize = record::RECORD_LOCATION_ENCODED_LEN;
 
 pub(crate) const MAX_VALUE_BYTES: usize = 1024 * 1024;
 const ROTATION_SEED_BYTES: usize = 32;
@@ -93,7 +91,8 @@ const TAG_BUILD_STATE: u8 = 0x0d;
 // Unassigned type tags fail closed as `Corruption`.
 const TAG_CHILD_DELTA: u8 = 0x15;
 const TAG_LEAF_COUNTER: u8 = 0x16;
-const TAG_PARTITION_KEY_ALLOCATOR: u8 = 0x17;
+const TAG_KEY_ALLOCATOR: u8 = 0x17;
+const TAG_TREE_REVERSE: u8 = 0x18;
 
 /// The persistent value family expected at a logical key.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -109,6 +108,8 @@ pub enum ValueKind {
     IndexManifest,
     /// A Tree Manifest.
     TreeManifest,
+    /// An immutable `TreeId -> TreeKey` reverse binding stored at `pk = 0`.
+    TreeReverse,
     /// A Vector Record body.
     VectorRecord,
     /// An Opaque Payload.
@@ -119,8 +120,8 @@ pub enum ValueKind {
     PartitionHeader,
     /// A leaf's commutative entry count and cache epoch.
     LeafCounter,
-    /// The index-scoped Partition Key allocator high-water mark.
-    PartitionKeyAllocator,
+    /// The index-scoped monotonic `TreeId` / `PartitionKey` allocator high-water mark.
+    KeyAllocator,
     /// A Child Entry envelope.
     ChildEntry,
     /// A key-only internal membership delta for one cache epoch.
@@ -141,12 +142,13 @@ impl ValueKind {
             Self::IndexNameEntry => Some(TAG_INDEX_NAME_ENTRY),
             Self::IndexManifest => Some(TAG_INDEX_MANIFEST),
             Self::TreeManifest => Some(TAG_TREE_MANIFEST),
+            Self::TreeReverse => Some(TAG_TREE_REVERSE),
             Self::VectorRecord => Some(TAG_VECTOR_RECORD),
             Self::OpaquePayload => Some(TAG_OPAQUE_PAYLOAD),
             Self::RecordLocation => Some(TAG_RECORD_LOCATION),
             Self::PartitionHeader => Some(TAG_PARTITION_HEADER),
             Self::LeafCounter => Some(TAG_LEAF_COUNTER),
-            Self::PartitionKeyAllocator => Some(TAG_PARTITION_KEY_ALLOCATOR),
+            Self::KeyAllocator => Some(TAG_KEY_ALLOCATOR),
             Self::ChildEntry => Some(TAG_CHILD_ENTRY),
             Self::ChildDelta => Some(TAG_CHILD_DELTA),
             Self::LeafEntry => Some(TAG_LEAF_ENTRY),
@@ -171,6 +173,8 @@ pub enum PersistentValue {
     IndexManifest(Box<IndexManifest>),
     /// A Tree Manifest.
     TreeManifest(TreeManifest),
+    /// An immutable `TreeId -> TreeKey` reverse binding.
+    TreeReverse(TreeReverse),
     /// A Vector Record body.
     VectorRecord(VectorRecord),
     /// An Opaque Payload.
@@ -181,8 +185,8 @@ pub enum PersistentValue {
     PartitionHeader(StoredHeader),
     /// A leaf's commutative entry count and cache epoch.
     LeafCounter(LeafCounter),
-    /// The index-scoped Partition Key allocator high-water mark.
-    PartitionKeyAllocator(PartitionKeyAllocator),
+    /// The index-scoped monotonic `TreeId` / `PartitionKey` allocator high-water mark.
+    KeyAllocator(KeyAllocator),
     /// A Child Entry envelope.
     ChildEntry(ChildEntry),
     /// A key-only internal membership delta for one cache epoch.
@@ -205,12 +209,13 @@ impl PersistentValue {
             Self::IndexNameEntry(_) => ValueKind::IndexNameEntry,
             Self::IndexManifest(_) => ValueKind::IndexManifest,
             Self::TreeManifest(_) => ValueKind::TreeManifest,
+            Self::TreeReverse(_) => ValueKind::TreeReverse,
             Self::VectorRecord(_) => ValueKind::VectorRecord,
             Self::OpaquePayload(_) => ValueKind::OpaquePayload,
             Self::RecordLocation(_) => ValueKind::RecordLocation,
             Self::PartitionHeader(_) => ValueKind::PartitionHeader,
             Self::LeafCounter(_) => ValueKind::LeafCounter,
-            Self::PartitionKeyAllocator(_) => ValueKind::PartitionKeyAllocator,
+            Self::KeyAllocator(_) => ValueKind::KeyAllocator,
             Self::ChildEntry(_) => ValueKind::ChildEntry,
             Self::ChildDelta(_) => ValueKind::ChildDelta,
             Self::LeafEntry(_) => ValueKind::LeafEntry,
@@ -238,11 +243,8 @@ macro_rules! expect_variant {
 }
 
 expect_variant!(expect_tree_manifest, TreeManifest, TreeManifest);
-expect_variant!(
-    expect_partition_key_allocator,
-    PartitionKeyAllocator,
-    PartitionKeyAllocator
-);
+expect_variant!(expect_tree_reverse, TreeReverse, TreeReverse);
+expect_variant!(expect_key_allocator, KeyAllocator, KeyAllocator);
 expect_variant!(expect_location, RecordLocation, RecordLocation);
 expect_variant!(expect_stored_header, PartitionHeader, StoredHeader);
 expect_variant!(expect_leaf_counter, LeafCounter, LeafCounter);
@@ -298,6 +300,9 @@ impl<'a> ValueCodec<'a> {
                 self.require_manifest()?;
                 authority::encode_tree_manifest(&mut encoder, *value);
             }
+            PersistentValue::TreeReverse(value) => {
+                authority::encode_tree_reverse(&mut encoder, self.require_manifest()?, value)?;
+            }
             PersistentValue::VectorRecord(value) => {
                 record::encode_vector_record(&mut encoder, self.require_manifest()?, value)?;
             }
@@ -306,7 +311,8 @@ impl<'a> ValueCodec<'a> {
                 record::encode_opaque_payload(&mut encoder, value)?;
             }
             PersistentValue::RecordLocation(value) => {
-                record::encode_record_location(&mut encoder, self.require_manifest()?, value)?;
+                self.require_manifest()?;
+                record::encode_record_location(&mut encoder, *value);
             }
             PersistentValue::PartitionHeader(value) => {
                 self.require_manifest()?;
@@ -316,8 +322,8 @@ impl<'a> ValueCodec<'a> {
                 self.require_manifest()?;
                 authority::encode_leaf_counter(&mut encoder, *value);
             }
-            PersistentValue::PartitionKeyAllocator(value) => {
-                authority::encode_partition_key_allocator(&mut encoder, *value);
+            PersistentValue::KeyAllocator(value) => {
+                authority::encode_key_allocator(&mut encoder, *value);
             }
             PersistentValue::ChildEntry(value) => {
                 entry::encode_child_entry(&mut encoder, self.require_manifest()?, value)?;
@@ -434,6 +440,10 @@ impl<'a> ValueCodec<'a> {
                 self.require_manifest()?;
                 PersistentValue::TreeManifest(authority::decode_tree_manifest(&mut decoder)?)
             }
+            ValueKind::TreeReverse => PersistentValue::TreeReverse(authority::decode_tree_reverse(
+                &mut decoder,
+                self.require_manifest()?,
+            )?),
             ValueKind::VectorRecord => PersistentValue::VectorRecord(record::decode_vector_record(
                 &mut decoder,
                 self.require_manifest()?,
@@ -442,9 +452,10 @@ impl<'a> ValueCodec<'a> {
                 self.require_manifest()?;
                 PersistentValue::OpaquePayload(record::decode_opaque_payload(&mut decoder)?)
             }
-            ValueKind::RecordLocation => PersistentValue::RecordLocation(
-                record::decode_record_location(&mut decoder, self.require_manifest()?)?,
-            ),
+            ValueKind::RecordLocation => {
+                self.require_manifest()?;
+                PersistentValue::RecordLocation(record::decode_record_location(&mut decoder)?)
+            }
             ValueKind::PartitionHeader => {
                 self.require_manifest()?;
                 PersistentValue::PartitionHeader(authority::decode_partition_header(&mut decoder)?)
@@ -453,9 +464,9 @@ impl<'a> ValueCodec<'a> {
                 self.require_manifest()?;
                 PersistentValue::LeafCounter(authority::decode_leaf_counter(&mut decoder)?)
             }
-            ValueKind::PartitionKeyAllocator => PersistentValue::PartitionKeyAllocator(
-                authority::decode_partition_key_allocator(&mut decoder)?,
-            ),
+            ValueKind::KeyAllocator => {
+                PersistentValue::KeyAllocator(authority::decode_key_allocator(&mut decoder)?)
+            }
             ValueKind::ChildEntry => PersistentValue::ChildEntry(entry::decode_child_entry(
                 &mut decoder,
                 self.require_manifest()?,
@@ -512,8 +523,11 @@ impl<'a> ValueCodec<'a> {
     pub(crate) fn decode_record_location(self, bytes: Bytes) -> Result<RecordLocation> {
         let manifest = self.require_manifest()?;
         let mut decoder = Decoder::framed(ValueKind::RecordLocation, bytes)?;
-        let location = record::decode_record_location(&mut decoder, manifest)?;
+        let location = record::decode_record_location(&mut decoder)?;
         decoder.finish()?;
+        if manifest.config().tree_key_fields().is_empty() && location.tree_id() != TreeId::INITIAL {
+            return Err(corrupt());
+        }
         Ok(location)
     }
 
@@ -633,11 +647,12 @@ const fn value_kind_for_key(key: &LogicalKey) -> ValueKind {
         LogicalKey::IndexNameDirectory(_) => ValueKind::IndexNameEntry,
         LogicalKey::Manifest(_) => ValueKind::IndexManifest,
         LogicalKey::BuildState(_) => ValueKind::BuildState,
-        LogicalKey::PartitionKeyAllocator(_) => ValueKind::PartitionKeyAllocator,
+        LogicalKey::KeyAllocator(_) => ValueKind::KeyAllocator,
         LogicalKey::Record { .. } => ValueKind::VectorRecord,
         LogicalKey::Location { .. } => ValueKind::RecordLocation,
         LogicalKey::Payload { .. } => ValueKind::OpaquePayload,
         LogicalKey::TreeManifest { .. } => ValueKind::TreeManifest,
+        LogicalKey::TreeReverse { .. } => ValueKind::TreeReverse,
         LogicalKey::Header { .. } => ValueKind::PartitionHeader,
         LogicalKey::LeafCounter { .. } => ValueKind::LeafCounter,
         LogicalKey::LeafEntry { .. } => ValueKind::LeafEntry,
@@ -658,6 +673,24 @@ fn validate_key_identity(
         && expected.logical_index_id() != actual
     {
         return Err(corrupt());
+    }
+    if let Some(expected) = manifest
+        && expected.config().tree_key_fields().is_empty()
+    {
+        if let Some(tree_id) = key.tree_id()
+            && tree_id != TreeId::INITIAL
+        {
+            return Err(corrupt());
+        }
+        match value {
+            PersistentValue::TreeManifest(tm) if tm.tree_id() != TreeId::INITIAL => {
+                return Err(corrupt());
+            }
+            PersistentValue::RecordLocation(loc) if loc.tree_id() != TreeId::INITIAL => {
+                return Err(corrupt());
+            }
+            _ => {}
+        }
     }
     match (key, value) {
         (LogicalKey::Manifest(expected), PersistentValue::IndexManifest(actual))

@@ -3,7 +3,7 @@
 
 use bytes::Bytes;
 
-use crate::api::{Error, ErrorKind, PartitionKey, Result};
+use crate::api::{Error, ErrorKind, PartitionKey, Result, TreeId};
 use crate::search::rabitq::LeafCenter;
 use crate::storage::backend::WriteTxn;
 use crate::storage::keys::{LogicalKey, TreeKey};
@@ -13,7 +13,7 @@ use crate::storage::values::{
     PartitionTransition, PersistentValue, TreeManifest, child_entries_digest_u128,
     child_entry_digest_u128, expect_tree_manifest,
 };
-use crate::storage::{LogicalRange, MutationBuilder, WriteLogicalTxn};
+use crate::storage::{LogicalRange, MutationBuilder, WriteLogicalTxn, tree_manifest};
 
 use super::discovery::{
     incoming_edge_keys, lock_incoming_edge_and_ready_witness, resolve_and_lock_parent,
@@ -62,7 +62,7 @@ impl ReservedSplitKeys {
 
 /// Outcome of [`split_or_expose`]: either a complete 1-transaction leaf split
 /// or the outcome of the `Ready -> DrainingSplit` exposure path.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum SplitStart {
     /// This transaction committed a complete 1-transaction leaf split: both
     /// targets are `Ready`, the parent (or freshly installed root) received
@@ -71,8 +71,9 @@ pub enum SplitStart {
     CompletedAtomic {
         left: PartitionKey,
         right: PartitionKey,
-        /// Newly installed root Partition Key when splitting a root (`None` for non-root).
-        new_root: Option<PartitionKey>,
+        /// Newly installed root `(new_root, tree_key)` when splitting a root
+        /// (`None` for non-root).
+        new_root: Option<(PartitionKey, TreeKey)>,
         /// Committed `Ready` target Headers `[left, right]`.
         targets: [PartitionHeader; 2],
         /// For a non-root split: `(parent, before, after)`; `None` for a root split
@@ -87,17 +88,17 @@ pub enum SplitStart {
 /// needed for boundary-crossing follow-up admission.
 #[expect(
     clippy::large_enum_variant,
-    reason = "returned once per split exposure off hot paths; keeping Copy avoids heap allocation"
+    reason = "returned once per split exposure off hot paths"
 )]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ExposeOutcome {
     /// This transaction created `[left, right]` as `ReceivingSplit` targets and
     /// advanced `source` to `DrainingSplit`.
     Exposed {
         left: PartitionKey,
         right: PartitionKey,
-        /// Newly installed root `(new_root, header)` when splitting a root.
-        new_root: Option<(PartitionKey, PartitionHeader)>,
+        /// Newly installed root `(new_root, header, tree_key)` when splitting a root.
+        new_root: Option<(PartitionKey, PartitionHeader, TreeKey)>,
         /// For non-root splits: `(parent, parent_before, parent_after)`.
         updated_parent: Option<(PartitionKey, PartitionHeader, PartitionHeader)>,
     },
@@ -186,14 +187,14 @@ pub struct AtomicLeafSplitPlan<'a> {
 /// exposes instead, reusing the trained centroids and reserved keys.
 pub async fn split_or_expose<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
-    tree_key: &TreeKey,
+    tree_id: TreeId,
     source: PartitionKey,
     reserved: ReservedSplitKeys,
     centroids: [&PartitionCentroid; 2],
     source_centroid: Option<&PartitionCentroid>,
     atomic_plan: Option<&AtomicLeafSplitPlan<'_>>,
 ) -> Result<SplitStart> {
-    let split = match lock_split_source(txn, tree_key, source, reserved, centroids, source_centroid)
+    let split = match lock_split_source(txn, tree_id, source, reserved, centroids, source_centroid)
         .await?
     {
         Ok(split) => split,
@@ -204,20 +205,20 @@ pub async fn split_or_expose<T: WriteTxn>(
         && split.source_header.cache_epoch() == plan.snapshot_epoch
     {
         let manifest = txn.require_manifest()?;
-        let staged = stage_atomic_leaf_split(txn, manifest, tree_key, &split, plan);
+        let staged = stage_atomic_leaf_split(txn, manifest, tree_id, &split, plan);
         // The atomic split moves exactly the snapshot entries, so it fences the
         // source's counter: any concurrent membership change aborts it. An
         // over-budget complete split exposes in the same transaction instead.
         let fence = [leaf_counter_key(
             manifest.logical_index_id(),
-            tree_key,
+            tree_id,
             source,
         )];
         if let Some(outcome) = apply_if_admitted(txn, staged, &fence).await? {
             return Ok(outcome);
         }
     }
-    apply_expose_split_locked(txn, tree_key, &split)
+    apply_expose_split_locked(txn, tree_id, &split)
         .await
         .map(SplitStart::Exposure)
 }
@@ -232,6 +233,7 @@ enum SplitParent {
     },
     NewRoot {
         new_root: PartitionKey,
+        tree_key: TreeKey,
     },
 }
 
@@ -239,7 +241,7 @@ impl SplitParent {
     const fn parent_key(&self) -> PartitionKey {
         match *self {
             Self::Existing { parent, .. } => parent,
-            Self::NewRoot { new_root } => new_root,
+            Self::NewRoot { new_root, .. } => new_root,
         }
     }
 }
@@ -250,7 +252,7 @@ impl SplitParent {
 /// Returns `Err(outcome)` when the source cannot start a split now.
 async fn lock_split_source<'c, T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
-    tree_key: &TreeKey,
+    tree_id: TreeId,
     source: PartitionKey,
     reserved: ReservedSplitKeys,
     centroids: [&'c PartitionCentroid; 2],
@@ -277,7 +279,7 @@ async fn lock_split_source<'c, T: WriteTxn>(
     // changes do not conflict: exposure redirects later writes, and the drain
     // moves every entry the counter accounts for.
     let Some(source_header) =
-        header_for_update(txn, index, tree_key, source, Fence::Structure).await?
+        header_for_update(txn, index, tree_id, source, Fence::Structure).await?
     else {
         return Ok(Err(ExposeOutcome::SourceAdvanced));
     };
@@ -300,6 +302,7 @@ async fn lock_split_source<'c, T: WriteTxn>(
 
     let parent = if source_header.is_root() {
         let new_root = new_root.ok_or_else(Error::invalid_argument)?;
+        let tree_key = tree_manifest::read_tree_key_by_id(txn, index, tree_id).await?;
         let tree_manifest = expect_tree_manifest(
             txn.get_for_update(LogicalKey::TreeManifest {
                 index,
@@ -308,13 +311,13 @@ async fn lock_split_source<'c, T: WriteTxn>(
             .await?,
         )?
         .ok_or_else(corrupt)?;
-        if tree_manifest.root() != source {
+        if tree_manifest.tree_id() != tree_id || tree_manifest.root() != source {
             return Err(corrupt());
         }
-        SplitParent::NewRoot { new_root }
+        SplitParent::NewRoot { new_root, tree_key }
     } else {
         let (parent, parent_header, edge) =
-            resolve_and_lock_parent(txn, tree_key, source, source_header).await?;
+            resolve_and_lock_parent(txn, tree_id, source, source_header).await?;
         if !parent_accepts_split_exposure(parent_header) {
             return Ok(Err(ExposeOutcome::ParentNotAccepting));
         }
@@ -371,7 +374,7 @@ impl SplitTargets<'_> {
 fn stage_membership_edit(
     mutations: &mut MutationBuilder<'_>,
     manifest: &IndexManifest,
-    tree_key: &TreeKey,
+    tree_id: TreeId,
     parent: PartitionKey,
     before: PartitionHeader,
     after: PartitionHeader,
@@ -383,7 +386,7 @@ fn stage_membership_edit(
         mutations.put(
             LogicalKey::ChildEntry {
                 index,
-                tree_key: tree_key.clone(),
+                tree_id,
                 partition: parent,
                 child: *child,
             },
@@ -393,7 +396,7 @@ fn stage_membership_edit(
     if let Some(child) = removed {
         mutations.delete(LogicalKey::ChildEntry {
             index,
-            tree_key: tree_key.clone(),
+            tree_id,
             partition: parent,
             child,
         })?;
@@ -403,18 +406,18 @@ fn stage_membership_edit(
     stage_child_delta(
         mutations,
         index,
-        tree_key,
+        tree_id,
         parent,
         after.cache_epoch(),
         added_keys,
         removed.into_iter().collect(),
     )?;
-    stage_header(mutations, index, tree_key, parent, after)?;
+    stage_header(mutations, index, tree_id, parent, after)?;
     maintenance_hints::stage_transition(
         mutations,
         manifest.config(),
         index,
-        tree_key,
+        tree_id,
         parent,
         before,
         after,
@@ -428,6 +431,7 @@ fn stage_membership_edit(
 fn stage_new_root(
     mutations: &mut MutationBuilder<'_>,
     manifest: &IndexManifest,
+    tree_id: TreeId,
     tree_key: &TreeKey,
     new_root: PartitionKey,
     new_level: u32,
@@ -449,26 +453,26 @@ fn stage_new_root(
         mutations.put(
             LogicalKey::ChildEntry {
                 index,
-                tree_key: tree_key.clone(),
+                tree_id,
                 partition: new_root,
                 child,
             },
             PersistentValue::ChildEntry(ChildEntry::from_centroid(centroid.clone())),
         )?;
     }
-    stage_created_header(mutations, index, tree_key, new_root, header)?;
+    stage_created_header(mutations, index, tree_id, new_root, header)?;
     mutations.put(
         LogicalKey::TreeManifest {
             index,
             tree_key: tree_key.clone(),
         },
-        PersistentValue::TreeManifest(TreeManifest::new(new_root)),
+        PersistentValue::TreeManifest(TreeManifest::new(tree_id, new_root)),
     )?;
     maintenance_hints::stage_new_partition(
         mutations,
         manifest.config(),
         index,
-        tree_key,
+        tree_id,
         new_root,
         header,
     )?;
@@ -483,7 +487,7 @@ fn stage_new_root(
 fn stage_atomic_leaf_split<'manifest, T: WriteTxn>(
     txn: &WriteLogicalTxn<'manifest, T>,
     manifest: &'manifest IndexManifest,
-    tree_key: &TreeKey,
+    tree_id: TreeId,
     split: &SplitTargets<'_>,
     plan: &AtomicLeafSplitPlan<'_>,
 ) -> Result<(MutationBuilder<'manifest>, Option<LogicalRange>, SplitStart)> {
@@ -522,11 +526,11 @@ fn stage_atomic_leaf_split<'manifest, T: WriteTxn>(
         let target_header =
             PartitionHeader::new(1, count, 1, target_parent_hint, PartitionTransition::Ready)
                 .map_err(|_| corrupt())?;
-        stage_created_header(&mut mutations, index, tree_key, target, target_header)?;
+        stage_created_header(&mut mutations, index, tree_id, target, target_header)?;
         mutations.put(
             LogicalKey::LeafCenter {
                 index,
-                tree_key: tree_key.clone(),
+                tree_id,
                 partition: target,
             },
             PersistentValue::LeafCenter(LeafCenterValue::new(centers[slot].clone())),
@@ -535,7 +539,7 @@ fn stage_atomic_leaf_split<'manifest, T: WriteTxn>(
             &mut mutations,
             manifest.config(),
             index,
-            tree_key,
+            tree_id,
             target,
             target_header,
         )?;
@@ -561,7 +565,7 @@ fn stage_atomic_leaf_split<'manifest, T: WriteTxn>(
         stage_raw_leaf_move(
             &mut mutations,
             manifest,
-            tree_key,
+            tree_id,
             source,
             &entry,
             center,
@@ -584,7 +588,7 @@ fn stage_atomic_leaf_split<'manifest, T: WriteTxn>(
             stage_membership_edit(
                 &mut mutations,
                 manifest,
-                tree_key,
+                tree_id,
                 *parent,
                 *before,
                 after,
@@ -593,15 +597,23 @@ fn stage_atomic_leaf_split<'manifest, T: WriteTxn>(
             )?;
             (None, Some((*parent, *before, after)))
         }
-        SplitParent::NewRoot { new_root } => {
-            let _ = stage_new_root(&mut mutations, manifest, tree_key, *new_root, 2, &added)?;
-            (Some(*new_root), None)
+        SplitParent::NewRoot { new_root, tree_key } => {
+            let _ = stage_new_root(
+                &mut mutations,
+                manifest,
+                tree_id,
+                tree_key,
+                *new_root,
+                2,
+                &added,
+            )?;
+            (Some((*new_root, tree_key.clone())), None)
         }
     };
     let clear_range = Some(stage_source_retirement(
         &mut mutations,
         manifest,
-        tree_key,
+        tree_id,
         source,
         source_header,
     )?);
@@ -626,7 +638,7 @@ fn stage_atomic_leaf_split<'manifest, T: WriteTxn>(
 /// exist and none is read.
 async fn apply_expose_split_locked<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
-    tree_key: &TreeKey,
+    tree_id: TreeId,
     split: &SplitTargets<'_>,
 ) -> Result<ExposeOutcome> {
     let manifest = txn.require_manifest()?;
@@ -651,7 +663,7 @@ async fn apply_expose_split_locked<T: WriteTxn>(
         stage_created_header(
             &mut mutations,
             index,
-            tree_key,
+            tree_id,
             target,
             PartitionHeader::new(
                 level,
@@ -666,7 +678,7 @@ async fn apply_expose_split_locked<T: WriteTxn>(
             mutations.put(
                 LogicalKey::LeafCenter {
                     index,
-                    tree_key: tree_key.clone(),
+                    tree_id,
                     partition: target,
                 },
                 PersistentValue::LeafCenter(LeafCenterValue::new(
@@ -691,7 +703,7 @@ async fn apply_expose_split_locked<T: WriteTxn>(
             stage_membership_edit(
                 &mut mutations,
                 manifest,
-                tree_key,
+                tree_id,
                 *parent,
                 *before,
                 after,
@@ -703,7 +715,7 @@ async fn apply_expose_split_locked<T: WriteTxn>(
                 .map_err(|_| corrupt())?;
             (None, Some((*parent, *before, after)), updated_source)
         }
-        SplitParent::NewRoot { new_root } => {
+        SplitParent::NewRoot { new_root, tree_key } => {
             let source_centroid = split.source_centroid.ok_or_else(Error::invalid_argument)?;
             let [left_pair, right_pair] = split.pairs();
             let children = [(source, source_centroid), left_pair, right_pair];
@@ -711,6 +723,7 @@ async fn apply_expose_split_locked<T: WriteTxn>(
             let root_header = stage_new_root(
                 &mut mutations,
                 manifest,
+                tree_id,
                 tree_key,
                 *new_root,
                 new_level,
@@ -722,14 +735,18 @@ async fn apply_expose_split_locked<T: WriteTxn>(
                     PartitionTransition::DrainingSplit { left, right },
                 )
                 .map_err(|_| corrupt())?;
-            (Some((*new_root, root_header)), None, updated_source)
+            (
+                Some((*new_root, root_header, tree_key.clone())),
+                None,
+                updated_source,
+            )
         }
     };
 
     stage_header(
         &mut mutations,
         index,
-        tree_key,
+        tree_id,
         source,
         updated_source_header,
     )?;
@@ -737,7 +754,7 @@ async fn apply_expose_split_locked<T: WriteTxn>(
         &mut mutations,
         manifest.config(),
         index,
-        tree_key,
+        tree_id,
         source,
         source_header,
         updated_source_header,
@@ -766,13 +783,13 @@ async fn apply_expose_split_locked<T: WriteTxn>(
 /// `DrainingSplit` partition is non-root (Invariant 3).
 pub async fn finalize_split<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
-    tree_key: &TreeKey,
+    tree_id: TreeId,
     source: PartitionKey,
 ) -> Result<FinalizeOutcome> {
     let manifest = txn.require_manifest()?;
     let index = manifest.logical_index_id();
     // The exact source count fences every concurrent removal from the source.
-    let Some(header) = header_for_update(txn, index, tree_key, source, Fence::Exact).await? else {
+    let Some(header) = header_for_update(txn, index, tree_id, source, Fence::Exact).await? else {
         // Header is gone: a previous committed finalize completed this split.
         return Ok(FinalizeOutcome::AlreadyCompleted);
     };
@@ -794,7 +811,7 @@ pub async fn finalize_split<T: WriteTxn>(
     let mut mutations = txn.mutations();
     let mut promoted_targets = [header; 2];
     for (slot, target) in [left, right].into_iter().enumerate() {
-        let target_header = header_for_update(txn, index, tree_key, target, Fence::Structure)
+        let target_header = header_for_update(txn, index, tree_id, target, Fence::Structure)
             .await?
             .ok_or_else(corrupt)?;
         match target_header.transition() {
@@ -810,7 +827,7 @@ pub async fn finalize_split<T: WriteTxn>(
         stage_header(
             &mut mutations,
             index,
-            tree_key,
+            tree_id,
             target,
             promoted_target_header,
         )?;
@@ -818,7 +835,7 @@ pub async fn finalize_split<T: WriteTxn>(
             &mut mutations,
             manifest.config(),
             index,
-            tree_key,
+            tree_id,
             target,
             target_header,
             promoted_target_header,
@@ -829,10 +846,10 @@ pub async fn finalize_split<T: WriteTxn>(
     // Remove the source's unique incoming reference via advisory `parent_hint`
     // fast path (falling back to root-down scan on stale hint). Every
     // `DrainingSplit` partition is non-root (Invariant 3).
-    let incoming = resolve_and_lock_parent(txn, tree_key, source, header).await?;
+    let incoming = resolve_and_lock_parent(txn, tree_id, source, header).await?;
     let (parent, parent_before, parent_after) =
-        stage_remove_incoming_edge(&mut mutations, manifest, tree_key, source, incoming)?;
-    apply_remove_source_prefix(txn, mutations, manifest, tree_key, source, header).await?;
+        stage_remove_incoming_edge(&mut mutations, manifest, tree_id, source, incoming)?;
+    apply_remove_source_prefix(txn, mutations, manifest, tree_id, source, header).await?;
     Ok(FinalizeOutcome::Finalized {
         parent,
         targets: promoted_targets,
@@ -904,7 +921,7 @@ pub enum MergeOrBegin {
 /// `NoReadyTarget` if no legal `Ready` peer remains).
 pub async fn merge_or_begin<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
-    tree_key: &TreeKey,
+    tree_id: TreeId,
     source: PartitionKey,
     atomic_plan: Option<&AtomicLeafMergePlan<'_>>,
 ) -> Result<MergeOrBegin> {
@@ -912,7 +929,7 @@ pub async fn merge_or_begin<T: WriteTxn>(
     let index = manifest.logical_index_id();
     // The structure fence serializes transitions; `Ready -> Merging` then
     // redirects later inserts and the drain moves every counted entry.
-    let Some(header) = header_for_update(txn, index, tree_key, source, Fence::Structure).await?
+    let Some(header) = header_for_update(txn, index, tree_id, source, Fence::Structure).await?
     else {
         return Ok(MergeOrBegin::Begin(MergeStart::NotEligible));
     };
@@ -935,12 +952,12 @@ pub async fn merge_or_begin<T: WriteTxn>(
         && header.level() == 1
         && header.cache_epoch() == plan.snapshot_epoch
         && let Some(completed) =
-            try_atomic_leaf_merge(txn, manifest, tree_key, source, header, plan).await?
+            try_atomic_leaf_merge(txn, manifest, tree_id, source, header, plan).await?
     {
         return Ok(completed);
     }
 
-    apply_begin_merge_locked(txn, manifest, tree_key, source, header)
+    apply_begin_merge_locked(txn, manifest, tree_id, source, header)
         .await
         .map(MergeOrBegin::Begin)
 }
@@ -964,7 +981,7 @@ pub async fn merge_or_begin<T: WriteTxn>(
 async fn try_atomic_leaf_merge<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
     manifest: &IndexManifest,
-    tree_key: &TreeKey,
+    tree_id: TreeId,
     source: PartitionKey,
     source_header: PartitionHeader,
     plan: &AtomicLeafMergePlan<'_>,
@@ -983,21 +1000,21 @@ async fn try_atomic_leaf_merge<T: WriteTxn>(
     if let Some(hint) = source_header.parent_hint() {
         warm_keys.push(LogicalKey::Header {
             index,
-            tree_key: tree_key.clone(),
+            tree_id,
             partition: hint,
         });
         warm_keys.push(LogicalKey::ChildEntry {
             index,
-            tree_key: tree_key.clone(),
+            tree_id,
             partition: hint,
             child: source,
         });
     }
     for &partition in &targets {
-        warm_keys.extend(header_keys(index, tree_key, partition));
+        warm_keys.extend(header_keys(index, tree_id, partition));
         warm_keys.push(LogicalKey::LeafCenter {
             index,
-            tree_key: tree_key.clone(),
+            tree_id,
             partition,
         });
     }
@@ -1007,41 +1024,41 @@ async fn try_atomic_leaf_merge<T: WriteTxn>(
 
     if targets.is_empty() {
         let Some(witness) =
-            lock_incoming_edge_and_ready_witness(txn, tree_key, source, source_header).await?
+            lock_incoming_edge_and_ready_witness(txn, tree_id, source, source_header).await?
         else {
             return Ok(Some(MergeOrBegin::Begin(MergeStart::NoReadyTarget)));
         };
         targets.push(witness);
     }
     let Some(ready_targets) =
-        read_ready_targets(txn, manifest, tree_key, source, source_header, &targets).await?
+        read_ready_targets(txn, manifest, tree_id, source, source_header, &targets).await?
     else {
         return Ok(None);
     };
 
     // The atomic merge moves exactly the snapshot entries, so it fences the
     // source's counter: any concurrent membership change aborts it.
-    let mut fence = vec![leaf_counter_key(index, tree_key, source)];
-    fence.extend(ready_targets.header_keys(index, tree_key));
+    let mut fence = vec![leaf_counter_key(index, tree_id, source)];
+    fence.extend(ready_targets.header_keys(index, tree_id));
     let staged = async {
         let mut mutations = txn.mutations();
         let target_followups = stage_leaf_moves(
             txn,
             &mut mutations,
-            tree_key,
+            tree_id,
             &ready_targets,
             plan.moves,
             false,
         )
         .await?;
-        let incoming = resolve_parent(txn, manifest, tree_key, source, source_header).await?;
-        fence.extend(incoming_edge_keys(index, tree_key, incoming.0, source));
+        let incoming = resolve_parent(txn, manifest, tree_id, source, source_header).await?;
+        fence.extend(incoming_edge_keys(index, tree_id, incoming.0, source));
         let updated_parent =
-            stage_remove_incoming_edge(&mut mutations, manifest, tree_key, source, incoming)?;
+            stage_remove_incoming_edge(&mut mutations, manifest, tree_id, source, incoming)?;
         let clear = Some(stage_source_retirement(
             &mut mutations,
             manifest,
-            tree_key,
+            tree_id,
             source,
             source_header,
         )?);
@@ -1088,11 +1105,11 @@ async fn apply_if_admitted<T: WriteTxn, O>(
 async fn apply_begin_merge_locked<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
     manifest: &IndexManifest,
-    tree_key: &TreeKey,
+    tree_id: TreeId,
     source: PartitionKey,
     header: PartitionHeader,
 ) -> Result<MergeStart> {
-    if lock_incoming_edge_and_ready_witness(txn, tree_key, source, header)
+    if lock_incoming_edge_and_ready_witness(txn, tree_id, source, header)
         .await?
         .is_none()
     {
@@ -1104,12 +1121,12 @@ async fn apply_begin_merge_locked<T: WriteTxn>(
         .with_transition(PartitionTransition::Merging)
         .map_err(|_| corrupt())?;
     let mut mutations = txn.mutations();
-    stage_header(&mut mutations, index, tree_key, source, updated_header)?;
+    stage_header(&mut mutations, index, tree_id, source, updated_header)?;
     maintenance_hints::stage_transition(
         &mut mutations,
         manifest.config(),
         index,
-        tree_key,
+        tree_id,
         source,
         header,
         updated_header,
@@ -1142,10 +1159,10 @@ async fn apply_begin_merge_locked<T: WriteTxn>(
 #[cfg(any(test, feature = "test-support"))]
 pub async fn begin_merge<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
-    tree_key: &TreeKey,
+    tree_id: TreeId,
     source: PartitionKey,
 ) -> Result<MergeStart> {
-    match merge_or_begin(txn, tree_key, source, None).await? {
+    match merge_or_begin(txn, tree_id, source, None).await? {
         MergeOrBegin::Begin(start) => Ok(start),
         MergeOrBegin::CompletedAtomic { .. } => Err(corrupt()),
     }
@@ -1178,13 +1195,13 @@ pub enum FinalizeMergeOutcome {
 /// remains (ADR 0008). Roots never merge, so a `Merging` root is Corruption.
 pub async fn finalize_merge<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
-    tree_key: &TreeKey,
+    tree_id: TreeId,
     source: PartitionKey,
 ) -> Result<FinalizeMergeOutcome> {
     let manifest = txn.require_manifest()?;
     let index = manifest.logical_index_id();
     // The exact source count fences every concurrent removal from the source.
-    let Some(header) = header_for_update(txn, index, tree_key, source, Fence::Exact).await? else {
+    let Some(header) = header_for_update(txn, index, tree_id, source, Fence::Exact).await? else {
         return Ok(FinalizeMergeOutcome::AlreadyCompleted);
     };
     if !matches!(header.transition(), PartitionTransition::Merging) {
@@ -1197,10 +1214,10 @@ pub async fn finalize_merge<T: WriteTxn>(
         return Ok(FinalizeMergeOutcome::NotDrained);
     }
     let mut mutations = txn.mutations();
-    let incoming = resolve_and_lock_parent(txn, tree_key, source, header).await?;
+    let incoming = resolve_and_lock_parent(txn, tree_id, source, header).await?;
     let (parent, _, parent_after) =
-        stage_remove_incoming_edge(&mut mutations, manifest, tree_key, source, incoming)?;
-    apply_remove_source_prefix(txn, mutations, manifest, tree_key, source, header).await?;
+        stage_remove_incoming_edge(&mut mutations, manifest, tree_id, source, incoming)?;
+    apply_remove_source_prefix(txn, mutations, manifest, tree_id, source, header).await?;
     Ok(FinalizeMergeOutcome::Finalized {
         updated_parent: (parent, parent_after),
     })
@@ -1213,7 +1230,7 @@ pub async fn finalize_merge<T: WriteTxn>(
 fn stage_remove_incoming_edge(
     mutations: &mut MutationBuilder<'_>,
     manifest: &IndexManifest,
-    tree_key: &TreeKey,
+    tree_id: TreeId,
     source: PartitionKey,
     (parent, before, edge): (PartitionKey, PartitionHeader, ChildEntry),
 ) -> Result<(PartitionKey, PartitionHeader, PartitionHeader)> {
@@ -1222,7 +1239,7 @@ fn stage_remove_incoming_edge(
     stage_membership_edit(
         mutations,
         manifest,
-        tree_key,
+        tree_id,
         parent,
         before,
         after,
@@ -1238,11 +1255,11 @@ async fn apply_remove_source_prefix<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
     mut mutations: MutationBuilder<'_>,
     manifest: &IndexManifest,
-    tree_key: &TreeKey,
+    tree_id: TreeId,
     source: PartitionKey,
     header: PartitionHeader,
 ) -> Result<()> {
-    let clear_range = stage_source_retirement(&mut mutations, manifest, tree_key, source, header)?;
+    let clear_range = stage_source_retirement(&mut mutations, manifest, tree_id, source, header)?;
     txn.apply_final(mutations).await?;
     txn.clear_range(&clear_range).await?;
     Ok(())
@@ -1255,17 +1272,17 @@ async fn apply_remove_source_prefix<T: WriteTxn>(
 fn stage_source_retirement(
     mutations: &mut MutationBuilder<'_>,
     manifest: &IndexManifest,
-    tree_key: &TreeKey,
+    tree_id: TreeId,
     source: PartitionKey,
     header: PartitionHeader,
 ) -> Result<LogicalRange> {
     let index = manifest.logical_index_id();
-    maintenance_hints::stage_delete(mutations, index, tree_key, source)?;
+    maintenance_hints::stage_delete(mutations, index, tree_id, source)?;
     // The leaf's `LeafCounter` lives outside the partition prefix.
     if header.level() == 1 {
-        mutations.delete(leaf_counter_key(index, tree_key, source))?;
+        mutations.delete(leaf_counter_key(index, tree_id, source))?;
     }
-    LogicalRange::partition(manifest, tree_key, source)
+    LogicalRange::partition(manifest, tree_id, source)
 }
 
 #[cfg(test)]
@@ -1274,7 +1291,7 @@ mod tests {
 
     use bytes::Bytes;
 
-    use crate::api::{DataType, ErrorKind, FieldSchema, IndexConfig, Metric, Value};
+    use crate::api::{DataType, ErrorKind, FieldSchema, IndexConfig, Metric, TreeId, Value};
     use crate::search::rabitq::ValidatedRaBitQ;
     use crate::storage::WriteLogicalTxn;
     use crate::storage::backend::{AdmissionBudget, HardLimits};
@@ -1282,7 +1299,8 @@ mod tests {
     use crate::storage::test_support::{RecordingWriteTxn, empty_tree_key, id, pk};
     use crate::storage::values::{
         ChildEntry, IndexLifecycle, IndexManifest, LeafEntry, PartitionCentroid, PartitionHeader,
-        PartitionTransition, PersistentValue, RecordLocation, ValueCodec, child_entry_digest_u128,
+        PartitionTransition, PersistentValue, RecordLocation, TreeReverse, ValueCodec,
+        child_entry_digest_u128,
     };
 
     use super::{
@@ -1310,7 +1328,7 @@ mod tests {
     fn seed_origin_centers(
         raw: &mut RecordingWriteTxn,
         manifest: &IndexManifest,
-        tree_key: &TreeKey,
+        tree_id: TreeId,
         partitions: &[crate::api::PartitionKey],
     ) {
         let codec = ValueCodec::for_index(manifest);
@@ -1319,7 +1337,7 @@ mod tests {
         for &partition in partitions {
             let key = LogicalKey::LeafCenter {
                 index: manifest.logical_index_id(),
-                tree_key: tree_key.clone(),
+                tree_id,
                 partition,
             };
             let value = PersistentValue::LeafCenter(crate::storage::values::LeafCenterValue::new(
@@ -1341,6 +1359,7 @@ mod tests {
         let manifest = IndexManifest::new(IndexLifecycle::Active, id(1), config, [9; 32]).unwrap();
         let codec = ValueCodec::for_index(&manifest);
         let tree_key = empty_tree_key();
+        let tree_id = TreeId::INITIAL;
         let limits = HardLimits {
             max_key_bytes: 1_024,
             max_value_bytes: 4_096,
@@ -1351,21 +1370,31 @@ mod tests {
             mutation_key_overhead_bytes: 0,
         };
 
-        // Seed root Header (count 5 > max 4) and its `TreeManifest` pointing to pk(1).
+        // Seed root Header (count 5 > max 4) and its `TreeManifest` + `TreeReverse` pointing to pk(1).
         let mut raw = RecordingWriteTxn::default();
         raw.insert(
             Bytes::from(keys::tree_manifest_key(id(1), &tree_key)),
             Bytes::from(
                 codec
                     .encode(&PersistentValue::TreeManifest(
-                        crate::storage::values::TreeManifest::new(pk(1)),
+                        crate::storage::values::TreeManifest::new(tree_id, pk(1)),
                     ))
+                    .unwrap(),
+            ),
+        );
+        raw.insert(
+            Bytes::from(keys::tree_reverse_key(id(1), tree_id)),
+            Bytes::from(
+                codec
+                    .encode(&PersistentValue::TreeReverse(TreeReverse::new(
+                        tree_key.clone(),
+                    )))
                     .unwrap(),
             ),
         );
         for (key, value) in crate::storage::topology::header_entries(
             id(1),
-            &tree_key,
+            tree_id,
             pk(1),
             PartitionHeader::new(1, 5, 1, None, PartitionTransition::Ready).unwrap(),
         ) {
@@ -1375,7 +1404,7 @@ mod tests {
             );
         }
 
-        seed_origin_centers(&mut raw, &manifest, &tree_key, &[pk(1)]);
+        seed_origin_centers(&mut raw, &manifest, tree_id, &[pk(1)]);
         let left_c = PartitionCentroid::new(&[0.0_f32, 0.0]).unwrap();
         let right_c = PartitionCentroid::new(&[1.0_f32, 1.0]).unwrap();
         let source_c = PartitionCentroid::new(&[0.5_f32, 0.5]).unwrap();
@@ -1393,7 +1422,7 @@ mod tests {
             assert_eq!(
                 split_or_expose(
                     &mut txn,
-                    &tree_key,
+                    tree_id,
                     pk(1),
                     bad_targets,
                     [&left_c, &right_c],
@@ -1412,7 +1441,7 @@ mod tests {
         // `DrainingSplit { left: 10, right: 11 }`, and writes no `LogicalKey::Centroid`.
         let exposed = split_or_expose(
             &mut txn,
-            &tree_key,
+            tree_id,
             pk(1),
             ReservedSplitKeys::root(pk(9), pk(10), pk(11)),
             [&left_c, &right_c],
@@ -1424,19 +1453,20 @@ mod tests {
         let SplitStart::Exposure(ExposeOutcome::Exposed {
             left,
             right,
-            new_root: Some((new_root_pk, new_root_header)),
+            new_root: Some((new_root_pk, new_root_header, new_root_tree_key)),
             updated_parent: None,
         }) = exposed
         else {
             panic!("expected exposed root split, got {exposed:?}");
         };
         assert_eq!((new_root_pk, left, right), (pk(9), pk(10), pk(11)));
+        assert_eq!(new_root_tree_key, tree_key);
         assert_eq!(new_root_header.level(), 2);
         assert_eq!(new_root_header.entry_count(), 3);
         assert!(new_root_header.is_root());
 
         let tree_manifest_raw = Bytes::from(keys::tree_manifest_key(id(1), &tree_key));
-        let hint_raw = Bytes::from(keys::maintenance_hint_key(id(1), &tree_key, pk(1)));
+        let hint_raw = Bytes::from(keys::maintenance_hint_key(id(1), tree_id, pk(1)));
         let raw_after = txn.into_raw();
         assert!(raw_after.protected.contains(&tree_manifest_raw));
         assert!(raw_after.written.contains(&tree_manifest_raw));
@@ -1451,7 +1481,7 @@ mod tests {
         assert_eq!(
             split_or_expose(
                 &mut redrive,
-                &tree_key,
+                tree_id,
                 pk(1),
                 ReservedSplitKeys::root(pk(19), pk(20), pk(21)),
                 [&left_c, &right_c],
@@ -1470,7 +1500,7 @@ mod tests {
         assert_eq!(
             split_or_expose(
                 &mut redrive,
-                &tree_key,
+                tree_id,
                 pk(99),
                 ReservedSplitKeys::non_root(pk(20), pk(21)),
                 [&left_c, &right_c],
@@ -1494,7 +1524,7 @@ mod tests {
             .unwrap();
         let manifest = IndexManifest::new(IndexLifecycle::Active, id(1), config, [5; 32]).unwrap();
         let codec = ValueCodec::for_index(&manifest);
-        let tree_key = empty_tree_key();
+        let tree_id = TreeId::INITIAL;
         let limits = HardLimits {
             max_key_bytes: 1_024,
             max_value_bytes: 4_096,
@@ -1546,7 +1576,7 @@ mod tests {
             )
             .unwrap();
             for (key, value) in
-                crate::storage::topology::header_entries(id(1), &tree_key, pk(1), parent_before)
+                crate::storage::topology::header_entries(id(1), tree_id, pk(1), parent_before)
             {
                 put_kv(&mut raw, &key, &value);
             }
@@ -1554,7 +1584,7 @@ mod tests {
                 &mut raw,
                 &LogicalKey::ChildEntry {
                     index: id(1),
-                    tree_key: tree_key.clone(),
+                    tree_id,
                     partition: pk(1),
                     child: pk(2),
                 },
@@ -1564,7 +1594,7 @@ mod tests {
                 &mut raw,
                 &LogicalKey::ChildEntry {
                     index: id(1),
-                    tree_key: tree_key.clone(),
+                    tree_id,
                     partition: pk(1),
                     child: pk(3),
                 },
@@ -1572,25 +1602,25 @@ mod tests {
             );
             for (key, value) in crate::storage::topology::header_entries(
                 id(1),
-                &tree_key,
+                tree_id,
                 pk(2),
                 PartitionHeader::new(1, 5, 7, Some(pk(1)), PartitionTransition::Ready).unwrap(),
             ) {
                 put_kv(&mut raw, &key, &value);
             }
-            seed_origin_centers(&mut raw, &manifest, &tree_key, &[pk(2)]);
+            seed_origin_centers(&mut raw, &manifest, tree_id, &[pk(2)]);
             put_kv(
                 &mut raw,
                 &LogicalKey::MaintenanceHint {
                     index: id(1),
-                    tree_key: tree_key.clone(),
+                    tree_id,
                     partition: pk(2),
                 },
                 &PersistentValue::MaintenanceHint,
             );
             for (rec_id, raw_entry) in &entries {
                 raw.insert(
-                    Bytes::from(keys::leaf_entry_key(id(1), &tree_key, pk(2), rec_id).unwrap()),
+                    Bytes::from(keys::leaf_entry_key(id(1), tree_id, pk(2), rec_id).unwrap()),
                     raw_entry.clone(),
                 );
                 put_kv(
@@ -1599,7 +1629,7 @@ mod tests {
                         index: id(1),
                         id: rec_id.clone(),
                     },
-                    &PersistentValue::RecordLocation(RecordLocation::new(tree_key.clone(), pk(2))),
+                    &PersistentValue::RecordLocation(RecordLocation::new(tree_id, pk(2))),
                 );
             }
 
@@ -1613,7 +1643,7 @@ mod tests {
             let mut txn = WriteLogicalTxn::for_index(raw, &manifest, limits, budget);
             let outcome = split_or_expose(
                 &mut txn,
-                &tree_key,
+                tree_id,
                 pk(2),
                 ReservedSplitKeys::non_root(pk(10), pk(11)),
                 [&left_c, &right_c],
@@ -1652,23 +1682,23 @@ mod tests {
             assert_eq!(
                 after.protected,
                 vec![
-                    Bytes::from(keys::header_key(id(1), &tree_key, pk(2))),
-                    Bytes::from(keys::header_key(id(1), &tree_key, pk(1))),
-                    Bytes::from(keys::child_entry_key(id(1), &tree_key, pk(1), pk(2))),
-                    Bytes::from(keys::leaf_counter_key(id(1), &tree_key, pk(2))),
+                    Bytes::from(keys::header_key(id(1), tree_id, pk(2))),
+                    Bytes::from(keys::header_key(id(1), tree_id, pk(1))),
+                    Bytes::from(keys::child_entry_key(id(1), tree_id, pk(1), pk(2))),
+                    Bytes::from(keys::leaf_counter_key(id(1), tree_id, pk(2))),
                 ]
             );
             assert_eq!(after.cleared.len(), 1);
             // Source prefix and MaintenanceHint(source) are completely gone.
-            let source_prefix = keys::partition_range(id(1), &tree_key, pk(2));
+            let source_prefix = keys::partition_range(id(1), tree_id, pk(2));
             assert!(after.read.data.keys().all(
                 |k| k.as_slice() < source_prefix.start() || k.as_slice() >= source_prefix.end()
             ));
-            assert!(!after.contains(&(keys::maintenance_hint_key(id(1), &tree_key, pk(2)))));
+            assert!(!after.contains(&(keys::maintenance_hint_key(id(1), tree_id, pk(2)))));
             // Single +2/-1 ChildDelta persisted at parent epoch 5.
             let delta_key = LogicalKey::ChildDelta {
                 index: id(1),
-                tree_key: tree_key.clone(),
+                tree_id,
                 partition: pk(1),
                 epoch: 5,
             };
@@ -1688,6 +1718,7 @@ mod tests {
     fn seed_two_leaf_merge_fixture(
         manifest: &IndexManifest,
         tree_key: &TreeKey,
+        tree_id: TreeId,
         source_entries: &[(Bytes, Bytes)],
         source_epoch: u64,
         peer_count: u32,
@@ -1723,10 +1754,21 @@ mod tests {
                 index: id(1),
                 tree_key: tree_key.clone(),
             },
-            &PersistentValue::TreeManifest(crate::storage::values::TreeManifest::new(pk(1))),
+            &PersistentValue::TreeManifest(crate::storage::values::TreeManifest::new(
+                tree_id,
+                pk(1),
+            )),
+        );
+        put_kv(
+            &mut raw,
+            &LogicalKey::TreeReverse {
+                index: id(1),
+                tree_id,
+            },
+            &PersistentValue::TreeReverse(TreeReverse::new(tree_key.clone())),
         );
         for (key, value) in
-            crate::storage::topology::header_entries(id(1), tree_key, pk(1), parent_before)
+            crate::storage::topology::header_entries(id(1), tree_id, pk(1), parent_before)
         {
             put_kv(&mut raw, &key, &value);
         }
@@ -1734,7 +1776,7 @@ mod tests {
             &mut raw,
             &LogicalKey::ChildEntry {
                 index: id(1),
-                tree_key: tree_key.clone(),
+                tree_id,
                 partition: pk(1),
                 child: pk(2),
             },
@@ -1744,7 +1786,7 @@ mod tests {
             &mut raw,
             &LogicalKey::ChildEntry {
                 index: id(1),
-                tree_key: tree_key.clone(),
+                tree_id,
                 partition: pk(1),
                 child: pk(3),
             },
@@ -1752,7 +1794,7 @@ mod tests {
         );
         for (key, value) in crate::storage::topology::header_entries(
             id(1),
-            tree_key,
+            tree_id,
             pk(2),
             PartitionHeader::new(
                 1,
@@ -1767,25 +1809,25 @@ mod tests {
         }
         for (key, value) in crate::storage::topology::header_entries(
             id(1),
-            tree_key,
+            tree_id,
             pk(3),
             PartitionHeader::new(1, peer_count, 2, Some(pk(1)), peer_transition).unwrap(),
         ) {
             put_kv(&mut raw, &key, &value);
         }
-        seed_origin_centers(&mut raw, manifest, tree_key, &[pk(2), pk(3)]);
+        seed_origin_centers(&mut raw, manifest, tree_id, &[pk(2), pk(3)]);
         put_kv(
             &mut raw,
             &LogicalKey::MaintenanceHint {
                 index: id(1),
-                tree_key: tree_key.clone(),
+                tree_id,
                 partition: pk(2),
             },
             &PersistentValue::MaintenanceHint,
         );
         for (rec_id, raw_entry) in source_entries {
             raw.insert(
-                Bytes::from(keys::leaf_entry_key(id(1), tree_key, pk(2), rec_id).unwrap()),
+                Bytes::from(keys::leaf_entry_key(id(1), tree_id, pk(2), rec_id).unwrap()),
                 raw_entry.clone(),
             );
             put_kv(
@@ -1794,7 +1836,7 @@ mod tests {
                     index: id(1),
                     id: rec_id.clone(),
                 },
-                &PersistentValue::RecordLocation(RecordLocation::new(tree_key.clone(), pk(2))),
+                &PersistentValue::RecordLocation(RecordLocation::new(tree_id, pk(2))),
             );
         }
         (raw, parent_before, peer_digest)
@@ -1811,6 +1853,7 @@ mod tests {
         let manifest = IndexManifest::new(IndexLifecycle::Active, id(1), config, [5; 32]).unwrap();
         let codec = ValueCodec::for_index(&manifest);
         let tree_key = empty_tree_key();
+        let tree_id = TreeId::INITIAL;
         let limits = HardLimits {
             max_key_bytes: 1_024,
             max_value_bytes: 4_096,
@@ -1839,6 +1882,7 @@ mod tests {
             let (raw, parent_before, peer_digest) = seed_two_leaf_merge_fixture(
                 &manifest,
                 &tree_key,
+                tree_id,
                 &entries,
                 7,
                 5,
@@ -1850,7 +1894,7 @@ mod tests {
                 moves: &merge_moves(&entries, &targets),
             };
             let mut txn = WriteLogicalTxn::for_index(raw, &manifest, limits, budget);
-            let outcome = merge_or_begin(&mut txn, &tree_key, pk(2), Some(&plan))
+            let outcome = merge_or_begin(&mut txn, tree_id, pk(2), Some(&plan))
                 .await
                 .unwrap();
             let MergeOrBegin::CompletedAtomic {
@@ -1869,26 +1913,20 @@ mod tests {
 
             let after = txn.into_raw();
             assert_eq!(after.cleared.len(), 1);
-            let source_prefix = keys::partition_range(id(1), &tree_key, pk(2));
+            let source_prefix = keys::partition_range(id(1), tree_id, pk(2));
             assert!(after.read.data.keys().all(
                 |k| k.as_slice() < source_prefix.start() || k.as_slice() >= source_prefix.end()
             ));
-            assert!(!after.contains(&(keys::maintenance_hint_key(id(1), &tree_key, pk(2)))));
+            assert!(!after.contains(&(keys::maintenance_hint_key(id(1), tree_id, pk(2)))));
             // Peer pk(3) crossed max_leaf=4 so it now has a MaintenanceHint and count=5.
-            assert!(after.contains(&(keys::maintenance_hint_key(id(1), &tree_key, pk(3)))));
-            let peer_key = LogicalKey::Header {
-                index: id(1),
-                tree_key: tree_key.clone(),
-                partition: pk(3),
-            };
+            assert!(after.contains(&(keys::maintenance_hint_key(id(1), tree_id, pk(3)))));
             let peer_counter = crate::storage::values::LeafCounter::decode_raw(
                 after
-                    .value(&(keys::leaf_counter_key(id(1), &tree_key, pk(3))))
+                    .value(&(keys::leaf_counter_key(id(1), tree_id, pk(3))))
                     .unwrap()
                     .clone(),
             )
             .unwrap();
-            let _ = &peer_key;
             assert_eq!(peer_counter.entry_count(), 7);
             assert_eq!(peer_counter.cache_epoch(), 4);
             // Both records moved to pk(3), re-encoded against its center, with
@@ -1900,7 +1938,7 @@ mod tests {
             .unwrap();
             for (rec_id, raw_entry) in &entries {
                 let moved = after
-                    .value(&(keys::leaf_entry_key(id(1), &tree_key, pk(3), rec_id).unwrap()))
+                    .value(&(keys::leaf_entry_key(id(1), tree_id, pk(3), rec_id).unwrap()))
                     .unwrap();
                 let code_len = reencoded.as_bytes().len();
                 assert_eq!(
@@ -1927,12 +1965,13 @@ mod tests {
                 else {
                     panic!("expected location");
                 };
+                assert_eq!(loc.tree_id(), tree_id);
                 assert_eq!(loc.leaf(), pk(3));
             }
             // Single -pk(2) ChildDelta persisted at parent epoch 5.
             let delta_key = LogicalKey::ChildDelta {
                 index: id(1),
-                tree_key: tree_key.clone(),
+                tree_id,
                 partition: pk(1),
                 epoch: 5,
             };
@@ -1955,6 +1994,7 @@ mod tests {
             let (raw_empty, _, _) = seed_two_leaf_merge_fixture(
                 &manifest,
                 &tree_key,
+                tree_id,
                 &[],
                 9,
                 3,
@@ -1965,7 +2005,7 @@ mod tests {
                 moves: &[],
             };
             let mut txn_empty = WriteLogicalTxn::for_index(raw_empty, &manifest, limits, budget);
-            let outcome_empty = merge_or_begin(&mut txn_empty, &tree_key, pk(2), Some(&empty_plan))
+            let outcome_empty = merge_or_begin(&mut txn_empty, tree_id, pk(2), Some(&empty_plan))
                 .await
                 .unwrap();
             let MergeOrBegin::CompletedAtomic {
@@ -1982,7 +2022,7 @@ mod tests {
             assert!(
                 after_empty
                     .protected
-                    .contains(&Bytes::from(keys::header_key(id(1), &tree_key, pk(3))))
+                    .contains(&Bytes::from(keys::header_key(id(1), tree_id, pk(3))))
             );
             assert!(after_empty.read.data.keys().all(
                 |k| k.as_slice() < source_prefix.start() || k.as_slice() >= source_prefix.end()
@@ -1999,6 +2039,7 @@ mod tests {
         let manifest = IndexManifest::new(IndexLifecycle::Active, id(1), config, [5; 32]).unwrap();
         let codec = ValueCodec::for_index(&manifest);
         let tree_key = empty_tree_key();
+        let tree_id = TreeId::INITIAL;
         let limits = HardLimits {
             max_key_bytes: 1_024,
             max_value_bytes: 4_096,
@@ -2023,6 +2064,7 @@ mod tests {
         let (raw, _, _) = seed_two_leaf_merge_fixture(
             &manifest,
             &tree_key,
+            tree_id,
             &entries,
             8,
             3,
@@ -2034,7 +2076,7 @@ mod tests {
         };
         let mut txn = WriteLogicalTxn::for_index(raw, &manifest, limits, budget);
         assert_eq!(
-            merge_or_begin(&mut txn, &tree_key, pk(2), Some(&plan))
+            merge_or_begin(&mut txn, tree_id, pk(2), Some(&plan))
                 .await
                 .unwrap(),
             MergeOrBegin::Begin(MergeStart::Started)
@@ -2044,6 +2086,7 @@ mod tests {
         let (raw, _, _) = seed_two_leaf_merge_fixture(
             &manifest,
             &tree_key,
+            tree_id,
             &entries,
             7,
             3,
@@ -2054,7 +2097,7 @@ mod tests {
         );
         let mut txn = WriteLogicalTxn::for_index(raw, &manifest, limits, budget);
         assert_eq!(
-            merge_or_begin(&mut txn, &tree_key, pk(2), Some(&plan))
+            merge_or_begin(&mut txn, tree_id, pk(2), Some(&plan))
                 .await
                 .unwrap(),
             MergeOrBegin::Begin(MergeStart::NoReadyTarget)
@@ -2072,6 +2115,7 @@ mod tests {
         let (raw, _, _) = seed_two_leaf_merge_fixture(
             &manifest,
             &tree_key,
+            tree_id,
             &entries,
             7,
             3,
@@ -2079,7 +2123,7 @@ mod tests {
         );
         let mut txn = WriteLogicalTxn::for_index(raw, &manifest, limits, tight_budget);
         assert_eq!(
-            merge_or_begin(&mut txn, &tree_key, pk(2), Some(&plan))
+            merge_or_begin(&mut txn, tree_id, pk(2), Some(&plan))
                 .await
                 .unwrap(),
             MergeOrBegin::Begin(MergeStart::Started)
@@ -2088,14 +2132,14 @@ mod tests {
         let header = |partition| {
             encode(LogicalKey::Header {
                 index: id(1),
-                tree_key: tree_key.clone(),
+                tree_id,
                 partition,
             })
         };
         let protected: BTreeSet<Bytes> = txn.into_raw().protected.into_iter().collect();
         let source_edge = encode(LogicalKey::ChildEntry {
             index: id(1),
-            tree_key: tree_key.clone(),
+            tree_id,
             partition: pk(1),
             child: pk(2),
         });

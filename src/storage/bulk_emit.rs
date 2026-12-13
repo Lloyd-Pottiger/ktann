@@ -7,7 +7,7 @@
 
 use bytes::Bytes;
 
-use crate::api::{Error, ErrorKind, PartitionKey, Record, Result, Value};
+use crate::api::{Error, ErrorKind, PartitionKey, Record, Result, TreeId, Value};
 use crate::bulk::digest::ConservationDigest;
 use crate::search::rabitq::ValidatedRaBitQ;
 use crate::storage::backend::HardLimits;
@@ -15,7 +15,7 @@ use crate::storage::keys::{self, LogicalKey, TreeKey};
 use crate::storage::values::{
     ChildEntry, IndexManifest, LeafCenterValue, LeafCounter, LeafEntry, LeafHeader,
     PartitionCentroid, PartitionHeader, PartitionTransition, PersistentValue, RecordLocation,
-    StoredHeader, TreeManifest, ValueCodec, child_entries_digest_u128, source,
+    StoredHeader, TreeManifest, TreeReverse, ValueCodec, child_entries_digest_u128, source,
 };
 
 /// Ordered serving KV output buffer with hard-limit-checked push helpers.
@@ -90,10 +90,11 @@ pub(crate) fn validate_record_limits(
     Ok(())
 }
 
-/// Encodes one Tree Manifest pointing to the tree's initial root `PartitionKey`.
+/// Encodes one Tree Manifest pointing to the tree's Tree ID and initial root `PartitionKey`.
 pub(crate) fn encode_tree_manifest(
     manifest: &IndexManifest,
     tree_key: &TreeKey,
+    tree_id: TreeId,
     hard_limits: HardLimits,
     root: PartitionKey,
 ) -> Result<(Bytes, Bytes)> {
@@ -104,7 +105,25 @@ pub(crate) fn encode_tree_manifest(
             index: manifest.logical_index_id(),
             tree_key: tree_key.clone(),
         },
-        PersistentValue::TreeManifest(TreeManifest::new(root)),
+        PersistentValue::TreeManifest(TreeManifest::new(tree_id, root)),
+    )
+}
+
+/// Encodes one reverse-directory row mapping `tree_id` back to its canonical `tree_key`.
+pub(crate) fn encode_tree_reverse(
+    manifest: &IndexManifest,
+    tree_id: TreeId,
+    tree_key: &TreeKey,
+    hard_limits: HardLimits,
+) -> Result<(Bytes, Bytes)> {
+    encode_kv(
+        ValueCodec::for_index(manifest),
+        hard_limits,
+        LogicalKey::TreeReverse {
+            index: manifest.logical_index_id(),
+            tree_id,
+        },
+        PersistentValue::TreeReverse(TreeReverse::new(tree_key.clone())),
     )
 }
 
@@ -112,6 +131,7 @@ pub(crate) fn encode_tree_manifest(
 pub(crate) struct RecordGroupEntry {
     pub id: Bytes,
     pub tree_key: TreeKey,
+    pub tree_id: TreeId,
     pub leaf: PartitionKey,
     pub fields_bytes: Bytes,
     pub record_bytes: Bytes,
@@ -145,6 +165,7 @@ pub(crate) fn encode_record_group(
 
         location_digest.add_assign(ConservationDigest::from_membership(
             entry.tree_key.as_bytes(),
+            entry.tree_id,
             entry.leaf,
             &entry.id,
             &entry.fields_bytes,
@@ -161,7 +182,7 @@ pub(crate) fn encode_record_group(
                 index: index_id,
                 id: entry.id.clone(),
             },
-            PersistentValue::RecordLocation(RecordLocation::new(entry.tree_key, entry.leaf)),
+            PersistentValue::RecordLocation(RecordLocation::new(entry.tree_id, entry.leaf)),
         )?;
         if let Some(pay_bytes) = entry.payload_bytes {
             acc.push_raw_checked(
@@ -217,11 +238,16 @@ impl<'a> LeafBatchEmitter<'a> {
 
     /// Encodes one Leaf Partition (`Header`, `LeafCounter`, `LeafCenter`, and `LeafEntry` KVs).
     ///
-    /// Leaves must be pushed in strict ascending `(tree_key, partition)` order, and `entries`
+    /// Leaves must be pushed in strict ascending `(tree_id, partition)` order, and `entries`
     /// must yield `(id, rotated_vector, raw_leaf_fields)` in strict ascending Record-ID order.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "leaf emission needs tree_key for conservation binding alongside tree_id, partition, and entries"
+    )]
     pub(crate) fn push_leaf<'r>(
         &mut self,
         tree_key: &TreeKey,
+        tree_id: TreeId,
         partition: PartitionKey,
         parent_hint: Option<PartitionKey>,
         is_single_leaf_root: bool,
@@ -250,7 +276,7 @@ impl<'a> LeafBatchEmitter<'a> {
                 self.hard_limits,
                 LogicalKey::LeafEntry {
                     index: index_id,
-                    tree_key: tree_key.clone(),
+                    tree_id,
                     partition,
                     id: id.clone(),
                 },
@@ -260,6 +286,7 @@ impl<'a> LeafBatchEmitter<'a> {
             self.membership_digest
                 .add_assign(ConservationDigest::from_membership(
                     tree_key.as_bytes(),
+                    tree_id,
                     partition,
                     id,
                     fields_bytes,
@@ -272,7 +299,7 @@ impl<'a> LeafBatchEmitter<'a> {
             self.hard_limits,
             LogicalKey::Header {
                 index: index_id,
-                tree_key: tree_key.clone(),
+                tree_id,
                 partition,
             },
             PersistentValue::PartitionHeader(StoredHeader::Leaf(LeafHeader::new(
@@ -285,7 +312,7 @@ impl<'a> LeafBatchEmitter<'a> {
             self.hard_limits,
             LogicalKey::LeafCounter {
                 index: index_id,
-                tree_key: tree_key.clone(),
+                tree_id,
                 partition,
             },
             PersistentValue::LeafCounter(LeafCounter::new(u64::from(count), 1)),
@@ -295,7 +322,7 @@ impl<'a> LeafBatchEmitter<'a> {
             self.hard_limits,
             LogicalKey::LeafCenter {
                 index: index_id,
-                tree_key: tree_key.clone(),
+                tree_id,
                 partition,
             },
             PersistentValue::LeafCenter(LeafCenterValue::new(center.clone())),
@@ -304,7 +331,7 @@ impl<'a> LeafBatchEmitter<'a> {
         if !is_single_leaf_root {
             self.edge_def_digest
                 .add_assign(ConservationDigest::from_edge(
-                    tree_key.as_bytes(),
+                    tree_id,
                     partition,
                     center.code_ref(),
                     centroid.dispersion(),
@@ -346,7 +373,7 @@ pub(crate) struct EncodedInternalPartition {
 )]
 pub(crate) fn encode_internal_partition(
     manifest: &IndexManifest,
-    tree_key: &TreeKey,
+    tree_id: TreeId,
     partition: PartitionKey,
     level: u32,
     parent_hint: Option<PartitionKey>,
@@ -375,7 +402,7 @@ pub(crate) fn encode_internal_partition(
         hard_limits,
         LogicalKey::Header {
             index: index_id,
-            tree_key: tree_key.clone(),
+            tree_id,
             partition,
         },
         PersistentValue::PartitionHeader(StoredHeader::Internal(header)),
@@ -383,7 +410,7 @@ pub(crate) fn encode_internal_partition(
 
     let edge_def_digest = if partition != PartitionKey::INITIAL_ROOT {
         ConservationDigest::from_edge(
-            tree_key.as_bytes(),
+            tree_id,
             partition,
             centroid.code().code_ref(),
             centroid.dispersion(),
@@ -395,7 +422,7 @@ pub(crate) fn encode_internal_partition(
     let mut edge_ref_digest = ConservationDigest::ZERO;
     for (child_pk, child_centroid) in children {
         edge_ref_digest.add_assign(ConservationDigest::from_edge(
-            tree_key.as_bytes(),
+            tree_id,
             child_pk,
             child_centroid.code().code_ref(),
             child_centroid.dispersion(),
@@ -405,7 +432,7 @@ pub(crate) fn encode_internal_partition(
             hard_limits,
             LogicalKey::ChildEntry {
                 index: index_id,
-                tree_key: tree_key.clone(),
+                tree_id,
                 partition,
                 child: child_pk,
             },

@@ -190,11 +190,12 @@ async fn first_leaf_record_id(
     partition: PartitionKey,
 ) -> Bytes {
     let manifest = crate::support::read_manifest(backend, index_id).await;
+    let tree_id =
+        crate::support::builders::tree_id_of(backend, &manifest, &tree_key_for(bucket)).await;
     let raw = backend.begin_read().await.expect("begin read");
     let mut txn = ReadLogicalTxn::for_index(raw, &manifest);
-    let range =
-        ktann::storage::LogicalRange::leaf_entries(&manifest, &tree_key_for(bucket), partition)
-            .expect("leaf entries range");
+    let range = ktann::storage::LogicalRange::leaf_entries(&manifest, tree_id, partition)
+        .expect("leaf entries range");
     let items = audit::scan_all(&mut txn, &range)
         .await
         .expect("scan leaf entries");
@@ -504,7 +505,7 @@ async fn queue_loss_leaves_searchable_state_and_reopen_resumes_it() {
             .expect("config"),
     )
     .expect("runtime");
-    // Let the cold Runtime's first PartitionKeyPool refill commit succeed
+    // Let the cold Runtime's first KeyPool refill commit succeed
     // normally so the injected UnknownApplied lands on the expose_split commit.
     backend.push_fault(CommitFault::Normal).expect("refill");
     backend
@@ -638,7 +639,7 @@ async fn unknown_outcome_retires_and_rediscovery_resumes(fault: CommitFault, nam
             .expect("backoff"),
     )
     .expect("runtime");
-    // Let the cold Runtime's first PartitionKeyPool refill commit succeed
+    // Let the cold Runtime's first KeyPool refill commit succeed
     // normally so the injected fault lands on the atomic leaf-split commit.
     backend.push_fault(CommitFault::Normal).expect("refill");
     backend.push_fault(fault).expect("fault");
@@ -731,7 +732,7 @@ async fn unknown_outcome_recovers_in_process_after_backoff() {
             .expect("config"),
     )
     .expect("runtime");
-    // Let the cold Runtime's first PartitionKeyPool refill commit succeed
+    // Let the cold Runtime's first KeyPool refill commit succeed
     // normally so the injected fault lands on the atomic leaf-split commit.
     backend.push_fault(CommitFault::Normal).expect("refill");
     backend
@@ -851,7 +852,8 @@ async fn crash_restart_recovers_all_actionable_and_intermediate_states_without_s
     // Bucket 1: oversized Ready root (already actionable with persisted hint).
 
     // Bucket 2: DrainingSplit source + two ReceivingSplit targets.
-    split::expose_targets(&backend, &manifest, &tree_key_for(2), root, &retry)
+    let tid_2 = crate::support::builders::tree_id_of(&backend, &manifest, &tree_key_for(2)).await;
+    split::expose_targets(&backend, &manifest, tid_2, root, &retry)
         .await
         .expect("expose split bucket 2");
 
@@ -860,8 +862,9 @@ async fn crash_restart_recovers_all_actionable_and_intermediate_states_without_s
     let mut underfilled_leaf_4 = None;
     for bucket in [3_i64, 4_i64] {
         let tk = tree_key_for(bucket);
+        let tid = crate::support::builders::tree_id_of(&backend, &manifest, &tk).await;
         for _ in 0..16_u64 {
-            fixup::advance_partition(&backend, &manifest, &tk, root, &retry)
+            fixup::advance_partition(&backend, &manifest, tid, root, &retry)
                 .await
                 .expect("complete split");
             let partitions = audit::list_partitions(&backend, index_id)
@@ -893,10 +896,11 @@ async fn crash_restart_recovers_all_actionable_and_intermediate_states_without_s
     }
 
     // Bucket 4: place the undersized leaf into durable Merging state.
+    let tid_4 = crate::support::builders::tree_id_of(&backend, &manifest, &tree_key_for(4)).await;
     merge::begin_merge(
         &backend,
         &manifest,
-        &tree_key_for(4),
+        tid_4,
         underfilled_leaf_4.expect("bucket 4 leaf"),
         &retry,
     )
@@ -1023,10 +1027,11 @@ async fn search_is_strictly_read_only_and_enqueues_no_fixups() {
     let manifest = crate::support::read_manifest(&backend, index_id).await;
     let seed_config = runtime_config(0, 4, 1);
     let retry = RetryPolicy::for_fixup(&seed_config);
+    let tid_7 = crate::support::builders::tree_id_of(&backend, &manifest, &tree_key_for(7)).await;
     split::expose_targets(
         &backend,
         &manifest,
-        &tree_key_for(7),
+        tid_7,
         PartitionKey::new(1).expect("root"),
         &retry,
     )
@@ -1164,23 +1169,17 @@ async fn stale_maintenance_hints_are_cleaned_without_touching_actionable_state()
 
     // Inject stale empty hints: an idempotent one for the healthy Ready root
     // in bucket 1, and one for a non-existent partition in bucket 1.
+    let manifest = crate::support::read_manifest(&backend, index_id).await;
+    let tid_1 = crate::support::builders::tree_id_of(&backend, &manifest, &tree_key_for(1)).await;
     raw_put(
         &backend,
-        keys::maintenance_hint_key(
-            index_id,
-            &tree_key_for(1),
-            PartitionKey::new(1).expect("pk"),
-        ),
+        keys::maintenance_hint_key(index_id, tid_1, PartitionKey::new(1).expect("pk")),
         Bytes::new(),
     )
     .await;
     raw_put(
         &backend,
-        keys::maintenance_hint_key(
-            index_id,
-            &tree_key_for(1),
-            PartitionKey::new(999).expect("pk"),
-        ),
+        keys::maintenance_hint_key(index_id, tid_1, PartitionKey::new(999).expect("pk")),
         Bytes::new(),
     )
     .await;
@@ -1346,9 +1345,10 @@ async fn external_progress_probe_defers_active_remote_and_takes_over_stalled() {
     }
     let root = PartitionKey::new(1).expect("root");
     let tk = tree_key_for(7);
+    let tid = crate::support::builders::tree_id_of(&backend, &manifest, &tk).await;
     let retry = RetryPolicy::for_fixup(&runtime_config(0, 4, 8));
     // Expose the split so `pk(1)` is durably `DrainingSplit(count = 12)` with a hint.
-    let exposed = ktann::maintenance::split::expose_targets(&backend, &manifest, &tk, root, &retry)
+    let exposed = ktann::maintenance::split::expose_targets(&backend, &manifest, tid, root, &retry)
         .await
         .expect("expose");
     assert!(matches!(
@@ -1389,7 +1389,7 @@ async fn external_progress_probe_defers_active_remote_and_takes_over_stalled() {
     // Simulate active remote progress before the first probe fires: drain one
     // batch (12 -> 4). On the next probe (~200-250ms), the peer observes
     // progress (4 < 12) and re-defers for another [200ms, 250ms] with zero writes.
-    let drained = ktann::maintenance::split::drain_batch(&backend, &manifest, &tk, root, &retry)
+    let drained = ktann::maintenance::split::drain_batch(&backend, &manifest, tid, root, &retry)
         .await
         .expect("remote drain batch");
     assert_eq!(

@@ -100,15 +100,6 @@ impl TreeKey {
         Ok(())
     }
 
-    /// Validates and shares an encoded Tree Key prefix of a larger key.
-    ///
-    /// The returned Tree Key borrows the leading `consumed` bytes of `bytes`
-    /// instead of copying them.
-    pub(super) fn from_prefix(types: &[DataType], bytes: &Bytes) -> Result<(Self, usize)> {
-        let consumed = check_fields(types, bytes)?;
-        Ok((Self(bytes.slice(..consumed)), consumed))
-    }
-
     /// Validates and shares an already encoded complete Tree Key.
     ///
     /// Malformed, truncated, noncanonical, overlong, or trailing bytes fail as

@@ -4,9 +4,9 @@
 
 use bytes::Bytes;
 
-use crate::api::{Error, ErrorKind, LogicalIndexId, PartitionKey, Result};
+use crate::api::{Error, ErrorKind, LogicalIndexId, PartitionKey, Result, TreeId};
 use crate::storage::backend::{ScanLimits, WriteTxn};
-use crate::storage::keys::{LogicalKey, TreeKey};
+use crate::storage::keys::LogicalKey;
 use crate::storage::values::{
     ChildEntry, IndexManifest, PartitionCentroid, PartitionHeader, PartitionState,
     PartitionTransition, ValueCodec, expect_child_entry, expect_stored_header,
@@ -60,7 +60,7 @@ fn parse_raw_child_key(
 async fn find_incoming_edge_in<R: LogicalReader>(
     reader: &mut R,
     manifest: &IndexManifest,
-    tree_key: &TreeKey,
+    tree_id: TreeId,
     child: PartitionKey,
     parent_bodies: &[PartitionKey],
 ) -> Result<(PartitionKey, ChildEntry)> {
@@ -72,7 +72,7 @@ async fn find_incoming_edge_in<R: LogicalReader>(
             .copied()
             .map(|parent| LogicalKey::ChildEntry {
                 index,
-                tree_key: tree_key.clone(),
+                tree_id,
                 partition: parent,
                 child,
             })
@@ -94,11 +94,11 @@ async fn find_incoming_edge_in<R: LogicalReader>(
 async fn find_incoming_parent_in<R: LogicalReader>(
     reader: &mut R,
     manifest: &IndexManifest,
-    tree_key: &TreeKey,
+    tree_id: TreeId,
     child: PartitionKey,
     parent_bodies: &[PartitionKey],
 ) -> Result<PartitionKey> {
-    find_incoming_edge_in(reader, manifest, tree_key, child, parent_bodies)
+    find_incoming_edge_in(reader, manifest, tree_id, child, parent_bodies)
         .await
         .map(|(parent, _)| parent)
 }
@@ -114,7 +114,7 @@ async fn find_incoming_parent_in<R: LogicalReader>(
 pub(crate) async fn read_split_target_centroids<R: LogicalReader>(
     reader: &mut R,
     manifest: &IndexManifest,
-    tree_key: &TreeKey,
+    tree_id: TreeId,
     source_header: PartitionHeader,
     left: PartitionKey,
     right: PartitionKey,
@@ -125,13 +125,13 @@ pub(crate) async fn read_split_target_centroids<R: LogicalReader>(
         .batch_get(vec![
             LogicalKey::ChildEntry {
                 index,
-                tree_key: tree_key.clone(),
+                tree_id,
                 partition: parent_hint,
                 child: left,
             },
             LogicalKey::ChildEntry {
                 index,
-                tree_key: tree_key.clone(),
+                tree_id,
                 partition: parent_hint,
                 child: right,
             },
@@ -145,17 +145,17 @@ pub(crate) async fn read_split_target_centroids<R: LogicalReader>(
     let mut right_entry = expect_child_entry(right_raw)?;
     if left_entry.is_none() || right_entry.is_none() {
         let parent_level = source_header.level().checked_add(1).ok_or_else(corrupt)?;
-        let parent_bodies = level_bodies(reader, manifest, tree_key, parent_level).await?;
+        let parent_bodies = level_bodies(reader, manifest, tree_id, parent_level).await?;
         if left_entry.is_none() {
             left_entry = Some(
-                find_incoming_edge_in(reader, manifest, tree_key, left, &parent_bodies)
+                find_incoming_edge_in(reader, manifest, tree_id, left, &parent_bodies)
                     .await?
                     .1,
             );
         }
         if right_entry.is_none() {
             right_entry = Some(
-                find_incoming_edge_in(reader, manifest, tree_key, right, &parent_bodies)
+                find_incoming_edge_in(reader, manifest, tree_id, right, &parent_bodies)
                     .await?
                     .1,
             );
@@ -171,13 +171,13 @@ pub(crate) async fn read_split_target_centroids<R: LogicalReader>(
 async fn resolve_parent_in_bodies<R: LogicalReader>(
     reader: &mut R,
     manifest: &IndexManifest,
-    tree_key: &TreeKey,
+    tree_id: TreeId,
     child: PartitionKey,
     parent_bodies: &[PartitionKey],
 ) -> Result<PartitionKey> {
     match parent_bodies {
         &[only_parent] => Ok(only_parent),
-        _ => find_incoming_parent_in(reader, manifest, tree_key, child, parent_bodies).await,
+        _ => find_incoming_parent_in(reader, manifest, tree_id, child, parent_bodies).await,
     }
 }
 
@@ -185,19 +185,19 @@ async fn resolve_parent_in_bodies<R: LogicalReader>(
 /// `ChildEntry(parent, child)`.
 pub(super) fn incoming_edge_keys(
     index: LogicalIndexId,
-    tree_key: &TreeKey,
+    tree_id: TreeId,
     parent: PartitionKey,
     child: PartitionKey,
 ) -> [LogicalKey; 2] {
     [
         LogicalKey::Header {
             index,
-            tree_key: tree_key.clone(),
+            tree_id,
             partition: parent,
         },
         LogicalKey::ChildEntry {
             index,
-            tree_key: tree_key.clone(),
+            tree_id,
             partition: parent,
             child,
         },
@@ -213,13 +213,13 @@ pub(super) fn incoming_edge_keys(
 async fn try_parent<R: LogicalReader>(
     reader: &mut R,
     index: LogicalIndexId,
-    tree_key: &TreeKey,
+    tree_id: TreeId,
     parent: PartitionKey,
     child: PartitionKey,
     expected_parent_level: u32,
 ) -> Result<Option<(PartitionKey, PartitionHeader, ChildEntry)>> {
     let mut values = reader
-        .batch_get(incoming_edge_keys(index, tree_key, parent, child).into())
+        .batch_get(incoming_edge_keys(index, tree_id, parent, child).into())
         .await?
         .into_iter();
     // A parent is internal, so its `Header` alone is its complete view.
@@ -258,20 +258,20 @@ async fn try_parent<R: LogicalReader>(
 pub(super) async fn resolve_parent<R: LogicalReader>(
     reader: &mut R,
     manifest: &IndexManifest,
-    tree_key: &TreeKey,
+    tree_id: TreeId,
     child: PartitionKey,
     child_header: PartitionHeader,
 ) -> Result<(PartitionKey, PartitionHeader, ChildEntry)> {
     let index = manifest.logical_index_id();
     let parent_level = child_header.level().checked_add(1).ok_or_else(corrupt)?;
     if let Some(hint) = child_header.parent_hint()
-        && let Some(found) = try_parent(reader, index, tree_key, hint, child, parent_level).await?
+        && let Some(found) = try_parent(reader, index, tree_id, hint, child, parent_level).await?
     {
         return Ok(found);
     }
-    let bodies = level_bodies(reader, manifest, tree_key, parent_level).await?;
-    let parent = resolve_parent_in_bodies(reader, manifest, tree_key, child, &bodies).await?;
-    try_parent(reader, index, tree_key, parent, child, parent_level)
+    let bodies = level_bodies(reader, manifest, tree_id, parent_level).await?;
+    let parent = resolve_parent_in_bodies(reader, manifest, tree_id, child, &bodies).await?;
+    try_parent(reader, index, tree_id, parent, child, parent_level)
         .await?
         .ok_or_else(corrupt)
 }
@@ -281,15 +281,15 @@ pub(super) async fn resolve_parent<R: LogicalReader>(
 /// change aborts the commit.
 pub(super) async fn resolve_and_lock_parent<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
-    tree_key: &TreeKey,
+    tree_id: TreeId,
     child: PartitionKey,
     child_header: PartitionHeader,
 ) -> Result<(PartitionKey, PartitionHeader, ChildEntry)> {
     let manifest = txn.require_manifest()?;
-    let resolved = resolve_parent(txn, manifest, tree_key, child, child_header).await?;
+    let resolved = resolve_parent(txn, manifest, tree_id, child, child_header).await?;
     txn.protect(&incoming_edge_keys(
         manifest.logical_index_id(),
-        tree_key,
+        tree_id,
         resolved.0,
         child,
     ))?;
@@ -311,7 +311,7 @@ pub(super) async fn resolve_and_lock_parent<T: WriteTxn>(
 /// `Merging` partitions and a tree never retires its last partition at a level.
 pub(super) async fn lock_incoming_edge_and_ready_witness<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
-    tree_key: &TreeKey,
+    tree_id: TreeId,
     source: PartitionKey,
     source_header: PartitionHeader,
 ) -> Result<Option<PartitionKey>> {
@@ -321,7 +321,7 @@ pub(super) async fn lock_incoming_edge_and_ready_witness<T: WriteTxn>(
     let parent_level = level.checked_add(1).ok_or_else(corrupt)?;
     let edge_key = |parent| LogicalKey::ChildEntry {
         index,
-        tree_key: tree_key.clone(),
+        tree_id,
         partition: parent,
         child: source,
     };
@@ -333,8 +333,8 @@ pub(super) async fn lock_incoming_edge_and_ready_witness<T: WriteTxn>(
     let (parent, mut parent_bodies) = match hinted_parent {
         Some(parent) => (parent, None),
         None => {
-            let bodies = level_bodies(txn, manifest, tree_key, parent_level).await?;
-            let parent = resolve_parent_in_bodies(txn, manifest, tree_key, source, &bodies).await?;
+            let bodies = level_bodies(txn, manifest, tree_id, parent_level).await?;
+            let parent = resolve_parent_in_bodies(txn, manifest, tree_id, source, &bodies).await?;
             expect_child_entry(txn.get_for_update(edge_key(parent)).await?)?.ok_or_else(corrupt)?;
             (parent, Some(bodies))
         }
@@ -343,7 +343,7 @@ pub(super) async fn lock_incoming_edge_and_ready_witness<T: WriteTxn>(
     let mut witness = find_first_ready_peer_in_body(
         txn,
         manifest,
-        tree_key,
+        tree_id,
         parent,
         source,
         level,
@@ -354,13 +354,13 @@ pub(super) async fn lock_incoming_edge_and_ready_witness<T: WriteTxn>(
     if witness.is_none() {
         let bodies = match parent_bodies.take() {
             Some(bodies) => bodies,
-            None => level_bodies(txn, manifest, tree_key, parent_level).await?,
+            None => level_bodies(txn, manifest, tree_id, parent_level).await?,
         };
         for other_parent in bodies.into_iter().filter(|&body| body != parent) {
             witness = find_first_ready_peer_in_body(
                 txn,
                 manifest,
-                tree_key,
+                tree_id,
                 other_parent,
                 source,
                 level,
@@ -376,7 +376,7 @@ pub(super) async fn lock_incoming_edge_and_ready_witness<T: WriteTxn>(
     if let Some(witness) = witness {
         txn.protect(&[LogicalKey::Header {
             index,
-            tree_key: tree_key.clone(),
+            tree_id,
             partition: witness,
         }])?;
     }
@@ -418,7 +418,7 @@ impl TargetUse {
 async fn find_first_ready_peer_in_body<R: LogicalReader>(
     reader: &mut R,
     manifest: &IndexManifest,
-    tree_key: &TreeKey,
+    tree_id: TreeId,
     parent: PartitionKey,
     source: PartitionKey,
     level: u32,
@@ -426,7 +426,7 @@ async fn find_first_ready_peer_in_body<R: LogicalReader>(
 ) -> Result<Option<(PartitionKey, Bytes, PartitionHeader)>> {
     let dimension = manifest.config().dimension();
     let index = manifest.logical_index_id();
-    let range = LogicalRange::child_entries(manifest, tree_key, parent)?;
+    let range = LogicalRange::child_entries(manifest, tree_id, parent)?;
     let prefix = range.prefix();
     let mut cursor = None;
     let mut siblings = Vec::with_capacity(MERGE_PEER_HEADER_CHUNK);
@@ -447,7 +447,7 @@ async fn find_first_ready_peer_in_body<R: LogicalReader>(
         for chunk in siblings.chunks(MERGE_PEER_HEADER_CHUNK) {
             let partitions: Vec<PartitionKey> =
                 chunk.iter().map(|(partition, _)| *partition).collect();
-            let headers = read_headers(reader, index, tree_key, &partitions).await?;
+            let headers = read_headers(reader, index, tree_id, &partitions).await?;
             for ((child, raw_value), header) in chunk.iter().zip(headers) {
                 let header = header.ok_or_else(corrupt)?;
                 if header.level() != level {
@@ -470,7 +470,7 @@ async fn find_first_ready_peer_in_body<R: LogicalReader>(
 async fn scan_child_keys_raw<R: LogicalReader>(
     reader: &mut R,
     manifest: &IndexManifest,
-    tree_key: &TreeKey,
+    tree_id: TreeId,
     bodies: &[PartitionKey],
     out: &mut Vec<PartitionKey>,
 ) -> Result<()> {
@@ -478,7 +478,7 @@ async fn scan_child_keys_raw<R: LogicalReader>(
     for chunk in bodies.chunks(DISCOVERY_BODY_BATCH) {
         let mut pending = chunk
             .iter()
-            .map(|&body| Ok((LogicalRange::child_entries(manifest, tree_key, body)?, None)))
+            .map(|&body| Ok((LogicalRange::child_entries(manifest, tree_id, body)?, None)))
             .collect::<Result<Vec<_>>>()?;
         while !pending.is_empty() {
             let legs = pending
@@ -513,12 +513,12 @@ async fn scan_child_keys_raw<R: LogicalReader>(
 async fn level_bodies<R: LogicalReader>(
     reader: &mut R,
     manifest: &IndexManifest,
-    tree_key: &TreeKey,
+    tree_id: TreeId,
     level: u32,
 ) -> Result<Vec<PartitionKey>> {
     let index = manifest.logical_index_id();
-    let root = tree_manifest::read_root(reader, index, tree_key).await?;
-    let root_header = read_header(reader, index, tree_key, root).await?;
+    let root = tree_manifest::read_root_by_id(reader, index, tree_id).await?;
+    let root_header = read_header(reader, index, tree_id, root).await?;
     if !root_header.is_root()
         || root_header.transition() != PartitionTransition::Ready
         || root_header.level() < level
@@ -545,7 +545,7 @@ async fn level_bodies<R: LogicalReader>(
                     .copied()
                     .map(|partition| LogicalKey::Header {
                         index,
-                        tree_key: tree_key.clone(),
+                        tree_id,
                         partition,
                     })
                     .collect();
@@ -557,7 +557,7 @@ async fn level_bodies<R: LogicalReader>(
                     }
                 }
             }
-            scan_child_keys_raw(reader, manifest, tree_key, chunk, &mut next).await?;
+            scan_child_keys_raw(reader, manifest, tree_id, chunk, &mut next).await?;
         }
         if next.is_empty() {
             // A level above one that cannot be reached contradicts the
@@ -607,20 +607,20 @@ impl LevelCandidate {
 pub(crate) async fn find_first_ready_peer<R: LogicalReader>(
     reader: &mut R,
     manifest: &IndexManifest,
-    tree_key: &TreeKey,
+    tree_id: TreeId,
     level: u32,
     exclude_source: PartitionKey,
     target_use: TargetUse,
 ) -> Result<Option<LevelCandidate>> {
     let index = manifest.logical_index_id();
     let parent_level = level.checked_add(1).ok_or_else(corrupt)?;
-    let bodies = level_bodies(reader, manifest, tree_key, parent_level).await?;
+    let bodies = level_bodies(reader, manifest, tree_id, parent_level).await?;
     let codec = ValueCodec::for_index(manifest);
     for &parent in &bodies {
         if let Some((child, raw_value, header)) = find_first_ready_peer_in_body(
             reader,
             manifest,
-            tree_key,
+            tree_id,
             parent,
             exclude_source,
             level,
@@ -630,7 +630,7 @@ pub(crate) async fn find_first_ready_peer<R: LogicalReader>(
         {
             let key = LogicalKey::ChildEntry {
                 index,
-                tree_key: tree_key.clone(),
+                tree_id,
                 partition: parent,
                 child,
             };

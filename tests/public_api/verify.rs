@@ -30,7 +30,7 @@ use ktann::storage::values::{
 use ktann::storage::{ReadLogicalTxn, WriteLogicalTxn};
 use tokio_util::sync::CancellationToken;
 
-use crate::support::builders::header_entries;
+use crate::support::builders::{header_entries, tree_id_of};
 use crate::support::{MemoryBackend, TestConfig, audit};
 
 fn pk(value: u64) -> PartitionKey {
@@ -165,12 +165,13 @@ async fn read_leaf_entry(
     partition: PartitionKey,
     id: Bytes,
 ) -> LeafEntry {
+    let tree_id = tree_id_of(backend, manifest, &tree_key(bucket)).await;
     let raw = backend.begin_read().await.expect("begin read");
     let mut txn = ReadLogicalTxn::for_index(raw, manifest);
     match txn
         .get(LogicalKey::LeafEntry {
             index: manifest.logical_index_id(),
-            tree_key: tree_key(bucket),
+            tree_id,
             partition,
             id,
         })
@@ -224,11 +225,11 @@ async fn healthy_index_verifies_complete_and_writes_nothing() {
     // Three root leaves, each with a Header, a Leaf Counter, and a LeafCenter
     // (transition state is inline).
     assert_eq!(report.objects.partitions, 9);
-    // The namespace allocator, index PartitionKeyAllocator, Manifest, six
-    // Record/Location pairs, three Tree Manifests, nine partition bodies,
-    // six Leaf Entries, and the three Maintenance Hints the inserts marked
-    // (not yet confirmed by a sweep).
-    assert_eq!(report.objects.total, 36);
+    // The namespace allocator, index KeyAllocator, Manifest, six Record/Location
+    // pairs, three Tree Manifests, three TreeReverse entries, nine partition
+    // bodies, six Leaf Entries, and the three Maintenance Hints the inserts
+    // marked (not yet confirmed by a sweep).
+    assert_eq!(report.objects.total, 39);
     assert_eq!(report.topology.trees, 3);
     assert_eq!(report.topology.partitions, 3);
     assert_eq!(report.topology.max_level, Some(1));
@@ -279,7 +280,8 @@ async fn inflight_split_states_verify_clean() {
         .expect("initial verify");
     assert!(initial.complete && initial.issues.is_empty());
     observed_actionable |= initial.topology.actionable_partitions > 0;
-    split::expose_targets(&backend, &manifest, &tree_key(1), pk(1), &retry)
+    let tid = tree_id_of(&backend, &manifest, &tree_key(1)).await;
+    split::expose_targets(&backend, &manifest, tid, pk(1), &retry)
         .await
         .expect("expose targets");
     for step in 0..16_u32 {
@@ -295,7 +297,7 @@ async fn inflight_split_states_verify_clean() {
         observed_actionable |= report.topology.actionable_partitions > 0;
         observed_transition |= report.topology.partition_states.receiving_split > 0
             || report.topology.partition_states.draining_split > 0;
-        let outcome = split::advance(&backend, &manifest, &tree_key(1), pk(1), &retry)
+        let outcome = split::advance(&backend, &manifest, tid, pk(1), &retry)
             .await
             .expect("advance");
         if matches!(outcome, Advance::Idle | Advance::Completed { .. }) {
@@ -344,7 +346,7 @@ async fn inflight_split_states_verify_clean() {
             "non-root step {step} issues: {:?}",
             report.issues
         );
-        let outcome = split::advance(&backend, &manifest, &tree_key(1), over_full, &retry)
+        let outcome = split::advance(&backend, &manifest, tid, over_full, &retry)
             .await
             .expect("advance");
         if matches!(outcome, Advance::Idle | Advance::Completed { .. }) {
@@ -378,10 +380,11 @@ async fn inflight_split_states_verify_clean() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn malformed_leaf_entry_is_reported_and_the_audit_continues() {
-    let (backend, runtime, index, _manifest) = two_record_setup().await;
+    let (backend, runtime, index, manifest) = two_record_setup().await;
+    let tid = tree_id_of(&backend, &manifest, &tree_key(1)).await;
     raw_put(
         &backend,
-        keys::leaf_entry_key(index.logical_index_id(), &tree_key(1), pk(1), &rid(0))
+        keys::leaf_entry_key(index.logical_index_id(), tid, pk(1), &rid(0))
             .expect("leaf entry key"),
         Bytes::from_static(b"not-a-canonical-leaf-entry"),
     )
@@ -516,6 +519,7 @@ async fn orphan_payload_is_membership() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn divergent_location_is_membership_on_both_sides() {
     let (backend, runtime, index, manifest) = two_record_setup().await;
+    let tid = tree_id_of(&backend, &manifest, &tree_key(1)).await;
     // The Location names a leaf that is not where the Leaf Entry lives.
     typed_put(
         &backend,
@@ -524,7 +528,7 @@ async fn divergent_location_is_membership_on_both_sides() {
             index: index.logical_index_id(),
             id: rid(0),
         },
-        PersistentValue::RecordLocation(RecordLocation::new(tree_key(1), pk(99))),
+        PersistentValue::RecordLocation(RecordLocation::new(tid, pk(99))),
     )
     .await;
     let report = index
@@ -548,9 +552,10 @@ async fn divergent_location_is_membership_on_both_sides() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn wrong_header_count_is_count_mismatch() {
     let (backend, runtime, index, manifest) = two_record_setup().await;
+    let tid = tree_id_of(&backend, &manifest, &tree_key(1)).await;
     for (entry_key, value) in header_entries(
         index.logical_index_id(),
-        &tree_key(1),
+        tid,
         pk(1),
         PartitionHeader::new(1, 3, 9, None, PartitionTransition::Ready).expect("header"),
     ) {
@@ -568,8 +573,9 @@ async fn wrong_header_count_is_count_mismatch() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn invalid_parent_hint_and_unknown_subkind_are_verified() {
     let (backend, runtime, index, manifest) = two_record_setup().await;
+    let tid = tree_id_of(&backend, &manifest, &tree_key(1)).await;
     // Unassigned partition subkind 0x08 fails closed as InvalidEncoding.
-    let mut unknown_subkind_key = keys::header_key(index.logical_index_id(), &tree_key(1), pk(1));
+    let mut unknown_subkind_key = keys::header_key(index.logical_index_id(), tid, pk(1));
     *unknown_subkind_key.last_mut().unwrap() = 0x08;
     {
         let mut raw = backend.begin_write().await.expect("begin write");
@@ -599,11 +605,7 @@ async fn invalid_parent_hint_and_unknown_subkind_are_verified() {
         .expect("encode bad root header");
     let mut raw = backend.begin_write().await.expect("begin write");
     raw.put(
-        Bytes::from(keys::header_key(
-            index.logical_index_id(),
-            &tree_key(1),
-            pk(1),
-        )),
+        Bytes::from(keys::header_key(index.logical_index_id(), tid, pk(1))),
         Bytes::from(bad_root),
     )
     .await
@@ -631,11 +633,7 @@ async fn invalid_parent_hint_and_unknown_subkind_are_verified() {
         .expect("encode merging root header");
     let mut raw = backend.begin_write().await.expect("begin write");
     raw.put(
-        Bytes::from(keys::header_key(
-            index.logical_index_id(),
-            &tree_key(1),
-            pk(1),
-        )),
+        Bytes::from(keys::header_key(index.logical_index_id(), tid, pk(1))),
         Bytes::from(merging_root),
     )
     .await
@@ -664,9 +662,12 @@ async fn duplicate_incoming_child_reference_is_membership() {
     )
     .await;
     let manifest = crate::support::read_manifest(&backend, index.logical_index_id()).await;
+    let id = index.logical_index_id();
+    let tk = tree_key(1);
+    let tid = tree_id_of(&backend, &manifest, &tk).await;
     let retry = RetryPolicy::for_fixup(&RuntimeConfig::default());
     for _ in 0..16 {
-        let outcome = split::advance(&backend, &manifest, &tree_key(1), pk(1), &retry)
+        let outcome = split::advance(&backend, &manifest, tid, pk(1), &retry)
             .await
             .expect("advance root split");
         if matches!(outcome, Advance::Idle | Advance::Completed { .. }) {
@@ -675,11 +676,27 @@ async fn duplicate_incoming_child_reference_is_membership() {
     }
 
     // Build a 3-level tree where two level-2 parents both hold a ChildEntry to
-    // the same level-1 leaf (pk(2)), keeping counts exact so only dual parent
+    // the same level-1 leaf (`leaf_a`), keeping counts exact so only dual parent
     // ownership fires. Offline `Index::verify` must report Membership for the
     // doubly owned child (ADR 0019).
-    let id = index.logical_index_id();
-    let tk = tree_key(1);
+    let listed = audit::list_partitions(&backend, id)
+        .await
+        .expect("list partitions");
+    let root_pk = listed
+        .iter()
+        .find(|(_, _, h)| h.level() == 2)
+        .map(|(_, p, _)| *p)
+        .expect("root");
+    let leaves: Vec<PartitionKey> = listed
+        .iter()
+        .filter(|(_, _, h)| h.level() == 1)
+        .map(|(_, p, _)| *p)
+        .collect();
+    assert_eq!(leaves.len(), 2);
+    let (leaf_a, leaf_b) = (leaves[0], leaves[1]);
+    let max_pk = root_pk.get().max(leaf_a.get()).max(leaf_b.get());
+    let (mid_a, mid_b) = (pk(max_pk + 1), pk(max_pk + 2));
+
     let hdr = |partition: PartitionKey, level, count, children: &[(PartitionKey, f32)]| {
         let mut digest = 0_u128;
         for &(child, c) in children {
@@ -688,7 +705,7 @@ async fn duplicate_incoming_child_reference_is_membership() {
                 &ktann::storage::values::PartitionCentroid::new(&[c]).unwrap(),
             ));
         }
-        let parent_hint = (partition != pk(2)).then_some(pk(2));
+        let parent_hint = (partition != root_pk).then_some(root_pk);
         PersistentValue::PartitionHeader(ktann::storage::values::StoredHeader::from(
             PartitionHeader::new_internal(
                 level,
@@ -702,11 +719,11 @@ async fn duplicate_incoming_child_reference_is_membership() {
         ))
     };
     let edge = |centroid| PersistentValue::ChildEntry(ChildEntry::new(vec![centroid]));
-    // Remove root pk(2)'s direct edges to leaves pk(3) and pk(4) and any prior
-    // ChildDeltas from the real root split so epoch 1 is clean, then wire:
-    // pk(2) (L3) -> pk(5) (L2, owns pk(3)) and pk(6) (L2, owns pk(3) and pk(4)).
-    raw_delete(&backend, keys::child_entry_key(id, &tk, pk(2), pk(3))).await;
-    raw_delete(&backend, keys::child_entry_key(id, &tk, pk(2), pk(4))).await;
+    // Remove `root_pk`'s direct edges to leaves and any prior ChildDeltas from
+    // the real root split so epoch 1 is clean, then wire:
+    // `root_pk` (L3) -> `mid_a` (L2, owns `leaf_a`) and `mid_b` (L2, owns `leaf_a` and `leaf_b`).
+    raw_delete(&backend, keys::child_entry_key(id, tid, root_pk, leaf_a)).await;
+    raw_delete(&backend, keys::child_entry_key(id, tid, root_pk, leaf_b)).await;
     let index_page = backend
         .begin_read()
         .await
@@ -723,16 +740,16 @@ async fn duplicate_incoming_child_reference_is_membership() {
     for item in index_page.items() {
         if matches!(
             keys::decode_key(&[DataType::I64], item.key()),
-            Ok(LogicalKey::ChildDelta { partition, .. }) if partition == pk(2)
+            Ok(LogicalKey::ChildDelta { partition, .. }) if partition == root_pk
         ) {
             raw_delete(&backend, item.key().to_vec()).await;
         }
     }
     for (k, v) in [
         (
-            LogicalKey::PartitionKeyAllocator(id),
-            PersistentValue::PartitionKeyAllocator(
-                ktann::storage::values::PartitionKeyAllocator::new(pk(6)),
+            LogicalKey::KeyAllocator(id),
+            PersistentValue::KeyAllocator(
+                ktann::storage::values::KeyAllocator::new(mid_b.get()).expect("allocator"),
             ),
         ),
         (
@@ -740,74 +757,74 @@ async fn duplicate_incoming_child_reference_is_membership() {
                 index: id,
                 tree_key: tk.clone(),
             },
-            PersistentValue::TreeManifest(ktann::storage::values::TreeManifest::new(pk(2))),
+            PersistentValue::TreeManifest(ktann::storage::values::TreeManifest::new(tid, root_pk)),
         ),
         (
             LogicalKey::Header {
                 index: id,
-                tree_key: tk.clone(),
-                partition: pk(2),
+                tree_id: tid,
+                partition: root_pk,
             },
-            hdr(pk(2), 3, 2, &[(pk(5), 0.0), (pk(6), 10.0)]),
+            hdr(root_pk, 3, 2, &[(mid_a, 0.0), (mid_b, 10.0)]),
         ),
         (
             LogicalKey::Header {
                 index: id,
-                tree_key: tk.clone(),
-                partition: pk(5),
+                tree_id: tid,
+                partition: mid_a,
             },
-            hdr(pk(5), 2, 1, &[(pk(3), 0.0)]),
+            hdr(mid_a, 2, 1, &[(leaf_a, 0.0)]),
         ),
         (
             LogicalKey::Header {
                 index: id,
-                tree_key: tk.clone(),
-                partition: pk(6),
+                tree_id: tid,
+                partition: mid_b,
             },
-            hdr(pk(6), 2, 2, &[(pk(3), 0.0), (pk(4), 10.0)]),
+            hdr(mid_b, 2, 2, &[(leaf_a, 0.0), (leaf_b, 10.0)]),
         ),
         (
             LogicalKey::ChildEntry {
                 index: id,
-                tree_key: tk.clone(),
-                partition: pk(2),
-                child: pk(5),
+                tree_id: tid,
+                partition: root_pk,
+                child: mid_a,
             },
             edge(0.0),
         ),
         (
             LogicalKey::ChildEntry {
                 index: id,
-                tree_key: tk.clone(),
-                partition: pk(2),
-                child: pk(6),
+                tree_id: tid,
+                partition: root_pk,
+                child: mid_b,
             },
             edge(10.0),
         ),
         (
             LogicalKey::ChildEntry {
                 index: id,
-                tree_key: tk.clone(),
-                partition: pk(5),
-                child: pk(3),
+                tree_id: tid,
+                partition: mid_a,
+                child: leaf_a,
             },
             edge(0.0),
         ),
         (
             LogicalKey::ChildEntry {
                 index: id,
-                tree_key: tk.clone(),
-                partition: pk(6),
-                child: pk(3),
+                tree_id: tid,
+                partition: mid_b,
+                child: leaf_a,
             },
             edge(0.0),
         ),
         (
             LogicalKey::ChildEntry {
                 index: id,
-                tree_key: tk.clone(),
-                partition: pk(6),
-                child: pk(4),
+                tree_id: tid,
+                partition: mid_b,
+                child: leaf_b,
             },
             edge(10.0),
         ),
@@ -821,13 +838,14 @@ async fn duplicate_incoming_child_reference_is_membership() {
         .expect("verify");
     assert!(report.complete);
     assert_eq!(kinds(&report), vec![VerifyIssueKind::Membership]);
-    assert_eq!(report.issues[0].partition_key, pk(3));
+    assert_eq!(report.issues[0].partition_key, leaf_a);
     runtime.shutdown().await.expect("shutdown");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn edited_leaf_projection_is_record_projection_mismatch() {
     let (backend, runtime, index, manifest) = two_record_setup().await;
+    let tid = tree_id_of(&backend, &manifest, &tree_key(1)).await;
     // Rewrite r0's Leaf Entry with a different non-key field so only the
     // projection check fires.
     let original = read_leaf_entry(&backend, &manifest, 1, pk(1), rid(0)).await;
@@ -836,7 +854,7 @@ async fn edited_leaf_projection_is_record_projection_mismatch() {
         &manifest,
         LogicalKey::LeafEntry {
             index: index.logical_index_id(),
-            tree_key: tree_key(1),
+            tree_id: tid,
             partition: pk(1),
             id: rid(0),
         },
@@ -894,10 +912,10 @@ async fn allocator_below_index_is_count_mismatch() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn object_and_memory_limits_truncate() {
-    // The two-record index owns exactly fourteen logical objects: the namespace
-    // allocator, the PartitionKeyAllocator, the Manifest, two Record/Location
-    // pairs, one Tree Manifest, three partition bodies (Header, Leaf Counter,
-    // and LeafCenter), two Leaf Entries, and the root's not-yet-confirmed
+    // The two-record index owns exactly fifteen logical objects: the namespace
+    // allocator, the KeyAllocator, the Manifest, two Record/Location pairs,
+    // one Tree Manifest, one TreeReverse, three partition bodies (Header, Leaf
+    // Counter, and LeafCenter), two Leaf Entries, and the root's not-yet-confirmed
     // Maintenance Hint.
     let (_backend, runtime, index, _manifest) = two_record_setup().await;
 
@@ -905,23 +923,23 @@ async fn object_and_memory_limits_truncate() {
     let exact = index
         .verify(
             VerifyOptions::default()
-                .with_object_limit(14)
+                .with_object_limit(15)
                 .expect("valid limit"),
         )
         .await
         .expect("verify");
     assert!(exact.complete);
-    assert_eq!(exact.objects.total, 14);
+    assert_eq!(exact.objects.total, 15);
     let truncated = index
         .verify(
             VerifyOptions::default()
-                .with_object_limit(13)
+                .with_object_limit(14)
                 .expect("valid limit"),
         )
         .await
         .expect("verify");
     assert!(!truncated.complete);
-    assert_eq!(truncated.objects.total, 13);
+    assert_eq!(truncated.objects.total, 14);
 
     // A tiny memory limit cannot hold the first scan page.
     let truncated = index
@@ -1102,9 +1120,10 @@ async fn leaf_counter_and_receiving_split_invariants_are_verified() {
     // A leaf without its Leaf Counter, or with a counter that disagrees with
     // its entries, fails closed.
     let (backend, runtime, index, manifest) = two_record_setup().await;
+    let tid = tree_id_of(&backend, &manifest, &tree_key(1)).await;
     let counter_key = LogicalKey::LeafCounter {
         index: index.logical_index_id(),
-        tree_key: tree_key(1),
+        tree_id: tid,
         partition: pk(1),
     };
     let orig_counter = {
@@ -1117,7 +1136,7 @@ async fn leaf_counter_and_receiving_split_invariants_are_verified() {
     };
     raw_delete(
         &backend,
-        keys::leaf_counter_key(index.logical_index_id(), &tree_key(1), pk(1)),
+        keys::leaf_counter_key(index.logical_index_id(), tid, pk(1)),
     )
     .await;
     let report = index
@@ -1154,7 +1173,7 @@ async fn leaf_counter_and_receiving_split_invariants_are_verified() {
         &manifest,
         LogicalKey::LeafCounter {
             index: index.logical_index_id(),
-            tree_key: tree_key(1),
+            tree_id: tid,
             partition: pk(9),
         },
         PersistentValue::LeafCounter(LeafCounter::new(0, 1)),
@@ -1182,10 +1201,11 @@ async fn leaf_counter_and_receiving_split_invariants_are_verified() {
     )
     .await;
     let manifest = crate::support::read_manifest(&backend, index.logical_index_id()).await;
-    split::expose_targets(&backend, &manifest, &tree_key(1), pk(1), &retry)
+    let tid = tree_id_of(&backend, &manifest, &tree_key(1)).await;
+    split::expose_targets(&backend, &manifest, tid, pk(1), &retry)
         .await
         .expect("expose");
-    split::drain_batch(&backend, &manifest, &tree_key(1), pk(1), &retry)
+    split::drain_batch(&backend, &manifest, tid, pk(1), &retry)
         .await
         .expect("drain");
 
@@ -1203,10 +1223,16 @@ async fn leaf_counter_and_receiving_split_invariants_are_verified() {
 
     // Deleting a leaf target's immutable LeafCenter surfaces Reachability
     // (and RecordProjectionMismatch for entries whose RaBitQ center vanished).
-    let target = pk(3);
+    let target = audit::list_partitions(&backend, index.logical_index_id())
+        .await
+        .expect("list partitions")
+        .into_iter()
+        .find(|(_, _, h)| h.state() == PartitionState::ReceivingSplit)
+        .map(|(_, p, _)| p)
+        .expect("receiving target");
     raw_delete(
         &backend,
-        keys::leaf_center_key(index.logical_index_id(), &tree_key(1), target),
+        keys::leaf_center_key(index.logical_index_id(), tid, target),
     )
     .await;
     let missing_center = index
@@ -1298,9 +1324,10 @@ async fn schemas_preserve_canonical_keys_and_reject_unknown_subkind_keys() {
         insert_all(&index, records).await;
 
         let manifest = crate::support::read_manifest(&backend, index.logical_index_id()).await;
+        let tid = tree_id_of(&backend, &manifest, &tk).await;
         let retry = RetryPolicy::for_fixup(&RuntimeConfig::default());
         for _ in 0..16 {
-            let outcome = split::advance(&backend, &manifest, &tk, pk(1), &retry)
+            let outcome = split::advance(&backend, &manifest, tid, pk(1), &retry)
                 .await
                 .expect("advance split");
             if matches!(outcome, Advance::Idle | Advance::Completed { .. }) {
@@ -1314,10 +1341,19 @@ async fn schemas_preserve_canonical_keys_and_reject_unknown_subkind_keys() {
             .await
             .expect("upsert");
 
-        // Delete records from pk(3) (left leaf under new root pk(2)) until it
-        // falls below min_leaf (2) while pk(4) stays Ready, then drive
+        // Delete records from one post-split leaf until it falls below
+        // min_leaf (2) while its sibling stays Ready, then drive
         // merge::advance to completion.
-        let mut pk3_ids = Vec::new();
+        let leaves: Vec<PartitionKey> = audit::list_partitions(&backend, index.logical_index_id())
+            .await
+            .expect("list partitions")
+            .into_iter()
+            .filter(|(_, _, h)| h.level() == 1)
+            .map(|(_, p, _)| p)
+            .collect();
+        assert_eq!(leaves.len(), 2, "{name}: expected 2 post-split leaves");
+        let (left_leaf, right_leaf) = (leaves[0], leaves[1]);
+        let mut left_ids = Vec::new();
         for i in 0..6_u32 {
             let raw = backend.begin_read().await.expect("read");
             let mut txn = ReadLogicalTxn::for_index(raw, &manifest);
@@ -1331,22 +1367,22 @@ async fn schemas_preserve_canonical_keys_and_reject_unknown_subkind_keys() {
             else {
                 panic!("missing location for {i}");
             };
-            if loc.leaf() == pk(3) {
-                pk3_ids.push(rid(i));
+            if loc.leaf() == left_leaf {
+                left_ids.push(rid(i));
             }
         }
         assert!(
-            pk3_ids.len() >= 2,
-            "{name}: expected split to place at least 2 records in pk(3)"
+            left_ids.len() >= 2,
+            "{name}: expected split to place at least 2 records in left leaf"
         );
-        for id in &pk3_ids[..pk3_ids.len() - 1] {
+        for id in &left_ids[..left_ids.len() - 1] {
             assert!(index.delete(id.clone()).await.expect("delete"));
         }
-        let expected_remaining = 6 - (pk3_ids.len() - 1);
+        let expected_remaining = 6 - (left_ids.len() - 1);
 
         let mut merged = false;
         for _ in 0..16 {
-            let outcome = merge::advance(&backend, &manifest, &tk, pk(3), &retry)
+            let outcome = merge::advance(&backend, &manifest, tid, left_leaf, &retry)
                 .await
                 .expect("advance merge");
             if outcome == merge::Advance::Completed {
@@ -1354,7 +1390,7 @@ async fn schemas_preserve_canonical_keys_and_reject_unknown_subkind_keys() {
                 break;
             }
         }
-        assert!(merged, "{name}: expected pk(3) merge to complete");
+        assert!(merged, "{name}: expected left leaf merge to complete");
 
         // Exercise search (unfiltered on both schemas, plus Tree-Key predicate on Tree-Key-only).
         let unfiltered = index
@@ -1403,7 +1439,7 @@ async fn schemas_preserve_canonical_keys_and_reject_unknown_subkind_keys() {
 
         // Injecting an unassigned partition subkind 0x02 key on the surviving
         // leaf must fail closed as InvalidEncoding in verify.
-        let mut stray_key = keys::header_key(index.logical_index_id(), &tk, pk(3));
+        let mut stray_key = keys::header_key(index.logical_index_id(), tid, right_leaf);
         *stray_key.last_mut().expect("subkind byte") = 0x02;
         raw_put(
             &backend,
@@ -1556,6 +1592,8 @@ async fn maintenance_hints_verify_clean_and_reject_corrupt_framing() {
     )
     .await;
     let index_id = index.logical_index_id();
+    let manifest = crate::support::read_manifest(&backend, index_id).await;
+    let tid = tree_id_of(&backend, &manifest, &tree_key(1)).await;
 
     // Valid persisted hint on an actionable partition verifies complete with 0 issues.
     let report = index
@@ -1567,7 +1605,7 @@ async fn maintenance_hints_verify_clean_and_reject_corrupt_framing() {
 
     // An advisory stale hint (well-formed key + empty value for a non-existent
     // partition) is tolerated cleanly by offline verify.
-    let stale_key = keys::maintenance_hint_key(index_id, &tree_key(1), pk(99));
+    let stale_key = keys::maintenance_hint_key(index_id, tid, pk(99));
     raw_put(&backend, stale_key.clone(), Bytes::new()).await;
     let report = index
         .verify(VerifyOptions::default())
@@ -1588,7 +1626,7 @@ async fn maintenance_hints_verify_clean_and_reject_corrupt_framing() {
     raw_delete(&backend, stale_key).await;
 
     // Truncated / trailing-byte MaintenanceHint keys fail closed as InvalidEncoding.
-    let mut trailing_key = keys::maintenance_hint_key(index_id, &tree_key(1), pk(42));
+    let mut trailing_key = keys::maintenance_hint_key(index_id, tid, pk(42));
     trailing_key.push(0x00);
     raw_put(&backend, trailing_key.clone(), Bytes::new()).await;
     let report = index
@@ -1654,6 +1692,7 @@ async fn verify_partition_detects_single_flipped_rabitq_sign_bit_beyond_index_8(
     // structurally canonical for `rabitq::validate`, so only full re-encoding
     // catches it.
     let original = read_leaf_entry(&backend, &manifest, 1, pk(1), rid(0)).await;
+    let tid = tree_id_of(&backend, &manifest, &tree_key(1)).await;
     let mut flipped = original.rabitq().to_vec();
     let sign_byte = 20 + (42 / 8);
     flipped[sign_byte] ^= 1_u8 << (42 % 8);
@@ -1662,7 +1701,7 @@ async fn verify_partition_detects_single_flipped_rabitq_sign_bit_beyond_index_8(
         &manifest,
         LogicalKey::LeafEntry {
             index: index.logical_index_id(),
-            tree_key: tree_key(1),
+            tree_id: tid,
             partition: pk(1),
             id: rid(0),
         },
@@ -1726,9 +1765,11 @@ async fn verify_tree_audits_single_tree_without_touching_others_or_records() {
     )
     .await;
     let manifest = crate::support::read_manifest(&backend, index.logical_index_id()).await;
+    let tid_1 = tree_id_of(&backend, &manifest, &tree_key(1)).await;
+    let tid_2 = tree_id_of(&backend, &manifest, &tree_key(2)).await;
     let retry = RetryPolicy::for_fixup(&RuntimeConfig::default());
     for _ in 0..16 {
-        let outcome = split::advance(&backend, &manifest, &tree_key(1), pk(1), &retry)
+        let outcome = split::advance(&backend, &manifest, tid_1, pk(1), &retry)
             .await
             .expect("advance split");
         if matches!(outcome, Advance::Idle | Advance::Completed { .. }) {
@@ -1749,7 +1790,7 @@ async fn verify_tree_audits_single_tree_without_touching_others_or_records() {
         &manifest,
         LogicalKey::LeafCounter {
             index: index.logical_index_id(),
-            tree_key: tree_key(2),
+            tree_id: tid_2,
             partition: tree2_leaf,
         },
         PersistentValue::LeafCounter(LeafCounter::new(99, 1)),
@@ -1863,9 +1904,10 @@ async fn streaming_verify_catches_duplicate_leaf_entry_and_leftover_build_state(
     )
     .await;
     let manifest = crate::support::read_manifest(&backend, index.logical_index_id()).await;
+    let tid = tree_id_of(&backend, &manifest, &tree_key(1)).await;
     let retry = RetryPolicy::for_fixup(&RuntimeConfig::default());
     for _ in 0..16 {
-        let outcome = split::advance(&backend, &manifest, &tree_key(1), pk(1), &retry)
+        let outcome = split::advance(&backend, &manifest, tid, pk(1), &retry)
             .await
             .expect("advance split");
         if matches!(outcome, Advance::Idle | Advance::Completed { .. }) {
@@ -1910,7 +1952,7 @@ async fn streaming_verify_catches_duplicate_leaf_entry_and_leftover_build_state(
         match txn
             .get(LogicalKey::LeafCounter {
                 index: index.logical_index_id(),
-                tree_key: tree_key(1),
+                tree_id: tid,
                 partition: other_leaf,
             })
             .await
@@ -1925,7 +1967,7 @@ async fn streaming_verify_catches_duplicate_leaf_entry_and_leftover_build_state(
         &manifest,
         LogicalKey::LeafEntry {
             index: index.logical_index_id(),
-            tree_key: tree_key(1),
+            tree_id: tid,
             partition: other_leaf,
             id: rid(0),
         },
@@ -1937,7 +1979,7 @@ async fn streaming_verify_catches_duplicate_leaf_entry_and_leftover_build_state(
         &manifest,
         LogicalKey::LeafCounter {
             index: index.logical_index_id(),
-            tree_key: tree_key(1),
+            tree_id: tid,
             partition: other_leaf,
         },
         PersistentValue::LeafCounter(LeafCounter::new(
@@ -1957,8 +1999,7 @@ async fn streaming_verify_catches_duplicate_leaf_entry_and_leftover_build_state(
     // Clean up duplicate and inject a leftover BuildState key (0x05).
     raw_delete(
         &backend,
-        keys::leaf_entry_key(index.logical_index_id(), &tree_key(1), other_leaf, &rid(0))
-            .expect("dup key"),
+        keys::leaf_entry_key(index.logical_index_id(), tid, other_leaf, &rid(0)).expect("dup key"),
     )
     .await;
     typed_put(
@@ -1966,7 +2007,7 @@ async fn streaming_verify_catches_duplicate_leaf_entry_and_leftover_build_state(
         &manifest,
         LogicalKey::LeafCounter {
             index: index.logical_index_id(),
-            tree_key: tree_key(1),
+            tree_id: tid,
             partition: other_leaf,
         },
         PersistentValue::LeafCounter(other_counter),
@@ -1987,5 +2028,251 @@ async fn streaming_verify_catches_duplicate_leaf_entry_and_leftover_build_state(
         kinds(&build_state_report),
         vec![VerifyIssueKind::InvalidEncoding]
     );
+    runtime.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tree_id_bijection_and_cross_tree_binding_invariants_are_verified() {
+    use ktann::storage::values::{KeyAllocator, TreeManifest, TreeReverse, VectorRecord};
+
+    let (backend, runtime, index) = setup(config()).await;
+    insert_all(
+        &index,
+        vec![
+            record(0, 0.0, 1),
+            record(1, 1.0, 1),
+            record(2, 2.0, 2),
+            record(3, 3.0, 2),
+        ],
+    )
+    .await;
+    let index_id = index.logical_index_id();
+    let manifest = crate::support::read_manifest(&backend, index_id).await;
+    let tk1 = tree_key(1);
+    let tk2 = tree_key(2);
+    let tid1 = tree_id_of(&backend, &manifest, &tk1).await;
+    let tid2 = tree_id_of(&backend, &manifest, &tk2).await;
+    assert_ne!(tid1, tid2);
+
+    let baseline = index
+        .verify(VerifyOptions::default())
+        .await
+        .expect("verify");
+    assert!(
+        baseline.complete && baseline.issues.is_empty(),
+        "{:?}",
+        baseline.issues
+    );
+
+    // 1. TreeReverse value mismatch (`TreeReverse(tid1)` points to wrong TreeKey).
+    typed_put(
+        &backend,
+        &manifest,
+        LogicalKey::TreeReverse {
+            index: index_id,
+            tree_id: tid1,
+        },
+        PersistentValue::TreeReverse(TreeReverse::new(tree_key(999))),
+    )
+    .await;
+    let rep = index
+        .verify(VerifyOptions::default())
+        .await
+        .expect("verify reverse mismatch");
+    assert!(rep.complete);
+    assert!(
+        kinds(&rep).contains(&VerifyIssueKind::Membership),
+        "expected Membership on TreeReverse mismatch, got {:?}",
+        rep.issues
+    );
+    let scoped = index
+        .verify_tree(&[Value::I64(1)], VerifyOptions::default())
+        .await
+        .expect("verify_tree mismatch");
+    assert!(scoped.complete);
+    assert!(
+        kinds(&scoped).contains(&VerifyIssueKind::Membership),
+        "expected verify_tree Membership on TreeReverse mismatch, got {:?}",
+        scoped.issues
+    );
+    typed_put(
+        &backend,
+        &manifest,
+        LogicalKey::TreeReverse {
+            index: index_id,
+            tree_id: tid1,
+        },
+        PersistentValue::TreeReverse(TreeReverse::new(tk1.clone())),
+    )
+    .await;
+
+    // 2. Duplicate TreeId across two TreeManifests.
+    typed_put(
+        &backend,
+        &manifest,
+        LogicalKey::TreeManifest {
+            index: index_id,
+            tree_key: tk2.clone(),
+        },
+        PersistentValue::TreeManifest(TreeManifest::new(tid1, pk(1))),
+    )
+    .await;
+    let rep = index
+        .verify(VerifyOptions::default())
+        .await
+        .expect("verify duplicate tree_id");
+    assert!(rep.complete);
+    assert!(
+        kinds(&rep).contains(&VerifyIssueKind::Membership),
+        "expected Membership on duplicate TreeId, got {:?}",
+        rep.issues
+    );
+    typed_put(
+        &backend,
+        &manifest,
+        LogicalKey::TreeManifest {
+            index: index_id,
+            tree_key: tk2.clone(),
+        },
+        PersistentValue::TreeManifest(TreeManifest::new(tid2, pk(1))),
+    )
+    .await;
+
+    // 3. Orphan TreeReverse with no matching TreeManifest.
+    let orphan_tid = crate::support::builders::tid(9_999);
+    typed_put(
+        &backend,
+        &manifest,
+        LogicalKey::TreeReverse {
+            index: index_id,
+            tree_id: orphan_tid,
+        },
+        PersistentValue::TreeReverse(TreeReverse::new(tree_key(9999))),
+    )
+    .await;
+    let rep = index
+        .verify(VerifyOptions::default())
+        .await
+        .expect("verify orphan reverse");
+    assert!(rep.complete);
+    assert_eq!(kinds(&rep), vec![VerifyIssueKind::Reachability]);
+    raw_delete(&backend, keys::tree_reverse_key(index_id, orphan_tid)).await;
+
+    // 4. Orphan TreeManifest (missing TreeReverse).
+    raw_delete(&backend, keys::tree_reverse_key(index_id, tid2)).await;
+    let rep = index
+        .verify(VerifyOptions::default())
+        .await
+        .expect("verify missing reverse");
+    assert!(rep.complete);
+    assert!(
+        kinds(&rep).contains(&VerifyIssueKind::Reachability),
+        "expected Reachability on missing TreeReverse, got {:?}",
+        rep.issues
+    );
+    let scoped = index
+        .verify_tree(&[Value::I64(2)], VerifyOptions::default())
+        .await
+        .expect("verify_tree missing reverse");
+    assert!(scoped.complete);
+    assert!(
+        kinds(&scoped).contains(&VerifyIssueKind::Reachability),
+        "expected verify_tree Reachability on missing TreeReverse, got {:?}",
+        scoped.issues
+    );
+    typed_put(
+        &backend,
+        &manifest,
+        LogicalKey::TreeReverse {
+            index: index_id,
+            tree_id: tid2,
+        },
+        PersistentValue::TreeReverse(TreeReverse::new(tk2.clone())),
+    )
+    .await;
+
+    // 5. Cross-tree record swap: swap r0's and r2's VectorRecord tree-key fields
+    //    simultaneously so per-tree counts and RecordLocation <-> LeafEntry
+    //    conservation still match, catching the mismatch solely via the O(1)-RAM
+    //    `(tree_key, tree_id)` binding hash.
+    typed_put(
+        &backend,
+        &manifest,
+        LogicalKey::Record {
+            index: index_id,
+            id: rid(0),
+        },
+        PersistentValue::VectorRecord(VectorRecord::new(
+            vec![0.0_f32],
+            vec![Value::I64(2), Value::I64(0)],
+        )),
+    )
+    .await;
+    typed_put(
+        &backend,
+        &manifest,
+        LogicalKey::Record {
+            index: index_id,
+            id: rid(2),
+        },
+        PersistentValue::VectorRecord(VectorRecord::new(
+            vec![2.0_f32],
+            vec![Value::I64(1), Value::I64(2)],
+        )),
+    )
+    .await;
+    let rep = index
+        .verify(VerifyOptions::default())
+        .await
+        .expect("verify cross-tree swap");
+    assert!(rep.complete);
+    assert_eq!(kinds(&rep), vec![VerifyIssueKind::RecordProjectionMismatch]);
+    // Restore original records.
+    typed_put(
+        &backend,
+        &manifest,
+        LogicalKey::Record {
+            index: index_id,
+            id: rid(0),
+        },
+        PersistentValue::VectorRecord(VectorRecord::new(
+            vec![0.0_f32],
+            vec![Value::I64(1), Value::I64(0)],
+        )),
+    )
+    .await;
+    typed_put(
+        &backend,
+        &manifest,
+        LogicalKey::Record {
+            index: index_id,
+            id: rid(2),
+        },
+        PersistentValue::VectorRecord(VectorRecord::new(
+            vec![2.0_f32],
+            vec![Value::I64(2), Value::I64(2)],
+        )),
+    )
+    .await;
+
+    // 6. KeyAllocator regressed below committed TreeIds.
+    typed_put(
+        &backend,
+        &manifest,
+        LogicalKey::KeyAllocator(index_id),
+        PersistentValue::KeyAllocator(KeyAllocator::new(1).expect("allocator")),
+    )
+    .await;
+    let rep = index
+        .verify(VerifyOptions::default())
+        .await
+        .expect("verify allocator regression");
+    assert!(rep.complete);
+    assert!(
+        kinds(&rep).contains(&VerifyIssueKind::CountMismatch),
+        "expected CountMismatch when TreeId exceeds KeyAllocator high-water, got {:?}",
+        rep.issues
+    );
+
     runtime.shutdown().await.expect("shutdown");
 }

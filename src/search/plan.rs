@@ -24,7 +24,7 @@ use std::ops::Bound;
 use bytes::Bytes;
 
 use crate::api::{
-    CompareOp, DataType, Error, ErrorKind, LogicalIndexId, MAX_FIELDS, PartitionKey, Result,
+    CompareOp, DataType, Error, ErrorKind, LogicalIndexId, MAX_FIELDS, PartitionKey, Result, TreeId,
 };
 use crate::runtime::reads::{open_validated_read, validate_raw_active_manifest};
 use crate::storage::backend::{Backend, ReadOps, ScanLimits};
@@ -132,8 +132,10 @@ impl<'a> TreePredicates<'a> {
 
 /// The result of bounded directory enumeration and per-tree filter specialization.
 pub(crate) struct TreeKeyEnumeration<'a> {
-    trees: Vec<TreeKey>,
+    trees: Vec<TreeId>,
     roots: Vec<PartitionKey>,
+    #[cfg(test)]
+    tree_keys: Vec<TreeKey>,
     predicates: TreePredicates<'a>,
     scanned_tree_keys: u32,
     scanned_tree_key_budget_exhausted: bool,
@@ -161,6 +163,8 @@ impl<'a> TreeKeyEnumeration<'a> {
         Self {
             trees: Vec::new(),
             roots: Vec::new(),
+            #[cfg(test)]
+            tree_keys: Vec::new(),
             predicates: TreePredicates::None,
             scanned_tree_keys: 0,
             scanned_tree_key_budget_exhausted: false,
@@ -168,12 +172,13 @@ impl<'a> TreeKeyEnumeration<'a> {
     }
 
     /// Constructs the enumeration of one Tree Key whose `TreeManifest` a
-    /// coalesced startup read already found present with authoritative `root`,
+    /// coalesced startup read already found present with `(tree_id, root)`,
     /// charging one scanned Tree Key and specializing `filter` exactly as
     /// [`enumerate_tree_keys`] does for an exact key.
     pub(crate) fn from_present_tree(
         manifest: &IndexManifest,
         tree: &TreeKey,
+        tree_id: TreeId,
         root: PartitionKey,
         filter: &'a CompiledFilter,
     ) -> Result<Self> {
@@ -190,14 +195,20 @@ impl<'a> TreeKeyEnumeration<'a> {
             true,
             1,
         );
-        acc.try_accept(tree, root)?;
+        acc.try_accept(tree, tree_id, root)?;
         Ok(acc.finish())
     }
 
-    /// Returns the materialized Tree Keys in canonical order.
+    /// Returns the materialized Tree IDs in canonical Tree Key order.
     #[must_use]
-    pub(crate) fn trees(&self) -> &[TreeKey] {
+    pub(crate) fn trees(&self) -> &[TreeId] {
         &self.trees
+    }
+
+    /// Returns the materialized Tree Keys in canonical order for plan tests.
+    #[cfg(test)]
+    pub(crate) fn tree_keys(&self) -> &[TreeKey] {
+        &self.tree_keys
     }
 
     /// Returns each enumerated tree's authoritative root Partition Key,
@@ -609,8 +620,8 @@ async fn enumerate_exact_keys<T: ReadOps>(
             let Some(raw) = raw else {
                 continue;
             };
-            let tree_manifest = TreeManifest::decode_raw(raw)?;
-            if !acc.try_accept(tree_key, tree_manifest.root())? {
+            let tree_manifest = TreeManifest::decode_raw_for_index(manifest, raw)?;
+            if !acc.try_accept(tree_key, tree_manifest.tree_id(), tree_manifest.root())? {
                 break;
             }
             present_in_chunk += 1;
@@ -659,7 +670,7 @@ async fn enumerate_exact_keys<T: ReadOps>(
             let PersistentValue::TreeManifest(tree_manifest) = value else {
                 return Err(Error::new(ErrorKind::Corruption));
             };
-            if !acc.try_accept(tree_key, tree_manifest.root())? {
+            if !acc.try_accept(tree_key, tree_manifest.tree_id(), tree_manifest.root())? {
                 break;
             }
             present_in_chunk += 1;
@@ -782,7 +793,7 @@ fn decode_raw_tree_manifest(
     tree_types: &[DataType],
     raw_key: Bytes,
     raw_value: Bytes,
-) -> Result<(TreeKey, PartitionKey)> {
+) -> Result<(TreeKey, TreeId, PartitionKey)> {
     let logical_key = keys::decode_key(tree_types, &raw_key)?;
     let LogicalKey::TreeManifest { index, .. } = &logical_key else {
         return Err(Error::new(ErrorKind::Corruption));
@@ -798,7 +809,7 @@ fn decode_raw_tree_manifest(
     let LogicalKey::TreeManifest { tree_key, .. } = logical_key else {
         return Err(Error::new(ErrorKind::Corruption));
     };
-    Ok((tree_key, tree_manifest.root()))
+    Ok((tree_key, tree_manifest.tree_id(), tree_manifest.root()))
 }
 
 /// Bounded accumulator for present enumerated Tree Keys and optional residual
@@ -809,8 +820,10 @@ struct EnumeratedTrees<'s, 'f> {
     mode: EnumFilterMode,
     tree_types: &'s [DataType],
     ordinals: &'s [Option<NonZeroU8>; MAX_FIELDS],
-    trees: Vec<TreeKey>,
+    trees: Vec<TreeId>,
     roots: Vec<PartitionKey>,
+    #[cfg(test)]
+    tree_keys: Vec<TreeKey>,
     per_tree: Vec<Option<CompiledPredicate>>,
     budget: u32,
     remaining: u32,
@@ -847,6 +860,8 @@ impl<'s, 'f> EnumeratedTrees<'s, 'f> {
             ordinals,
             trees: Vec::new(),
             roots: Vec::new(),
+            #[cfg(test)]
+            tree_keys: Vec::new(),
             per_tree: Vec::new(),
             budget,
             remaining: budget,
@@ -869,25 +884,32 @@ impl<'s, 'f> EnumeratedTrees<'s, 'f> {
         TreeKeyEnumeration {
             trees: self.trees,
             roots: self.roots,
+            #[cfg(test)]
+            tree_keys: self.tree_keys,
             predicates,
             scanned_tree_keys: self.budget - self.remaining,
             scanned_tree_key_budget_exhausted: self.exhausted,
         }
     }
 
-    fn accept(&mut self, tree_key: &TreeKey, root: PartitionKey) -> Result<()> {
+    fn push_accepted(&mut self, _tree_key: &TreeKey, tree_id: TreeId, root: PartitionKey) {
+        self.trees.push(tree_id);
+        self.roots.push(root);
+        #[cfg(test)]
+        self.tree_keys.push(_tree_key.clone());
+    }
+
+    fn accept(&mut self, tree_key: &TreeKey, tree_id: TreeId, root: PartitionKey) -> Result<()> {
         match self.mode {
             EnumFilterMode::AcceptDirectly => {
-                self.trees.push(tree_key.clone());
-                self.roots.push(root);
+                self.push_accepted(tree_key, tree_id, root);
             }
             EnumFilterMode::FilterTreeOnly => {
                 if self
                     .filter
                     .matches_tree_key(tree_key, self.tree_types, self.ordinals)?
                 {
-                    self.trees.push(tree_key.clone());
-                    self.roots.push(root);
+                    self.push_accepted(tree_key, tree_id, root);
                 }
             }
             EnumFilterMode::SpecializeMixed => {
@@ -897,13 +919,11 @@ impl<'s, 'f> EnumeratedTrees<'s, 'f> {
                 {
                     CompiledFilter::Unsatisfiable => {}
                     CompiledFilter::MatchAll => {
-                        self.trees.push(tree_key.clone());
-                        self.roots.push(root);
+                        self.push_accepted(tree_key, tree_id, root);
                         self.per_tree.push(None);
                     }
                     CompiledFilter::Expr(residual) => {
-                        self.trees.push(tree_key.clone());
-                        self.roots.push(root);
+                        self.push_accepted(tree_key, tree_id, root);
                         self.per_tree.push(Some(residual));
                     }
                 }
@@ -912,13 +932,18 @@ impl<'s, 'f> EnumeratedTrees<'s, 'f> {
         Ok(())
     }
 
-    fn try_accept(&mut self, tree_key: &TreeKey, root: PartitionKey) -> Result<bool> {
+    fn try_accept(
+        &mut self,
+        tree_key: &TreeKey,
+        tree_id: TreeId,
+        root: PartitionKey,
+    ) -> Result<bool> {
         if self.remaining == 0 {
             self.exhausted = true;
             return Ok(false);
         }
         self.remaining -= 1;
-        self.accept(tree_key, root)?;
+        self.accept(tree_key, tree_id, root)?;
         Ok(true)
     }
 
@@ -928,10 +953,10 @@ impl<'s, 'f> EnumeratedTrees<'s, 'f> {
                 self.exhausted = true;
                 return Ok(false);
             }
-            let (tree_key, root) =
+            let (tree_key, tree_id, root) =
                 decode_raw_tree_manifest(self.manifest, self.tree_types, raw_key, raw_value)?;
             self.remaining -= 1;
-            self.accept(&tree_key, root)?;
+            self.accept(&tree_key, tree_id, root)?;
         }
         Ok(true)
     }
@@ -1930,7 +1955,10 @@ mod tests {
         let tree_key = TreeKey::encode(types, values).expect("canonical key");
         let key = keys::tree_manifest_key(manifest.logical_index_id(), &tree_key);
         let value = ValueCodec::for_index(manifest)
-            .encode(&PersistentValue::TreeManifest(TreeManifest::new(pk(1))))
+            .encode(&PersistentValue::TreeManifest(TreeManifest::new(
+                TreeId::INITIAL,
+                pk(1),
+            )))
             .expect("encode");
         (key, value)
     }
@@ -1961,7 +1989,7 @@ mod tests {
 
     fn tree_values(enumeration: &TreeKeyEnumeration<'_>, types: &[DataType]) -> Vec<Vec<Value>> {
         enumeration
-            .trees()
+            .tree_keys()
             .iter()
             .map(|tree_key| tree_key.values(types).expect("canonical values"))
             .collect()
@@ -2399,7 +2427,10 @@ mod tests {
 
         let bad_key = keys::tree_manifest_range(id(1)).start().to_vec();
         let value = ValueCodec::for_index(&manifest)
-            .encode(&PersistentValue::TreeManifest(TreeManifest::new(pk(1))))
+            .encode(&PersistentValue::TreeManifest(TreeManifest::new(
+                TreeId::INITIAL,
+                pk(1),
+            )))
             .expect("encode");
         let mut txn =
             ReadLogicalTxn::for_index(MockReadTxn::new(vec![(bad_key, value)]), &manifest);

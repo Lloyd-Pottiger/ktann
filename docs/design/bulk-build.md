@@ -150,9 +150,9 @@ cut into primitives, artifacts, and units.
        rows.
      - *Self-contained shards* (light shards or single-shard heavy trees) plan
        each tree's complete internal levels (`level >= 2`) locally, emit
-       `TreeManifest`, `ROOT`, leaves (with exact `parent_hint`), and non-root
-       internal partitions in strictly ascending key order, and emit no
-       `ShardUpper`.
+       `TreeManifest`, `TreeReverse`, `ROOT`, leaves (with exact `parent_hint`),
+       and non-root internal partitions in strictly ascending key order, and
+       emit no `ShardUpper`.
      - *2-level multi-shard heavy trees* emit leaves into shard `d`'s
        bit-partitioned slice `[shard_key_base(d), ...)` with
        `parent_hint = Some(INITIAL_ROOT)` and output leaf
@@ -168,8 +168,8 @@ cut into primitives, artifacts, and units.
      - Every leaf quantizes its centroid once into its `LeafCenter`, computes
        center-relative dimension-adaptive `RaBitQ` codes inline, and emits
        `Header`, `LeafCounter`, `LeafCenter`, and `LeafEntry` keys in ascending
-       `(tree_key, partition_key)` order. Every shard outputs per-bucket final
-       `(Record ID, Tree Key, Leaf Partition Key)` locations in
+       `(tree_id, partition_key)` order. Every shard outputs per-bucket final
+       `(Record ID, Tree ID, Leaf Partition Key)` locations in
        `ShardLocations`.
      - `EmitShard` runs before Record IDs are known to be unique; duplicate IDs
        compare equal in tie-breaks and are rejected by `EmitRecords`.
@@ -179,8 +179,8 @@ cut into primitives, artifacts, and units.
      2-level heavy trees, automatically growing to 3+ levels if skewed leaves
      overflow `max_internal`) with non-root keys allocated from
      `TREE_TOP_KEY_BASE` and emits `TreeManifest` (pointing to
-     `PartitionKey(1)`) and upper internal partitions in sorted batches of at
-     most `64` partitions.
+     `(heavy_tree_id(h), PartitionKey(1))`), `TreeReverse`, and upper internal
+     partitions in sorted batches of at most `64` partitions.
    - *Wave 1 — `EmitRecords(b)`* (one unit per non-empty Record-ID bucket):
      gathers and sorts the bucket's `ShardLocations` by Record ID, rejecting any
      duplicate across splits or Tree Keys with `RecordAlreadyExists` before
@@ -226,7 +226,7 @@ with `InvalidArgument`.
 | `scatter_records(i)` | `ScatterSummary` | per-shard rows, per-bucket IDs, scatter-unit bitset | `merge_summaries`, `shard_map` |
 | `shard_map` | `ShardMap` | remap, heavy-tree roles, `BulkBuildOptions`, ID splitters, counts, Build Units | `claim`, every unit |
 | `EmitShard(d)` | `ShardUpper { tree: h, shard: d }` | `(PartitionKey, TrainedCentroid)` of shard `d`'s leaves (2-level) or local level-2 nodes (3+-level) | `EmitTreeTop(h)` |
-| `EmitShard(d)` | `ShardLocations { shard: d, bucket }` | compact Tree Key table + `(id, tree_idx, leaf_pk)` | `EmitRecords(bucket)` |
+| `EmitShard(d)` | `ShardLocations { shard: d, bucket }` | `(id, tree_id, leaf_pk)` | `EmitRecords(bucket)` |
 
 `merge_summaries` combines `ScatterSummary` artifacts associatively so engines
 can tree-reduce the `O(scatter units x shards)` counts before the driver; it
@@ -261,7 +261,14 @@ The rules that fix unit boundaries and disjoint key ownership:
    `EmitRecords(b)` owns exactly the Record IDs in bucket `b`.
 3. **Coarse Shards**: `EmitShard(d)` owns every row `ShardMap::remap` routes to
    `d`; leaf building and refinement are order-independent of row arrival order.
-4. **Bit-partitioned Partition Keys**:
+4. **Bit-partitioned `TreeId`s and Partition Keys**:
+   - Deterministic `TreeId` assignment guarantees disjointness across shards
+     without coordination: multi-shard heavy tree `h` uses
+     `heavy_tree_id(h) = h + 1` (so zero-Tree-Key builds always use `TreeId(1)`
+     and all heavy trees live in `[1, 65,536]`); a `SelfContained` shard `d`
+     assigns its trees (in canonical `TreeKey` order, `local_index >= 0`) from
+     its disjoint `2^32`-wide slice
+     `1 + 65,536 + (d << 32) + local_index` (or `TreeId(1)` when zero-Tree-Key).
    - In a `SelfContained` shard (light shard or single-shard heavy tree), each
      tree is owned exclusively by that shard: a single-leaf tree uses
      `PartitionKey(1)`, and a multi-leaf tree places leaves at `2..=1 + L`,
@@ -273,8 +280,8 @@ The rules that fix unit boundaries and disjoint key ownership:
      `base..base + L_d` and (for 3+-level heavy trees) shard-local level-2 nodes
      occupy `base + L_d..base + L_d + k_d`.
    - `EmitTreeTop(h)` owns `PartitionKey(1)` (`INITIAL_ROOT`), `TreeManifest`,
-     and any non-root upper partitions allocated from
-     `TREE_TOP_KEY_BASE = 2 + 65,536 * SHARD_KEY_STRIDE`. Unused keys in shard
+     `TreeReverse`, and any non-root upper partitions allocated from
+     `TREE_TOP_KEY_BASE = 2 + 65,536 * SHARD_KEY_STRIDE`. Unused IDs in shard
      slices are valid gaps (Invariant 9).
 5. **Unit IDs** are dense in wave order: Wave 0 `EmitShard(d)` ascending by `d`,
    then Wave 1 `EmitTreeTop(h)` ascending by `h` and `EmitRecords(b)` ascending
@@ -286,8 +293,8 @@ The Shard Map digest is SHA-256 of its bytes; claiming binds it (§3.4).
 
 | Unit | Wave | Primitive | Inputs | Serving KVs written | Output artifacts |
 | --- | --- | --- | --- | --- | --- |
-| `EmitShard(d)` | 0 | `run_unit` | `ScatterRows` routed to `d` | Leaves of shard `d`; plus local level-2 partitions (3+-level heavy) or complete trees and `TreeManifest`s (self-contained) | `ShardLocations { d, * }`; `ShardUpper { h, d }` for multi-shard heavy trees |
-| `EmitTreeTop(h)` | 1 | `run_unit` | `ShardUpper { h, * }` | `TreeManifest`, `ROOT`, and upper internal partitions of heavy tree `h` | — |
+| `EmitShard(d)` | 0 | `run_unit` | `ScatterRows` routed to `d` | Leaves of shard `d`; plus local level-2 partitions (3+-level heavy) or complete trees, `TreeManifest`s, and `TreeReverse`s (self-contained) | `ShardLocations { d, * }`; `ShardUpper { h, d }` for multi-shard heavy trees |
+| `EmitTreeTop(h)` | 1 | `run_unit` | `ShardUpper { h, * }` | `TreeManifest`, `TreeReverse`, `ROOT`, and upper internal partitions of heavy tree `h` | — |
 | `EmitRecords(b)` | 1 | `emit_records` | `ShardLocations { *, b }`, sorted bucket `Record` stream | `VectorRecord`, `OpaquePayload`, `RecordLocation` of bucket `b` | — |
 
 A Wave 1 unit may run once every Wave 0 `EmitShard` unit producing one of its
@@ -325,10 +332,10 @@ write the backend. Internally each receipt carries:
 | `epoch`, `shard_map`, `unit` | Claimed epoch, Shard Map digest, unit ID |
 | `record_ids` | Closed `[first, last]` Record-ID interval written (`EmitRecords` only) |
 | `records`, `leaf_entries`, `kvs` | Vector Records, Leaf Entries, and total serving KVs written |
-| `partitions` | Closed Partition Key spans `(Tree Key, first, last)` written; `ROOT` is the span `[1, 1]` |
-| `tree_manifests` | `(Tree Key, root)` of every `TreeManifest` written |
-| `location_digest`, `entry_digest` | 128-bit wrapping `xxh3_128` sums of `RecordLocation` and `LeafEntry` membership `(tk, pk, id, fields)` |
-| `partition_digest`, `child_digest` | 128-bit wrapping `xxh3_128` sums of non-root partition centroids `(tk, pk, centroid)` and of Child Entries `(tk, child_pk, centroid)` |
+| `partitions` | Closed Partition Key spans `(TreeId, first, last)` written; `ROOT` is the span `[1, 1]` |
+| `tree_manifests` | `(TreeKey, TreeId, root)` of every `TreeManifest` + `TreeReverse` pair written |
+| `location_digest`, `entry_digest` | 128-bit wrapping `xxh3_128` sums of `RecordLocation` and `LeafEntry` membership `(tree_id, pk, id, fields)` |
+| `partition_digest`, `child_digest` | 128-bit wrapping `xxh3_128` sums of non-root partition centroids `(tree_id, pk, centroid)` and of Child Entries `(tree_id, child_pk, centroid)` |
 
 Digests are 128-bit homomorphic multiset hashes (wrapping `u128` sums of
 domain-separated `xxh3_128`, matching `PartitionHeader::child_digest`) and
@@ -344,9 +351,10 @@ sorts the receipts, and requires, before any write:
 3. **Records**: sorted by `first`, every interval has `first <= last` and ends
    strictly before the next begins, so no Record ID is written by two units;
    $\sum \text{records} = \sum \text{leaf\_entries} = N$.
-4. **Partitions**, per Tree Key: spans are pairwise disjoint; exactly one
-   receipt carries the tree's `root`, and one span contains it; the Tree Keys
-   with spans equal those with manifests.
+4. **Partitions**, per `TreeId`: spans are pairwise disjoint; `TreeId`s are
+   unique across all `tree_manifests`; exactly one receipt carries each tree's
+   `root`, and one span contains it; the `TreeId`s with spans equal those with
+   manifests.
 5. **Conservation**: $\sum \text{location\_digest} = \sum \text{entry\_digest}$
    (exact leaf membership) and
    $\sum \text{partition\_digest} = \sum \text{child\_digest}$ (tree closure).
@@ -355,7 +363,7 @@ Failures of 1–2 return `InvalidArgument` (the driver can re-run units or
 supply the right set); failures of 3–5 return `Corruption`. Neither is
 persisted, and the build stays `Building`. On success, one transaction
 update-protects the Manifest and `BuildState`, re-checks epoch and digest,
-initializes `PartitionKeyAllocator` to the maximum allocated `PartitionKey`
+initializes `KeyAllocator` to the maximum allocated `TreeId` or `PartitionKey`
 across all receipts (or `1` for an empty build), flips the manifest to
 `Active`, and deletes `BuildState`. A repeated or concurrent publication returns
 the same `Active` identity. Publication never re-reads serving data;

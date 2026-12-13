@@ -922,10 +922,12 @@ impl Harness {
         if directive.flag("expose") {
             let backend = self.backend();
             let manifest = support::read_manifest(backend, self.index().logical_index_id()).await;
-            return match split::expose_targets(
-                backend,
+            let tree_id = support::builders::tree_id_of(backend, &manifest, &tree_key).await;
+            let runtime = self.runtime.as_ref().expect("active runtime");
+            return match split::expose_targets_in_runtime(
+                runtime,
                 &manifest,
-                &tree_key,
+                tree_id,
                 source,
                 &topology_probe::retry(),
             )
@@ -969,10 +971,11 @@ impl Harness {
         if directive.flag("begin") {
             let backend = self.backend();
             let manifest = support::read_manifest(backend, self.index().logical_index_id()).await;
+            let tree_id = support::builders::tree_id_of(backend, &manifest, &tree_key).await;
             return match merge::begin_merge(
                 backend,
                 &manifest,
-                &tree_key,
+                tree_id,
                 source,
                 &topology_probe::retry(),
             )
@@ -1069,10 +1072,12 @@ impl Harness {
     ) -> ktann::api::Result<SplitAdvance> {
         let backend = self.backend();
         let manifest = support::read_manifest(backend, self.index().logical_index_id()).await;
-        split::advance(
-            backend,
+        let tree_id = support::builders::tree_id_of(backend, &manifest, tree_key).await;
+        let runtime = self.runtime.as_ref().expect("active runtime");
+        split::advance_in_runtime(
+            runtime,
             &manifest,
-            tree_key,
+            tree_id,
             source,
             &topology_probe::retry(),
         )
@@ -1086,10 +1091,11 @@ impl Harness {
     ) -> ktann::api::Result<MergeAdvance> {
         let backend = self.backend();
         let manifest = support::read_manifest(backend, self.index().logical_index_id()).await;
+        let tree_id = support::builders::tree_id_of(backend, &manifest, tree_key).await;
         merge::advance(
             backend,
             &manifest,
-            tree_key,
+            tree_id,
             source,
             &topology_probe::retry(),
         )

@@ -1,18 +1,22 @@
-//! Process-local index-wide Partition Key reservation pool (ADR 0013).
+//! Process-local index-wide `TreeId` / `PartitionKey` reservation pool (ADR 0013).
 //!
 //! Each Runtime maintains one in-memory `LogicalIndexId -> [next, last]` cursor
-//! reserving chunks of [`RESERVATION_CHUNK`] (`65,536`) Partition Keys in a
+//! reserving chunks of [`RESERVATION_CHUNK`] (`65,536`) index-local IDs in a
 //! short manifest-validated write transaction via
-//! [`crate::storage::tree_manifest::reserve_partition_keys`]. The local cursor
-//! is never persisted: process crash, eviction, or cancellation safely loses
-//! any unused suffix (gaps are valid; IDs are never reused).
+//! [`crate::storage::tree_manifest::reserve_keys`]. Both split `PartitionKey`
+//! allocations and multi-tree `TreeId` allocations draw from this same pool.
+//! The local cursor is never persisted: process crash, eviction, or
+//! cancellation safely loses any unused suffix (gaps are valid; IDs are never
+//! reused).
 //!
 //! # Concurrency and unknown commit outcomes
 //!
 //! Fast-path pops hold a brief `std::sync::Mutex` with zero `.await` and zero
-//! backend I/O. Exhausted indexes serialize refills through one per-index
-//! `tokio::sync::Mutex` so concurrent workers share one 65,536-key reservation
-//! instead of colliding on `PartitionKeyAllocator`. If a reservation commit
+//! backend I/O. Exhausted split refills serialize through one per-index
+//! `tokio::sync::Mutex` so concurrent workers share one 65,536-ID reservation
+//! instead of colliding on `KeyAllocator`. Multi-tree foreground writes reserve
+//! a chunk inline on cold-pool creation and publish the unused suffix via
+//! [`KeyPool::install_range`] strictly post-commit. If a reservation commit
 //! returns [`ErrorKind::CommitOutcomeUnknown`], the candidate range is
 //! abandoned without populating the pool; a later attempt reserves after the
 //! latest persisted high-water mark.
@@ -23,7 +27,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio_util::sync::CancellationToken;
 
-use crate::api::{Error, ErrorKind, LogicalIndexId, PartitionKey, Result};
+use crate::api::{Error, ErrorKind, LogicalIndexId, PartitionKey, Result, TreeId};
 use crate::observe::labels::Operation;
 use crate::storage::backend::Backend;
 use crate::storage::topology::ReservedSplitKeys;
@@ -33,10 +37,10 @@ use crate::storage::values::IndexManifest;
 use super::lifecycle::RetryPolicy;
 use super::writes::{self, StepControl};
 
-/// Partition Keys reserved per index-wide `PartitionKeyAllocator` advance (ADR 0013).
-const RESERVATION_CHUNK: u32 = 65_536;
+/// Index-local IDs reserved per `KeyAllocator` advance (ADR 0013).
+pub(crate) const RESERVATION_CHUNK: u32 = 65_536;
 
-/// Non-empty inclusive range `[next, last]` of unissued local Partition Keys.
+/// Non-empty inclusive range `[next, last]` of unissued local IDs.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct KeyRange {
     next: u64,
@@ -44,15 +48,19 @@ struct KeyRange {
 }
 
 impl KeyRange {
-    fn from_reservation(reservation: tree_manifest::PartitionKeyReservation) -> Self {
-        let next = reservation.next().get();
-        let last = reservation.last().get();
-        debug_assert!(next >= 1 && next <= last);
+    fn from_reservation(reservation: tree_manifest::KeyReservation) -> Self {
+        let next = reservation.next_raw();
+        let last = reservation.last_raw();
+        debug_assert!(next >= 2 && next <= last);
         Self { next, last }
     }
 
-    /// Pops `count` (`2` or `3`) consecutive keys when enough remain, returning
-    /// the starting key and any remaining suffix (`None` if exhausted).
+    const fn len(self) -> u64 {
+        self.last - self.next + 1
+    }
+
+    /// Pops `count` (`1`, `2`, or `3`) consecutive IDs when enough remain,
+    /// returning the starting ID and any remaining suffix (`None` if exhausted).
     fn take(self, count: u32) -> Option<(u64, Option<Self>)> {
         let span = u64::from(count).checked_sub(1)?;
         let end = self.next.checked_add(span)?;
@@ -100,7 +108,7 @@ impl IndexKeyPool {
 
     fn install_and_pop(
         &self,
-        reservation: tree_manifest::PartitionKeyReservation,
+        reservation: tree_manifest::KeyReservation,
         count: u32,
     ) -> Option<u64> {
         let range = KeyRange::from_reservation(reservation);
@@ -109,14 +117,29 @@ impl IndexKeyPool {
         *guard = remainder;
         Some(first)
     }
+
+    /// Installs a committed unused suffix `[next, last]` when it strictly
+    /// enlarges the pool's remaining capacity (leaving any shorter tail as a
+    /// valid gap).
+    fn install_range(&self, next: u64, last: u64) {
+        if next < 2 || next > last {
+            return;
+        }
+        let candidate = KeyRange { next, last };
+        let mut guard = self.range.lock().unwrap_or_else(PoisonError::into_inner);
+        if guard.is_none_or(|current| candidate.len() > current.len()) {
+            *guard = Some(candidate);
+        }
+    }
 }
 
-/// Process-local index-wide Partition Key pool owned by one [`super::Runtime`].
-pub(crate) struct PartitionKeyPool {
+/// Process-local index-wide `TreeId` / `PartitionKey` pool owned by one
+/// [`super::Runtime`].
+pub(crate) struct KeyPool {
     indexes: Mutex<HashMap<LogicalIndexId, Arc<IndexKeyPool>>>,
 }
 
-impl PartitionKeyPool {
+impl KeyPool {
     /// Creates an empty pool.
     pub(crate) fn new() -> Self {
         Self {
@@ -124,10 +147,43 @@ impl PartitionKeyPool {
         }
     }
 
+    /// Whether the local cursor for `index` currently holds at least one
+    /// pre-reserved ID (advisory hint used to decide whether cold tree
+    /// creation should piggyback `KeyAllocator` into RTT 1).
+    pub(crate) fn has_cached(&self, index: LogicalIndexId) -> bool {
+        let pool = {
+            let indexes = self.indexes.lock().unwrap_or_else(PoisonError::into_inner);
+            indexes.get(&index).cloned()
+        };
+        pool.is_some_and(|pool| {
+            pool.range
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_some()
+        })
+    }
+
+    /// Pops one pre-reserved `TreeId` without I/O when the local cursor is
+    /// non-empty, returning `None` on a cold or exhausted pool.
+    pub(crate) fn try_pop_tree_id(&self, index: LogicalIndexId) -> Option<TreeId> {
+        let pool = {
+            let indexes = self.indexes.lock().unwrap_or_else(PoisonError::into_inner);
+            indexes.get(&index).cloned()?
+        };
+        let raw = pool.try_pop(1)?;
+        TreeId::new(raw).ok()
+    }
+
+    /// Installs a committed unused ID suffix `[next, last]` reserved during
+    /// foreground lazy tree creation.
+    pub(crate) fn install_range(&self, index: LogicalIndexId, next: u64, last: u64) {
+        self.index_pool(index).install_range(next, last);
+    }
+
     /// Issues `2` keys `(left, right)` for a non-root split or `3` keys
     /// `(new_root, left, right)` for a root split, refilling from
-    /// `PartitionKeyAllocator` only when the local cursor has fewer than
-    /// `needed` keys left.
+    /// `KeyAllocator` only when the local cursor has fewer than `needed` keys
+    /// left.
     pub(crate) async fn reserve_split_keys<B: Backend>(
         &self,
         backend: &B,
@@ -155,7 +211,7 @@ impl PartitionKeyPool {
             Operation::SplitFixup,
             |txn| {
                 writes::boxed_step(async move {
-                    tree_manifest::reserve_partition_keys(txn, RESERVATION_CHUNK)
+                    tree_manifest::reserve_keys(txn, RESERVATION_CHUNK)
                         .await
                         .map(StepControl::Commit)
                 })
@@ -213,7 +269,7 @@ mod tests {
     use std::collections::BTreeSet;
     use std::sync::Arc;
 
-    use crate::api::{ErrorKind, IndexConfig, Metric, PartitionKey, RuntimeConfig};
+    use crate::api::{ErrorKind, IndexConfig, Metric, RuntimeConfig};
     use crate::runtime::Runtime;
     use crate::runtime::lifecycle::RetryPolicy;
     use crate::runtime::writes::test_backend::{Fault, MiniBackend};
@@ -221,10 +277,10 @@ mod tests {
     use crate::storage::backend::Backend;
     use crate::storage::keys::LogicalKey;
     use crate::storage::values::{
-        IndexManifest, PartitionKeyAllocator, PersistentValue, expect_partition_key_allocator,
+        IndexManifest, KeyAllocator, PersistentValue, expect_key_allocator,
     };
 
-    use super::{PartitionKeyPool, RESERVATION_CHUNK};
+    use super::{KeyPool, RESERVATION_CHUNK};
 
     async fn setup_index() -> (MiniBackend, IndexManifest, Runtime<MiniBackend>) {
         let backend = MiniBackend::new();
@@ -249,17 +305,14 @@ mod tests {
             backend.begin_read().await.unwrap(),
             manifest,
         );
-        expect_partition_key_allocator(
-            txn.get(LogicalKey::PartitionKeyAllocator(
-                manifest.logical_index_id(),
-            ))
-            .await
-            .unwrap(),
+        expect_key_allocator(
+            txn.get(LogicalKey::KeyAllocator(manifest.logical_index_id()))
+                .await
+                .unwrap(),
         )
         .unwrap()
         .expect("allocator")
         .high_water()
-        .get()
     }
 
     async fn set_high_water(backend: &MiniBackend, manifest: &IndexManifest, high_water: u64) {
@@ -270,10 +323,8 @@ mod tests {
             backend.admission_budget(),
         );
         txn.put(
-            LogicalKey::PartitionKeyAllocator(manifest.logical_index_id()),
-            PersistentValue::PartitionKeyAllocator(PartitionKeyAllocator::new(
-                PartitionKey::new(high_water).unwrap(),
-            )),
+            LogicalKey::KeyAllocator(manifest.logical_index_id()),
+            PersistentValue::KeyAllocator(KeyAllocator::new(high_water).unwrap()),
         )
         .await
         .unwrap();
@@ -283,7 +334,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn fast_path_reuses_chunk_for_two_and_three_key_splits() {
         let (backend, manifest, runtime) = setup_index().await;
-        let pool = PartitionKeyPool::new();
+        let pool = KeyPool::new();
         let retry = RetryPolicy::for_fixup(runtime.config());
 
         let r1 = pool
@@ -307,6 +358,14 @@ mod tests {
         assert_eq!(r2.right.get(), 6);
         assert_eq!(persisted_high_water(&backend, &manifest).await, expected_hw);
 
+        // TreeId pops draw from the same cached range with zero allocator advance.
+        assert_eq!(
+            pool.try_pop_tree_id(manifest.logical_index_id())
+                .map(|id| id.get()),
+            Some(7)
+        );
+        assert_eq!(persisted_high_water(&backend, &manifest).await, expected_hw);
+
         // Eviction drops the unused suffix and forces a fresh non-overlapping refill.
         pool.evict_index(manifest.logical_index_id());
         let r3 = pool
@@ -322,7 +381,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn unknown_commit_abandons_candidate_range_without_reusing_keys() {
         let (backend, manifest, runtime) = setup_index().await;
-        let pool = PartitionKeyPool::new();
+        let pool = KeyPool::new();
         let retry = RetryPolicy::for_fixup(runtime.config());
 
         backend.push_commit_fault(Fault::UnknownApplied);
@@ -344,7 +403,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn concurrent_refills_share_one_reservation_with_disjoint_keys() {
         let (backend, manifest, runtime) = setup_index().await;
-        let pool = Arc::new(PartitionKeyPool::new());
+        let pool = Arc::new(KeyPool::new());
         let retry = RetryPolicy::for_fixup(runtime.config());
 
         let mut tasks = Vec::new();
@@ -378,7 +437,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn exhaustion_near_u64_max_returns_id_exhausted() {
         let (backend, manifest, runtime) = setup_index().await;
-        let pool = PartitionKeyPool::new();
+        let pool = KeyPool::new();
         let retry = RetryPolicy::for_fixup(runtime.config());
 
         // Only 2 keys left: non-root (2 keys) succeeds, then root (3) / non-root (2) fail.
@@ -397,7 +456,7 @@ mod tests {
         assert_eq!(err.kind(), ErrorKind::IdExhausted);
 
         // Only 2 keys left when a root split needs 3 keys -> IdExhausted.
-        let pool2 = PartitionKeyPool::new();
+        let pool2 = KeyPool::new();
         set_high_water(&backend, &manifest, u64::MAX - 2).await;
         let err = pool2
             .reserve_split_keys(&backend, &manifest, true, &retry, None)

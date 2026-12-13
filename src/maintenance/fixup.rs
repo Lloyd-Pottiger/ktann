@@ -11,12 +11,11 @@
 //! owning state machine and returns one flat `StepOutcome` observed uniformly
 //! in `crate::runtime::fixup`.
 
-use crate::api::{IndexConfig, PartitionKey, Result};
+use crate::api::{IndexConfig, PartitionKey, Result, TreeId};
 use crate::observe::labels::FixupKind;
 use crate::runtime::RetryPolicy;
 use crate::runtime::reads;
 use crate::storage::backend::Backend;
-use crate::storage::keys::TreeKey;
 use crate::storage::maintenance_hints;
 use crate::storage::values::{IndexManifest, PartitionHeader, PartitionState};
 
@@ -178,19 +177,19 @@ impl<'a, B: Backend> StepContext<'a, B> {
 pub(crate) async fn preflight<'b, 'm, B: Backend>(
     backend: &'b B,
     manifest: &'m IndexManifest,
-    tree_key: &TreeKey,
+    tree_id: TreeId,
     partition: PartitionKey,
 ) -> Result<Preflight<'m, B::ReadTxn<'b>>> {
     let (authority, raw_hint) =
-        reads::open_authority_read_with_hint(backend, manifest, tree_key, partition).await?;
+        reads::open_authority_read_with_hint(backend, manifest, tree_id, partition).await?;
     let Some(authority) = authority else {
         let hint_present =
-            maintenance_hints::decode_raw_present(manifest, tree_key, partition, raw_hint)?;
+            maintenance_hints::decode_raw_present(manifest, tree_id, partition, raw_hint)?;
         return Ok(Preflight::Stale { hint_present });
     };
     let Some(action) = maintenance_hints::classify(manifest.config(), authority.header) else {
         let hint_present =
-            maintenance_hints::decode_raw_present(manifest, tree_key, partition, raw_hint)?;
+            maintenance_hints::decode_raw_present(manifest, tree_id, partition, raw_hint)?;
         return Ok(Preflight::Stale { hint_present });
     };
     Ok(Preflight::Ready { authority, action })
@@ -206,7 +205,7 @@ pub(crate) async fn preflight<'b, 'm, B: Backend>(
 pub(crate) async fn execute<'a, B: Backend>(
     backend: &'a B,
     manifest: &IndexManifest,
-    tree_key: &TreeKey,
+    tree_id: TreeId,
     partition: PartitionKey,
     selected: FixupKind,
     authority: reads::PartitionRead<'_, B::ReadTxn<'a>>,
@@ -218,7 +217,7 @@ pub(crate) async fn execute<'a, B: Backend>(
             split::advance_observed(
                 backend,
                 manifest,
-                tree_key,
+                tree_id,
                 partition,
                 ctx,
                 authority,
@@ -228,7 +227,7 @@ pub(crate) async fn execute<'a, B: Backend>(
         }
         FixupKind::Merge => {
             *split_cache = None;
-            merge::advance_observed(backend, manifest, tree_key, partition, ctx, authority).await
+            merge::advance_observed(backend, manifest, tree_id, partition, ctx, authority).await
         }
     }
 }
@@ -239,12 +238,12 @@ pub(crate) async fn execute<'a, B: Backend>(
 pub async fn advance_partition<B: Backend>(
     backend: &B,
     manifest: &IndexManifest,
-    tree_key: &TreeKey,
+    tree_id: TreeId,
     partition: PartitionKey,
     retry: &RetryPolicy,
 ) -> Result<()> {
     let Preflight::Ready { authority, action } =
-        preflight(backend, manifest, tree_key, partition).await?
+        preflight(backend, manifest, tree_id, partition).await?
     else {
         return Ok(());
     };
@@ -253,7 +252,7 @@ pub async fn advance_partition<B: Backend>(
     execute(
         backend,
         manifest,
-        tree_key,
+        tree_id,
         partition,
         action,
         authority,

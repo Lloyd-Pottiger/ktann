@@ -19,9 +19,8 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 
-use crate::api::{Error, ErrorKind, PartitionKey, Result, SearchBudgets};
+use crate::api::{Error, ErrorKind, PartitionKey, Result, SearchBudgets, TreeId};
 use crate::storage::backend::ReadOps;
-use crate::storage::keys::TreeKey;
 use crate::storage::values::{IndexManifest, LeafCounter, PartitionHeader, StoredHeader};
 use crate::storage::{
     LogicalRange, LogicalScanCursor, PartitionMetaKey, PartitionMetaKind, RawScanPage,
@@ -156,7 +155,7 @@ async fn fetch_metadata_wave<T: ReadOps>(
     let mut prefetched_slot = None;
     let mut primary_keys = Vec::with_capacity(2 * entries.len());
     for (slot_idx, entry) in entries.iter().enumerate() {
-        let tree_key = &context.request.trees[entry.tree as usize];
+        let tree_id = context.request.trees[entry.tree as usize];
         if entry.is_root()
             && entry.tree == 0
             && let Some(header) = prefetched_root_header.take()
@@ -165,14 +164,14 @@ async fn fetch_metadata_wave<T: ReadOps>(
         } else {
             if !entry.is_leaf() {
                 primary_keys.push(PartitionMetaKey {
-                    tree_key,
+                    tree_id,
                     partition: entry.partition,
                     kind: PartitionMetaKind::Header,
                 });
             }
             if entry.is_leaf() || entry.is_root() {
                 primary_keys.push(PartitionMetaKey {
-                    tree_key,
+                    tree_id,
                     partition: entry.partition,
                     kind: PartitionMetaKind::LeafCounter,
                 });
@@ -245,7 +244,7 @@ fn decode_header_view(
 /// leaf-level base beam.
 pub(crate) struct TraversalRequest<'a> {
     pub(crate) routing: &'a [f32],
-    pub(crate) trees: &'a [TreeKey],
+    pub(crate) trees: &'a [TreeId],
     pub(crate) roots: &'a [PartitionKey],
     pub(crate) predicates: &'a TreePredicates<'a>,
     pub(crate) prefetched_root_header: Option<PartitionHeader>,
@@ -353,26 +352,23 @@ pub(crate) async fn traverse<T: ReadOps>(
     let enable_continuation = request.predicates.has_leaf_predicate();
     // Fixed per-search inputs plus the candidate pool's worst case, so later
     // admission checks need not track the pool's dynamic size.
-    let input_bytes = request.trees.iter().try_fold(
-        request
-            .routing
-            .len()
-            .checked_mul(size_of::<f32>())
-            .and_then(|bytes| bytes.checked_add(query.heap_bytes()))
-            .and_then(|bytes| bytes.checked_add(routing_query.heap_bytes()))
-            .and_then(|bytes| {
-                bytes.checked_add(GlobalCandidatePool::max_heap_bytes(
-                    request.rerank_capacity,
-                    request.routing.len(),
-                )?)
-            })
-            .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?,
-        |bytes, tree_key| {
-            bytes
-                .checked_add(2 * size_of::<TreeKey>() + tree_key.as_bytes().len() + 64)
-                .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))
-        },
-    )?;
+    let input_bytes = request
+        .routing
+        .len()
+        .checked_mul(size_of::<f32>())
+        .and_then(|bytes| bytes.checked_add(query.heap_bytes()))
+        .and_then(|bytes| bytes.checked_add(routing_query.heap_bytes()))
+        .and_then(|bytes| {
+            bytes.checked_add(GlobalCandidatePool::max_heap_bytes(
+                request.rerank_capacity,
+                request.routing.len(),
+            )?)
+        })
+        .and_then(|bytes| {
+            let per_tree = size_of::<TreeId>() + size_of::<PartitionKey>() + 64;
+            bytes.checked_add(request.trees.len().checked_mul(per_tree)?)
+        })
+        .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
     let context = VisitContext {
         input_bytes,
         working_byte_limit,
@@ -459,7 +455,7 @@ struct Traversal<'obs> {
 impl Traversal<'_> {
     /// Seeds all eligible roots without charging visits before metadata is read.
     fn seed(
-        trees: &[TreeKey],
+        trees: &[TreeId],
         roots: &[PartitionKey],
         max_internal: u32,
         candidates: GlobalCandidatePool,
@@ -633,7 +629,7 @@ impl Traversal<'_> {
                 (
                     CacheKeyRef::new(
                         index,
-                        &context.request.trees[visit.entry.tree as usize],
+                        context.request.trees[visit.entry.tree as usize],
                         visit.entry.partition,
                         PartitionKind::from_level(visit.header.level()),
                     ),
@@ -652,7 +648,7 @@ impl Traversal<'_> {
             let header = prepared[pos].header;
             let entry = prepared[pos].entry;
             let request = BodyRequest {
-                tree_key: &context.request.trees[entry.tree as usize],
+                tree_id: context.request.trees[entry.tree as usize],
                 partition: entry.partition,
                 header: &header,
             };
@@ -723,11 +719,11 @@ impl Traversal<'_> {
         }
 
         let index = context.manifest.logical_index_id();
-        let probe_reqs: Vec<(&TreeKey, PartitionKey)> = candidate_slots
+        let probe_reqs: Vec<(TreeId, PartitionKey)> = candidate_slots
             .iter()
             .map(|&slot| {
                 let entry = entries[slot];
-                (&context.request.trees[entry.tree as usize], entry.partition)
+                (context.request.trees[entry.tree as usize], entry.partition)
             })
             .collect();
         let warm = context.cache.has_leaf_batch(index, &probe_reqs);
@@ -750,8 +746,8 @@ impl Traversal<'_> {
                 break;
             }
             let entry = entries[slot];
-            let tree_key = &context.request.trees[entry.tree as usize];
-            let range = LogicalRange::leaf_body(context.manifest, tree_key, entry.partition)?;
+            let tree_id = context.request.trees[entry.tree as usize];
+            let range = LogicalRange::leaf_body(context.manifest, tree_id, entry.partition)?;
             spec_bytes = spec_bytes.saturating_add(leaf_est);
             spec_ranges.push((slot, range));
         }

@@ -2,7 +2,7 @@
 
 use bytes::Bytes;
 use ktann::api::{
-    DataType, ErrorKind, FieldId, FieldSchema, IndexConfig, Metric, PartitionKey, Value,
+    DataType, ErrorKind, FieldId, FieldSchema, IndexConfig, Metric, PartitionKey, TreeId, Value,
 };
 use ktann::maintenance::training::{SplitCentroids, train_split_centroids};
 use ktann::storage::ReadLogicalTxn;
@@ -15,7 +15,8 @@ use ktann::storage::values::{
 
 use crate::support::MemoryBackend;
 use crate::support::builders::{
-    create_committed_tree, id, manifest, pk, read_txn, tree_key, write_txn,
+    create_committed_tree, id, manifest, pk, read_txn, tid, tree_id_of, tree_key, try_tree_id_of,
+    write_txn,
 };
 use crate::support::topology_probe::populate_internal_digests;
 
@@ -51,7 +52,10 @@ async fn train(
     key: &TreeKey,
     source: PartitionKey,
 ) -> ktann::api::Result<SplitCentroids> {
-    train_split_centroids(read_txn(backend, manifest).await, key, source).await
+    let tree_id = try_tree_id_of(backend, manifest, key)
+        .await
+        .unwrap_or_else(|| tid(2));
+    train_split_centroids(read_txn(backend, manifest).await, tree_id, source).await
 }
 
 /// A dimension-1 Vector Record holding `vector`.
@@ -68,13 +72,13 @@ fn record(record_id: &Bytes, vector: f32) -> (LogicalKey, PersistentValue) {
 /// encoding of the zero vector, matching the established membership fixture.
 /// Training reads only the Record ID from the key, not the code.
 fn leaf_entry(
-    tree_key: &TreeKey,
+    tree_id: TreeId,
     partition: PartitionKey,
     record_id: &Bytes,
 ) -> (LogicalKey, PersistentValue) {
     let key = LogicalKey::LeafEntry {
         index: id(7),
-        tree_key: tree_key.clone(),
+        tree_id,
         partition,
         id: record_id.clone(),
     };
@@ -106,14 +110,15 @@ async fn seed_leaf_source(
     manifest: &IndexManifest,
     key: &TreeKey,
     records: &[(Bytes, f32)],
-) {
-    create_committed_tree(backend, manifest, key).await;
+) -> TreeId {
+    let tree_id = create_committed_tree(backend, manifest, key).await;
     let mut values = Vec::new();
     for (record_id, vector) in records {
         values.push(record(record_id, *vector));
-        values.push(leaf_entry(key, pk(1), record_id));
+        values.push(leaf_entry(tree_id, pk(1), record_id));
     }
     write_values(backend, manifest, values).await;
+    tree_id
 }
 
 #[tokio::test]
@@ -171,11 +176,11 @@ async fn internal_training_reads_child_centroids_without_vector_records() {
     let backend = MemoryBackend::new();
     let manifest = manifest();
     let key = tree_key(1);
-    create_committed_tree(&backend, &manifest, &key).await;
+    let tree_id = create_committed_tree(&backend, &manifest, &key).await;
     let mut values = vec![(
         LogicalKey::Header {
             index: id(7),
-            tree_key: key.clone(),
+            tree_id,
             partition: pk(1),
         },
         PersistentValue::PartitionHeader(StoredHeader::from(
@@ -188,7 +193,7 @@ async fn internal_training_reads_child_centroids_without_vector_records() {
         values.push((
             LogicalKey::ChildEntry {
                 index: id(7),
-                tree_key: key.clone(),
+                tree_id,
                 partition: pk(1),
                 child,
             },
@@ -212,13 +217,13 @@ async fn an_absent_source_vector_record_is_corruption() {
     let backend = MemoryBackend::new();
     let manifest = manifest();
     let key = tree_key(1);
-    create_committed_tree(&backend, &manifest, &key).await;
+    let tree_id = create_committed_tree(&backend, &manifest, &key).await;
     let mut values = Vec::new();
     for (record_id, vector) in [(rid(0), 0.0), (rid(1), 1.0), (rid(2), 2.0)] {
         if record_id != rid(1) {
             values.push(record(&record_id, vector));
         }
-        values.push(leaf_entry(&key, pk(1), &record_id));
+        values.push(leaf_entry(tree_id, pk(1), &record_id));
     }
     write_values(&backend, &manifest, values).await;
 
@@ -280,7 +285,7 @@ async fn undersized_leaf_or_internal_source_fails_closed_as_corruption() {
 
     // 1-child internal.
     let backend = MemoryBackend::new();
-    create_committed_tree(&backend, &manifest, &key).await;
+    let tree_id = create_committed_tree(&backend, &manifest, &key).await;
     write_values(
         &backend,
         &manifest,
@@ -288,7 +293,7 @@ async fn undersized_leaf_or_internal_source_fails_closed_as_corruption() {
             (
                 LogicalKey::Header {
                     index: id(7),
-                    tree_key: key.clone(),
+                    tree_id,
                     partition: pk(1),
                 },
                 PersistentValue::PartitionHeader(StoredHeader::from(
@@ -299,7 +304,7 @@ async fn undersized_leaf_or_internal_source_fails_closed_as_corruption() {
             (
                 LogicalKey::ChildEntry {
                     index: id(7),
-                    tree_key: key.clone(),
+                    tree_id,
                     partition: pk(1),
                     child: pk(2),
                 },
@@ -330,10 +335,11 @@ async fn malformed_leaf_entry_bytes_are_corruption() {
     )
     .await;
 
+    let tree_id = tree_id_of(&backend, &manifest, &key).await;
     // Overwrite one Leaf Entry with garbage bytes through the raw seam.
     let mut raw = backend.begin_write().await.expect("begin write");
     raw.put(
-        Bytes::from(keys::leaf_entry_key(id(7), &key, pk(1), &rid(1)).expect("key")),
+        Bytes::from(keys::leaf_entry_key(id(7), tree_id, pk(1), &rid(1)).expect("key")),
         Bytes::from(vec![0xde, 0xad, 0xbe, 0xef]),
     )
     .await
@@ -378,11 +384,10 @@ async fn training_loads_the_complete_source_across_pages_and_batches() {
 #[tokio::test]
 async fn an_unbound_transaction_is_rejected() {
     let backend = MemoryBackend::new();
-    let key = tree_key(1);
 
     let raw = backend.begin_read().await.expect("begin read");
     let txn = ReadLogicalTxn::bootstrap(raw);
-    let error = train_split_centroids(txn, &key, pk(1))
+    let error = train_split_centroids(txn, tid(2), pk(1))
         .await
         .expect_err("unbound transaction");
     assert_eq!(error.kind(), ErrorKind::InvalidArgument);

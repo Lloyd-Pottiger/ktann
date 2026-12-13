@@ -7,7 +7,7 @@ use std::ops::Bound;
 use bytes::Bytes;
 
 use crate::api::{
-    DataType, Error, ErrorKind, IndexConfig, LogicalIndexId, PartitionKey, Result, Value,
+    DataType, Error, ErrorKind, IndexConfig, LogicalIndexId, PartitionKey, Result, TreeId, Value,
 };
 
 use super::backend::{
@@ -25,6 +25,11 @@ pub(crate) fn id(value: u64) -> LogicalIndexId {
 /// Returns a test Partition Key.
 pub(crate) fn pk(value: u64) -> PartitionKey {
     PartitionKey::new(value).expect("test Partition Key is nonzero")
+}
+
+/// Returns a test Tree ID.
+pub(crate) fn tid(value: u64) -> TreeId {
+    TreeId::new(value).expect("test Tree ID is nonzero")
 }
 
 /// Returns the canonical empty Tree Key for zero-Tree-Key indexes.

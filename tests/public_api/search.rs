@@ -25,7 +25,7 @@ use ktann::storage::values::{
 use ktann::storage::{LogicalRange, ReadLogicalTxn, WriteLogicalTxn};
 use tokio_util::sync::CancellationToken;
 
-use crate::support::builders::header_entries;
+use crate::support::builders::{header_entries, tid, tree_id_of};
 use crate::support::{MemoryBackend, TestConfig};
 
 fn shared_backend(config: TestConfig) -> MemoryBackend {
@@ -394,6 +394,7 @@ async fn a_draining_root_split_stays_searchable_with_exact_membership() {
     let iid = index.logical_index_id();
     let manifest = crate::support::read_manifest(&backend, iid).await;
     let key = tree_key(7);
+    let tree_id = tree_id_of(&backend, &manifest, &key).await;
 
     // Read the committed root Leaf Entries back: the RaBitQ encoding is
     // internal, so the crafted state moves the decoded envelopes rather than
@@ -401,7 +402,7 @@ async fn a_draining_root_split_stays_searchable_with_exact_membership() {
     let mut entries = {
         let raw = backend.begin_read().await.expect("begin read");
         let mut txn = ReadLogicalTxn::for_index(raw, &manifest);
-        let range = LogicalRange::leaf_entries(&manifest, &key, pk(1)).expect("leaf range");
+        let range = LogicalRange::leaf_entries(&manifest, tree_id, pk(1)).expect("leaf range");
         let page = txn
             .scan(
                 &range,
@@ -442,7 +443,7 @@ async fn a_draining_root_split_stays_searchable_with_exact_membership() {
     let header = |partition, count, transition| {
         header_entries(
             iid,
-            &key,
+            tree_id,
             partition,
             PartitionHeader::new(1, count, 7, Some(pk(10)), transition).expect("header"),
         )
@@ -451,7 +452,7 @@ async fn a_draining_root_split_stays_searchable_with_exact_membership() {
         vec![(
             LogicalKey::ChildEntry {
                 index: iid,
-                tree_key: key.clone(),
+                tree_id,
                 partition: pk(10),
                 child,
             },
@@ -473,11 +474,14 @@ async fn a_draining_root_split_stays_searchable_with_exact_membership() {
                 index: iid,
                 tree_key: key.clone(),
             },
-            PersistentValue::TreeManifest(ktann::storage::values::TreeManifest::new(pk(10))),
+            PersistentValue::TreeManifest(ktann::storage::values::TreeManifest::new(
+                tree_id,
+                pk(10),
+            )),
         )],
         header_entries(
             iid,
-            &key,
+            tree_id,
             pk(10),
             PartitionHeader::new_internal(2, 3, 1, None, PartitionTransition::Ready, root_digest)
                 .expect("root header"),
@@ -511,7 +515,7 @@ async fn a_draining_root_split_stays_searchable_with_exact_membership() {
     let root_center = txn
         .get(LogicalKey::LeafCenter {
             index: iid,
-            tree_key: key.clone(),
+            tree_id,
             partition: pk(1),
         })
         .await
@@ -521,7 +525,7 @@ async fn a_draining_root_split_stays_searchable_with_exact_membership() {
         txn.put(
             LogicalKey::LeafCenter {
                 index: iid,
-                tree_key: key.clone(),
+                tree_id,
                 partition: target,
             },
             root_center.clone(),
@@ -535,7 +539,7 @@ async fn a_draining_root_split_stays_searchable_with_exact_membership() {
         txn.put(
             LogicalKey::LeafEntry {
                 index: iid,
-                tree_key: key.clone(),
+                tree_id,
                 partition: target,
                 id: id.clone(),
             },
@@ -545,7 +549,7 @@ async fn a_draining_root_split_stays_searchable_with_exact_membership() {
         .expect("move leaf entry");
         txn.delete(LogicalKey::LeafEntry {
             index: iid,
-            tree_key: key.clone(),
+            tree_id,
             partition: pk(1),
             id: id.clone(),
         })
@@ -556,7 +560,7 @@ async fn a_draining_root_split_stays_searchable_with_exact_membership() {
                 index: iid,
                 id: id.clone(),
             },
-            PersistentValue::RecordLocation(RecordLocation::new(key.clone(), target)),
+            PersistentValue::RecordLocation(RecordLocation::new(tree_id, target)),
         )
         .await
         .expect("move record location");
@@ -636,6 +640,7 @@ async fn inconsistent_persistent_state_fails_closed() {
     let manifest = crate::support::read_manifest(&backend, index.logical_index_id()).await;
     let iid = index.logical_index_id();
     let key = tree_key(1);
+    let tree_id = tree_id_of(&backend, &manifest, &key).await;
     {
         let raw = backend.begin_write().await.expect("begin write");
         let mut txn = WriteLogicalTxn::for_index(
@@ -646,7 +651,7 @@ async fn inconsistent_persistent_state_fails_closed() {
         );
         for (entry_key, value) in crate::support::builders::header_entries(
             iid,
-            &key,
+            tree_id,
             pk(1),
             PartitionHeader::new(1, 3, 9, None, PartitionTransition::Ready).expect("header"),
         ) {
@@ -670,6 +675,7 @@ async fn inconsistent_persistent_state_fails_closed() {
     insert_all(&index, &rows).await;
     let manifest = crate::support::read_manifest(&backend, index.logical_index_id()).await;
     let iid = index.logical_index_id();
+    let tree_id_1 = tree_id_of(&backend, &manifest, &tree_key(1)).await;
     {
         let raw = backend.begin_write().await.expect("begin write");
         let mut txn = WriteLogicalTxn::for_index(
@@ -683,7 +689,7 @@ async fn inconsistent_persistent_state_fails_closed() {
                 index: iid,
                 id: Bytes::from_static(b"a"),
             },
-            PersistentValue::RecordLocation(RecordLocation::new(tree_key(1), pk(99))),
+            PersistentValue::RecordLocation(RecordLocation::new(tree_id_1, pk(99))),
         )
         .await
         .expect("write divergent location");
@@ -725,10 +731,12 @@ async fn inconsistent_persistent_state_fails_closed() {
     let (backend, runtime, index) = setup().await;
     insert_all(&index, &rows).await;
     let iid = index.logical_index_id();
+    let manifest = crate::support::read_manifest(&backend, iid).await;
+    let tree_id_1 = tree_id_of(&backend, &manifest, &tree_key(1)).await;
     let mut txn = backend.begin_write().await.expect("begin write");
     txn.put(
         Bytes::from(
-            keys::leaf_entry_key(iid, &tree_key(1), pk(1), &Bytes::from_static(b"a"))
+            keys::leaf_entry_key(iid, tree_id_1, pk(1), &Bytes::from_static(b"a"))
                 .expect("leaf entry key"),
         ),
         Bytes::from_static(b"not-a-canonical-leaf-entry"),
@@ -762,6 +770,7 @@ async fn a_duplicate_record_id_across_partitions_fails_closed() {
     let iid = index.logical_index_id();
     let manifest = crate::support::read_manifest(&backend, iid).await;
     let key = tree_key(7);
+    let tree_id = tree_id_of(&backend, &manifest, &key).await;
 
     // Read the committed root Leaf Entries back: the RaBitQ encoding is
     // internal, so the crafted state copies the decoded envelopes rather
@@ -769,7 +778,7 @@ async fn a_duplicate_record_id_across_partitions_fails_closed() {
     let mut entries = {
         let raw = backend.begin_read().await.expect("begin read");
         let mut txn = ReadLogicalTxn::for_index(raw, &manifest);
-        let range = LogicalRange::leaf_entries(&manifest, &key, pk(1)).expect("leaf range");
+        let range = LogicalRange::leaf_entries(&manifest, tree_id, pk(1)).expect("leaf range");
         let page = txn
             .scan(
                 &range,
@@ -810,7 +819,7 @@ async fn a_duplicate_record_id_across_partitions_fails_closed() {
     let header = |partition, count, transition| {
         header_entries(
             iid,
-            &key,
+            tree_id,
             partition,
             PartitionHeader::new(1, count, 7, Some(pk(10)), transition).expect("header"),
         )
@@ -819,7 +828,7 @@ async fn a_duplicate_record_id_across_partitions_fails_closed() {
         vec![(
             LogicalKey::ChildEntry {
                 index: iid,
-                tree_key: key.clone(),
+                tree_id,
                 partition: pk(10),
                 child,
             },
@@ -841,11 +850,14 @@ async fn a_duplicate_record_id_across_partitions_fails_closed() {
                 index: iid,
                 tree_key: key.clone(),
             },
-            PersistentValue::TreeManifest(ktann::storage::values::TreeManifest::new(pk(10))),
+            PersistentValue::TreeManifest(ktann::storage::values::TreeManifest::new(
+                tree_id,
+                pk(10),
+            )),
         )],
         header_entries(
             iid,
-            &key,
+            tree_id,
             pk(10),
             PartitionHeader::new_internal(2, 3, 1, None, PartitionTransition::Ready, root_digest)
                 .expect("root header"),
@@ -883,7 +895,7 @@ async fn a_duplicate_record_id_across_partitions_fails_closed() {
     txn.put(
         LogicalKey::LeafEntry {
             index: iid,
-            tree_key: key.clone(),
+            tree_id,
             partition: pk(2),
             id: id_a.clone(),
         },
@@ -897,7 +909,7 @@ async fn a_duplicate_record_id_across_partitions_fails_closed() {
     txn.put(
         LogicalKey::LeafEntry {
             index: iid,
-            tree_key: key.clone(),
+            tree_id,
             partition: pk(3),
             id: id_c.clone(),
         },
@@ -907,7 +919,7 @@ async fn a_duplicate_record_id_across_partitions_fails_closed() {
     .expect("move leaf entry");
     txn.delete(LogicalKey::LeafEntry {
         index: iid,
-        tree_key: key.clone(),
+        tree_id,
         partition: pk(1),
         id: id_c.clone(),
     })
@@ -918,7 +930,7 @@ async fn a_duplicate_record_id_across_partitions_fails_closed() {
             index: iid,
             id: id_c.clone(),
         },
-        PersistentValue::RecordLocation(RecordLocation::new(key.clone(), pk(3))),
+        PersistentValue::RecordLocation(RecordLocation::new(tree_id, pk(3))),
     )
     .await
     .expect("move record location");
@@ -1220,8 +1232,9 @@ async fn receiving_split_leaf_serves_drained_and_foreground_entries_without_stal
     let manifest = crate::support::read_manifest(&backend, index.logical_index_id()).await;
     let retry = ktann::runtime::RetryPolicy::for_fixup(&ktann::api::RuntimeConfig::default());
     let key = tree_key(1);
+    let tree_id = tree_id_of(&backend, &manifest, &key).await;
 
-    ktann::maintenance::split::expose_targets(&backend, &manifest, &key, pk(1), &retry)
+    ktann::maintenance::split::expose_targets(&backend, &manifest, tree_id, pk(1), &retry)
         .await
         .expect("expose");
 
@@ -1233,7 +1246,7 @@ async fn receiving_split_leaf_serves_drained_and_foreground_entries_without_stal
     let initial = index.search(exact()).await.expect("initial");
     assert_eq!(initial.hits.len(), 4);
 
-    ktann::maintenance::split::drain_batch(&backend, &manifest, &key, pk(1), &retry)
+    ktann::maintenance::split::drain_batch(&backend, &manifest, tree_id, pk(1), &retry)
         .await
         .expect("drain batch 1");
     let after_drain = index.search(exact()).await.expect("after drain");
@@ -1272,12 +1285,12 @@ async fn receiving_split_leaf_serves_drained_and_foreground_entries_without_stal
     // Finish draining and complete the split; promoted Ready leaves must serve
     // all 5 records and honor filters after promotion.
     while matches!(
-        ktann::maintenance::split::drain_batch(&backend, &manifest, &key, pk(1), &retry)
+        ktann::maintenance::split::drain_batch(&backend, &manifest, tree_id, pk(1), &retry)
             .await
             .expect("drain remaining"),
         ktann::maintenance::split::DrainStep::Drained { remaining, .. } if remaining > 0
     ) {}
-    ktann::maintenance::split::complete_split(&backend, &manifest, &key, pk(1), &retry)
+    ktann::maintenance::split::complete_split(&backend, &manifest, tree_id, pk(1), &retry)
         .await
         .expect("complete");
     let final_all = index.search(exact()).await.expect("final all");
@@ -1657,9 +1670,10 @@ async fn leaf_body_preserves_non_tree_key_fields_across_cold_and_warm_cache() {
     // Verify persisted LeafEntry omits Tree Key field (field 0) and retains all
     // 3 non-Tree-Key fields.
     let manifest = crate::support::read_manifest(&backend, index.logical_index_id()).await;
+    let tree_id = tree_id_of(&backend, &manifest, &tree_key(7)).await;
     let raw = backend.begin_read().await.expect("begin read");
     let mut txn = ReadLogicalTxn::for_index(raw, &manifest);
-    let range = LogicalRange::leaf_entries(&manifest, &tree_key(7), pk(1)).expect("range");
+    let range = LogicalRange::leaf_entries(&manifest, tree_id, pk(1)).expect("range");
     let page = txn
         .scan(
             &range,
@@ -1951,12 +1965,13 @@ async fn split_transition_leaves_serve_reranking_from_the_record_cache() {
     let iid = index.logical_index_id();
     let manifest = crate::support::read_manifest(&backend, iid).await;
     let key = tree_key(7);
+    let tree_id = tree_id_of(&backend, &manifest, &key).await;
     let mut entries = {
         let mut txn =
             ReadLogicalTxn::for_index(backend.begin_read().await.expect("read"), &manifest);
         let page = txn
             .scan(
-                &LogicalRange::leaf_entries(&manifest, &key, pk(1)).expect("range"),
+                &LogicalRange::leaf_entries(&manifest, tree_id, pk(1)).expect("range"),
                 None,
                 ScanLimits {
                     item_limit: 16,
@@ -1979,7 +1994,7 @@ async fn split_transition_leaves_serve_reranking_from_the_record_cache() {
     let root_center = write
         .get(LogicalKey::LeafCenter {
             index: iid,
-            tree_key: key.clone(),
+            tree_id,
             partition: pk(1),
         })
         .await
@@ -1991,7 +2006,7 @@ async fn split_transition_leaves_serve_reranking_from_the_record_cache() {
             .put(
                 LogicalKey::LeafCenter {
                     index: iid,
-                    tree_key: key.clone(),
+                    tree_id,
                     partition: target,
                 },
                 root_center.clone(),
@@ -2004,7 +2019,7 @@ async fn split_transition_leaves_serve_reranking_from_the_record_cache() {
     mutations
         .delete(LogicalKey::LeafEntry {
             index: iid,
-            tree_key: key.clone(),
+            tree_id,
             partition: pk(1),
             id: Bytes::from_static(b"b"),
         })
@@ -2012,7 +2027,7 @@ async fn split_transition_leaves_serve_reranking_from_the_record_cache() {
     mutations
         .delete(LogicalKey::LeafEntry {
             index: iid,
-            tree_key: key.clone(),
+            tree_id,
             partition: pk(1),
             id: Bytes::from_static(b"c"),
         })
@@ -2021,7 +2036,7 @@ async fn split_transition_leaves_serve_reranking_from_the_record_cache() {
         .put(
             LogicalKey::LeafEntry {
                 index: iid,
-                tree_key: key.clone(),
+                tree_id,
                 partition: pk(2),
                 id: Bytes::from_static(b"b"),
             },
@@ -2032,7 +2047,7 @@ async fn split_transition_leaves_serve_reranking_from_the_record_cache() {
         .put(
             LogicalKey::LeafEntry {
                 index: iid,
-                tree_key: key.clone(),
+                tree_id,
                 partition: pk(3),
                 id: Bytes::from_static(b"c"),
             },
@@ -2045,7 +2060,10 @@ async fn split_transition_leaves_serve_reranking_from_the_record_cache() {
                 index: iid,
                 tree_key: key.clone(),
             },
-            PersistentValue::TreeManifest(ktann::storage::values::TreeManifest::new(pk(10))),
+            PersistentValue::TreeManifest(ktann::storage::values::TreeManifest::new(
+                tree_id,
+                pk(10),
+            )),
         )
         .expect("tree manifest");
     let root_digest = [(pk(1), 0.0_f32), (pk(2), 1.0), (pk(3), 2.0)]
@@ -2059,7 +2077,7 @@ async fn split_transition_leaves_serve_reranking_from_the_record_cache() {
         .to_be_bytes();
     for (entry_key, value) in crate::support::builders::header_entries(
         iid,
-        &key,
+        tree_id,
         pk(10),
         PartitionHeader::new_internal(2, 3, 1, None, PartitionTransition::Ready, root_digest)
             .expect("root header"),
@@ -2071,7 +2089,7 @@ async fn split_transition_leaves_serve_reranking_from_the_record_cache() {
             .put(
                 LogicalKey::ChildEntry {
                     index: iid,
-                    tree_key: key.clone(),
+                    tree_id,
                     partition: pk(10),
                     child,
                 },
@@ -2081,7 +2099,7 @@ async fn split_transition_leaves_serve_reranking_from_the_record_cache() {
     }
     for (entry_key, value) in crate::support::builders::header_entries(
         iid,
-        &key,
+        tree_id,
         pk(1),
         PartitionHeader::new(
             1,
@@ -2106,7 +2124,7 @@ async fn split_transition_leaves_serve_reranking_from_the_record_cache() {
             PartitionTransition::ReceivingSplit { source: pk(1) },
         )
         .expect("header");
-        for (entry_key, value) in header_entries(iid, &key, target, header) {
+        for (entry_key, value) in header_entries(iid, tree_id, target, header) {
             mutations.put(entry_key, value).expect("target view");
         }
     }
@@ -2259,8 +2277,10 @@ async fn single_exact_tree_key_startup_coalescing_preserves_absence_lifecycle_an
 
     // 3. Present TreeManifest with missing RootHeader fails closed as Corruption.
     let iid = index.logical_index_id();
+    let manifest = crate::support::read_manifest(&backend, iid).await;
     let tree_1 = TreeKey::encode(&[DataType::I64], &[Value::I64(1)]).expect("tree key");
-    let root_header_key = keys::header_key(iid, &tree_1, pk(1));
+    let tree_id_1 = tree_id_of(&backend, &manifest, &tree_1).await;
+    let root_header_key = keys::header_key(iid, tree_id_1, pk(1));
     {
         let mut write = backend.begin_write().await.expect("write");
         write
@@ -2365,12 +2385,48 @@ async fn stale_root_hint_recovers_on_reads_and_writes_and_returns_to_steady_stat
     let before = idx_a.search(tree_req()).await.expect("warm search A");
     assert_eq!(before.hits.len(), 3);
 
-    // Split root pk(1) -> new root pk(2) outside Runtime A so Runtime A's
+    // Steady-state single-tree search and write on a warm RootHintCache +
+    // PartitionCache complete in 1 batch_get RTT (0 standalone point reads,
+    // 0 TreeManifest reads).
+    backend.reset_operation_counts();
+    let warm_leaf_search = idx_a.search(tree_req()).await.expect("steady leaf search");
+    assert_eq!(warm_leaf_search.hits.len(), 3);
+    let warm_search_ops = backend.operation_counts();
+    assert_eq!(
+        warm_search_ops.get, 0,
+        "no point reads: {warm_search_ops:?}"
+    );
+    assert_eq!(
+        warm_search_ops.batch_get, 1,
+        "steady-state warm single-tree search must take 1 RTT: {warm_search_ops:?}"
+    );
+
+    backend.reset_operation_counts();
+    idx_a
+        .insert(
+            Record::new(
+                Bytes::from_static(b"r-warm"),
+                Arc::from([0.15_f32, 0.0]),
+                vec![Value::I64(1)],
+            )
+            .expect("record"),
+        )
+        .await
+        .expect("steady single-tree insert");
+    let warm_write_ops = backend.operation_counts();
+    assert_eq!(warm_write_ops.get, 0, "no point reads: {warm_write_ops:?}");
+    assert_eq!(
+        warm_write_ops.batch_get, 1,
+        "steady-state warm single-tree write must take 1 RTT: {warm_write_ops:?}"
+    );
+
+    // Split root pk(1) -> new root outside Runtime A so Runtime A's
     // RootHintCache is stale (still pointing at retired pk(1)).
     let manifest = crate::support::read_manifest(&backend, idx_b.logical_index_id()).await;
     let key = TreeKey::encode(&[DataType::I64], &[Value::I64(1)]).expect("tree key");
+    let tree_id = tree_id_of(&backend, &manifest, &key).await;
     let retry = ktann::runtime::RetryPolicy::for_fixup(&ktann::api::RuntimeConfig::default());
-    let split = ktann::maintenance::split::advance(&backend, &manifest, &key, pk(1), &retry)
+    let split = ktann::maintenance::split::advance(&backend, &manifest, tree_id, pk(1), &retry)
         .await
         .expect("root split");
     assert!(matches!(
@@ -2378,7 +2434,7 @@ async fn stale_root_hint_recovers_on_reads_and_writes_and_returns_to_steady_stat
         ktann::maintenance::split::Advance::Completed {
             parent: Some(new_root),
             ..
-        } if new_root == pk(2)
+        } if new_root != pk(1)
     ));
 
     // 1. Runtime A's first search recovers from the stale root hint and learns pk(2).
@@ -2399,9 +2455,10 @@ async fn stale_root_hint_recovers_on_reads_and_writes_and_returns_to_steady_stat
         "steady-state search after root split must not pay an extra root-discovery RTT"
     );
 
-    // 3. Open a third runtime whose RootHintCache is cold (defaults to retired pk(1))
-    //    and issue a foreground insert: it falls back to TreeManifest, learns pk(2),
-    //    commits cleanly, and subsequent inserts skip the missed root + TreeManifest RTTs.
+    // 3. Open a third runtime whose RootHintCache is cold (no TreeId/root hint
+    //    yet) and issue a foreground insert: RTT 1 reads TreeManifest to learn
+    //    `(tree_id, new_root)`, commits cleanly, and subsequent inserts skip
+    //    TreeManifest discovery.
     let rt_c = make_runtime(backend.clone());
     let idx_c = rt_c.open_index("root-hint-idx").await.expect("open C");
     backend.reset_operation_counts();
@@ -2596,12 +2653,11 @@ async fn cold_leaf_search_pipelines_counter_and_body_in_one_rtt_with_warm_parity
 
     // Split the root leaf so the tree has 2 levels (1 internal root + 2 leaves).
     let manifest = crate::support::read_manifest(&backend, index.logical_index_id()).await;
-    let empty_tk = ktann::storage::keys::TreeKey::encode(&[], &[]).unwrap();
     let retry =
         ktann::runtime::RetryPolicy::for_fixup(&crate::support::manual_maintenance_config());
     for _ in 0..8 {
         if matches!(
-            ktann::maintenance::split::advance(&backend, &manifest, &empty_tk, pk(1), &retry)
+            ktann::maintenance::split::advance(&backend, &manifest, tid(1), pk(1), &retry)
                 .await
                 .expect("advance split"),
             ktann::maintenance::split::Advance::Completed { .. }

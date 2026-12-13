@@ -18,14 +18,14 @@ use std::future::Future;
 
 use bytes::Bytes;
 
-use crate::api::{Error, ErrorKind, PartitionKey, Result};
+use crate::api::{Error, ErrorKind, PartitionKey, Result, TreeId};
 use crate::search::numeric::decode_canonical_le_f32s_into;
 use crate::storage::backend::{AdmissionBudget, ReadOps, ScanLimits, WriteTxn};
-use crate::storage::keys::{self, LogicalKey, TreeKey};
+use crate::storage::keys::{self, LogicalKey};
 use crate::storage::values::{
     CHILD_DELTA_CHILD_ENCODED_LEN, EMPTY_CHILD_DELTA_ENCODED_LEN, IndexManifest,
     LEAF_COUNTER_ENCODED_LEN, MAX_INTERNAL_PARTITION_HEADER_ENCODED_LEN, PartitionHeader,
-    ValueCodec, record_location_encoded_len,
+    RECORD_LOCATION_ENCODED_LEN, ValueCodec,
 };
 use crate::storage::{
     LogicalRange, MAX_TXN_AFFECTED_BYTES, ReadLogicalTxn, WriteLogicalTxn, mutation_affected_bytes,
@@ -116,29 +116,24 @@ fn point_write_charge(key_len: usize, value_len: usize, overhead: usize) -> Opti
 }
 
 /// Exact per-transaction cost model for one drain batch, parameterized by
-/// schema, Tree Key, partition level, drain mode, and Backend `AdmissionBudget`.
+/// partition level, drain mode, and Backend `AdmissionBudget`.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct DrainCostModel {
     base: TxnCharge,
     per_target: TxnCharge,
-    location_val_len: usize,
     overhead: usize,
     max_mutations: usize,
     max_phys_bytes: usize,
 }
 
 impl DrainCostModel {
-    pub(super) fn new(
-        tree_key: &TreeKey,
-        is_leaf: bool,
-        mode: DrainMode,
-        budget: AdmissionBudget,
-    ) -> Result<Self> {
+    pub(super) fn new(is_leaf: bool, mode: DrainMode, budget: AdmissionBudget) -> Result<Self> {
         let limit = || Error::new(ErrorKind::LimitExceeded);
         let overhead = budget.mutation_key_overhead_bytes;
-        let meta_k = keys::partition_metadata_key_len(tree_key);
-        let hint_k = keys::maintenance_hint_key_len(tree_key);
-        let child_k = keys::partition_child_key_len(tree_key);
+        let meta_k = keys::PARTITION_METADATA_KEY_LEN;
+        let counter_k = keys::LEAF_COUNTER_KEY_LEN;
+        let hint_k = keys::MAINTENANCE_HINT_KEY_LEN;
+        let child_k = keys::PARTITION_CHILD_KEY_LEN;
         let is_split = mode == DrainMode::Split;
 
         let manifest_read = read_only_charge(keys::MANIFEST_KEY_LEN, overhead).ok_or_else(limit)?;
@@ -149,10 +144,10 @@ impl DrainCostModel {
         let (base, per_target, max_phys_bytes) = if is_leaf {
             // Source: Header + counter reads and one counter add.
             let view_read = read_only_charge(meta_k, overhead)
-                .and_then(|c| c.checked_mul(2))
+                .and_then(|c| c.checked_add(read_only_charge(counter_k, overhead)?))
                 .ok_or_else(limit)?;
-            let counter_add =
-                point_write_charge(meta_k, LEAF_COUNTER_ENCODED_LEN, overhead).ok_or_else(limit)?;
+            let counter_add = point_write_charge(counter_k, LEAF_COUNTER_ENCODED_LEN, overhead)
+                .ok_or_else(limit)?;
             let mut base = manifest_read
                 .checked_add(view_read)
                 .and_then(|c| c.checked_add(counter_add))
@@ -214,7 +209,6 @@ impl DrainCostModel {
         Ok(Self {
             base,
             per_target,
-            location_val_len: record_location_encoded_len(tree_key),
             overhead,
             max_mutations: budget.max_mutations,
             max_phys_bytes,
@@ -237,7 +231,7 @@ impl DrainCostModel {
             .and_then(|c| {
                 c.checked_add(point_write_charge(
                     loc_k,
-                    self.location_val_len,
+                    RECORD_LOCATION_ENCODED_LEN,
                     self.overhead,
                 )?)
             });
@@ -448,7 +442,7 @@ pub(super) async fn load_leaf_routing_vectors<T: ReadOps>(
 pub(super) async fn next_drain_batch<T: ReadOps>(
     txn: &mut ReadLogicalTxn<'_, T>,
     manifest: &IndexManifest,
-    tree_key: &TreeKey,
+    tree_id: TreeId,
     source: PartitionKey,
     header: PartitionHeader,
     mode: DrainMode,
@@ -458,7 +452,7 @@ pub(super) async fn next_drain_batch<T: ReadOps>(
         return Ok(None);
     }
     let is_leaf = header.level() == 1;
-    let cost = DrainCostModel::new(tree_key, is_leaf, mode, budget)?;
+    let cost = DrainCostModel::new(is_leaf, mode, budget)?;
     let (range, max_items) = if is_leaf {
         // Capping at `2 * max_leaf_partition_entries` drains a newly-split leaf
         // in one batch while keeping conflict blast radius bounded.
@@ -466,13 +460,13 @@ pub(super) async fn next_drain_batch<T: ReadOps>(
             .saturating_mul(2)
             .min(header.entry_count() as usize);
         (
-            LogicalRange::leaf_entries(manifest, tree_key, source)?,
+            LogicalRange::leaf_entries(manifest, tree_id, source)?,
             limit,
         )
     } else {
         let limit = MAX_INTERNAL_DRAIN_ITEMS.min(header.entry_count() as usize);
         (
-            LogicalRange::child_entries(manifest, tree_key, source)?,
+            LogicalRange::child_entries(manifest, tree_id, source)?,
             limit,
         )
     };
@@ -597,7 +591,7 @@ pub(super) enum WarmCandidates<'a> {
 pub(super) async fn warm_drain_keys<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
     manifest: &IndexManifest,
-    tree_key: &TreeKey,
+    tree_id: TreeId,
     source: PartitionKey,
     WarmTargets(targets): WarmTargets<'_>,
     candidates: WarmCandidates<'_>,
@@ -610,14 +604,14 @@ pub(super) async fn warm_drain_keys<T: WriteTxn>(
     };
     let mut warm_keys =
         Vec::with_capacity(2 + targets.len() * (2 + usize::from(is_leaf)) + candidate_count);
-    warm_keys.extend(topology::header_keys(index, tree_key, source));
+    warm_keys.extend(topology::header_keys(index, tree_id, source));
     for &target in targets {
-        warm_keys.extend(topology::header_keys(index, tree_key, target));
+        warm_keys.extend(topology::header_keys(index, tree_id, target));
         if is_leaf {
             // Moved entries are re-encoded against the target's center.
             warm_keys.push(LogicalKey::LeafCenter {
                 index,
-                tree_key: tree_key.clone(),
+                tree_id,
                 partition: target,
             });
         }
@@ -627,7 +621,7 @@ pub(super) async fn warm_drain_keys<T: WriteTxn>(
             for id in ids {
                 warm_keys.push(LogicalKey::LeafEntry {
                     index,
-                    tree_key: tree_key.clone(),
+                    tree_id,
                     partition: source,
                     id: id.clone(),
                 });
@@ -641,7 +635,7 @@ pub(super) async fn warm_drain_keys<T: WriteTxn>(
             for &child in children {
                 warm_keys.push(LogicalKey::ChildEntry {
                     index,
-                    tree_key: tree_key.clone(),
+                    tree_id,
                     partition: source,
                     child,
                 });
@@ -739,7 +733,6 @@ where
 mod tests {
     use crate::api::{ErrorKind, PartitionKey};
     use crate::storage::backend::AdmissionBudget;
-    use crate::storage::keys::TreeKey;
 
     use super::{DrainCostModel, DrainMode, INTERNAL_DRAIN_TARGET_BYTES, MAX_INTERNAL_DRAIN_ITEMS};
 
@@ -757,13 +750,12 @@ mod tests {
 
     #[test]
     fn leaf_merge_charges_actual_bytes_and_distinct_targets_within_budget() {
-        let tk = TreeKey::encode(&[], &[]).unwrap();
         let budget = AdmissionBudget {
             max_mutations: 10_000,
             max_mutation_bytes: 1 << 20, // 1 MiB tight budget
             mutation_key_overhead_bytes: 263,
         };
-        let cost = DrainCostModel::new(&tk, true, DrainMode::Merge, budget).unwrap();
+        let cost = DrainCostModel::new(true, DrainMode::Merge, budget).unwrap();
 
         // 128 actual entries (~200B LeafEntry, 16B id) routed across 2 distinct targets.
         let entry_charge = cost
@@ -785,7 +777,7 @@ mod tests {
             max_mutation_bytes: 1 << 20,
             mutation_key_overhead_bytes: 263,
         };
-        let tight_cost = DrainCostModel::new(&tk, true, DrainMode::Merge, tight_mutations).unwrap();
+        let tight_cost = DrainCostModel::new(true, DrainMode::Merge, tight_mutations).unwrap();
         let all_distinct: Vec<PartitionKey> = (2..130).map(pk).collect();
         let cut_distinct = tight_cost
             .cut_merge_prefix(&charges, &all_distinct)
@@ -795,13 +787,12 @@ mod tests {
 
     #[test]
     fn budget_below_one_entry_returns_limit_exceeded() {
-        let tk = TreeKey::encode(&[], &[]).unwrap();
         let tiny = AdmissionBudget {
             max_mutations: 3, // below 1 source + 2 target + 3 entry = 6
             max_mutation_bytes: 1 << 20,
             mutation_key_overhead_bytes: 0,
         };
-        let cost = DrainCostModel::new(&tk, true, DrainMode::Merge, tiny).unwrap();
+        let cost = DrainCostModel::new(true, DrainMode::Merge, tiny).unwrap();
         let charge = cost.leaf_entry_charge(30, 32, b"r1").unwrap();
         assert_eq!(
             cost.cut_merge_prefix(&[charge], &[pk(2)])
@@ -813,11 +804,9 @@ mod tests {
 
     #[test]
     fn internal_drain_at_1536d_packs_512_to_1024_children_within_4mib_target() {
-        let tk = TreeKey::encode(&[], &[]).unwrap();
-        let cost =
-            DrainCostModel::new(&tk, false, DrainMode::Split, fdb_budget()).expect("cost model");
-        // ChildEntry value length = 1 + (8 + 1536) + 8 = 1553 bytes; key len = 34 bytes.
-        let child_charge = cost.child_entry_charge(34, 1 + (8 + 1536) + 8).unwrap();
+        let cost = DrainCostModel::new(false, DrainMode::Split, fdb_budget()).expect("cost model");
+        // ChildEntry value length = 1 + (8 + 1536) + 8 = 1553 bytes; key len = 35 bytes.
+        let child_charge = cost.child_entry_charge(35, 1 + (8 + 1536) + 8).unwrap();
         let mut running = super::TxnCharge::default();
         let mut count = 0_usize;
         while count < MAX_INTERNAL_DRAIN_ITEMS {

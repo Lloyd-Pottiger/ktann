@@ -172,15 +172,22 @@ features, so bounds are bit-identical across kernels and hosts.
 
 [Filtering](filtering.md#4-conservative-tree-key-planning) derives exact Tree Key
 sets (`TreeKeyPlan::ExactKeys`) or conservative disjoint directory ranges. For
-zero-Tree-Key indexes and single-key `ExactKeys` plans, search coalesces
-`Manifest`, `TreeManifest`, and the speculative root view (`Header` and
-`LeafCounter` of the Runtime's advisory `RootHintCache` entry, defaulting to
-`PartitionKey(1)`) into one startup `batch_get`, validating `Manifest` via
-zero-allocation `expected_active_manifest_bytes` `memcmp` (and falling back to
-full decode on mismatch). When the decoded `TreeManifest.root` matches the
-hinted root, the prefetched root header is reused with zero extra round trips;
-on a stale hint (after a root split), traversal fetches the authoritative root
-cleanly and refreshes `RootHintCache`.
+zero-Tree-Key indexes (whose `TreeId` is always `TreeId(1)`) and single-key
+`ExactKeys` plans, search checks the Runtime's advisory `RootHintCache`
+(`(LogicalIndexId, TreeKey) -> (TreeId, root)`):
+
+- **Warm hit (or zero-Tree-Key default `(TreeId(1), PartitionKey(1))`)**: startup
+  coalesces `Manifest` and the hinted root view (`Header` and `LeafCounter`,
+  skipping `TreeManifest`) into one `batch_get`, validating `Manifest` via
+  zero-allocation `expected_active_manifest_bytes` `memcmp` (falling back to
+  full decode on mismatch). When the prefetched `Header` exists with
+  `parent_hint == None`, traversal reuses it immediately with zero extra round
+  trips; if absent or demoted (`parent_hint != None`, after a root split or on
+  an empty zero-Tree-Key index), search reads `TreeManifest` to obtain the
+  authoritative `(TreeId, root)` and refreshes `RootHintCache`.
+- **Cold miss (keyed index not yet in `RootHintCache`)**: startup coalesces
+  `Manifest` and `TreeManifest` into one `batch_get`, learns `(TreeId, root)`,
+  populates `RootHintCache`, and proceeds to root traversal.
 
 When planning yields multi-key `ExactKeys`, startup coalesces `Manifest`
 validation with the first `TreeManifest` `batch_get` chunk (always validating
@@ -188,8 +195,8 @@ validation with the first `TreeManifest` `batch_get` chunk (always validating
 coalesces `Manifest` validation with the first directory scan wave
 ([Filtering](filtering.md#4-conservative-tree-key-planning)) via
 `batch_get_and_scan`, continuing remaining pages with `scan_raw_validated` or
-`batch_scan_raw_validated` waves, capturing each tree's authoritative `root`
-`PartitionKey` and counting every decoded key against one global
+`batch_scan_raw_validated` waves, capturing each tree's authoritative
+`(TreeId, root)` and counting every decoded key against one global
 `scanned_tree_keys` budget. Non-mixed filters share one `TreePredicates::Shared`
 residual without per-tree AST cloning while mixed filters specialize per tree.
 Enumeration finishes before partition traversal.
@@ -383,7 +390,7 @@ Traversal is completely state-blind: every tree's root named by `TreeManifest`
 is `Ready`, and every non-root partition (including any `DrainingSplit` source,
 `ReceivingSplit` target, or `Merging` partition) is visited uniformly through
 its single incoming `ChildEntry`. Physical bodies deduplicate by
-`(TreeKey, PartitionKey)` and charge once; two distinct incoming Child Entries
+`(TreeId, PartitionKey)` and charge once; two distinct incoming Child Entries
 for one non-root partition are `Corruption`.
 
 ## 7. Search budgets and response
@@ -415,7 +422,7 @@ eviction accounting. Each tier is backed by a dense `Vec` slot table with XXH3-6
 | --- | --- | --- | --- |
 | `Leaf` | `"leaf"` | Columnar SoA `LeafBody` (packed IDs, decoded `LeafCenter`, sign codes and factor columns in 16-entry FastScan blocks, columnar `LeafColumns`), read in one range from the `LeafCenter` key through every Leaf Entry | Validated against the snapshot `LeafCounter` `cache_epoch`; body counts verified before install |
 | `Internal` | `"internal"` | Shared `Arc<InternalBody>` (child keys, quantized `i8` centroids, optional dispersions) | Validated against snapshot `(Header::cache_epoch, Header::child_digest)`; supports O(delta) `ChildDelta` catch-up from the stale body a lookup returns and sharing with write routing and maintenance ([ADR 0023](../adr/0023-committed-internal-routing-cache.md)) |
-| `Record` | `"record"` | Validated `Arc<[f32]>` canonical vector (`dim` floats; no payload/fields) | Keyed by `(index_id, tree_key, pk, record_id)` + the leaf's `LeafCounter` `cache_epoch` |
+| `Record` | `"record"` | Validated `Arc<[f32]>` canonical vector (`dim` floats; no payload/fields) | Keyed by `(index_id, tree_id, pk, record_id)` + the leaf's `LeafCounter` `cache_epoch` |
 
 Entries are immutable and never pinned. Eviction strictly prioritizes
 `Record` -> `Leaf` -> `Internal`, reclaiming lower tiers directly via per-tier

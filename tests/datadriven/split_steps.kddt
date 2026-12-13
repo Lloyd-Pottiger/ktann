@@ -26,15 +26,15 @@ tree 0: root pk=1
 # path with both ReceivingSplit targets created in one transaction.
 split-step tree=1 expose
 ----
-pk=1: exposed left=3 right=4
+pk=1: exposed left=4 right=5
 
 format-tree
 ----
-tree 0: root pk=2
-  pk=2 level=2 state=Ready count=3
-    pk=1 level=1 state=DrainingSplit count=12 left=3 right=4
-      pk=3 level=1 state=ReceivingSplit count=0
+tree 0: root pk=3
+  pk=3 level=2 state=Ready count=3
+    pk=1 level=1 state=DrainingSplit count=12 left=4 right=5
       pk=4 level=1 state=ReceivingSplit count=0
+      pk=5 level=1 state=ReceivingSplit count=0
 
 verify
 ----
@@ -55,11 +55,11 @@ pk=1: drained moved=8 remaining=4
 
 format-tree
 ----
-tree 0: root pk=2
-  pk=2 level=2 state=Ready count=3
-    pk=1 level=1 state=DrainingSplit count=4 left=3 right=4
-      pk=3 level=1 state=ReceivingSplit count=4
+tree 0: root pk=3
+  pk=3 level=2 state=Ready count=3
+    pk=1 level=1 state=DrainingSplit count=4 left=4 right=5
       pk=4 level=1 state=ReceivingSplit count=4
+      pk=5 level=1 state=ReceivingSplit count=4
 
 search k=3 vector=[0,0]
 ----
@@ -72,17 +72,17 @@ verify
 ----
 verify: complete=true issues=0 records=12 trees=1 partitions=4 max_level=2
 
-# The last batch folds into completion: pk=1 retires and pk=2 stays Ready at level 2.
+# The last batch folds into completion: pk=1 retires and pk=3 stays Ready at level 2.
 split-step tree=1
 ----
 pk=1: completed
 
 format-tree
 ----
-tree 0: root pk=2
-  pk=2 level=2 state=Ready count=2
-    pk=3 level=1 state=Ready count=4
-    pk=4 level=1 state=Ready count=8
+tree 0: root pk=3
+  pk=3 level=2 state=Ready count=2
+    pk=4 level=1 state=Ready count=4
+    pk=5 level=1 state=Ready count=8
 
 verify
 ----
@@ -99,7 +99,7 @@ loaded 12 records (dataset=clustered:12:2, seed=5)
 
 split-step tree=1 expose
 ----
-pk=1: exposed left=3 right=4
+pk=1: exposed left=4 right=5
 
 # Inserts and deletes land while the source is DrainingSplit.
 insert tree=1
@@ -124,19 +124,19 @@ verify: complete=true issues=0 records=13 trees=1 partitions=4 max_level=2
 
 format-tree entries
 ----
-tree 0: root pk=2
-  pk=2 level=2 state=Ready count=3
-    pk=1 level=1 state=DrainingSplit count=4 left=3 right=4
+tree 0: root pk=3
+  pk=3 level=2 state=Ready count=3
+    pk=1 level=1 state=DrainingSplit count=4 left=4 right=5
       r000008
       r000009
       r000010
       r000011
-      pk=3 level=1 state=ReceivingSplit count=4
+      pk=4 level=1 state=ReceivingSplit count=4
         r000002
         r000004
         r000005
         r101
-      pk=4 level=1 state=ReceivingSplit count=5
+      pk=5 level=1 state=ReceivingSplit count=5
         r000001
         r000003
         r000006
@@ -156,10 +156,10 @@ pk=1: completed
 
 format-tree
 ----
-tree 0: root pk=2
-  pk=2 level=2 state=Ready count=2
-    pk=3 level=1 state=Ready count=4
-    pk=4 level=1 state=Ready count=9
+tree 0: root pk=3
+  pk=3 level=2 state=Ready count=2
+    pk=4 level=1 state=Ready count=4
+    pk=5 level=1 state=Ready count=9
 
 verify
 ----
@@ -167,16 +167,16 @@ verify: complete=true issues=0 records=13 trees=1 partitions=3 max_level=2
 
 split-step tree=1 expose
 ----
-pk=4: exposed left=5 right=6
+pk=5: exposed left=6 right=7
 
 format-tree
 ----
-tree 0: root pk=2
-  pk=2 level=2 state=Ready count=4
-    pk=3 level=1 state=Ready count=4
-    pk=4 level=1 state=DrainingSplit count=9 left=5 right=6
-      pk=5 level=1 state=ReceivingSplit count=0
+tree 0: root pk=3
+  pk=3 level=2 state=Ready count=4
+    pk=4 level=1 state=Ready count=4
+    pk=5 level=1 state=DrainingSplit count=9 left=6 right=7
       pk=6 level=1 state=ReceivingSplit count=0
+      pk=7 level=1 state=ReceivingSplit count=0
 
 verify
 ----
@@ -184,16 +184,16 @@ verify: complete=true issues=0 records=13 trees=1 partitions=5 max_level=2
 
 split-step tree=1
 ----
-pk=4: drained moved=8 remaining=1
+pk=5: drained moved=8 remaining=1
 
 format-tree
 ----
-tree 0: root pk=2
-  pk=2 level=2 state=Ready count=4
-    pk=3 level=1 state=Ready count=4
-    pk=4 level=1 state=DrainingSplit count=1 left=5 right=6
-      pk=5 level=1 state=ReceivingSplit count=1
-      pk=6 level=1 state=ReceivingSplit count=7
+tree 0: root pk=3
+  pk=3 level=2 state=Ready count=4
+    pk=4 level=1 state=Ready count=4
+    pk=5 level=1 state=DrainingSplit count=1 left=6 right=7
+      pk=6 level=1 state=ReceivingSplit count=1
+      pk=7 level=1 state=ReceivingSplit count=7
 
 verify
 ----
@@ -201,15 +201,15 @@ verify: complete=true issues=0 records=13 trees=1 partitions=5 max_level=2
 
 split-step tree=1
 ----
-pk=4: completed
+pk=5: completed
 
 format-tree
 ----
-tree 0: root pk=2
-  pk=2 level=2 state=Ready count=3
-    pk=3 level=1 state=Ready count=4
-    pk=5 level=1 state=Ready count=2
-    pk=6 level=1 state=Ready count=7
+tree 0: root pk=3
+  pk=3 level=2 state=Ready count=3
+    pk=4 level=1 state=Ready count=4
+    pk=6 level=1 state=Ready count=2
+    pk=7 level=1 state=Ready count=7
 
 verify
 ----
@@ -226,7 +226,7 @@ loaded 12 records (dataset=clustered:12:2, seed=5)
 
 split-step tree=1 expose
 ----
-pk=1: exposed left=3 right=4
+pk=1: exposed left=4 right=5
 
 restart
 ----
@@ -242,11 +242,11 @@ restarted
 
 format-tree
 ----
-tree 0: root pk=2
-  pk=2 level=2 state=Ready count=3
-    pk=1 level=1 state=DrainingSplit count=4 left=3 right=4
-      pk=3 level=1 state=ReceivingSplit count=4
+tree 0: root pk=3
+  pk=3 level=2 state=Ready count=3
+    pk=1 level=1 state=DrainingSplit count=4 left=4 right=5
       pk=4 level=1 state=ReceivingSplit count=4
+      pk=5 level=1 state=ReceivingSplit count=4
 
 split-step tree=1
 ----
@@ -254,10 +254,10 @@ pk=1: completed
 
 format-tree
 ----
-tree 0: root pk=2
-  pk=2 level=2 state=Ready count=2
-    pk=3 level=1 state=Ready count=4
-    pk=4 level=1 state=Ready count=8
+tree 0: root pk=3
+  pk=3 level=2 state=Ready count=2
+    pk=4 level=1 state=Ready count=4
+    pk=5 level=1 state=Ready count=8
 
 verify
 ----
@@ -287,7 +287,7 @@ b3: ok
 
 split tree=1 partition=1
 ----
-pk=1: split into left=3 right=4
+pk=1: split into left=4 right=5
 
 insert tree=1
 near-a: [0.2,0.1]
@@ -298,14 +298,14 @@ near-b: ok
 
 format-tree entries
 ----
-tree 0: root pk=2
-  pk=2 level=2 state=Ready count=2
-    pk=3 level=1 state=Ready count=4
+tree 0: root pk=3
+  pk=3 level=2 state=Ready count=2
+    pk=4 level=1 state=Ready count=4
       a1
       a2
       a3
       near-a
-    pk=4 level=1 state=Ready count=4
+    pk=5 level=1 state=Ready count=4
       b1
       b2
       b3
@@ -332,27 +332,27 @@ pk=1: completed
 
 format-tree
 ----
-tree 0: root pk=2
-  pk=2 level=2 state=Ready count=2
-    pk=3 level=1 state=Ready count=4
-    pk=4 level=1 state=Ready count=8
+tree 0: root pk=3
+  pk=3 level=2 state=Ready count=2
+    pk=4 level=1 state=Ready count=4
+    pk=5 level=1 state=Ready count=8
 
 verify hints
 ----
 verify: complete=true issues=0 records=12 trees=1 partitions=3 max_level=2 hints=1
 
-# Non-root oversized leaf pk=4 also completes atomically in one step.
+# Non-root oversized leaf pk=5 also completes atomically in one step.
 split-step tree=1
 ----
-pk=4: completed
+pk=5: completed
 
 format-tree
 ----
-tree 0: root pk=2
-  pk=2 level=2 state=Ready count=3
-    pk=3 level=1 state=Ready count=4
-    pk=5 level=1 state=Ready count=5
-    pk=6 level=1 state=Ready count=3
+tree 0: root pk=3
+  pk=3 level=2 state=Ready count=3
+    pk=4 level=1 state=Ready count=4
+    pk=6 level=1 state=Ready count=5
+    pk=7 level=1 state=Ready count=3
 
 verify hints
 ----

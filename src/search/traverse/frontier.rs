@@ -11,11 +11,10 @@ use std::collections::btree_map::Entry as BTreeEntry;
 use std::collections::{BTreeMap, BinaryHeap, HashSet};
 use std::num::NonZeroU32;
 
-use crate::api::{Error, ErrorKind, PartitionKey, Result};
+use crate::api::{Error, ErrorKind, PartitionKey, Result, TreeId};
 use crate::search::cache::CachedBody;
 use crate::search::numeric::compare_finite;
 use crate::search::{CoopBudget, beam_width};
-use crate::storage::keys::TreeKey;
 use crate::storage::values::PartitionHeader;
 
 use super::VisitContext;
@@ -149,7 +148,7 @@ impl Frontier {
     /// Seeds the frontier with every eligible tree's authoritative root
     /// (`roots[i]`) in descending order so tree `0` pops first in O(1).
     pub(super) fn seed(
-        trees: &[TreeKey],
+        trees: &[TreeId],
         roots: &[PartitionKey],
         max_internal: u32,
     ) -> Result<Self> {
