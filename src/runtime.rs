@@ -20,7 +20,7 @@
 use std::fmt;
 use std::future::{Future, pending};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use tokio::runtime::{Handle, RuntimeFlavor};
@@ -41,7 +41,7 @@ use crate::observe::{metrics, trace};
 use crate::search::cache::PartitionCache;
 use crate::storage::backend::{Backend, CommitCancellation, CommitStart};
 
-use self::fixup::FixupQueue;
+use self::fixup::FixupMaintenance;
 
 pub(crate) mod compute;
 pub(crate) mod graph_maintenance;
@@ -193,10 +193,10 @@ impl<B: Backend> Runtime<B> {
         let maintenance_cancel = CancellationToken::new();
         let maintenance_enabled = config.maintenance_workers() > 0;
         let fixups = maintenance_enabled.then(|| {
-            Mutex::new(FixupQueue::new(
+            FixupMaintenance::new(
                 config.fixup_queue_capacity(),
                 config.background_hint_sweep(),
-            ))
+            )
         });
         let graph_maintenance = maintenance_enabled.then(|| {
             graph_maintenance::GraphMaintenance::for_runtime(&config, maintenance_cancel.clone())
@@ -209,7 +209,6 @@ impl<B: Backend> Runtime<B> {
                     foreground: Semaphore::new(foreground_limit),
                     foreground_waiting: Semaphore::new(foreground_limit),
                     fixups,
-                    fixup_available: Notify::new(),
                     maintenance_cancel,
                     graph_maintenance,
                     key_pool: key_pool::PartitionKeyPool::new(),
@@ -795,8 +794,7 @@ pub(crate) struct RuntimeInner<B: Backend> {
     foreground: Semaphore,
     foreground_waiting: Semaphore,
     /// Present only when `maintenance_workers > 0`; `None` on read-only runtimes.
-    fixups: Option<Mutex<FixupQueue>>,
-    fixup_available: Notify,
+    fixups: Option<FixupMaintenance>,
     maintenance_cancel: CancellationToken,
     /// Present only when `maintenance_workers > 0`; `None` on read-only runtimes.
     graph_maintenance: Option<graph_maintenance::GraphMaintenance>,
@@ -1393,8 +1391,8 @@ async fn wait_for_deadline(deadline: Option<Instant>) {
 #[cfg(test)]
 mod tests {
     use std::future::ready;
-    use std::sync::Condvar;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Condvar, Mutex};
     use std::time::Duration;
 
     use tokio::sync::Notify;

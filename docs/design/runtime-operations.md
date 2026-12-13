@@ -69,14 +69,19 @@ cleanup asynchronously; callers requiring a barrier call `shutdown` explicitly.
 
 ### 3.1 Queue and worker lifecycle
 
-Foreground mutation and topology completion paths may offer an actionable Fixup
-key to a bounded, deduplicating process-local `FixupQueue` (one slot per
-`(LogicalIndexId, TreeKey, PartitionKey)` across pending and running work);
-search is strictly read-only and never touches the queue or storage. Eligibility
-follows the committed Header: threshold-crossing `Ready` partitions and durable
-split/merge source states are actionable; healthy `Ready` and `ReceivingSplit`
-targets are not. Queue full, duplicate admission, or worker loss is observable
-without affecting correctness.
+Maintenance scheduling is decomposed into three single-responsibility
+components (allocated only when `maintenance_workers > 0`): a bounded,
+deduplicating FIFO `FixupQueue` (one slot per `(LogicalIndexId, TreeKey,
+PartitionKey)` across pending and running work), `W` stateless `FixupWorker`
+tasks, and one dedicated single-owner `HintScanner` task coordinating with
+foreground writes and workers through a small bounded `ScannerControl` state
+(whose mutex is never held simultaneously with `FixupQueue`). Foreground
+mutation and topology completion paths offer actionable Fixup keys directly to
+`FixupQueue`; search is strictly read-only and never touches maintenance state
+or storage. Eligibility follows the committed Header: threshold-crossing
+`Ready` partitions and durable split/merge source states are actionable;
+healthy `Ready` and `ReceivingSplit` targets are not. Queue full, duplicate
+admission, or worker loss is observable without affecting correctness.
 
 Every actionable partition carries an advisory zero-value `MaintenanceHint` key
 (`0x07`, hash-sharded by a `u16` `xxh3_64(tree_key || pk_be)` bucket prefix):
@@ -84,82 +89,88 @@ topology transitions maintain hints atomically, and every leaf count change
 whose writer does not protect the counter also marks the leaf's hint
 ([Maintenance](maintenance.md#6-contention-and-recovery)). The hint set is
 therefore a superset of the actionable partitions at every commit. When
-`maintenance_workers > 0`, opening or idempotently reopening an `Active` index
-triggers a bounded, cursor-resuming 2-phase wraparound ring scan starting from
-a random `start_bucket: u16` (`[start_bucket..]` then `[0x0000..start_bucket)`)
-to spread multi-writer hint discovery across the full `65,536`-bucket ring
-without hot-spotting the lowest Tree Key. Freshly created empty indexes and
-freshly published Bulk Build indexes register with `scan_now = false` to skip
-the guaranteed-empty startup scan. Tracked indexes scan round-robin, scanned
-hint pages shuffle before admission, and at most one idle worker owns the
-wakeup timer at a time (eliminating W-worker thundering herds). Queue
-saturation touches or re-inserts the index for immediate rescan once capacity
-frees up. Per-`TreeKey` blocked-partition tracking re-offers waiting partitions
-directly on same-tree topology completion (falling back to index-wide rescan
-only on bounded overflow) so completions in healthy trees do not trigger hint
-scans. Transient recovery errors advance full-jittered backoff once per failure
-wave up to a separate `30 s` cap, emitting a structured warning and
+`maintenance_workers > 0`, `HintScanner` exclusively owns the tracked-index
+registry, 2-phase wraparound ring-scan cursors, timers, per-tree stall
+tracking, and remote-progress observations in one `tokio::select!` loop (no
+multi-worker timer-claim handoff). Opening or idempotently reopening an
+`Active` index triggers a bounded, cursor-resuming 2-phase wraparound ring scan
+starting from a random `start_bucket: u16` (`[start_bucket..]` then
+`[0x0000..start_bucket)`) to spread multi-writer hint discovery across the full
+`65,536`-bucket ring without hot-spotting the lowest Tree Key. Freshly created
+empty indexes and freshly published Bulk Build indexes register with
+`scan_now = false` to skip the guaranteed-empty startup scan. Tracked indexes
+scan round-robin, scanned hint pages are bounded by `FixupQueue` free capacity
+(pausing when the queue is full until a worker frees a slot), and actionable
+hints shuffle before admission. Queue saturation marks the index for immediate
+rescan once capacity frees up. Per-`TreeKey` stall tracking paired with a
+monotonic `topology_epoch` triggers a hint scan on same-tree topology
+completion (or immediate re-offer when a completion raced the worker's
+snapshot) so completions in healthy trees never trigger hint scans. Transient
+recovery errors advance full-jittered backoff once per failure wave up to a
+separate `30 s` cap, emitting a structured warning and
 `ktann.fixup.recovery.saturated` metric on saturation while continuing
 low-frequency capped retries as long as hints persist. An optional shared
 low-frequency jittered background hint sweep
 (`RuntimeConfig::with_background_hint_sweep`, default `Some(30 s)` with
 `[interval / 2, interval]` jitter; `None` disables periodic sweeps so settled
-workers sleep indefinitely) recovers orphaned hints left by crashed peer
-writers without reopening indexes. Each committed foreground write and each
-maintenance step that wrote also schedules a confirmation scan of its index
-after `1 s`, coalescing with any pending scan. A scan page reads the views of
-its hinted partitions in its own snapshot and admits only actionable ones;
-the rest are deleted in one cancellation-aware write attempt that protects
-every candidate's `Header` and `LeafCounter`, revalidates them, and drops on
-conflict, leaving hints for deferred or stalled intermediate states.
+workers and `HintScanner` sleep indefinitely with zero polling) recovers
+orphaned hints left by crashed peer writers without reopening indexes. Each
+committed foreground write and each maintenance step that wrote arms a
+coalesced `1 s` confirmation scan of its index (waking `HintScanner` only when
+the new deadline precedes both the index's schedule and the scanner's armed
+sleep deadline). A scan page reads the views of its hinted partitions in its own
+snapshot, evaluates remote-progress probes directly against those views, admits
+ready or taken-over partitions to `FixupQueue`, and deletes stale hints in one
+cancellation-aware write attempt that protects every candidate's `Header` and
+`LeafCounter`, revalidates them, and drops on conflict, leaving hints for
+deferred or stalled intermediate states.
 
-A fixup reads one single-key `PartitionHeader`, classifies it via
-`maintenance_hints::classify`, dispatches to the split, merge, or decoupled
-async graph driver, observes every flat `StepOutcome` uniformly at one hook,
-and runs at most `8` steps per worker turn (`MAX_STEPS_PER_TURN = 8`,
-independent of `RuntimeConfig::fixup_attempts`, which strictly bounds
-per-transaction conflict retries) before yielding unfinished progress to the
-queue tail. Completing a
-split or merge replaces the source's queue slot with best-effort offers for
-actionable newly `Ready` targets and the updated parent (only on an actionable
-boundary crossing) in one transition before publishing `FixupBacklog` via
-lock-free gauge deltas. Zero `maintenance_workers` (including
-`RuntimeConfig::read_only()` and `with_maintenance(0, 0)`) disables scheduling,
-hint scanning, and maintenance-state allocation; topology still remains
-searchable.
+Stateless `FixupWorker` tasks pop from `FixupQueue`, read one single-key
+`PartitionHeader`, classify it via `maintenance_hints::classify`, dispatch to
+the split, merge, or decoupled async graph driver, observe every flat
+`StepOutcome` uniformly at one hook, and run at most `8` steps per worker turn
+(`MAX_STEPS_PER_TURN = 8`, independent of `RuntimeConfig::fixup_attempts`,
+which strictly bounds per-transaction conflict retries) before yielding
+unfinished progress to the queue tail. Completing a split or merge replaces the
+source's queue slot with best-effort offers for actionable newly `Ready`
+targets and the updated parent (only on an actionable boundary crossing) in one
+transition before publishing `FixupBacklog` via lock-free gauge deltas. Zero
+`maintenance_workers` (including `RuntimeConfig::read_only()` and
+`with_maintenance(0, 0)`) disables scheduling, `HintScanner`, and
+maintenance-state allocation; topology still remains searchable.
 
 ### 3.2 Clock-free progress-probe recovery
 
 Persistent headers carry no wall-clock timestamps and recovery never depends on
-synchronized clocks across hosts. Instead, `FixupQueue` maintains one bounded
-per-partition tracking map (capped at `fixup_queue_capacity`) whose entries are
-either locally owned or an observed `(state, entry_count)` snapshot of an
-externally rediscovered
-`DrainingSplit` or `Merging` partition (discovered via hint scan and not
-locally owned). When the map is full, a new entry evicts the least recently
-touched entry of the first non-empty class: stale observations (`now >=
-ready_at + interval`), then fresh observations, then locally owned entries. A
-new locally owned entry is always recorded, so remote observations never cost
-local ownership; a new observation never evicts a fresh one and is otherwise
-dropped, so fresh observations deterministically reach takeover:
+synchronized clocks across hosts. Instead, `HintScanner` privately maintains a
+bounded `last_seen` map (capped at `fixup_queue_capacity`) storing observed
+`(state, entry_count)` snapshots for externally rediscovered `DrainingSplit` or
+`Merging` partitions that are not already admitted in `FixupQueue`, plus a
+bounded `retry_owned` set for keys whose local worker hit a transient error.
+When `last_seen` is full, a new observation evicts only the least recently
+touched stale entry (`now >= ready_at + interval`) and is otherwise dropped so
+fresh observations deterministically reach takeover:
 
-- **First external sight**: record `(state, entry_count)` and defer with zero
-  write locks for a jittered `[interval, 1.25 * interval]` probe wait
+- **First external sight**: record `(state, entry_count)` from the scan-page
+  view and defer without admitting to `FixupQueue` or taking write locks for a
+  jittered `[interval, 1.25 * interval]` probe wait
   (`RuntimeConfig::with_recovery_probe_interval`, default `500 ms` for level 1,
   scaled `4x` = `2 s` for internal levels `> 1`, capped at `30 s`).
 - **Re-probe after interval (read-only snapshot)**: if the partition settled or
-  disappeared, retire with zero conflicts; if `entry_count` decreased or `state`
-  changed, an active remote writer is making
-  progress — update the snapshot and re-defer; if unchanged after the full
-  interval, the remote writer stalled or crashed — replace the observation
-  with local ownership and take over immediately.
-- **No self-deferral & zero-interval override**: same-process local offers,
-  continuing loops, and transient-error retries after a local write attempt
-  retain bounded local-ownership tracking and never self-defer. Setting
+  disappeared, its stale hint is cleaned with zero conflicts; if `entry_count`
+  decreased or `state` changed, an active remote writer is making progress —
+  update the snapshot and re-defer; if unchanged after the full interval, the
+  remote writer stalled or crashed — clear the observation and admit to
+  `FixupQueue` immediately.
+- **No self-deferral & zero-interval override**: foreground offers, follow-ups,
+  and yielded continuations enter `FixupQueue` directly without passing through
+  `HintScanner`, already-admitted partitions are skipped by the probe, and
+  transient-error retries bypass deferral via `retry_owned`. Setting
   `with_recovery_probe_interval(Duration::ZERO)` disables deferral so
-  rediscovered partitions are taken over immediately. With
-  `with_background_hint_sweep(None)`, deferred waits schedule one single-owner
-  wakeup timer and settled workers sleep indefinitely with zero polling.
+  rediscovered partitions admit immediately. With
+  `with_background_hint_sweep(None)`, deferred waits arm `HintScanner`'s single
+  sleep deadline and settled workers and `HintScanner` sleep indefinitely with
+  zero polling.
 
 ## 4. Online loading and Bulk Build
 

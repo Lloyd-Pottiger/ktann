@@ -242,8 +242,10 @@ pub(crate) async fn partition_hinted<T: ReadOps>(
     )
     .await?;
     for (hint, view) in hinted.into_iter().zip(views) {
-        if view.is_some_and(|view| is_actionable(manifest.config(), view)) {
-            partitioned.actionable.push(hint);
+        if let Some(view) = view
+            && is_actionable(manifest.config(), view)
+        {
+            partitioned.actionable.push((hint.0, hint.1, view));
         } else {
             partitioned.stale.push(hint);
         }
@@ -254,8 +256,8 @@ pub(crate) async fn partition_hinted<T: ReadOps>(
 /// One scanned hint page split by snapshot actionability.
 #[derive(Debug, Default)]
 pub(crate) struct HintedPartitions {
-    /// Partitions whose snapshot view is actionable.
-    pub(crate) actionable: Vec<(TreeKey, PartitionKey)>,
+    /// Partitions whose snapshot view is actionable, paired with that view.
+    pub(crate) actionable: Vec<(TreeKey, PartitionKey, PartitionHeader)>,
     /// Absent or non-actionable partitions, candidates for hint cleanup.
     pub(crate) stale: Vec<(TreeKey, PartitionKey)>,
 }
