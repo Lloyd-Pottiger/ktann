@@ -24,20 +24,22 @@ use super::store::{CacheKey, CacheKeyRef, PartitionCache, PartitionKind};
 ///
 /// A body is decoded page by page so one huge partition cannot force one
 /// unbounded backend read; the decoded body itself is exactly what the cache
-/// accounts and bounds. The item limit admits a whole default-capacity leaf,
-/// even one awaiting its split, in one page so a cold leaf costs one round
-/// trip; the byte limit is the real page bound.
+/// accounts and bounds. Both limits admit a full default-capacity 4,096-child
+/// 768D internal partition (~3.2 MiB wire), even one awaiting its split, in one
+/// page so cold upper levels do not stall on 1 MiB lockstep continuations.
 pub(crate) const BODY_SCAN_LIMITS: ScanLimits = ScanLimits {
-    item_limit: 2_048,
-    byte_limit: 1_024 * 1024,
+    item_limit: 8_192,
+    byte_limit: 4 * 1_024 * 1_024,
 };
 
-/// Maximum cache misses batched together in one lockstep `batch_scan` wave.
-pub(crate) const BODY_PREFETCH_BATCH: usize = 256;
+/// Maximum cache misses batched together in one lockstep `batch_scan` wave or
+/// pipelined as speculative cold-leaf scans alongside metadata reads (matching
+/// `512` `LeafCounter` point gets + `512` leaf scans = `1,024` concurrent reads).
+pub(crate) const BODY_PREFETCH_BATCH: usize = 512;
 
 /// Soft decoded-byte cap for multi-miss lockstep prefetch batches; a single
 /// larger partition always makes progress on its own.
-pub(crate) const BODY_PREFETCH_MAX_BYTES: usize = 32 * 1024 * 1024;
+pub(crate) const BODY_PREFETCH_MAX_BYTES: usize = 64 * 1024 * 1024;
 
 /// Per-page byte bound for `ChildDelta` window scans; one window holds at most
 /// `CHILD_DELTA_WINDOW` key-only deltas.
@@ -45,9 +47,13 @@ const CHILD_DELTA_SCAN_BYTES: usize = 1 << 20;
 
 /// Conservative decoded-size estimate of one leaf body with `entry_count` entries.
 pub(crate) fn estimated_leaf_body_bytes(entry_count: usize, dimension: usize) -> usize {
-    // FastScan blocks pad entries to whole blocks of sign words plus 22
-    // factor bytes; add a 44-byte ID allowance per entry and the center.
-    let row_bytes = dimension.div_ceil(64).saturating_mul(8);
+    // FastScan blocks pad entries to whole blocks of `bits` sign-word planes
+    // plus 22 factor bytes; add a 44-byte ID allowance per entry and the center.
+    let bits = usize::from(crate::search::rabitq::bits_for_dimension(dimension));
+    let row_bytes = dimension
+        .div_ceil(64)
+        .saturating_mul(8)
+        .saturating_mul(bits);
     entry_count
         .next_multiple_of(crate::search::rabitq::BLOCK)
         .saturating_mul(row_bytes.saturating_add(22 + 44))

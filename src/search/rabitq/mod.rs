@@ -34,7 +34,7 @@ use crate::api::{Error, ErrorKind, MAX_DIMENSION, Result};
 pub(crate) use blocks::{BLOCK, SignBlocks, SignBlocksBuilder};
 pub(crate) use centroid::{CentroidQuery, CodeRef};
 pub(crate) use score::{BlockBounds, DistanceBounds, RaBitQQuery};
-pub(crate) use sign::SignFactors;
+pub(crate) use sign::{SignFactors, bits_for_dimension};
 
 // Validated codes pack the proven vector dimension in a compact u16.
 const _: () = assert!(MAX_DIMENSION <= u16::MAX as usize);

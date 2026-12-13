@@ -114,8 +114,8 @@ async fn rocksdb_adapter_preserves_the_backend_contract() {
             Some(key(b"isolated")),
         );
 
-        // Adapter-specific: multi-entry pages fit within the adapter's 1 MiB
-        // scan-page byte ceiling, while larger scans cap at 1 MiB even when
+        // Adapter-specific: multi-entry pages fit within the adapter's 4 MiB
+        // scan-page byte ceiling, while larger scans cap at 4 MiB even when
         // the caller requests an unbounded byte limit.
         let mut seed = primary.begin_write().await.expect("begin scan seed");
         let medium_value = Bytes::from(vec![5; 60_000]);
@@ -125,7 +125,7 @@ async fn rocksdb_adapter_preserves_the_backend_contract() {
         seed.put(key(b"med/b"), medium_value)
             .await
             .expect("seed med b");
-        let large_value = Bytes::from(vec![7; 600_000]);
+        let large_value = Bytes::from(vec![7; 2_500_000]);
         seed.put(key(b"large/a"), large_value.clone())
             .await
             .expect("seed large a");
@@ -143,7 +143,7 @@ async fn rocksdb_adapter_preserves_the_backend_contract() {
                 },
             )
             .await
-            .expect("medium scan fits in 1 MiB");
+            .expect("medium scan fits in 4 MiB");
         assert_eq!(medium_page.items().len(), 2);
         assert!(medium_page.is_terminal());
 

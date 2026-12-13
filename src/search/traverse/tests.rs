@@ -1933,3 +1933,58 @@ async fn three_level_fanout_aware_beam_and_small_effective_leaves_refill() {
     // (9 LeafCounters) -> refill L2s (2) -> refill leaves (2 LeafCounters).
     assert_eq!(raw.batch_sizes, vec![2, 9, 9, 2, 2]);
 }
+
+#[tokio::test]
+async fn speculative_cold_leaf_wave_completes_512_leaves_in_one_rtt_and_respects_working_bytes() {
+    let mut f = Fixture::with_manifest(manifest_with_leaf_bounds(64, 512));
+    let tree = f.tree(1);
+    let leaves = BODY_PREFETCH_BATCH as u32;
+    assert_eq!(leaves, 512);
+    f.header(&tree, 1, 2, leaves, PartitionState::Ready);
+    for idx in 0..leaves {
+        let part = u64::from(idx) + 2;
+        f.child_leaf(&tree, 1, part, &format!("r{idx:03}"), 1, idx as f32);
+    }
+    let trees = [tree];
+
+    // 1. Default working memory: all 512 cold leaves pipeline LeafCounter +
+    //    body scan in one `batch_get_and_scan` wave with zero follow-up body
+    //    `batch_scan` rounds.
+    let zero_cache = PartitionCache::new(0);
+    let (out, raw) = f
+        .query(&trees, leaves + 1, leaves)
+        .cache(&zero_cache)
+        .run()
+        .await;
+    let out = out.expect("512 cold leaves succeed in one wave");
+    assert_eq!(out.visited_partitions(), leaves + 1);
+    assert_eq!(out.visited_leaf_entries(), u64::from(leaves));
+    assert_eq!(raw.batch_get_and_scan_sizes, vec![(512, 512)]);
+    assert_eq!(raw.batch_scan_sizes, vec![512]);
+    assert_eq!(raw.scans, 1 + 512, "1 root internal scan + 512 leaf scans");
+
+    // 2. Tight `working_byte_limit`: speculative leaf prefetch stays bounded by
+    //    `working_byte_limit`, spilling remaining cold leaves to follow-up waves
+    //    without losing entries.
+    let tight_limit = 8 * 1024 * 1024;
+    let (tight_out, tight_raw) = f
+        .query(&trees, leaves + 1, leaves)
+        .cache(&zero_cache)
+        .working_bytes(tight_limit)
+        .run()
+        .await;
+    let tight_out = tight_out.expect("tight working_byte_limit still succeeds");
+    assert_eq!(tight_out.visited_partitions(), leaves + 1);
+    assert_eq!(tight_out.visited_leaf_entries(), u64::from(leaves));
+    assert_eq!(tight_raw.batch_get_and_scan_sizes.len(), 1);
+    let (meta_keys, spec_scans) = tight_raw.batch_get_and_scan_sizes[0];
+    assert_eq!(meta_keys, 512);
+    assert!(
+        (1..512).contains(&spec_scans),
+        "tight working_byte_limit must cap speculative leaf scans below 512, got {spec_scans}"
+    );
+    assert!(
+        tight_raw.batch_scan_sizes.len() >= 2,
+        "remaining cold leaves spill into follow-up waves"
+    );
+}
