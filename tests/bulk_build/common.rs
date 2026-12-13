@@ -12,8 +12,8 @@ use ktann_memory::MemoryBackend;
 pub(crate) fn config(metric: Metric, keyed: bool) -> IndexConfig {
     let bucket = FieldSchema::new("bucket", DataType::I64).unwrap();
     let name = FieldSchema::new("name", DataType::String).unwrap();
-    // Keyed configs put all fields in the Tree Key (zero-synopsis Bulk Build),
-    // while unkeyed configs keep both fields as MinMax leaf synopses.
+    // Keyed configs put all fields in the Tree Key (0 non-Tree-Key leaf fields),
+    // while unkeyed configs project both fields into LeafEntry columns.
     let fields = vec![bucket, name];
     let config = IndexConfig::new(3, metric)
         .unwrap()

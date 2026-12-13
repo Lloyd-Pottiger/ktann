@@ -1,12 +1,12 @@
 //! Atomic Foreground Mutations of exact record membership (ADR 0001).
 //!
 //! Each mutation updates the Vector Record, Record Location, Opaque Payload,
-//! Leaf Entry, leaf `LeafCounter`, and Synopsis in one transaction. Routing and
-//! retries belong to maintenance; these operations use the supplied expected
-//! and target locations.
+//! Leaf Entry, and leaf `LeafCounter` in one transaction. Routing and retries
+//! belong to maintenance; these operations use the supplied expected and
+//! target locations.
 //!
-//! Record-group writes are queued in a [`MutationBuilder`]. Leaf counter and
-//! Synopsis changes accumulate per leaf so a batch reads and writes each leaf's
+//! Record-group writes are queued in a [`MutationBuilder`]. Leaf counter
+//! changes accumulate per leaf so a batch reads and writes each leaf's
 //! metadata once. Callers must validate that each Record ID appears at most
 //! once in the batch.
 //!
@@ -14,25 +14,25 @@
 //! concurrent writers jointly make actionable is never left unhinted.
 //!
 //! Conflicts are established only where the outcome depends on the value read:
-//! Record, Location, and Leaf Entry existence, a target leaf's structural
-//! `Header` (so a concurrent topology transition aborts the write), and a
-//! Synopsis this batch expands. Leaf counts and cache epochs change through
-//! commutative adds, so concurrent membership changes to one leaf never
-//! conflict with each other. Invariant mismatches fail with
-//! [`ErrorKind::Corruption`]; callers must roll back on any error.
+//! Record, Location, and Leaf Entry existence, and a target leaf's structural
+//! `Header` (so a concurrent topology transition aborts the write). Leaf
+//! counts and cache epochs change through commutative adds, so concurrent
+//! membership changes to one leaf never conflict with each other. Invariant
+//! mismatches fail with [`ErrorKind::Corruption`]; callers must roll back on
+//! any error.
 
-use std::collections::{BTreeMap, btree_map::Entry};
+use std::collections::BTreeMap;
 
 use bytes::Bytes;
 
-use crate::api::{Error, ErrorKind, LogicalIndexId, PartitionKey, Result, Value};
+use crate::api::{Error, ErrorKind, LogicalIndexId, PartitionKey, Result};
 use crate::storage::backend::WriteTxn;
 use crate::storage::keys::{LogicalKey, TreeKey};
 use crate::storage::maintenance_hints;
 use crate::storage::topology;
 use crate::storage::values::{
-    IndexManifest, LeafCounterDelta, PartitionHeader, PartitionState, PartitionSynopsis,
-    PersistentValue, RecordLocation, ValueCodec, expect_location, expect_synopsis,
+    LeafCounterDelta, PartitionHeader, PartitionState, PersistentValue, RecordLocation, ValueCodec,
+    expect_location,
 };
 use crate::storage::{MutationBuilder, WriteLogicalTxn};
 
@@ -44,22 +44,19 @@ pub struct PreparedWrite<'a> {
     pub encoded_record: &'a Bytes,
     pub encoded_payload: Option<&'a Bytes>,
     pub encoded_entry: &'a Bytes,
-    pub synopsis_fields: &'a [Value],
 }
 
-/// Per-leaf counter and Synopsis write state for one mutation batch.
+/// Per-leaf counter write state for one mutation batch.
 ///
 /// The first access to one leaf reads its snapshot view (structure plus
-/// counter) once; later items accumulate one [`LeafCounterDelta`] and one
-/// Synopsis expansion per leaf, which [`flush_actionable`](Self::flush_actionable)
-/// queues as one commutative counter add and at most one Synopsis put. A
-/// target leaf's structural `Header` is protected on first access; a source
-/// leaf's is not, because its exact Record Location and Leaf Entry are
-/// protected instead.
+/// counter) once; later items accumulate one [`LeafCounterDelta`] per leaf,
+/// which [`flush_actionable`](Self::flush_actionable) queues as one
+/// commutative counter add. A target leaf's structural `Header` is protected
+/// on first access; a source leaf's is not, because its exact Record Location
+/// and Leaf Entry are protected instead.
 #[derive(Default)]
 pub struct LeafAccumulator {
     leaves: BTreeMap<(TreeKey, PartitionKey), LeafUpdate>,
-    synopses: BTreeMap<(TreeKey, PartitionKey), SynopsisExpansion>,
 }
 
 /// One leaf's snapshot view and the batch's accumulated counter change.
@@ -74,13 +71,6 @@ impl LeafUpdate {
     fn current(&self) -> Result<PartitionHeader> {
         self.snapshot.with_leaf_delta(self.delta)
     }
-}
-
-/// One leaf's accumulated Synopsis state: the current expansion and whether
-/// it differs from the stored Synopsis.
-struct SynopsisExpansion {
-    synopsis: PartitionSynopsis,
-    changed: bool,
 }
 
 impl LeafAccumulator {
@@ -163,46 +153,9 @@ impl LeafAccumulator {
         update.current().map(drop)
     }
 
-    /// Expands one leaf's Synopsis with one exact Leaf projection.
-    ///
-    /// The stored Synopsis was fully validated at decode, so a projection
-    /// mismatch here is caller input; a missing Synopsis is corruption. The
-    /// Synopsis is read at the snapshot and protected only once this batch
-    /// changes it: synopses only grow outside topology transitions, so a
-    /// projection the snapshot already covers stays covered.
-    async fn expand_synopsis<T: WriteTxn>(
-        &mut self,
-        txn: &mut WriteLogicalTxn<'_, T>,
-        manifest: &IndexManifest,
-        target: &RecordLocation,
-        projection: &[Value],
-    ) -> Result<()> {
-        if !manifest.has_synopsis() {
-            return Ok(());
-        }
-        let index = manifest.logical_index_id();
-        let key = (target.tree_key().clone(), target.leaf());
-        let expansion = match self.synopses.entry(key) {
-            Entry::Occupied(entry) => entry.into_mut(),
-            Entry::Vacant(entry) => {
-                let stored = expect_synopsis(txn.get(synopsis_key(index, target)).await?)?
-                    .ok_or_else(corrupt)?;
-                entry.insert(SynopsisExpansion {
-                    synopsis: stored,
-                    changed: false,
-                })
-            }
-        };
-        if expansion.synopsis.expand_validated(manifest, projection) && !expansion.changed {
-            expansion.changed = true;
-            txn.protect(&[synopsis_key(index, target)])?;
-        }
-        Ok(())
-    }
-
     /// Queues every accumulated counter add (marking its leaf's Maintenance
-    /// Hint when it changes the count) and each changed Synopsis, returning the
-    /// `(TreeKey, PartitionKey)` pairs to offer to demand-driven maintenance.
+    /// Hint when it changes the count), returning the `(TreeKey, PartitionKey)`
+    /// pairs to offer to demand-driven maintenance.
     ///
     /// Offers are a best-effort fast path judged from the snapshot view plus
     /// this batch's own delta; the hint covers changes no writer observed. A
@@ -240,31 +193,19 @@ impl LeafAccumulator {
                 actionable.push((tree_key, partition));
             }
         }
-        for ((tree_key, partition), expansion) in self.synopses {
-            if expansion.changed {
-                deferred.put(
-                    LogicalKey::Synopsis {
-                        index,
-                        tree_key,
-                        partition,
-                    },
-                    PersistentValue::PartitionSynopsis(expansion.synopsis),
-                )?;
-            }
-        }
         Ok(actionable)
     }
 }
 
 /// The two sinks one membership operation writes into: the caller's deferred
-/// record-group builder and the per-leaf `LeafCounter` and Synopsis
-/// accumulator. They travel together because every membership write joins the
-/// batch's single backend write call — the record groups queued directly, the
-/// accumulated leaf writes at the accumulator's flush.
+/// record-group builder and the per-leaf `LeafCounter` accumulator. They
+/// travel together because every membership write joins the batch's single
+/// backend write call — the record groups queued directly, the accumulated
+/// leaf writes at the accumulator's flush.
 pub struct WriteSinks<'a, 'manifest> {
     /// The shared builder record-group writes queue into.
     pub deferred: &'a mut MutationBuilder<'manifest>,
-    /// The per-leaf `LeafCounter` and Synopsis write state.
+    /// The per-leaf `LeafCounter` write state.
     pub leaves: &'a mut LeafAccumulator,
 }
 
@@ -277,11 +218,9 @@ pub struct WriteSinks<'a, 'manifest> {
 /// Orphan Location, Payload, or Leaf Entry keys are audited offline by
 /// `Index::verify` rather than read on hot inserts (ADR 0019). The target leaf
 /// Header must exist at level 1 in a write-accepting state (`Ready` or
-/// `ReceivingSplit`) and the target Synopsis must exist when synopsis-tracked
-/// fields are declared; a missing or non-write-accepting Header and a missing
-/// Synopsis are [`ErrorKind::Corruption`]. The leaf's `LeafCounter` count and
-/// cache epoch increase by one through a commutative add, and the Synopsis
-/// expands with the entry's exact projection.
+/// `ReceivingSplit`); a missing or non-write-accepting Header is
+/// [`ErrorKind::Corruption`]. The leaf's `LeafCounter` count and cache epoch
+/// increase by one through a commutative add.
 pub async fn insert_prepared_record<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
     writes: &mut WriteSinks<'_, '_>,
@@ -314,10 +253,6 @@ pub async fn insert_prepared_record<T: WriteTxn>(
             .put_raw_validated(payload_key(index, id), encoded_payload.clone())?;
     }
     writes.leaves.add_entry(txn, index, target).await?;
-    writes
-        .leaves
-        .expand_synopsis(txn, manifest, target, prepared.synopsis_fields)
-        .await?;
     writes
         .deferred
         .put_raw_validated(entry_key(index, target, id), prepared.encoded_entry.clone())?;
@@ -393,10 +328,6 @@ pub async fn replace_prepared_record<T: WriteTxn>(
     } else {
         writes.leaves.add_entry(txn, index, target).await?;
     }
-    writes
-        .leaves
-        .expand_synopsis(txn, manifest, target, prepared.synopsis_fields)
-        .await?;
     Ok(())
 }
 
@@ -512,14 +443,6 @@ fn payload_key(index: LogicalIndexId, id: &Bytes) -> LogicalKey {
 
 fn header_key(index: LogicalIndexId, location: &RecordLocation) -> LogicalKey {
     LogicalKey::Header {
-        index,
-        tree_key: location.tree_key().clone(),
-        partition: location.leaf(),
-    }
-}
-
-fn synopsis_key(index: LogicalIndexId, location: &RecordLocation) -> LogicalKey {
-    LogicalKey::Synopsis {
         index,
         tree_key: location.tree_key().clone(),
         partition: location.leaf(),

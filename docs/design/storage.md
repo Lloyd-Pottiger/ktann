@@ -153,8 +153,7 @@ without a second escaping pass.
 | `0x01 / 0x01` `RecordGroup` | `0x02` `Payload` | `[escaped_id][0x02]` | Optional `OpaquePayload` |
 | `0x01 / 0x02` `LeafCounter` | — | `[tree_key][pk: u64 BE]` | Level-1 exact entry count and cache epoch, updated by commutative adds; a dense family outside partition bodies so per-leaf search reads stay block-cache resident even when adds leave operands across LSM levels |
 | `0x01 / 0x03` `TreeManifest` | — | `[tree_key]` | Per-tree directory entry & Partition Key allocator |
-| `0x01 / 0x04` `Partition` | `0x00` `Header` | `[tree_key][pk: u64 BE][0x00]` | Partition structure (level, advisory `parent_hint`, inline transition); internal partitions also hold count, cache epoch, and graph/digest metadata |
-| `0x01 / 0x04` `Partition` | `0x02` `Synopsis` | `[tree_key][pk: u64 BE][0x02]` | `PartitionSynopsis` (only when schema has tracked non-TK fields) |
+| `0x01 / 0x04` `Partition` | `0x00` `Header` | `[tree_key][pk: u64 BE][0x00]` | Partition structure (level, advisory `parent_hint`, inline transition); internal partitions also hold count, cache epoch, and graph/digest metadata (`0x01`, `0x02` unused) |
 | `0x01 / 0x04` `Partition` | `0x03` `LeafCenter` | `[tree_key][pk: u64 BE][0x03]` | Immutable leaf encoding center (exists **iff** `level == 1`); sorts directly before the leaf's entries so one range read returns a whole leaf body |
 | `0x01 / 0x04` `Partition` | `0x04` `LeafEntry` | `[tree_key][pk: u64 BE][0x04][escaped_id]` | Searchable leaf entry (non-Tree-Key fields + center-relative RaBitQ code; ID in key) |
 | `0x01 / 0x04` `Partition` | `0x05` `ChildEntry` | `[tree_key][pk: u64 BE][0x05][child_pk: u64 BE]` | Child centroid & dispersion (`child_pk` in key) |
@@ -196,7 +195,7 @@ encodings return `Corruption`.
 | --- | --- | --- |
 | `0x00` | `IndexIdAllocator` | `u64 BE` high-water mark |
 | `0x01` | `IndexNameEntry` | `u64 BE` `logical_index_id` |
-| `0x02` | `IndexManifest` | `u16` format, `u8` lifecycle, `u64` id, `u32` dim, `u8` metric, fields (`SynopsisConfig` tag `0=MinMax`, `1=None`), tree fields, 4 `u32` capacities (`leaf_min/max`, `internal_min/max`), optional graph config (`M`, `ef_construction`, 32B seed), 32B rotation seed |
+| `0x02` | `IndexManifest` | `u16` format, `u8` lifecycle, `u64` id, `u32` dim, `u8` metric, fields (`name`, `data_type`, `nullable`), tree fields, 4 `u32` capacities (`leaf_min/max`, `internal_min/max`), optional graph config (`M`, `ef_construction`, 32B seed), 32B rotation seed |
 | `0x03` | `TreeManifest` | `u64 BE` `partition_key_high_water` (9B total; root is fixed at `PartitionKey(1)`, reserving ranges of 1,024) |
 | `0x04` | `VectorRecord` | `[f32 LE; dim]`, `[TypedValue; schema.fields().len()]` (Record ID is in the key; field count comes from `IndexManifest`) |
 | `0x05` | `OpaquePayload` | `sized32` raw bytes |
@@ -204,8 +203,7 @@ encodings return `Corruption`.
 | `0x07` | `PartitionHeader` | Structure (13B + transition): `u32` level, `u64` advisory `parent_hint` (`0` iff root), `u8` state (`0=Ready` +0B, `1=ReceivingSplit` +`u64 source`, `2=DrainingSplit` +`u64 left, right`, `3=Merging` +0B); internal (`level > 1`): +52B (`u32` count, `u64` `cache_epoch`, `u64` `child_edits`, `u64` `graph_epoch`, `u64` `graph_edits`, 16B big-endian homomorphic `child_digest`) |
 | `0x08` | `PartitionCentroid` | `[u8; 8 + dim]` absolute `i8` centroid code ([Search](search.md#1-vector-and-distance-semantics)), `f64 BE` dispersion in `[0, 1]` (`-0.0` rejected); transient `ReceivingSplit`-only |
 | `0x09` | `ChildEntry` | Same payload as `PartitionCentroid` (child `PartitionKey` is in the key) |
-| `0x0a` | `LeafEntry` | `[TypedValue; non_tree_key_fields]` (no count prefix; 0B on pure-vector/TK-only), `[u8; 20 + 8 * ceil(dim / 64)]` center-relative 1-bit RaBitQ code ([Search](search.md#22-leaf-entry-code); Record ID is in the key) |
-| `0x0b` | `PartitionSynopsis` | `sized16<FieldSynopsis>` for synopsis-tracked non-Tree-Key fields only |
+| `0x0a` | `LeafEntry` | `[TypedValue; non_tree_key_fields]` (no count prefix; 0B on pure-vector/TK-only), `[u8; 20 + 8 * ceil(dim / 64)]` center-relative 1-bit RaBitQ code ([Search](search.md#22-leaf-entry-code); Record ID is in the key; `0x0b` unused) |
 | `0x0c` | `LeafCenter` | `[u8; 8 + dim]` absolute `i8` RaBitQ code of the leaf's encoding center ([Search](search.md#21-leaf-encoding-center)) |
 | `0x0d` | `BuildState` | Immutable `BuildDescriptor` + `u64` epoch (`0` = unclaimed `Preparing`), 32B `writer_token`, 32B Unit Plan digest, `u32` unit count (all zero iff `epoch == 0`), failure (only when `epoch >= 1`) (`0x0e..=0x11` unused) |
 | `0x12` | `GraphDescriptor` | `u32` nodes (`1_024..=16_386`), `u64` payload bytes, 16B offline binding (covers the Header `graph_epoch`), 16B checksum |
@@ -216,10 +214,6 @@ encodings return `Corruption`.
 
 Key structural invariants on serving values:
 
-- **Derived synopsis metadata**: non-Tree-Key synopsis mappings are derived
-  deterministically from `IndexConfig` on construct/decode. Both `IndexConfig`
-  validation and `IndexManifest` construction enforce the same `32,947`-byte
-  worst-case encoded `PartitionSynopsis` ceiling.
 - **Deduplicated value bodies & advisory `parent_hint`**: `VectorRecord`,
   `LeafEntry`, `ChildEntry`, `PartitionCentroid`, and Input Snapshot frames omit
   redundant vector dimension prefixes, field counts, and key-carried identities
@@ -243,14 +237,12 @@ Key structural invariants on serving values:
   membership. Foreground writes therefore never conflict on a leaf's count.
   Readers decode the composed value and fail closed if the count leaves the
   `u32` range that `PartitionHeader` exposes.
-- **Transient `Centroid` & level-1 `Synopsis` invariants**: `LogicalKey::Centroid`
+- **Transient `Centroid` invariant**: `LogicalKey::Centroid`
   is transient and exists **if and only if** `state == ReceivingSplit` (written
   at split exposure, deleted at split completion, never written by Bulk Build);
   steady-state routing centroids live solely in parent `ChildEntry` values.
-  A level-1 `Synopsis` exists if and only if the schema declares at least one
-  synopsis-tracked non-Tree-Key field (`SynopsisConfig::MinMax`, excluding
-  `SynopsisConfig::None` and Tree Key fields). Missing required keys or stray
-  centroids/synopses fail closed as `Corruption`.
+  Missing required centroids or stray centroids/retired subkind keys fail closed
+  as `Corruption`.
 - **Internal `PartitionHeader`, `child_digest`, and `ChildDelta` epoch log**:
   Internal (`level > 1`) headers increment `cache_epoch` by exactly `+1` per
   membership commit (never `+1` per child) and increment `child_edits` by
@@ -359,11 +351,11 @@ typed operations via `ReadLogicalTxn` and `WriteLogicalTxn` for:
 - validating/opening manifests (including zero-allocation `expected_active_manifest_bytes`
   `memcmp` on hot reads) and tree directory pages;
 - reserving persistent IDs;
-- reading records, locations, single-key headers, synopses, and entries (including
+- reading records, locations, single-key headers, and entries (including
   raw slab batched reads `batch_get_raw` / `batch_get_raw_records` and validated
   multi-range scans `batch_scan_raw_validated`);
-- atomically changing record membership with commutative `LeafCounter` adds,
-  their `MaintenanceHint` marks, and Synopsis expansion;
+- atomically changing record membership with commutative `LeafCounter` adds and
+  their `MaintenanceHint` marks;
 - installing and advancing split/merge states, `ChildDelta` epoch logs, and
   batched, exactly fenced stale `MaintenanceHint` cleanup;
 - single-partition decoupled graph publication and stale-graph deletion;

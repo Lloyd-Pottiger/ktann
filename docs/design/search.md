@@ -5,7 +5,7 @@ Entry codes and leaf encoding centers, budgeted Tree Key enumeration, bounded
 traversal, certified candidate selection, exact reranking, and cache
 correctness.
 
-Filter semantics, Tree Key range planning, and synopsis classification are
+Filter semantics, exact columnar evaluation, and Tree Key range planning are
 defined by [Filtering](filtering.md). Public defaults and caps live in
 [Public API](api.md#42-runtime-configuration) and
 [Search contract](api.md#5-search-contract).
@@ -175,11 +175,10 @@ filters specialize per tree. Enumeration finishes before partition traversal.
 
 ## 5. Filter integration
 
-[Filtering](filtering.md#5-partition-synopsis-classification) defines exact
-eligibility and conservative synopsis classification. Search uses `NoMatch` to
-prune leaves, skips per-entry evaluation on `AllMatch`, and admits only entries
-evaluating to SQL `TRUE` before rough RaBitQ scoring. All pruning and evaluation
-share the query snapshot.
+[Filtering](filtering.md#5-search-integration-and-resource-behavior) defines
+exact eligibility and columnar evaluation. Search admits only entries evaluating
+to SQL `TRUE` before rough RaBitQ scoring; all filtering and evaluation share
+the query snapshot.
 
 ## 6. Search algorithm
 
@@ -214,11 +213,11 @@ End-to-end search critical path (`src/runtime/search.rs` -> `src/search/plan.rs`
      earns deterministic integer concave credit
      `floor(1_024 * (m / denom)^(5/16))` via `u128::isqrt` (clamped to
      `[1, 1_024]`), where `denom = max(n, min_leaf_partition_entries, 1)`;
-     leaves with at least 95% match density (`m * 20 >= denom * 19`, including
-     `AllMatch` `Ready` leaves) earn full `1_024` credit so high-selectivity
+     leaves with at least 95% match density (`m * 20 >= denom * 19`) earn full
+     `1_024` credit so high-selectivity
      queries complete in Wave 1, while underfull leaves (such as 1-entry
      `ReceivingSplit` targets) remain damped by `min_leaf_partition_entries`.
-     `NoMatch` and zero-match `MayMatch` leaves consume visits and earn zero
+     Zero-match leaves consume visits and earn zero
      credit. Each visited leaf adds `1_024 - credit` to
      `wasted_credit_since_expand`, triggering per-tree anti-starvation upper
      expansion at `leaf_beam * 1_024`. Retained upper branches group by
@@ -231,7 +230,7 @@ End-to-end search critical path (`src/runtime/search.rs` -> `src/search/plan.rs`
      visits) and ceiling `PARTITION_METADATA_BATCH = 1_024` (or `leaf_beam`
      while unexpanded upper branches remain after partial matches so
      anti-starvation re-evaluates before draining one subtree), while `visit_beam`
-     sub-batches charge `AllMatch` leaves their exact credit and `MayMatch`
+     sub-batches charge unfiltered (`MatchAll`) trees full credit and filtered
      leaves the sub-batch-start observed credit-per-leaf (capped at
      `BODY_PREFETCH_BATCH = 256` leaves per wave, with `1_024` assumed on
      Wave 1) so cold body scans run in O(1) lockstep `batch_scan` waves
@@ -242,9 +241,9 @@ End-to-end search critical path (`src/runtime/search.rs` -> `src/search/plan.rs`
      children) only when HNSW leaves run dry before `leaf_beam` or
      anti-starvation fires. Corrupt persisted graphs always fail closed as
      `Corruption`.
-5. **Synopsis Pruning & Candidate Screening**: Prune `NoMatch` leaves (1 visit,
-   0 body reads/entries), decode/validate non-pruned leaf bodies, filter, and
-   score via `GlobalCandidatePool` (§6.3).
+5. **Candidate Screening**: Decode/validate visited leaf bodies, evaluate exact
+   columnar predicates, and score matching entries via `GlobalCandidatePool`
+   (§6.3).
 6. **Exact Reranking**: Load original vectors for the `<= M` global candidates
    via leaf record cache hits + batched `LogicalKey::Record` reads and compute
    exact `f64` distances (§6.3).
@@ -269,29 +268,18 @@ audits belong to `Index::verify`.
 Traversal batches snapshot metadata reads via `ReadLogicalTxn::batch_get_raw`
 (zero intermediate key/value allocations) for up to `PARTITION_METADATA_BATCH = 1_024`
 non-root partitions (`BatchKind::Beam`), coalescing leaves and non-root internals
-together. For filtered leaf visits on schemas with synopsis-tracked fields:
+into a single round trip:
 
 - A leaf proven by its referencing edge reads only its `LeafCounter`: its
   structure never affects a visit, and one point read per leaf in the dense
   counter family keeps metadata reads as cheap as a single-key header. Roots,
   whose level is unknown before reading, read the `(Header, LeafCounter)` pair
   in the same batch; entries proven internal read `Header` only.
-- Before `batch_get_raw`, traversal probes `PartitionCache::has_synopsis_batch`;
-  warm leaves omit `Synopsis` from round #1 and validate by epoch via
-  `peek_synopsis_batch`, while cold leaves also fetch their `Synopsis` in
-  the same batch.
-- Cold synopses decode via `PartitionSynopsis::decode_raw` and batch-install into
-  `PartitionCache` when caching is enabled.
-- Stale synopsis misses and filtered level-1 roots (resolved after round-#1
-  Headers) coalesce into at most one follow-up `batch_get_raw` per wave.
-  `ReceivingSplit` leaves prune and cache like `Ready` leaves: drain batches and
-  foreground writes both expand the target `Synopsis` and advance its epoch.
 
-Zero-synopsis schemas perform zero synopsis reads. During multi-tree fan-out,
-guaranteed-funded roots (`BatchKind::Roots`) batch root Headers in round #1,
-inspecting inline `DrainingSplit { left, right }` targets directly from the root
-`Header` with zero follow-up state RTT, and coalesce `Ready` root body scans
-while preserving deterministic visit order.
+During multi-tree fan-out, guaranteed-funded roots (`BatchKind::Roots`) batch
+root Headers in round #1, inspecting inline `DrainingSplit { left, right }`
+targets directly from the root `Header` with zero follow-up state RTT, and
+coalesce `Ready` root body scans while preserving deterministic visit order.
 
 Cache body misses load via unified `scan_bodies_lockstep`: up to
 `BODY_PREFETCH_BATCH = 256` misses per wave (soft byte cap
@@ -392,22 +380,21 @@ deterministic selection.
 `Runtime` owns a 16-way cache-line-aligned sharded S3-FIFO `PartitionCache`
 (`NUM_SHARDS = 16`) sharing one global `total_bytes: AtomicU64` capacity budget
 and per-queue byte counters (zero disables all caching), with XXH3-64 intrusive
-buckets, `u64` ghost digests reserved for `Leaf`/`Synopsis`, and a lock-free
+buckets, `u64` ghost digests reserved for `Leaf`, and a lock-free
 two-generation Bloom doorkeeper for `Record` admission:
 
 | `PartitionKind` | `level` label | Cached payload | Epoch validation / scope |
 | --- | --- | --- | --- |
 | `Leaf` | `"leaf"` | Columnar SoA `LeafBody` (packed IDs, decoded `LeafCenter`, sign codes and factor columns in 16-entry FastScan blocks, columnar `LeafColumns`), read in one range from the `LeafCenter` key through every Leaf Entry | Validated against the snapshot `LeafCounter` `cache_epoch`; body counts verified before install |
 | `Internal` / `InternalGraph` | `"internal"` | Shared `Arc<InternalBody>` (child keys, centroids, optional dispersions) or `InternalGraphBody` (`Arc<InternalBody>` anchor + `Arc<Graph>` with embedded `base_keys` + lightweight catch-up overlay) | Validated against snapshot `(Header::cache_epoch, Header::graph_epoch, Header::child_digest)`; supports O(delta) `ChildDelta` catch-up from the stale body a lookup returns and sharing across `Internal -> InternalGraph` upgrades and maintenance ([ADR 0023](../adr/0023-committed-internal-routing-cache.md), [ADR 0029](../adr/0029-asynchronous-local-graph-maintenance.md)) |
-| `Synopsis` | `"synopsis"` | Decoded `PartitionSynopsis` | Leaves keyed by their snapshot `LeafCounter` `cache_epoch`; never synthesized from `LeafBody` |
 | `Record` | `"record"` | Validated `Arc<[f32]>` canonical vector (`dim` floats; no payload/fields) | Keyed by `(index_id, tree_key, pk, record_id)` + the leaf's `LeafCounter` `cache_epoch` |
 
 Entries are immutable and never pinned. Eviction strictly prioritizes
-`Record` -> `Leaf`/`Synopsis` (`Small`/`Main`) -> `Internal`, skipping empty
+`Record` -> `Leaf` (`Small`/`Main`) -> `Internal`, skipping empty
 lower tiers directly via per-queue counters (accounting for protected batch
 bytes so full-`Internal` installs never scan empty non-internal queues).
 `Record` entries use only residual capacity remaining after
-`Internal`/`Leaf`/`Synopsis`, bypass shard read locks when zero records are
+`Internal`/`Leaf`, bypass shard read locks when zero records are
 resident, and require a second doorkeeper touch once capacity is full so 1-hit
 rerank churn never displaces leaves or triggers 16-shard write-lock storms.
 Sparse shard arenas compact once live occupancy falls below 50%. Lookups take
@@ -491,13 +478,13 @@ partition visits.
   unscreenable markers, FastScan bit-sum and block-bound kernel parity, bound coverage across metrics
   and extreme magnitudes, malformed inputs, ADR 0031
   routing bit-determinism, and exact `f64` rerank distances.
-- Predicate tests verify NNF evaluation and synopsis truth sets against a SQL
+- Predicate tests verify NNF and columnar evaluation against a SQL
   three-valued oracle.
 - Deterministic tests verify DNF planning, traversal ordering, filtered
   `EffectiveLeaves` wave floor/anti-starvation, lazy HNSW->Exact fallback, all
   exhaustion flags, and intermediate topology traversal.
-- Cache tests prove snapshot-epoch validation across `leaf`, `internal`,
-  `synopsis`, and leaf `record` levels, invalidation across upserts and
+- Cache tests prove snapshot-epoch validation across `leaf`, `internal`, and
+  leaf `record` levels, invalidation across upserts and
   deletes, cold-vs-warm parity, and fail-closed corruption handling.
 - Benchmarks measure recall, latency, and budget usage on public and synthetic
   datasets without claiming an unsupported SLA.

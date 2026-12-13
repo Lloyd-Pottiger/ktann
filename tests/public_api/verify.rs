@@ -14,8 +14,8 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use ktann::api::{
     CompareOp, DataType, ErrorKind, FieldId, FieldSchema, Index, IndexConfig, Metric, Mutation,
-    OperationOptions, PartitionKey, Predicate, Record, RuntimeConfig, SearchRequest,
-    SynopsisConfig, Value, VerifyIssueKind, VerifyOptions, VerifyReport,
+    OperationOptions, PartitionKey, Predicate, Record, RuntimeConfig, SearchRequest, Value,
+    VerifyIssueKind, VerifyOptions, VerifyReport,
 };
 use ktann::maintenance::merge;
 use ktann::maintenance::split::{self, Advance};
@@ -24,8 +24,8 @@ use ktann::storage::backend::{Backend, ReadOps, ScanLimits, WriteTxn};
 use ktann::storage::keys::{self, LogicalKey, TreeKey};
 use ktann::storage::values::{
     ChildEntry, IndexIdAllocator, IndexManifest, LeafCounter, LeafEntry, OpaquePayload,
-    PartitionHeader, PartitionState, PartitionSynopsis, PartitionTransition, PersistentValue,
-    RecordLocation, ValueCodec,
+    PartitionHeader, PartitionState, PartitionTransition, PersistentValue, RecordLocation,
+    ValueCodec,
 };
 use ktann::storage::{ReadLogicalTxn, WriteLogicalTxn};
 use tokio_util::sync::CancellationToken;
@@ -42,7 +42,7 @@ fn tree_key(bucket: i64) -> TreeKey {
 }
 
 /// A one-dimensional L2 index: `bucket` is the Tree Key field and `score` a
-/// nullable non-key field for projection and synopsis coverage.
+/// nullable non-key field for projection coverage.
 fn config() -> IndexConfig {
     config_with(1, None)
 }
@@ -222,13 +222,13 @@ async fn healthy_index_verifies_complete_and_writes_nothing() {
     assert_eq!(report.objects.vector_records, 6);
     assert_eq!(report.objects.record_locations, 6);
     assert_eq!(report.objects.entries, 6);
-    // Three root leaves, each with a Header, a Leaf Counter, a Synopsis, and a
-    // LeafCenter (transition state is inline).
-    assert_eq!(report.objects.partitions, 12);
+    // Three root leaves, each with a Header, a Leaf Counter, and a LeafCenter
+    // (transition state is inline).
+    assert_eq!(report.objects.partitions, 9);
     // The allocator, the Manifest, six Record/Location pairs, three Tree
-    // Manifests, twelve partition bodies, six Leaf Entries, and the three
+    // Manifests, nine partition bodies, six Leaf Entries, and the three
     // Maintenance Hints the inserts marked (not yet confirmed by a sweep).
-    assert_eq!(report.objects.total, 38);
+    assert_eq!(report.objects.total, 35);
     assert_eq!(report.topology.trees, 3);
     assert_eq!(report.topology.partitions, 3);
     assert_eq!(report.topology.max_level, Some(1));
@@ -815,38 +815,10 @@ async fn duplicate_incoming_child_reference_is_membership() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn stale_synopsis_is_not_conservative() {
-    let (backend, runtime, index, manifest) = two_record_setup().await;
-    // Overwrite the leaf's Synopsis with the canonical empty one: it no
-    // longer covers the entries the audit recomputes.
-    typed_put(
-        &backend,
-        &manifest,
-        LogicalKey::Synopsis {
-            index: index.logical_index_id(),
-            tree_key: tree_key(1),
-            partition: pk(1),
-        },
-        PersistentValue::PartitionSynopsis(PartitionSynopsis::empty(&manifest)),
-    )
-    .await;
-    let report = index
-        .verify(VerifyOptions::default())
-        .await
-        .expect("verify");
-    assert_eq!(
-        kinds(&report),
-        vec![VerifyIssueKind::SynopsisNotConservative]
-    );
-    assert_eq!(report.issues[0].partition_key, pk(1));
-    runtime.shutdown().await.expect("shutdown");
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn edited_leaf_projection_is_record_projection_mismatch() {
     let (backend, runtime, index, manifest) = two_record_setup().await;
-    // Rewrite r0's Leaf Entry with a different non-key field. The new value
-    // stays inside the stored Synopsis, so only the projection check fires.
+    // Rewrite r0's Leaf Entry with a different non-key field so only the
+    // projection check fires.
     let original = read_leaf_entry(&backend, &manifest, 1, pk(1), rid(0)).await;
     typed_put(
         &backend,
@@ -899,9 +871,9 @@ async fn allocator_below_index_is_count_mismatch() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn object_and_memory_limits_truncate() {
-    // The two-record index owns exactly fourteen logical objects: the
+    // The two-record index owns exactly thirteen logical objects: the
     // allocator, the Manifest, two Record/Location pairs, one Tree Manifest,
-    // four partition bodies (Header, Leaf Counter, Synopsis, and LeafCenter),
+    // three partition bodies (Header, Leaf Counter, and LeafCenter),
     // two Leaf Entries, and the root's not-yet-confirmed Maintenance Hint.
     let (_backend, runtime, index, _manifest) = two_record_setup().await;
 
@@ -909,23 +881,23 @@ async fn object_and_memory_limits_truncate() {
     let exact = index
         .verify(
             VerifyOptions::default()
-                .with_object_limit(14)
-                .expect("valid limit"),
-        )
-        .await
-        .expect("verify");
-    assert!(exact.complete);
-    assert_eq!(exact.objects.total, 14);
-    let truncated = index
-        .verify(
-            VerifyOptions::default()
                 .with_object_limit(13)
                 .expect("valid limit"),
         )
         .await
         .expect("verify");
+    assert!(exact.complete);
+    assert_eq!(exact.objects.total, 13);
+    let truncated = index
+        .verify(
+            VerifyOptions::default()
+                .with_object_limit(12)
+                .expect("valid limit"),
+        )
+        .await
+        .expect("verify");
     assert!(!truncated.complete);
-    assert_eq!(truncated.objects.total, 13);
+    assert_eq!(truncated.objects.total, 12);
 
     // A tiny memory limit cannot hold the first scan page.
     let truncated = index
@@ -1225,7 +1197,7 @@ async fn leaf_counter_and_receiving_split_invariants_are_verified() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn empty_and_tree_key_only_schemas_omit_synopses_and_reject_stray_synopsis_keys() {
+async fn schemas_omit_synopses_and_reject_retired_synopsis_subkind_keys() {
     use ktann::storage::backend::{ReadOps, ScanLimits};
 
     for (name, cfg, tk_types, tk, fields, tk_predicate) in [
@@ -1264,15 +1236,13 @@ async fn empty_and_tree_key_only_schemas_omit_synopses_and_reject_stray_synopsis
             }),
         ),
         (
-            "all-synopsis-none",
+            "with-leaf-fields",
             IndexConfig::new(1, Metric::L2)
                 .unwrap()
                 .without_local_graph()
                 .with_fields(vec![
                     FieldSchema::new("tenant", DataType::I64).unwrap(),
-                    FieldSchema::new("label", DataType::String)
-                        .unwrap()
-                        .with_synopsis(SynopsisConfig::None),
+                    FieldSchema::new("label", DataType::String).unwrap(),
                 ])
                 .unwrap()
                 .with_tree_key_fields(vec![FieldId(0)])
@@ -1304,7 +1274,6 @@ async fn empty_and_tree_key_only_schemas_omit_synopses_and_reject_stray_synopsis
         insert_all(&index, records).await;
 
         let manifest = crate::support::read_manifest(&backend, index.logical_index_id()).await;
-        assert!(!manifest.has_synopsis(), "{name}");
         let retry = RetryPolicy::for_fixup(&RuntimeConfig::default());
         for _ in 0..16 {
             let outcome = split::advance(&backend, &manifest, &tk, pk(1), &retry)
@@ -1380,8 +1349,8 @@ async fn empty_and_tree_key_only_schemas_omit_synopses_and_reject_stray_synopsis
             assert_eq!(filtered.hits.len(), expected_remaining, "{name}");
         }
 
-        // Zero Synopsis KV keys exist anywhere in the index after
-        // insert, split, drain, upsert, delete, merge, and search.
+        // Every persisted key decodes cleanly after insert, split, drain,
+        // upsert, delete, merge, and search.
         let mut raw = backend.begin_read().await.expect("read");
         let page = raw
             .scan(
@@ -1394,11 +1363,7 @@ async fn empty_and_tree_key_only_schemas_omit_synopses_and_reject_stray_synopsis
             .await
             .expect("scan index");
         for item in page.items() {
-            let decoded = keys::decode_key(&tk_types, item.key()).expect("canonical key");
-            assert!(
-                !matches!(decoded, LogicalKey::Synopsis { .. }),
-                "{name}: unexpected synopsis key {decoded:?}"
-            );
+            let _ = keys::decode_key(&tk_types, item.key()).expect("canonical key");
         }
         drop(raw);
 
@@ -1411,49 +1376,44 @@ async fn empty_and_tree_key_only_schemas_omit_synopses_and_reject_stray_synopsis
             "{name}: {clean:?}"
         );
 
-        // Injecting a stray Synopsis key on the surviving leaf must fail closed in verify.
-        let stray_leaf = pk(3);
-        for stray_key in [keys::synopsis_key(
-            index.logical_index_id(),
-            &tk,
-            stray_leaf,
-        )] {
-            raw_put(
-                &backend,
-                stray_key.clone(),
-                Bytes::from_static(b"\x0b\x00\x00"),
-            )
-            .await;
-            let report = index
-                .verify(VerifyOptions::default())
-                .await
-                .expect("verify stray synopsis");
-            assert!(
-                !report.issues.is_empty(),
-                "{name}: stray synopsis key must fail closed in verify"
-            );
-            assert!(
-                kinds(&report).contains(&VerifyIssueKind::InvalidEncoding),
-                "{name}: expected InvalidEncoding for stray synopsis, got {:?}",
-                report.issues
-            );
-            raw_delete(&backend, stray_key).await;
-        }
+        // Injecting a retired partition subkind 0x02 (former Synopsis) key on
+        // the surviving leaf must fail closed as InvalidEncoding in verify.
+        let mut stray_key = keys::header_key(index.logical_index_id(), &tk, pk(3));
+        *stray_key.last_mut().expect("subkind byte") = 0x02;
+        raw_put(
+            &backend,
+            stray_key.clone(),
+            Bytes::from_static(b"\x0b\x00\x00"),
+        )
+        .await;
+        let report = index
+            .verify(VerifyOptions::default())
+            .await
+            .expect("verify retired subkind");
+        assert!(
+            !report.issues.is_empty(),
+            "{name}: retired synopsis subkind key must fail closed in verify"
+        );
+        assert!(
+            kinds(&report).contains(&VerifyIssueKind::InvalidEncoding),
+            "{name}: expected InvalidEncoding for retired synopsis subkind, got {:?}",
+            report.issues
+        );
+        raw_delete(&backend, stray_key).await;
         runtime.shutdown().await.expect("shutdown");
     }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn mixed_synopsis_none_and_minmax_searches_and_verifies_clean() {
+async fn nullable_and_non_nullable_leaf_fields_search_and_verify_clean() {
     let cfg = IndexConfig::new(1, Metric::L2)
         .expect("config")
         .without_local_graph()
         .with_fields(vec![
             FieldSchema::new("bucket", DataType::I64).expect("field"),
-            FieldSchema::new("unindexed", DataType::String)
+            FieldSchema::new("label", DataType::String)
                 .expect("field")
-                .nullable()
-                .with_synopsis(SynopsisConfig::None),
+                .nullable(),
             FieldSchema::new("score", DataType::I64).expect("field"),
         ])
         .expect("fields")

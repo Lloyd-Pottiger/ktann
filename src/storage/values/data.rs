@@ -91,7 +91,7 @@ pub(crate) const fn canonical_f64(value: f64) -> f64 {
 }
 
 /// Borrowed validated canonical non-NULL scalar shared across wire encoding,
-/// synopsis comparisons, and memcomparable Tree Key codecs.
+/// predicate evaluation, and memcomparable Tree Key codecs.
 #[derive(Clone, Copy)]
 pub(crate) enum TypedScalarRef<'a> {
     Bool(bool),
@@ -229,23 +229,6 @@ pub(super) fn validate_fields<B: AsRef<[u8]>>(
 ) -> Result<()> {
     for field in schema {
         let _ = decode_field_scalar(decoder, field.data_type(), field.is_nullable())?;
-    }
-    Ok(())
-}
-
-/// Decodes schema-directed typed fields into `out`, reusing its allocation and
-/// sharing the single canonical [`decode_field_scalar`] wire decoder.
-pub(super) fn decode_fields_into<B: AsRef<[u8]>>(
-    decoder: &mut Decoder<B>,
-    schema: &[FieldSchema],
-    out: &mut Vec<Value>,
-) -> Result<()> {
-    out.clear();
-    for field in schema {
-        out.push(
-            decode_field_scalar(decoder, field.data_type(), field.is_nullable())?
-                .map_or(Value::Null, TypedScalarRef::to_value),
-        );
     }
     Ok(())
 }

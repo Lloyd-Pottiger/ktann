@@ -71,7 +71,7 @@ pub mod keys {
         leaf_center_key, leaf_counter_key, leaf_counter_range, leaf_entry_key, location_key,
         maintenance_hint_bucket, maintenance_hint_bucket_range, maintenance_hint_key,
         maintenance_hint_range, manifest_key, name_directory_key, partition_range, payload_key,
-        record_key, synopsis_key, tree_manifest_key, tree_manifest_range,
+        record_key, tree_manifest_key, tree_manifest_range,
     };
 
     #[cfg(not(feature = "test-support"))]

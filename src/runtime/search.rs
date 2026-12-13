@@ -152,8 +152,8 @@ impl PreparedSearch {
 /// `retry` without repeating request preparation.
 ///
 /// Every stage — Manifest validation, Tree Key enumeration, traversal with
-/// synopsis pruning and candidate selection, and exact Vector Record loading
-/// and reranking — reads from the same snapshot within each attempt.
+/// exact leaf filtering and candidate selection, and exact Vector Record
+/// loading and reranking — reads from the same snapshot within each attempt.
 /// Cancellation and deadline are checked between stages and before retries; a
 /// search never commits, so a cancelled or expired operation is simply an
 /// error.

@@ -8,7 +8,7 @@ use bytes::Bytes;
 use ktann::api::{
     CompareOp, DataType, Error, ErrorKind, FieldId, FieldSchema, IndexConfig, IndexName, Metric,
     Mutation, PayloadProjection, Predicate, Record, RuntimeConfig, SearchBudgets, SearchOptions,
-    SearchRequest, SynopsisConfig, Value, VerifyOptions, validate_mutations,
+    SearchRequest, Value, VerifyOptions, validate_mutations,
 };
 
 fn assert_invalid<T>(result: ktann::api::Result<T>) {
@@ -66,14 +66,14 @@ fn immutable_configuration_enforces_schema_contract() -> ktann::api::Result<()> 
         .with_fields(vec![FieldSchema::new("tenant", DataType::I64)?])?;
     tree_keys_first.validate()?;
 
-    let non_tree_key_synopses = IndexConfig::new(4, Metric::L2)?
+    let non_tree_key_fields = IndexConfig::new(4, Metric::L2)?
         .with_fields(vec![
             FieldSchema::new("tenant", DataType::I64)?,
-            FieldSchema::new("score", DataType::I64)?.with_synopsis(SynopsisConfig::MinMax),
-            FieldSchema::new("note", DataType::String)?.with_synopsis(SynopsisConfig::None),
+            FieldSchema::new("score", DataType::I64)?,
+            FieldSchema::new("note", DataType::String)?,
         ])?
         .with_tree_key_fields(vec![FieldId(0)])?;
-    non_tree_key_synopses.validate()?;
+    non_tree_key_fields.validate()?;
     Ok(())
 }
 

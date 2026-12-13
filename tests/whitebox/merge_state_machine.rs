@@ -31,7 +31,7 @@ use crate::support::topology_probe::{
     config, drive_merge_to_completion, drive_split_to_completion, edge_of, header_of, hint_of,
     leaf_entry_of, leaf_member_ids, location_of, make_runtime, put_entries, reachable_leaves,
     record, retry, rid, scan_child_entries, scan_leaf_entries, seed_records, stage_drained_branch,
-    state_of, synopsis_of,
+    state_of,
 };
 use crate::support::{CommitFault, MemoryBackend, TestConfig, audit, read_manifest};
 
@@ -137,9 +137,9 @@ async fn finish_merge(
     ));
 }
 
-/// MemoryBackend whose `max_mutations = 31` fits exactly eight leaf merge moves
-/// across two distinct targets with a Synopsis (`1 source Header + 2 * 3 target
-/// keys + 8 * 3 entry moves = 31`; nine entries need `34`).
+/// MemoryBackend whose `max_mutations = 29` fits exactly eight leaf merge moves
+/// across two distinct targets (`1 source Leaf Counter + 2 * 2 target keys +
+/// 8 * 3 entry moves = 29`; nine entries need `32`).
 fn backend_with_eight_entry_merge_budget() -> MemoryBackend {
     MemoryBackend::with_test_config(TestConfig::new(
         HardLimits {
@@ -147,7 +147,7 @@ fn backend_with_eight_entry_merge_budget() -> MemoryBackend {
             max_value_bytes: 100_000,
         },
         AdmissionBudget {
-            max_mutations: 31,
+            max_mutations: 29,
             max_mutation_bytes: 1 << 20,
             mutation_key_overhead_bytes: 0,
         },
@@ -487,7 +487,7 @@ async fn drain_moves_bounded_batches_to_per_entry_reselected_targets() {
     } = begin_middle_leaf_merge(&backend).await;
 
     // Snapshot the source entries and target authorities before draining to
-    // prove verbatim RaBitQ copies and exact count/epoch/synopsis updates.
+    // prove verbatim field copies and exact count/epoch updates.
     let before: BTreeMap<Bytes, LeafEntry> = scan_leaf_entries(&backend, &manifest, &key, source)
         .await
         .into_iter()
@@ -497,14 +497,8 @@ async fn drain_moves_bounded_batches_to_per_entry_reselected_targets() {
         let header = header_of(&backend, &manifest, &key, target)
             .await
             .expect("target header");
-        let synopsis = synopsis_of(&backend, &manifest, &key, target)
-            .await
-            .expect("target synopsis");
-        target_before.insert(target, (header, synopsis));
+        target_before.insert(target, header);
     }
-    let source_synopsis = synopsis_of(&backend, &manifest, &key, source)
-        .await
-        .expect("source synopsis");
 
     // The first bounded batch moves the eight smallest entries; the second
     // moves the remaining four.
@@ -517,11 +511,6 @@ async fn drain_moves_bounded_batches_to_per_entry_reselected_targets() {
             moved: 8,
             remaining: 4
         }
-    );
-    // The source Synopsis does not shrink while draining (ADR 0008).
-    assert_eq!(
-        synopsis_of(&backend, &manifest, &key, source).await,
-        Some(source_synopsis.clone())
     );
     assert_searchable_and_audited(&backend, &manifest, &key, &records).await;
 
@@ -552,10 +541,6 @@ async fn drain_moves_bounded_batches_to_per_entry_reselected_targets() {
             remaining: 0
         }
     );
-    assert_eq!(
-        synopsis_of(&backend, &manifest, &key, source).await,
-        Some(source_synopsis)
-    );
 
     // Different entries moved to different targets, each to its nearest
     // Ready target by the canonical rule.
@@ -570,11 +555,10 @@ async fn drain_moves_bounded_batches_to_per_entry_reselected_targets() {
     }
     assert_eq!(used.len(), 2, "both Ready targets received entries");
 
-    // Each target's exact count, cache epoch, synopsis, and verbatim Leaf Entry
-    // fields reflect exactly the entries it received.
+    // Each target's exact count, cache epoch, and verbatim Leaf Entry fields
+    // reflect exactly the entries it received.
     for (target, _) in targets {
-        let (header_before, synopsis_before) =
-            target_before.get(&target).expect("snapshotted target");
+        let header_before = target_before.get(&target).expect("snapshotted target");
         let mut entries = Vec::new();
         for (id, x) in &kept {
             if expected_target(*x, &targets) == target {
@@ -602,15 +586,6 @@ async fn drain_moves_bounded_batches_to_per_entry_reselected_targets() {
             header.cache_epoch(),
             header_before.cache_epoch() + entries.len() as u64,
             "one epoch bump per moved entry"
-        );
-        let mut expected = synopsis_before.clone();
-        for entry in &entries {
-            expected.expand(&manifest, entry.fields()).expect("expand");
-        }
-        assert_eq!(
-            synopsis_of(&backend, &manifest, &key, target).await,
-            Some(expected),
-            "target synopsis is exactly the moved entries' expansion"
         );
     }
 
@@ -763,7 +738,7 @@ async fn an_internal_merge_moves_child_entries_and_removes_the_source() {
     assert_searchable_and_audited(&backend, &manifest, &key, &records).await;
 
     // The drain moves the one Child Entry to the other Ready level-2
-    // internal — no Record Location, Vector Record, or Synopsis work.
+    // internal — no Record Location or Vector Record work.
     let step = merge::drain_batch(&backend, &manifest, &key, source, &retry())
         .await
         .expect("drain");
@@ -899,20 +874,19 @@ async fn completion_removes_exactly_the_source_prefix_with_range_clear() {
             completed,
             topology::FinalizeMergeOutcome::Finalized { .. }
         ));
-        // Exactly the source's four fixed metadata keys — Header, Leaf
-        // Counter, Synopsis, and LeafCenter — plus its incoming Child Entry and
-        // retired MaintenanceHint are removed (-6), while the parent records
-        // one `ChildDelta` epoch entry for the removed child (+1) => net -5 keys.
+        // Exactly the source's three fixed metadata keys — Header, Leaf
+        // Counter, and LeafCenter — plus its incoming Child Entry and retired
+        // MaintenanceHint are removed (-5), while the parent records one
+        // `ChildDelta` epoch entry for the removed child (+1) => net -4 keys.
         assert_eq!(
             backend.db_key_count(),
-            keys_before - 5,
+            keys_before - 4,
             "source prefix, incoming edge, and hint are removed while parent appends one ChildDelta"
         );
         assert_eq!(edge_of(&backend, &manifest, &key, pk(1), pk(2)).await, None);
         assert_eq!(header_of(&backend, &manifest, &key, pk(2)).await, None);
         assert_eq!(state_of(&backend, &manifest, &key, pk(2)).await, None);
         assert_eq!(centroid_of(&backend, &manifest, &key, pk(2)).await, None);
-        assert_eq!(synopsis_of(&backend, &manifest, &key, pk(2)).await, None);
         // The target's authority values are untouched.
         let target_header = header_of(&backend, &manifest, &key, pk(3))
             .await
@@ -2012,12 +1986,11 @@ async fn steps_on_a_dropped_index_report_the_lifecycle_error() {
     runtime.shutdown().await.expect("shutdown");
 }
 
-/// Dynamic actual-byte batching avoids worst-case String-synopsis batch
-/// collapse: a 24-entry merge under a multi-String schema and a 1 MiB budget
-/// drains all 24 short entries in one transaction rather than collapsing to
-/// 1–2 entries.
+/// Dynamic actual-byte batching avoids worst-case String batch collapse: a
+/// 24-entry merge under a multi-String schema and a 1 MiB budget drains all 24
+/// short entries in one transaction rather than collapsing to 1–2 entries.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn string_synopsis_merge_drains_short_entries_without_batch_collapse() {
+async fn string_field_merge_drains_short_entries_without_batch_collapse() {
     let backend = MemoryBackend::with_test_config(TestConfig::new(
         HardLimits {
             max_key_bytes: 1_024,
@@ -2081,11 +2054,10 @@ async fn string_synopsis_merge_drains_short_entries_without_batch_collapse() {
     );
     start_merge(&backend, &manifest, &key, pk(2)).await;
 
-    // Charging one target synopsis and the actual short LeafEntry bytes drains
-    // all 24 entries in one step.
+    // Charging the actual short LeafEntry bytes drains all 24 entries in one step.
     let step = merge::drain_batch(&backend, &manifest, &key, pk(2), &retry())
         .await
-        .expect("single-batch string-synopsis merge drain");
+        .expect("single-batch string-field merge drain");
     assert_eq!(
         step,
         merge::DrainStep::Drained {

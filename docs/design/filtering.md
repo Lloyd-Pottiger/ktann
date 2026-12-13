@@ -1,13 +1,13 @@
-# Filter Predicates, Tree Key Planning, and Partition Synopses
+# Filter Predicates and Tree Key Planning
 
-This module owns Filter Predicate semantics, conservative Tree Key range
-planning, and Partition Synopsis classification. It describes the implemented
-contract, not a proposed extension.
+This module owns Filter Predicate semantics, exact columnar evaluation, and
+conservative Tree Key range planning. It describes the implemented contract,
+not a proposed extension.
 
 [Public API](api.md#3-schema-and-predicates) owns caller-visible types and
 validation limits. [Search](search.md) owns snapshot acquisition, budgeted tree
 enumeration, traversal, candidate selection, and exact reranking.
-[Storage](storage.md) owns field and synopsis encodings;
+[Storage](storage.md) owns field encodings;
 [Maintenance](maintenance.md) owns atomic membership changes.
 
 ## 1. Goals and invariants
@@ -17,14 +17,15 @@ selection. Its invariants are:
 
 1. Every returned hit makes the complete Filter Predicate TRUE. FALSE and
    UNKNOWN never qualify.
-2. Tree Key planning and synopsis pruning are conservative: neither may exclude
-   a record that could make the predicate TRUE within the admitted search work.
+2. Tree Key planning is conservative: it may never exclude a record that could
+   make the predicate TRUE within the admitted search work.
 3. Leaf Entry filter fields agree with the authoritative Vector Record. A
    mutation changes both projections atomically.
-4. Predicate evaluation and pruning use the same typed comparison and NULL
-   semantics, including arbitrary nesting of `Not`.
-5. One search evaluates routing, synopses, and entries from the same backend
-   snapshot. Malformed persisted values fail closed as `Corruption`.
+4. Predicate compilation, Tree Key planning, and columnar evaluation use the
+   same typed comparison and NULL semantics, including arbitrary nesting of
+   `Not`.
+5. One search evaluates routing and leaf entries from the same backend snapshot.
+   Malformed persisted values fail closed as `Corruption`.
 6. Predicate compilation, range expansion, and tree enumeration are bounded.
 
 Filtering does not guarantee global filtered top-k, a minimum hit count, or a
@@ -56,9 +57,9 @@ three-valued Negation Normal Form (NNF: pushing `Not` down via De Morgan's laws,
 operator inversion, `NOT(In(nonempty)) = NotIn`, `NOT(In([])) = TRUE`, and
 `NOT(IsNull) = IsNotNull`), constant-folds into `Unsatisfiable`, `MatchAll`, or
 a residual `Expr(CompiledPredicate)`, decomposes top-level `And` into
-pure-Tree-Key, mixed, and pure-leaf conjuncts, and compiles atomic terms into
-monomorphic typed predicates bound to dense non-Tree-Key `LeafColumns` ordinals
-and `SynopsisSlot`s with sorted deduplicated membership sets.
+pure-Tree-Key, mixed, and pure-leaf conjuncts, and compiles atomic terms into monomorphic typed
+predicates bound to dense non-Tree-Key `LeafColumns` ordinals with sorted
+deduplicated membership sets.
 
 An `Unsatisfiable` filter returns an empty `SearchOutcome` with zero storage
 reads. Invalid caller expressions return `InvalidArgument`; stored field/type
@@ -113,54 +114,21 @@ remains) with zero per-tree AST cloning. Only genuinely mixed expressions
 specialize per tree via `CompiledFilter::specialize_for_tree` (sharing
 immutable `Arc` subtrees and membership sets), producing
 `TreePredicates::PerTree`: trees folding to `Unsatisfiable` are skipped, trees
-folding to `MatchAll` skip all leaf `Synopsis` reads and per-entry evaluation,
-and residual `Expr` trees evaluate only non-Tree-Key terms.
+folding to `MatchAll` skip per-entry evaluation, and residual `Expr` trees
+evaluate only non-Tree-Key terms.
 
 Tree enumeration finishes before partition traversal under the shared Tree Key
 budget, preserving deterministic budget accounting and bounded materialization.
 
-## 5. Partition Synopsis classification
+## 5. Search integration and resource behavior
 
-`PartitionSynopsis` tracks only **synopsis-tracked** non-Tree-Key fields
-(`SynopsisConfig::MinMax`, excluding `SynopsisConfig::None` and Tree Key
-fields) in ascending schema order; Tree Key fields are folded away per tree
-before leaf traversal. Indexes with zero synopsis-tracked non-Tree-Key fields
-persist no `Synopsis` keys and incur zero synopsis reads, writes, or locks; stray
-synopsis keys on such an index fail closed as `Corruption`.
-
-- `SynopsisConfig::None` omits the field from persisted `PartitionSynopsis`
-  rows while keeping its exact value in `LeafEntry` for exact
-  filtering. Terms referencing a `None` field bind to
-  `SynopsisSlot::Unindexed { nullable }` and contribute conservative truth sets
-  without pruning.
-- `SynopsisConfig::MinMax` (the default) holds conservative non-NULL extrema and
-  NULL/non-NULL presence flags.
-
-The compiler propagates sets of possible SQL truth values (`TRUE`, `FALSE`,
-`UNKNOWN`) through the expression: `NoMatch` when `TRUE` is impossible,
-`AllMatch` when `TRUE` is the sole possibility, and `MayMatch` otherwise. `Not`
-complements each possible truth value so arbitrary negation over NULLs stays
-sound. An empty partition is `NoMatch`.
-
-Read-path `PartitionSynopsis::decode_raw` validates wire framing, nullability,
-and canonical extrema order fail-closed; offline `Index::verify` audits exact
-lower-bound recomputation from all Leaf Entries.
-
-Insertion expands extrema and presence flags; deletion and replacement never
-shrink source summaries. New split targets start from empty synopses that drain
-batches and foreground writes both expand. Because summaries only grow outside
-topology transitions, a writer protects a `Synopsis` only when it expands it: a
-projection the snapshot already covers stays covered under any concurrent
-commit.
-
-## 6. Search integration and resource behavior
-
-Search uses `NoMatch` to prune leaves, skips per-entry evaluation on `AllMatch`,
-and evaluates `MayMatch` entries against decoded columnar `LeafColumns` (`Bool`,
-`I64`, `F64`, `String` with lazy null bitmaps) via monomorphic typed predicates
-with zero per-entry `Value` allocation. Filtering cannot hide malformed data in
-a loaded leaf body: decoding and validation remain required even for entries
-rejected by the predicate.
+Search evaluates each non-`MatchAll` tree's residual `CompiledPredicate` against
+decoded columnar `LeafColumns` (`Bool`, `I64`, `F64`, `String` with lazy null
+bitmaps) in 64-entry bitmask chunks via monomorphic typed predicates with zero
+per-entry `Value` allocation. Per-leaf synopses are intentionally omitted
+([ADR 0005](../adr/0005-strong-leaf-prefilter.md)); filtering cannot hide
+malformed data in a loaded leaf body, so decoding and validation remain required
+even for entries rejected by the predicate.
 
 There is no separate Leaf Entry scan budget; admitted partition sizes determine
 scan work. Selective predicates accumulate concave effective-leaf credit and
@@ -169,18 +137,16 @@ may visit additional partitions within the Search Budget
 loads original vectors as defined in
 [Search](search.md#63-candidate-selection).
 
-## 7. Implementation and validation
+## 6. Implementation and validation
 
 | Contract | Implementation and evidence |
 | --- | --- |
 | Typed values, schema binding, and input limits | [`Predicate::validate` and `Value`](../../src/api/schema.rs), request validation in [`SearchRequest`](../../src/api/search.rs) |
 | Exact three-valued evaluation, NNF folding, and per-tree specialization | [`CompiledFilter` and `CompiledPredicate`](../../src/search/predicate.rs), with independent truth-oracle properties |
 | Conservative Tree Key ranges and bounded fallback | [`search::plan`](../../src/search/plan.rs) and its planning tests |
-| NULL, `Not`, and sound synopsis classification | [`search::predicate` tests](../../src/search/predicate.rs), including `null_truth_sets_and_not_produce_safe_classifications` |
-| Persisted synopsis representation | [`storage::values::synopsis`](../../src/storage/values/synopsis.rs) and storage codec tests |
 | End-to-end filtering and tree selection | [`filtering.kddt`](../../tests/datadriven/filtering.kddt), [`search.kddt`](../../tests/datadriven/search.kddt), and [`fanout.kddt`](../../tests/datadriven/fanout.kddt), executed by [`tests/e2e/main.rs`](../../tests/e2e/main.rs) |
 
 Validation covers empty expressions, NULLs, type boundaries, nested negation,
-range widening, stale summaries, and malformed stored fields. The rationale is
-recorded in [ADR 0004](../adr/0004-sharded-kmeans-forest.md) and
+range widening, and malformed stored fields. The rationale is recorded in
+[ADR 0004](../adr/0004-sharded-kmeans-forest.md) and
 [ADR 0005](../adr/0005-strong-leaf-prefilter.md).

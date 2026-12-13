@@ -1,38 +1,34 @@
-//! Tree Manifest, topology, exact-count, transition-reference, transient
-//! Centroid, and Synopsis checks.
+//! Tree Manifest, topology, exact-count, transition-reference, and transient
+//! Centroid checks.
 //!
 //! Partition bodies sort by Tree Key, Partition Key, then subkind — Header,
-//! Leaf Counter (leaves only), Synopsis, Centroid (transient `ReceivingSplit`
-//! only), Leaf Entries, Child Entries — so the ordered scan accumulates at most
-//! one partition and one tree at a time. Closing a partition checks its
-//! authoritative Header, Leaf Counter presence (`iff level == 1`), transient
-//! `Centroid` presence (`iff state == ReceivingSplit`), exact entry count, and
-//! — for a leaf — the conservative Synopsis recomputed streaming from its Leaf
-//! Entries. Closing a tree checks the
-//! allocator high-water mark, the unique incoming Child Entry of every
-//! non-root partition (a root being split owns its two targets without edges),
-//! transient `Centroid` agreement with parent `ChildEntry.model()`, legal
-//! transition references, and root-down reachability.
+//! Leaf Counter (leaves only), LeafCenter (leaves only), Leaf Entries, Child
+//! Entries, Centroid (transient `ReceivingSplit` only) — so the ordered scan
+//! accumulates at most one partition and one tree at a time. Closing a
+//! partition checks its authoritative Header, Leaf Counter presence (`iff
+//! level == 1`), transient `Centroid` presence (`iff state == ReceivingSplit`),
+//! and exact entry count. Closing a tree checks the allocator high-water mark,
+//! the unique incoming Child Entry of every non-root partition (a root being
+//! split owns its two targets without edges), transient `Centroid` agreement
+//! with parent `ChildEntry.model()`, legal transition references, and
+//! root-down reachability.
 //!
-//! The invariants mirror the writer contract: only leaves carry a Synopsis
-//! (an internal root's obsolete Synopsis is deleted at promotion), only
-//! `ReceivingSplit` targets carry `LogicalKey::Centroid`, and every
-//! `DrainingSplit` target is published and must exist.
+//! The invariants mirror the writer contract: only `ReceivingSplit` targets
+//! carry `LogicalKey::Centroid`, and every `DrainingSplit` target is published
+//! and must exist.
 
-use std::cmp::Ordering;
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 
 use bytes::Bytes;
 use xxhash_rust::xxh3::Xxh3;
 
-use crate::api::{PartitionKey, VerifyIssueKind, typed_order};
+use crate::api::{PartitionKey, VerifyIssueKind};
 use crate::search::rabitq::LeafCenter;
 use crate::storage::keys::TreeKey;
 use crate::storage::values::{
-    CHILD_DELTA_WINDOW, ChildEntry, FieldSynopsis, IndexManifest, LeafCounter, LeafEntry,
-    PartitionCentroid, PartitionState, PartitionSynopsis, PartitionTransition, StoredHeader,
-    TreeManifest, child_entry_digest_from_raw,
+    CHILD_DELTA_WINDOW, ChildEntry, LeafCounter, PartitionCentroid, PartitionState,
+    PartitionTransition, StoredHeader, TreeManifest, child_entry_digest_from_raw,
 };
 
 use super::Context;
@@ -46,7 +42,6 @@ pub(super) struct LeafEntryItem<'a> {
     pub(super) tree_key: &'a TreeKey,
     pub(super) partition: PartitionKey,
     pub(super) id: &'a Bytes,
-    pub(super) entry: &'a LeafEntry,
     /// The canonical scanned bytes, fingerprinted for the projection check.
     pub(super) raw_value: &'a Bytes,
 }
@@ -61,10 +56,6 @@ struct PartitionFacts {
     centroid_fingerprint: Option<[u8; 16]>,
     /// The decoded `LeafCenter`, present iff the partition is a leaf.
     center: Option<LeafCenter>,
-    /// The stored Synopsis, retained for the leaf conservatism check.
-    synopsis: Option<PartitionSynopsis>,
-    /// The conservative lower bound expanded per scanned Leaf Entry.
-    recomputed: PartitionSynopsis,
     leaf_entries: u64,
     child_entries: u64,
     /// Commutative homomorphic wrapping sum over scanned `ChildEntry` payloads.
@@ -79,15 +70,13 @@ struct PartitionFacts {
 }
 
 impl PartitionFacts {
-    fn new(partition: PartitionKey, manifest: &IndexManifest, synopsis_estimate: u64) -> Self {
+    fn new(partition: PartitionKey) -> Self {
         Self {
             partition,
             header: None,
             counter: None,
             centroid_fingerprint: None,
             center: None,
-            synopsis: None,
-            recomputed: PartitionSynopsis::empty(manifest),
             leaf_entries: 0,
             child_entries: 0,
             child_digest_sum: 0,
@@ -95,7 +84,7 @@ impl PartitionFacts {
             child_delta_first: None,
             child_delta_last: None,
             child_delta_noncontiguous: false,
-            charged: (size_of::<PartitionFacts>() as u64).saturating_add(synopsis_estimate),
+            charged: size_of::<PartitionFacts>() as u64,
         }
     }
 }
@@ -121,8 +110,6 @@ struct TreeWalk {
     /// The recorded Child Entry edges as `(parent, child, centroid_fingerprint)`.
     edges: Vec<(PartitionKey, PartitionKey, [u8; 16])>,
     current: Option<PartitionFacts>,
-    /// The resident estimate of one in-memory Partition Synopsis.
-    synopsis_estimate: u64,
     /// The bytes this walk charges the memory limit.
     charged: u64,
 }
@@ -133,17 +120,13 @@ pub(super) struct TopologyLedger {
     /// order; partition bodies sort after the whole directory.
     trees: BTreeMap<TreeKey, TreeManifest>,
     walk: Option<TreeWalk>,
-    /// The resident estimate of one in-memory Partition Synopsis, computed
-    /// once from the fixed Manifest.
-    synopsis_estimate: u64,
 }
 
 impl TopologyLedger {
-    pub(super) fn new(manifest: &IndexManifest) -> Self {
+    pub(super) fn new() -> Self {
         Self {
             trees: BTreeMap::new(),
             walk: None,
-            synopsis_estimate: synopsis_estimate(manifest),
         }
     }
 
@@ -189,26 +172,6 @@ impl TopologyLedger {
         }
     }
 
-    /// Notes one decoded partition Synopsis.
-    pub(super) fn absorb_synopsis(
-        &mut self,
-        cx: &mut Context<'_>,
-        tree_key: &TreeKey,
-        partition: PartitionKey,
-        synopsis: PartitionSynopsis,
-    ) {
-        self.open_partition(cx, tree_key, partition);
-        let estimate = self.synopsis_estimate;
-        cx.charge_memory(estimate);
-        if cx.truncated() {
-            return;
-        }
-        if let Some(facts) = self.current_facts() {
-            facts.charged = facts.charged.saturating_add(estimate);
-            facts.synopsis = Some(synopsis);
-        }
-    }
-
     /// Notes one decoded transient partition centroid and records its canonical
     /// fingerprint so `close_partition` and `check_tree` can enforce
     /// `ReceivingSplit`-only existence and parent `ChildEntry` agreement.
@@ -239,8 +202,8 @@ impl TopologyLedger {
         }
     }
 
-    /// Notes one decoded Leaf Entry: counts it, expands the recomputed
-    /// Synopsis lower bound, and joins it against the record ledger.
+    /// Notes one decoded Leaf Entry: counts it and joins it against the record
+    /// ledger.
     pub(super) fn absorb_leaf_entry(
         &mut self,
         cx: &mut Context<'_>,
@@ -257,20 +220,6 @@ impl TopologyLedger {
             if facts.header.is_some_and(|header| header.level() != 1) {
                 cx.issue(
                     VerifyIssueKind::Membership,
-                    Some(tree_key),
-                    Some(partition),
-                    Some(id.clone()),
-                );
-            } else if cx.manifest.has_synopsis()
-                && facts
-                    .recomputed
-                    .expand(cx.manifest, item.entry.fields())
-                    .is_err()
-            {
-                // A decoded entry re-validates against the schema; reaching
-                // this arm means the decoded state disagreed with itself.
-                cx.issue(
-                    VerifyIssueKind::InvalidEncoding,
                     Some(tree_key),
                     Some(partition),
                     Some(id.clone()),
@@ -387,8 +336,7 @@ impl TopologyLedger {
             if manifest.is_some() {
                 cx.release_memory(tree_manifest_bytes(tree_key));
             }
-            let estimate = self.synopsis_estimate;
-            self.walk = Some(TreeWalk::new(tree_key.clone(), manifest, estimate, cx));
+            self.walk = Some(TreeWalk::new(tree_key.clone(), manifest, cx));
         }
         if let Some(walk) = self.walk.as_mut() {
             walk.open_partition(cx, partition);
@@ -408,12 +356,7 @@ impl TopologyLedger {
 }
 
 impl TreeWalk {
-    fn new(
-        tree_key: TreeKey,
-        manifest: Option<TreeManifest>,
-        synopsis_estimate: u64,
-        cx: &mut Context<'_>,
-    ) -> Self {
+    fn new(tree_key: TreeKey, manifest: Option<TreeManifest>, cx: &mut Context<'_>) -> Self {
         let charged = size_of::<TreeWalk>() as u64 + tree_key.as_bytes().len() as u64;
         cx.charge_memory(charged);
         Self {
@@ -422,7 +365,6 @@ impl TreeWalk {
             partitions: BTreeMap::new(),
             edges: Vec::new(),
             current: None,
-            synopsis_estimate,
             charged,
         }
     }
@@ -438,7 +380,7 @@ impl TreeWalk {
             return;
         }
         self.close_partition(cx);
-        let facts = PartitionFacts::new(partition, cx.manifest, self.synopsis_estimate);
+        let facts = PartitionFacts::new(partition);
         cx.charge_memory(facts.charged);
         if cx.truncated() {
             return;
@@ -447,8 +389,8 @@ impl TreeWalk {
     }
 
     /// Closes the open partition: checks its authoritative Header, transient
-    /// `Centroid` rule (`iff ReceivingSplit`), exact entry count, and Synopsis
-    /// rules, then retains its summary for the tree-level checks.
+    /// `Centroid` rule (`iff ReceivingSplit`), and exact entry count, then
+    /// retains its summary for the tree-level checks.
     fn close_partition(&mut self, cx: &mut Context<'_>) {
         let Some(facts) = self.current.take() else {
             return;
@@ -517,8 +459,6 @@ impl TreeWalk {
                     None,
                 );
             }
-            let has_synopsis = cx.manifest.has_synopsis();
-
             if header.level() == 1 {
                 if facts.leaf_entries != u64::from(header.entry_count()) {
                     cx.issue(
@@ -529,37 +469,6 @@ impl TreeWalk {
                     );
                 }
 
-                if has_synopsis {
-                    match &facts.synopsis {
-                        // A leaf requires its Synopsis when non-Tree-Key fields exist.
-                        None => {
-                            cx.issue(
-                                VerifyIssueKind::Reachability,
-                                Some(&self.tree_key),
-                                Some(partition),
-                                None,
-                            );
-                        }
-                        Some(stored) => {
-                            if !conservative(stored, &facts.recomputed, cx.manifest) {
-                                cx.issue(
-                                    VerifyIssueKind::SynopsisNotConservative,
-                                    Some(&self.tree_key),
-                                    Some(partition),
-                                    None,
-                                );
-                            }
-                        }
-                    }
-                } else if facts.synopsis.is_some() {
-                    // Stray Synopsis on an index with zero non-Tree-Key fields.
-                    cx.issue(
-                        VerifyIssueKind::Reachability,
-                        Some(&self.tree_key),
-                        Some(partition),
-                        None,
-                    );
-                }
                 if facts.child_delta_count > 0 {
                     // Leaves never carry `ChildDelta` keys.
                     cx.issue(
@@ -605,15 +514,6 @@ impl TreeWalk {
                 if !deltas_valid {
                     cx.issue(
                         VerifyIssueKind::Membership,
-                        Some(&self.tree_key),
-                        Some(partition),
-                        None,
-                    );
-                }
-                if facts.synopsis.is_some() {
-                    // An internal partition holds a Synopsis.
-                    cx.issue(
-                        VerifyIssueKind::Reachability,
                         Some(&self.tree_key),
                         Some(partition),
                         None,
@@ -926,54 +826,6 @@ fn centroid_fingerprint(model: &PartitionCentroid) -> [u8; 16] {
         .code_ref()
         .for_each_wire_chunk(|chunk| hash.update(chunk));
     hash.digest128().to_le_bytes()
-}
-
-/// Whether the stored leaf Synopsis covers the synopsis rebuilt from the
-/// scanned Leaf Entries: stored NULL flag and extrema must be a superset,
-/// because synopses only ever expand.
-fn conservative(
-    stored: &PartitionSynopsis,
-    recomputed: &PartitionSynopsis,
-    manifest: &IndexManifest,
-) -> bool {
-    if !stored.has_shape_for(manifest) || !recomputed.has_shape_for(manifest) {
-        return false;
-    }
-    for (stored, recomputed) in stored.fields().iter().zip(recomputed.fields()) {
-        if recomputed.has_null() && !stored.has_null() {
-            return false;
-        }
-        if let Some(minimum) = recomputed.minimum() {
-            let covered = stored.minimum().is_some_and(|stored_minimum| {
-                typed_order(&stored_minimum, &minimum)
-                    .is_some_and(|order| order != Ordering::Greater)
-            });
-            if !covered {
-                return false;
-            }
-        }
-        if let Some(maximum) = recomputed.maximum() {
-            let covered = stored.maximum().is_some_and(|stored_maximum| {
-                typed_order(&stored_maximum, &maximum).is_some_and(|order| order != Ordering::Less)
-            });
-            if !covered {
-                return false;
-            }
-        }
-    }
-    true
-}
-
-/// The resident estimate of one in-memory Partition Synopsis: zero when the
-/// index has no synopsis-tracked fields, otherwise the fixed struct plus one
-/// field struct per tracked field.
-fn synopsis_estimate(manifest: &IndexManifest) -> u64 {
-    if !manifest.has_synopsis() {
-        return 0;
-    }
-    let fields = manifest.synopsis_field_indices().len() as u64;
-    (size_of::<PartitionSynopsis>() as u64)
-        .saturating_add(fields.saturating_mul(size_of::<FieldSynopsis>() as u64))
 }
 
 /// The resident estimate of one Tree Manifest map entry.

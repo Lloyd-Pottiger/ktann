@@ -353,7 +353,6 @@ pub(crate) const fn cache_level(kind: PartitionKind) -> &'static str {
     match kind {
         PartitionKind::Leaf => "leaf",
         PartitionKind::Internal => "internal",
-        PartitionKind::Synopsis => "synopsis",
         PartitionKind::Record => "record",
     }
 }
@@ -451,13 +450,12 @@ define_label_enum! {
 }
 
 /// Every verification issue kind in canonical ordinal order.
-pub(crate) const ALL_VERIFY_ISSUES: [VerifyIssueKind; 6] = [
+pub(crate) const ALL_VERIFY_ISSUES: [VerifyIssueKind; 5] = [
     VerifyIssueKind::InvalidEncoding,
     VerifyIssueKind::Reachability,
     VerifyIssueKind::Membership,
     VerifyIssueKind::CountMismatch,
     VerifyIssueKind::RecordProjectionMismatch,
-    VerifyIssueKind::SynopsisNotConservative,
 ];
 
 /// Returns the dense ordinal of one verification issue kind in
@@ -469,7 +467,6 @@ pub(crate) const fn verify_issue_index(kind: VerifyIssueKind) -> usize {
         VerifyIssueKind::Membership => 2,
         VerifyIssueKind::CountMismatch => 3,
         VerifyIssueKind::RecordProjectionMismatch => 4,
-        VerifyIssueKind::SynopsisNotConservative => 5,
     }
 }
 
@@ -483,7 +480,6 @@ pub(crate) const fn verify_issue(kind: VerifyIssueKind) -> &'static str {
         VerifyIssueKind::Membership => "membership",
         VerifyIssueKind::CountMismatch => "count_mismatch",
         VerifyIssueKind::RecordProjectionMismatch => "record_projection_mismatch",
-        VerifyIssueKind::SynopsisNotConservative => "synopsis_not_conservative",
     }
 }
 

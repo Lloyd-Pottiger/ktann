@@ -9,8 +9,8 @@ use ktann::storage::backend::{AdmissionBudget, Backend, HardLimits, ScanLimits, 
 use ktann::storage::keys::{self, LogicalKey, TreeKey};
 use ktann::storage::values::{
     IndexIdAllocator, IndexLifecycle, IndexManifest, IndexNameEntry, LeafEntry, PartitionCentroid,
-    PartitionHeader, PartitionSynopsis, PartitionTransition, PersistentValue, StoredHeader,
-    TreeManifest, ValueCodec, ValueKind, VectorRecord,
+    PartitionHeader, PartitionTransition, PersistentValue, StoredHeader, TreeManifest, ValueCodec,
+    ValueKind, VectorRecord,
 };
 use ktann::storage::{
     LogicalRange, MutationBuilder, ReadLogicalTxn, TransactionSize, WriteLogicalTxn,
@@ -36,7 +36,7 @@ fn manifest() -> IndexManifest {
     .expect("valid manifest")
 }
 
-fn manifest_with_synopsis() -> IndexManifest {
+fn manifest_with_filter_field() -> IndexManifest {
     let config = IndexConfig::new(1, Metric::L2)
         .expect("valid config")
         .with_fields(vec![
@@ -146,7 +146,7 @@ async fn namespace_manifest_and_name_directory_operations_are_typed() {
 #[tokio::test]
 async fn partition_scans_decode_mixed_families_and_page_without_read_ahead() {
     let backend = MemoryBackend::new();
-    let manifest = manifest_with_synopsis();
+    let manifest = manifest_with_filter_field();
     let tree_key = tree_key();
     let partition = pk(1);
     let mut txn = index_write_txn(&backend, &manifest).await;
@@ -187,16 +187,6 @@ async fn partition_scans_decode_mixed_families_and_page_without_read_ahead() {
             PersistentValue::PartitionCentroid(PartitionCentroid::new(&[0.0_f32]).unwrap()),
         )
         .expect("queue centroid");
-    mutations
-        .put(
-            LogicalKey::Synopsis {
-                index: id(7),
-                tree_key: tree_key.clone(),
-                partition,
-            },
-            PersistentValue::PartitionSynopsis(PartitionSynopsis::empty(&manifest)),
-        )
-        .expect("queue synopsis");
     for (entry_key, value) in crate::support::builders::header_entries(
         id(7),
         &tree_key,
@@ -246,7 +236,6 @@ async fn partition_scans_decode_mixed_families_and_page_without_read_ahead() {
         kinds,
         vec![
             ValueKind::PartitionHeader,
-            ValueKind::PartitionSynopsis,
             ValueKind::LeafEntry,
             ValueKind::LeafEntry,
             ValueKind::PartitionCentroid,

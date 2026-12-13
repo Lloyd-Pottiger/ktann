@@ -40,7 +40,7 @@
 //!   LSM levels.
 //! - `0x03` `TreeManifest`: ends with the canonical Tree Key.
 //! - `0x04` `Partition`: canonical Tree Key, big-endian Partition Key, subkind
-//!   byte (`Header`, `Synopsis`, `LeafCenter`, `LeafEntry`, `ChildEntry`,
+//!   byte (`Header`, `LeafCenter`, `LeafEntry`, `ChildEntry`,
 //!   `GraphDescriptor`, `GraphChunk`, `Centroid`, `ChildDelta`),
 //!   and — only for `LeafEntry`, `ChildEntry`, `GraphChunk`, and `ChildDelta`
 //!   — a terminal Record ID, child Partition Key, chunk ordinal, or cache
@@ -110,7 +110,6 @@ const RECORD_LOCATION: u8 = 0x01;
 const RECORD_PAYLOAD: u8 = 0x02;
 
 const SUB_HEADER: u8 = 0x00;
-const SUB_SYNOPSIS: u8 = 0x02;
 // `LeafCenter` sorts directly before `LeafEntry` so one range read returns
 // a leaf's center followed by its entries.
 const SUB_LEAF_CENTER: u8 = 0x03;
@@ -172,15 +171,6 @@ pub enum LogicalKey {
     },
     /// A partition Header.
     Header {
-        /// The owning Logical Index ID.
-        index: LogicalIndexId,
-        /// The canonical Tree Key.
-        tree_key: TreeKey,
-        /// The Partition Key.
-        partition: PartitionKey,
-    },
-    /// A partition Synopsis.
-    Synopsis {
         /// The owning Logical Index ID.
         index: LogicalIndexId,
         /// The canonical Tree Key.
@@ -292,7 +282,6 @@ impl LogicalKey {
             | Self::Payload { index, .. }
             | Self::TreeManifest { index, .. }
             | Self::Header { index, .. }
-            | Self::Synopsis { index, .. }
             | Self::LeafCounter { index, .. }
             | Self::Centroid { index, .. }
             | Self::LeafCenter { index, .. }
@@ -310,7 +299,6 @@ impl LogicalKey {
         match self {
             Self::TreeManifest { tree_key, .. }
             | Self::Header { tree_key, .. }
-            | Self::Synopsis { tree_key, .. }
             | Self::LeafCounter { tree_key, .. }
             | Self::Centroid { tree_key, .. }
             | Self::LeafCenter { tree_key, .. }
@@ -362,14 +350,6 @@ impl fmt::Debug for LogicalKey {
                 index, partition, ..
             } => formatter
                 .debug_struct("Header")
-                .field("index", index)
-                .field("tree_key", &"[REDACTED]")
-                .field("partition", partition)
-                .finish(),
-            Self::Synopsis {
-                index, partition, ..
-            } => formatter
-                .debug_struct("Synopsis")
                 .field("index", index)
                 .field("tree_key", &"[REDACTED]")
                 .field("partition", partition)
@@ -736,12 +716,6 @@ pub fn header_key(index: LogicalIndexId, tree_key: &TreeKey, partition: Partitio
     partition_subkind_key(index, tree_key, partition, SUB_HEADER)
 }
 
-/// The partition Synopsis key.
-#[must_use]
-pub fn synopsis_key(index: LogicalIndexId, tree_key: &TreeKey, partition: PartitionKey) -> Vec<u8> {
-    partition_subkind_key(index, tree_key, partition, SUB_SYNOPSIS)
-}
-
 /// The leaf counter key `[ index prefix ][ 0x02 ][ tree key ][ partition key ]`.
 #[must_use]
 pub fn leaf_counter_key(
@@ -804,7 +778,6 @@ pub(crate) fn leaf_counter_precedes(counter: &[u8], key: &[u8]) -> bool {
 pub(crate) enum PartitionMetaKind {
     Header,
     LeafCounter,
-    Synopsis,
 }
 
 impl PartitionMetaKind {
@@ -814,7 +787,6 @@ impl PartitionMetaKind {
         match self {
             Self::Header => Some(SUB_HEADER),
             Self::LeafCounter => None,
-            Self::Synopsis => Some(SUB_SYNOPSIS),
         }
     }
 }
@@ -1130,11 +1102,6 @@ pub(crate) fn encode_key(key: &LogicalKey) -> Result<Vec<u8>> {
             tree_key,
             partition,
         } => Ok(header_key(*index, tree_key, *partition)),
-        LogicalKey::Synopsis {
-            index,
-            tree_key,
-            partition,
-        } => Ok(synopsis_key(*index, tree_key, *partition)),
         LogicalKey::LeafCounter {
             index,
             tree_key,
@@ -1300,11 +1267,6 @@ fn decode_partition_key(
 
     match subkind {
         SUB_HEADER if terminal.is_empty() => Ok(LogicalKey::Header {
-            index,
-            tree_key,
-            partition,
-        }),
-        SUB_SYNOPSIS if terminal.is_empty() => Ok(LogicalKey::Synopsis {
             index,
             tree_key,
             partition,

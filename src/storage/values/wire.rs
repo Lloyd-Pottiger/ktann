@@ -23,10 +23,6 @@ impl Encoder {
         Self { bytes: Vec::new() }
     }
 
-    pub(super) fn len(&self) -> usize {
-        self.bytes.len()
-    }
-
     pub(super) fn reserve(&mut self, additional: usize) {
         self.bytes.reserve(additional);
     }

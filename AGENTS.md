@@ -121,7 +121,7 @@ Production code uses no nightly features.
 - Preserve the exact-membership invariant: every committed Vector Record has
   exactly one Record Location and one corresponding Leaf Entry.
 - A Foreground Mutation atomically updates the record, location, leaf
-  membership, exact counts, and affected synopses. Never split this contract
+  membership, and exact counts. Never split this contract
   across best-effort writes or asynchronous repair.
 - Every committed split or merge state must remain searchable. Structure
   Maintenance may be delayed or lost from process-local queues; correctness
@@ -146,9 +146,8 @@ Production code uses no nightly features.
 - One search uses one consistent backend snapshot for manifest validation,
   Tree Key enumeration, traversal, filtering, record loads, and exact
   reranking.
-- Filter predicates are exact. Partition Synopses are conservative pruning
-  aids: `NoMatch` must prove impossibility and `AllMatch` must prove every
-  entry matches.
+- Filter predicates are exact; Tree Key range planning is conservative and may
+  never exclude a record that could satisfy the predicate.
 - Search is bounded and deterministic: stable traversal and tie-breaking
   order, every budget dimension accounted for, truncation exposed rather than
   claiming exact global top-k or guaranteed `k` results.
@@ -218,7 +217,7 @@ Coverage dimensions:
 - Mutation and maintenance: model/history tests and fault injection for exact
   membership, retries, unknown outcomes, crashes, and committed topology states.
 - Search: SQL three-valued-logic and brute-force numeric oracles for predicates,
-  synopsis pruning, and reranking; cover changed resource limits and truncation.
+  Tree Key planning, and reranking; cover changed resource limits and truncation.
 - Performance: reproducible recall, latency, contention, memory, and write
   amplification measurements, without freezing tunable implementation details.
 

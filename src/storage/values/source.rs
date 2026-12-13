@@ -157,7 +157,7 @@ pub(crate) fn split_serving_bytes(
 /// Encodes a record's non-Tree-Key fields for Bulk Build scratch rows.
 ///
 /// Scratch rows already carry the Record ID and Tree Key, so only the leaf projection that
-/// `LeafEntry` and `PartitionSynopsis` emission consume is stored: the `LeafEntry`-tagged
+/// `LeafEntry` emission consumes is stored: the `LeafEntry`-tagged
 /// canonical [`encode_fields`] body over the leaf field schemas. Callers skip this on schemas
 /// without non-Tree-Key fields.
 pub(crate) fn encode_leaf_row_fields(

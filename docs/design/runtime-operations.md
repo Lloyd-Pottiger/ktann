@@ -201,7 +201,7 @@ Metric names and span nesting are internal observability details, not public API
 `Index::verify` runs one bounded, strictly read-only audit over one `ReadTxn`
 snapshot (`src/runtime/verify/`). Following the ordered index keyspace, one
 streaming merge pass processes `RecordGroup` -> `TreeManifest` -> `Partition`
-subkeys (`Header`, `LeafCounter`, `Synopsis`, `Centroid`, `LeafEntry`,
+subkeys (`Header`, `LeafCounter`, `LeafCenter`, `Centroid`, `LeafEntry`,
 `ChildEntry`, `GraphDescriptor`, `GraphChunk`, `ChildDelta`)
 while charging every visited object, issue, and resident buffer/map byte against
 `VerifyOptions` limits ([Public API](api.md#73-verification)):
@@ -220,8 +220,6 @@ while charging every visited object, issue, and resident buffer/map byte against
 - exact 1-to-1 `VectorRecord`–`RecordLocation`–`LeafEntry` membership, `LeafEntry`
   non-Tree-Key fields + RaBitQ agreement, and `LogicalKey::LeafEntry` Tree Key
   agreement against `VectorRecord`;
-- conservative recomputed non-Tree-Key leaf synopses and absence of stray
-  `Synopsis` keys on zero-synopsis schemas;
 - absent leftover `BuildState` keys on `Active` indexes, valid canonical
   `MaintenanceHint` framing and
   `b""` values (tolerating stale advisory hints);
@@ -238,9 +236,8 @@ while charging every visited object, issue, and resident buffer/map byte against
   or on non-graph/leaf partitions.
 
 `VerifyReport` includes `complete`, coarse issue kinds (`InvalidEncoding`,
-`Reachability`, `Membership`, `CountMismatch`, `RecordProjectionMismatch`,
-`SynopsisNotConservative`) with safe identifiers, and snapshot-consistent
-topology/actionable counts. Exhausting object/issue/memory caps stops the audit
+`Reachability`, `Membership`, `CountMismatch`, `RecordProjectionMismatch`) with
+safe identifiers, and snapshot-consistent topology/actionable counts. Exhausting object/issue/memory caps stops the audit
 with `complete: false`; snapshot expiry, deadline, or cancellation returns an
 error with no cross-snapshot conclusion. Large FoundationDB audits run against
 an offline copy or instance able to retain the snapshot.
@@ -265,7 +262,7 @@ an offline copy or instance able to retain the snapshot.
 | Persistent bytes | golden vectors, malformed corpus, ordering and cross-process deterministic tests |
 | Exact membership | model-based transactional histories and crash injection |
 | Searchability | traversal tests at every split/merge state and queue-loss histories |
-| Predicate safety | SQL truth oracle and synopsis property tests |
+| Predicate safety | SQL truth oracle and Tree Key range planning property tests |
 | Numeric safety | 8-byte RaBitQ signed-code & `i8` query quantization properties, ADR 0031 routing bit-determinism, exact `f64` rerank oracle |
 | Bounded resources | boundary tests for every logical/backend budget and queue/permit cap |
 | Lifecycle | create/drop unknown-outcome histories, shutdown/future-drop races, redaction audits |

@@ -911,9 +911,9 @@ impl<T: ReadOps> ReadLogicalTxn<'_, T> {
         Ok(values)
     }
 
-    /// Reads raw partition-metadata values (`Header`, `LeafCounter`, or
-    /// `Synopsis`) in input order from this transaction's snapshot without
-    /// allocating `LogicalKey` or `PersistentValue` wrappers.
+    /// Reads raw partition-metadata values (`Header` or `LeafCounter`) in input
+    /// order from this transaction's snapshot without allocating `LogicalKey`
+    /// or `PersistentValue` wrappers.
     ///
     /// Dispatches 0 keys as a no-op, 1 key to point `get`, and 2+ keys packed
     /// into one contiguous `BytesMut` slab to `batch_get`.
@@ -2284,7 +2284,7 @@ mod tests {
 
         let before = Bytes::from(keys::header_key(id(1), &tree_key, pk(1)));
         let inside_a = Bytes::from(keys::header_key(id(1), &tree_key, pk(2)));
-        let inside_b = Bytes::from(keys::synopsis_key(id(1), &tree_key, pk(2)));
+        let inside_b = Bytes::from(keys::leaf_center_key(id(1), &tree_key, pk(2)));
         let after = Bytes::from(keys::header_key(id(1), &tree_key, pk(3)));
         for key in [&before, &inside_a, &inside_b, &after] {
             txn.read_cache
@@ -2600,7 +2600,7 @@ mod tests {
                 tree_key: tk1.clone(),
                 partition: pk(1),
             },
-            LogicalKey::Synopsis {
+            LogicalKey::LeafCenter {
                 index: id(1),
                 tree_key: tk1.clone(),
                 partition: pk(1),
@@ -2615,7 +2615,7 @@ mod tests {
                 tree_key: tk1.clone(),
                 partition: pk(3),
             },
-            LogicalKey::Synopsis {
+            LogicalKey::LeafCenter {
                 index: id(1),
                 tree_key: tk2.clone(),
                 partition: pk(2),

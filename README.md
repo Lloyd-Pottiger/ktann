@@ -60,8 +60,7 @@ updates, and search options. For initial datasets, see
   structure while keeping every committed state searchable.
 - **Search within the data that matters.** Combine vector similarity with typed
   metadata predicates using SQL `WHERE` semantics. Route directly to trees via
-  **Tree Keys**, prune leaves conservatively with **Partition Synopses**
-  (`MinMax` or opt-out `None`), and evaluate exact filters before
+  **Tree Keys** and evaluate exact filters over columnar **Leaf Entries** before
   candidate selection. Filtered traversal fills an effective-leaf beam per tree
   while unfiltered searches use level-scaled beam traversal.
 - **Combine partitioned storage with graph-accelerated routing.** Optional

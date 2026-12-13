@@ -45,7 +45,6 @@
 //! 08 PartitionCentroid  [u8; 8 + dim] i8 centroid code, f64 dispersion
 //! 09 ChildEntry         [u8; 8 + dim] i8 centroid code, f64 dispersion
 //! 0a LeafEntry          [TypedValue; leaf_fields], [u8; 20 + 8 * ceil(dim / 64)] sign code
-//! 0b PartitionSynopsis  sized16<FieldSynopsis>   (non-Tree-Key fields only)
 //! 0c LeafCenter         [u8; 8 + dim] absolute i8 RaBitQ encoding center
 //! 0d BuildState         sized<u8 source>, sized<u8 input_manifest>,
 //!                       u64 sample_items, u8 refinement_rounds,
@@ -66,21 +65,17 @@
 //! sign codes) are fixed by `IndexManifest` without repeating a length prefix
 //! or key-carried identity (`record_id`, `child`). A typed value uses tag `0=NULL`, `1=Bool`,
 //! `2=I64`, `3=F64`, or `4=String`; Bool has one canonical byte and String is
-//! `sized<u8>`. A Field Schema stores its `sized8<u8>` name, type, nullable
-//! byte, and synopsis tag (`0=MinMax`, `1=None`).
-//! A Leaf Entry omits declared Tree Key fields and stores only non-Tree-Key
+//! `sized<u8>`. A Field Schema stores its `sized8<u8>` name, type, and nullable
+//! byte. A Leaf Entry omits declared Tree Key fields and stores only non-Tree-Key
 //! typed values in ascending schema order without a count prefix (0 field bytes
-//! on pure-vector and Tree-Key-only indexes). A Field Synopsis stores canonical
-//! NULL/non-NULL flags and optional typed extrema for synopsis-tracked
-//! non-Tree-Key fields only; indexes with zero synopsis-tracked fields persist
-//! no `Synopsis` keys. A nested `i8` centroid code is an 8-byte little-endian header
+//! on pure-vector and Tree-Key-only indexes). A nested `i8` centroid code is an 8-byte little-endian header
 //! followed by `dim` contiguous `i8` codes in `[-127, 127]` (`-128` is
 //! rejected fail-closed); a Leaf Entry sign code is relative to its leaf's
 //! `LeafCenter`.
 
 use bytes::Bytes;
 
-use crate::api::{Error, ErrorKind, MAX_ENCODED_SYNOPSIS_BYTES, Result, Value};
+use crate::api::{Error, ErrorKind, Result, Value};
 
 use super::keys::{LogicalKey, TreeKey};
 
@@ -92,7 +87,6 @@ mod graph;
 mod manifest;
 mod record;
 pub(crate) mod source;
-mod synopsis;
 mod wire;
 #[doc(inline)]
 pub use authority::{
@@ -120,17 +114,11 @@ pub use graph::{
 pub use manifest::{IndexIdAllocator, IndexLifecycle, IndexManifest, IndexNameEntry};
 #[doc(inline)]
 pub use record::{OpaquePayload, RecordLocation, VectorRecord};
-pub(crate) use synopsis::FieldExtrema;
-#[doc(inline)]
-pub use synopsis::{FieldSynopsis, PartitionSynopsis};
 
 use wire::{Decoder, Encoder};
 
 /// The maximum encoded Opaque Payload size.
 pub const MAX_PAYLOAD_BYTES: usize = crate::api::MAX_PAYLOAD_BYTES;
-
-/// The maximum encoded Partition Synopsis size.
-pub const MAX_SYNOPSIS_BYTES: usize = MAX_ENCODED_SYNOPSIS_BYTES;
 
 /// Exact encoded byte length of a `LeafCounter` value.
 pub(crate) const LEAF_COUNTER_ENCODED_LEN: usize = authority::LEAF_COUNTER_ENCODED_LEN;
@@ -164,7 +152,6 @@ const TAG_PARTITION_HEADER: u8 = 0x07;
 const TAG_PARTITION_CENTROID: u8 = 0x08;
 const TAG_CHILD_ENTRY: u8 = 0x09;
 const TAG_LEAF_ENTRY: u8 = 0x0a;
-const TAG_PARTITION_SYNOPSIS: u8 = 0x0b;
 const TAG_LEAF_CENTER: u8 = 0x0c;
 const TAG_BUILD_STATE: u8 = 0x0d;
 const TAG_GRAPH_DESCRIPTOR: u8 = 0x12;
@@ -210,8 +197,6 @@ pub enum ValueKind {
     LeafEntry,
     /// A leaf's immutable encoding center.
     LeafCenter,
-    /// A Partition Synopsis.
-    PartitionSynopsis,
     /// An empty persistent Structure Maintenance hint marker.
     MaintenanceHint,
 }
@@ -236,7 +221,6 @@ impl ValueKind {
             Self::ChildDelta => Some(TAG_CHILD_DELTA),
             Self::LeafEntry => Some(TAG_LEAF_ENTRY),
             Self::LeafCenter => Some(TAG_LEAF_CENTER),
-            Self::PartitionSynopsis => Some(TAG_PARTITION_SYNOPSIS),
             // Maintenance hints encode as a 0-byte empty payload with no tag byte.
             Self::MaintenanceHint => None,
         }
@@ -281,8 +265,6 @@ pub enum PersistentValue {
     LeafEntry(LeafEntry),
     /// A leaf's immutable encoding center.
     LeafCenter(LeafCenterValue),
-    /// A Partition Synopsis.
-    PartitionSynopsis(PartitionSynopsis),
     /// An empty persistent Structure Maintenance hint marker (0-byte wire value).
     MaintenanceHint,
 }
@@ -309,7 +291,6 @@ impl PersistentValue {
             Self::ChildDelta(_) => ValueKind::ChildDelta,
             Self::LeafEntry(_) => ValueKind::LeafEntry,
             Self::LeafCenter(_) => ValueKind::LeafCenter,
-            Self::PartitionSynopsis(_) => ValueKind::PartitionSynopsis,
             Self::MaintenanceHint => ValueKind::MaintenanceHint,
         }
     }
@@ -339,7 +320,6 @@ expect_variant!(expect_leaf_counter, LeafCounter, LeafCounter);
 expect_variant!(expect_centroid, PartitionCentroid, PartitionCentroid);
 expect_variant!(expect_child_entry, ChildEntry, ChildEntry);
 expect_variant!(expect_graph_descriptor, GraphDescriptor, GraphDescriptor);
-expect_variant!(expect_synopsis, PartitionSynopsis, PartitionSynopsis);
 expect_variant!(expect_leaf_center, LeafCenter, LeafCenterValue);
 
 /// A canonical value codec, optionally bound to one supported Index Manifest.
@@ -433,9 +413,6 @@ impl<'a> ValueCodec<'a> {
             PersistentValue::LeafCenter(value) => {
                 entry::encode_leaf_center(&mut encoder, self.require_manifest()?, value)?;
             }
-            PersistentValue::PartitionSynopsis(value) => {
-                synopsis::encode_partition_synopsis(&mut encoder, self.require_manifest()?, value)?;
-            }
             PersistentValue::MaintenanceHint => {
                 unreachable!("MaintenanceHint returns early before constructing Encoder");
             }
@@ -520,9 +497,6 @@ impl<'a> ValueCodec<'a> {
             validate_key_identity(key, &value, self.manifest)?;
             return Ok(value);
         }
-        if expected == ValueKind::PartitionSynopsis && bytes.len() > MAX_SYNOPSIS_BYTES {
-            return Err(corrupt());
-        }
         let mut decoder = Decoder::framed(expected, bytes)?;
         let value = match expected {
             ValueKind::BuildState => {
@@ -585,9 +559,6 @@ impl<'a> ValueCodec<'a> {
                 &mut decoder,
                 self.require_manifest()?,
             )?),
-            ValueKind::PartitionSynopsis => PersistentValue::PartitionSynopsis(
-                synopsis::decode_partition_synopsis(&mut decoder, self.require_manifest()?)?,
-            ),
             ValueKind::MaintenanceHint => {
                 unreachable!("MaintenanceHint returns early before constructing Decoder");
             }
@@ -631,23 +602,6 @@ impl<'a> ValueCodec<'a> {
         let location = record::decode_record_location(&mut decoder, manifest)?;
         decoder.finish()?;
         Ok(location)
-    }
-
-    /// Decodes the non-Tree-Key typed fields of a canonical `LeafEntry` frame
-    /// into `out`, reusing its allocation while checking exact framing and
-    /// trailing RaBitQ byte length without decoding RaBitQ codes.
-    pub(crate) fn decode_leaf_fields_into(
-        self,
-        raw_leaf_entry: &[u8],
-        out: &mut Vec<crate::api::Value>,
-    ) -> Result<()> {
-        let manifest = self.require_manifest()?;
-        let mut decoder = Decoder::framed(ValueKind::LeafEntry, raw_leaf_entry)?;
-        data::decode_fields_into(&mut decoder, manifest.leaf_field_schemas(), out)?;
-        let rabitq_len = crate::search::rabitq::encoded_len(manifest.config().dimension())
-            .map_err(|_| corrupt())?;
-        let _ = decoder.take(rabitq_len)?;
-        decoder.finish()
     }
 
     /// Validates a canonical `VectorRecord` frame, vector byte length, trailing
@@ -773,7 +727,6 @@ const fn value_kind_for_key(key: &LogicalKey) -> ValueKind {
         LogicalKey::Payload { .. } => ValueKind::OpaquePayload,
         LogicalKey::TreeManifest { .. } => ValueKind::TreeManifest,
         LogicalKey::Header { .. } => ValueKind::PartitionHeader,
-        LogicalKey::Synopsis { .. } => ValueKind::PartitionSynopsis,
         LogicalKey::LeafCounter { .. } => ValueKind::LeafCounter,
         LogicalKey::Centroid { .. } => ValueKind::PartitionCentroid,
         LogicalKey::LeafEntry { .. } => ValueKind::LeafEntry,
@@ -925,24 +878,6 @@ mod tests {
         assert_eq!(
             codec
                 .validate_leaf_entry(bad_leaf.as_slice())
-                .unwrap_err()
-                .kind(),
-            ErrorKind::Corruption
-        );
-
-        let mut decoded_fields = Vec::new();
-        codec
-            .decode_leaf_fields_into(&encoded_leaf, &mut decoded_fields)
-            .unwrap();
-        assert_eq!(
-            decoded_fields,
-            vec![Value::Bool(false), Value::String("leaf".to_owned())]
-        );
-        let mut trailing_leaf = encoded_leaf.clone();
-        trailing_leaf.push(0);
-        assert_eq!(
-            codec
-                .decode_leaf_fields_into(&trailing_leaf, &mut decoded_fields)
                 .unwrap_err()
                 .kind(),
             ErrorKind::Corruption

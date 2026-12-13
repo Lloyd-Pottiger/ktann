@@ -90,20 +90,6 @@ impl<'a> TreePredicates<'a> {
         }
     }
 
-    /// Returns whether any surviving tree's residual predicate can prune via
-    /// persisted `PartitionSynopsis` metadata.
-    #[must_use]
-    pub(crate) fn uses_any_synopsis(&self) -> bool {
-        match self {
-            Self::None => false,
-            Self::Shared(predicate) => predicate.uses_synopsis(),
-            Self::PerTree(predicates) => predicates
-                .iter()
-                .flatten()
-                .any(CompiledPredicate::uses_synopsis),
-        }
-    }
-
     /// Returns the residual leaf predicate active for `tree`, if any.
     #[must_use]
     pub(crate) fn for_tree(&self, tree: u32) -> Option<&CompiledPredicate> {

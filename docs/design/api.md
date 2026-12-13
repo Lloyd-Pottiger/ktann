@@ -137,18 +137,12 @@ shared operation-control contract.
 ## 3. Schema and predicates
 
 The [filtering design](filtering.md) defines schema binding, three-valued
-evaluation, conservative planning, and synopsis invariants.
+evaluation, and conservative Tree Key planning invariants.
 
 ```rust
 pub struct FieldId(pub u16);
 pub enum Metric { L2, Cosine, InnerProduct }
 pub enum DataType { Bool, I64, F64, String }
-
-#[non_exhaustive]
-pub enum SynopsisConfig {
-    None,
-    MinMax,
-}
 
 #[non_exhaustive]
 pub enum Value { Null, Bool(bool), I64(i64), F64(f64), String(String) }
@@ -166,14 +160,9 @@ pub enum Predicate {
 ```
 
 `FieldSchema` has private fields and constructor/builders:
-`new(name, data_type)`, `nullable()`, and `with_synopsis(config)`. Its default is
-non-null `MinMax`. Non-Tree-Key fields configured with `MinMax` maintain a
-persisted leaf synopsis; `SynopsisConfig::None` opts a field out of synopsis
-persistence and pruning while keeping its value for exact evaluation. Schemas
-with zero synopsis-tracked non-Tree-Key fields omit persisted leaf synopses
-altogether. `IndexConfig` validation and `IndexManifest` construction enforce the
-same `32,947`-byte worst-case encoded `PartitionSynopsis` ceiling (16 `String`
-fields).
+`new(name, data_type)` and `nullable()`. Its default is non-null. Non-Tree-Key
+field values are persisted in each `LeafEntry` for exact evaluation during leaf
+scans.
 
 Configuration, option, status, and report structs across the public API —
 including Bulk Build types (`BulkBuildOptions`, `BulkWorkerOptions`,
@@ -245,9 +234,9 @@ resolves the physical-memory default lazily on first call to
 `RuntimeConfig::partition_cache_bytes()` (or `Runtime::new`, cached process-wide
 via `OnceLock`), computed as 25% of machine total physical memory so
 constructing default configs incurs no system probe. Each Runtime owns its
-budget and shares it across its Logical Indexes (covering partition bodies,
-persisted synopses, and leaf-validated `Arc<[f32]>` vectors); an
-explicit `with_partition_cache_bytes` value takes precedence, including zero
+budget and shares it across its Logical Indexes (covering partition bodies and
+leaf-validated `Arc<[f32]>` vectors); an explicit `with_partition_cache_bytes`
+value takes precedence, including zero
 (cache disabled).
 
 The runtime defaults and caps are:

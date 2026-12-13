@@ -2,14 +2,14 @@
 
 use crate::api::{
     DataType, ErrorKind, FieldId, FieldSchema, IndexConfig, IndexName, LogicalIndexId, Metric,
-    PartitionKey, SynopsisConfig, Value,
+    PartitionKey, Value,
 };
 use crate::storage::keys::{LogicalKey, TreeKey};
 use crate::storage::values::{
     ChildEntry, IndexIdAllocator, IndexLifecycle, IndexManifest, IndexNameEntry, LeafCounter,
     LeafCounterDelta, LeafEntry, OpaquePayload, PartitionCentroid, PartitionHeader,
-    PartitionSynopsis, PartitionTransition, PersistentValue, RecordLocation, StoredHeader,
-    TreeManifest, ValueCodec, VectorRecord,
+    PartitionTransition, PersistentValue, RecordLocation, StoredHeader, TreeManifest, ValueCodec,
+    VectorRecord,
 };
 use bytes::Bytes;
 
@@ -45,8 +45,7 @@ fn rich_manifest() -> IndexManifest {
     let tenant = FieldSchema::new("tenant", DataType::String).expect("valid field");
     let score = FieldSchema::new("score", DataType::F64)
         .expect("valid field")
-        .nullable()
-        .with_synopsis(SynopsisConfig::MinMax);
+        .nullable();
     let config = IndexConfig::new(2, Metric::Cosine)
         .expect("valid config")
         .with_fields(vec![tenant, score])
@@ -65,20 +64,6 @@ fn rich_manifest() -> IndexManifest {
 
 fn index_codec(manifest: &IndexManifest) -> ValueCodec<'_> {
     ValueCodec::for_index(manifest)
-}
-
-fn rich_synopsis(manifest: &IndexManifest) -> PartitionSynopsis {
-    let mut synopsis = PartitionSynopsis::empty(manifest);
-    // `tenant` is a Tree Key field and is omitted from leaf projections; only
-    // non-Tree-Key field `score` is passed to `expand`.
-    for fields in [
-        vec![Value::Null],
-        vec![Value::f64(1.0).expect("finite")],
-        vec![Value::f64(2.0).expect("finite")],
-    ] {
-        synopsis.expand(manifest, &fields).expect("expand synopsis");
-    }
-    synopsis
 }
 
 fn decode(
@@ -140,11 +125,6 @@ fn key_for_value(index: LogicalIndexId, value: &PersistentValue) -> LogicalKey {
             tree_key,
             partition: pk(1),
             id: Bytes::from_static(b"r"),
-        },
-        PersistentValue::PartitionSynopsis(_) => LogicalKey::Synopsis {
-            index,
-            tree_key,
-            partition: pk(1),
         },
         PersistentValue::MaintenanceHint => LogicalKey::MaintenanceHint {
             index,
@@ -361,19 +341,7 @@ fn index_value_family_golden_bytes() {
             .expect("encode"),
         leaf
     );
-    // Empty-schema index has no non-Tree-Key fields: encoding a PartitionSynopsis
-    // is rejected and decoding any persisted Synopsis bytes fails closed as Corruption.
-    let empty_synopsis = PersistentValue::PartitionSynopsis(PartitionSynopsis::empty(&manifest));
-    assert_eq!(
-        codec
-            .encode(&empty_synopsis)
-            .expect_err("empty-schema index forbids persisting PartitionSynopsis")
-            .kind(),
-        ErrorKind::InvalidArgument
-    );
-    assert_corrupt(decode_value(codec, id(1), &empty_synopsis, b"\x0b\x00\x00"));
-
-    // Tree-Key-only index also forbids persisting or decoding PartitionSynopsis.
+    // Tree-Key-only index emits 0 field bytes on LeafEntry.
     let tk_only = IndexManifest::new(
         IndexLifecycle::Active,
         id(2),
@@ -388,18 +356,7 @@ fn index_value_family_golden_bytes() {
         [0; 32],
     )
     .expect("valid manifest");
-    assert!(!tk_only.has_synopsis());
     let tk_codec = index_codec(&tk_only);
-    let tk_synopsis = PersistentValue::PartitionSynopsis(PartitionSynopsis::empty(&tk_only));
-    assert_eq!(
-        tk_codec
-            .encode(&tk_synopsis)
-            .expect_err("Tree-Key-only index forbids persisting PartitionSynopsis")
-            .kind(),
-        ErrorKind::InvalidArgument
-    );
-    assert_corrupt(decode_value(tk_codec, id(2), &tk_synopsis, b"\x0b\x00\x00"));
-    // Tree-Key-only index also emits 0 field bytes on LeafEntry.
     let tk_leaf = PersistentValue::LeafEntry(LeafEntry::new(
         Vec::<Value>::new(),
         Bytes::from_static(&ZERO_CODE),
@@ -409,52 +366,6 @@ fn index_value_family_golden_bytes() {
         leaf
     );
     round_trip(tk_codec, id(2), &tk_leaf);
-}
-
-#[test]
-fn incrementally_constructed_synopsis_has_golden_bytes_and_round_trips() {
-    let manifest = rich_manifest();
-    let synopsis = rich_synopsis(&manifest);
-    // Tree Key field `tenant` is omitted; only non-Tree-Key field `score` is tracked.
-    assert_eq!(synopsis.fields().len(), 1);
-    let value = PersistentValue::PartitionSynopsis(synopsis);
-    let bytes = index_codec(&manifest).encode(&value).expect("encode");
-    // tag 0x0b, field_count 1, flags 0x03 (has_null|has_extrema), min F64(1.0), max F64(2.0).
-    assert_eq!(
-        bytes,
-        b"\x0b\x00\x01\x03\x03\x3f\xf0\x00\x00\x00\x00\x00\x00\x03\x40\x00\x00\x00\x00\x00\x00\x00"
-    );
-    assert_eq!(
-        decode_value(index_codec(&manifest), id(7), &value, &bytes).expect("decode"),
-        value
-    );
-}
-
-#[test]
-fn synopsis_size_limit_is_unified_across_config_and_manifest() {
-    // 16 max-length String fields hit the exact MAX_SYNOPSIS_BYTES ceiling
-    // (1B tag + 2B count + 16 * (1B flags + 2 * (1B tag + 4B len + 1024B)) = 32_947B).
-    let fields = (0..16)
-        .map(|i| FieldSchema::new(format!("s_{i}"), DataType::String).expect("valid field"))
-        .collect();
-    let config = IndexConfig::new(1, Metric::L2)
-        .expect("valid config")
-        .with_fields(fields)
-        .expect("16 string fields fit");
-    let manifest = IndexManifest::new(IndexLifecycle::Active, id(1), config, [0; 32]).expect("fit");
-    let mut synopsis = PartitionSynopsis::empty(&manifest);
-    let lo: Vec<Value> = (0..16).map(|_| Value::String("a".repeat(1_024))).collect();
-    let hi: Vec<Value> = (0..16).map(|_| Value::String("z".repeat(1_024))).collect();
-    synopsis.expand(&manifest, &lo).expect("expand lo");
-    synopsis.expand(&manifest, &hi).expect("expand hi");
-    let value = PersistentValue::PartitionSynopsis(synopsis);
-    let codec = index_codec(&manifest);
-    let bytes = codec.encode(&value).expect("encode maximum Synopsis");
-    assert_eq!(bytes.len(), crate::storage::values::MAX_SYNOPSIS_BYTES);
-    assert_eq!(
-        decode_value(codec, id(1), &value, &bytes).expect("decode"),
-        value
-    );
 }
 
 #[test]
@@ -483,7 +394,6 @@ fn every_value_family_round_trips() {
         &[Value::string("tenant-a").expect("valid String")],
     )
     .expect("valid Tree Key");
-    let synopsis = rich_synopsis(&manifest);
     let values = [
         PersistentValue::TreeManifest(TreeManifest::new(pk(1_024))),
         PersistentValue::VectorRecord(VectorRecord::new(
@@ -517,7 +427,6 @@ fn every_value_family_round_trips() {
             vec![Value::Null],
             Bytes::from_static(&ZERO_CODE),
         )),
-        PersistentValue::PartitionSynopsis(synopsis),
     ];
     for value in &values {
         round_trip(codec, id(7), value);
@@ -601,12 +510,6 @@ fn every_value_family_rejects_malformed_framing() {
     for value in &values {
         assert_malformed_framing(codec, id(1), value);
     }
-    let rich = rich_manifest();
-    assert_malformed_framing(
-        index_codec(&rich),
-        id(7),
-        &PersistentValue::PartitionSynopsis(PartitionSynopsis::empty(&rich)),
-    );
 }
 
 #[test]
@@ -765,7 +668,7 @@ fn manifest_rejects_malformed_identity_configuration_and_discriminants() {
     bytes[16] = 0xff;
     assert_corrupt(decode_value(codec, id(1), &value, &bytes));
 
-    // Tampering with the stored SynopsisConfig discriminant (0 = MinMax, 1 = None)
+    // Tampering with the stored nullable discriminant (0 = false, 1 = true)
     // fails closed.
     let rich = PersistentValue::IndexManifest(Box::new(rich_manifest()));
     let bytes = codec.encode(&rich).expect("encode rich Manifest");
@@ -773,10 +676,10 @@ fn manifest_rejects_malformed_identity_configuration_and_discriminants() {
         .windows(b"score".len())
         .position(|window| window == b"score")
         .expect("stored score field name");
-    let mut bad_synopsis_tag = bytes;
-    // After "score" (5B): data_type (1B), nullable (1B), synopsis_tag (1B).
-    bad_synopsis_tag[score_offset + 5 + 2] = 2;
-    assert_corrupt(decode_value(codec, id(7), &rich, &bad_synopsis_tag));
+    let mut bad_nullable = bytes;
+    // After "score" (5B): data_type (1B), nullable (1B).
+    bad_nullable[score_offset + 5 + 1] = 2;
+    assert_corrupt(decode_value(codec, id(7), &rich, &bad_nullable));
 }
 
 #[test]
@@ -935,7 +838,7 @@ fn centroid_codes_round_trip_and_reject_noncanonical_bytes() {
 }
 
 #[test]
-fn schema_and_synopsis_invariants_fail_closed() {
+fn schema_invariants_fail_closed() {
     let manifest = rich_manifest();
     let codec = index_codec(&manifest);
 
@@ -950,73 +853,6 @@ fn schema_and_synopsis_invariants_fail_closed() {
     // Layout: tag (1B) + two LE f32 components (8B) = 9 bytes before first typed field tag.
     bytes[9] = 0xff;
     assert_corrupt(decode_value(codec, id(7), &record, &bytes));
-
-    let synopsis = PersistentValue::PartitionSynopsis(rich_synopsis(&manifest));
-    let mut bytes = codec.encode(&synopsis).expect("encode");
-    // Unknown flag bit fails closed.
-    bytes[3] = 0x80;
-    assert_corrupt(decode_value(codec, id(7), &synopsis, &bytes));
-
-    // A non-nullable non-Tree-Key field must reject has_null = 1.
-    let non_null_manifest = IndexManifest::new(
-        IndexLifecycle::Active,
-        id(8),
-        IndexConfig::new(1, Metric::L2)
-            .expect("config")
-            .with_fields(vec![
-                FieldSchema::new("required", DataType::I64).expect("field"),
-            ])
-            .expect("fields"),
-        [0; 32],
-    )
-    .expect("manifest");
-    let mut nn_syn = PartitionSynopsis::empty(&non_null_manifest);
-    nn_syn.expand(&non_null_manifest, &[Value::I64(1)]).unwrap();
-    let nn_val = PersistentValue::PartitionSynopsis(nn_syn);
-    let mut nn_bytes = index_codec(&non_null_manifest).encode(&nn_val).unwrap();
-    nn_bytes[3] |= 0b01;
-    assert_corrupt(decode_value(
-        index_codec(&non_null_manifest),
-        id(8),
-        &nn_val,
-        &nn_bytes,
-    ));
-
-    let mut truncated = codec.encode(&synopsis).expect("encode");
-    truncated.pop();
-    assert_corrupt(decode_value(codec, id(7), &synopsis, &truncated));
-
-    // An index where every non-Tree-Key field opts out via `SynopsisConfig::None`
-    // has no synopsis rows and fails closed if any Synopsis value is decoded.
-    let none_manifest = IndexManifest::new(
-        IndexLifecycle::Active,
-        id(9),
-        IndexConfig::new(1, Metric::L2)
-            .expect("config")
-            .with_fields(vec![
-                FieldSchema::new("tag", DataType::String)
-                    .expect("field")
-                    .with_synopsis(SynopsisConfig::None),
-            ])
-            .expect("fields"),
-        [0; 32],
-    )
-    .expect("manifest");
-    assert!(!none_manifest.has_synopsis());
-    round_trip(
-        ValueCodec::bootstrap(),
-        id(9),
-        &PersistentValue::IndexManifest(Box::new(none_manifest.clone())),
-    );
-    assert_corrupt(decode(
-        index_codec(&none_manifest),
-        &LogicalKey::Synopsis {
-            index: id(9),
-            tree_key: TreeKey::encode(&[], &[]).expect("empty Tree Key"),
-            partition: pk(1),
-        },
-        b"\x0b\x00\x00",
-    ));
 }
 
 #[test]

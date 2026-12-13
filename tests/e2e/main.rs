@@ -20,8 +20,7 @@ use ktann::api::{
     BulkBuildJob, BulkBuildOptions, BulkWorkerOptions, DataType, ErrorKind, FieldId, FieldSchema,
     GetOptions, Index, IndexConfig, LocalGraphConfig, LogicalIndexId, Metric, Mutation,
     MutationOutcome, PartitionKey, PayloadProjection, Predicate, Record, RoutingMode,
-    RuntimeConfig, SearchOptions, SearchRequest, SynopsisConfig, UpsertResult, Value,
-    VerifyOptions,
+    RuntimeConfig, SearchOptions, SearchRequest, UpsertResult, Value, VerifyOptions,
 };
 use ktann::bulk::InputSnapshot;
 use ktann::maintenance::merge::{self, Advance as MergeAdvance};
@@ -1316,20 +1315,16 @@ fn parse_index_config(directive: &Directive) -> ktann::api::Result<IndexConfig> 
     Ok(config)
 }
 
-/// Parses `fields=name:type[?][@minmax|@none],...`.
+/// Parses `fields=name:type[?],...`.
 fn parse_fields(directive: &Directive) -> ktann::api::Result<Vec<FieldSchema>> {
     let Some(spec) = directive.arg("fields") else {
         return Ok(Vec::new());
     };
     let mut result = Vec::new();
     for field in spec.split(',') {
-        let (name, rest) = field.split_once(':').unwrap_or_else(|| {
+        let (name, type_part) = field.split_once(':').unwrap_or_else(|| {
             panic!("line {}: field `{field}` needs `name:type`", directive.line)
         });
-        let (type_part, synopsis_part) = match rest.split_once('@') {
-            Some((t, s)) => (t, Some(s)),
-            None => (rest, None),
-        };
         let nullable = type_part.ends_with('?');
         let data_type = match type_part.trim_end_matches('?') {
             "i64" => DataType::I64,
@@ -1341,17 +1336,6 @@ fn parse_fields(directive: &Directive) -> ktann::api::Result<Vec<FieldSchema>> {
         let mut schema = FieldSchema::new(name, data_type)?;
         if nullable {
             schema = schema.nullable();
-        }
-        if let Some(syn) = synopsis_part {
-            let synopsis = match syn {
-                "minmax" => SynopsisConfig::MinMax,
-                "none" => SynopsisConfig::None,
-                other => panic!(
-                    "line {}: unknown synopsis mode `@{other}` (use @minmax or @none)",
-                    directive.line
-                ),
-            };
-            schema = schema.with_synopsis(synopsis);
         }
         result.push(schema);
     }

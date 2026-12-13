@@ -12,7 +12,7 @@ use crate::storage::keys::{
     index_range, leaf_center_key, leaf_counter_key, leaf_counter_precedes, leaf_counter_range,
     leaf_entry_key, location_key, maintenance_hint_bucket, maintenance_hint_bucket_range,
     maintenance_hint_key, maintenance_hint_range, manifest_key, name_directory_key,
-    partition_range, payload_key, record_key, synopsis_key, tree_manifest_key,
+    partition_range, payload_key, record_key, tree_manifest_key,
 };
 use bytes::Bytes;
 
@@ -163,9 +163,9 @@ fn partition_family_golden_bytes() {
         }
     );
     assert!(is_corrupt(&types, &[counter.as_slice(), &[0x00]].concat()));
-    // The retired partition subkind 0x01 must fail closed.
+    // The retired partition subkinds 0x01 and 0x02 (Synopsis) must fail closed.
     assert!(is_corrupt(&types, &expected(&[0x01])));
-    assert_eq!(synopsis_key(id(1), &tree_key, pk(1)), expected(&[0x02]));
+    assert!(is_corrupt(&types, &expected(&[0x02])));
     assert_eq!(leaf_center_key(id(1), &tree_key, pk(1)), expected(&[0x03]));
     // A trailing byte after a fixed subkind is not a key.
     assert!(is_corrupt(&types, &expected(&[0x03, 0x00])));
@@ -398,11 +398,6 @@ fn encode_key(key: &LogicalKey) -> Vec<u8> {
             tree_key,
             partition,
         } => header_key(*index, tree_key, *partition),
-        LogicalKey::Synopsis {
-            index,
-            tree_key,
-            partition,
-        } => synopsis_key(*index, tree_key, *partition),
         LogicalKey::Centroid {
             index,
             tree_key,
@@ -466,11 +461,6 @@ fn every_key_family_round_trips() {
             tree_key: tree_key.clone(),
         },
         LogicalKey::Header {
-            index,
-            tree_key: tree_key.clone(),
-            partition,
-        },
-        LogicalKey::Synopsis {
             index,
             tree_key: tree_key.clone(),
             partition,
@@ -571,11 +561,6 @@ fn partition_keys_round_trip_at_tree_key_ceiling() {
                 tree_key: tree_key.clone(),
                 partition,
             },
-            LogicalKey::Synopsis {
-                index,
-                tree_key: tree_key.clone(),
-                partition,
-            },
             LogicalKey::Centroid {
                 index,
                 tree_key: tree_key.clone(),
@@ -661,7 +646,6 @@ fn decode_rejects_every_truncation_of_every_valid_key() {
         payload_key(index, &Bytes::from_static(b"r")).expect("valid id"),
         tree_manifest_key(index, &tree_key),
         header_key(index, &tree_key, partition),
-        synopsis_key(index, &tree_key, partition),
         centroid_key(index, &tree_key, partition),
         leaf_entry_key(index, &tree_key, partition, &Bytes::from_static(b"x")).expect("valid id"),
         child_entry_key(index, &tree_key, partition, pk(2)),
@@ -691,7 +675,6 @@ fn decode_rejects_trailing_bytes_on_fixed_terminal_keys() {
         manifest_key(index),
         tree_manifest_key(index, &tree_key),
         header_key(index, &tree_key, partition),
-        synopsis_key(index, &tree_key, partition),
         centroid_key(index, &tree_key, partition),
         child_entry_key(index, &tree_key, partition, pk(2)),
         maintenance_hint_key(index, &tree_key, partition),

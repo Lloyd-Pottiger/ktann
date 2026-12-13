@@ -15,8 +15,7 @@ use ktann::storage::backend::{Backend, ScanLimits, WriteTxn};
 use ktann::storage::keys::{LogicalKey, TreeKey};
 use ktann::storage::values::{
     ChildEntry, IndexManifest, LeafEntry, PartitionCentroid, PartitionHeader, PartitionState,
-    PartitionSynopsis, PartitionTransition, PersistentValue, RecordLocation, StoredHeader,
-    child_entry_digest_u128,
+    PartitionTransition, PersistentValue, RecordLocation, StoredHeader, child_entry_digest_u128,
 };
 use ktann::storage::{LogicalRange, WriteLogicalTxn, topology};
 
@@ -29,7 +28,7 @@ pub fn backend() -> MemoryBackend {
 
 /// A one-dimensional L2 index over one i64 tree-key field and one non-tree-key
 /// i64 field with the given partition entry bounds, so small fixtures trigger
-/// splits, merges, and leaf synopsis transitions.
+/// splits and merges.
 pub fn config(minimum: u32, maximum: u32) -> IndexConfig {
     IndexConfig::new(1, Metric::L2)
         .expect("valid dimension")
@@ -140,28 +139,6 @@ pub async fn centroid_of(
         Some(PersistentValue::PartitionCentroid(centroid)) => Some(centroid),
         None => None,
         other => panic!("wrong centroid kind: {other:?}"),
-    }
-}
-
-pub async fn synopsis_of(
-    backend: &MemoryBackend,
-    manifest: &IndexManifest,
-    key: &TreeKey,
-    partition: PartitionKey,
-) -> Option<PartitionSynopsis> {
-    match read_txn(backend, manifest)
-        .await
-        .get(LogicalKey::Synopsis {
-            index: manifest.logical_index_id(),
-            tree_key: key.clone(),
-            partition,
-        })
-        .await
-        .expect("read synopsis")
-    {
-        Some(PersistentValue::PartitionSynopsis(synopsis)) => Some(synopsis),
-        None => None,
-        other => panic!("wrong synopsis kind: {other:?}"),
     }
 }
 
