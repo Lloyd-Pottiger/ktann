@@ -82,9 +82,10 @@ mutually compatible.
    revalidation. Search remains strictly read-only while restarts and queue
    overflows recover via bounded hint scans.
 7. `LeafEntry` is keyed by Record ID and persists exact non-Tree-Key filter
-   fields alongside a 1-bit RaBitQ code relative to its leaf's immutable
-   encoding center; Tree Key fields are omitted because the enclosing key
-   encodes them and predicates fold them away per tree before leaf traversal.
+   fields alongside a center-relative dimension-adaptive 1/2-bit RaBitQ code
+   relative to its leaf's immutable encoding center; Tree Key fields are omitted
+   because the enclosing key encodes them and predicates fold them away per tree
+   before leaf traversal.
 8. One search uses one backend snapshot for Manifest validation, Tree Key
    enumeration, traversal, filtering, Vector Record loading, and exact rerank.
 9. Persistent Logical Index IDs and Partition Keys are never reused. Gaps are

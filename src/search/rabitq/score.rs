@@ -17,8 +17,9 @@ use super::dot::DotKernel;
 use crate::api::{Error, Result};
 use crate::api::{MAX_DIMENSION, Metric};
 
-// Masked sums of `i8` query components stay exact in `i32`.
-const _: () = assert!(127 * MAX_DIMENSION <= i32::MAX as usize);
+// Weighted integer dots `sum(a_i * c_i)` (with `|a_i| <= 127`, `c_i <= 3`)
+// and bias terms `3 * sum(a_i)` stay exact in `i32`.
+const _: () = assert!(127 * 3 * MAX_DIMENSION <= i32::MAX as usize);
 
 /// Symmetric signed `i8` query quantization bound.
 const QUERY_QUANT_MAX: f64 = 127.0;
@@ -259,7 +260,7 @@ impl Ranking for L2 {
     }
 }
 
-/// Turns exact bit sums into the bounds of every lane, shared by every
+/// Turns exact bit-plane sums into the bounds of every lane, shared by every
 /// kernel (and compiled with its target features).
 #[inline(always)]
 pub(super) fn block_bounds(
@@ -267,16 +268,18 @@ pub(super) fn block_bounds(
     probe: LeafProbe,
     sums: &[i32; BLOCK],
     factors: &BlockFactors,
+    bits: u8,
     out: &mut BlockBounds,
 ) {
+    let max_level = (1_i32 << bits) - 1;
     match query.metric {
-        Metric::InnerProduct => lanes::<InnerProduct>(query, probe, sums, factors, out),
-        Metric::Cosine => lanes::<Cosine>(query, probe, sums, factors, out),
-        Metric::L2 => lanes::<L2>(query, probe, sums, factors, out),
+        Metric::InnerProduct => lanes::<InnerProduct>(query, probe, sums, factors, max_level, out),
+        Metric::Cosine => lanes::<Cosine>(query, probe, sums, factors, max_level, out),
+        Metric::L2 => lanes::<L2>(query, probe, sums, factors, max_level, out),
     }
 }
 
-/// The RaBitQ estimate `<q, ĉ> + <ĉ, r> + alpha (<q̂, 2b - 1> - <ĉ, 2b - 1>)`
+/// The RaBitQ estimate `<q, ĉ> + <ĉ, r> + alpha (<q̂, g> - <ĉ, g>)`
 /// widened by `eps` times the statistical error plus the deterministic
 /// `q -> q̂` and `f32`-rounding slack. Each lane is independent, so the loop
 /// vectorizes without changing any result.
@@ -290,10 +293,12 @@ fn lanes<R: Ranking>(
     probe: LeafProbe,
     sums: &[i32; BLOCK],
     factors: &BlockFactors,
+    max_level: i32,
     out: &mut BlockBounds,
 ) {
+    let bias = max_level * query.component_sum;
     for lane in 0..BLOCK {
-        let sign_dot = query.scale * f64::from(2 * sums[lane] - query.component_sum);
+        let sign_dot = query.scale * f64::from(2 * sums[lane] - bias);
         let center_residual = f64::from(factors.center_residual[lane]);
         let residual_norm = f64::from(factors.residual_norm[lane]);
         let correction =

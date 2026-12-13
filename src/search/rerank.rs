@@ -125,11 +125,18 @@ pub(crate) async fn exact_rerank_validated<T: ReadOps>(
         // Rerank in ascending optimistic-bound order and stop once the next
         // chunk's smallest bound cannot beat the current `k`-th exact
         // distance; each chunk is reordered by Record ID for KV locality.
-        // The first chunk must hold `k` candidates to establish a `k`-th
-        // ranking; later chunks start at half that and double, bounding
-        // sequential record reads logarithmically on remote backends.
-        let mut chunk_size = batch_size.min(k.max(MIN_RERANK_CHUNK));
-        let mut next_chunk = batch_size.min((k / 2).max(MIN_RERANK_CHUNK));
+        // Chunk 1 starts at `max(5 * k, MIN_RERANK_CHUNK)` so typical RaBitQ
+        // early-stopping points clear in 1-2 backend round trips without
+        // over-reading on local backends; follow-up chunks start at
+        // `max(2 * k, MIN_RERANK_CHUNK)` and double up to `batch_size`.
+        let mut chunk_size = batch_size.min(
+            k.saturating_mul(INITIAL_RERANK_CHUNK_MULTIPLIER)
+                .max(MIN_RERANK_CHUNK),
+        );
+        let mut next_chunk = batch_size.min(
+            k.saturating_mul(NEXT_RERANK_CHUNK_MULTIPLIER)
+                .max(MIN_RERANK_CHUNK),
+        );
         let mut start = 0;
         while start < candidates.len() {
             check()?;
@@ -273,6 +280,13 @@ pub(crate) async fn exact_rerank_validated<T: ReadOps>(
 
 /// Smallest rerank chunk, so early stopping rarely costs an extra round trip.
 const MIN_RERANK_CHUNK: usize = 32;
+
+/// Initial rerank chunk multiplier on `k`, sized to reach the typical RaBitQ
+/// early-stopping point in 1-2 backend round trips without over-reading.
+const INITIAL_RERANK_CHUNK_MULTIPLIER: usize = 5;
+
+/// Follow-up rerank chunk multiplier on `k` before doubling to `batch_size`.
+const NEXT_RERANK_CHUNK_MULTIPLIER: usize = 2;
 
 /// Returns the `k`-th smallest exact ranking among `scored` (`k <= len`).
 fn kth_ranking(scratch: &mut Vec<f64>, scored: &[(Bytes, f64)], k: usize) -> f64 {
@@ -694,12 +708,80 @@ mod tests {
             .expect("rerank succeeds");
         let expected = oracle_topk(Metric::L2, &records.iter().collect::<Vec<_>>(), 5);
         assert_hits(&outcome, &expected);
-        // The first chunk holds `max(k, MIN_RERANK_CHUNK)` candidates; the
-        // next chunk's bounds already exceed the 5th exact distance.
+        // The first chunk holds `max(5 * k, MIN_RERANK_CHUNK)` candidates (`32`
+        // for `k = 5`); the next chunk's bounds already exceed the 5th exact distance.
         assert_eq!(
             outcome.exact_rerank_candidates(),
             super::MIN_RERANK_CHUNK as u32
         );
+    }
+
+    /// Chunk-1 sizing (`max(5 * k, MIN_RERANK_CHUNK)` capped by `record_load_batch`)
+    /// preserves deterministic top-k hit ordering and early stopping across
+    /// `k = 1, 10, 100, 1000`.
+    #[tokio::test]
+    async fn chunk_schedule_preserves_determinism_and_early_stopping_across_k() {
+        let manifest = manifest(Metric::L2);
+        let batch_size = super::record_load_batch(DIMENSION);
+        // Distinct monotonic distances `i^2` so Chunk 1's tight lower bounds
+        // always trigger early stopping right after Chunk 1, while loose bounds
+        // exercise multi-chunk follow-up doubling.
+        let records: Vec<TestRecord> = (0..1_600_i32)
+            .map(|i| TestRecord {
+                id: format!("r{i:04}"),
+                vector: [QUERY[0] + i as f32, QUERY[1], QUERY[2]],
+                bucket: i64::from(i % 4),
+                tag: None,
+                score: None,
+            })
+            .collect();
+        let data = record_data(&manifest, &records);
+        let all_refs: Vec<&TestRecord> = records.iter().collect();
+
+        for k in [1_usize, 10, 100, 1_000] {
+            let expected = oracle_topk(Metric::L2, &all_refs, k);
+            let expected_chunk1 = batch_size.min(
+                k.saturating_mul(super::INITIAL_RERANK_CHUNK_MULTIPLIER)
+                    .max(super::MIN_RERANK_CHUNK),
+            );
+            // Tight optimistic bounds (`0.99 * exact`) stop immediately after Chunk 1.
+            let tight: Vec<LeafCandidate> = records
+                .iter()
+                .enumerate()
+                .map(|(i, record)| candidate(record, (i * i) as f64 * 0.99))
+                .collect();
+            let mut txn = ReadLogicalTxn::for_index(mock_txn(data.clone()), &manifest);
+            let kernel =
+                MetricKernel::new(DIMENSION, manifest.config().metric()).expect("valid kernel");
+            let mut coop = CoopBudget::new();
+            let outcome = exact_rerank_validated(
+                &mut txn,
+                &PartitionCache::new(0),
+                &[],
+                exact_query(kernel, &QUERY),
+                tight,
+                k,
+                &mut coop,
+                &|| Ok(()),
+            )
+            .await
+            .expect("tight rerank succeeds");
+            assert_hits(&outcome, &expected);
+            assert_eq!(outcome.exact_rerank_candidates(), expected_chunk1 as u32);
+            assert_eq!(txn.into_raw().batch_sizes, vec![expected_chunk1]);
+
+            // Loose optimistic bounds (`exact * 0.01`) require multiple chunks and
+            // must still return bit-identical hits.
+            let loose: Vec<LeafCandidate> = records
+                .iter()
+                .enumerate()
+                .map(|(i, record)| candidate(record, (i * i) as f64 * 0.01))
+                .collect();
+            let outcome_loose = rerank(&manifest, mock_txn(data.clone()), loose, k)
+                .await
+                .expect("loose rerank succeeds");
+            assert_hits(&outcome_loose, &expected);
+        }
     }
 
     #[tokio::test]

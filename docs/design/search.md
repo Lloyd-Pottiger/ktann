@@ -1,9 +1,9 @@
 # Approximate Search and Partition Caching
 
-This module owns vector numeric semantics, center-relative 1-bit RaBitQ Leaf
-Entry codes and leaf encoding centers, budgeted Tree Key enumeration, bounded
-traversal, certified candidate selection, exact reranking, and cache
-correctness.
+This module owns vector numeric semantics, center-relative dimension-adaptive
+1/2-bit RaBitQ Leaf Entry codes and leaf encoding centers, budgeted Tree Key
+enumeration, bounded traversal, certified candidate selection, exact reranking,
+and cache correctness.
 
 Filter semantics, exact columnar evaluation, and Tree Key range planning are
 defined by [Filtering](filtering.md). Public defaults and caps live in
@@ -74,9 +74,10 @@ ID bytes.
 
 ## 2. Leaf codes
 
-Leaves store 1-bit RaBitQ codes relative to a per-leaf encoding center, so a
-scan reads `20 + 8 * ceil(D / 64)` bytes per Leaf Entry (116 bytes at `D = 768`)
-instead of a byte per dimension.
+Leaves store center-relative RaBitQ codes whose bit-width `B` is determined by
+vector dimension (`B = 2` for `D <= 256`, `B = 1` for `D > 256`), so a scan
+reads `20 + B * 8 * ceil(D / 64)` bytes per Leaf Entry (`52` bytes at `D = 128`,
+`116` bytes at `D = 768`) instead of a byte per dimension.
 
 ### 2.1 Leaf encoding center
 
@@ -99,18 +100,30 @@ planning snapshot's routing vector ([Maintenance](maintenance.md)).
 
 ### 2.2 Leaf Entry code
 
-For the preprocessed rotated vector `x` and residual `r = x - ĉ` (`f64`), the
-code holds five little-endian `f32` factors followed by `ceil(D / 64)`
-little-endian `u64` sign words (bit `i % 64` of word `i / 64` is `1` iff
-`r_i`'s sign bit is clear; padding bits are zero). With
-`f = sum(|r_i|) / (sqrt(D) * ||r||)`:
+For the preprocessed rotated vector `x` and residual `r = x - ĉ` (`f64`), let
+`B = 2` when `D <= 256` and `B = 1` when `D > 256`. Each coordinate encodes as
+an unsigned `B`-bit code `c_i ∈ {0, ..., 2^B - 1}` mapping to symmetric odd
+levels `g_i = 2 c_i - (2^B - 1)`:
+
+- **`B = 1` (`D > 256`)**: `g_i ∈ {-1, +1}` with `c_i = 1` iff `r_i`'s sign bit
+  is clear.
+- **`B = 2` (`D <= 256`)**: `g_i ∈ {-3, -1, +1, +3}` with sign matching `r_i`
+  and magnitudes `|g_i| ∈ {1, 3}` chosen by an exact deterministic `O(D log D)`
+  sweep over descending `(|r_i| / ||r||, ascending index)` maximizing
+  `<r, g> / ||g||` (skipping the collinear all-3 assignment).
+
+The wire payload holds five little-endian `f32` factors followed by `B`
+contiguous bit-planes of `ceil(D / 64)` little-endian `u64` words each in
+LSB-first plane order (plane `p` stores bit `p` of `c_i` at bit `i % 64` of
+word `i / 64`; padding bits above `D` are zero in every plane). With
+`f = <r, g> / (||r|| * ||g||)`:
 
 | Factor | Value |
 | --- | --- |
 | `center_residual` | `<ĉ, r>` |
 | `residual_norm` | `‖r‖` |
-| `alpha` | `‖r‖² / sum(|r_i|)` |
-| `center_signs` | `<ĉ, 2b - 1>` |
+| `alpha` | `‖r‖² / <r, g>` |
+| `center_signs` | `<ĉ, g>` |
 | `error_unit` | `‖r‖ sqrt(1 - f²) / (f sqrt(D - 1))` |
 
 The estimate is exact (`error_unit = 0`) when `r = 0` (all other factors zero)
@@ -119,7 +132,7 @@ overflow or lose `f32` relative precision (subnormal, or flushed to zero from a
 nonzero value) is unscreenable: it stores zero factors and `error_unit = +inf`,
 so search always scores it exactly. Decoding rejects wrong lengths, NaN, `-0.0`,
 subnormals, other infinities, negative norms, `alpha`, or `error_unit`, factor
-combinations encoding never produces, and nonzero padding bits as
+combinations encoding never produces, and nonzero padding bits in any plane as
 `Corruption`.
 
 ## 3. Distance bounds
@@ -128,9 +141,10 @@ The rotated query `q` is kept in `f64` and quantized once per search into
 symmetric `i8` components `a_i = clamp(round(q_i / s), -127, 127)` with
 `s = max(|q_i|) / 127` (`1.0` for a zero query); `‖q - s a‖` is computed once.
 Per leaf, search computes `<q, ĉ>` exactly and `‖q - ĉ‖`. Per entry, the exact
-integer `B = sum(a_i)` over set bits yields the RaBitQ estimate
+integer `C = sum(a_i * c_i)` across the `B` bit-planes (with `M_B = 2^B - 1`)
+yields the RaBitQ estimate
 
-`<q, x> ≈ <q, ĉ> + center_residual + alpha * (s (2B - sum(a)) - center_signs)`
+`<q, x> ≈ <q, ĉ> + center_residual + alpha * (s (2C - M_B * sum(a)) - center_signs)`
 
 with statistical error `σ = ‖q - ĉ‖ * error_unit` and the deterministic slack
 `‖q - s a‖ * residual_norm` plus `4 f32::EPSILON` times the estimate terms'
@@ -141,17 +155,18 @@ pessimistic bound subtracts it. Each dot maps to a ranking distance (`-dot`,
 entries get `(-inf, +inf)`.
 
 Bounds are computed per FastScan block of 16 entries. When a leaf body is
-decoded into the cache, its codes are transposed into blocks (the last
-zero-padded) whose bytes hold row byte `p` of all 16 entries contiguously, and
-the factors and per-entry set-bit counts become per-block columns; the
-persistent per-entry code is unchanged. Kernels compute `B = sum(u_i) - 128 *
-ones` over `u = a + 128`: AVX-512BW and AVX2 split `u = 16 h + l` and look up
-per-nibble 16-entry tables of `sum(l)` and `sum(h)` with `vpshufb`, widening to
-exact `u16` and `u32` sums; the portable kernel uses byte-plane popcounts.
-Every kernel returns the same integers, and the bound arithmetic is the same
-element-wise `f64` code (no FMA, fixed reduction order) compiled with the
-selected kernel's target features, so bounds are bit-identical across kernels
-and hosts.
+decoded into the cache, each of its `B` bit-planes is transposed into contiguous
+blocks (the last zero-padded) whose bytes hold row byte `p` of all 16 entries
+contiguously, and the factors and per-entry weighted set-bit counts
+`sum_p (2^p * ones_p)` become per-block columns; the persistent per-entry code
+is unchanged. Kernels accumulate `sum(u_i * c_i) - 128 * weighted_ones` over
+`u = a + 128` via Horner accumulation across bit-planes (`MSB` to `LSB`):
+AVX-512BW and AVX2 split `u = 16 h + l` and look up per-nibble 16-entry tables
+of `sum(l)` and `sum(h)` with `vpshufb`, widening to exact `u16` and `u32`
+sums; the portable kernel uses byte-plane popcounts. Every kernel returns the
+same integers, and the bound arithmetic is the same element-wise `f64` code
+(no FMA, fixed reduction order) compiled with the selected kernel's target
+features, so bounds are bit-identical across kernels and hosts.
 
 ## 4. Tree Key enumeration
 
@@ -321,9 +336,9 @@ among the rank `M = min(max(16, k + ceil(k / 4)), 65_536)` nearest:
   exact reranking breaks them by Record ID.
 - **Cap and truncation**: at most `cap = min(M + 15 M scale, max(65_536, M))`
   candidates survive, where `scale = clamp(ceil(768 / D), 1, 8)` admits more
-  candidates for low dimensions, whose 1-bit estimates are looser and whose
-  record vectors are cheaper. Trimming beyond the cap keeps the smallest
-  `(optimistic bound, Record ID)` and sets
+  candidates for low dimensions, whose statistical bounds scale as
+  `1 / sqrt(D - 1)` and whose record vectors are cheaper. Trimming beyond the
+  cap keeps the smallest `(optimistic bound, Record ID)` and sets
   `SearchBudgetExhaustion::exact_rerank_candidates` when a trimmed bound still
   reaches the final threshold. Working memory charges `1.25 * cap` pending
   entries with twice their maximum-length Record IDs (the arena during a
@@ -333,8 +348,8 @@ among the rank `M = min(max(16, k + ceil(k / 4)), 65_536)` nearest:
   ([ADR 0019](../adr/0019-fail-closed-and-verify-offline.md)).
 - **Early-stopping exact reranking**: certified candidates are reranked in
   ascending `(optimistic bound, Record ID)` order, in chunks reordered by
-  Record ID for KV locality (the first `min(record_load_batch, max(k, 32))`,
-  later ones starting at `max(k / 2, 32)` and doubling up to
+  Record ID for KV locality (the first `min(record_load_batch, max(5 * k, 32))`,
+  later ones starting at `max(2 * k, 32)` and doubling up to
   `record_load_batch`),
   stopping before a chunk whose smallest optimistic bound exceeds the `k`-th
   exact ranking so far; `exact_rerank_candidates` counts the evaluated

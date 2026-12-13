@@ -1,6 +1,6 @@
-//! RaBitQ codes: center-relative 1-bit Leaf Entry codes, absolute `i8`
-//! centroid codes (routing centroids and leaf encoding centers), and their
-//! query-side distances and bounds.
+//! RaBitQ codes: center-relative dimension-adaptive 1/2-bit Leaf Entry codes,
+//! absolute `i8` centroid codes (routing centroids and leaf encoding centers),
+//! and their query-side distances and bounds.
 //!
 //! This module is the single seam for both persistent formats. Every Leaf
 //! Entry code ([`ValidatedRaBitQ`]) is relative to its leaf's immutable
@@ -39,8 +39,8 @@ pub(crate) use sign::SignFactors;
 // Validated codes pack the proven vector dimension in a compact u16.
 const _: () = assert!(MAX_DIMENSION <= u16::MAX as usize);
 
-/// A canonical center-relative 1-bit Leaf Entry code proven valid for one
-/// vector dimension.
+/// A canonical center-relative Leaf Entry RaBitQ code (2-bit for `D <= 256`,
+/// 1-bit for `D > 256`) proven valid for one vector dimension.
 ///
 /// Values are minted only by [`Self::encode`] or after full wire validation
 /// via [`Self::validate_bytes`], letting trusted `LeafEntry` producers avoid

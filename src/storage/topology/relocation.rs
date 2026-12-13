@@ -898,14 +898,18 @@ mod tests {
                 assert!(!after.contains(&(keys::leaf_entry_key(id(7), &tk, pk(1), rid).unwrap())));
                 assert_eq!(counter(&after, target), LeafCounter::new(1, 1));
             }
+            let code_len = crate::search::rabitq::encoded_len(2).unwrap();
             let moved = after
                 .value(&(keys::leaf_entry_key(id(7), &tk, pk(2), &r1).unwrap()))
                 .unwrap();
-            assert_eq!(moved[..moved.len() - 28], raw_e1[..raw_e1.len() - 28]);
+            assert_eq!(
+                moved[..moved.len() - code_len],
+                raw_e1[..raw_e1.len() - code_len]
+            );
             assert!(!after.protected.contains(&counter_key(pk(1))));
             assert_eq!(counter(&after, pk(1)), LeafCounter::new(0, 3));
             assert_eq!(
-                &moved[moved.len() - 28..],
+                &moved[moved.len() - code_len..],
                 ValidatedRaBitQ::encode(&[1.0, 0.5], &LeafCenter::quantize(&[0.5, 0.5]).unwrap())
                     .unwrap()
                     .as_bytes()
@@ -914,7 +918,10 @@ mod tests {
             let moved = after
                 .value(&(keys::leaf_entry_key(id(7), &tk, pk(3), &r2).unwrap()))
                 .unwrap();
-            assert_eq!(moved[..moved.len() - 28], raw_e2[..raw_e2.len() - 28]);
+            assert_eq!(
+                moved[..moved.len() - code_len],
+                raw_e2[..raw_e2.len() - code_len]
+            );
 
             // ---- Merge raw relocation (with actionable followup + hint) ----
             let mut merge_raw = RecordingWriteTxn::default();
@@ -992,8 +999,14 @@ mod tests {
             let expected =
                 ValidatedRaBitQ::encode(&[1.0, 0.5], &LeafCenter::quantize(&[0.5, 0.5]).unwrap())
                     .unwrap();
-            assert_eq!(&merged[merged.len() - 28..], expected.as_bytes().as_ref());
-            assert_eq!(merged[..merged.len() - 28], raw_e1[..raw_e1.len() - 28]);
+            assert_eq!(
+                &merged[merged.len() - code_len..],
+                expected.as_bytes().as_ref()
+            );
+            assert_eq!(
+                merged[..merged.len() - code_len],
+                raw_e1[..raw_e1.len() - code_len]
+            );
             assert!(after_merge.contains(&(keys::maintenance_hint_key(id(7), &tk, pk(5)))));
 
             // Corrupt raw LeafEntry fails closed during candidate validation.

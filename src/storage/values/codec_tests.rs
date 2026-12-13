@@ -13,9 +13,9 @@ use crate::storage::values::{
 };
 use bytes::Bytes;
 
-/// A canonical all-zero sign code for the 1-dimensional test manifest
-/// (20 factor bytes plus one sign word).
-const ZERO_CODE: [u8; 28] = [0; 28];
+/// A canonical all-zero 2-bit RaBitQ code for the 1-dimensional test manifest
+/// (20 factor bytes plus two bit-plane words).
+const ZERO_CODE: [u8; 36] = [0; 36];
 
 fn id(value: u64) -> LogicalIndexId {
     LogicalIndexId::new(value).expect("test Logical Index ID is nonzero")
@@ -161,13 +161,15 @@ fn leaf_entry_codec_rejects_noncanonical_nested_rabitq() {
     // on encode as InvalidArgument and on decode as Corruption.
     let mut nan_factor = ZERO_CODE;
     nan_factor[0..4].copy_from_slice(&f32::NAN.to_le_bytes());
-    let mut padding_bit = ZERO_CODE;
-    padding_bit[27] = 0x80;
+    let mut padding_bit_p0 = ZERO_CODE;
+    padding_bit_p0[27] = 0x80;
+    let mut padding_bit_p1 = ZERO_CODE;
+    padding_bit_p1[35] = 0x80;
     let valid = PersistentValue::LeafEntry(LeafEntry::new(
         Vec::<Value>::new(),
         Bytes::from_static(&ZERO_CODE),
     ));
-    for malformed_code in [nan_factor, padding_bit] {
+    for malformed_code in [nan_factor, padding_bit_p0, padding_bit_p1] {
         let malformed = PersistentValue::LeafEntry(LeafEntry::new(
             Vec::<Value>::new(),
             Bytes::copy_from_slice(&malformed_code),

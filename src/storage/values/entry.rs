@@ -115,7 +115,8 @@ impl PartialEq for LeafRaBitQ {
 /// A leaf-partition entry envelope (its Record ID is carried solely by the
 /// logical key).
 ///
-/// The sign-code payload length (`20 + 8 * ceil(dimension / 64)`) is fixed by
+/// The RaBitQ payload length (`20 + B * 8 * ceil(dimension / 64)` where
+/// `B = 2` for `dimension <= 256` and `B = 1` otherwise) is fixed by
 /// `IndexManifest`; its canonicality is owned by the `rabitq` module.
 #[derive(Clone, PartialEq)]
 pub struct LeafEntry {
@@ -425,10 +426,11 @@ mod tests {
         let raw_bytes = codec
             .encode(&PersistentValue::LeafEntry(raw_entry.clone()))
             .unwrap();
-        // Pure-vector LeafEntry has 0 field bytes and no embedded Record ID: [tag 1B][code 28B].
-        assert_eq!(raw_bytes.len(), 1 + 28);
+        // Pure-vector LeafEntry has 0 field bytes and no embedded Record ID: [tag 1B][code 36B].
+        let code_len = rabitq::encoded_len(4).unwrap();
+        assert_eq!(raw_bytes.len(), 1 + code_len);
         assert!(
-            LeafEntry::encoded_fields_slice(&raw_bytes, 28)
+            LeafEntry::encoded_fields_slice(&raw_bytes, code_len)
                 .unwrap()
                 .is_empty()
         );

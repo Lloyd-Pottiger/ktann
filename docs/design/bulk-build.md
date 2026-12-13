@@ -166,8 +166,8 @@ cut into primitives, artifacts, and units.
        output only those compact level-2 `(PartitionKey, TrainedCentroid)` pairs
        in `ShardUpper`.
      - Every leaf quantizes its centroid once into its `LeafCenter`, computes
-       center-relative 1-bit sign `RaBitQ` codes inline, and emits `Header`,
-       `LeafCounter`, `LeafCenter`, and `LeafEntry` keys in ascending
+       center-relative dimension-adaptive `RaBitQ` codes inline, and emits
+       `Header`, `LeafCounter`, `LeafCenter`, and `LeafEntry` keys in ascending
        `(tree_key, partition_key)` order. Every shard outputs per-bucket final
        `(Record ID, Tree Key, Leaf Partition Key)` locations in
        `ShardLocations`.

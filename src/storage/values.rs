@@ -755,7 +755,7 @@ mod tests {
             .unwrap();
         let codes = codes.finish();
         assert_eq!(codes.len(), 1);
-        assert_eq!(codes.row(0).len(), 1);
+        assert_eq!(codes.row(0).len(), 2);
         assert!(codes.block(0).factors.residual_norm[0] > 0.0);
 
         // Zero-alloc validators match full decode and fail closed on corruption.

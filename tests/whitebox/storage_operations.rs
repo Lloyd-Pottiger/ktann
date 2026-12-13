@@ -172,7 +172,7 @@ async fn partition_scans_decode_mixed_families_and_page_without_read_ahead() {
                 },
                 PersistentValue::LeafEntry(LeafEntry::new(
                     vec![Value::I64(1)],
-                    Bytes::from_static(&[0; 28]),
+                    Bytes::from_static(&[0; 36]),
                 )),
             )
             .expect("queue Leaf Entry");
@@ -272,7 +272,7 @@ async fn batched_typed_scans_paginate_each_leg_independently() {
                     },
                     PersistentValue::LeafEntry(LeafEntry::new(
                         Vec::<Value>::new(),
-                        Bytes::from_static(&[0; 28]),
+                        Bytes::from_static(&[0; 36]),
                     )),
                 )
                 .expect("queue Leaf Entry");
