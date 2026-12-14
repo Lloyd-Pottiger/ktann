@@ -330,13 +330,25 @@ Bulk Build stage artifacts and tokens use `storage::FORMAT_VERSION = 1`:
 [`storage::digest::MultisetDigest`](../../src/storage/digest.rs) is the one
 128-bit multiset digest behind `PartitionHeader::child_digest`, Bulk Build
 receipt conservation, and `Index::verify` conservation: the wrapping `u128` sum
-(and difference, for removals) of one `xxh3_128` hash per element under a shared
-seed, where each element hash starts with its domain byte (`ChildEntry`,
-`BulkEdge`, `BulkMembership`, `VerifyMembership`, `VerifyProjection`,
-`VerifyTreeBinding`) followed by big-endian identifiers, `u64` big-endian
-length-prefixed variable-length bytes, fixed-width codes, and canonical `f64`
-bits (`-0.0` folded into `0.0`). Digests detect bugs and corruption, not
-adversarial writers.
+(and difference, for removals) of one `xxh3_128` hash per element under the seed
+`0x4b54_414e_4e5f_4d53` (`"KTANN_MS"`). Each element hash starts with its domain
+byte, followed by big-endian identifiers, `u64` big-endian length-prefixed
+variable-length bytes, fixed-width bytes (fingerprints and centroid codes whose
+width the index dimension fixes), and canonical `f64` bits (`-0.0` folded into
+`0.0`):
+
+| Byte | Domain | Element |
+| --- | --- | --- |
+| `1` | `ChildEntry` | `(child_pk, centroid code, dispersion)`, persisted in `child_digest` |
+| `2` | `BulkEdge` | `(tree_id, child_pk, centroid code, dispersion)` |
+| `3` | `BulkMembership` | `(tree_key, record_id, leaf fields)` |
+| `4` | `VerifyMembership` | `(tree_id, leaf_pk, record_id)` |
+| `5` | `VerifyProjection` | `(tree_id, leaf_pk, record_id, 16-byte fields fingerprint)` |
+| `6` | `VerifyTreeBinding` | `(tree_key, tree_id)` |
+| `7` | `BulkLocation` | `(tree_id, leaf_pk, record_id)` |
+
+Golden tests pin the `ChildEntry` and Bulk Build element hashes. Digests detect
+bugs and corruption, not adversarial writers.
 
 Build metadata `Debug` output redacts workspace locators and worker options.
 Canonical codecs live in

@@ -53,6 +53,35 @@ mod tests {
     use super::*;
     use crate::search::rabitq::CentroidCode;
 
+    /// Pins the element hashes of the Bulk Build conservation domains.
+    #[test]
+    fn bulk_digest_golden_values() {
+        let code = CentroidCode::quantize(&[1.0, 2.0]).unwrap();
+        let (t, pk) = (TreeId::new(3).unwrap(), PartitionKey::new(4).unwrap());
+        let got = [
+            membership_digest(b"tk", b"id", b"f").to_be_bytes(),
+            location_digest(t, pk, b"id").to_be_bytes(),
+            edge_digest(t, pk, code.code_ref(), 0.25).to_be_bytes(),
+        ];
+        assert_eq!(
+            got,
+            [
+                [
+                    0xbf, 0x26, 0xde, 0x0f, 0x72, 0x1e, 0x05, 0x36, 0x84, 0xf3, 0x93, 0xba, 0xef,
+                    0xba, 0xaf, 0x67
+                ],
+                [
+                    0x7e, 0x98, 0xd0, 0x57, 0x82, 0xc8, 0xf7, 0x7c, 0x0e, 0x60, 0x95, 0x77, 0x36,
+                    0xdf, 0x69, 0x04
+                ],
+                [
+                    0xb1, 0xc8, 0x26, 0xf0, 0x0b, 0x2a, 0xe2, 0x07, 0x89, 0xba, 0x82, 0x85, 0xf0,
+                    0xa8, 0xbe, 0xa7
+                ]
+            ]
+        );
+    }
+
     #[test]
     fn digests_are_commutative_domain_separated_and_sensitive_to_edits() {
         let sum = |items: &[MultisetDigest]| items.iter().copied().sum::<MultisetDigest>();

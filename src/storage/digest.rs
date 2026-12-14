@@ -68,18 +68,6 @@ impl MultisetDigest {
         Self(self.0.wrapping_mul(n as u128))
     }
 
-    /// Returns the raw 128-bit value.
-    #[must_use]
-    pub const fn raw(self) -> u128 {
-        self.0
-    }
-
-    /// Rebuilds a digest from [`Self::raw`].
-    #[must_use]
-    pub const fn from_raw(raw: u128) -> Self {
-        Self(raw)
-    }
-
     /// Returns the persistent 16-byte big-endian form.
     #[must_use]
     pub const fn to_be_bytes(self) -> [u8; 16] {
@@ -145,8 +133,9 @@ impl Element {
         self
     }
 
-    /// Writes bytes whose length the domain fixes (a fingerprint or one
-    /// chunk of a fixed-width code), without a length prefix.
+    /// Writes bytes whose length is fixed by the element's schema (a 16-byte
+    /// fingerprint, or a centroid code whose width the index dimension fixes),
+    /// without a length prefix.
     pub fn fixed(&mut self, bytes: &[u8]) -> &mut Self {
         self.0.update(bytes);
         self
@@ -187,7 +176,6 @@ mod tests {
             digest(Domain::BulkMembership, &[b"a", b"b"])
         );
         assert_eq!(MultisetDigest::from_be_bytes(a.to_be_bytes()), a);
-        assert_eq!(MultisetDigest::from_raw(a.raw()), a);
         let zero = |v: f64| {
             MultisetDigest::element(Domain::ChildEntry, |e| {
                 e.f64(v);
