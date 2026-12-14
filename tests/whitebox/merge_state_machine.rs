@@ -29,11 +29,11 @@ use crate::support::builders::{
 };
 use crate::support::oracle::{Model, ModelRecord};
 use crate::support::topology_probe::{
-    TreeKeys, assert_exact_membership, assert_fault_kind, assert_searchable, backend, config,
-    drive_merge_to_completion, drive_split_to_completion, edge_of, header_of, hint_of,
+    StagedWrite, TreeKeys, assert_exact_membership, assert_fault_kind, assert_searchable, backend,
+    config, drive_merge_to_completion, drive_split_to_completion, edge_of, header_of, hint_of,
     leaf_entry_of, leaf_member_ids, location_of, make_runtime, put_entries, reachable_leaves,
     record, retry, rid, root_of, scan_child_entries, scan_leaf_entries, seed_records,
-    stage_drained_branch, state_of,
+    stage_drained_branch, stage_foreground_write, state_of,
 };
 use crate::support::{CommitFault, MemoryBackend, TestConfig, audit, read_manifest};
 
@@ -2339,4 +2339,55 @@ async fn atomic_leaf_merge_completes_in_one_write_txn() {
     );
     assert_searchable(&backend, &manifest, &key, &records).await;
     runtime.shutdown().await.expect("shutdown");
+}
+
+/// A staged foreground delete or cross-tree upsert reads only its record's
+/// Record Location. Each merge path that moves the record — the 1-transaction
+/// atomic merge, or `Merging` drain batches and finalize — rewrites that key,
+/// so the staged write aborts and its retry follows the record.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_merge_moving_a_record_aborts_its_staged_foreground_write() {
+    for atomic in [true, false] {
+        for write in [StagedWrite::Delete, StagedWrite::MoveToBucket2] {
+            let backend = backend();
+            let (runtime, index, manifest, key) = open_index(&backend, config(2, 4)).await;
+            let mut records = seed_records(&index, 1, 6).await;
+            let tree_id = tree_id_of(&backend, &manifest, &key).await;
+            let (left, _right, _) =
+                complete_split_via_advance(&backend, &manifest, &key, pk(1)).await;
+            let kept = trim_leaf(&index, &backend, &manifest, &key, left, 1, &mut records).await;
+            let (victim, x) = kept[0].clone();
+            if !atomic {
+                start_merge(&backend, &manifest, tree_id, left).await;
+            }
+            let fg = stage_foreground_write(&index, &backend, &manifest, &victim, x, write).await;
+
+            let outcomes = drive_merge_to_completion(&backend, &manifest, &key, left).await;
+            assert_eq!(
+                outcomes.last(),
+                Some(&merge::Advance::Completed),
+                "{outcomes:?}"
+            );
+            if atomic {
+                assert_eq!(outcomes.len(), 1, "one atomic merge: {outcomes:?}");
+            }
+            let error = fg.commit().await.expect_err("the merge moved the record");
+            assert_eq!(error.kind(), ErrorKind::RetryableAbort, "{write:?}");
+
+            match write {
+                StagedWrite::Delete => assert!(index.delete(victim.clone()).await.expect("retry")),
+                StagedWrite::MoveToBucket2 => {
+                    index.upsert(record(&victim, x, 2)).await.expect("retry");
+                }
+            }
+            records.retain(|(id, _)| id != &victim);
+            assert_searchable(&backend, &manifest, &key, &records).await;
+            let report = index
+                .verify(VerifyOptions::default())
+                .await
+                .expect("verify");
+            assert!(report.complete && report.issues.is_empty(), "{report:?}");
+            runtime.shutdown().await.expect("shutdown");
+        }
+    }
 }

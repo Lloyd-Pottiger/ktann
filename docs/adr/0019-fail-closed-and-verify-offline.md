@@ -12,6 +12,18 @@ naturally encountered malformed encoding or invariant mismatch fails closed as
 - **Foreground write routing**: reads the structural `LogicalKey::Header`
   (with inline transition state), leaving tree-wide unique parent ownership
   audits to offline verification.
+- **Foreground membership writes**: read only each record's update-protected
+  `RecordLocation` (and a target leaf's view). Inserts, upserts, and deletes
+  overwrite or delete the `VectorRecord`, `OpaquePayload`, and source
+  `LeafEntry` without reading them, and add to the source `LeafCounter`
+  without reading it: a malformed `RecordLocation` fails closed, while a
+  pre-existing orphan or malformed `VectorRecord`, a missing source
+  `LeafEntry`, or a source count driven negative is left for offline
+  verification to detect. Such pre-existing corruption can then drift the
+  source count, which a later zero-count completion trusts, so run
+  `Index::verify` after any suspected out-of-band write. Reading the 3-6 KiB record and the source leaf view
+  only to re-check these projections cost every upsert and delete an extra
+  FoundationDB round trip and cold-storage reads.
 
 Verification is layered to work within FoundationDB's ~5-second MVCC window and
 `O(1)` record-ledger RAM:

@@ -1662,25 +1662,6 @@ impl<T: WriteTxn> WriteLogicalTxn<'_, T> {
         self.batch_get_raw(encoded, true).await
     }
 
-    /// Checks whether `key` exists with update protection and validates its
-    /// raw persistent bytes fail-closed without materializing owned
-    /// `VectorRecord` or `LeafEntry` allocations.
-    pub(crate) async fn exists_validated_for_update(&mut self, key: LogicalKey) -> Result<bool> {
-        let encoded = encode_input_key(&self.binding, &key)?;
-        let Some(raw) = self.get_raw(encoded, true).await? else {
-            return Ok(false);
-        };
-        let codec = self.binding.codec();
-        match &key {
-            LogicalKey::Record { .. } => codec.validate_vector_record(&raw)?,
-            LogicalKey::LeafEntry { .. } => codec.validate_leaf_entry(&raw)?,
-            _ => {
-                let _ = codec.decode(&key, raw)?;
-            }
-        }
-        Ok(true)
-    }
-
     /// Warms the read cache for `keys` with batched update-protected reads,
     /// caching the raw bytes without decoding them.
     ///
@@ -2483,96 +2464,6 @@ mod tests {
         assert_eq!(
             raw_builder.into_backend_mutations(),
             typed_builder.into_backend_mutations()
-        );
-    }
-
-    #[tokio::test]
-    async fn exists_validated_for_update_validates_raw_records_and_leaf_entries_zero_alloc() {
-        use crate::api::{IndexConfig, Metric, Value};
-        use crate::storage::test_support::{id, pk};
-        use crate::storage::values::LeafEntry;
-
-        let config = IndexConfig::new(2, Metric::L2).expect("config");
-        let manifest = IndexManifest::new(IndexLifecycle::Active, id(1), config, [5; 32]).unwrap();
-        let codec = ValueCodec::for_index(&manifest);
-        let rec_id = Bytes::from_static(b"rec-1");
-        let rec = VectorRecord::new([1.0_f32, -2.0_f32], Vec::<Value>::new());
-        let code = crate::search::rabitq::ValidatedRaBitQ::encode_origin(&[1.0_f32, -2.0_f32])
-            .unwrap()
-            .into_bytes();
-        let leaf = LeafEntry::new(Vec::<Value>::new(), code);
-
-        let rec_key = LogicalKey::Record {
-            index: id(1),
-            id: rec_id.clone(),
-        };
-        let leaf_key = LogicalKey::LeafEntry {
-            index: id(1),
-            tree_id: TreeId::INITIAL,
-            partition: pk(1),
-            id: rec_id.clone(),
-        };
-        let bad_rec_key = LogicalKey::Record {
-            index: id(1),
-            id: Bytes::from_static(b"bad"),
-        };
-
-        let mut stub = StubTxn::default();
-        stub.data.insert(
-            Bytes::from(keys::encode_key(&rec_key).unwrap()),
-            Bytes::from(codec.encode(&PersistentValue::VectorRecord(rec)).unwrap()),
-        );
-        stub.data.insert(
-            Bytes::from(keys::encode_key(&leaf_key).unwrap()),
-            Bytes::from(codec.encode(&PersistentValue::LeafEntry(leaf)).unwrap()),
-        );
-        stub.data.insert(
-            Bytes::from(keys::encode_key(&bad_rec_key).unwrap()),
-            Bytes::from_static(b"malformed"),
-        );
-
-        let limits = HardLimits {
-            max_key_bytes: 1_024,
-            max_value_bytes: 4_096,
-        };
-        let budget = AdmissionBudget {
-            max_mutations: 8,
-            max_mutation_bytes: 4_096,
-            mutation_key_overhead_bytes: 0,
-        };
-        let mut txn = WriteLogicalTxn::for_index(stub, &manifest, limits, budget);
-
-        assert!(
-            txn.exists_validated_for_update(rec_key.clone())
-                .await
-                .unwrap()
-        );
-        assert!(
-            txn.exists_validated_for_update(leaf_key.clone())
-                .await
-                .unwrap()
-        );
-        assert_eq!((txn.raw.gets, txn.raw.protected), (2, 2));
-        // Repeat calls hit the update-protected read cache with no extra
-        // backend read or protection.
-        assert!(txn.exists_validated_for_update(rec_key).await.unwrap());
-        assert!(txn.exists_validated_for_update(leaf_key).await.unwrap());
-        assert_eq!((txn.raw.gets, txn.raw.protected), (2, 2));
-
-        assert!(
-            !txn.exists_validated_for_update(LogicalKey::Record {
-                index: id(1),
-                id: Bytes::from_static(b"missing"),
-            })
-            .await
-            .unwrap()
-        );
-        assert_eq!(
-            txn.exists_validated_for_update(bad_rec_key)
-                .await
-                .unwrap_err()
-                .kind(),
-            ErrorKind::Corruption
         );
     }
 

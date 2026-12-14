@@ -283,6 +283,22 @@ impl ScannerControl {
         true
     }
 
+    /// Re-tracks `manifest`'s index if it was evicted, then schedules its
+    /// confirmation scan. Foreground mutations call this because the hints
+    /// they mark on leaves they never read (delete and move-out sources)
+    /// reach maintenance only through that scan.
+    pub(super) fn request_confirmation_for(
+        &mut self,
+        manifest: &Arc<IndexManifest>,
+        now: Instant,
+    ) -> bool {
+        if self.closed {
+            return false;
+        }
+        self.ensure_tracked(Arc::clone(manifest), false);
+        self.request_confirmation(manifest.logical_index_id(), now)
+    }
+
     pub(super) fn request_confirmation(&mut self, index: LogicalIndexId, now: Instant) -> bool {
         if self.closed {
             return false;

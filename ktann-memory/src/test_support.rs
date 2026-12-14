@@ -240,6 +240,9 @@ impl TestConfig {
 pub(crate) struct Control {
     pub(crate) config: TestConfig,
     counts: Mutex<OperationCounts>,
+    /// Keys passed to point reads while a log is armed by
+    /// [`MemoryBackend::record_point_reads`].
+    point_reads: Mutex<Option<Vec<Bytes>>>,
     active: AtomicUsize,
 }
 
@@ -258,12 +261,25 @@ impl Control {
         Self {
             config,
             counts: Mutex::default(),
+            point_reads: Mutex::default(),
             active: AtomicUsize::new(0),
         }
     }
 
     pub(crate) fn count(&self, update: impl FnOnce(&mut OperationCounts)) {
         update(&mut self.counts.lock().expect("counts lock poisoned"));
+    }
+
+    /// Appends `keys` to the point-read log when one is armed.
+    pub(crate) fn log_point_reads(&self, keys: &[Bytes]) {
+        if let Some(log) = self
+            .point_reads
+            .lock()
+            .expect("point-read log lock poisoned")
+            .as_mut()
+        {
+            log.extend_from_slice(keys);
+        }
     }
 
     pub(crate) fn admit(self: &Arc<Self>) -> Result<Lease> {
@@ -343,6 +359,30 @@ impl MemoryBackend {
     /// Resets operation counts without changing data or faults.
     pub fn reset_operation_counts(&self) {
         *self.control.counts.lock().expect("counts lock poisoned") = OperationCounts::default();
+    }
+
+    /// Starts logging every key passed to a point read (`get`, `batch_get`,
+    /// and the point half of `batch_get_and_scan`), discarding any earlier
+    /// log. Keys a transaction serves from its own cache never reach the
+    /// backend and are not logged.
+    pub fn record_point_reads(&self) {
+        *self
+            .control
+            .point_reads
+            .lock()
+            .expect("point-read log lock poisoned") = Some(Vec::new());
+    }
+
+    /// Stops logging and returns the keys read since
+    /// [`record_point_reads`](Self::record_point_reads), in call order.
+    #[must_use]
+    pub fn take_point_reads(&self) -> Vec<Bytes> {
+        self.control
+            .point_reads
+            .lock()
+            .expect("point-read log lock poisoned")
+            .take()
+            .unwrap_or_default()
     }
 
     /// Appends a fault for the next commit attempt.
