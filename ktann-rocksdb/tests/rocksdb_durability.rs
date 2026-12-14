@@ -178,7 +178,10 @@ fn crash_worker(path: &Path) -> BulkWorkerOptions {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "child process spawned by bulk_build_crash_boundaries_keep_receipted_and_published_data"]
 async fn bulk_build_crash_child() {
-    let phase = std::env::var(CRASH_PHASE_ENV).expect("crash phase");
+    // Only the parent test sets the phase; any other `--ignored` run is a no-op.
+    let Ok(phase) = std::env::var(CRASH_PHASE_ENV) else {
+        return;
+    };
     let path = PathBuf::from(std::env::var(CRASH_PATH_ENV).expect("crash path"));
     let runtime = crash_runtime(&path);
     let config = IndexConfig::new(CRASH_DIMENSION, Metric::L2)
