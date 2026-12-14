@@ -30,6 +30,8 @@ pub struct Index<B: Backend> {
     runtime: Arc<RuntimeHandle<B>>,
     name: IndexName,
     manifest: Arc<IndexManifest>,
+    /// Deadline and cancellation applied to every operation on this handle.
+    operation: OperationOptions,
 }
 
 impl<B: Backend> Index<B> {
@@ -59,7 +61,22 @@ impl<B: Backend> Index<B> {
             runtime,
             name,
             manifest,
+            operation: OperationOptions::default(),
         })
+    }
+
+    /// Returns a handle whose every operation runs under `operation`
+    /// (deadline and cancellation); the original handle is unchanged.
+    ///
+    /// Clones of the returned handle keep the same control. Handles that
+    /// operations return, such as an `Index` from
+    /// `open_index`, start with default control.
+    #[must_use]
+    pub fn with_operation(&self, operation: OperationOptions) -> Self {
+        Self {
+            operation,
+            ..self.clone()
+        }
     }
 
     /// Returns the caller-chosen Index Name used to open this handle.
@@ -91,16 +108,7 @@ impl<B: Backend> Index<B> {
     /// Runtime's bounded contention policy, and a commit of unknown outcome is
     /// returned as [`ErrorKind::CommitOutcomeUnknown`] without a retry.
     pub async fn insert(&self, record: Record) -> Result<()> {
-        self.insert_with_control(record, OperationOptions::default())
-            .await
-    }
-
-    /// Inserts one Vector Record with explicit operation control.
-    pub async fn insert_with_control(
-        &self,
-        record: Record,
-        operation_options: OperationOptions,
-    ) -> Result<()> {
+        let operation_options = self.operation.clone();
         match self
             .run_single_mutation(
                 Operation::Insert,
@@ -123,17 +131,7 @@ impl<B: Backend> Index<B> {
     /// payload, which stays distinct from absence. Validation, retry, and
     /// commit-outcome behavior match [`insert`](Self::insert).
     pub async fn upsert(&self, record: Record) -> Result<UpsertResult> {
-        self.upsert_with_control(record, OperationOptions::default())
-            .await
-    }
-
-    /// Creates or fully replaces one Vector Record with explicit operation
-    /// control.
-    pub async fn upsert_with_control(
-        &self,
-        record: Record,
-        operation_options: OperationOptions,
-    ) -> Result<UpsertResult> {
+        let operation_options = self.operation.clone();
         match self
             .run_single_mutation(
                 Operation::Upsert,
@@ -155,16 +153,7 @@ impl<B: Backend> Index<B> {
     /// Leaf Entry, and any Opaque Payload. Validation, retry, and
     /// commit-outcome behavior match [`insert`](Self::insert).
     pub async fn delete(&self, id: Bytes) -> Result<bool> {
-        self.delete_with_control(id, OperationOptions::default())
-            .await
-    }
-
-    /// Deletes one Vector Record with explicit operation control.
-    pub async fn delete_with_control(
-        &self,
-        id: Bytes,
-        operation_options: OperationOptions,
-    ) -> Result<bool> {
+        let operation_options = self.operation.clone();
         match self
             .run_single_mutation(Operation::Delete, Mutation::Delete(id), operation_options)
             .await?
@@ -183,17 +172,8 @@ impl<B: Backend> Index<B> {
     /// Any item failure returns one operation error carrying the input
     /// position and no partial outcomes. Retry and commit-outcome behavior
     /// match [`insert`](Self::insert).
-    pub async fn batch_mutate(&self, mutations: Vec<Mutation>) -> Result<Vec<MutationOutcome>> {
-        self.batch_mutate_with_control(mutations, OperationOptions::default())
-            .await
-    }
-
-    /// Applies one atomic mutation batch with explicit operation control.
-    pub async fn batch_mutate_with_control(
-        &self,
-        mut mutations: Vec<Mutation>,
-        operation_options: OperationOptions,
-    ) -> Result<Vec<MutationOutcome>> {
+    pub async fn batch_mutate(&self, mut mutations: Vec<Mutation>) -> Result<Vec<MutationOutcome>> {
+        let operation_options = self.operation.clone();
         self.validate(&mut mutations)?;
         if mutations.is_empty() {
             return Ok(Vec::new());
@@ -229,16 +209,7 @@ impl<B: Backend> Index<B> {
     /// whole operation; search never commits, so they surface as errors, never
     /// partial state.
     pub async fn search(&self, request: SearchRequest) -> Result<SearchOutcome> {
-        self.search_with_control(request, OperationOptions::default())
-            .await
-    }
-
-    /// Runs one bounded approximate search with explicit operation control.
-    pub async fn search_with_control(
-        &self,
-        request: SearchRequest,
-        operation_options: OperationOptions,
-    ) -> Result<SearchOutcome> {
+        let operation_options = self.operation.clone();
         self.execute_search(self.prepare_search(request)?, operation_options)
             .await
     }
@@ -342,9 +313,8 @@ impl<B: Backend> Index<B> {
     /// short-snapshot backends such as FoundationDB when writes are paused.
     ///
     /// [`VerifyOptions`] bounds the reported issues, the visited logical
-    /// objects, and the resident memory independently, and carries the
-    /// deadline and cancellation control other operations take through their
-    /// `_with_control` companion. Reaching any limit stops the audit and
+    /// objects, and the resident memory independently; deadline and
+    /// cancellation come from [`Self::with_operation`]. Reaching any limit stops the audit and
     /// returns the collected issues with [`VerifyReport::complete`] set to
     /// `false`; only a complete report is conclusive.
     ///
@@ -354,7 +324,7 @@ impl<B: Backend> Index<B> {
     /// or filter values.
     pub async fn verify(&self, options: VerifyOptions) -> Result<VerifyReport> {
         options.validate()?;
-        let operation_options = options.operation_options().clone();
+        let operation_options = self.operation.clone();
         self.run_context_read_inline(Operation::Verify, operation_options, async |context| {
             verify::verify(context, &self.manifest, options).await
         })
@@ -387,7 +357,7 @@ impl<B: Backend> Index<B> {
     ) -> Result<VerifyReport> {
         options.validate()?;
         let encoded_tree_key = self.encode_tree_key(tree_key)?;
-        let operation_options = options.operation_options().clone();
+        let operation_options = self.operation.clone();
         self.run_context_read_inline(Operation::Verify, operation_options, async |context| {
             verify::verify_tree(context, &self.manifest, &encoded_tree_key, options).await
         })
@@ -422,7 +392,7 @@ impl<B: Backend> Index<B> {
     ) -> Result<VerifyReport> {
         options.validate()?;
         let encoded_tree_key = self.encode_tree_key(tree_key)?;
-        let operation_options = options.operation_options().clone();
+        let operation_options = self.operation.clone();
         self.run_context_read_inline(Operation::Verify, operation_options, async |context| {
             verify::verify_partition(
                 context,
@@ -516,17 +486,7 @@ impl<B: Backend> Index<B> {
     /// immediately. The Opaque Payload projection is closed
     /// by [`GetOptions`].
     pub async fn get(&self, id: Bytes, options: GetOptions) -> Result<Option<StoredRecord>> {
-        self.get_with_control(id, options, OperationOptions::default())
-            .await
-    }
-
-    /// Reads one Vector Record with explicit operation control.
-    pub async fn get_with_control(
-        &self,
-        id: Bytes,
-        options: GetOptions,
-        operation_options: OperationOptions,
-    ) -> Result<Option<StoredRecord>> {
+        let operation_options = self.operation.clone();
         validate_id(&id)?;
         let retry = lifecycle::RetryPolicy::from_config(self.runtime.inner.config());
         let include_payload = options.includes_payload();
@@ -551,17 +511,7 @@ impl<B: Backend> Index<B> {
         ids: Vec<Bytes>,
         options: GetOptions,
     ) -> Result<Vec<Option<StoredRecord>>> {
-        self.batch_get_with_control(ids, options, OperationOptions::default())
-            .await
-    }
-
-    /// Reads Vector Records with explicit operation control.
-    pub async fn batch_get_with_control(
-        &self,
-        ids: Vec<Bytes>,
-        options: GetOptions,
-        operation_options: OperationOptions,
-    ) -> Result<Vec<Option<StoredRecord>>> {
+        let operation_options = self.operation.clone();
         validate_ids(&ids)?;
         if ids.is_empty() {
             return Ok(Vec::new());
@@ -586,6 +536,7 @@ impl<B: Backend> Clone for Index<B> {
             runtime: Arc::clone(&self.runtime),
             name: self.name.clone(),
             manifest: Arc::clone(&self.manifest),
+            operation: self.operation.clone(),
         }
     }
 }

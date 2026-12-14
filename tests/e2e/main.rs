@@ -404,7 +404,6 @@ impl Harness {
                 },
                 build_opts,
                 worker_opts,
-                Default::default(),
             )
             .await
         {

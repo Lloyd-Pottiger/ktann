@@ -311,7 +311,11 @@ fn opened_manifest(
 /// projection is closed by the request: `NotLoaded` when the payload was not
 /// requested, `Absent` for a requested but missing payload, and `Present` for
 /// the decoded bytes.
-fn stored_record(id: Bytes, include_payload: bool, group: RecordGroupRead) -> StoredRecord {
+pub(crate) fn stored_record(
+    id: Bytes,
+    include_payload: bool,
+    group: RecordGroupRead,
+) -> StoredRecord {
     let (record, _location, payload) = group.into_parts();
     let (vector, fields) = record.into_parts();
     let payload = match (include_payload, payload) {

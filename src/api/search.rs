@@ -4,7 +4,7 @@ use std::fmt;
 
 use bytes::Bytes;
 
-use super::{Error, IndexConfig, Predicate, Result, validate_id};
+use super::{Error, GetOptions, IndexConfig, Predicate, Result, StoredRecord, validate_id};
 
 pub(crate) const MAX_K: usize = 65_536;
 const MAX_SCANNED_TREE_KEYS: u32 = 65_536;
@@ -64,6 +64,7 @@ pub struct SearchOptions {
     scanned_tree_keys: Option<u32>,
     visited_partitions: Option<u32>,
     leaf_beam_size: Option<u32>,
+    records: Option<GetOptions>,
 }
 
 impl SearchOptions {
@@ -112,6 +113,25 @@ impl SearchOptions {
         validate_override(value, MAX_LEAF_BEAM_SIZE)?;
         self.leaf_beam_size = Some(value);
         Ok(self)
+    }
+
+    /// Returns each hit's stored Vector Record (fields and vector, plus the
+    /// Opaque Payload when `projection` requests it) from the search snapshot.
+    ///
+    /// The records come from the same consistent snapshot that produced the
+    /// hits, so they always match the reranked vectors, unlike a separate
+    /// `batch_get`. It costs one extra bounded point-read batch for the
+    /// `<= k` hits; searches without this option read nothing extra.
+    #[must_use]
+    pub const fn with_records(mut self, projection: GetOptions) -> Self {
+        self.records = Some(projection);
+        self
+    }
+
+    /// Returns the requested per-hit record projection.
+    #[must_use]
+    pub const fn records(self) -> Option<GetOptions> {
+        self.records
     }
 
     /// Returns the leaf-level base beam width override.
@@ -271,6 +291,7 @@ impl fmt::Debug for SearchRequest {
 pub struct SearchHit {
     id: Bytes,
     distance: f64,
+    record: Option<StoredRecord>,
 }
 
 impl SearchHit {
@@ -279,7 +300,17 @@ impl SearchHit {
     pub(crate) fn from_validated(id: Bytes, distance: f64) -> Self {
         debug_assert!(validate_id(&id).is_ok());
         debug_assert!(distance.is_finite());
-        Self { id, distance }
+        Self {
+            id,
+            distance,
+            record: None,
+        }
+    }
+
+    /// Attaches the hit's record read from the search snapshot.
+    pub(crate) fn set_record(&mut self, record: StoredRecord) {
+        debug_assert_eq!(record.id(), &self.id);
+        self.record = Some(record);
     }
 
     /// Returns the opaque Record ID.
@@ -293,6 +324,13 @@ impl SearchHit {
     pub const fn distance(&self) -> f64 {
         self.distance
     }
+
+    /// Returns the stored Vector Record when requested through
+    /// [`SearchOptions::with_records`].
+    #[must_use]
+    pub const fn record(&self) -> Option<&StoredRecord> {
+        self.record.as_ref()
+    }
 }
 
 impl fmt::Debug for SearchHit {
@@ -301,6 +339,7 @@ impl fmt::Debug for SearchHit {
             .debug_struct("SearchHit")
             .field("id", &"[REDACTED]")
             .field("distance", &self.distance)
+            .field("record", &self.record)
             .finish()
     }
 }

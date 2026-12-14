@@ -470,7 +470,6 @@ async fn unkeyed_build_reports_real_stage_metrics_and_reuses_published_index() {
             super::common::record_stream(recs),
             construction_options(),
             opts.clone(),
-            Default::default(),
         )
         .await
         .unwrap();
@@ -481,12 +480,7 @@ async fn unkeyed_build_reports_real_stage_metrics_and_reuses_published_index() {
     assert_eq!(report.rotation_seed(), job.index_manifest().rotation_seed());
 
     let (_, reused) = job
-        .complete_with_report(
-            std::iter::empty,
-            construction_options(),
-            opts,
-            Default::default(),
-        )
+        .complete_with_report(std::iter::empty, construction_options(), opts)
         .await
         .unwrap();
     assert!(reused.ingest().is_zero() && reused.construct().is_zero() && reused.emit().is_zero());
@@ -549,7 +543,6 @@ async fn memory_bounded_upper_tree_plans_level2_per_shard_group() {
             super::common::record_stream(records),
             construction_options(),
             opts.clone(),
-            Default::default(),
         )
         .await
         .unwrap();

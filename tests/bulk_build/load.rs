@@ -256,16 +256,15 @@ async fn cancellation_mid_load_recovers_cleanly_on_reopen() {
     gate.arm(3);
     let cancel = CancellationToken::new();
     let ctrl = OperationOptions::default().with_cancellation(cancel.clone());
-    let worker_job = job.clone();
+    let worker_job = job.with_operation(ctrl);
     let opts_c = opts.clone();
     let recs_c = Arc::clone(&records);
     let pending = tokio::spawn(async move {
         worker_job
-            .complete_with_control(
+            .complete(
                 super::common::record_stream(recs_c),
                 construction_options(),
                 opts_c,
-                ctrl,
             )
             .await
     });

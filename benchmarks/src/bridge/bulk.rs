@@ -430,12 +430,8 @@ impl<B: Backend> Build<B> {
             .job
             .as_ref()
             .expect("reserved build")
-            .complete_with_report(
-                move || source.iter(),
-                self.options,
-                self.worker.clone(),
-                control,
-            )
+            .with_operation(control)
+            .complete_with_report(move || source.iter(), self.options, self.worker.clone())
             .await?;
         self.report
             .as_object_mut()

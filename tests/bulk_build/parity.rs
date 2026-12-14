@@ -165,7 +165,6 @@ async fn in_memory_and_disk_modes_match_each_other_and_online_leaf_values() {
                 BulkWorkerOptions::new()
                     .with_workspace(work_mem.clone())
                     .unwrap(),
-                Default::default(),
             )
             .await
             .unwrap();
@@ -194,7 +193,6 @@ async fn in_memory_and_disk_modes_match_each_other_and_online_leaf_values() {
                 super::common::record_stream(recs_disk),
                 construction_options(),
                 disk_opts,
-                Default::default(),
             )
             .await
             .unwrap();
@@ -219,7 +217,6 @@ async fn in_memory_and_disk_modes_match_each_other_and_online_leaf_values() {
                 super::common::record_stream(recs_ref),
                 construction_options().with_refinement_rounds(2).unwrap(),
                 disk_ref_opts,
-                Default::default(),
             )
             .await
             .unwrap();
@@ -264,7 +261,6 @@ async fn in_memory_and_disk_modes_match_each_other_and_online_leaf_values() {
                 std::iter::empty,
                 construction_options(),
                 BulkWorkerOptions::new(),
-                Default::default(),
             )
             .await
             .unwrap();
@@ -414,7 +410,6 @@ async fn optional_workspace_runs_resident_and_rejects_spill_cleanly() {
             super::common::record_stream(records),
             construction_options(),
             BulkWorkerOptions::new(),
-            Default::default(),
         )
         .await
         .unwrap();
@@ -477,7 +472,6 @@ async fn fits_in_memory_accounts_for_wide_strings_and_large_payloads() {
                 .unwrap()
                 .with_memory_bytes(2 * 1024 * 1024)
                 .unwrap(),
-            Default::default(),
         )
         .await
         .unwrap();
@@ -525,7 +519,6 @@ async fn fits_in_memory_accounts_for_wide_strings_and_large_payloads() {
                 .unwrap()
                 .with_memory_bytes(8 * 1024 * 1024)
                 .unwrap(),
-            Default::default(),
         )
         .await
         .unwrap();
@@ -554,7 +547,6 @@ async fn fits_in_memory_accounts_for_wide_strings_and_large_payloads() {
             BulkWorkerOptions::new()
                 .with_memory_bytes(64 * 1024 * 1024)
                 .unwrap(),
-            Default::default(),
         )
         .await
         .unwrap();
@@ -604,7 +596,6 @@ async fn multi_level_spill_over_64_shards_and_grouped_upper_tree_verifies() {
                 .unwrap()
                 .with_parallelism(2)
                 .unwrap(),
-            Default::default(),
         )
         .await
         .unwrap();

@@ -55,10 +55,12 @@ impl<B: Backend> Index<B> {
 }
 ```
 
-Create, open, drop, record reads/mutations, and search have companion
-`_with_control` forms accepting `OperationOptions`; their simple forms use
-default operation control. `shutdown` has no control variant. For `verify`,
-deadline and cancellation control are part of `VerifyOptions`.
+Deadline and cancellation are handle-scoped: `Runtime`, `Index`, and
+`BulkBuildJob` each provide `with_operation(&self, OperationOptions) -> Self`,
+returning a cheap handle whose every operation (and every clone's) runs under
+that control while the original handle keeps its own. Handles returned by
+operations, such as an `Index` from `open_index`, start with default control.
+`shutdown` ignores operation control.
 
 Runtime construction validates all process configuration and starts maintenance
 workers immediately when `maintenance_workers > 0`. Successful Runtime shutdown
@@ -189,7 +191,10 @@ the expression is TRUE. Compare-to-NULL and NULL in `IN` are invalid.
 `And([])` is TRUE; `Or([])` and `In([])` are FALSE. Limits are 1,024 AST nodes,
 depth 64, and 1,024 values per `IN`. `Predicate::validate(&self, fields)`
 validates structure, bounds, field bindings, and non-NULL typed literals by
-shared reference without mutating the predicate.
+shared reference without mutating the predicate. Builders (`Predicate::eq`,
+`ne`, `lt`, `le`, `gt`, `ge`, `is_in`, `is_null`, `is_not_null`, the
+flattening `and`/`or` combinators, and `!` for `Not`) produce the same AST, and
+`IndexConfig::field_id(name)` resolves a schema field's `FieldId` by name.
 
 ## 4. Immutable and runtime configuration
 
@@ -279,18 +284,24 @@ search reranks certified candidates up to its `k`- and dimension-derived cap
 candidates.
 `SearchOptions` may override `scanned_tree_keys`, `visited_partitions`, and
 `leaf_beam_size` per request (`leaf_beam_size` controls traversal width while
-`visited_partitions` still bounds total work). See
+`visited_partitions` still bounds total work), and `with_records(GetOptions)`
+requests each hit's stored record. See
 [Search](search.md#6-search-algorithm) for filtered vs unfiltered traversal.
 
 Leaf Entry scans have no separate budget; all entries in an admitted leaf are
 considered and counted in a 64-bit counter with no exhaustion flag.
 
-`SearchOutcome` contains ordered `SearchHit`s (`id()` and exact `f64`
-`distance()`, with no public constructor), `SearchBudgetUsage`
+`SearchOutcome` contains ordered `SearchHit`s (`id()`, exact `f64`
+`distance()`, and `record()`, with no public constructor), `SearchBudgetUsage`
 (`scanned_tree_keys`, `visited_partitions`, `visited_leaf_entries`, and
 observational `exact_rerank_candidates`), and `SearchBudgetExhaustion`
-(`scanned_tree_keys`, `visited_partitions`, and `exact_rerank_candidates`). Payload and stored fields are
-loaded through `get`/`batch_get` rather than search.
+(`scanned_tree_keys`, `visited_partitions`, and `exact_rerank_candidates`).
+`record()` is `None` unless `SearchOptions::with_records` was set; then it is
+the hit's `StoredRecord` (vector, fields, and the `GetOptions` payload
+projection) read from the search's own snapshot after reranking, so it always
+matches the returned hit. The projection costs one bounded point-read batch
+per chunk of hits (64 hits with payloads); a hit whose Record Group is absent in
+that snapshot is `Corruption`. Searches without it read nothing extra.
 
 Search success means all returned hits are valid and exactly reranked; it does
 not mean the global top-k was explored. There is no completeness flag, quality
@@ -515,9 +526,9 @@ impl UnitReceipt {
 }
 ```
 
-`start_bulk_build`, `open_bulk_build`, `status`, `complete`, and `abort` also
-expose `_with_control` variants accepting `OperationOptions`; the primitives
-cancel when their future is dropped. Repeating an identical
+`start_bulk_build`, `open_bulk_build`, `status`, `complete`, and `abort` run
+under the handle's `with_operation` control; the primitives also cancel when
+their future is dropped. Repeating an identical
 `start_bulk_build` recovers the reservation; `open_bulk_build` recovers an
 in-flight `Building` job without source I/O and rejects already-`Active`
 indexes with `InvalidArgument`. Incomplete builds are rejected by ordinary

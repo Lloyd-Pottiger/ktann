@@ -11,9 +11,9 @@ use std::time::Instant;
 
 use bytes::Bytes;
 use ktann::api::{
-    CompareOp, DataType, ErrorKind, FieldId, FieldSchema, Index, IndexConfig, Metric,
-    OperationOptions, Predicate, Record, SearchOptions, SearchOutcome, SearchRequest, Value,
-    VerifyOptions,
+    CompareOp, DataType, ErrorKind, FieldId, FieldSchema, GetOptions, Index, IndexConfig, Metric,
+    OperationOptions, PayloadProjection, Predicate, Record, SearchOptions, SearchOutcome,
+    SearchRequest, Value, VerifyOptions,
 };
 use ktann::runtime::Runtime;
 use ktann::storage::backend::{Backend, ScanLimits, WriteTxn};
@@ -616,15 +616,24 @@ async fn cancellation_and_deadline_fail_the_whole_operation() {
     let cancellation = CancellationToken::new();
     cancellation.cancel();
     let options = OperationOptions::default().with_cancellation(cancellation);
-    let error = index
-        .search_with_control(search_request(4), options)
+    // Control is scoped to the returned handle and its clones only.
+    let scoped = index.with_operation(options);
+    for handle in [&scoped, &scoped.clone()] {
+        let error = handle
+            .search(search_request(4))
+            .await
+            .expect_err("cancelled search");
+        assert_eq!(error.kind(), ErrorKind::Cancelled);
+    }
+    index
+        .search(search_request(4))
         .await
-        .expect_err("cancelled search");
-    assert_eq!(error.kind(), ErrorKind::Cancelled);
+        .expect("unscoped handle");
 
     let options = OperationOptions::default().with_deadline(Instant::now());
     let error = index
-        .search_with_control(search_request(4), options)
+        .with_operation(options)
+        .search(search_request(4))
         .await
         .expect_err("expired deadline");
     assert_eq!(error.kind(), ErrorKind::DeadlineExceeded);
@@ -1105,10 +1114,8 @@ async fn active_search_yields_and_cancels_with_ready_only_storage() {
             let options = OperationOptions::default().with_cancellation(cancellation.clone());
             let task = tokio::spawn(async move {
                 search_index
-                    .search_with_control(
-                        SearchRequest::new(vec![0.0; 8], RECORD_COUNT).unwrap(),
-                        options,
-                    )
+                    .with_operation(options)
+                    .search(SearchRequest::new(vec![0.0; 8], RECORD_COUNT).unwrap())
                     .await
             });
             loop {
@@ -2783,5 +2790,82 @@ async fn cold_leaf_search_pipelines_counter_and_body_in_one_rtt_with_warm_parity
     }
 
     cold_rt.shutdown().await.expect("shutdown cold");
+    runtime.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hit_record_projection_reads_the_search_snapshot_only_on_request() {
+    let (backend, runtime, index) = setup().await;
+    let rows: Vec<Row> = (0..12_u8)
+        .map(|i| {
+            let score = (i % 3 != 0).then_some(i64::from(i) * 10);
+            (format!("r{i:02}").into_bytes(), f32::from(i), 1, score)
+        })
+        .collect();
+    for (ordinal, row) in rows.iter().enumerate() {
+        let mut record = record(row);
+        if ordinal % 2 == 0 {
+            record = record
+                .with_payload(Bytes::from(format!("payload-{ordinal}")))
+                .expect("valid payload");
+        }
+        index.insert(record).await.expect("insert record");
+    }
+    let config = index.config();
+    let score = config.field_id("score").expect("named field");
+    assert_eq!(score, FieldId(1));
+    assert_eq!(config.field_id("missing"), None);
+    let request = |options: SearchOptions| {
+        search_request(4)
+            .with_predicate(Predicate::is_not_null(score).and(Predicate::ge(score, Value::I64(0))))
+            .with_options(options)
+    };
+
+    let check = |outcome: &SearchOutcome, projection: GetOptions| {
+        for hit in &outcome.hits {
+            let stored = hit.record().expect("projected record");
+            let ordinal = rows
+                .iter()
+                .position(|row| row.0.as_slice() == hit.id().as_ref())
+                .expect("known hit");
+            let (_, x, bucket, score) = &rows[ordinal];
+            assert_eq!(stored.id(), hit.id());
+            assert_eq!(stored.vector(), &[*x]);
+            assert_eq!(
+                stored.fields(),
+                &[Value::I64(*bucket), score.map_or(Value::Null, Value::I64)]
+            );
+            let expected_payload = match (projection.includes_payload(), ordinal % 2 == 0) {
+                (false, _) => PayloadProjection::NotLoaded,
+                (true, true) => {
+                    PayloadProjection::Present(Bytes::from(format!("payload-{ordinal}")))
+                }
+                (true, false) => PayloadProjection::Absent,
+            };
+            assert_eq!(stored.payload(), &expected_payload);
+        }
+    };
+    for projection in [GetOptions::default(), GetOptions::default().with_payload()] {
+        let options = SearchOptions::default().with_records(projection);
+        // The first projected search runs against cold caches.
+        let first = index.search(request(options)).await.expect("search");
+        check(&first, projection);
+
+        // Against warm caches the projection costs exactly one extra
+        // point-read batch for the `<= k` hits, and nothing when off.
+        backend.reset_operation_counts();
+        let plain = index
+            .search(request(SearchOptions::default()))
+            .await
+            .expect("search");
+        let plain_batch_gets = backend.operation_counts().batch_get;
+        assert!(plain.hits.iter().all(|hit| hit.record().is_none()));
+        backend.reset_operation_counts();
+        let warm = index.search(request(options)).await.expect("search");
+        assert_eq!(backend.operation_counts().batch_get, plain_batch_gets + 1);
+        assert_eq!(hit_parts(&warm), hit_parts(&plain));
+        assert_eq!(hit_parts(&first), hit_parts(&plain));
+        check(&warm, projection);
+    }
     runtime.shutdown().await.expect("shutdown");
 }

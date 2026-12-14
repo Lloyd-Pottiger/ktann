@@ -549,3 +549,38 @@ fn internal_partition_configuration_enforces_fanout_bounds() {
         .with_leaf_partition_entries(1_024, 65_536)
         .unwrap();
 }
+
+#[test]
+fn predicate_builders_match_the_explicit_ast() {
+    use ktann::api::{CompareOp, FieldId, Predicate, Value};
+
+    let (a, b) = (FieldId(0), FieldId(1));
+    let compare = |field, op, value| Predicate::Compare { field, op, value };
+    for (built, op) in [
+        (Predicate::eq(a, Value::I64(1)), CompareOp::Eq),
+        (Predicate::ne(a, Value::I64(1)), CompareOp::NotEq),
+        (Predicate::lt(a, Value::I64(1)), CompareOp::Lt),
+        (Predicate::le(a, Value::I64(1)), CompareOp::LessOrEqual),
+        (Predicate::gt(a, Value::I64(1)), CompareOp::Gt),
+        (Predicate::ge(a, Value::I64(1)), CompareOp::GreaterOrEqual),
+    ] {
+        assert_eq!(built, compare(a, op, Value::I64(1)));
+    }
+    // `and` / `or` flatten left-nested chains; `!` is SQL three-valued NOT.
+    let built = Predicate::eq(a, Value::I64(1))
+        .and(Predicate::is_in(b, [Value::I64(2), Value::I64(3)]))
+        .and(!Predicate::is_null(b))
+        .or(Predicate::is_not_null(a));
+    let explicit = Predicate::Or(vec![
+        Predicate::And(vec![
+            compare(a, CompareOp::Eq, Value::I64(1)),
+            Predicate::In {
+                field: b,
+                values: vec![Value::I64(2), Value::I64(3)],
+            },
+            Predicate::Not(Box::new(Predicate::IsNull(b))),
+        ]),
+        Predicate::IsNotNull(a),
+    ]);
+    assert_eq!(built, explicit);
+}

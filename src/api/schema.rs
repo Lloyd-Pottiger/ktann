@@ -220,6 +220,15 @@ pub enum Predicate {
     IsNotNull(FieldId),
 }
 
+/// SQL three-valued `NOT`.
+impl std::ops::Not for Predicate {
+    type Output = Self;
+
+    fn not(self) -> Self {
+        Self::Not(Box::new(self))
+    }
+}
+
 impl fmt::Debug for Predicate {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str("Predicate([REDACTED])")
@@ -227,6 +236,91 @@ impl fmt::Debug for Predicate {
 }
 
 impl Predicate {
+    /// Builds `field = value`.
+    #[must_use]
+    pub const fn eq(field: FieldId, value: Value) -> Self {
+        Self::compare(field, CompareOp::Eq, value)
+    }
+
+    /// Builds `field <> value`.
+    #[must_use]
+    pub const fn ne(field: FieldId, value: Value) -> Self {
+        Self::compare(field, CompareOp::NotEq, value)
+    }
+
+    /// Builds `field < value`.
+    #[must_use]
+    pub const fn lt(field: FieldId, value: Value) -> Self {
+        Self::compare(field, CompareOp::Lt, value)
+    }
+
+    /// Builds `field <= value`.
+    #[must_use]
+    pub const fn le(field: FieldId, value: Value) -> Self {
+        Self::compare(field, CompareOp::LessOrEqual, value)
+    }
+
+    /// Builds `field > value`.
+    #[must_use]
+    pub const fn gt(field: FieldId, value: Value) -> Self {
+        Self::compare(field, CompareOp::Gt, value)
+    }
+
+    /// Builds `field >= value`.
+    #[must_use]
+    pub const fn ge(field: FieldId, value: Value) -> Self {
+        Self::compare(field, CompareOp::GreaterOrEqual, value)
+    }
+
+    const fn compare(field: FieldId, op: CompareOp, value: Value) -> Self {
+        Self::Compare { field, op, value }
+    }
+
+    /// Builds `field IN (values)`; an empty list is false.
+    #[must_use]
+    pub fn is_in(field: FieldId, values: impl IntoIterator<Item = Value>) -> Self {
+        Self::In {
+            field,
+            values: values.into_iter().collect(),
+        }
+    }
+
+    /// Builds `field IS NULL`.
+    #[must_use]
+    pub const fn is_null(field: FieldId) -> Self {
+        Self::IsNull(field)
+    }
+
+    /// Builds `field IS NOT NULL`.
+    #[must_use]
+    pub const fn is_not_null(field: FieldId) -> Self {
+        Self::IsNotNull(field)
+    }
+
+    /// Conjoins `self` with `other`, extending an existing top-level `And`.
+    #[must_use]
+    pub fn and(self, other: Self) -> Self {
+        match self {
+            Self::And(mut children) => {
+                children.push(other);
+                Self::And(children)
+            }
+            first => Self::And(vec![first, other]),
+        }
+    }
+
+    /// Disjoins `self` with `other`, extending an existing top-level `Or`.
+    #[must_use]
+    pub fn or(self, other: Self) -> Self {
+        match self {
+            Self::Or(mut children) => {
+                children.push(other);
+                Self::Or(children)
+            }
+            first => Self::Or(vec![first, other]),
+        }
+    }
+
     pub(crate) const MAX_NODES: usize = MAX_PREDICATE_NODES;
     pub(crate) const MAX_DEPTH: usize = MAX_PREDICATE_DEPTH;
     pub(crate) const MAX_IN_VALUES: usize = MAX_IN_VALUES;

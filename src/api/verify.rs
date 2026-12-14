@@ -5,7 +5,7 @@ use std::fmt;
 
 use bytes::Bytes;
 
-use super::{Error, LogicalIndexId, OperationOptions, PartitionKey, Result};
+use super::{Error, LogicalIndexId, PartitionKey, Result};
 
 const DEFAULT_ISSUES: usize = 100;
 const MAX_ISSUES: usize = 10_000;
@@ -34,7 +34,7 @@ pub enum VerifyMode {
     Quiescent,
 }
 
-/// Resource and operation-control limits for one read-only verification.
+/// Resource limits for one read-only verification.
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct VerifyOptions {
@@ -42,7 +42,6 @@ pub struct VerifyOptions {
     object_limit: u64,
     memory_limit_bytes: u64,
     mode: VerifyMode,
-    operation: OperationOptions,
 }
 
 impl Default for VerifyOptions {
@@ -52,7 +51,6 @@ impl Default for VerifyOptions {
             object_limit: DEFAULT_OBJECTS,
             memory_limit_bytes: DEFAULT_MEMORY_BYTES,
             mode: VerifyMode::default(),
-            operation: OperationOptions::default(),
         }
     }
 }
@@ -83,13 +81,6 @@ impl VerifyOptions {
     #[must_use]
     pub const fn with_mode(mut self, mode: VerifyMode) -> Self {
         self.mode = mode;
-        self
-    }
-
-    /// Sets deadline and cancellation control for the verification audit.
-    #[must_use]
-    pub fn with_operation_options(mut self, operation: OperationOptions) -> Self {
-        self.operation = operation;
         self
     }
 
@@ -129,12 +120,6 @@ impl VerifyOptions {
     #[must_use]
     pub const fn mode(&self) -> VerifyMode {
         self.mode
-    }
-
-    /// Returns deadline and cancellation control.
-    #[must_use]
-    pub const fn operation_options(&self) -> &OperationOptions {
-        &self.operation
     }
 }
 

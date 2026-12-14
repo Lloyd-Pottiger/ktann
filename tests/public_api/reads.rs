@@ -790,7 +790,8 @@ async fn cancellation_and_deadline_fail_reads_before_work() {
     let options = OperationOptions::default().with_cancellation(cancellation);
     let error = fixture
         .index
-        .get_with_control(Bytes::from_static(b"alpha"), GetOptions::default(), options)
+        .with_operation(options)
+        .get(Bytes::from_static(b"alpha"), GetOptions::default())
         .await
         .expect_err("cancelled get fails");
     assert_eq!(error.kind(), ErrorKind::Cancelled);
@@ -798,11 +799,8 @@ async fn cancellation_and_deadline_fail_reads_before_work() {
     let options = OperationOptions::default().with_deadline(Instant::now());
     let error = fixture
         .index
-        .batch_get_with_control(
-            vec![Bytes::from_static(b"alpha")],
-            GetOptions::default(),
-            options,
-        )
+        .with_operation(options)
+        .batch_get(vec![Bytes::from_static(b"alpha")], GetOptions::default())
         .await
         .expect_err("expired deadline fails");
     assert_eq!(error.kind(), ErrorKind::DeadlineExceeded);
@@ -1444,26 +1442,18 @@ async fn cancellation_and_deadline_stop_read_and_search_retries_cleanly() {
             let operation = async {
                 match op {
                     "get" => index
-                        .get_with_control(
-                            Bytes::from_static(b"alpha"),
-                            GetOptions::default(),
-                            options,
-                        )
+                        .with_operation(options)
+                        .get(Bytes::from_static(b"alpha"), GetOptions::default())
                         .await
                         .map(|_| ()),
                     "batch_get" => index
-                        .batch_get_with_control(
-                            vec![Bytes::from_static(b"alpha")],
-                            GetOptions::default(),
-                            options,
-                        )
+                        .with_operation(options)
+                        .batch_get(vec![Bytes::from_static(b"alpha")], GetOptions::default())
                         .await
                         .map(|_| ()),
                     _ => index
-                        .search_with_control(
-                            SearchRequest::new([1.0_f32, 0.0], 1).expect("request"),
-                            options,
-                        )
+                        .with_operation(options)
+                        .search(SearchRequest::new([1.0_f32, 0.0], 1).expect("request"))
                         .await
                         .map(|_| ()),
                 }

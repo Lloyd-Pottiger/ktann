@@ -319,19 +319,15 @@ async fn cancellation_and_deadline_fail_before_storage_work() {
     let cancellation = CancellationToken::new();
     cancellation.cancel();
     let error = index
-        .insert_with_control(
-            record(&rid(1), 1.0, 1),
-            OperationOptions::default().with_cancellation(cancellation),
-        )
+        .with_operation(OperationOptions::default().with_cancellation(cancellation))
+        .insert(record(&rid(1), 1.0, 1))
         .await
         .expect_err("cancelled before admission");
     assert_eq!(error.kind(), ErrorKind::Cancelled);
 
     let error = index
-        .insert_with_control(
-            record(&rid(1), 1.0, 1),
-            OperationOptions::default().with_deadline(Instant::now()),
-        )
+        .with_operation(OperationOptions::default().with_deadline(Instant::now()))
+        .insert(record(&rid(1), 1.0, 1))
         .await
         .expect_err("expired deadline");
     assert_eq!(error.kind(), ErrorKind::DeadlineExceeded);

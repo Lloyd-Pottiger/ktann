@@ -366,6 +366,8 @@ pub struct BulkBuildJob<B: Backend> {
     name: IndexName,
     manifest: IndexManifest,
     request: BuildRequest,
+    /// Deadline and cancellation applied to every operation on this handle.
+    operation: OperationOptions,
 }
 
 impl<B: Backend> BulkBuildJob<B> {
@@ -380,6 +382,21 @@ impl<B: Backend> BulkBuildJob<B> {
             name,
             manifest,
             request,
+            operation: OperationOptions::default(),
+        }
+    }
+
+    /// Returns a handle whose every operation runs under `operation`
+    /// (deadline and cancellation); the original handle is unchanged.
+    ///
+    /// Clones of the returned handle keep the same control. Handles that
+    /// operations return, such as an `Index` from
+    /// `open_index`, start with default control.
+    #[must_use]
+    pub fn with_operation(&self, operation: OperationOptions) -> Self {
+        Self {
+            operation,
+            ..self.clone()
         }
     }
 
@@ -445,11 +462,7 @@ impl<B: Backend> BulkBuildJob<B> {
 
     /// Reads the original Logical Index's current lifecycle.
     pub async fn status(&self) -> Result<BulkBuildStatus> {
-        self.status_with_control(OperationOptions::default()).await
-    }
-
-    /// Reads status with explicit cancellation and deadline control.
-    pub async fn status_with_control(&self, options: OperationOptions) -> Result<BulkBuildStatus> {
+        let options = self.operation.clone();
         let retry = self.retry_policy();
         let request = self.request;
         self.runtime
@@ -480,28 +493,7 @@ impl<B: Backend> BulkBuildJob<B> {
         F: Fn() -> I + Send + Sync + 'static,
         I: Iterator<Item = Result<Record>>,
     {
-        self.complete_with_control(
-            source,
-            build_options,
-            worker_options,
-            OperationOptions::default(),
-        )
-        .await
-    }
-
-    /// Completes the build under one cancellation, deadline, and admission scope.
-    pub async fn complete_with_control<F, I>(
-        &self,
-        source: F,
-        build_options: BulkBuildOptions,
-        worker_options: BulkWorkerOptions,
-        control: OperationOptions,
-    ) -> Result<super::Index<B>>
-    where
-        F: Fn() -> I + Send + Sync + 'static,
-        I: Iterator<Item = Result<Record>>,
-    {
-        self.complete_with_report(source, build_options, worker_options, control)
+        self.complete_with_report(source, build_options, worker_options)
             .await
             .map(|(index, _)| index)
     }
@@ -512,13 +504,12 @@ impl<B: Backend> BulkBuildJob<B> {
         source: F,
         build_options: BulkBuildOptions,
         worker_options: BulkWorkerOptions,
-        control: OperationOptions,
     ) -> Result<(super::Index<B>, BulkBuildReport)>
     where
         F: Fn() -> I + Send + Sync + 'static,
         I: Iterator<Item = Result<Record>>,
     {
-        let (control, _drop_guard) = crate::runtime::compute::drop_guarded_options(&control);
+        let (control, _drop_guard) = crate::runtime::compute::drop_guarded_options(&self.operation);
         let (manifest, request, retry) = (self.manifest.clone(), self.request, self.retry_policy());
         let source = Arc::new(source);
         let (active, report) = self
@@ -558,8 +549,7 @@ impl<B: Backend> BulkBuildJob<B> {
             + Send
             + 'static,
     {
-        let (control, _drop_guard) =
-            crate::runtime::compute::drop_guarded_options(&OperationOptions::default());
+        let (control, _drop_guard) = crate::runtime::compute::drop_guarded_options(&self.operation);
         let (manifest, request) = (self.manifest.clone(), self.request);
         self.run_op(Operation::RunBulkBuild, control, move |ctx| async move {
             let limits = ctx.backend_ref().hard_limits();
@@ -676,8 +666,7 @@ impl<B: Backend> BulkBuildJob<B> {
     /// `CommitOutcomeUnknown` is returned, not retried; claiming again fences the uncertain
     /// claim.
     pub async fn claim(&self, shard_map: &ShardMap) -> Result<WriterGrant> {
-        let (control, _drop_guard) =
-            crate::runtime::compute::drop_guarded_options(&OperationOptions::default());
+        let (control, _drop_guard) = crate::runtime::compute::drop_guarded_options(&self.operation);
         let (manifest, request, retry, shard_map) = (
             self.manifest.clone(),
             self.request,
@@ -712,8 +701,7 @@ impl<B: Backend> BulkBuildJob<B> {
         inputs: Vec<StageArtifact>,
         options: &BulkWorkerOptions,
     ) -> Result<UnitOutput> {
-        let (control, _drop_guard) =
-            crate::runtime::compute::drop_guarded_options(&OperationOptions::default());
+        let (control, _drop_guard) = crate::runtime::compute::drop_guarded_options(&self.operation);
         let (manifest, retry) = (self.manifest.clone(), self.retry_policy());
         let (grant, shard_map, options) = (*grant, shard_map.clone(), options.clone());
         let (receipt, artifacts) = self
@@ -750,8 +738,7 @@ impl<B: Backend> BulkBuildJob<B> {
     where
         I: IntoIterator<Item = Result<Record>> + Send + 'static,
     {
-        let (control, _drop_guard) =
-            crate::runtime::compute::drop_guarded_options(&OperationOptions::default());
+        let (control, _drop_guard) = crate::runtime::compute::drop_guarded_options(&self.operation);
         let (manifest, retry) = (self.manifest.clone(), self.retry_policy());
         let (grant, shard_map, options) = (*grant, shard_map.clone(), options.clone());
         self.run_op(
@@ -776,8 +763,7 @@ impl<B: Backend> BulkBuildJob<B> {
     /// Partition Key spans, a missing or duplicate root or Tree Manifest, or a count or
     /// digest mismatch. Neither is persisted; the build stays `Building`.
     pub async fn publish(&self, receipts: Vec<UnitReceipt>) -> Result<super::Index<B>> {
-        let (control, _drop_guard) =
-            crate::runtime::compute::drop_guarded_options(&OperationOptions::default());
+        let (control, _drop_guard) = crate::runtime::compute::drop_guarded_options(&self.operation);
         let (manifest, request, retry) = (self.manifest.clone(), self.request, self.retry_policy());
         let active = self
             .run_op(
@@ -801,11 +787,7 @@ impl<B: Backend> BulkBuildJob<B> {
     /// A published index cannot be aborted; use the normal Runtime drop operation to remove
     /// it explicitly.
     pub async fn abort(&self) -> Result<()> {
-        self.abort_with_control(OperationOptions::default()).await
-    }
-
-    /// Aborts with explicit cancellation and deadline control.
-    pub async fn abort_with_control(&self, options: OperationOptions) -> Result<()> {
+        let options = self.operation.clone();
         let (options, _drop_guard) = crate::runtime::compute::drop_guarded_options(&options);
         let (name, id, retry) = (
             self.name.clone(),
@@ -827,12 +809,13 @@ impl<B: Backend> BulkBuildJob<B> {
 
 impl<B: Backend> Clone for BulkBuildJob<B> {
     fn clone(&self) -> Self {
-        Self::new(
-            Arc::clone(&self.runtime),
-            self.name.clone(),
-            self.manifest.clone(),
-            self.request,
-        )
+        Self {
+            runtime: Arc::clone(&self.runtime),
+            name: self.name.clone(),
+            manifest: self.manifest.clone(),
+            request: self.request,
+            operation: self.operation.clone(),
+        }
     }
 }
 

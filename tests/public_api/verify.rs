@@ -983,14 +983,18 @@ async fn cancelled_or_expired_verify_is_an_error() {
     let (_backend, runtime, index, _manifest) = two_record_setup().await;
     let cancellation = CancellationToken::new();
     cancellation.cancel();
-    let options = VerifyOptions::default()
-        .with_operation_options(OperationOptions::default().with_cancellation(cancellation));
-    let error = index.verify(options).await.expect_err("cancelled verify");
+    let error = index
+        .with_operation(OperationOptions::default().with_cancellation(cancellation))
+        .verify(VerifyOptions::default())
+        .await
+        .expect_err("cancelled verify");
     assert_eq!(error.kind(), ErrorKind::Cancelled);
 
-    let options = VerifyOptions::default()
-        .with_operation_options(OperationOptions::default().with_deadline(Instant::now()));
-    let error = index.verify(options).await.expect_err("expired verify");
+    let error = index
+        .with_operation(OperationOptions::default().with_deadline(Instant::now()))
+        .verify(VerifyOptions::default())
+        .await
+        .expect_err("expired verify");
     assert_eq!(error.kind(), ErrorKind::DeadlineExceeded);
     runtime.shutdown().await.expect("shutdown");
 }
@@ -1007,12 +1011,10 @@ async fn cancellation_stops_a_long_audit() {
     .await;
 
     let cancellation = CancellationToken::new();
-    let options = VerifyOptions::default().with_operation_options(
-        OperationOptions::default().with_cancellation(cancellation.clone()),
-    );
     let audit = tokio::spawn({
-        let index = index.clone();
-        async move { index.verify(options).await }
+        let index = index
+            .with_operation(OperationOptions::default().with_cancellation(cancellation.clone()));
+        async move { index.verify(VerifyOptions::default()).await }
     });
     // The audit traverses many scan pages; cancelling mid-walk stops it cleanly.
     tokio::time::sleep(Duration::from_millis(1)).await;
