@@ -751,9 +751,14 @@ fn assert_kind<T>(result: crate::api::Result<T>, expected: ErrorKind) {
 }
 
 /// The vectorized admission mask keeps exactly the lanes the scalar
-/// certification test admits, including unscreenable `(-inf, +inf)` lanes
-/// and both bounds tied with the threshold.
+/// certification test `!(optimistic > threshold) || pessimistic < threshold`
+/// admits, including unscreenable `(-inf, +inf)` lanes, bounds tied with the
+/// threshold, and NaN bounds.
 #[test]
+#[expect(
+    clippy::neg_cmp_op_on_partial_ord,
+    reason = "the oracle is the scalar certification test, NaN behavior included"
+)]
 fn admission_mask_matches_the_scalar_certification_test() {
     let threshold = 1.0;
     let lanes = [
@@ -763,6 +768,8 @@ fn admission_mask_matches_the_scalar_certification_test() {
         (1.5, 0.5),
         (f64::NEG_INFINITY, f64::INFINITY),
         (2.0, 3.0),
+        (f64::NAN, 3.0),
+        (2.0, f64::NAN),
     ];
     let mut bounds = BlockBounds::default();
     for lane in 0..BLOCK {
@@ -773,7 +780,7 @@ fn admission_mask_matches_the_scalar_certification_test() {
     for threshold in [threshold, f64::INFINITY, f64::NEG_INFINITY] {
         let expected = (0..BLOCK)
             .filter(|&lane| {
-                bounds.optimistic[lane] <= threshold || bounds.pessimistic[lane] < threshold
+                !(bounds.optimistic[lane] > threshold) || bounds.pessimistic[lane] < threshold
             })
             .fold(0_u32, |mask, lane| mask | (1 << lane));
         assert_eq!(bounds.admission_mask(threshold), expected);

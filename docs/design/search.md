@@ -381,8 +381,10 @@ among the rank `M = min(max(16, k + ceil(k / 4)), 65_536)` nearest:
   `max(2 * k, 32)` and doubling up to `record_load_batch`) batch cache probes
   and backend reads: cached vectors are scored as the order reaches them,
   prefetching the cached vector two candidates ahead, and a chunk's first
-  cache miss reads all of its remaining misses in one Record-ID-ordered batch,
-  so stopping never adds a round trip. `exact_rerank_candidates` counts the
+  cache miss reads, in one Record-ID-ordered batch, every remaining miss whose
+  bound the current `k`-th ranking does not already exclude (that ranking only
+  shrinks, so no other miss can be evaluated), so stopping never adds a round
+  trip. `exact_rerank_candidates` counts the
   evaluated candidates.
 - **Provenance & exact reranking (`exact_rerank_validated`)**: Certified
   `LeafCandidate`s retain only Record ID, optimistic bound, and their leaf's
