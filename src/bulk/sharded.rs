@@ -2442,17 +2442,20 @@ impl BucketLocations {
         self.locs.clear();
     }
 
+    /// Binds `tree_id` to its `TreeKey` digest, rejecting a conflicting
+    /// binding for the same `TreeId`.
+    fn bind_tree(&mut self, tree_id: TreeId, digest: u128) -> Result<()> {
+        if *self.tree_digests.entry(tree_id).or_insert(digest) != digest {
+            return Err(corrupt());
+        }
+        Ok(())
+    }
+
     /// Merges `other` into `self`, rejecting any conflicting `TreeKey` digest
     /// for the same `TreeId` across shards.
     pub(crate) fn merge(&mut self, mut other: Self) -> Result<()> {
         for (tree_id, digest) in other.tree_digests {
-            if let Some(&existing) = self.tree_digests.get(&tree_id) {
-                if existing != digest {
-                    return Err(corrupt());
-                }
-            } else {
-                self.tree_digests.insert(tree_id, digest);
-            }
+            self.bind_tree(tree_id, digest)?;
         }
         if self.locs.is_empty() {
             self.locs = other.locs;
@@ -2482,13 +2485,7 @@ pub(crate) fn shard_locations_by_bucket(
             let bucket = by_bucket
                 .get_mut(map.id_bucket(id) as usize)
                 .ok_or_else(corrupt)?;
-            if let Some(&existing) = bucket.tree_digests.get(&tree_id) {
-                if existing != digest {
-                    return Err(corrupt());
-                }
-            } else {
-                bucket.tree_digests.insert(tree_id, digest);
-            }
+            bucket.bind_tree(tree_id, digest)?;
             bucket.locs.push((id.clone(), tree_id, pk));
         }
     }
@@ -2528,25 +2525,17 @@ pub(crate) fn decode_shard_locations(
     let mut r = ScratchCursor::new(raw);
     // Per tree entry: tree_id (8) + xxh3_128(tree_key) (16).
     let tree_count = r.count(24)?;
-    let mut prev_tree_id: Option<TreeId> = None;
-    let mut frame_trees: HashMap<TreeId, u128> = HashMap::with_capacity(tree_count);
+    // Strictly ascending, so membership checks below binary-search this frame.
+    let mut frame_trees: Vec<TreeId> = Vec::with_capacity(tree_count);
     for _ in 0..tree_count {
         let tree_id = TreeId::new(r.u64()?).map_err(|_| corrupt())?;
-        if !manifest.allows_tree_id(tree_id) || prev_tree_id.is_some_and(|prev| prev >= tree_id) {
+        if !manifest.allows_tree_id(tree_id)
+            || frame_trees.last().is_some_and(|&prev| prev >= tree_id)
+        {
             return Err(corrupt());
         }
-        prev_tree_id = Some(tree_id);
-        let digest = r.u128()?;
-        frame_trees.insert(tree_id, digest);
-    }
-    for (&tree_id, &digest) in &frame_trees {
-        if let Some(&existing) = out.tree_digests.get(&tree_id) {
-            if existing != digest {
-                return Err(corrupt());
-            }
-        } else {
-            out.tree_digests.insert(tree_id, digest);
-        }
+        frame_trees.push(tree_id);
+        out.bind_tree(tree_id, r.u128()?)?;
     }
     // Per location entry: id length (4) + at least 1 id byte + tree_id (8) + partition key (8).
     let n = r.count(21)?;
@@ -2554,7 +2543,7 @@ pub(crate) fn decode_shard_locations(
     for _ in 0..n {
         let id = r.bytes(1, MAX_RECORD_ID_BYTES)?;
         let tree_id = TreeId::new(r.u64()?).map_err(|_| corrupt())?;
-        if !manifest.allows_tree_id(tree_id) || !frame_trees.contains_key(&tree_id) {
+        if frame_trees.binary_search(&tree_id).is_err() {
             return Err(corrupt());
         }
         let pk = PartitionKey::new(r.u64()?).map_err(|_| corrupt())?;

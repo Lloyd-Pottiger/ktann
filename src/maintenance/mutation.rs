@@ -60,8 +60,7 @@ use crate::search::rabitq::{LeafCenter, ValidatedRaBitQ};
 use crate::storage::backend::{Backend, WriteTxn};
 use crate::storage::keys::{self, LogicalKey, TreeKey};
 use crate::storage::values::{
-    IndexManifest, RecordLocation, StoredHeader, TreeManifest, ValueCodec, expect_leaf_center,
-    source,
+    IndexManifest, RecordLocation, TreeManifest, ValueCodec, expect_leaf_center, source,
 };
 use crate::storage::{WriteLogicalTxn, membership, topology};
 
@@ -184,7 +183,8 @@ pub(crate) async fn mutate<B: Backend>(
 /// one foreground mutation attempt:
 /// - For every distinct `TreeKey` routed by `Insert`/`Upsert`: when warm in
 ///   `RootHintCache` (or zero-Tree-Key default), its hinted root `Header` and
-///   `LeafCounter` view keys; on a multi-tree cache miss, its `TreeManifest` key.
+///   `LeafCounter` view keys; on a cache miss or in a multi-tree batch, its
+///   `TreeManifest` key.
 /// - `Insert` `Record` keys and `Upsert`/`Delete` `[Record, Location]` keys up
 ///   to one read chunk.
 ///
@@ -202,24 +202,30 @@ fn initial_prefetch_keys(
     let cap = membership::MEMBERSHIP_READ_CHUNK.saturating_sub(1);
     let mut keys = Vec::new();
     let mut seen_trees: BTreeSet<&[u8]> = BTreeSet::new();
-    for item in prepared.iter().flatten() {
-        if !seen_trees.insert(item.tree_key.as_bytes()) {
-            continue;
+    let trees: Vec<&TreeKey> = prepared
+        .iter()
+        .flatten()
+        .map(|item| &item.tree_key)
+        .filter(|tree_key| seen_trees.insert(tree_key.as_bytes()))
+        .collect();
+    // Multi-tree batches also read every hinted tree's `TreeManifest` here so
+    // the `route_all` warm-up finds stale hints without another round trip.
+    let multi_tree = trees.len() > 1;
+    for tree_key in trees {
+        let hint = root_hints.get(index, tree_key);
+        let needed = match hint {
+            Some(_) => 2 + usize::from(multi_tree),
+            None => 1,
+        };
+        if keys.len() + needed > cap {
+            break;
         }
-        match root_hints.get(index, &item.tree_key) {
-            Some((tree_id, hint)) => {
-                if keys.len() + 2 > cap {
-                    break;
-                }
-                keys.push(keys::header_key(index, tree_id, hint).into());
-                keys.push(keys::leaf_counter_key(index, tree_id, hint).into());
-            }
-            None => {
-                if keys.len() + 1 > cap {
-                    break;
-                }
-                keys.push(keys::tree_manifest_key(index, &item.tree_key).into());
-            }
+        if let Some((tree_id, root)) = hint {
+            keys.push(keys::header_key(index, tree_id, root).into());
+            keys.push(keys::leaf_counter_key(index, tree_id, root).into());
+        }
+        if hint.is_none() || multi_tree {
+            keys.push(keys::tree_manifest_key(index, tree_key).into());
         }
     }
     for mutation in mutations {
@@ -528,12 +534,6 @@ async fn batch_get_raw_plain_chunked<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
     keys: Vec<LogicalKey>,
 ) -> Result<Vec<Option<Bytes>>> {
-    if keys.is_empty() {
-        return Ok(Vec::new());
-    }
-    if keys.len() <= membership::MEMBERSHIP_READ_CHUNK {
-        return txn.batch_get_raw_plain(keys).await;
-    }
     let mut values = Vec::with_capacity(keys.len());
     for chunk in keys.chunks(membership::MEMBERSHIP_READ_CHUNK) {
         values.extend(txn.batch_get_raw_plain(chunk.to_vec()).await?);
@@ -582,103 +582,48 @@ async fn route_all<T: WriteTxn>(
         .collect();
     let mut absent_trees = vec![false; groups.len()];
     if groups.len() > 1 {
-        // Warm every hinted root's complete view (Header + LeafCounter) and
-        // every unhinted tree's TreeManifest in chunked plain snapshot batches,
-        // skipping any oversized key so per-group descent attributes
-        // LimitExceeded to its exact input position.
-        enum WarmSlot {
-            Hinted { group_idx: usize, header_pos: usize },
-            Manifest { group_idx: usize, pos: usize },
-        }
+        // Warm every group in at most two chunked plain snapshot reads so each
+        // descent below is served from the transaction-local cache: first each
+        // `TreeManifest` plus the hinted root's view, then the actual root's
+        // view wherever the manifest disagrees with the hint (cold or stale).
+        // Groups whose `TreeManifest` key exceeds the backend limit are left
+        // to their own descent, which reports `LimitExceeded` at their position.
         let max_key_bytes = txn.hard_limits().max_key_bytes;
-        let header_fits = keys::PARTITION_METADATA_KEY_LEN <= max_key_bytes;
-        let mut warm_keys = Vec::with_capacity(groups.len() * 2);
-        let mut slots = Vec::with_capacity(groups.len());
-        for (idx, (group, hint)) in groups.iter().zip(&hints).enumerate() {
-            match *hint {
-                Some((tree_id, root)) if header_fits => {
-                    slots.push(WarmSlot::Hinted {
-                        group_idx: idx,
-                        header_pos: warm_keys.len(),
-                    });
-                    warm_keys.extend(topology::header_keys(index, tree_id, root));
-                }
-                None if keys::tree_manifest_key_len(group.tree_key) <= max_key_bytes => {
-                    slots.push(WarmSlot::Manifest {
-                        group_idx: idx,
-                        pos: warm_keys.len(),
-                    });
-                    warm_keys.push(LogicalKey::TreeManifest {
-                        index,
-                        tree_key: group.tree_key.clone(),
-                    });
-                }
-                _ => {}
+        let mut warm_keys = Vec::with_capacity(groups.len() * 3);
+        let mut manifest_slots = Vec::with_capacity(groups.len());
+        for (group_idx, (group, hint)) in groups.iter().zip(&hints).enumerate() {
+            if keys::tree_manifest_key_len(group.tree_key) > max_key_bytes {
+                continue;
+            }
+            manifest_slots.push((group_idx, warm_keys.len()));
+            warm_keys.push(LogicalKey::TreeManifest {
+                index,
+                tree_key: group.tree_key.clone(),
+            });
+            if let Some((tree_id, root)) = *hint {
+                warm_keys.extend(topology::header_keys(index, tree_id, root));
             }
         }
         let values = batch_get_raw_plain_chunked(txn, warm_keys).await?;
-        let mut stale_manifests = Vec::new();
-        let mut stale_group_indices = Vec::new();
-        let mut discovered_roots = Vec::new();
-        for slot in slots {
-            match slot {
-                WarmSlot::Hinted {
-                    group_idx,
-                    header_pos,
-                } => {
-                    let is_valid_root = values[header_pos].as_ref().is_some_and(|raw| {
-                        hints[group_idx].is_some_and(|(_, root)| {
-                            StoredHeader::decode_raw_for_partition(root, raw.clone())
-                                .is_ok_and(StoredHeader::is_root)
-                        })
-                    });
-                    if !is_valid_root
-                        && keys::tree_manifest_key_len(groups[group_idx].tree_key) <= max_key_bytes
-                    {
-                        stale_group_indices.push(group_idx);
-                        stale_manifests.push(LogicalKey::TreeManifest {
-                            index,
-                            tree_key: groups[group_idx].tree_key.clone(),
-                        });
-                    }
-                }
-                WarmSlot::Manifest { group_idx, pos } => match &values[pos] {
-                    Some(raw) => {
-                        if let Ok(tm) = TreeManifest::decode_raw_for_index(manifest, raw.clone()) {
-                            discovered_roots.push((tm.tree_id(), tm.root()));
-                        }
-                    }
-                    None => absent_trees[group_idx] = true,
-                },
+        let mut root_keys = Vec::new();
+        for (group_idx, pos) in manifest_slots {
+            let Some(raw) = &values[pos] else {
+                absent_trees[group_idx] = true;
+                continue;
+            };
+            // Decode failures are left to the descent, which fails closed.
+            if let Ok(tree) = TreeManifest::decode_raw_for_index(manifest, raw.clone())
+                && hints[group_idx] != Some((tree.tree_id(), tree.root()))
+            {
+                root_keys.extend(topology::header_keys(index, tree.tree_id(), tree.root()));
             }
         }
-        if !stale_manifests.is_empty() {
-            let stale_values = batch_get_raw_plain_chunked(txn, stale_manifests).await?;
-            for (group_idx, raw_opt) in stale_group_indices.into_iter().zip(stale_values) {
-                match raw_opt {
-                    Some(raw) => {
-                        if let Ok(tm) = TreeManifest::decode_raw_for_index(manifest, raw) {
-                            discovered_roots.push((tm.tree_id(), tm.root()));
-                        }
-                    }
-                    None => absent_trees[group_idx] = true,
-                }
-            }
-        }
-        // Batch-warm every newly discovered root's `[Header, LeafCounter]` so
-        // cold or stale-hint multi-tree batches pay O(1) root RTTs instead of O(G).
-        if !discovered_roots.is_empty() && header_fits {
-            let mut root_keys = Vec::with_capacity(discovered_roots.len() * 2);
-            for (tree_id, root) in discovered_roots {
-                root_keys.extend(topology::header_keys(index, tree_id, root));
-            }
-            let _ = batch_get_raw_plain_chunked(txn, root_keys).await?;
-        }
+        batch_get_raw_plain_chunked(txn, root_keys).await?;
     }
-    let mut id_provider = routing::TreeIdProvider::Pooled {
-        pool: key_pool,
-        index,
-        preallocated,
+    let mut next_tree_id = || {
+        preallocated
+            .pop()
+            .or_else(|| key_pool.try_pop_tree_id(index))
     };
     let mut routed_groups = Vec::with_capacity(groups.len());
     let mut created_trees = Vec::new();
@@ -697,7 +642,7 @@ async fn route_all<T: WriteTxn>(
                 write_beam_size,
                 hint,
                 cache,
-                &mut id_provider,
+                &mut next_tree_id,
             )
             .await
             .map_err(|error| error.at_position(group.first_position))?

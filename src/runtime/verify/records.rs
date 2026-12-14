@@ -19,8 +19,7 @@
 //!   each record's `(projected_tree_key, location.tree_id)`, while the leaf
 //!   side folds each tree's `(tree_manifest.tree_key, tree_id)` weighted by its
 //!   observed `LeafEntry` count, proving in `O(1)` RAM that every record's
-//!   projected `TreeKey` matches the `TreeId` holding its `LeafEntry` (even if
-//!   another tree's `TreeReverse` is missing or corrupt).
+//!   projected `TreeKey` matches the `TreeId` holding its `LeafEntry`.
 //!
 //! Full bit-exact RaBitQ verification against each leaf's `LeafCenter` is
 //! performed per leaf by scoped `Index::verify_partition`.

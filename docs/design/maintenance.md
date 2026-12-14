@@ -24,7 +24,8 @@ Foreground writes execute along a single atomic pipeline across
    RTT 1 (`open_validated_write_with_prefetch`): for every distinct routed Tree
    Key with a warm `RootHintCache` entry (or zero-Tree-Key default
    `(TreeId(1), PartitionKey(1))`), its hinted root `[Header, LeafCounter]`
-   view; for cold keyed Tree Keys, their `TreeManifest` keys; plus `Insert`
+   view; for cold keyed Tree Keys, and for every Tree Key of a multi-tree
+   batch, their `TreeManifest` keys; plus `Insert`
    `VectorRecord` keys and `Upsert`/`Delete` `[VectorRecord, RecordLocation]`
    keys up to one read chunk. The persisted
    `Active` `IndexManifest` is always validated via `memcmp` and
@@ -50,9 +51,10 @@ Foreground writes execute along a single atomic pipeline across
    demoted former root with `parent_hint != None`), descent reads `TreeManifest`
    to discover the authoritative `(TreeId, root)` and updates the hint cache
    immediately (for existing trees) or strictly after commit (for lazily created
-   trees). Batches spanning multiple Tree Keys coalesce all initial root-view /
-   `TreeManifest` reads (and discovered roots' `[Header, LeafCounter]` views)
-   into bounded chunked plain `batch_get`s:
+   trees). Batches spanning multiple Tree Keys warm every group in at most two
+   bounded chunked plain `batch_get`s: every `TreeManifest` plus each hinted
+   root view, then the actual root view of every group whose `TreeManifest`
+   disagrees with its hint:
    - Missing Tree Keys lazily create the `TreeManifest`, immutable
      `TreeReverse`, and initial empty level-1 root
      (`tree_manifest::create_tree_with_reserved_id`), allocating a never-reused

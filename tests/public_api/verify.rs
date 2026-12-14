@@ -1542,9 +1542,9 @@ async fn mismatched_record_tree_key_field_is_record_projection_mismatch() {
     let (backend, runtime, index, manifest) = two_record_setup().await;
     // Rewrite r0's VectorRecord with a different Tree Key field (`bucket = 99`)
     // while leaving its non-Tree-Key field (`score = 0`), vector, and LeafEntry
-    // (under `bucket = 1`) untouched. Even though LeafEntry omits Tree Key
-    // fields, verify must check the TreeKey from LogicalKey::LeafEntry against
-    // the VectorRecord and flag RecordProjectionMismatch.
+    // (under `bucket = 1`) untouched. Verify must check the Tree Key bound to
+    // the LeafEntry's `TreeId` against the VectorRecord's projection and flag
+    // RecordProjectionMismatch.
     typed_put(
         &backend,
         &manifest,

@@ -51,7 +51,8 @@ use crate::storage::backend::{Backend, ReadOps, ScanItem, ScanLimits, ScanPage};
 use crate::storage::keys::{self, KeyRange, LogicalKey, TreeKey, tree_key_hash};
 use crate::storage::maintenance_hints;
 use crate::storage::values::{
-    IndexManifest, LeafEntry, PartitionState, PersistentValue, StoredHeader, ValueCodec, source,
+    IndexManifest, LeafEntry, PartitionState, PersistentValue, StoredHeader, TreeManifest,
+    ValueCodec, source,
 };
 
 use super::compute::controlled_compute;
@@ -121,24 +122,19 @@ pub(crate) async fn verify_tree<B: Backend>(
     let mut cx = Context::new(manifest, &options);
     let (key_high_water, tree_manifest) =
         read_tree_metadata(&mut cx, reader.raw_mut()?, tree_key).await?;
-    if !cx.truncated() {
-        let audit_target = match tree_manifest {
-            Some(tm) => Some((tm.tree_id(), Some(tm))),
-            None if manifest.is_zero_tree_key() => Some((TreeId::INITIAL, None)),
-            None => None,
-        };
-        if let Some((tree_id, tree_manifest)) = audit_target {
-            scan_tree(
-                &mut cx,
-                context,
-                &mut reader,
-                tree_key,
-                tree_id,
-                key_high_water,
-                tree_manifest,
-            )
-            .await?;
-        }
+    if !cx.truncated()
+        && let Some((tree_id, tree_manifest)) = audit_target(manifest, tree_manifest)
+    {
+        scan_tree(
+            &mut cx,
+            context,
+            &mut reader,
+            tree_key,
+            tree_id,
+            key_high_water,
+            tree_manifest,
+        )
+        .await?;
     }
     let report = cx.finish();
     metrics::verify_report(&report);
@@ -162,29 +158,13 @@ pub(crate) async fn verify_partition<B: Backend>(
     let mut cx = Context::new(manifest, &options);
     let (high_water, tree_manifest) = read_tree_metadata(&mut cx, &mut raw, tree_key).await?;
     if !cx.truncated() {
-        let audit_target = match tree_manifest {
-            Some(tm) => {
-                if let Some(hw) = high_water {
-                    if tm.tree_id().get() > hw {
-                        cx.issue(VerifyIssueKind::CountMismatch, Some(tree_key), None, None);
-                    }
-                    if tm.root().get() > hw {
-                        cx.issue(
-                            VerifyIssueKind::CountMismatch,
-                            Some(tree_key),
-                            Some(tm.root()),
-                            None,
-                        );
-                    }
-                }
-                Some((tm.tree_id(), Some(tm.root())))
-            }
-            None if manifest.is_zero_tree_key() => Some((TreeId::INITIAL, None)),
-            None => None,
-        };
+        if let Some(tm) = tree_manifest {
+            check_manifest_high_water(&mut cx, high_water, tree_key, tm);
+        }
         if !cx.truncated()
-            && let Some((tree_id, manifest_root)) = audit_target
+            && let Some((tree_id, tree_manifest)) = audit_target(manifest, tree_manifest)
         {
+            let manifest_root = tree_manifest.map(TreeManifest::root);
             let counter_bytes = read_partition_reverse_and_counter(
                 &mut cx,
                 &mut raw,
@@ -514,7 +494,7 @@ fn decode_tree_manifest_option(
     cx: &mut Context<'_>,
     tree_key: &TreeKey,
     tm_bytes: Option<Bytes>,
-) -> Option<crate::storage::values::TreeManifest> {
+) -> Option<TreeManifest> {
     let bytes = tm_bytes?;
     cx.charge_object();
     if cx.truncated() {
@@ -583,7 +563,7 @@ async fn read_tree_metadata<T: ReadOps>(
     cx: &mut Context<'_>,
     raw: &mut T,
     tree_key: &TreeKey,
-) -> Result<(Option<u64>, Option<crate::storage::values::TreeManifest>)> {
+) -> Result<(Option<u64>, Option<TreeManifest>)> {
     cx.charge_object();
     if cx.truncated() {
         return Ok((None, None));
@@ -601,6 +581,44 @@ async fn read_tree_metadata<T: ReadOps>(
     let high_water = decode_key_allocator(cx, alloc_bytes, true);
     let tree_manifest = decode_tree_manifest_option(cx, tree_key, tm_bytes);
     Ok((high_water, tree_manifest))
+}
+
+/// Returns the tree a scoped audit covers: the `TreeManifest`'s tree, or the
+/// fixed tree of a zero-Tree-Key index whose `TreeManifest` is missing (so the
+/// audit reports it); `None` for an absent keyed tree.
+fn audit_target(
+    manifest: &IndexManifest,
+    tree_manifest: Option<TreeManifest>,
+) -> Option<(TreeId, Option<TreeManifest>)> {
+    match tree_manifest {
+        Some(tm) => Some((tm.tree_id(), Some(tm))),
+        None if manifest.is_zero_tree_key() => Some((TreeId::INITIAL, None)),
+        None => None,
+    }
+}
+
+/// Reports a `TreeManifest` whose `TreeId` or root lies above the
+/// `KeyAllocator` high-water mark, which allocation never produces.
+fn check_manifest_high_water(
+    cx: &mut Context<'_>,
+    high_water: Option<u64>,
+    tree_key: &TreeKey,
+    tree_manifest: TreeManifest,
+) {
+    let Some(hw) = high_water else {
+        return;
+    };
+    if tree_manifest.tree_id().get() > hw {
+        cx.issue(VerifyIssueKind::CountMismatch, Some(tree_key), None, None);
+    }
+    if tree_manifest.root().get() > hw {
+        cx.issue(
+            VerifyIssueKind::CountMismatch,
+            Some(tree_key),
+            Some(tree_manifest.root()),
+            None,
+        );
+    }
 }
 
 /// Reads and validates `TreeReverse(tree_id)` and fetches one partition's
@@ -734,7 +752,7 @@ async fn scan_tree<B: Backend>(
     tree_key: &TreeKey,
     tree_id: TreeId,
     key_high_water: Option<u64>,
-    tree_manifest: Option<crate::storage::values::TreeManifest>,
+    tree_manifest: Option<TreeManifest>,
 ) -> Result<()> {
     let mut ledgers = Ledgers {
         records: None,

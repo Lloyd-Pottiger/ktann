@@ -157,8 +157,8 @@ impl TreeManifest {
 ///
 /// Sorts in its own index-scoped family directly after `TreeManifest` (`0x03`)
 /// and before `Partition` (`0x05`), so maintenance root splits, stale-parent
-/// discovery, and streaming verification resolve `TreeId -> TreeKey` without
-/// scanning `TreeManifest` or overloading `PartitionKey(0)`.
+/// discovery, and streaming verification resolve `TreeId -> TreeKey` with one
+/// point read.
 #[derive(Clone, Eq, PartialEq)]
 pub struct TreeReverse {
     tree_key: TreeKey,

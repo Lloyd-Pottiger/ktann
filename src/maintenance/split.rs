@@ -456,30 +456,14 @@ async fn reserve_split_keys<B: Backend>(
         Operation::SplitFixup,
         |txn| {
             writes::boxed_step(async move {
-                let reservation = tree_manifest::reserve_keys(txn, needed).await?;
-                if reservation.count() != u64::from(needed) {
-                    return Err(Error::new(ErrorKind::IdExhausted));
-                }
-                Ok(writes::StepControl::Commit(reservation))
+                tree_manifest::reserve_keys(txn, needed)
+                    .await
+                    .map(writes::StepControl::Commit)
             })
         },
     )
     .await?;
-    let first = reservation.next_partition();
-    if is_root {
-        let left =
-            PartitionKey::new(first.get() + 1).map_err(|_| Error::new(ErrorKind::Corruption))?;
-        Ok(topology::ReservedSplitKeys::root(
-            first,
-            left,
-            reservation.last_partition(),
-        ))
-    } else {
-        Ok(topology::ReservedSplitKeys::non_root(
-            first,
-            reservation.last_partition(),
-        ))
-    }
+    topology::ReservedSplitKeys::consecutive(reservation.next_partition(), is_root)
 }
 
 /// Moves one bounded batch of source entries to their nearer split target.

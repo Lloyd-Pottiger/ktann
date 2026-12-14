@@ -2,17 +2,23 @@
 //! `(LogicalIndexId, TreeKey)` to its most recently observed
 //! `(TreeId, root PartitionKey)`.
 //!
-//! Hints are never authoritative: steady-state single-tree reads and foreground
-//! writes validate `Header(hint_tree_id, hint_root).is_root()` in RTT 1
-//! (falling back to `TreeManifest` on the rare root-split flip or stale hint).
-//! Unsplit zero-Tree-Key trees default to `(TreeId::INITIAL, PartitionKey::INITIAL_ROOT)`
-//! and consume zero cache entries.
+//! Hints are never authoritative: single-tree reads and foreground writes
+//! validate `Header(hint_tree_id, hint_root).is_root()` in the operation's own
+//! snapshot and fall back to `TreeManifest` when the hint is missing or stale,
+//! then record what they observed. The latest observation always wins: root
+//! Partition Keys come from per-Runtime `KeyPool` chunks and are not ordered
+//! across Runtimes, so a newer root may be numerically smaller. A concurrent
+//! older-snapshot observation can therefore regress a hint, which costs at
+//! most one fallback before the next observation repairs it.
 //!
-//! Eviction uses 16 independent shards, each with two byte-bounded generations
-//! (`active` + `previous`, half of the shard byte budget each) under a `RwLock`:
-//! hot hits take a shared read lock with zero heap allocation, and rotating
-//! `active` into `previous` drops only cold entries instead of wiping the entire
-//! table at once.
+//! An unsplit zero-Tree-Key tree is `(TreeId::INITIAL, PartitionKey::INITIAL_ROOT)`
+//! by construction and consumes no entry.
+//!
+//! Eviction uses 16 shards, each with two generations (`active` and
+//! `previous`) under a `RwLock`. Inserting into a full `active` generation
+//! rotates it into `previous` and drops the old `previous`, so only entries not
+//! touched for a full generation are lost; `get` promotes `previous` hits back
+//! into `active`. Hot hits take a shared lock and allocate nothing.
 
 use std::collections::HashMap;
 use std::sync::{PoisonError, RwLock};
@@ -25,181 +31,95 @@ use crate::storage::keys::TreeKey;
 /// Number of independent shards (power of two).
 const NUM_SHARDS: usize = 16;
 
-/// Total memory budget across all shards and both generations (64 MiB default).
+/// Total memory budget across all shards and both generations.
 const MAX_ROOT_HINT_BYTES: usize = 64 * 1024 * 1024;
 
-/// Per-entry fixed accounting overhead (hash table slot, `Box<[u8]>` fat pointer,
-/// value tuple, and map load-factor cushion).
-const ENTRY_FIXED_BYTES: usize = size_of::<Box<[u8]>>() + size_of::<(TreeId, PartitionKey)>() + 64;
+/// Per-entry accounting overhead beyond the Tree Key bytes (hash table slot,
+/// boxed key pointer, hint value, and load-factor cushion).
+const ENTRY_FIXED_BYTES: usize = size_of::<Box<[u8]>>() + size_of::<Hint>() + 64;
 
-type HintTarget = (TreeId, PartitionKey);
+type Hint = (TreeId, PartitionKey);
 
-/// Per-index entries inside one generation of one shard, tracking exact
-/// accounted bytes so index eviction runs in O(1) inside the lock.
+/// One generation: per-index maps so a dropped index detaches in O(1) and
+/// lookups by `&[u8]` allocate nothing.
+type Generation = HashMap<LogicalIndexId, HashMap<Box<[u8]>, Hint>>;
+
 #[derive(Default)]
-struct IndexBucket {
-    entries: HashMap<Box<[u8]>, HintTarget>,
-    bytes: usize,
-}
-
-type IndexMap = HashMap<LogicalIndexId, IndexBucket>;
-
 struct HintShard {
-    closed: bool,
-    active: IndexMap,
+    active: Generation,
+    /// Accounted bytes of `active`; `previous` is bounded by the same budget
+    /// because it is always a former `active`.
     active_bytes: usize,
-    previous: IndexMap,
-    half_capacity_bytes: usize,
+    previous: Generation,
 }
 
 impl HintShard {
-    fn new(shard_capacity_bytes: usize) -> Self {
-        Self {
-            closed: false,
-            active: HashMap::new(),
-            active_bytes: 0,
-            previous: HashMap::new(),
-            half_capacity_bytes: (shard_capacity_bytes / 2).max(1),
-        }
+    fn get_in(generation: &Generation, index: LogicalIndexId, tree_key: &[u8]) -> Option<Hint> {
+        generation.get(&index)?.get(tree_key).copied()
     }
 
-    fn get_in(
-        map: &IndexMap,
+    fn remove_in(
+        generation: &mut Generation,
         index: LogicalIndexId,
         tree_key: &[u8],
-    ) -> Option<(TreeId, PartitionKey)> {
-        map.get(&index)?.entries.get(tree_key).copied()
-    }
-
-    fn remove_entry_in(
-        map: &mut IndexMap,
-        total_bytes: Option<&mut usize>,
-        index: LogicalIndexId,
-        tree_key: &[u8],
-    ) -> Option<(Box<[u8]>, HintTarget)> {
-        let bucket = map.get_mut(&index)?;
-        let removed = bucket.entries.remove_entry(tree_key)?;
-        let size = entry_bytes(removed.0.len());
-        bucket.bytes = bucket.bytes.saturating_sub(size);
-        if let Some(total) = total_bytes {
-            *total = total.saturating_sub(size);
-        }
-        if bucket.entries.is_empty() {
-            map.remove(&index);
+    ) -> Option<(Box<[u8]>, Hint)> {
+        let entries = generation.get_mut(&index)?;
+        let removed = entries.remove_entry(tree_key)?;
+        if entries.is_empty() {
+            generation.remove(&index);
         }
         Some(removed)
     }
 
-    /// Inserts an already-owned `(key, value)` into `active`, rotating `active`
-    /// into `previous` when `active` would exceed its half-budget. Returns any
-    /// displaced generation map so callers drop it outside the lock.
-    fn insert_owned_active(
+    /// Inserts a key absent from `active`, rotating generations first when
+    /// `active` would exceed `half_capacity`. Returns the dropped generation so
+    /// the caller frees it outside the lock.
+    fn insert_active(
         &mut self,
+        half_capacity: usize,
         index: LogicalIndexId,
         key: Box<[u8]>,
-        value: (TreeId, PartitionKey),
-    ) -> Option<IndexMap> {
+        hint: Hint,
+    ) -> Option<Generation> {
         let size = entry_bytes(key.len());
-        if size > self.half_capacity_bytes {
-            return None;
-        }
-        let displaced = if self.active_bytes.saturating_add(size) > self.half_capacity_bytes {
-            let old_previous = std::mem::take(&mut self.previous);
-            self.previous = std::mem::take(&mut self.active);
+        let dropped = (self.active_bytes.saturating_add(size) > half_capacity).then(|| {
             self.active_bytes = 0;
-            Some(old_previous)
-        } else {
-            None
-        };
-        let bucket = self.active.entry(index).or_default();
-        bucket.entries.insert(key, value);
-        bucket.bytes = bucket.bytes.saturating_add(size);
+            let active = std::mem::take(&mut self.active);
+            std::mem::replace(&mut self.previous, active)
+        });
+        self.active.entry(index).or_default().insert(key, hint);
         self.active_bytes = self.active_bytes.saturating_add(size);
-        displaced
+        dropped
     }
 
-    /// Promotes an entry still present in `previous` into `active` without
-    /// reallocating its key buffer or resurrecting an evicted/updated entry.
-    fn promote_from_previous(
+    /// Sets the hint for `(index, tree_key)`, reusing the key buffer of a
+    /// `previous` entry when present.
+    fn set(
         &mut self,
+        half_capacity: usize,
         index: LogicalIndexId,
         tree_key: &[u8],
-    ) -> Option<IndexMap> {
-        if self.closed || Self::get_in(&self.active, index, tree_key).is_some() {
-            return None;
-        }
-        let (owned_key, value) = Self::remove_entry_in(&mut self.previous, None, index, tree_key)?;
-        self.insert_owned_active(index, owned_key, value)
-    }
-
-    /// Records `(index, tree_key) -> value` in `active`, enforcing monotonic
-    /// `root` progression for the same `TreeId` so stale snapshots cannot
-    /// downgrade a newer root split.
-    fn note_active(
-        &mut self,
-        index: LogicalIndexId,
-        tree_key: &[u8],
-        value: (TreeId, PartitionKey),
-    ) -> Option<IndexMap> {
-        if self.closed {
-            return None;
-        }
-        let size = entry_bytes(tree_key.len());
-        if size > self.half_capacity_bytes {
-            return None;
-        }
+        hint: Hint,
+    ) -> Option<Generation> {
         if let Some(existing) = self
             .active
             .get_mut(&index)
-            .and_then(|bucket| bucket.entries.get_mut(tree_key))
+            .and_then(|entries| entries.get_mut(tree_key))
         {
-            if !is_stale_root(*existing, value) {
-                *existing = value;
-            }
+            *existing = hint;
             return None;
         }
-        if let Some(existing) = Self::get_in(&self.previous, index, tree_key)
-            && is_stale_root(existing, value)
-        {
-            return None;
-        }
-        let owned_key = Self::remove_entry_in(&mut self.previous, None, index, tree_key)
+        let key = Self::remove_in(&mut self.previous, index, tree_key)
             .map_or_else(|| Box::from(tree_key), |(key, _)| key);
-        self.insert_owned_active(index, owned_key, value)
+        self.insert_active(half_capacity, index, key, hint)
     }
 
-    /// Detaches all entries for `index` in O(1) so callers drop the buckets
-    /// outside the shard lock.
-    fn detach_index(
-        &mut self,
-        index: LogicalIndexId,
-    ) -> (Option<IndexBucket>, Option<IndexBucket>) {
-        let active = self.active.remove(&index);
-        if let Some(bucket) = &active {
-            self.active_bytes = self.active_bytes.saturating_sub(bucket.bytes);
+    fn remove(&mut self, index: LogicalIndexId, tree_key: &[u8]) {
+        if let Some((key, _)) = Self::remove_in(&mut self.active, index, tree_key) {
+            self.active_bytes = self.active_bytes.saturating_sub(entry_bytes(key.len()));
         }
-        let previous = self.previous.remove(&index);
-        (active, previous)
+        Self::remove_in(&mut self.previous, index, tree_key);
     }
-
-    /// Closes this shard for shutdown and returns its maps to drop outside the lock.
-    fn close_and_drain(&mut self) -> (IndexMap, IndexMap) {
-        self.closed = true;
-        self.active_bytes = 0;
-        (
-            std::mem::take(&mut self.active),
-            std::mem::take(&mut self.previous),
-        )
-    }
-}
-
-/// Returns `true` when `candidate` is an older or equal root for the same
-/// `TreeId` (root Partition Keys advance strictly monotonically on root split).
-const fn is_stale_root(
-    existing: (TreeId, PartitionKey),
-    candidate: (TreeId, PartitionKey),
-) -> bool {
-    existing.0.get() == candidate.0.get() && existing.1.get() >= candidate.1.get()
 }
 
 const fn entry_bytes(tree_key_len: usize) -> usize {
@@ -210,22 +130,24 @@ fn shard_index(index: LogicalIndexId, tree_key: &[u8]) -> usize {
     (xxh3_64_with_seed(tree_key, index.get()) as usize) & (NUM_SHARDS - 1)
 }
 
-/// Byte-bounded, 16-way sharded advisory cache of
-/// `(LogicalIndexId, TreeKey) -> (TreeId, root)` mappings owned by one
-/// [`super::Runtime`].
+/// Byte-bounded advisory cache of `(LogicalIndexId, TreeKey) -> (TreeId, root)`
+/// mappings owned by one [`super::Runtime`].
 pub(crate) struct RootHintCache {
     shards: [RwLock<HintShard>; NUM_SHARDS],
+    /// Byte budget of one generation of one shard.
+    half_capacity: usize,
 }
 
 impl RootHintCache {
-    /// Creates an empty root-hint cache with the default 64 MiB byte budget.
+    /// Creates an empty root-hint cache with the default byte budget.
     pub(crate) fn new() -> Self {
         Self::with_shard_capacity_bytes(MAX_ROOT_HINT_BYTES / NUM_SHARDS)
     }
 
     fn with_shard_capacity_bytes(shard_capacity_bytes: usize) -> Self {
         Self {
-            shards: std::array::from_fn(|_| RwLock::new(HintShard::new(shard_capacity_bytes))),
+            shards: std::array::from_fn(|_| RwLock::default()),
+            half_capacity: shard_capacity_bytes / 2,
         }
     }
 
@@ -235,41 +157,37 @@ impl RootHintCache {
 
     /// Returns the hinted `(TreeId, root)` for `(index, tree_key)`.
     ///
-    /// Zero-Tree-Key indexes (empty `TreeKey`) always default to
-    /// `(TreeId::INITIAL, PartitionKey::INITIAL_ROOT)` when uncached; multi-tree
-    /// indexes return `None` on a miss so callers fetch `TreeManifest` first.
-    pub(crate) fn get(
-        &self,
-        index: LogicalIndexId,
-        tree_key: &TreeKey,
-    ) -> Option<(TreeId, PartitionKey)> {
-        let key_bytes = tree_key.as_bytes();
-        let shard = self.shard(index, key_bytes);
-        let promoted = {
+    /// An uncached zero-Tree-Key tree returns its unsplit identity; an
+    /// uncached keyed tree returns `None`, so callers read `TreeManifest`.
+    pub(crate) fn get(&self, index: LogicalIndexId, tree_key: &TreeKey) -> Option<Hint> {
+        let key = tree_key.as_bytes();
+        let shard = self.shard(index, key);
+        let previous_hit = {
             let state = shard.read().unwrap_or_else(PoisonError::into_inner);
-            if let Some(hit) = HintShard::get_in(&state.active, index, key_bytes) {
+            if let Some(hit) = HintShard::get_in(&state.active, index, key) {
                 return Some(hit);
             }
-            HintShard::get_in(&state.previous, index, key_bytes)
+            HintShard::get_in(&state.previous, index, key)
         };
-        if let Some(hit) = promoted {
-            // Best-effort promotion to `active` without blocking under contention;
-            // re-checks `previous` under the write lock so evicted or updated
-            // entries are never resurrected or downgraded.
-            let displaced = if let Ok(mut state) = shard.try_write() {
-                state.promote_from_previous(index, key_bytes)
-            } else {
-                None
-            };
-            drop(displaced);
+        if let Some(hit) = previous_hit {
+            // Best-effort promotion that never blocks; re-checking under the
+            // write lock means a concurrently evicted or updated entry is
+            // neither resurrected nor overwritten.
+            let dropped = shard.try_write().ok().and_then(|mut state| {
+                if HintShard::get_in(&state.active, index, key).is_some() {
+                    return None;
+                }
+                let (owned, hint) = HintShard::remove_in(&mut state.previous, index, key)?;
+                state.insert_active(self.half_capacity, index, owned, hint)
+            });
+            drop(dropped);
             return Some(hit);
         }
-        key_bytes
-            .is_empty()
+        key.is_empty()
             .then_some((TreeId::INITIAL, PartitionKey::INITIAL_ROOT))
     }
 
-    /// Records a newly observed authoritative `(TreeId, root)` for `(index, tree_key)`.
+    /// Records the `(TreeId, root)` most recently observed for `(index, tree_key)`.
     pub(crate) fn note(
         &self,
         index: LogicalIndexId,
@@ -277,32 +195,18 @@ impl RootHintCache {
         tree_id: TreeId,
         root: PartitionKey,
     ) {
-        let key_bytes = tree_key.as_bytes();
-        // Unsplit zero-Tree-Key trees default to `(INITIAL, INITIAL_ROOT)` with
-        // zero cache entries; a stale snapshot observing `INITIAL_ROOT` after a
-        // root split must never downgrade or erase the cached split root.
-        if key_bytes.is_empty() && tree_id == TreeId::INITIAL && root == PartitionKey::INITIAL_ROOT
-        {
+        let key = tree_key.as_bytes();
+        let mut state = self
+            .shard(index, key)
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        if key.is_empty() && (tree_id, root) == (TreeId::INITIAL, PartitionKey::INITIAL_ROOT) {
+            state.remove(index, key);
             return;
         }
-        let shard = self.shard(index, key_bytes);
-        let candidate = (tree_id, root);
-        {
-            let state = shard.read().unwrap_or_else(PoisonError::into_inner);
-            if state.closed {
-                return;
-            }
-            if let Some(existing) = HintShard::get_in(&state.active, index, key_bytes)
-                && is_stale_root(existing, candidate)
-            {
-                return;
-            }
-        }
-        let displaced = {
-            let mut state = shard.write().unwrap_or_else(PoisonError::into_inner);
-            state.note_active(index, key_bytes, candidate)
-        };
-        drop(displaced);
+        let dropped = state.set(self.half_capacity, index, key, (tree_id, root));
+        drop(state);
+        drop(dropped);
     }
 
     /// Evicts all hints belonging to a dropped Logical Index.
@@ -310,20 +214,24 @@ impl RootHintCache {
         for shard in &self.shards {
             let detached = {
                 let mut state = shard.write().unwrap_or_else(PoisonError::into_inner);
-                state.detach_index(index)
+                let active = state.active.remove(&index);
+                let freed: usize = active
+                    .iter()
+                    .flat_map(HashMap::keys)
+                    .map(|key| entry_bytes(key.len()))
+                    .sum();
+                state.active_bytes = state.active_bytes.saturating_sub(freed);
+                (active, state.previous.remove(&index))
             };
             drop(detached);
         }
     }
 
-    /// Drops all cached hints and closes the cache on Runtime shutdown so
-    /// draining tasks cannot repopulate entries after shutdown begins.
+    /// Drops all cached hints on Runtime shutdown.
     pub(crate) fn clear(&self) {
         for shard in &self.shards {
-            let drained = {
-                let mut state = shard.write().unwrap_or_else(PoisonError::into_inner);
-                state.close_and_drain()
-            };
+            let drained =
+                std::mem::take(&mut *shard.write().unwrap_or_else(PoisonError::into_inner));
             drop(drained);
         }
     }
@@ -335,138 +243,69 @@ mod tests {
     use crate::api::{DataType, Value};
     use crate::storage::test_support::{empty_tree_key, i64_tree_key, id, pk, tid};
 
-    fn total_bytes(cache: &RootHintCache) -> (usize, usize) {
-        let mut active = 0usize;
-        let mut previous = 0usize;
-        for shard in &cache.shards {
-            let state = shard.read().unwrap();
-            active += state.active_bytes;
-            previous += state.previous.values().map(|b| b.bytes).sum::<usize>();
-        }
-        (active, previous)
-    }
-
     #[test]
-    fn zero_tree_key_defaults_without_allocating_and_tracks_root_splits_monotonically() {
+    fn latest_observation_wins_even_when_root_decreases() {
         let cache = RootHintCache::new();
         let empty = empty_tree_key();
-        assert_eq!(
-            cache.get(id(1), &empty),
-            Some((TreeId::INITIAL, PartitionKey::INITIAL_ROOT))
-        );
+        let unsplit = Some((TreeId::INITIAL, PartitionKey::INITIAL_ROOT));
+        assert_eq!(cache.get(id(1), &empty), unsplit);
+
+        // Roots allocated from different Runtimes' KeyPool chunks are not
+        // ordered: a later root split may produce a smaller Partition Key.
+        cache.note(id(1), &empty, TreeId::INITIAL, pk(65_538));
+        cache.note(id(1), &empty, TreeId::INITIAL, pk(10));
+        assert_eq!(cache.get(id(1), &empty), Some((TreeId::INITIAL, pk(10))));
+
+        let keyed = i64_tree_key(7);
+        assert_eq!(cache.get(id(1), &keyed), None);
+        cache.note(id(1), &keyed, tid(3), pk(65_538));
+        cache.note(id(1), &keyed, tid(3), pk(10));
+        assert_eq!(cache.get(id(1), &keyed), Some((tid(3), pk(10))));
+
+        // Observing the unsplit zero-Tree-Key identity releases its entry.
         cache.note(id(1), &empty, TreeId::INITIAL, PartitionKey::INITIAL_ROOT);
-        assert_eq!(total_bytes(&cache), (0, 0));
-
-        cache.note(id(1), &empty, TreeId::INITIAL, pk(9));
-        assert_eq!(cache.get(id(1), &empty), Some((TreeId::INITIAL, pk(9))));
-
-        // Stale snapshot observing INITIAL_ROOT or an older root must not downgrade pk(9).
-        cache.note(id(1), &empty, TreeId::INITIAL, PartitionKey::INITIAL_ROOT);
-        cache.note(id(1), &empty, TreeId::INITIAL, pk(5));
-        assert_eq!(cache.get(id(1), &empty), Some((TreeId::INITIAL, pk(9))));
-
-        // Newer split advances the root.
-        cache.note(id(1), &empty, TreeId::INITIAL, pk(15));
-        assert_eq!(cache.get(id(1), &empty), Some((TreeId::INITIAL, pk(15))));
+        assert_eq!(cache.get(id(1), &empty), unsplit);
+        let shard = cache.shard(id(1), empty.as_bytes()).read().unwrap();
+        assert_eq!(HintShard::get_in(&shard.active, id(1), &[]), None);
+        drop(shard);
 
         cache.evict_index(id(1));
-        assert_eq!(
-            cache.get(id(1), &empty),
-            Some((TreeId::INITIAL, PartitionKey::INITIAL_ROOT))
-        );
+        assert_eq!(cache.get(id(1), &keyed), None);
+        cache.note(id(1), &keyed, tid(3), pk(11));
+        cache.clear();
+        assert_eq!(cache.get(id(1), &keyed), None);
     }
 
     #[test]
-    fn two_generation_eviction_keeps_hot_tenants_and_stays_byte_bounded() {
+    fn two_generation_eviction_keeps_hot_entries_and_stays_byte_bounded() {
         let shard_cap = 2_048;
         let cache = RootHintCache::with_shard_capacity_bytes(shard_cap);
         let hot = i64_tree_key(1);
         let target_shard = shard_index(id(1), hot.as_bytes());
-        assert_eq!(cache.get(id(1), &hot), None);
         cache.note(id(1), &hot, tid(10), pk(1));
-        assert_eq!(cache.get(id(1), &hot), Some((tid(10), pk(1))));
 
-        // Generate keys landing on `target_shard` to force rotations on that shard.
+        // Force rotations on the hot entry's shard; reading it every few
+        // inserts keeps promoting it out of `previous`.
         let mut inserted = 0usize;
         let mut candidate = 2_i64;
         while inserted < 24 {
-            let tk = i64_tree_key(candidate);
+            let tree_key = i64_tree_key(candidate);
             candidate += 1;
-            if shard_index(id(1), tk.as_bytes()) != target_shard {
+            if shard_index(id(1), tree_key.as_bytes()) != target_shard {
                 continue;
             }
-            cache.note(id(1), &tk, tid(candidate as u64 + 10), pk(1));
+            cache.note(id(1), &tree_key, tid(candidate as u64 + 10), pk(1));
             inserted += 1;
             if inserted.is_multiple_of(4) {
                 assert_eq!(cache.get(id(1), &hot), Some((tid(10), pk(1))));
             }
         }
-        assert_eq!(cache.get(id(1), &hot), Some((tid(10), pk(1))));
 
-        // Large TreeKey (~512 B) stays within shard byte cap.
         let wide = TreeKey::encode(&[DataType::String], &[Value::String("a".repeat(512))]).unwrap();
         cache.note(id(1), &wide, tid(99), pk(5));
         for shard in &cache.shards {
             let state = shard.read().unwrap();
-            let prev_bytes: usize = state.previous.values().map(|b| b.bytes).sum();
-            assert!(state.active_bytes <= state.half_capacity_bytes);
-            assert!(prev_bytes <= state.half_capacity_bytes);
-            assert!(state.active_bytes + prev_bytes <= shard_cap);
+            assert!(state.active_bytes <= cache.half_capacity);
         }
-    }
-
-    #[test]
-    fn promote_from_previous_does_not_resurrect_evicted_or_overwrite_newer_entry() {
-        let shard_cap = 512;
-        let cache = RootHintCache::with_shard_capacity_bytes(shard_cap);
-        let tk = i64_tree_key(42);
-        let idx = id(1);
-        let target_shard = shard_index(idx, tk.as_bytes());
-        cache.note(idx, &tk, tid(2), pk(1));
-
-        // Rotate `tk` into `previous`.
-        let mut n = 100_i64;
-        loop {
-            let other = i64_tree_key(n);
-            n += 1;
-            if shard_index(idx, other.as_bytes()) != target_shard {
-                continue;
-            }
-            cache.note(idx, &other, tid(n as u64), pk(1));
-            let state = cache.shards[target_shard].read().unwrap();
-            if HintShard::get_in(&state.previous, idx, tk.as_bytes()).is_some() {
-                break;
-            }
-        }
-
-        // A concurrent `note` updates `active` to pk(9); promotion must not downgrade it.
-        cache.note(idx, &tk, tid(2), pk(9));
-        {
-            let mut state = cache.shards[target_shard].write().unwrap();
-            let _ = state.promote_from_previous(idx, tk.as_bytes());
-        }
-        assert_eq!(cache.get(idx, &tk), Some((tid(2), pk(9))));
-
-        // After `evict_index`, promotion cannot resurrect the removed key.
-        cache.evict_index(idx);
-        {
-            let mut state = cache.shards[target_shard].write().unwrap();
-            let _ = state.promote_from_previous(idx, tk.as_bytes());
-        }
-        assert_eq!(cache.get(idx, &tk), None);
-    }
-
-    #[test]
-    fn clear_closes_cache_against_post_shutdown_notes() {
-        let cache = RootHintCache::new();
-        let tk = i64_tree_key(7);
-        cache.note(id(1), &tk, tid(3), pk(5));
-        assert_eq!(cache.get(id(1), &tk), Some((tid(3), pk(5))));
-
-        cache.clear();
-        assert_eq!(cache.get(id(1), &tk), None);
-        cache.note(id(1), &tk, tid(3), pk(9));
-        assert_eq!(cache.get(id(1), &tk), None);
-        assert_eq!(total_bytes(&cache), (0, 0));
     }
 }

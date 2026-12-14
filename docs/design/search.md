@@ -187,7 +187,15 @@ zero-Tree-Key indexes (whose `TreeId` is always `TreeId(1)`) and single-key
   authoritative `(TreeId, root)` and refreshes `RootHintCache`.
 - **Cold miss (keyed index not yet in `RootHintCache`)**: startup coalesces
   `Manifest` and `TreeManifest` into one `batch_get`, learns `(TreeId, root)`,
-  populates `RootHintCache`, and proceeds to root traversal.
+  populates `RootHintCache`, and reads the root view in the next round trip.
+  Because partition keys embed `TreeId`, a keyed tree absent from the cache
+  costs one more round trip than a warm hit; `RootHintCache` capacity
+  ([Runtime Operations](runtime-operations.md)) bounds the warm working set.
+
+`RootHintCache` records the latest observation unconditionally. Root Partition
+Keys come from per-Runtime `KeyPool` chunks and are not ordered across
+Runtimes, so no ordering rule can reject stale observations; a hint regressed
+by an older snapshot costs one fallback before the next observation repairs it.
 
 When planning yields multi-key `ExactKeys`, startup coalesces `Manifest`
 validation with the first `TreeManifest` `batch_get` chunk (always validating

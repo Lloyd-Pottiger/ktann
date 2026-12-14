@@ -887,11 +887,6 @@ impl<B: Backend> RuntimeInner<B> {
             );
             let guard = ReadContextGuard::new(operation, started, context, admission);
             let result = run_with_control(&guard.context.options, work(&guard.context)).await;
-            if let (Some(id), Err(error)) = (index, &result)
-                && error.kind() == ErrorKind::IndexNotFound
-            {
-                self.unregister_index_for_maintenance(id);
-            }
             guard.finish(&result);
             result
         }
@@ -935,11 +930,6 @@ impl<B: Backend> RuntimeInner<B> {
             let backend = backend;
             let result = run_with_control(&options, work(&*backend, &options)).await;
             drop(backend);
-            if let (Some(id), Err(error)) = (index, &result)
-                && error.kind() == ErrorKind::IndexNotFound
-            {
-                self.unregister_index_for_maintenance(id);
-            }
             guard.finish(&result);
             result
         }
@@ -1042,11 +1032,6 @@ impl<B: Backend> RuntimeInner<B> {
         caller.disarm();
         if !observed.load(Ordering::Acquire) && result.is_err() {
             observe_result(operation, &result, started);
-        }
-        if let (Some(id), Err(error)) = (index, &result)
-            && error.kind() == ErrorKind::IndexNotFound
-        {
-            self.unregister_index_for_maintenance(id);
         }
         result
     }

@@ -279,12 +279,18 @@ async fn near_exhaustion_reserves_the_final_suffix_then_reports_exhaustion() {
     }
 
     let mut txn = write_txn(&backend, &manifest).await;
-    let final_suffix = tree_manifest::reserve_keys(&mut txn, 10)
+    let error = tree_manifest::reserve_keys(&mut txn, 6)
         .await
-        .expect("final suffix");
-    assert_eq!(final_suffix.next_partition(), pk(u64::MAX - 4));
-    assert_eq!(final_suffix.last_partition(), pk(u64::MAX));
-    assert_eq!(final_suffix.count(), 5);
+        .expect_err("only five IDs remain");
+    assert_eq!(error.kind(), ErrorKind::IdExhausted);
+    txn.rollback().await;
+
+    let mut txn = write_txn(&backend, &manifest).await;
+    let final_range = tree_manifest::reserve_keys(&mut txn, 5)
+        .await
+        .expect("exact final range");
+    assert_eq!(final_range.next_partition(), pk(u64::MAX - 4));
+    assert_eq!(final_range.count(), 5);
     txn.commit().await.expect("commit");
 
     let mut txn = write_txn(&backend, &manifest).await;

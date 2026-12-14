@@ -105,6 +105,7 @@ impl TreeId {
     pub(crate) const INITIAL: Self = Self(NonZeroU64::MIN);
 
     /// Creates a nonzero Tree ID from a validated [`NonZeroU64`].
+    #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub(crate) const fn from_non_zero(value: NonZeroU64) -> Self {
         Self(value)

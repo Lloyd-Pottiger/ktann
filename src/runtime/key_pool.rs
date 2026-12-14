@@ -59,10 +59,6 @@ impl KeyRange {
         Self { next, last }
     }
 
-    const fn len(self) -> u64 {
-        self.last - self.next + 1
-    }
-
     /// Pops `count` (`>= 1`) consecutive IDs when enough remain, returning the
     /// starting ID and any remaining suffix (`None` if exhausted).
     fn take(self, count: u32) -> Option<(u64, Option<Self>)> {
@@ -96,62 +92,23 @@ impl IndexKeyPool {
     }
 
     /// Pops `count` consecutive IDs from the cached range when enough remain.
-    /// Leaves shorter tails intact so smaller callers (e.g., 1-key `TreeId` or
-    /// 2-key non-root splits near `u64::MAX`) can still consume them.
     fn try_pop(&self, count: u32) -> Option<u64> {
         let mut range = self.range.lock().unwrap_or_else(PoisonError::into_inner);
-        let current = (*range)?;
-        let (first, remainder) = current.take(count)?;
+        let (first, remainder) = (*range)?.take(count)?;
         *range = remainder;
         Some(first)
     }
 
-    /// Drains up to `limit` IDs from the cached range into `out`.
-    fn drain_tree_ids(&self, limit: usize, out: &mut Vec<TreeId>) -> Result<()> {
-        let mut range = self.range.lock().unwrap_or_else(PoisonError::into_inner);
-        let Some(current) = *range else {
-            return Ok(());
-        };
-        let take = u64::try_from(limit).unwrap_or(u64::MAX).min(current.len());
-        let Some(take_u32) = u32::try_from(take).ok().filter(|&n| n > 0) else {
-            return Ok(());
-        };
-        if let Some((first, remainder)) = current.take(take_u32) {
-            *range = remainder;
-            for offset in 0..u64::from(take_u32) {
-                out.push(
-                    TreeId::new(first + offset).map_err(|_| Error::new(ErrorKind::Corruption))?,
-                );
-            }
-        }
-        Ok(())
-    }
-
-    /// Installs `reservation`'s unused remainder (only when strictly larger than
-    /// any currently cached tail) after popping `count` IDs for the caller.
+    /// Pops `count` IDs from a fresh `reservation` holding at least `count`
+    /// and caches its remainder in place of the too-short tail.
     fn install_and_pop(
         &self,
         reservation: tree_manifest::KeyReservation,
         count: u32,
     ) -> Option<u64> {
-        let range = KeyRange::from_reservation(reservation);
-        let mut guard = self.range.lock().unwrap_or_else(PoisonError::into_inner);
-        match range.take(count) {
-            Some((first, remainder)) => {
-                if let Some(rem) = remainder
-                    && guard.is_none_or(|current| rem.len() > current.len())
-                {
-                    *guard = Some(rem);
-                }
-                Some(first)
-            }
-            None => {
-                if guard.is_none_or(|current| range.len() > current.len()) {
-                    *guard = Some(range);
-                }
-                None
-            }
-        }
+        let (first, remainder) = KeyRange::from_reservation(reservation).take(count)?;
+        *self.range.lock().unwrap_or_else(PoisonError::into_inner) = remainder;
+        Some(first)
     }
 }
 
@@ -161,46 +118,28 @@ struct PoolEntry {
 }
 
 struct PoolTable {
-    closed: bool,
     next_tick: u64,
     indexes: HashMap<LogicalIndexId, PoolEntry>,
     max_indexes: usize,
 }
 
 impl PoolTable {
-    fn new(max_indexes: usize) -> Self {
-        Self {
-            closed: false,
-            next_tick: 0,
-            indexes: HashMap::new(),
-            max_indexes: max_indexes.max(1),
-        }
-    }
-
-    fn bump_tick(&mut self) -> u64 {
+    /// Returns the pool of `index`, inserting it (and evicting the least
+    /// recently used entry at capacity) when absent. The evicted entry is
+    /// returned so the caller drops it outside the table lock.
+    /// Returns the pool of `index` when present, marking it most recently used.
+    fn touch(&mut self, index: LogicalIndexId) -> Option<Arc<IndexKeyPool>> {
         self.next_tick = self.next_tick.wrapping_add(1);
-        self.next_tick
-    }
-
-    fn get_existing(&mut self, index: LogicalIndexId) -> Option<Arc<IndexKeyPool>> {
-        if self.closed {
-            return None;
-        }
-        let tick = self.bump_tick();
         let entry = self.indexes.get_mut(&index)?;
-        entry.last_used = tick;
+        entry.last_used = self.next_tick;
         Some(Arc::clone(&entry.pool))
     }
 
     fn get_or_insert(&mut self, index: LogicalIndexId) -> (Arc<IndexKeyPool>, Option<PoolEntry>) {
-        if self.closed {
-            return (Arc::new(IndexKeyPool::new()), None);
+        if let Some(pool) = self.touch(index) {
+            return (pool, None);
         }
-        let tick = self.bump_tick();
-        if let Some(entry) = self.indexes.get_mut(&index) {
-            entry.last_used = tick;
-            return (Arc::clone(&entry.pool), None);
-        }
+        let tick = self.next_tick;
         let evicted = if self.indexes.len() >= self.max_indexes {
             self.indexes
                 .iter()
@@ -236,27 +175,28 @@ impl KeyPool {
 
     fn with_max_indexes(max_indexes: usize) -> Self {
         Self {
-            table: Mutex::new(PoolTable::new(max_indexes)),
+            table: Mutex::new(PoolTable {
+                next_tick: 0,
+                indexes: HashMap::new(),
+                max_indexes: max_indexes.max(1),
+            }),
         }
     }
 
-    /// Pops one pre-reserved `TreeId` without I/O when the local cursor is
-    /// non-empty, returning `None` on a cold or exhausted pool.
+    /// Pops one pre-reserved `TreeId` without I/O, returning `None` when the
+    /// pool of `index` is cold or exhausted.
     pub(crate) fn try_pop_tree_id(&self, index: LogicalIndexId) -> Option<TreeId> {
         let pool = {
             let mut table = self.table.lock().unwrap_or_else(PoisonError::into_inner);
-            table.get_existing(index)?
+            table.touch(index)?
         };
-        let raw = pool.try_pop(1)?;
-        TreeId::new(raw).ok()
+        TreeId::new(pool.try_pop(1)?).ok()
     }
 
-    /// Reserves `needed` distinct `TreeId`s for foreground lazy tree creation,
-    /// serializing refills per index so concurrent callers share one
-    /// [`RESERVATION_CHUNK`] advance on `KeyAllocator`.
+    /// Reserves `needed` distinct `TreeId`s for foreground lazy tree creation.
     ///
-    /// Runs refills under [`writes::WriteControl::Background`] so the caller's
-    /// foreground commit boundary remains armed for the actual mutation commit.
+    /// Refills run under [`writes::WriteControl::Background`] so the caller's
+    /// foreground commit boundary stays armed for the mutation commit itself.
     pub(crate) async fn reserve_tree_ids<B: Backend>(
         &self,
         backend: &B,
@@ -266,50 +206,17 @@ impl KeyPool {
         operation: Operation,
         cancel: Option<&CancellationToken>,
     ) -> Result<Vec<TreeId>> {
-        if needed == 0 {
-            return Ok(Vec::new());
-        }
-        let pool = self.index_pool(manifest.logical_index_id());
-        let mut out = Vec::with_capacity(needed);
-        pool.drain_tree_ids(needed, &mut out)?;
-        if out.len() == needed {
-            return Ok(out);
-        }
-
-        let _refill_guard = pool.refill.lock().await;
-        pool.drain_tree_ids(needed - out.len(), &mut out)?;
-        if out.len() == needed {
-            return Ok(out);
-        }
-
-        let remaining = needed - out.len();
-        let remaining_u32 =
-            u32::try_from(remaining).map_err(|_| Error::new(ErrorKind::IdExhausted))?;
-        let request = remaining_u32.max(RESERVATION_CHUNK);
-        let reservation = reserve_chunk(
-            backend,
-            manifest,
-            request,
-            remaining_u32,
-            retry,
-            operation,
-            cancel,
-        )
-        .await?;
-
-        let first = pool
-            .install_and_pop(reservation, remaining_u32)
-            .ok_or_else(|| Error::new(ErrorKind::IdExhausted))?;
-        for offset in 0..u64::from(remaining_u32) {
-            out.push(TreeId::new(first + offset).map_err(|_| Error::new(ErrorKind::Corruption))?);
-        }
-        Ok(out)
+        let count = u32::try_from(needed).map_err(|_| Error::new(ErrorKind::IdExhausted))?;
+        let first = self
+            .reserve(backend, manifest, count, retry, operation, cancel)
+            .await?;
+        (first..first + u64::from(count))
+            .map(|raw| TreeId::new(raw).map_err(|_| Error::new(ErrorKind::Corruption)))
+            .collect()
     }
 
     /// Issues `2` keys `(left, right)` for a non-root split or `3` keys
-    /// `(new_root, left, right)` for a root split, refilling from
-    /// `KeyAllocator` only when the local cursor has fewer than `needed` keys
-    /// left.
+    /// `(new_root, left, right)` for a root split.
     pub(crate) async fn reserve_split_keys<B: Backend>(
         &self,
         backend: &B,
@@ -319,31 +226,62 @@ impl KeyPool {
         cancel: Option<&CancellationToken>,
     ) -> Result<ReservedSplitKeys> {
         let needed = if is_root { 3 } else { 2 };
+        let first = self
+            .reserve(
+                backend,
+                manifest,
+                needed,
+                retry,
+                Operation::SplitFixup,
+                cancel,
+            )
+            .await?;
+        let first = PartitionKey::new(first).map_err(|_| Error::new(ErrorKind::Corruption))?;
+        ReservedSplitKeys::consecutive(first, is_root)
+    }
+
+    /// Pops `count` (`>= 1`) consecutive IDs, refilling from `KeyAllocator`
+    /// when the cached range is too short. Refills serialize per index so
+    /// concurrent callers share one reservation.
+    async fn reserve<B: Backend>(
+        &self,
+        backend: &B,
+        manifest: &IndexManifest,
+        count: u32,
+        retry: &RetryPolicy,
+        operation: Operation,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<u64> {
         let pool = self.index_pool(manifest.logical_index_id());
-        if let Some(first) = pool.try_pop(needed) {
-            return build_reserved(first, is_root);
+        if let Some(first) = pool.try_pop(count) {
+            return Ok(first);
         }
-
         let _refill_guard = pool.refill.lock().await;
-        if let Some(first) = pool.try_pop(needed) {
-            return build_reserved(first, is_root);
+        if let Some(first) = pool.try_pop(count) {
+            return Ok(first);
         }
-
-        let reservation = reserve_chunk(
+        let reservation = writes::run_write_step_with_prefetch(
             backend,
+            writes::WriteControl::Background(cancel),
             manifest,
-            RESERVATION_CHUNK,
-            needed,
             retry,
-            Operation::SplitFixup,
-            cancel,
+            operation,
+            || {
+                Ok(vec![
+                    keys::key_allocator_key(manifest.logical_index_id()).into(),
+                ])
+            },
+            |txn| {
+                writes::boxed_step(async move {
+                    tree_manifest::reserve_keys(txn, count.max(RESERVATION_CHUNK))
+                        .await
+                        .map(StepControl::Commit)
+                })
+            },
         )
         .await?;
-
-        let first = pool
-            .install_and_pop(reservation, needed)
-            .ok_or_else(|| Error::new(ErrorKind::IdExhausted))?;
-        build_reserved(first, is_root)
+        pool.install_and_pop(reservation, count)
+            .ok_or_else(|| Error::new(ErrorKind::Corruption))
     }
 
     /// Drops the cached range for a dropped Logical Index (unused suffix is a valid gap).
@@ -355,12 +293,10 @@ impl KeyPool {
         drop(removed);
     }
 
-    /// Drops all cached ranges and closes the pool on Runtime shutdown so
-    /// draining tasks cannot repopulate index entries after shutdown begins.
+    /// Drops all cached ranges on Runtime shutdown.
     pub(crate) fn clear(&self) {
         let drained = {
             let mut table = self.table.lock().unwrap_or_else(PoisonError::into_inner);
-            table.closed = true;
             std::mem::take(&mut table.indexes)
         };
         drop(drained);
@@ -373,53 +309,6 @@ impl KeyPool {
         };
         drop(evicted);
         pool
-    }
-}
-
-/// Reserves at least `min_needed` (up to `request`) IDs in one short write
-/// transaction, rolling back with [`ErrorKind::IdExhausted`] instead of
-/// advancing `KeyAllocator` to `u64::MAX` when fewer than `min_needed` IDs
-/// remain.
-async fn reserve_chunk<B: Backend>(
-    backend: &B,
-    manifest: &IndexManifest,
-    request: u32,
-    min_needed: u32,
-    retry: &RetryPolicy,
-    operation: Operation,
-    cancel: Option<&CancellationToken>,
-) -> Result<tree_manifest::KeyReservation> {
-    let index = manifest.logical_index_id();
-    writes::run_write_step_with_prefetch(
-        backend,
-        writes::WriteControl::Background(cancel),
-        manifest,
-        retry,
-        operation,
-        || Ok(vec![keys::key_allocator_key(index).into()]),
-        |txn| {
-            writes::boxed_step(async move {
-                let reservation = tree_manifest::reserve_keys(txn, request).await?;
-                if reservation.count() < u64::from(min_needed) {
-                    return Err(Error::new(ErrorKind::IdExhausted));
-                }
-                Ok(StepControl::Commit(reservation))
-            })
-        },
-    )
-    .await
-}
-
-fn build_reserved(first: u64, is_root: bool) -> Result<ReservedSplitKeys> {
-    let pk = |v: u64| PartitionKey::new(v).map_err(|_| Error::new(ErrorKind::Corruption));
-    if is_root {
-        Ok(ReservedSplitKeys::root(
-            pk(first)?,
-            pk(first + 1)?,
-            pk(first + 2)?,
-        ))
-    } else {
-        Ok(ReservedSplitKeys::non_root(pk(first)?, pk(first + 1)?))
     }
 }
 
@@ -632,64 +521,26 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn exhaustion_near_u64_max_preserves_usable_tail_and_rolls_back_short_refill() {
+    async fn exhaustion_fails_closed_without_advancing_key_allocator() {
         let (backend, manifest, runtime) = setup_index().await;
         let pool = KeyPool::new();
         let retry = RetryPolicy::for_fixup(runtime.config());
 
-        // Only 2 keys left: root split (3 keys) fails WITHOUT advancing KeyAllocator,
-        // so a subsequent non-root split (2 keys) still succeeds.
         set_high_water(&backend, &manifest, u64::MAX - 2).await;
         let err = pool
-            .reserve_split_keys(&backend, &manifest, true, &retry, None)
+            .reserve_split_keys(&backend, &manifest, false, &retry, None)
             .await
-            .expect_err("not enough for root split");
+            .expect_err("fewer than one chunk remains");
         assert_eq!(err.kind(), ErrorKind::IdExhausted);
         assert_eq!(
             persisted_high_water(&backend, &manifest).await,
             u64::MAX - 2
         );
-
-        let last = pool
-            .reserve_split_keys(&backend, &manifest, false, &retry, None)
-            .await
-            .expect("final pair");
-        assert_eq!(last.left.get(), u64::MAX - 1);
-        assert_eq!(last.right.get(), u64::MAX);
-
-        let err = pool
-            .reserve_split_keys(&backend, &manifest, false, &retry, None)
-            .await
-            .expect_err("exhausted");
-        assert_eq!(err.kind(), ErrorKind::IdExhausted);
-
-        // Cached 2-key tail survives a failed 3-key try_pop and remains usable for 1-key/2-key callers.
-        let pool2 = KeyPool::new();
-        set_high_water(&backend, &manifest, u64::MAX - 3).await;
-        let first = pool2
-            .reserve_tree_ids(&backend, &manifest, 1, &retry, Operation::Insert, None)
-            .await
-            .expect("first of final three");
-        assert_eq!(first[0].get(), u64::MAX - 2);
-        // 2 keys remain cached (`u64::MAX - 1`, `u64::MAX`); a root split (3) fails
-        // without discarding them, and a non-root split (2) still consumes them.
-        let err = pool2
-            .reserve_split_keys(&backend, &manifest, true, &retry, None)
-            .await
-            .expect_err("3 keys unavailable");
-        assert_eq!(err.kind(), ErrorKind::IdExhausted);
-        let pair = pool2
-            .reserve_split_keys(&backend, &manifest, false, &retry, None)
-            .await
-            .expect("preserved 2-key tail");
-        assert_eq!(pair.left.get(), u64::MAX - 1);
-        assert_eq!(pair.right.get(), u64::MAX);
-
         runtime.shutdown().await.expect("shutdown");
     }
 
     #[test]
-    fn pool_bounds_index_count_with_lru_and_closes_on_clear() {
+    fn pool_bounds_index_count_with_lru() {
         let pool = KeyPool::with_max_indexes(2);
         let id1 = LogicalIndexId::new(1).unwrap();
         let id2 = LogicalIndexId::new(2).unwrap();
@@ -706,10 +557,5 @@ mod tests {
         assert!(table.indexes.contains_key(&id1));
         assert!(table.indexes.contains_key(&id3));
         assert!(!table.indexes.contains_key(&id2));
-        drop(table);
-
-        pool.clear();
-        let _ = pool.index_pool(id2);
-        assert!(pool.table.lock().unwrap().indexes.is_empty());
     }
 }

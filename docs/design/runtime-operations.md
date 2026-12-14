@@ -10,7 +10,9 @@ whole-system validation matrix.
 bounded `FixupMaintenance` (omitted when `maintenance_workers == 0`, including
 `RuntimeConfig::read_only()`), the bounded ADR 0013 process-local
 `KeyPool`, the byte-bounded two-generation advisory `RootHintCache` (`64 MiB`
-default cap mapping `(LogicalIndexId, TreeKey) -> (TreeId, root)`), maintenance
+cap mapping `(LogicalIndexId, TreeKey) -> (TreeId, root)`; roughly 100 bytes
+plus the Tree Key per entry, so about 400K-600K trees with 30-100 byte keys
+stay warm per Runtime), maintenance
 workers, shutdown state, and foreground in-flight tracking. `Runtime`, `Index`,
 and `BulkBuildJob`
 handles share an `Arc<RuntimeHandle>` retaining `RuntimeInner`; dropping the
@@ -227,8 +229,7 @@ visited object, reported issue, and resident buffer byte charges
     per-record state;
   - per-tree `TreeManifest` (`0x03`) <-> `TreeReverse` (`0x04`) bijection
     verification (detecting duplicate `TreeId`s, mismatched `TreeReverse`
-    values, missing `TreeReverse`s, and orphan `TreeReverse`s independently
-    without global sum masking), root
+    values, missing `TreeReverse`s, and orphan `TreeReverse`s independently), root
     reachability (including zero-Tree-Key `TreeManifest` presence and
     `KeyAllocator` high-water mark covering both `TreeId`s and `PartitionKey`s,
     skipped on search startup per

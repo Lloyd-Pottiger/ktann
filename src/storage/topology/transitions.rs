@@ -58,6 +58,23 @@ impl ReservedSplitKeys {
             right,
         }
     }
+
+    /// Assigns consecutive reserved keys starting at `first`: `(new_root,
+    /// left, right)` for a root split, otherwise `(left, right)`.
+    pub(crate) fn consecutive(first: PartitionKey, is_root: bool) -> Result<Self> {
+        let at = |offset: u64| {
+            first
+                .get()
+                .checked_add(offset)
+                .and_then(|raw| PartitionKey::new(raw).ok())
+                .ok_or_else(|| Error::new(ErrorKind::IdExhausted))
+        };
+        Ok(if is_root {
+            Self::root(first, at(1)?, at(2)?)
+        } else {
+            Self::non_root(first, at(1)?)
+        })
+    }
 }
 
 /// Outcome of [`split_or_expose`]: either a complete 1-transaction leaf split
@@ -276,9 +293,8 @@ async fn lock_split_source<'c, T: WriteTxn>(
     let zero_tree_key = manifest.is_zero_tree_key();
 
     // Coalesce the root-split TreeManifest (zero-Tree-Key) or TreeReverse
-    // (keyed) lookup into RTT 1 alongside `[Header(source), LeafCounter(source)]`
-    // so root splits never pay an extra sequential round trip inside the write
-    // transaction.
+    // (keyed) lookup into RTT 1 alongside `[Header(source), LeafCounter(source)]`;
+    // keyed indexes then read `TreeManifest` once the Tree Key is known.
     if new_root.is_some() {
         let [header_key, counter_key] = header_keys(index, tree_id, source);
         let third_key = if zero_tree_key {

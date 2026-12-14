@@ -169,8 +169,7 @@ without a second escaping pass.
 Only `TreeManifest` (`0x03`) embeds the variable-length canonical `TreeKey` in
 its key (and `TreeReverse` at `0x04 / [tree_id]` stores it in its value
 so maintenance root splits, stale-parent discovery, and offline verification can
-map `TreeId -> TreeKey` directly without scanning `TreeManifest` or overloading
-`PartitionKey(0)`). All partition, counter, hint, and
+map `TreeId -> TreeKey` with one point read). All partition, counter, hint, and
 location keys embed the fixed 8-byte `TreeId`, bounding partition/location key
 lengths independently of `TreeKey` size (up to `8 KiB`). The Tree Key codec is
 memcomparable: byte ordering exactly matches typed comparison and supports

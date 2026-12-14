@@ -4,10 +4,9 @@
 //! `TreeManifest` (`0x03`) sorts before `TreeReverse` (`0x04 / [tree_id]`),
 //! which sorts strictly before all `Partition` bodies (`0x05 / [tree_id] / [pk]`).
 //! Per-tree bijection between `TreeManifest` and `TreeReverse` is therefore
-//! verified directly in `0x04` against each tree's fixed-size `ManifestEntry`
-//! without global sum masking, and every `TreeWalk` inherits its authoritative
-//! `tree_key_hash` and `binding_hash` from `TreeManifest` even if `TreeReverse`
-//! is missing or corrupt. Partition bodies sort by `TreeId`, `PartitionKey`,
+//! verified directly in `0x04` against each tree's fixed-size `ManifestEntry`,
+//! and every `TreeWalk` takes its `tree_key_hash` and `binding_hash` from
+//! `TreeManifest`, the root authority, rather than from `TreeReverse`. Partition bodies sort by `TreeId`, `PartitionKey`,
 //! then subkind — Header, `LeafCenter` (leaves only), Leaf Entries, Child
 //! Entries, and `ChildDelta`s — with the separate `LeafCounter` family (`0x02`)
 //! merged in ahead of each partition, so the ordered scan accumulates at most
@@ -385,19 +384,7 @@ impl TopologyLedger {
     ) {
         let tree_id = manifest.tree_id();
         let root = manifest.root();
-        if let Some(hw) = self.high_water {
-            if tree_id.get() > hw {
-                cx.issue(VerifyIssueKind::CountMismatch, Some(tree_key), None, None);
-            }
-            if root.get() > hw {
-                cx.issue(
-                    VerifyIssueKind::CountMismatch,
-                    Some(tree_key),
-                    Some(root),
-                    None,
-                );
-            }
-        }
+        super::check_manifest_high_water(cx, self.high_water, tree_key, manifest);
         match self.trees.entry(tree_id) {
             Entry::Occupied(_) => {
                 cx.issue(

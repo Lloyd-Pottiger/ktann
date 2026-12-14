@@ -17,9 +17,10 @@ and `PartitionKey`s are allocated from one index-wide `KeyAllocator`
 8-byte `TreeId` instead of repeating variable-length `TreeKey` bytes, keeping
 partition and location keys compact and independent of up-to-8 KiB `TreeKey`s.
 A process-local, byte-bounded two-generation advisory `RootHintCache`
-(`(LogicalIndexId, TreeKey) -> (TreeId, root)`) keeps steady-state single-tree
-reads and writes at zero extra round trips (falling back to `TreeManifest` only
-on cold miss or root-split refresh).
+(`(LogicalIndexId, TreeKey) -> (TreeId, root)`) keeps single-tree reads and
+writes on cached trees at zero extra round trips. The cost of compact keys is
+that a keyed tree missing from the cache, or whose hint is stale, needs one
+extra round trip to learn its `TreeId` and root from `TreeManifest`.
 
 Create validates that the worst-case encoded Tree Key fits within the 8 KiB
 limit; empty trees, their manifests, and their reverse bindings remain until

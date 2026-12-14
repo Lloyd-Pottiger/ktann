@@ -376,10 +376,9 @@ async fn search_attempt<B: Backend>(
 /// strict precedence over missing or corrupt data keys. On a warm hint hit,
 /// `StoredHeader::is_root()` proves `(hint_tree_id, hint_root)` is still the
 /// active root (`header.is_root() == (partition == TreeManifest.root)` in every
-/// committed snapshot); on a missing or non-root hinted Header (empty tree or
-/// rare root-split flip), falls back to reading `TreeManifest` in the same
-/// snapshot, updates `root_hints`, and fails closed on missing/stale root
-/// authority.
+/// committed snapshot); on a missing or non-root hinted Header, falls back to
+/// reading `TreeManifest` in the same snapshot, updates `root_hints`, and fails
+/// closed on contradictory root authority.
 async fn open_coalesced_search<'b, 'm, 'f, B: Backend>(
     backend: &'b B,
     handle_manifest: &'m IndexManifest,
@@ -422,72 +421,57 @@ async fn open_coalesced_search<'b, 'm, 'f, B: Backend>(
     validate_raw_active_manifest(values.next().flatten(), handle_manifest)?;
     let mut txn = ReadLogicalTxn::for_index(raw, handle_manifest);
 
-    if let Some((hint_tree_id, hint_root)) = hint {
-        let header_bytes = values.next().flatten();
-        let counter_bytes = values.next().flatten();
-        let saw_hint_data = header_bytes.is_some() || counter_bytes.is_some();
-        if let Some(header_bytes) = header_bytes {
-            let stored = StoredHeader::decode_raw_for_partition(hint_root, header_bytes)?;
-            if stored.is_root() {
-                let counter = counter_bytes.map(LeafCounter::decode_raw).transpose()?;
-                let header = stored.with_counter(counter)?;
-                let enumeration = TreeKeyEnumeration::from_present_tree(
-                    handle_manifest,
-                    tree_key,
-                    hint_tree_id,
-                    hint_root,
-                    filter,
-                )?;
-                let prefetched = (!enumeration.trees().is_empty()).then_some(header);
-                return Ok((txn, enumeration, prefetched));
+    let tree_manifest = match hint {
+        Some((hint_tree_id, hint_root)) => {
+            let header_bytes = values.next().flatten();
+            let counter_bytes = values.next().flatten();
+            let saw_hint_data = header_bytes.is_some() || counter_bytes.is_some();
+            if let Some(header_bytes) = header_bytes {
+                let stored = StoredHeader::decode_raw_for_partition(hint_root, header_bytes)?;
+                if stored.is_root() {
+                    let counter = counter_bytes.map(LeafCounter::decode_raw).transpose()?;
+                    let header = stored.with_counter(counter)?;
+                    let enumeration = TreeKeyEnumeration::from_present_tree(
+                        handle_manifest,
+                        tree_key,
+                        hint_tree_id,
+                        hint_root,
+                        filter,
+                    )?;
+                    let prefetched = (!enumeration.trees().is_empty()).then_some(header);
+                    return Ok((txn, enumeration, prefetched));
+                }
             }
-        }
-        // Fallback in the same snapshot: empty index, absent exact tree key,
-        // or rare root-split flip where `hint_root` is no longer the root.
-        let Some(tree_manifest) =
-            tree_manifest::read_tree_manifest_with(&mut txn, index, tree_key).await?
-        else {
-            if saw_hint_data {
-                return Err(Error::new(ErrorKind::Corruption));
+            // Same-snapshot fallback: empty index, absent exact Tree Key, or a
+            // stale hint (root split or a hint observed by an older snapshot).
+            let tree_manifest =
+                tree_manifest::read_tree_manifest_with(&mut txn, index, tree_key).await?;
+            // Partitions under the hinted identity contradict an absent
+            // `TreeManifest`, and a `TreeManifest` naming the hint contradicts
+            // its missing or non-root Header.
+            match &tree_manifest {
+                None if saw_hint_data => return Err(Error::new(ErrorKind::Corruption)),
+                Some(tree) if (tree.tree_id(), tree.root()) == (hint_tree_id, hint_root) => {
+                    return Err(Error::new(ErrorKind::Corruption));
+                }
+                _ => {}
             }
-            return Ok((txn, TreeKeyEnumeration::empty(), None));
-        };
-        let actual_tree_id = tree_manifest.tree_id();
-        let actual_root = tree_manifest.root();
-        let enumeration = TreeKeyEnumeration::from_present_tree(
-            handle_manifest,
-            tree_key,
-            actual_tree_id,
-            actual_root,
-            filter,
-        )?;
-        if enumeration.trees().is_empty() {
-            return Ok((txn, enumeration, None));
+            tree_manifest
         }
-        if (actual_tree_id, actual_root) == (hint_tree_id, hint_root) {
-            // `TreeManifest` still names `(hint_tree_id, hint_root)`, yet its
-            // Header was missing or not marked as a root in this same snapshot.
-            return Err(Error::new(ErrorKind::Corruption));
-        }
-        root_hints.note(index, tree_key, actual_tree_id, actual_root);
-        return Ok((txn, enumeration, None));
-    }
-
-    let Some(tree_manifest_bytes) = values.next().flatten() else {
+        None => values
+            .next()
+            .flatten()
+            .map(|raw| TreeManifest::decode_raw_for_index(handle_manifest, raw))
+            .transpose()?,
+    };
+    let Some(tree_manifest) = tree_manifest else {
         return Ok((txn, TreeKeyEnumeration::empty(), None));
     };
-    let tree_manifest = TreeManifest::decode_raw_for_index(handle_manifest, tree_manifest_bytes)?;
-    let actual_tree_id = tree_manifest.tree_id();
-    let actual_root = tree_manifest.root();
-    let enumeration = TreeKeyEnumeration::from_present_tree(
-        handle_manifest,
-        tree_key,
-        actual_tree_id,
-        actual_root,
-        filter,
-    )?;
+    let (tree_id, root) = (tree_manifest.tree_id(), tree_manifest.root());
+    let enumeration =
+        TreeKeyEnumeration::from_present_tree(handle_manifest, tree_key, tree_id, root, filter)?;
     if !enumeration.trees().is_empty() {
-        root_hints.note(index, tree_key, actual_tree_id, actual_root);
+        root_hints.note(index, tree_key, tree_id, root);
     }
     Ok((txn, enumeration, None))
 }

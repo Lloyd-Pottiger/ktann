@@ -17,7 +17,6 @@
 
 use std::borrow::Cow;
 use std::cmp::Ordering;
-use std::collections::HashSet;
 use std::fmt;
 use std::num::NonZeroU8;
 use std::ops::Bound;
@@ -135,8 +134,6 @@ impl<'a> TreePredicates<'a> {
 pub(crate) struct TreeKeyEnumeration<'a> {
     trees: Vec<TreeId>,
     roots: Vec<PartitionKey>,
-    #[cfg(test)]
-    tree_keys: Vec<TreeKey>,
     predicates: TreePredicates<'a>,
     scanned_tree_keys: u32,
     scanned_tree_key_budget_exhausted: bool,
@@ -164,8 +161,6 @@ impl<'a> TreeKeyEnumeration<'a> {
         Self {
             trees: Vec::new(),
             roots: Vec::new(),
-            #[cfg(test)]
-            tree_keys: Vec::new(),
             predicates: TreePredicates::None,
             scanned_tree_keys: 0,
             scanned_tree_key_budget_exhausted: false,
@@ -204,12 +199,6 @@ impl<'a> TreeKeyEnumeration<'a> {
     #[must_use]
     pub(crate) fn trees(&self) -> &[TreeId] {
         &self.trees
-    }
-
-    /// Returns the materialized Tree Keys in canonical order for plan tests.
-    #[cfg(test)]
-    pub(crate) fn tree_keys(&self) -> &[TreeKey] {
-        &self.tree_keys
     }
 
     /// Returns each enumerated tree's authoritative root Partition Key,
@@ -823,13 +812,6 @@ struct EnumeratedTrees<'s, 'f> {
     ordinals: &'s [Option<NonZeroU8>; MAX_FIELDS],
     trees: Vec<TreeId>,
     roots: Vec<PartitionKey>,
-    #[cfg(test)]
-    tree_keys: Vec<TreeKey>,
-    /// Tracks distinct `TreeId`s across all decoded `TreeManifest`s without
-    /// allocating a `HashSet` on single-tree searches; any duplicate `TreeId`
-    /// fails closed as `Corruption`.
-    first_tree_id: Option<TreeId>,
-    seen_tree_ids: Option<HashSet<TreeId>>,
     per_tree: Vec<Option<CompiledPredicate>>,
     budget: u32,
     remaining: u32,
@@ -866,10 +848,6 @@ impl<'s, 'f> EnumeratedTrees<'s, 'f> {
             ordinals,
             trees: Vec::new(),
             roots: Vec::new(),
-            #[cfg(test)]
-            tree_keys: Vec::new(),
-            first_tree_id: None,
-            seen_tree_ids: None,
             per_tree: Vec::new(),
             budget,
             remaining: budget,
@@ -892,53 +870,28 @@ impl<'s, 'f> EnumeratedTrees<'s, 'f> {
         TreeKeyEnumeration {
             trees: self.trees,
             roots: self.roots,
-            #[cfg(test)]
-            tree_keys: self.tree_keys,
             predicates,
             scanned_tree_keys: self.budget - self.remaining,
             scanned_tree_key_budget_exhausted: self.exhausted,
         }
     }
 
-    fn record_tree_id(&mut self, tree_id: TreeId) -> Result<()> {
-        match self.first_tree_id {
-            None => {
-                self.first_tree_id = Some(tree_id);
-                Ok(())
-            }
-            Some(first) => {
-                let seen = self.seen_tree_ids.get_or_insert_with(|| {
-                    let mut set = HashSet::new();
-                    set.insert(first);
-                    set
-                });
-                if !seen.insert(tree_id) {
-                    return Err(Error::new(ErrorKind::Corruption));
-                }
-                Ok(())
-            }
-        }
-    }
-
-    fn push_accepted(&mut self, _tree_key: &TreeKey, tree_id: TreeId, root: PartitionKey) {
+    fn push_accepted(&mut self, tree_id: TreeId, root: PartitionKey) {
         self.trees.push(tree_id);
         self.roots.push(root);
-        #[cfg(test)]
-        self.tree_keys.push(_tree_key.clone());
     }
 
     fn accept(&mut self, tree_key: &TreeKey, tree_id: TreeId, root: PartitionKey) -> Result<()> {
-        self.record_tree_id(tree_id)?;
         match self.mode {
             EnumFilterMode::AcceptDirectly => {
-                self.push_accepted(tree_key, tree_id, root);
+                self.push_accepted(tree_id, root);
             }
             EnumFilterMode::FilterTreeOnly => {
                 if self
                     .filter
                     .matches_tree_key(tree_key, self.tree_types, self.ordinals)?
                 {
-                    self.push_accepted(tree_key, tree_id, root);
+                    self.push_accepted(tree_id, root);
                 }
             }
             EnumFilterMode::SpecializeMixed => {
@@ -948,11 +901,11 @@ impl<'s, 'f> EnumeratedTrees<'s, 'f> {
                 {
                     CompiledFilter::Unsatisfiable => {}
                     CompiledFilter::MatchAll => {
-                        self.push_accepted(tree_key, tree_id, root);
+                        self.push_accepted(tree_id, root);
                         self.per_tree.push(None);
                     }
                     CompiledFilter::Expr(residual) => {
-                        self.push_accepted(tree_key, tree_id, root);
+                        self.push_accepted(tree_id, root);
                         self.per_tree.push(Some(residual));
                     }
                 }
@@ -1982,28 +1935,24 @@ mod tests {
         values: &[Value],
     ) -> (Vec<u8>, Vec<u8>) {
         let tree_key = TreeKey::encode(types, values).expect("canonical key");
-        let tree_id = if types.is_empty() {
-            TreeId::INITIAL
-        } else {
-            let h = xxhash_rust::xxh3::xxh3_64(tree_key.as_bytes());
-            TreeId::new(h.max(2)).expect("non-zero tree id")
-        };
-        directory_item_with_id(manifest, &tree_key, tree_id)
-    }
-
-    fn directory_item_with_id(
-        manifest: &IndexManifest,
-        tree_key: &TreeKey,
-        tree_id: TreeId,
-    ) -> (Vec<u8>, Vec<u8>) {
-        let key = keys::tree_manifest_key(manifest.logical_index_id(), tree_key);
+        let key = keys::tree_manifest_key(manifest.logical_index_id(), &tree_key);
         let value = ValueCodec::for_index(manifest)
             .encode(&PersistentValue::TreeManifest(TreeManifest::new(
-                tree_id,
+                fixture_tree_id(&tree_key),
                 pk(1),
             )))
             .expect("encode");
         (key, value)
+    }
+
+    /// Deterministic fixture `TreeId` for a Tree Key, so assertions can name
+    /// expected trees by their values.
+    fn fixture_tree_id(tree_key: &TreeKey) -> TreeId {
+        if tree_key.as_bytes().is_empty() {
+            return TreeId::INITIAL;
+        }
+        TreeId::new(xxhash_rust::xxh3::xxh3_64(tree_key.as_bytes()).max(2))
+            .expect("non-zero tree id")
     }
 
     async fn enumerate<'a>(
@@ -2030,11 +1979,9 @@ mod tests {
         .expect("enumerate")
     }
 
-    fn tree_values(enumeration: &TreeKeyEnumeration<'_>, types: &[DataType]) -> Vec<Vec<Value>> {
-        enumeration
-            .tree_keys()
-            .iter()
-            .map(|tree_key| tree_key.values(types).expect("canonical values"))
+    fn tree_ids(types: &[DataType], rows: Vec<Vec<Value>>) -> Vec<TreeId> {
+        rows.iter()
+            .map(|values| fixture_tree_id(&TreeKey::encode(types, values).expect("canonical key")))
             .collect()
     }
 
@@ -2075,7 +2022,10 @@ mod tests {
         assert_eq!(raw.gets, 1);
         assert!(raw.batch_sizes.is_empty());
         assert_eq!(enumeration.scanned_tree_keys(), 1);
-        assert_eq!(tree_values(&enumeration, &types), vec![vec![i64_value(3)]]);
+        assert_eq!(
+            enumeration.trees(),
+            tree_ids(&types, vec![vec![i64_value(3)]])
+        );
         assert!(!enumeration.predicates().has_leaf_predicate());
 
         let (in_plan, in_filter) = plan_for(
@@ -2110,8 +2060,8 @@ mod tests {
         assert_eq!(enumeration.scanned_tree_keys(), 2);
         assert!(!enumeration.scanned_tree_key_budget_exhausted());
         assert_eq!(
-            tree_values(&enumeration, &types),
-            vec![vec![i64_value(1)], vec![i64_value(4)]]
+            enumeration.trees(),
+            tree_ids(&types, vec![vec![i64_value(1)], vec![i64_value(4)]])
         );
         assert!(!enumeration.predicates().has_leaf_predicate());
     }
@@ -2157,8 +2107,8 @@ mod tests {
         assert_eq!(enumeration.scanned_tree_keys(), 1);
         assert!(!enumeration.scanned_tree_key_budget_exhausted());
         assert_eq!(
-            tree_values(&enumeration, &types),
-            vec![vec![i64_value(200)]]
+            enumeration.trees(),
+            tree_ids(&types, vec![vec![i64_value(200)]])
         );
     }
 
@@ -2215,12 +2165,15 @@ mod tests {
             TreePredicates::Shared(_)
         ));
         assert_eq!(
-            tree_values(&enumeration, &types),
-            vec![
-                vec![i64_value(1), string_value("m1")],
-                vec![i64_value(2), string_value("n1")],
-                vec![i64_value(3), string_value("o1")],
-            ]
+            enumeration.trees(),
+            tree_ids(
+                &types,
+                vec![
+                    vec![i64_value(1), string_value("m1")],
+                    vec![i64_value(2), string_value("n1")],
+                    vec![i64_value(3), string_value("o1")],
+                ]
+            )
         );
     }
 
@@ -2243,8 +2196,8 @@ mod tests {
         let enumeration = enumerate(&i64_manifest, &plan, &filter, 10, i64_data).await;
         assert_eq!(enumeration.scanned_tree_keys(), 2);
         assert_eq!(
-            tree_values(&enumeration, &i64_types),
-            vec![vec![i64_value(2)], vec![i64_value(3)]]
+            enumeration.trees(),
+            tree_ids(&i64_types, vec![vec![i64_value(2)], vec![i64_value(3)]])
         );
         assert!(!enumeration.predicates().has_leaf_predicate());
     }
@@ -2276,11 +2229,14 @@ mod tests {
         let enumeration = enumerate(&manifest, &plan, &filter, 10, data).await;
         assert_eq!(enumeration.scanned_tree_keys(), 2);
         assert_eq!(
-            tree_values(&enumeration, &types),
-            vec![
-                vec![i64_value(1), string_value("us")],
-                vec![i64_value(2), string_value("us")],
-            ]
+            enumeration.trees(),
+            tree_ids(
+                &types,
+                vec![
+                    vec![i64_value(1), string_value("us")],
+                    vec![i64_value(2), string_value("us")],
+                ]
+            )
         );
         assert!(!enumeration.predicates().has_leaf_predicate());
     }
@@ -2370,8 +2326,8 @@ mod tests {
         assert_eq!(short.scanned_tree_keys(), 2);
         assert!(short.scanned_tree_key_budget_exhausted());
         assert_eq!(
-            tree_values(&short, &types),
-            vec![vec![i64_value(1)], vec![i64_value(2)]]
+            short.trees(),
+            tree_ids(&types, vec![vec![i64_value(1)], vec![i64_value(2)]])
         );
 
         let roomy = enumerate(&manifest, &plan, &filter, 10, data.clone()).await;
@@ -2404,12 +2360,12 @@ mod tests {
         let short = enumerate(&manifest, &plan, &filter, 1, data.clone()).await;
         assert_eq!(short.scanned_tree_keys(), 1);
         assert!(short.scanned_tree_key_budget_exhausted());
-        assert_eq!(tree_values(&short, &types), vec![vec![i64_value(1)]]);
+        assert_eq!(short.trees(), tree_ids(&types, vec![vec![i64_value(1)]]));
 
         let full = enumerate(&manifest, &plan, &filter, 10, data).await;
         assert_eq!(
-            tree_values(&full, &types),
-            vec![vec![i64_value(1)], vec![i64_value(3)]]
+            full.trees(),
+            tree_ids(&types, vec![vec![i64_value(1)], vec![i64_value(3)]])
         );
         assert_eq!(full.scanned_tree_keys(), 2);
         assert!(!full.scanned_tree_key_budget_exhausted());
@@ -2437,8 +2393,8 @@ mod tests {
         let enumeration = enumerate(&manifest, &plan, &filter, 10, data).await;
         assert_eq!(enumeration.scanned_tree_keys(), 3);
         assert_eq!(
-            tree_values(&enumeration, &types),
-            vec![vec![i64_value(1)], vec![i64_value(3)]]
+            enumeration.trees(),
+            tree_ids(&types, vec![vec![i64_value(1)], vec![i64_value(3)]])
         );
         assert!(!enumeration.scanned_tree_key_budget_exhausted());
         assert!(!enumeration.predicates().has_leaf_predicate());
@@ -2491,31 +2447,6 @@ mod tests {
         )
         .await
         .expect_err("malformed key");
-        assert_eq!(error.kind(), ErrorKind::Corruption);
-
-        // Two TreeManifests claiming the same TreeId fail closed as Corruption.
-        let tk_a = TreeKey::encode(&[DataType::I64], &[Value::I64(1)]).expect("tk a");
-        let tk_b = TreeKey::encode(&[DataType::I64], &[Value::I64(2)]).expect("tk b");
-        let dup_tid = TreeId::new(9).expect("tid");
-        let dup_data = vec![
-            directory_item_with_id(&manifest, &tk_a, dup_tid),
-            directory_item_with_id(&manifest, &tk_b, dup_tid),
-        ];
-        let mut txn = ReadLogicalTxn::for_index(MockReadTxn::new(dup_data), &manifest);
-        let error = enumerate_tree_keys(
-            &mut txn,
-            &manifest,
-            &plan,
-            &filter,
-            10,
-            ScanLimits {
-                item_limit: 1_024,
-                byte_limit: 1 << 20,
-            },
-            &|| Ok(()),
-        )
-        .await
-        .expect_err("duplicate tree_id across TreeManifests must fail closed");
         assert_eq!(error.kind(), ErrorKind::Corruption);
     }
 

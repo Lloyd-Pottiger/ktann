@@ -432,8 +432,15 @@ impl UnitContext<'_> {
         )
     }
 
-    fn heavy_tree_key(&self, tree: u32) -> Result<&TreeKey> {
-        self.heavy_trees.get(tree as usize).ok_or_else(corrupt)
+    /// Returns heavy tree `tree`'s Tree Key and its deterministic `TreeId`,
+    /// which a zero-Tree-Key index only admits as `TreeId(1)`.
+    fn heavy_tree(&self, tree: u32) -> Result<(&TreeKey, TreeId)> {
+        let tree_key = self.heavy_trees.get(tree as usize).ok_or_else(corrupt)?;
+        let tree_id = heavy_tree_id(tree)?;
+        if !self.manifest.allows_tree_id(tree_id) {
+            return Err(corrupt());
+        }
+        Ok((tree_key, tree_id))
     }
 
     /// Streams `nodes` in sorted batches of [`UPPER_NODE_BATCH`] partitions.
@@ -497,7 +504,7 @@ impl UnitContext<'_> {
             return Err(corrupt());
         }
 
-        let zero_tree_key = self.manifest.config().tree_key_fields().is_empty();
+        let zero_tree_key = self.manifest.is_zero_tree_key();
         let mut tally = UnitTally::default();
         let mut leaf_locs = Vec::with_capacity(built.leaves.len());
 
@@ -671,11 +678,7 @@ impl UnitContext<'_> {
                 }
             }
             ShardRole::HeavyTwoLevel { tree } => {
-                let tree_key = self.heavy_tree_key(tree)?;
-                let tree_id = heavy_tree_id(tree)?;
-                if zero_tree_key && tree_id != TreeId::INITIAL {
-                    return Err(corrupt());
-                }
+                let (tree_key, tree_id) = self.heavy_tree(tree)?;
                 if built.leaves.iter().any(|l| l.tree_key != *tree_key) {
                     return Err(corrupt());
                 }
@@ -718,11 +721,7 @@ impl UnitContext<'_> {
                 sink.put_shard_upper(tree, shard, upper_entries)?;
             }
             ShardRole::HeavyThreeLevel { tree } => {
-                let tree_key = self.heavy_tree_key(tree)?;
-                let tree_id = heavy_tree_id(tree)?;
-                if zero_tree_key && tree_id != TreeId::INITIAL {
-                    return Err(corrupt());
-                }
+                let (tree_key, tree_id) = self.heavy_tree(tree)?;
                 if built.leaves.iter().any(|l| l.tree_key != *tree_key) {
                     return Err(corrupt());
                 }
@@ -816,11 +815,7 @@ impl UnitContext<'_> {
         check: Check<'_>,
     ) -> Result<UnitTally> {
         let entry = self.map.heavy_tree(tree)?;
-        let tree_key = self.heavy_tree_key(tree)?;
-        let tree_id = heavy_tree_id(tree)?;
-        if self.manifest.config().tree_key_fields().is_empty() && tree_id != TreeId::INITIAL {
-            return Err(corrupt());
-        }
+        let (tree_key, tree_id) = self.heavy_tree(tree)?;
         let mut children = Vec::new();
         for &s in &entry.active_shards {
             check()?;
