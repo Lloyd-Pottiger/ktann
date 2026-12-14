@@ -27,7 +27,10 @@ as zero) and wraps on overflow; callers use one width per key. An adapter may
 record a `put_sorted_run`'s conflict evidence as its covering key range, so a
 protected key inside that range may conflict even if the run did not write it;
 only Bulk Build emission into a hidden index uses it, whose emitted families
-contain no key another transaction protects.
+contain no key another transaction protects. A commit whose writes are all
+sorted runs may also be acknowledged before it is durable;
+`Backend::sync_commits` makes every acknowledged commit durable, and each Bulk
+Build unit calls it before returning its receipt.
 
 Every adapter provides:
 
@@ -37,6 +40,8 @@ Every adapter provides:
 - ordered, half-open forward scans with explicit item/byte bounds;
 - hard limits and conservative admission budgets;
 - an asynchronous native-resource shutdown hook invoked after Runtime drain;
+- `sync_commits`, a durability barrier for early-acknowledged sorted-run
+  commits (a no-op where every commit is durable when acknowledged);
 - error classes `RetryableAbort`, `CommitOutcomeUnknown`, `LimitExceeded`,
   `Unsupported`, `Corruption`, and `Other`.
 
@@ -97,8 +102,9 @@ transactions to `TransactionTooLarge`. See the
 
 RocksDB (`ktann-rocksdb`) wraps plain `rocksdb::DB` with a shared
 `BlockingPool` (`RocksDbConfig::blocking_resource_limit`), WAL enabled,
-`sync=true`, and native transactional `clear_range` via
-`WriteBatch::delete_range_cf`. Both `ReadTxn` and `WriteTxn` own an immutable
+`sync=true` except for sorted-run-only commits (whose WAL bytes
+`sync_commits` syncs with `DB::flush_wal(true)`), and native transactional
+`clear_range` via `WriteBatch::delete_range_cf`. Both `ReadTxn` and `WriteTxn` own an immutable
 native snapshot directly without pinning a worker thread or blocking permit
 across `.await`, acquiring a short-lived `BlockingPermit` (`block_in_place` on
 multi-thread runtimes, inline on `current_thread`) only around each synchronous
@@ -161,7 +167,7 @@ without a second escaping pass.
 | `0x01 / 0x01` `RecordGroup` | `0x00` `Record` | `[escaped_id][0x00]` | Source `VectorRecord` |
 | `0x01 / 0x01` `RecordGroup` | `0x01` `Location` | `[escaped_id][0x01]` | Authoritative `RecordLocation` (adjacent to `Record`); the record's only hot-path read and conflict anchor: every record mutation protects it and writes or deletes it ([Maintenance](maintenance.md#1-foreground-mutation-protocol)) |
 | `0x01 / 0x01` `RecordGroup` | `0x02` `Payload` | `[escaped_id][0x02]` | Optional `OpaquePayload` |
-| `0x01 / 0x02` `LeafCounter` | — | `[tree_id: u64 BE][pk: u64 BE]` | Level-1 exact entry count and cache epoch, updated by commutative adds; a dense family outside partition bodies so per-leaf search reads stay block-cache resident even when adds leave operands across LSM levels |
+| `0x01 / 0x02` `LeafCounter` | — | `[tree_id: u64 BE][pk: u64 BE]` | Level-1 exact entry count and cache epoch, updated by commutative adds; a dense family outside partition bodies, so the one counter read per visited leaf hits few, block-cache-resident blocks and every foreground mutation's counter rewrite stays out of the large leaf body blocks |
 | `0x01 / 0x03` `TreeManifest` | — | `[tree_key]` | Per-tree ordered directory entry mapping canonical `TreeKey` to immutable `TreeId` and authoritative root `PartitionKey` |
 | `0x01 / 0x04` `TreeReverse` | — | `[tree_id: u64 BE]` | Immutable reverse binding from `TreeId` back to canonical `TreeKey` (sorts directly after `TreeManifest` `0x03` and before `Partition` `0x05`) |
 | `0x01 / 0x05` `Partition` | `0x00` `Header` | `[tree_id: u64 BE][pk: u64 BE][0x00]` | Partition structure (level, advisory `parent_hint`, inline transition); internal partitions also hold count, cache epoch, and `child_digest` |

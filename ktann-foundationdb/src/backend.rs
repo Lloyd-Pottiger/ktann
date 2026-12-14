@@ -223,6 +223,11 @@ impl Backend for FoundationDbBackend {
         self.prefix.admission_budget()
     }
 
+    /// FoundationDB acknowledges a commit only once it is durable.
+    async fn sync_commits(&self) -> Result<()> {
+        Ok(())
+    }
+
     async fn begin_read(&self) -> Result<FoundationDbReadTxn<'_>> {
         let transaction = self.begin_transaction().await?;
         // ReadTxn cannot mutate; avoid native read-your-writes bookkeeping.

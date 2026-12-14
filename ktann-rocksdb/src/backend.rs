@@ -11,9 +11,11 @@
 //! in-memory read-your-writes overlay. Commit validates protected keys against
 //! the adapter's [`ConflictTracker`] (covering point writes, cleared ranges,
 //! and the covering ranges of sorted put runs) and publishes validated batches
-//! through an async leader-follower group commit via one synced
-//! `DB::write_opt(WriteBatch, write_options)` (WAL enabled, `sync = true`),
-//! using `WriteBatch::delete_range_cf` for transactional range clears. The
+//! through an async leader-follower group commit via one
+//! `DB::write_opt(WriteBatch, write_options)`, using
+//! `WriteBatch::delete_range_cf` for transactional range clears. The WAL is
+//! always enabled and synced unless every commit in the group writes only
+//! sorted put runs, which [`Backend::sync_commits`] makes durable later. The
 //! group leader folds commutative adds into plain puts, so the database holds
 //! no merge operands.
 
@@ -60,6 +62,15 @@ const PHYSICAL_PREFIX_HEADER: &[u8] = b"\0ktann-rocksdb";
 /// column family, whose handle `batched_multi_get_cf_opt` and
 /// `delete_range_cf` need and which `DB::open` does not expose; column-family
 /// settings such as the table factory and block cache therefore take effect.
+///
+/// It also forces `paranoid_checks`: a failed WAL write or sync must stop
+/// writes (as a background error) until RocksDB recovers by flushing past that
+/// WAL or the database reopens. Otherwise the failed group, reported as an
+/// unknown outcome, could stay in the WAL and replay after later groups that
+/// folded adds without it. It also forces `allow_mmap_writes` off, because
+/// [`Backend::sync_commits`] syncs the WAL with `DB::flush_wal(true)`, which
+/// RocksDB rejects with `NotSupported` for memory-mapped WAL files.
+///
 /// See the [crate example](crate#example).
 ///
 /// # Errors
@@ -69,8 +80,11 @@ pub fn open_database(
     options: &Options,
     path: impl AsRef<Path>,
 ) -> std::result::Result<DB, RocksError> {
+    let mut options = options.clone();
+    options.set_paranoid_checks(true);
+    options.set_allow_mmap_writes(false);
     let default_cf = ColumnFamilyDescriptor::new(DEFAULT_COLUMN_FAMILY_NAME, options.clone());
-    DB::open_cf_descriptors(options, path, [default_cf])
+    DB::open_cf_descriptors(&options, path, [default_cf])
 }
 
 /// Maps logical keys into one physical namespace and accounts for the prefix in key-size limits.
@@ -151,6 +165,9 @@ enum StagedWrite {
 pub(crate) struct CommitPayload {
     clears: Vec<KeyRange>,
     writes: BTreeMap<Bytes, StagedWrite>,
+    /// Whether the commit must be durable before it is acknowledged. Only a
+    /// commit whose writes are all sorted runs may skip its WAL sync.
+    durable: bool,
 }
 
 /// Linearizes a dropped commit future against group-commit admission.
@@ -198,7 +215,8 @@ impl RocksDbBackend {
     ///
     /// An owned [`DB`] or a shared `Arc<DB>` may be passed. Database options
     /// remain caller-owned; transaction commits always keep WAL enabled and
-    /// request a synchronous WAL flush.
+    /// request a synchronous WAL flush, except sorted-run-only commits, which
+    /// [`Backend::sync_commits`] syncs.
     ///
     /// # Database requirements
     ///
@@ -330,6 +348,10 @@ pub struct RocksDbWriteTxn<'backend> {
     /// [`WriteTxn::put_sorted_run`], recorded as range conflict evidence in
     /// place of their individual keys.
     runs: Vec<KeyRange>,
+    /// Whether any put, delete, or add was staged outside `put_sorted_run`.
+    /// Such a commit must be durable before it is acknowledged even when its
+    /// keys fall inside a run's range.
+    point_writes: bool,
     size: TransactionSize,
 }
 
@@ -361,6 +383,12 @@ impl Backend for RocksDbBackend {
         self.blocking.wait_for_idle().await;
     }
 
+    /// Syncs the WAL, which holds every acknowledged commit in commit order.
+    async fn sync_commits(&self) -> Result<()> {
+        let permit = self.blocking.acquire().await?;
+        permit.run(|| self.database.flush_wal(true).map_err(map_operation_error))
+    }
+
     async fn begin_read(&self) -> Result<RocksDbReadTxn<'_>> {
         // `DB::snapshot()` only records the current sequence number under an
         // in-memory mutex (~100 ns, zero disk I/O).
@@ -388,6 +416,7 @@ impl Backend for RocksDbBackend {
             writes: BTreeMap::new(),
             clears: Vec::new(),
             runs: Vec::new(),
+            point_writes: false,
             size: TransactionSize::default(),
         })
     }
@@ -471,6 +500,22 @@ impl RocksDbWriteTxn<'_> {
         PreparedMutation::new(mutation, ROCKSDB_MAX_VALUE_BYTES, |key| {
             self.prefix.encode_key(key)
         })
+    }
+
+    /// Admits and stages `mutations` in order without classifying them as
+    /// point writes; callers record whether they were.
+    fn stage_batch(&mut self, mutations: Vec<Mutation>) -> Result<()> {
+        let (prepared, size) = PreparedMutation::batch(
+            mutations,
+            self.size,
+            self.prefix.admission_budget(),
+            |mutation| self.prepare(mutation),
+        )?;
+        self.size = size;
+        for mutation in prepared {
+            self.apply_prepared(mutation);
+        }
+        Ok(())
     }
 
     fn apply_prepared(&mut self, mutation: PreparedMutation) {
@@ -734,6 +779,7 @@ impl WriteTxn for RocksDbWriteTxn<'_> {
                 .with_charge(1, mutation.charged_bytes()?, self.prefix.admission_budget())?;
         self.size = charge;
         self.apply_prepared(mutation);
+        self.point_writes = true;
         Ok(())
     }
 
@@ -744,19 +790,14 @@ impl WriteTxn for RocksDbWriteTxn<'_> {
                 .with_charge(1, mutation.charged_bytes()?, self.prefix.admission_budget())?;
         self.size = charge;
         self.apply_prepared(mutation);
+        self.point_writes = true;
         Ok(())
     }
 
     async fn batch_mutate(&mut self, mutations: Vec<Mutation>) -> Result<()> {
-        let (prepared, size) = PreparedMutation::batch(
-            mutations,
-            self.size,
-            self.prefix.admission_budget(),
-            |mutation| self.prepare(mutation),
-        )?;
-        self.size = size;
-        for mutation in prepared {
-            self.apply_prepared(mutation);
+        if !mutations.is_empty() {
+            self.stage_batch(mutations)?;
+            self.point_writes = true;
         }
         Ok(())
     }
@@ -773,12 +814,11 @@ impl WriteTxn for RocksDbWriteTxn<'_> {
         let start = self.prefix.encode_key(first)?.to_vec();
         let mut end = self.prefix.encode_key(last)?.to_vec();
         end.push(0);
-        self.batch_mutate(
+        self.stage_batch(
             kvs.into_iter()
                 .map(|(key, value)| Mutation::Put { key, value })
                 .collect(),
-        )
-        .await?;
+        )?;
         self.runs = coalesce_range(&self.runs, &KeyRange::new(start, end));
         Ok(())
     }
@@ -813,15 +853,17 @@ impl WriteTxn for RocksDbWriteTxn<'_> {
             .filter(|key| !sorted_ranges_contain(&self.runs, key))
             .cloned()
             .collect();
+        // Durability follows what was staged, not the conflict evidence: a
+        // point write inside a run's range is absent from `written` but still
+        // needs a synced commit.
+        let durable = self.point_writes || !self.clears.is_empty();
         let mut ranges = self.clears.clone();
         ranges.extend(self.runs);
         let payload = CommitPayload {
             clears: self.clears,
             writes: self.writes,
+            durable,
         };
-        let mut write_options = WriteOptions::default();
-        write_options.disable_wal(false);
-        write_options.set_sync(true);
 
         let database = self.database;
         let default_cf = self.default_cf;
@@ -839,9 +881,7 @@ impl WriteTxn for RocksDbWriteTxn<'_> {
                 payload,
                 StartGate::Commit { start, ownership },
                 || blocking.acquire(),
-                |permit, group| {
-                    permit.run(|| publish_group(database, default_cf, &write_options, group))
-                },
+                |permit, group| permit.run(|| publish_group(database, default_cf, group)),
             )
             .await;
         observe::commit(&result);
@@ -852,7 +892,8 @@ impl WriteTxn for RocksDbWriteTxn<'_> {
 }
 
 /// Builds one native `WriteBatch` from an ordered commit group and publishes it
-/// with WAL sync enabled.
+/// with the WAL enabled, syncing it unless every commit is a sorted-run-only
+/// commit, whose durability [`Backend::sync_commits`] provides later.
 ///
 /// Adds become plain puts of their folded sums. Only this adapter's group
 /// leader writes its Backend Namespace, so every earlier group is already
@@ -861,9 +902,10 @@ impl WriteTxn for RocksDbWriteTxn<'_> {
 fn publish_group(
     database: &DB,
     default_cf: &ColumnFamily,
-    write_options: &WriteOptions,
     group: CommitBatch<CommitPayload>,
 ) -> Result<()> {
+    let mut write_options = WriteOptions::default();
+    write_options.set_sync(group.payloads.iter().any(|payload| payload.durable));
     // Only keys some commit in this group adds to need their latest value.
     let added: BTreeSet<Bytes> = group
         .payloads
@@ -913,7 +955,7 @@ fn publish_group(
         }
     }
     database
-        .write_opt(batch, write_options)
+        .write_opt(batch, &write_options)
         .map_err(map_commit_error)
 }
 
@@ -1653,6 +1695,7 @@ mod tests {
                     .into_iter()
                     .map(|(key, op)| (Bytes::from_static(key), op))
                     .collect(),
+                durable: true,
             };
         let add = |operand: Bytes| StagedWrite::Add(vec![operand]);
         // T1 adds, T2 puts / clears / deletes, T3 adds again, in one group.
@@ -1687,7 +1730,7 @@ mod tests {
             ],
             total_bytes: 1_024,
         };
-        publish_group(&db, cf, &WriteOptions::default(), group).expect("publish group");
+        publish_group(&db, cf, group).expect("publish group");
 
         let expected: [(&[u8], Bytes); 5] = [
             (b"put", u64_le(105)),

@@ -1007,6 +1007,10 @@ impl Backend for FaultingReadBackend {
         self.inner.admission_budget()
     }
 
+    async fn sync_commits(&self) -> ktann::api::Result<()> {
+        self.inner.sync_commits().await
+    }
+
     async fn shutdown(&self) {
         self.inner.shutdown().await;
     }

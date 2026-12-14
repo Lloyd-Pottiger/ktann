@@ -4,7 +4,9 @@ This crate maps KTANN's backend-neutral transactional KV interface onto plain
 `rocksdb::DB`. It uses explicit immutable snapshots, an in-memory
 read-your-writes overlay, adapter-validated protected-key conflicts (including
 range clears), adds folded into plain puts at group commit, atomic
-`WriteBatch::delete_range_cf` range clears, WAL-backed writes, and synchronous async leader-follower group commits.
+`WriteBatch::delete_range_cf` range clears, WAL-backed writes, and async
+leader-follower group commits that sync the WAL unless every commit in the
+group writes only sorted put runs.
 Both read and write transactions own their native snapshot directly and acquire
 a short-lived blocking permit only across each synchronous native read or group
 commit without pinning a permit or worker thread across `.await` points.
@@ -76,6 +78,11 @@ default column family, so block-based table, memtable, and prefix-extractor
 settings take effect. The database holds only plain values: the group-commit
 leader, the only writer of its Backend Namespace, folds each commutative add
 onto the key's current value in exact validation order and writes a put.
+Folding is exact only if a group whose WAL write or sync failed (reported as
+`CommitOutcomeUnknown`) can never replay after a later group, so
+`open_database` forces `paranoid_checks`. RocksDB then treats the failure as a
+background error that stops writes until it recovers by flushing past that WAL
+or the database reopens.
 
 ## Transactions and conflicts
 
@@ -84,10 +91,11 @@ deletes, adds, and range clears in an in-memory read-your-writes overlay.
 Commit validates the transaction's protected keys against the adapter's
 in-process conflict history (covering point writes, cleared ranges, and the
 covering range of each sorted put run) and publishes validated mutations
-through an async leader-follower group commit with WAL enabled and
-`sync=true`, merging queued commits into one ordered
-`WriteBatch` per WAL sync while keeping transaction opens and queued followers
-off the sync path. A commit aborts with `RetryableAbort` only when another
+through an async leader-follower group commit with WAL enabled, merging
+queued commits into one ordered `WriteBatch` per WAL write while keeping
+transaction opens and queued followers off the sync path. The write syncs the
+WAL (`sync=true`) unless every commit in the group staged only sorted put runs
+(see below). A commit aborts with `RetryableAbort` only when another
 commit wrote or cleared a protected key after its snapshot; blind writes and
 adds never conflict, matching FoundationDB. Every write to the adapter's
 Backend Namespace must therefore go through one `RocksDbBackend` instance.
@@ -104,7 +112,13 @@ RocksDB rejects `WriteBatch::delete_range_cf` with `NotSupported` whenever a
 row cache is enabled, which breaks `WriteTxn::clear_range`. Use RocksDB's block
 cache alongside KTANN's `RuntimeConfig::partition_cache_bytes` instead.
 
-The adapter keeps WAL enabled and sets `sync=true` for every transaction. It
+The adapter keeps WAL enabled and sets `sync=true` for every transaction
+except one that staged nothing but sorted put runs (Bulk Build emission), which
+is acknowledged after its unsynced WAL write; any put, delete, add, or clear
+makes the commit synced, even inside a run's range. `Backend::sync_commits`
+syncs the WAL (`DB::flush_wal(true)`) before a Bulk Build unit returns its
+receipt, so `open_database` forces `allow_mmap_writes` off (RocksDB cannot sync
+a memory-mapped WAL that way). It
 uses conservative defaults of 10,000 mutations, 9,000,000 bytes of physical
 mutation bytes, and 1 MiB per scan page. Transactional `clear_range` is
 supported natively via `WriteBatch::delete_range_cf` in the same synced WAL

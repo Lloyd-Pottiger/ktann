@@ -779,6 +779,10 @@ pub trait WriteTxn: ReadOps {
     /// concurrent transaction protects, such as Bulk Build emission into a
     /// hidden index. Keys that are not strictly ascending fail with
     /// `ErrorKind::InvalidArgument`.
+    ///
+    /// A transaction whose only writes are sorted runs may also return `Ok`
+    /// from commit before its writes are durable; they become durable by the
+    /// time a later [`Backend::sync_commits`] returns.
     fn put_sorted_run(
         &mut self,
         kvs: Vec<(Bytes, Bytes)>,
@@ -859,6 +863,17 @@ pub trait Backend: Send + Sync + 'static {
     fn shutdown(&self) -> impl Future<Output = ()> + Send + '_ {
         async {}
     }
+
+    /// Makes every commit that returned `Ok` before this call durable.
+    ///
+    /// Only commits whose writes are all [sorted runs](WriteTxn::put_sorted_run)
+    /// may be acknowledged before they are durable; adapters that make every
+    /// commit durable before acknowledging it return `Ok` immediately.
+    ///
+    /// This method deliberately has no default: a wrapping backend must forward
+    /// it to the wrapped backend, or Bulk Build receipts would outlive data a
+    /// crash can still lose.
+    fn sync_commits(&self) -> impl Future<Output = Result<()>> + Send + '_;
 
     /// Opens a read transaction over the current consistent snapshot.
     fn begin_read(&self) -> impl Future<Output = Result<Self::ReadTxn<'_>>> + Send + '_;

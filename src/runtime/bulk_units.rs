@@ -207,14 +207,17 @@ impl ChunkCommitSender {
 /// Bounded multi-lane commit pipeline overlapping CPU KV encoding with backend commit RTTs.
 ///
 /// The lanes stop once every [`ChunkCommitSender`] is dropped and the queue drains.
-pub(crate) struct ChunkCommitPipeline {
+/// A successful [`finish`](Self::finish) makes every committed chunk durable, so a
+/// unit's receipt never claims writes a crash could still lose.
+pub(crate) struct ChunkCommitPipeline<B: Backend> {
+    backend: Arc<B>,
     failed: Arc<AtomicBool>,
     workers: tokio::task::JoinSet<Result<()>>,
 }
 
-impl ChunkCommitPipeline {
+impl<B: Backend> ChunkCommitPipeline<B> {
     /// Starts the epoch's writer lanes, returning the pipeline and its producer handle.
-    pub(crate) fn new<B: Backend>(env: &StageEnv<B>) -> (Self, ChunkCommitSender) {
+    pub(crate) fn new(env: &StageEnv<B>) -> (Self, ChunkCommitSender) {
         let lanes = env.writer_lanes;
         let (tx, rx) =
             tokio::sync::mpsc::channel::<Vec<(Bytes, Bytes)>>(lanes.saturating_mul(2).max(2));
@@ -252,11 +255,21 @@ impl ChunkCommitPipeline {
             budget: env.budget,
             failed: Arc::clone(&failed),
         };
-        (Self { failed, workers }, sender)
+        let backend = Arc::clone(&env.backend);
+        (
+            Self {
+                backend,
+                failed,
+                workers,
+            },
+            sender,
+        )
     }
 
     /// Drains every lane once the producers finished with `body`, first stopping the lanes
-    /// when `body` failed; `body`'s error takes precedence over a lane error.
+    /// when `body` failed; `body`'s error takes precedence over a lane error. On success it
+    /// waits for the backend to make every chunk durable
+    /// ([`Backend::sync_commits`]), since chunk commits may be acknowledged earlier.
     pub(crate) async fn finish<T>(mut self, body: Result<T>) -> Result<T> {
         if body.is_err() {
             self.failed.store(true, Ordering::Release);
@@ -272,7 +285,11 @@ impl ChunkCommitPipeline {
             }
         }
         let value = body?;
-        first_err.map_or(Ok(value), Err)
+        if let Some(error) = first_err {
+            return Err(error);
+        }
+        self.backend.sync_commits().await?;
+        Ok(value)
     }
 }
 

@@ -398,6 +398,10 @@ impl Backend for FailingBackend {
         }
     }
 
+    async fn sync_commits(&self) -> crate::api::Result<()> {
+        Ok(())
+    }
+
     async fn shutdown(&self) {}
 
     fn begin_read(&self) -> impl Future<Output = Result<Self::ReadTxn<'_>>> + Send + '_ {

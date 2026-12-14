@@ -113,6 +113,10 @@ impl Backend for ScanCountingBackend {
         self.inner.admission_budget()
     }
 
+    async fn sync_commits(&self) -> ktann::api::Result<()> {
+        self.inner.sync_commits().await
+    }
+
     async fn begin_read(&self) -> Result<ScanCountingReadTxn> {
         Ok(ScanCountingReadTxn {
             inner: self.inner.begin_read().await?,

@@ -207,7 +207,9 @@ Within one call, CPU encoding overlaps backend commit RTTs across
 and read-protects `(IndexManifest, BuildState)` against the grant's epoch and
 Shard Map digest. A unit always drains its commit lanes before returning,
 reporting its own error ahead of a lane's, and returns its receipt only after
-every chunk committed. Chunk boundaries may differ between attempts; the unit's
+every chunk committed and `Backend::sync_commits` made the chunks durable
+(chunk commits are sorted-run-only, so RocksDB acknowledges them before its
+WAL sync). Chunk boundaries may differ between attempts; the unit's
 KV set and bytes may not (§3.2). An unknown commit outcome retries the same
 blind puts, which is idempotent. Blocking CPU/disk work runs off the async
 executor under cooperative cancellation and retains runtime admission until
