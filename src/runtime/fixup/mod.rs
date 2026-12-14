@@ -118,10 +118,17 @@ fn backlog_delta(before: usize, after: usize) -> isize {
 /// Bounded, deduplicating FIFO queue for process-local Fixups.
 ///
 /// `admitted` holds every key with a slot (pending or running) so offers during
-/// execution coalesce instead of queueing behind the running worker.
+/// execution coalesce instead of queueing behind the running worker. An offer
+/// that coalesces into a *running* key is not dropped: the running turn may
+/// have read its snapshot before the offering commit and settle on stale
+/// state, so the key is marked in `rerun` and requeued when that turn ends.
 struct FixupQueue {
     pending: VecDeque<FixupOffer>,
     admitted: HashSet<FixupKey>,
+    /// Admitted keys a worker is executing; disjoint from `pending`.
+    running: HashSet<FixupKey>,
+    /// Running keys offered again during their turn (a subset of `running`).
+    rerun: HashSet<FixupKey>,
     capacity: usize,
     stats: FixupStats,
     closed: bool,
@@ -136,6 +143,8 @@ impl FixupQueue {
         Self {
             pending: VecDeque::new(),
             admitted: HashSet::new(),
+            running: HashSet::new(),
+            rerun: HashSet::new(),
             capacity,
             stats: FixupStats::default(),
             closed: false,
@@ -150,6 +159,9 @@ impl FixupQueue {
     fn offer(&mut self, key: FixupKey, manifest: &Arc<IndexManifest>) -> FixupAdmission {
         debug_assert!(!self.closed);
         if self.admitted.contains(&key) {
+            if self.running.contains(&key) {
+                self.rerun.insert(key);
+            }
             self.stats.duplicate = self.stats.duplicate.saturating_add(1);
             return FixupAdmission::Duplicate;
         }
@@ -187,11 +199,21 @@ impl FixupQueue {
     }
 
     fn pop(&mut self) -> Option<FixupOffer> {
-        (!self.closed).then(|| self.pending.pop_front()).flatten()
+        let offer = (!self.closed).then(|| self.pending.pop_front()).flatten()?;
+        self.running.insert(offer.key);
+        Some(offer)
+    }
+
+    /// Returns whether the running `key` was offered again during its turn,
+    /// clearing the mark; the caller then requeues it with [`Self::yield_back`].
+    fn take_rerun(&mut self, key: &FixupKey) -> bool {
+        self.rerun.remove(key)
     }
 
     fn finish(&mut self, key: &FixupKey) -> bool {
         self.admitted.remove(key);
+        self.running.remove(key);
+        self.rerun.remove(key);
         if self.scanner_waiting_for_slot && !self.closed && self.backlog() < self.capacity {
             self.scanner_waiting_for_slot = false;
             return true;
@@ -201,6 +223,8 @@ impl FixupQueue {
 
     fn yield_back(&mut self, offer: &FixupOffer) {
         debug_assert!(self.admitted.contains(&offer.key));
+        self.running.remove(&offer.key);
+        self.rerun.remove(&offer.key);
         self.pending.push_back(FixupOffer {
             key: offer.key,
             manifest: Arc::clone(&offer.manifest),
@@ -452,6 +476,32 @@ mod tests {
             ),
             (3, 3, 1)
         );
+    }
+
+    #[test]
+    fn an_offer_during_a_running_turn_requeues_the_key() {
+        let m = manifest(1);
+        let mut queue = FixupQueue::new(4);
+        assert_eq!(queue.offer(key(&m, 1, 1), &m), FixupAdmission::Enqueued);
+        // A duplicate of a pending key only coalesces.
+        assert_eq!(queue.offer(key(&m, 1, 1), &m), FixupAdmission::Duplicate);
+        assert!(queue.rerun.is_empty());
+
+        // A duplicate of a running key coalesces without a second slot but
+        // requeues the key when the turn ends: the turn's snapshot may predate
+        // the offering commit.
+        let running = queue.pop().expect("pending");
+        assert_eq!(queue.offer(key(&m, 1, 1), &m), FixupAdmission::Duplicate);
+        assert_eq!((queue.backlog(), queue.pending.len()), (1, 0));
+        assert!(queue.take_rerun(&running.key));
+        queue.yield_back(&running);
+        let again = queue.pop().expect("requeued");
+        assert_eq!(again.key, running.key);
+
+        // A turn with no new offer releases the slot.
+        assert!(!queue.take_rerun(&again.key));
+        assert!(!queue.finish(&again.key));
+        assert!(queue.admitted.is_empty() && queue.running.is_empty() && queue.rerun.is_empty());
     }
 
     #[test]
