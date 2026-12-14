@@ -1625,11 +1625,6 @@ mod tests {
     use super::*;
     use crate::api::{DataType, Metric, Value};
 
-    /// Plan math at `10^8..10^10` rows with the default `64..512` leaves and
-    /// `64..4,096` internal capacities at `768` dimensions: a 3-level-capable heavy tree
-    /// gets at most `3/4 * max_internal` shards (one shard-local level-2 node each) once
-    /// memory allows, instead of `4 * min_internal * max_leaf = 131,072`-row shards whose
-    /// `> max_internal` level-2 nodes force a fourth level.
     /// End to end through `build_from_sample` with a small internal fan-out: the old
     /// `max(4 * min_internal * max_leaf, 16,384)`-row target would give a 3-level heavy tree
     /// more shards (one level-2 node each) than one root's `3/4 * max_internal`, while the
@@ -1670,6 +1665,11 @@ mod tests {
         );
     }
 
+    /// Plan math at `10^8..10^10` rows with the default `64..512` leaves and
+    /// `64..4,096` internal capacities at `768` dimensions: a 3-level-capable heavy tree
+    /// gets at most `3/4 * max_internal` shards (one shard-local level-2 node each) once
+    /// memory allows, instead of `4 * min_internal * max_leaf = 131,072`-row shards whose
+    /// `> max_internal` level-2 nodes force a fourth level.
     #[test]
     fn three_level_shard_rows_keep_level2_nodes_under_one_root() {
         let config = IndexConfig::new(768, Metric::Cosine).unwrap();
@@ -1699,6 +1699,12 @@ mod tests {
         assert_eq!(
             three_level_shard_rows(1_000_000_000, small, small, &config),
             small
+        );
+        // Growth capped by memory is kept while it still fits one root: 1.2B @ 4 GiB gives
+        // 3,577 shards of the 335,544-row memory cap.
+        assert_eq!(
+            three_level_shard_rows(1_200_000_000, base, mem_cap(4 << 30), &config),
+            mem_cap(4 << 30)
         );
         // Growth capped by memory short of one root would leave four levels with larger
         // units, so it keeps the base target: 1B @ 2 GiB (5,961 shards) and 3B @ 8 GiB
