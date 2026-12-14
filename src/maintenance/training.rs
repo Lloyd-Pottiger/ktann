@@ -8,7 +8,7 @@
 //!
 //! # Contract
 //!
-//! - **One consistent snapshot.** The loader reads every source entry — Leaf
+//! - **One consistent snapshot.** The loader reads the training input — Leaf
 //!   Entries with their Vector Records for a level-1 source, Child Entry
 //!   centroids above level 1 — from one read transaction, then closes it.
 //!   Training itself is a pure in-memory function of the loaded entries.
@@ -23,10 +23,14 @@
 //!   and training stops after ten rounds (ADR 0015). The result depends only
 //!   on the snapshot, never on scan paging or load batching: entries are
 //!   reordered canonically before seeding.
-//! - **Deliberately unbounded input.** Training reads the complete source
-//!   with no sampling, memory, or CPU bound (ADR 0014); only each scan page
-//!   and record-load batch is bounded, so resource use stays proportional to
-//!   the source's actual size.
+//! - **Bounded leaf input.** A leaf with at most `LEAF_TRAINING_SAMPLE` (2,048)
+//!   entries trains from every Vector Record. A larger leaf, reachable only
+//!   when maintenance lags ingest, still scans every Leaf Entry key but loads
+//!   only a deterministic stride sample of that many Vector Records in
+//!   canonical Record ID order (ADR 0015), so the snapshot's point reads,
+//!   duration, and memory stay bounded however far the leaf overgrew. An
+//!   internal source trains from its complete body, which its exact
+//!   `max_internal` bound already limits.
 //! - **At least two entries.** Splits train directly from an over-maximum
 //!   `Ready` partition (`entry_count > max >= 2`, ADR 0014), so every legal
 //!   split source contains at least two entries. Fewer than two loaded entries
@@ -73,6 +77,16 @@ const ENTRY_SCAN_LIMITS: ScanLimits = ScanLimits {
     item_limit: 1_024,
     byte_limit: 1_048_576,
 };
+
+/// The largest leaf split source that trains from every Vector Record.
+///
+/// A larger leaf trains from a deterministic stride sample of this many
+/// records and always splits by expose-then-drain, whose drain still moves
+/// every entry exactly; this trades the 1-transaction fast path of such an
+/// overgrown leaf for a training snapshot that stays well inside the
+/// FoundationDB read window (at most 16 record batches, `2,048 * 4 * dim`
+/// bytes of vectors).
+pub(crate) const LEAF_TRAINING_SAMPLE: u32 = 2_048;
 
 /// The number of Vector Records loaded by one point-read batch.
 ///
@@ -184,14 +198,22 @@ impl TrainingVectors {
 }
 
 /// A level-1 leaf split trained from one consistent read snapshot: the target
-/// centroids plus the snapshot entries and their exact balanced assignment for
-/// a 1-transaction atomic split.
+/// centroids plus, when trained from every entry, the snapshot entries and
+/// their exact balanced assignment for a 1-transaction atomic split.
 pub(crate) struct TrainedLeafSplit {
     pub centroids: SplitCentroids,
     /// `Header(source).cache_epoch()` of the planning snapshot.
     pub snapshot_epoch: u64,
     /// `Header(source).entry_count()` of the planning snapshot.
     pub snapshot_count: u32,
+    /// Every snapshot entry with its assignment, or `None` when the leaf
+    /// exceeded [`LEAF_TRAINING_SAMPLE`] and trained from a sample.
+    pub complete: Option<CompleteLeafSplit>,
+}
+
+/// Every entry of a leaf split's planning snapshot with its exact balanced
+/// assignment.
+pub(crate) struct CompleteLeafSplit {
     /// Snapshot `(record_id, validated_raw_leaf_entry)` pairs in ascending
     /// Record ID order.
     pub entries: Vec<(Bytes, Bytes)>,
@@ -204,7 +226,8 @@ pub(crate) struct TrainedLeafSplit {
 
 /// Loads a level-1 `Ready` leaf from the caller's read snapshot, trains
 /// `(left, right)` centroids bit-identical to [`train_split_centroids_observed`],
-/// and assigns every entry with the exact [`super::split::SplitBalance`] policy.
+/// and, for a leaf of at most [`LEAF_TRAINING_SAMPLE`] entries, assigns every
+/// entry with the exact [`super::split::SplitBalance`] policy.
 ///
 /// Drops the read transaction before running Lloyd rounds and offloads large
 /// vector matrices to `tokio::task::spawn_blocking`.
@@ -219,9 +242,20 @@ pub(crate) async fn train_leaf_split_snapshot<T: ReadOps>(
     let manifest = txn.require_manifest()?;
     let kernel_arc = manifest.vector_kernel_arc()?;
     let min_leaf = manifest.config().min_leaf_partition_entries();
+    let sample = header.entry_count().min(LEAF_TRAINING_SAMPLE);
     let (entries, flat) =
-        load_leaf_source(&mut txn, manifest, tree_id, source, header, cancel).await?;
+        load_leaf_rows(&mut txn, manifest, tree_id, source, header, sample, cancel).await?;
     drop(txn);
+
+    if sample < header.entry_count() {
+        let centroids = train_vectors(kernel_arc, 1, TrainingVectors::Owned(flat), cancel).await?;
+        return Ok(TrainedLeafSplit {
+            centroids,
+            snapshot_epoch: header.cache_epoch(),
+            snapshot_count: header.entry_count(),
+            complete: None,
+        });
+    }
 
     check_cancel(cancel)?;
     let (trained, assign_left, flat) = if flat.len() >= OFFLOAD_TRAINING_FLOATS {
@@ -241,9 +275,11 @@ pub(crate) async fn train_leaf_split_snapshot<T: ReadOps>(
         centroids: trained,
         snapshot_epoch: header.cache_epoch(),
         snapshot_count: header.entry_count(),
-        entries,
-        assign_left,
-        routings: flat,
+        complete: Some(CompleteLeafSplit {
+            entries,
+            assign_left,
+            routings: flat,
+        }),
     })
 }
 
@@ -301,28 +337,37 @@ pub(crate) async fn train_split_centroids_observed<T: ReadOps>(
     let manifest = txn.require_manifest()?;
     let kernel_arc = manifest.vector_kernel_arc()?;
     let vectors = if header.level() == 1 {
+        let sample = header.entry_count().min(LEAF_TRAINING_SAMPLE);
         TrainingVectors::Owned(
-            load_leaf_source(&mut txn, manifest, tree_id, source, header, cancel)
+            load_leaf_rows(&mut txn, manifest, tree_id, source, header, sample, cancel)
                 .await?
                 .1,
         )
     } else {
         load_internal_source(&mut txn, manifest, tree_id, source, header, cache, cancel).await?
     };
-    let level = header.level();
-    let float_count = vectors.len()?;
     drop(txn);
+    train_vectors(kernel_arc, header.level(), vectors, cancel).await
+}
 
+/// Trains and quantizes split centroids from canonically ordered `vectors`,
+/// offloading large matrices to `tokio::task::spawn_blocking`.
+async fn train_vectors(
+    kernel: Arc<VectorKernel>,
+    level: u32,
+    vectors: TrainingVectors,
+    cancel: Option<&CancellationToken>,
+) -> Result<SplitCentroids> {
     check_cancel(cancel)?;
-    let trained = if float_count >= OFFLOAD_TRAINING_FLOATS {
+    let trained = if vectors.len()? >= OFFLOAD_TRAINING_FLOATS {
         let cancel_token = cancel.cloned();
         tokio::task::spawn_blocking(move || {
-            train_flat_sorted(&kernel_arc, level, vectors, cancel_token.as_ref())
+            train_flat_sorted(&kernel, level, vectors, cancel_token.as_ref())
         })
         .await
         .map_err(|source| Error::with_source(ErrorKind::Backend, source))??
     } else {
-        train_flat_sorted(&kernel_arc, level, vectors, cancel)?
+        train_flat_sorted(&kernel, level, vectors, cancel)?
     };
     trained.quantize()
 }
@@ -336,16 +381,9 @@ fn check_cancel(cancel: Option<&CancellationToken>) -> Result<()> {
     }
 }
 
-/// Loads one leaf source's validated raw `(record_id, LeafEntry)` pairs in
-/// canonical ascending Record ID order together with their preprocessed
+/// Loads every validated raw `(record_id, LeafEntry)` pair of one leaf source
+/// in canonical ascending Record ID order together with their preprocessed
 /// routing vectors as one row-major `Vec<f32>` (`n * dim`).
-///
-/// Record IDs come directly from raw scanned `LeafEntry` keys while each raw
-/// value is validated zero-alloc against the bound Manifest; raw
-/// `VectorRecord`s load in bounded point-read batches; `header` only sizes the
-/// buffers. An absent Vector Record, a malformed `LeafEntry`, or a record that
-/// no longer passes the ingest-time preprocessing contract is Corruption
-/// (ADR 0015).
 pub(super) async fn load_leaf_source<T: ReadOps>(
     txn: &mut ReadLogicalTxn<'_, T>,
     manifest: &IndexManifest,
@@ -354,10 +392,45 @@ pub(super) async fn load_leaf_source<T: ReadOps>(
     header: PartitionHeader,
     cancel: Option<&CancellationToken>,
 ) -> Result<(Vec<(Bytes, Bytes)>, Vec<f32>)> {
+    let all = header.entry_count();
+    load_leaf_rows(txn, manifest, tree_id, source, header, all, cancel).await
+}
+
+/// Loads `sample` validated raw `(record_id, LeafEntry)` pairs of one leaf
+/// source, deterministically stride-selected in canonical ascending Record ID
+/// order, together with their preprocessed routing vectors as one row-major
+/// `Vec<f32>` (`sample * dim`). `sample == header.entry_count()` loads every
+/// entry.
+///
+/// Every `LeafEntry` is scanned, and entry `i * n / sample` (for
+/// `n = header.entry_count()`, `i < sample`) is kept, so the selection depends
+/// only on the snapshot's membership. Record IDs come directly from raw
+/// scanned `LeafEntry` keys while each raw value is validated zero-alloc
+/// against the bound Manifest; only the kept `VectorRecord`s load, in bounded
+/// point-read batches. A scanned entry count other than the snapshot's exact
+/// count, an absent Vector Record, a malformed `LeafEntry`, or a record that
+/// no longer passes the ingest-time preprocessing contract is Corruption
+/// (ADR 0015).
+async fn load_leaf_rows<T: ReadOps>(
+    txn: &mut ReadLogicalTxn<'_, T>,
+    manifest: &IndexManifest,
+    tree_id: TreeId,
+    source: PartitionKey,
+    header: PartitionHeader,
+    sample: u32,
+    cancel: Option<&CancellationToken>,
+) -> Result<(Vec<(Bytes, Bytes)>, Vec<f32>)> {
+    let total = u64::from(header.entry_count());
+    let sample = u64::from(sample);
+    debug_assert!(sample <= total, "a stride sample never exceeds the source");
     let range = LogicalRange::leaf_entries(manifest, tree_id, source)?;
     let prefix = range.prefix();
     let codec = ValueCodec::for_index(manifest);
-    let mut entries = Vec::with_capacity(header.entry_count() as usize);
+    let mut entries = Vec::with_capacity(sample as usize);
+    // The scan position and the next kept position `kept * total / sample`;
+    // `total < 2^32` and `sample <= total`, so the product cannot overflow.
+    let mut position = 0_u64;
+    let mut next_pick = 0_u64;
     let mut cursor = None;
     loop {
         check_cancel(cancel)?;
@@ -366,12 +439,21 @@ pub(super) async fn load_leaf_source<T: ReadOps>(
             .await?;
         for (raw_key, raw_value) in items {
             let record_id = drain::parse_raw_leaf_id(prefix, raw_key, &raw_value, codec)?;
-            entries.push((record_id, raw_value));
+            // The length bound keeps a corrupt zero count from dividing by
+            // zero; the count check below rejects it.
+            if position == next_pick && (entries.len() as u64) < sample {
+                entries.push((record_id, raw_value));
+                next_pick = entries.len() as u64 * total / sample;
+            }
+            position += 1;
         }
         cursor = next_cursor;
         if cursor.is_none() {
             break;
         }
+    }
+    if position != total {
+        return Err(Error::new(ErrorKind::Corruption));
     }
     debug_assert!(
         entries.windows(2).all(|pair| pair[0].0 < pair[1].0),
@@ -1355,10 +1437,132 @@ mod tests {
                 baseline.right().dispersion().to_bits()
             );
             assert_eq!(planned.snapshot_epoch, 9);
-            assert_eq!(planned.entries.len(), 6);
-            assert_eq!(planned.assign_left.len(), 6);
-            let left_count = planned.assign_left.iter().filter(|&&left| left).count();
+            let complete = planned
+                .complete
+                .as_ref()
+                .expect("small leaf plans every entry");
+            assert_eq!(complete.entries.len(), 6);
+            assert_eq!(complete.assign_left.len(), 6);
+            let left_count = complete.assign_left.iter().filter(|&&left| left).count();
             assert!((2..=4).contains(&left_count));
         }
+    }
+
+    /// An overgrown leaf trains from a deterministic stride sample: only the
+    /// sampled Vector Records exist in the snapshot (any other load fails as
+    /// Corruption), the result equals reference training over exactly those
+    /// records, repeated runs agree, and no atomic plan is produced.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn overgrown_leaf_trains_from_a_bounded_deterministic_stride_sample() {
+        use crate::search::rabitq::ValidatedRaBitQ;
+        use crate::storage::values::{LeafEntry, VectorRecord};
+
+        const TOTAL: u32 = 5_000;
+        let dim = 2_usize;
+        let manifest = IndexManifest::new(
+            IndexLifecycle::Active,
+            id(6),
+            IndexConfig::new(dim, Metric::L2).expect("config"),
+            SEED,
+        )
+        .expect("manifest");
+        let codec = ValueCodec::for_index(&manifest);
+        let kernel = manifest.vector_kernel().expect("kernel");
+        let tree = TreeId::INITIAL;
+        let header =
+            PartitionHeader::new(1, TOTAL, 3, None, PartitionTransition::Ready).expect("header");
+        let vector = |i: u32| -> [f32; 2] {
+            let side = if i.is_multiple_of(2) { 1.0 } else { -1.0 };
+            [
+                side * (1.0 + (i % 97) as f32 / 97.0),
+                (i % 13) as f32 / 13.0,
+            ]
+        };
+        let rec_id = |i: u32| Bytes::from(format!("id-{i:05}"));
+
+        let sample = LEAF_TRAINING_SAMPLE;
+        let picked: Vec<u32> = (0..sample)
+            .map(|i| (u64::from(i) * u64::from(TOTAL) / u64::from(sample)) as u32)
+            .collect();
+        let mut rows: Vec<_> = crate::storage::topology::header_entries(id(6), tree, pk(1), header)
+            .into_iter()
+            .map(|(key, value)| {
+                (
+                    keys::encode_key(&key).unwrap(),
+                    codec.encode(&value).unwrap(),
+                )
+            })
+            .collect();
+        for i in 0..TOTAL {
+            let code = ValidatedRaBitQ::encode_origin(&vector(i))
+                .unwrap()
+                .into_bytes();
+            rows.push((
+                keys::leaf_entry_key(id(6), tree, pk(1), &rec_id(i)).unwrap(),
+                codec
+                    .encode(&PersistentValue::LeafEntry(LeafEntry::new(
+                        Vec::new(),
+                        code,
+                    )))
+                    .unwrap(),
+            ));
+        }
+        for &i in &picked {
+            rows.push((
+                keys::record_key(id(6), &rec_id(i)).unwrap(),
+                codec
+                    .encode(&PersistentValue::VectorRecord(VectorRecord::new(
+                        vector(i).to_vec(),
+                        Vec::new(),
+                    )))
+                    .unwrap(),
+            ));
+        }
+
+        let run = |rows: Vec<(Vec<u8>, Vec<u8>)>| {
+            let manifest = &manifest;
+            async move {
+                let read = ReadLogicalTxn::for_index(MockReadTxn::new(rows), manifest);
+                train_leaf_split_snapshot(read, tree, pk(1), header, None)
+                    .await
+                    .expect("sampled training")
+            }
+        };
+        let first = run(rows.clone()).await;
+        let second = run(rows.clone()).await;
+        assert!(
+            first.complete.is_none(),
+            "a sampled leaf has no atomic plan"
+        );
+        assert_eq!(first.snapshot_count, TOTAL);
+        assert!(first.centroids == second.centroids);
+
+        // Reference: the same Lloyd protocol over exactly the picked records,
+        // preprocessed like the loader.
+        let mut flat = Vec::with_capacity(picked.len() * dim);
+        let read = ReadLogicalTxn::for_index(MockReadTxn::new(rows.clone()), &manifest);
+        let mut read = read;
+        let ids: Vec<Bytes> = picked.iter().map(|&i| rec_id(i)).collect();
+        drain::for_each_leaf_routing_vector(&mut read, &manifest, ids.iter(), |_, routing| {
+            flat.extend_from_slice(routing);
+            Ok(())
+        })
+        .await
+        .expect("reference routing vectors");
+        let expected = train_flat_sorted(kernel, 1, TrainingVectors::Owned(flat), None)
+            .expect("reference training")
+            .quantize()
+            .expect("quantize");
+        assert!(first.centroids == expected);
+
+        // The snapshot's exact count must match the scanned membership.
+        let wrong = PartitionHeader::new(1, TOTAL + 1, 3, None, PartitionTransition::Ready)
+            .expect("header");
+        let read = ReadLogicalTxn::for_index(MockReadTxn::new(rows), &manifest);
+        let error = train_leaf_split_snapshot(read, tree, pk(1), wrong, None)
+            .await
+            .err()
+            .expect("count mismatch fails closed");
+        assert_eq!(error.kind(), ErrorKind::Corruption);
     }
 }

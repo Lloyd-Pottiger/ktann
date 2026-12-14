@@ -188,14 +188,7 @@ async fn expose_targets_ctx<B: Backend>(
     )
     .await?;
     match start_split_txn(
-        backend,
-        manifest,
-        tree_id,
-        source,
-        header.is_root(),
-        ctx,
-        &centroids,
-        None,
+        backend, manifest, tree_id, source, header, ctx, &centroids, None,
     )
     .await?
     {
@@ -232,18 +225,17 @@ pub(crate) struct SplitDrainCache {
 }
 
 impl SplitDrainCache {
+    /// Carries the routing vectors of a split trained from every snapshot
+    /// entry; a split trained from a sample has none to carry.
     fn from_trained(trained: training::TrainedLeafSplit, dim: usize) -> Option<Self> {
-        let count = trained.entries.len();
-        if count != trained.snapshot_count as usize || trained.routings.len() != count * dim {
-            return None;
-        }
-        let ids: Vec<Bytes> = trained.entries.into_iter().map(|(id, _)| id).collect();
+        let complete = trained.complete?;
+        let ids: Vec<Bytes> = complete.entries.into_iter().map(|(id, _)| id).collect();
         Some(Self {
             train_epoch: trained.snapshot_epoch,
             train_count: trained.snapshot_count,
             verified_immutable: false,
             ids,
-            routings: trained.routings,
+            routings: complete.routings,
             dim,
         })
     }
@@ -293,7 +285,7 @@ async fn split_leaf_start<B: Backend>(
     ctx: StepContext<'_, B>,
     observed: reads::PartitionRead<'_, B::ReadTxn<'_>>,
 ) -> Result<(topology::SplitStart, Option<SplitDrainCache>)> {
-    let is_root = observed.header.is_root();
+    let source_header = observed.header;
     let trained = training::train_leaf_split_snapshot(
         observed.txn,
         tree_id,
@@ -302,21 +294,25 @@ async fn split_leaf_start<B: Backend>(
         ctx.cancel,
     )
     .await?;
-    let plan = topology::AtomicLeafSplitPlan {
-        snapshot_epoch: trained.snapshot_epoch,
-        entries: &trained.entries,
-        assign_left: &trained.assign_left,
-        routings: &trained.routings,
-    };
+    // A leaf trained from a sample has no complete plan and always exposes.
+    let plan = trained
+        .complete
+        .as_ref()
+        .map(|complete| topology::AtomicLeafSplitPlan {
+            snapshot_epoch: trained.snapshot_epoch,
+            entries: &complete.entries,
+            assign_left: &complete.assign_left,
+            routings: &complete.routings,
+        });
     let outcome = start_split_txn(
         backend,
         manifest,
         tree_id,
         source,
-        is_root,
+        source_header,
         ctx,
         &trained.centroids,
-        Some(&plan),
+        plan.as_ref(),
     )
     .await?;
     // Install newly committed immutable target `LeafCenter`s into the cache
@@ -363,20 +359,23 @@ async fn split_leaf_start<B: Backend>(
 /// ([`topology::split_or_expose`]). Target keys (and `new_root` for a root
 /// split) are reserved beforehand (ADR 0013); a parent that cannot accept the
 /// new children retries the step from a fresh snapshot with the same keys.
+/// `source_header` is the planning snapshot's view; a leaf whose advisory
+/// `parent_hint` turns out stale passes cached-descent parent candidates.
 #[expect(
     clippy::too_many_arguments,
-    reason = "binds backend, manifest, tree, source identity, root flag, step context, trained centroids, and optional atomic plan"
+    reason = "binds backend, manifest, tree, source identity, snapshot Header, step context, trained centroids, and optional atomic plan"
 )]
 async fn start_split_txn<B: Backend>(
     backend: &B,
     manifest: &IndexManifest,
     tree_id: TreeId,
     source: PartitionKey,
-    is_root: bool,
+    source_header: PartitionHeader,
     ctx: StepContext<'_, B>,
     centroids: &training::SplitCentroids,
     atomic_plan: Option<&topology::AtomicLeafSplitPlan<'_>>,
 ) -> Result<topology::SplitStart> {
+    let is_root = source_header.is_root();
     let reserved = reserve_split_keys(backend, manifest, is_root, ctx).await?;
     let outcome = writes::run_write_step(
         backend,
@@ -388,6 +387,16 @@ async fn start_split_txn<B: Backend>(
             writes::boxed_step(async move {
                 let target_centroids = [centroids.left(), centroids.right()];
                 let source_centroid = is_root.then(|| centroids.source());
+                let parent_candidates = routing::stale_leaf_parent_candidates(
+                    txn,
+                    manifest,
+                    tree_id,
+                    source,
+                    source_header,
+                    ctx.cache,
+                    ctx.cancel,
+                )
+                .await?;
                 let outcome = topology::split_or_expose(
                     txn,
                     tree_id,
@@ -396,6 +405,7 @@ async fn start_split_txn<B: Backend>(
                     target_centroids,
                     source_centroid,
                     atomic_plan,
+                    &parent_candidates,
                 )
                 .await?;
                 Ok(match outcome {
@@ -965,14 +975,7 @@ async fn start_split<B: Backend>(
         )
         .await?;
         let outcome = start_split_txn(
-            backend,
-            manifest,
-            tree_id,
-            partition,
-            header.is_root(),
-            ctx,
-            &centroids,
-            None,
+            backend, manifest, tree_id, partition, header, ctx, &centroids, None,
         )
         .await?;
         (outcome, None)

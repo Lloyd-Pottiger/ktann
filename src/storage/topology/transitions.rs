@@ -202,6 +202,14 @@ pub struct AtomicLeafSplitPlan<'a> {
 /// snapshot `LeafEntry` and `RecordLocation` is current. When the staged atomic
 /// split exceeds the transaction's admission budget, the same transaction
 /// exposes instead, reusing the trained centroids and reserved keys.
+///
+/// `parent_candidates` are advisory parents probed together with the source's
+/// `parent_hint` (ADR 0007); a caller that observed a stale hint passes the
+/// nearest parents from its cached descent, otherwise an empty slice.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one split start: source identity, reserved keys, trained models, optional atomic plan, and advisory parent candidates"
+)]
 pub async fn split_or_expose<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
     tree_id: TreeId,
@@ -210,9 +218,18 @@ pub async fn split_or_expose<T: WriteTxn>(
     centroids: [&PartitionCentroid; 2],
     source_centroid: Option<&PartitionCentroid>,
     atomic_plan: Option<&AtomicLeafSplitPlan<'_>>,
+    parent_candidates: &[PartitionKey],
 ) -> Result<SplitStart> {
-    let split = match lock_split_source(txn, tree_id, source, reserved, centroids, source_centroid)
-        .await?
+    let split = match lock_split_source(
+        txn,
+        tree_id,
+        source,
+        reserved,
+        centroids,
+        source_centroid,
+        parent_candidates,
+    )
+    .await?
     {
         Ok(split) => split,
         Err(outcome) => return Ok(SplitStart::Exposure(outcome)),
@@ -274,6 +291,7 @@ async fn lock_split_source<'c, T: WriteTxn>(
     reserved: ReservedSplitKeys,
     centroids: [&'c PartitionCentroid; 2],
     source_centroid: Option<&'c PartitionCentroid>,
+    parent_candidates: &[PartitionKey],
 ) -> Result<std::result::Result<SplitTargets<'c>, ExposeOutcome>> {
     let ReservedSplitKeys {
         new_root,
@@ -360,7 +378,7 @@ async fn lock_split_source<'c, T: WriteTxn>(
         SplitParent::NewRoot { new_root, tree_key }
     } else {
         let (parent, parent_header, edge) =
-            resolve_and_lock_parent(txn, tree_id, source, source_header).await?;
+            resolve_and_lock_parent(txn, tree_id, source, source_header, parent_candidates).await?;
         if !parent_accepts_split_exposure(parent_header) {
             return Ok(Err(ExposeOutcome::ParentNotAccepting));
         }
@@ -753,8 +771,13 @@ async fn apply_expose_split_locked<T: WriteTxn>(
                 &added,
                 None,
             )?;
+            // Refresh the advisory hint while rewriting the source anyway, so
+            // the drain and completion resolve the parent in O(1).
             let updated_source = source_header
-                .with_transition(PartitionTransition::DrainingSplit { left, right })
+                .with_parent_hint_and_transition(
+                    Some(*parent),
+                    PartitionTransition::DrainingSplit { left, right },
+                )
                 .map_err(|_| corrupt())?;
             (None, Some((*parent, *before, after)), updated_source)
         }
@@ -889,7 +912,7 @@ pub async fn finalize_split<T: WriteTxn>(
     // Remove the source's unique incoming reference via advisory `parent_hint`
     // fast path (falling back to root-down scan on stale hint). Every
     // `DrainingSplit` partition is non-root (Invariant 3).
-    let incoming = resolve_and_lock_parent(txn, tree_id, source, header).await?;
+    let incoming = resolve_and_lock_parent(txn, tree_id, source, header, &[]).await?;
     let (parent, parent_before, parent_after) =
         stage_remove_incoming_edge(&mut mutations, manifest, tree_id, source, incoming)?;
     apply_remove_source_prefix(txn, mutations, manifest, tree_id, source, header).await?;
@@ -962,11 +985,15 @@ pub enum MergeOrBegin {
 /// staged mutation set exceeds the transaction admission budget, the exact
 /// same transaction falls back to `begin_merge` (`Ready -> Merging`, or
 /// `NoReadyTarget` if no legal `Ready` peer remains).
+///
+/// `parent_candidates` are advisory parents probed together with the source's
+/// `parent_hint`, as for [`split_or_expose`].
 pub async fn merge_or_begin<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
     tree_id: TreeId,
     source: PartitionKey,
     atomic_plan: Option<&AtomicLeafMergePlan<'_>>,
+    parent_candidates: &[PartitionKey],
 ) -> Result<MergeOrBegin> {
     let manifest = txn.require_manifest()?;
     let index = manifest.logical_index_id();
@@ -994,13 +1021,21 @@ pub async fn merge_or_begin<T: WriteTxn>(
     if let Some(plan) = atomic_plan
         && header.level() == 1
         && header.cache_epoch() == plan.snapshot_epoch
-        && let Some(completed) =
-            try_atomic_leaf_merge(txn, manifest, tree_id, source, header, plan).await?
+        && let Some(completed) = try_atomic_leaf_merge(
+            txn,
+            manifest,
+            tree_id,
+            source,
+            header,
+            plan,
+            parent_candidates,
+        )
+        .await?
     {
         return Ok(completed);
     }
 
-    apply_begin_merge_locked(txn, manifest, tree_id, source, header)
+    apply_begin_merge_locked(txn, manifest, tree_id, source, header, parent_candidates)
         .await
         .map(MergeOrBegin::Begin)
 }
@@ -1028,6 +1063,7 @@ async fn try_atomic_leaf_merge<T: WriteTxn>(
     source: PartitionKey,
     source_header: PartitionHeader,
     plan: &AtomicLeafMergePlan<'_>,
+    parent_candidates: &[PartitionKey],
 ) -> Result<Option<MergeOrBegin>> {
     if plan.moves.len() as u64 != u64::from(source_header.entry_count()) {
         return Err(corrupt());
@@ -1066,8 +1102,14 @@ async fn try_atomic_leaf_merge<T: WriteTxn>(
     }
 
     if targets.is_empty() {
-        let Some(witness) =
-            lock_incoming_edge_and_ready_witness(txn, tree_id, source, source_header).await?
+        let (_, Some(witness)) = lock_incoming_edge_and_ready_witness(
+            txn,
+            tree_id,
+            source,
+            source_header,
+            parent_candidates,
+        )
+        .await?
         else {
             return Ok(Some(MergeOrBegin::Begin(MergeStart::NoReadyTarget)));
         };
@@ -1094,7 +1136,15 @@ async fn try_atomic_leaf_merge<T: WriteTxn>(
             false,
         )
         .await?;
-        let incoming = resolve_parent(txn, manifest, tree_id, source, source_header).await?;
+        let incoming = resolve_parent(
+            txn,
+            manifest,
+            tree_id,
+            source,
+            source_header,
+            parent_candidates,
+        )
+        .await?;
         fence.extend(incoming_edge_keys(index, tree_id, incoming.0, source));
         let updated_parent =
             stage_remove_incoming_edge(&mut mutations, manifest, tree_id, source, incoming)?;
@@ -1151,17 +1201,20 @@ async fn apply_begin_merge_locked<T: WriteTxn>(
     tree_id: TreeId,
     source: PartitionKey,
     header: PartitionHeader,
+    parent_candidates: &[PartitionKey],
 ) -> Result<MergeStart> {
-    if lock_incoming_edge_and_ready_witness(txn, tree_id, source, header)
-        .await?
-        .is_none()
-    {
+    let (parent, Some(_)) =
+        lock_incoming_edge_and_ready_witness(txn, tree_id, source, header, parent_candidates)
+            .await?
+    else {
         return Ok(MergeStart::NoReadyTarget);
-    }
+    };
 
     let index = manifest.logical_index_id();
+    // Refresh the advisory hint while rewriting the source anyway, so
+    // completion resolves the parent in O(1).
     let updated_header = header
-        .with_transition(PartitionTransition::Merging)
+        .with_parent_hint_and_transition(Some(parent), PartitionTransition::Merging)
         .map_err(|_| corrupt())?;
     let mut mutations = txn.mutations();
     stage_header(&mut mutations, index, tree_id, source, updated_header)?;
@@ -1205,7 +1258,7 @@ pub async fn begin_merge<T: WriteTxn>(
     tree_id: TreeId,
     source: PartitionKey,
 ) -> Result<MergeStart> {
-    match merge_or_begin(txn, tree_id, source, None).await? {
+    match merge_or_begin(txn, tree_id, source, None, &[]).await? {
         MergeOrBegin::Begin(start) => Ok(start),
         MergeOrBegin::CompletedAtomic { .. } => Err(corrupt()),
     }
@@ -1257,7 +1310,7 @@ pub async fn finalize_merge<T: WriteTxn>(
         return Ok(FinalizeMergeOutcome::NotDrained);
     }
     let mut mutations = txn.mutations();
-    let incoming = resolve_and_lock_parent(txn, tree_id, source, header).await?;
+    let incoming = resolve_and_lock_parent(txn, tree_id, source, header, &[]).await?;
     let (parent, _, parent_after) =
         stage_remove_incoming_edge(&mut mutations, manifest, tree_id, source, incoming)?;
     apply_remove_source_prefix(txn, mutations, manifest, tree_id, source, header).await?;
@@ -1471,6 +1524,7 @@ mod tests {
                     [&left_c, &right_c],
                     Some(&source_c),
                     None,
+                    &[],
                 )
                 .await
                 .unwrap_err()
@@ -1490,6 +1544,7 @@ mod tests {
             [&left_c, &right_c],
             Some(&source_c),
             None,
+            &[],
         )
         .await
         .unwrap();
@@ -1530,6 +1585,7 @@ mod tests {
                 [&left_c, &right_c],
                 Some(&source_c),
                 None,
+                &[],
             )
             .await
             .unwrap(),
@@ -1549,6 +1605,7 @@ mod tests {
                 [&left_c, &right_c],
                 None,
                 None,
+                &[],
             )
             .await
             .unwrap(),
@@ -1692,6 +1749,7 @@ mod tests {
                 [&left_c, &right_c],
                 None,
                 Some(&plan),
+                &[],
             )
             .await
             .unwrap();
@@ -1937,7 +1995,7 @@ mod tests {
                 moves: &merge_moves(&entries, &targets),
             };
             let mut txn = WriteLogicalTxn::for_index(raw, &manifest, limits, budget);
-            let outcome = merge_or_begin(&mut txn, tree_id, pk(2), Some(&plan))
+            let outcome = merge_or_begin(&mut txn, tree_id, pk(2), Some(&plan), &[])
                 .await
                 .unwrap();
             let MergeOrBegin::CompletedAtomic {
@@ -2048,9 +2106,10 @@ mod tests {
                 moves: &[],
             };
             let mut txn_empty = WriteLogicalTxn::for_index(raw_empty, &manifest, limits, budget);
-            let outcome_empty = merge_or_begin(&mut txn_empty, tree_id, pk(2), Some(&empty_plan))
-                .await
-                .unwrap();
+            let outcome_empty =
+                merge_or_begin(&mut txn_empty, tree_id, pk(2), Some(&empty_plan), &[])
+                    .await
+                    .unwrap();
             let MergeOrBegin::CompletedAtomic {
                 updated_parent: (parent, _, after_parent),
                 target_followups,
@@ -2119,7 +2178,7 @@ mod tests {
         };
         let mut txn = WriteLogicalTxn::for_index(raw, &manifest, limits, budget);
         assert_eq!(
-            merge_or_begin(&mut txn, tree_id, pk(2), Some(&plan))
+            merge_or_begin(&mut txn, tree_id, pk(2), Some(&plan), &[])
                 .await
                 .unwrap(),
             MergeOrBegin::Begin(MergeStart::Started)
@@ -2140,7 +2199,7 @@ mod tests {
         );
         let mut txn = WriteLogicalTxn::for_index(raw, &manifest, limits, budget);
         assert_eq!(
-            merge_or_begin(&mut txn, tree_id, pk(2), Some(&plan))
+            merge_or_begin(&mut txn, tree_id, pk(2), Some(&plan), &[])
                 .await
                 .unwrap(),
             MergeOrBegin::Begin(MergeStart::NoReadyTarget)
@@ -2166,7 +2225,7 @@ mod tests {
         );
         let mut txn = WriteLogicalTxn::for_index(raw, &manifest, limits, tight_budget);
         assert_eq!(
-            merge_or_begin(&mut txn, tree_id, pk(2), Some(&plan))
+            merge_or_begin(&mut txn, tree_id, pk(2), Some(&plan), &[])
                 .await
                 .unwrap(),
             MergeOrBegin::Begin(MergeStart::Started)

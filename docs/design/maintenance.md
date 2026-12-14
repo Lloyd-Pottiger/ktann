@@ -195,14 +195,20 @@ When `split::advance_observed` observes an over-maximum `Ready` leaf
    entries using the exact `SplitBalance` tie-breaking rule (`left < right`). No
    admission estimate is made here: the write
    transaction's `MutationBuilder` admission is the single budget authority.
+   A leaf above `LEAF_TRAINING_SAMPLE = 2,048` entries (maintenance lag or a
+   larger configured maximum) instead scans every `LeafEntry` key, loads only
+   the deterministic stride sample `i * n / 2048` (`i < 2,048`, Record ID order)
+   of `VectorRecord`s, trains from it, and skips the atomic plan, so it always
+   exposes and drains; a scanned count other than `LeafCounter(L).entry_count`
+   is `Corruption`.
 2. **Reserve keys & minimal lock set**: Reserve `(left, right)` for non-root or
    `(new_root, left, right)` for root from the Runtime's ADR 0013 index-wide
    `KeyPool` before opening the write transaction (standalone drivers
    without a Runtime reserve them in a preceding short `KeyAllocator`
    write; unused keys are valid gaps). The write transaction protects only 5
    keys for non-root splits (`Manifest` via `open_validated_write`,
-   `Header(L)`, `LeafCounter(L)`, and O(1) `resolve_and_lock_parent` ->
-   `[Header(P), ChildEntry(P, L)]`) and 4 keys for root splits (`Manifest`,
+   `Header(L)`, `LeafCounter(L)`, and `resolve_and_lock_parent` ->
+   `[Header(P), ChildEntry(P, L)]`, see [parent discovery](#44-parent-discovery)) and 4 keys for root splits (`Manifest`,
    `TreeManifest`, `Header(L)`, `LeafCounter(L)`), revalidating
    `Ready && level == 1 && entry_count > max_leaf`.
 3. **Atomic commit (`cache_epoch == snapshot_epoch`)**: Because every
@@ -248,7 +254,8 @@ protocol (`Ready -> DrainingSplit -> completed`):
 
 1. **Train outside write locks (`maintenance::training`)**: From the validated
    read snapshot that observed an over-maximum `Ready` partition (`entry_count > max >= 2`),
-   read the complete source and run at most ten deterministic balanced Lloyd
+   read the source (a leaf above 2,048 entries loads only its stride sample of
+   `VectorRecord`s, as above) and run at most ten deterministic balanced Lloyd
    rounds outside any write lock (farthest-pair seeding, ordering by distance
    difference under `clustering_metric`, assigning `floor(n/2)` to the left
    cluster with ID tie-breaking, normalizing Cosine centroids, and computing the
@@ -263,12 +270,13 @@ protocol (`Ready -> DrainingSplit -> completed`):
    snapshot count; concurrent membership changes do not abort exposure,
    because exposure redirects later writes and the drain moves whatever the
    counter accounts for). For a non-root source, it resolves and
-   update-protects the parent via O(1) advisory `parent_hint`
-   (`resolve_and_lock_parent`, falling back to bounded root-down edge discovery
-   only on hint miss), installs `ChildEntry(P, left)` and `ChildEntry(P, right)`,
+   update-protects the parent ([parent discovery](#44-parent-discovery)),
+   installs `ChildEntry(P, left)` and `ChildEntry(P, right)`,
    creates both `ReceivingSplit { source }` targets with `parent_hint = Some(P)`
    (and for leaves a zero `LeafCounter` and quantized `LeafCenter`), and
-   transitions `source` to `DrainingSplit { left, right }`. For a root source at
+   transitions `source` to `DrainingSplit { left, right }` with its own
+   `parent_hint` refreshed to `P`, so drains and completion resolve `P` in
+   O(1). For a root source at
    level `L`, it update-protects `TreeManifest`, installs a fresh level `L + 1`
    `Ready` `new_root` holding `ChildEntry`s for `[source, left, right]`, updates
    `TreeManifest.root = new_root`, creates both `ReceivingSplit { source }`
@@ -358,6 +366,36 @@ outside the partition prefix; see [Storage](storage.md#8-partition-deletion)). E
 `child_digest`, and `ChildDelta` rolling window. Ancestor splits
 and merges never rewrite children's advisory `parent_hint` fields
 ([ADR 0007](../adr/0007-exact-internal-membership-without-parent-pointers.md)).
+
+### 4.4 Parent discovery
+
+Every transition that edits a non-root partition's incoming edge resolves it in
+`storage::topology::discovery`: one batched read of
+`[Header(p), ChildEntry(p, child)]` for the advisory `parent_hint` and any
+caller-supplied candidate parents, taking the first live edge. After an
+ancestor split or merge, every moved child's hint names a retired or wrong
+parent, so in trees of three or more levels stale leaf hints are routine
+rather than exceptional. Leaf split and merge starts
+(`split_or_expose`, `merge_or_begin`) therefore first call
+`routing::stale_leaf_parent_candidates` inside the same write transaction:
+it reads `Header(L)`, `LeafCounter(L)`, and the hint edge plainly into the
+transaction's read cache (so a live hint costs no extra round trip), and on a
+stale hint descends from the root over `PartitionCache` internal bodies with
+`LeafCenter(L)` (beam 4 per intermediate level) and passes the 16 nearest
+level-2 partitions as candidates (the root itself when it is at level 2).
+`storage` stays free of `PartitionCache`; it only receives Partition Keys.
+
+Only when the hint and every candidate miss (internal sources, which have few
+possible parents, or a leaf whose parent is outside its top 16) does discovery
+walk the parent level from the root, scanning raw `ChildEntry` pages of up to
+1,024 items and probing parents 512 per batch (one 1,024-read wave) until the
+first live edge. Duplicate incoming edges are not detected on this path; they
+are audited by `Index::verify`
+([ADR 0019](../adr/0019-fail-closed-and-verify-offline.md)). Discovery reads are
+plain, so only the resolved `[Header(P), ChildEntry(P, child)]` (or just the
+edge for `begin_merge`) joins the conflict set. Split exposure and
+`begin_merge` refresh the source's own `parent_hint` to the resolved parent
+while rewriting its `Header`; children are never rewritten.
 
 ## 5. Merge
 

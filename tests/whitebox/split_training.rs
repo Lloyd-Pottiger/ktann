@@ -117,8 +117,21 @@ async fn seed_leaf_source(
         values.push(record(record_id, *vector));
         values.push(leaf_entry(tree_id, pk(1), record_id));
     }
+    values.push(leaf_counter(tree_id, records.len()));
     write_values(backend, manifest, values).await;
     tree_id
+}
+
+/// The exact `LeafCounter` of the seeded leaf source on Partition Key 1.
+fn leaf_counter(tree_id: TreeId, count: usize) -> (LogicalKey, PersistentValue) {
+    (
+        LogicalKey::LeafCounter {
+            index: id(7),
+            tree_id,
+            partition: pk(1),
+        },
+        PersistentValue::LeafCounter(ktann::storage::values::LeafCounter::new(count as u64, 0)),
+    )
 }
 
 #[tokio::test]
@@ -225,6 +238,7 @@ async fn an_absent_source_vector_record_is_corruption() {
         }
         values.push(leaf_entry(tree_id, pk(1), &record_id));
     }
+    values.push(leaf_counter(tree_id, 3));
     write_values(&backend, &manifest, values).await;
 
     let error = train(&backend, &manifest, &key, pk(1))

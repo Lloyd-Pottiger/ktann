@@ -27,7 +27,7 @@ use crate::runtime::{reads, writes};
 use crate::storage::backend::{Backend, WriteTxn};
 use crate::storage::maintenance_hints;
 use crate::storage::topology::TargetUse;
-use crate::storage::values::{IndexManifest, PartitionTransition};
+use crate::storage::values::{IndexManifest, PartitionHeader, PartitionTransition};
 use crate::storage::{WriteLogicalTxn, topology};
 
 use super::drain::{
@@ -105,6 +105,10 @@ pub async fn begin_merge<B: Backend>(
     .await
 }
 
+/// Runs one merge-start write step ([`topology::merge_or_begin`]). A leaf
+/// started from its planning snapshot `leaf_header` passes cached-descent
+/// parent candidates when its advisory `parent_hint` turns out stale; other
+/// callers pass `None` and rely on the hint and the exact level walk.
 async fn start_merge_txn<B: Backend>(
     backend: &B,
     manifest: &IndexManifest,
@@ -112,6 +116,7 @@ async fn start_merge_txn<B: Backend>(
     source: PartitionKey,
     ctx: StepContext<'_, B>,
     atomic_plan: Option<&topology::AtomicLeafMergePlan<'_>>,
+    leaf_header: Option<PartitionHeader>,
 ) -> Result<topology::MergeOrBegin> {
     writes::run_write_step(
         backend,
@@ -121,7 +126,18 @@ async fn start_merge_txn<B: Backend>(
         Operation::MergeFixup,
         |txn| {
             writes::boxed_step(async move {
-                let outcome = topology::merge_or_begin(txn, tree_id, source, atomic_plan).await?;
+                let parent_candidates = match leaf_header {
+                    Some(header) => {
+                        routing::stale_leaf_parent_candidates(
+                            txn, manifest, tree_id, source, header, ctx.cache, ctx.cancel,
+                        )
+                        .await?
+                    }
+                    None => Vec::new(),
+                };
+                let outcome =
+                    topology::merge_or_begin(txn, tree_id, source, atomic_plan, &parent_candidates)
+                        .await?;
                 Ok(match outcome {
                     topology::MergeOrBegin::CompletedAtomic { .. }
                     | topology::MergeOrBegin::Begin(topology::MergeStart::Started) => {
@@ -146,7 +162,7 @@ async fn begin_merge_txn<B: Backend>(
     source: PartitionKey,
     ctx: StepContext<'_, B>,
 ) -> Result<topology::MergeStart> {
-    match start_merge_txn(backend, manifest, tree_id, source, ctx, None).await? {
+    match start_merge_txn(backend, manifest, tree_id, source, ctx, None, None).await? {
         topology::MergeOrBegin::Begin(start) => Ok(start),
         topology::MergeOrBegin::CompletedAtomic { .. } => Err(Error::new(ErrorKind::Corruption)),
     }
@@ -182,9 +198,6 @@ async fn merge_leaf_start<B: Backend>(
             ctx.cancel,
         )
         .await?;
-        if entries.len() as u64 != u64::from(source_header.entry_count()) {
-            return Err(Error::new(ErrorKind::Corruption));
-        }
         let slices: Vec<&[f32]> = flat_routings.chunks_exact(dimension).collect();
         let Some(selected) = routing::select_merge_targets(
             &mut txn,
@@ -229,7 +242,16 @@ async fn merge_leaf_start<B: Backend>(
         snapshot_epoch: source_header.cache_epoch(),
         moves: &moves,
     };
-    start_merge_txn(backend, manifest, tree_id, source, ctx, Some(&plan)).await
+    start_merge_txn(
+        backend,
+        manifest,
+        tree_id,
+        source,
+        ctx,
+        Some(&plan),
+        Some(source_header),
+    )
+    .await
 }
 
 /// Moves one bounded batch of source entries to reselected `Ready` targets.
