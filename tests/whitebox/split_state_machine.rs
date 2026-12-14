@@ -28,9 +28,9 @@ use crate::support::builders::{
 use crate::support::topology_probe::{
     StagedWrite, TreeKeys, all_partitions, assert_exact_membership, assert_fault_kind,
     assert_searchable, backend, config, drive_split_to_completion, edge_of, header_of, hint_of,
-    leaf_center_of, leaf_entry_of, location_of, make_runtime, put_entries, reachable_leaves,
-    record, retry, rid, root_of, scan_child_entries, scan_leaf_entries, seed_records,
-    stage_drained_branch, stage_foreground_write, state_of,
+    leaf_center_of, leaf_entry_of, location_of, make_runtime, plant_orphan_record, put_entries,
+    reachable_leaves, record, retry, rid, root_of, scan_child_entries, scan_leaf_entries,
+    seed_records, stage_drained_branch, stage_foreground_write, state_of,
 };
 use crate::support::{CommitFault, MemoryBackend, read_manifest};
 
@@ -2918,5 +2918,62 @@ async fn a_foreground_delete_inside_the_atomic_split_window_aborts_the_split() {
     complete_split_via_advance(&raw_backend, &manifest, &key, pk(1)).await;
     assert_searchable(&raw_backend, &manifest, &key, &records).await;
     assert_verify_clean(&index).await;
+    runtime.shutdown().await.expect("shutdown");
+}
+
+/// Deliberately corrupted index: an orphan Record Location (no Leaf Entry, no
+/// count) in a `DrainingSplit` source makes a blind foreground delete
+/// under-count it by one. The count-bounded drain then reaches zero with one
+/// live entry left, and completion fails closed instead of range-clearing it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn completion_fails_closed_when_an_under_count_leaves_a_live_entry() {
+    let backend = backend();
+    let (runtime, index, manifest, key) = open_index(&backend, config(1, 4)).await;
+    seed_records(&index, 1, 6).await;
+    let tree_id = tree_id_of(&backend, &manifest, &key).await;
+    expose_split_targets(&backend, &manifest, &key, pk(1)).await;
+    plant_orphan_record(
+        &backend,
+        &manifest,
+        &rid(99),
+        RecordLocation::new(tree_id, pk(1)),
+    )
+    .await;
+    assert!(index.delete(rid(99)).await.expect("blind delete"));
+    assert_eq!(
+        header_of(&backend, &manifest, &key, pk(1))
+            .await
+            .expect("source")
+            .entry_count(),
+        5,
+        "six live entries, one under-count"
+    );
+
+    let outcome = async {
+        loop {
+            match split::drain_batch(&backend, &manifest, tree_id, pk(1), &retry()).await? {
+                split::DrainStep::Drained { remaining: 0, .. } => break,
+                split::DrainStep::Drained { .. } => {}
+                other => panic!("unexpected drain outcome {other:?}"),
+            }
+        }
+        split::complete_split(&backend, &manifest, tree_id, pk(1), &retry()).await
+    }
+    .await;
+    assert_eq!(
+        outcome.expect_err("zero count with a live entry").kind(),
+        ErrorKind::Corruption
+    );
+    assert_eq!(
+        scan_leaf_entries(&backend, &manifest, &key, pk(1))
+            .await
+            .len(),
+        1,
+        "the live entry the count missed is not cleared"
+    );
+    assert!(matches!(
+        state_of(&backend, &manifest, &key, pk(1)).await,
+        Some(PartitionTransition::DrainingSplit { .. })
+    ));
     runtime.shutdown().await.expect("shutdown");
 }

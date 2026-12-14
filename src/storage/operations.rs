@@ -1783,6 +1783,39 @@ impl<T: WriteTxn> WriteLogicalTxn<'_, T> {
         scan_logical(&mut self.raw, &self.binding, range, cursor, limits).await
     }
 
+    /// Warms the read cache with `keys` without protecting them and scans one
+    /// bounded raw page per `(range, cursor)` leg, in one pipelined backend
+    /// round trip. Already cached keys keep their cached values.
+    pub(crate) async fn warm_and_scan_raw(
+        &mut self,
+        keys: &[LogicalKey],
+        legs: &[(&LogicalRange, Option<&LogicalScanCursor>)],
+        limits: ScanLimits,
+    ) -> Result<Vec<RawScanPage>> {
+        let encoded = encode_input_keys(&self.binding, keys)?;
+        let mut raw_ranges = Vec::with_capacity(legs.len());
+        for (range, cursor) in legs {
+            raw_ranges.push(scan_raw_range(&self.binding, range, *cursor)?);
+        }
+        let (values, raw_pages) = self
+            .raw
+            .batch_get_and_scan(encoded.clone(), &raw_ranges, limits)
+            .await?;
+        if values.len() != encoded.len() || raw_pages.len() != legs.len() {
+            return Err(Error::new(ErrorKind::Backend));
+        }
+        for (key, value) in encoded.into_iter().zip(values) {
+            self.read_cache.entry(key).or_insert(value);
+        }
+        legs.iter()
+            .zip(&raw_ranges)
+            .zip(raw_pages)
+            .map(|((&(range, _), raw_range), raw_page)| {
+                validate_raw_scan_page(range, raw_range, raw_page)
+            })
+            .collect()
+    }
+
     /// Scans one bounded raw page from each `(range, cursor)` leg in input order,
     /// enforcing range-bound, strict-monotonicity, and advancing-cursor checks
     /// without allocating `LogicalKey` or `PersistentValue` wrappers.

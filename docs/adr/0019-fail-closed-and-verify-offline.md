@@ -19,9 +19,11 @@ naturally encountered malformed encoding or invariant mismatch fails closed as
   without reading it: a malformed `RecordLocation` fails closed, while a
   pre-existing orphan or malformed `VectorRecord`, a missing source
   `LeafEntry`, or a source count driven negative is left for offline
-  verification to detect. Such pre-existing corruption can then drift the
-  source count, which a later zero-count completion trusts, so run
-  `Index::verify` after any suspected out-of-band write. Reading the 3-6 KiB record and the source leaf view
+  verification to detect. Such pre-existing corruption can drift the source
+  count below its live entries, so split and merge completion, which
+  range-clears the source on an exact zero count, also probes one Leaf Entry
+  of the source in the same round trip and fails closed with `Corruption`
+  rather than clearing a live entry. Reading the 3-6 KiB record and the source leaf view
   only to re-check these projections cost every upsert and delete an extra
   FoundationDB round trip and cold-storage reads.
 

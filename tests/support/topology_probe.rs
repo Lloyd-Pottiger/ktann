@@ -933,3 +933,39 @@ pub async fn stage_foreground_write<'b>(
     txn.apply(deferred).await.expect("apply deferred");
     txn
 }
+
+/// Deliberately corrupts the index: plants a Vector Record and Record Location
+/// for `id` at `location` with no Leaf Entry and no count, as an out-of-band
+/// write or lost entry would leave them. A later foreground delete of `id`
+/// follows that location blind and under-counts the leaf by one.
+pub async fn plant_orphan_record(
+    backend: &MemoryBackend,
+    manifest: &IndexManifest,
+    id: &Bytes,
+    location: RecordLocation,
+) {
+    let index = manifest.logical_index_id();
+    let mut txn = super::builders::write_txn(backend, manifest).await;
+    txn.put(
+        LogicalKey::Record {
+            index,
+            id: id.clone(),
+        },
+        PersistentValue::VectorRecord(ktann::storage::values::VectorRecord::new(
+            vec![0.5],
+            vec![Value::I64(1), Value::I64(0)],
+        )),
+    )
+    .await
+    .expect("plant record");
+    txn.put(
+        LogicalKey::Location {
+            index,
+            id: id.clone(),
+        },
+        PersistentValue::RecordLocation(location),
+    )
+    .await
+    .expect("plant location");
+    txn.commit().await.expect("commit orphan");
+}

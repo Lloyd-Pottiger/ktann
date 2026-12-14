@@ -5,7 +5,7 @@ use bytes::Bytes;
 
 use crate::api::{Error, ErrorKind, PartitionKey, Result, TreeId};
 use crate::search::rabitq::LeafCenter;
-use crate::storage::backend::WriteTxn;
+use crate::storage::backend::{ScanLimits, WriteTxn};
 use crate::storage::keys::{LogicalKey, TreeKey};
 use crate::storage::maintenance_hints;
 use crate::storage::values::{
@@ -854,8 +854,7 @@ pub async fn finalize_split<T: WriteTxn>(
 ) -> Result<FinalizeOutcome> {
     let manifest = txn.require_manifest()?;
     let index = manifest.logical_index_id();
-    // The exact source count fences every concurrent removal from the source.
-    let Some(header) = header_for_update(txn, index, tree_id, source, Fence::Exact).await? else {
+    let Some(header) = drained_source_for_update(txn, manifest, tree_id, source).await? else {
         // Header is gone: a previous committed finalize completed this split.
         return Ok(FinalizeOutcome::AlreadyCompleted);
     };
@@ -1295,9 +1294,7 @@ pub async fn finalize_merge<T: WriteTxn>(
     source: PartitionKey,
 ) -> Result<FinalizeMergeOutcome> {
     let manifest = txn.require_manifest()?;
-    let index = manifest.logical_index_id();
-    // The exact source count fences every concurrent removal from the source.
-    let Some(header) = header_for_update(txn, index, tree_id, source, Fence::Exact).await? else {
+    let Some(header) = drained_source_for_update(txn, manifest, tree_id, source).await? else {
         return Ok(FinalizeMergeOutcome::AlreadyCompleted);
     };
     if !matches!(header.transition(), PartitionTransition::Merging) {
@@ -1318,6 +1315,46 @@ pub async fn finalize_merge<T: WriteTxn>(
         updated_parent: (parent, parent_after),
     })
 }
+
+/// Reads a completing source's view with its exact count protected
+/// ([`Fence::Exact`]), scanning one item of its Leaf Entry range in the same
+/// round trip.
+///
+/// Completion range-clears the source prefix on the exact zero count alone,
+/// so a zero count with a Leaf Entry still present is
+/// [`ErrorKind::Corruption`] rather than silent loss of that entry. Such a
+/// count can only come from pre-existing corruption: a foreground removal
+/// follows the Record Location without reading the source entry (ADR 0019).
+/// The scan needs no protection: a draining source gains no entries.
+async fn drained_source_for_update<T: WriteTxn>(
+    txn: &mut WriteLogicalTxn<'_, T>,
+    manifest: &IndexManifest,
+    tree_id: TreeId,
+    source: PartitionKey,
+) -> Result<Option<PartitionHeader>> {
+    let index = manifest.logical_index_id();
+    let entries = LogicalRange::leaf_entries(manifest, tree_id, source)?;
+    let pages = txn
+        .warm_and_scan_raw(
+            &header_keys(index, tree_id, source),
+            &[(&entries, None)],
+            ScanLimits {
+                item_limit: 1,
+                byte_limit: DRAINED_PROBE_BYTES,
+            },
+        )
+        .await?;
+    let header = header_for_update(txn, index, tree_id, source, Fence::Exact).await?;
+    let entry_present = pages.first().is_some_and(|(items, _)| !items.is_empty());
+    if entry_present && header.is_some_and(|header| header.entry_count() == 0) {
+        return Err(corrupt());
+    }
+    Ok(header)
+}
+
+/// Byte bound for [`drained_source_for_update`]'s one-item probe; a page
+/// always carries at least its first item.
+const DRAINED_PROBE_BYTES: usize = 4 * 1024;
 
 /// Stages removal of one drained non-root source's resolved unique incoming
 /// Child Entry `(parent, parent_header, edge)` and decrements the parent's

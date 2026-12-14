@@ -361,7 +361,11 @@ concurrently deleted entries; any remaining inconsistency is `Corruption`):
 ### 4.3 Complete
 
 Exact source count `0`, read with the source's `LeafCounter` protected for a
-leaf, is the sole proof that draining is complete; no entry rescan runs.
+leaf, is the proof that draining is complete; no entry rescan runs. The same
+round trip probes one item of the source's Leaf Entry range, and a zero count
+with an entry still present fails closed as `Corruption` instead of
+range-clearing it (a count drifted by pre-existing corruption, ADR 0019); the
+probe needs no protection because a draining source gains no entries.
 Because exposed root splits already installed the new level `L + 1` root and
 demoted the former root into a non-root child, every split completion runs the
 exact same non-root path: it promotes both targets to `Ready` (protecting and
@@ -474,7 +478,8 @@ remains and reports `FixupExecution::Stalled`; it never creates a target or
 reverts to `Ready`. `begin_merge` and drain batches protect only the
 source's structural `Header`, so concurrent deletes from a `Merging` source
 never conflict with them. Once the exact count (read with the source's
-`LeafCounter` protected for a leaf) hits `0`, completion resolves and validates
+`LeafCounter` protected for a leaf) hits `0` and the same one-item Leaf Entry
+probe as split completion finds no entry, completion resolves and validates
 the incoming edge via `resolve_and_lock_parent` and removes the source prefix
 atomically via transactional `clear_range` without changing target state.
 
