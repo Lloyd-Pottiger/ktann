@@ -106,13 +106,16 @@ native read or active group commit. `WriteTxn` stages puts, deletes, adds, and
 range clears in an in-memory read-your-writes overlay; commit validates
 protected keys (against committed writes, cleared ranges, and the covering
 ranges of sorted put runs) in the adapter's bounded in-process conflict
-history and publishes validated batches through an async leader-follower group commit where only the active leader
-holds a blocking permit during WAL sync (merging queued commits into one
-ordered `WriteBatch` per sync while followers await a `oneshot`). Adds are
-merge operands applied by the `ktann.add_le` merge operator that `open_database`
-installs on the default column family, whose handle the database must expose
-for `batched_multi_get_cf_opt` and `delete_range_cf`; construction rejects it
-otherwise (`InvalidArgument`). `Runtime::shutdown` awaits
+history and publishes validated batches through an async leader-follower
+group commit where only the active leader holds a blocking permit during WAL
+sync (merging queued commits into one ordered `WriteBatch` per sync while
+followers await a `oneshot`). The leader, the only writer of its Backend
+Namespace, folds each add onto the key's current value (the database value
+overlaid by the group's earlier mutations, in validation order) and writes a
+plain put, so no merge operands are stored.
+`open_database` opens the default column family handle that
+`batched_multi_get_cf_opt` and `delete_range_cf` need; construction rejects a
+database without it (`InvalidArgument`). `Runtime::shutdown` awaits
 `BlockingPool::wait_for_idle`. See the
 [RocksDB adapter guide](../../ktann-rocksdb/README.md).
 
@@ -344,8 +347,10 @@ typed operations via `ReadLogicalTxn` and `WriteLogicalTxn` for:
   batched, exactly fenced stale `MaintenanceHint` cleanup;
 - applying pre-encoded, strictly key-sorted Bulk Build serving KV batches via
   `WriteLogicalTxn::apply_sorted_blind_puts` (one `put_sorted_run`), enforcing
-  strict ascending key order, uniqueness, hard limits, mutation/byte and affected-bytes budgets, and
-  overlapping read-cache invalidation;
+  that every key lies in the bound index's serving-data range (the range
+  evidence precondition), strict ascending key order, uniqueness, hard limits,
+  mutation/byte and affected-bytes budgets, and overlapping read-cache
+  invalidation;
 - bounded deletion of one partition prefix or full index range.
 
 `WriteLogicalTxn::affected_bytes` accounts for protected point reads, mutation

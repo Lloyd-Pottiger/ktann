@@ -1,0 +1,313 @@
+//! In-process optimistic conflict evidence shared by the embedded adapters.
+//!
+//! RocksDB and Memory validate protected keys themselves rather than through a
+//! native resolver. [`ConflictHistory`] owns that validation's state: the
+//! published revision, live writer snapshots, and the written keys and ranges
+//! of every commit a live writer could still conflict with. Each adapter keeps
+//! its own locking and publication; only the evidence and its bounds live here.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+
+use bytes::Bytes;
+
+use crate::storage::keys::KeyRange;
+
+/// Maximum written-key and range-endpoint references retained as evidence.
+const MAX_HISTORY_KEYS: usize = 100_000;
+/// Maximum written-key and range-endpoint bytes retained as evidence.
+const MAX_HISTORY_BYTES: usize = 8 << 20;
+
+/// Bounded conflict evidence for one adapter instance's write transactions.
+///
+/// A writer [registers](Self::register) at the current revision before it
+/// opens its snapshot and must later [`release`](Self::release) that revision
+/// exactly once. Each published commit is [recorded](Self::record) at a fresh
+/// revision with its written keys and ranges (cleared ranges or sorted put
+/// runs, every key of which counts as written). A writer conflicts when a
+/// commit after its revision wrote one of its protected keys or covered one
+/// with a range.
+///
+/// Evidence is retained only while a live writer could still conflict with
+/// it, and at most 100,000 key and range-endpoint references or 8 MiB of their
+/// bytes. Evicting evidence a live writer still needs raises a conflict floor:
+/// such a writer then conflicts rather than commit without complete evidence.
+pub struct ConflictHistory {
+    /// The revision of the latest recorded commit.
+    revision: u64,
+    /// Live writers by snapshot revision.
+    writers: BTreeMap<u64, usize>,
+    /// The latest retained revision that wrote each key.
+    modified: HashMap<Bytes, u64>,
+    /// Retained commits in revision order.
+    commits: VecDeque<RecordedCommit>,
+    references: usize,
+    bytes: usize,
+    max_commits: usize,
+    /// Writers older than this revision lack complete evidence.
+    floor: u64,
+}
+
+/// Retained evidence for one recorded commit.
+struct RecordedCommit {
+    revision: u64,
+    keys: Vec<Bytes>,
+    ranges: Vec<KeyRange>,
+}
+
+impl RecordedCommit {
+    fn references(&self) -> usize {
+        self.keys.len() + 2 * self.ranges.len()
+    }
+
+    fn bytes(&self) -> usize {
+        self.keys.iter().map(Bytes::len).sum::<usize>()
+            + self
+                .ranges
+                .iter()
+                .map(|range| range.start().len() + range.end().len())
+                .sum::<usize>()
+    }
+}
+
+impl Default for ConflictHistory {
+    fn default() -> Self {
+        Self::with_max_commits(MAX_HISTORY_KEYS)
+    }
+}
+
+impl ConflictHistory {
+    /// Creates empty evidence that additionally retains at most `max_commits`
+    /// commits, so tests can force eviction with few writes.
+    #[must_use]
+    pub fn with_max_commits(max_commits: usize) -> Self {
+        Self {
+            revision: 0,
+            writers: BTreeMap::new(),
+            modified: HashMap::new(),
+            commits: VecDeque::new(),
+            references: 0,
+            bytes: 0,
+            max_commits: max_commits.min(MAX_HISTORY_KEYS),
+            floor: 0,
+        }
+    }
+
+    /// The revision of the latest recorded commit.
+    #[must_use]
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// Returns true when no writer is registered and no evidence is retained.
+    #[must_use]
+    pub fn is_idle(&self) -> bool {
+        self.writers.is_empty() && self.commits.is_empty() && self.modified.is_empty()
+    }
+
+    /// Registers a writer at the current revision and returns that revision.
+    ///
+    /// Every commit at or below the returned revision must already be visible
+    /// to the snapshot the writer opens afterwards.
+    pub fn register(&mut self) -> u64 {
+        *self.writers.entry(self.revision).or_default() += 1;
+        self.revision
+    }
+
+    /// Releases one writer registered at `revision`, dropping evidence that
+    /// no remaining writer needs.
+    pub fn release(&mut self, revision: u64) {
+        if let Some(count) = self.writers.get_mut(&revision) {
+            *count -= 1;
+            if *count == 0 {
+                self.writers.remove(&revision);
+            }
+        }
+        self.prune();
+    }
+
+    /// Returns true when a commit after `revision` wrote or covered a key in
+    /// `protected`, or that evidence may have been evicted.
+    #[must_use]
+    pub fn has_conflict(&self, revision: u64, protected: &BTreeSet<Bytes>) -> bool {
+        !protected.is_empty()
+            && (revision < self.floor
+                || protected.iter().any(|key| {
+                    self.modified
+                        .get(key)
+                        .is_some_and(|&written| written > revision)
+                })
+                || {
+                    // Commits are in revision order; only those after the snapshot matter.
+                    let after = self
+                        .commits
+                        .partition_point(|commit| commit.revision <= revision);
+                    self.commits
+                        .range(after..)
+                        .any(|commit| ranges_cover_any(&commit.ranges, protected))
+                })
+    }
+
+    /// Records one (possibly) published commit at a fresh revision after
+    /// every registered writer's snapshot. A commit without writes records nothing.
+    pub fn record(&mut self, keys: Vec<Bytes>, ranges: Vec<KeyRange>) {
+        if keys.is_empty() && ranges.is_empty() {
+            return;
+        }
+        self.revision += 1;
+        for key in &keys {
+            self.modified.insert(key.clone(), self.revision);
+        }
+        let commit = RecordedCommit {
+            revision: self.revision,
+            keys,
+            ranges,
+        };
+        self.references += commit.references();
+        self.bytes += commit.bytes();
+        self.commits.push_back(commit);
+        self.prune();
+    }
+
+    /// Drops evidence no live writer needs, then evicts the oldest commits
+    /// beyond the retention bounds, raising the floor past them.
+    fn prune(&mut self) {
+        let oldest_writer = self.writers.keys().next().copied();
+        while let Some(front) = self.commits.front() {
+            let obsolete = oldest_writer.is_none_or(|oldest| front.revision <= oldest);
+            let over_budget = self.references > MAX_HISTORY_KEYS
+                || self.bytes > MAX_HISTORY_BYTES
+                || self.commits.len() > self.max_commits;
+            if !obsolete && !over_budget {
+                break;
+            }
+            let Some(commit) = self.commits.pop_front() else {
+                break;
+            };
+            if !obsolete {
+                self.floor = self.floor.max(commit.revision);
+            }
+            self.references -= commit.references();
+            self.bytes -= commit.bytes();
+            for key in commit.keys {
+                if self.modified.get(&key) == Some(&commit.revision) {
+                    self.modified.remove(&key);
+                }
+            }
+        }
+    }
+}
+
+/// Returns true when any of `ranges` contains any key of `keys`, with one
+/// ordered seek into `keys` per range.
+#[must_use]
+pub fn ranges_cover_any(ranges: &[KeyRange], keys: &BTreeSet<Bytes>) -> bool {
+    ranges.iter().any(|range| {
+        keys.range::<[u8], _>((
+            std::ops::Bound::Included(range.start()),
+            std::ops::Bound::Excluded(range.end()),
+        ))
+        .next()
+        .is_some()
+    })
+}
+
+/// Adds `added` to sorted, disjoint `ranges`, coalescing overlapping or
+/// touching ranges, and returns the new inventory.
+#[must_use]
+pub fn coalesce_range(ranges: &[KeyRange], added: &KeyRange) -> Vec<KeyRange> {
+    let mut merged = Vec::with_capacity(ranges.len().saturating_add(1));
+    let mut start = added.start().to_vec();
+    let mut end = added.end().to_vec();
+    let mut inserted = false;
+    for range in ranges {
+        if range.end() < start.as_slice() {
+            merged.push(range.clone());
+        } else if end.as_slice() < range.start() {
+            if !inserted {
+                merged.push(KeyRange::new(start.clone(), end.clone()));
+                inserted = true;
+            }
+            merged.push(range.clone());
+        } else {
+            if range.start() < start.as_slice() {
+                start = range.start().to_vec();
+            }
+            if range.end() > end.as_slice() {
+                end = range.end().to_vec();
+            }
+        }
+    }
+    if !inserted {
+        merged.push(KeyRange::new(start, end));
+    }
+    merged
+}
+
+/// Returns true when `key` lies inside any of the sorted, disjoint `ranges`.
+#[must_use]
+pub fn sorted_ranges_contain(ranges: &[KeyRange], key: &[u8]) -> bool {
+    let index = ranges.partition_point(|range| range.end() <= key);
+    index < ranges.len() && ranges[index].start() <= key
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn keys(keys: &[&'static [u8]]) -> BTreeSet<Bytes> {
+        keys.iter().map(|key| Bytes::from_static(key)).collect()
+    }
+
+    fn range(start: &[u8], end: &[u8]) -> KeyRange {
+        KeyRange::new(start.to_vec(), end.to_vec())
+    }
+
+    #[test]
+    fn later_point_and_range_writes_conflict_only_with_protected_keys() {
+        let mut history = ConflictHistory::default();
+        let writer = history.register();
+        history.record(vec![Bytes::from_static(b"a")], vec![range(b"p/", b"p0")]);
+        assert!(history.has_conflict(writer, &keys(&[b"a"])));
+        assert!(history.has_conflict(writer, &keys(&[b"p/mid"])));
+        assert!(!history.has_conflict(writer, &keys(&[b"b", b"p0"])));
+        assert!(!history.has_conflict(writer, &BTreeSet::new()));
+        let later = history.register();
+        assert!(!history.has_conflict(later, &keys(&[b"a", b"p/mid"])));
+        history.release(writer);
+        assert!(!history.is_idle());
+        history.release(later);
+        assert!(history.is_idle());
+    }
+
+    #[test]
+    fn evicting_needed_evidence_raises_the_floor() {
+        let mut history = ConflictHistory::with_max_commits(2);
+        let old = history.register();
+        for key in [b"a", b"b", b"c"] {
+            history.record(vec![Bytes::copy_from_slice(key)], Vec::new());
+        }
+        assert!(history.has_conflict(old, &keys(&[b"unrelated"])));
+        let fresh = history.register();
+        assert!(!history.has_conflict(fresh, &keys(&[b"a"])));
+    }
+
+    #[test]
+    fn range_inventory_coalesces_and_answers_membership() {
+        let mut ranges = Vec::new();
+        for (start, end) in [
+            (&b"m"[..], &b"p"[..]),
+            (b"a", b"c"),
+            (b"c", b"e"),
+            (b"x", b"z"),
+        ] {
+            ranges = coalesce_range(&ranges, &range(start, end));
+        }
+        assert_eq!(
+            ranges,
+            vec![range(b"a", b"e"), range(b"m", b"p"), range(b"x", b"z")]
+        );
+        assert!(sorted_ranges_contain(&ranges, b"d"));
+        assert!(!sorted_ranges_contain(&ranges, b"e"));
+        assert!(!sorted_ranges_contain(&ranges, b"zz"));
+    }
+}

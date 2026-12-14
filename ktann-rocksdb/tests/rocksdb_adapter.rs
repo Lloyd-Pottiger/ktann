@@ -10,9 +10,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use ktann::api::ErrorKind;
+use ktann::api::{ErrorKind, IndexConfig, LogicalIndexId, Metric};
+use ktann::storage::WriteLogicalTxn;
 use ktann::storage::backend::{Backend, Mutation, ReadOps, ScanLimits, WriteTxn};
-use ktann::storage::keys::KeyRange;
+use ktann::storage::keys::{self, KeyRange};
+use ktann::storage::values::{IndexLifecycle, IndexManifest};
 use ktann_rocksdb::{BackendNamespace, RocksDbBackend, RocksDbConfig};
 use rocksdb::{DB, MemtableFactory, Options, SliceTransform};
 
@@ -1179,14 +1181,25 @@ async fn sorted_bulk_runs_do_not_abort_writers_of_other_indexes() {
     let directory = tempfile::tempdir().expect("temporary database directory");
     let namespace = BackendNamespace::new("ktann-sorted-bulk-runs").expect("namespace");
     let backend = RocksDbBackend::new(open_database(directory.path()), namespace).expect("backend");
+    let building = LogicalIndexId::new(1).expect("index id");
+    let active = LogicalIndexId::new(2).expect("index id");
+    let manifest = IndexManifest::new(
+        IndexLifecycle::Building,
+        building,
+        IndexConfig::new(2, Metric::L2).expect("config"),
+        [1; 32],
+    )
+    .expect("manifest");
+    let record_id = |n: u32| Bytes::copy_from_slice(&n.to_be_bytes());
+    let record = |index, n| Bytes::from(keys::record_key(index, &record_id(n)).expect("key"));
 
     let mut online = backend.begin_write().await.expect("begin online writer");
     online
-        .get_for_update(key(b"b/counter"))
+        .get_for_update(record(active, 7))
         .await
         .expect("protected read");
     online
-        .put(key(b"b/counter"), key(b"1"))
+        .put(record(active, 7), key(b"1"))
         .await
         .expect("stage online write");
     let mut inside_run = backend
@@ -1194,26 +1207,30 @@ async fn sorted_bulk_runs_do_not_abort_writers_of_other_indexes() {
         .await
         .expect("begin overlapping writer");
     inside_run
-        .get_for_update(key(b"a/0003/00007"))
+        .get_for_update(record(building, 3 * 5_000 + 7))
         .await
         .expect("protected read");
     inside_run
-        .put(key(b"b/other"), key(b"1"))
+        .put(record(active, 8), key(b"1"))
         .await
         .expect("stage overlapping write");
 
-    // More written keys than the adapter retains as per-key conflict evidence.
+    // More written keys than the adapter retains as per-key conflict evidence,
+    // emitted the way Bulk Build commits its chunks.
     for chunk in 0..25_u32 {
-        let mut txn = backend.begin_write().await.expect("begin bulk chunk");
-        let kvs: Vec<(Bytes, Bytes)> = (0..5_000_u32)
-            .map(|item| {
-                (
-                    Bytes::from(format!("a/{chunk:04}/{item:05}")),
-                    Bytes::from_static(b"v"),
-                )
-            })
+        let raw = backend.begin_write().await.expect("begin bulk chunk");
+        let mut txn = WriteLogicalTxn::for_index(
+            raw,
+            &manifest,
+            backend.hard_limits(),
+            backend.admission_budget(),
+        );
+        let kvs: Vec<(Bytes, Bytes)> = (chunk * 5_000..(chunk + 1) * 5_000)
+            .map(|n| (record(building, n), Bytes::from_static(b"v")))
             .collect();
-        txn.put_sorted_run(kvs).await.expect("stage sorted run");
+        txn.apply_sorted_blind_puts(&kvs)
+            .await
+            .expect("stage sorted run");
         txn.commit().await.expect("commit bulk chunk");
     }
 

@@ -1916,12 +1916,23 @@ impl<T: WriteTxn> WriteLogicalTxn<'_, T> {
     /// without rebuilding a `BTreeMap` or populating `read_cache` for newly written keys.
     ///
     /// The batch is one [`WriteTxn::put_sorted_run`], so a backend may keep its
-    /// conflict evidence as one covering range. That is exact for Bulk Build
-    /// emission: a hidden index's emitted families sort strictly between its
-    /// `Manifest` and `BuildState` fence keys, and nothing else protects them.
-    pub(crate) async fn apply_sorted_blind_puts(&mut self, kvs: &[(Bytes, Bytes)]) -> Result<()> {
-        if kvs.is_empty() {
+    /// conflict evidence as one covering range. This method owns that range's
+    /// precondition: every key must lie in the bound index's serving-data
+    /// range, which sorts strictly between its `Manifest` and `BuildState` fence
+    /// keys, so the range never covers a key a fenced writer protects. Keys
+    /// outside it, or a transaction bound to no index, fail with
+    /// `InvalidArgument`.
+    pub async fn apply_sorted_blind_puts(&mut self, kvs: &[(Bytes, Bytes)]) -> Result<()> {
+        let (Some((first, _)), Some((last, _))) = (kvs.first(), kvs.last()) else {
             return Ok(());
+        };
+        let Some(manifest) = self.binding.manifest else {
+            return Err(Error::invalid_argument());
+        };
+        // Strict ascending order, checked below, puts every key between `first` and `last`.
+        let serving = keys::serving_data_range(manifest.logical_index_id());
+        if first.as_ref() < serving.start() || last.as_ref() >= serving.end() {
+            return Err(Error::invalid_argument());
         }
         let mut total_bytes = 0_usize;
         let mut total_affected = 0_usize;
@@ -2215,7 +2226,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn apply_sorted_blind_puts_validates_order_limits_and_skips_read_cache() {
+    async fn apply_sorted_blind_puts_validates_scope_order_limits_and_skips_read_cache() {
+        use crate::api::{IndexConfig, Metric};
+        use crate::storage::test_support::{id, test_manifest};
+
         let limits = HardLimits {
             max_key_bytes: 16,
             max_value_bytes: 16,
@@ -2225,28 +2239,52 @@ mod tests {
             max_mutation_bytes: 64,
             mutation_key_overhead_bytes: 4,
         };
-        let mut txn = WriteLogicalTxn::bootstrap(StubTxn::default(), limits, budget);
+        let manifest = test_manifest(1, IndexConfig::new(2, Metric::L2).unwrap(), [1; 32]);
+        let serving = keys::serving_data_range(id(1));
+        // A key inside the serving-data range, suffixed by `suffix`.
+        let k = |suffix: &[u8]| Bytes::from([serving.start(), suffix].concat());
         let b = Bytes::from_static;
 
-        for (k, v) in [(b(b"0_fence"), b(b"keep")), (b(b"b"), b(b"old"))] {
-            txn.read_cache.insert(k, Some(v));
+        let mut unbound = WriteLogicalTxn::bootstrap(StubTxn::default(), limits, budget);
+        assert_eq!(
+            unbound
+                .apply_sorted_blind_puts(&[(k(b"a"), b(b"1"))])
+                .await
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidArgument
+        );
+
+        let mut txn = WriteLogicalTxn::for_index(StubTxn::default(), &manifest, limits, budget);
+        let fence = Bytes::from(serving.end().to_vec());
+        for (key, value) in [(fence.clone(), b(b"keep")), (k(b"b"), b(b"old"))] {
+            txn.read_cache.insert(key, Some(value));
         }
 
+        let below = Bytes::from(serving.start()[..serving.start().len() - 1].to_vec());
         for (batch, expected) in [
             (
-                vec![(b(b"b"), b(b"1")), (b(b"a"), b(b"2"))],
+                vec![(k(b"b"), b(b"1")), (k(b"a"), b(b"2"))],
                 ErrorKind::InvalidArgument,
             ),
             (
-                vec![(b(b"a"), b(b"1")), (b(b"a"), b(b"2"))],
+                vec![(k(b"a"), b(b"1")), (k(b"a"), b(b"2"))],
+                ErrorKind::InvalidArgument,
+            ),
+            (
+                vec![(below, b(b"1")), (k(b"a"), b(b"2"))],
+                ErrorKind::InvalidArgument,
+            ),
+            (
+                vec![(k(b"a"), b(b"1")), (fence.clone(), b(b"2"))],
                 ErrorKind::InvalidArgument,
             ),
             (
                 vec![
-                    (b(b"a"), b(b"1")),
-                    (b(b"b"), b(b"2")),
-                    (b(b"c"), b(b"3")),
-                    (b(b"d"), b(b"4")),
+                    (k(b"a"), b(b"1")),
+                    (k(b"b"), b(b"2")),
+                    (k(b"c"), b(b"3")),
+                    (k(b"d"), b(b"4")),
                 ],
                 ErrorKind::LimitExceeded,
             ),
@@ -2260,16 +2298,16 @@ mod tests {
             );
         }
 
-        txn.apply_sorted_blind_puts(&[(b(b"a"), b(b"v1")), (b(b"b"), b(b"v2"))])
+        txn.apply_sorted_blind_puts(&[(k(b"a"), b(b"v1")), (k(b"b"), b(b"v2"))])
             .await
             .unwrap();
         assert_eq!(txn.size().mutations, 2);
-        assert_eq!(txn.size().bytes, 6);
+        assert_eq!(txn.size().bytes, 2 * (serving.start().len() + 3));
         assert!(txn.affected_bytes() > 0);
-        assert!(txn.read_cache.contains_key(&b(b"0_fence")));
-        assert!(!txn.read_cache.contains_key(&b(b"a")));
-        assert!(!txn.read_cache.contains_key(&b(b"b")));
-        assert_eq!(txn.raw.get(b(b"b")).await.unwrap(), Some(b(b"v2")));
+        assert!(txn.read_cache.contains_key(&fence));
+        assert!(!txn.read_cache.contains_key(&k(b"a")));
+        assert!(!txn.read_cache.contains_key(&k(b"b")));
+        assert_eq!(txn.raw.get(k(b"b")).await.unwrap(), Some(b(b"v2")));
         txn.commit().await.unwrap();
     }
 

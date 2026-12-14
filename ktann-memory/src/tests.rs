@@ -24,11 +24,6 @@ async fn old_writers_expire_without_expiring_read_snapshots_and_history_is_recla
         }
         write.commit().await.unwrap();
     }
-    {
-        let state = backend.lock().unwrap();
-        assert!(state.history_bytes <= MAX_HISTORY_BYTES);
-        assert!(state.history_keys <= MAX_HISTORY_KEYS);
-    }
     assert_eq!(
         old.commit().await.unwrap_err().kind(),
         ErrorKind::RetryableAbort
@@ -37,10 +32,7 @@ async fn old_writers_expire_without_expiring_read_snapshots_and_history_is_recla
         snapshot.get(key).await.unwrap(),
         Some(Bytes::from_static(b"old"))
     );
-    let state = backend.lock().unwrap();
-    assert!(state.history.is_empty());
-    assert!(state.modified.is_empty());
-    assert!(state.writers.is_empty());
+    assert!(backend.lock().unwrap().conflicts.is_idle());
 }
 
 #[tokio::test]
@@ -55,7 +47,7 @@ async fn dropped_and_rolled_back_writers_release_conflict_history() {
         .unwrap();
     committed.commit().await.unwrap();
     drop(first);
-    assert!(!backend.lock().unwrap().modified.is_empty());
+    assert!(!backend.lock().unwrap().conflicts.is_idle());
     second.rollback().await;
-    assert!(backend.lock().unwrap().modified.is_empty());
+    assert!(backend.lock().unwrap().conflicts.is_idle());
 }

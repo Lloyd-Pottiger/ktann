@@ -58,6 +58,12 @@ use bytes::{Buf, Bytes};
 use crate::api::{Error, ErrorKind, Result};
 use crate::storage::keys::{self, KeyRange};
 
+mod conflict_history;
+
+pub use conflict_history::{
+    ConflictHistory, coalesce_range, ranges_cover_any, sorted_ranges_contain,
+};
+
 /// The maximum length of a [`BackendNamespace`] in bytes.
 const MAX_BACKEND_NAMESPACE_BYTES: usize = u8::MAX as usize;
 
