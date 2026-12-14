@@ -81,10 +81,12 @@ that holds the full sample.
   `T3 = max_internal * max(max_leaf / 2, min_leaf)`). Each shard of such a tree
   emits one shard-local level-2 node, so when the tree's estimated rows `n` fit
   three levels (`ceil(n / (3/4 * max_internal)) <= T3`), its shards grow to
-  `ceil(n / (3/4 * max_internal))` rows (still capped by `memory_bytes`) so that
-  its level-2 nodes fit under one root: with default capacities, `10^9` rows
-  build 3 levels with `>= ~4 GiB` worker memory instead of 4 levels from
-  `131,072`-row shards, while trees above `~3.2 x 10^9` rows need 4 levels
+  `ceil(n / (3/4 * max_internal))` rows so that its level-2 nodes fit under one
+  root. Growth happens only if the memory cap still leaves at most
+  `max_internal` shards; otherwise shards keep the memory-bounded target, since
+  larger units without removing a level buy nothing. With default capacities,
+  `10^9` rows build 3 levels with `>= ~4 GiB` worker memory instead of 4 levels
+  from `131,072`-row shards, while trees above `~3.2 x 10^9` rows need 4 levels
   regardless:
   - *Heavy Tree Keys* split across `k >= 2` coarse centers in serving routing
     space under [`VectorKernel::clustering_metric`](../../src/search/numeric.rs)
