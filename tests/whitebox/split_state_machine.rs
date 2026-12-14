@@ -2989,3 +2989,161 @@ async fn completion_fails_closed_when_an_under_count_leaves_a_live_entry() {
     ));
     runtime.shutdown().await.expect("shutdown");
 }
+
+/// A leaf whose `parent_hint` names a retired parent in a tree of depth >= 3
+/// splits through `split::advance`: the start step's cached-descent candidates
+/// find its parent, so it probes `ChildEntry(p, leaf)` for at most the bounded
+/// candidate set rather than every level-2 partition.
+///
+/// The tree is grown deterministically: every record lands in the initial
+/// root leaf, then manual maintenance drives the deterministic candidate order
+/// to quiescence.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stale_hint_leaf_split_resolves_its_parent_through_candidates() {
+    const RECORDS: u16 = 400;
+    let backend = backend();
+    let (runtime, index, manifest, key) = open_index(&backend, config(2, 4)).await;
+    let mut records = Vec::new();
+    for n in 0..RECORDS {
+        let id = [b'r', (n >> 8) as u8, n as u8];
+        let x = f32::from(n);
+        index.insert(record(&id, x, 1)).await.expect("insert");
+        records.push((Bytes::copy_from_slice(&id), x));
+    }
+    settle_by_hand(&backend, &manifest).await;
+    let tree_id = tree_id_of(&backend, &manifest, &key).await;
+
+    // Overfill one leaf: the three equal far-right records route together.
+    for n in 0..3_u8 {
+        let id = [b'x', n];
+        index.insert(record(&id, 1_000.0, 1)).await.expect("insert");
+        records.push((Bytes::copy_from_slice(&id), 1_000.0));
+    }
+
+    let mut level2 = Vec::new();
+    let mut leaf = None;
+    for partition in all_partitions(&backend, &manifest, &key).await {
+        let header = header_of(&backend, &manifest, &key, partition)
+            .await
+            .expect("header");
+        match header.level() {
+            2 => level2.push(partition),
+            1 if header.entry_count() > 4 => leaf = Some((partition, header)),
+            _ => {}
+        }
+    }
+    let (leaf, leaf_header) = leaf.expect("an overfilled leaf");
+    let root = root_of(&backend, &manifest, &key).await;
+    let root_level = header_of(&backend, &manifest, &key, root)
+        .await
+        .expect("root")
+        .level();
+    assert!(root_level >= 3, "tree depth {root_level}");
+    assert!(
+        level2.len() > 17,
+        "the level walk must be wider than the candidates: {}",
+        level2.len()
+    );
+    let mut parent = None;
+    for &p in &level2 {
+        if scan_child_entries(&backend, &manifest, &key, p)
+            .await
+            .iter()
+            .any(|(child, _)| *child == leaf)
+        {
+            parent = Some(p);
+        }
+    }
+    let parent = parent.expect("the leaf's parent");
+
+    // Point the leaf's advisory hint at a retired parent (structure only).
+    let stale = pk(999_999);
+    let mut txn = write_txn(&backend, &manifest).await;
+    let header_only: Vec<_> = topology::header_entries(
+        manifest.logical_index_id(),
+        tree_id,
+        leaf,
+        ktann::storage::values::PartitionHeader::new(
+            1,
+            leaf_header.entry_count(),
+            leaf_header.cache_epoch(),
+            Some(stale),
+            PartitionTransition::Ready,
+        )
+        .expect("header"),
+    )
+    .into_iter()
+    .filter(|(key, _)| matches!(key, LogicalKey::Header { .. }))
+    .collect();
+    put_entries(&mut txn, [header_only]).await;
+    txn.commit().await.expect("commit stale hint");
+
+    backend.record_point_reads();
+    let outcome = split::advance(&backend, &manifest, tree_id, leaf, &retry())
+        .await
+        .expect("advance");
+    let reads = backend.take_point_reads();
+    // A quiet leaf of at most seven entries fits one transaction, so the
+    // split completes atomically under the resolved parent.
+    assert!(
+        matches!(outcome, Advance::Completed { parent: Some(p), .. } if p == parent),
+        "{outcome:?}"
+    );
+    let probed: Vec<PartitionKey> = level2
+        .iter()
+        .copied()
+        .filter(|&p| {
+            let encoded = keys::child_entry_key(manifest.logical_index_id(), tree_id, p, leaf);
+            reads.iter().any(|read| read.as_ref() == encoded.as_slice())
+        })
+        .collect();
+    assert!(probed.contains(&parent), "{probed:?}");
+    assert!(
+        probed.len() <= 16,
+        "probed {} of {}",
+        probed.len(),
+        level2.len()
+    );
+
+    assert_exact_membership(&backend, &manifest, &key, &records).await;
+    runtime.shutdown().await.expect("shutdown");
+}
+
+/// Drives manual Structure Maintenance in the shared deterministic candidate
+/// order until no actionable split or merge remains.
+async fn settle_by_hand(backend: &MemoryBackend, manifest: &IndexManifest) {
+    use crate::support::topology_probe::{Work, collect_candidates};
+    use ktann::maintenance::merge;
+
+    let mut declined = std::collections::BTreeSet::new();
+    for _ in 0..10_000_u32 {
+        let listing = crate::support::audit::list_partitions(backend, manifest.logical_index_id())
+            .await
+            .expect("listing");
+        let Some((tree_key, partition, work)) = collect_candidates(&listing, manifest.config())
+            .into_iter()
+            .find(|(tree_key, partition, _)| !declined.contains(&(tree_key.clone(), *partition)))
+        else {
+            return;
+        };
+        let tree_id = tree_id_of(backend, manifest, &tree_key).await;
+        let progressed = match work {
+            Work::Split => !matches!(
+                split::advance(backend, manifest, tree_id, partition, &retry())
+                    .await
+                    .expect("split advance"),
+                Advance::Idle
+            ),
+            Work::Merge => !matches!(
+                merge::advance(backend, manifest, tree_id, partition, &retry())
+                    .await
+                    .expect("merge advance"),
+                merge::Advance::Idle | merge::Advance::Stalled
+            ),
+        };
+        if !progressed {
+            declined.insert((tree_key, partition));
+        }
+    }
+    panic!("manual maintenance did not settle");
+}

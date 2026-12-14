@@ -68,7 +68,7 @@ fn parse_raw_child_key(
 }
 
 /// One resolved incoming edge: `(parent, parent_header, ChildEntry(parent, child))`.
-type IncomingEdge = (PartitionKey, PartitionHeader, ChildEntry);
+pub(super) type IncomingEdge = (PartitionKey, PartitionHeader, ChildEntry);
 
 /// Probes `(Header(p), ChildEntry(p, child))` for every candidate `p` in one
 /// batched read, returning the first live edge in input order.
@@ -304,7 +304,8 @@ pub(super) async fn resolve_and_lock_parent<T: WriteTxn>(
 }
 
 /// Locks `source`'s unique incoming Child Entry and one same-level `Ready`
-/// witness peer, returning the resolved parent and the witness if any exists.
+/// witness peer, returning the resolved incoming edge and the witness if any
+/// exists.
 ///
 /// The incoming edge is resolved like [`resolve_parent`] (advisory hint plus
 /// `candidates` in one batched read, root-down fallback only on a miss) and
@@ -323,13 +324,14 @@ pub(super) async fn lock_incoming_edge_and_ready_witness<T: WriteTxn>(
     source: PartitionKey,
     source_header: PartitionHeader,
     candidates: &[PartitionKey],
-) -> Result<(PartitionKey, Option<PartitionKey>)> {
+) -> Result<(IncomingEdge, Option<PartitionKey>)> {
     let manifest = txn.require_manifest()?;
     let index = manifest.logical_index_id();
     let level = source_header.level();
     let parent_level = level.checked_add(1).ok_or_else(corrupt)?;
-    let (parent, _, _) =
+    let incoming =
         resolve_parent(txn, manifest, tree_id, source, source_header, candidates).await?;
+    let parent = incoming.0;
     txn.protect(&[LogicalKey::ChildEntry {
         index,
         tree_id,
@@ -374,7 +376,7 @@ pub(super) async fn lock_incoming_edge_and_ready_witness<T: WriteTxn>(
             partition: witness,
         }])?;
     }
-    Ok((parent, witness))
+    Ok((incoming, witness))
 }
 
 /// What a selected same-level peer receives, which decides the peers that
