@@ -162,6 +162,33 @@ impl LeafColumn {
     }
 }
 
+/// Upper bound on the decoded [`LeafColumns`] heap bytes per FastScan block
+/// slot of a leaf with `leaf_schemas` fields, excluding `String` value bytes.
+///
+/// Each column holds a fixed width per entry whatever its value, NULL
+/// included: 1 byte for `Bool`, 8 for `I64` and `F64`, and a 4-byte offset for
+/// `String`. Its per-leaf overhead (the column header, a `String`'s end
+/// offset, and a null bitmap of one bit per entry rounded up to a whole `u64`
+/// word) adds at most `(header + 4 + 8) / BLOCK + 1 / 8` bytes per slot, since
+/// a non-empty leaf pads to at least one block.
+pub(crate) fn column_slot_bytes(leaf_schemas: &[FieldSchema]) -> usize {
+    const BLOCK: usize = crate::search::rabitq::BLOCK;
+    const OVERHEAD: usize =
+        (size_of::<LeafColumn>() + size_of::<u32>() + size_of::<u64>() + BLOCK / 8).div_ceil(BLOCK);
+    leaf_schemas
+        .iter()
+        .map(|field| {
+            let width = match field.data_type() {
+                DataType::Bool => size_of::<bool>(),
+                DataType::I64 => size_of::<i64>(),
+                DataType::F64 => size_of::<f64>(),
+                DataType::String => size_of::<u32>(),
+            };
+            width + OVERHEAD
+        })
+        .sum()
+}
+
 /// Typed columnar non-Tree-Key fields of one decoded Leaf Partition.
 ///
 /// Consumes zero heap bytes when the Logical Index has no non-Tree-Key fields.
@@ -420,19 +447,21 @@ impl LeafBody {
             .saturating_add(self.columns.heap_bytes())
     }
 
-    /// [`entry_heap_bytes`](Self::entry_heap_bytes) per FastScan block slot,
-    /// rounded up, or `None` for an empty body. Codes and factors fill whole
-    /// blocks, so the padded slot count times this covers the entry heap bytes
-    /// exactly once.
+    /// Per-entry bytes sizing a leaf body estimated as its entry count padded
+    /// to whole FastScan blocks times this figure, or `None` for an empty body:
+    /// the code and factor heap (which fills whole blocks) per padded slot plus
+    /// the rest of [`entry_heap_bytes`](Self::entry_heap_bytes) (Record IDs and
+    /// columns) per actual entry, each rounded up. The estimate thus covers
+    /// this body's entry heap bytes, counting block padding once.
     #[must_use]
     pub(crate) fn entry_slot_bytes(&self) -> Option<u64> {
-        let slots = self
-            .codes
-            .block_count()
-            .checked_mul(crate::search::rabitq::BLOCK)
-            .and_then(|slots| u64::try_from(slots).ok())
-            .filter(|&slots| slots > 0)?;
-        Some(self.entry_heap_bytes().div_ceil(slots))
+        let len = u64::try_from(self.len()).ok().filter(|&len| len > 0)?;
+        let slots = u64::try_from(self.codes.block_count())
+            .ok()?
+            .checked_mul(crate::search::rabitq::BLOCK as u64)?;
+        let code_heap = self.codes.heap_bytes() as u64;
+        let rest = self.entry_heap_bytes().saturating_sub(code_heap);
+        Some(rest.div_ceil(len).saturating_add(code_heap.div_ceil(slots)))
     }
 
     /// Exact accounted heap bytes owned by this SoA leaf body.

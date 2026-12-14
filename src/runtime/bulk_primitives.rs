@@ -256,7 +256,7 @@ fn decode_record_locations(
         }
     }
     let expected = map.bucket_ids().get(bucket as usize).copied();
-    if expected != Some(locations.locs.len() as u64) || locations.is_empty() {
+    if expected != Some(locations.len() as u64) || locations.is_empty() {
         return Err(invalid());
     }
     Ok(locations)

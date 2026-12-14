@@ -44,7 +44,10 @@ fn index() -> LogicalIndexId {
 
 /// Looks up one body through the production batch path.
 fn lookup(cache: &PartitionCache, key: CacheKeyRef<'_>, epoch: u64) -> Option<Arc<CachedBody>> {
-    cache.lookup_batch(1, |_| (key, epoch)).pop().flatten()
+    cache
+        .lookup_batch(1, |_| (key, epoch))
+        .pop()
+        .and_then(|lookup| lookup.body)
 }
 
 fn manifest() -> IndexManifest {
@@ -328,7 +331,7 @@ fn batched_lookup_and_install_preserve_order_and_metrics() {
     let snapshotter = recorder.snapshotter();
     let requests = [
         (k1.as_ref(), 5), // hit
-        (k1.as_ref(), 6), // stale leaf miss: not returned
+        (k1.as_ref(), 6), // stale leaf miss: only its per-entry bytes returned
         (k2.as_ref(), 1), // miss
         (k3.as_ref(), 7), // internal hit
         (k3.as_ref(), 8), // stale internal miss: returned for catch-up
@@ -337,12 +340,27 @@ fn batched_lookup_and_install_preserve_order_and_metrics() {
     let results = metrics::with_local_recorder(&recorder, || {
         cache.lookup_batch(requests.len(), |i| requests[i])
     });
-    assert!(results[0].is_some());
-    assert!(results[1].is_none());
-    assert!(results[2].is_none());
-    assert_eq!(results[3].as_ref().map(|body| body.epoch()), Some(7));
-    assert_eq!(results[4].as_ref().map(|body| body.epoch()), Some(7));
-    assert!(results[5].is_none());
+    let epochs: Vec<_> = results
+        .iter()
+        .map(|lookup| lookup.body.as_ref().map(|body| body.epoch()))
+        .collect();
+    assert_eq!(epochs, [Some(5), None, None, Some(7), Some(7), None]);
+    // One entry fills one 16-slot FastScan block.
+    let leaf = cached_leaf_body(5, &[b"a"]);
+    let BodyEntries::Leaf { body } = leaf.entries() else {
+        unreachable!("a leaf body");
+    };
+    let codes = body.codes().heap_bytes() as u64;
+    let slot_bytes = body.entry_heap_bytes() - codes + codes.div_ceil(16);
+    assert_eq!(body.entry_slot_bytes(), Some(slot_bytes));
+    let stale_bytes: Vec<_> = results
+        .iter()
+        .map(|lookup| lookup.stale_leaf_entry_bytes)
+        .collect();
+    assert_eq!(
+        stale_bytes,
+        [None, Some(slot_bytes), None, None, None, None]
+    );
     assert_eq!(cache.len(), 2);
     cache.assert_invariants();
 
@@ -430,7 +448,7 @@ fn epoch_validation_kind_isolation_and_zero_capacity() {
         disabled
             .lookup_batch(1, |_| (leaf.as_ref(), 1))
             .pop()
-            .flatten()
+            .and_then(|lookup| lookup.body)
             .is_none()
     );
     assert_eq!(disabled.len(), 0);
@@ -1302,7 +1320,7 @@ fn one_hit_record_churn_preserves_leaves_avoids_write_locks_and_bounds_metadata(
 }
 
 #[test]
-fn probe_leaf_batch_reports_resident_sizes_without_metrics_or_cross_tier_leakage() {
+fn probe_leaf_batch_reports_residency_without_metrics_or_cross_tier_leakage() {
     let tree = tree_id();
     let cache = PartitionCache::new(1 << 20);
     let vec_data: Arc<[f32]> = Arc::from([1.0_f32; 8]);
@@ -1321,14 +1339,7 @@ fn probe_leaf_batch_reports_resident_sizes_without_metrics_or_cross_tier_leakage
             &[(tree, pk(1)), (tree, pk(2)), (tree, pk(3)), (tree, pk(4))],
         )
     });
-    // One entry fills one 16-slot FastScan block.
-    let leaf = cached_leaf_body(5, &[b"a"]);
-    let BodyEntries::Leaf { body } = leaf.entries() else {
-        unreachable!("a leaf body");
-    };
-    let slot_bytes = body.entry_heap_bytes().div_ceil(16);
-    assert_eq!(body.entry_slot_bytes(), Some(slot_bytes));
-    assert_eq!(present, vec![Some(Some(slot_bytes)), None, None, None]);
+    assert_eq!(present, vec![true, false, false, false]);
     assert_eq!(
         counter_sum(&snapshot_counters(&snapshotter), "ktann.cache.lookup", &[]),
         0,
@@ -1338,7 +1349,7 @@ fn probe_leaf_batch_reports_resident_sizes_without_metrics_or_cross_tier_leakage
     let disabled = PartitionCache::new(0);
     assert_eq!(
         disabled.probe_leaf_batch(index(), &[(tree, pk(1)), (tree, pk(2))]),
-        vec![None, None]
+        vec![false, false]
     );
     cache.assert_invariants();
 }
@@ -1528,7 +1539,7 @@ async fn near_full_leaves_of_common_shapes_load_in_one_wave_round() {
         let code = ValidatedRaBitQ::encode_origin(&vector)
             .map(ValidatedRaBitQ::into_bytes)
             .expect("code");
-        let estimate = super::LeafSizeObserver::default().leaf_body_bytes(512, dimension, None);
+        let estimate = super::leaf_body_estimate(&manifest, 512, 0);
         // Legs one wave admits: at most `BODY_PREFETCH_BATCH`, and as many
         // estimated full leaves as fit the cap.
         let legs = (cap / estimate).min(super::BODY_PREFETCH_BATCH);
@@ -1618,13 +1629,118 @@ async fn tiny_wave_caps_page_whole_blocks_of_leaf_entries() {
         "{} rounds",
         raw.scans
     );
-    let floor = super::LeafSizeObserver::default().leaf_body_bytes(block, dimension, None)
-        - (2 * dimension + 64);
+    let floor = super::leaf_body_estimate(&manifest, block, 0) - (2 * dimension + 64);
     assert!(
         raw.batch_scan_bytes
             .iter()
             .all(|&bytes| bytes <= floor + max_item)
     );
+}
+
+/// Raw 128D leaf bodies of `counts` entries each, with 16-byte Record IDs and
+/// 15 all-NULL `I64`/`F64` fields, loaded and decoded; returns the decoded
+/// bodies and each body's raw bytes per Leaf Entry.
+async fn all_null_numeric_leaves(
+    manifest: &IndexManifest,
+    counts: &[u32],
+) -> (Vec<Arc<CachedBody>>, Vec<u64>) {
+    let dimension = manifest.config().dimension();
+    let vector: Vec<f32> = (0..dimension).map(|d| (d % 5) as f32 - 2.0).collect();
+    let code = ValidatedRaBitQ::encode_origin(&vector)
+        .map(ValidatedRaBitQ::into_bytes)
+        .expect("code");
+    let mut data = BTreeMap::new();
+    let mut raw_per_entry = Vec::new();
+    for (i, &count) in counts.iter().enumerate() {
+        let partition = i as u64 + 1;
+        let (key, value) = center_item(manifest, partition);
+        data.insert(key, value);
+        let mut raw = 0;
+        for row in 0..count {
+            let mut id = vec![b'r'; 16];
+            id[..4].copy_from_slice(&row.to_be_bytes());
+            let key = keys::leaf_entry_key(index(), tree_id(), pk(partition), &Bytes::from(id))
+                .expect("leaf entry key");
+            let entry = LeafEntry::new(vec![Value::Null; 15], code.clone());
+            let value = encode(manifest, &PersistentValue::LeafEntry(entry));
+            raw += (key.len() + value.len()) as u64;
+            data.insert(key, value);
+        }
+        raw_per_entry.push(raw.div_ceil(u64::from(count)));
+    }
+    let mut txn = ReadLogicalTxn::for_index(mock_txn(data), manifest);
+    let bodies = load_bodies_lockstep(
+        &mut txn,
+        manifest,
+        leaf_scans(manifest, counts, 3),
+        None,
+        BODY_SCAN_LIMITS,
+        usize::MAX,
+        &|| Ok(()),
+    )
+    .await
+    .expect("all-NULL leaf load");
+    (bodies, raw_per_entry)
+}
+
+/// NULL numeric fields take one raw byte but eight decoded bytes plus a null
+/// bit, so the static per-entry allowance counts each non-Tree-Key field's
+/// decoded fixed width: a leaf estimated from its raw first-page evidence
+/// still covers its decoded entries. A decoded body's own per-entry figure
+/// counts its variable bytes per actual entry, so a 17-entry body (padded to
+/// 32 slots) sizes a full 32-entry body of the same entries.
+#[tokio::test]
+async fn leaf_estimates_cover_decoded_null_columns_and_partial_blocks() {
+    let dimension = 128;
+    let mut fields = vec![FieldSchema::new("k", DataType::I64).expect("field")];
+    for i in 0..15 {
+        let data_type = if i % 2 == 0 {
+            DataType::I64
+        } else {
+            DataType::F64
+        };
+        fields.push(
+            FieldSchema::new(format!("f{i}"), data_type)
+                .expect("field")
+                .nullable(),
+        );
+    }
+    let config = IndexConfig::new(dimension, Metric::L2)
+        .and_then(|config| config.with_fields(fields))
+        .and_then(|config| config.with_tree_key_fields(vec![FieldId(0)]))
+        .expect("config");
+    let manifest = test_manifest(7, config, [7; 32]);
+    let (bodies, raw_per_entry) = all_null_numeric_leaves(&manifest, &[17, 32]).await;
+    let center = 2 * dimension + 64;
+    let entry_heap = |body: &CachedBody| -> (u64, Option<u64>, u64) {
+        let BodyEntries::Leaf { body } = body.entries() else {
+            unreachable!("a leaf body");
+        };
+        (
+            body.entry_heap_bytes(),
+            body.entry_slot_bytes(),
+            body.codes().heap_bytes() as u64,
+        )
+    };
+    let (heap_17, slot_17, codes_17) = entry_heap(&bodies[0]);
+    let (heap_32, _, _) = entry_heap(&bodies[1]);
+    for (count, heap, raw) in [
+        (17, heap_17, raw_per_entry[0]),
+        (32, heap_32, raw_per_entry[1]),
+    ] {
+        let estimate = (super::leaf_body_estimate(&manifest, count, raw) - center) as u64;
+        assert!(
+            raw < heap / count as u64,
+            "raw {raw} must undercount decoded bytes"
+        );
+        assert!(estimate >= heap, "{count} entries: {estimate} < {heap}");
+    }
+    assert_eq!(
+        slot_17,
+        Some((heap_17 - codes_17).div_ceil(17) + codes_17.div_ceil(32))
+    );
+    let own = super::leaf_body_estimate(&manifest, 32, slot_17.unwrap()) - center;
+    assert!(own as u64 >= heap_32, "{own} < {heap_32}");
 }
 
 /// A cold 768D `InternalBody` exceeding both 2 MiB wire bytes and 2,048 items

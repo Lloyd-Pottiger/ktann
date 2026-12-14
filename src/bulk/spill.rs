@@ -871,9 +871,9 @@ impl SpillBatch {
     }
 
     /// Indexes spilled canonical source records for `partition` by Record ID without loading
-    /// record bodies into memory, rejects duplicate Record IDs with `RecordAlreadyExists`,
-    /// and yields raw source frames in strict ascending Record-ID order while unlinking files
-    /// on drop.
+    /// record bodies into memory and yields raw source frames in ascending Record-ID order
+    /// while unlinking files on drop. A repeated Record ID is left to `EmitRecords`' lockstep
+    /// join against the bucket's strictly ascending locations.
     fn open_sorted_records(
         &self,
         partition: u32,
@@ -919,14 +919,11 @@ impl SpillBatch {
             reader.files.push(tracked);
         }
         reader.entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-        if reader.entries.windows(2).any(|w| w[0].0 == w[1].0) {
-            return Err(Error::new(ErrorKind::RecordAlreadyExists));
-        }
         Ok(reader)
     }
 }
 
-/// Streams spilled source records for one Record-ID bucket in strictly ascending ID order
+/// Streams spilled source records for one Record-ID bucket in ascending ID order
 /// with bounded memory (`O(batch)` body bytes) and unlinks the bucket's spill files on drop.
 pub(crate) struct SortedSpillRecords {
     paths: Vec<PathBuf>,
@@ -1215,9 +1212,9 @@ impl ShuffleStore {
     ) -> Result<()> {
         match &self.backend {
             ShuffleBackend::InMemory { loc_buckets, .. } => {
-                for (b, list) in by_bucket.into_iter().enumerate() {
+                for (b, mut list) in by_bucket.into_iter().enumerate() {
                     if !list.is_empty() {
-                        lock_mutex(loc_buckets.get(b).ok_or_else(corrupt)?).merge(list)?;
+                        lock_mutex(loc_buckets.get(b).ok_or_else(corrupt)?).append(&mut list);
                     }
                 }
                 Ok(())
@@ -1527,10 +1524,10 @@ impl RecordShuffleBatch {
     ) -> Result<()> {
         match (&self.0, &store.backend) {
             (RecordShuffleBatchKind::InMemory(_), ShuffleBackend::InMemory { loc_buckets, .. }) => {
-                let taken = std::mem::take(&mut *lock_mutex(
+                out.append(&mut lock_mutex(
                     loc_buckets.get(bucket as usize).ok_or_else(corrupt)?,
                 ));
-                out.merge(taken)
+                Ok(())
             }
             (RecordShuffleBatchKind::Spilled(_, loc), ShuffleBackend::Spilled { quota, .. }) => loc
                 .consume_frames(bucket, quota, check, |raw| {
@@ -1551,9 +1548,6 @@ impl RecordShuffleBatch {
                 let mut guard = lock_mutex(rec_buckets);
                 let mut recs = std::mem::take(guard.get_mut(bucket as usize).ok_or_else(corrupt)?);
                 recs.sort_unstable_by(|a, b| a.id().cmp(b.id()));
-                if recs.windows(2).any(|w| w[0].id() == w[1].id()) {
-                    return Err(Error::new(ErrorKind::RecordAlreadyExists));
-                }
                 Ok(BucketRecords::InMemory(recs))
             }
             (RecordShuffleBatchKind::Spilled(rec, _), ShuffleBackend::Spilled { quota, .. }) => {
@@ -1738,7 +1732,7 @@ mod tests {
     }
 
     #[test]
-    fn sorted_spill_records_yield_ascending_ids_reject_duplicates_and_release_quota() {
+    fn sorted_spill_records_yield_ascending_ids_and_release_quota() {
         let ok = || Ok(());
         let cfg = IndexConfig::new(2, Metric::L2).unwrap();
         let dir = tempfile::tempdir().unwrap();
@@ -1759,12 +1753,6 @@ mod tests {
                 .unwrap();
             let encoded = source::encode(&cfg, &mut rec).unwrap();
             shuffle.append(1, &encoded, &ok).unwrap();
-        }
-        // Bucket 2 gets a duplicate Record ID.
-        for _ in 0..2 {
-            let mut rec = Record::new(Bytes::from_static(b"dup"), vec![1.0, 2.0], vec![]).unwrap();
-            let encoded = source::encode(&cfg, &mut rec).unwrap();
-            shuffle.append(2, &encoded, &ok).unwrap();
         }
 
         let mut iter = shuffle.into_batches(None, &ok).unwrap();
@@ -1787,14 +1775,6 @@ mod tests {
                 ]
             );
         }
-        assert_eq!(
-            batch
-                .open_sorted_records(2, Arc::clone(&quota), &ok)
-                .err()
-                .unwrap()
-                .kind(),
-            ErrorKind::RecordAlreadyExists
-        );
         assert_eq!(quota.live(), 0);
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
     }

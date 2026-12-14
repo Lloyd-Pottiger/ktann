@@ -25,7 +25,7 @@ use crate::bulk::sharded::{
     BucketLocations, InternalNodePlan, LeafAssignment, ShardRows, UpperTreeParams,
     build_shard_leaves_with_parallelism, encode_leaf_slice, encode_upper_tree_nodes,
     plan_self_contained_tree, plan_shard_level2, plan_tree_top, shard_locations_by_bucket,
-    tree_key_digest_128, verify_bucket_locations,
+    verify_bucket_locations,
 };
 use crate::bulk::spill::SortedSpillRecords;
 use crate::bulk::stage::{
@@ -287,9 +287,9 @@ impl<B: Backend> ChunkCommitPipeline<B> {
     /// Drains every lane once the producers finished with `body`, first stopping the lanes
     /// when `body` failed, and returns the first failure, preferring the lane error when a
     /// lane had already failed before `body` finished (`body` may then hold the stand-in
-    /// error that stopped it or a failure of its own), otherwise `body`'s error. On success it waits for the
-    /// backend to make every chunk durable ([`Backend::sync_commits`]), since chunk
-    /// commits may be acknowledged earlier.
+    /// error that stopped it or a failure of its own), otherwise `body`'s error. On
+    /// success it waits for the backend to make every chunk durable
+    /// ([`Backend::sync_commits`]), since chunk commits may be acknowledged earlier.
     pub(crate) async fn finish<T>(mut self, body: Result<T>) -> Result<T> {
         let lane_failed_first = self.failed.load(Ordering::Acquire);
         if body.is_err() {
@@ -922,13 +922,15 @@ pub(crate) enum SortedRecordSource<'a> {
 /// `locs` before sending any KV, then streams `VectorRecord`, `OpaquePayload`, and
 /// `RecordLocation` in strictly ascending Record-ID order under `memory_share`.
 ///
-/// Records that disagree with `locs` (a missing, extra, or reordered Record ID, another
-/// Tree Key, or a vector, leaf field, or payload whose record fingerprint differs from the
+/// Records that disagree with `locs` (a missing, extra, repeated, or reordered Record ID,
+/// or a Tree Key, vector, leaf field, or payload whose record fingerprint differs from the
 /// routed row's) mean the caller's source changed since Scatter and fail before that
-/// record's KVs are sent, with `InvalidArgument` in both record forms; spilled frames are a
-/// copy of that source, so only undecodable spill bytes are `Corruption`. Because every
-/// record KV is a blind put, the fingerprint's payload coverage is what keeps an earlier
-/// failed attempt from leaving an `OpaquePayload` a later attempt does not write. Like [`run_unit_body`], `check` also
+/// record's KVs are sent, with `InvalidArgument` in both record forms; spilled frames are
+/// a copy of that source, so only undecodable spill bytes are `Corruption`. The joined
+/// locations are strictly ascending, so matching each record's ID in lockstep also proves
+/// the stream strictly ascending. Because every record KV is a blind put, the
+/// fingerprint's payload coverage is what keeps an earlier failed attempt from leaving an
+/// `OpaquePayload` a later attempt does not write. Like [`run_unit_body`], `check` also
 /// fails once a commit lane of `sender` failed.
 #[expect(
     clippy::too_many_arguments,
@@ -940,7 +942,7 @@ pub(crate) fn emit_records_body(
     bucket: u32,
     hard_limits: HardLimits,
     memory_share: usize,
-    locations: BucketLocations,
+    mut locs: BucketLocations,
     mut records: SortedRecordSource<'_>,
     sender: &ChunkCommitSender,
     check: Check<'_>,
@@ -949,10 +951,6 @@ pub(crate) fn emit_records_body(
         check()?;
         sender.ensure_open()
     };
-    let BucketLocations {
-        tree_digests,
-        mut locs,
-    } = locations;
     // Global Record-ID uniqueness is verified per bucket before any of its KVs is sent.
     verify_bucket_locations(bucket, map, &mut locs)?;
     if let SortedRecordSource::Spilled(ref spilled) = records
@@ -970,55 +968,36 @@ pub(crate) fn emit_records_body(
     let dimension = manifest.config().dimension();
     let mut batch: Vec<RecordGroupEntry> = Vec::new();
     let mut batch_bytes = 0_usize;
-    let mut prev_id: Option<Bytes> = None;
 
     for (idx, (expected_id, tree_id, leaf, expected_fp)) in locs.into_iter().enumerate() {
         if idx.is_multiple_of(256) {
             check()?;
         }
-        let expected_tk_digest = *tree_digests.get(&tree_id).ok_or_else(corrupt)?;
-        let (fields_bytes, record_bytes, payload_bytes) = match &mut records {
+        let (tree_key, fields_bytes, record_bytes, payload_bytes) = match &mut records {
             SortedRecordSource::Records(iter) => {
                 let mut rec = iter.next().ok_or_else(Error::invalid_argument)??;
-                if let Some(prev) = &prev_id {
-                    match rec.id().cmp(prev) {
-                        std::cmp::Ordering::Equal => {
-                            return Err(Error::new(ErrorKind::RecordAlreadyExists));
-                        }
-                        std::cmp::Ordering::Less => return Err(Error::invalid_argument()),
-                        std::cmp::Ordering::Greater => {}
-                    }
-                }
                 if rec.id() != &expected_id {
                     return Err(Error::invalid_argument());
                 }
-                let (actual_tk, fields_bytes, record_bytes, payload_bytes) =
-                    source::encode_serving_parts(manifest, &mut rec)?;
-                if tree_key_digest_128(&actual_tk) != expected_tk_digest {
-                    return Err(Error::invalid_argument());
-                }
-                prev_id = Some(expected_id.clone());
-                (fields_bytes, record_bytes, payload_bytes)
+                source::encode_serving_parts(manifest, &mut rec)?
             }
             SortedRecordSource::Spilled(spilled) => {
                 let (actual_id, raw) = spilled.next_frame()?.ok_or_else(corrupt)?;
                 if actual_id != expected_id {
                     return Err(Error::invalid_argument());
                 }
-                let (decoded_id, actual_tk, fields_bytes, record_bytes, payload_bytes) =
+                let (decoded_id, tree_key, fields_bytes, record_bytes, payload_bytes) =
                     source::split_serving_bytes(manifest, raw)?;
                 if decoded_id != actual_id {
                     return Err(corrupt());
                 }
-                if tree_key_digest_128(&actual_tk) != expected_tk_digest {
-                    return Err(Error::invalid_argument());
-                }
-                (fields_bytes, record_bytes, payload_bytes)
+                (tree_key, fields_bytes, record_bytes, payload_bytes)
             }
         };
 
         if source::serving_record_fingerprint(
             dimension,
+            &tree_key,
             &record_bytes,
             &fields_bytes,
             payload_bytes.as_deref(),

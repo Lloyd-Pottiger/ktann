@@ -604,8 +604,9 @@ impl<B: Backend> BulkBuildJob<B> {
     ///
     /// `records` must carry their payloads: each routed row fingerprints its record's
     /// payload presence and bytes, and [`emit_records`](Self::emit_records) must later
-    /// receive identical records, so stripping payloads here fails every `EmitRecords`
-    /// with `InvalidArgument`.
+    /// receive identical records, so stripping payloads here fails, with
+    /// `InvalidArgument`, every `EmitRecords` unit whose bucket holds a record with a
+    /// payload.
     pub async fn scatter_records<I>(
         &self,
         plan: &BuildPlan,
@@ -736,11 +737,11 @@ impl<B: Backend> BulkBuildJob<B> {
     /// # Errors
     ///
     /// - `RecordAlreadyExists`: a Record ID that Scatter already saw more than once fails
-    ///   before any bucket KV is committed; a duplicate only in `records` fails when the
-    ///   stream reaches it.
+    ///   before any bucket KV is committed.
     /// - `InvalidArgument`: a record that disagrees with its location (another Record ID,
     ///   order, Tree Key, vector, leaf field, or payload presence or bytes than Scatter
-    ///   saw, or a missing or extra record) fails before that record's KVs are sent.
+    ///   saw, or a missing, extra, or repeated record) fails before that record's KVs are
+    ///   sent.
     ///
     /// Earlier chunks of the unit may already be committed when a stream error surfaces;
     /// they are a subset of the unit's output, so re-running the unit in the same epoch

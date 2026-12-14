@@ -12,8 +12,7 @@
 //!   forward rare recovery signals to [`scanner::ScannerControl`].
 //! - [`scanner`]: one dedicated single-owner `HintScanner` task that owns
 //!   wraparound `MaintenanceHint` ring scans, confirmation/backoff/periodic
-//!   timers, per-tree stall recovery, and private clock-free remote-progress
-//!   observations.
+//!   timers, and private clock-free remote-progress observations.
 //!
 //! Lock ordering: `queue` and `control` mutexes are strictly disjoint and never
 //! held simultaneously. The split and merge state machines live in
@@ -250,7 +249,8 @@ impl FixupQueue {
     /// snapshot may predate that offer). Any offer of the running key sets that
     /// mark, including admissions from scans run for commits, deferral wakeups,
     /// error backoff, or saturation; a stalled key reruns once per such offer
-    /// and otherwise stays under `HintScanner`'s stall parking. A retired turn
+    /// and otherwise stays parked, out of the queue with its hint still marked,
+    /// until a scan re-admits it. A retired turn
     /// never does, so jittered error backoff governs its retry;
     /// [`Self::finish`] then clears its rerun mark.
     fn requeue_after(&mut self, key: &FixupKey, execution: Option<FixupExecution>) -> bool {
@@ -315,10 +315,6 @@ pub(crate) struct FixupMaintenance {
     work_available: Notify,
     control: Mutex<ScannerControl>,
     scanner_notify: Notify,
-    /// Global monotonic counter bumped under `control` on every
-    /// `TopologyCompleted` so a racing stalled worker never parks behind a
-    /// completion it missed.
-    topology_epoch: AtomicU64,
     /// Count of externally rediscovered `DrainingSplit` / `Merging` partitions
     /// deferred by `HintScanner`'s clock-free progress probe.
     scanner_deferred: AtomicU64,
@@ -331,7 +327,6 @@ impl FixupMaintenance {
             work_available: Notify::new(),
             control: Mutex::new(ScannerControl::new(capacity, background_hint_sweep)),
             scanner_notify: Notify::new(),
-            topology_epoch: AtomicU64::new(0),
             scanner_deferred: AtomicU64::new(0),
         }
     }

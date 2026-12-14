@@ -16,12 +16,12 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Bound;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use xxhash_rust::xxh3::xxh3_64;
 
-use crate::api::{Error, ErrorKind, LogicalIndexId, RuntimeConfig, TreeId};
+use crate::api::{Error, ErrorKind, LogicalIndexId, RuntimeConfig};
 use crate::observe::{metrics, trace};
 use crate::storage::backend::{Backend, ScanLimits};
 use crate::storage::maintenance_hints::HintedPartitions;
@@ -30,7 +30,7 @@ use crate::storage::{LogicalRange, LogicalScanCursor, maintenance_hints};
 
 use super::super::lifecycle::{backoff_interval, full_jitter, half_jitter, next_jitter_word};
 use super::super::{RuntimeInner, reads};
-use super::worker::{FixupOutcome, WorkerAction, clear_stale_hints};
+use super::worker::{FixupOutcome, clear_stale_hints};
 use super::{
     AdmissionBatch, FixupKey, FixupMaintenance, FixupOffer, HintAdmission, WorkerGuard,
     backlog_delta, lock,
@@ -44,7 +44,6 @@ const HINT_CONFIRMATION_DELAY: Duration = Duration::from_secs(1);
 const HINT_SCAN_PAGE_ITEMS: usize = 64;
 const HINT_SCAN_PAGE_BYTES: usize = 64 * 1024;
 const RESCAN_MAX_BACKOFF: Duration = Duration::from_secs(30);
-const MAX_STALLED_TREES_PER_INDEX: usize = 64;
 
 const fn is_transient_fixup_error(kind: ErrorKind) -> bool {
     matches!(
@@ -70,7 +69,6 @@ pub(super) struct SaturatedRecovery {
 #[derive(Default)]
 pub(super) struct WorkerControlEffect {
     pub(super) wake_scanner: bool,
-    pub(super) reoffer_stalled: bool,
     pub(super) evict_index: bool,
     pub(super) saturated: Option<SaturatedRecovery>,
 }
@@ -124,8 +122,6 @@ struct TrackedIndex {
     scan_need: ScanNeed,
     error_rescan_pending: bool,
     consecutive_error_rescans: u32,
-    stalled_trees: HashSet<TreeId>,
-    stalled_overflow: bool,
     last_touched: u64,
 }
 
@@ -141,17 +137,12 @@ impl TrackedIndex {
             },
             error_rescan_pending: false,
             consecutive_error_rescans: 0,
-            stalled_trees: HashSet::new(),
-            stalled_overflow: false,
             last_touched,
         }
     }
 
     fn is_idle(&self) -> bool {
-        self.ring_scan.is_none()
-            && matches!(self.scan_need, ScanNeed::None)
-            && self.stalled_trees.is_empty()
-            && !self.stalled_overflow
+        self.ring_scan.is_none() && matches!(self.scan_need, ScanNeed::None)
     }
 
     fn is_due(&self, now: Instant) -> bool {
@@ -290,9 +281,10 @@ impl ScannerControl {
     }
 
     /// Re-tracks `manifest`'s index if it was evicted, then schedules its
-    /// confirmation scan. Foreground mutations call this because the hints
-    /// they mark on leaves they never read (delete and move-out sources)
-    /// reach maintenance only through that scan.
+    /// confirmation scan. Foreground mutations and committed maintenance turns
+    /// call this because the hints they mark on partitions they do not offer
+    /// (delete and move-out sources, and stalled merges that a topology
+    /// completion may now unblock) reach maintenance only through that scan.
     pub(super) fn request_confirmation_for(
         &mut self,
         manifest: &Arc<IndexManifest>,
@@ -318,17 +310,11 @@ impl ScannerControl {
 
     /// Applies one worker turn's recovery and confirmation signals in a single
     /// lock acquisition.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "applies worker turn recovery signals in one disjoint control-lock pass"
-    )]
     pub(super) fn apply_worker_outcome(
         &mut self,
         offer: &FixupOffer,
         out: &FixupOutcome,
         saturated: bool,
-        started_epoch: u64,
-        topology_epoch: &AtomicU64,
         config: &RuntimeConfig,
         now: Instant,
     ) -> WorkerControlEffect {
@@ -337,7 +323,7 @@ impl ScannerControl {
             return eff;
         }
         let index = offer.key.index;
-        if matches!(out.action, WorkerAction::Error(ErrorKind::IndexNotFound)) {
+        if out.error == Some(ErrorKind::IndexNotFound) {
             self.unregister_index(index);
             eff.evict_index = true;
             return eff;
@@ -345,10 +331,12 @@ impl ScannerControl {
         // Only a transient failure (re-inserted below) keeps the key exempt
         // from remote-progress deferral.
         self.retry_owned.remove(&offer.key);
-        // Only a turn that may have committed can have left hints elsewhere;
-        // re-scanning after a turn that committed nothing would re-admit a
-        // stalled partition whose hint stays marked, forever.
-        if out.may_have_committed && self.request_confirmation(index, now) {
+        // Only a turn that may have committed can have left hints elsewhere
+        // or unblocked a stalled merge (a topology completion gives same-tree
+        // sources a `Ready` target); the scan re-admits stalled sources, whose
+        // hints stay marked. Re-scanning after a turn that committed nothing
+        // would re-admit a stalled partition forever.
+        if out.may_have_committed && self.request_confirmation_for(&offer.manifest, now) {
             eff.wake_scanner = true;
         }
         if out.made_progress
@@ -359,52 +347,20 @@ impl ScannerControl {
         if saturated && self.record_saturated(&offer.manifest) {
             eff.wake_scanner = true;
         }
-        match out.action {
-            WorkerAction::None => {}
-            WorkerAction::TopologyCompleted => {
-                topology_epoch.fetch_add(1, Ordering::Release);
-                if let Some(entry) = self.tracked_indexes.get_mut(&index)
-                    && (entry.stalled_trees.remove(&offer.key.tree_id)
-                        || std::mem::take(&mut entry.stalled_overflow))
-                {
-                    entry.request_immediate();
-                    eff.wake_scanner = true;
-                }
+        if let Some(kind) = out.error
+            && is_transient_fixup_error(kind)
+        {
+            if self.retry_owned.len() < self.capacity {
+                self.retry_owned.insert(offer.key);
             }
-            WorkerAction::Stalled => {
-                if topology_epoch.load(Ordering::Acquire) != started_epoch {
-                    eff.reoffer_stalled = true;
-                } else {
-                    if !self.tracked_indexes.contains_key(&index) {
-                        self.ensure_tracked(Arc::clone(&offer.manifest), false);
-                    }
-                    if let Some(entry) = self.tracked_indexes.get_mut(&index)
-                        && !entry.stalled_overflow
-                        && !entry.stalled_trees.contains(&offer.key.tree_id)
-                    {
-                        if entry.stalled_trees.len() >= MAX_STALLED_TREES_PER_INDEX {
-                            entry.stalled_trees.clear();
-                            entry.stalled_overflow = true;
-                        } else {
-                            entry.stalled_trees.insert(offer.key.tree_id);
-                        }
-                    }
-                }
+            if !self.tracked_indexes.contains_key(&index) {
+                self.ensure_tracked(Arc::clone(&offer.manifest), false);
             }
-            WorkerAction::Error(kind) if is_transient_fixup_error(kind) => {
-                if self.retry_owned.len() < self.capacity {
-                    self.retry_owned.insert(offer.key);
-                }
-                if !self.tracked_indexes.contains_key(&index) {
-                    self.ensure_tracked(Arc::clone(&offer.manifest), false);
-                }
-                if let Some(entry) = self.tracked_indexes.get_mut(&index) {
-                    let (target, sat) = entry.schedule_transient_error(index, kind, config, now);
-                    eff.wake_scanner |= target.is_some_and(|at| self.needs_wake_for(at));
-                    eff.saturated = sat;
-                }
+            if let Some(entry) = self.tracked_indexes.get_mut(&index) {
+                let (target, sat) = entry.schedule_transient_error(index, kind, config, now);
+                eff.wake_scanner |= target.is_some_and(|at| self.needs_wake_for(at));
+                eff.saturated = sat;
             }
-            WorkerAction::Error(_) => {}
         }
         eff
     }
@@ -904,7 +860,7 @@ fn shuffle_hints<T>(hints: &mut [T]) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::{IndexConfig, Metric, PartitionKey};
+    use crate::api::{IndexConfig, Metric, PartitionKey, TreeId};
     use crate::observe::labels::FixupExecution;
     use crate::storage::test_support::{pk, test_manifest, tid};
     use crate::storage::values::PartitionTransition;
@@ -944,10 +900,10 @@ mod tests {
         )
     }
 
-    fn outcome(action: WorkerAction, made_progress: bool) -> FixupOutcome {
+    fn outcome(error: Option<ErrorKind>, made_progress: bool) -> FixupOutcome {
         FixupOutcome {
             execution: FixupExecution::Settled,
-            action,
+            error,
             followups: Vec::new(),
             made_progress,
             may_have_committed: false,
@@ -961,17 +917,14 @@ mod tests {
             .expect("config");
         let m = manifest(1);
         let mut control = ScannerControl::new(16, None);
-        let epoch = AtomicU64::new(0);
         let now = Instant::now();
         control.register_index(Arc::clone(&m), false, now);
 
         for w in 0..8_u64 {
             let eff = control.apply_worker_outcome(
                 &offer(&m, 1, w + 1),
-                &outcome(WorkerAction::Error(ErrorKind::Backend), false),
+                &outcome(Some(ErrorKind::Backend), false),
                 false,
-                0,
-                &epoch,
                 &config,
                 now,
             );
@@ -989,10 +942,8 @@ mod tests {
             assert_eq!(idx, m.logical_index_id());
             let eff = control.apply_worker_outcome(
                 &offer(&m, 1, 1),
-                &outcome(WorkerAction::Error(ErrorKind::Backend), false),
+                &outcome(Some(ErrorKind::Backend), false),
                 false,
-                0,
-                &epoch,
                 &config,
                 t,
             );
@@ -1009,15 +960,7 @@ mod tests {
         }
         assert_eq!(saw_saturated, 4);
 
-        control.apply_worker_outcome(
-            &offer(&m, 1, 1),
-            &outcome(WorkerAction::None, true),
-            false,
-            0,
-            &epoch,
-            &config,
-            t,
-        );
+        control.apply_worker_outcome(&offer(&m, 1, 1), &outcome(None, true), false, &config, t);
         assert_eq!(
             control
                 .tracked_indexes
@@ -1068,63 +1011,6 @@ mod tests {
         assert!(
             !control.request_confirmation(m2.logical_index_id(), now + Duration::from_millis(50))
         );
-    }
-
-    #[test]
-    fn per_tree_stalled_tracking_isolates_healthy_trees_and_catches_races() {
-        let config = RuntimeConfig::default();
-        let m = manifest(1);
-        let mut control = ScannerControl::new(16, None);
-        let epoch = AtomicU64::new(0);
-        let now = Instant::now();
-        control.register_index(Arc::clone(&m), false, now);
-
-        let eff = control.apply_worker_outcome(
-            &offer(&m, 1, 5),
-            &outcome(WorkerAction::Stalled, false),
-            false,
-            0,
-            &epoch,
-            &config,
-            now,
-        );
-        assert!(!eff.reoffer_stalled && !eff.wake_scanner);
-
-        // Completion in healthy tree 2 does not wake index scan.
-        let eff = control.apply_worker_outcome(
-            &offer(&m, 2, 9),
-            &outcome(WorkerAction::TopologyCompleted, true),
-            false,
-            0,
-            &epoch,
-            &config,
-            now,
-        );
-        assert!(!eff.wake_scanner);
-
-        // Completion in stalled tree 1 triggers immediate scan.
-        let eff = control.apply_worker_outcome(
-            &offer(&m, 1, 2),
-            &outcome(WorkerAction::TopologyCompleted, true),
-            false,
-            1,
-            &epoch,
-            &config,
-            now,
-        );
-        assert!(eff.wake_scanner);
-
-        // Racing stall whose started_epoch fell behind re-offers immediately.
-        let eff = control.apply_worker_outcome(
-            &offer(&m, 1, 7),
-            &outcome(WorkerAction::Stalled, false),
-            false,
-            1,
-            &epoch,
-            &config,
-            now,
-        );
-        assert!(eff.reoffer_stalled);
     }
 
     #[test]
@@ -1261,17 +1147,14 @@ mod tests {
         let m = manifest(1);
         let index = m.logical_index_id();
         let config = RuntimeConfig::default();
-        let epoch = AtomicU64::new(0);
         let now = Instant::now();
         let mut control = ScannerControl::new(4, None);
         control.register_index(Arc::clone(&m), false, now);
         let fail = |control: &mut ScannerControl, p: u64| {
             control.apply_worker_outcome(
                 &offer(&m, 1, p),
-                &outcome(WorkerAction::Error(ErrorKind::ContentionExhausted), false),
+                &outcome(Some(ErrorKind::ContentionExhausted), false),
                 false,
-                0,
-                &epoch,
                 &config,
                 now,
             );
@@ -1282,15 +1165,7 @@ mod tests {
         assert_eq!(control.retry_owned.len(), 4);
 
         // A later turn of key 1 that does not fail transiently releases it.
-        control.apply_worker_outcome(
-            &offer(&m, 1, 1),
-            &outcome(WorkerAction::None, true),
-            false,
-            0,
-            &epoch,
-            &config,
-            now,
-        );
+        control.apply_worker_outcome(&offer(&m, 1, 1), &outcome(None, true), false, &config, now);
         assert!(!control.retry_owned.contains(&offer(&m, 1, 1).key));
 
         // A page naming key 2 in flight hands its ownership to that page; one

@@ -593,6 +593,11 @@ async fn source_drift_between_passes_fails_alike_in_resident_and_spill_modes() {
         vector[0] += 0.5;
         with_contents(record, vector, record.fields().to_vec())
     }
+    // Repeats record 6's Record ID (and contents) in place of the record it
+    // replaces.
+    fn drift_duplicate(_: &Record) -> Record {
+        record(6)
+    }
     type Drift = fn(&Record) -> Record;
     // Adds a payload to a record without one, removes an empty one, and changes
     // a non-empty one.
@@ -625,12 +630,13 @@ async fn source_drift_between_passes_fails_alike_in_resident_and_spill_modes() {
                 .unwrap();
             // `record(i)` has no payload, an empty one, or a non-empty one for
             // `i % 3` = 0, 1, or 2.
-            let drifts: [(usize, Drift); 5] = [
+            let drifts: [(usize, Drift); 6] = [
                 (7, drift_field),
                 (7, drift_vector),
                 (6, drift_payload),
                 (7, drift_payload),
                 (8, drift_payload),
+                (7, drift_duplicate),
             ];
             for (drifted_index, drift) in drifts {
                 let (records, passes) = (Arc::clone(&records), Arc::new(AtomicUsize::new(0)));

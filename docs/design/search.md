@@ -314,12 +314,11 @@ trip:
   issuing a leaf metadata wave, traversal probes `PartitionCache::probe_leaf_batch`
   over the wave's leaf candidates (under `EffectiveLeaves`, only the first
   sub-batch, bounded by `BODY_PREFETCH_BATCH` and its credit ceiling): leaves
-  with a cached body at any epoch read `LeafCounter` only and keep that body's
-  per-entry bytes, which size the leaf's reload if the body proves stale,
-  while the leading cold leaves, capped
-  by `BODY_PREFETCH_BATCH` and the wave byte cap
-  `min(BODY_PREFETCH_MAX_BYTES, working_byte_limit)` (at a max-capacity leaf
-  estimate each, see below), pipeline `LeafCounter` point gets and first-page
+  with a cached body at any epoch read `LeafCounter` only, while the leading
+  cold leaves, capped by `BODY_PREFETCH_BATCH` and the wave byte cap
+  `min(BODY_PREFETCH_MAX_BYTES, working_byte_limit)` (each counted at the static
+  max-capacity leaf estimate, not at sizes seen earlier in the search, since
+  page limits below cap their bytes anyway), pipeline `LeafCounter` point gets and first-page
   `LeafCenter..LeafEntries` scans concurrently in one round trip via
   `ReadLogicalTxn::batch_get_and_scan_raw`. `LeafCounter` validation and
   `prepare_visit` still execute first in exact deterministic frontier order so
@@ -343,24 +342,30 @@ working_byte_limit)`; a single larger partition is always admitted), issue
 complete body counts before batch-installing into `PartitionCache`. An internal
 body's estimate is exact from its child count. A leaf's is its entry count
 (padded to whole FastScan blocks) times a per-entry figure, plus its center.
-The figure is the leaf's own evidence when it has any: its stale resident
-body's decoded entry bytes per block slot, from the probe above, or the raw
-bytes per entry of its speculative first page. A leaf with neither uses the
+The figure is the leaf's own evidence when it has any: the raw bytes per entry
+of its speculative first page, or else the decoded per-entry bytes of the stale
+body its exact-epoch cache lookup missed (code and factor bytes per padded
+block slot plus Record ID and field bytes per actual entry; the lookup never
+returns the stale body itself). A leaf with neither uses the
 largest figure the search has seen for any miss or loaded leaf body, so light
 leaves of one tree never average down heavy leaves of another. Every figure is
-floored by a static allowance (sign code plus 112 bytes: the raw entry's key
-prefix, tag, and factors and a 64-byte Record ID allowance, which also covers
-the decoded form). Current-epoch cache hits consume no wave budget and do not
-feed the estimates. A wave's decoded bodies, held until it is visited, thus
-fit the cap plus one partition as far as each admitted leaf's figure covers
-its decoded entries: own evidence does so up to entry-size variation beyond a
-partial first page or since a stale body's epoch, and the largest figure does
-so for every leaf no heavier than one already seen. The bound is not enforced
+floored by a static allowance: the sign code plus 112 bytes (the raw entry's
+key prefix, tag, and factors and a 64-byte Record ID allowance, which also
+covers their decoded form) plus, per non-Tree-Key field, its decoded fixed
+width (1 byte for `Bool`, 8 for `I64` and `F64` even when NULL, a 4-byte
+offset for `String`) and its share of per-leaf column overhead. Current-epoch
+cache hits consume no wave budget and do not feed the estimates. A wave's
+decoded bodies, held until it is visited, thus fit the cap plus one partition
+as far as each admitted leaf's figure covers its decoded entries: own evidence
+does so up to entry-size variation beyond a partial first page or since a
+stale body's epoch (raw evidence above the floor can also fall short by its
+NULL numeric fields' decoded widths), and the largest figure does so for every
+leaf no heavier than one already seen. The bound is not enforced
 for a leaf without evidence heavier than every leaf seen before it, notably in
 a search's first wave when none of its leaves was resident or speculatively
 paged (such as single-leaf tree roots), which is admitted at the static
-allowance. Estimates shape only wave boundaries, speculative leg counts, and
-page sizes; visitation order, budgets, and results do not depend on them.
+allowance. Estimates shape only wave boundaries and page sizes; visitation
+order, budgets, and results do not depend on them.
 
 Raw page bytes are capped per round as a backstop: in every round, including
 the speculative first pages, each active leg pages an even share of twice the
@@ -523,13 +528,13 @@ atomic byte counters so full-`Internal` installs evict inside the single
 `Leaf`, bypass shard read locks when zero records are resident, and require a
 second doorkeeper touch once capacity is full so 1-hit rerank churn never
 displaces leaves or triggers 16-shard write-lock storms. `probe_leaf_batch`
-reports which leaves have a cached body at any epoch, with each body's
-per-entry bytes for sizing a stale reload, without mutating frequency counters
-or emitting lookup metrics. Lookups take only shard read locks with saturating
+reports which leaves have a cached body at any epoch without mutating frequency
+counters or emitting lookup metrics. Lookups take only shard read locks with saturating
 2-bit atomic frequency counters (reporting older epochs lazily as `StaleMiss`
 without a write lock, while newer epochs remain `Miss` for historical
 snapshots). A `StaleMiss` on an internal body also returns that body for
-`ChildDelta` catch-up, so each visit records exactly one lookup. Batch APIs
+`ChildDelta` catch-up; one on a leaf body returns only that body's per-entry
+bytes to size the reload. Each visit records exactly one lookup. Batch APIs
 lock each touched shard once per batch, drop evicted payloads outside locks,
 and emit `ktann.cache.lookup` / `ktann.cache.install` outside locks. Concurrent
 misses may race to install; items exceeding capacity are served without

@@ -127,8 +127,8 @@ cut into primitives, artifacts, and units.
    `ScatterSummary`. Each row carries its record fingerprint (below), which
    covers payload presence and bytes, so Scatter must receive every record
    with its payload exactly as `EmitRecords` later receives it; an engine that
-   strips payloads before Scatter fails every `EmitRecords` with
-   `InvalidArgument`.
+   strips payloads before Scatter fails, with `InvalidArgument`, every
+   `EmitRecords` unit whose bucket holds a record with a payload.
 3. **Shard map** (barrier): from merged per-shard row counts and per-bucket ID
    counts, deterministically classifies each heavy tree against the 3-level row
    threshold `max_internal * max(max_leaf / 2, min_leaf)`, remaps underfull
@@ -201,9 +201,10 @@ cut into primitives, artifacts, and units.
      gathers and sorts the bucket's `ShardLocations` by Record ID, rejecting any
      duplicate across splits or Tree Keys with `RecordAlreadyExists` before
      sending any of the bucket's KVs. It then joins the sorted locations in
-     lockstep against the bucket's strictly ascending `Record` stream (each
-     record must match its location's Record ID, Tree Key digest, and record
-     fingerprint, else `InvalidArgument` before its KVs are sent), bounding
+     lockstep against the bucket's `Record` stream (each record must match its
+     location's Record ID and record fingerprint, which covers its Tree Key,
+     vector, leaf fields, and payload, else `InvalidArgument` before its KVs are
+     sent; since the locations strictly ascend, so must the stream), bounding
      buffered sub-batches by `memory_bytes / 2` (minimum `1` record, so a
      memory share smaller than one record still progresses), and emits
      `VectorRecord`, `RecordLocation`, and `OpaquePayload` in ascending
@@ -248,7 +249,7 @@ with `InvalidArgument`.
 | `scatter_records(i)` | `ScatterSummary` | per-shard rows, per-bucket IDs, scatter-unit bitset | `merge_summaries`, `shard_map` |
 | `shard_map` | `ShardMap` | remap, heavy-tree roles, `BulkBuildOptions`, ID splitters, counts, Build Units | `claim`, every unit |
 | `EmitShard(d)` | `ShardUpper { tree: h, shard: d }` | `(PartitionKey, TrainedCentroid)` of shard `d`'s leaves (2-level) or local level-2 nodes (3+-level) | `EmitTreeTop(h)` |
-| `EmitShard(d)` | `ShardLocations { shard: d, bucket }` | Per-tree `(tree_id, xxh3_128(tree_key))` table plus `(id, tree_id, leaf_pk, record fingerprint)` | `EmitRecords(bucket)` |
+| `EmitShard(d)` | `ShardLocations { shard: d, bucket }` | `(id, tree_id, leaf_pk, record fingerprint)` per record | `EmitRecords(bucket)` |
 
 `merge_summaries` combines `ScatterSummary` artifacts associatively so engines
 can tree-reduce the `O(scatter units x shards)` counts before the driver; it
@@ -356,7 +357,7 @@ write the backend. Internally each receipt carries:
 | `records`, `leaf_entries`, `kvs` | Vector Records, Leaf Entries, and total serving KVs written |
 | `partitions` | Closed Partition Key spans `(TreeId, first, last)` written; `ROOT` is the span `[1, 1]` |
 | `tree_manifests` | `(TreeKey, TreeId, root)` of every `TreeManifest` + `TreeReverse` pair written |
-| `location_digest`, `entry_digest` | Multiset digests of `RecordLocation` and `LeafEntry` membership `(tree_id, pk, id, fields)`; each record's Tree Key is bound to its `tree_id` by the `ShardLocations` per-tree digest table, and its vector, leaf fields, and payload to the routed row its Leaf Entry was coded from by the per-location record fingerprint `EmitRecords` checks |
+| `location_digest`, `entry_digest` | Multiset digests of `RecordLocation` and `LeafEntry` membership `(tree_id, pk, id, fields)`; each record's Tree Key, vector, leaf fields, and payload are bound to the routed row its Leaf Entry was coded from (a leaf holds rows of one Tree Key) by the per-location record fingerprint `EmitRecords` checks |
 | `partition_digest`, `child_digest` | Multiset digests of non-root partition centroids `(tree_id, pk, centroid)` and of Child Entries `(tree_id, child_pk, centroid)` |
 
 Digests are the shared 128-bit
@@ -433,14 +434,16 @@ emitting `loc` and `upper`), runs Wave 1a (`EmitTreeTop`), buckets Pass 3
 `source()` into `rec` (after `vec` is freed), runs Wave 1b (`EmitRecords`), and
 publishes its receipts. A restart repeats everything in a new epoch. A source
 that changes between passes fails in both modes: a different record count, or a
-Record ID, Tree Key, vector, leaf field, or payload that disagrees with Wave 0's
-`ShardLocations`, with `InvalidArgument` before or during Wave 1b and before the
-changed record is written. Publication conservation (§3.5, equation 5) is then
-only a check against builder bugs. External engines have the same contract: the
-records streamed to `emit_records` must equal, payloads included, those
-streamed to `scatter_records`. Because `EmitRecords` writes blind puts and never
-deletes, this is what keeps a failed attempt from leaving an `OpaquePayload`
-that a later attempt of the same epoch does not write.
+Record ID (including one repeated only in Pass 3), Tree Key, vector, leaf field,
+or payload that disagrees with Wave 0's `ShardLocations`, with `InvalidArgument`
+before or during Wave 1b and before the changed record is written; a Record ID
+repeated in Pass 2 fails as `RecordAlreadyExists`. Publication conservation
+(§3.5, equation 5) is then only a check against builder bugs. External engines
+have the same contract: the records streamed to `emit_records` must equal,
+payloads included, those streamed to `scatter_records`. Because `EmitRecords`
+writes blind puts and never deletes, this is what keeps a failed attempt from
+leaving an `OpaquePayload` that a later attempt of the same epoch does not
+write.
 
 Every stage and unit is one crate-internal function over typed inputs that
 returns typed outputs and its receipt. The public primitives decode artifacts
@@ -528,8 +531,11 @@ widen that spread.
   (tamper, version, and noncanonical rejection), every publication equation
   against forged receipt sets, and unified 2-level `ShuffleStore` (`<= 64`
   direct, `<= 4,096` 2-level, `> 4,096` rejection, cross-group remapping,
-  peak open FDs `<= 64`, `SortedSpillRecords` duplicate rejection and sorted
-  streaming, and `ScratchQuota` enforcement and release).
+  peak open FDs `<= 64`, `SortedSpillRecords` sorted streaming, and
+  `ScratchQuota` enforcement and release).
+- `src/storage/values/source.rs` `record_fingerprint_matches_serving_parts`:
+  Scatter and `EmitRecords` (direct and spill-frame) fingerprints agree and
+  change with the Tree Key, vector, leaf fields, or payload presence or bytes.
 - `tests/bulk_build/distributed.rs` with the reference external engine in
   `tests/support/bulk_driver.rs` (concurrent workers with separate Runtimes
   over one backend exchanging only artifact, grant, and receipt bytes over
@@ -539,12 +545,17 @@ widen that spread.
   units re-run; a new claim clearing an old epoch and fencing its writers; a
   foreign Shard Map refused before writing; misrouted, missing, double-counted,
   conflicting, tampered, and foreign-version artifacts rejected without failing
-  the build; and incomplete or stale-epoch receipts rejected before `Active`.
+  the build; incomplete or stale-epoch receipts rejected before `Active`; and
+  Tree Key, vector, and payload drift in `emit_records` streams failing with
+  `InvalidArgument` (`payload_drift_fails_and_leaves_no_stale_payload` also
+  shows a failed attempt leaves no stale `OpaquePayload`).
 - `tests/bulk_build/` (`parity.rs`, `complete.rs`, `load.rs`, `mips.rs`,
   `routing.rs`): direct activation, resident vs. 2-level spill layout parity,
   multi-level single-pass shard-local level-2 trees, writer fencing and
   takeover, unknown commits, spill-directory removal on success, failure, and
-  cancellation, MIPS geometry, filtered multi-level routing, and abort.
+  cancellation, MIPS geometry, filtered multi-level routing, and abort;
+  `source_drift_between_passes_fails_alike_in_resident_and_spill_modes` covers
+  Pass 3 field, vector, payload, and repeated-Record-ID drift.
 - `tests/support/bulk_load_adapter.rs`: shared RocksDB and FoundationDB durable
   reopen of a claimed epoch, idempotent unit re-runs, receipt publication,
   `Index::verify`, and spill-directory removal.

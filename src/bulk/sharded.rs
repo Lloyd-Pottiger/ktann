@@ -302,6 +302,7 @@ pub(crate) fn ingest_records(
         batch_vecs.resize(vec_start + dim, 0.0);
         kernel.preprocess_into(record.vector(), &mut batch_vecs[vec_start..vec_start + dim])?;
         let record_fp = source::record_fingerprint(
+            &tree_key,
             record.vector(),
             packed_fields.get(1..).unwrap_or_default(),
             record.payload().map(Bytes::as_ref),
@@ -2131,10 +2132,6 @@ impl ScratchWriter {
         self.buf.extend_from_slice(&value.to_be_bytes());
     }
 
-    pub(crate) fn u128(&mut self, value: u128) {
-        self.buf.extend_from_slice(&value.to_be_bytes());
-    }
-
     pub(crate) fn len_u32(&mut self, len: usize) -> Result<u32> {
         let len = u32::try_from(len).map_err(|_| Error::new(ErrorKind::LimitExceeded))?;
         self.u32(len);
@@ -2231,10 +2228,6 @@ impl<'a> ScratchCursor<'a> {
 
     pub(crate) fn u64(&mut self) -> Result<u64> {
         Ok(u64::from_be_bytes(self.array()?))
-    }
-
-    pub(crate) fn u128(&mut self) -> Result<u128> {
-        Ok(u128::from_be_bytes(self.array()?))
     }
 
     pub(crate) fn canonical_f64(&mut self) -> Result<f64> {
@@ -2424,63 +2417,14 @@ pub(crate) fn decode_shard_upper(
     Ok(out)
 }
 
-/// Domain separator for per-tree `TreeKey` digests carried in `ShardLocations`.
-const SHARD_TREE_KEY_DOMAIN: u64 = 0x5452_4545_4B45_5931;
-
-/// Deterministic 128-bit digest of one canonical `TreeKey` for fail-fast
-/// `EmitRecords` verification without repeating variable-length `TreeKey` bytes
-/// per record.
-#[must_use]
-pub(crate) fn tree_key_digest_128(tree_key: &TreeKey) -> u128 {
-    xxh3_128_with_seed(tree_key.as_bytes(), SHARD_TREE_KEY_DOMAIN)
-}
-
 /// One Record ID's final leaf location emitted in Wave 0 (`EmitShard`):
 /// `(id, tree_id, leaf_pk, record_fp)`, where `record_fp` is the routed row's
-/// [`source::record_fingerprint`] that `EmitRecords` compares against the written record.
+/// [`source::record_fingerprint`] (covering its Tree Key) that `EmitRecords` compares
+/// against the written record.
 pub(crate) type ShardLocation = (Bytes, TreeId, PartitionKey, u64);
 
-/// One Record-ID bucket's final leaf locations paired with the `TreeId -> digest(TreeKey)`
-/// mapping of every tree referenced in that bucket.
-#[derive(Default)]
-pub(crate) struct BucketLocations {
-    pub(crate) tree_digests: HashMap<TreeId, u128>,
-    pub(crate) locs: Vec<ShardLocation>,
-}
-
-impl BucketLocations {
-    pub(crate) fn is_empty(&self) -> bool {
-        self.locs.is_empty()
-    }
-
-    pub(crate) fn clear(&mut self) {
-        self.tree_digests.clear();
-        self.locs.clear();
-    }
-
-    /// Binds `tree_id` to its `TreeKey` digest, rejecting a conflicting
-    /// binding for the same `TreeId`.
-    fn bind_tree(&mut self, tree_id: TreeId, digest: u128) -> Result<()> {
-        if *self.tree_digests.entry(tree_id).or_insert(digest) != digest {
-            return Err(corrupt());
-        }
-        Ok(())
-    }
-
-    /// Merges `other` into `self`, rejecting any conflicting `TreeKey` digest
-    /// for the same `TreeId` across shards.
-    pub(crate) fn merge(&mut self, mut other: Self) -> Result<()> {
-        for (tree_id, digest) in other.tree_digests {
-            self.bind_tree(tree_id, digest)?;
-        }
-        if self.locs.is_empty() {
-            self.locs = other.locs;
-        } else {
-            self.locs.append(&mut other.locs);
-        }
-        Ok(())
-    }
-}
+/// One Record-ID bucket's final leaf locations.
+pub(crate) type BucketLocations = Vec<ShardLocation>;
 
 /// Transposes a built shard's leaf membership into per-Record-ID-bucket final locations.
 pub(crate) fn shard_locations_by_bucket(
@@ -2495,37 +2439,21 @@ pub(crate) fn shard_locations_by_bucket(
         .map(|_| BucketLocations::default())
         .collect();
     for (leaf, &(tree_id, pk)) in built.leaves.iter().zip(leaf_locs) {
-        let digest = tree_key_digest_128(&leaf.tree_key);
         for &row_idx in &leaf.members {
             let row = built.rows.rows.get(row_idx).ok_or_else(corrupt)?;
-            let bucket = by_bucket
+            by_bucket
                 .get_mut(map.id_bucket(&row.id) as usize)
-                .ok_or_else(corrupt)?;
-            bucket.bind_tree(tree_id, digest)?;
-            bucket
-                .locs
+                .ok_or_else(corrupt)?
                 .push((row.id.clone(), tree_id, pk, row.record_fp));
         }
     }
     Ok(by_bucket)
 }
 
-/// Writes one bucket's compact per-tree `TreeKey` digests followed by its shard
-/// locations (`id`, `tree_id`, `partition_key`, `record_fp`).
+/// Writes one bucket's shard locations (`id`, `tree_id`, `partition_key`, `record_fp`).
 pub(crate) fn write_shard_locations(w: &mut ScratchWriter, batch: &BucketLocations) -> Result<()> {
-    let mut trees: Vec<(TreeId, u128)> = batch
-        .tree_digests
-        .iter()
-        .map(|(&tree_id, &digest)| (tree_id, digest))
-        .collect();
-    trees.sort_unstable_by_key(|&(tree_id, _)| tree_id);
-    w.len_u32(trees.len())?;
-    for (tree_id, digest) in trees {
-        w.u64(tree_id.get());
-        w.u128(digest);
-    }
-    w.len_u32(batch.locs.len())?;
-    for (id, tree_id, pk, record_fp) in &batch.locs {
+    w.len_u32(batch.len())?;
+    for (id, tree_id, pk, record_fp) in batch {
         w.sized(id)?;
         w.u64(tree_id.get());
         w.u64(pk.get());
@@ -2534,40 +2462,26 @@ pub(crate) fn write_shard_locations(w: &mut ScratchWriter, batch: &BucketLocatio
     Ok(())
 }
 
-/// Decodes one `ShardLocations` body written by [`write_shard_locations`],
-/// merging per-tree `TreeKey` digests and appending locations into `out`.
+/// Decodes one `ShardLocations` body written by [`write_shard_locations`], appending its
+/// locations into `out`.
 pub(crate) fn decode_shard_locations(
     raw: &[u8],
     manifest: &IndexManifest,
     out: &mut BucketLocations,
 ) -> Result<()> {
     let mut r = ScratchCursor::new(raw);
-    // Per tree entry: tree_id (8) + xxh3_128(tree_key) (16).
-    let tree_count = r.count(24)?;
-    // Strictly ascending, so membership checks below binary-search this frame.
-    let mut frame_trees: Vec<TreeId> = Vec::with_capacity(tree_count);
-    for _ in 0..tree_count {
-        let tree_id = TreeId::new(r.u64()?).map_err(|_| corrupt())?;
-        if !manifest.allows_tree_id(tree_id)
-            || frame_trees.last().is_some_and(|&prev| prev >= tree_id)
-        {
-            return Err(corrupt());
-        }
-        frame_trees.push(tree_id);
-        out.bind_tree(tree_id, r.u128()?)?;
-    }
     // Per location entry: id length (4) + at least 1 id byte + tree_id (8) + partition key (8)
     // + record fingerprint (8).
     let n = r.count(29)?;
-    out.locs.reserve(n);
+    out.reserve(n);
     for _ in 0..n {
         let id = r.bytes(1, MAX_RECORD_ID_BYTES)?;
         let tree_id = TreeId::new(r.u64()?).map_err(|_| corrupt())?;
-        if frame_trees.binary_search(&tree_id).is_err() {
+        if !manifest.allows_tree_id(tree_id) {
             return Err(corrupt());
         }
         let pk = PartitionKey::new(r.u64()?).map_err(|_| corrupt())?;
-        out.locs.push((id, tree_id, pk, r.u64()?));
+        out.push((id, tree_id, pk, r.u64()?));
     }
     r.finish()
 }
@@ -2686,7 +2600,7 @@ mod tests {
             let raw: Vec<f32> = (0..8)
                 .map(|d| ((i * 17 + d * 31) % 97) as f32 / 10.0)
                 .collect();
-            let record_fp = source::record_fingerprint(&raw, &packed[1..], None);
+            let record_fp = source::record_fingerprint(&tk, &raw, &packed[1..], None);
             let meta = CompactMeta {
                 tree_key: tk.clone(),
                 id,
@@ -2820,23 +2734,17 @@ mod tests {
             );
         }
 
-        let tk = TreeKey::encode(&[], &[]).unwrap();
-        let mut batch = BucketLocations::default();
-        batch
-            .tree_digests
-            .insert(TreeId::INITIAL, tree_key_digest_128(&tk));
-        batch.locs.push((
+        let batch = vec![(
             Bytes::from_static(b"r1"),
             TreeId::INITIAL,
             PartitionKey::new(42).unwrap(),
             7,
-        ));
+        )];
         let mut lw = ScratchWriter::new();
         write_shard_locations(&mut lw, &batch).unwrap();
         let mut decoded = BucketLocations::default();
         decode_shard_locations(lw.as_bytes(), &m2, &mut decoded).unwrap();
-        assert_eq!(decoded.locs, batch.locs);
-        assert_eq!(decoded.tree_digests, batch.tree_digests);
+        assert_eq!(decoded, batch);
     }
 
     /// Metadata of one field-less test row with Record ID `id`.

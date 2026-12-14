@@ -9,10 +9,10 @@ use crate::search::rabitq::CodeRef;
 use crate::storage::digest::{Domain, MultisetDigest};
 
 /// Hashes one `(Tree ID, Leaf Partition Key, Record ID, canonical fields)` membership
-/// binding. Each record's Tree Key is bound to its Tree ID separately, by the per-tree
-/// Tree Key digests carried in `ShardLocations`, and its vector, leaf fields, and
-/// payload to the routed row its Leaf Entry was coded from by the per-location record
-/// fingerprint that `EmitRecords` checks.
+/// binding. Each record's Tree Key, vector, leaf fields, and payload are bound
+/// separately to the routed row its Leaf Entry was coded from, whose leaf belongs to
+/// that Tree Key's tree, by the per-location record fingerprint that `EmitRecords`
+/// checks.
 #[must_use]
 pub(crate) fn membership_digest(
     tree_id: TreeId,

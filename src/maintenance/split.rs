@@ -1080,22 +1080,33 @@ async fn advance_ctx<B: Backend>(
                     moved,
                     remaining: 0,
                     ..
-                } => match complete_split_txn(backend, manifest, tree_id, partition, ctx).await? {
-                    topology::FinalizeOutcome::Finalized { parent, .. } => Ok(Advance::Completed {
-                        left,
-                        right,
-                        parent: Some(parent),
-                    }),
-                    topology::FinalizeOutcome::AlreadyCompleted
-                    | topology::FinalizeOutcome::NotDraining => Ok(Advance::Completed {
+                } => match complete_split_txn(backend, manifest, tree_id, partition, ctx).await {
+                    Ok(topology::FinalizeOutcome::Finalized { parent, .. }) => {
+                        Ok(Advance::Completed {
+                            left,
+                            right,
+                            parent: Some(parent),
+                        })
+                    }
+                    Ok(
+                        topology::FinalizeOutcome::AlreadyCompleted
+                        | topology::FinalizeOutcome::NotDraining,
+                    ) => Ok(Advance::Completed {
                         left,
                         right,
                         parent: None,
                     }),
-                    topology::FinalizeOutcome::NotDrained => Ok(Advance::Drained {
+                    // As in `drain::finish_drain_step`, a finalize failure after
+                    // this batch committed still reports the batch.
+                    Ok(topology::FinalizeOutcome::NotDrained) => Ok(Advance::Drained {
                         moved,
                         remaining: 0,
                     }),
+                    Err(_) if moved > 0 => Ok(Advance::Drained {
+                        moved,
+                        remaining: 0,
+                    }),
+                    Err(error) => Err(error),
                 },
                 DrainOutcome::Drained {
                     moved, remaining, ..
