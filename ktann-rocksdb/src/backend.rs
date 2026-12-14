@@ -1989,17 +1989,20 @@ mod tests {
         .expect("add counter again");
         seed.commit().await.expect("commit resident");
 
+        // Two memtable-resident keys form the inline prefix; the first flushed
+        // key ends the probe, so the absent key and a duplicate of the flushed
+        // key are read by the fallback.
         let keys = || {
-            ["flushed", "resident", "absent", "flushed", "counter"]
+            ["resident", "counter", "flushed", "absent", "flushed"]
                 .map(|key| Bytes::from_static(key.as_bytes()))
                 .to_vec()
         };
         let expected = vec![
-            Some(Bytes::from_static(b"f")),
             Some(Bytes::from_static(b"r")),
+            Some(Bytes::copy_from_slice(&12_u64.to_le_bytes())),
+            Some(Bytes::from_static(b"f")),
             None,
             Some(Bytes::from_static(b"f")),
-            Some(Bytes::copy_from_slice(&12_u64.to_le_bytes())),
         ];
         let mut reader = backend.begin_read().await.expect("begin read");
         assert_eq!(reader.batch_get(keys()).await.expect("batch"), expected);
@@ -2016,7 +2019,7 @@ mod tests {
             .await
             .expect("stage");
         let mut overlaid = expected.clone();
-        overlaid[2] = Some(Bytes::from_static(b"a"));
+        overlaid[3] = Some(Bytes::from_static(b"a"));
         assert_eq!(
             writer.batch_get(keys()).await.expect("overlay batch"),
             overlaid
@@ -2026,7 +2029,7 @@ mod tests {
                 .get(Bytes::from_static(b"flushed"))
                 .await
                 .expect("overlay get"),
-            expected[0]
+            expected[2]
         );
     }
 

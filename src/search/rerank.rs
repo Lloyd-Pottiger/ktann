@@ -129,13 +129,11 @@ pub(crate) async fn exact_rerank_validated<T: ReadOps>(
         let mut cached = Vec::new();
         let mut miss_indices = Vec::new();
         let mut raw_by_slot: Vec<Option<Bytes>> = Vec::new();
-        // Bounds only grow and the `k`-th exact ranking only shrinks, so no
-        // candidate after the first bound beyond it can enter the top `k`
-        // within the bounds' confidence. Chunks size the batched cache probes
-        // and backend reads: chunk 1 holds `max(5 * k, MIN_RERANK_CHUNK)`
-        // candidates so typical RaBitQ stopping points clear in 1-2 backend
-        // round trips, and follow-up chunks start at
-        // `max(2 * k, MIN_RERANK_CHUNK)` and double up to `batch_size`.
+        // Chunks size the batched cache probes and backend reads: chunk 1
+        // holds `max(5 * k, MIN_RERANK_CHUNK)` candidates so typical RaBitQ
+        // stopping points clear in 1-2 backend round trips, and follow-up
+        // chunks start at `max(2 * k, MIN_RERANK_CHUNK)` and double up to
+        // `batch_size`.
         let mut chunk_size = batch_size.min(
             k.saturating_mul(INITIAL_RERANK_CHUNK_MULTIPLIER)
                 .max(MIN_RERANK_CHUNK),
@@ -170,12 +168,7 @@ pub(crate) async fn exact_rerank_validated<T: ReadOps>(
                 cached.clear();
                 cached.resize(batch.len(), None);
             }
-            // Score the chunk in bound order, stopping at the first candidate
-            // whose bound exceeds the `k`-th exact ranking so far. At the
-            // chunk's first cache miss, every remaining reachable miss of the
-            // chunk is read in one Record-ID-ordered batch, so the evaluated
-            // set never depends on cache state and stopping never adds a round
-            // trip.
+            // Score the chunk in bound order until the stop rule fires.
             let mut stopped = false;
             let mut fetched = false;
             let mut uncharged = 0_usize;
@@ -208,10 +201,12 @@ pub(crate) async fn exact_rerank_validated<T: ReadOps>(
                     continue;
                 }
                 if !fetched {
-                    // Candidates the current `k`-th ranking already excludes
-                    // can never be evaluated (it only shrinks), so the batch
-                    // stops at them; every miss reranking can still reach is
-                    // read now, so stopping never adds a round trip.
+                    // Bounds only grow and the `k`-th ranking only shrinks, so
+                    // candidates it already excludes can never be evaluated
+                    // and the batch stops at them. Every miss reranking can
+                    // still reach is read now, in one Record-ID-ordered batch,
+                    // so stopping never adds a round trip and the evaluated
+                    // set never depends on cache state.
                     fetched = true;
                     let reachable = slot
                         + batch[slot..].partition_point(|c| !beyond_kth(&kth, k, c.optimistic()));

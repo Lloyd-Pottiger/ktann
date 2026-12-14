@@ -8,8 +8,9 @@ use tokio::sync::Semaphore;
 /// Process-local resource limits for one RocksDB adapter.
 ///
 /// The blocking resource limit bounds concurrent in-flight native RocksDB calls
-/// that may block on storage (snapshot reads not served from the memtable or
-/// block cache, scans, `sync_commits` WAL syncs, and active group-commit
+/// that may block on storage (snapshot reads not served inline, which probes
+/// point batches of at most 256 keys from the memtable or block cache up to
+/// the first miss; scans; `sync_commits` WAL syncs; and active group-commit
 /// syncs). Neither read nor write transactions hold a blocking permit or
 /// worker thread across `.await` points.
 ///
