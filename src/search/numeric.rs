@@ -708,6 +708,17 @@ impl ExactQuery<'_> {
         return self.distance_validated_portable(record);
     }
 
+    /// Hints the CPU to start loading every cache line of a cached record
+    /// vector that will be scored shortly. Purely a performance hint: it
+    /// reads nothing and is a no-op without a SIMD path.
+    #[inline]
+    pub(crate) fn prefetch(&self, record: &[f32]) {
+        #[cfg(target_arch = "x86_64")]
+        wide::prefetch(self, record);
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = record;
+    }
+
     /// Validates canonical little-endian `f32` bytes (rejecting NaN, +/-Inf,
     /// and `-0.0` fail-closed as `Corruption`) and computes exact eight-chain
     /// `f64` ranking directly over raw persistent vector bytes.
@@ -841,6 +852,29 @@ mod wide {
             WideIsa::Portable => q.distance_le_bytes_portable(raw),
             // SAFETY: `WideIsa::detect` confirmed AVX2.
             WideIsa::Avx2 => unsafe { distance_le_bytes_avx2(q, raw) },
+        }
+    }
+
+    /// Dispatches [`ExactQuery::prefetch`] to the detected path.
+    #[inline]
+    pub(super) fn prefetch(q: &ExactQuery<'_>, record: &[f32]) {
+        match q.isa {
+            WideIsa::Portable => {}
+            // SAFETY: `WideIsa::detect` confirmed AVX2.
+            WideIsa::Avx2 => unsafe { prefetch_avx2(record) },
+        }
+    }
+
+    /// Issues one `prefetcht0` per 64-byte line of `record`.
+    ///
+    /// # Safety
+    ///
+    /// The CPU must support AVX2 (which implies SSE).
+    #[target_feature(enable = "avx2")]
+    unsafe fn prefetch_avx2(record: &[f32]) {
+        use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+        for line in record.chunks(16) {
+            _mm_prefetch::<_MM_HINT_T0>(line.as_ptr().cast());
         }
     }
 

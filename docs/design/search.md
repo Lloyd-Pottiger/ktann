@@ -373,13 +373,17 @@ among the rank `M = min(max(16, k + ceil(k / 4)), 65_536)` nearest:
   closed as `Corruption`; dropped IDs are not retained for whole-scan auditing
   ([ADR 0019](../adr/0019-fail-closed-and-verify-offline.md)).
 - **Early-stopping exact reranking**: certified candidates are reranked in
-  ascending `(optimistic bound, Record ID)` order, in chunks reordered by
-  Record ID for KV locality (the first `min(record_load_batch, max(5 * k, 32))`,
-  later ones starting at `max(2 * k, 32)` and doubling up to
-  `record_load_batch`); before each follow-up chunk, remaining candidates whose
-  optimistic bound exceeds the `k`-th exact ranking so far are truncated in RAM
-  via `partition_point`, stopping once none remain; `exact_rerank_candidates`
-  counts the evaluated candidates.
+  ascending `(optimistic bound, Record ID)` order and reranking stops at the
+  first candidate whose optimistic bound exceeds the `k`-th exact ranking so
+  far (a running max-heap of the `k` best), so the evaluated set depends only
+  on bounds and exact rankings, never on cache state. Chunks of that order
+  (the first `min(record_load_batch, max(5 * k, 32))`, later ones starting at
+  `max(2 * k, 32)` and doubling up to `record_load_batch`) batch cache probes
+  and backend reads: cached vectors are scored as the order reaches them,
+  prefetching the cached vector two candidates ahead, and a chunk's first
+  cache miss reads all of its remaining misses in one Record-ID-ordered batch,
+  so stopping never adds a round trip. `exact_rerank_candidates` counts the
+  evaluated candidates.
 - **Provenance & exact reranking (`exact_rerank_validated`)**: Certified
   `LeafCandidate`s retain only Record ID, optimistic bound, and their leaf's
   `(tree_index, partition_key, cache_epoch)` provenance (`LeafRef`), never
