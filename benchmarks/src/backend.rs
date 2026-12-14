@@ -385,6 +385,10 @@ impl<B: Backend> Backend for MeasuredBackend<B> {
         self.inner.shutdown()
     }
 
+    fn sync_commits(&self) -> impl Future<Output = Result<()>> + Send + '_ {
+        self.inner.sync_commits()
+    }
+
     async fn begin_read(&self) -> Result<Self::ReadTxn<'_>> {
         let inner = self.inner.begin_read().await?;
         add(&self.counters.read_transactions, 1);
