@@ -6,8 +6,8 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use ktann::api::{
-    BulkBuildJob, BulkBuildStatus, BulkWorkerOptions, DataType, ErrorKind, LogicalIndexId, Metric,
-    Record,
+    BulkBuildJob, BulkBuildStatus, BulkWorkerOptions, DataType, ErrorKind, GetOptions,
+    LogicalIndexId, Metric, PayloadProjection, Record,
 };
 use ktann::bulk::{ArtifactKey, StageArtifact, UnitKind, UnitReceipt};
 use ktann::runtime::Runtime;
@@ -297,6 +297,77 @@ async fn adversarial_receipts_fail_before_activation() {
         );
     }
     let index = cluster.job().publish(fresh).await.unwrap();
+    assert_verified(&index, Some(200)).await;
+    cluster.shutdown().await;
+}
+
+/// A record stream whose payload differs from Scatter's (added, removed, or changed) fails
+/// its `EmitRecords` unit with `InvalidArgument` before that record's KVs are sent, so an
+/// attempt that streamed a payload Scatter never saw cannot leave an `OpaquePayload` that
+/// the successful attempt (blind puts, no deletes) never overwrites.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn payload_drift_fails_and_leaves_no_stale_payload() {
+    let cluster = Cluster::new(true, 200).await;
+    let (prepared, grant, receipts) = cluster.engine.load(Faults::default()).await.unwrap();
+    let map = &prepared.map;
+    let (unit, records, bare, full) = map
+        .units()
+        .iter()
+        .find_map(|u| {
+            let UnitKind::EmitRecords { bucket } = u.kind else {
+                return None;
+            };
+            let records =
+                Engine::<MemoryBackend>::bucket_records(&cluster.engine.records, map, bucket);
+            let bare = records.iter().position(|r| r.payload().is_none())?;
+            let full = records
+                .iter()
+                .position(|r| r.payload().is_some_and(|p| !p.is_empty()))?;
+            Some((u.id, records, bare, full))
+        })
+        .unwrap();
+    let without_payload =
+        |r: &Record| Record::new(r.id().clone(), r.vector().to_vec(), r.fields().to_vec()).unwrap();
+    let with_payload = |r: &Record, payload: &'static [u8]| {
+        without_payload(r)
+            .with_payload(Bytes::from_static(payload))
+            .unwrap()
+    };
+    let drifts = [
+        (bare, with_payload(&records[bare], b"stale")),
+        (full, without_payload(&records[full])),
+        (full, with_payload(&records[full], b"payloaD")),
+    ];
+    for (at, drifted_record) in drifts {
+        let mut drifted = records.clone();
+        drifted[at] = drifted_record;
+        let error = cluster
+            .job()
+            .emit_records(
+                &grant,
+                map,
+                unit,
+                Engine::<MemoryBackend>::inputs(&prepared, unit),
+                drifted.into_iter().map(Ok),
+                &cluster.engine.options[0],
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidArgument);
+    }
+
+    // The same epoch's receipts publish, and the record Scatter saw without a payload
+    // still has none.
+    let index = cluster.job().publish(receipts).await.unwrap();
+    let stored = index
+        .get(
+            records[bare].id().clone(),
+            GetOptions::default().with_payload(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(stored.payload(), PayloadProjection::Absent));
     assert_verified(&index, Some(200)).await;
     cluster.shutdown().await;
 }

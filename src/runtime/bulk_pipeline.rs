@@ -14,8 +14,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use crate::api::{
-    BulkBuildOptions, BulkBuildReport, BulkWorkerOptions, Error, ErrorKind, OperationOptions,
-    PartitionKey, Record, Result,
+    BulkBuildOptions, BulkBuildReport, BulkWorkerOptions, Error, ErrorKind, IndexConfig,
+    OperationOptions, PartitionKey, Record, Result, Value,
 };
 use crate::bulk::plan::ID_BUCKET_ENTRY_OVERHEAD;
 use crate::bulk::sharded::{
@@ -50,6 +50,14 @@ const ROW_META_BYTES: u64 = size_of::<CompactMeta>() as u64;
 /// beyond its Record ID bytes.
 const LOCATION_ROW_BYTES: u64 = size_of::<ShardLocation>() as u64;
 
+/// Fixed in-memory bytes of one buffered source `Record` beyond the ID, vector, field, and
+/// payload bytes that `sampled_mean_record_bytes` counts: the struct, its vector `Arc`
+/// header (strong and weak counts), and its boxed `Value` slots, one per schema field.
+fn record_fixed_bytes(config: &IndexConfig) -> u64 {
+    (size_of::<Record>() + 2 * size_of::<usize>())
+        .saturating_add(config.fields().len().saturating_mul(size_of::<Value>())) as u64
+}
+
 /// Passes `records` through but fails with `InvalidArgument` on the first item beyond
 /// `expected_items` and ends there, so a source longer than its reservation stops at once
 /// instead of being routed, buffered, or spilled in full. Callers still reject a shorter
@@ -62,7 +70,10 @@ fn bounded_source(
     std::iter::from_fn(move || match remaining? {
         0 => {
             remaining = None;
-            records.next().map(|_| Err(Error::invalid_argument()))
+            // The surplus item's own error (e.g. the source's I/O failure) wins.
+            records
+                .next()
+                .map(|item| item.and_then(|_| Err(Error::invalid_argument())))
         }
         n => {
             remaining = Some(n - 1);
@@ -126,11 +137,12 @@ fn fits_in_memory(
         .saturating_add(shard_upper_bytes)
         .saturating_add(refine_bytes);
 
-    // Wave 1 runs after `vec` is freed and holds bucketed `rec` (plus 64 bytes of record
-    // overhead) + `loc` + `ShardUpper`.
+    // Wave 1 runs after `vec` is freed and holds bucketed `rec` (each a buffered `Record`)
+    // + `loc` + `ShardUpper`.
     let wave1_per_row = mean_rec
         .saturating_add(mean_id)
-        .saturating_add(LOCATION_ROW_BYTES + 64);
+        .saturating_add(LOCATION_ROW_BYTES)
+        .saturating_add(record_fixed_bytes(config));
     let wave1_peak = expected_items
         .saturating_mul(wave1_per_row)
         .saturating_add(shard_upper_bytes);
@@ -145,6 +157,8 @@ struct ConcurrencyLimits {
     mean_id_bytes: u64,
     mean_meta_bytes: u64,
     mean_record_bytes: u64,
+    /// [`record_fixed_bytes`] of the index schema.
+    record_fixed_bytes: u64,
     min_leaf: u32,
     refinement_rounds: u8,
     effective_mem: usize,
@@ -158,13 +172,13 @@ impl ConcurrencyLimits {
         let max_conc = self
             .parallelism
             .clamp(1, if self.in_memory { 16 } else { 8 });
-        // An in-flight source `Record` (about 160 fixed bytes with its vector `Arc` and
-        // field values) plus its routed row and rotated vector.
+        // An in-flight source `Record` plus its routed row and rotated vector.
         let per_row = (self.dim as u64)
             .saturating_mul(4)
             .saturating_add(self.mean_record_bytes)
+            .saturating_add(self.record_fixed_bytes)
             .saturating_add(self.mean_meta_bytes)
-            .saturating_add(160 + ROW_META_BYTES)
+            .saturating_add(ROW_META_BYTES)
             .max(1);
         let avail = (self.effective_mem.saturating_sub(plan_footprint) / 2).max(1) as u64;
         let max_in_flight_rows = usize::try_from(avail / per_row)
@@ -330,6 +344,7 @@ impl<B: Backend> PipelineContext<B> {
             mean_id_bytes: shard.sampled_mean_id_bytes,
             mean_meta_bytes: shard.sampled_mean_meta_bytes,
             mean_record_bytes: shard.sampled_mean_record_bytes,
+            record_fixed_bytes: record_fixed_bytes(manifest.config()),
             min_leaf: manifest.config().min_leaf_partition_entries(),
             refinement_rounds: build_options.refinement_rounds,
             effective_mem: options.memory_bytes,
@@ -1138,6 +1153,22 @@ mod tests {
             )
         });
         assert!(bounded_source(exact, 3).all(|item| item.is_ok()));
+
+        // A failing surplus item reports the source's own error.
+        let failing = (0..4_u32).map(|i| {
+            if i == 3 {
+                return Err(Error::new(ErrorKind::Backend));
+            }
+            Record::new(
+                Bytes::copy_from_slice(&i.to_be_bytes()),
+                vec![1.0],
+                Vec::new(),
+            )
+        });
+        let kinds: Vec<Option<ErrorKind>> = bounded_source(failing, 3)
+            .map(|item| item.err().map(|e| e.kind()))
+            .collect();
+        assert_eq!(kinds, [None, None, None, Some(ErrorKind::Backend)]);
     }
 
     #[test]
@@ -1148,6 +1179,7 @@ mod tests {
             mean_id_bytes: 16,
             mean_meta_bytes: 32,
             mean_record_bytes: 768 * 4 + 64,
+            record_fixed_bytes: 160,
             min_leaf: 64,
             refinement_rounds: 4,
             effective_mem: 512 * mib,

@@ -116,7 +116,7 @@ where
 /// [`source::encode_leaf_row_fields`] bytes (empty iff the schema has no non-Tree-Key fields),
 /// deferring typed `Value` decoding until leaf emission; the Record ID and Tree Key are never
 /// repeated inside it. `record_fp` is the [`source::record_fingerprint`] of the raw source
-/// vector (which the stored rotated vector no longer reveals) and leaf fields; Wave 0
+/// vector (which the stored rotated vector no longer reveals), leaf fields, and payload; Wave 0
 /// copies it into the row's `ShardLocations` entry so `EmitRecords` can reject a record
 /// that differs from the one its Leaf Entry was coded from.
 #[derive(Clone)]
@@ -301,8 +301,11 @@ pub(crate) fn ingest_records(
         let vec_start = batch_vecs.len();
         batch_vecs.resize(vec_start + dim, 0.0);
         kernel.preprocess_into(record.vector(), &mut batch_vecs[vec_start..vec_start + dim])?;
-        let record_fp =
-            source::record_fingerprint(record.vector(), packed_fields.get(1..).unwrap_or_default());
+        let record_fp = source::record_fingerprint(
+            record.vector(),
+            packed_fields.get(1..).unwrap_or_default(),
+            record.payload().map(Bytes::as_ref),
+        );
         batch_meta.push((
             CompactMeta {
                 tree_key,
@@ -2683,7 +2686,7 @@ mod tests {
             let raw: Vec<f32> = (0..8)
                 .map(|d| ((i * 17 + d * 31) % 97) as f32 / 10.0)
                 .collect();
-            let record_fp = source::record_fingerprint(&raw, &packed[1..]);
+            let record_fp = source::record_fingerprint(&raw, &packed[1..], None);
             let meta = CompactMeta {
                 tree_key: tk.clone(),
                 id,

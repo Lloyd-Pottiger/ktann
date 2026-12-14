@@ -1178,7 +1178,7 @@ pub(crate) async fn advance_observed<B: Backend>(
                     ..
                 })) => StepOutcome::status(StepStatus::Exposed),
                 Some(topology::SplitStart::Exposure(_)) | None => {
-                    StepOutcome::status(StepStatus::IDLE)
+                    StepOutcome::status(StepStatus::Idle)
                 }
             })
         }
@@ -1219,7 +1219,7 @@ pub(crate) async fn advance_observed<B: Backend>(
             .await
         }
         PartitionTransition::ReceivingSplit { .. } | PartitionTransition::Merging => {
-            Ok(StepOutcome::status(StepStatus::IDLE))
+            Ok(StepOutcome::status(StepStatus::Idle))
         }
     }
 }

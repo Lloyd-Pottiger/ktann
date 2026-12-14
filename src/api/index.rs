@@ -439,6 +439,10 @@ impl<B: Backend> Index<B> {
 
     /// Executes a mutation batch and offers only its committed maintenance.
     /// Losing maintenance discoveries does not affect correctness.
+    ///
+    /// Every committed batch, and every batch whose commit outcome is unknown
+    /// (it may have landed), requests a hint confirmation scan: source leaves a
+    /// delete or move-out left undersized reach maintenance only through it.
     async fn run_mutations(
         &self,
         operation: Operation,
@@ -461,7 +465,12 @@ impl<B: Backend> Index<B> {
                     Ok(report)
                 },
             )
-            .await?;
+            .await
+            .inspect_err(|error| {
+                if error.kind() == ErrorKind::CommitOutcomeUnknown {
+                    self.runtime.inner.request_hint_confirmation(&self.manifest);
+                }
+            })?;
         if !report.maintenance.is_empty() {
             self.runtime
                 .inner

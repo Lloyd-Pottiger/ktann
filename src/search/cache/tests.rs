@@ -1302,7 +1302,7 @@ fn one_hit_record_churn_preserves_leaves_avoids_write_locks_and_bounds_metadata(
 }
 
 #[test]
-fn has_leaf_batch_probes_presence_without_metrics_or_cross_tier_leakage() {
+fn probe_leaf_batch_reports_resident_sizes_without_metrics_or_cross_tier_leakage() {
     let tree = tree_id();
     let cache = PartitionCache::new(1 << 20);
     let vec_data: Arc<[f32]> = Arc::from([1.0_f32; 8]);
@@ -1316,22 +1316,29 @@ fn has_leaf_batch_probes_presence_without_metrics_or_cross_tier_leakage() {
     let recorder = DebuggingRecorder::new();
     let snapshotter = recorder.snapshotter();
     let present = metrics::with_local_recorder(&recorder, || {
-        cache.has_leaf_batch(
+        cache.probe_leaf_batch(
             index(),
             &[(tree, pk(1)), (tree, pk(2)), (tree, pk(3)), (tree, pk(4))],
         )
     });
-    assert_eq!(present, vec![true, false, false, false]);
+    let leaf = cached_leaf_body(5, &[b"a"]);
+    let BodyEntries::Leaf { body } = leaf.entries() else {
+        unreachable!("a leaf body");
+    };
+    assert_eq!(
+        present,
+        vec![Some((body.entry_heap_bytes(), 1)), None, None, None]
+    );
     assert_eq!(
         counter_sum(&snapshot_counters(&snapshotter), "ktann.cache.lookup", &[]),
         0,
-        "has_leaf_batch must not emit cache lookup metrics"
+        "probe_leaf_batch must not emit cache lookup metrics"
     );
 
     let disabled = PartitionCache::new(0);
     assert_eq!(
-        disabled.has_leaf_batch(index(), &[(tree, pk(1)), (tree, pk(2))]),
-        vec![false, false]
+        disabled.probe_leaf_batch(index(), &[(tree, pk(1)), (tree, pk(2))]),
+        vec![None, None]
     );
     cache.assert_invariants();
 }
@@ -1563,6 +1570,61 @@ async fn near_full_leaves_of_common_shapes_load_in_one_wave_round() {
             );
         }
     }
+}
+
+/// Under a wave cap far below one Leaf Entry, each leg still pages at least one
+/// FastScan block of static entry allowances, so a full 768D leaf loads in about
+/// `entries / BLOCK` rounds rather than one entry per round.
+#[tokio::test]
+async fn tiny_wave_caps_page_whole_blocks_of_leaf_entries() {
+    let dimension = 768;
+    let manifest = test_manifest(
+        7,
+        IndexConfig::new(dimension, Metric::L2).expect("config"),
+        [7; 32],
+    );
+    let vector: Vec<f32> = (0..dimension).map(|d| (d % 7) as f32 - 3.0).collect();
+    let code = ValidatedRaBitQ::encode_origin(&vector)
+        .map(ValidatedRaBitQ::into_bytes)
+        .expect("code");
+    let entries = 510_u32;
+    let (key, value) = center_item(&manifest, 1);
+    let mut data = BTreeMap::from([(key, value)]);
+    for i in 0..entries {
+        let mut id = vec![b'r'; 64];
+        id[..4].copy_from_slice(&i.to_be_bytes());
+        let key = keys::leaf_entry_key(index(), tree_id(), pk(1), &Bytes::from(id))
+            .expect("leaf entry key");
+        let entry = LeafEntry::new(Vec::new(), code.clone());
+        data.insert(key, encode(&manifest, &PersistentValue::LeafEntry(entry)));
+    }
+    let max_item = data.iter().map(|(k, v)| k.len() + v.len()).max().unwrap();
+    let mut txn = ReadLogicalTxn::for_index(mock_txn(data), &manifest);
+    load_bodies_lockstep(
+        &mut txn,
+        &manifest,
+        leaf_scans(&manifest, &[entries], 3),
+        None,
+        BODY_SCAN_LIMITS,
+        1,
+        &|| Ok(()),
+    )
+    .await
+    .expect("tiny-cap leaf load");
+    let raw = txn.into_raw();
+    let block = crate::search::rabitq::BLOCK;
+    assert!(
+        raw.scans <= (entries as usize).div_ceil(block) + 2,
+        "{} rounds",
+        raw.scans
+    );
+    let floor =
+        super::LeafSizeObserver::default().leaf_body_bytes(block, dimension) - (2 * dimension + 64);
+    assert!(
+        raw.batch_scan_bytes
+            .iter()
+            .all(|&bytes| bytes <= floor + max_item)
+    );
 }
 
 /// A cold 768D `InternalBody` exceeding both 2 MiB wire bytes and 2,048 items

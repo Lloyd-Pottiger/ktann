@@ -115,8 +115,8 @@ pub struct UnitReceipt {
     pub(crate) tree_manifests: Vec<(Bytes, TreeId, PartitionKey)>,
     /// Sum of `RecordLocation` membership digests `(tree id, leaf key, id, fields)` over the
     /// written `VectorRecord`s. Tree Keys are bound to tree IDs by the `ShardLocations`
-    /// per-tree digests, and each record's vector and leaf fields to its routed row by the
-    /// per-location record fingerprint `EmitRecords` checks, not here.
+    /// per-tree digests, and each record's vector, leaf fields, and payload to its routed
+    /// row by the per-location record fingerprint `EmitRecords` checks, not here.
     pub(crate) location_digest: MultisetDigest,
     /// Sum of `LeafEntry` membership digests `(tree id, leaf key, id, fields)`.
     pub(crate) entry_digest: MultisetDigest,

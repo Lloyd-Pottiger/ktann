@@ -40,9 +40,7 @@ pub(crate) enum Preflight<'m, T> {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum StepStatus {
     /// No work was needed or the partition became ineligible.
-    /// `wait_for_completion` is `true` only when a `Ready` merge could not
-    /// begin because no legal same-level `Ready` target existed.
-    Idle { wait_for_completion: bool },
+    Idle,
     /// A durable merge transition began (`Ready -> Merging`).
     Began,
     /// Both split targets became exposed (`Ready -> DrainingSplit`).
@@ -51,15 +49,10 @@ pub(crate) enum StepStatus {
     Drained,
     /// A durable split or merge completed and updated tree topology.
     TopologyCompleted,
-    /// A `Merging` source currently has no legal same-level `Ready` target.
+    /// A merge cannot advance until a same-level `Ready` target exists: a
+    /// `Ready` source could not begin, or a `Merging` source could not drain.
+    /// Nothing was committed.
     Stalled,
-}
-
-impl StepStatus {
-    /// No work was needed and no completion is awaited.
-    pub(crate) const IDLE: Self = Self::Idle {
-        wait_for_completion: false,
-    };
 }
 
 /// Flat outcome returned by one directly dispatched Fixup step.

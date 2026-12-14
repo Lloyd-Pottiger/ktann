@@ -247,11 +247,12 @@ impl FixupQueue {
     /// (`None` when the turn was aborted), goes back in line through
     /// [`Self::yield_back`]: a yielded turn always does, and a settled or
     /// stalled turn does when the key was offered again while it ran (its
-    /// snapshot may predate that offer). Only a fresh offer sets that mark, so a
-    /// stalled key cannot loop without new commits; unmarked, it stays under
-    /// `HintScanner`'s stall parking. A retired turn never does, so jittered
-    /// error backoff governs its retry; [`Self::finish`] then clears its rerun
-    /// mark.
+    /// snapshot may predate that offer). Any offer of the running key sets that
+    /// mark, including admissions from scans run for commits, deferral wakeups,
+    /// error backoff, or saturation; a stalled key reruns once per such offer
+    /// and otherwise stays under `HintScanner`'s stall parking. A retired turn
+    /// never does, so jittered error backoff governs its retry;
+    /// [`Self::finish`] then clears its rerun mark.
     fn requeue_after(&mut self, key: &FixupKey, execution: Option<FixupExecution>) -> bool {
         match execution {
             Some(FixupExecution::Yielded) => true,

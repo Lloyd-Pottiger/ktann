@@ -629,7 +629,7 @@ pub(crate) async fn advance_observed<'b, B: Backend>(
             let Some(started) =
                 start_merge(backend, manifest, tree_id, partition, ctx, authority).await?
             else {
-                return Ok(StepOutcome::status(StepStatus::IDLE));
+                return Ok(StepOutcome::status(StepStatus::Idle));
             };
             Ok(match started {
                 topology::MergeOrBegin::CompletedAtomic {
@@ -654,10 +654,8 @@ pub(crate) async fn advance_observed<'b, B: Backend>(
                         topology::MergeStart::Started | topology::MergeStart::AlreadyMerging => {
                             StepStatus::Began
                         }
-                        topology::MergeStart::NotEligible => StepStatus::IDLE,
-                        topology::MergeStart::NoReadyTarget => StepStatus::Idle {
-                            wait_for_completion: true,
-                        },
+                        topology::MergeStart::NotEligible => StepStatus::Idle,
+                        topology::MergeStart::NoReadyTarget => StepStatus::Stalled,
                     };
                     StepOutcome {
                         status,
@@ -691,7 +689,7 @@ pub(crate) async fn advance_observed<'b, B: Backend>(
             })
             .await
         }
-        _ => Ok(StepOutcome::status(StepStatus::IDLE)),
+        _ => Ok(StepOutcome::status(StepStatus::Idle)),
     }
 }
 

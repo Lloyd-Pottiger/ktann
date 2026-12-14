@@ -923,11 +923,12 @@ pub(crate) enum SortedRecordSource<'a> {
 /// `RecordLocation` in strictly ascending Record-ID order under `memory_share`.
 ///
 /// Records that disagree with `locs` (a missing, extra, or reordered Record ID, another
-/// Tree Key, or a vector or leaf field whose record fingerprint differs from the routed
-/// row's) mean the caller's source changed since Scatter and fail before that record's
-/// KVs are sent, with
-/// `InvalidArgument` in both record forms; spilled frames are a copy of that source, so
-/// only undecodable spill bytes are `Corruption`. Like [`run_unit_body`], `check` also
+/// Tree Key, or a vector, leaf field, or payload whose record fingerprint differs from the
+/// routed row's) mean the caller's source changed since Scatter and fail before that
+/// record's KVs are sent, with `InvalidArgument` in both record forms; spilled frames are a
+/// copy of that source, so only undecodable spill bytes are `Corruption`. Because every
+/// record KV is a blind put, the fingerprint's payload coverage is what keeps an earlier
+/// failed attempt from leaving an `OpaquePayload` a later attempt does not write. Like [`run_unit_body`], `check` also
 /// fails once a commit lane of `sender` failed.
 #[expect(
     clippy::too_many_arguments,
@@ -1016,8 +1017,12 @@ pub(crate) fn emit_records_body(
             }
         };
 
-        if source::serving_record_fingerprint(dimension, &record_bytes, &fields_bytes)?
-            != expected_fp
+        if source::serving_record_fingerprint(
+            dimension,
+            &record_bytes,
+            &fields_bytes,
+            payload_bytes.as_deref(),
+        )? != expected_fp
         {
             return Err(Error::invalid_argument());
         }

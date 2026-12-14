@@ -78,8 +78,10 @@ its turn ends settled, stalled, or yielded, because that turn may have read its
 snapshot before the offering commit and settled or stalled on stale state. A
 turn stalls when a merge (a `Merging` source or a `Ready` merge candidate) has
 no legal same-level `Ready` target; without such an offer a stalled key stays
-parked until a same-tree topology completion, and a failed turn is not requeued
-but retried under jittered error backoff. Queue full or
+parked until a same-tree topology completion in this Runtime (a completion in
+another Runtime releases it only through the periodic sweep or that peer's own
+confirmation scan, which admits the source to the peer's queue), and a failed
+turn is not requeued but retried under jittered error backoff. Queue full or
 worker loss is observable without affecting correctness.
 
 Every actionable partition carries an advisory zero-value `MaintenanceHint` key
@@ -147,8 +149,8 @@ bounded `last_seen` map (capped at `fixup_queue_capacity`) storing observed
 `Merging` partitions that are not already admitted in `FixupQueue`, plus a
 bounded `retry_owned` set for keys whose local worker hit a transient error.
 When `last_seen` is full, a new observation evicts only the least recently
-touched stale entry (`now >= ready_at + interval`) and is otherwise dropped so
-fresh observations deterministically reach takeover:
+touched stale entry (`now >= ready_at + interval`, or already taken over) and
+is otherwise dropped so fresh observations deterministically reach takeover:
 
 - **First external sight**: record `(state, entry_count)` from the scan-page
   view and defer without admitting to `FixupQueue` or taking write locks for a
@@ -159,8 +161,10 @@ fresh observations deterministically reach takeover:
   disappeared, its stale hint is cleaned with zero conflicts; if `entry_count`
   decreased or `state` changed, an active remote writer is making progress —
   update the snapshot and re-defer; if unchanged after the full interval, the
-  remote writer stalled or crashed — clear the observation and admit to
-  `FixupQueue` immediately.
+  remote writer stalled or crashed — admit to `FixupQueue` immediately, keeping
+  the observation (evictable at once) so later sightings with the same `state`
+  and `entry_count` admit without another deferral. Stalled `Merging` sources
+  therefore do not re-arm each other's deferred rescans.
 - **No self-deferral & zero-interval override**: foreground offers, follow-ups,
   and yielded continuations enter `FixupQueue` directly without passing through
   `HintScanner`, already-admitted partitions are skipped by the probe, and
@@ -168,8 +172,9 @@ fresh observations deterministically reach takeover:
   `with_recovery_probe_interval(Duration::ZERO)` disables deferral so
   rediscovered partitions admit immediately. With
   `with_background_hint_sweep(None)`, deferred waits arm `HintScanner`'s single
-  sleep deadline and settled workers and `HintScanner` sleep indefinitely with
-  zero polling.
+  sleep deadline; once every rediscovered partition is admitted or taken over,
+  settled and stalled workers and `HintScanner` sleep indefinitely with zero
+  polling.
 
 ## 4. Online loading and Bulk Build
 
