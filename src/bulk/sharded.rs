@@ -115,12 +115,15 @@ where
 /// `fields` holds only the row's non-Tree-Key fields as canonical
 /// [`source::encode_leaf_row_fields`] bytes (empty iff the schema has no non-Tree-Key fields),
 /// deferring typed `Value` decoding until leaf emission; the Record ID and Tree Key are never
-/// repeated inside it.
+/// repeated inside it. `vector_fp` is the [`source::vector_fingerprint`] of the raw source
+/// vector, which the stored rotated vector no longer reveals, so the Leaf Entry membership
+/// digest binds the exact vector the record pass must write.
 #[derive(Clone)]
 pub(crate) struct CompactMeta {
     pub tree_key: TreeKey,
     pub id: Bytes,
     pub fields: Bytes,
+    pub vector_fp: u64,
 }
 
 /// Contiguous column-style storage for one Coarse Shard's routing rows.
@@ -143,13 +146,9 @@ impl ShardRows {
         }
     }
 
-    fn push_packed(&mut self, tree_key: TreeKey, id: Bytes, fields: Bytes, rot_vec: &[f32]) {
+    fn push_packed(&mut self, meta: CompactMeta, rot_vec: &[f32]) {
         self.vectors.extend_from_slice(rot_vec);
-        self.rows.push(CompactMeta {
-            tree_key,
-            id,
-            fields,
-        });
+        self.rows.push(meta);
     }
 
     /// Returns the rotated vector of row `row_idx`.
@@ -204,15 +203,14 @@ pub(crate) fn ingest_records(
     let mut bucket_counts = vec![0_u64; num_buckets];
     let mut record_count = 0_u64;
 
-    let mut batch_meta: Vec<(TreeKey, Bytes, Bytes, Option<usize>)> =
-        Vec::with_capacity(ROUTE_BATCH_ROWS);
+    let mut batch_meta: Vec<(CompactMeta, Option<usize>)> = Vec::with_capacity(ROUTE_BATCH_ROWS);
     let mut batch_vecs: Vec<f32> = Vec::with_capacity(ROUTE_BATCH_ROWS.saturating_mul(dim));
     let mut batch_shards = [0_u32; ROUTE_BATCH_ROWS];
     let mut sub_vecs: Vec<f32> = Vec::new();
     let mut sub_pos: Vec<usize> = Vec::new();
     let mut sub_shards: Vec<u32> = Vec::new();
 
-    let flush_batch = |batch_meta: &mut Vec<(TreeKey, Bytes, Bytes, Option<usize>)>,
+    let flush_batch = |batch_meta: &mut Vec<(CompactMeta, Option<usize>)>,
                        batch_vecs: &mut Vec<f32>,
                        batch_shards: &mut [u32; ROUTE_BATCH_ROWS],
                        sub_vecs: &mut Vec<f32>,
@@ -223,20 +221,20 @@ pub(crate) fn ingest_records(
         if n == 0 {
             return;
         }
-        let first_heavy = batch_meta[0].3;
-        if batch_meta.iter().all(|m| m.3 == first_heavy) {
+        let first_heavy = batch_meta[0].1;
+        if batch_meta.iter().all(|m| m.1 == first_heavy) {
             if let Some(h_idx) = first_heavy {
                 plan.route_heavy_batch(kernel, h_idx, batch_vecs, &mut batch_shards[..n]);
             } else {
-                for (i, (tk, _, _, _)) in batch_meta.iter().enumerate() {
-                    batch_shards[i] = plan.route_light_shard(tk);
+                for (i, (meta, _)) in batch_meta.iter().enumerate() {
+                    batch_shards[i] = plan.route_light_shard(&meta.tree_key);
                 }
             }
         } else {
             let mut routed = [false; ROUTE_BATCH_ROWS];
-            for (i, (tk, _, _, heavy_idx)) in batch_meta.iter().enumerate() {
+            for (i, (meta, heavy_idx)) in batch_meta.iter().enumerate() {
                 if heavy_idx.is_none() {
-                    batch_shards[i] = plan.route_light_shard(tk);
+                    batch_shards[i] = plan.route_light_shard(&meta.tree_key);
                     routed[i] = true;
                 }
             }
@@ -244,13 +242,13 @@ pub(crate) fn ingest_records(
                 if routed[i] {
                     continue;
                 }
-                let Some(h_idx) = batch_meta[i].3 else {
+                let Some(h_idx) = batch_meta[i].1 else {
                     continue;
                 };
                 sub_vecs.clear();
                 sub_pos.clear();
                 for j in i..n {
-                    if !routed[j] && batch_meta[j].3 == Some(h_idx) {
+                    if !routed[j] && batch_meta[j].1 == Some(h_idx) {
                         routed[j] = true;
                         sub_pos.push(j);
                         sub_vecs.extend_from_slice(&batch_vecs[j * dim..(j + 1) * dim]);
@@ -263,14 +261,9 @@ pub(crate) fn ingest_records(
                 }
             }
         }
-        for (i, (tree_key, id, packed_fields, _)) in batch_meta.drain(..).enumerate() {
+        for (i, (meta, _)) in batch_meta.drain(..).enumerate() {
             let shard = batch_shards[i] as usize;
-            rows_by_shard[shard].push_packed(
-                tree_key,
-                id,
-                packed_fields,
-                &batch_vecs[i * dim..(i + 1) * dim],
-            );
+            rows_by_shard[shard].push_packed(meta, &batch_vecs[i * dim..(i + 1) * dim]);
         }
         batch_vecs.clear();
     };
@@ -307,7 +300,15 @@ pub(crate) fn ingest_records(
         let vec_start = batch_vecs.len();
         batch_vecs.resize(vec_start + dim, 0.0);
         kernel.preprocess_into(record.vector(), &mut batch_vecs[vec_start..vec_start + dim])?;
-        batch_meta.push((tree_key, record.id().clone(), packed_fields, heavy_idx));
+        batch_meta.push((
+            CompactMeta {
+                tree_key,
+                id: record.id().clone(),
+                fields: packed_fields,
+                vector_fp: source::vector_fingerprint(record.vector()),
+            },
+            heavy_idx,
+        ));
         if batch_meta.len() == ROUTE_BATCH_ROWS {
             flush_batch(
                 &mut batch_meta,
@@ -1724,7 +1725,7 @@ pub(crate) fn encode_leaf_slice(
         let routing = leaf.centroid.quantize()?;
         let entries = leaf.members.iter().map(|&row_idx| {
             let row = &rows.rows[row_idx];
-            (&row.id, rows.vector(row_idx), &row.fields)
+            (&row.id, rows.vector(row_idx), &row.fields, row.vector_fp)
         });
         emitter.push_leaf(
             assign.tree_id,
@@ -2167,6 +2168,7 @@ impl ScratchWriter {
         self.sized(row.tree_key.as_bytes())?;
         self.sized(&row.id)?;
         self.sized(&row.fields)?;
+        self.u64(row.vector_fp);
         self.f32s(vec)
     }
 
@@ -2297,15 +2299,21 @@ impl<'a> ScratchCursor<'a> {
         has_leaf_fields: bool,
         tree_types: &[DataType],
         vec_buf: &mut [f32],
-    ) -> Result<(TreeKey, Bytes, Bytes)> {
+    ) -> Result<CompactMeta> {
         let tree_key = self.tree_key(tree_types)?;
         let id = self.bytes(1, MAX_RECORD_ID_BYTES)?;
         let fields = self.bytes(0, MAX_VALUE_BYTES)?;
         if has_leaf_fields == fields.is_empty() {
             return Err(corrupt());
         }
+        let vector_fp = self.u64()?;
         self.f32s_into(vec_buf)?;
-        Ok((tree_key, id, fields))
+        Ok(CompactMeta {
+            tree_key,
+            id,
+            fields,
+            vector_fp,
+        })
     }
 
     pub(crate) fn finish(self) -> Result<()> {
@@ -2353,16 +2361,16 @@ fn decode_rows_from_cursor(
     if rows == 0 {
         return Ok(());
     }
-    let (has_leaf_fields, dim, min_row_bytes) = row_codec_params(manifest, 12)?;
+    // Three `u32` length prefixes plus the `u64` vector fingerprint.
+    let (has_leaf_fields, dim, min_row_bytes) = row_codec_params(manifest, 20)?;
     let (types, type_count) = manifest.tree_key_types();
     r.check_min_items(rows, min_row_bytes)?;
     dst.rows.reserve(rows.min(65_536));
     dst.vectors.reserve(rows.min(65_536).saturating_mul(dim));
     let mut vec_f32 = vec![0.0_f32; dim];
     for _ in 0..rows {
-        let (tree_key, id, fields) =
-            r.compact_row(has_leaf_fields, &types[..type_count], &mut vec_f32)?;
-        dst.push_packed(tree_key, id, fields, &vec_f32);
+        let meta = r.compact_row(has_leaf_fields, &types[..type_count], &mut vec_f32)?;
+        dst.push_packed(meta, &vec_f32);
     }
     Ok(())
 }
@@ -2666,7 +2674,13 @@ mod tests {
             let raw: Vec<f32> = (0..8)
                 .map(|d| ((i * 17 + d * 31) % 97) as f32 / 10.0)
                 .collect();
-            rows.push_packed(tk.clone(), id, packed, &kernel.preprocess(&raw).unwrap());
+            let meta = CompactMeta {
+                tree_key: tk.clone(),
+                id,
+                fields: packed,
+                vector_fp: source::vector_fingerprint(&raw),
+            };
+            rows.push_packed(meta, &kernel.preprocess(&raw).unwrap());
         }
         let mut last_seq = None;
         for rounds in [0_u8, 2] {
@@ -2811,6 +2825,16 @@ mod tests {
         assert_eq!(decoded.tree_digests, batch.tree_digests);
     }
 
+    /// Metadata of one field-less test row with Record ID `id`.
+    fn row_meta(tree_key: &TreeKey, id: u32) -> CompactMeta {
+        CompactMeta {
+            tree_key: tree_key.clone(),
+            id: Bytes::copy_from_slice(&id.to_be_bytes()),
+            fields: Bytes::new(),
+            vector_fp: 0,
+        }
+    }
+
     #[test]
     fn flat_lloyd_handles_mutual_swaps_top2_fallback_and_exact_neighbors() {
         let tk = TreeKey::encode(&[], &[]).unwrap();
@@ -2819,12 +2843,7 @@ mod tests {
         let kernel1 = VectorKernel::new(1, Metric::L2, [2; 32]).unwrap();
         let mut rows = ShardRows::new(1);
         for (id, x) in [(0_u32, 0.0_f32), (1, 1.0), (2, 9.0), (3, 10.0)] {
-            rows.push_packed(
-                tk.clone(),
-                Bytes::copy_from_slice(&id.to_be_bytes()),
-                Bytes::new(),
-                &[x],
-            );
+            rows.push_packed(row_meta(&tk, id), &[x]);
         }
         let mut leaves = vec![
             ShardLeaf {
@@ -2869,12 +2888,7 @@ mod tests {
             (4, 5.1 * scale),
             (5, 3.0 * scale),
         ] {
-            rows_big.push_packed(
-                tk.clone(),
-                Bytes::copy_from_slice(&id.to_be_bytes()),
-                Bytes::new(),
-                &[x],
-            );
+            rows_big.push_packed(row_meta(&tk, id), &[x]);
         }
         let mut leaves_big = vec![
             ShardLeaf {

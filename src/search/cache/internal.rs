@@ -456,7 +456,7 @@ impl CachedBody {
     }
 
     /// Accounted decoded byte footprint of this body (excluding the cache slot
-    /// envelope and owned Tree Key bytes).
+    /// envelope).
     #[must_use]
     pub(super) const fn bytes(&self) -> u64 {
         self.bytes

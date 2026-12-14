@@ -345,7 +345,7 @@ write the backend. Internally each receipt carries:
 | `records`, `leaf_entries`, `kvs` | Vector Records, Leaf Entries, and total serving KVs written |
 | `partitions` | Closed Partition Key spans `(TreeId, first, last)` written; `ROOT` is the span `[1, 1]` |
 | `tree_manifests` | `(TreeKey, TreeId, root)` of every `TreeManifest` + `TreeReverse` pair written |
-| `location_digest`, `entry_digest` | Multiset digests of `RecordLocation` and `LeafEntry` membership `(tree_id, pk, id, fields)`; each record's Tree Key is bound to its `tree_id` by the `ShardLocations` per-tree digest table |
+| `location_digest`, `entry_digest` | Multiset digests of `RecordLocation` and `LeafEntry` membership `(tree_id, pk, id, fields, vector_fp)`, where `vector_fp` is the `xxh3_64` of the record's canonical little-endian vector bits (taken from the written `VectorRecord`, and for Leaf Entries carried from Scatter in each routed row because the coded vector is rotated); each record's Tree Key is bound to its `tree_id` by the `ShardLocations` per-tree digest table |
 | `partition_digest`, `child_digest` | Multiset digests of non-root partition centroids `(tree_id, pk, centroid)` and of Child Entries `(tree_id, child_pk, centroid)` |
 
 Digests are the shared 128-bit
@@ -420,7 +420,11 @@ unified [`ShuffleStore`](../../src/bulk/spill.rs), scatters Pass 2 into `vec`,
 drops `BuildPlan` and `ShardPlan`, claims a new epoch, runs Wave 0 (`EmitShard`,
 emitting `loc` and `upper`), runs Wave 1a (`EmitTreeTop`), buckets Pass 3
 `source()` into `rec` (after `vec` is freed), runs Wave 1b (`EmitRecords`), and
-publishes its receipts. A restart repeats everything in a new epoch.
+publishes its receipts. A restart repeats everything in a new epoch. A source
+that changes between passes fails in both modes: a different record count, or a
+Record ID or Tree Key that disagrees with Wave 0's `ShardLocations`, with
+`InvalidArgument` before or during Wave 1b; changed leaf fields or vectors fail
+publication conservation (§3.5, equation 5).
 
 Every stage and unit is one crate-internal function over typed inputs that
 returns typed outputs and its receipt. The public primitives decode artifacts

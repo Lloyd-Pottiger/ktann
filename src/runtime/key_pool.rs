@@ -124,9 +124,6 @@ struct PoolTable {
 }
 
 impl PoolTable {
-    /// Returns the pool of `index`, inserting it (and evicting the least
-    /// recently used entry at capacity) when absent. The evicted entry is
-    /// returned so the caller drops it outside the table lock.
     /// Returns the pool of `index` when present, marking it most recently used.
     fn touch(&mut self, index: LogicalIndexId) -> Option<Arc<IndexKeyPool>> {
         self.next_tick = self.next_tick.wrapping_add(1);
@@ -135,6 +132,9 @@ impl PoolTable {
         Some(Arc::clone(&entry.pool))
     }
 
+    /// Returns the pool of `index`, inserting it (and evicting the least
+    /// recently used entry at capacity) when absent. The evicted entry is
+    /// returned so the caller drops it outside the table lock.
     fn get_or_insert(&mut self, index: LogicalIndexId) -> (Arc<IndexKeyPool>, Option<PoolEntry>) {
         if let Some(pool) = self.touch(index) {
             return (pool, None);

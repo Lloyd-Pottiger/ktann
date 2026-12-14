@@ -312,10 +312,12 @@ trip:
   structure never affects a visit, and one point read per leaf in the dense
   counter family keeps metadata reads as cheap as a single-key header. Before
   issuing a leaf metadata wave, traversal probes `PartitionCache::has_leaf_batch`
-  over the bounded prefix of leaf candidates (capped by `BODY_PREFETCH_BATCH`,
-  `BODY_PREFETCH_MAX_BYTES.min(working_byte_limit)`, and under `EffectiveLeaves`
-  the first sub-batch's credit ceiling): warm leaves read `LeafCounter` only,
-  while cold leaves pipeline `LeafCounter` point gets and first-page
+  over the wave's leaf candidates (under `EffectiveLeaves`, only the first
+  sub-batch, bounded by `BODY_PREFETCH_BATCH` and its credit ceiling): warm
+  leaves read `LeafCounter` only, while the leading cold leaves, capped by
+  `BODY_PREFETCH_BATCH` and the wave byte cap
+  `BODY_PREFETCH_MAX_BYTES.min(working_byte_limit)` (at a max-capacity leaf
+  estimate each), pipeline `LeafCounter` point gets and first-page
   `LeafCenter..LeafEntries` scans concurrently in one round trip via
   `ReadLogicalTxn::batch_get_and_scan_raw`. `LeafCounter` validation and
   `prepare_visit` still execute first in exact deterministic frontier order so
@@ -332,10 +334,23 @@ completely state-blind and coalesces multi-tree roots into the ordinary
 metadata/body batching path while preserving deterministic visit order.
 
 Cache body misses load via unified `scan_bodies_lockstep`: up to
-`BODY_PREFETCH_BATCH = 512` misses per wave (soft byte cap
-`BODY_PREFETCH_MAX_BYTES = 64 MiB`) issue `batch_scan_raw_validated` in lockstep
-across continuation pages (`BODY_SCAN_LIMITS`: 8,192 items / 4 MiB per leg, so both default-capacity leaves and 4,096-child 768D internal partitions load in one page),
+`BODY_PREFETCH_BATCH = 512` misses per wave, admitted while their estimated
+decoded bytes stay within the wave byte cap (`BODY_PREFETCH_MAX_BYTES = 64 MiB`
+within `working_byte_limit`; a single larger partition is always admitted),
+issue `batch_scan_raw_validated` in lockstep across continuation pages,
 validating complete body counts before batch-installing into `PartitionCache`.
+Estimates count entry codes and a Record ID allowance but not filter fields, so
+the cap is enforced on raw page bytes instead: in every round, including the
+speculative first pages, each active leg pages an even share of the wave cap,
+at least 128 KiB (`BODY_PREFETCH_MAX_BYTES / BODY_PREFETCH_BATCH`) and at most
+`BODY_SCAN_LIMITS` (8,192 items / 4 MiB). A round thus reads at most the cap
+(or `legs * 128 KiB` under a smaller working limit, never above 64 MiB), plus
+one oversized first item per leg; legs left unfinished get a larger share in
+the next round. A full 512-leg wave gives each leg 128 KiB, which holds a
+default-capacity 768D leaf (about 78-93 KB raw with 8-36 byte Record IDs) in one
+page, and a lone 4,096-child 768D internal partition still loads in one 4 MiB
+page; field-heavy or overfull leaves, or a large internal partition sharing a
+wave with many leaves, take extra rounds instead of exceeding the cap.
 CPU work scheduling (`CoopBudget` yielding) is governed by
 [Runtime ownership](runtime-operations.md#1-runtime-ownership).
 

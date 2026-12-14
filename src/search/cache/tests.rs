@@ -614,6 +614,7 @@ async fn load(
                 vec![scan],
                 Some(cache),
                 BODY_SCAN_LIMITS,
+                usize::MAX,
                 &|| Ok(()),
             )
             .await?
@@ -668,6 +669,7 @@ async fn cancellation_between_body_pages_leaves_cache_empty() {
         vec![scan],
         Some(&cache),
         PAGED_SCAN_LIMITS,
+        usize::MAX,
         &check,
     )
     .await
@@ -910,6 +912,7 @@ async fn lockstep_batch_coalesces_continuation_pages_and_caches_in_order() {
         scans,
         Some(&cache),
         PAGED_SCAN_LIMITS,
+        usize::MAX,
         &|| Ok(()),
     )
     .await
@@ -963,6 +966,7 @@ async fn lockstep_corruption_in_continuation_page_fails_closed_and_caches_nothin
         scans,
         Some(&cache),
         BODY_SCAN_LIMITS,
+        usize::MAX,
         &|| Ok(()),
     )
     .await
@@ -1431,9 +1435,75 @@ fn leaf_center_cache_serves_hits_falls_back_to_leaf_bodies_respects_bounds_and_e
     small.assert_invariants();
 }
 
+/// Field-heavy leaves whose bodies exceed any entry-count estimate still keep
+/// every lockstep round within the wave's raw byte cap: each leg pages an even
+/// share, and unfinished legs continue in later rounds. Without a cap, one
+/// round reads every body whole.
+#[tokio::test]
+async fn field_heavy_lockstep_rounds_stay_within_the_wave_byte_cap() {
+    let fields = (0..4)
+        .map(|i| FieldSchema::new(format!("blob{i}"), DataType::String))
+        .collect::<Result<Vec<_>>>()
+        .expect("fields");
+    let config = IndexConfig::new(1, Metric::L2)
+        .and_then(|config| config.with_fields(fields))
+        .expect("field config");
+    let manifest = test_manifest(7, config, [7; 32]);
+    let code = ValidatedRaBitQ::encode_origin(&[1.0])
+        .map(ValidatedRaBitQ::into_bytes)
+        .expect("code");
+    let (leaves, entries) = (4_u64, 100_u32);
+    let mut data = BTreeMap::new();
+    for partition in 1..=leaves {
+        let (key, value) = center_item(&manifest, partition);
+        data.insert(key, value);
+        for id in 0..entries {
+            // About 4 KiB of maximal string fields per entry.
+            let blob = Value::String("x".repeat(1_024));
+            let entry = LeafEntry::new(vec![blob; 4], code.clone());
+            let key = keys::leaf_entry_key(
+                index(),
+                tree_id(),
+                pk(partition),
+                &Bytes::copy_from_slice(&id.to_be_bytes()),
+            )
+            .expect("leaf entry key");
+            data.insert(key, encode(&manifest, &PersistentValue::LeafEntry(entry)));
+        }
+    }
+    let counts = vec![entries; leaves as usize];
+    let cap = 512 * 1024;
+    let mut per_round = Vec::new();
+    for round_bytes in [cap, usize::MAX] {
+        let mut txn = ReadLogicalTxn::for_index(mock_txn(data.clone()), &manifest);
+        let bodies = load_bodies_lockstep(
+            &mut txn,
+            &manifest,
+            leaf_scans(&manifest, &counts, 11),
+            None,
+            BODY_SCAN_LIMITS,
+            round_bytes,
+            &|| Ok(()),
+        )
+        .await
+        .expect("field-heavy load");
+        assert!(
+            bodies
+                .iter()
+                .all(|body| leaf_ids(body).len() == entries as usize)
+        );
+        per_round.push(txn.into_raw().batch_scan_bytes);
+    }
+    let total: usize = data.iter().map(|(k, v)| k.len() + v.len()).sum();
+    assert!(total > 3 * cap, "the fixture must exceed the cap");
+    assert!(per_round[0].len() > 1 && per_round[0].iter().all(|&bytes| bytes <= cap));
+    assert_eq!(per_round[0].iter().sum::<usize>(), total);
+    assert_eq!(per_round[1], vec![total]);
+}
+
 /// A cold 768D `InternalBody` exceeding both 2 MiB wire bytes and 2,048 items
 /// loads in a single `batch_scan` page under `BODY_SCAN_LIMITS` without 1 MiB
-/// lockstep continuation stalls.
+/// lockstep continuation stalls, even as the only leg of a capped search wave.
 #[tokio::test]
 async fn large_cold_internal_body_loads_in_one_scan_page() {
     let manifest = test_manifest(
@@ -1496,6 +1566,7 @@ async fn large_cold_internal_body_loads_in_one_scan_page() {
         vec![scan],
         Some(&cache),
         BODY_SCAN_LIMITS,
+        super::BODY_PREFETCH_MAX_BYTES,
         &|| Ok(()),
     )
     .await

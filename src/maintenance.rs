@@ -3,9 +3,10 @@
 //! This module owns record routing, exact foreground membership changes,
 //! binary K-means tree shape, and the unified persistent split/merge state
 //! machines (design `maintenance.md`). `routing` implements state-aware
-//! descent from a tree root to one write-accepting Leaf Partition with
-//! observed-parent and root-slot validation, plus lazy empty-root tree
-//! creation. `mutation` orchestrates public insert, replacement upsert, delete,
+//! descent from a tree's root (a cached root hint, or the authoritative root
+//! named by `TreeManifest`) to one write-accepting Leaf Partition whose
+//! `Header` alone is write-protected, plus lazy empty-root tree creation.
+//! `mutation` orchestrates public insert, replacement upsert, delete,
 //! and atomic batches over the storage module's typed membership operations
 //! with whole-operation retries. `training` implements the deterministic binary
 //! K-means split training (ADR 0015) whose target centroids the split state

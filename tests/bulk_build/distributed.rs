@@ -16,7 +16,9 @@ use ktann::storage::keys::{self, KeyRange, LogicalKey};
 use ktann_memory::MemoryBackend;
 
 use crate::bulk_driver::{Engine, Faults, Prepared};
-use crate::common::{assert_verified, config, construction_options, record, runtime};
+use crate::common::{
+    assert_verified, config, construction_options, record, runtime, with_contents,
+};
 
 /// One reservation shared by several worker Runtimes over one backend.
 struct Cluster {
@@ -224,7 +226,7 @@ async fn lost_receipts_block_publication_until_units_rerun() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn adversarial_receipts_fail_before_activation() {
     let cluster = Cluster::new(true, 200).await;
-    let (prepared, _, receipts) = cluster.engine.load(Faults::default()).await.unwrap();
+    let (prepared, grant, receipts) = cluster.engine.load(Faults::default()).await.unwrap();
     let map = &prepared.map;
 
     let mut missing = receipts.clone();
@@ -232,6 +234,47 @@ async fn adversarial_receipts_fail_before_activation() {
     assert_eq!(
         cluster.job().publish(missing).await.unwrap_err().kind(),
         ErrorKind::InvalidArgument
+    );
+
+    // A record stream whose vector changed since Scatter yields an `EmitRecords`
+    // receipt that breaks membership conservation, so publication fails closed.
+    let (records_unit, bucket) = map
+        .units()
+        .iter()
+        .find_map(|u| match u.kind {
+            UnitKind::EmitRecords { bucket } => Some((u.id, bucket)),
+            _ => None,
+        })
+        .unwrap();
+    let mut drifted = Engine::<MemoryBackend>::bucket_records(&cluster.engine.records, map, bucket);
+    let mut vector = drifted[0].vector().to_vec();
+    vector[0] += 0.5;
+    drifted[0] = with_contents(&drifted[0], vector, drifted[0].fields().to_vec());
+    let drifted_receipt = cluster
+        .job()
+        .emit_records(
+            &grant,
+            map,
+            records_unit,
+            Engine::<MemoryBackend>::inputs(&prepared, records_unit),
+            drifted.into_iter().map(Ok),
+            &cluster.engine.options[0],
+        )
+        .await
+        .unwrap();
+    let forged: Vec<UnitReceipt> = receipts
+        .iter()
+        .map(|r| {
+            if r.unit() == records_unit {
+                drifted_receipt.clone()
+            } else {
+                r.clone()
+            }
+        })
+        .collect();
+    assert_eq!(
+        cluster.job().publish(forged).await.unwrap_err().kind(),
+        ErrorKind::Corruption
     );
     assert_eq!(
         cluster.job().status().await.unwrap(),
@@ -440,6 +483,30 @@ async fn primitives_reject_bad_artifacts_before_writing() {
     assert_eq!(merged, summary);
     assert_eq!(
         job.shard_map(plan, Vec::new()).await.unwrap_err().kind(),
+        ErrorKind::InvalidArgument
+    );
+
+    // Complete summaries whose totals miss `expected_items` (one split yielded one
+    // record fewer) fail shard_map, as the local driver's scatter count check does.
+    let chunk = cluster
+        .engine
+        .records
+        .len()
+        .div_ceil(plan.scatter_units() as usize);
+    let mut short = Vec::new();
+    for (unit, split) in cluster.engine.records.chunks(chunk).enumerate() {
+        let kept = if unit == 0 { &split[1..] } else { split };
+        let batch: Vec<_> = kept.iter().cloned().map(Ok).collect();
+        let artifacts = job.scatter_records(plan, unit as u32, batch).await.unwrap();
+        short.extend(
+            artifacts
+                .into_iter()
+                .filter(|a| a.key() == ArtifactKey::ScatterSummary),
+        );
+    }
+    assert_eq!(short.len(), plan.scatter_units() as usize);
+    assert_eq!(
+        job.shard_map(plan, short).await.unwrap_err().kind(),
         ErrorKind::InvalidArgument
     );
 

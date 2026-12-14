@@ -74,8 +74,10 @@ or storage. Eligibility follows the committed Header: threshold-crossing
 healthy `Ready` and `ReceivingSplit` targets are not. A duplicate offer of a
 pending key coalesces; a duplicate offer of a running key, whether direct or
 admitted from a `HintScanner` page, also coalesces but requeues the key when
-its turn ends, because that turn may have read its
-snapshot before the offering commit and settled on stale state. Queue full or
+its turn ends settled (or yielded), because that turn may have read its
+snapshot before the offering commit and settled on stale state. A stalled or
+failed turn is not requeued: its retry stays under `HintScanner` stall parking
+and jittered error backoff. Queue full or
 worker loss is observable without affecting correctness.
 
 Every actionable partition carries an advisory zero-value `MaintenanceHint` key

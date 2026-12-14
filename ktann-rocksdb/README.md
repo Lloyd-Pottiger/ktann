@@ -71,8 +71,10 @@ disjoint. The logical key bytes follow the namespace unchanged.
 
 Open the database with `ktann_rocksdb::open_database`, as in the quick start.
 It opens an explicit default column family handle. Both read and write
-`batch_get` calls use RocksDB's batched `MultiGet` (sorted input, pinned
-values) on that handle, and `clear_range` uses `WriteBatch::delete_range_cf`;
+`batch_get` calls read through that handle: a small batch first probes keys
+inline at the memory-only block-cache tier (see below), and the keys the
+probe cannot serve, or a whole larger batch, use RocksDB's batched `MultiGet`
+(sorted input, pinned values). `clear_range` uses `WriteBatch::delete_range_cf`;
 `DB::open` or `DB::open_default` leaves the handle unavailable, so
 `RocksDbBackend` construction rejects such a database with `InvalidArgument`.
 `open_database` applies the given `Options` to both the database and the
@@ -122,7 +124,7 @@ syncs the WAL (`DB::flush_wal(true)`) before a Bulk Build unit returns its
 receipt, so `open_database` forces `allow_mmap_writes` off (RocksDB cannot sync
 a memory-mapped WAL that way). It
 uses conservative defaults of 10,000 mutations, 9,000,000 bytes of physical
-mutation bytes, and 1 MiB per scan page. Transactional `clear_range` is
+mutation bytes, and 4 MiB per scan page. Transactional `clear_range` is
 supported natively via `WriteBatch::delete_range_cf` in the same synced WAL
 write as puts and deletes.
 

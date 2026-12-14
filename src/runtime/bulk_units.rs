@@ -188,19 +188,37 @@ pub(crate) struct ChunkCommitSender {
     failed: Arc<AtomicBool>,
 }
 
+/// Stand-in error a producer returns once a commit lane failed; the lane's own error
+/// always exists then, and [`ChunkCommitPipeline::finish`] reports it instead.
+fn lane_failed() -> Error {
+    Error::new(ErrorKind::Other)
+}
+
 impl ChunkCommitSender {
-    /// Queues `kvs` for commit, returning `Ok(false)` once a commit lane has failed so the
-    /// producer stops early; [`ChunkCommitPipeline::finish`] then reports the lane's error.
-    fn send_kvs_blocking(&self, kvs: Vec<(Bytes, Bytes)>) -> Result<bool> {
+    /// Fails with a stand-in error once a commit lane has failed, so producers stop
+    /// computing output that can no longer commit. Unit bodies fold this into their
+    /// cancellation `check`.
+    fn ensure_open(&self) -> Result<()> {
+        if self.failed.load(Ordering::Acquire) {
+            return Err(lane_failed());
+        }
+        Ok(())
+    }
+
+    /// Queues `kvs` for commit, failing like [`Self::ensure_open`] once a commit lane
+    /// has failed.
+    fn send_kvs_blocking(&self, kvs: Vec<(Bytes, Bytes)>) -> Result<()> {
+        self.ensure_open()?;
         if kvs.is_empty() {
-            return Ok(!self.failed.load(Ordering::Acquire));
+            return Ok(());
         }
         for chunk in super::split_into_chunks(kvs, self.budget)? {
-            if self.failed.load(Ordering::Acquire) || self.tx.blocking_send(chunk).is_err() {
-                return Ok(false);
-            }
+            self.ensure_open()?;
+            // The receiver closes only after a lane failed (or every lane died), so
+            // `finish` has the real error to report.
+            self.tx.blocking_send(chunk).map_err(|_| lane_failed())?;
         }
-        Ok(true)
+        Ok(())
     }
 }
 
@@ -267,10 +285,13 @@ impl<B: Backend> ChunkCommitPipeline<B> {
     }
 
     /// Drains every lane once the producers finished with `body`, first stopping the lanes
-    /// when `body` failed; `body`'s error takes precedence over a lane error. On success it
-    /// waits for the backend to make every chunk durable
-    /// ([`Backend::sync_commits`]), since chunk commits may be acknowledged earlier.
+    /// when `body` failed, and returns the first failure: a lane error when a lane had
+    /// already failed before `body` finished (`body` then holds at most the stand-in
+    /// error that stopped it), otherwise `body`'s error. On success it waits for the
+    /// backend to make every chunk durable ([`Backend::sync_commits`]), since chunk
+    /// commits may be acknowledged earlier.
     pub(crate) async fn finish<T>(mut self, body: Result<T>) -> Result<T> {
+        let lane_failed_first = self.failed.load(Ordering::Acquire);
         if body.is_err() {
             self.failed.store(true, Ordering::Release);
         }
@@ -284,12 +305,18 @@ impl<B: Backend> ChunkCommitPipeline<B> {
                 first_err = Some(e);
             }
         }
-        let value = body?;
-        if let Some(error) = first_err {
-            return Err(error);
+        match (body, first_err) {
+            (Err(body_err), Some(lane_err)) => Err(if lane_failed_first {
+                lane_err
+            } else {
+                body_err
+            }),
+            (Err(error), None) | (Ok(_), Some(error)) => Err(error),
+            (Ok(value), None) => {
+                self.backend.sync_commits().await?;
+                Ok(value)
+            }
         }
-        self.backend.sync_commits().await?;
-        Ok(value)
     }
 }
 
@@ -382,7 +409,7 @@ impl UnitTally {
         &mut self,
         enc: crate::bulk::sharded::EncodedUpperTree,
         sender: &ChunkCommitSender,
-    ) -> Result<bool> {
+    ) -> Result<()> {
         self.kvs += enc.kvs.len() as u64;
         self.partition += enc.edge_def_digest;
         self.child += enc.edge_ref_digest;
@@ -425,6 +452,9 @@ pub(crate) struct UnitContext<'a> {
 type Check<'a> = &'a (dyn Fn() -> Result<()> + Sync);
 
 /// Runs one `EmitShard` or `EmitTreeTop` unit body, streaming its serving KVs into `sender`.
+///
+/// `check` also fails once a commit lane of `sender` failed, so the body stops computing
+/// promptly; [`ChunkCommitPipeline::finish`] then reports the lane's error.
 pub(crate) fn run_unit_body(
     ctx: &UnitContext<'_>,
     kind: UnitKind,
@@ -433,6 +463,11 @@ pub(crate) fn run_unit_body(
     sender: &ChunkCommitSender,
     check: Check<'_>,
 ) -> Result<UnitTally> {
+    let check: Check<'_> = &|| {
+        check()?;
+        sender.ensure_open()
+    };
+    check()?;
     match kind {
         UnitKind::EmitShard { shard } => ctx.emit_shard(shard, source, sink, sender, check),
         UnitKind::EmitTreeTop { tree } => ctx.emit_tree_top(tree, source, sender, check),
@@ -469,7 +504,7 @@ impl UnitContext<'_> {
         tally: &mut UnitTally,
         sender: &ChunkCommitSender,
         check: Check<'_>,
-    ) -> Result<bool> {
+    ) -> Result<()> {
         for batch in nodes.chunks(UPPER_NODE_BATCH) {
             let enc = encode_upper_tree_nodes(
                 self.manifest,
@@ -479,11 +514,9 @@ impl UnitContext<'_> {
                 threads,
                 check,
             )?;
-            if !tally.send_upper(enc, sender)? {
-                return Ok(false);
-            }
+            tally.send_upper(enc, sender)?;
         }
-        Ok(true)
+        Ok(())
     }
 
     /// Wave 0: builds leaves for `shard`, emits its partitions directly into its disjoint
@@ -528,7 +561,6 @@ impl UnitContext<'_> {
         match self.map.shard_role(shard)? {
             ShardRole::SelfContained => {
                 let mut kvs = Vec::new();
-                let mut open = true;
                 let mut start = 0;
                 let mut local_tree_idx = 0_u64;
                 while start < built.leaves.len() {
@@ -682,17 +714,15 @@ impl UnitContext<'_> {
                         }
                     }
 
-                    if open && kvs.len() >= SELF_CONTAINED_FLUSH_KVS {
+                    if kvs.len() >= SELF_CONTAINED_FLUSH_KVS {
                         let mut batch = std::mem::take(&mut kvs);
                         batch.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-                        open = sender.send_kvs_blocking(batch)?;
+                        sender.send_kvs_blocking(batch)?;
                     }
                     start = end;
                 }
-                if open && !kvs.is_empty() {
-                    kvs.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-                    let _ = sender.send_kvs_blocking(kvs)?;
-                }
+                kvs.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+                sender.send_kvs_blocking(kvs)?;
             }
             ShardRole::HeavyTwoLevel { tree } => {
                 let (tree_key, tree_id) = self.heavy_tree(tree)?;
@@ -734,7 +764,7 @@ impl UnitContext<'_> {
                     PartitionKey::new(base).map_err(|_| corrupt())?,
                     PartitionKey::new(base + count - 1).map_err(|_| corrupt())?,
                 );
-                let _ = sender.send_kvs_blocking(enc.kvs)?;
+                sender.send_kvs_blocking(enc.kvs)?;
                 sink.put_shard_upper(tree, shard, upper_entries)?;
             }
             ShardRole::HeavyThreeLevel { tree } => {
@@ -799,16 +829,15 @@ impl UnitContext<'_> {
                     PartitionKey::new(base).map_err(|_| corrupt())?,
                     PartitionKey::new(high_water).map_err(|_| corrupt())?,
                 );
-                if sender.send_kvs_blocking(enc_leaves.kvs)? {
-                    self.send_nodes(
-                        tree_id,
-                        &l2_nodes,
-                        self.parallelism,
-                        &mut tally,
-                        sender,
-                        check,
-                    )?;
-                }
+                sender.send_kvs_blocking(enc_leaves.kvs)?;
+                self.send_nodes(
+                    tree_id,
+                    &l2_nodes,
+                    self.parallelism,
+                    &mut tally,
+                    sender,
+                    check,
+                )?;
                 let upper_entries = l2_nodes
                     .into_iter()
                     .map(|n| (n.partition, n.centroid))
@@ -868,16 +897,15 @@ impl UnitContext<'_> {
         // `TreeManifest` (`0x03/...`) sorts strictly before `TreeReverse` (`0x04/[tid]`).
         let meta_kvs = vec![planned.tree_manifest_kv, planned.tree_reverse_kv];
         debug_assert!(meta_kvs[0].0 < meta_kvs[1].0);
-        if sender.send_kvs_blocking(meta_kvs)? {
-            self.send_nodes(
-                tree_id,
-                &planned.internal_nodes,
-                self.parallelism,
-                &mut tally,
-                sender,
-                check,
-            )?;
-        }
+        sender.send_kvs_blocking(meta_kvs)?;
+        self.send_nodes(
+            tree_id,
+            &planned.internal_nodes,
+            self.parallelism,
+            &mut tally,
+            sender,
+            check,
+        )?;
         Ok(tally)
     }
 }
@@ -893,6 +921,12 @@ pub(crate) enum SortedRecordSource<'a> {
 /// Wave 1 (`EmitRecords`): verifies global Record-ID uniqueness within `bucket` against
 /// `locs` before sending any KV, then streams `VectorRecord`, `OpaquePayload`, and
 /// `RecordLocation` in strictly ascending Record-ID order under `memory_share`.
+///
+/// Records that disagree with `locs` (a missing, extra, or reordered Record ID, or another
+/// Tree Key) mean the caller's source changed since Scatter and fail with
+/// `InvalidArgument` in both record forms; spilled frames are a copy of that source, so
+/// only undecodable spill bytes are `Corruption`. Like [`run_unit_body`], `check` also
+/// fails once a commit lane of `sender` failed.
 #[expect(
     clippy::too_many_arguments,
     reason = "shared Wave 1 EmitRecords body for both external record streams and local ShuffleStore"
@@ -908,6 +942,10 @@ pub(crate) fn emit_records_body(
     sender: &ChunkCommitSender,
     check: Check<'_>,
 ) -> Result<UnitTally> {
+    let check: Check<'_> = &|| {
+        check()?;
+        sender.ensure_open()
+    };
     let BucketLocations {
         tree_digests,
         mut locs,
@@ -917,7 +955,7 @@ pub(crate) fn emit_records_body(
     if let SortedRecordSource::Spilled(ref spilled) = records
         && spilled.len() != locs.len()
     {
-        return Err(corrupt());
+        return Err(Error::invalid_argument());
     }
 
     let mut tally = UnitTally {
@@ -926,10 +964,10 @@ pub(crate) fn emit_records_body(
         ..UnitTally::default()
     };
     let batch_byte_limit = (memory_share / 2).max(1);
+    let dimension = manifest.config().dimension();
     let mut batch: Vec<RecordGroupEntry> = Vec::new();
     let mut batch_bytes = 0_usize;
     let mut prev_id: Option<Bytes> = None;
-    let mut open = true;
 
     for (idx, (expected_id, tree_id, leaf)) in locs.into_iter().enumerate() {
         if idx.is_multiple_of(256) {
@@ -962,19 +1000,21 @@ pub(crate) fn emit_records_body(
             SortedRecordSource::Spilled(spilled) => {
                 let (actual_id, raw) = spilled.next_frame()?.ok_or_else(corrupt)?;
                 if actual_id != expected_id {
-                    return Err(corrupt());
+                    return Err(Error::invalid_argument());
                 }
                 let (decoded_id, actual_tk, fields_bytes, record_bytes, payload_bytes) =
                     source::split_serving_bytes(manifest, raw)?;
-                if decoded_id != expected_id
-                    || tree_key_digest_128(&actual_tk) != expected_tk_digest
-                {
+                if decoded_id != actual_id {
                     return Err(corrupt());
+                }
+                if tree_key_digest_128(&actual_tk) != expected_tk_digest {
+                    return Err(Error::invalid_argument());
                 }
                 (fields_bytes, record_bytes, payload_bytes)
             }
         };
 
+        let vector_fp = source::record_vector_fingerprint(dimension, &record_bytes)?;
         let entry_bytes = record_bytes
             .len()
             .saturating_add(payload_bytes.as_ref().map_or(0, Bytes::len))
@@ -985,6 +1025,7 @@ pub(crate) fn emit_records_body(
             tree_id,
             leaf,
             fields_bytes,
+            vector_fp,
             record_bytes,
             payload_bytes,
         });
@@ -995,34 +1036,91 @@ pub(crate) fn emit_records_body(
             batch_bytes = 0;
             tally.kvs += kvs.len() as u64;
             tally.location += loc_lt;
-            if !sender.send_kvs_blocking(kvs)? {
-                open = false;
-                break;
-            }
+            sender.send_kvs_blocking(kvs)?;
         }
     }
 
-    if open {
-        // Reject any extra trailing records beyond `locs`.
-        match &mut records {
-            SortedRecordSource::Records(iter) => {
-                if let Some(extra) = iter.next() {
-                    extra?;
-                    return Err(Error::invalid_argument());
-                }
-            }
-            SortedRecordSource::Spilled(spilled) => {
-                if spilled.next_frame()?.is_some() {
-                    return Err(corrupt());
-                }
+    // Reject any extra trailing records beyond `locs`.
+    match &mut records {
+        SortedRecordSource::Records(iter) => {
+            if let Some(extra) = iter.next() {
+                extra?;
+                return Err(Error::invalid_argument());
             }
         }
-        if !batch.is_empty() {
-            let (kvs, loc_lt) = encode_record_group(manifest, hard_limits, batch, check)?;
-            tally.kvs += kvs.len() as u64;
-            tally.location += loc_lt;
-            let _ = sender.send_kvs_blocking(kvs)?;
+        // The frame count already matched `locs`, so this is unreachable short of
+        // a corrupt spill index.
+        SortedRecordSource::Spilled(spilled) => {
+            if spilled.next_frame()?.is_some() {
+                return Err(corrupt());
+            }
         }
     }
+    if !batch.is_empty() {
+        let (kvs, loc_lt) = encode_record_group(manifest, hard_limits, batch, check)?;
+        tally.kvs += kvs.len() as u64;
+        tally.location += loc_lt;
+        sender.send_kvs_blocking(kvs)?;
+    }
     Ok(tally)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use super::*;
+    use crate::api::{IndexConfig, Metric, RuntimeConfig};
+    use crate::storage::test_support::{FailingBackend, test_manifest};
+
+    /// Once a commit lane fails, a producer's next `check` or send fails with the
+    /// stand-in error, so units stop computing output that can no longer commit, and
+    /// `finish` reports the lane's own error instead of the stand-in.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_lane_stops_producers_and_finish_reports_its_error() {
+        let env = StageEnv {
+            backend: Arc::new(FailingBackend),
+            control: OperationOptions::default(),
+            writer_lanes: 2,
+            commit_sem: Arc::new(Semaphore::new(2)),
+            admission: CpuAdmission(None, std::marker::PhantomData),
+            manifest: test_manifest(1, IndexConfig::new(2, Metric::L2).unwrap(), [0; 32]),
+            fence: WriteFence {
+                epoch: 1,
+                shard_map: [0; 32],
+            },
+            budget: FailingBackend.admission_budget(),
+            retry: RetryPolicy::from_config(&RuntimeConfig::default()),
+        };
+        let (pipeline, sender) = ChunkCommitPipeline::new(&env);
+        let body = tokio::task::spawn_blocking(move || -> Result<()> {
+            // Every chunk commit fails (`Backend`) when its lane reads the fence.
+            sender.send_kvs_blocking(vec![(Bytes::from_static(b"k"), Bytes::from_static(b"v"))])?;
+            // A unit keeps computing while its check passes; the lane failure stops it.
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while sender.ensure_open().is_ok() {
+                assert!(
+                    Instant::now() < deadline,
+                    "lane failure never reached the producer"
+                );
+                std::thread::yield_now();
+            }
+            let stopped = sender.ensure_open().unwrap_err();
+            assert_eq!(stopped.kind(), lane_failed().kind());
+            assert_eq!(
+                sender
+                    .send_kvs_blocking(vec![(Bytes::from_static(b"k2"), Bytes::new())])
+                    .unwrap_err()
+                    .kind(),
+                stopped.kind()
+            );
+            Err(stopped)
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            pipeline.finish(body).await.unwrap_err().kind(),
+            ErrorKind::Backend
+        );
+    }
 }

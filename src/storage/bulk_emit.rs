@@ -137,12 +137,14 @@ pub(crate) fn encode_tree_reverse(
     )
 }
 
-/// Pre-split serving record data for one Record-ID-sorted entry in [`encode_record_group`].
+/// Pre-split serving record data for one Record-ID-sorted entry in [`encode_record_group`];
+/// `vector_fp` is the [`source::record_vector_fingerprint`] of `record_bytes`.
 pub(crate) struct RecordGroupEntry {
     pub id: Bytes,
     pub tree_id: TreeId,
     pub leaf: PartitionKey,
     pub fields_bytes: Bytes,
+    pub vector_fp: u64,
     pub record_bytes: Bytes,
     pub payload_bytes: Option<Bytes>,
 }
@@ -172,8 +174,13 @@ pub(crate) fn encode_record_group(
         }
         prev_id = Some(entry.id.clone());
 
-        location_digest +=
-            membership_digest(entry.tree_id, entry.leaf, &entry.id, &entry.fields_bytes);
+        location_digest += membership_digest(
+            entry.tree_id,
+            entry.leaf,
+            &entry.id,
+            &entry.fields_bytes,
+            entry.vector_fp,
+        );
         acc.push_raw_checked(
             hard_limits,
             keys::record_key(index_id, &entry.id)?,
@@ -243,8 +250,9 @@ impl<'a> LeafBatchEmitter<'a> {
     /// Encodes one Leaf Partition (`Header`, `LeafCounter`, `LeafCenter`, and `LeafEntry` KVs).
     ///
     /// Leaves must be pushed in strict ascending `(tree_id, partition)` order, and `entries`
-    /// must yield `(id, rotated_vector, raw_leaf_fields)` in ascending Record-ID order; a
-    /// repeated Record ID fails with `RecordAlreadyExists`.
+    /// must yield `(id, rotated_vector, raw_leaf_fields, vector_fp)` in ascending Record-ID
+    /// order, where `vector_fp` is the [`source::vector_fingerprint`] of the raw source
+    /// vector; a repeated Record ID fails with `RecordAlreadyExists`.
     pub(crate) fn push_leaf<'r>(
         &mut self,
         tree_id: TreeId,
@@ -252,7 +260,7 @@ impl<'a> LeafBatchEmitter<'a> {
         parent_hint: Option<PartitionKey>,
         is_single_leaf_root: bool,
         centroid: &PartitionCentroid,
-        entries: impl ExactSizeIterator<Item = (&'r Bytes, &'r [f32], &'r Bytes)>,
+        entries: impl ExactSizeIterator<Item = (&'r Bytes, &'r [f32], &'r Bytes, u64)>,
     ) -> Result<()> {
         let index_id = self.manifest.logical_index_id();
         let count =
@@ -262,7 +270,7 @@ impl<'a> LeafBatchEmitter<'a> {
         let center = centroid.code();
         let mut leaf_entry_kvs = Vec::with_capacity(entries.len());
         let mut previous_id: Option<&Bytes> = None;
-        for (id, vector, raw_fields) in entries {
+        for (id, vector, raw_fields, vector_fp) in entries {
             // Staged input may repeat a Record ID; a repeat inside one leaf is
             // rejected here, and repeats across leaves by the Records units.
             match previous_id.map(|previous| previous.cmp(id)) {
@@ -293,7 +301,8 @@ impl<'a> LeafBatchEmitter<'a> {
                 PersistentValue::LeafEntry(LeafEntry::new_validated(leaf_fields, rabitq)),
             )?;
             let fields_bytes = LeafEntry::encoded_fields_slice(&kv.1, rabitq_len)?;
-            self.membership_digest += membership_digest(tree_id, partition, id, fields_bytes);
+            self.membership_digest +=
+                membership_digest(tree_id, partition, id, fields_bytes, vector_fp);
             leaf_entry_kvs.push(kv);
         }
 

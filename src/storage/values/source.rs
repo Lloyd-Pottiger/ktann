@@ -3,6 +3,7 @@
 use std::io::Read;
 
 use bytes::Bytes;
+use xxhash_rust::xxh3::{Xxh3, xxh3_64};
 
 use crate::api::{
     Error, ErrorKind, IndexConfig, MAX_PAYLOAD_BYTES, MAX_RECORD_ID_BYTES, Record, Result, Value,
@@ -141,6 +142,41 @@ pub(crate) fn encode_serving_parts(
     Ok((tree_key, fields_bytes, record_bytes, payload_bytes))
 }
 
+/// Fingerprints a validated (finite) caller vector as `xxh3_64` over its canonical
+/// persistent `VectorRecord` bytes (little-endian `f32` bits with `-0.0` stored as
+/// `+0.0`), equal to [`record_vector_fingerprint`] of the record's encoded value.
+///
+/// Bulk Build binds it into both membership digests so a vector that changed between
+/// the Scatter pass (which codes the Leaf Entry) and the record pass (which writes the
+/// `VectorRecord`) fails publication conservation.
+pub(crate) fn vector_fingerprint(vector: &[f32]) -> u64 {
+    let mut hasher = Xxh3::new();
+    let mut buf = [0_u8; 256];
+    for chunk in vector.chunks(buf.len() / 4) {
+        for (dst, &component) in buf.as_chunks_mut::<4>().0.iter_mut().zip(chunk) {
+            let bits = if component == 0.0 {
+                0
+            } else {
+                component.to_bits()
+            };
+            *dst = bits.to_le_bytes();
+        }
+        hasher.update(&buf[..chunk.len() * 4]);
+    }
+    hasher.digest()
+}
+
+/// Fingerprints the vector of an encoded `VectorRecord` value (`record_bytes` from
+/// [`encode_serving_parts`] or [`split_serving_bytes`]); see [`vector_fingerprint`].
+pub(crate) fn record_vector_fingerprint(dimension: usize, record_bytes: &[u8]) -> Result<u64> {
+    let end = dimension
+        .checked_mul(4)
+        .and_then(|len| len.checked_add(1))
+        .ok_or_else(corrupt)?;
+    let vector = record_bytes.get(1..end).ok_or_else(corrupt)?;
+    Ok(xxh3_64(vector))
+}
+
 /// Validates a canonical source spill frame in place, extracts its canonical `TreeKey` and
 /// field-projection bytes, and slices out the persistent `VectorRecord` wire body (plus optional
 /// encoded `OpaquePayload`) without pinning large payload tails.
@@ -258,4 +294,37 @@ pub(crate) fn decode_leaf_row_fields(
     let fields = decode_fields(&mut decoder, manifest.leaf_field_schemas())?;
     decoder.finish()?;
     Ok(fields)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::{IndexConfig, Metric};
+    use crate::storage::test_support::test_manifest;
+
+    /// The Scatter-side fingerprint of a caller vector equals the record-pass
+    /// fingerprint of its encoded `VectorRecord`, including `-0.0` canonicalization,
+    /// and differs once any component changes.
+    #[test]
+    fn vector_fingerprint_matches_encoded_record_bytes() {
+        let dim = 130;
+        let manifest = test_manifest(1, IndexConfig::new(dim, Metric::L2).unwrap(), [0; 32]);
+        let mut vector: Vec<f32> = (0..dim).map(|i| i as f32 * 0.25 - 3.0).collect();
+        vector[7] = -0.0;
+        let mut record =
+            Record::new(Bytes::from_static(b"id"), vector.clone(), Vec::new()).unwrap();
+        let (_, _, record_bytes, _) = encode_serving_parts(&manifest, &mut record).unwrap();
+        let fingerprint = record_vector_fingerprint(dim, &record_bytes).unwrap();
+        assert_eq!(vector_fingerprint(&vector), fingerprint);
+        vector[7] = 0.0;
+        assert_eq!(vector_fingerprint(&vector), fingerprint);
+        vector[dim - 1] += 1.0;
+        assert_ne!(vector_fingerprint(&vector), fingerprint);
+        assert_eq!(
+            record_vector_fingerprint(dim + 1, &record_bytes)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Corruption
+        );
+    }
 }

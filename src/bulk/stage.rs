@@ -629,10 +629,19 @@ impl ScatterSummary {
         Ok(())
     }
 
-    /// Requires every scatter unit of `plan` to be counted.
+    /// Requires every scatter unit of `plan` to be counted and both the row and
+    /// the Record ID counts to total the plan's `expected_items`, so a source
+    /// that yielded a different number of records fails before any unit runs.
     pub(crate) fn check_complete(&self, plan: &BuildPlan) -> Result<()> {
+        let total = |counts: &[u64]| {
+            counts
+                .iter()
+                .try_fold(0_u64, |acc, &count| acc.checked_add(count))
+        };
         if self.units.len != plan.scatter_units()
             || (0..self.units.len).any(|u| !self.units.contains(u))
+            || total(&self.shard_rows) != Some(plan.expected_items)
+            || total(&self.bucket_ids) != Some(plan.expected_items)
         {
             return Err(invalid());
         }

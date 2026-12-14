@@ -129,7 +129,8 @@ enum HintAdmission {
 /// execution coalesce instead of queueing behind the running worker. An offer
 /// that coalesces into a *running* key is not dropped: the running turn may
 /// have read its snapshot before the offering commit and settle on stale
-/// state, so the key is marked in `rerun` and requeued when that turn ends.
+/// state, so the key is marked in `rerun` and requeued when that turn ends
+/// settled (see [`FixupQueue::requeue_after`]).
 struct FixupQueue {
     pending: VecDeque<FixupOffer>,
     admitted: HashSet<FixupKey>,
@@ -180,7 +181,7 @@ impl FixupQueue {
 
     /// Returns why `key` cannot take a new slot, counting the refusal: an
     /// already admitted key coalesces as a duplicate (marking a running key
-    /// for [rerun](Self::take_rerun)), and a full queue drops the offer.
+    /// for [rerun](Self::requeue_after)), and a full queue drops the offer.
     /// Every admission path — direct offers and `HintScanner` pages — goes
     /// through here, so a running key is never silently dropped.
     fn refuse(&mut self, key: &FixupKey) -> Option<FixupAdmission> {
@@ -242,10 +243,19 @@ impl FixupQueue {
         Some(offer)
     }
 
-    /// Returns whether the running `key` was offered again during its turn,
-    /// clearing the mark; the caller then requeues it with [`Self::yield_back`].
-    fn take_rerun(&mut self, key: &FixupKey) -> bool {
-        self.rerun.remove(key)
+    /// Returns whether the running `key`'s turn, ending with `execution`
+    /// (`None` when the turn was aborted), goes back in line through
+    /// [`Self::yield_back`]: a yielded turn always does, and a settled turn
+    /// does when the key was offered again while it ran (its snapshot may
+    /// predate that offer). A stalled or retired turn never does, so
+    /// `HintScanner`'s stall parking and jittered error backoff govern its
+    /// retry; [`Self::finish`] then clears its rerun mark.
+    fn requeue_after(&mut self, key: &FixupKey, execution: Option<FixupExecution>) -> bool {
+        match execution {
+            Some(FixupExecution::Yielded) => true,
+            Some(FixupExecution::Settled) => self.rerun.remove(key),
+            Some(FixupExecution::Stalled | FixupExecution::Retired) | None => false,
+        }
     }
 
     fn finish(&mut self, key: &FixupKey) -> bool {
@@ -480,7 +490,9 @@ mod tests {
     use super::*;
     use crate::api::{IndexConfig, Metric, RuntimeConfig};
     use crate::runtime::Runtime;
-    use crate::storage::test_support::{FailingBackend, FailingTxn, pk, test_manifest, tid};
+    use crate::storage::test_support::{
+        FailingBackend, FailingTxn, MockReadTxn, pk, test_manifest, tid,
+    };
 
     fn manifest(index_id: u64) -> Arc<IndexManifest> {
         Arc::new(test_manifest(
@@ -531,15 +543,45 @@ mod tests {
         let running = queue.pop().expect("pending");
         assert_eq!(queue.offer(key(&m, 1, 1), &m), FixupAdmission::Duplicate);
         assert_eq!((queue.backlog(), queue.pending.len()), (1, 0));
-        assert!(queue.take_rerun(&running.key));
+        assert!(queue.requeue_after(&running.key, Some(FixupExecution::Settled)));
         queue.yield_back(&running);
         let again = queue.pop().expect("requeued");
         assert_eq!(again.key, running.key);
 
         // A turn with no new offer releases the slot.
-        assert!(!queue.take_rerun(&again.key));
+        assert!(!queue.requeue_after(&again.key, Some(FixupExecution::Settled)));
         assert!(!queue.finish(&again.key));
         assert!(queue.admitted.is_empty() && queue.running.is_empty() && queue.rerun.is_empty());
+    }
+
+    #[test]
+    fn a_rerun_mark_requeues_only_settled_or_yielded_turns() {
+        let m = manifest(1);
+        let mut queue = FixupQueue::new(4);
+        // Stalled and retired turns (including transient errors) and aborted
+        // turns leave their retry to `HintScanner` stall parking and backoff:
+        // the mark is consumed by `finish`, which releases the slot.
+        for execution in [
+            Some(FixupExecution::Stalled),
+            Some(FixupExecution::Retired),
+            None,
+        ] {
+            assert_eq!(queue.offer(key(&m, 1, 1), &m), FixupAdmission::Enqueued);
+            let running = queue.pop().expect("pending");
+            assert_eq!(queue.offer(key(&m, 1, 1), &m), FixupAdmission::Duplicate);
+            assert!(!queue.requeue_after(&running.key, execution));
+            queue.finish(&running.key);
+            assert!(
+                queue.admitted.is_empty() && queue.running.is_empty() && queue.rerun.is_empty()
+            );
+        }
+
+        // A yielded turn goes back in line whether or not it was marked.
+        assert_eq!(queue.offer(key(&m, 1, 1), &m), FixupAdmission::Enqueued);
+        let running = queue.pop().expect("pending");
+        assert!(queue.requeue_after(&running.key, Some(FixupExecution::Yielded)));
+        queue.yield_back(&running);
+        assert_eq!((queue.pending.len(), queue.running.len()), (1, 0));
     }
 
     #[test]
@@ -571,7 +613,7 @@ mod tests {
             queue.admit_hinted(key(&m, 1, 1), &m, no_probe),
             HintAdmission::Admission(FixupAdmission::Duplicate)
         ));
-        assert!(queue.take_rerun(&running.key));
+        assert!(queue.requeue_after(&running.key, Some(FixupExecution::Settled)));
         assert_eq!(queue.stats.duplicate, 2);
     }
 
@@ -706,17 +748,21 @@ mod tests {
         runtime.shutdown().await.expect("shutdown");
     }
 
-    /// A backend whose transactions all fail, opened only once its gate opens,
-    /// so a test can hold a Fixup turn in flight.
+    /// A backend whose snapshots hold only `manifest(1)`'s Active Manifest (so
+    /// every Fixup turn settles on a missing partition) and whose writes fail,
+    /// with transactions opened only once its gate opens so a test can hold a
+    /// Fixup turn in flight.
     #[derive(Clone)]
     struct GatedBackend {
         gate: Arc<tokio::sync::Semaphore>,
+        manifest: Arc<IndexManifest>,
     }
 
     impl GatedBackend {
         fn closed() -> Self {
             Self {
                 gate: Arc::new(tokio::sync::Semaphore::new(0)),
+                manifest: manifest(1),
             }
         }
 
@@ -731,7 +777,7 @@ mod tests {
     }
 
     impl Backend for GatedBackend {
-        type ReadTxn<'backend> = FailingTxn;
+        type ReadTxn<'backend> = MockReadTxn;
         type WriteTxn<'backend> = FailingTxn;
 
         fn hard_limits(&self) -> crate::storage::backend::HardLimits {
@@ -746,9 +792,12 @@ mod tests {
             Ok(())
         }
 
-        async fn begin_read(&self) -> crate::api::Result<FailingTxn> {
+        async fn begin_read(&self) -> crate::api::Result<MockReadTxn> {
             self.pass().await;
-            Ok(FailingTxn)
+            Ok(MockReadTxn::new([(
+                self.manifest.manifest_key().to_vec(),
+                self.manifest.expected_active_manifest_bytes().to_vec(),
+            )]))
         }
 
         async fn begin_write(&self) -> crate::api::Result<FailingTxn> {
@@ -785,11 +834,19 @@ mod tests {
         backend.open();
         eventually(|| {
             let q = lock(&maint.queue);
-            q.backlog() == 0 && q.stats.retired == 2
+            q.backlog() == 0 && q.stats.settled == 2
         })
         .await;
         let stats = runtime.handle.inner.fixup_stats();
-        assert_eq!((stats.enqueued, stats.duplicate, stats.retired), (1, 1, 2));
+        assert_eq!(
+            (
+                stats.enqueued,
+                stats.duplicate,
+                stats.settled,
+                stats.retired
+            ),
+            (1, 1, 2, 0)
+        );
         {
             let q = lock(&maint.queue);
             assert!(q.running.is_empty() && q.rerun.is_empty());
@@ -817,7 +874,10 @@ mod tests {
         assert!(q.closed);
         assert_eq!(q.backlog(), 0);
         assert!(q.pending.is_empty() && q.running.is_empty() && q.rerun.is_empty());
-        assert!(q.stats.retired <= 1, "a closed queue never reruns the key");
+        assert!(
+            q.stats.retired + q.stats.settled <= 1,
+            "a closed queue never reruns the key"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

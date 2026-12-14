@@ -33,7 +33,7 @@ use super::CoopBudget;
 use super::cache::{
     BODY_PREFETCH_BATCH, BODY_PREFETCH_MAX_BYTES, BODY_SCAN_LIMITS, BodyEntries, BodyRequest,
     BodyScan, CacheKeyRef, CachedBody, PartitionCache, PartitionKind, estimated_leaf_body_bytes,
-    load_bodies_lockstep,
+    leg_scan_limits, load_bodies_lockstep,
 };
 #[cfg(test)]
 use super::candidates::LeafCandidate;
@@ -61,13 +61,14 @@ struct PendingWave {
 }
 
 impl PendingWave {
-    /// Bounds queued miss bytes by the prefetch cap and routing working memory.
-    fn new(working_byte_limit: usize) -> Self {
+    /// Bounds queued estimated miss bytes, and each lockstep round's raw page
+    /// bytes, by `byte_limit` ([`VisitContext::prefetch_byte_cap`]).
+    fn new(byte_limit: usize) -> Self {
         Self {
             entries: Vec::new(),
             misses: Vec::new(),
             miss_bytes: 0,
-            byte_limit: BODY_PREFETCH_MAX_BYTES.min(working_byte_limit),
+            byte_limit,
         }
     }
 
@@ -162,8 +163,10 @@ async fn fetch_metadata_wave<T: ReadOps>(
     } else {
         let legs: Vec<(&LogicalRange, Option<&LogicalScanCursor>)> =
             spec_ranges.iter().map(|(_, range)| (range, None)).collect();
+        // The speculative legs share one prefetch cap, whatever their bodies' size.
+        let limits = leg_scan_limits(BODY_SCAN_LIMITS, context.prefetch_byte_cap(), legs.len());
         let (values, pages) = txn
-            .batch_get_and_scan_raw(&primary_keys, &legs, BODY_SCAN_LIMITS)
+            .batch_get_and_scan_raw(&primary_keys, &legs, limits)
             .await?;
         let mut by_slot: Vec<Option<RawScanPage>> = (0..entries.len()).map(|_| None).collect();
         for (&(slot, _), page) in spec_ranges.iter().zip(pages) {
@@ -402,6 +405,14 @@ impl<'a> VisitContext<'a> {
         (self.check)()
     }
 
+    /// Byte cap shared by one body-prefetch wave (speculative cold-leaf scans or
+    /// lockstep miss loads): `BODY_PREFETCH_MAX_BYTES` within routing working
+    /// memory. It bounds the wave's estimated decoded bytes at admission and
+    /// each lockstep round's raw page bytes.
+    fn prefetch_byte_cap(&self) -> usize {
+        BODY_PREFETCH_MAX_BYTES.min(self.working_byte_limit)
+    }
+
     /// Returns the residual predicate active for `tree`, if any.
     fn predicate_for_tree(&self, tree: u32) -> Option<&'a CompiledPredicate> {
         self.request.predicates.for_tree(tree)
@@ -516,6 +527,7 @@ impl Traversal<'_> {
             std::mem::take(&mut wave.misses),
             Some(context.cache),
             BODY_SCAN_LIMITS,
+            wave.byte_limit,
             &|| context.checkpoint(),
         )
         .await?
@@ -616,7 +628,7 @@ impl Traversal<'_> {
             .cache
             .lookup_batch(lookup_keys.len(), |i| lookup_keys[i])
             .into_iter();
-        let mut wave = PendingWave::new(context.working_byte_limit);
+        let mut wave = PendingWave::new(context.prefetch_byte_cap());
 
         for pos in 0..prepared.len() {
             let prefetched_page = prefetched.get_mut(pos).and_then(Option::take);
@@ -696,7 +708,7 @@ impl Traversal<'_> {
             context.manifest.config().max_leaf_partition_entries() as usize,
             context.manifest.config().dimension(),
         );
-        let byte_cap = BODY_PREFETCH_MAX_BYTES.min(context.working_byte_limit);
+        let byte_cap = context.prefetch_byte_cap();
         let mut spec_bytes = 0_usize;
         let mut spec_ranges = Vec::new();
         for (slot, is_warm) in candidate_slots.into_iter().zip(warm) {
