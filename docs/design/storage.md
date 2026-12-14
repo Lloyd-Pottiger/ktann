@@ -10,8 +10,8 @@ offers snapshot `get`, same-order `batch_get`, bounded forward `scan`,
 same-order multi-range `batch_scan` — one independently paginated page per range
 from one backend interaction — and pipelined `batch_get_and_scan`, which issues
 snapshot point reads and bounded multi-range scans in one backend interaction
-(concurrently in one network round trip on FoundationDB, and under a single
-blocking permit on RocksDB). A `WriteTxn` adds I/O-free `protect`, the
+(concurrently in one network round trip on FoundationDB, and under at most
+one blocking permit on RocksDB). A `WriteTxn` adds I/O-free `protect`, the
 read-and-protect conveniences `get_for_update` and `batch_get_for_update`,
 `put`, `delete`, bounded `batch_mutate` (puts, deletes, and commutative
 little-endian `Add`s), `put_sorted_run` (strictly ascending blind puts),
@@ -106,9 +106,11 @@ RocksDB (`ktann-rocksdb`) wraps plain `rocksdb::DB` with a shared
 `sync_commits` syncs with `DB::flush_wal(true)`), and native transactional
 `clear_range` via `WriteBatch::delete_range_cf`. Both `ReadTxn` and `WriteTxn` own an immutable
 native snapshot directly without pinning a worker thread or blocking permit
-across `.await`, acquiring a short-lived `BlockingPermit` (`block_in_place` on
-multi-thread runtimes, inline on `current_thread`) only around each synchronous
-native read or active group commit. `WriteTxn` stages puts, deletes, adds, and
+across `.await`. Point reads first run inline at RocksDB's memory-only
+`ReadTier::BlockCache` (memtable and block cache, never storage IO); only keys
+that need storage IO are re-read from the same snapshot under a short-lived
+`BlockingPermit` (`block_in_place` on multi-thread runtimes, inline on
+`current_thread`), as are scans and the active group commit. `WriteTxn` stages puts, deletes, adds, and
 range clears in an in-memory read-your-writes overlay; commit validates
 protected keys (against committed writes, cleared ranges, and the covering
 ranges of sorted put runs) in the adapter's bounded in-process conflict

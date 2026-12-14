@@ -4,8 +4,10 @@
 //! prefix `00 "ktann-rocksdb" <len: u8> <namespace> <logical-key>` on plain
 //! [`rocksdb::DB`]. Both [`RocksDbReadTxn`] and [`RocksDbWriteTxn`] capture an
 //! immutable native snapshot directly without pinning a worker thread or
-//! blocking permit across `.await` points, acquiring a [`BlockingPermit`] only
-//! across each short synchronous native read or group commit.
+//! blocking permit across `.await` points. Point reads first run inline at
+//! RocksDB's memory-only `ReadTier::BlockCache`; only keys that need storage
+//! IO, scans, and group commits acquire a [`BlockingPermit`] across one short
+//! synchronous native call.
 //!
 //! [`RocksDbWriteTxn`] stages puts, deletes, adds, and range clears in an
 //! in-memory read-your-writes overlay. Commit validates protected keys against
@@ -38,7 +40,7 @@ use ktann::storage::keys::KeyRange;
 use rocksdb::{
     ColumnFamily, ColumnFamilyDescriptor, DB, DBAccess, DBRawIteratorWithThreadMode,
     DEFAULT_COLUMN_FAMILY_NAME, Error as RocksError, ErrorKind as RocksErrorKind, Options,
-    ReadOptions, SnapshotWithThreadMode, WriteBatch, WriteOptions,
+    ReadOptions, ReadTier, SnapshotWithThreadMode, WriteBatch, WriteOptions,
 };
 
 use crate::blocking::BlockingPool;
@@ -425,8 +427,7 @@ impl Backend for RocksDbBackend {
 impl ReadOps for RocksDbReadTxn<'_> {
     async fn get(&mut self, key: Bytes) -> Result<Option<Bytes>> {
         let key = self.prefix.encode_key(&key)?;
-        let permit = self.blocking.acquire().await?;
-        permit.run(|| get(&self.snapshot, &key))
+        snapshot_get(&self.snapshot, self.blocking, &key).await
     }
 
     async fn batch_get(&mut self, keys: Vec<Bytes>) -> Result<Vec<Option<Bytes>>> {
@@ -436,15 +437,14 @@ impl ReadOps for RocksDbReadTxn<'_> {
         for key in &keys {
             self.prefix.check_key_len(key)?;
         }
-        let permit = self.blocking.acquire().await?;
-        permit.run(|| {
-            batch_get(
-                &self.snapshot,
-                (self.database, self.default_cf),
-                self.prefix,
-                &keys,
-            )
-        })
+        snapshot_batch_get(
+            &self.snapshot,
+            (self.database, self.default_cf),
+            self.prefix,
+            self.blocking,
+            &keys,
+        )
+        .await
     }
 
     async fn scan(&mut self, range: &KeyRange, limits: ScanLimits) -> Result<ScanPage> {
@@ -556,23 +556,20 @@ impl ReadOps for RocksDbWriteTxn<'_> {
     async fn get(&mut self, key: Bytes) -> Result<Option<Bytes>> {
         let physical = self.prefix.encode_key(&key)?;
         if !self.has_overlay() {
-            let permit = self.blocking.acquire().await?;
-            return permit.run(|| get(&self.snapshot, &physical));
+            return snapshot_get(&self.snapshot, self.blocking, &physical).await;
         }
         match self.writes.get(&physical) {
             Some(StagedWrite::Put(value)) => Ok(Some(value.clone())),
             Some(StagedWrite::Delete) => Ok(None),
             Some(StagedWrite::Add(operands)) => {
-                let permit = self.blocking.acquire().await?;
-                let base = permit.run(|| get(&self.snapshot, &physical))?;
+                let base = snapshot_get(&self.snapshot, self.blocking, &physical).await?;
                 Ok(Some(fold_adds(base.as_deref(), operands)))
             }
             None => {
                 if sorted_ranges_contain(&self.clears, &physical) {
                     return Ok(None);
                 }
-                let permit = self.blocking.acquire().await?;
-                permit.run(|| get(&self.snapshot, &physical))
+                snapshot_get(&self.snapshot, self.blocking, &physical).await
             }
         }
     }
@@ -585,15 +582,14 @@ impl ReadOps for RocksDbWriteTxn<'_> {
             self.prefix.check_key_len(key)?;
         }
         if !self.has_overlay() {
-            let permit = self.blocking.acquire().await?;
-            return permit.run(|| {
-                batch_get(
-                    &self.snapshot,
-                    (self.database, self.default_cf),
-                    self.prefix,
-                    &keys,
-                )
-            });
+            return snapshot_batch_get(
+                &self.snapshot,
+                (self.database, self.default_cf),
+                self.prefix,
+                self.blocking,
+                &keys,
+            )
+            .await;
         }
 
         let mut values: Vec<Option<Bytes>> = vec![None; keys.len()];
@@ -619,15 +615,14 @@ impl ReadOps for RocksDbWriteTxn<'_> {
         }
 
         if !snapshot_keys.is_empty() {
-            let permit = self.blocking.acquire().await?;
-            let fetched = permit.run(|| {
-                batch_get(
-                    &self.snapshot,
-                    (self.database, self.default_cf),
-                    self.prefix,
-                    &snapshot_keys,
-                )
-            })?;
+            let fetched = snapshot_batch_get(
+                &self.snapshot,
+                (self.database, self.default_cf),
+                self.prefix,
+                self.blocking,
+                &snapshot_keys,
+            )
+            .await?;
             for ((index, add_physical), base) in snapshot_indices.into_iter().zip(fetched) {
                 values[index] = match add_physical {
                     Some(physical) => {
@@ -743,8 +738,7 @@ async fn snapshot_batch_get_and_scan(
             if keys.is_empty() {
                 return Ok((Vec::new(), pages));
             }
-            let permit = blocking.acquire().await?;
-            let values = permit.run(|| batch_get(snapshot, db_cf, prefix, keys))?;
+            let values = snapshot_batch_get(snapshot, db_cf, prefix, blocking, keys).await?;
             Ok((values, pages))
         }
         PreparedBatchScan::Execute(physical_ranges) => {
@@ -753,7 +747,14 @@ async fn snapshot_batch_get_and_scan(
                 let values = if keys.is_empty() {
                     Vec::new()
                 } else {
-                    batch_get(snapshot, db_cf, prefix, keys)?
+                    batch_get(
+                        snapshot,
+                        db_cf,
+                        prefix,
+                        keys,
+                        ReadTier::All,
+                        &mut Vec::new(),
+                    )?
                 };
                 let pages = batch_scan(snapshot, prefix, &physical_ranges, limits)?;
                 Ok((values, pages))
@@ -1027,18 +1028,109 @@ fn get<D: DBAccess>(snapshot: &SnapshotWithThreadMode<'_, D>, key: &[u8]) -> Res
         .map_err(map_operation_error)
 }
 
+/// Reads one physical key from `snapshot` only if it is resident in the
+/// memtable or block cache; `Ok(None)` means the read would need storage IO.
+fn get_resident<D: DBAccess>(
+    snapshot: &SnapshotWithThreadMode<'_, D>,
+    key: &[u8],
+) -> Result<Option<Option<Bytes>>> {
+    let mut read_options = ReadOptions::default();
+    read_options.set_read_tier(ReadTier::BlockCache);
+    match snapshot.get_pinned_opt(key, read_options) {
+        Ok(value) => Ok(Some(value.map(|slice| Bytes::copy_from_slice(&slice)))),
+        Err(error) if needs_io(&error, ReadTier::BlockCache) => Ok(None),
+        Err(error) => Err(map_operation_error(error)),
+    }
+}
+
+/// Whether `error` only reports that a [`ReadTier::BlockCache`] read needs
+/// storage IO.
+fn needs_io(error: &RocksError, tier: ReadTier) -> bool {
+    matches!(tier, ReadTier::BlockCache) && error.kind() == RocksErrorKind::Incomplete
+}
+
+/// Reads one physical key from `snapshot`, inline when it is resident in the
+/// memtable or block cache and otherwise under a blocking permit.
+///
+/// A [`ReadTier::BlockCache`] read never performs storage IO, so it runs on
+/// the async worker without a permit or a `block_in_place` worker hand-off.
+/// A key it cannot serve is re-read with [`ReadTier::All`] from the same
+/// snapshot, so the result equals a single blocking read.
+async fn snapshot_get<D: DBAccess>(
+    snapshot: &SnapshotWithThreadMode<'_, D>,
+    blocking: &BlockingPool,
+    key: &[u8],
+) -> Result<Option<Bytes>> {
+    if let Some(value) = blocking.run_resident(|| get_resident(snapshot, key))? {
+        return Ok(value);
+    }
+    let permit = blocking.acquire().await?;
+    permit.run(|| get(snapshot, key))
+}
+
+/// Reads `keys` from `snapshot`, serving memtable- and block-cache-resident
+/// values inline and reading only the rest under one blocking permit; see
+/// [`snapshot_get`]. Results are in caller order.
+async fn snapshot_batch_get(
+    snapshot: &SnapshotWithThreadMode<'_, DB>,
+    (database, cf): (&DB, &ColumnFamily),
+    prefix: &PhysicalPrefix,
+    blocking: &BlockingPool,
+    keys: &[Bytes],
+) -> Result<Vec<Option<Bytes>>> {
+    let mut missing = Vec::new();
+    let mut values = blocking.run_resident(|| {
+        batch_get(
+            snapshot,
+            (database, cf),
+            prefix,
+            keys,
+            ReadTier::BlockCache,
+            &mut missing,
+        )
+    })?;
+    if missing.is_empty() {
+        return Ok(values);
+    }
+    let rest: Vec<Bytes> = missing.iter().map(|&index| keys[index].clone()).collect();
+    let permit = blocking.acquire().await?;
+    let fetched = permit.run(|| {
+        batch_get(
+            snapshot,
+            (database, cf),
+            prefix,
+            &rest,
+            ReadTier::All,
+            &mut Vec::new(),
+        )
+    })?;
+    for (index, value) in missing.into_iter().zip(fetched) {
+        values[index] = value;
+    }
+    Ok(values)
+}
+
 /// Scatters deduplicated native multi-get results back to caller positions.
+///
+/// Under [`ReadTier::BlockCache`], keys that would need storage IO are
+/// appended to `missing` (every caller position) instead of failing.
 fn scatter_batch_values<V>(
     values: &mut [Option<Bytes>],
     order: &[usize],
     groups: &[(usize, usize)],
     results: impl IntoIterator<Item = std::result::Result<Option<V>, RocksError>>,
     mut into_bytes: impl FnMut(V) -> Bytes,
+    (tier, missing): (ReadTier, &mut Vec<usize>),
 ) -> Result<()> {
     for (&(group_start, group_end), result) in groups.iter().zip(results) {
-        let value = result
-            .map(|value| value.map(&mut into_bytes))
-            .map_err(map_operation_error)?;
+        let value = match result {
+            Ok(value) => value.map(&mut into_bytes),
+            Err(error) if needs_io(&error, tier) => {
+                missing.extend_from_slice(&order[group_start..group_end]);
+                continue;
+            }
+            Err(error) => return Err(map_operation_error(error)),
+        };
         if let Some((&last, duplicates)) = order[group_start..group_end].split_last() {
             for &index in duplicates {
                 values[index] = value.clone();
@@ -1049,9 +1141,11 @@ fn scatter_batch_values<V>(
     Ok(())
 }
 
-/// Reads `keys` from `snapshot` in sorted physical-key order via RocksDB's
-/// `batched_multi_get_cf_opt(sorted_input = true)` with pinned value slices,
-/// deduplicating repeated keys and mapping results back to caller order.
+/// Reads `keys` from `snapshot` at read tier `tier` in sorted physical-key
+/// order via RocksDB's `batched_multi_get_cf_opt(sorted_input = true)` with
+/// pinned value slices, deduplicating repeated keys and mapping results back
+/// to caller order. Caller positions a [`ReadTier::BlockCache`] read cannot
+/// serve without storage IO are appended to `missing` and left `None`.
 ///
 /// Callers have already checked every logical key against the key-length limit.
 fn batch_get(
@@ -1059,10 +1153,19 @@ fn batch_get(
     (database, cf): (&DB, &ColumnFamily),
     prefix: &PhysicalPrefix,
     keys: &[Bytes],
+    tier: ReadTier,
+    missing: &mut Vec<usize>,
 ) -> Result<Vec<Option<Bytes>>> {
     if keys.len() == 1 {
         let physical_key = prefix.encode_key(&keys[0])?;
-        return Ok(vec![get(snapshot, &physical_key)?]);
+        if matches!(tier, ReadTier::All) {
+            return Ok(vec![get(snapshot, &physical_key)?]);
+        }
+        let value = get_resident(snapshot, &physical_key)?;
+        if value.is_none() {
+            missing.push(0);
+        }
+        return Ok(vec![value.flatten()]);
     }
     // PhysicalPrefix prepends a constant prefix, so logical byte order matches
     // physical key order in RocksDB.
@@ -1076,6 +1179,7 @@ fn batch_get(
     let mut groups: Vec<(usize, usize)> = Vec::with_capacity(chunk_capacity);
     let mut read_options = ReadOptions::default();
     read_options.set_snapshot(snapshot);
+    read_options.set_read_tier(tier);
 
     let mut start = 0;
     while start < order.len() {
@@ -1112,6 +1216,7 @@ fn batch_get(
             &groups,
             database.batched_multi_get_cf_opt(cf, key_slices, true, &read_options),
             |slice| Bytes::copy_from_slice(&slice),
+            (tier, missing),
         )?;
     }
     Ok(values)
@@ -1753,6 +1858,91 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Point reads first try a memory-only read and re-read what it cannot
+    /// serve from storage. Without a block cache every flushed key needs
+    /// storage IO, so mixed batches exercise both paths in one snapshot.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn point_reads_fall_back_to_storage_for_non_resident_keys() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut options = Options::default();
+        options.create_if_missing(true);
+        let mut table = rocksdb::BlockBasedOptions::default();
+        table.disable_cache();
+        options.set_block_based_table_factory(&table);
+        let db = Arc::new(open_database(&options, dir.path()).expect("open rocksdb"));
+        let backend = RocksDbBackend::new(
+            Arc::clone(&db),
+            BackendNamespace::new("tiered").expect("namespace"),
+        )
+        .expect("backend");
+
+        let mut seed = backend.begin_write().await.expect("begin flushed");
+        seed.put(Bytes::from_static(b"flushed"), Bytes::from_static(b"f"))
+            .await
+            .expect("put flushed");
+        seed.batch_mutate(vec![Mutation::Add {
+            key: Bytes::from_static(b"counter"),
+            operand: Bytes::copy_from_slice(&7_u64.to_le_bytes()),
+        }])
+        .await
+        .expect("add counter");
+        seed.commit().await.expect("commit flushed");
+        db.flush().expect("flush");
+        // A later add folds onto the flushed counter at group commit; its
+        // folded value is memtable-resident and read inline.
+        let mut seed = backend.begin_write().await.expect("begin resident");
+        seed.put(Bytes::from_static(b"resident"), Bytes::from_static(b"r"))
+            .await
+            .expect("put resident");
+        seed.batch_mutate(vec![Mutation::Add {
+            key: Bytes::from_static(b"counter"),
+            operand: Bytes::copy_from_slice(&5_u64.to_le_bytes()),
+        }])
+        .await
+        .expect("add counter again");
+        seed.commit().await.expect("commit resident");
+
+        let keys = || {
+            ["flushed", "resident", "absent", "flushed", "counter"]
+                .map(|key| Bytes::from_static(key.as_bytes()))
+                .to_vec()
+        };
+        let expected = vec![
+            Some(Bytes::from_static(b"f")),
+            Some(Bytes::from_static(b"r")),
+            None,
+            Some(Bytes::from_static(b"f")),
+            Some(Bytes::copy_from_slice(&12_u64.to_le_bytes())),
+        ];
+        let mut reader = backend.begin_read().await.expect("begin read");
+        assert_eq!(reader.batch_get(keys()).await.expect("batch"), expected);
+        for (key, value) in keys().into_iter().zip(&expected) {
+            assert_eq!(&reader.get(key).await.expect("get"), value);
+        }
+        let mut writer = backend.begin_write().await.expect("begin write");
+        assert_eq!(
+            writer.batch_get(keys()).await.expect("write batch"),
+            expected
+        );
+        writer
+            .put(Bytes::from_static(b"absent"), Bytes::from_static(b"a"))
+            .await
+            .expect("stage");
+        let mut overlaid = expected.clone();
+        overlaid[2] = Some(Bytes::from_static(b"a"));
+        assert_eq!(
+            writer.batch_get(keys()).await.expect("overlay batch"),
+            overlaid
+        );
+        assert_eq!(
+            writer
+                .get(Bytes::from_static(b"flushed"))
+                .await
+                .expect("overlay get"),
+            expected[0]
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

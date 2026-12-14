@@ -1,10 +1,12 @@
 //! Bounded native blocking-permit pool for RocksDB.
 //!
 //! A shared Tokio semaphore bounds concurrent in-flight native RocksDB calls
-//! (snapshot reads and group commits) to `RocksDbConfig::blocking_resource_limit`
-//! without spawning private worker threads or pinning permits across `.await`
-//! points. [`BlockingPool::wait_for_idle`] drains in-flight blocking calls
-//! during adapter shutdown.
+//! that may block on storage IO (snapshot reads and group commits) to
+//! `RocksDbConfig::blocking_resource_limit` without spawning private worker
+//! threads or pinning permits across `.await` points. Memory-only reads run
+//! inline through [`BlockingPool::run_resident`] without a permit.
+//! [`BlockingPool::wait_for_idle`] drains every in-flight native call during
+//! adapter shutdown.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -75,6 +77,24 @@ impl BlockingPool {
     /// Any number of callers may wait at once: the last release wakes every
     /// registered waiter, and each waiter registers before checking the active
     /// count so a release between the check and the wait is never missed.
+    /// Runs a native call that never blocks on storage IO (a memtable or
+    /// block-cache read) inline on the current thread, without a permit or a
+    /// worker hand-off, while still counting it as in flight for
+    /// [`Self::wait_for_idle`].
+    pub(crate) fn run_resident<T>(&self, operation: impl FnOnce() -> T) -> T {
+        self.active.fetch_add(1, Ordering::AcqRel);
+        let _in_flight = InFlight(self);
+        operation()
+    }
+
+    /// Marks one in-flight native call finished, waking idle waiters when it
+    /// was the last.
+    fn finish_one(&self) {
+        if self.active.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.idle.notify_waiters();
+        }
+    }
+
     pub(crate) async fn wait_for_idle(&self) {
         loop {
             let mut notified = std::pin::pin!(self.idle.notified());
@@ -102,9 +122,16 @@ pub(crate) struct BlockingPermit<'a> {
 impl Drop for BlockingPermit<'_> {
     fn drop(&mut self) {
         observe::blocking_held(self.admitted_at.elapsed());
-        if self.pool.active.fetch_sub(1, Ordering::AcqRel) == 1 {
-            self.pool.idle.notify_waiters();
-        }
+        self.pool.finish_one();
+    }
+}
+
+/// Counts one permit-free inline native call as in flight until dropped.
+struct InFlight<'a>(&'a BlockingPool);
+
+impl Drop for InFlight<'_> {
+    fn drop(&mut self) {
+        self.0.finish_one();
     }
 }
 
