@@ -1432,10 +1432,9 @@ async fn effective_leaves_wave_floor_anti_starvation_and_level_three_expansion()
     }
 }
 
-/// A two-level tree of `leaves` field-heavy leaves (`entries` entries of about
-/// 2 KiB of string fields each) at cache epoch 0, with the smallest leaf body's
-/// raw bytes and the largest raw item.
-fn field_heavy_fixture(leaves: u64, entries: u32) -> (Fixture, TreeId, usize, usize) {
+/// The schema of [`field_heavy_fixture`]: Tree Key `k` plus `x` and two
+/// string fields.
+fn string_fields_fixture() -> Fixture {
     let fields = vec![
         FieldSchema::new("k", DataType::I64).expect("valid field"),
         FieldSchema::new("x", DataType::I64).expect("valid field"),
@@ -1449,37 +1448,62 @@ fn field_heavy_fixture(leaves: u64, entries: u32) -> (Fixture, TreeId, usize, us
         .expect("valid config");
     let manifest =
         IndexManifest::new(IndexLifecycle::Active, id(1), config, SEED).expect("manifest");
-    let mut f = Fixture::with_manifest(manifest);
-    let tree = f.tree(0);
-    f.header(&tree, 1, 2, leaves as u32, PartitionState::Ready);
-    for i in 0..leaves {
-        let leaf = 2 + i;
-        let dist = (i + 1) as f32;
-        f.child(&tree, 1, leaf, [dist, 0.0]);
-        f.header(&tree, leaf, 1, entries, PartitionState::Ready);
-        for j in 0..entries {
-            let blob = Value::String("b".repeat(1_024));
-            let entry = LeafEntry::new(
-                vec![Value::I64(0), blob.clone(), blob],
-                quantize([dist, j as f32 * 0.01]),
-            );
-            let record_id = Bytes::from(format!("l{leaf}e{j}"));
-            f.upsert(
-                keys::leaf_entry_key(f.index(), tree, pk(leaf), &record_id).expect("key"),
-                PersistentValue::LeafEntry(entry),
-            );
+    Fixture::with_manifest(manifest)
+}
+
+impl Fixture {
+    /// Adds a two-level tree for Tree Key `value` of `leaves` leaves at cache
+    /// epoch 0, leaf `i` at distance `i + 1 + offset`, each of `entries`
+    /// entries with two `blob`-byte string fields; returns the tree and its
+    /// smallest leaf body's raw bytes.
+    fn string_tree(
+        &mut self,
+        value: i64,
+        leaves: u64,
+        entries: u32,
+        blob: usize,
+        offset: f32,
+    ) -> (TreeId, usize) {
+        let tree = self.tree(value);
+        self.header(&tree, 1, 2, leaves as u32, PartitionState::Ready);
+        for i in 0..leaves {
+            let leaf = 2 + i;
+            let dist = (i + 1) as f32 + offset;
+            self.child(&tree, 1, leaf, [dist, 0.0]);
+            self.header(&tree, leaf, 1, entries, PartitionState::Ready);
+            for j in 0..entries {
+                let blob = Value::String("b".repeat(blob));
+                let entry = LeafEntry::new(
+                    vec![Value::I64(0), blob.clone(), blob],
+                    quantize([dist, j as f32 * 0.01]),
+                );
+                let record_id = Bytes::from(format!("l{leaf}e{j}"));
+                self.upsert(
+                    keys::leaf_entry_key(self.index(), tree, pk(leaf), &record_id).expect("key"),
+                    PersistentValue::LeafEntry(entry),
+                );
+            }
         }
+        let leaf_raw = |leaf: u64| -> usize {
+            let range_start = keys::leaf_center_key(self.index(), tree, pk(leaf));
+            self.items
+                .iter()
+                .filter(|(k, _)| k.starts_with(&range_start[..range_start.len() - 1]))
+                .filter(|(k, _)| k.len() >= range_start.len())
+                .map(|(k, v)| k.len() + v.len())
+                .sum()
+        };
+        let min_leaf_raw = (2..2 + leaves).map(leaf_raw).min().unwrap();
+        (tree, min_leaf_raw)
     }
-    let leaf_raw = |leaf: u64| -> usize {
-        let range_start = keys::leaf_center_key(f.index(), tree, pk(leaf));
-        f.items
-            .iter()
-            .filter(|(k, _)| k.starts_with(&range_start[..range_start.len() - 1]))
-            .filter(|(k, _)| k.len() >= range_start.len())
-            .map(|(k, v)| k.len() + v.len())
-            .sum()
-    };
-    let min_leaf_raw = (2..2 + leaves).map(leaf_raw).min().unwrap();
+}
+
+/// A two-level tree of `leaves` field-heavy leaves (`entries` entries of about
+/// 2 KiB of string fields each) at cache epoch 0, with the smallest leaf body's
+/// raw bytes and the largest raw item.
+fn field_heavy_fixture(leaves: u64, entries: u32) -> (Fixture, TreeId, usize, usize) {
+    let mut f = string_fields_fixture();
+    let (tree, min_leaf_raw) = f.string_tree(0, leaves, entries, 1_024, 0.0);
     let max_item = f
         .items
         .iter()
@@ -1580,6 +1604,49 @@ async fn stale_resident_field_heavy_leaves_reload_within_the_wave_byte_cap() {
         "the fixture must exceed the cap"
     );
     assert_waves_within_cap(&raw, cap, min_leaf_raw);
+}
+
+/// In a mixed forest, field-light leaves of one tree resident at the current
+/// epoch interleave in distance order with cold field-heavy leaves of another.
+/// The hits consume no wave budget and do not size the heavy misses, which each
+/// carry their own first-page evidence, so every lockstep wave still holds at
+/// most the cap plus one heavy leaf.
+#[tokio::test]
+async fn resident_light_leaves_do_not_shrink_cold_heavy_leaf_estimates() {
+    let (light_leaves, heavy_leaves, entries) = (96_u64, 32_u64, 64_u32);
+    let mut f = string_fields_fixture();
+    let (light, _) = f.string_tree(0, light_leaves, entries, 0, 0.5);
+    let (heavy, min_heavy_raw) = f.string_tree(1, heavy_leaves, entries, 1_024, 0.0);
+    let cache = PartitionCache::new(64 << 20);
+    let warm = f
+        .one(&light, 200, light_leaves as u32)
+        .rerank_cap(1)
+        .cache(&cache)
+        .ok()
+        .await;
+    assert_eq!(warm.visited_partitions(), 1 + light_leaves as u32);
+
+    let cap = 1 << 20;
+    let trees = [light, heavy];
+    let leaves = (light_leaves + heavy_leaves) as u32;
+    let (outcome, raw) = f
+        .query(&trees, 400, leaves)
+        .rerank_cap(1)
+        .cache(&cache)
+        .working_bytes(cap)
+        .run()
+        .await;
+    assert_eq!(outcome.unwrap().visited_partitions(), 2 + leaves);
+    assert!(
+        heavy_leaves as usize * min_heavy_raw > 4 * cap,
+        "the heavy leaves must exceed the cap"
+    );
+    let spec_legs: usize = raw.batch_get_and_scan_sizes.iter().map(|&(_, n)| n).sum();
+    assert_eq!(
+        spec_legs, heavy_leaves as usize,
+        "exactly the cold heavy leaves are speculated; the light ones are resident"
+    );
+    assert_waves_within_cap(&raw, cap, min_heavy_raw);
 }
 
 #[tokio::test]

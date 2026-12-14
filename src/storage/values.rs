@@ -47,6 +47,7 @@ pub(crate) use data::canonical_f64;
 pub use entry::{ChildEntry, LeafCenterValue, LeafEntry};
 #[doc(inline)]
 pub use manifest::{IndexIdAllocator, IndexLifecycle, IndexManifest, IndexNameEntry};
+pub(crate) use record::OPAQUE_PAYLOAD_HEADER_LEN;
 #[doc(inline)]
 pub use record::{OpaquePayload, RecordLocation, VectorRecord};
 

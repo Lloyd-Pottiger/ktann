@@ -144,8 +144,10 @@ Foreground writes execute along a single atomic pipeline across
    (`entry_count / max > initial / max`) are offered best-effort to the
    Runtime's `FixupQueue`; the hint marks cover crossings that concurrent
    writers made without observing them and every source leaf, which the
-   write never read. Every committed mutation requests a hint confirmation
-   scan, so an undersized source starts its merge about one second later.
+   write never read. Every committed mutation, and every foreground mutation
+   that returns `CommitOutcomeUnknown` (it may have landed), requests a hint
+   confirmation scan, so an undersized source starts its merge about one
+   second later.
 
 ## 2. Tree shape
 

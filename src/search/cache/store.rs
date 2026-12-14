@@ -678,17 +678,20 @@ impl PartitionCache {
     }
 
     /// Reports, for each `(tree_id, partition)` pair with a cached `Leaf` body
-    /// at any epoch, that body's `(entry heap bytes, entry count)`, without
-    /// mutating frequency counters or emitting metrics.
+    /// at any epoch, that body's [`LeafBody::entry_slot_bytes`] (`None` inside
+    /// for an empty body), without mutating frequency counters or emitting
+    /// metrics.
     ///
-    /// A stale body may miss the exact-epoch lookup that follows, but its
-    /// per-entry size remains a valid proxy for sizing the reload.
+    /// A resident body may be stale and miss the exact-epoch lookup that
+    /// follows; its per-entry size then sizes the reload.
+    ///
+    /// [`LeafBody::entry_slot_bytes`]: super::leaf::LeafBody::entry_slot_bytes
     #[must_use]
     pub(crate) fn probe_leaf_batch(
         &self,
         index: LogicalIndexId,
         requests: &[(TreeId, PartitionKey)],
-    ) -> Vec<Option<(u64, u64)>> {
+    ) -> Vec<Option<Option<u64>>> {
         if requests.is_empty() || self.capacity_bytes == 0 {
             return vec![None; requests.len()];
         }
@@ -699,8 +702,8 @@ impl PartitionCache {
                 (index, tree_id, partition)
             },
             |body| match body.entries() {
-                BodyEntries::Leaf { body } => (body.entry_heap_bytes(), body.len() as u64),
-                BodyEntries::Internal { .. } => (0, 0),
+                BodyEntries::Leaf { body } => body.entry_slot_bytes(),
+                BodyEntries::Internal { .. } => None,
             },
         )
     }

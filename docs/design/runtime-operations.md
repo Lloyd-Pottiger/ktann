@@ -116,8 +116,9 @@ low-frequency jittered background hint sweep
 `[interval / 2, interval]` jitter; `None` disables periodic sweeps so settled
 workers and `HintScanner` sleep indefinitely with zero polling) recovers
 orphaned hints left by crashed peer writers without reopening indexes. Each
-committed foreground write and each maintenance turn with a step that committed
-(or whose commit outcome is unknown) arms a coalesced `1 s` confirmation scan of its index (waking `HintScanner` only when
+foreground write that committed or whose commit outcome is unknown, and each
+maintenance turn with a step that committed or whose commit outcome is
+unknown, arms a coalesced `1 s` confirmation scan of its index (waking `HintScanner` only when
 the new deadline precedes both the index's schedule and the scanner's armed
 sleep deadline). A scan page reads the views of its hinted partitions in its own
 snapshot, evaluates remote-progress probes directly against those views, admits

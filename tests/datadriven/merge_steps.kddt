@@ -338,7 +338,7 @@ r000009: true
 r000010: true
 r000011: true
 
-# Empty root never merges; empty leaf retires atomically in one step; sole remaining child stays idle.
+# Empty root never merges; empty leaf retires atomically in one step; sole remaining child stalls without a Ready target.
 merge-step tree=1 partition=3
 ----
 pk=3: idle
@@ -355,7 +355,7 @@ tree 0: root pk=3
 
 merge-step tree=1 partition=5
 ----
-pk=5: idle
+pk=5: stalled
 
 verify hints
 ----

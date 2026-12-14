@@ -15,8 +15,9 @@ use crate::storage::digest::MultisetDigest;
 use crate::storage::keys::{self, LogicalKey, TreeKey};
 use crate::storage::values::{
     ChildEntry, IndexManifest, LeafCenterValue, LeafCounter, LeafEntry, LeafHeader,
-    PartitionCentroid, PartitionHeader, PartitionTransition, PersistentValue, RecordLocation,
-    StoredHeader, TreeManifest, TreeReverse, ValueCodec, child_entries_digest, source,
+    OPAQUE_PAYLOAD_HEADER_LEN, PartitionCentroid, PartitionHeader, PartitionTransition,
+    PersistentValue, RecordLocation, StoredHeader, TreeManifest, TreeReverse, ValueCodec,
+    child_entries_digest, source,
 };
 
 /// Ordered serving KV output buffer with hard-limit-checked push helpers.
@@ -88,7 +89,10 @@ pub(crate) fn validate_record_limits(
     let rec_val_len = source::encoded_vector_record_len(manifest.config(), record)?;
     check_limit(rec_val_len, keys::record_key)?;
     if let Some(payload) = record.payload() {
-        check_limit(payload.len().saturating_add(5), keys::payload_key)?;
+        check_limit(
+            payload.len().saturating_add(OPAQUE_PAYLOAD_HEADER_LEN),
+            keys::payload_key,
+        )?;
     }
     if keys::tree_manifest_key_len(tree_key) > hard_limits.max_key_bytes
         || TreeManifest::ENCODED_LEN > hard_limits.max_value_bytes

@@ -90,7 +90,7 @@ impl fmt::Debug for OpaquePayload {
 
 /// Byte length of an encoded `OpaquePayload` value ahead of its raw bytes
 /// (`1 tag + 4 u32 length BE`).
-pub(super) const OPAQUE_PAYLOAD_HEADER_LEN: usize = 1 + 4;
+pub(crate) const OPAQUE_PAYLOAD_HEADER_LEN: usize = 1 + 4;
 
 /// Exact encoded byte length of every `RecordLocation` value
 /// (`1 tag + 8 tree_id BE + 8 leaf PartitionKey BE`).

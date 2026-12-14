@@ -1321,14 +1321,14 @@ fn probe_leaf_batch_reports_resident_sizes_without_metrics_or_cross_tier_leakage
             &[(tree, pk(1)), (tree, pk(2)), (tree, pk(3)), (tree, pk(4))],
         )
     });
+    // One entry fills one 16-slot FastScan block.
     let leaf = cached_leaf_body(5, &[b"a"]);
     let BodyEntries::Leaf { body } = leaf.entries() else {
         unreachable!("a leaf body");
     };
-    assert_eq!(
-        present,
-        vec![Some((body.entry_heap_bytes(), 1)), None, None, None]
-    );
+    let slot_bytes = body.entry_heap_bytes().div_ceil(16);
+    assert_eq!(body.entry_slot_bytes(), Some(slot_bytes));
+    assert_eq!(present, vec![Some(Some(slot_bytes)), None, None, None]);
     assert_eq!(
         counter_sum(&snapshot_counters(&snapshotter), "ktann.cache.lookup", &[]),
         0,
@@ -1528,7 +1528,7 @@ async fn near_full_leaves_of_common_shapes_load_in_one_wave_round() {
         let code = ValidatedRaBitQ::encode_origin(&vector)
             .map(ValidatedRaBitQ::into_bytes)
             .expect("code");
-        let estimate = super::LeafSizeObserver::default().leaf_body_bytes(512, dimension);
+        let estimate = super::LeafSizeObserver::default().leaf_body_bytes(512, dimension, None);
         // Legs one wave admits: at most `BODY_PREFETCH_BATCH`, and as many
         // estimated full leaves as fit the cap.
         let legs = (cap / estimate).min(super::BODY_PREFETCH_BATCH);
@@ -1618,8 +1618,8 @@ async fn tiny_wave_caps_page_whole_blocks_of_leaf_entries() {
         "{} rounds",
         raw.scans
     );
-    let floor =
-        super::LeafSizeObserver::default().leaf_body_bytes(block, dimension) - (2 * dimension + 64);
+    let floor = super::LeafSizeObserver::default().leaf_body_bytes(block, dimension, None)
+        - (2 * dimension + 64);
     assert!(
         raw.batch_scan_bytes
             .iter()

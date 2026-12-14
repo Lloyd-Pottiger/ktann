@@ -55,7 +55,9 @@ pub(crate) fn encoded_vector_record_len(config: &IndexConfig, record: &Record) -
 /// for resident-mode memory sizing and sub-batching.
 pub(crate) fn estimated_record_bytes(config: &IndexConfig, record: &Record) -> Result<usize> {
     let rec_len = encoded_vector_record_len(config, record)?;
-    let pay_len = record.payload().map_or(0, |p| p.len().saturating_add(5));
+    let pay_len = record
+        .payload()
+        .map_or(0, |p| p.len().saturating_add(OPAQUE_PAYLOAD_HEADER_LEN));
     Ok(record
         .id()
         .len()

@@ -67,8 +67,8 @@ pub enum DrainStep {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum Advance {
-    /// Nothing to do: the partition is not merge-eligible, has no legal
-    /// target to begin with, or another state machine owns it.
+    /// Nothing to do: the partition is not merge-eligible or another state
+    /// machine owns it.
     Idle,
     /// The partition began a merge.
     Began,
@@ -79,8 +79,9 @@ pub enum Advance {
         /// The source's exact entry count after the batch.
         remaining: u32,
     },
-    /// The partition is `Merging` but no legal `Ready` target exists; the
-    /// fixup retires and a later access may rediscover it.
+    /// No legal same-level `Ready` target exists, so a `Ready` source could
+    /// not begin or a `Merging` source could not drain; nothing was committed.
+    /// A Fixup turn in this state is parked until a later offer reruns it.
     Stalled,
     /// The merge completed.
     Completed,
@@ -578,10 +579,12 @@ pub async fn advance<B: Backend>(
                 Some(topology::MergeOrBegin::Begin(
                     topology::MergeStart::Started | topology::MergeStart::AlreadyMerging,
                 )) => Advance::Began,
-                Some(topology::MergeOrBegin::Begin(
-                    topology::MergeStart::NotEligible | topology::MergeStart::NoReadyTarget,
-                ))
-                | None => Advance::Idle,
+                Some(topology::MergeOrBegin::Begin(topology::MergeStart::NoReadyTarget)) => {
+                    Advance::Stalled
+                }
+                Some(topology::MergeOrBegin::Begin(topology::MergeStart::NotEligible)) | None => {
+                    Advance::Idle
+                }
             },
         ),
         PartitionTransition::Merging => {
@@ -590,14 +593,23 @@ pub async fn advance<B: Backend>(
                     moved,
                     remaining: 0,
                     ..
-                } => match complete_merge_txn(backend, manifest, tree_id, partition, ctx).await? {
-                    topology::FinalizeMergeOutcome::Finalized { .. }
-                    | topology::FinalizeMergeOutcome::AlreadyCompleted
-                    | topology::FinalizeMergeOutcome::NotMerging => Ok(Advance::Completed),
-                    topology::FinalizeMergeOutcome::NotDrained => Ok(Advance::Drained {
+                } => match complete_merge_txn(backend, manifest, tree_id, partition, ctx).await {
+                    Ok(
+                        topology::FinalizeMergeOutcome::Finalized { .. }
+                        | topology::FinalizeMergeOutcome::AlreadyCompleted
+                        | topology::FinalizeMergeOutcome::NotMerging,
+                    ) => Ok(Advance::Completed),
+                    // As in `drain::finish_drain_step`, a finalize failure after
+                    // this batch committed still reports the batch.
+                    Ok(topology::FinalizeMergeOutcome::NotDrained) => Ok(Advance::Drained {
                         moved,
                         remaining: 0,
                     }),
+                    Err(_) if moved > 0 => Ok(Advance::Drained {
+                        moved,
+                        remaining: 0,
+                    }),
+                    Err(error) => Err(error),
                 },
                 DrainOutcome::Drained {
                     moved, remaining, ..
