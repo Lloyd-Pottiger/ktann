@@ -1900,6 +1900,11 @@ impl<T: WriteTxn> WriteLogicalTxn<'_, T> {
 
     /// Applies a pre-encoded, strictly key-sorted batch of blind puts directly
     /// without rebuilding a `BTreeMap` or populating `read_cache` for newly written keys.
+    ///
+    /// The batch is one [`WriteTxn::put_sorted_run`], so a backend may keep its
+    /// conflict evidence as one covering range. That is exact for Bulk Build
+    /// emission: a hidden index's emitted families sort strictly between its
+    /// `Manifest` and `BuildState` fence keys, and nothing else protects them.
     pub(crate) async fn apply_sorted_blind_puts(&mut self, kvs: &[(Bytes, Bytes)]) -> Result<()> {
         if kvs.is_empty() {
             return Ok(());
@@ -1933,14 +1938,7 @@ impl<T: WriteTxn> WriteLogicalTxn<'_, T> {
             .filter(|cached| kvs.binary_search_by(|(k, _)| k.cmp(cached)).is_ok())
             .cloned()
             .collect();
-        let mutations = kvs
-            .iter()
-            .map(|(key, value)| Mutation::Put {
-                key: key.clone(),
-                value: value.clone(),
-            })
-            .collect();
-        self.raw.batch_mutate(mutations).await?;
+        self.raw.put_sorted_run(kvs.to_vec()).await?;
         for key in overlap_keys {
             self.read_cache.remove(&key);
         }

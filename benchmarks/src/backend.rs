@@ -330,6 +330,18 @@ impl<T: WriteTxn> WriteTxn for MeasuredTxn<T> {
         self.inner.batch_mutate(mutations)
     }
 
+    fn put_sorted_run(
+        &mut self,
+        kvs: Vec<(Bytes, Bytes)>,
+    ) -> impl Future<Output = Result<()>> + Send {
+        add(&self.counters.mutation_operations, kvs.len());
+        let bytes = kvs.iter().fold(0_usize, |sum, (key, value)| {
+            sum.saturating_add(key.len().saturating_add(value.len()))
+        });
+        add(&self.counters.mutation_bytes, bytes);
+        self.inner.put_sorted_run(kvs)
+    }
+
     fn clear_range(&mut self, range: &KeyRange) -> impl Future<Output = Result<()>> + Send {
         add(&self.counters.range_clears, 1);
         self.inner.clear_range(range)

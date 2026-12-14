@@ -1169,3 +1169,58 @@ async fn concurrent_group_commits_preserve_protected_put_and_blind_add_order() {
         .shutdown()
         .await;
 }
+
+/// Bulk Build emission commits thousands of sorted blind puts into a hidden
+/// Building index per transaction. Those commits must not evict the conflict
+/// evidence an unrelated online writer on another index depends on, while a
+/// writer protecting a key inside an emitted run still aborts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sorted_bulk_runs_do_not_abort_writers_of_other_indexes() {
+    let directory = tempfile::tempdir().expect("temporary database directory");
+    let namespace = BackendNamespace::new("ktann-sorted-bulk-runs").expect("namespace");
+    let backend = RocksDbBackend::new(open_database(directory.path()), namespace).expect("backend");
+
+    let mut online = backend.begin_write().await.expect("begin online writer");
+    online
+        .get_for_update(key(b"b/counter"))
+        .await
+        .expect("protected read");
+    online
+        .put(key(b"b/counter"), key(b"1"))
+        .await
+        .expect("stage online write");
+    let mut inside_run = backend
+        .begin_write()
+        .await
+        .expect("begin overlapping writer");
+    inside_run
+        .get_for_update(key(b"a/0003/00007"))
+        .await
+        .expect("protected read");
+    inside_run
+        .put(key(b"b/other"), key(b"1"))
+        .await
+        .expect("stage overlapping write");
+
+    // More written keys than the adapter retains as per-key conflict evidence.
+    for chunk in 0..25_u32 {
+        let mut txn = backend.begin_write().await.expect("begin bulk chunk");
+        let kvs: Vec<(Bytes, Bytes)> = (0..5_000_u32)
+            .map(|item| {
+                (
+                    Bytes::from(format!("a/{chunk:04}/{item:05}")),
+                    Bytes::from_static(b"v"),
+                )
+            })
+            .collect();
+        txn.put_sorted_run(kvs).await.expect("stage sorted run");
+        txn.commit().await.expect("commit bulk chunk");
+    }
+
+    online
+        .commit()
+        .await
+        .expect("bulk runs into another index must not abort the online writer");
+    let error = inside_run.commit().await.unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::RetryableAbort);
+}
