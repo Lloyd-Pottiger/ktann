@@ -6,7 +6,7 @@
 use crate::{BUDGET, HARD_LIMITS, MemoryBackend, State};
 use bytes::Bytes;
 use ktann::api::{Error, ErrorKind, Result};
-use ktann::storage::backend::{AdmissionBudget, HardLimits, ScanLimits};
+use ktann::storage::backend::{AdmissionBudget, ConflictHistory, HardLimits, ScanLimits};
 use ktann::storage::keys::KeyRange;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -325,7 +325,7 @@ impl MemoryBackend {
     pub fn with_test_config(config: TestConfig) -> Self {
         let control = Arc::new(Control::new(config));
         let state = State {
-            max_versions: Some(config.max_retained_versions),
+            conflicts: ConflictHistory::with_max_commits(config.max_retained_versions),
             ..State::default()
         };
         Self {

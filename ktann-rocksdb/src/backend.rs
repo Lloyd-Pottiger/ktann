@@ -29,6 +29,7 @@ use ktann::storage::TransactionSize;
 use ktann::storage::backend::{
     AdmissionBudget, Backend, CommitStart, HardLimits, Mutation, MutationOp, PreparedMutation,
     ReadOps, ReadTxn, ScanLimits, ScanPage, ScanPageBuilder, WriteTxn, add_le, add_le_assign,
+    coalesce_range, sorted_ranges_contain,
 };
 use ktann::storage::keys::KeyRange;
 use rocksdb::{
@@ -493,7 +494,7 @@ impl RocksDbWriteTxn<'_> {
                             operands.push(operand.clone());
                         }
                     }
-                } else if in_ranges(&self.clears, &key) {
+                } else if sorted_ranges_contain(&self.clears, &key) {
                     self.writes
                         .insert(key, StagedWrite::Put(add_le(None, operand)));
                 } else {
@@ -521,7 +522,7 @@ impl ReadOps for RocksDbWriteTxn<'_> {
                 Ok(Some(fold_adds(base.as_deref(), operands)))
             }
             None => {
-                if in_ranges(&self.clears, &physical) {
+                if sorted_ranges_contain(&self.clears, &physical) {
                     return Ok(None);
                 }
                 let permit = self.blocking.acquire().await?;
@@ -563,7 +564,7 @@ impl ReadOps for RocksDbWriteTxn<'_> {
                     snapshot_keys.push(logical_key);
                 }
                 None => {
-                    if !in_ranges(&self.clears, &physical) {
+                    if !sorted_ranges_contain(&self.clears, &physical) {
                         snapshot_indices.push((index, None));
                         snapshot_keys.push(logical_key);
                     }
@@ -777,7 +778,7 @@ impl WriteTxn for RocksDbWriteTxn<'_> {
                 .collect(),
         )
         .await?;
-        self.runs = merge_range(&self.runs, &KeyRange::new(start, end));
+        self.runs = coalesce_range(&self.runs, &KeyRange::new(start, end));
         Ok(())
     }
 
@@ -798,7 +799,7 @@ impl WriteTxn for RocksDbWriteTxn<'_> {
             key.as_ref() < physical.start.as_ref() || key.as_ref() >= physical.end.as_ref()
         });
         let phys_range = KeyRange::new(physical.start.to_vec(), physical.end.to_vec());
-        self.clears = merge_range(&self.clears, &phys_range);
+        self.clears = coalesce_range(&self.clears, &phys_range);
         Ok(())
     }
 
@@ -808,7 +809,7 @@ impl WriteTxn for RocksDbWriteTxn<'_> {
         let written: BTreeSet<Bytes> = self
             .writes
             .keys()
-            .filter(|key| !in_ranges(&self.runs, key))
+            .filter(|key| !sorted_ranges_contain(&self.runs, key))
             .cloned()
             .collect();
         let mut ranges = self.clears.clone();
@@ -879,8 +880,10 @@ fn publish_group(
         for range in payload.clears {
             batch.delete_range_cf(default_cf, range.start(), range.end());
             if !added.is_empty() {
-                latest.retain(|key, _| !range_contains(&range, key));
-                cleared = merge_range(&cleared, &range);
+                latest.retain(|key, _| {
+                    !(range.start() <= key.as_ref() && key.as_ref() < range.end())
+                });
+                cleared = coalesce_range(&cleared, &range);
             }
         }
         for (key, op) in payload.writes {
@@ -890,7 +893,7 @@ fn publish_group(
                 StagedWrite::Add(operands) => {
                     let base = match latest.get(&key) {
                         Some(value) => value.clone(),
-                        None if in_ranges(&cleared, &key) => None,
+                        None if sorted_ranges_contain(&cleared, &key) => None,
                         None => database
                             .get_pinned_cf(default_cf, &key)
                             .map_err(map_operation_error)?
@@ -913,11 +916,6 @@ fn publish_group(
         .map_err(map_commit_error)
 }
 
-/// Returns true when `key` lies inside the half-open `range`.
-fn range_contains(range: &KeyRange, key: &[u8]) -> bool {
-    range.start() <= key && key < range.end()
-}
-
 /// Folds `Add` operands in order on top of `base` (absent reads as zero) using `add_le_assign`.
 fn fold_adds(base: Option<&[u8]>, operands: &[Bytes]) -> Bytes {
     let mut iter = operands.iter();
@@ -933,44 +931,6 @@ fn fold_adds(base: Option<&[u8]>, operands: &[Bytes]) -> Bytes {
         add_le_assign(&mut sum, operand);
     }
     Bytes::from(sum)
-}
-
-/// Coalesces overlapping or touching physical ranges into an ordered, disjoint inventory.
-fn merge_range(ranges: &[KeyRange], added: &KeyRange) -> Vec<KeyRange> {
-    let mut merged = Vec::with_capacity(ranges.len().saturating_add(1));
-    let mut start = added.start().to_vec();
-    let mut end = added.end().to_vec();
-    let mut inserted = false;
-
-    for range in ranges {
-        if range.end() < start.as_slice() {
-            merged.push(range.clone());
-        } else if end.as_slice() < range.start() {
-            if !inserted {
-                merged.push(KeyRange::new(start.clone(), end.clone()));
-                inserted = true;
-            }
-            merged.push(range.clone());
-        } else {
-            if range.start() < start.as_slice() {
-                start = range.start().to_vec();
-            }
-            if range.end() > end.as_slice() {
-                end = range.end().to_vec();
-            }
-        }
-    }
-
-    if !inserted {
-        merged.push(KeyRange::new(start, end));
-    }
-    merged
-}
-
-/// Returns true when `physical_key` lies inside any of the sorted disjoint `ranges`.
-fn in_ranges(ranges: &[KeyRange], physical_key: &[u8]) -> bool {
-    let index = ranges.partition_point(|range| range.end() <= physical_key);
-    index < ranges.len() && ranges[index].start() <= physical_key
 }
 
 /// Result of prevalidating a batched scan before acquiring a blocking slot.

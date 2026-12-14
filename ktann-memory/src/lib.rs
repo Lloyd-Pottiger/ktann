@@ -11,7 +11,7 @@ use test_support::{
     CommitFault, CommitOutcome, Control, Diagnostics, HistoryEntry, Lease, WriteFaultPoint,
 };
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound::{Excluded, Included};
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
@@ -20,8 +20,8 @@ use imbl::OrdMap;
 use ktann::api::{Error, ErrorKind, Result};
 use ktann::storage::TransactionSize;
 use ktann::storage::backend::{
-    AdmissionBudget, Backend, CommitStart, HardLimits, Mutation, ReadOps, ReadTxn, ScanLimits,
-    ScanPage, ScanPageBuilder, WriteTxn, add_le,
+    AdmissionBudget, Backend, CommitStart, ConflictHistory, HardLimits, Mutation, ReadOps, ReadTxn,
+    ScanLimits, ScanPage, ScanPageBuilder, WriteTxn, add_le, coalesce_range,
 };
 use ktann::storage::keys::KeyRange;
 
@@ -35,8 +35,6 @@ const BUDGET: AdmissionBudget = AdmissionBudget {
     max_mutation_bytes: 1 << 20,
     mutation_key_overhead_bytes: 0,
 };
-const MAX_HISTORY_KEYS: usize = 100_000;
-const MAX_HISTORY_BYTES: usize = 8 << 20;
 
 /// An isolated, non-durable transactional keyspace.
 ///
@@ -58,78 +56,13 @@ impl std::fmt::Debug for MemoryBackend {
     }
 }
 
-/// Committed data and conflict metadata retained by live write snapshots.
+/// Committed data and conflict evidence retained for live write snapshots.
 #[derive(Default)]
 struct State {
     data: OrdMap<Bytes, Bytes>,
-    revision: u64,
-    writers: BTreeMap<u64, usize>,
-    // Deleted keys remain here until no writer can observe their old absence.
-    modified: BTreeMap<Bytes, u64>,
-    history: VecDeque<Revision>,
-    history_keys: usize,
-    history_bytes: usize,
-    // Snapshots older than this revision lack complete conflict evidence.
-    conflict_floor: u64,
-    #[cfg(feature = "test-support")]
-    max_versions: Option<usize>,
+    conflicts: ConflictHistory,
     #[cfg(feature = "test-support")]
     diagnostics: Diagnostics,
-}
-
-/// Conflict evidence for one committed revision, retained only while needed.
-struct Revision {
-    number: u64,
-    keys: Vec<Bytes>,
-    cleared: Vec<KeyRange>,
-}
-
-impl State {
-    /// Releases conflict evidence older than every live write snapshot.
-    fn release_writer(&mut self, revision: u64) {
-        let count = self.writers.get_mut(&revision).expect("registered writer");
-        *count -= 1;
-        if *count == 0 {
-            self.writers.remove(&revision);
-        }
-        self.prune_history();
-    }
-
-    /// Drops obsolete or over-budget conflict history and advances the oldest verifiable revision.
-    /// Writers older than that floor must fail rather than commit without complete conflict evidence.
-    fn prune_history(&mut self) {
-        let oldest = self
-            .writers
-            .first_key_value()
-            .map_or(self.revision, |(&r, _)| r);
-        loop {
-            let expired = self.history.front().is_some_and(|r| r.number <= oldest);
-            let full = self.history_keys > MAX_HISTORY_KEYS
-                || self.history_bytes > MAX_HISTORY_BYTES
-                || self.history.len() > MAX_HISTORY_KEYS;
-            #[cfg(feature = "test-support")]
-            let full = full
-                || self
-                    .max_versions
-                    .is_some_and(|max| self.history.len() > max);
-            if !expired && !full {
-                break;
-            }
-            let revision = self.history.pop_front().expect("history front");
-            self.conflict_floor = revision.number;
-            self.history_keys -= revision.keys.len();
-            for key in revision.keys {
-                self.history_bytes -= key.len();
-                if self.modified.get(&key) == Some(&revision.number) {
-                    self.modified.remove(&key);
-                }
-            }
-            for range in revision.cleared {
-                self.history_keys -= 2;
-                self.history_bytes -= range.start().len() + range.end().len();
-            }
-        }
-    }
 }
 
 impl MemoryBackend {
@@ -198,8 +131,7 @@ impl Backend for MemoryBackend {
         #[cfg(feature = "test-support")]
         let lease = self.control.admit()?;
         let mut state = self.lock()?;
-        let revision = state.revision;
-        *state.writers.entry(revision).or_default() += 1;
+        let revision = state.conflicts.register();
         Ok(MemoryWriteTxn {
             backend: self,
             revision,
@@ -495,7 +427,7 @@ impl MemoryWriteTxn<'_> {
     fn record(&self, state: &mut State, outcome: CommitOutcome) {
         state.diagnostics.record(
             HistoryEntry {
-                version: state.revision,
+                version: state.conflicts.revision(),
                 outcome,
                 mutations: self.size.mutations(),
                 mutation_bytes: self.size.bytes(),
@@ -604,27 +536,12 @@ impl WriteTxn for MemoryWriteTxn<'_> {
             }
             _ => {}
         }
-        let conflict = !self.protected.is_empty()
-            && (self.revision < state.conflict_floor
-                || self
-                    .protected
-                    .iter()
-                    .any(|key| state.modified.get(key).is_some_and(|r| *r > self.revision))
-                || state.history.iter().any(|r| {
-                    r.number > self.revision
-                        && r.cleared.iter().any(|range| {
-                            self.protected.iter().any(|key| range_contains(range, key))
-                        })
-                }));
+        let conflict = state.conflicts.has_conflict(self.revision, &self.protected);
         if conflict {
             #[cfg(feature = "test-support")]
             self.record(&mut state, CommitOutcome::Aborted);
             return Err(Error::new(ErrorKind::RetryableAbort));
         }
-        let revision = state
-            .revision
-            .checked_add(1)
-            .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
         // Apply to the latest root, preserving unrelated concurrent commits.
         let mut data = state.data.clone();
         #[cfg(feature = "test-support")]
@@ -686,24 +603,15 @@ impl WriteTxn for MemoryWriteTxn<'_> {
             }
             state.diagnostics.db_bytes = db_bytes;
         }
-        let written = || self.writes.keys().chain(self.adds.keys());
-        for key in written() {
-            state.modified.insert(key.clone(), revision);
-        }
-        state.history_keys += self.writes.len() + self.adds.len();
-        state.history_bytes += written().map(Bytes::len).sum::<usize>();
-        for range in &self.clears {
-            state.history_keys += 2;
-            state.history_bytes += range.start().len() + range.end().len();
-        }
-        state.history.push_back(Revision {
-            number: revision,
-            keys: written().cloned().collect(),
-            cleared: self.clears.clone(),
-        });
+        state.conflicts.record(
+            self.writes
+                .keys()
+                .chain(self.adds.keys())
+                .cloned()
+                .collect(),
+            self.clears.clone(),
+        );
         state.data = data;
-        state.revision = revision;
-        state.prune_history();
         #[cfg(feature = "test-support")]
         {
             if fault == CommitFault::UnknownApplied {
@@ -726,7 +634,7 @@ impl MemoryWriteTxn<'_> {
         }
         self.view.validate_key(range.start())?;
         self.view.validate_key(range.end())?;
-        let clears = merge_clear_range(&self.clears, range);
+        let clears = coalesce_range(&self.clears, range);
         let bytes = range.start().len() + range.end().len();
         let budget = self.backend.admission_budget();
         #[cfg(feature = "test-support")]
@@ -758,38 +666,6 @@ impl MemoryWriteTxn<'_> {
     }
 }
 
-/// Coalesces overlapping or touching clear ranges into an ordered, disjoint inventory.
-fn merge_clear_range(clear_ranges: &[KeyRange], added: &KeyRange) -> Vec<KeyRange> {
-    let mut merged = Vec::with_capacity(clear_ranges.len().saturating_add(1));
-    let mut start = added.start().to_vec();
-    let mut end = added.end().to_vec();
-    let mut inserted = false;
-
-    for range in clear_ranges {
-        if range.end() < start.as_slice() {
-            merged.push(range.clone());
-        } else if end.as_slice() < range.start() {
-            if !inserted {
-                merged.push(KeyRange::new(start.clone(), end.clone()));
-                inserted = true;
-            }
-            merged.push(range.clone());
-        } else {
-            if range.start() < start.as_slice() {
-                start = range.start().to_vec();
-            }
-            if range.end() > end.as_slice() {
-                end = range.end().to_vec();
-            }
-        }
-    }
-
-    if !inserted {
-        merged.push(KeyRange::new(start, end));
-    }
-    merged
-}
-
 fn range_contains(range: &KeyRange, key: &[u8]) -> bool {
     range.start() <= key && key < range.end()
 }
@@ -797,7 +673,7 @@ fn range_contains(range: &KeyRange, key: &[u8]) -> bool {
 impl Drop for MemoryWriteTxn<'_> {
     fn drop(&mut self) {
         if let Ok(mut state) = self.backend.state.write() {
-            state.release_writer(self.revision);
+            state.conflicts.release(self.revision);
         }
     }
 }

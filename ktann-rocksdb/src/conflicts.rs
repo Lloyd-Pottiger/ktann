@@ -36,22 +36,18 @@
 //! with it and is bounded; a writer older than the retained history aborts
 //! rather than commit without complete evidence.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::future::Future;
 use std::sync::{Mutex, MutexGuard};
 
 use bytes::Bytes;
 use ktann::api::{Error, ErrorKind, Result};
-use ktann::storage::backend::CommitStart;
+use ktann::storage::backend::{CommitStart, ConflictHistory, ranges_cover_any};
 use ktann::storage::keys::KeyRange;
 use tokio::sync::oneshot;
 
 use crate::backend::CommitOwnership;
 
-/// Maximum written-key and range-endpoint references retained as conflict evidence.
-const MAX_HISTORY_KEYS: usize = 100_000;
-/// Maximum written-key and range-endpoint bytes retained as conflict evidence.
-const MAX_HISTORY_BYTES: usize = 8 << 20;
 /// Soft byte ceiling for one merged group-commit batch.
 ///
 /// The leader always admits at least one commit even when a single transaction
@@ -136,27 +132,10 @@ struct PendingCommit<P> {
     wake: Option<oneshot::Sender<WaiterWake>>,
 }
 
-/// Retained conflict evidence for one committed group.
-struct HistoryGroup {
-    revision: u64,
-    keys: Vec<Bytes>,
-    ranges: Vec<KeyRange>,
-}
-
 /// Conflict evidence and leader-follower commit queue for one adapter instance.
 struct TrackerState<P> {
-    /// The revision of the latest published (or possibly published) group.
-    revision: u64,
-    /// Live writers by snapshot revision.
-    writers: BTreeMap<u64, usize>,
-    /// The revision of the last retained commit group that wrote each key.
-    modified: HashMap<Bytes, u64>,
-    /// Retained commit groups in revision order with their written keys and ranges.
-    history: VecDeque<HistoryGroup>,
-    history_keys: usize,
-    history_bytes: usize,
-    /// Snapshots older than this revision lack complete conflict evidence.
-    conflict_floor: u64,
+    /// Evidence of published (or possibly published) groups, numbered by revision.
+    history: ConflictHistory,
     /// True while one leader owns native publication (acquiring permit, validating, or syncing).
     publishing: bool,
     /// Monotonic waiter identifier for queued commits.
@@ -171,13 +150,7 @@ struct TrackerState<P> {
 impl<P> Default for TrackerState<P> {
     fn default() -> Self {
         Self {
-            revision: 0,
-            writers: BTreeMap::new(),
-            modified: HashMap::new(),
-            history: VecDeque::new(),
-            history_keys: 0,
-            history_bytes: 0,
-            conflict_floor: 0,
+            history: ConflictHistory::default(),
             publishing: false,
             next_waiter_id: 0,
             pending: VecDeque::new(),
@@ -328,16 +301,6 @@ fn clone_outcome_for_follower(outcome: &Result<()>) -> Result<()> {
     }
 }
 
-fn range_contains(range: &KeyRange, key: &[u8]) -> bool {
-    range.start() <= key && key < range.end()
-}
-
-fn ranges_contain_any(ranges: &[KeyRange], protected: &BTreeSet<Bytes>) -> bool {
-    ranges
-        .iter()
-        .any(|range| protected.iter().any(|key| range_contains(range, key)))
-}
-
 impl<P> ConflictTracker<P> {
     fn lock(&self) -> Result<MutexGuard<'_, TrackerState<P>>> {
         self.state
@@ -353,12 +316,7 @@ impl<P> ConflictTracker<P> {
     /// the snapshot observes every commit at or below `writer.revision` while
     /// never blocking `begin` on an in-flight commit sync.
     pub(crate) fn begin<T>(&self, open: impl FnOnce() -> T) -> Result<(T, WriterSnapshot<'_, P>)> {
-        let revision = {
-            let mut state = self.lock()?;
-            let revision = state.revision;
-            *state.writers.entry(revision).or_default() += 1;
-            revision
-        };
+        let revision = { self.lock()?.history.register() };
         let writer = WriterSnapshot {
             tracker: self,
             revision,
@@ -603,18 +561,11 @@ impl<P> ConflictTracker<P> {
 
 impl<P> TrackerState<P> {
     fn has_conflict(&self, revision: u64, protected: &BTreeSet<Bytes>) -> bool {
-        !protected.is_empty()
-            && (revision < self.conflict_floor
-                || protected.iter().any(|key| {
-                    self.modified
-                        .get(key)
-                        .is_some_and(|&written_rev| written_rev > revision)
-                })
-                || self.history.iter().any(|group| {
-                    group.revision > revision && ranges_contain_any(&group.ranges, protected)
-                }))
+        self.history.has_conflict(revision, protected)
     }
 
+    /// Also checks the writes and ranges of commits already accepted into the
+    /// group being built, which are not yet recorded.
     fn has_conflict_with_group(
         &self,
         revision: u64,
@@ -622,19 +573,9 @@ impl<P> TrackerState<P> {
         group_written: &HashSet<Bytes>,
         group_ranges: &[KeyRange],
     ) -> bool {
-        !protected.is_empty()
-            && (revision < self.conflict_floor
-                || protected.iter().any(|key| {
-                    group_written.contains(key)
-                        || self
-                            .modified
-                            .get(key)
-                            .is_some_and(|&written_rev| written_rev > revision)
-                })
-                || ranges_contain_any(group_ranges, protected)
-                || self.history.iter().any(|group| {
-                    group.revision > revision && ranges_contain_any(&group.ranges, protected)
-                }))
+        self.has_conflict(revision, protected)
+            || protected.iter().any(|key| group_written.contains(key))
+            || ranges_cover_any(group_ranges, protected)
     }
 
     fn handoff_leadership(&mut self) {
@@ -665,72 +606,11 @@ impl<P> TrackerState<P> {
     }
 
     fn release(&mut self, revision: u64) {
-        if let Some(count) = self.writers.get_mut(&revision) {
-            *count -= 1;
-            if *count == 0 {
-                self.writers.remove(&revision);
-            }
-        }
-        self.prune();
+        self.history.release(revision);
     }
 
-    /// Records one (possibly) published group's `written` keys and range
-    /// evidence at a fresh revision, so every earlier live writer's snapshot precedes it.
     fn record(&mut self, keys: Vec<Bytes>, ranges: Vec<KeyRange>) {
-        if keys.is_empty() && ranges.is_empty() {
-            return;
-        }
-        self.revision += 1;
-        let revision = self.revision;
-        for key in &keys {
-            self.modified.insert(key.clone(), revision);
-        }
-        self.history_keys += keys.len() + 2 * ranges.len();
-        self.history_bytes += keys.iter().map(Bytes::len).sum::<usize>()
-            + ranges
-                .iter()
-                .map(|r| r.start().len() + r.end().len())
-                .sum::<usize>();
-        self.history.push_back(HistoryGroup {
-            revision,
-            keys,
-            ranges,
-        });
-        self.prune();
-    }
-
-    /// Drops evidence no live writer can conflict with, then evicts the
-    /// oldest commits beyond the retention bound, raising the conflict floor.
-    fn prune(&mut self) {
-        let oldest_writer = self.writers.keys().next().copied();
-        while let Some(front) = self.history.front() {
-            let revision = front.revision;
-            let obsolete = oldest_writer.is_none_or(|oldest| revision <= oldest);
-            let over_budget = self.history_keys > MAX_HISTORY_KEYS
-                || self.history_bytes > MAX_HISTORY_BYTES
-                || self.history.len() > MAX_HISTORY_KEYS;
-            if !obsolete && !over_budget {
-                break;
-            }
-            let Some(group) = self.history.pop_front() else {
-                break;
-            };
-            if !obsolete {
-                self.conflict_floor = self.conflict_floor.max(group.revision);
-            }
-            self.history_keys -= group.keys.len() + 2 * group.ranges.len();
-            self.history_bytes -= group.keys.iter().map(Bytes::len).sum::<usize>()
-                + group
-                    .ranges
-                    .iter()
-                    .map(|r| r.start().len() + r.end().len())
-                    .sum::<usize>();
-            for key in group.keys {
-                if self.modified.get(&key) == Some(&group.revision) {
-                    self.modified.remove(&key);
-                }
-            }
-        }
+        self.history.record(keys, ranges);
     }
 }
 
@@ -847,9 +727,7 @@ mod tests {
         .await
         .unwrap();
 
-        let state = tracker.lock().unwrap();
-        assert!(state.writers.is_empty());
-        assert!(state.history.is_empty() && state.modified.is_empty());
+        assert!(tracker.lock().unwrap().history.is_idle());
     }
 
     #[tokio::test]
@@ -876,12 +754,6 @@ mod tests {
             assert_eq!(error.kind(), ErrorKind::CommitOutcomeUnknown);
         }
         drop(begin(&tracker));
-        {
-            let state = tracker.lock().unwrap();
-            assert!(
-                state.modified.contains_key(&b"b"[..]) && state.modified.contains_key(&b"c"[..])
-            );
-        }
 
         let error = commit(reader, &keys(&[b"c"]), BTreeSet::new(), vec![], || Ok(()))
             .await
@@ -898,27 +770,6 @@ mod tests {
         )
         .await
         .unwrap();
-    }
-
-    #[tokio::test]
-    async fn evicted_history_aborts_protected_writers_older_than_the_floor() {
-        let tracker = ConflictTracker::<()>::default();
-        let old = begin(&tracker);
-        for chunk in 0..(MAX_HISTORY_KEYS / 1_000 + 1) {
-            let writer = begin(&tracker);
-            let written = (0..1_000)
-                .map(|index| Bytes::from(format!("{chunk}-{index}")))
-                .collect();
-            commit(writer, &BTreeSet::new(), written, vec![], || Ok(()))
-                .await
-                .unwrap();
-        }
-        let error = commit(old, &keys(&[b"unrelated"]), BTreeSet::new(), vec![], || {
-            Ok(())
-        })
-        .await
-        .unwrap_err();
-        assert_eq!(error.kind(), ErrorKind::RetryableAbort);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1099,9 +950,8 @@ mod tests {
         assert_eq!(*groups, vec![vec![0], vec![1, 4]]);
         let state = tracker.lock().unwrap();
         assert!(!state.publishing);
-        assert!(state.writers.is_empty());
         assert!(state.pending.is_empty());
-        assert!(state.history.is_empty());
+        assert!(state.history.is_idle());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1174,7 +1024,7 @@ mod tests {
 
         let state = tracker.lock().unwrap();
         assert!(!state.publishing);
-        assert!(state.writers.is_empty());
         assert!(state.pending.is_empty());
+        assert!(state.history.is_idle());
     }
 }
