@@ -23,7 +23,7 @@
 //!   and training stops after ten rounds (ADR 0015). The result depends only
 //!   on the snapshot, never on scan paging or load batching: entries are
 //!   reordered canonically before seeding.
-//! - **Bounded leaf input.** A leaf with at most [`LEAF_TRAINING_SAMPLE`]
+//! - **Bounded leaf input.** A leaf with at most `LEAF_TRAINING_SAMPLE` (2,048)
 //!   entries trains from every Vector Record. A larger leaf, reachable only
 //!   when maintenance lags ingest, still scans every Leaf Entry key but loads
 //!   only a deterministic stride sample of that many Vector Records in
