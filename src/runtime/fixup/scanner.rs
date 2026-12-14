@@ -31,10 +31,14 @@ use super::super::lifecycle::{backoff_interval, full_jitter, half_jitter, next_j
 use super::super::{RuntimeInner, reads};
 use super::worker::{FixupOutcome, WorkerAction, clear_stale_hints};
 use super::{
-    AdmissionBatch, FixupKey, FixupMaintenance, FixupOffer, WorkerGuard, backlog_delta, lock,
+    AdmissionBatch, FixupKey, FixupMaintenance, FixupOffer, HintAdmission, WorkerGuard,
+    backlog_delta, lock,
 };
 
 const MAX_TRACKED_INDEXES: usize = 1_024;
+/// Delay between a write's commit and the hint confirmation scan it arms.
+/// `ktann-bench`'s settlement stall window (`HINT_CONFIRMATION_WINDOW` in
+/// `benchmarks/src/runner/construction.rs`) must exceed it.
 const HINT_CONFIRMATION_DELAY: Duration = Duration::from_secs(1);
 const HINT_SCAN_PAGE_ITEMS: usize = 64;
 const HINT_SCAN_PAGE_BYTES: usize = 64 * 1024;
@@ -769,29 +773,23 @@ async fn run_scan_page<B: Backend>(
                             tree_id,
                             partition,
                         };
-                        if queue.admitted.contains(&key) {
-                            queue.stats.duplicate = queue.stats.duplicate.saturating_add(1);
-                            batch.duplicate += 1;
-                            continue;
+                        let admission = queue.admit_hinted(key, &manifest, || {
+                            probes.probe(
+                                &key,
+                                header,
+                                retry_owned.contains(&key),
+                                inner.config(),
+                                now,
+                            )
+                        });
+                        match admission {
+                            HintAdmission::Admission(admission) => batch.record(admission),
+                            HintAdmission::Deferred(wait) => {
+                                deferred += 1;
+                                let wake = now + wait;
+                                earliest_defer = Some(earliest_defer.map_or(wake, |e| e.min(wake)));
+                            }
                         }
-                        if queue.backlog() >= queue.capacity {
-                            queue.stats.saturated = queue.stats.saturated.saturating_add(1);
-                            batch.saturated += 1;
-                            continue;
-                        }
-                        if let Some(wait) = probes.probe(
-                            &key,
-                            header,
-                            retry_owned.contains(&key),
-                            inner.config(),
-                            now,
-                        ) {
-                            deferred += 1;
-                            let wake = now + wait;
-                            earliest_defer = Some(earliest_defer.map_or(wake, |e| e.min(wake)));
-                            continue;
-                        }
-                        batch.record(queue.offer(key, &manifest));
                     }
                 }
                 delta = backlog_delta(before, queue.backlog());

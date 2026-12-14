@@ -271,6 +271,9 @@ fn observe_topology_progress(
 /// the topology stayed unchanged for longer than that.
 fn progress_is_stalled(unchanged_rounds: u32, unchanged_for: Duration) -> bool {
     const MIN_UNCHANGED_ROUNDS: u32 = 2;
+    // Coupled by value to the Runtime's private `HINT_CONFIRMATION_DELAY`
+    // (`1 s`, `src/runtime/fixup/scanner.rs`): this window must exceed it plus
+    // one scan and admission, so raise it whenever that delay grows.
     const HINT_CONFIRMATION_WINDOW: Duration = Duration::from_secs(2);
     unchanged_rounds >= MIN_UNCHANGED_ROUNDS && unchanged_for >= HINT_CONFIRMATION_WINDOW
 }

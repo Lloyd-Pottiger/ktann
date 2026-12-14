@@ -72,8 +72,9 @@ mutation and topology completion paths offer actionable Fixup keys directly to
 or storage. Eligibility follows the committed Header: threshold-crossing
 `Ready` partitions and durable split/merge source states are actionable;
 healthy `Ready` and `ReceivingSplit` targets are not. A duplicate offer of a
-pending key coalesces; a duplicate offer of a running key also coalesces but
-requeues the key when its turn ends, because that turn may have read its
+pending key coalesces; a duplicate offer of a running key, whether direct or
+admitted from a `HintScanner` page, also coalesces but requeues the key when
+its turn ends, because that turn may have read its
 snapshot before the offering commit and settled on stale state. Queue full or
 worker loss is observable without affecting correctness.
 
