@@ -77,11 +77,15 @@ admitted from a `HintScanner` page, also coalesces but requeues the key when
 its turn ends settled, stalled, or yielded, because that turn may have read its
 snapshot before the offering commit and settled or stalled on stale state. A
 turn stalls when a merge (a `Merging` source or a `Ready` merge candidate) has
-no legal same-level `Ready` target; without such an offer a stalled key stays
-parked until a same-tree topology completion in this Runtime (a completion in
-another Runtime releases it only through the periodic sweep or that peer's own
-confirmation scan, which admits the source to the peer's queue), and a failed
-turn is not requeued but retried under jittered error backoff. Queue full or
+no legal same-level `Ready` target. Without such an offer a stalled key stays
+parked, out of the queue with its hint still marked, until a hint scan
+re-admits it: a same-tree topology completion in this Runtime commits, so its
+index's confirmation scan (below) re-admits the source about `1 s` later, or
+marks it for rerun if its stalled turn is still running; a completion in
+another Runtime releases it through the periodic sweep or that peer's own
+confirmation scan, which admits the source to the peer's queue. A stalled turn
+commits nothing and arms no scan, so stalled keys go quiet. A failed turn is
+not requeued but retried under jittered error backoff. Queue full or
 worker loss is observable without affecting correctness.
 
 Every actionable partition carries an advisory zero-value `MaintenanceHint` key
@@ -91,9 +95,9 @@ whose writer does not protect the counter also marks the leaf's hint
 ([Maintenance](maintenance.md#6-contention-and-recovery)). The hint set is
 therefore a superset of the actionable partitions at every commit. When
 `maintenance_workers > 0`, `HintScanner` exclusively owns the tracked-index
-registry, 2-phase wraparound ring-scan cursors, timers, per-tree stall
-tracking, and remote-progress observations in one `tokio::select!` loop (no
-multi-worker timer-claim handoff). Opening or idempotently reopening an
+registry, 2-phase wraparound ring-scan cursors, timers, and remote-progress
+observations in one `tokio::select!` loop (no multi-worker timer-claim
+handoff). Opening or idempotently reopening an
 `Active` index triggers a bounded, cursor-resuming 2-phase wraparound ring scan
 starting from a random `start_bucket: u16` (`[start_bucket..]` then
 `[0x0000..start_bucket)`) to spread multi-writer hint discovery across the full
@@ -103,12 +107,9 @@ empty indexes and freshly published Bulk Build indexes register with
 scan round-robin, scanned hint pages are bounded by `FixupQueue` free capacity
 (pausing when the queue is full until a worker frees a slot), and actionable
 hints shuffle before admission. Queue saturation marks the index for immediate
-rescan once capacity frees up. Per-`TreeId` stall tracking paired with a
-monotonic `topology_epoch` triggers a hint scan on same-tree topology
-completion (or immediate re-offer when a completion raced the worker's
-snapshot) so completions in healthy trees never trigger hint scans. Transient
-recovery errors advance full-jittered backoff once per failure wave up to a
-separate `30 s` cap, emitting a structured warning and
+rescan once capacity frees up. Transient recovery errors advance
+full-jittered backoff once per failure wave up to the larger of
+`RuntimeConfig::retry_max_backoff` and `30 s`, emitting a structured warning and
 `ktann.fixup.recovery.saturated` metric on saturation while continuing
 low-frequency capped retries as long as hints persist. An optional shared
 low-frequency jittered background hint sweep
@@ -118,9 +119,10 @@ workers and `HintScanner` sleep indefinitely with zero polling) recovers
 orphaned hints left by crashed peer writers without reopening indexes. Each
 foreground write that committed or whose commit outcome is unknown, and each
 maintenance turn with a step that committed or whose commit outcome is
-unknown, arms a coalesced `1 s` confirmation scan of its index (waking `HintScanner` only when
-the new deadline precedes both the index's schedule and the scanner's armed
-sleep deadline). A scan page reads the views of its hinted partitions in its own
+unknown, arms a coalesced `1 s` confirmation scan of its index, re-tracking an
+index evicted from the bounded registry (waking `HintScanner` only when the new
+deadline precedes both the index's schedule and the scanner's armed sleep
+deadline). A scan page reads the views of its hinted partitions in its own
 snapshot, evaluates remote-progress probes directly against those views, admits
 ready or taken-over partitions to `FixupQueue`, and deletes stale hints in one
 cancellation-aware write attempt that protects every candidate's `Header` and

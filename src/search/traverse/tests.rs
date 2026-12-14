@@ -1606,6 +1606,56 @@ async fn stale_resident_field_heavy_leaves_reload_within_the_wave_byte_cap() {
     assert_waves_within_cap(&raw, cap, min_leaf_raw);
 }
 
+/// Under a filtered `EffectiveLeaves` search, stale resident field-heavy leaves
+/// in a later sub-batch than stale light ones are still sized by their own
+/// stale bodies (reported by the exact-epoch lookup), not by the light figure
+/// seen first, so their reload waves stay within the wave byte cap.
+#[tokio::test]
+async fn stale_heavy_leaves_in_later_filtered_sub_batches_reload_within_the_cap() {
+    let (light_leaves, heavy_leaves, entries) = (4_u64, 32_u64, 64_u32);
+    let mut f = string_fields_fixture();
+    let (light, _) = f.string_tree(0, light_leaves, entries, 0, 0.0);
+    let (heavy, min_heavy_raw) = f.string_tree(1, heavy_leaves, entries, 1_024, 10.0);
+    let trees = [light, heavy];
+    let leaves = (light_leaves + heavy_leaves) as u32;
+    let cache = PartitionCache::new(64 << 20);
+    let (warm, _) = f
+        .query(&trees, 400, leaves)
+        .rerank_cap(1)
+        .cache(&cache)
+        .run()
+        .await;
+    assert_eq!(warm.unwrap().visited_partitions(), 2 + leaves);
+    for (tree, count) in [(light, light_leaves), (heavy, heavy_leaves)] {
+        for leaf in 2..2 + count {
+            f.header_only(&tree, leaf, 1, entries, 1, PartitionState::Ready);
+        }
+    }
+
+    // No entry matches, so the first sub-batch (the light leaves at the
+    // beam's estimated credit) leaves the heavy ones to later sub-batches.
+    let cap = 512 << 10;
+    let pred = f.eq_x(100);
+    let (outcome, raw) = f
+        .query(&trees, 400, light_leaves as u32)
+        .pred(&pred)
+        .rerank_cap(1)
+        .cache(&cache)
+        .working_bytes(cap)
+        .run()
+        .await;
+    assert_eq!(outcome.unwrap().visited_partitions(), 2 + leaves);
+    assert!(
+        raw.batch_get_and_scan_sizes.is_empty(),
+        "resident leaves are not speculated"
+    );
+    assert!(
+        heavy_leaves as usize * min_heavy_raw > 4 * cap,
+        "the heavy leaves must exceed the cap"
+    );
+    assert_waves_within_cap(&raw, cap, min_heavy_raw);
+}
+
 /// In a mixed forest, field-light leaves of one tree resident at the current
 /// epoch interleave in distance order with cold field-heavy leaves of another.
 /// The hits consume no wave budget and do not size the heavy misses, which each
@@ -1647,6 +1697,60 @@ async fn resident_light_leaves_do_not_shrink_cold_heavy_leaf_estimates() {
         "exactly the cold heavy leaves are speculated; the light ones are resident"
     );
     assert_waves_within_cap(&raw, cap, min_heavy_raw);
+}
+
+/// A field-heavy root leaf loaded in the roots batch sets the search's largest
+/// per-entry figure, yet the later cold beam of light leaves is speculated at
+/// the static estimate: every light leaf gets its own first-page evidence and
+/// the beam loads in one lockstep wave instead of one wave per heavy-sized
+/// light leaf.
+#[tokio::test]
+async fn early_heavy_leaf_does_not_throttle_later_cold_speculation() {
+    let (light_leaves, entries) = (64_u64, 64_u32);
+    let mut f = string_fields_fixture();
+    let heavy = f.tree(0);
+    f.header(&heavy, 1, 1, entries, PartitionState::Ready);
+    for j in 0..entries {
+        let blob = Value::String("b".repeat(1_024));
+        let entry = LeafEntry::new(
+            vec![Value::I64(0), blob.clone(), blob],
+            quantize([0.5, j as f32 * 0.01]),
+        );
+        let record_id = Bytes::from(format!("h{j}"));
+        f.upsert(
+            keys::leaf_entry_key(f.index(), heavy, pk(1), &record_id).expect("key"),
+            PersistentValue::LeafEntry(entry),
+        );
+    }
+    let (light, _) = f.string_tree(1, light_leaves, entries, 0, 0.0);
+
+    let cap = 1 << 20;
+    let trees = [heavy, light];
+    let (outcome, raw) = f
+        .query(&trees, 400, light_leaves as u32)
+        .rerank_cap(1)
+        .working_bytes(cap)
+        .run()
+        .await;
+    assert_eq!(
+        outcome.unwrap().visited_partitions(),
+        2 + light_leaves as u32
+    );
+    // Lockstep rounds: the roots batch's, then the light beam's single wave.
+    let lockstep = raw.batch_scan_sizes.len() - raw.batch_get_and_scan_sizes.len();
+    assert!(
+        lockstep <= 2,
+        "{lockstep} lockstep rounds: {:?}",
+        raw.batch_scan_sizes
+    );
+    assert_eq!(
+        raw.batch_get_and_scan_sizes
+            .iter()
+            .map(|&(_, legs)| legs)
+            .collect::<Vec<_>>(),
+        vec![light_leaves as usize],
+        "the whole cold light beam is speculated in one round"
+    );
 }
 
 #[tokio::test]

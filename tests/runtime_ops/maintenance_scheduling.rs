@@ -568,10 +568,17 @@ async fn unknown_outcome_delete_still_confirms_its_undersized_leaf() {
         insert(&index, &mut model, id, f32::from(id)).await;
     }
     settle(&index, &backend, &model).await;
+    runtime.shutdown().await.expect("shutdown");
 
-    // Shrink one leaf to the minimum, then let the confirmation scan those
-    // deletes requested come due (1 s delay) and clear their hints, so only
-    // the unknown-outcome delete below can request the next one.
+    // Shrink one leaf to the minimum in a Runtime without maintenance, so no
+    // confirmation scan is pending. Reopening the index then runs one startup
+    // ring scan, which clears the deletes' stale hints, so only the
+    // unknown-outcome delete below can request the next scan.
+    let quiet = Runtime::new(backend.clone(), runtime_config(0, 16, 8)).expect("runtime");
+    let index = quiet
+        .open_index("unknown-delete")
+        .await
+        .expect("open index");
     let (leaf, _, _) = bucket_leaves(&backend, index_id, 7)
         .await
         .into_iter()
@@ -583,14 +590,21 @@ async fn unknown_outcome_delete_still_confirms_its_undersized_leaf() {
         assert!(index.delete(id.clone()).await.expect("delete"));
         model.remove(&id);
     }
-    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    quiet.shutdown().await.expect("shutdown");
+    let config = runtime_config(2, 16, 8)
+        .with_background_hint_sweep(None)
+        .expect("valid runtime config");
+    let runtime = Runtime::new(backend.clone(), config).expect("runtime");
+    let index = runtime
+        .open_index("unknown-delete")
+        .await
+        .expect("open index");
     wait_for_no_hints(
         &backend,
         index_id,
-        "the shrinking deletes' hints stay marked",
+        "the startup scan left the shrinking deletes' hints marked",
     )
     .await;
-    settle(&index, &backend, &model).await;
 
     // The delete taking the leaf under the minimum lands, but its outcome is
     // unknown.
@@ -764,18 +778,27 @@ async fn bucket_leaves(
         .collect()
 }
 
-/// A stalled `Merging` source whose last records are deleted while its stalled
-/// turn holds an older snapshot still completes, without periodic sweeps and
-/// while its only peer stays `DrainingSplit`: the confirmation scan that the
-/// deletes request re-offers the running key, so its stalled turn runs again.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn emptied_merging_source_completes_after_a_coinciding_stalled_turn() {
+/// A stalled merge beside a draining split in bucket `1`'s tree of index
+/// `name`, seeded with maintenance off: leaf `a` (the low values, two records
+/// left, returned as `a_ids`) is `Merging` and leaf `b` (the high values) is
+/// `DrainingSplit`, so `a` has no `Ready` merge target until `b`'s split
+/// completes.
+struct StalledMerge {
+    backend: MemoryBackend,
+    index_id: LogicalIndexId,
+    tid: ktann::api::TreeId,
+    a: PartitionKey,
+    a_ids: Vec<Bytes>,
+    b: PartitionKey,
+}
+
+async fn stalled_merge_beside_draining_split(name: &str) -> StalledMerge {
     let backend = backend();
     let seed_config = runtime_config(0, 4, 8);
     let retry = RetryPolicy::for_fixup(&seed_config);
     let seed = Runtime::new(backend.clone(), seed_config).expect("runtime");
     let index = seed
-        .create_index("stall", index_config(3, 6))
+        .create_index(name, index_config(3, 6))
         .await
         .expect("create index");
     let index_id = index.logical_index_id();
@@ -845,35 +868,127 @@ async fn emptied_merging_source_completes_after_a_coinciding_stalled_turn() {
     );
     seed.shutdown().await.expect("shutdown seed");
 
-    let prefix = |pk: PartitionKey| {
-        let mut key = keys::leaf_center_key(index_id, tid, pk);
-        key.pop();
-        key
-    };
-    // `b`'s drain stays blocked, so `a` never gains a `Ready` merge target.
-    let gates = Arc::new(vec![
-        ScanGate::new(prefix(b), true),
-        ScanGate::new(prefix(a), false),
-    ]);
-    let gated = ScanGated {
-        inner: backend.clone(),
-        gates: Arc::clone(&gates),
-    };
+    StalledMerge {
+        backend,
+        index_id,
+        tid,
+        a,
+        a_ids: a_ids.clone(),
+        b,
+    }
+}
+
+/// Opens index `name` in a 2-worker Runtime over `backend` without periodic
+/// sweeps or remote-progress deferral, with read scans of leaves `gated`
+/// blocked until their [`ScanGate`] is released (`armed` per leaf).
+async fn open_gated(
+    backend: &MemoryBackend,
+    stalled: &StalledMerge,
+    name: &str,
+    gated: [(PartitionKey, bool); 2],
+) -> (Runtime<ScanGated>, Index<ScanGated>, Arc<Vec<ScanGate>>) {
+    let gates = Arc::new(
+        gated
+            .map(|(pk, armed)| {
+                let mut key = keys::leaf_center_key(stalled.index_id, stalled.tid, pk);
+                key.pop();
+                ScanGate::new(key, armed)
+            })
+            .into_iter()
+            .collect::<Vec<_>>(),
+    );
     let config = runtime_config(2, 16, 8)
         .with_background_hint_sweep(None)
         .expect("valid runtime config")
         .with_recovery_probe_interval(Duration::ZERO);
-    let runtime = Runtime::new(gated, config).expect("runtime");
-    let index = runtime.open_index("stall").await.expect("open index");
+    let runtime = Runtime::new(
+        ScanGated {
+            inner: backend.clone(),
+            gates: Arc::clone(&gates),
+        },
+        config,
+    )
+    .expect("runtime");
+    let index = runtime.open_index(name).await.expect("open index");
     let deadline = Instant::now() + Duration::from_secs(5);
     while fixup_stat(&runtime, "stalled") == 0 {
         assert!(Instant::now() < deadline, "{runtime:?}");
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
+    (runtime, index, gates)
+}
+
+/// Polls until leaf `pk` of bucket `1` is gone, failing after a generous
+/// deadline with `context`.
+async fn wait_for_leaf_retired(
+    backend: &MemoryBackend,
+    index_id: LogicalIndexId,
+    pk: PartitionKey,
+    context: &str,
+) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while bucket_leaves(backend, index_id, 1)
+        .await
+        .iter()
+        .any(|(leaf, _, _)| *leaf == pk)
+    {
+        assert!(Instant::now() < deadline, "{context}");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// A stalled `Merging` source resumes once a split in its tree completes in
+/// the same Runtime, without periodic sweeps or foreground writes: the
+/// completing turn committed, so its index's confirmation scan re-admits the
+/// parked source, which then merges into a newly `Ready` split target.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stalled_merge_resumes_after_a_same_tree_split_completes() {
+    let stalled = stalled_merge_beside_draining_split("resume").await;
+    let (backend, index_id, a, b) = (
+        stalled.backend.clone(),
+        stalled.index_id,
+        stalled.a,
+        stalled.b,
+    );
+    // `a` stalls while `b`'s drain is held, then `b`'s split completes.
+    let (runtime, _index, gates) =
+        open_gated(&backend, &stalled, "resume", [(b, true), (a, false)]).await;
+    gates[0].release();
+    wait_for_leaf_retired(
+        &backend,
+        index_id,
+        a,
+        "the stalled Merging source never resumed after the split completed",
+    )
+    .await;
+    runtime.shutdown().await.expect("shutdown");
+}
+
+/// A stalled `Merging` source whose last records are deleted while its stalled
+/// turn holds an older snapshot still completes, without periodic sweeps and
+/// while its only peer stays `DrainingSplit`: the confirmation scan that the
+/// deletes request re-offers the running key, so its stalled turn runs again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn emptied_merging_source_completes_after_a_coinciding_stalled_turn() {
+    let stalled = stalled_merge_beside_draining_split("stall").await;
+    let (backend, index_id, a, b) = (
+        stalled.backend.clone(),
+        stalled.index_id,
+        stalled.a,
+        stalled.b,
+    );
+    let a_ids = stalled.a_ids.clone();
+    // `b`'s drain stays blocked, so `a` never gains a `Ready` merge target.
+    let (runtime, index, gates) =
+        open_gated(&backend, &stalled, "stall", [(b, true), (a, false)]).await;
 
     // A delete's confirmation scan admits `a` again; hold that turn after its
     // snapshot, then delete `a`'s last record so the next confirmation scan
     // finds the key running.
+    // Each scan coalesces one duplicate for `b`, whose turn stays held: the
+    // first delete's scan admits `a` afresh, so three duplicates in all mean
+    // the second delete's scan has found `a`'s held turn running.
+    let duplicates = fixup_stat(&runtime, "duplicate");
     gates[1]
         .armed
         .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -884,21 +999,20 @@ async fn emptied_merging_source_completes_after_a_coinciding_stalled_turn() {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     assert!(index.delete(a_ids[1].clone()).await.expect("delete"));
-    tokio::time::sleep(Duration::from_millis(1_600)).await;
-    gates[1].release();
-
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while bucket_leaves(&backend, index_id, bucket)
-        .await
-        .iter()
-        .any(|(pk, _, _)| *pk == a)
-    {
-        assert!(
-            Instant::now() < deadline,
-            "the emptied Merging source never completed: {runtime:?}"
-        );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while fixup_stat(&runtime, "duplicate") < duplicates + 3 {
+        assert!(Instant::now() < deadline, "{runtime:?}");
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
+    gates[1].release();
+
+    wait_for_leaf_retired(
+        &backend,
+        index_id,
+        a,
+        "the emptied Merging source never completed",
+    )
+    .await;
     gates[0].release();
     runtime.shutdown().await.expect("shutdown");
 }

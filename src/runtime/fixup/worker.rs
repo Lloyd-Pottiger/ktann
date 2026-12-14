@@ -7,7 +7,6 @@
 //! sleep timers, or evaluate remote-progress probes.
 
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use tracing::{Instrument as _, Span};
@@ -28,18 +27,11 @@ use super::{AdmissionBatch, FixupOffer, WorkerGuard, backlog_delta, lock};
 /// partition per turn before yielding the partition back to the FIFO queue.
 const MAX_STEPS_PER_TURN: usize = 8;
 
-/// Post-execution signal forwarded from one worker turn to `HintScanner`.
-pub(super) enum WorkerAction {
-    None,
-    Stalled,
-    TopologyCompleted,
-    Error(ErrorKind),
-}
-
 /// Result of one bounded Fixup execution turn.
 pub(super) struct FixupOutcome {
     pub(super) execution: FixupExecution,
-    pub(super) action: WorkerAction,
+    /// The error that ended the turn, if any, for `HintScanner`'s recovery.
+    pub(super) error: Option<ErrorKind>,
     pub(super) followups: Vec<PartitionKey>,
     /// Some step of the turn committed. Conservative: a step that found its
     /// transition already applied by a peer (`AlreadyExposed`,
@@ -48,7 +40,8 @@ pub(super) struct FixupOutcome {
     /// confirmation scan.
     pub(super) made_progress: bool,
     /// `made_progress`, or some step ended with an unknown commit outcome, so
-    /// the turn may have left hints for its index's confirmation scan.
+    /// the turn may have left hints, or unblocked stalled same-tree merges,
+    /// for its index's confirmation scan.
     pub(super) may_have_committed: bool,
 }
 
@@ -56,16 +49,16 @@ impl FixupOutcome {
     const fn new() -> Self {
         Self {
             execution: FixupExecution::Retired,
-            action: WorkerAction::None,
+            error: None,
             followups: Vec::new(),
             made_progress: false,
             may_have_committed: false,
         }
     }
 
-    fn finish(mut self, execution: FixupExecution, action: WorkerAction) -> Self {
+    fn finish(mut self, execution: FixupExecution, error: Option<ErrorKind>) -> Self {
         self.execution = execution;
-        self.action = action;
+        self.error = error;
         self
     }
 }
@@ -73,12 +66,11 @@ impl FixupOutcome {
 /// Runs one stateless maintenance worker until maintenance stops.
 pub(super) async fn run_worker<B: Backend>(guard: WorkerGuard<B>) {
     let inner = &guard.inner;
-    while let Some((offer, started_epoch)) = next_fixup(inner).await {
+    while let Some(offer) = next_fixup(inner).await {
         let execution = {
             let mut running = RunningFixup {
                 inner,
                 offer: &offer,
-                started_epoch,
                 outcome: None,
             };
             let span = trace::fixup_span(offer.key.index, offer.key.partition, offer.key.tree_id);
@@ -91,7 +83,7 @@ pub(super) async fn run_worker<B: Backend>(guard: WorkerGuard<B>) {
     }
 }
 
-async fn next_fixup<B: Backend>(inner: &RuntimeInner<B>) -> Option<(FixupOffer, u64)> {
+async fn next_fixup<B: Backend>(inner: &RuntimeInner<B>) -> Option<FixupOffer> {
     let maint = inner.fixups.as_ref()?;
     loop {
         let notified = maint.work_available.notified();
@@ -101,7 +93,7 @@ async fn next_fixup<B: Backend>(inner: &RuntimeInner<B>) -> Option<(FixupOffer, 
             return None;
         }
         if let Some(offer) = lock(&maint.queue).pop() {
-            return Some((offer, maint.topology_epoch.load(Ordering::Acquire)));
+            return Some(offer);
         }
         tokio::select! {
             biased;
@@ -115,7 +107,6 @@ async fn next_fixup<B: Backend>(inner: &RuntimeInner<B>) -> Option<(FixupOffer, 
 struct RunningFixup<'a, B: Backend> {
     inner: &'a RuntimeInner<B>,
     offer: &'a FixupOffer,
-    started_epoch: u64,
     outcome: Option<FixupOutcome>,
 }
 
@@ -137,7 +128,8 @@ impl<B: Backend> Drop for RunningFixup<'_, B> {
             let open = accepting && !queue.closed;
             // A yielded turn, or a settled or stalled one whose key was offered
             // again while it ran (its snapshot may predate that offer), goes
-            // back in line; otherwise stalled turns stay parked and failed
+            // back in line; otherwise stalled turns stay parked until a
+            // committed turn's confirmation scan re-admits them, and failed
             // turns keep the scanner's backoff.
             let yield_back = open
                 && queue.requeue_after(&self.offer.key, outcome.as_ref().map(|out| out.execution));
@@ -189,8 +181,6 @@ impl<B: Backend> Drop for RunningFixup<'_, B> {
                 self.offer,
                 &out,
                 batch.saturated > 0,
-                self.started_epoch,
-                &maint.topology_epoch,
                 self.inner.config(),
                 Instant::now(),
             );
@@ -201,12 +191,6 @@ impl<B: Backend> Drop for RunningFixup<'_, B> {
             if let Some(sat) = eff.saturated {
                 metrics::fixup_recovery_saturated(sat.error_kind);
                 trace::fixup_recovery_backoff_saturated(sat.index, sat.error_kind, sat.attempt);
-            }
-            if eff.reoffer_stalled {
-                self.inner.offer_fixups(
-                    &self.offer.manifest,
-                    [(self.offer.key.tree_id, self.offer.key.partition)],
-                );
             }
         }
         if wake_scanner {
@@ -225,7 +209,7 @@ async fn drive<B: Backend>(inner: &Arc<RuntimeInner<B>>, offer: &FixupOffer) -> 
     let mut split_cache = None;
     for _ in 0..MAX_STEPS_PER_TURN {
         if inner.maintenance_cancel.is_cancelled() {
-            return out.finish(FixupExecution::Retired, WorkerAction::None);
+            return out.finish(FixupExecution::Retired, None);
         }
         let key = &offer.key;
         let (authority, kind) = match maintenance_fixup::preflight(
@@ -246,11 +230,11 @@ async fn drive<B: Backend>(inner: &Arc<RuntimeInner<B>>, offer: &FixupOffer) -> 
                     )
                     .await;
                 }
-                return out.finish(FixupExecution::Settled, WorkerAction::None);
+                return out.finish(FixupExecution::Settled, None);
             }
             Ok(maintenance_fixup::Preflight::Ready { authority, action }) => (authority, action),
             Err(error) => {
-                return out.finish(FixupExecution::Retired, WorkerAction::Error(error.kind()));
+                return out.finish(FixupExecution::Retired, Some(error.kind()));
             }
         };
 
@@ -271,17 +255,15 @@ async fn drive<B: Backend>(inner: &Arc<RuntimeInner<B>>, offer: &FixupOffer) -> 
             Ok(outcome) => outcome,
             Err(error) => {
                 out.may_have_committed |= error.kind() == ErrorKind::CommitOutcomeUnknown;
-                return out.finish(FixupExecution::Retired, WorkerAction::Error(error.kind()));
+                return out.finish(FixupExecution::Retired, Some(error.kind()));
             }
         };
         out.followups.extend(outcome.followups);
         match outcome.status {
-            StepStatus::Idle => return out.finish(FixupExecution::Settled, WorkerAction::None),
+            StepStatus::Idle => return out.finish(FixupExecution::Settled, None),
             // Waits for a same-tree topology completion to provide a `Ready`
-            // merge target.
-            StepStatus::Stalled => {
-                return out.finish(FixupExecution::Stalled, WorkerAction::Stalled);
-            }
+            // merge target; that completion's confirmation scan re-admits it.
+            StepStatus::Stalled => return out.finish(FixupExecution::Stalled, None),
             StepStatus::Began | StepStatus::Exposed | StepStatus::Drained => {
                 out.made_progress = true;
                 out.may_have_committed = true;
@@ -289,11 +271,11 @@ async fn drive<B: Backend>(inner: &Arc<RuntimeInner<B>>, offer: &FixupOffer) -> 
             StepStatus::TopologyCompleted => {
                 out.made_progress = true;
                 out.may_have_committed = true;
-                return out.finish(FixupExecution::Settled, WorkerAction::TopologyCompleted);
+                return out.finish(FixupExecution::Settled, None);
             }
         }
     }
-    out.finish(FixupExecution::Yielded, WorkerAction::None)
+    out.finish(FixupExecution::Yielded, None)
 }
 
 /// Best-effort deletion of stale `MaintenanceHint`s after protecting and

@@ -623,8 +623,9 @@ async fn primitives_reject_bad_artifacts_before_writing() {
         .await
         .unwrap();
 
-    // Mutating a record's TreeKey field between Wave 0 and Wave 1 must fail fast
-    // in `emit_records` with `InvalidArgument` via the per-tree digest table.
+    // Mutating only a record's Tree Key field between Wave 0 and Wave 1 must fail
+    // fast in `emit_records` with `InvalidArgument` via the per-location record
+    // fingerprint, which covers the Tree Key.
     let UnitKind::EmitRecords { bucket: rec_bucket } = prepared.map.units()[rec_unit as usize].kind
     else {
         panic!("expected EmitRecords unit");

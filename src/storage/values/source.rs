@@ -145,26 +145,31 @@ pub(crate) fn encode_serving_parts(
 }
 
 /// Fingerprints the source record a Bulk Build Leaf Entry is coded from: `xxh3_64` over
-/// a validated (finite) record's canonical persistent vector bits (little-endian `f32`,
-/// `-0.0` stored as `+0.0`), its canonical leaf field bytes (the `LeafEntry` fields slice:
+/// a validated (finite) record's canonical `TreeKey` bytes preceded by their length (as a
+/// little-endian `u64`), its canonical persistent vector bits (little-endian `f32`, `-0.0`
+/// stored as `+0.0`), its canonical leaf field bytes (the `LeafEntry` fields slice:
 /// [`encode_leaf_row_fields`] without its tag, empty without non-Tree-Key fields), one
-/// `has_payload` byte, and the raw Opaque Payload bytes when present. The index dimension
-/// fixes the vector length and the leaf field encoding is self-delimiting under the
-/// schema, so the concatenation is unambiguous. Equals [`serving_record_fingerprint`] of
-/// the same record's serving parts.
+/// `has_payload` byte, and the raw Opaque Payload bytes when present. The length prefix
+/// delimits the Tree Key, the index dimension fixes the vector length, and the leaf field
+/// encoding is self-delimiting under the schema, so the concatenation is unambiguous.
+/// Equals [`serving_record_fingerprint`] of the same record's serving parts.
 ///
 /// Scatter carries it in each routed row to Wave 0's `ShardLocations`, and `EmitRecords`
-/// compares it per record, so a vector, leaf field, or payload that changed between the
-/// pass coding the Leaf Entry and the pass writing the `VectorRecord` fails as
-/// `InvalidArgument` before that record's KVs are sent. Covering the payload makes every
-/// attempt that writes a record write the same `OpaquePayload` presence and bytes, which
-/// `EmitRecords`' blind puts (it never deletes) rely on.
+/// compares it per record, so a Tree Key, vector, leaf field, or payload that changed
+/// between the pass coding the Leaf Entry and the pass writing the `VectorRecord` fails as
+/// `InvalidArgument` before that record's KVs are sent. A row's leaf is built from rows of
+/// its Tree Key only, so a matching fingerprint also binds the record to its leaf's tree.
+/// Covering the payload makes every attempt that writes a record write the same
+/// `OpaquePayload` presence and bytes, which `EmitRecords`' blind puts (it never deletes)
+/// rely on.
 pub(crate) fn record_fingerprint(
+    tree_key: &TreeKey,
     vector: &[f32],
     leaf_fields: &[u8],
     payload: Option<&[u8]>,
 ) -> u64 {
     let mut hasher = Xxh3::new();
+    hash_tree_key(&mut hasher, tree_key);
     let mut buf = [0_u8; 256];
     for chunk in vector.chunks(buf.len() / 4) {
         for (dst, &component) in buf.as_chunks_mut::<4>().0.iter_mut().zip(chunk) {
@@ -182,6 +187,13 @@ pub(crate) fn record_fingerprint(
     hasher.digest()
 }
 
+/// Appends the length-prefixed Tree Key bytes of [`record_fingerprint`].
+fn hash_tree_key(hasher: &mut Xxh3, tree_key: &TreeKey) {
+    let bytes = tree_key.as_bytes();
+    hasher.update(&(bytes.len() as u64).to_le_bytes());
+    hasher.update(bytes);
+}
+
 /// Appends the `has_payload` byte and the raw payload bytes of [`record_fingerprint`].
 fn hash_payload(hasher: &mut Xxh3, payload: Option<&[u8]>) {
     hasher.update(&[u8::from(payload.is_some())]);
@@ -190,11 +202,12 @@ fn hash_payload(hasher: &mut Xxh3, payload: Option<&[u8]>) {
     }
 }
 
-/// [`record_fingerprint`] of a record from its serving parts: the encoded `VectorRecord`
-/// value `record_bytes`, leaf `fields_bytes`, and encoded `OpaquePayload` value
-/// `payload_value` of [`encode_serving_parts`] or [`split_serving_bytes`].
+/// [`record_fingerprint`] of a record from its serving parts: its `tree_key`, the encoded
+/// `VectorRecord` value `record_bytes`, leaf `fields_bytes`, and encoded `OpaquePayload`
+/// value `payload_value` of [`encode_serving_parts`] or [`split_serving_bytes`].
 pub(crate) fn serving_record_fingerprint(
     dimension: usize,
+    tree_key: &TreeKey,
     record_bytes: &[u8],
     fields_bytes: &[u8],
     payload_value: Option<&[u8]>,
@@ -207,6 +220,7 @@ pub(crate) fn serving_record_fingerprint(
         .map(|value| value.get(OPAQUE_PAYLOAD_HEADER_LEN..).ok_or_else(corrupt))
         .transpose()?;
     let mut hasher = Xxh3::new();
+    hash_tree_key(&mut hasher, tree_key);
     hasher.update(record_bytes.get(1..end).ok_or_else(corrupt)?);
     hasher.update(fields_bytes);
     hash_payload(&mut hasher, payload);
@@ -340,8 +354,8 @@ mod tests {
 
     /// The Scatter-side record fingerprint equals the record-pass fingerprint of the
     /// same record's serving parts, from both the direct and the spill-frame path (with and
-    /// without a Tree Key, including `-0.0` canonicalization), and differs once a vector
-    /// component, leaf field, or payload presence or byte changes.
+    /// without a Tree Key, including `-0.0` canonicalization), and differs once the Tree
+    /// Key, a vector component, a leaf field, or payload presence or bytes change.
     #[test]
     fn record_fingerprint_matches_serving_parts() {
         let dim = 130;
@@ -364,8 +378,9 @@ mod tests {
                 vector[7] = -0.0;
                 let values = vec![Value::I64(4), Value::string("a").unwrap()];
                 let scatter_fp = |vector: &[f32], values: &[Value], payload: Option<&[u8]>| {
+                    let tree_key = project_tree_key(&manifest, values).unwrap();
                     let packed = encode_leaf_row_fields(&manifest, values).unwrap();
-                    record_fingerprint(vector, &packed[1..], payload)
+                    record_fingerprint(&tree_key, vector, &packed[1..], payload)
                 };
                 let mut record =
                     Record::new(Bytes::from_static(b"id"), vector.clone(), values.clone()).unwrap();
@@ -375,12 +390,13 @@ mod tests {
                         .unwrap();
                 }
                 let frame = Bytes::from(encode(&config, &mut record.clone()).unwrap());
-                let (_, _, spill_fields, spill_record, spill_payload) =
+                let (_, spill_tree_key, spill_fields, spill_record, spill_payload) =
                     split_serving_bytes(&manifest, frame).unwrap();
-                let (_, fields_bytes, record_bytes, payload_bytes) =
+                let (tree_key, fields_bytes, record_bytes, payload_bytes) =
                     encode_serving_parts(&manifest, &mut record).unwrap();
                 let fingerprint = serving_record_fingerprint(
                     dim,
+                    &tree_key,
                     &record_bytes,
                     &fields_bytes,
                     payload_bytes.as_deref(),
@@ -388,6 +404,7 @@ mod tests {
                 .unwrap();
                 let spill_fingerprint = serving_record_fingerprint(
                     dim,
+                    &spill_tree_key,
                     &spill_record,
                     &spill_fields,
                     spill_payload.as_deref(),
@@ -404,10 +421,17 @@ mod tests {
                 }
                 let changed_field = [Value::I64(4), Value::string("b").unwrap()];
                 assert_ne!(scatter_fp(&vector, &changed_field, payload), fingerprint);
+                let other_tree_key = TreeKey::encode(&[DataType::I64], &[Value::I64(5)]).unwrap();
+                let packed = encode_leaf_row_fields(&manifest, &values).unwrap();
+                assert_ne!(
+                    record_fingerprint(&other_tree_key, &vector, &packed[1..], payload),
+                    fingerprint
+                );
                 vector[dim - 1] += 1.0;
                 assert_ne!(scatter_fp(&vector, &values, payload), fingerprint);
             }
         }
+        let empty_tree_key = TreeKey::encode(&[], &[]).unwrap();
         let short_record = [0_u8; 8];
         let full_record = vec![0_u8; 1 + dim * 4];
         let short_payload = [0_u8; OPAQUE_PAYLOAD_HEADER_LEN - 1];
@@ -416,7 +440,7 @@ mod tests {
             (&full_record[..], Some(&short_payload[..])),
         ] {
             assert_eq!(
-                serving_record_fingerprint(dim, record_bytes, &[], payload)
+                serving_record_fingerprint(dim, &empty_tree_key, record_bytes, &[], payload)
                     .unwrap_err()
                     .kind(),
                 ErrorKind::Corruption

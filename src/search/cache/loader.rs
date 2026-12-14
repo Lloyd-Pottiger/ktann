@@ -18,7 +18,7 @@ use crate::storage::values::{
 use crate::storage::{LogicalRange, LogicalReader, LogicalScanCursor, RawScanPage};
 
 use super::internal::{BodyEntries, CachedBody, InternalBody, InternalBodyBuilder, SoaBuffers};
-use super::leaf::LeafBodyBuilder;
+use super::leaf::{LeafBodyBuilder, column_slot_bytes};
 use super::store::{CacheKey, CacheKeyRef, PartitionCache, PartitionKind};
 
 /// One bounded page of a complete body scan.
@@ -43,19 +43,23 @@ pub(crate) const BODY_PREFETCH_BATCH: usize = 512;
 ///
 /// Admission ([`LeafSizeObserver`]) keeps a wave's estimated body bytes within
 /// it, so decoded bodies held until the wave is visited fit it plus one
-/// partition as far as the estimates cover them (a leaf without size evidence
-/// that is heavier than every leaf seen so far is underestimated); a single
-/// larger partition always makes progress on its own. Each lockstep round's raw
-/// page bytes, and the speculative first pages, are separately capped at twice
-/// it by [`leg_scan_limits`], so a search's transient body-loading bytes peak
-/// at about five times the cap plus one partition; they are not charged to the
-/// routing working bytes.
+/// partition as far as the estimates cover them. The static per-entry floor
+/// covers decoded codes, factors, Record IDs up to 64 bytes, and fixed-width
+/// field columns (NULLs included). Raw first-page evidence also covers `String`
+/// bytes and longer IDs, but falls short of the decoded form by up to its NULL
+/// numeric fields' widths when it exceeds the floor. A leaf without size
+/// evidence that is heavier than every leaf seen so far is underestimated. A
+/// single larger partition always makes progress on its own. Each lockstep
+/// round's raw page bytes, and the speculative first pages, are separately
+/// capped at twice it by [`leg_scan_limits`], so a search's transient
+/// body-loading bytes peak at about five times the cap plus one partition; they
+/// are not charged to the routing working bytes.
 pub(crate) const BODY_PREFETCH_MAX_BYTES: usize = 64 * 1024 * 1024;
 
 /// Page limits for each of `legs` scans issued together in one lockstep round
-/// of a wave capped at `round_bytes` over `dimension`-D vectors: an even share
-/// of `2 * round_bytes`, but at least one FastScan block of static Leaf Entry
-/// allowances ([`leaf_entry_allowance`]), and at most `page.byte_limit`.
+/// of a wave capped at `round_bytes`: an even share of `2 * round_bytes`, but
+/// at least one FastScan block of the index's static Leaf Entry allowances
+/// ([`leaf_entry_allowance`]), and at most `page.byte_limit`.
 ///
 /// A round thus reads at most `2 * round_bytes` raw bytes whatever the bodies'
 /// actual size, plus at most one oversized first item per leg, which every page
@@ -71,9 +75,9 @@ pub(crate) fn leg_scan_limits(
     page: ScanLimits,
     round_bytes: usize,
     legs: usize,
-    dimension: usize,
+    manifest: &IndexManifest,
 ) -> ScanLimits {
-    let floor = leaf_entry_allowance(dimension).saturating_mul(crate::search::rabitq::BLOCK);
+    let floor = leaf_entry_allowance(manifest).saturating_mul(crate::search::rabitq::BLOCK);
     ScanLimits {
         item_limit: page.item_limit,
         byte_limit: (round_bytes.saturating_mul(2) / legs.max(1))
@@ -89,19 +93,43 @@ const CHILD_DELTA_SCAN_BYTES: usize = 1 << 20;
 /// Bytes allowed per Leaf Entry beyond its sign-code row: the raw entry's
 /// 27-byte key prefix, 1-byte value tag, and 20 factor bytes plus a 64-byte
 /// Record ID allowance, which also covers the decoded entry's 24 factor bytes
-/// (six `f32`/`u32` block columns) and 4-byte ID offset (`48 >= 28`). Filter
-/// fields and longer Record IDs are left to observation.
+/// (six `f32`/`u32` block columns) and 4-byte ID offset (`48 >= 28`).
+/// Non-Tree-Key fields are allowed for separately; `String` bytes and longer
+/// Record IDs are left to observation.
 const LEAF_ENTRY_BASE_BYTES: usize = 48 + 64;
 
-/// Static per-entry floor of every leaf estimate: the sign-code row plus
-/// [`LEAF_ENTRY_BASE_BYTES`].
-fn leaf_entry_allowance(dimension: usize) -> usize {
+/// Static per-entry floor of every leaf estimate of `manifest`'s index: the
+/// sign-code row plus [`LEAF_ENTRY_BASE_BYTES`] plus the decoded fixed widths
+/// of its non-Tree-Key leaf fields ([`column_slot_bytes`]), which also cover
+/// those fields' raw tags and fixed-width values.
+fn leaf_entry_allowance(manifest: &IndexManifest) -> usize {
+    let dimension = manifest.config().dimension();
     let bits = usize::from(crate::search::rabitq::bits_for_dimension(dimension));
     dimension
         .div_ceil(64)
         .saturating_mul(8)
         .saturating_mul(bits)
         .saturating_add(LEAF_ENTRY_BASE_BYTES)
+        .saturating_add(column_slot_bytes(manifest.leaf_field_schemas()))
+}
+
+/// Estimated bytes of one leaf body of `entry_count` entries at `entry_bytes`
+/// per entry, floored by the static [`leaf_entry_allowance`]: the entry count
+/// padded to whole FastScan blocks times the per-entry figure, plus the
+/// leaf's center.
+pub(crate) fn leaf_body_estimate(
+    manifest: &IndexManifest,
+    entry_count: usize,
+    entry_bytes: u64,
+) -> usize {
+    let dimension = manifest.config().dimension();
+    let per_entry = usize::try_from(entry_bytes)
+        .unwrap_or(usize::MAX)
+        .max(leaf_entry_allowance(manifest));
+    entry_count
+        .next_multiple_of(crate::search::rabitq::BLOCK)
+        .saturating_mul(per_entry)
+        .saturating_add(dimension.saturating_mul(2).saturating_add(64))
 }
 
 /// Raw bytes per Leaf Entry of a speculative first leaf-body page, whose first
@@ -116,10 +144,10 @@ pub(crate) fn first_page_entry_bytes(page: &RawScanPage) -> Option<u64> {
 
 /// Per-search sizing of body-prefetch admission for leaf bodies.
 ///
-/// A leaf body is estimated at its entry count padded to whole FastScan blocks
-/// times a per-entry figure, plus its center. The figure is the leaf's own
-/// evidence when it has any: the decoded [`LeafBody::entry_slot_bytes`] of its
-/// stale cached body, or the raw per-entry bytes of its speculative first page.
+/// A leaf body is estimated by [`leaf_body_estimate`] from a per-entry figure:
+/// the leaf's own evidence when it has any, the raw per-entry bytes of its
+/// speculative first page or else the decoded [`LeafBody::entry_slot_bytes`]
+/// of the stale cached body its exact-epoch lookup missed.
 /// A leaf without evidence uses the largest per-entry figure this search has
 /// seen for a miss (own evidence or a loaded body), so one heavy tree is never
 /// averaged down by light ones. Every figure is floored by the static
@@ -127,8 +155,9 @@ pub(crate) fn first_page_entry_bytes(page: &RawScanPage) -> Option<u64> {
 /// Current-epoch cache hits consume no wave budget and are not observed.
 /// Internal bodies are estimated exactly from their child count.
 ///
-/// Estimates shape only wave boundaries, speculative leg counts, and page
-/// sizes, never visitation order, budgets, or results.
+/// Estimates shape only wave boundaries and page sizes, never visitation
+/// order, budgets, or results. Speculative legs are counted at the static
+/// estimate alone.
 ///
 /// [`LeafBody::entry_slot_bytes`]: super::leaf::LeafBody::entry_slot_bytes
 #[derive(Default)]
@@ -152,38 +181,22 @@ impl LeafSizeObserver {
         }
     }
 
-    /// Estimated bytes of one leaf body with `entry_count` entries, sized by
-    /// the leaf's own per-entry evidence `own` when present.
-    pub(crate) fn leaf_body_bytes(
-        &self,
-        entry_count: usize,
-        dimension: usize,
-        own: Option<u64>,
-    ) -> usize {
-        let per_entry = usize::try_from(own.unwrap_or(self.max_entry_bytes))
-            .unwrap_or(usize::MAX)
-            .max(leaf_entry_allowance(dimension));
-        entry_count
-            .next_multiple_of(crate::search::rabitq::BLOCK)
-            .saturating_mul(per_entry)
-            .saturating_add(dimension.saturating_mul(2).saturating_add(64))
-    }
-
     /// Estimated bytes of the body `header` describes; `own` is a leaf's own
     /// per-entry evidence.
     pub(crate) fn body_bytes(
         &self,
         header: &PartitionHeader,
-        dimension: usize,
+        manifest: &IndexManifest,
         own: Option<u64>,
     ) -> usize {
+        let entry_count = header.entry_count() as usize;
         if header.level() > 1 {
-            InternalBody::checked_bytes(header.entry_count() as usize, dimension)
+            InternalBody::checked_bytes(entry_count, manifest.config().dimension())
                 .map_or(usize::MAX, |bytes| {
                     bytes.saturating_add(size_of::<CachedBody>())
                 })
         } else {
-            self.leaf_body_bytes(header.entry_count() as usize, dimension, own)
+            leaf_body_estimate(manifest, entry_count, own.unwrap_or(self.max_entry_bytes))
         }
     }
 }
@@ -450,12 +463,7 @@ where
             return Ok(());
         }
         check()?;
-        let leg_limits = leg_scan_limits(
-            limits,
-            round_bytes,
-            legs.len(),
-            manifest.config().dimension(),
-        );
+        let leg_limits = leg_scan_limits(limits, round_bytes, legs.len(), manifest);
         let (pages, resolved_immediately) =
             await_observing_readiness(reader.batch_scan_raw_validated(&legs, leg_limits)).await;
         let pages = pages?;
@@ -868,13 +876,17 @@ async fn resolve_internal_bodies<R: LogicalReader>(
     let cache = cache.filter(|cache| cache.capacity_bytes() > 0);
     let index = manifest.logical_index_id();
     let cached = match cache {
-        Some(cache) => cache.lookup_batch(bodies.len(), |i| {
-            let (partition, header) = bodies[i];
-            (
-                CacheKeyRef::new(index, tree_id, partition, PartitionKind::Internal),
-                header.cache_epoch(),
-            )
-        }),
+        Some(cache) => cache
+            .lookup_batch(bodies.len(), |i| {
+                let (partition, header) = bodies[i];
+                (
+                    CacheKeyRef::new(index, tree_id, partition, PartitionKind::Internal),
+                    header.cache_epoch(),
+                )
+            })
+            .into_iter()
+            .map(|lookup| lookup.body)
+            .collect(),
         None => vec![None; bodies.len()],
     };
     let mut resolved = Vec::with_capacity(bodies.len());
