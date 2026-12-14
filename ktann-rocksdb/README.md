@@ -3,7 +3,7 @@
 This crate maps KTANN's backend-neutral transactional KV interface onto plain
 `rocksdb::DB`. It uses explicit immutable snapshots, an in-memory
 read-your-writes overlay, adapter-validated protected-key conflicts (including
-range clears), merge-operator adds, atomic `WriteBatch::delete_range_cf` range
+range clears), adds folded into plain puts at group commit, atomic `WriteBatch::delete_range_cf` range
 clears, WAL-backed writes, and synchronous async leader-follower group commits.
 Both read and write transactions own their native snapshot directly and acquire
 a short-lived blocking permit only across each synchronous native read or group
@@ -73,9 +73,9 @@ values) on that handle, and `clear_range` uses `WriteBatch::delete_range_cf`;
 `RocksDbBackend` construction rejects such a database with `InvalidArgument`.
 `open_database` applies the given `Options` to both the database and the
 default column family, so block-based table, memtable, and prefix-extractor
-settings take effect, and installs the add merge operator on the column
-family: KTANN's commutative adds are stored as merge operands, and reading one
-without the operator fails, so always reopen the database through it.
+settings take effect. The database holds only plain values: the group-commit
+leader, the only writer of its Backend Namespace, folds each commutative add
+onto the key's current value in exact validation order and writes a put.
 
 ## Transactions and conflicts
 
@@ -108,7 +108,7 @@ The adapter keeps WAL enabled and sets `sync=true` for every transaction. It
 uses conservative defaults of 10,000 mutations, 9,000,000 bytes of physical
 mutation bytes, and 1 MiB per scan page. Transactional `clear_range` is
 supported natively via `WriteBatch::delete_range_cf` in the same synced WAL
-write as puts, deletes, and merges.
+write as puts and deletes.
 
 The adapter requires a Tokio runtime; both multi-thread and current-thread
 runtimes are supported. `RocksDbConfig::blocking_resource_limit` bounds
@@ -149,7 +149,8 @@ The tests use temporary databases and cover namespace isolation, snapshot
 consistency, read-your-writes (including range clears and adds), point and
 range-clear conflicts, item/byte-bounded ordered scan pagination, rollback,
 admission limits, group-commit serializability and leadership handoff,
-`DeleteRange` + merge-operator interaction across flush and compaction, and
+in-group folding of adds interleaved with puts, deletes, and `DeleteRange`
+across flush and compaction, and
 visibility after orderly adapter shutdown and database reopening.
 
 The fault test flushes one value into an on-disk SST, truncates the file, and

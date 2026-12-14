@@ -33,7 +33,9 @@ threads: write transactions stage changes in an in-memory read-your-writes
 overlay, validate protected keys (including cleared ranges) against the
 adapter's bounded in-process conflict history, and publish validated batches
 through an async leader-follower group commit via
-`DB::write_opt(WriteBatch, write_options)`. Synchronous FFI calls acquire a
+`DB::write_opt(WriteBatch, write_options)`. Because that single leader is the
+only writer of its namespace, it folds commutative adds into plain puts instead
+of storing merge operands, which would add read amplification on hot counters. Synchronous FFI calls acquire a
 short-lived blocking permit only around each native call (`block_in_place` on
 multi-thread Tokio runtimes, inline on `current_thread`) without pinning a
 permit or OS thread across `.await`. FoundationDB, RocksDB, and Memory all

@@ -12,9 +12,9 @@
 //! the adapter's [`ConflictTracker`] (covering point writes, cleared ranges,
 //! and the covering ranges of sorted put runs) and publishes validated batches
 //! through an async leader-follower group commit via one synced
-//! `DB::write_opt(WriteBatch, write_options)` (WAL enabled, `sync = true`), using `WriteBatch::delete_range_cf` for
-//! transactional range clears and the `ktann.add_le` merge operator installed
-//! by [`open_database`] for commutative adds.
+//! `DB::write_opt(WriteBatch, write_options)` (WAL enabled, `sync = true`),
+//! using `WriteBatch::delete_range_cf` for transactional range clears. The group leader folds commutative adds into
+//! plain puts, so the database holds no merge operands.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -33,8 +33,8 @@ use ktann::storage::backend::{
 use ktann::storage::keys::KeyRange;
 use rocksdb::{
     ColumnFamily, ColumnFamilyDescriptor, DB, DBAccess, DBRawIteratorWithThreadMode,
-    DEFAULT_COLUMN_FAMILY_NAME, Error as RocksError, ErrorKind as RocksErrorKind, MergeOperands,
-    Options, ReadOptions, SnapshotWithThreadMode, WriteBatch, WriteOptions,
+    DEFAULT_COLUMN_FAMILY_NAME, Error as RocksError, ErrorKind as RocksErrorKind, Options,
+    ReadOptions, SnapshotWithThreadMode, WriteBatch, WriteOptions,
 };
 
 use crate::blocking::BlockingPool;
@@ -51,18 +51,14 @@ const DEFAULT_MAX_MUTATION_BYTES: usize = 9_000_000;
 const MAX_SCAN_PAGE_BYTES: usize = 4 << 20;
 const MAX_BATCH_POINT_READS: usize = 1_024;
 const PHYSICAL_PREFIX_HEADER: &[u8] = b"\0ktann-rocksdb";
-/// The merge operator name [`open_database`] installs.
-const ADD_MERGE_OPERATOR: &str = "ktann.add_le";
 
 /// Opens the database at `path` in the layout [`RocksDbBackend::new`] requires.
 ///
 /// `options` configure both the database and its explicitly opened default
-/// column family, so column-family settings such as the table factory and
-/// block cache take effect. The column family also receives the merge
-/// operator that applies KTANN's commutative adds ([`Mutation::Add`]);
-/// reading a key that holds an add without it fails with
-/// `ErrorKind::Unsupported`, so reopen an adapter's database only through
-/// this function. See the [crate example](crate#example).
+/// column family, whose handle `batched_multi_get_cf_opt` and
+/// `delete_range_cf` need and which `DB::open` does not expose; column-family
+/// settings such as the table factory and block cache therefore take effect.
+/// See the [crate example](crate#example).
 ///
 /// # Errors
 ///
@@ -71,47 +67,8 @@ pub fn open_database(
     options: &Options,
     path: impl AsRef<Path>,
 ) -> std::result::Result<DB, RocksError> {
-    let mut column_family = options.clone();
-    column_family.set_merge_operator(ADD_MERGE_OPERATOR, full_add_merge, partial_add_merge);
-    let default_cf = ColumnFamilyDescriptor::new(DEFAULT_COLUMN_FAMILY_NAME, column_family);
+    let default_cf = ColumnFamilyDescriptor::new(DEFAULT_COLUMN_FAMILY_NAME, options.clone());
     DB::open_cf_descriptors(options, path, [default_cf])
-}
-
-/// Folds `operands` into `existing` in order with [`add_le_assign`]; an
-/// absent value reads as zero, so the first operand is then the initial sum.
-fn full_add_merge(
-    _key: &[u8],
-    existing: Option<&[u8]>,
-    operands: &MergeOperands,
-) -> Option<Vec<u8>> {
-    let mut operands = operands.iter();
-    let mut value = match existing {
-        Some(existing) => existing.to_vec(),
-        None => operands.next()?.to_vec(),
-    };
-    for operand in operands {
-        add_le_assign(&mut value, operand);
-    }
-    Some(value)
-}
-
-/// Combines adjacent operands of one width; mixed widths stay unmerged so the
-/// full merge keeps exact sequential truncation semantics.
-fn partial_add_merge(
-    _key: &[u8],
-    _existing: Option<&[u8]>,
-    operands: &MergeOperands,
-) -> Option<Vec<u8>> {
-    let mut operands = operands.iter();
-    let first = operands.next()?;
-    let mut sum = first.to_vec();
-    for operand in operands {
-        if operand.len() != sum.len() {
-            return None;
-        }
-        add_le_assign(&mut sum, operand);
-    }
-    Some(sum)
 }
 
 /// Maps logical keys into one physical namespace and accounts for the prefix in key-size limits.
@@ -251,7 +208,7 @@ impl RocksDbBackend {
     /// Open the database with [`open_database`]. It opens an explicit default
     /// column family handle — which `batched_multi_get_cf_opt` and
     /// `delete_range_cf` use and which `DB::open` and `open_default` do not
-    /// expose — and installs the add merge operator. Do not enable RocksDB's
+    /// expose. Do not enable RocksDB's
     /// row cache (`Options::set_row_cache`): RocksDB rejects `DeleteRange`
     /// with `NotSupported` whenever a row cache is configured.
     ///
@@ -894,26 +851,60 @@ impl WriteTxn for RocksDbWriteTxn<'_> {
 
 /// Builds one native `WriteBatch` from an ordered commit group and publishes it
 /// with WAL sync enabled.
+///
+/// Adds become plain puts of their folded sums. Only this adapter's group
+/// leader writes its Backend Namespace, so every earlier group is already
+/// applied and an added key's current value is its database value overlaid by
+/// this group's earlier mutations in exact validation order.
 fn publish_group(
     database: &DB,
     default_cf: &ColumnFamily,
     write_options: &WriteOptions,
     group: CommitBatch<CommitPayload>,
 ) -> Result<()> {
+    // Only keys some commit in this group adds to need their latest value.
+    let added: BTreeSet<Bytes> = group
+        .payloads
+        .iter()
+        .flat_map(|payload| &payload.writes)
+        .filter(|(_, op)| matches!(op, StagedWrite::Add(_)))
+        .map(|(key, _)| key.clone())
+        .collect();
+    // This group's latest value (`None` = deleted) of each added key it wrote,
+    // and every range it cleared so far.
+    let mut latest: BTreeMap<Bytes, Option<Bytes>> = BTreeMap::new();
+    let mut cleared: Vec<KeyRange> = Vec::new();
     let mut batch = WriteBatch::with_capacity_bytes(group.total_bytes);
     for payload in group.payloads {
         for range in payload.clears {
             batch.delete_range_cf(default_cf, range.start(), range.end());
+            if !added.is_empty() {
+                latest.retain(|key, _| !range_contains(&range, key));
+                cleared = merge_range(&cleared, &range);
+            }
         }
         for (key, op) in payload.writes {
-            match op {
-                StagedWrite::Put(value) => batch.put_cf(default_cf, key, value),
-                StagedWrite::Delete => batch.delete_cf(default_cf, key),
+            let value = match op {
+                StagedWrite::Put(value) => Some(value),
+                StagedWrite::Delete => None,
                 StagedWrite::Add(operands) => {
-                    for operand in operands {
-                        batch.merge_cf(default_cf, &key, operand);
-                    }
+                    let base = match latest.get(&key) {
+                        Some(value) => value.clone(),
+                        None if in_ranges(&cleared, &key) => None,
+                        None => database
+                            .get_pinned_cf(default_cf, &key)
+                            .map_err(map_operation_error)?
+                            .map(|value| Bytes::copy_from_slice(&value)),
+                    };
+                    Some(fold_adds(base.as_deref(), &operands))
                 }
+            };
+            match &value {
+                Some(value) => batch.put_cf(default_cf, &key, value),
+                None => batch.delete_cf(default_cf, &key),
+            }
+            if added.contains(&key) {
+                latest.insert(key, value);
             }
         }
     }
@@ -922,7 +913,12 @@ fn publish_group(
         .map_err(map_commit_error)
 }
 
-/// Folds staged `Add` operands on top of a snapshot value using `add_le_assign`.
+/// Returns true when `key` lies inside the half-open `range`.
+fn range_contains(range: &KeyRange, key: &[u8]) -> bool {
+    range.start() <= key && key < range.end()
+}
+
+/// Folds `Add` operands in order on top of `base` (absent reads as zero) using `add_le_assign`.
 fn fold_adds(base: Option<&[u8]>, operands: &[Bytes]) -> Bytes {
     let mut iter = operands.iter();
     let Some(first) = iter.next() else {
@@ -1672,41 +1668,98 @@ mod tests {
     }
 
     #[test]
-    fn merge_operator_applies_mixed_width_adds_in_order_across_compaction() {
+    fn group_publication_folds_adds_in_validation_order_into_plain_puts() {
         let dir = tempfile::tempdir().expect("tempdir");
         let mut options = Options::default();
         options.create_if_missing(true);
         let db = open_database(&options, dir.path()).expect("open rocksdb");
-        let existing: [&[u8]; 4] = [&[0xff, 0x01], &[0x01, 0x00], &[0x01], &[0xff, 0x00, 0x00]];
-        let absent: [&[u8]; 3] = [&[0x01, 0x00], &[0xff, 0x00], &[0x02]];
-        db.put(b"existing", [0x00, 0x00]).expect("put");
-        for operand in existing {
-            db.merge(b"existing", operand).expect("merge existing");
+        let cf = default_column_family(&db).expect("default column family");
+        let u64_le = |value: u64| Bytes::copy_from_slice(&value.to_le_bytes());
+        for (key, value) in [
+            (&b"put"[..], u64_le(10)),
+            (b"cleared", u64_le(7)),
+            (b"deleted", u64_le(3)),
+            (b"width", Bytes::from_static(&[0xff, 0x01])),
+        ] {
+            db.put_cf(cf, key, value).expect("seed");
         }
-        for operand in absent {
-            db.merge(b"absent", operand).expect("merge absent");
-        }
-        let expected: [(&[u8], &[u8]); 2] =
-            [(b"existing", &[0x00, 0x01, 0x00]), (b"absent", &[0x02])];
-        for (key, value) in expected {
-            assert_eq!(db.get(key).expect("read").as_deref(), Some(value));
-        }
-        db.flush().expect("flush");
-        db.compact_range(None::<&[u8]>, None::<&[u8]>);
-        for (key, value) in expected {
-            assert_eq!(db.get(key).expect("read").as_deref(), Some(value));
+        db.flush().expect("flush seed");
+
+        let payload =
+            |clears: Vec<KeyRange>, writes: Vec<(&'static [u8], StagedWrite)>| CommitPayload {
+                clears,
+                writes: writes
+                    .into_iter()
+                    .map(|(key, op)| (Bytes::from_static(key), op))
+                    .collect(),
+            };
+        let add = |operand: Bytes| StagedWrite::Add(vec![operand]);
+        // T1 adds, T2 puts / clears / deletes, T3 adds again, in one group.
+        let group = CommitBatch {
+            payloads: vec![
+                payload(
+                    Vec::new(),
+                    vec![
+                        (b"put", add(u64_le(1))),
+                        (b"cleared", add(u64_le(1))),
+                        (b"absent", add(u64_le(2))),
+                        (b"width", add(Bytes::from_static(&[0x01]))),
+                    ],
+                ),
+                payload(
+                    vec![KeyRange::new(b"cleared".to_vec(), b"cleared\0".to_vec())],
+                    vec![
+                        (b"put", StagedWrite::Put(u64_le(100))),
+                        (b"deleted", StagedWrite::Delete),
+                    ],
+                ),
+                payload(
+                    Vec::new(),
+                    vec![
+                        (b"put", add(u64_le(5))),
+                        (b"cleared", add(u64_le(2))),
+                        (b"deleted", add(u64_le(4))),
+                        (b"absent", add(u64_le(3))),
+                        (b"width", add(Bytes::from_static(&[0x01, 0x00, 0x00]))),
+                    ],
+                ),
+            ],
+            total_bytes: 1_024,
+        };
+        publish_group(&db, cf, &WriteOptions::default(), group).expect("publish group");
+
+        let expected: [(&[u8], Bytes); 5] = [
+            (b"put", u64_le(105)),
+            (b"cleared", u64_le(2)),
+            (b"deleted", u64_le(4)),
+            (b"absent", u64_le(5)),
+            (b"width", Bytes::from_static(&[0x01, 0x00, 0x00])),
+        ];
+        // The database has no merge operator, so any merge operand would fail the reads.
+        for phase in ["memtable", "compacted"] {
+            if phase == "compacted" {
+                db.flush().expect("flush");
+                db.compact_range_cf(cf, None::<&[u8]>, None::<&[u8]>);
+            }
+            for (key, value) in &expected {
+                assert_eq!(
+                    db.get_cf(cf, key).expect("read").as_deref(),
+                    Some(value.as_ref()),
+                    "phase {phase}"
+                );
+            }
         }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn delete_range_and_merge_compose_across_flush_and_compaction() {
+    async fn delete_range_and_adds_compose_across_flush_and_compaction() {
         let dir = tempfile::tempdir().expect("tempdir");
         let mut options = Options::default();
         options.create_if_missing(true);
         let db = Arc::new(open_database(&options, dir.path()).expect("open rocksdb"));
         let backend = RocksDbBackend::new(
             Arc::clone(&db),
-            BackendNamespace::new("range-merge").expect("namespace"),
+            BackendNamespace::new("range-add").expect("namespace"),
         )
         .expect("backend");
 
