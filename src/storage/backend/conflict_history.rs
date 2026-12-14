@@ -198,16 +198,19 @@ impl ConflictHistory {
 }
 
 /// Returns true when any of `ranges` contains any key of `keys`, with one
-/// ordered seek into `keys` per range.
+/// ordered seek into `keys` per range. A range with `start >= end` is empty.
 #[must_use]
 pub fn ranges_cover_any(ranges: &[KeyRange], keys: &BTreeSet<Bytes>) -> bool {
     ranges.iter().any(|range| {
-        keys.range::<[u8], _>((
-            std::ops::Bound::Included(range.start()),
-            std::ops::Bound::Excluded(range.end()),
-        ))
-        .next()
-        .is_some()
+        // `BTreeSet::range` panics on an inverted range, so test emptiness first.
+        range.start() < range.end()
+            && keys
+                .range::<[u8], _>((
+                    std::ops::Bound::Included(range.start()),
+                    std::ops::Bound::Excluded(range.end()),
+                ))
+                .next()
+                .is_some()
     })
 }
 
@@ -289,6 +292,33 @@ mod tests {
         assert!(history.has_conflict(old, &keys(&[b"unrelated"])));
         let fresh = history.register();
         assert!(!history.has_conflict(fresh, &keys(&[b"a"])));
+    }
+
+    #[test]
+    fn written_key_bound_raises_the_floor_for_an_old_writer() {
+        let mut history = ConflictHistory::default();
+        let old = history.register();
+        // 101 commits x 1,000 keys exceed the 100,000-reference bound while
+        // staying far below the byte bound and the commit-count bound.
+        for commit in 0..101 {
+            let written = (0..1_000)
+                .map(|key| Bytes::from(format!("{commit}-{key}")))
+                .collect();
+            history.record(written, Vec::new());
+        }
+        assert!(history.has_conflict(old, &keys(&[b"unrelated"])));
+        let fresh = history.register();
+        assert!(!history.has_conflict(fresh, &keys(&[b"unrelated"])));
+    }
+
+    #[test]
+    fn inverted_ranges_cover_nothing() {
+        let protected = keys(&[b"a", b"m", b"z"]);
+        assert!(!ranges_cover_any(&[range(b"n", b"b")], &protected));
+        assert!(ranges_cover_any(
+            &[range(b"n", b"b"), range(b"l", b"n")],
+            &protected
+        ));
     }
 
     #[test]

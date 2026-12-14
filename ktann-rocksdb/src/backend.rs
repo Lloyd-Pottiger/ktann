@@ -62,6 +62,13 @@ const PHYSICAL_PREFIX_HEADER: &[u8] = b"\0ktann-rocksdb";
 /// column family, whose handle `batched_multi_get_cf_opt` and
 /// `delete_range_cf` need and which `DB::open` does not expose; column-family
 /// settings such as the table factory and block cache therefore take effect.
+///
+/// It also forces `paranoid_checks`: a failed WAL write or sync must stop
+/// writes (as a background error) until RocksDB recovers by flushing past that
+/// WAL or the database reopens. Otherwise the failed group, reported as an
+/// unknown outcome, could stay in the WAL and replay after later groups that
+/// folded adds without it.
+///
 /// See the [crate example](crate#example).
 ///
 /// # Errors
@@ -71,8 +78,10 @@ pub fn open_database(
     options: &Options,
     path: impl AsRef<Path>,
 ) -> std::result::Result<DB, RocksError> {
+    let mut options = options.clone();
+    options.set_paranoid_checks(true);
     let default_cf = ColumnFamilyDescriptor::new(DEFAULT_COLUMN_FAMILY_NAME, options.clone());
-    DB::open_cf_descriptors(options, path, [default_cf])
+    DB::open_cf_descriptors(&options, path, [default_cf])
 }
 
 /// Maps logical keys into one physical namespace and accounts for the prefix in key-size limits.

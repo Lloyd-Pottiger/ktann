@@ -76,6 +76,11 @@ default column family, so block-based table, memtable, and prefix-extractor
 settings take effect. The database holds only plain values: the group-commit
 leader, the only writer of its Backend Namespace, folds each commutative add
 onto the key's current value in exact validation order and writes a put.
+Folding is exact only if a group whose WAL write or sync failed (reported as
+`CommitOutcomeUnknown`) can never replay after a later group, so
+`open_database` forces `paranoid_checks`. RocksDB then treats the failure as a
+background error that stops writes until it recovers by flushing past that WAL
+or the database reopens.
 
 ## Transactions and conflicts
 
