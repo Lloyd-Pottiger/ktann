@@ -4,9 +4,11 @@
 //! prefix `00 "ktann-rocksdb" <len: u8> <namespace> <logical-key>` on plain
 //! [`rocksdb::DB`]. Both [`RocksDbReadTxn`] and [`RocksDbWriteTxn`] capture an
 //! immutable native snapshot directly without pinning a worker thread or
-//! blocking permit across `.await` points. Point reads first run inline as
-//! per-key memory-only `ReadTier::BlockCache` reads (batched `MultiGet` does
-//! not honor that tier); only keys that need storage IO, scans, and group
+//! blocking permit across `.await` points. Point reads of at most 256 keys
+//! (including the point half of a `batch_get_and_scan` that reads points
+//! separately from scans) first run inline as per-key memory-only
+//! `ReadTier::BlockCache` reads up to the first miss (batched `MultiGet` does
+//! not honor that tier); the remaining keys, larger batches, scans, and group
 //! commits acquire a [`BlockingPermit`] across one short synchronous native
 //! call.
 //!
@@ -2004,6 +2006,12 @@ mod tests {
             None,
             Some(Bytes::from_static(b"f")),
         ];
+        let prefix = PhysicalPrefix::new(&BackendNamespace::new("tiered").expect("namespace"));
+        let cf = default_column_family(&db).expect("default column family");
+        let resident = batch_get_resident(&db.snapshot(), (&*db, cf), &prefix, &keys())
+            .expect("probe")
+            .len();
+        assert_eq!(resident, 2, "the probe serves the resident prefix only");
         let mut reader = backend.begin_read().await.expect("begin read");
         assert_eq!(reader.batch_get(keys()).await.expect("batch"), expected);
         for (key, value) in keys().into_iter().zip(&expected) {

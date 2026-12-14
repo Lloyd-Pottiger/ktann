@@ -128,8 +128,9 @@ write as puts and deletes.
 
 The adapter requires a Tokio runtime; both multi-thread and current-thread
 runtimes are supported. Point reads of small batches (`get`, `batch_get`, and
-the point half of a `batch_get_and_scan` whose ranges are all empty) first read
-each key from the snapshot with a single-key `Get` at RocksDB's memory-only
+the point half of a `batch_get_and_scan` whose ranges are all empty or that
+runs in a write transaction with staged writes, where points and scans are read
+separately) first read each key from the snapshot with a single-key `Get` at RocksDB's memory-only
 `ReadTier::BlockCache`, inline on the async worker: such a read is served from
 the memtable or block cache and never issues storage IO, so it needs no permit
 or worker hand-off. Batched `MultiGet` is not used for this probe because it
