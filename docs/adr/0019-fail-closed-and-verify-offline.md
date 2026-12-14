@@ -18,20 +18,20 @@ naturally encountered malformed encoding or invariant mismatch fails closed as
   `LeafEntry` without reading them, and add to the source `LeafCounter`
   without reading it: a malformed `RecordLocation` fails closed, while a
   pre-existing orphan or malformed `VectorRecord` or a missing source
-  `LeafEntry` is left for offline verification to detect. A blind removal
-  through such an orphan `RecordLocation` drifts the source count one below
-  its live entries:
+  `LeafEntry` is left for offline verification to detect. Reading the 3-6 KiB
+  record and the source leaf view only to re-check these projections cost
+  every upsert and delete an extra FoundationDB round trip and cold-storage
+  reads. A blind removal through such an orphan `RecordLocation` drifts the
+  source count one below its live entries:
   - Every retirement at an exact zero count (split and merge completion and
     the empty-source atomic merge) probes one source Leaf Entry in the same
     round trip and fails closed with `Corruption` rather than range-clearing
     a live entry.
-  - A count driven below zero wraps in the commutative add (borrowing one
-    from the cache epoch), so every later read of that leaf's view fails
-    closed online with `Corruption`: writes routed to it, its maintenance,
-    and every search that visits it — for a root leaf, every search and write
-    of that Tree Key — until the index is repaired. Reading the 3-6 KiB record and the source leaf view
-  only to re-check these projections cost every upsert and delete an extra
-  FoundationDB round trip and cold-storage reads.
+  - A count driven below zero wraps in the commutative add (borrowing one from
+    the cache epoch), so every later read of that leaf's view fails closed
+    online with `Corruption`: writes routed to it, its maintenance, and every
+    search that visits it — for a root leaf, every search and write of that
+    Tree Key — until the index is repaired.
 
 Verification is layered to work within FoundationDB's ~5-second MVCC window and
 `O(1)` record-ledger RAM:
