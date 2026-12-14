@@ -11,9 +11,11 @@
 //! in-memory read-your-writes overlay. Commit validates protected keys against
 //! the adapter's [`ConflictTracker`] (covering point writes, cleared ranges,
 //! and the covering ranges of sorted put runs) and publishes validated batches
-//! through an async leader-follower group commit via one synced
-//! `DB::write_opt(WriteBatch, write_options)` (WAL enabled, `sync = true`),
-//! using `WriteBatch::delete_range_cf` for transactional range clears. The
+//! through an async leader-follower group commit via one
+//! `DB::write_opt(WriteBatch, write_options)`, using
+//! `WriteBatch::delete_range_cf` for transactional range clears. The WAL is
+//! always enabled and synced unless every commit in the group writes only
+//! sorted put runs, which [`Backend::sync_commits`] makes durable later. The
 //! group leader folds commutative adds into plain puts, so the database holds
 //! no merge operands.
 
@@ -151,6 +153,9 @@ enum StagedWrite {
 pub(crate) struct CommitPayload {
     clears: Vec<KeyRange>,
     writes: BTreeMap<Bytes, StagedWrite>,
+    /// Whether the commit must be durable before it is acknowledged. Only a
+    /// commit whose writes are all sorted runs may skip its WAL sync.
+    durable: bool,
 }
 
 /// Linearizes a dropped commit future against group-commit admission.
@@ -198,7 +203,8 @@ impl RocksDbBackend {
     ///
     /// An owned [`DB`] or a shared `Arc<DB>` may be passed. Database options
     /// remain caller-owned; transaction commits always keep WAL enabled and
-    /// request a synchronous WAL flush.
+    /// request a synchronous WAL flush, except sorted-run-only commits, which
+    /// [`Backend::sync_commits`] syncs.
     ///
     /// # Database requirements
     ///
@@ -359,6 +365,12 @@ impl Backend for RocksDbBackend {
 
     async fn shutdown(&self) {
         self.blocking.wait_for_idle().await;
+    }
+
+    /// Syncs the WAL, which holds every acknowledged commit in commit order.
+    async fn sync_commits(&self) -> Result<()> {
+        let permit = self.blocking.acquire().await?;
+        permit.run(|| self.database.flush_wal(true).map_err(map_operation_error))
     }
 
     async fn begin_read(&self) -> Result<RocksDbReadTxn<'_>> {
@@ -813,15 +825,14 @@ impl WriteTxn for RocksDbWriteTxn<'_> {
             .filter(|key| !sorted_ranges_contain(&self.runs, key))
             .cloned()
             .collect();
+        let durable = !written.is_empty() || !self.clears.is_empty();
         let mut ranges = self.clears.clone();
         ranges.extend(self.runs);
         let payload = CommitPayload {
             clears: self.clears,
             writes: self.writes,
+            durable,
         };
-        let mut write_options = WriteOptions::default();
-        write_options.disable_wal(false);
-        write_options.set_sync(true);
 
         let database = self.database;
         let default_cf = self.default_cf;
@@ -839,9 +850,7 @@ impl WriteTxn for RocksDbWriteTxn<'_> {
                 payload,
                 StartGate::Commit { start, ownership },
                 || blocking.acquire(),
-                |permit, group| {
-                    permit.run(|| publish_group(database, default_cf, &write_options, group))
-                },
+                |permit, group| permit.run(|| publish_group(database, default_cf, group)),
             )
             .await;
         observe::commit(&result);
@@ -852,7 +861,8 @@ impl WriteTxn for RocksDbWriteTxn<'_> {
 }
 
 /// Builds one native `WriteBatch` from an ordered commit group and publishes it
-/// with WAL sync enabled.
+/// with the WAL enabled, syncing it unless every commit is a sorted-run-only
+/// commit, whose durability [`Backend::sync_commits`] provides later.
 ///
 /// Adds become plain puts of their folded sums. Only this adapter's group
 /// leader writes its Backend Namespace, so every earlier group is already
@@ -861,9 +871,10 @@ impl WriteTxn for RocksDbWriteTxn<'_> {
 fn publish_group(
     database: &DB,
     default_cf: &ColumnFamily,
-    write_options: &WriteOptions,
     group: CommitBatch<CommitPayload>,
 ) -> Result<()> {
+    let mut write_options = WriteOptions::default();
+    write_options.set_sync(group.payloads.iter().any(|payload| payload.durable));
     // Only keys some commit in this group adds to need their latest value.
     let added: BTreeSet<Bytes> = group
         .payloads
@@ -913,7 +924,7 @@ fn publish_group(
         }
     }
     database
-        .write_opt(batch, write_options)
+        .write_opt(batch, &write_options)
         .map_err(map_commit_error)
 }
 
@@ -1653,6 +1664,7 @@ mod tests {
                     .into_iter()
                     .map(|(key, op)| (Bytes::from_static(key), op))
                     .collect(),
+                durable: true,
             };
         let add = |operand: Bytes| StagedWrite::Add(vec![operand]);
         // T1 adds, T2 puts / clears / deletes, T3 adds again, in one group.
@@ -1687,7 +1699,7 @@ mod tests {
             ],
             total_bytes: 1_024,
         };
-        publish_group(&db, cf, &WriteOptions::default(), group).expect("publish group");
+        publish_group(&db, cf, group).expect("publish group");
 
         let expected: [(&[u8], Bytes); 5] = [
             (b"put", u64_le(105)),

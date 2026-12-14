@@ -104,7 +104,10 @@ RocksDB rejects `WriteBatch::delete_range_cf` with `NotSupported` whenever a
 row cache is enabled, which breaks `WriteTxn::clear_range`. Use RocksDB's block
 cache alongside KTANN's `RuntimeConfig::partition_cache_bytes` instead.
 
-The adapter keeps WAL enabled and sets `sync=true` for every transaction. It
+The adapter keeps WAL enabled and sets `sync=true` for every transaction
+except one whose writes are all sorted put runs (Bulk Build emission), which
+is acknowledged after its unsynced WAL write; `Backend::sync_commits` syncs the
+WAL (`DB::flush_wal(true)`) before a Bulk Build unit returns its receipt. It
 uses conservative defaults of 10,000 mutations, 9,000,000 bytes of physical
 mutation bytes, and 1 MiB per scan page. Transactional `clear_range` is
 supported natively via `WriteBatch::delete_range_cf` in the same synced WAL

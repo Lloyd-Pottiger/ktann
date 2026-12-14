@@ -27,7 +27,10 @@ as zero) and wraps on overflow; callers use one width per key. An adapter may
 record a `put_sorted_run`'s conflict evidence as its covering key range, so a
 protected key inside that range may conflict even if the run did not write it;
 only Bulk Build emission into a hidden index uses it, whose emitted families
-contain no key another transaction protects.
+contain no key another transaction protects. A commit whose writes are all
+sorted runs may also be acknowledged before it is durable; `Backend::sync_commits`
+makes every acknowledged commit durable, and each Bulk Build unit calls it
+before returning its receipt.
 
 Every adapter provides:
 
@@ -37,6 +40,8 @@ Every adapter provides:
 - ordered, half-open forward scans with explicit item/byte bounds;
 - hard limits and conservative admission budgets;
 - an asynchronous native-resource shutdown hook invoked after Runtime drain;
+- `sync_commits`, a durability barrier for early-acknowledged sorted-run
+  commits (a no-op where every commit is durable when acknowledged);
 - error classes `RetryableAbort`, `CommitOutcomeUnknown`, `LimitExceeded`,
   `Unsupported`, `Corruption`, and `Other`.
 
@@ -97,7 +102,8 @@ transactions to `TransactionTooLarge`. See the
 
 RocksDB (`ktann-rocksdb`) wraps plain `rocksdb::DB` with a shared
 `BlockingPool` (`RocksDbConfig::blocking_resource_limit`), WAL enabled,
-`sync=true`, and native transactional `clear_range` via
+`sync=true` except for sorted-run-only commits (whose WAL bytes
+`sync_commits` syncs with `DB::flush_wal(true)`), and native transactional `clear_range` via
 `WriteBatch::delete_range_cf`. Both `ReadTxn` and `WriteTxn` own an immutable
 native snapshot directly without pinning a worker thread or blocking permit
 across `.await`, acquiring a short-lived `BlockingPermit` (`block_in_place` on

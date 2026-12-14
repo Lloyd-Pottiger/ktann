@@ -1,4 +1,8 @@
-//! Two-phase WAL durability check spanning a real process boundary.
+//! WAL durability checks spanning a real process boundary.
+//!
+//! [`bulk_build_crash_boundaries_keep_receipted_and_published_data`] spawns
+//! this binary as a crashing child and runs in CI. The two-phase probe below
+//! is manual.
 //!
 //! Restarting an adapter over a reopened database in one process is evidence
 //! of visibility, but only a fresh process proves that an acknowledged commit
@@ -21,9 +25,16 @@
 //! finishes, so repeated runs stay isolated and cleaned up.
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use bytes::Bytes;
+use ktann::api::{
+    BulkBuildOptions, BulkBuildStatus, BulkWorkerOptions, ErrorKind, IndexConfig, Metric, Record,
+    RuntimeConfig, VerifyOptions,
+};
+use ktann::bulk::UnitReceipt;
+use ktann::runtime::Runtime;
 use ktann::storage::backend::{Backend, ReadOps, WriteTxn};
 use ktann_rocksdb::{BackendNamespace, RocksDbBackend};
 use rocksdb::Options;
@@ -96,5 +107,187 @@ async fn rocksdb_data_survives_process_restart() {
             }
         }
         _ => panic!("{PHASE_ENV} must be `write` or `verify`"),
+    }
+}
+
+#[path = "../../tests/support/bulk_driver.rs"]
+mod bulk_driver;
+
+const CRASH_PHASE_ENV: &str = "KTANN_ROCKSDB_BULK_CRASH_PHASE";
+const CRASH_PATH_ENV: &str = "KTANN_ROCKSDB_BULK_CRASH_PATH";
+const CRASH_INDEX: &str = "crash-boundary";
+const CRASH_RECORDS: u64 = 600;
+const CRASH_DIMENSION: usize = 8;
+
+/// Opens the crash-boundary database with a process-local WAL buffer, so a
+/// process exit loses every write the adapter has not flushed or synced,
+/// as a power loss loses unsynced WAL bytes.
+fn open_crash_database(path: &Path) -> rocksdb::DB {
+    let mut options = Options::default();
+    options.create_if_missing(true);
+    options.set_manual_wal_flush(true);
+    support::open_database_with(path, &options)
+}
+
+fn crash_runtime(path: &Path) -> Runtime<RocksDbBackend> {
+    let backend = RocksDbBackend::new(
+        open_crash_database(&path.join("database")),
+        BackendNamespace::new("ktann-bulk-crash").expect("namespace"),
+    )
+    .expect("backend");
+    Runtime::new(
+        backend,
+        RuntimeConfig::default()
+            .with_maintenance(0, 1)
+            .expect("maintenance"),
+    )
+    .expect("runtime")
+}
+
+fn crash_records() -> Arc<Vec<Record>> {
+    Arc::new(
+        (0..CRASH_RECORDS)
+            .map(|id| {
+                let vector = (0..CRASH_DIMENSION)
+                    .map(|axis| ((id * 31 + axis as u64 * 17) % 101) as f32)
+                    .collect::<Vec<_>>();
+                Record::new(
+                    Bytes::copy_from_slice(&id.to_be_bytes()),
+                    vector,
+                    Vec::new(),
+                )
+                .expect("record")
+            })
+            .collect(),
+    )
+}
+
+fn crash_worker(path: &Path) -> BulkWorkerOptions {
+    let workspace = path.join("worker");
+    fs::create_dir_all(&workspace).expect("worker workspace");
+    // Small transactions split every unit into many chunk commits.
+    BulkWorkerOptions::new()
+        .with_workspace(workspace)
+        .and_then(|worker| worker.with_txn_limits(64, 16 * 1024))
+        .expect("worker options")
+}
+
+/// Child half of [`bulk_build_crash_boundaries_keep_receipted_and_published_data`]:
+/// runs every Build Unit, persists the receipts the way an external engine
+/// would, optionally publishes, and then exits without closing the database.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "child process spawned by bulk_build_crash_boundaries_keep_receipted_and_published_data"]
+async fn bulk_build_crash_child() {
+    let phase = std::env::var(CRASH_PHASE_ENV).expect("crash phase");
+    let path = PathBuf::from(std::env::var(CRASH_PATH_ENV).expect("crash path"));
+    let runtime = crash_runtime(&path);
+    let config = IndexConfig::new(CRASH_DIMENSION, Metric::L2)
+        .and_then(|config| config.with_leaf_partition_entries(4, 16))
+        .expect("index config");
+    let job = runtime
+        .start_bulk_build(CRASH_INDEX, config, CRASH_RECORDS, [9; 32])
+        .await
+        .expect("start bulk build");
+    let receipts = bulk_driver::load(
+        &job,
+        crash_records(),
+        BulkBuildOptions::new(),
+        &crash_worker(&path),
+    )
+    .await
+    .expect("run every unit");
+    let encoded: Vec<u8> = receipts
+        .iter()
+        .flat_map(|receipt| {
+            let bytes = receipt.to_bytes().expect("encode receipt");
+            let mut framed = (bytes.len() as u32).to_le_bytes().to_vec();
+            framed.extend_from_slice(&bytes);
+            framed
+        })
+        .collect();
+    fs::write(path.join("receipts"), encoded).expect("persist receipts");
+    match phase.as_str() {
+        "units" => {}
+        "published" => {
+            job.publish(receipts).await.expect("publish");
+        }
+        _ => panic!("unknown crash phase"),
+    }
+    // Crash: unflushed WAL bytes are lost with the process.
+    std::process::exit(0);
+}
+
+fn read_receipts(path: &Path) -> Vec<UnitReceipt> {
+    let bytes = fs::read(path.join("receipts")).expect("read receipts");
+    let mut receipts = Vec::new();
+    let mut rest = bytes.as_slice();
+    while !rest.is_empty() {
+        let (len, tail) = rest.split_at(4);
+        let len = u32::from_le_bytes(len.try_into().expect("length")) as usize;
+        let (receipt, tail) = tail.split_at(len);
+        receipts.push(UnitReceipt::from_bytes(receipt).expect("decode receipt"));
+        rest = tail;
+    }
+    receipts
+}
+
+/// A crash after Build Units return their receipts loses none of their
+/// writes, so the hidden index publishes from those receipts and verifies;
+/// a crash after publication loses nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn bulk_build_crash_boundaries_keep_receipted_and_published_data() {
+    for phase in ["units", "published"] {
+        let directory = tempfile::tempdir().expect("crash directory");
+        let status = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args([
+                "--exact",
+                "bulk_build_crash_child",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env(CRASH_PHASE_ENV, phase)
+            .env(CRASH_PATH_ENV, directory.path())
+            .status()
+            .expect("spawn crash child");
+        assert!(status.success(), "crash child failed in phase {phase}");
+
+        let runtime = crash_runtime(directory.path());
+        let index = if phase == "units" {
+            assert_eq!(
+                runtime.open_index(CRASH_INDEX).await.unwrap_err().kind(),
+                ErrorKind::IndexBuilding,
+                "an unpublished build stays hidden"
+            );
+            let job = runtime
+                .open_bulk_build(CRASH_INDEX)
+                .await
+                .expect("reopen bulk build");
+            assert_eq!(
+                job.status().await.expect("status"),
+                BulkBuildStatus::Building
+            );
+            job.publish(read_receipts(directory.path()))
+                .await
+                .expect("publish persisted receipts")
+        } else {
+            runtime
+                .open_index(CRASH_INDEX)
+                .await
+                .expect("open published index")
+        };
+        let verified = index
+            .verify(VerifyOptions::default())
+            .await
+            .expect("verify");
+        assert!(
+            verified.complete && verified.issues.is_empty(),
+            "phase {phase}: {:?}",
+            verified.issues
+        );
+        assert_eq!(
+            verified.objects.vector_records, CRASH_RECORDS,
+            "phase {phase}"
+        );
+        runtime.shutdown().await.expect("shutdown");
     }
 }
