@@ -1,7 +1,9 @@
 //! Deterministic, bounded best-first traversal across selected Tree Keys.
 //!
-//! Roots are always admitted. Filtered searches retain branches until each
-//! Tree Key reaches its effective-leaf beam; unfiltered searches use top-B.
+//! Roots are always admitted. Beams then span the whole forest: each level
+//! selects across every enumerated Tree Key in global distance order. Filtered
+//! searches retain branches until beam-selected leaves reach one forest-wide
+//! effective-leaf target; unfiltered searches use top-B.
 //! Each distinct partition is charged before visiting its complete
 //! body. Beam pruning is not budget exhaustion; exhaustion means eligible work
 //! was prevented by a depleted budget (ADR 0011).
@@ -80,56 +82,32 @@ impl PendingWave {
     }
 }
 
-/// Reusable per-tree queued credit and wave-start filtered-leaf estimates for
-/// `EffectiveLeaves` sub-batches, sized to the enumerated tree count
-/// (`touched` keeps `clear` O(touched) with zero per-wave allocation).
-struct SubBatchLeafCredits {
-    credits: Vec<u64>,
-    may_match_est: Vec<u64>,
-    touched: Vec<u32>,
+/// Queued effective-leaf credit for one `EffectiveLeaves` sub-batch, shared
+/// by speculative cold-leaf selection and metadata-validated visits so cold
+/// body scans stop at the forest-wide target in O(1) lockstep waves.
+#[derive(Default)]
+struct SubBatchCredit {
+    queued: u64,
+    /// Per-filtered-leaf estimate snapshotted before this sub-batch's
+    /// `prepare_visit` calls advance `leaf_visits`.
+    filtered_estimate: Option<u64>,
 }
 
-impl SubBatchLeafCredits {
-    fn new(tree_count: usize) -> Self {
-        Self {
-            credits: vec![0; tree_count],
-            may_match_est: vec![0; tree_count],
-            touched: Vec::new(),
-        }
+impl SubBatchCredit {
+    /// Returns whether `leaf` must start a new sub-batch: `len` staged entries
+    /// already fill a body-prefetch wave or queued credit covers the target.
+    fn is_full(&self, frontier: &Frontier, len: usize) -> bool {
+        len >= BODY_PREFETCH_BATCH || self.queued >= frontier.remaining_effective_allowance()
     }
 
-    fn clear(&mut self) {
-        for tree in self.touched.drain(..) {
-            let idx = tree as usize;
-            self.credits[idx] = 0;
-            self.may_match_est[idx] = 0;
-        }
+    fn filtered_estimate(&mut self, frontier: &Frontier) -> u64 {
+        *self
+            .filtered_estimate
+            .get_or_insert_with(|| frontier.estimated_may_match_credit().max(1))
     }
 
-    fn get(&self, tree: u32) -> u64 {
-        self.credits[tree as usize]
-    }
-
-    /// Returns this sub-batch's snapshotted per-filtered-leaf credit estimate
-    /// for `tree`, initializing it once from `init` before any `prepare_visit`
-    /// in this sub-batch advances `leaf_visits`.
-    fn may_match_estimate(&mut self, tree: u32, init: impl FnOnce() -> u64) -> u64 {
-        let idx = tree as usize;
-        if self.may_match_est[idx] == 0 {
-            if self.credits[idx] == 0 {
-                self.touched.push(tree);
-            }
-            self.may_match_est[idx] = init().max(1);
-        }
-        self.may_match_est[idx]
-    }
-
-    fn add(&mut self, tree: u32, delta: u64) {
-        let idx = tree as usize;
-        if self.credits[idx] == 0 && self.may_match_est[idx] == 0 {
-            self.touched.push(tree);
-        }
-        self.credits[idx] = self.credits[idx].saturating_add(delta);
+    fn add(&mut self, credit: u64) {
+        self.queued = self.queued.saturating_add(credit);
     }
 }
 
@@ -395,9 +373,8 @@ pub(crate) async fn traverse<T: ReadOps>(
     if enable_continuation {
         state.frontier.enable_continuation(
             context.request.leaf_beam,
-            context.request.trees.len(),
             context.request.budgets.visited_partitions(),
-        )?;
+        );
         state.frontier.check_retained(&context, 0, 0)?;
     }
     state.run(txn, &context, coop).await?;
@@ -448,7 +425,6 @@ struct Traversal<'obs> {
     /// Eligibility bitmap of the leaf being scanned (bit `i % 64` of word
     /// `i / 64` marks entry `i`).
     eligible_scratch: Vec<u64>,
-    sub_batch_credits: SubBatchLeafCredits,
     _on_leaf: LeafObserver<'obs>,
 }
 
@@ -468,7 +444,6 @@ impl Traversal<'_> {
             visited_leaf_entries: 0,
             prefetched_root_header,
             eligible_scratch: Vec::new(),
-            sub_batch_credits: SubBatchLeafCredits::new(trees.len()),
             _on_leaf: Default::default(),
         })
     }
@@ -681,29 +656,18 @@ impl Traversal<'_> {
     ) -> Result<Vec<(usize, LogicalRange)>> {
         let mut candidate_slots = Vec::new();
         if allow_early_stop {
-            self.sub_batch_credits.clear();
-            let mut sub_batch_len = 0_usize;
+            let mut sub_batch = SubBatchCredit::default();
             for (slot, &entry) in entries.iter().enumerate() {
-                if self.frontier.is_tree_satisfied(entry.tree) {
-                    continue;
-                }
-                if entry.is_leaf()
-                    && (sub_batch_len >= BODY_PREFETCH_BATCH
-                        || self.sub_batch_credits.get(entry.tree)
-                            >= self.frontier.remaining_effective_allowance(entry.tree))
-                {
+                if entry.is_leaf() && sub_batch.is_full(&self.frontier, slot) {
                     break;
                 }
-                sub_batch_len += 1;
                 if entry.is_leaf() {
                     let est = if context.predicate_for_tree(entry.tree).is_none() {
                         frontier::CREDIT_SCALE
                     } else {
-                        self.sub_batch_credits.may_match_estimate(entry.tree, || {
-                            self.frontier.estimated_may_match_credit(entry.tree)
-                        })
+                        sub_batch.filtered_estimate(&self.frontier)
                     };
-                    self.sub_batch_credits.add(entry.tree, est);
+                    sub_batch.add(est);
                     candidate_slots.push(slot);
                 }
             }
@@ -781,20 +745,18 @@ impl Traversal<'_> {
         // cache warmth.
         let min_leaf = context.manifest.config().min_leaf_partition_entries();
         while metadata.peek().is_some() {
+            // Reaching the forest-wide target drops the funded remainder.
+            if allow_early_stop && self.frontier.is_satisfied() {
+                break;
+            }
             let mut prepared = Vec::new();
             let mut prepared_prefetched = Vec::new();
-            self.sub_batch_credits.clear();
+            let mut sub_batch = SubBatchCredit::default();
             while let Some(&(slot, _)) = metadata.peek() {
                 let entry = entries[slot];
-                if allow_early_stop && self.frontier.is_tree_satisfied(entry.tree) {
-                    let _ = metadata.next();
-                    continue;
-                }
                 if allow_early_stop
                     && entry.is_leaf()
-                    && (prepared.len() >= BODY_PREFETCH_BATCH
-                        || self.sub_batch_credits.get(entry.tree)
-                            >= self.frontier.remaining_effective_allowance(entry.tree))
+                    && sub_batch.is_full(&self.frontier, prepared.len())
                 {
                     break;
                 }
@@ -805,9 +767,7 @@ impl Traversal<'_> {
                     coop.consume(256, &|| context.checkpoint()).await?;
                 }
                 let may_match_est = if allow_early_stop && entry.is_leaf() {
-                    self.sub_batch_credits.may_match_estimate(entry.tree, || {
-                        self.frontier.estimated_may_match_credit(entry.tree)
-                    })
+                    sub_batch.filtered_estimate(&self.frontier)
                 } else {
                     0
                 };
@@ -820,7 +780,7 @@ impl Traversal<'_> {
                         } else {
                             may_match_est
                         };
-                        self.sub_batch_credits.add(entry.tree, est);
+                        sub_batch.add(est);
                     }
                     prepared_prefetched.push(prefetched_pages.get_mut(slot).and_then(Option::take));
                     prepared.push(visit);
@@ -860,8 +820,13 @@ impl Traversal<'_> {
                 partition: visit.entry.partition,
                 epoch: visit.header.cache_epoch(),
             };
-            self.scan_leaf(context, leaf_ref, body, visit.predicate, coop)
+            let credit = self
+                .scan_leaf(context, leaf_ref, body, visit.predicate, coop)
                 .await?;
+            // Mandatory roots never advance the forest-wide beam target.
+            if !visit.entry.is_root() && credit > 0 {
+                self.frontier.record_effective_leaf(credit);
+            }
             #[cfg(feature = "benchmark")]
             if let Some(observer) = self._on_leaf.as_deref_mut() {
                 observer(visit.entry.partition);
@@ -873,6 +838,9 @@ impl Traversal<'_> {
     /// Considers every entry of an admitted Leaf Partition, filters exactly,
     /// and admits scores to the global bounded candidate heap. The snapshot-validated cache
     /// supplies the whole decoded body; scanning has no independent entry cap.
+    ///
+    /// Returns the leaf's deterministic effective-leaf credit (`0` without
+    /// SQL `TRUE` entries), derived from exact eligibility before rough scoring.
     async fn scan_leaf(
         &mut self,
         context: &VisitContext<'_>,
@@ -880,7 +848,7 @@ impl Traversal<'_> {
         body: &CachedBody,
         predicate: Option<&CompiledPredicate>,
         coop: &mut CoopBudget,
-    ) -> Result<()> {
+    ) -> Result<u64> {
         let BodyEntries::Leaf { body: leaf } = body.entries() else {
             return Err(Error::new(ErrorKind::Corruption));
         };
@@ -908,23 +876,19 @@ impl Traversal<'_> {
             entry_count
         };
         if eligible_count == 0 {
-            return Ok(());
+            return Ok(0);
         }
-        // Award deterministic concave fixed-point credit based on exact
-        // predicate eligibility, before rough candidate screening.
-        let credit = leaf_credit(
-            eligible_count,
-            entry_count,
-            context.manifest.config().min_leaf_partition_entries(),
-        );
-        self.frontier.record_effective_leaf(leaf_ref.tree, credit);
         let eligible = (eligible_count < entry_count).then_some(self.eligible_scratch.as_slice());
         self.candidates
             .push_leaf(leaf, context.query, eligible, leaf_ref, coop, &|| {
                 context.checkpoint()
             })
             .await?;
-        Ok(())
+        Ok(leaf_credit(
+            eligible_count,
+            entry_count,
+            context.manifest.config().min_leaf_partition_entries(),
+        ))
     }
 
     /// Reports the bounded candidate pool and traversal accounting.

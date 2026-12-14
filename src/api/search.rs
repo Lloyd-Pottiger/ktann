@@ -95,11 +95,13 @@ impl SearchOptions {
 
     /// Overrides the positive leaf-level base beam width.
     ///
-    /// With a residual leaf predicate, each Tree Key targets this much
-    /// effective-leaf credit (`EffectiveLeaves`, concave in per-leaf match
-    /// density), continuing across upper branches as needed.
-    /// Unfiltered searches retain level-scaled top-B selection. All searches
-    /// still share the total visited-partition budget.
+    /// The beam spans every selected Tree Key: leaves are chosen in global
+    /// distance order across trees, so selecting more Tree Keys adds only
+    /// their mandatory root visits. With a residual leaf predicate, the whole
+    /// search targets this much effective-leaf credit (`EffectiveLeaves`,
+    /// concave in per-leaf match density), continuing across upper branches
+    /// as needed. Unfiltered searches retain level-scaled top-B selection.
+    /// All searches still share the total visited-partition budget.
     ///
     /// The beam is a traversal-quality knob, not an accounted budget
     /// dimension: wider beams visit more partitions, all still charged to the
