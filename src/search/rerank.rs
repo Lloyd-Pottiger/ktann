@@ -12,6 +12,7 @@
 //! [`PartitionCache`]. Ties use unsigned lexicographic Record ID order, and L2
 //! square roots run only on the final `<= k` winners.
 
+use std::collections::BinaryHeap;
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -78,12 +79,14 @@ impl ExactRerankOutcome {
 /// vector. Every load reads only `LogicalKey::Record` from `txn`'s one
 /// consistent snapshot in bounded batches.
 ///
-/// Candidates are reranked in chunks of that order. Before each follow-up
-/// chunk, remaining candidates whose optimistic bound exceeds the `k`-th exact
-/// ranking so far are truncated in RAM (no later candidate can enter the top
-/// `k` within the bounds' confidence), stopping once none remain. Each
-/// evaluated candidate is loaded exactly once and counted in
-/// `exact_rerank_candidates`.
+/// Candidates are reranked in that order and reranking stops at the first
+/// candidate whose optimistic bound exceeds the `k`-th exact ranking so far:
+/// no later candidate can enter the top `k` within the bounds' confidence.
+/// The evaluated set therefore depends only on bounds and exact rankings,
+/// never on cache state. Chunks of that order batch cache probes and backend
+/// reads: at a chunk's first cache miss, all of its remaining misses are read
+/// in one batch, so stopping never adds a round trip. Each evaluated
+/// candidate is counted in `exact_rerank_candidates`.
 ///
 /// The stage fails closed. A missing `VectorRecord` or any malformed or
 /// noncanonical `VectorRecord` bytes (including trailing filter fields) are
@@ -111,7 +114,9 @@ pub(crate) async fn exact_rerank_validated<T: ReadOps>(
     check: &(impl Fn() -> Result<()> + Sync),
 ) -> Result<ExactRerankOutcome> {
     let mut scored: Vec<(Bytes, f64)> = Vec::with_capacity(candidates.len().min(4 * k));
-    let mut kth_scratch: Vec<f64> = Vec::new();
+    // Max-heap of the `k` smallest exact rankings so far; its top is the
+    // current `k`-th exact ranking once full.
+    let mut kth: BinaryHeap<Ranking> = BinaryHeap::with_capacity(k);
     if !candidates.is_empty() {
         let manifest = txn.require_manifest()?;
         let index = manifest.logical_index_id();
@@ -122,12 +127,13 @@ pub(crate) async fn exact_rerank_validated<T: ReadOps>(
         let cache_enabled = cache.capacity_bytes() > 0;
         let mut cached = Vec::new();
         let mut miss_indices = Vec::new();
-        // Rerank in ascending optimistic-bound order and stop once the next
-        // chunk's smallest bound cannot beat the current `k`-th exact
-        // distance; each chunk is reordered by Record ID for KV locality.
-        // Chunk 1 starts at `max(5 * k, MIN_RERANK_CHUNK)` so typical RaBitQ
-        // early-stopping points clear in 1-2 backend round trips without
-        // over-reading on local backends; follow-up chunks start at
+        let mut raw_by_slot: Vec<Option<Bytes>> = Vec::new();
+        // Bounds only grow and the `k`-th exact ranking only shrinks, so no
+        // candidate after the first bound beyond it can enter the top `k`
+        // within the bounds' confidence. Chunks size the batched cache probes
+        // and backend reads: chunk 1 holds `max(5 * k, MIN_RERANK_CHUNK)`
+        // candidates so typical RaBitQ stopping points clear in 1-2 backend
+        // round trips, and follow-up chunks start at
         // `max(2 * k, MIN_RERANK_CHUNK)` and double up to `batch_size`.
         let mut chunk_size = batch_size.min(
             k.saturating_mul(INITIAL_RERANK_CHUNK_MULTIPLIER)
@@ -141,105 +147,128 @@ pub(crate) async fn exact_rerank_validated<T: ReadOps>(
         while start < candidates.len() {
             check()?;
             if start > 0 {
-                if scored.len() >= k {
-                    let kth = kth_ranking(&mut kth_scratch, &scored, k);
-                    let remaining = candidates[start..].partition_point(|c| c.optimistic() <= kth);
-                    if remaining == 0 {
-                        break;
-                    }
-                    candidates.truncate(start + remaining);
+                // Skip probing and reading candidates the current `k`-th
+                // exact ranking already excludes.
+                let remaining =
+                    candidates[start..].partition_point(|c| !beyond_kth(&kth, k, c.optimistic()));
+                if remaining == 0 {
+                    break;
                 }
+                candidates.truncate(start + remaining);
                 coop.yield_now(check).await?;
             }
             let end = (start + chunk_size).min(candidates.len());
             chunk_size = next_chunk;
             next_chunk = batch_size.min(next_chunk.saturating_mul(2));
             let batch = &mut candidates[start..end];
-            batch.sort_unstable_by(|left, right| left.record_id().cmp(right.record_id()));
             start = end;
 
             if cache_enabled {
                 probe_batch_cache(cache, index, trees, batch, &mut cached);
             } else {
                 cached.clear();
+                cached.resize(batch.len(), None);
             }
-
-            let mut raw_misses = if cached.is_empty() {
-                fetch_raw_records(txn, batch.iter().map(LeafCandidate::record_id)).await?
-            } else {
-                miss_indices.clear();
-                miss_indices.extend(
-                    cached
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(slot, hit)| hit.is_none().then_some(slot)),
-                );
-                fetch_raw_records(txn, miss_indices.iter().map(|&i| batch[i].record_id())).await?
-            };
-
+            // Score the chunk in bound order, stopping at the first candidate
+            // whose bound exceeds the `k`-th exact ranking so far. At the
+            // chunk's first cache miss, every remaining miss of the chunk is
+            // read in one Record-ID-ordered batch, so the evaluated set never
+            // depends on cache state and stopping never adds a round trip.
+            let mut stopped = false;
+            let mut fetched = false;
+            let mut uncharged = 0_usize;
             let mut to_install = Vec::new();
             let mut pending_install_bytes = 0_u64;
-            let mut uncharged = 0_usize;
-            for (slot, candidate) in batch.iter_mut().enumerate() {
+            for slot in 0..batch.len() {
+                if beyond_kth(&kth, k, batch[slot].optimistic()) {
+                    stopped = true;
+                    break;
+                }
                 if uncharged >= 32 {
                     coop.consume(uncharged * record_work, check).await?;
                     uncharged = 0;
                 }
-                if let Some(vector) = cached.get_mut(slot).and_then(Option::take) {
-                    let ranking = exact_query.distance_validated(&vector)?;
-                    scored.push((candidate.take_record_id(), ranking));
-                } else {
-                    let raw = raw_misses
-                        .next()
-                        .flatten()
-                        .ok_or_else(|| Error::new(ErrorKind::Corruption))?;
-                    // Gate record caching before decoding an `Arc<[f32]>` so
-                    // 1-hit misses under full/constrained caches take the
-                    // zero-allocation `distance_le_bytes` path and skip all
-                    // shard write locks.
-                    let ready_to_cache = if !cached.is_empty() {
-                        let (tree_id, ready) = provenance(candidate, trees);
-                        let id_bytes = candidate.record_id().as_ref();
-                        let entry_bytes = record_entry_bytes(id_bytes.len(), dimension);
-                        let key = CacheKeyRef::record(index, tree_id, ready.partition, id_bytes);
-                        cache
-                            .should_admit_record(key, entry_bytes, pending_install_bytes)
-                            .then_some((tree_id, ready, entry_bytes))
-                    } else {
-                        None
-                    };
-                    // Validate frame, trailing filter fields, exact exhaustion,
-                    // and canonical LE f32 vector bits before publishing
-                    // validated `Arc<[f32]>` vectors (ADR 0019).
-                    let (ranking, cached_vec) =
-                        codec.decode_vector_record_with(raw, |vec_bytes| {
-                            if ready_to_cache.is_some() {
-                                let vector = decode_canonical_le_f32s(vec_bytes, dimension)?;
-                                let ranking = exact_query.distance_validated(&vector)?;
-                                Ok((ranking, Some(vector)))
-                            } else {
-                                let ranking = exact_query.distance_le_bytes(vec_bytes)?;
-                                Ok((ranking, None))
-                            }
-                        })?;
-                    let id = candidate.take_record_id();
-                    if let Some(((tree_id, ready, entry_bytes), vector)) =
-                        ready_to_cache.zip(cached_vec)
-                    {
-                        pending_install_bytes = pending_install_bytes.saturating_add(entry_bytes);
-                        to_install.push(CachedRecordInstall {
-                            index,
-                            tree_id,
-                            partition: ready.partition,
-                            // Own the key: candidate IDs share the
-                            // per-search arena, which a cache entry must not pin.
-                            record_id: Bytes::copy_from_slice(&id),
-                            epoch: ready.epoch,
-                            vector,
-                        });
+                if let Some(vector) = cached[slot].take() {
+                    // Overlap the DRAM latency of an upcoming cached vector
+                    // with scoring this one.
+                    if let Some(Some(ahead)) = cached.get(slot + RERANK_PREFETCH_DISTANCE) {
+                        exact_query.prefetch(ahead);
                     }
-                    scored.push((id, ranking));
+                    let ranking = exact_query.distance_validated(&vector)?;
+                    push_scored(
+                        &mut scored,
+                        &mut kth,
+                        k,
+                        batch[slot].take_record_id(),
+                        ranking,
+                    );
+                    uncharged += 1;
+                    continue;
                 }
+                if !fetched {
+                    fetched = true;
+                    miss_indices.clear();
+                    miss_indices.extend((slot..batch.len()).filter(|&i| cached[i].is_none()));
+                    miss_indices.sort_unstable_by(|&left, &right| {
+                        batch[left].record_id().cmp(batch[right].record_id())
+                    });
+                    let raw =
+                        fetch_raw_records(txn, miss_indices.iter().map(|&i| batch[i].record_id()))
+                            .await?;
+                    raw_by_slot.clear();
+                    raw_by_slot.resize(batch.len(), None);
+                    for (&miss, value) in miss_indices.iter().zip(raw) {
+                        raw_by_slot[miss] = value;
+                    }
+                }
+                let candidate = &mut batch[slot];
+                let raw = raw_by_slot[slot]
+                    .take()
+                    .ok_or_else(|| Error::new(ErrorKind::Corruption))?;
+                // Gate record caching before decoding an `Arc<[f32]>` so 1-hit
+                // misses under full/constrained caches take the zero-allocation
+                // `distance_le_bytes` path and skip all shard write locks.
+                let ready_to_cache = if cache_enabled {
+                    let (tree_id, ready) = provenance(candidate, trees);
+                    let id_bytes = candidate.record_id().as_ref();
+                    let entry_bytes = record_entry_bytes(id_bytes.len(), dimension);
+                    let key = CacheKeyRef::record(index, tree_id, ready.partition, id_bytes);
+                    cache
+                        .should_admit_record(key, entry_bytes, pending_install_bytes)
+                        .then_some((tree_id, ready, entry_bytes))
+                } else {
+                    None
+                };
+                // Validate frame, trailing filter fields, exact exhaustion, and
+                // canonical LE f32 vector bits before publishing validated
+                // `Arc<[f32]>` vectors (ADR 0019).
+                let (ranking, cached_vec) = codec.decode_vector_record_with(raw, |vec_bytes| {
+                    if ready_to_cache.is_some() {
+                        let vector = decode_canonical_le_f32s(vec_bytes, dimension)?;
+                        let ranking = exact_query.distance_validated(&vector)?;
+                        Ok((ranking, Some(vector)))
+                    } else {
+                        let ranking = exact_query.distance_le_bytes(vec_bytes)?;
+                        Ok((ranking, None))
+                    }
+                })?;
+                let id = candidate.take_record_id();
+                if let Some(((tree_id, ready, entry_bytes), vector)) =
+                    ready_to_cache.zip(cached_vec)
+                {
+                    pending_install_bytes = pending_install_bytes.saturating_add(entry_bytes);
+                    to_install.push(CachedRecordInstall {
+                        index,
+                        tree_id,
+                        partition: ready.partition,
+                        // Own the key: candidate IDs share the per-search
+                        // arena, which a cache entry must not pin.
+                        record_id: Bytes::copy_from_slice(&id),
+                        epoch: ready.epoch,
+                        vector,
+                    });
+                }
+                push_scored(&mut scored, &mut kth, k, id, ranking);
                 uncharged += 1;
             }
             if uncharged > 0 {
@@ -247,6 +276,9 @@ pub(crate) async fn exact_rerank_validated<T: ReadOps>(
             }
             if !to_install.is_empty() {
                 cache.install_admitted_record_batch(to_install);
+            }
+            if stopped {
+                break;
             }
         }
     }
@@ -287,13 +319,49 @@ const INITIAL_RERANK_CHUNK_MULTIPLIER: usize = 5;
 /// Follow-up rerank chunk multiplier on `k` before doubling to `batch_size`.
 const NEXT_RERANK_CHUNK_MULTIPLIER: usize = 2;
 
-/// Returns the `k`-th smallest exact ranking among `scored` (`k <= len`).
-fn kth_ranking(scratch: &mut Vec<f64>, scored: &[(Bytes, f64)], k: usize) -> f64 {
-    scratch.clear();
-    scratch.extend(scored.iter().map(|(_, ranking)| *ranking));
-    *scratch
-        .select_nth_unstable_by(k - 1, |left, right| compare_finite(*left, *right))
-        .1
+/// Whether a candidate with optimistic bound `optimistic` cannot enter the
+/// top `k` once `kth` holds `k` exact rankings.
+fn beyond_kth(kth: &BinaryHeap<Ranking>, k: usize, optimistic: f64) -> bool {
+    kth.len() == k && kth.peek().is_some_and(|top| optimistic > top.0)
+}
+
+/// Records one exact ranking and keeps `kth` at the `k` smallest rankings.
+fn push_scored(
+    scored: &mut Vec<(Bytes, f64)>,
+    kth: &mut BinaryHeap<Ranking>,
+    k: usize,
+    id: Bytes,
+    ranking: f64,
+) {
+    if kth.len() < k {
+        kth.push(Ranking(ranking));
+    } else if let Some(mut top) = kth.peek_mut()
+        && compare_finite(ranking, top.0).is_lt()
+    {
+        *top = Ranking(ranking);
+    }
+    scored.push((id, ranking));
+}
+
+/// Candidates scored ahead of the vector being prefetched.
+const RERANK_PREFETCH_DISTANCE: usize = 2;
+
+/// A finite exact ranking ordered for the running `k`-th-ranking max-heap.
+#[derive(Clone, Copy, PartialEq)]
+struct Ranking(f64);
+
+impl Eq for Ranking {}
+
+impl Ord for Ranking {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        compare_finite(self.0, other.0)
+    }
+}
+
+impl PartialOrd for Ranking {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
 }
 
 /// Resolves a candidate's leaf provenance against `trees`. Traversal assigns
@@ -682,38 +750,80 @@ mod tests {
         assert_eq!(outcome.exact_rerank_candidates(), records.len() as u32);
     }
 
-    /// With valid lower bounds in ascending order, reranking stops once the
-    /// next chunk cannot beat the `k`-th exact distance, yet returns the
-    /// exact top `k`.
+    /// With valid lower bounds in ascending order, reranking stops at the
+    /// first bound beyond the `k`-th exact ranking yet returns the exact top
+    /// `k`. Cold and warm passes evaluate the same candidates: the cold pass
+    /// reads its first chunk in one batch, the warm pass reads nothing.
     #[tokio::test]
-    async fn reranking_stops_once_bounds_exceed_the_kth_exact_distance() {
+    async fn reranking_stops_at_the_first_bound_beyond_the_kth_ranking_cold_or_warm() {
         let manifest = manifest(Metric::L2);
         let records = fixture_records(300);
         let data = record_data(&manifest, &records);
-        let mut bounded: Vec<(f64, LeafCandidate)> = records
+        // Bounds on the squared-L2 ranking scale.
+        let mut bounded: Vec<(f64, &TestRecord)> = records
             .iter()
             .map(|record| {
                 let exact =
                     crate::search::test_support::exact_distance(Metric::L2, &QUERY, &record.vector);
-                (exact, candidate(record, exact * 0.999))
+                (exact * exact, record)
             })
             .collect();
         bounded.sort_by(|left, right| left.0.total_cmp(&right.0));
-        let ordered = bounded
-            .into_iter()
-            .map(|(_, candidate)| candidate)
-            .collect();
-        let outcome = rerank(&manifest, mock_txn(data), ordered, 5)
-            .await
-            .expect("rerank succeeds");
-        let expected = oracle_topk(Metric::L2, &records.iter().collect::<Vec<_>>(), 5);
-        assert_hits(&outcome, &expected);
-        // The first chunk holds `max(5 * k, MIN_RERANK_CHUNK)` candidates (`32`
-        // for `k = 5`); the next chunk's bounds already exceed the 5th exact distance.
+        let ordered = || -> Vec<LeafCandidate> {
+            bounded
+                .iter()
+                .map(|&(exact, record)| candidate(record, exact * 0.999))
+                .collect()
+        };
+        let k = 5;
+        let trees = [tree_id(0)];
+        let cache = PartitionCache::new(1 << 20);
+        let kernel = MetricKernel::new(DIMENSION, Metric::L2).expect("valid kernel");
+        let mut coop = CoopBudget::new();
+        let expected = oracle_topk(Metric::L2, &records.iter().collect::<Vec<_>>(), k);
+
+        let mut cold_txn = ReadLogicalTxn::for_index(mock_txn(data), &manifest);
+        let cold = exact_rerank_validated(
+            &mut cold_txn,
+            &cache,
+            &trees,
+            exact_query(kernel, &QUERY),
+            ordered(),
+            k,
+            &mut coop,
+            &|| Ok(()),
+        )
+        .await
+        .expect("cold rerank");
+        assert_hits(&cold, &expected);
         assert_eq!(
-            outcome.exact_rerank_candidates(),
-            super::MIN_RERANK_CHUNK as u32
+            cold_txn.into_raw().batch_sizes,
+            vec![super::MIN_RERANK_CHUNK]
         );
+
+        let mut warm_txn = ReadLogicalTxn::for_index(mock_txn(vec![]), &manifest);
+        let warm = exact_rerank_validated(
+            &mut warm_txn,
+            &cache,
+            &trees,
+            exact_query(kernel, &QUERY),
+            ordered(),
+            k,
+            &mut coop,
+            &|| Ok(()),
+        )
+        .await
+        .expect("warm rerank");
+        assert_hits(&warm, &expected);
+        assert!(warm_txn.into_raw().batch_sizes.is_empty());
+        let kth = bounded[k - 1].0;
+        let needed = bounded
+            .iter()
+            .take_while(|&&(exact, _)| exact * 0.999 <= kth)
+            .count();
+        assert!(needed < super::MIN_RERANK_CHUNK);
+        assert_eq!(cold.exact_rerank_candidates(), needed as u32);
+        assert_eq!(warm.exact_rerank_candidates(), needed as u32);
     }
 
     /// Chunk-1 sizing (`max(5 * k, MIN_RERANK_CHUNK)` capped by `record_load_batch`)
@@ -723,9 +833,9 @@ mod tests {
     async fn chunk_schedule_preserves_determinism_and_early_stopping_across_k() {
         let manifest = manifest(Metric::L2);
         let batch_size = super::record_load_batch(DIMENSION);
-        // Distinct monotonic distances `i^2` so Chunk 1's tight lower bounds
-        // always trigger early stopping right after Chunk 1, while loose bounds
-        // exercise multi-chunk follow-up doubling.
+        // Distinct monotonic rankings `i^2` so Chunk 1's tight lower bounds
+        // always stop reranking inside Chunk 1, while loose bounds exercise
+        // multi-chunk follow-up doubling.
         let records: Vec<TestRecord> = (0..1_600_i32)
             .map(|i| TestRecord {
                 id: format!("r{i:04}"),
@@ -744,7 +854,8 @@ mod tests {
                 k.saturating_mul(super::INITIAL_RERANK_CHUNK_MULTIPLIER)
                     .max(super::MIN_RERANK_CHUNK),
             );
-            // Tight optimistic bounds (`0.99 * exact`) stop immediately after Chunk 1.
+            // Tight optimistic bounds (`0.99 * exact`) stop inside Chunk 1, which
+            // is still read in one batch.
             let tight: Vec<LeafCandidate> = records
                 .iter()
                 .enumerate()
@@ -767,7 +878,13 @@ mod tests {
             .await
             .expect("tight rerank succeeds");
             assert_hits(&outcome, &expected);
-            assert_eq!(outcome.exact_rerank_candidates(), expected_chunk1 as u32);
+            // Rankings are `i^2`: after the first `k`, candidate `i` stops the
+            // rerank once its bound exceeds `(k - 1)^2`.
+            let kth = ((k - 1) * (k - 1)) as f64;
+            let needed = (0..records.len())
+                .take_while(|&i| i < k || (i * i) as f64 * 0.99 <= kth)
+                .count();
+            assert_eq!(outcome.exact_rerank_candidates(), needed as u32);
             assert_eq!(txn.into_raw().batch_sizes, vec![expected_chunk1]);
 
             // Loose optimistic bounds (`exact * 0.01`) require multiple chunks and
@@ -821,14 +938,14 @@ mod tests {
         }
     }
 
+    /// Unscreenable candidates of one leaf, which reranking always evaluates.
     fn ready_candidates(records: &[TestRecord], partition: u64, epoch: u64) -> Vec<LeafCandidate> {
         records
             .iter()
-            .enumerate()
-            .map(|(index, record)| {
+            .map(|record| {
                 LeafCandidate::from_test(
                     Bytes::copy_from_slice(record.id.as_bytes()),
-                    index as f64,
+                    f64::NEG_INFINITY,
                     LeafRef {
                         tree: 0,
                         partition: leaf(partition),

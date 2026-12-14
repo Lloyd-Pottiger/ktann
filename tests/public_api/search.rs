@@ -1821,12 +1821,13 @@ async fn warm_record_cache_skips_kv_record_reads_and_invalidates_on_mutations() 
     let query = || SearchRequest::new([1.0_f32, 0.0], 5).expect("request");
 
     // Cold search: 1 startup batch_get (Manifest + root Header), 1 leaf scan,
-    // 1 rerank record batch_get (every certified candidate: the RaBitQ bounds
-    // of these 2-dimensional vectors certify 16 of 20 for k = 5).
+    // 1 rerank record batch_get (the whole first chunk: the RaBitQ bounds of
+    // these 2-dimensional vectors certify 16 of 20 for k = 5), of which only
+    // 5 are reranked before the next bound exceeds the 5th exact distance.
     backend.reset_operation_counts();
     let cold = index.search(query()).await.expect("cold search");
     let cold_ops = backend.operation_counts();
-    assert_eq!(cold.usage.exact_rerank_candidates, 16);
+    assert_eq!(cold.usage.exact_rerank_candidates, 5);
     assert_eq!(cold.hits[0].id().as_ref(), b"r00");
     assert_eq!(cold.hits[0].distance(), 0.0);
     assert_eq!(cold_ops.batch_get, 2);
