@@ -219,6 +219,25 @@ impl Default for BlockBounds {
 }
 
 impl BlockBounds {
+    /// Bit `lane` is set for each lane that may change a candidate pool
+    /// whose certification threshold is `threshold`: its optimistic bound
+    /// reaches the threshold or its pessimistic bound is below it.
+    ///
+    /// Lanes are independent and branch-free, so the comparisons vectorize.
+    #[inline]
+    pub(crate) fn admission_mask(&self, threshold: f64) -> u32 {
+        // Bounds of real entries are never NaN (unscreenable entries are
+        // `(-inf, +inf)`), so `<=` negates `>`.
+        self.optimistic
+            .iter()
+            .zip(&self.pessimistic)
+            .enumerate()
+            .fold(0, |mask, (lane, (&optimistic, &pessimistic))| {
+                let keep = (optimistic <= threshold) | (pessimistic < threshold);
+                mask | (u32::from(keep) << lane)
+            })
+    }
+
     /// Bounds of `lane`.
     #[inline]
     pub(crate) fn lane(&self, lane: usize) -> DistanceBounds {
