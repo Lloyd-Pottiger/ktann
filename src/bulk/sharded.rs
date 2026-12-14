@@ -23,13 +23,13 @@ use crate::storage::keys::{MAX_TREE_KEY_BYTES, TreeKey};
 use crate::storage::values::{IndexManifest, MAX_VALUE_BYTES, source};
 
 use super::clustering::{self, DistScalar, dispatch_clustering_metric, max_abs_finite};
-use super::digest::ConservationDigest;
 use super::lock_mutex;
 use super::plan::{
     ClusteringProfile, SAMPLE_SEED, ShardPlan, train_centers_flat, train_centers_flat_with_profile,
 };
 use super::spill::corrupt;
 use super::stage::ShardMap;
+use crate::storage::digest::MultisetDigest;
 
 const PARALLEL_PARTITION_MIN_ITEMS: usize = 1_024;
 const ROUTE_BATCH_ROWS: usize = 64;
@@ -1704,7 +1704,7 @@ pub(crate) struct InternalNodePlan {
     pub children: Vec<(PartitionKey, TrainedCentroid)>,
 }
 
-type EncodedNodeBatch = (Vec<(Bytes, Bytes)>, ConservationDigest, ConservationDigest);
+type EncodedNodeBatch = (Vec<(Bytes, Bytes)>, MultisetDigest, MultisetDigest);
 
 /// Encodes a slice of Leaf Partitions into canonical KV bytes via [`LeafBatchEmitter`].
 pub(crate) fn encode_leaf_slice(
@@ -1741,8 +1741,8 @@ pub(crate) fn encode_leaf_slice(
 /// Encoded upper-tree output (`TreeManifest` + internal partitions).
 pub(crate) struct EncodedUpperTree {
     pub kvs: Vec<(Bytes, Bytes)>,
-    pub edge_def_digest: ConservationDigest,
-    pub edge_ref_digest: ConservationDigest,
+    pub edge_def_digest: MultisetDigest,
+    pub edge_ref_digest: MultisetDigest,
 }
 
 /// Planned upper levels of a self-contained tree (`SelfContained` Wave 0 shard) or a
@@ -2014,8 +2014,8 @@ pub(crate) fn encode_upper_tree_nodes(
     if internal_nodes.is_empty() {
         return Ok(EncodedUpperTree {
             kvs: Vec::new(),
-            edge_def_digest: ConservationDigest::ZERO,
-            edge_ref_digest: ConservationDigest::ZERO,
+            edge_def_digest: MultisetDigest::ZERO,
+            edge_ref_digest: MultisetDigest::ZERO,
         });
     }
     let workers = parallelism.max(1).min(internal_nodes.len());
@@ -2023,8 +2023,8 @@ pub(crate) fn encode_upper_tree_nodes(
     let node_results: Vec<EncodedNodeBatch> =
         parallel_chunks(internal_nodes, workers, |_, chunk| {
             let mut kvs = Vec::new();
-            let mut def_digest = ConservationDigest::ZERO;
-            let mut ref_digest = ConservationDigest::ZERO;
+            let mut def_digest = MultisetDigest::ZERO;
+            let mut ref_digest = MultisetDigest::ZERO;
 
             for node in chunk {
                 check()?;
@@ -2045,20 +2045,20 @@ pub(crate) fn encode_upper_tree_nodes(
                     children,
                     hard_limits,
                 )?;
-                def_digest.add_assign(enc.edge_def_digest);
-                ref_digest.add_assign(enc.edge_ref_digest);
+                def_digest += enc.edge_def_digest;
+                ref_digest += enc.edge_ref_digest;
                 kvs.extend(enc.kvs);
             }
             Ok((kvs, def_digest, ref_digest))
         })?;
 
-    let mut edge_def_digest = ConservationDigest::ZERO;
-    let mut edge_ref_digest = ConservationDigest::ZERO;
+    let mut edge_def_digest = MultisetDigest::ZERO;
+    let mut edge_ref_digest = MultisetDigest::ZERO;
     let mut kvs = Vec::new();
 
     for (part_kvs, def_digest, ref_digest) in node_results {
-        edge_def_digest.add_assign(def_digest);
-        edge_ref_digest.add_assign(ref_digest);
+        edge_def_digest += def_digest;
+        edge_ref_digest += ref_digest;
         kvs.extend(part_kvs);
     }
     // `internal_nodes` is strictly ascending by `PartitionKey`, `parallel_chunks` preserves

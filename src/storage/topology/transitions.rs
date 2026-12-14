@@ -6,12 +6,13 @@ use bytes::Bytes;
 use crate::api::{Error, ErrorKind, PartitionKey, Result, TreeId};
 use crate::search::rabitq::LeafCenter;
 use crate::storage::backend::{ScanLimits, WriteTxn};
+use crate::storage::digest::MultisetDigest;
 use crate::storage::keys::{LogicalKey, TreeKey};
 use crate::storage::maintenance_hints;
 use crate::storage::values::{
     ChildEntry, IndexManifest, LeafCenterValue, PartitionCentroid, PartitionHeader, PartitionState,
-    PartitionTransition, PersistentValue, TreeManifest, child_entries_digest_u128,
-    child_entry_digest_u128, expect_tree_manifest,
+    PartitionTransition, PersistentValue, TreeManifest, child_entries_digest, child_entry_digest,
+    expect_tree_manifest,
 };
 use crate::storage::{LogicalRange, MutationBuilder, WriteLogicalTxn, tree_manifest};
 
@@ -500,7 +501,7 @@ fn stage_new_root(
 ) -> Result<PartitionHeader> {
     let index = manifest.logical_index_id();
     let count = u32::try_from(children.len()).map_err(|_| corrupt())?;
-    let digest = child_entries_digest_u128(children.iter().copied()).to_be_bytes();
+    let digest = child_entries_digest(children.iter().copied()).to_be_bytes();
     let header = PartitionHeader::new_internal(
         new_level,
         count,
@@ -642,8 +643,8 @@ fn stage_atomic_leaf_split<'manifest, T: WriteTxn>(
             header: before,
             edge,
         } => {
-            let digest_added = child_entries_digest_u128(added);
-            let digest_removed = child_entry_digest_u128(source, edge.model());
+            let digest_added = child_entries_digest(added);
+            let digest_removed = child_entry_digest(source, edge.model());
             let after =
                 before.apply_internal_membership_commit(2, 1, digest_added, digest_removed)?;
             stage_membership_edit(
@@ -758,8 +759,8 @@ async fn apply_expose_split_locked<T: WriteTxn>(
             let after = before.apply_internal_membership_commit(
                 2,
                 0,
-                child_entries_digest_u128(added),
-                0,
+                child_entries_digest(added),
+                MultisetDigest::ZERO,
             )?;
             stage_membership_edit(
                 &mut mutations,
@@ -1400,8 +1401,9 @@ fn stage_remove_incoming_edge(
     source: PartitionKey,
     (parent, before, edge): (PartitionKey, PartitionHeader, ChildEntry),
 ) -> Result<(PartitionKey, PartitionHeader, PartitionHeader)> {
-    let digest_removed = child_entry_digest_u128(source, edge.model());
-    let after = before.apply_internal_membership_commit(0, 1, 0, digest_removed)?;
+    let digest_removed = child_entry_digest(source, edge.model());
+    let after =
+        before.apply_internal_membership_commit(0, 1, MultisetDigest::ZERO, digest_removed)?;
     stage_membership_edit(
         mutations,
         manifest,
@@ -1461,12 +1463,13 @@ mod tests {
     use crate::search::rabitq::ValidatedRaBitQ;
     use crate::storage::WriteLogicalTxn;
     use crate::storage::backend::{AdmissionBudget, HardLimits};
+    use crate::storage::digest::MultisetDigest;
     use crate::storage::keys::{self, LogicalKey, TreeKey};
     use crate::storage::test_support::{RecordingWriteTxn, empty_tree_key, id, pk};
     use crate::storage::values::{
         ChildEntry, IndexLifecycle, IndexManifest, LeafEntry, PartitionCentroid, PartitionHeader,
         PartitionTransition, PersistentValue, RecordLocation, TreeReverse, ValueCodec,
-        child_entry_digest_u128,
+        child_entry_digest,
     };
 
     use super::{
@@ -1733,9 +1736,9 @@ mod tests {
                         Bytes::from(codec.encode(value).unwrap()),
                     );
                 };
-            let parent_digest = child_entry_digest_u128(pk(2), source_edge.model())
-                .wrapping_add(child_entry_digest_u128(pk(3), peer_edge.model()))
-                .to_be_bytes();
+            let parent_digest = (child_entry_digest(pk(2), source_edge.model())
+                + child_entry_digest(pk(3), peer_edge.model()))
+            .to_be_bytes();
             let parent_before = PartitionHeader::new_internal(
                 2,
                 2,
@@ -1894,21 +1897,21 @@ mod tests {
         source_epoch: u64,
         peer_count: u32,
         peer_transition: PartitionTransition,
-    ) -> (RecordingWriteTxn, PartitionHeader, u128) {
+    ) -> (RecordingWriteTxn, PartitionHeader, MultisetDigest) {
         let codec = ValueCodec::for_index(manifest);
         let source_edge =
             ChildEntry::from_centroid(PartitionCentroid::new(&[0.0_f32, 0.0]).unwrap());
         let peer_edge =
             ChildEntry::from_centroid(PartitionCentroid::new(&[10.0_f32, 10.0]).unwrap());
-        let source_digest = child_entry_digest_u128(pk(2), source_edge.model());
-        let peer_digest = child_entry_digest_u128(pk(3), peer_edge.model());
+        let source_digest = child_entry_digest(pk(2), source_edge.model());
+        let peer_digest = child_entry_digest(pk(3), peer_edge.model());
         let parent_before = PartitionHeader::new_internal(
             2,
             2,
             4,
             None,
             PartitionTransition::Ready,
-            source_digest.wrapping_add(peer_digest).to_be_bytes(),
+            (source_digest + peer_digest).to_be_bytes(),
         )
         .unwrap();
 

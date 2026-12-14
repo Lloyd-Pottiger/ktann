@@ -266,10 +266,9 @@ Key structural invariants on serving values:
 - **Internal `PartitionHeader`, `child_digest`, and `ChildDelta` epoch log**:
   Internal (`level > 1`) headers increment `cache_epoch` by exactly `+1` per
   membership commit (never `+1` per child). `child_digest` is the 16-byte
-  big-endian commutative wrapping `u128` sum (`wrapping_add` / `wrapping_sub`) of
-  per-child domain-separated `XXH3-128(child_pk_be, centroid_code_bytes, dispersion_f64_be_bits)`,
-  making O(delta) catch-up cryptographically equivalent to a full `ChildEntry`
-  scan. Every internal membership commit stages one `ChildDelta` (`0x0A` / `0x15`)
+  big-endian [multiset digest](#homomorphic-multiset-digest) of per-child
+  `ChildEntry` elements `(child_pk, centroid_code_bytes, dispersion)`, so O(delta)
+  catch-up proves the same membership as a full `ChildEntry` scan. Every internal membership commit stages one `ChildDelta` (`0x0A` / `0x15`)
   at `new_cache_epoch` and one point delete at
   `new_cache_epoch.checked_sub(CHILD_DELTA_WINDOW)` (`CHILD_DELTA_WINDOW = 256`,
   when `> 0`) in the same `MutationBuilder`. Leaves (`level == 1`) never write
@@ -323,9 +322,21 @@ Bulk Build stage artifacts and tokens use `storage::FORMAT_VERSION = 1`:
   `(TreeId, first)` and Tree Manifests by `TreeKey` (with each manifest carrying
   its assigned `TreeId` and `root`), and decoding rejects unsorted or duplicate
   entries.
-- **Homomorphic multiset digest**: a 128-bit wrapping `u128` sum of
-  domain-separated `xxh3_128` evaluations (matching `PartitionHeader::child_digest`),
+- **Unit Receipt digests**: [multiset digests](#homomorphic-multiset-digest)
   carried inside opaque Unit Receipts and never persisted in the backend.
+
+#### Homomorphic multiset digest
+
+[`storage::digest::MultisetDigest`](../../src/storage/digest.rs) is the one
+128-bit multiset digest behind `PartitionHeader::child_digest`, Bulk Build
+receipt conservation, and `Index::verify` conservation: the wrapping `u128` sum
+(and difference, for removals) of one `xxh3_128` hash per element under a shared
+seed, where each element hash starts with its domain byte (`ChildEntry`,
+`BulkEdge`, `BulkMembership`, `VerifyMembership`, `VerifyProjection`,
+`VerifyTreeBinding`) followed by big-endian identifiers, `u64` big-endian
+length-prefixed variable-length bytes, fixed-width codes, and canonical `f64`
+bits (`-0.0` folded into `0.0`). Digests detect bugs and corruption, not
+adversarial writers.
 
 Build metadata `Debug` output redacts workspace locators and worker options.
 Canonical codecs live in

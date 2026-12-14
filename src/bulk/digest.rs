@@ -1,90 +1,46 @@
-//! Homomorphic 128-bit multiset digests for order-independent Bulk Build verification.
+//! Bulk Build conservation elements over the shared [`MultisetDigest`].
 //!
-//! Each item is mapped to one domain-separated `xxh3_128` hash and combined with
-//! wrapping `u128` addition — matching `PartitionHeader::child_digest`. Addition is
-//! commutative and associative, allowing disjoint Build Units to prove exact set
-//! equality without materializing or sorting a global artifact. These digests detect
-//! builder bugs, not adversarial tampering.
-
-use xxhash_rust::xxh3::Xxh3;
+//! Disjoint Build Units sum these elements so publication proves exact leaf
+//! membership (`RecordLocation` vs. `LeafEntry`) and tree closure (partition
+//! definitions vs. Child Entries) without materializing a global artifact.
 
 use crate::api::{PartitionKey, TreeId};
 use crate::search::rabitq::CodeRef;
+use crate::storage::digest::{Domain, MultisetDigest};
 
-const DOMAIN_MEMBERSHIP: u8 = 0x03;
-const DOMAIN_EDGE: u8 = 0x04;
-const DIGEST_SEED: u64 = 0x9e37_79b9_7f4a_7c15;
-
-/// A 128-bit commutative multiset digest under wrapping `u128` addition.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(crate) struct ConservationDigest(u128);
-
-impl ConservationDigest {
-    /// Identity digest of an empty multiset.
-    pub(crate) const ZERO: Self = Self(0);
-
-    /// Hashes one `(Record ID, Tree ID, Leaf Partition Key, canonical fields)`
-    /// membership binding. Each record's Tree Key is bound to its Tree ID
-    /// separately, by the per-tree Tree Key digests carried in `ShardLocations`.
-    #[must_use]
-    pub(crate) fn from_membership(
-        tree_id: TreeId,
-        partition: PartitionKey,
-        id: &[u8],
-        fields_bytes: &[u8],
-    ) -> Self {
-        let mut hasher = Xxh3::with_seed(DIGEST_SEED);
-        hasher.update(&[DOMAIN_MEMBERSHIP]);
-        hasher.update(&tree_id.get().to_be_bytes());
-        hasher.update(&partition.get().to_be_bytes());
-        hash_part(&mut hasher, id);
-        hash_part(&mut hasher, fields_bytes);
-        Self(hasher.digest128())
-    }
-
-    /// Hashes one `(Tree ID, child Partition Key, centroid code, dispersion)` parent-child binding.
-    #[must_use]
-    pub(crate) fn from_edge(
-        tree_id: TreeId,
-        child: PartitionKey,
-        code: CodeRef<'_>,
-        dispersion: f64,
-    ) -> Self {
-        let mut hasher = Xxh3::with_seed(DIGEST_SEED);
-        hasher.update(&[DOMAIN_EDGE]);
-        hasher.update(&tree_id.get().to_be_bytes());
-        hasher.update(&child.get().to_be_bytes());
-        code.for_each_wire_chunk(|chunk| hasher.update(chunk));
-        let disp_bits = if dispersion == 0.0 {
-            0_u64
-        } else {
-            dispersion.to_bits()
-        };
-        hasher.update(&disp_bits.to_be_bytes());
-        Self(hasher.digest128())
-    }
-
-    /// Returns the raw 128-bit digest value.
-    #[must_use]
-    pub(crate) const fn raw(self) -> u128 {
-        self.0
-    }
-
-    /// Rebuilds a digest from [`Self::raw`].
-    #[must_use]
-    pub(crate) const fn from_raw(raw: u128) -> Self {
-        Self(raw)
-    }
-
-    /// Combines another multiset digest in-place.
-    pub(crate) fn add_assign(&mut self, other: Self) {
-        self.0 = self.0.wrapping_add(other.0);
-    }
+/// Hashes one `(Record ID, Tree ID, Leaf Partition Key, canonical fields)` membership
+/// binding. Each record's Tree Key is bound to its Tree ID separately, by the per-tree
+/// Tree Key digests carried in `ShardLocations`.
+#[must_use]
+pub(crate) fn membership_digest(
+    tree_id: TreeId,
+    partition: PartitionKey,
+    id: &[u8],
+    fields_bytes: &[u8],
+) -> MultisetDigest {
+    MultisetDigest::element(Domain::BulkMembership, |e| {
+        e.u64(tree_id.get())
+            .u64(partition.get())
+            .bytes(id)
+            .bytes(fields_bytes);
+    })
 }
 
-fn hash_part(hasher: &mut Xxh3, bytes: &[u8]) {
-    hasher.update(&(bytes.len() as u64).to_be_bytes());
-    hasher.update(bytes);
+/// Hashes one `(Tree ID, child Partition Key, centroid code, dispersion)` parent-child binding.
+#[must_use]
+pub(crate) fn edge_digest(
+    tree_id: TreeId,
+    child: PartitionKey,
+    code: CodeRef<'_>,
+    dispersion: f64,
+) -> MultisetDigest {
+    MultisetDigest::element(Domain::BulkEdge, |e| {
+        e.u64(tree_id.get()).u64(child.get());
+        code.for_each_wire_chunk(|chunk| {
+            e.fixed(chunk);
+        });
+        e.f64(dispersion);
+    })
 }
 
 #[cfg(test)]
@@ -94,56 +50,30 @@ mod tests {
 
     #[test]
     fn digests_are_commutative_domain_separated_and_sensitive_to_edits() {
-        let sum = |items: &[ConservationDigest]| {
-            items.iter().fold(ConservationDigest::ZERO, |mut acc, &it| {
-                acc.add_assign(it);
-                acc
-            })
-        };
+        let sum = |items: &[MultisetDigest]| items.iter().copied().sum::<MultisetDigest>();
         let (t1, t2) = (TreeId::new(1).unwrap(), TreeId::new(2).unwrap());
         let (pk1, pk2) = (PartitionKey::new(1).unwrap(), PartitionKey::new(2).unwrap());
-        let m1 = ConservationDigest::from_membership(t1, pk1, b"id1", b"fields-a");
-        let m2 = ConservationDigest::from_membership(t1, pk2, b"id2", b"fields-b");
+        let m1 = membership_digest(t1, pk1, b"id1", b"fields-a");
+        let m2 = membership_digest(t1, pk2, b"id2", b"fields-b");
         assert_eq!(sum(&[m1, m2]), sum(&[m2, m1]));
-        assert_ne!(
-            m1,
-            ConservationDigest::from_membership(t2, pk1, b"id1", b"fields-a")
-        );
-        assert_ne!(
-            m1,
-            ConservationDigest::from_membership(t1, pk2, b"id1", b"fields-a")
-        );
-        assert_ne!(
-            m1,
-            ConservationDigest::from_membership(t1, pk1, b"id2", b"fields-a")
-        );
-        assert_ne!(
-            m1,
-            ConservationDigest::from_membership(t1, pk1, b"id1", b"fields-x")
-        );
+        assert_ne!(m1, membership_digest(t2, pk1, b"id1", b"fields-a"));
+        assert_ne!(m1, membership_digest(t1, pk2, b"id1", b"fields-a"));
+        assert_ne!(m1, membership_digest(t1, pk1, b"id2", b"fields-a"));
+        assert_ne!(m1, membership_digest(t1, pk1, b"id1", b"fields-x"));
 
         let c1 = CentroidCode::quantize(&[1.0, 2.0, 3.0, 4.0]).unwrap();
         let c2 = CentroidCode::quantize(&[1.0, 2.0, 3.0, 5.0]).unwrap();
-        let e1 = ConservationDigest::from_edge(t1, pk1, c1.code_ref(), 0.25);
-        assert_ne!(
-            e1,
-            ConservationDigest::from_edge(t2, pk1, c1.code_ref(), 0.25)
-        );
-        assert_ne!(
-            e1,
-            ConservationDigest::from_edge(t1, pk1, c2.code_ref(), 0.25)
-        );
-        assert_ne!(
-            e1,
-            ConservationDigest::from_edge(t1, pk1, c1.code_ref(), 0.5)
-        );
+        let e1 = edge_digest(t1, pk1, c1.code_ref(), 0.25);
+        assert_ne!(e1, edge_digest(t2, pk1, c1.code_ref(), 0.25));
+        assert_ne!(e1, edge_digest(t1, pk1, c2.code_ref(), 0.25));
+        assert_ne!(e1, edge_digest(t1, pk1, c1.code_ref(), 0.5));
         assert_eq!(
-            ConservationDigest::from_edge(t1, pk1, c1.code_ref(), 0.0),
-            ConservationDigest::from_edge(t1, pk1, c1.code_ref(), -0.0)
+            edge_digest(t1, pk1, c1.code_ref(), 0.0),
+            edge_digest(t1, pk1, c1.code_ref(), -0.0)
         );
         assert_ne!(
-            ConservationDigest::from_membership(t1, pk1, b"", b""),
-            ConservationDigest::from_edge(t1, pk1, c1.code_ref(), 0.0)
+            membership_digest(t1, pk1, b"", b""),
+            edge_digest(t1, pk1, c1.code_ref(), 0.0)
         );
     }
 }

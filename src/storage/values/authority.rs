@@ -3,10 +3,9 @@
 use std::fmt;
 use std::num::NonZeroU64;
 
-use xxhash_rust::xxh3::Xxh3;
-
 use crate::api::{Error, PartitionKey, Result, TreeId};
 use crate::search::rabitq::{self, CentroidCode, CodeRef};
+use crate::storage::digest::{Domain, MultisetDigest};
 use crate::storage::keys::{MAX_TREE_KEY_BYTES, TreeKey};
 
 use super::ValueKind;
@@ -42,64 +41,55 @@ pub(super) const CHILD_DELTA_CHILD_ENCODED_LEN: usize = 8;
 /// when `> 0` in the same `MutationBuilder`.
 pub const CHILD_DELTA_WINDOW: u64 = 256;
 
-/// Domain seed for per-child homomorphic `child_digest` hashes.
-const CHILD_DIGEST_SEED: u64 = 0x4b54_414e_4e01_6364;
-
-/// Domain tag for per-child homomorphic `child_digest` hashes.
-const CHILD_DIGEST_DOMAIN: &[u8] = b"ktann/internal/child-digest/v2\0";
-
-/// Computes the domain-separated 128-bit hash of one `ChildEntry` (`child`
-/// big-endian bytes, the canonical centroid code bytes, and canonical
-/// big-endian `f64` dispersion bits) for commutative homomorphic `u128`
-/// wrapping-sum composition in [`PartitionHeader::child_digest`].
+/// Hashes one `ChildEntry` (`child` Partition Key, canonical centroid code
+/// bytes, and canonical dispersion) for the persistent homomorphic
+/// [`PartitionHeader::child_digest`].
 #[must_use]
-pub(crate) fn child_code_digest_u128(
+pub(crate) fn child_code_digest(
     child: PartitionKey,
     code: CodeRef<'_>,
     dispersion: f64,
-) -> u128 {
-    let mut hasher = Xxh3::with_seed(CHILD_DIGEST_SEED);
-    hasher.update(CHILD_DIGEST_DOMAIN);
-    hasher.update(&child.get().to_be_bytes());
-    code.for_each_wire_chunk(|chunk| hasher.update(chunk));
-    let disp_bits = if dispersion == 0.0 {
-        0_u64
-    } else {
-        dispersion.to_bits()
-    };
-    hasher.update(&disp_bits.to_be_bytes());
-    hasher.digest128()
-}
-
-/// Computes the homomorphic `child_digest` contribution of one child's
-/// routing model (its Partition Key, centroid code bytes, and dispersion).
-#[must_use]
-pub fn child_entry_digest_u128(child: PartitionKey, model: &PartitionCentroid) -> u128 {
-    child_code_digest_u128(child, model.code().code_ref(), model.dispersion())
-}
-
-/// Computes the homomorphic `child_digest` of a set of Child Entries: the
-/// wrapping sum of each child's [`child_entry_digest_u128`].
-#[must_use]
-pub(crate) fn child_entries_digest_u128<'a>(
-    children: impl IntoIterator<Item = (PartitionKey, &'a PartitionCentroid)>,
-) -> u128 {
-    children.into_iter().fold(0, |digest, (child, model)| {
-        digest.wrapping_add(child_entry_digest_u128(child, model))
+) -> MultisetDigest {
+    MultisetDigest::element(Domain::ChildEntry, |e| {
+        e.u64(child.get());
+        code.for_each_wire_chunk(|chunk| {
+            e.fixed(chunk);
+        });
+        e.f64(dispersion);
     })
 }
 
-/// Computes [`child_code_digest_u128`] directly from a child Partition Key
-/// and validated canonical `ChildEntry` wire payload
-/// (`[TAG_CHILD_ENTRY][centroid code][dispersion f64 BE]`).
+/// Hashes one child's routing model (its Partition Key, centroid code bytes,
+/// and dispersion) for `child_digest`.
 #[must_use]
-pub(crate) fn child_entry_digest_from_raw(child: PartitionKey, raw_child_entry: &[u8]) -> u128 {
+pub fn child_entry_digest(child: PartitionKey, model: &PartitionCentroid) -> MultisetDigest {
+    child_code_digest(child, model.code().code_ref(), model.dispersion())
+}
+
+/// Computes the homomorphic `child_digest` of a set of Child Entries.
+#[must_use]
+pub(crate) fn child_entries_digest<'a>(
+    children: impl IntoIterator<Item = (PartitionKey, &'a PartitionCentroid)>,
+) -> MultisetDigest {
+    children
+        .into_iter()
+        .map(|(child, model)| child_entry_digest(child, model))
+        .sum()
+}
+
+/// Computes [`child_code_digest`] directly from a child Partition Key and
+/// validated canonical `ChildEntry` wire payload
+/// (`[TAG_CHILD_ENTRY][centroid code][dispersion f64 BE]`, whose canonical
+/// dispersion bits never encode `-0.0`).
+#[must_use]
+pub(crate) fn child_entry_digest_from_raw(
+    child: PartitionKey,
+    raw_child_entry: &[u8],
+) -> MultisetDigest {
     debug_assert!(raw_child_entry.len() > 8);
-    let mut hasher = Xxh3::with_seed(CHILD_DIGEST_SEED);
-    hasher.update(CHILD_DIGEST_DOMAIN);
-    hasher.update(&child.get().to_be_bytes());
-    hasher.update(&raw_child_entry[1..]);
-    hasher.digest128()
+    MultisetDigest::element(Domain::ChildEntry, |e| {
+        e.u64(child.get()).fixed(&raw_child_entry[1..]);
+    })
 }
 
 /// The directory entry, immutable Tree ID, and active root Partition Key for
@@ -454,8 +444,8 @@ impl PartitionHeader {
         self,
         added_count: u32,
         removed_count: u32,
-        digest_added: u128,
-        digest_removed: u128,
+        digest_added: MultisetDigest,
+        digest_removed: MultisetDigest,
     ) -> Result<Self> {
         if self.level <= 1 || (added_count == 0 && removed_count == 0) {
             return Err(corrupt());
@@ -466,9 +456,8 @@ impl PartitionHeader {
             .and_then(|remaining| remaining.checked_add(added_count))
             .ok_or_else(corrupt)?;
         let cache_epoch = self.cache_epoch.checked_add(1).ok_or_else(corrupt)?;
-        let child_digest = u128::from_be_bytes(self.child_digest)
-            .wrapping_add(digest_added)
-            .wrapping_sub(digest_removed)
+        let child_digest = (MultisetDigest::from_be_bytes(self.child_digest) + digest_added
+            - digest_removed)
             .to_be_bytes();
         Self {
             entry_count,

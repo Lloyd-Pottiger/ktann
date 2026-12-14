@@ -16,6 +16,7 @@ use crate::search::plan::TreePredicates;
 use crate::search::predicate::{CompiledFilter, CompiledPredicate};
 use crate::search::rabitq::{CentroidQuery, LeafCenter, ValidatedRaBitQ};
 use crate::storage::ReadLogicalTxn;
+use crate::storage::digest::MultisetDigest;
 use crate::storage::keys::{self, TreeKey};
 use crate::storage::test_support::{MockReadTxn, id, pk, tid};
 use crate::storage::values::{
@@ -300,12 +301,12 @@ impl Fixture {
             if let Ok(PersistentValue::PartitionHeader(StoredHeader::Internal(header))) =
                 codec.decode(&lkey, Bytes::copy_from_slice(raw_val))
             {
-                let digest = u128::from_be_bytes(header.child_digest())
-                    .wrapping_add(crate::storage::values::child_entry_digest_u128(
+                let digest = (MultisetDigest::from_be_bytes(header.child_digest())
+                    + crate::storage::values::child_entry_digest(
                         pk(child),
                         &PartitionCentroid::new(&centroid).unwrap(),
                     ))
-                    .to_be_bytes();
+                .to_be_bytes();
                 let updated = PartitionHeader::new_internal(
                     header.level(),
                     header.entry_count(),
@@ -732,11 +733,12 @@ async fn prefetched_root_header_and_empty_internal_skip_redundant_kv_reads() {
     let tree = f.tree(1);
     let root_digest = [(pk(2), [1.0_f32, 0.0]), (pk(3), [2.0_f32, 0.0])]
         .into_iter()
-        .fold(0_u128, |digest, (child, centroid)| {
-            digest.wrapping_add(crate::storage::values::child_entry_digest_u128(
-                child,
-                &PartitionCentroid::new(&centroid).unwrap(),
-            ))
+        .fold(MultisetDigest::ZERO, |digest, (child, centroid)| {
+            digest
+                + crate::storage::values::child_entry_digest(
+                    child,
+                    &PartitionCentroid::new(&centroid).unwrap(),
+                )
         })
         .to_be_bytes();
     let root_header =

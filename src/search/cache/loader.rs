@@ -9,10 +9,11 @@ use bytes::Bytes;
 use crate::api::{Error, ErrorKind, PartitionKey, Result, TreeId};
 use crate::search::rabitq::CodeRef;
 use crate::storage::backend::ScanLimits;
+use crate::storage::digest::MultisetDigest;
 use crate::storage::keys::{self, LogicalKey, MAX_RECORD_ID_BYTES};
 use crate::storage::values::{
-    CHILD_DELTA_WINDOW, ChildDelta, IndexManifest, PartitionHeader, ValueCodec,
-    child_code_digest_u128, expect_child_entry,
+    CHILD_DELTA_WINDOW, ChildDelta, IndexManifest, PartitionHeader, ValueCodec, child_code_digest,
+    expect_child_entry,
 };
 use crate::storage::{LogicalRange, LogicalReader, LogicalScanCursor, RawScanPage};
 
@@ -604,22 +605,20 @@ async fn fetch_child_deltas_batch<R: LogicalReader>(
 /// Ascending SoA accumulator for one window's fetched net-added children.
 struct AddedChildren {
     buffers: SoaBuffers,
-    digest: u128,
+    digest: MultisetDigest,
 }
 
 impl AddedChildren {
     fn new(count: usize, dimension: usize) -> Result<Self> {
         Ok(Self {
             buffers: SoaBuffers::try_with_capacity(count, dimension)?,
-            digest: 0,
+            digest: MultisetDigest::ZERO,
         })
     }
 
     fn push(&mut self, child: PartitionKey, code: CodeRef<'_>, dispersion: f64) {
         self.buffers.push(child, code, dispersion);
-        self.digest = self
-            .digest
-            .wrapping_add(child_code_digest_u128(child, code, dispersion));
+        self.digest += child_code_digest(child, code, dispersion);
     }
 
     fn finish(self, dimension: usize) -> InternalBody {

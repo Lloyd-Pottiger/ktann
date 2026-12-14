@@ -12,11 +12,12 @@ use bytes::Bytes;
 use crate::api::{Error, ErrorKind, LogicalIndexId, PartitionKey, Result, TreeId};
 use crate::search::rabitq::{self, LeafCenter, ValidatedRaBitQ};
 use crate::storage::backend::WriteTxn;
+use crate::storage::digest::MultisetDigest;
 use crate::storage::keys::LogicalKey;
 use crate::storage::maintenance_hints;
 use crate::storage::values::{
     ChildEntry, IndexManifest, LeafCounterDelta, PartitionHeader, PartitionState,
-    PartitionTransition, PersistentValue, RecordLocation, ValueCodec, child_entry_digest_u128,
+    PartitionTransition, PersistentValue, RecordLocation, ValueCodec, child_entry_digest,
     expect_child_entry, expect_leaf_center,
 };
 use crate::storage::{LogicalReader, MutationBuilder, WriteLogicalTxn};
@@ -610,15 +611,16 @@ pub async fn relocate_child_entries<T: WriteTxn>(
     let moved_u32 = u32::try_from(moved).map_err(|_| corrupt())?;
     let mut mutations = txn.mutations();
     let mut source_removed = Vec::with_capacity(moved);
-    let mut source_digest_removed = 0_u128;
-    let mut target_deltas: BTreeMap<PartitionKey, (Vec<PartitionKey>, u128)> = BTreeMap::new();
+    let mut source_digest_removed = MultisetDigest::ZERO;
+    let mut target_deltas: BTreeMap<PartitionKey, (Vec<PartitionKey>, MultisetDigest)> =
+        BTreeMap::new();
     for (child, entry, target) in moves {
-        let entry_digest = child_entry_digest_u128(child, entry.model());
+        let entry_digest = child_entry_digest(child, entry.model());
         source_removed.push(child);
-        source_digest_removed = source_digest_removed.wrapping_add(entry_digest);
+        source_digest_removed += entry_digest;
         let (added, digest_added) = target_deltas.entry(target).or_default();
         added.push(child);
-        *digest_added = digest_added.wrapping_add(entry_digest);
+        *digest_added += entry_digest;
         mutations.put(
             LogicalKey::ChildEntry {
                 index,
@@ -637,8 +639,12 @@ pub async fn relocate_child_entries<T: WriteTxn>(
     }
 
     source_removed.sort_unstable();
-    let source_header =
-        source_header.apply_internal_membership_commit(0, moved_u32, 0, source_digest_removed)?;
+    let source_header = source_header.apply_internal_membership_commit(
+        0,
+        moved_u32,
+        MultisetDigest::ZERO,
+        source_digest_removed,
+    )?;
     stage_child_delta(
         &mut mutations,
         index,
@@ -654,7 +660,12 @@ pub async fn relocate_child_entries<T: WriteTxn>(
         let initial = targets.header(target).ok_or_else(corrupt)?;
         added.sort_unstable();
         let added_u32 = u32::try_from(added.len()).map_err(|_| corrupt())?;
-        let updated = initial.apply_internal_membership_commit(added_u32, 0, digest_added, 0)?;
+        let updated = initial.apply_internal_membership_commit(
+            added_u32,
+            0,
+            digest_added,
+            MultisetDigest::ZERO,
+        )?;
         stage_child_delta(
             &mut mutations,
             index,

@@ -17,10 +17,11 @@ use ktann::api::{
 };
 use ktann::runtime::Runtime;
 use ktann::storage::backend::{Backend, ScanLimits, WriteTxn};
+use ktann::storage::digest::MultisetDigest;
 use ktann::storage::keys::{self, LogicalKey, TreeKey};
 use ktann::storage::values::{
     ChildEntry, IndexLifecycle, PartitionCentroid, PartitionHeader, PartitionTransition,
-    PersistentValue, RecordLocation, child_entry_digest_u128,
+    PersistentValue, RecordLocation, child_entry_digest,
 };
 use ktann::storage::{LogicalRange, ReadLogicalTxn, WriteLogicalTxn};
 use tokio_util::sync::CancellationToken;
@@ -461,11 +462,8 @@ async fn a_draining_root_split_stays_searchable_with_exact_membership() {
     };
     let root_digest = [(pk(1), 0.0_f32), (pk(2), 1.0), (pk(3), 2.0)]
         .into_iter()
-        .fold(0_u128, |acc, (child, c)| {
-            acc.wrapping_add(child_entry_digest_u128(
-                child,
-                &PartitionCentroid::new(&[c]).expect("centroid"),
-            ))
+        .fold(MultisetDigest::ZERO, |acc, (child, c)| {
+            acc + child_entry_digest(child, &PartitionCentroid::new(&[c]).expect("centroid"))
         })
         .to_be_bytes();
     let writes = [
@@ -846,11 +844,8 @@ async fn a_duplicate_record_id_across_partitions_fails_closed() {
     };
     let root_digest = [(pk(1), 0.0_f32), (pk(2), 1.0), (pk(3), 2.0)]
         .into_iter()
-        .fold(0_u128, |acc, (child, c)| {
-            acc.wrapping_add(child_entry_digest_u128(
-                child,
-                &PartitionCentroid::new(&[c]).expect("centroid"),
-            ))
+        .fold(MultisetDigest::ZERO, |acc, (child, c)| {
+            acc + child_entry_digest(child, &PartitionCentroid::new(&[c]).expect("centroid"))
         })
         .to_be_bytes();
     let writes = [
@@ -2076,11 +2071,8 @@ async fn split_transition_leaves_serve_reranking_from_the_record_cache() {
         .expect("tree manifest");
     let root_digest = [(pk(1), 0.0_f32), (pk(2), 1.0), (pk(3), 2.0)]
         .into_iter()
-        .fold(0_u128, |acc, (child, c)| {
-            acc.wrapping_add(child_entry_digest_u128(
-                child,
-                &PartitionCentroid::new(&[c]).expect("centroid"),
-            ))
+        .fold(MultisetDigest::ZERO, |acc, (child, c)| {
+            acc + child_entry_digest(child, &PartitionCentroid::new(&[c]).expect("centroid"))
         })
         .to_be_bytes();
     for (entry_key, value) in crate::support::builders::header_entries(

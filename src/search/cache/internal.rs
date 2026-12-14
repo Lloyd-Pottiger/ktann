@@ -8,11 +8,11 @@ use bytes::Bytes;
 
 use crate::api::{Error, ErrorKind, PartitionKey, Result};
 use crate::search::rabitq::CodeRef;
+use crate::storage::digest::MultisetDigest;
 #[cfg(test)]
 use crate::storage::values::ChildEntry;
 use crate::storage::values::{
-    CHILD_DELTA_WINDOW, PartitionHeader, ValueCodec, child_code_digest_u128,
-    child_entry_digest_from_raw,
+    CHILD_DELTA_WINDOW, PartitionHeader, ValueCodec, child_code_digest, child_entry_digest_from_raw,
 };
 
 use super::leaf::LeafBody;
@@ -110,7 +110,7 @@ impl InternalBody {
     ) -> Result<Self> {
         check()?;
         let mut buffers = SoaBuffers::try_with_capacity(entries.len(), dimension)?;
-        let mut digest = 0_u128;
+        let mut digest = MultisetDigest::ZERO;
         for (index, (child, entry)) in entries.iter().enumerate() {
             let model = entry.model();
             if index % 64 == 0 {
@@ -122,7 +122,7 @@ impl InternalBody {
                 return Err(Error::invalid_argument());
             }
             let code = model.code().code_ref();
-            digest = digest.wrapping_add(child_code_digest_u128(*child, code, model.dispersion()));
+            digest += child_code_digest(*child, code, model.dispersion());
             buffers.push(*child, code, model.dispersion());
         }
         Ok(buffers.finish(dimension, digest.to_be_bytes()))
@@ -191,8 +191,8 @@ impl InternalBody {
             .and_then(|n| n.checked_add(added.len()))
             .ok_or_else(|| Error::new(ErrorKind::Corruption))?;
         let mut out = SoaBuffers::try_with_capacity(out_len, dimension)?;
-        let mut digest =
-            u128::from_be_bytes(live_digest).wrapping_add(u128::from_be_bytes(added.child_digest));
+        let mut digest = MultisetDigest::from_be_bytes(live_digest)
+            + MultisetDigest::from_be_bytes(added.child_digest);
         let mut removed = removed.iter().copied().peekable();
         let add_keys = added.keys();
         let mut ai = 0_usize;
@@ -205,7 +205,7 @@ impl InternalBody {
                 return Err(Error::new(ErrorKind::Corruption));
             }
             if removed.next_if_eq(&key).is_some() {
-                digest = digest.wrapping_sub(child_code_digest_u128(key, code, dispersion));
+                digest -= child_code_digest(key, code, dispersion);
             } else {
                 out.push(key, code, dispersion);
             }
@@ -372,7 +372,7 @@ fn push_lazy_dispersion(dispersions: &mut Vec<f64>, index: usize, dispersion: f6
 pub(crate) struct InternalBodyBuilder {
     dimension: usize,
     buffers: SoaBuffers,
-    digest_sum: u128,
+    digest_sum: MultisetDigest,
 }
 
 impl InternalBodyBuilder {
@@ -386,7 +386,7 @@ impl InternalBodyBuilder {
                 code_norms: Vec::with_capacity(initial_items),
                 dispersions: Vec::new(),
             },
-            digest_sum: 0,
+            digest_sum: MultisetDigest::ZERO,
         }
     }
 
@@ -408,9 +408,7 @@ impl InternalBodyBuilder {
             }
             let (scale, code_norm, dispersion) =
                 codec.decode_child_entry_into(&raw_value, &mut buffers.codes)?;
-            self.digest_sum = self
-                .digest_sum
-                .wrapping_add(child_entry_digest_from_raw(child, &raw_value));
+            self.digest_sum += child_entry_digest_from_raw(child, &raw_value);
             push_lazy_dispersion(&mut buffers.dispersions, buffers.keys.len(), dispersion);
             buffers.keys.push(child);
             buffers.scales.push(scale);
