@@ -749,3 +749,33 @@ fn assert_kind<T>(result: crate::api::Result<T>, expected: ErrorKind) {
         Err(error) => assert_eq!(error.kind(), expected),
     }
 }
+
+/// The vectorized admission mask keeps exactly the lanes the scalar
+/// certification test admits, including unscreenable `(-inf, +inf)` lanes
+/// and both bounds tied with the threshold.
+#[test]
+fn admission_mask_matches_the_scalar_certification_test() {
+    let threshold = 1.0;
+    let lanes = [
+        (0.5, 2.0),
+        (1.0, 1.0),
+        (1.5, 2.0),
+        (1.5, 0.5),
+        (f64::NEG_INFINITY, f64::INFINITY),
+        (2.0, 3.0),
+    ];
+    let mut bounds = BlockBounds::default();
+    for lane in 0..BLOCK {
+        let (optimistic, pessimistic) = lanes[lane % lanes.len()];
+        bounds.optimistic[lane] = optimistic;
+        bounds.pessimistic[lane] = pessimistic;
+    }
+    for threshold in [threshold, f64::INFINITY, f64::NEG_INFINITY] {
+        let expected = (0..BLOCK)
+            .filter(|&lane| {
+                bounds.optimistic[lane] <= threshold || bounds.pessimistic[lane] < threshold
+            })
+            .fold(0_u32, |mask, lane| mask | (1 << lane));
+        assert_eq!(bounds.admission_mask(threshold), expected);
+    }
+}

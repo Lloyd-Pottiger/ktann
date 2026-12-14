@@ -311,14 +311,11 @@ impl GlobalCandidatePool {
             // The threshold only decreases, so testing against its value at
             // the block start skips exactly such entries; the others are
             // admitted in entry order.
-            let threshold = self.threshold;
+            mask &= bounds.admission_mask(self.threshold);
             while mask != 0 {
                 let lane = mask.trailing_zeros() as usize;
                 mask &= mask - 1;
-                let screened_out = bounds.optimistic[lane] > threshold;
-                if !screened_out || bounds.pessimistic[lane] < threshold {
-                    self.admit(leaf.record_id(first + lane), bounds.lane(lane), leaf_ref);
-                }
+                self.admit(leaf.record_id(first + lane), bounds.lane(lane), leaf_ref);
             }
             if uncharged >= COOP_QUANTUM_BLOCKS * block_work {
                 coop.consume(uncharged, check).await?;
