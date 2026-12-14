@@ -343,11 +343,13 @@ impl<B: Backend> RuntimeInner<B> {
 
     /// Schedules a coalesced hint confirmation scan for recently marked Leaf
     /// Counter hints.
-    pub(crate) fn request_hint_confirmation(&self, index: LogicalIndexId) {
+    pub(crate) fn request_hint_confirmation(&self, manifest: &Arc<IndexManifest>) {
         let Some(maint) = &self.fixups else {
             return;
         };
-        if self.is_accepting() && lock(&maint.control).request_confirmation(index, Instant::now()) {
+        if self.is_accepting()
+            && lock(&maint.control).request_confirmation_for(manifest, Instant::now())
+        {
             maint.scanner_notify.notify_one();
         }
     }

@@ -467,9 +467,7 @@ impl<B: Backend> Index<B> {
                 .inner
                 .offer_fixups(&self.manifest, report.maintenance);
         }
-        self.runtime
-            .inner
-            .request_hint_confirmation(self.manifest.logical_index_id());
+        self.runtime.inner.request_hint_confirmation(&self.manifest);
         Ok(report.outcomes)
     }
 

@@ -22,12 +22,16 @@ Storage follows one rule: structure is protected, aggregates are commutative.
   cache epoch live in a separate `LeafCounter` updated by one 128-bit
   little-endian add per batch. Every membership change advances the epoch, so
   an unchanged epoch still proves unchanged membership.
-- Foreground writes protect what their outcome depends on: record existence
-  and the target leaf's structural `Header`. Every transition that stops a leaf
+- Foreground writes protect what their outcome depends on: the record's
+  `RecordLocation`, which every record mutation writes or deletes and every
+  drain batch protects and rewrites, and the target leaf's structural
+  `Header`. The protected location names the source leaf, so a source is
+  never read. Every transition that stops a leaf
   accepting writes rewrites or clears that `Header`; an ancestor split or merge
   that moves the leaf's incoming edge leaves the leaf reachable and does not
   abort the write. Two writers to one leaf conflict only on the same Record ID.
-- Exposure, `begin_merge`, and drain batches protect only structure. Atomic
+- Exposure and `begin_merge` protect only structure; drain batches also
+  protect the `LeafEntry` and `RecordLocation` of each record they move. Atomic
   split and merge, which move a snapshot's exact entries, and completion,
   which needs an exact zero, additionally protect the source's counter.
 - Because writers do not protect exact counts, concurrent writers can jointly push

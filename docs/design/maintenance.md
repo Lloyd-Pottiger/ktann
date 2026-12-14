@@ -25,22 +25,22 @@ Foreground writes execute along a single atomic pipeline across
    Key with a warm root hint (or zero-Tree-Key default
    `(TreeId(1), PartitionKey(1))`), its hinted root `[Header, LeafCounter]`
    view; for cold keyed Tree Keys, and for every Tree Key of a multi-tree
-   batch, their `TreeManifest` keys; plus `Insert`
-   `VectorRecord` keys and `Upsert`/`Delete` `[VectorRecord, RecordLocation]`
-   keys up to one read chunk. The persisted
+   batch, their `TreeManifest` keys; plus every item's `RecordLocation` key
+   up to one read chunk. The persisted
    `Active` `IndexManifest` is always validated via `memcmp` and
    update-protected first before seeding the remaining prefetched keys into
    `WriteLogicalTxn`'s read cache (unprotected until the checked paths below
    protect what their outcome depends on).
-3. **Hoisted Record/Location checks**: For batches containing upserts or
-   deletes, `hoist_record_locations` serves the prefetched `[VectorRecord,
-   RecordLocation]` pairs from the transaction-local read cache and establishes
-   update protection locally (pure insert batches serve prefetched
-   `VectorRecord` existence checks directly from `read_cache`, folding only
-   overflow keys beyond one chunk into the post-descent batch). Deletes follow
-   exact stored `RecordLocation` (`(TreeId, leaf)`) without routing; upserts
-   route via the new Tree Key (and treat a Tree ID or leaf change as an atomic
-   move).
+3. **Record Location as the per-record authority**: `RecordLocation(id)` is
+   the only per-record key a mutation reads, served from the RTT-1 cache and
+   update-protected when the item applies. An insert fails with
+   `RecordAlreadyExists` when it is present; an upsert of an absent ID
+   inserts; a delete of an absent ID writes nothing. Deletes follow the exact
+   stored `(TreeId, leaf)` without routing; upserts route via the new Tree Key
+   (and treat a Tree ID or leaf change as an atomic move). The Vector Record,
+   Opaque Payload, and source Leaf Entry are overwritten or deleted without
+   being read, and a source leaf's `Header` and `LeafCounter` are never read
+   (see step 5 for why this is serializable).
 4. **Grouped tree descent (`descend_grouped_with_beam`)**: For inserts and
    upserts, group vectors by distinct Tree Key so each steady-state tree with a
    warm root hint `(TreeId, root_hint)` (or zero-Tree-Key default
@@ -98,26 +98,34 @@ Foreground writes execute along a single atomic pipeline across
      peer, because filling a childless peer is how its level recovers.
 5. **Read-set protection & `LeafAccumulator` commit**: One plain snapshot
    round trip warms any remaining uncached route validation keys
-   (`Header(target)`) and membership reads (`VectorRecord`, `LeafEntry`, target
-   `LeafCounter` and uncached `LeafCenter`, source `Header` and `LeafCounter`).
+   (`Header(target)`) and membership reads (target `LeafCounter` and uncached
+   `LeafCenter`, and any `RecordLocation` beyond the RTT-1 chunk).
    Target `LeafCenter`s are looked up first in `PartitionCache`'s bounded
    immutable center cache (which also checks resident `LeafBody`s), skipping
-   `LogicalKey::LeafCenter` on hits; warm inserts and new-ID upserts with
-   prefetched `Record`s and cached `LeafCenter`s therefore issue zero backend
-   reads in this phase (2 RTTs total on 1-level trees, 3 RTTs on 2-level trees).
+   `LogicalKey::LeafCenter` on hits; warm inserts and upserts with cached
+   `LeafCenter`s therefore issue zero backend reads in this phase (2 RTTs
+   total on 1-level trees, 3 RTTs on 2-level trees), and a delete batch takes
+   RTT 1 plus its commit.
    Newly decoded `LeafCenter`s are installed into `PartitionCache` only after
    the write transaction definitely commits, so uncommitted lazy tree creations
    never leak into the cache. The attempt then protects exactly the keys its
-   outcome depends on: Record, Location, and Leaf Entry existence, and each
+   outcome depends on: each item's `RecordLocation`, and each
    target's structural `Header`
    (every transition that stops a leaf accepting writes or retires it rewrites
    or clears that `Header`, so a concurrent split, merge, or retirement aborts
    it). The target's
    incoming `ChildEntry` and its `LeafCenter` are not protected: an ancestor
    split or merge moves the edge without touching the leaf, which stays
-   reachable, and the center is immutable until retirement. A source leaf's
-   `Header` is not protected, because its exact `LeafEntry` and
-   `RecordLocation` are.
+   reachable, and the center is immutable until retirement. Every mutation
+   writes or deletes `RecordLocation(id)`, even when it is unchanged, and
+   every maintenance transaction that moves a record either protects and
+   rewrites it (split and merge drain batches) or protects the source
+   `LeafCounter` that every membership change adds to (atomic split and
+   merge, and completion's zero-count proof). Any two transactions that
+   change one record therefore conflict, so the protected location still
+   names the record's Leaf Entry at commit and the source needs no read. A
+   cross-projection mismatch the write does not read — such as a missing
+   source `LeafEntry` — is left to `Index::verify` (ADR 0019).
    `LeafAccumulator` coalesces all batch changes per touched leaf (staging
    pre-encoded `VectorRecord`, `OpaquePayload`, and `LeafEntry` bytes alongside
    `RecordLocation` and one commutative `LeafCounter` add with its
@@ -130,11 +138,14 @@ Foreground writes execute along a single atomic pipeline across
    `RetryableAbort` or `NoReadyMergeTarget` discards all routes and replays the
    complete attempt from a fresh snapshot under one shared `RetryPolicy`
    (`ContentionExhausted` on exhaustion); `CommitOutcomeUnknown` returns
-   immediately without retry. After commit, leaves whose snapshot view plus
-   the batch's own delta crossed the actionable boundary (`false -> true`) or
-   a periodic oversize multiple (`entry_count / max > initial / max`) are
-   offered best-effort to the Runtime's `FixupQueue`; the hint marks cover
-   crossings that concurrent writers made without observing them.
+   immediately without retry. After commit, target leaves whose snapshot view
+   plus the batch's own delta crossed the actionable boundary
+   (`false -> true`) or a periodic oversize multiple
+   (`entry_count / max > initial / max`) are offered best-effort to the
+   Runtime's `FixupQueue`; the hint marks cover crossings that concurrent
+   writers made without observing them and every source leaf, which the
+   write never read. Every committed mutation requests a hint confirmation
+   scan, so an undersized source starts its merge about one second later.
 
 ## 2. Tree shape
 
@@ -350,7 +361,11 @@ concurrently deleted entries; any remaining inconsistency is `Corruption`):
 ### 4.3 Complete
 
 Exact source count `0`, read with the source's `LeafCounter` protected for a
-leaf, is the sole proof that draining is complete; no entry rescan runs.
+leaf, is the proof that draining is complete; no entry rescan runs. The same
+round trip probes one item of the source's Leaf Entry range, and a zero count
+with an entry still present fails closed as `Corruption` instead of
+range-clearing it (a count drifted by pre-existing corruption, ADR 0019); the
+probe needs no protection because a draining source gains no entries.
 Because exposed root splits already installed the new level `L + 1` root and
 demoted the former root into a non-root child, every split completion runs the
 exact same non-root path: it promotes both targets to `Ready` (protecting and
@@ -460,10 +475,13 @@ falling back to a stop-on-first-`Ready` peer scan only when all top-`K`
 candidates are non-`Ready`, and moves entries atomically using the raw zero-`VectorRecord`
 relocation path. If no `Ready` target exists, the searchable `Merging` source
 remains and reports `FixupExecution::Stalled`; it never creates a target or
-reverts to `Ready`. `begin_merge` and drain batches protect only the
-source's structural `Header`, so concurrent deletes from a `Merging` source
-never conflict with them. Once the exact count (read with the source's
-`LeafCounter` protected for a leaf) hits `0`, completion resolves and validates
+reverts to `Ready`. `begin_merge` protects only the source's structural
+`Header`, so a concurrent delete from the source does not conflict with it;
+a drain batch additionally protects each `LeafEntry` and `RecordLocation` it
+moves, so it conflicts only with a concurrent delete or move-out of one of
+those records, and its retry skips the vanished entry. Once the exact count (read with the source's
+`LeafCounter` protected for a leaf) hits `0` and the same one-item Leaf Entry
+probe as split completion finds no entry, completion resolves and validates
 the incoming edge via `resolve_and_lock_parent` and removes the source prefix
 atomically via transactional `clear_range` without changing target state.
 
@@ -477,13 +495,14 @@ before takeover; same-process work and retries continue without delay.
 
 Conflicts come only from protected keys ([Storage](storage.md#1-backend-contract)).
 Structure is protected; aggregates change commutatively. Two foreground writes
-therefore conflict only on the same Record ID, and
-a foreground write conflicts with maintenance only on an entry a drain moves, a
-topology transition of a leaf it targets, or the
+therefore conflict only on the same Record ID's `RecordLocation`, and
+a foreground write conflicts with maintenance only on the `RecordLocation` of
+a record a drain moves, a topology transition of a leaf it targets, or the
 `LeafCounter` that an atomic split or merge, or a completion's zero-count
-proof, protects. Exposure, `begin_merge`, and drain batches protect only
-structure, so a continuously written leaf still starts and finishes its split
-or merge.
+proof, protects. Exposure and `begin_merge` protect only structure, and a
+drain batch protects only structure plus the `LeafEntry` and `RecordLocation`
+of each record it moves, so a continuously written leaf still starts and
+finishes its split or merge.
 
 All transitions update hash-sharded `MaintenanceHint` keys atomically in the
 same transaction (`split_or_expose`, `merge_or_begin`,

@@ -833,3 +833,139 @@ pub async fn put_entries<T: WriteTxn>(
         put_seed(txn, key, value).await;
     }
 }
+
+/// A foreground write staged in an open transaction by [`stage_foreground_write`].
+#[derive(Clone, Copy, Debug)]
+pub enum StagedWrite {
+    /// Deletes the record.
+    Delete,
+    /// Upserts the record into the root leaf of another tree (bucket 2),
+    /// removing it from its current leaf.
+    MoveToBucket2,
+}
+
+/// Stages one foreground write of `id` (vector `x`) through the membership
+/// API in a new transaction and returns it uncommitted with its deferred
+/// writes applied. A bucket-2 upsert lazily creates that tree first, through
+/// a committed insert of `rid(200)` the caller's bucket-1 model ignores.
+pub async fn stage_foreground_write<'b>(
+    index: &Index<MemoryBackend>,
+    backend: &'b MemoryBackend,
+    manifest: &'b IndexManifest,
+    id: &Bytes,
+    x: f32,
+    write: StagedWrite,
+) -> WriteLogicalTxn<'b, <MemoryBackend as Backend>::WriteTxn<'b>> {
+    use ktann::storage::membership::{self, LeafAccumulator, PreparedWrite, WriteSinks};
+    use ktann::storage::values::{ValueCodec, VectorRecord};
+
+    let bucket2 = super::builders::tree_key(2);
+    let target = match write {
+        StagedWrite::Delete => None,
+        StagedWrite::MoveToBucket2 => {
+            if super::builders::try_tree_id_of(backend, manifest, &bucket2)
+                .await
+                .is_none()
+            {
+                index
+                    .insert(record(&[b'r', 200], 1_000.0, 2))
+                    .await
+                    .expect("create bucket 2");
+            }
+            let tree = tree_id_of(backend, manifest, &bucket2).await;
+            Some(RecordLocation::new(
+                tree,
+                root_of(backend, manifest, &bucket2).await,
+            ))
+        }
+    };
+    let mut txn = super::builders::write_txn(backend, manifest).await;
+    let mut deferred = txn.mutations();
+    let mut leaves = LeafAccumulator::new();
+    let mut sinks = WriteSinks {
+        deferred: &mut deferred,
+        leaves: &mut leaves,
+    };
+    match target {
+        None => {
+            membership::delete_record(&mut txn, &mut sinks, id)
+                .await
+                .expect("stage delete")
+                .expect("record exists");
+        }
+        Some(target) => {
+            let score = Value::I64(i64::from(x.to_bits()));
+            let entry = topology::leaf_entry_for(
+                &mut txn,
+                target.tree_id(),
+                target.leaf(),
+                vec![score.clone()],
+                &[x],
+            )
+            .await
+            .expect("target entry");
+            let codec = ValueCodec::for_index(manifest);
+            let encode = |value| Bytes::from(codec.encode(&value).expect("encode"));
+            let encoded_record = encode(PersistentValue::VectorRecord(VectorRecord::new(
+                vec![x],
+                vec![Value::I64(2), score],
+            )));
+            let encoded_entry = encode(PersistentValue::LeafEntry(entry));
+            let replaced = membership::upsert_prepared_record(
+                &mut txn,
+                &mut sinks,
+                PreparedWrite {
+                    id,
+                    encoded_record: &encoded_record,
+                    encoded_payload: None,
+                    encoded_entry: &encoded_entry,
+                },
+                target,
+            )
+            .await
+            .expect("stage upsert");
+            assert!(replaced, "the staged upsert replaces an existing record");
+        }
+    }
+    leaves
+        .flush_actionable(&txn, &mut deferred)
+        .expect("flush leaves");
+    txn.apply(deferred).await.expect("apply deferred");
+    txn
+}
+
+/// Deliberately corrupts the index: plants a Vector Record and Record Location
+/// for `id` at `location` with no Leaf Entry and no count, as an out-of-band
+/// write or lost entry would leave them. A later foreground delete of `id`
+/// follows that location blind and under-counts the leaf by one.
+pub async fn plant_orphan_record(
+    backend: &MemoryBackend,
+    manifest: &IndexManifest,
+    id: &Bytes,
+    location: RecordLocation,
+) {
+    let index = manifest.logical_index_id();
+    let mut txn = super::builders::write_txn(backend, manifest).await;
+    txn.put(
+        LogicalKey::Record {
+            index,
+            id: id.clone(),
+        },
+        PersistentValue::VectorRecord(ktann::storage::values::VectorRecord::new(
+            vec![0.5],
+            vec![Value::I64(1), Value::I64(0)],
+        )),
+    )
+    .await
+    .expect("plant record");
+    txn.put(
+        LogicalKey::Location {
+            index,
+            id: id.clone(),
+        },
+        PersistentValue::RecordLocation(location),
+    )
+    .await
+    .expect("plant location");
+    txn.commit().await.expect("commit orphan");
+}

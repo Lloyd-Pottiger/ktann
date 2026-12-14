@@ -191,22 +191,20 @@ async fn mixed_batch_reports_earliest_item_error_in_input_order() {
         .await
         .expect("insert 2");
 
-    // Remove rid(2)'s RecordLocation to create an orphan VectorRecord so an
-    // Upsert on rid(2) fails closed with Corruption during location decoding.
-    let raw = backend.begin_write().await.expect("begin write");
-    let mut txn = WriteLogicalTxn::for_index(
-        raw,
-        &manifest,
-        backend.hard_limits(),
-        backend.admission_budget(),
-    );
-    txn.delete(LogicalKey::Location {
-        index: manifest.logical_index_id(),
-        id: rid(2),
-    })
+    // Overwrite rid(2)'s Record Location with malformed bytes so an Upsert on
+    // rid(2) fails closed with Corruption during location decoding.
+    let location = ktann::storage::keys::location_key(manifest.logical_index_id(), &rid(2))
+        .expect("location key");
+    let mut raw = backend.begin_write().await.expect("begin write");
+    ktann::storage::backend::WriteTxn::put(
+        &mut raw,
+        Bytes::from(location),
+        Bytes::from_static(b"malformed"),
+    )
     .await
-    .expect("delete location");
-    txn.commit().await.expect("commit orphan");
+    .expect("corrupt location");
+    use ktann::storage::backend::WriteTxn as _;
+    raw.commit().await.expect("commit corruption");
 
     // Position 0 (duplicate Insert) must report before position 1 (corrupt Upsert).
     let insert_first = index
@@ -962,13 +960,12 @@ async fn batched_upserts_read_locations_in_one_call() {
         vec![MutationOutcome::Upserted { replaced: true }; N]
     );
 
-    // RTT 1 coalesces Manifest validation, every hoisted Record and Location
-    // pair, and the hinted leaf-root view into one batch_get (-2 RTTs); RTT 2
-    // warms the remaining LeafEntry and LeafCenter keys so membership updates
-    // execute from the transaction-local cache.
+    // RTT 1 coalesces Manifest validation, every Record Location, and the
+    // hinted leaf-root view into one batch_get; replacements read nothing
+    // else (the cached root center encodes every entry).
     let counts = backend.operation_counts();
     assert_eq!(counts.get, 0, "point reads: {counts:?}");
-    assert_eq!(counts.batch_get, 2, "batched reads: {counts:?}");
+    assert_eq!(counts.batch_get, 1, "batched reads: {counts:?}");
 
     for i in 0..N as u8 {
         let stored = index
@@ -1021,24 +1018,115 @@ async fn batched_deletes_read_membership_in_bounded_calls() {
     );
 
     let counts = backend.operation_counts();
-    // RTT 1 coalesces Manifest validation with every hoisted Record/Location
-    // pair (-1 RTT), and RTT 2 warms the Leaf Entries and leaf views of the
-    // records that exist (the absent Record ID contributes no leaf key); the
-    // per-item delete checks are then cache hits.
-    assert_eq!(counts.batch_get, 2, "batched reads: {counts:?}");
+    // RTT 1 coalesces Manifest validation with every Record Location; each
+    // delete follows its cached location without reading anything else.
+    assert_eq!(counts.batch_get, 1, "batched reads: {counts:?}");
     assert_eq!(counts.get, 0, "point reads: {counts:?}");
     for i in 0..N as u8 {
         assert_record_absent(&index, &rid(i)).await;
     }
 }
 
-/// Upsert and delete decode failures retain the original batch position.
+/// Upserts and deletes read no per-record key but the Record Location: no
+/// Vector Record, Leaf Entry, or source leaf `Header`/`LeafCounter`. On a warm
+/// 1-level tree each takes one read round trip plus its commit, and deleting
+/// an absent Record ID writes nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn upserts_and_deletes_read_only_record_locations() {
+    use ktann::storage::keys;
+
+    let backend = backend(TestConfig::default());
+    let runtime = Runtime::new(backend.clone(), crate::support::manual_maintenance_config())
+        .expect("runtime is valid");
+    let index = runtime
+        .create_index("location-only", config_1d())
+        .await
+        .expect("create index");
+    for (id, x, bucket) in [(b"a", 1.0, 1), (b"b", 2.0, 1), (b"c", 3.0, 2)] {
+        index
+            .insert(record_1d(id, x, bucket))
+            .await
+            .expect("seed insert");
+    }
+
+    // Each step: one operation, its expected outcome, and its read RTTs.
+    let steps: [(Mutation, MutationOutcome); 5] = [
+        (
+            Mutation::Upsert(record_1d(b"a", 1.5, 1)),
+            MutationOutcome::Upserted { replaced: true },
+        ),
+        (
+            Mutation::Upsert(record_1d(b"b", 2.5, 2)),
+            MutationOutcome::Upserted { replaced: true },
+        ),
+        (
+            Mutation::Insert(record_1d(b"a", 9.0, 1)),
+            MutationOutcome::Inserted,
+        ),
+        (
+            Mutation::Delete(Bytes::from_static(b"a")),
+            MutationOutcome::Deleted { existed: true },
+        ),
+        (
+            Mutation::Delete(Bytes::from_static(b"absent")),
+            MutationOutcome::Deleted { existed: false },
+        ),
+    ];
+    for (step, (mutation, expected)) in steps.into_iter().enumerate() {
+        backend.reset_operation_counts();
+        backend.record_point_reads();
+        let outcome = index.batch_mutate(vec![mutation]).await;
+        let reads = backend.take_point_reads();
+        let counts = backend.operation_counts();
+        if step == 2 {
+            // A duplicate insert fails from the Record Location alone.
+            assert_eq!(
+                outcome.expect_err("duplicate").kind(),
+                ErrorKind::RecordAlreadyExists
+            );
+        } else {
+            assert_eq!(outcome.expect("mutation"), vec![expected], "step {step}");
+        }
+        assert_eq!(counts.get, 0, "step {step}: {counts:?}");
+        assert_eq!(counts.batch_get, 1, "step {step}: {counts:?}");
+        if step == 4 {
+            assert_eq!(counts.batch_mutate, 0, "absent delete writes nothing");
+        }
+        for key in reads {
+            let decoded = keys::decode_key(&[DataType::I64], &key).expect("logical key");
+            assert!(
+                !matches!(
+                    decoded,
+                    LogicalKey::Record { .. }
+                        | LogicalKey::Payload { .. }
+                        | LogicalKey::LeafEntry { .. }
+                ),
+                "step {step} read a record-group or entry key: {decoded:?}"
+            );
+            // Only a target's view (the warm root, prefetched in RTT 1) may be
+            // read; deletes read no partition key at all.
+            if matches!(step, 3 | 4) {
+                assert!(
+                    matches!(
+                        decoded,
+                        LogicalKey::Manifest(_) | LogicalKey::Location { .. }
+                    ),
+                    "step {step} read {decoded:?}"
+                );
+            }
+        }
+    }
+    runtime.shutdown().await.expect("shutdown");
+}
+
+/// A malformed Record Location — the only per-record key a mutation reads —
+/// fails insert, upsert, and delete closed at the original batch position.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn batch_membership_corruption_keeps_input_position_and_rolls_back() {
     use ktann::storage::backend::WriteTxn;
     use ktann::storage::keys;
 
-    for (delete, corrupt_location) in [(false, false), (false, true), (true, false), (true, true)] {
+    for op in 0..3 {
         let backend = backend(TestConfig::default());
         let runtime = Runtime::new(backend.clone(), crate::support::manual_maintenance_config())
             .expect("runtime");
@@ -1053,36 +1141,34 @@ async fn batch_membership_corruption_keeps_input_position_and_rolls_back() {
             ])
             .await
             .expect("seed records");
-        let key = if corrupt_location {
-            keys::location_key(index.logical_index_id(), &rid(2))
-        } else {
-            keys::record_key(index.logical_index_id(), &rid(2))
-        }
-        .expect("key");
+        let key = keys::location_key(index.logical_index_id(), &rid(2)).expect("key");
         let mut raw = backend.begin_write().await.expect("transaction");
         raw.put(Bytes::from(key), Bytes::from_static(b"malformed"))
             .await
             .expect("corrupt value");
         raw.commit().await.expect("commit corruption");
 
+        let (second, third) = match op {
+            0 => (
+                Mutation::Upsert(record(&rid(1), 4.0, 1)),
+                Mutation::Insert(record(&rid(2), 5.0, 1)),
+            ),
+            1 => (
+                Mutation::Upsert(record(&rid(1), 4.0, 1)),
+                Mutation::Upsert(record(&rid(2), 5.0, 1)),
+            ),
+            _ => (Mutation::Delete(rid(1)), Mutation::Delete(rid(2))),
+        };
         let error = index
             .batch_mutate(vec![
                 Mutation::Insert(record(&rid(3), 3.0, 1)),
-                if delete {
-                    Mutation::Delete(rid(1))
-                } else {
-                    Mutation::Upsert(record(&rid(1), 4.0, 1))
-                },
-                if delete {
-                    Mutation::Delete(rid(2))
-                } else {
-                    Mutation::Upsert(record(&rid(2), 5.0, 1))
-                },
+                second,
+                third,
             ])
             .await
             .expect_err("batch must fail closed");
-        assert_eq!(error.kind(), ErrorKind::Corruption);
-        assert_eq!(error.position(), Some(2));
+        assert_eq!(error.kind(), ErrorKind::Corruption, "op {op}");
+        assert_eq!(error.position(), Some(2), "op {op}");
         assert_record_absent(&index, &rid(3)).await;
         let existing = index
             .get(rid(1), GetOptions::default())

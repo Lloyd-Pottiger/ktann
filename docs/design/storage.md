@@ -156,7 +156,7 @@ without a second escaping pass.
 | `0x00 / 0x01` `IndexNameDirectory` | — | `[name: UTF-8]` | Maps Index Name to current `LogicalIndexId` |
 | `0x01 / 0x00` `Manifest` | — | `—` | Authoritative `IndexManifest` |
 | `0x01 / 0x01` `RecordGroup` | `0x00` `Record` | `[escaped_id][0x00]` | Source `VectorRecord` |
-| `0x01 / 0x01` `RecordGroup` | `0x01` `Location` | `[escaped_id][0x01]` | Authoritative `RecordLocation` (adjacent to `Record`) |
+| `0x01 / 0x01` `RecordGroup` | `0x01` `Location` | `[escaped_id][0x01]` | Authoritative `RecordLocation` (adjacent to `Record`); the record's only hot-path read and conflict anchor: every record mutation protects it and writes or deletes it ([Maintenance](maintenance.md#1-foreground-mutation-protocol)) |
 | `0x01 / 0x01` `RecordGroup` | `0x02` `Payload` | `[escaped_id][0x02]` | Optional `OpaquePayload` |
 | `0x01 / 0x02` `LeafCounter` | — | `[tree_id: u64 BE][pk: u64 BE]` | Level-1 exact entry count and cache epoch, updated by commutative adds; a dense family outside partition bodies so per-leaf search reads stay block-cache resident even when adds leave operands across LSM levels |
 | `0x01 / 0x03` `TreeManifest` | — | `[tree_key]` | Per-tree ordered directory entry mapping canonical `TreeKey` to immutable `TreeId` and authoritative root `PartitionKey` |

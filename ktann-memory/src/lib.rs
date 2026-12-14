@@ -284,13 +284,19 @@ impl MemoryReadTxn {
 impl ReadOps for MemoryReadTxn {
     async fn get(&mut self, key: Bytes) -> Result<Option<Bytes>> {
         #[cfg(feature = "test-support")]
-        self.lease.0.count(|c| c.get += 1);
+        {
+            self.lease.0.count(|c| c.get += 1);
+            self.lease.0.log_point_reads(std::slice::from_ref(&key));
+        }
         self.lookup(&key)
     }
 
     async fn batch_get(&mut self, keys: Vec<Bytes>) -> Result<Vec<Option<Bytes>>> {
         #[cfg(feature = "test-support")]
-        self.lease.0.count(|c| c.batch_get += 1);
+        {
+            self.lease.0.count(|c| c.batch_get += 1);
+            self.lease.0.log_point_reads(&keys);
+        }
         self.lookup_batch(&keys)
     }
 
@@ -332,6 +338,7 @@ impl ReadOps for MemoryReadTxn {
                 c.batch_get_and_scan += 1;
                 c.batch_scan_ranges += ranges.len();
             });
+            self.lease.0.log_point_reads(&keys);
             self.lease.0.check_batch(ranges.len())?;
         }
         limits.validate()?;

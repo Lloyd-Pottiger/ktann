@@ -26,10 +26,11 @@ use crate::support::builders::{
     LeafMove, create_committed_tree, pk, read_txn, tid, tree_id_of, tree_key, write_txn,
 };
 use crate::support::topology_probe::{
-    TreeKeys, all_partitions, assert_exact_membership, assert_fault_kind, assert_searchable,
-    backend, config, drive_split_to_completion, edge_of, header_of, hint_of, leaf_center_of,
-    leaf_entry_of, location_of, make_runtime, put_entries, reachable_leaves, record, retry, rid,
-    root_of, scan_child_entries, scan_leaf_entries, seed_records, stage_drained_branch, state_of,
+    StagedWrite, TreeKeys, all_partitions, assert_exact_membership, assert_fault_kind,
+    assert_searchable, backend, config, drive_split_to_completion, edge_of, header_of, hint_of,
+    leaf_center_of, leaf_entry_of, location_of, make_runtime, plant_orphan_record, put_entries,
+    reachable_leaves, record, retry, rid, root_of, scan_child_entries, scan_leaf_entries,
+    seed_records, stage_drained_branch, stage_foreground_write, state_of,
 };
 use crate::support::{CommitFault, MemoryBackend, read_manifest};
 
@@ -2784,4 +2785,195 @@ async fn worker_hot_leaf_split_drain_reuses_trained_routings_and_invalidates_on_
         worker_rt.shutdown().await.expect("shutdown worker");
         fg_rt.shutdown().await.expect("shutdown fg");
     }
+}
+
+/// A staged foreground delete or cross-tree upsert reads only its record's
+/// Record Location. Each split path that moves the record — the 1-transaction
+/// atomic split, or exposure followed by drain batches and finalize — rewrites
+/// that key, so the staged write aborts and its retry follows the record.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_split_moving_a_record_aborts_its_staged_foreground_write() {
+    for atomic in [true, false] {
+        for write in [StagedWrite::Delete, StagedWrite::MoveToBucket2] {
+            let backend = backend();
+            let (runtime, index, manifest, key) = open_index(&backend, config(1, 4)).await;
+            let mut records = seed_records(&index, 1, 6).await;
+            if !atomic {
+                expose_split_targets(&backend, &manifest, &key, pk(1)).await;
+            }
+            let fg = stage_foreground_write(&index, &backend, &manifest, &rid(3), 3.0, write).await;
+
+            let outcomes = drive_split_to_completion(&backend, &manifest, &key, pk(1)).await;
+            assert!(
+                matches!(outcomes.last(), Some(Advance::Completed { .. })),
+                "{outcomes:?}"
+            );
+            if atomic {
+                assert_eq!(outcomes.len(), 1, "one atomic split: {outcomes:?}");
+            }
+            let error = fg.commit().await.expect_err("the split moved the record");
+            assert_eq!(error.kind(), ErrorKind::RetryableAbort, "{write:?}");
+
+            match write {
+                StagedWrite::Delete => assert!(index.delete(rid(3)).await.expect("retry")),
+                StagedWrite::MoveToBucket2 => {
+                    index.upsert(record(&rid(3), 3.0, 2)).await.expect("retry");
+                }
+            }
+            records.retain(|(id, _)| id != &rid(3));
+            assert_searchable(&backend, &manifest, &key, &records).await;
+            assert_verify_clean(&index).await;
+            runtime.shutdown().await.expect("shutdown");
+        }
+    }
+}
+
+/// The atomic split does not protect the Record Locations it rewrites; it
+/// fences the source `LeafCounter` instead. A foreground delete that reads
+/// nothing but its Record Location still adds to that counter, so committing
+/// it between the split transaction's snapshot and commit aborts the split,
+/// whose retry observes the bumped epoch and exposes instead.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_foreground_delete_inside_the_atomic_split_window_aborts_the_split() {
+    use ktann::storage::backend::{AdmissionBudget, HardLimits};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::Notify;
+
+    use crate::support::CommitOutcome;
+
+    /// Pauses right after opening the `pause_at`-th write transaction, so its
+    /// snapshot predates whatever the test commits while it waits.
+    #[derive(Clone)]
+    struct PauseAfterBegin {
+        inner: MemoryBackend,
+        begun: Arc<AtomicUsize>,
+        pause_at: usize,
+        entered: Arc<Notify>,
+        proceed: Arc<Notify>,
+    }
+
+    impl Backend for PauseAfterBegin {
+        type ReadTxn<'a> = crate::support::MemoryReadTxn;
+        type WriteTxn<'a> = crate::support::MemoryWriteTxn<'a>;
+
+        fn hard_limits(&self) -> HardLimits {
+            self.inner.hard_limits()
+        }
+
+        fn admission_budget(&self) -> AdmissionBudget {
+            self.inner.admission_budget()
+        }
+
+        async fn begin_read(&self) -> ktann::api::Result<Self::ReadTxn<'_>> {
+            self.inner.begin_read().await
+        }
+
+        async fn begin_write(&self) -> ktann::api::Result<Self::WriteTxn<'_>> {
+            let txn = self.inner.begin_write().await?;
+            if self.begun.fetch_add(1, Ordering::SeqCst) + 1 == self.pause_at {
+                self.entered.notify_one();
+                self.proceed.notified().await;
+            }
+            Ok(txn)
+        }
+    }
+
+    let raw_backend = backend();
+    let (runtime, index, manifest, key) = open_index(&raw_backend, config(1, 4)).await;
+    let mut records = seed_records(&index, 1, 6).await;
+    let tree_id = tree_id_of(&raw_backend, &manifest, &key).await;
+    let entered = Arc::new(Notify::new());
+    let proceed = Arc::new(Notify::new());
+    // Write transaction 1 reserves the split keys; 2 is the atomic split.
+    let paused = PauseAfterBegin {
+        inner: raw_backend.clone(),
+        begun: Arc::new(AtomicUsize::new(0)),
+        pause_at: 2,
+        entered: Arc::clone(&entered),
+        proceed: Arc::clone(&proceed),
+    };
+    let history_before = raw_backend.history().len();
+    let split_manifest = manifest.clone();
+    let split_task = tokio::spawn(async move {
+        split::advance(&paused, &split_manifest, tree_id, pk(1), &retry()).await
+    });
+
+    entered.notified().await;
+    assert!(index.delete(rid(3)).await.expect("delete"));
+    records.retain(|(id, _)| id != &rid(3));
+    proceed.notify_one();
+
+    let step = split_task.await.expect("join").expect("advance");
+    assert!(
+        matches!(step, Advance::Exposed { .. }),
+        "the retried split observes the delete's epoch bump: {step:?}"
+    );
+    assert!(
+        raw_backend.history()[history_before..]
+            .iter()
+            .any(|entry| entry.outcome == CommitOutcome::Aborted),
+        "the stale atomic split aborted"
+    );
+    complete_split_via_advance(&raw_backend, &manifest, &key, pk(1)).await;
+    assert_searchable(&raw_backend, &manifest, &key, &records).await;
+    assert_verify_clean(&index).await;
+    runtime.shutdown().await.expect("shutdown");
+}
+
+/// Deliberately corrupted index: an orphan Record Location (no Leaf Entry, no
+/// count) in a `DrainingSplit` source makes a blind foreground delete
+/// under-count it by one. The count-bounded drain then reaches zero with one
+/// live entry left, and completion fails closed instead of range-clearing it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn completion_fails_closed_when_an_under_count_leaves_a_live_entry() {
+    let backend = backend();
+    let (runtime, index, manifest, key) = open_index(&backend, config(1, 4)).await;
+    seed_records(&index, 1, 6).await;
+    let tree_id = tree_id_of(&backend, &manifest, &key).await;
+    expose_split_targets(&backend, &manifest, &key, pk(1)).await;
+    plant_orphan_record(
+        &backend,
+        &manifest,
+        &rid(99),
+        RecordLocation::new(tree_id, pk(1)),
+    )
+    .await;
+    assert!(index.delete(rid(99)).await.expect("blind delete"));
+    assert_eq!(
+        header_of(&backend, &manifest, &key, pk(1))
+            .await
+            .expect("source")
+            .entry_count(),
+        5,
+        "six live entries, one under-count"
+    );
+
+    let outcome = async {
+        loop {
+            match split::drain_batch(&backend, &manifest, tree_id, pk(1), &retry()).await? {
+                split::DrainStep::Drained { remaining: 0, .. } => break,
+                split::DrainStep::Drained { .. } => {}
+                other => panic!("unexpected drain outcome {other:?}"),
+            }
+        }
+        split::complete_split(&backend, &manifest, tree_id, pk(1), &retry()).await
+    }
+    .await;
+    assert_eq!(
+        outcome.expect_err("zero count with a live entry").kind(),
+        ErrorKind::Corruption
+    );
+    assert_eq!(
+        scan_leaf_entries(&backend, &manifest, &key, pk(1))
+            .await
+            .len(),
+        1,
+        "the live entry the count missed is not cleared"
+    );
+    assert!(matches!(
+        state_of(&backend, &manifest, &key, pk(1)).await,
+        Some(PartitionTransition::DrainingSplit { .. })
+    ));
+    runtime.shutdown().await.expect("shutdown");
 }

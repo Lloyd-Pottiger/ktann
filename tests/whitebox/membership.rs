@@ -2,8 +2,8 @@
 
 use bytes::Bytes;
 use ktann::api::{DataType, ErrorKind, FieldId, FieldSchema, IndexConfig, Metric, TreeId, Value};
-use ktann::storage::backend::Backend;
-use ktann::storage::keys::{LogicalKey, TreeKey};
+use ktann::storage::backend::{Backend, WriteTxn as _};
+use ktann::storage::keys::{self, LogicalKey, TreeKey};
 use ktann::storage::membership::{self, LeafAccumulator, PreparedWrite, WriteSinks};
 use ktann::storage::values::{
     ChildEntry, IndexLifecycle, IndexManifest, LeafEntry, OpaquePayload, PartitionHeader,
@@ -104,16 +104,8 @@ async fn insert_one<T: ktann::storage::backend::WriteTxn>(
     target: &RecordLocation,
     entry: &LeafEntry,
 ) -> ktann::api::Result<()> {
-    let codec = ValueCodec::for_index(manifest);
-    let encoded_record = Bytes::from(codec.encode(&PersistentValue::VectorRecord(record.clone()))?);
-    let encoded_payload = payload
-        .map(|p| {
-            codec
-                .encode(&PersistentValue::OpaquePayload(p.clone()))
-                .map(Bytes::from)
-        })
-        .transpose()?;
-    let encoded_entry = Bytes::from(codec.encode(&PersistentValue::LeafEntry(entry.clone()))?);
+    let (encoded_record, encoded_payload, encoded_entry) =
+        encode_write(manifest, record, payload, entry);
     let mut leaves = LeafAccumulator::new();
     membership::insert_prepared_record(
         txn,
@@ -133,6 +125,72 @@ async fn insert_one<T: ktann::storage::backend::WriteTxn>(
     leaves.flush_actionable(txn, deferred).map(|_| ())
 }
 
+/// Encodes one record's canonical write bytes for the prepared membership API.
+fn encode_write(
+    manifest: &IndexManifest,
+    record: &VectorRecord,
+    payload: Option<&OpaquePayload>,
+    entry: &LeafEntry,
+) -> (Bytes, Option<Bytes>, Bytes) {
+    let codec = ValueCodec::for_index(manifest);
+    let encode = |value: PersistentValue| Bytes::from(codec.encode(&value).expect("encode"));
+    (
+        encode(PersistentValue::VectorRecord(record.clone())),
+        payload.map(|p| encode(PersistentValue::OpaquePayload(p.clone()))),
+        encode(PersistentValue::LeafEntry(entry.clone())),
+    )
+}
+
+/// Upserts one record into `target`, returning whether it replaced one.
+async fn upsert_one<T: ktann::storage::backend::WriteTxn>(
+    txn: &mut WriteLogicalTxn<'_, T>,
+    manifest: &IndexManifest,
+    deferred: &mut MutationBuilder<'_>,
+    id: &Bytes,
+    record: &VectorRecord,
+    target: &RecordLocation,
+    entry: &LeafEntry,
+) -> ktann::api::Result<bool> {
+    upsert_with_payload(txn, manifest, deferred, id, record, None, target, entry).await
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "test helper encoding one upsert over the unified prepared membership API"
+)]
+async fn upsert_with_payload<T: ktann::storage::backend::WriteTxn>(
+    txn: &mut WriteLogicalTxn<'_, T>,
+    manifest: &IndexManifest,
+    deferred: &mut MutationBuilder<'_>,
+    id: &Bytes,
+    record: &VectorRecord,
+    payload: Option<&OpaquePayload>,
+    target: &RecordLocation,
+    entry: &LeafEntry,
+) -> ktann::api::Result<bool> {
+    let (encoded_record, encoded_payload, encoded_entry) =
+        encode_write(manifest, record, payload, entry);
+    let mut leaves = LeafAccumulator::new();
+    let replaced = membership::upsert_prepared_record(
+        txn,
+        &mut WriteSinks {
+            deferred: &mut *deferred,
+            leaves: &mut leaves,
+        },
+        PreparedWrite {
+            id,
+            encoded_record: &encoded_record,
+            encoded_payload: encoded_payload.as_ref(),
+            encoded_entry: &encoded_entry,
+        },
+        *target,
+    )
+    .await?;
+    leaves.flush_actionable(txn, deferred)?;
+    Ok(replaced)
+}
+
+/// Replaces the existing record stored at `expected` with one in `target`.
 #[expect(
     clippy::too_many_arguments,
     reason = "test helper encoding one replacement over the unified prepared membership API"
@@ -148,57 +206,17 @@ async fn replace_one<T: ktann::storage::backend::WriteTxn>(
     target: &RecordLocation,
     entry: &LeafEntry,
 ) -> ktann::api::Result<()> {
-    let index = manifest.logical_index_id();
-    if txn
-        .get_for_update(LogicalKey::Record {
-            index,
+    let stored = txn
+        .get(LogicalKey::Location {
+            index: manifest.logical_index_id(),
             id: id.clone(),
         })
-        .await?
-        .is_none()
-    {
-        return Err(ktann::api::Error::new(ErrorKind::Corruption));
-    }
-    let Some(PersistentValue::RecordLocation(location)) = txn
-        .get_for_update(LogicalKey::Location {
-            index,
-            id: id.clone(),
-        })
-        .await?
-    else {
-        return Err(ktann::api::Error::new(ErrorKind::Corruption));
-    };
-    if &location != expected {
-        return Err(ktann::api::Error::new(ErrorKind::Corruption));
-    }
-    let codec = ValueCodec::for_index(manifest);
-    let encoded_record = Bytes::from(codec.encode(&PersistentValue::VectorRecord(record.clone()))?);
-    let encoded_payload = payload
-        .map(|p| {
-            codec
-                .encode(&PersistentValue::OpaquePayload(p.clone()))
-                .map(Bytes::from)
-        })
-        .transpose()?;
-    let encoded_entry = Bytes::from(codec.encode(&PersistentValue::LeafEntry(entry.clone()))?);
-    let mut leaves = LeafAccumulator::new();
-    membership::replace_prepared_record(
-        txn,
-        &mut WriteSinks {
-            deferred: &mut *deferred,
-            leaves: &mut leaves,
-        },
-        PreparedWrite {
-            id,
-            encoded_record: &encoded_record,
-            encoded_payload: encoded_payload.as_ref(),
-            encoded_entry: &encoded_entry,
-        },
-        *expected,
-        *target,
-    )
-    .await?;
-    leaves.flush_actionable(txn, deferred).map(|_| ())
+        .await?;
+    assert_eq!(stored, Some(PersistentValue::RecordLocation(*expected)));
+    let replaced =
+        upsert_with_payload(txn, manifest, deferred, id, record, payload, target, entry).await?;
+    assert!(replaced, "an existing record is replaced");
+    Ok(())
 }
 
 async fn delete_one<T: ktann::storage::backend::WriteTxn>(
@@ -207,14 +225,13 @@ async fn delete_one<T: ktann::storage::backend::WriteTxn>(
     id: &Bytes,
 ) -> ktann::api::Result<Option<RecordLocation>> {
     let mut leaves = LeafAccumulator::new();
-    let deleted = membership::delete_record_in_batch(
+    let deleted = membership::delete_record(
         txn,
         &mut WriteSinks {
             deferred: &mut *deferred,
             leaves: &mut leaves,
         },
         id,
-        None,
     )
     .await?;
     leaves.flush_actionable(txn, deferred)?;
@@ -831,13 +848,27 @@ async fn invalid_caller_input_is_rejected_before_any_write() {
     txn.rollback().await;
 }
 
+/// Writes `bytes` raw under one encoded key, bypassing the codec.
+async fn corrupt_raw(backend: &MemoryBackend, encoded: Vec<u8>, bytes: &'static [u8]) {
+    let mut raw = backend.begin_write().await.expect("begin write");
+    raw.put(Bytes::from(encoded), Bytes::from_static(bytes))
+        .await
+        .expect("put raw");
+    raw.commit().await.expect("commit raw");
+}
+
+/// Membership reads only the update-protected Record Location: a malformed
+/// Vector Record is never decoded (an insert still reports the existing ID and
+/// an upsert overwrites it blind), while a malformed Record Location fails
+/// every operation closed.
 #[tokio::test]
-async fn replace_fails_closed_on_absent_or_stale_membership() {
+async fn membership_reads_only_the_record_location() {
     let backend = MemoryBackend::new();
     let manifest = manifest();
+    let index = manifest.logical_index_id();
     let key = tree_key(1);
     let tid = seed_grown_root(&backend, &manifest, &key).await;
-    let source = location(tid, 2);
+    let (source, target) = (location(tid, 2), location(tid, 3));
     insert_committed(
         &backend,
         &manifest,
@@ -848,50 +879,221 @@ async fn replace_fails_closed_on_absent_or_stale_membership() {
         &entry(5),
     )
     .await;
-
-    // Replacing a record that does not exist is corruption, not an insert.
-    let mut txn = write_txn(&backend, &manifest).await;
-    let mut deferred = txn.mutations();
-    let error = replace_one(
-        &mut txn,
-        &manifest,
-        &mut deferred,
-        &rid(9),
-        &record(5),
-        None,
-        &source,
-        &source,
-        &entry(5),
+    corrupt_raw(
+        &backend,
+        keys::record_key(index, &rid(1)).expect("key"),
+        b"malformed",
     )
-    .await
-    .expect_err("absent record");
-    assert_eq!(error.kind(), ErrorKind::Corruption);
-    txn.rollback().await;
+    .await;
 
-    // A stale expected location mismatches the authoritative stored location.
     let mut txn = write_txn(&backend, &manifest).await;
     let mut deferred = txn.mutations();
-    let error = replace_one(
+    let error = insert_one(
         &mut txn,
         &manifest,
         &mut deferred,
         &rid(1),
         &record(6),
         None,
-        &location(tid, 3),
-        &location(tid, 3),
+        &target,
         &entry(6),
     )
     .await
-    .expect_err("stale location");
-    assert_eq!(error.kind(), ErrorKind::Corruption);
+    .expect_err("existing id");
+    assert_eq!(error.kind(), ErrorKind::RecordAlreadyExists);
     txn.rollback().await;
 
+    let mut txn = write_txn(&backend, &manifest).await;
+    let mut deferred = txn.mutations();
+    let replaced = upsert_one(
+        &mut txn,
+        &manifest,
+        &mut deferred,
+        &rid(1),
+        &record(6),
+        &target,
+        &entry(6),
+    )
+    .await
+    .expect("blind upsert");
+    assert!(replaced);
+    // An absent Record ID upserts as an insert.
+    let replaced = upsert_one(
+        &mut txn,
+        &manifest,
+        &mut deferred,
+        &rid(9),
+        &record(9),
+        &target,
+        &entry(9),
+    )
+    .await
+    .expect("upsert absent");
+    assert!(!replaced);
+    txn.apply(deferred).await.expect("apply deferred");
+    txn.commit().await.expect("commit upserts");
     let group = read_group(&backend, &manifest, rid(1), false)
         .await
         .expect("record exists");
-    assert_eq!(group.record(), &record(5));
-    assert_eq!(group.location(), &source);
+    assert_eq!(group.record(), &record(6));
+    assert_eq!(group.location(), &target);
+    assert_eq!(
+        read_entry_at(&backend, &manifest, &source, &rid(1)).await,
+        None
+    );
+    assert_eq!(
+        header_of(&backend, &manifest, &key, pk(2)).await.unwrap(),
+        PartitionHeader::new(1, 0, 2, Some(pk(1)), PartitionTransition::Ready).expect("header")
+    );
+    assert_eq!(
+        header_of(&backend, &manifest, &key, pk(3)).await.unwrap(),
+        PartitionHeader::new(1, 2, 2, Some(pk(1)), PartitionTransition::Ready).expect("header")
+    );
+
+    corrupt_raw(
+        &backend,
+        keys::location_key(index, &rid(1)).expect("key"),
+        b"malformed",
+    )
+    .await;
+    for op in 0..3 {
+        let mut txn = write_txn(&backend, &manifest).await;
+        let mut deferred = txn.mutations();
+        let error = match op {
+            0 => insert_one(
+                &mut txn,
+                &manifest,
+                &mut deferred,
+                &rid(1),
+                &record(7),
+                None,
+                &target,
+                &entry(7),
+            )
+            .await
+            .map(drop),
+            1 => upsert_one(
+                &mut txn,
+                &manifest,
+                &mut deferred,
+                &rid(1),
+                &record(7),
+                &target,
+                &entry(7),
+            )
+            .await
+            .map(drop),
+            _ => delete_one(&mut txn, &mut deferred, &rid(1)).await.map(drop),
+        }
+        .expect_err("malformed location");
+        assert_eq!(error.kind(), ErrorKind::Corruption, "operation {op}");
+        txn.rollback().await;
+    }
+}
+
+/// One foreground operation on a record, staged against a grown root whose
+/// leaf PK 2 holds `rid(1)`.
+#[derive(Clone, Copy, Debug)]
+enum RecordOp {
+    Insert,
+    SameLeafUpsert,
+    CrossLeafUpsert,
+    Delete,
+}
+
+impl RecordOp {
+    async fn stage<T: ktann::storage::backend::WriteTxn>(
+        self,
+        txn: &mut WriteLogicalTxn<'_, T>,
+        manifest: &IndexManifest,
+        deferred: &mut MutationBuilder<'_>,
+        tid: TreeId,
+    ) -> ktann::api::Result<()> {
+        let (leaf, field) = match self {
+            Self::Insert | Self::SameLeafUpsert => (2, 6),
+            Self::CrossLeafUpsert => (3, 7),
+            Self::Delete => return delete_one(txn, deferred, &rid(1)).await.map(drop),
+        };
+        let target = location(tid, leaf);
+        if matches!(self, Self::Insert) {
+            let id = rid(2);
+            return insert_one(
+                txn,
+                manifest,
+                deferred,
+                &id,
+                &record(field),
+                None,
+                &target,
+                &entry(field),
+            )
+            .await;
+        }
+        upsert_one(
+            txn,
+            manifest,
+            deferred,
+            &rid(1),
+            &record(field),
+            &target,
+            &entry(field),
+        )
+        .await
+        .map(drop)
+    }
+}
+
+/// Any two operations that change one record conflict on its Record Location,
+/// the only per-record key they read, so the second committer retries.
+#[tokio::test]
+async fn operations_on_one_record_conflict_on_its_location() {
+    use RecordOp::{CrossLeafUpsert, Delete, Insert, SameLeafUpsert};
+
+    let existing = [SameLeafUpsert, CrossLeafUpsert, Delete];
+    let pairs = existing
+        .iter()
+        .flat_map(|&first| existing.iter().map(move |&second| (first, second)))
+        .chain([(Insert, Insert)]);
+    for (first, second) in pairs {
+        let backend = MemoryBackend::new();
+        let manifest = manifest();
+        let tid = seed_grown_root(&backend, &manifest, &tree_key(1)).await;
+        insert_committed(
+            &backend,
+            &manifest,
+            &rid(1),
+            &record(5),
+            None,
+            &location(tid, 2),
+            &entry(5),
+        )
+        .await;
+
+        let mut a = write_txn(&backend, &manifest).await;
+        let mut a_deferred = a.mutations();
+        first
+            .stage(&mut a, &manifest, &mut a_deferred, tid)
+            .await
+            .expect("stage first");
+        let mut b = write_txn(&backend, &manifest).await;
+        let mut b_deferred = b.mutations();
+        second
+            .stage(&mut b, &manifest, &mut b_deferred, tid)
+            .await
+            .expect("stage second");
+        a.apply(a_deferred).await.expect("apply first");
+        a.commit().await.expect("first commits");
+        b.apply(b_deferred).await.expect("apply second");
+        let error = b
+            .commit()
+            .await
+            .expect_err(&format!("{first:?} then {second:?} conflict"));
+        assert_eq!(
+            error.kind(),
+            ErrorKind::RetryableAbort,
+            "{first:?} {second:?}"
+        );
+    }
 }
 
 #[tokio::test]

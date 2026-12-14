@@ -5,7 +5,7 @@ use bytes::Bytes;
 
 use crate::api::{Error, ErrorKind, PartitionKey, Result, TreeId};
 use crate::search::rabitq::LeafCenter;
-use crate::storage::backend::WriteTxn;
+use crate::storage::backend::{ScanLimits, WriteTxn};
 use crate::storage::keys::{LogicalKey, TreeKey};
 use crate::storage::maintenance_hints;
 use crate::storage::values::{
@@ -854,8 +854,7 @@ pub async fn finalize_split<T: WriteTxn>(
 ) -> Result<FinalizeOutcome> {
     let manifest = txn.require_manifest()?;
     let index = manifest.logical_index_id();
-    // The exact source count fences every concurrent removal from the source.
-    let Some(header) = header_for_update(txn, index, tree_id, source, Fence::Exact).await? else {
+    let Some(header) = drained_source_for_update(txn, manifest, tree_id, source).await? else {
         // Header is gone: a previous committed finalize completed this split.
         return Ok(FinalizeOutcome::AlreadyCompleted);
     };
@@ -1097,7 +1096,13 @@ async fn try_atomic_leaf_merge<T: WriteTxn>(
             partition,
         });
     }
-    if !warm_keys.is_empty() {
+    if targets.is_empty() {
+        // An empty source retires on its zero count alone: probe for a live
+        // entry in the same round trip (see `warm_and_probe_entries`).
+        if warm_and_probe_entries(txn, manifest, tree_id, source, &warm_keys).await? {
+            return Err(corrupt());
+        }
+    } else {
         txn.batch_get_raw_plain(warm_keys).await?;
     }
 
@@ -1295,9 +1300,7 @@ pub async fn finalize_merge<T: WriteTxn>(
     source: PartitionKey,
 ) -> Result<FinalizeMergeOutcome> {
     let manifest = txn.require_manifest()?;
-    let index = manifest.logical_index_id();
-    // The exact source count fences every concurrent removal from the source.
-    let Some(header) = header_for_update(txn, index, tree_id, source, Fence::Exact).await? else {
+    let Some(header) = drained_source_for_update(txn, manifest, tree_id, source).await? else {
         return Ok(FinalizeMergeOutcome::AlreadyCompleted);
     };
     if !matches!(header.transition(), PartitionTransition::Merging) {
@@ -1318,6 +1321,68 @@ pub async fn finalize_merge<T: WriteTxn>(
         updated_parent: (parent, parent_after),
     })
 }
+
+/// Reads a completing source's view with its exact count protected
+/// ([`Fence::Exact`]), probing its Leaf Entry range in the same round trip
+/// (see [`warm_and_probe_entries`]).
+async fn drained_source_for_update<T: WriteTxn>(
+    txn: &mut WriteLogicalTxn<'_, T>,
+    manifest: &IndexManifest,
+    tree_id: TreeId,
+    source: PartitionKey,
+) -> Result<Option<PartitionHeader>> {
+    let index = manifest.logical_index_id();
+    let entry_present = warm_and_probe_entries(
+        txn,
+        manifest,
+        tree_id,
+        source,
+        &header_keys(index, tree_id, source),
+    )
+    .await?;
+    let header = header_for_update(txn, index, tree_id, source, Fence::Exact).await?;
+    if entry_present && header.is_some_and(|header| header.entry_count() == 0) {
+        return Err(corrupt());
+    }
+    Ok(header)
+}
+
+/// Warms `keys` (unprotected) and scans one item of `source`'s Leaf Entry
+/// range in one round trip, returning whether an entry is present.
+///
+/// Retiring a source range-clears its prefix on an exact zero count alone, so
+/// every retirement at count zero — completion and the empty-source atomic
+/// merge — first probes for a live entry and fails closed with
+/// [`ErrorKind::Corruption`] instead of clearing it. Such a count can only
+/// come from pre-existing corruption: a foreground removal follows the Record
+/// Location without reading the source entry (ADR 0019). The probe needs no
+/// protection: the caller's protected source `LeafCounter` (an exact fence or
+/// the atomic merge's counter fence) aborts on any concurrent membership
+/// change.
+async fn warm_and_probe_entries<T: WriteTxn>(
+    txn: &mut WriteLogicalTxn<'_, T>,
+    manifest: &IndexManifest,
+    tree_id: TreeId,
+    source: PartitionKey,
+    keys: &[LogicalKey],
+) -> Result<bool> {
+    let entries = LogicalRange::leaf_entries(manifest, tree_id, source)?;
+    let pages = txn
+        .warm_and_scan_raw(
+            keys,
+            &[(&entries, None)],
+            ScanLimits {
+                item_limit: 1,
+                byte_limit: ENTRY_PROBE_BYTES,
+            },
+        )
+        .await?;
+    Ok(pages.first().is_some_and(|(items, _)| !items.is_empty()))
+}
+
+/// Byte bound for [`warm_and_probe_entries`]'s one-item probe; a page always
+/// carries at least its first item.
+const ENTRY_PROBE_BYTES: usize = 4 * 1024;
 
 /// Stages removal of one drained non-root source's resolved unique incoming
 /// Child Entry `(parent, parent_header, edge)` and decrements the parent's

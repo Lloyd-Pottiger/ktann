@@ -492,18 +492,6 @@ impl<'a> ValueCodec<'a> {
         Ok(value)
     }
 
-    /// Validates a canonical `VectorRecord` value frame, canonical little-endian
-    /// `f32` vector components, schema-directed filter fields, and exact byte
-    /// exhaustion without allocating `Box<[f32]>`, `Box<[Value]>`, or `String`
-    /// buffers.
-    pub(crate) fn validate_vector_record(self, bytes: impl AsRef<[u8]>) -> Result<()> {
-        let manifest = self.require_manifest()?;
-        let mut decoder = Decoder::framed(ValueKind::VectorRecord, bytes.as_ref())?;
-        data::validate_vector(&mut decoder, manifest.config().dimension())?;
-        data::validate_fields(&mut decoder, manifest.config().fields())?;
-        decoder.finish()
-    }
-
     /// Validates a canonical `LeafEntry` value frame, non-Tree-Key typed fields,
     /// canonical center-relative sign code, and exact byte exhaustion
     /// without allocating `Box<[Value]>`, `String`, or `ValidatedRaBitQ` buffers.
@@ -789,31 +777,7 @@ mod tests {
         assert_eq!(codes.row(0).len(), 2);
         assert!(codes.block(0).factors.residual_norm[0] > 0.0);
 
-        // Zero-alloc validators match full decode and fail closed on corruption.
-        codec
-            .validate_vector_record(encoded_rec.as_slice())
-            .unwrap();
-        let mut bad_rec = encoded_rec.clone();
-        bad_rec.push(0);
-        assert_eq!(
-            codec
-                .validate_vector_record(bad_rec.as_slice())
-                .unwrap_err()
-                .kind(),
-            ErrorKind::Corruption
-        );
-        // Noncanonical `-0.0` vector component fails closed.
-        let mut neg_zero_rec = encoded_rec.clone();
-        let vec_offset = 1;
-        neg_zero_rec[vec_offset..vec_offset + 4].copy_from_slice(&(-0.0_f32).to_le_bytes());
-        assert_eq!(
-            codec
-                .validate_vector_record(neg_zero_rec.as_slice())
-                .unwrap_err()
-                .kind(),
-            ErrorKind::Corruption
-        );
-
+        // The zero-alloc validator matches full decode and fails closed on corruption.
         codec.validate_leaf_entry(encoded_leaf.as_slice()).unwrap();
         let mut bad_leaf = encoded_leaf.clone();
         *bad_leaf.last_mut().unwrap() = (-128_i8) as u8;

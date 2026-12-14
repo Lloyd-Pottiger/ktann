@@ -448,10 +448,21 @@ async fn deletes_drive_merges_to_completion() {
     // Delete down to a single record, settling between deletes: at most one
     // under-minimum leaf begins a merge at a time, so two leaves can never
     // begin merging into each other and stall with no `Ready` target (merge
-    // convergence is conditional on a legal target by design).
+    // convergence is conditional on a legal target by design). A delete does
+    // not read its source leaf, so its merge starts from the hint it marks
+    // once the confirmation scan the delete requested runs (after a 1 s
+    // delay); settling first waits for the hints to resolve or that scan to
+    // have run. The final delete can leave a lone under-minimum leaf whose
+    // hint stays marked.
     for id in 0..7_u8 {
         assert!(index.delete(rid(id)).await.expect("delete"));
         model.remove(&rid(id));
+        let confirmed = Instant::now() + Duration::from_millis(1_500);
+        while Instant::now() < confirmed
+            && maintenance_hint_count(&backend, index.logical_index_id()).await > 0
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
         settle(&index, &backend, &model).await;
     }
     assert_converged(&backend, &index, &model).await;
