@@ -136,9 +136,15 @@ impl ConflictHistory {
                         .get(key)
                         .is_some_and(|&written| written > revision)
                 })
-                || self.commits.iter().any(|commit| {
-                    commit.revision > revision && ranges_cover_any(&commit.ranges, protected)
-                }))
+                || {
+                    // Commits are in revision order; only those after the snapshot matter.
+                    let after = self
+                        .commits
+                        .partition_point(|commit| commit.revision <= revision);
+                    self.commits
+                        .range(after..)
+                        .any(|commit| ranges_cover_any(&commit.ranges, protected))
+                })
     }
 
     /// Records one (possibly) published commit at a fresh revision after
@@ -191,7 +197,8 @@ impl ConflictHistory {
     }
 }
 
-/// Returns true when any of `ranges` contains any key of `keys`.
+/// Returns true when any of `ranges` contains any key of `keys`, with one
+/// ordered seek into `keys` per range.
 #[must_use]
 pub fn ranges_cover_any(ranges: &[KeyRange], keys: &BTreeSet<Bytes>) -> bool {
     ranges.iter().any(|range| {
