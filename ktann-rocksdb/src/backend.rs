@@ -13,8 +13,9 @@
 //! and the covering ranges of sorted put runs) and publishes validated batches
 //! through an async leader-follower group commit via one synced
 //! `DB::write_opt(WriteBatch, write_options)` (WAL enabled, `sync = true`),
-//! using `WriteBatch::delete_range_cf` for transactional range clears. The group leader folds commutative adds into
-//! plain puts, so the database holds no merge operands.
+//! using `WriteBatch::delete_range_cf` for transactional range clears. The
+//! group leader folds commutative adds into plain puts, so the database holds
+//! no merge operands.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;

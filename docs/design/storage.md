@@ -106,9 +106,10 @@ native read or active group commit. `WriteTxn` stages puts, deletes, adds, and
 range clears in an in-memory read-your-writes overlay; commit validates
 protected keys (against committed writes, cleared ranges, and the covering
 ranges of sorted put runs) in the adapter's bounded in-process conflict
-history and publishes validated batches through an async leader-follower group commit where only the active leader
-holds a blocking permit during WAL sync (merging queued commits into one
-ordered `WriteBatch` per sync while followers await a `oneshot`). The leader,
+history and publishes validated batches through an async leader-follower
+group commit where only the active leader holds a blocking permit during WAL
+sync (merging queued commits into one ordered `WriteBatch` per sync while
+followers await a `oneshot`). The leader,
 the only writer of its Backend Namespace, folds each add onto the key's current
 value (the database value overlaid by the group's earlier mutations, in
 validation order) and writes a plain put, so no merge operands are stored.

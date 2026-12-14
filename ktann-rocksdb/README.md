@@ -3,8 +3,8 @@
 This crate maps KTANN's backend-neutral transactional KV interface onto plain
 `rocksdb::DB`. It uses explicit immutable snapshots, an in-memory
 read-your-writes overlay, adapter-validated protected-key conflicts (including
-range clears), adds folded into plain puts at group commit, atomic `WriteBatch::delete_range_cf` range
-clears, WAL-backed writes, and synchronous async leader-follower group commits.
+range clears), adds folded into plain puts at group commit, atomic
+`WriteBatch::delete_range_cf` range clears, WAL-backed writes, and synchronous async leader-follower group commits.
 Both read and write transactions own their native snapshot directly and acquire
 a short-lived blocking permit only across each synchronous native read or group
 commit without pinning a permit or worker thread across `.await` points.
