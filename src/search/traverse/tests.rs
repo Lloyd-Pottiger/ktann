@@ -7,7 +7,7 @@ use bytes::Bytes;
 
 use crate::api::{
     CompareOp, DataType, ErrorKind, FieldId, FieldSchema, IndexConfig, LogicalIndexId, Metric,
-    Predicate, Result, SearchBudgets, Value,
+    Predicate, Result, SearchBudgets, TreeId, Value,
 };
 use crate::search::cache::PartitionCache;
 use crate::search::candidates::LeafRef;
@@ -17,11 +17,11 @@ use crate::search::predicate::{CompiledFilter, CompiledPredicate};
 use crate::search::rabitq::{CentroidQuery, LeafCenter, ValidatedRaBitQ};
 use crate::storage::ReadLogicalTxn;
 use crate::storage::keys::{self, TreeKey};
-use crate::storage::test_support::{MockReadTxn, id, pk};
+use crate::storage::test_support::{MockReadTxn, id, pk, tid};
 use crate::storage::values::{
     ChildEntry, IndexLifecycle, IndexManifest, LeafCenterValue, LeafEntry, PartitionCentroid,
     PartitionHeader, PartitionState, PartitionTransition, PersistentValue, StoredHeader,
-    TreeManifest, ValueCodec,
+    TreeManifest, TreeReverse, ValueCodec,
 };
 
 use super::{
@@ -180,21 +180,26 @@ impl Fixture {
         }
     }
 
-    /// Installs a Tree Manifest with ample reserved Partition Keys and returns its key.
-    fn tree(&mut self, value: i64) -> TreeKey {
+    /// Installs a Tree Manifest + TreeReverse with a deterministic TreeId and returns its TreeId.
+    fn tree(&mut self, value: i64) -> TreeId {
         let key = tree_key(value);
+        let tree_id = tid(u64::try_from(value + 1).expect("test tree value >= 0"));
         self.push(
             keys::tree_manifest_key(self.index(), &key),
-            PersistentValue::TreeManifest(TreeManifest::new(pk(1_000))),
+            PersistentValue::TreeManifest(TreeManifest::new(tree_id, pk(1))),
         );
-        key
+        self.push(
+            keys::tree_reverse_key(self.index(), tree_id),
+            PersistentValue::TreeReverse(TreeReverse::new(key)),
+        );
+        tree_id
     }
 
     /// Writes one partition's complete view with an explicit transition: its
     /// Header and, for a leaf, its Leaf Counter.
     fn header_transition(
         &mut self,
-        tree: &TreeKey,
+        tree: &TreeId,
         partition: u64,
         level: u32,
         count: u32,
@@ -206,17 +211,17 @@ impl Fixture {
             .expect("valid header")
             .into_stored();
         self.upsert(
-            keys::header_key(self.index(), tree, pk(partition)),
+            keys::header_key(self.index(), *tree, pk(partition)),
             PersistentValue::PartitionHeader(stored),
         );
         if let Some(counter) = counter {
             self.upsert(
-                keys::leaf_counter_key(self.index(), tree, pk(partition)),
+                keys::leaf_counter_key(self.index(), *tree, pk(partition)),
                 PersistentValue::LeafCounter(counter),
             );
             let dimension = self.manifest.config().dimension();
             self.upsert(
-                keys::leaf_center_key(self.index(), tree, pk(partition)),
+                keys::leaf_center_key(self.index(), *tree, pk(partition)),
                 PersistentValue::LeafCenter(LeafCenterValue::new(
                     LeafCenter::origin(dimension).expect("origin center"),
                 )),
@@ -227,7 +232,7 @@ impl Fixture {
     /// Writes one partition's complete view in `state`.
     fn header_only(
         &mut self,
-        tree: &TreeKey,
+        tree: &TreeId,
         partition: u64,
         level: u32,
         count: u32,
@@ -251,7 +256,7 @@ impl Fixture {
     /// Writes one partition's complete view at epoch 0.
     fn header(
         &mut self,
-        tree: &TreeKey,
+        tree: &TreeId,
         partition: u64,
         level: u32,
         count: u32,
@@ -262,7 +267,7 @@ impl Fixture {
 
     fn entry(
         &mut self,
-        tree: &TreeKey,
+        tree: &TreeId,
         partition: u64,
         record_id: &str,
         x: i64,
@@ -271,25 +276,25 @@ impl Fixture {
         let record_id = Bytes::copy_from_slice(record_id.as_bytes());
         let entry = LeafEntry::new(vec![Value::I64(x)], quantize(vector));
         self.upsert(
-            keys::leaf_entry_key(self.index(), tree, pk(partition), &record_id)
+            keys::leaf_entry_key(self.index(), *tree, pk(partition), &record_id)
                 .expect("leaf entry key"),
             PersistentValue::LeafEntry(entry),
         );
     }
 
-    fn child(&mut self, tree: &TreeKey, parent: u64, child: u64, centroid: [f32; DIMENSION]) {
+    fn child(&mut self, tree: &TreeId, parent: u64, child: u64, centroid: [f32; DIMENSION]) {
         self.push(
-            keys::child_entry_key(self.index(), tree, pk(parent), pk(child)),
+            keys::child_entry_key(self.index(), *tree, pk(parent), pk(child)),
             PersistentValue::ChildEntry(ChildEntry::new(centroid)),
         );
         // Keep synthetic internal Header's homomorphic `child_digest` consistent
         // with every inserted ChildEntry.
-        let hkey = keys::header_key(self.index(), tree, pk(parent));
+        let hkey = keys::header_key(self.index(), *tree, pk(parent));
         if let Some((_, raw_val)) = self.items.iter().find(|(k, _)| *k == hkey) {
             let codec = ValueCodec::for_index(&self.manifest);
             let lkey = crate::storage::keys::LogicalKey::Header {
                 index: self.index(),
-                tree_key: tree.clone(),
+                tree_id: *tree,
                 partition: pk(parent),
             };
             if let Ok(PersistentValue::PartitionHeader(StoredHeader::Internal(header))) =
@@ -319,40 +324,40 @@ impl Fixture {
     }
 
     /// Creates a `Ready` single-entry leaf linked to `parent`.
-    fn child_leaf(&mut self, tree: &TreeKey, parent: u64, leaf: u64, rid: &str, x: i64, dist: f32) {
+    fn child_leaf(&mut self, tree: &TreeId, parent: u64, leaf: u64, rid: &str, x: i64, dist: f32) {
         self.child(tree, parent, leaf, [dist, 0.0]);
         self.header(tree, leaf, 1, 1, PartitionState::Ready);
         self.entry(tree, leaf, rid, x, [dist, 0.0]);
     }
 
-    fn raw_entry(&mut self, tree: &TreeKey, partition: u64, record_id: &str, value: Vec<u8>) {
+    fn raw_entry(&mut self, tree: &TreeId, partition: u64, record_id: &str, value: Vec<u8>) {
         let record_id = Bytes::copy_from_slice(record_id.as_bytes());
         self.items.push((
-            keys::leaf_entry_key(self.index(), tree, pk(partition), &record_id)
+            keys::leaf_entry_key(self.index(), *tree, pk(partition), &record_id)
                 .expect("leaf entry key"),
             value,
         ));
     }
 
-    fn raw_child(&mut self, tree: &TreeKey, parent: u64, child: u64, value: Vec<u8>) {
+    fn raw_child(&mut self, tree: &TreeId, parent: u64, child: u64, value: Vec<u8>) {
         self.items.push((
-            keys::child_entry_key(self.index(), tree, pk(parent), pk(child)),
+            keys::child_entry_key(self.index(), *tree, pk(parent), pk(child)),
             value,
         ));
     }
 
-    fn one<'a>(&'a self, tree: &'a TreeKey, visits: u32, beam: u32) -> Query<'a> {
+    fn one<'a>(&'a self, tree: &'a TreeId, visits: u32, beam: u32) -> Query<'a> {
         self.query(std::slice::from_ref(tree), visits, beam)
     }
 
-    fn query<'a>(&'a self, trees: &'a [TreeKey], visits: u32, beam: u32) -> Query<'a> {
+    fn query<'a>(&'a self, trees: &'a [TreeId], visits: u32, beam: u32) -> Query<'a> {
         self.query_items(&self.items, trees, visits, beam)
     }
 
     fn query_items<'a>(
         &'a self,
         items: &'a [(Vec<u8>, Vec<u8>)],
-        trees: &'a [TreeKey],
+        trees: &'a [TreeId],
         visits: u32,
         beam: u32,
     ) -> Query<'a> {
@@ -373,12 +378,7 @@ impl Fixture {
     }
 
     /// Runs an `EffectiveLeaves` search for `x = 100` with 8 MiB working bytes.
-    async fn filtered(
-        &self,
-        trees: &[TreeKey],
-        visits: u32,
-        beam: u32,
-    ) -> Result<TraversalOutcome> {
+    async fn filtered(&self, trees: &[TreeId], visits: u32, beam: u32) -> Result<TraversalOutcome> {
         let pred = self.eq_x(100);
         self.query(trees, visits, beam)
             .pred(&pred)
@@ -387,7 +387,7 @@ impl Fixture {
             .await
     }
 
-    async fn assert_corrupt(&self, trees: &[TreeKey]) {
+    async fn assert_corrupt(&self, trees: &[TreeId]) {
         assert_corruption(self.query(trees, 16, LEAF_BEAM).outcome().await);
     }
 }
@@ -397,7 +397,7 @@ struct Query<'a> {
     manifest: &'a IndexManifest,
     kernel: &'a VectorKernel,
     items: &'a [(Vec<u8>, Vec<u8>)],
-    trees: &'a [TreeKey],
+    trees: &'a [TreeId],
     predicates: TreePredicates<'a>,
     visits: u32,
     beam: u32,
@@ -1067,7 +1067,7 @@ async fn corrupt_topology_headers_states_and_entries_fail_closed() {
         let mut f = Fixture::new();
         let tree = f.tree(1);
         f.upsert(
-            keys::header_key(f.index(), &tree, pk(1)),
+            keys::header_key(f.index(), tree, pk(1)),
             PersistentValue::PartitionHeader(StoredHeader::from(
                 PartitionHeader::new(1, 0, 0, Some(pk(2)), PartitionTransition::Ready).unwrap(),
             )),
@@ -1080,7 +1080,7 @@ async fn corrupt_topology_headers_states_and_entries_fail_closed() {
         f.header(&tree, 1, 2, 1, PartitionState::Ready);
         f.child(&tree, 1, 2, [0.0, 0.0]);
         f.upsert(
-            keys::header_key(f.index(), &tree, pk(2)),
+            keys::header_key(f.index(), tree, pk(2)),
             PersistentValue::PartitionHeader(StoredHeader::from(
                 PartitionHeader::new(1, 0, 0, None, PartitionTransition::Ready).unwrap(),
             )),
@@ -1672,9 +1672,9 @@ async fn filtered_leaf_scan_handles_nullable_64_row_chunk_boundaries() {
     let mut f = Fixture::with_manifest(manifest);
     let (t_internal, t_leaf_root) = (f.tree(1), f.tree(2));
     let push_row =
-        |f: &mut Fixture, tree: &TreeKey, part: u64, rid: Bytes, extra: Value, dist: f32| {
+        |f: &mut Fixture, tree: &TreeId, part: u64, rid: Bytes, extra: Value, dist: f32| {
             f.push(
-                keys::leaf_entry_key(id(1), tree, pk(part), &rid).unwrap(),
+                keys::leaf_entry_key(id(1), *tree, pk(part), &rid).unwrap(),
                 PersistentValue::LeafEntry(LeafEntry::new(
                     vec![Value::I64(10), extra],
                     quantize([dist, 0.0]),
@@ -1762,7 +1762,7 @@ async fn speculative_cold_leaf_fetch_pipelines_in_one_rtt_and_matches_warm_cache
     // Empty draining leaf (entry_count == 0, LeafCenter present).
     f.child(&tree, 1, 5, [3.0, 0.0]);
     f.header(&tree, 5, 1, 0, PartitionState::DrainingSplit);
-    let trees = [tree.clone()];
+    let trees = [tree];
 
     // 1. Cold pass: all 4 leaves pipeline LeafCounter + body scan in 1 RTT.
     let cache = PartitionCache::new(DEFAULT_CACHE_BYTES);
@@ -1793,7 +1793,7 @@ async fn speculative_cold_leaf_fetch_pipelines_in_one_rtt_and_matches_warm_cache
     //    RTT 2 cleanly falls back to `batch_scan` for the single stale miss.
     let stale_counter = crate::storage::values::LeafCounter::new(1, 99);
     f.items.push((
-        crate::storage::keys::leaf_counter_key(f.manifest.logical_index_id(), &tree, pk(2)),
+        crate::storage::keys::leaf_counter_key(f.manifest.logical_index_id(), tree, pk(2)),
         crate::storage::values::ValueCodec::for_index(&f.manifest)
             .encode(&crate::storage::values::PersistentValue::LeafCounter(
                 stale_counter,
@@ -1830,7 +1830,7 @@ async fn speculative_cold_leaf_fetch_pipelines_in_one_rtt_and_matches_warm_cache
     // 5. Corrupt LeafCounter in an earlier slot still fails closed as
     //    Corruption even when later cold leaves were speculatively prefetched.
     f.items.push((
-        crate::storage::keys::leaf_counter_key(f.manifest.logical_index_id(), &tree, pk(2)),
+        crate::storage::keys::leaf_counter_key(f.manifest.logical_index_id(), tree, pk(2)),
         vec![0xff],
     ));
     let (err, _) = f.query(&trees, 16, 4).cache(&zero_cache).run().await;

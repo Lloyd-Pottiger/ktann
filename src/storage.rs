@@ -59,21 +59,22 @@ pub mod keys {
     #[doc(hidden)]
     pub use super::logical_keys::{
         LOGICAL_INDEX_ID_BYTES, LogicalKey, MAX_RECORD_ID_BYTES, MAX_STRING_BYTES,
-        MAX_TREE_KEY_BYTES, PARTITION_KEY_BYTES, TreeKey, build_state_key, child_delta_key,
-        child_entry_key, decode_key, header_key, index_id_allocator_key, index_range,
-        leaf_center_key, leaf_counter_key, leaf_counter_range, leaf_entry_key, location_key,
-        maintenance_hint_bucket, maintenance_hint_bucket_range, maintenance_hint_key,
-        maintenance_hint_range, manifest_key, name_directory_key, partition_key_allocator_key,
+        MAX_TREE_KEY_BYTES, PARTITION_KEY_BYTES, TREE_ID_BYTES, TreeKey, build_state_key,
+        child_delta_key, child_entry_key, decode_key, header_key, index_id_allocator_key,
+        index_range, key_allocator_key, leaf_center_key, leaf_counter_key, leaf_counter_range,
+        leaf_entry_key, location_key, maintenance_hint_bucket, maintenance_hint_bucket_range,
+        maintenance_hint_key, maintenance_hint_range, manifest_key, name_directory_key,
         partition_range, payload_key, record_key, tree_manifest_key, tree_manifest_range,
+        tree_reverse_key,
     };
 
     #[cfg(not(feature = "test-support"))]
     pub(crate) use super::logical_keys::{
         LogicalKey, MAX_RECORD_ID_BYTES, MAX_TREE_KEY_BYTES, TreeKey, decode_key, header_key,
-        index_id_allocator_key, index_range, leaf_counter_key, leaf_counter_range, location_key,
-        maintenance_hint_bucket_range, maintenance_hint_key, maintenance_hint_range, manifest_key,
-        partition_key_allocator_key, partition_range, payload_key, record_key, tree_manifest_key,
-        tree_manifest_range,
+        index_id_allocator_key, index_range, key_allocator_key, leaf_counter_key,
+        leaf_counter_range, location_key, maintenance_hint_bucket_range, maintenance_hint_key,
+        maintenance_hint_range, manifest_key, partition_range, payload_key, record_key,
+        tree_manifest_key, tree_manifest_range, tree_reverse_key,
     };
 
     #[cfg(all(not(feature = "test-support"), test))]
@@ -83,13 +84,14 @@ pub mod keys {
     };
 
     pub(crate) use super::logical_keys::{
-        MANIFEST_KEY_LEN, PartitionMetaKey, PartitionMetaKind, child_delta_epoch_range,
-        child_delta_prefix, child_entry_range, encode_key, encode_partition_meta_key,
-        encode_partition_meta_keys_slab, encode_record_keys, leaf_body_range,
-        leaf_counter_precedes, leaf_entry_range, location_key_len, maintenance_hint_key_len,
-        parse_raw_child_delta_key, partition_child_key_len, partition_metadata_key_len,
-        serving_data_range, successor, tree_key_hash, tree_leaf_counter_range,
-        tree_manifest_plan_range, tree_partition_range,
+        LEAF_COUNTER_KEY_LEN, MAINTENANCE_HINT_KEY_LEN, MANIFEST_KEY_LEN, PARTITION_CHILD_KEY_LEN,
+        PARTITION_METADATA_KEY_LEN, PartitionMetaKey, PartitionMetaKind, TREE_REVERSE_KEY_LEN,
+        child_delta_epoch_range, child_delta_prefix, child_entry_range, encode_key,
+        encode_partition_meta_key, encode_partition_meta_keys_slab, encode_record_keys,
+        leaf_body_range, leaf_counter_precedes, leaf_entry_range, location_key_len,
+        parse_raw_child_delta_key, serving_data_range, successor, tree_key_hash,
+        tree_leaf_counter_range, tree_manifest_key_len, tree_manifest_plan_range,
+        tree_partition_range,
     };
 }
 

@@ -117,7 +117,7 @@ otherwise (`InvalidArgument`). `Runtime::shutdown` awaits
 A Backend Namespace contains name mappings and never-reused Logical Index IDs.
 Create reserves an ID and atomically inserts the name mapping and Active
 Manifest. Bulk Build instead reserves a hidden Building Manifest and an initial
-`BuildState` (`0x05`) embedding the immutable source identity and construction
+`BuildState` (`0x06`) embedding the immutable source identity and construction
 options; [publication](bulk-build.md#35-unit-receipts-and-publication)
 transitions it to Active after exact conservation checks. ID gaps are valid.
 Drop executes as a single atomic transaction that range-clears the index's
@@ -143,7 +143,7 @@ and `Manifest`).
 keys. Every key starts with a 1-byte scope tag (`0x00` Namespace, `0x01` Index).
 `Index`-scoped keys start with `[0x01][index_id: u64 BE][kind: u8]` so dropping a
 Logical Index owns one contiguous logical range (`serving_data_range` covers
-kinds `0x01..0x05`). Physical adapters prepend their own bounded namespace prefix
+kinds `0x01..0x06`). Physical adapters prepend their own bounded namespace prefix
 without a second escaping pass.
 
 | Scope / Kind | Subkind | Key suffix layout | Purpose |
@@ -154,26 +154,32 @@ without a second escaping pass.
 | `0x01 / 0x01` `RecordGroup` | `0x00` `Record` | `[escaped_id][0x00]` | Source `VectorRecord` |
 | `0x01 / 0x01` `RecordGroup` | `0x01` `Location` | `[escaped_id][0x01]` | Authoritative `RecordLocation` (adjacent to `Record`) |
 | `0x01 / 0x01` `RecordGroup` | `0x02` `Payload` | `[escaped_id][0x02]` | Optional `OpaquePayload` |
-| `0x01 / 0x02` `LeafCounter` | — | `[tree_key][pk: u64 BE]` | Level-1 exact entry count and cache epoch, updated by commutative adds; a dense family outside partition bodies so per-leaf search reads stay block-cache resident even when adds leave operands across LSM levels |
-| `0x01 / 0x03` `TreeManifest` | — | `[tree_key]` | Per-tree directory entry & authoritative root `PartitionKey` |
-| `0x01 / 0x04` `Partition` | `0x00` `Header` | `[tree_key][pk: u64 BE][0x00]` | Partition structure (level, advisory `parent_hint`, inline transition); internal partitions also hold count, cache epoch, and `child_digest` |
-| `0x01 / 0x04` `Partition` | `0x03` `LeafCenter` | `[tree_key][pk: u64 BE][0x03]` | Immutable leaf encoding center (exists **iff** `level == 1`); sorts directly before the leaf's entries so one range read returns a whole leaf body |
-| `0x01 / 0x04` `Partition` | `0x04` `LeafEntry` | `[tree_key][pk: u64 BE][0x04][escaped_id]` | Searchable leaf entry (non-Tree-Key fields + center-relative RaBitQ code; ID in key) |
-| `0x01 / 0x04` `Partition` | `0x05` `ChildEntry` | `[tree_key][pk: u64 BE][0x05][child_pk: u64 BE]` | Child centroid & dispersion (`child_pk` in key) |
-| `0x01 / 0x04` `Partition` | `0x0A` `ChildDelta` | `[tree_key][pk: u64 BE][0x0A][epoch: u64 BE]` | Internal membership commit delta (`added`/`removed` keys, rolling window `256`) |
-| `0x01 / 0x05` `BuildState` | — | `—` | Authoritative Bulk Build request identity, epoch, writer fence, Shard Map binding |
-| `0x01 / 0x06` `PartitionKeyAllocator` | — | `—` | Index-wide monotonic `PartitionKey` allocator high-water mark (reserved in chunks of `65,536`) |
-| `0x01 / 0x07` `MaintenanceHint` | — | `[bucket: u16 BE][tree_key][pk: u64 BE]` | Hash-sharded advisory zero-value key (`bucket = xxh3_64(tree_key \|\| pk_be) as u16`; mismatched bucket is `Corruption`) |
+| `0x01 / 0x02` `LeafCounter` | — | `[tree_id: u64 BE][pk: u64 BE]` | Level-1 exact entry count and cache epoch, updated by commutative adds; a dense family outside partition bodies so per-leaf search reads stay block-cache resident even when adds leave operands across LSM levels |
+| `0x01 / 0x03` `TreeManifest` | — | `[tree_key]` | Per-tree ordered directory entry mapping canonical `TreeKey` to immutable `TreeId` and authoritative root `PartitionKey` |
+| `0x01 / 0x04` `TreeReverse` | — | `[tree_id: u64 BE]` | Immutable reverse binding from `TreeId` back to canonical `TreeKey` (sorts directly after `TreeManifest` `0x03` and before `Partition` `0x05`) |
+| `0x01 / 0x05` `Partition` | `0x00` `Header` | `[tree_id: u64 BE][pk: u64 BE][0x00]` | Partition structure (level, advisory `parent_hint`, inline transition); internal partitions also hold count, cache epoch, and `child_digest` |
+| `0x01 / 0x05` `Partition` | `0x03` `LeafCenter` | `[tree_id: u64 BE][pk: u64 BE][0x03]` | Immutable leaf encoding center (exists **iff** `level == 1`); sorts directly before the leaf's entries so one range read returns a whole leaf body |
+| `0x01 / 0x05` `Partition` | `0x04` `LeafEntry` | `[tree_id: u64 BE][pk: u64 BE][0x04][escaped_id]` | Searchable leaf entry (non-Tree-Key fields + center-relative RaBitQ code; ID in key) |
+| `0x01 / 0x05` `Partition` | `0x05` `ChildEntry` | `[tree_id: u64 BE][pk: u64 BE][0x05][child_pk: u64 BE]` | Child centroid & dispersion (`child_pk` in key) |
+| `0x01 / 0x05` `Partition` | `0x0A` `ChildDelta` | `[tree_id: u64 BE][pk: u64 BE][0x0A][epoch: u64 BE]` | Internal membership commit delta (`added`/`removed` keys, rolling window `256`) |
+| `0x01 / 0x06` `BuildState` | — | `—` | Authoritative Bulk Build request identity, epoch, writer fence, Shard Map binding |
+| `0x01 / 0x07` `KeyAllocator` | — | `—` | Index-wide monotonic `u64` allocator high-water mark shared by never-reused `TreeId`s and `PartitionKey`s (reserved in chunks of `65,536`) |
+| `0x01 / 0x08` `MaintenanceHint` | — | `[bucket: u16 BE][tree_id: u64 BE][pk: u64 BE]` | Hash-sharded advisory zero-value key (`bucket = xxh3_64(tree_id_be \|\| pk_be) as u16`; mismatched bucket is `Corruption`) |
 
-Tree-local keys embed the canonical encoded Tree Key directly; there is no Tree
-ID. The Tree Key codec is memcomparable: byte ordering exactly matches typed
-comparison and supports field-prefix half-open ranges. String fields and escaped
-Record IDs encode `0x00` as `00 FF` and terminate with `00 00`; no other byte
-may follow an unescaped `00`. The terminator sorts before every continuation and
-delimits the field independently of the next field or logical-key suffix. Bulk
-forest projections use the same framing before vector bytes. Decoders reject
-unknown tags, duplicate fields, noncanonical values, nonzero padding, and
-trailing bytes fail closed as `Corruption`.
+Only `TreeManifest` (`0x03`) embeds the variable-length canonical `TreeKey` in
+its key (and `TreeReverse` at `0x04 / [tree_id]` stores it in its value
+so maintenance root splits, stale-parent discovery, and offline verification can
+map `TreeId -> TreeKey` with one point read). All partition, counter, hint, and
+location keys embed the fixed 8-byte `TreeId`, bounding partition/location key
+lengths independently of `TreeKey` size (up to `8 KiB`). The Tree Key codec is
+memcomparable: byte ordering exactly matches typed comparison and supports
+field-prefix half-open ranges. String fields and escaped Record IDs encode
+`0x00` as `00 FF` and terminate with `00 00`; no other byte may follow an
+unescaped `00`. The terminator sorts before every continuation and delimits the
+field independently of the next field or logical-key suffix. Bulk forest
+projections use the same framing before vector bytes. Decoders reject unknown
+tags, duplicate fields, noncanonical values, nonzero padding, and trailing bytes
+fail closed as `Corruption`.
 
 ## 6. Persistent values
 
@@ -197,10 +203,10 @@ encodings return `Corruption`.
 | `0x00` | `IndexIdAllocator` | `u64 BE` high-water mark |
 | `0x01` | `IndexNameEntry` | `u64 BE` `logical_index_id` |
 | `0x02` | `IndexManifest` | `u16` format, `u8` lifecycle, `u64` id, `u32` dim, `u8` metric, fields (`name`, `data_type`, `nullable`), tree fields, 4 `u32` capacities (`leaf_min/max`, `internal_min/max`), 32B rotation seed |
-| `0x03` | `TreeManifest` | `u64 BE` authoritative `root` `PartitionKey` (9B total; initial tree root is `PartitionKey(1)`, advancing to a freshly allocated level `L + 1` root on every root split) |
+| `0x03` | `TreeManifest` | `u64 BE` immutable `tree_id` (`>= 1`), `u64 BE` authoritative `root` `PartitionKey` (17B total; zero-Tree-Key uses `TreeId(1)`, keyed trees allocate online `TreeId >= 2` from `KeyAllocator` or deterministic Bulk Build `TreeId >= 1`; initial tree root is `PartitionKey(1)`, advancing to a freshly allocated level `L + 1` root on every root split) |
 | `0x04` | `VectorRecord` | `[f32 LE; dim]`, `[TypedValue; schema.fields().len()]` (Record ID is in the key; field count comes from `IndexManifest`) |
 | `0x05` | `OpaquePayload` | `sized32` raw bytes |
-| `0x06` | `RecordLocation` | `sized32` `TreeKey`, `u64 BE` leaf `PartitionKey` |
+| `0x06` | `RecordLocation` | `u64 BE` `TreeId`, `u64 BE` leaf `PartitionKey` (17B fixed total) |
 | `0x07` | `PartitionHeader` | Structure (13B + transition): `u32` level (immutable), `u64` advisory `parent_hint` (`0` iff current tree root, which must be `Ready`), `u8` state (`0=Ready` +0B, `1=ReceivingSplit` +`u64 source`, `2=DrainingSplit` +`u64 left, right`, `3=Merging` +0B); internal (`level > 1`): +28B (`u32` count, `u64` `cache_epoch`, 16B big-endian homomorphic `child_digest`) |
 | `0x09` | `ChildEntry` | `[u8; 8 + dim]` absolute `i8` centroid code ([Search](search.md#1-vector-and-distance-semantics)), `f64 BE` dispersion in `[0, 1]` (`-0.0` rejected; child `PartitionKey` is in the key) |
 | `0x0a` | `LeafEntry` | `[TypedValue; non_tree_key_fields]` (no count prefix; 0B on pure-vector/TK-only), `[u8; 20 + B * 8 * ceil(dim / 64)]` center-relative RaBitQ code (`B = 2` for `dim <= 256`, `B = 1` for `dim > 256`; [Search](search.md#22-leaf-entry-code); Record ID is in the key) |
@@ -208,7 +214,8 @@ encodings return `Corruption`.
 | `0x0d` | `BuildState` | Fixed 84B body: 32B `request_id`, `u64 BE` `expected_items`, `u64 BE` `epoch` (`0` = unclaimed), 32B Shard Map digest, `u32 BE` unit count (digest and count are zero when `epoch == 0`; digest is non-zero when `epoch >= 1`) |
 | `0x15` | `ChildDelta` | `sized32<u64 BE>` `added`, `sized32<u64 BE>` `removed` (strictly ascending, disjoint, non-empty) |
 | `0x16` | `LeafCounter` | `u64 LE` entry count, `u64 LE` `cache_epoch` (17B with tag) |
-| `0x17` | `PartitionKeyAllocator` | `u64 BE` index-wide high-water mark (9B total; initialized to `1` on `create_index` and to `max_partition_key` on Bulk Build publication) |
+| `0x17` | `KeyAllocator` | `u64 BE` index-wide high-water mark (9B total; initialized to `1` on `create_index` and to `max(max_tree_id, max_partition_key)` on Bulk Build publication) |
+| `0x18` | `TreeReverse` | `sized32` canonical encoded `TreeKey` bytes (validated against `IndexManifest` `TreeKeySchema`; immutable once installed) |
 | `—` | `MaintenanceHint` | Tagless 0-byte empty slice `b""` |
 
 Key structural invariants on serving values:
@@ -299,8 +306,9 @@ Bulk Build stage artifacts and tokens use `storage::FORMAT_VERSION = 1`:
   codecs without redundant per-frame or per-file checksumming.
 - **Writer Grant and Unit Receipt**: the same frame with kind bytes `17` and
   `16` and canonical big-endian bodies; receipts sort partition spans by
-  `(Tree Key, first)` and Tree Manifests by Tree Key, and decoding rejects
-  unsorted or duplicate entries.
+  `(TreeId, first)` and Tree Manifests by `TreeKey` (with each manifest carrying
+  its assigned `TreeId` and `root`), and decoding rejects unsorted or duplicate
+  entries.
 - **Homomorphic multiset digest**: a 128-bit wrapping `u128` sum of
   domain-separated `xxh3_128` evaluations (matching `PartitionHeader::child_digest`),
   carried inside opaque Unit Receipts and never persisted in the backend.

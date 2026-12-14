@@ -19,14 +19,16 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 
-use crate::api::{Error, ErrorKind, PartitionKey, Result};
+#[cfg(feature = "test-support")]
+use crate::api::OperationOptions;
+use crate::api::{Error, ErrorKind, PartitionKey, Result, TreeId};
 use crate::observe::labels::{FixupKind, Operation};
 #[cfg(feature = "test-support")]
-use crate::runtime::RetryPolicy;
+use crate::runtime::{RetryPolicy, Runtime};
 use crate::runtime::{reads, writes};
 use crate::search::rabitq::{CentroidQuery, LeafCenter};
 use crate::storage::backend::{Backend, ReadOps, WriteTxn};
-use crate::storage::keys::{LogicalKey, TreeKey};
+use crate::storage::keys::LogicalKey;
 use crate::storage::topology::Fence;
 use crate::storage::values::{
     IndexManifest, PartitionHeader, PartitionTransition, expect_leaf_center,
@@ -118,11 +120,52 @@ pub enum Advance {
 pub async fn expose_targets<B: Backend>(
     backend: &B,
     manifest: &IndexManifest,
-    tree_key: &TreeKey,
+    tree_id: TreeId,
     source: PartitionKey,
     retry: &RetryPolicy,
 ) -> Result<TargetExposure> {
-    let Some(observed) = reads::open_authority_read(backend, manifest, tree_key, source).await?
+    expose_targets_ctx(
+        backend,
+        manifest,
+        tree_id,
+        source,
+        StepContext::standalone(retry),
+    )
+    .await
+}
+
+/// Same as [`expose_targets`], using `runtime`'s pooled `KeyPool` and cache.
+#[cfg(feature = "test-support")]
+pub async fn expose_targets_in_runtime<B: Backend>(
+    runtime: &Runtime<B>,
+    manifest: &IndexManifest,
+    tree_id: TreeId,
+    source: PartitionKey,
+    retry: &RetryPolicy,
+) -> Result<TargetExposure> {
+    let inner = runtime.inner();
+    let (_admission, backend) = inner
+        .admit(Operation::OpenIndex, &OperationOptions::default())
+        .await?;
+    expose_targets_ctx(
+        backend.as_ref(),
+        manifest,
+        tree_id,
+        source,
+        inner.step_context(retry),
+    )
+    .await
+}
+
+#[cfg(feature = "test-support")]
+async fn expose_targets_ctx<B: Backend>(
+    backend: &B,
+    manifest: &IndexManifest,
+    tree_id: TreeId,
+    source: PartitionKey,
+    ctx: StepContext<'_, B>,
+) -> Result<TargetExposure> {
+    let Some(observed) = reads::open_authority_read(backend, manifest, tree_id, source).await?
     else {
         return Ok(TargetExposure::SourceAdvanced);
     };
@@ -135,10 +178,9 @@ pub async fn expose_targets<B: Backend>(
         }
         _ => return Ok(TargetExposure::SourceAdvanced),
     }
-    let ctx = StepContext::standalone(retry);
     let centroids = training::train_split_centroids_observed(
         observed.txn,
-        tree_key,
+        tree_id,
         source,
         header,
         ctx.cache,
@@ -148,7 +190,7 @@ pub async fn expose_targets<B: Backend>(
     match start_split_txn(
         backend,
         manifest,
-        tree_key,
+        tree_id,
         source,
         header.is_root(),
         ctx,
@@ -246,7 +288,7 @@ impl SplitDrainCache {
 async fn split_leaf_start<B: Backend>(
     backend: &B,
     manifest: &IndexManifest,
-    tree_key: &TreeKey,
+    tree_id: TreeId,
     source: PartitionKey,
     ctx: StepContext<'_, B>,
     observed: reads::PartitionRead<'_, B::ReadTxn<'_>>,
@@ -254,7 +296,7 @@ async fn split_leaf_start<B: Backend>(
     let is_root = observed.header.is_root();
     let trained = training::train_leaf_split_snapshot(
         observed.txn,
-        tree_key,
+        tree_id,
         source,
         observed.header,
         ctx.cancel,
@@ -269,7 +311,7 @@ async fn split_leaf_start<B: Backend>(
     let outcome = start_split_txn(
         backend,
         manifest,
-        tree_key,
+        tree_id,
         source,
         is_root,
         ctx,
@@ -280,7 +322,7 @@ async fn split_leaf_start<B: Backend>(
     // Install newly committed immutable target `LeafCenter`s into the cache
     // when this call persisted `trained.centroids`.
     if let Some(cache) = ctx.cache {
-        match outcome {
+        match &outcome {
             topology::SplitStart::CompletedAtomic { left, right, .. }
             | topology::SplitStart::Exposure(topology::ExposeOutcome::Exposed {
                 left,
@@ -291,13 +333,13 @@ async fn split_leaf_start<B: Backend>(
                     manifest.logical_index_id(),
                     [
                         (
-                            tree_key.clone(),
-                            left,
+                            tree_id,
+                            *left,
                             Arc::new(trained.centroids.left().code().clone()),
                         ),
                         (
-                            tree_key.clone(),
-                            right,
+                            tree_id,
+                            *right,
                             Arc::new(trained.centroids.right().code().clone()),
                         ),
                     ],
@@ -306,7 +348,7 @@ async fn split_leaf_start<B: Backend>(
             _ => {}
         }
     }
-    let drain_cache = match outcome {
+    let drain_cache = match &outcome {
         topology::SplitStart::Exposure(
             topology::ExposeOutcome::Exposed { .. }
             | topology::ExposeOutcome::AlreadyExposed { .. },
@@ -328,7 +370,7 @@ async fn split_leaf_start<B: Backend>(
 async fn start_split_txn<B: Backend>(
     backend: &B,
     manifest: &IndexManifest,
-    tree_key: &TreeKey,
+    tree_id: TreeId,
     source: PartitionKey,
     is_root: bool,
     ctx: StepContext<'_, B>,
@@ -348,7 +390,7 @@ async fn start_split_txn<B: Backend>(
                 let source_centroid = is_root.then(|| centroids.source());
                 let outcome = topology::split_or_expose(
                     txn,
-                    tree_key,
+                    tree_id,
                     source,
                     reserved,
                     target_centroids,
@@ -375,16 +417,16 @@ async fn start_split_txn<B: Backend>(
     )
     .await?;
     if let Some(runtime) = ctx.runtime {
-        match outcome {
+        match &outcome {
             topology::SplitStart::CompletedAtomic {
-                new_root: Some(new_root),
+                new_root: Some((new_root, tree_key)),
                 ..
             }
             | topology::SplitStart::Exposure(topology::ExposeOutcome::Exposed {
-                new_root: Some((new_root, _)),
+                new_root: Some((new_root, _, tree_key)),
                 ..
             }) => {
-                runtime.note_tree_root(manifest.logical_index_id(), tree_key, new_root);
+                runtime.note_tree_root(manifest.logical_index_id(), tree_key, tree_id, *new_root);
             }
             _ => {}
         }
@@ -414,31 +456,14 @@ async fn reserve_split_keys<B: Backend>(
         Operation::SplitFixup,
         |txn| {
             writes::boxed_step(async move {
-                tree_manifest::reserve_partition_keys(txn, needed)
+                tree_manifest::reserve_keys(txn, needed)
                     .await
                     .map(writes::StepControl::Commit)
             })
         },
     )
     .await?;
-    if reservation.count() != u64::from(needed) {
-        return Err(Error::new(ErrorKind::IdExhausted));
-    }
-    let first = reservation.next();
-    if is_root {
-        let left =
-            PartitionKey::new(first.get() + 1).map_err(|_| Error::new(ErrorKind::Corruption))?;
-        Ok(topology::ReservedSplitKeys::root(
-            first,
-            left,
-            reservation.last(),
-        ))
-    } else {
-        Ok(topology::ReservedSplitKeys::non_root(
-            first,
-            reservation.last(),
-        ))
-    }
+    topology::ReservedSplitKeys::consecutive(reservation.next_partition(), is_root)
 }
 
 /// Moves one bounded batch of source entries to their nearer split target.
@@ -446,18 +471,18 @@ async fn reserve_split_keys<B: Backend>(
 pub async fn drain_batch<B: Backend>(
     backend: &B,
     manifest: &IndexManifest,
-    tree_key: &TreeKey,
+    tree_id: TreeId,
     source: PartitionKey,
     retry: &RetryPolicy,
 ) -> Result<DrainStep> {
-    let Some(observed) = reads::open_authority_read(backend, manifest, tree_key, source).await?
+    let Some(observed) = reads::open_authority_read(backend, manifest, tree_id, source).await?
     else {
         return Ok(DrainStep::SourceAdvanced);
     };
     match drain_observed(
         backend,
         manifest,
-        tree_key,
+        tree_id,
         source,
         StepContext::standalone(retry),
         observed,
@@ -480,14 +505,14 @@ pub async fn drain_batch<B: Backend>(
 async fn load_split_leaf_centers<T: ReadOps>(
     read: &mut ReadLogicalTxn<'_, T>,
     manifest: &IndexManifest,
-    tree_key: &TreeKey,
+    tree_id: TreeId,
     left: PartitionKey,
     right: PartitionKey,
     cache: Option<&crate::search::cache::PartitionCache>,
 ) -> Result<(Arc<LeafCenter>, Arc<LeafCenter>)> {
     let index = manifest.logical_index_id();
-    let mut left_center = cache.and_then(|c| c.lookup_leaf_center(index, tree_key, left));
-    let mut right_center = cache.and_then(|c| c.lookup_leaf_center(index, tree_key, right));
+    let mut left_center = cache.and_then(|c| c.lookup_leaf_center(index, tree_id, left));
+    let mut right_center = cache.and_then(|c| c.lookup_leaf_center(index, tree_id, right));
 
     let mut missing = Vec::new();
     if left_center.is_none() {
@@ -501,7 +526,7 @@ async fn load_split_leaf_centers<T: ReadOps>(
             .iter()
             .map(|&partition| LogicalKey::LeafCenter {
                 index,
-                tree_key: tree_key.clone(),
+                tree_id,
                 partition,
             })
             .collect();
@@ -515,7 +540,7 @@ async fn load_split_leaf_centers<T: ReadOps>(
                 .ok_or_else(|| Error::new(ErrorKind::Corruption))?
                 .into_center();
             let center = Arc::new(center);
-            to_install.push((tree_key.clone(), partition, Arc::clone(&center)));
+            to_install.push((tree_id, partition, Arc::clone(&center)));
             if partition == left {
                 left_center = Some(center);
             } else {
@@ -537,7 +562,7 @@ async fn load_split_leaf_centers<T: ReadOps>(
 async fn drain_observed<B: Backend>(
     backend: &B,
     manifest: &IndexManifest,
-    tree_key: &TreeKey,
+    tree_id: TreeId,
     source: PartitionKey,
     ctx: StepContext<'_, B>,
     observed: reads::PartitionRead<'_, B::ReadTxn<'_>>,
@@ -554,7 +579,7 @@ async fn drain_observed<B: Backend>(
     let Some(scanned) = drain::next_drain_batch(
         &mut read,
         manifest,
-        tree_key,
+        tree_id,
         source,
         source_header,
         DrainMode::Split,
@@ -580,7 +605,7 @@ async fn drain_observed<B: Backend>(
     let scored_batch = match scanned.kind {
         DrainBatch::Leaf(ids) => {
             let (left_center, right_center) =
-                load_split_leaf_centers(&mut read, manifest, tree_key, left, right, ctx.cache)
+                load_split_leaf_centers(&mut read, manifest, tree_id, left, right, ctx.cache)
                     .await?;
             if left_center.dimension() != dim || right_center.dimension() != dim {
                 return Err(Error::new(ErrorKind::Corruption));
@@ -654,7 +679,7 @@ async fn drain_observed<B: Backend>(
             let [left_centroid, right_centroid] = topology::read_split_target_centroids(
                 &mut read,
                 manifest,
-                tree_key,
+                tree_id,
                 source_header,
                 left,
                 right,
@@ -697,7 +722,7 @@ async fn drain_observed<B: Backend>(
         |txn| {
             let plan = &plan;
             writes::boxed_step(async move {
-                drain_attempt(txn, manifest, tree_key, source, plan)
+                drain_attempt(txn, manifest, tree_id, source, plan)
                     .await
                     .map(writes::StepControl::Commit)
             })
@@ -738,7 +763,7 @@ struct DrainPlan {
 async fn drain_attempt<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
     manifest: &IndexManifest,
-    tree_key: &TreeKey,
+    tree_id: TreeId,
     source: PartitionKey,
     plan: &DrainPlan,
 ) -> Result<DrainOutcome> {
@@ -748,7 +773,7 @@ async fn drain_attempt<T: WriteTxn>(
             drain::warm_drain_keys(
                 txn,
                 manifest,
-                tree_key,
+                tree_id,
                 source,
                 WarmTargets(&[plan.left, plan.right]),
                 WarmCandidates::Leaf(ids),
@@ -760,7 +785,7 @@ async fn drain_attempt<T: WriteTxn>(
             drain::warm_drain_keys(
                 txn,
                 manifest,
-                tree_key,
+                tree_id,
                 source,
                 WarmTargets(&[plan.left, plan.right]),
                 WarmCandidates::Child(&child_keys),
@@ -773,7 +798,7 @@ async fn drain_attempt<T: WriteTxn>(
     // from the warmed transaction-local cache. Only structure is fenced: the
     // batch protects every entry it moves, and counts move commutatively.
     let Some(source_header) =
-        topology::header_for_update(txn, index, tree_key, source, Fence::Structure).await?
+        topology::header_for_update(txn, index, tree_id, source, Fence::Structure).await?
     else {
         return Ok(DrainOutcome::SourceAdvanced);
     };
@@ -791,7 +816,7 @@ async fn drain_attempt<T: WriteTxn>(
     // Both targets' structure is fenced; their views carry the counts used as
     // balance hints. A target whose structure contradicts the persisted
     // `DrainingSplit` pair is Corruption.
-    let targets = topology::lock_split_targets(txn, tree_key, source, source_header).await?;
+    let targets = topology::lock_split_targets(txn, tree_id, source, source_header).await?;
     let target_count = |target| {
         targets
             .header(target)
@@ -813,7 +838,7 @@ async fn drain_attempt<T: WriteTxn>(
             routings,
         } => {
             let raw_entries =
-                topology::read_raw_leaf_drain_candidates(txn, tree_key, source, ids).await?;
+                topology::read_raw_leaf_drain_candidates(txn, tree_id, source, ids).await?;
             let mut entries = Vec::with_capacity(ids.len());
             let dim = manifest.config().dimension();
             for (((id, &(left_distance, right_distance)), maybe_raw), routing) in ids
@@ -833,14 +858,14 @@ async fn drain_attempt<T: WriteTxn>(
                     });
                 }
             }
-            topology::relocate_raw_leaf_entries(txn, tree_key, &targets, &entries)
+            topology::relocate_raw_leaf_entries(txn, tree_id, &targets, &entries)
                 .await?
                 .0
         }
         SplitDrainBatch::Child(candidates) => {
             let child_keys: Vec<PartitionKey> = candidates.iter().map(|c| c.child).collect();
             let entries =
-                topology::read_child_drain_candidates(txn, tree_key, source, &child_keys).await?;
+                topology::read_child_drain_candidates(txn, tree_id, source, &child_keys).await?;
             let mut moves = Vec::with_capacity(entries.len());
             for (candidate, maybe_entry) in candidates.iter().zip(entries) {
                 if let Some(entry) = maybe_entry {
@@ -853,7 +878,7 @@ async fn drain_attempt<T: WriteTxn>(
                     moves.push((candidate.child, entry, target));
                 }
             }
-            topology::relocate_child_entries(txn, tree_key, &targets, moves)
+            topology::relocate_child_entries(txn, tree_id, &targets, moves)
                 .await?
                 .0
         }
@@ -872,14 +897,14 @@ async fn drain_attempt<T: WriteTxn>(
 pub async fn complete_split<B: Backend>(
     backend: &B,
     manifest: &IndexManifest,
-    tree_key: &TreeKey,
+    tree_id: TreeId,
     source: PartitionKey,
     retry: &RetryPolicy,
 ) -> Result<topology::FinalizeOutcome> {
     complete_split_txn(
         backend,
         manifest,
-        tree_key,
+        tree_id,
         source,
         StepContext::standalone(retry),
     )
@@ -889,7 +914,7 @@ pub async fn complete_split<B: Backend>(
 async fn complete_split_txn<B: Backend>(
     backend: &B,
     manifest: &IndexManifest,
-    tree_key: &TreeKey,
+    tree_id: TreeId,
     source: PartitionKey,
     ctx: StepContext<'_, B>,
 ) -> Result<topology::FinalizeOutcome> {
@@ -901,7 +926,7 @@ async fn complete_split_txn<B: Backend>(
         Operation::SplitFixup,
         |txn| {
             writes::boxed_step(async move {
-                topology::finalize_split(txn, tree_key, source)
+                topology::finalize_split(txn, tree_id, source)
                     .await
                     .map(writes::StepControl::Commit)
             })
@@ -918,7 +943,7 @@ async fn complete_split_txn<B: Backend>(
 async fn start_split<B: Backend>(
     backend: &B,
     manifest: &IndexManifest,
-    tree_key: &TreeKey,
+    tree_id: TreeId,
     partition: PartitionKey,
     ctx: StepContext<'_, B>,
     authority: reads::PartitionRead<'_, B::ReadTxn<'_>>,
@@ -928,11 +953,11 @@ async fn start_split<B: Backend>(
         return Ok(None);
     }
     let started = if header.level() == 1 {
-        split_leaf_start(backend, manifest, tree_key, partition, ctx, authority).await?
+        split_leaf_start(backend, manifest, tree_id, partition, ctx, authority).await?
     } else {
         let centroids = training::train_split_centroids_observed(
             authority.txn,
-            tree_key,
+            tree_id,
             partition,
             header,
             ctx.cache,
@@ -942,7 +967,7 @@ async fn start_split<B: Backend>(
         let outcome = start_split_txn(
             backend,
             manifest,
-            tree_key,
+            tree_id,
             partition,
             header.is_root(),
             ctx,
@@ -962,20 +987,59 @@ async fn start_split<B: Backend>(
 pub async fn advance<B: Backend>(
     backend: &B,
     manifest: &IndexManifest,
-    tree_key: &TreeKey,
+    tree_id: TreeId,
     partition: PartitionKey,
     retry: &RetryPolicy,
 ) -> Result<Advance> {
-    let Some(authority) =
-        reads::open_authority_read(backend, manifest, tree_key, partition).await?
+    advance_ctx(
+        backend,
+        manifest,
+        tree_id,
+        partition,
+        StepContext::standalone(retry),
+    )
+    .await
+}
+
+/// Same as [`advance`], using `runtime`'s pooled `KeyPool` and cache.
+#[cfg(feature = "test-support")]
+pub async fn advance_in_runtime<B: Backend>(
+    runtime: &Runtime<B>,
+    manifest: &IndexManifest,
+    tree_id: TreeId,
+    partition: PartitionKey,
+    retry: &RetryPolicy,
+) -> Result<Advance> {
+    let inner = runtime.inner();
+    let (_admission, backend) = inner
+        .admit(Operation::OpenIndex, &OperationOptions::default())
+        .await?;
+    advance_ctx(
+        backend.as_ref(),
+        manifest,
+        tree_id,
+        partition,
+        inner.step_context(retry),
+    )
+    .await
+}
+
+#[cfg(feature = "test-support")]
+async fn advance_ctx<B: Backend>(
+    backend: &B,
+    manifest: &IndexManifest,
+    tree_id: TreeId,
+    partition: PartitionKey,
+    ctx: StepContext<'_, B>,
+) -> Result<Advance> {
+    let Some(authority) = reads::open_authority_read(backend, manifest, tree_id, partition).await?
     else {
         return Ok(Advance::Idle);
     };
-    let ctx = StepContext::standalone(retry);
     let header = authority.header;
     match header.transition() {
         PartitionTransition::Ready => Ok(
-            match start_split(backend, manifest, tree_key, partition, ctx, authority).await? {
+            match start_split(backend, manifest, tree_id, partition, ctx, authority).await? {
                 Some((
                     topology::SplitStart::CompletedAtomic {
                         left,
@@ -988,7 +1052,9 @@ pub async fn advance<B: Backend>(
                 )) => Advance::Completed {
                     left,
                     right,
-                    parent: updated_parent.map(|(p, _, _)| p).or(new_root),
+                    parent: updated_parent
+                        .map(|(p, _, _)| p)
+                        .or_else(|| new_root.map(|(p, _)| p)),
                 },
                 Some((
                     topology::SplitStart::Exposure(
@@ -1002,7 +1068,7 @@ pub async fn advance<B: Backend>(
         ),
         PartitionTransition::DrainingSplit { left, right } => {
             match drain_observed(
-                backend, manifest, tree_key, partition, ctx, authority, &mut None,
+                backend, manifest, tree_id, partition, ctx, authority, &mut None,
             )
             .await?
             {
@@ -1010,7 +1076,7 @@ pub async fn advance<B: Backend>(
                     moved,
                     remaining: 0,
                     ..
-                } => match complete_split_txn(backend, manifest, tree_key, partition, ctx).await? {
+                } => match complete_split_txn(backend, manifest, tree_id, partition, ctx).await? {
                     topology::FinalizeOutcome::Finalized { parent, .. } => Ok(Advance::Completed {
                         left,
                         right,
@@ -1051,7 +1117,7 @@ pub async fn advance<B: Backend>(
 pub(crate) async fn advance_observed<B: Backend>(
     backend: &B,
     manifest: &IndexManifest,
-    tree_key: &TreeKey,
+    tree_id: TreeId,
     partition: PartitionKey,
     ctx: StepContext<'_, B>,
     authority: reads::PartitionRead<'_, B::ReadTxn<'_>>,
@@ -1061,7 +1127,7 @@ pub(crate) async fn advance_observed<B: Backend>(
     match header.transition() {
         PartitionTransition::Ready => {
             let started =
-                start_split(backend, manifest, tree_key, partition, ctx, authority).await?;
+                start_split(backend, manifest, tree_id, partition, ctx, authority).await?;
             let (outcome, next_cache) = match started {
                 Some((outcome, next_cache)) => (Some(outcome), next_cache),
                 None => (None, None),
@@ -1094,7 +1160,7 @@ pub(crate) async fn advance_observed<B: Backend>(
                     {
                         followups.push(parent);
                     }
-                    if let Some((root_pk, root_header)) = new_root
+                    if let Some((root_pk, root_header, _)) = new_root
                         && maintenance_hints::is_actionable(manifest.config(), root_header)
                     {
                         followups.push(root_pk);
@@ -1116,7 +1182,7 @@ pub(crate) async fn advance_observed<B: Backend>(
             let drain = drain_observed(
                 backend,
                 manifest,
-                tree_key,
+                tree_id,
                 partition,
                 ctx,
                 authority,
@@ -1127,7 +1193,7 @@ pub(crate) async fn advance_observed<B: Backend>(
                 drain,
                 || super::fixup::split_followups(manifest.config(), left, right, None),
                 || async {
-                    match complete_split_txn(backend, manifest, tree_key, partition, ctx).await? {
+                    match complete_split_txn(backend, manifest, tree_id, partition, ctx).await? {
                         topology::FinalizeOutcome::Finalized {
                             targets,
                             updated_parent,

@@ -12,12 +12,11 @@ use std::time::Instant;
 
 use tracing::{Instrument as _, Span};
 
-use crate::api::{ErrorKind, PartitionKey};
+use crate::api::{ErrorKind, PartitionKey, TreeId};
 use crate::maintenance::fixup::{self as maintenance_fixup, StepStatus};
 use crate::observe::labels::{FixupExecution, FixupKind, FixupStepResult};
 use crate::observe::{metrics, trace};
 use crate::storage::backend::Backend;
-use crate::storage::keys::TreeKey;
 use crate::storage::maintenance_hints;
 use crate::storage::values::IndexManifest;
 
@@ -75,7 +74,7 @@ pub(super) async fn run_worker<B: Backend>(guard: WorkerGuard<B>) {
                 started_epoch,
                 outcome: None,
             };
-            let span = trace::fixup_span(offer.key.index, offer.key.partition, &offer.key.tree_key);
+            let span = trace::fixup_span(offer.key.index, offer.key.partition, offer.key.tree_id);
             let outcome = drive(inner, &offer).instrument(span).await;
             let execution = outcome.execution;
             running.outcome = Some(outcome);
@@ -142,9 +141,7 @@ impl<B: Backend> Drop for RunningFixup<'_, B> {
             let batch = match (open, &outcome) {
                 (true, Some(out)) => queue.offer_batch(
                     &self.offer.manifest,
-                    out.followups
-                        .iter()
-                        .map(|&p| (self.offer.key.tree_key.clone(), p)),
+                    out.followups.iter().map(|&p| (self.offer.key.tree_id, p)),
                 ),
                 _ => AdmissionBatch::default(),
             };
@@ -199,7 +196,7 @@ impl<B: Backend> Drop for RunningFixup<'_, B> {
             if eff.reoffer_stalled {
                 self.inner.offer_fixups(
                     &self.offer.manifest,
-                    [(self.offer.key.tree_key.clone(), self.offer.key.partition)],
+                    [(self.offer.key.tree_id, self.offer.key.partition)],
                 );
             }
         }
@@ -225,7 +222,7 @@ async fn drive<B: Backend>(inner: &Arc<RuntimeInner<B>>, offer: &FixupOffer) -> 
         let (authority, kind) = match maintenance_fixup::preflight(
             &*backend,
             &offer.manifest,
-            &key.tree_key,
+            key.tree_id,
             key.partition,
         )
         .await
@@ -235,7 +232,7 @@ async fn drive<B: Backend>(inner: &Arc<RuntimeInner<B>>, offer: &FixupOffer) -> 
                     clear_stale_hints(
                         &*backend,
                         &offer.manifest,
-                        &[(key.tree_key.clone(), key.partition)],
+                        &[(key.tree_id, key.partition)],
                         &inner.maintenance_cancel,
                     )
                     .await;
@@ -252,7 +249,7 @@ async fn drive<B: Backend>(inner: &Arc<RuntimeInner<B>>, offer: &FixupOffer) -> 
         let step = maintenance_fixup::execute(
             &*backend,
             &offer.manifest,
-            &key.tree_key,
+            key.tree_id,
             key.partition,
             kind,
             authority,
@@ -300,7 +297,7 @@ async fn drive<B: Backend>(inner: &Arc<RuntimeInner<B>>, offer: &FixupOffer) -> 
 pub(super) async fn clear_stale_hints<B: Backend>(
     backend: &B,
     manifest: &IndexManifest,
-    candidates: &[(TreeKey, PartitionKey)],
+    candidates: &[(TreeId, PartitionKey)],
     cancel: &tokio_util::sync::CancellationToken,
 ) {
     if cancel.is_cancelled() {

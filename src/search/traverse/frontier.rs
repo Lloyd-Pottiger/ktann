@@ -11,11 +11,10 @@ use std::collections::btree_map::Entry as BTreeEntry;
 use std::collections::{BTreeMap, BinaryHeap, HashSet};
 use std::num::NonZeroU32;
 
-use crate::api::{Error, ErrorKind, PartitionKey, Result};
+use crate::api::{Error, ErrorKind, PartitionKey, Result, TreeId};
 use crate::search::cache::CachedBody;
 use crate::search::numeric::compare_finite;
 use crate::search::{CoopBudget, beam_width};
-use crate::storage::keys::TreeKey;
 use crate::storage::values::PartitionHeader;
 
 use super::VisitContext;
@@ -149,11 +148,20 @@ impl Frontier {
     /// Seeds the frontier with every eligible tree's authoritative root
     /// (`roots[i]`) in descending order so tree `0` pops first in O(1).
     pub(super) fn seed(
-        trees: &[TreeKey],
+        trees: &[TreeId],
         roots: &[PartitionKey],
         max_internal: u32,
     ) -> Result<Self> {
         debug_assert_eq!(trees.len(), roots.len());
+        if trees.len() > 1 {
+            let mut seen_trees = HashSet::new();
+            seen_trees.try_reserve(trees.len()).map_err(|_| limit())?;
+            for &tree_id in trees {
+                if !seen_trees.insert(tree_id) {
+                    return Err(Error::new(ErrorKind::Corruption));
+                }
+            }
+        }
         let mut frontier = Vec::new();
         frontier
             .try_reserve_exact(trees.len())
@@ -163,8 +171,8 @@ impl Frontier {
         for (ordinal, &root) in roots.iter().enumerate().rev() {
             let ordinal =
                 u32::try_from(ordinal).map_err(|_| Error::new(ErrorKind::LimitExceeded))?;
-            // Tree ordinals are unique within one enumeration, so the root
-            // reference is always new.
+            // Tree IDs (and ordinals) are unique within one enumeration, so
+            // each seeded root reference is always new.
             referenced.insert((ordinal, root));
             frontier.push(FrontierEntry {
                 distance: 0.0,

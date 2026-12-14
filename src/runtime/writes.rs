@@ -991,7 +991,7 @@ mod tests {
             Operation::SplitFixup,
             |txn| {
                 boxed_step(async move {
-                    let _ = tree_manifest::reserve_partition_keys(txn, 1).await?;
+                    let _ = tree_manifest::reserve_keys(txn, 1).await?;
                     Ok(StepControl::Commit(()))
                 })
             },

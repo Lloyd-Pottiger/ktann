@@ -380,13 +380,13 @@ const ALLOWED_LABEL_VALUES: &[(&str, &[&str])] = &[
 ];
 
 /// The documented bounded trace field allowlist: Logical Index ID, Partition
-/// Key, stable Tree Key hash, bounded label strings, counts, and error kinds.
+/// Key, numeric Tree ID, bounded label strings, counts, and error kinds.
 const ALLOWED_TRACE_FIELDS: &[&str] = &[
     "message",
     "operation",
     "logical_index_id",
     "partition_key",
-    "tree_key_hash",
+    "tree_id",
     "kind",
     "attempt",
     "error_kind",

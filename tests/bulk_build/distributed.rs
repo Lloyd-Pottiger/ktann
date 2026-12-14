@@ -105,7 +105,7 @@ impl Cluster {
                     key,
                     LogicalKey::Manifest(_)
                         | LogicalKey::BuildState(_)
-                        | LogicalKey::PartitionKeyAllocator(_)
+                        | LogicalKey::KeyAllocator(_)
                 ) {
                     out.push((item.key().clone(), item.value().clone()));
                 }
@@ -501,6 +501,35 @@ async fn primitives_reject_bad_artifacts_before_writing() {
         .run_units(&mut prepared, &grant, Faults::default())
         .await
         .unwrap();
+
+    // Mutating a record's TreeKey field between Wave 0 and Wave 1 must fail fast
+    // in `emit_records` with `InvalidArgument` via the per-tree digest table.
+    let UnitKind::EmitRecords { bucket: rec_bucket } = prepared.map.units()[rec_unit as usize].kind
+    else {
+        panic!("expected EmitRecords unit");
+    };
+    let mut bad_bucket_recs =
+        Engine::<MemoryBackend>::bucket_records(&cluster.engine.records, &prepared.map, rec_bucket);
+    let orig = bad_bucket_recs[0].clone();
+    let mut mutated_fields = orig.fields().to_vec();
+    mutated_fields[0] = ktann::api::Value::String("mutated-tree-key".to_owned());
+    bad_bucket_recs[0] =
+        Record::new(orig.id().clone(), orig.vector().to_vec(), mutated_fields).unwrap();
+    assert_eq!(
+        job.emit_records(
+            &grant,
+            &prepared.map,
+            rec_unit,
+            Engine::<MemoryBackend>::inputs(&prepared, rec_unit),
+            bad_bucket_recs.into_iter().map(Ok),
+            options,
+        )
+        .await
+        .unwrap_err()
+        .kind(),
+        ErrorKind::InvalidArgument
+    );
+
     assert_verified(&job.publish(receipts).await.unwrap(), Some(1_500)).await;
     cluster.shutdown().await;
 }

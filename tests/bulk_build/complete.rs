@@ -61,7 +61,7 @@ fn gated_runtime() -> (MemoryBackend, Arc<Gate>, Runtime<Gated>) {
     (memory, gate, rt)
 }
 
-/// Counts serving-data (`0x01..=0x04`) scans issued through [`ScanCountingBackend`].
+/// Counts serving-data (`0x01..=0x05`) scans issued through [`ScanCountingBackend`].
 #[derive(Clone, Default)]
 struct ScanCounters {
     serving_scans: Arc<AtomicUsize>,
@@ -88,7 +88,7 @@ impl ReadOps for ScanCountingReadTxn {
     }
 
     async fn scan(&mut self, r: &KeyRange, l: ScanLimits) -> Result<ScanPage> {
-        if r.start().len() >= 10 && r.start()[0] == 0x01 && (1..=4).contains(&r.start()[9]) {
+        if r.start().len() >= 10 && r.start()[0] == 0x01 && (1..=5).contains(&r.start()[9]) {
             self.counters.serving_scans.fetch_add(1, Ordering::SeqCst);
         }
         self.inner.scan(r, l).await

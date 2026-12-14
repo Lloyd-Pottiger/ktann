@@ -44,14 +44,13 @@ use std::sync::Arc;
 use bytes::Bytes;
 use tokio_util::sync::CancellationToken;
 
-use crate::api::{Error, ErrorKind, PartitionKey, Result};
+use crate::api::{Error, ErrorKind, PartitionKey, Result, TreeId};
 use crate::search::cache::PartitionCache;
 use crate::search::numeric::{
     TrainedCentroid, VectorKernel, add_to_centroid_sum, compare_finite, finish_centroid_mean_raw,
 };
 use crate::search::rabitq::CentroidQuery;
 use crate::storage::backend::{ReadOps, ScanLimits};
-use crate::storage::keys::TreeKey;
 use crate::storage::values::{IndexManifest, PartitionCentroid, PartitionHeader, ValueCodec};
 use crate::storage::{LogicalRange, ReadLogicalTxn};
 
@@ -137,7 +136,7 @@ impl fmt::Debug for SplitCentroids {
 #[cfg(any(test, feature = "test-support"))]
 pub async fn train_split_centroids<T: ReadOps>(
     mut txn: ReadLogicalTxn<'_, T>,
-    tree_key: &TreeKey,
+    tree_id: TreeId,
     source: PartitionKey,
 ) -> Result<SplitCentroids> {
     let manifest = txn.require_manifest()?;
@@ -145,11 +144,11 @@ pub async fn train_split_centroids<T: ReadOps>(
     let header = crate::storage::topology::read_header(
         &mut txn,
         manifest.logical_index_id(),
-        tree_key,
+        tree_id,
         source,
     )
     .await?;
-    train_split_centroids_observed(txn, tree_key, source, header, None, None).await
+    train_split_centroids_observed(txn, tree_id, source, header, None, None).await
 }
 
 /// Row-major training vector matrix (`n * dim`), borrowing warm cached
@@ -211,7 +210,7 @@ pub(crate) struct TrainedLeafSplit {
 /// vector matrices to `tokio::task::spawn_blocking`.
 pub(crate) async fn train_leaf_split_snapshot<T: ReadOps>(
     mut txn: ReadLogicalTxn<'_, T>,
-    tree_key: &TreeKey,
+    tree_id: TreeId,
     source: PartitionKey,
     header: PartitionHeader,
     cancel: Option<&CancellationToken>,
@@ -221,7 +220,7 @@ pub(crate) async fn train_leaf_split_snapshot<T: ReadOps>(
     let kernel_arc = manifest.vector_kernel_arc()?;
     let min_leaf = manifest.config().min_leaf_partition_entries();
     let (entries, flat) =
-        load_leaf_source(&mut txn, manifest, tree_key, source, header, cancel).await?;
+        load_leaf_source(&mut txn, manifest, tree_id, source, header, cancel).await?;
     drop(txn);
 
     check_cancel(cancel)?;
@@ -292,7 +291,7 @@ fn train_and_partition_leaf(
 /// epoch-validated [`PartitionCache`], and optional maintenance cancellation.
 pub(crate) async fn train_split_centroids_observed<T: ReadOps>(
     mut txn: ReadLogicalTxn<'_, T>,
-    tree_key: &TreeKey,
+    tree_id: TreeId,
     source: PartitionKey,
     header: PartitionHeader,
     cache: Option<&PartitionCache>,
@@ -303,12 +302,12 @@ pub(crate) async fn train_split_centroids_observed<T: ReadOps>(
     let kernel_arc = manifest.vector_kernel_arc()?;
     let vectors = if header.level() == 1 {
         TrainingVectors::Owned(
-            load_leaf_source(&mut txn, manifest, tree_key, source, header, cancel)
+            load_leaf_source(&mut txn, manifest, tree_id, source, header, cancel)
                 .await?
                 .1,
         )
     } else {
-        load_internal_source(&mut txn, manifest, tree_key, source, header, cache, cancel).await?
+        load_internal_source(&mut txn, manifest, tree_id, source, header, cache, cancel).await?
     };
     let level = header.level();
     let float_count = vectors.len()?;
@@ -350,12 +349,12 @@ fn check_cancel(cancel: Option<&CancellationToken>) -> Result<()> {
 pub(super) async fn load_leaf_source<T: ReadOps>(
     txn: &mut ReadLogicalTxn<'_, T>,
     manifest: &IndexManifest,
-    tree_key: &TreeKey,
+    tree_id: TreeId,
     source: PartitionKey,
     header: PartitionHeader,
     cancel: Option<&CancellationToken>,
 ) -> Result<(Vec<(Bytes, Bytes)>, Vec<f32>)> {
-    let range = LogicalRange::leaf_entries(manifest, tree_key, source)?;
+    let range = LogicalRange::leaf_entries(manifest, tree_id, source)?;
     let prefix = range.prefix();
     let codec = ValueCodec::for_index(manifest);
     let mut entries = Vec::with_capacity(header.entry_count() as usize);
@@ -409,7 +408,7 @@ pub(super) async fn load_leaf_source<T: ReadOps>(
 async fn load_internal_source<T: ReadOps>(
     txn: &mut ReadLogicalTxn<'_, T>,
     manifest: &IndexManifest,
-    tree_key: &TreeKey,
+    tree_id: TreeId,
     source: PartitionKey,
     header: PartitionHeader,
     cache: Option<&PartitionCache>,
@@ -418,7 +417,7 @@ async fn load_internal_source<T: ReadOps>(
     let body = crate::search::cache::load_internal_body(
         txn,
         manifest,
-        tree_key,
+        tree_id,
         source,
         header,
         cache,
@@ -674,7 +673,7 @@ mod tests {
     use crate::api::{IndexConfig, Metric};
     use crate::search::cache::{CacheKey, CachedBody, InternalBody, PartitionKind};
     use crate::storage::keys;
-    use crate::storage::test_support::{MockReadTxn, empty_tree_key, id, pk};
+    use crate::storage::test_support::{MockReadTxn, id, pk};
     use crate::storage::values::{
         ChildEntry, IndexLifecycle, PartitionTransition, PersistentValue,
     };
@@ -1149,7 +1148,7 @@ mod tests {
         let config = IndexConfig::new(2, Metric::L2).expect("config");
         let manifest =
             IndexManifest::new(IndexLifecycle::Active, index, config, SEED).expect("manifest");
-        let tree = empty_tree_key();
+        let tree = TreeId::INITIAL;
         let entries = vec![
             (pk(10), ChildEntry::new(vec![0.0, 0.0])),
             (pk(11), ChildEntry::new(vec![1.0, 0.0])),
@@ -1168,17 +1167,16 @@ mod tests {
         .unwrap();
         let cache = PartitionCache::new(1 << 20);
         cache.install(
-            CacheKey::new(index, tree.clone(), pk(1), PartitionKind::Internal),
+            CacheKey::new(index, tree, pk(1), PartitionKind::Internal),
             std::sync::Arc::new(CachedBody::from_internal_body(7, 2, body)),
         );
 
         // Warm epoch hit must succeed with zero scans (MockReadTxn::with_failing_scans).
         let read =
             ReadLogicalTxn::for_index(MockReadTxn::new(Vec::new()).with_failing_scans(), &manifest);
-        let trained =
-            train_split_centroids_observed(read, &tree, pk(1), header, Some(&cache), None)
-                .await
-                .expect("warm cache hit skips KV scan");
+        let trained = train_split_centroids_observed(read, tree, pk(1), header, Some(&cache), None)
+            .await
+            .expect("warm cache hit skips KV scan");
         let mut xs = [
             trained.left().components()[0],
             trained.right().components()[0],
@@ -1192,7 +1190,7 @@ mod tests {
             .iter()
             .map(|(child, entry)| {
                 (
-                    keys::child_entry_key(index, &tree, pk(1), *child),
+                    keys::child_entry_key(index, tree, pk(1), *child),
                     codec
                         .encode(&PersistentValue::ChildEntry(entry.clone()))
                         .unwrap(),
@@ -1210,7 +1208,7 @@ mod tests {
         .unwrap();
         let read = ReadLogicalTxn::for_index(MockReadTxn::new(rows), &manifest);
         let scanned =
-            train_split_centroids_observed(read, &tree, pk(1), stale_header, Some(&cache), None)
+            train_split_centroids_observed(read, tree, pk(1), stale_header, Some(&cache), None)
                 .await
                 .expect("stale epoch falls back to raw scan");
         assert_eq!(scanned, trained);
@@ -1225,7 +1223,7 @@ mod tests {
         let config = IndexConfig::new(dim, Metric::Cosine).expect("config");
         let manifest =
             IndexManifest::new(IndexLifecycle::Active, index, config, SEED).expect("manifest");
-        let tree = empty_tree_key();
+        let tree = TreeId::INITIAL;
         let mut entries = Vec::with_capacity(count);
         let mut ref_entries = Vec::with_capacity(count);
         for i in 0..count {
@@ -1250,7 +1248,7 @@ mod tests {
         .unwrap();
         let cache = PartitionCache::new(4 * 1024 * 1024);
         cache.install(
-            CacheKey::new(index, tree.clone(), pk(1), PartitionKind::Internal),
+            CacheKey::new(index, tree, pk(1), PartitionKind::Internal),
             std::sync::Arc::new(CachedBody::from_internal_body(3, 2, body)),
         );
 
@@ -1258,7 +1256,7 @@ mod tests {
             .expect("reference train");
         let read =
             ReadLogicalTxn::for_index(MockReadTxn::new(Vec::new()).with_failing_scans(), &manifest);
-        let actual = train_split_centroids_observed(read, &tree, pk(1), header, Some(&cache), None)
+        let actual = train_split_centroids_observed(read, tree, pk(1), header, Some(&cache), None)
             .await
             .expect("offloaded training succeeds");
         assert!(actual == expected.quantize().expect("quantize reference"));
@@ -1268,7 +1266,7 @@ mod tests {
         let read =
             ReadLogicalTxn::for_index(MockReadTxn::new(Vec::new()).with_failing_scans(), &manifest);
         let err =
-            train_split_centroids_observed(read, &tree, pk(1), header, Some(&cache), Some(&cancel))
+            train_split_centroids_observed(read, tree, pk(1), header, Some(&cache), Some(&cancel))
                 .await
                 .expect_err("cancelled");
         assert_eq!(err.kind(), ErrorKind::Cancelled);
@@ -1288,7 +1286,7 @@ mod tests {
             let manifest =
                 IndexManifest::new(IndexLifecycle::Active, id(5), config, SEED).expect("manifest");
             let codec = ValueCodec::for_index(&manifest);
-            let tree = empty_tree_key();
+            let tree = TreeId::INITIAL;
             let header =
                 PartitionHeader::new(1, 6, 9, None, PartitionTransition::Ready).expect("header");
 
@@ -1301,7 +1299,7 @@ mod tests {
                 [-1.1, 0.0, 0.8, 0.2],
             ];
             let mut rows: Vec<_> =
-                crate::storage::topology::header_entries(id(5), &tree, pk(1), header)
+                crate::storage::topology::header_entries(id(5), tree, pk(1), header)
                     .into_iter()
                     .map(|(key, value)| {
                         (
@@ -1315,7 +1313,7 @@ mod tests {
                 let code = ValidatedRaBitQ::encode_origin(vector).unwrap().into_bytes();
                 let leaf_entry = LeafEntry::new(Vec::new(), code);
                 rows.push((
-                    keys::leaf_entry_key(id(5), &tree, pk(1), &rec_id).unwrap(),
+                    keys::leaf_entry_key(id(5), tree, pk(1), &rec_id).unwrap(),
                     codec
                         .encode(&PersistentValue::LeafEntry(leaf_entry))
                         .unwrap(),
@@ -1331,12 +1329,12 @@ mod tests {
             rows.sort_by(|a, b| a.0.cmp(&b.0));
 
             let ref_read = ReadLogicalTxn::for_index(MockReadTxn::new(rows.clone()), &manifest);
-            let baseline = train_split_centroids(ref_read, &tree, pk(1))
+            let baseline = train_split_centroids(ref_read, tree, pk(1))
                 .await
                 .expect("baseline train");
 
             let atomic_read = ReadLogicalTxn::for_index(MockReadTxn::new(rows), &manifest);
-            let planned = train_leaf_split_snapshot(atomic_read, &tree, pk(1), header, None)
+            let planned = train_leaf_split_snapshot(atomic_read, tree, pk(1), header, None)
                 .await
                 .expect("leaf split snapshot plan");
 

@@ -20,7 +20,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use ktann::api::{Index, LogicalIndexId, PartitionKey};
+use ktann::api::{Index, LogicalIndexId, PartitionKey, TreeId};
 use ktann::storage::backend::{Backend, ReadOps, ScanLimits};
 use ktann::storage::keys::{LogicalKey, TreeKey};
 use ktann::storage::values::{
@@ -40,7 +40,7 @@ const AUDIT_SCAN: ScanLimits = ScanLimits {
 const AUDIT_BATCH: usize = 256;
 
 /// A partition within one tree; Partition Keys are only tree-unique.
-type PartitionRef = (TreeKey, PartitionKey);
+type PartitionRef = (TreeId, PartitionKey);
 
 /// Counts describing one successful audit.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -122,12 +122,12 @@ pub async fn scan_all<T: ReadOps>(
 async fn enumerate_trees<T: ReadOps>(
     txn: &mut ReadLogicalTxn<'_, T>,
     manifest: &IndexManifest,
-) -> Result<Vec<(TreeKey, PartitionKey)>, String> {
+) -> Result<Vec<(TreeKey, TreeId, PartitionKey)>, String> {
     let mut trees = Vec::new();
     for item in scan_all(txn, &LogicalRange::tree_manifests(manifest)).await? {
         match (item.key(), item.value()) {
             (LogicalKey::TreeManifest { tree_key, .. }, PersistentValue::TreeManifest(tree)) => {
-                trees.push((tree_key.clone(), tree.root()));
+                trees.push((tree_key.clone(), tree.tree_id(), tree.root()));
             }
             (key, value) => {
                 return Err(format!(
@@ -145,11 +145,11 @@ async fn enumerate_trees<T: ReadOps>(
 async fn read_partition_header<T: ReadOps>(
     txn: &mut ReadLogicalTxn<'_, T>,
     manifest: &IndexManifest,
-    tree_key: &TreeKey,
+    tree_id: TreeId,
     partition: PartitionKey,
 ) -> Result<(PartitionHeader, PartitionTransition), String> {
     let mut values = txn
-        .batch_get(topology::header_keys(manifest.logical_index_id(), tree_key, partition).into())
+        .batch_get(topology::header_keys(manifest.logical_index_id(), tree_id, partition).into())
         .await
         .map_err(|error| format!("read header: {error:?}"))?
         .into_iter();
@@ -166,12 +166,12 @@ async fn read_partition_header<T: ReadOps>(
 async fn partition_exists<T: ReadOps>(
     txn: &mut ReadLogicalTxn<'_, T>,
     manifest: &IndexManifest,
-    tree_key: &TreeKey,
+    tree_id: TreeId,
     partition: PartitionKey,
 ) -> Result<bool, String> {
     txn.get(LogicalKey::Header {
         index: manifest.logical_index_id(),
-        tree_key: tree_key.clone(),
+        tree_id,
         partition,
     })
     .await
@@ -191,10 +191,10 @@ fn split_targets(transition: &PartitionTransition) -> Option<(PartitionKey, Part
 async fn scan_leaf_ids<T: ReadOps>(
     txn: &mut ReadLogicalTxn<'_, T>,
     manifest: &IndexManifest,
-    tree_key: &TreeKey,
+    tree_id: TreeId,
     partition: PartitionKey,
 ) -> Result<Vec<Bytes>, String> {
-    let range = LogicalRange::leaf_entries(manifest, tree_key, partition)
+    let range = LogicalRange::leaf_entries(manifest, tree_id, partition)
         .map_err(|error| format!("leaf range: {error:?}"))?;
     let mut ids = Vec::new();
     for item in scan_all(txn, &range).await? {
@@ -218,10 +218,10 @@ async fn scan_leaf_ids<T: ReadOps>(
 async fn scan_child_partitions<T: ReadOps>(
     txn: &mut ReadLogicalTxn<'_, T>,
     manifest: &IndexManifest,
-    tree_key: &TreeKey,
+    tree_id: TreeId,
     partition: PartitionKey,
 ) -> Result<Vec<PartitionKey>, String> {
-    let range = LogicalRange::child_entries(manifest, tree_key, partition)
+    let range = LogicalRange::child_entries(manifest, tree_id, partition)
         .map_err(|error| format!("child range: {error:?}"))?;
     let mut children = Vec::new();
     for item in scan_all(txn, &range).await? {
@@ -255,7 +255,7 @@ struct TreeWalk {
 async fn walk_tree<T: ReadOps>(
     txn: &mut ReadLogicalTxn<'_, T>,
     manifest: &IndexManifest,
-    tree_key: &TreeKey,
+    tree_id: TreeId,
     root: PartitionKey,
 ) -> Result<TreeWalk, String> {
     let mut walk = TreeWalk {
@@ -265,15 +265,15 @@ async fn walk_tree<T: ReadOps>(
     let mut incoming: BTreeMap<PartitionRef, PartitionRef> = BTreeMap::new();
     let mut enqueued: BTreeSet<PartitionRef> = BTreeSet::new();
     let mut stack = vec![root];
-    enqueued.insert((tree_key.clone(), root));
+    enqueued.insert((tree_id, root));
     while let Some(partition) = stack.pop() {
-        let reference = (tree_key.clone(), partition);
+        let reference = (tree_id, partition);
         let (header, _transition) =
-            read_partition_header(txn, manifest, tree_key, partition).await?;
+            read_partition_header(txn, manifest, tree_id, partition).await?;
         walk.max_level = walk.max_level.max(header.level());
 
         let leaf_entries = if header.level() == 1 {
-            let ids = scan_leaf_ids(txn, manifest, tree_key, partition).await?;
+            let ids = scan_leaf_ids(txn, manifest, tree_id, partition).await?;
             if ids.len() != header.entry_count() as usize {
                 return Err(format!(
                     "partition {} exact count {} != {} scanned leaf entries",
@@ -284,7 +284,7 @@ async fn walk_tree<T: ReadOps>(
             }
             ids
         } else {
-            let children = scan_child_partitions(txn, manifest, tree_key, partition).await?;
+            let children = scan_child_partitions(txn, manifest, tree_id, partition).await?;
             if children.len() != header.entry_count() as usize {
                 return Err(format!(
                     "partition {} exact count {} != {} scanned child entries",
@@ -294,11 +294,8 @@ async fn walk_tree<T: ReadOps>(
                 ));
             }
             for child in children {
-                let child_ref = (tree_key.clone(), child);
-                if incoming
-                    .insert(child_ref.clone(), reference.clone())
-                    .is_some()
-                {
+                let child_ref = (tree_id, child);
+                if incoming.insert(child_ref, reference).is_some() {
                     return Err(format!("partition {} has two incoming edges", child.get()));
                 }
                 if enqueued.insert(child_ref) {
@@ -329,8 +326,24 @@ pub async fn run<B: Backend>(
     let trees = enumerate_trees(&mut txn, &manifest).await?;
     let mut visits = BTreeMap::new();
     let mut max_level = 0;
-    for (tree_key, root) in &trees {
-        let walk = walk_tree(&mut txn, &manifest, tree_key, *root).await?;
+    for (tree_key, tree_id, root) in &trees {
+        match txn
+            .get(LogicalKey::TreeReverse {
+                index,
+                tree_id: *tree_id,
+            })
+            .await
+            .map_err(|error| format!("read tree reverse: {error:?}"))?
+        {
+            Some(PersistentValue::TreeReverse(rev)) if rev.tree_key() == tree_key => {}
+            other => {
+                return Err(format!(
+                    "tree {} reverse binding mismatch, got {other:?}",
+                    tree_id.get()
+                ));
+            }
+        }
+        let walk = walk_tree(&mut txn, &manifest, *tree_id, *root).await?;
         max_level = max_level.max(walk.max_level);
         visits.extend(walk.visits);
     }
@@ -364,7 +377,7 @@ pub async fn run<B: Backend>(
                     ));
                 }
             };
-            let leaf_ref = (location.tree_key().clone(), location.leaf());
+            let leaf_ref = (location.tree_id(), location.leaf());
             let visit = visits.get(&leaf_ref).ok_or_else(|| {
                 format!(
                     "location names unreachable partition {}",
@@ -383,7 +396,7 @@ pub async fn run<B: Backend>(
             });
             entry_keys.push(LogicalKey::LeafEntry {
                 index,
-                tree_key: location.tree_key().clone(),
+                tree_id: location.tree_id(),
                 partition: location.leaf(),
                 id: (*id).clone(),
             });
@@ -415,7 +428,7 @@ pub async fn run<B: Backend>(
                 }
             }
             located
-                .entry(leaves[position].clone())
+                .entry(leaves[position])
                 .or_default()
                 .insert(id.clone());
         }
@@ -457,10 +470,10 @@ pub async fn list_partitions<B: Backend>(
     let manifest = read_manifest(backend, index).await?;
     let mut txn = open_walk_txn(backend, &manifest).await?;
     let mut partitions = Vec::new();
-    for (tree_key, root) in enumerate_trees(&mut txn, &manifest).await? {
-        let walk = walk_tree(&mut txn, &manifest, &tree_key, root).await?;
-        for ((tree_key, partition), visit) in walk.visits {
-            partitions.push((tree_key, partition, visit.header));
+    for (tree_key, tree_id, root) in enumerate_trees(&mut txn, &manifest).await? {
+        let walk = walk_tree(&mut txn, &manifest, tree_id, root).await?;
+        for ((_, partition), visit) in walk.visits {
+            partitions.push((tree_key.clone(), partition, visit.header));
         }
     }
     Ok(partitions)
@@ -487,7 +500,7 @@ pub async fn render_tree<B: Backend>(
     let mut out = String::new();
     let trees = enumerate_trees(&mut txn, &manifest).await?;
     let mut rendered = BTreeSet::new();
-    for (ordinal, (tree_key, root)) in trees.iter().enumerate() {
+    for (ordinal, (tree_key, tree_id, root)) in trees.iter().enumerate() {
         if filter.is_some_and(|filter| filter != tree_key) {
             continue;
         }
@@ -495,7 +508,7 @@ pub async fn render_tree<B: Backend>(
         render_partition(
             &mut txn,
             &manifest,
-            tree_key,
+            *tree_id,
             *root,
             1,
             entries,
@@ -513,18 +526,18 @@ pub async fn render_tree<B: Backend>(
 async fn render_partition<T: ReadOps>(
     txn: &mut ReadLogicalTxn<'_, T>,
     manifest: &IndexManifest,
-    tree_key: &TreeKey,
+    tree_id: TreeId,
     partition: PartitionKey,
     depth: usize,
     entries: bool,
     rendered: &mut BTreeSet<PartitionRef>,
     out: &mut String,
 ) -> Result<(), String> {
-    let reference = (tree_key.clone(), partition);
+    let reference = (tree_id, partition);
     if !rendered.insert(reference) {
         return Ok(());
     }
-    let (header, transition) = read_partition_header(txn, manifest, tree_key, partition).await?;
+    let (header, transition) = read_partition_header(txn, manifest, tree_id, partition).await?;
     let indent = "  ".repeat(depth);
     out.push_str(&format!(
         "{indent}pk={} level={} state={:?} count={}",
@@ -537,7 +550,7 @@ async fn render_partition<T: ReadOps>(
     if let Some((left, right)) = split_targets(&transition) {
         out.push_str(&format!(" left={} right={}", left.get(), right.get()));
         for target in [left, right] {
-            if partition_exists(txn, manifest, tree_key, target).await? {
+            if partition_exists(txn, manifest, tree_id, target).await? {
                 drain_linked.push(target);
             }
         }
@@ -545,16 +558,16 @@ async fn render_partition<T: ReadOps>(
     out.push('\n');
     if header.level() == 1 {
         if entries {
-            for id in scan_leaf_ids(txn, manifest, tree_key, partition).await? {
+            for id in scan_leaf_ids(txn, manifest, tree_id, partition).await? {
                 out.push_str(&format!("{indent}  {}\n", String::from_utf8_lossy(&id)));
             }
         }
     } else {
-        for child in scan_child_partitions(txn, manifest, tree_key, partition).await? {
+        for child in scan_child_partitions(txn, manifest, tree_id, partition).await? {
             Box::pin(render_partition(
                 txn,
                 manifest,
-                tree_key,
+                tree_id,
                 child,
                 depth + 1,
                 entries,
@@ -570,7 +583,7 @@ async fn render_partition<T: ReadOps>(
         Box::pin(render_partition(
             txn,
             manifest,
-            tree_key,
+            tree_id,
             target,
             depth + 1,
             entries,

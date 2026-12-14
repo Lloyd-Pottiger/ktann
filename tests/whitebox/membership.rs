@@ -1,7 +1,7 @@
 //! Typed atomic record-membership contract tests.
 
 use bytes::Bytes;
-use ktann::api::{DataType, ErrorKind, FieldId, FieldSchema, IndexConfig, Metric, Value};
+use ktann::api::{DataType, ErrorKind, FieldId, FieldSchema, IndexConfig, Metric, TreeId, Value};
 use ktann::storage::backend::Backend;
 use ktann::storage::keys::{LogicalKey, TreeKey};
 use ktann::storage::membership::{self, LeafAccumulator, PreparedWrite, WriteSinks};
@@ -13,7 +13,7 @@ use ktann::storage::{MutationBuilder, RecordGroupRead, WriteLogicalTxn};
 
 use crate::support::MemoryBackend;
 use crate::support::builders::{create_committed_tree, id, pk, read_txn, tree_key, write_txn};
-use crate::support::topology_probe::{header_of, leaf_entry_of};
+use crate::support::topology_probe::header_of;
 
 /// A one-dimensional L2 index with one Tree Key field (`k`) and one non-Tree-Key
 /// field (`a`) so Leaf Entry filter-field storage and exact membership are exercised.
@@ -45,8 +45,8 @@ fn entry(field: i64) -> LeafEntry {
     LeafEntry::new(vec![Value::I64(field)], Bytes::from_static(&[0; 36]))
 }
 
-fn location(tree_key: &TreeKey, leaf: u64) -> RecordLocation {
-    RecordLocation::new(tree_key.clone(), pk(leaf))
+fn location(tree_id: TreeId, leaf: u64) -> RecordLocation {
+    RecordLocation::new(tree_id, pk(leaf))
 }
 
 fn payload(tag: &'static [u8]) -> OpaquePayload {
@@ -56,21 +56,19 @@ fn payload(tag: &'static [u8]) -> OpaquePayload {
 /// Seeds the grown root shape: internal root PK 1 at level 2 with leaf
 /// children PK 2 (centroid 0.0) and PK 3 (centroid 10.0), each with its Header
 /// installed.
-async fn seed_grown_root(backend: &MemoryBackend, manifest: &IndexManifest, key: &TreeKey) {
-    create_committed_tree(backend, manifest, key).await;
+async fn seed_grown_root(
+    backend: &MemoryBackend,
+    manifest: &IndexManifest,
+    key: &TreeKey,
+) -> TreeId {
+    let tree_id = create_committed_tree(backend, manifest, key).await;
     let mut txn = write_txn(backend, manifest).await;
-    let header_key = |partition| LogicalKey::Header {
-        index: id(7),
-        tree_key: key.clone(),
-        partition,
-    };
-    let _ = header_key;
     for (partition, level) in [(pk(1), 2), (pk(2), 1), (pk(3), 1)] {
         let parent_hint = (partition != pk(1)).then_some(pk(1));
         let header = PartitionHeader::new(level, 0, 0, parent_hint, PartitionTransition::Ready)
             .expect("header");
         for (entry_key, value) in
-            crate::support::builders::header_entries(id(7), key, partition, header)
+            crate::support::builders::header_entries(id(7), tree_id, partition, header)
         {
             crate::support::builders::put_seed(&mut txn, entry_key, value).await;
         }
@@ -79,7 +77,7 @@ async fn seed_grown_root(backend: &MemoryBackend, manifest: &IndexManifest, key:
         txn.put(
             LogicalKey::ChildEntry {
                 index: id(7),
-                tree_key: key.clone(),
+                tree_id,
                 partition: pk(1),
                 child: partition,
             },
@@ -89,6 +87,7 @@ async fn seed_grown_root(backend: &MemoryBackend, manifest: &IndexManifest, key:
         .expect("child edge");
     }
     txn.commit().await.expect("commit grown root");
+    tree_id
 }
 
 #[expect(
@@ -128,7 +127,7 @@ async fn insert_one<T: ktann::storage::backend::WriteTxn>(
             encoded_payload: encoded_payload.as_ref(),
             encoded_entry: &encoded_entry,
         },
-        target,
+        *target,
     )
     .await?;
     leaves.flush_actionable(txn, deferred).map(|_| ())
@@ -195,8 +194,8 @@ async fn replace_one<T: ktann::storage::backend::WriteTxn>(
             encoded_payload: encoded_payload.as_ref(),
             encoded_entry: &encoded_entry,
         },
-        expected,
-        target,
+        *expected,
+        *target,
     )
     .await?;
     leaves.flush_actionable(txn, deferred).map(|_| ())
@@ -256,14 +255,21 @@ async fn read_entry_at(
     location: &RecordLocation,
     record_id: &Bytes,
 ) -> Option<LeafEntry> {
-    leaf_entry_of(
-        backend,
-        manifest,
-        location.tree_key(),
-        location.leaf(),
-        record_id,
-    )
-    .await
+    match read_txn(backend, manifest)
+        .await
+        .get(LogicalKey::LeafEntry {
+            index: manifest.logical_index_id(),
+            tree_id: location.tree_id(),
+            partition: location.leaf(),
+            id: record_id.clone(),
+        })
+        .await
+        .expect("read entry")
+    {
+        Some(PersistentValue::LeafEntry(entry)) => Some(entry),
+        None => None,
+        other => panic!("wrong entry kind: {other:?}"),
+    }
 }
 
 async fn read_group(
@@ -286,8 +292,8 @@ async fn same_leaf_replace_rewrites_entry_payload_and_epoch_without_a_hint_mark(
     let backend = MemoryBackend::new();
     let manifest = manifest();
     let key = tree_key(1);
-    create_committed_tree(&backend, &manifest, &key).await;
-    let target = location(&key, 1);
+    let tid = create_committed_tree(&backend, &manifest, &key).await;
+    let target = location(tid, 1);
     insert_committed(
         &backend,
         &manifest,
@@ -300,7 +306,7 @@ async fn same_leaf_replace_rewrites_entry_payload_and_epoch_without_a_hint_mark(
     .await;
     let hint = LogicalKey::MaintenanceHint {
         index: manifest.logical_index_id(),
-        tree_key: key.clone(),
+        tree_id: tid,
         partition: pk(1),
     };
     let mut clear = write_txn(&backend, &manifest).await;
@@ -382,9 +388,9 @@ async fn cross_leaf_and_cross_tree_moves_retarget_membership_and_counts() {
     let backend = MemoryBackend::new();
     let manifest = manifest();
     let key = tree_key(1);
-    seed_grown_root(&backend, &manifest, &key).await;
-    let source = location(&key, 2);
-    let target = location(&key, 3);
+    let tid = seed_grown_root(&backend, &manifest, &key).await;
+    let source = location(tid, 2);
+    let target = location(tid, 3);
     insert_committed(
         &backend,
         &manifest,
@@ -445,8 +451,8 @@ async fn cross_leaf_and_cross_tree_moves_retarget_membership_and_counts() {
     // A cross-tree move carries a second record from the first tree's PK 2
     // leaf (now empty) into the second tree's root.
     let other = tree_key(2);
-    create_committed_tree(&backend, &manifest, &other).await;
-    let other_target = location(&other, 1);
+    let other_tid = create_committed_tree(&backend, &manifest, &other).await;
+    let other_target = location(other_tid, 1);
     insert_committed(
         &backend,
         &manifest,
@@ -517,8 +523,8 @@ async fn delete_uses_the_stored_location_not_routing() {
     let backend = MemoryBackend::new();
     let manifest = manifest();
     let key = tree_key(1);
-    seed_grown_root(&backend, &manifest, &key).await;
-    let stored = location(&key, 2);
+    let tid = seed_grown_root(&backend, &manifest, &key).await;
+    let stored = location(tid, 2);
     insert_committed(
         &backend,
         &manifest,
@@ -536,7 +542,7 @@ async fn delete_uses_the_stored_location_not_routing() {
         delete_one(&mut txn, &mut deferred, &rid(1))
             .await
             .expect("delete"),
-        Some(stored.clone())
+        Some(stored)
     );
     txn.apply(deferred).await.expect("apply deferred");
     txn.commit().await.expect("commit delete");
@@ -561,7 +567,7 @@ async fn rollback_discards_the_whole_mutation() {
     let backend = MemoryBackend::new();
     let manifest = manifest();
     let key = tree_key(1);
-    create_committed_tree(&backend, &manifest, &key).await;
+    let tid = create_committed_tree(&backend, &manifest, &key).await;
 
     let mut txn = write_txn(&backend, &manifest).await;
     let mut deferred = txn.mutations();
@@ -572,7 +578,7 @@ async fn rollback_discards_the_whole_mutation() {
         &rid(1),
         &record(5),
         Some(&payload(b"p1")),
-        &location(&key, 1),
+        &location(tid, 1),
         &entry(5),
     )
     .await
@@ -594,8 +600,8 @@ async fn concurrent_monotonic_field_inserts_into_same_leaf_commit_without_confli
     let backend = MemoryBackend::new();
     let manifest = manifest();
     let key = tree_key(1);
-    create_committed_tree(&backend, &manifest, &key).await;
-    let target = location(&key, 1);
+    let tid = create_committed_tree(&backend, &manifest, &key).await;
+    let target = location(tid, 1);
 
     let mut txns = Vec::new();
     for seq in 1_u8..=4 {
@@ -642,8 +648,8 @@ async fn concurrent_same_record_id_inserts_conflict_and_retry_cleanly() {
     let backend = MemoryBackend::new();
     let manifest = manifest();
     let key = tree_key(1);
-    create_committed_tree(&backend, &manifest, &key).await;
-    let target = location(&key, 1);
+    let tid = create_committed_tree(&backend, &manifest, &key).await;
+    let target = location(tid, 1);
 
     // Both transactions write the same RecordId, conflicting on its Location.
     let mut first = write_txn(&backend, &manifest).await;
@@ -709,8 +715,8 @@ async fn concurrent_inserts_commute_and_mark_an_unobserved_crossing() {
     let manifest =
         IndexManifest::new(IndexLifecycle::Active, id(7), config, [7; 32]).expect("manifest");
     let key = tree_key(1);
-    create_committed_tree(&backend, &manifest, &key).await;
-    let target = location(&key, 1);
+    let tid = create_committed_tree(&backend, &manifest, &key).await;
+    let target = location(tid, 1);
     insert_committed(
         &backend,
         &manifest,
@@ -723,7 +729,7 @@ async fn concurrent_inserts_commute_and_mark_an_unobserved_crossing() {
     .await;
     let hint = LogicalKey::MaintenanceHint {
         index: manifest.logical_index_id(),
-        tree_key: key.clone(),
+        tree_id: tid,
         partition: pk(1),
     };
     let mut clear = write_txn(&backend, &manifest).await;
@@ -777,8 +783,8 @@ async fn invalid_caller_input_is_rejected_before_any_write() {
     let backend = MemoryBackend::new();
     let manifest = manifest();
     let key = tree_key(1);
-    create_committed_tree(&backend, &manifest, &key).await;
-    let target = location(&key, 1);
+    let tid = create_committed_tree(&backend, &manifest, &key).await;
+    let target = location(tid, 1);
 
     // Empty Record ID is rejected before any write.
     let mut txn = write_txn(&backend, &manifest).await;
@@ -830,8 +836,8 @@ async fn replace_fails_closed_on_absent_or_stale_membership() {
     let backend = MemoryBackend::new();
     let manifest = manifest();
     let key = tree_key(1);
-    seed_grown_root(&backend, &manifest, &key).await;
-    let source = location(&key, 2);
+    let tid = seed_grown_root(&backend, &manifest, &key).await;
+    let source = location(tid, 2);
     insert_committed(
         &backend,
         &manifest,
@@ -872,8 +878,8 @@ async fn replace_fails_closed_on_absent_or_stale_membership() {
         &rid(1),
         &record(6),
         None,
-        &location(&key, 3),
-        &location(&key, 3),
+        &location(tid, 3),
+        &location(tid, 3),
         &entry(6),
     )
     .await
@@ -893,13 +899,13 @@ async fn a_target_that_no_longer_accepts_writes_is_corruption() {
     let backend = MemoryBackend::new();
     let manifest = manifest();
     let key = tree_key(1);
-    create_committed_tree(&backend, &manifest, &key).await;
+    let tid = create_committed_tree(&backend, &manifest, &key).await;
 
     // A Merging non-root leaf is stale topology for a foreground write target.
     let mut txn = write_txn(&backend, &manifest).await;
     for (entry_key, value) in crate::support::builders::header_entries(
         id(7),
-        &key,
+        tid,
         pk(2),
         PartitionHeader::new(1, 0, 0, Some(pk(1)), PartitionTransition::Merging).expect("header"),
     ) {
@@ -916,7 +922,7 @@ async fn a_target_that_no_longer_accepts_writes_is_corruption() {
         &rid(1),
         &record(5),
         None,
-        &location(&key, 2),
+        &location(tid, 2),
         &entry(5),
     )
     .await

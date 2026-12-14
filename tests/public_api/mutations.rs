@@ -8,19 +8,21 @@ use bytes::Bytes;
 use ktann::api::{
     DataType, ErrorKind, FieldId, FieldSchema, GetOptions, Index, IndexConfig, LogicalIndexId,
     Metric, Mutation, MutationOutcome, OperationOptions, PartitionKey, Record, RuntimeConfig,
-    UpsertResult, Value,
+    TreeId, UpsertResult, Value,
 };
 use ktann::runtime::Runtime;
+use ktann::storage::WriteLogicalTxn;
 use ktann::storage::backend::{AdmissionBudget, Backend};
-use ktann::storage::keys::{LogicalKey, TreeKey};
+use ktann::storage::keys::LogicalKey;
 use ktann::storage::values::{
     ChildDelta, ChildEntry, IndexLifecycle, IndexManifest, LeafCenterValue, PartitionHeader,
     PartitionTransition, PersistentValue, StoredHeader,
 };
-use ktann::storage::{WriteLogicalTxn, tree_manifest};
 use tokio_util::sync::CancellationToken;
 
-use crate::support::builders::{header_entries, pk, put_seed, tree_key};
+use crate::support::builders::{
+    create_committed_tree, header_entries, pk, put_seed, tree_id_of, tree_key,
+};
 use crate::support::topology_probe::{
     header_of, leaf_member_ids, location_of, populate_internal_digests, sync_internal_digests,
 };
@@ -114,7 +116,8 @@ async fn upsert_moves_across_tree_keys_preserving_membership() {
     let location = location_of(&backend, &manifest, &rid(1))
         .await
         .expect("location exists");
-    assert_eq!(location.tree_key(), &tree_key(7));
+    let tid_7 = tree_id_of(&backend, &manifest, &tree_key(7)).await;
+    assert_eq!(location.tree_id(), tid_7);
     assert_eq!(
         leaf_member_ids(&backend, &manifest, &tree_key(1), pk(1)).await,
         BTreeSet::new()
@@ -512,7 +515,7 @@ fn record_1d(id: &[u8], x: f32, bucket: i64) -> Record {
 /// One partition's ready-state Header seed entry.
 fn header_entry(
     index: LogicalIndexId,
-    tree_key: &TreeKey,
+    tree_id: TreeId,
     partition: PartitionKey,
     level: u32,
     count: u32,
@@ -520,7 +523,7 @@ fn header_entry(
     let parent_hint = (partition.get() != 1).then_some(pk(1));
     header_entries(
         index,
-        tree_key,
+        tree_id,
         partition,
         PartitionHeader::new(level, count, 0, parent_hint, PartitionTransition::Ready)
             .expect("header"),
@@ -530,7 +533,7 @@ fn header_entry(
 /// One Child Entry seed edge from `parent` to `child`.
 fn edge_entry(
     index: LogicalIndexId,
-    tree_key: &TreeKey,
+    tree_id: TreeId,
     parent: PartitionKey,
     child: PartitionKey,
     centroid: f32,
@@ -538,7 +541,7 @@ fn edge_entry(
     (
         LogicalKey::ChildEntry {
             index,
-            tree_key: tree_key.clone(),
+            tree_id,
             partition: parent,
             child,
         },
@@ -577,7 +580,7 @@ async fn stage_leaf_center<T: ktann::storage::backend::WriteTxn>(
     let (
         LogicalKey::Header {
             index,
-            tree_key,
+            tree_id,
             partition,
         },
         PersistentValue::PartitionHeader(header),
@@ -587,7 +590,7 @@ async fn stage_leaf_center<T: ktann::storage::backend::WriteTxn>(
     };
     let center_key = LogicalKey::LeafCenter {
         index: *index,
-        tree_key: tree_key.clone(),
+        tree_id: *tree_id,
         partition: *partition,
     };
     if header.level() == 1 {
@@ -606,61 +609,50 @@ async fn stage_leaf_center<T: ktann::storage::backend::WriteTxn>(
 /// Seeds the grown root shape for `bucket`: root PK 1 at level 2 with leaf
 /// children PK 2 (centroid 0.0) and PK 3 (centroid 10.0), each with its Header
 /// and `LeafCenter` installed.
-async fn seed_grown_tree(backend: &MemoryBackend, manifest: &IndexManifest, bucket: i64) {
+async fn seed_grown_tree(backend: &MemoryBackend, manifest: &IndexManifest, bucket: i64) -> TreeId {
     let key = tree_key(bucket);
+    let tree_id = create_committed_tree(backend, manifest, &key).await;
     let index = manifest.logical_index_id();
     let pk = |value: u64| PartitionKey::new(value).expect("valid partition key");
-    let raw = backend.begin_write().await.expect("begin write");
-    let mut txn = WriteLogicalTxn::for_index(
-        raw,
-        manifest,
-        backend.hard_limits(),
-        backend.admission_budget(),
-    );
-    tree_manifest::create_tree(&mut txn, &key, &vec![0.0; manifest.config().dimension()])
-        .await
-        .expect("create tree");
     let mut seeded: Vec<_> = [
-        header_entry(index, &key, pk(1), 2, 2),
-        header_entry(index, &key, pk(2), 1, 0),
-        header_entry(index, &key, pk(3), 1, 0),
+        header_entry(index, tree_id, pk(1), 2, 2),
+        header_entry(index, tree_id, pk(2), 1, 0),
+        header_entry(index, tree_id, pk(3), 1, 0),
     ]
     .into_iter()
     .flatten()
     .collect();
-    seeded.push(edge_entry(index, &key, pk(1), pk(2), 0.0));
-    seeded.push(edge_entry(index, &key, pk(1), pk(3), 10.0));
+    seeded.push(edge_entry(index, tree_id, pk(1), pk(2), 0.0));
+    seeded.push(edge_entry(index, tree_id, pk(1), pk(3), 10.0));
     populate_internal_digests(&mut seeded);
-    for (key, value) in seeded {
-        stage_leaf_center(&mut txn, manifest, &key, &value).await;
-        put_seed(&mut txn, key, value).await;
-    }
-    txn.commit().await.expect("commit topology");
+    seed_topology(backend, manifest, seeded).await;
+    tree_id
 }
 
 /// Extends the seeded two-level tree to three levels by turning its two leaf
 /// children into internal partitions and adding four empty leaf children.
 async fn deepen_tree(backend: &MemoryBackend, manifest: &IndexManifest, bucket: i64) {
     let key = tree_key(bucket);
+    let tree_id = tree_id_of(backend, manifest, &key).await;
     let index = manifest.logical_index_id();
     let pk = |value: u64| PartitionKey::new(value).expect("valid partition key");
     let mut entries: Vec<_> = [
-        header_entry(index, &key, pk(1), 3, 2),
-        header_entry(index, &key, pk(2), 2, 2),
-        header_entry(index, &key, pk(3), 2, 2),
-        header_entry(index, &key, pk(4), 1, 0),
-        header_entry(index, &key, pk(5), 1, 0),
-        header_entry(index, &key, pk(6), 1, 0),
-        header_entry(index, &key, pk(7), 1, 0),
+        header_entry(index, tree_id, pk(1), 3, 2),
+        header_entry(index, tree_id, pk(2), 2, 2),
+        header_entry(index, tree_id, pk(3), 2, 2),
+        header_entry(index, tree_id, pk(4), 1, 0),
+        header_entry(index, tree_id, pk(5), 1, 0),
+        header_entry(index, tree_id, pk(6), 1, 0),
+        header_entry(index, tree_id, pk(7), 1, 0),
     ]
     .into_iter()
     .flatten()
     .collect();
     entries.extend([
-        edge_entry(index, &key, pk(2), pk(4), 0.0),
-        edge_entry(index, &key, pk(2), pk(5), 1.0),
-        edge_entry(index, &key, pk(3), pk(6), 10.0),
-        edge_entry(index, &key, pk(3), pk(7), 11.0),
+        edge_entry(index, tree_id, pk(2), pk(4), 0.0),
+        edge_entry(index, tree_id, pk(2), pk(5), 1.0),
+        edge_entry(index, tree_id, pk(3), pk(6), 10.0),
+        edge_entry(index, tree_id, pk(3), pk(7), 11.0),
     ]);
     populate_internal_digests(&mut entries);
     seed_topology(backend, manifest, entries).await;
@@ -676,23 +668,24 @@ async fn deepen_tree(backend: &MemoryBackend, manifest: &IndexManifest, bucket: 
 async fn widen_tree(backend: &MemoryBackend, manifest: &IndexManifest, bucket: i64) {
     const BODY_CHILDREN: u64 = 520;
     let key = tree_key(bucket);
+    let tree_id = tree_id_of(backend, manifest, &key).await;
     let index = manifest.logical_index_id();
     let pk = |value: u64| PartitionKey::new(value).expect("valid partition key");
     let mut entries: Vec<_> = [
-        header_entry(index, &key, pk(1), 3, 2),
-        header_entry(index, &key, pk(2), 2, BODY_CHILDREN as u32),
-        header_entry(index, &key, pk(3), 2, BODY_CHILDREN as u32),
+        header_entry(index, tree_id, pk(1), 3, 2),
+        header_entry(index, tree_id, pk(2), 2, BODY_CHILDREN as u32),
+        header_entry(index, tree_id, pk(3), 2, BODY_CHILDREN as u32),
     ]
     .into_iter()
     .flatten()
     .collect();
-    entries.push(edge_entry(index, &key, pk(1), pk(2), 0.0));
-    entries.push(edge_entry(index, &key, pk(1), pk(3), 1_000.0));
+    entries.push(edge_entry(index, tree_id, pk(1), pk(2), 0.0));
+    entries.push(edge_entry(index, tree_id, pk(1), pk(3), 1_000.0));
     for i in 0..BODY_CHILDREN {
-        entries.push(edge_entry(index, &key, pk(2), pk(1_000 + i), i as f32));
+        entries.push(edge_entry(index, tree_id, pk(2), pk(1_000 + i), i as f32));
         entries.push(edge_entry(
             index,
-            &key,
+            tree_id,
             pk(3),
             pk(2_000 + i),
             1_000.0 + i as f32,
@@ -702,7 +695,7 @@ async fn widen_tree(backend: &MemoryBackend, manifest: &IndexManifest, bucket: i
     // those need the full write-accepting seed.
     for i in 0..=8_u64 {
         for leaf in [pk(1_000 + i), pk(2_000 + i)] {
-            entries.extend(header_entry(index, &key, leaf, 1, 0));
+            entries.extend(header_entry(index, tree_id, leaf, 1, 0));
         }
     }
     populate_internal_digests(&mut entries);
@@ -743,17 +736,17 @@ async fn batched_inserts_share_routing_and_apply_writes_once() {
     assert_eq!(outcomes.len(), N);
 
     let counts = backend.operation_counts();
-    // Manifest validation coalesces with the steady-state root view (Header and
-    // Leaf Counter, skipping Tree Manifest) in RTT 1 (zero standalone `get`).
-    // Grouped descent then issues one batched view read for both Ready leaves
-    // (keeping all descent authority reads unprotected) and one standalone
-    // Child Entry scan for the single root body; one coalesced snapshot batch
-    // then warms validation and membership keys. All are independent of the
-    // batch size.
+    // Because the fixture seeded the keyed tree directly into the backend,
+    // root hint cache starts cold for bucket 1: RTT 1 coalesces Manifest
+    // validation, TreeManifest(bucket=1), and Insert Record keys (zero
+    // standalone `get`). Grouped descent then reads the root view in RTT 2,
+    // scans the single root body, reads both Ready leaves in RTT 3 (keeping
+    // all descent authority reads unprotected), and warms the target
+    // LeafCenters in one coalesced batch. All are independent of batch size.
     assert_eq!(counts.get, 0, "Manifest coalesced into RTT 1: {counts:?}");
     assert_eq!(
-        counts.batch_get, 3,
-        "Manifest+root, leaf, and warm batches: {counts:?}"
+        counts.batch_get, 4,
+        "Manifest+TreeManifest, root, leaf, and warm batches: {counts:?}"
     );
     assert_eq!(counts.scan, 1, "single-body root scan: {counts:?}");
     assert_eq!(counts.batch_scan, 0, "batched scan rounds: {counts:?}");
@@ -802,6 +795,29 @@ async fn batched_inserts_share_routing_and_apply_writes_once() {
                 .is_some()
         );
     }
+
+    // Follow-up batch with warm root hint cache and PartitionCache skips root-view
+    // discovery and LeafCenter warming (`batch_get == 2`: RTT 1 Manifest+root+records,
+    // RTT 2 both leaf headers).
+    backend.reset_operation_counts();
+    let warm_outcomes = index
+        .batch_mutate(
+            (N as u8..(N as u8 + 4))
+                .map(|i| {
+                    let x = if i % 2 == 0 { 0.5 } else { 10.5 };
+                    Mutation::Insert(record_1d(&rid(i), x, 1))
+                })
+                .collect(),
+        )
+        .await
+        .expect("warm 2-level batch insert");
+    assert_eq!(warm_outcomes.len(), 4);
+    let warm_counts = backend.operation_counts();
+    assert_eq!(warm_counts.get, 0, "warm 2-level get: {warm_counts:?}");
+    assert_eq!(
+        warm_counts.batch_get, 2,
+        "warm 2-level batch_mutate must skip TreeManifest + LeafCenter RTTs: {warm_counts:?}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -836,13 +852,14 @@ async fn batched_routing_reads_authority_once_per_tree_level() {
         .expect("batch insert");
 
     let counts = backend.operation_counts();
-    // RTT 1 coalesces Manifest validation with the root view (skipping
-    // steady-state Tree Manifest), followed by two batched authority waves and
-    // one coalesced validation + membership batch.
+    // Because the fixture seeded the keyed tree directly into the backend,
+    // root hint cache starts cold for bucket 1: RTT 1 coalesces Manifest
+    // validation, TreeManifest(bucket=1), and Insert Record keys, followed by
+    // the root view, two authority waves, and one warm batch.
     assert_eq!(counts.get, 0, "Manifest coalesced into RTT 1: {counts:?}");
     assert_eq!(
-        counts.batch_get, 4,
-        "Manifest+root view, two authority waves, and warm batch: {counts:?}"
+        counts.batch_get, 5,
+        "Manifest+TreeManifest, root view, two authority waves, and warm batch: {counts:?}"
     );
     // The single-body root wave uses one standalone scan, and the two-body
     // level-two wave scans both bodies in one batched lockstep round instead
@@ -1110,7 +1127,7 @@ async fn batched_routing_scans_each_split_family_body_once() {
             .await
             .expect("index");
         let manifest = read_manifest(&backend, index.logical_index_id()).await;
-        seed_grown_tree(&backend, &manifest, 1).await;
+        let tree_id = seed_grown_tree(&backend, &manifest, 1).await;
         deepen_tree(&backend, &manifest, 1).await;
 
         // Root -> source 2 and targets 3/8. Source 2 still owns leaves
@@ -1119,8 +1136,8 @@ async fn batched_routing_scans_each_split_family_body_once() {
         let key = tree_key(1);
         let id = manifest.logical_index_id();
         let pk = |value| PartitionKey::new(value).expect("partition");
-        let mut entries = header_entry(id, &key, pk(1), 3, 3);
-        entries.push(edge_entry(id, &key, pk(1), pk(8), 20.0));
+        let mut entries = header_entry(id, tree_id, pk(1), 3, 3);
+        entries.push(edge_entry(id, tree_id, pk(1), pk(8), 20.0));
         for (partition, count, transition) in [
             (
                 pk(2),
@@ -1144,7 +1161,7 @@ async fn batched_routing_scans_each_split_family_body_once() {
             entries.push((
                 LogicalKey::Header {
                     index: id,
-                    tree_key: key.clone(),
+                    tree_id,
                     partition,
                 },
                 PersistentValue::PartitionHeader(StoredHeader::from(
@@ -1160,8 +1177,14 @@ async fn batched_routing_scans_each_split_family_body_once() {
                 (pk(2), pk(1_000 + u64::from(offset))),
                 (pk(3), pk(2_000 + u64::from(offset))),
             ] {
-                entries.push(edge_entry(id, &key, parent, child, 1_000.0 + offset as f32));
-                entries.extend(header_entry(id, &key, child, 1, 0));
+                entries.push(edge_entry(
+                    id,
+                    tree_id,
+                    parent,
+                    child,
+                    1_000.0 + offset as f32,
+                ));
+                entries.extend(header_entry(id, tree_id, child, 1, 0));
             }
         }
         for chunk in entries.chunks(128) {
@@ -1236,7 +1259,7 @@ async fn write_routing_cache_reuses_only_matching_committed_bodies() {
             .await
             .expect("index");
         let manifest = read_manifest(&backend, index.logical_index_id()).await;
-        seed_grown_tree(&backend, &manifest, 1).await;
+        let tree_id = seed_grown_tree(&backend, &manifest, 1).await;
         backend.push_fault(CommitFault::Abort).expect("fault");
         backend.reset_operation_counts();
         index
@@ -1280,7 +1303,7 @@ async fn write_routing_cache_reuses_only_matching_committed_bodies() {
             (
                 LogicalKey::Header {
                     index: id,
-                    tree_key: key.clone(),
+                    tree_id,
                     partition: pk(1),
                 },
                 PersistentValue::PartitionHeader(StoredHeader::from(
@@ -1291,7 +1314,7 @@ async fn write_routing_cache_reuses_only_matching_committed_bodies() {
             (
                 LogicalKey::ChildDelta {
                     index: id,
-                    tree_key: key.clone(),
+                    tree_id,
                     partition: pk(1),
                     epoch: 1,
                 },
@@ -1299,9 +1322,9 @@ async fn write_routing_cache_reuses_only_matching_committed_bodies() {
                     ChildDelta::new(vec![pk(4)], Vec::new()).expect("child delta"),
                 ),
             ),
-            edge_entry(id, &key, pk(1), pk(4), 20.0),
+            edge_entry(id, tree_id, pk(1), pk(4), 20.0),
         ];
-        update_entries.extend(header_entry(id, &key, pk(4), 1, 0));
+        update_entries.extend(header_entry(id, tree_id, pk(4), 1, 0));
         seed_topology(&backend, &manifest, update_entries).await;
         sync_internal_digests(&backend, &manifest, &key, &[pk(1)]).await;
         backend.reset_operation_counts();
@@ -1343,7 +1366,8 @@ async fn coalesced_mutation_manifest_validation_fails_closed_before_prefetched_k
     // Manifest to Building: insert, upsert, and delete must all fail closed
     // with IndexBuilding before inspecting any prefetched key.
     let index_id = index.logical_index_id();
-    let tk = tree_key(1);
+    let manifest = read_manifest(&shared, index_id).await;
+    let tid = tree_id_of(&shared, &manifest, &tree_key(1)).await;
     {
         let mut raw = shared.begin_write().await.expect("begin write");
         raw.put(
@@ -1353,7 +1377,7 @@ async fn coalesced_mutation_manifest_validation_fails_closed_before_prefetched_k
         .await
         .expect("corrupt record");
         raw.put(
-            Bytes::from(keys::header_key(index_id, &tk, pk(1))),
+            Bytes::from(keys::header_key(index_id, tid, pk(1))),
             Bytes::from_static(b"corrupt-header"),
         )
         .await
@@ -1535,7 +1559,8 @@ async fn warm_leaf_center_cache_eliminates_post_descent_rtt_and_respects_commit_
     );
 
     // 4. `partition_cache_bytes == 0` disables `LeafCenter` caching so
-    //    `warm_combined` still reads `LeafCenter` from KV (`batch_get == 2`).
+    //    `warm_combined` still reads `LeafCenter` from KV (`batch_get == 2`
+    //    once root hints is warm).
     let uncached_cfg = crate::support::manual_maintenance_config()
         .with_partition_cache_bytes(0)
         .expect("zero cache");
@@ -1544,6 +1569,12 @@ async fn warm_leaf_center_cache_eliminates_post_descent_rtt_and_respects_commit_
         .open_index("leaf-center-cache")
         .await
         .expect("open uncached");
+    // Cold root hints resolves `TreeManifest` in RTT 1, root header in RTT 2,
+    // and uncached `LeafCenter` in RTT 3.
+    uncached_idx
+        .insert(record_1d(b"uncached-warm-hint", 3.5, 1))
+        .await
+        .expect("warm root hint");
     shared.reset_operation_counts();
     uncached_idx
         .insert(record_1d(b"uncached-ins", 4.0, 1))

@@ -687,12 +687,12 @@ async fn telemetry_redaction_and_metric_contract_cover_all_paths() {
     assert!(
         spans.iter().any(|fields| {
             fields.iter().any(|(field, value)| {
-                field == "tree_key_hash"
-                    && value.len() == 64
-                    && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+                field == "tree_id"
+                    && !value.is_empty()
+                    && value.bytes().all(|byte| byte.is_ascii_digit())
             })
         }),
-        "missing fixup span with a stable Tree Key hash"
+        "missing fixup span with a numeric Tree ID"
     );
     for error_kind in ["commit_outcome_unknown", "corruption"] {
         assert!(

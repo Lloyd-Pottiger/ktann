@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 
 use crate::api::{
     Error, ErrorKind, Index, LogicalIndexId, OperationOptions, PartitionKey, Result, SearchOutcome,
-    SearchRequest,
+    SearchRequest, TreeId,
 };
 use crate::observe::labels::Operation;
 use crate::runtime::search::{SearchObserver, search_with_observer};
@@ -247,9 +247,9 @@ async fn truth_leaves_from_backend<B: Backend>(
     }
     let codec = ValueCodec::for_index(&manifest);
 
-    // Batch-resolve every truth Record ID to its `(TreeKey, leaf)`.
-    let mut located: Vec<(TreeKey, PartitionKey)> = Vec::with_capacity(ids.len());
-    let mut unique_leaves: BTreeMap<PartitionKey, TreeKey> = BTreeMap::new();
+    // Batch-resolve every truth Record ID to its `(TreeId, leaf)`.
+    let mut located: Vec<(TreeId, PartitionKey)> = Vec::with_capacity(ids.len());
+    let mut unique_leaves: BTreeMap<PartitionKey, TreeId> = BTreeMap::new();
     for chunk in ids.chunks(DIAGNOSTIC_BATCH) {
         let mut keys = Vec::with_capacity(chunk.len());
         for id in chunk {
@@ -272,21 +272,19 @@ async fn truth_leaves_from_backend<B: Backend>(
                 return Err(corrupt());
             };
             let leaf = location.leaf();
-            let tree_key = location.tree_key().clone();
-            unique_leaves
-                .entry(leaf)
-                .or_insert_with(|| tree_key.clone());
-            located.push((tree_key, leaf));
+            let tree_id = location.tree_id();
+            unique_leaves.entry(leaf).or_insert(tree_id);
+            located.push((tree_id, leaf));
         }
     }
 
     // Batch-fetch each unique leaf's Leaf Counter once to obtain its exact count.
-    let leaf_list: Vec<(PartitionKey, TreeKey)> = unique_leaves.into_iter().collect();
+    let leaf_list: Vec<(PartitionKey, TreeId)> = unique_leaves.into_iter().collect();
     let mut counts: BTreeMap<PartitionKey, u32> = BTreeMap::new();
     for chunk in leaf_list.chunks(DIAGNOSTIC_BATCH) {
         let mut keys = Vec::with_capacity(chunk.len());
-        for (leaf, tree_key) in chunk {
-            keys.push(keys::leaf_counter_key(index, tree_key, *leaf).into());
+        for &(leaf, tree_id) in chunk {
+            keys.push(keys::leaf_counter_key(index, tree_id, leaf).into());
         }
         let values = txn.batch_get(keys).await?;
         if values.len() != chunk.len() {
@@ -344,6 +342,7 @@ async fn leaf_layout_fingerprint_from_backend<B: Backend>(
     else {
         return Err(corrupt());
     };
+    let tree_id = tree.tree_id();
     let dimension = manifest.config().dimension();
     let mut all_leaves: Vec<(PartitionKey, u32)> = Vec::new();
     let mut leaf_centroids: BTreeMap<PartitionKey, Vec<u8>> = BTreeMap::new();
@@ -360,8 +359,8 @@ async fn leaf_layout_fingerprint_from_backend<B: Backend>(
             }
             let mut header_keys = Vec::with_capacity(chunk.len() * 2);
             for &partition in chunk {
-                header_keys.push(keys::header_key(index, &tree_key, partition).into());
-                header_keys.push(keys::leaf_counter_key(index, &tree_key, partition).into());
+                header_keys.push(keys::header_key(index, tree_id, partition).into());
+                header_keys.push(keys::leaf_counter_key(index, tree_id, partition).into());
             }
             let header_values = txn.batch_get(header_keys).await?;
             if header_values.len() != 2 * chunk.len() {
@@ -383,7 +382,7 @@ async fn leaf_layout_fingerprint_from_backend<B: Backend>(
                     all_leaves.push((partition, header.entry_count()));
                 } else {
                     let is_level2 = header.level() == 2;
-                    let mut range = keys::child_entry_range(index, &tree_key, partition);
+                    let mut range = keys::child_entry_range(index, tree_id, partition);
                     loop {
                         let page = txn
                             .scan(
@@ -439,7 +438,7 @@ async fn leaf_layout_fingerprint_from_backend<B: Backend>(
         hash.update(entry_count.to_le_bytes());
         hash.update((centroid.len() as u64).to_le_bytes());
         hash.update(centroid);
-        let mut range = keys::leaf_entry_range(index, &tree_key, partition);
+        let mut range = keys::leaf_entry_range(index, tree_id, partition);
         loop {
             let page = txn
                 .scan(
@@ -492,10 +491,9 @@ async fn partition_settlement_from_backend<B: Backend>(
         let (items, next) = page.into_parts();
         for item in items {
             match (item.key(), item.value()) {
-                (
-                    LogicalKey::TreeManifest { tree_key, .. },
-                    PersistentValue::TreeManifest(tree),
-                ) => trees.push((tree_key.clone(), tree.root())),
+                (LogicalKey::TreeManifest { .. }, PersistentValue::TreeManifest(tree)) => {
+                    trees.push((tree.tree_id(), tree.root()))
+                }
                 _ => return Err(corrupt()),
             }
         }
@@ -507,14 +505,13 @@ async fn partition_settlement_from_backend<B: Backend>(
 
     let mut partitions = 0_usize;
     let mut unfinished = 0_usize;
-    for (tree_key, root) in trees {
+    for (tree_id, root) in trees {
         let mut seen = HashSet::new();
         let mut stack = vec![root];
         seen.insert(root);
         while let Some(partition) = stack.pop() {
             let header =
-                crate::storage::topology::read_header(&mut txn, index, &tree_key, partition)
-                    .await?;
+                crate::storage::topology::read_header(&mut txn, index, tree_id, partition).await?;
             partitions += 1;
             if header.state() != PartitionState::Ready
                 || header.entry_count() > config.max_partition_entries(header.level())
@@ -529,7 +526,7 @@ async fn partition_settlement_from_backend<B: Backend>(
                 }
             }
             if header.level() > 1 {
-                let child_range = LogicalRange::child_entries(manifest, &tree_key, partition)?;
+                let child_range = LogicalRange::child_entries(manifest, tree_id, partition)?;
                 let mut child_cursor = None;
                 loop {
                     let page = txn.scan(&child_range, child_cursor.as_ref(), SCAN).await?;

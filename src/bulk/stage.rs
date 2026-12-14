@@ -18,7 +18,7 @@ use std::sync::{Arc, OnceLock};
 use bytes::Bytes;
 use sha2::{Digest, Sha256};
 
-use crate::api::{BulkBuildOptions, Error, ErrorKind, IndexConfig, Result};
+use crate::api::{BulkBuildOptions, Error, ErrorKind, IndexConfig, Result, TreeId};
 use crate::search::numeric::VectorKernel;
 use crate::storage::keys::{MAX_RECORD_ID_BYTES, MAX_TREE_KEY_BYTES, TreeKey};
 use crate::storage::values::IndexManifest;
@@ -43,6 +43,36 @@ pub(crate) const TREE_TOP_KEY_BASE: u64 = 2 + (MAX_TOTAL_SHARDS as u64) * SHARD_
 /// First Partition Key owned by Coarse Shard `shard` within a multi-shard heavy tree.
 pub(crate) const fn shard_key_base(shard: u32) -> u64 {
     2 + (shard as u64) * SHARD_KEY_STRIDE
+}
+
+/// Exclusive `TreeId` stride reserved for each `SelfContained` Coarse Shard (`4,294,967,296` trees/shard).
+pub(crate) const SELF_CONTAINED_TREE_ID_STRIDE: u64 = 1 << 32;
+
+/// Deterministic `TreeId` for multi-shard heavy tree ordinal `tree` (`0..MAX_TOTAL_SHARDS`).
+///
+/// Maps `tree = 0` to `TreeId::INITIAL` (`1`) so single-tree (zero-Tree-Key) multi-shard
+/// builds always use `TreeId::INITIAL`, and keeps all heavy trees in `[1, MAX_TOTAL_SHARDS]`.
+pub(crate) fn heavy_tree_id(tree: u32) -> Result<TreeId> {
+    if (tree as usize) >= MAX_TOTAL_SHARDS {
+        return Err(corrupt());
+    }
+    TreeId::new(u64::from(tree) + 1).map_err(|_| corrupt())
+}
+
+/// Deterministic `TreeId` for the `local_index`-th tree (in canonical `TreeKey` order)
+/// emitted by a `SelfContained` Coarse Shard on a multi-tree index.
+///
+/// Strictly above `[1, MAX_TOTAL_SHARDS]` and disjoint across shards because every shard
+/// owns a dedicated `2^32`-wide slice `[base(shard), base(shard) + 2^32)`.
+pub(crate) fn self_contained_tree_id(shard: u32, local_index: u64) -> Result<TreeId> {
+    if (shard as usize) >= MAX_TOTAL_SHARDS {
+        return Err(corrupt());
+    }
+    if local_index >= SELF_CONTAINED_TREE_ID_STRIDE {
+        return Err(Error::new(ErrorKind::LimitExceeded));
+    }
+    let raw = 1_u64 + (MAX_TOTAL_SHARDS as u64) + ((shard as u64) << 32) + local_index;
+    TreeId::new(raw).map_err(|_| corrupt())
 }
 
 /// Row-count threshold above which a multi-shard heavy tree emits shard-local level-2

@@ -4,7 +4,7 @@
 //! (allocated only when `maintenance_workers > 0`):
 //!
 //! - [`FixupQueue`] (this module): a bounded, deduplicating FIFO queue holding
-//!   at most one admission slot per `(LogicalIndexId, TreeKey, PartitionKey)`
+//!   at most one admission slot per `(LogicalIndexId, TreeId, PartitionKey)`
 //!   across pending and running work, with zero timers, hint scans, or
 //!   remote-progress tracking.
 //! - [`worker`]: `W` stateless worker tasks that pop from `FixupQueue`, drive
@@ -29,22 +29,21 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::Notify;
 
-use crate::api::{LogicalIndexId, PartitionKey};
+use crate::api::{LogicalIndexId, PartitionKey, TreeId};
 use crate::observe::labels::{FixupAdmission, FixupExecution};
 use crate::observe::metrics;
 use crate::storage::backend::Backend;
-use crate::storage::keys::TreeKey;
 use crate::storage::values::IndexManifest;
 
 use self::scanner::ScannerControl;
 use super::RuntimeInner;
 
 /// One unit of demand-driven Structure Maintenance: one partition of one tree
-/// of one Logical Index. `Debug` stays redacted through [`TreeKey`].
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+/// of one Logical Index.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 struct FixupKey {
     index: LogicalIndexId,
-    tree_key: TreeKey,
+    tree_id: TreeId,
     partition: PartitionKey,
 }
 
@@ -158,7 +157,7 @@ impl FixupQueue {
             self.stats.saturated = self.stats.saturated.saturating_add(1);
             return FixupAdmission::Saturated;
         }
-        self.admitted.insert(key.clone());
+        self.admitted.insert(key);
         self.pending.push_back(FixupOffer {
             key,
             manifest: Arc::clone(manifest),
@@ -169,17 +168,17 @@ impl FixupQueue {
 
     fn offer_batch<I>(&mut self, manifest: &Arc<IndexManifest>, partitions: I) -> AdmissionBatch
     where
-        I: IntoIterator<Item = (TreeKey, PartitionKey)>,
+        I: IntoIterator<Item = (TreeId, PartitionKey)>,
     {
         if self.closed {
             return AdmissionBatch::default();
         }
         let index = manifest.logical_index_id();
         let mut batch = AdmissionBatch::default();
-        for (tree_key, partition) in partitions {
+        for (tree_id, partition) in partitions {
             let key = FixupKey {
                 index,
-                tree_key,
+                tree_id,
                 partition,
             };
             batch.record(self.offer(key, manifest));
@@ -203,7 +202,7 @@ impl FixupQueue {
     fn yield_back(&mut self, offer: &FixupOffer) {
         debug_assert!(self.admitted.contains(&offer.key));
         self.pending.push_back(FixupOffer {
-            key: offer.key.clone(),
+            key: offer.key,
             manifest: Arc::clone(&offer.manifest),
         });
     }
@@ -312,14 +311,13 @@ impl<B: Backend> RuntimeInner<B> {
 
     fn evict_index_caches(&self, index: LogicalIndexId) {
         self.key_pool.evict_index(index);
-        self.root_hints.evict_index(index);
-        self.partition_cache.evict_index_leaf_centers(index);
+        self.partition_cache.evict_index(index);
     }
 
     /// Offers one batch of discovered partitions to the bounded Fixup queue.
     pub(crate) fn offer_fixups<I>(&self, manifest: &Arc<IndexManifest>, partitions: I)
     where
-        I: IntoIterator<Item = (TreeKey, PartitionKey)>,
+        I: IntoIterator<Item = (TreeId, PartitionKey)>,
     {
         let Some(maint) = &self.fixups else {
             return;
@@ -400,7 +398,6 @@ impl<B: Backend> RuntimeInner<B> {
             }
         }
         self.key_pool.clear();
-        self.root_hints.clear();
     }
 
     fn wake_workers(&self, count: u64) {
@@ -419,9 +416,7 @@ mod tests {
     use super::*;
     use crate::api::{IndexConfig, Metric, RuntimeConfig};
     use crate::runtime::Runtime;
-    use crate::storage::test_support::{
-        FailingBackend, i64_tree_key as tree_key, pk, test_manifest,
-    };
+    use crate::storage::test_support::{FailingBackend, pk, test_manifest, tid};
 
     fn manifest(index_id: u64) -> Arc<IndexManifest> {
         Arc::new(test_manifest(
@@ -431,10 +426,10 @@ mod tests {
         ))
     }
 
-    fn key(manifest: &Arc<IndexManifest>, bucket: i64, partition: u64) -> FixupKey {
+    fn key(manifest: &Arc<IndexManifest>, tree: u64, partition: u64) -> FixupKey {
         FixupKey {
             index: manifest.logical_index_id(),
-            tree_key: tree_key(bucket),
+            tree_id: tid(tree),
             partition: pk(partition),
         }
     }
@@ -504,10 +499,10 @@ mod tests {
     fn close_for_shutdown_blocks_subsequent_offers() {
         let m = manifest(1);
         let mut queue = FixupQueue::new(4);
-        assert_eq!(queue.offer_batch(&m, [(tree_key(1), pk(1))]).enqueued, 1);
+        assert_eq!(queue.offer_batch(&m, [(tid(1), pk(1))]).enqueued, 1);
         assert_eq!(queue.close_for_shutdown(), 1);
         assert_eq!(queue.take_scan_budget(64), 0);
-        let batch = queue.offer_batch(&m, [(tree_key(1), pk(2))]);
+        let batch = queue.offer_batch(&m, [(tid(1), pk(2))]);
         assert_eq!(
             (batch.enqueued, batch.duplicate, batch.saturated),
             (0, 0, 0)
@@ -555,10 +550,7 @@ mod tests {
     async fn workers_execute_and_retire_without_leaking_slots() {
         let runtime = failing_runtime(2, 4);
         let m = manifest(1);
-        runtime
-            .handle
-            .inner
-            .offer_fixups(&m, [(tree_key(1), pk(1))]);
+        runtime.handle.inner.offer_fixups(&m, [(tid(1), pk(1))]);
         let maint = runtime.handle.inner.fixups.as_ref().expect("enabled");
         eventually(|| lock(&maint.queue).backlog() == 0).await;
         let stats = runtime.handle.inner.fixup_stats();
@@ -570,12 +562,12 @@ mod tests {
     async fn saturated_queue_drops_and_later_offers_admit() {
         let runtime = failing_runtime(1, 1);
         let m = manifest(1);
-        let second = (tree_key(1), pk(2));
+        let second = (tid(1), pk(2));
         let maint = runtime.handle.inner.fixups.as_ref().expect("enabled");
         runtime
             .handle
             .inner
-            .offer_fixups(&m, [(tree_key(1), pk(1)), second.clone()]);
+            .offer_fixups(&m, [(tid(1), pk(1)), second]);
         eventually(|| lock(&maint.queue).backlog() == 0).await;
         let stats = runtime.handle.inner.fixup_stats();
         assert_eq!(
@@ -596,10 +588,7 @@ mod tests {
         let runtime = failing_runtime(1, 8);
         let m = manifest(1);
         for p in 1..=8_u64 {
-            runtime
-                .handle
-                .inner
-                .offer_fixups(&m, [(tree_key(1), pk(p))]);
+            runtime.handle.inner.offer_fixups(&m, [(tid(1), pk(p))]);
         }
         runtime.shutdown().await.expect("shutdown");
         let maint = runtime.handle.inner.fixups.as_ref().expect("enabled");
@@ -609,10 +598,7 @@ mod tests {
             assert!(q.closed);
         }
         let retired = runtime.handle.inner.fixup_stats().retired;
-        runtime
-            .handle
-            .inner
-            .offer_fixups(&m, [(tree_key(1), pk(9))]);
+        runtime.handle.inner.offer_fixups(&m, [(tid(1), pk(9))]);
         tokio::time::sleep(Duration::from_millis(20)).await;
         assert_eq!(runtime.handle.inner.fixup_stats().retired, retired);
         assert_eq!(lock(&maint.queue).backlog(), 0);

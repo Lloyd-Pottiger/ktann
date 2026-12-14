@@ -16,7 +16,7 @@ use crate::storage::ReadLogicalTxn;
 use crate::storage::backend::{Backend, ReadTxn};
 use crate::storage::keys::LogicalKey;
 use crate::storage::values::{
-    BuildRequest, IndexLifecycle, IndexManifest, PartitionKeyAllocator, PersistentValue,
+    BuildRequest, IndexLifecycle, IndexManifest, KeyAllocator, PersistentValue,
 };
 
 use super::bulk_worker::{
@@ -45,6 +45,7 @@ pub(crate) async fn publish_receipts<B: Backend>(
         shard_map: state.shard_map,
         units: state.units,
         items: request.expected_items(),
+        zero_tree_key: index.config().tree_key_fields().is_empty(),
     };
     let totals = bulk
         .blocking(move || verify_receipts(binding, receipts))
@@ -81,10 +82,8 @@ pub(crate) async fn publish_receipts<B: Backend>(
             }
             txn.delete(LogicalKey::BuildState(id)).await?;
             txn.put(
-                LogicalKey::PartitionKeyAllocator(id),
-                PersistentValue::PartitionKeyAllocator(PartitionKeyAllocator::new(
-                    totals.max_partition_key,
-                )),
+                LogicalKey::KeyAllocator(id),
+                PersistentValue::KeyAllocator(KeyAllocator::new(totals.max_key_id.get())?),
             )
             .await?;
             txn.put(

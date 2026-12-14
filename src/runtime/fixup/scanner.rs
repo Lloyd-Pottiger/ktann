@@ -21,10 +21,9 @@ use std::time::{Duration, Instant};
 
 use xxhash_rust::xxh3::xxh3_64;
 
-use crate::api::{Error, ErrorKind, LogicalIndexId, RuntimeConfig};
+use crate::api::{Error, ErrorKind, LogicalIndexId, RuntimeConfig, TreeId};
 use crate::observe::{metrics, trace};
 use crate::storage::backend::{Backend, ScanLimits};
-use crate::storage::keys::TreeKey;
 use crate::storage::values::{IndexManifest, PartitionHeader, PartitionState};
 use crate::storage::{LogicalRange, LogicalScanCursor, maintenance_hints};
 
@@ -120,7 +119,7 @@ struct TrackedIndex {
     scan_need: ScanNeed,
     error_rescan_pending: bool,
     consecutive_error_rescans: u32,
-    stalled_trees: HashSet<TreeKey>,
+    stalled_trees: HashSet<TreeId>,
     stalled_overflow: bool,
     last_touched: u64,
 }
@@ -337,7 +336,7 @@ impl ScannerControl {
             WorkerAction::TopologyCompleted => {
                 topology_epoch.fetch_add(1, Ordering::Release);
                 if let Some(entry) = self.tracked_indexes.get_mut(&index)
-                    && (entry.stalled_trees.remove(&offer.key.tree_key)
+                    && (entry.stalled_trees.remove(&offer.key.tree_id)
                         || std::mem::take(&mut entry.stalled_overflow))
                 {
                     entry.request_immediate();
@@ -353,20 +352,20 @@ impl ScannerControl {
                     }
                     if let Some(entry) = self.tracked_indexes.get_mut(&index)
                         && !entry.stalled_overflow
-                        && !entry.stalled_trees.contains(&offer.key.tree_key)
+                        && !entry.stalled_trees.contains(&offer.key.tree_id)
                     {
                         if entry.stalled_trees.len() >= MAX_STALLED_TREES_PER_INDEX {
                             entry.stalled_trees.clear();
                             entry.stalled_overflow = true;
                         } else {
-                            entry.stalled_trees.insert(offer.key.tree_key.clone());
+                            entry.stalled_trees.insert(offer.key.tree_id);
                         }
                     }
                 }
             }
             WorkerAction::Error(kind) if is_transient_fixup_error(kind) => {
                 if self.retry_owned.len() < self.capacity {
-                    self.retry_owned.insert(offer.key.clone());
+                    self.retry_owned.insert(offer.key);
                 }
                 if !self.tracked_indexes.contains_key(&index) {
                     self.ensure_tracked(Arc::clone(&offer.manifest), false);
@@ -599,16 +598,16 @@ impl RemoteProbeTable {
         if let Some(existing) = self.last_seen.get_mut(key) {
             *existing = obs;
         } else if self.last_seen.len() < self.capacity {
-            self.last_seen.insert(key.clone(), obs);
+            self.last_seen.insert(*key, obs);
         } else if let Some(victim) = self
             .last_seen
             .iter()
             .filter(|(_, e)| now >= e.stale_at)
             .min_by_key(|(_, e)| e.touched)
-            .map(|(k, _)| k.clone())
+            .map(|(k, _)| *k)
         {
             self.last_seen.remove(&victim);
-            self.last_seen.insert(key.clone(), obs);
+            self.last_seen.insert(*key, obs);
         }
         Some(wait)
     }
@@ -727,11 +726,11 @@ async fn run_scan_page<B: Backend>(
             }) {
                 let mut control = lock(&maint.control);
                 if !control.retry_owned.is_empty() {
-                    for (tk, pk, _) in &hinted.actionable {
+                    for &(tree_id, partition, _) in &hinted.actionable {
                         let key = FixupKey {
                             index,
-                            tree_key: tk.clone(),
-                            partition: *pk,
+                            tree_id,
+                            partition,
                         };
                         if control.retry_owned.remove(&key) {
                             retry_owned.insert(key);
@@ -748,10 +747,10 @@ async fn run_scan_page<B: Backend>(
                 let mut queue = lock(&maint.queue);
                 let before = queue.backlog();
                 if !queue.closed {
-                    for (tree_key, partition, header) in hinted.actionable {
+                    for (tree_id, partition, header) in hinted.actionable {
                         let key = FixupKey {
                             index,
-                            tree_key,
+                            tree_id,
                             partition,
                         };
                         if queue.admitted.contains(&key) {
@@ -864,7 +863,7 @@ mod tests {
     use super::*;
     use crate::api::{IndexConfig, Metric, PartitionKey};
     use crate::observe::labels::FixupExecution;
-    use crate::storage::test_support::{i64_tree_key as tree_key, pk, test_manifest};
+    use crate::storage::test_support::{pk, test_manifest, tid};
     use crate::storage::values::PartitionTransition;
 
     fn manifest(index_id: u64) -> Arc<IndexManifest> {
@@ -875,11 +874,11 @@ mod tests {
         ))
     }
 
-    fn offer(manifest: &Arc<IndexManifest>, bucket: i64, partition: u64) -> FixupOffer {
+    fn offer(manifest: &Arc<IndexManifest>, tree: u64, partition: u64) -> FixupOffer {
         FixupOffer {
             key: FixupKey {
                 index: manifest.logical_index_id(),
-                tree_key: tree_key(bucket),
+                tree_id: tid(tree),
                 partition: pk(partition),
             },
             manifest: Arc::clone(manifest),
@@ -1209,8 +1208,7 @@ mod tests {
 
     #[test]
     fn shuffle_hints_preserves_multiset() {
-        let original: Vec<(TreeKey, PartitionKey)> =
-            (1..=32_u64).map(|i| (tree_key(i as i64), pk(i))).collect();
+        let original: Vec<(TreeId, PartitionKey)> = (1..=32_u64).map(|i| (tid(i), pk(i))).collect();
         let mut shuffled = original.clone();
         shuffle_hints(&mut shuffled);
         let orig: HashSet<_> = original.into_iter().collect();

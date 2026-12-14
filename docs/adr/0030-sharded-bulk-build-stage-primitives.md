@@ -51,8 +51,8 @@ index does not account for.
    closure digests. Publication requires one receipt per unit of the claimed
    epoch, disjoint intervals and spans, one `ROOT` per tree covered by a written
    partition span, exact `expected_items` counts, and both conservation
-   equations, then initializes the index-wide `PartitionKeyAllocator` to the
-   maximum allocated `PartitionKey` and flips `Building -> Active` atomically.
+   equations, then initializes the index-wide `KeyAllocator` to the
+   maximum allocated `TreeId` or `PartitionKey` and flips `Building -> Active` atomically.
    Receipts carry no MAC: a caller that could forge one can already write the
    backend; the checks catch driver and builder errors.
 5. **Run the single-machine build as a local driver over the same
@@ -66,9 +66,10 @@ index does not account for.
   correctness invariant, not an optimization, and is tested directly.
 - Pure-stage outputs survive a failed epoch, so an engine re-runs only
   emission; a driver holding its grant re-runs only units without receipts.
-- Bit-partitioned per-shard Partition Key slices (`2 + shard * 2^24`) and
-  `TREE_TOP_KEY_BASE` leave valid gaps below the `PartitionKeyAllocator`
-  high-water mark.
+- Bit-partitioned per-shard Partition Key slices (`2 + shard * 2^24`),
+  `TREE_TOP_KEY_BASE`, and per-shard `SelfContained` `TreeId` slices
+  (`1 + MAX_TOTAL_SHARDS + (shard << 32)`) leave valid gaps below the
+  `KeyAllocator` high-water mark.
 - External engines shuffle `ScatterRows` and `ShardLocations` artifacts by
   `ShardMap::consumers` and partition/sort their native records by
   `ShardMap::id_bucket` without any POSIX mount or random `pread`.

@@ -2,14 +2,14 @@
 
 use crate::api::{
     DataType, ErrorKind, FieldId, FieldSchema, IndexConfig, IndexName, LogicalIndexId, Metric,
-    PartitionKey, Value,
+    PartitionKey, TreeId, Value,
 };
 use crate::storage::keys::{LogicalKey, TreeKey};
 use crate::storage::values::{
-    ChildEntry, IndexIdAllocator, IndexLifecycle, IndexManifest, IndexNameEntry, LeafCounter,
-    LeafCounterDelta, LeafEntry, OpaquePayload, PartitionCentroid, PartitionHeader,
-    PartitionKeyAllocator, PartitionTransition, PersistentValue, RecordLocation, StoredHeader,
-    TreeManifest, ValueCodec, VectorRecord,
+    ChildEntry, IndexIdAllocator, IndexLifecycle, IndexManifest, IndexNameEntry, KeyAllocator,
+    LeafCounter, LeafCounterDelta, LeafEntry, OpaquePayload, PartitionCentroid, PartitionHeader,
+    PartitionTransition, PersistentValue, RecordLocation, StoredHeader, TreeManifest, TreeReverse,
+    ValueCodec, VectorRecord,
 };
 use bytes::Bytes;
 
@@ -23,6 +23,10 @@ fn id(value: u64) -> LogicalIndexId {
 
 fn pk(value: u64) -> PartitionKey {
     PartitionKey::new(value).expect("test Partition Key is nonzero")
+}
+
+fn tid(value: u64) -> TreeId {
+    TreeId::new(value).expect("test Tree ID is nonzero")
 }
 
 // Golden codec fixtures use fixed configuration independent of tuning defaults.
@@ -75,6 +79,7 @@ fn decode(
 
 fn key_for_value(index: LogicalIndexId, value: &PersistentValue) -> LogicalKey {
     let tree_key = TreeKey::encode(&[], &[]).expect("empty Tree Key");
+    let tree_id = TreeId::INITIAL;
     match value {
         PersistentValue::IndexIdAllocator(_) => LogicalKey::IndexIdAllocator,
         PersistentValue::IndexNameEntry(_) => {
@@ -82,6 +87,7 @@ fn key_for_value(index: LogicalIndexId, value: &PersistentValue) -> LogicalKey {
         }
         PersistentValue::IndexManifest(value) => LogicalKey::Manifest(value.logical_index_id()),
         PersistentValue::TreeManifest(_) => LogicalKey::TreeManifest { index, tree_key },
+        PersistentValue::TreeReverse(_) => LogicalKey::TreeReverse { index, tree_id },
         PersistentValue::VectorRecord(_) => LogicalKey::Record {
             index,
             id: Bytes::from_static(b"r"),
@@ -96,7 +102,7 @@ fn key_for_value(index: LogicalIndexId, value: &PersistentValue) -> LogicalKey {
         },
         PersistentValue::PartitionHeader(header) => LogicalKey::Header {
             index,
-            tree_key,
+            tree_id,
             partition: if header.parent_hint().is_none() {
                 pk(1)
             } else {
@@ -105,25 +111,25 @@ fn key_for_value(index: LogicalIndexId, value: &PersistentValue) -> LogicalKey {
         },
         PersistentValue::LeafCounter(_) => LogicalKey::LeafCounter {
             index,
-            tree_key,
+            tree_id,
             partition: pk(2),
         },
-        PersistentValue::PartitionKeyAllocator(_) => LogicalKey::PartitionKeyAllocator(index),
+        PersistentValue::KeyAllocator(_) => LogicalKey::KeyAllocator(index),
         PersistentValue::ChildEntry(_) => LogicalKey::ChildEntry {
             index,
-            tree_key,
+            tree_id,
             partition: pk(1),
             child: pk(2),
         },
         PersistentValue::LeafEntry(_) => LogicalKey::LeafEntry {
             index,
-            tree_key,
+            tree_id,
             partition: pk(1),
             id: Bytes::from_static(b"r"),
         },
         PersistentValue::MaintenanceHint => LogicalKey::MaintenanceHint {
             index,
-            tree_key,
+            tree_id,
             partition: pk(1),
         },
         _ => panic!("test helper does not support this persistent value"),
@@ -229,18 +235,30 @@ fn index_value_family_golden_bytes() {
     let codec = index_codec(&manifest);
     let empty_tree_key = TreeKey::encode(&[], &[]).expect("empty Tree Key");
 
-    // TreeManifest: 1B tag + 8B authoritative root Partition Key.
+    // TreeManifest: 1B tag + 8B Tree ID + 8B authoritative root Partition Key.
     assert_eq!(
         codec
-            .encode(&PersistentValue::TreeManifest(TreeManifest::new(pk(1_024))))
+            .encode(&PersistentValue::TreeManifest(TreeManifest::new(
+                TreeId::INITIAL,
+                pk(1_024)
+            )))
             .expect("encode"),
-        b"\x03\x00\x00\x00\x00\x00\x00\x04\x00"
+        b"\x03\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x04\x00"
     );
-    // PartitionKeyAllocator: 1B tag (0x17) + 8B index-wide high-water mark.
+    // TreeReverse: 1B tag (0x18) + 4B length + canonical Tree Key bytes.
     assert_eq!(
         codec
-            .encode(&PersistentValue::PartitionKeyAllocator(
-                PartitionKeyAllocator::new(pk(65_537))
+            .encode(&PersistentValue::TreeReverse(TreeReverse::new(
+                empty_tree_key
+            )))
+            .expect("encode"),
+        b"\x18\x00\x00\x00\x00"
+    );
+    // KeyAllocator: 1B tag (0x17) + 8B index-wide high-water mark.
+    assert_eq!(
+        codec
+            .encode(&PersistentValue::KeyAllocator(
+                KeyAllocator::new(65_537).expect("nonzero")
             ))
             .expect("encode"),
         b"\x17\x00\x00\x00\x00\x00\x01\x00\x01"
@@ -263,14 +281,15 @@ fn index_value_family_golden_bytes() {
             .expect("encode"),
         b"\x05\x00\x00\x00\x03abc"
     );
+    // RecordLocation: 1B tag (0x06) + 8B Tree ID + 8B Leaf Partition Key.
     assert_eq!(
         codec
             .encode(&PersistentValue::RecordLocation(RecordLocation::new(
-                empty_tree_key,
+                TreeId::INITIAL,
                 pk(2)
             )))
             .expect("encode"),
-        b"\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02"
+        b"\x06\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x02"
     );
     // Leaf PartitionHeader: tag 0x07 + level + parent_hint(0=root) + state(0=Ready);
     // its count and epoch persist in its Leaf Counter.
@@ -327,7 +346,7 @@ fn index_value_family_golden_bytes() {
     assert_corrupt(codec.decode(
         &LogicalKey::ChildEntry {
             index: id(1),
-            tree_key: TreeKey::encode(&[], &[]).expect("empty Tree Key"),
+            tree_id: TreeId::INITIAL,
             partition: pk(1),
             child: pk(2),
         },
@@ -402,7 +421,8 @@ fn every_value_family_round_trips() {
     )
     .expect("valid Tree Key");
     let values = [
-        PersistentValue::TreeManifest(TreeManifest::new(pk(1_024))),
+        PersistentValue::TreeManifest(TreeManifest::new(tid(42), pk(1_024))),
+        PersistentValue::TreeReverse(TreeReverse::new(tree_key)),
         PersistentValue::VectorRecord(VectorRecord::new(
             vec![1.0_f32, -2.0],
             vec![
@@ -413,7 +433,7 @@ fn every_value_family_round_trips() {
         PersistentValue::OpaquePayload(
             OpaquePayload::new(Bytes::new()).expect("valid empty payload"),
         ),
-        PersistentValue::RecordLocation(RecordLocation::new(tree_key, pk(9))),
+        PersistentValue::RecordLocation(RecordLocation::new(tid(42), pk(9))),
         PersistentValue::PartitionHeader(StoredHeader::from(
             PartitionHeader::new(
                 2,
@@ -428,7 +448,7 @@ fn every_value_family_round_trips() {
             .expect("valid Header"),
         )),
         PersistentValue::LeafCounter(LeafCounter::new(7, 11)),
-        PersistentValue::PartitionKeyAllocator(PartitionKeyAllocator::new(pk(65_537))),
+        PersistentValue::KeyAllocator(KeyAllocator::new(65_537).expect("nonzero")),
         PersistentValue::ChildEntry(ChildEntry::new(vec![0.25_f32, -0.25])),
         PersistentValue::LeafEntry(LeafEntry::new(
             vec![Value::Null],
@@ -465,22 +485,22 @@ fn every_value_family_rejects_malformed_framing() {
         PersistentValue::IndexIdAllocator(IndexIdAllocator::new(1)),
         PersistentValue::IndexNameEntry(IndexNameEntry::new(id(1))),
         PersistentValue::IndexManifest(Box::new(manifest.clone())),
-        PersistentValue::PartitionKeyAllocator(PartitionKeyAllocator::new(pk(1))),
+        PersistentValue::KeyAllocator(KeyAllocator::INITIAL),
     ] {
         assert_malformed_framing(bootstrap, id(1), &value);
     }
 
     let codec = index_codec(&manifest);
     let values = [
-        PersistentValue::TreeManifest(TreeManifest::new(pk(2))),
+        PersistentValue::TreeManifest(TreeManifest::new(TreeId::INITIAL, pk(2))),
+        PersistentValue::TreeReverse(TreeReverse::new(
+            TreeKey::encode(&[], &[]).expect("empty Tree Key"),
+        )),
         PersistentValue::VectorRecord(VectorRecord::new(vec![1.0_f32], Vec::<Value>::new())),
         PersistentValue::OpaquePayload(
             OpaquePayload::new(Bytes::from_static(b"x")).expect("valid payload"),
         ),
-        PersistentValue::RecordLocation(RecordLocation::new(
-            TreeKey::encode(&[], &[]).expect("empty Tree Key"),
-            pk(1),
-        )),
+        PersistentValue::RecordLocation(RecordLocation::new(TreeId::INITIAL, pk(1))),
         PersistentValue::PartitionHeader(StoredHeader::from(
             PartitionHeader::new(1, 0, 0, None, PartitionTransition::Ready).expect("valid Header"),
         )),
@@ -508,7 +528,7 @@ fn every_value_family_rejects_malformed_framing() {
             .expect("valid DrainingSplit Header"),
         )),
         PersistentValue::LeafCounter(LeafCounter::new(0, 0)),
-        PersistentValue::PartitionKeyAllocator(PartitionKeyAllocator::new(pk(2))),
+        PersistentValue::KeyAllocator(KeyAllocator::new(2).expect("nonzero")),
         PersistentValue::ChildEntry(ChildEntry::new(vec![0.0_f32])),
         PersistentValue::LeafEntry(LeafEntry::new(
             Vec::<Value>::new(),
@@ -546,7 +566,7 @@ fn key_identity_and_parent_hint_invariants_fail_closed() {
     assert_corrupt(decode(bootstrap, &LogicalKey::Manifest(id(2)), &bytes));
 
     let codec = index_codec(&manifest);
-    let tree_key = TreeKey::encode(&[], &[]).expect("empty Tree Key");
+    let tree_id = TreeId::INITIAL;
 
     // Any PartitionKey may be a Ready root (parent_hint == None); non-root headers must not
     // reference themselves, and roots (parent_hint == None) must always be Ready.
@@ -559,7 +579,7 @@ fn key_identity_and_parent_hint_invariants_fail_closed() {
         codec,
         &LogicalKey::Header {
             index: id(1),
-            tree_key: tree_key.clone(),
+            tree_id,
             partition: pk(1),
         },
         &non_root_bytes,
@@ -574,7 +594,7 @@ fn key_identity_and_parent_hint_invariants_fail_closed() {
             codec,
             &LogicalKey::Header {
                 index: id(1),
-                tree_key: tree_key.clone(),
+                tree_id,
                 partition: pk(2),
             },
             &root_bytes,
@@ -582,6 +602,45 @@ fn key_identity_and_parent_hint_invariants_fail_closed() {
         .expect("any PartitionKey may be a Ready root"),
         root_header
     );
+
+    // Zero-Tree-Key indexes reject any non-INITIAL TreeId fail-closed.
+    assert_corrupt(decode(
+        codec,
+        &LogicalKey::Header {
+            index: id(1),
+            tree_id: tid(2),
+            partition: pk(2),
+        },
+        &root_bytes,
+    ));
+    let non_initial_tm = codec
+        .encode(&PersistentValue::TreeManifest(TreeManifest::new(
+            tid(2),
+            pk(1),
+        )))
+        .expect("encode");
+    assert_corrupt(decode(
+        codec,
+        &LogicalKey::TreeManifest {
+            index: id(1),
+            tree_key: TreeKey::encode(&[], &[]).expect("empty Tree Key"),
+        },
+        &non_initial_tm,
+    ));
+    let non_initial_loc = codec
+        .encode(&PersistentValue::RecordLocation(RecordLocation::new(
+            tid(2),
+            pk(1),
+        )))
+        .expect("encode");
+    assert_corrupt(decode(
+        codec,
+        &LogicalKey::Location {
+            index: id(1),
+            id: Bytes::from_static(b"r"),
+        },
+        &non_initial_loc,
+    ));
 
     let self_parent = PersistentValue::PartitionHeader(StoredHeader::from(
         PartitionHeader::new(1, 0, 0, Some(pk(2)), PartitionTransition::Ready)
@@ -592,7 +651,7 @@ fn key_identity_and_parent_hint_invariants_fail_closed() {
         codec,
         &LogicalKey::Header {
             index: id(1),
-            tree_key: tree_key.clone(),
+            tree_id,
             partition: pk(2),
         },
         &self_parent_bytes,
@@ -653,7 +712,7 @@ fn key_identity_and_parent_hint_invariants_fail_closed() {
             codec,
             &LogicalKey::Header {
                 index: id(1),
-                tree_key: tree_key.clone(),
+                tree_id,
                 partition,
             },
             &bytes,
@@ -665,7 +724,7 @@ fn key_identity_and_parent_hint_invariants_fail_closed() {
 fn index_codec_rejects_keys_owned_by_another_logical_index() {
     let manifest = minimal_manifest();
     let codec = index_codec(&manifest);
-    let value = PersistentValue::TreeManifest(TreeManifest::new(pk(2)));
+    let value = PersistentValue::TreeManifest(TreeManifest::new(TreeId::INITIAL, pk(2)));
     let bytes = codec.encode(&value).expect("encode Tree Manifest");
     assert_corrupt(decode(
         codec,
@@ -722,14 +781,17 @@ fn dimensional_count_identity_and_size_invariants_fail_closed() {
     bytes[1..9].fill(0);
     assert_corrupt(decode_value(ValueCodec::bootstrap(), id(1), &name, &bytes));
 
-    // TreeManifest is 9 bytes (1B tag + 8B nonzero high-water mark).
-    let tree = PersistentValue::TreeManifest(TreeManifest::new(pk(2)));
+    // TreeManifest is 17 bytes (1B tag + 8B nonzero Tree ID + 8B nonzero root Partition Key).
+    let tree = PersistentValue::TreeManifest(TreeManifest::new(TreeId::INITIAL, pk(2)));
     let bytes = codec.encode(&tree).expect("encode");
-    assert_eq!(bytes.len(), 9);
-    let mut zero_hw = bytes.clone();
-    zero_hw[1..9].fill(0);
-    assert_corrupt(decode_value(codec, id(1), &tree, &zero_hw));
-    // Oversized 17-byte payload must fail closed.
+    assert_eq!(bytes.len(), 17);
+    let mut zero_tid = bytes.clone();
+    zero_tid[1..9].fill(0);
+    assert_corrupt(decode_value(codec, id(1), &tree, &zero_tid));
+    let mut zero_root = bytes.clone();
+    zero_root[9..17].fill(0);
+    assert_corrupt(decode_value(codec, id(1), &tree, &zero_root));
+    // Oversized payload must fail closed.
     let mut oversized_tree = bytes;
     oversized_tree.extend_from_slice(&2_u64.to_be_bytes());
     assert_corrupt(decode_value(codec, id(1), &tree, &oversized_tree));
@@ -753,14 +815,15 @@ fn dimensional_count_identity_and_size_invariants_fail_closed() {
     bytes[1..5].copy_from_slice(&((64 * 1_024 + 1) as u32).to_be_bytes());
     assert_corrupt(decode_value(codec, id(1), &payload, &bytes));
 
-    let location = PersistentValue::RecordLocation(RecordLocation::new(
-        TreeKey::encode(&[], &[]).expect("empty Tree Key"),
-        pk(1),
-    ));
-    let mut bytes = codec.encode(&location).expect("encode");
-    let length = bytes.len();
-    bytes[length - 8..].fill(0);
-    assert_corrupt(decode_value(codec, id(1), &location, &bytes));
+    let location = PersistentValue::RecordLocation(RecordLocation::new(TreeId::INITIAL, pk(1)));
+    let bytes = codec.encode(&location).expect("encode");
+    assert_eq!(bytes.len(), 17);
+    let mut zero_loc_tid = bytes.clone();
+    zero_loc_tid[1..9].fill(0);
+    assert_corrupt(decode_value(codec, id(1), &location, &zero_loc_tid));
+    let mut zero_loc_pk = bytes;
+    zero_loc_pk[9..17].fill(0);
+    assert_corrupt(decode_value(codec, id(1), &location, &zero_loc_pk));
 
     let header = PersistentValue::PartitionHeader(StoredHeader::from(
         PartitionHeader::new(1, 0, 0, None, PartitionTransition::Ready).expect("valid Header"),
@@ -800,9 +863,9 @@ fn dimensional_count_identity_and_size_invariants_fail_closed() {
     assert_corrupt(decode_value(codec, id(1), &child, &bytes));
     bytes[1..5].copy_from_slice(&f32::NAN.to_bits().to_le_bytes());
     assert_corrupt(decode_value(codec, id(1), &child, &bytes));
-    // PartitionKeyAllocator rejects zero high-water mark fail-closed.
+    // KeyAllocator rejects zero high-water mark fail-closed.
     assert_corrupt(codec.decode(
-        &LogicalKey::PartitionKeyAllocator(id(1)),
+        &LogicalKey::KeyAllocator(id(1)),
         Bytes::from_static(b"\x17\x00\x00\x00\x00\x00\x00\x00\x00"),
     ));
 
@@ -1028,7 +1091,7 @@ fn internal_header_golden_bounds_and_unassigned_tags_fail_closed() {
     let index_codec = ValueCodec::for_index(&index_manifest);
     let header_key = LogicalKey::Header {
         index: index_manifest.logical_index_id(),
-        tree_key: TreeKey::encode(&[], &[]).unwrap(),
+        tree_id: TreeId::INITIAL,
         partition: pk(2),
     };
     let encoded_hdr = index_codec
@@ -1147,10 +1210,10 @@ fn leaf_counter_golden_bytes_malformed_framing_and_commutative_deltas() {
 fn maintenance_hint_value_is_empty_and_rejects_non_empty_bytes() {
     let manifest = minimal_manifest();
     let codec = index_codec(&manifest);
-    let tree_key = TreeKey::encode(&[], &[]).expect("empty Tree Key");
+    let tree_id = TreeId::INITIAL;
     let key = LogicalKey::MaintenanceHint {
         index: id(1),
-        tree_key: tree_key.clone(),
+        tree_id,
         partition: pk(1),
     };
 
@@ -1187,7 +1250,7 @@ fn maintenance_hint_value_is_empty_and_rejects_non_empty_bytes() {
     // Wrong LogicalIndexId fails closed as Corruption.
     let wrong_index = LogicalKey::MaintenanceHint {
         index: id(2),
-        tree_key,
+        tree_id,
         partition: pk(1),
     };
     assert_corrupt(decode(codec, &wrong_index, b""));

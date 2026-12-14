@@ -639,6 +639,21 @@ impl Driver {
             .await
             .expect("begin read for hints");
         let mut txn = ktann::storage::ReadLogicalTxn::for_index(raw, &manifest);
+        let id_to_key: std::collections::HashMap<ktann::api::TreeId, TreeKey> = audit::scan_all(
+            &mut txn,
+            &ktann::storage::LogicalRange::tree_manifests(&manifest),
+        )
+        .await
+        .unwrap_or_else(|failure| panic!("step {n}: scan tree manifests: {failure}"))
+        .into_iter()
+        .map(|item| match (item.key(), item.value()) {
+            (
+                ktann::storage::keys::LogicalKey::TreeManifest { tree_key, .. },
+                ktann::storage::values::PersistentValue::TreeManifest(tree),
+            ) => (tree.tree_id(), tree_key.clone()),
+            other => panic!("step {n}: unexpected tree manifest item: {other:?}"),
+        })
+        .collect();
         let range = ktann::storage::LogicalRange::maintenance_hints(&manifest);
         let items = audit::scan_all(&mut txn, &range)
             .await
@@ -648,12 +663,16 @@ impl Driver {
             .map(|item| match (item.key(), item.value()) {
                 (
                     ktann::storage::keys::LogicalKey::MaintenanceHint {
-                        tree_key,
-                        partition,
-                        ..
+                        tree_id, partition, ..
                     },
                     ktann::storage::values::PersistentValue::MaintenanceHint,
-                ) => (tree_key.clone(), *partition),
+                ) => {
+                    let tree_key = id_to_key
+                        .get(tree_id)
+                        .unwrap_or_else(|| panic!("step {n}: hint references unknown {tree_id:?}"))
+                        .clone();
+                    (tree_key, *partition)
+                }
                 other => panic!("step {n}: unexpected maintenance hint item: {other:?}"),
             })
             .collect();
@@ -1032,13 +1051,14 @@ impl Driver {
                 .push(format!("step {n}: maintenance -> no candidate"));
             return;
         };
+        let tree_id = support::builders::tree_id_of(&self.backend, &manifest, &tree_key).await;
         self.stats.advances += 1;
         if let Some(fault) = fault {
             self.backend.push_fault(fault).expect("push fault");
         }
         match work {
             Work::Split => {
-                match split::advance(&self.backend, &manifest, &tree_key, partition, &self.retry)
+                match split::advance(&self.backend, &manifest, tree_id, partition, &self.retry)
                     .await
                 {
                     Ok(advance) => {
@@ -1054,7 +1074,7 @@ impl Driver {
                 }
             }
             Work::Merge => {
-                match merge::advance(&self.backend, &manifest, &tree_key, partition, &self.retry)
+                match merge::advance(&self.backend, &manifest, tree_id, partition, &self.retry)
                     .await
                 {
                     Ok(advance) => {

@@ -5,14 +5,15 @@
 
 use std::cmp::Ordering;
 
-use crate::api::{DataType, ErrorKind, IndexName, LogicalIndexId, PartitionKey, Value};
+use crate::api::{DataType, ErrorKind, IndexName, LogicalIndexId, PartitionKey, TreeId, Value};
 use crate::storage::keys::{
     LogicalKey, MAX_RECORD_ID_BYTES, MAX_STRING_BYTES, MAX_TREE_KEY_BYTES, TreeKey,
     build_state_key, child_entry_key, decode_key, header_key, index_id_allocator_key, index_range,
-    leaf_center_key, leaf_counter_key, leaf_counter_precedes, leaf_counter_range, leaf_entry_key,
-    location_key, maintenance_hint_bucket, maintenance_hint_bucket_range, maintenance_hint_key,
-    maintenance_hint_range, manifest_key, name_directory_key, partition_key_allocator_key,
-    partition_range, payload_key, record_key, tree_manifest_key,
+    key_allocator_key, leaf_center_key, leaf_counter_key, leaf_counter_precedes,
+    leaf_counter_range, leaf_entry_key, location_key, maintenance_hint_bucket,
+    maintenance_hint_bucket_range, maintenance_hint_key, maintenance_hint_range, manifest_key,
+    name_directory_key, partition_range, payload_key, record_key, tree_manifest_key,
+    tree_partition_range, tree_reverse_key,
 };
 use bytes::Bytes;
 
@@ -22,6 +23,10 @@ fn id(value: u64) -> LogicalIndexId {
 
 fn pk(value: u64) -> PartitionKey {
     PartitionKey::new(value).expect("test partition key is nonzero")
+}
+
+fn tid(value: u64) -> TreeId {
+    TreeId::new(value).expect("test tree id is nonzero")
 }
 
 fn tk(types: &[DataType], values: &[Value]) -> Vec<u8> {
@@ -133,32 +138,58 @@ fn record_values_are_adjacent_and_ordered_by_record_id() {
 
 #[test]
 fn partition_family_golden_bytes() {
-    // Tree Key = (String "a") = 0x61 0x00 0x00.
     let types = [DataType::String];
     let tree_key = TreeKey::encode(&types, &[Value::string("a").expect("short string")])
         .expect("canonical tree key");
+    let tree_id = tid(0x0102);
+    let tree_id_bytes = b"\x00\x00\x00\x00\x00\x00\x01\x02";
     let partition = b"\x00\x00\x00\x00\x00\x00\x00\x01";
     let expected = |suffix: &[u8]| {
-        let mut key = b"\x01\x00\x00\x00\x00\x00\x00\x00\x01\x04\x61\x00\x00".to_vec();
+        let mut key = b"\x01\x00\x00\x00\x00\x00\x00\x00\x01\x05".to_vec();
+        key.extend_from_slice(tree_id_bytes);
         key.extend_from_slice(partition);
         key.extend_from_slice(suffix);
         key
     };
 
-    assert_eq!(header_key(id(1), &tree_key, pk(1)), expected(&[0x00]));
+    // TreeReverse occupies its own family `0x04 / [tree_id]` (18 bytes),
+    // sorting strictly after TreeManifest (`0x03`) and before Partition (`0x05`).
+    let mut expected_reverse = b"\x01\x00\x00\x00\x00\x00\x00\x00\x01\x04".to_vec();
+    expected_reverse.extend_from_slice(tree_id_bytes);
+    let reverse = tree_reverse_key(id(1), tree_id);
+    assert_eq!(reverse, expected_reverse);
+    assert_eq!(
+        decode_key(&types, &Bytes::from(reverse.clone())).expect("decode tree reverse"),
+        LogicalKey::TreeReverse {
+            index: id(1),
+            tree_id,
+        }
+    );
+    assert!(is_corrupt(&types, &[reverse.as_slice(), &[0x00]].concat()));
+    assert!(tree_manifest_key(id(1), &tree_key) < reverse);
+    assert!(reverse < header_key(id(1), tree_id, pk(1)));
+    let tree_range = tree_partition_range(id(1), tree_id);
+    assert!(reverse.as_slice() < tree_range.start());
+    assert!(
+        tree_range.start() <= header_key(id(1), tree_id, pk(1)).as_slice()
+            && header_key(id(1), tree_id, pk(1)).as_slice() < tree_range.end()
+    );
+
+    assert_eq!(header_key(id(1), tree_id, pk(1)), expected(&[0x00]));
     // Leaf Counters form their own dense family `0x02` outside partition bodies.
-    let mut counter = b"\x01\x00\x00\x00\x00\x00\x00\x00\x01\x02\x61\x00\x00".to_vec();
+    let mut counter = b"\x01\x00\x00\x00\x00\x00\x00\x00\x01\x02".to_vec();
+    counter.extend_from_slice(tree_id_bytes);
     counter.extend_from_slice(partition);
-    assert_eq!(leaf_counter_key(id(1), &tree_key, pk(1)), counter);
+    assert_eq!(leaf_counter_key(id(1), tree_id, pk(1)), counter);
     assert_eq!(
         decode_key(
             &types,
-            &Bytes::from(leaf_counter_key(id(1), &tree_key, pk(1)))
+            &Bytes::from(leaf_counter_key(id(1), tree_id, pk(1)))
         )
         .expect("decode leaf counter"),
         LogicalKey::LeafCounter {
             index: id(1),
-            tree_key: tree_key.clone(),
+            tree_id,
             partition: pk(1),
         }
     );
@@ -166,30 +197,32 @@ fn partition_family_golden_bytes() {
     // Unassigned partition subkinds 0x01 and 0x02 fail closed.
     assert!(is_corrupt(&types, &expected(&[0x01])));
     assert!(is_corrupt(&types, &expected(&[0x02])));
-    assert_eq!(leaf_center_key(id(1), &tree_key, pk(1)), expected(&[0x03]));
+    assert_eq!(leaf_center_key(id(1), tree_id, pk(1)), expected(&[0x03]));
     // A trailing byte after a fixed subkind is not a key.
     assert!(is_corrupt(&types, &expected(&[0x03, 0x00])));
     // Unassigned partition subkind 0x08 fails closed.
     assert!(is_corrupt(&types, &expected(&[0x08])));
     assert_eq!(
-        leaf_entry_key(id(1), &tree_key, pk(1), &Bytes::from_static(b"x")).expect("valid id"),
+        leaf_entry_key(id(1), tree_id, pk(1), &Bytes::from_static(b"x")).expect("valid id"),
         expected(&[0x04, b'x'])
     );
     assert_eq!(
-        child_entry_key(id(1), &tree_key, pk(1), pk(2)),
+        child_entry_key(id(1), tree_id, pk(1), pk(2)),
         expected(&[0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02])
     );
     // The unassigned subkind 0x09 must fail closed.
     assert!(is_corrupt(&types, &expected(&[0x09])));
-    let range = partition_range(id(1), &tree_key, pk(1));
-    assert!(range.start() <= header_key(id(1), &tree_key, pk(1)).as_slice());
+    let range = partition_range(id(1), tree_id, pk(1));
+    assert!(reverse.as_slice() < range.start());
+    assert!(range.start() <= header_key(id(1), tree_id, pk(1)).as_slice());
     assert!(counter.as_slice() < range.start());
     let counters = leaf_counter_range(id(1));
     assert!(counters.start() <= counter.as_slice() && counter.as_slice() < counters.end());
 
     // A counter merges into the partition walk at or before its own partition.
-    let header = |partition| header_key(id(1), &tree_key, pk(partition));
-    let leaf_counter = |partition| leaf_counter_key(id(1), &tree_key, pk(partition));
+    let header = |partition| header_key(id(1), tree_id, pk(partition));
+    let leaf_counter = |partition| leaf_counter_key(id(1), tree_id, pk(partition));
+    assert!(!leaf_counter_precedes(&leaf_counter(1), &reverse));
     assert!(leaf_counter_precedes(&leaf_counter(1), &header(1)));
     assert!(leaf_counter_precedes(&leaf_counter(1), &header(2)));
     assert!(!leaf_counter_precedes(&leaf_counter(2), &header(1)));
@@ -199,7 +232,7 @@ fn partition_family_golden_bytes() {
     ));
     assert!(leaf_counter_precedes(
         &leaf_counter(1),
-        &maintenance_hint_key(id(1), &tree_key, pk(1))
+        &maintenance_hint_key(id(1), tree_id, pk(1))
     ));
 }
 
@@ -390,38 +423,44 @@ fn encode_key(key: &LogicalKey) -> Vec<u8> {
         LogicalKey::IndexIdAllocator => index_id_allocator_key(),
         LogicalKey::IndexNameDirectory(name) => name_directory_key(name),
         LogicalKey::Manifest(index) => manifest_key(*index),
-        LogicalKey::PartitionKeyAllocator(index) => partition_key_allocator_key(*index),
+        LogicalKey::KeyAllocator(index) => key_allocator_key(*index),
         LogicalKey::Record { index, id } => record_key(*index, id).expect("valid id"),
         LogicalKey::Location { index, id } => location_key(*index, id).expect("valid id"),
         LogicalKey::Payload { index, id } => payload_key(*index, id).expect("valid id"),
         LogicalKey::TreeManifest { index, tree_key } => tree_manifest_key(*index, tree_key),
+        LogicalKey::TreeReverse { index, tree_id } => tree_reverse_key(*index, *tree_id),
+        LogicalKey::LeafCounter {
+            index,
+            tree_id,
+            partition,
+        } => leaf_counter_key(*index, *tree_id, *partition),
         LogicalKey::Header {
             index,
-            tree_key,
+            tree_id,
             partition,
-        } => header_key(*index, tree_key, *partition),
+        } => header_key(*index, *tree_id, *partition),
         LogicalKey::LeafCenter {
             index,
-            tree_key,
+            tree_id,
             partition,
-        } => leaf_center_key(*index, tree_key, *partition),
+        } => leaf_center_key(*index, *tree_id, *partition),
         LogicalKey::LeafEntry {
             index,
-            tree_key,
+            tree_id,
             partition,
             id,
-        } => leaf_entry_key(*index, tree_key, *partition, id).expect("valid id"),
+        } => leaf_entry_key(*index, *tree_id, *partition, id).expect("valid id"),
         LogicalKey::ChildEntry {
             index,
-            tree_key,
+            tree_id,
             partition,
             child,
-        } => child_entry_key(*index, tree_key, *partition, *child),
+        } => child_entry_key(*index, *tree_id, *partition, *child),
         LogicalKey::MaintenanceHint {
             index,
-            tree_key,
+            tree_id,
             partition,
-        } => maintenance_hint_key(*index, tree_key, *partition),
+        } => maintenance_hint_key(*index, *tree_id, *partition),
         _ => panic!("unhandled logical key variant"),
     }
 }
@@ -435,13 +474,14 @@ fn every_key_family_round_trips() {
     )
     .expect("canonical tree key");
     let index = id(7);
+    let tree_id = tid(42);
     let partition = pk(9);
 
     let keys = [
         LogicalKey::IndexIdAllocator,
         LogicalKey::IndexNameDirectory(IndexName::new("name").expect("valid")),
         LogicalKey::Manifest(index),
-        LogicalKey::PartitionKeyAllocator(index),
+        LogicalKey::KeyAllocator(index),
         LogicalKey::Record {
             index,
             id: Bytes::from_static(b"rec"),
@@ -454,35 +494,38 @@ fn every_key_family_round_trips() {
             index,
             id: Bytes::from_static(b"rec"),
         },
-        LogicalKey::TreeManifest {
+        LogicalKey::TreeManifest { index, tree_key },
+        LogicalKey::TreeReverse { index, tree_id },
+        LogicalKey::LeafCounter {
             index,
-            tree_key: tree_key.clone(),
+            tree_id,
+            partition,
         },
         LogicalKey::Header {
             index,
-            tree_key: tree_key.clone(),
+            tree_id,
             partition,
         },
         LogicalKey::LeafCenter {
             index,
-            tree_key: tree_key.clone(),
+            tree_id,
             partition,
         },
         LogicalKey::LeafEntry {
             index,
-            tree_key: tree_key.clone(),
+            tree_id,
             partition,
             id: Bytes::from_static(b"leaf"),
         },
         LogicalKey::ChildEntry {
             index,
-            tree_key: tree_key.clone(),
+            tree_id,
             partition,
             child: pk(10),
         },
         LogicalKey::MaintenanceHint {
             index,
-            tree_key: tree_key.clone(),
+            tree_id,
             partition,
         },
     ];
@@ -530,64 +573,68 @@ fn tree_key_of_len(len: usize) -> ([DataType; 8], TreeKey) {
 }
 
 #[test]
-fn partition_keys_round_trip_at_tree_key_ceiling() {
-    // The partition-key suffix (Partition Key, subkind, terminal Record ID or
-    // child Partition Key) follows the Tree Key and must not count against its
-    // length cap: every Tree Key legal per `TreeKey::encode` round-trips
-    // through every partition-scoped family. The boundary lengths are
-    // MAX_TREE_KEY_BYTES - 9 - {1, MAX_RECORD_ID_BYTES} (Leaf Entry),
-    // MAX_TREE_KEY_BYTES - 17 (Child Entry), MAX_TREE_KEY_BYTES - 9 (metadata),
-    // and the ceiling itself.
+fn tree_manifest_and_partition_keys_round_trip_at_ceiling() {
+    // Every Tree Key legal per `TreeKey::encode` round-trips through
+    // `TreeManifest`, while partition-scoped keys stay fixed-size (independent
+    // of Tree Key length) even with maximum-length Record IDs.
     let index = id(1);
+    let tree_id = tid(7);
     let partition = pk(1);
     let short_id = Bytes::from_static(b"x");
     let long_id = Bytes::from(vec![b'y'; MAX_RECORD_ID_BYTES]);
     for len in [7927, 7928, 8175, 8176, 8183, 8184, MAX_TREE_KEY_BYTES] {
         let (types, tree_key) = tree_key_of_len(len);
-        let keys = [
-            LogicalKey::TreeManifest {
-                index,
-                tree_key: tree_key.clone(),
-            },
-            LogicalKey::Header {
-                index,
-                tree_key: tree_key.clone(),
-                partition,
-            },
-            LogicalKey::LeafCenter {
-                index,
-                tree_key: tree_key.clone(),
-                partition,
-            },
-            LogicalKey::LeafEntry {
-                index,
-                tree_key: tree_key.clone(),
-                partition,
-                id: short_id.clone(),
-            },
-            LogicalKey::LeafEntry {
-                index,
-                tree_key: tree_key.clone(),
-                partition,
-                id: long_id.clone(),
-            },
-            LogicalKey::ChildEntry {
-                index,
-                tree_key: tree_key.clone(),
-                partition,
-                child: pk(2),
-            },
-            LogicalKey::MaintenanceHint {
-                index,
-                tree_key: tree_key.clone(),
-                partition,
-            },
-        ];
-        for key in &keys {
-            let decoded = decode_key(&types, &Bytes::from(encode_key(key)))
-                .unwrap_or_else(|error| panic!("tree key length {len} decodes: {error:?}"));
-            assert_eq!(&decoded, key, "round trip at tree key length {len}");
-        }
+        let key = LogicalKey::TreeManifest { index, tree_key };
+        let decoded = decode_key(&types, &Bytes::from(encode_key(&key)))
+            .unwrap_or_else(|error| panic!("tree key length {len} decodes: {error:?}"));
+        assert_eq!(decoded, key, "round trip at tree key length {len}");
+    }
+    let partition_keys = [
+        LogicalKey::TreeReverse { index, tree_id },
+        LogicalKey::LeafCounter {
+            index,
+            tree_id,
+            partition,
+        },
+        LogicalKey::Header {
+            index,
+            tree_id,
+            partition,
+        },
+        LogicalKey::LeafCenter {
+            index,
+            tree_id,
+            partition,
+        },
+        LogicalKey::LeafEntry {
+            index,
+            tree_id,
+            partition,
+            id: short_id,
+        },
+        LogicalKey::LeafEntry {
+            index,
+            tree_id,
+            partition,
+            id: long_id,
+        },
+        LogicalKey::ChildEntry {
+            index,
+            tree_id,
+            partition,
+            child: pk(2),
+        },
+        LogicalKey::MaintenanceHint {
+            index,
+            tree_id,
+            partition,
+        },
+    ];
+    for key in &partition_keys {
+        let encoded = encode_key(key);
+        assert!(encoded.len() <= 27 + MAX_RECORD_ID_BYTES);
+        let decoded = decode_key(&[DataType::String; 8], &Bytes::from(encoded)).expect("decode");
+        assert_eq!(&decoded, key);
     }
 }
 
@@ -601,14 +648,12 @@ fn index_and_partition_ranges_are_contiguous() {
     let two = id(2);
     assert_eq!(index_range(one).end(), index_range(two).start());
 
-    let types = [DataType::I64];
-    let tree_key = TreeKey::encode(&types, &[Value::I64(0)]).expect("canonical");
-    let range = partition_range(id(1), &tree_key, pk(1));
+    let tree_id = tid(5);
+    let range = partition_range(id(1), tree_id, pk(1));
     assert!(range.start() < range.end());
     let contains = |key: &[u8]| key >= range.start() && key < range.end();
-    let header = header_key(id(1), &tree_key, pk(1));
-    let leaf =
-        leaf_entry_key(id(1), &tree_key, pk(1), &Bytes::from_static(b"z")).expect("valid id");
+    let header = header_key(id(1), tree_id, pk(1));
+    let leaf = leaf_entry_key(id(1), tree_id, pk(1), &Bytes::from_static(b"z")).expect("valid id");
     assert!(contains(&header));
     assert!(contains(&leaf));
 }
@@ -623,21 +668,24 @@ fn decode_rejects_every_truncation_of_every_valid_key() {
     let tree_key =
         TreeKey::encode(&types, &[Value::string("a").expect("short")]).expect("canonical");
     let index = id(1);
+    let tree_id = tid(1);
     let partition = pk(1);
 
     let valid = [
         index_id_allocator_key(),
         name_directory_key(&IndexName::new("n").expect("valid")),
         manifest_key(index),
-        partition_key_allocator_key(index),
+        key_allocator_key(index),
         record_key(index, &Bytes::from_static(b"r")).expect("valid id"),
         location_key(index, &Bytes::from_static(b"r")).expect("valid id"),
         payload_key(index, &Bytes::from_static(b"r")).expect("valid id"),
         tree_manifest_key(index, &tree_key),
-        header_key(index, &tree_key, partition),
-        leaf_entry_key(index, &tree_key, partition, &Bytes::from_static(b"x")).expect("valid id"),
-        child_entry_key(index, &tree_key, partition, pk(2)),
-        maintenance_hint_key(index, &tree_key, partition),
+        tree_reverse_key(index, tree_id),
+        leaf_counter_key(index, tree_id, partition),
+        header_key(index, tree_id, partition),
+        leaf_entry_key(index, tree_id, partition, &Bytes::from_static(b"x")).expect("valid id"),
+        child_entry_key(index, tree_id, partition, pk(2)),
+        maintenance_hint_key(index, tree_id, partition),
     ];
 
     for key in &valid {
@@ -656,16 +704,19 @@ fn decode_rejects_trailing_bytes_on_fixed_terminal_keys() {
     let tree_key =
         TreeKey::encode(&types, &[Value::string("a").expect("short")]).expect("canonical");
     let index = id(1);
+    let tree_id = tid(1);
     let partition = pk(1);
 
     let fixed = [
         index_id_allocator_key(),
         manifest_key(index),
-        partition_key_allocator_key(index),
+        key_allocator_key(index),
         tree_manifest_key(index, &tree_key),
-        header_key(index, &tree_key, partition),
-        child_entry_key(index, &tree_key, partition, pk(2)),
-        maintenance_hint_key(index, &tree_key, partition),
+        tree_reverse_key(index, tree_id),
+        leaf_counter_key(index, tree_id, partition),
+        header_key(index, tree_id, partition),
+        child_entry_key(index, tree_id, partition, pk(2)),
+        maintenance_hint_key(index, tree_id, partition),
     ];
     for key in &fixed {
         let mut trailing = key.clone();
@@ -689,10 +740,10 @@ fn decode_rejects_unknown_discriminators() {
         &types,
         b"\x01\x00\x00\x00\x00\x00\x00\x00\x01\x0a"
     ));
-    // Unknown partition subkind.
+    // Unknown partition subkind (tree_id 1, pk 1, subkind 0xff).
     assert!(is_corrupt(
         &types,
-        b"\x01\x00\x00\x00\x00\x00\x00\x00\x01\x04\x00\x00\x00\x00\x00\x00\x00\x01\xff"
+        b"\x01\x00\x00\x00\x00\x00\x00\x00\x01\x05\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x01\xff"
     ));
 }
 
@@ -704,10 +755,31 @@ fn decode_rejects_zero_identities() {
         &types,
         b"\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00"
     ));
-    // Zero Partition Key in a header key (empty tree key, id 1).
+    // Zero Tree ID in a TreeReverse, Header, and LeafCounter key.
     assert!(is_corrupt(
         &types,
-        b"\x01\x00\x00\x00\x00\x00\x00\x00\x01\x04\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+        b"\x01\x00\x00\x00\x00\x00\x00\x00\x01\x04\x00\x00\x00\x00\x00\x00\x00\x00"
+    ));
+    assert!(is_corrupt(
+        &types,
+        b"\x01\x00\x00\x00\x00\x00\x00\x00\x01\x05\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00"
+    ));
+    assert!(is_corrupt(
+        &types,
+        b"\x01\x00\x00\x00\x00\x00\x00\x00\x01\x02\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01"
+    ));
+    // Zero Partition Key in Partition (`0x05`) and LeafCounter (`0x02`) fails closed.
+    assert!(is_corrupt(
+        &types,
+        b"\x01\x00\x00\x00\x00\x00\x00\x00\x01\x05\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00"
+    ));
+    assert!(is_corrupt(
+        &types,
+        b"\x01\x00\x00\x00\x00\x00\x00\x00\x01\x05\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+    ));
+    assert!(is_corrupt(
+        &types,
+        b"\x01\x00\x00\x00\x00\x00\x00\x00\x01\x02\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00"
     ));
 }
 
@@ -769,11 +841,9 @@ fn decode_rejects_overlong_record_id_and_name() {
 }
 
 #[test]
-fn decode_rejects_overlong_tree_key_prefix_in_partition_key() {
-    // The Tree Key length cap applies to the consumed Tree Key prefix, not to
-    // the whole partition-scoped key: eight maximum-length String fields
-    // encode to 8 * (MAX_STRING_BYTES + 2) = 8208 bytes, exceeding the
-    // 8 KiB ceiling, so the prefix is Corruption wherever it appears.
+fn decode_rejects_overlong_tree_key_in_tree_manifest() {
+    // Eight maximum-length String fields encode to 8 * (MAX_STRING_BYTES + 2)
+    // = 8208 bytes, exceeding the 8 KiB ceiling, so `TreeManifest` fails closed.
     let types = [DataType::String; 8];
     let mut tree_key = Vec::new();
     for _ in 0..types.len() {
@@ -782,13 +852,6 @@ fn decode_rejects_overlong_tree_key_prefix_in_partition_key() {
     }
     assert_eq!(tree_key.len(), MAX_TREE_KEY_BYTES + 16);
 
-    let mut key = b"\x01\x00\x00\x00\x00\x00\x00\x00\x01\x04".to_vec();
-    key.extend_from_slice(&tree_key);
-    key.extend_from_slice(&1_u64.to_be_bytes());
-    key.push(0x00);
-    assert!(is_corrupt(&types, &key));
-
-    // The same encoding is rejected as a complete Tree Key (Tree Manifest).
     let mut key = b"\x01\x00\x00\x00\x00\x00\x00\x00\x01\x03".to_vec();
     key.extend_from_slice(&tree_key);
     assert!(is_corrupt(&types, &key));
@@ -860,23 +923,23 @@ fn build_state_key_is_canonical_and_index_owned() {
     let encoded = crate::storage::keys::build_state_key(id(1));
     assert_eq!(
         encoded.as_slice(),
-        b"\x01\x00\x00\x00\x00\x00\x00\x00\x01\x05"
+        b"\x01\x00\x00\x00\x00\x00\x00\x00\x01\x06"
     );
     assert_eq!(decode_key(&[], &Bytes::from(encoded.clone())).unwrap(), key);
     let mut overlong = encoded.to_vec();
     overlong.push(0);
     assert!(decode_key(&[], &Bytes::from(overlong)).is_err());
 
-    // Trailing bytes on `PartitionKeyAllocator` (0x06) and unassigned namespace kind 0x02 fail closed.
-    assert!(is_corrupt(
-        &[],
-        b"\x01\x00\x00\x00\x00\x00\x00\x00\x01\x06\x28\x00\x00\x00\x07"
-    ));
-    assert!(is_corrupt(&[], b"\x00\x02\x00\x00\x00\x00\x00\x00\x00\x07"));
-    // A truncated `MaintenanceHint` (0x07) key fails closed.
+    // Trailing bytes on `KeyAllocator` (0x07) and unassigned namespace kind 0x02 fail closed.
     assert!(is_corrupt(
         &[],
         b"\x01\x00\x00\x00\x00\x00\x00\x00\x01\x07\x28\x00\x00\x00\x07"
+    ));
+    assert!(is_corrupt(&[], b"\x00\x02\x00\x00\x00\x00\x00\x00\x00\x07"));
+    // A truncated `MaintenanceHint` (0x08) key fails closed.
+    assert!(is_corrupt(
+        &[],
+        b"\x01\x00\x00\x00\x00\x00\x00\x00\x01\x08\x28\x00\x00\x00\x07"
     ));
 }
 
@@ -884,7 +947,8 @@ fn build_state_key_is_canonical_and_index_owned() {
 fn unassigned_partition_subkinds_fail_closed() {
     let mut prefix = vec![1];
     prefix.extend_from_slice(&1_u64.to_be_bytes());
-    prefix.push(4);
+    prefix.push(5);
+    prefix.extend_from_slice(&1_u64.to_be_bytes());
     prefix.extend_from_slice(&2_u64.to_be_bytes());
     for suffix in [
         vec![6],
@@ -921,13 +985,12 @@ fn compound_string_numeric_boundaries_round_trip_and_order() {
                 if let Some(previous) = previous.replace(tree.as_bytes().to_vec()) {
                     assert!(previous.as_slice() < tree.as_bytes());
                 }
-                let encoded = Bytes::from(header_key(id(1), &tree, pk(u64::MAX)));
+                let encoded = Bytes::from(tree_manifest_key(id(1), &tree));
                 assert_eq!(
                     decode_key(&types, &encoded).unwrap(),
-                    LogicalKey::Header {
+                    LogicalKey::TreeManifest {
                         index: id(1),
                         tree_key: tree,
-                        partition: pk(u64::MAX),
                     }
                 );
             }
@@ -936,18 +999,17 @@ fn compound_string_numeric_boundaries_round_trip_and_order() {
 }
 
 #[test]
-fn string_terminator_delimits_partition_suffix_and_exact_field_prefix() {
+fn string_terminator_delimits_exact_field_prefix() {
     let types = [DataType::String];
     for string in ["", "\0", "a", "a\0b"] {
         let value = Value::String(string.into());
         let tree = TreeKey::encode(&types, std::slice::from_ref(&value)).unwrap();
-        let key = Bytes::from(header_key(id(1), &tree, pk(u64::MAX)));
+        let key = Bytes::from(tree_manifest_key(id(1), &tree));
         assert_eq!(
             decode_key(&types, &key).unwrap(),
-            LogicalKey::Header {
+            LogicalKey::TreeManifest {
                 index: id(1),
                 tree_key: tree.clone(),
-                partition: pk(u64::MAX),
             }
         );
         let exact_prefix = tree_manifest_key(id(1), &tree);
@@ -965,7 +1027,7 @@ fn build_metadata_golden_and_malformed_keys() {
     let idx = id(7);
     let cases = [(
         build_state_key(idx),
-        b"\x01\x00\x00\x00\x00\x00\x00\x00\x07\x05".as_slice(),
+        b"\x01\x00\x00\x00\x00\x00\x00\x00\x07\x06".as_slice(),
         LogicalKey::BuildState(idx),
     )];
 
@@ -984,31 +1046,32 @@ fn build_metadata_golden_and_malformed_keys() {
     }
 
     // Zero LogicalIndexId is invalid in build keys.
-    assert!(is_corrupt(&[], b"\x01\x00\x00\x00\x00\x00\x00\x00\x00\x05"));
+    assert!(is_corrupt(&[], b"\x01\x00\x00\x00\x00\x00\x00\x00\x00\x06"));
     assert!(is_corrupt(
         &[],
-        b"\x01\x00\x00\x00\x00\x00\x00\x00\x00\x06\x00\x00\x00\x00\x00"
+        b"\x01\x00\x00\x00\x00\x00\x00\x00\x00\x07\x00\x00\x00\x00\x00"
     ));
 }
 
 #[test]
 fn maintenance_hint_golden_bytes_ordering_and_fail_closed_decode() {
     let types = [DataType::String];
-    let tk_a = TreeKey::encode(&types, &[Value::string("a").expect("short")]).expect("canonical");
-    let tk_b = TreeKey::encode(&types, &[Value::string("b").expect("short")]).expect("canonical");
+    let t1 = tid(1);
+    let t2 = tid(2);
 
-    // [scope=0x01][index_id=1 BE][kind=0x07][bucket: u16 BE][tree_key="a\0\0"][partition=2 BE]
-    let bucket = maintenance_hint_bucket(&tk_a, pk(2));
-    let mut expected = b"\x01\x00\x00\x00\x00\x00\x00\x00\x01\x07".to_vec();
+    // [scope=0x01][index_id=1 BE][kind=0x08][bucket: u16 BE][tree_id=1 BE][partition=2 BE]
+    let bucket = maintenance_hint_bucket(t1, pk(2));
+    let mut expected = b"\x01\x00\x00\x00\x00\x00\x00\x00\x01\x08".to_vec();
     expected.extend_from_slice(&bucket.to_be_bytes());
-    expected.extend_from_slice(b"\x61\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02");
-    let encoded = maintenance_hint_key(id(1), &tk_a, pk(2));
+    expected.extend_from_slice(&1_u64.to_be_bytes());
+    expected.extend_from_slice(&2_u64.to_be_bytes());
+    let encoded = maintenance_hint_key(id(1), t1, pk(2));
     assert_eq!(encoded, expected);
     assert_eq!(
         decode_key(&types, &Bytes::from(encoded.clone())).expect("decode"),
         LogicalKey::MaintenanceHint {
             index: id(1),
-            tree_key: tk_a.clone(),
+            tree_id: t1,
             partition: pk(2),
         }
     );
@@ -1016,11 +1079,11 @@ fn maintenance_hint_golden_bytes_ordering_and_fail_closed_decode() {
     // Every hint for index 1 falls inside maintenance_hint_range(1), index_range(1),
     // and into exactly one half of any wraparound bucket ring split.
     let hints = [
-        maintenance_hint_key(id(1), &tk_a, pk(1)),
-        maintenance_hint_key(id(1), &tk_a, pk(2)),
-        maintenance_hint_key(id(1), &tk_b, pk(1)),
+        maintenance_hint_key(id(1), t1, pk(1)),
+        maintenance_hint_key(id(1), t1, pk(2)),
+        maintenance_hint_key(id(1), t2, pk(1)),
     ];
-    let other_index = maintenance_hint_key(id(2), &tk_a, pk(1));
+    let other_index = maintenance_hint_key(id(2), t1, pk(1));
     let hint_range = maintenance_hint_range(id(1));
     let idx_range = index_range(id(1));
     for key in &hints {
@@ -1050,13 +1113,15 @@ fn maintenance_hint_golden_bytes_ordering_and_fail_closed_decode() {
     wrong_bucket[10..12].copy_from_slice(&bucket.wrapping_add(1).to_be_bytes());
     assert!(is_corrupt(&types, &wrong_bucket));
 
-    // Fail-closed decoding: zero index ID, zero PartitionKey, truncated, trailing bytes, bad TreeKey.
+    // Fail-closed decoding: zero index ID, zero TreeId, zero PartitionKey, truncated, trailing bytes.
     let mut zero_index = encoded.clone();
     zero_index[1..9].fill(0);
     assert!(is_corrupt(&types, &zero_index));
+    let mut zero_tid = encoded.clone();
+    zero_tid[12..20].fill(0);
+    assert!(is_corrupt(&types, &zero_tid));
     let mut zero_pk = encoded.clone();
-    let pk_start = zero_pk.len() - 8;
-    zero_pk[pk_start..].fill(0);
+    zero_pk[20..28].fill(0);
     assert!(is_corrupt(&types, &zero_pk));
     for cut in 0..encoded.len() {
         assert!(is_corrupt(&types, &encoded[..cut]));
@@ -1064,30 +1129,24 @@ fn maintenance_hint_golden_bytes_ordering_and_fail_closed_decode() {
     let mut trailing = encoded;
     trailing.push(0x00);
     assert!(is_corrupt(&types, &trailing));
-    // Unterminated String TreeKey before partition bytes.
-    assert!(is_corrupt(
-        &types,
-        b"\x01\x00\x00\x00\x00\x00\x00\x00\x01\x07\x00\x00\x61\x00\x00\x00\x00\x00\x00\x00\x01"
-    ));
 }
 
 #[test]
-fn partition_key_allocator_and_removed_centroid_subkind() {
+fn key_allocator_and_removed_centroid_subkind() {
     let index = id(7);
-    let encoded = partition_key_allocator_key(index);
-    assert_eq!(encoded, b"\x01\x00\x00\x00\x00\x00\x00\x00\x07\x06");
+    let encoded = key_allocator_key(index);
+    assert_eq!(encoded, b"\x01\x00\x00\x00\x00\x00\x00\x00\x07\x07");
     assert_eq!(
         decode_key(&[], &Bytes::from(encoded.clone())).expect("decode allocator key"),
-        LogicalKey::PartitionKeyAllocator(index)
+        LogicalKey::KeyAllocator(index)
     );
-    // Trailing bytes on PartitionKeyAllocator key fail closed.
+    // Trailing bytes on KeyAllocator key fail closed.
     let mut with_trailing = encoded;
     with_trailing.push(0x00);
     assert!(is_corrupt(&[], &with_trailing));
 
     // Unassigned partition subkind 0x08 is rejected fail-closed.
-    let empty_tk = TreeKey::encode(&[], &[]).expect("empty tree key");
-    let mut unassigned_subkind = header_key(index, &empty_tk, pk(2));
+    let mut unassigned_subkind = header_key(index, TreeId::INITIAL, pk(2));
     *unassigned_subkind.last_mut().expect("subkind byte") = 0x08;
     assert!(is_corrupt(&[], &unassigned_subkind));
 }

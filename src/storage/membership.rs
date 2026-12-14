@@ -25,9 +25,9 @@ use std::collections::BTreeMap;
 
 use bytes::Bytes;
 
-use crate::api::{Error, ErrorKind, LogicalIndexId, PartitionKey, Result};
+use crate::api::{Error, ErrorKind, LogicalIndexId, PartitionKey, Result, TreeId};
 use crate::storage::backend::WriteTxn;
-use crate::storage::keys::{LogicalKey, TreeKey};
+use crate::storage::keys::LogicalKey;
 use crate::storage::maintenance_hints;
 use crate::storage::topology;
 use crate::storage::values::{
@@ -56,7 +56,7 @@ pub struct PreparedWrite<'a> {
 /// and Leaf Entry are protected instead.
 #[derive(Default)]
 pub struct LeafAccumulator {
-    leaves: BTreeMap<(TreeKey, PartitionKey), LeafUpdate>,
+    leaves: BTreeMap<(TreeId, PartitionKey), LeafUpdate>,
 }
 
 /// One leaf's snapshot view and the batch's accumulated counter change.
@@ -88,25 +88,22 @@ impl LeafAccumulator {
         &mut self,
         txn: &mut WriteLogicalTxn<'_, T>,
         index: LogicalIndexId,
-        location: &RecordLocation,
+        location: RecordLocation,
         fence_structure: bool,
     ) -> Result<&mut LeafUpdate> {
-        let key = (location.tree_key().clone(), location.leaf());
-        if !self.leaves.contains_key(&key) {
+        let key = (location.tree_id(), location.leaf());
+        if let std::collections::btree_map::Entry::Vacant(entry) = self.leaves.entry(key) {
             let snapshot =
-                topology::read_header_opt(txn, index, location.tree_key(), location.leaf())
+                topology::read_header_opt(txn, index, location.tree_id(), location.leaf())
                     .await?
                     .ok_or_else(corrupt)?;
             if snapshot.level() != 1 {
                 return Err(corrupt());
             }
-            self.leaves.insert(
-                key.clone(),
-                LeafUpdate {
-                    snapshot,
-                    delta: LeafCounterDelta::default(),
-                },
-            );
+            entry.insert(LeafUpdate {
+                snapshot,
+                delta: LeafCounterDelta::default(),
+            });
         }
         if fence_structure {
             txn.protect(&[header_key(index, location)])?;
@@ -119,7 +116,7 @@ impl LeafAccumulator {
         &mut self,
         txn: &mut WriteLogicalTxn<'_, T>,
         index: LogicalIndexId,
-        target: &RecordLocation,
+        target: RecordLocation,
     ) -> Result<()> {
         let update = self.leaf(txn, index, target, true).await?;
         expect_write_target(update.snapshot)?;
@@ -131,7 +128,7 @@ impl LeafAccumulator {
         &mut self,
         txn: &mut WriteLogicalTxn<'_, T>,
         index: LogicalIndexId,
-        target: &RecordLocation,
+        target: RecordLocation,
     ) -> Result<()> {
         let update = self.leaf(txn, index, target, true).await?;
         expect_write_target(update.snapshot)?;
@@ -146,7 +143,7 @@ impl LeafAccumulator {
         &mut self,
         txn: &mut WriteLogicalTxn<'_, T>,
         index: LogicalIndexId,
-        source: &RecordLocation,
+        source: RecordLocation,
     ) -> Result<()> {
         let update = self.leaf(txn, index, source, false).await?;
         update.delta.merge(LeafCounterDelta::membership(0, 1, 0))?;
@@ -154,7 +151,7 @@ impl LeafAccumulator {
     }
 
     /// Queues every accumulated counter add (marking its leaf's Maintenance
-    /// Hint when it changes the count), returning the `(TreeKey, PartitionKey)`
+    /// Hint when it changes the count), returning the `(TreeId, PartitionKey)`
     /// pairs to offer to demand-driven maintenance.
     ///
     /// Offers are a best-effort fast path judged from the snapshot view plus
@@ -167,16 +164,16 @@ impl LeafAccumulator {
         self,
         txn: &WriteLogicalTxn<'_, T>,
         deferred: &mut MutationBuilder<'_>,
-    ) -> Result<Vec<(TreeKey, PartitionKey)>> {
+    ) -> Result<Vec<(TreeId, PartitionKey)>> {
         let manifest = txn.require_manifest()?;
         let index = manifest.logical_index_id();
         let config = manifest.config();
         let mut actionable = Vec::new();
-        for ((tree_key, partition), update) in self.leaves {
+        for ((tree_id, partition), update) in self.leaves {
             if update.delta.is_empty() {
                 continue;
             }
-            topology::stage_marked_leaf_delta(deferred, index, &tree_key, partition, update.delta)?;
+            topology::stage_marked_leaf_delta(deferred, index, tree_id, partition, update.delta)?;
             let before = update.snapshot;
             let after = update.current()?;
             if after.state() != PartitionState::Ready
@@ -190,7 +187,7 @@ impl LeafAccumulator {
                 && max > 0
                 && after.entry_count() / max > before.entry_count() / max;
             if crossed || periodic_nudge {
-                actionable.push((tree_key, partition));
+                actionable.push((tree_id, partition));
             }
         }
         Ok(actionable)
@@ -225,7 +222,7 @@ pub async fn insert_prepared_record<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
     writes: &mut WriteSinks<'_, '_>,
     prepared: PreparedWrite<'_>,
-    target: &RecordLocation,
+    target: RecordLocation,
 ) -> Result<()> {
     let manifest = txn.require_manifest()?;
     let index = manifest.logical_index_id();
@@ -245,7 +242,7 @@ pub async fn insert_prepared_record<T: WriteTxn>(
         .put_raw_validated(record_key(index, id), prepared.encoded_record.clone())?;
     writes.deferred.put(
         location_key(index, id),
-        PersistentValue::RecordLocation(target.clone()),
+        PersistentValue::RecordLocation(target),
     )?;
     if let Some(encoded_payload) = prepared.encoded_payload {
         writes
@@ -268,8 +265,8 @@ pub async fn replace_prepared_record<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
     writes: &mut WriteSinks<'_, '_>,
     prepared: PreparedWrite<'_>,
-    expected: &RecordLocation,
-    target: &RecordLocation,
+    expected: RecordLocation,
+    target: RecordLocation,
 ) -> Result<()> {
     let manifest = txn.require_manifest()?;
     let index = manifest.logical_index_id();
@@ -281,7 +278,7 @@ pub async fn replace_prepared_record<T: WriteTxn>(
     if target != expected {
         writes.deferred.put(
             location_key(index, id),
-            PersistentValue::RecordLocation(target.clone()),
+            PersistentValue::RecordLocation(target),
         )?;
     }
     let payload_key = payload_key(index, id);
@@ -357,7 +354,7 @@ pub async fn delete_record_in_batch<T: WriteTxn>(
                 .ok_or_else(|| Error::new(ErrorKind::Corruption))?
         }
     };
-    let entry_key = entry_key(index, &location, id);
+    let entry_key = entry_key(index, location, id);
     if !txn.exists_validated_for_update(entry_key.clone()).await? {
         return Err(Error::new(ErrorKind::Corruption));
     }
@@ -366,7 +363,7 @@ pub async fn delete_record_in_batch<T: WriteTxn>(
     writes.deferred.delete(location_key)?;
     writes.deferred.delete(entry_key)?;
     writes.deferred.delete(payload_key(index, id))?;
-    writes.leaves.remove_entry(txn, index, &location).await?;
+    writes.leaves.remove_entry(txn, index, location).await?;
     Ok(Some(location))
 }
 
@@ -441,18 +438,18 @@ fn payload_key(index: LogicalIndexId, id: &Bytes) -> LogicalKey {
     }
 }
 
-fn header_key(index: LogicalIndexId, location: &RecordLocation) -> LogicalKey {
+fn header_key(index: LogicalIndexId, location: RecordLocation) -> LogicalKey {
     LogicalKey::Header {
         index,
-        tree_key: location.tree_key().clone(),
+        tree_id: location.tree_id(),
         partition: location.leaf(),
     }
 }
 
-fn entry_key(index: LogicalIndexId, location: &RecordLocation, id: &Bytes) -> LogicalKey {
+fn entry_key(index: LogicalIndexId, location: RecordLocation, id: &Bytes) -> LogicalKey {
     LogicalKey::LeafEntry {
         index,
-        tree_key: location.tree_key().clone(),
+        tree_id: location.tree_id(),
         partition: location.leaf(),
         id: id.clone(),
     }
@@ -460,9 +457,9 @@ fn entry_key(index: LogicalIndexId, location: &RecordLocation, id: &Bytes) -> Lo
 
 #[cfg(test)]
 mod tests {
-    use crate::api::{IndexConfig, Metric};
+    use crate::api::{IndexConfig, Metric, TreeId};
     use crate::storage::backend::{AdmissionBudget, HardLimits};
-    use crate::storage::test_support::{FailingTxn, empty_tree_key, id, pk};
+    use crate::storage::test_support::{FailingTxn, id, pk};
     use crate::storage::values::{
         IndexLifecycle, IndexManifest, LeafCounterDelta, PartitionHeader, PartitionTransition,
     };
@@ -489,7 +486,7 @@ mod tests {
                 mutation_key_overhead_bytes: 0,
             },
         );
-        let tk = empty_tree_key();
+        let tid = TreeId::INITIAL;
         let mut leaves = LeafAccumulator::new();
         // (partition, parent hint, transition, snapshot count, added, removed, touched)
         let cases = [
@@ -522,7 +519,7 @@ mod tests {
         ];
         for (partition, parent_hint, transition, before, added, removed, touched) in cases {
             leaves.leaves.insert(
-                (tk.clone(), partition),
+                (tid, partition),
                 LeafUpdate {
                     snapshot: PartitionHeader::new(1, before, 1, parent_hint, transition).unwrap(),
                     delta: LeafCounterDelta::membership(added, removed, touched),
@@ -534,12 +531,7 @@ mod tests {
         let actionable = leaves.flush_actionable(&txn, &mut deferred).unwrap();
         assert_eq!(
             actionable,
-            vec![
-                (tk.clone(), pk(2)),
-                (tk.clone(), pk(4)),
-                (tk.clone(), pk(5)),
-                (tk, pk(8)),
-            ]
+            vec![(tid, pk(2)), (tid, pk(4)), (tid, pk(5)), (tid, pk(8))]
         );
     }
 }

@@ -7,10 +7,11 @@
 //! counts, and the 128-bit membership and tree-closure conservation digests — before publication.
 
 use std::fmt;
+use std::num::NonZeroU64;
 
 use bytes::Bytes;
 
-use crate::api::{Error, ErrorKind, PartitionKey, Result};
+use crate::api::{Error, ErrorKind, PartitionKey, Result, TreeId};
 use crate::storage::keys::{MAX_RECORD_ID_BYTES, MAX_TREE_KEY_BYTES};
 
 use super::artifact::{KIND_GRANT, KIND_RECEIPT, decode_frame, finish_frame, frame_writer};
@@ -76,11 +77,11 @@ impl fmt::Debug for WriterGrant {
     }
 }
 
-/// A closed Partition Key span `[first, last]` written for one Tree Key.
-#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+/// A closed Partition Key span `[first, last]` written for one tree (`TreeId`).
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) struct PartitionSpan {
-    /// Encoded Tree Key.
-    pub(crate) tree_key: Bytes,
+    /// Immutable index-local Tree ID.
+    pub(crate) tree_id: TreeId,
     /// First Partition Key written.
     pub(crate) first: PartitionKey,
     /// Last Partition Key written.
@@ -108,17 +109,17 @@ pub struct UnitReceipt {
     pub(crate) leaf_entries: u64,
     /// Serving KVs written.
     pub(crate) kvs: u64,
-    /// Partition Key spans written, sorted by `(tree_key, first)`; `ROOT` is `[1, 1]`.
+    /// Partition Key spans written, sorted by `(tree_id, first)`; `ROOT` is `[1, 1]`.
     pub(crate) partitions: Vec<PartitionSpan>,
-    /// `(Tree Key, root)` of every Tree Manifest written, sorted by Tree Key.
-    pub(crate) tree_manifests: Vec<(Bytes, PartitionKey)>,
-    /// Sum of `RecordLocation` membership digests `(tree key, leaf key, id, fields)`.
+    /// `(Tree Key, TreeId, root)` of every Tree Manifest written, sorted by Tree Key.
+    pub(crate) tree_manifests: Vec<(Bytes, TreeId, PartitionKey)>,
+    /// Sum of `RecordLocation` membership digests `(tree key, tree id, leaf key, id, fields)`.
     pub(crate) location_digest: ConservationDigest,
-    /// Sum of `LeafEntry` membership digests `(tree key, leaf key, id, fields)`.
+    /// Sum of `LeafEntry` membership digests `(tree key, tree id, leaf key, id, fields)`.
     pub(crate) entry_digest: ConservationDigest,
-    /// Sum of non-root partition centroid digests `(tree key, key, centroid)`.
+    /// Sum of non-root partition centroid digests `(tree id, key, centroid)`.
     pub(crate) partition_digest: ConservationDigest,
-    /// Sum of Child Entry digests `(tree key, child key, child centroid)`.
+    /// Sum of Child Entry digests `(tree id, child key, child centroid)`.
     pub(crate) child_digest: ConservationDigest,
 }
 
@@ -195,13 +196,14 @@ impl UnitReceipt {
         w.u64(self.kvs);
         w.len_u32(self.partitions.len())?;
         for span in &self.partitions {
-            w.sized(&span.tree_key)?;
+            w.u64(span.tree_id.get());
             w.u64(span.first.get());
             w.u64(span.last.get());
         }
         w.len_u32(self.tree_manifests.len())?;
-        for (tree_key, root) in &self.tree_manifests {
+        for (tree_key, tree_id, root) in &self.tree_manifests {
             w.sized(tree_key)?;
+            w.u64(tree_id.get());
             w.u64(root.get());
         }
         for digest in [
@@ -237,20 +239,21 @@ impl UnitReceipt {
             _ => return Err(corrupt()),
         };
         let (records, leaf_entries, kvs) = (r.u64()?, r.u64()?, r.u64()?);
-        let n = r.count(20)?;
+        let n = r.count(24)?;
         let mut partitions = Vec::with_capacity(n);
         for _ in 0..n {
             partitions.push(PartitionSpan {
-                tree_key: Bytes::copy_from_slice(r.sized(MAX_TREE_KEY_BYTES)?),
+                tree_id: tid(r.u64()?)?,
                 first: pk(r.u64()?)?,
                 last: pk(r.u64()?)?,
             });
         }
-        let n = r.count(12)?;
+        let n = r.count(20)?;
         let mut tree_manifests = Vec::with_capacity(n);
         for _ in 0..n {
             tree_manifests.push((
                 Bytes::copy_from_slice(r.sized(MAX_TREE_KEY_BYTES)?),
+                tid(r.u64()?)?,
                 pk(r.u64()?)?,
             ));
         }
@@ -294,8 +297,8 @@ pub(crate) struct ReceiptTotals {
     pub trees: u64,
     pub partitions: u64,
     pub entries: u64,
-    /// Greatest Partition Key emitted across all trees (at least `INITIAL_ROOT`).
-    pub max_partition_key: PartitionKey,
+    /// Greatest `TreeId` or `PartitionKey` emitted across the build (at least `1`).
+    pub max_key_id: NonZeroU64,
 }
 
 impl Default for ReceiptTotals {
@@ -305,7 +308,7 @@ impl Default for ReceiptTotals {
             trees: 0,
             partitions: 0,
             entries: 0,
-            max_partition_key: PartitionKey::INITIAL_ROOT,
+            max_key_id: NonZeroU64::MIN,
         }
     }
 }
@@ -318,6 +321,8 @@ pub(crate) struct ReceiptBinding {
     pub units: u32,
     /// Input record count.
     pub items: u64,
+    /// Whether the target index declares no Tree Key fields (requires `TreeId::INITIAL`).
+    pub zero_tree_key: bool,
 }
 
 /// Verifies one epoch's complete receipt set (the publication equations).
@@ -377,36 +382,50 @@ pub(crate) fn verify_receipts(
         return Err(corrupt());
     }
 
-    // Partitions: per Tree Key, disjoint spans covering the tree's `TreeManifest` root.
-    let mut spans: Vec<&PartitionSpan> = unique.iter().flat_map(|r| &r.partitions).collect();
-    let mut manifests: Vec<&(Bytes, PartitionKey)> =
+    // Partitions: unique Tree Keys and unique Tree IDs, and per Tree ID disjoint spans
+    // covering that tree's `TreeManifest` root.
+    let mut spans: Vec<PartitionSpan> = unique
+        .iter()
+        .flat_map(|r| r.partitions.iter().copied())
+        .collect();
+    let mut manifests: Vec<&(Bytes, TreeId, PartitionKey)> =
         unique.iter().flat_map(|r| &r.tree_manifests).collect();
     spans.sort_unstable();
-    manifests.sort_unstable();
+    manifests.sort_unstable_by(|a, b| a.0.cmp(&b.0));
     if spans.iter().any(|s| s.first > s.last) || manifests.windows(2).any(|w| w[0].0 == w[1].0) {
         return Err(corrupt());
     }
+    if binding.zero_tree_key
+        && manifests
+            .iter()
+            .any(|(tk, tree_id, _)| !tk.is_empty() || *tree_id != TreeId::INITIAL)
+    {
+        return Err(corrupt());
+    }
+    manifests.sort_unstable_by_key(|(_, id, _)| *id);
+    if manifests.windows(2).any(|w| w[0].1 == w[1].1) {
+        return Err(corrupt());
+    }
     let mut partitions = 0_u64;
-    let mut max_partition_key = PartitionKey::INITIAL_ROOT;
-    let mut manifest_iter = manifests.iter().peekable();
+    let mut max_key_id = 1_u64;
+    let mut manifest_iter = manifests.iter().map(|(_, id, root)| (*id, *root));
     let mut i = 0;
     while i < spans.len() {
-        let tree_key = &spans[i].tree_key;
-        let end = i + spans[i..].partition_point(|s| s.tree_key == *tree_key);
+        let tree_id = spans[i].tree_id;
+        let end = i + spans[i..].partition_point(|s| s.tree_id == tree_id);
         let tree = &spans[i..end];
-        let Some((manifest_key, root)) = manifest_iter.next() else {
+        let Some((manifest_id, root)) = manifest_iter.next() else {
             return Err(corrupt());
         };
-        if manifest_key != tree_key
+        if manifest_id != tree_id
             || tree.windows(2).any(|w| w[0].last >= w[1].first)
-            || !tree.iter().any(|s| s.first <= *root && *root <= s.last)
+            || !tree.iter().any(|s| s.first <= root && root <= s.last)
         {
             return Err(corrupt());
         }
+        max_key_id = max_key_id.max(tree_id.get());
         for s in tree {
-            if s.last > max_partition_key {
-                max_partition_key = s.last;
-            }
+            max_key_id = max_key_id.max(s.last.get());
             partitions = partitions
                 .checked_add(s.last.get() - s.first.get() + 1)
                 .ok_or_else(corrupt)?;
@@ -434,12 +453,16 @@ pub(crate) fn verify_receipts(
         trees: manifests.len() as u64,
         partitions,
         entries,
-        max_partition_key,
+        max_key_id: NonZeroU64::new(max_key_id).ok_or_else(corrupt)?,
     })
 }
 
 fn pk(raw: u64) -> Result<PartitionKey> {
     PartitionKey::new(raw).map_err(|_| corrupt())
+}
+
+fn tid(raw: u64) -> Result<TreeId> {
+    TreeId::new(raw).map_err(|_| corrupt())
 }
 
 fn corrupt() -> Error {
@@ -451,7 +474,12 @@ mod tests {
     use super::*;
 
     fn digest(seed: u8) -> ConservationDigest {
-        ConservationDigest::from_membership(&[seed], PartitionKey::INITIAL_ROOT, &[seed], &[seed])
+        ConservationDigest::from_membership(
+            TreeId::INITIAL,
+            PartitionKey::INITIAL_ROOT,
+            &[seed],
+            &[seed],
+        )
     }
 
     fn receipt(unit: u32) -> UnitReceipt {
@@ -472,9 +500,9 @@ mod tests {
         }
     }
 
-    fn span(tk: &'static [u8], first: u64, last: u64) -> PartitionSpan {
+    fn span(tree_id: u64, first: u64, last: u64) -> PartitionSpan {
         PartitionSpan {
-            tree_key: Bytes::from_static(tk),
+            tree_id: TreeId::new(tree_id).unwrap(),
             first: PartitionKey::new(first).unwrap(),
             last: PartitionKey::new(last).unwrap(),
         }
@@ -491,11 +519,15 @@ mod tests {
         rec_b.records = 1;
         rec_b.location_digest = digest(2);
         let mut tree = receipt(2);
-        tree.partitions = vec![span(b"t", 1, 1)];
-        tree.tree_manifests = vec![(Bytes::from_static(b"t"), PartitionKey::INITIAL_ROOT)];
+        tree.partitions = vec![span(2, 1, 1)];
+        tree.tree_manifests = vec![(
+            Bytes::from_static(b"t"),
+            TreeId::new(2).unwrap(),
+            PartitionKey::INITIAL_ROOT,
+        )];
         tree.child_digest = digest(5);
         let mut leaves = receipt(3);
-        leaves.partitions = vec![span(b"t", 2, 3)];
+        leaves.partitions = vec![span(2, 2, 3)];
         leaves.leaf_entries = 3;
         let mut entry = digest(1);
         entry.add_assign(digest(2));
@@ -506,6 +538,7 @@ mod tests {
             shard_map: [7; 32],
             units: 4,
             items: 3,
+            zero_tree_key: false,
         };
         (binding, vec![leaves, rec_b, tree, rec_a])
     }
@@ -532,7 +565,7 @@ mod tests {
                 trees: 1,
                 partitions: 3,
                 entries: 4,
-                max_partition_key: PartitionKey::new(3).unwrap(),
+                max_key_id: NonZeroU64::new(3).unwrap(),
             }
         );
     }
@@ -566,22 +599,22 @@ mod tests {
         );
         // Overlapping Partition Key spans.
         assert_eq!(
-            kind_after(|r| find(r, 3).partitions = vec![span(b"t", 1, 3)]),
+            kind_after(|r| find(r, 3).partitions = vec![span(2, 1, 3)]),
             corruption
         );
         // Missing ROOT.
         assert_eq!(kind_after(|r| find(r, 2).partitions.clear()), corruption);
         // Duplicate ROOT.
         assert_eq!(
-            kind_after(|r| find(r, 3).partitions = vec![span(b"t", 1, 1), span(b"t", 2, 3)]),
+            kind_after(|r| find(r, 3).partitions = vec![span(2, 1, 1), span(2, 2, 3)]),
             corruption
         );
         // Tree Manifest root not covered by any emitted span.
         assert_eq!(
-            kind_after(|r| find(r, 2).tree_manifests[0].1 = PartitionKey::new(99).unwrap()),
+            kind_after(|r| find(r, 2).tree_manifests[0].2 = PartitionKey::new(99).unwrap()),
             corruption
         );
-        // Duplicate or missing Tree Manifest.
+        // Duplicate Tree Key or duplicate Tree ID across distinct Tree Keys.
         assert_eq!(
             kind_after(|r| {
                 let manifests = find(r, 2).tree_manifests.clone();
@@ -590,8 +623,25 @@ mod tests {
             corruption
         );
         assert_eq!(
+            kind_after(|r| {
+                find(r, 3).tree_manifests = vec![(
+                    Bytes::from_static(b"u"),
+                    TreeId::new(2).unwrap(),
+                    PartitionKey::INITIAL_ROOT,
+                )];
+            }),
+            corruption
+        );
+        assert_eq!(
             kind_after(|r| find(r, 2).tree_manifests.clear()),
             corruption
+        );
+        // Zero-Tree-Key index rejects non-INITIAL TreeId.
+        let (mut z_binding, z_receipts) = valid();
+        z_binding.zero_tree_key = true;
+        assert_eq!(
+            verify_receipts(z_binding, z_receipts).unwrap_err().kind(),
+            ErrorKind::Corruption
         );
         // Count and digest mismatches.
         assert_eq!(kind_after(|r| find(r, 3).leaf_entries = 2), corruption);
@@ -613,7 +663,7 @@ mod tests {
             assert_eq!(UnitReceipt::from_bytes(&bytes).unwrap(), receipt);
         }
         let mut unsorted = receipt(0);
-        unsorted.partitions = vec![span(b"t", 2, 2), span(b"t", 1, 1)];
+        unsorted.partitions = vec![span(2, 2, 2), span(2, 1, 1)];
         assert_eq!(
             UnitReceipt::from_bytes(&unsorted.to_bytes().unwrap())
                 .unwrap_err()

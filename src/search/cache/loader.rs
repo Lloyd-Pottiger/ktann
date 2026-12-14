@@ -6,10 +6,10 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 
-use crate::api::{Error, ErrorKind, PartitionKey, Result};
+use crate::api::{Error, ErrorKind, PartitionKey, Result, TreeId};
 use crate::search::rabitq::CodeRef;
 use crate::storage::backend::ScanLimits;
-use crate::storage::keys::{self, LogicalKey, MAX_RECORD_ID_BYTES, TreeKey};
+use crate::storage::keys::{self, LogicalKey, MAX_RECORD_ID_BYTES};
 use crate::storage::values::{
     CHILD_DELTA_WINDOW, ChildDelta, IndexManifest, PartitionHeader, ValueCodec,
     child_code_digest_u128, expect_child_entry,
@@ -74,7 +74,7 @@ fn estimated_body_bytes(header: &PartitionHeader, dimension: usize) -> usize {
 
 /// The snapshot authority for a body read.
 pub(crate) struct BodyRequest<'a> {
-    pub(crate) tree_key: &'a TreeKey,
+    pub(crate) tree_id: TreeId,
     pub(crate) partition: PartitionKey,
     pub(crate) header: &'a PartitionHeader,
 }
@@ -106,14 +106,14 @@ impl BodyScan {
         let header = *request.header;
         let kind = PartitionKind::from_level(header.level());
         let range = if kind == PartitionKind::Leaf {
-            LogicalRange::leaf_body(manifest, request.tree_key, request.partition)?
+            LogicalRange::leaf_body(manifest, request.tree_id, request.partition)?
         } else {
-            LogicalRange::child_entries(manifest, request.tree_key, request.partition)?
+            LogicalRange::child_entries(manifest, request.tree_id, request.partition)?
         };
         Ok(Self {
             key: CacheKey::new(
                 manifest.logical_index_id(),
-                request.tree_key.clone(),
+                request.tree_id,
                 request.partition,
                 kind,
             ),
@@ -440,8 +440,8 @@ impl ChildDeltaFold {
 
 /// One stale cached internal body to advance to `header` through its
 /// `ChildDelta` window.
-struct CatchUp<'a> {
-    tree_key: &'a TreeKey,
+struct CatchUp {
+    tree_id: TreeId,
     partition: PartitionKey,
     header: PartitionHeader,
     cached: Arc<CachedBody>,
@@ -462,7 +462,7 @@ struct ReplayedDelta {
 async fn catch_up_bodies<R: LogicalReader>(
     reader: &mut R,
     manifest: &IndexManifest,
-    items: &[CatchUp<'_>],
+    items: &[CatchUp],
     check: &(impl Fn() -> Result<()> + Sync + ?Sized),
 ) -> Result<Vec<Arc<CachedBody>>> {
     let deltas = fetch_child_deltas_batch(reader, manifest, items, check).await?;
@@ -479,7 +479,7 @@ async fn catch_up_bodies<R: LogicalReader>(
 async fn fetch_child_deltas_batch<R: LogicalReader>(
     reader: &mut R,
     manifest: &IndexManifest,
-    items: &[CatchUp<'_>],
+    items: &[CatchUp],
     check: &(impl Fn() -> Result<()> + Sync + ?Sized),
 ) -> Result<Vec<ReplayedDelta>> {
     if items.is_empty() {
@@ -510,12 +510,12 @@ async fn fetch_child_deltas_batch<R: LogicalReader>(
         legs.push(DeltaLeg {
             range: LogicalRange::child_deltas_window(
                 manifest,
-                item.tree_key,
+                item.tree_id,
                 item.partition,
                 from_epoch,
                 snap_epoch,
             )?,
-            prefix: keys::child_delta_prefix(index, item.tree_key, item.partition),
+            prefix: keys::child_delta_prefix(index, item.tree_id, item.partition),
             cursor: None,
             fold: ChildDeltaFold::new(from_epoch, snap_epoch),
         });
@@ -566,7 +566,7 @@ async fn fetch_child_deltas_batch<R: LogicalReader>(
                 child,
                 LogicalKey::ChildEntry {
                     index,
-                    tree_key: items[idx].tree_key.clone(),
+                    tree_id: items[idx].tree_id,
                     partition: items[idx].partition,
                     child,
                 },
@@ -692,11 +692,11 @@ pub(crate) async fn load_bodies_lockstep<R: LogicalReader>(
     }
 
     if !stale_scans.is_empty() {
-        let items: Vec<CatchUp<'_>> = stale_scans
+        let items: Vec<CatchUp> = stale_scans
             .iter()
             .zip(stale_bodies)
             .map(|((_, scan), cached)| CatchUp {
-                tree_key: scan.key.tree_key(),
+                tree_id: scan.key.tree_id(),
                 partition: scan.key.partition(),
                 header: scan.header,
                 cached,
@@ -736,7 +736,7 @@ pub(crate) async fn load_bodies_lockstep<R: LogicalReader>(
 async fn resolve_internal_bodies<R: LogicalReader>(
     reader: &mut R,
     manifest: &IndexManifest,
-    tree_key: &TreeKey,
+    tree_id: TreeId,
     bodies: &[(PartitionKey, PartitionHeader)],
     cache: Option<&PartitionCache>,
     limits: ScanLimits,
@@ -751,7 +751,7 @@ async fn resolve_internal_bodies<R: LogicalReader>(
         Some(cache) => cache.lookup_batch(bodies.len(), |i| {
             let (partition, header) = bodies[i];
             (
-                CacheKeyRef::new(index, tree_key, partition, PartitionKind::Internal),
+                CacheKeyRef::new(index, tree_id, partition, PartitionKind::Internal),
                 header.cache_epoch(),
             )
         }),
@@ -764,7 +764,7 @@ async fn resolve_internal_bodies<R: LogicalReader>(
             Some(body) if body.matches_internal_header(header) => resolved.push(Some(body)),
             stale => {
                 let request = BodyRequest {
-                    tree_key,
+                    tree_id,
                     partition,
                     header: &header,
                 };
@@ -794,7 +794,7 @@ async fn resolve_internal_bodies<R: LogicalReader>(
 pub(crate) async fn load_internal_body<R: LogicalReader>(
     reader: &mut R,
     manifest: &IndexManifest,
-    tree_key: &TreeKey,
+    tree_id: TreeId,
     partition: PartitionKey,
     header: PartitionHeader,
     cache: Option<&PartitionCache>,
@@ -802,7 +802,7 @@ pub(crate) async fn load_internal_body<R: LogicalReader>(
     check: &(impl Fn() -> Result<()> + Sync),
 ) -> Result<Arc<InternalBody>> {
     let bodies = [(partition, header)];
-    resolve_internal_bodies(reader, manifest, tree_key, &bodies, cache, limits, check)
+    resolve_internal_bodies(reader, manifest, tree_id, &bodies, cache, limits, check)
         .await?
         .pop()
         .ok_or_else(|| Error::new(ErrorKind::Backend))?
@@ -818,12 +818,12 @@ pub(crate) async fn load_internal_body<R: LogicalReader>(
 /// and scanned loops stay cooperatively cancellable.
 #[expect(
     clippy::too_many_arguments,
-    reason = "wave reader binds logical reader, manifest, tree key, body headers, optional cache, scan limits, control check, and visitor callback"
+    reason = "wave reader binds logical reader, manifest, tree id, body headers, optional cache, scan limits, control check, and visitor callback"
 )]
 pub(crate) async fn visit_internal_bodies<R: LogicalReader>(
     reader: &mut R,
     manifest: &IndexManifest,
-    tree_key: &TreeKey,
+    tree_id: TreeId,
     bodies: &[(PartitionKey, PartitionHeader)],
     cache: Option<&PartitionCache>,
     limits: ScanLimits,
@@ -831,7 +831,7 @@ pub(crate) async fn visit_internal_bodies<R: LogicalReader>(
     visit: &mut impl FnMut(usize, PartitionKey, CodeRef<'_>) -> Result<()>,
 ) -> Result<()> {
     let resolved =
-        resolve_internal_bodies(reader, manifest, tree_key, bodies, cache, limits, check).await?;
+        resolve_internal_bodies(reader, manifest, tree_id, bodies, cache, limits, check).await?;
     let dimension = manifest.config().dimension();
     for (index, (body, &(_, header))) in resolved.iter().zip(bodies).enumerate() {
         let flat = body.internal_body(header, dimension)?;

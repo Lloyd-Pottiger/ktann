@@ -9,8 +9,9 @@ whole-system validation matrix.
 `RuntimeInner` owns backend access, configuration, `PartitionCache`, optional
 bounded `FixupMaintenance` (omitted when `maintenance_workers == 0`, including
 `RuntimeConfig::read_only()`), the bounded ADR 0013 process-local
-`PartitionKeyPool`, advisory `RootHintCache`, maintenance workers, shutdown
-state, and foreground in-flight tracking. `Runtime`, `Index`, and `BulkBuildJob`
+`KeyPool`, maintenance
+workers, shutdown state, and foreground in-flight tracking. `Runtime`, `Index`,
+and `BulkBuildJob`
 handles share an `Arc<RuntimeHandle>` retaining `RuntimeInner`; dropping the
 final public handle triggers shutdown so background workers exit rather than
 keeping resources alive. Explicit `shutdown` closes admission across all handles.
@@ -61,7 +62,7 @@ cleanup asynchronously; callers requiring a barrier call `shutdown` explicitly.
 
 Maintenance scheduling is decomposed into three single-responsibility
 components (allocated only when `maintenance_workers > 0`): a bounded,
-deduplicating FIFO `FixupQueue` (one slot per `(LogicalIndexId, TreeKey,
+deduplicating FIFO `FixupQueue` (one slot per `(LogicalIndexId, TreeId,
 PartitionKey)` across pending and running work), `W` stateless `FixupWorker`
 tasks, and one dedicated single-owner `HintScanner` task coordinating with
 foreground writes and workers through a small bounded `ScannerControl` state
@@ -74,7 +75,7 @@ healthy `Ready` and `ReceivingSplit` targets are not. Queue full, duplicate
 admission, or worker loss is observable without affecting correctness.
 
 Every actionable partition carries an advisory zero-value `MaintenanceHint` key
-(`0x07`, hash-sharded by a `u16` `xxh3_64(tree_key || pk_be)` bucket prefix):
+(`0x08`, hash-sharded by a `u16` `xxh3_64(tree_id_be || pk_be)` bucket prefix):
 topology transitions maintain hints atomically, and every leaf count change
 whose writer does not protect the counter also marks the leaf's hint
 ([Maintenance](maintenance.md#6-contention-and-recovery)). The hint set is
@@ -86,13 +87,13 @@ multi-worker timer-claim handoff). Opening or idempotently reopening an
 `Active` index triggers a bounded, cursor-resuming 2-phase wraparound ring scan
 starting from a random `start_bucket: u16` (`[start_bucket..]` then
 `[0x0000..start_bucket)`) to spread multi-writer hint discovery across the full
-`65,536`-bucket ring without hot-spotting the lowest Tree Key. Freshly created
+`65,536`-bucket ring without hot-spotting the lowest Tree ID. Freshly created
 empty indexes and freshly published Bulk Build indexes register with
 `scan_now = false` to skip the guaranteed-empty startup scan. Tracked indexes
 scan round-robin, scanned hint pages are bounded by `FixupQueue` free capacity
 (pausing when the queue is full until a worker frees a slot), and actionable
 hints shuffle before admission. Queue saturation marks the index for immediate
-rescan once capacity frees up. Per-`TreeKey` stall tracking paired with a
+rescan once capacity frees up. Per-`TreeId` stall tracking paired with a
 monotonic `topology_epoch` triggers a hint scan on same-tree topology
 completion (or immediate re-offer when a completion raced the worker's
 snapshot) so completions in healthy trees never trigger hint scans. Transient
@@ -179,8 +180,8 @@ Metric labels come strictly from bounded closed enums (`backend`, `operation`,
 `outcome`, partition `level`/`state`, fixup `kind`, cache `level`/`result`,
 `dimension`, search/mutation `stage`, verification `kind`). Raw Index Name, IDs,
 Tree Key, Record ID, field values, vector, and payload are forbidden labels.
-Tracing may include `LogicalIndexId`, `PartitionKey`, and a stable `TreeKey`
-hash, never raw caller data or unredacted adapter error sources.
+Tracing may include `LogicalIndexId`, `TreeId`, and `PartitionKey`, never raw
+caller data (including raw `TreeKey` bytes) or unredacted adapter error sources.
 
 Prebuilt `ktann.*` metric families cover:
 
@@ -204,23 +205,31 @@ visited object, reported issue, and resident buffer byte charges
 `VerifyOptions` limits ([Public API](api.md#73-verification)):
 
 - **`Index::verify` (`O(1)`-RAM streaming full audit)**: scans the ordered
-  index keyspace (`RecordGroup` -> `TreeManifest` -> `Partition` subkeys
-  `Header`, `LeafCenter`, `LeafEntry`, `ChildEntry`, `ChildDelta`, merged with
-  the separate `LeafCounter` family):
+  index keyspace (`RecordGroup` `0x01` -> `TreeManifest` `0x03` ->
+  `TreeReverse` `0x04` -> `Partition` `0x05` subkeys `Header`, `LeafCenter`,
+  `LeafEntry`, `ChildEntry`, `ChildDelta`, merged with the separate
+  `LeafCounter` family `0x02`):
   - canonical decodability of all keys and values (including `MaintenanceHint`
     bucket hash consistency, `parent_hint == 0` iff root, structural RaBitQ
     validation, and absent leftover `BuildState` keys on `Active` indexes);
   - `O(1)`-RAM adjacent `RecordGroup` (`0x01`) validation of exact
-    `VectorRecord` + `RecordLocation` pairing, no orphan `OpaquePayload`, and
-    canonical `TreeKey` agreement between `VectorRecord` and `RecordLocation`;
+    `VectorRecord` + `RecordLocation` pairing and no orphan `OpaquePayload`;
   - `O(1)`-RAM cross-range conservation between `RecordGroup` (`0x01`) and
-    `LeafEntry` (`0x04`) via dual commutative 128-bit wrapping sums
-    (`membership_sum` over `(tree_key, leaf, record_id)` and `projection_sum`
-    over `(tree_key, leaf, record_id, leaf_fields_fingerprint)`) plus exact
-    counts, proving 1-to-1 `(Record, Location, LeafEntry)` membership and exact
-    non-Tree-Key field projection equality without buffering per-record state;
-  - `TreeManifest`/root reachability (including zero-Tree-Key `TreeManifest`
-    presence and allocator high-water mark skipped on search startup per
+    `LeafEntry` (`0x05`) via commutative 128-bit wrapping sums
+    (`membership_sum` over `(tree_id, leaf, record_id)`, `projection_sum` over
+    `(tree_id, leaf, record_id, leaf_fields_fingerprint)`, and
+    `tree_binding_sum` folding `(projected_tree_key, loc.tree_id)` on the record
+    side against `observed_leaf_entries * H(manifest_tree_key, tree_id)` at each
+    tree boundary) plus exact counts, proving 1-to-1 `(Record, Location,
+    LeafEntry)` membership, exact non-Tree-Key field projection equality, and
+    cross-tree `VectorRecord`/`RecordLocation` agreement without buffering
+    per-record state;
+  - per-tree `TreeManifest` (`0x03`) <-> `TreeReverse` (`0x04`) bijection
+    verification (detecting duplicate `TreeId`s, mismatched `TreeReverse`
+    values, missing `TreeReverse`s, and orphan `TreeReverse`s independently), root
+    reachability (including zero-Tree-Key `TreeManifest` presence and
+    `KeyAllocator` high-water mark covering both `TreeId`s and `PartitionKey`s,
+    skipped on search startup per
     [ADR 0019](../adr/0019-fail-closed-and-verify-offline.md)), unique incoming
     child edges, exact counts (`LeafCounter` presence **iff** level 1),
     `LeafCenter` presence **iff** level 1, and legal inline transition state
@@ -229,15 +238,20 @@ visited object, reported issue, and resident buffer byte charges
     digests, contiguous bounded `ChildDelta` epoch windows
     (`<= CHILD_DELTA_WINDOW`), and absence of `ChildDelta` keys on leaves.
 - **`Index::verify_tree`**: audits one Tree Key's `TreeManifest`,
-  `LeafCounter`s, partition bodies, topology, counts, digests, and deltas
-  without scanning unrelated trees or `RecordGroup`.
+  `TreeReverse`, `LeafCounter`s, partition bodies, topology, counts, digests,
+  and deltas without scanning unrelated trees or `RecordGroup` (and on a
+  zero-Tree-Key index still audits `TreeId(1)` even if `TreeManifest` is
+  missing or corrupt).
 - **`Index::verify_partition`**: audits one partition in a single short
-  snapshot (Header, `LeafCounter`, `LeafCenter`, counts, digests, and deltas)
-  and, for a Leaf Partition, performs batched `batch_get`
-  reads of every entry's `VectorRecord` and `RecordLocation` to prove
-  bidirectional `RecordLocation == (tree_key, partition)` agreement, exact Tree
-  Key and non-Tree-Key field projection equality, and **100% bit-exact RaBitQ
-  code bytes** re-encoded against `LeafCenter`.
+  snapshot (`TreeManifest`, `TreeReverse`, Header, root-flag agreement with
+  `TreeManifest.root`, `LeafCounter`, `LeafCenter`,
+  counts, digests, and deltas; on a zero-Tree-Key index still audits `TreeId(1)`
+  even if `TreeManifest` is missing or corrupt) and, for a Leaf Partition,
+  performs batched
+  `batch_get` reads of every entry's `VectorRecord` and `RecordLocation` to
+  prove bidirectional `RecordLocation == (tree_id, partition)` agreement, exact
+  Tree Key and non-Tree-Key field projection equality, and **100% bit-exact
+  RaBitQ code bytes** re-encoded against `LeafCenter`.
 
 Under the default `VerifyMode::SingleSnapshot`, `verify` and `verify_tree` pin
 one consistent backend snapshot and fail closed on snapshot expiry, deadline,

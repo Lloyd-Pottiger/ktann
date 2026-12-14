@@ -4,9 +4,9 @@ use std::fmt;
 
 use bytes::Bytes;
 
-use crate::api::{Error, PartitionKey, Result, Value};
+use crate::api::{Error, PartitionKey, Result, TreeId, Value};
 
-use crate::storage::keys::{MAX_RECORD_ID_BYTES, MAX_TREE_KEY_BYTES, TreeKey};
+use crate::storage::keys::MAX_RECORD_ID_BYTES;
 
 use super::data::{decode_fields, decode_vector, encode_fields, encode_vector};
 use super::manifest::IndexManifest;
@@ -88,46 +88,40 @@ impl fmt::Debug for OpaquePayload {
     }
 }
 
+/// Exact encoded byte length of every `RecordLocation` value
+/// (`1 tag + 8 tree_id BE + 8 leaf PartitionKey BE`).
+pub(super) const RECORD_LOCATION_ENCODED_LEN: usize = 1 + 8 + 8;
+
 /// The authoritative tree and leaf membership of a Vector Record.
-#[derive(Clone, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct RecordLocation {
-    tree_key: TreeKey,
+    tree_id: TreeId,
     leaf: PartitionKey,
 }
 
 impl RecordLocation {
     /// Creates a Record Location.
     #[must_use]
-    pub const fn new(tree_key: TreeKey, leaf: PartitionKey) -> Self {
-        Self { tree_key, leaf }
+    pub const fn new(tree_id: TreeId, leaf: PartitionKey) -> Self {
+        Self { tree_id, leaf }
     }
 
-    /// Returns the canonical Tree Key.
+    /// Returns the immutable Tree ID.
     #[must_use]
-    pub const fn tree_key(&self) -> &TreeKey {
-        &self.tree_key
+    pub const fn tree_id(self) -> TreeId {
+        self.tree_id
     }
 
     /// Returns the authoritative Leaf Partition.
     #[must_use]
-    pub const fn leaf(&self) -> PartitionKey {
+    pub const fn leaf(self) -> PartitionKey {
         self.leaf
     }
 
-    /// Consumes the location and returns its Tree Key and leaf Partition Key.
+    /// Consumes the location and returns its Tree ID and leaf Partition Key.
     #[must_use]
-    pub fn into_parts(self) -> (TreeKey, PartitionKey) {
-        (self.tree_key, self.leaf)
-    }
-}
-
-impl fmt::Debug for RecordLocation {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("RecordLocation")
-            .field("tree_key", &"[REDACTED]")
-            .field("leaf", &self.leaf)
-            .finish()
+    pub const fn into_parts(self) -> (TreeId, PartitionKey) {
+        (self.tree_id, self.leaf)
     }
 }
 
@@ -186,34 +180,13 @@ pub(super) fn decode_opaque_payload(decoder: &mut Decoder) -> Result<OpaquePaylo
     Ok(OpaquePayload(decoder.sized_bytes(MAX_PAYLOAD_BYTES)?))
 }
 
-pub(super) fn encode_record_location(
-    encoder: &mut Encoder,
-    manifest: &IndexManifest,
-    location: &RecordLocation,
-) -> Result<()> {
-    let (types, type_count) = manifest.tree_key_types();
-    location
-        .tree_key()
-        .validate(&types[..type_count])
-        .map_err(|_| Error::invalid_argument())?;
-    encoder.sized_bytes(location.tree_key().as_bytes(), MAX_TREE_KEY_BYTES)?;
+pub(super) fn encode_record_location(encoder: &mut Encoder, location: RecordLocation) {
+    encoder.u64(location.tree_id.get());
     encoder.u64(location.leaf.get());
-    Ok(())
 }
 
-/// Returns the exact encoded Record Location length for `tree_key`.
-pub(super) fn record_location_encoded_len(tree_key: &TreeKey) -> usize {
-    // Frame, sized Tree Key, and leaf Partition Key.
-    1 + 4 + tree_key.as_bytes().len() + 8
-}
-
-pub(super) fn decode_record_location(
-    decoder: &mut Decoder,
-    manifest: &IndexManifest,
-) -> Result<RecordLocation> {
-    let bytes = decoder.sized_bytes(MAX_TREE_KEY_BYTES)?;
-    let (types, type_count) = manifest.tree_key_types();
-    let tree_key = TreeKey::from_encoded(&types[..type_count], bytes)?;
+pub(super) fn decode_record_location(decoder: &mut Decoder) -> Result<RecordLocation> {
+    let tree_id = decoder.tree_id()?;
     let leaf = decoder.partition_key()?;
-    Ok(RecordLocation::new(tree_key, leaf))
+    Ok(RecordLocation::new(tree_id, leaf))
 }

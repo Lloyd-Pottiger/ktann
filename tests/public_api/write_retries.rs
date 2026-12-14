@@ -8,7 +8,6 @@ use ktann::api::{
     RuntimeConfig,
 };
 use ktann::runtime::{RetryPolicy, Runtime};
-use ktann::storage::keys::TreeKey;
 use ktann_memory::MemoryBackend;
 use ktann_memory::test_support::{CommitFault, TestConfig, WriteFaultPoint};
 use tokio_util::sync::CancellationToken;
@@ -211,7 +210,7 @@ async fn maintenance_retries_manifest_and_open_with_its_own_budget() {
             let result = ktann::maintenance::split::advance(
                 &backend,
                 &manifest,
-                &TreeKey::encode(&[], &[]).unwrap(),
+                ktann::api::TreeId::new(1).unwrap(),
                 PartitionKey::new(1).unwrap(),
                 &retry,
             )

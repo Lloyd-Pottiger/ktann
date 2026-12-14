@@ -18,7 +18,7 @@ use crate::api::{
     PartitionKey, Record, Result,
 };
 use crate::bulk::plan::ID_BUCKET_ENTRY_OVERHEAD;
-use crate::bulk::sharded::{ShardLocation, ShardRows, ingest_records};
+use crate::bulk::sharded::{BucketLocations, ShardRows, ingest_records};
 use crate::bulk::spill::{
     BucketRecords, MAX_LOCAL_PARTITIONS, RecordShuffleBatch, ScratchDir, ShuffleStore,
     VecShuffleBatch,
@@ -220,7 +220,7 @@ impl UnitSource for LocalUnits<'_> {
 }
 
 impl UnitSink for LocalUnits<'_> {
-    fn put_shard_locations(&self, _shard: u32, by_bucket: Vec<Vec<ShardLocation>>) -> Result<()> {
+    fn put_shard_locations(&self, _shard: u32, by_bucket: Vec<BucketLocations>) -> Result<()> {
         self.store.put_shard_locations(by_bucket, self.check)
     }
 
@@ -754,7 +754,7 @@ impl<B: Backend> EmitContext<B> {
                     emit.ctx
                         .spawn_cpu(move |ctrl| {
                             let check = || crate::runtime::check_control(ctrl);
-                            let mut locs = Vec::new();
+                            let mut locs = BucketLocations::default();
                             batch.take_locations(
                                 &emit_c.ctx.store,
                                 bucket,

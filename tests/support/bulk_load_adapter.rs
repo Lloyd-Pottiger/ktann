@@ -308,16 +308,29 @@ async fn exercise_child_delta_updates<B: Backend>(
     };
     drop(read);
     let tree = TreeKey::encode(&[DataType::I64], &[Value::I64(0)]).unwrap();
+    let tree_id = {
+        let mut read = ReadLogicalTxn::for_index(backend.begin_read().await.unwrap(), &manifest);
+        match read
+            .get(LogicalKey::TreeManifest {
+                index: index_id,
+                tree_key: tree.clone(),
+            })
+            .await
+            .unwrap()
+        {
+            Some(PersistentValue::TreeManifest(tm)) => tm.tree_id(),
+            other => panic!("missing tree manifest: {other:?}"),
+        }
+    };
     let root = PartitionKey::new(1).unwrap();
     let dim = manifest.config().dimension();
 
     let header_of = |pk: PartitionKey| {
         let manifest = manifest.clone();
-        let tree = tree.clone();
         async move {
             let mut read =
                 ReadLogicalTxn::for_index(backend.begin_read().await.unwrap(), &manifest);
-            let [header_key, counter_key] = topology::header_keys(index_id, &tree, pk);
+            let [header_key, counter_key] = topology::header_keys(index_id, tree_id, pk);
             let header = read.get(header_key).await.unwrap();
             let counter = read.get(counter_key).await.unwrap();
             topology::compose_header(header, counter).unwrap()
@@ -349,11 +362,10 @@ async fn exercise_child_delta_updates<B: Backend>(
 
     let advance_under_fault = |pk: PartitionKey, phase: &'static str, attempt: usize| {
         let manifest = manifest.clone();
-        let tree = tree.clone();
         async move {
             for round in 0..16_usize {
                 fault(phase, attempt.saturating_add(round));
-                let res = fixup::advance_partition(backend, &manifest, &tree, pk, &retry).await;
+                let res = fixup::advance_partition(backend, &manifest, tree_id, pk, &retry).await;
                 match res {
                     Ok(()) => return,
                     Err(err)

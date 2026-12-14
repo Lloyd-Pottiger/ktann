@@ -23,9 +23,10 @@ use bytes::Bytes;
 
 use crate::api::{
     Error, ErrorKind, OperationOptions, PartitionKey, PayloadProjection, Result, StoredRecord,
+    TreeId,
 };
 use crate::storage::backend::{Backend, ReadOps};
-use crate::storage::keys::{self, LogicalKey, TreeKey};
+use crate::storage::keys::{self, LogicalKey};
 use crate::storage::values::{
     IndexLifecycle, IndexManifest, LeafCounter, PartitionHeader, PersistentValue, StoredHeader,
     ValueCodec,
@@ -215,11 +216,11 @@ pub(crate) struct PartitionRead<'m, T> {
 pub(crate) async fn open_authority_read<'b, 'm, B: Backend>(
     backend: &'b B,
     handle_manifest: &'m IndexManifest,
-    tree_key: &TreeKey,
+    tree_id: TreeId,
     partition: PartitionKey,
 ) -> Result<Option<PartitionRead<'m, B::ReadTxn<'b>>>> {
     let (read, _) =
-        open_authority_read_inner(backend, handle_manifest, tree_key, partition, false).await?;
+        open_authority_read_inner(backend, handle_manifest, tree_id, partition, false).await?;
     Ok(read)
 }
 
@@ -231,26 +232,29 @@ pub(crate) async fn open_authority_read<'b, 'm, B: Backend>(
 pub(crate) async fn open_authority_read_with_hint<'b, 'm, B: Backend>(
     backend: &'b B,
     handle_manifest: &'m IndexManifest,
-    tree_key: &TreeKey,
+    tree_id: TreeId,
     partition: PartitionKey,
 ) -> Result<(Option<PartitionRead<'m, B::ReadTxn<'b>>>, Option<Bytes>)> {
-    open_authority_read_inner(backend, handle_manifest, tree_key, partition, true).await
+    open_authority_read_inner(backend, handle_manifest, tree_id, partition, true).await
 }
 
 async fn open_authority_read_inner<'b, 'm, B: Backend>(
     backend: &'b B,
     handle_manifest: &'m IndexManifest,
-    tree_key: &TreeKey,
+    tree_id: TreeId,
     partition: PartitionKey,
     include_hint: bool,
 ) -> Result<(Option<PartitionRead<'m, B::ReadTxn<'b>>>, Option<Bytes>)> {
+    if !handle_manifest.allows_tree_id(tree_id) {
+        return Err(Error::invalid_argument());
+    }
     let index = handle_manifest.logical_index_id();
     let mut batch = Vec::with_capacity(if include_hint { 4 } else { 3 });
     batch.push(handle_manifest.manifest_key());
-    batch.push(keys::header_key(index, tree_key, partition).into());
-    batch.push(keys::leaf_counter_key(index, tree_key, partition).into());
+    batch.push(keys::header_key(index, tree_id, partition).into());
+    batch.push(keys::leaf_counter_key(index, tree_id, partition).into());
     if include_hint {
-        batch.push(keys::maintenance_hint_key(index, tree_key, partition).into());
+        batch.push(keys::maintenance_hint_key(index, tree_id, partition).into());
     }
     let expected = batch.len();
 

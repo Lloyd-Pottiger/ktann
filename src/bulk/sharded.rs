@@ -10,12 +10,14 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
 use bytes::Bytes;
 use xxhash_rust::xxh3::xxh3_128_with_seed;
 
-use crate::api::{DataType, Error, ErrorKind, MAX_RECORD_ID_BYTES, PartitionKey, Record, Result};
+use crate::api::{
+    DataType, Error, ErrorKind, MAX_RECORD_ID_BYTES, PartitionKey, Record, Result, TreeId,
+};
 use crate::search::numeric::{TrainedCentroid, VectorKernel, compare_finite};
 use crate::storage::backend::HardLimits;
 use crate::storage::bulk_emit::{
     EncodedLeafBatch, LeafBatchEmitter, encode_internal_partition, encode_tree_manifest,
-    validate_record_limits,
+    encode_tree_reverse, validate_record_limits,
 };
 use crate::storage::keys::{MAX_TREE_KEY_BYTES, TreeKey};
 use crate::storage::values::{IndexManifest, MAX_VALUE_BYTES, source};
@@ -279,7 +281,6 @@ pub(crate) fn ingest_records(
         }
         let mut record = item?;
         record.validate(dim, config.fields())?;
-        validate_record_limits(manifest, hard_limits, &record)?;
 
         let (tree_key, heavy_idx) = match &empty_tree_key {
             Some(tk) => (tk.clone(), empty_heavy_idx),
@@ -289,6 +290,7 @@ pub(crate) fn ingest_records(
                 (tk, h)
             }
         };
+        validate_record_limits(manifest, hard_limits, &record, &tree_key)?;
 
         let bucket = plan.id_bucket(record.id()) as usize;
         let count_slot = bucket_counts.get_mut(bucket).ok_or_else(corrupt)?;
@@ -703,9 +705,10 @@ pub(crate) fn build_shard_leaves_with_parallelism(
         for (_, (tree_key, indices)) in by_tree {
             check()?;
             // `partition_recursively` breaks every partition tie and orders every emitted leaf
-            // canonically by Record ID. Record IDs are verified globally unique only later, by
-            // the Records units; duplicates here merely compare equal (no panic, no unbounded
-            // work) and the build then fails with `RecordAlreadyExists` before publication.
+            // canonically by Record ID. Duplicates here merely compare equal (no unbounded
+            // work); leaf emission rejects a duplicate within one leaf and the Records units
+            // reject duplicates across leaves, both with `RecordAlreadyExists` before
+            // publication.
             let mut tagged: Vec<(usize, LeafMember<'_>)> = indices
                 .into_iter()
                 .map(|row_idx| {
@@ -1682,10 +1685,11 @@ fn refine_tree_leaves_flat(
     Ok(())
 }
 
-/// Final Partition Key and advisory `parent_hint` assignment for one leaf emitted in
-/// Wave 0 (`EmitShard`).
+/// Final `TreeId`, Partition Key, and advisory `parent_hint` assignment for one leaf
+/// emitted in Wave 0 (`EmitShard`).
 #[derive(Clone, Copy)]
 pub(crate) struct LeafAssignment {
+    pub tree_id: TreeId,
     pub partition_key: PartitionKey,
     pub parent_hint: Option<PartitionKey>,
     pub is_single_leaf_root: bool,
@@ -1723,7 +1727,7 @@ pub(crate) fn encode_leaf_slice(
             (&row.id, rows.vector(row_idx), &row.fields)
         });
         emitter.push_leaf(
-            &leaf.tree_key,
+            assign.tree_id,
             assign.partition_key,
             assign.parent_hint,
             assign.is_single_leaf_root,
@@ -1745,6 +1749,7 @@ pub(crate) struct EncodedUpperTree {
 /// multi-shard heavy tree top (`EmitTreeTop` Wave 1 unit).
 pub(crate) struct UpperTreePlan {
     pub tree_manifest_kv: (Bytes, Bytes),
+    pub tree_reverse_kv: (Bytes, Bytes),
     /// Internal nodes sorted ascending by `PartitionKey` (`INITIAL_ROOT` first), with
     /// exact `parent_hint`s on every non-root node.
     pub internal_nodes: Vec<InternalNodePlan>,
@@ -1887,22 +1892,34 @@ fn link_parents(nodes: &mut [InternalNodePlan]) -> Result<HashMap<PartitionKey, 
 
 /// Plans all internal levels (`level >= 2`) of one tree owned exclusively by a
 /// `SelfContained` Wave 0 shard (leaves live at `2..=1+L`, or `INITIAL_ROOT` when `L == 1`).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "self-contained tree planner binds manifest, kernel, tree key, tree id, children, capacity parameters, limits, and cancellation"
+)]
 pub(crate) fn plan_self_contained_tree(
     manifest: &IndexManifest,
     kernel: &VectorKernel,
     tree_key: &TreeKey,
+    tree_id: TreeId,
     children: Vec<(PartitionKey, TrainedCentroid)>,
     params: UpperTreeParams,
     hard_limits: HardLimits,
     check: &(dyn Fn() -> Result<()> + Sync),
 ) -> Result<UpperTreePlan> {
     check()?;
-    let tree_manifest_kv =
-        encode_tree_manifest(manifest, tree_key, hard_limits, PartitionKey::INITIAL_ROOT)?;
+    let tree_manifest_kv = encode_tree_manifest(
+        manifest,
+        tree_key,
+        tree_id,
+        hard_limits,
+        PartitionKey::INITIAL_ROOT,
+    )?;
+    let tree_reverse_kv = encode_tree_reverse(manifest, tree_id, tree_key, hard_limits)?;
     let total_leaves = children.len() as u64;
     if total_leaves <= 1 {
         return Ok(UpperTreePlan {
             tree_manifest_kv,
+            tree_reverse_kv,
             internal_nodes: Vec::new(),
             child_parents: HashMap::new(),
         });
@@ -1912,6 +1929,7 @@ pub(crate) fn plan_self_contained_tree(
     let child_parents = link_parents(&mut internal_nodes)?;
     Ok(UpperTreePlan {
         tree_manifest_kv,
+        tree_reverse_kv,
         internal_nodes,
         child_parents,
     })
@@ -1940,15 +1958,16 @@ pub(crate) fn plan_shard_level2(
 
 /// Plans the upper levels (`start_level` through `INITIAL_ROOT`) of one multi-shard heavy
 /// tree in Wave 1 (`EmitTreeTop`), allocating non-root Partition Keys after `high_water`
-/// (`TREE_TOP_KEY_BASE - 1`) and encoding its `TreeManifest`.
+/// (`TREE_TOP_KEY_BASE - 1`) and encoding its `TreeManifest` and `TreeReverse`.
 #[expect(
     clippy::too_many_arguments,
-    reason = "tree-top planner binds manifest, kernel, tree key, children, start level, high water, capacity parameters, limits, and cancellation"
+    reason = "tree-top planner binds manifest, kernel, tree key, tree id, children, start level, high water, capacity parameters, limits, and cancellation"
 )]
 pub(crate) fn plan_tree_top(
     manifest: &IndexManifest,
     kernel: &VectorKernel,
     tree_key: &TreeKey,
+    tree_id: TreeId,
     children: Vec<(PartitionKey, TrainedCentroid)>,
     start_level: u32,
     mut high_water: u64,
@@ -1957,8 +1976,14 @@ pub(crate) fn plan_tree_top(
     check: &(dyn Fn() -> Result<()> + Sync),
 ) -> Result<UpperTreePlan> {
     check()?;
-    let tree_manifest_kv =
-        encode_tree_manifest(manifest, tree_key, hard_limits, PartitionKey::INITIAL_ROOT)?;
+    let tree_manifest_kv = encode_tree_manifest(
+        manifest,
+        tree_key,
+        tree_id,
+        hard_limits,
+        PartitionKey::INITIAL_ROOT,
+    )?;
+    let tree_reverse_kv = encode_tree_reverse(manifest, tree_id, tree_key, hard_limits)?;
     let mut internal_nodes = plan_levels(
         kernel,
         params,
@@ -1970,6 +1995,7 @@ pub(crate) fn plan_tree_top(
     let child_parents = link_parents(&mut internal_nodes)?;
     Ok(UpperTreePlan {
         tree_manifest_kv,
+        tree_reverse_kv,
         internal_nodes,
         child_parents,
     })
@@ -1978,7 +2004,7 @@ pub(crate) fn plan_tree_top(
 /// Encodes a slice of planned internal partitions.
 pub(crate) fn encode_upper_tree_nodes(
     manifest: &IndexManifest,
-    tree_key: &TreeKey,
+    tree_id: TreeId,
     internal_nodes: &[InternalNodePlan],
     hard_limits: HardLimits,
     parallelism: usize,
@@ -2011,7 +2037,7 @@ pub(crate) fn encode_upper_tree_nodes(
                     .collect::<Result<Vec<_>>>()?;
                 let enc = encode_internal_partition(
                     manifest,
-                    tree_key,
+                    tree_id,
                     pk,
                     node.level,
                     node.parent_hint,
@@ -2095,6 +2121,10 @@ impl ScratchWriter {
     }
 
     pub(crate) fn u64(&mut self, value: u64) {
+        self.buf.extend_from_slice(&value.to_be_bytes());
+    }
+
+    pub(crate) fn u128(&mut self, value: u128) {
         self.buf.extend_from_slice(&value.to_be_bytes());
     }
 
@@ -2193,6 +2223,10 @@ impl<'a> ScratchCursor<'a> {
 
     pub(crate) fn u64(&mut self) -> Result<u64> {
         Ok(u64::from_be_bytes(self.array()?))
+    }
+
+    pub(crate) fn u128(&mut self) -> Result<u128> {
+        Ok(u128::from_be_bytes(self.array()?))
     }
 
     pub(crate) fn canonical_f64(&mut self) -> Result<f64> {
@@ -2376,85 +2410,144 @@ pub(crate) fn decode_shard_upper(
     Ok(out)
 }
 
+/// Domain separator for per-tree `TreeKey` digests carried in `ShardLocations`.
+const SHARD_TREE_KEY_DOMAIN: u64 = 0x5452_4545_4B45_5931;
+
+/// Deterministic 128-bit digest of one canonical `TreeKey` for fail-fast
+/// `EmitRecords` verification without repeating variable-length `TreeKey` bytes
+/// per record.
+#[must_use]
+pub(crate) fn tree_key_digest_128(tree_key: &TreeKey) -> u128 {
+    xxh3_128_with_seed(tree_key.as_bytes(), SHARD_TREE_KEY_DOMAIN)
+}
+
 /// One Record ID's final leaf location emitted in Wave 0 (`EmitShard`).
-pub(crate) type ShardLocation = (Bytes, TreeKey, PartitionKey);
+pub(crate) type ShardLocation = (Bytes, TreeId, PartitionKey);
+
+/// One Record-ID bucket's final leaf locations paired with the `TreeId -> digest(TreeKey)`
+/// mapping of every tree referenced in that bucket.
+#[derive(Default)]
+pub(crate) struct BucketLocations {
+    pub(crate) tree_digests: HashMap<TreeId, u128>,
+    pub(crate) locs: Vec<ShardLocation>,
+}
+
+impl BucketLocations {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.locs.is_empty()
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.tree_digests.clear();
+        self.locs.clear();
+    }
+
+    /// Binds `tree_id` to its `TreeKey` digest, rejecting a conflicting
+    /// binding for the same `TreeId`.
+    fn bind_tree(&mut self, tree_id: TreeId, digest: u128) -> Result<()> {
+        if *self.tree_digests.entry(tree_id).or_insert(digest) != digest {
+            return Err(corrupt());
+        }
+        Ok(())
+    }
+
+    /// Merges `other` into `self`, rejecting any conflicting `TreeKey` digest
+    /// for the same `TreeId` across shards.
+    pub(crate) fn merge(&mut self, mut other: Self) -> Result<()> {
+        for (tree_id, digest) in other.tree_digests {
+            self.bind_tree(tree_id, digest)?;
+        }
+        if self.locs.is_empty() {
+            self.locs = other.locs;
+        } else {
+            self.locs.append(&mut other.locs);
+        }
+        Ok(())
+    }
+}
 
 /// Transposes a built shard's leaf membership into per-Record-ID-bucket final locations.
 pub(crate) fn shard_locations_by_bucket(
     map: &ShardMap,
     built: &BuiltShard,
-    leaf_pks: &[PartitionKey],
-) -> Result<Vec<Vec<ShardLocation>>> {
-    if built.leaves.len() != leaf_pks.len() {
+    leaf_locs: &[(TreeId, PartitionKey)],
+) -> Result<Vec<BucketLocations>> {
+    if built.leaves.len() != leaf_locs.len() {
         return Err(corrupt());
     }
-    let mut by_bucket = vec![Vec::new(); map.id_buckets() as usize];
-    for (leaf, &pk) in built.leaves.iter().zip(leaf_pks) {
+    let mut by_bucket: Vec<BucketLocations> = (0..map.id_buckets() as usize)
+        .map(|_| BucketLocations::default())
+        .collect();
+    for (leaf, &(tree_id, pk)) in built.leaves.iter().zip(leaf_locs) {
+        let digest = tree_key_digest_128(&leaf.tree_key);
         for &row_idx in &leaf.members {
             let id = &built.rows.rows.get(row_idx).ok_or_else(corrupt)?.id;
-            by_bucket
+            let bucket = by_bucket
                 .get_mut(map.id_bucket(id) as usize)
-                .ok_or_else(corrupt)?
-                .push((id.clone(), leaf.tree_key.clone(), pk));
+                .ok_or_else(corrupt)?;
+            bucket.bind_tree(tree_id, digest)?;
+            bucket.locs.push((id.clone(), tree_id, pk));
         }
     }
     Ok(by_bucket)
 }
 
-/// Writes one bucket's shard locations using a compact per-artifact Tree Key table.
-pub(crate) fn write_shard_locations(w: &mut ScratchWriter, locs: &[ShardLocation]) -> Result<()> {
-    let mut tree_table: Vec<&[u8]> = Vec::new();
-    let mut tree_ids: HashMap<&[u8], u32> = HashMap::new();
-    let mut indices = Vec::with_capacity(locs.len());
-    for (_, tk, _) in locs {
-        let raw = tk.as_bytes();
-        let idx = match tree_ids.get(raw) {
-            Some(&i) => i,
-            None => {
-                let i = u32::try_from(tree_table.len())
-                    .map_err(|_| Error::new(ErrorKind::LimitExceeded))?;
-                tree_table.push(raw);
-                tree_ids.insert(raw, i);
-                i
-            }
-        };
-        indices.push(idx);
+/// Writes one bucket's compact per-tree `TreeKey` digests followed by its shard
+/// locations (`id`, `tree_id`, `partition_key`).
+pub(crate) fn write_shard_locations(w: &mut ScratchWriter, batch: &BucketLocations) -> Result<()> {
+    let mut trees: Vec<(TreeId, u128)> = batch
+        .tree_digests
+        .iter()
+        .map(|(&tree_id, &digest)| (tree_id, digest))
+        .collect();
+    trees.sort_unstable_by_key(|&(tree_id, _)| tree_id);
+    w.len_u32(trees.len())?;
+    for (tree_id, digest) in trees {
+        w.u64(tree_id.get());
+        w.u128(digest);
     }
-    w.len_u32(tree_table.len())?;
-    for raw in tree_table {
-        w.sized(raw)?;
-    }
-    w.len_u32(locs.len())?;
-    for ((id, _, pk), tk_idx) in locs.iter().zip(indices) {
+    w.len_u32(batch.locs.len())?;
+    for (id, tree_id, pk) in &batch.locs {
         w.sized(id)?;
-        w.u32(tk_idx);
+        w.u64(tree_id.get());
         w.u64(pk.get());
     }
     Ok(())
 }
 
-/// Decodes one `ShardLocations` body written by [`write_shard_locations`], appending into `out`.
+/// Decodes one `ShardLocations` body written by [`write_shard_locations`],
+/// merging per-tree `TreeKey` digests and appending locations into `out`.
 pub(crate) fn decode_shard_locations(
     raw: &[u8],
     manifest: &IndexManifest,
-    out: &mut Vec<ShardLocation>,
+    out: &mut BucketLocations,
 ) -> Result<()> {
     let mut r = ScratchCursor::new(raw);
-    let (types, type_count) = manifest.tree_key_types();
-    let tk_count = r.count(4)?;
-    let mut tree_table = Vec::with_capacity(tk_count);
-    for _ in 0..tk_count {
-        tree_table.push(r.tree_key(&types[..type_count])?);
+    // Per tree entry: tree_id (8) + xxh3_128(tree_key) (16).
+    let tree_count = r.count(24)?;
+    // Strictly ascending, so membership checks below binary-search this frame.
+    let mut frame_trees: Vec<TreeId> = Vec::with_capacity(tree_count);
+    for _ in 0..tree_count {
+        let tree_id = TreeId::new(r.u64()?).map_err(|_| corrupt())?;
+        if !manifest.allows_tree_id(tree_id)
+            || frame_trees.last().is_some_and(|&prev| prev >= tree_id)
+        {
+            return Err(corrupt());
+        }
+        frame_trees.push(tree_id);
+        out.bind_tree(tree_id, r.u128()?)?;
     }
-    // Per entry: id length (4) + at least 1 id byte + tree index (4) + partition key (8).
-    let n = r.count(17)?;
-    out.reserve(n);
+    // Per location entry: id length (4) + at least 1 id byte + tree_id (8) + partition key (8).
+    let n = r.count(21)?;
+    out.locs.reserve(n);
     for _ in 0..n {
         let id = r.bytes(1, MAX_RECORD_ID_BYTES)?;
-        let tk_idx = r.u32()? as usize;
-        let tree_key = tree_table.get(tk_idx).ok_or_else(corrupt)?.clone();
+        let tree_id = TreeId::new(r.u64()?).map_err(|_| corrupt())?;
+        if frame_trees.binary_search(&tree_id).is_err() {
+            return Err(corrupt());
+        }
         let pk = PartitionKey::new(r.u64()?).map_err(|_| corrupt())?;
-        out.push((id, tree_key, pk));
+        out.locs.push((id, tree_id, pk));
     }
     r.finish()
 }
@@ -2620,6 +2713,7 @@ mod tests {
         let single = seq.leaves.len() == 1;
         let assignments: Vec<LeafAssignment> = (0..seq.leaves.len() as u64)
             .map(|i| LeafAssignment {
+                tree_id: TreeId::INITIAL,
                 partition_key: PartitionKey::new(if single { 1 } else { i + 2 }).unwrap(),
                 parent_hint: (!single).then_some(PartitionKey::INITIAL_ROOT),
                 is_single_leaf_root: single,
@@ -2699,16 +2793,22 @@ mod tests {
             );
         }
 
-        let locs = vec![(
+        let tk = TreeKey::encode(&[], &[]).unwrap();
+        let mut batch = BucketLocations::default();
+        batch
+            .tree_digests
+            .insert(TreeId::INITIAL, tree_key_digest_128(&tk));
+        batch.locs.push((
             Bytes::from_static(b"r1"),
-            tk,
+            TreeId::INITIAL,
             PartitionKey::new(42).unwrap(),
-        )];
+        ));
         let mut lw = ScratchWriter::new();
-        write_shard_locations(&mut lw, &locs).unwrap();
-        let mut decoded_locs = Vec::new();
-        decode_shard_locations(lw.as_bytes(), &m2, &mut decoded_locs).unwrap();
-        assert_eq!(decoded_locs, locs);
+        write_shard_locations(&mut lw, &batch).unwrap();
+        let mut decoded = BucketLocations::default();
+        decode_shard_locations(lw.as_bytes(), &m2, &mut decoded).unwrap();
+        assert_eq!(decoded.locs, batch.locs);
+        assert_eq!(decoded.tree_digests, batch.tree_digests);
     }
 
     #[test]

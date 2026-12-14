@@ -55,7 +55,7 @@ impl LogicalIndexId {
     }
 }
 
-/// The stable identity of a partition within one Tree Key.
+/// The stable identity of a partition within one tree.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct PartitionKey(NonZeroU64);
 
@@ -68,7 +68,50 @@ impl PartitionKey {
     /// identifies the current root.
     pub(crate) const INITIAL_ROOT: Self = Self(NonZeroU64::MIN);
 
+    /// Creates a nonzero Partition Key from a validated [`NonZeroU64`].
+    #[must_use]
+    pub(crate) const fn from_non_zero(value: NonZeroU64) -> Self {
+        Self(value)
+    }
+
     /// Creates a nonzero Partition Key.
+    pub fn new(value: u64) -> Result<Self> {
+        NonZeroU64::new(value)
+            .map(Self)
+            .ok_or_else(Error::invalid_argument)
+    }
+
+    /// Returns the integer identity.
+    #[must_use]
+    pub const fn get(self) -> u64 {
+        self.0.get()
+    }
+}
+
+/// The immutable, never-reused internal storage identity of one tree within a
+/// Logical Index.
+///
+/// Assigned on tree creation (or deterministically during Bulk Build) and
+/// bound 1-to-1 to a canonical `TreeKey` through `TreeManifest` and
+/// `TreeReverse`. Partition, counter, maintenance-hint, and `RecordLocation`
+/// records address trees by fixed 8-byte `TreeId` instead of repeating
+/// variable-length `TreeKey` bytes.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct TreeId(NonZeroU64);
+
+impl TreeId {
+    /// The deterministic Tree ID (`TreeId(1)`) used by the sole tree of a
+    /// zero-Tree-Key Logical Index.
+    pub(crate) const INITIAL: Self = Self(NonZeroU64::MIN);
+
+    /// Creates a nonzero Tree ID from a validated [`NonZeroU64`].
+    #[cfg(any(test, feature = "test-support"))]
+    #[must_use]
+    pub(crate) const fn from_non_zero(value: NonZeroU64) -> Self {
+        Self(value)
+    }
+
+    /// Creates a nonzero Tree ID.
     pub fn new(value: u64) -> Result<Self> {
         NonZeroU64::new(value)
             .map(Self)

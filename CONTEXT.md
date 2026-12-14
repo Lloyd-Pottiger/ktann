@@ -32,8 +32,12 @@ _Avoid_: Randomized-tree ensemble, replicated forest
 The encoded values of declared Vector Record fields that select one tree in a Sharded Forest.
 _Avoid_: Partition key, record ID
 
+**Tree ID**:
+An immutable, never-reused index-local identifier assigned to one Tree Key to key its partitions, maintenance hints, and Record Locations without repeating Tree Key bytes.
+_Avoid_: Partition Key, Logical Index ID
+
 **Tree Manifest**:
-The directory entry and authoritative root Partition Key for one Tree Key.
+The directory entry mapping one Tree Key to its immutable Tree ID and authoritative root Partition Key.
 _Avoid_: Index Manifest, root partition
 
 **Tree Fan-out**:
@@ -41,7 +45,7 @@ A search over predicate-selected or budget-bounded enumerated Tree Keys governed
 _Avoid_: Replicated-tree search, unbounded parallelism
 
 **Partition Key**:
-The stable identity of one partition within a Tree Key.
+The stable identity of one partition within a tree (scoped by its Tree ID).
 _Avoid_: Tree Key, record ID
 
 **KV Backend**:
@@ -65,7 +69,7 @@ The KTANN-defined canonical source entity containing a record ID, original vecto
 _Avoid_: Business row, index entry
 
 **Record Location**:
-The authoritative mapping from a Vector Record to its one current Tree Key and Leaf Partition.
+The authoritative mapping from a Vector Record to its one current Tree ID and Leaf Partition.
 _Avoid_: Approximate route, membership set
 
 **Opaque Payload**:
@@ -177,7 +181,7 @@ _Avoid_: Signed token, checkpoint
 - A **Logical Index** contains exactly one **Sharded Forest**, uses one **KV Backend**, and owns **Vector Records** of one fixed dimension.
 - A **Backend Namespace** contains zero or more named **Logical Indexes**; an **Index Name** identifies at most one current **Logical Index** and may name a new one after drop completes.
 - A **Logical Index** has one **Index Manifest** until drop completes; **Persistent Format** version is bound in the manifest and never migrated in place.
-- A **Sharded Forest** contains zero or more disjoint trees identified by distinct **Tree Keys**; each existing **Tree Key** has one **Tree Manifest**.
+- A **Sharded Forest** contains zero or more disjoint trees identified by distinct **Tree Keys**; each existing **Tree Key** has one **Tree Manifest** binding it to a unique immutable **Tree ID** and current root.
 - A **Vector Record** belongs to one tree selected by its **Tree Key**, has zero or one **Opaque Payload**, and in every committed Active state has one **Record Location** and one corresponding **Leaf Entry** (**Foreground Mutations** update all of them atomically).
 - Every **Leaf Partition** is at level 1 and holds **Leaf Entries**; partitions above level 1 hold **Child Entries**. Every non-root partition has exactly one incoming **Child Entry** in one parent partition, and each **Tree Manifest** names its tree's current `Ready` root.
 - A **Partition Header** tracks an exact entry count; reaching zero is sufficient for structural removal without rescanning entries.

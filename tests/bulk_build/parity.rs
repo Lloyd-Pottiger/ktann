@@ -6,16 +6,20 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use ktann::api::{
-    BulkBuildStatus, BulkWorkerOptions, DataType, ErrorKind, FieldSchema, GetOptions, IndexConfig,
-    Metric, Mutation, PayloadProjection, Record, Value,
+    BulkBuildStatus, BulkWorkerOptions, CompareOp, DataType, ErrorKind, FieldId, FieldSchema,
+    GetOptions, IndexConfig, Metric, Mutation, PayloadProjection, Predicate, Record, RuntimeConfig,
+    SearchRequest, Value, VerifyOptions,
 };
+use ktann::maintenance::{merge, split};
+use ktann::runtime::{RetryPolicy, Runtime};
 use ktann::storage::ReadLogicalTxn;
-use ktann::storage::backend::{Backend, ReadOps, ScanLimits, WriteTxn};
-use ktann::storage::keys::{self, LogicalKey};
+use ktann::storage::backend::{Backend, HardLimits, ReadOps, ScanLimits, WriteTxn};
+use ktann::storage::keys::{self, LogicalKey, TreeKey};
 use ktann::storage::values::{
     IndexLifecycle, IndexManifest, LeafEntry, PersistentValue, ValueCodec,
 };
 use ktann_memory::MemoryBackend;
+use ktann_memory::test_support::TestConfig;
 
 use crate::common::{assert_verified, config, construction_options, record, runtime};
 
@@ -51,7 +55,7 @@ async fn stored_leaf(backend: &MemoryBackend, manifest: &IndexManifest, id: u64)
     let Some(PersistentValue::LeafEntry(entry)) = txn
         .get(LogicalKey::LeafEntry {
             index: manifest.logical_index_id(),
-            tree_key: location.tree_key().clone(),
+            tree_id: location.tree_id(),
             partition: location.leaf(),
             id: record_id,
         })
@@ -619,5 +623,222 @@ async fn multi_level_spill_over_64_shards_and_grouped_upper_tree_verifies() {
     );
     assert_eq!(verified.objects.vector_records, 4_400);
     assert_eq!(verified.topology.actionable_partitions, 0);
+    rt.shutdown().await.unwrap();
+}
+
+/// Multi-KiB escaped `TreeKey`s combined with maximum-length Record IDs fit
+/// inside a backend `max_key_bytes` tight enough to exclude embedded-`TreeKey`
+/// partition/leaf keys, across online insert/split/merge/search/verify and Bulk Build.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn near_max_tree_key_bytes_lifecycle_and_bulk_build() {
+    // Three 1,024-byte NUL-heavy strings encode to ~6,150 bytes of TreeKey;
+    // combined with 256-byte Record IDs, embedding TreeKey in LeafEntry keys
+    // would exceed `max_key_bytes = 6_250`, whereas `TreeId`-keyed partition
+    // keys stay fixed-size (~290 bytes) and TreeManifest stays under 6,170 bytes.
+    let backend = MemoryBackend::with_test_config(TestConfig::new(
+        HardLimits {
+            max_key_bytes: 6_250,
+            max_value_bytes: 100_000,
+        },
+        TestConfig::default().admission_budget,
+    ));
+    let rt = Runtime::new(backend.clone(), RuntimeConfig::read_only()).unwrap();
+    let cfg = IndexConfig::new(2, Metric::L2)
+        .unwrap()
+        .with_fields(vec![
+            FieldSchema::new("s0", DataType::String).unwrap(),
+            FieldSchema::new("s1", DataType::String).unwrap(),
+            FieldSchema::new("s2", DataType::String).unwrap(),
+        ])
+        .unwrap()
+        .with_tree_key_fields(vec![FieldId(0), FieldId(1), FieldId(2)])
+        .unwrap()
+        .with_leaf_partition_entries(2, 4)
+        .unwrap()
+        .with_internal_partition_entries(2, 4)
+        .unwrap();
+
+    let make_wide_fields = |tag: char| {
+        let mut s = "\0".repeat(1_023);
+        s.push(tag);
+        vec![
+            Value::String(s.clone()),
+            Value::String(s.clone()),
+            Value::String(s),
+        ]
+    };
+    let make_max_id = |prefix: u8, n: u8| {
+        let mut id = vec![prefix; 256];
+        id[255] = n;
+        Bytes::from(id)
+    };
+    let wide_a = make_wide_fields('A');
+    let wide_b = make_wide_fields('B');
+    let tk_a = TreeKey::encode(&[DataType::String; 3], &wide_a).unwrap();
+    assert!(
+        tk_a.as_bytes().len() > 6_000 && tk_a.as_bytes().len() <= keys::MAX_TREE_KEY_BYTES,
+        "encoded TreeKey length = {}",
+        tk_a.as_bytes().len()
+    );
+
+    // 1. Online lifecycle: insert, split, search, delete + merge, verify.
+    let online = rt.create_index("wide-online", cfg.clone()).await.unwrap();
+    for i in 0..6_u8 {
+        let x = if i < 3 {
+            f32::from(i) * 0.1
+        } else {
+            10.0 + f32::from(i - 3) * 0.1
+        };
+        online
+            .insert(Record::new(make_max_id(b'a', i), vec![x, 0.0], wide_a.clone()).unwrap())
+            .await
+            .unwrap();
+    }
+    let manifest = {
+        let mut txn = ReadLogicalTxn::bootstrap(backend.begin_read().await.unwrap());
+        match txn
+            .get(LogicalKey::Manifest(online.logical_index_id()))
+            .await
+            .unwrap()
+            .unwrap()
+        {
+            PersistentValue::IndexManifest(m) => *m,
+            other => panic!("expected manifest, got {other:?}"),
+        }
+    };
+    let tree_id = {
+        let mut txn = ReadLogicalTxn::for_index(backend.begin_read().await.unwrap(), &manifest);
+        match txn
+            .get(LogicalKey::TreeManifest {
+                index: online.logical_index_id(),
+                tree_key: tk_a.clone(),
+            })
+            .await
+            .unwrap()
+            .unwrap()
+        {
+            PersistentValue::TreeManifest(tm) => tm.tree_id(),
+            other => panic!("expected TreeManifest, got {other:?}"),
+        }
+    };
+    let retry = RetryPolicy::for_fixup(rt.config());
+    let split::Advance::Completed { left, right, .. } = split::advance_in_runtime(
+        &rt,
+        &manifest,
+        tree_id,
+        ktann::api::PartitionKey::new(1).unwrap(),
+        &retry,
+    )
+    .await
+    .unwrap() else {
+        panic!("expected 1-txn atomic root split");
+    };
+    let search_req = SearchRequest::new(vec![0.05, 0.0], 3)
+        .unwrap()
+        .with_predicate(Predicate::Compare {
+            field: FieldId(0),
+            op: CompareOp::Eq,
+            value: wide_a[0].clone(),
+        });
+    let hit_res = online.search(search_req.clone()).await.unwrap();
+    assert_eq!(hit_res.hits.len(), 3);
+    assert_eq!(hit_res.hits[0].id(), &make_max_id(b'a', 0));
+
+    // Delete 2 entries from the lower cluster so one leaf drops below min=2 and merges.
+    assert!(online.delete(make_max_id(b'a', 0)).await.unwrap());
+    assert!(online.delete(make_max_id(b'a', 1)).await.unwrap());
+    let mut merged = false;
+    for candidate in [left, right] {
+        if merge::advance(&backend, &manifest, tree_id, candidate, &retry)
+            .await
+            .unwrap()
+            == merge::Advance::Completed
+        {
+            merged = true;
+            break;
+        }
+    }
+    assert!(merged, "expected undersized leaf to merge cleanly");
+    let verified = online.verify(VerifyOptions::default()).await.unwrap();
+    assert!(
+        verified.complete && verified.issues.is_empty(),
+        "{:?}",
+        verified.issues
+    );
+    assert_eq!(verified.objects.vector_records, 4);
+
+    // 2. Bulk Build across two near-max TreeKeys with max-length Record IDs.
+    let mut bulk_records = Vec::with_capacity(24);
+    for i in 0..12_u8 {
+        bulk_records.push(
+            Record::new(
+                make_max_id(b'A', i),
+                vec![f32::from(i), 0.0],
+                wide_a.clone(),
+            )
+            .unwrap(),
+        );
+        bulk_records.push(
+            Record::new(
+                make_max_id(b'B', i),
+                vec![f32::from(i), 1.0],
+                wide_b.clone(),
+            )
+            .unwrap(),
+        );
+    }
+    let job = rt
+        .start_bulk_build("wide-bulk", cfg.clone(), bulk_records.len() as u64, [7; 32])
+        .await
+        .unwrap();
+    let bulk_idx = job
+        .complete(
+            super::common::record_stream(Arc::new(bulk_records)),
+            construction_options(),
+            BulkWorkerOptions::new(),
+        )
+        .await
+        .unwrap();
+    let bulk_hits = bulk_idx.search(search_req).await.unwrap();
+    assert_eq!(bulk_hits.hits.len(), 3);
+    assert_eq!(bulk_hits.hits[0].id(), &make_max_id(b'A', 0));
+    let bulk_verified = bulk_idx.verify(VerifyOptions::default()).await.unwrap();
+    assert!(
+        bulk_verified.complete && bulk_verified.issues.is_empty(),
+        "{:?}",
+        bulk_verified.issues
+    );
+    assert_eq!(bulk_verified.objects.vector_records, 24);
+    assert_eq!(bulk_verified.topology.trees, 2);
+
+    // 3. Scatter fails fast with LimitExceeded when a record's TreeManifest key
+    //    or TreeReverse value exceeds the backend's HardLimits before Wave 0 writes.
+    let tight_backend = MemoryBackend::with_test_config(TestConfig::new(
+        HardLimits {
+            max_key_bytes: 1_024,
+            max_value_bytes: 100_000,
+        },
+        TestConfig::default().admission_budget,
+    ));
+    let tight_rt = Runtime::new(tight_backend.clone(), RuntimeConfig::read_only()).unwrap();
+    let tight_job = tight_rt
+        .start_bulk_build("wide-too-big", cfg, 2, [8; 32])
+        .await
+        .unwrap();
+    let too_big = Arc::new(vec![
+        Record::new(Bytes::from_static(b"r0"), vec![0.0, 0.0], wide_a).unwrap(),
+        Record::new(Bytes::from_static(b"r1"), vec![1.0, 0.0], wide_b).unwrap(),
+    ]);
+    let err = tight_job
+        .complete(
+            super::common::record_stream(too_big),
+            construction_options(),
+            BulkWorkerOptions::new(),
+        )
+        .await
+        .expect_err("oversized TreeManifest key must fail fast in Scatter");
+    assert_eq!(err.kind(), ErrorKind::LimitExceeded);
+    tight_rt.shutdown().await.unwrap();
+
     rt.shutdown().await.unwrap();
 }

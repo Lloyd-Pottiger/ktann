@@ -48,10 +48,11 @@ use std::sync::Arc;
 use bytes::Bytes;
 
 use crate::api::{
-    Error, ErrorKind, Mutation, MutationOutcome, PartitionKey, Record, Result, Value,
+    Error, ErrorKind, Mutation, MutationOutcome, PartitionKey, Record, Result, TreeId, Value,
 };
 use crate::observe::labels::{MutationStage, Operation};
 use crate::observe::metrics;
+use crate::runtime::key_pool::KeyPool;
 use crate::runtime::lifecycle::RetryPolicy;
 use crate::runtime::{OperationContext, writes};
 use crate::search::numeric::VectorKernel;
@@ -59,7 +60,7 @@ use crate::search::rabitq::{LeafCenter, ValidatedRaBitQ};
 use crate::storage::backend::{Backend, WriteTxn};
 use crate::storage::keys::{self, LogicalKey, TreeKey};
 use crate::storage::values::{
-    IndexManifest, RecordLocation, ValueCodec, expect_leaf_center, source,
+    IndexManifest, RecordLocation, TreeManifest, ValueCodec, expect_leaf_center, source,
 };
 use crate::storage::{WriteLogicalTxn, membership, topology};
 
@@ -70,9 +71,26 @@ use super::routing;
 pub(crate) struct MutationReport {
     /// Per-item outcomes aligned to the validated input batch.
     pub(crate) outcomes: Vec<MutationOutcome>,
-    /// Actionable `(Tree Key, Partition Key)` maintenance candidates emitted by
+    /// Actionable `(TreeId, PartitionKey)` maintenance candidates emitted by
     /// `LeafAccumulator::flush_actionable`.
-    pub(crate) maintenance: Vec<(TreeKey, PartitionKey)>,
+    pub(crate) maintenance: Vec<(TreeId, PartitionKey)>,
+}
+
+/// Process-local cache updates gathered during one write attempt and published
+/// strictly after the transaction commits.
+struct PostCommitUpdates {
+    loaded_centers: LoadedLeafCenters,
+    created_trees: Vec<(TreeKey, TreeId, PartitionKey)>,
+}
+
+/// Outcome of one [`apply_all`] attempt inside [`mutate`].
+enum ApplyOutcome {
+    /// Batch applied and committed cleanly.
+    Done(MutationReport, PostCommitUpdates),
+    /// Cold or exhausted [`KeyPool`] needs `needed` pre-reserved `TreeId`s
+    /// outside the foreground transaction so concurrent writers share one
+    /// serialized `KeyAllocator` advance.
+    NeedsTreeIds(usize),
 }
 
 /// Runs one validated, non-empty mutation batch as a single-loop bounded
@@ -92,42 +110,78 @@ pub(crate) async fn mutate<B: Backend>(
 ) -> Result<MutationReport> {
     let kernel = handle_manifest.vector_kernel()?;
     let prepared = prepare_all(handle_manifest, kernel, mutations)?;
+    let prepared_ref = &prepared;
     let write_beam_size = context.write_beam_size();
     let cache = context.partition_cache();
-    let root_hints = context.root_hints_arc();
+    let cache_ref = &cache;
+    let key_pool = context.key_pool_arc();
+    let key_pool_ref = &key_pool;
     let backend = context.backend();
-    let (report, loaded_centers) = writes::run_write_step_with_prefetch(
-        backend.as_ref(),
-        writes::WriteControl::Foreground(&mut *context),
-        handle_manifest,
-        &retry,
-        operation,
-        || initial_prefetch_keys(handle_manifest, mutations, &prepared, &root_hints),
-        |txn| {
-            writes::boxed_step(apply_all(
-                txn,
-                kernel,
-                mutations,
-                &prepared,
-                write_beam_size,
-                &cache,
-                &root_hints,
-            ))
-        },
-    )
-    .await?;
-    if !loaded_centers.is_empty() {
+    let mut preallocated: Vec<TreeId> = Vec::new();
+    let (report, post_commit) = loop {
+        context.checkpoint()?;
+        let outcome = writes::run_write_step_with_prefetch(
+            backend.as_ref(),
+            writes::WriteControl::Foreground(&mut *context),
+            handle_manifest,
+            &retry,
+            operation,
+            || initial_prefetch_keys(handle_manifest, mutations, prepared_ref, cache_ref),
+            |txn| {
+                // Take any preallocated IDs for this attempt; if the attempt
+                // hits a retryable conflict, unused IDs stay valid gaps and
+                // later attempts pop from the warm `KeyPool`.
+                let attempt_ids = std::mem::take(&mut preallocated);
+                writes::boxed_step(apply_all(
+                    txn,
+                    kernel,
+                    mutations,
+                    prepared_ref,
+                    write_beam_size,
+                    cache_ref,
+                    key_pool_ref,
+                    attempt_ids,
+                ))
+            },
+        )
+        .await?;
+        match outcome {
+            ApplyOutcome::Done(report, post_commit) => break (report, post_commit),
+            ApplyOutcome::NeedsTreeIds(needed) => {
+                context.checkpoint()?;
+                preallocated = key_pool
+                    .reserve_tree_ids(
+                        backend.as_ref(),
+                        handle_manifest,
+                        needed,
+                        &retry,
+                        operation,
+                        context.options.cancellation(),
+                    )
+                    .await?;
+            }
+        }
+    };
+    let index = handle_manifest.logical_index_id();
+    for (tree_key, tree_id, root) in post_commit.created_trees {
+        // Publish newly created `(tree_key -> (tree_id, root))` mappings only
+        // post-commit so aborted tree creations never poison the root hints.
+        cache.note_root(index, &tree_key, tree_id, root);
+    }
+    if !post_commit.loaded_centers.is_empty() {
         // Install immutable `LeafCenter`s only after the transaction definitely
         // committed, so uncommitted lazy tree creations never enter the cache.
-        cache.install_leaf_centers(handle_manifest.logical_index_id(), loaded_centers);
+        cache.install_leaf_centers(index, post_commit.loaded_centers);
     }
     Ok(report)
 }
 
 /// Builds the RTT-1 snapshot keys coalesced with Active Manifest validation for
 /// one foreground mutation attempt:
-/// - For every distinct `TreeKey` routed by `Insert`/`Upsert`, its hinted root
-///   `Header` and `LeafCounter` view keys.
+/// - For every distinct `TreeKey` routed by `Insert`/`Upsert`: when warm in
+///   `PartitionCache` root hints (or zero-Tree-Key default), its hinted root `Header` and
+///   `LeafCounter` view keys; on a cache miss or in a multi-tree batch, its
+///   `TreeManifest` key.
 /// - `Insert` `Record` keys and `Upsert`/`Delete` `[Record, Location]` keys up
 ///   to one read chunk.
 ///
@@ -138,23 +192,38 @@ fn initial_prefetch_keys(
     manifest: &IndexManifest,
     mutations: &[Mutation],
     prepared: &[Option<PreparedRecord>],
-    root_hints: &crate::runtime::root_hints::RootHintCache,
+    cache: &crate::search::cache::PartitionCache,
 ) -> Result<Vec<Bytes>> {
     let index = manifest.logical_index_id();
     // Reserve 1 slot for Manifest so the coalesced batch stays within one chunk.
     let cap = membership::MEMBERSHIP_READ_CHUNK.saturating_sub(1);
     let mut keys = Vec::new();
     let mut seen_trees: BTreeSet<&[u8]> = BTreeSet::new();
-    for item in prepared.iter().flatten() {
-        if !seen_trees.insert(item.tree_key.as_bytes()) {
-            continue;
-        }
-        if keys.len() + 2 > cap {
+    let trees: Vec<&TreeKey> = prepared
+        .iter()
+        .flatten()
+        .map(|item| &item.tree_key)
+        .filter(|tree_key| seen_trees.insert(tree_key.as_bytes()))
+        .collect();
+    // Multi-tree batches also read every hinted tree's `TreeManifest` here so
+    // the `route_all` warm-up finds stale hints without another round trip.
+    let multi_tree = trees.len() > 1;
+    for tree_key in trees {
+        let hint = cache.root_hint(index, tree_key);
+        let needed = match hint {
+            Some(_) => 2 + usize::from(multi_tree),
+            None => 1,
+        };
+        if keys.len() + needed > cap {
             break;
         }
-        let hint = root_hints.get(index, &item.tree_key);
-        keys.push(keys::header_key(index, &item.tree_key, hint).into());
-        keys.push(keys::leaf_counter_key(index, &item.tree_key, hint).into());
+        if let Some((tree_id, root)) = hint {
+            keys.push(keys::header_key(index, tree_id, root).into());
+            keys.push(keys::leaf_counter_key(index, tree_id, root).into());
+        }
+        if hint.is_none() || multi_tree {
+            keys.push(keys::tree_manifest_key(index, tree_key).into());
+        }
     }
     for mutation in mutations {
         match mutation {
@@ -201,9 +270,13 @@ struct HoistedLocations {
 
 /// Newly decoded `LeafCenter`s collected during one write attempt for
 /// post-commit publication into [`crate::search::cache::PartitionCache`].
-type LoadedLeafCenters = Vec<(TreeKey, PartitionKey, Arc<LeafCenter>)>;
+type LoadedLeafCenters = Vec<(TreeId, PartitionKey, Arc<LeafCenter>)>;
 
 /// Applies every mutation in input order inside the attempt transaction.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "attempt execution binds transaction, kernel, validated inputs, beam, caches, and key pool"
+)]
 async fn apply_all<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
     kernel: &VectorKernel,
@@ -211,8 +284,9 @@ async fn apply_all<T: WriteTxn>(
     prepared: &[Option<PreparedRecord>],
     write_beam_size: u32,
     cache: &crate::search::cache::PartitionCache,
-    root_hints: &crate::runtime::root_hints::RootHintCache,
-) -> Result<writes::StepControl<(MutationReport, LoadedLeafCenters)>> {
+    key_pool: &KeyPool,
+    mut preallocated: Vec<TreeId>,
+) -> Result<writes::StepControl<ApplyOutcome>> {
     debug_assert_eq!(mutations.len(), prepared.len());
     let manifest = txn.require_manifest()?;
 
@@ -226,13 +300,31 @@ async fn apply_all<T: WriteTxn>(
     // Grouped tree descent per distinct Tree Key (without issuing a separate
     // per-tree validation RTT yet).
     let routing_timer = metrics::mutation_stage_started(MutationStage::Routing);
-    let (routed_groups, targets) =
-        match route_all(txn, kernel, prepared, write_beam_size, cache, root_hints).await? {
-            RouteAll::Routed { groups, targets } => (groups, targets),
-            // Routing queued no writes (except possibly lazy tree creation which
-            // rolls back with the attempt); retry under the shared bounded policy.
-            RouteAll::NoReadyMergeTarget => return Ok(writes::StepControl::Retry),
-        };
+    let (routed_groups, targets, created_trees) = match route_all(
+        txn,
+        kernel,
+        prepared,
+        write_beam_size,
+        cache,
+        key_pool,
+        &mut preallocated,
+    )
+    .await?
+    {
+        RouteAll::Routed {
+            groups,
+            targets,
+            created_trees,
+        } => (groups, targets, created_trees),
+        RouteAll::NeedsTreeIds(needed) => {
+            return Ok(writes::StepControl::Noop(ApplyOutcome::NeedsTreeIds(
+                needed,
+            )));
+        }
+        // Routing queued no writes (except possibly lazy tree creation which
+        // rolls back with the attempt); retry under the shared bounded policy.
+        RouteAll::NoReadyMergeTarget => return Ok(writes::StepControl::Retry),
+    };
     drop(routing_timer);
 
     // One combined snapshot read of ALL remaining uncached route validation and
@@ -258,10 +350,10 @@ async fn apply_all<T: WriteTxn>(
     drop(prefetch_timer);
 
     // Validate all routed leaves from `txn.read_cache` (0 backend RTTs).
-    for (tree_key, first_position, routes) in &routed_groups {
-        routing::validate_routes_for_write(txn, manifest, tree_key, routes)
+    for &(tree_id, first_position, ref routes) in &routed_groups {
+        routing::validate_routes_for_write(txn, manifest, tree_id, routes)
             .await
-            .map_err(|error| error.at_position(*first_position))?;
+            .map_err(|error| error.at_position(first_position))?;
     }
 
     let _apply_timer = metrics::mutation_stage_started(MutationStage::Apply);
@@ -275,7 +367,7 @@ async fn apply_all<T: WriteTxn>(
     let mut loaded_centers = LoadedLeafCenters::new();
     for (position, (mutation, expected)) in mutations.iter().zip(hoisted.expected).enumerate() {
         let expected = expected.map_err(|error| error.at_position(position))?;
-        let routed = prepared[position].as_ref().zip(targets[position].as_ref());
+        let routed = prepared[position].as_ref().zip(targets[position]);
         let outcome = apply_one(
             txn,
             mutation,
@@ -291,12 +383,15 @@ async fn apply_all<T: WriteTxn>(
     }
     let maintenance = leaves.flush_actionable(txn, &mut deferred)?;
     txn.apply_final(deferred).await?;
-    Ok(writes::StepControl::Commit((
+    Ok(writes::StepControl::Commit(ApplyOutcome::Done(
         MutationReport {
             outcomes,
             maintenance,
         },
-        loaded_centers,
+        PostCommitUpdates {
+            loaded_centers,
+            created_trees,
+        },
     )))
 }
 
@@ -412,31 +507,49 @@ struct RouteGroup<'a> {
 }
 
 /// The outcome of descending every Insert/Upsert item to its target leaf.
-enum RouteAll<'a> {
-    /// Every item descended, retaining per-Tree-Key routes for combined
+enum RouteAll {
+    /// Every item descended, retaining per-tree routes for combined
     /// validation and target locations aligned to the input positions.
     Routed {
-        groups: Vec<(&'a TreeKey, usize, Vec<routing::Route>)>,
+        groups: Vec<(TreeId, usize, Vec<routing::Route>)>,
         targets: Vec<Option<RecordLocation>>,
+        created_trees: Vec<(TreeKey, TreeId, PartitionKey)>,
     },
+    /// Lazy multi-tree creation needs `usize` pre-reserved `TreeId`s from
+    /// [`KeyPool`] outside this foreground attempt.
+    NeedsTreeIds(usize),
     /// A `Merging` leaf blocked routing and no `Ready` same-level target
     /// exists.
     NoReadyMergeTarget,
 }
 
+/// Reads plain raw keys in bounded [`membership::MEMBERSHIP_READ_CHUNK`] batches,
+/// warming `txn.read_cache` in input order.
+async fn batch_get_raw_plain_chunked<T: WriteTxn>(
+    txn: &mut WriteLogicalTxn<'_, T>,
+    keys: Vec<LogicalKey>,
+) -> Result<Vec<Option<Bytes>>> {
+    let mut values = Vec::with_capacity(keys.len());
+    for chunk in keys.chunks(membership::MEMBERSHIP_READ_CHUNK) {
+        values.extend(txn.batch_get_raw_plain(chunk.to_vec()).await?);
+    }
+    Ok(values)
+}
+
 /// Descends every Insert/Upsert item to its target leaf with one grouped
 /// descent per distinct Tree Key, aligned to the input positions.
-async fn route_all<'a, T: WriteTxn>(
+async fn route_all<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
     kernel: &VectorKernel,
-    prepared: &'a [Option<PreparedRecord>],
+    prepared: &[Option<PreparedRecord>],
     write_beam_size: u32,
     cache: &crate::search::cache::PartitionCache,
-    root_hints: &crate::runtime::root_hints::RootHintCache,
-) -> Result<RouteAll<'a>> {
+    key_pool: &KeyPool,
+    preallocated: &mut Vec<TreeId>,
+) -> Result<RouteAll> {
     let mut targets: Vec<Option<RecordLocation>> = vec![None; prepared.len()];
     let mut group_index: BTreeMap<&[u8], usize> = BTreeMap::new();
-    let mut groups: Vec<RouteGroup<'a>> = Vec::new();
+    let mut groups: Vec<RouteGroup<'_>> = Vec::new();
     for (position, prepared) in prepared.iter().enumerate() {
         let Some(prepared) = prepared else { continue };
         match group_index.get(prepared.tree_key.as_bytes()) {
@@ -451,74 +564,116 @@ async fn route_all<'a, T: WriteTxn>(
             }
         }
     }
-    let index = txn.require_manifest()?.logical_index_id();
-    let hints: Vec<crate::api::PartitionKey> = groups
+    let manifest = txn.require_manifest()?;
+    let index = manifest.logical_index_id();
+    let hints: Vec<Option<(TreeId, PartitionKey)>> = groups
         .iter()
-        .map(|group| root_hints.get(index, group.tree_key))
+        .map(|group| cache.root_hint(index, group.tree_key))
         .collect();
+    let mut absent_trees = vec![false; groups.len()];
     if groups.len() > 1 {
-        // Each hinted root's complete view (Header and Leaf Counter) in one
-        // batch; every descent then reuses it from the transaction-local cache.
-        let root_keys: Vec<LogicalKey> = groups
-            .iter()
-            .zip(&hints)
-            .flat_map(|(group, &hint)| topology::header_keys(index, group.tree_key, hint))
-            .collect();
-        let root_values = txn.batch_get_raw_plain(root_keys).await?;
-        let missing_manifests: Vec<LogicalKey> = groups
-            .iter()
-            .zip(root_values.into_iter().step_by(2))
-            .filter_map(|(group, value)| {
-                value.is_none().then(|| LogicalKey::TreeManifest {
-                    index,
-                    tree_key: group.tree_key.clone(),
-                })
-            })
-            .collect();
-        if missing_manifests.len() > 1 {
-            txn.warm_for_update(missing_manifests).await?;
+        // Warm every group in at most two chunked plain snapshot reads so each
+        // descent below is served from the transaction-local cache: first each
+        // `TreeManifest` plus the hinted root's view, then the actual root's
+        // view wherever the manifest disagrees with the hint (cold or stale).
+        // Groups whose `TreeManifest` key exceeds the backend limit are left
+        // to their own descent, which reports `LimitExceeded` at their position.
+        let max_key_bytes = txn.hard_limits().max_key_bytes;
+        let mut warm_keys = Vec::with_capacity(groups.len() * 3);
+        let mut manifest_slots = Vec::with_capacity(groups.len());
+        for (group_idx, (group, hint)) in groups.iter().zip(&hints).enumerate() {
+            if keys::tree_manifest_key_len(group.tree_key) > max_key_bytes {
+                continue;
+            }
+            manifest_slots.push((group_idx, warm_keys.len()));
+            warm_keys.push(LogicalKey::TreeManifest {
+                index,
+                tree_key: group.tree_key.clone(),
+            });
+            if let Some((tree_id, root)) = *hint {
+                warm_keys.extend(topology::header_keys(index, tree_id, root));
+            }
         }
+        let values = batch_get_raw_plain_chunked(txn, warm_keys).await?;
+        let mut root_keys = Vec::new();
+        for (group_idx, pos) in manifest_slots {
+            let Some(raw) = &values[pos] else {
+                absent_trees[group_idx] = true;
+                continue;
+            };
+            // Decode failures are left to the descent, which fails closed.
+            if let Ok(tree) = TreeManifest::decode_raw_for_index(manifest, raw.clone())
+                && hints[group_idx] != Some((tree.tree_id(), tree.root()))
+            {
+                root_keys.extend(topology::header_keys(index, tree.tree_id(), tree.root()));
+            }
+        }
+        batch_get_raw_plain_chunked(txn, root_keys).await?;
     }
+    let mut next_tree_id = || {
+        preallocated
+            .pop()
+            .or_else(|| key_pool.try_pop_tree_id(index))
+    };
     let mut routed_groups = Vec::with_capacity(groups.len());
-    for (group, hint) in groups.into_iter().zip(hints) {
+    let mut created_trees = Vec::new();
+    for (group_idx, (group, hint)) in groups.into_iter().zip(hints).enumerate() {
         let routings: Vec<&[f32]> = group
             .members
             .iter()
             .map(|(_, prepared)| &*prepared.routing)
             .collect();
-        let (actual_root, descent) = routing::descend_leaves_for_write_preprocessed(
-            txn,
-            group.tree_key,
-            kernel,
-            &routings,
-            write_beam_size,
-            hint,
-            cache,
-        )
-        .await
-        .map_err(|error| error.at_position(group.first_position))?;
-        if actual_root != hint {
-            root_hints.note(index, group.tree_key, actual_root);
+        let (tree_id, actual_root, created, routes) =
+            match routing::descend_leaves_for_write_preprocessed(
+                txn,
+                group.tree_key,
+                kernel,
+                &routings,
+                write_beam_size,
+                hint,
+                cache,
+                &mut next_tree_id,
+            )
+            .await
+            .map_err(|error| error.at_position(group.first_position))?
+            {
+                routing::GroupedDescent::Routed {
+                    tree_id,
+                    root,
+                    created,
+                    routes,
+                } => (tree_id, root, created, routes),
+                routing::GroupedDescent::NeedsTreeId => {
+                    let needed = absent_trees[group_idx..]
+                        .iter()
+                        .filter(|&&absent| absent)
+                        .count()
+                        .max(1);
+                    return Ok(RouteAll::NeedsTreeIds(needed));
+                }
+                routing::GroupedDescent::NoReadyMergeTarget => {
+                    return Ok(RouteAll::NoReadyMergeTarget);
+                }
+            };
+        if created {
+            created_trees.push((group.tree_key.clone(), tree_id, actual_root));
+        } else if hint != Some((tree_id, actual_root)) {
+            cache.note_root(index, group.tree_key, tree_id, actual_root);
         }
-        let routes = match descent {
-            routing::GroupedDescent::Routed(routes) => routes,
-            routing::GroupedDescent::NoReadyMergeTarget => {
-                return Ok(RouteAll::NoReadyMergeTarget);
-            }
-        };
-        for ((position, prepared), route) in group.members.into_iter().zip(&routes) {
-            targets[position] = Some(RecordLocation::new(prepared.tree_key.clone(), route.leaf()));
+        for ((position, _), route) in group.members.into_iter().zip(&routes) {
+            targets[position] = Some(RecordLocation::new(tree_id, route.leaf()));
         }
-        routed_groups.push((group.tree_key, group.first_position, routes));
+        routed_groups.push((tree_id, group.first_position, routes));
     }
     Ok(RouteAll::Routed {
         groups: routed_groups,
         targets,
+        created_trees,
     })
 }
 
 /// Merges all route validation keys and all remaining membership read keys
-/// across every Tree Key and mutation item into one combined snapshot read,
+/// across every tree and mutation item into one combined snapshot read,
 /// warming `read_cache` without protecting any key.
 #[expect(
     clippy::too_many_arguments,
@@ -529,7 +684,7 @@ async fn warm_combined<T: WriteTxn>(
     manifest: &IndexManifest,
     cache: &crate::search::cache::PartitionCache,
     mutations: &[Mutation],
-    routed_groups: &[(&TreeKey, usize, Vec<routing::Route>)],
+    routed_groups: &[(TreeId, usize, Vec<routing::Route>)],
     targets: &[Option<RecordLocation>],
     expected: &[Result<Option<RecordLocation>>],
     piggybacked_inserts: bool,
@@ -539,18 +694,18 @@ async fn warm_combined<T: WriteTxn>(
     let index = manifest.logical_index_id();
     let mut keys = Vec::with_capacity(mutations.len().saturating_mul(3));
 
-    for (tree_key, _, routes) in routed_groups {
-        routing::collect_write_validation_keys(manifest, tree_key, routes, &mut keys);
+    for &(tree_id, _, ref routes) in routed_groups {
+        routing::collect_write_validation_keys(manifest, tree_id, routes, &mut keys);
     }
 
     // Leaves whose `LeafCounter` the batch reads; sources also need their
     // structural `Header` for the view.
-    let mut target_leaves: BTreeSet<(&TreeKey, PartitionKey)> = BTreeSet::new();
-    let mut source_leaves: BTreeSet<(&TreeKey, PartitionKey)> = BTreeSet::new();
+    let mut target_leaves: BTreeSet<(TreeId, PartitionKey)> = BTreeSet::new();
+    let mut source_leaves: BTreeSet<(TreeId, PartitionKey)> = BTreeSet::new();
     for (position, mutation) in mutations.iter().enumerate() {
         match mutation {
             Mutation::Insert(record) => {
-                let Some(target) = targets[position].as_ref() else {
+                let Some(target) = targets[position] else {
                     continue;
                 };
                 if !piggybacked_inserts {
@@ -559,54 +714,54 @@ async fn warm_combined<T: WriteTxn>(
                         id: record.id().clone(),
                     });
                 }
-                target_leaves.insert((target.tree_key(), target.leaf()));
+                target_leaves.insert((target.tree_id(), target.leaf()));
             }
             Mutation::Upsert(record) => {
-                let Some(target) = targets[position].as_ref() else {
+                let Some(target) = targets[position] else {
                     continue;
                 };
-                target_leaves.insert((target.tree_key(), target.leaf()));
-                if let Ok(Some(exp)) = expected[position].as_ref() {
+                target_leaves.insert((target.tree_id(), target.leaf()));
+                if let Ok(Some(exp)) = expected[position].as_ref().copied() {
                     keys.push(LogicalKey::LeafEntry {
                         index,
-                        tree_key: exp.tree_key().clone(),
+                        tree_id: exp.tree_id(),
                         partition: exp.leaf(),
                         id: record.id().clone(),
                     });
                     if exp != target {
-                        source_leaves.insert((exp.tree_key(), exp.leaf()));
+                        source_leaves.insert((exp.tree_id(), exp.leaf()));
                     }
                 }
             }
             Mutation::Delete(id) => {
-                if let Ok(Some(loc)) = expected[position].as_ref() {
+                if let Ok(Some(loc)) = expected[position].as_ref().copied() {
                     keys.push(LogicalKey::LeafEntry {
                         index,
-                        tree_key: loc.tree_key().clone(),
+                        tree_id: loc.tree_id(),
                         partition: loc.leaf(),
                         id: id.clone(),
                     });
-                    source_leaves.insert((loc.tree_key(), loc.leaf()));
+                    source_leaves.insert((loc.tree_id(), loc.leaf()));
                 }
             }
         }
     }
-    for &(tree_key, partition) in &target_leaves {
-        keys.push(topology::leaf_counter_key(index, tree_key, partition));
+    for &(tree_id, partition) in &target_leaves {
+        keys.push(topology::leaf_counter_key(index, tree_id, partition));
         // Written entries are encoded against the target's immutable center;
         // serve from `PartitionCache` when resident to avoid a KV read.
-        if let Some(center) = cache.lookup_leaf_center(index, tree_key, partition) {
-            centers.insert((tree_key.clone(), partition), center);
+        if let Some(center) = cache.lookup_leaf_center(index, tree_id, partition) {
+            centers.insert((tree_id, partition), center);
         } else {
             keys.push(LogicalKey::LeafCenter {
                 index,
-                tree_key: tree_key.clone(),
+                tree_id,
                 partition,
             });
         }
     }
-    for &(tree_key, partition) in source_leaves.difference(&target_leaves) {
-        keys.extend(topology::header_keys(index, tree_key, partition));
+    for &(tree_id, partition) in source_leaves.difference(&target_leaves) {
+        keys.extend(topology::header_keys(index, tree_id, partition));
     }
 
     if !keys.is_empty() {
@@ -618,7 +773,7 @@ async fn warm_combined<T: WriteTxn>(
 
 /// Decoded `LeafCenter`s of the attempt's target leaves, populated from
 /// `PartitionCache` hits or read once per leaf from KV.
-type LeafCenters = HashMap<(TreeKey, PartitionKey), Arc<LeafCenter>>;
+type LeafCenters = HashMap<(TreeId, PartitionKey), Arc<LeafCenter>>;
 
 /// Encodes a routed record's Leaf Entry against its target leaf's
 /// `LeafCenter`, served from `PartitionCache` or read through the attempt's
@@ -631,25 +786,28 @@ async fn encode_routed_entry<T: WriteTxn>(
     centers: &mut LeafCenters,
     loaded_centers: &mut LoadedLeafCenters,
     prepared: &PreparedRecord,
-    target: &RecordLocation,
+    target: RecordLocation,
 ) -> Result<Bytes> {
     let manifest = txn.require_manifest()?;
-    let slot = (target.tree_key().clone(), target.leaf());
-    if !centers.contains_key(&slot) {
-        let center = expect_leaf_center(
-            txn.get(LogicalKey::LeafCenter {
-                index: manifest.logical_index_id(),
-                tree_key: slot.0.clone(),
-                partition: slot.1,
-            })
-            .await?,
-        )?
-        .ok_or_else(|| Error::new(ErrorKind::Corruption))?;
-        let center = Arc::new(center.into_center());
-        loaded_centers.push((slot.0.clone(), slot.1, Arc::clone(&center)));
-        centers.insert(slot.clone(), center);
-    }
-    prepared.encode_entry(manifest, &centers[&slot])
+    let slot = (target.tree_id(), target.leaf());
+    let center = match centers.entry(slot) {
+        std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+        std::collections::hash_map::Entry::Vacant(entry) => {
+            let center = expect_leaf_center(
+                txn.get(LogicalKey::LeafCenter {
+                    index: manifest.logical_index_id(),
+                    tree_id: slot.0,
+                    partition: slot.1,
+                })
+                .await?,
+            )?
+            .ok_or_else(|| Error::new(ErrorKind::Corruption))?;
+            let center = Arc::new(center.into_center());
+            loaded_centers.push((slot.0, slot.1, Arc::clone(&center)));
+            entry.insert(center)
+        }
+    };
+    prepared.encode_entry(manifest, center)
 }
 
 /// Applies one mutation item inside the attempt transaction, queueing every
@@ -657,7 +815,7 @@ async fn encode_routed_entry<T: WriteTxn>(
 async fn apply_one<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
     mutation: &Mutation,
-    routed: Option<(&PreparedRecord, &RecordLocation)>,
+    routed: Option<(&PreparedRecord, RecordLocation)>,
     expected: Option<RecordLocation>,
     writes: &mut membership::WriteSinks<'_, '_>,
     centers: &mut LeafCenters,
@@ -674,7 +832,7 @@ async fn apply_one<T: WriteTxn>(
         Mutation::Upsert(_) => {
             let (prepared, target) = routed.ok_or_else(|| Error::new(ErrorKind::Backend))?;
             let entry = encode_routed_entry(txn, centers, loaded_centers, prepared, target).await?;
-            match expected.as_ref() {
+            match expected {
                 None => {
                     membership::insert_prepared_record(
                         txn,

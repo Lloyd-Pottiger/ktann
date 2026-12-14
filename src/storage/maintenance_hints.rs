@@ -20,10 +20,10 @@
 //! back into an actionable state aborts the cleanup instead of losing the new
 //! hint.
 
-use crate::api::{Error, ErrorKind, IndexConfig, LogicalIndexId, PartitionKey, Result};
+use crate::api::{Error, ErrorKind, IndexConfig, LogicalIndexId, PartitionKey, Result, TreeId};
 use crate::observe::labels::FixupKind;
 use crate::storage::backend::{ReadOps, ScanLimits, WriteTxn};
-use crate::storage::keys::{LogicalKey, TreeKey};
+use crate::storage::keys::LogicalKey;
 use crate::storage::values::{IndexManifest, PartitionHeader, PartitionState, PersistentValue};
 use crate::storage::{
     LogicalRange, LogicalScanCursor, MutationBuilder, ReadLogicalTxn, WriteLogicalTxn, topology,
@@ -66,12 +66,12 @@ pub(crate) fn is_actionable(config: &IndexConfig, header: PartitionHeader) -> bo
 #[must_use]
 pub(crate) fn hint_key(
     index: LogicalIndexId,
-    tree_key: &TreeKey,
+    tree_id: TreeId,
     partition: PartitionKey,
 ) -> LogicalKey {
     LogicalKey::MaintenanceHint {
         index,
-        tree_key: tree_key.clone(),
+        tree_id,
         partition,
     }
 }
@@ -80,11 +80,11 @@ pub(crate) fn hint_key(
 pub(crate) fn stage_put(
     mutations: &mut MutationBuilder<'_>,
     index: LogicalIndexId,
-    tree_key: &TreeKey,
+    tree_id: TreeId,
     partition: PartitionKey,
 ) -> Result<()> {
     mutations.put(
-        hint_key(index, tree_key, partition),
+        hint_key(index, tree_id, partition),
         PersistentValue::MaintenanceHint,
     )
 }
@@ -93,10 +93,10 @@ pub(crate) fn stage_put(
 pub(crate) fn stage_delete(
     mutations: &mut MutationBuilder<'_>,
     index: LogicalIndexId,
-    tree_key: &TreeKey,
+    tree_id: TreeId,
     partition: PartitionKey,
 ) -> Result<()> {
-    mutations.delete(hint_key(index, tree_key, partition))
+    mutations.delete(hint_key(index, tree_id, partition))
 }
 
 /// Stages a persistent hint put for a newly created partition when its initial
@@ -105,12 +105,12 @@ pub(crate) fn stage_new_partition(
     mutations: &mut MutationBuilder<'_>,
     config: &IndexConfig,
     index: LogicalIndexId,
-    tree_key: &TreeKey,
+    tree_id: TreeId,
     partition: PartitionKey,
     header: PartitionHeader,
 ) -> Result<bool> {
     if is_actionable(config, header) {
-        stage_put(mutations, index, tree_key, partition)?;
+        stage_put(mutations, index, tree_id, partition)?;
         return Ok(true);
     }
     Ok(false)
@@ -132,17 +132,17 @@ pub(crate) fn stage_transition(
     mutations: &mut MutationBuilder<'_>,
     config: &IndexConfig,
     index: LogicalIndexId,
-    tree_key: &TreeKey,
+    tree_id: TreeId,
     partition: PartitionKey,
     before: PartitionHeader,
     after: PartitionHeader,
 ) -> Result<()> {
     if after.level() == 1 {
-        return stage_put(mutations, index, tree_key, partition);
+        return stage_put(mutations, index, tree_id, partition);
     }
     match (is_actionable(config, before), is_actionable(config, after)) {
-        (false, true) => stage_put(mutations, index, tree_key, partition),
-        (true, false) => stage_delete(mutations, index, tree_key, partition),
+        (false, true) => stage_put(mutations, index, tree_id, partition),
+        (true, false) => stage_delete(mutations, index, tree_id, partition),
         _ => Ok(()),
     }
 }
@@ -152,14 +152,14 @@ pub(crate) fn stage_transition(
 /// noncanonical value bytes.
 pub(crate) fn decode_raw_present(
     manifest: &IndexManifest,
-    tree_key: &TreeKey,
+    tree_id: TreeId,
     partition: PartitionKey,
     raw: Option<bytes::Bytes>,
 ) -> Result<bool> {
     let Some(raw) = raw else {
         return Ok(false);
     };
-    let key = hint_key(manifest.logical_index_id(), tree_key, partition);
+    let key = hint_key(manifest.logical_index_id(), tree_id, partition);
     match crate::storage::values::ValueCodec::for_index(manifest).decode(&key, raw)? {
         PersistentValue::MaintenanceHint => Ok(true),
         _ => Err(Error::new(ErrorKind::Corruption)),
@@ -177,7 +177,7 @@ pub(crate) async fn scan_range_page<T: ReadOps>(
     range: &LogicalRange,
     cursor: Option<&LogicalScanCursor>,
     limits: ScanLimits,
-) -> Result<(Vec<(TreeKey, PartitionKey)>, Option<LogicalScanCursor>)> {
+) -> Result<(Vec<(TreeId, PartitionKey)>, Option<LogicalScanCursor>)> {
     let page = txn.scan(range, cursor, limits).await?;
     let (items, next_cursor) = page.into_parts();
     let mut hints = Vec::with_capacity(items.len());
@@ -186,12 +186,12 @@ pub(crate) async fn scan_range_page<T: ReadOps>(
             (
                 LogicalKey::MaintenanceHint {
                     index,
-                    tree_key,
+                    tree_id,
                     partition,
                 },
                 PersistentValue::MaintenanceHint,
             ) if *index == manifest.logical_index_id() => {
-                hints.push((tree_key.clone(), *partition));
+                hints.push((*tree_id, *partition));
             }
             _ => return Err(Error::new(ErrorKind::Corruption)),
         }
@@ -206,20 +206,14 @@ pub(crate) async fn scan_range_page<T: ReadOps>(
 pub(crate) async fn partition_hinted<T: ReadOps>(
     txn: &mut ReadLogicalTxn<'_, T>,
     manifest: &IndexManifest,
-    hinted: Vec<(TreeKey, PartitionKey)>,
+    hinted: Vec<(TreeId, PartitionKey)>,
 ) -> Result<HintedPartitions> {
     let mut partitioned = HintedPartitions::default();
     if hinted.is_empty() {
         return Ok(partitioned);
     }
-    let views = topology::read_views(
-        txn,
-        manifest.logical_index_id(),
-        hinted
-            .iter()
-            .map(|(tree_key, partition)| (tree_key, *partition)),
-    )
-    .await?;
+    let views =
+        topology::read_views(txn, manifest.logical_index_id(), hinted.iter().copied()).await?;
     for (hint, view) in hinted.into_iter().zip(views) {
         if let Some(view) = view
             && is_actionable(manifest.config(), view)
@@ -236,9 +230,9 @@ pub(crate) async fn partition_hinted<T: ReadOps>(
 #[derive(Debug, Default)]
 pub(crate) struct HintedPartitions {
     /// Partitions whose snapshot view is actionable, paired with that view.
-    pub(crate) actionable: Vec<(TreeKey, PartitionKey, PartitionHeader)>,
+    pub(crate) actionable: Vec<(TreeId, PartitionKey, PartitionHeader)>,
     /// Absent or non-actionable partitions, candidates for hint cleanup.
-    pub(crate) stale: Vec<(TreeKey, PartitionKey)>,
+    pub(crate) stale: Vec<(TreeId, PartitionKey)>,
 }
 
 /// Deletes the hints of every candidate whose exact view in `txn` is absent
@@ -249,28 +243,21 @@ pub(crate) struct HintedPartitions {
 /// actionable (and re-marked its hint). Returns whether a delete was staged.
 pub(crate) async fn delete_stale_batch<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
-    candidates: &[(TreeKey, PartitionKey)],
+    candidates: &[(TreeId, PartitionKey)],
 ) -> Result<bool> {
     let manifest = txn.require_manifest()?;
     let index = manifest.logical_index_id();
     let keys: Vec<LogicalKey> = candidates
         .iter()
-        .flat_map(|(tree_key, partition)| topology::header_keys(index, tree_key, *partition))
+        .flat_map(|&(tree_id, partition)| topology::header_keys(index, tree_id, partition))
         .collect();
     txn.protect(&keys)?;
-    let views = topology::read_views(
-        txn,
-        index,
-        candidates
-            .iter()
-            .map(|(tree_key, partition)| (tree_key, *partition)),
-    )
-    .await?;
+    let views = topology::read_views(txn, index, candidates.iter().copied()).await?;
     let mut mutations = txn.mutations();
     let mut staged = false;
-    for ((tree_key, partition), view) in candidates.iter().zip(views) {
+    for (&(tree_id, partition), view) in candidates.iter().zip(views) {
         if !view.is_some_and(|view| is_actionable(manifest.config(), view)) {
-            stage_delete(&mut mutations, index, tree_key, *partition)?;
+            stage_delete(&mut mutations, index, tree_id, partition)?;
             staged = true;
         }
     }

@@ -3,8 +3,8 @@
 Each Leaf Entry projects the record's non-Tree-Key filter fields alongside its
 Record ID and RaBitQ code so exact SQL three-valued filtering evaluates inside
 leaf scans without loading Vector Records. Tree Key fields are omitted from Leaf
-Entries because Tree Key values are already encoded in the enclosing key and
-folded away per tree before leaf traversal.
+Entries because Tree Key values are owned by the enclosing tree's
+`TreeManifest` and folded away per tree before leaf traversal.
 
 Per-leaf synopses (`MinMax` and Bloom) are intentionally omitted:
 

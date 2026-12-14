@@ -42,7 +42,7 @@ are the single source of truth for current contracts and constants.
 | 0010 | [Cache decoded search bodies with snapshot validation](adr/0010-snapshot-validated-partition-cache.md) |
 | 0011 | [Expose bounded approximate search](adr/0011-bounded-deterministic-approximate-search.md) |
 | 0012 | [Retry whole mutations without record revisions](adr/0012-retry-whole-mutations-without-record-revisions.md) |
-| 0013 | [Allocate stable partition identities from an index-wide allocator](adr/0013-stable-partition-identity.md) |
+| 0013 | [Allocate stable Tree IDs and Partition Keys from one index-wide allocator](adr/0013-stable-partition-identity.md) |
 | 0014 | [Atomic leaf splits with expose-then-drain fallback](adr/0014-expose-then-drain-splits.md) |
 | 0015 | [Grow an incremental binary K-means tree from an empty root](adr/0015-incremental-binary-kmeans-tree.md) |
 | 0016 | [Store partition authority and entries as independent KV values](adr/0016-fine-grained-partition-storage.md) |

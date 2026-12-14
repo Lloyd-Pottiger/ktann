@@ -3,7 +3,7 @@
 use bytes::Bytes;
 use ktann::api::{
     DataType, ErrorKind, FieldId, FieldSchema, IndexConfig, IndexName, LogicalIndexId, Metric,
-    PartitionKey, Value,
+    PartitionKey, TreeId, Value,
 };
 use ktann::storage::backend::{AdmissionBudget, Backend, HardLimits, ScanLimits, WriteTxn};
 use ktann::storage::keys::{self, LogicalKey, TreeKey};
@@ -24,6 +24,10 @@ fn id(value: u64) -> LogicalIndexId {
 
 fn pk(value: u64) -> PartitionKey {
     PartitionKey::new(value).expect("test Partition Key is nonzero")
+}
+
+fn tid(value: u64) -> TreeId {
+    TreeId::new(value).expect("test Tree ID is nonzero")
 }
 
 fn manifest() -> IndexManifest {
@@ -166,7 +170,7 @@ async fn partition_scans_decode_mixed_families_and_page_without_read_ahead() {
             .put(
                 LogicalKey::LeafEntry {
                     index: id(7),
-                    tree_key: tree_key.clone(),
+                    tree_id: tid(1),
                     partition,
                     id: Bytes::copy_from_slice(record_id),
                 },
@@ -179,7 +183,7 @@ async fn partition_scans_decode_mixed_families_and_page_without_read_ahead() {
     }
     for (entry_key, value) in crate::support::builders::header_entries(
         id(7),
-        &tree_key,
+        tid(1),
         partition,
         PartitionHeader::new(1, 2, 9, None, PartitionTransition::Ready).expect("valid header"),
     ) {
@@ -191,7 +195,7 @@ async fn partition_scans_decode_mixed_families_and_page_without_read_ahead() {
                 index: id(7),
                 tree_key: tree_key.clone(),
             },
-            PersistentValue::TreeManifest(TreeManifest::new(pk(1))),
+            PersistentValue::TreeManifest(TreeManifest::new(tid(1), pk(1))),
         )
         .expect("queue Tree Manifest");
 
@@ -201,7 +205,7 @@ async fn partition_scans_decode_mixed_families_and_page_without_read_ahead() {
     let raw = backend.begin_read().await.expect("begin read");
     let mut txn = ReadLogicalTxn::for_index(raw, &manifest);
     let range =
-        LogicalRange::partition(&manifest, &tree_key, partition).expect("valid partition range");
+        LogicalRange::partition(&manifest, tid(1), partition).expect("valid partition range");
     let mut cursor = None;
     let mut kinds = Vec::new();
     loop {
@@ -231,8 +235,8 @@ async fn partition_scans_decode_mixed_families_and_page_without_read_ahead() {
         ]
     );
 
-    let leaf_range = LogicalRange::leaf_entries(&manifest, &tree_key, partition)
-        .expect("valid Leaf Entry range");
+    let leaf_range =
+        LogicalRange::leaf_entries(&manifest, tid(1), partition).expect("valid Leaf Entry range");
     let page = txn
         .scan(
             &leaf_range,
@@ -257,7 +261,6 @@ async fn partition_scans_decode_mixed_families_and_page_without_read_ahead() {
 async fn batched_typed_scans_paginate_each_leg_independently() {
     let backend = MemoryBackend::new();
     let manifest = manifest();
-    let tree_key = tree_key();
     let mut txn = index_write_txn(&backend, &manifest).await;
     let mut mutations = txn.mutations();
     for (partition, record_ids) in [(pk(1), ["a", "b", "c"]), (pk(2), ["x", "y", "z"])] {
@@ -266,7 +269,7 @@ async fn batched_typed_scans_paginate_each_leg_independently() {
                 .put(
                     LogicalKey::LeafEntry {
                         index: id(7),
-                        tree_key: tree_key.clone(),
+                        tree_id: tid(1),
                         partition,
                         id: Bytes::copy_from_slice(record_id.as_bytes()),
                     },
@@ -281,8 +284,8 @@ async fn batched_typed_scans_paginate_each_leg_independently() {
     txn.apply(mutations).await.expect("apply mutations");
     txn.commit().await.expect("commit");
 
-    let range_a = LogicalRange::leaf_entries(&manifest, &tree_key, pk(1)).expect("range a");
-    let range_b = LogicalRange::leaf_entries(&manifest, &tree_key, pk(2)).expect("range b");
+    let range_a = LogicalRange::leaf_entries(&manifest, tid(1), pk(1)).expect("range a");
+    let range_b = LogicalRange::leaf_entries(&manifest, tid(1), pk(2)).expect("range b");
     let raw = backend.begin_read().await.expect("begin read");
     let mut txn = ReadLogicalTxn::for_index(raw, &manifest);
     let limits = ScanLimits {
@@ -500,8 +503,9 @@ fn tree_local_inputs_must_match_the_bound_tree_key_schema() {
     )
     .expect("valid Tree Key under another schema");
 
-    let error = LogicalRange::partition(&manifest, &wrong_tree_key, pk(1))
-        .expect_err("range must reject a foreign Tree Key schema");
+    let zero_manifest = self::manifest();
+    let error = LogicalRange::partition(&zero_manifest, tid(2), pk(1))
+        .expect_err("zero-Tree-Key range must reject non-initial TreeId");
     assert_eq!(error.kind(), ErrorKind::InvalidArgument);
 
     let mut builder = MutationBuilder::for_index(
@@ -517,10 +521,9 @@ fn tree_local_inputs_must_match_the_bound_tree_key_schema() {
         },
     );
     let error = builder
-        .delete(LogicalKey::Header {
+        .delete(LogicalKey::TreeManifest {
             index: id(7),
             tree_key: wrong_tree_key,
-            partition: pk(1),
         })
         .expect_err("typed key must reject a foreign Tree Key schema");
     assert_eq!(error.kind(), ErrorKind::InvalidArgument);
