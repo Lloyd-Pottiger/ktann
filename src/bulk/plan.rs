@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BinaryHeap};
 use bytes::Bytes;
 use xxhash_rust::xxh3::{xxh3_64, xxh3_128_with_seed};
 
-use crate::api::{Error, ErrorKind, Record, Result};
+use crate::api::{Error, ErrorKind, IndexConfig, Record, Result};
 use crate::search::numeric::{VectorKernel, add_to_centroid_sum, compare_finite};
 use crate::storage::keys::TreeKey;
 use crate::storage::values::{IndexManifest, source};
@@ -110,6 +110,29 @@ fn id_bucket_target(total_items: u64, mean_id_bytes: u64, memory_bytes: usize) -
     by_rows.max(u64::try_from(by_memory).unwrap_or(u64::MAX))
 }
 
+/// Coarse Shard row target for a heavy tree of about `est_rows` rows above the 3-level row
+/// threshold, starting from the memory-bounded `base_rows`.
+///
+/// Each such shard emits one shard-local level-2 node while its leaves fit `max_internal`, so
+/// the tree has three levels only while its shard count fits under one root. Shards grow
+/// (up to `mem_cap_rows`) until at most `3/4 * max_internal` remain, leaving root headroom
+/// for sampling error and skewed shards that split into two level-2 nodes. Trees too large
+/// for three levels even with one full level-2 node per shard keep `base_rows`, since larger
+/// shards would only cost memory and parallelism without removing a level.
+fn three_level_shard_rows(
+    est_rows: u64,
+    base_rows: usize,
+    mem_cap_rows: usize,
+    config: &IndexConfig,
+) -> usize {
+    let root_children = (u64::from(config.max_internal_partition_entries()) * 3 / 4).max(1);
+    let fit = est_rows.div_ceil(root_children);
+    if fit > super::stage::three_level_row_threshold(config) {
+        return base_rows;
+    }
+    base_rows.max(usize::try_from(fit).map_or(mem_cap_rows, |fit| fit.min(mem_cap_rows)))
+}
+
 #[derive(Eq, PartialEq, Ord, PartialOrd)]
 struct SampleKey(u128, Bytes, usize);
 
@@ -173,10 +196,11 @@ impl ShardPlan {
         // Three-level heavy trees emit shard-local level-2 nodes in Wave 0, so each shard
         // needs at least `l2_floor` rows (`>= min_internal` leaves) and targets `4 * l2_floor`
         // for healthy L2 fanout without exceeding working memory.
+        let mem_3l_cap = mem_shard_rows.max(l2_floor);
         let heavy_3l_target = l2_floor
             .saturating_mul(4)
             .max(target_shard_rows)
-            .min(mem_shard_rows.max(l2_floor))
+            .min(mem_3l_cap)
             .max(scale_floor);
 
         // Sample `128` rows per desired coarse center, bounded only by working memory: fewer
@@ -292,7 +316,7 @@ impl ShardPlan {
             let est_rows =
                 ((tree_samples.len() as u128 * total_items as u128) / sample_len as u128) as u64;
             let tree_target = if est_rows > three_level_threshold {
-                heavy_3l_target
+                three_level_shard_rows(est_rows, heavy_3l_target, mem_3l_cap, config)
             } else {
                 target_shard_rows
             };
@@ -1592,6 +1616,59 @@ fn allocate_shard_budgets<T>(
 mod tests {
     use super::*;
     use crate::api::{DataType, Metric, Value};
+
+    /// Plan math at `10^8..10^10` rows with the default `64..512` leaves and
+    /// `64..4,096` internal capacities at `768` dimensions: a 3-level-capable heavy tree
+    /// gets at most `3/4 * max_internal` shards (one shard-local level-2 node each) once
+    /// memory allows, instead of `4 * min_internal * max_leaf = 131,072`-row shards whose
+    /// `> max_internal` level-2 nodes force a fourth level.
+    #[test]
+    fn three_level_shard_rows_keep_level2_nodes_under_one_root() {
+        let config = IndexConfig::new(768, Metric::Cosine).unwrap();
+        let max_internal = u64::from(config.max_internal_partition_entries());
+        let threshold = super::super::stage::three_level_row_threshold(&config);
+        let row_bytes = 768 * 4 + 128;
+        let mem_cap = |memory: usize| memory / 4 / row_bytes;
+        let base = 131_072_usize;
+        let shards = |rows: u64, target: usize| rows.div_ceil(target as u64);
+
+        // 1B rows: the old target yields 7,630 level-2 nodes (> 4,096, so 4 levels).
+        let n = 1_000_000_000_u64;
+        assert!(shards(n, base) > max_internal);
+        let target = three_level_shard_rows(n, base, mem_cap(8 << 30), &config);
+        assert_eq!(target, 325_521);
+        assert!(target as u64 <= threshold);
+        assert!(shards(n, target) <= max_internal * 3 / 4);
+
+        // Up to ~3.2B rows still fit three levels.
+        let n = 3_000_000_000_u64;
+        let target = three_level_shard_rows(n, base, usize::MAX, &config);
+        assert!(target as u64 <= threshold);
+        assert!(shards(n, target) <= max_internal * 3 / 4);
+
+        // Too little memory keeps the memory-bounded target (a 4-level tree).
+        let small = mem_cap(512 << 20);
+        assert_eq!(
+            three_level_shard_rows(1_000_000_000, small, small, &config),
+            small
+        );
+        // Partial growth stays within memory.
+        let mid = mem_cap(2 << 30);
+        assert_eq!(
+            three_level_shard_rows(1_000_000_000, base, mid, &config),
+            mid
+        );
+
+        // 10B rows need four levels regardless; small trees already fit.
+        assert_eq!(
+            three_level_shard_rows(10_000_000_000, 152_588, usize::MAX, &config),
+            152_588
+        );
+        assert_eq!(
+            three_level_shard_rows(10_000_000, base, usize::MAX, &config),
+            base
+        );
+    }
 
     fn test_manifest(dim: usize, metric: Metric, seed: u8) -> IndexManifest {
         IndexManifest::new(

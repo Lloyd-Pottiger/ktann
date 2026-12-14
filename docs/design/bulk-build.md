@@ -78,7 +78,14 @@ that holds the full sample.
 - **Coarse Shards** (`<= 65,536`, targeting `16,384` rows/shard for light pools
   and 2-level heavy trees, or `max(4 * min_internal * max_leaf, target_shard_rows)`
   capped by `memory_bytes` for heavy trees above the 3-level row threshold
-  `max_internal * max(max_leaf / 2, min_leaf)`):
+  `T3 = max_internal * max(max_leaf / 2, min_leaf)`). Each shard of such a tree
+  emits one shard-local level-2 node, so when the tree's estimated rows `n` fit
+  three levels (`ceil(n / (3/4 * max_internal)) <= T3`), its shards grow to
+  `ceil(n / (3/4 * max_internal))` rows (still capped by `memory_bytes`) so that
+  its level-2 nodes fit under one root: with default capacities, `10^9` rows
+  build 3 levels with `>= ~4 GiB` worker memory instead of 4 levels from
+  `131,072`-row shards, while trees above `~3.2 x 10^9` rows need 4 levels
+  regardless:
   - *Heavy Tree Keys* split across `k >= 2` coarse centers in serving routing
     space under [`VectorKernel::clustering_metric`](../../src/search/numeric.rs)
     using deterministic uniform without-replacement seeding (`xxh3_64` hash
