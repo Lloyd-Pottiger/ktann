@@ -384,8 +384,7 @@ among the rank `M = min(max(16, k + ceil(k / 4)), 65_536)` nearest:
   cache miss reads, in one Record-ID-ordered batch, every remaining miss whose
   bound the current `k`-th ranking does not already exclude (that ranking only
   shrinks, so no other miss can be evaluated), so stopping never adds a round
-  trip. `exact_rerank_candidates` counts the
-  evaluated candidates.
+  trip. `exact_rerank_candidates` counts the evaluated candidates.
 - **Provenance & exact reranking (`exact_rerank_validated`)**: Certified
   `LeafCandidate`s retain only Record ID, optimistic bound, and their leaf's
   `(tree_index, partition_key, cache_epoch)` provenance (`LeafRef`), never

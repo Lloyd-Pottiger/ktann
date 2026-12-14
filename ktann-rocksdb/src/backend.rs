@@ -4,9 +4,11 @@
 //! prefix `00 "ktann-rocksdb" <len: u8> <namespace> <logical-key>` on plain
 //! [`rocksdb::DB`]. Both [`RocksDbReadTxn`] and [`RocksDbWriteTxn`] capture an
 //! immutable native snapshot directly without pinning a worker thread or
-//! blocking permit across `.await` points. Point reads first run inline as
-//! per-key memory-only `ReadTier::BlockCache` reads (batched `MultiGet` does
-//! not honor that tier); only keys that need storage IO, scans, and group
+//! blocking permit across `.await` points. Point reads of at most 256 keys
+//! (including the point half of a `batch_get_and_scan` that reads points
+//! separately from scans) first run inline as per-key memory-only
+//! `ReadTier::BlockCache` reads up to the first miss (batched `MultiGet` does
+//! not honor that tier); the remaining keys, larger batches, scans, and group
 //! commits acquire a [`BlockingPermit`] across one short synchronous native
 //! call.
 //!
@@ -1989,18 +1991,27 @@ mod tests {
         .expect("add counter again");
         seed.commit().await.expect("commit resident");
 
+        // Two memtable-resident keys form the inline prefix; the first flushed
+        // key ends the probe, so the absent key and a duplicate of the flushed
+        // key are read by the fallback.
         let keys = || {
-            ["flushed", "resident", "absent", "flushed", "counter"]
+            ["resident", "counter", "flushed", "absent", "flushed"]
                 .map(|key| Bytes::from_static(key.as_bytes()))
                 .to_vec()
         };
         let expected = vec![
-            Some(Bytes::from_static(b"f")),
             Some(Bytes::from_static(b"r")),
+            Some(Bytes::copy_from_slice(&12_u64.to_le_bytes())),
+            Some(Bytes::from_static(b"f")),
             None,
             Some(Bytes::from_static(b"f")),
-            Some(Bytes::copy_from_slice(&12_u64.to_le_bytes())),
         ];
+        let prefix = PhysicalPrefix::new(&BackendNamespace::new("tiered").expect("namespace"));
+        let cf = default_column_family(&db).expect("default column family");
+        let resident = batch_get_resident(&db.snapshot(), (&*db, cf), &prefix, &keys())
+            .expect("probe")
+            .len();
+        assert_eq!(resident, 2, "the probe serves the resident prefix only");
         let mut reader = backend.begin_read().await.expect("begin read");
         assert_eq!(reader.batch_get(keys()).await.expect("batch"), expected);
         for (key, value) in keys().into_iter().zip(&expected) {
@@ -2016,7 +2027,7 @@ mod tests {
             .await
             .expect("stage");
         let mut overlaid = expected.clone();
-        overlaid[2] = Some(Bytes::from_static(b"a"));
+        overlaid[3] = Some(Bytes::from_static(b"a"));
         assert_eq!(
             writer.batch_get(keys()).await.expect("overlay batch"),
             overlaid
@@ -2026,7 +2037,7 @@ mod tests {
                 .get(Bytes::from_static(b"flushed"))
                 .await
                 .expect("overlay get"),
-            expected[0]
+            expected[2]
         );
     }
 
