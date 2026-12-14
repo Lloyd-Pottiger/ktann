@@ -212,7 +212,7 @@ impl UnitReceipt {
             self.partition_digest,
             self.child_digest,
         ] {
-            w.raw(&digest.raw().to_be_bytes());
+            w.raw(&digest.to_be_bytes());
         }
         Ok(finish_frame(w))
     }
@@ -259,7 +259,7 @@ impl UnitReceipt {
         }
         let mut digests = [MultisetDigest::ZERO; 4];
         for digest in &mut digests {
-            *digest = MultisetDigest::from_raw(u128::from_be_bytes(r.array()?));
+            *digest = MultisetDigest::from_be_bytes(r.array()?);
         }
         r.finish()?;
         if !partitions.is_sorted_by(|a, b| a < b) || !tree_manifests.is_sorted_by(|a, b| a.0 < b.0)
