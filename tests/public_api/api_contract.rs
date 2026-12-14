@@ -278,7 +278,7 @@ fn search_rejects_invalid_k_dimension_and_budgets() -> ktann::api::Result<()> {
 #[test]
 fn runtime_and_verify_limits_fail_closed() {
     assert_eq!(RuntimeConfig::default().write_beam_size(), 4);
-    assert_eq!(RuntimeConfig::default().default_leaf_beam_size(), 192);
+    assert_eq!(RuntimeConfig::default().default_leaf_beam_size(), 196);
     assert_invalid(RuntimeConfig::default().with_default_leaf_beam_size(0));
     assert_invalid(RuntimeConfig::default().with_default_leaf_beam_size(16_385));
     assert_eq!(

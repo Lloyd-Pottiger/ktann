@@ -248,7 +248,7 @@ End-to-end search critical path (`src/runtime/search.rs` -> `src/search/plan.rs`
      level is promoted next. Level 1 uses `leaf_beam`; level 2 uses
      `min(max(1, leaf_beam / 2), max(isqrt(3 * leaf_beam / 2), ceil(leaf_beam / max(2, max_internal / 32))))`;
      levels `>= 3` halve from level 2 (`max(1, l2_beam >> (level - 2))`).
-   - **Filtered (`EffectiveLeaves`)**: `leaf_beam` (default `192`) targets
+   - **Filtered (`EffectiveLeaves`)**: `leaf_beam` (default `196`) targets
      `leaf_beam * CREDIT_SCALE` (`CREDIT_SCALE = 1_024`) fixed-point
      effective-leaf credit **for the whole search** (before rough candidate
      pruning), earned only by beam-selected (non-root) leaves so tiny
