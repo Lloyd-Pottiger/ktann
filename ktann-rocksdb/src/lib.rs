@@ -10,9 +10,10 @@
 //! [`open_database`], then passes it (or an `Arc<rocksdb::DB>`) to
 //! [`RocksDbBackend::new`] with a [`BackendNamespace`]. Both [`RocksDbReadTxn`]
 //! and [`RocksDbWriteTxn`] own immutable native snapshots directly without
-//! pinning a worker thread or blocking permit across `.await`; each synchronous
-//! native read or group commit acquires one short-lived permit bounded by
-//! [`RocksDbConfig::blocking_resource_limit`]. Call `Runtime::shutdown` (or
+//! pinning a worker thread or blocking permit across `.await`. Point reads
+//! served from the memtable or block cache run inline; each native call that
+//! may block on storage (point-read fallbacks, scans, WAL syncs, group commits) acquires
+//! one short-lived permit bounded by [`RocksDbConfig::blocking_resource_limit`]. Call `Runtime::shutdown` (or
 //! [`RocksDbBackend::shutdown`] when driving the adapter directly) to await
 //! in-flight native calls before reopening or destroying the database.
 //!

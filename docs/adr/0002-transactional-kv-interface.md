@@ -37,9 +37,11 @@ through an async leader-follower group commit via
 `DB::write_opt(WriteBatch, write_options)`. Because that single leader is the
 only writer of its namespace, it folds commutative adds into plain puts instead
 of storing merge operands, which would add read amplification on hot counters.
-Synchronous FFI calls acquire a short-lived blocking permit only around each native call (`block_in_place` on
-multi-thread Tokio runtimes, inline on `current_thread`) without pinning a
-permit or OS thread across `.await`. FoundationDB, RocksDB, and Memory all
+Synchronous FFI calls that may block on storage acquire a short-lived blocking
+permit only around each native call (`block_in_place` on multi-thread Tokio
+runtimes, inline on `current_thread`) without pinning a permit or OS thread
+across `.await`; point reads served from the memtable or block cache run inline
+without one. FoundationDB, RocksDB, and Memory all
 implement transactional `clear_range` natively, so partition retirement and full
 index drop execute as atomic range clears across every backend without optional
 capability flags or point-delete fallbacks.
