@@ -18,11 +18,15 @@ use super::artifact::{KIND_GRANT, KIND_RECEIPT, decode_frame, finish_frame, fram
 use super::sharded::ScratchCursor;
 use crate::storage::digest::MultisetDigest;
 
-/// Fence for one claimed epoch, shipped by a driver to the workers that run its units.
+/// Fence for one claimed epoch and phase, shipped by a driver to the workers that run its
+/// units.
+///
+/// `binding` is the Build Plan digest for Wave 0 `IngestBucket` units or the Shard Map digest
+/// for every later unit (valid once the map is bound).
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub struct WriterGrant {
     pub(crate) epoch: u64,
-    pub(crate) shard_map: [u8; 32],
+    pub(crate) binding: [u8; 32],
 }
 
 impl WriterGrant {
@@ -32,10 +36,10 @@ impl WriterGrant {
         self.epoch
     }
 
-    /// Digest of the Shard Map the epoch is bound to.
+    /// Digest of the Build Plan (Wave 0) or Shard Map (later waves) the grant is bound to.
     #[must_use]
-    pub const fn shard_map(&self) -> [u8; 32] {
-        self.shard_map
+    pub const fn binding(&self) -> [u8; 32] {
+        self.binding
     }
 
     /// Canonical encoding.
@@ -43,7 +47,7 @@ impl WriterGrant {
     pub fn to_bytes(&self) -> Bytes {
         let mut w = frame_writer(KIND_GRANT);
         w.u64(self.epoch);
-        w.raw(&self.shard_map);
+        w.raw(&self.binding);
         finish_frame(w)
     }
 
@@ -59,7 +63,7 @@ impl WriterGrant {
         let mut r = ScratchCursor::new(body);
         let grant = Self {
             epoch: r.u64()?,
-            shard_map: r.array()?,
+            binding: r.array()?,
         };
         r.finish()?;
         if grant.epoch == 0 {
@@ -97,11 +101,11 @@ pub(crate) struct PartitionSpan {
 pub struct UnitReceipt {
     /// Claimed epoch the unit wrote under.
     pub(crate) epoch: u64,
-    /// Digest of the Shard Map bound to the epoch.
-    pub(crate) shard_map: [u8; 32],
+    /// Digest of the grant's binding: the Build Plan (`IngestBucket`) or Shard Map.
+    pub(crate) binding: [u8; 32],
     /// Unit ID within the Shard Map.
     pub(crate) unit: u32,
-    /// Closed `[first, last]` interval of Record IDs written (Records units only).
+    /// Closed `[first, last]` interval of Record IDs written (`IngestBucket` only).
     pub(crate) record_ids: Option<(Bytes, Bytes)>,
     /// Vector Records written.
     pub(crate) records: u64,
@@ -113,9 +117,10 @@ pub struct UnitReceipt {
     pub(crate) partitions: Vec<PartitionSpan>,
     /// `(Tree Key, TreeId, root)` of every Tree Manifest written, sorted by Tree Key.
     pub(crate) tree_manifests: Vec<(Bytes, TreeId, PartitionKey)>,
-    /// Sum of `RecordLocation` membership digests `(tree key, tree id, leaf key, id, fields)`.
-    pub(crate) location_digest: MultisetDigest,
-    /// Sum of `LeafEntry` membership digests `(tree key, tree id, leaf key, id, fields)`.
+    /// Sum of `VectorRecord` membership `(tree key, id, fields)` and `RecordLocation`
+    /// `(tree id, leaf key, id)` digests.
+    pub(crate) record_digest: MultisetDigest,
+    /// Sum of both digests of every `LeafEntry`.
     pub(crate) entry_digest: MultisetDigest,
     /// Sum of non-root partition centroid digests `(tree id, key, centroid)`.
     pub(crate) partition_digest: MultisetDigest,
@@ -144,10 +149,10 @@ impl UnitReceipt {
         self.epoch
     }
 
-    /// Digest of the Shard Map bound to the epoch.
+    /// Digest of the Build Plan (`IngestBucket`) or Shard Map (later units) bound by the grant.
     #[must_use]
-    pub const fn shard_map(&self) -> [u8; 32] {
-        self.shard_map
+    pub const fn binding(&self) -> [u8; 32] {
+        self.binding
     }
 
     /// Unit ID within the Shard Map.
@@ -181,7 +186,7 @@ impl UnitReceipt {
     pub fn to_bytes(&self) -> Result<Bytes> {
         let mut w = frame_writer(KIND_RECEIPT);
         w.u64(self.epoch);
-        w.raw(&self.shard_map);
+        w.raw(&self.binding);
         w.u32(self.unit);
         match &self.record_ids {
             None => w.u8(0),
@@ -207,7 +212,7 @@ impl UnitReceipt {
             w.u64(root.get());
         }
         for digest in [
-            self.location_digest,
+            self.record_digest,
             self.entry_digest,
             self.partition_digest,
             self.child_digest,
@@ -228,7 +233,7 @@ impl UnitReceipt {
         }
         let mut r = ScratchCursor::new(body);
         let epoch = r.u64()?;
-        let shard_map = r.array()?;
+        let binding = r.array()?;
         let unit = r.u32()?;
         let record_ids = match r.u8()? {
             0 => None,
@@ -266,15 +271,10 @@ impl UnitReceipt {
         {
             return Err(corrupt());
         }
-        let [
-            location_digest,
-            entry_digest,
-            partition_digest,
-            child_digest,
-        ] = digests;
+        let [record_digest, entry_digest, partition_digest, child_digest] = digests;
         Ok(Self {
             epoch,
-            shard_map,
+            binding,
             unit,
             record_ids,
             records,
@@ -282,7 +282,7 @@ impl UnitReceipt {
             kvs,
             partitions,
             tree_manifests,
-            location_digest,
+            record_digest,
             entry_digest,
             partition_digest,
             child_digest,
@@ -317,6 +317,9 @@ impl Default for ReceiptTotals {
 #[derive(Clone, Copy)]
 pub(crate) struct ReceiptBinding {
     pub epoch: u64,
+    /// Build Plan digest bound by Wave 0 (`IngestBucket`) receipts.
+    pub plan: [u8; 32],
+    /// Shard Map digest bound by every later receipt.
     pub shard_map: [u8; 32],
     pub units: u32,
     /// Input record count.
@@ -335,10 +338,9 @@ pub(crate) fn verify_receipts(
     binding: ReceiptBinding,
     mut receipts: Vec<UnitReceipt>,
 ) -> Result<ReceiptTotals> {
-    if receipts
-        .iter()
-        .any(|r| r.epoch != binding.epoch || r.shard_map != binding.shard_map)
-    {
+    if receipts.iter().any(|r| {
+        r.epoch != binding.epoch || (r.binding != binding.plan && r.binding != binding.shard_map)
+    }) {
         return Err(Error::invalid_argument());
     }
     receipts.sort_by_key(|r| r.unit);
@@ -353,8 +355,10 @@ pub(crate) fn verify_receipts(
             _ => unique.push(receipt),
         }
     }
+    // Plan-bound `IngestBucket` units precede every Shard-Map-bound unit.
     if unique.len() != binding.units as usize
         || unique.iter().enumerate().any(|(i, r)| r.unit as usize != i)
+        || !unique.is_sorted_by_key(|r| r.binding != binding.plan)
     {
         return Err(Error::invalid_argument());
     }
@@ -438,7 +442,7 @@ pub(crate) fn verify_receipts(
 
     // Conservation: exact leaf membership and tree closure.
     let sum = |f: fn(&UnitReceipt) -> MultisetDigest| unique.iter().map(f).sum::<MultisetDigest>();
-    if sum(|r| r.location_digest) != sum(|r| r.entry_digest)
+    if sum(|r| r.record_digest) != sum(|r| r.entry_digest)
         || sum(|r| r.partition_digest) != sum(|r| r.child_digest)
     {
         return Err(corrupt());
@@ -470,18 +474,13 @@ mod tests {
     use crate::bulk::digest::membership_digest;
 
     fn digest(seed: u8) -> MultisetDigest {
-        membership_digest(
-            TreeId::INITIAL,
-            PartitionKey::INITIAL_ROOT,
-            &[seed],
-            &[seed],
-        )
+        membership_digest(b"", &[seed], &[seed])
     }
 
     fn receipt(unit: u32) -> UnitReceipt {
         UnitReceipt {
             epoch: 3,
-            shard_map: [7; 32],
+            binding: if unit < 2 { [6; 32] } else { [7; 32] },
             unit,
             record_ids: None,
             records: 0,
@@ -489,7 +488,7 @@ mod tests {
             kvs: 1,
             partitions: Vec::new(),
             tree_manifests: Vec::new(),
-            location_digest: MultisetDigest::ZERO,
+            record_digest: MultisetDigest::ZERO,
             entry_digest: MultisetDigest::ZERO,
             partition_digest: MultisetDigest::ZERO,
             child_digest: MultisetDigest::ZERO,
@@ -504,16 +503,17 @@ mod tests {
         }
     }
 
-    /// Two Records units, one tree unit (`ROOT` + manifest), and one Leaves unit.
+    /// Two plan-bound `IngestBucket` units, one tree unit (`ROOT` + manifest), and one
+    /// leaves unit.
     fn valid() -> (ReceiptBinding, Vec<UnitReceipt>) {
         let mut rec_a = receipt(0);
         rec_a.record_ids = Some((Bytes::from_static(b"a"), Bytes::from_static(b"c")));
         rec_a.records = 2;
-        rec_a.location_digest = digest(1);
+        rec_a.record_digest = digest(1);
         let mut rec_b = receipt(1);
         rec_b.record_ids = Some((Bytes::from_static(b"d"), Bytes::from_static(b"d")));
         rec_b.records = 1;
-        rec_b.location_digest = digest(2);
+        rec_b.record_digest = digest(2);
         let mut tree = receipt(2);
         tree.partitions = vec![span(2, 1, 1)];
         tree.tree_manifests = vec![(
@@ -531,6 +531,7 @@ mod tests {
         leaves.partition_digest = digest(5);
         let binding = ReceiptBinding {
             epoch: 3,
+            plan: [6; 32],
             shard_map: [7; 32],
             units: 4,
             items: 3,
@@ -570,7 +571,9 @@ mod tests {
     fn binding_and_completeness_failures_are_invalid_argument() {
         let invalid = Some(ErrorKind::InvalidArgument);
         assert_eq!(kind_after(|r| find(r, 1).epoch = 2), invalid);
-        assert_eq!(kind_after(|r| find(r, 1).shard_map = [8; 32]), invalid);
+        assert_eq!(kind_after(|r| find(r, 1).binding = [8; 32]), invalid);
+        // A Shard-Map-bound unit may not precede a plan-bound one.
+        assert_eq!(kind_after(|r| find(r, 0).binding = [7; 32]), invalid);
         assert_eq!(kind_after(|r| r.retain(|x| x.unit != 2)), invalid);
         assert_eq!(
             kind_after(|r| {
@@ -642,7 +645,7 @@ mod tests {
         // Count and digest mismatches.
         assert_eq!(kind_after(|r| find(r, 3).leaf_entries = 2), corruption);
         assert_eq!(
-            kind_after(|r| find(r, 0).location_digest = digest(9)),
+            kind_after(|r| find(r, 0).record_digest = digest(9)),
             corruption
         );
         assert_eq!(
@@ -668,12 +671,12 @@ mod tests {
         );
         let grant = WriterGrant {
             epoch: 2,
-            shard_map: [6; 32],
+            binding: [6; 32],
         };
         assert_eq!(WriterGrant::from_bytes(&grant.to_bytes()).unwrap(), grant);
         let zero_epoch = WriterGrant {
             epoch: 0,
-            shard_map: [6; 32],
+            binding: [6; 32],
         };
         assert_eq!(
             WriterGrant::from_bytes(&zero_epoch.to_bytes())

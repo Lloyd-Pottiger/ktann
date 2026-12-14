@@ -23,13 +23,13 @@ pub(super) const SAMPLE_SEED: u64 = 0x6b74_616e_6e62_756c;
 const SHARD_PLAN_SAMPLES_PER_SHARD: usize = 128;
 const SUPER_SAMPLES_PER_CENTER: usize = 64;
 /// Cap on the row-targeted Record-ID bucket count; the memory floor of
-/// [`id_bucket_target`] may exceed it so one Records unit stays within `memory_bytes`.
+/// [`id_bucket_target`] may exceed it so one `IngestBucket` unit stays within `memory_bytes`.
 const MAX_ID_BUCKETS: u64 = 4_096;
 const TARGET_ID_BUCKET_ROWS: u64 = 16_384;
-/// Records-unit bytes per bucket entry beyond `4 x` its Record ID: the decoded
-/// `(id, frame)` reference and `(id, Tree Key, Partition Key)` location plus both input
-/// encodings, each of which holds one copy of the ID.
-pub(crate) const ID_BUCKET_ENTRY_OVERHEAD: u64 = 160;
+/// `IngestBucket` bytes per bucket entry beyond its routed row (`4 x dim` rotated vector plus
+/// row metadata) and `4 x` its Record ID: the sorted spill-frame reference and the encoded
+/// record batch, each of which holds one copy of the ID.
+const ID_BUCKET_ENTRY_OVERHEAD: u64 = 160;
 const DEFAULT_SHARD_TARGET_ROWS: u64 = 16_384;
 pub(crate) const MAX_TOTAL_SHARDS: usize = 65_536;
 const SUPER_INDEX_MIN_CENTERS: usize = 256;
@@ -98,13 +98,23 @@ pub(crate) struct ShardPlan {
 }
 
 /// Record-ID bucket count before the sample's distinct-ID limit: about `16,384` rows per
-/// bucket up to [`MAX_ID_BUCKETS`], raised so one bucket's Records-unit working set
-/// (estimated from the mean sampled ID length) fits `memory_bytes / 4` at any `N`.
-fn id_bucket_target(total_items: u64, mean_id_bytes: u64, memory_bytes: usize) -> u64 {
+/// bucket up to [`MAX_ID_BUCKETS`], raised so one `IngestBucket` unit's working set (its
+/// routed rows of `row_bytes` each plus ID copies, estimated from the sampled means) fits
+/// `memory_bytes / 4` at any `N`.
+fn id_bucket_target(
+    total_items: u64,
+    row_bytes: u64,
+    mean_id_bytes: u64,
+    memory_bytes: usize,
+) -> u64 {
     let by_rows = total_items
         .div_ceil(TARGET_ID_BUCKET_ROWS)
         .clamp(1, MAX_ID_BUCKETS);
-    let entry_bytes = u128::from(mean_id_bytes.saturating_mul(4) + ID_BUCKET_ENTRY_OVERHEAD);
+    let entry_bytes = u128::from(
+        row_bytes
+            .saturating_add(mean_id_bytes.saturating_mul(4))
+            .saturating_add(ID_BUCKET_ENTRY_OVERHEAD),
+    );
     let share = (memory_bytes as u128 / 4).max(1);
     let by_memory = (u128::from(total_items) * entry_bytes).div_ceil(share);
     by_rows.max(u64::try_from(by_memory).unwrap_or(u64::MAX))
@@ -293,8 +303,15 @@ impl ShardPlan {
         let sampled_mean_id_bytes = sample_id_bytes / sample_len as u64;
         let sampled_mean_meta_bytes = sample_meta_bytes / sample_len as u64;
         let sampled_mean_record_bytes = sample_record_bytes / sample_len as u64;
-        let desired_buckets =
-            id_bucket_target(total_items, sampled_mean_id_bytes, worker_memory_bytes);
+        let routed_row_bytes = (config.dimension() as u64)
+            .saturating_mul(4)
+            .saturating_add(sampled_mean_meta_bytes);
+        let desired_buckets = id_bucket_target(
+            total_items,
+            routed_row_bytes,
+            sampled_mean_id_bytes,
+            worker_memory_bytes,
+        );
         let mut unique_ids: Vec<&Bytes> = samples.iter().map(|(id, _, _)| id).collect();
         unique_ids.dedup();
         let bucket_count = desired_buckets.min(unique_ids.len().max(1) as u64) as usize;
@@ -1771,21 +1788,23 @@ mod tests {
         }
     }
 
-    /// Plan-only sizing: one Records unit's references and locations fit `memory_bytes / 4`
-    /// at `10^10` rows, while small inputs keep `~16,384`-row buckets.
+    /// Plan-only sizing: one `IngestBucket` unit's routed rows and ID copies fit
+    /// `memory_bytes / 4` at `10^10` rows, while small inputs keep `~16,384`-row buckets.
     #[test]
-    fn id_bucket_target_bounds_records_unit_memory() {
+    fn id_bucket_target_bounds_ingest_unit_memory() {
         let mib = 1_usize << 20;
-        assert_eq!(id_bucket_target(1_000_000, 16, 512 * mib), 62);
-        assert_eq!(id_bucket_target(10_000_000_000, 16, 64 * 1024 * mib), 4_096);
+        let row = 768 * 4 + 32;
+        assert_eq!(id_bucket_target(1_000_000, row, 16, 64 * 1024 * mib), 62);
+        assert_eq!(id_bucket_target(1_000_000, row, 16, 64 * mib), 199);
         for (n, id_bytes, memory) in [
             (10_000_000_000_u64, 16_u64, 512 * mib),
-            (10_000_000_000, 64, 2 * 1024 * mib),
+            (10_000_000_000, 64, 8 * 1024 * mib),
         ] {
-            let buckets = id_bucket_target(n, id_bytes, memory);
-            let entry = 4 * id_bytes + ID_BUCKET_ENTRY_OVERHEAD;
+            let buckets = id_bucket_target(n, row, id_bytes, memory);
+            let entry = row + 4 * id_bytes + ID_BUCKET_ENTRY_OVERHEAD;
             assert!(buckets > 4_096);
-            assert!(n.div_ceil(buckets) * entry <= (memory / 4) as u64);
+            // Within one row of rounding.
+            assert!((n.div_ceil(buckets) - 1) * entry <= (memory / 4) as u64);
         }
     }
 

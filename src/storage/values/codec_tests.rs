@@ -1023,6 +1023,7 @@ fn building_manifest_and_reserved_build_state_have_canonical_bytes() {
     expected.extend_from_slice(&[7_u8; 32]); // request_id
     expected.extend_from_slice(&42_u64.to_be_bytes()); // expected_items
     expected.extend_from_slice(&0_u64.to_be_bytes()); // epoch = 0 (reserved)
+    expected.extend_from_slice(&[0_u8; 32]); // plan = zero
     expected.extend_from_slice(&[0_u8; 32]); // shard_map = zero
     expected.extend_from_slice(&0_u32.to_be_bytes()); // units = 0
     assert_eq!(bytes.as_slice(), expected.as_slice());
@@ -1033,9 +1034,9 @@ fn building_manifest_and_reserved_build_state_have_canonical_bytes() {
     let mut trailing = bytes.to_vec();
     trailing.push(0);
     assert_corrupt(decode(codec, &key, &trailing));
-    // Reserved state (epoch = 0) keeps a zero Shard Map digest and unit count.
+    // Reserved state (epoch = 0) keeps zero plan and Shard Map digests and unit count.
     let plan_offset = 1 + 32 + 8 + 8;
-    for offset in [plan_offset, plan_offset + 32 + 3] {
+    for offset in [plan_offset, plan_offset + 32, plan_offset + 64 + 3] {
         let mut reserved_claimed = bytes.to_vec();
         reserved_claimed[offset] = 1;
         assert_corrupt(decode(codec, &key, &reserved_claimed));
@@ -1052,7 +1053,8 @@ fn claimed_build_state_golden_and_malformed_values() {
     let epoch_offset = s_golden.len();
     s_golden.extend_from_slice(&1_u64.to_be_bytes()); // epoch
     let plan_offset = s_golden.len();
-    s_golden.extend_from_slice(&[3_u8; 32]); // shard_map
+    s_golden.extend_from_slice(&[3_u8; 32]); // plan
+    s_golden.extend_from_slice(&[4_u8; 32]); // shard_map
     s_golden.extend_from_slice(&19_u32.to_be_bytes()); // units
     let svalue = codec.decode(&skey, Bytes::from(s_golden.clone())).unwrap();
     assert_eq!(codec.encode(&svalue).unwrap(), s_golden);

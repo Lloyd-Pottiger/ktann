@@ -399,14 +399,11 @@ async fn premature_publish_does_not_fail_an_in_progress_load() {
             load(&worker, worker_records, construction_options(), &opts).await
         });
         gate.wait().await;
-        // Before the claim commits nothing is claimed; afterwards the receipts are missing.
+        // Until Wave 0 ends and the Shard Map is bound (the claim and the first ingest
+        // commits here), publication reports the build busy.
         assert_eq!(
             job.publish(Vec::new()).await.unwrap_err().kind(),
-            if commit == 1 {
-                ErrorKind::BulkBuildBusy
-            } else {
-                ErrorKind::InvalidArgument
-            }
+            ErrorKind::BulkBuildBusy
         );
         assert_eq!(job.status().await.unwrap(), BulkBuildStatus::Building);
         gate.release.notify_one();

@@ -8,7 +8,7 @@
 use bytes::Bytes;
 
 use crate::api::{Error, ErrorKind, PartitionKey, Record, Result, TreeId, Value};
-use crate::bulk::digest::{edge_digest, membership_digest};
+use crate::bulk::digest::{edge_digest, location_digest, membership_digest};
 use crate::search::rabitq::ValidatedRaBitQ;
 use crate::storage::backend::HardLimits;
 use crate::storage::digest::MultisetDigest;
@@ -140,15 +140,14 @@ pub(crate) fn encode_tree_reverse(
 /// Pre-split serving record data for one Record-ID-sorted entry in [`encode_record_group`].
 pub(crate) struct RecordGroupEntry {
     pub id: Bytes,
-    pub tree_id: TreeId,
-    pub leaf: PartitionKey,
+    pub tree_key: TreeKey,
     pub fields_bytes: Bytes,
     pub record_bytes: Bytes,
     pub payload_bytes: Option<Bytes>,
 }
 
-/// Encodes one strictly ascending Record-ID batch into sorted `Record`, `Location`, and
-/// optional `OpaquePayload` KVs together with its `RecordLocation` membership digest.
+/// Encodes one strictly ascending Record-ID batch into sorted `Record` and optional
+/// `OpaquePayload` KVs together with its `VectorRecord` membership digest.
 pub(crate) fn encode_record_group(
     manifest: &IndexManifest,
     hard_limits: HardLimits,
@@ -156,10 +155,9 @@ pub(crate) fn encode_record_group(
     check: &(dyn Fn() -> Result<()> + Sync),
 ) -> Result<(Vec<(Bytes, Bytes)>, MultisetDigest)> {
     let index_id = manifest.logical_index_id();
-    let codec = ValueCodec::for_index(manifest);
-    let mut location_digest = MultisetDigest::ZERO;
+    let mut record_digest = MultisetDigest::ZERO;
     let mut acc = KvAccumulator {
-        kvs: Vec::with_capacity(entries.len() * 3),
+        kvs: Vec::with_capacity(entries.len() * 2),
     };
     let mut prev_id: Option<Bytes> = None;
 
@@ -172,21 +170,12 @@ pub(crate) fn encode_record_group(
         }
         prev_id = Some(entry.id.clone());
 
-        location_digest +=
-            membership_digest(entry.tree_id, entry.leaf, &entry.id, &entry.fields_bytes);
+        record_digest +=
+            membership_digest(entry.tree_key.as_bytes(), &entry.id, &entry.fields_bytes);
         acc.push_raw_checked(
             hard_limits,
             keys::record_key(index_id, &entry.id)?,
             entry.record_bytes,
-        )?;
-        acc.push_encoded(
-            codec,
-            hard_limits,
-            LogicalKey::Location {
-                index: index_id,
-                id: entry.id.clone(),
-            },
-            PersistentValue::RecordLocation(RecordLocation::new(entry.tree_id, entry.leaf)),
         )?;
         if let Some(pay_bytes) = entry.payload_bytes {
             acc.push_raw_checked(
@@ -197,7 +186,38 @@ pub(crate) fn encode_record_group(
         }
     }
     debug_assert!(acc.kvs.windows(2).all(|w| w[0].0 < w[1].0));
-    Ok((acc.kvs, location_digest))
+    Ok((acc.kvs, record_digest))
+}
+
+/// Encodes strictly ascending `(Record ID, Tree ID, leaf Partition Key)` triples into sorted
+/// `RecordLocation` KVs together with their location digest.
+pub(crate) fn encode_record_locations(
+    manifest: &IndexManifest,
+    hard_limits: HardLimits,
+    locations: &[(Bytes, TreeId, PartitionKey)],
+) -> Result<(Vec<(Bytes, Bytes)>, MultisetDigest)> {
+    let index_id = manifest.logical_index_id();
+    let codec = ValueCodec::for_index(manifest);
+    let mut digest = MultisetDigest::ZERO;
+    let mut acc = KvAccumulator {
+        kvs: Vec::with_capacity(locations.len()),
+    };
+    for (id, tree_id, leaf) in locations {
+        digest += location_digest(*tree_id, *leaf, id);
+        acc.push_encoded(
+            codec,
+            hard_limits,
+            LogicalKey::Location {
+                index: index_id,
+                id: id.clone(),
+            },
+            PersistentValue::RecordLocation(RecordLocation::new(*tree_id, *leaf)),
+        )?;
+    }
+    if !acc.kvs.windows(2).all(|w| w[0].0 < w[1].0) {
+        return Err(Error::new(ErrorKind::Corruption));
+    }
+    Ok((acc.kvs, digest))
 }
 
 /// Encoded leaf partitions for one shard together with exact counts and conservation digests.
@@ -240,13 +260,19 @@ impl<'a> LeafBatchEmitter<'a> {
         }
     }
 
-    /// Encodes one Leaf Partition (`Header`, `LeafCounter`, `LeafCenter`, and `LeafEntry` KVs).
+    /// Encodes one Leaf Partition (`Header`, `LeafCounter`, `LeafCenter`, and `LeafEntry` KVs)
+    /// of the tree `tree_key` / `tree_id`.
     ///
     /// Leaves must be pushed in strict ascending `(tree_id, partition)` order, and `entries`
-    /// must yield `(id, rotated_vector, raw_leaf_fields)` in ascending Record-ID order; a
-    /// repeated Record ID fails with `RecordAlreadyExists`.
+    /// must yield `(id, rotated_vector, raw_leaf_fields)` in strictly ascending Record-ID
+    /// order (`IngestBucket` already rejected duplicates).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one leaf binds its tree identity, key, parent, root flag, center, and entries"
+    )]
     pub(crate) fn push_leaf<'r>(
         &mut self,
+        tree_key: &TreeKey,
         tree_id: TreeId,
         partition: PartitionKey,
         parent_hint: Option<PartitionKey>,
@@ -263,15 +289,10 @@ impl<'a> LeafBatchEmitter<'a> {
         let mut leaf_entry_kvs = Vec::with_capacity(entries.len());
         let mut previous_id: Option<&Bytes> = None;
         for (id, vector, raw_fields) in entries {
-            // Staged input may repeat a Record ID; a repeat inside one leaf is
-            // rejected here, and repeats across leaves by the Records units.
-            match previous_id.map(|previous| previous.cmp(id)) {
-                Some(std::cmp::Ordering::Equal) => {
-                    return Err(Error::new(ErrorKind::RecordAlreadyExists));
-                }
-                Some(std::cmp::Ordering::Greater) => return Err(Error::new(ErrorKind::Corruption)),
-                _ => previous_id = Some(id),
+            if previous_id.is_some_and(|previous| previous >= id) {
+                return Err(Error::new(ErrorKind::Corruption));
             }
+            previous_id = Some(id);
             let leaf_fields = if self.has_leaf_fields {
                 source::decode_leaf_row_fields(self.manifest, raw_fields.clone())?
             } else if raw_fields.is_empty() {
@@ -293,7 +314,10 @@ impl<'a> LeafBatchEmitter<'a> {
                 PersistentValue::LeafEntry(LeafEntry::new_validated(leaf_fields, rabitq)),
             )?;
             let fields_bytes = LeafEntry::encoded_fields_slice(&kv.1, rabitq_len)?;
-            self.membership_digest += membership_digest(tree_id, partition, id, fields_bytes);
+            // Each Leaf Entry balances its record (`IngestBucket`) and its Record Location
+            // (`EmitLocations`).
+            self.membership_digest += membership_digest(tree_key.as_bytes(), id, fields_bytes)
+                + location_digest(tree_id, partition, id);
             leaf_entry_kvs.push(kv);
         }
 

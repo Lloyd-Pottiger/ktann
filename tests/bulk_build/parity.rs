@@ -307,14 +307,15 @@ async fn in_memory_and_disk_modes_match_each_other_and_online_leaf_values() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn duplicate_ids_fail_with_record_already_exists() {
     let dir = tempfile::tempdir().unwrap();
-    let rt = runtime(MemoryBackend::new());
+    let memory = MemoryBackend::new();
+    let rt = runtime(memory.clone());
     let cfg = IndexConfig::new(2, Metric::L2)
         .unwrap()
         .with_leaf_partition_entries(2, 4)
         .and_then(|c| c.with_internal_partition_entries(2, 4))
         .unwrap();
-    // 17,000 items span multiple scatter chunks; duplicate ID `42` shares its Tree Key,
-    // so EmitShard processes both copies before EmitRecords rejects them.
+    // 17,000 items span several Record-ID buckets; the duplicate ID `42` is rejected by its
+    // `IngestBucket` unit before any shard is clustered or emitted.
     let records: Arc<Vec<Record>> = Arc::new(
         (0..17_000_u64)
             .map(|i| {
@@ -352,8 +353,26 @@ async fn duplicate_ids_fail_with_record_already_exists() {
             .kind(),
             ErrorKind::RecordAlreadyExists
         );
-        // The failed attempt produces no complete receipt set, so the index stays Building.
+        // The failed attempt produces no complete receipt set, so the index stays Building,
+        // and it failed in Wave 0: no partition was built or written.
         assert_eq!(job.status().await.unwrap(), BulkBuildStatus::Building);
+        let range = keys::index_range(job.logical_index_id());
+        let mut txn = memory.begin_read().await.unwrap();
+        let page = txn
+            .scan(
+                &keys::KeyRange::new(range.start().to_vec(), range.end().to_vec()),
+                ScanLimits {
+                    item_limit: 1 << 20,
+                    byte_limit: 1 << 30,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(page.next_start().is_none());
+        assert!(page.items().iter().all(|item| !matches!(
+            keys::decode_key(&[], item.key()).unwrap(),
+            LogicalKey::Header { .. } | LogicalKey::LeafEntry { .. } | LogicalKey::Location { .. }
+        )));
         let r2 = Arc::clone(&records);
         assert_eq!(
             job.complete(

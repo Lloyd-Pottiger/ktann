@@ -169,15 +169,13 @@ impl ShardRows {
     }
 }
 
-/// Output of scattering one record stream into compact routing shards and per-bucket ID counts.
+/// Output of routing one record stream into compact Coarse Shard rows.
 pub(crate) struct ScatterIngest {
     pub rows_by_shard: Vec<ShardRows>,
-    pub bucket_counts: Vec<u64>,
     pub record_count: u64,
 }
 
-/// Validates and scatters one stream of source [`Record`]s into Coarse Shards and
-/// Record-ID bucket counts.
+/// Validates and routes one stream of source [`Record`]s into Coarse Shard rows.
 pub(crate) fn ingest_records(
     records: impl IntoIterator<Item = Result<Record>>,
     manifest: &IndexManifest,
@@ -189,7 +187,6 @@ pub(crate) fn ingest_records(
     let config = manifest.config();
     let dim = config.dimension();
     let num_shards = plan.total_shards as usize;
-    let num_buckets = plan.id_bucket_count() as usize;
     let empty_tree_key = if config.tree_key_fields().is_empty() {
         Some(TreeKey::encode(&[], &[])?)
     } else {
@@ -201,7 +198,6 @@ pub(crate) fn ingest_records(
     let has_leaf_fields = !manifest.leaf_field_schemas().is_empty();
 
     let mut rows_by_shard: Vec<ShardRows> = (0..num_shards).map(|_| ShardRows::new(dim)).collect();
-    let mut bucket_counts = vec![0_u64; num_buckets];
     let mut record_count = 0_u64;
 
     let mut batch_meta: Vec<(TreeKey, Bytes, Bytes, Option<usize>)> =
@@ -292,12 +288,6 @@ pub(crate) fn ingest_records(
         };
         validate_record_limits(manifest, hard_limits, &record, &tree_key)?;
 
-        let bucket = plan.id_bucket(record.id()) as usize;
-        let count_slot = bucket_counts.get_mut(bucket).ok_or_else(corrupt)?;
-        *count_slot = count_slot
-            .checked_add(1)
-            .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
-
         let packed_fields = if has_leaf_fields {
             Bytes::from(source::encode_leaf_row_fields(manifest, record.fields())?)
         } else {
@@ -334,30 +324,8 @@ pub(crate) fn ingest_records(
     );
     Ok(ScatterIngest {
         rows_by_shard,
-        bucket_counts,
         record_count,
     })
-}
-
-/// Validates and sorts a bucket's `ShardLocations` in strict ascending Record-ID order,
-/// rejecting duplicate Record IDs with `RecordAlreadyExists` before any backend write.
-pub(crate) fn verify_bucket_locations(
-    bucket: u32,
-    map: &ShardMap,
-    locs: &mut [ShardLocation],
-) -> Result<()> {
-    let expected = map.bucket_ids().get(bucket as usize).copied().unwrap_or(0);
-    if expected == 0 || locs.len() as u64 != expected {
-        return Err(corrupt());
-    }
-    locs.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-    if locs.windows(2).any(|w| w[0].0 == w[1].0) {
-        return Err(Error::new(ErrorKind::RecordAlreadyExists));
-    }
-    if locs.iter().any(|(id, _, _)| map.id_bucket(id) != bucket) {
-        return Err(corrupt());
-    }
-    Ok(())
 }
 
 /// Remaps underfull heavy-tree coarse shards into their nearest sibling shard.
@@ -1727,6 +1695,7 @@ pub(crate) fn encode_leaf_slice(
             (&row.id, rows.vector(row_idx), &row.fields)
         });
         emitter.push_leaf(
+            &leaf.tree_key,
             assign.tree_id,
             assign.partition_key,
             assign.parent_hint,
@@ -2124,10 +2093,6 @@ impl ScratchWriter {
         self.buf.extend_from_slice(&value.to_be_bytes());
     }
 
-    pub(crate) fn u128(&mut self, value: u128) {
-        self.buf.extend_from_slice(&value.to_be_bytes());
-    }
-
     pub(crate) fn len_u32(&mut self, len: usize) -> Result<u32> {
         let len = u32::try_from(len).map_err(|_| Error::new(ErrorKind::LimitExceeded))?;
         self.u32(len);
@@ -2223,10 +2188,6 @@ impl<'a> ScratchCursor<'a> {
 
     pub(crate) fn u64(&mut self) -> Result<u64> {
         Ok(u64::from_be_bytes(self.array()?))
-    }
-
-    pub(crate) fn u128(&mut self) -> Result<u128> {
-        Ok(u128::from_be_bytes(self.array()?))
     }
 
     pub(crate) fn canonical_f64(&mut self) -> Result<f64> {
@@ -2410,104 +2371,36 @@ pub(crate) fn decode_shard_upper(
     Ok(out)
 }
 
-/// Domain separator for per-tree `TreeKey` digests carried in `ShardLocations`.
-const SHARD_TREE_KEY_DOMAIN: u64 = 0x5452_4545_4B45_5931;
-
-/// Deterministic 128-bit digest of one canonical `TreeKey` for fail-fast
-/// `EmitRecords` verification without repeating variable-length `TreeKey` bytes
-/// per record.
-#[must_use]
-pub(crate) fn tree_key_digest_128(tree_key: &TreeKey) -> u128 {
-    xxh3_128_with_seed(tree_key.as_bytes(), SHARD_TREE_KEY_DOMAIN)
-}
-
-/// One Record ID's final leaf location emitted in Wave 0 (`EmitShard`).
+/// One row's final Record Location `(Record ID, Tree ID, leaf Partition Key)` produced by
+/// `EmitShard`.
 pub(crate) type ShardLocation = (Bytes, TreeId, PartitionKey);
-
-/// One Record-ID bucket's final leaf locations paired with the `TreeId -> digest(TreeKey)`
-/// mapping of every tree referenced in that bucket.
-#[derive(Default)]
-pub(crate) struct BucketLocations {
-    pub(crate) tree_digests: HashMap<TreeId, u128>,
-    pub(crate) locs: Vec<ShardLocation>,
-}
-
-impl BucketLocations {
-    pub(crate) fn is_empty(&self) -> bool {
-        self.locs.is_empty()
-    }
-
-    pub(crate) fn clear(&mut self) {
-        self.tree_digests.clear();
-        self.locs.clear();
-    }
-
-    /// Binds `tree_id` to its `TreeKey` digest, rejecting a conflicting
-    /// binding for the same `TreeId`.
-    fn bind_tree(&mut self, tree_id: TreeId, digest: u128) -> Result<()> {
-        if *self.tree_digests.entry(tree_id).or_insert(digest) != digest {
-            return Err(corrupt());
-        }
-        Ok(())
-    }
-
-    /// Merges `other` into `self`, rejecting any conflicting `TreeKey` digest
-    /// for the same `TreeId` across shards.
-    pub(crate) fn merge(&mut self, mut other: Self) -> Result<()> {
-        for (tree_id, digest) in other.tree_digests {
-            self.bind_tree(tree_id, digest)?;
-        }
-        if self.locs.is_empty() {
-            self.locs = other.locs;
-        } else {
-            self.locs.append(&mut other.locs);
-        }
-        Ok(())
-    }
-}
 
 /// Transposes a built shard's leaf membership into per-Record-ID-bucket final locations.
 pub(crate) fn shard_locations_by_bucket(
     map: &ShardMap,
     built: &BuiltShard,
     leaf_locs: &[(TreeId, PartitionKey)],
-) -> Result<Vec<BucketLocations>> {
+) -> Result<Vec<Vec<ShardLocation>>> {
     if built.leaves.len() != leaf_locs.len() {
         return Err(corrupt());
     }
-    let mut by_bucket: Vec<BucketLocations> = (0..map.id_buckets() as usize)
-        .map(|_| BucketLocations::default())
-        .collect();
+    let mut by_bucket: Vec<Vec<ShardLocation>> = vec![Vec::new(); map.id_buckets() as usize];
     for (leaf, &(tree_id, pk)) in built.leaves.iter().zip(leaf_locs) {
-        let digest = tree_key_digest_128(&leaf.tree_key);
         for &row_idx in &leaf.members {
             let id = &built.rows.rows.get(row_idx).ok_or_else(corrupt)?.id;
-            let bucket = by_bucket
+            by_bucket
                 .get_mut(map.id_bucket(id) as usize)
-                .ok_or_else(corrupt)?;
-            bucket.bind_tree(tree_id, digest)?;
-            bucket.locs.push((id.clone(), tree_id, pk));
+                .ok_or_else(corrupt)?
+                .push((id.clone(), tree_id, pk));
         }
     }
     Ok(by_bucket)
 }
 
-/// Writes one bucket's compact per-tree `TreeKey` digests followed by its shard
-/// locations (`id`, `tree_id`, `partition_key`).
-pub(crate) fn write_shard_locations(w: &mut ScratchWriter, batch: &BucketLocations) -> Result<()> {
-    let mut trees: Vec<(TreeId, u128)> = batch
-        .tree_digests
-        .iter()
-        .map(|(&tree_id, &digest)| (tree_id, digest))
-        .collect();
-    trees.sort_unstable_by_key(|&(tree_id, _)| tree_id);
-    w.len_u32(trees.len())?;
-    for (tree_id, digest) in trees {
-        w.u64(tree_id.get());
-        w.u128(digest);
-    }
-    w.len_u32(batch.locs.len())?;
-    for (id, tree_id, pk) in &batch.locs {
+/// Writes one bucket's shard locations (`id`, `tree_id`, `partition_key`).
+pub(crate) fn write_shard_locations(w: &mut ScratchWriter, locs: &[ShardLocation]) -> Result<()> {
+    w.len_u32(locs.len())?;
+    for (id, tree_id, pk) in locs {
         w.sized(id)?;
         w.u64(tree_id.get());
         w.u64(pk.get());
@@ -2515,41 +2408,47 @@ pub(crate) fn write_shard_locations(w: &mut ScratchWriter, batch: &BucketLocatio
     Ok(())
 }
 
-/// Decodes one `ShardLocations` body written by [`write_shard_locations`],
-/// merging per-tree `TreeKey` digests and appending locations into `out`.
+/// Decodes one `ShardLocations` body written by [`write_shard_locations`] into `out`.
 pub(crate) fn decode_shard_locations(
     raw: &[u8],
     manifest: &IndexManifest,
-    out: &mut BucketLocations,
+    out: &mut Vec<ShardLocation>,
 ) -> Result<()> {
     let mut r = ScratchCursor::new(raw);
-    // Per tree entry: tree_id (8) + xxh3_128(tree_key) (16).
-    let tree_count = r.count(24)?;
-    // Strictly ascending, so membership checks below binary-search this frame.
-    let mut frame_trees: Vec<TreeId> = Vec::with_capacity(tree_count);
-    for _ in 0..tree_count {
-        let tree_id = TreeId::new(r.u64()?).map_err(|_| corrupt())?;
-        if !manifest.allows_tree_id(tree_id)
-            || frame_trees.last().is_some_and(|&prev| prev >= tree_id)
-        {
-            return Err(corrupt());
-        }
-        frame_trees.push(tree_id);
-        out.bind_tree(tree_id, r.u128()?)?;
-    }
     // Per location entry: id length (4) + at least 1 id byte + tree_id (8) + partition key (8).
     let n = r.count(21)?;
-    out.locs.reserve(n);
+    out.reserve(n);
     for _ in 0..n {
         let id = r.bytes(1, MAX_RECORD_ID_BYTES)?;
         let tree_id = TreeId::new(r.u64()?).map_err(|_| corrupt())?;
-        if frame_trees.binary_search(&tree_id).is_err() {
+        if !manifest.allows_tree_id(tree_id) {
             return Err(corrupt());
         }
         let pk = PartitionKey::new(r.u64()?).map_err(|_| corrupt())?;
-        out.locs.push((id, tree_id, pk));
+        out.push((id, tree_id, pk));
     }
     r.finish()
+}
+
+/// Validates and sorts one bucket's locations in strictly ascending Record-ID order against
+/// the bucket's exact record count; `IngestBucket` already rejected duplicate Record IDs, so
+/// a repeat, a missing location, or a foreign ID is `Corruption`.
+pub(crate) fn verify_bucket_locations(
+    bucket: u32,
+    map: &ShardMap,
+    locs: &mut [ShardLocation],
+) -> Result<()> {
+    let expected = map.bucket_ids().get(bucket as usize).copied().unwrap_or(0);
+    if expected == 0 || locs.len() as u64 != expected {
+        return Err(corrupt());
+    }
+    locs.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    if locs.windows(2).any(|w| w[0].0 == w[1].0)
+        || locs.iter().any(|(id, _, _)| map.id_bucket(id) != bucket)
+    {
+        return Err(corrupt());
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -2766,7 +2665,6 @@ mod tests {
             ErrorKind::Cancelled
         );
 
-        let m2 = test_manifest(IndexConfig::new(2, Metric::Cosine).unwrap(), 7);
         let entries = vec![(
             PartitionKey::new(2).unwrap(),
             TrainedCentroid::new(vec![1.0, 0.0], 0.125).unwrap(),
@@ -2792,23 +2690,6 @@ mod tests {
                 ErrorKind::Corruption
             );
         }
-
-        let tk = TreeKey::encode(&[], &[]).unwrap();
-        let mut batch = BucketLocations::default();
-        batch
-            .tree_digests
-            .insert(TreeId::INITIAL, tree_key_digest_128(&tk));
-        batch.locs.push((
-            Bytes::from_static(b"r1"),
-            TreeId::INITIAL,
-            PartitionKey::new(42).unwrap(),
-        ));
-        let mut lw = ScratchWriter::new();
-        write_shard_locations(&mut lw, &batch).unwrap();
-        let mut decoded = BucketLocations::default();
-        decode_shard_locations(lw.as_bytes(), &m2, &mut decoded).unwrap();
-        assert_eq!(decoded.locs, batch.locs);
-        assert_eq!(decoded.tree_digests, batch.tree_digests);
     }
 
     #[test]

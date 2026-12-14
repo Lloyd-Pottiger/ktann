@@ -99,7 +99,7 @@ pub enum BulkBuildStatus {
 pub struct UnitOutput {
     /// What the unit wrote.
     pub receipt: UnitReceipt,
-    /// Artifacts Wave 1 units consume (route them with [`ShardMap::consumers`]).
+    /// Artifacts later units consume (route them with [`ShardMap::consumers`]).
     pub artifacts: Vec<StageArtifact>,
 }
 
@@ -130,20 +130,21 @@ impl BulkBuildReport {
         self.plan
     }
 
-    /// Parallel segment ingestion and coarse-shard scatter duration.
+    /// Record-ID bucketing (Pass 2) and Wave 0 `IngestBucket` duration: record emission,
+    /// duplicate rejection, and coarse-shard routing.
     #[must_use]
     pub const fn ingest(&self) -> Duration {
         self.ingest
     }
 
-    /// Leaf construction and intra-shard flat balanced Lloyd refinement duration.
+    /// Wave 1 `EmitShard` duration: leaf construction, intra-shard flat balanced Lloyd
+    /// refinement, and partition emission.
     #[must_use]
     pub const fn construct(&self) -> Duration {
         self.construct
     }
 
-    /// Global Record-ID verification, RaBitQ quantization, and serving Record, Location,
-    /// Tree Manifest, and Partition emission duration.
+    /// Wave 2 duration: heavy-tree tops and sorted `RecordLocation` emission.
     #[must_use]
     pub const fn emit(&self) -> Duration {
         self.emit
@@ -564,14 +565,12 @@ impl<B: Backend> BulkBuildJob<B> {
     }
 
     /// Builds the deterministic Build Plan from a caller-provided sample of source records,
-    /// pinning `scatter_units`, `build_options`, and `worker_options.memory_bytes`. Pure:
-    /// writes nothing.
+    /// pinning `build_options` and `worker_options.memory_bytes`. Pure: writes nothing.
     ///
-    /// `scatter_units` must be `0` when `expected_items == 0`, and `1..=1_000_000` otherwise.
+    /// The plan's Record-ID buckets ([`BuildPlan::id_buckets`]) are the `IngestBucket` units.
     pub async fn plan_from_sample<I>(
         &self,
         sample: I,
-        scatter_units: u32,
         build_options: BulkBuildOptions,
         worker_options: &BulkWorkerOptions,
     ) -> Result<BuildPlan>
@@ -589,7 +588,6 @@ impl<B: Backend> BulkBuildJob<B> {
                 manifest,
                 request.expected_items(),
                 sample,
-                scatter_units,
                 build_options,
                 memory,
                 parallelism,
@@ -599,34 +597,82 @@ impl<B: Backend> BulkBuildJob<B> {
         .await
     }
 
-    /// Scatters one split (`scatter_unit`) of source records into `ScatterRows` artifacts and
-    /// one `ScatterSummary` artifact. Pure: writes nothing.
-    pub async fn scatter_records<I>(
-        &self,
-        plan: &BuildPlan,
-        scatter_unit: u32,
-        records: I,
-    ) -> Result<Vec<StageArtifact>>
-    where
-        I: IntoIterator<Item = Result<Record>> + Send + 'static,
-    {
-        let plan = plan.clone();
-        self.run_pure(move |manifest, request, limits, check| {
-            crate::runtime::bulk_worker::bulk_primitives::scatter_records(
-                manifest,
-                request.expected_items(),
-                &plan,
-                scatter_unit,
-                records,
-                limits,
-                check,
-            )
-        })
+    /// Claims a fresh epoch bound to `plan`, fencing every earlier writer and clearing
+    /// serving data an earlier epoch may have committed. The returned grant admits the
+    /// plan's Wave 0 `IngestBucket` units; [`bind_shard_map`](Self::bind_shard_map) returns the
+    /// grant of every later unit.
+    ///
+    /// # Errors
+    /// `CommitOutcomeUnknown` is returned, not retried; claiming again fences the uncertain
+    /// claim.
+    pub async fn claim(&self, plan: &BuildPlan) -> Result<WriterGrant> {
+        let (control, _drop_guard) = crate::runtime::compute::drop_guarded_options(&self.operation);
+        let (manifest, request, retry, plan) = (
+            self.manifest.clone(),
+            self.request,
+            self.retry_policy(),
+            plan.clone(),
+        );
+        self.run_op(
+            Operation::RunBulkBuild,
+            control,
+            move |mut ctx| async move {
+                let mut bulk = crate::runtime::bulk_worker::BulkContext::new(&mut ctx, retry);
+                crate::runtime::bulk_worker::claim_epoch(&mut bulk, &manifest, request, &plan)
+                    .await
+                    .map(WriterGrant::from)
+            },
+        )
         .await
     }
 
-    /// Merges `ScatterSummary` artifacts so engines can tree-reduce them; a scatter unit
-    /// counted twice is `InvalidArgument`.
+    /// Runs Wave 0 `IngestBucket` unit `bucket` under the plan-bound `grant` and returns its
+    /// receipt plus its `ScatterRows` artifacts and one `ScatterSummary` artifact.
+    ///
+    /// `records` must be exactly the records with `plan.id_bucket(id) == bucket`, in strictly
+    /// ascending `Record::id()` order: a repeated Record ID fails with `RecordAlreadyExists`
+    /// (before any clustering runs), and a record of another bucket or out of order with
+    /// `InvalidArgument`. Every attempt writes the same `VectorRecord` and `OpaquePayload`
+    /// bytes, so retries and speculative duplicates are safe.
+    pub async fn ingest_bucket<I>(
+        &self,
+        grant: &WriterGrant,
+        plan: &BuildPlan,
+        bucket: u32,
+        records: I,
+        options: &BulkWorkerOptions,
+    ) -> Result<UnitOutput>
+    where
+        I: IntoIterator<Item = Result<Record>> + Send + 'static,
+    {
+        let (control, _drop_guard) = crate::runtime::compute::drop_guarded_options(&self.operation);
+        let (manifest, request, retry) = (self.manifest.clone(), self.request, self.retry_policy());
+        let (grant, plan, options) = (*grant, plan.clone(), options.clone());
+        let (receipt, artifacts) = self
+            .run_op(
+                Operation::RunBulkBuild,
+                control,
+                move |mut ctx| async move {
+                    let mut bulk = crate::runtime::bulk_worker::BulkContext::new(&mut ctx, retry);
+                    crate::runtime::bulk_worker::bulk_primitives::ingest_bucket(
+                        &mut bulk,
+                        &manifest,
+                        request.expected_items(),
+                        grant,
+                        plan,
+                        bucket,
+                        records,
+                        &options,
+                    )
+                    .await
+                },
+            )
+            .await?;
+        Ok(UnitOutput { receipt, artifacts })
+    }
+
+    /// Merges `ScatterSummary` artifacts so engines can tree-reduce them; a bucket counted
+    /// twice is `InvalidArgument`.
     pub async fn merge_summaries(
         &self,
         plan: &BuildPlan,
@@ -640,12 +686,12 @@ impl<B: Backend> BulkBuildJob<B> {
         .await
     }
 
-    /// Derives the Shard Map (and two-wave Build Unit schedule) from summaries covering
-    /// every scatter unit exactly once.
+    /// Derives the Shard Map (and three-wave Build Unit schedule) from summaries covering
+    /// every Record-ID bucket exactly once. Pure: writes nothing.
     pub async fn shard_map(
         &self,
         plan: &BuildPlan,
-        scatter_summaries: Vec<StageArtifact>,
+        summaries: Vec<StageArtifact>,
     ) -> Result<ShardMap> {
         let plan = plan.clone();
         self.run_pure(move |manifest, request, _, _| {
@@ -653,46 +699,53 @@ impl<B: Backend> BulkBuildJob<B> {
                 manifest,
                 request.expected_items(),
                 &plan,
-                &scatter_summaries,
+                &summaries,
             )
         })
         .await
     }
 
-    /// Claims a fresh epoch bound to `shard_map`, fencing every earlier writer and clearing
-    /// serving data an earlier epoch may have committed.
+    /// Ends Wave 0 of `grant`'s epoch by binding `shard_map` (derived from the claimed plan),
+    /// returning the grant of every later unit. Binding the same map
+    /// again returns the same grant; `IngestBucket` units may still re-run under the plan's
+    /// grant (their bytes are input-determined).
     ///
     /// # Errors
-    /// `CommitOutcomeUnknown` is returned, not retried; claiming again fences the uncertain
-    /// claim.
-    pub async fn claim(&self, shard_map: &ShardMap) -> Result<WriterGrant> {
+    /// `InvalidArgument` for a map of another plan or when another map is already bound;
+    /// `BulkBuildSuperseded` after a newer claim.
+    pub async fn bind_shard_map(
+        &self,
+        grant: &WriterGrant,
+        shard_map: &ShardMap,
+    ) -> Result<WriterGrant> {
         let (control, _drop_guard) = crate::runtime::compute::drop_guarded_options(&self.operation);
-        let (manifest, request, retry, shard_map) = (
-            self.manifest.clone(),
-            self.request,
-            self.retry_policy(),
-            shard_map.clone(),
-        );
+        let (manifest, retry) = (self.manifest.clone(), self.retry_policy());
+        let (grant, shard_map) = (*grant, shard_map.clone());
         self.run_op(
             Operation::RunBulkBuild,
             control,
             move |mut ctx| async move {
                 let mut bulk = crate::runtime::bulk_worker::BulkContext::new(&mut ctx, retry);
-                crate::runtime::bulk_worker::claim_epoch(&mut bulk, &manifest, request, &shard_map)
-                    .await
-                    .map(WriterGrant::from)
+                crate::runtime::bulk_worker::bind_shard_map(
+                    &mut bulk,
+                    &manifest,
+                    grant.into(),
+                    &shard_map,
+                )
+                .await
+                .map(WriterGrant::from)
             },
         )
         .await
     }
 
-    /// Runs one `EmitShard` (Wave 0) or `EmitTreeTop` (Wave 1) Build Unit under `grant` and
-    /// returns its receipt and derived artifacts.
+    /// Runs one `EmitShard` (Wave 1), `EmitTreeTop`, or `EmitLocations` (Wave 2) Build Unit
+    /// under the Shard-Map-bound `grant` and returns its receipt and derived artifacts.
     ///
     /// Every attempt of one unit under one epoch writes identical bytes and returns an
     /// identical receipt, so retries and speculative duplicates are safe. Missing, foreign,
-    /// or misrouted inputs (or passing an `EmitRecords` unit; use [`emit_records`](Self::emit_records))
-    /// fail with `InvalidArgument` before any write.
+    /// or misrouted inputs (or an `IngestBucket` unit; use
+    /// [`ingest_bucket`](Self::ingest_bucket)) fail with `InvalidArgument` before any write.
     pub async fn run_unit(
         &self,
         grant: &WriterGrant,
@@ -720,46 +773,11 @@ impl<B: Backend> BulkBuildJob<B> {
         Ok(UnitOutput { receipt, artifacts })
     }
 
-    /// Runs one Wave 1 `EmitRecords` Build Unit under `grant`, joining its `ShardLocations`
-    /// artifacts against `records` streamed in strictly ascending Record-ID order.
-    ///
-    /// Partition source records by [`ShardMap::id_bucket`] and sort each bucket ascending by
-    /// `Record::id()` before invoking this primitive. Duplicate Record IDs fail with
-    /// `RecordAlreadyExists` before any bucket KV is committed.
-    pub async fn emit_records<I>(
-        &self,
-        grant: &WriterGrant,
-        shard_map: &ShardMap,
-        unit: u32,
-        locations: Vec<StageArtifact>,
-        records: I,
-        options: &BulkWorkerOptions,
-    ) -> Result<UnitReceipt>
-    where
-        I: IntoIterator<Item = Result<Record>> + Send + 'static,
-    {
-        let (control, _drop_guard) = crate::runtime::compute::drop_guarded_options(&self.operation);
-        let (manifest, retry) = (self.manifest.clone(), self.retry_policy());
-        let (grant, shard_map, options) = (*grant, shard_map.clone(), options.clone());
-        self.run_op(
-            Operation::RunBulkBuild,
-            control,
-            move |mut ctx| async move {
-                let mut bulk = crate::runtime::bulk_worker::BulkContext::new(&mut ctx, retry);
-                crate::runtime::bulk_worker::bulk_primitives::emit_records(
-                    &mut bulk, &manifest, grant, shard_map, unit, locations, records, &options,
-                )
-                .await
-            },
-        )
-        .await
-    }
-
     /// Verifies the claimed epoch's complete receipt set and atomically publishes the index.
     ///
     /// # Errors
-    /// `InvalidArgument` for receipts of another epoch or Shard Map, a missing unit, or two
-    /// different receipts for one unit; `Corruption` for overlapping Record-ID intervals or
+    /// `BulkBuildBusy` before a Shard Map is bound; `InvalidArgument` for receipts of another
+    /// epoch, plan, or Shard Map, a missing unit, or two different receipts for one unit; `Corruption` for overlapping Record-ID intervals or
     /// Partition Key spans, a missing or duplicate root or Tree Manifest, or a count or
     /// digest mismatch. Neither is persisted; the build stays `Building`.
     pub async fn publish(&self, receipts: Vec<UnitReceipt>) -> Result<super::Index<B>> {

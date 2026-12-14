@@ -32,8 +32,7 @@ pub enum Domain {
     /// `(Tree ID, child Partition Key, centroid code, dispersion)` parent-child
     /// edge in Bulk Build tree-closure conservation.
     BulkEdge = 2,
-    /// `(Tree ID, leaf Partition Key, Record ID, canonical fields)` Bulk Build
-    /// leaf membership.
+    /// `(Tree Key, Record ID, canonical fields)` Bulk Build record-to-leaf membership.
     BulkMembership = 3,
     /// `(Tree ID, leaf Partition Key, Record ID)` verify membership.
     VerifyMembership = 4,
@@ -42,6 +41,8 @@ pub enum Domain {
     VerifyProjection = 5,
     /// `(Tree Key, Tree ID)` verify record-to-tree binding.
     VerifyTreeBinding = 6,
+    /// `(Tree ID, leaf Partition Key, Record ID)` Bulk Build `RecordLocation` membership.
+    BulkLocation = 7,
 }
 
 /// A commutative 128-bit multiset digest under wrapping `u128` addition.

@@ -3,10 +3,12 @@
 //!
 //! Each barrier is a pure function of the build identity and its inputs, so every driver
 //! (the local `complete` driver or an external engine) derives byte-identical plans. The
-//! Shard Map fixes every Build Unit's key ownership in two waves: Wave 0 (`EmitShard`)
-//! builds and emits each non-empty Coarse Shard directly into its disjoint bit-partitioned
-//! Partition Key slice, and Wave 1 (`EmitTreeTop`, `EmitRecords`) emits multi-shard heavy
-//! tree tops and Record-ID buckets.
+//! Build Units run in three waves: Wave 0 (`IngestBucket`, one unit per Record-ID bucket of
+//! the Build Plan) writes each bucket's records and routes their rows; the Shard Map, derived
+//! from the merged routing counts, then fixes Wave 1 (`EmitShard`), which builds and emits each
+//! non-empty Coarse Shard into its disjoint bit-partitioned Partition Key slice, and Wave 2
+//! (`EmitTreeTop` and `EmitLocations`), which emits multi-shard heavy tree tops and each
+//! bucket's sorted Record Locations.
 //!
 //! Public types decode context-free so engines can route artifacts; Tree Keys stay raw bytes
 //! until a job binds a plan or map to its Index Manifest and validates them.
@@ -27,8 +29,9 @@ use super::artifact::{ArtifactKey, StageArtifact};
 use super::plan::{HeavyTreePlan, MAX_TOTAL_SHARDS, ShardPlan};
 use super::sharded::{ScratchCursor, ScratchWriter, compute_shard_remap};
 
-/// Maximum scatter units in one [`BuildPlan`] (bounds `ScatterSummary` bitset memory).
-const MAX_SCATTER_UNITS: u32 = 1_000_000;
+/// Maximum Record-ID buckets (`IngestBucket` units) in one [`BuildPlan`] (bounds
+/// `ScatterSummary` bitset memory).
+const MAX_INGEST_UNITS: u32 = 1_000_000;
 
 /// Partition Key stride reserved for each Coarse Shard inside a multi-shard heavy tree.
 ///
@@ -110,8 +113,8 @@ fn sha256(bytes: &[u8]) -> [u8; 32] {
 // Build Plan
 // ============================================================================
 
-/// The deterministic plan of one build: `ShardPlan`, scatter unit count, build options,
-/// and pinned memory budget.
+/// The deterministic plan of one build: `ShardPlan` (including the Record-ID buckets that
+/// define the `IngestBucket` units), build options, and pinned memory budget.
 ///
 /// Its digest binds every other Stage Artifact. The header and Record-ID bucket splitters
 /// decode context-free so external engines can partition records by ID without binding to an
@@ -124,7 +127,6 @@ pub struct BuildPlan {
     index_id: u64,
     expected_items: u64,
     options: BulkBuildOptions,
-    scatter_units: u32,
     id_bounds: Vec<Bytes>,
     shard_offset: usize,
     bound: OnceLock<Arc<ShardPlan>>,
@@ -137,14 +139,11 @@ impl BuildPlan {
         expected_items: u64,
         options: BulkBuildOptions,
         memory_bytes: u64,
-        scatter_units: u32,
         shard: ShardPlan,
     ) -> Result<Self> {
         options.validate()?;
-        if (expected_items == 0 && scatter_units != 0)
-            || (expected_items > 0 && (scatter_units == 0 || scatter_units > MAX_SCATTER_UNITS))
-        {
-            return Err(invalid());
+        if shard.id_bucket_count() > MAX_INGEST_UNITS {
+            return Err(Error::new(ErrorKind::LimitExceeded));
         }
         let artifact = StageArtifact::build([0; 32], ArtifactKey::BuildPlan, |w| {
             w.u64(index_id);
@@ -152,7 +151,6 @@ impl BuildPlan {
             w.u64(options.sample_items as u64);
             w.u8(options.refinement_rounds);
             w.u64(memory_bytes);
-            w.u32(scatter_units);
             encode_id_bounds(w, &shard.id_bounds)?;
             encode_shard_plan_body(w, &shard)
         })?;
@@ -185,14 +183,10 @@ impl BuildPlan {
         };
         options.validate().map_err(|_| corrupt())?;
         let _memory_bytes = r.u64()?;
-        let scatter_units = r.u32()?;
-        if (expected_items == 0 && scatter_units != 0)
-            || (expected_items > 0 && (scatter_units == 0 || scatter_units > MAX_SCATTER_UNITS))
-        {
-            return Err(corrupt());
-        }
         let id_bounds = decode_id_bounds(&mut r)?;
-        if expected_items == 0 && !id_bounds.is_empty() {
+        if (expected_items == 0 && !id_bounds.is_empty())
+            || id_bounds.len() >= MAX_INGEST_UNITS as usize
+        {
             return Err(corrupt());
         }
         let shard_offset = payload.len() - r.remaining();
@@ -203,7 +197,6 @@ impl BuildPlan {
             index_id,
             expected_items,
             options,
-            scatter_units,
             id_bounds,
             shard_offset,
             bound: OnceLock::new(),
@@ -216,19 +209,13 @@ impl BuildPlan {
         self.digest
     }
 
-    /// Number of scatter units (`0` for an empty build).
-    #[must_use]
-    pub const fn scatter_units(&self) -> u32 {
-        self.scatter_units
-    }
-
     /// Deterministic construction and refinement options pinned in this plan.
     #[must_use]
     pub const fn options(&self) -> BulkBuildOptions {
         self.options
     }
 
-    /// Number of Record-ID buckets (`0` for an empty build).
+    /// Number of Record-ID buckets, one `IngestBucket` unit each (`0` for an empty build).
     #[must_use]
     pub fn id_buckets(&self) -> u32 {
         if self.expected_items == 0 {
@@ -297,7 +284,7 @@ impl BuildPlan {
 impl fmt::Debug for BuildPlan {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("BuildPlan")
-            .field("scatter_units", &self.scatter_units())
+            .field("id_buckets", &self.id_buckets())
             .finish_non_exhaustive()
     }
 }
@@ -507,7 +494,7 @@ impl Bitset {
 
     fn decode(r: &mut ScratchCursor<'_>) -> Result<Self> {
         let len = r.u32()?;
-        if len > MAX_SCATTER_UNITS {
+        if len > MAX_INGEST_UNITS {
             return Err(corrupt());
         }
         let n = (len as usize).div_ceil(64);
@@ -522,7 +509,7 @@ impl Bitset {
     }
 }
 
-/// Per-shard row and per-bucket ID counts of a disjoint set of scatter units.
+/// Per-shard row and per-bucket record counts of a disjoint set of `IngestBucket` units.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct ScatterSummary {
     units: Bitset,
@@ -531,21 +518,21 @@ pub(crate) struct ScatterSummary {
 }
 
 impl ScatterSummary {
-    /// The counts of one scatter unit.
+    /// The `records` of Record-ID bucket `bucket` and their routed per-shard row counts.
     pub(crate) fn new(
         plan: &BuildPlan,
         shard: &ShardPlan,
-        unit: u32,
+        bucket: u32,
         shard_rows: Vec<u64>,
-        bucket_ids: Vec<u64>,
+        records: u64,
     ) -> Result<Self> {
-        if shard_rows.len() != shard.total_shards as usize
-            || bucket_ids.len() != shard.id_bucket_count() as usize
-        {
+        if shard_rows.len() != shard.total_shards as usize {
             return Err(corrupt());
         }
-        let mut units = Bitset::new(plan.scatter_units());
-        units.insert(unit)?;
+        let mut units = Bitset::new(plan.id_buckets());
+        units.insert(bucket)?;
+        let mut bucket_ids = vec![0; plan.id_buckets() as usize];
+        bucket_ids[bucket as usize] = records;
         Ok(Self {
             units,
             shard_rows,
@@ -554,7 +541,7 @@ impl ScatterSummary {
     }
 
     /// Merges `ScatterSummary` artifacts in one pass, keeping one copy of byte-identical
-    /// (speculative) duplicates and rejecting any scatter unit counted twice otherwise.
+    /// (speculative) duplicates and rejecting any bucket counted twice otherwise.
     pub(crate) fn merge_all(plan: &BuildPlan, parts: &[StageArtifact]) -> Result<Self> {
         let mut unique: Vec<&StageArtifact> = parts.iter().collect();
         unique.sort_unstable_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
@@ -594,7 +581,7 @@ impl ScatterSummary {
     }
 
     /// Adds one encoded summary into `acc` (initialized by the first part) without
-    /// materializing it densely, rejecting a scatter unit counted twice.
+    /// materializing it densely, rejecting a bucket counted twice.
     fn merge_encoded(acc: &mut Option<Self>, r: &mut ScratchCursor<'_>) -> Result<()> {
         let units = Bitset::decode(r)?;
         let fresh = acc.is_none();
@@ -604,9 +591,12 @@ impl ScatterSummary {
             bucket_ids: Vec::new(),
         });
         acc.units.merge_disjoint(&units)?;
-        for list in [&mut acc.shard_rows, &mut acc.bucket_ids] {
+        for (list, max_len) in [
+            (&mut acc.shard_rows, MAX_TOTAL_SHARDS),
+            (&mut acc.bucket_ids, MAX_INGEST_UNITS as usize),
+        ] {
             let len = r.u32()? as usize;
-            if len > MAX_TOTAL_SHARDS {
+            if len > max_len {
                 return Err(corrupt());
             }
             if fresh {
@@ -629,9 +619,9 @@ impl ScatterSummary {
         Ok(())
     }
 
-    /// Requires every scatter unit of `plan` to be counted.
+    /// Requires every Record-ID bucket of `plan` to be counted.
     pub(crate) fn check_complete(&self, plan: &BuildPlan) -> Result<()> {
-        if self.units.len != plan.scatter_units()
+        if self.units.len != plan.id_buckets()
             || (0..self.units.len).any(|u| !self.units.contains(u))
         {
             return Err(invalid());
@@ -648,23 +638,30 @@ impl ScatterSummary {
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 #[non_exhaustive]
 pub enum UnitKind {
-    /// Builds and emits one destination Coarse Shard's partitions in Wave 0, outputting
+    /// Wave 0: rejects duplicate Record IDs, emits the `VectorRecord` and `OpaquePayload` of
+    /// one Record-ID bucket from its strictly ascending record stream, and routes its rows
+    /// into `ScatterRows` and one `ScatterSummary`.
+    IngestBucket {
+        /// Record-ID bucket.
+        bucket: u32,
+    },
+    /// Wave 1: builds and emits one destination Coarse Shard's partitions, outputting
     /// `ShardLocations` per Record-ID bucket and `ShardUpper` for multi-shard heavy trees.
     EmitShard {
         /// Destination Coarse Shard.
         shard: u32,
     },
-    /// Emits `TreeManifest`, `ROOT`, and upper internal levels of one multi-shard heavy tree
-    /// in Wave 1 from its `ShardUpper` artifacts.
+    /// Wave 2: emits the `RecordLocation`s of one Record-ID bucket in ascending Record-ID
+    /// order from its `ShardLocations` artifacts.
+    EmitLocations {
+        /// Record-ID bucket.
+        bucket: u32,
+    },
+    /// Wave 2: emits `TreeManifest`, `ROOT`, and upper internal levels of one multi-shard
+    /// heavy tree from its `ShardUpper` artifacts.
     EmitTreeTop {
         /// Heavy tree index in the Shard Map.
         tree: u32,
-    },
-    /// Emits `VectorRecord`, `OpaquePayload`, and `RecordLocation` of one Record-ID bucket
-    /// in Wave 1 from `ShardLocations` and the bucket's sorted record stream.
-    EmitRecords {
-        /// Record-ID bucket.
-        bucket: u32,
     },
 }
 
@@ -675,7 +672,7 @@ pub enum UnitKind {
 pub struct UnitSpec {
     /// Dense unit ID.
     pub id: u32,
-    /// Dependency wave (`0..=1`).
+    /// Dependency wave (`0..=2`).
     pub wave: u8,
     /// Unit kind.
     pub kind: UnitKind,
@@ -690,13 +687,13 @@ pub(crate) struct HeavyTreeEntry {
     pub shard_start: u32,
     /// Number of Coarse Shards allocated to this heavy tree.
     pub shard_count: u32,
-    /// Whether surviving shards emit shard-local level-2 nodes in Wave 0.
+    /// Whether surviving shards emit shard-local level-2 nodes in `EmitShard`.
     pub three_level: bool,
     /// Destination shards with `shard_rows[s] > 0`, sorted ascending (derived, not encoded).
     pub active_shards: Vec<u32>,
 }
 
-/// Emission role of one non-empty destination shard in Wave 0 (`EmitShard`).
+/// Emission role of one non-empty destination shard in `EmitShard`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ShardRole {
     /// Light shard or single-shard heavy tree: emits complete trees including `TreeManifest`s.
@@ -709,7 +706,7 @@ pub(crate) enum ShardRole {
     HeavyThreeLevel { tree: u32 },
 }
 
-/// Deterministic shard remapping and two-wave Build Unit schedule.
+/// Deterministic shard remapping and three-wave Build Unit schedule.
 ///
 /// Cheap to clone: the decoded map is shared.
 #[derive(Clone)]
@@ -731,7 +728,7 @@ impl ShardMap {
         self.0.artifact.clone()
     }
 
-    /// SHA-256 of the encoded map; claiming an epoch binds it.
+    /// SHA-256 of the encoded map; binding it ends Wave 0 and fences every later unit.
     #[must_use]
     pub fn digest(&self) -> [u8; 32] {
         self.0.digest
@@ -743,13 +740,13 @@ impl ShardMap {
         &self.0.units
     }
 
-    /// Units that consume an artifact produced by `scatter_records` or a Wave 0 `EmitShard` unit.
+    /// Units that consume an artifact produced by an `IngestBucket` or `EmitShard` unit.
     #[must_use]
     pub fn consumers(&self, key: &ArtifactKey) -> Vec<u32> {
         self.0.consumers(key)
     }
 
-    /// Number of Record-ID buckets (`0` for an empty build).
+    /// Number of Record-ID buckets, one `IngestBucket` unit each (`0` for an empty build).
     #[must_use]
     pub fn id_buckets(&self) -> u32 {
         self.0.id_bucket_count()
@@ -812,7 +809,7 @@ impl fmt::Debug for ShardMap {
 struct UnitIndex {
     emit_shard: HashMap<u32, u32>,
     emit_tree_top: HashMap<u32, u32>,
-    emit_records: HashMap<u32, u32>,
+    emit_locations: HashMap<u32, u32>,
 }
 
 /// Decoded content of a [`ShardMap`].
@@ -841,8 +838,8 @@ pub(crate) struct ShardMapData {
 }
 
 impl ShardMapData {
-    /// Deterministically remaps underfull heavy-tree shards and fixes the two-wave Build
-    /// Unit schedule from complete scatter counts.
+    /// Deterministically remaps underfull heavy-tree shards and fixes the three-wave Build
+    /// Unit schedule from the complete `IngestBucket` routing counts.
     pub(crate) fn build(
         plan: &BuildPlan,
         shard: &ShardPlan,
@@ -948,28 +945,41 @@ impl ShardMapData {
             h.active_shards = active;
         }
 
-        // Wave 0: EmitShard for every non-empty destination shard.
+        // Wave 0: IngestBucket for every Record-ID bucket (unit ID == bucket), fixed by the
+        // Build Plan alone so the units can run before this map exists.
+        for bucket in 0..bucket_ids.len() {
+            push(
+                &mut units,
+                0,
+                UnitKind::IngestBucket {
+                    bucket: bucket as u32,
+                },
+            )?;
+        }
+
+        // Wave 1: EmitShard for every non-empty destination shard.
         for (shard, &rows) in shard_rows.iter().enumerate() {
             if rows > 0 {
                 let shard = shard as u32;
-                let id = push(&mut units, 0, UnitKind::EmitShard { shard })?;
+                let id = push(&mut units, 1, UnitKind::EmitShard { shard })?;
                 index.emit_shard.insert(shard, id);
             }
         }
 
-        // Wave 1: EmitTreeTop for every multi-shard heavy tree, and EmitRecords per non-empty bucket.
+        // Wave 2: EmitTreeTop for every multi-shard heavy tree, and EmitLocations per
+        // non-empty bucket.
         for (tree_idx, h) in heavy_trees.iter().enumerate() {
             if h.active_shards.len() > 1 {
                 let tree = tree_idx as u32;
-                let id = push(&mut units, 1, UnitKind::EmitTreeTop { tree })?;
+                let id = push(&mut units, 2, UnitKind::EmitTreeTop { tree })?;
                 index.emit_tree_top.insert(tree, id);
             }
         }
         for (bucket, &n) in bucket_ids.iter().enumerate() {
             if n > 0 {
                 let bucket = bucket as u32;
-                let id = push(&mut units, 1, UnitKind::EmitRecords { bucket })?;
-                index.emit_records.insert(bucket, id);
+                let id = push(&mut units, 2, UnitKind::EmitLocations { bucket })?;
+                index.emit_locations.insert(bucket, id);
             }
         }
 
@@ -1089,7 +1099,7 @@ impl ShardMapData {
                 .copied()
                 .into_iter()
                 .collect(),
-            ArtifactKey::ShardLocations { bucket, .. } => one(i.emit_records.get(&bucket)),
+            ArtifactKey::ShardLocations { bucket, .. } => one(i.emit_locations.get(&bucket)),
             ArtifactKey::ShardUpper { tree, .. } => one(i.emit_tree_top.get(&tree)),
             _ => Vec::new(),
         }

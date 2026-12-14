@@ -224,7 +224,7 @@ encodings return `Corruption`.
 | `0x09` | `ChildEntry` | `[u8; 8 + dim]` absolute `i8` centroid code ([Search](search.md#1-vector-and-distance-semantics)), `f64 BE` dispersion in `[0, 1]` (`-0.0` rejected; child `PartitionKey` is in the key) |
 | `0x0a` | `LeafEntry` | `[TypedValue; non_tree_key_fields]` (no count prefix; 0B on pure-vector/TK-only), `[u8; 20 + B * 8 * ceil(dim / 64)]` center-relative RaBitQ code (`B = 2` for `dim <= 256`, `B = 1` for `dim > 256`; [Search](search.md#22-leaf-entry-code); Record ID is in the key) |
 | `0x0c` | `LeafCenter` | `[u8; 8 + dim]` absolute `i8` RaBitQ code of the leaf's encoding center ([Search](search.md#21-leaf-encoding-center)) |
-| `0x0d` | `BuildState` | Fixed 84B body: 32B `request_id`, `u64 BE` `expected_items`, `u64 BE` `epoch` (`0` = unclaimed), 32B Shard Map digest, `u32 BE` unit count (digest and count are zero when `epoch == 0`; digest is non-zero when `epoch >= 1`) |
+| `0x0d` | `BuildState` | Fixed 116B body: 32B `request_id`, `u64 BE` `expected_items`, `u64 BE` `epoch` (`0` = unclaimed), 32B Build Plan digest, 32B Shard Map digest, `u32 BE` unit count (all zero when `epoch == 0`; the plan digest is non-zero when `epoch >= 1`; the Shard Map digest stays zero until bound after Wave 0, and the unit count is the `IngestBucket` count until then and every unit after) |
 | `0x15` | `ChildDelta` | `sized32<u64 BE>` `added`, `sized32<u64 BE>` `removed` (strictly ascending, disjoint, non-empty) |
 | `0x16` | `LeafCounter` | `u64 LE` entry count, `u64 LE` `cache_epoch` (17B with tag) |
 | `0x17` | `KeyAllocator` | `u64 BE` index-wide high-water mark (9B total; initialized to `1` on `create_index` and to `max(max_tree_id, max_partition_key)` on Bulk Build publication) |

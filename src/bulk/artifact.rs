@@ -33,14 +33,14 @@ pub(crate) const KIND_GRANT: u8 = 17;
 pub enum ArtifactKey {
     /// The Build Plan.
     BuildPlan,
-    /// Rows one scatter unit routed to one Coarse Shard.
+    /// Rows one `IngestBucket` unit routed to one Coarse Shard.
     ScatterRows {
-        /// Producing scatter unit.
+        /// Producing Record-ID bucket (`IngestBucket` unit).
         scatter: u32,
         /// Coarse Shard the rows were routed to before remapping.
         shard: u32,
     },
-    /// Mergeable per-shard row and per-bucket ID counts of a set of scatter units.
+    /// Mergeable per-shard row and per-bucket record counts of a set of `IngestBucket` units.
     ScatterSummary,
     /// The Shard Map (also the Build Unit schedule).
     ShardMap,
@@ -52,7 +52,7 @@ pub enum ArtifactKey {
         /// Destination Coarse Shard.
         shard: u32,
     },
-    /// Final `(Record ID, Tree Key, Leaf Partition Key)` locations emitted by one shard for
+    /// Final `(Record ID, Tree ID, Leaf Partition Key)` locations emitted by one shard for
     /// one Record-ID bucket.
     ShardLocations {
         /// Destination Coarse Shard.
@@ -240,10 +240,7 @@ mod tests {
 
     #[test]
     fn artifact_round_trips_and_rejects_tampering() {
-        let key = ArtifactKey::ShardLocations {
-            shard: 7,
-            bucket: 9,
-        };
+        let key = ArtifactKey::ShardUpper { tree: 7, shard: 9 };
         let art = StageArtifact::build([3; 32], key, |w| {
             w.raw(b"payload");
             Ok(())

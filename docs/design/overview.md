@@ -212,7 +212,8 @@ RaBitQ codes per leaf within one short snapshot.
 [Bulk Build](bulk-build.md) constructs a new Logical Index from finite,
 source-agnostic record streams. Reservation hides it in Building state with an
 index-scoped Build State. Deterministic stage primitives partition work into
-Coarse Shards, Record-ID buckets, and the two-wave Build Units of one Shard Map;
+Coarse Shards, Record-ID buckets, and the Build Units of one Shard Map, writing
+records ID-first so duplicate Record IDs fail before any clustering;
 they run bounded intra-shard balanced Lloyd refinement and shard-local level-2
 planning inside single-pass shard emission without whole-tree residency, and emit
 canonical serving KV records directly across fenced pipelined writer lanes.

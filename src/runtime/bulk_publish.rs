@@ -37,11 +37,13 @@ pub(crate) async fn publish_receipts<B: Backend>(
         BuildView::Active(m) => return Ok((m, ReceiptTotals::default())),
         BuildView::Building(state) => state,
     };
-    if state.epoch == 0 {
+    // An unclaimed epoch or a Shard Map not yet bound has units still to run.
+    if state.epoch == 0 || state.shard_map == [0; 32] {
         return Err(Error::new(ErrorKind::BulkBuildBusy));
     }
     let binding = ReceiptBinding {
         epoch: state.epoch,
+        plan: state.plan,
         shard_map: state.shard_map,
         units: state.units,
         items: request.expected_items(),

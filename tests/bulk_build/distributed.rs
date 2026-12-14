@@ -15,7 +15,7 @@ use ktann::storage::backend::{Backend, ReadOps, ScanLimits};
 use ktann::storage::keys::{self, KeyRange, LogicalKey};
 use ktann_memory::MemoryBackend;
 
-use crate::bulk_driver::{Engine, Faults, Prepared};
+use crate::bulk_driver::{Engine, Faults};
 use crate::common::{assert_verified, config, construction_options, record, runtime};
 
 /// One reservation shared by several worker Runtimes over one backend.
@@ -145,8 +145,15 @@ async fn engine_writes_local_driver_bytes_under_duplicates_and_retries() {
                 "the unkeyed build must exercise multi-shard heavy-tree EmitTreeTop units"
             );
         }
-        // Duplicate attempts produced byte-identical receipts.
+        // Duplicate attempts of every wave produced byte-identical receipts.
         assert!(receipts.len() >= 2 * prepared.map.units().len());
+        assert!(
+            prepared
+                .map
+                .units()
+                .iter()
+                .any(|u| matches!(u.kind, UnitKind::IngestBucket { .. }))
+        );
         let engine_bytes = cluster.serving().await;
         assert!(!engine_bytes.is_empty());
 
@@ -181,7 +188,8 @@ async fn engine_writes_local_driver_bytes_under_duplicates_and_retries() {
     }
 }
 
-/// Lost receipts and lost tasks block publication until the engine re-runs those units.
+/// Lost receipts and lost tasks (of every wave, including Wave 0 after the Shard Map is
+/// bound) block publication until the engine re-runs those units.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn lost_receipts_block_publication_until_units_rerun() {
     let cluster = Cluster::new(true, 200).await;
@@ -239,8 +247,17 @@ async fn adversarial_receipts_fail_before_activation() {
     );
 
     // Receipts of a superseded epoch fail binding; its writers are fenced.
-    let (old_prepared, old_grant) = (&prepared, cluster.job().claim(map).await.unwrap());
-    let new_grant = cluster.job().claim(map).await.unwrap();
+    let (old_prepared, old_grants) = cluster
+        .engine
+        .ingest(prepared.plan.clone(), Faults::default())
+        .await
+        .unwrap();
+    let (new_prepared, new_grants) = cluster
+        .engine
+        .ingest(prepared.plan.clone(), Faults::default())
+        .await
+        .unwrap();
+    assert_eq!(old_prepared.map.digest(), map.digest());
     assert_eq!(
         cluster
             .job()
@@ -250,47 +267,47 @@ async fn adversarial_receipts_fail_before_activation() {
             .kind(),
         ErrorKind::InvalidArgument
     );
-    assert_eq!(
-        cluster
-            .engine
-            .run_unit(old_prepared, &old_grant, 0, 1)
-            .await
-            .unwrap_err()
-            .kind(),
-        ErrorKind::BulkBuildSuperseded
-    );
-    let mut fresh = Vec::new();
-    for spec in map.units() {
-        fresh.push(
+    let shard_unit = map.units().iter().find(|u| u.wave == 1).unwrap().id;
+    for unit in [0, shard_unit] {
+        assert_eq!(
             cluster
                 .engine
-                .run_unit(&prepared, &new_grant, spec.id, spec.id as usize)
+                .run_unit(&old_prepared, &old_grants, unit, 1)
                 .await
-                .unwrap()
-                .receipt,
+                .unwrap_err()
+                .kind(),
+            ErrorKind::BulkBuildSuperseded
         );
     }
+    let mut new_prepared = new_prepared;
+    let mut fresh = new_prepared.ingest_receipts.clone();
+    fresh.extend(
+        cluster
+            .engine
+            .run_units(&mut new_prepared, &new_grants, Faults::default())
+            .await
+            .unwrap(),
+    );
     let index = cluster.job().publish(fresh).await.unwrap();
     assert_verified(&index, Some(200)).await;
     cluster.shutdown().await;
 }
 
 /// A new claim clears an older epoch's serving KVs, a stale writer cannot add any, and a
-/// unit of another Unit Plan is refused before it writes.
+/// plan or Shard Map of another job is refused before it writes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn stale_writers_and_foreign_plans_leave_no_extra_kvs() {
     let cluster = Cluster::new(true, 200).await;
-    let mut prepared = cluster.engine.prepare().await.unwrap();
-    let old = cluster.job().claim(&prepared.map).await.unwrap();
-    // The old epoch commits its first wave, then a new driver claims.
-    let first_wave: Vec<u32> = prepared
+    let (prepared, old) = cluster.engine.prepare().await.unwrap();
+    // The old epoch commits Wave 0 and Wave 1, then a new driver claims.
+    let first_waves: Vec<u32> = prepared
         .map
         .units()
         .iter()
-        .filter(|u| u.wave == 0)
+        .filter(|u| u.wave <= 1)
         .map(|u| u.id)
         .collect();
-    for &unit in &first_wave {
+    for &unit in &first_waves {
         cluster
             .engine
             .run_unit(&prepared, &old, unit, unit as usize)
@@ -298,9 +315,9 @@ async fn stale_writers_and_foreign_plans_leave_no_extra_kvs() {
             .unwrap();
     }
     assert!(!cluster.serving().await.is_empty());
-    let new = cluster.job().claim(&prepared.map).await.unwrap();
+    let new_ingest = cluster.job().claim(&prepared.plan).await.unwrap();
     assert!(cluster.serving().await.is_empty(), "claim clears old epoch");
-    for &unit in &first_wave {
+    for &unit in &first_waves {
         assert_eq!(
             cluster
                 .engine
@@ -313,20 +330,7 @@ async fn stale_writers_and_foreign_plans_leave_no_extra_kvs() {
     }
     assert!(cluster.serving().await.is_empty(), "stale writer is fenced");
 
-    // A Shard Map of a different memory budget is refused before any write.
-    let other = Engine {
-        workers: cluster.engine.workers.clone(),
-        records: Arc::clone(&cluster.engine.records),
-        build_options: cluster.engine.build_options,
-        options: vec![
-            cluster.engine.options[0]
-                .clone()
-                .with_memory_bytes(4 << 20)
-                .unwrap(),
-        ],
-    };
-    let foreign: Prepared = other.prepare().await.unwrap();
-    // Neither job accepts the other's Shard Map.
+    // Neither job accepts the other's Build Plan or Shard Map.
     let rt = &cluster.runtimes[0];
     let twin = rt
         .start_bulk_build(
@@ -337,41 +341,73 @@ async fn stale_writers_and_foreign_plans_leave_no_extra_kvs() {
         )
         .await
         .unwrap();
-    let twin_map = Engine {
+    let twin_engine = Engine {
         workers: vec![twin.clone()],
         records: Arc::clone(&cluster.engine.records),
         build_options: cluster.engine.build_options,
         options: cluster.engine.options.clone(),
-    }
-    .prepare()
-    .await
-    .unwrap()
-    .map;
+    };
+    let (twin_prepared, twin_grants) = twin_engine.prepare().await.unwrap();
     assert_eq!(
-        cluster.job().claim(&twin_map).await.unwrap_err().kind(),
-        ErrorKind::InvalidArgument
-    );
-    assert_eq!(
-        twin.claim(&prepared.map).await.unwrap_err().kind(),
-        ErrorKind::InvalidArgument
-    );
-    twin.abort().await.unwrap();
-    assert_ne!(foreign.map.digest(), prepared.map.digest());
-    assert_eq!(
-        other
-            .run_unit(&foreign, &new, 0, 0)
+        cluster
+            .job()
+            .claim(&twin_prepared.plan)
             .await
             .unwrap_err()
             .kind(),
         ErrorKind::InvalidArgument
     );
+    assert_eq!(
+        twin.claim(&prepared.plan).await.unwrap_err().kind(),
+        ErrorKind::InvalidArgument
+    );
+    assert_eq!(
+        cluster
+            .job()
+            .bind_shard_map(&new_ingest, &twin_prepared.map)
+            .await
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidArgument
+    );
+    let shard_unit = twin_prepared
+        .map
+        .units()
+        .iter()
+        .find(|u| u.wave == 1)
+        .unwrap()
+        .id;
+    assert_eq!(
+        cluster
+            .job()
+            .run_unit(
+                &twin_grants.emit,
+                &twin_prepared.map,
+                shard_unit,
+                Engine::<MemoryBackend>::inputs(&twin_prepared, shard_unit),
+                &cluster.engine.options[0],
+            )
+            .await
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidArgument
+    );
+    twin.abort().await.unwrap();
     assert!(cluster.serving().await.is_empty());
 
-    let receipts = cluster
+    let (mut prepared, grants) = cluster
         .engine
-        .run_units(&mut prepared, &new, Faults::default())
+        .ingest_with(prepared.plan.clone(), new_ingest, Faults::default())
         .await
         .unwrap();
+    let mut receipts = prepared.ingest_receipts.clone();
+    receipts.extend(
+        cluster
+            .engine
+            .run_units(&mut prepared, &grants, Faults::default())
+            .await
+            .unwrap(),
+    );
     let index = cluster.job().publish(receipts).await.unwrap();
     assert_verified(&index, Some(200)).await;
     cluster.shutdown().await;
@@ -382,7 +418,7 @@ async fn stale_writers_and_foreign_plans_leave_no_extra_kvs() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn primitives_reject_bad_artifacts_before_writing() {
     let cluster = Cluster::new(false, 1_500).await;
-    let mut prepared = cluster.engine.prepare().await.unwrap();
+    let (mut prepared, grants) = cluster.engine.prepare().await.unwrap();
     let job = cluster.job();
     let options = &cluster.engine.options[0];
     let (plan, map) = (&prepared.plan, &prepared.map);
@@ -423,13 +459,18 @@ async fn primitives_reject_bad_artifacts_before_writing() {
     );
 
     // Summaries: speculative duplicate collapses; empty summary list fails shard_map.
-    let split0: Vec<_> = cluster.engine.records[..100]
-        .iter()
-        .cloned()
-        .map(Ok)
-        .collect();
-    let summary = job.scatter_records(plan, 0, split0).await.unwrap();
-    let summary = summary
+    let bucket0: Vec<_> = Engine::<MemoryBackend>::bucket_records(&cluster.engine.records, plan, 0);
+    let summary = job
+        .ingest_bucket(
+            &grants.ingest,
+            plan,
+            0,
+            bucket0.iter().cloned().map(Ok).collect::<Vec<_>>(),
+            options,
+        )
+        .await
+        .unwrap()
+        .artifacts
         .into_iter()
         .find(|a| a.key() == ArtifactKey::ScatterSummary)
         .unwrap();
@@ -443,8 +484,39 @@ async fn primitives_reject_bad_artifacts_before_writing() {
         ErrorKind::InvalidArgument
     );
 
+    // `IngestBucket` fails fast, before any clustering, on a duplicate Record ID
+    // (`RecordAlreadyExists`) and on an unsorted stream or a record of another bucket
+    // (`InvalidArgument`).
+    let mut duplicated = bucket0.clone();
+    duplicated.insert(1, bucket0[0].clone());
+    let mut unsorted = bucket0.clone();
+    unsorted.swap(0, 1);
+    let mut foreign = bucket0.clone();
+    foreign
+        .push(Engine::<MemoryBackend>::bucket_records(&cluster.engine.records, plan, 1)[0].clone());
+    for (records, kind) in [
+        (duplicated, ErrorKind::RecordAlreadyExists),
+        (unsorted, ErrorKind::InvalidArgument),
+        (foreign, ErrorKind::InvalidArgument),
+    ] {
+        assert_eq!(
+            job.ingest_bucket(
+                &grants.ingest,
+                plan,
+                0,
+                records.into_iter().map(Ok).collect::<Vec<_>>(),
+                options,
+            )
+            .await
+            .unwrap_err()
+            .kind(),
+            kind
+        );
+    }
+
     // Misrouted or missing inputs fail `run_unit` before writing and do not fail the build.
-    let grant = job.claim(map).await.unwrap();
+    let serving_before = cluster.serving().await;
+    let grant = grants.emit;
     let mut with_misrouted = rows.clone();
     with_misrouted.push(misrouted);
     for bad in [with_misrouted, Vec::new()] {
@@ -456,7 +528,7 @@ async fn primitives_reject_bad_artifacts_before_writing() {
             ErrorKind::InvalidArgument
         );
     }
-    assert!(cluster.serving().await.is_empty());
+    assert_eq!(cluster.serving().await, serving_before);
     assert_eq!(job.status().await.unwrap(), BulkBuildStatus::Building);
 
     // Exact duplicate inputs are accepted cleanly.
@@ -466,22 +538,30 @@ async fn primitives_reject_bad_artifacts_before_writing() {
         .await
         .unwrap();
 
-    // Passing an EmitRecords unit to `run_unit` fails with InvalidArgument.
-    let rec_unit = map
+    // Passing an `IngestBucket` unit to `run_unit`, or running a unit under the plan-bound
+    // grant, fails with InvalidArgument.
+    let ingest_unit = map
         .units()
         .iter()
-        .find(|u| matches!(u.kind, UnitKind::EmitRecords { .. }))
+        .find(|u| matches!(u.kind, UnitKind::IngestBucket { .. }))
         .unwrap()
         .id;
     assert_eq!(
-        job.run_unit(&grant, map, rec_unit, Vec::new(), options)
+        job.run_unit(&grant, map, ingest_unit, Vec::new(), options)
+            .await
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidArgument
+    );
+    assert_eq!(
+        job.run_unit(&grants.ingest, map, shard_unit, rows.clone(), options)
             .await
             .unwrap_err()
             .kind(),
         ErrorKind::InvalidArgument
     );
 
-    // A Wave 1 unit missing an input fails before writing.
+    // A Wave 2 unit missing an input fails before writing.
     let top_unit = map
         .units()
         .iter()
@@ -496,40 +576,14 @@ async fn primitives_reject_bad_artifacts_before_writing() {
         ErrorKind::InvalidArgument
     );
 
-    let receipts = cluster
-        .engine
-        .run_units(&mut prepared, &grant, Faults::default())
-        .await
-        .unwrap();
-
-    // Mutating a record's TreeKey field between Wave 0 and Wave 1 must fail fast
-    // in `emit_records` with `InvalidArgument` via the per-tree digest table.
-    let UnitKind::EmitRecords { bucket: rec_bucket } = prepared.map.units()[rec_unit as usize].kind
-    else {
-        panic!("expected EmitRecords unit");
-    };
-    let mut bad_bucket_recs =
-        Engine::<MemoryBackend>::bucket_records(&cluster.engine.records, &prepared.map, rec_bucket);
-    let orig = bad_bucket_recs[0].clone();
-    let mut mutated_fields = orig.fields().to_vec();
-    mutated_fields[0] = ktann::api::Value::String("mutated-tree-key".to_owned());
-    bad_bucket_recs[0] =
-        Record::new(orig.id().clone(), orig.vector().to_vec(), mutated_fields).unwrap();
-    assert_eq!(
-        job.emit_records(
-            &grant,
-            &prepared.map,
-            rec_unit,
-            Engine::<MemoryBackend>::inputs(&prepared, rec_unit),
-            bad_bucket_recs.into_iter().map(Ok),
-            options,
-        )
-        .await
-        .unwrap_err()
-        .kind(),
-        ErrorKind::InvalidArgument
+    let mut receipts = prepared.ingest_receipts.clone();
+    receipts.extend(
+        cluster
+            .engine
+            .run_units(&mut prepared, &grants, Faults::default())
+            .await
+            .unwrap(),
     );
-
     assert_verified(&job.publish(receipts).await.unwrap(), Some(1_500)).await;
     cluster.shutdown().await;
 }

@@ -3,8 +3,9 @@
 //! Simulates an engine with several workers — each its own `Runtime` and job handle over one
 //! shared backend — that exchange only artifact bytes, writer grants, and receipt bytes, the
 //! way Spark or Ray tasks would over Parquet/S3/Iceberg splits without any POSIX snapshot
-//! directory. Pure stages and Build Units run concurrently as tokio tasks; [`Faults`] injects
-//! speculative duplicates and interrupted (cancelled, then retried) units.
+//! directory. Wave 0 (`IngestBucket`) units, pure stages, and later Build Units run
+//! concurrently as tokio tasks; [`Faults`] injects speculative duplicates and interrupted
+//! (cancelled, then retried) units.
 #![allow(
     dead_code,
     reason = "each suite drives a different subset of the engine"
@@ -22,7 +23,7 @@ use ktann::bulk::{
 use ktann::storage::backend::Backend;
 use tokio::task::JoinSet;
 
-/// Uniform unit output returned by [`Engine::run_unit`] across both `run_unit` and `emit_records`.
+/// Uniform unit output returned by [`Engine::run_unit`] across `ingest_bucket` and `run_unit`.
 #[derive(Debug)]
 pub struct DriverUnitOutput {
     pub receipt: UnitReceipt,
@@ -41,7 +42,12 @@ impl Store {
     fn put(&mut self, artifact: StageArtifact) {
         let bytes = artifact.as_bytes().clone();
         match artifact.key() {
-            ArtifactKey::ScatterSummary => self.scatter_summaries.push(bytes),
+            // Speculative duplicates of one bucket's summary collapse before reduction.
+            ArtifactKey::ScatterSummary => {
+                if !self.scatter_summaries.contains(&bytes) {
+                    self.scatter_summaries.push(bytes);
+                }
+            }
             key => {
                 if let Some(prev) = self.artifacts.insert(key, bytes.clone()) {
                     assert_eq!(prev, bytes, "nondeterministic artifact {key:?}");
@@ -64,11 +70,21 @@ fn ship(bytes: &Bytes) -> StageArtifact {
     StageArtifact::from_bytes(Bytes::copy_from_slice(bytes)).unwrap()
 }
 
-/// Barrier artifacts and the object store after the pure stages (`Plan -> Scatter -> ShardMap`).
+/// One epoch's two writer grants: the plan-bound Wave 0 grant and the Shard-Map-bound grant
+/// of every later unit.
+#[derive(Clone, Copy, Debug)]
+pub struct Grants {
+    pub ingest: WriterGrant,
+    pub emit: WriterGrant,
+}
+
+/// One epoch after Wave 0: the plan, the bound Shard Map, the object store, and the Wave 0
+/// receipts (duplicates included).
 pub struct Prepared {
     pub plan: BuildPlan,
     pub map: ShardMap,
     pub store: Store,
+    pub ingest_receipts: Vec<UnitReceipt>,
 }
 
 /// Faults injected while running Build Units.
@@ -97,29 +113,12 @@ impl<B: Backend> Engine<B> {
         )
     }
 
-    /// Number of splits this simulated engine divides `records` into during Scatter.
-    fn scatter_units(&self) -> u32 {
-        if self.records.is_empty() {
-            0
-        } else {
-            (self.records.len().div_ceil(64)).clamp(1, 8) as u32
-        }
-    }
-
-    fn split_records(&self, split: u32, splits: u32) -> Vec<Record> {
-        let total = self.records.len();
-        let chunk = total.div_ceil(splits as usize).max(1);
-        let start = (split as usize * chunk).min(total);
-        let end = (start + chunk).min(total);
-        self.records[start..end].to_vec()
-    }
-
     /// Extracts and sorts all records belonging to Record-ID `bucket` (simulating an
-    /// engine's native SortShuffle partitioned by `ShardMap::id_bucket`).
-    pub fn bucket_records(records: &[Record], map: &ShardMap, bucket: u32) -> Vec<Record> {
+    /// engine's native SortShuffle partitioned by `BuildPlan::id_bucket`).
+    pub fn bucket_records(records: &[Record], plan: &BuildPlan, bucket: u32) -> Vec<Record> {
         let mut out: Vec<Record> = records
             .iter()
-            .filter(|r| map.id_bucket(r.id()) == bucket)
+            .filter(|r| plan.id_bucket(r.id()) == bucket)
             .cloned()
             .collect();
         out.sort_unstable_by(|a, b| a.id().cmp(b.id()));
@@ -146,32 +145,75 @@ impl<B: Backend> Engine<B> {
         Ok(ship(&parts[0]))
     }
 
-    /// Runs Plan, Scatter, and Shard Map across the workers.
-    pub async fn prepare(&self) -> Result<Prepared> {
+    /// Builds the Build Plan from the full dataset as its sample (pure).
+    pub async fn plan(&self) -> Result<BuildPlan> {
         let (driver, options) = self.worker(0);
-        let splits = self.scatter_units();
         let sample: Vec<Result<Record>> = self.records.iter().cloned().map(Ok).collect();
         let plan = driver
-            .plan_from_sample(sample, splits, self.build_options, &options)
+            .plan_from_sample(sample, self.build_options, &options)
             .await?;
         // Workers receive the plan as bytes.
-        let plan = BuildPlan::from_artifact(ship(plan.to_artifact().as_bytes())).unwrap();
-        let mut store = Store::default();
+        Ok(BuildPlan::from_artifact(ship(plan.to_artifact().as_bytes())).unwrap())
+    }
 
+    /// Runs one `IngestBucket` attempt of `bucket` on worker `w`.
+    async fn ingest_attempt(
+        job: &BulkBuildJob<B>,
+        options: &BulkWorkerOptions,
+        records: &[Record],
+        plan: &BuildPlan,
+        grant: &WriterGrant,
+        bucket: u32,
+    ) -> Result<DriverUnitOutput> {
+        let recs: Vec<Result<Record>> = Self::bucket_records(records, plan, bucket)
+            .into_iter()
+            .map(Ok)
+            .collect();
+        let out = job
+            .ingest_bucket(grant, plan, bucket, recs, options)
+            .await?;
+        Ok(DriverUnitOutput {
+            receipt: out.receipt,
+            artifacts: out.artifacts,
+        })
+    }
+
+    /// Runs Wave 0 under the plan-bound `ingest` grant, derives and binds the Shard Map, and
+    /// returns the epoch's state and grants.
+    pub async fn ingest_with(
+        &self,
+        plan: BuildPlan,
+        ingest: WriterGrant,
+        faults: Faults,
+    ) -> Result<(Prepared, Grants)> {
         let mut tasks = JoinSet::new();
-        for unit in 0..plan.scatter_units() {
-            let (job, _) = self.worker(unit as usize);
-            let plan = plan.clone();
-            let batch: Vec<Result<Record>> = self
-                .split_records(unit, splits)
-                .into_iter()
-                .map(Ok)
-                .collect();
-            tasks.spawn(async move { job.scatter_records(&plan, unit, batch).await });
+        for bucket in 0..plan.id_buckets() {
+            let attempts = if faults.duplicate { 2 } else { 1 };
+            for attempt in 0..attempts {
+                let (job, options) = self.worker(bucket as usize + attempt);
+                let (plan, records) = (plan.clone(), Arc::clone(&self.records));
+                let grant = WriterGrant::from_bytes(&ingest.to_bytes()).unwrap();
+                let interrupt = faults.interrupt;
+                tasks.spawn(async move {
+                    if interrupt {
+                        let _ = tokio::time::timeout(
+                            Duration::from_millis(2),
+                            Self::ingest_attempt(&job, &options, &records, &plan, &grant, bucket),
+                        )
+                        .await;
+                    }
+                    Self::ingest_attempt(&job, &options, &records, &plan, &grant, bucket).await
+                });
+            }
         }
-        for artifacts in tasks.join_all().await {
-            for artifact in artifacts? {
-                store.put(artifact);
+        let mut store = Store::default();
+        let mut ingest_receipts = Vec::new();
+        for out in tasks.join_all().await {
+            let out = out?;
+            ingest_receipts
+                .push(UnitReceipt::from_bytes(&out.receipt.to_bytes().unwrap()).unwrap());
+            for artifact in out.artifacts {
+                store.put(ship(artifact.as_bytes()));
             }
         }
         let summaries = std::mem::take(&mut store.scatter_summaries);
@@ -180,9 +222,32 @@ impl<B: Backend> Engine<B> {
         } else {
             vec![self.reduce(&plan, summaries).await?]
         };
+        let (driver, _) = self.worker(0);
         let map = driver.shard_map(&plan, summary).await?;
         let map = ShardMap::from_artifact(ship(map.to_artifact().as_bytes())).unwrap();
-        Ok(Prepared { plan, map, store })
+        let emit = driver.bind_shard_map(&ingest, &map).await?;
+        let grants = Grants { ingest, emit };
+        Ok((
+            Prepared {
+                plan,
+                map,
+                store,
+                ingest_receipts,
+            },
+            grants,
+        ))
+    }
+
+    /// Claims a new epoch for `plan` and runs [`Self::ingest_with`].
+    pub async fn ingest(&self, plan: BuildPlan, faults: Faults) -> Result<(Prepared, Grants)> {
+        let ingest = self.workers[0].claim(&plan).await?;
+        self.ingest_with(plan, ingest, faults).await
+    }
+
+    /// Plans, claims an epoch, runs Wave 0, and binds the Shard Map.
+    pub async fn prepare(&self) -> Result<(Prepared, Grants)> {
+        let plan = self.plan().await?;
+        self.ingest(plan, Faults::default()).await
     }
 
     /// Inputs of `unit`: every stored artifact the Shard Map routes to it.
@@ -194,36 +259,19 @@ impl<B: Backend> Engine<B> {
     pub async fn run_unit(
         &self,
         p: &Prepared,
-        grant: &WriterGrant,
+        grants: &Grants,
         unit: u32,
         w: usize,
     ) -> Result<DriverUnitOutput> {
         let (job, options) = self.worker(w);
-        let grant = WriterGrant::from_bytes(&grant.to_bytes()).unwrap();
         let spec = p.map.units()[unit as usize];
         let mut out = match spec.kind {
-            UnitKind::EmitRecords { bucket } => {
-                let bucket_recs: Vec<Result<Record>> =
-                    Self::bucket_records(&self.records, &p.map, bucket)
-                        .into_iter()
-                        .map(Ok)
-                        .collect();
-                let receipt = job
-                    .emit_records(
-                        &grant,
-                        &p.map,
-                        unit,
-                        Self::inputs(p, unit),
-                        bucket_recs,
-                        &options,
-                    )
-                    .await?;
-                DriverUnitOutput {
-                    receipt,
-                    artifacts: Vec::new(),
-                }
+            UnitKind::IngestBucket { bucket } => {
+                let grant = WriterGrant::from_bytes(&grants.ingest.to_bytes()).unwrap();
+                Self::ingest_attempt(&job, &options, &self.records, &p.plan, &grant, bucket).await?
             }
             _ => {
+                let grant = WriterGrant::from_bytes(&grants.emit.to_bytes()).unwrap();
                 let out = job
                     .run_unit(&grant, &p.map, unit, Self::inputs(p, unit), &options)
                     .await?;
@@ -237,16 +285,16 @@ impl<B: Backend> Engine<B> {
         Ok(out)
     }
 
-    /// Runs every unit wave by wave (`0..=1`), returning all receipts the engine collected
-    /// (duplicates included).
+    /// Runs every `EmitShard` and `EmitTreeTop` unit wave by wave (`1..=2`), returning all
+    /// receipts the engine collected (duplicates included).
     pub async fn run_units(
         &self,
         p: &mut Prepared,
-        grant: &WriterGrant,
+        grants: &Grants,
         faults: Faults,
     ) -> Result<Vec<UnitReceipt>> {
         let mut receipts = Vec::new();
-        for wave in 0..=1_u8 {
+        for wave in 1..=2_u8 {
             let specs: Vec<_> = p
                 .map
                 .units()
@@ -259,67 +307,19 @@ impl<B: Backend> Engine<B> {
                 let attempts = if faults.duplicate { 2 } else { 1 };
                 for attempt in 0..attempts {
                     let (job, options) = self.worker(i + attempt);
-                    let (grant, map) = (*grant, p.map.clone());
+                    let (grant, map) = (grants.emit, p.map.clone());
                     let inputs = Self::inputs(p, spec.id);
-                    let records = Arc::clone(&self.records);
                     let interrupt = faults.interrupt;
                     let spec = *spec;
                     tasks.spawn(async move {
-                        match spec.kind {
-                            UnitKind::EmitRecords { bucket } => {
-                                let bucket_recs = Self::bucket_records(&records, &map, bucket);
-                                if interrupt {
-                                    let _ = tokio::time::timeout(
-                                        Duration::from_millis(2),
-                                        job.emit_records(
-                                            &grant,
-                                            &map,
-                                            spec.id,
-                                            inputs.clone(),
-                                            bucket_recs.iter().cloned().map(Ok).collect::<Vec<_>>(),
-                                            &options,
-                                        ),
-                                    )
-                                    .await;
-                                }
-                                let receipt = job
-                                    .emit_records(
-                                        &grant,
-                                        &map,
-                                        spec.id,
-                                        inputs,
-                                        bucket_recs.into_iter().map(Ok).collect::<Vec<_>>(),
-                                        &options,
-                                    )
-                                    .await?;
-                                Ok(DriverUnitOutput {
-                                    receipt,
-                                    artifacts: Vec::new(),
-                                })
-                            }
-                            _ => {
-                                if interrupt {
-                                    let _ = tokio::time::timeout(
-                                        Duration::from_millis(2),
-                                        job.run_unit(
-                                            &grant,
-                                            &map,
-                                            spec.id,
-                                            inputs.clone(),
-                                            &options,
-                                        ),
-                                    )
-                                    .await;
-                                }
-                                let out = job
-                                    .run_unit(&grant, &map, spec.id, inputs, &options)
-                                    .await?;
-                                Ok(DriverUnitOutput {
-                                    receipt: out.receipt,
-                                    artifacts: out.artifacts,
-                                })
-                            }
+                        if interrupt {
+                            let _ = tokio::time::timeout(
+                                Duration::from_millis(2),
+                                job.run_unit(&grant, &map, spec.id, inputs.clone(), &options),
+                            )
+                            .await;
                         }
+                        job.run_unit(&grant, &map, spec.id, inputs, &options).await
                     });
                 }
             }
@@ -334,13 +334,14 @@ impl<B: Backend> Engine<B> {
         Ok(receipts)
     }
 
-    /// Runs the pure stages, claims an epoch, and runs every unit, stopping before
-    /// publication; returns the receipts and the grant.
-    pub async fn load(&self, faults: Faults) -> Result<(Prepared, WriterGrant, Vec<UnitReceipt>)> {
-        let mut prepared = self.prepare().await?;
-        let grant = self.workers[0].claim(&prepared.map).await?;
-        let receipts = self.run_units(&mut prepared, &grant, faults).await?;
-        Ok((prepared, grant, receipts))
+    /// Plans, claims an epoch, and runs every unit, stopping before publication; returns the
+    /// epoch, its grants, and every receipt (Wave 0 included).
+    pub async fn load(&self, faults: Faults) -> Result<(Prepared, Grants, Vec<UnitReceipt>)> {
+        let plan = self.plan().await?;
+        let (mut prepared, grants) = self.ingest(plan, faults).await?;
+        let mut receipts = prepared.ingest_receipts.clone();
+        receipts.extend(self.run_units(&mut prepared, &grants, faults).await?);
+        Ok((prepared, grants, receipts))
     }
 }
 

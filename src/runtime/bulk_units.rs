@@ -20,14 +20,14 @@ use tokio::sync::Semaphore;
 use crate::api::{
     BulkWorkerOptions, Error, ErrorKind, OperationOptions, PartitionKey, Record, Result, TreeId,
 };
+use crate::bulk::ShardPlan;
 use crate::bulk::receipt::{PartitionSpan, UnitReceipt};
 use crate::bulk::sharded::{
-    BucketLocations, InternalNodePlan, LeafAssignment, ShardRows, UpperTreeParams,
+    InternalNodePlan, LeafAssignment, ShardLocation, ShardRows, UpperTreeParams,
     build_shard_leaves_with_parallelism, encode_leaf_slice, encode_upper_tree_nodes,
-    plan_self_contained_tree, plan_shard_level2, plan_tree_top, shard_locations_by_bucket,
-    tree_key_digest_128, verify_bucket_locations,
+    ingest_records, plan_self_contained_tree, plan_shard_level2, plan_tree_top,
+    shard_locations_by_bucket, verify_bucket_locations,
 };
-use crate::bulk::spill::SortedSpillRecords;
 use crate::bulk::stage::{
     SHARD_KEY_STRIDE, ShardMap, ShardRole, TREE_TOP_KEY_BASE, UnitKind, heavy_tree_id,
     self_contained_tree_id, shard_key_base,
@@ -36,7 +36,7 @@ use crate::observe::labels::Operation;
 use crate::search::numeric::{TrainedCentroid, VectorKernel};
 use crate::storage::WriteLogicalTxn;
 use crate::storage::backend::{AdmissionBudget, Backend, HardLimits};
-use crate::storage::bulk_emit::{RecordGroupEntry, encode_record_group};
+use crate::storage::bulk_emit::{RecordGroupEntry, encode_record_group, encode_record_locations};
 use crate::storage::digest::MultisetDigest;
 use crate::storage::keys::TreeKey;
 use crate::storage::values::{IndexManifest, source};
@@ -293,18 +293,22 @@ impl<B: Backend> ChunkCommitPipeline<B> {
     }
 }
 
-/// Maximum records encoded per streamed `EmitRecords` sub-batch.
+/// Maximum records encoded per streamed `IngestBucket` or `EmitLocations` sub-batch.
 const MAX_RECORDS_PER_BATCH: usize = 16_384;
 
 // ============================================================================
 // Unit inputs, outputs, and tallies
 // ============================================================================
 
-/// Typed inputs of `EmitShard` and `EmitTreeTop` Build Units: the local driver's
-/// `ShuffleStore` or decoded Stage Artifacts.
+/// Typed inputs of `EmitShard`, `EmitTreeTop`, and `EmitLocations` Build Units: the local
+/// driver's `ShuffleStore` or decoded Stage Artifacts.
 pub(crate) trait UnitSource: Sync {
     /// Moves destination `shard`'s routed rows out of the source (`EmitShard`).
     fn take_shard_rows(&self, shard: u32) -> Result<ShardRows>;
+
+    /// Moves every shard's locations for Record-ID `bucket` out of the source
+    /// (`EmitLocations`).
+    fn take_bucket_locations(&self, bucket: u32) -> Result<Vec<ShardLocation>>;
 
     /// Moves all `(PartitionKey, TrainedCentroid)` entries emitted for heavy `(tree, shard)`
     /// out of the source (`EmitTreeTop`).
@@ -315,10 +319,10 @@ pub(crate) trait UnitSource: Sync {
     ) -> Result<Vec<(PartitionKey, TrainedCentroid)>>;
 }
 
-/// Artifacts derived by Wave 0 (`EmitShard`) units for Wave 1 units.
+/// Artifacts derived by `EmitShard` units for Wave 2 units.
 pub(crate) trait UnitSink: Sync {
     /// Emits per-Record-ID-bucket final locations produced by `shard`.
-    fn put_shard_locations(&self, shard: u32, by_bucket: Vec<BucketLocations>) -> Result<()>;
+    fn put_shard_locations(&self, shard: u32, by_bucket: Vec<Vec<ShardLocation>>) -> Result<()>;
 
     /// Emits `ShardUpper` `(PartitionKey, TrainedCentroid)` pairs for heavy `(tree, shard)`.
     fn put_shard_upper(
@@ -338,7 +342,7 @@ pub(crate) struct UnitTally {
     pub record_ids: Option<(Bytes, Bytes)>,
     pub partitions: Vec<PartitionSpan>,
     pub manifests: Vec<(Bytes, TreeId, PartitionKey)>,
-    pub location: MultisetDigest,
+    pub record: MultisetDigest,
     pub entry: MultisetDigest,
     pub partition: MultisetDigest,
     pub child: MultisetDigest,
@@ -395,7 +399,7 @@ impl UnitTally {
         self.manifests.sort_unstable();
         UnitReceipt {
             epoch: fence.epoch,
-            shard_map: fence.shard_map,
+            binding: fence.binding,
             unit,
             record_ids: self.record_ids,
             records: self.records,
@@ -403,7 +407,7 @@ impl UnitTally {
             kvs: self.kvs,
             partitions: self.partitions,
             tree_manifests: self.manifests,
-            location_digest: self.location,
+            record_digest: self.record,
             entry_digest: self.entry,
             partition_digest: self.partition,
             child_digest: self.child,
@@ -436,7 +440,8 @@ pub(crate) fn run_unit_body(
     match kind {
         UnitKind::EmitShard { shard } => ctx.emit_shard(shard, source, sink, sender, check),
         UnitKind::EmitTreeTop { tree } => ctx.emit_tree_top(tree, source, sender, check),
-        UnitKind::EmitRecords { .. } => Err(Error::invalid_argument()),
+        UnitKind::EmitLocations { bucket } => ctx.emit_locations(bucket, source, sender, check),
+        UnitKind::IngestBucket { .. } => Err(Error::invalid_argument()),
     }
 }
 
@@ -486,8 +491,8 @@ impl UnitContext<'_> {
         Ok(true)
     }
 
-    /// Wave 0: builds leaves for `shard`, emits its partitions directly into its disjoint
-    /// Partition Key slice, and writes `ShardLocations` (plus `ShardUpper` for multi-shard
+    /// Wave 1: builds leaves for `shard`, emits its partitions directly into its disjoint
+    /// Partition Key slice, and outputs `ShardLocations` (plus `ShardUpper` for multi-shard
     /// heavy trees).
     fn emit_shard(
         &self,
@@ -822,7 +827,34 @@ impl UnitContext<'_> {
         Ok(tally)
     }
 
-    /// Wave 1: plans and emits `TreeManifest`, `TreeReverse`, `ROOT`, and upper levels of one
+    /// Wave 2: verifies Record-ID `bucket`'s locations against its exact record count and
+    /// streams its `RecordLocation` KVs in strictly ascending Record-ID order.
+    ///
+    /// The written key set is exactly the bucket's Record IDs, fixed by Wave 0, so a retried
+    /// attempt overwrites every location an earlier attempt wrote.
+    fn emit_locations(
+        &self,
+        bucket: u32,
+        source: &dyn UnitSource,
+        sender: &ChunkCommitSender,
+        check: Check<'_>,
+    ) -> Result<UnitTally> {
+        let mut locs = source.take_bucket_locations(bucket)?;
+        verify_bucket_locations(bucket, self.map, &mut locs)?;
+        let mut tally = UnitTally::default();
+        for batch in locs.chunks(MAX_RECORDS_PER_BATCH) {
+            check()?;
+            let (kvs, digest) = encode_record_locations(self.manifest, self.hard_limits, batch)?;
+            tally.kvs += kvs.len() as u64;
+            tally.record += digest;
+            if !sender.send_kvs_blocking(kvs)? {
+                break;
+            }
+        }
+        Ok(tally)
+    }
+
+    /// Wave 2: plans and emits `TreeManifest`, `TreeReverse`, `ROOT`, and upper levels of one
     /// multi-shard heavy tree from its `ShardUpper` inputs.
     fn emit_tree_top(
         &self,
@@ -882,147 +914,108 @@ impl UnitContext<'_> {
     }
 }
 
-/// Strictly ascending record input for [`emit_records_body`]: either caller-streamed
-/// [`Record`]s (external `emit_records` and local `InMemory`) or spilled canonical source
-/// frames (local `Spilled`).
-pub(crate) enum SortedRecordSource<'a> {
-    Records(Box<dyn Iterator<Item = Result<Record>> + 'a>),
-    Spilled(SortedSpillRecords),
+/// Output of one `IngestBucket` unit besides its tally: per-source-shard row counts.
+pub(crate) struct IngestOutput {
+    pub tally: UnitTally,
+    pub shard_rows: Vec<u64>,
 }
 
-/// Wave 1 (`EmitRecords`): verifies global Record-ID uniqueness within `bucket` against
-/// `locs` before sending any KV, then streams `VectorRecord`, `OpaquePayload`, and
-/// `RecordLocation` in strictly ascending Record-ID order under `memory_share`.
+/// Wave 0 (`IngestBucket`): consumes the strictly ascending records of Record-ID `bucket`,
+/// rejecting a repeated Record ID with `RecordAlreadyExists` before any clustering runs,
+/// streams their `VectorRecord` and `OpaquePayload` KVs into `sender`, and hands their
+/// routed rows to `put_rows` in sub-batches bounded by `memory_share / 2`.
+///
+/// The written key set and bytes are a pure function of the input records, so a retried
+/// attempt rewrites exactly what an earlier attempt wrote.
 #[expect(
     clippy::too_many_arguments,
-    reason = "shared Wave 1 EmitRecords body for both external record streams and local ShuffleStore"
+    reason = "shared IngestBucket body for external record streams and the local ShuffleStore"
 )]
-pub(crate) fn emit_records_body(
+pub(crate) fn ingest_bucket_body(
     manifest: &IndexManifest,
-    map: &ShardMap,
+    kernel: &VectorKernel,
+    plan: &ShardPlan,
     bucket: u32,
     hard_limits: HardLimits,
     memory_share: usize,
-    locations: BucketLocations,
-    mut records: SortedRecordSource<'_>,
+    records: impl Iterator<Item = Result<Record>>,
+    put_rows: &mut dyn FnMut(Vec<ShardRows>) -> Result<()>,
     sender: &ChunkCommitSender,
     check: Check<'_>,
-) -> Result<UnitTally> {
-    let BucketLocations {
-        tree_digests,
-        mut locs,
-    } = locations;
-    // Global Record-ID uniqueness is verified per bucket before any of its KVs is sent.
-    verify_bucket_locations(bucket, map, &mut locs)?;
-    if let SortedRecordSource::Spilled(ref spilled) = records
-        && spilled.len() != locs.len()
-    {
-        return Err(corrupt());
+) -> Result<IngestOutput> {
+    if bucket >= plan.id_bucket_count() {
+        return Err(Error::invalid_argument());
     }
-
-    let mut tally = UnitTally {
-        records: locs.len() as u64,
-        record_ids: Some((locs[0].0.clone(), locs[locs.len() - 1].0.clone())),
-        ..UnitTally::default()
-    };
+    let mut tally = UnitTally::default();
+    let mut shard_rows = vec![0_u64; plan.total_shards as usize];
     let batch_byte_limit = (memory_share / 2).max(1);
-    let mut batch: Vec<RecordGroupEntry> = Vec::new();
-    let mut batch_bytes = 0_usize;
     let mut prev_id: Option<Bytes> = None;
-    let mut open = true;
-
-    for (idx, (expected_id, tree_id, leaf)) in locs.into_iter().enumerate() {
-        if idx.is_multiple_of(256) {
-            check()?;
-        }
-        let expected_tk_digest = *tree_digests.get(&tree_id).ok_or_else(corrupt)?;
-        let (fields_bytes, record_bytes, payload_bytes) = match &mut records {
-            SortedRecordSource::Records(iter) => {
-                let mut rec = iter.next().ok_or_else(Error::invalid_argument)??;
-                if let Some(prev) = &prev_id {
-                    match rec.id().cmp(prev) {
-                        std::cmp::Ordering::Equal => {
-                            return Err(Error::new(ErrorKind::RecordAlreadyExists));
-                        }
-                        std::cmp::Ordering::Less => return Err(Error::invalid_argument()),
-                        std::cmp::Ordering::Greater => {}
-                    }
-                }
-                if rec.id() != &expected_id {
-                    return Err(Error::invalid_argument());
-                }
-                let (actual_tk, fields_bytes, record_bytes, payload_bytes) =
-                    source::encode_serving_parts(manifest, &mut rec)?;
-                if tree_key_digest_128(&actual_tk) != expected_tk_digest {
-                    return Err(Error::invalid_argument());
-                }
-                prev_id = Some(expected_id.clone());
-                (fields_bytes, record_bytes, payload_bytes)
-            }
-            SortedRecordSource::Spilled(spilled) => {
-                let (actual_id, raw) = spilled.next_frame()?.ok_or_else(corrupt)?;
-                if actual_id != expected_id {
-                    return Err(corrupt());
-                }
-                let (decoded_id, actual_tk, fields_bytes, record_bytes, payload_bytes) =
-                    source::split_serving_bytes(manifest, raw)?;
-                if decoded_id != expected_id
-                    || tree_key_digest_128(&actual_tk) != expected_tk_digest
-                {
-                    return Err(corrupt());
-                }
-                (fields_bytes, record_bytes, payload_bytes)
-            }
-        };
-
-        let entry_bytes = record_bytes
-            .len()
-            .saturating_add(payload_bytes.as_ref().map_or(0, Bytes::len))
-            .saturating_add(128);
-        batch_bytes = batch_bytes.saturating_add(entry_bytes);
-        batch.push(RecordGroupEntry {
-            id: expected_id,
-            tree_id,
-            leaf,
-            fields_bytes,
-            record_bytes,
-            payload_bytes,
-        });
-
-        if batch.len() >= MAX_RECORDS_PER_BATCH || batch_bytes >= batch_byte_limit {
-            let (kvs, loc_lt) =
-                encode_record_group(manifest, hard_limits, std::mem::take(&mut batch), check)?;
-            batch_bytes = 0;
-            tally.kvs += kvs.len() as u64;
-            tally.location += loc_lt;
-            if !sender.send_kvs_blocking(kvs)? {
-                open = false;
+    let mut first_id: Option<Bytes> = None;
+    let mut records = records.peekable();
+    while records.peek().is_some() {
+        check()?;
+        let mut batch: Vec<Record> = Vec::new();
+        let mut entries: Vec<RecordGroupEntry> = Vec::new();
+        let mut batch_bytes = 0_usize;
+        while batch.len() < MAX_RECORDS_PER_BATCH && batch_bytes < batch_byte_limit {
+            let Some(item) = records.next() else {
                 break;
+            };
+            let mut record = item?;
+            if plan.id_bucket(record.id()) != bucket {
+                return Err(Error::invalid_argument());
             }
-        }
-    }
-
-    if open {
-        // Reject any extra trailing records beyond `locs`.
-        match &mut records {
-            SortedRecordSource::Records(iter) => {
-                if let Some(extra) = iter.next() {
-                    extra?;
-                    return Err(Error::invalid_argument());
+            if let Some(prev) = &prev_id {
+                match record.id().cmp(prev) {
+                    std::cmp::Ordering::Equal => {
+                        return Err(Error::new(ErrorKind::RecordAlreadyExists));
+                    }
+                    std::cmp::Ordering::Less => return Err(Error::invalid_argument()),
+                    std::cmp::Ordering::Greater => {}
                 }
             }
-            SortedRecordSource::Spilled(spilled) => {
-                if spilled.next_frame()?.is_some() {
-                    return Err(corrupt());
-                }
+            let (tree_key, fields_bytes, record_bytes, payload_bytes) =
+                source::encode_serving_parts(manifest, &mut record)?;
+            // The encoded record, its payload, and the decoded record held until routing.
+            batch_bytes = batch_bytes
+                .saturating_add(record_bytes.len().saturating_mul(2))
+                .saturating_add(payload_bytes.as_ref().map_or(0, Bytes::len))
+                .saturating_add(128);
+            prev_id = Some(record.id().clone());
+            if first_id.is_none() {
+                first_id = Some(record.id().clone());
             }
+            entries.push(RecordGroupEntry {
+                id: record.id().clone(),
+                tree_key,
+                fields_bytes,
+                record_bytes,
+                payload_bytes,
+            });
+            batch.push(record);
         }
-        if !batch.is_empty() {
-            let (kvs, loc_lt) = encode_record_group(manifest, hard_limits, batch, check)?;
-            tally.kvs += kvs.len() as u64;
-            tally.location += loc_lt;
-            let _ = sender.send_kvs_blocking(kvs)?;
+        let routed = ingest_records(
+            batch.into_iter().map(Ok),
+            manifest,
+            kernel,
+            plan,
+            hard_limits,
+            check,
+        )?;
+        tally.records += routed.record_count;
+        for (acc, rows) in shard_rows.iter_mut().zip(&routed.rows_by_shard) {
+            *acc = acc
+                .checked_add(rows.rows.len() as u64)
+                .ok_or_else(corrupt)?;
+        }
+        let (kvs, record_digest) = encode_record_group(manifest, hard_limits, entries, check)?;
+        tally.kvs += kvs.len() as u64;
+        tally.record += record_digest;
+        put_rows(routed.rows_by_shard)?;
+        if !sender.send_kvs_blocking(kvs)? {
+            break;
         }
     }
-    Ok(tally)
+    tally.record_ids = first_id.zip(prev_id);
+    Ok(IngestOutput { tally, shard_rows })
 }

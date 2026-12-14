@@ -9,7 +9,7 @@ ISA-dependent rounding differences.
 
 ## Decision
 
-1. **Run intra-shard flat balanced Lloyd inside Wave 0 (`EmitShard`).** Use
+1. **Run intra-shard flat balanced Lloyd inside `EmitShard`.** Use
    bounded intra-shard neighbor discovery rather than cross-shard halo
    refinement, with exact `f64` mover verification, capacity-safe greedy moves
    and 2-way mutual swaps, dirty-leaf centroid updates, clean-leaf skipping,

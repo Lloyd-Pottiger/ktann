@@ -13,18 +13,18 @@ use std::sync::{Arc, Mutex};
 use crate::api::{BulkBuildOptions, BulkWorkerOptions, Error, PartitionKey, Record, Result};
 use crate::bulk::artifact::{ArtifactKey, StageArtifact};
 use crate::bulk::sharded::{
-    BucketLocations, ScratchWriter, ShardRows, decode_shard_locations, decode_shard_slice,
-    decode_shard_upper, ingest_records, write_shard_locations, write_shard_rows, write_shard_upper,
+    ScratchWriter, ShardLocation, ShardRows, decode_shard_locations, decode_shard_slice,
+    decode_shard_upper, write_shard_locations, write_shard_rows, write_shard_upper,
 };
 use crate::bulk::stage::{BuildPlan, ScatterSummary, ShardMap, ShardMapData, UnitKind};
 use crate::bulk::{ShardPlan, UnitReceipt, WriterGrant, lock_mutex};
 use crate::search::numeric::{TrainedCentroid, VectorKernel};
-use crate::storage::backend::{Backend, HardLimits};
+use crate::storage::backend::Backend;
 use crate::storage::values::IndexManifest;
 
 use super::bulk_units::{
-    ChunkCommitPipeline, SortedRecordSource, StageEnv, UnitContext, UnitSink, UnitSource,
-    emit_records_body, run_unit_body,
+    ChunkCommitPipeline, StageEnv, UnitContext, UnitSink, UnitSource, ingest_bucket_body,
+    run_unit_body,
 };
 use super::{BulkContext, WriteFence, corrupt};
 
@@ -50,15 +50,10 @@ fn dedup(artifacts: Vec<StageArtifact>) -> Result<BTreeMap<ArtifactKey, StageArt
 }
 
 /// Builds the deterministic Build Plan from a caller-provided record sample.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "binds manifest, expected items, sample stream, scatter count, options, and cancellation"
-)]
 pub(crate) fn plan_from_sample(
     manifest: &IndexManifest,
     expected_items: u64,
     sample: impl IntoIterator<Item = Result<Record>>,
-    scatter_units: u32,
     build_options: BulkBuildOptions,
     memory_bytes: usize,
     parallelism: usize,
@@ -79,52 +74,8 @@ pub(crate) fn plan_from_sample(
         expected_items,
         build_options,
         memory_bytes as u64,
-        scatter_units,
         shard,
     )
-}
-
-/// Scatters one split (`unit`) of source records into `ScatterRows` and `ScatterSummary` artifacts.
-pub(crate) fn scatter_records(
-    manifest: &IndexManifest,
-    expected_items: u64,
-    plan: &BuildPlan,
-    unit: u32,
-    records: impl IntoIterator<Item = Result<Record>>,
-    hard_limits: HardLimits,
-    check: Check<'_>,
-) -> Result<Vec<StageArtifact>> {
-    if unit >= plan.scatter_units() {
-        return Err(invalid());
-    }
-    let shard = plan.bind(manifest, expected_items)?;
-    let kernel = manifest.vector_kernel()?;
-    let seg = ingest_records(records, manifest, kernel, &shard, hard_limits, check)?;
-    let digest = plan.digest();
-    let summary = ScatterSummary::new(
-        plan,
-        &shard,
-        unit,
-        seg.rows_by_shard
-            .iter()
-            .map(|r| r.rows.len() as u64)
-            .collect(),
-        seg.bucket_counts,
-    )?;
-    let mut out = Vec::new();
-    for (s, rows) in seg.rows_by_shard.iter().enumerate() {
-        if !rows.rows.is_empty() {
-            let key = ArtifactKey::ScatterRows {
-                scatter: unit,
-                shard: s as u32,
-            };
-            out.push(StageArtifact::build(digest, key, |w| {
-                write_shard_rows(w, manifest, rows)
-            })?);
-        }
-    }
-    out.push(summary.to_artifact(plan)?);
-    Ok(out)
 }
 
 /// Merges `ScatterSummary` artifacts into one summary artifact.
@@ -132,7 +83,8 @@ pub(crate) fn merge_summaries(plan: &BuildPlan, parts: &[StageArtifact]) -> Resu
     ScatterSummary::merge_all(plan, parts)?.to_artifact(plan)
 }
 
-/// Derives the Shard Map (and two-wave Build Unit schedule) from complete scatter summaries.
+/// Derives the Shard Map (and three-wave Build Unit schedule) from the complete
+/// `IngestBucket` summaries.
 pub(crate) fn shard_map(
     manifest: &IndexManifest,
     expected_items: u64,
@@ -141,7 +93,7 @@ pub(crate) fn shard_map(
 ) -> Result<ShardMap> {
     let shard = plan.bind(manifest, expected_items)?;
     let kernel = manifest.vector_kernel()?;
-    if plan.scatter_units() == 0 && parts.is_empty() {
+    if plan.id_buckets() == 0 && parts.is_empty() {
         return ShardMapData::build(plan, &shard, manifest, kernel, &[], Vec::new());
     }
     let summary = ScatterSummary::merge_all(plan, parts)?;
@@ -160,12 +112,13 @@ pub(crate) fn shard_map(
 // Build Unit inputs decoded from artifacts
 // ============================================================================
 
-/// Typed inputs of one `EmitShard` or `EmitTreeTop` Build Unit, decoded and checked for
-/// completeness before any backend write.
+/// Typed inputs of one `EmitShard`, `EmitTreeTop`, or `EmitLocations` Build Unit, decoded and
+/// checked for completeness before any backend write.
 #[derive(Default)]
 struct ArtifactInputs {
     shard_rows: Mutex<Option<ShardRows>>,
     shard_upper: Mutex<HashMap<u32, Vec<(PartitionKey, TrainedCentroid)>>>,
+    locations: Mutex<Vec<ShardLocation>>,
 }
 
 impl ArtifactInputs {
@@ -180,6 +133,7 @@ impl ArtifactInputs {
         let out = Self::default();
         let mut rows = matches!(kind, UnitKind::EmitShard { .. }).then(|| ShardRows::new(dim));
         let mut upper = HashMap::new();
+        let mut locations = Vec::new();
         for (key, artifact) in dedup(inputs)? {
             if artifact.plan() != map.plan_digest() || !map.consumers(&key).contains(&unit) {
                 return Err(invalid());
@@ -192,6 +146,9 @@ impl ArtifactInputs {
                 }
                 ArtifactKey::ShardUpper { shard, .. } => {
                     upper.insert(shard, decode_shard_upper(payload, dim)?);
+                }
+                ArtifactKey::ShardLocations { .. } => {
+                    decode_shard_locations(payload, manifest, &mut locations)?;
                 }
                 _ => return Err(invalid()),
             }
@@ -208,13 +165,17 @@ impl ArtifactInputs {
                 entry.active_shards.len() > 1
                     && entry.active_shards.iter().all(|s| upper.contains_key(s))
             }
-            UnitKind::EmitRecords { .. } => return Err(invalid()),
+            UnitKind::EmitLocations { bucket } => {
+                map.bucket_ids().get(bucket as usize).copied() == Some(locations.len() as u64)
+            }
+            UnitKind::IngestBucket { .. } => return Err(invalid()),
         };
         if !complete {
             return Err(invalid());
         }
         *lock_mutex(&out.shard_rows) = rows;
         *lock_mutex(&out.shard_upper) = upper;
+        *lock_mutex(&out.locations) = locations;
         Ok(out)
     }
 }
@@ -222,6 +183,10 @@ impl ArtifactInputs {
 impl UnitSource for ArtifactInputs {
     fn take_shard_rows(&self, _shard: u32) -> Result<ShardRows> {
         lock_mutex(&self.shard_rows).take().ok_or_else(corrupt)
+    }
+
+    fn take_bucket_locations(&self, _bucket: u32) -> Result<Vec<ShardLocation>> {
+        Ok(std::mem::take(&mut *lock_mutex(&self.locations)))
     }
 
     fn take_shard_upper(
@@ -235,34 +200,7 @@ impl UnitSource for ArtifactInputs {
     }
 }
 
-/// Decodes and validates `ShardLocations` artifacts for one `EmitRecords` unit before any write.
-fn decode_record_locations(
-    manifest: &IndexManifest,
-    map: &ShardMap,
-    unit: u32,
-    bucket: u32,
-    inputs: Vec<StageArtifact>,
-) -> Result<BucketLocations> {
-    let mut locations = BucketLocations::default();
-    for (key, artifact) in dedup(inputs)? {
-        if artifact.plan() != map.plan_digest() || !map.consumers(&key).contains(&unit) {
-            return Err(invalid());
-        }
-        match key {
-            ArtifactKey::ShardLocations { .. } => {
-                decode_shard_locations(artifact.payload(), manifest, &mut locations)?;
-            }
-            _ => return Err(invalid()),
-        }
-    }
-    let expected = map.bucket_ids().get(bucket as usize).copied();
-    if expected != Some(locations.locs.len() as u64) || locations.is_empty() {
-        return Err(invalid());
-    }
-    Ok(locations)
-}
-
-/// Artifacts derived by one Wave 0 `EmitShard` unit, encoded as it produces them.
+/// Artifacts derived by one `EmitShard` unit, encoded as it produces them.
 struct ArtifactOutputs {
     plan: [u8; 32],
     dim: usize,
@@ -282,7 +220,7 @@ impl ArtifactOutputs {
 }
 
 impl UnitSink for ArtifactOutputs {
-    fn put_shard_locations(&self, shard: u32, by_bucket: Vec<BucketLocations>) -> Result<()> {
+    fn put_shard_locations(&self, shard: u32, by_bucket: Vec<Vec<ShardLocation>>) -> Result<()> {
         for (bucket, locs) in by_bucket.into_iter().enumerate() {
             if !locs.is_empty() {
                 self.push(
@@ -309,8 +247,9 @@ impl UnitSink for ArtifactOutputs {
     }
 }
 
-/// Runs one `EmitShard` or `EmitTreeTop` Build Unit under `grant`, returning its receipt and
-/// derived artifacts. Inputs are validated before any backend write.
+/// Runs one `EmitShard`, `EmitTreeTop`, or `EmitLocations` Build Unit under `grant`,
+/// returning its receipt and derived artifacts. Inputs are validated before any backend
+/// write.
 pub(crate) async fn run_unit<B: Backend>(
     bulk: &mut BulkContext<'_, B>,
     index: &IndexManifest,
@@ -321,11 +260,11 @@ pub(crate) async fn run_unit<B: Backend>(
     options: &BulkWorkerOptions,
 ) -> Result<(UnitReceipt, Vec<StageArtifact>)> {
     options.validate()?;
-    if map.digest() != grant.shard_map() {
+    if map.digest() != grant.binding() {
         return Err(invalid());
     }
     let spec = map.unit(unit)?;
-    if matches!(spec.kind, UnitKind::EmitRecords { .. }) {
+    if matches!(spec.kind, UnitKind::IngestBucket { .. }) {
         return Err(invalid());
     }
     let heavy_trees = map.bind(index)?;
@@ -379,62 +318,90 @@ pub(crate) async fn run_unit<B: Backend>(
     Ok((tally.into_receipt(fence, unit), artifacts))
 }
 
-/// Runs one Wave 1 `EmitRecords` Build Unit under `grant`, joining `locations`
-/// (`ShardLocations` artifacts) against a strictly ascending Record-ID stream of `records`.
+/// Runs Wave 0 `IngestBucket` unit `bucket` of `plan` under the plan-bound `grant` over the
+/// bucket's strictly ascending record stream, returning its receipt plus its `ScatterRows`
+/// artifacts and one `ScatterSummary`.
 #[expect(
     clippy::too_many_arguments,
-    reason = "binds the job identity, grant, map, unit, locations, record stream, and worker options"
+    reason = "binds the job identity, grant, plan, bucket, record stream, and worker options"
 )]
-pub(crate) async fn emit_records<B, I>(
+pub(crate) async fn ingest_bucket<B, I>(
     bulk: &mut BulkContext<'_, B>,
     index: &IndexManifest,
+    expected_items: u64,
     grant: WriterGrant,
-    map: ShardMap,
-    unit: u32,
-    locations: Vec<StageArtifact>,
+    plan: BuildPlan,
+    bucket: u32,
     records: I,
     options: &BulkWorkerOptions,
-) -> Result<UnitReceipt>
+) -> Result<(UnitReceipt, Vec<StageArtifact>)>
 where
     B: Backend,
     I: IntoIterator<Item = Result<Record>> + Send + 'static,
 {
     options.validate()?;
-    if map.digest() != grant.shard_map() {
+    if plan.digest() != grant.binding() || bucket >= plan.id_buckets() {
         return Err(invalid());
     }
-    let UnitKind::EmitRecords { bucket } = map.unit(unit)?.kind else {
-        return Err(invalid());
-    };
-    map.bind(index)?;
+    let shard = plan.bind(index, expected_items)?;
     let hard_limits = bulk.backend().hard_limits();
-    let (manifest, map_c) = (index.clone(), map.clone());
-    let locs = bulk
-        .compute(move |_| decode_record_locations(&manifest, &map_c, unit, bucket, locations))
-        .await?;
-
     let fence = WriteFence::from(grant);
     let env = StageEnv::new(bulk, index, fence, options)?;
     env.check_fence().await?;
 
     let (pipeline, sender) = ChunkCommitPipeline::new(&env);
-    let (manifest, map_c, memory_share) = (index.clone(), map.clone(), options.memory_bytes);
+    let (manifest, memory_share) = (index.clone(), options.memory_bytes);
     let body = env
         .spawn_cpu(move |ctrl| {
             let check = || crate::runtime::check_control(ctrl);
-            emit_records_body(
+            let kernel = manifest.vector_kernel()?;
+            let dim = manifest.config().dimension();
+            let mut rows: Vec<ShardRows> = (0..shard.total_shards)
+                .map(|_| ShardRows::new(dim))
+                .collect();
+            let output = ingest_bucket_body(
                 &manifest,
-                &map_c,
+                kernel,
+                &shard,
                 bucket,
                 hard_limits,
                 memory_share,
-                locs,
-                SortedRecordSource::Records(Box::new(records.into_iter())),
+                records.into_iter(),
+                &mut |routed| {
+                    for (acc, part) in rows.iter_mut().zip(routed) {
+                        acc.append(part);
+                    }
+                    Ok(())
+                },
                 &sender,
                 &check,
-            )
+            )?;
+            let digest = plan.digest();
+            let mut artifacts = Vec::new();
+            for (s, part) in rows.iter().enumerate() {
+                if !part.rows.is_empty() {
+                    let key = ArtifactKey::ScatterRows {
+                        scatter: bucket,
+                        shard: s as u32,
+                    };
+                    artifacts.push(StageArtifact::build(digest, key, |w| {
+                        write_shard_rows(w, &manifest, part)
+                    })?);
+                }
+            }
+            artifacts.push(
+                ScatterSummary::new(
+                    &plan,
+                    &shard,
+                    bucket,
+                    output.shard_rows,
+                    output.tally.records,
+                )?
+                .to_artifact(&plan)?,
+            );
+            Ok((output.tally, artifacts))
         })
         .await;
-    let tally = pipeline.finish(body).await?;
-    Ok(tally.into_receipt(fence, unit))
+    let (tally, artifacts) = pipeline.finish(body).await?;
+    Ok((tally.into_receipt(fence, bucket), artifacts))
 }

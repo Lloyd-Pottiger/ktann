@@ -53,16 +53,19 @@ impl fmt::Debug for BuildRequest {
 /// Authoritative index-scoped state of one `Building` Logical Index (`0x05`).
 ///
 /// Combines the immutable [`BuildRequest`] with the monotonic claimed epoch (`0` while
-/// unclaimed, `>= 1` once claimed under `get_for_update`) and the bound Shard Map digest
-/// and unit count. Deleted atomically when the Index Manifest transitions to `Active`.
+/// unclaimed, `>= 1` once claimed under `get_for_update`), the claimed Build Plan digest,
+/// and the Shard Map digest and unit count bound after Wave 0. Deleted atomically when the
+/// Index Manifest transitions to `Active`.
 #[derive(Clone, Eq, PartialEq)]
 pub struct BuildState {
     pub(crate) request: BuildRequest,
     /// `0` when freshly reserved (unclaimed); `>= 1` once a driver claims an epoch.
     pub(crate) epoch: u64,
-    /// SHA-256 of the Shard Map the epoch is bound to; `[0; 32]` while reserved.
+    /// SHA-256 of the Build Plan the epoch is bound to; `[0; 32]` while reserved.
+    pub(crate) plan: [u8; 32],
+    /// SHA-256 of the Shard Map bound after Wave 0; `[0; 32]` until bound.
     pub(crate) shard_map: [u8; 32],
-    /// Number of Build Units in the bound Shard Map.
+    /// `IngestBucket` units while ingesting, then every Build Unit of the bound Shard Map.
     pub(crate) units: u32,
 }
 
@@ -73,6 +76,7 @@ impl BuildState {
         Self {
             request,
             epoch: 0,
+            plan: [0; 32],
             shard_map: [0; 32],
             units: 0,
         }
@@ -86,10 +90,10 @@ impl BuildState {
 
     pub(crate) fn validate(&self) -> Result<()> {
         if self.epoch == 0 {
-            if self.shard_map != [0; 32] || self.units != 0 {
+            if self.plan != [0; 32] || self.shard_map != [0; 32] || self.units != 0 {
                 return Err(Error::invalid_argument());
             }
-        } else if self.shard_map == [0; 32] {
+        } else if self.plan == [0; 32] {
             return Err(Error::invalid_argument());
         }
         Ok(())
@@ -111,6 +115,7 @@ pub(super) fn encode(encoder: &mut Encoder, state: &BuildState) -> Result<()> {
     encoder.bytes(&state.request.request_id);
     encoder.u64(state.request.expected_items);
     encoder.u64(state.epoch);
+    encoder.bytes(&state.plan);
     encoder.bytes(&state.shard_map);
     encoder.u32(state.units);
     Ok(())
@@ -120,11 +125,13 @@ pub(super) fn decode(decoder: &mut Decoder) -> Result<BuildState> {
     let request_id = decoder.array()?;
     let expected_items = decoder.u64()?;
     let epoch = decoder.u64()?;
+    let plan = decoder.array()?;
     let shard_map = decoder.array()?;
     let units = decoder.u32()?;
     let value = BuildState {
         request: BuildRequest::new(request_id, expected_items),
         epoch,
+        plan,
         shard_map,
         units,
     };

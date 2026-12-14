@@ -11,13 +11,10 @@ use crate::api::{
 use crate::storage::keys::TreeKey;
 
 use super::data::{
-    decode_fields, encode_fields, encode_typed_value, encode_vector, validate_fields,
-    validate_vector, visit_typed_value_bytes,
+    decode_fields, decode_vector, encode_fields, encode_typed_value, encode_vector,
+    visit_typed_value_bytes,
 };
-use super::record::{
-    OpaquePayload, decode_record_id, encode_opaque_payload, encode_opaque_payload_bytes,
-    encode_record_id,
-};
+use super::record::{decode_record_id, encode_opaque_payload_bytes, encode_record_id};
 use super::wire::{Decoder, Encoder};
 use super::{IndexManifest, TAG_VECTOR_RECORD, ValueKind, corrupt};
 
@@ -64,9 +61,8 @@ pub(crate) fn estimated_record_bytes(config: &IndexConfig, record: &Record) -> R
 
 // Spill source frame layout:
 // `[sized16<u8 record_id>][TAG_VECTOR_RECORD][vector][fields][has_payload][optional payload]`
-// Placing `record_id` ahead of `[TAG_VECTOR_RECORD][vector][fields]` allows both
-// `peek_record_id` during sorted spill indexing and zero-copy `split_serving_bytes`
-// slicing of the serving `LogicalKey::Record` value body directly from the spill buffer.
+// Placing `record_id` ahead of `[TAG_VECTOR_RECORD][vector][fields]` allows
+// `peek_record_id` during sorted spill indexing without decoding the record.
 pub(crate) fn encode(config: &IndexConfig, record: &mut Record) -> Result<Vec<u8>> {
     record.validate(config.dimension(), config.fields())?;
     let mut encoder = Encoder::raw();
@@ -79,6 +75,25 @@ pub(crate) fn encode(config: &IndexConfig, record: &mut Record) -> Result<Vec<u8
         encoder.sized_bytes(payload, MAX_PAYLOAD_BYTES)?;
     }
     encoder.finish()
+}
+
+/// Decodes one canonical spill frame written by [`encode`] back into its [`Record`];
+/// malformed or noncanonical bytes are `Corruption`.
+pub(crate) fn decode(config: &IndexConfig, bytes: Bytes) -> Result<Record> {
+    let mut decoder = Decoder::raw(bytes)?;
+    let id = decode_record_id(&mut decoder)?;
+    if decoder.u8()? != TAG_VECTOR_RECORD {
+        return Err(corrupt());
+    }
+    let vector = decode_vector(&mut decoder, config.dimension())?;
+    let fields = decode_fields(&mut decoder, config.fields())?;
+    let mut record = Record::new(id, vector, fields).map_err(|_| corrupt())?;
+    if decoder.bool()? {
+        let payload = decoder.sized_bytes(MAX_PAYLOAD_BYTES)?;
+        record = record.with_payload(payload).map_err(|_| corrupt())?;
+    }
+    decoder.finish()?;
+    Ok(record)
 }
 
 /// Reads only the leading `[u16 len][record_id]` prefix from a canonical spill frame.
@@ -139,65 +154,6 @@ pub(crate) fn encode_serving_parts(
     };
 
     Ok((tree_key, fields_bytes, record_bytes, payload_bytes))
-}
-
-/// Validates a canonical source spill frame in place, extracts its canonical `TreeKey` and
-/// field-projection bytes, and slices out the persistent `VectorRecord` wire body (plus optional
-/// encoded `OpaquePayload`) without pinning large payload tails.
-pub(crate) fn split_serving_bytes(
-    manifest: &IndexManifest,
-    bytes: Bytes,
-) -> Result<(Bytes, TreeKey, Bytes, Bytes, Option<Bytes>)> {
-    let config = manifest.config();
-    let mut decoder = Decoder::raw(bytes.clone())?;
-    let id_view = decode_record_id(&mut decoder)?;
-    validate_id(&id_view).map_err(|_| corrupt())?;
-    let id = Bytes::copy_from_slice(&id_view);
-    let vec_record_start = decoder.position();
-    if decoder.u8()? != TAG_VECTOR_RECORD {
-        return Err(corrupt());
-    }
-    validate_vector(&mut decoder, config.dimension())?;
-    let fields_start = decoder.position();
-    let (tree_key, decoded_fields) = if config.tree_key_fields().is_empty() {
-        validate_fields(&mut decoder, config.fields())?;
-        (TreeKey::encode(&[], &[]).map_err(|_| corrupt())?, None)
-    } else {
-        let fields = decode_fields(&mut decoder, config.fields())?;
-        let tk = project_tree_key(manifest, &fields).map_err(|_| corrupt())?;
-        (tk, Some(fields))
-    };
-    let vec_record_end = decoder.position();
-    let fields_bytes = if manifest.leaf_field_schemas().is_empty() {
-        Bytes::new()
-    } else if let Some(fields) = decoded_fields {
-        let leaf_fields = manifest
-            .project_leaf_fields(&fields)
-            .map_err(|_| corrupt())?;
-        let mut enc = Encoder::new(ValueKind::LeafEntry);
-        encode_fields(&mut enc, manifest.leaf_field_schemas(), &leaf_fields)
-            .map_err(|_| corrupt())?;
-        let encoded = enc.finish().map_err(|_| corrupt())?;
-        Bytes::copy_from_slice(&encoded[1..])
-    } else {
-        Bytes::copy_from_slice(&bytes[fields_start..vec_record_end])
-    };
-    let record_bytes = if bytes.len().saturating_sub(vec_record_end) > 64 {
-        Bytes::copy_from_slice(&bytes[vec_record_start..vec_record_end])
-    } else {
-        bytes.slice(vec_record_start..vec_record_end)
-    };
-    let payload_bytes = if decoder.bool()? {
-        let raw_payload = decoder.sized_bytes(MAX_PAYLOAD_BYTES)?;
-        let payload = OpaquePayload::new(raw_payload).map_err(|_| corrupt())?;
-        let mut enc = Encoder::new(ValueKind::OpaquePayload);
-        encode_opaque_payload(&mut enc, &payload)?;
-        Some(Bytes::from(enc.finish()?))
-    } else {
-        None
-    };
-    decoder.finish()?;
-    Ok((id, tree_key, fields_bytes, record_bytes, payload_bytes))
 }
 
 /// Encodes a record's non-Tree-Key fields for Bulk Build scratch rows.
