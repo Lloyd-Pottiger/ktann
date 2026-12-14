@@ -71,6 +71,8 @@ pub(crate) use lifecycle::RetryPolicy;
 /// callers that must know cleanup completed should call `shutdown` explicitly.
 pub struct Runtime<B: Backend> {
     handle: Arc<RuntimeHandle<B>>,
+    /// Deadline and cancellation applied to every operation on this handle.
+    operation: OperationOptions,
 }
 
 impl<B: Backend> Runtime<B> {
@@ -87,25 +89,7 @@ impl<B: Backend> Runtime<B> {
         expected_items: u64,
         request_id: [u8; 32],
     ) -> Result<crate::api::BulkBuildJob<B>> {
-        self.start_bulk_build_with_control(
-            name,
-            config,
-            expected_items,
-            request_id,
-            OperationOptions::default(),
-        )
-        .await
-    }
-
-    /// Reserves a Bulk Build with explicit cancellation and deadline control.
-    pub async fn start_bulk_build_with_control(
-        &self,
-        name: &str,
-        config: IndexConfig,
-        expected_items: u64,
-        request_id: [u8; 32],
-        control: OperationOptions,
-    ) -> Result<crate::api::BulkBuildJob<B>> {
+        let control = self.operation.clone();
         let name = IndexName::new(name)?;
         config.validate()?;
         let request = crate::storage::values::BuildRequest::new(request_id, expected_items);
@@ -138,16 +122,7 @@ impl<B: Backend> Runtime<B> {
 
     /// Recovers a Bulk Build's persisted identity without reading source data.
     pub async fn open_bulk_build(&self, name: &str) -> Result<crate::api::BulkBuildJob<B>> {
-        self.open_bulk_build_with_control(name, OperationOptions::default())
-            .await
-    }
-
-    /// Recovers a Bulk Build with explicit cancellation and deadline control.
-    pub async fn open_bulk_build_with_control(
-        &self,
-        name: &str,
-        options: OperationOptions,
-    ) -> Result<crate::api::BulkBuildJob<B>> {
+        let options = self.operation.clone();
         let name = IndexName::new(name)?;
         let retry = lifecycle::RetryPolicy::from_config(self.config());
         let (manifest, request) = self
@@ -211,9 +186,24 @@ impl<B: Backend> Runtime<B> {
                     config,
                 }),
             }),
+            operation: OperationOptions::default(),
         };
         runtime.handle.inner.start_maintenance();
         Ok(runtime)
+    }
+
+    /// Returns a handle whose every operation runs under `operation`
+    /// (deadline and cancellation); the original handle is unchanged.
+    ///
+    /// Clones of the returned handle keep the same control. Handles that
+    /// operations return, such as an `Index` from
+    /// `open_index`, start with default control.
+    #[must_use]
+    pub fn with_operation(&self, operation: OperationOptions) -> Self {
+        Self {
+            operation,
+            ..self.clone()
+        }
     }
 
     /// Returns the validated process-local configuration.
@@ -235,17 +225,7 @@ impl<B: Backend> Runtime<B> {
     /// [`ErrorKind::IndexAlreadyExists`], and a Building same-name index
     /// returns [`ErrorKind::IndexBuilding`].
     pub async fn create_index(&self, name: &str, config: IndexConfig) -> Result<Index<B>> {
-        self.create_index_with_control(name, config, OperationOptions::default())
-            .await
-    }
-
-    /// Creates one Logical Index with explicit operation control.
-    pub async fn create_index_with_control(
-        &self,
-        name: &str,
-        config: IndexConfig,
-        options: OperationOptions,
-    ) -> Result<Index<B>> {
+        let options = self.operation.clone();
         let name = IndexName::new(name)?;
         config.validate()?;
         let retry = lifecycle::RetryPolicy::from_config(self.config());
@@ -275,16 +255,7 @@ impl<B: Backend> Runtime<B> {
     /// an unsupported or malformed Manifest fails closed before a handle is
     /// returned.
     pub async fn open_index(&self, name: &str) -> Result<Index<B>> {
-        self.open_index_with_control(name, OperationOptions::default())
-            .await
-    }
-
-    /// Opens one Logical Index with explicit operation control.
-    pub async fn open_index_with_control(
-        &self,
-        name: &str,
-        options: OperationOptions,
-    ) -> Result<Index<B>> {
+        let options = self.operation.clone();
         let name = IndexName::new(name)?;
         let retry = lifecycle::RetryPolicy::from_config(self.config());
         let manifest = self
@@ -306,16 +277,7 @@ impl<B: Backend> Runtime<B> {
     /// Index Name mapping in one transaction. Safe to retry after a commit of
     /// unknown outcome.
     pub async fn drop_index(&self, name: &str) -> Result<()> {
-        self.drop_index_with_control(name, OperationOptions::default())
-            .await
-    }
-
-    /// Drops one Logical Index with explicit operation control.
-    pub async fn drop_index_with_control(
-        &self,
-        name: &str,
-        options: OperationOptions,
-    ) -> Result<()> {
+        let options = self.operation.clone();
         let name = IndexName::new(name)?;
         let (options, _drop_guard) = compute::drop_guarded_options(&options);
         let retry = lifecycle::RetryPolicy::from_config(self.config());
@@ -379,6 +341,7 @@ impl<B: Backend> Clone for Runtime<B> {
     fn clone(&self) -> Self {
         Self {
             handle: Arc::clone(&self.handle),
+            operation: self.operation.clone(),
         }
     }
 }

@@ -266,10 +266,8 @@ async fn validation_empty_leaf_only_budgets_and_control() {
         cancellation.cancel();
         assert_eq!(
             index
-                .search_with_control(
-                    request(2, false),
-                    OperationOptions::default().with_cancellation(cancellation)
-                )
+                .with_operation(OperationOptions::default().with_cancellation(cancellation))
+                .search(request(2, false))
                 .await
                 .unwrap_err()
                 .kind(),
@@ -277,10 +275,8 @@ async fn validation_empty_leaf_only_budgets_and_control() {
         );
         assert_eq!(
             index
-                .search_with_control(
-                    request(2, false),
-                    OperationOptions::default().with_deadline(Instant::now())
-                )
+                .with_operation(OperationOptions::default().with_deadline(Instant::now()))
+                .search(request(2, false))
                 .await
                 .unwrap_err()
                 .kind(),

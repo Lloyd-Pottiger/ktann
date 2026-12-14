@@ -737,7 +737,8 @@ async fn bulk_controls_cancel_before_lifecycle_changes() {
     let control = ktann::api::OperationOptions::default().with_cancellation(cancelled);
     assert_eq!(
         runtime
-            .start_bulk_build_with_control("bulk", config(), 0, REQUEST_ID, control.clone())
+            .with_operation(control.clone())
+            .start_bulk_build("bulk", config(), 0, REQUEST_ID)
             .await
             .unwrap_err()
             .kind(),
@@ -749,7 +750,11 @@ async fn bulk_controls_cancel_before_lifecycle_changes() {
         .await
         .unwrap();
     assert_eq!(
-        job.abort_with_control(control).await.unwrap_err().kind(),
+        job.with_operation(control)
+            .abort()
+            .await
+            .unwrap_err()
+            .kind(),
         ErrorKind::Cancelled
     );
     assert_eq!(

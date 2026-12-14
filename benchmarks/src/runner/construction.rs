@@ -162,7 +162,7 @@ pub(super) async fn verify_measured_state<B: Backend>(
 ) -> Result<(), String> {
     let started = phase_started(spec, "final verification");
     let report = index
-        .verify(verify_options(spec, None)?)
+        .verify(verify_options(spec)?)
         .await
         .map_err(|error| error_at("verify measured state", error))?;
     if !report.complete || !report.issues.is_empty() {
@@ -342,7 +342,8 @@ pub(super) async fn verified_topology<B: Backend>(
     deadline: Instant,
 ) -> Result<Topology, String> {
     let report = index
-        .verify(verify_options(spec, Some(deadline))?)
+        .with_operation(OperationOptions::default().with_deadline(deadline))
+        .verify(verify_options(spec)?)
         .await
         .map_err(|error| error_at(phase, error))?;
     if !report.complete || !report.issues.is_empty() {
@@ -372,21 +373,15 @@ pub(super) async fn verified_topology<B: Backend>(
 }
 
 /// Applies larger verification bounds only to the declared million-vector profile.
-fn verify_options(spec: &ScenarioSpec, deadline: Option<Instant>) -> Result<VerifyOptions, String> {
-    let options = if spec.profile == "large" {
+fn verify_options(spec: &ScenarioSpec) -> Result<VerifyOptions, String> {
+    if spec.profile == "large" {
         VerifyOptions::default()
             .with_object_limit(10_000_000)
             .and_then(|options| options.with_memory_limit_bytes(1 << 30))
-            .map_err(|error| error_at("configure verification", error))?
+            .map_err(|error| error_at("configure verification", error))
     } else {
-        VerifyOptions::default()
-    };
-    Ok(match deadline {
-        Some(deadline) => {
-            options.with_operation_options(OperationOptions::default().with_deadline(deadline))
-        }
-        None => options,
-    })
+        Ok(VerifyOptions::default())
+    }
 }
 
 /// Returns the bounded setup and maintenance-drain allowance for a profile.
@@ -477,7 +472,6 @@ async fn prepare_bulk_index<B: Backend>(
             },
             bulk_options,
             worker,
-            OperationOptions::default(),
         )
         .await
         .map_err(|e| error_at("complete bulk index", e))?;

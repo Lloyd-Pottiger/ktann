@@ -1194,22 +1194,17 @@ impl Driver {
                 "deadline-expired",
             ),
         };
+        let index = self.index().with_operation(options);
         let result = match mutation {
-            DrawnMutation::Insert { vector, tag, .. } => self
-                .index()
-                .insert_with_control(record(&mutation.id(), vector, *tag), options)
+            DrawnMutation::Insert { vector, tag, .. } => index
+                .insert(record(&mutation.id(), vector, *tag))
                 .await
                 .map(|_| ()),
-            DrawnMutation::Upsert { vector, tag, .. } => self
-                .index()
-                .upsert_with_control(record(&mutation.id(), vector, *tag), options)
+            DrawnMutation::Upsert { vector, tag, .. } => index
+                .upsert(record(&mutation.id(), vector, *tag))
                 .await
                 .map(|_| ()),
-            DrawnMutation::Delete { .. } => self
-                .index()
-                .delete_with_control(mutation.id(), options)
-                .await
-                .map(|_| ()),
+            DrawnMutation::Delete { .. } => index.delete(mutation.id()).await.map(|_| ()),
         };
         let error = result.expect_err("step {n}: a {label} operation must not run");
         assert_eq!(

@@ -556,10 +556,8 @@ async fn telemetry_redaction_and_metric_contract_cover_all_paths() {
     token.cancel();
     assert_eq!(
         cancellable
-            .search_with_control(
-                search_request(2),
-                OperationOptions::default().with_cancellation(token),
-            )
+            .with_operation(OperationOptions::default().with_cancellation(token))
+            .search(search_request(2))
             .await
             .expect_err("cancelled search")
             .kind(),
@@ -567,10 +565,8 @@ async fn telemetry_redaction_and_metric_contract_cover_all_paths() {
     );
     assert_eq!(
         cancellable
-            .search_with_control(
-                search_request(2),
-                OperationOptions::default().with_deadline(Instant::now()),
-            )
+            .with_operation(OperationOptions::default().with_deadline(Instant::now()))
+            .search(search_request(2))
             .await
             .expect_err("expired search")
             .kind(),

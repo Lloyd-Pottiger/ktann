@@ -35,8 +35,8 @@ use std::time::Instant;
 #[cfg(feature = "benchmark")]
 use crate::api::PartitionKey;
 use crate::api::{
-    Error, ErrorKind, Result, SearchBudgetExhaustion, SearchBudgetUsage, SearchBudgets,
-    SearchOutcome, SearchRequest,
+    Error, ErrorKind, GetOptions, Result, SearchBudgetExhaustion, SearchBudgetUsage, SearchBudgets,
+    SearchHit, SearchOutcome, SearchRequest,
 };
 use crate::observe::labels::SearchStage;
 use crate::observe::metrics;
@@ -50,7 +50,7 @@ use crate::search::plan::{
     TreeKeyEnumeration, TreeKeyPlan, open_coalesced_enumeration, plan_tree_keys,
 };
 use crate::search::predicate::CompiledFilter;
-use crate::search::rerank::exact_rerank_validated;
+use crate::search::rerank::{exact_rerank_validated, record_load_batch};
 use crate::search::traverse::{LeafObserver, TraversalRequest, traverse};
 use crate::storage::ReadLogicalTxn;
 use crate::storage::backend::{Backend, ReadOps, ScanLimits};
@@ -62,7 +62,7 @@ use crate::storage::values::{
 
 use super::OperationContext;
 use super::lifecycle::RetryPolicy;
-use super::reads::{retry_read, validate_raw_active_manifest};
+use super::reads::{retry_read, stored_record, validate_raw_active_manifest};
 
 /// The page bounds for Tree Manifest directory enumeration.
 ///
@@ -104,6 +104,8 @@ pub(crate) struct PreparedSearch {
     routing: Box<[f32]>,
     filter: CompiledFilter,
     plan: Option<TreeKeyPlan>,
+    /// Per-hit record projection read from the search snapshot, if requested.
+    records: Option<GetOptions>,
 }
 
 impl PreparedSearch {
@@ -142,6 +144,7 @@ impl PreparedSearch {
             routing,
             filter,
             plan,
+            records: options.records(),
         })
     }
 }
@@ -347,8 +350,12 @@ async fn search_attempt<B: Backend>(
     metrics::search_stage_finished(SearchStage::ExactReranking, rerank_duration);
 
     let exact_rerank_candidates = rerank.exact_rerank_candidates();
+    let mut hits = rerank.into_hits();
+    if let Some(projection) = prepared.records {
+        project_hit_records(&mut txn, &mut hits, projection, &|| context.checkpoint()).await?;
+    }
     let outcome = SearchOutcome {
-        hits: rerank.into_hits(),
+        hits,
         usage: SearchBudgetUsage {
             scanned_tree_keys: enumeration.scanned_tree_keys(),
             visited_partitions,
@@ -364,6 +371,42 @@ async fn search_attempt<B: Backend>(
     metrics::search_budget(&outcome.usage, &outcome.exhausted);
     Ok(outcome)
 }
+
+/// Attaches each hit's Record Group read from the search snapshot.
+///
+/// Hits were reranked from Vector Records in this snapshot, so an absent group
+/// contradicts the snapshot and fails closed as `Corruption`. Reads run in
+/// bounded point-read batches (smaller with payloads, which reach 64 KiB each).
+async fn project_hit_records<T: ReadOps>(
+    txn: &mut ReadLogicalTxn<'_, T>,
+    hits: &mut [SearchHit],
+    projection: GetOptions,
+    check: &(impl Fn() -> Result<()> + Sync),
+) -> Result<()> {
+    let include_payload = projection.includes_payload();
+    let dimension = txn.require_manifest()?.config().dimension();
+    let batch = if include_payload {
+        PAYLOAD_PROJECTION_BATCH
+    } else {
+        record_load_batch(dimension)
+    };
+    let mut ids = Vec::with_capacity(batch.min(hits.len()));
+    for chunk in hits.chunks_mut(batch) {
+        check()?;
+        ids.clear();
+        ids.extend(chunk.iter().map(|hit| hit.id().clone()));
+        let groups = txn.read_record_groups(&ids, include_payload).await?;
+        for (hit, group) in chunk.iter_mut().zip(groups) {
+            let group = group.ok_or_else(|| Error::new(ErrorKind::Corruption))?;
+            hit.set_record(stored_record(hit.id().clone(), include_payload, group));
+        }
+    }
+    Ok(())
+}
+
+/// Hits per projection batch with payloads, keeping in-flight payload bytes
+/// near 4 MiB at the 64 KiB payload maximum.
+const PAYLOAD_PROJECTION_BATCH: usize = 64;
 
 /// Opens one read transaction and coalesces Manifest validation with either
 /// speculative root `[Header, LeafCounter]` prefetch (on a warm root hint

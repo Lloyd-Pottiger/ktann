@@ -191,6 +191,15 @@ impl IndexConfig {
         &self.fields
     }
 
+    /// Returns the position of the uniquely named field, for building
+    /// [`Predicate`](super::Predicate)s by name.
+    #[must_use]
+    pub fn field_id(&self, name: &str) -> Option<FieldId> {
+        let position = self.fields.iter().position(|field| field.name() == name)?;
+        // `with_fields` bounds the schema to `MAX_FIELDS`, so positions fit.
+        u16::try_from(position).ok().map(FieldId)
+    }
+
     /// Returns the ordered Tree Key field positions.
     #[must_use]
     pub fn tree_key_fields(&self) -> &[FieldId] {

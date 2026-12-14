@@ -154,8 +154,9 @@ async fn cancellation_and_deadline_interrupt_precommit_backoff() {
                     cancel.cancel();
                 }
             };
+            let scoped = index.with_operation(options);
             let (result, ()) = tokio::time::timeout(Duration::from_secs(2), async {
-                tokio::join!(index.insert_with_control(record(), options), interrupt)
+                tokio::join!(scoped.insert(record()), interrupt)
             })
             .await
             .unwrap();
