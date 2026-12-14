@@ -111,6 +111,7 @@ struct ConcurrencyLimits {
     dim: usize,
     mean_id_bytes: u64,
     mean_meta_bytes: u64,
+    mean_record_bytes: u64,
     min_leaf: u32,
     refinement_rounds: u8,
     effective_mem: usize,
@@ -152,7 +153,8 @@ impl ConcurrencyLimits {
             .clamp(1, cap)
     }
 
-    /// Concurrent Wave 0 `IngestBucket` units sized to the largest bucket's routed rows
+    /// Concurrent Wave 0 `IngestBucket` units sized to the largest bucket's loaded records and
+    /// routed rows
     /// (`<= 8` so `rec` readers plus `vec` writers stay `<= 64` FDs).
     fn ingest_units(self, max_bucket_rows: u64) -> usize {
         let cap = self.parallelism.clamp(1, 8);
@@ -162,6 +164,7 @@ impl ConcurrencyLimits {
         let entry_bytes = (self.dim as u64)
             .saturating_mul(4)
             .saturating_add(self.mean_meta_bytes)
+            .saturating_add(self.mean_record_bytes)
             .saturating_add(self.mean_id_bytes.saturating_mul(4))
             .saturating_add(INGEST_ENTRY_OVERHEAD);
         let bucket_bytes = max_bucket_rows.saturating_mul(entry_bytes).max(1);
@@ -282,6 +285,7 @@ impl<B: Backend> PipelineContext<B> {
             dim: manifest.config().dimension(),
             mean_id_bytes: shard.sampled_mean_id_bytes,
             mean_meta_bytes: shard.sampled_mean_meta_bytes,
+            mean_record_bytes: shard.sampled_mean_record_bytes,
             min_leaf: manifest.config().min_leaf_partition_entries(),
             refinement_rounds: build_options.refinement_rounds,
             effective_mem: options.memory_bytes,
@@ -929,6 +933,7 @@ mod tests {
             dim: 768,
             mean_id_bytes: 16,
             mean_meta_bytes: 32,
+            mean_record_bytes: 768 * 4 + 64,
             min_leaf: 64,
             refinement_rounds: 4,
             effective_mem: 512 * mib,

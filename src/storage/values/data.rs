@@ -25,13 +25,6 @@ pub(super) fn decode_vector(decoder: &mut Decoder, dimension: usize) -> Result<B
     decoder.canonical_f32s(dimension)
 }
 
-pub(super) fn validate_vector<B: AsRef<[u8]>>(
-    decoder: &mut Decoder<B>,
-    dimension: usize,
-) -> Result<()> {
-    decoder.validate_canonical_f32s(dimension)
-}
-
 /// Encodes schema-directed typed fields without a redundant count prefix
 /// (`IndexManifest` provides exact schema length; 0 bytes when `schema` is empty).
 pub(super) fn encode_fields(

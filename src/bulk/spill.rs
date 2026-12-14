@@ -11,7 +11,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{BufReader, BufWriter, Read, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -64,38 +64,6 @@ pub(crate) fn corrupt() -> Error {
 
 fn io_error(error: std::io::Error) -> Error {
     Error::with_source(ErrorKind::Other, error)
-}
-
-/// Reads `buf.len()` bytes starting at `offset` from `file` without mutating the cursor on Unix.
-fn read_at_exact(file: &File, mut buf: &mut [u8], mut offset: u64) -> Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::FileExt;
-        while !buf.is_empty() {
-            match file.read_at(buf, offset) {
-                Ok(0) => return Err(corrupt()),
-                Ok(n) => {
-                    buf = &mut buf[n..];
-                    offset = offset.checked_add(n as u64).ok_or_else(corrupt)?;
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(e) => return Err(io_error(e)),
-            }
-        }
-        Ok(())
-    }
-    #[cfg(not(unix))]
-    {
-        let mut reader = file;
-        reader.seek(SeekFrom::Start(offset)).map_err(io_error)?;
-        reader.read_exact(buf).map_err(|e| {
-            if e.kind() == std::io::ErrorKind::UnexpectedEof {
-                corrupt()
-            } else {
-                io_error(e)
-            }
-        })
-    }
 }
 
 /// Test-only file-open and peak-simultaneous-FD tracker (zero-sized in production builds).
@@ -871,92 +839,29 @@ impl SpillBatch {
         Ok(())
     }
 
-    /// Indexes spilled canonical source records for `partition` by Record ID without loading
-    /// record bodies into memory, rejects duplicate Record IDs with `RecordAlreadyExists`,
-    /// and yields raw source frames in strict ascending Record-ID order while unlinking files
-    /// on drop.
-    fn open_sorted_records(
+    /// Reads every spilled canonical source frame of `partition` sequentially (unlinking its
+    /// files), sorts them by Record ID, and rejects duplicate Record IDs with
+    /// `RecordAlreadyExists`. Record-ID buckets are sized so one bucket fits
+    /// `memory_bytes / 4`, so the bucket is held in memory instead of re-read by random
+    /// per-record reads.
+    fn load_sorted_records(
         &self,
         partition: u32,
-        quota: Arc<ScratchQuota>,
+        quota: &ScratchQuota,
         check: &dyn Fn() -> Result<()>,
-    ) -> Result<SortedSpillRecords> {
-        let paths = self.files_for(partition)?.to_vec();
-        let mut reader = SortedSpillRecords {
-            paths: paths.clone(),
-            files: Vec::with_capacity(paths.len()),
-            entries: Vec::new(),
-            pos: 0,
-            quota,
-        };
-        for (file_idx, path) in paths.iter().enumerate() {
-            check()?;
-            let mut tracked = TrackedReader::open(path, &self.fds)?;
-            let file_len = tracked.file.metadata().map_err(io_error)?.len();
-            let mut offset = 0_u64;
-            let mut seen = 0_u64;
-            while let Some((_part, body_len)) = read_frame_header(&mut tracked.file)? {
-                if seen.is_multiple_of(64) {
-                    check()?;
-                }
-                seen += 1;
-                let body_offset = offset
-                    .checked_add(FRAME_HEADER_BYTES as u64)
-                    .ok_or_else(corrupt)?;
-                let next_offset = body_offset
-                    .checked_add(body_len as u64)
-                    .ok_or_else(corrupt)?;
-                if next_offset > file_len {
-                    return Err(corrupt());
-                }
-                let id = source::peek_record_id(&mut tracked.file)?;
-                reader.entries.push((id, file_idx, body_offset, body_len));
-                tracked
-                    .file
-                    .seek(SeekFrom::Start(next_offset))
-                    .map_err(io_error)?;
-                offset = next_offset;
-            }
-            reader.files.push(tracked);
-        }
-        reader.entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-        if reader.entries.windows(2).any(|w| w[0].0 == w[1].0) {
+    ) -> Result<Vec<Bytes>> {
+        let mut frames: Vec<(Bytes, Bytes)> = Vec::new();
+        self.consume_frames(partition, quota, check, |body| {
+            let body = Bytes::copy_from_slice(body);
+            let id = source::frame_record_id(&body)?;
+            frames.push((id, body));
+            Ok(())
+        })?;
+        frames.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        if frames.windows(2).any(|w| w[0].0 == w[1].0) {
             return Err(Error::new(ErrorKind::RecordAlreadyExists));
         }
-        Ok(reader)
-    }
-}
-
-/// Streams spilled source records for one Record-ID bucket in strictly ascending ID order
-/// with bounded memory (`O(batch)` body bytes) and unlinks the bucket's spill files on drop.
-pub(crate) struct SortedSpillRecords {
-    paths: Vec<PathBuf>,
-    files: Vec<TrackedReader>,
-    entries: Vec<(Bytes, usize, u64, usize)>,
-    pos: usize,
-    quota: Arc<ScratchQuota>,
-}
-
-impl SortedSpillRecords {
-    /// Reads the next raw canonical source frame in strict ascending Record-ID order.
-    pub(crate) fn next_frame(&mut self) -> Result<Option<(Bytes, Bytes)>> {
-        let Some((id, file_idx, offset, len)) = self.entries.get(self.pos) else {
-            return Ok(None);
-        };
-        let mut buf = vec![0_u8; *len];
-        read_at_exact(&self.files[*file_idx].file, &mut buf, *offset)?;
-        let id = id.clone();
-        self.pos += 1;
-        Ok(Some((id, Bytes::from(buf))))
-    }
-}
-
-impl Drop for SortedSpillRecords {
-    fn drop(&mut self) {
-        self.files.clear();
-        for path in &self.paths {
-            let _ = remove_scratch_file(path, &self.quota);
-        }
+        Ok(frames.into_iter().map(|(_, body)| body).collect())
     }
 }
 
@@ -1513,7 +1418,7 @@ impl VecShuffleCursor {
 /// `IngestBucket`: either in-memory records or bounded-memory sorted spill frames.
 pub(crate) enum BucketRecords {
     InMemory(std::vec::IntoIter<Record>),
-    Spilled(SortedSpillRecords, IndexConfig),
+    Spilled(std::vec::IntoIter<Bytes>, IndexConfig),
 }
 
 impl Iterator for BucketRecords {
@@ -1522,11 +1427,7 @@ impl Iterator for BucketRecords {
     fn next(&mut self) -> Option<Result<Record>> {
         match self {
             Self::InMemory(iter) => iter.next().map(Ok),
-            Self::Spilled(spilled, config) => match spilled.next_frame() {
-                Ok(Some((_, raw))) => Some(source::decode(config, raw)),
-                Ok(None) => None,
-                Err(e) => Some(Err(e)),
-            },
+            Self::Spilled(frames, config) => frames.next().map(|raw| source::decode(config, raw)),
         }
     }
 }
@@ -1567,7 +1468,7 @@ impl RecordShuffleBatch {
             }
             (RecordShuffleBatchKind::Spilled(rec), ShuffleBackend::Spilled { quota, .. }) => {
                 Ok(BucketRecords::Spilled(
-                    rec.open_sorted_records(bucket, Arc::clone(quota), check)?,
+                    rec.load_sorted_records(bucket, quota, check)?.into_iter(),
                     config.clone(),
                 ))
             }
@@ -1827,13 +1728,11 @@ mod tests {
         let mut iter = shuffle.into_batches(None, &ok).unwrap();
         let batch = iter.next_batch(&ok).unwrap().unwrap();
         {
-            let mut sorted = batch
-                .open_sorted_records(1, Arc::clone(&quota), &ok)
-                .unwrap();
-            let mut ids = Vec::new();
-            while let Some((id, _)) = sorted.next_frame().unwrap() {
-                ids.push(id);
-            }
+            let sorted = batch.load_sorted_records(1, &quota, &ok).unwrap();
+            let ids: Vec<Bytes> = sorted
+                .iter()
+                .map(|frame| source::frame_record_id(frame).unwrap())
+                .collect();
             assert_eq!(
                 ids,
                 vec![
@@ -1845,7 +1744,7 @@ mod tests {
         }
         assert_eq!(
             batch
-                .open_sorted_records(2, Arc::clone(&quota), &ok)
+                .load_sorted_records(2, &quota, &ok)
                 .err()
                 .unwrap()
                 .kind(),

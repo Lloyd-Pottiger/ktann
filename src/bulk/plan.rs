@@ -99,8 +99,8 @@ pub(crate) struct ShardPlan {
 
 /// Record-ID bucket count before the sample's distinct-ID limit: about `16,384` rows per
 /// bucket up to [`MAX_ID_BUCKETS`], raised so one `IngestBucket` unit's working set (its
-/// routed rows of `row_bytes` each plus ID copies, estimated from the sampled means) fits
-/// `memory_bytes / 4` at any `N`.
+/// source records and routed rows, `row_bytes` each, plus ID copies, estimated from the
+/// sampled means) fits `memory_bytes / 4` at any `N`.
 fn id_bucket_target(
     total_items: u64,
     row_bytes: u64,
@@ -303,9 +303,11 @@ impl ShardPlan {
         let sampled_mean_id_bytes = sample_id_bytes / sample_len as u64;
         let sampled_mean_meta_bytes = sample_meta_bytes / sample_len as u64;
         let sampled_mean_record_bytes = sample_record_bytes / sample_len as u64;
+        // A spilled bucket holds its loaded source frames and its routed rows.
         let routed_row_bytes = (config.dimension() as u64)
             .saturating_mul(4)
-            .saturating_add(sampled_mean_meta_bytes);
+            .saturating_add(sampled_mean_meta_bytes)
+            .saturating_add(sampled_mean_record_bytes);
         let desired_buckets = id_bucket_target(
             total_items,
             routed_row_bytes,

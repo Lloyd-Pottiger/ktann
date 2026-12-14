@@ -1,12 +1,9 @@
 //! Schema-directed source record encoding and serving projection for Bulk Build.
 
-use std::io::Read;
-
 use bytes::Bytes;
 
 use crate::api::{
-    Error, ErrorKind, IndexConfig, MAX_PAYLOAD_BYTES, MAX_RECORD_ID_BYTES, Record, Result, Value,
-    validate_id,
+    Error, IndexConfig, MAX_PAYLOAD_BYTES, MAX_RECORD_ID_BYTES, Record, Result, Value, validate_id,
 };
 use crate::storage::keys::TreeKey;
 
@@ -61,8 +58,8 @@ pub(crate) fn estimated_record_bytes(config: &IndexConfig, record: &Record) -> R
 
 // Spill source frame layout:
 // `[sized16<u8 record_id>][TAG_VECTOR_RECORD][vector][fields][has_payload][optional payload]`
-// Placing `record_id` ahead of `[TAG_VECTOR_RECORD][vector][fields]` allows
-// `peek_record_id` during sorted spill indexing without decoding the record.
+// Placing `record_id` ahead of `[TAG_VECTOR_RECORD][vector][fields]` lets
+// `frame_record_id` sort spilled frames without decoding the record.
 pub(crate) fn encode(config: &IndexConfig, record: &mut Record) -> Result<Vec<u8>> {
     record.validate(config.dimension(), config.fields())?;
     let mut encoder = Encoder::raw();
@@ -96,21 +93,20 @@ pub(crate) fn decode(config: &IndexConfig, bytes: Bytes) -> Result<Record> {
     Ok(record)
 }
 
-/// Reads only the leading `[u16 len][record_id]` prefix from a canonical spill frame.
-pub(crate) fn peek_record_id(reader: &mut impl Read) -> Result<Bytes> {
-    let mut len_buf = [0_u8; 2];
-    reader
-        .read_exact(&mut len_buf)
-        .map_err(|e| Error::with_source(ErrorKind::Other, e))?;
-    let len = usize::from(u16::from_be_bytes(len_buf));
-    if len == 0 || len > MAX_RECORD_ID_BYTES {
+/// Returns the Record ID of a canonical spill frame from its leading `[u16 len][record_id]`
+/// prefix without decoding the record.
+pub(crate) fn frame_record_id(frame: &Bytes) -> Result<Bytes> {
+    let len = usize::from(u16::from_be_bytes(
+        frame
+            .get(..2)
+            .ok_or_else(corrupt)?
+            .try_into()
+            .map_err(|_| corrupt())?,
+    ));
+    if len == 0 || len > MAX_RECORD_ID_BYTES || frame.len() < 2 + len {
         return Err(corrupt());
     }
-    let mut id = vec![0_u8; len];
-    reader
-        .read_exact(&mut id)
-        .map_err(|e| Error::with_source(ErrorKind::Other, e))?;
-    let id = Bytes::from(id);
+    let id = frame.slice(2..2 + len);
     validate_id(&id).map_err(|_| corrupt())?;
     Ok(id)
 }

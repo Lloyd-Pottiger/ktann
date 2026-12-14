@@ -474,8 +474,9 @@ non-Tree-Key filter fields and `OpaquePayload`):
   conservation. All-to-all shuffles (`rec`, `vec`, `loc`) flow through a 2-level
   bounded-FD layout (`<= 64` direct per-partition files, `65..=4,096` one split
   pass, strictly `<= 64` simultaneous open FDs across every phase); each `rec`
-  bucket is indexed by Record ID (rejecting duplicates) and streamed in sorted
-  sub-batches bounded by `memory_bytes / 2`; compact `upper-*` files unlink when
+  bucket (sized to fit `memory_bytes / 4`) is read sequentially, sorted by
+  Record ID in memory (rejecting duplicates), and streamed in sub-batches bounded by
+  `memory_bytes / 2`; compact `upper-*` files unlink when
   `EmitTreeTop` consumes them; and `ScratchDir` removes the directory when the attempt ends, including
   on error or cancellation (only a process crash leaves one behind).
 
@@ -536,7 +537,7 @@ widen that spread.
   (tamper, version, and noncanonical rejection), every publication equation
   against forged receipt sets, and unified 2-level `ShuffleStore` (`<= 64`
   direct, `<= 4,096` 2-level, `> 4,096` rejection, cross-group remapping,
-  peak open FDs `<= 64`, `SortedSpillRecords` duplicate rejection and sorted
+  peak open FDs `<= 64`, sequential `rec` bucket loading with duplicate rejection and sorted
   streaming, and `ScratchQuota` enforcement and release).
 - `tests/bulk_build/distributed.rs` with the reference external engine in
   `tests/support/bulk_driver.rs` (concurrent workers with separate Runtimes
