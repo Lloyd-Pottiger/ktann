@@ -117,20 +117,28 @@ fn id_bucket_target(total_items: u64, mean_id_bytes: u64, memory_bytes: usize) -
 /// the tree has three levels only while its shard count fits under one root. Shards grow
 /// (up to `mem_cap_rows`) until at most `3/4 * max_internal` remain, leaving root headroom
 /// for sampling error and skewed shards that split into two level-2 nodes. Trees too large
-/// for three levels even with one full level-2 node per shard keep `base_rows`, since larger
-/// shards would only cost memory and parallelism without removing a level.
+/// for three levels even with one full level-2 node per shard, or whose memory cap stops
+/// growth while more than `max_internal` shards remain, keep `base_rows`, since larger shards
+/// would only cost memory and parallelism without removing a level.
 fn three_level_shard_rows(
     est_rows: u64,
     base_rows: usize,
     mem_cap_rows: usize,
     config: &IndexConfig,
 ) -> usize {
-    let root_children = (u64::from(config.max_internal_partition_entries()) * 3 / 4).max(1);
+    let max_internal = u64::from(config.max_internal_partition_entries());
+    let root_children = (max_internal * 3 / 4).max(1);
     let fit = est_rows.div_ceil(root_children);
     if fit > super::stage::three_level_row_threshold(config) {
         return base_rows;
     }
-    base_rows.max(usize::try_from(fit).map_or(mem_cap_rows, |fit| fit.min(mem_cap_rows)))
+    let grown = usize::try_from(fit).map_or(mem_cap_rows, |fit| fit.min(mem_cap_rows));
+    // Growth that memory caps short of one root still leaves four levels: keep the smaller
+    // shards rather than paying larger units for no query benefit.
+    if grown <= base_rows || est_rows.div_ceil(grown as u64) > max_internal {
+        return base_rows;
+    }
+    grown
 }
 
 #[derive(Eq, PartialEq, Ord, PartialOrd)]
@@ -1622,6 +1630,46 @@ mod tests {
     /// gets at most `3/4 * max_internal` shards (one shard-local level-2 node each) once
     /// memory allows, instead of `4 * min_internal * max_leaf = 131,072`-row shards whose
     /// `> max_internal` level-2 nodes force a fourth level.
+    /// End to end through `build_from_sample` with a small internal fan-out: the old
+    /// `max(4 * min_internal * max_leaf, 16,384)`-row target would give a 3-level heavy tree
+    /// more shards (one level-2 node each) than one root's `3/4 * max_internal`, while the
+    /// grown target keeps them under it.
+    #[test]
+    fn build_from_sample_sizes_three_level_heavy_shards_under_one_root() {
+        let config = IndexConfig::new(2, Metric::L2)
+            .unwrap()
+            .with_internal_partition_entries(4, 128)
+            .unwrap();
+        let max_internal = u64::from(config.max_internal_partition_entries());
+        let manifest = IndexManifest::new(
+            crate::storage::values::IndexLifecycle::Building,
+            crate::api::LogicalIndexId::new(1).unwrap(),
+            config.clone(),
+            [3; 32],
+        )
+        .unwrap();
+        // The sample stands for `total` rows, so the plan sizes a 2M-row tree from it.
+        let total = 2_000_000_u64;
+        assert!(total > super::super::stage::three_level_row_threshold(&config));
+        let old_target = 16_384_u64;
+        assert!(total.div_ceil(old_target) > max_internal * 3 / 4);
+        let sample = (0..16_384_u32).map(|i| {
+            let x = (i.wrapping_mul(2_654_435_761) % 10_007) as f32;
+            let y = (i.wrapping_mul(40_503) % 9_973) as f32;
+            Record::new(Bytes::copy_from_slice(&i.to_be_bytes()), vec![x, y], vec![])
+        });
+        let (plan, seen) =
+            ShardPlan::build_from_sample(sample, total, &manifest, 1_024, 64 << 20, 2, &|| Ok(()))
+                .unwrap();
+        assert_eq!(seen, 16_384);
+        assert_eq!(plan.heavy_trees.len(), 1);
+        let shards = u64::from(plan.heavy_trees[0].shard_count);
+        assert!(
+            shards >= 2 && shards <= max_internal * 3 / 4,
+            "{shards} shards"
+        );
+    }
+
     #[test]
     fn three_level_shard_rows_keep_level2_nodes_under_one_root() {
         let config = IndexConfig::new(768, Metric::Cosine).unwrap();
@@ -1652,12 +1700,24 @@ mod tests {
             three_level_shard_rows(1_000_000_000, small, small, &config),
             small
         );
-        // Partial growth stays within memory.
-        let mid = mem_cap(2 << 30);
+        // Growth capped by memory short of one root would leave four levels with larger
+        // units, so it keeps the base target: 1B @ 2 GiB (5,961 shards) and 3B @ 8 GiB
+        // (4,471 shards of 671k rows).
         assert_eq!(
-            three_level_shard_rows(1_000_000_000, base, mid, &config),
-            mid
+            three_level_shard_rows(1_000_000_000, base, mem_cap(2 << 30), &config),
+            base
         );
+        assert_eq!(
+            three_level_shard_rows(3_000_000_000, base, mem_cap(8 << 30), &config),
+            base
+        );
+        // Any grown target fits every level-2 node under one root.
+        for n in [500_000_000_u64, 1_000_000_000, 2_000_000_000, 3_000_000_000] {
+            for memory in [1_usize << 30, 2 << 30, 4 << 30, 8 << 30, 16 << 30, 64 << 30] {
+                let target = three_level_shard_rows(n, base, mem_cap(memory), &config);
+                assert!(target == base || shards(n, target) <= max_internal);
+            }
+        }
 
         // 10B rows need four levels regardless; small trees already fit.
         assert_eq!(
