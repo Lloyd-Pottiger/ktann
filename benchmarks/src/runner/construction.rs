@@ -260,6 +260,24 @@ fn observe_topology_progress(
     *unchanged_rounds
 }
 
+/// Returns whether an unsettled topology that stayed unchanged for
+/// `unchanged_rounds` audits over `unchanged_for` has conclusively stalled.
+///
+/// A partition can become actionable with no direct Fixup offer: a count
+/// change no single writer observed crossing a threshold, or the source leaf
+/// of a delete or move-out, which foreground writes never read. Its
+/// Maintenance Hint is then admitted by the hint confirmation scan that every
+/// write schedules about `1 s` later, so no progress is conclusive only after
+/// the topology stayed unchanged for longer than that.
+fn progress_is_stalled(unchanged_rounds: u32, unchanged_for: Duration) -> bool {
+    const MIN_UNCHANGED_ROUNDS: u32 = 2;
+    // Coupled by value to the Runtime's private `HINT_CONFIRMATION_DELAY`
+    // (`1 s`, `src/runtime/fixup/scanner.rs`): this window must exceed it plus
+    // one scan and admission, so raise it whenever that delay grows.
+    const HINT_CONFIRMATION_WINDOW: Duration = Duration::from_secs(2);
+    unchanged_rounds >= MIN_UNCHANGED_ROUNDS && unchanged_for >= HINT_CONFIRMATION_WINDOW
+}
+
 /// Drains scheduled work and accepts the first complete settled topology audit.
 pub(super) async fn settle_and_drain_topology<B: Backend>(
     index: &Index<MeasuredBackend<B>>,
@@ -267,12 +285,11 @@ pub(super) async fn settle_and_drain_topology<B: Backend>(
     metric_capture: &MetricCapture,
     deadline: Instant,
 ) -> Result<(Topology, f64), String> {
-    const MAX_UNCHANGED_ROUNDS: u32 = 2;
-
     let mut maintenance_drain_seconds = 0.0;
     let mut round = 1_u32;
     let mut previous_topology = None;
     let mut unchanged_rounds = 0_u32;
+    let mut unchanged_since = Instant::now();
     loop {
         let drain_phase = format!("maintenance drain {round}");
         let drain_started = Instant::now();
@@ -298,13 +315,17 @@ pub(super) async fn settle_and_drain_topology<B: Backend>(
         if topology_is_settled(&topology, index.config()) {
             return Ok((topology, maintenance_drain_seconds));
         }
-        if observe_topology_progress(&topology, &mut previous_topology, &mut unchanged_rounds)
-            >= MAX_UNCHANGED_ROUNDS
-        {
+        let unchanged =
+            observe_topology_progress(&topology, &mut previous_topology, &mut unchanged_rounds);
+        if unchanged == 0 {
+            unchanged_since = Instant::now();
+        }
+        if progress_is_stalled(unchanged, unchanged_since.elapsed()) {
             return Err(format!(
-                "topology made no observable progress across {unchanged_rounds} settlement rounds: \
-                 records={}, partitions={}, entries={}, actionable={}, transitional={}, \
+                "topology made no observable progress across {unchanged_rounds} settlement rounds \
+                 ({:.1}s): records={}, partitions={}, entries={}, actionable={}, transitional={}, \
                  max_entries_by_level={:?}",
+                unchanged_since.elapsed().as_secs_f64(),
                 topology.vector_records,
                 topology.partitions,
                 topology.entries,
@@ -607,5 +628,15 @@ mod tests {
             observe_topology_progress(&progressed, &mut previous, &mut unchanged_rounds),
             2
         );
+    }
+
+    #[test]
+    fn unchanged_audits_stall_only_after_the_hint_confirmation_window() {
+        // Two quick unchanged audits (about 0.5 s) can precede the hint
+        // confirmation scan that admits an unoffered actionable partition.
+        assert!(!progress_is_stalled(2, Duration::from_millis(510)));
+        assert!(!progress_is_stalled(8, Duration::from_millis(1_900)));
+        assert!(!progress_is_stalled(1, Duration::from_secs(5)));
+        assert!(progress_is_stalled(2, Duration::from_secs(2)));
     }
 }

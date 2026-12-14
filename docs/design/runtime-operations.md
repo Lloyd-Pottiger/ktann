@@ -71,8 +71,12 @@ mutation and topology completion paths offer actionable Fixup keys directly to
 `FixupQueue`; search is strictly read-only and never touches maintenance state
 or storage. Eligibility follows the committed Header: threshold-crossing
 `Ready` partitions and durable split/merge source states are actionable;
-healthy `Ready` and `ReceivingSplit` targets are not. Queue full, duplicate
-admission, or worker loss is observable without affecting correctness.
+healthy `Ready` and `ReceivingSplit` targets are not. A duplicate offer of a
+pending key coalesces; a duplicate offer of a running key, whether direct or
+admitted from a `HintScanner` page, also coalesces but requeues the key when
+its turn ends, because that turn may have read its
+snapshot before the offering commit and settled on stale state. Queue full or
+worker loss is observable without affecting correctness.
 
 Every actionable partition carries an advisory zero-value `MaintenanceHint` key
 (`0x08`, hash-sharded by a `u16` `xxh3_64(tree_id_be || pk_be)` bucket prefix):

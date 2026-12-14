@@ -115,13 +115,28 @@ fn backlog_delta(before: usize, after: usize) -> isize {
         .saturating_sub(isize::try_from(before).unwrap_or(isize::MAX))
 }
 
+/// The outcome of [`FixupQueue::admit_hinted`].
+enum HintAdmission {
+    /// The partition was offered, coalesced, or dropped.
+    Admission(FixupAdmission),
+    /// A remote-progress probe deferred the partition for this long.
+    Deferred(Duration),
+}
+
 /// Bounded, deduplicating FIFO queue for process-local Fixups.
 ///
 /// `admitted` holds every key with a slot (pending or running) so offers during
-/// execution coalesce instead of queueing behind the running worker.
+/// execution coalesce instead of queueing behind the running worker. An offer
+/// that coalesces into a *running* key is not dropped: the running turn may
+/// have read its snapshot before the offering commit and settle on stale
+/// state, so the key is marked in `rerun` and requeued when that turn ends.
 struct FixupQueue {
     pending: VecDeque<FixupOffer>,
     admitted: HashSet<FixupKey>,
+    /// Admitted keys a worker is executing; disjoint from `pending`.
+    running: HashSet<FixupKey>,
+    /// Running keys offered again during their turn (a subset of `running`).
+    rerun: HashSet<FixupKey>,
     capacity: usize,
     stats: FixupStats,
     closed: bool,
@@ -136,6 +151,8 @@ impl FixupQueue {
         Self {
             pending: VecDeque::new(),
             admitted: HashSet::new(),
+            running: HashSet::new(),
+            rerun: HashSet::new(),
             capacity,
             stats: FixupStats::default(),
             closed: false,
@@ -149,13 +166,8 @@ impl FixupQueue {
 
     fn offer(&mut self, key: FixupKey, manifest: &Arc<IndexManifest>) -> FixupAdmission {
         debug_assert!(!self.closed);
-        if self.admitted.contains(&key) {
-            self.stats.duplicate = self.stats.duplicate.saturating_add(1);
-            return FixupAdmission::Duplicate;
-        }
-        if self.backlog() >= self.capacity {
-            self.stats.saturated = self.stats.saturated.saturating_add(1);
-            return FixupAdmission::Saturated;
+        if let Some(refused) = self.refuse(&key) {
+            return refused;
         }
         self.admitted.insert(key);
         self.pending.push_back(FixupOffer {
@@ -164,6 +176,44 @@ impl FixupQueue {
         });
         self.stats.enqueued = self.stats.enqueued.saturating_add(1);
         FixupAdmission::Enqueued
+    }
+
+    /// Returns why `key` cannot take a new slot, counting the refusal: an
+    /// already admitted key coalesces as a duplicate (marking a running key
+    /// for [rerun](Self::take_rerun)), and a full queue drops the offer.
+    /// Every admission path — direct offers and `HintScanner` pages — goes
+    /// through here, so a running key is never silently dropped.
+    fn refuse(&mut self, key: &FixupKey) -> Option<FixupAdmission> {
+        if self.admitted.contains(key) {
+            if self.running.contains(key) {
+                self.rerun.insert(*key);
+            }
+            self.stats.duplicate = self.stats.duplicate.saturating_add(1);
+            return Some(FixupAdmission::Duplicate);
+        }
+        if self.backlog() >= self.capacity {
+            self.stats.saturated = self.stats.saturated.saturating_add(1);
+            return Some(FixupAdmission::Saturated);
+        }
+        None
+    }
+
+    /// Admits one actionable partition found by a `HintScanner` page: refused
+    /// like a direct [offer](Self::offer), otherwise deferred when `probe`
+    /// returns a remote-progress wait, otherwise offered.
+    fn admit_hinted(
+        &mut self,
+        key: FixupKey,
+        manifest: &Arc<IndexManifest>,
+        probe: impl FnOnce() -> Option<Duration>,
+    ) -> HintAdmission {
+        if let Some(refused) = self.refuse(&key) {
+            return HintAdmission::Admission(refused);
+        }
+        match probe() {
+            Some(wait) => HintAdmission::Deferred(wait),
+            None => HintAdmission::Admission(self.offer(key, manifest)),
+        }
     }
 
     fn offer_batch<I>(&mut self, manifest: &Arc<IndexManifest>, partitions: I) -> AdmissionBatch
@@ -187,11 +237,21 @@ impl FixupQueue {
     }
 
     fn pop(&mut self) -> Option<FixupOffer> {
-        (!self.closed).then(|| self.pending.pop_front()).flatten()
+        let offer = (!self.closed).then(|| self.pending.pop_front()).flatten()?;
+        self.running.insert(offer.key);
+        Some(offer)
+    }
+
+    /// Returns whether the running `key` was offered again during its turn,
+    /// clearing the mark; the caller then requeues it with [`Self::yield_back`].
+    fn take_rerun(&mut self, key: &FixupKey) -> bool {
+        self.rerun.remove(key)
     }
 
     fn finish(&mut self, key: &FixupKey) -> bool {
         self.admitted.remove(key);
+        self.running.remove(key);
+        self.rerun.remove(key);
         if self.scanner_waiting_for_slot && !self.closed && self.backlog() < self.capacity {
             self.scanner_waiting_for_slot = false;
             return true;
@@ -201,6 +261,8 @@ impl FixupQueue {
 
     fn yield_back(&mut self, offer: &FixupOffer) {
         debug_assert!(self.admitted.contains(&offer.key));
+        self.running.remove(&offer.key);
+        self.rerun.remove(&offer.key);
         self.pending.push_back(FixupOffer {
             key: offer.key,
             manifest: Arc::clone(&offer.manifest),
@@ -418,7 +480,7 @@ mod tests {
     use super::*;
     use crate::api::{IndexConfig, Metric, RuntimeConfig};
     use crate::runtime::Runtime;
-    use crate::storage::test_support::{FailingBackend, pk, test_manifest, tid};
+    use crate::storage::test_support::{FailingBackend, FailingTxn, pk, test_manifest, tid};
 
     fn manifest(index_id: u64) -> Arc<IndexManifest> {
         Arc::new(test_manifest(
@@ -452,6 +514,65 @@ mod tests {
             ),
             (3, 3, 1)
         );
+    }
+
+    #[test]
+    fn an_offer_during_a_running_turn_requeues_the_key() {
+        let m = manifest(1);
+        let mut queue = FixupQueue::new(4);
+        assert_eq!(queue.offer(key(&m, 1, 1), &m), FixupAdmission::Enqueued);
+        // A duplicate of a pending key only coalesces.
+        assert_eq!(queue.offer(key(&m, 1, 1), &m), FixupAdmission::Duplicate);
+        assert!(queue.rerun.is_empty());
+
+        // A duplicate of a running key coalesces without a second slot but
+        // requeues the key when the turn ends: the turn's snapshot may predate
+        // the offering commit.
+        let running = queue.pop().expect("pending");
+        assert_eq!(queue.offer(key(&m, 1, 1), &m), FixupAdmission::Duplicate);
+        assert_eq!((queue.backlog(), queue.pending.len()), (1, 0));
+        assert!(queue.take_rerun(&running.key));
+        queue.yield_back(&running);
+        let again = queue.pop().expect("requeued");
+        assert_eq!(again.key, running.key);
+
+        // A turn with no new offer releases the slot.
+        assert!(!queue.take_rerun(&again.key));
+        assert!(!queue.finish(&again.key));
+        assert!(queue.admitted.is_empty() && queue.running.is_empty() && queue.rerun.is_empty());
+    }
+
+    #[test]
+    fn hint_scanner_admissions_mark_running_keys_for_rerun() {
+        let m = manifest(1);
+        let mut queue = FixupQueue::new(4);
+        let admitted = |admission| matches!(admission, HintAdmission::Admission(a) if a == FixupAdmission::Enqueued);
+        let no_probe = || -> Option<Duration> { panic!("refused keys are never probed") };
+
+        // A deferring probe takes no slot; a clear probe admits.
+        assert!(matches!(
+            queue.admit_hinted(key(&m, 1, 1), &m, || Some(Duration::from_secs(1))),
+            HintAdmission::Deferred(_)
+        ));
+        assert_eq!(queue.backlog(), 0);
+        assert!(admitted(queue.admit_hinted(key(&m, 1, 1), &m, || None)));
+
+        // A pending key coalesces without a rerun mark.
+        assert!(matches!(
+            queue.admit_hinted(key(&m, 1, 1), &m, no_probe),
+            HintAdmission::Admission(FixupAdmission::Duplicate)
+        ));
+        assert!(queue.rerun.is_empty());
+
+        // A running key found by a scan page is requeued after its turn,
+        // exactly as a direct offer would be.
+        let running = queue.pop().expect("pending");
+        assert!(matches!(
+            queue.admit_hinted(key(&m, 1, 1), &m, no_probe),
+            HintAdmission::Admission(FixupAdmission::Duplicate)
+        ));
+        assert!(queue.take_rerun(&running.key));
+        assert_eq!(queue.stats.duplicate, 2);
     }
 
     #[test]
@@ -583,6 +704,120 @@ mod tests {
         })
         .await;
         runtime.shutdown().await.expect("shutdown");
+    }
+
+    /// A backend whose transactions all fail, opened only once its gate opens,
+    /// so a test can hold a Fixup turn in flight.
+    #[derive(Clone)]
+    struct GatedBackend {
+        gate: Arc<tokio::sync::Semaphore>,
+    }
+
+    impl GatedBackend {
+        fn closed() -> Self {
+            Self {
+                gate: Arc::new(tokio::sync::Semaphore::new(0)),
+            }
+        }
+
+        fn open(&self) {
+            self.gate
+                .add_permits(tokio::sync::Semaphore::MAX_PERMITS / 2);
+        }
+
+        async fn pass(&self) {
+            drop(self.gate.acquire().await);
+        }
+    }
+
+    impl Backend for GatedBackend {
+        type ReadTxn<'backend> = FailingTxn;
+        type WriteTxn<'backend> = FailingTxn;
+
+        fn hard_limits(&self) -> crate::storage::backend::HardLimits {
+            FailingBackend.hard_limits()
+        }
+
+        fn admission_budget(&self) -> crate::storage::backend::AdmissionBudget {
+            FailingBackend.admission_budget()
+        }
+
+        async fn sync_commits(&self) -> crate::api::Result<()> {
+            Ok(())
+        }
+
+        async fn begin_read(&self) -> crate::api::Result<FailingTxn> {
+            self.pass().await;
+            Ok(FailingTxn)
+        }
+
+        async fn begin_write(&self) -> crate::api::Result<FailingTxn> {
+            self.pass().await;
+            Ok(FailingTxn)
+        }
+    }
+
+    fn gated_runtime() -> (Runtime<GatedBackend>, GatedBackend) {
+        let backend = GatedBackend::closed();
+        let config = RuntimeConfig::default()
+            .with_maintenance(1, 4)
+            .and_then(|c| c.with_background_hint_sweep(None))
+            .expect("valid maintenance config");
+        (
+            Runtime::new(backend.clone(), config).expect("runtime"),
+            backend,
+        )
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_key_offered_during_its_turn_runs_again() {
+        let (runtime, backend) = gated_runtime();
+        let m = manifest(1);
+        let target = key(&m, 1, 1);
+        let maint = runtime.handle.inner.fixups.as_ref().expect("enabled");
+        runtime.handle.inner.offer_fixups(&m, [(tid(1), pk(1))]);
+        eventually(|| lock(&maint.queue).running.contains(&target)).await;
+
+        // The turn is blocked before reading anything; a new offer coalesces
+        // into it but must not be lost.
+        runtime.handle.inner.offer_fixups(&m, [(tid(1), pk(1))]);
+        assert!(lock(&maint.queue).rerun.contains(&target));
+        backend.open();
+        eventually(|| {
+            let q = lock(&maint.queue);
+            q.backlog() == 0 && q.stats.retired == 2
+        })
+        .await;
+        let stats = runtime.handle.inner.fixup_stats();
+        assert_eq!((stats.enqueued, stats.duplicate, stats.retired), (1, 1, 2));
+        {
+            let q = lock(&maint.queue);
+            assert!(q.running.is_empty() && q.rerun.is_empty());
+        }
+        runtime.shutdown().await.expect("shutdown");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn shutdown_releases_a_running_key_marked_for_rerun() {
+        let (runtime, backend) = gated_runtime();
+        let m = manifest(1);
+        let target = key(&m, 1, 1);
+        let maint = runtime.handle.inner.fixups.as_ref().expect("enabled");
+        runtime.handle.inner.offer_fixups(&m, [(tid(1), pk(1))]);
+        eventually(|| lock(&maint.queue).running.contains(&target)).await;
+        runtime.handle.inner.offer_fixups(&m, [(tid(1), pk(1))]);
+        assert!(lock(&maint.queue).rerun.contains(&target));
+
+        let (shutdown, ()) = tokio::join!(runtime.shutdown(), async {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            backend.open();
+        });
+        shutdown.expect("shutdown");
+        let q = lock(&maint.queue);
+        assert!(q.closed);
+        assert_eq!(q.backlog(), 0);
+        assert!(q.pending.is_empty() && q.running.is_empty() && q.rerun.is_empty());
+        assert!(q.stats.retired <= 1, "a closed queue never reruns the key");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
