@@ -1945,7 +1945,7 @@ async fn begin_reports_not_eligible_for_ineligible_sources() {
         merge::advance(&backend, &manifest, tree_id, left, &retry())
             .await
             .expect("advance"),
-        merge::Advance::Idle
+        merge::Advance::Stalled
     );
 
     // A partition that never existed has nothing to start.

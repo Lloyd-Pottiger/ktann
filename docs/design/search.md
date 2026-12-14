@@ -314,9 +314,9 @@ trip:
   issuing a leaf metadata wave, traversal probes `PartitionCache::probe_leaf_batch`
   over the wave's leaf candidates (under `EffectiveLeaves`, only the first
   sub-batch, bounded by `BODY_PREFETCH_BATCH` and its credit ceiling): leaves
-  with a cached body at any epoch read `LeafCounter` only and report that
-  body's entry bytes and count to admission sizing (a stale body's per-entry
-  size is a valid proxy for its reload), while the leading cold leaves, capped
+  with a cached body at any epoch read `LeafCounter` only and keep that body's
+  per-entry bytes, which size the leaf's reload if the body proves stale,
+  while the leading cold leaves, capped
   by `BODY_PREFETCH_BATCH` and the wave byte cap
   `min(BODY_PREFETCH_MAX_BYTES, working_byte_limit)` (at a max-capacity leaf
   estimate each, see below), pipeline `LeafCounter` point gets and first-page
@@ -342,19 +342,25 @@ working_byte_limit)`; a single larger partition is always admitted), issue
 `batch_scan_raw_validated` in lockstep across continuation pages, validating
 complete body counts before batch-installing into `PartitionCache`. An internal
 body's estimate is exact from its child count. A leaf's is its entry count
-(padded to whole FastScan blocks) times the larger of a static allowance (sign
-code plus 112 bytes: the raw entry's key prefix, tag, and factors and a 64-byte
-Record ID allowance, which also covers the decoded form) and the mean bytes per
-entry the search has observed, plus its center. Observations come from every
-leaf body the search visits, from the resident bodies the cache probe finds,
-and from the speculative first pages; the last two arrive before the first
-wave is admitted, so waves of leaves with large filter fields or Record IDs
-shrink until their decoded bodies, held until the wave is visited, fit the
-cap (plus one partition, and up to the observed mean's error across leaves).
-Leaves are admitted before any observation only in a search's first wave when
-none of its leaves was resident or speculatively paged, such as single-leaf
-tree roots. Observations shape only wave boundaries and page
-counts; visitation order, budgets, and results do not depend on them.
+(padded to whole FastScan blocks) times a per-entry figure, plus its center.
+The figure is the leaf's own evidence when it has any: its stale resident
+body's decoded entry bytes per block slot, from the probe above, or the raw
+bytes per entry of its speculative first page. A leaf with neither uses the
+largest figure the search has seen for any miss or loaded leaf body, so light
+leaves of one tree never average down heavy leaves of another. Every figure is
+floored by a static allowance (sign code plus 112 bytes: the raw entry's key
+prefix, tag, and factors and a 64-byte Record ID allowance, which also covers
+the decoded form). Current-epoch cache hits consume no wave budget and do not
+feed the estimates. A wave's decoded bodies, held until it is visited, thus
+fit the cap plus one partition as far as each admitted leaf's figure covers
+its decoded entries: own evidence does so up to entry-size variation beyond a
+partial first page or since a stale body's epoch, and the largest figure does
+so for every leaf no heavier than one already seen. The bound is not enforced
+for a leaf without evidence heavier than every leaf seen before it, notably in
+a search's first wave when none of its leaves was resident or speculatively
+paged (such as single-leaf tree roots), which is admitted at the static
+allowance. Estimates shape only wave boundaries, speculative leg counts, and
+page sizes; visitation order, budgets, and results do not depend on them.
 
 Raw page bytes are capped per round as a backstop: in every round, including
 the speculative first pages, each active leg pages an even share of twice the
@@ -379,7 +385,8 @@ These bounds hold at once, so one search's transient body-loading bytes peak
 at their sum, about five times the wave cap plus one partition (and one first
 item per leg): speculative first pages not yet consumed by their waves (up to
 twice the cap), one lockstep round's raw pages (up to twice the cap), and the
-current wave's decoded bodies (the cap plus one partition). These transient
+current wave's decoded bodies (the cap plus one partition, as far as the leaf
+estimates above cover their bodies). These transient
 bytes are not charged to `routing_working_bytes`, which bounds retained
 traversal state (§8); under the defaults they add at most about 320 MiB per
 search.
@@ -515,9 +522,10 @@ atomic byte counters so full-`Internal` installs evict inside the single
 `Record` entries use only residual capacity remaining after `Internal` and
 `Leaf`, bypass shard read locks when zero records are resident, and require a
 second doorkeeper touch once capacity is full so 1-hit rerank churn never
-displaces leaves or triggers 16-shard write-lock storms. `has_leaf_batch`
-exposes a read-only presence probe without mutating frequency counters or
-emitting lookup metrics. Lookups take only shard read locks with saturating
+displaces leaves or triggers 16-shard write-lock storms. `probe_leaf_batch`
+reports which leaves have a cached body at any epoch, with each body's
+per-entry bytes for sizing a stale reload, without mutating frequency counters
+or emitting lookup metrics. Lookups take only shard read locks with saturating
 2-bit atomic frequency counters (reporting older epochs lazily as `StaleMiss`
 without a write lock, while newer epochs remain `Miss` for historical
 snapshots). A `StaleMiss` on an internal body also returns that body for

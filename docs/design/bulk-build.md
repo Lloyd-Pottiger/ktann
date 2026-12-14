@@ -124,7 +124,11 @@ cut into primitives, artifacts, and units.
    validates each `Record` against schema and backend `HardLimits`, projects
    Tree Keys, counts per-bucket Record IDs, and batches rotated vectors (64
    rows/batch) through `ShardPlan` into `ScatterRows` artifacts and one
-   `ScatterSummary`.
+   `ScatterSummary`. Each row carries its record fingerprint (below), which
+   covers payload presence and bytes, so Scatter must receive every record
+   with its payload exactly as `EmitRecords` later receives it; an engine that
+   strips payloads before Scatter fails every `EmitRecords` with
+   `InvalidArgument`.
 3. **Shard map** (barrier): from merged per-shard row counts and per-bucket ID
    counts, deterministically classifies each heavy tree against the 3-level row
    threshold `max_internal * max(max_leaf / 2, min_leaf)`, remaps underfull
@@ -200,9 +204,10 @@ cut into primitives, artifacts, and units.
      lockstep against the bucket's strictly ascending `Record` stream (each
      record must match its location's Record ID, Tree Key digest, and record
      fingerprint, else `InvalidArgument` before its KVs are sent), bounding
-     buffered sub-batches by `memory_bytes / 2` (minimum `1` record for
-     multi-MiB payloads), and emits `VectorRecord`, `RecordLocation`, and
-     `OpaquePayload` in ascending Record-ID order.
+     buffered sub-batches by `memory_bytes / 2` (minimum `1` record, so a
+     memory share smaller than one record still progresses), and emits
+     `VectorRecord`, `RecordLocation`, and `OpaquePayload` in ascending
+     Record-ID order.
 
 ### 2.3 Transaction sizing and fenced pipelining
 

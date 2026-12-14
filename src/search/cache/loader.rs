@@ -42,7 +42,9 @@ pub(crate) const BODY_PREFETCH_BATCH: usize = 512;
 /// working bytes when those are smaller.
 ///
 /// Admission ([`LeafSizeObserver`]) keeps a wave's estimated body bytes within
-/// it, so decoded bodies held until the wave is visited stay near it; a single
+/// it, so decoded bodies held until the wave is visited fit it plus one
+/// partition as far as the estimates cover them (a leaf without size evidence
+/// that is heavier than every leaf seen so far is underestimated); a single
 /// larger partition always makes progress on its own. Each lockstep round's raw
 /// page bytes, and the speculative first pages, are separately capped at twice
 /// it by [`leg_scan_limits`], so a search's transient body-loading bytes peak
@@ -84,15 +86,15 @@ pub(crate) fn leg_scan_limits(
 /// `CHILD_DELTA_WINDOW` key-only deltas.
 const CHILD_DELTA_SCAN_BYTES: usize = 1 << 20;
 
-/// Bytes allowed per Leaf Entry beyond its sign-code row before any entry is
-/// observed: the raw entry's 27-byte key prefix, 1-byte value tag, and 20
-/// factor bytes plus a 64-byte Record ID allowance, which also covers the
-/// decoded entry's 22 factor bytes and 4-byte ID offset. Filter fields and
-/// longer Record IDs are left to observation.
+/// Bytes allowed per Leaf Entry beyond its sign-code row: the raw entry's
+/// 27-byte key prefix, 1-byte value tag, and 20 factor bytes plus a 64-byte
+/// Record ID allowance, which also covers the decoded entry's 24 factor bytes
+/// (six `f32`/`u32` block columns) and 4-byte ID offset (`48 >= 28`). Filter
+/// fields and longer Record IDs are left to observation.
 const LEAF_ENTRY_BASE_BYTES: usize = 48 + 64;
 
-/// Bytes allowed per Leaf Entry before any entry is observed: its sign-code
-/// row plus [`LEAF_ENTRY_BASE_BYTES`].
+/// Static per-entry floor of every leaf estimate: the sign-code row plus
+/// [`LEAF_ENTRY_BASE_BYTES`].
 fn leaf_entry_allowance(dimension: usize) -> usize {
     let bits = usize::from(crate::search::rabitq::bits_for_dimension(dimension));
     dimension
@@ -102,71 +104,86 @@ fn leaf_entry_allowance(dimension: usize) -> usize {
         .saturating_add(LEAF_ENTRY_BASE_BYTES)
 }
 
-/// Per-search Leaf Entry size observations that size body-prefetch admission.
+/// Raw bytes per Leaf Entry of a speculative first leaf-body page, whose first
+/// item is the leaf's `LeafCenter`; `None` when the page holds no entry.
+pub(crate) fn first_page_entry_bytes(page: &RawScanPage) -> Option<u64> {
+    let entries = page.0.get(1..).filter(|entries| !entries.is_empty())?;
+    let bytes = entries.iter().fold(0_u64, |sum, (k, v)| {
+        sum.saturating_add((k.len() + v.len()) as u64)
+    });
+    Some(bytes.div_ceil(entries.len() as u64))
+}
+
+/// Per-search sizing of body-prefetch admission for leaf bodies.
 ///
-/// A leaf body is estimated at its entry count (padded to whole FastScan
-/// blocks) times the larger of the static per-entry allowance (sign-code row
-/// plus [`LEAF_ENTRY_BASE_BYTES`]) and the mean bytes per entry observed so far
-/// in this search, plus its center. Observations come from every leaf body the
-/// search visits (cache hits and loads, decoded bytes), from resident cached
-/// leaf bodies at any epoch probed before speculation (decoded bytes), and from
-/// speculative first pages (raw bytes); the last two arrive before the first
-/// wave is admitted, so waves of leaves with large filter fields or Record IDs
-/// shrink to fit the wave cap. Internal bodies are estimated exactly from their
-/// child count.
+/// A leaf body is estimated at its entry count padded to whole FastScan blocks
+/// times a per-entry figure, plus its center. The figure is the leaf's own
+/// evidence when it has any: the decoded [`LeafBody::entry_slot_bytes`] of its
+/// stale cached body, or the raw per-entry bytes of its speculative first page.
+/// A leaf without evidence uses the largest per-entry figure this search has
+/// seen for a miss (own evidence or a loaded body), so one heavy tree is never
+/// averaged down by light ones. Every figure is floored by the static
+/// [`leaf_entry_allowance`], the only figure before anything is observed.
+/// Current-epoch cache hits consume no wave budget and are not observed.
+/// Internal bodies are estimated exactly from their child count.
 ///
-/// Observations shape only wave boundaries and speculative page counts, never
-/// visitation order, budgets, or results.
+/// Estimates shape only wave boundaries, speculative leg counts, and page
+/// sizes, never visitation order, budgets, or results.
+///
+/// [`LeafBody::entry_slot_bytes`]: super::leaf::LeafBody::entry_slot_bytes
 #[derive(Default)]
 pub(crate) struct LeafSizeObserver {
-    bytes: u64,
-    entries: u64,
+    /// Largest per-entry bytes seen for a missed or loaded leaf body.
+    max_entry_bytes: u64,
 }
 
 impl LeafSizeObserver {
-    /// Records `bytes` (decoded or raw) spanning `entries` Leaf Entries.
-    pub(crate) fn observe_entries(&mut self, bytes: u64, entries: u64) {
-        self.bytes = self.bytes.saturating_add(bytes);
-        self.entries = self.entries.saturating_add(entries);
+    /// Records a miss's own per-entry evidence.
+    pub(crate) fn observe(&mut self, entry_bytes: u64) {
+        self.max_entry_bytes = self.max_entry_bytes.max(entry_bytes);
     }
 
-    /// Records the decoded entry bytes of a visited leaf body.
+    /// Records the decoded per-entry bytes of a loaded leaf body.
     pub(crate) fn observe_body(&mut self, body: &CachedBody) {
-        if let BodyEntries::Leaf { body } = body.entries() {
-            self.observe_entries(body.entry_heap_bytes(), body.len() as u64);
+        if let BodyEntries::Leaf { body } = body.entries()
+            && let Some(entry_bytes) = body.entry_slot_bytes()
+        {
+            self.observe(entry_bytes);
         }
     }
 
-    /// Records the raw entry bytes of a speculative first leaf-body page, whose
-    /// first item is the leaf's `LeafCenter`.
-    pub(crate) fn observe_first_page(&mut self, page: &RawScanPage) {
-        let entries = page.0.get(1..).unwrap_or_default();
-        let bytes = entries
-            .iter()
-            .map(|(k, v)| k.len() + v.len())
-            .sum::<usize>();
-        self.observe_entries(bytes as u64, entries.len() as u64);
-    }
-
-    /// Estimated bytes of one leaf body with `entry_count` entries.
-    pub(crate) fn leaf_body_bytes(&self, entry_count: usize, dimension: usize) -> usize {
-        let observed = usize::try_from(self.bytes.checked_div(self.entries).unwrap_or(0))
-            .unwrap_or(usize::MAX);
+    /// Estimated bytes of one leaf body with `entry_count` entries, sized by
+    /// the leaf's own per-entry evidence `own` when present.
+    pub(crate) fn leaf_body_bytes(
+        &self,
+        entry_count: usize,
+        dimension: usize,
+        own: Option<u64>,
+    ) -> usize {
+        let per_entry = usize::try_from(own.unwrap_or(self.max_entry_bytes))
+            .unwrap_or(usize::MAX)
+            .max(leaf_entry_allowance(dimension));
         entry_count
             .next_multiple_of(crate::search::rabitq::BLOCK)
-            .saturating_mul(leaf_entry_allowance(dimension).max(observed))
+            .saturating_mul(per_entry)
             .saturating_add(dimension.saturating_mul(2).saturating_add(64))
     }
 
-    /// Estimated bytes of the body `header` describes.
-    pub(crate) fn body_bytes(&self, header: &PartitionHeader, dimension: usize) -> usize {
+    /// Estimated bytes of the body `header` describes; `own` is a leaf's own
+    /// per-entry evidence.
+    pub(crate) fn body_bytes(
+        &self,
+        header: &PartitionHeader,
+        dimension: usize,
+        own: Option<u64>,
+    ) -> usize {
         if header.level() > 1 {
             InternalBody::checked_bytes(header.entry_count() as usize, dimension)
                 .map_or(usize::MAX, |bytes| {
                     bytes.saturating_add(size_of::<CachedBody>())
                 })
         } else {
-            self.leaf_body_bytes(header.entry_count() as usize, dimension)
+            self.leaf_body_bytes(header.entry_count() as usize, dimension, own)
         }
     }
 }

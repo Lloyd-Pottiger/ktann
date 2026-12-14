@@ -443,6 +443,38 @@ fn fixup_turns<B: Backend>(runtime: &Runtime<B>) -> u64 {
         .sum()
 }
 
+/// Waits until no Fixup turn has run for `window`, then asserts none runs for
+/// another `window`. Turns that keep recurring at most `window` apart never
+/// stabilise and fail at the generous deadline.
+async fn assert_turns_go_quiet<B: Backend>(runtime: &Runtime<B>, window: Duration) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut turns = fixup_turns(runtime);
+    let mut since = Instant::now();
+    while since.elapsed() < window {
+        assert!(
+            Instant::now() < deadline,
+            "turns never went quiet: {runtime:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let current = fixup_turns(runtime);
+        if current != turns {
+            (turns, since) = (current, Instant::now());
+        }
+    }
+    tokio::time::sleep(window).await;
+    assert_eq!(fixup_turns(runtime), turns, "{runtime:?}");
+}
+
+/// Polls until `index` has no persisted `MaintenanceHint`, failing after a
+/// generous deadline.
+async fn wait_for_no_hints(backend: &MemoryBackend, index: LogicalIndexId, context: &str) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while maintenance_hint_count(backend, index).await > 0 {
+        assert!(Instant::now() < deadline, "{context}");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
 /// Deletes drive merges to completion without periodic hint sweeps, and the
 /// final lone under-minimum leaf, which has no same-level `Ready` merge target,
 /// then stops being retried: a turn that commits nothing arms no confirmation
@@ -479,16 +511,21 @@ async fn deletes_drive_merges_to_completion() {
     // convergence is conditional on a legal target by design). A delete does
     // not read its source leaf, so its merge starts from the hint it marks
     // once the confirmation scan the delete requested runs (after a 1 s
-    // delay); settling first waits for the hints to resolve or that scan to
-    // have run. The final delete can leave a lone under-minimum leaf whose
-    // hint stays marked.
+    // delay). Before settling, each delete therefore waits until the hints
+    // resolve or that scan has offered a turn (merging, or stalling the final
+    // delete's lone under-minimum leaf, whose hint stays marked).
     for id in 0..7_u8 {
+        let turns = fixup_turns(&runtime);
         assert!(index.delete(rid(id)).await.expect("delete"));
         model.remove(&rid(id));
-        let confirmed = Instant::now() + Duration::from_millis(1_500);
-        while Instant::now() < confirmed
-            && maintenance_hint_count(&backend, index.logical_index_id()).await > 0
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while maintenance_hint_count(&backend, index.logical_index_id()).await > 0
+            && fixup_turns(&runtime) == turns
         {
+            assert!(
+                Instant::now() < deadline,
+                "delete {id} was never confirmed: {runtime:?}"
+            );
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         settle(&index, &backend, &model).await;
@@ -504,13 +541,10 @@ async fn deletes_drive_merges_to_completion() {
         "merges shrank the forest: {partitions_before} -> {partitions_after}"
     );
 
-    // The lone leaf's hint stays marked, yet no turn runs again once any
-    // pending confirmation scan (1 s) has passed.
+    // The lone leaf's hint stays marked, yet turns go quiet once any pending
+    // confirmation scan (1 s) has passed.
     assert!(maintenance_hint_count(&backend, index.logical_index_id()).await > 0);
-    tokio::time::sleep(Duration::from_millis(2_500)).await;
-    let turns = fixup_turns(&runtime);
-    tokio::time::sleep(Duration::from_millis(2_500)).await;
-    assert_eq!(fixup_turns(&runtime), turns, "{runtime:?}");
+    assert_turns_go_quiet(&runtime, Duration::from_millis(2_500)).await;
     runtime.shutdown().await.expect("shutdown");
 }
 
@@ -535,8 +569,9 @@ async fn unknown_outcome_delete_still_confirms_its_undersized_leaf() {
     }
     settle(&index, &backend, &model).await;
 
-    // Shrink one leaf to the minimum, then let the confirmation scans those
-    // deletes requested (1 s delay) pass with nothing to find.
+    // Shrink one leaf to the minimum, then let the confirmation scan those
+    // deletes requested come due (1 s delay) and clear their hints, so only
+    // the unknown-outcome delete below can request the next one.
     let (leaf, _, _) = bucket_leaves(&backend, index_id, 7)
         .await
         .into_iter()
@@ -549,8 +584,13 @@ async fn unknown_outcome_delete_still_confirms_its_undersized_leaf() {
         model.remove(&id);
     }
     tokio::time::sleep(Duration::from_millis(1_500)).await;
+    wait_for_no_hints(
+        &backend,
+        index_id,
+        "the shrinking deletes' hints stay marked",
+    )
+    .await;
     settle(&index, &backend, &model).await;
-    assert_eq!(maintenance_hint_count(&backend, index_id).await, 0);
 
     // The delete taking the leaf under the minimum lands, but its outcome is
     // unknown.
@@ -988,10 +1028,7 @@ async fn stalled_merging_sources_under_probe_deferral_go_quiet() {
     }
     // Probe deferrals (at most 125 ms each) resolve within a few intervals;
     // afterwards no scan or turn runs.
-    tokio::time::sleep(Duration::from_millis(1_000)).await;
-    let turns = fixup_turns(&runtime);
-    tokio::time::sleep(Duration::from_millis(1_500)).await;
-    assert_eq!(fixup_turns(&runtime), turns, "{runtime:?}");
+    assert_turns_go_quiet(&runtime, Duration::from_millis(1_500)).await;
     gates[0].release();
     runtime.shutdown().await.expect("shutdown");
 }

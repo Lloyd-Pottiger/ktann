@@ -577,9 +577,9 @@ async fn memory_bounded_upper_tree_plans_level2_per_shard_group() {
 
 /// A source that changes between Scatter (Pass 2) and the record pass (Pass 3) fails
 /// alike in resident and spill modes with `InvalidArgument` and without publishing: a
-/// changed Tree Key, leaf field, or vector disagrees with Wave 0's `ShardLocations`
-/// before the drifted record is written. The unchanged source then completes in the
-/// expected mode.
+/// changed Tree Key, leaf field, vector, or payload (added, removed, or changed)
+/// disagrees with Wave 0's `ShardLocations` before the drifted record is written. The
+/// unchanged source then completes in the expected mode.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn source_drift_between_passes_fails_alike_in_resident_and_spill_modes() {
     // Field 0 is in the Tree Key of keyed configs and a leaf field otherwise.
@@ -593,6 +593,24 @@ async fn source_drift_between_passes_fails_alike_in_resident_and_spill_modes() {
         vector[0] += 0.5;
         with_contents(record, vector, record.fields().to_vec())
     }
+    type Drift = fn(&Record) -> Record;
+    // Adds a payload to a record without one, removes an empty one, and changes
+    // a non-empty one.
+    fn drift_payload(record: &Record) -> Record {
+        let rebuilt = Record::new(
+            record.id().clone(),
+            record.vector().to_vec(),
+            record.fields().to_vec(),
+        )
+        .unwrap();
+        match record.payload() {
+            None => rebuilt.with_payload(Bytes::from_static(b"added")).unwrap(),
+            Some(payload) if payload.is_empty() => rebuilt,
+            Some(_) => rebuilt
+                .with_payload(Bytes::from_static(b"changed"))
+                .unwrap(),
+        }
+    }
     let dir = tempfile::tempdir().unwrap();
     for keyed in [true, false] {
         for (memory_bytes, resident) in [(8 << 20, true), (8 * 1024, false)] {
@@ -605,15 +623,23 @@ async fn source_drift_between_passes_fails_alike_in_resident_and_spill_modes() {
                 .start_bulk_build("bulk", config(Metric::L2, keyed), 40, [3; 32])
                 .await
                 .unwrap();
-            let drifts: [fn(&Record) -> Record; 2] = [drift_field, drift_vector];
-            for drift in drifts {
+            // `record(i)` has no payload, an empty one, or a non-empty one for
+            // `i % 3` = 0, 1, or 2.
+            let drifts: [(usize, Drift); 5] = [
+                (7, drift_field),
+                (7, drift_vector),
+                (6, drift_payload),
+                (7, drift_payload),
+                (8, drift_payload),
+            ];
+            for (drifted_index, drift) in drifts {
                 let (records, passes) = (Arc::clone(&records), Arc::new(AtomicUsize::new(0)));
                 let source = move || {
                     // Passes 1 (sample) and 2 (scatter) see the original records.
                     let drifted = passes.fetch_add(1, Ordering::SeqCst) >= 2;
                     let recs = Arc::clone(&records);
                     (0..recs.len()).map(move |i| {
-                        Ok(if drifted && i == 7 {
+                        Ok(if drifted && i == drifted_index {
                             drift(&recs[i])
                         } else {
                             recs[i].clone()
@@ -627,7 +653,7 @@ async fn source_drift_between_passes_fails_alike_in_resident_and_spill_modes() {
                 assert_eq!(
                     error.kind(),
                     ErrorKind::InvalidArgument,
-                    "keyed: {keyed}, resident: {resident}"
+                    "keyed: {keyed}, resident: {resident}, record {drifted_index}"
                 );
                 assert_eq!(job.status().await.unwrap(), BulkBuildStatus::Building);
                 assert_eq!(artifact_directories(opts.workspace().unwrap()), 0);

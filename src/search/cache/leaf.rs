@@ -420,6 +420,21 @@ impl LeafBody {
             .saturating_add(self.columns.heap_bytes())
     }
 
+    /// [`entry_heap_bytes`](Self::entry_heap_bytes) per FastScan block slot,
+    /// rounded up, or `None` for an empty body. Codes and factors fill whole
+    /// blocks, so the padded slot count times this covers the entry heap bytes
+    /// exactly once.
+    #[must_use]
+    pub(crate) fn entry_slot_bytes(&self) -> Option<u64> {
+        let slots = self
+            .codes
+            .block_count()
+            .checked_mul(crate::search::rabitq::BLOCK)
+            .and_then(|slots| u64::try_from(slots).ok())
+            .filter(|&slots| slots > 0)?;
+        Some(self.entry_heap_bytes().div_ceil(slots))
+    }
+
     /// Exact accounted heap bytes owned by this SoA leaf body.
     #[must_use]
     pub(crate) fn heap_bytes(&self) -> u64 {

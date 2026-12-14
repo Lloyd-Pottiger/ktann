@@ -601,6 +601,11 @@ impl<B: Backend> BulkBuildJob<B> {
 
     /// Scatters one split (`scatter_unit`) of source records into `ScatterRows` artifacts and
     /// one `ScatterSummary` artifact. Pure: writes nothing.
+    ///
+    /// `records` must carry their payloads: each routed row fingerprints its record's
+    /// payload presence and bytes, and [`emit_records`](Self::emit_records) must later
+    /// receive identical records, so stripping payloads here fails every `EmitRecords`
+    /// with `InvalidArgument`.
     pub async fn scatter_records<I>(
         &self,
         plan: &BuildPlan,
