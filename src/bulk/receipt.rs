@@ -475,7 +475,6 @@ mod tests {
 
     fn digest(seed: u8) -> ConservationDigest {
         ConservationDigest::from_membership(
-            &[seed],
             TreeId::INITIAL,
             PartitionKey::INITIAL_ROOT,
             &[seed],

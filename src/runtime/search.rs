@@ -245,7 +245,7 @@ async fn search_attempt<B: Backend>(
                 handle_manifest,
                 None,
                 &prepared.filter,
-                context.root_hints(),
+                context.partition_cache_ref(),
             )
             .await?
         }
@@ -256,7 +256,7 @@ async fn search_attempt<B: Backend>(
                 handle_manifest,
                 Some(tree_key),
                 &prepared.filter,
-                context.root_hints(),
+                context.partition_cache_ref(),
             )
             .await?
         }
@@ -366,7 +366,7 @@ async fn search_attempt<B: Backend>(
 }
 
 /// Opens one read transaction and coalesces Manifest validation with either
-/// speculative root `[Header, LeafCounter]` prefetch (on a warm `RootHintCache`
+/// speculative root `[Header, LeafCounter]` prefetch (on a warm root hint
 /// hit or zero-Tree-Key default, reading zero `TreeManifest` keys in RTT 1) or
 /// `TreeManifest` lookup (on a cold keyed cache miss).
 ///
@@ -377,14 +377,14 @@ async fn search_attempt<B: Backend>(
 /// `StoredHeader::is_root()` proves `(hint_tree_id, hint_root)` is still the
 /// active root (`header.is_root() == (partition == TreeManifest.root)` in every
 /// committed snapshot); on a missing or non-root hinted Header, falls back to
-/// reading `TreeManifest` in the same snapshot, updates `root_hints`, and fails
+/// reading `TreeManifest` in the same snapshot, updates the root hint, and fails
 /// closed on contradictory root authority.
 async fn open_coalesced_search<'b, 'm, 'f, B: Backend>(
     backend: &'b B,
     handle_manifest: &'m IndexManifest,
     exact_tree_key: Option<&TreeKey>,
     filter: &'f CompiledFilter,
-    root_hints: &super::root_hints::RootHintCache,
+    cache: &PartitionCache,
 ) -> Result<(
     ReadLogicalTxn<'m, B::ReadTxn<'b>>,
     TreeKeyEnumeration<'f>,
@@ -400,7 +400,7 @@ async fn open_coalesced_search<'b, 'm, 'f, B: Backend>(
         }
         Some(tree_key) => tree_key,
     };
-    let hint = root_hints.get(index, tree_key);
+    let hint = cache.root_hint(index, tree_key);
     let keys = match hint {
         Some((hint_tree_id, hint_root)) => vec![
             handle_manifest.manifest_key(),
@@ -471,7 +471,7 @@ async fn open_coalesced_search<'b, 'm, 'f, B: Backend>(
     let enumeration =
         TreeKeyEnumeration::from_present_tree(handle_manifest, tree_key, tree_id, root, filter)?;
     if !enumeration.trees().is_empty() {
-        root_hints.note(index, tree_key, tree_id, root);
+        cache.note_root(index, tree_key, tree_id, root);
     }
     Ok((txn, enumeration, None))
 }

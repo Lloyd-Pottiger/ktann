@@ -737,7 +737,7 @@ async fn batched_inserts_share_routing_and_apply_writes_once() {
 
     let counts = backend.operation_counts();
     // Because the fixture seeded the keyed tree directly into the backend,
-    // RootHintCache starts cold for bucket 1: RTT 1 coalesces Manifest
+    // root hint cache starts cold for bucket 1: RTT 1 coalesces Manifest
     // validation, TreeManifest(bucket=1), and Insert Record keys (zero
     // standalone `get`). Grouped descent then reads the root view in RTT 2,
     // scans the single root body, reads both Ready leaves in RTT 3 (keeping
@@ -796,7 +796,7 @@ async fn batched_inserts_share_routing_and_apply_writes_once() {
         );
     }
 
-    // Follow-up batch with warm RootHintCache and PartitionCache skips root-view
+    // Follow-up batch with warm root hint cache and PartitionCache skips root-view
     // discovery and LeafCenter warming (`batch_get == 2`: RTT 1 Manifest+root+records,
     // RTT 2 both leaf headers).
     backend.reset_operation_counts();
@@ -853,7 +853,7 @@ async fn batched_routing_reads_authority_once_per_tree_level() {
 
     let counts = backend.operation_counts();
     // Because the fixture seeded the keyed tree directly into the backend,
-    // RootHintCache starts cold for bucket 1: RTT 1 coalesces Manifest
+    // root hint cache starts cold for bucket 1: RTT 1 coalesces Manifest
     // validation, TreeManifest(bucket=1), and Insert Record keys, followed by
     // the root view, two authority waves, and one warm batch.
     assert_eq!(counts.get, 0, "Manifest coalesced into RTT 1: {counts:?}");
@@ -1560,7 +1560,7 @@ async fn warm_leaf_center_cache_eliminates_post_descent_rtt_and_respects_commit_
 
     // 4. `partition_cache_bytes == 0` disables `LeafCenter` caching so
     //    `warm_combined` still reads `LeafCenter` from KV (`batch_get == 2`
-    //    once `RootHintCache` is warm).
+    //    once root hints is warm).
     let uncached_cfg = crate::support::manual_maintenance_config()
         .with_partition_cache_bytes(0)
         .expect("zero cache");
@@ -1569,7 +1569,7 @@ async fn warm_leaf_center_cache_eliminates_post_descent_rtt_and_respects_commit_
         .open_index("leaf-center-cache")
         .await
         .expect("open uncached");
-    // Cold `RootHintCache` resolves `TreeManifest` in RTT 1, root header in RTT 2,
+    // Cold root hints resolves `TreeManifest` in RTT 1, root header in RTT 2,
     // and uncached `LeafCenter` in RTT 3.
     uncached_idx
         .insert(record_1d(b"uncached-warm-hint", 3.5, 1))

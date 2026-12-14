@@ -919,7 +919,7 @@ pub(crate) fn emit_records_body(
             check()?;
         }
         let expected_tk_digest = *tree_digests.get(&tree_id).ok_or_else(corrupt)?;
-        let (actual_tk, fields_bytes, record_bytes, payload_bytes) = match &mut records {
+        let (fields_bytes, record_bytes, payload_bytes) = match &mut records {
             SortedRecordSource::Records(iter) => {
                 let mut rec = iter.next().ok_or_else(Error::invalid_argument)??;
                 if let Some(prev) = &prev_id {
@@ -940,7 +940,7 @@ pub(crate) fn emit_records_body(
                     return Err(Error::invalid_argument());
                 }
                 prev_id = Some(expected_id.clone());
-                (actual_tk, fields_bytes, record_bytes, payload_bytes)
+                (fields_bytes, record_bytes, payload_bytes)
             }
             SortedRecordSource::Spilled(spilled) => {
                 let (actual_id, raw) = spilled.next_frame()?.ok_or_else(corrupt)?;
@@ -954,7 +954,7 @@ pub(crate) fn emit_records_body(
                 {
                     return Err(corrupt());
                 }
-                (actual_tk, fields_bytes, record_bytes, payload_bytes)
+                (fields_bytes, record_bytes, payload_bytes)
             }
         };
 
@@ -965,7 +965,6 @@ pub(crate) fn emit_records_body(
         batch_bytes = batch_bytes.saturating_add(entry_bytes);
         batch.push(RecordGroupEntry {
             id: expected_id,
-            tree_key: actual_tk,
             tree_id,
             leaf,
             fields_bytes,

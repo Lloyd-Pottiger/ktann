@@ -1727,7 +1727,6 @@ pub(crate) fn encode_leaf_slice(
             (&row.id, rows.vector(row_idx), &row.fields)
         });
         emitter.push_leaf(
-            &leaf.tree_key,
             assign.tree_id,
             assign.partition_key,
             assign.parent_hint,

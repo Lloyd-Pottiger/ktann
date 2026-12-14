@@ -16,19 +16,23 @@
 //!   heap allocations and shard write locks.
 //! - **LeafCenter tier** (`N = 16`): immutable per-leaf encoding centers
 //!   installed on post-commit write misses and split starts/drains.
-//! - **Tree Key bindings**: immutable `TreeId -> TreeKey` bindings read from
-//!   `TreeReverse`, so maintenance resolves a tree's root with one
-//!   `TreeManifest` read.
+//! - **Root hint tier** (`N = 16`): advisory `(LogicalIndexId, TreeKey) ->
+//!   (TreeId, root)` hints. Readers validate a hint with `Header.is_root()` in
+//!   their own snapshot and record what they observe; the latest observation
+//!   wins because root Partition Keys come from per-Runtime `KeyPool` chunks
+//!   and are not ordered across Runtimes.
+//! - **Tree Key binding tier** (`N = 16`): exact `TreeId -> TreeKey` bindings
+//!   read from immutable `TreeReverse`, so maintenance resolves a tree's root
+//!   with one `TreeManifest` read.
 //!
 //! Lock ordering: at most one shard lock is ever held at a time, and evicted
 //! payloads are always dropped outside every lock.
 
-use std::collections::HashMap;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
 
 use bytes::Bytes;
-use xxhash_rust::xxh3::{Xxh3, xxh3_64};
+use xxhash_rust::xxh3::{Xxh3, xxh3_64, xxh3_64_with_seed};
 
 use crate::api::{LogicalIndexId, PartitionKey, TreeId};
 use crate::observe::labels::{CacheInstallResult, CacheLookupResult};
@@ -49,19 +53,124 @@ const LEAF_CENTER_MIN_BYTES: u64 = 16 * 1024;
 const LEAF_CENTER_MAX_BYTES: u64 = 16 * 1024 * 1024;
 const LEAF_CENTER_CAPACITY_DIVISOR: u64 = 16;
 
-/// Byte budget of the `TreeId -> TreeKey` binding map; it is cleared when full.
-const TREE_KEY_BINDING_MAX_BYTES: usize = 4 * 1024 * 1024;
+/// Root hint and Tree Key binding tier budgets: `capacity_bytes / divisor`
+/// clamped to `[min, max]`. They keep their minimum even when `capacity_bytes`
+/// is zero, because without them every keyed operation pays an extra round
+/// trip. Every cached keyed tree needs a root hint, so that tier gets the
+/// larger share.
+const ROOT_HINT_MIN_BYTES: u64 = 1024 * 1024;
+const ROOT_HINT_MAX_BYTES: u64 = 64 * 1024 * 1024;
+const ROOT_HINT_CAPACITY_DIVISOR: u64 = 16;
+const TREE_KEY_BINDING_MIN_BYTES: u64 = 64 * 1024;
+const TREE_KEY_BINDING_MAX_BYTES: u64 = 4 * 1024 * 1024;
+const TREE_KEY_BINDING_CAPACITY_DIVISOR: u64 = 64;
 
-/// Accounted bytes per binding beyond the Tree Key bytes.
-const TREE_KEY_BINDING_FIXED_BYTES: usize = 64;
+const fn tier_capacity(capacity: u64, divisor: u64, min: u64, max: u64) -> u64 {
+    let share = capacity / divisor;
+    if share < min {
+        min
+    } else if share > max {
+        max
+    } else {
+        share
+    }
+}
 
-/// Immutable `(LogicalIndexId, TreeId) -> TreeKey` bindings. Entries are exact,
-/// not hints: a `TreeReverse` binding never changes and `TreeId`s are never
-/// reused, so only capacity and index drop remove them.
-#[derive(Default)]
-struct TreeKeyBindings {
-    keys: HashMap<(LogicalIndexId, TreeId), TreeKey>,
-    bytes: usize,
+/// A tree's `(TreeId, root)` as last observed.
+type RootHint = (TreeId, PartitionKey);
+
+/// Owned root-hint key; lookups borrow `(index, tree_key bytes)`.
+struct RootHintKey {
+    index: LogicalIndexId,
+    tree_key: Box<[u8]>,
+}
+
+impl SlotKey for RootHintKey {
+    type Ref<'a> = (LogicalIndexId, &'a [u8]);
+
+    #[inline]
+    fn hash_ref((index, tree_key): Self::Ref<'_>) -> u64 {
+        xxh3_64_with_seed(tree_key, index.get())
+    }
+
+    #[inline]
+    fn as_ref(&self) -> Self::Ref<'_> {
+        (self.index, &self.tree_key)
+    }
+
+    #[inline]
+    fn matches(&self, (index, tree_key): Self::Ref<'_>) -> bool {
+        self.index == index && *self.tree_key == *tree_key
+    }
+}
+
+/// Tree Key binding key `(index, tree_id)`.
+#[derive(Clone, Copy)]
+struct TreeIdKey {
+    index: LogicalIndexId,
+    tree_id: TreeId,
+}
+
+impl SlotKey for TreeIdKey {
+    type Ref<'a> = Self;
+
+    #[inline]
+    fn hash_ref(key: Self) -> u64 {
+        let mut buf = [0_u8; 16];
+        buf[..8].copy_from_slice(&key.index.get().to_le_bytes());
+        buf[8..].copy_from_slice(&key.tree_id.get().to_le_bytes());
+        xxh3_64(&buf)
+    }
+
+    #[inline]
+    fn as_ref(&self) -> Self {
+        *self
+    }
+
+    #[inline]
+    fn matches(&self, key: Self) -> bool {
+        self.index == key.index && self.tree_id == key.tree_id
+    }
+}
+
+/// Installs one epoch-0 entry into `tier`, replacing any existing value, and
+/// trims the tier back under `capacity`.
+fn install_latest<K: SlotKey, V: Clone, const N: usize>(
+    tier: &ShardedClock<K, V, N>,
+    capacity: u64,
+    key: K,
+    bytes: u64,
+    value: V,
+) {
+    if bytes > capacity {
+        return;
+    }
+    let mut slots = [Some(SlotItem {
+        key,
+        epoch: 0,
+        bytes,
+        value,
+    })];
+    let mut evicted = Vec::new();
+    let total = || tier.used_bytes();
+    let summary = tier.install_slots(
+        &mut slots,
+        capacity,
+        &total,
+        &|| true,
+        |_, _| false,
+        &mut evicted,
+    );
+    if total() > capacity {
+        tier.trim_excess(
+            capacity,
+            &total,
+            None,
+            Some(&summary.protected),
+            &mut evicted,
+        );
+    }
+    drop(evicted);
 }
 
 /// Doorkeeper bitset bounds (`512 B` min, `512 KiB` max per generation, `1 MiB` total).
@@ -357,8 +466,14 @@ pub(crate) const fn record_entry_bytes(record_id_bytes: usize, dimension: usize)
         .saturating_add((dimension as u64).saturating_mul(size_of::<f32>() as u64))
 }
 
-fn tree_key_binding_bytes(tree_key: &TreeKey) -> usize {
-    TREE_KEY_BINDING_FIXED_BYTES.saturating_add(tree_key.as_bytes().len())
+/// Accounted byte footprint of one root hint entry.
+const fn root_hint_entry_bytes(tree_key_len: usize) -> u64 {
+    (size_of::<ClockSlot<RootHintKey, RootHint>>() as u64).saturating_add(tree_key_len as u64)
+}
+
+/// Accounted byte footprint of one Tree Key binding entry.
+const fn tree_key_entry_bytes(tree_key_len: usize) -> u64 {
+    (size_of::<ClockSlot<TreeIdKey, TreeKey>>() as u64).saturating_add(tree_key_len as u64)
 }
 
 /// Accounted byte footprint of one cached immutable `LeafCenter` entry.
@@ -498,13 +613,18 @@ pub(crate) struct PartitionCache {
     leaves: ShardedClock<BodyKey, Arc<CachedBody>, NUM_SHARDS>,
     records: ShardedClock<RecordKey, Arc<[f32]>, NUM_SHARDS>,
     leaf_centers: ShardedClock<BodyKey, Arc<LeafCenter>, NUM_SHARDS>,
-    tree_keys: Mutex<TreeKeyBindings>,
+    root_hint_capacity_bytes: u64,
+    root_hints: ShardedClock<RootHintKey, RootHint, NUM_SHARDS>,
+    tree_key_capacity_bytes: u64,
+    tree_keys: ShardedClock<TreeIdKey, TreeKey, NUM_SHARDS>,
     doorkeeper: RecordDoorkeeper,
 }
 
 impl PartitionCache {
-    /// Creates a cache holding at most `capacity_bytes` across all tiers combined.
-    /// Zero disables caching (lookups and installs skip locking and hashing).
+    /// Creates a cache holding at most `capacity_bytes` across the body,
+    /// record, and `LeafCenter` tiers; zero disables those tiers (lookups and
+    /// installs skip locking and hashing). Root hint and Tree Key binding
+    /// tiers have their own clamped budgets.
     #[must_use]
     pub(crate) fn new(capacity_bytes: u64) -> Self {
         let leaf_center_capacity_bytes = if capacity_bytes == 0 {
@@ -521,7 +641,20 @@ impl PartitionCache {
             leaves: ShardedClock::new(),
             records: ShardedClock::new(),
             leaf_centers: ShardedClock::new(),
-            tree_keys: Mutex::default(),
+            root_hint_capacity_bytes: tier_capacity(
+                capacity_bytes,
+                ROOT_HINT_CAPACITY_DIVISOR,
+                ROOT_HINT_MIN_BYTES,
+                ROOT_HINT_MAX_BYTES,
+            ),
+            root_hints: ShardedClock::new(),
+            tree_key_capacity_bytes: tier_capacity(
+                capacity_bytes,
+                TREE_KEY_BINDING_CAPACITY_DIVISOR,
+                TREE_KEY_BINDING_MIN_BYTES,
+                TREE_KEY_BINDING_MAX_BYTES,
+            ),
+            tree_keys: ShardedClock::new(),
             doorkeeper: RecordDoorkeeper::new(capacity_bytes),
         }
     }
@@ -652,65 +785,84 @@ impl PartitionCache {
         drop(evicted);
     }
 
-    /// Evicts cached immutable `LeafCenter`s and Tree Key bindings belonging
-    /// to a dropped Logical Index.
+    /// Evicts cached `LeafCenter`s, root hints, and Tree Key bindings
+    /// belonging to a dropped Logical Index.
     pub(crate) fn evict_index(&self, index: LogicalIndexId) {
         self.leaf_centers.remove_matching(|key| key.index == index);
-        let mut bindings = self
-            .tree_keys
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let mut freed = 0;
-        bindings.keys.retain(|&(id, _), tree_key| {
-            let keep = id != index;
-            if !keep {
-                freed += tree_key_binding_bytes(tree_key);
-            }
-            keep
-        });
-        bindings.bytes = bindings.bytes.saturating_sub(freed);
+        self.root_hints.remove_matching(|key| key.index == index);
+        self.tree_keys.remove_matching(|key| key.index == index);
+    }
+
+    /// Returns the hinted `(TreeId, root)` of `(index, tree_key)`.
+    ///
+    /// An uncached zero-Tree-Key tree returns its unsplit identity; an
+    /// uncached keyed tree returns `None`, so callers read `TreeManifest`.
+    pub(crate) fn root_hint(&self, index: LogicalIndexId, tree_key: &TreeKey) -> Option<RootHint> {
+        let key = (index, tree_key.as_bytes());
+        let hash = RootHintKey::hash_ref(key);
+        let hit = (self.root_hints.used_bytes() > 0)
+            .then(|| {
+                self.root_hints
+                    .read_shard(shard_index::<NUM_SHARDS>(hash))
+                    .lookup_any_epoch(hash, key)
+            })
+            .flatten();
+        hit.or_else(|| {
+            tree_key
+                .as_bytes()
+                .is_empty()
+                .then_some((TreeId::INITIAL, PartitionKey::INITIAL_ROOT))
+        })
+    }
+
+    /// Records the `(TreeId, root)` most recently observed for `(index, tree_key)`.
+    pub(crate) fn note_root(
+        &self,
+        index: LogicalIndexId,
+        tree_key: &TreeKey,
+        tree_id: TreeId,
+        root: PartitionKey,
+    ) {
+        let bytes = root_hint_entry_bytes(tree_key.as_bytes().len());
+        let key = RootHintKey {
+            index,
+            tree_key: Box::from(tree_key.as_bytes()),
+        };
+        install_latest(
+            &self.root_hints,
+            self.root_hint_capacity_bytes,
+            key,
+            bytes,
+            (tree_id, root),
+        );
     }
 
     /// Returns the cached Tree Key bound to `tree_id`.
     pub(crate) fn tree_key(&self, index: LogicalIndexId, tree_id: TreeId) -> Option<TreeKey> {
-        if self.capacity_bytes == 0 {
+        if self.tree_keys.used_bytes() == 0 {
             return None;
         }
+        let key = TreeIdKey { index, tree_id };
+        let hash = TreeIdKey::hash_ref(key);
         self.tree_keys
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .keys
-            .get(&(index, tree_id))
-            .cloned()
+            .read_shard(shard_index::<NUM_SHARDS>(hash))
+            .lookup_any_epoch(hash, key)
     }
 
-    /// Records the `TreeReverse` binding of `tree_id`, clearing the map first
-    /// when it would exceed its byte budget.
+    /// Records the immutable `TreeReverse` binding of `tree_id`.
     pub(crate) fn install_tree_key(
         &self,
         index: LogicalIndexId,
         tree_id: TreeId,
         tree_key: &TreeKey,
     ) {
-        if self.capacity_bytes == 0 {
-            return;
-        }
-        let size = tree_key_binding_bytes(tree_key);
-        let mut bindings = self
-            .tree_keys
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if bindings.bytes.saturating_add(size) > TREE_KEY_BINDING_MAX_BYTES {
-            bindings.keys.clear();
-            bindings.bytes = 0;
-        }
-        if bindings
-            .keys
-            .insert((index, tree_id), tree_key.clone())
-            .is_none()
-        {
-            bindings.bytes = bindings.bytes.saturating_add(size);
-        }
+        install_latest(
+            &self.tree_keys,
+            self.tree_key_capacity_bytes,
+            TreeIdKey { index, tree_id },
+            tree_key_entry_bytes(tree_key.as_bytes().len()),
+            tree_key.clone(),
+        );
     }
 
     /// Looks up a batch of `Leaf` and/or `Internal` bodies, locking each
@@ -1235,5 +1387,53 @@ impl PartitionCache {
         self.leaf_centers.assert_invariants();
         assert!(self.current_total_bytes() <= self.capacity_bytes);
         assert!(self.leaf_centers.used_bytes() <= self.leaf_center_capacity_bytes);
+    }
+}
+
+#[cfg(test)]
+mod tree_directory_tests {
+    use super::*;
+    use crate::storage::test_support::{empty_tree_key, i64_tree_key, id, pk, tid};
+
+    #[test]
+    fn root_hints_keep_latest_observation_even_when_root_decreases() {
+        let cache = PartitionCache::new(0);
+        let empty = empty_tree_key();
+        let unsplit = Some((TreeId::INITIAL, PartitionKey::INITIAL_ROOT));
+        assert_eq!(cache.root_hint(id(1), &empty), unsplit);
+
+        // Roots allocated from different Runtimes' KeyPool chunks are not
+        // ordered: a later root split may produce a smaller Partition Key.
+        let keyed = i64_tree_key(7);
+        assert_eq!(cache.root_hint(id(1), &keyed), None);
+        cache.note_root(id(1), &keyed, tid(3), pk(65_538));
+        cache.note_root(id(1), &keyed, tid(3), pk(10));
+        assert_eq!(cache.root_hint(id(1), &keyed), Some((tid(3), pk(10))));
+        cache.note_root(id(1), &empty, TreeId::INITIAL, pk(9));
+        assert_eq!(
+            cache.root_hint(id(1), &empty),
+            Some((TreeId::INITIAL, pk(9)))
+        );
+
+        cache.install_tree_key(id(1), tid(3), &keyed);
+        assert_eq!(cache.tree_key(id(1), tid(3)), Some(keyed.clone()));
+
+        cache.evict_index(id(1));
+        assert_eq!(cache.root_hint(id(1), &keyed), None);
+        assert_eq!(cache.root_hint(id(1), &empty), unsplit);
+        assert_eq!(cache.tree_key(id(1), tid(3)), None);
+    }
+
+    #[test]
+    fn root_hint_tier_stays_within_its_budget() {
+        let cache = PartitionCache::new(0);
+        let cap = cache.root_hint_capacity_bytes;
+        let per_entry = root_hint_entry_bytes(i64_tree_key(0).as_bytes().len());
+        let entries = cap / per_entry + 1_000;
+        for tenant in 0..entries {
+            let tenant = i64::try_from(tenant).unwrap();
+            cache.note_root(id(1), &i64_tree_key(tenant), tid(2), pk(1));
+        }
+        assert!(cache.root_hints.used_bytes() <= cap);
     }
 }

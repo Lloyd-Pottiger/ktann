@@ -9,10 +9,7 @@ whole-system validation matrix.
 `RuntimeInner` owns backend access, configuration, `PartitionCache`, optional
 bounded `FixupMaintenance` (omitted when `maintenance_workers == 0`, including
 `RuntimeConfig::read_only()`), the bounded ADR 0013 process-local
-`KeyPool`, the byte-bounded two-generation advisory `RootHintCache` (`64 MiB`
-cap mapping `(LogicalIndexId, TreeKey) -> (TreeId, root)`; roughly 100 bytes
-plus the Tree Key per entry, so about 400K-600K trees with 30-100 byte keys
-stay warm per Runtime), maintenance
+`KeyPool`, maintenance
 workers, shutdown state, and foreground in-flight tracking. `Runtime`, `Index`,
 and `BulkBuildJob`
 handles share an `Arc<RuntimeHandle>` retaining `RuntimeInner`; dropping the

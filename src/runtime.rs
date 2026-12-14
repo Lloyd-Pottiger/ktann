@@ -4,7 +4,7 @@
 //!
 //! `Runtime`, `Index`, and `BulkBuildJob` handles hold `Arc<RuntimeHandle>`,
 //! retaining `RuntimeInner` (backend, configuration, `PartitionCache`,
-//! optional `FixupMaintenance`, `KeyPool`, `RootHintCache`, and
+//! optional `FixupMaintenance`, `KeyPool`, and
 //! shutdown state). Maintenance workers hold `Arc<RuntimeInner>` through
 //! `WorkerGuard`; dropping the final public `RuntimeHandle` initiates
 //! shutdown, cancelling maintenance workers so they exit and release
@@ -53,7 +53,6 @@ pub(crate) mod fixup;
 pub(crate) mod key_pool;
 pub(crate) mod lifecycle;
 pub(crate) mod reads;
-pub(crate) mod root_hints;
 pub(crate) mod search;
 pub(crate) mod verify;
 pub(crate) mod writes;
@@ -206,7 +205,6 @@ impl<B: Backend> Runtime<B> {
                     fixups,
                     maintenance_cancel,
                     key_pool: Arc::new(key_pool::KeyPool::new()),
-                    root_hints: Arc::new(root_hints::RootHintCache::new()),
                     activity: AtomicUsize::new(0),
                     backend: AsyncRwLock::new(Some(Arc::new(backend))),
                     terminal: Notify::new(),
@@ -483,16 +481,6 @@ impl<B: Backend> OperationContext<B> {
     /// Borrows the Runtime's Partition Cache without cloning its `Arc`.
     pub(crate) fn partition_cache_ref(&self) -> &PartitionCache {
         self.runtime.partition_cache.as_ref()
-    }
-
-    /// Borrows the Runtime's advisory `(LogicalIndexId, TreeKey) -> (TreeId, root)` hint cache.
-    pub(crate) fn root_hints(&self) -> &root_hints::RootHintCache {
-        self.runtime.root_hints.as_ref()
-    }
-
-    /// Shares the Runtime's advisory `(LogicalIndexId, TreeKey) -> (TreeId, root)` hint cache.
-    pub(crate) fn root_hints_arc(&self) -> Arc<root_hints::RootHintCache> {
-        Arc::clone(&self.runtime.root_hints)
     }
 
     /// Shares the Runtime's process-local `TreeId` / `PartitionKey` reservation pool.
@@ -792,7 +780,6 @@ pub(crate) struct RuntimeInner<B: Backend> {
     /// ADR 0013 process-local index-wide `TreeId` / `PartitionKey` reservation pool.
     key_pool: Arc<key_pool::KeyPool>,
     /// Lightweight advisory `(LogicalIndexId, TreeKey) -> (TreeId, root)` hint cache.
-    root_hints: Arc<root_hints::RootHintCache>,
     /// Lock-free active operation/worker count packed with monotonic lifecycle
     /// phase bits (`PHASE_CLOSING`, `PHASE_RELEASING`, `PHASE_CLOSED`).
     activity: AtomicUsize,
@@ -837,7 +824,8 @@ impl<B: Backend> RuntimeInner<B> {
         tree_id: crate::api::TreeId,
         root: crate::api::PartitionKey,
     ) {
-        self.root_hints.note(index, tree_key, tree_id, root);
+        self.partition_cache
+            .note_root(index, tree_key, tree_id, root);
     }
 
     /// Builds the maintenance step context of this Runtime: its split key

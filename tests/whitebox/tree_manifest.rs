@@ -577,7 +577,7 @@ async fn concurrent_tree_creation_and_faults_do_not_poison_caches() {
     );
 
     // 2. Definite abort on cold tree creation retries cleanly without leaking
-    //    or poisoning RootHintCache / KeyPool.
+    //    or poisoning root hint cache / KeyPool.
     backend
         .push_fault(CommitFault::Abort)
         .expect("push abort fault");
@@ -593,7 +593,7 @@ async fn concurrent_tree_creation_and_faults_do_not_poison_caches() {
         .await
         .expect("abort retries and succeeds");
 
-    // 3. UnknownNotApplied during tree creation must NOT poison RootHintCache
+    // 3. UnknownNotApplied during tree creation must NOT poison root hint cache
     //    with an uncommitted TreeId: subsequent searches see an absent tree
     //    (0 hits, no Corruption), and a fresh insert creates it with a fresh TreeId.
     backend

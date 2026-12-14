@@ -23,11 +23,11 @@ impl ConservationDigest {
     /// Identity digest of an empty multiset.
     pub(crate) const ZERO: Self = Self(0);
 
-    /// Hashes one `(Record ID, Tree Key, Tree ID, Leaf Partition Key, canonical fields)`
-    /// membership binding.
+    /// Hashes one `(Record ID, Tree ID, Leaf Partition Key, canonical fields)`
+    /// membership binding. Each record's Tree Key is bound to its Tree ID
+    /// separately, by the per-tree Tree Key digests carried in `ShardLocations`.
     #[must_use]
     pub(crate) fn from_membership(
-        tree_key: &[u8],
         tree_id: TreeId,
         partition: PartitionKey,
         id: &[u8],
@@ -35,7 +35,6 @@ impl ConservationDigest {
     ) -> Self {
         let mut hasher = Xxh3::with_seed(DIGEST_SEED);
         hasher.update(&[DOMAIN_MEMBERSHIP]);
-        hash_part(&mut hasher, tree_key);
         hasher.update(&tree_id.get().to_be_bytes());
         hasher.update(&partition.get().to_be_bytes());
         hash_part(&mut hasher, id);
@@ -103,28 +102,24 @@ mod tests {
         };
         let (t1, t2) = (TreeId::new(1).unwrap(), TreeId::new(2).unwrap());
         let (pk1, pk2) = (PartitionKey::new(1).unwrap(), PartitionKey::new(2).unwrap());
-        let m1 = ConservationDigest::from_membership(b"tk", t1, pk1, b"id1", b"fields-a");
-        let m2 = ConservationDigest::from_membership(b"tk", t1, pk2, b"id2", b"fields-b");
+        let m1 = ConservationDigest::from_membership(t1, pk1, b"id1", b"fields-a");
+        let m2 = ConservationDigest::from_membership(t1, pk2, b"id2", b"fields-b");
         assert_eq!(sum(&[m1, m2]), sum(&[m2, m1]));
         assert_ne!(
             m1,
-            ConservationDigest::from_membership(b"tk2", t1, pk1, b"id1", b"fields-a")
+            ConservationDigest::from_membership(t2, pk1, b"id1", b"fields-a")
         );
         assert_ne!(
             m1,
-            ConservationDigest::from_membership(b"tk", t2, pk1, b"id1", b"fields-a")
+            ConservationDigest::from_membership(t1, pk2, b"id1", b"fields-a")
         );
         assert_ne!(
             m1,
-            ConservationDigest::from_membership(b"tk", t1, pk2, b"id1", b"fields-a")
+            ConservationDigest::from_membership(t1, pk1, b"id2", b"fields-a")
         );
         assert_ne!(
             m1,
-            ConservationDigest::from_membership(b"tk", t1, pk1, b"id2", b"fields-a")
-        );
-        assert_ne!(
-            m1,
-            ConservationDigest::from_membership(b"tk", t1, pk1, b"id1", b"fields-x")
+            ConservationDigest::from_membership(t1, pk1, b"id1", b"fields-x")
         );
 
         let c1 = CentroidCode::quantize(&[1.0, 2.0, 3.0, 4.0]).unwrap();
@@ -147,7 +142,7 @@ mod tests {
             ConservationDigest::from_edge(t1, pk1, c1.code_ref(), -0.0)
         );
         assert_ne!(
-            ConservationDigest::from_membership(b"tk", t1, pk1, b"", b""),
+            ConservationDigest::from_membership(t1, pk1, b"", b""),
             ConservationDigest::from_edge(t1, pk1, c1.code_ref(), 0.0)
         );
     }

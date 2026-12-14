@@ -2429,7 +2429,7 @@ async fn stale_root_hint_recovers_on_reads_and_writes_and_returns_to_steady_stat
         .expect("create");
     let idx_b = rt_b.open_index("root-hint-idx").await.expect("open");
 
-    // Seed 6 records through Runtime A so its RootHintCache sits at initial root pk(1).
+    // Seed 6 records through Runtime A so its root hints sits at initial root pk(1).
     for (n, v) in [
         (0_u8, [0.0_f32, 0.0]),
         (1, [0.1, 0.0]),
@@ -2462,7 +2462,7 @@ async fn stale_root_hint_recovers_on_reads_and_writes_and_returns_to_steady_stat
     let before = idx_a.search(tree_req()).await.expect("warm search A");
     assert_eq!(before.hits.len(), 3);
 
-    // Steady-state single-tree search and write on a warm RootHintCache +
+    // Steady-state single-tree search and write on a warm root hint cache +
     // PartitionCache complete in 1 batch_get RTT (0 standalone point reads,
     // 0 TreeManifest reads).
     backend.reset_operation_counts();
@@ -2498,7 +2498,7 @@ async fn stale_root_hint_recovers_on_reads_and_writes_and_returns_to_steady_stat
     );
 
     // Split root pk(1) -> new root outside Runtime A so Runtime A's
-    // RootHintCache is stale (still pointing at retired pk(1)).
+    // root hint cache is stale (still pointing at retired pk(1)).
     let manifest = crate::support::read_manifest(&backend, idx_b.logical_index_id()).await;
     let key = TreeKey::encode(&[DataType::I64], &[Value::I64(1)]).expect("tree key");
     let tree_id = tree_id_of(&backend, &manifest, &key).await;
@@ -2532,7 +2532,7 @@ async fn stale_root_hint_recovers_on_reads_and_writes_and_returns_to_steady_stat
         "steady-state search after root split must not pay an extra root-discovery RTT"
     );
 
-    // 3. Open a third runtime whose RootHintCache is cold (no TreeId/root hint
+    // 3. Open a third runtime whose root hint cache is cold (no TreeId/root hint
     //    yet) and issue a foreground insert: RTT 1 reads TreeManifest to learn
     //    `(tree_id, new_root)`, commits cleanly, and subsequent inserts skip
     //    TreeManifest discovery.
@@ -2567,7 +2567,7 @@ async fn stale_root_hint_recovers_on_reads_and_writes_and_returns_to_steady_stat
     let steady_counts = backend.operation_counts();
     assert!(
         steady_counts.batch_get + steady_counts.get < stale_counts.batch_get + stale_counts.get,
-        "steady-state insert after RootHintCache refresh must skip stale-root + TreeManifest reads: steady={steady_counts:?} stale={stale_counts:?}"
+        "steady-state insert after root hint cache refresh must skip stale-root + TreeManifest reads: steady={steady_counts:?} stale={stale_counts:?}"
     );
 
     let report = idx_a

@@ -139,7 +139,6 @@ pub(crate) fn encode_tree_reverse(
 /// Pre-split serving record data for one Record-ID-sorted entry in [`encode_record_group`].
 pub(crate) struct RecordGroupEntry {
     pub id: Bytes,
-    pub tree_key: TreeKey,
     pub tree_id: TreeId,
     pub leaf: PartitionKey,
     pub fields_bytes: Bytes,
@@ -173,7 +172,6 @@ pub(crate) fn encode_record_group(
         prev_id = Some(entry.id.clone());
 
         location_digest.add_assign(ConservationDigest::from_membership(
-            entry.tree_key.as_bytes(),
             entry.tree_id,
             entry.leaf,
             &entry.id,
@@ -250,13 +248,8 @@ impl<'a> LeafBatchEmitter<'a> {
     /// Leaves must be pushed in strict ascending `(tree_id, partition)` order, and `entries`
     /// must yield `(id, rotated_vector, raw_leaf_fields)` in ascending Record-ID order; a
     /// repeated Record ID fails with `RecordAlreadyExists`.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "leaf emission needs tree_key for conservation binding alongside tree_id, partition, and entries"
-    )]
     pub(crate) fn push_leaf<'r>(
         &mut self,
-        tree_key: &TreeKey,
         tree_id: TreeId,
         partition: PartitionKey,
         parent_hint: Option<PartitionKey>,
@@ -305,7 +298,6 @@ impl<'a> LeafBatchEmitter<'a> {
             let fields_bytes = LeafEntry::encoded_fields_slice(&kv.1, rabitq_len)?;
             self.membership_digest
                 .add_assign(ConservationDigest::from_membership(
-                    tree_key.as_bytes(),
                     tree_id,
                     partition,
                     id,

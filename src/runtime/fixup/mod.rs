@@ -311,7 +311,6 @@ impl<B: Backend> RuntimeInner<B> {
 
     fn evict_index_caches(&self, index: LogicalIndexId) {
         self.key_pool.evict_index(index);
-        self.root_hints.evict_index(index);
         self.partition_cache.evict_index(index);
     }
 
@@ -399,7 +398,6 @@ impl<B: Backend> RuntimeInner<B> {
             }
         }
         self.key_pool.clear();
-        self.root_hints.clear();
     }
 
     fn wake_workers(&self, count: u64) {

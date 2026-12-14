@@ -22,7 +22,7 @@ Foreground writes execute along a single atomic pipeline across
 2. **Coalesced RTT-1 Manifest check & initial prefetch**: Open a fresh
    `WriteTxn` and coalesce `IndexManifest` with the earliest snapshot reads into
    RTT 1 (`open_validated_write_with_prefetch`): for every distinct routed Tree
-   Key with a warm `RootHintCache` entry (or zero-Tree-Key default
+   Key with a warm root hint (or zero-Tree-Key default
    `(TreeId(1), PartitionKey(1))`), its hinted root `[Header, LeafCounter]`
    view; for cold keyed Tree Keys, and for every Tree Key of a multi-tree
    batch, their `TreeManifest` keys; plus `Insert`
@@ -43,7 +43,7 @@ Foreground writes execute along a single atomic pipeline across
    move).
 4. **Grouped tree descent (`descend_grouped_with_beam`)**: For inserts and
    upserts, group vectors by distinct Tree Key so each steady-state tree with a
-   warm `RootHintCache` entry `(TreeId, root_hint)` (or zero-Tree-Key default
+   warm root hint `(TreeId, root_hint)` (or zero-Tree-Key default
    `(TreeId(1), PartitionKey(1))`) reads only `Header(tree_id, root_hint)`
    (skipping `TreeManifest` whenever the read `Header` has
    `parent_hint == None`) and each visited internal partition once per attempt;

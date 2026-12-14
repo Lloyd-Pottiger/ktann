@@ -173,8 +173,9 @@ features, so bounds are bit-identical across kernels and hosts.
 [Filtering](filtering.md#4-conservative-tree-key-planning) derives exact Tree Key
 sets (`TreeKeyPlan::ExactKeys`) or conservative disjoint directory ranges. For
 zero-Tree-Key indexes (whose `TreeId` is always `TreeId(1)`) and single-key
-`ExactKeys` plans, search checks the Runtime's advisory `RootHintCache`
-(`(LogicalIndexId, TreeKey) -> (TreeId, root)`):
+`ExactKeys` plans, search checks the Runtime's advisory root hint
+(`(LogicalIndexId, TreeKey) -> (TreeId, root)`, a
+[`PartitionCache` tier](#8-partition-cache)):
 
 - **Warm hit (or zero-Tree-Key default `(TreeId(1), PartitionKey(1))`)**: startup
   coalesces `Manifest` and the hinted root view (`Header` and `LeafCounter`,
@@ -184,15 +185,15 @@ zero-Tree-Key indexes (whose `TreeId` is always `TreeId(1)`) and single-key
   `parent_hint == None`, traversal reuses it immediately with zero extra round
   trips; if absent or demoted (`parent_hint != None`, after a root split or on
   an empty zero-Tree-Key index), search reads `TreeManifest` to obtain the
-  authoritative `(TreeId, root)` and refreshes `RootHintCache`.
-- **Cold miss (keyed index not yet in `RootHintCache`)**: startup coalesces
+  authoritative `(TreeId, root)` and refreshes the hint.
+- **Cold miss (keyed tree without a root hint)**: startup coalesces
   `Manifest` and `TreeManifest` into one `batch_get`, learns `(TreeId, root)`,
-  populates `RootHintCache`, and reads the root view in the next round trip.
+  records the hint, and reads the root view in the next round trip.
   Because partition keys embed `TreeId`, a keyed tree absent from the cache
-  costs one more round trip than a warm hit; `RootHintCache` capacity
-  ([Runtime Operations](runtime-operations.md)) bounds the warm working set.
+  costs one more round trip than a warm hit; the root hint tier budget bounds
+  the warm working set.
 
-`RootHintCache` records the latest observation unconditionally. Root Partition
+Root hints record the latest observation unconditionally. Root Partition
 Keys come from per-Runtime `KeyPool` chunks and are not ordered across
 Runtimes, so no ordering rule can reject stale observations; a hint regressed
 by an older snapshot costs one fallback before the next observation repairs it.
@@ -423,7 +424,18 @@ plus a bounded 16-shard immutable `LeafCenter` cache (`(capacity_bytes / 16).cla
 disabled when `capacity_bytes == 0`, evicted on index drop) that also falls
 back to resident `LeafBody` centers so foreground writes and split drains reuse
 immutable `LeafCenter`s without KV reads or disturbing `Internal > Leaf > Record`
-eviction accounting. Each tier is backed by a dense `Vec` slot table with XXH3-64 intrusive buckets and
+eviction accounting. Two more 16-shard Clock tiers hold tree directory
+metadata with their own budgets, which keep their minimum even when
+`capacity_bytes == 0` because without them every keyed operation pays an extra
+round trip; both are evicted on index drop:
+
+- **Root hints**: advisory `(LogicalIndexId, TreeKey) -> (TreeId, root)`
+  (`(capacity_bytes / 16).clamp(1 MiB, 64 MiB)`; about 80 bytes plus the Tree
+  Key per entry, so the 64 MiB maximum keeps roughly 600K trees with 30-100
+  byte keys warm). See [§4](#4-tree-key-enumeration) for how they are used.
+- **Tree Key bindings**: exact `(LogicalIndexId, TreeId) -> TreeKey` copies of
+  immutable `TreeReverse` values (`(capacity_bytes / 64).clamp(64 KiB, 4 MiB)`),
+  used by maintenance to find a tree's root with one `TreeManifest` read. Each tier is backed by a dense `Vec` slot table with XXH3-64 intrusive buckets and
 `swap_remove` eviction (zero sparse-arena fragmentation or ghost sets):
 
 | `PartitionKind` | `level` label | Cached payload | Epoch validation / scope |

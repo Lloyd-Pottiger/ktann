@@ -114,8 +114,6 @@ pub(crate) async fn mutate<B: Backend>(
     let write_beam_size = context.write_beam_size();
     let cache = context.partition_cache();
     let cache_ref = &cache;
-    let root_hints = context.root_hints_arc();
-    let root_hints_ref = &root_hints;
     let key_pool = context.key_pool_arc();
     let key_pool_ref = &key_pool;
     let backend = context.backend();
@@ -128,7 +126,7 @@ pub(crate) async fn mutate<B: Backend>(
             handle_manifest,
             &retry,
             operation,
-            || initial_prefetch_keys(handle_manifest, mutations, prepared_ref, root_hints_ref),
+            || initial_prefetch_keys(handle_manifest, mutations, prepared_ref, cache_ref),
             |txn| {
                 // Take any preallocated IDs for this attempt; if the attempt
                 // hits a retryable conflict, unused IDs stay valid gaps and
@@ -141,7 +139,6 @@ pub(crate) async fn mutate<B: Backend>(
                     prepared_ref,
                     write_beam_size,
                     cache_ref,
-                    root_hints_ref,
                     key_pool_ref,
                     attempt_ids,
                 ))
@@ -168,8 +165,8 @@ pub(crate) async fn mutate<B: Backend>(
     let index = handle_manifest.logical_index_id();
     for (tree_key, tree_id, root) in post_commit.created_trees {
         // Publish newly created `(tree_key -> (tree_id, root))` mappings only
-        // post-commit so aborted tree creations never poison `RootHintCache`.
-        root_hints.note(index, &tree_key, tree_id, root);
+        // post-commit so aborted tree creations never poison the root hints.
+        cache.note_root(index, &tree_key, tree_id, root);
     }
     if !post_commit.loaded_centers.is_empty() {
         // Install immutable `LeafCenter`s only after the transaction definitely
@@ -182,7 +179,7 @@ pub(crate) async fn mutate<B: Backend>(
 /// Builds the RTT-1 snapshot keys coalesced with Active Manifest validation for
 /// one foreground mutation attempt:
 /// - For every distinct `TreeKey` routed by `Insert`/`Upsert`: when warm in
-///   `RootHintCache` (or zero-Tree-Key default), its hinted root `Header` and
+///   `PartitionCache` root hints (or zero-Tree-Key default), its hinted root `Header` and
 ///   `LeafCounter` view keys; on a cache miss or in a multi-tree batch, its
 ///   `TreeManifest` key.
 /// - `Insert` `Record` keys and `Upsert`/`Delete` `[Record, Location]` keys up
@@ -195,7 +192,7 @@ fn initial_prefetch_keys(
     manifest: &IndexManifest,
     mutations: &[Mutation],
     prepared: &[Option<PreparedRecord>],
-    root_hints: &crate::runtime::root_hints::RootHintCache,
+    cache: &crate::search::cache::PartitionCache,
 ) -> Result<Vec<Bytes>> {
     let index = manifest.logical_index_id();
     // Reserve 1 slot for Manifest so the coalesced batch stays within one chunk.
@@ -212,7 +209,7 @@ fn initial_prefetch_keys(
     // the `route_all` warm-up finds stale hints without another round trip.
     let multi_tree = trees.len() > 1;
     for tree_key in trees {
-        let hint = root_hints.get(index, tree_key);
+        let hint = cache.root_hint(index, tree_key);
         let needed = match hint {
             Some(_) => 2 + usize::from(multi_tree),
             None => 1,
@@ -287,7 +284,6 @@ async fn apply_all<T: WriteTxn>(
     prepared: &[Option<PreparedRecord>],
     write_beam_size: u32,
     cache: &crate::search::cache::PartitionCache,
-    root_hints: &crate::runtime::root_hints::RootHintCache,
     key_pool: &KeyPool,
     mut preallocated: Vec<TreeId>,
 ) -> Result<writes::StepControl<ApplyOutcome>> {
@@ -310,7 +306,6 @@ async fn apply_all<T: WriteTxn>(
         prepared,
         write_beam_size,
         cache,
-        root_hints,
         key_pool,
         &mut preallocated,
     )
@@ -543,17 +538,12 @@ async fn batch_get_raw_plain_chunked<T: WriteTxn>(
 
 /// Descends every Insert/Upsert item to its target leaf with one grouped
 /// descent per distinct Tree Key, aligned to the input positions.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "grouped multi-tree routing binds txn, kernel, prepared records, beam, caches, key pool, and preallocated TreeIds"
-)]
 async fn route_all<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
     kernel: &VectorKernel,
     prepared: &[Option<PreparedRecord>],
     write_beam_size: u32,
     cache: &crate::search::cache::PartitionCache,
-    root_hints: &crate::runtime::root_hints::RootHintCache,
     key_pool: &KeyPool,
     preallocated: &mut Vec<TreeId>,
 ) -> Result<RouteAll> {
@@ -578,7 +568,7 @@ async fn route_all<T: WriteTxn>(
     let index = manifest.logical_index_id();
     let hints: Vec<Option<(TreeId, PartitionKey)>> = groups
         .iter()
-        .map(|group| root_hints.get(index, group.tree_key))
+        .map(|group| cache.root_hint(index, group.tree_key))
         .collect();
     let mut absent_trees = vec![false; groups.len()];
     if groups.len() > 1 {
@@ -668,7 +658,7 @@ async fn route_all<T: WriteTxn>(
         if created {
             created_trees.push((group.tree_key.clone(), tree_id, actual_root));
         } else if hint != Some((tree_id, actual_root)) {
-            root_hints.note(index, group.tree_key, tree_id, actual_root);
+            cache.note_root(index, group.tree_key, tree_id, actual_root);
         }
         for ((position, _), route) in group.members.into_iter().zip(&routes) {
             targets[position] = Some(RecordLocation::new(tree_id, route.leaf()));

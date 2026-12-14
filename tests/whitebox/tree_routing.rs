@@ -1436,7 +1436,7 @@ async fn multi_tree_batch_mutate_coalesces_root_and_tree_manifest_reads() {
         "expected single coalesced Manifest+root+record RTT with cached LeafCenters, got {warm_counts:?}"
     );
 
-    // Cold RootHintCache batch across 6 EXISTING trees (from a fresh Runtime):
+    // Cold root hint cache batch across 6 EXISTING trees (from a fresh Runtime):
     // RTT 1 coalesces Manifest + 6 TreeManifests + 6 Records, RTT 2 batch-warms
     // all 6 discovered root `[Header, LeafCounter]` views, RTT 3 batch-warms
     // all 6 uncached `LeafCenter`s — O(1) = 3 batch_gets instead of O(G) sequential RTTs.
