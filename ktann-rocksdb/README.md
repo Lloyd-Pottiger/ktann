@@ -127,25 +127,28 @@ supported natively via `WriteBatch::delete_range_cf` in the same synced WAL
 write as puts and deletes.
 
 The adapter requires a Tokio runtime; both multi-thread and current-thread
-runtimes are supported. Point reads (`get` and `batch_get`) first read each
-key from the snapshot with a single-key `Get` at RocksDB's memory-only
-`ReadTier::BlockCache`, inline on the async worker: such a read is served from
-the memtable or block cache and never issues storage IO, so it needs no permit
-or worker hand-off. Batched `MultiGet` is not used for this probe because it
-does not honor that tier (it still reads uncached first data blocks). Keys the
-probe cannot serve are re-read with one `MultiGet` from the same snapshot under
-a blocking permit, so results are unchanged. With `allow_mmap_reads`, a probe
-of a memory-mapped SST may still page-fault, so leave mmap reads off when
-async workers must not block on storage. `RocksDbConfig::blocking_resource_limit`
-bounds concurrent in-flight native RocksDB calls that may block on storage
-(those point-read fallbacks, scans, `sync_commits` WAL syncs, and active
-group-commit leaders) and
-defaults to the host's available parallelism. Each such call executes under a
-bounded blocking permit via `tokio::task::block_in_place` on multi-threaded
-runtimes (or inline on `current_thread` runtimes), releasing the permit
-immediately when the call returns. Queued group-commit followers await an async `oneshot` without holding
-a blocking permit or worker thread, so concurrent reads are not starved during
-WAL syncs.
+runtimes are supported. Point reads (`get`, `batch_get`, and the point half of
+`batch_get_and_scan`) of at most 256 keys first read each key from the snapshot
+with a single-key `Get` at RocksDB's memory-only `ReadTier::BlockCache`, inline
+on the async worker: such a read is served from the memtable or block cache
+and never issues storage IO, so it needs no permit or worker hand-off. Batched
+`MultiGet` is not used for this probe because it does not honor that tier (it
+still reads uncached first data blocks). The probe stops at the first key it
+cannot serve; that key and the rest (or a whole larger batch, whose per-key
+probe would cost more CPU than `MultiGet` without yielding) are read from the
+same snapshot under a blocking permit, as one `get` for a single key or
+`MultiGet` calls of at most 1,024 keys, so results are unchanged. With
+`allow_mmap_reads`, a probe of a memory-mapped SST may still page-fault, so
+leave mmap reads off when async workers must not block on storage.
+`RocksDbConfig::blocking_resource_limit` bounds concurrent in-flight native
+RocksDB calls that may block on storage (those point-read fallbacks, scans,
+`sync_commits` WAL syncs, and active group-commit leaders) and defaults to the
+host's available parallelism. Each such call executes under a bounded blocking
+permit via `tokio::task::block_in_place` on multi-threaded runtimes (or inline
+on `current_thread` runtimes), releasing the permit immediately when the call
+returns. Queued group-commit followers await an async `oneshot` without
+holding a blocking permit or worker thread, so concurrent reads are not starved
+during WAL syncs.
 
 Cancelling a write transaction before commit begins drops its snapshot and
 staged overlay without writing. Dropping a commit future while waiting in the

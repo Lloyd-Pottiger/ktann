@@ -1074,33 +1074,29 @@ fn resident_read_options(snapshot: &SnapshotWithThreadMode<'_, DB>) -> ReadOptio
     read_options
 }
 
-/// Reads every logical key of `keys` that is resident in the memtable or
-/// block cache with one memory-only point read per key, never touching
-/// storage. Returns the values in caller order and the caller positions that
-/// would need storage IO (left `None`).
+/// Probes `keys` in caller order with memory-only point reads and returns the
+/// values of the longest prefix resident in the memtable or block cache. The
+/// first key that would need storage IO ends the probe, so a mostly
+/// non-resident batch costs one probe before the blocking fallback reads it.
 fn batch_get_resident(
     snapshot: &SnapshotWithThreadMode<'_, DB>,
     db_cf: (&DB, &ColumnFamily),
     prefix: &PhysicalPrefix,
     keys: &[Bytes],
-) -> Result<(Vec<Option<Bytes>>, Vec<usize>)> {
+) -> Result<Vec<Option<Bytes>>> {
     let read_options = resident_read_options(snapshot);
     let mut physical = Vec::with_capacity(prefix.bytes.len() + 64);
     let mut values = Vec::with_capacity(keys.len());
-    let mut missing = Vec::new();
-    for (index, key) in keys.iter().enumerate() {
+    for key in keys {
         physical.clear();
         physical.extend_from_slice(&prefix.bytes);
         physical.extend_from_slice(key);
         match get_resident(db_cf, &read_options, &physical)? {
             Some(value) => values.push(value),
-            None => {
-                values.push(None);
-                missing.push(index);
-            }
+            None => break,
         }
     }
-    Ok((values, missing))
+    Ok(values)
 }
 
 /// Reads one physical key from `snapshot`, inline when it is resident in the
@@ -1124,9 +1120,18 @@ async fn snapshot_get(
     permit.run(|| get(snapshot, key))
 }
 
-/// Reads `keys` from `snapshot`: resident values inline with per-key
-/// memory-only reads, and only the rest with one batched `MultiGet` under a
-/// blocking permit; see [`snapshot_get`]. Results are in caller order.
+/// Largest batch probed inline. Per-key memory-only reads cost about 1.5x the
+/// CPU of one `MultiGet` and run without yielding on an async worker, so
+/// larger batches go straight to the blocking `MultiGet`. The cap still covers
+/// a default-beam metadata wave (about 200 `LeafCounter` keys), the batch the
+/// inline probe exists for.
+const MAX_RESIDENT_PROBE_KEYS: usize = 256;
+
+/// Reads `keys` from `snapshot`: a batch of at most `MAX_RESIDENT_PROBE_KEYS`
+/// keys is first probed inline with per-key memory-only reads (see
+/// [`snapshot_get`]) until the first key that needs storage IO; every key not
+/// served by the probe is read with `MultiGet` under one blocking permit.
+/// Results are in caller order.
 async fn snapshot_batch_get(
     snapshot: &SnapshotWithThreadMode<'_, DB>,
     db_cf: (&DB, &ColumnFamily),
@@ -1134,17 +1139,17 @@ async fn snapshot_batch_get(
     blocking: &BlockingPool,
     keys: &[Bytes],
 ) -> Result<Vec<Option<Bytes>>> {
-    let (mut values, missing) =
-        blocking.run_resident(|| batch_get_resident(snapshot, db_cf, prefix, keys))?;
-    if missing.is_empty() {
+    let mut values = if keys.len() <= MAX_RESIDENT_PROBE_KEYS {
+        blocking.run_resident(|| batch_get_resident(snapshot, db_cf, prefix, keys))?
+    } else {
+        Vec::new()
+    };
+    if values.len() == keys.len() {
         return Ok(values);
     }
-    let rest: Vec<Bytes> = missing.iter().map(|&index| keys[index].clone()).collect();
+    let rest = &keys[values.len()..];
     let permit = blocking.acquire().await?;
-    let fetched = permit.run(|| batch_get(snapshot, db_cf, prefix, &rest))?;
-    for (index, value) in missing.into_iter().zip(fetched) {
-        values[index] = value;
-    }
+    values.extend(permit.run(|| batch_get(snapshot, db_cf, prefix, rest))?);
     Ok(values)
 }
 
@@ -1877,9 +1882,9 @@ mod tests {
     }
 
     /// The inline probe is truly memory-only: on a cold reopened database,
-    /// with the block cache disabled or a small LRU, it serves memtable keys,
-    /// reports every flushed key as missing, and reads zero storage blocks,
-    /// while the permit fallback's `MultiGet` does read them.
+    /// with the block cache disabled or a small LRU, it serves a memtable key,
+    /// stops at the first flushed key, and reads zero storage blocks, while
+    /// the permit fallback's `MultiGet` does read them.
     #[test]
     fn memory_only_point_probe_reads_no_storage_blocks() {
         use rocksdb::perf::{PerfContext, PerfMetric, PerfStatsLevel, set_perf_stats};
@@ -1911,16 +1916,22 @@ mod tests {
             let cf = default_column_family(&db).expect("default column family");
             let snapshot = db.snapshot();
             let mut keys = flushed.clone();
-            keys.insert(1, Bytes::from_static(b"resident"));
+            keys.insert(0, Bytes::from_static(b"resident"));
 
             set_perf_stats(PerfStatsLevel::EnableCount);
             let mut perf = PerfContext::default();
             perf.reset();
-            let (values, missing) =
-                batch_get_resident(&snapshot, (&db, cf), &prefix, &keys).expect("probe");
+            let values = batch_get_resident(&snapshot, (&db, cf), &prefix, &keys).expect("probe");
             assert_eq!(perf.metric(PerfMetric::BlockReadCount), 0);
-            assert_eq!(missing, vec![0, 2, 3, 4]);
-            assert_eq!(values[1].as_deref(), Some(b"r".as_slice()));
+            // The probe serves the resident key and stops at the first flushed key.
+            assert_eq!(values, vec![Some(Bytes::from_static(b"r"))]);
+            // A non-resident batch costs a single probe, then falls back whole.
+            perf.reset();
+            let values =
+                batch_get_resident(&snapshot, (&db, cf), &prefix, &flushed).expect("probe");
+            assert!(values.is_empty());
+            assert_eq!(perf.metric(PerfMetric::GetFromMemtableCount), 1);
+            assert_eq!(perf.metric(PerfMetric::BlockReadCount), 0);
 
             perf.reset();
             let fetched = batch_get(&snapshot, (&db, cf), &prefix, &flushed).expect("fallback");
