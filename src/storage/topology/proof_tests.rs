@@ -154,9 +154,10 @@ async fn begin_merge_peer_check_short_circuits_on_own_parent_and_falls_back_when
     // parent pk(3).
     let mut write = make_write(&rows);
     assert_eq!(
-        lock_incoming_edge_and_ready_witness(&mut write, tree_id, pk(4), leaf4_header)
+        lock_incoming_edge_and_ready_witness(&mut write, tree_id, pk(4), leaf4_header, &[])
             .await
-            .unwrap(),
+            .unwrap()
+            .1,
         Some(pk(6))
     );
     let raw_write = write.into_raw();
@@ -195,9 +196,10 @@ async fn begin_merge_peer_check_short_circuits_on_own_parent_and_falls_back_when
     ));
     let mut write = make_write(&fallback_rows);
     assert_eq!(
-        lock_incoming_edge_and_ready_witness(&mut write, tree_id, pk(4), leaf4_header)
+        lock_incoming_edge_and_ready_witness(&mut write, tree_id, pk(4), leaf4_header, &[])
             .await
-            .unwrap(),
+            .unwrap()
+            .1,
         Some(pk(5))
     );
     let read_mock = write.into_raw().read;
@@ -218,9 +220,10 @@ async fn begin_merge_peer_check_short_circuits_on_own_parent_and_falls_back_when
     }
     let mut write = make_write(&no_ready_rows);
     assert_eq!(
-        lock_incoming_edge_and_ready_witness(&mut write, tree_id, pk(4), leaf4_header)
+        lock_incoming_edge_and_ready_witness(&mut write, tree_id, pk(4), leaf4_header, &[])
             .await
-            .unwrap(),
+            .unwrap()
+            .1,
         None
     );
 }
@@ -234,9 +237,10 @@ async fn resolve_and_lock_parent_fast_paths_fresh_hint_and_falls_back_on_stale_h
     let fresh_header =
         PartitionHeader::new(1, 1, 1, Some(pk(2)), PartitionTransition::Ready).unwrap();
     let mut write = make_write();
-    let (parent, parent_hdr, _) = resolve_and_lock_parent(&mut write, tree_id, pk(4), fresh_header)
-        .await
-        .unwrap();
+    let (parent, parent_hdr, _) =
+        resolve_and_lock_parent(&mut write, tree_id, pk(4), fresh_header, &[])
+            .await
+            .unwrap();
     assert_eq!(parent, pk(2));
     assert_eq!(parent_hdr.level(), 2);
     let raw_write = write.into_raw();
@@ -247,9 +251,10 @@ async fn resolve_and_lock_parent_fast_paths_fresh_hint_and_falls_back_on_stale_h
     let retired_hint =
         PartitionHeader::new(1, 1, 1, Some(pk(99)), PartitionTransition::Ready).unwrap();
     let mut write = make_write();
-    let (parent, parent_hdr, _) = resolve_and_lock_parent(&mut write, tree_id, pk(4), retired_hint)
-        .await
-        .unwrap();
+    let (parent, parent_hdr, _) =
+        resolve_and_lock_parent(&mut write, tree_id, pk(4), retired_hint, &[])
+            .await
+            .unwrap();
     assert_eq!(parent, pk(2));
     assert_eq!(parent_hdr.level(), 2);
     assert!(write.into_raw().read.scans > 0);
@@ -259,11 +264,127 @@ async fn resolve_and_lock_parent_fast_paths_fresh_hint_and_falls_back_on_stale_h
         PartitionHeader::new(1, 1, 1, Some(pk(1)), PartitionTransition::Ready).unwrap();
     let mut write = make_write();
     let (parent, parent_hdr, _) =
-        resolve_and_lock_parent(&mut write, tree_id, pk(4), promoted_root_hint)
+        resolve_and_lock_parent(&mut write, tree_id, pk(4), promoted_root_hint, &[])
             .await
             .unwrap();
     assert_eq!(parent, pk(2));
     assert_eq!(parent_hdr.level(), 2);
+}
+
+#[tokio::test]
+async fn stale_hint_resolves_through_candidates_in_one_batch_without_a_level_walk() {
+    let (manifest, _, tree_id, rows) = fixture();
+    let stale = PartitionHeader::new(1, 1, 1, Some(pk(99)), PartitionTransition::Ready).unwrap();
+
+    // The stale hint and both candidates are probed together; the second
+    // candidate holds the edge, so no scan runs.
+    let mut write = proof_write(&manifest, raw(&manifest, &rows));
+    let (parent, parent_header, _) =
+        resolve_and_lock_parent(&mut write, tree_id, pk(4), stale, &[pk(3), pk(2), pk(99)])
+            .await
+            .unwrap();
+    assert_eq!(parent, pk(2));
+    assert_eq!(parent_header.level(), 2);
+    let raw_write = write.into_raw();
+    assert_eq!(raw_write.read.scans, 0);
+    assert_eq!(raw_write.read.batch_sizes, [2 * 3]);
+    assert_eq!(raw_write.protected.len(), 2);
+
+    // Candidates that all miss fall back to the exact level walk.
+    let mut write = proof_write(&manifest, raw(&manifest, &rows));
+    let (parent, _, _) = resolve_and_lock_parent(&mut write, tree_id, pk(4), stale, &[pk(3)])
+        .await
+        .unwrap();
+    assert_eq!(parent, pk(2));
+    assert!(write.into_raw().read.scans > 0);
+
+    // No live edge anywhere is Corruption.
+    let mut write = proof_write(&manifest, raw(&manifest, &rows));
+    let error = resolve_and_lock_parent(&mut write, tree_id, pk(77), stale, &[pk(3)])
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Corruption);
+}
+
+#[tokio::test]
+async fn level_walk_fallback_probes_parents_in_large_batches_and_stops_at_the_first_edge() {
+    let (manifest, tree, tree_id, _) = fixture();
+    let index = manifest.logical_index_id();
+    const PARENTS: u64 = 1_100;
+    let parent = |i: u64| pk(1_000 + i);
+    let rows_with_edge_under = |owner: u64| {
+        let mut rows = vec![
+            (
+                LogicalKey::TreeManifest {
+                    index,
+                    tree_key: tree.clone(),
+                },
+                PersistentValue::TreeManifest(TreeManifest::new(tree_id, pk(1))),
+            ),
+            (
+                LogicalKey::Header {
+                    index,
+                    tree_id,
+                    partition: pk(1),
+                },
+                PersistentValue::PartitionHeader(StoredHeader::from(
+                    PartitionHeader::new(3, PARENTS as u32, 1, None, PartitionTransition::Ready)
+                        .unwrap(),
+                )),
+            ),
+            (
+                LogicalKey::ChildEntry {
+                    index,
+                    tree_id,
+                    partition: parent(owner),
+                    child: pk(5),
+                },
+                PersistentValue::ChildEntry(ChildEntry::new(vec![0.0, 0.0])),
+            ),
+        ];
+        for i in 0..PARENTS {
+            rows.push((
+                LogicalKey::ChildEntry {
+                    index,
+                    tree_id,
+                    partition: pk(1),
+                    child: parent(i),
+                },
+                PersistentValue::ChildEntry(ChildEntry::new(vec![i as f32, 0.0])),
+            ));
+            rows.push((
+                LogicalKey::Header {
+                    index,
+                    tree_id,
+                    partition: parent(i),
+                },
+                PersistentValue::PartitionHeader(StoredHeader::from(
+                    PartitionHeader::new(2, 1, 1, Some(pk(1)), PartitionTransition::Ready).unwrap(),
+                )),
+            ));
+        }
+        rows
+    };
+    let stale = PartitionHeader::new(1, 1, 1, Some(pk(99)), PartitionTransition::Ready).unwrap();
+    let full_probe = 2 * super::PARENT_PROBE_BATCH;
+    for (owner, probe_batches) in [(5, 1), (PARENTS - 1, 3)] {
+        let rows = rows_with_edge_under(owner);
+        let mut write = proof_write(&manifest, raw(&manifest, &rows));
+        let (found, _, _) = resolve_and_lock_parent(&mut write, tree_id, pk(5), stale, &[])
+            .await
+            .unwrap();
+        assert_eq!(found, parent(owner));
+        let read = write.into_raw().read;
+        let probes: Vec<usize> = read
+            .batch_sizes
+            .iter()
+            .copied()
+            .filter(|&size| size > 2)
+            .collect();
+        assert_eq!(probes.len(), probe_batches, "owner {owner}: {probes:?}");
+        assert!(probes.iter().all(|&size| size <= full_probe));
+        assert_eq!(probes[0], full_probe);
+    }
 }
 
 #[tokio::test]

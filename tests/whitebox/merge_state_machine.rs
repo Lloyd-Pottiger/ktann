@@ -2012,7 +2012,7 @@ async fn finalize_requires_merging_state_and_an_exact_zero_count() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn finalize_fails_closed_on_a_missing_or_duplicate_incoming_edge() {
+async fn finalize_fails_closed_on_a_missing_edge_and_resolves_a_stale_hint() {
     let backend = backend();
     let (runtime, _index, manifest, key) = open_index(&backend, config(2, 4)).await;
     let tree_id = seed_completable_non_root_merge(&backend, &manifest, &key).await;
@@ -2031,10 +2031,11 @@ async fn finalize_fails_closed_on_a_missing_or_duplicate_incoming_edge() {
     assert_eq!(error.kind(), ErrorKind::Corruption);
     txn.rollback().await;
 
-    // Duplicate edge: a second reachable level-2 partition also references
-    // the source. The fixture rises one level so the parent level holds two
-    // bodies: root PK 1 at level 3 over internals PK 6 and PK 7, with the
-    // source's real edge in PK 6 and a duplicate in PK 7.
+    // Stale hint: the fixture rises one level so the parent level holds two
+    // bodies, root PK 1 at level 3 over internals PK 6 and PK 7, and the
+    // source's edge moves to PK 6 while its hint still names PK 1. Completion
+    // resolves the edge by the exact level walk (unique ownership is audited
+    // by `Index::verify`, not on this path).
     let tree_id = seed_completable_non_root_merge(&backend, &manifest, &key).await;
     let k = TreeKeys::new(&manifest, tree_id);
     let mut txn = write_txn(&backend, &manifest).await;
@@ -2048,8 +2049,6 @@ async fn finalize_fails_closed_on_a_missing_or_duplicate_incoming_edge() {
             k.edge(pk(1), pk(7), 10.0),
             k.edge(pk(6), pk(2), 0.0),
             k.edge(pk(6), pk(3), 10.0),
-            // The duplicate incoming reference.
-            k.edge(pk(7), pk(2), 0.5),
         ],
     )
     .await;
@@ -2060,13 +2059,20 @@ async fn finalize_fails_closed_on_a_missing_or_duplicate_incoming_edge() {
     txn.delete(k.edge_key(pk(1), pk(3)))
         .await
         .expect("delete level-2 sibling edge");
-    txn.commit().await.expect("commit duplicate");
+    txn.commit().await.expect("commit depth-3 shape");
     let mut txn = write_txn(&backend, &manifest).await;
-    let error = topology::finalize_merge(&mut txn, tree_id, pk(2))
+    let outcome = topology::finalize_merge(&mut txn, tree_id, pk(2))
         .await
-        .expect_err("duplicate incoming edge");
-    assert_eq!(error.kind(), ErrorKind::Corruption);
-    txn.rollback().await;
+        .expect("stale hint resolves through the level walk");
+    assert!(
+        matches!(
+            outcome,
+            topology::FinalizeMergeOutcome::Finalized { updated_parent: (parent, _) }
+                if parent == pk(6)
+        ),
+        "{outcome:?}"
+    );
+    txn.commit().await.expect("completion commits");
 
     runtime.shutdown().await.expect("shutdown");
 }

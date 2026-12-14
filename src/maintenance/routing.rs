@@ -97,9 +97,15 @@ const CHILD_SCAN_PAGE: usize = 256;
 /// selection (ADR 0008).
 const MERGE_TARGET_TOP_K: usize = 16;
 
-/// Intermediate-level beam width used by O(log N) merge target descent before
-/// reaching `target_level + 1`.
+/// Intermediate-level beam width used by O(log N) top-`K` descent (merge
+/// targets and stale-hint parent candidates) before reaching `target_level + 1`.
 const MERGE_INTERMEDIATE_BEAM: usize = 4;
+
+/// Candidate parents probed in one batched read for a leaf whose advisory
+/// `parent_hint` is stale (ADR 0007). A leaf's own centroid is near its
+/// parent's, so its true parent is almost always among the nearest few; a miss
+/// only costs the exact level walk.
+const PARENT_CANDIDATE_TOP_K: usize = 16;
 
 /// Maximum `Header` keys requested per batch during merge target selection.
 const MERGE_HEADER_BATCH_LIMIT: usize = 128;
@@ -1254,10 +1260,9 @@ async fn score_wave_bodies<R: LogicalReader>(
 /// per vector in `routings` via bounded O(log N) cached top-`K`
 /// (`K = 16`) descent (ADR 0008).
 ///
-/// Descends from the tree root to `target_level` using cached internal
-/// bodies (descending directly through intermediate `Merging` parents without
-/// recursing), excludes `exclude_source` at `target_level`, and reads `Header`s
-/// only for the top-`K` candidate peers. Falls back to
+/// Descends from the tree root to `target_level` with [`descend_top_k`],
+/// excludes `exclude_source` at `target_level`, and reads `Header`s only for
+/// the top-`K` candidate peers. Falls back to
 /// [`topology::find_first_ready_peer`] only when every top-`K` candidate for at
 /// least one vector is not admitted, returning `Ok(None)` if and only if no
 /// admitted peer exists anywhere at `target_level`.
@@ -1281,10 +1286,6 @@ pub(crate) async fn select_merge_targets<R: LogicalReader>(
     if routings.is_empty() {
         return Ok(Some(Vec::new()));
     }
-    let dim = manifest.config().dimension();
-    if routings.iter().any(|routing| routing.len() != dim) {
-        return Err(Error::new(ErrorKind::Corruption));
-    }
     let index = manifest.logical_index_id();
     let root = match known_root {
         Some(root) => root,
@@ -1295,7 +1296,112 @@ pub(crate) async fn select_merge_targets<R: LogicalReader>(
     if root_header.level() <= target_level {
         return Err(Error::new(ErrorKind::Corruption));
     }
+    let per_member = descend_top_k(
+        reader,
+        manifest,
+        kernel,
+        tree_id,
+        (root, root_header),
+        target_level,
+        Some(exclude_source),
+        routings,
+        MERGE_TARGET_TOP_K,
+        cache,
+        cancel,
+    )
+    .await?;
 
+    let distinct: Vec<PartitionKey> = per_member
+        .iter()
+        .flatten()
+        .map(|&(_, child)| child)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let mut headers = HashMap::with_capacity(distinct.len());
+    for chunk in distinct.chunks(MERGE_HEADER_BATCH_LIMIT) {
+        let values = topology::read_headers(reader, index, tree_id, chunk).await?;
+        for (&partition, header) in chunk.iter().zip(values) {
+            let header = header.ok_or_else(|| Error::new(ErrorKind::Corruption))?;
+            if header.level() != target_level {
+                return Err(Error::new(ErrorKind::Corruption));
+            }
+            headers.insert(partition, header);
+        }
+    }
+
+    let mut selected: Vec<Option<MergeTarget>> = vec![None; routings.len()];
+    let mut any_missing = false;
+    for (member, candidates) in per_member.into_iter().enumerate() {
+        for (distance, child) in candidates {
+            let Some(&header) = headers.get(&child) else {
+                return Err(Error::new(ErrorKind::Backend));
+            };
+            if target_use.admits(header) {
+                selected[member] = Some(MergeTarget {
+                    partition: child,
+                    header,
+                    distance,
+                });
+                break;
+            }
+        }
+        if selected[member].is_none() {
+            any_missing = true;
+        }
+    }
+    if !any_missing {
+        let resolved = selected
+            .into_iter()
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| Error::new(ErrorKind::Backend))?;
+        return Ok(Some(resolved));
+    }
+    resolve_merge_fallback(
+        reader,
+        manifest,
+        kernel,
+        tree_id,
+        target_level,
+        exclude_source,
+        routings,
+        target_use,
+        selected,
+    )
+    .await
+}
+
+/// Returns, per vector in `routings`, its nearest `top_k` partitions at
+/// `target_level` (never `exclude`), nearest first, by bounded O(log N)
+/// cached descent from the validated `root` (whose level must exceed
+/// `target_level`).
+///
+/// Intermediate levels keep a beam of [`MERGE_INTERMEDIATE_BEAM`] children per
+/// vector and descend directly through intermediate `Merging` parents; split
+/// families are descended through their exact union. Internal bodies come from
+/// `cache` when warm. A vector's list is empty when every descent path empties.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "bounded descent binds reader, manifest, kernel, tree, validated root, target level, exclusion, vectors, width, and cache/cancellation"
+)]
+async fn descend_top_k<R: LogicalReader>(
+    reader: &mut R,
+    manifest: &IndexManifest,
+    kernel: &VectorKernel,
+    tree_id: TreeId,
+    (root, root_header): (PartitionKey, PartitionHeader),
+    target_level: u32,
+    exclude: Option<PartitionKey>,
+    routings: &[&[f32]],
+    top_k: usize,
+    cache: Option<&PartitionCache>,
+    cancel: Option<&CancellationToken>,
+) -> Result<Vec<Vec<(f64, PartitionKey)>>> {
+    let dim = manifest.config().dimension();
+    if routings.iter().any(|routing| routing.len() != dim) {
+        return Err(Error::new(ErrorKind::Corruption));
+    }
+    let index = manifest.logical_index_id();
     let mut current_level = root_header.level();
     let mut wave: BTreeMap<PartitionKey, Vec<usize>> =
         BTreeMap::from([(root, (0..routings.len()).collect())]);
@@ -1357,11 +1463,11 @@ pub(crate) async fn select_merge_targets<R: LogicalReader>(
 
         let is_target_level = next_level == target_level;
         let beam = if is_target_level {
-            MERGE_TARGET_TOP_K
+            top_k
         } else {
             MERGE_INTERMEDIATE_BEAM
         };
-        let exclude_child = is_target_level.then_some(exclude_source);
+        let exclude_child = if is_target_level { exclude } else { None };
         let mut nearest = vec![NearestChildren::new(beam); routings.len()];
 
         score_wave_bodies(
@@ -1382,68 +1488,10 @@ pub(crate) async fn select_merge_targets<R: LogicalReader>(
         .await?;
 
         if is_target_level {
-            let per_member: Vec<Vec<(f64, PartitionKey)>> = nearest
+            return Ok(nearest
                 .into_iter()
                 .map(|slot| slot.into_best().collect())
-                .collect();
-            let mut distinct_candidates = BTreeSet::new();
-            for candidates in &per_member {
-                for &(_, child) in candidates {
-                    distinct_candidates.insert(child);
-                }
-            }
-            let distinct: Vec<PartitionKey> = distinct_candidates.into_iter().collect();
-            let mut headers = HashMap::with_capacity(distinct.len());
-            for chunk in distinct.chunks(MERGE_HEADER_BATCH_LIMIT) {
-                let values = topology::read_headers(reader, index, tree_id, chunk).await?;
-                for (&partition, header) in chunk.iter().zip(values) {
-                    let header = header.ok_or_else(|| Error::new(ErrorKind::Corruption))?;
-                    if header.level() != target_level {
-                        return Err(Error::new(ErrorKind::Corruption));
-                    }
-                    headers.insert(partition, header);
-                }
-            }
-
-            let mut selected: Vec<Option<MergeTarget>> = vec![None; routings.len()];
-            let mut any_missing = false;
-            for (member, candidates) in per_member.into_iter().enumerate() {
-                for (distance, child) in candidates {
-                    let Some(&header) = headers.get(&child) else {
-                        return Err(Error::new(ErrorKind::Backend));
-                    };
-                    if target_use.admits(header) {
-                        selected[member] = Some(MergeTarget {
-                            partition: child,
-                            header,
-                            distance,
-                        });
-                        break;
-                    }
-                }
-                if selected[member].is_none() {
-                    any_missing = true;
-                }
-            }
-            if !any_missing {
-                let resolved = selected
-                    .into_iter()
-                    .collect::<Option<Vec<_>>>()
-                    .ok_or_else(|| Error::new(ErrorKind::Backend))?;
-                return Ok(Some(resolved));
-            }
-            return resolve_merge_fallback(
-                reader,
-                manifest,
-                kernel,
-                tree_id,
-                target_level,
-                exclude_source,
-                routings,
-                target_use,
-                selected,
-            )
-            .await;
+                .collect());
         }
 
         let mut next_wave: BTreeMap<PartitionKey, Vec<usize>> = BTreeMap::new();
@@ -1453,24 +1501,86 @@ pub(crate) async fn select_merge_targets<R: LogicalReader>(
             }
         }
         if next_wave.is_empty() {
-            return resolve_merge_fallback(
-                reader,
-                manifest,
-                kernel,
-                tree_id,
-                target_level,
-                exclude_source,
-                routings,
-                target_use,
-                vec![None; routings.len()],
-            )
-            .await;
+            return Ok(vec![Vec::new(); routings.len()]);
         }
         wave = next_wave;
         current_level = next_level;
     }
 
     Err(Error::new(ErrorKind::Corruption))
+}
+
+/// Returns the nearest candidate parents of a non-root leaf `source` whose
+/// advisory `parent_hint` no longer names its parent (ADR 0007), or nothing
+/// when the hint is live, `source` is a root or internal partition, or it
+/// retired since `header` was observed.
+///
+/// Runs inside the transition's write transaction before the transition
+/// itself: [`topology::parent_hint_is_live`] warms the source and hint reads
+/// the transition repeats, so a live hint costs no extra round trip. On a
+/// stale hint, descends from the root to level 2 with the leaf's immutable
+/// `LeafCenter` (from `cache` when warm) and returns its
+/// [`PARENT_CANDIDATE_TOP_K`] nearest level-2 partitions, which the
+/// transition probes in one batched read before any level walk. Every read is
+/// plain, so discovery adds no conflict.
+pub(crate) async fn stale_leaf_parent_candidates<T: WriteTxn>(
+    txn: &mut WriteLogicalTxn<'_, T>,
+    manifest: &IndexManifest,
+    tree_id: TreeId,
+    source: PartitionKey,
+    header: PartitionHeader,
+    cache: Option<&PartitionCache>,
+    cancel: Option<&CancellationToken>,
+) -> Result<Vec<PartitionKey>> {
+    if header.level() != 1 || topology::parent_hint_is_live(txn, tree_id, source, header).await? {
+        return Ok(Vec::new());
+    }
+    let index = manifest.logical_index_id();
+    let center = match cache.and_then(|cache| cache.lookup_leaf_center(index, tree_id, source)) {
+        Some(center) => center.dequantize(),
+        None => {
+            let key = LogicalKey::LeafCenter {
+                index,
+                tree_id,
+                partition: source,
+            };
+            match expect_leaf_center(txn.get(key).await?)? {
+                Some(value) => value.into_center().dequantize(),
+                // The leaf retired since `header`; the transition reports it.
+                None => return Ok(Vec::new()),
+            }
+        }
+    };
+    let root = tree_manifest::read_root_by_id(txn, manifest, tree_id, cache).await?;
+    let root_header = read_routing_header(txn, index, tree_id, root).await?;
+    check_root_state(root, root, root_header)?;
+    match root_header.level() {
+        // A leaf root has no non-root leaf; the transition fails closed.
+        1 => Ok(Vec::new()),
+        // The root is the only partition at its level.
+        2 => Ok(vec![root]),
+        _ => {
+            let nearest = descend_top_k(
+                txn,
+                manifest,
+                manifest.vector_kernel()?,
+                tree_id,
+                (root, root_header),
+                2,
+                None,
+                &[&center],
+                PARENT_CANDIDATE_TOP_K,
+                cache,
+                cancel,
+            )
+            .await?;
+            Ok(nearest
+                .into_iter()
+                .flatten()
+                .map(|(_, parent)| parent)
+                .collect())
+        }
+    }
 }
 
 /// Fills unresolved merge target slots using [`topology::find_first_ready_peer`],
@@ -2083,6 +2193,161 @@ mod tests {
             .unwrap()
             .is_none()
         );
+    }
+
+    /// A leaf whose advisory hint names a retired parent gets its nearest
+    /// level-2 partitions by cached descent from a level-3 root; its true
+    /// parent leads them, no body is scanned, and a live hint yields none.
+    #[tokio::test]
+    async fn stale_leaf_hint_yields_nearest_parent_candidates_from_cached_descent() {
+        use crate::search::rabitq::LeafCenter;
+        use crate::storage::WriteLogicalTxn;
+        use crate::storage::backend::{AdmissionBudget, HardLimits};
+        use crate::storage::test_support::RecordingWriteTxn;
+        use crate::storage::values::LeafCenterValue;
+
+        let index = LogicalIndexId::new(13).unwrap();
+        let config = IndexConfig::new(1, Metric::L2).unwrap();
+        let manifest = IndexManifest::new(IndexLifecycle::Active, index, config, [5; 32]).unwrap();
+        let tree = TreeKey::encode(&[], &[]).unwrap();
+        let tree_id = TreeId::INITIAL;
+        let codec = ValueCodec::for_index(&manifest);
+        let leaf = pk(500);
+        let true_parent = pk(30);
+
+        let mut rows: Vec<(LogicalKey, PersistentValue)> = vec![(
+            LogicalKey::TreeManifest {
+                index,
+                tree_key: tree,
+            },
+            PersistentValue::TreeManifest(TreeManifest::new(tree_id, pk(1))),
+        )];
+        // Level-3 root pk(1) over 64 level-2 partitions pk(10..74) at 0.0..63.0.
+        let mut children = Vec::new();
+        for i in 0..64_u64 {
+            let parent = pk(10 + i);
+            let entry = ChildEntry::new(vec![i as f32]);
+            children.push((parent, entry.clone()));
+            rows.push((
+                LogicalKey::ChildEntry {
+                    index,
+                    tree_id,
+                    partition: pk(1),
+                    child: parent,
+                },
+                PersistentValue::ChildEntry(entry),
+            ));
+            rows.extend(crate::storage::topology::header_entries(
+                index,
+                tree_id,
+                parent,
+                PartitionHeader::new(2, 1, 1, Some(pk(1)), PartitionTransition::Ready).unwrap(),
+            ));
+        }
+        let root_body = InternalBody::try_from_child_entries(&children, 1, &|| Ok(())).unwrap();
+        rows.extend(crate::storage::topology::header_entries(
+            index,
+            tree_id,
+            pk(1),
+            PartitionHeader::new_internal(
+                3,
+                children.len() as u32,
+                4,
+                None,
+                PartitionTransition::Ready,
+                root_body.child_digest(),
+            )
+            .unwrap(),
+        ));
+        rows.push((
+            LogicalKey::ChildEntry {
+                index,
+                tree_id,
+                partition: true_parent,
+                child: leaf,
+            },
+            PersistentValue::ChildEntry(ChildEntry::new(vec![20.2])),
+        ));
+        rows.push((
+            LogicalKey::LeafCenter {
+                index,
+                tree_id,
+                partition: leaf,
+            },
+            PersistentValue::LeafCenter(LeafCenterValue::new(
+                LeafCenter::quantize(&[20.2]).unwrap(),
+            )),
+        ));
+        let leaf_header =
+            |hint| PartitionHeader::new(1, 3, 2, Some(hint), PartitionTransition::Ready);
+        rows.extend(crate::storage::topology::header_entries(
+            index,
+            tree_id,
+            leaf,
+            leaf_header(pk(999)).unwrap(),
+        ));
+        let data: Vec<(Vec<u8>, Vec<u8>)> = rows
+            .iter()
+            .map(|(key, value)| {
+                (
+                    keys::encode_key(key).unwrap(),
+                    codec.encode_for_key(key, value).unwrap().to_vec(),
+                )
+            })
+            .collect();
+        let cache = PartitionCache::new(1 << 20);
+        cache.install(
+            CacheKey::new(index, tree_id, pk(1), PartitionKind::Internal),
+            Arc::new(CachedBody::from_internal_body(4, 3, root_body)),
+        );
+        let write = || {
+            WriteLogicalTxn::for_index(
+                RecordingWriteTxn::new(MockReadTxn::new(data.clone())),
+                &manifest,
+                HardLimits {
+                    max_key_bytes: 10_000,
+                    max_value_bytes: 1 << 20,
+                },
+                AdmissionBudget {
+                    max_mutations: 1_000,
+                    max_mutation_bytes: 1 << 20,
+                    mutation_key_overhead_bytes: 0,
+                },
+            )
+        };
+
+        let mut txn = write();
+        let candidates = super::stale_leaf_parent_candidates(
+            &mut txn,
+            &manifest,
+            tree_id,
+            leaf,
+            leaf_header(pk(999)).unwrap(),
+            Some(&cache),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(candidates.len(), super::PARENT_CANDIDATE_TOP_K);
+        assert_eq!(candidates[0], true_parent);
+        let raw_txn = txn.into_raw();
+        assert_eq!(raw_txn.read.scans, 0);
+        assert!(raw_txn.protected.is_empty());
+
+        // A live hint needs no candidates.
+        let mut txn = write();
+        let candidates = super::stale_leaf_parent_candidates(
+            &mut txn,
+            &manifest,
+            tree_id,
+            leaf,
+            leaf_header(true_parent).unwrap(),
+            Some(&cache),
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(candidates.is_empty());
     }
 
     #[tokio::test]

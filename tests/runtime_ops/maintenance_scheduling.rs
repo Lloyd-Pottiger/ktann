@@ -1431,3 +1431,48 @@ async fn external_progress_probe_defers_active_remote_and_takes_over_stalled() {
     assert_records(&peer_index, &model).await;
     peer.shutdown().await.expect("shutdown peer");
 }
+
+/// A leaf that overgrew far past the training sample while no worker ran
+/// (`maintenance_workers = 0`) still converges once workers start: its split
+/// trains from a bounded stride sample, exposes, and drains every entry, and
+/// the converged index passes the full audit and `Index::verify`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn overgrown_leaf_splits_from_a_bounded_sample_and_verifies() {
+    const RECORDS: u16 = 5_000;
+    let backend = backend();
+    let runtime_a = Runtime::new(backend.clone(), runtime_config(0, 4, 8)).expect("runtime");
+    let index_a = runtime_a
+        .create_index("overgrown", index_config(64, 512))
+        .await
+        .expect("create index");
+    let mut model = Model::new();
+    let ids: Vec<u16> = (0..RECORDS).collect();
+    for chunk in ids.chunks(250) {
+        let mutations = chunk
+            .iter()
+            .map(|&id| {
+                let x = f32::from(id) / 10.0;
+                model.insert(rid_u16(id), model_record(x));
+                Mutation::Insert(record_in_bucket(rid_u16(id), x, 7))
+            })
+            .collect();
+        index_a.batch_mutate(mutations).await.expect("insert");
+    }
+    let (states, entries) = topology(&backend, &index_a).await;
+    assert_eq!(states, [PartitionState::Ready]);
+    assert_eq!(entries, u32::from(RECORDS));
+    runtime_a.shutdown().await.expect("shutdown");
+
+    let runtime_b = Runtime::new(backend.clone(), runtime_config(1, 64, 8)).expect("runtime");
+    let index_b = runtime_b.open_index("overgrown").await.expect("open index");
+    settle(&index_b, &backend, &model).await;
+    assert_converged(&backend, &index_b, &model).await;
+    let report = index_b
+        .verify(ktann::api::VerifyOptions::default())
+        .await
+        .expect("verify");
+    assert!(report.complete, "{report:?}");
+    assert!(report.issues.is_empty(), "{report:?}");
+    assert_eq!(report.objects.vector_records, u64::from(RECORDS));
+    runtime_b.shutdown().await.expect("shutdown");
+}

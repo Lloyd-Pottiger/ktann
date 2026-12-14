@@ -34,7 +34,9 @@ mod discovery;
 mod relocation;
 mod transitions;
 
-pub(crate) use discovery::{TargetUse, find_first_ready_peer, read_split_target_centroids};
+pub(crate) use discovery::{
+    TargetUse, find_first_ready_peer, parent_hint_is_live, read_split_target_centroids,
+};
 #[cfg(any(test, feature = "test-support"))]
 pub use relocation::{LockedTargets, leaf_entry_for, read_routing_vector};
 pub use relocation::{

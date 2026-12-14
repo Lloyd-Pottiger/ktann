@@ -228,7 +228,8 @@ Key structural invariants on serving values:
   the tree's current `Ready` root named by `TreeManifest` (any non-zero
   `PartitionKey` may be root; a root in `DrainingSplit`, `ReceivingSplit`, or
   `Merging` is rejected fail-closed), and non-root `parent_hint` is an advisory
-  hint set on partition creation, root demotion, or Bulk Build and never
+  hint set on partition creation, root demotion, or Bulk Build, refreshed
+  when a split or merge start rewrites the partition's own `Header`, and never
   rewritten when an ancestor splits or merges.
 - **Structure and Leaf Counter**: `Header` holds partition structure and is
   written only by Structure Maintenance, Bulk Build, and tree creation. A
