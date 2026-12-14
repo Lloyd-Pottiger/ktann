@@ -514,6 +514,67 @@ async fn deletes_drive_merges_to_completion() {
     runtime.shutdown().await.expect("shutdown");
 }
 
+/// A delete whose commit lands but reports an unknown outcome still requests
+/// the confirmation scan, so without periodic sweeps the under-minimum leaf it
+/// left (a delete never offers its source leaf directly) still merges.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unknown_outcome_delete_still_confirms_its_undersized_leaf() {
+    let backend = backend();
+    let config = runtime_config(2, 16, 8)
+        .with_background_hint_sweep(None)
+        .expect("valid runtime config");
+    let runtime = Runtime::new(backend.clone(), config).expect("runtime");
+    let index = runtime
+        .create_index("unknown-delete", index_config(2, 4))
+        .await
+        .expect("create index");
+    let index_id = index.logical_index_id();
+    let mut model = Model::new();
+    for id in 0..8_u8 {
+        insert(&index, &mut model, id, f32::from(id)).await;
+    }
+    settle(&index, &backend, &model).await;
+
+    // Shrink one leaf to the minimum, then let the confirmation scans those
+    // deletes requested (1 s delay) pass with nothing to find.
+    let (leaf, _, _) = bucket_leaves(&backend, index_id, 7)
+        .await
+        .into_iter()
+        .find(|&(_, state, count)| state == PartitionState::Ready && count >= 2)
+        .expect("a leaf with entries");
+    let mut ids = leaf_record_ids(&backend, index_id, 7, leaf).await;
+    while ids.len() > 2 {
+        let id = ids.pop().expect("id");
+        assert!(index.delete(id.clone()).await.expect("delete"));
+        model.remove(&id);
+    }
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    settle(&index, &backend, &model).await;
+    assert_eq!(maintenance_hint_count(&backend, index_id).await, 0);
+
+    // The delete taking the leaf under the minimum lands, but its outcome is
+    // unknown.
+    backend
+        .push_fault(CommitFault::UnknownApplied)
+        .expect("fault");
+    let id = ids.pop().expect("id");
+    assert_eq!(
+        index.delete(id.clone()).await.unwrap_err().kind(),
+        ktann::api::ErrorKind::CommitOutcomeUnknown
+    );
+    model.remove(&id);
+    wait_for_converged_topology(
+        &backend,
+        &index,
+        2,
+        4,
+        "an unknown-outcome delete left its undersized leaf unconfirmed",
+    )
+    .await;
+    assert_converged(&backend, &index, &model).await;
+    runtime.shutdown().await.expect("shutdown");
+}
+
 /// Blocks read-transaction scans whose range starts inside one partition
 /// while armed, holding a Fixup turn after its snapshot is fixed.
 struct ScanGate {
@@ -798,6 +859,139 @@ async fn emptied_merging_source_completes_after_a_coinciding_stalled_turn() {
         );
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
+    gates[0].release();
+    runtime.shutdown().await.expect("shutdown");
+}
+
+/// Several `Merging` sources stalled without a `Ready` target, rediscovered under
+/// remote-progress deferral and without periodic sweeps, settle after their
+/// takeovers: re-sighting one unchanged source admits it without deferring
+/// again, so none keeps arming another's deferred rescan.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stalled_merging_sources_under_probe_deferral_go_quiet() {
+    let backend = backend();
+    let seed_config = runtime_config(0, 4, 8);
+    let retry = RetryPolicy::for_fixup(&seed_config);
+    let seed = Runtime::new(backend.clone(), seed_config).expect("runtime");
+    let index = seed
+        .create_index("pingpong", index_config(3, 6))
+        .await
+        .expect("create index");
+    let index_id = index.logical_index_id();
+    let manifest = crate::support::read_manifest(&backend, index_id).await;
+    let bucket = 1_i64;
+    let tid = {
+        for i in 0..7_u16 {
+            index
+                .insert(record_in_bucket(rid_u16(i), f32::from(i) * 10.0, bucket))
+                .await
+                .expect("insert");
+        }
+        crate::support::builders::tree_id_of(&backend, &manifest, &tree_key_for(bucket)).await
+    };
+    // Splits every oversized leaf manually until all leaves are `Ready`.
+    let split_all = async || {
+        for _ in 0..32 {
+            let leaves = bucket_leaves(&backend, index_id, bucket).await;
+            let unsettled: Vec<_> = leaves
+                .iter()
+                .filter(|&&(_, s, n)| s != PartitionState::Ready || n > 6)
+                .map(|&(pk, _, _)| pk)
+                .collect();
+            if unsettled.is_empty() {
+                return leaves;
+            }
+            for pk in unsettled {
+                fixup::advance_partition(&backend, &manifest, tid, pk, &retry)
+                    .await
+                    .expect("split");
+            }
+        }
+        panic!("splits never settled");
+    };
+    split_all().await;
+    for i in 0..7_u16 {
+        index
+            .insert(record_in_bucket(
+                rid_u16(100 + i),
+                1_000.0 + f32::from(i),
+                bucket,
+            ))
+            .await
+            .expect("insert");
+    }
+    let leaves = split_all().await;
+    assert!(leaves.len() >= 3, "{leaves:?}");
+
+    // Shrink every leaf but the last, `c`, below the minimum and begin merging
+    // each: every begin still finds a `Ready` target, at least `c`.
+    let (sources, c) = (
+        leaves[..leaves.len() - 1]
+            .iter()
+            .map(|&(pk, _, _)| pk)
+            .collect::<Vec<_>>(),
+        leaves[leaves.len() - 1].0,
+    );
+    for &pk in &sources {
+        let ids = leaf_record_ids(&backend, index_id, bucket, pk).await;
+        for id in &ids[2..] {
+            assert!(index.delete(id.clone()).await.expect("delete"));
+        }
+        merge::begin_merge(&backend, &manifest, tid, pk, &retry)
+            .await
+            .expect("begin merge");
+    }
+    // New records all route to `c`, the only `Ready` leaf, until it splits.
+    for i in 0..7_u16 {
+        index
+            .insert(record_in_bucket(
+                rid_u16(200 + i),
+                500.0 + f32::from(i),
+                bucket,
+            ))
+            .await
+            .expect("insert");
+    }
+    split::expose_targets(&backend, &manifest, tid, c, &retry)
+        .await
+        .expect("expose split");
+    let mut states: Vec<_> = bucket_leaves(&backend, index_id, bucket)
+        .await
+        .into_iter()
+        .filter(|(pk, _, _)| *pk == c || sources.contains(pk))
+        .map(|(_, state, _)| state)
+        .collect();
+    states.sort_by_key(|&state| state == PartitionState::DrainingSplit);
+    let mut expected = vec![PartitionState::Merging; sources.len()];
+    expected.push(PartitionState::DrainingSplit);
+    assert_eq!(states, expected);
+    seed.shutdown().await.expect("shutdown seed");
+
+    // `c`'s drain stays blocked, so neither source gains a `Ready` target.
+    let mut prefix = keys::leaf_center_key(index_id, tid, c);
+    prefix.pop();
+    let gates = Arc::new(vec![ScanGate::new(prefix, true)]);
+    let gated = ScanGated {
+        inner: backend.clone(),
+        gates: Arc::clone(&gates),
+    };
+    let config = runtime_config(2, 16, 8)
+        .with_background_hint_sweep(None)
+        .expect("valid runtime config")
+        .with_recovery_probe_interval(Duration::from_millis(100));
+    let runtime = Runtime::new(gated, config).expect("runtime");
+    let _index = runtime.open_index("pingpong").await.expect("open index");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while fixup_stat(&runtime, "stalled") < sources.len() as u64 {
+        assert!(Instant::now() < deadline, "{runtime:?}");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    // Probe deferrals (at most 125 ms each) resolve within a few intervals;
+    // afterwards no scan or turn runs.
+    tokio::time::sleep(Duration::from_millis(1_000)).await;
+    let turns = fixup_turns(&runtime);
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    assert_eq!(fixup_turns(&runtime), turns, "{runtime:?}");
     gates[0].release();
     runtime.shutdown().await.expect("shutdown");
 }

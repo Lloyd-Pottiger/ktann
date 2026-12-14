@@ -166,7 +166,12 @@ async fn fetch_metadata_wave<T: ReadOps>(
             spec_ranges.iter().map(|(_, range)| (range, None)).collect();
         // The speculative legs share one round under the wave cap, whatever their
         // bodies' size.
-        let limits = leg_scan_limits(BODY_SCAN_LIMITS, context.prefetch_byte_cap(), legs.len());
+        let limits = leg_scan_limits(
+            BODY_SCAN_LIMITS,
+            context.prefetch_byte_cap(),
+            legs.len(),
+            context.manifest.config().dimension(),
+        );
         let (values, pages) = txn
             .batch_get_and_scan_raw(&primary_keys, &legs, limits)
             .await?;
@@ -713,7 +718,12 @@ impl Traversal<'_> {
                 (context.request.trees[entry.tree as usize], entry.partition)
             })
             .collect();
-        let warm = context.cache.has_leaf_batch(index, &probe_reqs);
+        // Resident bodies (at any epoch, so possibly stale and reloaded below)
+        // skip speculation; their per-entry sizes still inform admission.
+        let resident = context.cache.probe_leaf_batch(index, &probe_reqs);
+        for &(bytes, entries) in resident.iter().flatten() {
+            self.leaf_sizes.observe_entries(bytes, entries);
+        }
 
         let leaf_est = self.leaf_sizes.leaf_body_bytes(
             context.manifest.config().max_leaf_partition_entries() as usize,
@@ -722,8 +732,8 @@ impl Traversal<'_> {
         let byte_cap = context.prefetch_byte_cap();
         let mut spec_bytes = 0_usize;
         let mut spec_ranges = Vec::new();
-        for (slot, is_warm) in candidate_slots.into_iter().zip(warm) {
-            if is_warm {
+        for (slot, resident) in candidate_slots.into_iter().zip(resident) {
+            if resident.is_some() {
                 continue;
             }
             if !spec_ranges.is_empty()

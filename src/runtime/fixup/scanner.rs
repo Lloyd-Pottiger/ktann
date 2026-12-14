@@ -613,6 +613,11 @@ impl RemoteProbeTable {
     /// Returns `None` to admit immediately or `Some(wait)` to defer without
     /// write locks. When full, evicts only stale observations (`now >= stale_at`)
     /// so fresh entries deterministically reach takeover.
+    ///
+    /// Takeover keeps the observation, made evictable at once: a later sighting
+    /// of the same state and count (no progress since, e.g. a stalled `Merging`
+    /// source) admits again without another deferral, so stalled sources do
+    /// not keep re-arming each other's deferred rescans.
     fn probe(
         &mut self,
         key: &FixupKey,
@@ -633,14 +638,14 @@ impl RemoteProbeTable {
             self.last_seen.remove(key);
             return None;
         }
-        if let Some(prev) = self.last_seen.get(key).copied()
+        if let Some(prev) = self.last_seen.get_mut(key)
             && header.entry_count() >= prev.entry_count
             && header.state() == prev.state
         {
             if now < prev.ready_at {
                 return Some(prev.ready_at.saturating_duration_since(now));
             }
-            self.last_seen.remove(key);
+            prev.stale_at = prev.stale_at.min(now);
             return None;
         }
 
@@ -1182,7 +1187,11 @@ mod tests {
                 .probe(&k, draining(60), false, &config, t1 + w2)
                 .is_none()
         );
-        assert!(!probes.last_seen.contains_key(&k));
+        // Takeover keeps the observation: an unchanged re-sighting admits at
+        // once, while later progress defers again.
+        let t2 = t1 + w2 + Duration::from_secs(10);
+        assert!(probes.probe(&k, draining(60), false, &config, t2).is_none());
+        assert!(probes.probe(&k, draining(50), false, &config, t2).is_some());
     }
 
     #[test]

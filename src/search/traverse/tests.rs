@@ -1432,13 +1432,10 @@ async fn effective_leaves_wave_floor_anti_starvation_and_level_three_expansion()
     }
 }
 
-/// Cold waves of field-heavy leaves, whose bodies far exceed the static
-/// per-entry allowance, stay within the wave byte cap: speculative first pages
-/// (an even share of twice the cap) reveal the entry size before admission, so
-/// each lockstep wave admits only as many leaves as fit the cap, and every
-/// round reads at most twice the cap plus one first item per leg.
-#[tokio::test]
-async fn field_heavy_cold_waves_hold_and_read_within_the_wave_byte_cap() {
+/// A two-level tree of `leaves` field-heavy leaves (`entries` entries of about
+/// 2 KiB of string fields each) at cache epoch 0, with the smallest leaf body's
+/// raw bytes and the largest raw item.
+fn field_heavy_fixture(leaves: u64, entries: u32) -> (Fixture, TreeId, usize, usize) {
     let fields = vec![
         FieldSchema::new("k", DataType::I64).expect("valid field"),
         FieldSchema::new("x", DataType::I64).expect("valid field"),
@@ -1454,7 +1451,6 @@ async fn field_heavy_cold_waves_hold_and_read_within_the_wave_byte_cap() {
         IndexManifest::new(IndexLifecycle::Active, id(1), config, SEED).expect("manifest");
     let mut f = Fixture::with_manifest(manifest);
     let tree = f.tree(0);
-    let (leaves, entries) = (32_u64, 64_u32);
     f.header(&tree, 1, 2, leaves as u32, PartitionState::Ready);
     for i in 0..leaves {
         let leaf = 2 + i;
@@ -1490,7 +1486,38 @@ async fn field_heavy_cold_waves_hold_and_read_within_the_wave_byte_cap() {
         .map(|(k, v)| k.len() + v.len())
         .max()
         .unwrap();
+    (f, tree, min_leaf_raw, max_item)
+}
 
+/// Asserts each lockstep wave of `raw` (a round's legs, excluding speculative
+/// rounds) holds at most `cap` plus one leaf of at least `min_leaf_raw` bytes.
+fn assert_waves_within_cap(raw: &MockReadTxn, cap: usize, min_leaf_raw: usize) {
+    // Each lockstep wave's first round has one leg per admitted miss (their
+    // speculative pages are partial), so the largest round bounds the decoded
+    // bytes a wave holds: at most the cap plus one admitted body.
+    let mut lockstep = raw.batch_scan_sizes.clone();
+    for &(_, spec_legs) in &raw.batch_get_and_scan_sizes {
+        if spec_legs > 0 {
+            let pos = lockstep.iter().position(|&n| n == spec_legs).unwrap();
+            lockstep.remove(pos);
+        }
+    }
+    let max_wave = lockstep.iter().copied().max().unwrap();
+    assert!(
+        max_wave * min_leaf_raw <= cap + min_leaf_raw,
+        "a wave admitted {max_wave} leaves of {min_leaf_raw} bytes under a {cap}-byte cap"
+    );
+}
+
+/// Cold waves of field-heavy leaves, whose bodies far exceed the static
+/// per-entry allowance, stay within the wave byte cap: speculative first pages
+/// (an even share of twice the cap) reveal the entry size before admission, so
+/// each lockstep wave admits only as many leaves as fit the cap, and every
+/// round reads at most twice the cap plus one first item per leg.
+#[tokio::test]
+async fn field_heavy_cold_waves_hold_and_read_within_the_wave_byte_cap() {
+    let leaves = 32_u64;
+    let (f, tree, min_leaf_raw, max_item) = field_heavy_fixture(leaves, 64);
     let cap = 1 << 20;
     let (outcome, raw) = f
         .one(&tree, 200, leaves as u32)
@@ -1511,21 +1538,48 @@ async fn field_heavy_cold_waves_hold_and_read_within_the_wave_byte_cap() {
             "{legs} legs read {bytes}"
         );
     }
-    // Each lockstep wave's first round has one leg per admitted miss (their
-    // speculative pages are partial), so the largest round bounds the decoded
-    // bytes a wave holds: at most the cap plus one admitted body.
-    let mut lockstep = raw.batch_scan_sizes.clone();
-    for &(_, spec_legs) in &raw.batch_get_and_scan_sizes {
-        if spec_legs > 0 {
-            let pos = lockstep.iter().position(|&n| n == spec_legs).unwrap();
-            lockstep.remove(pos);
-        }
+    assert_waves_within_cap(&raw, cap, min_leaf_raw);
+}
+
+/// Field-heavy leaves resident in the cache at an older epoch skip speculation
+/// and miss the exact-epoch lookup, yet their resident bodies' entry sizes size
+/// admission, so the reload waves stay within the wave byte cap.
+#[tokio::test]
+async fn stale_resident_field_heavy_leaves_reload_within_the_wave_byte_cap() {
+    let (leaves, entries) = (32_u64, 64_u32);
+    let (mut f, tree, min_leaf_raw, _) = field_heavy_fixture(leaves, entries);
+    let cache = PartitionCache::new(64 << 20);
+    let (warm, _) = f
+        .one(&tree, 200, leaves as u32)
+        .rerank_cap(1)
+        .cache(&cache)
+        .run()
+        .await;
+    assert_eq!(warm.unwrap().visited_partitions(), 1 + leaves as u32);
+    for leaf in 2..2 + leaves {
+        f.header_only(&tree, leaf, 1, entries, 1, PartitionState::Ready);
     }
-    let max_wave = lockstep.iter().copied().max().unwrap();
+
+    let cap = 1 << 20;
+    let (outcome, raw) = f
+        .one(&tree, 200, leaves as u32)
+        .rerank_cap(1)
+        .cache(&cache)
+        .working_bytes(cap)
+        .run()
+        .await;
+    assert_eq!(outcome.unwrap().visited_partitions(), 1 + leaves as u32);
     assert!(
-        max_wave * min_leaf_raw <= cap + min_leaf_raw,
-        "a wave admitted {max_wave} leaves of {min_leaf_raw} bytes under a {cap}-byte cap"
+        raw.batch_get_and_scan_sizes
+            .iter()
+            .all(|&(_, spec)| spec == 0),
+        "resident leaves are not speculated"
     );
+    assert!(
+        leaves as usize * min_leaf_raw > 4 * cap,
+        "the fixture must exceed the cap"
+    );
+    assert_waves_within_cap(&raw, cap, min_leaf_raw);
 }
 
 #[tokio::test]
@@ -1923,7 +1977,7 @@ async fn speculative_cold_leaf_fetch_pipelines_in_one_rtt_and_matches_warm_cache
     assert_eq!(warm.visited_leaf_entries(), cold.visited_leaf_entries());
 
     // 3. Stale warm leaf: bump leaf 2's cache_epoch while cache holds old epoch.
-    //    `has_leaf_batch` reports warm, so RTT 1 reads LeafCounter only, then
+    //    `probe_leaf_batch` reports it resident, so RTT 1 reads LeafCounter only, then
     //    RTT 2 cleanly falls back to `batch_scan` for the single stale miss.
     let stale_counter = crate::storage::values::LeafCounter::new(1, 99);
     f.items.push((

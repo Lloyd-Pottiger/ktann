@@ -724,8 +724,22 @@ impl<B: Backend> BulkBuildJob<B> {
     /// artifacts against `records` streamed in strictly ascending Record-ID order.
     ///
     /// Partition source records by [`ShardMap::id_bucket`] and sort each bucket ascending by
-    /// `Record::id()` before invoking this primitive. Duplicate Record IDs fail with
-    /// `RecordAlreadyExists` before any bucket KV is committed.
+    /// `Record::id()` before invoking this primitive. `records` must be exactly the records
+    /// this bucket streamed to [`scatter_records`](Self::scatter_records), payloads
+    /// included.
+    ///
+    /// # Errors
+    ///
+    /// - `RecordAlreadyExists`: a Record ID that Scatter already saw more than once fails
+    ///   before any bucket KV is committed; a duplicate only in `records` fails when the
+    ///   stream reaches it.
+    /// - `InvalidArgument`: a record that disagrees with its location (another Record ID,
+    ///   order, Tree Key, vector, leaf field, or payload presence or bytes than Scatter
+    ///   saw, or a missing or extra record) fails before that record's KVs are sent.
+    ///
+    /// Earlier chunks of the unit may already be committed when a stream error surfaces;
+    /// they are a subset of the unit's output, so re-running the unit in the same epoch
+    /// with the correct stream completes it.
     pub async fn emit_records<I>(
         &self,
         grant: &WriterGrant,

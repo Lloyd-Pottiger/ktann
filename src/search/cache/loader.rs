@@ -38,28 +38,45 @@ pub(crate) const BODY_SCAN_LIMITS: ScanLimits = ScanLimits {
 /// `512` `LeafCounter` point gets + `512` leaf scans = `1,024` concurrent reads).
 pub(crate) const BODY_PREFETCH_BATCH: usize = 512;
 
-/// Byte cap of one search body-prefetch wave (within routing working memory).
+/// Byte cap of one search body-prefetch wave, lowered to the search's routing
+/// working bytes when those are smaller.
 ///
 /// Admission ([`LeafSizeObserver`]) keeps a wave's estimated body bytes within
 /// it, so decoded bodies held until the wave is visited stay near it; a single
 /// larger partition always makes progress on its own. Each lockstep round's raw
-/// page bytes are separately capped at twice it by [`leg_scan_limits`].
+/// page bytes, and the speculative first pages, are separately capped at twice
+/// it by [`leg_scan_limits`], so a search's transient body-loading bytes peak
+/// at about five times the cap plus one partition; they are not charged to the
+/// routing working bytes.
 pub(crate) const BODY_PREFETCH_MAX_BYTES: usize = 64 * 1024 * 1024;
 
 /// Page limits for each of `legs` scans issued together in one lockstep round
-/// of a wave capped at `round_bytes`: an even share of `2 * round_bytes`, at
-/// most `page.byte_limit`.
+/// of a wave capped at `round_bytes` over `dimension`-D vectors: an even share
+/// of `2 * round_bytes`, but at least one FastScan block of static Leaf Entry
+/// allowances ([`leaf_entry_allowance`]), and at most `page.byte_limit`.
 ///
 /// A round thus reads at most `2 * round_bytes` raw bytes whatever the bodies'
 /// actual size, plus at most one oversized first item per leg, which every page
 /// admits so a scan always advances; unfinished legs get a larger share in the
 /// next round. The factor 2 is headroom over admission: a wave admits bodies
 /// while their estimated bytes fit `round_bytes`, so a leg whose body is within
-/// twice the wave's mean estimate completes in its first page.
-pub(crate) fn leg_scan_limits(page: ScanLimits, round_bytes: usize, legs: usize) -> ScanLimits {
+/// twice the wave's mean estimate completes in its first page. The floor only
+/// applies when `round_bytes` is tiny: one block is the least admission charges
+/// any non-empty leaf, so floored legs still read no more than the wave's
+/// admitted estimates, and a full leaf pages in tens of rounds rather than one
+/// entry per round.
+pub(crate) fn leg_scan_limits(
+    page: ScanLimits,
+    round_bytes: usize,
+    legs: usize,
+    dimension: usize,
+) -> ScanLimits {
+    let floor = leaf_entry_allowance(dimension).saturating_mul(crate::search::rabitq::BLOCK);
     ScanLimits {
         item_limit: page.item_limit,
-        byte_limit: (round_bytes.saturating_mul(2) / legs.max(1)).clamp(1, page.byte_limit),
+        byte_limit: (round_bytes.saturating_mul(2) / legs.max(1))
+            .max(floor)
+            .clamp(1, page.byte_limit),
     }
 }
 
@@ -74,16 +91,32 @@ const CHILD_DELTA_SCAN_BYTES: usize = 1 << 20;
 /// longer Record IDs are left to observation.
 const LEAF_ENTRY_BASE_BYTES: usize = 48 + 64;
 
+/// Bytes allowed per Leaf Entry before any entry is observed: its sign-code
+/// row plus [`LEAF_ENTRY_BASE_BYTES`].
+fn leaf_entry_allowance(dimension: usize) -> usize {
+    let bits = usize::from(crate::search::rabitq::bits_for_dimension(dimension));
+    dimension
+        .div_ceil(64)
+        .saturating_mul(8)
+        .saturating_mul(bits)
+        .saturating_add(LEAF_ENTRY_BASE_BYTES)
+}
+
 /// Per-search Leaf Entry size observations that size body-prefetch admission.
 ///
 /// A leaf body is estimated at its entry count (padded to whole FastScan
 /// blocks) times the larger of the static per-entry allowance (sign-code row
 /// plus [`LEAF_ENTRY_BASE_BYTES`]) and the mean bytes per entry observed so far
 /// in this search, plus its center. Observations come from every leaf body the
-/// search visits (cache hits and loads, decoded bytes) and from speculative
-/// first pages (raw bytes), which arrive before the first wave is admitted, so
-/// waves of leaves with large filter fields or Record IDs shrink to fit the
-/// wave cap. Internal bodies are estimated exactly from their child count.
+/// search visits (cache hits and loads, decoded bytes), from resident cached
+/// leaf bodies at any epoch probed before speculation (decoded bytes), and from
+/// speculative first pages (raw bytes); the last two arrive before the first
+/// wave is admitted, so waves of leaves with large filter fields or Record IDs
+/// shrink to fit the wave cap. Internal bodies are estimated exactly from their
+/// child count.
+///
+/// Observations shape only wave boundaries and speculative page counts, never
+/// visitation order, budgets, or results.
 #[derive(Default)]
 pub(crate) struct LeafSizeObserver {
     bytes: u64,
@@ -91,7 +124,8 @@ pub(crate) struct LeafSizeObserver {
 }
 
 impl LeafSizeObserver {
-    fn add(&mut self, bytes: u64, entries: u64) {
+    /// Records `bytes` (decoded or raw) spanning `entries` Leaf Entries.
+    pub(crate) fn observe_entries(&mut self, bytes: u64, entries: u64) {
         self.bytes = self.bytes.saturating_add(bytes);
         self.entries = self.entries.saturating_add(entries);
     }
@@ -99,7 +133,7 @@ impl LeafSizeObserver {
     /// Records the decoded entry bytes of a visited leaf body.
     pub(crate) fn observe_body(&mut self, body: &CachedBody) {
         if let BodyEntries::Leaf { body } = body.entries() {
-            self.add(body.entry_heap_bytes(), body.len() as u64);
+            self.observe_entries(body.entry_heap_bytes(), body.len() as u64);
         }
     }
 
@@ -111,21 +145,16 @@ impl LeafSizeObserver {
             .iter()
             .map(|(k, v)| k.len() + v.len())
             .sum::<usize>();
-        self.add(bytes as u64, entries.len() as u64);
+        self.observe_entries(bytes as u64, entries.len() as u64);
     }
 
     /// Estimated bytes of one leaf body with `entry_count` entries.
     pub(crate) fn leaf_body_bytes(&self, entry_count: usize, dimension: usize) -> usize {
-        let bits = usize::from(crate::search::rabitq::bits_for_dimension(dimension));
-        let code_row = dimension
-            .div_ceil(64)
-            .saturating_mul(8)
-            .saturating_mul(bits);
         let observed = usize::try_from(self.bytes.checked_div(self.entries).unwrap_or(0))
             .unwrap_or(usize::MAX);
         entry_count
             .next_multiple_of(crate::search::rabitq::BLOCK)
-            .saturating_mul(code_row.saturating_add(LEAF_ENTRY_BASE_BYTES).max(observed))
+            .saturating_mul(leaf_entry_allowance(dimension).max(observed))
             .saturating_add(dimension.saturating_mul(2).saturating_add(64))
     }
 
@@ -404,7 +433,12 @@ where
             return Ok(());
         }
         check()?;
-        let leg_limits = leg_scan_limits(limits, round_bytes, legs.len());
+        let leg_limits = leg_scan_limits(
+            limits,
+            round_bytes,
+            legs.len(),
+            manifest.config().dimension(),
+        );
         let (pages, resolved_immediately) =
             await_observing_readiness(reader.batch_scan_raw_validated(&legs, leg_limits)).await;
         let pages = pages?;

@@ -41,10 +41,14 @@ pub(super) struct FixupOutcome {
     pub(super) execution: FixupExecution,
     pub(super) action: WorkerAction,
     pub(super) followups: Vec<PartitionKey>,
-    /// Some step of the turn committed.
+    /// Some step of the turn committed. Conservative: a step that found its
+    /// transition already applied by a peer (`AlreadyExposed`,
+    /// `AlreadyMerging`) or a drain with nothing to move also counts, which at
+    /// most resets the index's error-rescan backoff or arms one extra
+    /// confirmation scan.
     pub(super) made_progress: bool,
-    /// Some step committed or ended with an unknown commit outcome, so the
-    /// turn may have left hints for its index's confirmation scan.
+    /// `made_progress`, or some step ended with an unknown commit outcome, so
+    /// the turn may have left hints for its index's confirmation scan.
     pub(super) may_have_committed: bool,
 }
 
@@ -272,13 +276,10 @@ async fn drive<B: Backend>(inner: &Arc<RuntimeInner<B>>, offer: &FixupOffer) -> 
         };
         out.followups.extend(outcome.followups);
         match outcome.status {
-            StepStatus::IDLE => return out.finish(FixupExecution::Settled, WorkerAction::None),
-            // Both wait for a same-tree topology completion to provide a
-            // `Ready` merge target; neither committed anything.
-            StepStatus::Idle {
-                wait_for_completion: true,
-            }
-            | StepStatus::Stalled => {
+            StepStatus::Idle => return out.finish(FixupExecution::Settled, WorkerAction::None),
+            // Waits for a same-tree topology completion to provide a `Ready`
+            // merge target.
+            StepStatus::Stalled => {
                 return out.finish(FixupExecution::Stalled, WorkerAction::Stalled);
             }
             StepStatus::Began | StepStatus::Exposed | StepStatus::Drained => {
@@ -320,7 +321,7 @@ pub(super) async fn clear_stale_hints<B: Backend>(
 fn observe_step(kind: FixupKind, step: &maintenance_fixup::StepResult) {
     let result = match step {
         Ok(outcome) => match outcome.status {
-            StepStatus::Idle { .. } => FixupStepResult::Idle,
+            StepStatus::Idle => FixupStepResult::Idle,
             StepStatus::Began => FixupStepResult::Began,
             StepStatus::Exposed => FixupStepResult::Exposed,
             StepStatus::Drained => return,

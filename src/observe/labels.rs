@@ -402,7 +402,7 @@ define_label_enum! {
         Drained => "drained",
         /// The durable split or merge transition completed.
         Completed => "completed",
-        /// A merging source currently has no legal target.
+        /// A merge source (`Ready` or `Merging`) currently has no legal target.
         Stalled => "stalled",
         /// The advance call returned an error.
         Failed => "failed",

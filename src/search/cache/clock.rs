@@ -467,12 +467,15 @@ impl<K: SlotKey, V: Clone, const N: usize> ShardedClock<K, V, N> {
             .unwrap_or_else(|p| p.into_inner())
     }
 
-    pub(super) fn has_batch<'a>(
+    /// Projects the resident value of each key at any epoch through `project`
+    /// (`None` when absent) without bumping frequencies, grouped by shard.
+    pub(super) fn probe_batch<'a, R: Clone>(
         &self,
         len: usize,
         key_at: impl Fn(usize) -> K::Ref<'a>,
-    ) -> Vec<bool> {
-        let mut out = vec![false; len];
+        project: impl Fn(&V) -> R,
+    ) -> Vec<Option<R>> {
+        let mut out = vec![None; len];
         if len == 0 || self.used_bytes() == 0 {
             return out;
         }
@@ -483,7 +486,9 @@ impl<K: SlotKey, V: Clone, const N: usize> ShardedClock<K, V, N> {
             |_, s, group| {
                 let shard = self.read_shard(s);
                 for (idx, hash) in group {
-                    out[idx] = shard.find_slot(hash, key_at(idx)).is_some();
+                    out[idx] = shard
+                        .find_slot(hash, key_at(idx))
+                        .map(|slot| project(&shard.slots[slot].value));
                 }
             },
         );

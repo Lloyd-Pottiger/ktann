@@ -222,8 +222,9 @@ impl DrainCostModel {
         id: &[u8],
     ) -> Result<TxnCharge> {
         let loc_k = keys::location_key_len(id);
-        let charge = read_only_charge(raw_key_len, self.overhead)
-            .and_then(|c| c.checked_add(read_only_charge(loc_k, self.overhead)?))
+        // The source `LeafEntry` is read plain (unprotected, so uncharged); only
+        // its `RecordLocation` read is protected.
+        let charge = read_only_charge(loc_k, self.overhead)
             .and_then(|c| {
                 c.checked_add(point_write_charge(raw_key_len, raw_val_len, self.overhead)?)
             })
@@ -689,6 +690,11 @@ pub(super) fn observe_committed_batch(kind: FixupKind, outcome: &DrainOutcome) {
 
 /// Shared `DrainOutcome -> remaining == 0 -> finalize -> StepOutcome` chaining
 /// used by both the split and merge state machines.
+///
+/// When finalization fails after this step's drain batch committed (`moved >
+/// 0`), the step still reports `Drained` with the batch's followups, so the
+/// caller sees the commit; the next step re-reads the source at count zero
+/// and retries finalization, reporting a persistent failure itself.
 pub(super) async fn finish_drain_step<F, Fut>(
     drain: DrainOutcome,
     on_source_advanced: impl FnOnce() -> Vec<PartitionKey>,
@@ -700,21 +706,26 @@ where
 {
     match drain {
         DrainOutcome::Drained {
+            moved,
             remaining: 0,
             mut followups,
-            ..
-        } => match finalize().await? {
-            FinalizeStep::Completed(extra) => {
+        } => match finalize().await {
+            Ok(FinalizeStep::Completed(extra)) => {
                 followups.extend(extra);
                 Ok(StepOutcome {
                     status: StepStatus::TopologyCompleted,
                     followups,
                 })
             }
-            FinalizeStep::NotDrained => Ok(StepOutcome {
+            Ok(FinalizeStep::NotDrained) => Ok(StepOutcome {
                 status: StepStatus::Drained,
                 followups,
             }),
+            Err(_) if moved > 0 => Ok(StepOutcome {
+                status: StepStatus::Drained,
+                followups,
+            }),
+            Err(error) => Err(error),
         },
         DrainOutcome::Drained { followups, .. } => Ok(StepOutcome {
             status: StepStatus::Drained,
@@ -724,7 +735,7 @@ where
             status: StepStatus::TopologyCompleted,
             followups: on_source_advanced(),
         }),
-        DrainOutcome::NotDraining => Ok(StepOutcome::status(StepStatus::IDLE)),
+        DrainOutcome::NotDraining => Ok(StepOutcome::status(StepStatus::Idle)),
         DrainOutcome::NoReadyTarget => Ok(StepOutcome::status(StepStatus::Stalled)),
     }
 }
@@ -738,6 +749,28 @@ mod tests {
 
     fn pk(n: u64) -> PartitionKey {
         PartitionKey::new(n).expect("nonzero")
+    }
+
+    /// A finalization failure after a committed drain batch still reports the
+    /// batch (`Drained` with its followups); without a committed batch it fails.
+    #[tokio::test]
+    async fn failed_finalize_after_a_committed_batch_reports_the_batch() {
+        use super::{DrainOutcome, FinalizeStep, StepStatus, finish_drain_step};
+        let fail = || async {
+            Err::<FinalizeStep, _>(crate::api::Error::new(ErrorKind::ContentionExhausted))
+        };
+        let drained = |moved| DrainOutcome::Drained {
+            moved,
+            remaining: 0,
+            followups: vec![pk(7)],
+        };
+        let step = finish_drain_step(drained(3), Vec::new, fail).await.unwrap();
+        assert_eq!(step.status, StepStatus::Drained);
+        assert_eq!(step.followups, vec![pk(7)]);
+        let error = finish_drain_step(drained(0), Vec::new, fail)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::ContentionExhausted);
     }
 
     fn fdb_budget() -> AdmissionBudget {

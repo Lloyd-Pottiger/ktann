@@ -180,9 +180,9 @@ cut into primitives, artifacts, and units.
        `(tree_id, partition_key)` order. Every shard outputs per-bucket final
        `(Record ID, Tree ID, Leaf Partition Key, record fingerprint)` locations
        in `ShardLocations`, where the record fingerprint is the `xxh3_64` of the
-       routed row's canonical little-endian vector bits followed by its
-       canonical leaf field bytes, carried from Scatter because the coded vector
-       is rotated.
+       routed row's canonical little-endian vector bits, its canonical leaf
+       field bytes, a payload-presence byte, and its raw `OpaquePayload` bytes,
+       carried from Scatter because the coded vector is rotated.
      - `EmitShard` runs before Record IDs are known to be unique; duplicate IDs
        compare equal in tie-breaks and are rejected by `EmitRecords`.
    - *Wave 1 — `EmitTreeTop(h)`* (one unit per multi-shard heavy tree): reads
@@ -213,7 +213,8 @@ Within one call, CPU encoding overlaps backend commit RTTs across
 `WriteLogicalTxn::apply_sorted_blind_puts`. Every write transaction validates
 and read-protects `(IndexManifest, BuildState)` against the grant's epoch and
 Shard Map digest. A unit always drains its commit lanes before returning,
-reporting its own error ahead of a lane's, and returns its receipt only after
+reporting the error of a lane that failed first (and so stopped the unit) ahead
+of the unit's own, and returns its receipt only after
 every chunk committed and `Backend::sync_commits` made the chunks durable
 (chunk commits are sorted-run-only, so RocksDB acknowledges them before its
 WAL sync). Chunk boundaries may differ between attempts; the unit's
@@ -350,7 +351,7 @@ write the backend. Internally each receipt carries:
 | `records`, `leaf_entries`, `kvs` | Vector Records, Leaf Entries, and total serving KVs written |
 | `partitions` | Closed Partition Key spans `(TreeId, first, last)` written; `ROOT` is the span `[1, 1]` |
 | `tree_manifests` | `(TreeKey, TreeId, root)` of every `TreeManifest` + `TreeReverse` pair written |
-| `location_digest`, `entry_digest` | Multiset digests of `RecordLocation` and `LeafEntry` membership `(tree_id, pk, id, fields)`; each record's Tree Key is bound to its `tree_id` by the `ShardLocations` per-tree digest table, and its vector and leaf fields to the routed row its Leaf Entry was coded from by the per-location record fingerprint `EmitRecords` checks |
+| `location_digest`, `entry_digest` | Multiset digests of `RecordLocation` and `LeafEntry` membership `(tree_id, pk, id, fields)`; each record's Tree Key is bound to its `tree_id` by the `ShardLocations` per-tree digest table, and its vector, leaf fields, and payload to the routed row its Leaf Entry was coded from by the per-location record fingerprint `EmitRecords` checks |
 | `partition_digest`, `child_digest` | Multiset digests of non-root partition centroids `(tree_id, pk, centroid)` and of Child Entries `(tree_id, child_pk, centroid)` |
 
 Digests are the shared 128-bit
@@ -427,10 +428,14 @@ emitting `loc` and `upper`), runs Wave 1a (`EmitTreeTop`), buckets Pass 3
 `source()` into `rec` (after `vec` is freed), runs Wave 1b (`EmitRecords`), and
 publishes its receipts. A restart repeats everything in a new epoch. A source
 that changes between passes fails in both modes: a different record count, or a
-Record ID, Tree Key, vector, or leaf field that disagrees with Wave 0's
+Record ID, Tree Key, vector, leaf field, or payload that disagrees with Wave 0's
 `ShardLocations`, with `InvalidArgument` before or during Wave 1b and before the
 changed record is written. Publication conservation (§3.5, equation 5) is then
-only a check against builder bugs.
+only a check against builder bugs. External engines have the same contract: the
+records streamed to `emit_records` must equal, payloads included, those
+streamed to `scatter_records`. Because `EmitRecords` writes blind puts and never
+deletes, this is what keeps a failed attempt from leaving an `OpaquePayload`
+that a later attempt of the same epoch does not write.
 
 Every stage and unit is one crate-internal function over typed inputs that
 returns typed outputs and its receipt. The public primitives decode artifacts

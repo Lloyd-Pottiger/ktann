@@ -32,8 +32,8 @@ pub enum Domain {
     /// `(Tree ID, child Partition Key, centroid code, dispersion)` parent-child
     /// edge in Bulk Build tree-closure conservation.
     BulkEdge = 2,
-    /// `(Tree ID, leaf Partition Key, Record ID, canonical fields, vector
-    /// fingerprint)` Bulk Build leaf membership.
+    /// `(Tree ID, leaf Partition Key, Record ID, canonical fields)` Bulk Build
+    /// leaf membership.
     BulkMembership = 3,
     /// `(Tree ID, leaf Partition Key, Record ID)` verify membership.
     VerifyMembership = 4,

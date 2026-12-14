@@ -9,7 +9,7 @@
 //!   roots/L2 nodes and returns older cached epochs on `StaleMiss` for
 //!   `ChildDelta` catch-up.
 //! - **Leaf tier** (`N = 16`): decoded `LeafBody` entries with read-only
-//!   presence probes (`has_leaf_batch`) for cold-leaf pipelining.
+//!   any-epoch residency probes (`probe_leaf_batch`) for cold-leaf pipelining.
 //! - **Record tier** (`N = 16` + [`RecordDoorkeeper`]): validated canonical
 //!   `f32` rerank vectors using only residual capacity left after `Internal`
 //!   and `Leaf`, gated lock-free before decoding so 1-hit rerank misses avoid
@@ -677,21 +677,32 @@ impl PartitionCache {
             .saturating_add(self.records.used_bytes())
     }
 
-    /// Reports which `(tree_id, partition)` pairs currently have a cached
-    /// `Leaf` entry without mutating frequency counters or emitting metrics.
+    /// Reports, for each `(tree_id, partition)` pair with a cached `Leaf` body
+    /// at any epoch, that body's `(entry heap bytes, entry count)`, without
+    /// mutating frequency counters or emitting metrics.
+    ///
+    /// A stale body may miss the exact-epoch lookup that follows, but its
+    /// per-entry size remains a valid proxy for sizing the reload.
     #[must_use]
-    pub(crate) fn has_leaf_batch(
+    pub(crate) fn probe_leaf_batch(
         &self,
         index: LogicalIndexId,
         requests: &[(TreeId, PartitionKey)],
-    ) -> Vec<bool> {
+    ) -> Vec<Option<(u64, u64)>> {
         if requests.is_empty() || self.capacity_bytes == 0 {
-            return vec![false; requests.len()];
+            return vec![None; requests.len()];
         }
-        self.leaves.has_batch(requests.len(), |i| {
-            let (tree_id, partition) = requests[i];
-            (index, tree_id, partition)
-        })
+        self.leaves.probe_batch(
+            requests.len(),
+            |i| {
+                let (tree_id, partition) = requests[i];
+                (index, tree_id, partition)
+            },
+            |body| match body.entries() {
+                BodyEntries::Leaf { body } => (body.entry_heap_bytes(), body.len() as u64),
+                BodyEntries::Internal { .. } => (0, 0),
+            },
+        )
     }
 
     /// Looks up one immutable `LeafCenter`, checking the dedicated bounded
