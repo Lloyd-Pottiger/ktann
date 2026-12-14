@@ -23,14 +23,16 @@
 //!   and training stops after ten rounds (ADR 0015). The result depends only
 //!   on the snapshot, never on scan paging or load batching: entries are
 //!   reordered canonically before seeding.
-//! - **Bounded leaf input.** A leaf with at most `LEAF_TRAINING_SAMPLE` (2,048)
-//!   entries trains from every Vector Record. A larger leaf, reachable only
-//!   when maintenance lags ingest, still scans every Leaf Entry key but loads
-//!   only a deterministic stride sample of that many Vector Records in
-//!   canonical Record ID order (ADR 0015), so the snapshot's point reads,
-//!   duration, and memory stay bounded however far the leaf overgrew. An
-//!   internal source trains from its complete body, which its exact
-//!   `max_internal` bound already limits.
+//! - **Bounded leaf record loads.** A leaf with at most `LEAF_TRAINING_SAMPLE`
+//!   (2,048) entries trains from every Vector Record. A larger leaf arises
+//!   from maintenance lag or from a configured leaf maximum above that sample
+//!   (valid up to 65,536); it loads only a deterministic stride sample of
+//!   that many Vector Records in canonical Record ID order (ADR 0015), so the
+//!   snapshot's point reads and training memory stay bounded however large
+//!   the leaf is. The sequential scan of its Leaf Entry keys still grows with
+//!   the leaf (`O(n)` pages, keeping only the sampled entries). An internal
+//!   source trains from its complete body, which its exact `max_internal`
+//!   bound already limits.
 //! - **At least two entries.** Splits train directly from an over-maximum
 //!   `Ready` partition (`entry_count > max >= 2`, ADR 0014), so every legal
 //!   split source contains at least two entries. Fewer than two loaded entries

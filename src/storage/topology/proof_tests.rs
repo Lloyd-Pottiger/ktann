@@ -808,3 +808,101 @@ async fn read_split_target_centroids_fast_paths_fresh_hint_and_falls_back_across
         "stale hint must use root-down fallback"
     );
 }
+
+/// Reads `partition`'s persisted structural `Header` from a recording write.
+fn persisted_header(
+    manifest: &IndexManifest,
+    raw_write: &RecordingWriteTxn,
+    tree_id: TreeId,
+    partition: PartitionKey,
+) -> StoredHeader {
+    let key = LogicalKey::Header {
+        index: manifest.logical_index_id(),
+        tree_id,
+        partition,
+    };
+    let bytes = raw_write
+        .value(&keys::encode_key(&key).unwrap())
+        .expect("Header persisted");
+    expect_stored_header(Some(
+        ValueCodec::for_index(manifest).decode(&key, bytes).unwrap(),
+    ))
+    .unwrap()
+    .expect("Header present")
+}
+
+#[tokio::test]
+async fn split_exposure_and_begin_merge_refresh_a_stale_source_hint() {
+    use crate::storage::topology::{
+        ExposeOutcome, MergeStart, ReservedSplitKeys, SplitStart, begin_merge, split_or_expose,
+    };
+    use crate::storage::values::PartitionCentroid;
+
+    let (manifest, _, tree_id, mut rows) = fixture();
+    let index = manifest.logical_index_id();
+    // pk(4) lives under pk(2) but its hint names a retired parent; pk(6) is a
+    // Ready witness sibling for the merge start.
+    rows.push((
+        LogicalKey::ChildEntry {
+            index,
+            tree_id,
+            partition: pk(2),
+            child: pk(6),
+        },
+        PersistentValue::ChildEntry(ChildEntry::new(vec![0.0, 1.0])),
+    ));
+    rows.extend(header_entries(
+        index,
+        tree_id,
+        pk(6),
+        PartitionHeader::new(1, 100, 1, Some(pk(2)), PartitionTransition::Ready).unwrap(),
+    ));
+    let with_source = |count| {
+        let mut rows = rows.clone();
+        rows.extend(header_entries(
+            index,
+            tree_id,
+            pk(4),
+            PartitionHeader::new(1, count, 1, Some(pk(99)), PartitionTransition::Ready).unwrap(),
+        ));
+        rows
+    };
+
+    // Split exposure of an over-maximum leaf.
+    let over_max = manifest.config().max_leaf_partition_entries() + 1;
+    let mut write = proof_write(&manifest, raw(&manifest, &with_source(over_max)));
+    let left = PartitionCentroid::new(&[0.0, 0.0]).unwrap();
+    let right = PartitionCentroid::new(&[1.0, 0.0]).unwrap();
+    let exposed = split_or_expose(
+        &mut write,
+        tree_id,
+        pk(4),
+        ReservedSplitKeys::non_root(pk(40), pk(41)),
+        [&left, &right],
+        None,
+        None,
+        &[],
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(exposed, SplitStart::Exposure(ExposeOutcome::Exposed { .. })),
+        "{exposed:?}"
+    );
+    let header = persisted_header(&manifest, &write.into_raw(), tree_id, pk(4));
+    assert_eq!(header.parent_hint(), Some(pk(2)));
+    assert!(matches!(
+        header.transition(),
+        PartitionTransition::DrainingSplit { .. }
+    ));
+
+    // Merge start of an undersized leaf.
+    let mut write = proof_write(&manifest, raw(&manifest, &with_source(1)));
+    assert_eq!(
+        begin_merge(&mut write, tree_id, pk(4)).await.unwrap(),
+        MergeStart::Started
+    );
+    let header = persisted_header(&manifest, &write.into_raw(), tree_id, pk(4));
+    assert_eq!(header.parent_hint(), Some(pk(2)));
+    assert_eq!(header.transition(), PartitionTransition::Merging);
+}

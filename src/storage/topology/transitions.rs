@@ -1106,8 +1106,11 @@ async fn try_atomic_leaf_merge<T: WriteTxn>(
         txn.batch_get_raw_plain(warm_keys).await?;
     }
 
+    // An empty source resolves its parent while locking the witness; staging
+    // reuses it as the only candidate instead of repeating discovery.
+    let mut located_parent = None;
     if targets.is_empty() {
-        let (_, Some(witness)) = lock_incoming_edge_and_ready_witness(
+        let (parent, Some(witness)) = lock_incoming_edge_and_ready_witness(
             txn,
             tree_id,
             source,
@@ -1118,8 +1121,13 @@ async fn try_atomic_leaf_merge<T: WriteTxn>(
         else {
             return Ok(Some(MergeOrBegin::Begin(MergeStart::NoReadyTarget)));
         };
+        located_parent = Some(parent);
         targets.push(witness);
     }
+    let parent_candidates = match &located_parent {
+        Some(parent) => std::slice::from_ref(parent),
+        None => parent_candidates,
+    };
     let Some(ready_targets) =
         read_ready_targets(txn, manifest, tree_id, source, source_header, &targets).await?
     else {
