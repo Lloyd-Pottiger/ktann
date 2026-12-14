@@ -9,10 +9,10 @@
 //!
 //! [`RocksDbWriteTxn`] stages puts, deletes, adds, and range clears in an
 //! in-memory read-your-writes overlay. Commit validates protected keys against
-//! the adapter's [`ConflictTracker`] (covering both point writes and cleared
-//! ranges) and publishes validated batches through an async leader-follower
-//! group commit via one synced `DB::write_opt(WriteBatch, write_options)`
-//! (WAL enabled, `sync = true`), using `WriteBatch::delete_range_cf` for
+//! the adapter's [`ConflictTracker`] (covering point writes, cleared ranges,
+//! and the covering ranges of sorted put runs) and publishes validated batches
+//! through an async leader-follower group commit via one synced
+//! `DB::write_opt(WriteBatch, write_options)` (WAL enabled, `sync = true`), using `WriteBatch::delete_range_cf` for
 //! transactional range clears and the `ktann.add_le` merge operator installed
 //! by [`open_database`] for commutative adds.
 
@@ -367,6 +367,10 @@ pub struct RocksDbWriteTxn<'backend> {
     writes: BTreeMap<Bytes, StagedWrite>,
     /// Coalesced, sorted, disjoint physical cleared ranges.
     clears: Vec<KeyRange>,
+    /// Coalesced, sorted, disjoint physical ranges covering every
+    /// [`WriteTxn::put_sorted_run`], recorded as range conflict evidence in
+    /// place of their individual keys.
+    runs: Vec<KeyRange>,
     size: TransactionSize,
 }
 
@@ -424,6 +428,7 @@ impl Backend for RocksDbBackend {
             protected: BTreeSet::new(),
             writes: BTreeMap::new(),
             clears: Vec::new(),
+            runs: Vec::new(),
             size: TransactionSize::default(),
         })
     }
@@ -531,7 +536,7 @@ impl RocksDbWriteTxn<'_> {
                             operands.push(operand.clone());
                         }
                     }
-                } else if is_cleared(&self.clears, &key) {
+                } else if in_ranges(&self.clears, &key) {
                     self.writes
                         .insert(key, StagedWrite::Put(add_le(None, operand)));
                 } else {
@@ -559,7 +564,7 @@ impl ReadOps for RocksDbWriteTxn<'_> {
                 Ok(Some(fold_adds(base.as_deref(), operands)))
             }
             None => {
-                if is_cleared(&self.clears, &physical) {
+                if in_ranges(&self.clears, &physical) {
                     return Ok(None);
                 }
                 let permit = self.blocking.acquire().await?;
@@ -601,7 +606,7 @@ impl ReadOps for RocksDbWriteTxn<'_> {
                     snapshot_keys.push(logical_key);
                 }
                 None => {
-                    if !is_cleared(&self.clears, &physical) {
+                    if !in_ranges(&self.clears, &physical) {
                         snapshot_indices.push((index, None));
                         snapshot_keys.push(logical_key);
                     }
@@ -797,6 +802,28 @@ impl WriteTxn for RocksDbWriteTxn<'_> {
         Ok(())
     }
 
+    async fn put_sorted_run(&mut self, kvs: Vec<(Bytes, Bytes)>) -> Result<()> {
+        let (Some((first, _)), Some((last, _))) = (kvs.first(), kvs.last()) else {
+            return Ok(());
+        };
+        if !kvs.is_sorted_by(|left, right| left.0 < right.0) {
+            return Err(Error::new(ErrorKind::InvalidArgument));
+        }
+        // The prefix encoding preserves order, so the physical run spans
+        // `[encode(first), successor(encode(last)))`.
+        let start = self.prefix.encode_key(first)?.to_vec();
+        let mut end = self.prefix.encode_key(last)?.to_vec();
+        end.push(0);
+        self.batch_mutate(
+            kvs.into_iter()
+                .map(|(key, value)| Mutation::Put { key, value })
+                .collect(),
+        )
+        .await?;
+        self.runs = merge_range(&self.runs, &KeyRange::new(start, end));
+        Ok(())
+    }
+
     async fn clear_range(&mut self, range: &KeyRange) -> Result<()> {
         if range.start() >= range.end() {
             return Ok(());
@@ -814,14 +841,21 @@ impl WriteTxn for RocksDbWriteTxn<'_> {
             key.as_ref() < physical.start.as_ref() || key.as_ref() >= physical.end.as_ref()
         });
         let phys_range = KeyRange::new(physical.start.to_vec(), physical.end.to_vec());
-        self.clears = merge_clear_range(&self.clears, &phys_range);
+        self.clears = merge_range(&self.clears, &phys_range);
         Ok(())
     }
 
     async fn commit_with(self, start: CommitStart) -> Result<()> {
         let ownership = CommitOwnership::waiting();
-        let written: BTreeSet<Bytes> = self.writes.keys().cloned().collect();
-        let cleared = self.clears.clone();
+        // Keys inside a sorted run are covered by the run's range evidence.
+        let written: BTreeSet<Bytes> = self
+            .writes
+            .keys()
+            .filter(|key| !in_ranges(&self.runs, key))
+            .cloned()
+            .collect();
+        let mut ranges = self.clears.clone();
+        ranges.extend(self.runs);
         let payload = CommitPayload {
             clears: self.clears,
             writes: self.writes,
@@ -841,7 +875,7 @@ impl WriteTxn for RocksDbWriteTxn<'_> {
                 self.writer,
                 self.protected,
                 written,
-                cleared,
+                ranges,
                 self.size.bytes(),
                 payload,
                 StartGate::Commit { start, ownership },
@@ -905,14 +939,14 @@ fn fold_adds(base: Option<&[u8]>, operands: &[Bytes]) -> Bytes {
     Bytes::from(sum)
 }
 
-/// Coalesces overlapping or touching physical clear ranges into an ordered, disjoint inventory.
-fn merge_clear_range(clear_ranges: &[KeyRange], added: &KeyRange) -> Vec<KeyRange> {
-    let mut merged = Vec::with_capacity(clear_ranges.len().saturating_add(1));
+/// Coalesces overlapping or touching physical ranges into an ordered, disjoint inventory.
+fn merge_range(ranges: &[KeyRange], added: &KeyRange) -> Vec<KeyRange> {
+    let mut merged = Vec::with_capacity(ranges.len().saturating_add(1));
     let mut start = added.start().to_vec();
     let mut end = added.end().to_vec();
     let mut inserted = false;
 
-    for range in clear_ranges {
+    for range in ranges {
         if range.end() < start.as_slice() {
             merged.push(range.clone());
         } else if end.as_slice() < range.start() {
@@ -937,10 +971,10 @@ fn merge_clear_range(clear_ranges: &[KeyRange], added: &KeyRange) -> Vec<KeyRang
     merged
 }
 
-/// Returns true when `physical_key` lies inside any sorted disjoint cleared range.
-fn is_cleared(clears: &[KeyRange], physical_key: &[u8]) -> bool {
-    let index = clears.partition_point(|range| range.end() <= physical_key);
-    index < clears.len() && clears[index].start() <= physical_key
+/// Returns true when `physical_key` lies inside any of the sorted disjoint `ranges`.
+fn in_ranges(ranges: &[KeyRange], physical_key: &[u8]) -> bool {
+    let index = ranges.partition_point(|range| range.end() <= physical_key);
+    index < ranges.len() && ranges[index].start() <= physical_key
 }
 
 /// Result of prevalidating a batched scan before acquiring a blocking slot.

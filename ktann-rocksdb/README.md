@@ -82,9 +82,10 @@ without the operator fails, so always reopen the database through it.
 A write transaction captures a native `rocksdb::DB` snapshot and stages puts,
 deletes, adds, and range clears in an in-memory read-your-writes overlay.
 Commit validates the transaction's protected keys against the adapter's
-in-process conflict history (covering both point writes and cleared ranges) and
-publishes validated mutations through an async leader-follower group commit
-with WAL enabled and `sync=true`, merging queued commits into one ordered
+in-process conflict history (covering point writes, cleared ranges, and the
+covering range of each sorted put run) and publishes validated mutations
+through an async leader-follower group commit with WAL enabled and
+`sync=true`, merging queued commits into one ordered
 `WriteBatch` per WAL sync while keeping transaction opens and queued followers
 off the sync path. A commit aborts with `RetryableAbort` only when another
 commit wrote or cleared a protected key after its snapshot; blind writes and

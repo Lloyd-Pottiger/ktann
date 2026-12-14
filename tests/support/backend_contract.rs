@@ -116,6 +116,7 @@ pub async fn run_suite<H: BackendHarness>(harness: &H) {
     case_snapshot_consistency(harness, "snapshot_consistency").await;
     case_read_your_writes(harness, "read_your_writes").await;
     case_ordered_writes(harness, "ordered_writes").await;
+    case_sorted_put_run(harness, "sorted_put_run").await;
     case_scan_pagination(harness, "scan_pagination").await;
     case_update_protected_conflict(harness, "update_protected_conflict").await;
     case_aba_conflict(harness, "aba_conflict").await;
@@ -348,6 +349,72 @@ async fn case_ordered_writes<H: BackendHarness>(harness: &H, ctx: &str) {
     );
 
     txn.commit().await.expect("commit");
+}
+
+/// A sorted put run writes like puts, rejects unordered keys, and still
+/// conflicts with a key it wrote that a concurrent transaction protected.
+async fn case_sorted_put_run<H: BackendHarness>(harness: &H, ctx: &str) {
+    let backend = harness.backend();
+    let mut reader = backend.begin_write().await.expect("begin protected reader");
+    reader
+        .get_for_update(case_key(ctx, "b"))
+        .await
+        .expect("protected read");
+    reader
+        .put(case_key(ctx, "z"), value(b"reader"))
+        .await
+        .expect("reader put");
+
+    let mut txn = backend.begin_write().await.expect("begin write");
+    for unordered in [
+        vec![
+            (case_key(ctx, "b"), value(b"1")),
+            (case_key(ctx, "a"), value(b"2")),
+        ],
+        vec![
+            (case_key(ctx, "a"), value(b"1")),
+            (case_key(ctx, "a"), value(b"2")),
+        ],
+    ] {
+        let error = txn.put_sorted_run(unordered).await.unwrap_err();
+        assert_eq!(
+            error.kind(),
+            ErrorKind::InvalidArgument,
+            "case `{ctx}`: unordered run"
+        );
+    }
+    txn.put_sorted_run(Vec::new()).await.expect("empty run");
+    txn.put_sorted_run(vec![
+        (case_key(ctx, "a"), value(b"1")),
+        (case_key(ctx, "b"), value(b"2")),
+        (case_key(ctx, "c"), value(b"3")),
+    ])
+    .await
+    .expect("sorted run");
+    let got = txn
+        .batch_get(vec![case_key(ctx, "a"), case_key(ctx, "c")])
+        .await
+        .expect("batch get");
+    check_batch(
+        ctx,
+        "run reads own writes",
+        &got,
+        &[Some(&b"1"[..]), Some(&b"3"[..])],
+    );
+    txn.commit().await.expect("commit run");
+
+    let error = reader.commit().await.unwrap_err();
+    assert_eq!(
+        error.kind(),
+        ErrorKind::RetryableAbort,
+        "case `{ctx}`: protected key written by a run"
+    );
+    let mut check = backend.begin_read().await.expect("begin read");
+    let got = check
+        .batch_get(vec![case_key(ctx, "b"), case_key(ctx, "z")])
+        .await
+        .expect("batch get");
+    check_batch(ctx, "run committed", &got, &[Some(&b"2"[..]), None]);
 }
 
 /// A scan returns ordered pages with a strictly advancing cursor and rejects

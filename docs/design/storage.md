@@ -14,8 +14,8 @@ snapshot point reads and bounded multi-range scans in one backend interaction
 blocking permit on RocksDB). A `WriteTxn` adds I/O-free `protect`, the
 read-and-protect conveniences `get_for_update` and `batch_get_for_update`,
 `put`, `delete`, bounded `batch_mutate` (puts, deletes, and commutative
-little-endian `Add`s), transactional `clear_range`, and consuming
-`commit`/`rollback`.
+little-endian `Add`s), `put_sorted_run` (strictly ascending blind puts),
+transactional `clear_range`, and consuming `commit`/`rollback`.
 
 Conflicts come only from protected keys: a commit aborts with
 `RetryableAbort` exactly when another transaction committed a put, delete, add,
@@ -23,7 +23,11 @@ or range clear over one of its protected keys after its snapshot. Writes never
 conflict with each other; concurrent puts resolve to the later commit and
 concurrent adds accumulate. An add treats its operand and the stored value as
 unsigned little-endian integers of the operand's width (an absent value reads
-as zero) and wraps on overflow; callers use one width per key.
+as zero) and wraps on overflow; callers use one width per key. An adapter may
+record a `put_sorted_run`'s conflict evidence as its covering key range, so a
+protected key inside that range may conflict even if the run did not write it;
+only Bulk Build emission into a hidden index uses it, whose emitted families
+contain no key another transaction protects.
 
 Every adapter provides:
 
@@ -100,8 +104,8 @@ across `.await`, acquiring a short-lived `BlockingPermit` (`block_in_place` on
 multi-thread runtimes, inline on `current_thread`) only around each synchronous
 native read or active group commit. `WriteTxn` stages puts, deletes, adds, and
 range clears in an in-memory read-your-writes overlay; commit validates
-protected keys (against both committed writes and cleared ranges) in the
-adapter's bounded in-process conflict history and publishes validated batches
+protected keys (against committed writes, cleared ranges, and the covering
+ranges of sorted put runs) in the adapter's bounded in-process conflict history and publishes validated batches
 through an async leader-follower group commit where only the active leader
 holds a blocking permit during WAL sync (merging queued commits into one
 ordered `WriteBatch` per sync while followers await a `oneshot`). Adds are
@@ -338,8 +342,8 @@ typed operations via `ReadLogicalTxn` and `WriteLogicalTxn` for:
 - installing and advancing split/merge states, `ChildDelta` epoch logs, and
   batched, exactly fenced stale `MaintenanceHint` cleanup;
 - applying pre-encoded, strictly key-sorted Bulk Build serving KV batches via
-  `WriteLogicalTxn::apply_sorted_blind_puts`, enforcing strict ascending key
-  order, uniqueness, hard limits, mutation/byte and affected-bytes budgets, and
+  `WriteLogicalTxn::apply_sorted_blind_puts` (one `put_sorted_run`), enforcing
+  strict ascending key order, uniqueness, hard limits, mutation/byte and affected-bytes budgets, and
   overlapping read-cache invalidation;
 - bounded deletion of one partition prefix or full index range.
 

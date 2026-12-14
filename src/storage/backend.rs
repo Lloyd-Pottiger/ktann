@@ -23,7 +23,8 @@
 //! protecting it both commit, the later commit's put or delete winning and adds
 //! accumulating. [`Mutation::Add`] is therefore the commutative update for
 //! counters shared by concurrent writers. The contract makes no promise about
-//! range conflict semantics.
+//! range conflict semantics, except that [`WriteTxn::put_sorted_run`] may
+//! widen a run's write evidence to its covering key range.
 //!
 //! A [`WriteTxn`]'s `commit` reports one of three distinguishable outcomes:
 //! definite success (`Ok`), definite failure (`ErrorKind::RetryableAbort`),
@@ -761,6 +762,33 @@ pub trait WriteTxn: ReadOps {
     /// later mutation to the same key supersedes an earlier one.
     fn batch_mutate(&mut self, mutations: Vec<Mutation>)
     -> impl Future<Output = Result<()>> + Send;
+
+    /// Puts `kvs`, whose keys must be strictly ascending, as one blind run.
+    ///
+    /// The effect equals [`batch_mutate`](Self::batch_mutate) with the same
+    /// puts, but a backend may record the run's conflict evidence as its
+    /// covering range `[first key, last key]` instead of per key: a concurrent
+    /// transaction that protected any key in that range, written or not, may
+    /// then fail with `ErrorKind::RetryableAbort`. Use it only for keys no
+    /// concurrent transaction protects, such as Bulk Build emission into a
+    /// hidden index. Keys that are not strictly ascending fail with
+    /// `ErrorKind::InvalidArgument`.
+    fn put_sorted_run(
+        &mut self,
+        kvs: Vec<(Bytes, Bytes)>,
+    ) -> impl Future<Output = Result<()>> + Send {
+        async move {
+            if !kvs.is_sorted_by(|left, right| left.0 < right.0) {
+                return Err(Error::new(ErrorKind::InvalidArgument));
+            }
+            self.batch_mutate(
+                kvs.into_iter()
+                    .map(|(key, value)| Mutation::Put { key, value })
+                    .collect(),
+            )
+            .await
+        }
+    }
 
     /// Clears every key in the half-open `[start, end)` range transactionally.
     ///

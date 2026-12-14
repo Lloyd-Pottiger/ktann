@@ -27,6 +27,11 @@
 //!   merged native batch in exact validation order so RocksDB apply order
 //!   always equals conflict-validation order.
 //!
+//! Range evidence covers both cleared ranges and sorted put runs, whose
+//! individual keys are not retained: a protected key inside any such range
+//! conflicts. Bulk Build emission thus costs two history entries per commit
+//! instead of one per key.
+//!
 //! Conflict history is retained only while a live writer could still conflict
 //! with it and is bounded; a writer older than the retained history aborts
 //! rather than commit without complete evidence.
@@ -123,7 +128,8 @@ struct PendingCommit<P> {
     revision: u64,
     protected: BTreeSet<Bytes>,
     written: BTreeSet<Bytes>,
-    cleared: Vec<KeyRange>,
+    /// Cleared ranges and sorted put runs, both conflicting with protected keys inside.
+    ranges: Vec<KeyRange>,
     charged_bytes: usize,
     payload: P,
     gate: StartGate,
@@ -134,7 +140,7 @@ struct PendingCommit<P> {
 struct HistoryGroup {
     revision: u64,
     keys: Vec<Bytes>,
-    cleared: Vec<KeyRange>,
+    ranges: Vec<KeyRange>,
 }
 
 /// Conflict evidence and leader-follower commit queue for one adapter instance.
@@ -145,7 +151,7 @@ struct TrackerState<P> {
     writers: BTreeMap<u64, usize>,
     /// The revision of the last retained commit group that wrote each key.
     modified: HashMap<Bytes, u64>,
-    /// Retained commit groups in revision order with their written keys and cleared ranges.
+    /// Retained commit groups in revision order with their written keys and ranges.
     history: VecDeque<HistoryGroup>,
     history_keys: usize,
     history_bytes: usize,
@@ -247,7 +253,7 @@ struct PublishGuard<'tracker, P> {
     tracker: &'tracker ConflictTracker<P>,
     accepted: Vec<(u64, Option<oneshot::Sender<WaiterWake>>)>,
     written: Vec<Bytes>,
-    cleared: Vec<KeyRange>,
+    ranges: Vec<KeyRange>,
     finished: bool,
 }
 
@@ -256,7 +262,7 @@ impl<P> PublishGuard<'_, P> {
         self.finished = true;
         let accepted = std::mem::take(&mut self.accepted);
         let written = std::mem::take(&mut self.written);
-        let cleared = std::mem::take(&mut self.cleared);
+        let ranges = std::mem::take(&mut self.ranges);
         let mut state = self.tracker.lock()?;
         // A commit of unknown outcome may have applied, so its writes and range
         // clears stay conflict evidence; a definite failure applied nothing.
@@ -264,7 +270,7 @@ impl<P> PublishGuard<'_, P> {
             .as_ref()
             .is_err_and(|error| error.kind() != ErrorKind::CommitOutcomeUnknown);
         if maybe_applied {
-            state.record(written, cleared);
+            state.record(written, ranges);
         }
         let mut wakes = Vec::with_capacity(accepted.len());
         for (revision, wake) in accepted {
@@ -294,7 +300,7 @@ impl<P> Drop for PublishGuard<'_, P> {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         state.record(
             std::mem::take(&mut self.written),
-            std::mem::take(&mut self.cleared),
+            std::mem::take(&mut self.ranges),
         );
         let mut wakes = Vec::new();
         for (revision, wake) in std::mem::take(&mut self.accepted) {
@@ -365,6 +371,10 @@ impl<P> ConflictTracker<P> {
     /// Validates `protected` against commits after `writer`'s snapshot and
     /// publishes non-empty writes through an async leader-follower commit group.
     ///
+    /// `written` and `ranges` are the commit's conflict evidence: point keys,
+    /// and ranges (cleared or covering sorted put runs) whose every key counts
+    /// as written.
+    ///
     /// Only the active group leader invokes `acquire_permit` (to obtain one
     /// blocking permit before entering synchronous publication); followers await
     /// a `oneshot` without occupying blocking permits or worker threads.
@@ -377,7 +387,7 @@ impl<P> ConflictTracker<P> {
         mut writer: WriterSnapshot<'_, P>,
         protected: BTreeSet<Bytes>,
         written: BTreeSet<Bytes>,
-        cleared: Vec<KeyRange>,
+        ranges: Vec<KeyRange>,
         charged_bytes: usize,
         payload: P,
         gate: StartGate,
@@ -404,7 +414,7 @@ impl<P> ConflictTracker<P> {
                 writer.disarm();
                 return Err(Error::new(ErrorKind::RetryableAbort));
             }
-            if written.is_empty() && cleared.is_empty() {
+            if written.is_empty() && ranges.is_empty() {
                 let started = gate.begin();
                 state.release(writer.revision);
                 writer.disarm();
@@ -432,7 +442,7 @@ impl<P> ConflictTracker<P> {
                 revision,
                 protected,
                 written,
-                cleared,
+                ranges,
                 charged_bytes,
                 payload,
                 gate,
@@ -511,7 +521,7 @@ impl<P> ConflictTracker<P> {
         let mut payloads = vec![first.payload];
         let mut total_bytes = first.charged_bytes;
         let mut rejected: Vec<(oneshot::Sender<WaiterWake>, Result<()>)> = Vec::new();
-        let mut group_cleared = first.cleared;
+        let mut group_ranges = first.ranges;
 
         let written: Vec<Bytes> = if state.pending.is_empty() {
             first.written.into_iter().collect()
@@ -540,7 +550,7 @@ impl<P> ConflictTracker<P> {
                     candidate.revision,
                     &candidate.protected,
                     &group_written,
-                    &group_cleared,
+                    &group_ranges,
                 ) {
                     state.release(candidate.revision);
                     if let Some(wake) = candidate.wake {
@@ -557,7 +567,7 @@ impl<P> ConflictTracker<P> {
                 }
                 total_bytes = total_bytes.saturating_add(candidate.charged_bytes);
                 group_written.extend(candidate.written);
-                group_cleared.extend(candidate.cleared);
+                group_ranges.extend(candidate.ranges);
                 accepted.push((candidate.revision, candidate.wake));
                 payloads.push(candidate.payload);
             }
@@ -570,7 +580,7 @@ impl<P> ConflictTracker<P> {
             tracker: self,
             accepted,
             written,
-            cleared: group_cleared,
+            ranges: group_ranges,
             finished: false,
         };
         drop(state);
@@ -601,7 +611,7 @@ impl<P> TrackerState<P> {
                         .is_some_and(|&written_rev| written_rev > revision)
                 })
                 || self.history.iter().any(|group| {
-                    group.revision > revision && ranges_contain_any(&group.cleared, protected)
+                    group.revision > revision && ranges_contain_any(&group.ranges, protected)
                 }))
     }
 
@@ -610,7 +620,7 @@ impl<P> TrackerState<P> {
         revision: u64,
         protected: &BTreeSet<Bytes>,
         group_written: &HashSet<Bytes>,
-        group_cleared: &[KeyRange],
+        group_ranges: &[KeyRange],
     ) -> bool {
         !protected.is_empty()
             && (revision < self.conflict_floor
@@ -621,9 +631,9 @@ impl<P> TrackerState<P> {
                             .get(key)
                             .is_some_and(|&written_rev| written_rev > revision)
                 })
-                || ranges_contain_any(group_cleared, protected)
+                || ranges_contain_any(group_ranges, protected)
                 || self.history.iter().any(|group| {
-                    group.revision > revision && ranges_contain_any(&group.cleared, protected)
+                    group.revision > revision && ranges_contain_any(&group.ranges, protected)
                 }))
     }
 
@@ -664,10 +674,10 @@ impl<P> TrackerState<P> {
         self.prune();
     }
 
-    /// Records one (possibly) published group's `written` keys and `cleared`
-    /// ranges at a fresh revision, so every earlier live writer's snapshot precedes it.
-    fn record(&mut self, keys: Vec<Bytes>, cleared: Vec<KeyRange>) {
-        if keys.is_empty() && cleared.is_empty() {
+    /// Records one (possibly) published group's `written` keys and range
+    /// evidence at a fresh revision, so every earlier live writer's snapshot precedes it.
+    fn record(&mut self, keys: Vec<Bytes>, ranges: Vec<KeyRange>) {
+        if keys.is_empty() && ranges.is_empty() {
             return;
         }
         self.revision += 1;
@@ -675,16 +685,16 @@ impl<P> TrackerState<P> {
         for key in &keys {
             self.modified.insert(key.clone(), revision);
         }
-        self.history_keys += keys.len() + 2 * cleared.len();
+        self.history_keys += keys.len() + 2 * ranges.len();
         self.history_bytes += keys.iter().map(Bytes::len).sum::<usize>()
-            + cleared
+            + ranges
                 .iter()
                 .map(|r| r.start().len() + r.end().len())
                 .sum::<usize>();
         self.history.push_back(HistoryGroup {
             revision,
             keys,
-            cleared,
+            ranges,
         });
         self.prune();
     }
@@ -708,10 +718,10 @@ impl<P> TrackerState<P> {
             if !obsolete {
                 self.conflict_floor = self.conflict_floor.max(group.revision);
             }
-            self.history_keys -= group.keys.len() + 2 * group.cleared.len();
+            self.history_keys -= group.keys.len() + 2 * group.ranges.len();
             self.history_bytes -= group.keys.iter().map(Bytes::len).sum::<usize>()
                 + group
-                    .cleared
+                    .ranges
                     .iter()
                     .map(|r| r.start().len() + r.end().len())
                     .sum::<usize>();
