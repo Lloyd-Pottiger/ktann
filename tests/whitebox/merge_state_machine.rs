@@ -2447,3 +2447,48 @@ async fn completion_fails_closed_on_a_zero_count_with_a_live_entry() {
     );
     runtime.shutdown().await.expect("shutdown");
 }
+
+/// Deliberately corrupted index, runtime path: `merge::advance` plans the
+/// drifted zero-count leaf as an empty-source atomic merge, which retires a
+/// source without draining it. Its entry probe fails closed instead of
+/// range-clearing the live entry.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn atomic_merge_of_a_zero_count_leaf_with_a_live_entry_fails_closed() {
+    let backend = backend();
+    let (runtime, index, manifest, key) = open_index(&backend, config(2, 4)).await;
+    let mut records = seed_records(&index, 1, 6).await;
+    let tree_id = tree_id_of(&backend, &manifest, &key).await;
+    let (left, _right, _) = complete_split_via_advance(&backend, &manifest, &key, pk(1)).await;
+    trim_leaf(&index, &backend, &manifest, &key, left, 1, &mut records).await;
+    plant_orphan_record(
+        &backend,
+        &manifest,
+        &rid(99),
+        RecordLocation::new(tree_id, left),
+    )
+    .await;
+    assert!(index.delete(rid(99)).await.expect("blind delete"));
+    let header = header_of(&backend, &manifest, &key, left)
+        .await
+        .expect("source");
+    assert_eq!(header.entry_count(), 0, "one live entry, zero count");
+    assert!(
+        header.parent_hint().is_some(),
+        "an under-minimum non-root leaf"
+    );
+
+    let error = merge::advance(&backend, &manifest, tree_id, left, &retry())
+        .await
+        .expect_err("zero count with a live entry");
+    assert_eq!(error.kind(), ErrorKind::Corruption);
+    assert_eq!(
+        leaf_member_ids(&backend, &manifest, &key, left).await.len(),
+        1,
+        "the live entry is not cleared"
+    );
+    assert_eq!(
+        state_of(&backend, &manifest, &key, left).await,
+        Some(PartitionTransition::Ready)
+    );
+    runtime.shutdown().await.expect("shutdown");
+}
