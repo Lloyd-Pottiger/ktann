@@ -17,9 +17,10 @@
 //!   equality and distinguish projection drift from membership defects.
 //! - `tree_binding_sum` hashes `(tree_key, tree_id)`: the record side folds
 //!   each record's `(projected_tree_key, location.tree_id)`, while the leaf
-//!   side folds each tree's `(tree_reverse.tree_key, tree_id)` weighted by its
+//!   side folds each tree's `(tree_manifest.tree_key, tree_id)` weighted by its
 //!   observed `LeafEntry` count, proving in `O(1)` RAM that every record's
-//!   projected `TreeKey` matches the `TreeId` holding its `LeafEntry`.
+//!   projected `TreeKey` matches the `TreeId` holding its `LeafEntry` (even if
+//!   another tree's `TreeReverse` is missing or corrupt).
 //!
 //! Full bit-exact RaBitQ verification against each leaf's `LeafCenter` is
 //! performed per leaf by scoped `Index::verify_partition`.
@@ -82,9 +83,6 @@ pub(super) struct RecordLedger {
     /// Disabled only if a stored `VectorRecord` failed re-projection (already
     /// reported as `RecordProjectionMismatch`), avoiding duplicate cascades.
     projection_check_valid: bool,
-    /// Disabled only if a tree with observed leaf entries lacked a valid
-    /// `TreeReverse` (already reported as `Reachability`), avoiding cascades.
-    tree_binding_check_valid: bool,
 }
 
 impl RecordLedger {
@@ -106,7 +104,6 @@ impl RecordLedger {
             record_tree_binding_sum: 0,
             leaf_tree_binding_sum: 0,
             projection_check_valid: true,
-            tree_binding_check_valid: true,
         })
     }
 
@@ -153,16 +150,16 @@ impl RecordLedger {
     pub(super) fn observe_leaf_entry(
         &mut self,
         cx: &mut Context<'_>,
-        tree_key: Option<&TreeKey>,
+        tree_key_hash: [u8; 32],
         tree_id: TreeId,
         partition: PartitionKey,
         id: &Bytes,
         raw_value: &Bytes,
     ) -> bool {
         let Ok(fields) = LeafEntry::encoded_fields_slice(raw_value, self.rabitq_len) else {
-            cx.issue(
+            cx.issue_with_hash(
                 VerifyIssueKind::InvalidEncoding,
-                tree_key,
+                tree_key_hash,
                 Some(partition),
                 Some(id.clone()),
             );
@@ -180,26 +177,15 @@ impl RecordLedger {
     }
 
     /// Folds the leaf-side `(tree_key, tree_id)` binding contribution for one
-    /// closed tree with `leaf_entries` observed valid leaf entries.
-    pub(super) fn note_tree_leaf_binding(
-        &mut self,
-        tree_key: &TreeKey,
-        tree_id: TreeId,
-        leaf_entries: u64,
-    ) {
+    /// closed tree with `leaf_entries` observed valid leaf entries using the
+    /// precomputed `TreeManifest` binding hash.
+    pub(super) fn note_tree_leaf_binding_hash(&mut self, binding_hash: u128, leaf_entries: u64) {
         if leaf_entries == 0 {
             return;
         }
-        let digest = tree_binding_hash(tree_key.as_bytes(), tree_id);
         self.leaf_tree_binding_sum = self
             .leaf_tree_binding_sum
-            .wrapping_add(u128::from(leaf_entries).wrapping_mul(digest));
-    }
-
-    /// Disables the cross-tree binding sum after a missing/corrupt
-    /// `TreeReverse` prevented resolving a tree's canonical `TreeKey`.
-    pub(super) fn invalidate_tree_binding(&mut self) {
-        self.tree_binding_check_valid = false;
+            .wrapping_add(u128::from(leaf_entries).wrapping_mul(binding_hash));
     }
 
     /// Verifies exact cross-range conservation between `RecordGroup` and
@@ -214,8 +200,7 @@ impl RecordLedger {
             cx.issue(VerifyIssueKind::Membership, None, None, None);
         } else if self.projection_check_valid
             && (self.record_projection_sum != self.leaf_projection_sum
-                || (self.tree_binding_check_valid
-                    && self.record_tree_binding_sum != self.leaf_tree_binding_sum))
+                || self.record_tree_binding_sum != self.leaf_tree_binding_sum)
         {
             cx.issue(VerifyIssueKind::RecordProjectionMismatch, None, None, None);
         }
@@ -345,7 +330,7 @@ fn projection_hash(
 
 /// Computes the 128-bit domain-separated digest binding one canonical
 /// `TreeKey` to one numeric `TreeId`.
-fn tree_binding_hash(tree_key: &[u8], tree_id: TreeId) -> u128 {
+pub(super) fn tree_binding_hash(tree_key: &[u8], tree_id: TreeId) -> u128 {
     let mut hasher = Xxh3::with_seed(TREE_BINDING_SUM_DOMAIN);
     hasher.update(&(tree_key.len() as u64).to_le_bytes());
     hasher.update(tree_key);

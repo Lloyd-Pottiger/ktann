@@ -19,7 +19,7 @@
 
 use bytes::Bytes;
 
-use crate::api::{Error, ErrorKind, Result, TreeId, Value};
+use crate::api::{Error, ErrorKind, Result, Value};
 
 use super::keys::LogicalKey;
 
@@ -108,7 +108,7 @@ pub enum ValueKind {
     IndexManifest,
     /// A Tree Manifest.
     TreeManifest,
-    /// An immutable `TreeId -> TreeKey` reverse binding stored at `pk = 0`.
+    /// An immutable `TreeId -> TreeKey` reverse binding (`0x04 / [tree_id]`).
     TreeReverse,
     /// A Vector Record body.
     VectorRecord,
@@ -525,7 +525,7 @@ impl<'a> ValueCodec<'a> {
         let mut decoder = Decoder::framed(ValueKind::RecordLocation, bytes)?;
         let location = record::decode_record_location(&mut decoder)?;
         decoder.finish()?;
-        if manifest.config().tree_key_fields().is_empty() && location.tree_id() != TreeId::INITIAL {
+        if !manifest.allows_tree_id(location.tree_id()) {
             return Err(corrupt());
         }
         Ok(location)
@@ -674,19 +674,17 @@ fn validate_key_identity(
     {
         return Err(corrupt());
     }
-    if let Some(expected) = manifest
-        && expected.config().tree_key_fields().is_empty()
-    {
+    if let Some(expected) = manifest {
         if let Some(tree_id) = key.tree_id()
-            && tree_id != TreeId::INITIAL
+            && !expected.allows_tree_id(tree_id)
         {
             return Err(corrupt());
         }
         match value {
-            PersistentValue::TreeManifest(tm) if tm.tree_id() != TreeId::INITIAL => {
+            PersistentValue::TreeManifest(tm) if !expected.allows_tree_id(tm.tree_id()) => {
                 return Err(corrupt());
             }
-            PersistentValue::RecordLocation(loc) if loc.tree_id() != TreeId::INITIAL => {
+            PersistentValue::RecordLocation(loc) if !expected.allows_tree_id(loc.tree_id()) => {
                 return Err(corrupt());
             }
             _ => {}

@@ -2331,6 +2331,83 @@ async fn single_exact_tree_key_startup_coalescing_preserves_absence_lifecycle_an
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn duplicate_tree_id_across_tree_manifests_fails_closed_in_search() {
+    let backend = shared_backend(TestConfig::default());
+    let runtime = make_runtime(backend.clone());
+    let cfg = IndexConfig::new(2, Metric::L2)
+        .expect("config")
+        .with_fields(vec![
+            FieldSchema::new("tenant", DataType::I64).expect("field"),
+        ])
+        .expect("fields")
+        .with_tree_key_fields(vec![FieldId(0)])
+        .expect("tree key");
+    let index = runtime
+        .create_index("dup-tree-id-search", cfg)
+        .await
+        .expect("create");
+    for (id_byte, tenant) in [(b"r1".as_slice(), 1_i64), (b"r2".as_slice(), 2_i64)] {
+        index
+            .insert(
+                Record::new(
+                    Bytes::copy_from_slice(id_byte),
+                    Arc::from([0.0_f32, f32::from(tenant as u8)]),
+                    vec![Value::I64(tenant)],
+                )
+                .expect("record"),
+            )
+            .await
+            .expect("insert");
+    }
+    let iid = index.logical_index_id();
+    let manifest = crate::support::read_manifest(&backend, iid).await;
+    let tk1 = TreeKey::encode(&[DataType::I64], &[Value::I64(1)]).expect("tk1");
+    let tk2 = TreeKey::encode(&[DataType::I64], &[Value::I64(2)]).expect("tk2");
+    let tid1 = tree_id_of(&backend, &manifest, &tk1).await;
+
+    // Corrupt TreeManifest(2) to point to TreeManifest(1)'s TreeId.
+    let mut txn = ktann::storage::WriteLogicalTxn::for_index(
+        backend.begin_write().await.expect("begin write"),
+        &manifest,
+        backend.hard_limits(),
+        backend.admission_budget(),
+    );
+    txn.put(
+        LogicalKey::TreeManifest {
+            index: iid,
+            tree_key: tk2,
+        },
+        PersistentValue::TreeManifest(ktann::storage::values::TreeManifest::new(tid1, pk(1))),
+    )
+    .await
+    .expect("overwrite manifest");
+    txn.commit().await.expect("commit");
+
+    // Range scan across all trees fails closed with Corruption.
+    let range_err = index
+        .search(SearchRequest::new([0.0_f32, 0.0], 4).expect("req"))
+        .await
+        .expect_err("duplicate tree_id must fail closed on range scan");
+    assert_eq!(range_err.kind(), ErrorKind::Corruption);
+
+    // ExactKeys IN query across both tenants fails closed with Corruption too.
+    let in_err = index
+        .search(
+            SearchRequest::new([0.0_f32, 0.0], 4)
+                .expect("req")
+                .with_predicate(Predicate::In {
+                    field: FieldId(0),
+                    values: vec![Value::I64(1), Value::I64(2)],
+                }),
+        )
+        .await
+        .expect_err("duplicate tree_id must fail closed on ExactKeys IN");
+    assert_eq!(in_err.kind(), ErrorKind::Corruption);
+
+    runtime.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stale_root_hint_recovers_on_reads_and_writes_and_returns_to_steady_state() {
     let backend = shared_backend(TestConfig::default());
     let cfg = IndexConfig::new(2, Metric::L2)
@@ -2442,7 +2519,7 @@ async fn stale_root_hint_recovers_on_reads_and_writes_and_returns_to_steady_stat
     assert_eq!(recovered.hits.len(), 3);
 
     // 2. Runtime A's next steady-state search hits warm pk(2) directly in RTT 1
-    //    (Manifest + TreeManifest + Header(pk(2)) + LeafCounter(pk(2))) + leaf batch.
+    //    (Manifest + Header(pk(2)) + LeafCounter(pk(2)), 0 TreeManifest reads) + leaf batch.
     backend.reset_operation_counts();
     let warm = idx_a
         .search(tree_req())

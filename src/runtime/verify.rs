@@ -11,7 +11,7 @@
 //!   `(Record, Location, LeafEntry)` membership, non-Tree-Key field projection
 //!   equality, and `VectorRecord -> TreeKey <-> RecordLocation.tree_id`
 //!   agreement across `RecordGroup` and `Partition`. `TreeManifest` (`0x03`)
-//!   and `TreeReverse` (`0x04/[tree_id]/0`) bijection, tree topology, exact
+//!   and `TreeReverse` (`0x04 / [tree_id]`) bijection, tree topology, exact
 //!   counts, `ChildEntry` digests, `ChildDelta` windows, and `KeyAllocator`
 //!   high-water marks are audited in the same ordered pass. Under
 //!   [`VerifyMode::SingleSnapshot`], one backend read transaction pins the whole
@@ -120,19 +120,25 @@ pub(crate) async fn verify_tree<B: Backend>(
 
     let mut cx = Context::new(manifest, &options);
     let (key_high_water, tree_manifest) =
-        read_tree_metadata(&mut cx, &mut reader, tree_key).await?;
-    if !cx.truncated()
-        && let Some(tree_manifest) = tree_manifest
-    {
-        scan_tree(
-            &mut cx,
-            context,
-            &mut reader,
-            tree_key,
-            key_high_water,
-            tree_manifest,
-        )
-        .await?;
+        read_tree_metadata(&mut cx, reader.raw_mut()?, tree_key).await?;
+    if !cx.truncated() {
+        let audit_target = match tree_manifest {
+            Some(tm) => Some((tm.tree_id(), Some(tm))),
+            None if manifest.is_zero_tree_key() => Some((TreeId::INITIAL, None)),
+            None => None,
+        };
+        if let Some((tree_id, tree_manifest)) = audit_target {
+            scan_tree(
+                &mut cx,
+                context,
+                &mut reader,
+                tree_key,
+                tree_id,
+                key_high_water,
+                tree_manifest,
+            )
+            .await?;
+        }
     }
     let report = cx.finish();
     metrics::verify_report(&report);
@@ -154,30 +160,54 @@ pub(crate) async fn verify_partition<B: Backend>(
     let mut raw = txn.into_raw();
 
     let mut cx = Context::new(manifest, &options);
-    let (high_water, tree_manifest) =
-        read_partition_tree_metadata(&mut cx, &mut raw, tree_key).await?;
-    if !cx.truncated()
-        && let Some(tree_manifest) = tree_manifest
-    {
-        let tree_id = tree_manifest.tree_id();
-        if high_water.is_some_and(|hw| tree_id.get() > hw) {
-            cx.issue(VerifyIssueKind::CountMismatch, Some(tree_key), None, None);
-        }
-        let counter_bytes =
-            read_partition_reverse_and_counter(&mut cx, &mut raw, tree_key, tree_id, partition)
-                .await?;
-        if !cx.truncated() {
-            audit_partition(
+    let (high_water, tree_manifest) = read_tree_metadata(&mut cx, &mut raw, tree_key).await?;
+    if !cx.truncated() {
+        let audit_target = match tree_manifest {
+            Some(tm) => {
+                if let Some(hw) = high_water {
+                    if tm.tree_id().get() > hw {
+                        cx.issue(VerifyIssueKind::CountMismatch, Some(tree_key), None, None);
+                    }
+                    if tm.root().get() > hw {
+                        cx.issue(
+                            VerifyIssueKind::CountMismatch,
+                            Some(tree_key),
+                            Some(tm.root()),
+                            None,
+                        );
+                    }
+                }
+                Some((tm.tree_id(), Some(tm.root())))
+            }
+            None if manifest.is_zero_tree_key() => Some((TreeId::INITIAL, None)),
+            None => None,
+        };
+        if !cx.truncated()
+            && let Some((tree_id, manifest_root)) = audit_target
+        {
+            let counter_bytes = read_partition_reverse_and_counter(
                 &mut cx,
-                context,
                 &mut raw,
                 tree_key,
                 tree_id,
                 partition,
-                high_water,
-                counter_bytes,
+                manifest_root.is_some(),
             )
             .await?;
+            if !cx.truncated() {
+                audit_partition(
+                    &mut cx,
+                    context,
+                    &mut raw,
+                    tree_key,
+                    tree_id,
+                    manifest_root,
+                    partition,
+                    high_water,
+                    counter_bytes,
+                )
+                .await?;
+            }
         }
     }
     let report = cx.finish();
@@ -209,12 +239,14 @@ impl<'b, 'm, B: Backend> SnapshotReader<'b, 'm, B> {
         })
     }
 
-    async fn batch_get(&mut self, keys: Vec<Bytes>) -> Result<Vec<Option<Bytes>>> {
-        let raw = self
-            .raw
+    fn raw_mut(&mut self) -> Result<&mut B::ReadTxn<'b>> {
+        self.raw
             .as_mut()
-            .ok_or_else(|| Error::new(ErrorKind::Backend))?;
-        raw.batch_get(keys).await
+            .ok_or_else(|| Error::new(ErrorKind::Backend))
+    }
+
+    async fn batch_get(&mut self, keys: Vec<Bytes>) -> Result<Vec<Option<Bytes>>> {
+        self.raw_mut()?.batch_get(keys).await
     }
 
     async fn scan(&mut self, range: &KeyRange, limits: ScanLimits) -> Result<ScanPage> {
@@ -321,6 +353,23 @@ impl<'m> Context<'m> {
         partition: Option<PartitionKey>,
         record_id: Option<Bytes>,
     ) {
+        self.issue_with_hash(
+            kind,
+            tree_key.map(tree_key_hash).unwrap_or([0; 32]),
+            partition,
+            record_id,
+        );
+    }
+
+    /// Appends one redacted issue using a precomputed `tree_key_hash`, stopping
+    /// the audit at the issue limit.
+    pub(super) fn issue_with_hash(
+        &mut self,
+        kind: VerifyIssueKind,
+        tree_key_hash: [u8; 32],
+        partition: Option<PartitionKey>,
+        record_id: Option<Bytes>,
+    ) {
         if self.truncated {
             return;
         }
@@ -333,7 +382,7 @@ impl<'m> Context<'m> {
         self.issues.push(VerifyIssue {
             kind,
             logical_index_id: self.index(),
-            tree_key_hash: tree_key.map(tree_key_hash).unwrap_or([0; 32]),
+            tree_key_hash,
             partition_key: partition.unwrap_or(PartitionKey::INITIAL_ROOT),
             record_id,
         });
@@ -529,34 +578,8 @@ async fn check_allocators<B: Backend>(
 }
 
 /// Reads the index-wide `KeyAllocator` and one tree's `TreeManifest` in a
-/// single batched snapshot read for [`verify_tree`].
-async fn read_tree_metadata<B: Backend>(
-    cx: &mut Context<'_>,
-    reader: &mut SnapshotReader<'_, '_, B>,
-    tree_key: &TreeKey,
-) -> Result<(Option<u64>, Option<crate::storage::values::TreeManifest>)> {
-    cx.charge_object();
-    if cx.truncated() {
-        return Ok((None, None));
-    }
-    let values = reader
-        .batch_get(vec![
-            Bytes::from(keys::key_allocator_key(cx.index())),
-            Bytes::from(keys::tree_manifest_key(cx.index(), tree_key)),
-        ])
-        .await?;
-    let mut values = values.into_iter();
-    let (Some(alloc_bytes), Some(tm_bytes)) = (values.next(), values.next()) else {
-        return Err(Error::new(ErrorKind::Backend));
-    };
-    let high_water = decode_key_allocator(cx, alloc_bytes, true);
-    let tree_manifest = decode_tree_manifest_option(cx, tree_key, tm_bytes);
-    Ok((high_water, tree_manifest))
-}
-
-/// Reads the index-wide `KeyAllocator` and one tree's `TreeManifest` in a
-/// single batched snapshot read for [`verify_partition`].
-async fn read_partition_tree_metadata<T: ReadOps>(
+/// single batched snapshot read for [`verify_tree`] and [`verify_partition`].
+async fn read_tree_metadata<T: ReadOps>(
     cx: &mut Context<'_>,
     raw: &mut T,
     tree_key: &TreeKey,
@@ -588,6 +611,7 @@ async fn read_partition_reverse_and_counter<T: ReadOps>(
     tree_key: &TreeKey,
     tree_id: TreeId,
     partition: PartitionKey,
+    manifest_present: bool,
 ) -> Result<Option<Bytes>> {
     let values = raw
         .batch_get(vec![
@@ -614,6 +638,9 @@ async fn read_partition_reverse_and_counter<T: ReadOps>(
                         if !matches {
                             cx.issue(VerifyIssueKind::Membership, Some(tree_key), None, None);
                         }
+                        if !manifest_present {
+                            cx.issue(VerifyIssueKind::Reachability, Some(tree_key), None, None);
+                        }
                     }
                     Ok(_) | Err(_) => {
                         cx.issue(VerifyIssueKind::InvalidEncoding, Some(tree_key), None, None);
@@ -622,7 +649,9 @@ async fn read_partition_reverse_and_counter<T: ReadOps>(
             }
         }
         None => {
-            cx.issue(VerifyIssueKind::Reachability, Some(tree_key), None, None);
+            if manifest_present {
+                cx.issue(VerifyIssueKind::Reachability, Some(tree_key), None, None);
+            }
         }
     }
     Ok(counter_bytes)
@@ -695,25 +724,61 @@ async fn scan_index<B: Backend>(
     Ok(())
 }
 
-/// Scans one tree's `Partition` (starting with `TreeReverse`) and `LeafCounter`
-/// key ranges in merged order, validating reverse binding, topology, counts,
-/// digests, and deltas.
+/// Point-reads `TreeReverse(tree_id)` (`0x04`) and scans one tree's `Partition`
+/// (`0x05`) and `LeafCounter` (`0x02`) key ranges in merged order, validating
+/// reverse binding, topology, counts, digests, and deltas.
 async fn scan_tree<B: Backend>(
     cx: &mut Context<'_>,
     context: &OperationContext<B>,
     reader: &mut SnapshotReader<'_, '_, B>,
     tree_key: &TreeKey,
+    tree_id: TreeId,
     key_high_water: Option<u64>,
-    tree_manifest: crate::storage::values::TreeManifest,
+    tree_manifest: Option<crate::storage::values::TreeManifest>,
 ) -> Result<()> {
-    let tree_id = tree_manifest.tree_id();
     let mut ledgers = Ledgers {
         records: None,
-        topology: TopologyLedger::new(key_high_water, Some(tree_key.clone())),
+        topology: TopologyLedger::new(key_high_water, Some(tree_key)),
     };
-    ledgers
-        .topology
-        .note_tree_manifest(cx, tree_key, tree_manifest);
+    if let Some(tree_manifest) = tree_manifest {
+        ledgers
+            .topology
+            .note_tree_manifest(cx, tree_key, tree_manifest);
+    }
+    if cx.truncated() {
+        return Ok(());
+    }
+    // `TreeReverse` lives in dedicated family `0x04` (outside `tree_partition_range`
+    // in `0x05`), so read and validate it before scanning the tree's partitions.
+    let reverse_values = reader
+        .batch_get(vec![Bytes::from(keys::tree_reverse_key(
+            cx.index(),
+            tree_id,
+        ))])
+        .await?;
+    let Some(reverse_bytes) = reverse_values.into_iter().next() else {
+        return Err(Error::new(ErrorKind::Backend));
+    };
+    if let Some(bytes) = reverse_bytes {
+        cx.charge_object();
+        if !cx.truncated() {
+            let key = LogicalKey::TreeReverse {
+                index: cx.index(),
+                tree_id,
+            };
+            match cx.codec.decode(&key, bytes) {
+                Ok(PersistentValue::TreeReverse(reverse)) => {
+                    cx.count(&PersistentValue::TreeReverse(reverse.clone()));
+                    ledgers
+                        .topology
+                        .absorb_tree_reverse(cx, tree_id, reverse.tree_key());
+                }
+                Ok(_) | Err(_) => {
+                    cx.issue(VerifyIssueKind::InvalidEncoding, Some(tree_key), None, None);
+                }
+            }
+        }
+    }
     let counter_range = keys::tree_leaf_counter_range(cx.index(), tree_id);
     let part_range = keys::tree_partition_range(cx.index(), tree_id);
     let mut counters = CounterCursor::new(&counter_range);
@@ -757,7 +822,7 @@ async fn scan_tree<B: Backend>(
 /// `VectorRecord` + `RecordLocation` + full RaBitQ agreement in one snapshot.
 #[expect(
     clippy::too_many_arguments,
-    reason = "single-partition audit carries validated tree context and pre-fetched counter"
+    reason = "single-partition audit carries validated tree context, manifest root, and pre-fetched counter"
 )]
 async fn audit_partition<B: Backend, T: ReadOps>(
     cx: &mut Context<'_>,
@@ -765,10 +830,12 @@ async fn audit_partition<B: Backend, T: ReadOps>(
     raw: &mut T,
     tree_key: &TreeKey,
     tree_id: TreeId,
+    manifest_root: Option<PartitionKey>,
     partition: PartitionKey,
     high_water: Option<u64>,
     counter_bytes: Option<Bytes>,
 ) -> Result<()> {
+    let tk_hash = tree_key_hash(tree_key);
     let mut facts = PartitionFacts::new(partition);
     cx.charge_memory(facts.charged());
     if cx.truncated() {
@@ -854,7 +921,7 @@ async fn audit_partition<B: Backend, T: ReadOps>(
                     facts.absorb_leaf_center(center.into_center());
                 }
                 (LogicalKey::LeafEntry { id, .. }, PersistentValue::LeafEntry(_)) => {
-                    facts.absorb_leaf_entry(cx, Some(tree_key), id);
+                    facts.absorb_leaf_entry(cx, tk_hash, id);
                     let entry_bytes = size_of::<(Bytes, Bytes)>() as u64
                         + id.len() as u64
                         + item.value().len() as u64;
@@ -866,7 +933,7 @@ async fn audit_partition<B: Backend, T: ReadOps>(
                     leaf_entries.push((id.clone(), item.value().clone()));
                 }
                 (LogicalKey::ChildEntry { child, .. }, PersistentValue::ChildEntry(_)) => {
-                    let _ = facts.absorb_child_entry(cx, Some(tree_key), *child, item.value());
+                    let _ = facts.absorb_child_entry(cx, tk_hash, *child, item.value());
                 }
                 (LogicalKey::ChildDelta { epoch, .. }, PersistentValue::ChildDelta(_)) => {
                     facts.absorb_child_delta(*epoch);
@@ -895,11 +962,27 @@ async fn audit_partition<B: Backend, T: ReadOps>(
         return Ok(());
     }
     if !saw_any_key {
+        if manifest_root == Some(partition) {
+            cx.issue(
+                VerifyIssueKind::Reachability,
+                Some(tree_key),
+                Some(partition),
+                None,
+            );
+        }
         cx.release_memory(facts.charged());
         cx.release_memory(leaf_entries_charged);
         return Ok(());
     }
 
+    if manifest_root.is_none() {
+        cx.issue(
+            VerifyIssueKind::Reachability,
+            Some(tree_key),
+            Some(partition),
+            None,
+        );
+    }
     if high_water.is_some_and(|hw| partition.get() > hw) {
         cx.issue(
             VerifyIssueKind::CountMismatch,
@@ -908,7 +991,19 @@ async fn audit_partition<B: Backend, T: ReadOps>(
             None,
         );
     }
-    let (_summary, leaf_center) = facts.finish_and_validate(cx, Some(tree_key));
+    let (summary, leaf_center) = facts.finish_and_validate(cx, tk_hash);
+    if let Some(root) = manifest_root
+        && summary
+            .is_root()
+            .is_some_and(|flag| flag != (partition == root))
+    {
+        cx.issue(
+            VerifyIssueKind::Membership,
+            Some(tree_key),
+            Some(partition),
+            None,
+        );
+    }
     if !cx.truncated() && !leaf_entries.is_empty() {
         verify_leaf_entries(
             cx,
@@ -1227,16 +1322,13 @@ fn process_item(
     let value = match cx.codec.decode(&key, item.value().clone()) {
         Ok(value) => value,
         Err(_) => {
-            let tree_key = key
+            let hash = key
                 .tree_key()
-                .or_else(|| key.tree_id().and_then(|tid| topology.tree_key_for(tid)));
+                .map(tree_key_hash)
+                .or_else(|| key.tree_id().map(|tid| topology.tree_key_hash_for(tid)))
+                .unwrap_or([0; 32]);
             let (partition, record_id) = key_context(&key);
-            cx.issue(
-                VerifyIssueKind::InvalidEncoding,
-                tree_key,
-                partition,
-                record_id,
-            );
+            cx.issue_with_hash(VerifyIssueKind::InvalidEncoding, hash, partition, record_id);
             return;
         }
     };
@@ -1282,7 +1374,7 @@ fn process_item(
             topology.note_tree_manifest(cx, tree_key, tree_manifest);
         }
         (LogicalKey::TreeReverse { tree_id, .. }, PersistentValue::TreeReverse(reverse)) => {
-            topology.absorb_tree_reverse(cx, records, *tree_id, reverse.into_tree_key());
+            topology.absorb_tree_reverse(cx, *tree_id, reverse.tree_key());
         }
         (
             LogicalKey::Header {
@@ -1363,16 +1455,13 @@ fn process_item(
         | (LogicalKey::IndexIdAllocator, _)
         | (LogicalKey::IndexNameDirectory(_), _) => {}
         _ => {
-            let tree_key = key
+            let hash = key
                 .tree_key()
-                .or_else(|| key.tree_id().and_then(|tid| topology.tree_key_for(tid)));
+                .map(tree_key_hash)
+                .or_else(|| key.tree_id().map(|tid| topology.tree_key_hash_for(tid)))
+                .unwrap_or([0; 32]);
             let (partition, record_id) = key_context(&key);
-            cx.issue(
-                VerifyIssueKind::InvalidEncoding,
-                tree_key,
-                partition,
-                record_id,
-            );
+            cx.issue_with_hash(VerifyIssueKind::InvalidEncoding, hash, partition, record_id);
         }
     }
 }

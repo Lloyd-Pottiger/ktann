@@ -456,16 +456,15 @@ async fn reserve_split_keys<B: Backend>(
         Operation::SplitFixup,
         |txn| {
             writes::boxed_step(async move {
-                tree_manifest::reserve_keys(txn, needed)
-                    .await
-                    .map(writes::StepControl::Commit)
+                let reservation = tree_manifest::reserve_keys(txn, needed).await?;
+                if reservation.count() != u64::from(needed) {
+                    return Err(Error::new(ErrorKind::IdExhausted));
+                }
+                Ok(writes::StepControl::Commit(reservation))
             })
         },
     )
     .await?;
-    if reservation.count() != u64::from(needed) {
-        return Err(Error::new(ErrorKind::IdExhausted));
-    }
     let first = reservation.next_partition();
     if is_root {
         let left =

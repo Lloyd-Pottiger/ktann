@@ -68,6 +68,12 @@ impl PartitionKey {
     /// identifies the current root.
     pub(crate) const INITIAL_ROOT: Self = Self(NonZeroU64::MIN);
 
+    /// Creates a nonzero Partition Key from a validated [`NonZeroU64`].
+    #[must_use]
+    pub(crate) const fn from_non_zero(value: NonZeroU64) -> Self {
+        Self(value)
+    }
+
     /// Creates a nonzero Partition Key.
     pub fn new(value: u64) -> Result<Self> {
         NonZeroU64::new(value)
@@ -97,6 +103,12 @@ impl TreeId {
     /// The deterministic Tree ID (`TreeId(1)`) used by the sole tree of a
     /// zero-Tree-Key Logical Index.
     pub(crate) const INITIAL: Self = Self(NonZeroU64::MIN);
+
+    /// Creates a nonzero Tree ID from a validated [`NonZeroU64`].
+    #[must_use]
+    pub(crate) const fn from_non_zero(value: NonZeroU64) -> Self {
+        Self(value)
+    }
 
     /// Creates a nonzero Tree ID.
     pub fn new(value: u64) -> Result<Self> {

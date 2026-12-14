@@ -24,10 +24,9 @@ Foreground writes execute along a single atomic pipeline across
    RTT 1 (`open_validated_write_with_prefetch`): for every distinct routed Tree
    Key with a warm `RootHintCache` entry (or zero-Tree-Key default
    `(TreeId(1), PartitionKey(1))`), its hinted root `[Header, LeafCounter]`
-   view; for cold keyed Tree Keys, their `TreeManifest` keys (plus
-   `KeyAllocator` when the Runtime's `KeyPool` has no cached chunk for the
-   index); plus `Insert` `VectorRecord` keys and `Upsert`/`Delete`
-   `[VectorRecord, RecordLocation]` keys up to one read chunk. The persisted
+   view; for cold keyed Tree Keys, their `TreeManifest` keys; plus `Insert`
+   `VectorRecord` keys and `Upsert`/`Delete` `[VectorRecord, RecordLocation]`
+   keys up to one read chunk. The persisted
    `Active` `IndexManifest` is always validated via `memcmp` and
    update-protected first before seeding the remaining prefetched keys into
    `WriteLogicalTxn`'s read cache (unprotected until the checked paths below
@@ -50,15 +49,20 @@ Foreground writes execute along a single atomic pipeline across
    on a cold miss (keyed tree not yet cached) or hint miss (missing header or
    demoted former root with `parent_hint != None`), descent reads `TreeManifest`
    to discover the authoritative `(TreeId, root)` and updates the hint cache
-   only after commit. Batches spanning multiple Tree Keys coalesce all initial
-   root-view / `TreeManifest` reads into one plain `batch_get` (and protect
-   missing `TreeManifest`s from the transaction-local read cache when creating
-   multiple new trees):
+   immediately (for existing trees) or strictly after commit (for lazily created
+   trees). Batches spanning multiple Tree Keys coalesce all initial root-view /
+   `TreeManifest` reads (and discovered roots' `[Header, LeafCounter]` views)
+   into bounded chunked plain `batch_get`s:
    - Missing Tree Keys lazily create the `TreeManifest`, immutable
-     `TreeReverse`, and initial empty level-1 root (`tree_manifest::create_tree`),
-     allocating a never-reused `TreeId` from the Runtime's pooled `KeyPool` on
-     keyed indexes (or fixed `TreeId(1)` on zero-Tree-Key indexes); concurrent
-     racers retry on unique insertion conflict.
+     `TreeReverse`, and initial empty level-1 root
+     (`tree_manifest::create_tree_with_reserved_id`), allocating a never-reused
+     `TreeId` from the Runtime's pooled `KeyPool` on keyed indexes (or fixed
+     `TreeId(1)` on zero-Tree-Key indexes). On a cold or exhausted `KeyPool`,
+     the foreground attempt rolls back cleanly without writing `KeyAllocator`,
+     refills `KeyPool` once under the per-index async refill mutex (so
+     concurrent writers share one `65,536`-ID chunk advance), and retries;
+     concurrent racers on the same new `TreeKey` retry on unique insertion
+     conflict.
    - Internal bodies load via `visit_internal_bodies` and unified
      `scan_bodies_lockstep` ([ADR 0023](../adr/0023-committed-internal-routing-cache.md)),
      reusing epoch-validated `Arc<InternalBody>` cache entries during

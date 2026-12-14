@@ -1,10 +1,12 @@
 //! Atomic Tree Manifest creation and index-wide `TreeId` / `PartitionKey` allocation.
 //!
 //! Creation installs one `TreeManifest` (`0x03 / [tree_key] -> (tree_id, root)`),
-//! its immutable `TreeReverse` binding (`0x04 / [tree_id] / [0u64] -> tree_key`),
+//! its immutable `TreeReverse` binding (`0x04 / [tree_id] -> tree_key`),
 //! and the initial level-1 leaf root (`PartitionKey::INITIAL_ROOT`) in one atomic
 //! transaction. Update-protected reservations advance the index-wide `KeyAllocator`
-//! (`0x06`) high-water mark shared by never-reused `TreeId`s and `PartitionKey`s.
+//! (`0x07`) high-water mark shared by never-reused `TreeId`s and `PartitionKey`s.
+
+use std::num::NonZeroU64;
 
 use crate::api::{Error, ErrorKind, LogicalIndexId, PartitionKey, Result, TreeId};
 use crate::search::rabitq::LeafCenter;
@@ -18,8 +20,9 @@ use crate::storage::backend::WriteTxn;
 use crate::storage::keys::{LogicalKey, TreeKey};
 use crate::storage::topology;
 use crate::storage::values::{
-    KeyAllocator, LeafCenterValue, PartitionHeader, PartitionTransition, PersistentValue,
-    TreeManifest, TreeReverse, expect_key_allocator, expect_tree_manifest, expect_tree_reverse,
+    IndexManifest, KeyAllocator, LeafCenterValue, PartitionHeader, PartitionTransition,
+    PersistentValue, TreeManifest, TreeReverse, expect_key_allocator, expect_tree_manifest,
+    expect_tree_reverse,
 };
 
 /// The outcome of lazily creating one Tree Key's tree.
@@ -42,45 +45,45 @@ pub enum TreeCreation {
 /// gaps.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct KeyReservation {
-    next: u64,
-    last: u64,
+    next: NonZeroU64,
+    last: NonZeroU64,
 }
 
 impl KeyReservation {
     /// Returns the first reserved integer ID (`>= 2`).
     #[must_use]
     pub const fn next_raw(self) -> u64 {
-        self.next
+        self.next.get()
     }
 
     /// Returns the last reserved integer ID, inclusive.
     #[must_use]
     pub const fn last_raw(self) -> u64 {
-        self.last
+        self.last.get()
     }
 
     /// Returns the first reserved ID as a [`PartitionKey`].
     #[must_use]
-    pub fn next_partition(self) -> PartitionKey {
-        PartitionKey::new(self.next).expect("KeyReservation starts at >= 2")
+    pub const fn next_partition(self) -> PartitionKey {
+        PartitionKey::from_non_zero(self.next)
     }
 
     /// Returns the last reserved ID as a [`PartitionKey`], inclusive.
     #[must_use]
-    pub fn last_partition(self) -> PartitionKey {
-        PartitionKey::new(self.last).expect("KeyReservation starts at >= 2")
+    pub const fn last_partition(self) -> PartitionKey {
+        PartitionKey::from_non_zero(self.last)
     }
 
     /// Returns the first reserved ID as a [`TreeId`].
     #[must_use]
-    pub fn next_tree_id(self) -> TreeId {
-        TreeId::new(self.next).expect("KeyReservation starts at >= 2")
+    pub const fn next_tree_id(self) -> TreeId {
+        TreeId::from_non_zero(self.next)
     }
 
     /// Returns the number of reserved IDs.
     #[must_use]
     pub const fn count(self) -> u64 {
-        self.last - self.next + 1
+        self.last.get() - self.next.get() + 1
     }
 }
 
@@ -118,21 +121,32 @@ pub(crate) async fn read_tree_key_by_id<R: LogicalReader>(
         .ok_or_else(|| Error::new(ErrorKind::Corruption))
 }
 
-/// Reads the authoritative root Partition Key for `tree_id`, validating
+/// Reads the authoritative root Partition Key for `tree_id`.
+///
+/// Zero-Tree-Key indexes short-circuit directly to the empty `TreeManifest`
+/// without an extra `TreeReverse` round trip; keyed indexes validate
 /// `TreeReverse(tree_id) <-> TreeManifest(tree_key)` agreement fail-closed.
 pub(crate) async fn read_root_by_id<R: LogicalReader>(
     reader: &mut R,
-    index: LogicalIndexId,
+    manifest: &IndexManifest,
     tree_id: TreeId,
 ) -> Result<PartitionKey> {
-    let tree_key = read_tree_key_by_id(reader, index, tree_id).await?;
-    let manifest = read_tree_manifest_with(reader, index, &tree_key)
-        .await?
-        .ok_or_else(|| Error::new(ErrorKind::Corruption))?;
-    if manifest.tree_id() != tree_id {
+    if !manifest.allows_tree_id(tree_id) {
         return Err(Error::new(ErrorKind::Corruption));
     }
-    Ok(manifest.root())
+    let index = manifest.logical_index_id();
+    let tree_key = if manifest.is_zero_tree_key() {
+        TreeKey::encode(&[], &[])?
+    } else {
+        read_tree_key_by_id(reader, index, tree_id).await?
+    };
+    let tree_manifest = read_tree_manifest_with(reader, index, &tree_key)
+        .await?
+        .ok_or_else(|| Error::new(ErrorKind::Corruption))?;
+    if tree_manifest.tree_id() != tree_id {
+        return Err(Error::new(ErrorKind::Corruption));
+    }
+    Ok(tree_manifest.root())
 }
 
 /// Reads one Tree Manifest from the transaction snapshot.
@@ -147,7 +161,7 @@ pub async fn read_tree_manifest<T: ReadOps>(
 
 /// Lazily creates the tree for one Tree Key, reserving a `TreeId` inline from
 /// `KeyAllocator` when the index declares Tree Key fields (or using
-/// [`TreeId::INITIAL`] on zero-Tree-Key indexes).
+/// `TreeId(1)` on zero-Tree-Key indexes).
 #[cfg(any(test, feature = "test-support"))]
 pub async fn create_tree<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
@@ -177,10 +191,12 @@ pub(crate) async fn create_tree_with_reserved_id<T: WriteTxn>(
     if center.len() != manifest.config().dimension() {
         return Err(Error::invalid_argument());
     }
-    let zero_tree_key = manifest.config().tree_key_fields().is_empty();
-    if zero_tree_key && reserved_tree_id.is_some_and(|tid| tid != TreeId::INITIAL) {
+    if let Some(tid) = reserved_tree_id
+        && !manifest.allows_tree_id(tid)
+    {
         return Err(Error::invalid_argument());
     }
+    let zero_tree_key = manifest.is_zero_tree_key();
     let center = LeafCenter::quantize(center)?;
     let index = manifest.logical_index_id();
     let root = PartitionKey::INITIAL_ROOT;
@@ -229,15 +245,16 @@ pub(crate) async fn create_tree_with_reserved_id<T: WriteTxn>(
 }
 
 /// Reserves the next `count` index-local IDs (`TreeId` / `PartitionKey`) from
-/// the index-wide `KeyAllocator` (`0x06`).
+/// the index-wide `KeyAllocator` (`0x07`).
 ///
 /// The update-protected high-water mark read serializes reservations across
 /// the Logical Index: the returned range starts strictly after the previously
 /// persisted high-water mark (at least `2`, above `TreeId::INITIAL` and
 /// `PartitionKey::INITIAL_ROOT`), so ranges are stable, monotonic, disjoint,
-/// and never reused. Near exhaustion the final nonzero suffix may be shorter
-/// than `count`; once no legal ID remains the reservation fails with
-/// [`ErrorKind::IdExhausted`].
+/// and never reused. A missing `KeyAllocator` fails closed with
+/// [`ErrorKind::Corruption`] rather than resetting the counter over live IDs.
+/// Near exhaustion the final nonzero suffix may be shorter than `count`; once
+/// no legal ID remains the reservation fails with [`ErrorKind::IdExhausted`].
 pub async fn reserve_keys<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
     count: u32,
@@ -246,18 +263,17 @@ pub async fn reserve_keys<T: WriteTxn>(
         return Err(Error::invalid_argument());
     }
     let key = LogicalKey::KeyAllocator(txn.require_manifest()?.logical_index_id());
-    let high_water = match expect_key_allocator(txn.get_for_update(key.clone()).await?)? {
-        Some(allocator) => allocator.high_water(),
-        // Standalone test fixtures that create trees directly without going
-        // through `create_index` start at `1` (`INITIAL_ROOT` / `TreeId::INITIAL`).
-        None => KeyAllocator::INITIAL.high_water(),
-    };
+    let high_water = expect_key_allocator(txn.get_for_update(key.clone()).await?)?
+        .ok_or_else(|| Error::new(ErrorKind::Corruption))?
+        .high_water();
     if high_water == u64::MAX {
         return Err(Error::new(ErrorKind::IdExhausted));
     }
-    let next = high_water + 1;
-    let last = high_water.saturating_add(u64::from(count));
-    let allocator = KeyAllocator::new(last).map_err(|_| Error::new(ErrorKind::Corruption))?;
+    let next_raw = high_water + 1;
+    let last_raw = high_water.saturating_add(u64::from(count));
+    let next = NonZeroU64::new(next_raw).ok_or_else(|| Error::new(ErrorKind::Corruption))?;
+    let last = NonZeroU64::new(last_raw).ok_or_else(|| Error::new(ErrorKind::Corruption))?;
+    let allocator = KeyAllocator::new(last_raw).map_err(|_| Error::new(ErrorKind::Corruption))?;
     txn.put(key, PersistentValue::KeyAllocator(allocator))
         .await?;
     Ok(KeyReservation { next, last })

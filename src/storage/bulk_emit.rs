@@ -63,12 +63,14 @@ fn encode_kv(
     Ok((Bytes::from(k), Bytes::from(v)))
 }
 
-/// Validates that one validated source record's `Record` and optional `OpaquePayload`
-/// serving KVs fit `hard_limits`, failing fast during Scatter before emission.
+/// Validates that one validated source record's `Record`, optional `OpaquePayload`,
+/// `TreeManifest`, and `TreeReverse` serving KVs fit `hard_limits`, failing fast
+/// during Scatter before any Wave 0 partition emission.
 pub(crate) fn validate_record_limits(
     manifest: &IndexManifest,
     hard_limits: HardLimits,
     record: &Record,
+    tree_key: &TreeKey,
 ) -> Result<()> {
     let index_id = manifest.logical_index_id();
     let id = record.id();
@@ -86,6 +88,13 @@ pub(crate) fn validate_record_limits(
     check_limit(rec_val_len, keys::record_key)?;
     if let Some(payload) = record.payload() {
         check_limit(payload.len().saturating_add(5), keys::payload_key)?;
+    }
+    if keys::tree_manifest_key_len(tree_key) > hard_limits.max_key_bytes
+        || TreeManifest::ENCODED_LEN > hard_limits.max_value_bytes
+        || keys::TREE_REVERSE_KEY_LEN > hard_limits.max_key_bytes
+        || TreeReverse::encoded_len(tree_key) > hard_limits.max_value_bytes
+    {
+        return Err(Error::new(ErrorKind::LimitExceeded));
     }
     Ok(())
 }
@@ -204,7 +213,7 @@ pub(crate) struct EncodedLeafBatch {
     pub edge_def_digest: ConservationDigest,
 }
 
-/// Streaming encoder for one Coarse Shard's Leaf Partitions in ascending `(tree_key, pk)` order.
+/// Streaming encoder for one Coarse Shard's Leaf Partitions in ascending `(tree_id, pk)` order.
 ///
 /// Separates `LeafCounter` family keys so they lead the emitted sorted batch ahead of all
 /// partition body keys (`Header < LeafCenter < LeafEntry`).

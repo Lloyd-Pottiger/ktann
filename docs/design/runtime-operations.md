@@ -76,7 +76,7 @@ healthy `Ready` and `ReceivingSplit` targets are not. Queue full, duplicate
 admission, or worker loss is observable without affecting correctness.
 
 Every actionable partition carries an advisory zero-value `MaintenanceHint` key
-(`0x07`, hash-sharded by a `u16` `xxh3_64(tree_id_be || pk_be)` bucket prefix):
+(`0x08`, hash-sharded by a `u16` `xxh3_64(tree_id_be || pk_be)` bucket prefix):
 topology transitions maintain hints atomically, and every leaf count change
 whose writer does not protect the counter also marks the leaf's hint
 ([Maintenance](maintenance.md#6-contention-and-recovery)). The hint set is
@@ -206,26 +206,29 @@ visited object, reported issue, and resident buffer byte charges
 `VerifyOptions` limits ([Public API](api.md#73-verification)):
 
 - **`Index::verify` (`O(1)`-RAM streaming full audit)**: scans the ordered
-  index keyspace (`RecordGroup` -> `TreeManifest` -> `Partition` subkeys
-  `TreeReverse`, `Header`, `LeafCenter`, `LeafEntry`, `ChildEntry`,
-  `ChildDelta`, merged with the separate `LeafCounter` family):
+  index keyspace (`RecordGroup` `0x01` -> `TreeManifest` `0x03` ->
+  `TreeReverse` `0x04` -> `Partition` `0x05` subkeys `Header`, `LeafCenter`,
+  `LeafEntry`, `ChildEntry`, `ChildDelta`, merged with the separate
+  `LeafCounter` family `0x02`):
   - canonical decodability of all keys and values (including `MaintenanceHint`
     bucket hash consistency, `parent_hint == 0` iff root, structural RaBitQ
     validation, and absent leftover `BuildState` keys on `Active` indexes);
   - `O(1)`-RAM adjacent `RecordGroup` (`0x01`) validation of exact
     `VectorRecord` + `RecordLocation` pairing and no orphan `OpaquePayload`;
   - `O(1)`-RAM cross-range conservation between `RecordGroup` (`0x01`) and
-    `LeafEntry` (`0x04`) via commutative 128-bit wrapping sums
+    `LeafEntry` (`0x05`) via commutative 128-bit wrapping sums
     (`membership_sum` over `(tree_id, leaf, record_id)`, `projection_sum` over
     `(tree_id, leaf, record_id, leaf_fields_fingerprint)`, and
     `tree_binding_sum` folding `(projected_tree_key, loc.tree_id)` on the record
-    side against `observed_leaf_entries * H(reverse_tree_key, tree_id)` at each
+    side against `observed_leaf_entries * H(manifest_tree_key, tree_id)` at each
     tree boundary) plus exact counts, proving 1-to-1 `(Record, Location,
     LeafEntry)` membership, exact non-Tree-Key field projection equality, and
     cross-tree `VectorRecord`/`RecordLocation` agreement without buffering
     per-record state;
-  - `TreeManifest <-> TreeReverse` bijection conservation (`O(1)`-RAM 128-bit
-    wrapping hash sum plus duplicate `TreeId` and orphan detection), root
+  - per-tree `TreeManifest` (`0x03`) <-> `TreeReverse` (`0x04`) bijection
+    verification (detecting duplicate `TreeId`s, mismatched `TreeReverse`
+    values, missing `TreeReverse`s, and orphan `TreeReverse`s independently
+    without global sum masking), root
     reachability (including zero-Tree-Key `TreeManifest` presence and
     `KeyAllocator` high-water mark covering both `TreeId`s and `PartitionKey`s,
     skipped on search startup per
@@ -238,10 +241,15 @@ visited object, reported issue, and resident buffer byte charges
     (`<= CHILD_DELTA_WINDOW`), and absence of `ChildDelta` keys on leaves.
 - **`Index::verify_tree`**: audits one Tree Key's `TreeManifest`,
   `TreeReverse`, `LeafCounter`s, partition bodies, topology, counts, digests,
-  and deltas without scanning unrelated trees or `RecordGroup`.
+  and deltas without scanning unrelated trees or `RecordGroup` (and on a
+  zero-Tree-Key index still audits `TreeId(1)` even if `TreeManifest` is
+  missing or corrupt).
 - **`Index::verify_partition`**: audits one partition in a single short
-  snapshot (`TreeManifest`, `TreeReverse`, Header, `LeafCounter`, `LeafCenter`,
-  counts, digests, and deltas) and, for a Leaf Partition, performs batched
+  snapshot (`TreeManifest`, `TreeReverse`, Header, root-flag agreement with
+  `TreeManifest.root`, `LeafCounter`, `LeafCenter`,
+  counts, digests, and deltas; on a zero-Tree-Key index still audits `TreeId(1)`
+  even if `TreeManifest` is missing or corrupt) and, for a Leaf Partition,
+  performs batched
   `batch_get` reads of every entry's `VectorRecord` and `RecordLocation` to
   prove bidirectional `RecordLocation == (tree_id, partition)` agreement, exact
   Tree Key and non-Tree-Key field projection equality, and **100% bit-exact

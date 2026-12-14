@@ -17,6 +17,7 @@
 
 use std::borrow::Cow;
 use std::cmp::Ordering;
+use std::collections::HashSet;
 use std::fmt;
 use std::num::NonZeroU8;
 use std::ops::Bound;
@@ -824,6 +825,11 @@ struct EnumeratedTrees<'s, 'f> {
     roots: Vec<PartitionKey>,
     #[cfg(test)]
     tree_keys: Vec<TreeKey>,
+    /// Tracks distinct `TreeId`s across all decoded `TreeManifest`s without
+    /// allocating a `HashSet` on single-tree searches; any duplicate `TreeId`
+    /// fails closed as `Corruption`.
+    first_tree_id: Option<TreeId>,
+    seen_tree_ids: Option<HashSet<TreeId>>,
     per_tree: Vec<Option<CompiledPredicate>>,
     budget: u32,
     remaining: u32,
@@ -862,6 +868,8 @@ impl<'s, 'f> EnumeratedTrees<'s, 'f> {
             roots: Vec::new(),
             #[cfg(test)]
             tree_keys: Vec::new(),
+            first_tree_id: None,
+            seen_tree_ids: None,
             per_tree: Vec::new(),
             budget,
             remaining: budget,
@@ -892,6 +900,26 @@ impl<'s, 'f> EnumeratedTrees<'s, 'f> {
         }
     }
 
+    fn record_tree_id(&mut self, tree_id: TreeId) -> Result<()> {
+        match self.first_tree_id {
+            None => {
+                self.first_tree_id = Some(tree_id);
+                Ok(())
+            }
+            Some(first) => {
+                let seen = self.seen_tree_ids.get_or_insert_with(|| {
+                    let mut set = HashSet::new();
+                    set.insert(first);
+                    set
+                });
+                if !seen.insert(tree_id) {
+                    return Err(Error::new(ErrorKind::Corruption));
+                }
+                Ok(())
+            }
+        }
+    }
+
     fn push_accepted(&mut self, _tree_key: &TreeKey, tree_id: TreeId, root: PartitionKey) {
         self.trees.push(tree_id);
         self.roots.push(root);
@@ -900,6 +928,7 @@ impl<'s, 'f> EnumeratedTrees<'s, 'f> {
     }
 
     fn accept(&mut self, tree_key: &TreeKey, tree_id: TreeId, root: PartitionKey) -> Result<()> {
+        self.record_tree_id(tree_id)?;
         match self.mode {
             EnumFilterMode::AcceptDirectly => {
                 self.push_accepted(tree_key, tree_id, root);
@@ -1953,10 +1982,24 @@ mod tests {
         values: &[Value],
     ) -> (Vec<u8>, Vec<u8>) {
         let tree_key = TreeKey::encode(types, values).expect("canonical key");
-        let key = keys::tree_manifest_key(manifest.logical_index_id(), &tree_key);
+        let tree_id = if types.is_empty() {
+            TreeId::INITIAL
+        } else {
+            let h = xxhash_rust::xxh3::xxh3_64(tree_key.as_bytes());
+            TreeId::new(h.max(2)).expect("non-zero tree id")
+        };
+        directory_item_with_id(manifest, &tree_key, tree_id)
+    }
+
+    fn directory_item_with_id(
+        manifest: &IndexManifest,
+        tree_key: &TreeKey,
+        tree_id: TreeId,
+    ) -> (Vec<u8>, Vec<u8>) {
+        let key = keys::tree_manifest_key(manifest.logical_index_id(), tree_key);
         let value = ValueCodec::for_index(manifest)
             .encode(&PersistentValue::TreeManifest(TreeManifest::new(
-                TreeId::INITIAL,
+                tree_id,
                 pk(1),
             )))
             .expect("encode");
@@ -2448,6 +2491,31 @@ mod tests {
         )
         .await
         .expect_err("malformed key");
+        assert_eq!(error.kind(), ErrorKind::Corruption);
+
+        // Two TreeManifests claiming the same TreeId fail closed as Corruption.
+        let tk_a = TreeKey::encode(&[DataType::I64], &[Value::I64(1)]).expect("tk a");
+        let tk_b = TreeKey::encode(&[DataType::I64], &[Value::I64(2)]).expect("tk b");
+        let dup_tid = TreeId::new(9).expect("tid");
+        let dup_data = vec![
+            directory_item_with_id(&manifest, &tk_a, dup_tid),
+            directory_item_with_id(&manifest, &tk_b, dup_tid),
+        ];
+        let mut txn = ReadLogicalTxn::for_index(MockReadTxn::new(dup_data), &manifest);
+        let error = enumerate_tree_keys(
+            &mut txn,
+            &manifest,
+            &plan,
+            &filter,
+            10,
+            ScanLimits {
+                item_limit: 1_024,
+                byte_limit: 1 << 20,
+            },
+            &|| Ok(()),
+        )
+        .await
+        .expect_err("duplicate tree_id across TreeManifests must fail closed");
         assert_eq!(error.kind(), ErrorKind::Corruption);
     }
 

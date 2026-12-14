@@ -115,6 +115,9 @@ pub struct TreeManifest {
 }
 
 impl TreeManifest {
+    /// Exact canonical framed byte length (`1` tag + `8` tree_id + `8` root).
+    pub(crate) const ENCODED_LEN: usize = 1 + 8 + 8;
+
     /// Creates a Tree Manifest binding `tree_id` to authoritative `root`.
     #[must_use]
     pub const fn new(tree_id: TreeId, root: PartitionKey) -> Self {
@@ -133,52 +136,41 @@ impl TreeManifest {
         self.root
     }
 
-    /// Returns this manifest with its authoritative root advanced to `root`,
-    /// preserving the immutable `tree_id`.
-    #[must_use]
-    pub const fn with_root(self, root: PartitionKey) -> Self {
-        Self {
-            tree_id: self.tree_id,
-            root,
-        }
-    }
-
-    /// Decodes a canonical framed `TreeManifest` value directly from raw KV bytes.
-    pub(crate) fn decode_raw(bytes: bytes::Bytes) -> Result<Self> {
-        let mut decoder = Decoder::framed(ValueKind::TreeManifest, bytes)?;
-        let manifest = decode_tree_manifest(&mut decoder)?;
-        decoder.finish()?;
-        Ok(manifest)
-    }
-
-    /// Decodes a canonical framed `TreeManifest` value and validates that a
-    /// zero-Tree-Key index carries `TreeId::INITIAL`.
+    /// Decodes a canonical framed `TreeManifest` value directly from raw KV
+    /// bytes and validates that a zero-Tree-Key index carries `TreeId::INITIAL`.
     pub(crate) fn decode_raw_for_index(
         manifest: &IndexManifest,
         bytes: bytes::Bytes,
     ) -> Result<Self> {
-        let tree_manifest = Self::decode_raw(bytes)?;
-        if manifest.config().tree_key_fields().is_empty()
-            && tree_manifest.tree_id != TreeId::INITIAL
-        {
+        let mut decoder = Decoder::framed(ValueKind::TreeManifest, bytes)?;
+        let tree_manifest = decode_tree_manifest(&mut decoder)?;
+        decoder.finish()?;
+        if !manifest.allows_tree_id(tree_manifest.tree_id) {
             return Err(corrupt());
         }
         Ok(tree_manifest)
     }
 }
 
-/// The immutable reverse binding stored at `0x04 / [tree_id] / [0u64]` mapping
-/// one tree's numeric `TreeId` back to its canonical `TreeKey`.
+/// The immutable reverse binding stored at `0x04 / [tree_id]` mapping one
+/// tree's numeric `TreeId` back to its canonical `TreeKey`.
 ///
-/// Sorts strictly before every partition (`pk >= 1`) of the tree so maintenance
-/// root splits, stale-parent discovery, and streaming verification resolve
-/// `TreeId -> TreeKey` without scanning `TreeManifest`.
+/// Sorts in its own index-scoped family directly after `TreeManifest` (`0x03`)
+/// and before `Partition` (`0x05`), so maintenance root splits, stale-parent
+/// discovery, and streaming verification resolve `TreeId -> TreeKey` without
+/// scanning `TreeManifest` or overloading `PartitionKey(0)`.
 #[derive(Clone, Eq, PartialEq)]
 pub struct TreeReverse {
     tree_key: TreeKey,
 }
 
 impl TreeReverse {
+    /// Exact canonical framed byte length (`1` tag + `4` length + `tree_key` bytes).
+    #[must_use]
+    pub(crate) fn encoded_len(tree_key: &TreeKey) -> usize {
+        1 + 4 + tree_key.as_bytes().len()
+    }
+
     /// Creates an immutable reverse mapping for `tree_key`.
     #[must_use]
     pub const fn new(tree_key: TreeKey) -> Self {
@@ -210,7 +202,7 @@ impl fmt::Debug for TreeReverse {
 /// The index-scoped monotonic allocator high-water mark shared by never-reused
 /// `TreeId`s and `PartitionKey`s.
 ///
-/// Persisted once per Logical Index at `0x01 / index_id / 0x06` (`u64 BE`,
+/// Persisted once per Logical Index at `0x01 / index_id / 0x07` (`u64 BE`,
 /// 9 bytes framed). Every allocated `TreeId` and `PartitionKey` is strictly
 /// `<= high_water` and never reused.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

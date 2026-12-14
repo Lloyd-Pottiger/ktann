@@ -18,7 +18,7 @@ Verification is layered to work within FoundationDB's ~5-second MVCC window and
 
 - **`Index::verify`**: bounded, read-only full-index audit using `O(1)`-RAM
   streaming `u128` multiset conservation across `RecordGroup` (`0x01`) and
-  `LeafEntry` (`0x04`) plus tree topology and `child_digest`/`ChildDelta`
+  `LeafEntry` (`0x05`) plus tree topology and `child_digest`/`ChildDelta`
   checks. Defaults to `VerifyMode::SingleSnapshot` (fail-closed on snapshot
   expiry with no cross-snapshot conclusion) and supports `VerifyMode::Quiescent`
   (proactive page-boundary snapshot renewal with Active Manifest re-validation

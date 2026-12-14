@@ -8,7 +8,8 @@ use ktann::api::{
 use ktann::storage::backend::Backend;
 use ktann::storage::keys::{LogicalKey, TreeKey};
 use ktann::storage::values::{
-    IndexIdAllocator, IndexLifecycle, IndexManifest, IndexNameEntry, PersistentValue, StoredHeader,
+    IndexIdAllocator, IndexLifecycle, IndexManifest, IndexNameEntry, KeyAllocator, PersistentValue,
+    StoredHeader,
 };
 use ktann::storage::{ReadLogicalTxn, WriteLogicalTxn, topology, tree_manifest};
 
@@ -206,6 +207,29 @@ pub async fn read_txn<'b, 'm, B: Backend>(
     ReadLogicalTxn::for_index(raw, manifest)
 }
 
+/// Seeds `KeyAllocator(1)` for standalone whitebox fixtures that bypass
+/// `Runtime::create_index`.
+pub async fn seed_key_allocator(backend: &MemoryBackend, manifest: &IndexManifest) {
+    let mut txn = write_txn(backend, manifest).await;
+    let key = LogicalKey::KeyAllocator(manifest.logical_index_id());
+    if txn
+        .get(key.clone())
+        .await
+        .expect("read allocator")
+        .is_none()
+    {
+        txn.put(
+            key,
+            PersistentValue::KeyAllocator(KeyAllocator::new(1).expect("initial allocator")),
+        )
+        .await
+        .expect("put allocator");
+        txn.commit().await.expect("commit allocator");
+    } else {
+        txn.rollback().await;
+    }
+}
+
 /// Installs the tree's Tree Manifest, Tree Reverse, and initial leaf root so
 /// fixtures can grow the root shape from a committed empty root, returning the
 /// allocated `TreeId`.
@@ -214,6 +238,7 @@ pub async fn create_committed_tree(
     manifest: &IndexManifest,
     key: &TreeKey,
 ) -> TreeId {
+    seed_key_allocator(backend, manifest).await;
     let mut txn = write_txn(backend, manifest).await;
     let creation =
         tree_manifest::create_tree(&mut txn, key, &vec![0.0; manifest.config().dimension()])
@@ -227,8 +252,9 @@ pub async fn create_committed_tree(
     }
 }
 
-/// Seeds the Index ID allocator, Index Name directory, and Manifest rows of
-/// one named index holding `config`, committing each in its own transaction.
+/// Seeds the Index ID allocator, Index Name directory, Manifest, and initial
+/// `KeyAllocator` rows of one named index holding `config`, committing each in
+/// its own transaction.
 pub async fn seed_named_index(
     backend: &MemoryBackend,
     name: &IndexName,
@@ -250,6 +276,10 @@ pub async fn seed_named_index(
         (
             LogicalKey::Manifest(logical_index_id),
             PersistentValue::IndexManifest(Box::new(manifest.clone())),
+        ),
+        (
+            LogicalKey::KeyAllocator(logical_index_id),
+            PersistentValue::KeyAllocator(KeyAllocator::new(1).expect("initial allocator")),
         ),
     ] {
         let raw = backend.begin_write().await.expect("begin write");

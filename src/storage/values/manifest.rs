@@ -13,7 +13,7 @@ use crate::api::{
 use crate::search::numeric::VectorKernel;
 
 use crate::storage::FORMAT_VERSION;
-use crate::storage::keys::{self, TreeKey};
+use crate::storage::keys;
 
 use super::wire::{Decoder, Encoder};
 use super::{ROTATION_SEED_BYTES, ValueKind, corrupt};
@@ -62,7 +62,6 @@ struct DerivedManifest {
     tree_key_ordinals: [Option<NonZeroU8>; MAX_FIELDS],
     expected_active_manifest_bytes: Bytes,
     manifest_key: Bytes,
-    zero_tree_manifest_key: Option<Bytes>,
     kernel: CachedKernel,
 }
 
@@ -124,15 +123,6 @@ impl IndexManifest {
         )?;
         let expected_active_manifest_bytes = Bytes::from(active_encoder.finish()?);
         let manifest_key = Bytes::from(keys::manifest_key(logical_index_id));
-        let zero_tree_manifest_key = if config.tree_key_fields().is_empty() {
-            let empty_tree_key = TreeKey::encode(&[], &[])?;
-            Some(Bytes::from(keys::tree_manifest_key(
-                logical_index_id,
-                &empty_tree_key,
-            )))
-        } else {
-            None
-        };
         let derived = Arc::new(DerivedManifest {
             leaf_fields,
             leaf_field_schemas,
@@ -140,7 +130,6 @@ impl IndexManifest {
             tree_key_ordinals,
             expected_active_manifest_bytes,
             manifest_key,
-            zero_tree_manifest_key,
             kernel: CachedKernel::default(),
         });
         Ok(Self {
@@ -267,10 +256,19 @@ impl IndexManifest {
         self.derived.manifest_key.clone()
     }
 
-    /// Returns the precomputed canonical `TreeManifest` key bytes for a
-    /// zero-Tree-Key index (`None` when the index declares Tree Key fields).
-    pub(crate) fn zero_tree_manifest_key(&self) -> Option<Bytes> {
-        self.derived.zero_tree_manifest_key.clone()
+    /// Reports whether this index declares no Tree Key fields (sole tree
+    /// fixed at `TreeId::INITIAL`).
+    #[must_use]
+    pub(crate) fn is_zero_tree_key(&self) -> bool {
+        self.config.tree_key_fields().is_empty()
+    }
+
+    /// Reports whether `tree_id` is legal for this index's Tree Key schema:
+    /// zero-Tree-Key indexes allow only `TreeId::INITIAL`; keyed indexes allow
+    /// any nonzero `TreeId`.
+    #[must_use]
+    pub(crate) fn allows_tree_id(&self, tree_id: crate::api::TreeId) -> bool {
+        !self.is_zero_tree_key() || tree_id == crate::api::TreeId::INITIAL
     }
 
     /// Returns Tree Key field types in their declared order.
@@ -518,7 +516,6 @@ mod tests {
         assert_eq!(active.expected_active_manifest_bytes(), encoded_active);
         assert_eq!(building.expected_active_manifest_bytes(), encoded_active);
         assert_eq!(active.manifest_key().as_ref(), keys::manifest_key(id));
-        assert_eq!(active.zero_tree_manifest_key(), None);
 
         let zero_tree = IndexManifest::new(
             IndexLifecycle::Active,
@@ -527,15 +524,9 @@ mod tests {
             seed,
         )
         .expect("zero-tree manifest");
-        let empty_tree = TreeKey::encode(&[], &[]).expect("empty tree key");
         assert_eq!(zero_tree.manifest_key().as_ref(), keys::manifest_key(id));
-        assert_eq!(
-            zero_tree
-                .zero_tree_manifest_key()
-                .expect("zero-tree manifest key")
-                .as_ref(),
-            keys::tree_manifest_key(id, &empty_tree)
-        );
+        assert!(zero_tree.is_zero_tree_key());
+        assert!(!active.is_zero_tree_key());
 
         let decoded = match ValueCodec::bootstrap()
             .decode(&LogicalKey::Manifest(id), Bytes::from(encoded_active))

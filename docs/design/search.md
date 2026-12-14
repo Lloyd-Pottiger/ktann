@@ -366,7 +366,7 @@ among the rank `M = min(max(16, k + ceil(k / 4)), 65_536)` nearest:
   `(tree_index, partition_key, cache_epoch)` provenance (`LeafRef`), never
   pinning leaf bodies or reading `RecordLocation`:
   1. Candidates batch-probe `PartitionCache::lookup_record_batch` by
-     `(index_id, tree_key, partition_key, record_id)` validated against the
+     `(index_id, tree_id, partition_key, record_id)` validated against the
      leaf's `cache_epoch`; hits score via `ExactQuery::distance_validated` over
      cached `Arc<[f32]>` with zero KV read. Every membership change, including
      a drain move or an in-place replacement, advances the leaf's epoch, so

@@ -12,7 +12,9 @@ use ktann::storage::values::{
 };
 
 use crate::support::MemoryBackend;
-use crate::support::builders::{id, manifest, pk, read_txn, tid, tree_key, write_txn};
+use crate::support::builders::{
+    id, manifest, pk, read_txn, seed_key_allocator, tid, tree_key, write_txn,
+};
 
 async fn create_tree_on(
     backend: &MemoryBackend,
@@ -69,6 +71,7 @@ async fn creation_installs_the_manifest_and_the_initial_leaf_root() {
     // Tree-Key-only schema: root partition persists Header and LeafCenter (2 keys).
     let backend = MemoryBackend::new();
     let manifest = manifest();
+    seed_key_allocator(&backend, &manifest).await;
     let key = tree_key(1);
 
     let mut txn = write_txn(&backend, &manifest).await;
@@ -175,6 +178,7 @@ async fn creation_installs_the_manifest_and_the_initial_leaf_root() {
         [8; 32],
     )
     .expect("valid manifest");
+    seed_key_allocator(&backend, &with_non_tk).await;
     let mut txn = write_txn(&backend, &with_non_tk).await;
     let TreeCreation::Created(non_tk_tid) = tree_manifest::create_tree(&mut txn, &key, &[0.0])
         .await
@@ -202,6 +206,7 @@ async fn creation_installs_the_manifest_and_the_initial_leaf_root() {
 async fn duplicate_creation_is_idempotent_and_changes_nothing() {
     let backend = MemoryBackend::new();
     let manifest = manifest();
+    seed_key_allocator(&backend, &manifest).await;
     let key = tree_key(1);
 
     let TreeCreation::Created(tree_id) = create_tree_on(&backend, &manifest, &key).await else {
@@ -234,6 +239,7 @@ async fn duplicate_creation_is_idempotent_and_changes_nothing() {
 async fn reservations_are_monotonic_disjoint_and_persistent() {
     let backend = MemoryBackend::new();
     let manifest = manifest();
+    seed_key_allocator(&backend, &manifest).await;
     let key = tree_key(1);
 
     // Creating a keyed tree reserves TreeId 2 from KeyAllocator.
@@ -255,6 +261,7 @@ async fn reservations_are_monotonic_disjoint_and_persistent() {
 async fn near_exhaustion_reserves_the_final_suffix_then_reports_exhaustion() {
     let backend = MemoryBackend::new();
     let manifest = manifest();
+    seed_key_allocator(&backend, &manifest).await;
     let key = tree_key(1);
 
     {
@@ -292,6 +299,7 @@ async fn near_exhaustion_reserves_the_final_suffix_then_reports_exhaustion() {
 async fn reservation_rejects_zero_counts_and_reads_absent_trees_as_none() {
     let backend = MemoryBackend::new();
     let manifest = manifest();
+    seed_key_allocator(&backend, &manifest).await;
     let key = tree_key(1);
 
     {
@@ -321,6 +329,7 @@ async fn reservation_rejects_zero_counts_and_reads_absent_trees_as_none() {
 async fn concurrent_creation_installs_exactly_one_tree() {
     let backend = MemoryBackend::new();
     let manifest = manifest();
+    seed_key_allocator(&backend, &manifest).await;
     let key = tree_key(1);
 
     let tasks = (0..8)
@@ -366,6 +375,7 @@ async fn concurrent_creation_installs_exactly_one_tree() {
 async fn concurrent_reservations_partition_the_keyspace() {
     let backend = MemoryBackend::new();
     let manifest = manifest();
+    seed_key_allocator(&backend, &manifest).await;
     let key = tree_key(1);
 
     {
@@ -424,6 +434,7 @@ async fn concurrent_reservations_partition_the_keyspace() {
 async fn corruption_fails_closed_on_directory_reads() {
     let backend = MemoryBackend::new();
     let manifest = manifest();
+    seed_key_allocator(&backend, &manifest).await;
     let key = tree_key(1);
 
     {
@@ -457,6 +468,7 @@ async fn corruption_fails_closed_on_directory_reads() {
 async fn a_wrong_value_kind_at_the_directory_key_is_corruption() {
     let backend = MemoryBackend::new();
     let manifest = manifest();
+    seed_key_allocator(&backend, &manifest).await;
     let key = tree_key(1);
 
     let mut txn = write_txn(&backend, &manifest).await;
@@ -666,4 +678,16 @@ async fn concurrent_tree_creation_and_faults_do_not_poison_caches() {
     assert_eq!(report.topology.trees, 4);
     assert_eq!(report.objects.vector_records, 8);
     runtime.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn missing_key_allocator_fails_closed_as_corruption() {
+    let backend = MemoryBackend::new();
+    let manifest = manifest();
+    let mut txn = write_txn(&backend, &manifest).await;
+    let err = tree_manifest::reserve_keys(&mut txn, 1)
+        .await
+        .expect_err("missing KeyAllocator must fail closed");
+    assert_eq!(err.kind(), ErrorKind::Corruption);
+    txn.rollback().await;
 }

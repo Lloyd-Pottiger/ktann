@@ -24,7 +24,7 @@ use crate::storage::values::{IndexManifest, source};
 
 use super::lock_mutex;
 use super::sharded::{
-    ScratchWriter, ShardLocation, ShardRows, decode_shard_locations, decode_shard_slice,
+    BucketLocations, ScratchWriter, ShardRows, decode_shard_locations, decode_shard_slice,
     decode_shard_upper, write_shard_locations, write_shard_rows, write_shard_upper,
 };
 use super::stage::ShardMap;
@@ -1046,7 +1046,7 @@ enum ShuffleBackend {
     InMemory {
         dim: usize,
         vec_shards: Vec<Mutex<ShardRows>>,
-        loc_buckets: Vec<Mutex<Vec<ShardLocation>>>,
+        loc_buckets: Vec<Mutex<BucketLocations>>,
         rec_buckets: Mutex<Vec<Vec<Record>>>,
         shard_upper: Mutex<HashMap<(u32, u32), ShardUpperEntries>>,
     },
@@ -1074,7 +1074,7 @@ impl ShuffleStore {
                     .map(|_| Mutex::new(ShardRows::new(dim)))
                     .collect(),
                 loc_buckets: (0..id_buckets as usize)
-                    .map(|_| Mutex::new(Vec::new()))
+                    .map(|_| Mutex::new(BucketLocations::default()))
                     .collect(),
                 rec_buckets: Mutex::new(Vec::new()),
                 shard_upper: Mutex::new(HashMap::new()),
@@ -1210,14 +1210,14 @@ impl ShuffleStore {
     /// Appends per-Record-ID-bucket final locations produced by one `EmitShard` unit.
     pub(crate) fn put_shard_locations(
         &self,
-        by_bucket: Vec<Vec<ShardLocation>>,
+        by_bucket: Vec<BucketLocations>,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<()> {
         match &self.backend {
             ShuffleBackend::InMemory { loc_buckets, .. } => {
                 for (b, list) in by_bucket.into_iter().enumerate() {
                     if !list.is_empty() {
-                        lock_mutex(loc_buckets.get(b).ok_or_else(corrupt)?).extend(list);
+                        lock_mutex(loc_buckets.get(b).ok_or_else(corrupt)?).merge(list)?;
                     }
                 }
                 Ok(())
@@ -1522,20 +1522,15 @@ impl RecordShuffleBatch {
         store: &ShuffleStore,
         bucket: u32,
         manifest: &IndexManifest,
-        out: &mut Vec<ShardLocation>,
+        out: &mut BucketLocations,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<()> {
         match (&self.0, &store.backend) {
             (RecordShuffleBatchKind::InMemory(_), ShuffleBackend::InMemory { loc_buckets, .. }) => {
-                let mut taken = std::mem::take(&mut *lock_mutex(
+                let taken = std::mem::take(&mut *lock_mutex(
                     loc_buckets.get(bucket as usize).ok_or_else(corrupt)?,
                 ));
-                if out.is_empty() {
-                    *out = taken;
-                } else {
-                    out.append(&mut taken);
-                }
-                Ok(())
+                out.merge(taken)
             }
             (RecordShuffleBatchKind::Spilled(_, loc), ShuffleBackend::Spilled { quota, .. }) => loc
                 .consume_frames(bucket, quota, check, |raw| {

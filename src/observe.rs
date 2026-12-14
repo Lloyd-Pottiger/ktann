@@ -1,8 +1,8 @@
 //! Metrics, tracing, and telemetry privacy.
 //!
 //! Emissions use the `metrics` and `tracing` facades. Labels come only from
-//! bounded enums. Traces contain Logical Index IDs, Partition Keys, stable
-//! Tree Key hashes, bounded labels, counts, and error kinds. Raw caller data
+//! bounded enums. Traces contain Logical Index IDs, Tree IDs, Partition Keys,
+//! bounded labels, counts, and error kinds. Raw caller data
 //! and adapter error sources are never recorded.
 //!
 //! Series use the `ktann.*` namespace. Durations are seconds, sizes are bytes,

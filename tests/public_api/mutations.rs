@@ -738,10 +738,10 @@ async fn batched_inserts_share_routing_and_apply_writes_once() {
     let counts = backend.operation_counts();
     // Because the fixture seeded the keyed tree directly into the backend,
     // RootHintCache starts cold for bucket 1: RTT 1 coalesces Manifest
-    // validation, TreeManifest(bucket=1), KeyAllocator, and Insert Record keys
-    // (zero standalone `get`). Grouped descent then reads the root view in
-    // RTT 2, scans the single root body, reads both Ready leaves in RTT 3
-    // (keeping all descent authority reads unprotected), and warms the target
+    // validation, TreeManifest(bucket=1), and Insert Record keys (zero
+    // standalone `get`). Grouped descent then reads the root view in RTT 2,
+    // scans the single root body, reads both Ready leaves in RTT 3 (keeping
+    // all descent authority reads unprotected), and warms the target
     // LeafCenters in one coalesced batch. All are independent of batch size.
     assert_eq!(counts.get, 0, "Manifest coalesced into RTT 1: {counts:?}");
     assert_eq!(
@@ -795,6 +795,29 @@ async fn batched_inserts_share_routing_and_apply_writes_once() {
                 .is_some()
         );
     }
+
+    // Follow-up batch with warm RootHintCache and PartitionCache skips root-view
+    // discovery and LeafCenter warming (`batch_get == 2`: RTT 1 Manifest+root+records,
+    // RTT 2 both leaf headers).
+    backend.reset_operation_counts();
+    let warm_outcomes = index
+        .batch_mutate(
+            (N as u8..(N as u8 + 4))
+                .map(|i| {
+                    let x = if i % 2 == 0 { 0.5 } else { 10.5 };
+                    Mutation::Insert(record_1d(&rid(i), x, 1))
+                })
+                .collect(),
+        )
+        .await
+        .expect("warm 2-level batch insert");
+    assert_eq!(warm_outcomes.len(), 4);
+    let warm_counts = backend.operation_counts();
+    assert_eq!(warm_counts.get, 0, "warm 2-level get: {warm_counts:?}");
+    assert_eq!(
+        warm_counts.batch_get, 2,
+        "warm 2-level batch_mutate must skip TreeManifest + LeafCenter RTTs: {warm_counts:?}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -831,8 +854,8 @@ async fn batched_routing_reads_authority_once_per_tree_level() {
     let counts = backend.operation_counts();
     // Because the fixture seeded the keyed tree directly into the backend,
     // RootHintCache starts cold for bucket 1: RTT 1 coalesces Manifest
-    // validation, TreeManifest(bucket=1), KeyAllocator, and Insert Record keys,
-    // followed by the root view, two authority waves, and one warm batch.
+    // validation, TreeManifest(bucket=1), and Insert Record keys, followed by
+    // the root view, two authority waves, and one warm batch.
     assert_eq!(counts.get, 0, "Manifest coalesced into RTT 1: {counts:?}");
     assert_eq!(
         counts.batch_get, 5,

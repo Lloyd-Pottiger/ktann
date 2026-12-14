@@ -1996,7 +1996,7 @@ async fn streaming_verify_catches_duplicate_leaf_entry_and_leftover_build_state(
     assert!(report.complete);
     assert_eq!(kinds(&report), vec![VerifyIssueKind::Membership]);
 
-    // Clean up duplicate and inject a leftover BuildState key (0x05).
+    // Clean up duplicate and inject a leftover BuildState key (0x06).
     raw_delete(
         &backend,
         keys::leaf_entry_key(index.logical_index_id(), tid, other_leaf, &rid(0)).expect("dup key"),
@@ -2255,7 +2255,165 @@ async fn tree_id_bijection_and_cross_tree_binding_invariants_are_verified() {
     )
     .await;
 
-    // 6. KeyAllocator regressed below committed TreeIds.
+    // 6. Compound corruption: delete TreeReverse(tid1), point TreeReverse(tid2)
+    //    at a wrong TreeKey, AND swap r0's TreeKey field simultaneously. Per-tree
+    //    bijection and TreeManifest-derived binding hashes must report ALL THREE
+    //    defects independently without masking.
+    raw_delete(&backend, keys::tree_reverse_key(index_id, tid1)).await;
+    typed_put(
+        &backend,
+        &manifest,
+        LogicalKey::TreeReverse {
+            index: index_id,
+            tree_id: tid2,
+        },
+        PersistentValue::TreeReverse(TreeReverse::new(tree_key(999))),
+    )
+    .await;
+    typed_put(
+        &backend,
+        &manifest,
+        LogicalKey::Record {
+            index: index_id,
+            id: rid(0),
+        },
+        PersistentValue::VectorRecord(VectorRecord::new(
+            vec![0.0_f32],
+            vec![Value::I64(2), Value::I64(0)],
+        )),
+    )
+    .await;
+    let compound = index
+        .verify(VerifyOptions::default())
+        .await
+        .expect("verify compound corruption");
+    assert!(compound.complete);
+    let compound_kinds = kinds(&compound);
+    assert!(
+        compound_kinds.contains(&VerifyIssueKind::Reachability)
+            && compound_kinds.contains(&VerifyIssueKind::Membership)
+            && compound_kinds.contains(&VerifyIssueKind::RecordProjectionMismatch),
+        "compound corruption must report Reachability, Membership, and RecordProjectionMismatch without masking, got {:?}",
+        compound.issues
+    );
+    // Restore clean state.
+    typed_put(
+        &backend,
+        &manifest,
+        LogicalKey::TreeReverse {
+            index: index_id,
+            tree_id: tid1,
+        },
+        PersistentValue::TreeReverse(TreeReverse::new(tk1.clone())),
+    )
+    .await;
+    typed_put(
+        &backend,
+        &manifest,
+        LogicalKey::TreeReverse {
+            index: index_id,
+            tree_id: tid2,
+        },
+        PersistentValue::TreeReverse(TreeReverse::new(tk2.clone())),
+    )
+    .await;
+    typed_put(
+        &backend,
+        &manifest,
+        LogicalKey::Record {
+            index: index_id,
+            id: rid(0),
+        },
+        PersistentValue::VectorRecord(VectorRecord::new(
+            vec![0.0_f32],
+            vec![Value::I64(1), Value::I64(0)],
+        )),
+    )
+    .await;
+
+    // 7. verify_partition catches root-flag disagreement with TreeManifest.root
+    //    and missing authoritative root partition.
+    let saved_root_header = {
+        let mut txn = ktann::storage::ReadLogicalTxn::for_index(
+            backend.begin_read().await.expect("read"),
+            &manifest,
+        );
+        txn.get(LogicalKey::Header {
+            index: index_id,
+            tree_id: tid1,
+            partition: pk(1),
+        })
+        .await
+        .expect("read root header")
+        .expect("root header present")
+    };
+    typed_put(
+        &backend,
+        &manifest,
+        LogicalKey::Header {
+            index: index_id,
+            tree_id: tid1,
+            partition: pk(1),
+        },
+        PersistentValue::PartitionHeader(ktann::storage::values::StoredHeader::from(
+            ktann::storage::values::PartitionHeader::new(
+                1,
+                0,
+                0,
+                Some(pk(99)),
+                ktann::storage::values::PartitionTransition::Ready,
+            )
+            .expect("header"),
+        )),
+    )
+    .await;
+    let bad_flag = index
+        .verify_partition(&[Value::I64(1)], pk(1), VerifyOptions::default())
+        .await
+        .expect("verify_partition bad root flag");
+    assert!(bad_flag.complete);
+    assert!(
+        kinds(&bad_flag).contains(&VerifyIssueKind::Membership),
+        "expected Membership when root Header has parent_hint != None, got {:?}",
+        bad_flag.issues
+    );
+    // Delete the entire root partition -> verify_partition must emit Reachability.
+    raw_delete(&backend, keys::header_key(index_id, tid1, pk(1))).await;
+    raw_delete(&backend, keys::leaf_counter_key(index_id, tid1, pk(1))).await;
+    raw_delete(&backend, keys::leaf_center_key(index_id, tid1, pk(1))).await;
+    raw_delete(
+        &backend,
+        keys::leaf_entry_key(index_id, tid1, pk(1), &rid(0)).unwrap(),
+    )
+    .await;
+    raw_delete(
+        &backend,
+        keys::leaf_entry_key(index_id, tid1, pk(1), &rid(1)).unwrap(),
+    )
+    .await;
+    let missing_root = index
+        .verify_partition(&[Value::I64(1)], pk(1), VerifyOptions::default())
+        .await
+        .expect("verify_partition missing root");
+    assert!(missing_root.complete);
+    assert!(
+        kinds(&missing_root).contains(&VerifyIssueKind::Reachability),
+        "expected Reachability when authoritative root partition is absent, got {:?}",
+        missing_root.issues
+    );
+    typed_put(
+        &backend,
+        &manifest,
+        LogicalKey::Header {
+            index: index_id,
+            tree_id: tid1,
+            partition: pk(1),
+        },
+        saved_root_header,
+    )
+    .await;
+
+    // 8. KeyAllocator regressed below committed TreeIds.
     typed_put(
         &backend,
         &manifest,
@@ -2272,6 +2430,50 @@ async fn tree_id_bijection_and_cross_tree_binding_invariants_are_verified() {
         kinds(&rep).contains(&VerifyIssueKind::CountMismatch),
         "expected CountMismatch when TreeId exceeds KeyAllocator high-water, got {:?}",
         rep.issues
+    );
+
+    runtime.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn zero_tree_key_missing_tree_manifest_is_caught_by_scoped_verify() {
+    let cfg = IndexConfig::new(1, Metric::L2).expect("zero-tk config");
+    let (backend, runtime, index) = setup(cfg).await;
+    index
+        .insert(Record::new(rid(0), vec![1.0_f32], vec![]).expect("record"))
+        .await
+        .expect("insert");
+    let index_id = index.logical_index_id();
+    let empty_tk = TreeKey::encode(&[], &[]).expect("empty tk");
+
+    // Deleting TreeManifest("") on a populated zero-Tree-Key index must be caught
+    // by verify(), verify_tree(&[]), AND verify_partition(&[], pk(1)).
+    raw_delete(&backend, keys::tree_manifest_key(index_id, &empty_tk)).await;
+
+    let full = index
+        .verify(VerifyOptions::default())
+        .await
+        .expect("full verify");
+    assert!(full.complete && kinds(&full).contains(&VerifyIssueKind::Reachability));
+
+    let scoped_tree = index
+        .verify_tree(&[], VerifyOptions::default())
+        .await
+        .expect("verify_tree zero-tk missing manifest");
+    assert!(
+        scoped_tree.complete && kinds(&scoped_tree).contains(&VerifyIssueKind::Reachability),
+        "verify_tree must still audit TreeId(1) when zero-TK TreeManifest is missing: {:?}",
+        scoped_tree.issues
+    );
+
+    let scoped_part = index
+        .verify_partition(&[], pk(1), VerifyOptions::default())
+        .await
+        .expect("verify_partition zero-tk missing manifest");
+    assert!(
+        scoped_part.complete && kinds(&scoped_part).contains(&VerifyIssueKind::Reachability),
+        "verify_partition must still audit TreeId(1) when zero-TK TreeManifest is missing: {:?}",
+        scoped_part.issues
     );
 
     runtime.shutdown().await.expect("shutdown");

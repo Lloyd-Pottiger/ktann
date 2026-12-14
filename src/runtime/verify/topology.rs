@@ -1,40 +1,33 @@
 //! Tree Manifest, reverse binding, topology, exact-count, and
 //! transition-reference checks.
 //!
-//! Partition bodies sort by `TreeId`, `PartitionKey`, then subkind —
-//! `TreeReverse` (`pk = 0`, sorting strictly before every partition), then for
-//! each `pk >= 1` Header, `LeafCenter` (leaves only), Leaf Entries, Child
-//! Entries, and `ChildDelta`s — with the separate `LeafCounter` family merged
-//! in ahead of each partition, so the ordered scan accumulates at most one
-//! partition and one tree at a time. Closing a partition checks its
-//! authoritative Header, Leaf Counter presence (`iff level == 1`), `LeafCenter`
-//! presence (`iff level == 1`), and exact entry count. Closing a tree checks
-//! `TreeReverse` presence, the index-wide `KeyAllocator` high-water mark, the
-//! unique incoming Child Entry of every non-root partition (unconditional
-//! Invariant 3), root agreement with `TreeManifest.root`, legal transition
-//! references, and root-down reachability. Finalization checks unclaimed
-//! `TreeManifest` entries and `O(1)`-RAM 128-bit bijection conservation
-//! between `TreeManifest` (`0x03`) and `TreeReverse` (`0x04/[tree_id]/0`).
+//! `TreeManifest` (`0x03`) sorts before `TreeReverse` (`0x04 / [tree_id]`),
+//! which sorts strictly before all `Partition` bodies (`0x05 / [tree_id] / [pk]`).
+//! Per-tree bijection between `TreeManifest` and `TreeReverse` is therefore
+//! verified directly in `0x04` against each tree's fixed-size `ManifestEntry`
+//! without global sum masking, and every `TreeWalk` inherits its authoritative
+//! `tree_key_hash` and `binding_hash` from `TreeManifest` even if `TreeReverse`
+//! is missing or corrupt. Partition bodies sort by `TreeId`, `PartitionKey`,
+//! then subkind — Header, `LeafCenter` (leaves only), Leaf Entries, Child
+//! Entries, and `ChildDelta`s — with the separate `LeafCounter` family (`0x02`)
+//! merged in ahead of each partition, so the ordered scan accumulates at most
+//! one partition and one tree at a time.
 
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 
 use bytes::Bytes;
-use xxhash_rust::xxh3::Xxh3;
 
 use crate::api::{PartitionKey, TreeId, VerifyIssueKind};
 use crate::search::rabitq::LeafCenter;
-use crate::storage::keys::TreeKey;
+use crate::storage::keys::{TreeKey, tree_key_hash};
 use crate::storage::values::{
     CHILD_DELTA_WINDOW, LeafCounter, PartitionTransition, StoredHeader, TreeManifest,
     child_entry_digest_from_raw,
 };
 
 use super::Context;
-use super::records::RecordLedger;
-
-/// Domain-separates the `(tree_key, tree_id)` directory bijection sum.
-const TREE_DIRECTORY_SUM_DOMAIN: u64 = 0x4b54_414e_4e01_b1a6;
+use super::records::{RecordLedger, tree_binding_hash};
 
 /// One decoded Leaf Entry with its key context.
 pub(super) struct LeafEntryItem<'a> {
@@ -103,14 +96,14 @@ impl PartitionFacts {
     pub(super) fn absorb_leaf_entry(
         &mut self,
         cx: &mut Context<'_>,
-        tree_key: Option<&TreeKey>,
+        tree_key_hash: [u8; 32],
         id: &Bytes,
     ) {
         self.leaf_entries = self.leaf_entries.saturating_add(1);
         if self.header.is_some_and(|header| header.level() != 1) {
-            cx.issue(
+            cx.issue_with_hash(
                 VerifyIssueKind::Membership,
-                tree_key,
+                tree_key_hash,
                 Some(self.partition),
                 Some(id.clone()),
             );
@@ -122,7 +115,7 @@ impl PartitionFacts {
     pub(super) fn absorb_child_entry(
         &mut self,
         cx: &mut Context<'_>,
-        tree_key: Option<&TreeKey>,
+        tree_key_hash: [u8; 32],
         child: PartitionKey,
         raw_value: &[u8],
     ) -> bool {
@@ -132,9 +125,9 @@ impl PartitionFacts {
             .wrapping_add(child_entry_digest_from_raw(child, raw_value));
         if self.header.is_some_and(|header| header.level() == 1) || child == self.partition {
             // A leaf holds a Child Entry, or a partition parents itself.
-            cx.issue(
+            cx.issue_with_hash(
                 VerifyIssueKind::Membership,
-                tree_key,
+                tree_key_hash,
                 Some(self.partition),
                 None,
             );
@@ -163,14 +156,14 @@ impl PartitionFacts {
     pub(super) fn finish_and_validate(
         self,
         cx: &mut Context<'_>,
-        tree_key: Option<&TreeKey>,
+        tree_key_hash: [u8; 32],
     ) -> (PartitionSummary, Option<LeafCenter>) {
         let partition = self.partition;
         // Every partition with any body keys must carry its authoritative Header.
         if self.header.is_none() {
-            cx.issue(
+            cx.issue_with_hash(
                 VerifyIssueKind::Reachability,
-                tree_key,
+                tree_key_hash,
                 Some(partition),
                 None,
             );
@@ -182,9 +175,9 @@ impl PartitionFacts {
             .and_then(|stored| match stored.with_counter(self.counter) {
                 Ok(header) => Some(header),
                 Err(_) => {
-                    cx.issue(
+                    cx.issue_with_hash(
                         VerifyIssueKind::Reachability,
-                        tree_key,
+                        tree_key_hash,
                         Some(partition),
                         None,
                     );
@@ -192,9 +185,9 @@ impl PartitionFacts {
                 }
             });
         if self.header.is_none() && self.counter.is_some() {
-            cx.issue(
+            cx.issue_with_hash(
                 VerifyIssueKind::Reachability,
-                tree_key,
+                tree_key_hash,
                 Some(partition),
                 None,
             );
@@ -202,27 +195,27 @@ impl PartitionFacts {
         if let Some(header) = header {
             cx.note_actionable_partition(header);
             if header.validate_for_partition(partition).is_err() {
-                cx.issue(
+                cx.issue_with_hash(
                     VerifyIssueKind::InvalidEncoding,
-                    tree_key,
+                    tree_key_hash,
                     Some(partition),
                     None,
                 );
             }
             // `LeafCenter` exists if and only if the partition is a leaf.
             if self.center.is_some() != (header.level() == 1) {
-                cx.issue(
+                cx.issue_with_hash(
                     VerifyIssueKind::Reachability,
-                    tree_key,
+                    tree_key_hash,
                     Some(partition),
                     None,
                 );
             }
             if header.level() == 1 {
                 if self.leaf_entries != u64::from(header.entry_count()) {
-                    cx.issue(
+                    cx.issue_with_hash(
                         VerifyIssueKind::CountMismatch,
-                        tree_key,
+                        tree_key_hash,
                         Some(partition),
                         None,
                     );
@@ -230,20 +223,30 @@ impl PartitionFacts {
 
                 if self.child_delta_count > 0 {
                     // Leaves never carry `ChildDelta` keys.
-                    cx.issue(VerifyIssueKind::Membership, tree_key, Some(partition), None);
+                    cx.issue_with_hash(
+                        VerifyIssueKind::Membership,
+                        tree_key_hash,
+                        Some(partition),
+                        None,
+                    );
                 }
             } else {
                 let expected = u64::from(header.entry_count());
                 if self.child_entries != expected {
-                    cx.issue(
+                    cx.issue_with_hash(
                         VerifyIssueKind::CountMismatch,
-                        tree_key,
+                        tree_key_hash,
                         Some(partition),
                         None,
                     );
                 }
                 if self.child_digest_sum.to_be_bytes() != header.child_digest() {
-                    cx.issue(VerifyIssueKind::Membership, tree_key, Some(partition), None);
+                    cx.issue_with_hash(
+                        VerifyIssueKind::Membership,
+                        tree_key_hash,
+                        Some(partition),
+                        None,
+                    );
                 }
                 let ce = header.cache_epoch();
                 let deltas_valid = if ce == 0 {
@@ -261,7 +264,12 @@ impl PartitionFacts {
                         && self.child_delta_last == Some(ce)
                 };
                 if !deltas_valid {
-                    cx.issue(VerifyIssueKind::Membership, tree_key, Some(partition), None);
+                    cx.issue_with_hash(
+                        VerifyIssueKind::Membership,
+                        tree_key_hash,
+                        Some(partition),
+                        None,
+                    );
                 }
             }
         }
@@ -287,15 +295,38 @@ pub(super) struct PartitionSummary {
     transition: Option<PartitionTransition>,
 }
 
+impl PartitionSummary {
+    /// Returns whether the partition's Header had `is_root() == true` (`None` if missing).
+    pub(super) const fn is_root(self) -> Option<bool> {
+        self.is_root
+    }
+}
+
+/// Fixed-size directory record collected for one `TreeManifest` in `0x03`,
+/// verified directly against `TreeReverse` in `0x04` and popped when that
+/// tree's `0x05` partitions begin.
+#[derive(Clone, Copy)]
+struct ManifestEntry {
+    root: PartitionKey,
+    tree_key_hash: [u8; 32],
+    binding_hash: u128,
+    saw_reverse: bool,
+}
+
 /// The accumulated topology of the tree currently being scanned.
 struct TreeWalk {
     tree_id: TreeId,
-    /// Decoded `TreeReverse` Tree Key, arriving at `pk = 0` before any
-    /// partition body of `tree_id`.
-    tree_key: Option<TreeKey>,
+    /// Redacted `TreeKey` hash inherited from `TreeManifest` (or the scoped
+    /// `verify_tree` key; `[0; 32]` for an orphan tree with no manifest).
+    tree_key_hash: [u8; 32],
+    /// Precomputed `tree_binding_hash(tree_key, tree_id)` from `TreeManifest`
+    /// (`None` only for an orphan tree with no `TreeManifest`).
+    binding_hash: Option<u128>,
     /// Root Partition Key claimed from `TreeManifest`, if a manifest named
     /// `tree_id`.
     manifest_root: Option<PartitionKey>,
+    /// Whether a `TreeReverse(tree_id)` row was observed in `0x04`.
+    saw_reverse: bool,
     high_water: Option<u64>,
     /// Valid `LeafEntry` rows observed in `tree_id` and folded into
     /// `RecordLedger`, used to fold the leaf-side `(tree_key, tree_id)` binding
@@ -312,48 +343,40 @@ struct TreeWalk {
 
 /// The ledger of Tree Manifests plus the one tree currently accumulating.
 pub(super) struct TopologyLedger {
-    /// Unclaimed `TreeManifest` roots keyed by `TreeId`; entries are inserted
-    /// while scanning `0x03` and removed as each `TreeId` begins in `0x04`.
-    trees: BTreeMap<TreeId, PartitionKey>,
+    /// Unclaimed `TreeManifest` entries keyed by `TreeId`; populated in `0x03`,
+    /// reverse-verified in `0x04`, and popped as each `TreeId` begins in `0x05`.
+    trees: BTreeMap<TreeId, ManifestEntry>,
     /// Index-wide `KeyAllocator` high-water mark read in the snapshot.
     high_water: Option<u64>,
-    /// Optional caller-supplied `TreeKey` for single-tree audits, used as
-    /// issue-hash fallback when `TreeReverse` is missing or undecodable.
-    scoped_tree_key: Option<TreeKey>,
-    manifest_count: u64,
-    reverse_count: u64,
-    manifest_dir_sum: u128,
-    reverse_dir_sum: u128,
-    duplicate_tree_id: bool,
+    /// Optional caller-supplied `TreeKey` hash for single-tree audits, used as
+    /// issue-hash fallback when no `TreeManifest` exists.
+    scoped_tree_key_hash: Option<[u8; 32]>,
     walk: Option<TreeWalk>,
 }
 
 impl TopologyLedger {
-    pub(super) fn new(high_water: Option<u64>, scoped_tree_key: Option<TreeKey>) -> Self {
+    pub(super) fn new(high_water: Option<u64>, scoped_tree_key: Option<&TreeKey>) -> Self {
         Self {
             trees: BTreeMap::new(),
             high_water,
-            scoped_tree_key,
-            manifest_count: 0,
-            reverse_count: 0,
-            manifest_dir_sum: 0,
-            reverse_dir_sum: 0,
-            duplicate_tree_id: false,
+            scoped_tree_key_hash: scoped_tree_key.map(tree_key_hash),
             walk: None,
         }
     }
 
-    /// Resolves the best known `TreeKey` for `tree_id` to populate redacted
-    /// issue hashes on decode errors.
-    pub(super) fn tree_key_for(&self, tree_id: TreeId) -> Option<&TreeKey> {
-        self.walk
-            .as_ref()
-            .filter(|walk| walk.tree_id == tree_id)
-            .and_then(|walk| walk.tree_key.as_ref())
-            .or(self.scoped_tree_key.as_ref())
+    /// Resolves the best known redacted `TreeKey` hash for `tree_id` to
+    /// populate issue hashes on decode errors across `0x04` and `0x05`.
+    pub(super) fn tree_key_hash_for(&self, tree_id: TreeId) -> [u8; 32] {
+        if let Some(walk) = self.walk.as_ref().filter(|walk| walk.tree_id == tree_id) {
+            return walk.tree_key_hash;
+        }
+        if let Some(entry) = self.trees.get(&tree_id) {
+            return entry.tree_key_hash;
+        }
+        self.scoped_tree_key_hash.unwrap_or([0; 32])
     }
 
-    /// Notes one decoded Tree Manifest directory entry.
+    /// Notes one decoded Tree Manifest directory entry (`0x03`).
     pub(super) fn note_tree_manifest(
         &mut self,
         cx: &mut Context<'_>,
@@ -361,20 +384,26 @@ impl TopologyLedger {
         manifest: TreeManifest,
     ) {
         let tree_id = manifest.tree_id();
-        if self.high_water.is_some_and(|hw| tree_id.get() > hw) {
-            cx.issue(VerifyIssueKind::CountMismatch, Some(tree_key), None, None);
+        let root = manifest.root();
+        if let Some(hw) = self.high_water {
+            if tree_id.get() > hw {
+                cx.issue(VerifyIssueKind::CountMismatch, Some(tree_key), None, None);
+            }
+            if root.get() > hw {
+                cx.issue(
+                    VerifyIssueKind::CountMismatch,
+                    Some(tree_key),
+                    Some(root),
+                    None,
+                );
+            }
         }
-        self.manifest_count = self.manifest_count.saturating_add(1);
-        self.manifest_dir_sum = self
-            .manifest_dir_sum
-            .wrapping_add(tree_dir_hash(tree_key.as_bytes(), tree_id));
         match self.trees.entry(tree_id) {
             Entry::Occupied(_) => {
-                self.duplicate_tree_id = true;
                 cx.issue(
                     VerifyIssueKind::Membership,
                     Some(tree_key),
-                    Some(manifest.root()),
+                    Some(root),
                     None,
                 );
             }
@@ -383,36 +412,36 @@ impl TopologyLedger {
                 if cx.truncated() {
                     return;
                 }
-                slot.insert(manifest.root());
+                slot.insert(ManifestEntry {
+                    root,
+                    tree_key_hash: tree_key_hash(tree_key),
+                    binding_hash: tree_binding_hash(tree_key.as_bytes(), tree_id),
+                    saw_reverse: false,
+                });
             }
         }
     }
 
-    /// Notes one decoded `TreeReverse` entry (`0x04 / [tree_id] / [0u64]`).
+    /// Notes one decoded `TreeReverse` entry (`0x04 / [tree_id]`), verifying
+    /// per-tree bijection immediately against `self.trees` before any `0x05`
+    /// partition keys arrive.
     pub(super) fn absorb_tree_reverse(
         &mut self,
         cx: &mut Context<'_>,
-        records: Option<&mut RecordLedger>,
         tree_id: TreeId,
-        tree_key: TreeKey,
+        tree_key: &TreeKey,
     ) {
-        self.ensure_tree(cx, records, tree_id);
-        if cx.truncated() {
+        if let Some(entry) = self.trees.get_mut(&tree_id) {
+            entry.saw_reverse = true;
+            if tree_binding_hash(tree_key.as_bytes(), tree_id) != entry.binding_hash {
+                cx.issue(VerifyIssueKind::Membership, Some(tree_key), None, None);
+            }
             return;
         }
-        self.reverse_count = self.reverse_count.saturating_add(1);
-        self.reverse_dir_sum = self
-            .reverse_dir_sum
-            .wrapping_add(tree_dir_hash(tree_key.as_bytes(), tree_id));
-        if let Some(walk) = self.walk.as_mut() {
-            let bytes = tree_key.as_bytes().len() as u64;
-            cx.charge_memory(bytes);
-            if cx.truncated() {
-                return;
-            }
-            walk.charged = walk.charged.saturating_add(bytes);
-            walk.tree_key = Some(tree_key);
+        if self.high_water.is_some_and(|hw| tree_id.get() > hw) {
+            cx.issue(VerifyIssueKind::CountMismatch, Some(tree_key), None, None);
         }
+        cx.issue(VerifyIssueKind::Reachability, Some(tree_key), None, None);
     }
 
     /// Notes one decoded partition Header.
@@ -473,14 +502,13 @@ impl TopologyLedger {
         if cx.truncated() {
             return;
         }
-        let fallback_tk = self.scoped_tree_key.as_ref();
         if let Some(walk) = self.walk.as_mut() {
-            let issue_tk = walk.tree_key.as_ref().or(fallback_tk);
+            let hash = walk.tree_key_hash;
             if let Some(facts) = walk.current.as_mut() {
-                facts.absorb_leaf_entry(cx, issue_tk, id);
+                facts.absorb_leaf_entry(cx, hash, id);
             }
             if let Some(records) = records
-                && records.observe_leaf_entry(cx, issue_tk, tree_id, partition, id, item.raw_value)
+                && records.observe_leaf_entry(cx, hash, tree_id, partition, id, item.raw_value)
             {
                 walk.observed_leaf_entries = walk.observed_leaf_entries.saturating_add(1);
             }
@@ -502,15 +530,14 @@ impl TopologyLedger {
         if cx.truncated() {
             return;
         }
-        let fallback_tk = self.scoped_tree_key.as_ref();
         let Some(walk) = self.walk.as_mut() else {
             return;
         };
-        let issue_tk = walk.tree_key.as_ref().or(fallback_tk);
+        let hash = walk.tree_key_hash;
         let Some(facts) = walk.current.as_mut() else {
             return;
         };
-        if !facts.absorb_child_entry(cx, issue_tk, child, raw_value) {
+        if !facts.absorb_child_entry(cx, hash, child, raw_value) {
             return;
         }
         cx.charge_memory(edge_bytes());
@@ -539,33 +566,30 @@ impl TopologyLedger {
         }
     }
 
-    /// Closes the open tree, reports every unclaimed Tree Manifest, and
-    /// verifies `TreeManifest <-> TreeReverse` bijection conservation.
+    /// Closes the open tree and reports every unclaimed `TreeManifest` (along
+    /// with any missing `TreeReverse` for those unclaimed manifests) using
+    /// each tree's exact redacted `tree_key_hash`.
     pub(super) fn finish(&mut self, cx: &mut Context<'_>, records: Option<&mut RecordLedger>) {
         self.close_walk(cx, records);
-        for (_tree_id, root) in std::mem::take(&mut self.trees) {
+        for (_tree_id, entry) in std::mem::take(&mut self.trees) {
             if cx.truncated() {
                 break;
             }
-            cx.issue(
+            cx.issue_with_hash(
                 VerifyIssueKind::Reachability,
-                self.scoped_tree_key.as_ref(),
-                Some(root),
+                entry.tree_key_hash,
+                Some(entry.root),
                 None,
             );
+            if !entry.saw_reverse {
+                cx.issue_with_hash(
+                    VerifyIssueKind::Reachability,
+                    entry.tree_key_hash,
+                    None,
+                    None,
+                );
+            }
             cx.release_memory(tree_manifest_entry_bytes());
-        }
-        if !cx.truncated()
-            && !self.duplicate_tree_id
-            && self.manifest_count == self.reverse_count
-            && self.manifest_dir_sum != self.reverse_dir_sum
-        {
-            cx.issue(
-                VerifyIssueKind::Membership,
-                self.scoped_tree_key.as_ref(),
-                None,
-                None,
-            );
         }
     }
 
@@ -585,12 +609,13 @@ impl TopologyLedger {
             return;
         }
         self.close_walk(cx, records);
-        let manifest_root = self.trees.remove(&tree_id);
-        if manifest_root.is_some() {
+        let entry = self.trees.remove(&tree_id);
+        if entry.is_some() {
             cx.release_memory(tree_manifest_entry_bytes());
         }
+        let fallback_hash = self.scoped_tree_key_hash.unwrap_or([0; 32]);
         let high_water = self.high_water;
-        self.walk = Some(TreeWalk::new(tree_id, manifest_root, high_water, cx));
+        self.walk = Some(TreeWalk::new(tree_id, entry, fallback_hash, high_water, cx));
     }
 
     /// Ensures the walk accumulates `partition` of `tree_id`, closing the
@@ -603,9 +628,8 @@ impl TopologyLedger {
         partition: PartitionKey,
     ) {
         self.ensure_tree(cx, records, tree_id);
-        let fallback_tk = self.scoped_tree_key.as_ref();
         if let Some(walk) = self.walk.as_mut() {
-            walk.open_partition(cx, partition, fallback_tk);
+            walk.open_partition(cx, partition);
         }
     }
 
@@ -616,7 +640,7 @@ impl TopologyLedger {
 
     fn close_walk(&mut self, cx: &mut Context<'_>, records: Option<&mut RecordLedger>) {
         if let Some(walk) = self.walk.take() {
-            walk.finish(cx, records, self.scoped_tree_key.as_ref());
+            walk.finish(cx, records);
         }
     }
 }
@@ -624,16 +648,28 @@ impl TopologyLedger {
 impl TreeWalk {
     fn new(
         tree_id: TreeId,
-        manifest_root: Option<PartitionKey>,
+        entry: Option<ManifestEntry>,
+        fallback_hash: [u8; 32],
         high_water: Option<u64>,
         cx: &mut Context<'_>,
     ) -> Self {
         let charged = size_of::<TreeWalk>() as u64;
         cx.charge_memory(charged);
+        let (tree_key_hash, binding_hash, manifest_root, saw_reverse) = match entry {
+            Some(entry) => (
+                entry.tree_key_hash,
+                Some(entry.binding_hash),
+                Some(entry.root),
+                entry.saw_reverse,
+            ),
+            None => (fallback_hash, None, None, false),
+        };
         Self {
             tree_id,
-            tree_key: None,
+            tree_key_hash,
+            binding_hash,
             manifest_root,
+            saw_reverse,
             high_water,
             observed_leaf_entries: 0,
             partitions: BTreeMap::new(),
@@ -645,12 +681,7 @@ impl TreeWalk {
 
     /// Ensures a facts accumulator exists for `partition`, closing the
     /// previous one at its key-order boundary.
-    fn open_partition(
-        &mut self,
-        cx: &mut Context<'_>,
-        partition: PartitionKey,
-        fallback_tk: Option<&TreeKey>,
-    ) {
+    fn open_partition(&mut self, cx: &mut Context<'_>, partition: PartitionKey) {
         if self
             .current
             .as_ref()
@@ -658,7 +689,7 @@ impl TreeWalk {
         {
             return;
         }
-        self.close_partition(cx, fallback_tk);
+        self.close_partition(cx);
         let facts = PartitionFacts::new(partition);
         cx.charge_memory(facts.charged);
         if cx.truncated() {
@@ -670,13 +701,12 @@ impl TreeWalk {
     /// Closes the open partition: checks its authoritative Header, `LeafCenter`
     /// rule, and exact entry count, then retains its summary for the tree-level
     /// checks.
-    fn close_partition(&mut self, cx: &mut Context<'_>, fallback_tk: Option<&TreeKey>) {
+    fn close_partition(&mut self, cx: &mut Context<'_>) {
         let Some(facts) = self.current.take() else {
             return;
         };
         let partition = facts.partition;
-        let issue_tk = self.tree_key.as_ref().or(fallback_tk);
-        let (summary, _center) = facts.finish_and_validate(cx, issue_tk);
+        let (summary, _center) = facts.finish_and_validate(cx, self.tree_key_hash);
         let charged = summary_bytes();
         cx.charge_memory(charged);
         if cx.truncated() {
@@ -689,21 +719,13 @@ impl TreeWalk {
     /// Closes the last partition, folds the tree's leaf-side record binding
     /// into `records`, charges the transient tree-check state, runs every
     /// tree-level check, and releases the walk's resident state.
-    fn finish(
-        mut self,
-        cx: &mut Context<'_>,
-        records: Option<&mut RecordLedger>,
-        fallback_tk: Option<&TreeKey>,
-    ) {
-        self.close_partition(cx, fallback_tk);
+    fn finish(mut self, cx: &mut Context<'_>, records: Option<&mut RecordLedger>) {
+        self.close_partition(cx);
         if !cx.truncated()
             && let Some(records) = records
+            && let Some(binding_hash) = self.binding_hash
         {
-            if let Some(tree_key) = self.tree_key.as_ref() {
-                records.note_tree_leaf_binding(tree_key, self.tree_id, self.observed_leaf_entries);
-            } else if self.observed_leaf_entries > 0 {
-                records.invalidate_tree_binding();
-            }
+            records.note_tree_leaf_binding_hash(binding_hash, self.observed_leaf_entries);
         }
         let transients = (self.partitions.len() as u64)
             .saturating_add(self.edges.len() as u64)
@@ -711,7 +733,7 @@ impl TreeWalk {
         cx.charge_memory(transients);
         self.charged = self.charged.saturating_add(transients);
         if !cx.truncated() {
-            self.check_tree(cx, fallback_tk);
+            self.check_tree(cx);
         }
         cx.release_memory(self.charged);
     }
@@ -719,51 +741,41 @@ impl TreeWalk {
     /// Runs the tree-level checks: `TreeReverse` presence, allocator
     /// high-water mark, root existence, unique incoming references, legal
     /// transition references, and root-down reachability.
-    fn check_tree(&self, cx: &mut Context<'_>, fallback_tk: Option<&TreeKey>) {
-        let issue_tk = self.tree_key.as_ref().or(fallback_tk);
-        if self.tree_key.is_none() {
-            cx.issue(
-                VerifyIssueKind::Reachability,
-                issue_tk,
-                self.manifest_root,
-                None,
-            );
-        }
+    fn check_tree(&self, cx: &mut Context<'_>) {
+        let hash = self.tree_key_hash;
         let Some(root) = self.manifest_root else {
             if self.high_water.is_some_and(|hw| self.tree_id.get() > hw) {
-                cx.issue(VerifyIssueKind::CountMismatch, issue_tk, None, None);
-            }
-            if self.partitions.is_empty() {
-                // An orphan `TreeReverse` with no Tree Manifest and no partitions.
-                cx.issue(VerifyIssueKind::Reachability, issue_tk, None, None);
-                return;
+                cx.issue_with_hash(VerifyIssueKind::CountMismatch, hash, None, None);
             }
             // Partitions of a tree with no Tree Manifest.
             for partition in self.partitions.keys() {
                 if cx.truncated() {
                     return;
                 }
-                cx.issue(
-                    VerifyIssueKind::Reachability,
-                    issue_tk,
-                    Some(*partition),
-                    None,
-                );
+                if self.high_water.is_some_and(|hw| partition.get() > hw) {
+                    cx.issue_with_hash(
+                        VerifyIssueKind::CountMismatch,
+                        hash,
+                        Some(*partition),
+                        None,
+                    );
+                }
+                cx.issue_with_hash(VerifyIssueKind::Reachability, hash, Some(*partition), None);
             }
             return;
         };
+        if !self.saw_reverse {
+            cx.issue_with_hash(VerifyIssueKind::Reachability, hash, Some(root), None);
+        }
         if let Some(high_water) = self.high_water {
-            if root.get() > high_water {
-                cx.issue(VerifyIssueKind::CountMismatch, issue_tk, Some(root), None);
-            }
             for partition in self.partitions.keys() {
                 if cx.truncated() {
                     return;
                 }
                 if partition.get() > high_water {
-                    cx.issue(
+                    cx.issue_with_hash(
                         VerifyIssueKind::CountMismatch,
-                        issue_tk,
+                        hash,
                         Some(*partition),
                         None,
                     );
@@ -771,7 +783,7 @@ impl TreeWalk {
             }
         }
         if !self.partitions.contains_key(&root) {
-            cx.issue(VerifyIssueKind::Reachability, issue_tk, Some(root), None);
+            cx.issue_with_hash(VerifyIssueKind::Reachability, hash, Some(root), None);
         }
 
         // Every edge: the target must exist, the parent must sit exactly one
@@ -784,7 +796,7 @@ impl TreeWalk {
             }
             children.entry(*parent).or_default().push(*child);
             if !self.partitions.contains_key(child) {
-                cx.issue(VerifyIssueKind::Reachability, issue_tk, Some(*parent), None);
+                cx.issue_with_hash(VerifyIssueKind::Reachability, hash, Some(*parent), None);
             }
             if let (Some(parent_summary), Some(child_summary)) =
                 (self.partitions.get(parent), self.partitions.get(child))
@@ -792,11 +804,11 @@ impl TreeWalk {
                     (parent_summary.level, child_summary.level)
                 && parent_level != child_level.saturating_add(1)
             {
-                cx.issue(VerifyIssueKind::Membership, issue_tk, Some(*parent), None);
+                cx.issue_with_hash(VerifyIssueKind::Membership, hash, Some(*parent), None);
             }
             match incoming.entry(*child) {
                 Entry::Occupied(_) => {
-                    cx.issue(VerifyIssueKind::Membership, issue_tk, Some(*child), None);
+                    cx.issue_with_hash(VerifyIssueKind::Membership, hash, Some(*child), None);
                 }
                 Entry::Vacant(slot) => {
                     slot.insert(*parent);
@@ -813,20 +825,10 @@ impl TreeWalk {
             }
             let is_root = *partition == root;
             if is_root == incoming.contains_key(partition) {
-                cx.issue(
-                    VerifyIssueKind::Membership,
-                    issue_tk,
-                    Some(*partition),
-                    None,
-                );
+                cx.issue_with_hash(VerifyIssueKind::Membership, hash, Some(*partition), None);
             }
             if summary.is_root.is_some_and(|flag| flag != is_root) {
-                cx.issue(
-                    VerifyIssueKind::Membership,
-                    issue_tk,
-                    Some(*partition),
-                    None,
-                );
+                cx.issue_with_hash(VerifyIssueKind::Membership, hash, Some(*partition), None);
             }
         }
 
@@ -844,9 +846,9 @@ impl TreeWalk {
                         .and_then(split_targets)
                         .is_some_and(|(left, right)| left == *partition || right == *partition);
                     if !names_back {
-                        cx.issue(
+                        cx.issue_with_hash(
                             VerifyIssueKind::Reachability,
-                            issue_tk,
+                            hash,
                             Some(*partition),
                             None,
                         );
@@ -858,17 +860,17 @@ impl TreeWalk {
                             return;
                         }
                         if self.high_water.is_some_and(|hw| target.get() > hw) {
-                            cx.issue(
+                            cx.issue_with_hash(
                                 VerifyIssueKind::CountMismatch,
-                                issue_tk,
+                                hash,
                                 Some(*partition),
                                 None,
                             );
                         }
                         if target == root {
-                            cx.issue(
+                            cx.issue_with_hash(
                                 VerifyIssueKind::Reachability,
-                                issue_tk,
+                                hash,
                                 Some(*partition),
                                 None,
                             );
@@ -882,9 +884,9 @@ impl TreeWalk {
                                         if source == *partition
                                 );
                                 if !names_back {
-                                    cx.issue(
+                                    cx.issue_with_hash(
                                         VerifyIssueKind::Reachability,
-                                        issue_tk,
+                                        hash,
                                         Some(*partition),
                                         None,
                                     );
@@ -893,18 +895,18 @@ impl TreeWalk {
                                     (target_summary.level, summary.level)
                                     && target_level != source_level
                                 {
-                                    cx.issue(
+                                    cx.issue_with_hash(
                                         VerifyIssueKind::Reachability,
-                                        issue_tk,
+                                        hash,
                                         Some(*partition),
                                         None,
                                     );
                                 }
                             }
                             None => {
-                                cx.issue(
+                                cx.issue_with_hash(
                                     VerifyIssueKind::Reachability,
-                                    issue_tk,
+                                    hash,
                                     Some(*partition),
                                     None,
                                 );
@@ -932,25 +934,10 @@ impl TreeWalk {
                 return;
             }
             if !visited.contains(partition) {
-                cx.issue(
-                    VerifyIssueKind::Reachability,
-                    issue_tk,
-                    Some(*partition),
-                    None,
-                );
+                cx.issue_with_hash(VerifyIssueKind::Reachability, hash, Some(*partition), None);
             }
         }
     }
-}
-
-/// Computes the 128-bit domain-separated digest for one `(tree_key, tree_id)`
-/// pair in the `TreeManifest <-> TreeReverse` bijection sum.
-fn tree_dir_hash(tree_key: &[u8], tree_id: TreeId) -> u128 {
-    let mut hasher = Xxh3::with_seed(TREE_DIRECTORY_SUM_DOMAIN);
-    hasher.update(&(tree_key.len() as u64).to_le_bytes());
-    hasher.update(tree_key);
-    hasher.update(&tree_id.get().to_be_bytes());
-    hasher.digest128()
 }
 
 /// The split targets named by one transition, when it is a split in flight.
@@ -963,7 +950,7 @@ fn split_targets(transition: PartitionTransition) -> Option<(PartitionKey, Parti
 
 /// The resident estimate of one unclaimed `TreeManifest` map entry.
 fn tree_manifest_entry_bytes() -> u64 {
-    2 * size_of::<(TreeId, PartitionKey)>() as u64
+    2 * size_of::<(TreeId, ManifestEntry)>() as u64
 }
 
 /// The resident estimate of one retained partition summary map entry.

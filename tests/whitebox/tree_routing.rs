@@ -21,7 +21,7 @@ use ktann::storage::{ReadLogicalTxn, WriteLogicalTxn, tree_manifest};
 use crate::support::MemoryBackend;
 use crate::support::builders::{
     complete_leaf_counters, create_committed_tree, id, manifest, pk, put_seed, read_txn,
-    tree_id_of, tree_key, write_txn,
+    seed_key_allocator, tree_id_of, tree_key, write_txn,
 };
 use crate::support::topology_probe::header_of;
 
@@ -155,6 +155,7 @@ async fn absent_tree_routes_to_none_for_reads() {
 async fn first_insert_creates_the_tree_and_routes_to_the_empty_root() {
     let backend = MemoryBackend::new();
     let manifest = manifest();
+    seed_key_allocator(&backend, &manifest).await;
     let key = tree_key(1);
 
     let route = {
@@ -215,6 +216,7 @@ async fn invalid_vectors_are_rejected_before_the_tree_is_created() {
 async fn concurrent_first_inserts_install_one_tree_and_reroute() {
     let backend = MemoryBackend::new();
     let manifest = manifest();
+    seed_key_allocator(&backend, &manifest).await;
     let key = tree_key(1);
 
     let mut first = write_txn(&backend, &manifest).await;
@@ -581,6 +583,7 @@ async fn a_concurrent_leaf_header_change_conflicts() {
 async fn a_missing_root_header_is_corruption() {
     let backend = MemoryBackend::new();
     let manifest = manifest();
+    seed_key_allocator(&backend, &manifest).await;
     let key = tree_key(1);
 
     {
@@ -729,6 +732,7 @@ async fn an_internal_partition_must_match_its_exact_header_count() {
 async fn a_merging_root_is_corruption() {
     let backend = MemoryBackend::new();
     let manifest = manifest();
+    seed_key_allocator(&backend, &manifest).await;
     let key = tree_key(1);
 
     {
@@ -1112,6 +1116,7 @@ async fn grouped_write_routing_rejects_nonfinite_child_centroids() {
 async fn allocation_exhaustion_is_stable_and_the_tree_stays_routable() {
     let backend = MemoryBackend::new();
     let manifest = manifest();
+    seed_key_allocator(&backend, &manifest).await;
     let key = tree_key(1);
 
     {
@@ -1342,10 +1347,11 @@ async fn multi_tree_batch_mutate_coalesces_root_and_tree_manifest_reads() {
         .await
         .expect("create");
 
-    // Cold-start batch creating 6 distinct trees: coalesces all 6 root views
-    // into 1 plain `batch_get`, all 6 absent Tree Manifests into 1 protected
-    // `batch_get`, and all Record/Location reads into 1 protected `batch_get`,
-    // with zero per-tree sequential `get` calls.
+    // Cold-start batch creating 6 distinct trees on an empty KeyPool:
+    // Attempt 1 discovers cold KeyPool and rolls back cleanly, one serialized
+    // KeyPool refill reserves 65,536 IDs (coalescing Manifest + KeyAllocator
+    // into 1 batch_get), and Attempt 2 commits all 6 trees in 1 batch_get RTT
+    // (0 standalone point reads total).
     let cold_batch: Vec<Mutation> = (0_i64..6)
         .map(|tenant| {
             Mutation::Insert(
@@ -1361,18 +1367,46 @@ async fn multi_tree_batch_mutate_coalesces_root_and_tree_manifest_reads() {
     backend.reset_operation_counts();
     index.batch_mutate(cold_batch).await.expect("cold batch");
     let cold_counts = backend.operation_counts();
-    // Manifest validation coalesces with all 6 absent Tree Manifests,
-    // KeyAllocator, and Insert Record keys in RTT 1 (zero standalone point
-    // reads); lazy tree creation protects the cached Tree Manifests locally and
-    // populates the new roots' Headers, LeafCounters, and LeafCenters in the
-    // transaction-local read cache so post-descent warming needs 0 extra RTTs.
     assert_eq!(
         cold_counts.get, 0,
-        "expected Manifest + Tree Manifests + KeyAllocator coalesced into batch_get, got {cold_counts:?}"
+        "expected all reads coalesced into batch_get, got {cold_counts:?}"
     );
     assert_eq!(
-        cold_counts.batch_get, 1,
-        "expected single coalesced Manifest+TreeManifest+KeyAllocator+record RTT, got {cold_counts:?}"
+        cold_counts.batch_get, 3,
+        "expected attempt-1 detect + 1 KeyPool refill + attempt-2 commit batch_gets, got {cold_counts:?}"
+    );
+
+    // Subsequent batch creating 6 MORE brand-new trees with a warm KeyPool
+    // commits in a single coalesced RTT with zero KeyAllocator reads/writes.
+    let more_new_batch: Vec<Mutation> = (6_i64..12)
+        .map(|tenant| {
+            Mutation::Insert(
+                Record::new(
+                    Bytes::from(format!("new-{tenant}")),
+                    vec![tenant as f32, 1.0],
+                    vec![Value::I64(tenant)],
+                )
+                .expect("record"),
+            )
+        })
+        .collect();
+    backend.reset_operation_counts();
+    index
+        .batch_mutate(more_new_batch)
+        .await
+        .expect("warm-pool new trees batch");
+    let warm_pool_new_counts = backend.operation_counts();
+    assert_eq!(
+        warm_pool_new_counts.get, 0,
+        "warm-pool new trees must issue 0 point reads: {warm_pool_new_counts:?}"
+    );
+    assert_eq!(
+        warm_pool_new_counts.batch_get, 1,
+        "warm-pool new trees must commit in 1 coalesced batch_get RTT: {warm_pool_new_counts:?}"
+    );
+    assert_eq!(
+        warm_pool_new_counts.begin_write, 1,
+        "warm-pool new trees must commit in 1 write transaction: {warm_pool_new_counts:?}"
     );
 
     // Steady-state batch across all 6 existing trees: RTT 1 coalesces Manifest,
@@ -1402,5 +1436,87 @@ async fn multi_tree_batch_mutate_coalesces_root_and_tree_manifest_reads() {
         "expected single coalesced Manifest+root+record RTT with cached LeafCenters, got {warm_counts:?}"
     );
 
+    // Cold RootHintCache batch across 6 EXISTING trees (from a fresh Runtime):
+    // RTT 1 coalesces Manifest + 6 TreeManifests + 6 Records, RTT 2 batch-warms
+    // all 6 discovered root `[Header, LeafCounter]` views, RTT 3 batch-warms
+    // all 6 uncached `LeafCenter`s — O(1) = 3 batch_gets instead of O(G) sequential RTTs.
+    let fresh_rt = Runtime::new(backend.clone(), RuntimeConfig::read_only()).expect("fresh rt");
+    let fresh_idx = fresh_rt.open_index("multi-tree").await.expect("open fresh");
+    let cold_existing_batch: Vec<Mutation> = (0_i64..6)
+        .map(|tenant| {
+            Mutation::Insert(
+                Record::new(
+                    Bytes::from(format!("cold-existing-{tenant}")),
+                    vec![tenant as f32, 3.0],
+                    vec![Value::I64(tenant)],
+                )
+                .expect("record"),
+            )
+        })
+        .collect();
+    backend.reset_operation_counts();
+    fresh_idx
+        .batch_mutate(cold_existing_batch)
+        .await
+        .expect("cold existing multi-tree batch");
+    let cold_existing_counts = backend.operation_counts();
+    assert_eq!(
+        cold_existing_counts.get, 0,
+        "cold existing multi-tree batch must issue 0 point reads: {cold_existing_counts:?}"
+    );
+    assert_eq!(
+        cold_existing_counts.batch_get, 3,
+        "cold existing multi-tree batch must batch-warm all discovered roots in O(1) RTTs: {cold_existing_counts:?}"
+    );
+
+    fresh_rt.shutdown().await.expect("shutdown fresh");
     runtime.shutdown().await.expect("shutdown");
+
+    // Multi-tree batch under tight `max_key_bytes` must attribute LimitExceeded
+    // to the oversized TreeKey's exact input position (not fail unattributed in route_all).
+    let tight_backend = MemoryBackend::with_test_config(crate::support::TestConfig::new(
+        ktann::storage::backend::HardLimits {
+            max_key_bytes: 80,
+            max_value_bytes: 65_536,
+        },
+        crate::support::TestConfig::default().admission_budget,
+    ));
+    let tight_rt =
+        Runtime::new(tight_backend.clone(), RuntimeConfig::read_only()).expect("tight rt");
+    let tight_cfg = IndexConfig::new(2, Metric::L2)
+        .expect("config")
+        .with_fields(vec![
+            FieldSchema::new("tenant", DataType::String).expect("field"),
+        ])
+        .expect("fields")
+        .with_tree_key_fields(vec![FieldId(0)])
+        .expect("tree key");
+    let tight_idx = tight_rt
+        .create_index("tight-multi-tree", tight_cfg)
+        .await
+        .expect("create tight");
+    let err = tight_idx
+        .batch_mutate(vec![
+            Mutation::Insert(
+                Record::new(
+                    Bytes::from_static(b"ok-0"),
+                    vec![0.0_f32, 0.0],
+                    vec![Value::String("short".to_owned())],
+                )
+                .expect("rec 0"),
+            ),
+            Mutation::Insert(
+                Record::new(
+                    Bytes::from_static(b"bad-1"),
+                    vec![1.0_f32, 0.0],
+                    vec![Value::String("x".repeat(90))],
+                )
+                .expect("rec 1"),
+            ),
+        ])
+        .await
+        .expect_err("oversized TreeManifest key must fail with LimitExceeded");
+    assert_eq!(err.kind(), ErrorKind::LimitExceeded);
+    assert_eq!(err.position(), Some(1));
+    tight_rt.shutdown().await.expect("shutdown tight");
 }

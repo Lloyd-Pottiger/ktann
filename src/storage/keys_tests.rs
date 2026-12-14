@@ -145,17 +145,17 @@ fn partition_family_golden_bytes() {
     let tree_id_bytes = b"\x00\x00\x00\x00\x00\x00\x01\x02";
     let partition = b"\x00\x00\x00\x00\x00\x00\x00\x01";
     let expected = |suffix: &[u8]| {
-        let mut key = b"\x01\x00\x00\x00\x00\x00\x00\x00\x01\x04".to_vec();
+        let mut key = b"\x01\x00\x00\x00\x00\x00\x00\x00\x01\x05".to_vec();
         key.extend_from_slice(tree_id_bytes);
         key.extend_from_slice(partition);
         key.extend_from_slice(suffix);
         key
     };
 
-    // TreeReverse lives at pk = 0 inside family 0x04, sorting strictly before pk >= 1.
+    // TreeReverse occupies its own family `0x04 / [tree_id]` (18 bytes),
+    // sorting strictly after TreeManifest (`0x03`) and before Partition (`0x05`).
     let mut expected_reverse = b"\x01\x00\x00\x00\x00\x00\x00\x00\x01\x04".to_vec();
     expected_reverse.extend_from_slice(tree_id_bytes);
-    expected_reverse.extend_from_slice(&0_u64.to_be_bytes());
     let reverse = tree_reverse_key(id(1), tree_id);
     assert_eq!(reverse, expected_reverse);
     assert_eq!(
@@ -166,9 +166,14 @@ fn partition_family_golden_bytes() {
         }
     );
     assert!(is_corrupt(&types, &[reverse.as_slice(), &[0x00]].concat()));
+    assert!(tree_manifest_key(id(1), &tree_key) < reverse);
     assert!(reverse < header_key(id(1), tree_id, pk(1)));
     let tree_range = tree_partition_range(id(1), tree_id);
-    assert!(tree_range.start() <= reverse.as_slice() && reverse.as_slice() < tree_range.end());
+    assert!(reverse.as_slice() < tree_range.start());
+    assert!(
+        tree_range.start() <= header_key(id(1), tree_id, pk(1)).as_slice()
+            && header_key(id(1), tree_id, pk(1)).as_slice() < tree_range.end()
+    );
 
     assert_eq!(header_key(id(1), tree_id, pk(1)), expected(&[0x00]));
     // Leaf Counters form their own dense family `0x02` outside partition bodies.
@@ -738,7 +743,7 @@ fn decode_rejects_unknown_discriminators() {
     // Unknown partition subkind (tree_id 1, pk 1, subkind 0xff).
     assert!(is_corrupt(
         &types,
-        b"\x01\x00\x00\x00\x00\x00\x00\x00\x01\x04\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x01\xff"
+        b"\x01\x00\x00\x00\x00\x00\x00\x00\x01\x05\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x01\xff"
     ));
 }
 
@@ -753,20 +758,24 @@ fn decode_rejects_zero_identities() {
     // Zero Tree ID in a TreeReverse, Header, and LeafCounter key.
     assert!(is_corrupt(
         &types,
-        b"\x01\x00\x00\x00\x00\x00\x00\x00\x01\x04\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+        b"\x01\x00\x00\x00\x00\x00\x00\x00\x01\x04\x00\x00\x00\x00\x00\x00\x00\x00"
     ));
     assert!(is_corrupt(
         &types,
-        b"\x01\x00\x00\x00\x00\x00\x00\x00\x01\x04\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00"
+        b"\x01\x00\x00\x00\x00\x00\x00\x00\x01\x05\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00"
     ));
     assert!(is_corrupt(
         &types,
         b"\x01\x00\x00\x00\x00\x00\x00\x00\x01\x02\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01"
     ));
-    // Zero Partition Key in a Header key (subkind byte after pk=0) and LeafCounter.
+    // Zero Partition Key in Partition (`0x05`) and LeafCounter (`0x02`) fails closed.
     assert!(is_corrupt(
         &types,
-        b"\x01\x00\x00\x00\x00\x00\x00\x00\x01\x04\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+        b"\x01\x00\x00\x00\x00\x00\x00\x00\x01\x05\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00"
+    ));
+    assert!(is_corrupt(
+        &types,
+        b"\x01\x00\x00\x00\x00\x00\x00\x00\x01\x05\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00"
     ));
     assert!(is_corrupt(
         &types,
@@ -914,23 +923,23 @@ fn build_state_key_is_canonical_and_index_owned() {
     let encoded = crate::storage::keys::build_state_key(id(1));
     assert_eq!(
         encoded.as_slice(),
-        b"\x01\x00\x00\x00\x00\x00\x00\x00\x01\x05"
+        b"\x01\x00\x00\x00\x00\x00\x00\x00\x01\x06"
     );
     assert_eq!(decode_key(&[], &Bytes::from(encoded.clone())).unwrap(), key);
     let mut overlong = encoded.to_vec();
     overlong.push(0);
     assert!(decode_key(&[], &Bytes::from(overlong)).is_err());
 
-    // Trailing bytes on `KeyAllocator` (0x06) and unassigned namespace kind 0x02 fail closed.
-    assert!(is_corrupt(
-        &[],
-        b"\x01\x00\x00\x00\x00\x00\x00\x00\x01\x06\x28\x00\x00\x00\x07"
-    ));
-    assert!(is_corrupt(&[], b"\x00\x02\x00\x00\x00\x00\x00\x00\x00\x07"));
-    // A truncated `MaintenanceHint` (0x07) key fails closed.
+    // Trailing bytes on `KeyAllocator` (0x07) and unassigned namespace kind 0x02 fail closed.
     assert!(is_corrupt(
         &[],
         b"\x01\x00\x00\x00\x00\x00\x00\x00\x01\x07\x28\x00\x00\x00\x07"
+    ));
+    assert!(is_corrupt(&[], b"\x00\x02\x00\x00\x00\x00\x00\x00\x00\x07"));
+    // A truncated `MaintenanceHint` (0x08) key fails closed.
+    assert!(is_corrupt(
+        &[],
+        b"\x01\x00\x00\x00\x00\x00\x00\x00\x01\x08\x28\x00\x00\x00\x07"
     ));
 }
 
@@ -938,7 +947,7 @@ fn build_state_key_is_canonical_and_index_owned() {
 fn unassigned_partition_subkinds_fail_closed() {
     let mut prefix = vec![1];
     prefix.extend_from_slice(&1_u64.to_be_bytes());
-    prefix.push(4);
+    prefix.push(5);
     prefix.extend_from_slice(&1_u64.to_be_bytes());
     prefix.extend_from_slice(&2_u64.to_be_bytes());
     for suffix in [
@@ -1018,7 +1027,7 @@ fn build_metadata_golden_and_malformed_keys() {
     let idx = id(7);
     let cases = [(
         build_state_key(idx),
-        b"\x01\x00\x00\x00\x00\x00\x00\x00\x07\x05".as_slice(),
+        b"\x01\x00\x00\x00\x00\x00\x00\x00\x07\x06".as_slice(),
         LogicalKey::BuildState(idx),
     )];
 
@@ -1037,10 +1046,10 @@ fn build_metadata_golden_and_malformed_keys() {
     }
 
     // Zero LogicalIndexId is invalid in build keys.
-    assert!(is_corrupt(&[], b"\x01\x00\x00\x00\x00\x00\x00\x00\x00\x05"));
+    assert!(is_corrupt(&[], b"\x01\x00\x00\x00\x00\x00\x00\x00\x00\x06"));
     assert!(is_corrupt(
         &[],
-        b"\x01\x00\x00\x00\x00\x00\x00\x00\x00\x06\x00\x00\x00\x00\x00"
+        b"\x01\x00\x00\x00\x00\x00\x00\x00\x00\x07\x00\x00\x00\x00\x00"
     ));
 }
 
@@ -1050,9 +1059,9 @@ fn maintenance_hint_golden_bytes_ordering_and_fail_closed_decode() {
     let t1 = tid(1);
     let t2 = tid(2);
 
-    // [scope=0x01][index_id=1 BE][kind=0x07][bucket: u16 BE][tree_id=1 BE][partition=2 BE]
+    // [scope=0x01][index_id=1 BE][kind=0x08][bucket: u16 BE][tree_id=1 BE][partition=2 BE]
     let bucket = maintenance_hint_bucket(t1, pk(2));
-    let mut expected = b"\x01\x00\x00\x00\x00\x00\x00\x00\x01\x07".to_vec();
+    let mut expected = b"\x01\x00\x00\x00\x00\x00\x00\x00\x01\x08".to_vec();
     expected.extend_from_slice(&bucket.to_be_bytes());
     expected.extend_from_slice(&1_u64.to_be_bytes());
     expected.extend_from_slice(&2_u64.to_be_bytes());
@@ -1126,7 +1135,7 @@ fn maintenance_hint_golden_bytes_ordering_and_fail_closed_decode() {
 fn key_allocator_and_removed_centroid_subkind() {
     let index = id(7);
     let encoded = key_allocator_key(index);
-    assert_eq!(encoded, b"\x01\x00\x00\x00\x00\x00\x00\x00\x07\x06");
+    assert_eq!(encoded, b"\x01\x00\x00\x00\x00\x00\x00\x00\x07\x07");
     assert_eq!(
         decode_key(&[], &Bytes::from(encoded.clone())).expect("decode allocator key"),
         LogicalKey::KeyAllocator(index)

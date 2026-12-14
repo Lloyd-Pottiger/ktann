@@ -245,6 +245,9 @@ async fn open_authority_read_inner<'b, 'm, B: Backend>(
     partition: PartitionKey,
     include_hint: bool,
 ) -> Result<(Option<PartitionRead<'m, B::ReadTxn<'b>>>, Option<Bytes>)> {
+    if !handle_manifest.allows_tree_id(tree_id) {
+        return Err(Error::invalid_argument());
+    }
     let index = handle_manifest.logical_index_id();
     let mut batch = Vec::with_capacity(if include_hint { 4 } else { 3 });
     batch.push(handle_manifest.manifest_key());

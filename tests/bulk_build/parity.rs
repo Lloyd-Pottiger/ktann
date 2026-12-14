@@ -788,7 +788,7 @@ async fn near_max_tree_key_bytes_lifecycle_and_bulk_build() {
         );
     }
     let job = rt
-        .start_bulk_build("wide-bulk", cfg, bulk_records.len() as u64, [7; 32])
+        .start_bulk_build("wide-bulk", cfg.clone(), bulk_records.len() as u64, [7; 32])
         .await
         .unwrap();
     let bulk_idx = job
@@ -810,6 +810,35 @@ async fn near_max_tree_key_bytes_lifecycle_and_bulk_build() {
     );
     assert_eq!(bulk_verified.objects.vector_records, 24);
     assert_eq!(bulk_verified.topology.trees, 2);
+
+    // 3. Scatter fails fast with LimitExceeded when a record's TreeManifest key
+    //    or TreeReverse value exceeds the backend's HardLimits before Wave 0 writes.
+    let tight_backend = MemoryBackend::with_test_config(TestConfig::new(
+        HardLimits {
+            max_key_bytes: 1_024,
+            max_value_bytes: 100_000,
+        },
+        TestConfig::default().admission_budget,
+    ));
+    let tight_rt = Runtime::new(tight_backend.clone(), RuntimeConfig::read_only()).unwrap();
+    let tight_job = tight_rt
+        .start_bulk_build("wide-too-big", cfg, 2, [8; 32])
+        .await
+        .unwrap();
+    let too_big = Arc::new(vec![
+        Record::new(Bytes::from_static(b"r0"), vec![0.0, 0.0], wide_a).unwrap(),
+        Record::new(Bytes::from_static(b"r1"), vec![1.0, 0.0], wide_b).unwrap(),
+    ]);
+    let err = tight_job
+        .complete(
+            super::common::record_stream(too_big),
+            construction_options(),
+            BulkWorkerOptions::new(),
+        )
+        .await
+        .expect_err("oversized TreeManifest key must fail fast in Scatter");
+    assert_eq!(err.kind(), ErrorKind::LimitExceeded);
+    tight_rt.shutdown().await.unwrap();
 
     rt.shutdown().await.unwrap();
 }

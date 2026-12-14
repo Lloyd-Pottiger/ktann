@@ -273,6 +273,26 @@ async fn lock_split_source<'c, T: WriteTxn>(
     }
     let manifest = txn.require_manifest()?;
     let index = manifest.logical_index_id();
+    let zero_tree_key = manifest.is_zero_tree_key();
+
+    // Coalesce the root-split TreeManifest (zero-Tree-Key) or TreeReverse
+    // (keyed) lookup into RTT 1 alongside `[Header(source), LeafCounter(source)]`
+    // so root splits never pay an extra sequential round trip inside the write
+    // transaction.
+    if new_root.is_some() {
+        let [header_key, counter_key] = header_keys(index, tree_id, source);
+        let third_key = if zero_tree_key {
+            LogicalKey::TreeManifest {
+                index,
+                tree_key: TreeKey::encode(&[], &[])?,
+            }
+        } else {
+            LogicalKey::TreeReverse { index, tree_id }
+        };
+        let _ = txn
+            .batch_get_raw_plain(vec![header_key, counter_key, third_key])
+            .await?;
+    }
 
     // Protect the source's structure so concurrent transitions serialize; its
     // absence means a completed split/merge retired it. Concurrent membership
@@ -302,7 +322,14 @@ async fn lock_split_source<'c, T: WriteTxn>(
 
     let parent = if source_header.is_root() {
         let new_root = new_root.ok_or_else(Error::invalid_argument)?;
-        let tree_key = tree_manifest::read_tree_key_by_id(txn, index, tree_id).await?;
+        let tree_key = if zero_tree_key {
+            if tree_id != TreeId::INITIAL {
+                return Err(corrupt());
+            }
+            TreeKey::encode(&[], &[])?
+        } else {
+            tree_manifest::read_tree_key_by_id(txn, index, tree_id).await?
+        };
         let tree_manifest = expect_tree_manifest(
             txn.get_for_update(LogicalKey::TreeManifest {
                 index,

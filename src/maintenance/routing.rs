@@ -70,7 +70,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use tokio_util::sync::CancellationToken;
 
 use crate::api::{Error, ErrorKind, LogicalIndexId, PartitionKey, Result, TreeId};
-use crate::runtime::key_pool::{self, KeyPool};
+use crate::runtime::key_pool::KeyPool;
 use crate::search::cache::{PartitionCache, visit_internal_bodies};
 use crate::search::numeric::{VectorKernel, compare_finite};
 use crate::search::rabitq::{CentroidQuery, LeafCenter};
@@ -88,71 +88,46 @@ use crate::storage::values::{
 use crate::storage::{LogicalReader, WriteLogicalTxn, topology, tree_manifest};
 
 /// Supplies never-reused `TreeId`s for lazy multi-tree creation inside one
-/// write attempt: pops from an in-attempt reserved suffix first, then from the
-/// Runtime's shared [`KeyPool`], and otherwise reserves one chunk inline inside
-/// the attempt transaction so any unused suffix can be published into
-/// [`KeyPool`] strictly post-commit.
-pub(crate) struct TreeIdSource<'a> {
-    pool: Option<&'a KeyPool>,
-    index: LogicalIndexId,
-    local_tail: Option<(u64, u64)>,
+/// write attempt.
+pub(crate) enum TreeIdProvider<'a> {
+    /// Runtime-backed: pops from caller-preallocated IDs first, then from
+    /// [`KeyPool`] without I/O. Returns `None` on a cold/exhausted pool so the
+    /// caller refills [`KeyPool`] outside the foreground write transaction.
+    Pooled {
+        pool: &'a KeyPool,
+        index: LogicalIndexId,
+        preallocated: &'a mut Vec<TreeId>,
+    },
+    /// Standalone test helper (no Runtime `KeyPool`): reserves one ID inline.
+    #[cfg(any(test, feature = "test-support"))]
+    Inline,
 }
 
-impl<'a> TreeIdSource<'a> {
-    /// Creates a Runtime-backed source that reserves `RESERVATION_CHUNK` IDs on
-    /// cold-pool creation and yields the unused suffix for post-commit install.
-    pub(crate) const fn pooled(pool: &'a KeyPool, index: LogicalIndexId) -> Self {
-        Self {
-            pool: Some(pool),
-            index,
-            local_tail: None,
+impl TreeIdProvider<'_> {
+    /// Allocates one never-reused `TreeId` (`>= 2`) for a new multi-tree `TreeKey`,
+    /// or returns `Ok(None)` when the Runtime's [`KeyPool`] needs an out-of-band refill.
+    async fn alloc<T: WriteTxn>(
+        &mut self,
+        txn: &mut WriteLogicalTxn<'_, T>,
+    ) -> Result<Option<TreeId>> {
+        match self {
+            Self::Pooled {
+                pool,
+                index,
+                preallocated,
+            } => {
+                let _ = txn;
+                if let Some(tree_id) = preallocated.pop() {
+                    return Ok(Some(tree_id));
+                }
+                Ok(pool.try_pop_tree_id(*index))
+            }
+            #[cfg(any(test, feature = "test-support"))]
+            Self::Inline => {
+                let reservation = tree_manifest::reserve_keys(txn, 1).await?;
+                Ok(Some(reservation.next_tree_id()))
+            }
         }
-    }
-
-    /// Creates a standalone source (no Runtime `KeyPool`) that reserves exact
-    /// single IDs inline.
-    #[cfg(any(test, feature = "test-support"))]
-    pub(crate) const fn standalone(index: LogicalIndexId) -> Self {
-        Self {
-            pool: None,
-            index,
-            local_tail: None,
-        }
-    }
-
-    /// Allocates one never-reused `TreeId` (`>= 2`) for a new multi-tree `TreeKey`.
-    async fn alloc<T: WriteTxn>(&mut self, txn: &mut WriteLogicalTxn<'_, T>) -> Result<TreeId> {
-        if let Some((next, last)) = self.local_tail {
-            self.local_tail = next
-                .checked_add(1)
-                .filter(|&after| after <= last)
-                .map(|after| (after, last));
-            return TreeId::new(next).map_err(|_| Error::new(ErrorKind::Corruption));
-        }
-        if let Some(pool) = self.pool
-            && let Some(tree_id) = pool.try_pop_tree_id(self.index)
-        {
-            return Ok(tree_id);
-        }
-        let chunk = if self.pool.is_some() {
-            key_pool::RESERVATION_CHUNK
-        } else {
-            1
-        };
-        let reservation = tree_manifest::reserve_keys(txn, chunk).await?;
-        let tree_id = reservation.next_tree_id();
-        if let Some(after) = reservation.next_raw().checked_add(1)
-            && after <= reservation.last_raw()
-        {
-            self.local_tail = Some((after, reservation.last_raw()));
-        }
-        Ok(tree_id)
-    }
-
-    /// Returns any unused suffix reserved during this attempt for post-commit
-    /// installation into [`KeyPool`].
-    pub(crate) const fn into_unused_tail(self) -> Option<(u64, u64)> {
-        self.local_tail
     }
 }
 
@@ -278,13 +253,14 @@ pub async fn route_leaf_for_write_with_beam<T: WriteTxn>(
     let kernel = manifest.vector_kernel()?;
     let routing = kernel.preprocess(vector)?;
     let root_hint = manifest
-        .config()
-        .tree_key_fields()
-        .is_empty()
+        .is_zero_tree_key()
         .then_some((TreeId::INITIAL, PartitionKey::INITIAL_ROOT));
-    let mut id_source = TreeIdSource::standalone(manifest.logical_index_id());
-    let (tree_id, root, _) =
-        ensure_tree(txn, tree_key, &routing, root_hint, &mut id_source).await?;
+    let mut id_provider = TreeIdProvider::Inline;
+    let EnsureTree::Ready { tree_id, root, .. } =
+        ensure_tree(txn, tree_key, &routing, root_hint, &mut id_provider).await?
+    else {
+        return Err(Error::new(ErrorKind::Backend));
+    };
     let route = descend_one(
         txn,
         manifest,
@@ -299,22 +275,42 @@ pub async fn route_leaf_for_write_with_beam<T: WriteTxn>(
     Ok(route)
 }
 
-/// The outcome of a grouped write descent.
+/// The outcome of a grouped write descent for one Tree Key.
 pub(crate) enum GroupedDescent {
     /// Every vector routed to a write-accepting leaf, in input order.
-    Routed(Vec<Route>),
+    Routed {
+        tree_id: TreeId,
+        root: PartitionKey,
+        created: bool,
+        routes: Vec<Route>,
+    },
+    /// Lazy multi-tree creation needs a [`KeyPool`] refill outside this
+    /// foreground write transaction.
+    NeedsTreeId,
     /// A `Merging` partition blocked the descent and no `Ready` same-level
     /// target exists; the operation retries under its bounded policy and
     /// surfaces `ContentionExhausted` on exhaustion (ADR 0008).
     NoReadyMergeTarget,
 }
 
+/// Internal result of [`descend_grouped_with_beam`].
+enum BeamDescent {
+    Routed(Vec<Route>),
+    NoReadyMergeTarget,
+}
+
+/// Outcome of [`ensure_tree`].
+enum EnsureTree {
+    Ready {
+        tree_id: TreeId,
+        root: PartitionKey,
+        created: bool,
+    },
+    NeedsTreeId,
+}
+
 /// Descends one batch of preprocessed routing vectors through one tree for a
 /// foreground write without issuing the post-descent validation round trip yet.
-///
-/// Returns `(tree_id, root, created, descent)`, where `created` is `true` iff
-/// this attempt lazily installed the tree (callers must publish newly created
-/// `(tree_key -> (tree_id, root))` hints strictly post-commit).
 ///
 /// The caller collects validation keys via [`collect_write_validation_keys`]
 /// alongside membership prefetch keys into one combined plain snapshot read
@@ -329,7 +325,7 @@ pub(crate) enum GroupedDescent {
 /// staged writes. Never use this entry point after staging internal changes.
 #[expect(
     clippy::too_many_arguments,
-    reason = "grouped write descent binds txn, tree key, kernel, routing vectors, beam, root hint, partition cache, and TreeId allocator source"
+    reason = "grouped write descent binds txn, tree key, kernel, routing vectors, beam, root hint, partition cache, and TreeId provider"
 )]
 pub(crate) async fn descend_leaves_for_write_preprocessed<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
@@ -339,8 +335,8 @@ pub(crate) async fn descend_leaves_for_write_preprocessed<T: WriteTxn>(
     write_beam_size: u32,
     root_hint: Option<(TreeId, PartitionKey)>,
     cache: &PartitionCache,
-    id_source: &mut TreeIdSource<'_>,
-) -> Result<(TreeId, PartitionKey, bool, GroupedDescent)> {
+    id_provider: &mut TreeIdProvider<'_>,
+) -> Result<GroupedDescent> {
     let manifest = txn.require_manifest()?;
     if write_beam_size == 0 || routings.is_empty() {
         return Err(Error::invalid_argument());
@@ -351,9 +347,15 @@ pub(crate) async fn descend_leaves_for_write_preprocessed<T: WriteTxn>(
     {
         return Err(Error::invalid_argument());
     }
-    let (tree_id, root, created) =
-        ensure_tree(txn, tree_key, routings[0], root_hint, id_source).await?;
-    let descent = descend_grouped_with_beam(
+    let EnsureTree::Ready {
+        tree_id,
+        root,
+        created,
+    } = ensure_tree(txn, tree_key, routings[0], root_hint, id_provider).await?
+    else {
+        return Ok(GroupedDescent::NeedsTreeId);
+    };
+    match descend_grouped_with_beam(
         txn,
         manifest,
         kernel,
@@ -363,8 +365,16 @@ pub(crate) async fn descend_leaves_for_write_preprocessed<T: WriteTxn>(
         write_beam_size,
         Some(cache),
     )
-    .await?;
-    Ok((tree_id, root, created, descent))
+    .await?
+    {
+        BeamDescent::Routed(routes) => Ok(GroupedDescent::Routed {
+            tree_id,
+            root,
+            created,
+            routes,
+        }),
+        BeamDescent::NoReadyMergeTarget => Ok(GroupedDescent::NoReadyMergeTarget),
+    }
 }
 
 /// Returns `(tree_id, root, created)` for `tree_key`'s tree, lazily installing
@@ -383,11 +393,11 @@ async fn ensure_tree<T: WriteTxn>(
     tree_key: &TreeKey,
     first: &[f32],
     root_hint: Option<(TreeId, PartitionKey)>,
-    id_source: &mut TreeIdSource<'_>,
-) -> Result<(TreeId, PartitionKey, bool)> {
+    id_provider: &mut TreeIdProvider<'_>,
+) -> Result<EnsureTree> {
     let manifest = txn.require_manifest()?;
     let index = manifest.logical_index_id();
-    let zero_tree_key = manifest.config().tree_key_fields().is_empty();
+    let zero_tree_key = manifest.is_zero_tree_key();
     let mut hinted_present = false;
     if let Some((hint_tid, hint_root)) = root_hint {
         // One batch reads the hinted root's complete view; the descent then reuses
@@ -395,13 +405,21 @@ async fn ensure_tree<T: WriteTxn>(
         let hinted = topology::read_header_opt(txn, index, hint_tid, hint_root).await?;
         if let Some(header) = hinted {
             if header.is_root() {
-                return Ok((hint_tid, hint_root, false));
+                return Ok(EnsureTree::Ready {
+                    tree_id: hint_tid,
+                    root: hint_root,
+                    created: false,
+                });
             }
             hinted_present = true;
         }
     }
     if let Some(tree) = tree_manifest::read_tree_manifest_with(txn, index, tree_key).await? {
-        return Ok((tree.tree_id(), tree.root(), false));
+        return Ok(EnsureTree::Ready {
+            tree_id: tree.tree_id(),
+            root: tree.root(),
+            created: false,
+        });
     }
     // `TreeManifest` is absent in this snapshot, so any existing partition
     // under this Tree Key's hinted `TreeId` contradicts atomic tree creation.
@@ -409,14 +427,19 @@ async fn ensure_tree<T: WriteTxn>(
         return Err(Error::new(ErrorKind::Corruption));
     }
     let reserved = if zero_tree_key {
-        Some(TreeId::INITIAL)
+        TreeId::INITIAL
     } else {
-        Some(id_source.alloc(txn).await?)
+        let Some(tree_id) = id_provider.alloc(txn).await? else {
+            return Ok(EnsureTree::NeedsTreeId);
+        };
+        tree_id
     };
-    match tree_manifest::create_tree_with_reserved_id(txn, tree_key, first, reserved).await? {
-        tree_manifest::TreeCreation::Created(tree_id) => {
-            Ok((tree_id, PartitionKey::INITIAL_ROOT, true))
-        }
+    match tree_manifest::create_tree_with_reserved_id(txn, tree_key, first, Some(reserved)).await? {
+        tree_manifest::TreeCreation::Created(tree_id) => Ok(EnsureTree::Ready {
+            tree_id,
+            root: PartitionKey::INITIAL_ROOT,
+            created: true,
+        }),
         tree_manifest::TreeCreation::AlreadyExists(_) => Err(Error::new(ErrorKind::Corruption)),
     }
 }
@@ -477,11 +500,11 @@ async fn descend_one<R: LogicalReader>(
     )
     .await?
     {
-        GroupedDescent::Routed(routes) => routes
+        BeamDescent::Routed(routes) => routes
             .into_iter()
             .next()
             .ok_or_else(|| Error::new(ErrorKind::Corruption)),
-        GroupedDescent::NoReadyMergeTarget => Err(Error::new(ErrorKind::ContentionExhausted)),
+        BeamDescent::NoReadyMergeTarget => Err(Error::new(ErrorKind::ContentionExhausted)),
     }
 }
 
@@ -500,7 +523,7 @@ struct PendingBeamMember {
 /// once, retaining several candidate paths per vector, and returning one Route
 /// per input vector in input order. [`resolve_hop`] owns the fail-closed level
 /// and state contract. A descent blocked by a `Merging` partition with no `Ready`
-/// same-level target reports [`GroupedDescent::NoReadyMergeTarget`] instead of
+/// same-level target reports [`BeamDescent::NoReadyMergeTarget`] instead of
 /// routes.
 ///
 /// The grouped shape is important for imports: all vectors that currently
@@ -521,7 +544,7 @@ async fn descend_grouped_with_beam<R: LogicalReader>(
     routings: &[&[f32]],
     write_beam_size: u32,
     cache: Option<&PartitionCache>,
-) -> Result<GroupedDescent> {
+) -> Result<BeamDescent> {
     let mut routes: Vec<Option<(f64, Route)>> = vec![None; routings.len()];
     let mut pending: BTreeMap<PartitionKey, Vec<PendingBeamMember>> = BTreeMap::from([(
         root,
@@ -562,7 +585,7 @@ async fn descend_grouped_with_beam<R: LogicalReader>(
         )
         .await?
         else {
-            return Ok(GroupedDescent::NoReadyMergeTarget);
+            return Ok(BeamDescent::NoReadyMergeTarget);
         };
 
         // The wave's hops are resolved; now every collected Child Entry body
@@ -607,7 +630,7 @@ async fn descend_grouped_with_beam<R: LogicalReader>(
         }
     }
 
-    Ok(GroupedDescent::Routed(
+    Ok(BeamDescent::Routed(
         routes
             .into_iter()
             .map(|route| {
@@ -784,6 +807,7 @@ async fn resolve_wave_hops<R: LogicalReader>(
                     manifest,
                     kernel,
                     tree_id,
+                    Some(root),
                     level,
                     partition,
                     &member_routings,
@@ -1279,6 +1303,7 @@ pub(crate) async fn select_merge_targets<R: LogicalReader>(
     manifest: &IndexManifest,
     kernel: &VectorKernel,
     tree_id: TreeId,
+    known_root: Option<PartitionKey>,
     target_level: u32,
     exclude_source: PartitionKey,
     routings: &[&[f32]],
@@ -1294,7 +1319,10 @@ pub(crate) async fn select_merge_targets<R: LogicalReader>(
         return Err(Error::new(ErrorKind::Corruption));
     }
     let index = manifest.logical_index_id();
-    let root = tree_manifest::read_root_by_id(reader, index, tree_id).await?;
+    let root = match known_root {
+        Some(root) => root,
+        None => tree_manifest::read_root_by_id(reader, manifest, tree_id).await?,
+    };
     let root_header = read_routing_header(reader, index, tree_id, root).await?;
     check_root_state(root, root, root_header)?;
     if root_header.level() <= target_level {
@@ -1752,7 +1780,8 @@ mod tests {
     };
 
     use super::{
-        CHILD_SCAN_PAGE, GroupedDescent, TreeIdSource, child_scan_limits, descend_grouped_with_beam,
+        BeamDescent, CHILD_SCAN_PAGE, GroupedDescent, TreeIdProvider, child_scan_limits,
+        descend_grouped_with_beam,
     };
 
     #[test]
@@ -1995,6 +2024,7 @@ mod tests {
             &manifest,
             kernel,
             tree_id,
+            None,
             1,
             source,
             &[&query],
@@ -2007,10 +2037,10 @@ mod tests {
         .expect("ready target found");
         assert_eq!(targets.len(), 1);
         assert_eq!(targets[0].partition, pk(11));
-        // TreeReverse (1) + TreeManifest (1) + root view (2) + top-K (16) leaf views = 2 + 17*2.
+        // Zero-Tree-Key skips TreeReverse: TreeManifest (1) + root view (2) + top-K (16) leaf views = 1 + 17*2.
         assert_eq!(
             read_keys.lock().unwrap().len(),
-            2 + 2 * (1 + super::MERGE_TARGET_TOP_K)
+            1 + 2 * (1 + super::MERGE_TARGET_TOP_K)
         );
 
         // Case 2: All top-16 nearest peers (pk(11)..=pk(26)) are non-Ready;
@@ -2036,6 +2066,7 @@ mod tests {
             &manifest,
             kernel,
             tree_id,
+            None,
             1,
             source,
             &[&query],
@@ -2074,6 +2105,7 @@ mod tests {
                 &manifest,
                 kernel,
                 tree_id,
+                None,
                 1,
                 source,
                 &[&query],
@@ -2261,8 +2293,8 @@ mod tests {
                 limits,
                 budget,
             );
-            let mut id_source = TreeIdSource::standalone(index);
-            let (_, _, _, GroupedDescent::Routed(routes)) =
+            let mut id_provider = TreeIdProvider::Inline;
+            let GroupedDescent::Routed { routes, .. } =
                 super::descend_leaves_for_write_preprocessed(
                     &mut txn,
                     &tree,
@@ -2271,7 +2303,7 @@ mod tests {
                     beam,
                     Some((tree_id, pk(1))),
                     &cache,
-                    &mut id_source,
+                    &mut id_provider,
                 )
                 .await
                 .unwrap()
@@ -2391,21 +2423,19 @@ mod tests {
             limits,
             budget,
         );
-        let mut id_source = TreeIdSource::standalone(index);
-        let (_, _, _, GroupedDescent::Routed(routes)) =
-            super::descend_leaves_for_write_preprocessed(
-                &mut txn,
-                &tree,
-                kernel,
-                &[&query],
-                1,
-                Some((tree_id, pk(1))),
-                &cache,
-                &mut id_source,
-            )
-            .await
-            .unwrap()
-        else {
+        let mut id_provider = TreeIdProvider::Inline;
+        let GroupedDescent::Routed { routes, .. } = super::descend_leaves_for_write_preprocessed(
+            &mut txn,
+            &tree,
+            kernel,
+            &[&query],
+            1,
+            Some((tree_id, pk(1))),
+            &cache,
+            &mut id_provider,
+        )
+        .await
+        .unwrap() else {
             panic!("routed");
         };
         assert_eq!(routes[0].leaf(), pk(3));
@@ -2635,7 +2665,7 @@ mod tests {
         for (height, write_beam_size) in [(3, 1), (4, 4)] {
             let (data, leaf) = empty_internal_sibling_tree(&manifest, &tree, tree_id, height);
             let mut reader = ReadLogicalTxn::for_index(MockReadTxn::new(data), &manifest);
-            let GroupedDescent::Routed(routes) = descend_grouped_with_beam(
+            let BeamDescent::Routed(routes) = descend_grouped_with_beam(
                 &mut reader,
                 &manifest,
                 kernel,

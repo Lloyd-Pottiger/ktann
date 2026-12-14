@@ -517,7 +517,7 @@ async fn level_bodies<R: LogicalReader>(
     level: u32,
 ) -> Result<Vec<PartitionKey>> {
     let index = manifest.logical_index_id();
-    let root = tree_manifest::read_root_by_id(reader, index, tree_id).await?;
+    let root = tree_manifest::read_root_by_id(reader, manifest, tree_id).await?;
     let root_header = read_header(reader, index, tree_id, root).await?;
     if !root_header.is_root()
         || root_header.transition() != PartitionTransition::Ready

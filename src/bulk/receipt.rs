@@ -402,15 +402,13 @@ pub(crate) fn verify_receipts(
     {
         return Err(corrupt());
     }
-    let mut manifests_by_id: Vec<(TreeId, PartitionKey)> =
-        manifests.iter().map(|(_, id, root)| (*id, *root)).collect();
-    manifests_by_id.sort_unstable_by_key(|&(id, _)| id);
-    if manifests_by_id.windows(2).any(|w| w[0].0 == w[1].0) {
+    manifests.sort_unstable_by_key(|(_, id, _)| *id);
+    if manifests.windows(2).any(|w| w[0].1 == w[1].1) {
         return Err(corrupt());
     }
     let mut partitions = 0_u64;
     let mut max_key_id = 1_u64;
-    let mut manifest_iter = manifests_by_id.iter().copied();
+    let mut manifest_iter = manifests.iter().map(|(_, id, root)| (*id, *root));
     let mut i = 0;
     while i < spans.len() {
         let tree_id = spans[i].tree_id;

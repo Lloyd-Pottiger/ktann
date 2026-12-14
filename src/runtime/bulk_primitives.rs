@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use crate::api::{BulkBuildOptions, BulkWorkerOptions, Error, PartitionKey, Record, Result};
 use crate::bulk::artifact::{ArtifactKey, StageArtifact};
 use crate::bulk::sharded::{
-    ScratchWriter, ShardLocation, ShardRows, decode_shard_locations, decode_shard_slice,
+    BucketLocations, ScratchWriter, ShardRows, decode_shard_locations, decode_shard_slice,
     decode_shard_upper, ingest_records, write_shard_locations, write_shard_rows, write_shard_upper,
 };
 use crate::bulk::stage::{BuildPlan, ScatterSummary, ShardMap, ShardMapData, UnitKind};
@@ -242,8 +242,8 @@ fn decode_record_locations(
     unit: u32,
     bucket: u32,
     inputs: Vec<StageArtifact>,
-) -> Result<Vec<ShardLocation>> {
-    let mut locations = Vec::new();
+) -> Result<BucketLocations> {
+    let mut locations = BucketLocations::default();
     for (key, artifact) in dedup(inputs)? {
         if artifact.plan() != map.plan_digest() || !map.consumers(&key).contains(&unit) {
             return Err(invalid());
@@ -256,7 +256,7 @@ fn decode_record_locations(
         }
     }
     let expected = map.bucket_ids().get(bucket as usize).copied();
-    if expected != Some(locations.len() as u64) || locations.is_empty() {
+    if expected != Some(locations.locs.len() as u64) || locations.is_empty() {
         return Err(invalid());
     }
     Ok(locations)
@@ -282,7 +282,7 @@ impl ArtifactOutputs {
 }
 
 impl UnitSink for ArtifactOutputs {
-    fn put_shard_locations(&self, shard: u32, by_bucket: Vec<Vec<ShardLocation>>) -> Result<()> {
+    fn put_shard_locations(&self, shard: u32, by_bucket: Vec<BucketLocations>) -> Result<()> {
         for (bucket, locs) in by_bucket.into_iter().enumerate() {
             if !locs.is_empty() {
                 self.push(

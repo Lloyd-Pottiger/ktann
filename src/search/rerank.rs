@@ -3,7 +3,7 @@
 //! Only SQL TRUE entries qualify. Following ADR 0019, reranking trusts
 //! atomically maintained projections: it first batch-probes
 //! [`PartitionCache`] for validated canonical `f32` vectors keyed by each
-//! candidate's leaf provenance `(index, tree_key, partition, record_id,
+//! candidate's leaf provenance `(index, tree_id, partition, record_id,
 //! cache_epoch)` (zero KV reads on warm hits). Cache misses batch-read only
 //! `LogicalKey::Record` from one snapshot and validate each `VectorRecord`'s frame, trailing filter fields,
 //! and exact exhaustion before validating canonical little-endian `f32` bits

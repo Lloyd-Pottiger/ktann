@@ -23,10 +23,10 @@ use crate::api::{
 use crate::bulk::digest::ConservationDigest;
 use crate::bulk::receipt::{PartitionSpan, UnitReceipt};
 use crate::bulk::sharded::{
-    InternalNodePlan, LeafAssignment, ShardLocation, ShardRows, UpperTreeParams,
+    BucketLocations, InternalNodePlan, LeafAssignment, ShardRows, UpperTreeParams,
     build_shard_leaves_with_parallelism, encode_leaf_slice, encode_upper_tree_nodes,
     plan_self_contained_tree, plan_shard_level2, plan_tree_top, shard_locations_by_bucket,
-    verify_bucket_locations,
+    tree_key_digest_128, verify_bucket_locations,
 };
 use crate::bulk::spill::SortedSpillRecords;
 use crate::bulk::stage::{
@@ -301,7 +301,7 @@ pub(crate) trait UnitSource: Sync {
 /// Artifacts derived by Wave 0 (`EmitShard`) units for Wave 1 units.
 pub(crate) trait UnitSink: Sync {
     /// Emits per-Record-ID-bucket final locations produced by `shard`.
-    fn put_shard_locations(&self, shard: u32, by_bucket: Vec<Vec<ShardLocation>>) -> Result<()>;
+    fn put_shard_locations(&self, shard: u32, by_bucket: Vec<BucketLocations>) -> Result<()>;
 
     /// Emits `ShardUpper` `(PartitionKey, TrainedCentroid)` pairs for heavy `(tree, shard)`.
     fn put_shard_upper(
@@ -853,7 +853,7 @@ impl UnitContext<'_> {
                 .collect(),
         )?;
         tally.kvs += 2;
-        // `TreeManifest` (`0x03/...`) sorts strictly before `TreeReverse` (`0x04/[tid]/0`).
+        // `TreeManifest` (`0x03/...`) sorts strictly before `TreeReverse` (`0x04/[tid]`).
         let meta_kvs = vec![planned.tree_manifest_kv, planned.tree_reverse_kv];
         debug_assert!(meta_kvs[0].0 < meta_kvs[1].0);
         if sender.send_kvs_blocking(meta_kvs)? {
@@ -891,11 +891,15 @@ pub(crate) fn emit_records_body(
     bucket: u32,
     hard_limits: HardLimits,
     memory_share: usize,
-    mut locs: Vec<ShardLocation>,
+    locations: BucketLocations,
     mut records: SortedRecordSource<'_>,
     sender: &ChunkCommitSender,
     check: Check<'_>,
 ) -> Result<UnitTally> {
+    let BucketLocations {
+        tree_digests,
+        mut locs,
+    } = locations;
     // Global Record-ID uniqueness is verified per bucket before any of its KVs is sent.
     verify_bucket_locations(bucket, map, &mut locs)?;
     if let SortedRecordSource::Spilled(ref spilled) = records
@@ -919,6 +923,7 @@ pub(crate) fn emit_records_body(
         if idx.is_multiple_of(256) {
             check()?;
         }
+        let expected_tk_digest = *tree_digests.get(&tree_id).ok_or_else(corrupt)?;
         let (actual_tk, fields_bytes, record_bytes, payload_bytes) = match &mut records {
             SortedRecordSource::Records(iter) => {
                 let mut rec = iter.next().ok_or_else(Error::invalid_argument)??;
@@ -936,6 +941,9 @@ pub(crate) fn emit_records_body(
                 }
                 let (actual_tk, fields_bytes, record_bytes, payload_bytes) =
                     source::encode_serving_parts(manifest, &mut rec)?;
+                if tree_key_digest_128(&actual_tk) != expected_tk_digest {
+                    return Err(Error::invalid_argument());
+                }
                 prev_id = Some(expected_id.clone());
                 (actual_tk, fields_bytes, record_bytes, payload_bytes)
             }
@@ -946,7 +954,9 @@ pub(crate) fn emit_records_body(
                 }
                 let (decoded_id, actual_tk, fields_bytes, record_bytes, payload_bytes) =
                     source::split_serving_bytes(manifest, raw)?;
-                if decoded_id != expected_id {
+                if decoded_id != expected_id
+                    || tree_key_digest_128(&actual_tk) != expected_tk_digest
+                {
                     return Err(corrupt());
                 }
                 (actual_tk, fields_bytes, record_bytes, payload_bytes)

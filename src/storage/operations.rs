@@ -11,7 +11,7 @@
 //! tracking, and `apply_sorted_blind_puts` for pre-encoded Bulk Build serving
 //! KV batches.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet, btree_map::Entry};
+use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use std::fmt;
 use std::future::Future;
 
@@ -82,9 +82,9 @@ impl LogicalRange {
         Self::bind(manifest, keys::index_range(manifest.logical_index_id()))
     }
 
-    /// Selects serving data (`RecordGroup`, `LeafCounter`, `TreeManifest`, and
-    /// `Partition` keys `[0x01..0x05)`) owned by one Logical Index, excluding
-    /// `Manifest` (`0x00`) and `BuildState` (`0x05`).
+    /// Selects serving data (`RecordGroup`, `LeafCounter`, `TreeManifest`,
+    /// `TreeReverse`, and `Partition` keys `[0x01..0x06)`) owned by one Logical
+    /// Index, excluding `Manifest` (`0x00`) and `BuildState` (`0x06`).
     #[must_use]
     pub(crate) fn serving_data(manifest: &IndexManifest) -> Self {
         Self::bind(
@@ -225,7 +225,7 @@ impl LogicalRange {
     /// Binds one tree-scoped raw range, rejecting non-initial `TreeId`s on a
     /// zero-Tree-Key index.
     fn bind_tree(manifest: &IndexManifest, tree_id: TreeId, raw: KeyRange) -> Result<Self> {
-        if manifest.config().tree_key_fields().is_empty() && tree_id != TreeId::INITIAL {
+        if !manifest.allows_tree_id(tree_id) {
             return Err(Error::invalid_argument());
         }
         Ok(Self::bind(manifest, raw))
@@ -417,10 +417,9 @@ impl<'manifest> LogicalBinding<'manifest> {
             ),
             (Some(manifest), Some(index)) => {
                 index == manifest.logical_index_id()
-                    && !(manifest.config().tree_key_fields().is_empty()
-                        && key
-                            .tree_id()
-                            .is_some_and(|tree_id| tree_id != TreeId::INITIAL))
+                    && key
+                        .tree_id()
+                        .is_none_or(|tree_id| manifest.allows_tree_id(tree_id))
             }
             (Some(_), None) => {
                 self.allow_name_mapping && matches!(key, LogicalKey::IndexNameDirectory(_))
@@ -471,71 +470,11 @@ fn encode_input_key(binding: &LogicalBinding<'_>, key: &LogicalKey) -> Result<By
     keys::encode_key(key).map(Bytes::from)
 }
 
-/// Deduplicating `TreeKey` validator for batched logical key encoding.
-///
-/// Tracks the previous raw Tree Key in a single borrowed slice (avoiding any
-/// `HashSet` allocation on single-tree batches) and lazily promotes to a
-/// bounded `HashSet` once distinct Tree Keys appear in one batch.
-struct TreeKeyValidator<'a, 'b> {
-    binding: &'a LogicalBinding<'b>,
-    last: Option<&'a [u8]>,
-    seen: Option<HashSet<&'a [u8]>>,
-}
-
-impl<'a, 'b> TreeKeyValidator<'a, 'b> {
-    const fn new(binding: &'a LogicalBinding<'b>) -> Self {
-        Self {
-            binding,
-            last: None,
-            seen: None,
-        }
-    }
-
-    fn validate(&mut self, tree_key: &'a TreeKey) -> Result<()> {
-        let raw = tree_key.as_bytes();
-        let already_validated = match self.last {
-            Some(prev) if prev == raw => true,
-            Some(prev) => {
-                let seen = match &mut self.seen {
-                    Some(seen) => seen,
-                    None => {
-                        let mut set = HashSet::new();
-                        set.try_reserve(2)
-                            .map_err(|_| Error::new(ErrorKind::LimitExceeded))?;
-                        set.insert(prev);
-                        self.seen.insert(set)
-                    }
-                };
-                seen.contains(raw)
-            }
-            None => false,
-        };
-        if !already_validated {
-            self.binding.validate_tree_key(tree_key)?;
-            if let Some(seen) = &mut self.seen {
-                seen.try_reserve(1)
-                    .map_err(|_| Error::new(ErrorKind::LimitExceeded))?;
-                seen.insert(raw);
-            }
-        }
-        self.last = Some(raw);
-        Ok(())
-    }
-}
-
-/// Validates and encodes a batch of logical keys, running `TreeKey::validate`
-/// once per distinct `TreeKey` while still checking scope on every key.
+/// Validates and encodes a batch of logical keys.
 fn encode_input_keys(binding: &LogicalBinding<'_>, keys: &[LogicalKey]) -> Result<Vec<Bytes>> {
-    let mut encoded = Vec::with_capacity(keys.len());
-    let mut tree_keys = TreeKeyValidator::new(binding);
-    for key in keys {
-        binding.validate_input_key_scope(key)?;
-        if let Some(tree_key) = key.tree_key() {
-            tree_keys.validate(tree_key)?;
-        }
-        encoded.push(Bytes::from(keys::encode_key(key)?));
-    }
-    Ok(encoded)
+    keys.iter()
+        .map(|key| encode_input_key(binding, key))
+        .collect()
 }
 
 fn decode_value(
@@ -980,10 +919,9 @@ impl<T: ReadOps> ReadLogicalTxn<'_, T> {
         manifest: &IndexManifest,
         meta_keys: &[keys::PartitionMetaKey],
     ) -> Result<Vec<Bytes>> {
-        let zero_tree_key = manifest.config().tree_key_fields().is_empty();
         let mut slab_bytes = 0_usize;
         for &meta in meta_keys {
-            if zero_tree_key && meta.tree_id != TreeId::INITIAL {
+            if !manifest.allows_tree_id(meta.tree_id) {
                 return Err(Error::invalid_argument());
             }
             slab_bytes = slab_bytes
@@ -1010,9 +948,7 @@ impl<T: ReadOps> ReadLogicalTxn<'_, T> {
         match meta_keys {
             [] => Ok(Vec::new()),
             &[single] => {
-                if manifest.config().tree_key_fields().is_empty()
-                    && single.tree_id != TreeId::INITIAL
-                {
+                if !manifest.allows_tree_id(single.tree_id) {
                     return Err(Error::invalid_argument());
                 }
                 let encoded = keys::encode_partition_meta_key(manifest.logical_index_id(), single);
@@ -1187,7 +1123,6 @@ pub struct MutationBuilder<'manifest> {
     budget: AdmissionBudget,
     entries: BTreeMap<Bytes, PendingWrite>,
     size: TransactionSize,
-    last_validated_tree_key: Option<TreeKey>,
 }
 
 impl MutationBuilder<'static> {
@@ -1221,7 +1156,6 @@ impl<'manifest> MutationBuilder<'manifest> {
             budget,
             entries: BTreeMap::new(),
             size: TransactionSize::default(),
-            last_validated_tree_key: None,
         }
     }
 
@@ -1249,22 +1183,9 @@ impl<'manifest> MutationBuilder<'manifest> {
             })
     }
 
-    /// Validates key scope and caches the most recently validated `TreeKey`
-    /// so single-tree mutation and drain batches avoid re-validating the same
-    /// `TreeKey` bytes on every queued write.
-    fn encode_key(&mut self, key: &LogicalKey) -> Result<Bytes> {
-        self.binding.validate_input_key_scope(key)?;
-        if let Some(tree_key) = key.tree_key() {
-            let already_validated = self
-                .last_validated_tree_key
-                .as_ref()
-                .is_some_and(|cached| cached.as_bytes() == tree_key.as_bytes());
-            if !already_validated {
-                self.binding.validate_tree_key(tree_key)?;
-                self.last_validated_tree_key = Some(tree_key.clone());
-            }
-        }
-        keys::encode_key(key).map(Bytes::from)
+    /// Validates key scope and schema, then encodes `key`.
+    fn encode_key(&self, key: &LogicalKey) -> Result<Bytes> {
+        encode_input_key(&self.binding, key)
     }
 
     /// Queues a typed put, superseding an earlier mutation to the same key.
@@ -1661,6 +1582,11 @@ impl<'manifest, T> WriteLogicalTxn<'manifest, T> {
             Some(total_affected <= MAX_TXN_AFFECTED_BYTES)
         };
         check().unwrap_or(false)
+    }
+
+    /// Returns the backend's declared per-key and per-value hard limits.
+    pub(crate) const fn hard_limits(&self) -> HardLimits {
+        self.hard_limits
     }
 }
 
@@ -2441,7 +2367,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn mutation_builder_caches_tree_key_and_stages_raw_validated_values() {
+    async fn mutation_builder_validates_tree_keys_and_stages_raw_validated_values() {
         use crate::api::{FieldId, FieldSchema, IndexConfig, Metric, Value};
         use crate::storage::test_support::{id, pk};
         use crate::storage::values::{LeafEntry, TreeManifest};
@@ -2514,13 +2440,6 @@ mod tests {
             .expect("first manifest put");
         assert_eq!(
             raw_builder
-                .last_validated_tree_key
-                .as_ref()
-                .map(TreeKey::as_bytes),
-            Some(tk1.as_bytes())
-        );
-        assert_eq!(
-            raw_builder
                 .put(
                     bad_tm,
                     PersistentValue::TreeManifest(TreeManifest::new(tid1, pk(1)))
@@ -2535,13 +2454,6 @@ mod tests {
                 PersistentValue::TreeManifest(TreeManifest::new(tid2, pk(1))),
             )
             .expect("second manifest put");
-        assert_eq!(
-            raw_builder
-                .last_validated_tree_key
-                .as_ref()
-                .map(TreeKey::as_bytes),
-            Some(tk2.as_bytes())
-        );
         raw_builder
             .put_raw_validated(key1.clone(), raw_entry.clone())
             .expect("raw leaf put 1");

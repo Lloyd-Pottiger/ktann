@@ -219,8 +219,8 @@ impl fmt::Debug for TreeKey {
     }
 }
 
-/// The stable redacted Tree Key hash attached to verification issues and
-/// trace spans (ADR 0019, design `runtime-operations.md` section 5).
+/// The stable redacted Tree Key hash attached to verification issues
+/// (ADR 0019, design `runtime-operations.md` section 6).
 #[must_use]
 pub(crate) fn tree_key_hash(tree_key: &TreeKey) -> [u8; 32] {
     let first = xxh3_128_with_seed(tree_key.as_bytes(), TREE_KEY_HASH_DOMAIN);

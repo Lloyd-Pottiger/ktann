@@ -15,6 +15,6 @@ Every index-scoped key begins with the big-endian `LogicalIndexId` so index
 drop owns one contiguous range, while tree-local keys group by immutable
 8-byte `TreeId` and `PartitionKey` so one partition forms one clearable prefix
 with fixed-size keys independent of `TreeKey` length, alongside one immutable
-`TreeReverse` entry (`0x04 / [tree_id] / [0u64]`) per tree binding `TreeId`
+`TreeReverse` entry (`0x04 / [tree_id]`) per tree binding `TreeId`
 back to its canonical `TreeKey`. See
 [Storage](../design/storage.md#5-logical-keyspace).

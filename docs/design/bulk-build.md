@@ -226,7 +226,7 @@ with `InvalidArgument`.
 | `scatter_records(i)` | `ScatterSummary` | per-shard rows, per-bucket IDs, scatter-unit bitset | `merge_summaries`, `shard_map` |
 | `shard_map` | `ShardMap` | remap, heavy-tree roles, `BulkBuildOptions`, ID splitters, counts, Build Units | `claim`, every unit |
 | `EmitShard(d)` | `ShardUpper { tree: h, shard: d }` | `(PartitionKey, TrainedCentroid)` of shard `d`'s leaves (2-level) or local level-2 nodes (3+-level) | `EmitTreeTop(h)` |
-| `EmitShard(d)` | `ShardLocations { shard: d, bucket }` | `(id, tree_id, leaf_pk)` | `EmitRecords(bucket)` |
+| `EmitShard(d)` | `ShardLocations { shard: d, bucket }` | Per-tree `(tree_id, xxh3_128(tree_key))` table plus `(id, tree_id, leaf_pk)` | `EmitRecords(bucket)` |
 
 `merge_summaries` combines `ScatterSummary` artifacts associatively so engines
 can tree-reduce the `O(scatter units x shards)` counts before the driver; it
@@ -334,7 +334,7 @@ write the backend. Internally each receipt carries:
 | `records`, `leaf_entries`, `kvs` | Vector Records, Leaf Entries, and total serving KVs written |
 | `partitions` | Closed Partition Key spans `(TreeId, first, last)` written; `ROOT` is the span `[1, 1]` |
 | `tree_manifests` | `(TreeKey, TreeId, root)` of every `TreeManifest` + `TreeReverse` pair written |
-| `location_digest`, `entry_digest` | 128-bit wrapping `xxh3_128` sums of `RecordLocation` and `LeafEntry` membership `(tree_id, pk, id, fields)` |
+| `location_digest`, `entry_digest` | 128-bit wrapping `xxh3_128` sums of `RecordLocation` and `LeafEntry` membership `(tree_key, tree_id, pk, id, fields)` |
 | `partition_digest`, `child_digest` | 128-bit wrapping `xxh3_128` sums of non-root partition centroids `(tree_id, pk, centroid)` and of Child Entries `(tree_id, child_pk, centroid)` |
 
 Digests are 128-bit homomorphic multiset hashes (wrapping `u128` sums of

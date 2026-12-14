@@ -63,10 +63,11 @@ const KIND_MANIFEST: u8 = 0x00;
 const KIND_RECORD_GROUP: u8 = 0x01;
 const KIND_LEAF_COUNTER: u8 = 0x02;
 const KIND_TREE_MANIFEST: u8 = 0x03;
-const KIND_PARTITION: u8 = 0x04;
-const KIND_BUILD_STATE: u8 = 0x05;
-const KIND_KEY_ALLOCATOR: u8 = 0x06;
-const KIND_MAINTENANCE_HINT: u8 = 0x07;
+const KIND_TREE_REVERSE: u8 = 0x04;
+const KIND_PARTITION: u8 = 0x05;
+const KIND_BUILD_STATE: u8 = 0x06;
+const KIND_KEY_ALLOCATOR: u8 = 0x07;
+const KIND_MAINTENANCE_HINT: u8 = 0x08;
 
 const RECORD_VALUE: u8 = 0x00;
 const RECORD_LOCATION: u8 = 0x01;
@@ -131,7 +132,7 @@ pub enum LogicalKey {
         /// The canonical Tree Key.
         tree_key: TreeKey,
     },
-    /// An immutable `TreeId -> TreeKey` reverse binding stored at `0x04 / [tree_id] / [0u64]`.
+    /// An immutable `TreeId -> TreeKey` reverse binding (`0x04 / [tree_id]`).
     TreeReverse {
         /// The owning Logical Index ID.
         index: LogicalIndexId,
@@ -469,6 +470,16 @@ fn slice_terminal_record_id(key: &Bytes, offset: usize) -> Result<Bytes> {
     Ok(key.slice(offset..))
 }
 
+/// Decodes a nonzero big-endian [`TreeId`] from the start of `bytes`.
+fn decode_tree_id(bytes: &[u8]) -> Result<TreeId> {
+    TreeId::new(u64::from_be_bytes(take_array::<8>(bytes)?)).map_err(|_| corrupt())
+}
+
+/// Decodes a nonzero big-endian [`PartitionKey`] from the start of `bytes`.
+fn decode_partition_key_id(bytes: &[u8]) -> Result<PartitionKey> {
+    PartitionKey::new(u64::from_be_bytes(take_array::<8>(bytes)?)).map_err(|_| corrupt())
+}
+
 /// Decodes a terminal Index Name.
 fn decode_name(bytes: &[u8]) -> Result<IndexName> {
     let name = std::str::from_utf8(bytes).map_err(|_| corrupt())?;
@@ -559,9 +570,9 @@ pub fn key_allocator_key(index: LogicalIndexId) -> Vec<u8> {
     bytes
 }
 
-/// Contiguous serving-data range (`RecordGroup`, `LeafCounter`, `TreeManifest`, and
-/// `Partition` keys `[0x01..0x05)`) owned by `index`, excluding `Manifest` (`0x00`) and
-/// `BuildState` (`0x05`).
+/// Contiguous serving-data range (`RecordGroup`, `LeafCounter`, `TreeManifest`,
+/// `TreeReverse`, and `Partition` keys `[0x01..0x06)`) owned by `index`,
+/// excluding `Manifest` (`0x00`) and `BuildState` (`0x06`).
 #[must_use]
 pub(crate) fn serving_data_range(index: LogicalIndexId) -> KeyRange {
     let mut start = index_prefix_with_extra(index, 1);
@@ -644,6 +655,12 @@ fn record_group_key(index: LogicalIndexId, id: &Bytes, subkind: u8) -> Result<Ve
     Ok(bytes)
 }
 
+/// The exact encoded length of `TreeManifest` for `tree_key`.
+#[must_use]
+pub(crate) fn tree_manifest_key_len(tree_key: &TreeKey) -> usize {
+    INDEX_PREFIX_BYTES + 1 + tree_key.as_bytes().len()
+}
+
 /// The Tree Manifest directory key for `tree_key` in `index`.
 #[must_use]
 pub fn tree_manifest_key(index: LogicalIndexId, tree_key: &TreeKey) -> Vec<u8> {
@@ -654,14 +671,16 @@ pub fn tree_manifest_key(index: LogicalIndexId, tree_key: &TreeKey) -> Vec<u8> {
     bytes
 }
 
-/// The immutable reverse binding key `[ index prefix ][ 0x04 ][ tree_id ][ 0u64 ]`,
-/// sorting strictly before every partition (`pk >= 1`) of `tree_id`.
+/// The exact encoded length of every `TreeReverse` key (`18` bytes).
+pub(crate) const TREE_REVERSE_KEY_LEN: usize = INDEX_PREFIX_BYTES + 1 + TREE_ID_BYTES;
+
+/// The immutable reverse binding key `[ index prefix ][ 0x04 ][ tree_id ]`,
+/// sorting directly after `TreeManifest` (`0x03`) and before `Partition` (`0x05`).
 #[must_use]
 pub fn tree_reverse_key(index: LogicalIndexId, tree_id: TreeId) -> Vec<u8> {
-    let mut bytes = index_prefix_with_extra(index, 1 + TREE_ID_BYTES + PARTITION_KEY_BYTES);
-    bytes.push(KIND_PARTITION);
+    let mut bytes = index_prefix_with_extra(index, TREE_REVERSE_KEY_LEN - INDEX_PREFIX_BYTES);
+    bytes.push(KIND_TREE_REVERSE);
     bytes.extend_from_slice(&tree_id.get().to_be_bytes());
-    bytes.extend_from_slice(&0_u64.to_be_bytes());
     bytes
 }
 
@@ -725,12 +744,11 @@ pub(crate) fn tree_leaf_counter_range(index: LogicalIndexId, tree_id: TreeId) ->
 /// index-owned key `key` in a merged `(tree id, partition key)` walk of the
 /// partition bodies.
 ///
-/// Partition keys embed `[ tree id ][ partition key ]` right after their kind
-/// byte (with `TreeReverse` at `pk = 0` sorting strictly before every
-/// `LeafCounter` of the same tree since counters carry `pk >= 1`), so a counter
-/// precedes or shares the owner of a partition key exactly when its suffix is
-/// byte-wise `<=` the partition key's suffix. Keys sorting before the partition
-/// family never follow a counter; keys after it follow every one.
+/// Partition keys (`0x05`) embed `[ tree id ][ partition key ]` right after
+/// their kind byte, so a counter precedes or shares the owner of a partition
+/// key exactly when its suffix is byte-wise `<=` the partition key's suffix.
+/// Keys sorting before the partition family (including `TreeReverse` at `0x04`)
+/// never follow a counter; keys after it follow every one.
 pub(crate) fn leaf_counter_precedes(counter: &[u8], key: &[u8]) -> bool {
     let (Some(counter_suffix), Some(&kind)) = (
         counter.get(INDEX_PREFIX_BYTES + 1..),
@@ -1073,11 +1091,8 @@ fn decode_index_key(types: &[DataType], key: &Bytes, offset: usize) -> Result<Lo
             if tail.len() != TREE_ID_BYTES + PARTITION_KEY_BYTES {
                 return Err(corrupt());
             }
-            let tree_id =
-                TreeId::new(u64::from_be_bytes(take_array::<8>(tail)?)).map_err(|_| corrupt())?;
-            let partition =
-                PartitionKey::new(u64::from_be_bytes(take_array::<8>(&tail[TREE_ID_BYTES..])?))
-                    .map_err(|_| corrupt())?;
+            let tree_id = decode_tree_id(tail)?;
+            let partition = decode_partition_key_id(&tail[TREE_ID_BYTES..])?;
             Ok(LogicalKey::LeafCounter {
                 index,
                 tree_id,
@@ -1088,6 +1103,14 @@ fn decode_index_key(types: &[DataType], key: &Bytes, offset: usize) -> Result<Lo
             index,
             tree_key: TreeKey::from_encoded(types, key.slice(rest..))?,
         }),
+        KIND_TREE_REVERSE => {
+            let tail = &key[rest..];
+            if tail.len() != TREE_ID_BYTES {
+                return Err(corrupt());
+            }
+            let tree_id = decode_tree_id(tail)?;
+            Ok(LogicalKey::TreeReverse { index, tree_id })
+        }
         KIND_PARTITION => decode_partition_key(index, key, rest),
         KIND_MAINTENANCE_HINT => decode_maintenance_hint_key(index, key, rest),
         _ => Err(corrupt()),
@@ -1119,16 +1142,9 @@ fn decode_record_group(index: LogicalIndexId, key: &Bytes, offset: usize) -> Res
 /// in `key`.
 fn decode_partition_key(index: LogicalIndexId, key: &Bytes, offset: usize) -> Result<LogicalKey> {
     let tail = &key[offset..];
-    let tree_id = TreeId::new(u64::from_be_bytes(take_array::<8>(tail)?)).map_err(|_| corrupt())?;
+    let tree_id = decode_tree_id(tail)?;
     let after_tree = tail.get(TREE_ID_BYTES..).ok_or_else(corrupt)?;
-    let raw_pk = u64::from_be_bytes(take_array::<8>(after_tree)?);
-    if raw_pk == 0 {
-        if after_tree.len() != PARTITION_KEY_BYTES {
-            return Err(corrupt());
-        }
-        return Ok(LogicalKey::TreeReverse { index, tree_id });
-    }
-    let partition = PartitionKey::new(raw_pk).map_err(|_| corrupt())?;
+    let partition = decode_partition_key_id(after_tree)?;
     let subkind = *after_tree.get(PARTITION_KEY_BYTES).ok_or_else(corrupt)?;
     let terminal_offset = offset + TREE_ID_BYTES + PARTITION_KEY_BYTES + 1;
     let terminal = key.get(terminal_offset..).ok_or_else(corrupt)?;
@@ -1154,8 +1170,7 @@ fn decode_partition_key(index: LogicalIndexId, key: &Bytes, offset: usize) -> Re
             if terminal.len() != PARTITION_KEY_BYTES {
                 return Err(corrupt());
             }
-            let child = PartitionKey::new(u64::from_be_bytes(take_array::<8>(terminal)?))
-                .map_err(|_| corrupt())?;
+            let child = decode_partition_key_id(terminal)?;
             Ok(LogicalKey::ChildEntry {
                 index,
                 tree_id,
@@ -1186,12 +1201,8 @@ fn decode_maintenance_hint_key(
         return Err(corrupt());
     }
     let bucket = u16::from_be_bytes(take_array::<2>(tail)?);
-    let tree_id =
-        TreeId::new(u64::from_be_bytes(take_array::<8>(&tail[2..])?)).map_err(|_| corrupt())?;
-    let partition = PartitionKey::new(u64::from_be_bytes(take_array::<8>(
-        &tail[2 + TREE_ID_BYTES..],
-    )?))
-    .map_err(|_| corrupt())?;
+    let tree_id = decode_tree_id(&tail[2..])?;
+    let partition = decode_partition_key_id(&tail[2 + TREE_ID_BYTES..])?;
     if bucket != maintenance_hint_bucket(tree_id, partition) {
         return Err(corrupt());
     }
@@ -1254,8 +1265,8 @@ fn hint_bucket_prefix(index: LogicalIndexId, bucket: Option<u16>) -> Vec<u8> {
     prefix
 }
 
-/// The contiguous range of every key (reverse binding and partition bodies)
-/// owned by one tree in the `Partition` family.
+/// The contiguous range of every partition key owned by one tree in the
+/// `Partition` (`0x05`) family.
 pub(crate) fn tree_partition_range(index: LogicalIndexId, tree_id: TreeId) -> KeyRange {
     let mut start = index_prefix_with_extra(index, 1 + TREE_ID_BYTES);
     start.push(KIND_PARTITION);
@@ -1394,7 +1405,7 @@ mod tests {
             maintenance_hint_key(index, tree_id, partition).len(),
             MAINTENANCE_HINT_KEY_LEN
         );
-        assert_eq!(tree_reverse_key(index, tree_id).len(), LEAF_COUNTER_KEY_LEN);
+        assert_eq!(tree_reverse_key(index, tree_id).len(), TREE_REVERSE_KEY_LEN);
     }
 
     #[test]

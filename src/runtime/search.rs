@@ -55,6 +55,7 @@ use crate::search::traverse::{LeafObserver, TraversalRequest, traverse};
 use crate::storage::ReadLogicalTxn;
 use crate::storage::backend::{Backend, ReadOps, ScanLimits};
 use crate::storage::keys::{self, TreeKey};
+use crate::storage::tree_manifest;
 use crate::storage::values::{
     IndexManifest, LeafCounter, PartitionHeader, StoredHeader, TreeManifest,
 };
@@ -364,18 +365,21 @@ async fn search_attempt<B: Backend>(
     Ok(outcome)
 }
 
-/// Opens one read transaction and coalesces Manifest validation, `TreeManifest`
-/// lookup, and speculative root `PartitionHeader` prefetch (using the Runtime's
-/// advisory `cached_root` hint) into one startup `batch_get`.
+/// Opens one read transaction and coalesces Manifest validation with either
+/// speculative root `[Header, LeafCounter]` prefetch (on a warm `RootHintCache`
+/// hit or zero-Tree-Key default, reading zero `TreeManifest` keys in RTT 1) or
+/// `TreeManifest` lookup (on a cold keyed cache miss).
 ///
 /// Validates the persisted Manifest first via zero-allocation `memcmp`
 /// (falling back to full decode on mismatch) so lifecycle errors
-/// (`IndexNotFound` / `IndexBuilding`) and identity
-/// mismatches always take strict precedence over missing or corrupt data keys.
-/// When `TreeManifest.root == cached_root` (the 99.9999% steady state), the
-/// prefetched root Header is validated and reused with zero extra RTTs; on a
-/// rare root-split flip, `root_hints` is updated and traversal fetches the new
-/// root Header in the same snapshot.
+/// (`IndexNotFound` / `IndexBuilding`) and identity mismatches always take
+/// strict precedence over missing or corrupt data keys. On a warm hint hit,
+/// `StoredHeader::is_root()` proves `(hint_tree_id, hint_root)` is still the
+/// active root (`header.is_root() == (partition == TreeManifest.root)` in every
+/// committed snapshot); on a missing or non-root hinted Header (empty tree or
+/// rare root-split flip), falls back to reading `TreeManifest` in the same
+/// snapshot, updates `root_hints`, and fails closed on missing/stale root
+/// authority.
 async fn open_coalesced_search<'b, 'm, 'f, B: Backend>(
     backend: &'b B,
     handle_manifest: &'m IndexManifest,
@@ -390,25 +394,24 @@ async fn open_coalesced_search<'b, 'm, 'f, B: Backend>(
     let mut raw = backend.begin_read().await?;
     let index = handle_manifest.logical_index_id();
     let owned_empty;
-    let (tree_key, tree_manifest_key) = match exact_tree_key {
+    let tree_key = match exact_tree_key {
         None => {
             owned_empty = TreeKey::encode(&[], &[])?;
-            let key = handle_manifest
-                .zero_tree_manifest_key()
-                .ok_or_else(|| Error::new(ErrorKind::Backend))?;
-            (&owned_empty, key)
+            &owned_empty
         }
-        Some(tree_key) => (tree_key, keys::tree_manifest_key(index, tree_key).into()),
+        Some(tree_key) => tree_key,
     };
     let hint = root_hints.get(index, tree_key);
     let keys = match hint {
         Some((hint_tree_id, hint_root)) => vec![
             handle_manifest.manifest_key(),
-            tree_manifest_key,
             keys::header_key(index, hint_tree_id, hint_root).into(),
             keys::leaf_counter_key(index, hint_tree_id, hint_root).into(),
         ],
-        None => vec![handle_manifest.manifest_key(), tree_manifest_key],
+        None => vec![
+            handle_manifest.manifest_key(),
+            keys::tree_manifest_key(index, tree_key).into(),
+        ],
     };
     let expected_len = keys.len();
     let values = raw.batch_get(keys).await?;
@@ -417,7 +420,58 @@ async fn open_coalesced_search<'b, 'm, 'f, B: Backend>(
     }
     let mut values = values.into_iter();
     validate_raw_active_manifest(values.next().flatten(), handle_manifest)?;
-    let txn = ReadLogicalTxn::for_index(raw, handle_manifest);
+    let mut txn = ReadLogicalTxn::for_index(raw, handle_manifest);
+
+    if let Some((hint_tree_id, hint_root)) = hint {
+        let header_bytes = values.next().flatten();
+        let counter_bytes = values.next().flatten();
+        let saw_hint_data = header_bytes.is_some() || counter_bytes.is_some();
+        if let Some(header_bytes) = header_bytes {
+            let stored = StoredHeader::decode_raw_for_partition(hint_root, header_bytes)?;
+            if stored.is_root() {
+                let counter = counter_bytes.map(LeafCounter::decode_raw).transpose()?;
+                let header = stored.with_counter(counter)?;
+                let enumeration = TreeKeyEnumeration::from_present_tree(
+                    handle_manifest,
+                    tree_key,
+                    hint_tree_id,
+                    hint_root,
+                    filter,
+                )?;
+                let prefetched = (!enumeration.trees().is_empty()).then_some(header);
+                return Ok((txn, enumeration, prefetched));
+            }
+        }
+        // Fallback in the same snapshot: empty index, absent exact tree key,
+        // or rare root-split flip where `hint_root` is no longer the root.
+        let Some(tree_manifest) =
+            tree_manifest::read_tree_manifest_with(&mut txn, index, tree_key).await?
+        else {
+            if saw_hint_data {
+                return Err(Error::new(ErrorKind::Corruption));
+            }
+            return Ok((txn, TreeKeyEnumeration::empty(), None));
+        };
+        let actual_tree_id = tree_manifest.tree_id();
+        let actual_root = tree_manifest.root();
+        let enumeration = TreeKeyEnumeration::from_present_tree(
+            handle_manifest,
+            tree_key,
+            actual_tree_id,
+            actual_root,
+            filter,
+        )?;
+        if enumeration.trees().is_empty() {
+            return Ok((txn, enumeration, None));
+        }
+        if (actual_tree_id, actual_root) == (hint_tree_id, hint_root) {
+            // `TreeManifest` still names `(hint_tree_id, hint_root)`, yet its
+            // Header was missing or not marked as a root in this same snapshot.
+            return Err(Error::new(ErrorKind::Corruption));
+        }
+        root_hints.note(index, tree_key, actual_tree_id, actual_root);
+        return Ok((txn, enumeration, None));
+    }
 
     let Some(tree_manifest_bytes) = values.next().flatten() else {
         return Ok((txn, TreeKeyEnumeration::empty(), None));
@@ -432,25 +486,8 @@ async fn open_coalesced_search<'b, 'm, 'f, B: Backend>(
         actual_root,
         filter,
     )?;
-    if enumeration.trees().is_empty() {
-        return Ok((txn, enumeration, None));
-    }
-
-    if hint != Some((actual_tree_id, actual_root)) {
+    if !enumeration.trees().is_empty() {
         root_hints.note(index, tree_key, actual_tree_id, actual_root);
-        return Ok((txn, enumeration, None));
     }
-
-    let header_bytes = values
-        .next()
-        .flatten()
-        .ok_or_else(|| Error::new(ErrorKind::Corruption))?;
-    let counter = values
-        .next()
-        .flatten()
-        .map(LeafCounter::decode_raw)
-        .transpose()?;
-    let header =
-        StoredHeader::decode_raw_for_partition(actual_root, header_bytes)?.with_counter(counter)?;
-    Ok((txn, enumeration, Some(header)))
+    Ok((txn, enumeration, None))
 }
