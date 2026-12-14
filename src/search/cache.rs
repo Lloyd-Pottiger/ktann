@@ -33,7 +33,7 @@ pub(crate) use internal::{BodyEntries, CachedBody, InternalBody};
 pub(crate) use leaf::{LeafBody, LeafColumn, LeafColumns, LeafColumnsBuilder};
 pub(crate) use loader::{
     BODY_PREFETCH_BATCH, BODY_PREFETCH_MAX_BYTES, BODY_SCAN_LIMITS, BodyRequest, BodyScan,
-    estimated_leaf_body_bytes, leg_scan_limits, load_bodies_lockstep, load_internal_body,
+    LeafSizeObserver, leg_scan_limits, load_bodies_lockstep, load_internal_body,
     visit_internal_bodies,
 };
 pub(crate) use store::{

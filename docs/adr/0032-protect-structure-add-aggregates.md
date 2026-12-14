@@ -31,7 +31,9 @@ Storage follows one rule: structure is protected, aggregates are commutative.
   that moves the leaf's incoming edge leaves the leaf reachable and does not
   abort the write. Two writers to one leaf conflict only on the same Record ID.
 - Exposure and `begin_merge` protect only structure; drain batches also
-  protect the `LeafEntry` and `RecordLocation` of each record they move. Atomic
+  protect the `RecordLocation` of each record they move (its Leaf Entry needs
+  no protection: every writer of a Leaf Entry also writes that location, and a
+  drained source gains no entries). Atomic
   split and merge, which move a snapshot's exact entries, and completion,
   which needs an exact zero, additionally protect the source's counter.
 - Because writers do not protect exact counts, concurrent writers can jointly push

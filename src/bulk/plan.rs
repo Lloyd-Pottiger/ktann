@@ -27,9 +27,9 @@ const SUPER_SAMPLES_PER_CENTER: usize = 64;
 const MAX_ID_BUCKETS: u64 = 4_096;
 const TARGET_ID_BUCKET_ROWS: u64 = 16_384;
 /// Records-unit bytes per bucket entry beyond `4 x` its Record ID: the decoded
-/// `(id, frame)` reference and `(id, Tree Key, Partition Key)` location plus both input
-/// encodings, each of which holds one copy of the ID.
-pub(crate) const ID_BUCKET_ENTRY_OVERHEAD: u64 = 160;
+/// `(id, frame)` reference and `(id, Tree ID, Partition Key, record fingerprint)` location
+/// plus both input encodings, each of which holds one copy of the ID.
+pub(crate) const ID_BUCKET_ENTRY_OVERHEAD: u64 = 176;
 const DEFAULT_SHARD_TARGET_ROWS: u64 = 16_384;
 pub(crate) const MAX_TOTAL_SHARDS: usize = 65_536;
 const SUPER_INDEX_MIN_CENTERS: usize = 256;

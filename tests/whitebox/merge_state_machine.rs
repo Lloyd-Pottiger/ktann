@@ -182,7 +182,8 @@ async fn relocate_merge_leaf<T: WriteTxn>(
     topology::relocate_raw_leaf_entries(txn, tree_id, &locked, &moves).await
 }
 
-/// Reads one update-protected raw leaf drain candidate inside the caller's transaction.
+/// Reads one raw leaf drain candidate, protecting its Record Location, inside
+/// the caller's transaction.
 async fn read_raw_drain_candidate<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
     tree_id: TreeId,
@@ -1438,7 +1439,7 @@ async fn a_concurrent_delete_conflicts_with_a_drain_batch_and_the_retry_skips_it
     trim_leaf(&index, &backend, &manifest, &key, source, 12, &mut records).await;
     start_merge(&backend, &manifest, tree_id, source).await;
 
-    // The drain's update-protected entry read conflicts with a concurrent
+    // The drain's update-protected Record Location read conflicts with a concurrent
     // delete of the same record.
     let victim = leaf_member_ids(&backend, &manifest, &key, source)
         .await

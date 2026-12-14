@@ -317,7 +317,7 @@ trip:
   leaves read `LeafCounter` only, while the leading cold leaves, capped by
   `BODY_PREFETCH_BATCH` and the wave byte cap
   `BODY_PREFETCH_MAX_BYTES.min(working_byte_limit)` (at a max-capacity leaf
-  estimate each), pipeline `LeafCounter` point gets and first-page
+  estimate each, see below), pipeline `LeafCounter` point gets and first-page
   `LeafCenter..LeafEntries` scans concurrently in one round trip via
   `ReadLogicalTxn::batch_get_and_scan_raw`. `LeafCounter` validation and
   `prepare_visit` still execute first in exact deterministic frontier order so
@@ -335,22 +335,36 @@ metadata/body batching path while preserving deterministic visit order.
 
 Cache body misses load via unified `scan_bodies_lockstep`: up to
 `BODY_PREFETCH_BATCH = 512` misses per wave, admitted while their estimated
-decoded bytes stay within the wave byte cap (`BODY_PREFETCH_MAX_BYTES = 64 MiB`
-within `working_byte_limit`; a single larger partition is always admitted),
-issue `batch_scan_raw_validated` in lockstep across continuation pages,
-validating complete body counts before batch-installing into `PartitionCache`.
-Estimates count entry codes and a Record ID allowance but not filter fields, so
-the cap is enforced on raw page bytes instead: in every round, including the
-speculative first pages, each active leg pages an even share of the wave cap,
-at least 128 KiB (`BODY_PREFETCH_MAX_BYTES / BODY_PREFETCH_BATCH`) and at most
-`BODY_SCAN_LIMITS` (8,192 items / 4 MiB). A round thus reads at most the cap
-(or `legs * 128 KiB` under a smaller working limit, never above 64 MiB), plus
-one oversized first item per leg; legs left unfinished get a larger share in
-the next round. A full 512-leg wave gives each leg 128 KiB, which holds a
-default-capacity 768D leaf (about 78-93 KB raw with 8-36 byte Record IDs) in one
-page, and a lone 4,096-child 768D internal partition still loads in one 4 MiB
-page; field-heavy or overfull leaves, or a large internal partition sharing a
-wave with many leaves, take extra rounds instead of exceeding the cap.
+bytes stay within the wave byte cap (`BODY_PREFETCH_MAX_BYTES = 64 MiB` within
+`working_byte_limit`; a single larger partition is always admitted), issue
+`batch_scan_raw_validated` in lockstep across continuation pages, validating
+complete body counts before batch-installing into `PartitionCache`. An internal
+body's estimate is exact from its child count. A leaf's is its entry count
+(padded to whole FastScan blocks) times the larger of a static allowance (sign
+code plus 112 bytes: the raw entry's key prefix, tag, and factors and a 64-byte
+Record ID allowance, which also covers the decoded form) and the mean bytes per
+entry the search has observed, plus its center. Observations come from every
+leaf body the search visits and from the speculative first pages, which arrive
+before the first wave is admitted, so waves of leaves with large filter fields
+or Record IDs shrink until their decoded bodies, held until the wave is
+visited, fit the cap (plus one partition, and up to the observed mean's error
+across leaves). The only leaves admitted before any observation are cold
+leaves without a speculative first page, such as single-leaf tree roots, in
+a search's first wave.
+
+Raw page bytes are capped per round as a backstop: in every round, including
+the speculative first pages, each active leg pages an even share of twice the
+wave cap, at most `BODY_SCAN_LIMITS` (8,192 items / 4 MiB). A round thus reads
+at most twice the cap plus one oversized first item per leg, and legs left
+unfinished get a larger share in the next round. Since admission keeps a
+wave's mean estimate within `cap / legs`, a body within twice that mean
+completes in its first page: under the 64 MiB cap a wave of near-full
+default-capacity (512-entry) leaves with Record IDs up to 64 bytes admits at
+most 512, 422, or 257 leaves at 768, 1,536, or 3,072 dimensions (estimates
+108, 159, and 260 KB), giving each leg at least 262, 318, or 522 KB against
+raw leaves of at most 107, 157, or 257 KB, so the wave loads in one round. A
+large internal partition sharing a wave with many small leaves can take extra
+rounds instead of exceeding the cap.
 CPU work scheduling (`CoopBudget` yielding) is governed by
 [Runtime ownership](runtime-operations.md#1-runtime-ownership).
 

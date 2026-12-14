@@ -1435,12 +1435,13 @@ fn leaf_center_cache_serves_hits_falls_back_to_leaf_bodies_respects_bounds_and_e
     small.assert_invariants();
 }
 
-/// Field-heavy leaves whose bodies exceed any entry-count estimate still keep
-/// every lockstep round within the wave's raw byte cap: each leg pages an even
-/// share, and unfinished legs continue in later rounds. Without a cap, one
-/// round reads every body whole.
+/// Field-heavy leaves whose bodies far exceed their admission estimate still
+/// keep every lockstep round within twice the wave's byte cap (plus one
+/// oversized first item per leg): each leg pages an even share, and unfinished
+/// legs continue in later rounds. Without a cap, one round reads every body
+/// whole.
 #[tokio::test]
-async fn field_heavy_lockstep_rounds_stay_within_the_wave_byte_cap() {
+async fn field_heavy_lockstep_rounds_stay_within_twice_the_wave_byte_cap() {
     let fields = (0..4)
         .map(|i| FieldSchema::new(format!("blob{i}"), DataType::String))
         .collect::<Result<Vec<_>>>()
@@ -1471,8 +1472,9 @@ async fn field_heavy_lockstep_rounds_stay_within_the_wave_byte_cap() {
             data.insert(key, encode(&manifest, &PersistentValue::LeafEntry(entry)));
         }
     }
+    let max_item = data.iter().map(|(k, v)| k.len() + v.len()).max().unwrap();
     let counts = vec![entries; leaves as usize];
-    let cap = 512 * 1024;
+    let cap = 256 * 1024;
     let mut per_round = Vec::new();
     for round_bytes in [cap, usize::MAX] {
         let mut txn = ReadLogicalTxn::for_index(mock_txn(data.clone()), &manifest);
@@ -1495,10 +1497,72 @@ async fn field_heavy_lockstep_rounds_stay_within_the_wave_byte_cap() {
         per_round.push(txn.into_raw().batch_scan_bytes);
     }
     let total: usize = data.iter().map(|(k, v)| k.len() + v.len()).sum();
-    assert!(total > 3 * cap, "the fixture must exceed the cap");
-    assert!(per_round[0].len() > 1 && per_round[0].iter().all(|&bytes| bytes <= cap));
+    assert!(total > 6 * cap, "the fixture must exceed twice the cap");
+    let bound = 2 * cap + leaves as usize * max_item;
+    assert!(per_round[0].len() > 1 && per_round[0].iter().all(|&bytes| bytes <= bound));
     assert_eq!(per_round[0].iter().sum::<usize>(), total);
     assert_eq!(per_round[1], vec![total]);
+}
+
+/// Common shapes keep one lockstep round per cold wave: a wave of near-full
+/// default-capacity (512-entry) leaves admitted under the 64 MiB cap by
+/// [`LeafSizeObserver`] gives each leg a page share that holds a whole raw leaf
+/// with Record IDs up to 64 bytes at 768, 1,536, and 3,072 dimensions.
+#[tokio::test]
+async fn near_full_leaves_of_common_shapes_load_in_one_wave_round() {
+    let cap = super::BODY_PREFETCH_MAX_BYTES;
+    for dimension in [768_usize, 1_536, 3_072] {
+        let manifest = test_manifest(
+            7,
+            IndexConfig::new(dimension, Metric::L2).expect("config"),
+            [7; 32],
+        );
+        let vector: Vec<f32> = (0..dimension).map(|d| (d % 7) as f32 - 3.0).collect();
+        let code = ValidatedRaBitQ::encode_origin(&vector)
+            .map(ValidatedRaBitQ::into_bytes)
+            .expect("code");
+        let estimate = super::LeafSizeObserver::default().leaf_body_bytes(512, dimension);
+        // Legs one wave admits: at most `BODY_PREFETCH_BATCH`, and as many
+        // estimated full leaves as fit the cap.
+        let legs = (cap / estimate).min(super::BODY_PREFETCH_BATCH);
+        for id_len in [36_usize, 64] {
+            let entries = 510_u32;
+            let (key, value) = center_item(&manifest, 1);
+            let mut data = BTreeMap::from([(key, value)]);
+            for i in 0..entries {
+                let mut id = vec![b'r'; id_len];
+                id[..4].copy_from_slice(&i.to_be_bytes());
+                let key = keys::leaf_entry_key(index(), tree_id(), pk(1), &Bytes::from(id))
+                    .expect("leaf entry key");
+                let entry = LeafEntry::new(Vec::new(), code.clone());
+                data.insert(key, encode(&manifest, &PersistentValue::LeafEntry(entry)));
+            }
+            let raw: usize = data.iter().map(|(k, v)| k.len() + v.len()).sum();
+            assert!(
+                raw <= estimate,
+                "{dimension}D/{id_len}B: {raw} > {estimate}"
+            );
+            // One leg alone under `cap / legs` gets the page share each of
+            // `legs` legs gets under `cap`.
+            let mut txn = ReadLogicalTxn::for_index(mock_txn(data), &manifest);
+            load_bodies_lockstep(
+                &mut txn,
+                &manifest,
+                leaf_scans(&manifest, &[entries], 3),
+                None,
+                BODY_SCAN_LIMITS,
+                cap / legs,
+                &|| Ok(()),
+            )
+            .await
+            .expect("near-full leaf load");
+            assert_eq!(
+                txn.into_raw().scans,
+                1,
+                "{dimension}D/{id_len}B leaf of {raw} bytes must load in one round"
+            );
+        }
+    }
 }
 
 /// A cold 768D `InternalBody` exceeding both 2 MiB wire bytes and 2,048 items

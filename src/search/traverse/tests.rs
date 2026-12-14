@@ -1432,6 +1432,102 @@ async fn effective_leaves_wave_floor_anti_starvation_and_level_three_expansion()
     }
 }
 
+/// Cold waves of field-heavy leaves, whose bodies far exceed the static
+/// per-entry allowance, stay within the wave byte cap: speculative first pages
+/// (an even share of twice the cap) reveal the entry size before admission, so
+/// each lockstep wave admits only as many leaves as fit the cap, and every
+/// round reads at most twice the cap plus one first item per leg.
+#[tokio::test]
+async fn field_heavy_cold_waves_hold_and_read_within_the_wave_byte_cap() {
+    let fields = vec![
+        FieldSchema::new("k", DataType::I64).expect("valid field"),
+        FieldSchema::new("x", DataType::I64).expect("valid field"),
+        FieldSchema::new("b1", DataType::String).expect("valid field"),
+        FieldSchema::new("b2", DataType::String).expect("valid field"),
+    ];
+    let config = IndexConfig::new(DIMENSION, Metric::L2)
+        .and_then(|config| config.with_leaf_partition_entries(1, 64))
+        .and_then(|config| config.with_fields(fields))
+        .and_then(|config| config.with_tree_key_fields(vec![FieldId(0)]))
+        .expect("valid config");
+    let manifest =
+        IndexManifest::new(IndexLifecycle::Active, id(1), config, SEED).expect("manifest");
+    let mut f = Fixture::with_manifest(manifest);
+    let tree = f.tree(0);
+    let (leaves, entries) = (32_u64, 64_u32);
+    f.header(&tree, 1, 2, leaves as u32, PartitionState::Ready);
+    for i in 0..leaves {
+        let leaf = 2 + i;
+        let dist = (i + 1) as f32;
+        f.child(&tree, 1, leaf, [dist, 0.0]);
+        f.header(&tree, leaf, 1, entries, PartitionState::Ready);
+        for j in 0..entries {
+            let blob = Value::String("b".repeat(1_024));
+            let entry = LeafEntry::new(
+                vec![Value::I64(0), blob.clone(), blob],
+                quantize([dist, j as f32 * 0.01]),
+            );
+            let record_id = Bytes::from(format!("l{leaf}e{j}"));
+            f.upsert(
+                keys::leaf_entry_key(f.index(), tree, pk(leaf), &record_id).expect("key"),
+                PersistentValue::LeafEntry(entry),
+            );
+        }
+    }
+    let leaf_raw = |leaf: u64| -> usize {
+        let range_start = keys::leaf_center_key(f.index(), tree, pk(leaf));
+        f.items
+            .iter()
+            .filter(|(k, _)| k.starts_with(&range_start[..range_start.len() - 1]))
+            .filter(|(k, _)| k.len() >= range_start.len())
+            .map(|(k, v)| k.len() + v.len())
+            .sum()
+    };
+    let min_leaf_raw = (2..2 + leaves).map(leaf_raw).min().unwrap();
+    let max_item = f
+        .items
+        .iter()
+        .map(|(k, v)| k.len() + v.len())
+        .max()
+        .unwrap();
+
+    let cap = 1 << 20;
+    let (outcome, raw) = f
+        .one(&tree, 200, leaves as u32)
+        .rerank_cap(1)
+        .working_bytes(cap)
+        .run()
+        .await;
+    assert_eq!(outcome.unwrap().visited_partitions(), 1 + leaves as u32);
+    assert!(
+        leaves as usize * min_leaf_raw > 4 * cap,
+        "the fixture must exceed the cap"
+    );
+
+    // Every round, the speculative one included, reads within twice the cap.
+    for (&legs, &bytes) in raw.batch_scan_sizes.iter().zip(&raw.batch_scan_bytes) {
+        assert!(
+            bytes <= 2 * cap + legs * max_item,
+            "{legs} legs read {bytes}"
+        );
+    }
+    // Each lockstep wave's first round has one leg per admitted miss (their
+    // speculative pages are partial), so the largest round bounds the decoded
+    // bytes a wave holds: at most the cap plus one admitted body.
+    let mut lockstep = raw.batch_scan_sizes.clone();
+    for &(_, spec_legs) in &raw.batch_get_and_scan_sizes {
+        if spec_legs > 0 {
+            let pos = lockstep.iter().position(|&n| n == spec_legs).unwrap();
+            lockstep.remove(pos);
+        }
+    }
+    let max_wave = lockstep.iter().copied().max().unwrap();
+    assert!(
+        max_wave * min_leaf_raw <= cap + min_leaf_raw,
+        "a wave admitted {max_wave} leaves of {min_leaf_raw} bytes under a {cap}-byte cap"
+    );
+}
+
 #[tokio::test]
 async fn may_match_refill_waves_batch_body_scans_in_constant_rounds_and_match_warm_cache() {
     // 10% match density across 64-entry leaves (6 matching entries / 64) under

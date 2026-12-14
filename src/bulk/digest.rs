@@ -8,26 +8,23 @@ use crate::api::{PartitionKey, TreeId};
 use crate::search::rabitq::CodeRef;
 use crate::storage::digest::{Domain, MultisetDigest};
 
-/// Hashes one `(Tree ID, Leaf Partition Key, Record ID, canonical fields, vector
-/// fingerprint)` membership binding. `vector_fp` is the 64-bit fingerprint of the record's
-/// canonical vector bits, so a vector that differs between the pass coding its Leaf Entry
-/// and the pass writing its `VectorRecord` breaks conservation. Each record's Tree Key is
-/// bound to its Tree ID separately, by the per-tree Tree Key digests carried in
-/// `ShardLocations`.
+/// Hashes one `(Tree ID, Leaf Partition Key, Record ID, canonical fields)` membership
+/// binding. Each record's Tree Key is bound to its Tree ID separately, by the per-tree
+/// Tree Key digests carried in `ShardLocations`, and its vector and leaf fields to the
+/// routed row its Leaf Entry was coded from by the per-location record fingerprint that
+/// `EmitRecords` checks.
 #[must_use]
 pub(crate) fn membership_digest(
     tree_id: TreeId,
     partition: PartitionKey,
     id: &[u8],
     fields_bytes: &[u8],
-    vector_fp: u64,
 ) -> MultisetDigest {
     MultisetDigest::element(Domain::BulkMembership, |e| {
         e.u64(tree_id.get())
             .u64(partition.get())
             .bytes(id)
-            .bytes(fields_bytes)
-            .u64(vector_fp);
+            .bytes(fields_bytes);
     })
 }
 
@@ -59,15 +56,15 @@ mod tests {
         let code = CentroidCode::quantize(&[1.0, 2.0]).unwrap();
         let (t, pk) = (TreeId::new(3).unwrap(), PartitionKey::new(4).unwrap());
         let got = [
-            membership_digest(t, pk, b"id", b"f", 5).to_be_bytes(),
+            membership_digest(t, pk, b"id", b"f").to_be_bytes(),
             edge_digest(t, pk, code.code_ref(), 0.25).to_be_bytes(),
         ];
         assert_eq!(
             got,
             [
                 [
-                    0xe8, 0xed, 0x35, 0x8f, 0x6e, 0xd7, 0xdd, 0x9f, 0x13, 0x62, 0x00, 0xb4, 0x0a,
-                    0xc4, 0x55, 0x04
+                    0xc6, 0x7a, 0x29, 0x75, 0xf0, 0xfc, 0x34, 0x46, 0x66, 0x1e, 0x25, 0xb5, 0xbb,
+                    0x29, 0xee, 0x3d
                 ],
                 [
                     0xb1, 0xc8, 0x26, 0xf0, 0x0b, 0x2a, 0xe2, 0x07, 0x89, 0xba, 0x82, 0x85, 0xf0,
@@ -82,14 +79,13 @@ mod tests {
         let sum = |items: &[MultisetDigest]| items.iter().copied().sum::<MultisetDigest>();
         let (t1, t2) = (TreeId::new(1).unwrap(), TreeId::new(2).unwrap());
         let (pk1, pk2) = (PartitionKey::new(1).unwrap(), PartitionKey::new(2).unwrap());
-        let m1 = membership_digest(t1, pk1, b"id1", b"fields-a", 7);
-        let m2 = membership_digest(t1, pk2, b"id2", b"fields-b", 7);
+        let m1 = membership_digest(t1, pk1, b"id1", b"fields-a");
+        let m2 = membership_digest(t1, pk2, b"id2", b"fields-b");
         assert_eq!(sum(&[m1, m2]), sum(&[m2, m1]));
-        assert_ne!(m1, membership_digest(t2, pk1, b"id1", b"fields-a", 7));
-        assert_ne!(m1, membership_digest(t1, pk2, b"id1", b"fields-a", 7));
-        assert_ne!(m1, membership_digest(t1, pk1, b"id2", b"fields-a", 7));
-        assert_ne!(m1, membership_digest(t1, pk1, b"id1", b"fields-x", 7));
-        assert_ne!(m1, membership_digest(t1, pk1, b"id1", b"fields-a", 8));
+        assert_ne!(m1, membership_digest(t2, pk1, b"id1", b"fields-a"));
+        assert_ne!(m1, membership_digest(t1, pk2, b"id1", b"fields-a"));
+        assert_ne!(m1, membership_digest(t1, pk1, b"id2", b"fields-a"));
+        assert_ne!(m1, membership_digest(t1, pk1, b"id1", b"fields-x"));
 
         let c1 = CentroidCode::quantize(&[1.0, 2.0, 3.0, 4.0]).unwrap();
         let c2 = CentroidCode::quantize(&[1.0, 2.0, 3.0, 5.0]).unwrap();
@@ -102,7 +98,7 @@ mod tests {
             edge_digest(t1, pk1, c1.code_ref(), -0.0)
         );
         assert_ne!(
-            membership_digest(t1, pk1, b"", b"", 0),
+            membership_digest(t1, pk1, b"", b""),
             edge_digest(t1, pk1, c1.code_ref(), 0.0)
         );
     }

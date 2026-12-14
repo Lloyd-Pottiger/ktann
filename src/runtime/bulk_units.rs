@@ -285,9 +285,9 @@ impl<B: Backend> ChunkCommitPipeline<B> {
     }
 
     /// Drains every lane once the producers finished with `body`, first stopping the lanes
-    /// when `body` failed, and returns the first failure: a lane error when a lane had
-    /// already failed before `body` finished (`body` then holds at most the stand-in
-    /// error that stopped it), otherwise `body`'s error. On success it waits for the
+    /// when `body` failed, and returns the first failure, preferring the lane error when a
+    /// lane had already failed before `body` finished (`body` may then hold the stand-in
+    /// error that stopped it or a failure of its own), otherwise `body`'s error. On success it waits for the
     /// backend to make every chunk durable ([`Backend::sync_commits`]), since chunk
     /// commits may be acknowledged earlier.
     pub(crate) async fn finish<T>(mut self, body: Result<T>) -> Result<T> {
@@ -922,8 +922,10 @@ pub(crate) enum SortedRecordSource<'a> {
 /// `locs` before sending any KV, then streams `VectorRecord`, `OpaquePayload`, and
 /// `RecordLocation` in strictly ascending Record-ID order under `memory_share`.
 ///
-/// Records that disagree with `locs` (a missing, extra, or reordered Record ID, or another
-/// Tree Key) mean the caller's source changed since Scatter and fail with
+/// Records that disagree with `locs` (a missing, extra, or reordered Record ID, another
+/// Tree Key, or a vector or leaf field whose record fingerprint differs from the routed
+/// row's) mean the caller's source changed since Scatter and fail before that record's
+/// KVs are sent, with
 /// `InvalidArgument` in both record forms; spilled frames are a copy of that source, so
 /// only undecodable spill bytes are `Corruption`. Like [`run_unit_body`], `check` also
 /// fails once a commit lane of `sender` failed.
@@ -969,7 +971,7 @@ pub(crate) fn emit_records_body(
     let mut batch_bytes = 0_usize;
     let mut prev_id: Option<Bytes> = None;
 
-    for (idx, (expected_id, tree_id, leaf)) in locs.into_iter().enumerate() {
+    for (idx, (expected_id, tree_id, leaf, expected_fp)) in locs.into_iter().enumerate() {
         if idx.is_multiple_of(256) {
             check()?;
         }
@@ -1014,7 +1016,11 @@ pub(crate) fn emit_records_body(
             }
         };
 
-        let vector_fp = source::record_vector_fingerprint(dimension, &record_bytes)?;
+        if source::serving_record_fingerprint(dimension, &record_bytes, &fields_bytes)?
+            != expected_fp
+        {
+            return Err(Error::invalid_argument());
+        }
         let entry_bytes = record_bytes
             .len()
             .saturating_add(payload_bytes.as_ref().map_or(0, Bytes::len))
@@ -1025,7 +1031,6 @@ pub(crate) fn emit_records_body(
             tree_id,
             leaf,
             fields_bytes,
-            vector_fp,
             record_bytes,
             payload_bytes,
         });

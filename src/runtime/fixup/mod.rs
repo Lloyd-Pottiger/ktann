@@ -245,16 +245,18 @@ impl FixupQueue {
 
     /// Returns whether the running `key`'s turn, ending with `execution`
     /// (`None` when the turn was aborted), goes back in line through
-    /// [`Self::yield_back`]: a yielded turn always does, and a settled turn
-    /// does when the key was offered again while it ran (its snapshot may
-    /// predate that offer). A stalled or retired turn never does, so
-    /// `HintScanner`'s stall parking and jittered error backoff govern its
-    /// retry; [`Self::finish`] then clears its rerun mark.
+    /// [`Self::yield_back`]: a yielded turn always does, and a settled or
+    /// stalled turn does when the key was offered again while it ran (its
+    /// snapshot may predate that offer). Only a fresh offer sets that mark, so a
+    /// stalled key cannot loop without new commits; unmarked, it stays under
+    /// `HintScanner`'s stall parking. A retired turn never does, so jittered
+    /// error backoff governs its retry; [`Self::finish`] then clears its rerun
+    /// mark.
     fn requeue_after(&mut self, key: &FixupKey, execution: Option<FixupExecution>) -> bool {
         match execution {
             Some(FixupExecution::Yielded) => true,
-            Some(FixupExecution::Settled) => self.rerun.remove(key),
-            Some(FixupExecution::Stalled | FixupExecution::Retired) | None => false,
+            Some(FixupExecution::Settled | FixupExecution::Stalled) => self.rerun.remove(key),
+            Some(FixupExecution::Retired) | None => false,
         }
     }
 
@@ -555,17 +557,28 @@ mod tests {
     }
 
     #[test]
-    fn a_rerun_mark_requeues_only_settled_or_yielded_turns() {
+    fn a_rerun_mark_requeues_settled_stalled_or_yielded_turns() {
         let m = manifest(1);
         let mut queue = FixupQueue::new(4);
-        // Stalled and retired turns (including transient errors) and aborted
-        // turns leave their retry to `HintScanner` stall parking and backoff:
-        // the mark is consumed by `finish`, which releases the slot.
-        for execution in [
-            Some(FixupExecution::Stalled),
-            Some(FixupExecution::Retired),
-            None,
-        ] {
+        // A stalled turn whose key was offered again while it ran goes back in
+        // line like a settled one; unmarked, it stays parked.
+        for marked in [true, false] {
+            assert_eq!(queue.offer(key(&m, 1, 1), &m), FixupAdmission::Enqueued);
+            let running = queue.pop().expect("pending");
+            if marked {
+                assert_eq!(queue.offer(key(&m, 1, 1), &m), FixupAdmission::Duplicate);
+            }
+            assert_eq!(
+                queue.requeue_after(&running.key, Some(FixupExecution::Stalled)),
+                marked
+            );
+            queue.finish(&running.key);
+        }
+
+        // Retired turns (including transient errors) and aborted turns leave
+        // their retry to `HintScanner` backoff: the mark is consumed by
+        // `finish`, which releases the slot.
+        for execution in [Some(FixupExecution::Retired), None] {
             assert_eq!(queue.offer(key(&m, 1, 1), &m), FixupAdmission::Enqueued);
             let running = queue.pop().expect("pending");
             assert_eq!(queue.offer(key(&m, 1, 1), &m), FixupAdmission::Duplicate);

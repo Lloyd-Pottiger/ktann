@@ -74,10 +74,12 @@ or storage. Eligibility follows the committed Header: threshold-crossing
 healthy `Ready` and `ReceivingSplit` targets are not. A duplicate offer of a
 pending key coalesces; a duplicate offer of a running key, whether direct or
 admitted from a `HintScanner` page, also coalesces but requeues the key when
-its turn ends settled (or yielded), because that turn may have read its
-snapshot before the offering commit and settled on stale state. A stalled or
-failed turn is not requeued: its retry stays under `HintScanner` stall parking
-and jittered error backoff. Queue full or
+its turn ends settled, stalled, or yielded, because that turn may have read its
+snapshot before the offering commit and settled or stalled on stale state. A
+turn stalls when a merge (a `Merging` source or a `Ready` merge candidate) has
+no legal same-level `Ready` target; without such an offer a stalled key stays
+parked until a same-tree topology completion, and a failed turn is not requeued
+but retried under jittered error backoff. Queue full or
 worker loss is observable without affecting correctness.
 
 Every actionable partition carries an advisory zero-value `MaintenanceHint` key
@@ -112,8 +114,8 @@ low-frequency jittered background hint sweep
 `[interval / 2, interval]` jitter; `None` disables periodic sweeps so settled
 workers and `HintScanner` sleep indefinitely with zero polling) recovers
 orphaned hints left by crashed peer writers without reopening indexes. Each
-committed foreground write and each maintenance step that wrote arms a
-coalesced `1 s` confirmation scan of its index (waking `HintScanner` only when
+committed foreground write and each maintenance turn with a step that committed
+(or whose commit outcome is unknown) arms a coalesced `1 s` confirmation scan of its index (waking `HintScanner` only when
 the new deadline precedes both the index's schedule and the scanner's armed
 sleep deadline). A scan page reads the views of its hinted partitions in its own
 snapshot, evaluates remote-progress probes directly against those views, admits
