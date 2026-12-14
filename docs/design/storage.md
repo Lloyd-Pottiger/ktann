@@ -106,9 +106,10 @@ RocksDB (`ktann-rocksdb`) wraps plain `rocksdb::DB` with a shared
 `sync_commits` syncs with `DB::flush_wal(true)`), and native transactional
 `clear_range` via `WriteBatch::delete_range_cf`. Both `ReadTxn` and `WriteTxn` own an immutable
 native snapshot directly without pinning a worker thread or blocking permit
-across `.await`. Point reads first run inline at RocksDB's memory-only
-`ReadTier::BlockCache` (memtable and block cache, never storage IO); only keys
-that need storage IO are re-read from the same snapshot under a short-lived
+across `.await`. Point reads first run inline as per-key `Get`s at RocksDB's
+memory-only `ReadTier::BlockCache` (memtable and block cache, never storage
+IO; batched `MultiGet` does not honor that tier); only keys that need storage
+IO are re-read with one `MultiGet` from the same snapshot under a short-lived
 `BlockingPermit` (`block_in_place` on multi-thread runtimes, inline on
 `current_thread`), as are scans and the active group commit. `WriteTxn` stages puts, deletes, adds, and
 range clears in an in-memory read-your-writes overlay; commit validates

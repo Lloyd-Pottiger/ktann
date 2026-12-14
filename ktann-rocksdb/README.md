@@ -127,11 +127,16 @@ supported natively via `WriteBatch::delete_range_cf` in the same synced WAL
 write as puts and deletes.
 
 The adapter requires a Tokio runtime; both multi-thread and current-thread
-runtimes are supported. Point reads (`get` and `batch_get`) first read the
-snapshot at RocksDB's memory-only `ReadTier::BlockCache` inline on the async
-worker: such a read never performs storage IO, so it needs no permit or
-worker hand-off. Keys it cannot serve are re-read from the same snapshot under
-a blocking permit, so results are unchanged. `RocksDbConfig::blocking_resource_limit`
+runtimes are supported. Point reads (`get` and `batch_get`) first read each
+key from the snapshot with a single-key `Get` at RocksDB's memory-only
+`ReadTier::BlockCache`, inline on the async worker: such a read is served from
+the memtable or block cache and never issues storage IO, so it needs no permit
+or worker hand-off. Batched `MultiGet` is not used for this probe because it
+does not honor that tier (it still reads uncached first data blocks). Keys the
+probe cannot serve are re-read with one `MultiGet` from the same snapshot under
+a blocking permit, so results are unchanged. With `allow_mmap_reads`, a probe
+of a memory-mapped SST may still page-fault, so leave mmap reads off when
+async workers must not block on storage. `RocksDbConfig::blocking_resource_limit`
 bounds concurrent in-flight native RocksDB calls that may block on storage
 (those point-read fallbacks, scans, `sync_commits` WAL syncs, and active
 group-commit leaders) and

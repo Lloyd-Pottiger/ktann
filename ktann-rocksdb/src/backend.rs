@@ -4,10 +4,11 @@
 //! prefix `00 "ktann-rocksdb" <len: u8> <namespace> <logical-key>` on plain
 //! [`rocksdb::DB`]. Both [`RocksDbReadTxn`] and [`RocksDbWriteTxn`] capture an
 //! immutable native snapshot directly without pinning a worker thread or
-//! blocking permit across `.await` points. Point reads first run inline at
-//! RocksDB's memory-only `ReadTier::BlockCache`; only keys that need storage
-//! IO, scans, and group commits acquire a [`BlockingPermit`] across one short
-//! synchronous native call.
+//! blocking permit across `.await` points. Point reads first run inline as
+//! per-key memory-only `ReadTier::BlockCache` reads (batched `MultiGet` does
+//! not honor that tier); only keys that need storage IO, scans, and group
+//! commits acquire a [`BlockingPermit`] across one short synchronous native
+//! call.
 //!
 //! [`RocksDbWriteTxn`] stages puts, deletes, adds, and range clears in an
 //! in-memory read-your-writes overlay. Commit validates protected keys against
@@ -309,8 +310,9 @@ impl fmt::Debug for RocksDbBackend {
 /// A consistent RocksDB read transaction.
 ///
 /// Owns one immutable native snapshot directly without pinning a blocking
-/// permit across `.await` points. Each short native read acquires a blocking
-/// permit only for the duration of the RocksDB call.
+/// permit across `.await` points. Point reads first run inline as memory-only
+/// reads; only reads that need storage IO and scans acquire a blocking permit,
+/// for the duration of one RocksDB call.
 pub struct RocksDbReadTxn<'backend> {
     database: &'backend DB,
     default_cf: &'backend ColumnFamily,
@@ -330,8 +332,9 @@ impl fmt::Debug for RocksDbReadTxn<'_> {
 /// An atomic RocksDB write transaction with snapshot reads and read-your-writes.
 ///
 /// Holds an immutable native snapshot plus an in-memory overlay of staged
-/// mutations and cleared ranges, acquiring a blocking permit only across each
-/// synchronous native read or group commit.
+/// mutations and cleared ranges. Point reads first run inline as memory-only
+/// reads; reads that need storage IO, scans, and the group commit acquire a
+/// blocking permit only across one synchronous native call.
 pub struct RocksDbWriteTxn<'backend> {
     database: &'backend DB,
     default_cf: &'backend ColumnFamily,
@@ -427,7 +430,13 @@ impl Backend for RocksDbBackend {
 impl ReadOps for RocksDbReadTxn<'_> {
     async fn get(&mut self, key: Bytes) -> Result<Option<Bytes>> {
         let key = self.prefix.encode_key(&key)?;
-        snapshot_get(&self.snapshot, self.blocking, &key).await
+        snapshot_get(
+            &self.snapshot,
+            (self.database, self.default_cf),
+            self.blocking,
+            &key,
+        )
+        .await
     }
 
     async fn batch_get(&mut self, keys: Vec<Bytes>) -> Result<Vec<Option<Bytes>>> {
@@ -556,20 +565,38 @@ impl ReadOps for RocksDbWriteTxn<'_> {
     async fn get(&mut self, key: Bytes) -> Result<Option<Bytes>> {
         let physical = self.prefix.encode_key(&key)?;
         if !self.has_overlay() {
-            return snapshot_get(&self.snapshot, self.blocking, &physical).await;
+            return snapshot_get(
+                &self.snapshot,
+                (self.database, self.default_cf),
+                self.blocking,
+                &physical,
+            )
+            .await;
         }
         match self.writes.get(&physical) {
             Some(StagedWrite::Put(value)) => Ok(Some(value.clone())),
             Some(StagedWrite::Delete) => Ok(None),
             Some(StagedWrite::Add(operands)) => {
-                let base = snapshot_get(&self.snapshot, self.blocking, &physical).await?;
+                let base = snapshot_get(
+                    &self.snapshot,
+                    (self.database, self.default_cf),
+                    self.blocking,
+                    &physical,
+                )
+                .await?;
                 Ok(Some(fold_adds(base.as_deref(), operands)))
             }
             None => {
                 if sorted_ranges_contain(&self.clears, &physical) {
                     return Ok(None);
                 }
-                snapshot_get(&self.snapshot, self.blocking, &physical).await
+                snapshot_get(
+                    &self.snapshot,
+                    (self.database, self.default_cf),
+                    self.blocking,
+                    &physical,
+                )
+                .await
             }
         }
     }
@@ -747,14 +774,7 @@ async fn snapshot_batch_get_and_scan(
                 let values = if keys.is_empty() {
                     Vec::new()
                 } else {
-                    batch_get(
-                        snapshot,
-                        db_cf,
-                        prefix,
-                        keys,
-                        ReadTier::All,
-                        &mut Vec::new(),
-                    )?
+                    batch_get(snapshot, db_cf, prefix, keys)?
                 };
                 let pages = batch_scan(snapshot, prefix, &physical_ranges, limits)?;
                 Ok((values, pages))
@@ -1028,82 +1048,100 @@ fn get<D: DBAccess>(snapshot: &SnapshotWithThreadMode<'_, D>, key: &[u8]) -> Res
         .map_err(map_operation_error)
 }
 
-/// Reads one physical key from `snapshot` only if it is resident in the
-/// memtable or block cache; `Ok(None)` means the read would need storage IO.
-fn get_resident<D: DBAccess>(
-    snapshot: &SnapshotWithThreadMode<'_, D>,
+/// Reads physical `key` at RocksDB's memory-only `ReadTier::BlockCache`
+/// through `read_options` (which carry it and the snapshot); `Ok(None)` means
+/// the read would need storage IO.
+///
+/// Only single-key reads honor this tier: in the pinned RocksDB, batched
+/// `MultiGet` still reads uncached first data blocks from storage.
+fn get_resident(
+    (database, cf): (&DB, &ColumnFamily),
+    read_options: &ReadOptions,
     key: &[u8],
 ) -> Result<Option<Option<Bytes>>> {
-    let mut read_options = ReadOptions::default();
-    read_options.set_read_tier(ReadTier::BlockCache);
-    match snapshot.get_pinned_opt(key, read_options) {
+    match database.get_pinned_cf_opt(cf, key, read_options) {
         Ok(value) => Ok(Some(value.map(|slice| Bytes::copy_from_slice(&slice)))),
-        Err(error) if needs_io(&error, ReadTier::BlockCache) => Ok(None),
+        Err(error) if error.kind() == RocksErrorKind::Incomplete => Ok(None),
         Err(error) => Err(map_operation_error(error)),
     }
 }
 
-/// Whether `error` only reports that a [`ReadTier::BlockCache`] read needs
-/// storage IO.
-fn needs_io(error: &RocksError, tier: ReadTier) -> bool {
-    matches!(tier, ReadTier::BlockCache) && error.kind() == RocksErrorKind::Incomplete
+/// Memory-only read options over `snapshot`.
+fn resident_read_options(snapshot: &SnapshotWithThreadMode<'_, DB>) -> ReadOptions {
+    let mut read_options = ReadOptions::default();
+    read_options.set_snapshot(snapshot);
+    read_options.set_read_tier(ReadTier::BlockCache);
+    read_options
+}
+
+/// Reads every logical key of `keys` that is resident in the memtable or
+/// block cache with one memory-only point read per key, never touching
+/// storage. Returns the values in caller order and the caller positions that
+/// would need storage IO (left `None`).
+fn batch_get_resident(
+    snapshot: &SnapshotWithThreadMode<'_, DB>,
+    db_cf: (&DB, &ColumnFamily),
+    prefix: &PhysicalPrefix,
+    keys: &[Bytes],
+) -> Result<(Vec<Option<Bytes>>, Vec<usize>)> {
+    let read_options = resident_read_options(snapshot);
+    let mut physical = Vec::with_capacity(prefix.bytes.len() + 64);
+    let mut values = Vec::with_capacity(keys.len());
+    let mut missing = Vec::new();
+    for (index, key) in keys.iter().enumerate() {
+        physical.clear();
+        physical.extend_from_slice(&prefix.bytes);
+        physical.extend_from_slice(key);
+        match get_resident(db_cf, &read_options, &physical)? {
+            Some(value) => values.push(value),
+            None => {
+                values.push(None);
+                missing.push(index);
+            }
+        }
+    }
+    Ok((values, missing))
 }
 
 /// Reads one physical key from `snapshot`, inline when it is resident in the
 /// memtable or block cache and otherwise under a blocking permit.
 ///
-/// A [`ReadTier::BlockCache`] read never performs storage IO, so it runs on
-/// the async worker without a permit or a `block_in_place` worker hand-off.
-/// A key it cannot serve is re-read with [`ReadTier::All`] from the same
-/// snapshot, so the result equals a single blocking read.
-async fn snapshot_get<D: DBAccess>(
-    snapshot: &SnapshotWithThreadMode<'_, D>,
+/// The memory-only read never performs storage IO, so it runs on the async
+/// worker without a permit or a `block_in_place` worker hand-off. A key it
+/// cannot serve is re-read with `ReadTier::All` from the same snapshot, so
+/// the result equals a single blocking read.
+async fn snapshot_get(
+    snapshot: &SnapshotWithThreadMode<'_, DB>,
+    db_cf: (&DB, &ColumnFamily),
     blocking: &BlockingPool,
     key: &[u8],
 ) -> Result<Option<Bytes>> {
-    if let Some(value) = blocking.run_resident(|| get_resident(snapshot, key))? {
+    let read_options = resident_read_options(snapshot);
+    if let Some(value) = blocking.run_resident(|| get_resident(db_cf, &read_options, key))? {
         return Ok(value);
     }
     let permit = blocking.acquire().await?;
     permit.run(|| get(snapshot, key))
 }
 
-/// Reads `keys` from `snapshot`, serving memtable- and block-cache-resident
-/// values inline and reading only the rest under one blocking permit; see
-/// [`snapshot_get`]. Results are in caller order.
+/// Reads `keys` from `snapshot`: resident values inline with per-key
+/// memory-only reads, and only the rest with one batched `MultiGet` under a
+/// blocking permit; see [`snapshot_get`]. Results are in caller order.
 async fn snapshot_batch_get(
     snapshot: &SnapshotWithThreadMode<'_, DB>,
-    (database, cf): (&DB, &ColumnFamily),
+    db_cf: (&DB, &ColumnFamily),
     prefix: &PhysicalPrefix,
     blocking: &BlockingPool,
     keys: &[Bytes],
 ) -> Result<Vec<Option<Bytes>>> {
-    let mut missing = Vec::new();
-    let mut values = blocking.run_resident(|| {
-        batch_get(
-            snapshot,
-            (database, cf),
-            prefix,
-            keys,
-            ReadTier::BlockCache,
-            &mut missing,
-        )
-    })?;
+    let (mut values, missing) =
+        blocking.run_resident(|| batch_get_resident(snapshot, db_cf, prefix, keys))?;
     if missing.is_empty() {
         return Ok(values);
     }
     let rest: Vec<Bytes> = missing.iter().map(|&index| keys[index].clone()).collect();
     let permit = blocking.acquire().await?;
-    let fetched = permit.run(|| {
-        batch_get(
-            snapshot,
-            (database, cf),
-            prefix,
-            &rest,
-            ReadTier::All,
-            &mut Vec::new(),
-        )
-    })?;
+    let fetched = permit.run(|| batch_get(snapshot, db_cf, prefix, &rest))?;
     for (index, value) in missing.into_iter().zip(fetched) {
         values[index] = value;
     }
@@ -1111,26 +1149,17 @@ async fn snapshot_batch_get(
 }
 
 /// Scatters deduplicated native multi-get results back to caller positions.
-///
-/// Under [`ReadTier::BlockCache`], keys that would need storage IO are
-/// appended to `missing` (every caller position) instead of failing.
 fn scatter_batch_values<V>(
     values: &mut [Option<Bytes>],
     order: &[usize],
     groups: &[(usize, usize)],
     results: impl IntoIterator<Item = std::result::Result<Option<V>, RocksError>>,
     mut into_bytes: impl FnMut(V) -> Bytes,
-    (tier, missing): (ReadTier, &mut Vec<usize>),
 ) -> Result<()> {
     for (&(group_start, group_end), result) in groups.iter().zip(results) {
-        let value = match result {
-            Ok(value) => value.map(&mut into_bytes),
-            Err(error) if needs_io(&error, tier) => {
-                missing.extend_from_slice(&order[group_start..group_end]);
-                continue;
-            }
-            Err(error) => return Err(map_operation_error(error)),
-        };
+        let value = result
+            .map(|value| value.map(&mut into_bytes))
+            .map_err(map_operation_error)?;
         if let Some((&last, duplicates)) = order[group_start..group_end].split_last() {
             for &index in duplicates {
                 values[index] = value.clone();
@@ -1141,11 +1170,9 @@ fn scatter_batch_values<V>(
     Ok(())
 }
 
-/// Reads `keys` from `snapshot` at read tier `tier` in sorted physical-key
-/// order via RocksDB's `batched_multi_get_cf_opt(sorted_input = true)` with
-/// pinned value slices, deduplicating repeated keys and mapping results back
-/// to caller order. Caller positions a [`ReadTier::BlockCache`] read cannot
-/// serve without storage IO are appended to `missing` and left `None`.
+/// Reads `keys` from `snapshot` in sorted physical-key order via RocksDB's
+/// `batched_multi_get_cf_opt(sorted_input = true)` with pinned value slices,
+/// deduplicating repeated keys and mapping results back to caller order.
 ///
 /// Callers have already checked every logical key against the key-length limit.
 fn batch_get(
@@ -1153,19 +1180,10 @@ fn batch_get(
     (database, cf): (&DB, &ColumnFamily),
     prefix: &PhysicalPrefix,
     keys: &[Bytes],
-    tier: ReadTier,
-    missing: &mut Vec<usize>,
 ) -> Result<Vec<Option<Bytes>>> {
     if keys.len() == 1 {
         let physical_key = prefix.encode_key(&keys[0])?;
-        if matches!(tier, ReadTier::All) {
-            return Ok(vec![get(snapshot, &physical_key)?]);
-        }
-        let value = get_resident(snapshot, &physical_key)?;
-        if value.is_none() {
-            missing.push(0);
-        }
-        return Ok(vec![value.flatten()]);
+        return Ok(vec![get(snapshot, &physical_key)?]);
     }
     // PhysicalPrefix prepends a constant prefix, so logical byte order matches
     // physical key order in RocksDB.
@@ -1179,7 +1197,6 @@ fn batch_get(
     let mut groups: Vec<(usize, usize)> = Vec::with_capacity(chunk_capacity);
     let mut read_options = ReadOptions::default();
     read_options.set_snapshot(snapshot);
-    read_options.set_read_tier(tier);
 
     let mut start = 0;
     while start < order.len() {
@@ -1216,7 +1233,6 @@ fn batch_get(
             &groups,
             database.batched_multi_get_cf_opt(cf, key_slices, true, &read_options),
             |slice| Bytes::copy_from_slice(&slice),
-            (tier, missing),
         )?;
     }
     Ok(values)
@@ -1857,6 +1873,64 @@ mod tests {
                     "phase {phase}"
                 );
             }
+        }
+    }
+
+    /// The inline probe is truly memory-only: on a cold reopened database,
+    /// with the block cache disabled or a small LRU, it serves memtable keys,
+    /// reports every flushed key as missing, and reads zero storage blocks,
+    /// while the permit fallback's `MultiGet` does read them.
+    #[test]
+    fn memory_only_point_probe_reads_no_storage_blocks() {
+        use rocksdb::perf::{PerfContext, PerfMetric, PerfStatsLevel, set_perf_stats};
+
+        for small_cache in [false, true] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let mut options = Options::default();
+            options.create_if_missing(true);
+            let mut table = rocksdb::BlockBasedOptions::default();
+            if small_cache {
+                table.set_block_cache(&rocksdb::Cache::new_lru_cache(8 << 20));
+            } else {
+                table.disable_cache();
+            }
+            options.set_block_based_table_factory(&table);
+            let prefix = PhysicalPrefix::new(&BackendNamespace::new("probe").expect("namespace"));
+            let physical = |key: &[u8]| [prefix.bytes.as_ref(), key].concat();
+            let flushed: Vec<Bytes> = (0..4_u8).map(|i| Bytes::from(vec![b'f', i])).collect();
+            {
+                let db = open_database(&options, dir.path()).expect("open rocksdb");
+                for key in &flushed {
+                    db.put(physical(key), b"v").expect("put");
+                }
+                db.flush().expect("flush");
+            }
+            // Reopen so no data block is cached.
+            let db = open_database(&options, dir.path()).expect("reopen rocksdb");
+            db.put(physical(b"resident"), b"r").expect("put resident");
+            let cf = default_column_family(&db).expect("default column family");
+            let snapshot = db.snapshot();
+            let mut keys = flushed.clone();
+            keys.insert(1, Bytes::from_static(b"resident"));
+
+            set_perf_stats(PerfStatsLevel::EnableCount);
+            let mut perf = PerfContext::default();
+            perf.reset();
+            let (values, missing) =
+                batch_get_resident(&snapshot, (&db, cf), &prefix, &keys).expect("probe");
+            assert_eq!(perf.metric(PerfMetric::BlockReadCount), 0);
+            assert_eq!(missing, vec![0, 2, 3, 4]);
+            assert_eq!(values[1].as_deref(), Some(b"r".as_slice()));
+
+            perf.reset();
+            let fetched = batch_get(&snapshot, (&db, cf), &prefix, &flushed).expect("fallback");
+            assert!(perf.metric(PerfMetric::BlockReadCount) > 0);
+            assert!(
+                fetched
+                    .iter()
+                    .all(|value| value.as_deref() == Some(b"v".as_slice()))
+            );
+            set_perf_stats(PerfStatsLevel::Disable);
         }
     }
 

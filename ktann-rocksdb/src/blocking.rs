@@ -72,15 +72,10 @@ impl BlockingPool {
         })
     }
 
-    /// Asynchronously waits until every admitted blocking call finishes.
-    ///
-    /// Any number of callers may wait at once: the last release wakes every
-    /// registered waiter, and each waiter registers before checking the active
-    /// count so a release between the check and the wait is never missed.
-    /// Runs a native call that never blocks on storage IO (a memtable or
-    /// block-cache read) inline on the current thread, without a permit or a
-    /// worker hand-off, while still counting it as in flight for
-    /// [`Self::wait_for_idle`].
+    /// Runs a native call that never performs storage IO (a memory-only
+    /// `ReadTier::BlockCache` point read) inline on the current thread,
+    /// without a permit or a worker hand-off, while still counting it as in
+    /// flight for [`Self::wait_for_idle`].
     pub(crate) fn run_resident<T>(&self, operation: impl FnOnce() -> T) -> T {
         self.active.fetch_add(1, Ordering::AcqRel);
         let _in_flight = InFlight(self);
@@ -95,6 +90,11 @@ impl BlockingPool {
         }
     }
 
+    /// Asynchronously waits until every in-flight native call finishes.
+    ///
+    /// Any number of callers may wait at once: the last release wakes every
+    /// registered waiter, and each waiter registers before checking the active
+    /// count so a release between the check and the wait is never missed.
     pub(crate) async fn wait_for_idle(&self) {
         loop {
             let mut notified = std::pin::pin!(self.idle.notified());
