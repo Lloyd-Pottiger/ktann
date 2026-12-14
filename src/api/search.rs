@@ -11,7 +11,7 @@ const MAX_SCANNED_TREE_KEYS: u32 = 65_536;
 const DEFAULT_VISITED_PARTITIONS: u32 = 4_096;
 const MAX_VISITED_PARTITIONS: u32 = 16_384;
 /// Default leaf-level base beam width (design `search.md` section 6).
-pub(crate) const DEFAULT_LEAF_BEAM_SIZE: u32 = 192;
+pub(crate) const DEFAULT_LEAF_BEAM_SIZE: u32 = 196;
 /// Beam width is counted in partitions, so anything wider than the visited
 /// partition hard cap is guaranteed to exhaust that budget instead.
 pub(crate) const MAX_LEAF_BEAM_SIZE: u32 = MAX_VISITED_PARTITIONS;
@@ -108,7 +108,7 @@ impl SearchOptions {
     /// dimension: wider beams visit more partitions, all still charged to the
     /// visited-partition budget. When unset, the leaf-level base beam uses
     /// [`RuntimeConfig::default_leaf_beam_size`](super::RuntimeConfig::default_leaf_beam_size)
-    /// (default 192, design `search.md` section 6).
+    /// (default 196, design `search.md` section 6).
     pub fn with_leaf_beam_size(mut self, value: u32) -> Result<Self> {
         validate_override(value, MAX_LEAF_BEAM_SIZE)?;
         self.leaf_beam_size = Some(value);

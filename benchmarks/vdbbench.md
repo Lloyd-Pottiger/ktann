@@ -56,7 +56,7 @@ maximum below twice its minimum requires lowering that minimum explicitly.
 
 Construction uses a training sample cap of `1,024`, worker memory budget from
 `refinement_memory_bytes`, and a `64 GiB` scratch ceiling. Search uses exact
-internal routing with `DEFAULT_LEAF_BEAM_SIZE = 192` unless overridden, with
+internal routing with `DEFAULT_LEAF_BEAM_SIZE = 196` unless overridden, with
 engine-owned exact-rerank sizing for `k`.
 
 ## Running

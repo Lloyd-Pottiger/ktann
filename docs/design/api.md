@@ -259,7 +259,7 @@ The runtime defaults and caps are:
 | Scanned Tree Keys | `4,096` | `65,536` |
 | Visited partitions | `4,096` (`DEFAULT_VISITED_PARTITIONS`) | `16,384` |
 | Exact rerank pool capacity (engine-sized) | Engine-sized from `k` ([Search](search.md#63-candidate-selection)) | engine-owned for `k`; observational only |
-| Leaf beam size | `192` (`DEFAULT_LEAF_BEAM_SIZE`) | `16,384` |
+| Leaf beam size | `196` (`DEFAULT_LEAF_BEAM_SIZE`) | `16,384` |
 | Write beam size | `4` | `16,384` |
 
 Retry backoff starts at 1 ms, doubles to 100 ms, and applies full jitter in the
