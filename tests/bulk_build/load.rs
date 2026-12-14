@@ -93,6 +93,10 @@ impl Backend for Gated {
         self.memory.admission_budget()
     }
 
+    async fn sync_commits(&self) -> ktann::api::Result<()> {
+        self.memory.sync_commits().await
+    }
+
     async fn begin_read(&self) -> Result<MemoryReadTxn> {
         self.memory.begin_read().await
     }

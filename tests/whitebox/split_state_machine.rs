@@ -2311,6 +2311,10 @@ async fn atomic_leaf_split_falls_back_to_expose_on_concurrent_epoch_bump() {
             self.inner.admission_budget()
         }
 
+        async fn sync_commits(&self) -> ktann::api::Result<()> {
+            self.inner.sync_commits().await
+        }
+
         async fn begin_read(&self) -> ktann::api::Result<Self::ReadTxn<'_>> {
             self.inner.begin_read().await
         }
@@ -2560,6 +2564,10 @@ async fn worker_hot_leaf_split_drain_reuses_trained_routings_and_invalidates_on_
 
         fn admission_budget(&self) -> AdmissionBudget {
             self.inner.admission_budget()
+        }
+
+        async fn sync_commits(&self) -> ktann::api::Result<()> {
+            self.inner.sync_commits().await
         }
 
         async fn begin_read(&self) -> ktann::api::Result<Self::ReadTxn<'_>> {
@@ -2863,6 +2871,10 @@ async fn a_foreground_delete_inside_the_atomic_split_window_aborts_the_split() {
 
         fn admission_budget(&self) -> AdmissionBudget {
             self.inner.admission_budget()
+        }
+
+        async fn sync_commits(&self) -> ktann::api::Result<()> {
+            self.inner.sync_commits().await
         }
 
         async fn begin_read(&self) -> ktann::api::Result<Self::ReadTxn<'_>> {

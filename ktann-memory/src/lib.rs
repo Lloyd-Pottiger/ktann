@@ -112,6 +112,11 @@ impl Backend for MemoryBackend {
         }
     }
 
+    /// Every commit is visible (the only durability Memory offers) when acknowledged.
+    async fn sync_commits(&self) -> Result<()> {
+        Ok(())
+    }
+
     async fn begin_read(&self) -> Result<MemoryReadTxn> {
         #[cfg(feature = "test-support")]
         let lease = self.control.admit()?;

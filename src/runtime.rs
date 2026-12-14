@@ -1429,6 +1429,10 @@ mod tests {
             }
         }
 
+        async fn sync_commits(&self) -> crate::api::Result<()> {
+            Ok(())
+        }
+
         async fn shutdown(&self) {
             self.shutdowns.fetch_add(1, Ordering::SeqCst);
         }

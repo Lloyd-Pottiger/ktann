@@ -1280,5 +1280,34 @@ async fn only_sorted_run_commits_defer_their_wal_sync() {
         .expect("stage run");
     mixed.put(key(b"c"), key(b"1")).await.expect("stage put");
     mixed.commit().await.expect("commit mixed");
-    assert!(synced() > after_barrier, "any other write syncs its commit");
+    let mut last = synced();
+    assert!(last > after_barrier, "any other write syncs its commit");
+
+    // A point write whose key lies inside a run's range is still a point
+    // write: its commit syncs even though the range covers its conflict evidence.
+    for point in ["put", "delete", "add"] {
+        let mut txn = backend
+            .begin_write()
+            .await
+            .expect("begin run + point write");
+        txn.put_sorted_run(vec![(key(b"d/1"), key(b"1")), (key(b"d/3"), key(b"3"))])
+            .await
+            .expect("stage run");
+        match point {
+            "put" => txn.put(key(b"d/2"), key(b"2")).await,
+            "delete" => txn.delete(key(b"d/2")).await,
+            _ => {
+                txn.batch_mutate(vec![Mutation::Add {
+                    key: key(b"d/2"),
+                    operand: Bytes::copy_from_slice(&1_u64.to_le_bytes()),
+                }])
+                .await
+            }
+        }
+        .expect("stage point write inside the run");
+        txn.commit().await.expect("commit run + point write");
+        let now = synced();
+        assert!(now > last, "a run plus a {point} inside its range syncs");
+        last = now;
+    }
 }

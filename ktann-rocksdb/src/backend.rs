@@ -67,7 +67,9 @@ const PHYSICAL_PREFIX_HEADER: &[u8] = b"\0ktann-rocksdb";
 /// writes (as a background error) until RocksDB recovers by flushing past that
 /// WAL or the database reopens. Otherwise the failed group, reported as an
 /// unknown outcome, could stay in the WAL and replay after later groups that
-/// folded adds without it.
+/// folded adds without it. It also forces `allow_mmap_writes` off, because
+/// [`Backend::sync_commits`] syncs the WAL with `DB::flush_wal(true)`, which
+/// RocksDB rejects with `NotSupported` for memory-mapped WAL files.
 ///
 /// See the [crate example](crate#example).
 ///
@@ -80,6 +82,7 @@ pub fn open_database(
 ) -> std::result::Result<DB, RocksError> {
     let mut options = options.clone();
     options.set_paranoid_checks(true);
+    options.set_allow_mmap_writes(false);
     let default_cf = ColumnFamilyDescriptor::new(DEFAULT_COLUMN_FAMILY_NAME, options.clone());
     DB::open_cf_descriptors(&options, path, [default_cf])
 }
@@ -345,6 +348,10 @@ pub struct RocksDbWriteTxn<'backend> {
     /// [`WriteTxn::put_sorted_run`], recorded as range conflict evidence in
     /// place of their individual keys.
     runs: Vec<KeyRange>,
+    /// Whether any put, delete, or add was staged outside `put_sorted_run`.
+    /// Such a commit must be durable before it is acknowledged even when its
+    /// keys fall inside a run's range.
+    point_writes: bool,
     size: TransactionSize,
 }
 
@@ -409,6 +416,7 @@ impl Backend for RocksDbBackend {
             writes: BTreeMap::new(),
             clears: Vec::new(),
             runs: Vec::new(),
+            point_writes: false,
             size: TransactionSize::default(),
         })
     }
@@ -492,6 +500,22 @@ impl RocksDbWriteTxn<'_> {
         PreparedMutation::new(mutation, ROCKSDB_MAX_VALUE_BYTES, |key| {
             self.prefix.encode_key(key)
         })
+    }
+
+    /// Admits and stages `mutations` in order without classifying them as
+    /// point writes; callers record whether they were.
+    fn stage_batch(&mut self, mutations: Vec<Mutation>) -> Result<()> {
+        let (prepared, size) = PreparedMutation::batch(
+            mutations,
+            self.size,
+            self.prefix.admission_budget(),
+            |mutation| self.prepare(mutation),
+        )?;
+        self.size = size;
+        for mutation in prepared {
+            self.apply_prepared(mutation);
+        }
+        Ok(())
     }
 
     fn apply_prepared(&mut self, mutation: PreparedMutation) {
@@ -755,6 +779,7 @@ impl WriteTxn for RocksDbWriteTxn<'_> {
                 .with_charge(1, mutation.charged_bytes()?, self.prefix.admission_budget())?;
         self.size = charge;
         self.apply_prepared(mutation);
+        self.point_writes = true;
         Ok(())
     }
 
@@ -765,19 +790,14 @@ impl WriteTxn for RocksDbWriteTxn<'_> {
                 .with_charge(1, mutation.charged_bytes()?, self.prefix.admission_budget())?;
         self.size = charge;
         self.apply_prepared(mutation);
+        self.point_writes = true;
         Ok(())
     }
 
     async fn batch_mutate(&mut self, mutations: Vec<Mutation>) -> Result<()> {
-        let (prepared, size) = PreparedMutation::batch(
-            mutations,
-            self.size,
-            self.prefix.admission_budget(),
-            |mutation| self.prepare(mutation),
-        )?;
-        self.size = size;
-        for mutation in prepared {
-            self.apply_prepared(mutation);
+        if !mutations.is_empty() {
+            self.stage_batch(mutations)?;
+            self.point_writes = true;
         }
         Ok(())
     }
@@ -794,12 +814,11 @@ impl WriteTxn for RocksDbWriteTxn<'_> {
         let start = self.prefix.encode_key(first)?.to_vec();
         let mut end = self.prefix.encode_key(last)?.to_vec();
         end.push(0);
-        self.batch_mutate(
+        self.stage_batch(
             kvs.into_iter()
                 .map(|(key, value)| Mutation::Put { key, value })
                 .collect(),
-        )
-        .await?;
+        )?;
         self.runs = coalesce_range(&self.runs, &KeyRange::new(start, end));
         Ok(())
     }
@@ -834,7 +853,10 @@ impl WriteTxn for RocksDbWriteTxn<'_> {
             .filter(|key| !sorted_ranges_contain(&self.runs, key))
             .cloned()
             .collect();
-        let durable = !written.is_empty() || !self.clears.is_empty();
+        // Durability follows what was staged, not the conflict evidence: a
+        // point write inside a run's range is absent from `written` but still
+        // needs a synced commit.
+        let durable = self.point_writes || !self.clears.is_empty();
         let mut ranges = self.clears.clone();
         ranges.extend(self.runs);
         let payload = CommitPayload {

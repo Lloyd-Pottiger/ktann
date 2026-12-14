@@ -868,10 +868,12 @@ pub trait Backend: Send + Sync + 'static {
     ///
     /// Only commits whose writes are all [sorted runs](WriteTxn::put_sorted_run)
     /// may be acknowledged before they are durable; adapters that make every
-    /// commit durable before acknowledging it use the no-op default.
-    fn sync_commits(&self) -> impl Future<Output = Result<()>> + Send + '_ {
-        async { Ok(()) }
-    }
+    /// commit durable before acknowledging it return `Ok` immediately.
+    ///
+    /// This method deliberately has no default: a wrapping backend must forward
+    /// it to the wrapped backend, or Bulk Build receipts would outlive data a
+    /// crash can still lose.
+    fn sync_commits(&self) -> impl Future<Output = Result<()>> + Send + '_;
 
     /// Opens a read transaction over the current consistent snapshot.
     fn begin_read(&self) -> impl Future<Output = Result<Self::ReadTxn<'_>>> + Send + '_;
