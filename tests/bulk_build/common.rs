@@ -54,6 +54,15 @@ pub(crate) fn record(id: u64) -> Record {
     }
 }
 
+/// `record` with `vector` and `fields` replaced, keeping its Record ID and payload.
+pub(crate) fn with_contents(record: &Record, vector: Vec<f32>, fields: Vec<Value>) -> Record {
+    let rebuilt = Record::new(record.id().clone(), vector, fields).unwrap();
+    match record.payload() {
+        Some(payload) => rebuilt.with_payload(payload.clone()).unwrap(),
+        None => rebuilt,
+    }
+}
+
 pub(crate) fn record_stream(
     records: Arc<Vec<Record>>,
 ) -> impl Fn() -> Box<dyn Iterator<Item = Result<Record>>> + Send + Sync + 'static {

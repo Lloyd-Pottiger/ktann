@@ -3,8 +3,9 @@
 //!
 //! Bodies contain Child Entries or Leaf Entries, including empty partitions.
 //! Validated canonical `f32` vectors from leaves are cached under
-//! [`PartitionKind::Record`] keyed by `(index, tree_key, partition, record_id)` and validated against the leaf's monotonic
-//! `cache_epoch`; `OpaquePayload` and filter fields are never cached.
+//! [`PartitionKind::Record`] keyed by `(index, tree_id, partition, record_id)`
+//! and validated against the leaf's monotonic `cache_epoch`; `OpaquePayload`
+//! and filter fields are never cached.
 //!
 //! An entry is reusable only when its kind and epoch match the snapshot Header.
 //! Older cached epochs are reported as stale misses under the shard read lock
@@ -32,7 +33,8 @@ pub(crate) use internal::{BodyEntries, CachedBody, InternalBody};
 pub(crate) use leaf::{LeafBody, LeafColumn, LeafColumns, LeafColumnsBuilder};
 pub(crate) use loader::{
     BODY_PREFETCH_BATCH, BODY_PREFETCH_MAX_BYTES, BODY_SCAN_LIMITS, BodyRequest, BodyScan,
-    estimated_leaf_body_bytes, load_bodies_lockstep, load_internal_body, visit_internal_bodies,
+    estimated_leaf_body_bytes, leg_scan_limits, load_bodies_lockstep, load_internal_body,
+    visit_internal_bodies,
 };
 pub(crate) use store::{
     CacheKeyRef, CachedRecordInstall, PartitionCache, PartitionKind, record_entry_bytes,

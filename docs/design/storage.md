@@ -350,7 +350,7 @@ width the index dimension fixes), and canonical `f64` bits (`-0.0` folded into
 | --- | --- | --- |
 | `1` | `ChildEntry` | `(child_pk, centroid code, dispersion)`, persisted in `child_digest` |
 | `2` | `BulkEdge` | `(tree_id, child_pk, centroid code, dispersion)` |
-| `3` | `BulkMembership` | `(tree_id, leaf_pk, record_id, leaf fields)` |
+| `3` | `BulkMembership` | `(tree_id, leaf_pk, record_id, leaf fields, u64 vector fingerprint)` |
 | `4` | `VerifyMembership` | `(tree_id, leaf_pk, record_id)` |
 | `5` | `VerifyProjection` | `(tree_id, leaf_pk, record_id, 16-byte fields fingerprint)` |
 | `6` | `VerifyTreeBinding` | `(tree_key, tree_id)` |

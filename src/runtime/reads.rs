@@ -142,10 +142,6 @@ async fn read_coalesced_record_groups<B: Backend>(
     let mut all_keys = Vec::with_capacity(1 + encoded.len());
     all_keys.push(manifest_key);
     all_keys.extend(encoded);
-    all_keys
-        .iter()
-        .try_fold(0_usize, |bytes, key| bytes.checked_add(key.len()))
-        .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
     let expected_len = all_keys.len();
 
     let mut raw = backend.begin_read().await?;

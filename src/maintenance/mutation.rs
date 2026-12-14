@@ -14,8 +14,10 @@
 //!
 //! - **Routing.** Insert and upsert targets come from one grouped descent per
 //!   distinct Tree Key
-//!   ([`routing::descend_leaves_for_write_preprocessed`]): steady-state trees
-//!   read only `Header(ROOT)` (never `TreeManifest`), every visited internal
+//!   ([`routing::descend_leaves_for_write_preprocessed`]): a single-tree
+//!   write with a warm root hint (or the zero-Tree-Key default) reads only the
+//!   hinted root's `Header`, while cold or stale hints and multi-tree batches
+//!   read `TreeManifest` for the authoritative root; every visited internal
 //!   partition is read once per attempt, and all descent authority reads stay
 //!   plain (`Snapshot`) regardless of `write_beam_size` so unchosen siblings
 //!   and `DrainingSplit` / `Merging` sources are never protected; only the

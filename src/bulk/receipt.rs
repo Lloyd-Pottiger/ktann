@@ -113,9 +113,12 @@ pub struct UnitReceipt {
     pub(crate) partitions: Vec<PartitionSpan>,
     /// `(Tree Key, TreeId, root)` of every Tree Manifest written, sorted by Tree Key.
     pub(crate) tree_manifests: Vec<(Bytes, TreeId, PartitionKey)>,
-    /// Sum of `RecordLocation` membership digests `(tree key, tree id, leaf key, id, fields)`.
+    /// Sum of `RecordLocation` membership digests `(tree id, leaf key, id, fields, vector
+    /// fingerprint)` over the written `VectorRecord`s. Tree Keys are bound to tree IDs by
+    /// the `ShardLocations` per-tree digests, not here.
     pub(crate) location_digest: MultisetDigest,
-    /// Sum of `LeafEntry` membership digests `(tree key, tree id, leaf key, id, fields)`.
+    /// Sum of `LeafEntry` membership digests `(tree id, leaf key, id, fields, vector
+    /// fingerprint)`, the fingerprint taken from the raw vector the entry was coded from.
     pub(crate) entry_digest: MultisetDigest,
     /// Sum of non-root partition centroid digests `(tree id, key, centroid)`.
     pub(crate) partition_digest: MultisetDigest,
@@ -475,6 +478,7 @@ mod tests {
             PartitionKey::INITIAL_ROOT,
             &[seed],
             &[seed],
+            u64::from(seed),
         )
     }
 

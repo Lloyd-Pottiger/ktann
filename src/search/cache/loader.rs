@@ -39,8 +39,34 @@ pub(crate) const BODY_SCAN_LIMITS: ScanLimits = ScanLimits {
 pub(crate) const BODY_PREFETCH_BATCH: usize = 512;
 
 /// Soft decoded-byte cap for multi-miss lockstep prefetch batches; a single
-/// larger partition always makes progress on its own.
+/// larger partition always makes progress on its own. Each lockstep round's raw
+/// page bytes are also bounded by the wave's cap through [`leg_scan_limits`].
 pub(crate) const BODY_PREFETCH_MAX_BYTES: usize = 64 * 1024 * 1024;
+
+/// Smallest per-leg page of a lockstep round: the per-leg share of
+/// [`BODY_PREFETCH_MAX_BYTES`] at the full [`BODY_PREFETCH_BATCH`] fan-out
+/// (128 KiB), which still reads a default-capacity 768D leaf in one page.
+const MIN_LEG_PAGE_BYTES: usize = BODY_PREFETCH_MAX_BYTES / BODY_PREFETCH_BATCH;
+
+/// Page limits for each of `legs` scans issued together in one lockstep round
+/// that shares `round_bytes` raw bytes: an even share, at least
+/// [`MIN_LEG_PAGE_BYTES`] and at most `page.byte_limit`.
+///
+/// The round then reads at most `max(round_bytes, legs * MIN_LEG_PAGE_BYTES)`
+/// raw bytes whatever the bodies' actual size (filter fields and long Record
+/// IDs included), plus at most one oversized first item per leg, which every
+/// page admits so a scan always advances. Rounds of at most
+/// `BODY_PREFETCH_BATCH` legs under a cap of at most `BODY_PREFETCH_MAX_BYTES`
+/// therefore never exceed that cap. Legs still unfinished after a round get a
+/// larger share in the next, since fewer legs remain.
+pub(crate) fn leg_scan_limits(page: ScanLimits, round_bytes: usize, legs: usize) -> ScanLimits {
+    ScanLimits {
+        item_limit: page.item_limit,
+        byte_limit: (round_bytes / legs.max(1))
+            .max(MIN_LEG_PAGE_BYTES)
+            .min(page.byte_limit),
+    }
+}
 
 /// Per-page byte bound for `ChildDelta` window scans; one window holds at most
 /// `CHILD_DELTA_WINDOW` key-only deltas.
@@ -307,7 +333,8 @@ trait LockstepDecoder {
 }
 
 /// Shared lockstep raw-scan loop for every body kind: each round issues one
-/// `batch_scan_raw_validated` over the next page of every unfinished decoder.
+/// `batch_scan_raw_validated` over the next page of every unfinished decoder,
+/// with per-leg [`leg_scan_limits`] sharing `round_bytes` across the round.
 ///
 /// Real async I/O yields naturally on `Poll::Pending`, so cooperative yields
 /// are inserted only when a multi-page scan resolves synchronously on
@@ -317,6 +344,7 @@ async fn scan_lockstep<R, D, C>(
     manifest: &IndexManifest,
     decoders: &mut [D],
     limits: ScanLimits,
+    round_bytes: usize,
     check: &C,
 ) -> Result<()>
 where
@@ -340,8 +368,9 @@ where
             return Ok(());
         }
         check()?;
+        let leg_limits = leg_scan_limits(limits, round_bytes, legs.len());
         let (pages, resolved_immediately) =
-            await_observing_readiness(reader.batch_scan_raw_validated(&legs, limits)).await;
+            await_observing_readiness(reader.batch_scan_raw_validated(&legs, leg_limits)).await;
         let pages = pages?;
         drop(legs);
         if pages.len() != active.len() {
@@ -366,6 +395,7 @@ async fn scan_bodies_lockstep<R: LogicalReader>(
     manifest: &IndexManifest,
     scans: Vec<BodyScan>,
     limits: ScanLimits,
+    round_bytes: usize,
     check: &(impl Fn() -> Result<()> + Sync),
 ) -> Result<Vec<(CacheKey, Arc<CachedBody>)>> {
     let mut decoders = Vec::with_capacity(scans.len());
@@ -378,7 +408,7 @@ async fn scan_bodies_lockstep<R: LogicalReader>(
         }
         decoders.push(decoder);
     }
-    scan_lockstep(reader, manifest, &mut decoders, limits, check).await?;
+    scan_lockstep(reader, manifest, &mut decoders, limits, round_bytes, check).await?;
     decoders.into_iter().map(BodyDecoder::finish).collect()
 }
 
@@ -655,15 +685,18 @@ fn apply_cached_internal_delta(
 /// A scan carrying an older cached internal body within `CHILD_DELTA_WINDOW`
 /// at the same level catches up in one batched `ChildDelta` wave; every other
 /// scan reads its complete body in lockstep `batch_scan_raw_validated` rounds
-/// under `limits`. Every body is validated against its snapshot Header before
-/// any is returned. Loaded bodies are batch-installed into `cache` when given;
-/// callers whose reads may observe uncommitted writes pass `None` (ADR 0023).
+/// whose legs page under `limits` while sharing `round_bytes` raw bytes per
+/// round ([`leg_scan_limits`]; `usize::MAX` keeps full `limits` pages). Every
+/// body is validated against its snapshot Header before any is returned.
+/// Loaded bodies are batch-installed into `cache` when given; callers whose
+/// reads may observe uncommitted writes pass `None` (ADR 0023).
 pub(crate) async fn load_bodies_lockstep<R: LogicalReader>(
     reader: &mut R,
     manifest: &IndexManifest,
     scans: Vec<BodyScan>,
     cache: Option<&PartitionCache>,
     limits: ScanLimits,
+    round_bytes: usize,
     check: &(impl Fn() -> Result<()> + Sync),
 ) -> Result<Vec<Arc<CachedBody>>> {
     if scans.is_empty() {
@@ -710,7 +743,8 @@ pub(crate) async fn load_bodies_lockstep<R: LogicalReader>(
     }
 
     if !cold_scans.is_empty() {
-        let completed = scan_bodies_lockstep(reader, manifest, cold_scans, limits, check).await?;
+        let completed =
+            scan_bodies_lockstep(reader, manifest, cold_scans, limits, round_bytes, check).await?;
         for (idx, (key, body)) in cold_indices.into_iter().zip(completed) {
             results[idx] = Some(Arc::clone(&body));
             to_install.push((key, body));
@@ -772,9 +806,11 @@ async fn resolve_internal_bodies<R: LogicalReader>(
             }
         }
     }
-    let mut loaded = load_bodies_lockstep(reader, manifest, scans, cache, limits, check)
-        .await?
-        .into_iter();
+    // Maintenance loads keep full pages per leg; only search waves share a cap.
+    let mut loaded =
+        load_bodies_lockstep(reader, manifest, scans, cache, limits, usize::MAX, check)
+            .await?
+            .into_iter();
     resolved
         .into_iter()
         .map(|hit| {

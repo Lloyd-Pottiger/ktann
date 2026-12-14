@@ -18,7 +18,9 @@ use ktann_memory::test_support::{CommitFault, TestConfig};
 use ktann_memory::{MemoryBackend, MemoryReadTxn, MemoryWriteTxn};
 
 use crate::bulk_driver::load;
-use crate::common::{assert_verified, config, construction_options, record, runtime};
+use crate::common::{
+    assert_verified, config, construction_options, record, runtime, with_contents,
+};
 use crate::load::{Gate, Gated, TEST_MAX_TXN_BYTES, TEST_MAX_TXN_MUTATIONS, reservation};
 
 fn worker_options(dir: &tempfile::TempDir) -> BulkWorkerOptions {
@@ -571,4 +573,68 @@ async fn memory_bounded_upper_tree_plans_level2_per_shard_group() {
         assert_eq!(hits[0].id(), record(id).id());
     }
     rt.shutdown().await.unwrap();
+}
+
+/// A source that changes between Scatter (Pass 2) and the record pass (Pass 3) fails
+/// alike in resident and spill modes without publishing: Tree Key drift is caller input
+/// (`InvalidArgument`), and vector drift breaks publication's membership conservation
+/// (`Corruption`). The unchanged source then completes in the expected mode.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn source_drift_between_passes_fails_alike_in_resident_and_spill_modes() {
+    fn drift_tree_key(record: &Record) -> Record {
+        let mut fields = record.fields().to_vec();
+        fields[0] = ktann::api::Value::I64(99);
+        with_contents(record, record.vector().to_vec(), fields)
+    }
+    fn drift_vector(record: &Record) -> Record {
+        let mut vector = record.vector().to_vec();
+        vector[0] += 0.5;
+        with_contents(record, vector, record.fields().to_vec())
+    }
+    let dir = tempfile::tempdir().unwrap();
+    for (memory_bytes, resident) in [(8 << 20, true), (8 * 1024, false)] {
+        let opts = worker_options(&dir)
+            .with_memory_bytes(memory_bytes)
+            .unwrap();
+        let rt = runtime(MemoryBackend::new());
+        let (job, records) = reservation(&rt, 40).await;
+        type Drift = fn(&Record) -> Record;
+        let drifts: [(Drift, ErrorKind); 2] = [
+            (drift_tree_key, ErrorKind::InvalidArgument),
+            (drift_vector, ErrorKind::Corruption),
+        ];
+        for (drift, expected) in drifts {
+            let (records, passes) = (Arc::clone(&records), Arc::new(AtomicUsize::new(0)));
+            let source = move || {
+                // Passes 1 (sample) and 2 (scatter) see the original records.
+                let drifted = passes.fetch_add(1, Ordering::SeqCst) >= 2;
+                let recs = Arc::clone(&records);
+                (0..recs.len()).map(move |i| {
+                    Ok(if drifted && i == 7 {
+                        drift(&recs[i])
+                    } else {
+                        recs[i].clone()
+                    })
+                })
+            };
+            let error = job
+                .complete(source, construction_options(), opts.clone())
+                .await
+                .unwrap_err();
+            assert_eq!(error.kind(), expected, "resident: {resident}");
+            assert_eq!(job.status().await.unwrap(), BulkBuildStatus::Building);
+            assert_eq!(artifact_directories(opts.workspace().unwrap()), 0);
+        }
+        let (index, report) = job
+            .complete_with_report(
+                super::common::record_stream(records),
+                construction_options(),
+                opts,
+            )
+            .await
+            .unwrap();
+        assert_eq!(report.in_memory_mode(), resident);
+        assert_verified(&index, Some(40)).await;
+        rt.shutdown().await.unwrap();
+    }
 }

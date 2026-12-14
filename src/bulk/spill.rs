@@ -1326,8 +1326,8 @@ impl ShuffleStore {
                     if count.is_multiple_of(256) {
                         check()?;
                     }
-                    let mut record = item?;
-                    record.validate(config.dimension(), config.fields())?;
+                    // `emit_records_body` validates each record as it encodes it.
+                    let record = item?;
                     let b = map.id_bucket(record.id()) as usize;
                     buckets.get_mut(b).ok_or_else(corrupt)?.push(record);
                     count = count
@@ -1567,12 +1567,18 @@ impl RecordShuffleBatch {
         }
     }
 
-    /// Fails closed if an empty bucket omitted from the Shard Map somehow has spill files.
+    /// Rejects spill files for a bucket the Shard Map counts as empty: source records
+    /// there mean the caller's source changed since Pass 2 (`InvalidArgument`, as in
+    /// resident mode); Wave 0 locations there are an internal inconsistency
+    /// (`Corruption`).
     pub(crate) fn assert_empty_bucket(&self, bucket: u32) -> Result<()> {
-        if let RecordShuffleBatchKind::Spilled(rec, loc) = &self.0
-            && (!rec.files_for(bucket)?.is_empty() || !loc.files_for(bucket)?.is_empty())
-        {
-            return Err(corrupt());
+        if let RecordShuffleBatchKind::Spilled(rec, loc) = &self.0 {
+            if !loc.files_for(bucket)?.is_empty() {
+                return Err(corrupt());
+            }
+            if !rec.files_for(bucket)?.is_empty() {
+                return Err(Error::invalid_argument());
+            }
         }
         Ok(())
     }

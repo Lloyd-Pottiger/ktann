@@ -128,13 +128,11 @@ impl<B: Backend> Drop for RunningFixup<'_, B> {
                 queue.stats.record(out.execution);
             }
             let open = accepting && !queue.closed;
-            // A yielded turn, or one whose key was offered again while it
-            // ran (its snapshot may predate that offer), goes back in line.
+            // A yielded turn, or a settled one whose key was offered again
+            // while it ran (its snapshot may predate that offer), goes back
+            // in line; stalled and failed turns keep the scanner's backoff.
             let yield_back = open
-                && (outcome
-                    .as_ref()
-                    .is_some_and(|out| out.execution == FixupExecution::Yielded)
-                    || queue.take_rerun(&self.offer.key));
+                && queue.requeue_after(&self.offer.key, outcome.as_ref().map(|out| out.execution));
             let slot_woke = if yield_back {
                 queue.yield_back(self.offer);
                 false

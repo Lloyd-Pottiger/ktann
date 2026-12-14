@@ -18,8 +18,9 @@
 //! - [`ConflictTracker::commit`] fast-aborts already-conflicting commits and
 //!   completes empty-write commits immediately without waiting on an in-flight
 //!   sync. Non-empty commits join an async leader-follower commit queue: while
-//!   one leader acquires a single blocking permit and executes a synced
-//!   `write_opt` outside the lock, arriving commits await a `oneshot` without
+//!   one leader acquires a single blocking permit and executes one
+//!   `write_opt` outside the lock (synced unless every commit in the group
+//!   writes only sorted put runs), arriving commits await a `oneshot` without
 //!   consuming blocking permits or worker threads. The next leader validates
 //!   queued commits in order against both committed history and earlier
 //!   accepted commits in the same group (covering both point writes and range
