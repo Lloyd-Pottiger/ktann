@@ -415,9 +415,11 @@ their only peer cannot both start merging, so no level is left with only
 `Merging` partitions and a tree never retires its last partition at a level. `Merging` stores no fixed target
 and no drain cursor: each batch selects current `Ready` targets via bounded
 O(log N) cached top-`K` (`K = 16`) descent under `clustering_metric`
-(reading `Header`s only for top-`K` peers, falling back to a
-stop-on-first-`Ready` peer scan only when all top-`K` candidates are
-non-`Ready`) and moves entries atomically using the raw zero-`VectorRecord`
+from the root named by `TreeManifest` (keyed indexes resolve the Tree Key
+from `PartitionCache`'s immutable `TreeId -> TreeKey` bindings, reading
+`TreeReverse` only on a miss), reading `Header`s only for top-`K` peers and
+falling back to a stop-on-first-`Ready` peer scan only when all top-`K`
+candidates are non-`Ready`, and moves entries atomically using the raw zero-`VectorRecord`
 relocation path. If no `Ready` target exists, the searchable `Merging` source
 remains and reports `FixupExecution::Stalled`; it never creates a target or
 reverts to `Ready`. `begin_merge` and drain batches protect only the

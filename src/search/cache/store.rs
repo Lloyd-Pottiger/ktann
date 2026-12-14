@@ -16,12 +16,16 @@
 //!   heap allocations and shard write locks.
 //! - **LeafCenter tier** (`N = 16`): immutable per-leaf encoding centers
 //!   installed on post-commit write misses and split starts/drains.
+//! - **Tree Key bindings**: immutable `TreeId -> TreeKey` bindings read from
+//!   `TreeReverse`, so maintenance resolves a tree's root with one
+//!   `TreeManifest` read.
 //!
 //! Lock ordering: at most one shard lock is ever held at a time, and evicted
 //! payloads are always dropped outside every lock.
 
-use std::sync::Arc;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use bytes::Bytes;
 use xxhash_rust::xxh3::{Xxh3, xxh3_64};
@@ -30,6 +34,7 @@ use crate::api::{LogicalIndexId, PartitionKey, TreeId};
 use crate::observe::labels::{CacheInstallResult, CacheLookupResult};
 use crate::observe::metrics;
 use crate::search::rabitq::LeafCenter;
+use crate::storage::keys::TreeKey;
 
 use super::clock::{ClockSlot, ShardedClock, SlotItem, SlotKey, for_each_shard_group, shard_index};
 use super::internal::{BodyEntries, CachedBody};
@@ -43,6 +48,21 @@ pub(super) const NUM_SHARDS: usize = 16;
 const LEAF_CENTER_MIN_BYTES: u64 = 16 * 1024;
 const LEAF_CENTER_MAX_BYTES: u64 = 16 * 1024 * 1024;
 const LEAF_CENTER_CAPACITY_DIVISOR: u64 = 16;
+
+/// Byte budget of the `TreeId -> TreeKey` binding map; it is cleared when full.
+const TREE_KEY_BINDING_MAX_BYTES: usize = 4 * 1024 * 1024;
+
+/// Accounted bytes per binding beyond the Tree Key bytes.
+const TREE_KEY_BINDING_FIXED_BYTES: usize = 64;
+
+/// Immutable `(LogicalIndexId, TreeId) -> TreeKey` bindings. Entries are exact,
+/// not hints: a `TreeReverse` binding never changes and `TreeId`s are never
+/// reused, so only capacity and index drop remove them.
+#[derive(Default)]
+struct TreeKeyBindings {
+    keys: HashMap<(LogicalIndexId, TreeId), TreeKey>,
+    bytes: usize,
+}
 
 /// Doorkeeper bitset bounds (`512 B` min, `512 KiB` max per generation, `1 MiB` total).
 const DOORKEEPER_MIN_BITS: usize = 4_096;
@@ -337,6 +357,10 @@ pub(crate) const fn record_entry_bytes(record_id_bytes: usize, dimension: usize)
         .saturating_add((dimension as u64).saturating_mul(size_of::<f32>() as u64))
 }
 
+fn tree_key_binding_bytes(tree_key: &TreeKey) -> usize {
+    TREE_KEY_BINDING_FIXED_BYTES.saturating_add(tree_key.as_bytes().len())
+}
+
 /// Accounted byte footprint of one cached immutable `LeafCenter` entry.
 #[inline]
 const fn leaf_center_entry_bytes(center_heap_bytes: usize) -> u64 {
@@ -474,6 +498,7 @@ pub(crate) struct PartitionCache {
     leaves: ShardedClock<BodyKey, Arc<CachedBody>, NUM_SHARDS>,
     records: ShardedClock<RecordKey, Arc<[f32]>, NUM_SHARDS>,
     leaf_centers: ShardedClock<BodyKey, Arc<LeafCenter>, NUM_SHARDS>,
+    tree_keys: Mutex<TreeKeyBindings>,
     doorkeeper: RecordDoorkeeper,
 }
 
@@ -496,6 +521,7 @@ impl PartitionCache {
             leaves: ShardedClock::new(),
             records: ShardedClock::new(),
             leaf_centers: ShardedClock::new(),
+            tree_keys: Mutex::default(),
             doorkeeper: RecordDoorkeeper::new(capacity_bytes),
         }
     }
@@ -626,10 +652,65 @@ impl PartitionCache {
         drop(evicted);
     }
 
-    /// Evicts cached immutable `LeafCenter`s belonging to a dropped Logical
-    /// Index.
-    pub(crate) fn evict_index_leaf_centers(&self, index: LogicalIndexId) {
+    /// Evicts cached immutable `LeafCenter`s and Tree Key bindings belonging
+    /// to a dropped Logical Index.
+    pub(crate) fn evict_index(&self, index: LogicalIndexId) {
         self.leaf_centers.remove_matching(|key| key.index == index);
+        let mut bindings = self
+            .tree_keys
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut freed = 0;
+        bindings.keys.retain(|&(id, _), tree_key| {
+            let keep = id != index;
+            if !keep {
+                freed += tree_key_binding_bytes(tree_key);
+            }
+            keep
+        });
+        bindings.bytes = bindings.bytes.saturating_sub(freed);
+    }
+
+    /// Returns the cached Tree Key bound to `tree_id`.
+    pub(crate) fn tree_key(&self, index: LogicalIndexId, tree_id: TreeId) -> Option<TreeKey> {
+        if self.capacity_bytes == 0 {
+            return None;
+        }
+        self.tree_keys
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .keys
+            .get(&(index, tree_id))
+            .cloned()
+    }
+
+    /// Records the `TreeReverse` binding of `tree_id`, clearing the map first
+    /// when it would exceed its byte budget.
+    pub(crate) fn install_tree_key(
+        &self,
+        index: LogicalIndexId,
+        tree_id: TreeId,
+        tree_key: &TreeKey,
+    ) {
+        if self.capacity_bytes == 0 {
+            return;
+        }
+        let size = tree_key_binding_bytes(tree_key);
+        let mut bindings = self
+            .tree_keys
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if bindings.bytes.saturating_add(size) > TREE_KEY_BINDING_MAX_BYTES {
+            bindings.keys.clear();
+            bindings.bytes = 0;
+        }
+        if bindings
+            .keys
+            .insert((index, tree_id), tree_key.clone())
+            .is_none()
+        {
+            bindings.bytes = bindings.bytes.saturating_add(size);
+        }
     }
 
     /// Looks up a batch of `Leaf` and/or `Internal` bodies, locking each

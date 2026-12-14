@@ -1288,7 +1288,7 @@ pub(crate) async fn select_merge_targets<R: LogicalReader>(
     let index = manifest.logical_index_id();
     let root = match known_root {
         Some(root) => root,
-        None => tree_manifest::read_root_by_id(reader, manifest, tree_id).await?,
+        None => tree_manifest::read_root_by_id(reader, manifest, tree_id, cache).await?,
     };
     let root_header = read_routing_header(reader, index, tree_id, root).await?;
     check_root_state(root, root, root_header)?;

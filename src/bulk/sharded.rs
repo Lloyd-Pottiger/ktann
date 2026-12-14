@@ -705,9 +705,10 @@ pub(crate) fn build_shard_leaves_with_parallelism(
         for (_, (tree_key, indices)) in by_tree {
             check()?;
             // `partition_recursively` breaks every partition tie and orders every emitted leaf
-            // canonically by Record ID. Record IDs are verified globally unique only later, by
-            // the Records units; duplicates here merely compare equal (no panic, no unbounded
-            // work) and the build then fails with `RecordAlreadyExists` before publication.
+            // canonically by Record ID. Duplicates here merely compare equal (no unbounded
+            // work); leaf emission rejects a duplicate within one leaf and the Records units
+            // reject duplicates across leaves, both with `RecordAlreadyExists` before
+            // publication.
             let mut tagged: Vec<(usize, LeafMember<'_>)> = indices
                 .into_iter()
                 .map(|row_idx| {

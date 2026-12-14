@@ -248,7 +248,8 @@ impl<'a> LeafBatchEmitter<'a> {
     /// Encodes one Leaf Partition (`Header`, `LeafCounter`, `LeafCenter`, and `LeafEntry` KVs).
     ///
     /// Leaves must be pushed in strict ascending `(tree_id, partition)` order, and `entries`
-    /// must yield `(id, rotated_vector, raw_leaf_fields)` in strict ascending Record-ID order.
+    /// must yield `(id, rotated_vector, raw_leaf_fields)` in ascending Record-ID order; a
+    /// repeated Record ID fails with `RecordAlreadyExists`.
     #[expect(
         clippy::too_many_arguments,
         reason = "leaf emission needs tree_key for conservation binding alongside tree_id, partition, and entries"
@@ -270,7 +271,17 @@ impl<'a> LeafBatchEmitter<'a> {
 
         let center = centroid.code();
         let mut leaf_entry_kvs = Vec::with_capacity(entries.len());
+        let mut previous_id: Option<&Bytes> = None;
         for (id, vector, raw_fields) in entries {
+            // Staged input may repeat a Record ID; a repeat inside one leaf is
+            // rejected here, and repeats across leaves by the Records units.
+            match previous_id.map(|previous| previous.cmp(id)) {
+                Some(std::cmp::Ordering::Equal) => {
+                    return Err(Error::new(ErrorKind::RecordAlreadyExists));
+                }
+                Some(std::cmp::Ordering::Greater) => return Err(Error::new(ErrorKind::Corruption)),
+                _ => previous_id = Some(id),
+            }
             let leaf_fields = if self.has_leaf_fields {
                 source::decode_leaf_row_fields(self.manifest, raw_fields.clone())?
             } else if raw_fields.is_empty() {

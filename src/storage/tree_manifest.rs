@@ -9,6 +9,7 @@
 use std::num::NonZeroU64;
 
 use crate::api::{Error, ErrorKind, LogicalIndexId, PartitionKey, Result, TreeId};
+use crate::search::cache::PartitionCache;
 use crate::search::rabitq::LeafCenter;
 use crate::storage::LogicalReader;
 #[cfg(any(test, feature = "test-support"))]
@@ -126,13 +127,15 @@ pub(crate) async fn read_tree_key_by_id<R: LogicalReader>(
 
 /// Reads the authoritative root Partition Key for `tree_id`.
 ///
-/// Zero-Tree-Key indexes short-circuit directly to the empty `TreeManifest`
-/// without an extra `TreeReverse` round trip; keyed indexes validate
-/// `TreeReverse(tree_id) <-> TreeManifest(tree_key)` agreement fail-closed.
+/// Zero-Tree-Key indexes read the empty `TreeManifest` directly. Keyed indexes
+/// resolve the Tree Key from `cache` or, on a miss, from `TreeReverse` (one
+/// more round trip, then cached), and fail closed unless `TreeManifest` names
+/// `tree_id`.
 pub(crate) async fn read_root_by_id<R: LogicalReader>(
     reader: &mut R,
     manifest: &IndexManifest,
     tree_id: TreeId,
+    cache: Option<&PartitionCache>,
 ) -> Result<PartitionKey> {
     if !manifest.allows_tree_id(tree_id) {
         return Err(Error::new(ErrorKind::Corruption));
@@ -140,8 +143,14 @@ pub(crate) async fn read_root_by_id<R: LogicalReader>(
     let index = manifest.logical_index_id();
     let tree_key = if manifest.is_zero_tree_key() {
         TreeKey::encode(&[], &[])?
+    } else if let Some(tree_key) = cache.and_then(|cache| cache.tree_key(index, tree_id)) {
+        tree_key
     } else {
-        read_tree_key_by_id(reader, index, tree_id).await?
+        let tree_key = read_tree_key_by_id(reader, index, tree_id).await?;
+        if let Some(cache) = cache {
+            cache.install_tree_key(index, tree_id, &tree_key);
+        }
+        tree_key
     };
     let tree_manifest = read_tree_manifest_with(reader, index, &tree_key)
         .await?
@@ -288,4 +297,67 @@ pub async fn reserve_keys<T: WriteTxn>(
     txn.put(key, PersistentValue::KeyAllocator(allocator))
         .await?;
     Ok(KeyReservation { next, last })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::{DataType, FieldId, FieldSchema, IndexConfig, Metric};
+    use crate::storage::ReadLogicalTxn;
+    use crate::storage::keys;
+    use crate::storage::test_support::{MockReadTxn, i64_tree_key, id, pk, test_manifest, tid};
+    use crate::storage::values::ValueCodec;
+
+    #[tokio::test]
+    async fn read_root_by_id_reuses_cached_tree_key_binding() {
+        let config = IndexConfig::new(1, Metric::L2)
+            .and_then(|config| config.with_fields(vec![FieldSchema::new("tenant", DataType::I64)?]))
+            .and_then(|config| config.with_tree_key_fields(vec![FieldId(0)]))
+            .expect("keyed config");
+        let manifest = test_manifest(1, config, [0; 32]);
+        let codec = ValueCodec::for_index(&manifest);
+        let tree_key = i64_tree_key(7);
+        let entry = |key: LogicalKey, value: PersistentValue| {
+            (
+                keys::encode_key(&key).expect("key"),
+                codec.encode(&value).expect("value"),
+            )
+        };
+        let tree_manifest = entry(
+            LogicalKey::TreeManifest {
+                index: id(1),
+                tree_key: tree_key.clone(),
+            },
+            PersistentValue::TreeManifest(TreeManifest::new(tid(3), pk(9))),
+        );
+        let tree_reverse = entry(
+            LogicalKey::TreeReverse {
+                index: id(1),
+                tree_id: tid(3),
+            },
+            PersistentValue::TreeReverse(TreeReverse::new(tree_key)),
+        );
+        let cache = PartitionCache::new(1 << 20);
+
+        let mut txn = ReadLogicalTxn::for_index(
+            MockReadTxn::new([tree_manifest.clone(), tree_reverse]),
+            &manifest,
+        );
+        let root = read_root_by_id(&mut txn, &manifest, tid(3), Some(&cache)).await;
+        assert_eq!(root.expect("root"), pk(9));
+
+        // The cached binding serves the Tree Key without reading `TreeReverse`.
+        let mut txn =
+            ReadLogicalTxn::for_index(MockReadTxn::new([tree_manifest.clone()]), &manifest);
+        let root = read_root_by_id(&mut txn, &manifest, tid(3), Some(&cache)).await;
+        assert_eq!(root.expect("cached root"), pk(9));
+
+        // Without the binding, a missing `TreeReverse` still fails closed.
+        cache.evict_index(id(1));
+        let mut txn = ReadLogicalTxn::for_index(MockReadTxn::new([tree_manifest]), &manifest);
+        let error = read_root_by_id(&mut txn, &manifest, tid(3), Some(&cache))
+            .await
+            .expect_err("missing TreeReverse");
+        assert_eq!(error.kind(), ErrorKind::Corruption);
+    }
 }

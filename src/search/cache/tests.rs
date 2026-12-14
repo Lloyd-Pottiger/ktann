@@ -1412,7 +1412,7 @@ fn leaf_center_cache_serves_hits_falls_back_to_leaf_bodies_respects_bounds_and_e
         Some(c2.as_ref())
     );
 
-    cache.evict_index_leaf_centers(index());
+    cache.evict_index(index());
     assert!(cache.lookup_leaf_center(index(), tree, pk(1)).is_none());
     assert_eq!(
         cache
