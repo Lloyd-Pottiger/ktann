@@ -105,8 +105,8 @@ multi-thread runtimes, inline on `current_thread`) only around each synchronous
 native read or active group commit. `WriteTxn` stages puts, deletes, adds, and
 range clears in an in-memory read-your-writes overlay; commit validates
 protected keys (against committed writes, cleared ranges, and the covering
-ranges of sorted put runs) in the adapter's bounded in-process conflict history and publishes validated batches
-through an async leader-follower group commit where only the active leader
+ranges of sorted put runs) in the adapter's bounded in-process conflict
+history and publishes validated batches through an async leader-follower group commit where only the active leader
 holds a blocking permit during WAL sync (merging queued commits into one
 ordered `WriteBatch` per sync while followers await a `oneshot`). Adds are
 merge operands applied by the `ktann.add_le` merge operator that `open_database`
