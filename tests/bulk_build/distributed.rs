@@ -236,8 +236,8 @@ async fn adversarial_receipts_fail_before_activation() {
         ErrorKind::InvalidArgument
     );
 
-    // A record stream whose vector changed since Scatter yields an `EmitRecords`
-    // receipt that breaks membership conservation, so publication fails closed.
+    // A record stream whose vector changed since Scatter fails its `EmitRecords` unit
+    // with `InvalidArgument` against the per-location record fingerprint.
     let (records_unit, bucket) = map
         .units()
         .iter()
@@ -250,7 +250,7 @@ async fn adversarial_receipts_fail_before_activation() {
     let mut vector = drifted[0].vector().to_vec();
     vector[0] += 0.5;
     drifted[0] = with_contents(&drifted[0], vector, drifted[0].fields().to_vec());
-    let drifted_receipt = cluster
+    let error = cluster
         .job()
         .emit_records(
             &grant,
@@ -261,25 +261,8 @@ async fn adversarial_receipts_fail_before_activation() {
             &cluster.engine.options[0],
         )
         .await
-        .unwrap();
-    let forged: Vec<UnitReceipt> = receipts
-        .iter()
-        .map(|r| {
-            if r.unit() == records_unit {
-                drifted_receipt.clone()
-            } else {
-                r.clone()
-            }
-        })
-        .collect();
-    assert_eq!(
-        cluster.job().publish(forged).await.unwrap_err().kind(),
-        ErrorKind::Corruption
-    );
-    assert_eq!(
-        cluster.job().status().await.unwrap(),
-        BulkBuildStatus::Building
-    );
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::InvalidArgument);
 
     // Receipts of a superseded epoch fail binding; its writers are fenced.
     let (old_prepared, old_grant) = (&prepared, cluster.job().claim(map).await.unwrap());

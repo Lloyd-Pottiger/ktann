@@ -178,8 +178,11 @@ cut into primitives, artifacts, and units.
        center-relative dimension-adaptive `RaBitQ` codes inline, and emits
        `Header`, `LeafCounter`, `LeafCenter`, and `LeafEntry` keys in ascending
        `(tree_id, partition_key)` order. Every shard outputs per-bucket final
-       `(Record ID, Tree ID, Leaf Partition Key)` locations in
-       `ShardLocations`.
+       `(Record ID, Tree ID, Leaf Partition Key, record fingerprint)` locations
+       in `ShardLocations`, where the record fingerprint is the `xxh3_64` of the
+       routed row's canonical little-endian vector bits followed by its
+       canonical leaf field bytes, carried from Scatter because the coded vector
+       is rotated.
      - `EmitShard` runs before Record IDs are known to be unique; duplicate IDs
        compare equal in tie-breaks and are rejected by `EmitRecords`.
    - *Wave 1 — `EmitTreeTop(h)`* (one unit per multi-shard heavy tree): reads
@@ -194,7 +197,9 @@ cut into primitives, artifacts, and units.
      gathers and sorts the bucket's `ShardLocations` by Record ID, rejecting any
      duplicate across splits or Tree Keys with `RecordAlreadyExists` before
      sending any of the bucket's KVs. It then joins the sorted locations in
-     lockstep against the bucket's strictly ascending `Record` stream, bounding
+     lockstep against the bucket's strictly ascending `Record` stream (each
+     record must match its location's Record ID, Tree Key digest, and record
+     fingerprint, else `InvalidArgument` before its KVs are sent), bounding
      buffered sub-batches by `memory_bytes / 2` (minimum `1` record for
      multi-MiB payloads), and emits `VectorRecord`, `RecordLocation`, and
      `OpaquePayload` in ascending Record-ID order.
@@ -237,7 +242,7 @@ with `InvalidArgument`.
 | `scatter_records(i)` | `ScatterSummary` | per-shard rows, per-bucket IDs, scatter-unit bitset | `merge_summaries`, `shard_map` |
 | `shard_map` | `ShardMap` | remap, heavy-tree roles, `BulkBuildOptions`, ID splitters, counts, Build Units | `claim`, every unit |
 | `EmitShard(d)` | `ShardUpper { tree: h, shard: d }` | `(PartitionKey, TrainedCentroid)` of shard `d`'s leaves (2-level) or local level-2 nodes (3+-level) | `EmitTreeTop(h)` |
-| `EmitShard(d)` | `ShardLocations { shard: d, bucket }` | Per-tree `(tree_id, xxh3_128(tree_key))` table plus `(id, tree_id, leaf_pk)` | `EmitRecords(bucket)` |
+| `EmitShard(d)` | `ShardLocations { shard: d, bucket }` | Per-tree `(tree_id, xxh3_128(tree_key))` table plus `(id, tree_id, leaf_pk, record fingerprint)` | `EmitRecords(bucket)` |
 
 `merge_summaries` combines `ScatterSummary` artifacts associatively so engines
 can tree-reduce the `O(scatter units x shards)` counts before the driver; it
@@ -345,7 +350,7 @@ write the backend. Internally each receipt carries:
 | `records`, `leaf_entries`, `kvs` | Vector Records, Leaf Entries, and total serving KVs written |
 | `partitions` | Closed Partition Key spans `(TreeId, first, last)` written; `ROOT` is the span `[1, 1]` |
 | `tree_manifests` | `(TreeKey, TreeId, root)` of every `TreeManifest` + `TreeReverse` pair written |
-| `location_digest`, `entry_digest` | Multiset digests of `RecordLocation` and `LeafEntry` membership `(tree_id, pk, id, fields, vector_fp)`, where `vector_fp` is the `xxh3_64` of the record's canonical little-endian vector bits (taken from the written `VectorRecord`, and for Leaf Entries carried from Scatter in each routed row because the coded vector is rotated); each record's Tree Key is bound to its `tree_id` by the `ShardLocations` per-tree digest table |
+| `location_digest`, `entry_digest` | Multiset digests of `RecordLocation` and `LeafEntry` membership `(tree_id, pk, id, fields)`; each record's Tree Key is bound to its `tree_id` by the `ShardLocations` per-tree digest table, and its vector and leaf fields to the routed row its Leaf Entry was coded from by the per-location record fingerprint `EmitRecords` checks |
 | `partition_digest`, `child_digest` | Multiset digests of non-root partition centroids `(tree_id, pk, centroid)` and of Child Entries `(tree_id, child_pk, centroid)` |
 
 Digests are the shared 128-bit
@@ -422,9 +427,10 @@ emitting `loc` and `upper`), runs Wave 1a (`EmitTreeTop`), buckets Pass 3
 `source()` into `rec` (after `vec` is freed), runs Wave 1b (`EmitRecords`), and
 publishes its receipts. A restart repeats everything in a new epoch. A source
 that changes between passes fails in both modes: a different record count, or a
-Record ID or Tree Key that disagrees with Wave 0's `ShardLocations`, with
-`InvalidArgument` before or during Wave 1b; changed leaf fields or vectors fail
-publication conservation (§3.5, equation 5).
+Record ID, Tree Key, vector, or leaf field that disagrees with Wave 0's
+`ShardLocations`, with `InvalidArgument` before or during Wave 1b and before the
+changed record is written. Publication conservation (§3.5, equation 5) is then
+only a check against builder bugs.
 
 Every stage and unit is one crate-internal function over typed inputs that
 returns typed outputs and its receipt. The public primitives decode artifacts

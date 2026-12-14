@@ -806,7 +806,8 @@ async fn drain_attempt<T: WriteTxn>(
 
     // Revalidate the durable state before touching target metadata; served
     // from the warmed transaction-local cache. Only structure is fenced: the
-    // batch protects every entry it moves, and counts move commutatively.
+    // batch protects the `RecordLocation` of every entry it moves, and counts
+    // move commutatively.
     let Some(source_header) =
         topology::header_for_update(txn, index, tree_id, source, Fence::Structure).await?
     else {

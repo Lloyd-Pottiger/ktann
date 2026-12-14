@@ -24,6 +24,7 @@ use xxhash_rust::xxh3::xxh3_64;
 use crate::api::{Error, ErrorKind, LogicalIndexId, RuntimeConfig, TreeId};
 use crate::observe::{metrics, trace};
 use crate::storage::backend::{Backend, ScanLimits};
+use crate::storage::maintenance_hints::HintedPartitions;
 use crate::storage::values::{IndexManifest, PartitionHeader, PartitionState};
 use crate::storage::{LogicalRange, LogicalScanCursor, maintenance_hints};
 
@@ -217,8 +218,9 @@ pub(super) struct ScannerControl {
     /// Sleep deadline currently armed by `HintScanner`; suppresses redundant
     /// wakeups for later timers.
     armed_deadline: Option<Instant>,
-    /// Bounded (`<= capacity`) keys that hit a transient error in a local
-    /// worker and must bypass remote-progress deferral on rescan.
+    /// Bounded (`<= capacity`) keys whose last local worker turn hit a
+    /// transient error and must bypass remote-progress deferral on rescan.
+    /// Any later turn of the key, or a scan page naming it, removes it.
     retry_owned: HashSet<FixupKey>,
     pruned_indexes: Vec<LogicalIndexId>,
     capacity: usize,
@@ -340,7 +342,13 @@ impl ScannerControl {
             eff.evict_index = true;
             return eff;
         }
-        if out.attempted_write && self.request_confirmation(index, now) {
+        // Only a transient failure (re-inserted below) keeps the key exempt
+        // from remote-progress deferral.
+        self.retry_owned.remove(&offer.key);
+        // Only a turn that may have committed can have left hints elsewhere;
+        // re-scanning after a turn that committed nothing would re-admit a
+        // stalled partition whose hint stays marked, forever.
+        if out.may_have_committed && self.request_confirmation(index, now) {
             eff.wake_scanner = true;
         }
         if out.made_progress
@@ -399,6 +407,42 @@ impl ScannerControl {
             WorkerAction::Error(_) => {}
         }
         eff
+    }
+
+    /// Consumes the retry ownership of every partition `page` names, returning
+    /// the keys of its in-flight (`DrainingSplit` or `Merging`) partitions
+    /// that a transient failure left owned. Dropping ownership for every other
+    /// named key, actionable or stale, keeps keys whose partitions moved on
+    /// from occupying the bounded set.
+    pub(super) fn take_retry_owned(
+        &mut self,
+        index: LogicalIndexId,
+        page: &HintedPartitions,
+    ) -> HashSet<FixupKey> {
+        let mut owned = HashSet::new();
+        if self.retry_owned.is_empty() {
+            return owned;
+        }
+        let key = |tree_id, partition| FixupKey {
+            index,
+            tree_id,
+            partition,
+        };
+        for &(tree_id, partition, header) in &page.actionable {
+            let key = key(tree_id, partition);
+            if self.retry_owned.remove(&key)
+                && matches!(
+                    header.state(),
+                    PartitionState::DrainingSplit | PartitionState::Merging
+                )
+            {
+                owned.insert(key);
+            }
+        }
+        for &(tree_id, partition) in &page.stale {
+            self.retry_owned.remove(&key(tree_id, partition));
+        }
+        owned
     }
 
     pub(super) fn close_for_shutdown(&mut self) {
@@ -737,27 +781,7 @@ async fn run_scan_page<B: Backend>(
 
             // Extract local retry ownership for in-flight items before locking
             // `FixupQueue` so `control` and `queue` locks stay strictly disjoint.
-            let mut retry_owned = HashSet::new();
-            if hinted.actionable.iter().any(|(_, _, h)| {
-                matches!(
-                    h.state(),
-                    PartitionState::DrainingSplit | PartitionState::Merging
-                )
-            }) {
-                let mut control = lock(&maint.control);
-                if !control.retry_owned.is_empty() {
-                    for &(tree_id, partition, _) in &hinted.actionable {
-                        let key = FixupKey {
-                            index,
-                            tree_id,
-                            partition,
-                        };
-                        if control.retry_owned.remove(&key) {
-                            retry_owned.insert(key);
-                        }
-                    }
-                }
-            }
+            let retry_owned = lock(&maint.control).take_retry_owned(index, &hinted);
 
             let mut batch = AdmissionBatch::default();
             let mut delta = 0_isize;
@@ -921,7 +945,7 @@ mod tests {
             action,
             followups: Vec::new(),
             made_progress,
-            attempted_write: false,
+            may_have_committed: false,
         }
     }
 
@@ -1218,6 +1242,64 @@ mod tests {
         let _ = probes.probe(&k13, draining(5), false, &config, stale_t);
         assert!(!probes.last_seen.contains_key(&k11));
         assert!(probes.last_seen.contains_key(&k12) && probes.last_seen.contains_key(&k13));
+    }
+
+    /// Retry ownership lasts only until the key's next turn or the next scan
+    /// page naming it, so keys whose partitions moved on (a contended `Ready`
+    /// leaf that later split, a stale hint) never fill the bounded set.
+    #[test]
+    fn retry_ownership_is_released_by_later_turns_and_scan_pages() {
+        let m = manifest(1);
+        let index = m.logical_index_id();
+        let config = RuntimeConfig::default();
+        let epoch = AtomicU64::new(0);
+        let now = Instant::now();
+        let mut control = ScannerControl::new(4, None);
+        control.register_index(Arc::clone(&m), false, now);
+        let fail = |control: &mut ScannerControl, p: u64| {
+            control.apply_worker_outcome(
+                &offer(&m, 1, p),
+                &outcome(WorkerAction::Error(ErrorKind::ContentionExhausted), false),
+                false,
+                0,
+                &epoch,
+                &config,
+                now,
+            );
+        };
+        for p in 1..=4_u64 {
+            fail(&mut control, p);
+        }
+        assert_eq!(control.retry_owned.len(), 4);
+
+        // A later turn of key 1 that does not fail transiently releases it.
+        control.apply_worker_outcome(
+            &offer(&m, 1, 1),
+            &outcome(WorkerAction::None, true),
+            false,
+            0,
+            &epoch,
+            &config,
+            now,
+        );
+        assert!(!control.retry_owned.contains(&offer(&m, 1, 1).key));
+
+        // A page naming key 2 in flight hands its ownership to that page; one
+        // naming key 3 `Ready` or key 4 stale releases them without it.
+        let page = HintedPartitions {
+            actionable: vec![
+                (tid(1), pk(2), draining(5)),
+                (tid(1), pk(3), header(1, 10, PartitionTransition::Ready)),
+            ],
+            stale: vec![(tid(1), pk(4))],
+        };
+        let owned = control.take_retry_owned(index, &page);
+        assert_eq!(owned, HashSet::from([offer(&m, 1, 2).key]));
+        assert!(control.retry_owned.is_empty());
+
+        // The freed capacity admits new transient failures again.
+        fail(&mut control, 5);
+        assert!(control.retry_owned.contains(&offer(&m, 1, 5).key));
     }
 
     #[test]

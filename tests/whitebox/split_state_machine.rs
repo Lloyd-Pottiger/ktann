@@ -123,7 +123,8 @@ async fn drain_to_zero(
     }
 }
 
-/// Reads one update-protected raw leaf drain candidate inside the caller's transaction.
+/// Reads one raw leaf drain candidate, protecting its Record Location, inside
+/// the caller's transaction.
 async fn read_raw_drain_candidate<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
     tree_id: TreeId,
@@ -1150,7 +1151,7 @@ async fn a_concurrent_drain_move_conflicts_with_a_foreground_delete() {
     let tree_id = tree_id_of(&backend, &manifest, &key).await;
     let (_left, right) = expose_split_targets(&backend, &manifest, &key, pk(1)).await;
 
-    // The drain's update-protected entry read conflicts with a concurrent
+    // The drain's update-protected Record Location read conflicts with a concurrent
     // delete of the same record; the batch retries and skips the moved entry.
     let mut attempt = write_txn(&backend, &manifest).await;
     let candidate = read_raw_drain_candidate(&mut attempt, tree_id, pk(1), rid(3), right).await;
@@ -1662,7 +1663,7 @@ async fn leaf_relocation_rejects_duplicate_batch_entries() {
     runtime.shutdown().await.expect("shutdown");
 }
 
-/// Source entry and Record Location remain protected until the drain commits,
+/// The Record Location remains protected until the drain commits,
 /// conflicting with any concurrent mutation relocating the same record.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn leaf_relocation_conflicts_with_a_concurrent_location_update() {

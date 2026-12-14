@@ -181,7 +181,7 @@ without a second escaping pass.
 | `0x01 / 0x04` `TreeReverse` | — | `[tree_id: u64 BE]` | Immutable reverse binding from `TreeId` back to canonical `TreeKey` (sorts directly after `TreeManifest` `0x03` and before `Partition` `0x05`) |
 | `0x01 / 0x05` `Partition` | `0x00` `Header` | `[tree_id: u64 BE][pk: u64 BE][0x00]` | Partition structure (level, advisory `parent_hint`, inline transition); internal partitions also hold count, cache epoch, and `child_digest` |
 | `0x01 / 0x05` `Partition` | `0x03` `LeafCenter` | `[tree_id: u64 BE][pk: u64 BE][0x03]` | Immutable leaf encoding center (exists **iff** `level == 1`); sorts directly before the leaf's entries so one range read returns a whole leaf body |
-| `0x01 / 0x05` `Partition` | `0x04` `LeafEntry` | `[tree_id: u64 BE][pk: u64 BE][0x04][escaped_id]` | Searchable leaf entry (non-Tree-Key fields + center-relative RaBitQ code; ID in key) |
+| `0x01 / 0x05` `Partition` | `0x04` `LeafEntry` | `[tree_id: u64 BE][pk: u64 BE][0x04][raw id: terminal, 1..=MAX_RECORD_ID_BYTES]` | Searchable leaf entry (non-Tree-Key fields + center-relative RaBitQ code; ID in key) |
 | `0x01 / 0x05` `Partition` | `0x05` `ChildEntry` | `[tree_id: u64 BE][pk: u64 BE][0x05][child_pk: u64 BE]` | Child centroid & dispersion (`child_pk` in key) |
 | `0x01 / 0x05` `Partition` | `0x0A` `ChildDelta` | `[tree_id: u64 BE][pk: u64 BE][0x0A][epoch: u64 BE]` | Internal membership commit delta (`added`/`removed` keys, rolling window `256`) |
 | `0x01 / 0x06` `BuildState` | — | `—` | Authoritative Bulk Build request identity, epoch, writer fence, Shard Map binding |
@@ -195,9 +195,10 @@ map `TreeId -> TreeKey` with one point read). All partition, counter, hint, and
 location keys embed the fixed 8-byte `TreeId`, bounding partition/location key
 lengths independently of `TreeKey` size (up to `8 KiB`). The Tree Key codec is
 memcomparable: byte ordering exactly matches typed comparison and supports
-field-prefix half-open ranges. String fields and escaped Record IDs encode
-`0x00` as `00 FF` and terminate with `00 00`; no other byte may follow an
-unescaped `00`. The terminator sorts before every continuation and delimits the
+field-prefix half-open ranges. String fields and the escaped Record IDs of
+`RecordGroup` keys encode `0x00` as `00 FF` and terminate with `00 00`; no other
+byte may follow an unescaped `00` (a `LeafEntry` key instead ends with the raw
+Record ID, which its key length delimits). The terminator sorts before every continuation and delimits the
 field independently of the next field or logical-key suffix. Bulk forest
 projections use the same framing before vector bytes. Decoders reject unknown
 tags, duplicate fields, noncanonical values, nonzero padding, and trailing bytes
@@ -350,7 +351,7 @@ width the index dimension fixes), and canonical `f64` bits (`-0.0` folded into
 | --- | --- | --- |
 | `1` | `ChildEntry` | `(child_pk, centroid code, dispersion)`, persisted in `child_digest` |
 | `2` | `BulkEdge` | `(tree_id, child_pk, centroid code, dispersion)` |
-| `3` | `BulkMembership` | `(tree_id, leaf_pk, record_id, leaf fields, u64 vector fingerprint)` |
+| `3` | `BulkMembership` | `(tree_id, leaf_pk, record_id, leaf fields)` |
 | `4` | `VerifyMembership` | `(tree_id, leaf_pk, record_id)` |
 | `5` | `VerifyProjection` | `(tree_id, leaf_pk, record_id, 16-byte fields fingerprint)` |
 | `6` | `VerifyTreeBinding` | `(tree_key, tree_id)` |

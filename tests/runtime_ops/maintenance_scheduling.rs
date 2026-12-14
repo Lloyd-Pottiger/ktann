@@ -422,10 +422,38 @@ async fn duplicate_heavy_split_converges_without_immediate_merge() {
     runtime.shutdown().await.expect("shutdown");
 }
 
+/// One Fixup turn counter (`settled`, `stalled`, ...) read from the runtime's
+/// `Debug` stats.
+fn fixup_stat<B: Backend>(runtime: &Runtime<B>, label: &str) -> u64 {
+    let debug = format!("{runtime:?}");
+    let start = debug.find(&format!(" {label}: ")).expect("stat") + label.len() + 3;
+    debug[start..]
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect::<String>()
+        .parse()
+        .expect("count")
+}
+
+/// Total Fixup worker turns so far.
+fn fixup_turns<B: Backend>(runtime: &Runtime<B>) -> u64 {
+    ["settled", "stalled", "yielded", "retired"]
+        .iter()
+        .map(|label| fixup_stat(runtime, label))
+        .sum()
+}
+
+/// Deletes drive merges to completion without periodic hint sweeps, and the
+/// final lone under-minimum leaf, which has no same-level `Ready` merge target,
+/// then stops being retried: a turn that commits nothing arms no confirmation
+/// scan, so settled workers and `HintScanner` go quiet.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn deletes_drive_merges_to_completion() {
     let backend = backend();
-    let runtime = Runtime::new(backend.clone(), runtime_config(2, 16, 8)).expect("runtime");
+    let config = runtime_config(2, 16, 8)
+        .with_background_hint_sweep(None)
+        .expect("valid runtime config");
+    let runtime = Runtime::new(backend.clone(), config).expect("runtime");
     let index = runtime
         .create_index("merge", index_config(2, 4))
         .await
@@ -475,6 +503,302 @@ async fn deletes_drive_merges_to_completion() {
         partitions_after < partitions_before,
         "merges shrank the forest: {partitions_before} -> {partitions_after}"
     );
+
+    // The lone leaf's hint stays marked, yet no turn runs again once any
+    // pending confirmation scan (1 s) has passed.
+    assert!(maintenance_hint_count(&backend, index.logical_index_id()).await > 0);
+    tokio::time::sleep(Duration::from_millis(2_500)).await;
+    let turns = fixup_turns(&runtime);
+    tokio::time::sleep(Duration::from_millis(2_500)).await;
+    assert_eq!(fixup_turns(&runtime), turns, "{runtime:?}");
+    runtime.shutdown().await.expect("shutdown");
+}
+
+/// Blocks read-transaction scans whose range starts inside one partition
+/// while armed, holding a Fixup turn after its snapshot is fixed.
+struct ScanGate {
+    prefix: Vec<u8>,
+    armed: std::sync::atomic::AtomicBool,
+    arrivals: std::sync::atomic::AtomicUsize,
+    open: tokio::sync::Semaphore,
+}
+
+impl ScanGate {
+    fn new(prefix: Vec<u8>, armed: bool) -> Self {
+        Self {
+            prefix,
+            armed: std::sync::atomic::AtomicBool::new(armed),
+            arrivals: std::sync::atomic::AtomicUsize::new(0),
+            open: tokio::sync::Semaphore::new(0),
+        }
+    }
+
+    async fn pass(&self, range: &KeyRange) {
+        use std::sync::atomic::Ordering;
+        if self.armed.load(Ordering::SeqCst) && range.start().starts_with(&self.prefix) {
+            self.arrivals.fetch_add(1, Ordering::SeqCst);
+            drop(self.open.acquire().await);
+        }
+    }
+
+    fn release(&self) {
+        self.armed.store(false, std::sync::atomic::Ordering::SeqCst);
+        self.open.add_permits(1 << 20);
+    }
+}
+
+/// A [`MemoryBackend`] whose read scans pass through [`ScanGate`]s.
+#[derive(Clone)]
+struct ScanGated {
+    inner: MemoryBackend,
+    gates: Arc<Vec<ScanGate>>,
+}
+
+struct ScanGatedReadTxn {
+    inner: crate::support::MemoryReadTxn,
+    gates: Arc<Vec<ScanGate>>,
+}
+
+impl ReadOps for ScanGatedReadTxn {
+    async fn get(&mut self, key: Bytes) -> ktann::api::Result<Option<Bytes>> {
+        self.inner.get(key).await
+    }
+
+    async fn batch_get(&mut self, keys: Vec<Bytes>) -> ktann::api::Result<Vec<Option<Bytes>>> {
+        self.inner.batch_get(keys).await
+    }
+
+    async fn scan(
+        &mut self,
+        range: &KeyRange,
+        limits: ScanLimits,
+    ) -> ktann::api::Result<ktann::storage::backend::ScanPage> {
+        for gate in self.gates.iter() {
+            gate.pass(range).await;
+        }
+        self.inner.scan(range, limits).await
+    }
+
+    async fn batch_scan(
+        &mut self,
+        ranges: &[KeyRange],
+        limits: ScanLimits,
+    ) -> ktann::api::Result<Vec<ktann::storage::backend::ScanPage>> {
+        for range in ranges {
+            for gate in self.gates.iter() {
+                gate.pass(range).await;
+            }
+        }
+        self.inner.batch_scan(ranges, limits).await
+    }
+}
+
+impl ktann::storage::backend::ReadTxn for ScanGatedReadTxn {}
+
+impl Backend for ScanGated {
+    type ReadTxn<'a> = ScanGatedReadTxn;
+    type WriteTxn<'a> = <MemoryBackend as Backend>::WriteTxn<'a>;
+
+    fn hard_limits(&self) -> HardLimits {
+        self.inner.hard_limits()
+    }
+
+    fn admission_budget(&self) -> AdmissionBudget {
+        self.inner.admission_budget()
+    }
+
+    async fn sync_commits(&self) -> ktann::api::Result<()> {
+        self.inner.sync_commits().await
+    }
+
+    async fn begin_read(&self) -> ktann::api::Result<ScanGatedReadTxn> {
+        Ok(ScanGatedReadTxn {
+            inner: self.inner.begin_read().await?,
+            gates: Arc::clone(&self.gates),
+        })
+    }
+
+    async fn begin_write(&self) -> ktann::api::Result<Self::WriteTxn<'_>> {
+        self.inner.begin_write().await
+    }
+}
+
+/// Record IDs stored in leaf `partition` of `bucket`.
+async fn leaf_record_ids(
+    backend: &MemoryBackend,
+    index_id: LogicalIndexId,
+    bucket: i64,
+    partition: PartitionKey,
+) -> Vec<Bytes> {
+    let manifest = crate::support::read_manifest(backend, index_id).await;
+    let tree_id =
+        crate::support::builders::tree_id_of(backend, &manifest, &tree_key_for(bucket)).await;
+    let raw = backend.begin_read().await.expect("begin read");
+    let mut txn = ReadLogicalTxn::for_index(raw, &manifest);
+    let range = ktann::storage::LogicalRange::leaf_entries(&manifest, tree_id, partition)
+        .expect("leaf entries range");
+    audit::scan_all(&mut txn, &range)
+        .await
+        .expect("scan leaf entries")
+        .into_iter()
+        .map(|item| match item.key() {
+            LogicalKey::LeafEntry { id, .. } => id.clone(),
+            other => panic!("expected LeafEntry key, got {other:?}"),
+        })
+        .collect()
+}
+
+/// Leaf `(Partition Key, state, entry count)`s of `bucket`'s tree.
+async fn bucket_leaves(
+    backend: &MemoryBackend,
+    index_id: LogicalIndexId,
+    bucket: i64,
+) -> Vec<(PartitionKey, PartitionState, u32)> {
+    audit::list_partitions(backend, index_id)
+        .await
+        .expect("list partitions")
+        .into_iter()
+        .filter(|(tree, _, header)| *tree == tree_key_for(bucket) && header.level() == 1)
+        .map(|(_, pk, header)| (pk, header.state(), header.entry_count()))
+        .collect()
+}
+
+/// A stalled `Merging` source whose last records are deleted while its stalled
+/// turn holds an older snapshot still completes, without periodic sweeps and
+/// while its only peer stays `DrainingSplit`: the confirmation scan that the
+/// deletes request re-offers the running key, so its stalled turn runs again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn emptied_merging_source_completes_after_a_coinciding_stalled_turn() {
+    let backend = backend();
+    let seed_config = runtime_config(0, 4, 8);
+    let retry = RetryPolicy::for_fixup(&seed_config);
+    let seed = Runtime::new(backend.clone(), seed_config).expect("runtime");
+    let index = seed
+        .create_index("stall", index_config(3, 6))
+        .await
+        .expect("create index");
+    let index_id = index.logical_index_id();
+    let manifest = crate::support::read_manifest(&backend, index_id).await;
+    let bucket = 1_i64;
+    for i in 0..7_u16 {
+        index
+            .insert(record_in_bucket(rid_u16(i), f32::from(i) * 10.0, bucket))
+            .await
+            .expect("insert");
+    }
+    let tid =
+        crate::support::builders::tree_id_of(&backend, &manifest, &tree_key_for(bucket)).await;
+    let root = PartitionKey::new(1).expect("root");
+    for _ in 0..16 {
+        fixup::advance_partition(&backend, &manifest, tid, root, &retry)
+            .await
+            .expect("split root");
+        let leaves = bucket_leaves(&backend, index_id, bucket).await;
+        if leaves.len() == 2 && leaves.iter().all(|(_, s, _)| *s == PartitionState::Ready) {
+            break;
+        }
+    }
+    // `a` holds the low values and becomes the stalled merge source; `b` holds
+    // the high values and becomes a draining split source.
+    let mut leaves = Vec::new();
+    for (pk, _, _) in bucket_leaves(&backend, index_id, bucket).await {
+        let ids = leaf_record_ids(&backend, index_id, bucket, pk).await;
+        leaves.push((ids.contains(&rid_u16(0)), pk, ids));
+    }
+    leaves.sort_by_key(|(low, _, _)| !*low);
+    let [(true, a, a_ids), (false, b, _)] = &leaves[..] else {
+        panic!("expected a low and a high leaf, got {leaves:?}");
+    };
+    let (a, b) = (*a, *b);
+    for id in &a_ids[2..] {
+        assert!(index.delete(id.clone()).await.expect("delete"));
+    }
+    merge::begin_merge(&backend, &manifest, tid, a, &retry)
+        .await
+        .expect("begin merge");
+    for i in 0..6_u16 {
+        index
+            .insert(record_in_bucket(
+                rid_u16(100 + i),
+                70.0 + f32::from(i),
+                bucket,
+            ))
+            .await
+            .expect("insert");
+    }
+    split::expose_targets(&backend, &manifest, tid, b, &retry)
+        .await
+        .expect("expose split");
+    let states: Vec<_> = bucket_leaves(&backend, index_id, bucket)
+        .await
+        .into_iter()
+        .filter(|(pk, _, _)| [a, b].contains(pk))
+        .map(|(_, state, count)| (state, count))
+        .collect();
+    assert!(states.contains(&(PartitionState::Merging, 2)), "{states:?}");
+    assert!(
+        states
+            .iter()
+            .any(|(state, _)| *state == PartitionState::DrainingSplit),
+        "{states:?}"
+    );
+    seed.shutdown().await.expect("shutdown seed");
+
+    let prefix = |pk: PartitionKey| {
+        let mut key = keys::leaf_center_key(index_id, tid, pk);
+        key.pop();
+        key
+    };
+    // `b`'s drain stays blocked, so `a` never gains a `Ready` merge target.
+    let gates = Arc::new(vec![
+        ScanGate::new(prefix(b), true),
+        ScanGate::new(prefix(a), false),
+    ]);
+    let gated = ScanGated {
+        inner: backend.clone(),
+        gates: Arc::clone(&gates),
+    };
+    let config = runtime_config(2, 16, 8)
+        .with_background_hint_sweep(None)
+        .expect("valid runtime config")
+        .with_recovery_probe_interval(Duration::ZERO);
+    let runtime = Runtime::new(gated, config).expect("runtime");
+    let index = runtime.open_index("stall").await.expect("open index");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while fixup_stat(&runtime, "stalled") == 0 {
+        assert!(Instant::now() < deadline, "{runtime:?}");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    // A delete's confirmation scan admits `a` again; hold that turn after its
+    // snapshot, then delete `a`'s last record so the next confirmation scan
+    // finds the key running.
+    gates[1]
+        .armed
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(index.delete(a_ids[0].clone()).await.expect("delete"));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while gates[1].arrivals.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+        assert!(Instant::now() < deadline, "{runtime:?}");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(index.delete(a_ids[1].clone()).await.expect("delete"));
+    tokio::time::sleep(Duration::from_millis(1_600)).await;
+    gates[1].release();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while bucket_leaves(&backend, index_id, bucket)
+        .await
+        .iter()
+        .any(|(pk, _, _)| *pk == a)
+    {
+        assert!(
+            Instant::now() < deadline,
+            "the emptied Merging source never completed: {runtime:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    gates[0].release();
     runtime.shutdown().await.expect("shutdown");
 }
 

@@ -41,8 +41,11 @@ pub(super) struct FixupOutcome {
     pub(super) execution: FixupExecution,
     pub(super) action: WorkerAction,
     pub(super) followups: Vec<PartitionKey>,
+    /// Some step of the turn committed.
     pub(super) made_progress: bool,
-    pub(super) attempted_write: bool,
+    /// Some step committed or ended with an unknown commit outcome, so the
+    /// turn may have left hints for its index's confirmation scan.
+    pub(super) may_have_committed: bool,
 }
 
 impl FixupOutcome {
@@ -52,7 +55,7 @@ impl FixupOutcome {
             action: WorkerAction::None,
             followups: Vec::new(),
             made_progress: false,
-            attempted_write: false,
+            may_have_committed: false,
         }
     }
 
@@ -128,9 +131,10 @@ impl<B: Backend> Drop for RunningFixup<'_, B> {
                 queue.stats.record(out.execution);
             }
             let open = accepting && !queue.closed;
-            // A yielded turn, or a settled one whose key was offered again
-            // while it ran (its snapshot may predate that offer), goes back
-            // in line; stalled and failed turns keep the scanner's backoff.
+            // A yielded turn, or a settled or stalled one whose key was offered
+            // again while it ran (its snapshot may predate that offer), goes
+            // back in line; otherwise stalled turns stay parked and failed
+            // turns keep the scanner's backoff.
             let yield_back = open
                 && queue.requeue_after(&self.offer.key, outcome.as_ref().map(|out| out.execution));
             let slot_woke = if yield_back {
@@ -246,7 +250,6 @@ async fn drive<B: Backend>(inner: &Arc<RuntimeInner<B>>, offer: &FixupOffer) -> 
             }
         };
 
-        out.attempted_write = true;
         let step = maintenance_fixup::execute(
             &*backend,
             &offer.manifest,
@@ -263,30 +266,29 @@ async fn drive<B: Backend>(inner: &Arc<RuntimeInner<B>>, offer: &FixupOffer) -> 
         let outcome = match step {
             Ok(outcome) => outcome,
             Err(error) => {
+                out.may_have_committed |= error.kind() == ErrorKind::CommitOutcomeUnknown;
                 return out.finish(FixupExecution::Retired, WorkerAction::Error(error.kind()));
             }
         };
         out.followups.extend(outcome.followups);
         match outcome.status {
+            StepStatus::IDLE => return out.finish(FixupExecution::Settled, WorkerAction::None),
+            // Both wait for a same-tree topology completion to provide a
+            // `Ready` merge target; neither committed anything.
             StepStatus::Idle {
-                wait_for_completion,
-            } => {
-                let action = if wait_for_completion {
-                    WorkerAction::Stalled
-                } else {
-                    WorkerAction::None
-                };
-                return out.finish(FixupExecution::Settled, action);
+                wait_for_completion: true,
+            }
+            | StepStatus::Stalled => {
+                return out.finish(FixupExecution::Stalled, WorkerAction::Stalled);
             }
             StepStatus::Began | StepStatus::Exposed | StepStatus::Drained => {
                 out.made_progress = true;
+                out.may_have_committed = true;
             }
             StepStatus::TopologyCompleted => {
                 out.made_progress = true;
+                out.may_have_committed = true;
                 return out.finish(FixupExecution::Settled, WorkerAction::TopologyCompleted);
-            }
-            StepStatus::Stalled => {
-                return out.finish(FixupExecution::Stalled, WorkerAction::Stalled);
             }
         }
     }

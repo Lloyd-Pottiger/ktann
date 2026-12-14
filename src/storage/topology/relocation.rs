@@ -427,6 +427,13 @@ pub(super) async fn stage_leaf_moves<T: WriteTxn>(
 /// entries validated zero-alloc against the bound Manifest and verified to
 /// still belong to `(tree_id, source)`, or `None` for entries concurrently
 /// removed by a committed foreground mutation.
+///
+/// Entries are read from the snapshot without protection; only each present
+/// record's `RecordLocation`, its single conflict anchor, is protected. Every
+/// transaction that rewrites or deletes a Leaf Entry also writes its
+/// `RecordLocation`, so a present entry stays exactly as read until the batch
+/// commits, and a drained (`DrainingSplit` or `Merging`) source never gains
+/// entries, so an absent one needs no protection.
 pub async fn read_raw_leaf_drain_candidates<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
     tree_id: TreeId,
@@ -448,7 +455,7 @@ pub async fn read_raw_leaf_drain_candidates<T: WriteTxn>(
             id: id.clone(),
         })
         .collect();
-    let mut raw_entries = txn.batch_get_raw_for_update(entry_keys).await?.into_iter();
+    let mut raw_entries = txn.batch_get_raw_plain(entry_keys).await?.into_iter();
     let mut slots: Vec<Option<Bytes>> = vec![None; ids.len()];
     let mut present_positions: Vec<usize> = Vec::new();
     for (position, slot) in slots.iter_mut().enumerate() {
@@ -493,8 +500,7 @@ pub async fn read_raw_leaf_drain_candidates<T: WriteTxn>(
 /// targets.
 ///
 /// Reads zero `VectorRecord`s and zero target `LeafEntry` absence checks; the
-/// caller already protected every moved entry's source `LeafEntry` and
-/// `RecordLocation`. Counts move through commutative counter adds (the source
+/// caller already protected every moved entry's `RecordLocation`. Counts move through commutative counter adds (the source
 /// loses `moved`, each target gains its share), so concurrent foreground
 /// writes to the same leaves never conflict with the batch. Returns
 /// `(moved, followups)` where `followups` names any `Ready` merge target whose
@@ -896,8 +902,14 @@ mod tests {
                 assert!(!after.plain_reads.contains(&counter_key(partition)));
             }
             for (rid, target) in [(&r1, pk(2)), (&r2, pk(3))] {
-                // The moved entry and location are fenced; counts never are.
-                assert!(after.protected.contains(&Bytes::from(
+                // Only the moved record's location is fenced; its source entry
+                // and the counts never are.
+                assert!(
+                    after
+                        .protected
+                        .contains(&Bytes::from(keys::location_key(id(7), rid).unwrap()))
+                );
+                assert!(!after.protected.contains(&Bytes::from(
                     keys::leaf_entry_key(id(7), tree_id, pk(1), rid).unwrap()
                 )));
                 assert!(!after.protected.contains(&Bytes::from(keys::header_key(

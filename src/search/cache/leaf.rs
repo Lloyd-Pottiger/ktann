@@ -410,6 +410,16 @@ impl LeafBody {
         &self.columns
     }
 
+    /// Accounted heap bytes of this body's entries (Record IDs, codes, and
+    /// columns), excluding its center and fixed struct.
+    #[must_use]
+    pub(crate) fn entry_heap_bytes(&self) -> u64 {
+        (size_of_val(self.id_bytes.as_ref()) as u64)
+            .saturating_add(size_of_val(self.id_offsets.as_ref()) as u64)
+            .saturating_add(self.codes.heap_bytes() as u64)
+            .saturating_add(self.columns.heap_bytes())
+    }
+
     /// Exact accounted heap bytes owned by this SoA leaf body.
     #[must_use]
     pub(crate) fn heap_bytes(&self) -> u64 {

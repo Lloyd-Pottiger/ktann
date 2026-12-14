@@ -477,7 +477,7 @@ relocation path. If no `Ready` target exists, the searchable `Merging` source
 remains and reports `FixupExecution::Stalled`; it never creates a target or
 reverts to `Ready`. `begin_merge` protects only the source's structural
 `Header`, so a concurrent delete from the source does not conflict with it;
-a drain batch additionally protects each `LeafEntry` and `RecordLocation` it
+a drain batch additionally protects the `RecordLocation` of each entry it
 moves, so it conflicts only with a concurrent delete or move-out of one of
 those records, and its retry skips the vanished entry. Once the exact count (read with the source's
 `LeafCounter` protected for a leaf) hits `0` and the same one-item Leaf Entry
@@ -500,8 +500,8 @@ a foreground write conflicts with maintenance only on the `RecordLocation` of
 a record a drain moves, a topology transition of a leaf it targets, or the
 `LeafCounter` that an atomic split or merge, or a completion's zero-count
 proof, protects. Exposure and `begin_merge` protect only structure, and a
-drain batch protects only structure plus the `LeafEntry` and `RecordLocation`
-of each record it moves, so a continuously written leaf still starts and
+drain batch protects only structure plus the `RecordLocation` of each record
+it moves, so a continuously written leaf still starts and
 finishes its split or merge.
 
 All transitions update hash-sharded `MaintenanceHint` keys atomically in the

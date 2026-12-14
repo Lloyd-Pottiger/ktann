@@ -576,12 +576,14 @@ async fn memory_bounded_upper_tree_plans_level2_per_shard_group() {
 }
 
 /// A source that changes between Scatter (Pass 2) and the record pass (Pass 3) fails
-/// alike in resident and spill modes without publishing: Tree Key drift is caller input
-/// (`InvalidArgument`), and vector drift breaks publication's membership conservation
-/// (`Corruption`). The unchanged source then completes in the expected mode.
+/// alike in resident and spill modes with `InvalidArgument` and without publishing: a
+/// changed Tree Key, leaf field, or vector disagrees with Wave 0's `ShardLocations`
+/// before the drifted record is written. The unchanged source then completes in the
+/// expected mode.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn source_drift_between_passes_fails_alike_in_resident_and_spill_modes() {
-    fn drift_tree_key(record: &Record) -> Record {
+    // Field 0 is in the Tree Key of keyed configs and a leaf field otherwise.
+    fn drift_field(record: &Record) -> Record {
         let mut fields = record.fields().to_vec();
         fields[0] = ktann::api::Value::I64(99);
         with_contents(record, record.vector().to_vec(), fields)
@@ -592,49 +594,55 @@ async fn source_drift_between_passes_fails_alike_in_resident_and_spill_modes() {
         with_contents(record, vector, record.fields().to_vec())
     }
     let dir = tempfile::tempdir().unwrap();
-    for (memory_bytes, resident) in [(8 << 20, true), (8 * 1024, false)] {
-        let opts = worker_options(&dir)
-            .with_memory_bytes(memory_bytes)
-            .unwrap();
-        let rt = runtime(MemoryBackend::new());
-        let (job, records) = reservation(&rt, 40).await;
-        type Drift = fn(&Record) -> Record;
-        let drifts: [(Drift, ErrorKind); 2] = [
-            (drift_tree_key, ErrorKind::InvalidArgument),
-            (drift_vector, ErrorKind::Corruption),
-        ];
-        for (drift, expected) in drifts {
-            let (records, passes) = (Arc::clone(&records), Arc::new(AtomicUsize::new(0)));
-            let source = move || {
-                // Passes 1 (sample) and 2 (scatter) see the original records.
-                let drifted = passes.fetch_add(1, Ordering::SeqCst) >= 2;
-                let recs = Arc::clone(&records);
-                (0..recs.len()).map(move |i| {
-                    Ok(if drifted && i == 7 {
-                        drift(&recs[i])
-                    } else {
-                        recs[i].clone()
-                    })
-                })
-            };
-            let error = job
-                .complete(source, construction_options(), opts.clone())
+    for keyed in [true, false] {
+        for (memory_bytes, resident) in [(8 << 20, true), (8 * 1024, false)] {
+            let opts = worker_options(&dir)
+                .with_memory_bytes(memory_bytes)
+                .unwrap();
+            let rt = runtime(MemoryBackend::new());
+            let records: Arc<Vec<Record>> = Arc::new((0..40).map(record).collect());
+            let job = rt
+                .start_bulk_build("bulk", config(Metric::L2, keyed), 40, [3; 32])
                 .await
-                .unwrap_err();
-            assert_eq!(error.kind(), expected, "resident: {resident}");
-            assert_eq!(job.status().await.unwrap(), BulkBuildStatus::Building);
-            assert_eq!(artifact_directories(opts.workspace().unwrap()), 0);
+                .unwrap();
+            let drifts: [fn(&Record) -> Record; 2] = [drift_field, drift_vector];
+            for drift in drifts {
+                let (records, passes) = (Arc::clone(&records), Arc::new(AtomicUsize::new(0)));
+                let source = move || {
+                    // Passes 1 (sample) and 2 (scatter) see the original records.
+                    let drifted = passes.fetch_add(1, Ordering::SeqCst) >= 2;
+                    let recs = Arc::clone(&records);
+                    (0..recs.len()).map(move |i| {
+                        Ok(if drifted && i == 7 {
+                            drift(&recs[i])
+                        } else {
+                            recs[i].clone()
+                        })
+                    })
+                };
+                let error = job
+                    .complete(source, construction_options(), opts.clone())
+                    .await
+                    .unwrap_err();
+                assert_eq!(
+                    error.kind(),
+                    ErrorKind::InvalidArgument,
+                    "keyed: {keyed}, resident: {resident}"
+                );
+                assert_eq!(job.status().await.unwrap(), BulkBuildStatus::Building);
+                assert_eq!(artifact_directories(opts.workspace().unwrap()), 0);
+            }
+            let (index, report) = job
+                .complete_with_report(
+                    super::common::record_stream(records),
+                    construction_options(),
+                    opts,
+                )
+                .await
+                .unwrap();
+            assert_eq!(report.in_memory_mode(), resident);
+            assert_verified(&index, Some(40)).await;
+            rt.shutdown().await.unwrap();
         }
-        let (index, report) = job
-            .complete_with_report(
-                super::common::record_stream(records),
-                construction_options(),
-                opts,
-            )
-            .await
-            .unwrap();
-        assert_eq!(report.in_memory_mode(), resident);
-        assert_verified(&index, Some(40)).await;
-        rt.shutdown().await.unwrap();
     }
 }

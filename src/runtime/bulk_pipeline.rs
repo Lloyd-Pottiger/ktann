@@ -18,7 +18,9 @@ use crate::api::{
     PartitionKey, Record, Result,
 };
 use crate::bulk::plan::ID_BUCKET_ENTRY_OVERHEAD;
-use crate::bulk::sharded::{BucketLocations, ShardRows, ingest_records};
+use crate::bulk::sharded::{
+    BucketLocations, CompactMeta, ShardLocation, ShardRows, ingest_records,
+};
 use crate::bulk::spill::{
     BucketRecords, MAX_LOCAL_PARTITIONS, RecordShuffleBatch, ScratchDir, ShuffleStore,
     VecShuffleBatch,
@@ -38,6 +40,36 @@ use super::{BulkContext, CpuAdmission, claim_epoch, corrupt, effective_budget};
 
 /// Target records per streamed scatter chunk.
 const SCATTER_CHUNK_ROWS: usize = 16_384;
+
+/// Fixed in-memory bytes of one routed row's `CompactMeta` (including its record
+/// fingerprint) beyond the variable-length Tree Key, Record ID, and field bytes that
+/// `sampled_mean_meta_bytes` counts.
+const ROW_META_BYTES: u64 = size_of::<CompactMeta>() as u64;
+
+/// Fixed in-memory bytes of one Wave 0 `ShardLocation` (including its record fingerprint)
+/// beyond its Record ID bytes.
+const LOCATION_ROW_BYTES: u64 = size_of::<ShardLocation>() as u64;
+
+/// Passes `records` through but fails with `InvalidArgument` on the first item beyond
+/// `expected_items` and ends there, so a source longer than its reservation stops at once
+/// instead of being routed, buffered, or spilled in full. Callers still reject a shorter
+/// source after the pass.
+fn bounded_source(
+    mut records: impl Iterator<Item = Result<Record>>,
+    expected_items: u64,
+) -> impl Iterator<Item = Result<Record>> {
+    let mut remaining = Some(expected_items);
+    std::iter::from_fn(move || match remaining? {
+        0 => {
+            remaining = None;
+            records.next().map(|_| Err(Error::invalid_argument()))
+        }
+        n => {
+            remaining = Some(n - 1);
+            records.next()
+        }
+    })
+}
 
 // ============================================================================
 // Resident vs. Spill Mode Selection & Concurrency Sizing
@@ -87,15 +119,18 @@ fn fits_in_memory(
         .saturating_mul(4)
         .saturating_add(mean_meta)
         .saturating_add(mean_id)
-        .saturating_add(160);
+        .saturating_add(ROW_META_BYTES + LOCATION_ROW_BYTES);
     let wave0_peak = expected_items
         .saturating_mul(wave0_per_row)
         .saturating_add(plan_footprint as u64)
         .saturating_add(shard_upper_bytes)
         .saturating_add(refine_bytes);
 
-    // Wave 1 runs after `vec` is freed and holds bucketed `rec` + `loc` + `ShardUpper`.
-    let wave1_per_row = mean_rec.saturating_add(mean_id).saturating_add(112);
+    // Wave 1 runs after `vec` is freed and holds bucketed `rec` (plus 64 bytes of record
+    // overhead) + `loc` + `ShardUpper`.
+    let wave1_per_row = mean_rec
+        .saturating_add(mean_id)
+        .saturating_add(LOCATION_ROW_BYTES + 64);
     let wave1_peak = expected_items
         .saturating_mul(wave1_per_row)
         .saturating_add(shard_upper_bytes);
@@ -123,11 +158,13 @@ impl ConcurrencyLimits {
         let max_conc = self
             .parallelism
             .clamp(1, if self.in_memory { 16 } else { 8 });
+        // An in-flight source `Record` (about 160 fixed bytes with its vector `Arc` and
+        // field values) plus its routed row and rotated vector.
         let per_row = (self.dim as u64)
             .saturating_mul(4)
             .saturating_add(self.mean_record_bytes)
             .saturating_add(self.mean_meta_bytes)
-            .saturating_add(256)
+            .saturating_add(160 + ROW_META_BYTES)
             .max(1);
         let avail = (self.effective_mem.saturating_sub(plan_footprint) / 2).max(1) as u64;
         let max_in_flight_rows = usize::try_from(avail / per_row)
@@ -155,9 +192,10 @@ impl ConcurrencyLimits {
         let kv_per_row = ((self.dim as u64).div_ceil(8))
             .saturating_add(self.mean_meta_bytes)
             .saturating_add(96);
+        // Each row holds its routed row and, once built, its `ShardLocation`.
         let per_row = vec_bytes
             .saturating_add(self.mean_meta_bytes)
-            .saturating_add(96)
+            .saturating_add(ROW_META_BYTES + LOCATION_ROW_BYTES)
             .saturating_add(refine_per_row)
             .saturating_add(kv_per_row);
         let est_leaves = max_shard_rows
@@ -331,6 +369,7 @@ impl<B: Backend> PipelineContext<B> {
         self: &Arc<Self>,
         source: Arc<F>,
         shard: Arc<ShardPlan>,
+        expected_items: u64,
         scatter_conc: usize,
         chunk_rows: usize,
     ) -> Result<(Vec<u64>, Vec<u64>, u64)>
@@ -348,7 +387,7 @@ impl<B: Backend> PipelineContext<B> {
                     let mut shard_rows = vec![0_u64; total_shards];
                     let mut bucket_ids = vec![0_u64; id_buckets];
                     let mut total = 0_u64;
-                    let mut iter = source();
+                    let mut iter = bounded_source(source(), expected_items);
                     loop {
                         check()?;
                         let mut chunk = Vec::with_capacity(chunk_rows.min(16_384));
@@ -394,49 +433,62 @@ impl<B: Backend> PipelineContext<B> {
                 let mut shard_rows = vec![0_u64; total_shards];
                 let mut bucket_ids = vec![0_u64; id_buckets];
                 let mut total = 0_u64;
-                while let Some(chunk) = rx.lock().await.recv().await {
-                    let (ctx_c, shard_c) = (Arc::clone(&ctx), Arc::clone(&shard));
-                    let (r_counts, b_counts, n) = ctx
-                        .spawn_cpu(move |ctrl| {
-                            let check = || crate::runtime::check_control(ctrl);
-                            let seg = ingest_records(
-                                chunk.into_iter().map(Ok),
-                                &ctx_c.manifest,
-                                &ctx_c.kernel,
-                                &shard_c,
-                                ctx_c.hard_limits,
-                                &check,
-                            )?;
-                            let r_counts: Vec<u64> = seg
-                                .rows_by_shard
-                                .iter()
-                                .map(|r| r.rows.len() as u64)
-                                .collect();
-                            ctx_c.store.put_scatter_shards(
-                                &ctx_c.manifest,
-                                seg.rows_by_shard,
-                                &check,
-                            )?;
-                            Ok((r_counts, seg.bucket_counts, seg.record_count))
-                        })
-                        .await?;
-                    for (acc, c) in shard_rows.iter_mut().zip(r_counts) {
-                        *acc = acc.checked_add(c).ok_or_else(corrupt)?;
+                // `let ... else` drops the receiver guard before the body runs, so workers
+                // ingest concurrently instead of serializing behind the lock.
+                let res: Result<()> = async {
+                    loop {
+                        let Some(chunk) = rx.lock().await.recv().await else {
+                            return Ok(());
+                        };
+                        let (ctx_c, shard_c) = (Arc::clone(&ctx), Arc::clone(&shard));
+                        let (r_counts, b_counts, n) = ctx
+                            .spawn_cpu(move |ctrl| {
+                                let check = || crate::runtime::check_control(ctrl);
+                                let seg = ingest_records(
+                                    chunk.into_iter().map(Ok),
+                                    &ctx_c.manifest,
+                                    &ctx_c.kernel,
+                                    &shard_c,
+                                    ctx_c.hard_limits,
+                                    &check,
+                                )?;
+                                let r_counts: Vec<u64> = seg
+                                    .rows_by_shard
+                                    .iter()
+                                    .map(|r| r.rows.len() as u64)
+                                    .collect();
+                                ctx_c.store.put_scatter_shards(
+                                    &ctx_c.manifest,
+                                    seg.rows_by_shard,
+                                    &check,
+                                )?;
+                                Ok((r_counts, seg.bucket_counts, seg.record_count))
+                            })
+                            .await?;
+                        for (acc, c) in shard_rows.iter_mut().zip(r_counts) {
+                            *acc = acc.checked_add(c).ok_or_else(corrupt)?;
+                        }
+                        for (acc, c) in bucket_ids.iter_mut().zip(b_counts) {
+                            *acc = acc.checked_add(c).ok_or_else(corrupt)?;
+                        }
+                        total = total
+                            .checked_add(n)
+                            .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
                     }
-                    for (acc, c) in bucket_ids.iter_mut().zip(b_counts) {
-                        *acc = acc.checked_add(c).ok_or_else(corrupt)?;
-                    }
-                    total = total
-                        .checked_add(n)
-                        .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
                 }
-                Ok((shard_rows, bucket_ids, total))
+                .await;
+                if res.is_err() {
+                    // Fail the producer's next send so a data-dependent error stops the
+                    // source read instead of surfacing only after the whole source.
+                    rx.lock().await.close();
+                }
+                res.map(|()| (shard_rows, bucket_ids, total))
             });
         }
 
         let producer = self
             .spawn_cpu(move |ctrl| {
-                let mut iter = source();
+                let mut iter = bounded_source(source(), expected_items);
                 loop {
                     crate::runtime::check_control(ctrl)?;
                     let mut chunk = Vec::with_capacity(chunk_rows.min(16_384));
@@ -617,9 +669,12 @@ impl<B: Backend> EmitContext<B> {
             .ctx
             .spawn_cpu(move |ctrl| {
                 let check = || crate::runtime::check_control(ctrl);
-                ctx_c
-                    .store
-                    .scatter_records_for_emit(&ctx_c.manifest, &map_c, source(), &check)
+                ctx_c.store.scatter_records_for_emit(
+                    &ctx_c.manifest,
+                    &map_c,
+                    bounded_source(source(), expected_items),
+                    &check,
+                )
             })
             .await?;
         if seen != expected_items {
@@ -937,6 +992,7 @@ where
             .run_scatter_stage(
                 Arc::clone(&source),
                 Arc::clone(&shard),
+                expected_items,
                 scatter_conc,
                 chunk_rows,
             )
@@ -1051,7 +1107,38 @@ where
 
 #[cfg(test)]
 mod tests {
+    use bytes::Bytes;
+
     use super::*;
+
+    /// A source longer than its reservation fails on the first surplus record without
+    /// being read further; a source of exactly `expected_items` passes through unchanged.
+    #[test]
+    fn bounded_source_stops_on_the_first_surplus_record() {
+        let pulled = std::cell::Cell::new(0_u32);
+        let records = (0..10_u32).map(|i| {
+            pulled.set(pulled.get() + 1);
+            Record::new(
+                Bytes::copy_from_slice(&i.to_be_bytes()),
+                vec![1.0],
+                Vec::new(),
+            )
+        });
+        let kinds: Vec<Option<ErrorKind>> = bounded_source(records, 3)
+            .map(|item| item.err().map(|e| e.kind()))
+            .collect();
+        assert_eq!(kinds, [None, None, None, Some(ErrorKind::InvalidArgument)]);
+        assert_eq!(pulled.get(), 4);
+
+        let exact = (0..3_u32).map(|i| {
+            Record::new(
+                Bytes::copy_from_slice(&i.to_be_bytes()),
+                vec![1.0],
+                Vec::new(),
+            )
+        });
+        assert!(bounded_source(exact, 3).all(|item| item.is_ok()));
+    }
 
     #[test]
     fn spill_stage_concurrencies_scale_with_actual_shard_bucket_and_metadata_bytes() {

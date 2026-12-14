@@ -426,7 +426,8 @@ define_label_enum! {
     pub(crate) enum FixupExecution {
         /// The partition reached a state with no work for either state machine.
         Settled => "settled",
-        /// The partition is `Merging` with no legal target.
+        /// The partition awaits a same-level `Ready` merge target: a `Merging`
+        /// source, or a `Ready` merge candidate, with no legal target.
         Stalled => "stalled",
         /// The step budget was consumed by successful progress and work was returned to the queue.
         Yielded => "yielded",
