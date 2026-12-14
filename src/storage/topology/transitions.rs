@@ -1097,16 +1097,16 @@ async fn try_atomic_leaf_merge<T: WriteTxn>(
             partition,
         });
     }
-    let mut located_parent = None;
+    let mut located = None;
     if targets.is_empty() {
         // An empty source retires on its zero count alone: probe for a live
         // entry in the same round trip (see `warm_and_probe_entries`).
         if warm_and_probe_entries(txn, manifest, tree_id, source, &warm_keys).await? {
             return Err(corrupt());
         }
-        // It resolves its parent while locking the witness; staging reuses
-        // that parent as the only candidate instead of repeating discovery.
-        let (parent, Some(witness)) = lock_incoming_edge_and_ready_witness(
+        // It resolves its incoming edge while locking the witness; staging
+        // reuses that edge instead of repeating discovery.
+        let (incoming, Some(witness)) = lock_incoming_edge_and_ready_witness(
             txn,
             tree_id,
             source,
@@ -1117,15 +1117,11 @@ async fn try_atomic_leaf_merge<T: WriteTxn>(
         else {
             return Ok(Some(MergeOrBegin::Begin(MergeStart::NoReadyTarget)));
         };
-        located_parent = Some(parent);
+        located = Some(incoming);
         targets.push(witness);
     } else {
         txn.batch_get_raw_plain(warm_keys).await?;
     }
-    let parent_candidates = match &located_parent {
-        Some(parent) => std::slice::from_ref(parent),
-        None => parent_candidates,
-    };
     let Some(ready_targets) =
         read_ready_targets(txn, manifest, tree_id, source, source_header, &targets).await?
     else {
@@ -1147,15 +1143,20 @@ async fn try_atomic_leaf_merge<T: WriteTxn>(
             false,
         )
         .await?;
-        let incoming = resolve_parent(
-            txn,
-            manifest,
-            tree_id,
-            source,
-            source_header,
-            parent_candidates,
-        )
-        .await?;
+        let incoming = match located {
+            Some(incoming) => incoming,
+            None => {
+                resolve_parent(
+                    txn,
+                    manifest,
+                    tree_id,
+                    source,
+                    source_header,
+                    parent_candidates,
+                )
+                .await?
+            }
+        };
         fence.extend(incoming_edge_keys(index, tree_id, incoming.0, source));
         let updated_parent =
             stage_remove_incoming_edge(&mut mutations, manifest, tree_id, source, incoming)?;
@@ -1214,7 +1215,7 @@ async fn apply_begin_merge_locked<T: WriteTxn>(
     header: PartitionHeader,
     parent_candidates: &[PartitionKey],
 ) -> Result<MergeStart> {
-    let (parent, Some(_)) =
+    let ((parent, _, _), Some(_)) =
         lock_incoming_edge_and_ready_witness(txn, tree_id, source, header, parent_candidates)
             .await?
     else {

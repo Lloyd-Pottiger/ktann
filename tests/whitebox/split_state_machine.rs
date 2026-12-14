@@ -2989,3 +2989,136 @@ async fn completion_fails_closed_when_an_under_count_leaves_a_live_entry() {
     ));
     runtime.shutdown().await.expect("shutdown");
 }
+
+/// A leaf whose `parent_hint` names a retired parent in a tree of depth >= 3
+/// splits through `split::advance`: the start step's cached-descent candidates
+/// find its parent, so it probes `ChildEntry(p, leaf)` for at most the hint and
+/// the bounded candidate set rather than every level-2 partition.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stale_hint_leaf_split_resolves_its_parent_through_candidates() {
+    const RECORDS: u8 = 250;
+    let backend = backend();
+    // Grow a deep tree with background maintenance, then stop it.
+    let runtime = Runtime::new(
+        backend.clone(),
+        ktann::api::RuntimeConfig::default()
+            .with_maintenance(2, 64)
+            .expect("maintenance config"),
+    )
+    .expect("runtime");
+    let index = runtime
+        .create_index("index", config(2, 4))
+        .await
+        .expect("create");
+    let mut records = Vec::new();
+    for n in 0..RECORDS {
+        let x = f32::from(n);
+        index.insert(record(&rid(n), x, 1)).await.expect("insert");
+        records.push((rid(n), x));
+    }
+    crate::support::audit::settle(&index, &backend, u32::from(RECORDS)).await;
+    runtime.shutdown().await.expect("shutdown");
+
+    // Overfill one leaf with manual maintenance.
+    let (runtime, index) = {
+        let runtime = make_runtime(backend.clone());
+        let index = runtime.open_index("index").await.expect("open");
+        (runtime, index)
+    };
+    let manifest = read_manifest(&backend, index.logical_index_id()).await;
+    let key = tree_key(1);
+    let tree_id = tree_id_of(&backend, &manifest, &key).await;
+    for n in 0..3_u8 {
+        let id = [b'x', n];
+        index.insert(record(&id, 1_000.0, 1)).await.expect("insert");
+        records.push((Bytes::copy_from_slice(&id), 1_000.0));
+    }
+
+    let mut level2 = Vec::new();
+    let mut leaf = None;
+    for partition in all_partitions(&backend, &manifest, &key).await {
+        let header = header_of(&backend, &manifest, &key, partition)
+            .await
+            .expect("header");
+        match header.level() {
+            2 => level2.push(partition),
+            1 if header.entry_count() > 4 => leaf = Some((partition, header)),
+            _ => {}
+        }
+    }
+    let (leaf, leaf_header) = leaf.expect("an overfilled leaf");
+    let root = root_of(&backend, &manifest, &key).await;
+    let root_level = header_of(&backend, &manifest, &key, root)
+        .await
+        .expect("root")
+        .level();
+    assert!(root_level >= 3, "tree depth {root_level}");
+    assert!(
+        level2.len() > 17,
+        "the level walk must be wider than the candidates: {}",
+        level2.len()
+    );
+    let mut parent = None;
+    for &p in &level2 {
+        if scan_child_entries(&backend, &manifest, &key, p)
+            .await
+            .iter()
+            .any(|(child, _)| *child == leaf)
+        {
+            parent = Some(p);
+        }
+    }
+    let parent = parent.expect("the leaf's parent");
+
+    // Point the leaf's advisory hint at a retired parent (structure only).
+    let stale = pk(999_999);
+    let mut txn = write_txn(&backend, &manifest).await;
+    let header_only: Vec<_> = topology::header_entries(
+        manifest.logical_index_id(),
+        tree_id,
+        leaf,
+        ktann::storage::values::PartitionHeader::new(
+            1,
+            leaf_header.entry_count(),
+            leaf_header.cache_epoch(),
+            Some(stale),
+            PartitionTransition::Ready,
+        )
+        .expect("header"),
+    )
+    .into_iter()
+    .filter(|(key, _)| matches!(key, LogicalKey::Header { .. }))
+    .collect();
+    put_entries(&mut txn, [header_only]).await;
+    txn.commit().await.expect("commit stale hint");
+
+    backend.record_point_reads();
+    let outcome = split::advance(&backend, &manifest, tree_id, leaf, &retry())
+        .await
+        .expect("advance");
+    let reads = backend.take_point_reads();
+    assert!(
+        matches!(outcome, Advance::Completed { parent: Some(p), .. } if p == parent)
+            || matches!(outcome, Advance::Exposed { .. }),
+        "{outcome:?}"
+    );
+    let probed: Vec<PartitionKey> = level2
+        .iter()
+        .copied()
+        .filter(|&p| {
+            let encoded = keys::child_entry_key(manifest.logical_index_id(), tree_id, p, leaf);
+            reads.iter().any(|read| read.as_ref() == encoded.as_slice())
+        })
+        .collect();
+    assert!(probed.contains(&parent), "{probed:?}");
+    assert!(
+        probed.len() <= 16,
+        "probed {} of {}",
+        probed.len(),
+        level2.len()
+    );
+
+    drive_split_to_completion(&backend, &manifest, &key, leaf).await;
+    assert_exact_membership(&backend, &manifest, &key, &records).await;
+    runtime.shutdown().await.expect("shutdown");
+}
