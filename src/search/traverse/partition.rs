@@ -55,7 +55,10 @@ pub(super) fn prepare<'a>(
         }));
     }
 
-    frontier.record_leaf_visit(entry.tree);
+    // Mandatory roots never advance the forest-wide beam progress.
+    if !entry.is_root() {
+        frontier.record_leaf_visit();
+    }
     // The exact Leaf Counter count authoritatively proves emptiness.
     if header.entry_count() == 0 {
         return Ok(None);

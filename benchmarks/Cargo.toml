@@ -50,3 +50,8 @@ unsafe_code = "deny"
 name = "ktann-mutable-tree"
 path = "src/bin/mutable_tree.rs"
 required-features = ["rocksdb"]
+
+[[bin]]
+name = "ktann-multi-tenant"
+path = "src/bin/multi_tenant.rs"
+required-features = ["rocksdb"]

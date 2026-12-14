@@ -5,8 +5,10 @@ caller-bounded `scanned_tree_keys` and `visited_partitions` budgets, an
 engine-sized exact-rerank candidate pool (`SearchBudgetUsage::exact_rerank_candidates`
 is observational), and uncapped per-admitted-leaf entry counts. Unfiltered
 searches use level-scaled top-B beams, while searches with a residual leaf
-predicate use per-Tree-Key `EffectiveLeaves` targeting, scoring internal
-partitions directly over quantized `i8` child centroids.
+predicate use `EffectiveLeaves` targeting, scoring internal partitions directly
+over quantized `i8` child centroids. Both beams span every enumerated Tree Key
+as one forest, so leaf work is independent of how many Tree Keys a filter
+selects.
 
 Responses report exact `f64` distances for returned hits, usage counters, and
 exhaustion flags without claiming global top-k completeness, quality scores, or

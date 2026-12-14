@@ -231,19 +231,28 @@ End-to-end search critical path (`src/runtime/search.rs` -> `src/search/plan.rs`
    Manifest via `memcmp` (falling back to decode on mismatch).
 3. **Tree Key Enumeration**: Materialize eligible trees within
    `scanned_tree_keys` (§4).
-4. **Bounded Frontier Traversal**: Traverse eligible trees in deterministic
-   order under the global `visited_partitions` budget (`DEFAULT_VISITED_PARTITIONS = 4_096`),
-   scoring every visited internal partition directly via 64-child tiled `i8`
-   SIMD over its `InternalBody`:
+4. **Bounded Frontier Traversal**: Traverse eligible trees as one forest in
+   deterministic order under the global `visited_partitions` budget
+   (`DEFAULT_VISITED_PARTITIONS = 4_096`), scoring every visited internal
+   partition directly via 64-child tiled `i8` SIMD over its `InternalBody`.
+   Every enumerated root is visited first (roots carry no routing distance and
+   are mandatory); afterwards each level keeps **one pending bucket shared by
+   all trees**, ordered by `(distance, Tree Key ordinal, Partition Key)`, and
+   levels descend top-down so mixed-height forests compete per level. Beams
+   and the effective-leaf target therefore bound leaf work for the whole
+   search: selecting `T` Tree Keys costs `T` root visits plus one forest-wide
+   beam, never `T` beams.
    - **Unfiltered (`TopB`)**: Including pure Tree Key filters folding to
-     `MatchAll`, each parent contributes up to the fanout-aware next-level beam
-     `B = beam_width(leaf_beam, child_level, max_internal)`, merged per
-     `(level, tree)`. Level 1 uses `leaf_beam`; level 2 uses
+     `MatchAll`, each level retains the forest-wide fanout-aware beam
+     `B = beam_width(leaf_beam, level, max_internal)` and the highest pending
+     level is promoted next. Level 1 uses `leaf_beam`; level 2 uses
      `min(max(1, leaf_beam / 2), max(isqrt(3 * leaf_beam / 2), ceil(leaf_beam / max(2, max_internal / 32))))`;
      levels `>= 3` halve from level 2 (`max(1, l2_beam >> (level - 2))`).
    - **Filtered (`EffectiveLeaves`)**: `leaf_beam` (default `192`) targets
      `leaf_beam * CREDIT_SCALE` (`CREDIT_SCALE = 1_024`) fixed-point
-     effective-leaf credit **per Tree Key** (before rough candidate pruning).
+     effective-leaf credit **for the whole search** (before rough candidate
+     pruning), earned only by beam-selected (non-root) leaves so tiny
+     leaf-root trees never starve deeper trees.
      Each scanned leaf with `m >= 1` SQL `TRUE` entries out of `n` entries
      earns deterministic integer concave credit
      `floor(1_024 * (m / denom)^(5/16))` via `u128::isqrt` (clamped to
@@ -253,12 +262,13 @@ End-to-end search critical path (`src/runtime/search.rs` -> `src/search/plan.rs`
      sparse underfull leaves remain damped by `min_leaf_partition_entries`.
      Zero-match leaves consume visits and earn zero
      credit. Each visited leaf adds `1_024 - credit` to
-     `wasted_credit_since_expand`, triggering per-tree anti-starvation upper
-     expansion at `leaf_beam * 1_024`. Retained upper branches group by
-     `(level, tree)` (bounded by `V` nearest candidates per group); initial
-     upper descent (`leaf_visits == 0`) promotes the fanout-aware upper beam,
-     while upper refills (`leaf_visits > 0`) promote
-     `clamp(ceil(remaining_leaves / max(max_internal / 2, 1)), 2, upper_beam)`.
+     `wasted_credit_since_expand`, triggering anti-starvation upper
+     expansion at `leaf_beam * 1_024`. Retained upper branches group by level
+     (bounded by `V` nearest candidates per level); each upper level first
+     receives one initial fanout-aware beam, top-down, after which upper
+     refills (`leaf_visits > 0`) promote
+     `clamp(ceil(remaining_leaves / max(max_internal / 2, 1)), 2, upper_beam)`
+     from the nearest pending upper level.
      Adaptive metadata refill waves size from observed credit-per-leaf with floor
      `MIN_EFFECTIVE_LEAF_WAVE = 16` (clamped by `leaf_beam` and remaining
      visits) and ceiling `PARTITION_METADATA_BATCH = 1_024` (or `leaf_beam`

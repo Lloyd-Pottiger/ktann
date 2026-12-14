@@ -14,6 +14,7 @@ comparisons. Results are empirical measurements, not an SLA.
 | `ktann-bench run --profile diagnostic` | Fashion-MNIST high-dimensional queries and sustained admission saturation | On demand for relevant query or admission changes |
 | [`ktann-vdbbench-bridge`](vdbbench.md) | Bulk Build phase costs and VectorDBBench query/filter workloads | Construction changes and external benchmark comparisons |
 | [`ktann-mutable-tree`](routing-experiments.md#mutable-tree-update-history-ktann-mutable-tree) | Recall and resource costs after repeated updates, deletes, inserts, and maintenance | Changes to routing or maintenance |
+| `ktann-multi-tenant` | Recall, visited partitions, and concurrent QPS for `tenant IN (T)` [AND residual] over a skewed Tree-Key forest (usage in [`multi_tenant.rs`](src/bin/multi_tenant.rs)) | Changes to multi-tree traversal, Tree Key planning, or filtered beams |
 
 Frozen-layout routing sweeps are documented in
 [Routing experiments](routing-experiments.md). Keep exact-rerank budgets fixed

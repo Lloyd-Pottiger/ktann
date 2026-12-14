@@ -515,11 +515,16 @@ async fn mixed_depth_traversal_preserves_routing_budgets_and_admission() {
     f.child_leaf(&b, 2, 3, "b", 0, 1.0);
     let trees = [a, b];
 
+    // Levels descend top-down across trees, so tree B's level-2 parent is
+    // expanded before the forest-wide level-1 beam picks among both trees'
+    // leaves (`a` at 0.0 beats `b` at 1.0 for `leaf_beam = 1`).
     for warm in [false, true] {
-        for (budget, expected_ids) in [
-            (3, vec![b"a".as_slice()]),
-            (4, vec![b"a".as_slice()]),
-            (5, vec![b"a".as_slice(), b"b".as_slice()]),
+        for (budget, beam, visited, exhausted, expected_ids) in [
+            (3, 1, 3, true, vec![]),
+            (4, 1, 4, false, vec![b"a".as_slice()]),
+            (5, 1, 4, false, vec![b"a".as_slice()]),
+            (4, 2, 4, true, vec![b"a".as_slice()]),
+            (5, 2, 5, false, vec![b"a".as_slice(), b"b".as_slice()]),
         ] {
             let cache = PartitionCache::new(DEFAULT_CACHE_BYTES);
             if warm {
@@ -530,13 +535,13 @@ async fn mixed_depth_traversal_preserves_routing_budgets_and_admission() {
                     .await;
             }
             let out = f
-                .query(&trees, budget, 1)
+                .query(&trees, budget, beam)
                 .cache(&cache)
                 .working_bytes(16 << 20)
                 .ok()
                 .await;
-            assert_eq!(out.visited_partitions(), budget);
-            assert_eq!(out.partition_budget_exhausted, budget < 5);
+            assert_eq!(out.visited_partitions(), visited);
+            assert_eq!(out.partition_budget_exhausted, exhausted);
             assert_eq!(out.visited_leaf_entries(), expected_ids.len() as u64);
             assert_eq!(candidate_ids(&out), expected_ids);
         }
@@ -1179,37 +1184,69 @@ async fn unselected_duplicate_sibling_is_deferred_to_verify_while_selected_fails
 // =========================================================================
 
 #[tokio::test]
-async fn filtered_tree_allowances_are_independent_and_share_the_visit_budget() {
-    for matching in [false, true] {
-        let mut f = Fixture::new();
-        let (a, b) = (f.tree(1), f.tree(2));
-        f.header(&a, 1, 2, 2, PartitionState::Ready);
-        for leaf in [2_u64, 3] {
-            f.child_leaf(&a, 1, leaf, &format!("a{leaf}"), 100, leaf as f32);
-        }
-        f.header(&b, 1, 3, 2, PartitionState::Ready);
-        for (parent, leaf) in [(2_u64, 4_u64), (3, 5)] {
-            let val = if matching && leaf == 5 { 100 } else { 0 };
-            f.child(&b, 1, parent, [parent as f32, 0.0]);
-            f.header(&b, parent, 2, 1, PartitionState::Ready);
-            f.child_leaf(&b, parent, leaf, &format!("b{leaf}"), val, leaf as f32);
-        }
-        let trees = [a, b];
-        let res = f.filtered(&trees, 7, 1).await.unwrap();
-        assert_eq!(res.visited_partitions(), 7);
-        assert_eq!(res.visited_leaf_entries(), 3);
-        assert!(!res.partition_budget_exhausted());
-        assert_eq!(
-            candidate_ids(&res),
-            if matching {
-                vec![b"a2".as_slice(), b"b5"]
-            } else {
-                vec![b"a2".as_slice()]
+async fn filtered_forest_shares_one_effective_leaf_target() {
+    // Tree A's nearest leaf matches; tree B's leaves sit under two level-2
+    // parents. One forest-wide `leaf_beam = 1` target stops after A's match
+    // instead of also chasing B's own effective leaf.
+    let mut f = Fixture::new();
+    let (a, b) = (f.tree(1), f.tree(2));
+    f.header(&a, 1, 2, 2, PartitionState::Ready);
+    for leaf in [2_u64, 3] {
+        f.child_leaf(&a, 1, leaf, &format!("a{leaf}"), 100, leaf as f32);
+    }
+    f.header(&b, 1, 3, 2, PartitionState::Ready);
+    for (parent, leaf) in [(2_u64, 4_u64), (3, 5)] {
+        f.child(&b, 1, parent, [parent as f32, 0.0]);
+        f.header(&b, parent, 2, 1, PartitionState::Ready);
+        f.child_leaf(&b, parent, leaf, &format!("b{leaf}"), 100, leaf as f32);
+    }
+    let trees = [a, b];
+    // 2 roots + B's initial level-2 beam (1 parent) + A's nearest leaf.
+    let res = f.filtered(&trees, 7, 1).await.unwrap();
+    assert_eq!(res.visited_partitions(), 4);
+    assert_eq!(res.visited_leaf_entries(), 1);
+    assert!(!res.partition_budget_exhausted());
+    assert_eq!(candidate_ids(&res), vec![b"a2".as_slice()]);
+    let limited = f.filtered(&trees, 3, 1).await.unwrap();
+    assert_eq!(limited.visited_partitions(), 3);
+    assert!(limited.partition_budget_exhausted());
+}
+
+#[tokio::test]
+async fn selecting_more_tree_keys_does_not_multiply_leaf_work() {
+    // T two-level trees with 20 one-entry leaves each: the forest-wide beam
+    // visits every mandatory root plus `leaf_beam` leaves in both modes,
+    // choosing the globally nearest leaves across trees.
+    for tree_count in [1_i64, 10, 50] {
+        let mut f = Fixture::with_leaf_bounds(1, 8);
+        let mut trees = Vec::new();
+        for value in 0..tree_count {
+            let tree = f.tree(value);
+            f.header(&tree, 1, 2, 20, PartitionState::Ready);
+            for leaf in 0..20_u64 {
+                let dist = leaf as f32 + value as f32 * 0.01;
+                f.child_leaf(&tree, 1, 100 + leaf, &format!("t{value}l{leaf}"), 100, dist);
             }
-        );
-        let limited = f.filtered(&trees, 5, 1).await.unwrap();
-        assert_eq!(limited.visited_partitions(), 5);
-        assert!(limited.partition_budget_exhausted());
+            trees.push(tree);
+        }
+        let expected = (tree_count as u32) + 4;
+        let unfiltered = f.query(&trees, 4096, 4).ok().await;
+        let filtered = f.filtered(&trees, 4096, 4).await.unwrap();
+        for out in [&unfiltered, &filtered] {
+            assert_eq!(out.visited_partitions(), expected);
+            assert_eq!(out.visited_leaf_entries(), 4);
+            assert!(!out.partition_budget_exhausted());
+        }
+        let nearest: Vec<String> = (0..4)
+            .map(|i| {
+                let (tree, leaf) = (i % tree_count, i / tree_count);
+                format!("t{tree}l{leaf}")
+            })
+            .collect();
+        let mut nearest: Vec<&[u8]> = nearest.iter().map(|id| id.as_bytes()).collect();
+        nearest.sort_unstable();
+        assert_eq!(candidate_ids(&unfiltered), nearest);
+        assert_eq!(candidate_ids(&filtered), nearest);
     }
 }
 
@@ -1547,12 +1584,11 @@ async fn fractional_credit_anti_starvation_expands_sibling_branch_under_low_matc
 }
 
 #[tokio::test]
-async fn multi_tree_filtered_fanout_under_heterogeneous_selectivities_is_fair_and_cache_invariant()
-{
-    // Tree A has 100%-matching 64-entry leaves (finishes in Wave 1 at beam=2);
-    // Tree B has 1/64-matching leaves (~0.27 credit/leaf) and continues across
-    // refill waves without being starved by Tree A or causing Tree A to
-    // over-scan past beam=2.
+async fn multi_tree_filtered_fanout_under_heterogeneous_selectivities_is_cache_invariant() {
+    // Tree A has 100%-matching 64-entry leaves; tree B has 1/64-matching
+    // leaves (~0.27 credit/leaf). Both feed one forest-wide beam=2 target in
+    // global distance order, so B's sparse matches neither starve nor inflate
+    // A's work.
     let mut f = Fixture::with_leaf_bounds(64, 512);
     let (tree_a, tree_b) = (f.tree(1), f.tree(2));
 
@@ -1612,14 +1648,14 @@ async fn multi_tree_filtered_fanout_under_heterogeneous_selectivities_is_fair_an
     let warm = warm.unwrap();
 
     let ids = candidate_ids(&cold);
-    // Tree A stops at beam=2 (leaves 0 and 1 only; leaf 2 never visited).
-    assert!(ids.contains(&b"a_l0_e0".to_vec()));
-    assert!(ids.contains(&b"a_l1_e0".to_vec()));
+    // Wave 1 (a_l0 + b_l0) earns 1024 + 279; the refill wave (a_l1 + b_l1)
+    // completes the 2048 target: 2 roots + 4 interleaved leaves.
+    for id in ["a_l0_e0", "a_l1_e0", "b_l0_e0", "b_l1_e0"] {
+        assert!(ids.contains(&id.as_bytes().to_vec()), "{id}");
+    }
     assert!(!ids.contains(&b"a_l2_e0".to_vec()));
-    // Tree B expands across refill waves (8 leaves * 279 = 2232 >= 2048):
-    // 2 roots + 2 Tree-A leaves + 8 Tree-B leaves = 12 partitions.
-    assert!(ids.contains(&b"b_l7_e0".to_vec()));
-    assert_eq!(cold.visited_partitions(), 12);
+    assert!(!ids.contains(&b"b_l2_e0".to_vec()));
+    assert_eq!(cold.visited_partitions(), 6);
     assert!(!cold.partition_budget_exhausted());
     assert!(warm_raw.batch_scan_sizes.is_empty());
     assert_eq!(cold.visited_partitions(), warm.visited_partitions());

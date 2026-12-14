@@ -1,12 +1,14 @@
 //! Owns deterministic beam selection, selected-edge uniqueness, and internal routing.
 //!
-//! Ordinary searches use bounded top-B beams; filtered searches retain branches
-//! until each tree reaches its effective-leaf target. Per ADR 0019,
+//! Beams span the whole forest: every level keeps one bucket shared by all
+//! enumerated trees. Ordinary searches use bounded top-B beams; filtered
+//! searches retain branches until beam-selected leaves reach the forest-wide
+//! effective-leaf target. Per ADR 0019,
 //! incoming-edge uniqueness and cycle detection run fail-closed on partitions
 //! selected into the active frontier (roots and promoted children) without
 //! scanning thousands of unvisited siblings.
 
-use std::cmp::{Ordering, Reverse};
+use std::cmp::Ordering;
 use std::collections::btree_map::Entry as BTreeEntry;
 use std::collections::{BTreeMap, BinaryHeap, HashSet};
 use std::num::NonZeroU32;
@@ -135,7 +137,7 @@ pub(super) struct Frontier {
     /// Descending-sorted active frontier (nearest/smallest entry at the back for
     /// O(1) `.last()` / `.pop()` with zero heap sifting).
     frontier: Vec<FrontierEntry>,
-    /// Pending children grouped by `(level, tree)` for either top-B or
+    /// Pending children grouped by level across every tree for either top-B or
     /// filtered effective-leaf promotion.
     pending: PendingLevels,
     /// Every `(tree, partition)` admitted into the active frontier: roots and
@@ -234,46 +236,43 @@ impl Frontier {
     }
 
     /// Enables predicate-aware branch retention before the first visit.
-    pub(super) fn enable_continuation(
-        &mut self,
-        leaf_beam: u32,
-        trees: usize,
-        visits: u32,
-    ) -> Result<()> {
+    pub(super) fn enable_continuation(&mut self, leaf_beam: u32, visits: u32) {
         let max_internal = self.pending.max_internal;
-        self.pending = PendingLevels::effective_leaves(leaf_beam, max_internal, trees, visits)?;
-        Ok(())
+        self.pending = PendingLevels::effective_leaves(leaf_beam, max_internal, visits);
     }
 
-    /// Returns whether `tree` has already satisfied its `EffectiveLeaves` target.
-    pub(super) fn is_tree_satisfied(&self, tree: u32) -> bool {
-        self.pending.is_tree_satisfied(tree)
+    /// Returns whether the forest-wide `EffectiveLeaves` target is satisfied.
+    pub(super) fn is_satisfied(&self) -> bool {
+        self.pending.is_satisfied()
     }
 
-    /// Returns remaining effective-leaf credit needed for `tree` (`u64::MAX` in `TopB`).
-    pub(super) fn remaining_effective_allowance(&self, tree: u32) -> u64 {
-        self.pending.remaining_effective_allowance(tree)
+    /// Returns remaining forest-wide effective-leaf credit (`u64::MAX` in `TopB`).
+    pub(super) fn remaining_effective_allowance(&self) -> u64 {
+        self.pending.remaining_effective_allowance()
     }
 
-    /// Returns the deterministic per-filtered-leaf credit estimate for `tree`,
-    /// snapshotted before a sub-batch's `prepare_visit` calls advance `leaf_visits`.
-    pub(super) fn estimated_may_match_credit(&self, tree: u32) -> u64 {
-        self.pending.estimated_may_match_credit(tree)
+    /// Returns the deterministic per-filtered-leaf credit estimate, snapshotted
+    /// before a sub-batch's `prepare_visit` calls advance `leaf_visits`.
+    pub(super) fn estimated_may_match_credit(&self) -> u64 {
+        self.pending.estimated_may_match_credit()
     }
 
-    /// Records one visited leaf (whether empty or scanned) for adaptive refill
-    /// wave sizing and anti-starvation parent expansion.
-    pub(super) fn record_leaf_visit(&mut self, tree: u32) {
-        self.pending.record_leaf_visit(tree);
+    /// Records one visited beam-selected leaf (whether empty or scanned) for
+    /// adaptive refill wave sizing and anti-starvation parent expansion.
+    pub(super) fn record_leaf_visit(&mut self) {
+        self.pending.record_leaf_visit();
     }
 
-    /// Credits an admitted leaf with exact predicate matches, before rough scoring,
-    /// and immediately evicts completed-tree buckets and unvisited non-mandatory
-    /// active-frontier entries.
-    pub(super) fn record_effective_leaf(&mut self, tree: u32, credit: u64) {
-        self.pending.record_effective_leaf(tree, credit);
-        if self.pending.is_tree_satisfied(tree) {
-            self.frontier.retain(|entry| entry.tree != tree);
+    /// Credits a beam-selected leaf with exact predicate matches, before rough
+    /// scoring. Reaching the target drops every pending branch and the
+    /// unvisited remainder of the active wave.
+    pub(super) fn record_effective_leaf(&mut self, credit: u64) {
+        self.pending.record_effective_leaf(credit);
+        if self.pending.is_satisfied() {
+            // Roots are all visited before the first promotion, so the active
+            // wave holds only beam-selected partitions here.
+            debug_assert!(self.frontier.iter().all(|entry| !entry.is_root()));
+            self.frontier.clear();
         }
     }
 
@@ -328,7 +327,7 @@ impl Frontier {
         let query = context.routing_query;
         let kernel = context.kernel;
         let child_work = 64 + kernel.dimension().saturating_mul(2);
-        let Some((bucket, before)) = self.pending.open_bucket(child_level.get(), tree) else {
+        let Some((bucket, before)) = self.pending.open_bucket(child_level.get()) else {
             return Ok(());
         };
         let mut uncharged = 0_usize;
@@ -368,7 +367,7 @@ impl Frontier {
         }
         let (after, empty) = (bucket.capacity(), bucket.is_empty());
         self.pending
-            .close_bucket((child_level.get(), tree), before, after, empty);
+            .close_bucket(child_level.get(), before, after, empty);
         if uncharged > 0 {
             coop.consume(uncharged * child_work, &|| context.checkpoint())
                 .await?;
@@ -409,91 +408,87 @@ impl Frontier {
             .buckets
             .len()
             .checked_add(1)
-            .and_then(|buckets| buckets.checked_mul(size_of::<((u32, u32), PendingBucket)>() + 32))
+            .and_then(|buckets| buckets.checked_mul(size_of::<(u32, PendingBucket)>() + 32))
             .ok_or_else(limit)?;
         referenced_bytes
             .checked_add(entry_bytes)
             .and_then(|bytes| bytes.checked_add(bucket_overhead))
-            .and_then(|bytes| bytes.checked_add(self.pending.policy_bytes()))
             .ok_or_else(limit)
     }
 }
 
-/// Per-tree progress counters for `EffectiveLeaves` filtered continuation.
+/// Forest-wide filtered continuation state retained across waves until
+/// beam-selected leaves reach `leaf_beam * CREDIT_SCALE` effective-leaf credit.
 ///
+/// Mandatory root visits never advance these counters, so tiny leaf-root
+/// trees cannot starve deeper trees of their distance-ordered leaves.
 /// `effective_credit` and `wasted_credit_since_expand` are in fixed-point
 /// units of [`CREDIT_SCALE`] (`1.0` full leaf = `CREDIT_SCALE`).
-#[derive(Clone, Copy, Default)]
-struct TreeProgress {
-    effective_credit: u64,
-    leaf_visits: u32,
-    wasted_credit_since_expand: u64,
-}
-
-/// Filtered continuation state retained across waves until each tree reaches
-/// its `leaf_beam * CREDIT_SCALE` effective-leaf target.
 struct EffectiveLeavesState {
-    trees: Vec<TreeProgress>,
     leaf_beam: u32,
     target_credit: u64,
     visit_limit: usize,
+    effective_credit: u64,
+    leaf_visits: u32,
+    wasted_credit_since_expand: u64,
+    /// Lowest upper level whose initial fanout-aware beam has been promoted
+    /// (`u32::MAX` before descent). Mixed-height forests descend every upper
+    /// level once, top-down, before shallower trees' leaves compete with it.
+    descended_level: u32,
 }
 
 impl EffectiveLeavesState {
-    fn new(leaf_beam: u32, tree_count: usize, visit_limit: u32) -> Result<Self> {
-        let mut trees = Vec::new();
-        trees.try_reserve_exact(tree_count).map_err(|_| limit())?;
-        trees.resize(tree_count, TreeProgress::default());
-        Ok(Self {
-            trees,
+    fn new(leaf_beam: u32, visit_limit: u32) -> Self {
+        Self {
             leaf_beam,
             target_credit: u64::from(leaf_beam).saturating_mul(CREDIT_SCALE),
             visit_limit: visit_limit as usize,
-        })
+            effective_credit: 0,
+            leaf_visits: 0,
+            wasted_credit_since_expand: 0,
+            descended_level: u32::MAX,
+        }
     }
 
     #[inline]
-    fn is_satisfied(&self, tree: u32) -> bool {
-        self.trees[tree as usize].effective_credit >= self.target_credit
+    fn is_satisfied(&self) -> bool {
+        self.effective_credit >= self.target_credit
     }
 
     #[inline]
-    fn remaining_allowance(&self, tree: u32) -> u64 {
-        self.target_credit
-            .saturating_sub(self.trees[tree as usize].effective_credit)
+    fn remaining_allowance(&self) -> u64 {
+        self.target_credit.saturating_sub(self.effective_credit)
     }
 
     #[inline]
-    fn estimated_may_match_credit(&self, tree: u32) -> u64 {
-        let progress = self.trees[tree as usize];
-        if progress.leaf_visits == 0 {
+    fn estimated_may_match_credit(&self) -> u64 {
+        if self.leaf_visits == 0 {
             return CREDIT_SCALE;
         }
-        if progress.effective_credit > 0 {
-            (progress.effective_credit / u64::from(progress.leaf_visits)).max(1)
+        if self.effective_credit > 0 {
+            (self.effective_credit / u64::from(self.leaf_visits)).max(1)
         } else {
-            (CREDIT_SCALE / u64::from(progress.leaf_visits).max(2)).max(1)
+            (CREDIT_SCALE / u64::from(self.leaf_visits).max(2)).max(1)
         }
-    }
-
-    fn heap_bytes(&self) -> usize {
-        self.trees
-            .capacity()
-            .saturating_mul(size_of::<TreeProgress>())
     }
 }
 
-/// Unified pending-child storage keyed by `(level, tree)` with O(1) capacity
+/// Forest-wide pending-child storage keyed by level with O(1) capacity
 /// tracking for working-memory admission.
 ///
-/// When `effective` is `None`, traversal uses level-scaled top-B beams merged
-/// through a global `remaining + 1` bounded max-heap. When `Some`, traversal
-/// retains branches per `(level, tree)` and promotes deepest levels with
-/// anti-starvation until each tree reaches `leaf_beam`.
+/// `leaf_beam` bounds beam-selected leaves across every enumerated tree rather
+/// than per Tree Key, so selecting more Tree Keys never multiplies leaf work.
+/// Children of every tree share one bucket per level, ordered by
+/// `(distance, tree, partition)`, and levels descend top-down so mixed-height
+/// forests compete in one global distance order per level.
+///
+/// When `effective` is `None`, each level keeps its fanout-aware top-B beam.
+/// When `Some`, traversal retains branches and promotes leaves with upper-level
+/// anti-starvation until the forest reaches its effective-leaf target.
 struct PendingLevels {
     max_internal: u32,
     effective: Option<EffectiveLeavesState>,
-    buckets: BTreeMap<(u32, u32), PendingBucket>,
+    buckets: BTreeMap<u32, PendingBucket>,
     pending_capacity: usize,
 }
 
@@ -507,40 +502,36 @@ impl PendingLevels {
         }
     }
 
-    fn effective_leaves(
-        leaf_beam: u32,
-        max_internal: u32,
-        trees: usize,
-        visit_limit: u32,
-    ) -> Result<Self> {
-        Ok(Self {
+    fn effective_leaves(leaf_beam: u32, max_internal: u32, visit_limit: u32) -> Self {
+        Self {
             max_internal,
-            effective: Some(EffectiveLeavesState::new(leaf_beam, trees, visit_limit)?),
+            effective: Some(EffectiveLeavesState::new(leaf_beam, visit_limit)),
             buckets: BTreeMap::new(),
             pending_capacity: 0,
-        })
+        }
     }
 
     const fn retains_branches(&self) -> bool {
         self.effective.is_some()
     }
 
-    fn is_tree_satisfied(&self, tree: u32) -> bool {
+    fn is_satisfied(&self) -> bool {
         self.effective
             .as_ref()
-            .is_some_and(|state| state.is_satisfied(tree))
+            .is_some_and(EffectiveLeavesState::is_satisfied)
     }
 
-    fn remaining_effective_allowance(&self, tree: u32) -> u64 {
+    fn remaining_effective_allowance(&self) -> u64 {
         self.effective
             .as_ref()
-            .map_or(u64::MAX, |state| state.remaining_allowance(tree))
+            .map_or(u64::MAX, EffectiveLeavesState::remaining_allowance)
     }
 
-    fn estimated_may_match_credit(&self, tree: u32) -> u64 {
-        self.effective
-            .as_ref()
-            .map_or(CREDIT_SCALE, |state| state.estimated_may_match_credit(tree))
+    fn estimated_may_match_credit(&self) -> u64 {
+        self.effective.as_ref().map_or(
+            CREDIT_SCALE,
+            EffectiveLeavesState::estimated_may_match_credit,
+        )
     }
 
     fn cap_for(&self, level: u32, leaf_beam: u32, remaining: u32) -> usize {
@@ -552,8 +543,8 @@ impl PendingLevels {
         }
     }
 
-    fn remove_if_empty(&mut self, key: &(u32, u32)) {
-        if let BTreeEntry::Occupied(entry) = self.buckets.entry(*key)
+    fn remove_if_empty(&mut self, level: u32) {
+        if let BTreeEntry::Occupied(entry) = self.buckets.entry(level)
             && entry.get().is_empty()
         {
             let bucket = entry.remove();
@@ -561,95 +552,52 @@ impl PendingLevels {
         }
     }
 
-    /// Opens one `(level, tree)` bucket once via `BTreeMap::entry` for a batch
-    /// of pushes; pair with [`Self::close_bucket`] to sync `pending_capacity`.
-    fn open_bucket(&mut self, level: u32, tree: u32) -> Option<(&mut PendingBucket, usize)> {
-        if self.is_tree_satisfied(tree) {
+    /// Opens one level bucket once via `BTreeMap::entry` for a batch of
+    /// pushes; pair with [`Self::close_bucket`] to sync `pending_capacity`.
+    fn open_bucket(&mut self, level: u32) -> Option<(&mut PendingBucket, usize)> {
+        if self.is_satisfied() {
             return None;
         }
-        let bucket = self.buckets.entry((level, tree)).or_default();
+        let bucket = self.buckets.entry(level).or_default();
         let before = bucket.capacity();
         Some((bucket, before))
     }
 
-    fn close_bucket(&mut self, key: (u32, u32), before: usize, after: usize, empty: bool) {
+    fn close_bucket(&mut self, level: u32, before: usize, after: usize, empty: bool) {
         self.pending_capacity = self
             .pending_capacity
             .saturating_sub(before)
             .saturating_add(after);
         if empty {
-            self.remove_if_empty(&key);
+            self.remove_if_empty(level);
         }
     }
 
-    fn record_leaf_visit(&mut self, tree: u32) {
+    fn record_leaf_visit(&mut self) {
         if let Some(state) = &mut self.effective {
-            let progress = &mut state.trees[tree as usize];
-            progress.leaf_visits = progress.leaf_visits.saturating_add(1);
-            progress.wasted_credit_since_expand = progress
+            state.leaf_visits = state.leaf_visits.saturating_add(1);
+            state.wasted_credit_since_expand = state
                 .wasted_credit_since_expand
                 .saturating_add(CREDIT_SCALE);
         }
     }
 
-    fn record_effective_leaf(&mut self, tree: u32, credit: u64) {
+    fn record_effective_leaf(&mut self, credit: u64) {
         let completed = self.effective.as_mut().is_some_and(|state| {
-            let progress = &mut state.trees[tree as usize];
-            progress.effective_credit = progress.effective_credit.saturating_add(credit);
-            progress.wasted_credit_since_expand =
-                progress.wasted_credit_since_expand.saturating_sub(credit);
-            progress.effective_credit >= state.target_credit
+            state.effective_credit = state.effective_credit.saturating_add(credit);
+            state.wasted_credit_since_expand =
+                state.wasted_credit_since_expand.saturating_sub(credit);
+            state.is_satisfied()
         });
         if completed {
-            self.evict_tree(tree);
+            self.buckets.clear();
+            self.pending_capacity = 0;
         }
-    }
-
-    /// Immediately evicts all pending buckets for a tree that has reached its
-    /// `leaf_beam` effective-leaf target.
-    fn evict_tree(&mut self, tree: u32) {
-        let mut freed_cap = 0_usize;
-        self.buckets.retain(|&(_, t), bucket| {
-            if t == tree {
-                freed_cap = freed_cap.saturating_add(bucket.capacity());
-                false
-            } else {
-                true
-            }
-        });
-        self.pending_capacity = self.pending_capacity.saturating_sub(freed_cap);
-    }
-
-    /// Indexes each tree's deepest and second-deepest pending bucket levels in
-    /// one `O(buckets)` pass.
-    fn bucket_levels(&self) -> BTreeMap<u32, (u32, Option<u32>)> {
-        let mut levels: BTreeMap<u32, (u32, Option<u32>)> = BTreeMap::new();
-        for &(level, tree) in self.buckets.keys() {
-            levels
-                .entry(tree)
-                .and_modify(|(_, upper)| {
-                    if upper.is_none() {
-                        *upper = Some(level);
-                    }
-                })
-                .or_insert((level, None));
-        }
-        levels
     }
 
     fn has_work(&self) -> bool {
-        debug_assert!(self.effective.as_ref().is_none_or(|state| {
-            self.buckets
-                .keys()
-                .all(|&(_, tree)| !state.is_satisfied(tree))
-        }));
+        debug_assert!(!self.is_satisfied() || self.buckets.is_empty());
         !self.buckets.is_empty()
-    }
-
-    fn policy_bytes(&self) -> usize {
-        self.effective
-            .as_ref()
-            .map_or(0, EffectiveLeavesState::heap_bytes)
     }
 
     /// Promotes selected children into descending-sorted `frontier` (bounded
@@ -677,38 +625,24 @@ impl PendingLevels {
         Ok(())
     }
 
+    /// Promotes the highest pending level's whole top-B beam (bounded by
+    /// `global_cap`) so mixed-height forests descend level by level and each
+    /// level's beam spans every tree.
     fn promote_top_b(
         &mut self,
         frontier: &mut Vec<FrontierEntry>,
         referenced: &mut HashSet<(u32, PartitionKey)>,
         global_cap: usize,
     ) -> Result<()> {
-        let buckets = std::mem::take(&mut self.buckets);
-        self.pending_capacity = 0;
-        let total: usize = buckets.values().map(PendingBucket::len).sum();
-        if total == 0 {
+        let Some((_, bucket)) = self.buckets.pop_last() else {
             return Ok(());
-        }
-        let mut selected = if total <= global_cap {
-            let mut vec = std::mem::take(frontier);
-            vec.try_reserve(total).map_err(|_| limit())?;
-            for (_, bucket) in buckets {
-                vec.extend(bucket.into_vec());
-            }
-            vec
-        } else {
-            // Merge across all `(level, tree)` buckets through one global
-            // `remaining + 1` bounded max-heap so deterministic global
-            // `(distance, tree, partition)` order is preserved without
-            // materializing or referencing unfunded multi-tree tails.
-            let mut merged = PendingBucket::default();
-            for (_, bucket) in buckets {
-                for entry in bucket.into_vec() {
-                    merged.push_bounded(entry, global_cap)?;
-                }
-            }
-            merged.into_vec()
         };
+        self.pending_capacity = self.pending_capacity.saturating_sub(bucket.capacity());
+        let mut selected = bucket.into_vec();
+        if selected.len() > global_cap {
+            selected.select_nth_unstable(global_cap - 1);
+            selected.truncate(global_cap);
+        }
         referenced
             .try_reserve(selected.len())
             .map_err(|_| limit())?;
@@ -722,144 +656,108 @@ impl PendingLevels {
         Ok(())
     }
 
+    /// Promotes one bounded `EffectiveLeaves` wave from a single level.
+    ///
+    /// Upper levels first receive one initial fanout-aware beam each, top-down.
+    /// Afterwards leaves are promoted unless anti-starvation (accumulated waste
+    /// or a nearer unexpanded parent) selects the nearest upper level instead.
     fn promote_effective_leaves(
         &mut self,
         frontier: &mut Vec<FrontierEntry>,
         referenced: &mut HashSet<(u32, PartitionKey)>,
         global_cap: usize,
     ) -> Result<()> {
-        // Collect each unfinished tree's deepest pending level (plus optional
-        // upper level for anti-starvation checks) so shallower trees never
-        // starve deeper trees in mixed-height forests.
-        let tree_levels = self.bucket_levels();
         let Some(state) = &mut self.effective else {
             return Ok(());
         };
-        if tree_levels.is_empty() {
+        let mut levels = self.buckets.keys().copied();
+        let Some(min_level) = levels.next() else {
             return Ok(());
-        }
-        debug_assert!(tree_levels.keys().all(|&tree| !state.is_satisfied(tree)));
-
-        // Decide the active level and bounded wave width per unfinished tree.
+        };
+        let upper_level = levels.next();
         let leaf_beam = state.leaf_beam;
-        let target_credit = state.target_credit;
-        let mut targets: Vec<(u32, u32, usize)> = Vec::new();
-        targets
-            .try_reserve_exact(tree_levels.len())
-            .map_err(|_| limit())?;
-        for (tree, (min_level, upper_level)) in tree_levels {
-            let progress = &mut state.trees[tree as usize];
-            let chosen_level = if min_level == 1
-                && let Some(upper_l) = upper_level
-            {
-                let drained_cap = progress.wasted_credit_since_expand >= target_credit;
-                // Short-circuit before `peek_min()` so `drained_cap` never
-                // triggers a wasted O(M log M) sort of the level-1 bucket right
-                // before an upper branch appends new leaves and re-heapifies it.
-                if drained_cap
-                    || matches!(
-                        (
-                            self.buckets
-                                .get_mut(&(1, tree))
-                                .and_then(PendingBucket::peek_min),
-                            self.buckets
-                                .get_mut(&(upper_l, tree))
-                                .and_then(PendingBucket::peek_min),
-                        ),
-                        (Some(l), Some(p))
-                            if compare_finite(l.distance, p.distance) == Ordering::Greater
-                    )
-                {
-                    upper_l
-                } else {
-                    1
-                }
-            } else {
-                min_level
-            };
-            if chosen_level > 1 {
-                progress.wasted_credit_since_expand = 0;
-            }
-            let width = if chosen_level == 1 {
-                let raw = effective_leaf_wave_width(
-                    leaf_beam,
-                    progress.effective_credit,
-                    progress.leaf_visits,
-                );
-                // When unexpanded upper branches remain and partial-match leaves
-                // have already earned credit, cap each level-1 wave at `leaf_beam`
-                // so anti-starvation re-checks `wasted_credit_since_expand` before
-                // one subtree's low-density leaves consume the whole beam.
-                if upper_level.is_some() && progress.effective_credit > 0 {
-                    raw.min(leaf_beam)
-                } else {
-                    raw
-                }
-            } else {
-                let remaining_leaves = target_credit
-                    .saturating_sub(progress.effective_credit)
-                    .div_ceil(CREDIT_SCALE);
-                let remaining_leaves = u32::try_from(remaining_leaves).unwrap_or(leaf_beam);
-                effective_upper_wave_width(
-                    leaf_beam,
-                    chosen_level,
-                    self.max_internal,
-                    remaining_leaves,
-                    progress.leaf_visits,
-                )
-            };
-            targets.push((chosen_level, tree, (width as usize).min(global_cap)));
-        }
-
-        // K-way merge across unfinished trees bounded globally by
-        // `global_cap = remaining + 1`, leaving any unpromoted entries
-        // safely inside their buckets for later waves.
-        let mut heap: BinaryHeap<Reverse<(FrontierEntry, usize)>> = BinaryHeap::new();
-        heap.try_reserve_exact(targets.len()).map_err(|_| limit())?;
-        let mut remaining_for_target: Vec<usize> = Vec::new();
-        remaining_for_target
-            .try_reserve_exact(targets.len())
-            .map_err(|_| limit())?;
-        remaining_for_target.extend(targets.iter().map(|&(_, _, w)| w));
-        for (slot, &(level, tree, width)) in targets.iter().enumerate() {
-            if width > 0
-                && let Some(min_entry) = self
-                    .buckets
-                    .get_mut(&(level, tree))
-                    .and_then(PendingBucket::peek_min)
-            {
-                heap.push(Reverse((min_entry, slot)));
-            }
-        }
-        let mut promoted = 0_usize;
-        while promoted < global_cap
-            && let Some(Reverse((_, slot))) = heap.pop()
+        let initial = self
+            .buckets
+            .range(2..state.descended_level)
+            .next_back()
+            .map(|(&level, _)| level);
+        let chosen_level = if let Some(level) = initial {
+            state.descended_level = level;
+            level
+        } else if min_level == 1
+            && let Some(upper) = upper_level
         {
-            let (level, tree, _) = targets[slot];
-            let Some(bucket) = self.buckets.get_mut(&(level, tree)) else {
-                continue;
+            let drained_cap = state.wasted_credit_since_expand >= state.target_credit;
+            // Short-circuit before `peek_min()` so `drained_cap` never
+            // triggers a wasted O(M log M) sort of the level-1 bucket right
+            // before an upper branch appends new leaves and re-heapifies it.
+            let mut nearer_upper = || {
+                let leaf = self.buckets.get_mut(&1).and_then(PendingBucket::peek_min);
+                let parent = self
+                    .buckets
+                    .get_mut(&upper)
+                    .and_then(PendingBucket::peek_min);
+                matches!((leaf, parent), (Some(l), Some(p))
+                    if compare_finite(l.distance, p.distance) == Ordering::Greater)
             };
-            let Some(entry) = bucket.pop_min() else {
-                continue;
-            };
-            referenced.try_reserve(1).map_err(|_| limit())?;
-            if !referenced.insert((entry.tree, entry.partition)) {
-                return Err(Error::new(ErrorKind::Corruption));
+            if drained_cap || nearer_upper() {
+                upper
+            } else {
+                1
             }
-            frontier.try_reserve(1).map_err(|_| limit())?;
-            frontier.push(entry);
-            promoted += 1;
-            remaining_for_target[slot] -= 1;
-            if remaining_for_target[slot] > 0
-                && let Some(next_entry) = bucket.peek_min()
-            {
-                heap.push(Reverse((next_entry, slot)));
+        } else {
+            min_level
+        };
+        if chosen_level > 1 {
+            state.wasted_credit_since_expand = 0;
+        }
+        let width = if initial.is_some() {
+            beam_width(leaf_beam, chosen_level, self.max_internal)
+        } else if chosen_level == 1 {
+            let raw =
+                effective_leaf_wave_width(leaf_beam, state.effective_credit, state.leaf_visits);
+            // When unexpanded upper branches remain and partial-match leaves
+            // have already earned credit, cap each level-1 wave at `leaf_beam`
+            // so anti-starvation re-checks `wasted_credit_since_expand` before
+            // one subtree's low-density leaves consume the whole beam.
+            if upper_level.is_some() && state.effective_credit > 0 {
+                raw.min(leaf_beam)
+            } else {
+                raw
+            }
+        } else {
+            let remaining_leaves = state.remaining_allowance().div_ceil(CREDIT_SCALE);
+            let remaining_leaves = u32::try_from(remaining_leaves).unwrap_or(leaf_beam);
+            effective_upper_wave_width(
+                leaf_beam,
+                chosen_level,
+                self.max_internal,
+                remaining_leaves,
+                state.leaf_visits,
+            )
+        };
+        let width = (width as usize).min(global_cap);
+
+        // Leave unpromoted entries inside the bucket for later waves.
+        if let Some(bucket) = self.buckets.get_mut(&chosen_level) {
+            frontier
+                .try_reserve(width.min(bucket.len()))
+                .map_err(|_| limit())?;
+            referenced
+                .try_reserve(width.min(bucket.len()))
+                .map_err(|_| limit())?;
+            for _ in 0..width {
+                let Some(entry) = bucket.pop_min() else {
+                    break;
+                };
+                if !referenced.insert((entry.tree, entry.partition)) {
+                    return Err(Error::new(ErrorKind::Corruption));
+                }
+                frontier.push(entry);
             }
         }
         frontier.reverse();
-        for (level, tree, _) in targets {
-            self.remove_if_empty(&(level, tree));
-        }
+        self.remove_if_empty(chosen_level);
         Ok(())
     }
 }
@@ -1003,6 +901,7 @@ impl PendingBucket {
 
     /// Inserts `entry`, keeping only the nearest `cap` elements without
     /// eagerly allocating `cap` slots for tiny trees.
+    #[cfg(test)]
     fn push_bounded(&mut self, entry: FrontierEntry, cap: usize) -> Result<()> {
         let Some(mut writer) = self.writer(cap) else {
             return Ok(());
@@ -1075,6 +974,7 @@ impl BoundedBucketWriter<'_> {
         })
     }
 
+    #[cfg(test)]
     #[inline(always)]
     fn push_entry(&mut self, entry: FrontierEntry) -> Result<()> {
         if entry.distance > self.worst_distance {
@@ -1138,16 +1038,15 @@ mod tests {
         fn push_bounded(
             &mut self,
             level: u32,
-            tree: u32,
             entry: FrontierEntry,
             cap: usize,
         ) -> crate::api::Result<()> {
-            let Some((bucket, before)) = self.open_bucket(level, tree) else {
+            let Some((bucket, before)) = self.open_bucket(level) else {
                 return Ok(());
             };
             let res = bucket.push_bounded(entry, cap);
             let (after, empty) = (bucket.capacity(), bucket.is_empty());
-            self.close_bucket((level, tree), before, after, empty);
+            self.close_bucket(level, before, after, empty);
             res
         }
     }
@@ -1164,12 +1063,13 @@ mod tests {
     #[test]
     fn bounded_merge_matches_full_exposure_without_full_beam_allocation() {
         let mut state = Frontier::seed(&[], &[], 16_384).unwrap();
-        // A very wide request over many tiny trees must grow with actual entries.
+        // A very wide request over many tiny trees must grow with actual
+        // entries, sharing one forest-wide level bucket.
+        let cap = state.pending.cap_for(1, 16_384, 16_384);
         for tree in 0..4096 {
-            let cap = state.pending.cap_for(1, 16_384, 16_384);
             state
                 .pending
-                .push_bounded(1, tree, entry(tree, 1, 1, 0.0), cap)
+                .push_bounded(1, entry(tree, 1, 1, 0.0), cap)
                 .unwrap();
         }
         assert_eq!(
@@ -1181,13 +1081,8 @@ mod tests {
                 .sum::<usize>(),
             4096
         );
-        assert!(
-            state
-                .pending
-                .buckets
-                .values()
-                .all(|bucket| bucket.capacity() <= 4)
-        );
+        assert_eq!(state.pending.buckets.len(), 1);
+        assert!(state.pending.buckets[&1].capacity() < cap);
         assert_eq!(
             state.pending.pending_capacity,
             state
@@ -1209,16 +1104,16 @@ mod tests {
                 let cap = state.pending.cap_for(1, width, 16_384);
                 state
                     .pending
-                    .push_bounded(1, 0, entry(0, 1, u64::from(ordinal), distance), cap)
+                    .push_bounded(1, entry(0, 1, u64::from(ordinal), distance), cap)
                     .unwrap();
                 all.push((distance, partition));
-                let bucket = &state.pending.buckets[&(1, 0)];
+                let bucket = &state.pending.buckets[&1];
                 assert!(bucket.len() <= width as usize);
                 assert!(bucket.capacity() <= width as usize);
             }
             all.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap().then(a.1.cmp(&b.1)));
             all.truncate(width as usize);
-            let mut bucket = state.pending.buckets.remove(&(1, 0)).unwrap();
+            let mut bucket = state.pending.buckets.remove(&1).unwrap();
             let mut actual = Vec::new();
             while let Some(item) = bucket.pop_min() {
                 actual.push((item.distance, item.partition));
@@ -1271,7 +1166,7 @@ mod tests {
     fn visit_bound_preserves_every_funded_candidate() {
         for budget in 1..=16 {
             for beam in [1, 3, 20] {
-                let mut state = PendingLevels::effective_leaves(beam, 16_384, 1, budget).unwrap();
+                let mut state = PendingLevels::effective_leaves(beam, 16_384, budget);
                 let mut all = Vec::new();
                 let remaining = budget - 1;
                 let cap = state.cap_for(1, beam, remaining);
@@ -1282,7 +1177,7 @@ mod tests {
                         partition: PartitionKey::new(ordinal).unwrap(),
                         distance: ((ordinal * 37) % 23) as f64,
                     };
-                    state.push_bounded(1, 0, item, cap).unwrap();
+                    state.push_bounded(1, item, cap).unwrap();
                     all.push(item);
                 }
                 all.sort();
@@ -1308,7 +1203,7 @@ mod tests {
     #[test]
     fn later_parents_preserve_the_remaining_funded_prefix() {
         let budget = 20;
-        let mut state = PendingLevels::effective_leaves(1, 16_384, 1, budget).unwrap();
+        let mut state = PendingLevels::effective_leaves(1, 16_384, budget);
         let mut reference = BTreeSet::new();
         let mut referenced = HashSet::new();
         let mut remaining = budget - 1;
@@ -1323,7 +1218,7 @@ mod tests {
                     partition: PartitionKey::new(round * 64 + ordinal).unwrap(),
                     distance: ((ordinal * 37 + round * 13) % 71) as f64,
                 };
-                state.push_bounded(1, 0, item, cap).unwrap();
+                state.push_bounded(1, item, cap).unwrap();
                 reference.insert(item);
             }
             let leaves = if round == 0 { 5 } else { budget - 2 - 5 };
@@ -1347,13 +1242,13 @@ mod tests {
     fn top_b_promote_bounds_by_remaining_in_global_distance_order() {
         let mut state = PendingLevels::top_b(16_384);
         let mut all = Vec::new();
-        // Interleave distances across 10 trees so naive `(level, tree)` truncation
-        // would pick the wrong global prefix.
+        // Interleave distances across 10 trees: the shared level bucket keeps
+        // the forest-wide nearest prefix rather than per-tree prefixes.
         for tree in 0..10_u32 {
             for idx in 1..=16_u64 {
                 let distance = f64::from(((tree * 17 + idx as u32 * 31) % 97) + 1);
                 let item = entry(tree, 1, idx, distance);
-                state.push_bounded(1, tree, item, 16).unwrap();
+                state.push_bounded(1, item, 16).unwrap();
                 all.push(item);
             }
         }
@@ -1376,8 +1271,8 @@ mod tests {
     #[test]
     fn promote_rejects_duplicate_selected_edge_and_ancestor_cycle() {
         let mut state = PendingLevels::top_b(16_384);
-        state.push_bounded(1, 0, entry(0, 1, 4, 0.0), 8).unwrap();
-        state.push_bounded(1, 0, entry(0, 1, 4, 0.0), 8).unwrap();
+        state.push_bounded(1, entry(0, 1, 4, 0.0), 8).unwrap();
+        state.push_bounded(1, entry(0, 1, 4, 0.0), 8).unwrap();
         let mut frontier = Vec::new();
         let mut referenced = HashSet::new();
         assert_eq!(
@@ -1390,7 +1285,7 @@ mod tests {
 
         // A child edge pointing back to an already-admitted root fails closed.
         let mut state = PendingLevels::top_b(16_384);
-        state.push_bounded(1, 0, entry(0, 1, 1, 0.0), 8).unwrap();
+        state.push_bounded(1, entry(0, 1, 1, 0.0), 8).unwrap();
         let mut frontier = Vec::new();
         let mut referenced = HashSet::from([(0, pk(1))]);
         assert_eq!(
@@ -1442,14 +1337,14 @@ mod tests {
         // beam = 2 -> target_credit = 2048. Each 1/64 leaf earns ~279 credit and
         // wastes 745 credit, so 3 such leaves waste 2235 >= 2048 and trigger
         // upper-branch anti-starvation even though every leaf matched once.
-        let mut state = PendingLevels::effective_leaves(2, 16_384, 1, 64).unwrap();
+        let mut state = PendingLevels::effective_leaves(2, 16_384, 64);
         let low = leaf_credit(1, 64, 64);
         assert!(low < CREDIT_SCALE / 3);
         for _ in 0..3 {
-            state.record_leaf_visit(0);
-            state.record_effective_leaf(0, low);
+            state.record_leaf_visit();
+            state.record_effective_leaf(low);
         }
-        let progress = state.effective.as_ref().unwrap().trees[0];
+        let progress = state.effective.as_ref().unwrap();
         assert!(progress.effective_credit < 2 * CREDIT_SCALE);
         assert!(progress.wasted_credit_since_expand >= 2 * CREDIT_SCALE);
     }
@@ -1463,10 +1358,10 @@ mod tests {
         assert_eq!(effective_upper_wave_width(192, 2, 8, 192, 192), 48);
         assert_eq!(effective_upper_wave_width(1, 2, 16_384, 1, 1), 1);
 
-        let mut state = PendingLevels::effective_leaves(192, 16_384, 1, 4_096).unwrap();
+        let mut state = PendingLevels::effective_leaves(192, 16_384, 4_096);
         for i in 1..=40_u64 {
             state
-                .push_bounded(2, 0, entry(0, 2, 100 + i, i as f64), 4_096)
+                .push_bounded(2, entry(0, 2, 100 + i, i as f64), 4_096)
                 .unwrap();
         }
         let mut frontier = Vec::new();
@@ -1477,7 +1372,7 @@ mod tests {
         assert_eq!(frontier.len(), 16, "Wave 1 promotes fanout-aware L2 beam");
         frontier.clear();
 
-        state.record_leaf_visit(0);
+        state.record_leaf_visit();
         state
             .promote(&mut frontier, &mut referenced, 4_096)
             .unwrap();
