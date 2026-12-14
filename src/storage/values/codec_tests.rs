@@ -1255,3 +1255,41 @@ fn maintenance_hint_value_is_empty_and_rejects_non_empty_bytes() {
     };
     assert_corrupt(decode(codec, &wrong_index, b""));
 }
+
+/// Pins the persisted `PartitionHeader::child_digest` element hash, and checks that the
+/// raw-payload path (used by verify and cache replay) agrees with the model path.
+#[test]
+fn child_entry_digest_golden_and_raw_payload_path_agree() {
+    let golden = crate::storage::values::child_entry_digest(
+        pk(2),
+        &PartitionCentroid::new(&[1.0, 2.0]).expect("valid centroid"),
+    );
+    assert_eq!(golden.to_be_bytes(), CHILD_ENTRY_DIGEST_GOLDEN);
+
+    let manifest = IndexManifest::new(
+        IndexLifecycle::Active,
+        id(1),
+        IndexConfig::new(2, Metric::L2).expect("valid config"),
+        [0; 32],
+    )
+    .expect("valid manifest");
+    let codec = index_codec(&manifest);
+    for dispersion in [0.0, 0.25] {
+        let model =
+            PartitionCentroid::with_dispersion(&[1.0, 2.0], dispersion).expect("valid centroid");
+        let raw = codec
+            .encode(&PersistentValue::ChildEntry(ChildEntry::from_centroid(
+                model.clone(),
+            )))
+            .expect("encodes");
+        assert_eq!(
+            crate::storage::values::child_entry_digest_from_raw(pk(2), &raw),
+            crate::storage::values::child_entry_digest(pk(2), &model)
+        );
+    }
+}
+
+/// `child_entry_digest(pk(2), PartitionCentroid::new(&[1.0, 2.0]))` in big-endian bytes.
+const CHILD_ENTRY_DIGEST_GOLDEN: [u8; 16] = [
+    0x14, 0x10, 0x43, 0xc6, 0xd7, 0x0d, 0x43, 0x41, 0x71, 0xa7, 0xa8, 0xd6, 0x5b, 0x9f, 0x50, 0x62,
+];
