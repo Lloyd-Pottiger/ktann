@@ -21,6 +21,7 @@ use ktann::maintenance::merge;
 use ktann::maintenance::split::{self, Advance};
 use ktann::runtime::{RetryPolicy, Runtime};
 use ktann::storage::backend::{Backend, ReadOps, ScanLimits, WriteTxn};
+use ktann::storage::digest::MultisetDigest;
 use ktann::storage::keys::{self, LogicalKey, TreeKey};
 use ktann::storage::values::{
     ChildEntry, IndexIdAllocator, IndexManifest, LeafCounter, LeafEntry, OpaquePayload,
@@ -698,12 +699,12 @@ async fn duplicate_incoming_child_reference_is_membership() {
     let (mid_a, mid_b) = (pk(max_pk + 1), pk(max_pk + 2));
 
     let hdr = |partition: PartitionKey, level, count, children: &[(PartitionKey, f32)]| {
-        let mut digest = 0_u128;
+        let mut digest = MultisetDigest::ZERO;
         for &(child, c) in children {
-            digest = digest.wrapping_add(ktann::storage::values::child_entry_digest_u128(
+            digest += ktann::storage::values::child_entry_digest(
                 child,
                 &ktann::storage::values::PartitionCentroid::new(&[c]).unwrap(),
-            ));
+            );
         }
         let parent_hint = (partition != root_pk).then_some(root_pk);
         PersistentValue::PartitionHeader(ktann::storage::values::StoredHeader::from(

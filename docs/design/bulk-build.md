@@ -341,12 +341,12 @@ write the backend. Internally each receipt carries:
 | `records`, `leaf_entries`, `kvs` | Vector Records, Leaf Entries, and total serving KVs written |
 | `partitions` | Closed Partition Key spans `(TreeId, first, last)` written; `ROOT` is the span `[1, 1]` |
 | `tree_manifests` | `(TreeKey, TreeId, root)` of every `TreeManifest` + `TreeReverse` pair written |
-| `location_digest`, `entry_digest` | 128-bit wrapping `xxh3_128` sums of `RecordLocation` and `LeafEntry` membership `(tree_id, pk, id, fields)`; each record's Tree Key is bound to its `tree_id` by the `ShardLocations` per-tree digest table |
-| `partition_digest`, `child_digest` | 128-bit wrapping `xxh3_128` sums of non-root partition centroids `(tree_id, pk, centroid)` and of Child Entries `(tree_id, child_pk, centroid)` |
+| `location_digest`, `entry_digest` | Multiset digests of `RecordLocation` and `LeafEntry` membership `(tree_id, pk, id, fields)`; each record's Tree Key is bound to its `tree_id` by the `ShardLocations` per-tree digest table |
+| `partition_digest`, `child_digest` | Multiset digests of non-root partition centroids `(tree_id, pk, centroid)` and of Child Entries `(tree_id, child_pk, centroid)` |
 
-Digests are 128-bit homomorphic multiset hashes (wrapping `u128` sums of
-domain-separated `xxh3_128`, matching `PartitionHeader::child_digest`) and
-detect builder bugs, not adversarial writers.
+Digests are the shared 128-bit
+[multiset digest](storage.md#homomorphic-multiset-digest) and detect builder
+bugs, not adversarial writers.
 
 `publish(receipts)` reads `BuildState` (`S`, with `N = S.request.expected_items`),
 sorts the receipts, and requires, before any write:

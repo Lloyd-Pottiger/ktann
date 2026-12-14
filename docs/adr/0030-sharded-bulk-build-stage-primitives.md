@@ -47,7 +47,7 @@ index does not account for.
    against that epoch and map digest, so stale writers cannot commit.
 4. **Publish from opaque Unit Receipts.** Each unit returns an opaque canonical
    receipt carrying its Record-ID interval, Partition Key spans, Tree Manifest
-   roots, counts, and 128-bit wrapping `xxh3_128` membership and
+   roots, counts, and 128-bit homomorphic multiset membership and
    closure digests. Publication requires one receipt per unit of the claimed
    epoch, disjoint intervals and spans, one `ROOT` per tree covered by a written
    partition span, exact `expected_items` counts, and both conservation

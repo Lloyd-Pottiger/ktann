@@ -7,6 +7,11 @@
 
 pub mod backend;
 pub(crate) mod bulk_emit;
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub mod digest;
+#[cfg(not(feature = "test-support"))]
+pub(crate) mod digest;
 #[cfg(test)]
 mod keys_tests;
 #[path = "storage/keys.rs"]

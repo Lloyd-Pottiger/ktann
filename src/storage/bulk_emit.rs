@@ -2,20 +2,21 @@
 //!
 //! Owns every raw serving [`LogicalKey`] composition, serving value codec,
 //! `LeafCounter` family ordering, `PartitionHeader::child_digest` computation,
-//! and Bulk Build [`ConservationDigest`] calculation so `src/bulk/` never
+//! and Bulk Build [`MultisetDigest`] calculation so `src/bulk/` never
 //! imports raw logical keys or serving header/counter/digest layouts.
 
 use bytes::Bytes;
 
 use crate::api::{Error, ErrorKind, PartitionKey, Record, Result, TreeId, Value};
-use crate::bulk::digest::ConservationDigest;
+use crate::bulk::digest::{edge_digest, membership_digest};
 use crate::search::rabitq::ValidatedRaBitQ;
 use crate::storage::backend::HardLimits;
+use crate::storage::digest::MultisetDigest;
 use crate::storage::keys::{self, LogicalKey, TreeKey};
 use crate::storage::values::{
     ChildEntry, IndexManifest, LeafCenterValue, LeafCounter, LeafEntry, LeafHeader,
     PartitionCentroid, PartitionHeader, PartitionTransition, PersistentValue, RecordLocation,
-    StoredHeader, TreeManifest, TreeReverse, ValueCodec, child_entries_digest_u128, source,
+    StoredHeader, TreeManifest, TreeReverse, ValueCodec, child_entries_digest, source,
 };
 
 /// Ordered serving KV output buffer with hard-limit-checked push helpers.
@@ -153,10 +154,10 @@ pub(crate) fn encode_record_group(
     hard_limits: HardLimits,
     entries: Vec<RecordGroupEntry>,
     check: &(dyn Fn() -> Result<()> + Sync),
-) -> Result<(Vec<(Bytes, Bytes)>, ConservationDigest)> {
+) -> Result<(Vec<(Bytes, Bytes)>, MultisetDigest)> {
     let index_id = manifest.logical_index_id();
     let codec = ValueCodec::for_index(manifest);
-    let mut location_digest = ConservationDigest::ZERO;
+    let mut location_digest = MultisetDigest::ZERO;
     let mut acc = KvAccumulator {
         kvs: Vec::with_capacity(entries.len() * 3),
     };
@@ -171,12 +172,8 @@ pub(crate) fn encode_record_group(
         }
         prev_id = Some(entry.id.clone());
 
-        location_digest.add_assign(ConservationDigest::from_membership(
-            entry.tree_id,
-            entry.leaf,
-            &entry.id,
-            &entry.fields_bytes,
-        ));
+        location_digest +=
+            membership_digest(entry.tree_id, entry.leaf, &entry.id, &entry.fields_bytes);
         acc.push_raw_checked(
             hard_limits,
             keys::record_key(index_id, &entry.id)?,
@@ -207,8 +204,8 @@ pub(crate) fn encode_record_group(
 pub(crate) struct EncodedLeafBatch {
     pub records: u64,
     pub kvs: Vec<(Bytes, Bytes)>,
-    pub membership_digest: ConservationDigest,
-    pub edge_def_digest: ConservationDigest,
+    pub membership_digest: MultisetDigest,
+    pub edge_def_digest: MultisetDigest,
 }
 
 /// Streaming encoder for one Coarse Shard's Leaf Partitions in ascending `(tree_id, pk)` order.
@@ -223,8 +220,8 @@ pub(crate) struct LeafBatchEmitter<'a> {
     records: u64,
     counters: KvAccumulator,
     bodies: KvAccumulator,
-    membership_digest: ConservationDigest,
-    edge_def_digest: ConservationDigest,
+    membership_digest: MultisetDigest,
+    edge_def_digest: MultisetDigest,
 }
 
 impl<'a> LeafBatchEmitter<'a> {
@@ -238,8 +235,8 @@ impl<'a> LeafBatchEmitter<'a> {
             records: 0,
             counters: KvAccumulator::default(),
             bodies: KvAccumulator::default(),
-            membership_digest: ConservationDigest::ZERO,
-            edge_def_digest: ConservationDigest::ZERO,
+            membership_digest: MultisetDigest::ZERO,
+            edge_def_digest: MultisetDigest::ZERO,
         }
     }
 
@@ -296,13 +293,7 @@ impl<'a> LeafBatchEmitter<'a> {
                 PersistentValue::LeafEntry(LeafEntry::new_validated(leaf_fields, rabitq)),
             )?;
             let fields_bytes = LeafEntry::encoded_fields_slice(&kv.1, rabitq_len)?;
-            self.membership_digest
-                .add_assign(ConservationDigest::from_membership(
-                    tree_id,
-                    partition,
-                    id,
-                    fields_bytes,
-                ));
+            self.membership_digest += membership_digest(tree_id, partition, id, fields_bytes);
             leaf_entry_kvs.push(kv);
         }
 
@@ -341,13 +332,8 @@ impl<'a> LeafBatchEmitter<'a> {
         )?;
 
         if !is_single_leaf_root {
-            self.edge_def_digest
-                .add_assign(ConservationDigest::from_edge(
-                    tree_id,
-                    partition,
-                    center.code_ref(),
-                    centroid.dispersion(),
-                ));
+            self.edge_def_digest +=
+                edge_digest(tree_id, partition, center.code_ref(), centroid.dispersion());
         }
 
         for kv in leaf_entry_kvs {
@@ -373,8 +359,8 @@ impl<'a> LeafBatchEmitter<'a> {
 /// Encoded KVs and conservation digests for one internal partition.
 pub(crate) struct EncodedInternalPartition {
     pub kvs: Vec<(Bytes, Bytes)>,
-    pub edge_def_digest: ConservationDigest,
-    pub edge_ref_digest: ConservationDigest,
+    pub edge_def_digest: MultisetDigest,
+    pub edge_ref_digest: MultisetDigest,
 }
 
 /// Encodes one internal partition (`Header` and `ChildEntry` KVs) in strict
@@ -397,7 +383,7 @@ pub(crate) fn encode_internal_partition(
     let codec = ValueCodec::for_index(manifest);
     let count = u32::try_from(children.len()).map_err(|_| Error::new(ErrorKind::LimitExceeded))?;
     let child_digest =
-        child_entries_digest_u128(children.iter().map(|(child_pk, model)| (*child_pk, model)))
+        child_entries_digest(children.iter().map(|(child_pk, model)| (*child_pk, model)))
             .to_be_bytes();
     let header = PartitionHeader::new_internal(
         level,
@@ -421,24 +407,24 @@ pub(crate) fn encode_internal_partition(
     )?;
 
     let edge_def_digest = if partition != PartitionKey::INITIAL_ROOT {
-        ConservationDigest::from_edge(
+        edge_digest(
             tree_id,
             partition,
             centroid.code().code_ref(),
             centroid.dispersion(),
         )
     } else {
-        ConservationDigest::ZERO
+        MultisetDigest::ZERO
     };
 
-    let mut edge_ref_digest = ConservationDigest::ZERO;
+    let mut edge_ref_digest = MultisetDigest::ZERO;
     for (child_pk, child_centroid) in children {
-        edge_ref_digest.add_assign(ConservationDigest::from_edge(
+        edge_ref_digest += edge_digest(
             tree_id,
             child_pk,
             child_centroid.code().code_ref(),
             child_centroid.dispersion(),
-        ));
+        );
         acc.push_encoded(
             codec,
             hard_limits,

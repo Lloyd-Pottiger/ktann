@@ -35,11 +35,9 @@ mod wire;
 pub use authority::{
     CHILD_DELTA_WINDOW, ChildDelta, KeyAllocator, LeafCounter, LeafCounterDelta, LeafHeader,
     PartitionCentroid, PartitionHeader, PartitionState, PartitionTransition, StoredHeader,
-    TreeManifest, TreeReverse, child_entry_digest_u128,
+    TreeManifest, TreeReverse, child_entry_digest,
 };
-pub(crate) use authority::{
-    child_code_digest_u128, child_entries_digest_u128, child_entry_digest_from_raw,
-};
+pub(crate) use authority::{child_code_digest, child_entries_digest, child_entry_digest_from_raw};
 #[doc(inline)]
 pub use build::{BuildRequest, BuildState};
 pub(crate) use data::TypedScalarRef;

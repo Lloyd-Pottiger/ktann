@@ -12,10 +12,11 @@ use ktann::maintenance::routing::route_leaf;
 use ktann::maintenance::{merge, split};
 use ktann::runtime::{RetryPolicy, Runtime};
 use ktann::storage::backend::{Backend, ScanLimits, WriteTxn};
+use ktann::storage::digest::MultisetDigest;
 use ktann::storage::keys::{LogicalKey, TreeKey};
 use ktann::storage::values::{
     ChildEntry, IndexManifest, LeafEntry, PartitionCentroid, PartitionHeader, PartitionState,
-    PartitionTransition, PersistentValue, RecordLocation, StoredHeader, child_entry_digest_u128,
+    PartitionTransition, PersistentValue, RecordLocation, StoredHeader, child_entry_digest,
 };
 use ktann::storage::{LogicalRange, WriteLogicalTxn, topology};
 
@@ -612,12 +613,9 @@ pub async fn stage_drained_branch<T: WriteTxn>(
     source_state: PartitionTransition,
 ) {
     let index = manifest.logical_index_id();
-    let root_digest = child_entry_digest_u128(pk(2), &PartitionCentroid::new(&[0.0]).unwrap())
-        .wrapping_add(child_entry_digest_u128(
-            pk(3),
-            &PartitionCentroid::new(&[10.0]).unwrap(),
-        ))
-        .to_be_bytes();
+    let root_digest = (child_entry_digest(pk(2), &PartitionCentroid::new(&[0.0]).unwrap())
+        + child_entry_digest(pk(3), &PartitionCentroid::new(&[10.0]).unwrap()))
+    .to_be_bytes();
     let root =
         PartitionHeader::new_internal(2, 2, 0, None, PartitionTransition::Ready, root_digest)
             .unwrap();
@@ -730,7 +728,8 @@ impl TreeKeys {
 /// Fills canonical `child_digest` values on synthetic internal `PartitionHeader`s
 /// whose digest is still zero when their `ChildEntry` rows are present in `entries`.
 pub fn populate_internal_digests(entries: &mut [(LogicalKey, PersistentValue)]) {
-    let mut digests: BTreeMap<(LogicalIndexId, TreeId, PartitionKey), u128> = BTreeMap::new();
+    let mut digests: BTreeMap<(LogicalIndexId, TreeId, PartitionKey), MultisetDigest> =
+        BTreeMap::new();
     for (key, value) in entries.iter() {
         if let (
             LogicalKey::ChildEntry {
@@ -742,8 +741,8 @@ pub fn populate_internal_digests(entries: &mut [(LogicalKey, PersistentValue)]) 
             PersistentValue::ChildEntry(entry),
         ) = (key, value)
         {
-            let sum = digests.entry((*index, *tree_id, *partition)).or_insert(0);
-            *sum = sum.wrapping_add(child_entry_digest_u128(*child, entry.model()));
+            let sum = digests.entry((*index, *tree_id, *partition)).or_default();
+            *sum += child_entry_digest(*child, entry.model());
         }
     }
     for (key, value) in entries.iter_mut() {
@@ -794,9 +793,9 @@ pub async fn sync_internal_digests(
         if hdr.level() <= 1 {
             continue;
         }
-        let mut sum = 0_u128;
+        let mut sum = MultisetDigest::ZERO;
         for (child, entry) in scan_child_entries(backend, manifest, tree_key, partition).await {
-            sum = sum.wrapping_add(child_entry_digest_u128(child, entry.model()));
+            sum += child_entry_digest(child, entry.model());
         }
         let updated = PartitionHeader::new_internal(
             hdr.level(),

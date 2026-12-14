@@ -7,8 +7,7 @@
 //! in `O(1)` memory by tracking only the active Record ID.
 //!
 //! Cross-range conservation between `RecordGroup` and `LeafEntry` uses three
-//! commutative 128-bit wrapping sums (`u128` wrapping add of domain-separated
-//! `xxh3_128` digests) plus exact entry counts:
+//! [`MultisetDigest`] sums plus exact entry counts:
 //! - `membership_sum` hashes `(tree_id, leaf_partition, record_id)` to prove
 //!   exact 1-to-1 `(Record, Location, LeafEntry)` membership without buffering
 //!   per-record state.
@@ -25,21 +24,14 @@
 //! performed per leaf by scoped `Index::verify_partition`.
 
 use bytes::Bytes;
-use xxhash_rust::xxh3::Xxh3;
 
 use crate::api::{Error, ErrorKind, PartitionKey, Result, TreeId, VerifyIssueKind};
 use crate::search::rabitq;
+use crate::storage::digest::{Domain, MultisetDigest};
 use crate::storage::keys::TreeKey;
 use crate::storage::values::{IndexManifest, LeafEntry, RecordLocation, VectorRecord, source};
 
 use super::{Context, entry_fingerprint};
-
-/// Domain-separates the `(tree_id, leaf, record_id)` membership element hash.
-const MEMBERSHIP_SUM_DOMAIN: u64 = 0x4b54_414e_4e01_b1a3;
-/// Domain-separates the `(tree_id, leaf, record_id, fields_fp)` projection hash.
-const PROJECTION_SUM_DOMAIN: u64 = 0x4b54_414e_4e01_b1a4;
-/// Domain-separates the `(tree_key, tree_id)` record-to-tree binding hash.
-const TREE_BINDING_SUM_DOMAIN: u64 = 0x4b54_414e_4e01_b1a5;
 
 /// Streaming accumulator for the single Record ID currently being scanned in
 /// `RecordGroup`.
@@ -73,12 +65,12 @@ pub(super) struct RecordLedger {
     groups_finalized: bool,
     record_count: u64,
     leaf_count: u64,
-    record_membership_sum: u128,
-    leaf_membership_sum: u128,
-    record_projection_sum: u128,
-    leaf_projection_sum: u128,
-    record_tree_binding_sum: u128,
-    leaf_tree_binding_sum: u128,
+    record_membership_sum: MultisetDigest,
+    leaf_membership_sum: MultisetDigest,
+    record_projection_sum: MultisetDigest,
+    leaf_projection_sum: MultisetDigest,
+    record_tree_binding_sum: MultisetDigest,
+    leaf_tree_binding_sum: MultisetDigest,
     /// Disabled only if a stored `VectorRecord` failed re-projection (already
     /// reported as `RecordProjectionMismatch`), avoiding duplicate cascades.
     projection_check_valid: bool,
@@ -96,12 +88,12 @@ impl RecordLedger {
             groups_finalized: false,
             record_count: 0,
             leaf_count: 0,
-            record_membership_sum: 0,
-            leaf_membership_sum: 0,
-            record_projection_sum: 0,
-            leaf_projection_sum: 0,
-            record_tree_binding_sum: 0,
-            leaf_tree_binding_sum: 0,
+            record_membership_sum: MultisetDigest::ZERO,
+            leaf_membership_sum: MultisetDigest::ZERO,
+            record_projection_sum: MultisetDigest::ZERO,
+            leaf_projection_sum: MultisetDigest::ZERO,
+            record_tree_binding_sum: MultisetDigest::ZERO,
+            leaf_tree_binding_sum: MultisetDigest::ZERO,
             projection_check_valid: true,
         })
     }
@@ -166,25 +158,23 @@ impl RecordLedger {
         };
         let fields_fp = entry_fingerprint(fields);
         self.leaf_count = self.leaf_count.saturating_add(1);
-        self.leaf_membership_sum = self
-            .leaf_membership_sum
-            .wrapping_add(membership_hash(tree_id, partition, id));
-        self.leaf_projection_sum = self
-            .leaf_projection_sum
-            .wrapping_add(projection_hash(tree_id, partition, id, fields_fp));
+        self.leaf_membership_sum += membership_hash(tree_id, partition, id);
+        self.leaf_projection_sum += projection_hash(tree_id, partition, id, fields_fp);
         true
     }
 
     /// Folds the leaf-side `(tree_key, tree_id)` binding contribution for one
     /// closed tree with `leaf_entries` observed valid leaf entries using the
     /// precomputed `TreeManifest` binding hash.
-    pub(super) fn note_tree_leaf_binding_hash(&mut self, binding_hash: u128, leaf_entries: u64) {
+    pub(super) fn note_tree_leaf_binding_hash(
+        &mut self,
+        binding_hash: MultisetDigest,
+        leaf_entries: u64,
+    ) {
         if leaf_entries == 0 {
             return;
         }
-        self.leaf_tree_binding_sum = self
-            .leaf_tree_binding_sum
-            .wrapping_add(u128::from(leaf_entries).wrapping_mul(binding_hash));
+        self.leaf_tree_binding_sum += binding_hash.times(leaf_entries);
     }
 
     /// Verifies exact cross-range conservation between `RecordGroup` and
@@ -243,19 +233,13 @@ impl RecordLedger {
             return;
         };
         self.record_count = self.record_count.saturating_add(1);
-        self.record_membership_sum = self.record_membership_sum.wrapping_add(membership_hash(
-            loc_tree_id,
-            loc_leaf,
-            &group.id,
-        ));
+        self.record_membership_sum += membership_hash(loc_tree_id, loc_leaf, &group.id);
         match group.projection {
             Some((rec_tree_key, fields_fp)) => {
-                self.record_projection_sum = self
-                    .record_projection_sum
-                    .wrapping_add(projection_hash(loc_tree_id, loc_leaf, &group.id, fields_fp));
-                self.record_tree_binding_sum = self
-                    .record_tree_binding_sum
-                    .wrapping_add(tree_binding_hash(rec_tree_key.as_bytes(), loc_tree_id));
+                self.record_projection_sum +=
+                    projection_hash(loc_tree_id, loc_leaf, &group.id, fields_fp);
+                self.record_tree_binding_sum +=
+                    tree_binding_hash(rec_tree_key.as_bytes(), loc_tree_id);
             }
             None => {
                 self.projection_check_valid = false;
@@ -299,40 +283,31 @@ fn project_record(
     Some((tree_key, fields_fp))
 }
 
-/// Computes the 128-bit domain-separated element digest for
-/// `(tree_id, partition, id)` membership conservation.
-fn membership_hash(tree_id: TreeId, partition: PartitionKey, id: &[u8]) -> u128 {
-    let mut hasher = Xxh3::with_seed(MEMBERSHIP_SUM_DOMAIN);
-    hasher.update(&tree_id.get().to_be_bytes());
-    hasher.update(&partition.get().to_be_bytes());
-    hasher.update(&(id.len() as u64).to_le_bytes());
-    hasher.update(id);
-    hasher.digest128()
+/// Hashes one `(tree_id, leaf, record_id)` membership element.
+fn membership_hash(tree_id: TreeId, partition: PartitionKey, id: &[u8]) -> MultisetDigest {
+    MultisetDigest::element(Domain::VerifyMembership, |e| {
+        e.u64(tree_id.get()).u64(partition.get()).bytes(id);
+    })
 }
 
-/// Computes the 128-bit domain-separated element digest for
-/// `(tree_id, partition, id, fields_fp)` projection conservation.
+/// Hashes one `(tree_id, leaf, record_id, fields_fp)` projection element.
 fn projection_hash(
     tree_id: TreeId,
     partition: PartitionKey,
     id: &[u8],
     fields_fp: [u8; 16],
-) -> u128 {
-    let mut hasher = Xxh3::with_seed(PROJECTION_SUM_DOMAIN);
-    hasher.update(&tree_id.get().to_be_bytes());
-    hasher.update(&partition.get().to_be_bytes());
-    hasher.update(&(id.len() as u64).to_le_bytes());
-    hasher.update(id);
-    hasher.update(&fields_fp);
-    hasher.digest128()
+) -> MultisetDigest {
+    MultisetDigest::element(Domain::VerifyProjection, |e| {
+        e.u64(tree_id.get())
+            .u64(partition.get())
+            .bytes(id)
+            .fixed(&fields_fp);
+    })
 }
 
-/// Computes the 128-bit domain-separated digest binding one canonical
-/// `TreeKey` to one numeric `TreeId`.
-pub(super) fn tree_binding_hash(tree_key: &[u8], tree_id: TreeId) -> u128 {
-    let mut hasher = Xxh3::with_seed(TREE_BINDING_SUM_DOMAIN);
-    hasher.update(&(tree_key.len() as u64).to_le_bytes());
-    hasher.update(tree_key);
-    hasher.update(&tree_id.get().to_be_bytes());
-    hasher.digest128()
+/// Hashes one canonical `TreeKey` to `TreeId` binding element.
+pub(super) fn tree_binding_hash(tree_key: &[u8], tree_id: TreeId) -> MultisetDigest {
+    MultisetDigest::element(Domain::VerifyTreeBinding, |e| {
+        e.bytes(tree_key).u64(tree_id.get());
+    })
 }

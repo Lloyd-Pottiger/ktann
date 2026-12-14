@@ -20,7 +20,6 @@ use tokio::sync::Semaphore;
 use crate::api::{
     BulkWorkerOptions, Error, ErrorKind, OperationOptions, PartitionKey, Record, Result, TreeId,
 };
-use crate::bulk::digest::ConservationDigest;
 use crate::bulk::receipt::{PartitionSpan, UnitReceipt};
 use crate::bulk::sharded::{
     BucketLocations, InternalNodePlan, LeafAssignment, ShardRows, UpperTreeParams,
@@ -38,6 +37,7 @@ use crate::search::numeric::{TrainedCentroid, VectorKernel};
 use crate::storage::WriteLogicalTxn;
 use crate::storage::backend::{AdmissionBudget, Backend, HardLimits};
 use crate::storage::bulk_emit::{RecordGroupEntry, encode_record_group};
+use crate::storage::digest::MultisetDigest;
 use crate::storage::keys::TreeKey;
 use crate::storage::values::{IndexManifest, source};
 
@@ -321,10 +321,10 @@ pub(crate) struct UnitTally {
     pub record_ids: Option<(Bytes, Bytes)>,
     pub partitions: Vec<PartitionSpan>,
     pub manifests: Vec<(Bytes, TreeId, PartitionKey)>,
-    pub location: ConservationDigest,
-    pub entry: ConservationDigest,
-    pub partition: ConservationDigest,
-    pub child: ConservationDigest,
+    pub location: MultisetDigest,
+    pub entry: MultisetDigest,
+    pub partition: MultisetDigest,
+    pub child: MultisetDigest,
 }
 
 impl UnitTally {
@@ -367,8 +367,8 @@ impl UnitTally {
         sender: &ChunkCommitSender,
     ) -> Result<bool> {
         self.kvs += enc.kvs.len() as u64;
-        self.partition.add_assign(enc.edge_def_digest);
-        self.child.add_assign(enc.edge_ref_digest);
+        self.partition += enc.edge_def_digest;
+        self.child += enc.edge_ref_digest;
         sender.send_kvs_blocking(enc.kvs)
     }
 
@@ -567,8 +567,8 @@ impl UnitContext<'_> {
                         tally.add_manifest(tree_key, tree_id, pk);
                         tally.add_span(tree_id, pk, pk);
                         tally.leaf_entries += enc_leaf.records;
-                        tally.entry.add_assign(enc_leaf.membership_digest);
-                        tally.partition.add_assign(enc_leaf.edge_def_digest);
+                        tally.entry += enc_leaf.membership_digest;
+                        tally.partition += enc_leaf.edge_def_digest;
                         tally.kvs += 2 + enc_leaf.kvs.len() as u64;
                         kvs.push(planned.tree_manifest_kv);
                         kvs.push(planned.tree_reverse_kv);
@@ -620,8 +620,8 @@ impl UnitContext<'_> {
                             check,
                         )?;
                         tally.kvs += enc_root.kvs.len() as u64;
-                        tally.partition.add_assign(enc_root.edge_def_digest);
-                        tally.child.add_assign(enc_root.edge_ref_digest);
+                        tally.partition += enc_root.edge_def_digest;
+                        tally.child += enc_root.edge_ref_digest;
                         kvs.extend(enc_root.kvs);
 
                         let mut assignments = Vec::with_capacity(run.len());
@@ -645,8 +645,8 @@ impl UnitContext<'_> {
                         )?;
                         tally.leaf_entries += enc_leaves.records;
                         tally.kvs += enc_leaves.kvs.len() as u64;
-                        tally.entry.add_assign(enc_leaves.membership_digest);
-                        tally.partition.add_assign(enc_leaves.edge_def_digest);
+                        tally.entry += enc_leaves.membership_digest;
+                        tally.partition += enc_leaves.edge_def_digest;
                         kvs.extend(enc_leaves.kvs);
 
                         if planned.internal_nodes.len() > 1 {
@@ -659,8 +659,8 @@ impl UnitContext<'_> {
                                 check,
                             )?;
                             tally.kvs += enc_rest.kvs.len() as u64;
-                            tally.partition.add_assign(enc_rest.edge_def_digest);
-                            tally.child.add_assign(enc_rest.edge_ref_digest);
+                            tally.partition += enc_rest.edge_def_digest;
+                            tally.child += enc_rest.edge_ref_digest;
                             kvs.extend(enc_rest.kvs);
                         }
                     }
@@ -977,7 +977,7 @@ pub(crate) fn emit_records_body(
                 encode_record_group(manifest, hard_limits, std::mem::take(&mut batch), check)?;
             batch_bytes = 0;
             tally.kvs += kvs.len() as u64;
-            tally.location.add_assign(loc_lt);
+            tally.location += loc_lt;
             if !sender.send_kvs_blocking(kvs)? {
                 open = false;
                 break;
@@ -1003,7 +1003,7 @@ pub(crate) fn emit_records_body(
         if !batch.is_empty() {
             let (kvs, loc_lt) = encode_record_group(manifest, hard_limits, batch, check)?;
             tally.kvs += kvs.len() as u64;
-            tally.location.add_assign(loc_lt);
+            tally.location += loc_lt;
             let _ = sender.send_kvs_blocking(kvs)?;
         }
     }

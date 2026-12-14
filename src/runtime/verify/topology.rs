@@ -19,6 +19,7 @@ use bytes::Bytes;
 
 use crate::api::{PartitionKey, TreeId, VerifyIssueKind};
 use crate::search::rabitq::LeafCenter;
+use crate::storage::digest::MultisetDigest;
 use crate::storage::keys::{TreeKey, tree_key_hash};
 use crate::storage::values::{
     CHILD_DELTA_WINDOW, LeafCounter, PartitionTransition, StoredHeader, TreeManifest,
@@ -48,7 +49,7 @@ pub(super) struct PartitionFacts {
     leaf_entries: u64,
     child_entries: u64,
     /// Commutative homomorphic wrapping sum over scanned `ChildEntry` payloads.
-    child_digest_sum: u128,
+    child_digest_sum: MultisetDigest,
     /// Streaming `ChildDelta` epoch-window tracker (zero heap allocation).
     child_delta_count: u64,
     child_delta_first: Option<u64>,
@@ -67,7 +68,7 @@ impl PartitionFacts {
             center: None,
             leaf_entries: 0,
             child_entries: 0,
-            child_digest_sum: 0,
+            child_digest_sum: MultisetDigest::ZERO,
             child_delta_count: 0,
             child_delta_first: None,
             child_delta_last: None,
@@ -119,9 +120,7 @@ impl PartitionFacts {
         raw_value: &[u8],
     ) -> bool {
         self.child_entries = self.child_entries.saturating_add(1);
-        self.child_digest_sum = self
-            .child_digest_sum
-            .wrapping_add(child_entry_digest_from_raw(child, raw_value));
+        self.child_digest_sum += child_entry_digest_from_raw(child, raw_value);
         if self.header.is_some_and(|header| header.level() == 1) || child == self.partition {
             // A leaf holds a Child Entry, or a partition parents itself.
             cx.issue_with_hash(
@@ -308,7 +307,7 @@ impl PartitionSummary {
 struct ManifestEntry {
     root: PartitionKey,
     tree_key_hash: [u8; 32],
-    binding_hash: u128,
+    binding_hash: MultisetDigest,
     saw_reverse: bool,
 }
 
@@ -320,7 +319,7 @@ struct TreeWalk {
     tree_key_hash: [u8; 32],
     /// Precomputed `tree_binding_hash(tree_key, tree_id)` from `TreeManifest`
     /// (`None` only for an orphan tree with no `TreeManifest`).
-    binding_hash: Option<u128>,
+    binding_hash: Option<MultisetDigest>,
     /// Root Partition Key claimed from `TreeManifest`, if a manifest named
     /// `tree_id`.
     manifest_root: Option<PartitionKey>,

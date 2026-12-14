@@ -23,6 +23,7 @@ use crate::api::{
 use crate::observe::test_support::{counter_sum, snapshot_counters};
 use crate::storage::ReadLogicalTxn;
 use crate::storage::backend::ScanLimits;
+use crate::storage::digest::MultisetDigest;
 use crate::storage::keys;
 use crate::storage::test_support::{MockReadTxn, TestRng, id, pk, test_manifest, tid};
 use crate::storage::values::{
@@ -1094,11 +1095,8 @@ fn internal_body_builder_exact_capacity_preserves_values() {
     let expected_digest = items
         .iter()
         .enumerate()
-        .fold(0_u128, |acc, (idx, (_, v))| {
-            acc.wrapping_add(crate::storage::values::child_entry_digest_from_raw(
-                pk(2 + idx as u64),
-                v,
-            ))
+        .fold(MultisetDigest::ZERO, |acc, (idx, (_, v))| {
+            acc + crate::storage::values::child_entry_digest_from_raw(pk(2 + idx as u64), v)
         })
         .to_be_bytes();
     builder
@@ -1453,18 +1451,18 @@ async fn large_cold_internal_body_loads_in_one_scan_page() {
         )))
         .expect("encode child entry");
     let mut data = BTreeMap::new();
-    let mut digest = 0_u128;
+    let mut digest = MultisetDigest::ZERO;
     let mut wire_bytes = 0_usize;
     for idx in 0..count {
         let child = pk(100 + idx as u64);
         let key = keys::child_entry_key(manifest.logical_index_id(), tree, pk(1), child);
         wire_bytes += key.len() + raw_value.len();
         data.insert(key, raw_value.clone());
-        digest = digest.wrapping_add(crate::storage::values::child_code_digest_u128(
+        digest += crate::storage::values::child_code_digest(
             child,
             centroid.code().code_ref(),
             centroid.dispersion(),
-        ));
+        );
     }
     assert!(
         wire_bytes > 2 * 1024 * 1024,

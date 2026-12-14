@@ -15,8 +15,8 @@ use crate::api::{Error, ErrorKind, PartitionKey, Result, TreeId};
 use crate::storage::keys::{MAX_RECORD_ID_BYTES, MAX_TREE_KEY_BYTES};
 
 use super::artifact::{KIND_GRANT, KIND_RECEIPT, decode_frame, finish_frame, frame_writer};
-use super::digest::ConservationDigest;
 use super::sharded::ScratchCursor;
+use crate::storage::digest::MultisetDigest;
 
 /// Fence for one claimed epoch, shipped by a driver to the workers that run its units.
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -114,13 +114,13 @@ pub struct UnitReceipt {
     /// `(Tree Key, TreeId, root)` of every Tree Manifest written, sorted by Tree Key.
     pub(crate) tree_manifests: Vec<(Bytes, TreeId, PartitionKey)>,
     /// Sum of `RecordLocation` membership digests `(tree key, tree id, leaf key, id, fields)`.
-    pub(crate) location_digest: ConservationDigest,
+    pub(crate) location_digest: MultisetDigest,
     /// Sum of `LeafEntry` membership digests `(tree key, tree id, leaf key, id, fields)`.
-    pub(crate) entry_digest: ConservationDigest,
+    pub(crate) entry_digest: MultisetDigest,
     /// Sum of non-root partition centroid digests `(tree id, key, centroid)`.
-    pub(crate) partition_digest: ConservationDigest,
+    pub(crate) partition_digest: MultisetDigest,
     /// Sum of Child Entry digests `(tree id, child key, child centroid)`.
-    pub(crate) child_digest: ConservationDigest,
+    pub(crate) child_digest: MultisetDigest,
 }
 
 impl fmt::Debug for UnitReceipt {
@@ -257,9 +257,9 @@ impl UnitReceipt {
                 pk(r.u64()?)?,
             ));
         }
-        let mut digests = [ConservationDigest::ZERO; 4];
+        let mut digests = [MultisetDigest::ZERO; 4];
         for digest in &mut digests {
-            *digest = ConservationDigest::from_raw(u128::from_be_bytes(r.array()?));
+            *digest = MultisetDigest::from_raw(u128::from_be_bytes(r.array()?));
         }
         r.finish()?;
         if !partitions.is_sorted_by(|a, b| a < b) || !tree_manifests.is_sorted_by(|a, b| a.0 < b.0)
@@ -437,12 +437,7 @@ pub(crate) fn verify_receipts(
     }
 
     // Conservation: exact leaf membership and tree closure.
-    let sum = |f: fn(&UnitReceipt) -> ConservationDigest| {
-        unique.iter().fold(ConservationDigest::ZERO, |mut acc, r| {
-            acc.add_assign(f(r));
-            acc
-        })
-    };
+    let sum = |f: fn(&UnitReceipt) -> MultisetDigest| unique.iter().map(f).sum::<MultisetDigest>();
     if sum(|r| r.location_digest) != sum(|r| r.entry_digest)
         || sum(|r| r.partition_digest) != sum(|r| r.child_digest)
     {
@@ -472,9 +467,10 @@ fn corrupt() -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bulk::digest::membership_digest;
 
-    fn digest(seed: u8) -> ConservationDigest {
-        ConservationDigest::from_membership(
+    fn digest(seed: u8) -> MultisetDigest {
+        membership_digest(
             TreeId::INITIAL,
             PartitionKey::INITIAL_ROOT,
             &[seed],
@@ -493,10 +489,10 @@ mod tests {
             kvs: 1,
             partitions: Vec::new(),
             tree_manifests: Vec::new(),
-            location_digest: ConservationDigest::ZERO,
-            entry_digest: ConservationDigest::ZERO,
-            partition_digest: ConservationDigest::ZERO,
-            child_digest: ConservationDigest::ZERO,
+            location_digest: MultisetDigest::ZERO,
+            entry_digest: MultisetDigest::ZERO,
+            partition_digest: MultisetDigest::ZERO,
+            child_digest: MultisetDigest::ZERO,
         }
     }
 
@@ -530,7 +526,7 @@ mod tests {
         leaves.partitions = vec![span(2, 2, 3)];
         leaves.leaf_entries = 3;
         let mut entry = digest(1);
-        entry.add_assign(digest(2));
+        entry += digest(2);
         leaves.entry_digest = entry;
         leaves.partition_digest = digest(5);
         let binding = ReceiptBinding {
@@ -650,7 +646,7 @@ mod tests {
             corruption
         );
         assert_eq!(
-            kind_after(|r| find(r, 3).partition_digest = ConservationDigest::ZERO),
+            kind_after(|r| find(r, 3).partition_digest = MultisetDigest::ZERO),
             corruption
         );
     }
