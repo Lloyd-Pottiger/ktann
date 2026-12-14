@@ -824,9 +824,11 @@ impl WideIsa {
     }
 }
 
-/// Exact reranking entry points compiled with AVX2. Each body is the portable
-/// safe Rust inlined into the feature-enabled function, so only the
-/// instruction width differs.
+/// Exact reranking entry points compiled with AVX2. Each distance body is the
+/// portable safe Rust inlined into the feature-enabled function, so only the
+/// instruction width differs. `prefetch_avx2` is the single entry point with
+/// no portable mirror: it only issues cache hints and produces no output, so
+/// the portable path skipping it cannot change any result.
 #[cfg(target_arch = "x86_64")]
 #[expect(
     unsafe_code,

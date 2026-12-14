@@ -225,15 +225,17 @@ impl BlockBounds {
     ///
     /// Lanes are independent and branch-free, so the comparisons vectorize.
     #[inline]
+    #[expect(
+        clippy::neg_cmp_op_on_partial_ord,
+        reason = "`!(optimistic > threshold)` keeps a NaN bound admitted exactly like the scalar certification test, without relying on bounds never being NaN"
+    )]
     pub(crate) fn admission_mask(&self, threshold: f64) -> u32 {
-        // Bounds of real entries are never NaN (unscreenable entries are
-        // `(-inf, +inf)`), so `<=` negates `>`.
         self.optimistic
             .iter()
             .zip(&self.pessimistic)
             .enumerate()
             .fold(0, |mask, (lane, (&optimistic, &pessimistic))| {
-                let keep = (optimistic <= threshold) | (pessimistic < threshold);
+                let keep = !(optimistic > threshold) | (pessimistic < threshold);
                 mask | (u32::from(keep) << lane)
             })
     }

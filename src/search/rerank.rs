@@ -84,9 +84,10 @@ impl ExactRerankOutcome {
 /// no later candidate can enter the top `k` within the bounds' confidence.
 /// The evaluated set therefore depends only on bounds and exact rankings,
 /// never on cache state. Chunks of that order batch cache probes and backend
-/// reads: at a chunk's first cache miss, all of its remaining misses are read
-/// in one batch, so stopping never adds a round trip. Each evaluated
-/// candidate is counted in `exact_rerank_candidates`.
+/// reads: at a chunk's first cache miss, all of its remaining misses whose
+/// bounds the current `k`-th ranking does not already exclude are read in one
+/// batch, so stopping never adds a round trip. Each evaluated candidate is
+/// counted in `exact_rerank_candidates`.
 ///
 /// The stage fails closed. A missing `VectorRecord` or any malformed or
 /// noncanonical `VectorRecord` bytes (including trailing filter fields) are
@@ -171,9 +172,10 @@ pub(crate) async fn exact_rerank_validated<T: ReadOps>(
             }
             // Score the chunk in bound order, stopping at the first candidate
             // whose bound exceeds the `k`-th exact ranking so far. At the
-            // chunk's first cache miss, every remaining miss of the chunk is
-            // read in one Record-ID-ordered batch, so the evaluated set never
-            // depends on cache state and stopping never adds a round trip.
+            // chunk's first cache miss, every remaining reachable miss of the
+            // chunk is read in one Record-ID-ordered batch, so the evaluated
+            // set never depends on cache state and stopping never adds a round
+            // trip.
             let mut stopped = false;
             let mut fetched = false;
             let mut uncharged = 0_usize;
@@ -206,9 +208,15 @@ pub(crate) async fn exact_rerank_validated<T: ReadOps>(
                     continue;
                 }
                 if !fetched {
+                    // Candidates the current `k`-th ranking already excludes
+                    // can never be evaluated (it only shrinks), so the batch
+                    // stops at them; every miss reranking can still reach is
+                    // read now, so stopping never adds a round trip.
                     fetched = true;
+                    let reachable = slot
+                        + batch[slot..].partition_point(|c| !beyond_kth(&kth, k, c.optimistic()));
                     miss_indices.clear();
-                    miss_indices.extend((slot..batch.len()).filter(|&i| cached[i].is_none()));
+                    miss_indices.extend((slot..reachable).filter(|&i| cached[i].is_none()));
                     miss_indices.sort_unstable_by(|&left, &right| {
                         batch[left].record_id().cmp(batch[right].record_id())
                     });
@@ -824,6 +832,135 @@ mod tests {
         assert!(needed < super::MIN_RERANK_CHUNK);
         assert_eq!(cold.exact_rerank_candidates(), needed as u32);
         assert_eq!(warm.exact_rerank_candidates(), needed as u32);
+    }
+
+    /// Records `r00..r39` at squared-L2 rankings `i^2` with valid finite
+    /// bounds `i^2 / 8`; for `k = 5` the 5th ranking is `16`, so reranking
+    /// evaluates candidates `0..=11` (`i^2 / 8 <= 16`) in the 32-candidate
+    /// first chunk.
+    fn monotone_records() -> Vec<TestRecord> {
+        (0..40_i32)
+            .map(|i| TestRecord {
+                id: format!("r{i:02}"),
+                vector: [QUERY[0] + i as f32, QUERY[1], QUERY[2]],
+                bucket: 0,
+                tag: None,
+                score: None,
+            })
+            .collect()
+    }
+
+    /// Candidates of [`monotone_records`] in bound order.
+    fn monotone_candidates(records: &[TestRecord]) -> Vec<LeafCandidate> {
+        records
+            .iter()
+            .enumerate()
+            .map(|(i, record)| candidate(record, (i * i) as f64 / 8.0))
+            .collect()
+    }
+
+    /// A chunk interleaving cache hits and misses after the `k`-th ranking
+    /// fills reads, in one batch, only the misses from the first miss up to
+    /// the candidates that ranking already excludes, and evaluates exactly
+    /// what a cold run evaluates.
+    #[tokio::test]
+    async fn interleaved_hits_and_misses_read_only_reachable_misses_once() {
+        let manifest = manifest(Metric::L2);
+        let records = monotone_records();
+        let data = record_data(&manifest, &records);
+        let k = 5;
+        let trees = [tree_id(0)];
+        let kernel = MetricKernel::new(DIMENSION, Metric::L2).expect("valid kernel");
+        let expected = oracle_topk(Metric::L2, &records.iter().collect::<Vec<_>>(), k);
+        let run = async |cache: &PartitionCache, candidates: Vec<LeafCandidate>, k: usize| {
+            let mut txn = ReadLogicalTxn::for_index(mock_txn(data.clone()), &manifest);
+            let outcome = exact_rerank_validated(
+                &mut txn,
+                cache,
+                &trees,
+                exact_query(kernel, &QUERY),
+                candidates,
+                k,
+                &mut CoopBudget::new(),
+                &|| Ok(()),
+            )
+            .await
+            .expect("rerank succeeds");
+            (outcome, txn.into_raw().batch_sizes)
+        };
+
+        let (cold, cold_batches) = run(
+            &PartitionCache::new(1 << 20),
+            monotone_candidates(&records),
+            k,
+        )
+        .await;
+        assert_hits(&cold, &expected);
+        assert_eq!(cold_batches, vec![super::MIN_RERANK_CHUNK]);
+        assert_eq!(cold.exact_rerank_candidates(), 12);
+
+        // Warm `0..=5` and every even candidate after them: the first miss is
+        // candidate 7, after the 5th ranking (16) is known, so only the misses
+        // 7, 9, and 11 are still reachable.
+        let cache = PartitionCache::new(1 << 20);
+        let warmed: Vec<LeafCandidate> = records
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| i <= 5 || i % 2 == 0)
+            .map(|(_, record)| candidate(record, f64::NEG_INFINITY))
+            .collect();
+        let warmed_len = warmed.len();
+        let (prewarm, _) = run(&cache, warmed, 1).await;
+        assert_eq!(prewarm.exact_rerank_candidates(), warmed_len as u32);
+        let (mixed, mixed_batches) = run(&cache, monotone_candidates(&records), k).await;
+        assert_hits(&mixed, &expected);
+        assert_eq!(mixed_batches, vec![3]);
+        assert_eq!(
+            mixed.exact_rerank_candidates(),
+            cold.exact_rerank_candidates()
+        );
+    }
+
+    /// A malformed record that is read with its chunk but lies beyond the
+    /// stop point is never decoded, so it cannot fail the search; the same
+    /// record inside the evaluated prefix is Corruption.
+    #[tokio::test]
+    async fn malformed_record_read_after_the_stop_point_is_not_decoded() {
+        let manifest = manifest(Metric::L2);
+        let records = monotone_records();
+        let expected = oracle_topk(Metric::L2, &records.iter().collect::<Vec<_>>(), 5);
+        let corrupt = |index: usize| {
+            let mut data = record_data(&manifest, &records);
+            data[index].1.push(0);
+            data
+        };
+        let mut txn = ReadLogicalTxn::for_index(mock_txn(corrupt(20)), &manifest);
+        let kernel = MetricKernel::new(DIMENSION, Metric::L2).expect("valid kernel");
+        let outcome = exact_rerank_validated(
+            &mut txn,
+            &PartitionCache::new(0),
+            &[],
+            exact_query(kernel, &QUERY),
+            monotone_candidates(&records),
+            5,
+            &mut CoopBudget::new(),
+            &|| Ok(()),
+        )
+        .await
+        .expect("a corrupt record beyond the stop point is never decoded");
+        assert_hits(&outcome, &expected);
+        assert_eq!(txn.into_raw().batch_sizes, vec![super::MIN_RERANK_CHUNK]);
+
+        let error = rerank(
+            &manifest,
+            mock_txn(corrupt(10)),
+            monotone_candidates(&records),
+            5,
+        )
+        .await
+        .err()
+        .map(|error| error.kind());
+        assert_eq!(error, Some(ErrorKind::Corruption));
     }
 
     /// Chunk-1 sizing (`max(5 * k, MIN_RERANK_CHUNK)` capped by `record_load_batch`)

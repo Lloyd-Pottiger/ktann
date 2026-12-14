@@ -30,7 +30,7 @@ use super::{
 };
 
 const DIMENSION: usize = 2;
-/// Leaf beam for traversal fixtures; equals the runtime default.
+/// Leaf beam for traversal fixtures, independent of the runtime default.
 const LEAF_BEAM: u32 = 192;
 const SEED: [u8; 32] = [9; 32];
 /// The test query: at the L2 origin a stored vector's distance is its squared
