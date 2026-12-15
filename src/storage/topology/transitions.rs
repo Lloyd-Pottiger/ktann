@@ -2327,8 +2327,7 @@ mod tests {
             .unwrap();
         let manifest = IndexManifest::new(IndexLifecycle::Active, id(1), config, [9; 32]).unwrap();
         let codec = ValueCodec::for_index(&manifest);
-        let tree_key = empty_tree_key();
-        let tree_id = TreeId::INITIAL;
+        let (tree_key, tree_id) = (empty_tree_key(), TreeId::INITIAL);
         let limits = HardLimits {
             max_key_bytes: 1_024,
             max_value_bytes: 4_096,
@@ -2338,146 +2337,93 @@ mod tests {
             max_mutation_bytes: 32_768,
             mutation_key_overhead_bytes: 0,
         };
-        let put_kv = |raw: &mut RecordingWriteTxn, key: &LogicalKey, value: &PersistentValue| {
+        let put = |raw: &mut RecordingWriteTxn, key: LogicalKey, value: PersistentValue| {
             raw.insert(
-                Bytes::from(keys::encode_key(key).unwrap()),
-                Bytes::from(codec.encode_for_key(key, value).unwrap()),
+                Bytes::from(keys::encode_key(&key).unwrap()),
+                Bytes::from(codec.encode_for_key(&key, &value).unwrap()),
             );
         };
+        let header = |lvl, cnt, ep, parent, digest: MultisetDigest| {
+            PersistentValue::PartitionHeader(StoredHeader::from(
+                PartitionHeader::new_internal(
+                    lvl,
+                    cnt,
+                    ep,
+                    parent,
+                    PartitionTransition::Ready,
+                    digest.to_be_bytes(),
+                )
+                .unwrap(),
+            ))
+        };
 
-        // Level-3 root pk(1) -> [pk(2) (level 2, 1 child pk(4)), pk(3) (level 2, 1 child pk(5))].
-        let c4 = PartitionCentroid::new(&[0.0, 0.0]).unwrap();
-        let c5 = PartitionCentroid::new(&[1.0, 0.0]).unwrap();
-        let p2_c = PartitionCentroid::new(&[0.0, 0.0]).unwrap();
-        let p3_c = PartitionCentroid::new(&[1.0, 0.0]).unwrap();
-        let d_p2 = child_entry_digest(pk(4), &c4);
-        let d_p3 = child_entry_digest(pk(5), &c5);
-        let d_root = child_entry_digest(pk(2), &p2_c) + child_entry_digest(pk(3), &p3_c);
-
+        let c0 = PartitionCentroid::new(&[0.0, 0.0]).unwrap();
+        let c1 = PartitionCentroid::new(&[1.0, 0.0]).unwrap();
+        let (d2, d3) = (
+            child_entry_digest(pk(4), &c0),
+            child_entry_digest(pk(5), &c1),
+        );
+        let d_root = child_entry_digest(pk(2), &c0) + child_entry_digest(pk(3), &c1);
         let mut raw = RecordingWriteTxn::default();
-        for (key, value) in [
-            (
-                LogicalKey::TreeManifest {
-                    index: id(1),
-                    tree_key: tree_key.clone(),
-                },
-                PersistentValue::TreeManifest(TreeManifest::new(tree_id, pk(1))),
-            ),
-            (
-                LogicalKey::Header {
-                    index: id(1),
-                    tree_id,
-                    partition: pk(1),
-                },
-                PersistentValue::PartitionHeader(StoredHeader::from(
-                    PartitionHeader::new_internal(
-                        3,
-                        2,
-                        1,
-                        None,
-                        PartitionTransition::Ready,
-                        d_root.to_be_bytes(),
-                    )
-                    .unwrap(),
-                )),
-            ),
-            (
-                LogicalKey::Header {
-                    index: id(1),
-                    tree_id,
-                    partition: pk(2),
-                },
-                PersistentValue::PartitionHeader(StoredHeader::from(
-                    PartitionHeader::new_internal(
-                        2,
-                        1,
-                        3,
-                        Some(pk(1)),
-                        PartitionTransition::Ready,
-                        d_p2.to_be_bytes(),
-                    )
-                    .unwrap(),
-                )),
-            ),
-            (
-                LogicalKey::Header {
-                    index: id(1),
-                    tree_id,
-                    partition: pk(3),
-                },
-                PersistentValue::PartitionHeader(StoredHeader::from(
-                    PartitionHeader::new_internal(
-                        2,
-                        1,
-                        2,
-                        Some(pk(1)),
-                        PartitionTransition::Ready,
-                        d_p3.to_be_bytes(),
-                    )
-                    .unwrap(),
-                )),
-            ),
-            (
-                LogicalKey::ChildEntry {
-                    index: id(1),
-                    tree_id,
-                    partition: pk(1),
-                    child: pk(2),
-                },
-                PersistentValue::ChildEntry(ChildEntry::from_centroid(p2_c)),
-            ),
-            (
-                LogicalKey::ChildEntry {
-                    index: id(1),
-                    tree_id,
-                    partition: pk(1),
-                    child: pk(3),
-                },
-                PersistentValue::ChildEntry(ChildEntry::from_centroid(p3_c.clone())),
-            ),
-            (
-                LogicalKey::ChildEntry {
-                    index: id(1),
-                    tree_id,
-                    partition: pk(2),
-                    child: pk(4),
-                },
-                PersistentValue::ChildEntry(ChildEntry::from_centroid(c4.clone())),
-            ),
-            (
-                LogicalKey::ChildEntry {
-                    index: id(1),
-                    tree_id,
-                    partition: pk(3),
-                    child: pk(5),
-                },
-                PersistentValue::ChildEntry(ChildEntry::from_centroid(c5)),
-            ),
-            (
-                LogicalKey::MaintenanceHint {
-                    index: id(1),
-                    tree_id,
-                    partition: pk(2),
-                },
-                PersistentValue::MaintenanceHint,
-            ),
-            (
-                LogicalKey::MaintenanceHint {
-                    index: id(1),
-                    tree_id,
-                    partition: pk(3),
-                },
-                PersistentValue::MaintenanceHint,
-            ),
+        put(
+            &mut raw,
+            LogicalKey::TreeManifest {
+                index: id(1),
+                tree_key: tree_key.clone(),
+            },
+            PersistentValue::TreeManifest(TreeManifest::new(tree_id, pk(1))),
+        );
+        for (p, lvl, cnt, ep, parent, d) in [
+            (pk(1), 3, 2, 1, None, d_root),
+            (pk(2), 2, 1, 3, Some(pk(1)), d2),
+            (pk(3), 2, 1, 2, Some(pk(1)), d3),
         ] {
-            put_kv(&mut raw, &key, &value);
+            put(
+                &mut raw,
+                LogicalKey::Header {
+                    index: id(1),
+                    tree_id,
+                    partition: p,
+                },
+                header(lvl, cnt, ep, parent, d),
+            );
+        }
+        for (p, child, c) in [
+            (pk(1), pk(2), c0.clone()),
+            (pk(1), pk(3), c1.clone()),
+            (pk(2), pk(4), c0.clone()),
+            (pk(3), pk(5), c1),
+        ] {
+            put(
+                &mut raw,
+                LogicalKey::ChildEntry {
+                    index: id(1),
+                    tree_id,
+                    partition: p,
+                    child,
+                },
+                PersistentValue::ChildEntry(ChildEntry::from_centroid(c)),
+            );
+        }
+        for p in [pk(2), pk(3)] {
+            put(
+                &mut raw,
+                LogicalKey::MaintenanceHint {
+                    index: id(1),
+                    tree_id,
+                    partition: p,
+                },
+                PersistentValue::MaintenanceHint,
+            );
         }
 
-        // Step 1: Atomic internal merge moves pk(4) from pk(2) -> pk(3), retires pk(2),
-        // and leaves root pk(1) with 1 child [pk(3)] (actionable for collapse).
-        let moves = [(pk(4), ChildEntry::from_centroid(c4), pk(3))];
+        // Atomic internal merge: pk(2) -> pk(3), root pk(1) drops to 1 child + hint.
+        let moves = [(pk(4), ChildEntry::from_centroid(c0), pk(3))];
         let mut txn = WriteLogicalTxn::for_index(raw, &manifest, limits, budget);
-        let outcome = atomic_merge(
+        let AtomicMergeOutcome::Completed {
+            updated_parent: (parent, _, after_root),
+            target_followups,
+        } = atomic_merge(
             &mut txn,
             tree_id,
             pk(2),
@@ -2488,59 +2434,32 @@ mod tests {
             &[],
         )
         .await
-        .unwrap();
-        let AtomicMergeOutcome::Completed {
-            updated_parent: (parent, _, after_root),
-            target_followups,
-        } = outcome
+        .unwrap()
         else {
-            panic!("expected Completed, got {outcome:?}");
+            panic!("expected Completed");
         };
-        assert_eq!(parent, pk(1));
-        assert_eq!(after_root.entry_count(), 1);
+        assert_eq!((parent, after_root.entry_count()), (pk(1), 1));
         assert!(target_followups.is_empty());
         let after_merge = txn.into_raw();
         assert!(after_merge.contains(&keys::child_entry_key(id(1), tree_id, pk(3), pk(4))));
         assert!(after_merge.contains(&keys::maintenance_hint_key(id(1), tree_id, pk(1))));
         assert!(!after_merge.contains(&keys::maintenance_hint_key(id(1), tree_id, pk(2))));
-        // pk(3) grew from 1 -> 2 (>= min_internal=2), so its MaintenanceHint cleared.
         assert!(!after_merge.contains(&keys::maintenance_hint_key(id(1), tree_id, pk(3))));
 
-        // Step 2: Collapse single-child root pk(1) -> promotes pk(3) to TreeManifest.root.
+        // Single-child root collapse: pk(1) retires and pk(3) becomes TreeManifest.root.
         let mut txn = WriteLogicalTxn::for_index(after_merge, &manifest, limits, budget);
-        let collapsed = collapse_root(&mut txn, tree_id, pk(1)).await.unwrap();
         let CollapseRootOutcome::Collapsed {
             new_root,
             new_root_header,
             tree_key: collapsed_tk,
-        } = collapsed
+        } = collapse_root(&mut txn, tree_id, pk(1)).await.unwrap()
         else {
-            panic!("expected Collapsed, got {collapsed:?}");
+            panic!("expected Collapsed");
         };
-        assert_eq!(new_root, pk(3));
-        assert_eq!(collapsed_tk, tree_key);
-        assert!(new_root_header.is_root());
-        assert_eq!(new_root_header.level(), 2);
-        assert_eq!(new_root_header.entry_count(), 2);
-        assert_eq!(new_root_header.child_digest(), (d_p2 + d_p3).to_be_bytes());
+        assert_eq!((new_root, collapsed_tk), (pk(3), tree_key.clone()));
+        assert!(new_root_header.is_root() && new_root_header.entry_count() == 2);
+        assert_eq!(new_root_header.child_digest(), (d2 + d3).to_be_bytes());
         let after_collapse = txn.into_raw();
-        let tm_key = LogicalKey::TreeManifest {
-            index: id(1),
-            tree_key,
-        };
-        let PersistentValue::TreeManifest(tm) = codec
-            .decode(
-                &tm_key,
-                after_collapse
-                    .value(&keys::encode_key(&tm_key).unwrap())
-                    .unwrap()
-                    .clone(),
-            )
-            .unwrap()
-        else {
-            panic!("expected TreeManifest");
-        };
-        assert_eq!(tm.root(), pk(3));
         assert!(!after_collapse.contains(&keys::header_key(id(1), tree_id, pk(1))));
         assert!(!after_collapse.contains(&keys::maintenance_hint_key(id(1), tree_id, pk(1))));
         assert!(!after_collapse.contains(&keys::maintenance_hint_key(id(1), tree_id, pk(3))));

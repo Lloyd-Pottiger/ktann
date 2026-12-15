@@ -307,31 +307,6 @@ fn validate_partition_entries(minimum: u32, maximum: u32) -> Result<()> {
     Ok(())
 }
 
-/// Conservative affected-data bytes for one point mutation under `overhead`.
-const fn merge_point_affected_bytes(key_len: usize, value_len: usize) -> Option<usize> {
-    let Some(phys_key) = key_len.checked_add(MERGE_MAX_KEY_OVERHEAD_BYTES) else {
-        return None;
-    };
-    let Some(tripled) = phys_key.checked_mul(3) else {
-        return None;
-    };
-    let Some(with_value) = tripled.checked_add(value_len) else {
-        return None;
-    };
-    with_value.checked_add(64)
-}
-
-/// Conservative affected-data bytes for one protected read key under `overhead`.
-const fn merge_read_affected_bytes(key_len: usize) -> Option<usize> {
-    let Some(phys_key) = key_len.checked_add(MERGE_MAX_KEY_OVERHEAD_BYTES) else {
-        return None;
-    };
-    let Some(doubled) = phys_key.checked_mul(2) else {
-        return None;
-    };
-    doubled.checked_add(64)
-}
-
 /// Validates that a worst-case 1-transaction atomic leaf merge of
 /// `min_leaf - 1` entries fits inside the `2 MiB` physical, `8 MiB` affected,
 /// and `10,000`-mutation ceilings regardless of target dispersion.
@@ -340,117 +315,87 @@ fn validate_leaf_merge_budget(
     worst_case_leaf_field_bytes: usize,
     min_leaf: u32,
 ) -> Result<()> {
-    let entries =
-        usize::try_from(min_leaf.saturating_sub(1)).map_err(|_| Error::invalid_argument())?;
-    if entries == 0 {
-        return Ok(());
-    }
     let bits = if dimension <= 256 { 2 } else { 1 };
-    let rabitq_bytes = 20_usize
-        .checked_add(
-            dimension
-                .div_ceil(64)
-                .checked_mul(8 * bits)
-                .ok_or_else(Error::invalid_argument)?,
-        )
+    let rabitq_bytes = dimension
+        .div_ceil(64)
+        .checked_mul(8 * bits)
+        .and_then(|n| n.checked_add(20))
         .ok_or_else(Error::invalid_argument)?;
-    // LeafEntry value: 1B tag + non-Tree-Key fields + RaBitQ code.
     let leaf_val_len = 1_usize
         .checked_add(worst_case_leaf_field_bytes)
         .and_then(|n| n.checked_add(rabitq_bytes))
         .ok_or_else(Error::invalid_argument)?;
-    // Logical key upper bounds (fixed 8B TreeId; Record ID <= MAX_RECORD_ID_BYTES).
-    let leaf_key_len = 27 + MAX_RECORD_ID_BYTES;
-    let location_key_len = 13 + 2 * MAX_RECORD_ID_BYTES;
-    let location_val_len = 17;
-    let counter_key_len = 26;
-    let counter_val_len = 17;
-    let hint_key_len = 28;
-    let header_key_len = 27;
-
-    // Worst case: every moved entry lands in a distinct target leaf (4 mutations/entry).
-    let per_entry_phys = (leaf_key_len + MERGE_MAX_KEY_OVERHEAD_BYTES + leaf_val_len)
-        .checked_add(location_key_len + MERGE_MAX_KEY_OVERHEAD_BYTES + location_val_len)
-        .and_then(|n| {
-            n.checked_add(counter_key_len + MERGE_MAX_KEY_OVERHEAD_BYTES + counter_val_len)
-        })
-        .and_then(|n| n.checked_add(hint_key_len + MERGE_MAX_KEY_OVERHEAD_BYTES))
-        .ok_or_else(Error::invalid_argument)?;
-    let per_entry_affected = merge_point_affected_bytes(leaf_key_len, leaf_val_len)
-        .and_then(|a| {
-            a.checked_add(merge_point_affected_bytes(
-                location_key_len,
-                location_val_len,
-            )?)
-        })
-        .and_then(|a| {
-            a.checked_add(merge_point_affected_bytes(
-                counter_key_len,
-                counter_val_len,
-            )?)
-        })
-        .and_then(|a| a.checked_add(merge_point_affected_bytes(hint_key_len, 0)?))
-        .and_then(|a| a.checked_add(merge_read_affected_bytes(header_key_len)?))
-        .ok_or_else(Error::invalid_argument)?;
-
-    check_merge_totals(entries, 4, per_entry_phys, per_entry_affected)
+    // Worst case: every entry lands in a distinct target leaf (LeafEntry +
+    // RecordLocation + LeafCounter add + MaintenanceHint; target Header read).
+    check_merge_budget(
+        min_leaf,
+        &[
+            (27 + MAX_RECORD_ID_BYTES, leaf_val_len),
+            (13 + 2 * MAX_RECORD_ID_BYTES, 17),
+            (26, 17),
+            (28, 0),
+        ],
+        27,
+    )
 }
 
 /// Validates that a worst-case 1-transaction atomic internal merge of
 /// `min_internal - 1` children fits inside the `2 MiB` physical, `8 MiB`
 /// affected, and `10,000`-mutation ceilings regardless of target dispersion.
 fn validate_internal_merge_budget(dimension: usize, min_internal: u32) -> Result<()> {
-    let entries =
-        usize::try_from(min_internal.saturating_sub(1)).map_err(|_| Error::invalid_argument())?;
-    if entries == 0 {
-        return Ok(());
-    }
-    // ChildEntry: 35B key + (1B tag + 8B scale/norm + dimension + 8B dispersion).
-    let child_key_len = 35;
     let child_val_len = 17_usize
         .checked_add(dimension)
         .ok_or_else(Error::invalid_argument)?;
-    let header_key_len = 27;
-    let header_val_len = 58;
-    let delta_key_len = 35;
-    let delta_val_len = 9 + 8;
-    let hint_key_len = 28;
-
-    // Worst case: every moved child lands in a distinct target internal
-    // partition (ChildEntry put + target Header + ChildDelta put/expire + Hint = 5 mutations/child).
-    let per_child_phys = (child_key_len + MERGE_MAX_KEY_OVERHEAD_BYTES + child_val_len)
-        .checked_add(header_key_len + MERGE_MAX_KEY_OVERHEAD_BYTES + header_val_len)
-        .and_then(|n| n.checked_add(delta_key_len + MERGE_MAX_KEY_OVERHEAD_BYTES + delta_val_len))
-        .and_then(|n| n.checked_add(delta_key_len + MERGE_MAX_KEY_OVERHEAD_BYTES))
-        .and_then(|n| n.checked_add(hint_key_len + MERGE_MAX_KEY_OVERHEAD_BYTES))
-        .ok_or_else(Error::invalid_argument)?;
-    let per_child_affected = merge_point_affected_bytes(child_key_len, child_val_len)
-        .and_then(|a| a.checked_add(merge_point_affected_bytes(header_key_len, header_val_len)?))
-        .and_then(|a| a.checked_add(merge_point_affected_bytes(delta_key_len, delta_val_len)?))
-        .and_then(|a| a.checked_add(merge_point_affected_bytes(delta_key_len, 0)?))
-        .and_then(|a| a.checked_add(merge_point_affected_bytes(hint_key_len, 0)?))
-        .and_then(|a| a.checked_add(merge_read_affected_bytes(header_key_len)?))
-        .ok_or_else(Error::invalid_argument)?;
-
-    check_merge_totals(entries, 5, per_child_phys, per_child_affected)
+    // Worst case: every child lands in a distinct target internal (ChildEntry +
+    // target Header + ChildDelta put/expire + MaintenanceHint; Header read).
+    check_merge_budget(
+        min_internal,
+        &[(35, child_val_len), (27, 58), (35, 17), (35, 0), (28, 0)],
+        27,
+    )
 }
 
-fn check_merge_totals(
-    entries: usize,
-    mutations_per_entry: usize,
-    per_entry_phys: usize,
-    per_entry_affected: usize,
+fn check_merge_budget(
+    min_entries: u32,
+    per_entry_writes: &[(usize, usize)],
+    protected_read_key_len: usize,
 ) -> Result<()> {
+    let entries =
+        usize::try_from(min_entries.saturating_sub(1)).map_err(|_| Error::invalid_argument())?;
+    if entries == 0 {
+        return Ok(());
+    }
+    let mut per_phys = 0_usize;
+    let mut per_affected = protected_read_key_len
+        .checked_add(MERGE_MAX_KEY_OVERHEAD_BYTES)
+        .and_then(|k| k.checked_mul(2))
+        .and_then(|n| n.checked_add(64))
+        .ok_or_else(Error::invalid_argument)?;
+    for &(key_len, val_len) in per_entry_writes {
+        let phys_key = key_len
+            .checked_add(MERGE_MAX_KEY_OVERHEAD_BYTES)
+            .ok_or_else(Error::invalid_argument)?;
+        per_phys = per_phys
+            .checked_add(phys_key)
+            .and_then(|n| n.checked_add(val_len))
+            .ok_or_else(Error::invalid_argument)?;
+        per_affected = phys_key
+            .checked_mul(3)
+            .and_then(|n| n.checked_add(val_len))
+            .and_then(|n| n.checked_add(64))
+            .and_then(|n| per_affected.checked_add(n))
+            .ok_or_else(Error::invalid_argument)?;
+    }
     let total_mutations = entries
-        .checked_mul(mutations_per_entry)
+        .checked_mul(per_entry_writes.len())
         .and_then(|n| n.checked_add(MERGE_FIXED_MUTATIONS))
         .ok_or_else(Error::invalid_argument)?;
     let total_phys = entries
-        .checked_mul(per_entry_phys)
+        .checked_mul(per_phys)
         .and_then(|n| n.checked_add(MERGE_FIXED_PHYSICAL_BYTES))
         .ok_or_else(Error::invalid_argument)?;
     let total_affected = entries
-        .checked_mul(per_entry_affected)
+        .checked_mul(per_affected)
         .and_then(|n| n.checked_add(MERGE_FIXED_AFFECTED_BYTES))
         .ok_or_else(Error::invalid_argument)?;
     if total_mutations > MERGE_TXN_MAX_MUTATIONS

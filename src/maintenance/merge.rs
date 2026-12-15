@@ -10,7 +10,7 @@
 //!   onto that child (`TreeManifest.root = child`, retiring the old root),
 //!   preventing permanent single-child stalls on shrinking trees.
 //! - Under concurrent churn (`EpochChanged` on hot underfull leaves or exhausted
-//!   target/parent retries), the driver returns [`StepStatus::Contended`] so the
+//!   target/parent retries), the driver returns `StepStatus::Contended` so the
 //!   Runtime applies a per-partition exponential cooldown instead of spinning
 //!   workers or triggering index-wide error backoff. On retry of a contended
 //!   internal merge, child routing collapses onto a single nearest `Ready` peer
@@ -46,6 +46,9 @@ const INTERNAL_MERGE_SCAN_LIMITS: ScanLimits = ScanLimits {
     byte_limit: 1_048_576,
 };
 
+/// The status of a step that completed an atomic merge or root collapse.
+const MERGED: StepStatus = StepStatus::TopologyCompleted { split: None };
+
 /// What one [`advance`] pass did.
 #[cfg(feature = "test-support")]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -60,9 +63,6 @@ pub enum Advance {
     /// The atomic merge or single-child root collapse committed.
     Completed,
 }
-
-/// The status of a step that completed an atomic merge or root collapse.
-const MERGED: StepStatus = StepStatus::TopologyCompleted { split: None };
 
 /// Performs one bounded merge or single-child root collapse step for
 /// `partition` through the same driver as the Fixup dispatcher.
@@ -119,11 +119,7 @@ pub(crate) async fn advance_observed<'b, B: Backend>(
     if header.entry_count() >= manifest.config().min_partition_entries(header.level()) {
         return Ok(StepOutcome::status(StepStatus::Idle));
     }
-    if header.level() == 1 {
-        merge_leaf_step(backend, manifest, tree_id, partition, ctx, authority).await
-    } else {
-        merge_internal_step(backend, manifest, tree_id, partition, ctx, authority).await
-    }
+    merge_partition_step(backend, manifest, tree_id, partition, ctx, authority).await
 }
 
 /// Collapses a single-child internal (`level > 1`) root onto its sole `Ready`
@@ -187,9 +183,14 @@ async fn collapse_root_step<B: Backend>(
     }
 }
 
-/// Plans and executes a 1-transaction atomic merge for an undersized non-root
-/// `Ready` leaf (`level == 1`).
-async fn merge_leaf_step<'b, B: Backend>(
+/// Unified 1-transaction atomic merge driver for both leaves (`level == 1`)
+/// and internal partitions (`level > 1`).
+///
+/// Leaves re-plan at most [`MAX_LEAF_EPOCH_RETRIES`] times on `EpochChanged`
+/// before returning `StepStatus::Contended` for per-partition cooldown.
+/// Contended internal retries collapse child routing onto the single nearest
+/// `Ready` peer of the source's mean centroid to narrow target `Header` locks.
+async fn merge_partition_step<'b, B: Backend>(
     backend: &'b B,
     manifest: &IndexManifest,
     tree_id: TreeId,
@@ -197,7 +198,7 @@ async fn merge_leaf_step<'b, B: Backend>(
     ctx: StepContext<'_, B>,
     observed: reads::PartitionRead<'_, B::ReadTxn<'b>>,
 ) -> StepResult {
-    let mut plan = match plan_leaf_merge(manifest, tree_id, source, ctx, observed).await? {
+    let mut plan = match plan_merge(manifest, tree_id, source, ctx, observed, false).await? {
         PlanOutcome::Ready(plan) => plan,
         PlanOutcome::Idle => return Ok(StepOutcome::status(StepStatus::Idle)),
         PlanOutcome::Stalled => return Ok(StepOutcome::status(StepStatus::Stalled)),
@@ -209,25 +210,43 @@ async fn merge_leaf_step<'b, B: Backend>(
     let dim = manifest.config().dimension();
 
     loop {
-        let moves: Vec<topology::RawLeafDrainEntry<'_>> = plan
-            .entries
-            .iter()
-            .zip(&plan.targets)
-            .zip(plan.flat_routings.chunks_exact(dim))
-            .map(
-                |(((record_id, raw_leaf_entry), &target), routing)| topology::RawLeafDrainEntry {
-                    record_id: record_id.clone(),
-                    raw_leaf_entry: raw_leaf_entry.clone(),
-                    target,
-                    routing,
-                },
-            )
-            .collect();
-        let atomic_plan = topology::AtomicMergePlan::Leaf {
-            snapshot_epoch: plan.header.cache_epoch(),
-            moves: &moves,
+        let leaf_moves: Vec<topology::RawLeafDrainEntry<'_>> = match &plan {
+            MergePlan::Leaf {
+                entries,
+                flat_routings,
+                targets,
+                ..
+            } => entries
+                .iter()
+                .zip(targets)
+                .zip(flat_routings.chunks_exact(dim))
+                .map(|(((record_id, raw_leaf_entry), &target), routing)| {
+                    topology::RawLeafDrainEntry {
+                        record_id: record_id.clone(),
+                        raw_leaf_entry: raw_leaf_entry.clone(),
+                        target,
+                        routing,
+                    }
+                })
+                .collect(),
+            MergePlan::Internal { .. } => Vec::new(),
         };
-        let source_header = plan.header;
+        let (atomic_plan, leaf_header) = match &plan {
+            MergePlan::Leaf { header, .. } => (
+                topology::AtomicMergePlan::Leaf {
+                    snapshot_epoch: header.cache_epoch(),
+                    moves: &leaf_moves,
+                },
+                Some(*header),
+            ),
+            MergePlan::Internal { header, moves } => (
+                topology::AtomicMergePlan::Internal {
+                    snapshot_epoch: header.cache_epoch(),
+                    moves,
+                },
+                None,
+            ),
+        };
         let attempt = writes::run_write_attempt(
             backend,
             &mut control,
@@ -235,16 +254,21 @@ async fn merge_leaf_step<'b, B: Backend>(
             Operation::MergeFixup,
             |txn| {
                 writes::boxed_step(async move {
-                    let parent_candidates = routing::stale_leaf_parent_candidates(
-                        txn,
-                        manifest,
-                        tree_id,
-                        source,
-                        source_header,
-                        ctx.cache(),
-                        ctx.cancel(),
-                    )
-                    .await?;
+                    let parent_candidates = match leaf_header {
+                        Some(header) => {
+                            routing::stale_leaf_parent_candidates(
+                                txn,
+                                manifest,
+                                tree_id,
+                                source,
+                                header,
+                                ctx.cache(),
+                                ctx.cancel(),
+                            )
+                            .await?
+                        }
+                        None => Vec::new(),
+                    };
                     let outcome = topology::atomic_merge(
                         txn,
                         tree_id,
@@ -269,6 +293,7 @@ async fn merge_leaf_step<'b, B: Backend>(
         )
         .await?;
 
+        let is_leaf = matches!(plan, MergePlan::Leaf { .. });
         match attempt {
             writes::AttemptOutcome::Done(topology::AtomicMergeOutcome::Completed {
                 updated_parent,
@@ -285,26 +310,32 @@ async fn merge_leaf_step<'b, B: Backend>(
             writes::AttemptOutcome::Done(topology::AtomicMergeOutcome::NoReadyTarget) => {
                 return Ok(StepOutcome::status(StepStatus::Stalled));
             }
-            writes::AttemptOutcome::Done(topology::AtomicMergeOutcome::EpochChanged) => {
-                if epoch_retries >= MAX_LEAF_EPOCH_RETRIES {
+            writes::AttemptOutcome::Done(topology::AtomicMergeOutcome::EpochChanged) if is_leaf => {
+                if epoch_retries >= MAX_LEAF_EPOCH_RETRIES
+                    || !wait_or_contended(ctx, &mut failures).await?
+                {
                     return Ok(StepOutcome::status(StepStatus::Contended));
                 }
                 epoch_retries += 1;
-                if !wait_or_contended(ctx, &mut failures).await? {
-                    return Ok(StepOutcome::status(StepStatus::Contended));
-                }
                 let Some(fresh) =
                     reads::open_authority_read(backend, manifest, tree_id, source).await?
                 else {
                     return Ok(StepOutcome::status(StepStatus::Idle));
                 };
-                match plan_leaf_merge(manifest, tree_id, source, ctx, fresh).await? {
+                match plan_merge(manifest, tree_id, source, ctx, fresh, false).await? {
                     PlanOutcome::Ready(next) => plan = next,
                     PlanOutcome::Idle => return Ok(StepOutcome::status(StepStatus::Idle)),
                     PlanOutcome::Stalled => return Ok(StepOutcome::status(StepStatus::Stalled)),
                 }
             }
-            writes::AttemptOutcome::Done(topology::AtomicMergeOutcome::TargetChanged) => {
+            writes::AttemptOutcome::Retry if is_leaf => {
+                if !wait_or_contended(ctx, &mut failures).await? {
+                    return Ok(StepOutcome::status(StepStatus::Contended));
+                }
+            }
+            writes::AttemptOutcome::Done(topology::AtomicMergeOutcome::TargetChanged)
+                if is_leaf =>
+            {
                 if !wait_or_contended(ctx, &mut failures).await? {
                     return Ok(StepOutcome::status(StepStatus::Contended));
                 }
@@ -316,121 +347,36 @@ async fn merge_leaf_step<'b, B: Backend>(
                 if !is_merge_eligible(manifest, fresh.header) {
                     return Ok(StepOutcome::status(StepStatus::Idle));
                 }
-                if fresh.header.cache_epoch() == plan.header.cache_epoch() {
-                    if plan.entries.is_empty() {
+                if let MergePlan::Leaf {
+                    header,
+                    entries,
+                    flat_routings,
+                    targets,
+                } = &mut plan
+                    && fresh.header.cache_epoch() == header.cache_epoch()
+                {
+                    if entries.is_empty() {
                         continue;
                     }
-                    let slices: Vec<&[f32]> = plan.flat_routings.chunks_exact(dim).collect();
-                    let Some(selected) = routing::select_merge_targets(
-                        &mut fresh.txn,
-                        manifest,
-                        manifest.vector_kernel()?,
-                        tree_id,
-                        None,
-                        1,
-                        source,
-                        &slices,
-                        TargetUse::Merge,
-                        ctx.cache(),
-                        ctx.cancel(),
-                    )
-                    .await?
+                    let slices: Vec<&[f32]> = flat_routings.chunks_exact(dim).collect();
+                    let Some(next) =
+                        select_targets(&mut fresh.txn, manifest, tree_id, 1, source, &slices, ctx)
+                            .await?
                     else {
                         return Ok(StepOutcome::status(StepStatus::Stalled));
                     };
-                    plan.targets = selected.into_iter().map(|t| t.partition).collect();
-                } else {
-                    if epoch_retries >= MAX_LEAF_EPOCH_RETRIES {
-                        return Ok(StepOutcome::status(StepStatus::Contended));
-                    }
-                    epoch_retries += 1;
-                    match plan_leaf_merge(manifest, tree_id, source, ctx, fresh).await? {
-                        PlanOutcome::Ready(next) => plan = next,
-                        PlanOutcome::Idle => return Ok(StepOutcome::status(StepStatus::Idle)),
-                        PlanOutcome::Stalled => {
-                            return Ok(StepOutcome::status(StepStatus::Stalled));
-                        }
-                    }
+                    *targets = next;
+                    continue;
                 }
-            }
-            writes::AttemptOutcome::Retry => {
-                if !wait_or_contended(ctx, &mut failures).await? {
+                if epoch_retries >= MAX_LEAF_EPOCH_RETRIES {
                     return Ok(StepOutcome::status(StepStatus::Contended));
                 }
-            }
-        }
-    }
-}
-
-/// Plans and executes a 1-transaction atomic merge for an undersized non-root
-/// `Ready` internal partition (`level > 1`).
-///
-/// Attempt 0 routes each child independently to its nearest `Ready` peer. On
-/// any conflict or target change, subsequent attempts collapse routing onto the
-/// single nearest `Ready` peer of the source's mean centroid to narrow target
-/// `Header` locks to one partition.
-async fn merge_internal_step<'b, B: Backend>(
-    backend: &'b B,
-    manifest: &IndexManifest,
-    tree_id: TreeId,
-    source: PartitionKey,
-    ctx: StepContext<'_, B>,
-    observed: reads::PartitionRead<'_, B::ReadTxn<'b>>,
-) -> StepResult {
-    let mut plan =
-        match plan_internal_merge(manifest, tree_id, source, ctx, observed, false).await? {
-            PlanOutcome::Ready(plan) => plan,
-            PlanOutcome::Idle => return Ok(StepOutcome::status(StepStatus::Idle)),
-            PlanOutcome::Stalled => return Ok(StepOutcome::status(StepStatus::Stalled)),
-        };
-
-    let mut failures = 0_u32;
-    let mut control = writes::WriteControl::Background(ctx.cancel());
-    loop {
-        let atomic_plan = topology::AtomicMergePlan::Internal {
-            snapshot_epoch: plan.header.cache_epoch(),
-            moves: &plan.moves,
-        };
-        let attempt = writes::run_write_attempt(
-            backend,
-            &mut control,
-            manifest,
-            Operation::MergeFixup,
-            |txn| {
-                writes::boxed_step(async move {
-                    let outcome =
-                        topology::atomic_merge(txn, tree_id, source, atomic_plan, &[]).await?;
-                    Ok(match outcome {
-                        topology::AtomicMergeOutcome::Completed { .. } => {
-                            writes::StepControl::Commit(outcome)
-                        }
-                        topology::AtomicMergeOutcome::NotEligible
-                        | topology::AtomicMergeOutcome::EpochChanged
-                        | topology::AtomicMergeOutcome::TargetChanged
-                        | topology::AtomicMergeOutcome::NoReadyTarget => {
-                            writes::StepControl::Noop(outcome)
-                        }
-                    })
-                })
-            },
-        )
-        .await?;
-
-        match attempt {
-            writes::AttemptOutcome::Done(topology::AtomicMergeOutcome::Completed {
-                updated_parent,
-                target_followups,
-            }) => {
-                return Ok(StepOutcome {
-                    status: MERGED,
-                    followups: merge_followups(manifest, updated_parent, target_followups),
-                });
-            }
-            writes::AttemptOutcome::Done(topology::AtomicMergeOutcome::NotEligible) => {
-                return Ok(StepOutcome::status(StepStatus::Idle));
-            }
-            writes::AttemptOutcome::Done(topology::AtomicMergeOutcome::NoReadyTarget) => {
-                return Ok(StepOutcome::status(StepStatus::Stalled));
+                epoch_retries += 1;
+                match plan_merge(manifest, tree_id, source, ctx, fresh, false).await? {
+                    PlanOutcome::Ready(next) => plan = next,
+                    PlanOutcome::Idle => return Ok(StepOutcome::status(StepStatus::Idle)),
+                    PlanOutcome::Stalled => return Ok(StepOutcome::status(StepStatus::Stalled)),
+                }
             }
             writes::AttemptOutcome::Done(
                 topology::AtomicMergeOutcome::EpochChanged
@@ -447,7 +393,7 @@ async fn merge_internal_step<'b, B: Backend>(
                 };
                 // Collapse to one nearest Ready peer on retry so concurrent
                 // leaf splits under multiple targets cannot starve the merge.
-                match plan_internal_merge(manifest, tree_id, source, ctx, fresh, true).await? {
+                match plan_merge(manifest, tree_id, source, ctx, fresh, true).await? {
                     PlanOutcome::Ready(next) => plan = next,
                     PlanOutcome::Idle => return Ok(StepOutcome::status(StepStatus::Idle)),
                     PlanOutcome::Stalled => return Ok(StepOutcome::status(StepStatus::Stalled)),
@@ -463,16 +409,17 @@ enum PlanOutcome<T> {
     Stalled,
 }
 
-struct LeafMergePlan {
-    header: PartitionHeader,
-    entries: Vec<(Bytes, Bytes)>,
-    flat_routings: Vec<f32>,
-    targets: Vec<PartitionKey>,
-}
-
-struct InternalMergePlan {
-    header: PartitionHeader,
-    moves: Vec<(PartitionKey, ChildEntry, PartitionKey)>,
+enum MergePlan {
+    Leaf {
+        header: PartitionHeader,
+        entries: Vec<(Bytes, Bytes)>,
+        flat_routings: Vec<f32>,
+        targets: Vec<PartitionKey>,
+    },
+    Internal {
+        header: PartitionHeader,
+        moves: Vec<(PartitionKey, ChildEntry, PartitionKey)>,
+    },
 }
 
 fn is_merge_eligible(manifest: &IndexManifest, header: PartitionHeader) -> bool {
@@ -481,126 +428,116 @@ fn is_merge_eligible(manifest: &IndexManifest, header: PartitionHeader) -> bool 
         && header.entry_count() < manifest.config().min_partition_entries(header.level())
 }
 
-async fn plan_leaf_merge<B: Backend>(
+async fn select_targets<B: Backend>(
+    txn: &mut ReadLogicalTxn<'_, B::ReadTxn<'_>>,
     manifest: &IndexManifest,
     tree_id: TreeId,
+    level: u32,
     source: PartitionKey,
+    vectors: &[&[f32]],
     ctx: StepContext<'_, B>,
-    observed: reads::PartitionRead<'_, B::ReadTxn<'_>>,
-) -> Result<PlanOutcome<LeafMergePlan>> {
-    let reads::PartitionRead {
-        mut txn,
-        header: source_header,
-    } = observed;
-    if !is_merge_eligible(manifest, source_header) || source_header.level() != 1 {
-        return Ok(PlanOutcome::Idle);
-    }
-    let dim = manifest.config().dimension();
-    let (mut entries, mut flat_routings, mut targets) = (Vec::new(), Vec::new(), Vec::new());
-    if source_header.entry_count() > 0 {
-        (entries, flat_routings) = training::load_leaf_source(
-            &mut txn,
-            manifest,
-            tree_id,
-            source,
-            source_header,
-            ctx.cancel(),
-        )
-        .await?;
-        let slices: Vec<&[f32]> = flat_routings.chunks_exact(dim).collect();
-        let Some(selected) = routing::select_merge_targets(
-            &mut txn,
-            manifest,
-            manifest.vector_kernel()?,
-            tree_id,
-            None,
-            1,
-            source,
-            &slices,
-            TargetUse::Merge,
-            ctx.cache(),
-            ctx.cancel(),
-        )
-        .await?
-        else {
-            return Ok(PlanOutcome::Stalled);
-        };
-        targets = selected.into_iter().map(|t| t.partition).collect();
-    }
-    drop(txn);
-    Ok(PlanOutcome::Ready(LeafMergePlan {
-        header: source_header,
-        entries,
-        flat_routings,
-        targets,
-    }))
+) -> Result<Option<Vec<PartitionKey>>> {
+    let selected = routing::select_merge_targets(
+        txn,
+        manifest,
+        manifest.vector_kernel()?,
+        tree_id,
+        None,
+        level,
+        source,
+        vectors,
+        TargetUse::Merge,
+        ctx.cache(),
+        ctx.cancel(),
+    )
+    .await?;
+    Ok(selected.map(|targets| targets.into_iter().map(|t| t.partition).collect()))
 }
 
-async fn plan_internal_merge<B: Backend>(
+async fn plan_merge<B: Backend>(
     manifest: &IndexManifest,
     tree_id: TreeId,
     source: PartitionKey,
     ctx: StepContext<'_, B>,
     observed: reads::PartitionRead<'_, B::ReadTxn<'_>>,
     single_target: bool,
-) -> Result<PlanOutcome<InternalMergePlan>> {
+) -> Result<PlanOutcome<MergePlan>> {
     let reads::PartitionRead {
         mut txn,
         header: source_header,
     } = observed;
-    if !is_merge_eligible(manifest, source_header) || source_header.level() <= 1 {
+    if !is_merge_eligible(manifest, source_header) {
         return Ok(PlanOutcome::Idle);
     }
+    let dim = manifest.config().dimension();
+    if source_header.level() == 1 {
+        let (mut entries, mut flat_routings, mut targets) = (Vec::new(), Vec::new(), Vec::new());
+        if source_header.entry_count() > 0 {
+            (entries, flat_routings) = training::load_leaf_source(
+                &mut txn,
+                manifest,
+                tree_id,
+                source,
+                source_header,
+                ctx.cancel(),
+            )
+            .await?;
+            let slices: Vec<&[f32]> = flat_routings.chunks_exact(dim).collect();
+            let Some(selected) =
+                select_targets(&mut txn, manifest, tree_id, 1, source, &slices, ctx).await?
+            else {
+                return Ok(PlanOutcome::Stalled);
+            };
+            targets = selected;
+        }
+        return Ok(PlanOutcome::Ready(MergePlan::Leaf {
+            header: source_header,
+            entries,
+            flat_routings,
+            targets,
+        }));
+    }
+
     let mut moves = Vec::new();
     if source_header.entry_count() > 0 {
         let (children, flat_centroids) =
             load_internal_source(&mut txn, manifest, tree_id, source, source_header).await?;
-        let dim = manifest.config().dimension();
-        let kernel = manifest.vector_kernel()?;
-        let targets: Vec<PartitionKey> = if single_target && children.len() > 1 {
+        let targets = if single_target && children.len() > 1 {
             let mut sums = vec![0.0_f64; dim];
             for centroid in flat_centroids.chunks_exact(dim) {
                 add_to_centroid_sum(&mut sums, centroid);
             }
             let mean = finish_centroid_mean_raw(&sums, children.len())?;
-            let Some(selected) = routing::select_merge_targets(
+            let Some(selected) = select_targets(
                 &mut txn,
                 manifest,
-                kernel,
                 tree_id,
-                None,
                 source_header.level(),
                 source,
                 &[mean.as_ref()],
-                TargetUse::Merge,
-                ctx.cache(),
-                ctx.cancel(),
+                ctx,
             )
             .await?
             else {
                 return Ok(PlanOutcome::Stalled);
             };
-            vec![selected[0].partition; children.len()]
+            vec![selected[0]; children.len()]
         } else {
             let slices: Vec<&[f32]> = flat_centroids.chunks_exact(dim).collect();
-            let Some(selected) = routing::select_merge_targets(
+            let Some(selected) = select_targets(
                 &mut txn,
                 manifest,
-                kernel,
                 tree_id,
-                None,
                 source_header.level(),
                 source,
                 &slices,
-                TargetUse::Merge,
-                ctx.cache(),
-                ctx.cancel(),
+                ctx,
             )
             .await?
             else {
                 return Ok(PlanOutcome::Stalled);
             };
-            selected.into_iter().map(|t| t.partition).collect()
+            selected
         };
         moves = children
             .into_iter()
@@ -608,8 +545,7 @@ async fn plan_internal_merge<B: Backend>(
             .map(|((child, entry), target)| (child, entry, target))
             .collect();
     }
-    drop(txn);
-    Ok(PlanOutcome::Ready(InternalMergePlan {
+    Ok(PlanOutcome::Ready(MergePlan::Internal {
         header: source_header,
         moves,
     }))
@@ -690,23 +626,17 @@ async fn wait_or_contended<B: Backend>(
 }
 
 /// Orders post-merge follow-up partitions, prioritizing a parent that became a
-/// single-child root (or crossed actionable) ahead of target follow-ups so a
-/// collapsing root retires before its sole remaining child is re-examined.
+/// single-child root or undersized internal ahead of target follow-ups.
 fn merge_followups(
     manifest: &IndexManifest,
-    (parent, parent_before, parent_after): (PartitionKey, PartitionHeader, PartitionHeader),
+    (parent, _parent_before, parent_after): (PartitionKey, PartitionHeader, PartitionHeader),
     target_followups: Vec<PartitionKey>,
 ) -> Vec<PartitionKey> {
     let config = manifest.config();
     let mut followups = Vec::with_capacity(1 + target_followups.len());
-    let parent_needs_collapse =
-        parent_after.is_root() && parent_after.level() > 1 && parent_after.entry_count() == 1;
-    let parent_actionable = parent_needs_collapse
-        || maintenance_hints::crossed_actionable(config, parent_before, parent_after)
-        || (!parent_after.is_root()
-            && parent_after.entry_count() < config.min_partition_entries(parent_after.level())
-            && maintenance_hints::is_actionable(config, parent_after));
-    if parent_actionable {
+    if maintenance_hints::is_actionable(config, parent_after)
+        && parent_after.entry_count() <= config.max_partition_entries(parent_after.level())
+    {
         followups.push(parent);
     }
     followups.extend(target_followups);
