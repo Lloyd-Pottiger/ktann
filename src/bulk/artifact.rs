@@ -12,9 +12,9 @@ use std::fmt;
 use bytes::Bytes;
 use xxhash_rust::xxh3::xxh3_64;
 
-use super::sharded::{ScratchCursor, ScratchWriter};
 use crate::api::{Error, ErrorKind, Result};
 use crate::storage::FORMAT_VERSION;
+use crate::storage::values::wire::{Decoder, Encoder};
 
 const MAGIC: &[u8; 7] = b"KTANNBF";
 const PREFIX_BYTES: usize = 10;
@@ -89,7 +89,7 @@ impl ArtifactKey {
         }
     }
 
-    fn decode(kind: u8, r: &mut ScratchCursor<'_>) -> Result<Self> {
+    fn decode(kind: u8, r: &mut Decoder<&[u8]>) -> Result<Self> {
         let key = match kind {
             1 => Self::BuildPlan,
             2 => Self::ScatterRows {
@@ -130,10 +130,10 @@ impl StageArtifact {
     pub(crate) fn build(
         plan: [u8; 32],
         key: ArtifactKey,
-        encode: impl FnOnce(&mut ScratchWriter) -> Result<()>,
+        encode: impl FnOnce(&mut Encoder) -> Result<()>,
     ) -> Result<Self> {
         let mut w = frame_writer(key.kind());
-        w.raw(&plan);
+        w.bytes(&plan);
         for field in key.fields().into_iter().flatten() {
             w.u32(field);
         }
@@ -154,7 +154,7 @@ impl StageArtifact {
     /// unknown kind, or truncation.
     pub fn from_bytes(bytes: Bytes) -> Result<Self> {
         let (kind, body) = decode_frame(&bytes)?;
-        let mut r = ScratchCursor::new(body);
+        let mut r = Decoder::unbounded(body);
         let plan = r.array::<32>()?;
         let key = ArtifactKey::decode(kind, &mut r)?;
         let payload_start = bytes.len() - CHECKSUM_BYTES - r.remaining();
@@ -199,16 +199,16 @@ impl fmt::Debug for StageArtifact {
 }
 
 /// Starts a checksummed frame of `kind`; the writer already holds the frame prefix.
-pub(crate) fn frame_writer(kind: u8) -> ScratchWriter {
-    let mut w = ScratchWriter::with_capacity(64);
-    w.raw(MAGIC);
-    w.raw(&FORMAT_VERSION.to_be_bytes());
+pub(crate) fn frame_writer(kind: u8) -> Encoder {
+    let mut w = Encoder::with_capacity(64);
+    w.bytes(MAGIC);
+    w.u16(FORMAT_VERSION);
     w.u8(kind);
     w
 }
 
 /// Appends the frame checksum.
-pub(crate) fn finish_frame(w: ScratchWriter) -> Bytes {
+pub(crate) fn finish_frame(w: Encoder) -> Bytes {
     let mut buf = w.into_bytes();
     let sum = xxh3_64(&buf);
     buf.extend_from_slice(&sum.to_be_bytes());
@@ -245,7 +245,7 @@ mod tests {
             bucket: 9,
         };
         let art = StageArtifact::build([3; 32], key, |w| {
-            w.raw(b"payload");
+            w.bytes(b"payload");
             Ok(())
         })
         .unwrap();

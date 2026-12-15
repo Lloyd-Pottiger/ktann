@@ -11,14 +11,7 @@ pub(super) fn encode_vector(encoder: &mut Encoder, dimension: usize, vector: &[f
     if vector.len() != dimension {
         return Err(Error::invalid_argument());
     }
-    let encoded_bytes = dimension
-        .checked_mul(4)
-        .ok_or_else(Error::invalid_argument)?;
-    encoder.reserve(encoded_bytes);
-    for &component in vector {
-        encoder.f32_le(component)?;
-    }
-    Ok(())
+    encoder.f32s_le(vector)
 }
 
 pub(super) fn decode_vector(decoder: &mut Decoder, dimension: usize) -> Result<Box<[f32]>> {
