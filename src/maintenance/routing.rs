@@ -21,8 +21,9 @@
 //!   unique directory insertion, and the loser retries and observes the
 //!   winner's tree. Reads never create a tree and route an absent tree to
 //!   `None`.
-//! - **Header-only write validation.** The write route update-protects only
-//!   the chosen leaf's structural Header. Every transition that stops a leaf
+//! - **Header-only write validation.** Descent reads every authority value
+//!   plain; the membership write then update-protects only the chosen leaf's
+//!   structural Header. Every transition that stops a leaf
 //!   accepting writes or retires it rewrites or clears that Header, and the
 //!   leaf's `LeafCenter` never changes while it lives. An ancestor split or
 //!   merge may move the leaf's incoming Child Entry to another parent without
@@ -81,8 +82,8 @@ use crate::storage::backend::{ScanLimits, WriteTxn};
 use crate::storage::keys::{self, LogicalKey, TreeKey};
 use crate::storage::topology::TargetUse;
 use crate::storage::values::{
-    IndexManifest, PartitionHeader, PartitionState, PartitionTransition, PersistentValue,
-    expect_leaf_center, expect_stored_header,
+    IndexManifest, PartitionHeader, PartitionState, PartitionTransition, expect_leaf_center,
+    expect_stored_header,
 };
 use crate::storage::{LogicalReader, WriteLogicalTxn, topology, tree_manifest};
 
@@ -118,22 +119,20 @@ pub(crate) struct MergeTarget {
     pub(crate) distance: f64,
 }
 
-/// The stable-topology route of one routing vector through one tree.
+/// The stable-topology route of one routing vector through one tree: the
+/// write-accepting Leaf Partition the vector routes to in the descent's
+/// snapshot.
 ///
-/// A Route is the observed descent outcome: the Leaf Partition the vector
-/// routes to and, for a `DrainingSplit` redirect, the draining source the
-/// target's Header must still name.
+/// A write keeps the route valid by protecting only the leaf's structural
+/// `Header` (`membership::LeafAccumulator`). A `DrainingSplit` redirect needs
+/// nothing more: descent checked the target's inline
+/// `ReceivingSplit { source }`, and `finalize_split` cannot retire the source
+/// or promote the target without writing `Header(target)`, so `Header(source)`
+/// is never locked and never conflicts with `relocate_raw_leaf_entries`
+/// (ADR 0014).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Route {
     leaf: PartitionKey,
-    /// The draining source of a redirect into its `ReceivingSplit` target.
-    ///
-    /// Validation checks the target's inline `ReceivingSplit { source }` and
-    /// never locks `Header(source)`, which would conflict with
-    /// `relocate_raw_leaf_entries`. `finalize_split` cannot retire the
-    /// source or promote the target without writing `Header(target)`, so the
-    /// protected target Header keeps the redirect serializable (ADR 0014).
-    drain_source: Option<PartitionKey>,
 }
 
 impl Route {
@@ -183,7 +182,7 @@ pub async fn route_leaf<T: ReadOps>(
 /// Routes one caller vector through one tree for a foreground write.
 ///
 /// The tree is created lazily when absent (empty-root growth). The returned
-/// Route is validated for the mutation: the leaf Header is update-protected,
+/// Route's leaf Header is update-protected,
 /// so a concurrent transition of the leaf makes the commit fail with a
 /// retryable conflict and the whole attempt reroutes from a fresh snapshot. A
 /// descent rerouted by a `Merging` partition fails with `ContentionExhausted`
@@ -202,8 +201,8 @@ pub async fn route_leaf_for_write<T: WriteTxn>(
 ///
 /// A beam wider than one explores several child paths at every internal level
 /// and chooses the nearest terminal leaf among those paths. The vector is
-/// still assigned to one leaf, and the same leaf Header validation as
-/// [`route_leaf_for_write`] applies.
+/// still assigned to one leaf, whose Header is protected as in
+/// [`route_leaf_for_write`].
 #[cfg(any(test, feature = "test-support"))]
 pub async fn route_leaf_for_write_with_beam<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
@@ -244,7 +243,11 @@ pub async fn route_leaf_for_write_with_beam<T: WriteTxn>(
         write_beam_size,
     )
     .await?;
-    validate_routes_for_write(txn, manifest, tree_id, std::slice::from_ref(&route)).await?;
+    txn.protect(&[LogicalKey::Header {
+        index: manifest.logical_index_id(),
+        tree_id,
+        partition: route.leaf,
+    }])?;
     Ok(route)
 }
 
@@ -283,13 +286,13 @@ enum EnsureTree {
 }
 
 /// Descends one batch of preprocessed routing vectors through one tree for a
-/// foreground write without issuing the post-descent validation round trip yet.
+/// foreground write without protecting anything.
 ///
-/// The caller collects validation keys via [`collect_write_validation_keys`]
-/// alongside membership prefetch keys into one combined plain snapshot read
-/// (`membership::warm_keys`), then validates every group via
-/// [`validate_routes_for_write`] from `txn.read_cache` with zero additional
-/// backend round trips.
+/// Every returned route names a level-1 write-accepting leaf in this
+/// snapshot. The caller prefetches the target leaves' `Header`s with its
+/// membership keys in one plain snapshot read, and the membership write
+/// (`membership::LeafAccumulator`) re-checks and protects each target
+/// `Header` from `txn.read_cache` with zero additional backend round trips.
 ///
 /// Every routing vector must be the exact output of
 /// [`VectorKernel::preprocess`] under `kernel` for the bound Logical Index.
@@ -683,7 +686,7 @@ async fn resolve_wave_hops<R: LogicalReader>(
     // routing work. Keeping all descent authority reads unprotected avoids
     // conflicting on unchosen beam siblings and on `DrainingSplit` / `Merging`
     // sources before redirect; only the final chosen targets' structural
-    // `Header`s are protected later by write-route validation.
+    // `Header`s are protected later, by the membership write.
     let partitions: Vec<PartitionKey> = wave.keys().copied().collect();
     let mut headers: HashMap<PartitionKey, PartitionHeader> =
         read_routing_header_batch(reader, manifest.logical_index_id(), tree_id, &partitions)
@@ -698,7 +701,8 @@ async fn resolve_wave_hops<R: LogicalReader>(
         let header = match headers.remove(&partition) {
             Some(header) => header,
             None => {
-                read_routing_header(reader, manifest.logical_index_id(), tree_id, partition).await?
+                topology::read_header(reader, manifest.logical_index_id(), tree_id, partition)
+                    .await?
             }
         };
         match resolve_hop(
@@ -718,18 +722,11 @@ async fn resolve_wave_hops<R: LogicalReader>(
                         routes,
                         member.member,
                         member.distance,
-                        Route {
-                            leaf: partition,
-                            drain_source: None,
-                        },
+                        Route { leaf: partition },
                     );
                 }
             }
-            Hop::DrainRedirect {
-                source,
-                left,
-                right,
-            } => {
+            Hop::DrainRedirect { left, right } => {
                 for member in members {
                     let (distance, target) =
                         nearer_redirect_target(kernel, routings[member.member], &left, &right)?;
@@ -739,7 +736,6 @@ async fn resolve_wave_hops<R: LogicalReader>(
                         distance,
                         Route {
                             leaf: target.partition,
-                            drain_source: Some(source),
                         },
                     );
                 }
@@ -800,7 +796,6 @@ async fn resolve_wave_hops<R: LogicalReader>(
                             target.distance,
                             Route {
                                 leaf: target.partition,
-                                drain_source: None,
                             },
                         );
                     } else {
@@ -913,8 +908,6 @@ enum Hop {
     /// Header transition. Both targets' Headers and `LeafCenter`s were
     /// read in one batch.
     DrainRedirect {
-        /// The draining source named in both targets' `ReceivingSplit { source }`.
-        source: PartitionKey,
         /// The left target's validated authority values.
         left: DrainTarget,
         /// The right target's validated authority values.
@@ -1080,7 +1073,6 @@ async fn drain_redirect<R: LogicalReader>(
         Ok(DrainTarget { partition, center })
     };
     Ok(Hop::DrainRedirect {
-        source,
         left: read_target(left, left_center, left_header)?,
         right: read_target(right, right_center, right_header)?,
     })
@@ -1291,7 +1283,7 @@ pub(crate) async fn select_merge_targets<R: LogicalReader>(
         Some(root) => root,
         None => tree_manifest::read_root_by_id(reader, manifest, tree_id, cache).await?,
     };
-    let root_header = read_routing_header(reader, index, tree_id, root).await?;
+    let root_header = topology::read_header(reader, index, tree_id, root).await?;
     check_root_state(root, root, root_header)?;
     if root_header.level() <= target_level {
         return Err(Error::new(ErrorKind::Corruption));
@@ -1429,7 +1421,7 @@ async fn descend_top_k<R: LogicalReader>(
         for (partition, members) in wave {
             let header = match headers.remove(&partition) {
                 Some(header) => header,
-                None => read_routing_header(reader, index, tree_id, partition).await?,
+                None => topology::read_header(reader, index, tree_id, partition).await?,
             };
             check_level(&header, Some(current_level))?;
             check_root_state(root, partition, header)?;
@@ -1552,7 +1544,7 @@ pub(crate) async fn stale_leaf_parent_candidates<T: WriteTxn>(
         }
     };
     let root = tree_manifest::read_root_by_id(txn, manifest, tree_id, cache).await?;
-    let root_header = read_routing_header(txn, index, tree_id, root).await?;
+    let root_header = topology::read_header(txn, index, tree_id, root).await?;
     check_root_state(root, root, root_header)?;
     match root_header.level() {
         // A leaf root has no non-root leaf; the transition fails closed.
@@ -1718,7 +1710,7 @@ async fn resolve_receiving_split_family<R: LogicalReader>(
     level: u32,
 ) -> Result<Vec<(PartitionKey, PartitionHeader)>> {
     let source_header =
-        read_routing_header(reader, manifest.logical_index_id(), tree_id, source).await?;
+        topology::read_header(reader, manifest.logical_index_id(), tree_id, source).await?;
     match source_header.transition() {
         PartitionTransition::DrainingSplit { left, right } => {
             split_family_bodies(
@@ -1734,91 +1726,6 @@ async fn resolve_receiving_split_family<R: LogicalReader>(
         }
         _ => Err(Error::new(ErrorKind::Corruption)),
     }
-}
-
-/// Appends the update-protected validation key (the leaf `Header`) of every
-/// distinct routed leaf into `out` so the caller can combine route validation
-/// and membership prefetch into one snapshot round trip.
-pub(crate) fn collect_write_validation_keys(
-    manifest: &IndexManifest,
-    tree_id: TreeId,
-    routes: &[Route],
-    out: &mut Vec<LogicalKey>,
-) {
-    let index = manifest.logical_index_id();
-    let leaves: BTreeSet<PartitionKey> = routes.iter().map(|route| route.leaf).collect();
-    out.extend(leaves.into_iter().map(|partition| LogicalKey::Header {
-        index,
-        tree_id,
-        partition,
-    }));
-}
-
-/// Validates every distinct routed leaf for the mutation that applies next, in
-/// one batched update-protected read (served from `txn.read_cache` with zero
-/// backend round trips when already warmed via
-/// [`collect_write_validation_keys`]).
-///
-/// Protecting each leaf Header is the complete conflict set that keeps the
-/// routed membership legal. The Header must still accept writes (`Ready` or
-/// `ReceivingSplit`), and every transition that changes that or retires the
-/// leaf (exposure, `begin_merge`, split and merge completion, atomic split and
-/// merge, root promotion) rewrites or clears it; the leaf's `LeafCenter` is
-/// immutable until that retirement. An ancestor split or merge that moves the
-/// leaf's incoming Child Entry leaves the leaf reachable, so the Child Entry is
-/// not protected (ADR 0007). A drain-redirected route additionally checks the
-/// target's inline `ReceivingSplit { source }` without locking `Header(source)`
-/// (see [`Route`]).
-pub(crate) async fn validate_routes_for_write<T: WriteTxn>(
-    txn: &mut WriteLogicalTxn<'_, T>,
-    manifest: &IndexManifest,
-    tree_id: TreeId,
-    routes: &[Route],
-) -> Result<()> {
-    let index = manifest.logical_index_id();
-    let mut leaves: BTreeMap<PartitionKey, BTreeSet<PartitionKey>> = BTreeMap::new();
-    for route in routes {
-        let sources = leaves.entry(route.leaf).or_default();
-        sources.extend(route.drain_source);
-    }
-    let keys = leaves
-        .keys()
-        .map(|&partition| LogicalKey::Header {
-            index,
-            tree_id,
-            partition,
-        })
-        .collect();
-    let values = txn.batch_get_for_update(keys).await?;
-    if values.len() != leaves.len() {
-        // The typed batch read returns exactly one value per input key.
-        return Err(Error::new(ErrorKind::Backend));
-    }
-    for (sources, value) in leaves.values().zip(values) {
-        let Some(PersistentValue::PartitionHeader(header)) = value else {
-            return Err(Error::new(ErrorKind::Corruption));
-        };
-        if header.level() != 1 || !header.state().accepts_writes() {
-            return Err(Error::new(ErrorKind::Corruption));
-        }
-        for &source in sources {
-            if header.transition() != (PartitionTransition::ReceivingSplit { source }) {
-                return Err(Error::new(ErrorKind::Corruption));
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Reads one visited partition's authoritative view (its `Header` with, for a
-/// leaf, its `LeafCounter`).
-async fn read_routing_header<R: LogicalReader>(
-    reader: &mut R,
-    index: LogicalIndexId,
-    tree_id: TreeId,
-    partition: PartitionKey,
-) -> Result<PartitionHeader> {
-    topology::read_header(reader, index, tree_id, partition).await
 }
 
 /// Reads authoritative views for one distinct partition wave in one batch.
@@ -2509,8 +2416,8 @@ mod tests {
 
         // Both beam = 2 and beam = 1 keep ALL descent authority reads plain
         // (`Snapshot`) and never read TreeManifest in steady state, preserving
-        // ADR 0014 `DrainingSplit` conflict isolation until the chosen target
-        // is locked in `warm_combined_for_update`.
+        // ADR 0014 `DrainingSplit` conflict isolation until the membership
+        // write protects the chosen target.
         for beam in [2_u32, 1_u32] {
             let plain = Arc::new(Mutex::new(Vec::new()));
             let locked = Arc::new(Mutex::new(Vec::new()));
@@ -2552,9 +2459,10 @@ mod tests {
             txn.rollback().await;
         }
 
-        // DrainingSplit redirect validation locks ONLY `Header(target)` and
-        // NEVER locks `Header(source)`, preserving conflict isolation against
-        // concurrent `relocate_raw_leaf_entries` batches (ADR 0014).
+        // A DrainingSplit redirect reads every Header plain, so it NEVER
+        // locks `Header(source)`, preserving conflict isolation against
+        // concurrent `relocate_raw_leaf_entries` batches (ADR 0014); only the
+        // membership write later protects `Header(target)`.
         // Under Invariant 3, `pk(1)` is a level-2 Ready root parenting `pk(2)`
         // (DrainingSplit { left: 3, right: 4 }) and its two ReceivingSplit targets.
         let mut draining_data = BTreeMap::new();
@@ -2668,26 +2576,8 @@ mod tests {
             panic!("routed");
         };
         assert_eq!(routes[0].leaf(), pk(3));
-        let mut validation_keys = Vec::new();
-        super::collect_write_validation_keys(&manifest, tree_id, &routes, &mut validation_keys);
-        assert_eq!(
-            validation_keys,
-            vec![crate::storage::keys::LogicalKey::Header {
-                index,
-                tree_id,
-                partition: pk(3),
-            }]
-        );
-        super::validate_routes_for_write(&mut txn, &manifest, tree_id, &routes)
-            .await
-            .expect("target ReceivingSplit header validates without locking source");
-        let locked_bytes = locked.lock().unwrap().clone();
-        assert_eq!(
-            locked_bytes.as_slice(),
-            &[Bytes::from(keys::header_key(index, tree_id, pk(3)))]
-        );
         assert!(
-            !locked_bytes.contains(&Bytes::from(keys::header_key(index, tree_id, pk(2)))),
+            locked.lock().unwrap().is_empty(),
             "DrainingSplit redirect must never lock Header(source)"
         );
         txn.rollback().await;

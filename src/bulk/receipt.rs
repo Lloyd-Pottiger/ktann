@@ -470,15 +470,12 @@ fn corrupt() -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bulk::digest::membership_digest;
+    use crate::storage::digest::Domain;
 
     fn digest(seed: u8) -> MultisetDigest {
-        membership_digest(
-            TreeId::INITIAL,
-            PartitionKey::INITIAL_ROOT,
-            &[seed],
-            &[seed],
-        )
+        MultisetDigest::element(Domain::BulkMembership, |e| {
+            e.bytes(&[seed]);
+        })
     }
 
     fn receipt(unit: u32) -> UnitReceipt {

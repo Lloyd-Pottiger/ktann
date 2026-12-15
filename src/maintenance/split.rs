@@ -178,15 +178,21 @@ async fn expose_targets_ctx<B: Backend>(
         }
         _ => return Ok(TargetExposure::SourceAdvanced),
     }
-    let centroids = training::train_split_centroids_observed(
-        observed.txn,
-        tree_id,
-        source,
-        header,
-        ctx.cache,
-        ctx.cancel,
-    )
-    .await?;
+    let centroids = if header.level() == 1 {
+        training::train_leaf_split_snapshot(observed.txn, tree_id, source, header, ctx.cancel())
+            .await?
+            .centroids
+    } else {
+        training::train_internal_split_centroids(
+            observed.txn,
+            tree_id,
+            source,
+            header,
+            ctx.cache(),
+            ctx.cancel(),
+        )
+        .await?
+    };
     match start_split_txn(
         backend, manifest, tree_id, source, header, ctx, &centroids, None,
     )
@@ -291,7 +297,7 @@ async fn split_leaf_start<B: Backend>(
         tree_id,
         source,
         observed.header,
-        ctx.cancel,
+        ctx.cancel(),
     )
     .await?;
     // A leaf trained from a sample has no complete plan and always exposes.
@@ -317,7 +323,7 @@ async fn split_leaf_start<B: Backend>(
     .await?;
     // Install newly committed immutable target `LeafCenter`s into the cache
     // when this call persisted `trained.centroids`.
-    if let Some(cache) = ctx.cache {
+    if let Some(cache) = ctx.cache() {
         match &outcome {
             topology::SplitStart::CompletedAtomic { left, right, .. }
             | topology::SplitStart::Exposure(topology::ExposeOutcome::Exposed {
@@ -379,7 +385,7 @@ async fn start_split_txn<B: Backend>(
     let reserved = reserve_split_keys(backend, manifest, is_root, ctx).await?;
     let outcome = writes::run_write_step(
         backend,
-        writes::WriteControl::Background(ctx.cancel),
+        writes::WriteControl::Background(ctx.cancel()),
         manifest,
         ctx.retry,
         Operation::SplitFixup,
@@ -393,8 +399,8 @@ async fn start_split_txn<B: Backend>(
                     tree_id,
                     source,
                     source_header,
-                    ctx.cache,
-                    ctx.cancel,
+                    ctx.cache(),
+                    ctx.cancel(),
                 )
                 .await?;
                 let outcome = topology::split_or_expose(
@@ -460,7 +466,7 @@ async fn reserve_split_keys<B: Backend>(
     let needed = if is_root { 3 } else { 2 };
     let reservation = writes::run_write_step(
         backend,
-        writes::WriteControl::Background(ctx.cancel),
+        writes::WriteControl::Background(ctx.cancel()),
         manifest,
         ctx.retry,
         Operation::SplitFixup,
@@ -615,7 +621,7 @@ async fn drain_observed<B: Backend>(
     let scored_batch = match scanned.kind {
         DrainBatch::Leaf(ids) => {
             let (left_center, right_center) =
-                load_split_leaf_centers(&mut read, manifest, tree_id, left, right, ctx.cache)
+                load_split_leaf_centers(&mut read, manifest, tree_id, left, right, ctx.cache())
                     .await?;
             if left_center.dimension() != dim || right_center.dimension() != dim {
                 return Err(Error::new(ErrorKind::Corruption));
@@ -631,45 +637,33 @@ async fn drain_observed<B: Backend>(
             {
                 *split_cache = None;
             }
-            let routings = if let Some(cache) = split_cache.as_ref() {
-                let mut routings = vec![0.0_f32; total_floats];
-                let mut missing_slots = Vec::new();
-                for (slot, id) in ids.iter().enumerate() {
-                    if let Some(cached) = cache.lookup(id.as_ref()) {
+            // Fill each slot from the verified training-time cache and load
+            // only the misses (every slot without a cache).
+            let mut routings = vec![0.0_f32; total_floats];
+            let mut missing_slots = Vec::new();
+            for (slot, id) in ids.iter().enumerate() {
+                match split_cache
+                    .as_ref()
+                    .and_then(|cache| cache.lookup(id.as_ref()))
+                {
+                    Some(cached) => {
                         routings[slot * dim..(slot + 1) * dim].copy_from_slice(cached);
-                    } else {
-                        missing_slots.push(slot);
                     }
+                    None => missing_slots.push(slot),
                 }
-                if !missing_slots.is_empty() {
-                    let missing_ids = missing_slots.iter().map(|&slot| &ids[slot]);
-                    drain::for_each_leaf_routing_vector(
-                        &mut read,
-                        manifest,
-                        missing_ids,
-                        |miss_idx, routing| {
-                            let slot = missing_slots[miss_idx];
-                            routings[slot * dim..(slot + 1) * dim].copy_from_slice(routing);
-                            Ok(())
-                        },
-                    )
-                    .await?;
-                }
-                routings
-            } else {
-                let mut routings = Vec::with_capacity(total_floats);
-                drain::for_each_leaf_routing_vector(
-                    &mut read,
-                    manifest,
-                    ids.iter(),
-                    |_, routing| {
-                        routings.extend_from_slice(routing);
-                        Ok(())
-                    },
-                )
-                .await?;
-                routings
-            };
+            }
+            let missing_ids = missing_slots.iter().map(|&slot| &ids[slot]);
+            drain::for_each_leaf_routing_vector(
+                &mut read,
+                manifest,
+                missing_ids,
+                |miss_idx, routing| {
+                    let slot = missing_slots[miss_idx];
+                    routings[slot * dim..(slot + 1) * dim].copy_from_slice(routing);
+                    Ok(())
+                },
+            )
+            .await?;
             for routing in routings.chunks_exact(dim) {
                 let query = CentroidQuery::new(routing)?;
                 let left_distance = kernel.placement_distance_code(&query, left_code);
@@ -725,7 +719,7 @@ async fn drain_observed<B: Backend>(
     };
     let outcome = writes::run_write_step(
         backend,
-        writes::WriteControl::Background(ctx.cancel),
+        writes::WriteControl::Background(ctx.cancel()),
         manifest,
         ctx.retry,
         Operation::SplitFixup,
@@ -931,7 +925,7 @@ async fn complete_split_txn<B: Backend>(
 ) -> Result<topology::FinalizeOutcome> {
     writes::run_write_step(
         backend,
-        writes::WriteControl::Background(ctx.cancel),
+        writes::WriteControl::Background(ctx.cancel()),
         manifest,
         ctx.retry,
         Operation::SplitFixup,
@@ -966,13 +960,13 @@ async fn start_split<B: Backend>(
     let started = if header.level() == 1 {
         split_leaf_start(backend, manifest, tree_id, partition, ctx, authority).await?
     } else {
-        let centroids = training::train_split_centroids_observed(
+        let centroids = training::train_internal_split_centroids(
             authority.txn,
             tree_id,
             partition,
             header,
-            ctx.cache,
-            ctx.cancel,
+            ctx.cache(),
+            ctx.cancel(),
         )
         .await?;
         let outcome = start_split_txn(
@@ -1028,6 +1022,9 @@ pub async fn advance_in_runtime<B: Backend>(
     .await
 }
 
+/// Runs one split step through the Fixup dispatcher's
+/// [`advance_observed`] from a fresh authority snapshot, without a split
+/// routing cache carried across steps.
 #[cfg(feature = "test-support")]
 async fn advance_ctx<B: Backend>(
     backend: &B,
@@ -1040,89 +1037,26 @@ async fn advance_ctx<B: Backend>(
     else {
         return Ok(Advance::Idle);
     };
-    let header = authority.header;
-    match header.transition() {
-        PartitionTransition::Ready => Ok(
-            match start_split(backend, manifest, tree_id, partition, ctx, authority).await? {
-                Some((
-                    topology::SplitStart::CompletedAtomic {
-                        left,
-                        right,
-                        new_root,
-                        updated_parent,
-                        ..
-                    },
-                    _,
-                )) => Advance::Completed {
-                    left,
-                    right,
-                    parent: updated_parent
-                        .map(|(p, _, _)| p)
-                        .or_else(|| new_root.map(|(p, _)| p)),
-                },
-                Some((
-                    topology::SplitStart::Exposure(
-                        topology::ExposeOutcome::Exposed { left, right, .. }
-                        | topology::ExposeOutcome::AlreadyExposed { left, right },
-                    ),
-                    _,
-                )) => Advance::Exposed { left, right },
-                Some((topology::SplitStart::Exposure(_), _)) | None => Advance::Idle,
-            },
-        ),
-        PartitionTransition::DrainingSplit { left, right } => {
-            match drain_observed(
-                backend, manifest, tree_id, partition, ctx, authority, &mut None,
-            )
-            .await?
-            {
-                DrainOutcome::Drained {
-                    moved,
-                    remaining: 0,
-                    ..
-                } => match complete_split_txn(backend, manifest, tree_id, partition, ctx).await {
-                    Ok(topology::FinalizeOutcome::Finalized { parent, .. }) => {
-                        Ok(Advance::Completed {
-                            left,
-                            right,
-                            parent: Some(parent),
-                        })
-                    }
-                    Ok(
-                        topology::FinalizeOutcome::AlreadyCompleted
-                        | topology::FinalizeOutcome::NotDraining,
-                    ) => Ok(Advance::Completed {
-                        left,
-                        right,
-                        parent: None,
-                    }),
-                    // As in `drain::finish_drain_step`, a finalize failure after
-                    // this batch committed still reports the batch.
-                    Ok(topology::FinalizeOutcome::NotDrained) => Ok(Advance::Drained {
-                        moved,
-                        remaining: 0,
-                    }),
-                    Err(_) if moved > 0 => Ok(Advance::Drained {
-                        moved,
-                        remaining: 0,
-                    }),
-                    Err(error) => Err(error),
-                },
-                DrainOutcome::Drained {
-                    moved, remaining, ..
-                } => Ok(Advance::Drained { moved, remaining }),
-                DrainOutcome::SourceAdvanced => Ok(Advance::Completed {
-                    left,
-                    right,
-                    parent: None,
-                }),
-                DrainOutcome::NotDraining | DrainOutcome::NoReadyTarget => Ok(Advance::Idle),
-            }
-        }
-        PartitionTransition::ReceivingSplit { .. } | PartitionTransition::Merging => {
-            Ok(Advance::Idle)
-        }
-    }
+    let step = advance_observed(
+        backend, manifest, tree_id, partition, ctx, authority, &mut None,
+    )
+    .await?;
+    Ok(match step.status {
+        StepStatus::Exposed { left, right } => Advance::Exposed { left, right },
+        StepStatus::Drained { moved, remaining } => Advance::Drained { moved, remaining },
+        StepStatus::TopologyCompleted {
+            split: Some((left, right, parent)),
+        } => Advance::Completed {
+            left,
+            right,
+            parent,
+        },
+        // A split never begins a merge or stalls on a missing merge target.
+        StepStatus::Idle
+        | StepStatus::Began
+        | StepStatus::Stalled
+        | StepStatus::TopologyCompleted { split: None } => Advance::Idle,
+    })
 }
 
 /// Runs one split step from a validated authority snapshot.
@@ -1152,11 +1086,19 @@ pub(crate) async fn advance_observed<B: Backend>(
                 Some(topology::SplitStart::CompletedAtomic {
                     left,
                     right,
+                    new_root,
                     targets,
                     updated_parent,
-                    ..
                 }) => StepOutcome {
-                    status: StepStatus::TopologyCompleted,
+                    status: StepStatus::TopologyCompleted {
+                        split: Some((
+                            left,
+                            right,
+                            updated_parent
+                                .map(|(parent, _, _)| parent)
+                                .or_else(|| new_root.map(|(root, _)| root)),
+                        )),
+                    },
                     followups: super::fixup::split_followups(
                         manifest.config(),
                         left,
@@ -1165,13 +1107,14 @@ pub(crate) async fn advance_observed<B: Backend>(
                     ),
                 },
                 Some(topology::SplitStart::Exposure(topology::ExposeOutcome::Exposed {
+                    left,
+                    right,
                     new_root,
                     updated_parent,
-                    ..
                 })) => {
                     let mut followups = Vec::new();
                     if let Some((parent, before, after)) = updated_parent
-                        && super::fixup::parent_crossed_actionable(manifest.config(), before, after)
+                        && maintenance_hints::crossed_actionable(manifest.config(), before, after)
                     {
                         followups.push(parent);
                     }
@@ -1181,13 +1124,14 @@ pub(crate) async fn advance_observed<B: Backend>(
                         followups.push(root_pk);
                     }
                     StepOutcome {
-                        status: StepStatus::Exposed,
+                        status: StepStatus::Exposed { left, right },
                         followups,
                     }
                 }
                 Some(topology::SplitStart::Exposure(topology::ExposeOutcome::AlreadyExposed {
-                    ..
-                })) => StepOutcome::status(StepStatus::Exposed),
+                    left,
+                    right,
+                })) => StepOutcome::status(StepStatus::Exposed { left, right }),
                 Some(topology::SplitStart::Exposure(_)) | None => {
                     StepOutcome::status(StepStatus::Idle)
                 }
@@ -1204,25 +1148,29 @@ pub(crate) async fn advance_observed<B: Backend>(
                 split_cache,
             )
             .await?;
+            // `parent` is `None` when a competing worker completed the split.
+            let completed = move |parent: Option<PartitionKey>, finalized| StepOutcome {
+                status: StepStatus::TopologyCompleted {
+                    split: Some((left, right, parent)),
+                },
+                followups: super::fixup::split_followups(manifest.config(), left, right, finalized),
+            };
             drain::finish_drain_step(
                 drain,
-                || super::fixup::split_followups(manifest.config(), left, right, None),
+                || completed(None, None),
                 || async {
                     match complete_split_txn(backend, manifest, tree_id, partition, ctx).await? {
                         topology::FinalizeOutcome::Finalized {
                             targets,
                             updated_parent,
-                            ..
-                        } => Ok(FinalizeStep::Completed(super::fixup::split_followups(
-                            manifest.config(),
-                            left,
-                            right,
+                        } => Ok(FinalizeStep::Completed(completed(
+                            Some(updated_parent.0),
                             Some((targets, Some(updated_parent))),
                         ))),
                         topology::FinalizeOutcome::AlreadyCompleted
-                        | topology::FinalizeOutcome::NotDraining => Ok(FinalizeStep::Completed(
-                            super::fixup::split_followups(manifest.config(), left, right, None),
-                        )),
+                        | topology::FinalizeOutcome::NotDraining => {
+                            Ok(FinalizeStep::Completed(completed(None, None)))
+                        }
                         topology::FinalizeOutcome::NotDrained => Ok(FinalizeStep::NotDrained),
                     }
                 },

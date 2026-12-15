@@ -80,6 +80,17 @@ enum ScanNeed {
     At(Instant),
 }
 
+impl ScanNeed {
+    /// Whether a scan is requested now or its scheduled time has passed.
+    fn is_due(self, now: Instant) -> bool {
+        match self {
+            Self::None => false,
+            Self::Now => true,
+            Self::At(at) => at <= now,
+        }
+    }
+}
+
 /// Active 2-phase wraparound ring scan over the `u16` hash-sharded
 /// `MaintenanceHint` buckets: `[start_bucket..=u16::MAX]` then `[0..start_bucket)`.
 struct RingScanState {
@@ -146,9 +157,7 @@ impl TrackedIndex {
     }
 
     fn is_due(&self, now: Instant) -> bool {
-        self.ring_scan.is_some()
-            || matches!(self.scan_need, ScanNeed::Now)
-            || matches!(self.scan_need, ScanNeed::At(at) if at <= now)
+        self.ring_scan.is_some() || self.scan_need.is_due(now)
     }
 
     fn request_immediate(&mut self) {
@@ -522,9 +531,7 @@ impl ScannerControl {
             if let Some(ring) = entry.ring_scan.take() {
                 return Some((index, Arc::clone(&entry.manifest), ring));
             }
-            if matches!(entry.scan_need, ScanNeed::Now)
-                || matches!(entry.scan_need, ScanNeed::At(at) if at <= now)
-            {
+            if entry.scan_need.is_due(now) {
                 entry.scan_need = ScanNeed::None;
                 entry.error_rescan_pending = false;
                 let ring = RingScanState {

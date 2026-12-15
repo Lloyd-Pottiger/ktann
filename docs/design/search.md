@@ -576,7 +576,8 @@ loading:
 `RuntimeConfig::routing_working_bytes` (default `512 MiB`) bounds one query's
 retained traversal state independently of cache capacity, including frontier
 queues and the candidate pool's worst case (rerank capacity × maximum Record ID
-size, reserved once at traversal start). Exceeding it returns `LimitExceeded`.
+size, reserved once at the start of every traversal, filtered or not).
+Exceeding it returns `LimitExceeded`.
 
 ## 9. Validation
 

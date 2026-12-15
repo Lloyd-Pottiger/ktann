@@ -5,7 +5,7 @@ use ktann::api::{
     DataType, FieldId, FieldSchema, IndexConfig, IndexName, LogicalIndexId, Metric, PartitionKey,
     TreeId, Value,
 };
-use ktann::storage::backend::Backend;
+use ktann::storage::backend::{Backend, WriteTxn};
 use ktann::storage::keys::{LogicalKey, TreeKey};
 use ktann::storage::values::{
     IndexIdAllocator, IndexLifecycle, IndexManifest, IndexNameEntry, KeyAllocator, PersistentValue,
@@ -104,7 +104,7 @@ pub fn complete_leaf_counters(entries: &mut Vec<(LogicalKey, PersistentValue)>) 
 /// Puts one fixture entry; putting an internal `Header` also deletes the
 /// partition's `LeafCounter`, so a fixture can deepen a leaf into an internal
 /// partition.
-pub async fn put_seed<T: ktann::storage::backend::WriteTxn>(
+pub async fn put_seed<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
     key: LogicalKey,
     value: PersistentValue,
@@ -182,6 +182,14 @@ pub fn manifest() -> IndexManifest {
 /// The canonical Tree Key of one I64 field value.
 pub fn tree_key(value: i64) -> TreeKey {
     TreeKey::encode(&[DataType::I64], &[Value::I64(value)]).expect("canonical key")
+}
+
+/// Writes one raw key/value pair in its own commit, bypassing every codec so
+/// a test can plant malformed or stray bytes.
+pub async fn raw_put(backend: &MemoryBackend, key: Vec<u8>, value: Bytes) {
+    let mut txn = backend.begin_write().await.expect("begin write");
+    txn.put(Bytes::from(key), value).await.expect("raw put");
+    txn.commit().await.expect("commit raw put");
 }
 
 /// Begins a typed write transaction bound to `manifest`.

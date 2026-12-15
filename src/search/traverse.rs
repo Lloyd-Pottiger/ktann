@@ -32,7 +32,7 @@ use crate::storage::{
 use super::CoopBudget;
 use super::cache::{
     BODY_PREFETCH_BATCH, BODY_PREFETCH_MAX_BYTES, BODY_SCAN_LIMITS, BodyEntries, BodyRequest,
-    BodyScan, BodyWave, CacheKeyRef, CachedBody, PartitionCache, PartitionKind, leg_scan_limits,
+    BodyScan, BodyWave, CacheKey, CachedBody, PartitionCache, PartitionKind, leg_scan_limits,
     max_round_legs,
 };
 #[cfg(test)]
@@ -46,7 +46,7 @@ use super::rabitq::{CentroidQuery, RaBitQQuery};
 mod frontier;
 mod partition;
 
-use frontier::{Frontier, FrontierEntry, leaf_credit};
+use frontier::{EffectiveLeavesState, Frontier, FrontierEntry, leaf_credit};
 use partition::PreparedVisit;
 
 /// Bounds metadata prefetch; adapters independently chunk point reads.
@@ -83,7 +83,7 @@ impl SubBatchCredit {
     fn filtered_estimate(&mut self, frontier: &Frontier) -> u64 {
         *self
             .filtered_estimate
-            .get_or_insert_with(|| frontier.estimated_may_match_credit().max(1))
+            .get_or_insert_with(|| frontier.estimated_may_match_credit())
     }
 
     fn add(&mut self, credit: u64) {
@@ -97,6 +97,7 @@ impl SubBatchCredit {
 /// body scans for cold leaves (`spec_ranges`) in the same round trip via
 /// [`ReadLogicalTxn::batch_get_and_scan_raw`].
 ///
+/// - Tree `0`'s root takes `prefetched_root_header` instead of reading it.
 /// - Entries the referencing edge proves are leaves (`entry.is_leaf()`) read
 ///   their `LeafCounter` only ([`LeafCounter::visit_view`]): a leaf's
 ///   structure never affects its visit. Roots, whose level is unknown before
@@ -106,7 +107,7 @@ async fn fetch_metadata_wave<T: ReadOps>(
     txn: &mut ReadLogicalTxn<'_, T>,
     context: &VisitContext<'_>,
     entries: &[FrontierEntry],
-    mut prefetched_root_header: Option<PartitionHeader>,
+    prefetched_root_header: &mut Option<PartitionHeader>,
     spec_ranges: &[(usize, LogicalRange)],
 ) -> Result<(Vec<Result<PartitionHeader>>, Vec<Option<RawScanPage>>)> {
     // `Some` marks the one slot served by the startup-prefetched root Header.
@@ -310,7 +311,9 @@ pub(crate) async fn traverse<T: ReadOps>(
     let query = RaBitQQuery::from_validated(request.routing, manifest.config().metric());
     let routing_query = CentroidQuery::new(request.routing)?;
     // Unfiltered searches use top-B; filtered searches use `EffectiveLeaves`.
-    let enable_continuation = request.predicates.has_leaf_predicate();
+    let effective_leaves = request.predicates.has_leaf_predicate().then(|| {
+        EffectiveLeavesState::new(request.leaf_beam, request.budgets.visited_partitions())
+    });
     // Fixed per-search inputs plus the candidate pool's worst case, so later
     // admission checks need not track the pool's dynamic size.
     let input_bytes = request
@@ -349,17 +352,13 @@ pub(crate) async fn traverse<T: ReadOps>(
         context.request.trees,
         context.request.roots,
         context.max_internal(),
+        effective_leaves,
         candidates,
         prefetched_root_header,
     )?;
     state._on_leaf = on_leaf;
-    if enable_continuation {
-        state.frontier.enable_continuation(
-            context.request.leaf_beam,
-            context.request.budgets.visited_partitions(),
-        );
-        state.frontier.check_retained(&context, 0, 0)?;
-    }
+    // Reserves the fixed inputs and the candidate pool's worst case once.
+    state.frontier.check_retained(&context, 0, 0)?;
     state.run(txn, &context, coop).await?;
     Ok(state.finish(context.request.budgets.visited_partitions()))
 }
@@ -420,16 +419,18 @@ struct Traversal<'obs> {
 }
 
 impl Traversal<'_> {
-    /// Seeds all eligible roots without charging visits before metadata is read.
+    /// Seeds all eligible roots without charging visits before metadata is
+    /// read; `effective_leaves` selects filtered branch retention.
     fn seed(
         trees: &[TreeId],
         roots: &[PartitionKey],
         max_internal: u32,
+        effective_leaves: Option<EffectiveLeavesState>,
         candidates: GlobalCandidatePool,
         prefetched_root_header: Option<PartitionHeader>,
     ) -> Result<Self> {
         Ok(Self {
-            frontier: Frontier::seed(trees, roots, max_internal)?,
+            frontier: Frontier::seed(trees, roots, max_internal, effective_leaves)?,
             visited_partitions: 0,
             candidates,
             visited_leaf_entries: 0,
@@ -474,7 +475,7 @@ impl Traversal<'_> {
             if remaining == 0 {
                 break;
             }
-            let Some(batch) = self.frontier.next_batch(remaining, &mut entries)? else {
+            let Some(allow_early_stop) = self.frontier.next_batch(remaining, &mut entries)? else {
                 break;
             };
             if self.visited_partitions > 0 {
@@ -482,7 +483,7 @@ impl Traversal<'_> {
             } else {
                 context.checkpoint()?;
             }
-            self.visit_batch(txn, context, &entries, batch.allow_early_stop, coop)
+            self.visit_batch(txn, context, &entries, allow_early_stop, coop)
                 .await?;
         }
         Ok(())
@@ -595,7 +596,7 @@ impl Traversal<'_> {
             .iter()
             .map(|visit| {
                 (
-                    CacheKeyRef::new(
+                    CacheKey::new(
                         index,
                         context.request.trees[visit.entry.tree as usize],
                         visit.entry.partition,
@@ -715,13 +716,16 @@ impl Traversal<'_> {
         allow_early_stop: bool,
         coop: &mut CoopBudget,
     ) -> Result<()> {
-        let prefetched_header = (entries[0].is_root() && entries[0].tree == 0)
-            .then(|| self.prefetched_root_header.take())
-            .flatten();
         let spec_ranges =
             self.select_speculative_cold_leaves(context, entries, allow_early_stop)?;
-        let (headers, mut prefetched_pages) =
-            fetch_metadata_wave(txn, context, entries, prefetched_header, &spec_ranges).await?;
+        let (headers, mut prefetched_pages) = fetch_metadata_wave(
+            txn,
+            context,
+            entries,
+            &mut self.prefetched_root_header,
+            &spec_ranges,
+        )
+        .await?;
         let mut metadata = headers.into_iter().enumerate().peekable();
 
         // Validate and execute in deterministic order. Under `EffectiveLeaves`

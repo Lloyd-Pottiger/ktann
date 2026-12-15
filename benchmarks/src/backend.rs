@@ -293,21 +293,6 @@ impl<T: WriteTxn> WriteTxn for MeasuredTxn<T> {
         }
     }
 
-    fn put(&mut self, key: Bytes, value: Bytes) -> impl Future<Output = Result<()>> + Send {
-        add(&self.counters.mutation_operations, 1);
-        add(
-            &self.counters.mutation_bytes,
-            key.len().saturating_add(value.len()),
-        );
-        self.inner.put(key, value)
-    }
-
-    fn delete(&mut self, key: Bytes) -> impl Future<Output = Result<()>> + Send {
-        add(&self.counters.mutation_operations, 1);
-        add(&self.counters.mutation_bytes, key.len());
-        self.inner.delete(key)
-    }
-
     fn batch_mutate(
         &mut self,
         mutations: Vec<Mutation>,

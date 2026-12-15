@@ -33,23 +33,10 @@ naturally encountered malformed encoding or invariant mismatch fails closed as
     search that visits it — for a root leaf, every search and write of that
     Tree Key — until the index is repaired.
 
-Verification is layered to work within FoundationDB's ~5-second MVCC window and
-`O(1)` record-ledger RAM:
-
-- **`Index::verify`**: bounded, read-only full-index audit using `O(1)`-RAM
-  streaming `u128` multiset conservation across `RecordGroup` (`0x01`) and
-  `LeafEntry` (`0x05`) plus tree topology and `child_digest`/`ChildDelta`
-  checks. Defaults to `VerifyMode::SingleSnapshot` (fail-closed on snapshot
-  expiry with no cross-snapshot conclusion) and supports `VerifyMode::Quiescent`
-  (proactive page-boundary snapshot renewal with Active Manifest re-validation
-  for paused or read-only large clusters).
-- **`Index::verify_tree` and `Index::verify_partition`**: scoped read-only
-  audits for live operations. `verify_tree` audits one Tree Key's topology,
-  counts, digests, and deltas without scanning unrelated tenants or
-  `RecordGroup`; `verify_partition` audits one partition in a single short
-  snapshot, including batched `VectorRecord` + `RecordLocation` and 100%
-  bit-exact RaBitQ re-encoding against `LeafCenter`.
-
-All modes return `complete = false` if issue, object, or memory bounds are
-reached and never write or repair persistent data. See
+Verification is therefore a separate, bounded, strictly read-only audit rather
+than a hot-path cost. It must fit FoundationDB's ~5-second MVCC window and
+`O(1)` record-ledger RAM, so a streaming full-index audit is complemented by
+scoped single-tree and single-partition audits for live operations; every
+audit stops with `complete = false` at its issue, object, or memory bound and
+never writes or repairs persistent data. The audit contracts live in
 [Runtime verification](../design/runtime-operations.md#6-verification).

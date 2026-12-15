@@ -81,8 +81,8 @@ Foreground writes execute along a single atomic pipeline across
      for `level >= 2` so raising `write_beam_size` does not amplify upper-level
      cold body reads linearly.
    - Encountering `DrainingSplit` on a leaf redirects to the nearer target
-     `LeafCenter`, and write validation protects only the structural
-     `Header(target)` (verifying its inline `ReceivingSplit { source }`). Drain
+     `LeafCenter` after checking the target's inline `ReceivingSplit { source }`,
+     and the write protects only the structural `Header(target)`. Drain
      batches change only the targets' `LeafCounter`s and the moved entries, so
      redirected foreground inserts and concurrent drains never conflict
      ([ADR 0014](../adr/0014-expose-then-drain-splits.md)). Encountering
@@ -97,9 +97,10 @@ Foreground writes execute along a single atomic pipeline across
      never reroute to each other; merge witnesses and drains admit any `Ready`
      peer, because filling a childless peer is how its level recovers.
 5. **Read-set protection & `LeafAccumulator` commit**: One plain snapshot
-   round trip warms any remaining uncached route validation keys
-   (`Header(target)`) and membership reads (target `LeafCounter` and uncached
-   `LeafCenter`, and any `RecordLocation` beyond the RTT-1 chunk).
+   round trip warms any remaining uncached membership reads (target `Header`,
+   `LeafCounter` and uncached `LeafCenter`, and any `RecordLocation` beyond the
+   RTT-1 chunk). `LeafAccumulator` protects each target `Header` on first use
+   after checking that it is a write-accepting leaf.
    Target `LeafCenter`s are looked up first in `PartitionCache`'s bounded
    immutable center cache (which also checks resident `LeafBody`s), skipping
    `LogicalKey::LeafCenter` on hits; warm inserts and upserts with cached

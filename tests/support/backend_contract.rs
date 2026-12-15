@@ -124,7 +124,7 @@ pub async fn run_suite<H: BackendHarness>(harness: &H) {
     case_protect_without_read(harness, "protect_without_read").await;
     case_adds_commute(harness, "adds_commute").await;
     case_rollback_and_drop(harness, "rollback_and_drop").await;
-    case_range_clear_capability(harness, "range_clear_capability").await;
+    case_range_clear(harness, "range_clear").await;
     case_commit_definite_abort(harness, "commit_definite_abort").await;
     case_commit_unknown_applied(harness, "commit_unknown_applied").await;
     case_commit_unknown_not_applied(harness, "commit_unknown_not_applied").await;
@@ -1225,7 +1225,7 @@ async fn case_rollback_and_drop<H: BackendHarness>(harness: &H, ctx: &str) {
 
 /// Transactional `clear_range` clears existing and concurrent keys, composes
 /// with read-your-writes, and conflicts with protected reads inside the range.
-async fn case_range_clear_capability<H: BackendHarness>(harness: &H, ctx: &str) {
+async fn case_range_clear<H: BackendHarness>(harness: &H, ctx: &str) {
     let backend = harness.backend();
     let clear = case_subrange(ctx, "clear/");
     {

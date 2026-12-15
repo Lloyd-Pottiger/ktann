@@ -1899,7 +1899,8 @@ fn link_parents(nodes: &mut [InternalNodePlan]) -> Result<HashMap<PartitionKey, 
 }
 
 /// Plans all internal levels (`level >= 2`) of one tree owned exclusively by a
-/// `SelfContained` Wave 0 shard (leaves live at `2..=1+L`, or `INITIAL_ROOT` when `L == 1`).
+/// `SelfContained` Wave 0 shard (leaves live at `2..=1+L`, or `INITIAL_ROOT` when `L == 1`,
+/// which plans no internal level). Internal Partition Keys follow the leaves' keys.
 #[expect(
     clippy::too_many_arguments,
     reason = "self-contained tree planner binds manifest, kernel, tree key, tree id, children, capacity parameters, limits, and cancellation"
@@ -1914,32 +1915,33 @@ pub(crate) fn plan_self_contained_tree(
     hard_limits: HardLimits,
     check: &(dyn Fn() -> Result<()> + Sync),
 ) -> Result<UpperTreePlan> {
-    check()?;
-    let tree_manifest_kv = encode_tree_manifest(
-        manifest,
-        tree_key,
-        tree_id,
-        hard_limits,
-        PartitionKey::INITIAL_ROOT,
-    )?;
-    let tree_reverse_kv = encode_tree_reverse(manifest, tree_id, tree_key, hard_limits)?;
     let total_leaves = children.len() as u64;
-    if total_leaves <= 1 {
-        return Ok(UpperTreePlan {
-            tree_manifest_kv,
-            tree_reverse_kv,
-            internal_nodes: Vec::new(),
-            child_parents: HashMap::new(),
-        });
+    if total_leaves > 1 {
+        return plan_tree_top(
+            manifest,
+            kernel,
+            tree_key,
+            tree_id,
+            children,
+            2,
+            1 + total_leaves,
+            params,
+            hard_limits,
+            check,
+        );
     }
-    let mut high_water = 1 + total_leaves;
-    let mut internal_nodes = plan_levels(kernel, params, children, 2, &mut high_water, check)?;
-    let child_parents = link_parents(&mut internal_nodes)?;
+    check()?;
     Ok(UpperTreePlan {
-        tree_manifest_kv,
-        tree_reverse_kv,
-        internal_nodes,
-        child_parents,
+        tree_manifest_kv: encode_tree_manifest(
+            manifest,
+            tree_key,
+            tree_id,
+            hard_limits,
+            PartitionKey::INITIAL_ROOT,
+        )?,
+        tree_reverse_kv: encode_tree_reverse(manifest, tree_id, tree_key, hard_limits)?,
+        internal_nodes: Vec::new(),
+        child_parents: HashMap::new(),
     })
 }
 
@@ -1964,9 +1966,10 @@ pub(crate) fn plan_shard_level2(
     Ok(nodes)
 }
 
-/// Plans the upper levels (`start_level` through `INITIAL_ROOT`) of one multi-shard heavy
-/// tree in Wave 1 (`EmitTreeTop`), allocating non-root Partition Keys after `high_water`
-/// (`TREE_TOP_KEY_BASE - 1`) and encoding its `TreeManifest` and `TreeReverse`.
+/// Plans the upper levels (`start_level` through `INITIAL_ROOT`) of one tree, allocating
+/// non-root Partition Keys after `high_water` and encoding its `TreeManifest` and
+/// `TreeReverse`: a multi-shard heavy tree in Wave 1 (`EmitTreeTop`, after
+/// `TREE_TOP_KEY_BASE - 1`) or a multi-leaf `SelfContained` tree in Wave 0.
 #[expect(
     clippy::too_many_arguments,
     reason = "tree-top planner binds manifest, kernel, tree key, tree id, children, start level, high water, capacity parameters, limits, and cancellation"

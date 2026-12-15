@@ -133,44 +133,55 @@ impl SlotKey for TreeIdKey {
     }
 }
 
-/// Installs one epoch-0 entry into `tier`, replacing any existing value, and
-/// trims the tier back under `capacity`.
+/// Installs `slots` into `tier`, skipping any larger than `capacity`, then
+/// trims the tier back under `capacity`, evicting other entries before the
+/// batch's own. `reject_same_epoch` decides whether a resident entry at the
+/// same epoch is kept (`true`) or replaced.
 fn install_latest<K: SlotKey, V: Clone, const N: usize>(
     tier: &ShardedClock<K, V, N>,
     capacity: u64,
-    key: K,
-    bytes: u64,
-    value: V,
+    slots: &mut [Option<SlotItem<K, V>>],
+    reject_same_epoch: fn(&V, &V) -> bool,
 ) {
-    if bytes > capacity {
-        return;
+    for slot in slots.iter_mut() {
+        if slot.as_ref().is_some_and(|item| item.bytes > capacity) {
+            *slot = None;
+        }
     }
-    let mut slots = [Some(SlotItem {
+    let mut evicted = Vec::new();
+    let total = || tier.used_bytes();
+    let summary = tier.install_slots(
+        slots,
+        capacity,
+        &total,
+        &|| true,
+        reject_same_epoch,
+        &mut evicted,
+    );
+    if summary.installed > 0 && total() > capacity {
+        let defer = (summary.touched_shards == 1).then_some(summary.last_shard);
+        if tier.used_bytes() > summary.installed_bytes {
+            tier.trim_excess(
+                capacity,
+                &total,
+                defer,
+                Some(&summary.protected),
+                &mut evicted,
+            );
+        }
+        tier.trim_excess(capacity, &total, None, None, &mut evicted);
+    }
+    drop(evicted);
+}
+
+/// One epoch-0 slot for [`install_latest`].
+fn latest_slot<K, V>(key: K, bytes: u64, value: V) -> Option<SlotItem<K, V>> {
+    Some(SlotItem {
         key,
         epoch: 0,
         bytes,
         value,
-    })];
-    let mut evicted = Vec::new();
-    let total = || tier.used_bytes();
-    let summary = tier.install_slots(
-        &mut slots,
-        capacity,
-        &total,
-        &|| true,
-        |_, _| false,
-        &mut evicted,
-    );
-    if total() > capacity {
-        tier.trim_excess(
-            capacity,
-            &total,
-            None,
-            Some(&summary.protected),
-            &mut evicted,
-        );
-    }
-    drop(evicted);
+    })
 }
 
 /// Doorkeeper bitset bounds (`512 B` min, `512 KiB` max per generation, `1 MiB` total).
@@ -212,63 +223,8 @@ impl PartitionKind {
     }
 }
 
-/// Borrowed identity key for zero-allocation `PartitionCache` lookups.
-#[derive(Clone, Copy, Eq, PartialEq)]
-pub(crate) struct CacheKeyRef<'a> {
-    index: LogicalIndexId,
-    tree_id: TreeId,
-    partition: PartitionKey,
-    kind: PartitionKind,
-    record_id: &'a [u8],
-}
-
-impl<'a> CacheKeyRef<'a> {
-    /// Creates a borrowed cache key for a partition body.
-    #[must_use]
-    pub(crate) const fn new(
-        index: LogicalIndexId,
-        tree_id: TreeId,
-        partition: PartitionKey,
-        kind: PartitionKind,
-    ) -> Self {
-        Self {
-            index,
-            tree_id,
-            partition,
-            kind,
-            record_id: &[],
-        }
-    }
-
-    /// Creates a borrowed cache key for a leaf record vector.
-    #[must_use]
-    pub(crate) const fn record(
-        index: LogicalIndexId,
-        tree_id: TreeId,
-        partition: PartitionKey,
-        record_id: &'a [u8],
-    ) -> Self {
-        Self {
-            index,
-            tree_id,
-            partition,
-            kind: PartitionKind::Record,
-            record_id,
-        }
-    }
-
-    #[inline]
-    const fn as_body_key(self) -> BodyKeyRef {
-        (self.index, self.tree_id, self.partition)
-    }
-
-    #[inline]
-    const fn as_record_key(self) -> RecordKeyRef<'a> {
-        (self.index, self.tree_id, self.partition, self.record_id)
-    }
-}
-
-/// Owned identity of one cached partition body.
+/// Identity of one cached partition body: its tier kind plus the
+/// `(index, tree_id, partition)` body key.
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(crate) struct CacheKey {
     index: LogicalIndexId,
@@ -294,10 +250,9 @@ impl CacheKey {
         }
     }
 
-    #[cfg(test)]
-    #[must_use]
-    pub(crate) const fn as_ref(&self) -> CacheKeyRef<'static> {
-        CacheKeyRef::new(self.index, self.tree_id, self.partition, self.kind)
+    #[inline]
+    const fn as_body_key(self) -> BodyKeyRef {
+        (self.index, self.tree_id, self.partition)
     }
 
     #[inline]
@@ -328,7 +283,10 @@ pub(crate) struct CachedRecordInstall {
 }
 
 type BodyKeyRef = (LogicalIndexId, TreeId, PartitionKey);
-type RecordKeyRef<'a> = (LogicalIndexId, TreeId, PartitionKey, &'a [u8]);
+
+/// Borrowed `(index, tree_id, partition, record_id)` identity of one cached
+/// record vector.
+pub(crate) type RecordKeyRef<'a> = (LogicalIndexId, TreeId, PartitionKey, &'a [u8]);
 
 /// Fixed-size inline partition-body key (24 bytes, zero heap allocation).
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -738,52 +696,26 @@ impl PartitionCache {
         index: LogicalIndexId,
         items: impl IntoIterator<Item = (TreeId, PartitionKey, Arc<LeafCenter>)>,
     ) {
-        let cap = self.leaf_center_capacity_bytes;
-        if cap == 0 {
+        if self.leaf_center_capacity_bytes == 0 {
             return;
         }
-        let mut slots = Vec::new();
-        for (tree_id, partition, center) in items {
-            let bytes = leaf_center_entry_bytes(center.heap_bytes());
-            if bytes > cap {
-                continue;
-            }
-            let key = BodyKey::from_parts(index, tree_id, partition);
-            slots.push(Some(SlotItem {
-                key,
-                epoch: 0,
-                bytes,
-                value: center,
-            }));
-        }
-        if slots.is_empty() {
-            return;
-        }
-        let mut evicted = Vec::new();
-        let total = || self.leaf_centers.used_bytes();
-        let summary = self.leaf_centers.install_slots(
+        let mut slots: Vec<_> = items
+            .into_iter()
+            .map(|(tree_id, partition, center)| {
+                latest_slot(
+                    BodyKey::from_parts(index, tree_id, partition),
+                    leaf_center_entry_bytes(center.heap_bytes()),
+                    center,
+                )
+            })
+            .collect();
+        // Centers are immutable, so a resident center is kept.
+        install_latest(
+            &self.leaf_centers,
+            self.leaf_center_capacity_bytes,
             &mut slots,
-            cap,
-            &total,
-            &|| true,
             |_, _| true,
-            &mut evicted,
         );
-        if summary.installed > 0 && total() > cap {
-            let defer = (summary.touched_shards == 1).then_some(summary.last_shard);
-            if self.leaf_centers.used_bytes() > summary.installed_bytes {
-                self.leaf_centers.trim_excess(
-                    cap,
-                    &total,
-                    defer,
-                    Some(&summary.protected),
-                    &mut evicted,
-                );
-            }
-            self.leaf_centers
-                .trim_excess(cap, &total, None, None, &mut evicted);
-        }
-        drop(evicted);
     }
 
     /// Evicts cached `LeafCenter`s, root hints, and Tree Key bindings
@@ -832,9 +764,8 @@ impl PartitionCache {
         install_latest(
             &self.root_hints,
             self.root_hint_capacity_bytes,
-            key,
-            bytes,
-            (tree_id, root),
+            &mut [latest_slot(key, bytes, (tree_id, root))],
+            |_, _| false,
         );
     }
 
@@ -860,9 +791,13 @@ impl PartitionCache {
         install_latest(
             &self.tree_keys,
             self.tree_key_capacity_bytes,
-            TreeIdKey { index, tree_id },
-            tree_key_entry_bytes(tree_key.as_bytes().len()),
-            tree_key.clone(),
+            &mut [latest_slot(
+                TreeIdKey { index, tree_id },
+                tree_key_entry_bytes(tree_key.as_bytes().len()),
+                tree_key.clone(),
+            )],
+            // The binding is immutable, so a resident copy is kept.
+            |_, _| true,
         );
     }
 
@@ -873,10 +808,10 @@ impl PartitionCache {
     /// Equal epoch is `Hit`; older epoch is `StaleMiss` (returning the stale
     /// body only for `Internal` `ChildDelta` catch-up); newer epoch is `Miss`.
     #[must_use]
-    pub(crate) fn lookup_batch<'a>(
+    pub(crate) fn lookup_batch(
         &self,
         len: usize,
-        req_at: impl Fn(usize) -> (CacheKeyRef<'a>, u64),
+        req_at: impl Fn(usize) -> (CacheKey, u64),
     ) -> Vec<Option<Arc<CachedBody>>> {
         if len == 0 {
             return Vec::new();
@@ -939,10 +874,10 @@ impl PartitionCache {
         out
     }
 
-    fn lookup_internal_indices<'a>(
+    fn lookup_internal_indices(
         &self,
         indices: impl IntoIterator<Item = usize>,
-        req_at: &impl Fn(usize) -> (CacheKeyRef<'a>, u64),
+        req_at: &impl Fn(usize) -> (CacheKey, u64),
         out: &mut [Option<Arc<CachedBody>>],
         counts: &mut [[u64; CacheLookupResult::ALL.len()]; PartitionKind::ALL.len()],
     ) {
@@ -1195,7 +1130,7 @@ impl PartitionCache {
     #[inline]
     pub(crate) fn should_admit_record(
         &self,
-        key: CacheKeyRef<'_>,
+        key: RecordKeyRef<'_>,
         estimated_bytes: u64,
         pending_bytes: u64,
     ) -> bool {
@@ -1206,9 +1141,7 @@ impl PartitionCache {
         if non_record.saturating_add(estimated_bytes) > self.capacity_bytes {
             return false;
         }
-        let seen = self
-            .doorkeeper
-            .check_and_mark(RecordKey::hash_ref(key.as_record_key()));
+        let seen = self.doorkeeper.check_and_mark(RecordKey::hash_ref(key));
         seen || non_record
             .saturating_add(self.records.used_bytes())
             .saturating_add(pending_bytes)
@@ -1315,7 +1248,7 @@ impl PartitionCache {
                 oversized += 1;
                 continue;
             }
-            let key = CacheKeyRef::record(
+            let key = (
                 item.index,
                 item.tree_id,
                 item.partition,

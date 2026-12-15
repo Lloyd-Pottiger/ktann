@@ -37,11 +37,9 @@ pub enum Domain {
     BulkMembership = 3,
     /// `(Tree ID, leaf Partition Key, Record ID)` verify membership.
     VerifyMembership = 4,
-    /// `(Tree ID, leaf Partition Key, Record ID, fields fingerprint)` verify
-    /// field projection.
+    /// `(Tree ID, leaf Partition Key, Record ID, fields fingerprint, Tree Key
+    /// hash)` verify field projection and record-to-tree binding.
     VerifyProjection = 5,
-    /// `(Tree Key, Tree ID)` verify record-to-tree binding.
-    VerifyTreeBinding = 6,
 }
 
 /// A commutative 128-bit multiset digest under wrapping `u128` addition.
@@ -59,12 +57,6 @@ impl MultisetDigest {
         element.0.update(&[domain as u8]);
         parts(&mut element);
         Self(element.0.digest128())
-    }
-
-    /// Returns this digest counted `n` times (an element of multiplicity `n`).
-    #[must_use]
-    pub const fn times(self, n: u64) -> Self {
-        Self(self.0.wrapping_mul(n as u128))
     }
 
     /// Returns the persistent 16-byte big-endian form.
@@ -165,10 +157,7 @@ mod tests {
         let b = digest(Domain::BulkMembership, &[b"b"]);
         assert_eq!(a + b, b + a);
         assert_eq!(a + b - a, b);
-        assert_eq!(
-            [a, b, a].into_iter().sum::<MultisetDigest>(),
-            a.times(2) + b
-        );
+        assert_eq!([a, b, a].into_iter().sum::<MultisetDigest>(), a + a + b);
         assert_ne!(a, digest(Domain::VerifyMembership, &[b"a"]));
         assert_ne!(
             digest(Domain::BulkMembership, &[b"ab", b""]),

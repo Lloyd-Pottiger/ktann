@@ -38,12 +38,10 @@ pub(crate) use loader::{
 #[cfg(test)]
 pub(crate) use loader::{MIN_LEG_PAGE_BYTES, load_bodies_lockstep, take_wave_peaks};
 pub(crate) use store::{
-    CacheKeyRef, CachedRecordInstall, PartitionCache, PartitionKind, record_entry_bytes,
+    CacheKey, CachedRecordInstall, PartitionCache, PartitionKind, record_entry_bytes,
 };
 
 #[cfg(test)]
 use internal::InternalBodyBuilder;
-#[cfg(test)]
-pub(crate) use store::CacheKey;
 #[cfg(test)]
 use store::{NUM_SHARDS, body_entry_bytes};

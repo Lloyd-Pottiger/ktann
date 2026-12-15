@@ -864,14 +864,6 @@ impl<T: WriteTxn> WriteTxn for RecordingTxn<T> {
         self.inner.batch_get_for_update(keys).await
     }
 
-    async fn put(&mut self, key: Bytes, value: Bytes) -> Result<()> {
-        self.inner.put(key, value).await
-    }
-
-    async fn delete(&mut self, key: Bytes) -> Result<()> {
-        self.inner.delete(key).await
-    }
-
     async fn batch_mutate(&mut self, mutations: Vec<BackendMutation>) -> Result<()> {
         self.inner.batch_mutate(mutations).await
     }
@@ -1276,9 +1268,9 @@ async fn a_drain_redirect_survives_edges_moved_to_different_parents() {
 
     // Routing x = 0.05 descends the root's draining family to PK 3's edge in
     // PK 8, then redirects to the nearer target PK 4 — whose edge lives in PK
-    // 1, a different parent body. Write validation must lock ONLY `Header(pk(4))`
-    // (confirming `ReceivingSplit { source: pk(3) }`) without locking `Header(pk(3))`,
-    // so a concurrent split-drain update to `Header(pk(3))` commits without conflict!
+    // 1, a different parent body. The write must lock ONLY `Header(pk(4))`
+    // without locking `Header(pk(3))`, so a concurrent split-drain update to
+    // `Header(pk(3))` commits without conflict.
     let (raw_write, _, write_locks) =
         RecordingTxn::new(backend.begin_write().await.expect("begin write"));
     let mut txn = WriteLogicalTxn::for_index(

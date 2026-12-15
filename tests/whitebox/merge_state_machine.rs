@@ -30,58 +30,13 @@ use crate::support::builders::{
 use crate::support::oracle::{Model, ModelRecord};
 use crate::support::topology_probe::{
     StagedWrite, TreeKeys, assert_exact_membership, assert_fault_kind, assert_searchable, backend,
-    config, drive_merge_to_completion, drive_split_to_completion, edge_of, header_of, hint_of,
-    leaf_entry_of, leaf_member_ids, location_of, make_runtime, plant_orphan_record, put_entries,
-    reachable_leaves, record, retry, rid, root_of, scan_child_entries, scan_leaf_entries,
-    seed_records, stage_drained_branch, stage_foreground_write, state_of,
+    complete_split_via_advance, config, drive_merge_to_completion, edge_of, header_of, hint_of,
+    insert_records, leaf_entry_of, leaf_member_ids, location_of, open_index, plant_orphan_record,
+    put_entries, reachable_leaves, read_raw_drain_candidate, record, retry, rid, root_of,
+    scan_child_entries, scan_leaf_entries, seed_records, stage_drained_branch,
+    stage_foreground_write, state_of,
 };
-use crate::support::{CommitFault, MemoryBackend, TestConfig, audit, read_manifest};
-
-/// Opens a manual-maintenance Runtime and creates one index with `cfg`.
-async fn open_index(
-    backend: &MemoryBackend,
-    cfg: IndexConfig,
-) -> (
-    Runtime<MemoryBackend>,
-    Index<MemoryBackend>,
-    IndexManifest,
-    TreeKey,
-) {
-    let runtime = make_runtime(backend.clone());
-    let index = runtime.create_index("index", cfg).await.expect("create");
-    let manifest = read_manifest(backend, index.logical_index_id()).await;
-    (runtime, index, manifest, tree_key(1))
-}
-
-/// Inserts `(rid(n), x)` pairs into bucket 1 and keeps the caller's model in step.
-async fn insert_records(
-    index: &Index<MemoryBackend>,
-    records: &mut Vec<(Bytes, f32)>,
-    items: &[(u8, f32)],
-) {
-    for &(n, x) in items {
-        index.insert(record(&rid(n), x, 1)).await.expect("insert");
-        records.push((rid(n), x));
-    }
-}
-
-/// Drives `split::advance` to completion and returns `(left, right, parent)`.
-async fn complete_split_via_advance(
-    backend: &MemoryBackend,
-    manifest: &IndexManifest,
-    key: &TreeKey,
-    partition: PartitionKey,
-) -> (PartitionKey, PartitionKey, Option<PartitionKey>) {
-    let outcomes = drive_split_to_completion(backend, manifest, key, partition).await;
-    match outcomes.last() {
-        Some(&split::Advance::Completed {
-            left,
-            right,
-            parent,
-        }) => (left, right, parent),
-        other => panic!("expected Completed, got {other:?}"),
-    }
-}
+use crate::support::{CommitFault, MemoryBackend, TestConfig, audit};
 
 /// Runs the persistent-state audit against the caller's record model.
 async fn run_audit(backend: &MemoryBackend, manifest: &IndexManifest, records: &[(Bytes, f32)]) {
@@ -180,35 +135,6 @@ async fn relocate_merge_leaf<T: WriteTxn>(
         .expect("Ready merge targets");
     let moves: Vec<_> = moves.iter().map(LeafMove::entry).collect();
     topology::relocate_raw_leaf_entries(txn, tree_id, &locked, &moves).await
-}
-
-/// Reads one raw leaf drain candidate, protecting its Record Location, inside
-/// the caller's transaction.
-async fn read_raw_drain_candidate<T: WriteTxn>(
-    txn: &mut WriteLogicalTxn<'_, T>,
-    tree_id: TreeId,
-    leaf: PartitionKey,
-    id: Bytes,
-    target: PartitionKey,
-    dimension: usize,
-) -> LeafMove {
-    let raw_leaf_entry =
-        topology::read_raw_leaf_drain_candidates(txn, tree_id, leaf, std::slice::from_ref(&id))
-            .await
-            .expect("read raw candidate")
-            .pop()
-            .flatten()
-            .expect("candidate exists");
-    let routing = topology::read_routing_vector(txn, &id)
-        .await
-        .expect("routing vector");
-    debug_assert_eq!(routing.len(), dimension);
-    LeafMove {
-        record_id: id,
-        raw_leaf_entry,
-        target,
-        routing,
-    }
 }
 
 /// Deletes every id through the public API, keeping the model in step.
@@ -942,7 +868,7 @@ async fn an_internal_merge_drains_into_a_peer_whose_children_merged_away() {
 }
 
 // ---------------------------------------------------------------------------
-// Lifecycle: completion under both backend capability branches.
+// Lifecycle: completion.
 // ---------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1446,15 +1372,8 @@ async fn a_concurrent_delete_conflicts_with_a_drain_batch_and_the_retry_skips_it
         .pop_first()
         .expect("a first entry");
     let mut attempt = write_txn(&backend, &manifest).await;
-    let candidate = read_raw_drain_candidate(
-        &mut attempt,
-        tree_id,
-        source,
-        victim.clone(),
-        target,
-        manifest.config().dimension(),
-    )
-    .await;
+    let candidate =
+        read_raw_drain_candidate(&mut attempt, tree_id, source, victim.clone(), target).await;
     assert!(index.delete(victim.clone()).await.expect("delete"));
     records.retain(|(id, _)| id != &victim);
     relocate_merge_leaf(&mut attempt, &manifest, tree_id, source, &[candidate])
@@ -1543,7 +1462,6 @@ async fn a_concurrent_target_transition_aborts_the_relocate_and_the_next_batch_r
         right,
         kept[0].0.clone(),
         split_target,
-        manifest.config().dimension(),
     )
     .await;
     relocate_merge_leaf(&mut attempt, &manifest, tree_id, right, &[candidate])

@@ -5,12 +5,12 @@
 //! which sorts strictly before all `Partition` bodies (`0x05 / [tree_id] / [pk]`).
 //! Per-tree bijection between `TreeManifest` and `TreeReverse` is therefore
 //! verified directly in `0x04` against each tree's fixed-size `ManifestEntry`,
-//! and every `TreeWalk` takes its `tree_key_hash` and `binding_hash` from
-//! `TreeManifest`, the root authority, rather than from `TreeReverse`. Partition bodies sort by `TreeId`, `PartitionKey`,
-//! then subkind — Header, `LeafCenter` (leaves only), Leaf Entries, Child
-//! Entries, and `ChildDelta`s — with the separate `LeafCounter` family (`0x02`)
-//! merged in ahead of each partition, so the ordered scan accumulates at most
-//! one partition and one tree at a time.
+//! and every `TreeWalk` takes its `tree_key_hash` from `TreeManifest`, the root
+//! authority, rather than from `TreeReverse`. Partition bodies sort by
+//! `TreeId`, `PartitionKey`, then subkind — Header, `LeafCenter` (leaves
+//! only), Leaf Entries, Child Entries, and `ChildDelta`s — with the separate
+//! `LeafCounter` family (`0x02`) merged in ahead of each partition, so the
+//! ordered scan accumulates at most one partition and one tree at a time.
 
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
@@ -27,7 +27,7 @@ use crate::storage::values::{
 };
 
 use super::Context;
-use super::records::{RecordLedger, tree_binding_hash};
+use super::records::RecordLedger;
 
 /// One decoded Leaf Entry with its key context.
 pub(super) struct LeafEntryItem<'a> {
@@ -182,14 +182,6 @@ impl PartitionFacts {
                     None
                 }
             });
-        if self.header.is_none() && self.counter.is_some() {
-            cx.issue_with_hash(
-                VerifyIssueKind::Reachability,
-                tree_key_hash,
-                Some(partition),
-                None,
-            );
-        }
         if let Some(header) = header {
             cx.note_actionable_partition(header);
             if header.validate_for_partition(partition).is_err() {
@@ -307,7 +299,6 @@ impl PartitionSummary {
 struct ManifestEntry {
     root: PartitionKey,
     tree_key_hash: [u8; 32],
-    binding_hash: MultisetDigest,
     saw_reverse: bool,
 }
 
@@ -317,19 +308,12 @@ struct TreeWalk {
     /// Redacted `TreeKey` hash inherited from `TreeManifest` (or the scoped
     /// `verify_tree` key; `[0; 32]` for an orphan tree with no manifest).
     tree_key_hash: [u8; 32],
-    /// Precomputed `tree_binding_hash(tree_key, tree_id)` from `TreeManifest`
-    /// (`None` only for an orphan tree with no `TreeManifest`).
-    binding_hash: Option<MultisetDigest>,
     /// Root Partition Key claimed from `TreeManifest`, if a manifest named
     /// `tree_id`.
     manifest_root: Option<PartitionKey>,
     /// Whether a `TreeReverse(tree_id)` row was observed in `0x04`.
     saw_reverse: bool,
     high_water: Option<u64>,
-    /// Valid `LeafEntry` rows observed in `tree_id` and folded into
-    /// `RecordLedger`, used to fold the leaf-side `(tree_key, tree_id)` binding
-    /// sum once at tree close.
-    observed_leaf_entries: u64,
     /// One summary per partition holding any body, in Partition Key order.
     partitions: BTreeMap<PartitionKey, PartitionSummary>,
     /// The recorded Child Entry edges as `(parent, child)`.
@@ -401,7 +385,6 @@ impl TopologyLedger {
                 slot.insert(ManifestEntry {
                     root,
                     tree_key_hash: tree_key_hash(tree_key),
-                    binding_hash: tree_binding_hash(tree_key.as_bytes(), tree_id),
                     saw_reverse: false,
                 });
             }
@@ -419,7 +402,7 @@ impl TopologyLedger {
     ) {
         if let Some(entry) = self.trees.get_mut(&tree_id) {
             entry.saw_reverse = true;
-            if tree_binding_hash(tree_key.as_bytes(), tree_id) != entry.binding_hash {
+            if tree_key_hash(tree_key) != entry.tree_key_hash {
                 cx.issue(VerifyIssueKind::Membership, Some(tree_key), None, None);
             }
             return;
@@ -434,12 +417,11 @@ impl TopologyLedger {
     pub(super) fn absorb_header(
         &mut self,
         cx: &mut Context<'_>,
-        records: Option<&mut RecordLedger>,
         tree_id: TreeId,
         partition: PartitionKey,
         header: StoredHeader,
     ) {
-        self.open_partition(cx, records, tree_id, partition);
+        self.open_partition(cx, tree_id, partition);
         if let Some(facts) = self.current_facts() {
             facts.absorb_header(header);
         }
@@ -449,12 +431,11 @@ impl TopologyLedger {
     pub(super) fn absorb_leaf_counter(
         &mut self,
         cx: &mut Context<'_>,
-        records: Option<&mut RecordLedger>,
         tree_id: TreeId,
         partition: PartitionKey,
         counter: LeafCounter,
     ) {
-        self.open_partition(cx, records, tree_id, partition);
+        self.open_partition(cx, tree_id, partition);
         if let Some(facts) = self.current_facts() {
             facts.absorb_leaf_counter(counter);
         }
@@ -464,27 +445,27 @@ impl TopologyLedger {
     pub(super) fn absorb_leaf_center(
         &mut self,
         cx: &mut Context<'_>,
-        records: Option<&mut RecordLedger>,
         tree_id: TreeId,
         partition: PartitionKey,
         center: LeafCenter,
     ) {
-        self.open_partition(cx, records, tree_id, partition);
+        self.open_partition(cx, tree_id, partition);
         if let Some(facts) = self.current_facts() {
             facts.absorb_leaf_center(center);
         }
     }
 
     /// Notes one decoded Leaf Entry: counts it and, when a full-index record
-    /// ledger is active, folds it into the streaming conservation sums.
+    /// ledger is active, folds it into the streaming conservation sums under
+    /// the holding tree's `TreeManifest` Tree Key hash.
     pub(super) fn absorb_leaf_entry(
         &mut self,
         cx: &mut Context<'_>,
-        mut records: Option<&mut RecordLedger>,
+        records: Option<&mut RecordLedger>,
         item: LeafEntryItem<'_>,
     ) {
         let (tree_id, partition, id) = (item.tree_id, item.partition, item.id);
-        self.open_partition(cx, records.as_deref_mut(), tree_id, partition);
+        self.open_partition(cx, tree_id, partition);
         if cx.truncated() {
             return;
         }
@@ -493,10 +474,8 @@ impl TopologyLedger {
             if let Some(facts) = walk.current.as_mut() {
                 facts.absorb_leaf_entry(cx, hash, id);
             }
-            if let Some(records) = records
-                && records.observe_leaf_entry(cx, hash, tree_id, partition, id, item.raw_value)
-            {
-                walk.observed_leaf_entries = walk.observed_leaf_entries.saturating_add(1);
+            if let Some(records) = records {
+                records.observe_leaf_entry(cx, hash, tree_id, partition, id, item.raw_value);
             }
         }
     }
@@ -506,13 +485,12 @@ impl TopologyLedger {
     pub(super) fn absorb_child_entry(
         &mut self,
         cx: &mut Context<'_>,
-        records: Option<&mut RecordLedger>,
         tree_id: TreeId,
         partition: PartitionKey,
         child: PartitionKey,
         raw_value: &[u8],
     ) {
-        self.open_partition(cx, records, tree_id, partition);
+        self.open_partition(cx, tree_id, partition);
         if cx.truncated() {
             return;
         }
@@ -538,12 +516,11 @@ impl TopologyLedger {
     pub(super) fn absorb_child_delta(
         &mut self,
         cx: &mut Context<'_>,
-        records: Option<&mut RecordLedger>,
         tree_id: TreeId,
         partition: PartitionKey,
         epoch: u64,
     ) {
-        self.open_partition(cx, records, tree_id, partition);
+        self.open_partition(cx, tree_id, partition);
         if cx.truncated() {
             return;
         }
@@ -555,8 +532,8 @@ impl TopologyLedger {
     /// Closes the open tree and reports every unclaimed `TreeManifest` (along
     /// with any missing `TreeReverse` for those unclaimed manifests) using
     /// each tree's exact redacted `tree_key_hash`.
-    pub(super) fn finish(&mut self, cx: &mut Context<'_>, records: Option<&mut RecordLedger>) {
-        self.close_walk(cx, records);
+    pub(super) fn finish(&mut self, cx: &mut Context<'_>) {
+        self.close_walk(cx);
         for (_tree_id, entry) in std::mem::take(&mut self.trees) {
             if cx.truncated() {
                 break;
@@ -581,12 +558,7 @@ impl TopologyLedger {
 
     /// Ensures the active walk targets `tree_id`, closing the previous tree at
     /// its key-order boundary.
-    fn ensure_tree(
-        &mut self,
-        cx: &mut Context<'_>,
-        records: Option<&mut RecordLedger>,
-        tree_id: TreeId,
-    ) {
+    fn ensure_tree(&mut self, cx: &mut Context<'_>, tree_id: TreeId) {
         if self
             .walk
             .as_ref()
@@ -594,7 +566,7 @@ impl TopologyLedger {
         {
             return;
         }
-        self.close_walk(cx, records);
+        self.close_walk(cx);
         let entry = self.trees.remove(&tree_id);
         if entry.is_some() {
             cx.release_memory(tree_manifest_entry_bytes());
@@ -606,14 +578,8 @@ impl TopologyLedger {
 
     /// Ensures the walk accumulates `partition` of `tree_id`, closing the
     /// previous partition or tree at its key-order boundary.
-    fn open_partition(
-        &mut self,
-        cx: &mut Context<'_>,
-        records: Option<&mut RecordLedger>,
-        tree_id: TreeId,
-        partition: PartitionKey,
-    ) {
-        self.ensure_tree(cx, records, tree_id);
+    fn open_partition(&mut self, cx: &mut Context<'_>, tree_id: TreeId, partition: PartitionKey) {
+        self.ensure_tree(cx, tree_id);
         if let Some(walk) = self.walk.as_mut() {
             walk.open_partition(cx, partition);
         }
@@ -624,9 +590,9 @@ impl TopologyLedger {
         self.walk.as_mut().and_then(|walk| walk.current.as_mut())
     }
 
-    fn close_walk(&mut self, cx: &mut Context<'_>, records: Option<&mut RecordLedger>) {
+    fn close_walk(&mut self, cx: &mut Context<'_>) {
         if let Some(walk) = self.walk.take() {
-            walk.finish(cx, records);
+            walk.finish(cx);
         }
     }
 }
@@ -641,23 +607,16 @@ impl TreeWalk {
     ) -> Self {
         let charged = size_of::<TreeWalk>() as u64;
         cx.charge_memory(charged);
-        let (tree_key_hash, binding_hash, manifest_root, saw_reverse) = match entry {
-            Some(entry) => (
-                entry.tree_key_hash,
-                Some(entry.binding_hash),
-                Some(entry.root),
-                entry.saw_reverse,
-            ),
-            None => (fallback_hash, None, None, false),
+        let (tree_key_hash, manifest_root, saw_reverse) = match entry {
+            Some(entry) => (entry.tree_key_hash, Some(entry.root), entry.saw_reverse),
+            None => (fallback_hash, None, false),
         };
         Self {
             tree_id,
             tree_key_hash,
-            binding_hash,
             manifest_root,
             saw_reverse,
             high_water,
-            observed_leaf_entries: 0,
             partitions: BTreeMap::new(),
             edges: Vec::new(),
             current: None,
@@ -702,17 +661,10 @@ impl TreeWalk {
         self.partitions.insert(partition, summary);
     }
 
-    /// Closes the last partition, folds the tree's leaf-side record binding
-    /// into `records`, charges the transient tree-check state, runs every
-    /// tree-level check, and releases the walk's resident state.
-    fn finish(mut self, cx: &mut Context<'_>, records: Option<&mut RecordLedger>) {
+    /// Closes the last partition, charges the transient tree-check state, runs
+    /// every tree-level check, and releases the walk's resident state.
+    fn finish(mut self, cx: &mut Context<'_>) {
         self.close_partition(cx);
-        if !cx.truncated()
-            && let Some(records) = records
-            && let Some(binding_hash) = self.binding_hash
-        {
-            records.note_tree_leaf_binding_hash(binding_hash, self.observed_leaf_entries);
-        }
         let transients = (self.partitions.len() as u64)
             .saturating_add(self.edges.len() as u64)
             .saturating_mul(size_of::<(PartitionKey, PartitionKey)>() as u64);

@@ -3,7 +3,7 @@
 use bytes::Bytes;
 use ktann::api::{
     DataType, ErrorKind, FieldId, FieldSchema, IndexConfig, IndexName, LogicalIndexId, Metric,
-    PartitionKey, TreeId, Value,
+    Value,
 };
 use ktann::storage::backend::{AdmissionBudget, Backend, HardLimits, ScanLimits, WriteTxn};
 use ktann::storage::keys::{self, LogicalKey, TreeKey};
@@ -18,17 +18,7 @@ use ktann::storage::{
 
 use ktann_memory::{MemoryBackend, MemoryWriteTxn, test_support::TestConfig};
 
-fn id(value: u64) -> LogicalIndexId {
-    LogicalIndexId::new(value).expect("test Logical Index ID is nonzero")
-}
-
-fn pk(value: u64) -> PartitionKey {
-    PartitionKey::new(value).expect("test Partition Key is nonzero")
-}
-
-fn tid(value: u64) -> TreeId {
-    TreeId::new(value).expect("test Tree ID is nonzero")
-}
+use crate::support::builders::{id, pk, tid};
 
 fn manifest() -> IndexManifest {
     IndexManifest::new(

@@ -292,12 +292,9 @@ async fn validation_empty_leaf_only_budgets_and_control() {
         )
         .unwrap();
         let index = bounded.open_index("routing").await.unwrap();
+        // Every traversal reserves its candidate pool before visiting a root.
         let result = index.search(request(2, false)).await;
-        if count == 73 {
-            assert_eq!(result.unwrap_err().kind(), ErrorKind::LimitExceeded);
-        } else {
-            assert_eq!(result.unwrap().hits.len(), count as usize);
-        }
+        assert_eq!(result.unwrap_err().kind(), ErrorKind::LimitExceeded);
         bounded.shutdown().await.unwrap();
         builder.shutdown().await.unwrap();
     }

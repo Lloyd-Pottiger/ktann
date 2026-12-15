@@ -7,7 +7,6 @@
 //! Wave 0 (`EmitShard`) and Wave 1 (`EmitTreeTop` + Pass 3 `EmitRecords`) through
 //! [`super::bulk_units`], and publishes the collected receipts.
 
-use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
@@ -86,71 +85,8 @@ fn bounded_source(
 // Resident vs. Spill Mode Selection & Concurrency Sizing
 // ============================================================================
 
-fn fits_in_memory(
-    index: &IndexManifest,
-    expected_items: u64,
-    shard: &ShardPlan,
-    plan_footprint: usize,
-    build_options: BulkBuildOptions,
-    options: &BulkWorkerOptions,
-) -> bool {
-    if expected_items == 0 {
-        return true;
-    }
-    let effective_mem = options.memory_bytes as u64;
-    let config = index.config();
-    let dim = config.dimension() as u64;
-    let mean_id = shard.sampled_mean_id_bytes;
-    let mean_meta = shard.sampled_mean_meta_bytes;
-    let mean_rec = shard.sampled_mean_record_bytes;
-    let total_shards = u64::from(shard.total_shards).max(1);
-
-    let min_leaf = u64::from(config.min_leaf_partition_entries()).max(1);
-    let max_leaf = u64::from(config.max_leaf_partition_entries()).max(min_leaf);
-    let avg_leaf_rows = min_leaf.saturating_add(max_leaf).div_ceil(2).max(1);
-    let est_total_leaves = expected_items.div_ceil(avg_leaf_rows).max(1);
-    let shard_upper_bytes =
-        est_total_leaves.saturating_mul(dim.saturating_mul(4).saturating_add(64));
-
-    let refine_bytes = if build_options.refinement_rounds > 0 {
-        let conc_shards = (options.parallelism.clamp(1, 8) as u64).min(total_shards);
-        let est_shard_rows = expected_items.div_ceil(total_shards).max(1);
-        let est_shard_leaves = est_shard_rows.div_ceil(min_leaf).max(1);
-        let per_shard = est_shard_rows.saturating_mul(64).saturating_add(
-            est_shard_leaves.saturating_mul(dim.saturating_mul(4).saturating_add(256)),
-        );
-        conc_shards.saturating_mul(per_shard)
-    } else {
-        0
-    };
-
-    // Wave 0 holds rotated `vec` + `loc` + `ShardUpper` + refinement scratch (plus plan during
-    // Scatter before it drops).
-    let wave0_per_row = dim
-        .saturating_mul(4)
-        .saturating_add(mean_meta)
-        .saturating_add(mean_id)
-        .saturating_add(ROW_META_BYTES + LOCATION_ROW_BYTES);
-    let wave0_peak = expected_items
-        .saturating_mul(wave0_per_row)
-        .saturating_add(plan_footprint as u64)
-        .saturating_add(shard_upper_bytes)
-        .saturating_add(refine_bytes);
-
-    // Wave 1 runs after `vec` is freed and holds bucketed `rec` (each a buffered `Record`)
-    // + `loc` + `ShardUpper`.
-    let wave1_per_row = mean_rec
-        .saturating_add(mean_id)
-        .saturating_add(LOCATION_ROW_BYTES)
-        .saturating_add(record_fixed_bytes(config));
-    let wave1_peak = expected_items
-        .saturating_mul(wave1_per_row)
-        .saturating_add(shard_upper_bytes);
-
-    wave0_peak.max(wave1_peak).saturating_add(4096) <= effective_mem
-}
-
-/// Inputs shared by the local driver's memory-bounded concurrency formulas.
+/// Inputs shared by the local driver's mode selection and memory-bounded concurrency
+/// formulas.
 #[derive(Clone, Copy)]
 struct ConcurrencyLimits {
     dim: usize,
@@ -163,10 +99,103 @@ struct ConcurrencyLimits {
     refinement_rounds: u8,
     effective_mem: usize,
     parallelism: usize,
+    /// Whether the build runs in `InMemory` mode; see [`Self::fits_in_memory`].
     in_memory: bool,
 }
 
 impl ConcurrencyLimits {
+    /// Sizes the local driver from `shard`'s sampled footprints, selecting `InMemory` mode
+    /// when the whole build fits `options.memory_bytes`.
+    fn new(
+        config: &IndexConfig,
+        shard: &ShardPlan,
+        expected_items: u64,
+        plan_footprint: usize,
+        build_options: BulkBuildOptions,
+        options: &BulkWorkerOptions,
+    ) -> Self {
+        let mut limits = Self {
+            dim: config.dimension(),
+            mean_id_bytes: shard.sampled_mean_id_bytes,
+            mean_meta_bytes: shard.sampled_mean_meta_bytes,
+            mean_record_bytes: shard.sampled_mean_record_bytes,
+            record_fixed_bytes: record_fixed_bytes(config),
+            min_leaf: config.min_leaf_partition_entries(),
+            refinement_rounds: build_options.refinement_rounds,
+            effective_mem: options.memory_bytes,
+            parallelism: options.parallelism.max(1),
+            in_memory: false,
+        };
+        limits.in_memory = limits.fits_in_memory(
+            expected_items,
+            shard.total_shards,
+            config.max_leaf_partition_entries(),
+            plan_footprint,
+        );
+        limits
+    }
+
+    /// Whether the resident peak of Wave 0 or Wave 1 over `expected_items` records fits
+    /// `effective_mem`.
+    fn fits_in_memory(
+        self,
+        expected_items: u64,
+        total_shards: u32,
+        max_leaf: u32,
+        plan_footprint: usize,
+    ) -> bool {
+        if expected_items == 0 {
+            return true;
+        }
+        let dim = self.dim as u64;
+        let total_shards = u64::from(total_shards).max(1);
+
+        let min_leaf = u64::from(self.min_leaf).max(1);
+        let max_leaf = u64::from(max_leaf).max(min_leaf);
+        let avg_leaf_rows = min_leaf.saturating_add(max_leaf).div_ceil(2).max(1);
+        let est_total_leaves = expected_items.div_ceil(avg_leaf_rows).max(1);
+        let shard_upper_bytes =
+            est_total_leaves.saturating_mul(dim.saturating_mul(4).saturating_add(64));
+
+        let refine_bytes = if self.refinement_rounds > 0 {
+            let conc_shards = (self.parallelism.clamp(1, 8) as u64).min(total_shards);
+            let est_shard_rows = expected_items.div_ceil(total_shards).max(1);
+            let est_shard_leaves = est_shard_rows.div_ceil(min_leaf).max(1);
+            let per_shard = est_shard_rows.saturating_mul(64).saturating_add(
+                est_shard_leaves.saturating_mul(dim.saturating_mul(4).saturating_add(256)),
+            );
+            conc_shards.saturating_mul(per_shard)
+        } else {
+            0
+        };
+
+        // Wave 0 holds rotated `vec` + `loc` + `ShardUpper` + refinement scratch (plus plan
+        // during Scatter before it drops).
+        let wave0_per_row = dim
+            .saturating_mul(4)
+            .saturating_add(self.mean_meta_bytes)
+            .saturating_add(self.mean_id_bytes)
+            .saturating_add(ROW_META_BYTES + LOCATION_ROW_BYTES);
+        let wave0_peak = expected_items
+            .saturating_mul(wave0_per_row)
+            .saturating_add(plan_footprint as u64)
+            .saturating_add(shard_upper_bytes)
+            .saturating_add(refine_bytes);
+
+        // Wave 1 runs after `vec` is freed and holds bucketed `rec` (each a buffered `Record`)
+        // + `loc` + `ShardUpper`.
+        let wave1_per_row = self
+            .mean_record_bytes
+            .saturating_add(self.mean_id_bytes)
+            .saturating_add(LOCATION_ROW_BYTES)
+            .saturating_add(self.record_fixed_bytes);
+        let wave1_peak = expected_items
+            .saturating_mul(wave1_per_row)
+            .saturating_add(shard_upper_bytes);
+
+        wave0_peak.max(wave1_peak).saturating_add(4096) <= self.effective_mem as u64
+    }
+
     /// Returns `(scatter_workers, rows_per_chunk)` bounded by `effective_mem` and `plan_footprint`.
     fn scatter_chunking(self, plan_footprint: usize) -> (usize, usize) {
         let max_conc = self
@@ -303,8 +332,6 @@ struct PipelineContext<B: Backend> {
     kernel: Arc<VectorKernel>,
     store: ShuffleStore,
     hard_limits: HardLimits,
-    effective_mem: usize,
-    parallelism: usize,
     id_buckets: u32,
     limits: ConcurrencyLimits,
 }
@@ -321,7 +348,7 @@ impl<B: Backend> PipelineContext<B> {
         manifest: &IndexManifest,
         shard: &ShardPlan,
         spill_dir: Option<&Path>,
-        build_options: BulkBuildOptions,
+        limits: ConcurrencyLimits,
         options: &BulkWorkerOptions,
     ) -> Result<Arc<Self>> {
         let id_buckets = shard.id_bucket_count();
@@ -338,19 +365,6 @@ impl<B: Backend> PipelineContext<B> {
                 id_buckets,
             )?,
         };
-        let parallelism = options.parallelism.max(1);
-        let limits = ConcurrencyLimits {
-            dim: manifest.config().dimension(),
-            mean_id_bytes: shard.sampled_mean_id_bytes,
-            mean_meta_bytes: shard.sampled_mean_meta_bytes,
-            mean_record_bytes: shard.sampled_mean_record_bytes,
-            record_fixed_bytes: record_fixed_bytes(manifest.config()),
-            min_leaf: manifest.config().min_leaf_partition_entries(),
-            refinement_rounds: build_options.refinement_rounds,
-            effective_mem: options.memory_bytes,
-            parallelism,
-            in_memory: store.is_in_memory(),
-        };
         Ok(Arc::new(Self {
             control: bulk.options().clone(),
             admission: bulk.cpu_admission(),
@@ -358,8 +372,6 @@ impl<B: Backend> PipelineContext<B> {
             kernel: manifest.vector_kernel_arc()?,
             store,
             hard_limits: bulk.backend().hard_limits(),
-            effective_mem: options.memory_bytes,
-            parallelism,
             id_buckets,
             limits,
         }))
@@ -563,13 +575,13 @@ impl<B: Backend> EmitContext<B> {
         env: &StageEnv<B>,
         shard_conc: usize,
     ) -> Result<Vec<UnitReceipt>> {
-        let mut shard_to_unit: HashMap<u32, u32> = HashMap::new();
-        for spec in self.map.units() {
-            if let UnitKind::EmitShard { shard } = spec.kind {
-                shard_to_unit.insert(shard, spec.id);
-            }
-        }
-        if shard_to_unit.is_empty() {
+        let shard_units = self
+            .map
+            .units()
+            .iter()
+            .filter(|u| matches!(u.kind, UnitKind::EmitShard { .. }))
+            .count();
+        if shard_units == 0 {
             return Ok(Vec::new());
         }
         let (ctx_c, map_c) = (Arc::clone(&self.ctx), Arc::clone(&self.map));
@@ -582,9 +594,9 @@ impl<B: Backend> EmitContext<B> {
                 .await?,
         ));
         let (pipeline, sender) = ChunkCommitPipeline::new(env);
-        let eff_conc = shard_conc.min(shard_to_unit.len()).max(1);
-        let intra_shard_parallelism = (self.ctx.parallelism / eff_conc).max(1);
-        let mut all_tallies = Vec::with_capacity(shard_to_unit.len());
+        let eff_conc = shard_conc.min(shard_units).max(1);
+        let intra_shard_parallelism = (self.ctx.limits.parallelism / eff_conc).max(1);
+        let mut all_tallies = Vec::with_capacity(shard_units);
         let body: Result<Vec<(u32, UnitTally)>> = async {
             loop {
                 let (cursor_c, ctx_c) = (Arc::clone(&cursor), Arc::clone(&self.ctx));
@@ -600,7 +612,7 @@ impl<B: Backend> EmitContext<B> {
                 };
                 let batch_units: Vec<u32> = batch
                     .range()
-                    .filter_map(|s| shard_to_unit.get(&s).copied())
+                    .filter_map(|s| self.map.unit_for_shard(s))
                     .collect();
                 if batch_units.is_empty() {
                     continue;
@@ -647,7 +659,7 @@ impl<B: Backend> EmitContext<B> {
         }
         let (pipeline, sender) = ChunkCommitPipeline::new(env);
         let outputs = self
-            .run_unit_batch(ids, 1, self.ctx.parallelism, &sender, None)
+            .run_unit_batch(ids, 1, self.ctx.limits.parallelism, &sender, None)
             .await;
         drop(sender);
         let outputs = pipeline.finish(outputs).await?;
@@ -670,13 +682,13 @@ impl<B: Backend> EmitContext<B> {
         F: Fn() -> I + Send + Sync + 'static,
         I: Iterator<Item = Result<Record>>,
     {
-        let mut bucket_to_unit: HashMap<u32, u32> = HashMap::new();
-        for spec in self.map.units() {
-            if let UnitKind::EmitRecords { bucket } = spec.kind {
-                bucket_to_unit.insert(bucket, spec.id);
-            }
-        }
-        if bucket_to_unit.is_empty() {
+        let record_units = self
+            .map
+            .units()
+            .iter()
+            .filter(|u| matches!(u.kind, UnitKind::EmitRecords { .. }))
+            .count();
+        if record_units == 0 {
             return Ok(Vec::new());
         }
         let (ctx_c, map_c) = (Arc::clone(&self.ctx), Arc::clone(&self.map));
@@ -706,9 +718,9 @@ impl<B: Backend> EmitContext<B> {
                 .await?,
         ));
         let (pipeline, sender) = ChunkCommitPipeline::new(env);
-        let eff_conc = records_conc.min(bucket_to_unit.len()).max(1);
-        let memory_share = (self.ctx.effective_mem / eff_conc).max(1);
-        let mut all_tallies = Vec::with_capacity(bucket_to_unit.len());
+        let eff_conc = records_conc.min(record_units).max(1);
+        let memory_share = (self.ctx.limits.effective_mem / eff_conc).max(1);
+        let mut all_tallies = Vec::with_capacity(record_units);
         let body: Result<Vec<(u32, UnitTally)>> = async {
             loop {
                 let cursor_c = Arc::clone(&cursor);
@@ -722,14 +734,13 @@ impl<B: Backend> EmitContext<B> {
                 let Some(batch) = batch else {
                     break;
                 };
-                let mut batch_units = Vec::new();
-                for b in batch.range() {
-                    if let Some(&unit_id) = bucket_to_unit.get(&b) {
-                        batch_units.push((b, unit_id));
-                    } else {
-                        batch.assert_empty_bucket(b)?;
-                    }
-                }
+                // Buckets without a unit are empty in the Shard Map; a Pass 3 record
+                // landing there leaves a non-empty bucket short of its locations, which
+                // that bucket's lockstep join rejects as `InvalidArgument`.
+                let batch_units: Vec<(u32, u32)> = batch
+                    .range()
+                    .filter_map(|b| Some((b, self.map.unit_for_bucket(b)?)))
+                    .collect();
                 let batch = Arc::new(batch);
                 let tallies = self
                     .run_record_batch(batch_units, eff_conc, memory_share, &sender, batch)
@@ -921,15 +932,15 @@ where
     let plan_elapsed = plan_start.elapsed();
     let plan_footprint = plan.footprint_bytes(&shard);
 
-    let resident = fits_in_memory(
-        index,
-        expected_items,
+    let limits = ConcurrencyLimits::new(
+        index.config(),
         &shard,
+        expected_items,
         plan_footprint,
         build_options,
         options,
     );
-    let scratch = if resident {
+    let scratch = if limits.in_memory {
         None
     } else {
         if shard.total_shards > MAX_LOCAL_PARTITIONS
@@ -946,7 +957,7 @@ where
     };
     let spill_dir = scratch.as_ref().and_then(ScratchDir::path);
 
-    let ctx = PipelineContext::new(bulk, index, &shard, spill_dir, build_options, options)?;
+    let ctx = PipelineContext::new(bulk, index, &shard, spill_dir, limits, options)?;
     let mut result = run_pipeline_body(
         bulk,
         ctx,
@@ -993,7 +1004,6 @@ where
     let expected_items = request.expected_items();
     let mut report = BulkBuildReport {
         in_memory_mode: ctx.store.is_in_memory(),
-        rotation_seed: *index.rotation_seed(),
         plan: plan_elapsed,
         ..BulkBuildReport::default()
     };

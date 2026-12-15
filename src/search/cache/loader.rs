@@ -20,7 +20,7 @@ use crate::storage::{LogicalRange, LogicalReader, LogicalScanCursor, RawScanPage
 
 use super::internal::{BodyEntries, CachedBody, InternalBody, InternalBodyBuilder, SoaBuffers};
 use super::leaf::LeafBodyBuilder;
-use super::store::{CacheKey, CacheKeyRef, PartitionCache, PartitionKind};
+use super::store::{CacheKey, PartitionCache, PartitionKind};
 
 /// One bounded page of a complete body scan.
 ///
@@ -960,7 +960,7 @@ async fn resolve_internal_bodies<R: LogicalReader>(
         Some(cache) => cache.lookup_batch(bodies.len(), |i| {
             let (partition, header) = bodies[i];
             (
-                CacheKeyRef::new(index, tree_id, partition, PartitionKind::Internal),
+                CacheKey::new(index, tree_id, partition, PartitionKind::Internal),
                 header.cache_epoch(),
             )
         }),

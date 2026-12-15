@@ -97,7 +97,7 @@ define_label_enum! {
 define_label_enum! {
     /// Disjoint phases of one foreground mutation attempt.
     pub(crate) enum MutationStage {
-        /// Snapshot routing and update-protected route validation.
+        /// Snapshot routing to target leaves.
         Routing => "routing",
         /// Existing Location reads and advisory membership prefetch.
         Prefetch => "prefetch",

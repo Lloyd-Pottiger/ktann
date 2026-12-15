@@ -147,23 +147,21 @@ impl RetryPolicy {
         failed_attempts: u32,
         cancel: Option<&CancellationToken>,
     ) -> Result<()> {
-        if cancel.is_some_and(CancellationToken::is_cancelled) {
+        let Some(token) = cancel else {
+            self.wait(failed_attempts).await;
+            return Ok(());
+        };
+        if token.is_cancelled() {
             return Err(Error::new(ErrorKind::Cancelled));
         }
         let jittered = backoff_delay(self.initial_backoff, self.max_backoff, failed_attempts);
         if jittered.is_zero() {
             return Ok(());
         }
-        match cancel {
-            Some(token) => tokio::select! {
-                biased;
-                () = token.cancelled() => Err(Error::new(ErrorKind::Cancelled)),
-                () = tokio::time::sleep(jittered) => Ok(()),
-            },
-            None => {
-                tokio::time::sleep(jittered).await;
-                Ok(())
-            }
+        tokio::select! {
+            biased;
+            () = token.cancelled() => Err(Error::new(ErrorKind::Cancelled)),
+            () = tokio::time::sleep(jittered) => Ok(()),
         }
     }
 

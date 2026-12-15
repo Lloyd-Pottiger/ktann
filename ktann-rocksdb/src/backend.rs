@@ -36,8 +36,8 @@ use ktann::api::{Error, ErrorKind, Result};
 use ktann::storage::TransactionSize;
 use ktann::storage::backend::{
     AdmissionBudget, Backend, CommitStart, HardLimits, Mutation, MutationOp, PreparedMutation,
-    ReadOps, ReadTxn, ScanLimits, ScanPage, ScanPageBuilder, WriteTxn, add_le, add_le_assign,
-    coalesce_range, sorted_ranges_contain,
+    ReadOps, ReadTxn, ScanLimits, ScanPage, ScanPageBuilder, WriteTxn, add_le, coalesce_range,
+    fold_adds, sorted_ranges_contain,
 };
 use ktann::storage::keys::KeyRange;
 use rocksdb::{
@@ -338,12 +338,9 @@ impl fmt::Debug for RocksDbReadTxn<'_> {
 /// reads; reads that need storage IO, scans, and the group commit acquire a
 /// blocking permit only across one synchronous native call.
 pub struct RocksDbWriteTxn<'backend> {
-    database: &'backend DB,
-    default_cf: &'backend ColumnFamily,
-    snapshot: SnapshotWithThreadMode<'backend, DB>,
+    /// Snapshot reads beneath the overlay.
+    view: RocksDbReadTxn<'backend>,
     writer: WriterSnapshot<'backend, CommitPayload>,
-    prefix: &'backend PhysicalPrefix,
-    blocking: &'backend BlockingPool,
     conflicts: &'backend ConflictTracker<CommitPayload>,
     /// Physical keys whose later concurrent writes or clears abort this commit.
     protected: BTreeSet<Bytes>,
@@ -412,12 +409,14 @@ impl Backend for RocksDbBackend {
         let default_cf = default_column_family(&self.database)?;
         let (snapshot, writer) = self.conflicts.begin(|| self.database.snapshot())?;
         Ok(RocksDbWriteTxn {
-            database: &self.database,
-            default_cf,
-            snapshot,
+            view: RocksDbReadTxn {
+                database: &self.database,
+                default_cf,
+                snapshot,
+                prefix: &self.prefix,
+                blocking: &self.blocking,
+            },
             writer,
-            prefix: &self.prefix,
-            blocking: &self.blocking,
             conflicts: &self.conflicts,
             protected: BTreeSet::new(),
             writes: BTreeMap::new(),
@@ -432,13 +431,7 @@ impl Backend for RocksDbBackend {
 impl ReadOps for RocksDbReadTxn<'_> {
     async fn get(&mut self, key: Bytes) -> Result<Option<Bytes>> {
         let key = self.prefix.encode_key(&key)?;
-        snapshot_get(
-            &self.snapshot,
-            (self.database, self.default_cf),
-            self.blocking,
-            &key,
-        )
-        .await
+        self.get_physical(&key).await
     }
 
     async fn batch_get(&mut self, keys: Vec<Bytes>) -> Result<Vec<Option<Bytes>>> {
@@ -448,14 +441,7 @@ impl ReadOps for RocksDbReadTxn<'_> {
         for key in &keys {
             self.prefix.check_key_len(key)?;
         }
-        snapshot_batch_get(
-            &self.snapshot,
-            (self.database, self.default_cf),
-            self.prefix,
-            self.blocking,
-            &keys,
-        )
-        .await
+        self.batch_get_checked(&keys).await
     }
 
     async fn scan(&mut self, range: &KeyRange, limits: ScanLimits) -> Result<ScanPage> {
@@ -487,20 +473,80 @@ impl ReadOps for RocksDbReadTxn<'_> {
         ranges: &[KeyRange],
         limits: ScanLimits,
     ) -> Result<(Vec<Option<Bytes>>, Vec<ScanPage>)> {
-        snapshot_batch_get_and_scan(
-            &self.snapshot,
-            (self.database, self.default_cf),
-            self.prefix,
-            self.blocking,
-            &keys,
-            ranges,
-            limits,
-        )
-        .await
+        for key in &keys {
+            self.prefix.check_key_len(key)?;
+        }
+        match prepare_batch_scan_ranges(self.prefix, ranges, limits)? {
+            PreparedBatchScan::Immediate(pages) => {
+                if keys.is_empty() {
+                    return Ok((Vec::new(), pages));
+                }
+                let values = self.batch_get_checked(&keys).await?;
+                Ok((values, pages))
+            }
+            // Both run against the snapshot under a single blocking permit.
+            PreparedBatchScan::Execute(physical_ranges) => {
+                let permit = self.blocking.acquire().await?;
+                let db_cf = (self.database, self.default_cf);
+                permit.run(|| {
+                    let values = if keys.is_empty() {
+                        Vec::new()
+                    } else {
+                        batch_get(&self.snapshot, db_cf, self.prefix, &keys)?
+                    };
+                    let pages = batch_scan(&self.snapshot, self.prefix, &physical_ranges, limits)?;
+                    Ok((values, pages))
+                })
+            }
+        }
     }
 }
 
 impl ReadTxn for RocksDbReadTxn<'_> {}
+
+impl RocksDbReadTxn<'_> {
+    /// Reads one physical key, inline when it is resident in the memtable or
+    /// block cache and otherwise under a blocking permit.
+    ///
+    /// The memory-only read never performs storage IO, so it runs on the async
+    /// worker without a permit or a `block_in_place` worker hand-off. A key it
+    /// cannot serve is re-read with `ReadTier::All` from the same snapshot, so
+    /// the result equals a single blocking read.
+    async fn get_physical(&self, key: &[u8]) -> Result<Option<Bytes>> {
+        let read_options = resident_read_options(&self.snapshot);
+        let db_cf = (self.database, self.default_cf);
+        if let Some(value) = self
+            .blocking
+            .run_resident(|| get_resident(db_cf, &read_options, key))?
+        {
+            return Ok(value);
+        }
+        let permit = self.blocking.acquire().await?;
+        permit.run(|| get(&self.snapshot, key))
+    }
+
+    /// Reads nonempty, length-checked logical `keys`: a batch of at most
+    /// `MAX_RESIDENT_PROBE_KEYS` keys is first probed inline with per-key
+    /// memory-only reads (see [`Self::get_physical`]) until the first key that
+    /// needs storage IO; every key not served by the probe is read with
+    /// `MultiGet` under one blocking permit. Results are in caller order.
+    async fn batch_get_checked(&self, keys: &[Bytes]) -> Result<Vec<Option<Bytes>>> {
+        let db_cf = (self.database, self.default_cf);
+        let mut values = if keys.len() <= MAX_RESIDENT_PROBE_KEYS {
+            self.blocking
+                .run_resident(|| batch_get_resident(&self.snapshot, db_cf, self.prefix, keys))?
+        } else {
+            Vec::new()
+        };
+        if values.len() == keys.len() {
+            return Ok(values);
+        }
+        let rest = &keys[values.len()..];
+        let permit = self.blocking.acquire().await?;
+        values.extend(permit.run(|| batch_get(&self.snapshot, db_cf, self.prefix, rest))?);
+        Ok(values)
+    }
+}
 
 impl RocksDbWriteTxn<'_> {
     fn has_overlay(&self) -> bool {
@@ -509,7 +555,7 @@ impl RocksDbWriteTxn<'_> {
 
     fn prepare(&self, mutation: Mutation) -> Result<PreparedMutation> {
         PreparedMutation::new(mutation, ROCKSDB_MAX_VALUE_BYTES, |key| {
-            self.prefix.encode_key(key)
+            self.view.prefix.encode_key(key)
         })
     }
 
@@ -519,7 +565,7 @@ impl RocksDbWriteTxn<'_> {
         let (prepared, size) = PreparedMutation::batch(
             mutations,
             self.size,
-            self.prefix.admission_budget(),
+            self.view.prefix.admission_budget(),
             |mutation| self.prepare(mutation),
         )?;
         self.size = size;
@@ -565,60 +611,25 @@ impl RocksDbWriteTxn<'_> {
 
 impl ReadOps for RocksDbWriteTxn<'_> {
     async fn get(&mut self, key: Bytes) -> Result<Option<Bytes>> {
-        let physical = self.prefix.encode_key(&key)?;
-        if !self.has_overlay() {
-            return snapshot_get(
-                &self.snapshot,
-                (self.database, self.default_cf),
-                self.blocking,
-                &physical,
-            )
-            .await;
-        }
+        let physical = self.view.prefix.encode_key(&key)?;
         match self.writes.get(&physical) {
             Some(StagedWrite::Put(value)) => Ok(Some(value.clone())),
             Some(StagedWrite::Delete) => Ok(None),
             Some(StagedWrite::Add(operands)) => {
-                let base = snapshot_get(
-                    &self.snapshot,
-                    (self.database, self.default_cf),
-                    self.blocking,
-                    &physical,
-                )
-                .await?;
+                let base = self.view.get_physical(&physical).await?;
                 Ok(Some(fold_adds(base.as_deref(), operands)))
             }
-            None => {
-                if sorted_ranges_contain(&self.clears, &physical) {
-                    return Ok(None);
-                }
-                snapshot_get(
-                    &self.snapshot,
-                    (self.database, self.default_cf),
-                    self.blocking,
-                    &physical,
-                )
-                .await
-            }
+            None if sorted_ranges_contain(&self.clears, &physical) => Ok(None),
+            None => self.view.get_physical(&physical).await,
         }
     }
 
     async fn batch_get(&mut self, keys: Vec<Bytes>) -> Result<Vec<Option<Bytes>>> {
-        if keys.is_empty() {
-            return Ok(Vec::new());
+        if !self.has_overlay() {
+            return self.view.batch_get(keys).await;
         }
         for key in &keys {
-            self.prefix.check_key_len(key)?;
-        }
-        if !self.has_overlay() {
-            return snapshot_batch_get(
-                &self.snapshot,
-                (self.database, self.default_cf),
-                self.prefix,
-                self.blocking,
-                &keys,
-            )
-            .await;
+            self.view.prefix.check_key_len(key)?;
         }
 
         let mut values: Vec<Option<Bytes>> = vec![None; keys.len()];
@@ -626,7 +637,7 @@ impl ReadOps for RocksDbWriteTxn<'_> {
         let mut snapshot_keys: Vec<Bytes> = Vec::new();
 
         for (index, logical_key) in keys.into_iter().enumerate() {
-            let physical = self.prefix.encode_key(&logical_key)?;
+            let physical = self.view.prefix.encode_key(&logical_key)?;
             match self.writes.get(&physical) {
                 Some(StagedWrite::Put(value)) => values[index] = Some(value.clone()),
                 Some(StagedWrite::Delete) => {}
@@ -644,14 +655,7 @@ impl ReadOps for RocksDbWriteTxn<'_> {
         }
 
         if !snapshot_keys.is_empty() {
-            let fetched = snapshot_batch_get(
-                &self.snapshot,
-                (self.database, self.default_cf),
-                self.prefix,
-                self.blocking,
-                &snapshot_keys,
-            )
-            .await?;
+            let fetched = self.view.batch_get_checked(&snapshot_keys).await?;
             for ((index, add_physical), base) in snapshot_indices.into_iter().zip(fetched) {
                 values[index] = match add_physical {
                     Some(physical) => {
@@ -668,19 +672,19 @@ impl ReadOps for RocksDbWriteTxn<'_> {
     }
 
     async fn scan(&mut self, range: &KeyRange, limits: ScanLimits) -> Result<ScanPage> {
+        if !self.has_overlay() {
+            return self.view.scan(range, limits).await;
+        }
         limits.validate()?;
-        let range = self.prefix.encode_range(range)?;
+        let range = self.view.prefix.encode_range(range)?;
         if range.start.as_ref() >= range.end.as_ref() {
             return empty_scan_page(limits);
         }
-        let permit = self.blocking.acquire().await?;
-        if !self.has_overlay() {
-            return permit.run(|| scan(&self.snapshot, self.prefix, &range, limits));
-        }
+        let permit = self.view.blocking.acquire().await?;
         permit.run(|| {
             scan_with_overlay(
-                &self.snapshot,
-                self.prefix,
+                &self.view.snapshot,
+                self.view.prefix,
                 &self.writes,
                 &self.clears,
                 &range,
@@ -694,19 +698,18 @@ impl ReadOps for RocksDbWriteTxn<'_> {
         ranges: &[KeyRange],
         limits: ScanLimits,
     ) -> Result<Vec<ScanPage>> {
-        let physical_ranges = match prepare_batch_scan_ranges(self.prefix, ranges, limits)? {
+        if !self.has_overlay() {
+            return self.view.batch_scan(ranges, limits).await;
+        }
+        let physical_ranges = match prepare_batch_scan_ranges(self.view.prefix, ranges, limits)? {
             PreparedBatchScan::Immediate(pages) => return Ok(pages),
             PreparedBatchScan::Execute(ranges) => ranges,
         };
-        let permit = self.blocking.acquire().await?;
-        if !self.has_overlay() {
-            return permit
-                .run(|| batch_scan(&self.snapshot, self.prefix, &physical_ranges, limits));
-        }
+        let permit = self.view.blocking.acquire().await?;
         permit.run(|| {
             batch_scan_with_overlay(
-                &self.snapshot,
-                self.prefix,
+                &self.view.snapshot,
+                self.view.prefix,
                 &self.writes,
                 &self.clears,
                 &physical_ranges,
@@ -721,67 +724,21 @@ impl ReadOps for RocksDbWriteTxn<'_> {
         ranges: &[KeyRange],
         limits: ScanLimits,
     ) -> Result<(Vec<Option<Bytes>>, Vec<ScanPage>)> {
-        if self.has_overlay() {
-            limits.validate()?;
-            let values = if keys.is_empty() {
-                Vec::new()
-            } else {
-                self.batch_get(keys).await?
-            };
-            let pages = if ranges.is_empty() {
-                Vec::new()
-            } else {
-                self.batch_scan(ranges, limits).await?
-            };
-            return Ok((values, pages));
+        if !self.has_overlay() {
+            return self.view.batch_get_and_scan(keys, ranges, limits).await;
         }
-        snapshot_batch_get_and_scan(
-            &self.snapshot,
-            (self.database, self.default_cf),
-            self.prefix,
-            self.blocking,
-            &keys,
-            ranges,
-            limits,
-        )
-        .await
-    }
-}
-
-/// Runs `batch_get` and `batch_scan` against one plain RocksDB snapshot under
-/// a single [`BlockingPool`] permit.
-async fn snapshot_batch_get_and_scan(
-    snapshot: &SnapshotWithThreadMode<'_, DB>,
-    db_cf: (&DB, &ColumnFamily),
-    prefix: &PhysicalPrefix,
-    blocking: &BlockingPool,
-    keys: &[Bytes],
-    ranges: &[KeyRange],
-    limits: ScanLimits,
-) -> Result<(Vec<Option<Bytes>>, Vec<ScanPage>)> {
-    for key in keys {
-        prefix.check_key_len(key)?;
-    }
-    match prepare_batch_scan_ranges(prefix, ranges, limits)? {
-        PreparedBatchScan::Immediate(pages) => {
-            if keys.is_empty() {
-                return Ok((Vec::new(), pages));
-            }
-            let values = snapshot_batch_get(snapshot, db_cf, prefix, blocking, keys).await?;
-            Ok((values, pages))
-        }
-        PreparedBatchScan::Execute(physical_ranges) => {
-            let permit = blocking.acquire().await?;
-            permit.run(|| {
-                let values = if keys.is_empty() {
-                    Vec::new()
-                } else {
-                    batch_get(snapshot, db_cf, prefix, keys)?
-                };
-                let pages = batch_scan(snapshot, prefix, &physical_ranges, limits)?;
-                Ok((values, pages))
-            })
-        }
+        limits.validate()?;
+        let values = if keys.is_empty() {
+            Vec::new()
+        } else {
+            self.batch_get(keys).await?
+        };
+        let pages = if ranges.is_empty() {
+            Vec::new()
+        } else {
+            self.batch_scan(ranges, limits).await?
+        };
+        Ok((values, pages))
     }
 }
 
@@ -789,31 +746,9 @@ impl WriteTxn for RocksDbWriteTxn<'_> {
     fn protect(&mut self, keys: &[Bytes]) -> Result<()> {
         let physical = keys
             .iter()
-            .map(|key| self.prefix.encode_key(key))
+            .map(|key| self.view.prefix.encode_key(key))
             .collect::<Result<Vec<_>>>()?;
         self.protected.extend(physical);
-        Ok(())
-    }
-
-    async fn put(&mut self, key: Bytes, value: Bytes) -> Result<()> {
-        let mutation = self.prepare(Mutation::Put { key, value })?;
-        let charge =
-            self.size
-                .with_charge(1, mutation.charged_bytes()?, self.prefix.admission_budget())?;
-        self.size = charge;
-        self.apply_prepared(mutation);
-        self.point_writes = true;
-        Ok(())
-    }
-
-    async fn delete(&mut self, key: Bytes) -> Result<()> {
-        let mutation = self.prepare(Mutation::Delete { key })?;
-        let charge =
-            self.size
-                .with_charge(1, mutation.charged_bytes()?, self.prefix.admission_budget())?;
-        self.size = charge;
-        self.apply_prepared(mutation);
-        self.point_writes = true;
         Ok(())
     }
 
@@ -834,8 +769,8 @@ impl WriteTxn for RocksDbWriteTxn<'_> {
         }
         // The prefix encoding preserves order, so the physical run spans
         // `[encode(first), successor(encode(last)))`.
-        let start = self.prefix.encode_key(first)?.to_vec();
-        let mut end = self.prefix.encode_key(last)?.to_vec();
+        let start = self.view.prefix.encode_key(first)?.to_vec();
+        let mut end = self.view.prefix.encode_key(last)?.to_vec();
         end.push(0);
         self.stage_batch(
             kvs.into_iter()
@@ -850,7 +785,7 @@ impl WriteTxn for RocksDbWriteTxn<'_> {
         if range.start() >= range.end() {
             return Ok(());
         }
-        let physical = self.prefix.encode_range(range)?;
+        let physical = self.view.prefix.encode_range(range)?;
         let bytes = physical
             .start
             .len()
@@ -858,7 +793,7 @@ impl WriteTxn for RocksDbWriteTxn<'_> {
             .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
         self.size = self
             .size
-            .with_charge(1, bytes, self.prefix.admission_budget())?;
+            .with_charge(1, bytes, self.view.prefix.admission_budget())?;
         self.writes.retain(|key, _| {
             key.as_ref() < physical.start.as_ref() || key.as_ref() >= physical.end.as_ref()
         });
@@ -888,10 +823,14 @@ impl WriteTxn for RocksDbWriteTxn<'_> {
             durable,
         };
 
-        let database = self.database;
-        let default_cf = self.default_cf;
-        let blocking = self.blocking;
-        drop(self.snapshot);
+        let RocksDbReadTxn {
+            database,
+            default_cf,
+            snapshot,
+            blocking,
+            ..
+        } = self.view;
+        drop(snapshot);
 
         let result = self
             .conflicts
@@ -980,23 +919,6 @@ fn publish_group(
     database
         .write_opt(batch, &write_options)
         .map_err(map_commit_error)
-}
-
-/// Folds `Add` operands in order on top of `base` (absent reads as zero) using `add_le_assign`.
-fn fold_adds(base: Option<&[u8]>, operands: &[Bytes]) -> Bytes {
-    let mut iter = operands.iter();
-    let Some(first) = iter.next() else {
-        return base.map(Bytes::copy_from_slice).unwrap_or_default();
-    };
-    let mut sum = Vec::with_capacity(first.len());
-    if let Some(existing) = base {
-        sum.extend_from_slice(&existing[..existing.len().min(first.len())]);
-    }
-    add_le_assign(&mut sum, first);
-    for operand in iter {
-        add_le_assign(&mut sum, operand);
-    }
-    Bytes::from(sum)
 }
 
 /// Result of prevalidating a batched scan before acquiring a blocking slot.
@@ -1101,59 +1023,12 @@ fn batch_get_resident(
     Ok(values)
 }
 
-/// Reads one physical key from `snapshot`, inline when it is resident in the
-/// memtable or block cache and otherwise under a blocking permit.
-///
-/// The memory-only read never performs storage IO, so it runs on the async
-/// worker without a permit or a `block_in_place` worker hand-off. A key it
-/// cannot serve is re-read with `ReadTier::All` from the same snapshot, so
-/// the result equals a single blocking read.
-async fn snapshot_get(
-    snapshot: &SnapshotWithThreadMode<'_, DB>,
-    db_cf: (&DB, &ColumnFamily),
-    blocking: &BlockingPool,
-    key: &[u8],
-) -> Result<Option<Bytes>> {
-    let read_options = resident_read_options(snapshot);
-    if let Some(value) = blocking.run_resident(|| get_resident(db_cf, &read_options, key))? {
-        return Ok(value);
-    }
-    let permit = blocking.acquire().await?;
-    permit.run(|| get(snapshot, key))
-}
-
 /// Largest batch probed inline. Per-key memory-only reads cost about 1.5x the
 /// CPU of one `MultiGet` and run without yielding on an async worker, so
 /// larger batches go straight to the blocking `MultiGet`. The cap still covers
 /// a default-beam metadata wave (about 200 `LeafCounter` keys), the batch the
 /// inline probe exists for.
 const MAX_RESIDENT_PROBE_KEYS: usize = 256;
-
-/// Reads `keys` from `snapshot`: a batch of at most `MAX_RESIDENT_PROBE_KEYS`
-/// keys is first probed inline with per-key memory-only reads (see
-/// [`snapshot_get`]) until the first key that needs storage IO; every key not
-/// served by the probe is read with `MultiGet` under one blocking permit.
-/// Results are in caller order.
-async fn snapshot_batch_get(
-    snapshot: &SnapshotWithThreadMode<'_, DB>,
-    db_cf: (&DB, &ColumnFamily),
-    prefix: &PhysicalPrefix,
-    blocking: &BlockingPool,
-    keys: &[Bytes],
-) -> Result<Vec<Option<Bytes>>> {
-    let mut values = if keys.len() <= MAX_RESIDENT_PROBE_KEYS {
-        blocking.run_resident(|| batch_get_resident(snapshot, db_cf, prefix, keys))?
-    } else {
-        Vec::new()
-    };
-    if values.len() == keys.len() {
-        return Ok(values);
-    }
-    let rest = &keys[values.len()..];
-    let permit = blocking.acquire().await?;
-    values.extend(permit.run(|| batch_get(snapshot, db_cf, prefix, rest))?);
-    Ok(values)
-}
 
 /// Scatters deduplicated native multi-get results back to caller positions.
 fn scatter_batch_values<V>(
@@ -1417,26 +1292,8 @@ fn scan_range_with_overlay(
         let (physical_key, owned_value, borrowed_value): (&[u8], Option<Bytes>, Option<&[u8]>) =
             match (db_key, ov_key) {
                 (None, None) => break,
-                (Some(_), None) => {
-                    let (dk, dv) = iterator.item().expect("checked above");
-                    if !admit_scan_item(
-                        prefix,
-                        dk,
-                        dv,
-                        limits,
-                        byte_limit,
-                        &mut slab,
-                        spans,
-                        &mut total_bytes,
-                    )? {
-                        continued = true;
-                        break;
-                    }
-                    iterator.next();
-                    iter_done = skip_cleared(iterator, clears, range.end.as_ref());
-                    continue;
-                }
-                (Some(dk), Some(ok)) if dk < ok => {
+                // The next committed key precedes any staged write.
+                (Some(dk), ok) if ok.is_none_or(|ok| dk < ok) => {
                     let (dk, dv) = iterator.item().expect("checked above");
                     if !admit_scan_item(
                         prefix,
@@ -1473,7 +1330,8 @@ fn scan_range_with_overlay(
                         None => continue,
                     }
                 }
-                (_, Some(_)) => {
+                // A staged write precedes any committed key.
+                _ => {
                     let (ov_k, op) = overlay.next().expect("peeked above");
                     match op {
                         StagedWrite::Put(v) => (ov_k.as_ref(), None, Some(v.as_ref())),

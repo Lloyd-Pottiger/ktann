@@ -167,7 +167,7 @@ async fn quality<B: Backend>(
     json!({"recall_at_100": recall / queries.len() as f64, "query_count": queries.len(), "per_query_recall": per_query, "untimed_coverage": diagnostic_coverage,
         "recall_min": sorted_recall[0], "recall_p05": sorted_recall[(sorted_recall.len()-1)*5/100],
         "recall_p50": sorted_recall[(sorted_recall.len()-1)*50/100],
-        "verified_records": coverage.objects.vector_records, "verified_partitions": coverage.objects.partitions,
+        "verified_records": coverage.objects.vector_records, "verified_partitions": coverage.topology.partitions,
         "partitions_by_level": coverage.topology.partitions_by_level, "entries_by_level": coverage.topology.entries_by_level,
         "max_level": coverage.topology.max_level, "wall_seconds": elapsed, "cpu_seconds": after.cpu_seconds_since(resources),
         "peak_rss_bytes": after.peak_rss_bytes(), "p50_ms": latencies[(latencies.len()-1)*50/100],

@@ -41,7 +41,8 @@ and exact atomic moves during draining preserve membership correctness.
 Exposure and drain batches protect only partition structure, and leaf counts
 move through commutative Leaf Counter adds
 ([ADR 0032](0032-protect-structure-add-aggregates.md)). Redirected foreground
-writes validate only `Header(target)`'s inline `ReceivingSplit { source }`, so
+writes check `Header(target)`'s inline `ReceivingSplit { source }` and protect
+only that Header, so
 they never conflict with draining except on the same moved entry, and a
 continuously written source still exposes and drains. Exact source count zero,
 read with the source's Leaf Counter protected, is the sole proof of emptiness;

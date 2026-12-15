@@ -672,8 +672,9 @@ pub(super) enum DrainOutcome {
 
 /// Unified finalization outcome consumed by [`finish_drain_step`].
 pub(super) enum FinalizeStep {
-    /// Finalization completed (by this transaction or a peer); carries extra followups.
-    Completed(Vec<PartitionKey>),
+    /// Finalization completed (by this transaction or a peer); carries the
+    /// completed step's status and extra followups.
+    Completed(StepOutcome),
     /// Source count is unexpectedly non-zero; continue draining.
     NotDrained,
 }
@@ -689,7 +690,8 @@ pub(super) fn observe_committed_batch(kind: FixupKind, outcome: &DrainOutcome) {
 }
 
 /// Shared `DrainOutcome -> remaining == 0 -> finalize -> StepOutcome` chaining
-/// used by both the split and merge state machines.
+/// used by both the split and merge state machines. A source that advanced
+/// concurrently reports `on_source_advanced`'s completed outcome.
 ///
 /// When finalization fails after this step's drain batch committed (`moved >
 /// 0`), the step still reports `Drained` with the batch's followups, so the
@@ -697,7 +699,7 @@ pub(super) fn observe_committed_batch(kind: FixupKind, outcome: &DrainOutcome) {
 /// and retries finalization, reporting a persistent failure itself.
 pub(super) async fn finish_drain_step<F, Fut>(
     drain: DrainOutcome,
-    on_source_advanced: impl FnOnce() -> Vec<PartitionKey>,
+    on_source_advanced: impl FnOnce() -> StepOutcome,
     finalize: F,
 ) -> StepResult
 where
@@ -709,32 +711,39 @@ where
             moved,
             remaining: 0,
             mut followups,
-        } => match finalize().await {
-            Ok(FinalizeStep::Completed(extra)) => {
-                followups.extend(extra);
-                Ok(StepOutcome {
-                    status: StepStatus::TopologyCompleted,
+        } => {
+            let drained = StepStatus::Drained {
+                moved,
+                remaining: 0,
+            };
+            match finalize().await {
+                Ok(FinalizeStep::Completed(completed)) => {
+                    followups.extend(completed.followups);
+                    Ok(StepOutcome {
+                        status: completed.status,
+                        followups,
+                    })
+                }
+                Ok(FinalizeStep::NotDrained) => Ok(StepOutcome {
+                    status: drained,
                     followups,
-                })
+                }),
+                Err(_) if moved > 0 => Ok(StepOutcome {
+                    status: drained,
+                    followups,
+                }),
+                Err(error) => Err(error),
             }
-            Ok(FinalizeStep::NotDrained) => Ok(StepOutcome {
-                status: StepStatus::Drained,
-                followups,
-            }),
-            Err(_) if moved > 0 => Ok(StepOutcome {
-                status: StepStatus::Drained,
-                followups,
-            }),
-            Err(error) => Err(error),
-        },
-        DrainOutcome::Drained { followups, .. } => Ok(StepOutcome {
-            status: StepStatus::Drained,
+        }
+        DrainOutcome::Drained {
+            moved,
+            remaining,
+            followups,
+        } => Ok(StepOutcome {
+            status: StepStatus::Drained { moved, remaining },
             followups,
         }),
-        DrainOutcome::SourceAdvanced => Ok(StepOutcome {
-            status: StepStatus::TopologyCompleted,
-            followups: on_source_advanced(),
-        }),
+        DrainOutcome::SourceAdvanced => Ok(on_source_advanced()),
         DrainOutcome::NotDraining => Ok(StepOutcome::status(StepStatus::Idle)),
         DrainOutcome::NoReadyTarget => Ok(StepOutcome::status(StepStatus::Stalled)),
     }
@@ -755,7 +764,7 @@ mod tests {
     /// batch (`Drained` with its followups); without a committed batch it fails.
     #[tokio::test]
     async fn failed_finalize_after_a_committed_batch_reports_the_batch() {
-        use super::{DrainOutcome, FinalizeStep, StepStatus, finish_drain_step};
+        use super::{DrainOutcome, FinalizeStep, StepOutcome, StepStatus, finish_drain_step};
         let fail = || async {
             Err::<FinalizeStep, _>(crate::api::Error::new(ErrorKind::ContentionExhausted))
         };
@@ -764,10 +773,17 @@ mod tests {
             remaining: 0,
             followups: vec![pk(7)],
         };
-        let step = finish_drain_step(drained(3), Vec::new, fail).await.unwrap();
-        assert_eq!(step.status, StepStatus::Drained);
+        let advanced = || StepOutcome::status(StepStatus::Idle);
+        let step = finish_drain_step(drained(3), advanced, fail).await.unwrap();
+        assert_eq!(
+            step.status,
+            StepStatus::Drained {
+                moved: 3,
+                remaining: 0
+            }
+        );
         assert_eq!(step.followups, vec![pk(7)]);
-        let error = finish_drain_step(drained(0), Vec::new, fail)
+        let error = finish_drain_step(drained(0), advanced, fail)
             .await
             .unwrap_err();
         assert_eq!(error.kind(), ErrorKind::ContentionExhausted);

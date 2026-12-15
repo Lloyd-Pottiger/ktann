@@ -21,7 +21,7 @@ use ktann::api::{Error, ErrorKind, Result};
 use ktann::storage::TransactionSize;
 use ktann::storage::backend::{
     AdmissionBudget, Backend, CommitStart, ConflictHistory, HardLimits, Mutation, ReadOps, ReadTxn,
-    ScanLimits, ScanPage, ScanPageBuilder, WriteTxn, add_le, coalesce_range,
+    ScanLimits, ScanPage, ScanPageBuilder, WriteTxn, add_le, coalesce_range, fold_adds,
 };
 use ktann::storage::keys::KeyRange;
 
@@ -316,16 +316,6 @@ impl std::fmt::Debug for MemoryWriteTxn<'_> {
 }
 
 impl MemoryWriteTxn<'_> {
-    /// Validates admission before staging, so a rejected mutation changes nothing.
-    fn stage(&mut self, key: Bytes, value: Option<Bytes>) -> Result<()> {
-        let size = self.admit_point(self.size, &key, value.as_ref().map_or(0, Bytes::len))?;
-        #[cfg(feature = "test-support")]
-        self.check_buffer(usize::from(!self.is_pending(&key)))?;
-        self.size = size;
-        self.apply_point(key, value);
-        Ok(())
-    }
-
     #[cfg(feature = "test-support")]
     fn is_pending(&self, key: &Bytes) -> bool {
         self.writes.contains_key(key) || self.adds.contains_key(key)
@@ -464,18 +454,6 @@ impl WriteTxn for MemoryWriteTxn<'_> {
         self.protect_keys(keys)
     }
 
-    async fn put(&mut self, key: Bytes, value: Bytes) -> Result<()> {
-        #[cfg(feature = "test-support")]
-        self.backend.control.count(|c| c.put += 1);
-        self.stage(key, Some(value))
-    }
-
-    async fn delete(&mut self, key: Bytes) -> Result<()> {
-        #[cfg(feature = "test-support")]
-        self.backend.control.count(|c| c.delete += 1);
-        self.stage(key, None)
-    }
-
     async fn batch_mutate(&mut self, mutations: Vec<Mutation>) -> Result<()> {
         #[cfg(feature = "test-support")]
         {
@@ -594,12 +572,7 @@ impl WriteTxn for MemoryWriteTxn<'_> {
             if let Some(previous) = &previous {
                 db_bytes -= key.len() + previous.len();
             }
-            let sum = operands
-                .iter()
-                .fold(previous, |value, operand| {
-                    Some(add_le(value.as_deref(), operand))
-                })
-                .unwrap_or_default();
+            let sum = fold_adds(previous.as_deref(), operands);
             #[cfg(feature = "test-support")]
             {
                 db_bytes += key.len() + sum.len();

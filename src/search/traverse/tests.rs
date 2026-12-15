@@ -565,6 +565,7 @@ async fn mixed_depth_traversal_preserves_routing_budgets_and_admission() {
         &mixed_trees,
         &[pk(1), pk(1)],
         4_096,
+        None,
         super::super::candidates::GlobalCandidatePool::new(10, 8).unwrap(),
         None,
     )

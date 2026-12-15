@@ -23,44 +23,17 @@ use ktann::storage::values::{
 use ktann::storage::{MutationBuilder, WriteLogicalTxn, membership, topology, tree_manifest};
 
 use crate::support::builders::{
-    LeafMove, create_committed_tree, pk, read_txn, tid, tree_id_of, tree_key, write_txn,
+    LeafMove, create_committed_tree, pk, read_txn, tid, tree_id_of, write_txn,
 };
 use crate::support::topology_probe::{
     StagedWrite, TreeKeys, all_partitions, assert_exact_membership, assert_fault_kind,
-    assert_searchable, backend, config, drive_split_to_completion, edge_of, header_of, hint_of,
-    leaf_center_of, leaf_entry_of, location_of, make_runtime, plant_orphan_record, put_entries,
-    reachable_leaves, record, retry, rid, root_of, scan_child_entries, scan_leaf_entries,
+    assert_searchable, backend, complete_split_via_advance, config, drive_split_to_completion,
+    edge_of, header_of, hint_of, insert_records, leaf_center_of, leaf_entry_of, location_of,
+    make_runtime, open_index, plant_orphan_record, put_entries, reachable_leaves,
+    read_raw_drain_candidate, record, retry, rid, root_of, scan_child_entries, scan_leaf_entries,
     seed_records, stage_drained_branch, stage_foreground_write, state_of,
 };
-use crate::support::{CommitFault, MemoryBackend, read_manifest};
-
-/// Opens a manual-maintenance Runtime and creates one index with `cfg`.
-async fn open_index(
-    backend: &MemoryBackend,
-    cfg: IndexConfig,
-) -> (
-    Runtime<MemoryBackend>,
-    Index<MemoryBackend>,
-    IndexManifest,
-    TreeKey,
-) {
-    let runtime = make_runtime(backend.clone());
-    let index = runtime.create_index("index", cfg).await.expect("create");
-    let manifest = read_manifest(backend, index.logical_index_id()).await;
-    (runtime, index, manifest, tree_key(1))
-}
-
-/// Inserts `(rid(n), x)` pairs into bucket 1 and keeps the caller's model in step.
-async fn insert_records(
-    index: &Index<MemoryBackend>,
-    records: &mut Vec<(Bytes, f32)>,
-    items: &[(u8, f32)],
-) {
-    for &(n, x) in items {
-        index.insert(record(&rid(n), x, 1)).await.expect("insert");
-        records.push((rid(n), x));
-    }
-}
+use crate::support::{CommitFault, MemoryBackend};
 
 /// Atomically trains and exposes a split target pair on `source`.
 async fn expose_split_targets(
@@ -76,24 +49,6 @@ async fn expose_split_targets(
     match outcome {
         split::TargetExposure::Exposed { left, right } => (left, right),
         other => panic!("expected Exposed, got {other:?}"),
-    }
-}
-
-/// Drives `split::advance` to completion and asserts the terminal outcome.
-async fn complete_split_via_advance(
-    backend: &MemoryBackend,
-    manifest: &IndexManifest,
-    key: &TreeKey,
-    partition: PartitionKey,
-) -> (PartitionKey, PartitionKey, Option<PartitionKey>) {
-    let outcomes = drive_split_to_completion(backend, manifest, key, partition).await;
-    match outcomes.last() {
-        Some(&Advance::Completed {
-            left,
-            right,
-            parent,
-        }) => (left, right, parent),
-        other => panic!("expected Completed, got {other:?}"),
     }
 }
 
@@ -120,33 +75,6 @@ async fn drain_to_zero(
             }
             other => panic!("unexpected drain outcome {other:?}"),
         }
-    }
-}
-
-/// Reads one raw leaf drain candidate, protecting its Record Location, inside
-/// the caller's transaction.
-async fn read_raw_drain_candidate<T: WriteTxn>(
-    txn: &mut WriteLogicalTxn<'_, T>,
-    tree_id: TreeId,
-    leaf: PartitionKey,
-    id: Bytes,
-    target: PartitionKey,
-) -> LeafMove {
-    let raw_leaf_entry =
-        topology::read_raw_leaf_drain_candidates(txn, tree_id, leaf, std::slice::from_ref(&id))
-            .await
-            .expect("read raw candidate")
-            .pop()
-            .flatten()
-            .expect("candidate exists");
-    let routing = topology::read_routing_vector(txn, &id)
-        .await
-        .expect("routing vector");
-    LeafMove {
-        record_id: id,
-        raw_leaf_entry,
-        target,
-        routing,
     }
 }
 
@@ -326,7 +254,7 @@ async fn seed_completable_non_root_split(
 }
 
 // ---------------------------------------------------------------------------
-// Lifecycle: completion under both backend capability branches.
+// Lifecycle: completion.
 // ---------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1272,7 +1200,11 @@ async fn finalize_fails_closed_on_a_missing_edge_and_resolves_a_stale_hint() {
         .await
         .expect("stale hint resolves through the level walk");
     assert!(
-        matches!(outcome, topology::FinalizeOutcome::Finalized { parent, .. } if parent == pk(6)),
+        matches!(
+            outcome,
+            topology::FinalizeOutcome::Finalized { updated_parent: (parent, ..), .. }
+                if parent == pk(6)
+        ),
         "{outcome:?}"
     );
     txn.commit().await.expect("completion commits");
@@ -1946,8 +1878,6 @@ async fn batched_exposure_and_leaf_relocation_bound_backend_calls() {
         txn.commit().await.expect("commit expose");
     }
     let expose_counts = backend.operation_counts();
-    assert_eq!(expose_counts.put, 0, "no per-key puts");
-    assert_eq!(expose_counts.delete, 0, "no per-key deletes");
     assert_eq!(expose_counts.batch_mutate, 1, "one batched mutation apply");
 
     backend.reset_operation_counts();
@@ -1976,8 +1906,6 @@ async fn batched_exposure_and_leaf_relocation_bound_backend_calls() {
         txn.commit().await.expect("commit relocate");
     }
     let relocate_counts = backend.operation_counts();
-    assert_eq!(relocate_counts.put, 0, "no per-entry puts");
-    assert_eq!(relocate_counts.delete, 0, "no per-entry deletes");
     assert_eq!(
         relocate_counts.batch_mutate, 1,
         "all 8 moves and counter updates land in one batch_mutate"

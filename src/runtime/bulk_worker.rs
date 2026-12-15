@@ -21,7 +21,7 @@ use crate::storage::keys::LogicalKey;
 use crate::storage::values::{
     BuildRequest, BuildState, IndexLifecycle, IndexManifest, PersistentValue,
 };
-use crate::storage::{LogicalRange, ReadLogicalTxn, WriteLogicalTxn};
+use crate::storage::{LogicalRange, MAX_TXN_AFFECTED_BYTES, ReadLogicalTxn, WriteLogicalTxn};
 
 use super::{CpuAdmission, OperationContext, lifecycle::RetryPolicy};
 
@@ -33,7 +33,6 @@ pub(crate) mod bulk_primitives;
 pub(crate) mod bulk_units;
 
 pub(super) const MAX_WRITER_LANES: usize = 64;
-const MAX_TXN_AFFECTED_BYTES: usize = 8 * 1024 * 1024;
 
 /// One claimed build epoch and its bound Shard Map; every serving write re-checks both.
 #[derive(Clone, Copy)]
