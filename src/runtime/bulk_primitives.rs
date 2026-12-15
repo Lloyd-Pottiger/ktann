@@ -13,14 +13,15 @@ use std::sync::{Arc, Mutex};
 use crate::api::{BulkBuildOptions, BulkWorkerOptions, Error, PartitionKey, Record, Result};
 use crate::bulk::artifact::{ArtifactKey, StageArtifact};
 use crate::bulk::sharded::{
-    BucketLocations, ScratchWriter, ShardRows, decode_shard_locations, decode_shard_slice,
-    decode_shard_upper, ingest_records, write_shard_locations, write_shard_rows, write_shard_upper,
+    BucketLocations, ShardRows, decode_shard_locations, decode_shard_slice, decode_shard_upper,
+    ingest_records, write_shard_locations, write_shard_rows, write_shard_upper,
 };
 use crate::bulk::stage::{BuildPlan, ScatterSummary, ShardMap, ShardMapData, UnitKind};
 use crate::bulk::{ShardPlan, UnitReceipt, WriterGrant, lock_mutex};
 use crate::search::numeric::{TrainedCentroid, VectorKernel};
 use crate::storage::backend::{Backend, HardLimits};
 use crate::storage::values::IndexManifest;
+use crate::storage::values::wire::Encoder;
 
 use super::bulk_units::{
     ChunkCommitPipeline, SortedRecordSource, StageEnv, UnitContext, UnitSink, UnitSource,
@@ -273,7 +274,7 @@ impl ArtifactOutputs {
     fn push(
         &self,
         key: ArtifactKey,
-        encode: impl FnOnce(&mut ScratchWriter) -> Result<()>,
+        encode: impl FnOnce(&mut Encoder) -> Result<()>,
     ) -> Result<()> {
         let artifact = StageArtifact::build(self.plan, key, encode)?;
         lock_mutex(&self.out).push(artifact);

@@ -20,6 +20,7 @@ use crate::storage::bulk_emit::{
     encode_tree_reverse, validate_record_limits,
 };
 use crate::storage::keys::{MAX_TREE_KEY_BYTES, TreeKey};
+use crate::storage::values::wire::{Decoder, Encoder};
 use crate::storage::values::{IndexManifest, MAX_VALUE_BYTES, source};
 
 use super::clustering::{self, DistScalar, dispatch_clustering_metric, max_abs_finite};
@@ -2083,263 +2084,68 @@ pub(crate) fn encode_upper_tree_nodes(
 // Shared Stage Artifact & Spill Codecs
 // ============================================================================
 
-/// Big-endian encoder for Bulk Build stage artifacts and spill records.
-pub(crate) struct ScratchWriter {
-    buf: Vec<u8>,
+fn write_compact_row(
+    w: &mut Encoder,
+    has_leaf_fields: bool,
+    row: &CompactMeta,
+    vec: &[f32],
+) -> Result<()> {
+    if has_leaf_fields == row.fields.is_empty() {
+        return Err(corrupt());
+    }
+    w.sized_u32_bytes(row.tree_key.as_bytes())?;
+    w.sized_u32_bytes(&row.id)?;
+    w.sized_u32_bytes(&row.fields)?;
+    w.u64(row.record_fp);
+    w.f32s_le(vec).map_err(|_| corrupt())
 }
 
-impl ScratchWriter {
-    pub(crate) fn new() -> Self {
-        Self { buf: Vec::new() }
+fn write_centroid(w: &mut Encoder, dim: usize, centroid: &TrainedCentroid) -> Result<()> {
+    if centroid.components().len() != dim {
+        return Err(corrupt());
     }
-
-    pub(crate) fn with_capacity(capacity: usize) -> Self {
-        Self {
-            buf: Vec::with_capacity(capacity),
-        }
-    }
-
-    pub(crate) fn into_bytes(self) -> Vec<u8> {
-        self.buf
-    }
-
-    pub(crate) fn as_bytes(&self) -> &[u8] {
-        &self.buf
-    }
-
-    pub(crate) fn clear(&mut self) {
-        self.buf.clear();
-    }
-
-    pub(crate) fn len(&self) -> usize {
-        self.buf.len()
-    }
-
-    pub(crate) fn raw(&mut self, bytes: &[u8]) {
-        self.buf.extend_from_slice(bytes);
-    }
-
-    pub(crate) fn u8(&mut self, value: u8) {
-        self.buf.push(value);
-    }
-
-    pub(crate) fn u32(&mut self, value: u32) {
-        self.buf.extend_from_slice(&value.to_be_bytes());
-    }
-
-    pub(crate) fn u64(&mut self, value: u64) {
-        self.buf.extend_from_slice(&value.to_be_bytes());
-    }
-
-    pub(crate) fn len_u32(&mut self, len: usize) -> Result<u32> {
-        let len = u32::try_from(len).map_err(|_| Error::new(ErrorKind::LimitExceeded))?;
-        self.u32(len);
-        Ok(len)
-    }
-
-    pub(crate) fn sized(&mut self, bytes: &[u8]) -> Result<()> {
-        self.len_u32(bytes.len())?;
-        self.raw(bytes);
-        Ok(())
-    }
-
-    fn f32s(&mut self, values: &[f32]) -> Result<()> {
-        for &v in values {
-            if !v.is_finite() {
-                return Err(corrupt());
-            }
-            let bits = if v == 0.0 { 0_u32 } else { v.to_bits() };
-            self.u32(bits);
-        }
-        Ok(())
-    }
-
-    pub(crate) fn canonical_f64(&mut self, value: f64) -> Result<()> {
-        if !value.is_finite() {
-            return Err(corrupt());
-        }
-        let bits = if value == 0.0 { 0_u64 } else { value.to_bits() };
-        self.u64(bits);
-        Ok(())
-    }
-
-    fn compact_row(&mut self, has_leaf_fields: bool, row: &CompactMeta, vec: &[f32]) -> Result<()> {
-        if has_leaf_fields == row.fields.is_empty() {
-            return Err(corrupt());
-        }
-        self.sized(row.tree_key.as_bytes())?;
-        self.sized(&row.id)?;
-        self.sized(&row.fields)?;
-        self.u64(row.record_fp);
-        self.f32s(vec)
-    }
-
-    pub(crate) fn centroid(&mut self, dim: usize, centroid: &TrainedCentroid) -> Result<()> {
-        if centroid.components().len() != dim {
-            return Err(corrupt());
-        }
-        self.f32s(centroid.components())?;
-        self.canonical_f64(centroid.dispersion())
-    }
+    w.f32s_le(centroid.components()).map_err(|_| corrupt())?;
+    w.canonical_f64(centroid.dispersion())
+        .map_err(|_| corrupt())
 }
 
-/// Zero-copy big-endian cursor over verified scratch buffers.
-pub(crate) struct ScratchCursor<'a> {
-    buf: &'a [u8],
+fn read_centroid(r: &mut Decoder<&[u8]>, dim: usize) -> Result<TrainedCentroid> {
+    let components = r.canonical_f32s(dim)?;
+    let dispersion = r.canonical_f64()?;
+    TrainedCentroid::new(components, dispersion).map_err(|_| corrupt())
 }
 
-impl<'a> ScratchCursor<'a> {
-    pub(crate) const fn new(buf: &'a [u8]) -> Self {
-        Self { buf }
-    }
-
-    pub(crate) const fn remaining(&self) -> usize {
-        self.buf.len()
-    }
-
-    fn check_min_items(&self, count: usize, min_item_bytes: usize) -> Result<()> {
-        if (count as u64).saturating_mul(min_item_bytes as u64) > (self.buf.len() as u64) {
+fn read_compact_row(
+    r: &mut Decoder<&[u8]>,
+    manifest: &IndexManifest,
+    tree_types: &[DataType],
+    dim: usize,
+    vectors: &mut Vec<f32>,
+) -> Result<CompactMeta> {
+    let tree_key = TreeKey::from_encoded(tree_types, r.copy_sized_bytes(0, MAX_TREE_KEY_BYTES)?)?;
+    let id = r.copy_sized_bytes(1, MAX_RECORD_ID_BYTES)?;
+    let fields = r.copy_sized_bytes(0, MAX_VALUE_BYTES)?;
+    // Leaf emission copies these bytes into `LeafEntry` values without decoding them.
+    if manifest.leaf_field_schemas().is_empty() {
+        if !fields.is_empty() {
             return Err(corrupt());
         }
-        Ok(())
+    } else {
+        source::validate_leaf_row_fields(manifest, &fields)?;
     }
-
-    pub(crate) fn take(&mut self, len: usize) -> Result<&'a [u8]> {
-        if self.buf.len() < len {
-            return Err(corrupt());
-        }
-        let (head, tail) = self.buf.split_at(len);
-        self.buf = tail;
-        Ok(head)
-    }
-
-    pub(crate) fn array<const N: usize>(&mut self) -> Result<[u8; N]> {
-        self.take(N)?.try_into().map_err(|_| corrupt())
-    }
-
-    pub(crate) fn u8(&mut self) -> Result<u8> {
-        Ok(self.take(1)?[0])
-    }
-
-    pub(crate) fn u32(&mut self) -> Result<u32> {
-        Ok(u32::from_be_bytes(self.array()?))
-    }
-
-    pub(crate) fn u64(&mut self) -> Result<u64> {
-        Ok(u64::from_be_bytes(self.array()?))
-    }
-
-    pub(crate) fn canonical_f64(&mut self) -> Result<f64> {
-        let bits = self.u64()?;
-        let val = f64::from_bits(bits);
-        if !val.is_finite() || bits == (-0.0_f64).to_bits() {
-            return Err(corrupt());
-        }
-        Ok(val)
-    }
-
-    /// Reads a `u32` count whose items take at least `min_item_bytes` each, so a forged
-    /// count cannot drive a huge allocation.
-    pub(crate) fn count(&mut self, min_item_bytes: usize) -> Result<usize> {
-        let n = self.u32()? as usize;
-        self.check_min_items(n, min_item_bytes.max(1))?;
-        Ok(n)
-    }
-
-    /// Reads a `u32`-length-prefixed slice of at most `max_len` bytes without copying.
-    pub(crate) fn sized(&mut self, max_len: usize) -> Result<&'a [u8]> {
-        let len = self.u32()? as usize;
-        if len > max_len {
-            return Err(corrupt());
-        }
-        self.take(len)
-    }
-
-    pub(crate) fn bytes(&mut self, min_len: usize, max_len: usize) -> Result<Bytes> {
-        let len = self.u32()? as usize;
-        if len < min_len || len > max_len {
-            return Err(corrupt());
-        }
-        Ok(Bytes::copy_from_slice(self.take(len)?))
-    }
-
-    pub(crate) fn tree_key(&mut self, tree_types: &[DataType]) -> Result<TreeKey> {
-        TreeKey::from_encoded(tree_types, self.bytes(0, MAX_TREE_KEY_BYTES)?)
-    }
-
-    fn f32s_into(&mut self, dst: &mut [f32]) -> Result<()> {
-        let raw = self.take(dst.len().checked_mul(4).ok_or_else(corrupt)?)?;
-        for (slot, chunk) in dst.iter_mut().zip(raw.as_chunks::<4>().0.iter()) {
-            let bits = u32::from_be_bytes(*chunk);
-            let val = f32::from_bits(bits);
-            if !val.is_finite() || bits == 0x8000_0000 {
-                return Err(corrupt());
-            }
-            *slot = val;
-        }
-        Ok(())
-    }
-
-    fn f32s(&mut self, dim: usize) -> Result<Box<[f32]>> {
-        let mut dst = vec![0.0_f32; dim];
-        self.f32s_into(&mut dst)?;
-        Ok(dst.into_boxed_slice())
-    }
-
-    pub(crate) fn centroid(&mut self, dim: usize) -> Result<TrainedCentroid> {
-        let components = self.f32s(dim)?;
-        let dispersion = self.canonical_f64()?;
-        TrainedCentroid::new(components, dispersion).map_err(|_| corrupt())
-    }
-
-    fn compact_row(
-        &mut self,
-        manifest: &IndexManifest,
-        tree_types: &[DataType],
-        vec_buf: &mut [f32],
-    ) -> Result<CompactMeta> {
-        let tree_key = self.tree_key(tree_types)?;
-        let id = self.bytes(1, MAX_RECORD_ID_BYTES)?;
-        let fields = self.bytes(0, MAX_VALUE_BYTES)?;
-        // Leaf emission copies these bytes into `LeafEntry` values without decoding them.
-        if manifest.leaf_field_schemas().is_empty() {
-            if !fields.is_empty() {
-                return Err(corrupt());
-            }
-        } else {
-            source::validate_leaf_row_fields(manifest, &fields)?;
-        }
-        let record_fp = self.u64()?;
-        self.f32s_into(vec_buf)?;
-        Ok(CompactMeta {
-            tree_key,
-            id,
-            fields,
-            record_fp,
-        })
-    }
-
-    pub(crate) fn finish(self) -> Result<()> {
-        if self.buf.is_empty() {
-            Ok(())
-        } else {
-            Err(corrupt())
-        }
-    }
-}
-
-fn row_codec_params(manifest: &IndexManifest, extra_bytes: usize) -> Result<(usize, usize)> {
-    let dim = manifest.config().dimension();
-    let min_bytes = dim
-        .checked_mul(4)
-        .and_then(|b| b.checked_add(extra_bytes))
-        .ok_or_else(corrupt)?;
-    Ok((dim, min_bytes))
+    let record_fp = r.u64()?;
+    r.canonical_f32s_extend(dim, vectors)?;
+    Ok(CompactMeta {
+        tree_key,
+        id,
+        fields,
+        record_fp,
+    })
 }
 
 /// Writes one shard's rows as a `vec` slice body (nothing for an empty shard).
 pub(crate) fn write_shard_rows(
-    w: &mut ScratchWriter,
+    w: &mut Encoder,
     manifest: &IndexManifest,
     shard: &ShardRows,
 ) -> Result<()> {
@@ -2349,30 +2155,7 @@ pub(crate) fn write_shard_rows(
     let has_leaf_fields = !manifest.leaf_field_schemas().is_empty();
     w.len_u32(shard.rows.len())?;
     for (row_idx, row) in shard.rows.iter().enumerate() {
-        w.compact_row(has_leaf_fields, row, shard.vector(row_idx))?;
-    }
-    Ok(())
-}
-
-fn decode_rows_from_cursor(
-    r: &mut ScratchCursor<'_>,
-    manifest: &IndexManifest,
-    dst: &mut ShardRows,
-) -> Result<()> {
-    let rows = r.u32()? as usize;
-    if rows == 0 {
-        return Ok(());
-    }
-    // Three `u32` length prefixes plus the `u64` record fingerprint.
-    let (dim, min_row_bytes) = row_codec_params(manifest, 20)?;
-    let (types, type_count) = manifest.tree_key_types();
-    r.check_min_items(rows, min_row_bytes)?;
-    dst.rows.reserve(rows.min(65_536));
-    dst.vectors.reserve(rows.min(65_536).saturating_mul(dim));
-    let mut vec_f32 = vec![0.0_f32; dim];
-    for _ in 0..rows {
-        let meta = r.compact_row(manifest, &types[..type_count], &mut vec_f32)?;
-        dst.push_packed(meta, &vec_f32);
+        write_compact_row(w, has_leaf_fields, row, shard.vector(row_idx))?;
     }
     Ok(())
 }
@@ -2382,22 +2165,43 @@ pub(crate) fn decode_shard_slice(
     manifest: &IndexManifest,
     dst: &mut ShardRows,
 ) -> Result<()> {
-    let mut r = ScratchCursor::new(raw);
-    decode_rows_from_cursor(&mut r, manifest, dst)?;
+    let mut r = Decoder::unbounded(raw);
+    let dim = manifest.config().dimension();
+    // Three `u32` length prefixes, at least 1 Record ID byte, `u64` fingerprint, and `dim` floats.
+    let min_row_bytes = dim
+        .checked_mul(4)
+        .and_then(|b| b.checked_add(21))
+        .ok_or_else(corrupt)?;
+    let rows = r.count(min_row_bytes)?;
+    if rows > 0 {
+        let (types, type_count) = manifest.tree_key_types();
+        dst.rows.reserve(rows.min(65_536));
+        dst.vectors.reserve(rows.min(65_536).saturating_mul(dim));
+        for _ in 0..rows {
+            let meta = read_compact_row(
+                &mut r,
+                manifest,
+                &types[..type_count],
+                dim,
+                &mut dst.vectors,
+            )?;
+            dst.rows.push(meta);
+        }
+    }
     r.finish()
 }
 
 /// Writes one heavy shard's `ShardUpper` entries: `(PartitionKey, TrainedCentroid)` pairs
 /// (leaves for a 2-level heavy tree, or shard-local level-2 nodes for a 3+-level heavy tree).
 pub(crate) fn write_shard_upper(
-    w: &mut ScratchWriter,
+    w: &mut Encoder,
     dim: usize,
     entries: &[(PartitionKey, TrainedCentroid)],
 ) -> Result<()> {
     w.len_u32(entries.len())?;
     for (pk, centroid) in entries {
         w.u64(pk.get());
-        w.centroid(dim, centroid)?;
+        write_centroid(w, dim, centroid)?;
     }
     Ok(())
 }
@@ -2407,13 +2211,13 @@ pub(crate) fn decode_shard_upper(
     payload: &[u8],
     dim: usize,
 ) -> Result<Vec<(PartitionKey, TrainedCentroid)>> {
-    let mut r = ScratchCursor::new(payload);
+    let mut r = Decoder::unbounded(payload);
     // Per entry: partition key (8), centroid components (`dim * 4`), dispersion (8).
     let n = r.count(16 + dim * 4)?;
     let mut out = Vec::with_capacity(n);
     for _ in 0..n {
-        let pk = PartitionKey::new(r.u64()?).map_err(|_| corrupt())?;
-        let centroid = r.centroid(dim)?;
+        let pk = r.partition_key()?;
+        let centroid = read_centroid(&mut r, dim)?;
         out.push((pk, centroid));
     }
     r.finish()?;
@@ -2454,10 +2258,10 @@ pub(crate) fn shard_locations_by_bucket(
 }
 
 /// Writes one bucket's shard locations (`id`, `tree_id`, `partition_key`, `record_fp`).
-pub(crate) fn write_shard_locations(w: &mut ScratchWriter, batch: &BucketLocations) -> Result<()> {
+pub(crate) fn write_shard_locations(w: &mut Encoder, batch: &BucketLocations) -> Result<()> {
     w.len_u32(batch.len())?;
     for (id, tree_id, pk, record_fp) in batch {
-        w.sized(id)?;
+        w.sized_u32_bytes(id)?;
         w.u64(tree_id.get());
         w.u64(pk.get());
         w.u64(*record_fp);
@@ -2472,18 +2276,18 @@ pub(crate) fn decode_shard_locations(
     manifest: &IndexManifest,
     out: &mut BucketLocations,
 ) -> Result<()> {
-    let mut r = ScratchCursor::new(raw);
+    let mut r = Decoder::unbounded(raw);
     // Per location entry: id length (4) + at least 1 id byte + tree_id (8) + partition key (8)
     // + record fingerprint (8).
     let n = r.count(29)?;
     out.reserve(n);
     for _ in 0..n {
-        let id = r.bytes(1, MAX_RECORD_ID_BYTES)?;
-        let tree_id = TreeId::new(r.u64()?).map_err(|_| corrupt())?;
+        let id = r.copy_sized_bytes(1, MAX_RECORD_ID_BYTES)?;
+        let tree_id = r.tree_id()?;
         if !manifest.allows_tree_id(tree_id) {
             return Err(corrupt());
         }
-        let pk = PartitionKey::new(r.u64()?).map_err(|_| corrupt())?;
+        let pk = r.partition_key()?;
         out.push((id, tree_id, pk, r.u64()?));
     }
     r.finish()
@@ -2655,7 +2459,7 @@ mod tests {
 
         // Row fields are validated where rows are decoded, since leaf emission copies them
         // into `LeafEntry` values undecoded.
-        let mut slice = ScratchWriter::new();
+        let mut slice = Encoder::raw();
         write_shard_rows(&mut slice, &manifest, &seq.rows).unwrap();
         let mut decoded = ShardRows::new(8);
         decode_shard_slice(slice.as_bytes(), &manifest, &mut decoded).unwrap();
@@ -2669,7 +2473,7 @@ mod tests {
         ] {
             let mut bad = seq.rows.clone();
             bad.rows[0].fields = Bytes::from_static(bad_fields);
-            let mut w = ScratchWriter::new();
+            let mut w = Encoder::raw();
             write_shard_rows(&mut w, &manifest, &bad).unwrap();
             assert_eq!(
                 decode_shard_slice(w.as_bytes(), &manifest, &mut ShardRows::new(8))
@@ -2710,14 +2514,18 @@ mod tests {
             PartitionKey::new(2).unwrap(),
             TrainedCentroid::new(vec![1.0, 0.0], 0.125).unwrap(),
         )];
-        let mut w = ScratchWriter::new();
+        let mut w = Encoder::raw();
         write_shard_upper(&mut w, 2, &entries).unwrap();
         let upper_raw = w.into_bytes();
         assert_eq!(decode_shard_upper(&upper_raw, 2).unwrap(), entries);
         for (offset, patch) in [
             (
                 upper_raw.len() - 12,
-                (-0.0_f32).to_bits().to_be_bytes().to_vec(),
+                (-0.0_f32).to_bits().to_le_bytes().to_vec(),
+            ),
+            (
+                upper_raw.len() - 12,
+                f32::NAN.to_bits().to_le_bytes().to_vec(),
             ),
             (
                 upper_raw.len() - 8,
@@ -2738,7 +2546,7 @@ mod tests {
             PartitionKey::new(42).unwrap(),
             7,
         )];
-        let mut lw = ScratchWriter::new();
+        let mut lw = Encoder::raw();
         write_shard_locations(&mut lw, &batch).unwrap();
         let mut decoded = BucketLocations::default();
         decode_shard_locations(lw.as_bytes(), &m2, &mut decoded).unwrap();

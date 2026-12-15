@@ -20,12 +20,13 @@ use bytes::Bytes;
 
 use crate::api::{Error, ErrorKind, LogicalIndexId, PartitionKey, Record, Result};
 use crate::search::numeric::TrainedCentroid;
+use crate::storage::values::wire::Encoder;
 use crate::storage::values::{IndexManifest, source};
 
 use super::lock_mutex;
 use super::sharded::{
-    BucketLocations, ScratchWriter, ShardRows, decode_shard_locations, decode_shard_slice,
-    decode_shard_upper, write_shard_locations, write_shard_rows, write_shard_upper,
+    BucketLocations, ShardRows, decode_shard_locations, decode_shard_slice, decode_shard_upper,
+    write_shard_locations, write_shard_rows, write_shard_upper,
 };
 use super::stage::ShardMap;
 
@@ -1139,7 +1140,7 @@ impl ShuffleStore {
                 Ok(())
             }
             ShuffleBackend::Spilled { vec_shuffle, .. } => {
-                let mut buf = ScratchWriter::new();
+                let mut buf = Encoder::raw();
                 let guard = lock_mutex(vec_shuffle);
                 let shuffle = guard.as_ref().ok_or_else(corrupt)?;
                 for (s, rows) in rows_by_shard.into_iter().enumerate() {
@@ -1217,7 +1218,7 @@ impl ShuffleStore {
                 Ok(())
             }
             ShuffleBackend::Spilled { loc_shuffle, .. } => {
-                let mut buf = ScratchWriter::new();
+                let mut buf = Encoder::raw();
                 let guard = lock_mutex(loc_shuffle);
                 let shuffle = guard.as_ref().ok_or_else(corrupt)?;
                 for (b, list) in by_bucket.into_iter().enumerate() {
@@ -1248,7 +1249,7 @@ impl ShuffleStore {
             }
             ShuffleBackend::Spilled { dir, quota, .. } => {
                 let path = dir.join(format!("upper-{tree:06}-{shard:06}.bin"));
-                let mut w = ScratchWriter::new();
+                let mut w = Encoder::raw();
                 write_shard_upper(&mut w, dim, &entries)?;
                 write_scratch_bytes(&path, w.as_bytes(), quota, check)?;
                 Ok(())

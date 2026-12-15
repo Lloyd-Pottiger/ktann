@@ -30,7 +30,7 @@ mod entry;
 mod manifest;
 mod record;
 pub(crate) mod source;
-mod wire;
+pub(crate) mod wire;
 #[doc(inline)]
 pub use authority::{
     CHILD_DELTA_WINDOW, ChildDelta, KeyAllocator, LeafCounter, LeafCounterDelta, LeafHeader,

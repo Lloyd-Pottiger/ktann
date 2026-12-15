@@ -22,10 +22,11 @@ use crate::api::{BulkBuildOptions, Error, ErrorKind, IndexConfig, Result, TreeId
 use crate::search::numeric::VectorKernel;
 use crate::storage::keys::{MAX_RECORD_ID_BYTES, MAX_TREE_KEY_BYTES, TreeKey};
 use crate::storage::values::IndexManifest;
+use crate::storage::values::wire::{Decoder, Encoder};
 
 use super::artifact::{ArtifactKey, StageArtifact};
 use super::plan::{HeavyTreePlan, MAX_TOTAL_SHARDS, ShardPlan};
-use super::sharded::{ScratchCursor, ScratchWriter, compute_shard_remap};
+use super::sharded::compute_shard_remap;
 
 /// Maximum scatter units in one [`BuildPlan`] (bounds `ScatterSummary` bitset memory).
 const MAX_SCATTER_UNITS: u32 = 1_000_000;
@@ -174,7 +175,7 @@ impl BuildPlan {
 
     fn parse(artifact: StageArtifact) -> Result<Self> {
         let payload = artifact.payload();
-        let mut r = ScratchCursor::new(payload);
+        let mut r = Decoder::unbounded(payload);
         let index_id = r.u64()?;
         let expected_items = r.u64()?;
         let sample_items = usize::try_from(r.u64()?).map_err(|_| corrupt())?;
@@ -274,7 +275,7 @@ impl BuildPlan {
         if let Some(plan) = self.bound.get() {
             return Ok(Arc::clone(plan));
         }
-        let mut r = ScratchCursor::new(&self.artifact.payload()[self.shard_offset..]);
+        let mut r = Decoder::unbounded(&self.artifact.payload()[self.shard_offset..]);
         let plan = Arc::new(decode_shard_plan_body(
             &mut r,
             manifest,
@@ -302,17 +303,13 @@ impl fmt::Debug for BuildPlan {
     }
 }
 
-/// Writes exact, length-prefixed `f32` bit patterns: the plan's routing must replay
-/// bit-identically.
-fn write_f32_bits(w: &mut ScratchWriter, values: &[f32]) -> Result<()> {
+/// Writes length-prefixed canonical little-endian `f32` values.
+fn write_f32s(w: &mut Encoder, values: &[f32]) -> Result<()> {
     w.len_u32(values.len())?;
-    for v in values {
-        w.u32(v.to_bits());
-    }
-    Ok(())
+    w.f32s_le(values).map_err(|_| corrupt())
 }
 
-fn write_u32s(w: &mut ScratchWriter, values: &[u32]) -> Result<()> {
+fn write_u32s(w: &mut Encoder, values: &[u32]) -> Result<()> {
     w.len_u32(values.len())?;
     for &v in values {
         w.u32(v);
@@ -320,46 +317,35 @@ fn write_u32s(w: &mut ScratchWriter, values: &[u32]) -> Result<()> {
     Ok(())
 }
 
-fn read_f32s(r: &mut ScratchCursor<'_>) -> Result<Vec<f32>> {
+fn read_f32s(r: &mut Decoder<&[u8]>) -> Result<Vec<f32>> {
     let n = r.count(4)?;
-    let mut out = Vec::with_capacity(n);
-    for _ in 0..n {
-        let v = f32::from_bits(r.u32()?);
-        if !v.is_finite() {
-            return Err(corrupt());
-        }
-        out.push(v);
-    }
-    Ok(out)
+    Ok(r.canonical_f32s(n)?.into_vec())
 }
 
-fn read_u32s(r: &mut ScratchCursor<'_>) -> Result<Vec<u32>> {
+fn read_u32s(r: &mut Decoder<&[u8]>) -> Result<Vec<u32>> {
     let n = r.count(4)?;
     (0..n).map(|_| r.u32()).collect()
 }
 
-fn read_tree_key(r: &mut ScratchCursor<'_>, manifest: &IndexManifest) -> Result<TreeKey> {
+fn read_tree_key(r: &mut Decoder<&[u8]>, manifest: &IndexManifest) -> Result<TreeKey> {
     let (types, count) = manifest.tree_key_types();
-    TreeKey::from_encoded(
-        &types[..count],
-        Bytes::copy_from_slice(r.sized(MAX_TREE_KEY_BYTES)?),
-    )
-    .map_err(|_| corrupt())
+    TreeKey::from_encoded(&types[..count], r.copy_sized_bytes(0, MAX_TREE_KEY_BYTES)?)
+        .map_err(|_| corrupt())
 }
 
-fn encode_id_bounds(w: &mut ScratchWriter, id_bounds: &[Bytes]) -> Result<()> {
+fn encode_id_bounds(w: &mut Encoder, id_bounds: &[Bytes]) -> Result<()> {
     w.len_u32(id_bounds.len())?;
     for bound in id_bounds {
-        w.sized(bound)?;
+        w.sized_u32_bytes(bound)?;
     }
     Ok(())
 }
 
-fn decode_id_bounds(r: &mut ScratchCursor<'_>) -> Result<Vec<Bytes>> {
+fn decode_id_bounds(r: &mut Decoder<&[u8]>) -> Result<Vec<Bytes>> {
     let n = r.count(4)?;
     let mut id_bounds: Vec<Bytes> = Vec::with_capacity(n);
     for _ in 0..n {
-        let bound = Bytes::copy_from_slice(r.sized(MAX_RECORD_ID_BYTES)?);
+        let bound = r.copy_sized_bytes(0, MAX_RECORD_ID_BYTES)?;
         if id_bounds.last().is_some_and(|prev| *prev >= bound) {
             return Err(corrupt());
         }
@@ -368,14 +354,14 @@ fn decode_id_bounds(r: &mut ScratchCursor<'_>) -> Result<Vec<Bytes>> {
     Ok(id_bounds)
 }
 
-fn encode_shard_plan_body(w: &mut ScratchWriter, plan: &ShardPlan) -> Result<()> {
+fn encode_shard_plan_body(w: &mut Encoder, plan: &ShardPlan) -> Result<()> {
     w.len_u32(plan.heavy_trees.len())?;
     for h in &plan.heavy_trees {
-        w.sized(h.tree_key.as_bytes())?;
+        w.sized_u32_bytes(h.tree_key.as_bytes())?;
         w.u32(h.shard_start);
         w.u32(h.shard_count);
-        write_f32_bits(w, &h.centers)?;
-        write_f32_bits(w, &h.super_centers)?;
+        write_f32s(w, &h.centers)?;
+        write_f32s(w, &h.super_centers)?;
         w.len_u32(h.super_children.len())?;
         for children in &h.super_children {
             write_u32s(w, children)?;
@@ -388,7 +374,7 @@ fn encode_shard_plan_body(w: &mut ScratchWriter, plan: &ShardPlan) -> Result<()>
 }
 
 fn decode_shard_plan_body(
-    r: &mut ScratchCursor<'_>,
+    r: &mut Decoder<&[u8]>,
     manifest: &IndexManifest,
     id_bounds: Vec<Bytes>,
 ) -> Result<ShardPlan> {
@@ -498,14 +484,14 @@ impl Bitset {
         Ok(())
     }
 
-    fn encode(&self, w: &mut ScratchWriter) {
+    fn encode(&self, w: &mut Encoder) {
         w.u32(self.len);
         for &word in &self.words {
             w.u64(word);
         }
     }
 
-    fn decode(r: &mut ScratchCursor<'_>) -> Result<Self> {
+    fn decode(r: &mut Decoder<&[u8]>) -> Result<Self> {
         let len = r.u32()?;
         if len > MAX_SCATTER_UNITS {
             return Err(corrupt());
@@ -565,7 +551,7 @@ impl ScatterSummary {
             if part.key() != ArtifactKey::ScatterSummary {
                 return Err(invalid());
             }
-            let mut r = ScratchCursor::new(part.payload());
+            let mut r = Decoder::unbounded(part.payload());
             Self::merge_encoded(&mut acc, &mut r)?;
             r.finish()?;
         }
@@ -580,7 +566,7 @@ impl ScatterSummary {
     }
 
     /// Encodes the counts sparsely: `len, nonzero, (index, count)*` per list.
-    fn encode(&self, w: &mut ScratchWriter) -> Result<()> {
+    fn encode(&self, w: &mut Encoder) -> Result<()> {
         self.units.encode(w);
         for counts in [&self.shard_rows, &self.bucket_ids] {
             w.len_u32(counts.len())?;
@@ -595,7 +581,7 @@ impl ScatterSummary {
 
     /// Adds one encoded summary into `acc` (initialized by the first part) without
     /// materializing it densely, rejecting a scatter unit counted twice.
-    fn merge_encoded(acc: &mut Option<Self>, r: &mut ScratchCursor<'_>) -> Result<()> {
+    fn merge_encoded(acc: &mut Option<Self>, r: &mut Decoder<&[u8]>) -> Result<()> {
         let units = Bitset::decode(r)?;
         let fresh = acc.is_none();
         let acc = acc.get_or_insert_with(|| Self {
@@ -1056,7 +1042,7 @@ impl ShardMapData {
         if artifact.key() != ArtifactKey::ShardMap {
             return Err(invalid());
         }
-        let mut r = ScratchCursor::new(artifact.payload());
+        let mut r = Decoder::unbounded(artifact.payload());
         let index_id = r.u64()?;
         let sample_items = usize::try_from(r.u64()?).map_err(|_| corrupt())?;
         let refinement_rounds = r.u8()?;
@@ -1070,14 +1056,10 @@ impl ShardMapData {
         let mut heavy_trees: Vec<HeavyTreeEntry> = Vec::with_capacity(n);
         let mut heavy_end = 0_u32;
         for _ in 0..n {
-            let tree_key = Bytes::copy_from_slice(r.sized(MAX_TREE_KEY_BYTES)?);
+            let tree_key = r.copy_sized_bytes(0, MAX_TREE_KEY_BYTES)?;
             let shard_start = r.u32()?;
             let shard_count = r.u32()?;
-            let three_level = match r.u8()? {
-                0 => false,
-                1 => true,
-                _ => return Err(corrupt()),
-            };
+            let three_level = r.bool()?;
             if shard_count == 0
                 || shard_start != heavy_end
                 || heavy_trees
@@ -1146,7 +1128,7 @@ impl ShardMapData {
     reason = "encodes all canonical ShardMap payload fields in one pass"
 )]
 fn encode_shard_map(
-    w: &mut ScratchWriter,
+    w: &mut Encoder,
     index_id: u64,
     options: BulkBuildOptions,
     id_bounds: &[Bytes],
@@ -1161,10 +1143,10 @@ fn encode_shard_map(
     encode_id_bounds(w, id_bounds)?;
     w.len_u32(heavy_trees.len())?;
     for h in heavy_trees {
-        w.sized(&h.tree_key)?;
+        w.sized_u32_bytes(&h.tree_key)?;
         w.u32(h.shard_start);
         w.u32(h.shard_count);
-        w.u8(u8::from(h.three_level));
+        w.bool(h.three_level);
     }
     write_u32s(w, remap)?;
     for counts in [shard_rows, bucket_ids] {
@@ -1194,15 +1176,15 @@ mod tests {
         assert!(a.contains(3) && a.contains(69) && !a.contains(4));
         assert_eq!(a.insert(70).unwrap_err().kind(), ErrorKind::InvalidArgument);
 
-        let mut w = ScratchWriter::new();
+        let mut w = Encoder::raw();
         a.encode(&mut w);
         let mut bytes = w.into_bytes();
-        assert_eq!(Bitset::decode(&mut ScratchCursor::new(&bytes)).unwrap(), a);
+        assert_eq!(Bitset::decode(&mut Decoder::unbounded(&bytes)).unwrap(), a);
         // Bits beyond `len` are noncanonical.
         let last = bytes.len() - 1;
         bytes[last - 7] |= 0x80;
         assert_eq!(
-            Bitset::decode(&mut ScratchCursor::new(&bytes))
+            Bitset::decode(&mut Decoder::unbounded(&bytes))
                 .unwrap_err()
                 .kind(),
             ErrorKind::Corruption

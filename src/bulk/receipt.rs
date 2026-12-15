@@ -15,8 +15,8 @@ use crate::api::{Error, ErrorKind, PartitionKey, Result, TreeId};
 use crate::storage::keys::{MAX_RECORD_ID_BYTES, MAX_TREE_KEY_BYTES};
 
 use super::artifact::{KIND_GRANT, KIND_RECEIPT, decode_frame, finish_frame, frame_writer};
-use super::sharded::ScratchCursor;
 use crate::storage::digest::MultisetDigest;
+use crate::storage::values::wire::Decoder;
 
 /// Fence for one claimed epoch, shipped by a driver to the workers that run its units.
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -43,7 +43,7 @@ impl WriterGrant {
     pub fn to_bytes(&self) -> Bytes {
         let mut w = frame_writer(KIND_GRANT);
         w.u64(self.epoch);
-        w.raw(&self.shard_map);
+        w.bytes(&self.shard_map);
         finish_frame(w)
     }
 
@@ -56,7 +56,7 @@ impl WriterGrant {
         if kind != KIND_GRANT {
             return Err(corrupt());
         }
-        let mut r = ScratchCursor::new(body);
+        let mut r = Decoder::unbounded(body);
         let grant = Self {
             epoch: r.u64()?,
             shard_map: r.array()?,
@@ -184,14 +184,14 @@ impl UnitReceipt {
     pub fn to_bytes(&self) -> Result<Bytes> {
         let mut w = frame_writer(KIND_RECEIPT);
         w.u64(self.epoch);
-        w.raw(&self.shard_map);
+        w.bytes(&self.shard_map);
         w.u32(self.unit);
         match &self.record_ids {
             None => w.u8(0),
             Some((first, last)) => {
                 w.u8(1);
-                w.sized(first)?;
-                w.sized(last)?;
+                w.sized_u32_bytes(first)?;
+                w.sized_u32_bytes(last)?;
             }
         }
         w.u64(self.records);
@@ -205,7 +205,7 @@ impl UnitReceipt {
         }
         w.len_u32(self.tree_manifests.len())?;
         for (tree_key, tree_id, root) in &self.tree_manifests {
-            w.sized(tree_key)?;
+            w.sized_u32_bytes(tree_key)?;
             w.u64(tree_id.get());
             w.u64(root.get());
         }
@@ -215,7 +215,7 @@ impl UnitReceipt {
             self.partition_digest,
             self.child_digest,
         ] {
-            w.raw(&digest.to_be_bytes());
+            w.bytes(&digest.to_be_bytes());
         }
         Ok(finish_frame(w))
     }
@@ -229,15 +229,15 @@ impl UnitReceipt {
         if kind != KIND_RECEIPT {
             return Err(corrupt());
         }
-        let mut r = ScratchCursor::new(body);
+        let mut r = Decoder::unbounded(body);
         let epoch = r.u64()?;
         let shard_map = r.array()?;
         let unit = r.u32()?;
         let record_ids = match r.u8()? {
             0 => None,
             1 => Some((
-                Bytes::copy_from_slice(r.sized(MAX_RECORD_ID_BYTES)?),
-                Bytes::copy_from_slice(r.sized(MAX_RECORD_ID_BYTES)?),
+                r.copy_sized_bytes(0, MAX_RECORD_ID_BYTES)?,
+                r.copy_sized_bytes(0, MAX_RECORD_ID_BYTES)?,
             )),
             _ => return Err(corrupt()),
         };
@@ -246,18 +246,18 @@ impl UnitReceipt {
         let mut partitions = Vec::with_capacity(n);
         for _ in 0..n {
             partitions.push(PartitionSpan {
-                tree_id: tid(r.u64()?)?,
-                first: pk(r.u64()?)?,
-                last: pk(r.u64()?)?,
+                tree_id: r.tree_id()?,
+                first: r.partition_key()?,
+                last: r.partition_key()?,
             });
         }
         let n = r.count(20)?;
         let mut tree_manifests = Vec::with_capacity(n);
         for _ in 0..n {
             tree_manifests.push((
-                Bytes::copy_from_slice(r.sized(MAX_TREE_KEY_BYTES)?),
-                tid(r.u64()?)?,
-                pk(r.u64()?)?,
+                r.copy_sized_bytes(0, MAX_TREE_KEY_BYTES)?,
+                r.tree_id()?,
+                r.partition_key()?,
             ));
         }
         let mut digests = [MultisetDigest::ZERO; 4];
@@ -453,14 +453,6 @@ pub(crate) fn verify_receipts(
         entries,
         max_key_id: NonZeroU64::new(max_key_id).ok_or_else(corrupt)?,
     })
-}
-
-fn pk(raw: u64) -> Result<PartitionKey> {
-    PartitionKey::new(raw).map_err(|_| corrupt())
-}
-
-fn tid(raw: u64) -> Result<TreeId> {
-    TreeId::new(raw).map_err(|_| corrupt())
 }
 
 fn corrupt() -> Error {
