@@ -162,10 +162,11 @@ cut into primitives, artifacts, and units.
        skips clean leaves after round `0`, and stops early below `0.1%` moved
        rows.
      - *Self-contained shards* (light shards or single-shard heavy trees) plan
-       each tree's complete internal levels (`level >= 2`) locally, emit
-       `TreeManifest`, `TreeReverse`, `ROOT`, leaves (with exact `parent_hint`),
-       and non-root internal partitions in strictly ascending key order, and
-       emit no `ShardUpper`.
+       each tree's complete internal levels (`level >= 2`) locally, stream
+       `TreeManifest`, `TreeReverse`, `LeafCounter`, and partition bodies
+       (`ROOT`, leaves with exact `parent_hint`, and non-root internal
+       partitions) through bounded per-family sorted chunk buffers, and emit no
+       `ShardUpper`.
      - *2-level multi-shard heavy trees* emit leaves into shard `d`'s
        bit-partitioned slice `[shard_key_base(d), ...)` with
        `parent_hint = Some(INITIAL_ROOT)` and output leaf
@@ -179,9 +180,15 @@ cut into primitives, artifacts, and units.
        output only those compact level-2 `(PartitionKey, TrainedCentroid)` pairs
        in `ShardUpper`.
      - Every leaf quantizes its centroid once into its `LeafCenter`, computes
-       center-relative dimension-adaptive `RaBitQ` codes inline, and emits
-       `Header`, `LeafCounter`, `LeafCenter`, and `LeafEntry` keys in ascending
-       `(tree_id, partition_key)` order. Every shard outputs per-bucket final
+       center-relative dimension-adaptive `RaBitQ` codes inline, and streams
+       partition body KVs (`Header`, `LeafCenter`, and `LeafEntry`, plus
+       interleaved self-contained or local level-2 internal partitions) and
+       `LeafCounter` (and, on self-contained shards, `TreeManifest` and
+       `TreeReverse`) KVs in separate transaction-budget-sized sorted chunks
+       (flushing before exceeding `AdmissionBudget` or `8 MiB` affected bytes,
+       with small remaining tails coalesced in ascending family order at unit
+       completion so small shards do not split into extra commits). Every shard
+       outputs per-bucket final
        `(Record ID, Tree ID, Leaf Partition Key, record fingerprint)` locations
        in `ShardLocations`, where the record fingerprint is the `xxh3_64` of the
        source record's length-prefixed encoded `OpaquePayload` value (empty
@@ -197,9 +204,10 @@ cut into primitives, artifacts, and units.
      bottom-up from level `3` (for 3+-level heavy trees) or level `2` (for
      2-level heavy trees, automatically growing to 3+ levels if skewed leaves
      overflow `max_internal`) with non-root keys allocated from
-     `TREE_TOP_KEY_BASE` and emits `TreeManifest` (pointing to
+     `TREE_TOP_KEY_BASE` and streams `TreeManifest` (pointing to
      `(heavy_tree_id(h), PartitionKey(1))`), `TreeReverse`, and upper internal
-     partitions in sorted batches of at most `64` partitions.
+     partitions (encoded in child-bounded batches of at most `64` partitions
+     and `4,096` child entries) through one transaction-budget chunk buffer.
    - *Wave 1 — `EmitRecords(b)`* (one unit per non-empty Record-ID bucket):
      gathers and sorts the bucket's `ShardLocations` by Record ID, rejecting any
      duplicate across splits or Tree Keys with `RecordAlreadyExists` before
@@ -513,7 +521,7 @@ metadata:
 | `plan_from_sample` | Sample of `128` rows per Coarse Shard (`<= memory_bytes / 2`); up to `65,536` Coarse Shards and the ID-bucket splitters |
 | `scatter_records` | One engine split's rows |
 | `shard_map` | Per-shard row counts, per-bucket ID counts, heavy-tree metadata, and ID-bucket splitters (`< 1 MiB` even at `10^10`) |
-| `EmitShard` | One shard's rows, leaves, refinement scratch (`~12 MiB` per `~152k`-row shard), and local level-2 nodes |
+| `EmitShard` | One shard's rows, leaves, refinement scratch (`~12 MiB` per `~152k`-row shard), local level-2 nodes, and bounded transaction-sized KV chunk buffers |
 | `EmitTreeTop` | One heavy tree's `ShardUpper` centroids (at most `<= 16,384` leaves for 2-level, or `~65,536` level-2 centroids at `10^10`) |
 | `EmitRecords` | One Record-ID bucket's `ShardLocations` (`<= memory_bytes / 4` in expectation) plus one streamed record sub-batch (`<= memory_bytes / 2`) |
 | `publish` | One receipt per unit plus one span per (unit, tree) |

@@ -1,5 +1,4 @@
-//! Bulk Build epoch claims, writer fencing, transaction chunking, and local-driver retry
-//! coordination.
+//! Bulk Build epoch claims, writer fencing, and local-driver retry coordination.
 //!
 //! A driver claims a fresh monotonic epoch bound to one Shard Map under `get_for_update`,
 //! and every later write transaction conflict-protects `(IndexManifest, BuildState)` against
@@ -8,8 +7,6 @@
 
 use std::future::Future;
 use std::sync::Arc;
-
-use bytes::Bytes;
 
 use crate::api::{
     BulkBuildOptions, BulkBuildReport, BulkWorkerOptions, Error, ErrorKind, OperationOptions,
@@ -21,7 +18,7 @@ use crate::storage::keys::LogicalKey;
 use crate::storage::values::{
     BuildRequest, BuildState, IndexLifecycle, IndexManifest, PersistentValue,
 };
-use crate::storage::{LogicalRange, MAX_TXN_AFFECTED_BYTES, ReadLogicalTxn, WriteLogicalTxn};
+use crate::storage::{LogicalRange, ReadLogicalTxn, WriteLogicalTxn};
 
 use super::{CpuAdmission, OperationContext, lifecycle::RetryPolicy};
 
@@ -531,67 +528,6 @@ async fn clear_stale_serving_data<B: Backend>(
         },
     )
     .await
-}
-
-pub(super) fn split_into_chunks(
-    kvs: Vec<(Bytes, Bytes)>,
-    budget: AdmissionBudget,
-) -> Result<Vec<Vec<(Bytes, Bytes)>>> {
-    let max_muts = budget.max_mutations;
-    let max_bytes = budget.max_mutation_bytes;
-    if max_muts == 0 || max_bytes == 0 {
-        return Err(Error::new(ErrorKind::LimitExceeded));
-    }
-    let base_affected = 5_usize
-        .saturating_mul(32_usize.saturating_add(budget.mutation_key_overhead_bytes))
-        .saturating_mul(3)
-        .saturating_add(512);
-
-    let mut chunks = Vec::new();
-    let mut cur = Vec::new();
-    let mut cur_bytes = 0_usize;
-    let mut cur_affected = base_affected;
-
-    for (k, v) in kvs {
-        let item_bytes = k
-            .len()
-            .checked_add(v.len())
-            .and_then(|n| n.checked_add(budget.mutation_key_overhead_bytes))
-            .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
-        let item_affected = crate::storage::mutation_affected_bytes(
-            k.len(),
-            v.len(),
-            budget.mutation_key_overhead_bytes,
-        )?;
-
-        if item_bytes > max_bytes
-            || base_affected
-                .checked_add(item_affected)
-                .is_none_or(|tot| tot > MAX_TXN_AFFECTED_BYTES)
-        {
-            return Err(Error::new(ErrorKind::LimitExceeded));
-        }
-        if !cur.is_empty()
-            && (cur.len() >= max_muts
-                || cur_bytes
-                    .checked_add(item_bytes)
-                    .is_none_or(|n| n > max_bytes)
-                || cur_affected
-                    .checked_add(item_affected)
-                    .is_none_or(|n| n > MAX_TXN_AFFECTED_BYTES))
-        {
-            chunks.push(std::mem::take(&mut cur));
-            cur_bytes = 0;
-            cur_affected = base_affected;
-        }
-        cur_bytes += item_bytes;
-        cur_affected += item_affected;
-        cur.push((k, v));
-    }
-    if !cur.is_empty() {
-        chunks.push(cur);
-    }
-    Ok(chunks)
 }
 
 /// Authoritative in-flight fence check operating on `(IndexManifest, BuildState)`.
