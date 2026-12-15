@@ -34,9 +34,9 @@ use crate::storage::values::{
 use super::super::rabitq::{LeafCenter, ValidatedRaBitQ};
 use super::{
     BODY_SCAN_LIMITS, BodyEntries, BodyKind, BodyRequest, BodyScan, BodyWave, CacheKey, CachedBody,
-    CachedRecordInstall, InternalBody, InternalBodyBuilder, LeafBody, MIN_LEG_PAGE_BYTES,
-    NUM_SHARDS, PartitionCache, body_entry_bytes, load_bodies_lockstep, record_entry_bytes,
-    take_wave_peaks,
+    CachedRecord, CachedRecordInstall, InternalBody, InternalBodyBuilder, LeafBody,
+    MIN_LEG_PAGE_BYTES, NUM_SHARDS, PartitionCache, RecordIdKey, body_entry_bytes,
+    load_bodies_lockstep, record_entry_bytes, take_wave_peaks,
 };
 
 fn index() -> LogicalIndexId {
@@ -124,9 +124,9 @@ fn record_install(
         index: index(),
         tree_id: tree,
         partition: pk(partition),
-        record_id: Bytes::copy_from_slice(id),
+        record_id: RecordIdKey::from_slice(id),
         epoch,
-        vector: Arc::clone(vector),
+        record: CachedRecord::new(Arc::clone(vector), 0.0),
     }
 }
 
@@ -992,7 +992,10 @@ fn record_cache_validates_ready_epochs_emits_metrics_and_shares_capacity() {
         // Install epoch 5 -> hit on epoch 5.
         cache.install_record_batch(vec![record_install(tree, 1, b"r1", 5, &vec_v1)]);
         let hit = cache.lookup_record_batch(index(), &[(tree, pk(1), b"r1", 5)]);
-        assert_eq!(hit[0].as_deref(), Some(vec_v1.as_ref()));
+        assert_eq!(
+            hit[0].as_ref().map(CachedRecord::vector),
+            Some(vec_v1.as_ref())
+        );
 
         // Newer epoch 6 observes StaleMiss and replaces epoch 5 on install.
         assert!(cache.lookup_record_batch(index(), &[(tree, pk(1), b"r1", 6)])[0].is_none());
@@ -1002,7 +1005,10 @@ fn record_cache_validates_ready_epochs_emits_metrics_and_shares_capacity() {
         assert!(cache.lookup_record_batch(index(), &[(tree, pk(1), b"r1", 5)])[0].is_none());
         cache.install_record_batch(vec![record_install(tree, 1, b"r1", 5, &vec_v1)]);
         let kept = cache.lookup_record_batch(index(), &[(tree, pk(1), b"r1", 6)]);
-        assert_eq!(kept[0].as_deref(), Some(vec_v2.as_ref()));
+        assert_eq!(
+            kept[0].as_ref().map(CachedRecord::vector),
+            Some(vec_v2.as_ref())
+        );
     });
 
     cache.assert_invariants();
@@ -1055,9 +1061,18 @@ fn record_cache_keys_do_not_collide_across_trees_partitions_or_kinds() {
             (tree_a, pk(2), b"c", 3),
         ],
     );
-    assert_eq!(hits[0].as_deref(), Some(vec_a.as_ref()));
-    assert_eq!(hits[1].as_deref(), Some(vec_b.as_ref()));
-    assert_eq!(hits[2].as_deref(), Some(vec_c.as_ref()));
+    assert_eq!(
+        hits[0].as_ref().map(CachedRecord::vector),
+        Some(vec_a.as_ref())
+    );
+    assert_eq!(
+        hits[1].as_ref().map(CachedRecord::vector),
+        Some(vec_b.as_ref())
+    );
+    assert_eq!(
+        hits[2].as_ref().map(CachedRecord::vector),
+        Some(vec_c.as_ref())
+    );
     assert!(
         lookup(
             &cache,
@@ -1252,7 +1267,10 @@ fn one_hit_record_churn_preserves_leaves_avoids_write_locks_and_bounds_metadata(
     cache.install_record_batch(vec![record_install(tree, 1, &hot_id, 1, &vec_data)]);
     cache.install_record_batch(vec![record_install(tree, 1, &hot_id, 1, &vec_data)]);
     let hit = cache.lookup_record_batch(index(), &[(tree, pk(1), &hot_id, 1)]);
-    assert_eq!(hit[0].as_deref(), Some(vec_data.as_ref()));
+    assert_eq!(
+        hit[0].as_ref().map(CachedRecord::vector),
+        Some(vec_data.as_ref())
+    );
 
     // Dense slot tables keep spare capacity strictly bounded under Record churn.
     let (live, slot_cap) = cache.slot_capacity_stats();
@@ -2161,5 +2179,98 @@ async fn large_cold_internal_body_loads_in_one_scan_page() {
     assert_eq!(
         raw.scans, 1,
         "expected one single-page scan without 1 MiB or 2,048-item pagination stalls"
+    );
+}
+
+#[test]
+fn record_id_key_inline_heap_accounting_and_lookup_into_reuse() {
+    use super::store::INLINE_RECORD_ID_MAX;
+
+    let tree = tree_id();
+    let cache = PartitionCache::new(1 << 20);
+    let vec_a: Arc<[f32]> = Arc::from([1.5_f32, -2.5, 3.0, 4.0]);
+    let norm_a = 5.431_390_245_600_108_f64;
+
+    // Inline sizes (0..=16) charge zero heap ID bytes; >16 charges exact heap length.
+    let inline_0 = record_entry_bytes(0, 4);
+    let inline_8 = record_entry_bytes(8, 4);
+    let inline_16 = record_entry_bytes(INLINE_RECORD_ID_MAX, 4);
+    let heap_17 = record_entry_bytes(INLINE_RECORD_ID_MAX + 1, 4);
+    let heap_64 = record_entry_bytes(64, 4);
+    assert_eq!(inline_0, inline_8);
+    assert_eq!(inline_8, inline_16);
+    assert_eq!(heap_17 - inline_16, (INLINE_RECORD_ID_MAX + 1) as u64);
+    assert_eq!(heap_64 - inline_16, 64);
+
+    let ids: [Vec<u8>; 5] = [
+        vec![],
+        b"short-08".to_vec(),
+        vec![b'x'; INLINE_RECORD_ID_MAX],
+        vec![b'y'; INLINE_RECORD_ID_MAX + 1],
+        vec![b'z'; 64],
+    ];
+    for (idx, id) in ids.iter().enumerate() {
+        let key = RecordIdKey::from_slice(id);
+        assert_eq!(key.as_slice(), id.as_slice());
+        assert_eq!(key.len(), id.len());
+        if id.len() <= INLINE_RECORD_ID_MAX {
+            assert!(matches!(key, RecordIdKey::Inline { .. }));
+        } else {
+            assert!(matches!(key, RecordIdKey::Heap(_)));
+        }
+        cache.install_record_batch(vec![CachedRecordInstall {
+            index: index(),
+            tree_id: tree,
+            partition: pk(1),
+            record_id: key,
+            epoch: 9,
+            record: CachedRecord::new(Arc::clone(&vec_a), norm_a + idx as f64),
+        }]);
+    }
+
+    let expected_bytes: u64 = ids.iter().map(|id| record_entry_bytes(id.len(), 4)).sum();
+    assert_eq!(cache.total_bytes(), expected_bytes);
+    cache.assert_invariants();
+
+    // `lookup_record_batch_into` reuses caller buffer allocation and preserves norm + vector.
+    let mut out = Vec::with_capacity(16);
+    let ptr_before = out.as_ptr();
+    cache.lookup_record_batch_into(
+        index(),
+        ids.len() + 1,
+        |i| {
+            if i < ids.len() {
+                (tree, pk(1), ids[i].as_slice(), 9)
+            } else {
+                (tree, pk(1), b"missing".as_slice(), 9)
+            }
+        },
+        &mut out,
+    );
+    assert_eq!(out.as_ptr(), ptr_before, "caller buffer must be reused");
+    assert_eq!(out.len(), ids.len() + 1);
+    for (idx, hit) in out[..ids.len()].iter().enumerate() {
+        let rec = hit.as_ref().expect("expected cached hit");
+        assert_eq!(rec.vector(), vec_a.as_ref());
+        assert_eq!(rec.norm().to_bits(), (norm_a + idx as f64).to_bits());
+    }
+    assert!(out[ids.len()].is_none());
+
+    // Subsequent shorter lookup overwrites stale slots without shrinking capacity.
+    cache.lookup_record_batch_into(
+        index(),
+        2,
+        |i| (tree, pk(1), ids[i + 2].as_slice(), 9),
+        &mut out,
+    );
+    assert_eq!(out.as_ptr(), ptr_before);
+    assert_eq!(out.len(), 2);
+    assert_eq!(
+        out[0].as_ref().unwrap().norm().to_bits(),
+        (norm_a + 2.0).to_bits()
+    );
+    assert_eq!(
+        out[1].as_ref().unwrap().norm().to_bits(),
+        (norm_a + 3.0).to_bits()
     );
 }

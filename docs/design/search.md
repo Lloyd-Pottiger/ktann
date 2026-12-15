@@ -56,10 +56,13 @@ zero centroid remains zero. Distance ties resolve to the smaller Partition Key.
 Exact reranking uses a separate `ExactQuery` kernel over the unrotated original
 vector, accumulates strictly in fixed eight-chain `f64` (fusing canonical
 little-endian `f32` validation directly over raw `VectorRecord` bytes or
-cached `Arc<[f32]>` vectors), and defines the rankings below. On `x86_64` the
-same code is compiled under AVX2 when the CPU supports it; with no FMA
-contraction and the fixed reduction order, rankings are bit-identical to the
-portable path:
+scoring `CachedRecord` entries reusing validated `Arc<[f32]>` vectors and
+precomputed exact Cosine `f64` norms), and defines the rankings below. On
+`x86_64`, single-accumulator paths compile safe Rust under AVX2 and
+dual-accumulator paths (paired cached scoring and cold Cosine `(dot, norm_sq)`)
+use explicit 4-wide non-FMA AVX2 `f64` intrinsics when the CPU supports AVX2;
+with no FMA contraction and the fixed reduction order, rankings are
+bit-identical to the portable path:
 
 - **L2**: squared distance `sum((q_i - x_i)^2)`, with `SearchHit::distance`
   returning its Euclidean square root;
@@ -455,22 +458,28 @@ among the rank `M = min(max(16, k + ceil(k / 4)), 65_536)` nearest:
   on bounds and exact rankings, never on cache state. Chunks of that order
   (the first `min(record_load_batch, max(5 * k, 32))`, later ones starting at
   `max(2 * k, 32)` and doubling up to `record_load_batch`) batch cache probes
-  and backend reads: cached vectors are scored as the order reaches them,
-  prefetching the cached vector two candidates ahead, and a chunk's first
-  cache miss reads, in one Record-ID-ordered batch, every remaining miss whose
-  bound the current `k`-th ranking does not already exclude (that ranking only
-  shrinks, so no other miss can be evaluated), so stopping never adds a round
-  trip. `exact_rerank_candidates` counts the evaluated candidates.
+  and backend reads: cached vectors are scored as the order reaches them
+  (pairing consecutive cached hits in a two-way interleaved exact `f64` kernel
+  whenever evaluating the first cannot lower the running `k`-th threshold past
+  the second's optimistic bound, and prefetching only the leading 4 cache lines
+  two candidates ahead), and a chunk's first cache miss reads, in one
+  Record-ID-ordered batch, every remaining miss whose bound the current `k`-th
+  ranking does not already exclude (that ranking only shrinks, so no other miss
+  can be evaluated), so stopping never adds a round trip.
+  `exact_rerank_candidates` counts the evaluated candidates.
 - **Provenance & exact reranking (`exact_rerank_validated`)**: Certified
   candidates in `SelectedCandidates` retain only Record ID, optimistic bound,
   and an index into their leaf's `(tree_index, partition_key, cache_epoch)`
   provenance (`LeafRef`), never pinning leaf bodies or reading `RecordLocation`:
-  1. Candidates batch-probe `PartitionCache::lookup_record_batch` by
+  1. Candidates batch-probe `PartitionCache::lookup_record_batch_into` by
      `(index_id, tree_id, partition_key, record_id)` validated against the
-     leaf's `cache_epoch`; hits score via `ExactQuery::distance_validated` over
-     cached `Arc<[f32]>` with zero KV read. Every membership change, including
-     a drain move or an in-place replacement, advances the leaf's epoch, so
-     leaves in every state share the record cache.
+     leaf's `cache_epoch` (storing Record IDs `<= 16` bytes inline inside
+     `RecordKey` with zero heap allocation or pointer chase); hits score via
+     `ExactQuery::distance_cached` / `distance_pair_cached` over cached
+     `CachedRecord` (`Arc<[f32]>` + precomputed exact eight-chain `f64` Cosine
+     norm) with zero KV read. Every membership change, including a drain move or
+     an in-place replacement, advances the leaf's epoch, so leaves in every
+     state share the record cache.
   2. Cache misses batch-read `LogicalKey::Record` from the same
      snapshot via `batch_get_raw_records` (`record_load_batch`: `32..=1_024`
      records targeting `4 MiB`), running full fail-closed
@@ -481,8 +490,9 @@ among the rank `M = min(max(16, k + ceil(k / 4)), 65_536)` nearest:
      `PartitionCache::should_admit_record` (a lock-free residual-capacity and
      two-generation doorkeeper gate), taking the zero-allocation
      `distance_le_bytes` path for gated 1-hit misses and batch-installing
-     admitted validated `Arc<[f32]>` vectors (`dim` floats; no payload or
-     filter fields) via `install_admitted_record_batch`.
+     admitted validated `CachedRecord` entries (`dim` floats + exact Cosine `f64`
+     norm computed in the same single pass; no payload or filter fields) via
+     `install_admitted_record_batch`.
 
 ### 6.4 Intermediate topology
 
@@ -533,7 +543,7 @@ round trip; both are evicted on index drop:
 | --- | --- | --- | --- |
 | `Leaf` | `"leaf"` | Columnar SoA `LeafBody` (packed IDs, decoded `LeafCenter`, sign codes and factor columns in 16-entry FastScan blocks, columnar `LeafColumns`), read in one range from the `LeafCenter` key through every Leaf Entry | Validated against the snapshot `LeafCounter` `cache_epoch`; body counts verified before install |
 | `Internal` | `"internal"` | Shared `Arc<InternalBody>` (child keys, quantized `i8` centroids, optional dispersions) | Validated against snapshot `(Header::cache_epoch, Header::child_digest)`; supports O(delta) `ChildDelta` catch-up from the stale body a lookup returns and sharing with write routing and maintenance ([ADR 0023](../adr/0023-committed-internal-routing-cache.md)) |
-| `Record` | `"record"` | Validated `Arc<[f32]>` canonical vector (`dim` floats; no payload/fields) | Keyed by `(index_id, tree_id, pk, record_id)` + the leaf's `LeafCounter` `cache_epoch` |
+| `Record` | `"record"` | Validated `CachedRecord` (`Arc<[f32]>` canonical vector of `dim` floats plus exact Cosine `f64` norm; no payload/fields) | Keyed by `(index_id, tree_id, pk, record_id)` (`<= 16 B` IDs stored inline without a heap allocation) + the leaf's `LeafCounter` `cache_epoch` |
 
 Entries are immutable and never pinned. Eviction strictly prioritizes
 `Record` -> `Leaf` -> `Internal`, reclaiming lower tiers directly via per-tier
