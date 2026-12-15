@@ -88,8 +88,10 @@ support transactional `clear_range`. See the
 ### 3.2 FoundationDB
 
 FoundationDB (`ktann-foundationdb`) reads at the snapshot, maps `protect` to
-native point read-conflict ranges and `Add` to the native `ADD` atomic
-operation, and supports transactional range clear. `ReadTxn`
+native point read-conflict ranges, maps `put_sorted_run` to one covering
+write-conflict range `[first, keyAfter(last))` via
+`NEXT_WRITE_NO_WRITE_CONFLICT_RANGE` and `add_conflict_range`, maps `Add` to
+the native `ADD` atomic operation, and supports transactional range clear. `ReadTxn`
 disables native read-your-writes bookkeeping (preserving its pinned snapshot) and
 may coalesce two adjacent equal-length keys (notably `Record`/`Location`) into
 one bounded range request; `WriteTxn` retains read-your-writes. Snapshot expiry
