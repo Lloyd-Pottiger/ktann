@@ -211,11 +211,12 @@ immutable identity comparisons. Limits are:
 | Dimension | `1..=16,384` |
 | Fields | at most 16 |
 | Encoded Tree Key | schema worst case at most 8 KiB |
-| Leaf partition capacity pair | `1 <= min`, `2 * min <= max <= 65,536`; defaults `64 / 512` |
-| Internal partition capacity pair | `1 <= min <= 128`, `2 * min <= max <= 16,384`; defaults `64 / 4,096` |
+| Leaf partition capacity pair | `1 <= min`, `2 * min <= max <= 65,536`, plus schema-aware 1-txn atomic merge cap (`<= 2 MiB` physical, `<= 8 MiB` affected, `<= 10,000` mutations for `min - 1` entries); defaults `64 / 512` |
+| Internal partition capacity pair | `1 <= min <= 128`, `2 * min <= max <= 16,384`, plus schema-aware 1-txn atomic merge cap (`<= 2 MiB` physical, `<= 8 MiB` affected, `<= 10,000` mutations for `min - 1` entries); defaults `64 / 4,096` |
 
 Level 1 selects leaf bounds; higher levels select internal bounds, including
-roots. Roots are exempt from minimum occupancy. Maxima are asynchronous split
+roots. Level-1 roots are exempt from minimum occupancy; internal (`level > 1`)
+roots reduced to a single child collapse atomically onto their sole child. Maxima are asynchronous split
 thresholds during online mutation and hard occupancy bounds for settled offline
 construction/refinement.
 

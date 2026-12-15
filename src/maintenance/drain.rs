@@ -1,25 +1,24 @@
-//! Shared two-phase bounded drain engine for the split and merge state machines.
+//! Two-phase bounded drain engine for the expose-then-drain split state machine.
 //!
 //! Draining stores no durable cursor: a short read snapshot scans the source's
 //! current smallest entries across bounded pages, cutting each batch dynamically
-//! against actual scanned key/value byte lengths, distinct target count,
-//! `AdmissionBudget`, and [`MAX_TXN_AFFECTED_BYTES`]. Routing vectors are loaded
-//! in that read snapshot so write transactions relocate `LeafEntry` rows
-//! (preserving field bytes and re-encoding each sign code against its target
-//! `LeafCenter`) without reading `VectorRecord`s or running FWHT.
+//! against actual scanned key/value byte lengths, `AdmissionBudget`, and
+//! [`MAX_TXN_AFFECTED_BYTES`]. Routing vectors are loaded in that read snapshot
+//! so write transactions relocate `LeafEntry` rows (preserving field bytes and
+//! re-encoding each sign code against its target `LeafCenter`) without reading
+//! `VectorRecord`s or running FWHT.
 //!
-//! Both state machines share key warming ([`warm_drain_keys`]), remaining-count
+//! Also provides shared key warming ([`warm_drain_keys`]), remaining-count
 //! accounting ([`checked_remaining`]), and `remaining == 0` completion chaining
 //! ([`finish_drain_step`]).
 
-use crate::search::rabitq::CodeRef;
-use std::collections::BTreeSet;
 use std::future::Future;
 
 use bytes::Bytes;
 
 use crate::api::{Error, ErrorKind, PartitionKey, Result, TreeId};
 use crate::search::numeric::decode_canonical_le_f32s_into;
+use crate::search::rabitq::CodeRef;
 use crate::storage::backend::{AdmissionBudget, ReadOps, ScanLimits, WriteTxn};
 use crate::storage::keys::{self, LogicalKey};
 use crate::storage::values::{
@@ -50,20 +49,11 @@ const MAX_INTERNAL_DRAIN_ITEMS: usize = 1_024;
 /// drain batch.
 const DRAIN_SCAN_PAGE_BYTES: usize = 1_048_576;
 
-/// Which structural drain protocol is assembling a batch.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum DrainMode {
-    /// Fixed 2-target `DrainingSplit -> ReceivingSplit` drain.
-    Split,
-    /// Dynamic multi-target `Merging -> Ready` drain.
-    Merge,
-}
-
 /// Accumulated transaction charge: physical mutation count, physical mutation
 /// bytes (including adapter per-key overhead), and conservative affected-data
 /// bytes (protected reads + point writes).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(super) struct TxnCharge {
+struct TxnCharge {
     mutations: usize,
     phys_bytes: usize,
     affected_bytes: usize,
@@ -115,10 +105,10 @@ fn point_write_charge(key_len: usize, value_len: usize, overhead: usize) -> Opti
     })
 }
 
-/// Exact per-transaction cost model for one drain batch, parameterized by
-/// partition level, drain mode, and Backend `AdmissionBudget`.
+/// Exact per-transaction cost model for one split drain batch, parameterized
+/// by partition level and Backend `AdmissionBudget`.
 #[derive(Clone, Copy, Debug)]
-pub(super) struct DrainCostModel {
+struct DrainCostModel {
     base: TxnCharge,
     per_target: TxnCharge,
     overhead: usize,
@@ -127,14 +117,12 @@ pub(super) struct DrainCostModel {
 }
 
 impl DrainCostModel {
-    pub(super) fn new(is_leaf: bool, mode: DrainMode, budget: AdmissionBudget) -> Result<Self> {
+    fn new(is_leaf: bool, budget: AdmissionBudget) -> Result<Self> {
         let limit = || Error::new(ErrorKind::LimitExceeded);
         let overhead = budget.mutation_key_overhead_bytes;
         let meta_k = keys::PARTITION_METADATA_KEY_LEN;
         let counter_k = keys::LEAF_COUNTER_KEY_LEN;
-        let hint_k = keys::MAINTENANCE_HINT_KEY_LEN;
         let child_k = keys::PARTITION_CHILD_KEY_LEN;
-        let is_split = mode == DrainMode::Split;
 
         let manifest_read = read_only_charge(keys::MANIFEST_KEY_LEN, overhead).ok_or_else(limit)?;
         let source_header_read = read_only_charge(meta_k, overhead).ok_or_else(limit)?;
@@ -142,34 +130,20 @@ impl DrainCostModel {
         // Leaf counts move through counter adds; internal Header writes are
         // charged at the level's maximum encoded length.
         let (base, per_target, max_phys_bytes) = if is_leaf {
-            // Source: Header + counter reads and one counter add.
+            // Source: Header + counter reads and one counter add; split reads
+            // both targets' views upfront even if a 1-entry batch only writes
+            // one target.
             let view_read = read_only_charge(meta_k, overhead)
                 .and_then(|c| c.checked_add(read_only_charge(counter_k, overhead)?))
                 .ok_or_else(limit)?;
             let counter_add = point_write_charge(counter_k, LEAF_COUNTER_ENCODED_LEN, overhead)
                 .ok_or_else(limit)?;
-            let mut base = manifest_read
+            let base = manifest_read
                 .checked_add(view_read)
                 .and_then(|c| c.checked_add(counter_add))
+                .and_then(|c| c.checked_add(view_read.checked_mul(2)?))
                 .ok_or_else(limit)?;
-
-            let per_target = if is_split {
-                // Split reads both targets' views upfront even if a 1-entry
-                // batch only writes one target.
-                base = view_read
-                    .checked_mul(2)
-                    .and_then(|c| base.checked_add(c))
-                    .ok_or_else(limit)?;
-                counter_add
-            } else {
-                // Each distinct Ready merge target reads its view and writes a
-                // counter add with its MaintenanceHint mark.
-                view_read
-                    .checked_add(counter_add)
-                    .and_then(|c| c.checked_add(point_write_charge(hint_k, 0, overhead)?))
-                    .ok_or_else(limit)?
-            };
-            (base, per_target, budget.max_mutation_bytes)
+            (base, counter_add, budget.max_mutation_bytes)
         } else {
             let header_len = MAX_INTERNAL_PARTITION_HEADER_ENCODED_LEN;
             // Each touched internal partition writes one ChildDelta and may
@@ -178,27 +152,18 @@ impl DrainCostModel {
                 point_write_charge(child_k, EMPTY_CHILD_DELTA_ENCODED_LEN, overhead)
                     .and_then(|c| c.checked_add(point_write_charge(child_k, 0, overhead)?))
                     .ok_or_else(limit)?;
-            let mut base = manifest_read
+            let warm_both = read_only_charge(meta_k, overhead)
+                .and_then(|c| c.checked_mul(2))
+                .ok_or_else(limit)?;
+            let base = manifest_read
                 .checked_add(source_header_read)
                 .and_then(|c| c.checked_add(point_write_charge(meta_k, header_len, overhead)?))
                 .and_then(|c| c.checked_add(child_delta_fixed))
+                .and_then(|c| c.checked_add(warm_both))
                 .ok_or_else(limit)?;
-
-            let per_target = if is_split {
-                let warm_both = read_only_charge(meta_k, overhead)
-                    .and_then(|c| c.checked_mul(2))
-                    .ok_or_else(limit)?;
-                base = base.checked_add(warm_both).ok_or_else(limit)?;
-                point_write_charge(meta_k, header_len, overhead)
-                    .and_then(|c| c.checked_add(child_delta_fixed))
-                    .ok_or_else(limit)?
-            } else {
-                read_only_charge(meta_k, overhead)
-                    .and_then(|c| c.checked_add(point_write_charge(meta_k, header_len, overhead)?))
-                    .and_then(|c| c.checked_add(child_delta_fixed))
-                    .and_then(|c| c.checked_add(point_write_charge(hint_k, 0, overhead)?))
-                    .ok_or_else(limit)?
-            };
+            let per_target = point_write_charge(meta_k, header_len, overhead)
+                .and_then(|c| c.checked_add(child_delta_fixed))
+                .ok_or_else(limit)?;
             (
                 base,
                 per_target,
@@ -268,43 +233,11 @@ impl DrainCostModel {
         };
         total.fits(self.max_mutations, self.max_phys_bytes)
     }
-
-    /// Cuts the longest prefix `k >= 1` of `targets` whose cumulative actual
-    /// entry charges plus exact distinct-target overhead fit this model, or
-    /// returns [`ErrorKind::LimitExceeded`] if even the first entry does not fit.
-    pub(super) fn cut_merge_prefix(
-        &self,
-        entry_charges: &[TxnCharge],
-        targets: &[PartitionKey],
-    ) -> Result<usize> {
-        debug_assert_eq!(entry_charges.len(), targets.len());
-        let mut distinct = BTreeSet::new();
-        let mut running = TxnCharge::default();
-        let mut cut = 0_usize;
-        for (&charge, &target) in entry_charges.iter().zip(targets) {
-            let Some(next) = running.checked_add(charge) else {
-                break;
-            };
-            let inserted = distinct.insert(target);
-            if !self.fits_entries(next, distinct.len()) {
-                if inserted {
-                    distinct.remove(&target);
-                }
-                break;
-            }
-            running = next;
-            cut += 1;
-        }
-        if cut == 0 {
-            return Err(Error::new(ErrorKind::LimitExceeded));
-        }
-        Ok(cut)
-    }
 }
 
-/// One drain batch fixed by the read snapshot: leaf Record IDs (extracted from
-/// raw keys without decoding `LeafEntry` payloads) or internal child Partition
-/// Keys with tightly packed row-major dequantized centroids
+/// One split drain batch fixed by the read snapshot: leaf Record IDs
+/// (extracted from raw keys without decoding `LeafEntry` payloads) or internal
+/// child Partition Keys with tightly packed row-major dequantized centroids
 /// (`children.len() * dim`).
 pub(super) enum DrainBatch {
     Leaf(Vec<Bytes>),
@@ -312,14 +245,6 @@ pub(super) enum DrainBatch {
         children: Vec<PartitionKey>,
         flat_centroids: Vec<f32>,
     },
-}
-
-/// A dynamically cut drain batch paired with its cost model and per-entry
-/// charges (used by merge to cut against actual distinct selected targets).
-pub(super) struct ScannedBatch {
-    pub(super) kind: DrainBatch,
-    pub(super) cost: DrainCostModel,
-    pub(super) entry_charges: Vec<TxnCharge>,
 }
 
 /// Validates and extracts one leaf Record ID from a raw scanned `LeafEntry`
@@ -408,36 +333,11 @@ pub(super) async fn for_each_leaf_routing_vector<'a, T: ReadOps>(
     Ok(())
 }
 
-/// Loads raw `VectorRecord`s for `ids` in one read snapshot and writes
-/// FWHT-preprocessed routing vectors into one contiguous `Vec<f32>`
-/// (`ids.len() * dim`, row-major).
-pub(super) async fn load_leaf_routing_vectors<T: ReadOps>(
-    txn: &mut ReadLogicalTxn<'_, T>,
-    manifest: &IndexManifest,
-    ids: &[Bytes],
-) -> Result<Vec<f32>> {
-    let dim = manifest.config().dimension();
-    let total = ids
-        .len()
-        .checked_mul(dim)
-        .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
-    let mut flat = vec![0.0_f32; total];
-    for_each_leaf_routing_vector(txn, manifest, ids.iter(), |slot, routing| {
-        flat[slot * dim..(slot + 1) * dim].copy_from_slice(routing);
-        Ok(())
-    })
-    .await?;
-    Ok(flat)
-}
-
-/// Fixes one dynamically byte-budgeted drain batch from the read snapshot: the
-/// source's current smallest entries that fit `budget` and
-/// [`MAX_TXN_AFFECTED_BYTES`], or `None` when the exact count is already zero.
+/// Fixes one dynamically byte-budgeted split drain batch from the read
+/// snapshot: the source's current smallest entries that fit `budget` and
+/// [`MAX_TXN_AFFECTED_BYTES`] against `entries.min(2)` targets, or `None` when
+/// the exact count is already zero.
 ///
-/// For `DrainMode::Split`, the batch is cut against `entries.min(2)` targets.
-/// For `DrainMode::Merge`, the scan cuts an optimistic prefix assuming
-/// `distinct_targets = 1`; callers subsequently invoke
-/// [`DrainCostModel::cut_merge_prefix`] against the actual routed targets.
 /// Failing to fit even one entry returns [`ErrorKind::LimitExceeded`]; an exact
 /// positive count whose entry range is empty returns [`ErrorKind::Corruption`].
 pub(super) async fn next_drain_batch<T: ReadOps>(
@@ -446,14 +346,13 @@ pub(super) async fn next_drain_batch<T: ReadOps>(
     tree_id: TreeId,
     source: PartitionKey,
     header: PartitionHeader,
-    mode: DrainMode,
     budget: AdmissionBudget,
-) -> Result<Option<ScannedBatch>> {
+) -> Result<Option<DrainBatch>> {
     if header.entry_count() == 0 {
         return Ok(None);
     }
     let is_leaf = header.level() == 1;
-    let cost = DrainCostModel::new(is_leaf, mode, budget)?;
+    let cost = DrainCostModel::new(is_leaf, budget)?;
     let (range, max_items) = if is_leaf {
         // Capping at `2 * max_leaf_partition_entries` drains a newly-split leaf
         // in one batch while keeping conflict blast radius bounded.
@@ -475,13 +374,12 @@ pub(super) async fn next_drain_batch<T: ReadOps>(
     let codec = ValueCodec::for_index(manifest);
     let mut cursor = None;
     let mut running = TxnCharge::default();
-    let mut entry_charges = Vec::new();
+    let mut collected = 0_usize;
     let mut leaf_ids = Vec::new();
     let mut children = Vec::new();
     let mut flat_centroids = Vec::new();
 
     'scan: loop {
-        let collected = entry_charges.len();
         if collected >= max_items {
             break;
         }
@@ -493,7 +391,7 @@ pub(super) async fn next_drain_batch<T: ReadOps>(
             .scan_raw_validated(&range, cursor.as_ref(), limits)
             .await?;
         if items.is_empty() {
-            if entry_charges.is_empty() {
+            if collected == 0 {
                 // Exact Header count disagrees with scanned entry set in one snapshot.
                 return Err(Error::new(ErrorKind::Corruption));
             }
@@ -505,16 +403,12 @@ pub(super) async fn next_drain_batch<T: ReadOps>(
             if is_leaf {
                 let id = extract_raw_leaf_id(prefix, raw_key)?;
                 let charge = cost.leaf_entry_charge(raw_key_len, raw_val_len, &id)?;
-                let next_count = entry_charges.len() + 1;
-                let min_targets = match mode {
-                    DrainMode::Split => next_count.min(2),
-                    DrainMode::Merge => 1,
-                };
+                let next_count = collected + 1;
                 let fits = running
                     .checked_add(charge)
-                    .is_some_and(|next| cost.fits_entries(next, min_targets));
+                    .is_some_and(|next| cost.fits_entries(next, next_count.min(2)));
                 if !fits {
-                    if entry_charges.is_empty() {
+                    if collected == 0 {
                         return Err(Error::new(ErrorKind::LimitExceeded));
                     }
                     break 'scan;
@@ -523,20 +417,16 @@ pub(super) async fn next_drain_batch<T: ReadOps>(
                 running = running
                     .checked_add(charge)
                     .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
-                entry_charges.push(charge);
+                collected += 1;
                 leaf_ids.push(id);
             } else {
                 let charge = cost.child_entry_charge(raw_key_len, raw_val_len)?;
-                let next_count = entry_charges.len() + 1;
-                let min_targets = match mode {
-                    DrainMode::Split => next_count.min(2),
-                    DrainMode::Merge => 1,
-                };
+                let next_count = collected + 1;
                 let fits = running
                     .checked_add(charge)
-                    .is_some_and(|next| cost.fits_entries(next, min_targets));
+                    .is_some_and(|next| cost.fits_entries(next, next_count.min(2)));
                 if !fits {
-                    if entry_charges.is_empty() {
+                    if collected == 0 {
                         return Err(Error::new(ErrorKind::LimitExceeded));
                     }
                     break 'scan;
@@ -551,7 +441,7 @@ pub(super) async fn next_drain_batch<T: ReadOps>(
                 running = running
                     .checked_add(charge)
                     .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
-                entry_charges.push(charge);
+                collected += 1;
                 children.push(child);
             }
         }
@@ -561,7 +451,7 @@ pub(super) async fn next_drain_batch<T: ReadOps>(
         cursor = next_cursor;
     }
 
-    let kind = if is_leaf {
+    let batch = if is_leaf {
         DrainBatch::Leaf(leaf_ids)
     } else {
         DrainBatch::Child {
@@ -569,11 +459,7 @@ pub(super) async fn next_drain_batch<T: ReadOps>(
             flat_centroids,
         }
     };
-    Ok(Some(ScannedBatch {
-        kind,
-        cost,
-        entry_charges,
-    }))
+    Ok(Some(batch))
 }
 
 /// Target partitions whose views are warmed before one drain write attempt.
@@ -664,10 +550,6 @@ pub(super) enum DrainOutcome {
     },
     /// The source left its draining state concurrently (e.g., finalized by a peer).
     SourceAdvanced,
-    /// The source is not in the expected draining state.
-    NotDraining,
-    /// Merge-only: no legal same-level `Ready` target exists.
-    NoReadyTarget,
 }
 
 /// Unified finalization outcome consumed by [`finish_drain_step`].
@@ -690,8 +572,8 @@ pub(super) fn observe_committed_batch(kind: FixupKind, outcome: &DrainOutcome) {
 }
 
 /// Shared `DrainOutcome -> remaining == 0 -> finalize -> StepOutcome` chaining
-/// used by both the split and merge state machines. A source that advanced
-/// concurrently reports `on_source_advanced`'s completed outcome.
+/// for the split drain state machine. A source that advanced concurrently
+/// reports `on_source_advanced`'s completed outcome.
 ///
 /// When finalization fails after this step's drain batch committed (`moved >
 /// 0`), the step still reports `Drained` with the batch's followups, so the
@@ -744,8 +626,6 @@ where
             followups,
         }),
         DrainOutcome::SourceAdvanced => Ok(on_source_advanced()),
-        DrainOutcome::NotDraining => Ok(StepOutcome::status(StepStatus::Idle)),
-        DrainOutcome::NoReadyTarget => Ok(StepOutcome::status(StepStatus::Stalled)),
     }
 }
 
@@ -754,7 +634,7 @@ mod tests {
     use crate::api::{ErrorKind, PartitionKey};
     use crate::storage::backend::AdmissionBudget;
 
-    use super::{DrainCostModel, DrainMode, INTERNAL_DRAIN_TARGET_BYTES, MAX_INTERNAL_DRAIN_ITEMS};
+    use super::{DrainCostModel, INTERNAL_DRAIN_TARGET_BYTES, MAX_INTERNAL_DRAIN_ITEMS};
 
     fn pk(n: u64) -> PartitionKey {
         PartitionKey::new(n).expect("nonzero")
@@ -798,62 +678,20 @@ mod tests {
     }
 
     #[test]
-    fn leaf_merge_charges_actual_bytes_and_distinct_targets_within_budget() {
-        let budget = AdmissionBudget {
-            max_mutations: 10_000,
-            max_mutation_bytes: 1 << 20, // 1 MiB tight budget
-            mutation_key_overhead_bytes: 263,
-        };
-        let cost = DrainCostModel::new(true, DrainMode::Merge, budget).unwrap();
-
-        // 128 actual entries (~200B LeafEntry, 16B id) routed across 2 distinct targets.
-        let entry_charge = cost
-            .leaf_entry_charge(40, 200, b"record-000000001")
-            .unwrap();
-        let charges = vec![entry_charge; 128];
-        let targets: Vec<PartitionKey> = (0..128)
-            .map(|i| if i % 2 == 0 { pk(2) } else { pk(3) })
-            .collect();
-        let cut = cost.cut_merge_prefix(&charges, &targets).unwrap();
-        assert_eq!(
-            cut, 128,
-            "128 actual-byte entries across 2 targets must fit in one 1 MiB batch"
-        );
-
-        // Under a tight mutation budget, dispersed targets still shrink cleanly.
-        let tight_mutations = AdmissionBudget {
-            max_mutations: 100,
-            max_mutation_bytes: 1 << 20,
-            mutation_key_overhead_bytes: 263,
-        };
-        let tight_cost = DrainCostModel::new(true, DrainMode::Merge, tight_mutations).unwrap();
-        let all_distinct: Vec<PartitionKey> = (2..130).map(pk).collect();
-        let cut_distinct = tight_cost
-            .cut_merge_prefix(&charges, &all_distinct)
-            .unwrap();
-        assert!((1..128).contains(&cut_distinct));
-    }
-
-    #[test]
-    fn budget_below_one_entry_returns_limit_exceeded() {
+    fn budget_below_one_entry_does_not_fit() {
         let tiny = AdmissionBudget {
-            max_mutations: 3, // below 1 source + 2 target + 3 entry = 6
+            max_mutations: 4, // below 1 source + 1 target + 3 entry = 5
             max_mutation_bytes: 1 << 20,
             mutation_key_overhead_bytes: 0,
         };
-        let cost = DrainCostModel::new(true, DrainMode::Merge, tiny).unwrap();
+        let cost = DrainCostModel::new(true, tiny).unwrap();
         let charge = cost.leaf_entry_charge(30, 32, b"r1").unwrap();
-        assert_eq!(
-            cost.cut_merge_prefix(&[charge], &[pk(2)])
-                .unwrap_err()
-                .kind(),
-            ErrorKind::LimitExceeded
-        );
+        assert!(!cost.fits_entries(charge, 1));
     }
 
     #[test]
     fn internal_drain_at_1536d_packs_512_to_1024_children_within_4mib_target() {
-        let cost = DrainCostModel::new(false, DrainMode::Split, fdb_budget()).expect("cost model");
+        let cost = DrainCostModel::new(false, fdb_budget()).expect("cost model");
         // ChildEntry value length = 1 + (8 + 1536) + 8 = 1553 bytes; key len = 35 bytes.
         let child_charge = cost.child_entry_charge(35, 1 + (8 + 1536) + 8).unwrap();
         let mut running = super::TxnCharge::default();

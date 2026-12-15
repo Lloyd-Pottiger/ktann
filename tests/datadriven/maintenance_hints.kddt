@@ -89,8 +89,8 @@ restarted
 
 settle
 ----
-settled: records=13 trees=2 partitions=6 max_level=2 hints=0
+settled: records=13 trees=2 partitions=5 max_level=2 hints=0
 
 verify hints
 ----
-verify: complete=true issues=0 records=13 trees=2 partitions=6 max_level=2 hints=0
+verify: complete=true issues=0 records=13 trees=2 partitions=5 max_level=2 hints=0

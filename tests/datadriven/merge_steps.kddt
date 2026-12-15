@@ -1,9 +1,9 @@
 # ----------------------------------------------------------------------
-# Merge state machine, one bounded transition at a time. Every committed
-# intermediate state stays searchable and passes verification;
-# format-tree renders each phase.
+# Single-transaction atomic merges and single-child root collapse.
+# Every committed state stays searchable and passes verification;
+# format-tree renders each step.
 # ----------------------------------------------------------------------
-# --- Scenario A: leaf merge, step by step ---
+# --- Scenario A: 1-txn atomic non-empty leaf merge + single-child root collapse ---
 new-index dimension=2 metric=L2 fields=bucket:i64 tree-key-fields=0 min-entries=2 max-entries=4
 ----
 created index "index"
@@ -44,31 +44,7 @@ r000002: true
 r000004: true
 r000005: true
 
-# pk=4 holds one entry: below min-entries=2 with a legal Ready target.
-merge-step tree=1 partition=4 begin
-----
-pk=4: began
-
-format-tree
-----
-tree 0: root pk=3
-  pk=3 level=2 state=Ready count=2
-    pk=4 level=1 state=Merging count=1
-    pk=5 level=1 state=Ready count=8
-
-# A Merging source still serves its record.
-search k=3 vector=[0,0]
-----
-r000003: 1.7065
-r000009: 1.7424
-r000000: 1.7913
-usage: scanned_tree_keys=1 visited_partitions=3 visited_leaf_entries=9
-
-verify
-----
-verify: complete=true issues=0 records=9 trees=1 partitions=3 max_level=2
-
-# Draining the single entry completes the merge in one advance.
+# pk=4 holds one entry (< min-entries=2): relocates atomically and retires in 1 txn.
 merge-step tree=1 partition=4
 ----
 pk=4: completed
@@ -88,83 +64,39 @@ tree 0: root pk=3
       r000010
       r000011
 
+search k=3 vector=[0,0]
+----
+r000003: 1.7065
+r000009: 1.7424
+r000000: 1.7913
+usage: scanned_tree_keys=1 visited_partitions=2 visited_leaf_entries=9
+
 verify
 ----
 verify: complete=true issues=0 records=9 trees=1 partitions=2 max_level=2
 
-# --- Scenario B: foreground insert/upsert redirect away from Merging source ---
-new-index dimension=2 metric=L2 fields=bucket:i64 tree-key-fields=0 min-entries=2 max-entries=4
+# Root pk=3 now holds a single child pk=5: collapse atomically onto pk=5.
+merge-step tree=1 partition=3
 ----
-created index "index"
-
-load dataset=clustered:12:2 tree=1 batch=1 seed=5
-----
-loaded 12 records (dataset=clustered:12:2, seed=5)
-
-split tree=1 partition=1
-----
-pk=1: split into left=4 right=5
-
-delete
-r000002
-r000004
-r000005
-----
-r000002: true
-r000004: true
-r000005: true
-
-merge-step tree=1 partition=4 begin
-----
-pk=4: began
-
-# Inserts never enter a Merging source; upserts relocate out of it atomically.
-insert tree=1
-r100: [10,10]
-----
-r100: ok
-
-upsert tree=1
-r000000: [9.5,9.5]
-----
-r000000: replaced
-
-format-tree entries
-----
-tree 0: root pk=3
-  pk=3 level=2 state=Ready count=2
-    pk=4 level=1 state=Merging count=0
-    pk=5 level=1 state=Ready count=10
-      r000000
-      r000001
-      r000003
-      r000006
-      r000007
-      r000008
-      r000009
-      r000010
-      r000011
-      r100
-
-verify
-----
-verify: complete=true issues=0 records=10 trees=1 partitions=3 max_level=2
-
-merge-step tree=1 partition=4
-----
-pk=4: completed
+pk=3: completed
 
 format-tree
 ----
-tree 0: root pk=3
-  pk=3 level=2 state=Ready count=1
-    pk=5 level=1 state=Ready count=10
+tree 0: root pk=5
+  pk=5 level=1 state=Ready count=9
 
-verify
+search k=3 vector=[0,0]
 ----
-verify: complete=true issues=0 records=10 trees=1 partitions=2 max_level=2
+r000003: 1.7065
+r000009: 1.7424
+r000000: 1.7913
+usage: scanned_tree_keys=1 visited_partitions=1 visited_leaf_entries=9
 
-# --- Scenario C: restart mid-merge and delete via Record Location ---
+verify hints
+----
+verify: complete=true issues=0 records=9 trees=1 partitions=1 max_level=1 hints=1
+
+# --- Scenario B: stalled underfull Ready leaf resumes once sibling split completes ---
 new-index dimension=2 metric=L2 fields=bucket:i64 tree-key-fields=0 min-entries=2 max-entries=4
 ----
 created index "index"
@@ -186,60 +118,7 @@ r000002: true
 r000004: true
 r000005: true
 
-merge-step tree=1 partition=4 begin
-----
-pk=4: began
-
-restart
-----
-restarted
-
-delete
-r000000
-----
-r000000: true
-
-merge-step tree=1 partition=4
-----
-pk=4: completed
-
-format-tree
-----
-tree 0: root pk=3
-  pk=3 level=2 state=Ready count=1
-    pk=5 level=1 state=Ready count=8
-
-verify
-----
-verify: complete=true issues=0 records=8 trees=1 partitions=2 max_level=2
-
-# --- Scenario D: stalled merge stays searchable and completes once target is Ready ---
-new-index dimension=2 metric=L2 fields=bucket:i64 tree-key-fields=0 min-entries=2 max-entries=4
-----
-created index "index"
-
-load dataset=clustered:12:2 tree=1 batch=1 seed=5
-----
-loaded 12 records (dataset=clustered:12:2, seed=5)
-
-split tree=1 partition=1
-----
-pk=1: split into left=4 right=5
-
-delete
-r000002
-r000004
-r000005
-----
-r000002: true
-r000004: true
-r000005: true
-
-# Begin merge while pk=5 is Ready, then expose pk=5 as DrainingSplit so no Ready target remains.
-merge-step tree=1 partition=4 begin
-----
-pk=4: began
-
+# Expose pk=5 as DrainingSplit so no Ready target remains for pk=4.
 split-step tree=1 partition=5 expose
 ----
 pk=5: exposed left=6 right=7
@@ -248,7 +127,7 @@ merge-step tree=1 partition=4
 ----
 pk=4: stalled
 
-# A stalled Merging source stays searchable and never reverts to Ready.
+# The underfull Ready leaf stays fully searchable while stalled.
 search k=3 vector=[0,0]
 ----
 r000003: 1.7065
@@ -260,12 +139,12 @@ format-tree
 ----
 tree 0: root pk=3
   pk=3 level=2 state=Ready count=4
-    pk=4 level=1 state=Merging count=1
+    pk=4 level=1 state=Ready count=1
     pk=5 level=1 state=DrainingSplit count=8 left=6 right=7
       pk=6 level=1 state=ReceivingSplit count=0
       pk=7 level=1 state=ReceivingSplit count=0
 
-# Once pk=5 finishes splitting, its promoted targets are Ready and pk=4 completes.
+# Once pk=5 finishes splitting, its promoted targets are Ready and pk=4 merges atomically.
 split tree=1 partition=5
 ----
 pk=5: split resumed
@@ -285,7 +164,7 @@ verify
 ----
 verify: complete=true issues=0 records=9 trees=1 partitions=3 max_level=2
 
-# --- Scenario E: delete-all collapse & ineligible merge no-ops ---
+# --- Scenario C: delete-all retires empty leaf, collapses root, leaves zero hints ---
 new-index dimension=2 metric=L2 fields=bucket:i64 tree-key-fields=0 min-entries=2 max-entries=4
 ----
 created index "index"
@@ -298,7 +177,7 @@ split tree=1 partition=1
 ----
 pk=1: split into left=4 right=5
 
-# Nonexistent partition, root, and Ready partition >= min-entries are all idle.
+# Nonexistent partition, 2-child root, and Ready partition >= min-entries are all idle.
 merge-step tree=1 partition=99
 ----
 pk=99: idle
@@ -338,11 +217,7 @@ r000009: true
 r000010: true
 r000011: true
 
-# Empty root never merges; empty leaf retires atomically in one step; sole remaining child stalls without a Ready target.
-merge-step tree=1 partition=3
-----
-pk=3: idle
-
+# Empty leaf retires atomically in one step; sole remaining child stalls until root collapses.
 merge-step tree=1 partition=4
 ----
 pk=4: completed
@@ -357,13 +232,25 @@ merge-step tree=1 partition=5
 ----
 pk=5: stalled
 
+# Collapsing the 1-child root promotes pk=5 to level-1 root and clears every hint.
+merge-step tree=1 partition=3
+----
+pk=3: completed
+
+format-tree
+----
+tree 0: root pk=5
+  pk=5 level=1 state=Ready count=0
+
+merge-step tree=1 partition=5
+----
+pk=5: idle
+
 verify hints
 ----
-verify: complete=true issues=0 records=0 trees=1 partitions=2 max_level=2 hints=1
+verify: complete=true issues=0 records=0 trees=1 partitions=1 max_level=1 hints=0
 
-# --- Scenario F: 1-transaction atomic non-empty leaf merge ---
-# Quiet undersized Ready leaves relocate entries and retire in a single
-# `merge-step` without entering Merging.
+# --- Scenario D: restart with pending underfull leaf and empty retirement ---
 new-index dimension=2 metric=L2 fields=bucket:i64 tree-key-fields=0 min-entries=2 max-entries=4
 ----
 created index "index"
@@ -385,32 +272,28 @@ r000002: true
 r000004: true
 r000005: true
 
+restart
+----
+restarted
+
+delete
+r000000
+----
+r000000: true
+
 merge-step tree=1 partition=4
 ----
 pk=4: completed
 
-format-tree entries
+merge-step tree=1 partition=3
 ----
-tree 0: root pk=3
-  pk=3 level=2 state=Ready count=1
-    pk=5 level=1 state=Ready count=9
-      r000000
-      r000001
-      r000003
-      r000006
-      r000007
-      r000008
-      r000009
-      r000010
-      r000011
+pk=3: completed
 
-search k=3 vector=[0,0]
+format-tree
 ----
-r000003: 1.7065
-r000009: 1.7424
-r000000: 1.7913
-usage: scanned_tree_keys=1 visited_partitions=2 visited_leaf_entries=9
+tree 0: root pk=5
+  pk=5 level=1 state=Ready count=8
 
-verify hints
+verify
 ----
-verify: complete=true issues=0 records=9 trees=1 partitions=2 max_level=2 hints=1
+verify: complete=true issues=0 records=8 trees=1 partitions=1 max_level=1

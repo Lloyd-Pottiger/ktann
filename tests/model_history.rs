@@ -624,11 +624,12 @@ impl Driver {
                 .filter(|(_, _partition, header)| match header.state() {
                     PartitionState::Ready => {
                         header.entry_count() > config.max_partition_entries(header.level())
+                            || (header.is_root() && header.level() > 1 && header.entry_count() == 1)
                             || (header.parent_hint().is_some()
                                 && header.entry_count()
                                     < config.min_partition_entries(header.level()))
                     }
-                    PartitionState::DrainingSplit | PartitionState::Merging => true,
+                    PartitionState::DrainingSplit => true,
                     PartitionState::ReceivingSplit => false,
                     other => panic!("step {n}: unexpected PartitionState {other:?}"),
                 })

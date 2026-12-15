@@ -106,7 +106,7 @@ fn raw(manifest: &IndexManifest, rows: &[(LogicalKey, PersistentValue)]) -> Mock
 }
 
 #[tokio::test]
-async fn begin_merge_peer_check_short_circuits_on_own_parent_and_falls_back_when_needed() {
+async fn ready_witness_check_short_circuits_on_own_parent_and_falls_back_when_needed() {
     let (manifest, _, tree_id, mut rows) = fixture();
     let index = manifest.logical_index_id();
     // Add leaf children under pk(2): pk(4) (source, Ready) and pk(6) (Ready sibling),
@@ -184,7 +184,7 @@ async fn begin_merge_peer_check_short_circuits_on_own_parent_and_falls_back_when
     assert_eq!(read_mock.scan_count_with_prefix(&root_prefix), 0);
     assert_eq!(read_mock.scan_count_with_prefix(&sibling_parent_prefix), 0);
 
-    // Fallback path: mark pk(6) Merging so pk(2) has 0 Ready siblings -> falls
+    // Fallback path: mark pk(6) DrainingSplit so pk(2) has 0 Ready siblings -> falls
     // back to pk(3) and finds Ready peer pk(5).
     let mut fallback_rows = rows.clone();
     let (_, value) = fallback_rows
@@ -192,7 +192,17 @@ async fn begin_merge_peer_check_short_circuits_on_own_parent_and_falls_back_when
         .find(|(key, _)| matches!(key, LogicalKey::Header { partition, .. } if *partition == pk(6)))
         .unwrap();
     *value = PersistentValue::PartitionHeader(StoredHeader::from(
-        PartitionHeader::new(1, 1, 1, Some(pk(2)), PartitionTransition::Merging).unwrap(),
+        PartitionHeader::new(
+            1,
+            1,
+            1,
+            Some(pk(2)),
+            PartitionTransition::DrainingSplit {
+                left: pk(20),
+                right: pk(21),
+            },
+        )
+        .unwrap(),
     ));
     let mut write = make_write(&fallback_rows);
     assert_eq!(
@@ -215,7 +225,14 @@ async fn begin_merge_peer_check_short_circuits_on_own_parent_and_falls_back_when
             )
             .unwrap();
         *value = PersistentValue::PartitionHeader(StoredHeader::from(
-            PartitionHeader::new(1, 1, 1, Some(parent_hint), PartitionTransition::Merging).unwrap(),
+            PartitionHeader::new(
+                1,
+                1,
+                1,
+                Some(parent_hint),
+                PartitionTransition::ReceivingSplit { source: pk(6) },
+            )
+            .unwrap(),
         ));
     }
     let mut write = make_write(&no_ready_rows);
@@ -526,7 +543,7 @@ async fn find_first_ready_peer_short_circuits_on_the_owning_parent() {
     for (leaf, header) in [
         (
             pk(4),
-            PartitionHeader::new(1, 1, 1, Some(pk(2)), PartitionTransition::Merging).unwrap(),
+            PartitionHeader::new(1, 1, 1, Some(pk(2)), PartitionTransition::Ready).unwrap(),
         ),
         (
             pk(6),
@@ -609,8 +626,7 @@ async fn discovery_fails_closed_on_invalid_root_state_and_malformed_child_entry_
             }
         };
 
-    // 1. Illegal root state (`ReceivingSplit` or `Merging`) -> Corruption.
-    assert_root_corrupt(PartitionTransition::Merging, vec![]).await;
+    // 1. Illegal root state (`ReceivingSplit`) -> Corruption.
     assert_root_corrupt(
         PartitionTransition::ReceivingSplit { source: pk(2) },
         vec![],
@@ -832,16 +848,13 @@ fn persisted_header(
 }
 
 #[tokio::test]
-async fn split_exposure_and_begin_merge_refresh_a_stale_source_hint() {
-    use crate::storage::topology::{
-        ExposeOutcome, MergeStart, ReservedSplitKeys, SplitStart, begin_merge, split_or_expose,
-    };
+async fn split_exposure_refreshes_a_stale_source_hint() {
+    use crate::storage::topology::{ExposeOutcome, ReservedSplitKeys, SplitStart, split_or_expose};
     use crate::storage::values::PartitionCentroid;
 
     let (manifest, _, tree_id, mut rows) = fixture();
     let index = manifest.logical_index_id();
-    // pk(4) lives under pk(2) but its hint names a retired parent; pk(6) is a
-    // Ready witness sibling for the merge start.
+    // pk(4) lives under pk(2) but its hint names a retired parent.
     rows.push((
         LogicalKey::ChildEntry {
             index,
@@ -895,14 +908,4 @@ async fn split_exposure_and_begin_merge_refresh_a_stale_source_hint() {
         header.transition(),
         PartitionTransition::DrainingSplit { .. }
     ));
-
-    // Merge start of an undersized leaf.
-    let mut write = proof_write(&manifest, raw(&manifest, &with_source(1)));
-    assert_eq!(
-        begin_merge(&mut write, tree_id, pk(4)).await.unwrap(),
-        MergeStart::Started
-    );
-    let header = persisted_header(&manifest, &write.into_raw(), tree_id, pk(4));
-    assert_eq!(header.parent_hint(), Some(pk(2)));
-    assert_eq!(header.transition(), PartitionTransition::Merging);
 }

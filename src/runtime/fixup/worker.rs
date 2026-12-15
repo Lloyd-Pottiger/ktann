@@ -34,10 +34,9 @@ pub(super) struct FixupOutcome {
     pub(super) error: Option<ErrorKind>,
     pub(super) followups: Vec<PartitionKey>,
     /// Some step of the turn committed. Conservative: a step that found its
-    /// transition already applied by a peer (`AlreadyExposed`,
-    /// `AlreadyMerging`) or a drain with nothing to move also counts, which at
-    /// most resets the index's error-rescan backoff or arms one extra
-    /// confirmation scan.
+    /// transition already applied by a peer (`AlreadyExposed`) or a drain with
+    /// nothing to move also counts, which at most resets the index's
+    /// error-rescan backoff or arms one extra confirmation scan.
     pub(super) made_progress: bool,
     /// `made_progress`, or some step ended with an unknown commit outcome, so
     /// the turn may have left hints, or unblocked stalled same-tree merges,
@@ -264,7 +263,10 @@ async fn drive<B: Backend>(inner: &Arc<RuntimeInner<B>>, offer: &FixupOffer) -> 
             // Waits for a same-tree topology completion to provide a `Ready`
             // merge target; that completion's confirmation scan re-admits it.
             StepStatus::Stalled => return out.finish(FixupExecution::Stalled, None),
-            StepStatus::Began | StepStatus::Exposed { .. } | StepStatus::Drained { .. } => {
+            // Hot underfull leaf or contended merge: park behind per-partition
+            // exponential cooldown without triggering index-wide error backoff.
+            StepStatus::Contended => return out.finish(FixupExecution::Contended, None),
+            StepStatus::Exposed { .. } | StepStatus::Drained { .. } => {
                 out.made_progress = true;
                 out.may_have_committed = true;
             }
@@ -304,11 +306,11 @@ fn observe_step(kind: FixupKind, step: &maintenance_fixup::StepResult) {
     let result = match step {
         Ok(outcome) => match outcome.status {
             StepStatus::Idle => FixupStepResult::Idle,
-            StepStatus::Began => FixupStepResult::Began,
             StepStatus::Exposed { .. } => FixupStepResult::Exposed,
             StepStatus::Drained { .. } => return,
             StepStatus::TopologyCompleted { .. } => FixupStepResult::Completed,
             StepStatus::Stalled => FixupStepResult::Stalled,
+            StepStatus::Contended => FixupStepResult::Contended,
         },
         Err(_) => FixupStepResult::Failed,
     };

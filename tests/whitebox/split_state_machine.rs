@@ -115,12 +115,6 @@ async fn relocate_children<T: WriteTxn>(
         PartitionTransition::DrainingSplit { .. } => {
             topology::lock_split_targets(txn, tree_id, source, source_header).await?
         }
-        PartitionTransition::Merging => {
-            let targets: Vec<PartitionKey> = moves.iter().map(|&(_, _, t)| t).collect();
-            topology::lock_ready_targets(txn, tree_id, source, source_header, &targets)
-                .await?
-                .expect("Ready merge targets")
-        }
         other => panic!("unexpected internal relocation source transition {other:?}"),
     };
     topology::relocate_child_entries(txn, tree_id, &targets, moves)
@@ -1921,13 +1915,13 @@ async fn relocate_child_entries_accumulates_multiple_target_headers_directly() {
     let k = TreeKeys::new(&manifest, tree_id);
 
     let source = pk(10);
-    let targets = [pk(20), pk(30), pk(40)];
+    let targets = [pk(20), pk(30)];
     let moved_children: Vec<(PartitionKey, ChildEntry, PartitionKey)> = [
-        (pk(101), targets[2]),
+        (pk(101), targets[1]),
         (pk(102), targets[0]),
         (pk(103), targets[1]),
         (pk(104), targets[0]),
-        (pk(105), targets[2]),
+        (pk(105), targets[1]),
         (pk(106), targets[0]),
     ]
     .into_iter()
@@ -1937,14 +1931,23 @@ async fn relocate_child_entries_accumulates_multiple_target_headers_directly() {
 
     {
         let mut txn = write_txn(&backend, &manifest).await;
-        let mut puts = vec![k.header(source, 2, 6, 10, PartitionTransition::Merging)];
+        let mut puts = vec![k.header(
+            source,
+            2,
+            6,
+            10,
+            PartitionTransition::DrainingSplit {
+                left: targets[0],
+                right: targets[1],
+            },
+        )];
         for (idx, &target) in targets.iter().enumerate() {
             puts.push(k.header(
                 target,
                 2,
                 (idx + 1) as u32,
                 (idx + 1) as u64,
-                PartitionTransition::Ready,
+                PartitionTransition::ReceivingSplit { source },
             ));
         }
         for (child, entry, _) in &moved_children {
@@ -1980,8 +1983,7 @@ async fn relocate_child_entries_accumulates_multiple_target_headers_directly() {
     // Internal `cache_epoch` increments by +1 per membership commit.
     let expected = [
         (targets[0], 4_u32, 2_u64, vec![pk(102), pk(104), pk(106)]),
-        (targets[1], 3_u32, 3_u64, vec![pk(103)]),
-        (targets[2], 5_u32, 4_u64, vec![pk(101), pk(105)]),
+        (targets[1], 5_u32, 3_u64, vec![pk(101), pk(103), pk(105)]),
     ];
     for (target, expected_count, expected_epoch, expected_children) in expected {
         let header = header_of(&backend, &manifest, &key, target)

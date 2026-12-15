@@ -7,12 +7,28 @@ use std::time::Duration;
 
 use sysinfo::{MemoryRefreshKind, System};
 
+use super::record::MAX_RECORD_ID_BYTES;
 use super::schema::{MAX_FIELDS, MAX_STRING_BYTES};
 use super::search::{DEFAULT_LEAF_BEAM_SIZE, MAX_LEAF_BEAM_SIZE};
 use super::{DataType, Error, FieldId, FieldSchema, Metric, Result, SearchBudgets};
 
 pub(crate) const MAX_DIMENSION: usize = 16_384;
 const MAX_TREE_KEY_BYTES: usize = 8 * 1_024;
+/// Worst-case physical mutation byte ceiling for a 1-transaction atomic merge
+/// (`2 MiB`, well inside FoundationDB's 10 MB hard limit and TLog hygiene).
+const MERGE_TXN_MAX_PHYSICAL_BYTES: usize = 2 * 1024 * 1024;
+/// Conservative affected-data byte ceiling matching `MAX_TXN_AFFECTED_BYTES`.
+const MERGE_TXN_MAX_AFFECTED_BYTES: usize = 8 * 1024 * 1024;
+/// Mutation count ceiling matching backend `AdmissionBudget::max_mutations`.
+const MERGE_TXN_MAX_MUTATIONS: usize = 10_000;
+/// Conservative upper bound on adapter physical namespace key prefix overhead
+/// (`<= 14` header bytes + `255` max `BackendNamespace` bytes).
+const MERGE_MAX_KEY_OVERHEAD_BYTES: usize = 272;
+/// Fixed mutation count and byte allowance for parent edit, source retirement,
+/// and protected reads in one atomic merge transaction.
+const MERGE_FIXED_MUTATIONS: usize = 12;
+const MERGE_FIXED_PHYSICAL_BYTES: usize = 4 * 1024;
+const MERGE_FIXED_AFFECTED_BYTES: usize = 12 * 1024;
 // Compact 1-bit leaf codes make per-leaf overhead (metadata reads, cache
 // lookups, frontier work) cost more than scanning entries, so leaves are large;
 // 4,096-entry internal partitions keep 1M at 2 levels and 10M–1B at 3 levels
@@ -88,9 +104,10 @@ impl IndexConfig {
 
     /// Sets leaf occupancy bounds and the asynchronous split threshold.
     pub fn with_leaf_partition_entries(mut self, minimum: u32, maximum: u32) -> Result<Self> {
+        validate_partition_entries(minimum, maximum)?;
+        validate_leaf_merge_budget(self.dimension, 0, minimum)?;
         self.min_leaf_partition_entries = minimum;
         self.max_leaf_partition_entries = maximum;
-        validate_partition_entries(minimum, maximum)?;
         Ok(self)
     }
 
@@ -100,6 +117,7 @@ impl IndexConfig {
         if maximum > 16_384 || minimum > 128 {
             return Err(Error::invalid_argument());
         }
+        validate_internal_merge_budget(self.dimension, minimum)?;
         self.min_internal_partition_entries = minimum;
         self.max_internal_partition_entries = maximum;
         Ok(self)
@@ -123,7 +141,36 @@ impl IndexConfig {
         validate_partition_entries(
             self.min_internal_partition_entries,
             self.max_internal_partition_entries,
-        )
+        )?;
+        validate_leaf_merge_budget(
+            self.dimension,
+            self.worst_case_leaf_field_bytes()?,
+            self.min_leaf_partition_entries,
+        )?;
+        validate_internal_merge_budget(self.dimension, self.min_internal_partition_entries)
+    }
+
+    /// Computes the worst-case encoded byte length of non-Tree-Key fields in
+    /// one `LeafEntry`.
+    fn worst_case_leaf_field_bytes(&self) -> Result<usize> {
+        let mut total = 0_usize;
+        for (index, field) in self.fields.iter().enumerate() {
+            let Ok(field_id) = u16::try_from(index).map(FieldId) else {
+                return Err(Error::invalid_argument());
+            };
+            if self.tree_key_fields.contains(&field_id) {
+                continue;
+            }
+            let field_bytes = match field.data_type() {
+                DataType::Bool => 1 + 1,
+                DataType::I64 | DataType::F64 => 1 + 8,
+                DataType::String => 1 + 4 + MAX_STRING_BYTES,
+            };
+            total = total
+                .checked_add(field_bytes)
+                .ok_or_else(Error::invalid_argument)?;
+        }
+        Ok(total)
     }
 
     /// Validates the field inventory and index-wide limits before any storage work begins.
@@ -260,6 +307,106 @@ fn validate_partition_entries(minimum: u32, maximum: u32) -> Result<()> {
     Ok(())
 }
 
+/// Validates that a worst-case 1-transaction atomic leaf merge of
+/// `min_leaf - 1` entries fits inside the `2 MiB` physical, `8 MiB` affected,
+/// and `10,000`-mutation ceilings regardless of target dispersion.
+fn validate_leaf_merge_budget(
+    dimension: usize,
+    worst_case_leaf_field_bytes: usize,
+    min_leaf: u32,
+) -> Result<()> {
+    let bits = if dimension <= 256 { 2 } else { 1 };
+    let rabitq_bytes = dimension
+        .div_ceil(64)
+        .checked_mul(8 * bits)
+        .and_then(|n| n.checked_add(20))
+        .ok_or_else(Error::invalid_argument)?;
+    let leaf_val_len = 1_usize
+        .checked_add(worst_case_leaf_field_bytes)
+        .and_then(|n| n.checked_add(rabitq_bytes))
+        .ok_or_else(Error::invalid_argument)?;
+    // Worst case: every entry lands in a distinct target leaf (LeafEntry +
+    // RecordLocation + LeafCounter add + MaintenanceHint; target Header read).
+    check_merge_budget(
+        min_leaf,
+        &[
+            (27 + MAX_RECORD_ID_BYTES, leaf_val_len),
+            (13 + 2 * MAX_RECORD_ID_BYTES, 17),
+            (26, 17),
+            (28, 0),
+        ],
+        27,
+    )
+}
+
+/// Validates that a worst-case 1-transaction atomic internal merge of
+/// `min_internal - 1` children fits inside the `2 MiB` physical, `8 MiB`
+/// affected, and `10,000`-mutation ceilings regardless of target dispersion.
+fn validate_internal_merge_budget(dimension: usize, min_internal: u32) -> Result<()> {
+    let child_val_len = 17_usize
+        .checked_add(dimension)
+        .ok_or_else(Error::invalid_argument)?;
+    // Worst case: every child lands in a distinct target internal (ChildEntry +
+    // target Header + ChildDelta put/expire + MaintenanceHint; Header read).
+    check_merge_budget(
+        min_internal,
+        &[(35, child_val_len), (27, 58), (35, 17), (35, 0), (28, 0)],
+        27,
+    )
+}
+
+fn check_merge_budget(
+    min_entries: u32,
+    per_entry_writes: &[(usize, usize)],
+    protected_read_key_len: usize,
+) -> Result<()> {
+    let entries =
+        usize::try_from(min_entries.saturating_sub(1)).map_err(|_| Error::invalid_argument())?;
+    if entries == 0 {
+        return Ok(());
+    }
+    let mut per_phys = 0_usize;
+    let mut per_affected = protected_read_key_len
+        .checked_add(MERGE_MAX_KEY_OVERHEAD_BYTES)
+        .and_then(|k| k.checked_mul(2))
+        .and_then(|n| n.checked_add(64))
+        .ok_or_else(Error::invalid_argument)?;
+    for &(key_len, val_len) in per_entry_writes {
+        let phys_key = key_len
+            .checked_add(MERGE_MAX_KEY_OVERHEAD_BYTES)
+            .ok_or_else(Error::invalid_argument)?;
+        per_phys = per_phys
+            .checked_add(phys_key)
+            .and_then(|n| n.checked_add(val_len))
+            .ok_or_else(Error::invalid_argument)?;
+        per_affected = phys_key
+            .checked_mul(3)
+            .and_then(|n| n.checked_add(val_len))
+            .and_then(|n| n.checked_add(64))
+            .and_then(|n| per_affected.checked_add(n))
+            .ok_or_else(Error::invalid_argument)?;
+    }
+    let total_mutations = entries
+        .checked_mul(per_entry_writes.len())
+        .and_then(|n| n.checked_add(MERGE_FIXED_MUTATIONS))
+        .ok_or_else(Error::invalid_argument)?;
+    let total_phys = entries
+        .checked_mul(per_phys)
+        .and_then(|n| n.checked_add(MERGE_FIXED_PHYSICAL_BYTES))
+        .ok_or_else(Error::invalid_argument)?;
+    let total_affected = entries
+        .checked_mul(per_affected)
+        .and_then(|n| n.checked_add(MERGE_FIXED_AFFECTED_BYTES))
+        .ok_or_else(Error::invalid_argument)?;
+    if total_mutations > MERGE_TXN_MAX_MUTATIONS
+        || total_phys > MERGE_TXN_MAX_PHYSICAL_BYTES
+        || total_affected > MERGE_TXN_MAX_AFFECTED_BYTES
+    {
+        return Err(Error::invalid_argument());
+    }
+    Ok(())
+}
+
 /// Resolves the default partition cache capacity (25% of total physical RAM)
 /// lazily once per process so callers overriding `partition_cache_bytes` avoid
 /// OS memory queries entirely.
@@ -387,8 +534,7 @@ impl RuntimeConfig {
     /// scale `4x`, capped at `30 s`).
     ///
     /// [`Duration::ZERO`] disables external rediscovery deferral so
-    /// rediscovered `DrainingSplit` and `Merging` partitions are taken over
-    /// immediately.
+    /// rediscovered `DrainingSplit` partitions are taken over immediately.
     #[must_use]
     pub const fn with_recovery_probe_interval(mut self, interval: Duration) -> Self {
         self.recovery_probe_interval = interval;

@@ -89,7 +89,7 @@ pub mod keys {
     };
 
     pub(crate) use super::logical_keys::{
-        LEAF_COUNTER_KEY_LEN, MAINTENANCE_HINT_KEY_LEN, MANIFEST_KEY_LEN, PARTITION_CHILD_KEY_LEN,
+        LEAF_COUNTER_KEY_LEN, MANIFEST_KEY_LEN, PARTITION_CHILD_KEY_LEN,
         PARTITION_METADATA_KEY_LEN, PartitionMetaKey, PartitionMetaKind, TREE_REVERSE_KEY_LEN,
         child_delta_epoch_range, child_delta_prefix, child_entry_range, encode_key,
         encode_partition_meta_keys_slab, encode_record_keys, leaf_body_range,

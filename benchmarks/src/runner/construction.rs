@@ -387,7 +387,6 @@ pub(super) async fn verified_topology<B: Backend>(
             ready: report.topology.partition_states.ready,
             receiving_split: report.topology.partition_states.receiving_split,
             draining_split: report.topology.partition_states.draining_split,
-            merging: report.topology.partition_states.merging,
         },
         actionable_partitions: report.topology.actionable_partitions,
     })

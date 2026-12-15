@@ -1,11 +1,11 @@
-//! Searchable merge state machine contract tests.
+//! Atomic merge and single-child root collapse contract tests (ADR 0008).
 //!
-//! Every committed merge phase must stay searchable and preserve exact
-//! membership; each bounded drain batch reselects the nearest Ready same-level
-//! target with no persisted target or cursor; completion uses the exact zero
-//! count and removes the source's incoming reference and prefix without
-//! touching any target state; stalls never revert to Ready; crashes and
-//! conflicts at every transition are covered (ADR 0008).
+//! Every leaf and internal merge executes in one atomic write transaction
+//! (`Ready -> retired`), preserving searchability and exact membership without
+//! any persisted `Merging` state. Entries route to current `Ready` same-level
+//! peers; empty sources protect a `Ready` witness peer; single-child internal
+//! roots collapse atomically onto their sole child; crashes, unknown commit
+//! outcomes, concurrent writes, and corruption fail-closed paths are covered.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -19,22 +19,19 @@ use ktann::maintenance::{merge, split};
 use ktann::runtime::Runtime;
 use ktann::storage::backend::{AdmissionBudget, Backend, HardLimits, WriteTxn};
 use ktann::storage::keys::{self, TreeKey};
+use ktann::storage::topology;
 use ktann::storage::values::{
     IndexManifest, LeafEntry, PartitionHeader, PartitionState, PartitionTransition, RecordLocation,
 };
-use ktann::storage::{WriteLogicalTxn, topology};
 
-use crate::support::builders::{
-    LeafMove, create_committed_tree, pk, tid, tree_id_of, tree_key, write_txn,
-};
+use crate::support::builders::{create_committed_tree, pk, tid, tree_id_of, tree_key, write_txn};
 use crate::support::oracle::{Model, ModelRecord};
 use crate::support::topology_probe::{
     StagedWrite, TreeKeys, assert_exact_membership, assert_fault_kind, assert_searchable, backend,
     complete_split_via_advance, config, drive_merge_to_completion, edge_of, header_of, hint_of,
     insert_records, leaf_entry_of, leaf_member_ids, location_of, open_index, plant_orphan_record,
     put_entries, reachable_leaves, read_raw_drain_candidate, record, retry, rid, root_of,
-    scan_child_entries, scan_leaf_entries, seed_records, stage_drained_branch,
-    stage_foreground_write, state_of,
+    scan_child_entries, scan_leaf_entries, seed_records, stage_foreground_write, state_of,
 };
 use crate::support::{CommitFault, MemoryBackend, TestConfig, audit};
 
@@ -66,75 +63,6 @@ async fn assert_searchable_and_audited(
 ) {
     assert_searchable(backend, manifest, key, records).await;
     run_audit(backend, manifest, records).await;
-}
-
-/// Begins a merge on `source` and asserts `MergeStart::Started`.
-async fn start_merge(
-    backend: &MemoryBackend,
-    manifest: &IndexManifest,
-    tree_id: TreeId,
-    source: PartitionKey,
-) {
-    assert_eq!(
-        merge::begin_merge(backend, manifest, tree_id, source, &retry())
-            .await
-            .expect("begin"),
-        topology::MergeStart::Started
-    );
-}
-
-/// Completes a drained merge on `source` and asserts finalization.
-async fn finish_merge(
-    backend: &MemoryBackend,
-    manifest: &IndexManifest,
-    tree_id: TreeId,
-    source: PartitionKey,
-) {
-    assert!(matches!(
-        merge::complete_merge(backend, manifest, tree_id, source, &retry())
-            .await
-            .expect("complete"),
-        topology::FinalizeMergeOutcome::Finalized { .. }
-    ));
-}
-
-/// MemoryBackend whose `max_mutations = 29` fits exactly eight leaf merge moves
-/// across two distinct targets (`1 source Leaf Counter + 2 * 2 target keys +
-/// 8 * 3 entry moves = 29`; nine entries need `32`).
-fn backend_with_eight_entry_merge_budget() -> MemoryBackend {
-    MemoryBackend::with_test_config(TestConfig::new(
-        HardLimits {
-            max_key_bytes: 1_024,
-            max_value_bytes: 100_000,
-        },
-        AdmissionBudget {
-            max_mutations: 29,
-            max_mutation_bytes: 1 << 20,
-            mutation_key_overhead_bytes: 0,
-        },
-    ))
-}
-
-/// Locks `source` and all distinct merge target Headers in `txn` and delegates
-/// to [`topology::relocate_raw_leaf_entries`].
-async fn relocate_merge_leaf<T: WriteTxn>(
-    txn: &mut WriteLogicalTxn<'_, T>,
-    manifest: &IndexManifest,
-    tree_id: TreeId,
-    source: PartitionKey,
-    moves: &[LeafMove],
-) -> ktann::api::Result<(usize, Vec<PartitionKey>)> {
-    let index = manifest.logical_index_id();
-    let source_header =
-        topology::header_for_update(txn, index, tree_id, source, topology::Fence::Structure)
-            .await?
-            .expect("source header");
-    let targets: Vec<PartitionKey> = moves.iter().map(|entry| entry.target).collect();
-    let locked = topology::lock_ready_targets(txn, tree_id, source, source_header, &targets)
-        .await?
-        .expect("Ready merge targets");
-    let moves: Vec<_> = moves.iter().map(LeafMove::entry).collect();
-    topology::relocate_raw_leaf_entries(txn, tree_id, &locked, &moves).await
 }
 
 /// Deletes every id through the public API, keeping the model in step.
@@ -316,14 +244,10 @@ async fn three_leaf_tree(backend: &MemoryBackend) -> ThreeLeafTree {
     }
 }
 
-/// A wide-config fixture with the middle leaf (by entry x-order) begun as a
-/// merge source: exactly twelve source entries and two Ready targets with
-/// their persisted routing centroids. The default budget drains the
-/// below-minimum source in one batch; `backend_with_eight_entry_merge_budget`
-/// bounds the batch to eight entries for two-batch reselection coverage.
+/// A three-leaf fixture with the middle leaf (by entry x-order) trimmed to 12
+/// entries (`< min 13`) beside two `Ready` targets with persisted centroids.
 struct MiddleLeafMerge {
     runtime: Runtime<MemoryBackend>,
-    index: Index<MemoryBackend>,
     manifest: IndexManifest,
     key: TreeKey,
     tree_id: TreeId,
@@ -333,7 +257,7 @@ struct MiddleLeafMerge {
     kept: Vec<(Bytes, f32)>,
 }
 
-async fn begin_middle_leaf_merge(backend: &MemoryBackend) -> MiddleLeafMerge {
+async fn seed_middle_leaf_merge(backend: &MemoryBackend) -> MiddleLeafMerge {
     let TwoLeafTree {
         runtime,
         index,
@@ -384,10 +308,8 @@ async fn begin_middle_leaf_merge(backend: &MemoryBackend) -> MiddleLeafMerge {
     ];
     let kept = trim_leaf(&index, backend, &manifest, &key, source, 12, &mut records).await;
     assert_eq!(kept.len(), 12);
-    start_merge(backend, &manifest, tree_id, source).await;
     MiddleLeafMerge {
         runtime,
-        index,
         manifest,
         key,
         tree_id,
@@ -397,216 +319,6 @@ async fn begin_middle_leaf_merge(backend: &MemoryBackend) -> MiddleLeafMerge {
         kept,
     }
 }
-
-/// Builds a committed two-leaf tree with `left` trimmed below the minimum — a
-/// merge-eligible leaf — and returns its manifest, key, tree ID, and source leaf.
-async fn seed_mergeable_leaf(
-    backend: &MemoryBackend,
-) -> (IndexManifest, TreeKey, TreeId, PartitionKey) {
-    let TwoLeafTree {
-        runtime,
-        index,
-        manifest,
-        key,
-        tree_id,
-        left,
-        mut records,
-        ..
-    } = two_leaf_tree(backend).await;
-    trim_leaf(&index, backend, &manifest, &key, left, 1, &mut records).await;
-    runtime.shutdown().await.expect("shutdown");
-    (manifest, key, tree_id, left)
-}
-
-/// Builds a committed merge drained to exact zero: `left` is Merging with an
-/// empty entry range, ready for completion.
-async fn seed_drained_merge(
-    backend: &MemoryBackend,
-) -> (
-    IndexManifest,
-    TreeKey,
-    TreeId,
-    PartitionKey,
-    PartitionKey,
-    PartitionKey,
-    Vec<(Bytes, f32)>,
-) {
-    let TwoLeafTree {
-        runtime,
-        index,
-        manifest,
-        key,
-        tree_id,
-        root,
-        left,
-        right,
-        mut records,
-    } = two_leaf_tree(backend).await;
-    trim_leaf(&index, backend, &manifest, &key, left, 1, &mut records).await;
-    start_merge(backend, &manifest, tree_id, left).await;
-    assert_eq!(
-        merge::drain_batch(backend, &manifest, tree_id, left, &retry())
-            .await
-            .expect("drain"),
-        merge::DrainStep::Drained {
-            moved: 1,
-            remaining: 0,
-        }
-    );
-    runtime.shutdown().await.expect("shutdown");
-    (manifest, key, tree_id, root, left, right, records)
-}
-
-/// Installs a drained non-root merge fixture: root PK 1 at level 2 with leaf
-/// children PK 2 (the drained Merging source) and PK 3 (Ready). Returns the
-/// tree's `TreeId` after committing the fixture.
-async fn seed_completable_non_root_merge(
-    backend: &MemoryBackend,
-    manifest: &IndexManifest,
-    key: &TreeKey,
-) -> TreeId {
-    let tree_id = create_committed_tree(backend, manifest, key).await;
-
-    let mut txn = write_txn(backend, manifest).await;
-    stage_drained_branch(&mut txn, manifest, tree_id, PartitionTransition::Merging).await;
-    txn.commit().await.expect("commit fixture");
-    tree_id
-}
-
-// ---------------------------------------------------------------------------
-// Bounded batching, per-entry target reselection, and verbatim entry copies.
-// ---------------------------------------------------------------------------
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn drain_moves_bounded_batches_to_per_entry_reselected_targets() {
-    // The small admission budget bounds each merge batch to eight entries, so
-    // the twelve-entry source drains in two batches (the default budget would
-    // drain the below-minimum source in one).
-    let backend = backend_with_eight_entry_merge_budget();
-    let MiddleLeafMerge {
-        runtime,
-        index: _,
-        manifest,
-        key,
-        tree_id,
-        records,
-        source,
-        targets,
-        kept,
-    } = begin_middle_leaf_merge(&backend).await;
-
-    // Snapshot the source entries and target authorities before draining to
-    // prove verbatim field copies and exact count/epoch updates.
-    let before: BTreeMap<Bytes, LeafEntry> = scan_leaf_entries(&backend, &manifest, &key, source)
-        .await
-        .into_iter()
-        .collect();
-    let mut target_before = BTreeMap::new();
-    for (target, _) in targets {
-        let header = header_of(&backend, &manifest, &key, target)
-            .await
-            .expect("target header");
-        target_before.insert(target, header);
-    }
-
-    // The first bounded batch moves the eight smallest entries; the second
-    // moves the remaining four.
-    let first = merge::drain_batch(&backend, &manifest, tree_id, source, &retry())
-        .await
-        .expect("first batch");
-    assert_eq!(
-        first,
-        merge::DrainStep::Drained {
-            moved: 8,
-            remaining: 4
-        }
-    );
-    assert_searchable_and_audited(&backend, &manifest, &key, &records).await;
-
-    let mut kept_by_id = kept.clone();
-    kept_by_id.sort_by(|left, right| left.0.cmp(&right.0));
-    for (position, (id, x)) in kept_by_id.iter().enumerate() {
-        let location = location_of(&backend, &manifest, id)
-            .await
-            .expect("location");
-        if position < 8 {
-            assert_eq!(
-                location.leaf(),
-                expected_target(*x, &targets),
-                "the nearest Ready target receives the entry"
-            );
-        } else {
-            assert_eq!(location.leaf(), source, "not yet drained");
-        }
-    }
-
-    let second = merge::drain_batch(&backend, &manifest, tree_id, source, &retry())
-        .await
-        .expect("second batch");
-    assert_eq!(
-        second,
-        merge::DrainStep::Drained {
-            moved: 4,
-            remaining: 0
-        }
-    );
-
-    // Different entries moved to different targets, each to its nearest
-    // Ready target by the canonical rule.
-    let mut used: BTreeSet<PartitionKey> = BTreeSet::new();
-    for (id, x) in &kept {
-        let location = location_of(&backend, &manifest, id)
-            .await
-            .expect("location");
-        let expected = expected_target(*x, &targets);
-        assert_eq!(location.leaf(), expected);
-        used.insert(location.leaf());
-    }
-    assert_eq!(used.len(), 2, "both Ready targets received entries");
-
-    // Each target's exact count, cache epoch, and verbatim Leaf Entry fields
-    // reflect exactly the entries it received.
-    for (target, _) in targets {
-        let header_before = target_before.get(&target).expect("snapshotted target");
-        let mut entries = Vec::new();
-        for (id, x) in &kept {
-            if expected_target(*x, &targets) == target {
-                let entry = leaf_entry_of(&backend, &manifest, &key, target, id)
-                    .await
-                    .expect("moved entry");
-                // Fields move verbatim; the code is re-encoded for the target.
-                assert_eq!(
-                    entry.fields(),
-                    before.get(id).expect("snapshotted entry").fields(),
-                    "fields moved verbatim"
-                );
-                entries.push(entry);
-            }
-        }
-        let header = header_of(&backend, &manifest, &key, target)
-            .await
-            .expect("target header");
-        assert_eq!(
-            header.entry_count(),
-            header_before.entry_count() + entries.len() as u32,
-            "exactly the received entries"
-        );
-        assert_eq!(
-            header.cache_epoch(),
-            header_before.cache_epoch() + entries.len() as u64,
-            "one epoch bump per moved entry"
-        );
-    }
-
-    finish_merge(&backend, &manifest, tree_id, source).await;
-    assert_searchable_and_audited(&backend, &manifest, &key, &records).await;
-
-    runtime.shutdown().await.expect("shutdown");
-}
-
-// ---------------------------------------------------------------------------
-// Lifecycle: an internal (Child Entry) merge.
-// ---------------------------------------------------------------------------
 
 /// A depth-three tree whose smaller level-2 internal `source` holds exactly
 /// one leaf child, below the internal minimum of two, beside the larger
@@ -701,7 +413,7 @@ async fn undersized_internal(backend: &MemoryBackend) -> UndersizedInternal {
         let ids = leaf_member_ids(backend, &manifest, &key, child).await;
         delete_ids(&index, &mut records, ids).await;
         let outcomes = drive_merge_to_completion(backend, &manifest, &key, child).await;
-        assert_eq!(outcomes.last(), Some(&merge::Advance::Completed));
+        assert_eq!(outcomes, vec![merge::Advance::Completed]);
         assert_searchable_and_audited(backend, &manifest, &key, &records).await;
     }
     let source_header = header_of(backend, &manifest, &key, source)
@@ -729,8 +441,106 @@ async fn undersized_internal(backend: &MemoryBackend) -> UndersizedInternal {
     }
 }
 
+// ---------------------------------------------------------------------------
+// 1-transaction atomic leaf merge: per-entry target selection & verbatim copy.
+// ---------------------------------------------------------------------------
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_internal_merge_moves_child_entries_and_removes_the_source() {
+async fn atomic_leaf_merge_moves_all_entries_to_nearest_ready_targets_verbatim() {
+    let backend = backend();
+    let MiddleLeafMerge {
+        runtime,
+        manifest,
+        key,
+        tree_id,
+        records,
+        source,
+        targets,
+        kept,
+    } = seed_middle_leaf_merge(&backend).await;
+
+    let before: BTreeMap<Bytes, LeafEntry> = scan_leaf_entries(&backend, &manifest, &key, source)
+        .await
+        .into_iter()
+        .collect();
+    let mut target_before = BTreeMap::new();
+    for (target, _) in targets {
+        let header = header_of(&backend, &manifest, &key, target)
+            .await
+            .expect("target header");
+        target_before.insert(target, header);
+    }
+
+    let ops_before = backend.operation_counts();
+    let outcome = merge::advance(&backend, &manifest, tree_id, source, &retry())
+        .await
+        .expect("atomic merge");
+    let ops_after = backend.operation_counts();
+    assert_eq!(outcome, merge::Advance::Completed);
+    assert_eq!(ops_after.begin_write - ops_before.begin_write, 1);
+    assert_eq!(header_of(&backend, &manifest, &key, source).await, None);
+    assert!(
+        scan_leaf_entries(&backend, &manifest, &key, source)
+            .await
+            .is_empty()
+    );
+
+    // Different entries moved to different targets, each to its nearest
+    // Ready target by the canonical rule.
+    let mut used: BTreeSet<PartitionKey> = BTreeSet::new();
+    for (id, x) in &kept {
+        let location = location_of(&backend, &manifest, id)
+            .await
+            .expect("location");
+        let expected = expected_target(*x, &targets);
+        assert_eq!(location.leaf(), expected);
+        used.insert(location.leaf());
+    }
+    assert_eq!(used.len(), 2, "both Ready targets received entries");
+
+    // Each target's exact count, cache epoch, and verbatim Leaf Entry fields
+    // reflect exactly the entries it received.
+    for (target, _) in targets {
+        let header_before = target_before.get(&target).expect("snapshotted target");
+        let mut entries = Vec::new();
+        for (id, x) in &kept {
+            if expected_target(*x, &targets) == target {
+                let entry = leaf_entry_of(&backend, &manifest, &key, target, id)
+                    .await
+                    .expect("moved entry");
+                assert_eq!(
+                    entry.fields(),
+                    before.get(id).expect("snapshotted entry").fields(),
+                    "fields moved verbatim"
+                );
+                entries.push(entry);
+            }
+        }
+        let header = header_of(&backend, &manifest, &key, target)
+            .await
+            .expect("target header");
+        assert_eq!(
+            header.entry_count(),
+            header_before.entry_count() + entries.len() as u32,
+            "exactly the received entries"
+        );
+        assert_eq!(
+            header.cache_epoch(),
+            header_before.cache_epoch() + entries.len() as u64,
+            "one epoch bump per moved entry"
+        );
+    }
+
+    assert_searchable_and_audited(&backend, &manifest, &key, &records).await;
+    runtime.shutdown().await.expect("shutdown");
+}
+
+// ---------------------------------------------------------------------------
+// 1-transaction atomic internal merge & single-child root collapse.
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_internal_merge_commits_in_one_txn_and_single_child_root_collapses() {
     let backend = backend();
     let UndersizedInternal {
         runtime,
@@ -745,38 +555,23 @@ async fn an_internal_merge_moves_child_entries_and_removes_the_source() {
         remaining_child,
     } = undersized_internal(&backend).await;
 
-    // Begin marks only the internal Merging; its incoming edge stays.
-    let start = merge::begin_merge(&backend, &manifest, tree_id, source, &retry())
-        .await
-        .expect("begin");
-    assert_eq!(start, topology::MergeStart::Started);
-    assert_eq!(
-        state_of(&backend, &manifest, &key, source).await,
-        Some(PartitionTransition::Merging)
-    );
     let root = root_of(&backend, &manifest, &key).await;
-    assert!(
-        edge_of(&backend, &manifest, &key, root, source)
-            .await
-            .is_some()
-    );
-    assert_searchable_and_audited(&backend, &manifest, &key, &records).await;
-
-    // The drain moves the one Child Entry to the other Ready level-2
-    // internal — no Record Location or Vector Record work.
-    let step = merge::drain_batch(&backend, &manifest, tree_id, source, &retry())
+    let ops_before = backend.operation_counts();
+    let outcome = merge::advance(&backend, &manifest, tree_id, source, &retry())
         .await
-        .expect("drain");
-    assert_eq!(
-        step,
-        merge::DrainStep::Drained {
-            moved: 1,
-            remaining: 0
-        }
-    );
-    assert_eq!(
-        edge_of(&backend, &manifest, &key, source, remaining_child).await,
-        None
+        .expect("atomic internal merge");
+    let ops_after = backend.operation_counts();
+    assert_eq!(outcome, merge::Advance::Completed);
+    assert_eq!(ops_after.begin_write - ops_before.begin_write, 1);
+
+    // The Child Entry moved to `other`, and `source` was retired atomically.
+    assert_eq!(edge_of(&backend, &manifest, &key, root, source).await, None);
+    assert_eq!(header_of(&backend, &manifest, &key, source).await, None);
+    assert_eq!(state_of(&backend, &manifest, &key, source).await, None);
+    assert!(
+        scan_child_entries(&backend, &manifest, &key, source)
+            .await
+            .is_empty()
     );
     assert!(
         edge_of(&backend, &manifest, &key, other, remaining_child)
@@ -791,36 +586,41 @@ async fn an_internal_merge_moves_child_entries_and_removes_the_source() {
             .entry_count(),
         other_before.entry_count() + 1
     );
-    assert_searchable_and_audited(&backend, &manifest, &key, &records).await;
 
-    // Completion removes the source's incoming edge and its prefix.
-    let completed = merge::complete_merge(&backend, &manifest, tree_id, source, &retry())
-        .await
-        .expect("complete");
-    assert!(matches!(
-        completed,
-        topology::FinalizeMergeOutcome::Finalized { .. }
-    ));
-    assert_eq!(edge_of(&backend, &manifest, &key, root, source).await, None);
+    // Level-3 root now holds a single child (`other`) and carries a collapse hint.
     let root_header = header_of(&backend, &manifest, &key, root)
         .await
         .expect("root header");
+    assert_eq!(root_header.level(), 3);
     assert_eq!(root_header.entry_count(), 1);
-    assert_eq!(root_header.level(), 3, "the root never collapses");
-    assert_eq!(header_of(&backend, &manifest, &key, source).await, None);
-    assert_eq!(state_of(&backend, &manifest, &key, source).await, None);
-    assert!(
-        scan_child_entries(&backend, &manifest, &key, source)
-            .await
-            .is_empty()
-    );
+    assert!(hint_of(&backend, &manifest, &key, root).await);
+    assert_searchable_and_audited(&backend, &manifest, &key, &records).await;
+
+    // Collapsing the single-child root promotes `other` to root in one txn.
+    let ops_before = backend.operation_counts();
+    let collapsed = merge::advance(&backend, &manifest, tree_id, root, &retry())
+        .await
+        .expect("collapse root");
+    let ops_after = backend.operation_counts();
+    assert_eq!(collapsed, merge::Advance::Completed);
+    assert_eq!(ops_after.begin_write - ops_before.begin_write, 1);
+
+    assert_eq!(root_of(&backend, &manifest, &key).await, other);
+    assert_eq!(header_of(&backend, &manifest, &key, root).await, None);
+    assert!(!hint_of(&backend, &manifest, &key, root).await);
+    let promoted = header_of(&backend, &manifest, &key, other)
+        .await
+        .expect("promoted root");
+    assert!(promoted.is_root());
+    assert_eq!(promoted.level(), 2);
+    assert_eq!(promoted.entry_count(), other_before.entry_count() + 1);
     assert_searchable_and_audited(&backend, &manifest, &key, &records).await;
 
     runtime.shutdown().await.expect("shutdown");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_internal_merge_drains_into_a_peer_whose_children_merged_away() {
+async fn an_internal_merge_refills_a_childless_ready_peer() {
     let backend = backend();
     let UndersizedInternal {
         runtime,
@@ -834,15 +634,14 @@ async fn an_internal_merge_drains_into_a_peer_whose_children_merged_away() {
         remaining_child,
         ..
     } = undersized_internal(&backend).await;
-    start_merge(&backend, &manifest, tree_id, source).await;
 
-    // The witness's leaves merge away into the source's remaining leaf,
-    // leaving the only other level-2 partition Ready without children.
+    // Empty `other`'s leaves into `source`'s remaining leaf so `other` is
+    // Ready with zero children.
     for (child, _) in scan_child_entries(&backend, &manifest, &key, other).await {
         let ids = leaf_member_ids(&backend, &manifest, &key, child).await;
         delete_ids(&index, &mut records, ids).await;
         let outcomes = drive_merge_to_completion(&backend, &manifest, &key, child).await;
-        assert_eq!(outcomes.last(), Some(&merge::Advance::Completed));
+        assert_eq!(outcomes, vec![merge::Advance::Completed]);
     }
     let emptied = header_of(&backend, &manifest, &key, other)
         .await
@@ -852,10 +651,9 @@ async fn an_internal_merge_drains_into_a_peer_whose_children_merged_away() {
         (PartitionState::Ready, 0)
     );
 
-    // The drain refills the childless peer, so the level recovers and
-    // writes descend again.
+    // Atomic internal merge refills the childless peer, retiring `source`.
     let outcomes = drive_merge_to_completion(&backend, &manifest, &key, source).await;
-    assert_eq!(outcomes.last(), Some(&merge::Advance::Completed));
+    assert_eq!(outcomes, vec![merge::Advance::Completed]);
     assert!(
         edge_of(&backend, &manifest, &key, other, remaining_child)
             .await
@@ -864,79 +662,127 @@ async fn an_internal_merge_drains_into_a_peer_whose_children_merged_away() {
     insert_records(&index, &mut records, &[(40, 2.0)]).await;
     assert_searchable_and_audited(&backend, &manifest, &key, &records).await;
 
+    // Now the level-3 root has one child (`other`) which itself has one child
+    // (`remaining_child`): cascading collapses drop the tree back to a level-1
+    // leaf root, which never merges or collapses further.
+    let root_l3 = root_of(&backend, &manifest, &key).await;
+    assert_eq!(
+        merge::advance(&backend, &manifest, tree_id, root_l3, &retry())
+            .await
+            .expect("collapse l3->l2"),
+        merge::Advance::Completed
+    );
+    assert_eq!(root_of(&backend, &manifest, &key).await, other);
+    assert!(hint_of(&backend, &manifest, &key, other).await);
+    assert_eq!(
+        merge::advance(&backend, &manifest, tree_id, other, &retry())
+            .await
+            .expect("collapse l2->l1"),
+        merge::Advance::Completed
+    );
+    assert_eq!(root_of(&backend, &manifest, &key).await, remaining_child);
+    assert_eq!(
+        merge::advance(&backend, &manifest, tree_id, remaining_child, &retry())
+            .await
+            .expect("level-1 root never merges"),
+        merge::Advance::Idle
+    );
+    assert_searchable_and_audited(&backend, &manifest, &key, &records).await;
+
+    runtime.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn empty_internal_merge_retires_via_ready_witness() {
+    let backend = backend();
+    let UndersizedInternal {
+        runtime,
+        index,
+        manifest,
+        key,
+        tree_id,
+        mut records,
+        source: _,
+        other,
+        ..
+    } = undersized_internal(&backend).await;
+
+    // Empty `other` completely by merging away its leaves into `source`'s leaf.
+    for (child, _) in scan_child_entries(&backend, &manifest, &key, other).await {
+        let ids = leaf_member_ids(&backend, &manifest, &key, child).await;
+        delete_ids(&index, &mut records, ids).await;
+        let outcomes = drive_merge_to_completion(&backend, &manifest, &key, child).await;
+        assert_eq!(outcomes, vec![merge::Advance::Completed]);
+    }
+    assert_eq!(
+        header_of(&backend, &manifest, &key, other)
+            .await
+            .expect("empty internal")
+            .entry_count(),
+        0
+    );
+
+    // Retiring the empty internal uses `source` as its Ready witness in 1 txn.
+    let ops_before = backend.operation_counts();
+    let outcome = merge::advance(&backend, &manifest, tree_id, other, &retry())
+        .await
+        .expect("empty internal merge");
+    let ops_after = backend.operation_counts();
+    assert_eq!(outcome, merge::Advance::Completed);
+    assert_eq!(ops_after.begin_write - ops_before.begin_write, 1);
+    assert_eq!(header_of(&backend, &manifest, &key, other).await, None);
+    assert_searchable_and_audited(&backend, &manifest, &key, &records).await;
+
     runtime.shutdown().await.expect("shutdown");
 }
 
 // ---------------------------------------------------------------------------
-// Lifecycle: completion.
+// Exact source prefix cleanup & idempotency.
 // ---------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn completion_removes_exactly_the_source_prefix_with_range_clear() {
-    {
-        let backend = backend();
-        let TwoLeafTree {
-            runtime,
-            index,
-            manifest,
-            key,
-            tree_id,
-            root,
-            left,
-            right,
-            mut records,
-        } = two_leaf_tree(&backend).await;
-        trim_leaf(&index, &backend, &manifest, &key, left, 1, &mut records).await;
+async fn atomic_merge_removes_exact_source_prefix_and_updates_parent() {
+    let backend = backend();
+    let ThreeLeafTree {
+        runtime,
+        index,
+        manifest,
+        key,
+        tree_id,
+        root,
+        right,
+        mut records,
+        ..
+    } = three_leaf_tree(&backend).await;
+    trim_leaf(&index, &backend, &manifest, &key, right, 1, &mut records).await;
+    assert!(hint_of(&backend, &manifest, &key, right).await);
 
-        start_merge(&backend, &manifest, tree_id, left).await;
-        assert_eq!(
-            merge::drain_batch(&backend, &manifest, tree_id, left, &retry())
-                .await
-                .expect("drain"),
-            merge::DrainStep::Drained {
-                moved: 1,
-                remaining: 0,
-            }
-        );
+    let keys_before = backend.db_key_count();
+    let outcome = merge::advance(&backend, &manifest, tree_id, right, &retry())
+        .await
+        .expect("atomic merge");
+    assert_eq!(outcome, merge::Advance::Completed);
+    // Removed: Header, LeafCounter, LeafCenter, incoming ChildEntry,
+    // MaintenanceHint, and 1 source LeafEntry (-6).
+    // Added: 1 target LeafEntry, 1 target MaintenanceHint mark for its
+    // commutative LeafCounter add, and 1 parent ChildDelta (+3; root still has
+    // 2 children so no root hint) => net -3 keys.
+    assert_eq!(
+        backend.db_key_count(),
+        keys_before - 3,
+        "source prefix, incoming edge, and hint removed while target receives entry + hint and parent appends one ChildDelta"
+    );
+    assert_eq!(edge_of(&backend, &manifest, &key, root, right).await, None);
+    assert_eq!(header_of(&backend, &manifest, &key, right).await, None);
+    assert_eq!(state_of(&backend, &manifest, &key, right).await, None);
+    assert!(!hint_of(&backend, &manifest, &key, right).await);
+    assert_searchable_and_audited(&backend, &manifest, &key, &records).await;
 
-        let keys_before = backend.db_key_count();
-        let completed = merge::complete_merge(&backend, &manifest, tree_id, left, &retry())
-            .await
-            .expect("complete");
-        assert!(matches!(
-            completed,
-            topology::FinalizeMergeOutcome::Finalized { .. }
-        ));
-        // Exactly the source's three fixed metadata keys — Header, Leaf
-        // Counter, and LeafCenter — plus its incoming Child Entry and retired
-        // MaintenanceHint are removed (-5), while the parent records one
-        // `ChildDelta` epoch entry for the removed child (+1) => net -4 keys.
-        assert_eq!(
-            backend.db_key_count(),
-            keys_before - 4,
-            "source prefix, incoming edge, and hint are removed while parent appends one ChildDelta"
-        );
-        assert_eq!(edge_of(&backend, &manifest, &key, root, left).await, None);
-        assert_eq!(header_of(&backend, &manifest, &key, left).await, None);
-        assert_eq!(state_of(&backend, &manifest, &key, left).await, None);
-        // The target's authority values are untouched.
-        let target_header = header_of(&backend, &manifest, &key, right)
-            .await
-            .expect("target header");
-        assert_eq!(target_header.state(), PartitionState::Ready);
-        assert_eq!(target_header.entry_count(), 4);
-        assert_searchable_and_audited(&backend, &manifest, &key, &records).await;
-
-        runtime.shutdown().await.expect("shutdown");
-    }
+    runtime.shutdown().await.expect("shutdown");
 }
 
-// ---------------------------------------------------------------------------
-// Rediscovery: advance alone converges a cold merge; completed steps are no-ops.
-// ---------------------------------------------------------------------------
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn advance_rediscovers_and_converges_a_cold_merge() {
+async fn advance_converges_cold_merge_and_is_idempotent_after_completion() {
     let backend = backend();
     let TwoLeafTree {
         runtime,
@@ -944,10 +790,10 @@ async fn advance_rediscovers_and_converges_a_cold_merge() {
         manifest,
         key,
         tree_id,
+        root,
         left,
         right,
         mut records,
-        ..
     } = two_leaf_tree(&backend).await;
     trim_leaf(&index, &backend, &manifest, &key, left, 1, &mut records).await;
 
@@ -965,143 +811,63 @@ async fn advance_rediscovers_and_converges_a_cold_merge() {
         merge::Advance::Idle
     );
 
-    // No worker has run: a quiet undersized Ready leaf completes atomically in
-    // one advance pass without entering Merging.
+    // One advance pass merges `left` atomically and leaves `root` with 1 child.
+    let ops_before = backend.operation_counts();
     let completed = merge::advance(&backend, &manifest, tree_id, left, &retry())
         .await
         .expect("advance");
+    let ops_after = backend.operation_counts();
     assert_eq!(completed, merge::Advance::Completed);
+    assert_eq!(ops_after.begin_write - ops_before.begin_write, 1);
     assert_eq!(header_of(&backend, &manifest, &key, left).await, None);
-    assert_eq!(state_of(&backend, &manifest, &key, left).await, None);
+    assert_eq!(
+        header_of(&backend, &manifest, &key, root)
+            .await
+            .expect("root")
+            .entry_count(),
+        1
+    );
     assert_searchable_and_audited(&backend, &manifest, &key, &records).await;
 
-    // A competing or recovering worker that re-drives any step on the removed
-    // merge source observes a graceful no-op, never a spurious Corruption.
-    assert_eq!(
-        merge::begin_merge(&backend, &manifest, tree_id, left, &retry())
-            .await
-            .expect("begin"),
-        topology::MergeStart::NotEligible
-    );
-    assert_eq!(
-        merge::drain_batch(&backend, &manifest, tree_id, left, &retry())
-            .await
-            .expect("drain"),
-        merge::DrainStep::SourceAdvanced
-    );
-    assert_eq!(
-        merge::complete_merge(&backend, &manifest, tree_id, left, &retry())
-            .await
-            .expect("complete"),
-        topology::FinalizeMergeOutcome::AlreadyCompleted
-    );
+    // Re-driving on the retired source reports Idle, never spurious Corruption.
     assert_eq!(
         merge::advance(&backend, &manifest, tree_id, left, &retry())
             .await
-            .expect("advance"),
+            .expect("re-drive retired source"),
         merge::Advance::Idle
     );
 
-    // Mid-merge rediscovery: an already-Merging partition drains and completes
-    // on the next advance pass.
-    let backend2 = crate::support::topology_probe::backend();
-    let TwoLeafTree {
-        runtime: runtime2,
-        index: index2,
-        manifest: manifest2,
-        key: key2,
-        tree_id: tree_id2,
-        left: left2,
-        records: mut records2,
-        ..
-    } = two_leaf_tree(&backend2).await;
-    trim_leaf(
-        &index2,
-        &backend2,
-        &manifest2,
-        &key2,
-        left2,
-        1,
-        &mut records2,
-    )
-    .await;
+    // Collapsing the single-child root promotes `right`, and re-driving the
+    // retired root reports Idle.
     assert_eq!(
-        merge::begin_merge(&backend2, &manifest2, tree_id2, left2, &retry())
+        merge::advance(&backend, &manifest, tree_id, root, &retry())
             .await
-            .expect("begin"),
-        topology::MergeStart::Started
-    );
-    assert_eq!(
-        state_of(&backend2, &manifest2, &key2, left2).await,
-        Some(PartitionTransition::Merging)
-    );
-    assert_searchable(&backend2, &manifest2, &key2, &records2).await;
-    assert_eq!(
-        merge::advance(&backend2, &manifest2, tree_id2, left2, &retry())
-            .await
-            .expect("advance merging"),
+            .expect("collapse root"),
         merge::Advance::Completed
     );
-    assert_eq!(header_of(&backend2, &manifest2, &key2, left2).await, None);
-    assert_searchable_and_audited(&backend2, &manifest2, &key2, &records2).await;
+    assert_eq!(root_of(&backend, &manifest, &key).await, right);
+    assert_eq!(
+        merge::advance(&backend, &manifest, tree_id, root, &retry())
+            .await
+            .expect("re-drive retired root"),
+        merge::Advance::Idle
+    );
+    assert_searchable_and_audited(&backend, &manifest, &key, &records).await;
 
-    runtime2.shutdown().await.expect("shutdown");
     runtime.shutdown().await.expect("shutdown");
 }
 
 // ---------------------------------------------------------------------------
-// Crash and unknown-outcome recovery at every transition.
+// Crash and unknown-outcome recovery on atomic merge and root collapse.
 // ---------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn begin_merge_recovers_from_every_commit_outcome() {
+async fn atomic_merge_recovers_from_every_commit_outcome() {
     for fault in [
         CommitFault::Abort,
         CommitFault::UnknownNotApplied,
         CommitFault::UnknownApplied,
     ] {
-        let backend = backend();
-        let (manifest, key, tree_id, left) = seed_mergeable_leaf(&backend).await;
-
-        backend.push_fault(fault).expect("push fault");
-        let mut txn = write_txn(&backend, &manifest).await;
-        let started = topology::begin_merge(&mut txn, tree_id, left)
-            .await
-            .expect("begin op");
-        assert_eq!(started, topology::MergeStart::Started);
-        let error = txn.commit().await.expect_err("injected fault");
-        assert_fault_kind(fault, &error);
-
-        // Re-driving observes exactly the committed outcome: either the merge
-        // still needs to start, or the persisted Merging state is adopted.
-        let mut retry_txn = write_txn(&backend, &manifest).await;
-        let redriven = topology::begin_merge(&mut retry_txn, tree_id, left)
-            .await
-            .expect("redriven begin");
-        match fault {
-            CommitFault::UnknownApplied => assert_eq!(
-                redriven,
-                topology::MergeStart::AlreadyMerging,
-                "the committed state is adopted, never restarted"
-            ),
-            _ => assert_eq!(
-                redriven,
-                topology::MergeStart::Started,
-                "nothing was applied, so the merge starts"
-            ),
-        }
-        retry_txn.commit().await.expect("retry commits");
-
-        assert_eq!(
-            state_of(&backend, &manifest, &key, left).await,
-            Some(PartitionTransition::Merging)
-        );
-    }
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn drain_recovers_from_unknown_outcomes_without_losing_membership() {
-    for fault in [CommitFault::UnknownNotApplied, CommitFault::UnknownApplied] {
         let backend = backend();
         let TwoLeafTree {
             runtime,
@@ -1109,44 +875,61 @@ async fn drain_recovers_from_unknown_outcomes_without_losing_membership() {
             manifest,
             key,
             tree_id,
+            root,
             left,
+            right,
             mut records,
-            ..
         } = two_leaf_tree(&backend).await;
-        trim_leaf(&index, &backend, &manifest, &key, left, 1, &mut records).await;
-        start_merge(&backend, &manifest, tree_id, left).await;
+        let kept = trim_leaf(&index, &backend, &manifest, &key, left, 1, &mut records).await;
+        let snapshot_epoch = header_of(&backend, &manifest, &key, left)
+            .await
+            .expect("left header")
+            .cache_epoch();
 
-        // The batch's commit reports an unknown outcome; it may or may not
-        // have applied.
         backend.push_fault(fault).expect("push fault");
-        let error = merge::drain_batch(&backend, &manifest, tree_id, left, &retry())
+        let mut txn = write_txn(&backend, &manifest).await;
+        let candidate =
+            read_raw_drain_candidate(&mut txn, tree_id, left, kept[0].0.clone(), right).await;
+        let moves = [candidate.entry()];
+        let outcome = topology::atomic_merge(
+            &mut txn,
+            tree_id,
+            left,
+            topology::AtomicMergePlan::Leaf {
+                snapshot_epoch,
+                moves: &moves,
+            },
+            &[],
+        )
+        .await
+        .expect("atomic merge op");
+        assert!(matches!(
+            outcome,
+            topology::AtomicMergeOutcome::Completed { .. }
+        ));
+        let error = txn.commit().await.expect_err("injected fault");
+        assert_fault_kind(fault, &error);
+
+        // Re-driving observes the exact committed outcome without duplicating
+        // or losing membership.
+        assert_searchable_and_audited(&backend, &manifest, &key, &records).await;
+        let redriven = merge::advance(&backend, &manifest, tree_id, left, &retry())
             .await
-            .expect_err("unknown outcome");
-        assert_eq!(error.kind(), ErrorKind::CommitOutcomeUnknown);
-        // Never retried blindly; rediscovery observes the persisted state.
-        assert_searchable(&backend, &manifest, &key, &records).await;
-        let redriven = merge::drain_batch(&backend, &manifest, tree_id, left, &retry())
-            .await
-            .expect("redriven drain");
+            .expect("redriven advance");
         match fault {
             CommitFault::UnknownApplied => assert_eq!(
                 redriven,
-                merge::DrainStep::Drained {
-                    moved: 0,
-                    remaining: 0
-                },
-                "the applied batch stands; nothing is left to move"
+                merge::Advance::Idle,
+                "committed atomic merge stands"
             ),
             _ => assert_eq!(
                 redriven,
-                merge::DrainStep::Drained {
-                    moved: 1,
-                    remaining: 0
-                },
-                "nothing was applied, so the batch moves the entry"
+                merge::Advance::Completed,
+                "unapplied merge completes on redrive"
             ),
         }
-        finish_merge(&backend, &manifest, tree_id, left).await;
+        assert_eq!(header_of(&backend, &manifest, &key, left).await, None);
+        assert_eq!(edge_of(&backend, &manifest, &key, root, left).await, None);
         assert_searchable_and_audited(&backend, &manifest, &key, &records).await;
 
         runtime.shutdown().await.expect("shutdown");
@@ -1154,202 +937,204 @@ async fn drain_recovers_from_unknown_outcomes_without_losing_membership() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn finalize_recovers_from_every_commit_outcome() {
-    {
-        for fault in [
-            CommitFault::Abort,
-            CommitFault::UnknownNotApplied,
-            CommitFault::UnknownApplied,
-        ] {
-            let backend = backend();
-            let (manifest, key, tree_id, root, left, right, records) =
-                seed_drained_merge(&backend).await;
-
-            backend.push_fault(fault).expect("push fault");
-            let mut txn = write_txn(&backend, &manifest).await;
-            let completed = topology::finalize_merge(&mut txn, tree_id, left)
-                .await
-                .expect("finalize op");
-            assert!(matches!(
-                completed,
-                topology::FinalizeMergeOutcome::Finalized { .. }
-            ));
-            let error = txn.commit().await.expect_err("injected fault");
-            assert_fault_kind(fault, &error);
-
-            // Re-driving observes the removed source and reports completion
-            // whether or not the faulted commit applied.
-            let mut retry_txn = write_txn(&backend, &manifest).await;
-            let redriven = topology::finalize_merge(&mut retry_txn, tree_id, left)
-                .await
-                .expect("redriven finalize");
-            match fault {
-                CommitFault::UnknownApplied => {
-                    assert_eq!(redriven, topology::FinalizeMergeOutcome::AlreadyCompleted);
-                }
-                _ => assert!(matches!(
-                    redriven,
-                    topology::FinalizeMergeOutcome::Finalized { .. }
-                )),
-            }
-            retry_txn.commit().await.expect("retry commits");
-
-            // The completed topology stands: the source is gone, its incoming
-            // edge is removed, and no target state changed.
-            assert_eq!(header_of(&backend, &manifest, &key, left).await, None);
-            assert_eq!(state_of(&backend, &manifest, &key, left).await, None);
-            assert_eq!(edge_of(&backend, &manifest, &key, root, left).await, None);
-            assert_eq!(
-                header_of(&backend, &manifest, &key, right)
-                    .await
-                    .expect("target header")
-                    .state(),
-                PartitionState::Ready
-            );
-            assert_searchable_and_audited(&backend, &manifest, &key, &records).await;
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Conflicts abort bounded steps and retry from fresh snapshots.
-// ---------------------------------------------------------------------------
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_concurrent_source_write_aborts_begin_merge() {
-    let backend = backend();
-    let (manifest, key, tree_id, left) = seed_mergeable_leaf(&backend).await;
-    let k = TreeKeys::new(&manifest, tree_id);
-
-    // A concurrent write to the source Header conflicts with begin's
-    // update-protected authority reads.
-    let mut attempt = write_txn(&backend, &manifest).await;
-    let started = topology::begin_merge(&mut attempt, tree_id, left)
-        .await
-        .expect("begin op");
-    assert_eq!(started, topology::MergeStart::Started);
-    let header = header_of(&backend, &manifest, &key, left)
-        .await
-        .expect("header");
-    let mut concurrent = write_txn(&backend, &manifest).await;
-    put_entries(
-        &mut concurrent,
-        [k.header(
+async fn collapse_root_recovers_from_every_commit_outcome() {
+    for fault in [
+        CommitFault::Abort,
+        CommitFault::UnknownNotApplied,
+        CommitFault::UnknownApplied,
+    ] {
+        let backend = backend();
+        let TwoLeafTree {
+            runtime,
+            index,
+            manifest,
+            key,
+            tree_id,
+            root,
             left,
-            1,
-            header.entry_count(),
-            header.cache_epoch() + 1,
-            PartitionTransition::Ready,
-        )],
-    )
-    .await;
-    concurrent.commit().await.expect("concurrent commits");
-    let error = attempt.commit().await.expect_err("begin conflicts");
-    assert_eq!(error.kind(), ErrorKind::RetryableAbort);
-
-    // The retried begin observes the touched Header and starts: the count is
-    // still below the minimum.
-    let mut retried = write_txn(&backend, &manifest).await;
-    let started = topology::begin_merge(&mut retried, tree_id, left)
-        .await
-        .expect("retried begin");
-    assert_eq!(started, topology::MergeStart::Started);
-    retried.commit().await.expect("retry commits");
-    assert_eq!(
-        state_of(&backend, &manifest, &key, left).await,
-        Some(PartitionTransition::Merging)
-    );
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn concurrent_merge_starts_never_leave_a_level_without_a_ready_partition() {
-    let backend = backend();
-    let TwoLeafTree {
-        runtime,
-        index,
-        manifest,
-        key,
-        tree_id,
-        left: left_pk,
-        right: right_pk,
-        mut records,
-        ..
-    } = two_leaf_tree(&backend).await;
-    let kept_left = trim_leaf(&index, &backend, &manifest, &key, left_pk, 1, &mut records).await;
-    let kept_right = trim_leaf(&index, &backend, &manifest, &key, right_pk, 1, &mut records).await;
-
-    // Both undersized leaves observe the other as their only Ready peer in
-    // the same snapshot; only one may become Merging.
-    let mut left = write_txn(&backend, &manifest).await;
-    let mut right = write_txn(&backend, &manifest).await;
-    for (txn, source) in [(&mut left, left_pk), (&mut right, right_pk)] {
+            right,
+            mut records,
+        } = two_leaf_tree(&backend).await;
+        trim_leaf(&index, &backend, &manifest, &key, left, 1, &mut records).await;
         assert_eq!(
-            topology::begin_merge(txn, tree_id, source)
+            merge::advance(&backend, &manifest, tree_id, left, &retry())
                 .await
-                .expect("begin"),
-            topology::MergeStart::Started
+                .expect("merge left"),
+            merge::Advance::Completed
         );
+
+        backend.push_fault(fault).expect("push fault");
+        let mut txn = write_txn(&backend, &manifest).await;
+        let outcome = topology::collapse_root(&mut txn, tree_id, root)
+            .await
+            .expect("collapse op");
+        assert!(matches!(
+            outcome,
+            topology::CollapseRootOutcome::Collapsed { new_root, .. } if new_root == right
+        ));
+        let error = txn.commit().await.expect_err("injected fault");
+        assert_fault_kind(fault, &error);
+
+        assert_searchable_and_audited(&backend, &manifest, &key, &records).await;
+        let redriven = merge::advance(&backend, &manifest, tree_id, root, &retry())
+            .await
+            .expect("redriven collapse");
+        match fault {
+            CommitFault::UnknownApplied => assert_eq!(redriven, merge::Advance::Idle),
+            _ => assert_eq!(redriven, merge::Advance::Completed),
+        }
+        assert_eq!(root_of(&backend, &manifest, &key).await, right);
+        assert_eq!(header_of(&backend, &manifest, &key, root).await, None);
+        assert_searchable_and_audited(&backend, &manifest, &key, &records).await;
+
+        runtime.shutdown().await.expect("shutdown");
     }
-    left.commit().await.expect("first merge start commits");
-    let error = right.commit().await.expect_err("witness was taken");
-    assert_eq!(error.kind(), ErrorKind::RetryableAbort);
-    let mut retried = write_txn(&backend, &manifest).await;
-    assert_eq!(
-        topology::begin_merge(&mut retried, tree_id, right_pk)
+}
+
+// ---------------------------------------------------------------------------
+// Concurrency, serialization, and target reselection (ADR 0008).
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_atomic_merges_never_leave_a_level_without_a_ready_partition() {
+    // Cover both non-empty sources and empty sources (witness lock).
+    for keep in [1_usize, 0_usize] {
+        let backend = backend();
+        let TwoLeafTree {
+            runtime,
+            index,
+            manifest,
+            key,
+            tree_id,
+            root,
+            left: left_pk,
+            right: right_pk,
+            mut records,
+        } = two_leaf_tree(&backend).await;
+        let kept_left = trim_leaf(
+            &index,
+            &backend,
+            &manifest,
+            &key,
+            left_pk,
+            keep,
+            &mut records,
+        )
+        .await;
+        let kept_right = trim_leaf(
+            &index,
+            &backend,
+            &manifest,
+            &key,
+            right_pk,
+            keep,
+            &mut records,
+        )
+        .await;
+        let left_epoch = header_of(&backend, &manifest, &key, left_pk)
             .await
-            .expect("retried begin"),
-        topology::MergeStart::NoReadyTarget
-    );
-    retried.rollback().await;
-    assert_eq!(
-        state_of(&backend, &manifest, &key, right_pk).await,
-        Some(PartitionTransition::Ready)
-    );
+            .expect("left")
+            .cache_epoch();
+        let right_epoch = header_of(&backend, &manifest, &key, right_pk)
+            .await
+            .expect("right")
+            .cache_epoch();
 
-    // Emptying both leaves retires only the Merging one; the survivor keeps
-    // accepting inserts.
-    delete_ids(
-        &index,
-        &mut records,
-        [kept_left[0].0.clone(), kept_right[0].0.clone()],
-    )
-    .await;
-    finish_merge(&backend, &manifest, tree_id, left_pk).await;
-    insert_records(&index, &mut records, &[(40, 1.5)]).await;
-    assert_searchable_and_audited(&backend, &manifest, &key, &records).await;
+        let mut left_txn = write_txn(&backend, &manifest).await;
+        let left_moves = if keep == 1 {
+            vec![
+                read_raw_drain_candidate(
+                    &mut left_txn,
+                    tree_id,
+                    left_pk,
+                    kept_left[0].0.clone(),
+                    right_pk,
+                )
+                .await,
+            ]
+        } else {
+            Vec::new()
+        };
+        let left_entries: Vec<_> = left_moves.iter().map(|m| m.entry()).collect();
+        let left_outcome = topology::atomic_merge(
+            &mut left_txn,
+            tree_id,
+            left_pk,
+            topology::AtomicMergePlan::Leaf {
+                snapshot_epoch: left_epoch,
+                moves: &left_entries,
+            },
+            &[],
+        )
+        .await
+        .expect("left merge");
+        assert!(matches!(
+            left_outcome,
+            topology::AtomicMergeOutcome::Completed { .. }
+        ));
 
-    runtime.shutdown().await.expect("shutdown");
+        let mut right_txn = write_txn(&backend, &manifest).await;
+        let right_moves = if keep == 1 {
+            vec![
+                read_raw_drain_candidate(
+                    &mut right_txn,
+                    tree_id,
+                    right_pk,
+                    kept_right[0].0.clone(),
+                    left_pk,
+                )
+                .await,
+            ]
+        } else {
+            Vec::new()
+        };
+        let right_entries: Vec<_> = right_moves.iter().map(|m| m.entry()).collect();
+        let right_outcome = topology::atomic_merge(
+            &mut right_txn,
+            tree_id,
+            right_pk,
+            topology::AtomicMergePlan::Leaf {
+                snapshot_epoch: right_epoch,
+                moves: &right_entries,
+            },
+            &[],
+        )
+        .await
+        .expect("right merge");
+        assert!(matches!(
+            right_outcome,
+            topology::AtomicMergeOutcome::Completed { .. }
+        ));
+
+        left_txn.commit().await.expect("first merge commits");
+        let error = right_txn
+            .commit()
+            .await
+            .expect_err("second merge conflicts on witness/parent");
+        assert_eq!(error.kind(), ErrorKind::RetryableAbort);
+
+        // `right_pk` survived as Ready and keeps accepting inserts; collapsing
+        // the single-child root promotes it cleanly.
+        assert_eq!(
+            state_of(&backend, &manifest, &key, right_pk).await,
+            Some(PartitionTransition::Ready)
+        );
+        assert_eq!(
+            merge::advance(&backend, &manifest, tree_id, root, &retry())
+                .await
+                .expect("collapse root"),
+            merge::Advance::Completed
+        );
+        assert_eq!(root_of(&backend, &manifest, &key).await, right_pk);
+        insert_records(&index, &mut records, &[(40, 1.5)]).await;
+        assert_searchable_and_audited(&backend, &manifest, &key, &records).await;
+
+        runtime.shutdown().await.expect("shutdown");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_merge_start_keeps_its_source_hinted_across_a_concurrent_hint_cleanup() {
-    let backend = backend();
-    let (manifest, key, tree_id, left) = seed_mergeable_leaf(&backend).await;
-    let k = TreeKeys::new(&manifest, tree_id);
-
-    let mut begin = write_txn(&backend, &manifest).await;
-    assert_eq!(
-        topology::begin_merge(&mut begin, tree_id, left)
-            .await
-            .expect("begin"),
-        topology::MergeStart::Started
-    );
-    // A stale-hint cleanup that saw a transient in-bounds count commits first;
-    // it protects only the leaf view, which the merge start does not write.
-    let mut cleanup = write_txn(&backend, &manifest).await;
-    cleanup.delete(k.hint_key(left)).await.expect("delete hint");
-    cleanup.commit().await.expect("cleanup commits");
-    begin.commit().await.expect("merge start commits");
-
-    assert_eq!(
-        state_of(&backend, &manifest, &key, left).await,
-        Some(PartitionTransition::Merging)
-    );
-    assert!(hint_of(&backend, &manifest, &key, left).await);
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_concurrent_delete_conflicts_with_a_drain_batch_and_the_retry_skips_it() {
+async fn a_concurrent_delete_aborts_staged_merge_and_retry_completes_remaining() {
     let backend = backend();
     let TwoLeafTree {
         runtime,
@@ -1362,46 +1147,61 @@ async fn a_concurrent_delete_conflicts_with_a_drain_batch_and_the_retry_skips_it
         mut records,
         ..
     } = seeded_two_leaf_tree(&backend, 13, 32, 33).await;
-    trim_leaf(&index, &backend, &manifest, &key, source, 12, &mut records).await;
-    start_merge(&backend, &manifest, tree_id, source).await;
-
-    // The drain's update-protected Record Location read conflicts with a concurrent
-    // delete of the same record.
-    let victim = leaf_member_ids(&backend, &manifest, &key, source)
+    let kept = trim_leaf(&index, &backend, &manifest, &key, source, 12, &mut records).await;
+    let snapshot_epoch = header_of(&backend, &manifest, &key, source)
         .await
-        .pop_first()
-        .expect("a first entry");
+        .expect("source")
+        .cache_epoch();
+
     let mut attempt = write_txn(&backend, &manifest).await;
-    let candidate =
-        read_raw_drain_candidate(&mut attempt, tree_id, source, victim.clone(), target).await;
+    let mut moves = Vec::with_capacity(kept.len());
+    for (id, _) in &kept {
+        moves.push(
+            read_raw_drain_candidate(&mut attempt, tree_id, source, id.clone(), target).await,
+        );
+    }
+    let entries: Vec<_> = moves.iter().map(|m| m.entry()).collect();
+    let outcome = topology::atomic_merge(
+        &mut attempt,
+        tree_id,
+        source,
+        topology::AtomicMergePlan::Leaf {
+            snapshot_epoch,
+            moves: &entries,
+        },
+        &[],
+    )
+    .await
+    .expect("stage atomic merge");
+    assert!(matches!(
+        outcome,
+        topology::AtomicMergeOutcome::Completed { .. }
+    ));
+
+    // A concurrent delete of a record in `source` conflicts on `LeafCounter`
+    // and `RecordLocation`, aborting the staged atomic merge.
+    let victim = kept[0].0.clone();
     assert!(index.delete(victim.clone()).await.expect("delete"));
     records.retain(|(id, _)| id != &victim);
-    relocate_merge_leaf(&mut attempt, &manifest, tree_id, source, &[candidate])
-        .await
-        .expect("relocate op");
     let error = attempt.commit().await.expect_err("delete conflicts");
     assert_eq!(error.kind(), ErrorKind::RetryableAbort);
 
-    // The retried batch skips the vanished entry: eleven remain, all move.
-    let drained = merge::drain_batch(&backend, &manifest, tree_id, source, &retry())
-        .await
-        .expect("retried batch");
+    // Re-running `merge::advance` plans from the fresh snapshot and moves all
+    // 11 remaining entries in one transaction.
     assert_eq!(
-        drained,
-        merge::DrainStep::Drained {
-            moved: 11,
-            remaining: 0
-        }
+        merge::advance(&backend, &manifest, tree_id, source, &retry())
+            .await
+            .expect("retried atomic merge"),
+        merge::Advance::Completed
     );
-    assert_searchable(&backend, &manifest, &key, &records).await;
-    finish_merge(&backend, &manifest, tree_id, source).await;
+    assert_eq!(header_of(&backend, &manifest, &key, source).await, None);
     assert_searchable_and_audited(&backend, &manifest, &key, &records).await;
 
     runtime.shutdown().await.expect("shutdown");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_concurrent_target_transition_aborts_the_relocate_and_the_next_batch_reselects() {
+async fn a_concurrent_target_transition_aborts_atomic_merge_and_retry_reselects() {
     let backend = backend();
     let ThreeLeafTree {
         runtime,
@@ -1416,7 +1216,6 @@ async fn a_concurrent_target_transition_aborts_the_relocate_and_the_next_batch_r
         ..
     } = three_leaf_tree(&backend).await;
 
-    // Grow one left-side leaf past the maximum so it can begin a split.
     insert_records(
         &index,
         &mut records,
@@ -1449,12 +1248,14 @@ async fn a_concurrent_target_transition_aborts_the_relocate_and_the_next_batch_r
         left_a
     };
 
-    // The merge source is `right`, trimmed to one entry.
     let kept = trim_leaf(&index, &backend, &manifest, &key, right, 1, &mut records).await;
-    start_merge(&backend, &manifest, tree_id, right).await;
+    let snapshot_epoch = header_of(&backend, &manifest, &key, right)
+        .await
+        .expect("right")
+        .cache_epoch();
 
-    // A drain attempt relocating to the chosen target conflicts with the
-    // target's concurrent transition out of Ready.
+    // Stage an atomic merge targeting `split_target`, then concurrently expose
+    // a split on `split_target` so the staged merge aborts.
     let mut attempt = write_txn(&backend, &manifest).await;
     let candidate = read_raw_drain_candidate(
         &mut attempt,
@@ -1464,9 +1265,24 @@ async fn a_concurrent_target_transition_aborts_the_relocate_and_the_next_batch_r
         split_target,
     )
     .await;
-    relocate_merge_leaf(&mut attempt, &manifest, tree_id, right, &[candidate])
-        .await
-        .expect("relocate op");
+    let moves = [candidate.entry()];
+    let outcome = topology::atomic_merge(
+        &mut attempt,
+        tree_id,
+        right,
+        topology::AtomicMergePlan::Leaf {
+            snapshot_epoch,
+            moves: &moves,
+        },
+        &[],
+    )
+    .await
+    .expect("stage merge");
+    assert!(matches!(
+        outcome,
+        topology::AtomicMergeOutcome::Completed { .. }
+    ));
+
     let split_start = split::expose_targets(&backend, &manifest, tree_id, split_target, &retry())
         .await
         .expect("concurrent expose split");
@@ -1474,20 +1290,16 @@ async fn a_concurrent_target_transition_aborts_the_relocate_and_the_next_batch_r
     let error = attempt
         .commit()
         .await
-        .expect_err("the target transition conflicts");
+        .expect_err("target transition conflicts");
     assert_eq!(error.kind(), ErrorKind::RetryableAbort);
 
-    // The next batch reselects deterministically: the splitting target is
-    // skipped and the entry moves to the remaining Ready target.
-    let step = merge::drain_batch(&backend, &manifest, tree_id, right, &retry())
-        .await
-        .expect("reselecting batch");
+    // The retry reselects deterministically: the splitting target is skipped
+    // and the entry moves to `other_target` in one transaction.
     assert_eq!(
-        step,
-        merge::DrainStep::Drained {
-            moved: 1,
-            remaining: 0
-        }
+        merge::advance(&backend, &manifest, tree_id, right, &retry())
+            .await
+            .expect("reselecting merge"),
+        merge::Advance::Completed
     );
     assert_eq!(
         location_of(&backend, &manifest, &kept[0].0)
@@ -1496,103 +1308,9 @@ async fn a_concurrent_target_transition_aborts_the_relocate_and_the_next_batch_r
             .leaf(),
         other_target
     );
-    finish_merge(&backend, &manifest, tree_id, right).await;
     assert_searchable_and_audited(&backend, &manifest, &key, &records).await;
 
-    // The interrupted split still converges on its own state machine.
     complete_split_via_advance(&backend, &manifest, &key, split_target).await;
-    assert_searchable_and_audited(&backend, &manifest, &key, &records).await;
-
-    runtime.shutdown().await.expect("shutdown");
-}
-
-// ---------------------------------------------------------------------------
-// Target reselection (ADR 0008).
-// ---------------------------------------------------------------------------
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_target_leaving_ready_between_batches_is_skipped_by_reselection() {
-    // The small admission budget splits the drain into two batches so the
-    // target transition lands between them.
-    let backend = backend_with_eight_entry_merge_budget();
-    let MiddleLeafMerge {
-        runtime,
-        index,
-        manifest,
-        key,
-        tree_id,
-        mut records,
-        source,
-        targets,
-        kept,
-    } = begin_middle_leaf_merge(&backend).await;
-
-    // The first batch moves the eight smallest entries to their nearest
-    // Ready targets.
-    let first = merge::drain_batch(&backend, &manifest, tree_id, source, &retry())
-        .await
-        .expect("first batch");
-    assert_eq!(
-        first,
-        merge::DrainStep::Drained {
-            moved: 8,
-            remaining: 4
-        }
-    );
-
-    // The remaining four entries' nearest target leaves Ready: it is grown
-    // past the maximum and begins a split.
-    let mut remaining = kept.clone();
-    remaining.sort_by(|left, right| left.0.cmp(&right.0));
-    let flip = expected_target(remaining[8].1, &targets);
-    let other = if flip == targets[0].0 {
-        targets[1].0
-    } else {
-        targets[0].0
-    };
-    let centroid = leaf_centroid(&backend, &manifest, &key, flip).await;
-    for n in 0..16_u8 {
-        let x = centroid - 2.0 + f32::from(n) * 0.5;
-        let id = rid(100 + n);
-        index.insert(record(&id, x, 1)).await.expect("insert");
-        assert_eq!(
-            location_of(&backend, &manifest, &id)
-                .await
-                .expect("location")
-                .leaf(),
-            flip,
-            "the growth inserts land on the flipping target"
-        );
-        records.push((id, x));
-    }
-    let split_start = split::expose_targets(&backend, &manifest, tree_id, flip, &retry())
-        .await
-        .expect("expose split");
-    assert!(matches!(split_start, split::TargetExposure::Exposed { .. }));
-
-    // The next batch reselects: every remaining entry moves to the one
-    // remaining Ready target, however near the splitting target's centroid.
-    let second = merge::drain_batch(&backend, &manifest, tree_id, source, &retry())
-        .await
-        .expect("second batch");
-    assert_eq!(
-        second,
-        merge::DrainStep::Drained {
-            moved: 4,
-            remaining: 0
-        }
-    );
-    for (id, _) in &remaining[8..] {
-        assert_eq!(
-            location_of(&backend, &manifest, id)
-                .await
-                .expect("location")
-                .leaf(),
-            other,
-            "a non-Ready target is skipped"
-        );
-    }
-    finish_merge(&backend, &manifest, tree_id, source).await;
     assert_searchable_and_audited(&backend, &manifest, &key, &records).await;
 
     runtime.shutdown().await.expect("shutdown");
@@ -1600,9 +1318,6 @@ async fn a_target_leaving_ready_between_batches_is_skipped_by_reselection() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_nearest_ready_target_wins_with_the_partition_key_tie_break() {
-    // (centroid_a for smaller PK `left_a`, centroid_b for larger PK `left_b`,
-    // expect_left_a): first the plainly nearer target wins even with the larger
-    // Partition Key, then an exact distance tie breaks to the smaller Partition Key.
     for (centroid_a, centroid_b, expect_left_a) in
         [(100.0_f32, 6.0_f32, false), (4.0_f32, 6.0_f32, true)]
     {
@@ -1621,13 +1336,10 @@ async fn the_nearest_ready_target_wins_with_the_partition_key_tie_break() {
         } = three_leaf_tree(&backend).await;
         assert!(left_a < left_b);
         let expected = if expect_left_a { left_a } else { left_b };
-        // The merge source is `right`, trimmed to its last entry (x = 5.0).
         let kept = trim_leaf(&index, &backend, &manifest, &key, right, 1, &mut records).await;
         assert_eq!(kept.len(), 1);
         assert_eq!(kept[0].1, 5.0);
 
-        // Craft the two targets' incoming-edge centroids: persisted centroids
-        // are routing models, so overwriting them is a legal topology.
         let k = TreeKeys::new(&manifest, tree_id);
         let mut txn = write_txn(&backend, &manifest).await;
         put_entries(
@@ -1642,16 +1354,11 @@ async fn the_nearest_ready_target_wins_with_the_partition_key_tie_break() {
         crate::support::topology_probe::sync_internal_digests(&backend, &manifest, &key, &[root])
             .await;
 
-        start_merge(&backend, &manifest, tree_id, right).await;
-        let step = merge::drain_batch(&backend, &manifest, tree_id, right, &retry())
-            .await
-            .expect("drain");
         assert_eq!(
-            step,
-            merge::DrainStep::Drained {
-                moved: 1,
-                remaining: 0
-            }
+            merge::advance(&backend, &manifest, tree_id, right, &retry())
+                .await
+                .expect("merge"),
+            merge::Advance::Completed
         );
         assert_eq!(
             location_of(&backend, &manifest, &kept[0].0)
@@ -1661,7 +1368,6 @@ async fn the_nearest_ready_target_wins_with_the_partition_key_tie_break() {
             expected,
             "centroids {centroid_a} vs {centroid_b}"
         );
-        finish_merge(&backend, &manifest, tree_id, right).await;
         assert_searchable_and_audited(&backend, &manifest, &key, &records).await;
 
         runtime.shutdown().await.expect("shutdown");
@@ -1683,7 +1389,6 @@ async fn a_target_may_cross_the_split_threshold_while_receiving() {
         ..
     } = two_leaf_tree(&backend).await;
 
-    // Grow the target to exactly the maximum of four.
     insert_records(&index, &mut records, &[(10, 3.5)]).await;
     assert_eq!(
         header_of(&backend, &manifest, &key, right)
@@ -1694,29 +1399,22 @@ async fn a_target_may_cross_the_split_threshold_while_receiving() {
     );
 
     trim_leaf(&index, &backend, &manifest, &key, left, 1, &mut records).await;
-    start_merge(&backend, &manifest, tree_id, left).await;
-    let step = merge::drain_batch(&backend, &manifest, tree_id, left, &retry())
-        .await
-        .expect("drain");
     assert_eq!(
-        step,
-        merge::DrainStep::Drained {
-            moved: 1,
-            remaining: 0
-        }
+        merge::advance(&backend, &manifest, tree_id, left, &retry())
+            .await
+            .expect("merge"),
+        merge::Advance::Completed
     );
 
-    // The target now exceeds the maximum and stays Ready: crossing the split
-    // threshold is legal and starts no split by itself.
+    // The target exceeds the maximum, stays Ready, and carries a Split hint.
     let target_header = header_of(&backend, &manifest, &key, right)
         .await
         .expect("target header");
     assert_eq!(target_header.entry_count(), 5);
     assert_eq!(target_header.state(), PartitionState::Ready);
-    finish_merge(&backend, &manifest, tree_id, left).await;
+    assert!(hint_of(&backend, &manifest, &key, right).await);
     assert_searchable_and_audited(&backend, &manifest, &key, &records).await;
 
-    // A later split of the over-maximum target converges normally.
     complete_split_via_advance(&backend, &manifest, &key, right).await;
     assert_searchable_and_audited(&backend, &manifest, &key, &records).await;
 
@@ -1724,97 +1422,11 @@ async fn a_target_may_cross_the_split_threshold_while_receiving() {
 }
 
 // ---------------------------------------------------------------------------
-// Foreground exhaustion, eligibility guards, and stall boundary checks.
+// Eligibility guards and stall behavior (underfull Ready stays writable).
 // ---------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn foreground_writes_fail_with_contention_exhausted_when_no_ready_target_remains() {
-    let backend = backend();
-    let TwoLeafTree {
-        runtime,
-        index,
-        manifest,
-        key,
-        tree_id,
-        left,
-        right,
-        mut records,
-        ..
-    } = two_leaf_tree(&backend).await;
-    let kept = trim_leaf(&index, &backend, &manifest, &key, left, 1, &mut records).await;
-    start_merge(&backend, &manifest, tree_id, left).await;
-
-    // The only same-level alternative leaves Ready.
-    insert_records(&index, &mut records, &[(10, 3.5), (11, 4.5), (12, 5.5)]).await;
-    let split_start = split::expose_targets(&backend, &manifest, tree_id, right, &retry())
-        .await
-        .expect("expose split");
-    assert!(matches!(split_start, split::TargetExposure::Exposed { .. }));
-
-    // Draining without a Ready target reports NoReadyTarget without reverting.
-    assert_eq!(
-        merge::drain_batch(&backend, &manifest, tree_id, left, &retry())
-            .await
-            .expect("stalled drain"),
-        merge::DrainStep::NoReadyTarget
-    );
-
-    // An insert descending into the Merging leaf retries bounded and then
-    // reports ContentionExhausted rather than growing the source.
-    let error = index
-        .insert(record(&rid(20), 1.9, 1))
-        .await
-        .expect_err("no Ready target");
-    assert_eq!(error.kind(), ErrorKind::ContentionExhausted);
-    // An upsert of a record located in the source cannot relocate either.
-    let error = index
-        .upsert(record(&kept[0].0, 2.5, 1))
-        .await
-        .expect_err("no Ready target");
-    assert_eq!(error.kind(), ErrorKind::ContentionExhausted);
-    assert_eq!(
-        header_of(&backend, &manifest, &key, left)
-            .await
-            .expect("source header")
-            .entry_count(),
-        1,
-        "the source never grows"
-    );
-
-    // An exact delete follows the stored location and works throughout.
-    assert!(index.delete(kept[0].0.clone()).await.expect("delete"));
-    records.retain(|(id, _)| id != &kept[0].0);
-    assert_eq!(
-        header_of(&backend, &manifest, &key, left)
-            .await
-            .expect("source header")
-            .entry_count(),
-        0
-    );
-    assert_exact_membership(&backend, &manifest, &key, &records).await;
-
-    // Once the split publishes Ready targets, foreground writes succeed and
-    // the stalled merge completes.
-    complete_split_via_advance(&backend, &manifest, &key, right).await;
-    insert_records(&index, &mut records, &[(20, 1.9)]).await;
-    let step = merge::drain_batch(&backend, &manifest, tree_id, left, &retry())
-        .await
-        .expect("drain");
-    assert_eq!(
-        step,
-        merge::DrainStep::Drained {
-            moved: 0,
-            remaining: 0
-        }
-    );
-    finish_merge(&backend, &manifest, tree_id, left).await;
-    assert_searchable_and_audited(&backend, &manifest, &key, &records).await;
-
-    runtime.shutdown().await.expect("shutdown");
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn begin_reports_not_eligible_for_ineligible_sources() {
+async fn advance_handles_ineligible_and_stalled_sources_without_blocking_writes() {
     let backend = backend();
     let TwoLeafTree {
         runtime,
@@ -1828,67 +1440,69 @@ async fn begin_reports_not_eligible_for_ineligible_sources() {
         ..
     } = two_leaf_tree(&backend).await;
 
-    // At or above the minimum: nothing to merge.
+    // At or above the minimum: idle.
     assert_eq!(
-        merge::begin_merge(&backend, &manifest, tree_id, right, &retry())
+        merge::advance(&backend, &manifest, tree_id, right, &retry())
             .await
-            .expect("begin"),
-        topology::MergeStart::NotEligible
+            .expect("above min"),
+        merge::Advance::Idle
     );
 
-    // An intermediate-state partition cannot start another structural change.
+    // A DrainingSplit partition is not merge-eligible.
     insert_records(&index, &mut records, &[(10, 3.5), (11, 4.5), (12, 5.5)]).await;
     let split_start = split::expose_targets(&backend, &manifest, tree_id, right, &retry())
         .await
         .expect("expose split");
     assert!(matches!(split_start, split::TargetExposure::Exposed { .. }));
     assert_eq!(
-        merge::begin_merge(&backend, &manifest, tree_id, right, &retry())
+        merge::advance(&backend, &manifest, tree_id, right, &retry())
             .await
-            .expect("begin"),
-        topology::MergeStart::NotEligible
+            .expect("draining split"),
+        merge::Advance::Idle
     );
 
-    // An under-minimum leaf whose only sibling is non-Ready starts nothing.
+    // An under-minimum Ready leaf whose only sibling is DrainingSplit stalls
+    // cleanly without leaving Ready, so foreground writes continue normally.
     trim_leaf(&index, &backend, &manifest, &key, left, 1, &mut records).await;
-    let before = state_of(&backend, &manifest, &key, left).await;
-    assert_eq!(
-        merge::begin_merge(&backend, &manifest, tree_id, left, &retry())
-            .await
-            .expect("begin"),
-        topology::MergeStart::NoReadyTarget
-    );
-    assert_eq!(state_of(&backend, &manifest, &key, left).await, before);
     assert_eq!(
         merge::advance(&backend, &manifest, tree_id, left, &retry())
             .await
-            .expect("advance"),
+            .expect("stalled"),
         merge::Advance::Stalled
     );
-
-    // A partition that never existed has nothing to start.
     assert_eq!(
-        merge::begin_merge(&backend, &manifest, tree_id, pk(99), &retry())
-            .await
-            .expect("begin"),
-        topology::MergeStart::NotEligible
+        state_of(&backend, &manifest, &key, left).await,
+        Some(PartitionTransition::Ready)
     );
+    insert_records(&index, &mut records, &[(20, 1.9)]).await;
+    assert_exact_membership(&backend, &manifest, &key, &records).await;
 
-    // A root below the minimum (here an empty committed root) never merges.
+    // Unknown partition and level-1 root never merge.
+    assert_eq!(
+        merge::advance(&backend, &manifest, tree_id, pk(99), &retry())
+            .await
+            .expect("unknown"),
+        merge::Advance::Idle
+    );
     let empty_key = tree_key(2);
     let empty_tid = create_committed_tree(&backend, &manifest, &empty_key).await;
     assert_eq!(
-        merge::begin_merge(&backend, &manifest, empty_tid, pk(1), &retry())
-            .await
-            .expect("begin"),
-        topology::MergeStart::NotEligible
-    );
-    assert_eq!(
         merge::advance(&backend, &manifest, empty_tid, pk(1), &retry())
             .await
-            .expect("advance"),
+            .expect("empty level-1 root"),
         merge::Advance::Idle
     );
+
+    // Once the split publishes Ready targets, trimming `left` again merges cleanly.
+    complete_split_via_advance(&backend, &manifest, &key, right).await;
+    trim_leaf(&index, &backend, &manifest, &key, left, 1, &mut records).await;
+    assert_eq!(
+        merge::advance(&backend, &manifest, tree_id, left, &retry())
+            .await
+            .expect("merge after split"),
+        merge::Advance::Completed
+    );
+    assert_searchable_and_audited(&backend, &manifest, &key, &records).await;
 
     runtime.shutdown().await.expect("shutdown");
 }
@@ -1898,141 +1512,119 @@ async fn begin_reports_not_eligible_for_ineligible_sources() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn finalize_requires_merging_state_and_an_exact_zero_count() {
+async fn atomic_merge_fails_closed_on_missing_edge_and_resolves_stale_parent_hint() {
     let backend = backend();
-    let (runtime, _index, manifest, key) = open_index(&backend, config(2, 4)).await;
-    let tree_id = seed_completable_non_root_merge(&backend, &manifest, &key).await;
+    let TwoLeafTree {
+        runtime,
+        index,
+        manifest,
+        key,
+        tree_id,
+        root,
+        left,
+        mut records,
+        ..
+    } = two_leaf_tree(&backend).await;
+    trim_leaf(&index, &backend, &manifest, &key, left, 0, &mut records).await;
     let k = TreeKeys::new(&manifest, tree_id);
 
-    // A nonzero exact count refuses completion without an entry rescan.
+    // Missing incoming edge: delete `ChildEntry(root, left)`.
     let mut txn = write_txn(&backend, &manifest).await;
-    put_entries(
-        &mut txn,
-        [k.header(pk(2), 1, 1, 3, PartitionTransition::Merging)],
-    )
-    .await;
-    txn.commit().await.expect("commit");
-    let mut txn = write_txn(&backend, &manifest).await;
-    let outcome = topology::finalize_merge(&mut txn, tree_id, pk(2))
-        .await
-        .expect("finalize");
-    assert_eq!(outcome, topology::FinalizeMergeOutcome::NotDrained);
-    txn.rollback().await;
-
-    // A non-Merging source has nothing to complete.
-    let mut txn = write_txn(&backend, &manifest).await;
-    let outcome = topology::finalize_merge(&mut txn, tree_id, pk(3))
-        .await
-        .expect("finalize a Ready partition");
-    assert_eq!(outcome, topology::FinalizeMergeOutcome::NotMerging);
-    txn.rollback().await;
-
-    runtime.shutdown().await.expect("shutdown");
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn finalize_fails_closed_on_a_missing_edge_and_resolves_a_stale_hint() {
-    let backend = backend();
-    let (runtime, _index, manifest, key) = open_index(&backend, config(2, 4)).await;
-    let tree_id = seed_completable_non_root_merge(&backend, &manifest, &key).await;
-    let k = TreeKeys::new(&manifest, tree_id);
-
-    // Missing edge: remove the source's only incoming Child Entry.
-    let mut txn = write_txn(&backend, &manifest).await;
-    txn.delete(k.edge_key(pk(1), pk(2)))
+    txn.delete(k.edge_key(root, left))
         .await
         .expect("delete edge");
     txn.commit().await.expect("commit");
-    let mut txn = write_txn(&backend, &manifest).await;
-    let error = topology::finalize_merge(&mut txn, tree_id, pk(2))
+    let error = merge::advance(&backend, &manifest, tree_id, left, &retry())
         .await
         .expect_err("missing incoming edge");
     assert_eq!(error.kind(), ErrorKind::Corruption);
-    txn.rollback().await;
+    runtime.shutdown().await.expect("shutdown");
 
-    // Stale hint: the fixture rises one level so the parent level holds two
-    // bodies, root PK 1 at level 3 over internals PK 6 and PK 7, and the
-    // source's edge moves to PK 6 while its hint still names PK 1. Completion
-    // resolves the edge by the exact level walk (unique ownership is audited
-    // by `Index::verify`, not on this path).
-    let tree_id = seed_completable_non_root_merge(&backend, &manifest, &key).await;
-    let k = TreeKeys::new(&manifest, tree_id);
-    let mut txn = write_txn(&backend, &manifest).await;
+    // Stale parent hint: move `left` under a new level-2 internal `pk(6)`
+    // beneath a level-3 root while `left.parent_hint` still points at `root`.
+    let backend2 = crate::support::topology_probe::backend();
+    let (runtime2, _index2, manifest2, key2) = open_index(&backend2, config(2, 4)).await;
+    let tid2 = create_committed_tree(&backend2, &manifest2, &key2).await;
+    let k2 = TreeKeys::new(&manifest2, tid2);
+    let mut txn = write_txn(&backend2, &manifest2).await;
     put_entries(
         &mut txn,
         [
-            k.ready_header(pk(1), 3, 2),
-            k.ready_header(pk(6), 2, 2),
-            k.ready_header(pk(7), 2, 1),
-            k.edge(pk(1), pk(6), 0.0),
-            k.edge(pk(1), pk(7), 10.0),
-            k.edge(pk(6), pk(2), 0.0),
-            k.edge(pk(6), pk(3), 10.0),
+            k2.ready_header(pk(1), 3, 2),
+            k2.ready_header(pk(6), 2, 2),
+            k2.ready_header(pk(7), 2, 1),
+            k2.edge(pk(1), pk(6), 0.0),
+            k2.edge(pk(1), pk(7), 10.0),
+            k2.edge(pk(6), pk(2), 0.0),
+            k2.edge(pk(6), pk(3), 10.0),
+            // `k2.ready_header` sets `parent_hint = Some(pk(1))` — stale for
+            // `pk(2)` whose real parent is `pk(6)`.
+            k2.ready_header(pk(2), 1, 0),
+            k2.ready_header(pk(3), 1, 3),
         ],
     )
     .await;
-    // The source's original level-2 parent edges are replaced by the depth-3 shape.
-    txn.delete(k.edge_key(pk(1), pk(2)))
-        .await
-        .expect("delete level-2 edge");
-    txn.delete(k.edge_key(pk(1), pk(3)))
-        .await
-        .expect("delete level-2 sibling edge");
     txn.commit().await.expect("commit depth-3 shape");
-    let mut txn = write_txn(&backend, &manifest).await;
-    let outcome = topology::finalize_merge(&mut txn, tree_id, pk(2))
-        .await
-        .expect("stale hint resolves through the level walk");
+
+    let mut txn = write_txn(&backend2, &manifest2).await;
+    let outcome = topology::atomic_merge(
+        &mut txn,
+        tid2,
+        pk(2),
+        topology::AtomicMergePlan::Leaf {
+            snapshot_epoch: 0,
+            moves: &[],
+        },
+        &[],
+    )
+    .await
+    .expect("stale hint resolves through level walk");
     assert!(
         matches!(
             outcome,
-            topology::FinalizeMergeOutcome::Finalized { updated_parent: (parent, _) }
-                if parent == pk(6)
+            topology::AtomicMergeOutcome::Completed {
+                updated_parent: (parent, _, _),
+                ..
+            } if parent == pk(6)
         ),
         "{outcome:?}"
     );
-    txn.commit().await.expect("completion commits");
-
-    runtime.shutdown().await.expect("shutdown");
+    txn.commit().await.expect("commit stale-hint merge");
+    runtime2.shutdown().await.expect("shutdown");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn drain_fails_closed_when_the_count_disagrees_with_the_entries() {
+async fn advance_fails_closed_when_count_disagrees_with_entries() {
     let backend = backend();
     let (runtime, _index, manifest, key) = open_index(&backend, config(2, 4)).await;
 
-    // A Merging leaf whose exact count claims one entry while the entry
-    // range is empty: within one snapshot the two must agree. The drain read
-    // phase fails before any candidate is read, so the fixture needs only
-    // the root edge and the source's authority pair.
+    // A Ready non-root leaf whose count claims 1 while its entry range is empty.
     let tree_id = create_committed_tree(&backend, &manifest, &key).await;
     let k = TreeKeys::new(&manifest, tree_id);
     let mut txn = write_txn(&backend, &manifest).await;
     put_entries(
         &mut txn,
         [
-            k.ready_header(pk(1), 2, 1),
+            k.ready_header(pk(1), 2, 2),
             k.edge(pk(1), pk(2), 0.0),
-            k.header(pk(2), 1, 1, 0, PartitionTransition::Merging),
+            k.edge(pk(1), pk(3), 10.0),
+            k.ready_header(pk(2), 1, 1),
+            k.ready_header(pk(3), 1, 3),
         ],
     )
     .await;
     txn.commit().await.expect("commit fixture");
 
-    let error = merge::drain_batch(&backend, &manifest, tree_id, pk(2), &retry())
-        .await
-        .expect_err("a positive count with an empty entry range is corruption");
-    assert_eq!(error.kind(), ErrorKind::Corruption);
     let error = merge::advance(&backend, &manifest, tree_id, pk(2), &retry())
         .await
-        .expect_err("advance drains and fails closed the same way");
+        .expect_err("positive count with empty entry range is corruption");
     assert_eq!(error.kind(), ErrorKind::Corruption);
 
     runtime.shutdown().await.expect("shutdown");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn drain_fails_closed_on_a_malformed_record_location() {
+async fn advance_fails_closed_on_malformed_vector_record_and_corrupt_header() {
     let backend = backend();
     let TwoLeafTree {
         runtime,
@@ -2045,58 +1637,40 @@ async fn drain_fails_closed_on_a_malformed_record_location() {
         ..
     } = two_leaf_tree(&backend).await;
     let kept = trim_leaf(&index, &backend, &manifest, &key, left, 1, &mut records).await;
-    start_merge(&backend, &manifest, tree_id, left).await;
 
-    // Corrupt the draining record's Location through the raw seam.
+    // Malformed VectorRecord fails closed during planning without mutating `left`.
     let mut raw = backend.begin_write().await.expect("begin write");
     raw.put(
-        Bytes::from(
-            keys::location_key(manifest.logical_index_id(), &kept[0].0).expect("location key"),
-        ),
+        Bytes::from(keys::record_key(manifest.logical_index_id(), &kept[0].0).expect("record key")),
         Bytes::from_static(b"invalid"),
     )
     .await
     .expect("raw put");
     raw.commit().await.expect("commit");
 
-    let error = merge::drain_batch(&backend, &manifest, tree_id, left, &retry())
+    let error = merge::advance(&backend, &manifest, tree_id, left, &retry())
         .await
-        .expect_err("malformed location");
+        .expect_err("malformed vector record");
     assert_eq!(error.kind(), ErrorKind::Corruption);
-    // The corrupted source stays Merging for offline diagnosis.
     assert_eq!(
         state_of(&backend, &manifest, &key, left).await,
-        Some(PartitionTransition::Merging)
+        Some(PartitionTransition::Ready)
     );
 
-    runtime.shutdown().await.expect("shutdown");
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn drain_and_advance_fail_closed_on_corrupt_header_bytes() {
-    let backend = backend();
-    let (runtime, _index, manifest, key) = open_index(&backend, config(2, 4)).await;
-    let tree_id = create_committed_tree(&backend, &manifest, &key).await;
-
-    // Overwrite pk(2)'s single-key Header with malformed bytes.
+    // Corrupt Header bytes fail closed.
     let mut raw = backend.begin_write().await.expect("begin write");
     raw.put(
         Bytes::from(keys::header_key(
             manifest.logical_index_id(),
             tree_id,
-            pk(2),
+            pk(99),
         )),
         Bytes::from_static(b"invalid-header"),
     )
     .await
     .expect("raw put");
     raw.commit().await.expect("commit");
-
-    let error = merge::drain_batch(&backend, &manifest, tree_id, pk(2), &retry())
-        .await
-        .expect_err("corrupt header");
-    assert_eq!(error.kind(), ErrorKind::Corruption);
-    let error = merge::advance(&backend, &manifest, tree_id, pk(2), &retry())
+    let error = merge::advance(&backend, &manifest, tree_id, pk(99), &retry())
         .await
         .expect_err("corrupt header");
     assert_eq!(error.kind(), ErrorKind::Corruption);
@@ -2105,38 +1679,21 @@ async fn drain_and_advance_fail_closed_on_corrupt_header_bytes() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn steps_on_a_dropped_index_report_the_lifecycle_error() {
+async fn advance_on_a_dropped_index_reports_index_not_found() {
     let backend = backend();
     let (runtime, _index, manifest, _key) = open_index(&backend, config(2, 4)).await;
     runtime.drop_index("index").await.expect("drop");
 
-    // Every entry point validates the persisted Manifest instead of
-    // reporting the missing topology keys as Corruption.
     let error = merge::advance(&backend, &manifest, tid(2), pk(1), &retry())
         .await
-        .expect_err("a dropped index rejects maintenance");
-    assert_eq!(error.kind(), ErrorKind::IndexNotFound);
-    let error = merge::drain_batch(&backend, &manifest, tid(2), pk(1), &retry())
-        .await
-        .expect_err("a dropped index rejects draining");
-    assert_eq!(error.kind(), ErrorKind::IndexNotFound);
-    let error = merge::begin_merge(&backend, &manifest, tid(2), pk(1), &retry())
-        .await
-        .expect_err("a dropped index rejects beginning");
-    assert_eq!(error.kind(), ErrorKind::IndexNotFound);
-    let error = merge::complete_merge(&backend, &manifest, tid(2), pk(1), &retry())
-        .await
-        .expect_err("a dropped index rejects completion");
+        .expect_err("dropped index rejects maintenance");
     assert_eq!(error.kind(), ErrorKind::IndexNotFound);
 
     runtime.shutdown().await.expect("shutdown");
 }
 
-/// Dynamic actual-byte batching avoids worst-case String batch collapse: a
-/// 24-entry merge under a multi-String schema and a 1 MiB budget drains all 24
-/// short entries in one transaction rather than collapsing to 1–2 entries.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn string_field_merge_drains_short_entries_without_batch_collapse() {
+async fn string_field_atomic_merge_commits_in_one_txn_with_actual_bytes() {
     let backend = MemoryBackend::with_test_config(TestConfig::new(
         HardLimits {
             max_key_bytes: 1_024,
@@ -2186,190 +1743,59 @@ async fn string_field_merge_drains_short_entries_without_batch_collapse() {
     let tree_id = tree_id_of(&backend, &manifest, &key).await;
     let (left, _right, _) = complete_split_via_advance(&backend, &manifest, &key, pk(1)).await;
 
-    // Trim `left` down to 24 entries (< min 25) and begin merging into `right`.
     let mut ids = leaf_member_ids(&backend, &manifest, &key, left).await;
     while ids.len() > 24 {
         let id = ids.pop_first().expect("member");
         assert!(index.delete(id).await.expect("delete"));
     }
-    assert_eq!(
-        header_of(&backend, &manifest, &key, left)
-            .await
-            .expect("source header")
-            .entry_count(),
-        24
-    );
-    start_merge(&backend, &manifest, tree_id, left).await;
 
-    // Charging the actual short LeafEntry bytes drains all 24 entries in one step.
-    let step = merge::drain_batch(&backend, &manifest, tree_id, left, &retry())
-        .await
-        .expect("single-batch string-field merge drain");
-    assert_eq!(
-        step,
-        merge::DrainStep::Drained {
-            moved: 24,
-            remaining: 0,
-        }
-    );
-    finish_merge(&backend, &manifest, tree_id, left).await;
-    runtime.shutdown().await.expect("shutdown");
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn atomic_leaf_merge_completes_in_one_write_txn() {
-    let backend = backend();
-    let cfg = config(2, 4);
-    let (runtime, index, manifest, key) = open_index(&backend, cfg).await;
-    let mut records = seed_records(&index, 1, 6).await;
-    let tree_id = tree_id_of(&backend, &manifest, &key).await;
-    let (left, _right, _) = complete_split_via_advance(&backend, &manifest, &key, pk(1)).await;
-    let root = root_of(&backend, &manifest, &key).await;
-    trim_leaf(&index, &backend, &manifest, &key, left, 1, &mut records).await;
-
-    let parent_before = header_of(&backend, &manifest, &key, root)
-        .await
-        .expect("parent header before");
     let ops_before = backend.operation_counts();
     let outcome = merge::advance(&backend, &manifest, tree_id, left, &retry())
         .await
-        .expect("atomic leaf merge");
+        .expect("single-txn string-field atomic merge");
     let ops_after = backend.operation_counts();
     assert_eq!(outcome, merge::Advance::Completed);
-    // Exactly one write transaction (zero intermediate Merging transition).
     assert_eq!(ops_after.begin_write - ops_before.begin_write, 1);
     assert_eq!(header_of(&backend, &manifest, &key, left).await, None);
-
-    let parent_after = header_of(&backend, &manifest, &key, root)
-        .await
-        .expect("parent header after");
-    assert_eq!(parent_after.entry_count(), parent_before.entry_count() - 1);
-    assert_eq!(parent_after.cache_epoch(), parent_before.cache_epoch() + 1);
-
-    let report = index
-        .verify(VerifyOptions::default())
-        .await
-        .expect("verify");
-    assert!(report.complete, "verify incomplete: {report:?}");
-    assert!(
-        report.issues.is_empty(),
-        "verify issues: {:?}",
-        report.issues
-    );
-    assert_searchable(&backend, &manifest, &key, &records).await;
     runtime.shutdown().await.expect("shutdown");
 }
 
-/// A staged foreground delete or cross-tree upsert reads only its record's
-/// Record Location. Each merge path that moves the record — the 1-transaction
-/// atomic merge, or `Merging` drain batches and finalize — rewrites that key,
-/// so the staged write aborts and its retry follows the record.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_merge_moving_a_record_aborts_its_staged_foreground_write() {
-    for atomic in [true, false] {
-        for write in [StagedWrite::Delete, StagedWrite::MoveToBucket2] {
-            let backend = backend();
-            let (runtime, index, manifest, key) = open_index(&backend, config(2, 4)).await;
-            let mut records = seed_records(&index, 1, 6).await;
-            let tree_id = tree_id_of(&backend, &manifest, &key).await;
-            let (left, _right, _) =
-                complete_split_via_advance(&backend, &manifest, &key, pk(1)).await;
-            let kept = trim_leaf(&index, &backend, &manifest, &key, left, 1, &mut records).await;
-            let (victim, x) = kept[0].clone();
-            if !atomic {
-                start_merge(&backend, &manifest, tree_id, left).await;
-            }
-            let fg = stage_foreground_write(&index, &backend, &manifest, &victim, x, write).await;
+    for write in [StagedWrite::Delete, StagedWrite::MoveToBucket2] {
+        let backend = backend();
+        let (runtime, index, manifest, key) = open_index(&backend, config(2, 4)).await;
+        let mut records = seed_records(&index, 1, 6).await;
+        let (left, _right, _) = complete_split_via_advance(&backend, &manifest, &key, pk(1)).await;
+        let kept = trim_leaf(&index, &backend, &manifest, &key, left, 1, &mut records).await;
+        let (victim, x) = kept[0].clone();
+        let fg = stage_foreground_write(&index, &backend, &manifest, &victim, x, write).await;
 
-            let outcomes = drive_merge_to_completion(&backend, &manifest, &key, left).await;
-            assert_eq!(
-                outcomes.last(),
-                Some(&merge::Advance::Completed),
-                "{outcomes:?}"
-            );
-            if atomic {
-                assert_eq!(outcomes.len(), 1, "one atomic merge: {outcomes:?}");
-            }
-            let error = fg.commit().await.expect_err("the merge moved the record");
-            assert_eq!(error.kind(), ErrorKind::RetryableAbort, "{write:?}");
+        let outcomes = drive_merge_to_completion(&backend, &manifest, &key, left).await;
+        assert_eq!(outcomes, vec![merge::Advance::Completed]);
+        let error = fg.commit().await.expect_err("the merge moved the record");
+        assert_eq!(error.kind(), ErrorKind::RetryableAbort, "{write:?}");
 
-            match write {
-                StagedWrite::Delete => assert!(index.delete(victim.clone()).await.expect("retry")),
-                StagedWrite::MoveToBucket2 => {
-                    index.upsert(record(&victim, x, 2)).await.expect("retry");
-                }
+        match write {
+            StagedWrite::Delete => assert!(index.delete(victim.clone()).await.expect("retry")),
+            StagedWrite::MoveToBucket2 => {
+                index.upsert(record(&victim, x, 2)).await.expect("retry");
             }
-            records.retain(|(id, _)| id != &victim);
-            assert_searchable(&backend, &manifest, &key, &records).await;
-            let report = index
-                .verify(VerifyOptions::default())
-                .await
-                .expect("verify");
-            assert!(report.complete && report.issues.is_empty(), "{report:?}");
-            runtime.shutdown().await.expect("shutdown");
         }
+        records.retain(|(id, _)| id != &victim);
+        assert_searchable(&backend, &manifest, &key, &records).await;
+        let report = index
+            .verify(VerifyOptions::default())
+            .await
+            .expect("verify");
+        assert!(report.complete && report.issues.is_empty(), "{report:?}");
+        runtime.shutdown().await.expect("shutdown");
     }
 }
 
-/// Deliberately corrupted index: an orphan Record Location (no Leaf Entry, no
-/// count) in an undersized leaf makes a blind foreground delete drive its
-/// count to zero while one live entry remains. The `Merging` drain has
-/// nothing to move at count zero, and completion fails closed instead of
-/// range-clearing the live entry.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn completion_fails_closed_on_a_zero_count_with_a_live_entry() {
-    let backend = backend();
-    let (runtime, index, manifest, key) = open_index(&backend, config(2, 4)).await;
-    let mut records = seed_records(&index, 1, 6).await;
-    let tree_id = tree_id_of(&backend, &manifest, &key).await;
-    let (left, _right, _) = complete_split_via_advance(&backend, &manifest, &key, pk(1)).await;
-    trim_leaf(&index, &backend, &manifest, &key, left, 1, &mut records).await;
-    plant_orphan_record(
-        &backend,
-        &manifest,
-        &rid(99),
-        RecordLocation::new(tree_id, left),
-    )
-    .await;
-    assert!(index.delete(rid(99)).await.expect("blind delete"));
-    assert_eq!(
-        header_of(&backend, &manifest, &key, left)
-            .await
-            .expect("source")
-            .entry_count(),
-        0,
-        "one live entry, zero count"
-    );
-
-    start_merge(&backend, &manifest, tree_id, left).await;
-    assert_eq!(
-        merge::drain_batch(&backend, &manifest, tree_id, left, &retry())
-            .await
-            .expect("nothing to drain at count zero"),
-        merge::DrainStep::Drained {
-            moved: 0,
-            remaining: 0
-        }
-    );
-    let error = merge::complete_merge(&backend, &manifest, tree_id, left, &retry())
-        .await
-        .expect_err("zero count with a live entry");
-    assert_eq!(error.kind(), ErrorKind::Corruption);
-    assert_eq!(
-        leaf_member_ids(&backend, &manifest, &key, left).await.len(),
-        1,
-        "the live entry is not cleared"
-    );
-    assert_eq!(
-        state_of(&backend, &manifest, &key, left).await,
-        Some(PartitionTransition::Merging)
-    );
-    runtime.shutdown().await.expect("shutdown");
-}
-
-/// Deliberately corrupted index, runtime path: `merge::advance` plans the
-/// drifted zero-count leaf as an empty-source atomic merge, which retires a
-/// source without draining it. Its entry probe fails closed instead of
+/// Deliberately corrupted index: an orphan Record Location makes a blind
+/// foreground delete drive a leaf's count to zero while one live entry remains.
+/// The atomic merge's zero-count entry probe fails closed instead of
 /// range-clearing the live entry.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn atomic_merge_of_a_zero_count_leaf_with_a_live_entry_fails_closed() {
@@ -2391,10 +1817,7 @@ async fn atomic_merge_of_a_zero_count_leaf_with_a_live_entry_fails_closed() {
         .await
         .expect("source");
     assert_eq!(header.entry_count(), 0, "one live entry, zero count");
-    assert!(
-        header.parent_hint().is_some(),
-        "an under-minimum non-root leaf"
-    );
+    assert!(header.parent_hint().is_some());
 
     let error = merge::advance(&backend, &manifest, tree_id, left, &retry())
         .await
@@ -2408,6 +1831,109 @@ async fn atomic_merge_of_a_zero_count_leaf_with_a_live_entry_fails_closed() {
     assert_eq!(
         state_of(&backend, &manifest, &key, left).await,
         Some(PartitionTransition::Ready)
+    );
+    runtime.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn contended_internal_merge_collapses_retry_onto_single_nearest_ready_peer() {
+    let backend = backend();
+    let (runtime, _index, manifest, key) = open_index(&backend, config(3, 6)).await;
+    let tree_id = create_committed_tree(&backend, &manifest, &key).await;
+    let k = TreeKeys::new(&manifest, tree_id);
+
+    // Level-3 root `pk(1)` owns three level-2 internals: `pk(2)` at 0.0,
+    // undersized `pk(3)` (< min 3) at 4.0 holding children `pk(10)` (1.0) and
+    // `pk(11)` (7.0), and `pk(4)` at 10.0. On attempt 0, `pk(10)` routes to
+    // `pk(2)` and `pk(11)` routes to `pk(4)`; after an abort forces a retry,
+    // both children collapse onto the single nearest peer of their mean (4.0),
+    // which is `pk(2)` (0.0 vs 10.0).
+    let mut txn = write_txn(&backend, &manifest).await;
+    put_entries(
+        &mut txn,
+        [
+            k.ready_header(pk(1), 3, 3),
+            k.edge(pk(1), pk(2), 0.0),
+            k.edge(pk(1), pk(3), 4.0),
+            k.edge(pk(1), pk(4), 10.0),
+            k.ready_header(pk(2), 2, 1),
+            k.edge(pk(2), pk(8), 0.0),
+            k.ready_header(pk(3), 2, 2),
+            k.edge(pk(3), pk(10), 1.0),
+            k.edge(pk(3), pk(11), 7.0),
+            k.ready_header(pk(4), 2, 1),
+            k.edge(pk(4), pk(9), 10.0),
+            k.ready_header(pk(8), 1, 0),
+            k.ready_header(pk(9), 1, 0),
+            k.ready_header(pk(10), 1, 0),
+            k.ready_header(pk(11), 1, 0),
+        ],
+    )
+    .await;
+    txn.commit().await.expect("commit tree");
+
+    backend.push_fault(CommitFault::Abort).expect("push abort");
+    assert_eq!(
+        merge::advance(&backend, &manifest, tree_id, pk(3), &retry())
+            .await
+            .expect("contended internal merge retries onto single target"),
+        merge::Advance::Completed
+    );
+    assert_eq!(header_of(&backend, &manifest, &key, pk(3)).await, None);
+    assert!(
+        edge_of(&backend, &manifest, &key, pk(2), pk(10))
+            .await
+            .is_some()
+    );
+    assert!(
+        edge_of(&backend, &manifest, &key, pk(2), pk(11))
+            .await
+            .is_some()
+    );
+    assert!(
+        edge_of(&backend, &manifest, &key, pk(4), pk(11))
+            .await
+            .is_none()
+    );
+    runtime.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn atomic_merge_of_a_zero_count_internal_with_a_live_child_fails_closed() {
+    let backend = backend();
+    let (runtime, _index, manifest, key) = open_index(&backend, config(2, 4)).await;
+    let tree_id = create_committed_tree(&backend, &manifest, &key).await;
+    let k = TreeKeys::new(&manifest, tree_id);
+
+    // `pk(2)` claims count 0 while holding a stray ChildEntry `pk(10)`.
+    let mut txn = write_txn(&backend, &manifest).await;
+    put_entries(
+        &mut txn,
+        [
+            k.ready_header(pk(1), 3, 2),
+            k.edge(pk(1), pk(2), 0.0),
+            k.edge(pk(1), pk(3), 10.0),
+            k.ready_header(pk(2), 2, 0),
+            k.ready_header(pk(3), 2, 1),
+            k.edge(pk(3), pk(11), 10.0),
+            k.ready_header(pk(10), 1, 0),
+            k.ready_header(pk(11), 1, 0),
+        ],
+    )
+    .await;
+    // Write the stray edge directly so `pk(2)`'s header keeps count 0.
+    put_entries(&mut txn, [k.edge(pk(2), pk(10), 0.0)]).await;
+    txn.commit().await.expect("commit corrupt internal");
+
+    let error = merge::advance(&backend, &manifest, tree_id, pk(2), &retry())
+        .await
+        .expect_err("zero-count internal with stray child");
+    assert_eq!(error.kind(), ErrorKind::Corruption);
+    assert!(
+        edge_of(&backend, &manifest, &key, pk(2), pk(10))
+            .await
+            .is_some(),
+        "the stray child entry is not cleared"
     );
     runtime.shutdown().await.expect("shutdown");
 }

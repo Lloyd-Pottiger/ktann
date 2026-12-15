@@ -41,8 +41,8 @@ const DISCOVERY_SCAN_LIMITS: ScanLimits = ScanLimits {
 /// FoundationDB adapter's concurrency bound.
 const PARENT_PROBE_BATCH: usize = 512;
 
-/// Chunk size for `begin_merge` sibling-Header checks and raw Child Entry
-/// scans so merge start short-circuits on the first `Ready` peer in O(1).
+/// Chunk size for empty-merge witness sibling-Header checks and raw Child Entry
+/// scans so witness lookup short-circuits on the first `Ready` peer in O(1).
 const MERGE_PEER_HEADER_CHUNK: usize = 32;
 
 const MERGE_PEER_SCAN_LIMITS: ScanLimits = ScanLimits {
@@ -53,7 +53,7 @@ const MERGE_PEER_SCAN_LIMITS: ScanLimits = ScanLimits {
 /// Parses a child Partition Key from one raw `ChildEntry` key/value pair under
 /// `prefix` without decoding or allocating centroid floats, enforcing exact
 /// `ChildEntry` payload byte length fail-closed.
-fn parse_raw_child_key(
+pub(super) fn parse_raw_child_key(
     prefix: &[u8],
     dimension: usize,
     raw_key: &[u8],
@@ -307,17 +307,11 @@ pub(super) async fn resolve_and_lock_parent<T: WriteTxn>(
 /// witness peer, returning the resolved incoming edge and the witness if any
 /// exists.
 ///
-/// The incoming edge is resolved like [`resolve_parent`] (advisory hint plus
-/// `candidates` in one batched read, root-down fallback only on a miss) and
-/// only `ChildEntry(parent, source)` is update-protected, not the parent
-/// `Header`. The witness search short-circuits on the first `Ready` sibling
-/// under the owning parent before scanning the rest of the level, decoding no
-/// centroid.
-///
-/// Protecting the witness `Header` keeps one `Ready` partition at the level
-/// across concurrent merge starts: two partitions that each observe the other
-/// as their only peer cannot both commit, so no level is left with only
-/// `Merging` partitions and a tree never retires its last partition at a level.
+/// Used when an empty (`entry_count == 0`) non-root `Ready` partition retires
+/// atomically without any move targets to protect. Protecting the witness
+/// `Header` guarantees at least one `Ready` partition survives at that level
+/// across concurrent empty-partition retirements, so a tree never retires its
+/// last partition at a level.
 pub(super) async fn lock_incoming_edge_and_ready_witness<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
     tree_id: TreeId,
@@ -332,12 +326,7 @@ pub(super) async fn lock_incoming_edge_and_ready_witness<T: WriteTxn>(
     let incoming =
         resolve_parent(txn, manifest, tree_id, source, source_header, candidates).await?;
     let parent = incoming.0;
-    txn.protect(&[LogicalKey::ChildEntry {
-        index,
-        tree_id,
-        partition: parent,
-        child: source,
-    }])?;
+    txn.protect(&incoming_edge_keys(index, tree_id, parent, source))?;
 
     let mut witness = find_first_ready_peer_in_body(
         txn,
@@ -386,10 +375,10 @@ pub(crate) enum TargetUse {
     /// Merged entries or Child Entries: any `Ready` peer. Filling a childless
     /// internal peer is how its level recovers, so it qualifies.
     Merge,
-    /// A foreground write rerouted away from a `Merging` or childless
-    /// partition: a `Ready` leaf, or a `Ready` internal partition holding a
-    /// Child Entry to descend into. Admitting a childless peer would let two
-    /// childless peers reroute to each other forever.
+    /// A foreground write rerouted away from a childless internal partition:
+    /// a `Ready` internal partition holding a Child Entry to descend into.
+    /// Admitting a childless peer would let two childless peers reroute to
+    /// each other forever.
     Write,
 }
 

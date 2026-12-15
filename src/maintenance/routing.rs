@@ -43,16 +43,14 @@
 //!   never descended alone: its source still owns the unmigrated children,
 //!   so routing resolves the split family through the target's persisted
 //!   source reference.
-//! - **Merge state.** A `Merging` partition never accepts a write descent:
-//!   the route reselects a current same-level `Ready` target via bounded
-//!   `O(log N)` cached top-`K` descent with a stop-on-first-`Ready` peer
-//!   fallback — the merge drain's own target rule (ADR 0008) — and redirects a
-//!   leaf descent or re-descends an internal hop there, so no insert enters the
-//!   source and an upsert whose Record Location names the source relocates
-//!   atomically. When no `Ready` candidate exists the grouped write descent
-//!   reports it, and the operation retries under its bounded policy before
-//!   surfacing `ContentionExhausted`. Search traversal
-//!   instead visits the `Merging` source as an ordinary body (ADR 0006).
+//! - **Empty internal hop.** A non-root internal partition whose last child
+//!   left stays `Ready` with zero children until its atomic merge retires it.
+//!   The route reselects a populated same-level `Ready` internal peer via
+//!   bounded `O(log N)` cached top-`K` descent with a stop-on-first-match
+//!   fallback and re-descends there. When no populated `Ready` peer exists,
+//!   the grouped write descent reports it and retries under its bounded policy
+//!   before surfacing `ContentionExhausted`. Level-1 leaves are always `Ready`,
+//!   `ReceivingSplit`, or `DrainingSplit` and never take this path.
 //! - **Bounded depth and work.** The root Header's level bounds the descent:
 //!   every hop must descend exactly one level and a leaf is exactly level 1
 //!   (ADR 0006), so hop count is bounded by the persisted root level and a
@@ -149,10 +147,9 @@ impl Route {
 /// The vector is validated and preprocessed (metric normalization and the
 /// persisted rotation) exactly as the write path preprocesses it. This low-level
 /// entrypoint uses exact routing with a beam of one; Runtime writes may use a
-/// wider beam. A descent rerouted by a
-/// `Merging` partition fails with `ContentionExhausted` when no `Ready`
-/// same-level target exists — the single-vector shape has no retry layer,
-/// unlike the grouped write path.
+/// wider beam. A descent rerouted by an empty internal partition fails with
+/// `ContentionExhausted` when no populated `Ready` same-level peer exists —
+/// the single-vector shape has no retry layer, unlike the grouped write path.
 #[cfg(any(test, feature = "test-support"))]
 pub async fn route_leaf<T: ReadOps>(
     txn: &mut ReadLogicalTxn<'_, T>,
@@ -185,9 +182,9 @@ pub async fn route_leaf<T: ReadOps>(
 /// Route's leaf Header is update-protected,
 /// so a concurrent transition of the leaf makes the commit fail with a
 /// retryable conflict and the whole attempt reroutes from a fresh snapshot. A
-/// descent rerouted by a `Merging` partition fails with `ContentionExhausted`
-/// when no `Ready` same-level target exists — the single-vector shape has no
-/// retry layer, unlike the grouped write path.
+/// descent rerouted by an empty internal partition fails with
+/// `ContentionExhausted` when no populated `Ready` same-level peer exists —
+/// the single-vector shape has no retry layer, unlike the grouped write path.
 #[cfg(any(test, feature = "test-support"))]
 pub async fn route_leaf_for_write<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
@@ -263,9 +260,9 @@ pub(crate) enum GroupedDescent {
     /// Lazy multi-tree creation needs a `KeyPool` refill outside this
     /// foreground write transaction.
     NeedsTreeId,
-    /// A `Merging` partition blocked the descent and no `Ready` same-level
-    /// target exists; the operation retries under its bounded policy and
-    /// surfaces `ContentionExhausted` on exhaustion (ADR 0008).
+    /// An empty non-root internal partition blocked the descent and no
+    /// populated `Ready` same-level peer exists; the operation retries under
+    /// its bounded policy and surfaces `ContentionExhausted` on exhaustion.
     NoReadyMergeTarget,
 }
 
@@ -498,9 +495,9 @@ struct PendingBeamMember {
 /// Descends from `root` with the whole group, reading each visited partition
 /// once, retaining several candidate paths per vector, and returning one Route
 /// per input vector in input order. [`resolve_hop`] owns the fail-closed level
-/// and state contract. A descent blocked by a `Merging` partition with no `Ready`
-/// same-level target reports [`BeamDescent::NoReadyMergeTarget`] instead of
-/// routes.
+/// and state contract. A descent blocked by an empty non-root internal
+/// partition with no populated `Ready` same-level peer reports
+/// [`BeamDescent::NoReadyMergeTarget`] instead of routes.
 ///
 /// The grouped shape is important for imports: all vectors that currently
 /// share a partition scan its Child Entry bodies once, while each vector keeps
@@ -627,7 +624,7 @@ enum WaveResolution {
         child_level: Option<u32>,
         nearest: Option<Vec<NearestChildren>>,
     },
-    /// A `Merging` partition had no legal same-level `Ready` target.
+    /// An empty internal partition had no populated `Ready` same-level peer.
     NoReadyMergeTarget,
 }
 
@@ -661,7 +658,8 @@ const fn write_beam_width(write_beam_size: u32, level: u32) -> u32 {
 
 /// Resolves every partition in one level `wave`, batch-reading its plain
 /// `Header`s, recording terminal leaf / drain-redirect routes, handling
-/// `Merging` reroutes, and collecting internal child bodies for batched scoring.
+/// empty-internal reroutes, and collecting internal child bodies for batched
+/// scoring.
 #[expect(
     clippy::too_many_arguments,
     reason = "wave hop resolution threads snapshot reader, manifest, kernel, tree, wave state, beam config, cache, and route sink"
@@ -684,9 +682,9 @@ async fn resolve_wave_hops<R: LogicalReader>(
     let mut bodies = WaveBodies::default();
     // Read the complete current wave plain (`Snapshot`) before doing any
     // routing work. Keeping all descent authority reads unprotected avoids
-    // conflicting on unchosen beam siblings and on `DrainingSplit` / `Merging`
-    // sources before redirect; only the final chosen targets' structural
-    // `Header`s are protected later, by the membership write.
+    // conflicting on unchosen beam siblings and on `DrainingSplit` sources
+    // before redirect; only the final chosen targets' structural `Header`s
+    // are protected later, by the membership write.
     let partitions: Vec<PartitionKey> = wave.keys().copied().collect();
     let mut headers: HashMap<PartitionKey, PartitionHeader> =
         read_routing_header_batch(reader, manifest.logical_index_id(), tree_id, &partitions)
@@ -766,7 +764,9 @@ async fn resolve_wave_hops<R: LogicalReader>(
                     "child level must descend"
                 );
             }
-            Hop::MergeReroute { level } => {
+            Hop::EmptyInternalReroute { level } => {
+                debug_assert!(level > 1);
+                debug_assert_eq!(expected_level, Some(level));
                 let member_routings: Vec<&[f32]> = members
                     .iter()
                     .map(|member| routings[member.member])
@@ -789,25 +789,13 @@ async fn resolve_wave_hops<R: LogicalReader>(
                     return Ok(WaveResolution::NoReadyMergeTarget);
                 };
                 for (member, target) in members.into_iter().zip(targets) {
-                    if level == 1 {
-                        consider_write_route(
-                            routes,
-                            member.member,
-                            target.distance,
-                            Route {
-                                leaf: target.partition,
-                            },
-                        );
-                    } else {
-                        debug_assert_eq!(expected_level, Some(level));
-                        headers.entry(target.partition).or_insert(target.header);
-                        wave.entry(target.partition)
-                            .or_default()
-                            .push(PendingBeamMember {
-                                member: member.member,
-                                distance: target.distance,
-                            });
-                    }
+                    headers.entry(target.partition).or_insert(target.header);
+                    wave.entry(target.partition)
+                        .or_default()
+                        .push(PendingBeamMember {
+                            member: member.member,
+                            distance: target.distance,
+                        });
                 }
             }
         }
@@ -922,12 +910,11 @@ enum Hop {
         /// The level every child of this hop must sit at.
         next_level: u32,
     },
-    /// A `Merging` partition, or an internal hop with no Child Entry, is never
-    /// descended into for writes: each vector reselects a current same-level
-    /// merge target via bounded O(log N) descent (ADR 0008) and redirects
-    /// (leaf) or re-descends (internal) there.
-    MergeReroute {
-        /// The level the rerouted partition and its peers sit at.
+    /// A non-root internal hop with no Child Entry cannot descend: each vector
+    /// reselects a populated same-level `Ready` peer via bounded O(log N)
+    /// descent and re-descends there.
+    EmptyInternalReroute {
+        /// The internal level (`> 1`) the empty partition and its peers sit at.
         level: u32,
     },
 }
@@ -984,25 +971,16 @@ async fn resolve_hop<R: LogicalReader>(
             )
             .await?
         }
-        PartitionTransition::Merging => {
-            // A Merging partition accepts no write descent: its entries are
-            // leaving for reselected Ready targets via bounded O(log N)
-            // top-K descent (ADR 0008).
-            return Ok(Hop::MergeReroute {
-                level: header.level(),
-            });
-        }
     };
     // Internal counts are exact, so empty bodies prove the hop has no child
-    // to descend into: a non-root internal partition whose last child merged
-    // away stays `Ready` and empty until its own merge retires it. Such a hop
-    // reroutes like `Merging` to a peer holding children. The root
-    // always keeps a child, because a merge start protects a `Ready` witness.
+    // to descend into: a non-root internal partition whose last child left
+    // stays `Ready` and empty until its own atomic merge retires it. Such a
+    // hop reroutes to a populated peer. The root always keeps a child.
     if bodies.iter().all(|(_, body)| body.entry_count() == 0) {
         if partition == root {
             return Err(Error::new(ErrorKind::Corruption));
         }
-        return Ok(Hop::MergeReroute {
+        return Ok(Hop::EmptyInternalReroute {
             level: header.level(),
         });
     }
@@ -1369,9 +1347,9 @@ pub(crate) async fn select_merge_targets<R: LogicalReader>(
 /// `target_level`).
 ///
 /// Intermediate levels keep a beam of [`MERGE_INTERMEDIATE_BEAM`] children per
-/// vector and descend directly through intermediate `Merging` parents; split
-/// families are descended through their exact union. Internal bodies come from
-/// `cache` when warm. A vector's list is empty when every descent path empties.
+/// vector; split families are descended through their exact union. Internal
+/// bodies come from `cache` when warm. A vector's list is empty when every
+/// descent path empties.
 #[expect(
     clippy::too_many_arguments,
     reason = "bounded descent binds reader, manifest, kernel, tree, validated root, target level, exclusion, vectors, width, and cache/cancellation"
@@ -1426,11 +1404,7 @@ async fn descend_top_k<R: LogicalReader>(
             check_level(&header, Some(current_level))?;
             check_root_state(root, partition, header)?;
             let hop_bodies = match header.transition() {
-                // Intermediate `Merging` parents still hold valid remaining
-                // children; descend normally without recursing.
-                PartitionTransition::Ready | PartitionTransition::Merging => {
-                    vec![(partition, header)]
-                }
+                PartitionTransition::Ready => vec![(partition, header)],
                 PartitionTransition::DrainingSplit { left, right } => {
                     split_family_bodies(
                         reader,
@@ -1906,7 +1880,7 @@ mod tests {
         let tree_id = TreeId::INITIAL;
         let codec = ValueCodec::for_index(&manifest);
 
-        // 1 internal root with 64 leaves at centroids 0.0..63.0; pk(10) is Merging source.
+        // 1 internal root with 64 leaves at centroids 0.0..63.0; pk(10) is merge source.
         let mut data = BTreeMap::new();
         data.insert(
             keys::encode_key(&LogicalKey::TreeManifest {
@@ -1948,11 +1922,7 @@ mod tests {
                 keys::child_entry_key(index, tree_id, pk(1), leaf),
                 codec.encode(&PersistentValue::ChildEntry(entry)).unwrap(),
             );
-            let transition = if leaf == source {
-                PartitionTransition::Merging
-            } else {
-                PartitionTransition::Ready
-            };
+            let transition = PartitionTransition::Ready;
             for (key, value) in crate::storage::topology::header_entries(
                 index,
                 tree_id,
@@ -2035,7 +2005,14 @@ mod tests {
                 index,
                 tree_id,
                 leaf,
-                PartitionHeader::new(1, 2, 1, Some(pk(1)), PartitionTransition::Merging).unwrap(),
+                PartitionHeader::new(
+                    1,
+                    2,
+                    1,
+                    Some(pk(1)),
+                    PartitionTransition::ReceivingSplit { source: pk(999) },
+                )
+                .unwrap(),
             ) {
                 fallback_data.insert(
                     keys::encode_key(&key).unwrap(),
@@ -2073,7 +2050,14 @@ mod tests {
                 index,
                 tree_id,
                 leaf,
-                PartitionHeader::new(1, 2, 1, Some(pk(1)), PartitionTransition::Merging).unwrap(),
+                PartitionHeader::new(
+                    1,
+                    2,
+                    1,
+                    Some(pk(1)),
+                    PartitionTransition::ReceivingSplit { source: pk(999) },
+                )
+                .unwrap(),
             ) {
                 none_data.insert(
                     keys::encode_key(&key).unwrap(),

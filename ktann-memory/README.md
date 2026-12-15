@@ -64,7 +64,7 @@ the number of live snapshots are application-managed; there is no total-memory
 quota or automatic eviction. Runtime admission limits bound Runtime operations.
 
 The adapter enforces 10,000-byte keys, 100,000-byte values, and transaction
-budgets of 10,000 mutations and 1 MiB of mutated key/value bytes (including
+budgets of 10,000 mutations and 9,000,000 bytes of mutated key/value bytes (including
 repeated writes). A rejected batch stages none of its mutations. Scan pages
 respect item/byte limits, with the contract's single oversized first-item
 exception.

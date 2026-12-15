@@ -192,8 +192,6 @@ pub struct VerifyPartitionStateCounts {
     pub receiving_split: u64,
     /// Draining split source partitions.
     pub draining_split: u64,
-    /// Merging source partitions.
-    pub merging: u64,
 }
 
 /// Verified tree-shape facts observed from persistent directory and Headers.

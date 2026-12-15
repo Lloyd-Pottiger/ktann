@@ -1103,15 +1103,27 @@ async fn a_target_that_no_longer_accepts_writes_is_corruption() {
     let key = tree_key(1);
     let tid = create_committed_tree(&backend, &manifest, &key).await;
 
-    // A Merging non-root leaf is stale topology for a foreground write target.
+    // A DrainingSplit non-root leaf is stale topology for a foreground write target.
     let mut txn = write_txn(&backend, &manifest).await;
     for (entry_key, value) in crate::support::builders::header_entries(
         id(7),
         tid,
         pk(2),
-        PartitionHeader::new(1, 0, 0, Some(pk(1)), PartitionTransition::Merging).expect("header"),
+        PartitionHeader::new(
+            1,
+            0,
+            0,
+            Some(pk(1)),
+            PartitionTransition::DrainingSplit {
+                left: pk(3),
+                right: pk(4),
+            },
+        )
+        .expect("header"),
     ) {
-        txn.put(entry_key, value).await.expect("put merging header");
+        txn.put(entry_key, value)
+            .await
+            .expect("put draining header");
     }
     txn.commit().await.expect("commit header");
 
@@ -1128,7 +1140,7 @@ async fn a_target_that_no_longer_accepts_writes_is_corruption() {
         &entry(5),
     )
     .await
-    .expect_err("merging target");
+    .expect_err("draining target");
     assert_eq!(error.kind(), ErrorKind::Corruption);
     txn.rollback().await;
 

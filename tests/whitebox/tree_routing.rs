@@ -742,12 +742,12 @@ async fn a_merging_root_is_corruption() {
             .expect("create");
         txn.commit().await.expect("commit");
     }
-    // The root cannot enter Merging; only non-root partitions can merge.
-    // Inject the corrupt root Header via raw bytes because typed encode_for_key
-    // rejects illegal root transitions fail-closed; routing must reject it too.
-    let encoded = ktann::storage::values::ValueCodec::for_index(&manifest)
-        .encode(&header_with(pk(1), 1, 0, PartitionTransition::Merging))
-        .expect("encode merging root");
+    // The root cannot enter DrainingSplit or ReceivingSplit (or carry the
+    // removed Merging wire tag 3). Inject raw bytes to reach decode/routing.
+    let mut encoded = ktann::storage::values::ValueCodec::for_index(&manifest)
+        .encode(&header_with(pk(1), 1, 0, PartitionTransition::Ready))
+        .expect("encode root");
+    encoded[13] = 3;
     let tid = tree_id_of(&backend, &manifest, &key).await;
     let mut raw = backend.begin_write().await.expect("begin write");
     raw.put(
@@ -755,12 +755,12 @@ async fn a_merging_root_is_corruption() {
         Bytes::from(encoded),
     )
     .await
-    .expect("put merging root");
-    raw.commit().await.expect("commit merging root");
+    .expect("put corrupt root");
+    raw.commit().await.expect("commit corrupt root");
 
     let error = route_leaf(&mut read_txn(&backend, &manifest).await, &key, &[1.0])
         .await
-        .expect_err("a root cannot merge");
+        .expect_err("removed Merging tag fails closed");
     assert_eq!(error.kind(), ErrorKind::Corruption);
 }
 

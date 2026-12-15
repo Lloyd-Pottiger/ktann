@@ -394,16 +394,16 @@ define_label_enum! {
     pub(crate) enum FixupStepResult {
         /// The state machine found no work for the partition.
         Idle => "idle",
-        /// A durable split or merge transition began.
-        Began => "began",
         /// Both split targets became exposed and draining began.
         Exposed => "exposed",
         /// One structural drain transaction committed.
         Drained => "drained",
-        /// The durable split or merge transition completed.
+        /// The split, atomic merge, or root collapse completed.
         Completed => "completed",
-        /// A merge source (`Ready` or `Merging`) currently has no legal target.
+        /// A `Ready` merge candidate currently has no legal target.
         Stalled => "stalled",
+        /// An atomic merge deferred after concurrent epoch or target contention.
+        Contended => "contended",
         /// The advance call returned an error.
         Failed => "failed",
     }
@@ -426,9 +426,10 @@ define_label_enum! {
     pub(crate) enum FixupExecution {
         /// The partition reached a state with no work for either state machine.
         Settled => "settled",
-        /// The partition awaits a same-level `Ready` merge target: a `Merging`
-        /// source, or a `Ready` merge candidate, with no legal target.
+        /// The partition awaits a same-level `Ready` merge target.
         Stalled => "stalled",
+        /// An atomic merge backed off on concurrent churn and awaits its per-partition cooldown.
+        Contended => "contended",
         /// The step budget was consumed by successful progress and work was returned to the queue.
         Yielded => "yielded",
         /// Execution stopped early because of an error, cancellation, or backend release.

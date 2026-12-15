@@ -11,10 +11,9 @@
 //! with whole-operation retries. `training` implements the deterministic binary
 //! K-means split training (ADR 0015) whose target centroids the split state
 //! machine publishes. `drain` holds the two-phase bounded drain batch machinery
-//! both state machines share. `split` drives the bounded expose-then-drain
-//! split state machine (ADR 0014) that `routing` routes through; `merge` drives
-//! the bounded reselect-then-drain merge state machine (ADR 0008), extending
-//! the same rules to `Merging`.
+//! for splits. `split` drives the atomic leaf split and expose-then-drain split
+//! state machine (ADR 0014) that `routing` routes through; `merge` drives
+//! single-transaction atomic merges and single-child root collapses (ADR 0008).
 
 pub(crate) mod drain;
 #[cfg(feature = "test-support")]

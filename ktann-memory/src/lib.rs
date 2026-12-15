@@ -32,7 +32,7 @@ const HARD_LIMITS: HardLimits = HardLimits {
 };
 const BUDGET: AdmissionBudget = AdmissionBudget {
     max_mutations: 10_000,
-    max_mutation_bytes: 1 << 20,
+    max_mutation_bytes: 9_000_000,
     mutation_key_overhead_bytes: 0,
 };
 

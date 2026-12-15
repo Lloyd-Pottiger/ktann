@@ -17,11 +17,11 @@ use crate::storage::values::{
 use crate::storage::{LogicalRange, MutationBuilder, WriteLogicalTxn, tree_manifest};
 
 use super::discovery::{
-    incoming_edge_keys, lock_incoming_edge_and_ready_witness, resolve_and_lock_parent,
-    resolve_parent,
+    incoming_edge_keys, lock_incoming_edge_and_ready_witness, parse_raw_child_key,
+    resolve_and_lock_parent,
 };
 use super::relocation::{
-    RawLeafDrainEntry, read_ready_targets, stage_leaf_moves, stage_raw_leaf_move,
+    RawLeafDrainEntry, read_ready_targets, stage_child_moves, stage_leaf_moves, stage_raw_leaf_move,
 };
 use super::{
     Fence, corrupt, header_for_update, header_keys, leaf_counter_key, stage_child_delta,
@@ -127,7 +127,7 @@ pub enum ExposeOutcome {
     },
     /// The source is `Ready` at or below the split threshold.
     NotEligible,
-    /// The source is absent or in `ReceivingSplit`/`Merging`.
+    /// The source is absent or in `ReceivingSplit`.
     SourceAdvanced,
     /// The source's current parent cannot accept new children right now.
     ParentNotAccepting,
@@ -344,7 +344,7 @@ async fn lock_split_source<'c, T: WriteTxn>(
         PartitionTransition::DrainingSplit { left, right } => {
             return Ok(Err(ExposeOutcome::AlreadyExposed { left, right }));
         }
-        PartitionTransition::ReceivingSplit { .. } | PartitionTransition::Merging => {
+        PartitionTransition::ReceivingSplit { .. } => {
             return Ok(Err(ExposeOutcome::SourceAdvanced));
         }
     }
@@ -923,261 +923,361 @@ pub async fn finalize_split<T: WriteTxn>(
     })
 }
 
-/// The outcome of the non-atomic `Ready -> Merging` branch of [`merge_or_begin`].
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[non_exhaustive]
-pub enum MergeStart {
-    /// This transaction transitioned the source to `Merging`.
-    Started,
-    /// The source was already `Merging`; nothing was written. This is the
-    /// recovery path after an unknown commit outcome.
-    AlreadyMerging,
-    /// The source is not an eligible non-root `Ready` partition below the
-    /// merge threshold, or its Header is already gone.
+/// Pre-planned read-snapshot inputs for a 1-transaction atomic merge of one
+/// undersized non-root `Ready` partition (`Ready -> retired`).
+///
+/// The caller gathers every source entry with its snapshot-selected `Ready`
+/// target (empty for an empty source) from one read snapshot at
+/// `snapshot_epoch`. Inside the write transaction, protecting the exact source
+/// authority and verifying `cache_epoch == snapshot_epoch` proves no
+/// concurrent edit modified the partition since planning.
+#[derive(Clone, Copy)]
+pub enum AtomicMergePlan<'a> {
+    /// Level-1 leaf merge plan (`moves` aligned with all snapshot Leaf Entries).
+    Leaf {
+        /// `LeafCounter(source).cache_epoch()` observed in the planning snapshot.
+        snapshot_epoch: u64,
+        /// Every snapshot source entry with its destination `Ready` leaf.
+        moves: &'a [RawLeafDrainEntry<'a>],
+    },
+    /// Level-`> 1` internal merge plan (`moves` aligned with all snapshot Child Entries).
+    Internal {
+        /// `Header(source).cache_epoch()` observed in the planning snapshot.
+        snapshot_epoch: u64,
+        /// Every snapshot `(child, ChildEntry, target)` move to a `Ready` peer.
+        moves: &'a [(PartitionKey, ChildEntry, PartitionKey)],
+    },
+}
+
+impl AtomicMergePlan<'_> {
+    const fn snapshot_epoch(self) -> u64 {
+        match self {
+            Self::Leaf { snapshot_epoch, .. } | Self::Internal { snapshot_epoch, .. } => {
+                snapshot_epoch
+            }
+        }
+    }
+
+    const fn is_leaf(self) -> bool {
+        matches!(self, Self::Leaf { .. })
+    }
+
+    const fn len(self) -> usize {
+        match self {
+            Self::Leaf { moves, .. } => moves.len(),
+            Self::Internal { moves, .. } => moves.len(),
+        }
+    }
+
+    fn distinct_targets(self) -> Vec<PartitionKey> {
+        let mut targets: Vec<PartitionKey> = match self {
+            Self::Leaf { moves, .. } => moves.iter().map(|entry| entry.target).collect(),
+            Self::Internal { moves, .. } => moves.iter().map(|&(_, _, target)| target).collect(),
+        };
+        targets.sort_unstable();
+        targets.dedup();
+        targets
+    }
+}
+
+/// Outcome of [`atomic_merge`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum AtomicMergeOutcome {
+    /// This transaction committed a complete 1-transaction merge: every entry
+    /// (if any) relocated atomically to `Ready` targets, the parent removed
+    /// `source` with one `ChildDelta`, and `source` was retired.
+    Completed {
+        /// `(parent, before, after)` for boundary-crossing parent follow-up.
+        updated_parent: (PartitionKey, PartitionHeader, PartitionHeader),
+        /// Actionable `Ready` targets whose post-move view requires
+        /// maintenance (for example, after crossing `max_*_partition_entries`).
+        target_followups: Vec<PartitionKey>,
+    },
+    /// The source is absent, a root, non-`Ready`, or at/above its level minimum.
     NotEligible,
-    /// The source is eligible but no legal same-level `Ready` target exists,
-    /// so no state starts (ADR 0008).
+    /// The source's `cache_epoch` changed since the planning snapshot.
+    EpochChanged,
+    /// At least one planned target left `Ready` or retired; reselect targets.
+    TargetChanged,
+    /// An empty source had no legal same-level `Ready` witness peer.
     NoReadyTarget,
 }
 
-/// Pre-planned read-snapshot inputs for attempting a 1-transaction atomic leaf
-/// merge (`Ready` undersized non-root leaf -> retired in one write transaction).
+/// Atomically merges and retires an undersized non-root `Ready` partition
+/// (leaf or internal) in a single write transaction (ADR 0008).
 ///
-/// The caller gathers `moves` — every source entry with its snapshot-selected
-/// `Ready` target, empty for an empty leaf — from one read snapshot at
-/// `snapshot_epoch` (`Header(source).cache_epoch()`). Inside the write
-/// transaction, matching `cache_epoch` proves no foreground mutation modified
-/// the leaf since the snapshot.
-#[derive(Clone, Copy)]
-pub struct AtomicLeafMergePlan<'a> {
-    /// `Header(source).cache_epoch()` observed in the planning read snapshot.
-    pub snapshot_epoch: u64,
-    /// Every snapshot source entry with its destination `Ready` leaf.
-    pub moves: &'a [RawLeafDrainEntry<'a>],
-}
-
-/// Outcome of [`merge_or_begin`]: either a complete 1-transaction leaf merge
-/// or the outcome of the `Ready -> Merging` start path.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum MergeOrBegin {
-    /// This transaction committed a complete 1-transaction leaf merge: every
-    /// entry (if any) relocated atomically to `Ready` targets, the parent
-    /// removed `source` with one `ChildDelta`, and `source` was retired.
-    /// Produced only when the caller supplied an [`AtomicLeafMergePlan`].
-    CompletedAtomic {
-        /// `(parent, before, after)` for boundary-crossing parent follow-up.
-        updated_parent: (PartitionKey, PartitionHeader, PartitionHeader),
-        /// Actionable `Ready` targets whose post-move Header requires
-        /// maintenance (for example, after crossing `max_leaf_partition_entries`).
-        target_followups: Vec<PartitionKey>,
-    },
-    /// The atomic merge did not apply; the `begin_merge` path's outcome.
-    Begin(MergeStart),
-}
-
-/// Starts one merge of `source` in a single write transaction: a complete
-/// 1-transaction leaf merge when `atomic_plan` still applies, otherwise the
-/// durable `Ready -> Merging` transition (ADR 0008).
+/// Protects the source's exact view (`Header` + `LeafCounter` for leaves;
+/// `Header` for internals) and verifies `cache_epoch == plan.snapshot_epoch()`.
+/// Non-empty sources protect every target's structural `Header` (requiring all
+/// to remain `Ready` at the source's level), move every entry atomically,
+/// remove the incoming `ChildEntry` from the locked parent with one
+/// `ChildDelta`, and range-clear the retired source prefix. Empty sources
+/// probe their entry range fail-closed and protect one same-level `Ready`
+/// witness peer so concurrent empty-partition retirements never leave a level
+/// without a `Ready` partition.
 ///
-/// The atomic path runs only for a non-root level-1 `Ready` leaf whose
-/// `cache_epoch` still equals `atomic_plan.snapshot_epoch`. If the source
-/// changed concurrently, any chosen target or witness left `Ready`, or the
-/// staged mutation set exceeds the transaction admission budget, the exact
-/// same transaction falls back to `begin_merge` (`Ready -> Merging`, or
-/// `NoReadyTarget` if no legal `Ready` peer remains).
-///
-/// `parent_candidates` are advisory parents probed together with the source's
+/// `parent_candidates` are advisory parents probed together with `source`'s
 /// `parent_hint`, as for [`split_or_expose`].
-pub async fn merge_or_begin<T: WriteTxn>(
+pub async fn atomic_merge<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
     tree_id: TreeId,
     source: PartitionKey,
-    atomic_plan: Option<&AtomicLeafMergePlan<'_>>,
+    plan: AtomicMergePlan<'_>,
     parent_candidates: &[PartitionKey],
-) -> Result<MergeOrBegin> {
+) -> Result<AtomicMergeOutcome> {
     let manifest = txn.require_manifest()?;
     let index = manifest.logical_index_id();
-    // The structure fence serializes transitions; `Ready -> Merging` then
-    // redirects later inserts and the drain moves every counted entry.
-    let Some(header) = header_for_update(txn, index, tree_id, source, Fence::Structure).await?
-    else {
-        return Ok(MergeOrBegin::Begin(MergeStart::NotEligible));
+    let Some(header) = header_for_update(txn, index, tree_id, source, Fence::Exact).await? else {
+        return Ok(AtomicMergeOutcome::NotEligible);
     };
-
-    match header.transition() {
-        PartitionTransition::Merging => {
-            return Ok(MergeOrBegin::Begin(MergeStart::AlreadyMerging));
-        }
-        PartitionTransition::Ready => {}
-        _ => return Ok(MergeOrBegin::Begin(MergeStart::NotEligible)),
-    }
-    if header.is_root() {
-        return Ok(MergeOrBegin::Begin(MergeStart::NotEligible));
-    }
-    if header.entry_count() >= manifest.config().min_partition_entries(header.level()) {
-        return Ok(MergeOrBegin::Begin(MergeStart::NotEligible));
-    }
-
-    if let Some(plan) = atomic_plan
-        && header.level() == 1
-        && header.cache_epoch() == plan.snapshot_epoch
-        && let Some(completed) = try_atomic_leaf_merge(
-            txn,
-            manifest,
-            tree_id,
-            source,
-            header,
-            plan,
-            parent_candidates,
-        )
-        .await?
+    if header.transition() != PartitionTransition::Ready
+        || header.is_root()
+        || header.entry_count() >= manifest.config().min_partition_entries(header.level())
     {
-        return Ok(completed);
+        return Ok(AtomicMergeOutcome::NotEligible);
     }
-
-    apply_begin_merge_locked(txn, manifest, tree_id, source, header, parent_candidates)
-        .await
-        .map(MergeOrBegin::Begin)
-}
-
-/// Attempts the 1-transaction atomic leaf merge for an already-locked `Ready`
-/// level-1 source whose `cache_epoch` matches `plan.snapshot_epoch`.
-///
-/// A non-empty source moves every entry verbatim to its planned `Ready`
-/// target. An empty source instead update-protects one same-level `Ready`
-/// witness peer, so concurrent empty-leaf merges cannot remove a tree's last
-/// leaf. Both remove the incoming `ChildEntry` with one parent `ChildDelta`
-/// and retire the source. Returns `Ok(None)` to fall back to `begin_merge` in
-/// the same transaction when a target or witness left `Ready` or the staged
-/// mutation set exceeds the transaction admission budget.
-///
-/// Staging reads targets and the incoming edge plain and protects them only
-/// once the merge is admitted, so a fallback `begin_merge` commits
-/// with its own conflict set (source structure, incoming edge, and witness)
-/// rather than every key the abandoned atomic merge depended on. The witness
-/// lookup is shared with that fallback, so its protections are not wasted.
-async fn try_atomic_leaf_merge<T: WriteTxn>(
-    txn: &mut WriteLogicalTxn<'_, T>,
-    manifest: &IndexManifest,
-    tree_id: TreeId,
-    source: PartitionKey,
-    source_header: PartitionHeader,
-    plan: &AtomicLeafMergePlan<'_>,
-    parent_candidates: &[PartitionKey],
-) -> Result<Option<MergeOrBegin>> {
-    if plan.moves.len() as u64 != u64::from(source_header.entry_count()) {
+    let is_leaf = header.level() == 1;
+    if is_leaf != plan.is_leaf() {
         return Err(corrupt());
     }
-    let index = manifest.logical_index_id();
-    let mut targets: Vec<PartitionKey> = plan.moves.iter().map(|entry| entry.target).collect();
-    targets.sort_unstable();
-    targets.dedup();
+    if header.cache_epoch() != plan.snapshot_epoch() {
+        return Ok(AtomicMergeOutcome::EpochChanged);
+    }
+    if plan.len() as u64 != u64::from(header.entry_count()) {
+        return Err(corrupt());
+    }
 
-    // Coalesce the advisory incoming edge and target views into one snapshot
-    // round trip; the checked paths below protect what they depend on.
-    let mut warm_keys = Vec::with_capacity(2 + 3 * targets.len());
-    if let Some(hint) = source_header.parent_hint() {
-        warm_keys.push(LogicalKey::Header {
-            index,
-            tree_id,
-            partition: hint,
-        });
-        warm_keys.push(LogicalKey::ChildEntry {
-            index,
-            tree_id,
-            partition: hint,
-            child: source,
-        });
+    let mut targets = plan.distinct_targets();
+    let mut warm_keys = Vec::with_capacity(2 + (2 + usize::from(is_leaf)) * targets.len());
+    if let Some(hint) = header.parent_hint() {
+        warm_keys.extend(incoming_edge_keys(index, tree_id, hint, source));
     }
     for &partition in &targets {
-        warm_keys.extend(header_keys(index, tree_id, partition));
-        warm_keys.push(LogicalKey::LeafCenter {
-            index,
-            tree_id,
-            partition,
-        });
+        if is_leaf {
+            warm_keys.extend(header_keys(index, tree_id, partition));
+            warm_keys.push(LogicalKey::LeafCenter {
+                index,
+                tree_id,
+                partition,
+            });
+        } else {
+            warm_keys.push(LogicalKey::Header {
+                index,
+                tree_id,
+                partition,
+            });
+        }
     }
+
     let mut located = None;
     if targets.is_empty() {
         // An empty source retires on its zero count alone: probe for a live
-        // entry in the same round trip (see `warm_and_probe_entries`).
-        if warm_and_probe_entries(txn, manifest, tree_id, source, &warm_keys).await? {
+        // entry in the same round trip and fail closed if count drifted.
+        if warm_and_probe_entries(txn, manifest, tree_id, source, is_leaf, &warm_keys).await? {
             return Err(corrupt());
         }
-        // It resolves its incoming edge while locking the witness; staging
-        // reuses that edge instead of repeating discovery.
-        let (incoming, Some(witness)) = lock_incoming_edge_and_ready_witness(
-            txn,
-            tree_id,
-            source,
-            source_header,
-            parent_candidates,
-        )
-        .await?
+        let (incoming, Some(witness)) =
+            lock_incoming_edge_and_ready_witness(txn, tree_id, source, header, parent_candidates)
+                .await?
         else {
-            return Ok(Some(MergeOrBegin::Begin(MergeStart::NoReadyTarget)));
+            return Ok(AtomicMergeOutcome::NoReadyTarget);
         };
         located = Some(incoming);
         targets.push(witness);
-    } else {
+    } else if !warm_keys.is_empty() {
         txn.batch_get_raw_plain(warm_keys).await?;
     }
+
     let Some(ready_targets) =
-        read_ready_targets(txn, manifest, tree_id, source, source_header, &targets).await?
+        read_ready_targets(txn, manifest, tree_id, source, header, &targets).await?
     else {
-        return Ok(None);
+        return Ok(AtomicMergeOutcome::TargetChanged);
+    };
+    let target_fence: Vec<LogicalKey> = ready_targets.header_keys(index, tree_id).collect();
+    txn.protect(&target_fence)?;
+
+    let incoming = match located {
+        Some(incoming) => incoming,
+        None => resolve_and_lock_parent(txn, tree_id, source, header, parent_candidates).await?,
     };
 
-    // The atomic merge moves exactly the snapshot entries, so it fences the
-    // source's counter: any concurrent membership change aborts it.
-    let mut fence = vec![leaf_counter_key(index, tree_id, source)];
-    fence.extend(ready_targets.header_keys(index, tree_id));
-    let staged = async {
-        let mut mutations = txn.mutations();
-        let target_followups = stage_leaf_moves(
-            txn,
-            &mut mutations,
-            tree_id,
-            &ready_targets,
-            plan.moves,
-            false,
+    let mut mutations = txn.mutations();
+    let target_followups = match plan {
+        AtomicMergePlan::Leaf { moves, .. } => {
+            stage_leaf_moves(txn, &mut mutations, tree_id, &ready_targets, moves, false).await?
+        }
+        AtomicMergePlan::Internal { moves, .. } => {
+            let (_, _, followups) = stage_child_moves(
+                &mut mutations,
+                manifest,
+                tree_id,
+                &ready_targets,
+                moves,
+                false,
+            )?;
+            followups
+        }
+    };
+    let updated_parent =
+        stage_remove_incoming_edge(&mut mutations, manifest, tree_id, source, incoming)?;
+    let clear_range = stage_source_retirement(&mut mutations, manifest, tree_id, source, header)?;
+    if !txn.can_apply_with_clear(&mutations, Some(&clear_range)) {
+        return Err(Error::new(ErrorKind::LimitExceeded));
+    }
+    txn.apply_final(mutations).await?;
+    txn.clear_range(&clear_range).await?;
+    Ok(AtomicMergeOutcome::Completed {
+        updated_parent,
+        target_followups,
+    })
+}
+
+/// Outcome of [`collapse_root`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum CollapseRootOutcome {
+    /// The single-child internal root was retired and its sole `Ready` child
+    /// promoted to `TreeManifest.root`.
+    Collapsed {
+        /// The promoted child Partition Key, now the tree's authoritative root.
+        new_root: PartitionKey,
+        /// The promoted root's committed Header (`parent_hint == None`).
+        new_root_header: PartitionHeader,
+        /// The tree's canonical Tree Key, for updating `RootHintCache`.
+        tree_key: TreeKey,
+    },
+    /// The partition is absent, not a root, at level 1, non-`Ready`, or does
+    /// not hold strictly one child.
+    NotEligible,
+}
+
+/// Atomically collapses an internal (`level > 1`) `Ready` root holding a
+/// single child `C`: promotes `C` to `TreeManifest.root` with
+/// `parent_hint = None` (preserving `C`'s immutable level and contents),
+/// updates `MaintenanceHint(C)` against `C`'s exact root eligibility, and
+/// retires the old root prefix via transactional `clear_range`.
+pub async fn collapse_root<T: WriteTxn>(
+    txn: &mut WriteLogicalTxn<'_, T>,
+    tree_id: TreeId,
+    root: PartitionKey,
+) -> Result<CollapseRootOutcome> {
+    let manifest = txn.require_manifest()?;
+    let index = manifest.logical_index_id();
+    let zero_tree_key = manifest.is_zero_tree_key();
+
+    // Coalesce root Header with TreeManifest (zero-Tree-Key) or TreeReverse
+    // (keyed) into RTT 1.
+    let third_key = if zero_tree_key {
+        LogicalKey::TreeManifest {
+            index,
+            tree_key: TreeKey::encode(&[], &[])?,
+        }
+    } else {
+        LogicalKey::TreeReverse { index, tree_id }
+    };
+    let _ = txn
+        .batch_get_raw_plain(vec![
+            LogicalKey::Header {
+                index,
+                tree_id,
+                partition: root,
+            },
+            third_key,
+        ])
+        .await?;
+
+    let Some(header) = header_for_update(txn, index, tree_id, root, Fence::Exact).await? else {
+        return Ok(CollapseRootOutcome::NotEligible);
+    };
+    if !header.is_root()
+        || header.level() <= 1
+        || header.transition() != PartitionTransition::Ready
+        || header.entry_count() != 1
+    {
+        return Ok(CollapseRootOutcome::NotEligible);
+    }
+
+    let tree_key = if zero_tree_key {
+        if tree_id != TreeId::INITIAL {
+            return Err(corrupt());
+        }
+        TreeKey::encode(&[], &[])?
+    } else {
+        tree_manifest::read_tree_key_by_id(txn, index, tree_id).await?
+    };
+    let tree_manifest = expect_tree_manifest(
+        txn.get_for_update(LogicalKey::TreeManifest {
+            index,
+            tree_key: tree_key.clone(),
+        })
+        .await?,
+    )?
+    .ok_or_else(corrupt)?;
+    if tree_manifest.tree_id() != tree_id || tree_manifest.root() != root {
+        return Err(corrupt());
+    }
+
+    let child_range = LogicalRange::child_entries(manifest, tree_id, root)?;
+    let mut pages = txn
+        .batch_scan_raw_validated(
+            &[(&child_range, None)],
+            ScanLimits {
+                item_limit: 2,
+                byte_limit: 256 * 1024,
+            },
         )
         .await?;
-        let incoming = match located {
-            Some(incoming) => incoming,
-            None => {
-                resolve_parent(
-                    txn,
-                    manifest,
-                    tree_id,
-                    source,
-                    source_header,
-                    parent_candidates,
-                )
-                .await?
-            }
-        };
-        fence.extend(incoming_edge_keys(index, tree_id, incoming.0, source));
-        let updated_parent =
-            stage_remove_incoming_edge(&mut mutations, manifest, tree_id, source, incoming)?;
-        let clear = Some(stage_source_retirement(
-            &mut mutations,
-            manifest,
-            tree_id,
-            source,
-            source_header,
-        )?);
-        Ok((
-            mutations,
-            clear,
-            MergeOrBegin::CompletedAtomic {
-                updated_parent,
-                target_followups,
-            },
-        ))
+    let Some((items, _)) = pages.pop() else {
+        return Err(Error::new(ErrorKind::Backend));
+    };
+    if items.len() != 1 {
+        return Err(corrupt());
     }
-    .await;
-    apply_if_admitted(txn, staged, &fence).await
+    let (raw_child_key, raw_child_val) = &items[0];
+    let child = parse_raw_child_key(
+        child_range.prefix(),
+        manifest.config().dimension(),
+        raw_child_key,
+        raw_child_val,
+    )?;
+
+    // Protecting the child's exact view serializes with concurrent writes to
+    // `child` (which already fence `Header(child)`) and proves exact root
+    // actionability so `MaintenanceHint(child)` updates accurately in place.
+    let child_header = header_for_update(txn, index, tree_id, child, Fence::Exact)
+        .await?
+        .ok_or_else(corrupt)?;
+    if child_header.is_root()
+        || child_header.level().checked_add(1) != Some(header.level())
+        || child_header.transition() != PartitionTransition::Ready
+        || (child_header.level() > 1 && child_header.entry_count() == 0)
+    {
+        return Err(corrupt());
+    }
+
+    let new_root_header = child_header
+        .with_parent_hint_and_transition(None, PartitionTransition::Ready)
+        .map_err(|_| corrupt())?;
+
+    let mut mutations = txn.mutations();
+    stage_header(&mut mutations, index, tree_id, child, new_root_header)?;
+    mutations.put(
+        LogicalKey::TreeManifest {
+            index,
+            tree_key: tree_key.clone(),
+        },
+        PersistentValue::TreeManifest(TreeManifest::new(tree_id, child)),
+    )?;
+    if maintenance_hints::is_actionable(manifest.config(), new_root_header) {
+        maintenance_hints::stage_put(&mut mutations, index, tree_id, child)?;
+    } else {
+        maintenance_hints::stage_delete(&mut mutations, index, tree_id, child)?;
+    }
+    apply_remove_source_prefix(txn, mutations, manifest, tree_id, root, header).await?;
+    Ok(CollapseRootOutcome::Collapsed {
+        new_root: child,
+        new_root_header,
+        tree_key,
+    })
 }
 
 /// Applies one staged atomic transition when it fits the transaction's
@@ -1204,134 +1304,9 @@ async fn apply_if_admitted<T: WriteTxn, O>(
     }
 }
 
-/// Applies the durable `Ready -> Merging` transition for an already-locked and
-/// eligibility-checked non-root `source`, update-protecting its incoming edge
-/// and one `Ready` witness peer.
-async fn apply_begin_merge_locked<T: WriteTxn>(
-    txn: &mut WriteLogicalTxn<'_, T>,
-    manifest: &IndexManifest,
-    tree_id: TreeId,
-    source: PartitionKey,
-    header: PartitionHeader,
-    parent_candidates: &[PartitionKey],
-) -> Result<MergeStart> {
-    let ((parent, _, _), Some(_)) =
-        lock_incoming_edge_and_ready_witness(txn, tree_id, source, header, parent_candidates)
-            .await?
-    else {
-        return Ok(MergeStart::NoReadyTarget);
-    };
-
-    let index = manifest.logical_index_id();
-    // Refresh the advisory hint while rewriting the source anyway, so
-    // completion resolves the parent in O(1).
-    let updated_header = header
-        .with_parent_hint_and_transition(Some(parent), PartitionTransition::Merging)
-        .map_err(|_| corrupt())?;
-    let mut mutations = txn.mutations();
-    stage_header(&mut mutations, index, tree_id, source, updated_header)?;
-    maintenance_hints::stage_transition(
-        &mut mutations,
-        manifest.config(),
-        index,
-        tree_id,
-        source,
-        header,
-        updated_header,
-    )?;
-    txn.apply_final(mutations).await?;
-    Ok(MergeStart::Started)
-}
-
-/// Starts the merge of one eligible `Ready` partition by marking it
-/// `Merging`.
-///
-/// The update-protected source Header read revalidates eligibility:
-/// the source must be `Ready`, non-root, and below the configured minimum
-/// entry count; an intermediate-state partition cannot start another
-/// structural change, and roots never merge or collapse. The same transaction
-/// locks the source's unique incoming Child Entry — resolved via the advisory
-/// `parent_hint` with bounded root-down fallback and update-protected
-/// (ADR 0007) — so a concurrent edge move aborts the commit instead of starting
-/// a merge against a stale parent observation. Before the transition it
-/// update-protects one same-level `Ready` witness peer; when none exists no
-/// state starts. Merging persists no target, so a witness may later leave
-/// `Ready` and stall the drain, but a concurrent merge start cannot make it
-/// `Merging` too: a level always keeps a `Ready` partition, and a tree never
-/// retires its last partition at a level.
-///
-/// Observing `Merging` reports [`MergeStart::AlreadyMerging`], so re-driving
-/// after an unknown commit outcome never restarts anything. A source with no
-/// Header — a completed merge removed it, or it never existed — reports
-/// [`MergeStart::NotEligible`].
-#[cfg(any(test, feature = "test-support"))]
-pub async fn begin_merge<T: WriteTxn>(
-    txn: &mut WriteLogicalTxn<'_, T>,
-    tree_id: TreeId,
-    source: PartitionKey,
-) -> Result<MergeStart> {
-    match merge_or_begin(txn, tree_id, source, None, &[]).await? {
-        MergeOrBegin::Begin(start) => Ok(start),
-        MergeOrBegin::CompletedAtomic { .. } => Err(corrupt()),
-    }
-}
-
-/// Outcome of [`finalize_merge`], retaining the updated parent Header for
-/// follow-up admission.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum FinalizeMergeOutcome {
-    /// This transaction removed the source and updated `updated_parent`.
-    Finalized {
-        updated_parent: (PartitionKey, PartitionHeader),
-    },
-    /// A prior committed finalize already removed the source's Header.
-    AlreadyCompleted,
-    /// The source is `Merging` but its exact entry count is not zero.
-    NotDrained,
-    /// The source is no longer `Merging`.
-    NotMerging,
-}
-
-/// Completes one fully drained merge in a single final transaction, returning
-/// the updated parent Header for follow-up maintenance admission.
-///
-/// The exact update-protected source Header count is the sole proof of
-/// emptiness; no entry rescan is performed. The transaction revalidates the
-/// `Merging` state, removes the source's unique incoming Child Entry with the
-/// parent's exact count, and transactionally range-clears the source prefix.
-/// Merging persists no targets, so no target state changes and no tombstone
-/// remains (ADR 0008). Roots never merge, so a `Merging` root is Corruption.
-pub async fn finalize_merge<T: WriteTxn>(
-    txn: &mut WriteLogicalTxn<'_, T>,
-    tree_id: TreeId,
-    source: PartitionKey,
-) -> Result<FinalizeMergeOutcome> {
-    let manifest = txn.require_manifest()?;
-    let Some(header) = drained_source_for_update(txn, manifest, tree_id, source).await? else {
-        return Ok(FinalizeMergeOutcome::AlreadyCompleted);
-    };
-    if !matches!(header.transition(), PartitionTransition::Merging) {
-        return Ok(FinalizeMergeOutcome::NotMerging);
-    }
-    if header.is_root() {
-        return Err(corrupt());
-    }
-    if header.entry_count() != 0 {
-        return Ok(FinalizeMergeOutcome::NotDrained);
-    }
-    let mut mutations = txn.mutations();
-    let incoming = resolve_and_lock_parent(txn, tree_id, source, header, &[]).await?;
-    let (parent, _, parent_after) =
-        stage_remove_incoming_edge(&mut mutations, manifest, tree_id, source, incoming)?;
-    apply_remove_source_prefix(txn, mutations, manifest, tree_id, source, header).await?;
-    Ok(FinalizeMergeOutcome::Finalized {
-        updated_parent: (parent, parent_after),
-    })
-}
-
 /// Reads a completing source's view with its exact count protected
 /// ([`Fence::Exact`]), probing its Leaf Entry range in the same round trip
-/// (see [`warm_and_probe_entries`]).
+/// (and probing its Child Entry range when an internal source reads count zero).
 async fn drained_source_for_update<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
     manifest: &IndexManifest,
@@ -1339,41 +1314,52 @@ async fn drained_source_for_update<T: WriteTxn>(
     source: PartitionKey,
 ) -> Result<Option<PartitionHeader>> {
     let index = manifest.logical_index_id();
-    let entry_present = warm_and_probe_entries(
+    let leaf_entry_present = warm_and_probe_entries(
         txn,
         manifest,
         tree_id,
         source,
+        true,
         &header_keys(index, tree_id, source),
     )
     .await?;
     let header = header_for_update(txn, index, tree_id, source, Fence::Exact).await?;
-    if entry_present && header.is_some_and(|header| header.entry_count() == 0) {
-        return Err(corrupt());
+    if let Some(header) = header
+        && header.entry_count() == 0
+    {
+        let entry_present = if header.level() == 1 {
+            leaf_entry_present
+        } else {
+            warm_and_probe_entries(txn, manifest, tree_id, source, false, &[]).await?
+        };
+        if entry_present {
+            return Err(corrupt());
+        }
     }
     Ok(header)
 }
 
-/// Warms `keys` (unprotected) and scans one item of `source`'s Leaf Entry
-/// range in one round trip, returning whether an entry is present.
+/// Warms `keys` (unprotected) and scans one item of `source`'s entry range
+/// (`leaf_entries` when `is_leaf`, otherwise `child_entries`) in one round
+/// trip, returning whether an entry is present.
 ///
 /// Retiring a source range-clears its prefix on an exact zero count alone, so
-/// every retirement at count zero — completion and the empty-source atomic
+/// every retirement at count zero — split completion and empty-source atomic
 /// merge — first probes for a live entry and fails closed with
-/// [`ErrorKind::Corruption`] instead of clearing it. Such a count can only
-/// come from pre-existing corruption: a foreground removal follows the Record
-/// Location without reading the source entry (ADR 0019). The probe needs no
-/// protection: the caller's protected source `LeafCounter` (an exact fence or
-/// the atomic merge's counter fence) aborts on any concurrent membership
-/// change.
+/// [`ErrorKind::Corruption`] instead of clearing it.
 async fn warm_and_probe_entries<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
     manifest: &IndexManifest,
     tree_id: TreeId,
     source: PartitionKey,
+    is_leaf: bool,
     keys: &[LogicalKey],
 ) -> Result<bool> {
-    let entries = LogicalRange::leaf_entries(manifest, tree_id, source)?;
+    let entries = if is_leaf {
+        LogicalRange::leaf_entries(manifest, tree_id, source)?
+    } else {
+        LogicalRange::child_entries(manifest, tree_id, source)?
+    };
     let pages = txn
         .warm_and_scan_raw(
             keys,
@@ -1456,8 +1442,6 @@ fn stage_source_retirement(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
-
     use bytes::Bytes;
 
     use crate::api::{DataType, ErrorKind, FieldSchema, IndexConfig, Metric, TreeId, Value};
@@ -1474,8 +1458,9 @@ mod tests {
     };
 
     use super::{
-        AtomicLeafMergePlan, AtomicLeafSplitPlan, ExposeOutcome, MergeOrBegin, MergeStart,
-        RawLeafDrainEntry, ReservedSplitKeys, SplitStart, merge_or_begin, split_or_expose,
+        AtomicLeafSplitPlan, AtomicMergeOutcome, AtomicMergePlan, CollapseRootOutcome,
+        ExposeOutcome, RawLeafDrainEntry, ReservedSplitKeys, SplitStart, atomic_merge,
+        collapse_root, split_or_expose,
     };
 
     fn merge_moves(
@@ -2064,20 +2049,21 @@ mod tests {
                 PartitionTransition::Ready,
             );
             let targets = [pk(3), pk(3)];
-            let plan = AtomicLeafMergePlan {
+            let moves = merge_moves(&entries, &targets);
+            let plan = AtomicMergePlan::Leaf {
                 snapshot_epoch: 7,
-                moves: &merge_moves(&entries, &targets),
+                moves: &moves,
             };
             let mut txn = WriteLogicalTxn::for_index(raw, &manifest, limits, budget);
-            let outcome = merge_or_begin(&mut txn, tree_id, pk(2), Some(&plan), &[])
+            let outcome = atomic_merge(&mut txn, tree_id, pk(2), plan, &[])
                 .await
                 .unwrap();
-            let MergeOrBegin::CompletedAtomic {
+            let AtomicMergeOutcome::Completed {
                 updated_parent: (parent, before, after_parent),
                 target_followups,
             } = outcome
             else {
-                panic!("expected CompletedAtomic, got {outcome:?}");
+                panic!("expected Completed, got {outcome:?}");
             };
             assert_eq!(parent, pk(1));
             assert_eq!(before, parent_before);
@@ -2175,21 +2161,20 @@ mod tests {
                 3,
                 PartitionTransition::Ready,
             );
-            let empty_plan = AtomicLeafMergePlan {
+            let empty_plan = AtomicMergePlan::Leaf {
                 snapshot_epoch: 9,
                 moves: &[],
             };
             let mut txn_empty = WriteLogicalTxn::for_index(raw_empty, &manifest, limits, budget);
-            let outcome_empty =
-                merge_or_begin(&mut txn_empty, tree_id, pk(2), Some(&empty_plan), &[])
-                    .await
-                    .unwrap();
-            let MergeOrBegin::CompletedAtomic {
+            let outcome_empty = atomic_merge(&mut txn_empty, tree_id, pk(2), empty_plan, &[])
+                .await
+                .unwrap();
+            let AtomicMergeOutcome::Completed {
                 updated_parent: (parent, _, after_parent),
                 target_followups,
             } = outcome_empty
             else {
-                panic!("expected empty CompletedAtomic, got {outcome_empty:?}");
+                panic!("expected empty Completed, got {outcome_empty:?}");
             };
             assert_eq!(parent, pk(1));
             assert_eq!(after_parent.entry_count(), 1);
@@ -2207,7 +2192,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn atomic_leaf_merge_falls_back_to_begin_merge_on_epoch_target_or_budget_mismatch() {
+    async fn atomic_merge_reports_epoch_target_no_ready_and_budget_outcomes() {
         let config = IndexConfig::new(2, Metric::L2)
             .unwrap()
             .with_leaf_partition_entries(3, 6)
@@ -2235,8 +2220,13 @@ mod tests {
         );
         let entries = [(Bytes::from_static(b"r0"), raw_entry)];
         let targets = [pk(3)];
+        let moves = merge_moves(&entries, &targets);
+        let plan = AtomicMergePlan::Leaf {
+            snapshot_epoch: 7,
+            moves: &moves,
+        };
 
-        // 1. Stale cache_epoch -> same-txn fallback to begin_merge (Started).
+        // 1. Stale cache_epoch -> EpochChanged.
         let (raw, _, _) = seed_two_leaf_merge_fixture(
             &manifest,
             &tree_key,
@@ -2246,19 +2236,15 @@ mod tests {
             3,
             PartitionTransition::Ready,
         );
-        let plan = AtomicLeafMergePlan {
-            snapshot_epoch: 7,
-            moves: &merge_moves(&entries, &targets),
-        };
         let mut txn = WriteLogicalTxn::for_index(raw, &manifest, limits, budget);
         assert_eq!(
-            merge_or_begin(&mut txn, tree_id, pk(2), Some(&plan), &[])
+            atomic_merge(&mut txn, tree_id, pk(2), plan, &[])
                 .await
                 .unwrap(),
-            MergeOrBegin::Begin(MergeStart::Started)
+            AtomicMergeOutcome::EpochChanged
         );
 
-        // 2. Target left Ready (DrainingSplit) with no other Ready peer -> NoReadyTarget.
+        // 2. Planned target left Ready (DrainingSplit) -> TargetChanged.
         let (raw, _, _) = seed_two_leaf_merge_fixture(
             &manifest,
             &tree_key,
@@ -2273,16 +2259,38 @@ mod tests {
         );
         let mut txn = WriteLogicalTxn::for_index(raw, &manifest, limits, budget);
         assert_eq!(
-            merge_or_begin(&mut txn, tree_id, pk(2), Some(&plan), &[])
+            atomic_merge(&mut txn, tree_id, pk(2), plan, &[])
                 .await
                 .unwrap(),
-            MergeOrBegin::Begin(MergeStart::NoReadyTarget)
+            AtomicMergeOutcome::TargetChanged
         );
 
-        // 3. Tight AdmissionBudget (allows begin_merge's 1-2 mutations, not full relocation)
-        // -> same-txn fallback to begin_merge (Started), protecting only what
-        // the merge start depends on: no target, parent, or counter fence of
-        // the abandoned atomic merge leaks into it.
+        // 3. Empty leaf with no Ready peer -> NoReadyTarget.
+        let (raw, _, _) = seed_two_leaf_merge_fixture(
+            &manifest,
+            &tree_key,
+            tree_id,
+            &[],
+            7,
+            3,
+            PartitionTransition::DrainingSplit {
+                left: pk(4),
+                right: pk(5),
+            },
+        );
+        let empty_plan = AtomicMergePlan::Leaf {
+            snapshot_epoch: 7,
+            moves: &[],
+        };
+        let mut txn = WriteLogicalTxn::for_index(raw, &manifest, limits, budget);
+        assert_eq!(
+            atomic_merge(&mut txn, tree_id, pk(2), empty_plan, &[])
+                .await
+                .unwrap(),
+            AtomicMergeOutcome::NoReadyTarget
+        );
+
+        // 4. Tight AdmissionBudget -> fails closed with LimitExceeded.
         let tight_budget = AdmissionBudget {
             max_mutations: 2,
             max_mutation_bytes: 32_768,
@@ -2299,31 +2307,161 @@ mod tests {
         );
         let mut txn = WriteLogicalTxn::for_index(raw, &manifest, limits, tight_budget);
         assert_eq!(
-            merge_or_begin(&mut txn, tree_id, pk(2), Some(&plan), &[])
+            atomic_merge(&mut txn, tree_id, pk(2), plan, &[])
                 .await
-                .unwrap(),
-            MergeOrBegin::Begin(MergeStart::Started)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::LimitExceeded
         );
-        let encode = |key: LogicalKey| Bytes::from(keys::encode_key(&key).unwrap());
-        let header = |partition| {
-            encode(LogicalKey::Header {
-                index: id(1),
-                tree_id,
-                partition,
-            })
+    }
+
+    #[tokio::test]
+    async fn atomic_internal_merge_and_collapse_root_commit_atomically() {
+        use crate::storage::values::{StoredHeader, TreeManifest};
+
+        let config = IndexConfig::new(2, Metric::L2)
+            .unwrap()
+            .with_leaf_partition_entries(2, 4)
+            .unwrap()
+            .with_internal_partition_entries(2, 4)
+            .unwrap();
+        let manifest = IndexManifest::new(IndexLifecycle::Active, id(1), config, [9; 32]).unwrap();
+        let codec = ValueCodec::for_index(&manifest);
+        let (tree_key, tree_id) = (empty_tree_key(), TreeId::INITIAL);
+        let limits = HardLimits {
+            max_key_bytes: 1_024,
+            max_value_bytes: 4_096,
         };
-        let protected: BTreeSet<Bytes> = txn.into_raw().protected.into_iter().collect();
-        let source_edge = encode(LogicalKey::ChildEntry {
-            index: id(1),
-            tree_id,
-            partition: pk(1),
-            child: pk(2),
-        });
-        // Source structure, incoming edge, and the Ready witness (here the
-        // planned target, PK 3).
-        assert_eq!(
-            protected,
-            BTreeSet::from([header(pk(2)), source_edge, header(pk(3))])
+        let budget = AdmissionBudget {
+            max_mutations: 64,
+            max_mutation_bytes: 32_768,
+            mutation_key_overhead_bytes: 0,
+        };
+        let put = |raw: &mut RecordingWriteTxn, key: LogicalKey, value: PersistentValue| {
+            raw.insert(
+                Bytes::from(keys::encode_key(&key).unwrap()),
+                Bytes::from(codec.encode_for_key(&key, &value).unwrap()),
+            );
+        };
+        let header = |lvl, cnt, ep, parent, digest: MultisetDigest| {
+            PersistentValue::PartitionHeader(StoredHeader::from(
+                PartitionHeader::new_internal(
+                    lvl,
+                    cnt,
+                    ep,
+                    parent,
+                    PartitionTransition::Ready,
+                    digest.to_be_bytes(),
+                )
+                .unwrap(),
+            ))
+        };
+
+        let c0 = PartitionCentroid::new(&[0.0, 0.0]).unwrap();
+        let c1 = PartitionCentroid::new(&[1.0, 0.0]).unwrap();
+        let (d2, d3) = (
+            child_entry_digest(pk(4), &c0),
+            child_entry_digest(pk(5), &c1),
         );
+        let d_root = child_entry_digest(pk(2), &c0) + child_entry_digest(pk(3), &c1);
+        let mut raw = RecordingWriteTxn::default();
+        put(
+            &mut raw,
+            LogicalKey::TreeManifest {
+                index: id(1),
+                tree_key: tree_key.clone(),
+            },
+            PersistentValue::TreeManifest(TreeManifest::new(tree_id, pk(1))),
+        );
+        for (p, lvl, cnt, ep, parent, d) in [
+            (pk(1), 3, 2, 1, None, d_root),
+            (pk(2), 2, 1, 3, Some(pk(1)), d2),
+            (pk(3), 2, 1, 2, Some(pk(1)), d3),
+        ] {
+            put(
+                &mut raw,
+                LogicalKey::Header {
+                    index: id(1),
+                    tree_id,
+                    partition: p,
+                },
+                header(lvl, cnt, ep, parent, d),
+            );
+        }
+        for (p, child, c) in [
+            (pk(1), pk(2), c0.clone()),
+            (pk(1), pk(3), c1.clone()),
+            (pk(2), pk(4), c0.clone()),
+            (pk(3), pk(5), c1),
+        ] {
+            put(
+                &mut raw,
+                LogicalKey::ChildEntry {
+                    index: id(1),
+                    tree_id,
+                    partition: p,
+                    child,
+                },
+                PersistentValue::ChildEntry(ChildEntry::from_centroid(c)),
+            );
+        }
+        for p in [pk(2), pk(3)] {
+            put(
+                &mut raw,
+                LogicalKey::MaintenanceHint {
+                    index: id(1),
+                    tree_id,
+                    partition: p,
+                },
+                PersistentValue::MaintenanceHint,
+            );
+        }
+
+        // Atomic internal merge: pk(2) -> pk(3), root pk(1) drops to 1 child + hint.
+        let moves = [(pk(4), ChildEntry::from_centroid(c0), pk(3))];
+        let mut txn = WriteLogicalTxn::for_index(raw, &manifest, limits, budget);
+        let AtomicMergeOutcome::Completed {
+            updated_parent: (parent, _, after_root),
+            target_followups,
+        } = atomic_merge(
+            &mut txn,
+            tree_id,
+            pk(2),
+            AtomicMergePlan::Internal {
+                snapshot_epoch: 3,
+                moves: &moves,
+            },
+            &[],
+        )
+        .await
+        .unwrap()
+        else {
+            panic!("expected Completed");
+        };
+        assert_eq!((parent, after_root.entry_count()), (pk(1), 1));
+        assert!(target_followups.is_empty());
+        let after_merge = txn.into_raw();
+        assert!(after_merge.contains(&keys::child_entry_key(id(1), tree_id, pk(3), pk(4))));
+        assert!(after_merge.contains(&keys::maintenance_hint_key(id(1), tree_id, pk(1))));
+        assert!(!after_merge.contains(&keys::maintenance_hint_key(id(1), tree_id, pk(2))));
+        assert!(!after_merge.contains(&keys::maintenance_hint_key(id(1), tree_id, pk(3))));
+
+        // Single-child root collapse: pk(1) retires and pk(3) becomes TreeManifest.root.
+        let mut txn = WriteLogicalTxn::for_index(after_merge, &manifest, limits, budget);
+        let CollapseRootOutcome::Collapsed {
+            new_root,
+            new_root_header,
+            tree_key: collapsed_tk,
+        } = collapse_root(&mut txn, tree_id, pk(1)).await.unwrap()
+        else {
+            panic!("expected Collapsed");
+        };
+        assert_eq!((new_root, collapsed_tk), (pk(3), tree_key.clone()));
+        assert!(new_root_header.is_root() && new_root_header.entry_count() == 2);
+        assert_eq!(new_root_header.child_digest(), (d2 + d3).to_be_bytes());
+        let after_collapse = txn.into_raw();
+        assert!(!after_collapse.contains(&keys::header_key(id(1), tree_id, pk(1))));
+        assert!(!after_collapse.contains(&keys::maintenance_hint_key(id(1), tree_id, pk(1))));
+        assert!(!after_collapse.contains(&keys::maintenance_hint_key(id(1), tree_id, pk(3))));
     }
 }

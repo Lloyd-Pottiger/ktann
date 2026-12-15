@@ -485,7 +485,7 @@ fn independent_partition_capacity_bounds_and_recovery_age() {
                 .with_internal_partition_entries(minimum, maximum),
         );
     }
-    for (minimum, maximum) in [(1, 2), (32_768, 65_536)] {
+    for (minimum, maximum) in [(1, 2), (512, 65_536)] {
         let changed = config
             .clone()
             .with_leaf_partition_entries(minimum, maximum)
@@ -497,6 +497,34 @@ fn independent_partition_capacity_bounds_and_recovery_age() {
             .validate()
             .unwrap();
     }
+    // Schema-aware atomic merge transaction bounds reject oversized minimums.
+    assert_invalid(config.clone().with_leaf_partition_entries(32_768, 65_536));
+    assert_invalid(
+        IndexConfig::new(16_384, Metric::L2)
+            .unwrap()
+            .with_internal_partition_entries(128, 16_384),
+    );
+    // Defaults (64/64) fit inside the 2 MiB atomic merge cap even at max
+    // dimension and 16 max-width non-Tree-Key String fields.
+    let wide_fields = (0..16)
+        .map(|i| FieldSchema::new(format!("s{i}"), DataType::String).unwrap())
+        .collect::<Vec<_>>();
+    IndexConfig::new(16_384, Metric::L2)
+        .unwrap()
+        .with_fields(wide_fields.clone())
+        .unwrap()
+        .validate()
+        .unwrap();
+    // Adding 16 wide String fields tightens the schema-aware leaf minimum cap.
+    assert_invalid(
+        IndexConfig::new(768, Metric::L2)
+            .unwrap()
+            .with_fields(wide_fields)
+            .unwrap()
+            .with_leaf_partition_entries(500, 1_024)
+            .unwrap()
+            .validate(),
+    );
     let runtime = RuntimeConfig::default();
     assert_eq!(
         runtime.recovery_probe_interval(1),

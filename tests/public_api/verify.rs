@@ -607,21 +607,22 @@ async fn invalid_parent_hint_and_unknown_subkind_are_verified() {
         report.issues
     );
 
-    // Root in Merging (even with legal parent_hint = None) fails closed as InvalidEncoding.
-    let merging_root = ktann::storage::values::ValueCodec::for_index(&manifest)
+    // Removed PartitionState::Merging wire tag (3) on root fails closed as InvalidEncoding.
+    let mut merging_root = ktann::storage::values::ValueCodec::for_index(&manifest)
         .encode(&PersistentValue::PartitionHeader(
             ktann::storage::values::StoredHeader::from(
-                PartitionHeader::new(1, 2, 1, None, PartitionTransition::Merging).expect("header"),
+                PartitionHeader::new(1, 2, 1, None, PartitionTransition::Ready).expect("header"),
             ),
         ))
-        .expect("encode merging root header");
+        .expect("encode root header");
+    merging_root[13] = 3;
     let mut raw = backend.begin_write().await.expect("begin write");
     raw.put(
         Bytes::from(keys::header_key(index.logical_index_id(), tid, pk(1))),
         Bytes::from(merging_root),
     )
     .await
-    .expect("put merging root header");
+    .expect("put removed-tag root header");
     raw.commit().await.expect("commit");
     let report = index
         .verify(VerifyOptions::default())
@@ -631,7 +632,7 @@ async fn invalid_parent_hint_and_unknown_subkind_are_verified() {
         report.issues.iter().any(|issue| {
             issue.kind == VerifyIssueKind::InvalidEncoding && issue.partition_key == Some(pk(1))
         }),
-        "expected InvalidEncoding on ROOT in Merging, got {:?}",
+        "expected InvalidEncoding on removed Merging tag, got {:?}",
         report.issues
     );
     runtime.shutdown().await.expect("shutdown");
