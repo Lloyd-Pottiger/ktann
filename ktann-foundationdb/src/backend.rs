@@ -10,8 +10,9 @@
 //! `batch_get` keys (such as `Record` and `Location`) into one bounded range
 //! read. [`FoundationDbWriteTxn`] retains read-your-writes, reads at the
 //! snapshot, establishes conflicts only through explicit point read-conflict
-//! ranges ([`WriteTxn::protect`]), applies adds with the native `ADD` atomic
-//! operation, and surfaces native error
+//! ranges ([`WriteTxn::protect`]), collapses each [`WriteTxn::put_sorted_run`]
+//! into one covering write-conflict range `[first, keyAfter(last))`, applies
+//! adds with the native `ADD` atomic operation, and surfaces native error
 //! `1007` (`transaction_too_old`) as `ErrorKind::Backend` and `2101`
 //! (`transaction_too_large`) as `ErrorKind::TransactionTooLarge`.
 
@@ -336,6 +337,63 @@ impl WriteTxn for FoundationDbWriteTxn<'_> {
         for mutation in prepared {
             apply(&self.transaction, mutation);
         }
+        Ok(())
+    }
+
+    /// Stages a strictly ascending blind-put run with one covering native
+    /// write-conflict range `[encode(first), keyAfter(encode(last)))` instead
+    /// of one per key, keeping native commit requests and resolver conflict
+    /// work O(1) per run while preserving read-your-writes and admission
+    /// accounting.
+    async fn put_sorted_run(&mut self, kvs: Vec<(Bytes, Bytes)>) -> Result<()> {
+        let (Some((first, _)), Some((last, _))) = (kvs.first(), kvs.last()) else {
+            return Ok(());
+        };
+        if !kvs.is_sorted_by(|left, right| left.0 < right.0) {
+            return Err(Error::new(ErrorKind::InvalidArgument));
+        }
+
+        let budget = self.prefix.admission_budget();
+        let prefix = self.prefix.bytes.as_ref();
+        let max_logical_key = self.prefix.max_logical_key_bytes();
+        let mut size = self.size.with_charge(kvs.len(), 0, budget)?;
+        let mut max_key_len = 0_usize;
+        for (key, value) in &kvs {
+            if key.len() > max_logical_key || value.len() > FDB_MAX_VALUE_BYTES {
+                return Err(Error::new(ErrorKind::LimitExceeded));
+            }
+            let charged = prefix
+                .len()
+                .checked_add(key.len())
+                .and_then(|n| n.checked_add(value.len()))
+                .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
+            size = size.with_charge(0, charged, budget)?;
+            max_key_len = max_key_len.max(key.len());
+        }
+
+        // The physical prefix preserves key order, so `[encode(first), keyAfter(encode(last)))`
+        // covers every key in `[first, last]` and nothing outside it.
+        let mut phys_key = Vec::with_capacity(prefix.len() + max_key_len);
+        phys_key.extend_from_slice(prefix);
+        phys_key.extend_from_slice(first);
+        let mut last_phys_end = Vec::with_capacity(prefix.len() + last.len() + 1);
+        last_phys_end.extend_from_slice(prefix);
+        last_phys_end.extend_from_slice(last);
+        last_phys_end.push(0x00);
+
+        self.transaction
+            .add_conflict_range(&phys_key, &last_phys_end, ConflictRangeType::Write)
+            .map_err(map_operation_error)?;
+
+        for (key, value) in &kvs {
+            phys_key.truncate(prefix.len());
+            phys_key.extend_from_slice(key);
+            self.transaction
+                .set_option(TransactionOption::NextWriteNoWriteConflictRange)
+                .map_err(map_operation_error)?;
+            self.transaction.set(&phys_key, value);
+        }
+        self.size = size;
         Ok(())
     }
 

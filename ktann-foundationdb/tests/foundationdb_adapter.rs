@@ -250,6 +250,288 @@ async fn check_native_transaction_limit(cluster_file: Option<&str>) {
     assert_eq!(error.kind(), ErrorKind::TransactionTooLarge);
 }
 
+/// Opens a write transaction protecting `protected` and staging an unrelated
+/// output key so committing it reports whether `protected` conflicted.
+async fn begin_conflict_probe<'a>(
+    backend: &'a FoundationDbBackend,
+    protected: Bytes,
+    output: &'static [u8],
+) -> ktann_foundationdb::FoundationDbWriteTxn<'a> {
+    let mut probe = backend.begin_write().await.expect("begin conflict probe");
+    probe
+        .protect(std::slice::from_ref(&protected))
+        .expect("protect probe key");
+    probe
+        .put(key(output), key(b"1"))
+        .await
+        .expect("stage probe write");
+    probe
+}
+
+/// Proves that `put_sorted_run` records one covering write-conflict range
+/// `[first, keyAfter(last))`, does not leak `NextWriteNoWriteConflictRange` to
+/// later mutations, handles single-key and max-length runs, validates limits
+/// atomically, and shrinks native commit size.
+async fn check_sorted_run_conflict_range(
+    backend: &FoundationDbBackend,
+    cluster_file: Option<&str>,
+) {
+    // Probes opened before `[run/a, run/c]` + trailing `put(run-trailing/k)`:
+    // inclusive endpoints (`run/a`, `run/c`), interior unwritten (`run/b`),
+    // outside keys (`run/9`, `run/c\x00`, `run/d`), and trailing normal `put`.
+    let at_first = begin_conflict_probe(backend, key(b"run/a"), b"run-out/first").await;
+    let inside_unwritten = begin_conflict_probe(backend, key(b"run/b"), b"run-out/inside").await;
+    let at_last = begin_conflict_probe(backend, key(b"run/c"), b"run-out/last").await;
+    let outside_before = begin_conflict_probe(backend, key(b"run/9"), b"run-out/before").await;
+    let outside_extension =
+        begin_conflict_probe(backend, key(b"run/c\x00"), b"run-out/extension").await;
+    let outside_after = begin_conflict_probe(backend, key(b"run/d"), b"run-out/after").await;
+    let trailing_put_reader =
+        begin_conflict_probe(backend, key(b"run-trailing/k"), b"run-out/trailing").await;
+
+    let mut writer = backend.begin_write().await.expect("begin run writer");
+    writer
+        .put_sorted_run(vec![
+            (key(b"run/a"), key(b"va")),
+            (key(b"run/c"), key(b"vc")),
+        ])
+        .await
+        .expect("stage sorted run");
+    writer
+        .put(key(b"run-trailing/k"), key(b"vt"))
+        .await
+        .expect("stage trailing put after run");
+    writer.commit().await.expect("commit run writer");
+
+    for (label, probe) in [
+        ("inclusive first key", at_first),
+        ("unwritten interior key", inside_unwritten),
+        ("inclusive last key", at_last),
+        ("normal put after put_sorted_run", trailing_put_reader),
+    ] {
+        assert_eq!(
+            probe
+                .commit()
+                .await
+                .expect_err(&format!("{label} must conflict"))
+                .kind(),
+            ErrorKind::RetryableAbort,
+        );
+    }
+    outside_before
+        .commit()
+        .await
+        .expect("key before run must not conflict");
+    outside_extension
+        .commit()
+        .await
+        .expect("key extending last key is at keyAfter(last) and must not conflict");
+    outside_after
+        .commit()
+        .await
+        .expect("key after run must not conflict");
+
+    // Single-key run: `[k, keyAfter(k))` must conflict on `k` and not on `k || 0x00`.
+    let single_at = begin_conflict_probe(backend, key(b"run-single/k"), b"run-out/single-at").await;
+    let single_ext =
+        begin_conflict_probe(backend, key(b"run-single/k\x00"), b"run-out/single-ext").await;
+    let mut single_writer = backend.begin_write().await.expect("begin single-key run");
+    single_writer
+        .put_sorted_run(vec![(key(b"run-single/k"), key(b"v"))])
+        .await
+        .expect("stage single-key run");
+    single_writer.commit().await.expect("commit single-key run");
+    assert_eq!(
+        single_at
+            .commit()
+            .await
+            .expect_err("single-key run must conflict on its key")
+            .kind(),
+        ErrorKind::RetryableAbort,
+    );
+    single_ext
+        .commit()
+        .await
+        .expect("single-key run must not conflict on keyAfter(k)");
+
+    // Boundary check: a run ending at `max_logical_key_bytes` produces a
+    // `keyAfter(last)` physical end key of `FDB_MAX_KEY_BYTES + 1` (10,001B).
+    // Protecting `last_max` directly proves the 10,001B upper bound covers it.
+    let max_len = backend.hard_limits().max_key_bytes;
+    let first_max = Bytes::from(vec![b'x'; max_len]);
+    let mut mid_max_vec = vec![b'x'; max_len];
+    *mid_max_vec.last_mut().unwrap() = b'y';
+    let mid_max = Bytes::from(mid_max_vec);
+    let mut last_max_vec = vec![b'x'; max_len];
+    *last_max_vec.last_mut().unwrap() = b'z';
+    let last_max = Bytes::from(last_max_vec);
+
+    let max_first_reader =
+        begin_conflict_probe(backend, first_max.clone(), b"run-out/max-first").await;
+    let max_mid_reader = begin_conflict_probe(backend, mid_max, b"run-out/max-mid").await;
+    let max_last_reader =
+        begin_conflict_probe(backend, last_max.clone(), b"run-out/max-last").await;
+
+    let mut max_writer = backend.begin_write().await.expect("begin max-key run");
+    max_writer
+        .put_sorted_run(vec![(first_max, key(b"1")), (last_max, key(b"2"))])
+        .await
+        .expect("stage max-key run");
+    max_writer.commit().await.expect("commit max-key run");
+
+    for (label, probe) in [
+        ("max-length first key", max_first_reader),
+        ("max-length interior key", max_mid_reader),
+        (
+            "max-length last key (10,001B keyAfter bound)",
+            max_last_reader,
+        ),
+    ] {
+        assert_eq!(
+            probe
+                .commit()
+                .await
+                .expect_err(&format!("{label} must conflict"))
+                .kind(),
+            ErrorKind::RetryableAbort,
+        );
+    }
+
+    // Negative validation: limit and admission-budget rejections must fail before
+    // staging any write, conflict range, or size charge.
+    let max_val = backend.hard_limits().max_value_bytes;
+    let budget = backend.admission_budget();
+    let reject_probe =
+        begin_conflict_probe(backend, key(b"run-reject/a"), b"run-out/reject-probe").await;
+    let mut reject_txn = backend.begin_write().await.expect("begin reject txn");
+    assert_eq!(
+        reject_txn
+            .put_sorted_run(vec![
+                (key(b"run-reject/a"), key(b"ok")),
+                (Bytes::from(vec![b'z'; max_len + 1]), key(b"ok")),
+            ])
+            .await
+            .expect_err("oversized key in sorted run")
+            .kind(),
+        ErrorKind::LimitExceeded,
+    );
+    assert_eq!(
+        reject_txn
+            .put_sorted_run(vec![
+                (key(b"run-reject/a"), key(b"ok")),
+                (key(b"run-reject/b"), Bytes::from(vec![0_u8; max_val + 1])),
+            ])
+            .await
+            .expect_err("oversized value in sorted run")
+            .kind(),
+        ErrorKind::LimitExceeded,
+    );
+    let too_many: Vec<(Bytes, Bytes)> = (0..=budget.max_mutations)
+        .map(|i| (Bytes::from(format!("run-reject/m/{i:06}")), key(b"v")))
+        .collect();
+    assert_eq!(
+        reject_txn
+            .put_sorted_run(too_many)
+            .await
+            .expect_err("mutation count over admission budget")
+            .kind(),
+        ErrorKind::LimitExceeded,
+    );
+    let large_val = Bytes::from(vec![1_u8; max_val]);
+    let over_bytes_count = budget.max_mutation_bytes / max_val + 1;
+    let too_large: Vec<(Bytes, Bytes)> = (0..over_bytes_count)
+        .map(|i| {
+            (
+                Bytes::from(format!("run-reject/b/{i:06}")),
+                large_val.clone(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        reject_txn
+            .put_sorted_run(too_large)
+            .await
+            .expect_err("mutation bytes over admission budget")
+            .kind(),
+        ErrorKind::LimitExceeded,
+    );
+    reject_txn
+        .put(key(b"run-reject/after-error"), key(b"ok"))
+        .await
+        .expect("rejected sorted runs leave transaction size and state intact");
+    reject_txn
+        .commit()
+        .await
+        .expect("commit after rejected sorted runs");
+    reject_probe
+        .commit()
+        .await
+        .expect("rejected sorted runs must not add write-conflict ranges");
+    let mut check = backend.begin_read().await.expect("begin reject verify");
+    assert_eq!(
+        check
+            .batch_get(vec![key(b"run-reject/a"), key(b"run-reject/after-error")])
+            .await
+            .expect("read reject keys"),
+        vec![None, Some(key(b"ok"))],
+    );
+    drop(check);
+
+    // Native transaction-size savings: 500 keys of 100B each carry ~65 KiB of
+    // mutations plus ~125 KiB of per-key write-conflict ranges in `batch_mutate`,
+    // exceeding a 100 KiB native size limit, while `put_sorted_run` collapses
+    // them into one range and fits cleanly.
+    let limited_db = Database::new(cluster_file).expect("open limited database");
+    limited_db
+        .set_option(DatabaseOption::TransactionSizeLimit(100_000))
+        .expect("set transaction size limit");
+    let limited = FoundationDbBackend::new(
+        limited_db,
+        BackendNamespace::new("ktann-issue-407-size").expect("namespace"),
+    );
+    clear_test_keys(&limited).await;
+
+    let kvs: Vec<(Bytes, Bytes)> = (0_u32..500)
+        .map(|i| {
+            let mut k = vec![b'k'; 100];
+            k[92..100].copy_from_slice(&format!("{i:08}").into_bytes());
+            (Bytes::from(k), key(b"v"))
+        })
+        .collect();
+
+    let mut per_key = limited.begin_write().await.expect("begin per-key batch");
+    per_key
+        .batch_mutate(
+            kvs.iter()
+                .map(|(k, v)| ktann::storage::backend::Mutation::Put {
+                    key: k.clone(),
+                    value: v.clone(),
+                })
+                .collect(),
+        )
+        .await
+        .expect("stage per-key batch");
+    assert_eq!(
+        per_key
+            .commit()
+            .await
+            .expect_err("per-key conflict ranges should exceed 100 KiB limit")
+            .kind(),
+        ErrorKind::TransactionTooLarge,
+    );
+
+    let mut single_range = limited.begin_write().await.expect("begin sorted run");
+    single_range
+        .put_sorted_run(kvs)
+        .await
+        .expect("stage sorted run");
+    single_range
+        .commit()
+        .await
+        .expect("single-range sorted run should fit within 100 KiB limit");
+    clear_test_keys(&limited).await;
+}
+
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "requires a local FoundationDB 7.3 client and cluster"]
 async fn foundationdb_adapter_preserves_the_backend_contract() {
@@ -280,6 +562,7 @@ async fn foundationdb_adapter_preserves_the_backend_contract() {
     check_native_transaction_limit(cluster_file.as_deref()).await;
     check_paired_reads(&primary).await;
     check_scan_page_cap(&primary).await;
+    check_sorted_run_conflict_range(&primary, cluster_file.as_deref()).await;
 
     // Adapter-specific: two namespaces over one cluster are isolated.
     let mut write = primary.begin_write().await.expect("begin write");
