@@ -339,14 +339,6 @@ impl WriteTxn for RecordingWriteTxn {
         self.read.batch_get(keys).await
     }
 
-    async fn put(&mut self, key: Bytes, value: Bytes) -> Result<()> {
-        self.batch_mutate(vec![Mutation::Put { key, value }]).await
-    }
-
-    async fn delete(&mut self, key: Bytes) -> Result<()> {
-        self.batch_mutate(vec![Mutation::Delete { key }]).await
-    }
-
     async fn batch_mutate(&mut self, mutations: Vec<Mutation>) -> Result<()> {
         for mutation in mutations {
             match mutation {
@@ -464,14 +456,6 @@ impl WriteTxn for FailingTxn {
     }
 
     async fn batch_get_for_update(&mut self, _keys: Vec<Bytes>) -> Result<Vec<Option<Bytes>>> {
-        Err(Error::new(ErrorKind::Backend))
-    }
-
-    async fn put(&mut self, _key: Bytes, _value: Bytes) -> Result<()> {
-        Err(Error::new(ErrorKind::Backend))
-    }
-
-    async fn delete(&mut self, _key: Bytes) -> Result<()> {
         Err(Error::new(ErrorKind::Backend))
     }
 

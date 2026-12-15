@@ -34,7 +34,7 @@ use super::drain::{
     self, DrainBatch, DrainCostModel, DrainMode, DrainOutcome, FinalizeStep, TxnCharge,
     WarmCandidates, WarmTargets,
 };
-use super::fixup::{StepContext, StepOutcome, StepResult, StepStatus, parent_crossed_actionable};
+use super::fixup::{StepContext, StepOutcome, StepResult, StepStatus};
 use super::routing;
 use super::training;
 
@@ -121,7 +121,7 @@ async fn start_merge_txn<B: Backend>(
 ) -> Result<topology::MergeOrBegin> {
     writes::run_write_step(
         backend,
-        writes::WriteControl::Background(ctx.cancel),
+        writes::WriteControl::Background(ctx.cancel()),
         manifest,
         ctx.retry,
         Operation::MergeFixup,
@@ -130,7 +130,13 @@ async fn start_merge_txn<B: Backend>(
                 let parent_candidates = match leaf_header {
                     Some(header) => {
                         routing::stale_leaf_parent_candidates(
-                            txn, manifest, tree_id, source, header, ctx.cache, ctx.cancel,
+                            txn,
+                            manifest,
+                            tree_id,
+                            source,
+                            header,
+                            ctx.cache(),
+                            ctx.cancel(),
                         )
                         .await?
                     }
@@ -196,7 +202,7 @@ async fn merge_leaf_start<B: Backend>(
             tree_id,
             source,
             source_header,
-            ctx.cancel,
+            ctx.cancel(),
         )
         .await?;
         let slices: Vec<&[f32]> = flat_routings.chunks_exact(dimension).collect();
@@ -210,8 +216,8 @@ async fn merge_leaf_start<B: Backend>(
             source,
             &slices,
             TargetUse::Merge,
-            ctx.cache,
-            ctx.cancel,
+            ctx.cache(),
+            ctx.cancel(),
         )
         .await?
         else {
@@ -353,8 +359,8 @@ async fn drain_observed<'b, B: Backend>(
             source,
             &slices,
             TargetUse::Merge,
-            ctx.cache,
-            ctx.cancel,
+            ctx.cache(),
+            ctx.cancel(),
         )
         .await?
         else {
@@ -389,7 +395,7 @@ async fn drain_observed<'b, B: Backend>(
         entry_charges,
     };
     let mut failures = 0_u32;
-    let mut control = writes::WriteControl::Background(ctx.cancel);
+    let mut control = writes::WriteControl::Background(ctx.cancel());
     loop {
         let attempt = writes::run_write_attempt(
             backend,
@@ -424,7 +430,7 @@ async fn drain_observed<'b, B: Backend>(
                         .wait_or_exhaust_cancellable(
                             Operation::MergeFixup,
                             &mut failures,
-                            ctx.cancel,
+                            ctx.cancel(),
                         )
                         .await?;
                     let reselected = async {
@@ -447,8 +453,8 @@ async fn drain_observed<'b, B: Backend>(
                             source,
                             &slices,
                             TargetUse::Merge,
-                            ctx.cache,
-                            ctx.cancel,
+                            ctx.cache(),
+                            ctx.cancel(),
                         )
                         .await?
                         else {
@@ -507,7 +513,7 @@ async fn complete_merge_txn<B: Backend>(
 ) -> Result<topology::FinalizeMergeOutcome> {
     writes::run_write_step(
         backend,
-        writes::WriteControl::Background(ctx.cancel),
+        writes::WriteControl::Background(ctx.cancel()),
         manifest,
         ctx.retry,
         Operation::MergeFixup,
@@ -570,58 +576,26 @@ pub async fn advance<B: Backend>(
     else {
         return Ok(Advance::Idle);
     };
-    let ctx = StepContext::standalone(retry);
-    let header = authority.header;
-    match header.transition() {
-        PartitionTransition::Ready => Ok(
-            match start_merge(backend, manifest, tree_id, partition, ctx, authority).await? {
-                Some(topology::MergeOrBegin::CompletedAtomic { .. }) => Advance::Completed,
-                Some(topology::MergeOrBegin::Begin(
-                    topology::MergeStart::Started | topology::MergeStart::AlreadyMerging,
-                )) => Advance::Began,
-                Some(topology::MergeOrBegin::Begin(topology::MergeStart::NoReadyTarget)) => {
-                    Advance::Stalled
-                }
-                Some(topology::MergeOrBegin::Begin(topology::MergeStart::NotEligible)) | None => {
-                    Advance::Idle
-                }
-            },
-        ),
-        PartitionTransition::Merging => {
-            match drain_observed(backend, manifest, tree_id, partition, ctx, authority).await? {
-                DrainOutcome::Drained {
-                    moved,
-                    remaining: 0,
-                    ..
-                } => match complete_merge_txn(backend, manifest, tree_id, partition, ctx).await {
-                    Ok(
-                        topology::FinalizeMergeOutcome::Finalized { .. }
-                        | topology::FinalizeMergeOutcome::AlreadyCompleted
-                        | topology::FinalizeMergeOutcome::NotMerging,
-                    ) => Ok(Advance::Completed),
-                    // As in `drain::finish_drain_step`, a finalize failure after
-                    // this batch committed still reports the batch.
-                    Ok(topology::FinalizeMergeOutcome::NotDrained) => Ok(Advance::Drained {
-                        moved,
-                        remaining: 0,
-                    }),
-                    Err(_) if moved > 0 => Ok(Advance::Drained {
-                        moved,
-                        remaining: 0,
-                    }),
-                    Err(error) => Err(error),
-                },
-                DrainOutcome::Drained {
-                    moved, remaining, ..
-                } => Ok(Advance::Drained { moved, remaining }),
-                DrainOutcome::SourceAdvanced => Ok(Advance::Completed),
-                DrainOutcome::NotDraining => Ok(Advance::Idle),
-                DrainOutcome::NoReadyTarget => Ok(Advance::Stalled),
-            }
-        }
-        _ => Ok(Advance::Idle),
-    }
+    let step = advance_observed(
+        backend,
+        manifest,
+        tree_id,
+        partition,
+        StepContext::standalone(retry),
+        authority,
+    )
+    .await?;
+    Ok(match step.status {
+        StepStatus::Idle | StepStatus::Exposed { .. } => Advance::Idle,
+        StepStatus::Began => Advance::Began,
+        StepStatus::Drained { moved, remaining } => Advance::Drained { moved, remaining },
+        StepStatus::Stalled => Advance::Stalled,
+        StepStatus::TopologyCompleted { .. } => Advance::Completed,
+    })
 }
+
+/// The status of a step that completed a merge.
+const MERGED: StepStatus = StepStatus::TopologyCompleted { split: None };
 
 /// Runs one merge step from a validated authority snapshot.
 ///
@@ -649,7 +623,7 @@ pub(crate) async fn advance_observed<'b, B: Backend>(
                     mut target_followups,
                 } => {
                     let config = manifest.config();
-                    if parent_crossed_actionable(config, parent_before, parent_after)
+                    if maintenance_hints::crossed_actionable(config, parent_before, parent_after)
                         || (parent_after.entry_count()
                             < config.min_partition_entries(parent_after.level())
                             && maintenance_hints::is_actionable(config, parent_after))
@@ -657,7 +631,7 @@ pub(crate) async fn advance_observed<'b, B: Backend>(
                         target_followups.push(parent);
                     }
                     StepOutcome {
-                        status: StepStatus::TopologyCompleted,
+                        status: MERGED,
                         followups: target_followups,
                     }
                 }
@@ -679,26 +653,35 @@ pub(crate) async fn advance_observed<'b, B: Backend>(
         PartitionTransition::Merging => {
             let drain =
                 drain_observed(backend, manifest, tree_id, partition, ctx, authority).await?;
-            drain::finish_drain_step(drain, Vec::new, || async {
-                match complete_merge_txn(backend, manifest, tree_id, partition, ctx).await? {
-                    topology::FinalizeMergeOutcome::Finalized {
-                        updated_parent: (parent, parent_header),
-                    } => {
-                        let followups =
-                            if maintenance_hints::is_actionable(manifest.config(), parent_header) {
+            drain::finish_drain_step(
+                drain,
+                || StepOutcome::status(MERGED),
+                || async {
+                    match complete_merge_txn(backend, manifest, tree_id, partition, ctx).await? {
+                        topology::FinalizeMergeOutcome::Finalized {
+                            updated_parent: (parent, parent_header),
+                        } => {
+                            let followups = if maintenance_hints::is_actionable(
+                                manifest.config(),
+                                parent_header,
+                            ) {
                                 vec![parent]
                             } else {
                                 Vec::new()
                             };
-                        Ok(FinalizeStep::Completed(followups))
+                            Ok(FinalizeStep::Completed(StepOutcome {
+                                status: MERGED,
+                                followups,
+                            }))
+                        }
+                        topology::FinalizeMergeOutcome::AlreadyCompleted
+                        | topology::FinalizeMergeOutcome::NotMerging => {
+                            Ok(FinalizeStep::Completed(StepOutcome::status(MERGED)))
+                        }
+                        topology::FinalizeMergeOutcome::NotDrained => Ok(FinalizeStep::NotDrained),
                     }
-                    topology::FinalizeMergeOutcome::AlreadyCompleted
-                    | topology::FinalizeMergeOutcome::NotMerging => {
-                        Ok(FinalizeStep::Completed(Vec::new()))
-                    }
-                    topology::FinalizeMergeOutcome::NotDrained => Ok(FinalizeStep::NotDrained),
-                }
-            })
+                },
+            )
             .await
         }
         _ => Ok(StepOutcome::status(StepStatus::Idle)),

@@ -365,8 +365,9 @@ impl RuntimeConfig {
     }
 
     /// Sets the per-query retained traversal working-byte ceiling (default 512 MiB).
-    /// Filtered searches also charge pending branches and candidate/identity
-    /// state before growth; exceeding the ceiling returns `LimitExceeded`.
+    /// Every search also charges its candidate/identity state, and filtered
+    /// searches their pending branches, before growth; exceeding the ceiling
+    /// returns `LimitExceeded`.
     /// Cache capacity controls retention independently.
     pub fn with_routing_working_bytes(mut self, bytes: usize) -> Result<Self> {
         if bytes == 0 {

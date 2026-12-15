@@ -39,8 +39,9 @@ pub fn manual_maintenance_config() -> RuntimeConfig {
 #[allow(unused_imports, reason = "only replay suites draw seeded randomness")]
 pub use rng::Rng;
 
-/// Reads the manifest through a fresh committed snapshot.
-pub async fn read_manifest(backend: &MemoryBackend, index: LogicalIndexId) -> IndexManifest {
+/// Reads the persisted Index Manifest of one Logical Index through a fresh
+/// committed snapshot.
+pub async fn read_manifest<B: Backend>(backend: &B, index: LogicalIndexId) -> IndexManifest {
     let raw = backend.begin_read().await.expect("begin read");
     let mut txn = ReadLogicalTxn::bootstrap(raw);
     match txn

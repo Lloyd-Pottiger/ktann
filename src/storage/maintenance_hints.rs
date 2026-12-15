@@ -62,6 +62,19 @@ pub(crate) fn is_actionable(config: &IndexConfig, header: PartitionHeader) -> bo
     classify(config, header).is_some()
 }
 
+/// Returns whether a Header change from `before` to `after` made the partition
+/// newly actionable (`false -> true`): the boundary crossing that offers it to
+/// demand-driven maintenance. An already-actionable partition is not
+/// re-offered, so concurrent writers do not stampede one oversized partition.
+#[must_use]
+pub(crate) fn crossed_actionable(
+    config: &IndexConfig,
+    before: PartitionHeader,
+    after: PartitionHeader,
+) -> bool {
+    !is_actionable(config, before) && is_actionable(config, after)
+}
+
 /// Builds the typed maintenance-hint key for one partition.
 #[must_use]
 pub(crate) fn hint_key(
@@ -265,4 +278,118 @@ pub(crate) async fn delete_stale_batch<T: WriteTxn>(
         txn.apply_final(mutations).await?;
     }
     Ok(staged)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::Metric;
+    use crate::storage::values::PartitionTransition;
+
+    fn config() -> IndexConfig {
+        IndexConfig::new(1, Metric::L2)
+            .expect("config")
+            .with_leaf_partition_entries(2, 8)
+            .and_then(|config| config.with_internal_partition_entries(2, 8))
+            .expect("partition entries")
+    }
+
+    fn header(
+        partition: PartitionKey,
+        count: u32,
+        transition: PartitionTransition,
+    ) -> PartitionHeader {
+        let parent_hint =
+            (partition != PartitionKey::INITIAL_ROOT).then_some(PartitionKey::INITIAL_ROOT);
+        PartitionHeader::new(1, count, 0, parent_hint, transition).expect("header")
+    }
+
+    #[test]
+    fn eligibility_excludes_stable_non_actionable_partitions() {
+        let config = config();
+        let root = PartitionKey::INITIAL_ROOT;
+        let child = PartitionKey::new(2).expect("child");
+
+        assert!(!is_actionable(
+            &config,
+            header(root, 0, PartitionTransition::Ready)
+        ));
+        assert!(!is_actionable(
+            &config,
+            header(root, 8, PartitionTransition::Ready)
+        ));
+        let target = header(
+            child,
+            9,
+            PartitionTransition::ReceivingSplit { source: root },
+        );
+        assert!(!is_actionable(&config, target));
+    }
+
+    #[test]
+    fn ready_thresholds_select_level_and_preserve_root_minimum_exception() {
+        let config = config()
+            .with_leaf_partition_entries(2, 4)
+            .unwrap()
+            .with_internal_partition_entries(8, 16)
+            .unwrap();
+        let root = PartitionKey::INITIAL_ROOT;
+        for (level, minimum, maximum) in [(1, 2, 4), (2, 8, 16), (4, 8, 16)] {
+            for (count, expected) in [
+                (minimum - 1, Some(FixupKind::Merge)),
+                (minimum, None),
+                (maximum, None),
+                (maximum + 1, Some(FixupKind::Split)),
+            ] {
+                let child_header =
+                    PartitionHeader::new(level, count, 0, Some(root), PartitionTransition::Ready)
+                        .unwrap();
+                let root_header =
+                    PartitionHeader::new(level, count, 0, None, PartitionTransition::Ready)
+                        .unwrap();
+                assert_eq!(classify(&config, child_header), expected);
+                assert_eq!(
+                    classify(&config, root_header),
+                    if expected == Some(FixupKind::Merge) {
+                        None
+                    } else {
+                        expected
+                    }
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn eligibility_keeps_source_states() {
+        let config = config();
+        let child = PartitionKey::new(2).expect("child");
+        for transition in [
+            PartitionTransition::DrainingSplit {
+                left: PartitionKey::new(3).unwrap(),
+                right: PartitionKey::new(4).unwrap(),
+            },
+            PartitionTransition::Merging,
+        ] {
+            assert!(is_actionable(&config, header(child, 4, transition)));
+        }
+    }
+
+    #[test]
+    fn only_an_actionable_boundary_crossing_counts() {
+        let config = config();
+        let root = PartitionKey::INITIAL_ROOT;
+        let internal = |count: u32| {
+            PartitionHeader::new(2, count, 1, Some(root), PartitionTransition::Ready).unwrap()
+        };
+        // Crossing <= max -> > max offers the partition once.
+        assert!(crossed_actionable(&config, internal(8), internal(10)));
+        // Already oversized (> max -> > max) does NOT re-offer it (no stampede).
+        assert!(!crossed_actionable(&config, internal(9), internal(11)));
+        assert!(!crossed_actionable(&config, internal(10), internal(9)));
+        // Crossing >= min -> < min offers a non-root partition to merge.
+        assert!(crossed_actionable(&config, internal(2), internal(1)));
+        // Already undersized does not re-offer.
+        assert!(!crossed_actionable(&config, internal(1), internal(0)));
+    }
 }

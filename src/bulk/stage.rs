@@ -755,31 +755,63 @@ impl ShardMap {
     /// Units that consume an artifact produced by `scatter_records` or a Wave 0 `EmitShard` unit.
     #[must_use]
     pub fn consumers(&self, key: &ArtifactKey) -> Vec<u32> {
-        self.0.consumers(key)
+        match *key {
+            ArtifactKey::ScatterRows { shard, .. } => self
+                .0
+                .remap
+                .get(shard as usize)
+                .and_then(|&dst| self.unit_for_shard(dst))
+                .into_iter()
+                .collect(),
+            ArtifactKey::ShardLocations { bucket, .. } => {
+                self.unit_for_bucket(bucket).into_iter().collect()
+            }
+            ArtifactKey::ShardUpper { tree, .. } => self
+                .0
+                .index
+                .emit_tree_top
+                .get(&tree)
+                .copied()
+                .into_iter()
+                .collect(),
+            _ => Vec::new(),
+        }
     }
 
     /// Number of Record-ID buckets (`0` for an empty build).
     #[must_use]
     pub fn id_buckets(&self) -> u32 {
-        self.0.id_bucket_count()
+        self.0.bucket_ids.len() as u32
     }
 
     /// Returns the Record-ID bucket ordinal owning `record_id`.
     #[must_use]
     pub fn id_bucket(&self, record_id: &[u8]) -> u32 {
-        self.0.id_bucket(record_id)
+        self.0
+            .id_bounds
+            .partition_point(|bound| bound.as_ref() <= record_id) as u32
     }
 
     pub(crate) fn options(&self) -> BulkBuildOptions {
-        self.0.options()
+        self.0.options
     }
 
     pub(crate) fn unit(&self, id: u32) -> Result<UnitSpec> {
-        self.0.unit(id)
+        self.0.units.get(id as usize).copied().ok_or_else(invalid)
+    }
+
+    /// The `EmitShard` unit of destination `shard`, if it is non-empty.
+    pub(crate) fn unit_for_shard(&self, shard: u32) -> Option<u32> {
+        self.0.index.emit_shard.get(&shard).copied()
+    }
+
+    /// The `EmitRecords` unit of Record-ID `bucket`, if it is non-empty.
+    pub(crate) fn unit_for_bucket(&self, bucket: u32) -> Option<u32> {
+        self.0.index.emit_records.get(&bucket).copied()
     }
 
     pub(crate) fn plan_digest(&self) -> [u8; 32] {
-        self.0.plan_digest()
+        self.0.artifact.plan()
     }
 
     pub(crate) fn shard_rows(&self) -> &[u64] {
@@ -795,15 +827,36 @@ impl ShardMap {
     }
 
     pub(crate) fn shard_role(&self, shard: u32) -> Result<ShardRole> {
-        self.0.shard_role(shard)
+        self.0
+            .shard_roles
+            .get(shard as usize)
+            .copied()
+            .ok_or_else(corrupt)
     }
 
     pub(crate) fn heavy_tree(&self, tree: u32) -> Result<&HeavyTreeEntry> {
-        self.0.heavy_tree(tree)
+        self.0.heavy_trees.get(tree as usize).ok_or_else(corrupt)
     }
 
+    /// Requires the map to belong to `manifest`'s Logical Index and validates every heavy
+    /// Tree Key against it once.
     pub(crate) fn bind(&self, manifest: &IndexManifest) -> Result<Arc<Vec<TreeKey>>> {
-        self.0.bind(manifest)
+        let data = &self.0;
+        if data.index_id != manifest.logical_index_id().get() {
+            return Err(invalid());
+        }
+        if let Some(keys) = data.bound.get() {
+            return Ok(Arc::clone(keys));
+        }
+        let (types, count) = manifest.tree_key_types();
+        let keys = data
+            .heavy_trees
+            .iter()
+            .map(|h| {
+                TreeKey::from_encoded(&types[..count], h.tree_key.clone()).map_err(|_| corrupt())
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Arc::clone(data.bound.get_or_init(|| Arc::new(keys))))
     }
 }
 
@@ -1085,74 +1138,6 @@ impl ShardMapData {
             shard_rows,
             bucket_ids,
         )
-    }
-
-    fn consumers(&self, key: &ArtifactKey) -> Vec<u32> {
-        let i = &self.index;
-        let one = |v: Option<&u32>| v.copied().into_iter().collect();
-        match *key {
-            ArtifactKey::ScatterRows { shard, .. } => self
-                .remap
-                .get(shard as usize)
-                .and_then(|dst| i.emit_shard.get(dst))
-                .copied()
-                .into_iter()
-                .collect(),
-            ArtifactKey::ShardLocations { bucket, .. } => one(i.emit_records.get(&bucket)),
-            ArtifactKey::ShardUpper { tree, .. } => one(i.emit_tree_top.get(&tree)),
-            _ => Vec::new(),
-        }
-    }
-
-    const fn options(&self) -> BulkBuildOptions {
-        self.options
-    }
-
-    fn unit(&self, id: u32) -> Result<UnitSpec> {
-        self.units.get(id as usize).copied().ok_or_else(invalid)
-    }
-
-    fn plan_digest(&self) -> [u8; 32] {
-        self.artifact.plan()
-    }
-
-    fn id_bucket(&self, id: &[u8]) -> u32 {
-        self.id_bounds.partition_point(|bound| bound.as_ref() <= id) as u32
-    }
-
-    fn id_bucket_count(&self) -> u32 {
-        self.bucket_ids.len() as u32
-    }
-
-    fn shard_role(&self, shard: u32) -> Result<ShardRole> {
-        self.shard_roles
-            .get(shard as usize)
-            .copied()
-            .ok_or_else(corrupt)
-    }
-
-    fn heavy_tree(&self, tree: u32) -> Result<&HeavyTreeEntry> {
-        self.heavy_trees.get(tree as usize).ok_or_else(corrupt)
-    }
-
-    /// Requires the map to belong to `manifest`'s Logical Index and validates every heavy
-    /// Tree Key against it once.
-    fn bind(&self, manifest: &IndexManifest) -> Result<Arc<Vec<TreeKey>>> {
-        if self.index_id != manifest.logical_index_id().get() {
-            return Err(invalid());
-        }
-        if let Some(keys) = self.bound.get() {
-            return Ok(Arc::clone(keys));
-        }
-        let (types, count) = manifest.tree_key_types();
-        let keys = self
-            .heavy_trees
-            .iter()
-            .map(|h| {
-                TreeKey::from_encoded(&types[..count], h.tree_key.clone()).map_err(|_| corrupt())
-            })
-            .collect::<Result<Vec<_>>>()?;
-        Ok(Arc::clone(self.bound.get_or_init(|| Arc::new(keys))))
     }
 }
 

@@ -15,17 +15,16 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use bytes::Bytes;
-use tokio::sync::Semaphore;
 
 use crate::api::{
     BulkWorkerOptions, Error, ErrorKind, OperationOptions, PartitionKey, Record, Result, TreeId,
 };
 use crate::bulk::receipt::{PartitionSpan, UnitReceipt};
 use crate::bulk::sharded::{
-    BucketLocations, InternalNodePlan, LeafAssignment, ShardRows, UpperTreeParams,
-    build_shard_leaves_with_parallelism, encode_leaf_slice, encode_upper_tree_nodes,
-    plan_self_contained_tree, plan_shard_level2, plan_tree_top, shard_locations_by_bucket,
-    verify_bucket_locations,
+    BucketLocations, EncodedUpperTree, InternalNodePlan, LeafAssignment, ShardRows,
+    UpperTreeParams, build_shard_leaves_with_parallelism, encode_leaf_slice,
+    encode_upper_tree_nodes, plan_self_contained_tree, plan_shard_level2, plan_tree_top,
+    shard_locations_by_bucket, verify_bucket_locations,
 };
 use crate::bulk::spill::SortedSpillRecords;
 use crate::bulk::stage::{
@@ -36,7 +35,7 @@ use crate::observe::labels::Operation;
 use crate::search::numeric::{TrainedCentroid, VectorKernel};
 use crate::storage::WriteLogicalTxn;
 use crate::storage::backend::{AdmissionBudget, Backend, HardLimits};
-use crate::storage::bulk_emit::{RecordGroupEntry, encode_record_group};
+use crate::storage::bulk_emit::{EncodedLeafBatch, RecordGroupEntry, encode_record_group};
 use crate::storage::digest::MultisetDigest;
 use crate::storage::keys::TreeKey;
 use crate::storage::values::{IndexManifest, source};
@@ -61,8 +60,10 @@ const SELF_CONTAINED_FLUSH_KVS: usize = 1_024;
 pub(crate) struct StageEnv<B: Backend> {
     pub backend: Arc<B>,
     pub control: OperationOptions,
+    /// Lanes of each [`ChunkCommitPipeline`]. Each lane commits one chunk at a time, and
+    /// the pipelines sharing one `StageEnv` run one after another, so this bounds its
+    /// concurrent chunk commits.
     pub writer_lanes: usize,
-    pub commit_sem: Arc<Semaphore>,
     pub admission: CpuAdmission<B>,
     pub manifest: IndexManifest,
     pub fence: WriteFence,
@@ -76,7 +77,6 @@ impl<B: Backend> Clone for StageEnv<B> {
             backend: Arc::clone(&self.backend),
             control: self.control.clone(),
             writer_lanes: self.writer_lanes,
-            commit_sem: Arc::clone(&self.commit_sem),
             admission: self.admission.clone(),
             manifest: self.manifest.clone(),
             fence: self.fence,
@@ -105,7 +105,6 @@ impl<B: Backend> StageEnv<B> {
             backend: bulk.backend(),
             control: bulk.options().clone(),
             writer_lanes,
-            commit_sem: Arc::new(Semaphore::new(writer_lanes)),
             admission: bulk.cpu_admission(),
             manifest: manifest.clone(),
             fence,
@@ -149,11 +148,6 @@ impl<B: Backend> StageEnv<B> {
     /// Commits one sorted chunk of blind puts; an unknown outcome retries the same puts,
     /// which is idempotent because every attempt of a unit writes identical bytes.
     async fn commit_chunk(&self, chunk: Vec<(Bytes, Bytes)>) -> Result<()> {
-        let _permit = self
-            .commit_sem
-            .acquire()
-            .await
-            .map_err(|_| Error::new(ErrorKind::Other))?;
         let chunk_ref = chunk.as_slice();
         retry_raw_write(
             &self.control,
@@ -404,16 +398,21 @@ impl UnitTally {
             .push((Bytes::copy_from_slice(tree_key.as_bytes()), tree_id, root));
     }
 
-    /// Accounts encoded internal partitions and streams them.
-    fn send_upper(
-        &mut self,
-        enc: crate::bulk::sharded::EncodedUpperTree,
-        sender: &ChunkCommitSender,
-    ) -> Result<()> {
+    /// Accounts encoded Leaf Partitions: their Leaf Entries, KVs, membership, and
+    /// partition definitions.
+    fn add_leaves(&mut self, enc: &EncodedLeafBatch) {
+        self.leaf_entries += enc.records;
+        self.kvs += enc.kvs.len() as u64;
+        self.entry += enc.membership_digest;
+        self.partition += enc.edge_def_digest;
+    }
+
+    /// Accounts encoded internal partitions: their KVs, partition definitions, and Child
+    /// Entries.
+    fn add_upper(&mut self, enc: &EncodedUpperTree) {
         self.kvs += enc.kvs.len() as u64;
         self.partition += enc.edge_def_digest;
         self.child += enc.edge_ref_digest;
-        sender.send_kvs_blocking(enc.kvs)
     }
 
     /// Seals the tally into a receipt in canonical list order.
@@ -514,7 +513,8 @@ impl UnitContext<'_> {
                 threads,
                 check,
             )?;
-            tally.send_upper(enc, sender)?;
+            tally.add_upper(&enc);
+            sender.send_kvs_blocking(enc.kvs)?;
         }
         Ok(())
     }
@@ -558,7 +558,8 @@ impl UnitContext<'_> {
         let mut tally = UnitTally::default();
         let mut leaf_locs = Vec::with_capacity(built.leaves.len());
 
-        match self.map.shard_role(shard)? {
+        let role = self.map.shard_role(shard)?;
+        match role {
             ShardRole::SelfContained => {
                 let mut kvs = Vec::new();
                 let mut start = 0;
@@ -615,10 +616,8 @@ impl UnitContext<'_> {
                         )?;
                         tally.add_manifest(tree_key, tree_id, pk);
                         tally.add_span(tree_id, pk, pk);
-                        tally.leaf_entries += enc_leaf.records;
-                        tally.entry += enc_leaf.membership_digest;
-                        tally.partition += enc_leaf.edge_def_digest;
-                        tally.kvs += 2 + enc_leaf.kvs.len() as u64;
+                        tally.kvs += 2;
+                        tally.add_leaves(&enc_leaf);
                         kvs.push(planned.tree_manifest_kv);
                         kvs.push(planned.tree_reverse_kv);
                         kvs.extend(enc_leaf.kvs);
@@ -660,18 +659,16 @@ impl UnitContext<'_> {
                         kvs.push(planned.tree_manifest_kv);
                         kvs.push(planned.tree_reverse_kv);
 
-                        let enc_root = encode_upper_tree_nodes(
+                        let enc_upper = encode_upper_tree_nodes(
                             self.manifest,
                             tree_id,
-                            &planned.internal_nodes[..1],
+                            &planned.internal_nodes,
                             self.hard_limits,
                             self.parallelism,
                             check,
                         )?;
-                        tally.kvs += enc_root.kvs.len() as u64;
-                        tally.partition += enc_root.edge_def_digest;
-                        tally.child += enc_root.edge_ref_digest;
-                        kvs.extend(enc_root.kvs);
+                        tally.add_upper(&enc_upper);
+                        kvs.extend(enc_upper.kvs);
 
                         let mut assignments = Vec::with_capacity(run.len());
                         for i in 0..run.len() {
@@ -692,26 +689,8 @@ impl UnitContext<'_> {
                             self.hard_limits,
                             check,
                         )?;
-                        tally.leaf_entries += enc_leaves.records;
-                        tally.kvs += enc_leaves.kvs.len() as u64;
-                        tally.entry += enc_leaves.membership_digest;
-                        tally.partition += enc_leaves.edge_def_digest;
+                        tally.add_leaves(&enc_leaves);
                         kvs.extend(enc_leaves.kvs);
-
-                        if planned.internal_nodes.len() > 1 {
-                            let enc_rest = encode_upper_tree_nodes(
-                                self.manifest,
-                                tree_id,
-                                &planned.internal_nodes[1..],
-                                self.hard_limits,
-                                self.parallelism,
-                                check,
-                            )?;
-                            tally.kvs += enc_rest.kvs.len() as u64;
-                            tally.partition += enc_rest.edge_def_digest;
-                            tally.child += enc_rest.edge_ref_digest;
-                            kvs.extend(enc_rest.kvs);
-                        }
                     }
 
                     if kvs.len() >= SELF_CONTAINED_FLUSH_KVS {
@@ -724,60 +703,17 @@ impl UnitContext<'_> {
                 kvs.sort_unstable_by(|a, b| a.0.cmp(&b.0));
                 sender.send_kvs_blocking(kvs)?;
             }
-            ShardRole::HeavyTwoLevel { tree } => {
+            ShardRole::HeavyTwoLevel { tree } | ShardRole::HeavyThreeLevel { tree } => {
+                let three_level = matches!(role, ShardRole::HeavyThreeLevel { .. });
                 let (tree_key, tree_id) = self.heavy_tree(tree)?;
                 if built.leaves.iter().any(|l| l.tree_key != *tree_key) {
                     return Err(corrupt());
                 }
+                // Leaves take the first keys of the shard's slice; a 3-level shard's level-2
+                // nodes take the keys after them, so its leaves leave at least one spare.
                 let base = shard_key_base(shard);
                 let count = built.leaves.len() as u64;
-                if count > SHARD_KEY_STRIDE {
-                    return Err(Error::new(ErrorKind::LimitExceeded));
-                }
-                let mut assignments = Vec::with_capacity(built.leaves.len());
-                let mut upper_entries = Vec::with_capacity(built.leaves.len());
-                for (i, leaf) in built.leaves.iter().enumerate() {
-                    let pk = PartitionKey::new(base + i as u64).map_err(|_| corrupt())?;
-                    leaf_locs.push((tree_id, pk));
-                    assignments.push(LeafAssignment {
-                        tree_id,
-                        partition_key: pk,
-                        parent_hint: Some(PartitionKey::INITIAL_ROOT),
-                        is_single_leaf_root: false,
-                    });
-                    upper_entries.push((pk, leaf.centroid.clone()));
-                }
-                let enc = encode_leaf_slice(
-                    self.manifest,
-                    &built.rows,
-                    &built.leaves,
-                    &assignments,
-                    self.hard_limits,
-                    check,
-                )?;
-                tally.leaf_entries = enc.records;
-                tally.kvs = enc.kvs.len() as u64;
-                tally.entry = enc.membership_digest;
-                tally.partition = enc.edge_def_digest;
-                tally.add_span(
-                    tree_id,
-                    PartitionKey::new(base).map_err(|_| corrupt())?,
-                    PartitionKey::new(base + count - 1).map_err(|_| corrupt())?,
-                );
-                sender.send_kvs_blocking(enc.kvs)?;
-                sink.put_shard_upper(tree, shard, upper_entries)?;
-            }
-            ShardRole::HeavyThreeLevel { tree } => {
-                let (tree_key, tree_id) = self.heavy_tree(tree)?;
-                if built.leaves.iter().any(|l| l.tree_key != *tree_key) {
-                    return Err(corrupt());
-                }
-                let base = shard_key_base(shard);
-                let key_limit = base
-                    .checked_add(SHARD_KEY_STRIDE)
-                    .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
-                let count = built.leaves.len() as u64;
-                if count >= SHARD_KEY_STRIDE {
+                if count > SHARD_KEY_STRIDE || (three_level && count == SHARD_KEY_STRIDE) {
                     return Err(Error::new(ErrorKind::LimitExceeded));
                 }
                 let mut leaf_children = Vec::with_capacity(built.leaves.len());
@@ -787,24 +723,38 @@ impl UnitContext<'_> {
                     leaf_children.push((pk, leaf.centroid.clone()));
                 }
                 let mut high_water = base + count - 1;
-                let l2_nodes = plan_shard_level2(
-                    self.kernel,
-                    self.params(),
-                    leaf_children,
-                    &mut high_water,
-                    key_limit,
-                    check,
-                )?;
-                let mut leaf_parents: HashMap<PartitionKey, PartitionKey> =
-                    HashMap::with_capacity(built.leaves.len());
-                for node in &l2_nodes {
-                    for &(child_pk, _) in &node.children {
-                        leaf_parents.insert(child_pk, node.partition);
+                // `ShardUpper` carries a 3-level shard's level-2 nodes, else its leaves, whose
+                // parent is then the tree top's `INITIAL_ROOT`.
+                let (l2_nodes, mut upper_entries, leaf_parents) = if three_level {
+                    let key_limit = base
+                        .checked_add(SHARD_KEY_STRIDE)
+                        .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
+                    let l2_nodes = plan_shard_level2(
+                        self.kernel,
+                        self.params(),
+                        leaf_children,
+                        &mut high_water,
+                        key_limit,
+                        check,
+                    )?;
+                    let mut leaf_parents: HashMap<PartitionKey, PartitionKey> =
+                        HashMap::with_capacity(built.leaves.len());
+                    for node in &l2_nodes {
+                        for &(child_pk, _) in &node.children {
+                            leaf_parents.insert(child_pk, node.partition);
+                        }
                     }
-                }
+                    (l2_nodes, Vec::new(), leaf_parents)
+                } else {
+                    (Vec::new(), leaf_children, HashMap::new())
+                };
                 let mut assignments = Vec::with_capacity(built.leaves.len());
                 for &(tid, pk) in &leaf_locs {
-                    let parent = *leaf_parents.get(&pk).ok_or_else(corrupt)?;
+                    let parent = if three_level {
+                        *leaf_parents.get(&pk).ok_or_else(corrupt)?
+                    } else {
+                        PartitionKey::INITIAL_ROOT
+                    };
                     assignments.push(LeafAssignment {
                         tree_id: tid,
                         partition_key: pk,
@@ -820,10 +770,7 @@ impl UnitContext<'_> {
                     self.hard_limits,
                     check,
                 )?;
-                tally.leaf_entries = enc_leaves.records;
-                tally.kvs = enc_leaves.kvs.len() as u64;
-                tally.entry = enc_leaves.membership_digest;
-                tally.partition = enc_leaves.edge_def_digest;
+                tally.add_leaves(&enc_leaves);
                 tally.add_span(
                     tree_id,
                     PartitionKey::new(base).map_err(|_| corrupt())?,
@@ -838,10 +785,7 @@ impl UnitContext<'_> {
                     sender,
                     check,
                 )?;
-                let upper_entries = l2_nodes
-                    .into_iter()
-                    .map(|n| (n.partition, n.centroid))
-                    .collect();
+                upper_entries.extend(l2_nodes.into_iter().map(|n| (n.partition, n.centroid)));
                 sink.put_shard_upper(tree, shard, upper_entries)?;
             }
         }
@@ -953,11 +897,6 @@ pub(crate) fn emit_records_body(
     };
     // Global Record-ID uniqueness is verified per bucket before any of its KVs is sent.
     verify_bucket_locations(bucket, map, &mut locs)?;
-    if let SortedRecordSource::Spilled(ref spilled) = records
-        && spilled.len() != locs.len()
-    {
-        return Err(Error::invalid_argument());
-    }
 
     let mut tally = UnitTally {
         records: locs.len() as u64,
@@ -982,7 +921,7 @@ pub(crate) fn emit_records_body(
                 source::encode_serving_parts(manifest, &mut rec)?
             }
             SortedRecordSource::Spilled(spilled) => {
-                let (actual_id, raw) = spilled.next_frame()?.ok_or_else(corrupt)?;
+                let (actual_id, raw) = spilled.next_frame()?.ok_or_else(Error::invalid_argument)?;
                 if actual_id != expected_id {
                     return Err(Error::invalid_argument());
                 }
@@ -1037,11 +976,9 @@ pub(crate) fn emit_records_body(
                 return Err(Error::invalid_argument());
             }
         }
-        // The frame count already matched `locs`, so this is unreachable short of
-        // a corrupt spill index.
         SortedRecordSource::Spilled(spilled) => {
             if spilled.next_frame()?.is_some() {
-                return Err(corrupt());
+                return Err(Error::invalid_argument());
             }
         }
     }
@@ -1071,7 +1008,6 @@ mod tests {
             backend: Arc::new(FailingBackend),
             control: OperationOptions::default(),
             writer_lanes: 2,
-            commit_sem: Arc::new(Semaphore::new(2)),
             admission: CpuAdmission(None, std::marker::PhantomData),
             manifest: test_manifest(1, IndexConfig::new(2, Metric::L2).unwrap(), [0; 32]),
             fence: WriteFence {

@@ -148,7 +148,7 @@ impl fmt::Debug for SplitCentroids {
 /// locks and changes nothing, so any failure leaves the searchable source
 /// intact. The transaction is consumed and closed after loading, before the
 /// in-memory Lloyd rounds begin.
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(feature = "test-support")]
 pub async fn train_split_centroids<T: ReadOps>(
     mut txn: ReadLogicalTxn<'_, T>,
     tree_id: TreeId,
@@ -163,7 +163,15 @@ pub async fn train_split_centroids<T: ReadOps>(
         source,
     )
     .await?;
-    train_split_centroids_observed(txn, tree_id, source, header, None, None).await
+    if header.level() == 1 {
+        Ok(
+            train_leaf_split_snapshot(txn, tree_id, source, header, None)
+                .await?
+                .centroids,
+        )
+    } else {
+        train_internal_split_centroids(txn, tree_id, source, header, None, None).await
+    }
 }
 
 /// Row-major training vector matrix (`n * dim`), borrowing warm cached
@@ -225,10 +233,11 @@ pub(crate) struct CompleteLeafSplit {
     pub routings: Vec<f32>,
 }
 
-/// Loads a level-1 `Ready` leaf from the caller's read snapshot, trains
-/// `(left, right)` centroids bit-identical to [`train_split_centroids_observed`],
-/// and, for a leaf of at most [`LEAF_TRAINING_SAMPLE`] entries, assigns every
-/// entry with the exact [`super::split::SplitBalance`] policy.
+/// Loads a level-1 `Ready` leaf from the caller's read snapshot, trains its
+/// `(left, right)` centroids, and, for a leaf of at most
+/// [`LEAF_TRAINING_SAMPLE`] entries, assigns every entry with the exact
+/// [`super::split::SplitBalance`] policy. A larger leaf trains from a
+/// deterministic stride sample and carries no assignment.
 ///
 /// Drops the read transaction before running Lloyd rounds and offloads large
 /// vector matrices to `tokio::task::spawn_blocking`.
@@ -284,9 +293,10 @@ pub(crate) async fn train_leaf_split_snapshot<T: ReadOps>(
     })
 }
 
-/// Runs bit-identical leaf centroid training, then assigns every preprocessed
-/// routing vector in `flat` with the exact `SplitBalance` policy against the
-/// quantized (persisted) target centroids.
+/// Runs leaf centroid training (the [`train_flat_sorted`] protocol on the
+/// borrowed matrix), then assigns every preprocessed routing vector in `flat`
+/// with the exact `SplitBalance` policy against the quantized (persisted)
+/// target centroids.
 fn train_and_partition_leaf(
     kernel: &VectorKernel,
     flat: &[f32],
@@ -323,10 +333,12 @@ fn train_and_partition_leaf(
     Ok((centroids, assign_left))
 }
 
-/// Trains the two split target centroids for `source` reusing the already
-/// validated source `header` from the caller's read snapshot, optional
-/// epoch-validated [`PartitionCache`], and optional maintenance cancellation.
-pub(crate) async fn train_split_centroids_observed<T: ReadOps>(
+/// Trains the two split target centroids for the internal (level > 1)
+/// `source` from its Child Entry centroids, reusing the already validated
+/// source `header` from the caller's read snapshot, optional epoch-validated
+/// [`PartitionCache`], and optional maintenance cancellation. Leaves train
+/// through [`train_leaf_split_snapshot`].
+pub(crate) async fn train_internal_split_centroids<T: ReadOps>(
     mut txn: ReadLogicalTxn<'_, T>,
     tree_id: TreeId,
     source: PartitionKey,
@@ -334,19 +346,12 @@ pub(crate) async fn train_split_centroids_observed<T: ReadOps>(
     cache: Option<&PartitionCache>,
     cancel: Option<&CancellationToken>,
 ) -> Result<SplitCentroids> {
+    debug_assert!(header.level() > 1, "leaves train from a leaf snapshot");
     check_cancel(cancel)?;
     let manifest = txn.require_manifest()?;
     let kernel_arc = manifest.vector_kernel_arc()?;
-    let vectors = if header.level() == 1 {
-        let sample = header.entry_count().min(LEAF_TRAINING_SAMPLE);
-        TrainingVectors::Owned(
-            load_leaf_rows(&mut txn, manifest, tree_id, source, header, sample, cancel)
-                .await?
-                .1,
-        )
-    } else {
-        load_internal_source(&mut txn, manifest, tree_id, source, header, cache, cancel).await?
-    };
+    let vectors =
+        load_internal_source(&mut txn, manifest, tree_id, source, header, cache, cancel).await?;
     drop(txn);
     train_vectors(kernel_arc, header.level(), vectors, cancel).await
 }
@@ -1257,7 +1262,7 @@ mod tests {
         // Warm epoch hit must succeed with zero scans (MockReadTxn::with_failing_scans).
         let read =
             ReadLogicalTxn::for_index(MockReadTxn::new(Vec::new()).with_failing_scans(), &manifest);
-        let trained = train_split_centroids_observed(read, tree, pk(1), header, Some(&cache), None)
+        let trained = train_internal_split_centroids(read, tree, pk(1), header, Some(&cache), None)
             .await
             .expect("warm cache hit skips KV scan");
         let mut xs = [
@@ -1291,7 +1296,7 @@ mod tests {
         .unwrap();
         let read = ReadLogicalTxn::for_index(MockReadTxn::new(rows), &manifest);
         let scanned =
-            train_split_centroids_observed(read, tree, pk(1), stale_header, Some(&cache), None)
+            train_internal_split_centroids(read, tree, pk(1), stale_header, Some(&cache), None)
                 .await
                 .expect("stale epoch falls back to raw scan");
         assert_eq!(scanned, trained);
@@ -1339,7 +1344,7 @@ mod tests {
             .expect("reference train");
         let read =
             ReadLogicalTxn::for_index(MockReadTxn::new(Vec::new()).with_failing_scans(), &manifest);
-        let actual = train_split_centroids_observed(read, tree, pk(1), header, Some(&cache), None)
+        let actual = train_internal_split_centroids(read, tree, pk(1), header, Some(&cache), None)
             .await
             .expect("offloaded training succeeds");
         assert!(actual == expected.quantize().expect("quantize reference"));
@@ -1349,14 +1354,16 @@ mod tests {
         let read =
             ReadLogicalTxn::for_index(MockReadTxn::new(Vec::new()).with_failing_scans(), &manifest);
         let err =
-            train_split_centroids_observed(read, tree, pk(1), header, Some(&cache), Some(&cancel))
+            train_internal_split_centroids(read, tree, pk(1), header, Some(&cache), Some(&cancel))
                 .await
                 .expect_err("cancelled");
         assert_eq!(err.kind(), ErrorKind::Cancelled);
     }
 
+    /// A leaf small enough to plan atomically carries its snapshot epoch and
+    /// a balanced assignment of every entry, for every metric.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn leaf_split_snapshot_matches_train_split_centroids_across_metrics() {
+    async fn small_leaf_split_snapshot_plans_every_entry_across_metrics() {
         use crate::search::rabitq::ValidatedRaBitQ;
         use crate::storage::values::{LeafEntry, VectorRecord};
 
@@ -1411,32 +1418,11 @@ mod tests {
             }
             rows.sort_by(|a, b| a.0.cmp(&b.0));
 
-            let ref_read = ReadLogicalTxn::for_index(MockReadTxn::new(rows.clone()), &manifest);
-            let baseline = train_split_centroids(ref_read, tree, pk(1))
-                .await
-                .expect("baseline train");
-
-            let atomic_read = ReadLogicalTxn::for_index(MockReadTxn::new(rows), &manifest);
-            let planned = train_leaf_split_snapshot(atomic_read, tree, pk(1), header, None)
+            let read = ReadLogicalTxn::for_index(MockReadTxn::new(rows), &manifest);
+            let planned = train_leaf_split_snapshot(read, tree, pk(1), header, None)
                 .await
                 .expect("leaf split snapshot plan");
 
-            assert_eq!(
-                planned.centroids.left().components(),
-                baseline.left().components()
-            );
-            assert_eq!(
-                planned.centroids.right().components(),
-                baseline.right().components()
-            );
-            assert_eq!(
-                planned.centroids.left().dispersion().to_bits(),
-                baseline.left().dispersion().to_bits()
-            );
-            assert_eq!(
-                planned.centroids.right().dispersion().to_bits(),
-                baseline.right().dispersion().to_bits()
-            );
             assert_eq!(planned.snapshot_epoch, 9);
             let complete = planned
                 .complete

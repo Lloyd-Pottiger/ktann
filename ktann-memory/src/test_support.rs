@@ -201,10 +201,6 @@ pub struct OperationCounts {
     /// `protect` calls, including those made by the read-and-protect
     /// conveniences.
     pub protect: usize,
-    /// `put` calls.
-    pub put: usize,
-    /// `delete` calls.
-    pub delete: usize,
     /// `batch_mutate` calls.
     pub batch_mutate: usize,
     /// `scan` calls.

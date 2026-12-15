@@ -23,7 +23,7 @@ use crate::storage::backend::ReadOps;
 use crate::storage::values::ValueCodec;
 
 use super::CoopBudget;
-use super::cache::{CacheKeyRef, CachedRecordInstall, PartitionCache, record_entry_bytes};
+use super::cache::{CachedRecordInstall, PartitionCache, record_entry_bytes};
 use super::candidates::{LeafCandidate, LeafRef};
 use super::numeric::{ExactQuery, compare_finite, decode_canonical_le_f32s};
 
@@ -235,7 +235,7 @@ pub(crate) async fn exact_rerank_validated<T: ReadOps>(
                     let (tree_id, ready) = provenance(candidate, trees);
                     let id_bytes = candidate.record_id().as_ref();
                     let entry_bytes = record_entry_bytes(id_bytes.len(), dimension);
-                    let key = CacheKeyRef::record(index, tree_id, ready.partition, id_bytes);
+                    let key = (index, tree_id, ready.partition, id_bytes);
                     cache
                         .should_admit_record(key, entry_bytes, pending_install_bytes)
                         .then_some((tree_id, ready, entry_bytes))

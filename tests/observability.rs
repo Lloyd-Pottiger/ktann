@@ -19,7 +19,6 @@ use ktann::api::{
     Value, VerifyOptions,
 };
 use ktann::runtime::Runtime;
-use ktann::storage::backend::{Backend, WriteTxn};
 use ktann::storage::keys;
 use tokio_util::sync::CancellationToken;
 
@@ -30,6 +29,7 @@ mod observe;
 mod support;
 
 use observe::{CounterSeries, audit_lock, capture};
+use support::builders::raw_put;
 use support::{CommitFault, MemoryBackend, TestConfig, audit};
 
 /// Canary-shaped sensitive values covering Index Names, Tree Keys (`bucket`),
@@ -133,14 +133,6 @@ fn has_series(series: &[(String, Vec<(String, String)>)], name: &str, labels: &[
             .any(|(series_name, series_labels)| series_name == name && *series_labels == expected),
         "missing series {name} with labels {labels:?}; captured: {series:?}"
     );
-}
-
-async fn raw_put(backend: &MemoryBackend, key: Vec<u8>) {
-    let mut txn = backend.begin_write().await.expect("begin write");
-    txn.put(Bytes::from(key), Bytes::from_static(b"garbage"))
-        .await
-        .expect("raw put");
-    txn.commit().await.expect("commit");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -512,14 +504,19 @@ async fn telemetry_redaction_and_metric_contract_cover_all_paths() {
 
     let mut malformed = keys::manifest_key(dirty.logical_index_id());
     malformed.push(0x00);
-    raw_put(&backend, malformed).await;
+    raw_put(&backend, malformed, Bytes::from_static(b"garbage")).await;
     let dirty_report = dirty
         .verify(VerifyOptions::default())
         .await
         .expect("verify");
     assert_eq!(dirty_report.issues.len(), 1);
 
-    raw_put(&backend, keys::manifest_key(dirty.logical_index_id())).await;
+    raw_put(
+        &backend,
+        keys::manifest_key(dirty.logical_index_id()),
+        Bytes::from_static(b"garbage"),
+    )
+    .await;
     assert_eq!(
         dirty
             .search(search_request(2))

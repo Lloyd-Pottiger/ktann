@@ -31,16 +31,8 @@ use ktann::storage::values::{
 use ktann::storage::{ReadLogicalTxn, WriteLogicalTxn};
 use tokio_util::sync::CancellationToken;
 
-use crate::support::builders::{header_entries, tree_id_of};
+use crate::support::builders::{header_entries, pk, raw_put, tree_id_of, tree_key};
 use crate::support::{MemoryBackend, TestConfig, audit};
-
-fn pk(value: u64) -> PartitionKey {
-    PartitionKey::new(value).expect("test Partition Key is nonzero")
-}
-
-fn tree_key(bucket: i64) -> TreeKey {
-    TreeKey::encode(&[DataType::I64], &[Value::I64(bucket)]).expect("valid tree key")
-}
 
 /// A one-dimensional L2 index: `bucket` is the Tree Key field and `score` a
 /// nullable non-key field for projection coverage.
@@ -147,12 +139,6 @@ async fn typed_put(
     txn.commit().await.expect("commit");
 }
 
-async fn raw_put(backend: &MemoryBackend, key: Vec<u8>, value: Bytes) {
-    let mut txn = backend.begin_write().await.expect("begin write");
-    txn.put(Bytes::from(key), value).await.expect("raw put");
-    txn.commit().await.expect("commit");
-}
-
 async fn raw_delete(backend: &MemoryBackend, key: Vec<u8>) {
     let mut txn = backend.begin_write().await.expect("begin write");
     txn.delete(Bytes::from(key)).await.expect("raw delete");
@@ -223,13 +209,11 @@ async fn healthy_index_verifies_complete_and_writes_nothing() {
     assert_eq!(report.objects.vector_records, 6);
     assert_eq!(report.objects.record_locations, 6);
     assert_eq!(report.objects.entries, 6);
-    // Three root leaves, each with a Header, a Leaf Counter, and a LeafCenter
-    // (transition state is inline).
-    assert_eq!(report.objects.partitions, 9);
     // The namespace allocator, index KeyAllocator, Manifest, six Record/Location
     // pairs, three Tree Manifests, three TreeReverse entries, nine partition
-    // bodies, six Leaf Entries, and the three Maintenance Hints the inserts
-    // marked (not yet confirmed by a sweep).
+    // bodies (a Header, a Leaf Counter, and a LeafCenter per root leaf), six
+    // Leaf Entries, and the three Maintenance Hints the inserts marked (not yet
+    // confirmed by a sweep).
     assert_eq!(report.objects.total, 39);
     assert_eq!(report.topology.trees, 3);
     assert_eq!(report.topology.partitions, 3);
@@ -242,8 +226,6 @@ async fn healthy_index_verifies_complete_and_writes_nothing() {
 
     // The audit is read-only: no mutation or clear calls reached the backend.
     let counts = backend.operation_counts();
-    assert_eq!(counts.put, 0);
-    assert_eq!(counts.delete, 0);
     assert_eq!(counts.batch_mutate, 0);
     assert_eq!(counts.clear_range, 0);
     assert!(counts.get > 0 && counts.scan > 0);
@@ -2196,8 +2178,8 @@ async fn tree_id_bijection_and_cross_tree_binding_invariants_are_verified() {
 
     // 5. Cross-tree record swap: swap r0's and r2's VectorRecord tree-key fields
     //    simultaneously so per-tree counts and RecordLocation <-> LeafEntry
-    //    conservation still match, catching the mismatch solely via the O(1)-RAM
-    //    `(tree_key, tree_id)` binding hash.
+    //    conservation still match, catching the mismatch solely via the Tree Key
+    //    hash each O(1)-RAM projection element binds to its tree.
     typed_put(
         &backend,
         &manifest,
@@ -2260,8 +2242,8 @@ async fn tree_id_bijection_and_cross_tree_binding_invariants_are_verified() {
 
     // 6. Compound corruption: delete TreeReverse(tid1), point TreeReverse(tid2)
     //    at a wrong TreeKey, AND swap r0's TreeKey field simultaneously. Per-tree
-    //    bijection and TreeManifest-derived binding hashes must report ALL THREE
-    //    defects independently without masking.
+    //    bijection and TreeManifest-derived projection hashes must report ALL
+    //    THREE defects independently without masking.
     raw_delete(&backend, keys::tree_reverse_key(index_id, tid1)).await;
     typed_put(
         &backend,

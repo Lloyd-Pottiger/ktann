@@ -264,11 +264,11 @@ async fn drive<B: Backend>(inner: &Arc<RuntimeInner<B>>, offer: &FixupOffer) -> 
             // Waits for a same-tree topology completion to provide a `Ready`
             // merge target; that completion's confirmation scan re-admits it.
             StepStatus::Stalled => return out.finish(FixupExecution::Stalled, None),
-            StepStatus::Began | StepStatus::Exposed | StepStatus::Drained => {
+            StepStatus::Began | StepStatus::Exposed { .. } | StepStatus::Drained { .. } => {
                 out.made_progress = true;
                 out.may_have_committed = true;
             }
-            StepStatus::TopologyCompleted => {
+            StepStatus::TopologyCompleted { .. } => {
                 out.made_progress = true;
                 out.may_have_committed = true;
                 return out.finish(FixupExecution::Settled, None);
@@ -305,9 +305,9 @@ fn observe_step(kind: FixupKind, step: &maintenance_fixup::StepResult) {
         Ok(outcome) => match outcome.status {
             StepStatus::Idle => FixupStepResult::Idle,
             StepStatus::Began => FixupStepResult::Began,
-            StepStatus::Exposed => FixupStepResult::Exposed,
-            StepStatus::Drained => return,
-            StepStatus::TopologyCompleted => FixupStepResult::Completed,
+            StepStatus::Exposed { .. } => FixupStepResult::Exposed,
+            StepStatus::Drained { .. } => return,
+            StepStatus::TopologyCompleted { .. } => FixupStepResult::Completed,
             StepStatus::Stalled => FixupStepResult::Stalled,
         },
         Err(_) => FixupStepResult::Failed,

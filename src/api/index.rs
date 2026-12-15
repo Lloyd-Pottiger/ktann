@@ -108,13 +108,8 @@ impl<B: Backend> Index<B> {
     /// Runtime's bounded contention policy, and a commit of unknown outcome is
     /// returned as [`ErrorKind::CommitOutcomeUnknown`] without a retry.
     pub async fn insert(&self, record: Record) -> Result<()> {
-        let operation_options = self.operation.clone();
         match self
-            .run_single_mutation(
-                Operation::Insert,
-                Mutation::Insert(record),
-                operation_options,
-            )
+            .run_single_mutation(Operation::Insert, Mutation::Insert(record))
             .await?
         {
             MutationOutcome::Inserted => Ok(()),
@@ -131,13 +126,8 @@ impl<B: Backend> Index<B> {
     /// payload, which stays distinct from absence. Validation, retry, and
     /// commit-outcome behavior match [`insert`](Self::insert).
     pub async fn upsert(&self, record: Record) -> Result<UpsertResult> {
-        let operation_options = self.operation.clone();
         match self
-            .run_single_mutation(
-                Operation::Upsert,
-                Mutation::Upsert(record),
-                operation_options,
-            )
+            .run_single_mutation(Operation::Upsert, Mutation::Upsert(record))
             .await?
         {
             MutationOutcome::Upserted { replaced: true } => Ok(UpsertResult::Replaced),
@@ -153,9 +143,8 @@ impl<B: Backend> Index<B> {
     /// Leaf Entry, and any Opaque Payload. Validation, retry, and
     /// commit-outcome behavior match [`insert`](Self::insert).
     pub async fn delete(&self, id: Bytes) -> Result<bool> {
-        let operation_options = self.operation.clone();
         match self
-            .run_single_mutation(Operation::Delete, Mutation::Delete(id), operation_options)
+            .run_single_mutation(Operation::Delete, Mutation::Delete(id))
             .await?
         {
             MutationOutcome::Deleted { existed } => Ok(existed),
@@ -173,13 +162,11 @@ impl<B: Backend> Index<B> {
     /// position and no partial outcomes. Retry and commit-outcome behavior
     /// match [`insert`](Self::insert).
     pub async fn batch_mutate(&self, mut mutations: Vec<Mutation>) -> Result<Vec<MutationOutcome>> {
-        let operation_options = self.operation.clone();
         self.validate(&mut mutations)?;
         if mutations.is_empty() {
             return Ok(Vec::new());
         }
-        self.run_mutations(Operation::BatchMutate, mutations, operation_options)
-            .await
+        self.run_mutations(Operation::BatchMutate, mutations).await
     }
 
     /// Runs one bounded approximate search over one consistent snapshot.
@@ -209,9 +196,14 @@ impl<B: Backend> Index<B> {
     /// whole operation; search never commits, so they surface as errors, never
     /// partial state.
     pub async fn search(&self, request: SearchRequest) -> Result<SearchOutcome> {
-        let operation_options = self.operation.clone();
-        self.execute_search(self.prepare_search(request)?, operation_options)
-            .await
+        let prepared = self.prepare_search(request)?;
+        let retry = lifecycle::RetryPolicy::from_config(self.runtime.inner.config());
+        // Search is strictly read-only: pending Structure Maintenance is
+        // tracked by persisted `MaintenanceHint` keys and Foreground Mutations.
+        self.run_context_read_inline(Operation::Search, async |context| {
+            search::search(context, &self.manifest, prepared, retry).await
+        })
+        .await
     }
 
     /// Shares validation and preprocessing across production and diagnostic
@@ -240,12 +232,12 @@ impl<B: Backend> Index<B> {
         &self.manifest
     }
 
-    /// Executes a read-only operation with a stack-owned [`OperationContext`]
-    /// observed under this index's identity.
+    /// Executes a read-only operation under this handle's operation control
+    /// with a stack-owned [`OperationContext`] observed under this index's
+    /// identity.
     pub(crate) async fn run_context_read_inline<T>(
         &self,
         operation: Operation,
-        options: OperationOptions,
         work: impl AsyncFnOnce(&OperationContext<B>) -> Result<T>,
     ) -> Result<T> {
         self.runtime
@@ -253,18 +245,18 @@ impl<B: Backend> Index<B> {
             .run_context_read_inline(
                 operation,
                 Some(self.manifest.logical_index_id()),
-                options,
+                self.operation.clone(),
                 work,
             )
             .await
     }
 
-    /// Executes a non-offloading read-only operation borrowing `&B` observed
-    /// under this index's identity.
+    /// Executes a non-offloading read-only operation under this handle's
+    /// operation control, borrowing `&B` and observed under this index's
+    /// identity.
     pub(crate) async fn run_borrowed_read_inline<T>(
         &self,
         operation: Operation,
-        options: OperationOptions,
         work: impl AsyncFnOnce(&B, &OperationOptions) -> Result<T>,
     ) -> Result<T> {
         self.runtime
@@ -272,24 +264,10 @@ impl<B: Backend> Index<B> {
             .run_borrowed_read_inline(
                 operation,
                 Some(self.manifest.logical_index_id()),
-                options,
+                self.operation.clone(),
                 work,
             )
             .await
-    }
-
-    async fn execute_search(
-        &self,
-        prepared: search::PreparedSearch,
-        operation_options: OperationOptions,
-    ) -> Result<SearchOutcome> {
-        let retry = lifecycle::RetryPolicy::from_config(self.runtime.inner.config());
-        // Search is strictly read-only: pending Structure Maintenance is
-        // tracked by persisted `MaintenanceHint` keys and Foreground Mutations.
-        self.run_context_read_inline(Operation::Search, operation_options, async |context| {
-            search::search(context, &self.manifest, prepared, retry).await
-        })
-        .await
     }
 
     /// Runs one bounded, read-only verification of this index.
@@ -324,8 +302,7 @@ impl<B: Backend> Index<B> {
     /// or filter values.
     pub async fn verify(&self, options: VerifyOptions) -> Result<VerifyReport> {
         options.validate()?;
-        let operation_options = self.operation.clone();
-        self.run_context_read_inline(Operation::Verify, operation_options, async |context| {
+        self.run_context_read_inline(Operation::Verify, async |context| {
             verify::verify(context, &self.manifest, options).await
         })
         .await
@@ -357,8 +334,7 @@ impl<B: Backend> Index<B> {
     ) -> Result<VerifyReport> {
         options.validate()?;
         let encoded_tree_key = self.encode_tree_key(tree_key)?;
-        let operation_options = self.operation.clone();
-        self.run_context_read_inline(Operation::Verify, operation_options, async |context| {
+        self.run_context_read_inline(Operation::Verify, async |context| {
             verify::verify_tree(context, &self.manifest, &encoded_tree_key, options).await
         })
         .await
@@ -392,8 +368,7 @@ impl<B: Backend> Index<B> {
     ) -> Result<VerifyReport> {
         options.validate()?;
         let encoded_tree_key = self.encode_tree_key(tree_key)?;
-        let operation_options = self.operation.clone();
-        self.run_context_read_inline(Operation::Verify, operation_options, async |context| {
+        self.run_context_read_inline(Operation::Verify, async |context| {
             verify::verify_partition(
                 context,
                 &self.manifest,
@@ -424,21 +399,19 @@ impl<B: Backend> Index<B> {
         &self,
         operation: Operation,
         mutation: Mutation,
-        operation_options: OperationOptions,
     ) -> Result<MutationOutcome> {
         let mut mutations = vec![mutation];
         self.validate(&mut mutations)?;
-        let outcomes = self
-            .run_mutations(operation, mutations, operation_options)
-            .await?;
+        let outcomes = self.run_mutations(operation, mutations).await?;
         match outcomes.into_iter().next() {
             Some(outcome) => Ok(outcome),
             None => Err(Error::new(ErrorKind::Backend)),
         }
     }
 
-    /// Executes a mutation batch and offers only its committed maintenance.
-    /// Losing maintenance discoveries does not affect correctness.
+    /// Executes a mutation batch under this handle's operation control and
+    /// offers only its committed maintenance. Losing maintenance discoveries
+    /// does not affect correctness.
     ///
     /// Every committed batch, and every batch whose commit outcome is unknown
     /// (it may have landed), requests a hint confirmation scan: source leaves a
@@ -447,7 +420,6 @@ impl<B: Backend> Index<B> {
         &self,
         operation: Operation,
         mutations: Vec<Mutation>,
-        operation_options: OperationOptions,
     ) -> Result<Vec<MutationOutcome>> {
         let retry = lifecycle::RetryPolicy::from_config(self.runtime.inner.config());
         let manifest = Arc::clone(&self.manifest);
@@ -457,7 +429,7 @@ impl<B: Backend> Index<B> {
             .run_foreground(
                 operation,
                 Some(self.manifest.logical_index_id()),
-                operation_options,
+                self.operation.clone(),
                 move |mut context| async move {
                     let report =
                         mutation::mutate(&mut context, &manifest, &mutations, retry, operation)
@@ -493,11 +465,10 @@ impl<B: Backend> Index<B> {
     /// immediately. The Opaque Payload projection is closed
     /// by [`GetOptions`].
     pub async fn get(&self, id: Bytes, options: GetOptions) -> Result<Option<StoredRecord>> {
-        let operation_options = self.operation.clone();
         validate_id(&id)?;
         let retry = lifecycle::RetryPolicy::from_config(self.runtime.inner.config());
         let include_payload = options.includes_payload();
-        self.run_borrowed_read_inline(Operation::Get, operation_options, async |backend, opts| {
+        self.run_borrowed_read_inline(Operation::Get, async |backend, opts| {
             reads::get_record(backend, opts, &self.manifest, id, include_payload, retry).await
         })
         .await
@@ -518,21 +489,16 @@ impl<B: Backend> Index<B> {
         ids: Vec<Bytes>,
         options: GetOptions,
     ) -> Result<Vec<Option<StoredRecord>>> {
-        let operation_options = self.operation.clone();
         validate_ids(&ids)?;
         if ids.is_empty() {
             return Ok(Vec::new());
         }
         let retry = lifecycle::RetryPolicy::from_config(self.runtime.inner.config());
         let include_payload = options.includes_payload();
-        self.run_borrowed_read_inline(
-            Operation::BatchGet,
-            operation_options,
-            async |backend, opts| {
-                reads::batch_get_records(backend, opts, &self.manifest, ids, include_payload, retry)
-                    .await
-            },
-        )
+        self.run_borrowed_read_inline(Operation::BatchGet, async |backend, opts| {
+            reads::batch_get_records(backend, opts, &self.manifest, ids, include_payload, retry)
+                .await
+        })
         .await
     }
 }

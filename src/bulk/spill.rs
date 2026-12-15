@@ -934,10 +934,6 @@ pub(crate) struct SortedSpillRecords {
 }
 
 impl SortedSpillRecords {
-    pub(crate) fn len(&self) -> usize {
-        self.entries.len()
-    }
-
     /// Reads the next raw canonical source frame in strict ascending Record-ID order.
     pub(crate) fn next_frame(&mut self) -> Result<Option<(Bytes, Bytes)>> {
         let Some((id, file_idx, offset, len)) = self.entries.get(self.pos) else {
@@ -1560,22 +1556,6 @@ impl RecordShuffleBatch {
             _ => Err(corrupt()),
         }
     }
-
-    /// Rejects spill files for a bucket the Shard Map counts as empty: source records
-    /// there mean the caller's source changed since Pass 2 (`InvalidArgument`, as in
-    /// resident mode); Wave 0 locations there are an internal inconsistency
-    /// (`Corruption`).
-    pub(crate) fn assert_empty_bucket(&self, bucket: u32) -> Result<()> {
-        if let RecordShuffleBatchKind::Spilled(rec, loc) = &self.0 {
-            if !loc.files_for(bucket)?.is_empty() {
-                return Err(corrupt());
-            }
-            if !rec.files_for(bucket)?.is_empty() {
-                return Err(Error::invalid_argument());
-            }
-        }
-        Ok(())
-    }
 }
 
 enum RecordShuffleCursorKind {
@@ -1761,7 +1741,6 @@ mod tests {
             let mut sorted = batch
                 .open_sorted_records(1, Arc::clone(&quota), &ok)
                 .unwrap();
-            assert_eq!(sorted.len(), 3);
             let mut ids = Vec::new();
             while let Some((id, _)) = sorted.next_frame().unwrap() {
                 ids.push(id);

@@ -168,14 +168,10 @@ pub(crate) async fn search<B: Backend>(
     if let Some(empty) = early_empty_search(context, &prepared)? {
         return Ok(empty);
     }
-    let backend = context.backend_ref();
-    let cache = context.partition_cache_ref();
     let prepared = &prepared;
     retry_read(&context.options, retry, || async move {
         search_attempt(
             context,
-            backend,
-            cache,
             handle_manifest,
             prepared,
             #[cfg(feature = "benchmark")]
@@ -198,15 +194,7 @@ pub(crate) async fn search_with_observer<B: Backend, O: SearchObserver>(
     if let Some(empty) = early_empty_search(context, &prepared)? {
         return Ok(empty);
     }
-    search_attempt(
-        context,
-        context.backend_ref(),
-        context.partition_cache_ref(),
-        handle_manifest,
-        &prepared,
-        Some(observer),
-    )
-    .await
+    search_attempt(context, handle_manifest, &prepared, Some(observer)).await
 }
 
 /// Checks caller control and short-circuits provably empty searches before
@@ -230,40 +218,15 @@ fn early_empty_search<B: Backend>(
 /// [`PreparedSearch`] state.
 async fn search_attempt<B: Backend>(
     context: &OperationContext<B>,
-    backend: &B,
-    cache: &PartitionCache,
     handle_manifest: &IndexManifest,
     prepared: &PreparedSearch,
     #[cfg(feature = "benchmark")] mut observer: Option<&mut (dyn SearchObserver + Send)>,
 ) -> Result<SearchOutcome> {
     let approximate_started = Instant::now();
-    let (mut txn, enumeration, prefetched_root_header) = match prepared
-        .plan
-        .as_ref()
-        .map(|plan| (plan, plan.single_exact_key()))
-    {
-        None => {
-            open_coalesced_search(
-                backend,
-                handle_manifest,
-                None,
-                &prepared.filter,
-                context.partition_cache_ref(),
-            )
-            .await?
-        }
-        Some((_, Some(tree_key))) => {
-            debug_assert!(prepared.budgets.scanned_tree_keys() >= 1);
-            open_coalesced_search(
-                backend,
-                handle_manifest,
-                Some(tree_key),
-                &prepared.filter,
-                context.partition_cache_ref(),
-            )
-            .await?
-        }
-        Some((plan, None)) => {
+    let backend = context.backend_ref();
+    let cache = context.partition_cache_ref();
+    let (mut txn, enumeration, prefetched_root_header) = match prepared.plan.as_ref() {
+        Some(plan) if plan.single_exact_key().is_none() => {
             // Coalesce Manifest validation with the first Tree Manifest
             // batch_get / batch_get_and_scan wave; enumeration still finishes
             // before traversal so budget use and specialization stay exact.
@@ -278,6 +241,14 @@ async fn search_attempt<B: Backend>(
             )
             .await?;
             (txn, enumeration, None)
+        }
+        // A zero-Tree-Key index or a single exact Tree Key opens its one tree
+        // directly.
+        plan => {
+            let tree_key = plan.and_then(TreeKeyPlan::single_exact_key);
+            debug_assert!(tree_key.is_none() || prepared.budgets.scanned_tree_keys() >= 1);
+            open_coalesced_search(backend, handle_manifest, tree_key, &prepared.filter, cache)
+                .await?
         }
     };
     context.checkpoint()?;

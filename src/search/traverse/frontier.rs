@@ -124,14 +124,6 @@ impl PartialEq for FrontierEntry {
 
 impl Eq for FrontierEntry {}
 
-/// One batch of funded frontier entries selected by [`Frontier::next_batch`].
-#[derive(Clone, Copy)]
-pub(super) struct BatchKind {
-    /// `true` only for promoted `EffectiveLeaves` waves (never for roots or
-    /// `TopB` beams).
-    pub(super) allow_early_stop: bool,
-}
-
 /// Pending traversal work and the identities of every frontier-admitted partition.
 pub(super) struct Frontier {
     /// Descending-sorted active frontier (nearest/smallest entry at the back for
@@ -149,10 +141,14 @@ pub(super) struct Frontier {
 impl Frontier {
     /// Seeds the frontier with every eligible tree's authoritative root
     /// (`roots[i]`) in descending order so tree `0` pops first in O(1).
+    ///
+    /// `effective_leaves` selects filtered `EffectiveLeaves` branch retention;
+    /// `None` keeps top-B beams.
     pub(super) fn seed(
         trees: &[TreeId],
         roots: &[PartitionKey],
         max_internal: u32,
+        effective_leaves: Option<EffectiveLeavesState>,
     ) -> Result<Self> {
         debug_assert_eq!(trees.len(), roots.len());
         if trees.len() > 1 {
@@ -185,7 +181,7 @@ impl Frontier {
         }
         Ok(Self {
             frontier,
-            pending: PendingLevels::top_b(max_internal),
+            pending: PendingLevels::new(max_internal, effective_leaves),
             referenced,
         })
     }
@@ -196,7 +192,9 @@ impl Frontier {
         out.extend(self.frontier.drain(start..).rev());
     }
 
-    /// Selects the next funded batch in deterministic order into `out`.
+    /// Selects the next funded batch in deterministic order into `out`,
+    /// returning whether it may stop early at the effective-leaf target (only
+    /// promoted `EffectiveLeaves` waves, never roots or `TopB` beams).
     ///
     /// Roots and non-root partitions (both leaves and internals) coalesce into
     /// one unified metadata wave bounded by `min(PARTITION_METADATA_BATCH, remaining)`.
@@ -204,7 +202,7 @@ impl Frontier {
         &mut self,
         remaining: u32,
         out: &mut Vec<FrontierEntry>,
-    ) -> Result<Option<BatchKind>> {
+    ) -> Result<Option<bool>> {
         if remaining == 0 {
             return Ok(None);
         }
@@ -225,20 +223,12 @@ impl Frontier {
             .take_while(|entry| entry.is_root() == is_root)
             .count();
         self.drain_tail(count, out);
-        Ok(Some(BatchKind {
-            allow_early_stop: !is_root && self.pending.retains_branches(),
-        }))
+        Ok(Some(!is_root && self.pending.retains_branches()))
     }
 
     /// Includes selected children not yet promoted to the active depth.
     pub(super) fn has_pending(&self) -> bool {
         !self.frontier.is_empty() || self.pending.has_work()
-    }
-
-    /// Enables predicate-aware branch retention before the first visit.
-    pub(super) fn enable_continuation(&mut self, leaf_beam: u32, visits: u32) {
-        let max_internal = self.pending.max_internal;
-        self.pending = PendingLevels::effective_leaves(leaf_beam, max_internal, visits);
     }
 
     /// Returns whether the forest-wide `EffectiveLeaves` target is satisfied.
@@ -251,8 +241,9 @@ impl Frontier {
         self.pending.remaining_effective_allowance()
     }
 
-    /// Returns the deterministic per-filtered-leaf credit estimate, snapshotted
-    /// before a sub-batch's `prepare_visit` calls advance `leaf_visits`.
+    /// Returns the deterministic per-filtered-leaf credit estimate (at least
+    /// `1`), snapshotted before a sub-batch's `prepare_visit` calls advance
+    /// `leaf_visits`.
     pub(super) fn estimated_may_match_credit(&self) -> u64 {
         self.pending.estimated_may_match_credit()
     }
@@ -424,7 +415,7 @@ impl Frontier {
 /// trees cannot starve deeper trees of their distance-ordered leaves.
 /// `effective_credit` and `wasted_credit_since_expand` are in fixed-point
 /// units of [`CREDIT_SCALE`] (`1.0` full leaf = `CREDIT_SCALE`).
-struct EffectiveLeavesState {
+pub(super) struct EffectiveLeavesState {
     leaf_beam: u32,
     target_credit: u64,
     visit_limit: usize,
@@ -438,7 +429,9 @@ struct EffectiveLeavesState {
 }
 
 impl EffectiveLeavesState {
-    fn new(leaf_beam: u32, visit_limit: u32) -> Self {
+    /// Starts a search targeting `leaf_beam` effective leaves within
+    /// `visit_limit` partition visits.
+    pub(super) fn new(leaf_beam: u32, visit_limit: u32) -> Self {
         Self {
             leaf_beam,
             target_credit: u64::from(leaf_beam).saturating_mul(CREDIT_SCALE),
@@ -493,19 +486,10 @@ struct PendingLevels {
 }
 
 impl PendingLevels {
-    fn top_b(max_internal: u32) -> Self {
+    fn new(max_internal: u32, effective: Option<EffectiveLeavesState>) -> Self {
         Self {
             max_internal,
-            effective: None,
-            buckets: BTreeMap::new(),
-            pending_capacity: 0,
-        }
-    }
-
-    fn effective_leaves(leaf_beam: u32, max_internal: u32, visit_limit: u32) -> Self {
-        Self {
-            max_internal,
-            effective: Some(EffectiveLeavesState::new(leaf_beam, visit_limit)),
+            effective,
             buckets: BTreeMap::new(),
             pending_capacity: 0,
         }
@@ -1031,7 +1015,10 @@ mod tests {
     use std::collections::{BTreeSet, HashSet};
     use std::num::NonZeroU32;
 
-    use super::{ErrorKind, Frontier, FrontierEntry, PartitionKey, PendingBucket, PendingLevels};
+    use super::{
+        EffectiveLeavesState, ErrorKind, Frontier, FrontierEntry, PartitionKey, PendingBucket,
+        PendingLevels,
+    };
     use crate::storage::test_support::pk;
 
     impl PendingLevels {
@@ -1051,6 +1038,13 @@ mod tests {
         }
     }
 
+    fn effective_leaves(leaf_beam: u32, visit_limit: u32) -> PendingLevels {
+        PendingLevels::new(
+            16_384,
+            Some(EffectiveLeavesState::new(leaf_beam, visit_limit)),
+        )
+    }
+
     fn entry(tree: u32, level: u32, partition: u64, distance: f64) -> FrontierEntry {
         FrontierEntry {
             distance,
@@ -1062,7 +1056,7 @@ mod tests {
 
     #[test]
     fn bounded_merge_matches_full_exposure_without_full_beam_allocation() {
-        let mut state = Frontier::seed(&[], &[], 16_384).unwrap();
+        let mut state = Frontier::seed(&[], &[], 16_384, None).unwrap();
         // A very wide request over many tiny trees must grow with actual
         // entries, sharing one forest-wide level bucket.
         let cap = state.pending.cap_for(1, 16_384, 16_384);
@@ -1094,7 +1088,7 @@ mod tests {
         );
 
         for width in [1, 4, 17, 128] {
-            let mut state = Frontier::seed(&[], &[], 16_384).unwrap();
+            let mut state = Frontier::seed(&[], &[], 16_384, None).unwrap();
             let mut all = Vec::new();
             // Deliberately interleave parents and ties; the independent oracle
             // materializes every candidate and sorts once after full exposure.
@@ -1166,7 +1160,7 @@ mod tests {
     fn visit_bound_preserves_every_funded_candidate() {
         for budget in 1..=16 {
             for beam in [1, 3, 20] {
-                let mut state = PendingLevels::effective_leaves(beam, 16_384, budget);
+                let mut state = effective_leaves(beam, budget);
                 let mut all = Vec::new();
                 let remaining = budget - 1;
                 let cap = state.cap_for(1, beam, remaining);
@@ -1203,7 +1197,7 @@ mod tests {
     #[test]
     fn later_parents_preserve_the_remaining_funded_prefix() {
         let budget = 20;
-        let mut state = PendingLevels::effective_leaves(1, 16_384, budget);
+        let mut state = effective_leaves(1, budget);
         let mut reference = BTreeSet::new();
         let mut referenced = HashSet::new();
         let mut remaining = budget - 1;
@@ -1240,7 +1234,7 @@ mod tests {
 
     #[test]
     fn top_b_promote_bounds_by_remaining_in_global_distance_order() {
-        let mut state = PendingLevels::top_b(16_384);
+        let mut state = PendingLevels::new(16_384, None);
         let mut all = Vec::new();
         // Interleave distances across 10 trees: the shared level bucket keeps
         // the forest-wide nearest prefix rather than per-tree prefixes.
@@ -1270,7 +1264,7 @@ mod tests {
 
     #[test]
     fn promote_rejects_duplicate_selected_edge_and_ancestor_cycle() {
-        let mut state = PendingLevels::top_b(16_384);
+        let mut state = PendingLevels::new(16_384, None);
         state.push_bounded(1, entry(0, 1, 4, 0.0), 8).unwrap();
         state.push_bounded(1, entry(0, 1, 4, 0.0), 8).unwrap();
         let mut frontier = Vec::new();
@@ -1284,7 +1278,7 @@ mod tests {
         );
 
         // A child edge pointing back to an already-admitted root fails closed.
-        let mut state = PendingLevels::top_b(16_384);
+        let mut state = PendingLevels::new(16_384, None);
         state.push_bounded(1, entry(0, 1, 1, 0.0), 8).unwrap();
         let mut frontier = Vec::new();
         let mut referenced = HashSet::from([(0, pk(1))]);
@@ -1337,7 +1331,7 @@ mod tests {
         // beam = 2 -> target_credit = 2048. Each 1/64 leaf earns ~279 credit and
         // wastes 745 credit, so 3 such leaves waste 2235 >= 2048 and trigger
         // upper-branch anti-starvation even though every leaf matched once.
-        let mut state = PendingLevels::effective_leaves(2, 16_384, 64);
+        let mut state = effective_leaves(2, 64);
         let low = leaf_credit(1, 64, 64);
         assert!(low < CREDIT_SCALE / 3);
         for _ in 0..3 {
@@ -1358,7 +1352,7 @@ mod tests {
         assert_eq!(effective_upper_wave_width(192, 2, 8, 192, 192), 48);
         assert_eq!(effective_upper_wave_width(1, 2, 16_384, 1, 1), 1);
 
-        let mut state = PendingLevels::effective_leaves(192, 16_384, 4_096);
+        let mut state = effective_leaves(192, 4_096);
         for i in 1..=40_u64 {
             state
                 .push_bounded(2, entry(0, 2, 100 + i, i as f64), 4_096)

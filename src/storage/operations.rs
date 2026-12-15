@@ -2181,16 +2181,6 @@ mod tests {
             Ok(())
         }
 
-        async fn put(&mut self, k: Bytes, v: Bytes) -> Result<()> {
-            self.data.insert(k, v);
-            Ok(())
-        }
-
-        async fn delete(&mut self, k: Bytes) -> Result<()> {
-            self.data.remove(&k);
-            Ok(())
-        }
-
         async fn batch_mutate(&mut self, muts: Vec<Mutation>) -> Result<()> {
             for m in muts {
                 match m {

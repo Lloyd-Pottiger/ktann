@@ -353,8 +353,7 @@ width the index dimension fixes), and canonical `f64` bits (`-0.0` folded into
 | `2` | `BulkEdge` | `(tree_id, child_pk, centroid code, dispersion)` |
 | `3` | `BulkMembership` | `(tree_id, leaf_pk, record_id, leaf fields)` |
 | `4` | `VerifyMembership` | `(tree_id, leaf_pk, record_id)` |
-| `5` | `VerifyProjection` | `(tree_id, leaf_pk, record_id, 16-byte fields fingerprint)` |
-| `6` | `VerifyTreeBinding` | `(tree_key, tree_id)` |
+| `5` | `VerifyProjection` | `(tree_id, leaf_pk, record_id, 16-byte fields fingerprint, 32-byte Tree Key hash)` |
 
 Golden tests pin the `ChildEntry` and Bulk Build element hashes. Digests detect
 bugs and corruption, not adversarial writers.
@@ -362,9 +361,8 @@ bugs and corruption, not adversarial writers.
 Build metadata `Debug` output redacts workspace locators and worker options.
 Canonical codecs live in
 [`build.rs`](../../src/storage/values/build.rs),
-[`bulk_emit.rs`](../../src/storage/bulk_emit.rs),
-[`artifact.rs`](../../src/bulk/artifact.rs), and
-[`digest.rs`](../../src/bulk/digest.rs).
+[`bulk_emit.rs`](../../src/storage/bulk_emit.rs), and
+[`artifact.rs`](../../src/bulk/artifact.rs).
 
 ## 7. Typed atomic operations
 

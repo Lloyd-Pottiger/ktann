@@ -85,6 +85,11 @@ impl LeafAccumulator {
     /// on first target access and protecting its structural `Header`. A
     /// missing, non-leaf, or non-write-accepting target is
     /// [`ErrorKind::Corruption`].
+    ///
+    /// This is the sole write-route check: every transition that stops a leaf
+    /// accepting writes or retires it rewrites or clears this `Header`, so the
+    /// protected `Header` keeps the routed target legal through commit,
+    /// including a `ReceivingSplit` target's inline source reference.
     async fn target<T: WriteTxn>(
         &mut self,
         txn: &mut WriteLogicalTxn<'_, T>,
@@ -102,9 +107,9 @@ impl LeafAccumulator {
             if snapshot.level() != 1 || !snapshot.state().accepts_writes() {
                 return Err(corrupt());
             }
+            txn.protect(&[header_key(index, target)])?;
             update.snapshot = Some(snapshot);
         }
-        txn.protect(&[header_key(index, target)])?;
         Ok(update)
     }
 
@@ -171,17 +176,12 @@ impl LeafAccumulator {
                 continue;
             };
             let after = before.with_leaf_delta(update.delta)?;
-            if after.state() != PartitionState::Ready
-                || !maintenance_hints::is_actionable(config, after)
-            {
-                continue;
-            }
             let max = config.max_partition_entries(after.level());
-            let crossed = !maintenance_hints::is_actionable(config, before);
-            let periodic_nudge = after.entry_count() > max
+            let periodic_nudge = after.state() == PartitionState::Ready
+                && after.entry_count() > max
                 && max > 0
                 && after.entry_count() / max > before.entry_count() / max;
-            if crossed || periodic_nudge {
+            if periodic_nudge || maintenance_hints::crossed_actionable(config, before, after) {
                 actionable.push((tree_id, partition));
             }
         }

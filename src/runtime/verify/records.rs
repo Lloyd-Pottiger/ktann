@@ -6,42 +6,46 @@
 //! (exact `Record` + `Location` pairing and no orphan `Payload`) are validated
 //! in `O(1)` memory by tracking only the active Record ID.
 //!
-//! Cross-range conservation between `RecordGroup` and `LeafEntry` uses three
+//! Cross-range conservation between `RecordGroup` and `LeafEntry` uses two
 //! [`MultisetDigest`] sums plus exact entry counts:
 //! - `membership_sum` hashes `(tree_id, leaf_partition, record_id)` to prove
 //!   exact 1-to-1 `(Record, Location, LeafEntry)` membership without buffering
 //!   per-record state.
 //! - `projection_sum` hashes `(tree_id, leaf_partition, record_id,
-//!   leaf_fields_fingerprint)` to prove exact non-Tree-Key field projection
-//!   equality and distinguish projection drift from membership defects.
-//! - `tree_binding_sum` hashes `(tree_key, tree_id)`: the record side folds
-//!   each record's `(projected_tree_key, location.tree_id)`, while the leaf
-//!   side folds each tree's `(tree_manifest.tree_key, tree_id)` weighted by its
-//!   observed `LeafEntry` count, proving in `O(1)` RAM that every record's
-//!   projected `TreeKey` matches the `TreeId` holding its `LeafEntry`.
+//!   leaf_fields_fingerprint, tree_key_hash)` to prove exact non-Tree-Key field
+//!   projection equality and distinguish projection drift from membership
+//!   defects. The record side hashes the record's projected Tree Key; the leaf
+//!   side hashes the `TreeManifest` Tree Key of the tree holding the entry
+//!   (`[0; 32]` for an orphan tree with no `TreeManifest`), so the sums also
+//!   prove that every record's projected Tree Key names the tree holding its
+//!   `LeafEntry`.
 //!
 //! Full bit-exact RaBitQ verification against each leaf's `LeafCenter` is
 //! performed per leaf by scoped `Index::verify_partition`.
 
 use bytes::Bytes;
+use xxhash_rust::xxh3::xxh3_128_with_seed;
 
 use crate::api::{Error, ErrorKind, PartitionKey, Result, TreeId, VerifyIssueKind};
 use crate::search::rabitq;
 use crate::storage::digest::{Domain, MultisetDigest};
-use crate::storage::keys::TreeKey;
+use crate::storage::keys::{TreeKey, tree_key_hash};
 use crate::storage::values::{IndexManifest, LeafEntry, RecordLocation, VectorRecord, source};
 
-use super::{Context, entry_fingerprint};
+use super::Context;
+
+/// Domain-separates the Leaf Entry projection fingerprint.
+const ENTRY_FINGERPRINT_DOMAIN: u64 = 0x4b54_414e_4e01_b1a2;
 
 /// Streaming accumulator for the single Record ID currently being scanned in
 /// `RecordGroup`.
 struct CurrentGroup {
     id: Bytes,
     has_record: bool,
-    /// Projected `(TreeKey, canonical_leaf_fields_fingerprint)` derived from
-    /// the decoded `VectorRecord`; `None` if no record arrived or projection
-    /// failed (already reported).
-    projection: Option<(TreeKey, [u8; 16])>,
+    /// Projected `(tree_key_hash, canonical_leaf_fields_fingerprint)` derived
+    /// from the decoded `VectorRecord`; `None` if no record arrived or
+    /// projection failed (already reported).
+    projection: Option<([u8; 32], [u8; 16])>,
     location: Option<(TreeId, PartitionKey)>,
     has_payload: bool,
 }
@@ -69,8 +73,6 @@ pub(super) struct RecordLedger {
     leaf_membership_sum: MultisetDigest,
     record_projection_sum: MultisetDigest,
     leaf_projection_sum: MultisetDigest,
-    record_tree_binding_sum: MultisetDigest,
-    leaf_tree_binding_sum: MultisetDigest,
     /// Disabled only if a stored `VectorRecord` failed re-projection (already
     /// reported as `RecordProjectionMismatch`), avoiding duplicate cascades.
     projection_check_valid: bool,
@@ -92,14 +94,12 @@ impl RecordLedger {
             leaf_membership_sum: MultisetDigest::ZERO,
             record_projection_sum: MultisetDigest::ZERO,
             leaf_projection_sum: MultisetDigest::ZERO,
-            record_tree_binding_sum: MultisetDigest::ZERO,
-            leaf_tree_binding_sum: MultisetDigest::ZERO,
             projection_check_valid: true,
         })
     }
 
     /// Notes one decoded `VectorRecord` and computes its canonical Tree Key
-    /// and non-Tree-Key field projection fingerprint.
+    /// hash and non-Tree-Key field projection fingerprint.
     pub(super) fn note_record(&mut self, cx: &mut Context<'_>, id: &Bytes, record: &VectorRecord) {
         let projection = project_record(cx, id, record);
         let group = self.open_group(cx, id);
@@ -135,9 +135,10 @@ impl RecordLedger {
     }
 
     /// Folds one decoded `LeafEntry` into the leaf-side membership and
-    /// projection sums, returning `true` when the entry was folded.
-    /// Structural framing and `rabitq::validate` were already checked by
-    /// `ValueCodec::decode`.
+    /// projection sums. `tree_key_hash` is the holding tree's `TreeManifest`
+    /// Tree Key hash (`[0; 32]` for an orphan tree), which the projection sum
+    /// binds to each record's projected Tree Key. Structural framing and
+    /// `rabitq::validate` were already checked by `ValueCodec::decode`.
     pub(super) fn observe_leaf_entry(
         &mut self,
         cx: &mut Context<'_>,
@@ -146,7 +147,7 @@ impl RecordLedger {
         partition: PartitionKey,
         id: &Bytes,
         raw_value: &Bytes,
-    ) -> bool {
+    ) {
         let Ok(fields) = LeafEntry::encoded_fields_slice(raw_value, self.rabitq_len) else {
             cx.issue_with_hash(
                 VerifyIssueKind::InvalidEncoding,
@@ -154,27 +155,13 @@ impl RecordLedger {
                 Some(partition),
                 Some(id.clone()),
             );
-            return false;
+            return;
         };
         let fields_fp = entry_fingerprint(fields);
         self.leaf_count = self.leaf_count.saturating_add(1);
         self.leaf_membership_sum += membership_hash(tree_id, partition, id);
-        self.leaf_projection_sum += projection_hash(tree_id, partition, id, fields_fp);
-        true
-    }
-
-    /// Folds the leaf-side `(tree_key, tree_id)` binding contribution for one
-    /// closed tree with `leaf_entries` observed valid leaf entries using the
-    /// precomputed `TreeManifest` binding hash.
-    pub(super) fn note_tree_leaf_binding_hash(
-        &mut self,
-        binding_hash: MultisetDigest,
-        leaf_entries: u64,
-    ) {
-        if leaf_entries == 0 {
-            return;
-        }
-        self.leaf_tree_binding_sum += binding_hash.times(leaf_entries);
+        self.leaf_projection_sum +=
+            projection_hash(tree_id, partition, id, fields_fp, tree_key_hash);
     }
 
     /// Verifies exact cross-range conservation between `RecordGroup` and
@@ -188,8 +175,7 @@ impl RecordLedger {
         {
             cx.issue(VerifyIssueKind::Membership, None, None, None);
         } else if self.projection_check_valid
-            && (self.record_projection_sum != self.leaf_projection_sum
-                || self.record_tree_binding_sum != self.leaf_tree_binding_sum)
+            && self.record_projection_sum != self.leaf_projection_sum
         {
             cx.issue(VerifyIssueKind::RecordProjectionMismatch, None, None, None);
         }
@@ -235,11 +221,14 @@ impl RecordLedger {
         self.record_count = self.record_count.saturating_add(1);
         self.record_membership_sum += membership_hash(loc_tree_id, loc_leaf, &group.id);
         match group.projection {
-            Some((rec_tree_key, fields_fp)) => {
-                self.record_projection_sum +=
-                    projection_hash(loc_tree_id, loc_leaf, &group.id, fields_fp);
-                self.record_tree_binding_sum +=
-                    tree_binding_hash(rec_tree_key.as_bytes(), loc_tree_id);
+            Some((rec_tree_key_hash, fields_fp)) => {
+                self.record_projection_sum += projection_hash(
+                    loc_tree_id,
+                    loc_leaf,
+                    &group.id,
+                    fields_fp,
+                    rec_tree_key_hash,
+                );
             }
             None => {
                 self.projection_check_valid = false;
@@ -248,13 +237,13 @@ impl RecordLedger {
     }
 }
 
-/// Projects the canonical Tree Key and non-Tree-Key leaf field fingerprint of
-/// one decoded `VectorRecord`.
+/// Projects the canonical Tree Key hash and non-Tree-Key leaf field
+/// fingerprint of one decoded `VectorRecord`.
 fn project_record(
     cx: &mut Context<'_>,
     id: &Bytes,
     record: &VectorRecord,
-) -> Option<(TreeKey, [u8; 16])> {
+) -> Option<([u8; 32], [u8; 16])> {
     let projected = || -> Result<(TreeKey, Vec<u8>)> {
         let tree_key = source::project_tree_key(cx.manifest, record.fields())?;
         let leaf_fields = cx.manifest.project_leaf_fields(record.fields())?;
@@ -280,7 +269,13 @@ fn project_record(
     }
     let fields_fp = entry_fingerprint(&canonical_fields);
     cx.release_memory(bytes);
-    Some((tree_key, fields_fp))
+    Some((tree_key_hash(&tree_key), fields_fp))
+}
+
+/// The canonical Leaf Entry non-Tree-Key field fingerprint compared across the
+/// Record–Location–Leaf conservation sums.
+fn entry_fingerprint(canonical: &[u8]) -> [u8; 16] {
+    xxh3_128_with_seed(canonical, ENTRY_FINGERPRINT_DOMAIN).to_le_bytes()
 }
 
 /// Hashes one `(tree_id, leaf, record_id)` membership element.
@@ -290,24 +285,20 @@ fn membership_hash(tree_id: TreeId, partition: PartitionKey, id: &[u8]) -> Multi
     })
 }
 
-/// Hashes one `(tree_id, leaf, record_id, fields_fp)` projection element.
+/// Hashes one `(tree_id, leaf, record_id, fields_fp, tree_key_hash)`
+/// projection element.
 fn projection_hash(
     tree_id: TreeId,
     partition: PartitionKey,
     id: &[u8],
     fields_fp: [u8; 16],
+    tree_key_hash: [u8; 32],
 ) -> MultisetDigest {
     MultisetDigest::element(Domain::VerifyProjection, |e| {
         e.u64(tree_id.get())
             .u64(partition.get())
             .bytes(id)
-            .fixed(&fields_fp);
-    })
-}
-
-/// Hashes one canonical `TreeKey` to `TreeId` binding element.
-pub(super) fn tree_binding_hash(tree_key: &[u8], tree_id: TreeId) -> MultisetDigest {
-    MultisetDigest::element(Domain::VerifyTreeBinding, |e| {
-        e.bytes(tree_key).u64(tree_id.get());
+            .fixed(&fields_fp)
+            .fixed(&tree_key_hash);
     })
 }

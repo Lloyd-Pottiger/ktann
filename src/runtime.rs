@@ -800,9 +800,17 @@ impl<B: Backend> RuntimeInner<B> {
         crate::maintenance::fixup::StepContext {
             retry,
             runtime: Some(self),
-            cache: Some(&self.partition_cache),
-            cancel: Some(&self.maintenance_cancel),
         }
+    }
+
+    /// Borrows the Runtime's Partition Cache without cloning its `Arc`.
+    pub(crate) fn partition_cache_ref(&self) -> &PartitionCache {
+        &self.partition_cache
+    }
+
+    /// Borrows the token cancelled when maintenance shuts down.
+    pub(crate) fn maintenance_cancel(&self) -> &CancellationToken {
+        &self.maintenance_cancel
     }
 
     /// Executes a read-only foreground operation (`Search`, `Verify`) inline on

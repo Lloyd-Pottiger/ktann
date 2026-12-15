@@ -145,14 +145,6 @@ impl WriteTxn for GatedTxn<'_> {
         self.inner.batch_get_for_update(k).await
     }
 
-    async fn put(&mut self, k: Bytes, v: Bytes) -> Result<()> {
-        self.inner.put(k, v).await
-    }
-
-    async fn delete(&mut self, k: Bytes) -> Result<()> {
-        self.inner.delete(k).await
-    }
-
     async fn batch_mutate(&mut self, m: Vec<RawMutation>) -> Result<()> {
         self.inner.batch_mutate(m).await
     }

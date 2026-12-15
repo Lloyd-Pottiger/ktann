@@ -142,10 +142,11 @@ pub enum ExposeOutcome {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FinalizeOutcome {
     /// This transaction promoted `[left, right]`, removed `source`'s incoming
-    /// `ChildEntry` from `parent`, and retired `source`.
+    /// `ChildEntry` from its parent, and retired `source`.
     Finalized {
-        parent: PartitionKey,
+        /// Committed `Ready` target Headers `[left, right]`.
         targets: [PartitionHeader; 2],
+        /// The updated parent as `(parent, before, after)`.
         updated_parent: (PartitionKey, PartitionHeader, PartitionHeader),
     },
     /// A prior committed finalize already removed the source's Header.
@@ -917,7 +918,6 @@ pub async fn finalize_split<T: WriteTxn>(
         stage_remove_incoming_edge(&mut mutations, manifest, tree_id, source, incoming)?;
     apply_remove_source_prefix(txn, mutations, manifest, tree_id, source, header).await?;
     Ok(FinalizeOutcome::Finalized {
-        parent,
         targets: promoted_targets,
         updated_parent: (parent, parent_before, parent_after),
     })

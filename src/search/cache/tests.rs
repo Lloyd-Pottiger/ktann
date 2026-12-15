@@ -33,10 +33,10 @@ use crate::storage::values::{
 
 use super::super::rabitq::{LeafCenter, ValidatedRaBitQ};
 use super::{
-    BODY_SCAN_LIMITS, BodyEntries, BodyRequest, BodyScan, BodyWave, CacheKey, CacheKeyRef,
-    CachedBody, CachedRecordInstall, InternalBody, InternalBodyBuilder, LeafBody,
-    MIN_LEG_PAGE_BYTES, NUM_SHARDS, PartitionCache, PartitionKind, body_entry_bytes,
-    load_bodies_lockstep, record_entry_bytes, take_wave_peaks,
+    BODY_SCAN_LIMITS, BodyEntries, BodyRequest, BodyScan, BodyWave, CacheKey, CachedBody,
+    CachedRecordInstall, InternalBody, InternalBodyBuilder, LeafBody, MIN_LEG_PAGE_BYTES,
+    NUM_SHARDS, PartitionCache, PartitionKind, body_entry_bytes, load_bodies_lockstep,
+    record_entry_bytes, take_wave_peaks,
 };
 
 fn index() -> LogicalIndexId {
@@ -44,7 +44,7 @@ fn index() -> LogicalIndexId {
 }
 
 /// Looks up one body through the production batch path.
-fn lookup(cache: &PartitionCache, key: CacheKeyRef<'_>, epoch: u64) -> Option<Arc<CachedBody>> {
+fn lookup(cache: &PartitionCache, key: CacheKey, epoch: u64) -> Option<Arc<CachedBody>> {
     cache.lookup_batch(1, |_| (key, epoch)).pop().flatten()
 }
 
@@ -309,7 +309,7 @@ fn single_large_entry_exceeding_per_shard_share_is_cached() {
     let big_key = key(9_999, PartitionKind::Internal);
     cache.install(big_key, Arc::clone(&large));
 
-    assert!(lookup(&cache, big_key.as_ref(), 1).is_some());
+    assert!(lookup(&cache, big_key, 1).is_some());
     assert!(cache.total_bytes() <= capacity);
     cache.assert_invariants();
 }
@@ -328,12 +328,12 @@ fn batched_lookup_and_install_preserve_order_and_metrics() {
     let recorder = DebuggingRecorder::new();
     let snapshotter = recorder.snapshotter();
     let requests = [
-        (k1.as_ref(), 5), // hit
-        (k1.as_ref(), 6), // stale leaf miss: never returned
-        (k2.as_ref(), 1), // miss
-        (k3.as_ref(), 7), // internal hit
-        (k3.as_ref(), 8), // stale internal miss: returned for catch-up
-        (k3.as_ref(), 6), // historical snapshot: newer entry is a miss
+        (k1, 5), // hit
+        (k1, 6), // stale leaf miss: never returned
+        (k2, 1), // miss
+        (k3, 7), // internal hit
+        (k3, 8), // stale internal miss: returned for catch-up
+        (k3, 6), // historical snapshot: newer entry is a miss
     ];
     let results = metrics::with_local_recorder(&recorder, || {
         cache.lookup_batch(requests.len(), |i| requests[i])
@@ -360,30 +360,23 @@ fn epoch_validation_kind_isolation_and_zero_capacity() {
     let leaf = key(1, PartitionKind::Leaf);
     let internal = key(1, PartitionKind::Internal);
 
-    // Equal epoch hits; borrowed TreeKey lookup matches owned key.
+    // Equal epoch hits.
     cache.install(leaf, cached_leaf_body(5, &[b"a"]));
-    let hit = lookup(&cache, leaf.as_ref(), 5).expect("equal epoch hit");
+    let hit = lookup(&cache, leaf, 5).expect("equal epoch hit");
     assert_eq!(hit.epoch(), 5);
     assert_eq!(leaf_ids(&hit), vec![Bytes::from_static(b"a")]);
 
-    let tenant_tree = tid(42);
-    cache.install(
-        CacheKey::new(index(), tenant_tree, pk(4), PartitionKind::Leaf),
-        cached_leaf_body(9, &[b"t"]),
-    );
-    let borrowed = CacheKeyRef::new(index(), tenant_tree, pk(4), PartitionKind::Leaf);
-    assert_eq!(
-        lookup(&cache, borrowed, 9).expect("borrowed hit").epoch(),
-        9
-    );
-    assert!(lookup(&cache, borrowed, 8).is_none());
-    assert!(lookup(&cache, borrowed, 10).is_none());
+    let tenant = CacheKey::new(index(), tid(42), pk(4), PartitionKind::Leaf);
+    cache.install(tenant, cached_leaf_body(9, &[b"t"]));
+    assert_eq!(lookup(&cache, tenant, 9).expect("tenant hit").epoch(), 9);
+    assert!(lookup(&cache, tenant, 8).is_none());
+    assert!(lookup(&cache, tenant, 10).is_none());
 
     // Newer requested epoch reports stale_miss without evicting historical reader.
     let recorder = DebuggingRecorder::new();
     let snapshotter = recorder.snapshotter();
     metrics::with_local_recorder(&recorder, || {
-        assert!(lookup(&cache, leaf.as_ref(), 6).is_none());
+        assert!(lookup(&cache, leaf, 6).is_none());
     });
     assert_eq!(
         counter_sum(
@@ -393,32 +386,32 @@ fn epoch_validation_kind_isolation_and_zero_capacity() {
         ),
         1
     );
-    assert!(lookup(&cache, leaf.as_ref(), 5).is_some());
+    assert!(lookup(&cache, leaf, 5).is_some());
 
     // Installing epoch 6 replaces epoch 5; historical lookups miss without
     // evicting epoch 6, and older installs never downgrade epoch 6.
     cache.install(leaf, cached_leaf_body(6, &[b"new"]));
-    assert!(lookup(&cache, leaf.as_ref(), 5).is_none());
+    assert!(lookup(&cache, leaf, 5).is_none());
     cache.install(leaf, cached_leaf_body(5, &[b"old"]));
     assert_eq!(
-        leaf_ids(&lookup(&cache, leaf.as_ref(), 6).expect("epoch 6 stays")),
+        leaf_ids(&lookup(&cache, leaf, 6).expect("epoch 6 stays")),
         vec![Bytes::from_static(b"new")]
     );
     // Racing equal-epoch install may replace cleanly.
     cache.install(leaf, cached_leaf_body(6, &[b"other"]));
     assert_eq!(
-        leaf_ids(&lookup(&cache, leaf.as_ref(), 6).expect("equal replace")),
+        leaf_ids(&lookup(&cache, leaf, 6).expect("equal replace")),
         vec![Bytes::from_static(b"other")]
     );
 
     // Leaf and Internal entries on the same PartitionKey stay isolated.
     cache.install(internal, cached_internal_body(6, &[2, 3]));
     assert!(matches!(
-        lookup(&cache, leaf.as_ref(), 6).unwrap().entries(),
+        lookup(&cache, leaf, 6).unwrap().entries(),
         BodyEntries::Leaf { .. }
     ));
     assert!(matches!(
-        lookup(&cache, internal.as_ref(), 6).unwrap().entries(),
+        lookup(&cache, internal, 6).unwrap().entries(),
         BodyEntries::Internal { .. }
     ));
     cache.assert_invariants();
@@ -428,7 +421,7 @@ fn epoch_validation_kind_isolation_and_zero_capacity() {
     disabled.install(leaf, cached_leaf_body(1, &[]));
     assert!(
         disabled
-            .lookup_batch(1, |_| (leaf.as_ref(), 1))
+            .lookup_batch(1, |_| (leaf, 1))
             .pop()
             .flatten()
             .is_none()
@@ -449,7 +442,7 @@ fn total_bytes_and_intrusive_links_stay_valid_under_churn() {
         assert!(cache.total_bytes() <= cache.capacity_bytes());
         cache.assert_invariants();
         let query_epoch = u64::from(rng.next_u32()) % (epoch + 1);
-        if let Some(hit) = lookup(&cache, key.as_ref(), query_epoch) {
+        if let Some(hit) = lookup(&cache, key, query_epoch) {
             assert_eq!(hit.epoch(), query_epoch);
         }
     }
@@ -472,7 +465,7 @@ fn concurrent_fills_never_serve_a_stale_epoch() {
                 let epoch = u64::from(state % 8 + 1);
                 let key = key(partition, PartitionKind::Leaf);
                 if state.is_multiple_of(2) {
-                    if let Some(hit) = lookup(&cache, key.as_ref(), epoch) {
+                    if let Some(hit) = lookup(&cache, key, epoch) {
                         assert_eq!(hit.epoch(), epoch);
                     }
                 } else {
@@ -489,7 +482,7 @@ fn concurrent_fills_never_serve_a_stale_epoch() {
     for partition in 1..=4_u64 {
         for epoch in 1..=8_u64 {
             let key = key(partition, PartitionKind::Leaf);
-            if let Some(hit) = lookup(&cache, key.as_ref(), epoch) {
+            if let Some(hit) = lookup(&cache, key, epoch) {
                 assert_eq!(hit.epoch(), epoch);
             }
         }
@@ -595,8 +588,8 @@ async fn load(
     )?
     .ok_or_else(|| Error::new(ErrorKind::Corruption))?;
     let kind = PartitionKind::from_level(header.level());
-    let key_ref = CacheKeyRef::new(manifest.logical_index_id(), tree, pk(partition), kind);
-    let body = match lookup(cache, key_ref, header.cache_epoch()) {
+    let cache_key = CacheKey::new(manifest.logical_index_id(), tree, pk(partition), kind);
+    let body = match lookup(cache, cache_key, header.cache_epoch()) {
         Some(hit) if hit.epoch() == header.cache_epoch() => hit,
         stale => {
             let scan = BodyScan::new(
@@ -703,7 +696,7 @@ async fn body_load_caches_reloads_on_epoch_bump_and_handles_empty_or_oversized()
     assert_eq!(mock.scans, 2);
     assert_eq!(reloaded.epoch(), 12);
     assert_eq!(leaf_ids(&reloaded), vec![Bytes::from_static(b"c")]);
-    assert!(lookup(&cache, key(1, PartitionKind::Leaf).as_ref(), 11).is_none());
+    assert!(lookup(&cache, key(1, PartitionKind::Leaf), 11).is_none());
     assert_eq!(cache.len(), 1);
 
     // Empty body caches normally.
@@ -1068,7 +1061,7 @@ fn record_cache_keys_do_not_collide_across_trees_partitions_or_kinds() {
     assert!(
         lookup(
             &cache,
-            CacheKeyRef::new(index(), tree_a, pk(1), PartitionKind::Leaf),
+            CacheKey::new(index(), tree_a, pk(1), PartitionKind::Leaf),
             3
         )
         .is_some()
@@ -1188,7 +1181,7 @@ fn internal_full_eviction_acquires_at_most_one_shard_pass() {
         cache_hot.install(k, Arc::clone(&body));
         // Bump frequency once so `evict_local_shard` demotes and falls through
         // to `evict_global_excess`.
-        assert!(lookup(&cache_hot, k.as_ref(), 1).is_some());
+        assert!(lookup(&cache_hot, k, 1).is_some());
     }
     cache_hot.reset_write_lock_acquisitions();
     cache_hot.install(key(30_001, PartitionKind::Internal), Arc::clone(&body));
@@ -1249,7 +1242,7 @@ fn one_hit_record_churn_preserves_leaves_avoids_write_locks_and_bounds_metadata(
     // Every single Leaf must still be a 100% cache hit despite 2,000 record installs.
     for p in 1..=leaf_count {
         assert!(
-            lookup(&cache, key(p, PartitionKind::Leaf).as_ref(), 1).is_some(),
+            lookup(&cache, key(p, PartitionKind::Leaf), 1).is_some(),
             "Leaf {p} was displaced by Record churn"
         );
     }
@@ -1292,7 +1285,7 @@ fn one_hit_record_churn_preserves_leaves_avoids_write_locks_and_bounds_metadata(
         "Record installs must take zero shard write locks when Leaves fill capacity"
     );
     for p in 1..=16_u64 {
-        assert!(lookup(&tight, key(p, PartitionKind::Leaf).as_ref(), 1).is_some());
+        assert!(lookup(&tight, key(p, PartitionKind::Leaf), 1).is_some());
     }
     tight.assert_invariants();
 }
@@ -1356,8 +1349,8 @@ fn internal_growth_evicts_records_then_leaves_before_internal() {
     // Installing a second Internal body must reclaim Records and Leaves first,
     // preserving the existing Internal body.
     cache.install(key(2, PartitionKind::Internal), Arc::clone(&internal));
-    assert!(lookup(&cache, key(1, PartitionKind::Internal).as_ref(), 1).is_some());
-    assert!(lookup(&cache, key(2, PartitionKind::Internal).as_ref(), 1).is_some());
+    assert!(lookup(&cache, key(1, PartitionKind::Internal), 1).is_some());
+    assert!(lookup(&cache, key(2, PartitionKind::Internal), 1).is_some());
     assert!(cache.total_bytes() <= capacity);
     cache.assert_invariants();
 }

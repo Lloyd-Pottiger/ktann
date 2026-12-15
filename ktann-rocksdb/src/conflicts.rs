@@ -234,31 +234,43 @@ struct PublishGuard<'tracker, P> {
 impl<P> PublishGuard<'_, P> {
     fn finish(mut self, outcome: Result<()>) -> Result<()> {
         self.finished = true;
-        let accepted = std::mem::take(&mut self.accepted);
-        let written = std::mem::take(&mut self.written);
-        let ranges = std::mem::take(&mut self.ranges);
-        let mut state = self.tracker.lock()?;
+        let state = self.tracker.lock()?;
         // A commit of unknown outcome may have applied, so its writes and range
         // clears stay conflict evidence; a definite failure applied nothing.
         let maybe_applied = !outcome
             .as_ref()
             .is_err_and(|error| error.kind() != ErrorKind::CommitOutcomeUnknown);
+        self.settle(state, maybe_applied, || {
+            clone_outcome_for_follower(&outcome)
+        });
+        outcome
+    }
+
+    /// Records the group's evidence if it may have applied, releases every
+    /// accepted revision, hands off leadership, and then wakes the followers
+    /// with `follower_outcome` outside the lock.
+    fn settle(
+        &mut self,
+        mut state: MutexGuard<'_, TrackerState<P>>,
+        maybe_applied: bool,
+        follower_outcome: impl Fn() -> Result<()>,
+    ) {
         if maybe_applied {
-            state.record(written, ranges);
+            state.record(
+                std::mem::take(&mut self.written),
+                std::mem::take(&mut self.ranges),
+            );
         }
-        let mut wakes = Vec::with_capacity(accepted.len());
-        for (revision, wake) in accepted {
+        let mut wakes = Vec::with_capacity(self.accepted.len());
+        for (revision, wake) in std::mem::take(&mut self.accepted) {
             state.release(revision);
-            if let Some(wake) = wake {
-                wakes.push(wake);
-            }
+            wakes.extend(wake);
         }
         state.handoff_leadership();
         drop(state);
         for wake in wakes {
-            let _ = wake.send(WaiterWake::Done(clone_outcome_for_follower(&outcome)));
+            let _ = wake.send(WaiterWake::Done(follower_outcome()));
         }
-        outcome
     }
 }
 
@@ -267,29 +279,14 @@ impl<P> Drop for PublishGuard<'_, P> {
         if self.finished {
             return;
         }
-        let mut state = self
+        let state = self
             .tracker
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        state.record(
-            std::mem::take(&mut self.written),
-            std::mem::take(&mut self.ranges),
-        );
-        let mut wakes = Vec::new();
-        for (revision, wake) in std::mem::take(&mut self.accepted) {
-            state.release(revision);
-            if let Some(wake) = wake {
-                wakes.push(wake);
-            }
-        }
-        state.handoff_leadership();
-        drop(state);
-        for wake in wakes {
-            let _ = wake.send(WaiterWake::Done(Err(Error::new(
-                ErrorKind::CommitOutcomeUnknown,
-            ))));
-        }
+        self.settle(state, true, || {
+            Err(Error::new(ErrorKind::CommitOutcomeUnknown))
+        });
     }
 }
 

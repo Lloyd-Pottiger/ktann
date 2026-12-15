@@ -523,11 +523,28 @@ pub fn add_le(existing: Option<&[u8]>, operand: &[u8]) -> Bytes {
     Bytes::from(sum)
 }
 
+/// Folds `operands` in order on top of `base` with [`add_le`] semantics,
+/// reusing one buffer; with no operands the result is `base` (absent reads as
+/// empty).
+#[must_use]
+pub fn fold_adds(base: Option<&[u8]>, operands: &[Bytes]) -> Bytes {
+    let mut iter = operands.iter();
+    let Some(first) = iter.next() else {
+        return base.map(Bytes::copy_from_slice).unwrap_or_default();
+    };
+    let mut sum = Vec::with_capacity(first.len());
+    if let Some(existing) = base {
+        sum.extend_from_slice(&existing[..existing.len().min(first.len())]);
+    }
+    add_le_assign(&mut sum, first);
+    for operand in iter {
+        add_le_assign(&mut sum, operand);
+    }
+    Bytes::from(sum)
+}
+
 /// Replaces `value` in place with [`add_le`]`(Some(value), operand)`.
-///
-/// Adapters that fold many operands into one buffer use this to avoid
-/// allocating per operand.
-pub fn add_le_assign(value: &mut Vec<u8>, operand: &[u8]) {
+fn add_le_assign(value: &mut Vec<u8>, operand: &[u8]) {
     value.resize(operand.len(), 0);
     let mut carry = 0_u16;
     for (byte, &addend) in value.iter_mut().zip(operand) {
@@ -756,11 +773,17 @@ pub trait WriteTxn: ReadOps {
         }
     }
 
-    /// Writes or replaces `key` with `value`.
-    fn put(&mut self, key: Bytes, value: Bytes) -> impl Future<Output = Result<()>> + Send;
+    /// Writes or replaces `key` with `value`: a one-mutation
+    /// [`batch_mutate`](Self::batch_mutate).
+    fn put(&mut self, key: Bytes, value: Bytes) -> impl Future<Output = Result<()>> + Send {
+        self.batch_mutate(vec![Mutation::Put { key, value }])
+    }
 
-    /// Deletes `key`; deleting an absent key succeeds.
-    fn delete(&mut self, key: Bytes) -> impl Future<Output = Result<()>> + Send;
+    /// Deletes `key`, succeeding for an absent key: a one-mutation
+    /// [`batch_mutate`](Self::batch_mutate).
+    fn delete(&mut self, key: Bytes) -> impl Future<Output = Result<()>> + Send {
+        self.batch_mutate(vec![Mutation::Delete { key }])
+    }
 
     /// Applies point mutations in input order within this transaction.
     ///

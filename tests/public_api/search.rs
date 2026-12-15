@@ -26,7 +26,7 @@ use ktann::storage::values::{
 use ktann::storage::{LogicalRange, ReadLogicalTxn, WriteLogicalTxn};
 use tokio_util::sync::CancellationToken;
 
-use crate::support::builders::{header_entries, tid, tree_id_of};
+use crate::support::builders::{header_entries, pk, tid, tree_id_of, tree_key};
 use crate::support::{MemoryBackend, TestConfig};
 
 fn shared_backend(config: TestConfig) -> MemoryBackend {
@@ -54,14 +54,6 @@ fn make_runtime(backend: MemoryBackend) -> Runtime<MemoryBackend> {
     // Search fixtures pin exact intermediate topology states; background
     // maintenance workers would advance them concurrently.
     Runtime::new(backend, crate::support::manual_maintenance_config()).expect("runtime is valid")
-}
-
-fn pk(value: u64) -> ktann::api::PartitionKey {
-    ktann::api::PartitionKey::new(value).expect("test Partition Key is nonzero")
-}
-
-fn tree_key(bucket: i64) -> TreeKey {
-    TreeKey::encode(&[DataType::I64], &[Value::I64(bucket)]).expect("valid tree key")
 }
 
 /// One fixture record: Record ID, stored component, Tree Key field, and the

@@ -7,10 +7,11 @@
 //! update-protects and validates the Active Index Manifest, prefetches every
 //! item's Record Location (its only per-record read) in the same round trip,
 //! routes every insert/upsert through the current searchable topology, merges
-//! route validation and target-leaf prefetch into one combined snapshot read,
-//! and applies the typed atomic membership operations in input order. One
-//! commit either installs every mutation or none; there is no record revision,
-//! no partial outcome, and no repair branch.
+//! the target leaves' Header prefetch with the remaining membership reads into
+//! one combined snapshot read, and applies the typed atomic membership
+//! operations in input order. One commit either installs every mutation or
+//! none; there is no record revision, no partial outcome, and no repair
+//! branch.
 //!
 //! - **Routing.** Insert and upsert targets come from one grouped descent per
 //!   distinct Tree Key
@@ -259,10 +260,10 @@ async fn apply_all<T: WriteTxn>(
 
     let mut prefetch_timer = metrics::MutationStageAccumulator::new(MutationStage::Prefetch);
 
-    // Grouped tree descent per distinct Tree Key (without issuing a separate
-    // per-tree validation RTT yet).
+    // Grouped tree descent per distinct Tree Key; every authority read stays
+    // plain until the membership write protects each target leaf's Header.
     let routing_timer = metrics::mutation_stage_started(MutationStage::Routing);
-    let (routed_groups, targets, created_trees) = match route_all(
+    let (targets, created_trees) = match route_all(
         txn,
         kernel,
         prepared,
@@ -274,10 +275,9 @@ async fn apply_all<T: WriteTxn>(
     .await?
     {
         RouteAll::Routed {
-            groups,
             targets,
             created_trees,
-        } => (groups, targets, created_trees),
+        } => (targets, created_trees),
         RouteAll::NeedsTreeIds(needed) => {
             return Ok(writes::StepControl::Noop(ApplyOutcome::NeedsTreeIds(
                 needed,
@@ -289,31 +289,24 @@ async fn apply_all<T: WriteTxn>(
     };
     drop(routing_timer);
 
-    // One combined snapshot read of ALL remaining uncached route validation and
-    // membership keys (`Header(target)`, target `LeafCounter`, uncached target
-    // `LeafCenter`, and any overflow `Location(id)` beyond RTT 1). Warm writes
-    // with cached `LeafCenter`s satisfy every key from `read_cache` and issue
-    // zero backend reads here.
+    // One combined snapshot read of ALL remaining uncached membership keys
+    // (target `Header` and `LeafCounter`, uncached target `LeafCenter`, and
+    // any overflow `Location(id)` beyond RTT 1). Warm writes with cached
+    // `LeafCenter`s satisfy every key from `read_cache` and issue zero backend
+    // reads here; the membership write then checks and protects each target
+    // `Header` from the cache.
     let mut centers = LeafCenters::new();
     warm_combined(
         txn,
         manifest,
         cache,
         mutations,
-        &routed_groups,
         &targets,
         &mut centers,
         &mut prefetch_timer,
     )
     .await;
     drop(prefetch_timer);
-
-    // Validate all routed leaves from `txn.read_cache` (0 backend RTTs).
-    for &(tree_id, first_position, ref routes) in &routed_groups {
-        routing::validate_routes_for_write(txn, manifest, tree_id, routes)
-            .await
-            .map_err(|error| error.at_position(first_position))?;
-    }
 
     let _apply_timer = metrics::mutation_stage_started(MutationStage::Apply);
     let mut deferred = txn.mutations();
@@ -362,10 +355,9 @@ struct RouteGroup<'a> {
 
 /// The outcome of descending every Insert/Upsert item to its target leaf.
 enum RouteAll {
-    /// Every item descended, retaining per-tree routes for combined
-    /// validation and target locations aligned to the input positions.
+    /// Every item descended to the target locations aligned to the input
+    /// positions.
     Routed {
-        groups: Vec<(TreeId, usize, Vec<routing::Route>)>,
         targets: Vec<Option<RecordLocation>>,
         created_trees: Vec<(TreeKey, TreeId, PartitionKey)>,
     },
@@ -469,7 +461,6 @@ async fn route_all<T: WriteTxn>(
             .pop()
             .or_else(|| key_pool.try_pop_tree_id(index))
     };
-    let mut routed_groups = Vec::with_capacity(groups.len());
     let mut created_trees = Vec::new();
     for (group_idx, (group, hint)) in groups.into_iter().zip(hints).enumerate() {
         let routings: Vec<&[f32]> = group
@@ -517,40 +508,28 @@ async fn route_all<T: WriteTxn>(
         for ((position, _), route) in group.members.into_iter().zip(&routes) {
             targets[position] = Some(RecordLocation::new(tree_id, route.leaf()));
         }
-        routed_groups.push((tree_id, group.first_position, routes));
     }
     Ok(RouteAll::Routed {
-        groups: routed_groups,
         targets,
         created_trees,
     })
 }
 
-/// Merges all route validation keys and all remaining membership read keys
-/// across every tree and mutation item into one combined snapshot read,
-/// warming `read_cache` without protecting any key. Source leaves of
-/// upserts and deletes contribute no key: membership follows the protected
-/// Record Location without reading them.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "coalesces route validation and remaining membership keys into one batch while skipping cached LeafCenters"
-)]
+/// Merges all remaining membership read keys across every tree and mutation
+/// item into one combined snapshot read, warming `read_cache` without
+/// protecting any key. Source leaves of upserts and deletes contribute no key:
+/// membership follows the protected Record Location without reading them.
 async fn warm_combined<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
     manifest: &IndexManifest,
     cache: &crate::search::cache::PartitionCache,
     mutations: &[Mutation],
-    routed_groups: &[(TreeId, usize, Vec<routing::Route>)],
     targets: &[Option<RecordLocation>],
     centers: &mut LeafCenters,
     prefetch_timer: &mut metrics::MutationStageAccumulator,
 ) {
     let index = manifest.logical_index_id();
     let mut keys = Vec::with_capacity(mutations.len().saturating_mul(2));
-
-    for &(tree_id, _, ref routes) in routed_groups {
-        routing::collect_write_validation_keys(manifest, tree_id, routes, &mut keys);
-    }
 
     // Every item's `Location`; those prefetched in RTT 1 are cache hits.
     keys.extend(mutations.iter().map(|mutation| LogicalKey::Location {
@@ -563,7 +542,8 @@ async fn warm_combined<T: WriteTxn>(
         .map(|target| (target.tree_id(), target.leaf()))
         .collect();
     for &(tree_id, partition) in &target_leaves {
-        keys.push(topology::leaf_counter_key(index, tree_id, partition));
+        // The membership write checks and protects the target `Header`.
+        keys.extend(topology::header_keys(index, tree_id, partition));
         // Written entries are encoded against the target's immutable center;
         // serve from `PartitionCache` when resident to avoid a KV read.
         if let Some(center) = cache.lookup_leaf_center(index, tree_id, partition) {
@@ -601,7 +581,7 @@ type LeafCenters = HashMap<(TreeId, PartitionKey), Arc<LeafCenter>>;
 /// warmed cache.
 ///
 /// The center is not protected: it is immutable until the leaf retires, and
-/// retirement clears the leaf `Header` that route validation protects.
+/// retirement clears the leaf `Header` that the membership write protects.
 async fn encode_routed_entry<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
     centers: &mut LeafCenters,

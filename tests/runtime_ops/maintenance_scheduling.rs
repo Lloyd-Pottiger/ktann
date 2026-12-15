@@ -15,7 +15,7 @@
 //! - an unknown commit outcome retires the worker without corruption, and
 //!   bounded hint-based recovery resumes the state machine idempotently;
 //! - `Index::search` performs zero backend writes and zero Fixup admissions;
-//! - `drop_index` clears all `MaintenanceHint` keys under both capability modes;
+//! - `drop_index` clears all `MaintenanceHint` keys;
 //! - stale hints are deleted cleanly without disturbing healthy or actionable partitions.
 
 use std::sync::Arc;
@@ -29,12 +29,11 @@ use ktann::api::{
 use ktann::maintenance::{fixup, merge, split};
 use ktann::runtime::{RetryPolicy, Runtime};
 use ktann::storage::ReadLogicalTxn;
-use ktann::storage::backend::{
-    AdmissionBudget, Backend, HardLimits, ReadOps, ScanLimits, WriteTxn,
-};
+use ktann::storage::backend::{AdmissionBudget, Backend, HardLimits, ReadOps, ScanLimits};
 use ktann::storage::keys::{self, KeyRange, LogicalKey, TreeKey};
 use ktann::storage::values::PartitionState;
 
+use crate::support::builders::raw_put;
 use crate::support::oracle::{Model, ModelRecord};
 use crate::support::{CommitFault, MemoryBackend, TestConfig, audit};
 
@@ -118,13 +117,6 @@ async fn scan_raw_range(backend: &MemoryBackend, range: KeyRange) -> Vec<(Bytes,
         current = KeyRange::new(next_start.to_vec(), current.end().to_vec());
     }
     items
-}
-
-/// Writes one raw key/value pair directly to the backend.
-async fn raw_put(backend: &MemoryBackend, key: Vec<u8>, value: Bytes) {
-    let mut txn = backend.begin_write().await.expect("begin write");
-    txn.put(Bytes::from(key), value).await.expect("raw put");
-    txn.commit().await.expect("commit raw put");
 }
 
 /// Counts persisted `MaintenanceHint` keys for one Logical Index.
@@ -1696,8 +1688,6 @@ async fn search_is_strictly_read_only_and_enqueues_no_fixups() {
         counts.begin_write, 0,
         "search opened a write txn: {counts:?}"
     );
-    assert_eq!(counts.put, 0, "search wrote keys: {counts:?}");
-    assert_eq!(counts.delete, 0, "search deleted keys: {counts:?}");
     assert_eq!(counts.batch_mutate, 0, "search batch-mutated: {counts:?}");
     assert_eq!(counts.clear_range, 0, "search cleared ranges: {counts:?}");
     assert_eq!(backend.history().len(), history_before);
@@ -1757,8 +1747,6 @@ async fn search_is_strictly_read_only_and_enqueues_no_fixups() {
     tokio::time::sleep(Duration::from_millis(20)).await;
     let counts = backend.operation_counts();
     assert_eq!(counts.begin_write, 0, "search triggered writes: {counts:?}");
-    assert_eq!(counts.put, 0);
-    assert_eq!(counts.delete, 0);
     assert_eq!(counts.batch_mutate, 0);
     assert_eq!(counts.clear_range, 0);
     assert_eq!(backend.history().len(), history_before);

@@ -325,20 +325,6 @@ impl WriteTxn for FoundationDbWriteTxn<'_> {
         Ok(())
     }
 
-    async fn put(&mut self, key: Bytes, value: Bytes) -> Result<()> {
-        let mutation = self.prepare(Mutation::Put { key, value })?;
-        self.charge(1, mutation.charged_bytes()?)?;
-        apply(&self.transaction, mutation);
-        Ok(())
-    }
-
-    async fn delete(&mut self, key: Bytes) -> Result<()> {
-        let mutation = self.prepare(Mutation::Delete { key })?;
-        self.charge(1, mutation.charged_bytes()?)?;
-        apply(&self.transaction, mutation);
-        Ok(())
-    }
-
     async fn batch_mutate(&mut self, mutations: Vec<Mutation>) -> Result<()> {
         let (prepared, size) = PreparedMutation::batch(
             mutations,

@@ -232,14 +232,13 @@ visited object, reported issue, and resident buffer byte charges
     `VectorRecord` + `RecordLocation` pairing and no orphan `OpaquePayload`;
   - `O(1)`-RAM cross-range conservation between `RecordGroup` (`0x01`) and
     `LeafEntry` (`0x05`) via commutative 128-bit wrapping sums
-    (`membership_sum` over `(tree_id, leaf, record_id)`, `projection_sum` over
-    `(tree_id, leaf, record_id, leaf_fields_fingerprint)`, and
-    `tree_binding_sum` folding `(projected_tree_key, loc.tree_id)` on the record
-    side against `observed_leaf_entries * H(manifest_tree_key, tree_id)` at each
-    tree boundary) plus exact counts, proving 1-to-1 `(Record, Location,
-    LeafEntry)` membership, exact non-Tree-Key field projection equality, and
-    cross-tree `VectorRecord`/`RecordLocation` agreement without buffering
-    per-record state;
+    (`membership_sum` over `(tree_id, leaf, record_id)` and `projection_sum`
+    over `(tree_id, leaf, record_id, leaf_fields_fingerprint, tree_key_hash)`,
+    where the record side hashes the projected Tree Key and the leaf side the
+    holding tree's `TreeManifest` Tree Key) plus exact counts, proving 1-to-1
+    `(Record, Location, LeafEntry)` membership, exact non-Tree-Key field
+    projection equality, and cross-tree `VectorRecord`/`RecordLocation`
+    agreement without buffering per-record state;
   - per-tree `TreeManifest` (`0x03`) <-> `TreeReverse` (`0x04`) bijection
     verification (detecting duplicate `TreeId`s, mismatched `TreeReverse`
     values, missing `TreeReverse`s, and orphan `TreeReverse`s independently), root

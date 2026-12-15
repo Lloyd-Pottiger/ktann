@@ -91,7 +91,6 @@ impl VerifyOptions {
             || self.object_limit == 0
             || self.memory_limit_bytes == 0
             || self.memory_limit_bytes > MAX_MEMORY_BYTES
-            || usize::try_from(self.memory_limit_bytes).is_err()
         {
             return Err(Error::invalid_argument());
         }
@@ -178,8 +177,6 @@ pub struct VerifyObjectCounts {
     pub vector_records: u64,
     /// Record Locations decoded.
     pub record_locations: u64,
-    /// Partition bodies decoded.
-    pub partitions: u64,
     /// Internal and Leaf Entries decoded.
     pub entries: u64,
 }

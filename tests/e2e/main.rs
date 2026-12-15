@@ -752,20 +752,8 @@ impl Harness {
             let after = backend.operation_counts();
             reader_rt.shutdown().await.expect("reader rt shutdown");
             assert_eq!(
-                (
-                    after.begin_write,
-                    after.put,
-                    after.delete,
-                    after.batch_mutate,
-                    after.clear_range,
-                ),
-                (
-                    before.begin_write,
-                    before.put,
-                    before.delete,
-                    before.batch_mutate,
-                    before.clear_range,
-                ),
+                (after.begin_write, after.batch_mutate, after.clear_range,),
+                (before.begin_write, before.batch_mutate, before.clear_range,),
                 "read-only search at line {} performed backend writes",
                 directive.line
             );

@@ -62,28 +62,6 @@ struct PartitionVisit {
     leaf_entries: Vec<Bytes>,
 }
 
-/// Reads the persisted Index Manifest of one Logical Index.
-async fn read_manifest<B: Backend>(
-    backend: &B,
-    index: LogicalIndexId,
-) -> Result<IndexManifest, String> {
-    let raw = backend
-        .begin_read()
-        .await
-        .map_err(|error| format!("begin read: {error:?}"))?;
-    let mut txn = ReadLogicalTxn::bootstrap(raw);
-    match txn
-        .get(LogicalKey::Manifest(index))
-        .await
-        .map_err(|error| format!("read manifest: {error:?}"))?
-    {
-        Some(PersistentValue::IndexManifest(manifest)) => Ok(*manifest),
-        other => Err(format!(
-            "manifest must decode as an Index Manifest, got {other:?}"
-        )),
-    }
-}
-
 /// Opens one bound read transaction for the audit walk.
 async fn open_walk_txn<'b, 'm, B: Backend>(
     backend: &'b B,
@@ -321,7 +299,7 @@ pub async fn run<B: Backend>(
     index: LogicalIndexId,
     model: &Model,
 ) -> Result<AuditReport, String> {
-    let manifest = read_manifest(backend, index).await?;
+    let manifest = super::read_manifest(backend, index).await;
     let mut txn = open_walk_txn(backend, &manifest).await?;
     let trees = enumerate_trees(&mut txn, &manifest).await?;
     let mut visits = BTreeMap::new();
@@ -467,7 +445,7 @@ pub async fn list_partitions<B: Backend>(
     backend: &B,
     index: LogicalIndexId,
 ) -> Result<Vec<(TreeKey, PartitionKey, PartitionHeader)>, String> {
-    let manifest = read_manifest(backend, index).await?;
+    let manifest = super::read_manifest(backend, index).await;
     let mut txn = open_walk_txn(backend, &manifest).await?;
     let mut partitions = Vec::new();
     for (tree_key, tree_id, root) in enumerate_trees(&mut txn, &manifest).await? {
@@ -495,7 +473,7 @@ pub async fn render_tree<B: Backend>(
     entries: bool,
     filter: Option<&TreeKey>,
 ) -> Result<String, String> {
-    let manifest = read_manifest(backend, index).await?;
+    let manifest = super::read_manifest(backend, index).await;
     let mut txn = open_walk_txn(backend, &manifest).await?;
     let mut out = String::new();
     let trees = enumerate_trees(&mut txn, &manifest).await?;

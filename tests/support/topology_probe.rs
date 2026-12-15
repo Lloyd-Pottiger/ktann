@@ -20,7 +20,9 @@ use ktann::storage::values::{
 };
 use ktann::storage::{LogicalRange, WriteLogicalTxn, topology};
 
-use super::builders::{header_entries, pk, put_seed, read_txn, tree_id_of, try_tree_id_of};
+use super::builders::{
+    LeafMove, header_entries, pk, put_seed, read_txn, tree_id_of, tree_key, try_tree_id_of,
+};
 use super::{CommitFault, MemoryBackend, TestConfig};
 
 pub fn backend() -> MemoryBackend {
@@ -458,6 +460,25 @@ pub async fn drive_split_to_completion(
     panic!("split did not converge in 1000 steps");
 }
 
+/// Drives `split::advance` to completion and returns its terminal
+/// `(left, right, parent)`.
+pub async fn complete_split_via_advance(
+    backend: &MemoryBackend,
+    manifest: &IndexManifest,
+    key: &TreeKey,
+    partition: PartitionKey,
+) -> (PartitionKey, PartitionKey, Option<PartitionKey>) {
+    let outcomes = drive_split_to_completion(backend, manifest, key, partition).await;
+    match outcomes.last() {
+        Some(&split::Advance::Completed {
+            left,
+            right,
+            parent,
+        }) => (left, right, parent),
+        other => panic!("expected Completed, got {other:?}"),
+    }
+}
+
 /// Drives `merge::advance` until the partition is no longer making progress,
 /// returning the observed outcome sequence.
 pub async fn drive_merge_to_completion(
@@ -481,6 +502,62 @@ pub async fn drive_merge_to_completion(
         }
     }
     panic!("merge did not converge in 1000 steps");
+}
+
+/// Opens a manual-maintenance Runtime and creates one index with `cfg`,
+/// returning it with its Manifest and the bucket-1 Tree Key.
+pub async fn open_index(
+    backend: &MemoryBackend,
+    cfg: IndexConfig,
+) -> (
+    Runtime<MemoryBackend>,
+    Index<MemoryBackend>,
+    IndexManifest,
+    TreeKey,
+) {
+    let runtime = make_runtime(backend.clone());
+    let index = runtime.create_index("index", cfg).await.expect("create");
+    let manifest = super::read_manifest(backend, index.logical_index_id()).await;
+    (runtime, index, manifest, tree_key(1))
+}
+
+/// Inserts `(rid(n), x)` pairs into bucket 1 and keeps the caller's model in step.
+pub async fn insert_records(
+    index: &Index<MemoryBackend>,
+    records: &mut Vec<(Bytes, f32)>,
+    items: &[(u8, f32)],
+) {
+    for &(n, x) in items {
+        index.insert(record(&rid(n), x, 1)).await.expect("insert");
+        records.push((rid(n), x));
+    }
+}
+
+/// Reads one raw leaf drain candidate, protecting its Record Location, inside
+/// the caller's transaction, as a move to `target`.
+pub async fn read_raw_drain_candidate<T: WriteTxn>(
+    txn: &mut WriteLogicalTxn<'_, T>,
+    tree_id: TreeId,
+    leaf: PartitionKey,
+    id: Bytes,
+    target: PartitionKey,
+) -> LeafMove {
+    let raw_leaf_entry =
+        topology::read_raw_leaf_drain_candidates(txn, tree_id, leaf, std::slice::from_ref(&id))
+            .await
+            .expect("read raw candidate")
+            .pop()
+            .flatten()
+            .expect("candidate exists");
+    let routing = topology::read_routing_vector(txn, &id)
+        .await
+        .expect("routing vector");
+    LeafMove {
+        record_id: id,
+        raw_leaf_entry,
+        target,
+        routing,
+    }
 }
 
 /// Asserts the error kind one injected commit fault produces.

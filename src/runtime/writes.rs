@@ -614,16 +614,6 @@ pub(super) mod test_backend {
             self.batch_get(keys).await
         }
 
-        async fn put(&mut self, key: Bytes, value: Bytes) -> Result<()> {
-            self.staged.push(StagedOp::Put { key, value });
-            Ok(())
-        }
-
-        async fn delete(&mut self, key: Bytes) -> Result<()> {
-            self.staged.push(StagedOp::Delete { key });
-            Ok(())
-        }
-
         async fn batch_mutate(&mut self, mutations: Vec<Mutation>) -> Result<()> {
             self.staged
                 .extend(mutations.into_iter().map(StagedOp::from));

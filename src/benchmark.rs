@@ -9,8 +9,8 @@ use bytes::Bytes;
 use sha2::{Digest, Sha256};
 
 use crate::api::{
-    Error, ErrorKind, Index, LogicalIndexId, OperationOptions, PartitionKey, Result, SearchOutcome,
-    SearchRequest, TreeId,
+    Error, ErrorKind, Index, LogicalIndexId, PartitionKey, Result, SearchOutcome, SearchRequest,
+    TreeId,
 };
 use crate::observe::labels::Operation;
 use crate::runtime::search::{SearchObserver, search_with_observer};
@@ -83,30 +83,24 @@ pub async fn search_diagnostics<B: Backend>(
     let prepared = index.prepare_search(request)?;
     let manifest = index.manifest();
     let (outcome, diagnostics) = index
-        .run_context_read_inline(
-            Operation::Search,
-            OperationOptions::default(),
-            async |context| {
-                let mut observer = DiagnosticObserver::new(truth);
-                let outcome =
-                    search_with_observer(context, manifest, prepared, &mut observer).await?;
-                let scanned_leaves: HashSet<PartitionKey> =
-                    observer.leaves.iter().copied().collect();
-                let neighbors_in_leaves = count_truth_in_leaves(
-                    context.backend_ref(),
-                    manifest,
-                    &observer.truth,
-                    &scanned_leaves,
-                )
-                .await?;
-                let diagnostics = SearchDiagnostics {
-                    neighbors_in_leaves,
-                    neighbors_reranked: observer.neighbors_reranked,
-                    leaves: observer.leaves,
-                };
-                Ok((outcome, diagnostics))
-            },
-        )
+        .run_context_read_inline(Operation::Search, async |context| {
+            let mut observer = DiagnosticObserver::new(truth);
+            let outcome = search_with_observer(context, manifest, prepared, &mut observer).await?;
+            let scanned_leaves: HashSet<PartitionKey> = observer.leaves.iter().copied().collect();
+            let neighbors_in_leaves = count_truth_in_leaves(
+                context.backend_ref(),
+                manifest,
+                &observer.truth,
+                &scanned_leaves,
+            )
+            .await?;
+            let diagnostics = SearchDiagnostics {
+                neighbors_in_leaves,
+                neighbors_reranked: observer.neighbors_reranked,
+                leaves: observer.leaves,
+            };
+            Ok((outcome, diagnostics))
+        })
         .await?;
     Ok((outcome, diagnostics))
 }
@@ -119,11 +113,9 @@ pub async fn truth_leaves<B: Backend>(
 ) -> Result<Vec<(PartitionKey, u64)>> {
     let id = index.logical_index_id();
     index
-        .run_borrowed_read_inline(
-            Operation::Search,
-            OperationOptions::default(),
-            async |backend, _opts| truth_leaves_from_backend(backend, id, &ids).await,
-        )
+        .run_borrowed_read_inline(Operation::Search, async |backend, _opts| {
+            truth_leaves_from_backend(backend, id, &ids).await
+        })
         .await
 }
 
@@ -150,11 +142,9 @@ impl PartitionSettlement {
 pub async fn partition_settlement<B: Backend>(index: &Index<B>) -> Result<PartitionSettlement> {
     let manifest = index.manifest();
     index
-        .run_borrowed_read_inline(
-            Operation::Search,
-            OperationOptions::default(),
-            async |backend, _opts| partition_settlement_from_backend(backend, manifest).await,
-        )
+        .run_borrowed_read_inline(Operation::Search, async |backend, _opts| {
+            partition_settlement_from_backend(backend, manifest).await
+        })
         .await
 }
 
@@ -166,11 +156,9 @@ pub async fn partition_settlement<B: Backend>(index: &Index<B>) -> Result<Partit
 pub async fn leaf_layout_fingerprint<B: Backend>(index: &Index<B>) -> Result<[u8; 32]> {
     let id = index.logical_index_id();
     index
-        .run_borrowed_read_inline(
-            Operation::Search,
-            OperationOptions::default(),
-            async |backend, _opts| leaf_layout_fingerprint_from_backend(backend, id).await,
-        )
+        .run_borrowed_read_inline(Operation::Search, async |backend, _opts| {
+            leaf_layout_fingerprint_from_backend(backend, id).await
+        })
         .await
 }
 

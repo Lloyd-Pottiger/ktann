@@ -572,9 +572,10 @@ identifiers, decoded logical-object counts, and topology counts. Scoped
 `config.tree_key_fields()`, `&[]` for zero-Tree-Key indexes) and validate it
 before touching storage.
 
-`VerifyOptions` bounds issues, visited logical objects, resident memory,
-snapshot mode (`VerifyMode::SingleSnapshot` default or
-`VerifyMode::Quiescent`), deadline, and cancellation. Defaults/hard caps are
+`VerifyOptions` bounds issues, visited logical objects, and resident memory,
+and selects the snapshot mode (`VerifyMode::SingleSnapshot` default or
+`VerifyMode::Quiescent`); deadline and cancellation come from the handle
+(`Index::with_operation`). Defaults/hard caps are
 100/10,000 issues, 1,000,000/`u64::MAX` visited logical objects, and
 64 MiB/1 GiB resident memory. `verify_partition` always audits one single
 snapshot regardless of `VerifyMode`. There is no continuation or repair API.
