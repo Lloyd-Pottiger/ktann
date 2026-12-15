@@ -796,7 +796,8 @@ impl PartitionCache {
                 tree_key_entry_bytes(tree_key.as_bytes().len()),
                 tree_key.clone(),
             )],
-            |_, _| false,
+            // The binding is immutable, so a resident copy is kept.
+            |_, _| true,
         );
     }
 
