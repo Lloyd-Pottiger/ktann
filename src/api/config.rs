@@ -11,6 +11,7 @@ use super::record::MAX_RECORD_ID_BYTES;
 use super::schema::{MAX_FIELDS, MAX_STRING_BYTES};
 use super::search::{DEFAULT_LEAF_BEAM_SIZE, MAX_LEAF_BEAM_SIZE};
 use super::{DataType, Error, FieldId, FieldSchema, Metric, Result, SearchBudgets};
+use crate::storage::values::{CHILD_DELTA_CHILD_ENCODED_LEN, EMPTY_CHILD_DELTA_ENCODED_LEN};
 
 pub(crate) const MAX_DIMENSION: usize = 16_384;
 const MAX_TREE_KEY_BYTES: usize = 8 * 1_024;
@@ -346,11 +347,18 @@ fn validate_internal_merge_budget(dimension: usize, min_internal: u32) -> Result
     let child_val_len = 17_usize
         .checked_add(dimension)
         .ok_or_else(Error::invalid_argument)?;
+    let key_only_delta_len = EMPTY_CHILD_DELTA_ENCODED_LEN + CHILD_DELTA_CHILD_ENCODED_LEN;
     // Worst case: every child lands in a distinct target internal (ChildEntry +
-    // target Header + ChildDelta put/expire + MaintenanceHint; Header read).
+    // target Header + key-only 1-child ChildDelta put/expire + MaintenanceHint; Header read).
     check_merge_budget(
         min_internal,
-        &[(35, child_val_len), (27, 58), (35, 17), (35, 0), (28, 0)],
+        &[
+            (35, child_val_len),
+            (27, 58),
+            (35, key_only_delta_len),
+            (35, 0),
+            (28, 0),
+        ],
         27,
     )
 }
@@ -774,5 +782,23 @@ mod tests {
                 .with_partition_cache_bytes(auto)
                 .expect("resolved auto cache bytes")
         );
+    }
+
+    #[test]
+    fn internal_merge_budget_accounts_for_18_byte_key_only_child_delta() {
+        // At dim = 14,868 and min_internal = 128 (127 worst-case distinct target
+        // writes), the 18-byte 1-child key-only ChildDelta pushes worst-case
+        // physical bytes to 127 * 16,481 + 4,096 = 2,097,183 > 2 MiB (whereas
+        // the old 17-byte formula accepted 2,097,056 <= 2 MiB).
+        let err = IndexConfig::new(14_868, Metric::L2)
+            .expect("14868D config")
+            .with_internal_partition_entries(128, 4096)
+            .expect_err("18-byte ChildDelta pushes worst-case atomic internal merge past 2 MiB");
+        assert_eq!(err.kind(), crate::api::ErrorKind::InvalidArgument);
+
+        IndexConfig::new(14_867, Metric::L2)
+            .expect("14867D config")
+            .with_internal_partition_entries(128, 4096)
+            .expect("14867D fits under 2 MiB with 18-byte key-only ChildDelta");
     }
 }

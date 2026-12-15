@@ -239,9 +239,9 @@ resolves the physical-memory default lazily on first call to
 `RuntimeConfig::partition_cache_bytes()` (or `Runtime::new`, cached process-wide
 via `OnceLock`), computed as 25% of machine total physical memory so
 constructing default configs incurs no system probe. Each Runtime owns its
-budget and shares it across its Logical Indexes (covering partition bodies and
-leaf-validated `Arc<[f32]>` vectors); an explicit `with_partition_cache_bytes`
-value takes precedence, including zero
+budget and shares it across its Logical Indexes (covering partition bodies,
+leaf-validated `Arc<[f32]>` vectors, and immutable `LeafCenter`s); an explicit
+`with_partition_cache_bytes` value takes precedence, including zero
 (cache disabled except the small root hint and Tree Key binding tiers; see
 [Search](search.md#8-partition-cache)).
 

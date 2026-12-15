@@ -283,10 +283,12 @@ Key structural invariants on serving values:
   catch-up proves the same membership as a full `ChildEntry` scan. Every internal membership commit stages one `ChildDelta` (`0x0A` / `0x15`)
   at `new_cache_epoch` and one point delete at
   `new_cache_epoch.checked_sub(CHILD_DELTA_WINDOW)` (`CHILD_DELTA_WINDOW = 1,024`,
-  when `> 0`) in the same `MutationBuilder`. Parent membership edits inline added
-  `ChildEntry` projections when the framed delta fits `min(64 KiB, max_value_bytes)`
-  and fall back to key-only otherwise (bulk internal drains always write key-only
-  deltas). Leaves (`level == 1`) never write `ChildDelta` keys.
+  when `> 0`) in the same `MutationBuilder`. Parent membership edits inline
+  added `ChildEntry` projections when the framed delta fits
+  `min(64 KiB, max_value_bytes)` and the transaction's remaining byte budget,
+  falling back to key-only otherwise (bulk internal split drains and internal
+  atomic-merge target relocations always write key-only deltas). Leaves
+  (`level == 1`) never write `ChildDelta` keys.
 
 ### 6.2 Deterministic persistent algorithms
 

@@ -510,6 +510,7 @@ async fn load_internal_source<T: ReadOps>(
         header,
         cache,
         ENTRY_SCAN_LIMITS,
+        cancel,
         &|| check_cancel(cancel),
     )
     .await?;

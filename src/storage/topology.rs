@@ -325,6 +325,28 @@ pub(crate) fn stage_marked_leaf_delta(
     Ok(())
 }
 
+/// Stages only the rolling-window expiry point delete for a `ChildDelta`
+/// committed at `epoch` (`>= 1`) when `epoch > CHILD_DELTA_WINDOW`.
+pub(super) fn stage_child_delta_expiry(
+    mutations: &mut MutationBuilder<'_>,
+    index: LogicalIndexId,
+    tree_id: TreeId,
+    partition: PartitionKey,
+    epoch: u64,
+) -> Result<()> {
+    if let Some(expired) = epoch.checked_sub(CHILD_DELTA_WINDOW)
+        && expired > 0
+    {
+        mutations.delete(LogicalKey::ChildDelta {
+            index,
+            tree_id,
+            partition,
+            epoch: expired,
+        })?;
+    }
+    Ok(())
+}
+
 /// Stages one internal partition's `ChildDelta` at `epoch` (`>= 1`) together
 /// with its rolling-window expiry point delete when `epoch > CHILD_DELTA_WINDOW`.
 pub(super) fn stage_child_delta(
@@ -344,17 +366,7 @@ pub(super) fn stage_child_delta(
         },
         PersistentValue::ChildDelta(delta),
     )?;
-    if let Some(expired) = epoch.checked_sub(CHILD_DELTA_WINDOW)
-        && expired > 0
-    {
-        mutations.delete(LogicalKey::ChildDelta {
-            index,
-            tree_id,
-            partition,
-            epoch: expired,
-        })?;
-    }
-    Ok(())
+    stage_child_delta_expiry(mutations, index, tree_id, partition, epoch)
 }
 
 fn corrupt() -> Error {
@@ -373,8 +385,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn stage_child_delta_prunes_exact_1024_epoch_rolling_window() {
-        assert_eq!(CHILD_DELTA_WINDOW, 1_024);
+    fn stage_child_delta_prunes_rolling_window_boundary() {
         let manifest = test_manifest(1, IndexConfig::new(2, Metric::L2).unwrap(), [0; 32]);
         let limits = HardLimits {
             max_key_bytes: 10_000,

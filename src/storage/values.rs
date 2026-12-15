@@ -126,7 +126,7 @@ pub enum ValueKind {
     KeyAllocator,
     /// A Child Entry envelope.
     ChildEntry,
-    /// A key-only internal membership delta for one cache epoch.
+    /// A committed internal membership delta for one cache epoch.
     ChildDelta,
     /// A Leaf Entry envelope.
     LeafEntry,
@@ -191,7 +191,7 @@ pub enum PersistentValue {
     KeyAllocator(KeyAllocator),
     /// A Child Entry envelope.
     ChildEntry(ChildEntry),
-    /// A key-only internal membership delta for one cache epoch.
+    /// A committed internal membership delta for one cache epoch.
     ChildDelta(ChildDelta),
     /// A Leaf Entry envelope.
     LeafEntry(LeafEntry),

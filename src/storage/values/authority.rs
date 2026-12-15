@@ -933,30 +933,63 @@ impl ChildDelta {
         added: impl IntoIterator<Item = (PartitionKey, PartitionCentroid)>,
         removed: impl Into<Box<[PartitionKey]>>,
     ) -> Result<Self> {
-        let iter = added.into_iter();
+        let removed: Box<[PartitionKey]> = removed.into();
+        let base_len = removed
+            .len()
+            .checked_mul(CHILD_DELTA_CHILD_ENCODED_LEN)
+            .and_then(|n| EMPTY_CHILD_DELTA_ENCODED_LEN.checked_add(n))
+            .ok_or_else(Error::invalid_argument)?;
+        if base_len > super::MAX_VALUE_BYTES {
+            return Err(Error::invalid_argument());
+        }
+        let remaining_bytes = super::MAX_VALUE_BYTES - base_len;
+
+        let mut iter = added.into_iter();
+        let Some((first_key, first_centroid)) = iter.next() else {
+            return Err(Error::invalid_argument());
+        };
+        let dimension = first_centroid.dimension();
+        let entry_len = inline_added_entry_len(dimension).ok_or_else(Error::invalid_argument)?;
+        let max_added = remaining_bytes / entry_len;
+        if max_added == 0 {
+            return Err(Error::invalid_argument());
+        }
+
         let (lower, _) = iter.size_hint();
-        let mut keys = Vec::with_capacity(lower);
-        let mut centroids = Vec::with_capacity(lower);
-        let mut expected_dim = None;
+        // Bound pre-allocation strictly by both the wire payload limit and a
+        // small constant so an untrusted `size_hint` can never panic or OOM.
+        let initial_cap = lower.saturating_add(1).min(max_added).min(1_024);
+        let mut keys = Vec::with_capacity(initial_cap);
+        let mut centroids = Vec::with_capacity(initial_cap);
+        keys.push(first_key);
+        centroids.push(first_centroid);
         for (key, centroid) in iter {
-            match expected_dim {
-                Some(dim) if centroid.dimension() != dim => {
-                    return Err(Error::invalid_argument());
-                }
-                None => expected_dim = Some(centroid.dimension()),
-                Some(_) => {}
+            if centroid.dimension() != dimension || keys.len() >= max_added {
+                return Err(Error::invalid_argument());
             }
             keys.push(key);
             centroids.push(centroid);
         }
-        let Some(dimension) = expected_dim else {
+        Self::from_validated_inline(
+            keys.into_boxed_slice(),
+            centroids.into_boxed_slice(),
+            removed,
+        )
+    }
+
+    fn from_validated_inline(
+        added: Box<[PartitionKey]>,
+        added_centroids: Box<[PartitionCentroid]>,
+        removed: Box<[PartitionKey]>,
+    ) -> Result<Self> {
+        let Some(first) = added_centroids.first() else {
             return Err(Error::invalid_argument());
         };
-        let added = keys.into_boxed_slice();
-        let added_centroids = centroids.into_boxed_slice();
-        let removed = removed.into();
+        if added.len() != added_centroids.len() {
+            return Err(Error::invalid_argument());
+        }
         validate_child_delta_slices(&added, &removed)?;
-        let encoded_len = Self::inline_encoded_len(added.len(), removed.len(), dimension)
+        let encoded_len = Self::inline_encoded_len(added.len(), removed.len(), first.dimension())
             .ok_or_else(Error::invalid_argument)?;
         if encoded_len > super::MAX_VALUE_BYTES {
             return Err(Error::invalid_argument());
@@ -977,8 +1010,7 @@ impl ChildDelta {
         removed_len: usize,
         dimension: usize,
     ) -> Option<usize> {
-        let centroid_len = rabitq::center_encoded_len(dimension).ok()?.checked_add(8)?;
-        let added_entry_len = CHILD_DELTA_CHILD_ENCODED_LEN.checked_add(centroid_len)?;
+        let added_entry_len = inline_added_entry_len(dimension)?;
         EMPTY_CHILD_DELTA_ENCODED_LEN
             .checked_add(added_len.checked_mul(added_entry_len)?)?
             .checked_add(removed_len.checked_mul(CHILD_DELTA_CHILD_ENCODED_LEN)?)
@@ -986,7 +1018,8 @@ impl ChildDelta {
 
     /// Builds a canonical `ChildDelta` from `(child, centroid)` additions and
     /// `removed` keys, inlining the added projections when non-empty and
-    /// fitting within `max_inline_bytes`, else falling back to key-only.
+    /// fitting within `min(max_inline_bytes, MAX_VALUE_BYTES)`, else falling
+    /// back to key-only.
     pub(crate) fn from_entries_with_cap(
         added: &[(PartitionKey, &PartitionCentroid)],
         removed: Vec<PartitionKey>,
@@ -995,9 +1028,10 @@ impl ChildDelta {
     ) -> Result<Self> {
         let mut sorted: Vec<_> = added.to_vec();
         sorted.sort_unstable_by_key(|(child, _)| *child);
+        let inline_cap = max_inline_bytes.min(super::MAX_VALUE_BYTES);
         if !sorted.is_empty()
             && Self::inline_encoded_len(sorted.len(), removed.len(), dimension)
-                .is_some_and(|len| len <= max_inline_bytes)
+                .is_some_and(|len| len <= inline_cap)
         {
             Self::new_inline(
                 sorted.into_iter().map(|(child, c)| (child, c.clone())),
@@ -1141,6 +1175,13 @@ pub(super) fn encode_child_delta(
     Ok(())
 }
 
+fn inline_added_entry_len(dimension: usize) -> Option<usize> {
+    rabitq::center_encoded_len(dimension)
+        .ok()?
+        .checked_add(8)?
+        .checked_add(CHILD_DELTA_CHILD_ENCODED_LEN)
+}
+
 pub(super) fn decode_child_delta<B: AsRef<[u8]>>(
     decoder: &mut Decoder<B>,
     manifest: &IndexManifest,
@@ -1152,28 +1193,25 @@ pub(super) fn decode_child_delta<B: AsRef<[u8]>>(
             ChildDelta::new(added, removed).map_err(|_| corrupt())
         }
         CHILD_DELTA_MODE_INLINE_ADDED => {
-            let count = usize::try_from(decoder.u32()?).map_err(|_| corrupt())?;
+            let entry_len =
+                inline_added_entry_len(manifest.config().dimension()).ok_or_else(corrupt)?;
+            let count = decoder.count(entry_len)?;
             if count == 0 {
                 return Err(corrupt());
             }
-            let dimension = manifest.config().dimension();
-            let entry_len = rabitq::center_encoded_len(dimension)
-                .ok()
-                .and_then(|n| n.checked_add(8))
-                .and_then(|n| n.checked_add(CHILD_DELTA_CHILD_ENCODED_LEN))
-                .ok_or_else(corrupt)?;
-            let byte_len = count.checked_mul(entry_len).ok_or_else(corrupt)?;
-            if byte_len > decoder.remaining() {
-                return Err(corrupt());
-            }
-            let mut added = Vec::with_capacity(count);
+            let mut keys = Vec::with_capacity(count);
+            let mut centroids = Vec::with_capacity(count);
             for _ in 0..count {
-                let child = decoder.partition_key()?;
-                let centroid = decode_partition_centroid(decoder, manifest)?;
-                added.push((child, centroid));
+                keys.push(decoder.partition_key()?);
+                centroids.push(decode_partition_centroid(decoder, manifest)?);
             }
             let removed = decode_partition_key_list(decoder)?;
-            ChildDelta::new_inline(added, removed).map_err(|_| corrupt())
+            ChildDelta::from_validated_inline(
+                keys.into_boxed_slice(),
+                centroids.into_boxed_slice(),
+                removed,
+            )
+            .map_err(|_| corrupt())
         }
         _ => Err(corrupt()),
     }
@@ -1182,9 +1220,8 @@ pub(super) fn decode_child_delta<B: AsRef<[u8]>>(
 fn decode_partition_key_list<B: AsRef<[u8]>>(
     decoder: &mut Decoder<B>,
 ) -> Result<Box<[PartitionKey]>> {
-    let count = usize::try_from(decoder.u32()?).map_err(|_| corrupt())?;
-    let byte_len = count.checked_mul(8).ok_or_else(corrupt)?;
-    let raw = decoder.take(byte_len)?;
+    let count = decoder.count(CHILD_DELTA_CHILD_ENCODED_LEN)?;
+    let raw = decoder.take(count * CHILD_DELTA_CHILD_ENCODED_LEN)?;
     let mut keys = Vec::with_capacity(count);
     for chunk in raw.as_chunks::<8>().0 {
         let key = PartitionKey::new(u64::from_be_bytes(*chunk)).map_err(|_| corrupt())?;

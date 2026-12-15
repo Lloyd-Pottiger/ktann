@@ -7,7 +7,7 @@ use crate::api::{Error, ErrorKind, PartitionKey, Result, TreeId};
 use crate::search::rabitq::LeafCenter;
 use crate::storage::backend::{ScanLimits, WriteTxn};
 use crate::storage::digest::MultisetDigest;
-use crate::storage::keys::{LogicalKey, TreeKey};
+use crate::storage::keys::{LogicalKey, PARTITION_CHILD_KEY_LEN, TreeKey};
 use crate::storage::maintenance_hints;
 use crate::storage::values::{
     CHILD_DELTA_INLINE_MAX_BYTES, ChildDelta, ChildEntry, IndexManifest, LeafCenterValue,
@@ -24,7 +24,7 @@ use super::relocation::{
     RawLeafDrainEntry, read_ready_targets, stage_child_moves, stage_leaf_moves, stage_raw_leaf_move,
 };
 use super::{
-    Fence, corrupt, header_for_update, header_keys, leaf_counter_key, stage_child_delta,
+    Fence, corrupt, header_for_update, header_keys, leaf_counter_key, stage_child_delta_expiry,
     stage_created_header, stage_header,
 };
 
@@ -428,12 +428,15 @@ impl SplitTargets<'_> {
 
 /// Stages one atomic internal membership edit of `parent` whose Header moves
 /// from `before` to `after`: installs the `added` Child Entries, deletes the
-/// `removed` one, records the matching `ChildDelta` (inlining added projections
-/// up to `CHILD_DELTA_INLINE_MAX_BYTES` / backend `max_value_bytes`) at
-/// `after`'s epoch, writes `after`, and keeps `parent`'s `MaintenanceHint` exact.
+/// `removed` one, writes `after`, keeps `parent`'s `MaintenanceHint` exact,
+/// expires the rolling-window `ChildDelta`, and finally records the matching
+/// `ChildDelta` at `after`'s epoch (inlining added projections up to
+/// `min(CHILD_DELTA_INLINE_MAX_BYTES, max_value_bytes, inline_budget(mutations))`
+/// and falling back to key-only when the remaining transaction byte budget is
+/// tighter).
 #[expect(
     clippy::too_many_arguments,
-    reason = "one parent membership edit: identity, Header transition, and edge changes"
+    reason = "one parent membership edit: identity, Header transition, edge changes, and remaining inline delta budget"
 )]
 fn stage_membership_edit(
     mutations: &mut MutationBuilder<'_>,
@@ -444,6 +447,7 @@ fn stage_membership_edit(
     after: PartitionHeader,
     added: &[(PartitionKey, &PartitionCentroid)],
     removed: Option<PartitionKey>,
+    inline_budget: impl FnOnce(&MutationBuilder<'_>) -> usize,
 ) -> Result<()> {
     let index = manifest.logical_index_id();
     for (child, centroid) in added {
@@ -465,22 +469,6 @@ fn stage_membership_edit(
             child,
         })?;
     }
-    let max_inline = CHILD_DELTA_INLINE_MAX_BYTES.min(mutations.hard_limits().max_value_bytes);
-    let delta = ChildDelta::from_entries_with_cap(
-        added,
-        removed.into_iter().collect(),
-        manifest.config().dimension(),
-        max_inline,
-    )
-    .map_err(|_| corrupt())?;
-    stage_child_delta(
-        mutations,
-        index,
-        tree_id,
-        parent,
-        after.cache_epoch(),
-        delta,
-    )?;
     stage_header(mutations, index, tree_id, parent, after)?;
     maintenance_hints::stage_transition(
         mutations,
@@ -490,6 +478,26 @@ fn stage_membership_edit(
         parent,
         before,
         after,
+    )?;
+    stage_child_delta_expiry(mutations, index, tree_id, parent, after.cache_epoch())?;
+    let max_inline = CHILD_DELTA_INLINE_MAX_BYTES
+        .min(mutations.hard_limits().max_value_bytes)
+        .min(inline_budget(mutations));
+    let delta = ChildDelta::from_entries_with_cap(
+        added,
+        removed.into_iter().collect(),
+        manifest.config().dimension(),
+        max_inline,
+    )
+    .map_err(|_| corrupt())?;
+    mutations.put(
+        LogicalKey::ChildDelta {
+            index,
+            tree_id,
+            partition: parent,
+            epoch: after.cache_epoch(),
+        },
+        PersistentValue::ChildDelta(delta),
     )?;
     Ok(())
 }
@@ -642,6 +650,16 @@ fn stage_atomic_leaf_split<'manifest, T: WriteTxn>(
         )?;
     }
 
+    // Stage source retirement before the parent membership edit so `ChildDelta`
+    // inlining measures the exact remaining transaction byte budget.
+    let clear_range = Some(stage_source_retirement(
+        &mut mutations,
+        manifest,
+        tree_id,
+        source,
+        source_header,
+    )?);
+
     // Switch topology and retire the source (both root and non-root).
     let added = split.pairs();
     let (new_root, updated_parent) = match &split.parent {
@@ -663,6 +681,13 @@ fn stage_atomic_leaf_split<'manifest, T: WriteTxn>(
                 after,
                 &added,
                 Some(source),
+                |m| {
+                    txn.remaining_point_value_bytes(
+                        m,
+                        clear_range.as_ref(),
+                        PARTITION_CHILD_KEY_LEN,
+                    )
+                },
             )?;
             (None, Some((*parent, *before, after)))
         }
@@ -679,13 +704,6 @@ fn stage_atomic_leaf_split<'manifest, T: WriteTxn>(
             (Some((*new_root, tree_key.clone())), None)
         }
     };
-    let clear_range = Some(stage_source_retirement(
-        &mut mutations,
-        manifest,
-        tree_id,
-        source,
-        source_header,
-    )?);
 
     let outcome = SplitStart::CompletedAtomic {
         left,
@@ -756,7 +774,31 @@ async fn apply_expose_split_locked<T: WriteTxn>(
             )?;
         }
     }
-    let (new_root, updated_parent, updated_source_header) = match &split.parent {
+    // Stage the source transition before the parent membership edit so
+    // `ChildDelta` inlining sees the exact remaining transaction byte budget.
+    let updated_source_header = source_header
+        .with_parent_hint_and_transition(
+            Some(parent_key),
+            PartitionTransition::DrainingSplit { left, right },
+        )
+        .map_err(|_| corrupt())?;
+    stage_header(
+        &mut mutations,
+        index,
+        tree_id,
+        source,
+        updated_source_header,
+    )?;
+    maintenance_hints::stage_transition(
+        &mut mutations,
+        manifest.config(),
+        index,
+        tree_id,
+        source,
+        source_header,
+        updated_source_header,
+    )?;
+    let (new_root, updated_parent) = match &split.parent {
         SplitParent::Existing {
             parent,
             header: before,
@@ -778,16 +820,9 @@ async fn apply_expose_split_locked<T: WriteTxn>(
                 after,
                 &added,
                 None,
+                |m| txn.remaining_point_value_bytes(m, None, PARTITION_CHILD_KEY_LEN),
             )?;
-            // Refresh the advisory hint while rewriting the source anyway, so
-            // the drain and completion resolve the parent in O(1).
-            let updated_source = source_header
-                .with_parent_hint_and_transition(
-                    Some(*parent),
-                    PartitionTransition::DrainingSplit { left, right },
-                )
-                .map_err(|_| corrupt())?;
-            (None, Some((*parent, *before, after)), updated_source)
+            (None, Some((*parent, *before, after)))
         }
         SplitParent::NewRoot { new_root, tree_key } => {
             let source_centroid = split.source_centroid.ok_or_else(Error::invalid_argument)?;
@@ -803,36 +838,10 @@ async fn apply_expose_split_locked<T: WriteTxn>(
                 new_level,
                 &children,
             )?;
-            let updated_source = source_header
-                .with_parent_hint_and_transition(
-                    Some(*new_root),
-                    PartitionTransition::DrainingSplit { left, right },
-                )
-                .map_err(|_| corrupt())?;
-            (
-                Some((*new_root, root_header, tree_key.clone())),
-                None,
-                updated_source,
-            )
+            (Some((*new_root, root_header, tree_key.clone())), None)
         }
     };
 
-    stage_header(
-        &mut mutations,
-        index,
-        tree_id,
-        source,
-        updated_source_header,
-    )?;
-    maintenance_hints::stage_transition(
-        &mut mutations,
-        manifest.config(),
-        index,
-        tree_id,
-        source,
-        source_header,
-        updated_source_header,
-    )?;
     txn.apply_final(mutations).await?;
     Ok(ExposeOutcome::Exposed {
         left,
@@ -1406,6 +1415,7 @@ fn stage_remove_incoming_edge(
         after,
         &[],
         Some(source),
+        |_| 0,
     )?;
     Ok((parent, before, after))
 }
@@ -1841,6 +1851,7 @@ mod tests {
             assert_eq!(updated_parent.2.entry_count(), 3);
             assert_eq!(updated_parent.2.cache_epoch(), 5);
 
+            let exact_with_inline = txn.size().bytes;
             let after = txn.into_raw();
             // Strictly 4 topology conflict keys (Manifest is the 5th in
             // open_validated_write): the source's structure, the parent edge,
@@ -1886,6 +1897,110 @@ mod tests {
                 delta.added_centroids().expect("inline centroids"),
                 &[left_c.clone(), right_c.clone()]
             );
+
+            // Under a tight transaction byte budget that still fits a key-only
+            // ChildDelta (34 B) but not the inline delta, the atomic leaf split
+            // must fall back to key-only rather than failing with LimitExceeded.
+            {
+                let inline_len =
+                    crate::storage::values::ChildDelta::inline_encoded_len(2, 1, 2).unwrap();
+                let key_only_len = crate::storage::values::EMPTY_CHILD_DELTA_ENCODED_LEN
+                    + 3 * crate::storage::values::CHILD_DELTA_CHILD_ENCODED_LEN;
+                let tight_budget = AdmissionBudget {
+                    max_mutations: budget.max_mutations,
+                    max_mutation_bytes: exact_with_inline - (inline_len - key_only_len),
+                    mutation_key_overhead_bytes: 0,
+                };
+                let mut raw2 = RecordingWriteTxn::default();
+                for (key, value) in
+                    crate::storage::topology::header_entries(id(1), tree_id, pk(1), parent_before)
+                {
+                    put_kv(&mut raw2, &key, &value);
+                }
+                put_kv(
+                    &mut raw2,
+                    &LogicalKey::ChildEntry {
+                        index: id(1),
+                        tree_id,
+                        partition: pk(1),
+                        child: pk(2),
+                    },
+                    &PersistentValue::ChildEntry(source_edge.clone()),
+                );
+                put_kv(
+                    &mut raw2,
+                    &LogicalKey::ChildEntry {
+                        index: id(1),
+                        tree_id,
+                        partition: pk(1),
+                        child: pk(3),
+                    },
+                    &PersistentValue::ChildEntry(peer_edge.clone()),
+                );
+                for (key, value) in crate::storage::topology::header_entries(
+                    id(1),
+                    tree_id,
+                    pk(2),
+                    PartitionHeader::new(1, 5, 7, Some(pk(1)), PartitionTransition::Ready).unwrap(),
+                ) {
+                    put_kv(&mut raw2, &key, &value);
+                }
+                seed_origin_centers(&mut raw2, &manifest, tree_id, &[pk(2)]);
+                put_kv(
+                    &mut raw2,
+                    &LogicalKey::MaintenanceHint {
+                        index: id(1),
+                        tree_id,
+                        partition: pk(2),
+                    },
+                    &PersistentValue::MaintenanceHint,
+                );
+                for (rec_id, raw_entry) in &entries {
+                    raw2.insert(
+                        Bytes::from(keys::leaf_entry_key(id(1), tree_id, pk(2), rec_id).unwrap()),
+                        raw_entry.clone(),
+                    );
+                    put_kv(
+                        &mut raw2,
+                        &LogicalKey::Location {
+                            index: id(1),
+                            id: rec_id.clone(),
+                        },
+                        &PersistentValue::RecordLocation(RecordLocation::new(tree_id, pk(2))),
+                    );
+                }
+                let mut tight_txn =
+                    WriteLogicalTxn::for_index(raw2, &manifest, limits, tight_budget);
+                let tight_outcome = split_or_expose(
+                    &mut tight_txn,
+                    tree_id,
+                    pk(2),
+                    ReservedSplitKeys::non_root(pk(10), pk(11)),
+                    [&left_c, &right_c],
+                    None,
+                    Some(&plan),
+                    &[],
+                )
+                .await
+                .unwrap();
+                assert!(matches!(tight_outcome, SplitStart::CompletedAtomic { .. }));
+                let tight_after = tight_txn.into_raw();
+                let tight_delta_raw = tight_after
+                    .value(&(keys::encode_key(&delta_key).unwrap()))
+                    .expect("tight child delta")
+                    .clone();
+                let PersistentValue::ChildDelta(tight_delta) =
+                    codec.decode(&delta_key, tight_delta_raw).unwrap()
+                else {
+                    panic!("expected ChildDelta");
+                };
+                assert!(
+                    !tight_delta.is_inline(),
+                    "tight transaction byte budget must fall back to key-only ChildDelta"
+                );
+                assert_eq!(tight_delta.added(), &[pk(10), pk(11)]);
+                assert_eq!(tight_delta.removed(), &[pk(2)]);
+            }
         }
     }
 

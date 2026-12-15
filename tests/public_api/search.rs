@@ -2870,12 +2870,129 @@ async fn hit_record_projection_reads_the_search_snapshot_only_on_request() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn warm_remote_reader_catches_up_after_online_leaf_split_in_one_delta_rtt() {
+    use std::sync::{Arc, Mutex};
+
+    use ktann::storage::backend::{
+        AdmissionBudget, Backend, HardLimits, ReadOps, ReadTxn, ScanLimits, ScanPage,
+    };
+    use ktann::storage::keys::KeyRange;
+
+    /// Thin `MemoryBackend` wrapper that records every scanned key-range start
+    /// so the test proves catch-up actually read `ChildDelta` (not `ChildEntry`).
+    #[derive(Clone)]
+    struct ScanRecordingBackend {
+        inner: MemoryBackend,
+        scan_starts: Arc<Mutex<Vec<Vec<u8>>>>,
+    }
+
+    struct ScanRecordingReadTxn<'a> {
+        inner: <MemoryBackend as Backend>::ReadTxn<'a>,
+        scan_starts: Arc<Mutex<Vec<Vec<u8>>>>,
+    }
+
+    impl ReadOps for ScanRecordingReadTxn<'_> {
+        async fn get(&mut self, key: Bytes) -> ktann::api::Result<Option<Bytes>> {
+            self.inner.get(key).await
+        }
+
+        async fn batch_get(&mut self, keys: Vec<Bytes>) -> ktann::api::Result<Vec<Option<Bytes>>> {
+            self.inner.batch_get(keys).await
+        }
+
+        async fn scan(
+            &mut self,
+            range: &KeyRange,
+            limits: ScanLimits,
+        ) -> ktann::api::Result<ScanPage> {
+            self.scan_starts
+                .lock()
+                .unwrap()
+                .push(range.start().to_vec());
+            self.inner.scan(range, limits).await
+        }
+
+        async fn batch_scan(
+            &mut self,
+            ranges: &[KeyRange],
+            limits: ScanLimits,
+        ) -> ktann::api::Result<Vec<ScanPage>> {
+            {
+                let mut starts = self.scan_starts.lock().unwrap();
+                for r in ranges {
+                    starts.push(r.start().to_vec());
+                }
+            }
+            self.inner.batch_scan(ranges, limits).await
+        }
+
+        async fn batch_get_and_scan(
+            &mut self,
+            keys: Vec<Bytes>,
+            ranges: &[KeyRange],
+            limits: ScanLimits,
+        ) -> ktann::api::Result<(Vec<Option<Bytes>>, Vec<ScanPage>)> {
+            {
+                let mut starts = self.scan_starts.lock().unwrap();
+                for r in ranges {
+                    starts.push(r.start().to_vec());
+                }
+            }
+            self.inner.batch_get_and_scan(keys, ranges, limits).await
+        }
+    }
+
+    impl ReadTxn for ScanRecordingReadTxn<'_> {}
+
+    impl Backend for ScanRecordingBackend {
+        type ReadTxn<'a>
+            = ScanRecordingReadTxn<'a>
+        where
+            Self: 'a;
+
+        type WriteTxn<'a>
+            = <MemoryBackend as Backend>::WriteTxn<'a>
+        where
+            Self: 'a;
+
+        fn hard_limits(&self) -> HardLimits {
+            self.inner.hard_limits()
+        }
+
+        fn admission_budget(&self) -> AdmissionBudget {
+            self.inner.admission_budget()
+        }
+
+        async fn sync_commits(&self) -> ktann::api::Result<()> {
+            self.inner.sync_commits().await
+        }
+
+        async fn shutdown(&self) {
+            self.inner.shutdown().await;
+        }
+
+        async fn begin_read(&self) -> ktann::api::Result<Self::ReadTxn<'_>> {
+            Ok(ScanRecordingReadTxn {
+                inner: self.inner.begin_read().await?,
+                scan_starts: Arc::clone(&self.scan_starts),
+            })
+        }
+
+        async fn begin_write(&self) -> ktann::api::Result<Self::WriteTxn<'_>> {
+            self.inner.begin_write().await
+        }
+    }
+
     let backend = MemoryBackend::new();
+    let recorded_scans = Arc::new(Mutex::new(Vec::new()));
+    let reader_backend = ScanRecordingBackend {
+        inner: backend.clone(),
+        scan_starts: Arc::clone(&recorded_scans),
+    };
     let cfg = crate::support::manual_maintenance_config()
         .with_partition_cache_bytes(16 << 20)
         .expect("cache cap");
     let writer_rt = Runtime::new(backend.clone(), cfg.clone()).expect("writer runtime");
-    let reader_rt = Runtime::new(backend.clone(), cfg).expect("reader runtime");
+    let reader_rt = Runtime::new(reader_backend, cfg).expect("reader runtime");
 
     let index_cfg = IndexConfig::new(2, Metric::L2)
         .expect("2d config")
@@ -2955,12 +3072,23 @@ async fn warm_remote_reader_catches_up_after_online_leaf_split_in_one_delta_rtt(
             .expect("insert far");
     }
     // Locate the overfull far leaf via `RecordLocation` and drive its split to completion.
-    let far_leaf = {
+    let (root_before, far_leaf) = {
         let mut read = ktann::storage::ReadLogicalTxn::for_index(
             backend.begin_read().await.expect("read"),
             &manifest,
         );
-        match read
+        let root_key = match read
+            .get(LogicalKey::TreeManifest {
+                index: writer.logical_index_id(),
+                tree_key: ktann::storage::keys::TreeKey::encode(&[], &[]).expect("empty tree key"),
+            })
+            .await
+            .expect("get tree manifest")
+        {
+            Some(PersistentValue::TreeManifest(tm)) => tm.root(),
+            other => panic!("missing tree manifest: {other:?}"),
+        };
+        let far_leaf = match read
             .get(LogicalKey::Location {
                 index: writer.logical_index_id(),
                 id: Bytes::from_static(b"far-7"),
@@ -2970,7 +3098,8 @@ async fn warm_remote_reader_catches_up_after_online_leaf_split_in_one_delta_rtt(
         {
             Some(PersistentValue::RecordLocation(loc)) => loc.leaf(),
             other => panic!("missing far-7 location: {other:?}"),
-        }
+        };
+        (root_key, far_leaf)
     };
     for _ in 0..8 {
         ktann::maintenance::fixup::advance_partition(
@@ -2984,15 +3113,75 @@ async fn warm_remote_reader_catches_up_after_online_leaf_split_in_one_delta_rtt(
         .expect("advance far leaf split");
     }
 
+    // Confirm the online split persisted an inline +2/-1 ChildDelta at the new root epoch.
+    {
+        let mut read = ktann::storage::ReadLogicalTxn::for_index(
+            backend.begin_read().await.expect("read"),
+            &manifest,
+        );
+        let root_header = match read
+            .get(LogicalKey::Header {
+                index: writer.logical_index_id(),
+                tree_id: initial_tree,
+                partition: root_before,
+            })
+            .await
+            .expect("root header")
+        {
+            Some(PersistentValue::PartitionHeader(
+                ktann::storage::values::StoredHeader::Internal(header),
+            )) => header,
+            other => panic!("missing root header: {other:?}"),
+        };
+        assert_eq!(root_header.cache_epoch(), 2);
+        let delta = match read
+            .get(LogicalKey::ChildDelta {
+                index: writer.logical_index_id(),
+                tree_id: initial_tree,
+                partition: root_before,
+                epoch: 2,
+            })
+            .await
+            .expect("child delta")
+        {
+            Some(PersistentValue::ChildDelta(d)) => d,
+            other => panic!("missing persisted ChildDelta at epoch 2: {other:?}"),
+        };
+        assert!(
+            delta.is_inline(),
+            "online leaf split must persist an inline ChildDelta"
+        );
+        assert_eq!(delta.added().len(), 2);
+        assert_eq!(delta.removed(), &[far_leaf]);
+    }
+
     // Remote reader catches up on the updated root via inline ChildDelta:
-    // exactly 1 scan RTT and ZERO extra get/batch_get calls vs steady-state warm hit.
+    // exactly 1 ChildDelta scan RTT, ZERO ChildEntry full scans, and ZERO extra point reads.
     backend.reset_operation_counts();
+    recorded_scans.lock().unwrap().clear();
     let caught_up = reader.search(req.clone()).await.expect("catch-up search");
     let catchup_counts = backend.operation_counts();
+    let catchup_scan_starts = recorded_scans.lock().unwrap().clone();
 
     backend.reset_operation_counts();
+    recorded_scans.lock().unwrap().clear();
     let steady = reader.search(req).await.expect("steady warm search");
     let steady_counts = backend.operation_counts();
+
+    let delta_key = ktann::storage::keys::child_delta_key(
+        writer.logical_index_id(),
+        initial_tree,
+        root_before,
+        1,
+    );
+    let delta_prefix = &delta_key[..delta_key.len() - 8];
+    let child_entry_start = ktann::storage::keys::child_entry_key(
+        writer.logical_index_id(),
+        initial_tree,
+        root_before,
+        pk(1),
+    );
+    let child_entry_prefix = &child_entry_start[..child_entry_start.len() - 8];
 
     assert_eq!(hit_parts(&caught_up), hit_parts(&steady));
     assert_eq!(hit_parts(&caught_up), hit_parts(&warm_before));
@@ -3000,6 +3189,22 @@ async fn warm_remote_reader_catches_up_after_online_leaf_split_in_one_delta_rtt(
         catchup_counts.scan,
         steady_counts.scan + 1,
         "catch-up adds exactly 1 ChildDelta scan: catchup={catchup_counts:?} steady={steady_counts:?}"
+    );
+    assert_eq!(
+        catchup_scan_starts
+            .iter()
+            .filter(|start| start.starts_with(delta_prefix))
+            .count(),
+        1,
+        "catch-up must scan the root's ChildDelta range, not fall back to ChildEntry"
+    );
+    assert_eq!(
+        catchup_scan_starts
+            .iter()
+            .filter(|start| start.starts_with(child_entry_prefix))
+            .count(),
+        0,
+        "catch-up must perform zero full ChildEntry scans"
     );
     assert_eq!(
         catchup_counts.get, steady_counts.get,

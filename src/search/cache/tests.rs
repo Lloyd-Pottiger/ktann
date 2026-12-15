@@ -608,6 +608,7 @@ async fn load(
                 vec![scan],
                 Some(cache),
                 BODY_SCAN_LIMITS,
+                None,
                 &|| Ok(()),
             )
             .await?
@@ -662,6 +663,7 @@ async fn cancellation_between_body_pages_leaves_cache_empty() {
         vec![scan],
         Some(&cache),
         PAGED_SCAN_LIMITS,
+        None,
         &check,
     )
     .await
@@ -904,6 +906,7 @@ async fn lockstep_batch_coalesces_continuation_pages_and_caches_in_order() {
         scans,
         Some(&cache),
         PAGED_SCAN_LIMITS,
+        None,
         &|| Ok(()),
     )
     .await
@@ -957,6 +960,7 @@ async fn lockstep_corruption_in_continuation_page_fails_closed_and_caches_nothin
         scans,
         Some(&cache),
         BODY_SCAN_LIMITS,
+        None,
         &|| Ok(()),
     )
     .await
@@ -1439,7 +1443,7 @@ async fn load_wave(
     let (mut bodies, mut groups) = (Vec::new(), Vec::new());
     while !wave.is_empty() {
         let group = wave
-            .next_group(&mut txn, manifest, None, &|| Ok(()))
+            .next_group(&mut txn, manifest, None, None, &|| Ok(()))
             .await
             .expect("wave group");
         groups.push(group.len());
@@ -1515,6 +1519,7 @@ async fn heavy_wave_groups_hold_actual_bytes_and_reread_each_leaf_at_most_once()
         leaf_scans(&manifest, &counts, 11),
         None,
         BODY_SCAN_LIMITS,
+        None,
         &|| Ok(()),
     )
     .await
@@ -1588,6 +1593,7 @@ async fn near_full_leaves_of_common_shapes_load_in_one_wave_round() {
             leaf_scans(&manifest, &[entries], 3),
             None,
             share,
+            None,
             &|| Ok(()),
         )
         .await
@@ -1894,7 +1900,7 @@ async fn growing_entry_sizes_bound_rereads_by_the_legs_ahead() {
     let mut bodies = Vec::new();
     while !wave.is_empty() {
         bodies.extend(
-            wave.next_group(&mut txn, &manifest, None, &|| Ok(()))
+            wave.next_group(&mut txn, &manifest, None, None, &|| Ok(()))
                 .await
                 .expect("wave group"),
         );
@@ -1985,7 +1991,7 @@ async fn large_cold_internal_body_loads_in_one_scan_page() {
     let mut txn = ReadLogicalTxn::for_index(mock_txn(data), &manifest);
     let mut wave = BodyWave::new(vec![scan], BODY_SCAN_LIMITS, super::BODY_PREFETCH_MAX_BYTES);
     let loaded = wave
-        .next_group(&mut txn, &manifest, Some(&cache), &|| Ok(()))
+        .next_group(&mut txn, &manifest, Some(&cache), None, &|| Ok(()))
         .await
         .expect("load large cold internal body");
     let raw = txn.into_raw();
@@ -2044,20 +2050,62 @@ fn partition_cache_accounts_leaf_centers_within_capacity_and_preserves_tier_prio
     // Internal must survive LeafCenter and Record pressure.
     assert!(lookup(&cache, key(1, BodyKind::Internal), 1).is_some());
 
-    // Filling the remaining capacity with a second Internal evicts Record -> Leaf -> LeafCenter.
-    let tight_cap = internal_bytes * 2 + 128;
+    // Verify strict eviction priority: Internal > Leaf > LeafCenter > Record.
+    let center_bytes = super::store::leaf_center_entry_bytes(big_center.heap_bytes());
+    let record_bytes = record_entry_bytes(4, 1);
+    let tight_cap = internal_bytes + leaf_bytes + center_bytes + record_bytes + 64;
     let tight = PartitionCache::new(tight_cap);
     tight.install(key(1, BodyKind::Internal), Arc::clone(&internal));
     tight.install(key(10, BodyKind::Leaf), Arc::clone(&leaf));
     tight.install_leaf_centers(index(), [(tree, pk(50), Arc::clone(&big_center))]);
-    assert!(tight.total_bytes() <= tight_cap);
-    tight.assert_invariants();
-
-    tight.install(key(2, BodyKind::Internal), Arc::clone(&internal));
+    tight.install_record_batch(vec![record_install(tree, 10, b"rec1", 1, &vec_1d)]);
     assert!(tight.total_bytes() <= tight_cap);
     assert!(lookup(&tight, key(1, BodyKind::Internal), 1).is_some());
-    assert!(lookup(&tight, key(2, BodyKind::Internal), 1).is_some());
+    assert!(lookup(&tight, key(10, BodyKind::Leaf), 1).is_some());
+    assert_eq!(tight.leaf_center_len(), 1);
+    assert_eq!(
+        tight
+            .lookup_record_batch(index(), &[(tree, pk(10), b"rec1", 1)])
+            .into_iter()
+            .flatten()
+            .count(),
+        1
+    );
     tight.assert_invariants();
+
+    // Installing a second Leaf evicts Record and LeafCenter before touching
+    // the resident Leaf or Internal.
+    tight.install(key(11, BodyKind::Leaf), Arc::clone(&leaf));
+    assert!(tight.total_bytes() <= tight_cap);
+    assert!(lookup(&tight, key(1, BodyKind::Internal), 1).is_some());
+    assert!(lookup(&tight, key(11, BodyKind::Leaf), 1).is_some());
+    assert_eq!(
+        tight.leaf_center_len(),
+        0,
+        "Leaf install must evict LeafCenter before displacing hot Leaf bodies"
+    );
+    assert_eq!(
+        tight
+            .lookup_record_batch(index(), &[(tree, pk(10), b"rec1", 1)])
+            .into_iter()
+            .flatten()
+            .count(),
+        0
+    );
+    tight.assert_invariants();
+
+    // Installing a second Internal evicts Record -> LeafCenter -> Leaf.
+    let int_cap = internal_bytes * 2 + 64;
+    let int_cache = PartitionCache::new(int_cap);
+    int_cache.install(key(1, BodyKind::Internal), Arc::clone(&internal));
+    int_cache.install_leaf_centers(index(), [(tree, pk(50), Arc::clone(&big_center))]);
+    assert_eq!(int_cache.leaf_center_len(), 1);
+    int_cache.install(key(2, BodyKind::Internal), Arc::clone(&internal));
+    assert!(int_cache.total_bytes() <= int_cap);
+    assert_eq!(int_cache.leaf_center_len(), 0);
+    assert!(lookup(&int_cache, key(1, BodyKind::Internal), 1).is_some());
+    assert!(lookup(&int_cache, key(2, BodyKind::Internal), 1).is_some());
+    int_cache.assert_invariants();
 }
 
 /// Builds a committed internal partition fixture (Header, `ChildEntry`s, and
@@ -2162,6 +2210,7 @@ async fn inline_child_delta_catch_up_uses_one_scan_rtt_with_zero_batch_gets() {
         vec![scan],
         Some(&cache),
         BODY_SCAN_LIMITS,
+        None,
         &|| Ok(()),
     )
     .await
@@ -2252,6 +2301,7 @@ async fn mixed_inline_and_key_only_child_delta_window_fetches_only_key_only_chil
         vec![scan],
         None,
         BODY_SCAN_LIMITS,
+        None,
         &|| Ok(()),
     )
     .await
@@ -2307,6 +2357,7 @@ async fn child_delta_catch_up_falls_back_to_full_scan_when_delta_exceeds_half_ch
         vec![scan],
         None,
         BODY_SCAN_LIMITS,
+        None,
         &|| Ok(()),
     )
     .await
@@ -2364,6 +2415,7 @@ async fn corrupt_inline_child_delta_fails_closed_and_is_never_cached() {
         vec![scan],
         Some(&cache),
         BODY_SCAN_LIMITS,
+        None,
         &|| Ok(()),
     )
     .await
@@ -2406,6 +2458,25 @@ impl ScanGate {
 
     fn scans(&self) -> usize {
         self.scans.load(Ordering::SeqCst)
+    }
+
+    async fn wait_for_scans(&self, target: usize) {
+        while self.scans() < target {
+            let notified = self.entered.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.scans() >= target {
+                break;
+            }
+            tokio::time::timeout(std::time::Duration::from_secs(5), notified)
+                .await
+                .unwrap_or_else(|_| {
+                    panic!(
+                        "timed out waiting for {target} concurrent scans (observed {})",
+                        self.scans()
+                    )
+                });
+        }
     }
 
     fn release_all(&self) {
@@ -2516,6 +2587,7 @@ async fn concurrent_cold_internal_body_loads_coalesce_to_one_backend_scan() {
                 vec![scan],
                 Some(cache.as_ref()),
                 BODY_SCAN_LIMITS,
+                None,
                 &|| Ok(()),
             )
             .await
@@ -2614,6 +2686,7 @@ async fn concurrent_child_delta_catch_up_coalesces_to_one_delta_scan() {
                 vec![scan],
                 Some(cache.as_ref()),
                 BODY_SCAN_LIMITS,
+                None,
                 &|| Ok(()),
             )
             .await
@@ -2689,6 +2762,7 @@ async fn cancelling_singleflight_leader_transfers_leadership_without_stalling_fo
                 vec![scan],
                 Some(cache.as_ref()),
                 BODY_SCAN_LIMITS,
+                None,
                 &|| Ok(()),
             )
             .await
@@ -2800,6 +2874,7 @@ async fn singleflight_leader_error_never_caches_or_poisons_followers() {
                 vec![scan],
                 Some(cache.as_ref()),
                 BODY_SCAN_LIMITS,
+                None,
                 &|| Ok(()),
             )
             .await
@@ -2838,6 +2913,7 @@ async fn singleflight_leader_error_never_caches_or_poisons_followers() {
                 vec![scan],
                 Some(cache.as_ref()),
                 BODY_SCAN_LIMITS,
+                None,
                 &|| Ok(()),
             )
             .await
@@ -2872,9 +2948,10 @@ async fn singleflight_skips_leaf_scans_disabled_cache_and_uncommitted_reads() {
     leaf_data.insert(lk, lv);
     let leaf_data = Arc::new(leaf_data);
 
-    // 1. Leaf scans must NEVER coalesce even when cache is enabled.
+    // 1. Leaf scans must NEVER coalesce even when cache is enabled: gate all 8
+    //    tasks simultaneously so any accidental coalescing deadlocks/fails.
     let cache = Arc::new(PartitionCache::new(1 << 20));
-    let gate = ScanGate::new(0);
+    let gate = ScanGate::new(8);
     let mut handles = Vec::new();
     for _ in 0..8 {
         let manifest = Arc::clone(&manifest);
@@ -2897,12 +2974,15 @@ async fn singleflight_skips_leaf_scans_disabled_cache_and_uncommitted_reads() {
                 scans,
                 Some(cache.as_ref()),
                 BODY_SCAN_LIMITS,
+                None,
                 &|| Ok(()),
             )
             .await
             .expect("leaf load")
         }));
     }
+    gate.wait_for_scans(8).await;
+    gate.release_all();
     for h in handles {
         h.await.expect("join");
     }
@@ -2914,7 +2994,7 @@ async fn singleflight_skips_leaf_scans_disabled_cache_and_uncommitted_reads() {
     let int_data = Arc::new(int_data);
     let zero_cache = Arc::new(PartitionCache::new(0));
     for use_zero_cache in [true, false] {
-        let gate = ScanGate::new(0);
+        let gate = ScanGate::new(8);
         let mut handles = Vec::new();
         for _ in 0..8 {
             let manifest = Arc::clone(&manifest);
@@ -2947,12 +3027,15 @@ async fn singleflight_skips_leaf_scans_disabled_cache_and_uncommitted_reads() {
                     vec![scan],
                     cache_opt,
                     BODY_SCAN_LIMITS,
+                    None,
                     &|| Ok(()),
                 )
                 .await
                 .expect("uncached internal load")
             }));
         }
+        gate.wait_for_scans(8).await;
+        gate.release_all();
         for h in handles {
             h.await.expect("join");
         }
@@ -2979,40 +3062,84 @@ async fn singleflight_overlapping_multi_partition_waves_never_deadlock() {
     data.extend(data2);
     let data = Arc::new(data);
     let cache = Arc::new(PartitionCache::new(1 << 20));
-    let gate = ScanGate::new(0);
+    let gate1 = ScanGate::new(1);
+    let gate2 = ScanGate::new(1);
 
-    // Launch opposite-order overlapping waves `[pk(1), pk(2)]` and `[pk(2), pk(1)]`.
-    let mut handles = Vec::new();
-    for round in 0..8 {
+    // Task A claims Leader(pk(1)) and pauses mid-scan inside `gate1`.
+    let task_a = {
         let manifest = Arc::clone(&manifest);
         let data = Arc::clone(&data);
         let cache = Arc::clone(&cache);
-        let gate = Arc::clone(&gate);
-        let order = if round % 2 == 0 {
-            [(pk(1), h1), (pk(2), h2)]
-        } else {
-            [(pk(2), h2), (pk(1), h1)]
-        };
-        handles.push(tokio::spawn(async move {
-            let scans: Vec<_> = order
-                .iter()
-                .map(|(part, hdr)| {
-                    BodyScan::new(
-                        &manifest,
-                        &BodyRequest {
-                            tree_id: tree_id(),
-                            partition: *part,
-                            header: hdr,
-                        },
-                        None,
-                    )
-                    .expect("scan")
-                })
-                .collect();
+        let gate1 = Arc::clone(&gate1);
+        tokio::spawn(async move {
+            let scan = BodyScan::new(
+                &manifest,
+                &BodyRequest {
+                    tree_id: tree_id(),
+                    partition: pk(1),
+                    header: &h1,
+                },
+                None,
+            )
+            .expect("scan 1");
             let mut txn = ReadLogicalTxn::for_index(
                 GatedReadTxn {
                     inner: MockReadTxn::new(data.as_ref().clone()),
-                    gate,
+                    gate: gate1,
+                    fail_with: None,
+                },
+                &manifest,
+            );
+            load_bodies_lockstep(
+                &mut txn,
+                &manifest,
+                vec![scan],
+                Some(cache.as_ref()),
+                BODY_SCAN_LIMITS,
+                None,
+                &|| Ok(()),
+            )
+            .await
+            .expect("task A")
+        })
+    };
+    gate1.wait_for_scans(1).await;
+
+    // Task B requests `[pk(1), pk(2)]`: it attaches as Follower(pk(1)) and
+    // claims Leader(pk(2)), so it MUST complete and publish pk(2) before
+    // awaiting Follower(pk(1)) (wait-for depth <= 1).
+    let task_b = {
+        let manifest = Arc::clone(&manifest);
+        let data = Arc::clone(&data);
+        let cache = Arc::clone(&cache);
+        let gate2 = Arc::clone(&gate2);
+        tokio::spawn(async move {
+            let scans = vec![
+                BodyScan::new(
+                    &manifest,
+                    &BodyRequest {
+                        tree_id: tree_id(),
+                        partition: pk(1),
+                        header: &h1,
+                    },
+                    None,
+                )
+                .expect("scan 1"),
+                BodyScan::new(
+                    &manifest,
+                    &BodyRequest {
+                        tree_id: tree_id(),
+                        partition: pk(2),
+                        header: &h2,
+                    },
+                    None,
+                )
+                .expect("scan 2"),
+            ];
+            let mut txn = ReadLogicalTxn::for_index(
+                GatedReadTxn {
+                    inner: MockReadTxn::new(data.as_ref().clone()),
+                    gate: gate2,
                     fail_with: None,
                 },
                 &manifest,
@@ -3023,19 +3150,670 @@ async fn singleflight_overlapping_multi_partition_waves_never_deadlock() {
                 scans,
                 Some(cache.as_ref()),
                 BODY_SCAN_LIMITS,
+                None,
                 &|| Ok(()),
             )
             .await
-            .expect("multi-partition wave");
-            assert!(bodies[0].matches_internal_header(order[0].1));
-            assert!(bodies[1].matches_internal_header(order[1].1));
+            .expect("task B");
+            assert!(bodies[0].matches_internal_header(h1));
+            assert!(bodies[1].matches_internal_header(h2));
+        })
+    };
+    // Task B must enter gate2 for pk(2) while pk(1) is still paused in gate1.
+    gate2.wait_for_scans(1).await;
+
+    // Task C requests only pk(2) while pk(1) stays paused: releasing gate2 must
+    // publish pk(2) and unblock Task C even though Task B is still awaiting pk(1).
+    let task_c = {
+        let manifest = Arc::clone(&manifest);
+        let data = Arc::clone(&data);
+        let cache = Arc::clone(&cache);
+        let gate2 = Arc::clone(&gate2);
+        tokio::spawn(async move {
+            let scan = BodyScan::new(
+                &manifest,
+                &BodyRequest {
+                    tree_id: tree_id(),
+                    partition: pk(2),
+                    header: &h2,
+                },
+                None,
+            )
+            .expect("scan 2");
+            let mut txn = ReadLogicalTxn::for_index(
+                GatedReadTxn {
+                    inner: MockReadTxn::new(data.as_ref().clone()),
+                    gate: gate2,
+                    fail_with: None,
+                },
+                &manifest,
+            );
+            let bodies = load_bodies_lockstep(
+                &mut txn,
+                &manifest,
+                vec![scan],
+                Some(cache.as_ref()),
+                BODY_SCAN_LIMITS,
+                None,
+                &|| Ok(()),
+            )
+            .await
+            .expect("task C");
+            assert!(bodies[0].matches_internal_header(h2));
+        })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    gate2.release_all();
+    tokio::time::timeout(std::time::Duration::from_secs(5), task_c)
+        .await
+        .expect("pk(2) follower must complete while pk(1) is still paused")
+        .expect("task C join");
+    assert!(
+        cache
+            .probe_internal_exact(key(2, BodyKind::Internal), h2)
+            .is_some()
+    );
+
+    gate1.release_all();
+    tokio::time::timeout(std::time::Duration::from_secs(5), task_a)
+        .await
+        .expect("task A finishes")
+        .expect("task A join");
+    tokio::time::timeout(std::time::Duration::from_secs(5), task_b)
+        .await
+        .expect("task B finishes")
+        .expect("task B join");
+    assert_eq!(gate1.scans(), 1);
+    assert_eq!(gate2.scans(), 1);
+    cache.assert_invariants();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn singleflight_transient_backend_error_transfers_leadership_without_stampede() {
+    let manifest = Arc::new(test_manifest(
+        7,
+        IndexConfig::new(4, Metric::L2).expect("4D config"),
+        [7; 32],
+    ));
+    let c = |x: f32| PartitionCentroid::new(&[x, 0.5, -x, 0.25]).expect("centroid");
+    let children: Vec<_> = (10..=15_u64).map(|k| (pk(k), c(k as f32))).collect();
+    let (data, header, _) = seed_internal_fixture(&manifest, pk(1), &children, 1);
+    let data = Arc::new(data);
+    let cache = Arc::new(PartitionCache::new(1 << 20));
+    // Pause both the failing leader (scan 0) and the single takeover leader (scan 1).
+    let gate = ScanGate::new(2);
+
+    let leader = {
+        let manifest = Arc::clone(&manifest);
+        let data = Arc::clone(&data);
+        let cache = Arc::clone(&cache);
+        let gate = Arc::clone(&gate);
+        tokio::spawn(async move {
+            let scan = BodyScan::new(
+                &manifest,
+                &BodyRequest {
+                    tree_id: tree_id(),
+                    partition: pk(1),
+                    header: &header,
+                },
+                None,
+            )
+            .expect("scan");
+            let mut txn = ReadLogicalTxn::for_index(
+                GatedReadTxn {
+                    inner: MockReadTxn::new(data.as_ref().clone()),
+                    gate,
+                    fail_with: Some(ErrorKind::Backend),
+                },
+                &manifest,
+            );
+            load_bodies_lockstep(
+                &mut txn,
+                &manifest,
+                vec![scan],
+                Some(cache.as_ref()),
+                BODY_SCAN_LIMITS,
+                None,
+                &|| Ok(()),
+            )
+            .await
+        })
+    };
+    gate.wait_for_scans(1).await;
+
+    let mut followers = Vec::with_capacity(8);
+    for _ in 0..8 {
+        let manifest = Arc::clone(&manifest);
+        let data = Arc::clone(&data);
+        let cache = Arc::clone(&cache);
+        let gate = Arc::clone(&gate);
+        followers.push(tokio::spawn(async move {
+            let scan = BodyScan::new(
+                &manifest,
+                &BodyRequest {
+                    tree_id: tree_id(),
+                    partition: pk(1),
+                    header: &header,
+                },
+                None,
+            )
+            .expect("scan");
+            let mut txn = ReadLogicalTxn::for_index(
+                GatedReadTxn {
+                    inner: MockReadTxn::new(data.as_ref().clone()),
+                    gate,
+                    fail_with: None,
+                },
+                &manifest,
+            );
+            load_bodies_lockstep(
+                &mut txn,
+                &manifest,
+                vec![scan],
+                Some(cache.as_ref()),
+                BODY_SCAN_LIMITS,
+                None,
+                &|| Ok(()),
+            )
+            .await
+            .expect("coalesced takeover")
         }));
     }
-    for h in handles {
-        tokio::time::timeout(std::time::Duration::from_secs(5), h)
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    assert_eq!(gate.scans(), 1);
+
+    // Release scan 0 (fails with Backend); scan 1 must pause the single takeover leader.
+    gate.release.notify_waiters();
+    gate.wait_for_scans(2).await;
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    assert_eq!(
+        gate.scans(),
+        2,
+        "transient Backend error must transfer leadership to 1 follower, not stampede all 8"
+    );
+
+    gate.release_all();
+    assert_eq!(
+        leader
             .await
-            .expect("no deadlock")
-            .expect("join");
+            .expect("leader join")
+            .err()
+            .expect("leader fails")
+            .kind(),
+        ErrorKind::Backend
+    );
+    for handle in followers {
+        let bodies = handle.await.expect("follower join");
+        assert!(bodies[0].matches_internal_header(header));
     }
+    assert_eq!(gate.scans(), 2);
+    cache.assert_invariants();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn singleflight_follower_wakes_immediately_on_cancellation_token() {
+    let manifest = Arc::new(test_manifest(
+        7,
+        IndexConfig::new(4, Metric::L2).expect("4D config"),
+        [7; 32],
+    ));
+    let c = |x: f32| PartitionCentroid::new(&[x, 0.5, -x, 0.25]).expect("centroid");
+    let children: Vec<_> = (10..=15_u64).map(|k| (pk(k), c(k as f32))).collect();
+    let (data, header, _) = seed_internal_fixture(&manifest, pk(1), &children, 1);
+    let data = Arc::new(data);
+    let cache = Arc::new(PartitionCache::new(1 << 20));
+    let gate = ScanGate::new(1);
+
+    let leader = {
+        let manifest = Arc::clone(&manifest);
+        let data = Arc::clone(&data);
+        let cache = Arc::clone(&cache);
+        let gate = Arc::clone(&gate);
+        tokio::spawn(async move {
+            let scan = BodyScan::new(
+                &manifest,
+                &BodyRequest {
+                    tree_id: tree_id(),
+                    partition: pk(1),
+                    header: &header,
+                },
+                None,
+            )
+            .expect("scan");
+            let mut txn = ReadLogicalTxn::for_index(
+                GatedReadTxn {
+                    inner: MockReadTxn::new(data.as_ref().clone()),
+                    gate,
+                    fail_with: None,
+                },
+                &manifest,
+            );
+            load_bodies_lockstep(
+                &mut txn,
+                &manifest,
+                vec![scan],
+                Some(cache.as_ref()),
+                BODY_SCAN_LIMITS,
+                None,
+                &|| Ok(()),
+            )
+            .await
+            .expect("leader")
+        })
+    };
+    gate.wait_for_scans(1).await;
+
+    let token = tokio_util::sync::CancellationToken::new();
+    let follower_token = token.clone();
+    let follower = {
+        let manifest = Arc::clone(&manifest);
+        let data = Arc::clone(&data);
+        let cache = Arc::clone(&cache);
+        let gate = Arc::clone(&gate);
+        tokio::spawn(async move {
+            let scan = BodyScan::new(
+                &manifest,
+                &BodyRequest {
+                    tree_id: tree_id(),
+                    partition: pk(1),
+                    header: &header,
+                },
+                None,
+            )
+            .expect("scan");
+            let mut txn = ReadLogicalTxn::for_index(
+                GatedReadTxn {
+                    inner: MockReadTxn::new(data.as_ref().clone()),
+                    gate,
+                    fail_with: None,
+                },
+                &manifest,
+            );
+            load_bodies_lockstep(
+                &mut txn,
+                &manifest,
+                vec![scan],
+                Some(cache.as_ref()),
+                BODY_SCAN_LIMITS,
+                Some(&follower_token),
+                &|| {
+                    if follower_token.is_cancelled() {
+                        Err(Error::new(ErrorKind::Cancelled))
+                    } else {
+                        Ok(())
+                    }
+                },
+            )
+            .await
+        })
+    };
+
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    token.cancel();
+    let err = tokio::time::timeout(std::time::Duration::from_secs(5), follower)
+        .await
+        .expect("cancelled follower must wake while leader is still blocked")
+        .expect("follower join")
+        .err()
+        .expect("cancelled");
+    assert_eq!(err.kind(), ErrorKind::Cancelled);
+
+    gate.release_all();
+    leader.await.expect("leader join");
+    assert_eq!(gate.scans(), 1);
+    cache.assert_invariants();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn singleflight_slow_page_limit_caller_does_not_claim_leadership_over_fast_search() {
+    let manifest = Arc::new(test_manifest(
+        7,
+        IndexConfig::new(2, Metric::L2).expect("2D config"),
+        [7; 32],
+    ));
+    let c = |x: f32| PartitionCentroid::new(&[x, 1.0]).expect("centroid");
+    // 300 children exceed a 256-item routing page, so a 256-item caller must
+    // not register as a slow leader that stalls concurrent 8,192-item searches.
+    let children: Vec<_> = (10..310_u64).map(|k| (pk(k), c(k as f32))).collect();
+    let (data, header, _) = seed_internal_fixture(&manifest, pk(1), &children, 1);
+    let data = Arc::new(data);
+    let cache = Arc::new(PartitionCache::new(1 << 20));
+    let slow_gate = ScanGate::new(1);
+    let fast_gate = ScanGate::new(0);
+
+    let slow_task = {
+        let manifest = Arc::clone(&manifest);
+        let data = Arc::clone(&data);
+        let cache = Arc::clone(&cache);
+        let slow_gate = Arc::clone(&slow_gate);
+        tokio::spawn(async move {
+            let scan = BodyScan::new(
+                &manifest,
+                &BodyRequest {
+                    tree_id: tree_id(),
+                    partition: pk(1),
+                    header: &header,
+                },
+                None,
+            )
+            .expect("scan");
+            let mut txn = ReadLogicalTxn::for_index(
+                GatedReadTxn {
+                    inner: MockReadTxn::new(data.as_ref().clone()),
+                    gate: slow_gate,
+                    fail_with: None,
+                },
+                &manifest,
+            );
+            load_bodies_lockstep(
+                &mut txn,
+                &manifest,
+                vec![scan],
+                Some(cache.as_ref()),
+                PAGED_SCAN_LIMITS,
+                None,
+                &|| Ok(()),
+            )
+            .await
+            .expect("slow scan")
+        })
+    };
+    slow_gate.wait_for_scans(1).await;
+
+    // A full-speed search must proceed immediately without blocking behind the paused slow caller.
+    let scan = BodyScan::new(
+        &manifest,
+        &BodyRequest {
+            tree_id: tree_id(),
+            partition: pk(1),
+            header: &header,
+        },
+        None,
+    )
+    .expect("fast scan");
+    let mut fast_txn = ReadLogicalTxn::for_index(
+        GatedReadTxn {
+            inner: MockReadTxn::new(data.as_ref().clone()),
+            gate: Arc::clone(&fast_gate),
+            fail_with: None,
+        },
+        &manifest,
+    );
+    let bodies = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        load_bodies_lockstep(
+            &mut fast_txn,
+            &manifest,
+            vec![scan],
+            Some(cache.as_ref()),
+            BODY_SCAN_LIMITS,
+            None,
+            &|| Ok(()),
+        ),
+    )
+    .await
+    .expect("fast search must not stall behind paused 256-item caller")
+    .expect("fast load");
+    assert!(bodies[0].matches_internal_header(header));
+    assert_eq!(fast_gate.scans(), 1);
+
+    slow_gate.release_all();
+    slow_task.await.expect("slow join");
+    cache.assert_invariants();
+}
+
+#[tokio::test]
+async fn child_delta_fold_rejects_cancelled_key_reuse_and_bounds_corrupt_inline_bytes() {
+    let manifest = test_manifest(
+        7,
+        IndexConfig::new(64, Metric::L2).expect("64D config"),
+        [7; 32],
+    );
+    let codec = ValueCodec::for_index(&manifest);
+    let tree = tree_id();
+    let parent = pk(1);
+    let c = |x: f32| {
+        let mut v = vec![0.25_f32; 64];
+        v[0] = x;
+        PartitionCentroid::new(&v).expect("centroid")
+    };
+
+    // 1. Corrupt `add(20) -> remove(20) -> re-add(20)` inside one window fails closed.
+    let initial: Vec<_> = (10..=19_u64).map(|k| (pk(k), c(k as f32))).collect();
+    let (mut data, _, cached_e1) = seed_internal_fixture(&manifest, parent, &initial, 1);
+    let (_, header_e4, _) = seed_internal_fixture(&manifest, parent, &initial, 4);
+    for (epoch, delta) in [
+        (
+            2_u64,
+            ChildDelta::new_inline(vec![(pk(20), c(20.0))], Vec::new()).expect("d2"),
+        ),
+        (3, ChildDelta::new(Vec::new(), vec![pk(20)]).expect("d3")),
+        (
+            4,
+            ChildDelta::new_inline(vec![(pk(20), c(20.0))], Vec::new()).expect("d4"),
+        ),
+    ] {
+        data.insert(
+            keys::child_delta_key(manifest.logical_index_id(), tree, parent, epoch),
+            codec
+                .encode(&PersistentValue::ChildDelta(delta))
+                .expect("encode"),
+        );
+    }
+    let scan = BodyScan::new(
+        &manifest,
+        &BodyRequest {
+            tree_id: tree,
+            partition: parent,
+            header: &header_e4,
+        },
+        Some(Arc::clone(&cached_e1)),
+    )
+    .expect("scan");
+    let mut txn = ReadLogicalTxn::for_index(MockReadTxn::new(data), &manifest);
+    let err = load_bodies_lockstep(
+        &mut txn,
+        &manifest,
+        vec![scan],
+        None,
+        BODY_SCAN_LIMITS,
+        None,
+        &|| Ok(()),
+    )
+    .await
+    .err()
+    .expect("re-adding cancelled key must fail closed");
+    assert_eq!(err.kind(), ErrorKind::Corruption);
+
+    // 2. Corrupt `add(20) -> remove(20) -> remove(20)` inside one window fails closed.
+    let (mut data2, _, _) = seed_internal_fixture(&manifest, parent, &initial, 1);
+    for (epoch, delta) in [
+        (
+            2_u64,
+            ChildDelta::new_inline(vec![(pk(20), c(20.0))], Vec::new()).expect("d2"),
+        ),
+        (3, ChildDelta::new(Vec::new(), vec![pk(20)]).expect("d3")),
+        (4, ChildDelta::new(Vec::new(), vec![pk(20)]).expect("d4")),
+    ] {
+        data2.insert(
+            keys::child_delta_key(manifest.logical_index_id(), tree, parent, epoch),
+            codec
+                .encode(&PersistentValue::ChildDelta(delta))
+                .expect("encode"),
+        );
+    }
+    let scan2 = BodyScan::new(
+        &manifest,
+        &BodyRequest {
+            tree_id: tree,
+            partition: parent,
+            header: &header_e4,
+        },
+        Some(Arc::clone(&cached_e1)),
+    )
+    .expect("scan2");
+    let mut txn2 = ReadLogicalTxn::for_index(MockReadTxn::new(data2), &manifest);
+    let err2 = load_bodies_lockstep(
+        &mut txn2,
+        &manifest,
+        vec![scan2],
+        None,
+        BODY_SCAN_LIMITS,
+        None,
+        &|| Ok(()),
+    )
+    .await
+    .err()
+    .expect("re-removing cancelled key must fail closed");
+    assert_eq!(err2.kind(), ErrorKind::Corruption);
+
+    // 3. Corrupt oversized inline deltas exceeding the fold's inline byte bound
+    //    must fail closed while folding rather than buffering unbounded centroids.
+    let (mut data3, _, _) = seed_internal_fixture(&manifest, parent, &initial, 1);
+    let (_, header_e5, _) = seed_internal_fixture(&manifest, parent, &initial, 5);
+    // 4 epochs * 600 inline centroids @ 64D (~48 KiB/epoch = ~192 KiB > max_inline_bytes ~130 KiB).
+    for step in 0..4_u64 {
+        let base = 1_000 + step * 600;
+        let added: Vec<_> = (0..600_u64).map(|i| (pk(base + i), c(i as f32))).collect();
+        let delta = ChildDelta::new_inline(added, Vec::new()).expect("corrupt big inline delta");
+        data3.insert(
+            keys::child_delta_key(manifest.logical_index_id(), tree, parent, 2 + step),
+            codec
+                .encode(&PersistentValue::ChildDelta(delta))
+                .expect("encode"),
+        );
+    }
+    let scan3 = BodyScan::new(
+        &manifest,
+        &BodyRequest {
+            tree_id: tree,
+            partition: parent,
+            header: &header_e5,
+        },
+        Some(cached_e1),
+    )
+    .expect("scan3");
+    let mut txn3 = ReadLogicalTxn::for_index(MockReadTxn::new(data3), &manifest);
+    let err3 = load_bodies_lockstep(
+        &mut txn3,
+        &manifest,
+        vec![scan3],
+        None,
+        BODY_SCAN_LIMITS,
+        None,
+        &|| Ok(()),
+    )
+    .await
+    .err()
+    .expect("corrupt oversized inline delta fold must fail closed");
+    assert_eq!(err3.kind(), ErrorKind::Corruption);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mixed_follow_and_leaf_requeue_never_issues_empty_scan_round() {
+    let (manifest, mut leaf_data) = string_heavy_leaves(1, 64);
+    let c = |x: f32| {
+        let mut v = vec![0.5_f32; manifest.config().dimension()];
+        v[0] = x;
+        PartitionCentroid::new(&v).expect("centroid")
+    };
+    let (int_data, int_header, _) = seed_internal_fixture(
+        &manifest,
+        pk(100),
+        &[(pk(101), c(1.0)), (pk(102), c(2.0))],
+        1,
+    );
+    leaf_data.extend(int_data);
+    let data = Arc::new(leaf_data);
+    let manifest = Arc::new(manifest);
+    let cache = Arc::new(PartitionCache::new(1 << 20));
+    let gate = ScanGate::new(1);
+
+    // Hold pk(100) open as a singleflight Leader so the mixed wave attaches as Follow.
+    let leader = {
+        let manifest = Arc::clone(&manifest);
+        let data = Arc::clone(&data);
+        let cache = Arc::clone(&cache);
+        let gate = Arc::clone(&gate);
+        tokio::spawn(async move {
+            let scan = BodyScan::new(
+                &manifest,
+                &BodyRequest {
+                    tree_id: tree_id(),
+                    partition: pk(100),
+                    header: &int_header,
+                },
+                None,
+            )
+            .expect("scan");
+            let mut txn = ReadLogicalTxn::for_index(
+                GatedReadTxn {
+                    inner: MockReadTxn::new(data.as_ref().clone()),
+                    gate,
+                    fail_with: None,
+                },
+                &manifest,
+            );
+            load_bodies_lockstep(
+                &mut txn,
+                &manifest,
+                vec![scan],
+                Some(cache.as_ref()),
+                BODY_SCAN_LIMITS,
+                None,
+                &|| Ok(()),
+            )
+            .await
+            .expect("leader")
+        })
+    };
+    gate.wait_for_scans(1).await;
+
+    // Build a mixed wave `[Internal(100, Follow), Leaf(1, heavy unfinished)]`
+    // with a tight cap smaller than Leaf(1) so `allow_requeue` drains Leaf(1),
+    // leaving only `[Follow(100)]`. It must NOT call `batch_scan` with 0 legs.
+    let int_scan = BodyScan::new(
+        &manifest,
+        &BodyRequest {
+            tree_id: tree_id(),
+            partition: pk(100),
+            header: &int_header,
+        },
+        None,
+    )
+    .expect("int scan");
+    let leaf_scan = leaf_scans(&manifest, &[64], 11).pop().expect("leaf scan");
+    let tight_cap = 32 * 1024;
+    let mixed_wave = {
+        let manifest = Arc::clone(&manifest);
+        let data = Arc::clone(&data);
+        let cache = Arc::clone(&cache);
+        tokio::spawn(async move {
+            let mut txn =
+                ReadLogicalTxn::for_index(MockReadTxn::new(data.as_ref().clone()), &manifest);
+            let mut wave = BodyWave::new(vec![int_scan, leaf_scan], PAGED_SCAN_LIMITS, tight_cap);
+            let mut out = Vec::new();
+            while !wave.is_empty() {
+                out.extend(
+                    wave.next_group(&mut txn, &manifest, Some(cache.as_ref()), None, &|| Ok(()))
+                        .await
+                        .expect("mixed group"),
+                );
+            }
+            let raw = txn.into_raw();
+            assert!(
+                raw.batch_scan_sizes.iter().all(|&n| n > 0),
+                "requeue draining last unfinished Scan must never invoke empty batch_scan: {:?}",
+                raw.batch_scan_sizes
+            );
+            out
+        })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    gate.release_all();
+    leader.await.expect("leader join");
+    let bodies = mixed_wave.await.expect("mixed wave join");
+    assert_eq!(bodies.len(), 2);
+    assert!(bodies[0].matches_internal_header(int_header));
     cache.assert_invariants();
 }

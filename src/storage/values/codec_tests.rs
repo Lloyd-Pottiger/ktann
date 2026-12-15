@@ -6,11 +6,11 @@ use crate::api::{
 };
 use crate::storage::keys::{LogicalKey, TreeKey};
 use crate::storage::values::{
-    CHILD_DELTA_INLINE_MAX_BYTES, CHILD_DELTA_WINDOW, ChildDelta, ChildEntry, IndexIdAllocator,
-    IndexLifecycle, IndexManifest, IndexNameEntry, KeyAllocator, LeafCounter, LeafCounterDelta,
-    LeafEntry, OpaquePayload, PartitionCentroid, PartitionHeader, PartitionTransition,
-    PersistentValue, RecordLocation, StoredHeader, TreeManifest, TreeReverse, ValueCodec,
-    VectorRecord,
+    CHILD_DELTA_INLINE_MAX_BYTES, ChildDelta, ChildEntry, EMPTY_CHILD_DELTA_ENCODED_LEN,
+    IndexIdAllocator, IndexLifecycle, IndexManifest, IndexNameEntry, KeyAllocator, LeafCounter,
+    LeafCounterDelta, LeafEntry, MAX_VALUE_BYTES, OpaquePayload, PartitionCentroid,
+    PartitionHeader, PartitionTransition, PersistentValue, RecordLocation, StoredHeader,
+    TreeManifest, TreeReverse, ValueCodec, VectorRecord,
 };
 use bytes::Bytes;
 
@@ -1484,15 +1484,10 @@ fn child_delta_key_only_and_inline_goldens_roundtrip_and_reject_malformed() {
 
 #[test]
 fn child_delta_inline_cap_boundary_falls_back_to_key_only() {
-    assert_eq!(CHILD_DELTA_WINDOW, 1_024);
-    assert_eq!(CHILD_DELTA_INLINE_MAX_BYTES, 64 * 1024);
-
-    // Choose dimension so `inline_encoded_len` lands exactly on 64 KiB and 64 KiB + 1.
-    // Inline len = 10 + N * (24 + dim) + 8 * M. With N = 2, M = 1, 18 + 2 * (24 + dim) = 66 + 2 * dim.
-    // Pick N = 8, M = 1: 18 + 8 * (24 + dim) = 210 + 8 * dim; use dim = 768 => 24 + 768 = 792 B/child.
+    // Choose dimension so `inline_encoded_len` lands cleanly on the cap boundary.
     let dim = 768;
     let centroid = PartitionCentroid::new(&vec![0.5_f32; dim]).expect("768d centroid");
-    // Normal leaf split (+2/-1) at 768D fits well under 64 KiB.
+    // Normal leaf split (+2/-1) at 768D fits well under the inline cap.
     let split_entries = [(pk(11), &centroid), (pk(10), &centroid)];
     let split_delta = ChildDelta::from_entries_with_cap(
         &split_entries,
@@ -1504,8 +1499,11 @@ fn child_delta_inline_cap_boundary_falls_back_to_key_only() {
     assert!(split_delta.is_inline());
     assert_eq!(split_delta.added(), &[pk(10), pk(11)]);
 
-    // Find the exact count where inline bytes cross 64 KiB.
-    let max_children_inline = (CHILD_DELTA_INLINE_MAX_BYTES - 10) / (24 + dim);
+    // Find the exact count where inline bytes cross CHILD_DELTA_INLINE_MAX_BYTES.
+    let entry_len = ChildDelta::inline_encoded_len(1, 0, dim).expect("1-entry len")
+        - EMPTY_CHILD_DELTA_ENCODED_LEN;
+    let max_children_inline =
+        (CHILD_DELTA_INLINE_MAX_BYTES - EMPTY_CHILD_DELTA_ENCODED_LEN) / entry_len;
     let exact_len = ChildDelta::inline_encoded_len(max_children_inline, 0, dim).expect("len");
     assert!(exact_len <= CHILD_DELTA_INLINE_MAX_BYTES);
     let over_len = ChildDelta::inline_encoded_len(max_children_inline + 1, 0, dim).expect("len");
@@ -1526,7 +1524,7 @@ fn child_delta_inline_cap_boundary_falls_back_to_key_only() {
     assert!(!fallback_below_cap.is_inline());
     assert_eq!(fallback_below_cap.added().len(), max_children_inline);
 
-    // One more entry exceeds the 64 KiB cap and falls back to key-only.
+    // One more entry exceeds CHILD_DELTA_INLINE_MAX_BYTES and falls back to key-only.
     let over_entries: Vec<_> = (1..=(max_children_inline as u64 + 1))
         .map(|k| (pk(k), &centroid))
         .collect();
@@ -1536,7 +1534,87 @@ fn child_delta_inline_cap_boundary_falls_back_to_key_only() {
         dim,
         CHILD_DELTA_INLINE_MAX_BYTES,
     )
-    .expect("over 64 KiB falls back");
+    .expect("over cap falls back");
     assert!(!fallback_over.is_inline());
     assert_eq!(fallback_over.added().len(), max_children_inline + 1);
+
+    // Passing a cap larger than MAX_VALUE_BYTES still clamps to MAX_VALUE_BYTES
+    // and falls back to key-only cleanly when inline bytes exceed wire limits.
+    let max_wire_children = (MAX_VALUE_BYTES - EMPTY_CHILD_DELTA_ENCODED_LEN) / entry_len;
+    let over_wire_entries: Vec<_> = (1..=(max_wire_children as u64 + 1))
+        .map(|k| (pk(k), &centroid))
+        .collect();
+    let fallback_over_wire =
+        ChildDelta::from_entries_with_cap(&over_wire_entries, Vec::new(), dim, usize::MAX)
+            .expect("cap above MAX_VALUE_BYTES clamps and falls back to key-only");
+    assert!(!fallback_over_wire.is_inline());
+    assert_eq!(fallback_over_wire.added().len(), max_wire_children + 1);
+}
+
+#[test]
+fn child_delta_new_inline_guards_untrusted_size_hint_and_unbounded_iterators() {
+    struct BogusHintIter {
+        next: u64,
+        centroid: PartitionCentroid,
+    }
+
+    impl Iterator for BogusHintIter {
+        type Item = (PartitionKey, PartitionCentroid);
+
+        fn next(&mut self) -> Option<Self::Item> {
+            self.next += 1;
+            Some((pk(self.next), self.centroid.clone()))
+        }
+
+        fn size_hint(&self) -> (usize, Option<usize>) {
+            (usize::MAX, None)
+        }
+    }
+
+    let centroid = PartitionCentroid::new(&vec![1.0_f32; 512]).expect("512d centroid");
+    // Unbounded iterator with bogus `size_hint().0 == usize::MAX` must neither
+    // panic on capacity overflow nor OOM before rejecting with InvalidArgument.
+    let err = ChildDelta::new_inline(
+        BogusHintIter {
+            next: 0,
+            centroid: centroid.clone(),
+        },
+        Vec::new(),
+    )
+    .expect_err("unbounded iterator must reject before OOM");
+    assert_eq!(err.kind(), ErrorKind::InvalidArgument);
+
+    // A short finite iterator that lies about `size_hint().0 == usize::MAX`
+    // must still succeed without capacity overflow.
+    struct ShortBogusHintIter {
+        done: bool,
+        centroid: PartitionCentroid,
+    }
+
+    impl Iterator for ShortBogusHintIter {
+        type Item = (PartitionKey, PartitionCentroid);
+
+        fn next(&mut self) -> Option<Self::Item> {
+            if self.done {
+                return None;
+            }
+            self.done = true;
+            Some((pk(1), self.centroid.clone()))
+        }
+
+        fn size_hint(&self) -> (usize, Option<usize>) {
+            (usize::MAX, Some(usize::MAX))
+        }
+    }
+
+    let delta = ChildDelta::new_inline(
+        ShortBogusHintIter {
+            done: false,
+            centroid,
+        },
+        Vec::new(),
+    )
+    .expect("short iterator with bogus size_hint must succeed");
+    assert!(delta.is_inline());
+    assert_eq!(delta.added(), &[pk(1)]);
 }

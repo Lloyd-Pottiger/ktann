@@ -531,8 +531,9 @@ operation pays an extra round trip; both are evicted on index drop:
 | `Record` | `"record"` | Validated `Arc<[f32]>` canonical vector (`dim` floats; no payload/fields) | Keyed by `(index_id, tree_id, pk, record_id)` + the leaf's `LeafCounter` `cache_epoch` |
 
 Entries are immutable and never pinned. Eviction strictly prioritizes
-`Record` -> `Leaf` / `LeafCenter` -> `Internal` (`LeafCenter` stays within its
-per-tier ceiling and never displaces `Internal`), reclaiming lower tiers
+`Record` -> `LeafCenter` -> `Leaf` -> `Internal` (`LeafCenter` stays within its
+per-tier ceiling, reclaims `Record` and cold `LeafCenter`s before touching
+`Leaf`, and never displaces `Internal`), reclaiming lower tiers
 directly via per-tier atomic byte counters so full-`Internal` installs evict
 inside the single `Internal` lock without scanning `Leaf`, `LeafCenter`, or
 `Record` shards, and single large `Internal` bodies fit up to full
@@ -568,17 +569,17 @@ loading:
 - **Exact cache hit (`cached.cache_epoch == snap.cache_epoch`)**:
   Skips `ChildDelta` and `ChildEntry` reads
   ([ADR 0019](../adr/0019-fail-closed-and-verify-offline.md)).
-- **Warm `ChildDelta` catch-up (`0 < snap_epoch - cached_epoch <= CHILD_DELTA_WINDOW` (`1,024`) and `2 * (snap_epoch - cached_epoch) <= header.entry_count()`)**:
+- **Warm `ChildDelta` catch-up (`0 < snap_epoch - cached_epoch <= CHILD_DELTA_WINDOW` (see [Storage](storage.md#61-manifests-and-serving-values)) and `2 * (snap_epoch - cached_epoch) <= header.entry_count()`)**:
   The visit's single `PartitionCache::lookup_batch` probe returns the cached
   `Arc<InternalBody>` whenever its epoch is at or below the snapshot epoch. The
-  reader scans `ChildDelta(P, cached_epoch + 1 ..= snap_epoch)` (up to `4 MiB`
-  per page), verifies exact contiguous epochs fail-closed, replays into net
-  `(added, removed)` canceling add-then-delete pairs, consumes inline added
-  `ChildEntry` projections directly in **1 RTT** (issuing `ChildEntry`
-  `batch_get` only for net-added children carried by key-only fallback deltas),
-  updates the homomorphic `child_digest`, and asserts `== header.child_digest`
-  fail-closed (`Corruption` on mismatch), installing the updated
-  `Arc<InternalBody>` at `snap_epoch`.
+  reader scans `ChildDelta(P, cached_epoch + 1 ..= snap_epoch)` (bounded by the
+  wave cap up to `4 MiB` per page), verifies exact contiguous epochs
+  fail-closed, replays into net `(added, removed)` canceling add-then-delete
+  pairs, consumes inline added `ChildEntry` projections directly in **1 RTT**
+  (issuing `ChildEntry` `batch_get` only for net-added children carried by
+  key-only fallback deltas), updates the homomorphic `child_digest`, and asserts
+  `== header.child_digest` fail-closed (`Corruption` on mismatch), installing
+  the updated `Arc<InternalBody>` at `snap_epoch`.
 - **Cold load (or delta gap exceeding the catch-up window or half the live child count)**:
   Scans `ChildEntry`s in lockstep across the active wave, asserting exact count
   and `child_digest == header.child_digest` fail-closed.

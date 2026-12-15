@@ -1200,6 +1200,7 @@ async fn score_wave_bodies<R: LogicalReader>(
         bodies,
         cache,
         child_scan_limits(manifest.config().dimension())?,
+        cancel,
         &check,
         &mut |index, child, centroid| {
             let (body, _) = bodies[index];
@@ -1789,6 +1790,7 @@ mod tests {
             &[(pk(1), header)],
             Some(&cache),
             limits,
+            None,
             &|| {
                 if checks.fetch_add(1, Ordering::Relaxed) >= 1 {
                     Err(Error::new(ErrorKind::Cancelled))
@@ -1824,6 +1826,7 @@ mod tests {
             &[(pk(99), empty_header)],
             Some(&cache),
             limits,
+            None,
             &|| Err(Error::new(ErrorKind::Cancelled)),
             &mut |_, _, _| Ok(()),
         )

@@ -649,22 +649,26 @@ impl<K: SlotKey, V: Clone, const N: usize> ShardedClock<K, V, N> {
         }
     }
 
-    /// Removes every entry whose key satisfies `pred`, dropping evicted
-    /// payloads outside every shard lock.
-    pub(super) fn remove_matching(&self, pred: impl Fn(&K) -> bool) {
+    /// Removes every entry whose key satisfies `pred`, returning the total
+    /// accounted bytes freed while dropping evicted payloads outside every
+    /// shard lock.
+    pub(super) fn remove_matching(&self, pred: impl Fn(&K) -> bool) -> u64 {
         if self.used_bytes() == 0 {
-            return;
+            return 0;
         }
         let mut evicted = Vec::new();
+        let mut total_freed = 0_u64;
         for s in 0..N {
             let mut shard = self.write_shard(s);
             let freed = shard.remove_matching(&pred, &mut evicted);
             if freed > 0 {
                 self.used_bytes.fetch_sub(freed, Ordering::AcqRel);
+                total_freed = total_freed.saturating_add(freed);
             }
             drop(shard);
         }
         drop(evicted);
+        total_freed
     }
 
     #[cfg(test)]
