@@ -1267,7 +1267,16 @@ fn batch_get_resident_sorted_chunk(
                         pos = order.len();
                         break;
                     }
-                    Err(error) if error.kind() == RocksErrorKind::Incomplete => break,
+                    Err(error) if error.kind() == RocksErrorKind::Incomplete => {
+                        // Stepping forward crossed into an uncached intermediate
+                        // block; seek directly to `physical` so an unrequested
+                        // skipped block never aborts a resident target key.
+                        next_cooldown = next_backoff;
+                        next_backoff = next_backoff
+                            .saturating_mul(2)
+                            .min(RESIDENT_ITER_MAX_COOLDOWN);
+                        iter.seek(&physical);
+                    }
                     Err(error) => return Err(map_operation_error(error)),
                 },
             }
@@ -2188,34 +2197,47 @@ mod tests {
         use rocksdb::perf::{PerfContext, PerfMetric, PerfStatsLevel, set_perf_stats};
 
         let dir = tempfile::tempdir().expect("tempdir");
-        let mut options = Options::default();
-        options.create_if_missing(true);
-        let mut table = rocksdb::BlockBasedOptions::default();
-        table.set_block_cache(&rocksdb::Cache::new_lru_cache(16 << 20));
-        table.set_block_size(1024);
-        options.set_block_based_table_factory(&table);
-        let db = Arc::new(open_database(&options, dir.path()).expect("open rocksdb"));
+        let make_options = || {
+            let mut options = Options::default();
+            options.create_if_missing(true);
+            options.set_compression_type(rocksdb::DBCompressionType::None);
+            let mut table = rocksdb::BlockBasedOptions::default();
+            // Fresh block cache per open so reopen tests start genuinely cold.
+            table.set_block_cache(&rocksdb::Cache::new_lru_cache(16 << 20));
+            table.set_block_size(1024);
+            options.set_block_based_table_factory(&table);
+            options
+        };
+        let value_for = |i: u32| Bytes::from(format!("val-{i:05}-{}", "x".repeat(120)));
+
+        let db = Arc::new(open_database(&make_options(), dir.path()).expect("open rocksdb"));
         let backend = RocksDbBackend::new(
             Arc::clone(&db),
             BackendNamespace::new("sorted-probe").expect("namespace"),
         )
         .expect("backend");
 
-        // Write 700 keys across multiple SST blocks and flush.
+        // Write 700 keys (spanning >90 1 KiB SST data blocks) plus an empty value, then flush + compact.
         let mut writer = backend.begin_write().await.expect("begin seed");
         let total = 700_u32;
         for i in 0..total {
-            let key = Bytes::from(format!("lc/{i:05}"));
-            let val = Bytes::from(format!("val-{i:05}"));
-            writer.put(key, val).await.expect("put");
+            writer
+                .put(Bytes::from(format!("lc/{i:05}")), value_for(i))
+                .await
+                .expect("put");
         }
+        writer
+            .put(Bytes::from_static(b"lc/00255e"), Bytes::new())
+            .await
+            .expect("put empty val");
         writer.commit().await.expect("commit");
         db.flush().expect("flush");
+        db.compact_range(None::<&[u8]>, None::<&[u8]>);
         drop(backend);
         drop(db);
 
-        // Reopen cold: no SST data blocks cached yet.
-        let db = Arc::new(open_database(&options, dir.path()).expect("reopen"));
+        // Reopen with a brand-new cold block cache.
+        let db = Arc::new(open_database(&make_options(), dir.path()).expect("reopen"));
         let backend = RocksDbBackend::new(
             Arc::clone(&db),
             BackendNamespace::new("sorted-probe").expect("namespace"),
@@ -2226,39 +2248,20 @@ mod tests {
         // (including duplicates of keys[0] and duplicates straddling the
         // 256-key chunk boundary), an empty value, absent keys (including past
         // EOF), and verify exact results across cold/warm/partial paths.
-        let mut w_empty = backend.begin_write().await.expect("begin empty val");
-        w_empty
-            .put(Bytes::from_static(b"lc/00255e"), Bytes::new())
-            .await
-            .expect("put empty val");
-        w_empty.commit().await.expect("commit empty val");
-        db.flush().expect("flush empty val");
-        drop(backend);
-        drop(db);
-
-        let db = Arc::new(open_database(&options, dir.path()).expect("reopen2"));
-        let backend = RocksDbBackend::new(
-            Arc::clone(&db),
-            BackendNamespace::new("sorted-probe").expect("namespace"),
-        )
-        .expect("backend");
-
         let mut keys = Vec::new();
         let mut expected = Vec::new();
         for step in (0..600_u32).rev() {
-            let k = Bytes::from(format!("lc/{step:05}"));
-            let v = Some(Bytes::from(format!("val-{step:05}")));
-            keys.push(k);
-            expected.push(v);
+            keys.push(Bytes::from(format!("lc/{step:05}")));
+            expected.push(Some(value_for(step)));
         }
         // Duplicate of keys[0], duplicate straddling the 256-key chunk boundary
         // (index 255 & 256 in sorted order), empty value, absent in-range, absent past EOF.
         keys.push(keys[0].clone());
         expected.push(expected[0].clone());
         keys.push(Bytes::from_static(b"lc/00255"));
-        expected.push(Some(Bytes::from_static(b"val-00255")));
+        expected.push(Some(value_for(255)));
         keys.push(Bytes::from_static(b"lc/00255"));
-        expected.push(Some(Bytes::from_static(b"val-00255")));
+        expected.push(Some(value_for(255)));
         keys.push(Bytes::from_static(b"lc/00255e"));
         expected.push(Some(Bytes::new()));
         keys.push(Bytes::from_static(b"lc/00042a"));
@@ -2308,14 +2311,13 @@ mod tests {
         let all_same = vec![Bytes::from_static(b"lc/00010"); 12];
         assert_eq!(
             warm.batch_get(all_same).await.expect("all same"),
-            vec![Some(Bytes::from_static(b"val-00010")); 12]
+            vec![Some(value_for(10)); 12]
         );
         let over_cap: Vec<Bytes> = (0..1_025_u32)
             .map(|i| Bytes::from(format!("lc/{:05}", i % total)))
             .collect();
-        let over_expected: Vec<Option<Bytes>> = (0..1_025_u32)
-            .map(|i| Some(Bytes::from(format!("val-{:05}", i % total))))
-            .collect();
+        let over_expected: Vec<Option<Bytes>> =
+            (0..1_025_u32).map(|i| Some(value_for(i % total))).collect();
         assert_eq!(
             warm.batch_get(over_cap).await.expect("over cap"),
             over_expected
@@ -2325,10 +2327,10 @@ mod tests {
         drop(backend);
         drop(db);
 
-        // 4. Partial-chunk and mid-multi-chunk fallback: reopen cold, warm ONLY
-        //    early SST data blocks (`lc/00000..00299`), leaving later SST blocks
-        //    (`lc/00660..00699`) cold in block cache.
-        let db = Arc::new(open_database(&options, dir.path()).expect("reopen partial"));
+        // 4. Partial-chunk and mid-multi-chunk fallback: reopen with a fresh cold
+        //    block cache, warm ONLY early SST data blocks (`lc/00000..00299`),
+        //    leaving later SST blocks (`lc/00660..00699`) strictly uncached.
+        let db = Arc::new(open_database(&make_options(), dir.path()).expect("reopen partial"));
         let backend = RocksDbBackend::new(
             Arc::clone(&db),
             BackendNamespace::new("sorted-probe").expect("namespace"),
@@ -2341,7 +2343,7 @@ mod tests {
                     .get(Bytes::from(format!("lc/{i:05}")))
                     .await
                     .expect("warm key"),
-                Some(Bytes::from(format!("val-{i:05}")))
+                Some(value_for(i))
             );
         }
         drop(warm_head);
@@ -2380,12 +2382,11 @@ mod tests {
         let mut multi_keys: Vec<Bytes> = (0..280_u32)
             .map(|i| Bytes::from(format!("lc/{i:05}")))
             .collect();
-        let mut multi_expected: Vec<Option<Bytes>> = (0..280_u32)
-            .map(|i| Some(Bytes::from(format!("val-{i:05}"))))
-            .collect();
+        let mut multi_expected: Vec<Option<Bytes>> =
+            (0..280_u32).map(|i| Some(value_for(i))).collect();
         for i in 660..700_u32 {
             multi_keys.push(Bytes::from(format!("lc/{i:05}")));
-            multi_expected.push(Some(Bytes::from(format!("val-{i:05}"))));
+            multi_expected.push(Some(value_for(i)));
         }
         let mut r_partial = backend.begin_read().await.expect("r_partial");
         assert_eq!(
