@@ -332,7 +332,8 @@ impl InternalBody {
     }
 
     /// Conservative upper-bound heap footprint in bytes for `count` SoA entries
-    /// of `dimension` (including worst-case dispersion storage for admission).
+    /// of `dimension` (including worst-case dispersion storage), projecting a
+    /// `ChildDelta` catch-up in a search body wave.
     pub(crate) fn checked_bytes(count: usize, dimension: usize) -> Option<usize> {
         let per_entry = size_of::<PartitionKey>()
             .checked_add(size_of::<f64>())?
@@ -390,6 +391,43 @@ impl InternalBodyBuilder {
         }
     }
 
+    /// Number of Child Entries decoded so far.
+    pub(crate) fn len(&self) -> usize {
+        self.buffers.keys.len()
+    }
+
+    /// Heap bytes this builder holds, counted by allocated capacity.
+    pub(crate) fn heap_bytes(&self) -> usize {
+        let buffers = &self.buffers;
+        size_of::<InternalBody>()
+            .saturating_add(
+                buffers
+                    .keys
+                    .capacity()
+                    .saturating_mul(size_of::<PartitionKey>()),
+            )
+            .saturating_add(buffers.codes.capacity())
+            .saturating_add(buffers.scales.capacity().saturating_mul(size_of::<f32>()))
+            .saturating_add(
+                buffers
+                    .code_norms
+                    .capacity()
+                    .saturating_mul(size_of::<u32>()),
+            )
+            .saturating_add(
+                buffers
+                    .dispersions
+                    .capacity()
+                    .saturating_mul(size_of::<f64>()),
+            )
+    }
+
+    /// Decodes one raw page of Child Entries.
+    ///
+    /// Buffers grow by exact reservations for the page's entries (never for
+    /// the unchecked Header count), and the lazily backfilled dispersions are
+    /// trimmed after the page, so between pages [`heap_bytes`](Self::heap_bytes)
+    /// is exactly the decoded entries' footprint.
     pub(crate) fn push_raw_page(
         &mut self,
         prefix: &[u8],
@@ -398,6 +436,15 @@ impl InternalBodyBuilder {
         items: Vec<(Bytes, Bytes)>,
     ) -> Result<()> {
         let buffers = &mut self.buffers;
+        let rows = items
+            .len()
+            .min(expected_count.saturating_sub(buffers.keys.len()));
+        buffers.keys.reserve_exact(rows);
+        buffers
+            .codes
+            .reserve_exact(rows.saturating_mul(self.dimension));
+        buffers.scales.reserve_exact(rows);
+        buffers.code_norms.reserve_exact(rows);
         for (raw_key, raw_value) in items {
             if buffers.keys.len() >= expected_count {
                 return Err(Error::new(ErrorKind::Corruption));
@@ -414,6 +461,7 @@ impl InternalBodyBuilder {
             buffers.scales.push(scale);
             buffers.code_norms.push(code_norm);
         }
+        buffers.dispersions.shrink_to_fit();
         Ok(())
     }
 

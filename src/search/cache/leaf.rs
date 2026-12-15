@@ -21,6 +21,8 @@ use crate::search::rabitq::{LeafCenter, SignBlocks, SignBlocksBuilder};
 use crate::storage::values::LeafEntry;
 use crate::storage::values::{IndexManifest, ValueCodec};
 
+use super::loader::parse_raw_leaf_entry_key;
+
 /// Compact optional null bitset for one leaf column.
 ///
 /// Empty (`bits.is_empty()`, 0 heap bytes) whenever the column is non-nullable
@@ -96,6 +98,19 @@ impl PackedBytesBuilder {
         self.offsets.push(self.bytes.len() as u32);
     }
 
+    /// Reserves exactly `rows` more offsets and `bytes` more value bytes.
+    fn reserve(&mut self, rows: usize, bytes: usize) {
+        self.offsets.reserve_exact(rows);
+        self.bytes.reserve_exact(bytes);
+    }
+
+    /// Heap bytes held, counted by allocated capacity.
+    fn heap_bytes(&self) -> usize {
+        self.bytes
+            .capacity()
+            .saturating_add(self.offsets.capacity().saturating_mul(size_of::<u32>()))
+    }
+
     fn finish(self, row_count: usize) -> (Box<[u8]>, Box<[u32]>) {
         let offsets = if row_count == 0 {
             Box::new([])
@@ -162,33 +177,6 @@ impl LeafColumn {
     }
 }
 
-/// Upper bound on the decoded [`LeafColumns`] heap bytes per FastScan block
-/// slot of a leaf with `leaf_schemas` fields, excluding `String` value bytes.
-///
-/// Each column holds a fixed width per entry whatever its value, NULL
-/// included: 1 byte for `Bool`, 8 for `I64` and `F64`, and a 4-byte offset for
-/// `String`. Its per-leaf overhead (the column header, a `String`'s end
-/// offset, and a null bitmap of one bit per entry rounded up to a whole `u64`
-/// word) adds at most `(header + 4 + 8) / BLOCK + 1 / 8` bytes per slot, since
-/// a non-empty leaf pads to at least one block.
-pub(crate) fn column_slot_bytes(leaf_schemas: &[FieldSchema]) -> usize {
-    const BLOCK: usize = crate::search::rabitq::BLOCK;
-    const OVERHEAD: usize =
-        (size_of::<LeafColumn>() + size_of::<u32>() + size_of::<u64>() + BLOCK / 8).div_ceil(BLOCK);
-    leaf_schemas
-        .iter()
-        .map(|field| {
-            let width = match field.data_type() {
-                DataType::Bool => size_of::<bool>(),
-                DataType::I64 => size_of::<i64>(),
-                DataType::F64 => size_of::<f64>(),
-                DataType::String => size_of::<u32>(),
-            };
-            width + OVERHEAD
-        })
-        .sum()
-}
-
 /// Typed columnar non-Tree-Key fields of one decoded Leaf Partition.
 ///
 /// Consumes zero heap bytes when the Logical Index has no non-Tree-Key fields.
@@ -248,6 +236,36 @@ impl LeafColumnBuilder {
             data,
             nulls: Vec::new(),
         }
+    }
+
+    /// Reserves exactly `rows` more fixed-width values (or `String` offsets).
+    fn reserve(&mut self, rows: usize) {
+        match &mut self.data {
+            ColumnDataBuilder::Bool(values) => values.reserve_exact(rows),
+            ColumnDataBuilder::I64(values) => values.reserve_exact(rows),
+            ColumnDataBuilder::F64(values) => values.reserve_exact(rows),
+            ColumnDataBuilder::String(packed) => packed.reserve(rows, 0),
+        }
+    }
+
+    /// Drops the growth slack of `String` bytes and null words, whose sizes
+    /// are known only after decoding.
+    fn trim(&mut self) {
+        if let ColumnDataBuilder::String(packed) = &mut self.data {
+            packed.bytes.shrink_to_fit();
+        }
+        self.nulls.shrink_to_fit();
+    }
+
+    /// Heap bytes held, counted by allocated capacity.
+    fn heap_bytes(&self) -> usize {
+        let data = match &self.data {
+            ColumnDataBuilder::Bool(values) => values.capacity().saturating_mul(size_of::<bool>()),
+            ColumnDataBuilder::I64(values) => values.capacity().saturating_mul(size_of::<i64>()),
+            ColumnDataBuilder::F64(values) => values.capacity().saturating_mul(size_of::<f64>()),
+            ColumnDataBuilder::String(packed) => packed.heap_bytes(),
+        };
+        data.saturating_add(self.nulls.capacity().saturating_mul(size_of::<u64>()))
     }
 
     fn finish(mut self, row_count: usize) -> LeafColumn {
@@ -312,6 +330,30 @@ impl LeafColumnsBuilder {
             .map(|field| LeafColumnBuilder::new(field.data_type(), initial_rows))
             .collect();
         Self { columns }
+    }
+
+    /// Reserves exactly `rows` more rows in every column.
+    fn reserve(&mut self, rows: usize) {
+        for column in &mut self.columns {
+            column.reserve(rows);
+        }
+    }
+
+    /// Drops every column's post-decode growth slack ([`LeafColumnBuilder::trim`]).
+    fn trim(&mut self) {
+        for column in &mut self.columns {
+            column.trim();
+        }
+    }
+
+    /// Heap bytes held, counted by allocated capacity.
+    fn heap_bytes(&self) -> usize {
+        self.columns.iter().fold(
+            self.columns
+                .capacity()
+                .saturating_mul(size_of::<LeafColumnBuilder>()),
+            |bytes, column| bytes.saturating_add(column.heap_bytes()),
+        )
     }
 
     /// Appends a `NULL` value to column `col` at ordinal `row`.
@@ -437,33 +479,6 @@ impl LeafBody {
         &self.columns
     }
 
-    /// Accounted heap bytes of this body's entries (Record IDs, codes, and
-    /// columns), excluding its center and fixed struct.
-    #[must_use]
-    pub(crate) fn entry_heap_bytes(&self) -> u64 {
-        (size_of_val(self.id_bytes.as_ref()) as u64)
-            .saturating_add(size_of_val(self.id_offsets.as_ref()) as u64)
-            .saturating_add(self.codes.heap_bytes() as u64)
-            .saturating_add(self.columns.heap_bytes())
-    }
-
-    /// Per-entry bytes sizing a leaf body estimated as its entry count padded
-    /// to whole FastScan blocks times this figure, or `None` for an empty body:
-    /// the code and factor heap (which fills whole blocks) per padded slot plus
-    /// the rest of [`entry_heap_bytes`](Self::entry_heap_bytes) (Record IDs and
-    /// columns) per actual entry, each rounded up. The estimate thus covers
-    /// this body's entry heap bytes, counting block padding once.
-    #[must_use]
-    pub(crate) fn entry_slot_bytes(&self) -> Option<u64> {
-        let len = u64::try_from(self.len()).ok().filter(|&len| len > 0)?;
-        let slots = u64::try_from(self.codes.block_count())
-            .ok()?
-            .checked_mul(crate::search::rabitq::BLOCK as u64)?;
-        let code_heap = self.codes.heap_bytes() as u64;
-        let rest = self.entry_heap_bytes().saturating_sub(code_heap);
-        Some(rest.div_ceil(len).saturating_add(code_heap.div_ceil(slots)))
-    }
-
     /// Exact accounted heap bytes owned by this SoA leaf body.
     #[must_use]
     pub(crate) fn heap_bytes(&self) -> u64 {
@@ -538,44 +553,81 @@ impl LeafBodyBuilder {
         }
     }
 
-    pub(super) fn new(manifest: &IndexManifest, initial_items: usize) -> Self {
+    pub(super) fn new(manifest: &IndexManifest) -> Self {
         Self::with_parts(
             manifest.config().dimension(),
             manifest.leaf_field_schemas(),
-            initial_items,
+            0,
         )
     }
 
+    /// Number of Leaf Entries decoded so far.
     pub(super) fn len(&self) -> usize {
         self.codes.len()
     }
 
-    /// Whether the leaf's `LeafCenter` has been decoded.
-    pub(super) const fn has_center(&self) -> bool {
-        self.center.is_some()
+    /// Heap bytes this builder holds, counted by allocated capacity; O(fields).
+    pub(super) fn heap_bytes(&self) -> usize {
+        size_of::<LeafBody>()
+            .saturating_add(self.ids.heap_bytes())
+            .saturating_add(self.center.as_ref().map_or(0, LeafCenter::heap_bytes))
+            .saturating_add(self.codes.heap_bytes())
+            .saturating_add(self.columns.heap_bytes())
     }
 
-    /// Records the leaf's decoded `LeafCenter`, which precedes every entry.
-    pub(super) fn set_center(&mut self, center: LeafCenter) -> Result<()> {
-        if self.center.is_some() || center.dimension() != self.dimension {
-            return Err(Error::new(ErrorKind::Corruption));
-        }
-        self.center = Some(center);
-        Ok(())
-    }
-
-    pub(super) fn push_raw(
+    /// Decodes one raw page of a leaf-body range, which starts at the leaf's
+    /// exact `LeafCenter` key (`center_key`); Leaf Entry keys replace its
+    /// final subkind byte with `LeafEntry`.
+    ///
+    /// Buffers grow by exact reservations for the page's entries (never for
+    /// the unchecked Header count), and `String` bytes and null words are
+    /// trimmed after the page, so between pages [`heap_bytes`](Self::heap_bytes)
+    /// is exactly the decoded entries' footprint.
+    pub(super) fn push_raw_page(
         &mut self,
-        id: &[u8],
-        raw_value: Bytes,
+        center_key: &[u8],
         codec: ValueCodec<'_>,
+        expected_count: usize,
+        items: Vec<(Bytes, Bytes)>,
     ) -> Result<()> {
-        if self.center.is_none() {
-            return Err(Error::new(ErrorKind::Corruption));
+        let skip = usize::from(self.center.is_none());
+        let rows = items
+            .len()
+            .saturating_sub(skip)
+            .min(expected_count.saturating_sub(self.len()));
+        // A Record ID is its key's suffix past the `LeafCenter` key's length.
+        let id_bytes = items
+            .iter()
+            .skip(skip)
+            .take(rows)
+            .fold(0_usize, |bytes, (key, _)| {
+                bytes.saturating_add(key.len().saturating_sub(center_key.len()))
+            });
+        self.ids.reserve(rows, id_bytes);
+        self.codes.reserve(rows)?;
+        self.columns.reserve(rows);
+        for (raw_key, raw_value) in items {
+            if self.center.is_none() {
+                if raw_key.as_ref() != center_key {
+                    return Err(Error::new(ErrorKind::Corruption));
+                }
+                let center = codec.decode_leaf_center(raw_value)?;
+                if center.dimension() != self.dimension {
+                    return Err(Error::new(ErrorKind::Corruption));
+                }
+                self.center = Some(center);
+                continue;
+            }
+            let row = self.codes.len();
+            if row >= expected_count {
+                return Err(Error::new(ErrorKind::Corruption));
+            }
+            self.ids
+                .push(parse_raw_leaf_entry_key(center_key, &raw_key)?)?;
+            codec.decode_leaf_entry_into(raw_value, row, &mut self.columns, &mut self.codes)?;
         }
-        let row = self.codes.len();
-        self.ids.push(id)?;
-        codec.decode_leaf_entry_into(raw_value, row, &mut self.columns, &mut self.codes)
+        self.columns.trim();
+        Ok(())
     }
 
     /// Freezes the decoded body; a leaf without its `LeafCenter` is

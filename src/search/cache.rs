@@ -33,11 +33,12 @@ pub(crate) use internal::{BodyEntries, CachedBody, InternalBody};
 pub(crate) use leaf::{LeafBody, LeafColumn, LeafColumns, LeafColumnsBuilder};
 pub(crate) use loader::{
     BODY_PREFETCH_BATCH, BODY_PREFETCH_MAX_BYTES, BODY_SCAN_LIMITS, BodyRequest, BodyScan,
-    LeafSizeObserver, first_page_entry_bytes, leaf_body_estimate, leg_scan_limits,
-    load_bodies_lockstep, load_internal_body, visit_internal_bodies,
+    BodyWave, leg_scan_limits, load_internal_body, visit_internal_bodies,
 };
+#[cfg(test)]
+pub(crate) use loader::{MIN_LEG_PAGE_BYTES, load_bodies_lockstep, take_wave_peaks};
 pub(crate) use store::{
-    BodyLookup, CacheKeyRef, CachedRecordInstall, PartitionCache, PartitionKind, record_entry_bytes,
+    CacheKeyRef, CachedRecordInstall, PartitionCache, PartitionKind, record_entry_bytes,
 };
 
 #[cfg(test)]

@@ -164,6 +164,33 @@ impl SignBlocksBuilder {
         self.len
     }
 
+    /// Reserves exactly the blocks `additional` more entries need, so one page
+    /// of entries grows the layout at most once and leaves no growth slack.
+    pub(crate) fn reserve(&mut self, additional: usize) -> Result<()> {
+        let limit = |error| Error::with_source(ErrorKind::LimitExceeded, error);
+        let blocks = self
+            .len
+            .checked_add(additional)
+            .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?
+            .div_ceil(BLOCK)
+            .saturating_sub(self.factors.len());
+        let code_bytes = blocks
+            .checked_mul(usize::from(self.bits) * self.row_bytes * BLOCK)
+            .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
+        self.codes.try_reserve_exact(code_bytes).map_err(limit)?;
+        self.factors.try_reserve_exact(blocks).map_err(limit)?;
+        Ok(())
+    }
+
+    /// Heap bytes the builder holds, counted by allocated capacity.
+    pub(crate) fn heap_bytes(&self) -> usize {
+        self.codes.capacity().saturating_add(
+            self.factors
+                .capacity()
+                .saturating_mul(size_of::<BlockFactors>()),
+        )
+    }
+
     /// Validates one persistent Leaf Entry code and appends it; corruption
     /// leaves the builder unchanged.
     pub(crate) fn push(&mut self, encoded: &[u8]) -> Result<()> {

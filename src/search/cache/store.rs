@@ -10,7 +10,6 @@
 //!   `ChildDelta` catch-up.
 //! - **Leaf tier** (`N = 16`): decoded `LeafBody` entries with read-only
 //!   any-epoch residency probes (`probe_leaf_batch`) for cold-leaf pipelining.
-//!   A `StaleMiss` reports the stale body's per-entry bytes, never the body.
 //! - **Record tier** (`N = 16` + [`RecordDoorkeeper`]): validated canonical
 //!   `f32` rerank vectors using only residual capacity left after `Internal`
 //!   and `Leaf`, gated lock-free before decoding so 1-hit rerank misses avoid
@@ -210,38 +209,6 @@ impl PartitionKind {
     #[inline]
     pub(crate) const fn index(self) -> usize {
         self as usize
-    }
-}
-
-/// One [`PartitionCache::lookup_batch`] result.
-#[derive(Default)]
-pub(crate) struct BodyLookup {
-    /// The cached body at the requested epoch, or on a stale miss an older
-    /// `Internal` body for `ChildDelta` catch-up.
-    pub(crate) body: Option<Arc<CachedBody>>,
-    /// On a stale `Leaf` miss, the stale body's [`LeafBody::entry_slot_bytes`],
-    /// which sizes its reload (`None` for an empty body). A stale leaf body is
-    /// never returned.
-    ///
-    /// [`LeafBody::entry_slot_bytes`]: super::leaf::LeafBody::entry_slot_bytes
-    pub(crate) stale_leaf_entry_bytes: Option<u64>,
-}
-
-impl From<Option<Arc<CachedBody>>> for BodyLookup {
-    fn from(body: Option<Arc<CachedBody>>) -> Self {
-        Self {
-            body,
-            stale_leaf_entry_bytes: None,
-        }
-    }
-}
-
-/// The per-entry bytes of a cached leaf body; `None` for an internal or empty
-/// body.
-fn leaf_entry_bytes(body: &CachedBody) -> Option<u64> {
-    match body.entries() {
-        BodyEntries::Leaf { body } => body.entry_slot_bytes(),
-        BodyEntries::Internal { .. } => None,
     }
 }
 
@@ -904,18 +871,17 @@ impl PartitionCache {
     /// metrics outside locks.
     ///
     /// Equal epoch is `Hit`; older epoch is `StaleMiss` (returning the stale
-    /// body only for `Internal` `ChildDelta` catch-up, and only the stale
-    /// body's per-entry bytes for `Leaf`); newer epoch is `Miss`.
+    /// body only for `Internal` `ChildDelta` catch-up); newer epoch is `Miss`.
     #[must_use]
     pub(crate) fn lookup_batch<'a>(
         &self,
         len: usize,
         req_at: impl Fn(usize) -> (CacheKeyRef<'a>, u64),
-    ) -> Vec<BodyLookup> {
+    ) -> Vec<Option<Arc<CachedBody>>> {
         if len == 0 {
             return Vec::new();
         }
-        let mut out: Vec<BodyLookup> = (0..len).map(|_| BodyLookup::default()).collect();
+        let mut out: Vec<Option<Arc<CachedBody>>> = vec![None; len];
         if self.capacity_bytes == 0 {
             let mut misses = [0_u64; PartitionKind::ALL.len()];
             for i in 0..len {
@@ -954,15 +920,8 @@ impl PartitionCache {
                     let shard = self.leaves.read_shard(s);
                     for (idx, hash) in group {
                         let (key, epoch) = req_at(idx);
-                        let (val, result) = shard.lookup(hash, key.as_body_key(), epoch, true);
-                        out[idx] = if matches!(result, CacheLookupResult::StaleMiss) {
-                            BodyLookup {
-                                body: None,
-                                stale_leaf_entry_bytes: val.as_deref().and_then(leaf_entry_bytes),
-                            }
-                        } else {
-                            BodyLookup::from(val)
-                        };
+                        let (val, result) = shard.lookup(hash, key.as_body_key(), epoch, false);
+                        out[idx] = val;
                         counts[PartitionKind::Leaf.index()][result.index()] += 1;
                     }
                 },
@@ -984,7 +943,7 @@ impl PartitionCache {
         &self,
         indices: impl IntoIterator<Item = usize>,
         req_at: &impl Fn(usize) -> (CacheKeyRef<'a>, u64),
-        out: &mut [BodyLookup],
+        out: &mut [Option<Arc<CachedBody>>],
         counts: &mut [[u64; CacheLookupResult::ALL.len()]; PartitionKind::ALL.len()],
     ) {
         let shard = self.internal.read_shard(0);
@@ -992,7 +951,7 @@ impl PartitionCache {
             let (key, epoch) = req_at(idx);
             let bkey = key.as_body_key();
             let (val, result) = shard.lookup(BodyKey::hash_ref(bkey), bkey, epoch, true);
-            out[idx] = BodyLookup::from(val);
+            out[idx] = val;
             counts[PartitionKind::Internal.index()][result.index()] += 1;
         }
     }
