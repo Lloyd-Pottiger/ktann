@@ -65,8 +65,8 @@ Foreground writes execute along a single atomic pipeline across
      concurrent writers share one `65,536`-ID chunk advance), and retries;
      concurrent racers on the same new `TreeKey` retry on unique insertion
      conflict.
-   - Internal bodies load via `visit_internal_bodies` and unified
-     `scan_bodies_lockstep` ([ADR 0023](../adr/0023-committed-internal-routing-cache.md)),
+   - Internal bodies load via `visit_internal_bodies` and the lockstep body
+     loader shared with search ([ADR 0023](../adr/0023-committed-internal-routing-cache.md)),
      reusing epoch-validated `Arc<InternalBody>` cache entries during
      pre-mutation preparation (falling back to bounded lockstep scans when
      cache is disabled or oversized).

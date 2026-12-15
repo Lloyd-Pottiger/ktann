@@ -1,12 +1,13 @@
 //! Lockstep KV body scanning and `ChildDelta` catch-up for cache misses and
 //! maintenance internal-body reads.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::sync::Arc;
 
 use bytes::Bytes;
 
 use crate::api::{Error, ErrorKind, PartitionKey, Result, TreeId};
+use crate::search::footprint::Footprint;
 use crate::search::rabitq::CodeRef;
 use crate::storage::backend::ScanLimits;
 use crate::storage::digest::MultisetDigest;
@@ -18,7 +19,7 @@ use crate::storage::values::{
 use crate::storage::{LogicalRange, LogicalReader, LogicalScanCursor, RawScanPage};
 
 use super::internal::{BodyEntries, CachedBody, InternalBody, InternalBodyBuilder, SoaBuffers};
-use super::leaf::{LeafBodyBuilder, column_slot_bytes};
+use super::leaf::LeafBodyBuilder;
 use super::store::{CacheKey, CacheKeyRef, PartitionCache, PartitionKind};
 
 /// One bounded page of a complete body scan.
@@ -41,165 +42,58 @@ pub(crate) const BODY_PREFETCH_BATCH: usize = 512;
 /// Byte cap of one search body-prefetch wave, lowered to the search's routing
 /// working bytes when those are smaller.
 ///
-/// Admission ([`LeafSizeObserver`]) keeps a wave's estimated body bytes within
-/// it, so decoded bodies held until the wave is visited fit it plus one
-/// partition as far as the estimates cover them. The static per-entry floor
-/// covers decoded codes, factors, Record IDs up to 64 bytes, and fixed-width
-/// field columns (NULLs included). Raw first-page evidence also covers `String`
-/// bytes and longer IDs, but falls short of the decoded form by up to its NULL
-/// numeric fields' widths when it exceeds the floor. A leaf without size
-/// evidence that is heavier than every leaf seen so far is underestimated. A
-/// single larger partition always makes progress on its own. Each lockstep
-/// round's raw page bytes, and the speculative first pages, are separately
-/// capped at twice it by [`leg_scan_limits`], so a search's transient
-/// body-loading bytes peak at about five times the cap plus one partition; they
-/// are not charged to the routing working bytes.
+/// Waves and speculative cold-leaf scans admit misses by count alone
+/// ([`BODY_PREFETCH_BATCH`], and at most [`max_round_legs`] legs per round or
+/// speculative batch); the cap bounds the bytes they actually move:
+///
+/// - Every lockstep round, and the speculative first pages, read at most
+///   `max(2 * cap, MIN_LEG_PAGE_BYTES)` raw bytes plus one oversized first item
+///   per leg ([`leg_scan_limits`]).
+/// - A wave holds at most `max(cap, one partition)` decoded bytes entering any
+///   lockstep round, so at most that plus one round's decoded growth, through
+///   [`BodyWave`]'s request-order groups.
+///
+/// These transient bytes are not charged to the routing working bytes;
+/// `docs/design/search.md` §6.2 states a search's resulting peak.
 pub(crate) const BODY_PREFETCH_MAX_BYTES: usize = 64 * 1024 * 1024;
 
+/// Least page byte limit of one lockstep leg, so that even a tiny wave cap
+/// pages many Leaf Entries per round instead of one.
+pub(crate) const MIN_LEG_PAGE_BYTES: usize = 64 * 1024;
+
+/// Most legs one lockstep round or speculative batch of a wave capped at `cap`
+/// starts, `max(1, 2 * cap / MIN_LEG_PAGE_BYTES)`, so their
+/// [`MIN_LEG_PAGE_BYTES`] floors together stay within `2 * cap`; later legs
+/// stay unstarted rather than being read and discarded. Under the default cap
+/// this exceeds [`BODY_PREFETCH_BATCH`].
+pub(crate) fn max_round_legs(cap: usize) -> usize {
+    (cap.saturating_mul(2) / MIN_LEG_PAGE_BYTES).max(1)
+}
+
 /// Page limits for each of `legs` scans issued together in one lockstep round
-/// of a wave capped at `round_bytes`: an even share of `2 * round_bytes`, but
-/// at least one FastScan block of the index's static Leaf Entry allowances
-/// ([`leaf_entry_allowance`]), and at most `page.byte_limit`.
+/// of a wave capped at `cap`: an even share of `2 * cap`, at least
+/// [`MIN_LEG_PAGE_BYTES`], and at most `page.byte_limit`, so an uncapped wave
+/// (`usize::MAX`) keeps full `page` limits.
 ///
-/// A round thus reads at most `2 * round_bytes` raw bytes whatever the bodies'
-/// actual size, plus at most one oversized first item per leg, which every page
-/// admits so a scan always advances; unfinished legs get a larger share in the
-/// next round. The factor 2 is headroom over admission: a wave admits bodies
-/// while their estimated bytes fit `round_bytes`, so a leg whose body is within
-/// twice the wave's mean estimate completes in its first page. The floor only
-/// applies when `round_bytes` is tiny: one block is the least admission charges
-/// any non-empty leaf, so floored legs still read no more than the wave's
-/// admitted estimates, and a full leaf pages in tens of rounds rather than one
-/// entry per round.
-pub(crate) fn leg_scan_limits(
-    page: ScanLimits,
-    round_bytes: usize,
-    legs: usize,
-    manifest: &IndexManifest,
-) -> ScanLimits {
-    let floor = leaf_entry_allowance(manifest).saturating_mul(crate::search::rabitq::BLOCK);
+/// With at most [`max_round_legs`] legs, a round reads at most
+/// `max(2 * cap, MIN_LEG_PAGE_BYTES)` raw bytes plus at most one oversized
+/// first item per leg, which every page admits so a scan always advances;
+/// unfinished legs get a larger share in the next round. The factor 2 lets a
+/// wave whose bodies total up to about twice the cap complete in one round
+/// without a re-check discarding any read, at the price of one round's decoded
+/// growth above the cap.
+pub(crate) fn leg_scan_limits(page: ScanLimits, cap: usize, legs: usize) -> ScanLimits {
     ScanLimits {
         item_limit: page.item_limit,
-        byte_limit: (round_bytes.saturating_mul(2) / legs.max(1))
-            .max(floor)
-            .clamp(1, page.byte_limit),
+        byte_limit: (cap.saturating_mul(2) / legs.max(1))
+            .max(MIN_LEG_PAGE_BYTES)
+            .min(page.byte_limit),
     }
 }
 
 /// Per-page byte bound for `ChildDelta` window scans; one window holds at most
 /// `CHILD_DELTA_WINDOW` key-only deltas.
 const CHILD_DELTA_SCAN_BYTES: usize = 1 << 20;
-
-/// Bytes allowed per Leaf Entry beyond its sign-code row: the raw entry's
-/// 27-byte key prefix, 1-byte value tag, and 20 factor bytes plus a 64-byte
-/// Record ID allowance, which also covers the decoded entry's 24 factor bytes
-/// (six `f32`/`u32` block columns) and 4-byte ID offset (`48 >= 28`).
-/// Non-Tree-Key fields are allowed for separately; `String` bytes and longer
-/// Record IDs are left to observation.
-const LEAF_ENTRY_BASE_BYTES: usize = 48 + 64;
-
-/// Static per-entry floor of every leaf estimate of `manifest`'s index: the
-/// sign-code row plus [`LEAF_ENTRY_BASE_BYTES`] plus the decoded fixed widths
-/// of its non-Tree-Key leaf fields ([`column_slot_bytes`]), which also cover
-/// those fields' raw tags and fixed-width values.
-fn leaf_entry_allowance(manifest: &IndexManifest) -> usize {
-    let dimension = manifest.config().dimension();
-    let bits = usize::from(crate::search::rabitq::bits_for_dimension(dimension));
-    dimension
-        .div_ceil(64)
-        .saturating_mul(8)
-        .saturating_mul(bits)
-        .saturating_add(LEAF_ENTRY_BASE_BYTES)
-        .saturating_add(column_slot_bytes(manifest.leaf_field_schemas()))
-}
-
-/// Estimated bytes of one leaf body of `entry_count` entries at `entry_bytes`
-/// per entry, floored by the static [`leaf_entry_allowance`]: the entry count
-/// padded to whole FastScan blocks times the per-entry figure, plus the
-/// leaf's center.
-pub(crate) fn leaf_body_estimate(
-    manifest: &IndexManifest,
-    entry_count: usize,
-    entry_bytes: u64,
-) -> usize {
-    let dimension = manifest.config().dimension();
-    let per_entry = usize::try_from(entry_bytes)
-        .unwrap_or(usize::MAX)
-        .max(leaf_entry_allowance(manifest));
-    entry_count
-        .next_multiple_of(crate::search::rabitq::BLOCK)
-        .saturating_mul(per_entry)
-        .saturating_add(dimension.saturating_mul(2).saturating_add(64))
-}
-
-/// Raw bytes per Leaf Entry of a speculative first leaf-body page, whose first
-/// item is the leaf's `LeafCenter`; `None` when the page holds no entry.
-pub(crate) fn first_page_entry_bytes(page: &RawScanPage) -> Option<u64> {
-    let entries = page.0.get(1..).filter(|entries| !entries.is_empty())?;
-    let bytes = entries.iter().fold(0_u64, |sum, (k, v)| {
-        sum.saturating_add((k.len() + v.len()) as u64)
-    });
-    Some(bytes.div_ceil(entries.len() as u64))
-}
-
-/// Per-search sizing of body-prefetch admission for leaf bodies.
-///
-/// A leaf body is estimated by [`leaf_body_estimate`] from a per-entry figure:
-/// the leaf's own evidence when it has any, the raw per-entry bytes of its
-/// speculative first page or else the decoded [`LeafBody::entry_slot_bytes`]
-/// of the stale cached body its exact-epoch lookup missed.
-/// A leaf without evidence uses the largest per-entry figure this search has
-/// seen for a miss (own evidence or a loaded body), so one heavy tree is never
-/// averaged down by light ones. Every figure is floored by the static
-/// [`leaf_entry_allowance`], the only figure before anything is observed.
-/// Current-epoch cache hits consume no wave budget and are not observed.
-/// Internal bodies are estimated exactly from their child count.
-///
-/// Estimates shape only wave boundaries and page sizes, never visitation
-/// order, budgets, or results. Speculative legs are counted at the static
-/// estimate alone.
-///
-/// [`LeafBody::entry_slot_bytes`]: super::leaf::LeafBody::entry_slot_bytes
-#[derive(Default)]
-pub(crate) struct LeafSizeObserver {
-    /// Largest per-entry bytes seen for a missed or loaded leaf body.
-    max_entry_bytes: u64,
-}
-
-impl LeafSizeObserver {
-    /// Records a miss's own per-entry evidence.
-    pub(crate) fn observe(&mut self, entry_bytes: u64) {
-        self.max_entry_bytes = self.max_entry_bytes.max(entry_bytes);
-    }
-
-    /// Records the decoded per-entry bytes of a loaded leaf body.
-    pub(crate) fn observe_body(&mut self, body: &CachedBody) {
-        if let BodyEntries::Leaf { body } = body.entries()
-            && let Some(entry_bytes) = body.entry_slot_bytes()
-        {
-            self.observe(entry_bytes);
-        }
-    }
-
-    /// Estimated bytes of the body `header` describes; `own` is a leaf's own
-    /// per-entry evidence.
-    pub(crate) fn body_bytes(
-        &self,
-        header: &PartitionHeader,
-        manifest: &IndexManifest,
-        own: Option<u64>,
-    ) -> usize {
-        let entry_count = header.entry_count() as usize;
-        if header.level() > 1 {
-            InternalBody::checked_bytes(entry_count, manifest.config().dimension())
-                .map_or(usize::MAX, |bytes| {
-                    bytes.saturating_add(size_of::<CachedBody>())
-                })
-        } else {
-            leaf_body_estimate(manifest, entry_count, own.unwrap_or(self.max_entry_bytes))
-        }
-    }
-}
 
 /// The snapshot authority for a body read.
 pub(crate) struct BodyRequest<'a> {
@@ -217,15 +111,20 @@ pub(crate) struct BodyScan {
     key: CacheKey,
     header: PartitionHeader,
     range: LogicalRange,
+    /// An older cached internal body that can catch up to `header` through
+    /// its `ChildDelta` window instead of a full scan.
     stale: Option<Arc<CachedBody>>,
     prefetched_page: Option<RawScanPage>,
+    /// Decoded bytes per entry measured by an earlier, discarded attempt in
+    /// the same [`BodyWave`], sizing this scan's group without re-reading it.
+    entry_bytes: Option<usize>,
 }
 
 impl BodyScan {
     /// Builds a load descriptor without re-probing `PartitionCache`.
     ///
-    /// `stale` is the caller's probed older cached body, if any; it is used only
-    /// when it can catch up to `request.header` through `ChildDelta`.
+    /// `stale` is the caller's probed older cached body, if any; it is kept
+    /// only when it can catch up to `request.header` through `ChildDelta`.
     pub(crate) fn new(
         manifest: &IndexManifest,
         request: &BodyRequest<'_>,
@@ -247,8 +146,9 @@ impl BodyScan {
             ),
             header,
             range,
-            stale,
+            stale: stale.filter(|cached| cached.can_catch_up_internal(header)),
             prefetched_page: None,
+            entry_bytes: None,
         })
     }
 
@@ -258,11 +158,34 @@ impl BodyScan {
         self.prefetched_page = page;
         self
     }
+
+    /// Projected decoded bytes of this body before any of it is read: an
+    /// internal body's bound from its Header count ([`internal_body_bytes`]),
+    /// else the leaf's count times its carried per-entry figure, else `0`
+    /// (unknown until its first page is decoded).
+    fn projected_bytes(&self, dimension: usize) -> usize {
+        if self.key.kind() == PartitionKind::Internal {
+            return internal_body_bytes(&self.header, dimension);
+        }
+        self.entry_bytes.map_or(0, |bytes| {
+            bytes.saturating_mul(self.header.entry_count() as usize)
+        })
+    }
+}
+
+/// Upper bound on the decoded bytes of the internal body `header` describes,
+/// from its child count (exact but for worst-case dispersion storage). A
+/// corrupt huge count only makes its leg load alone.
+fn internal_body_bytes(header: &PartitionHeader, dimension: usize) -> usize {
+    InternalBody::checked_bytes(header.entry_count() as usize, dimension).unwrap_or(usize::MAX)
 }
 
 /// Validates one raw Leaf Entry key of a leaf-body range starting at the
 /// leaf's `LeafCenter` key, returning the terminal Record ID bytes.
-fn parse_raw_leaf_entry_key<'a>(center_key: &[u8], raw_key: &'a [u8]) -> Result<&'a [u8]> {
+pub(super) fn parse_raw_leaf_entry_key<'a>(
+    center_key: &[u8],
+    raw_key: &'a [u8],
+) -> Result<&'a [u8]> {
     let (subkind, partition_prefix) = center_key
         .split_last()
         .ok_or_else(|| Error::new(ErrorKind::Corruption))?;
@@ -305,38 +228,127 @@ enum DecoderBody {
     Internal(InternalBodyBuilder),
 }
 
-/// Incremental raw-scan decoder shared by search miss batches and maintenance
-/// internal-body scans.
+/// Incremental raw-scan decoder of one body scan, measuring the decoded bytes
+/// it holds.
 struct BodyDecoder {
     key: CacheKey,
     header: PartitionHeader,
     range: LogicalRange,
     cursor: Option<LogicalScanCursor>,
     done: bool,
+    /// The scan's carried per-entry figure ([`BodyScan::entry_bytes`]).
+    entry_bytes: Option<usize>,
     body: DecoderBody,
 }
 
 impl BodyDecoder {
-    fn new(scan: BodyScan, manifest: &IndexManifest, limits: ScanLimits) -> Self {
-        let dimension = manifest.config().dimension();
-        // Do not trust an unchecked Header to request an unbounded allocation.
-        // Multi-page bodies grow only as actual validated entries arrive.
-        let initial_items = (scan.header.entry_count() as usize).min(limits.item_limit);
+    /// Starts decoding `scan`, first decoding its speculative page if any.
+    ///
+    /// Builders start empty and grow per page, so an unchecked Header never
+    /// requests an allocation and a decoder holds only what it decoded.
+    fn new(mut scan: BodyScan, manifest: &IndexManifest) -> Result<Self> {
+        let prefetched = scan.prefetched_page.take();
         let body = if scan.key.kind() == PartitionKind::Leaf {
-            DecoderBody::Leaf(LeafBodyBuilder::new(manifest, initial_items))
+            DecoderBody::Leaf(LeafBodyBuilder::new(manifest))
         } else {
-            DecoderBody::Internal(InternalBodyBuilder::new(dimension, initial_items))
+            DecoderBody::Internal(InternalBodyBuilder::new(manifest.config().dimension(), 0))
         };
-        Self {
+        let mut decoder = Self {
             key: scan.key,
             header: scan.header,
             range: scan.range,
             cursor: None,
             done: false,
+            entry_bytes: scan.entry_bytes,
             body,
+        };
+        if let Some((items, next_cursor)) = prefetched {
+            decoder.push_page(items, next_cursor, manifest)?;
+        }
+        Ok(decoder)
+    }
+
+    /// Entries decoded so far.
+    fn decoded(&self) -> usize {
+        match &self.body {
+            DecoderBody::Leaf(builder) => builder.len(),
+            DecoderBody::Internal(builder) => builder.len(),
         }
     }
 
+    /// The decoded bytes held (by capacity) and filled (by length).
+    fn footprint(&self) -> Footprint {
+        match &self.body {
+            DecoderBody::Leaf(builder) => builder.footprint(),
+            DecoderBody::Internal(builder) => builder.footprint(),
+        }
+    }
+
+    /// Filled bytes per decoded entry, rounded up, at least the carried
+    /// figure; `None` before any figure exists. Filled rather than held bytes
+    /// keep growth slack out of the figure.
+    fn entry_figure(&self) -> Option<usize> {
+        let decoded = self.decoded();
+        let measured = (decoded > 0).then(|| self.footprint().used.div_ceil(decoded));
+        measured.max(self.entry_bytes)
+    }
+
+    /// Projected decoded bytes of the completed body, never below the bytes
+    /// held: an internal body's bound from its Header count, or a leaf's
+    /// filled bytes plus its remaining Header entry count times its
+    /// [`entry_figure`](Self::entry_figure) (just the bytes held without one).
+    fn projected_bytes(&self, dimension: usize) -> usize {
+        let footprint = self.footprint();
+        let projected = match &self.body {
+            DecoderBody::Internal(_) => internal_body_bytes(&self.header, dimension),
+            DecoderBody::Leaf(builder) => {
+                let remaining = (self.header.entry_count() as usize).saturating_sub(builder.len());
+                self.entry_figure().map_or(0, |bytes| {
+                    footprint
+                        .used
+                        .saturating_add(bytes.saturating_mul(remaining))
+                })
+            }
+        };
+        projected.max(footprint.held)
+    }
+
+    /// Discards the decoded state, freeing it, and returns the scan to re-read
+    /// from its start, carrying the per-entry figure measured so far.
+    fn into_scan(self) -> BodyScan {
+        BodyScan {
+            entry_bytes: self.entry_figure(),
+            key: self.key,
+            header: self.header,
+            range: self.range,
+            stale: None,
+            prefetched_page: None,
+        }
+    }
+
+    /// Decodes one page of the scan and records its continuation.
+    fn push_page(
+        &mut self,
+        items: Vec<(Bytes, Bytes)>,
+        next_cursor: Option<LogicalScanCursor>,
+        manifest: &IndexManifest,
+    ) -> Result<()> {
+        self.done = next_cursor.is_none();
+        self.cursor = next_cursor;
+        let codec = ValueCodec::for_index(manifest);
+        let expected_count = self.header.entry_count() as usize;
+        match &mut self.body {
+            DecoderBody::Leaf(builder) => {
+                builder.push_raw_page(self.range.prefix(), codec, expected_count, items)
+            }
+            DecoderBody::Internal(builder) => {
+                builder.push_raw_page(self.range.prefix(), codec, expected_count, items)
+            }
+        }
+    }
+
+    /// Validates the exact entry count (and an internal body's `child_digest`)
+    /// against the snapshot Header and freezes the body.
     fn finish(self) -> Result<(CacheKey, Arc<CachedBody>)> {
         let expected = self.header.entry_count() as usize;
         let epoch = self.header.cache_epoch();
@@ -357,50 +369,6 @@ impl BodyDecoder {
     }
 }
 
-impl LockstepDecoder for BodyDecoder {
-    fn next_leg(&self) -> Option<(&LogicalRange, Option<&LogicalScanCursor>)> {
-        (!self.done).then_some((&self.range, self.cursor.as_ref()))
-    }
-
-    fn push_page(
-        &mut self,
-        items: Vec<(Bytes, Bytes)>,
-        next_cursor: Option<LogicalScanCursor>,
-        manifest: &IndexManifest,
-    ) -> Result<()> {
-        self.done = next_cursor.is_none();
-        self.cursor = next_cursor;
-        let codec = ValueCodec::for_index(manifest);
-        let prefix = self.range.prefix();
-        let expected_count = self.header.entry_count() as usize;
-        match &mut self.body {
-            DecoderBody::Leaf(builder) => {
-                // The range starts at the exact `LeafCenter` key; Leaf Entry
-                // keys replace its final subkind byte with `LeafEntry`.
-                let center_key = prefix;
-                for (raw_key, raw_value) in items {
-                    if !builder.has_center() {
-                        if raw_key.as_ref() != center_key {
-                            return Err(Error::new(ErrorKind::Corruption));
-                        }
-                        builder.set_center(codec.decode_leaf_center(raw_value)?)?;
-                        continue;
-                    }
-                    if builder.len() >= expected_count {
-                        return Err(Error::new(ErrorKind::Corruption));
-                    }
-                    let id = parse_raw_leaf_entry_key(center_key, &raw_key)?;
-                    builder.push_raw(id, raw_value, codec)?;
-                }
-            }
-            DecoderBody::Internal(builder) => {
-                builder.push_raw_page(prefix, codec, expected_count, items)?;
-            }
-        }
-        Ok(())
-    }
-}
-
 /// Awaits `future` and reports whether it resolved synchronously on its first
 /// poll (ready-only storage) without ever yielding to the async executor.
 async fn await_observing_readiness<F: std::future::Future>(future: F) -> (F::Output, bool) {
@@ -413,98 +381,270 @@ async fn await_observing_readiness<F: std::future::Future>(future: F) -> (F::Out
     .await
 }
 
-/// One raw range leg decoded incrementally by [`scan_lockstep`].
-trait LockstepDecoder {
-    /// The range and resume cursor of the next page; `None` once complete.
-    fn next_leg(&self) -> Option<(&LogicalRange, Option<&LogicalScanCursor>)>;
-
-    /// Decodes one page of the current leg and records its continuation.
-    fn push_page(
-        &mut self,
-        items: Vec<(Bytes, Bytes)>,
-        next_cursor: Option<LogicalScanCursor>,
-        manifest: &IndexManifest,
-    ) -> Result<()>;
+/// One leg of a [`BodyWave`] group.
+enum GroupLeg {
+    /// A body scanned page by page.
+    Scan(BodyDecoder),
+    /// A stale internal body (`cached`, taken from the scan) advanced through
+    /// `ChildDelta` once the group's scans complete.
+    CatchUp {
+        scan: BodyScan,
+        cached: Arc<CachedBody>,
+    },
 }
 
-/// Shared lockstep raw-scan loop for every body kind: each round issues one
-/// `batch_scan_raw_validated` over the next page of every unfinished decoder,
-/// with per-leg [`leg_scan_limits`] sharing `round_bytes` across the round.
+impl GroupLeg {
+    fn is_unfinished(&self) -> bool {
+        matches!(self, Self::Scan(decoder) if !decoder.done)
+    }
+
+    fn into_scan(self) -> BodyScan {
+        match self {
+            Self::Scan(decoder) => decoder.into_scan(),
+            Self::CatchUp { mut scan, cached } => {
+                scan.stale = Some(cached);
+                scan
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test observation of [`BodyWave`] groups on this thread: the most
+    /// decoded bytes (catch-ups at their projection) a group held after any
+    /// round, and entering any lockstep round.
+    static WAVE_PEAKS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// Returns and resets this thread's [`BodyWave`] peaks: the most decoded bytes
+/// a group held after any round, and entering any lockstep round.
+#[cfg(test)]
+pub(crate) fn take_wave_peaks() -> (usize, usize) {
+    WAVE_PEAKS.with(std::cell::Cell::take)
+}
+
+/// The cache misses of one search body-prefetch wave, loaded in request-order
+/// groups whose actual decoded bytes stay within `cap`.
 ///
-/// Real async I/O yields naturally on `Poll::Pending`, so cooperative yields
-/// are inserted only when a multi-page scan resolves synchronously on
-/// ready-only storage.
-async fn scan_lockstep<R, D, C>(
-    reader: &mut R,
-    manifest: &IndexManifest,
-    decoders: &mut [D],
+/// A group is the longest request-order prefix of the queued scans whose
+/// projected decoded bytes fit `cap`, always at least one scan and at most
+/// [`max_round_legs`]. After its speculative first pages are decoded and after
+/// every lockstep round, while any of its scans is unfinished, the group is
+/// re-checked against actual bytes ([`BodyDecoder::projected_bytes`]; an
+/// internal body or catch-up counts its bound from its Header count). Legs past
+/// the longest fitting prefix are dropped, freeing their decoded state, and
+/// re-queued ahead of the rest, without any speculative page but carrying
+/// their per-entry figure, which sizes their next group without re-reading.
+///
+/// Only a group's first leg is never dropped, and every group completes it, so
+/// a dropped leg moves strictly forward in the queue: it is read at most once
+/// more than the legs ahead of it in its wave. With entry sizes uniform within
+/// each leaf the carried figures are accurate and a leg is re-read at most
+/// once; entries that grow along Record ID order can be dropped again.
+///
+/// Grouping decides only when bodies are read, never which bodies a caller
+/// receives or their order, so visiting each group in order observes the same
+/// sequence as one uncapped load.
+pub(crate) struct BodyWave {
+    queue: VecDeque<BodyScan>,
     limits: ScanLimits,
-    round_bytes: usize,
-    check: &C,
-) -> Result<()>
-where
-    R: LogicalReader,
-    D: LockstepDecoder,
-    C: Fn() -> Result<()> + ?Sized,
-{
-    let mut active = Vec::with_capacity(decoders.len());
-    loop {
-        active.clear();
-        let legs: Vec<_> = decoders
+    cap: usize,
+}
+
+impl BodyWave {
+    /// Queues `scans` in request order, paging under `limits` and holding at
+    /// most `cap` decoded bytes per group as described above.
+    pub(crate) fn new(scans: Vec<BodyScan>, limits: ScanLimits, cap: usize) -> Self {
+        Self {
+            queue: scans.into(),
+            limits,
+            cap,
+        }
+    }
+
+    /// Whether every queued scan has been returned in a group.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.queue.is_empty()
+    }
+
+    /// Length of the longest prefix of `projections` whose sum fits the cap,
+    /// at least one when any exists.
+    fn fitting_prefix(&self, projections: impl IntoIterator<Item = usize>) -> usize {
+        let mut total = 0_usize;
+        let mut len = 0;
+        for bytes in projections {
+            // Saturation only makes a sum exceed the cap, which is conservative.
+            total = total.saturating_add(bytes);
+            if len > 0 && total > self.cap {
+                break;
+            }
+            len += 1;
+        }
+        len
+    }
+
+    fn leg_projection(leg: &GroupLeg, dimension: usize) -> usize {
+        match leg {
+            GroupLeg::Scan(decoder) => decoder.projected_bytes(dimension),
+            GroupLeg::CatchUp { scan, .. } => internal_body_bytes(&scan.header, dimension),
+        }
+    }
+
+    /// Loads the next group of queued scans and returns its bodies in request
+    /// order; empty once every scan was returned.
+    ///
+    /// Every body is validated against its snapshot Header before any is
+    /// returned, then batch-installed into `cache` when given; callers whose
+    /// reads may observe uncommitted writes pass `None` (ADR 0023).
+    pub(crate) async fn next_group<R: LogicalReader>(
+        &mut self,
+        reader: &mut R,
+        manifest: &IndexManifest,
+        cache: Option<&PartitionCache>,
+        check: &(impl Fn() -> Result<()> + Sync),
+    ) -> Result<Vec<Arc<CachedBody>>> {
+        let dimension = manifest.config().dimension();
+        let take = self
+            .fitting_prefix(
+                self.queue
+                    .iter()
+                    .map(|scan| scan.projected_bytes(dimension)),
+            )
+            .min(max_round_legs(self.cap));
+        let mut group = Vec::with_capacity(take);
+        for mut scan in self.queue.drain(..take) {
+            group.push(match scan.stale.take() {
+                Some(cached) => GroupLeg::CatchUp { scan, cached },
+                None => {
+                    if scan.prefetched_page.is_some() {
+                        check()?;
+                    }
+                    GroupLeg::Scan(BodyDecoder::new(scan, manifest)?)
+                }
+            });
+        }
+        loop {
+            #[cfg(test)]
+            self.record_peak(&group, dimension, |peaks, held| peaks.0 = peaks.0.max(held));
+            if !group.iter().any(GroupLeg::is_unfinished) {
+                break;
+            }
+            let keep =
+                self.fitting_prefix(group.iter().map(|leg| Self::leg_projection(leg, dimension)));
+            for leg in group.drain(keep..).rev() {
+                self.queue.push_front(leg.into_scan());
+            }
+            #[cfg(test)]
+            self.record_peak(&group, dimension, |peaks, held| peaks.1 = peaks.1.max(held));
+            self.scan_round(reader, manifest, &mut group, check).await?;
+        }
+
+        let catch_ups: Vec<CatchUp> = group
             .iter()
-            .enumerate()
-            .filter_map(|(idx, decoder)| {
-                let leg = decoder.next_leg()?;
-                active.push(idx);
-                Some(leg)
+            .filter_map(|leg| match leg {
+                GroupLeg::CatchUp { scan, cached } => Some(CatchUp {
+                    tree_id: scan.key.tree_id(),
+                    partition: scan.key.partition(),
+                    header: scan.header,
+                    cached: Arc::clone(cached),
+                }),
+                GroupLeg::Scan(_) => None,
             })
             .collect();
-        if legs.is_empty() {
-            return Ok(());
+        let mut caught_up = if catch_ups.is_empty() {
+            Vec::new()
+        } else {
+            catch_up_bodies(reader, manifest, &catch_ups, check).await?
         }
+        .into_iter();
+        drop(catch_ups);
+        let mut installs = Vec::with_capacity(group.len());
+        for leg in group {
+            installs.push(match leg {
+                GroupLeg::Scan(decoder) => decoder.finish()?,
+                GroupLeg::CatchUp { scan, .. } => (
+                    scan.key,
+                    caught_up
+                        .next()
+                        .ok_or_else(|| Error::new(ErrorKind::Backend))?,
+                ),
+            });
+        }
+        let bodies = installs.iter().map(|(_, body)| Arc::clone(body)).collect();
+        if let Some(cache) = cache {
+            cache.install_batch(installs);
+        }
+        Ok(bodies)
+    }
+
+    /// Issues one `batch_scan_raw_validated` round over the unfinished scans of
+    /// `group`, each paging its [`leg_scan_limits`] share of the cap.
+    ///
+    /// Real async I/O yields naturally on `Poll::Pending`, so a cooperative
+    /// yield is inserted only when a round resolves synchronously on ready-only
+    /// storage and leaves pages to read.
+    async fn scan_round<R: LogicalReader>(
+        &self,
+        reader: &mut R,
+        manifest: &IndexManifest,
+        group: &mut [GroupLeg],
+        check: &(impl Fn() -> Result<()> + Sync),
+    ) -> Result<()> {
+        let mut active: Vec<&mut BodyDecoder> = group
+            .iter_mut()
+            .filter_map(|leg| match leg {
+                GroupLeg::Scan(decoder) if !decoder.done => Some(decoder),
+                _ => None,
+            })
+            .collect();
         check()?;
-        let leg_limits = leg_scan_limits(limits, round_bytes, legs.len(), manifest);
+        let legs: Vec<_> = active
+            .iter()
+            .map(|decoder| (&decoder.range, decoder.cursor.as_ref()))
+            .collect();
+        let limits = leg_scan_limits(self.limits, self.cap, legs.len());
         let (pages, resolved_immediately) =
-            await_observing_readiness(reader.batch_scan_raw_validated(&legs, leg_limits)).await;
+            await_observing_readiness(reader.batch_scan_raw_validated(&legs, limits)).await;
         let pages = pages?;
         drop(legs);
         if pages.len() != active.len() {
             return Err(Error::new(ErrorKind::Backend));
         }
         let mut any_remaining = false;
-        for (&idx, (items, next_cursor)) in active.iter().zip(pages) {
+        for (decoder, (items, next_cursor)) in active.iter_mut().zip(pages) {
             any_remaining |= next_cursor.is_some();
-            decoders[idx].push_page(items, next_cursor, manifest)?;
+            decoder.push_page(items, next_cursor, manifest)?;
         }
         if resolved_immediately && any_remaining {
             tokio::task::yield_now().await;
             check()?;
         }
+        Ok(())
     }
-}
 
-/// Scans `scans` in lockstep, validating every body's exact entry count
-/// against its snapshot Header before returning any completed body.
-async fn scan_bodies_lockstep<R: LogicalReader>(
-    reader: &mut R,
-    manifest: &IndexManifest,
-    scans: Vec<BodyScan>,
-    limits: ScanLimits,
-    round_bytes: usize,
-    check: &(impl Fn() -> Result<()> + Sync),
-) -> Result<Vec<(CacheKey, Arc<CachedBody>)>> {
-    let mut decoders = Vec::with_capacity(scans.len());
-    for mut scan in scans {
-        let prefetched = scan.prefetched_page.take();
-        let mut decoder = BodyDecoder::new(scan, manifest, limits);
-        if let Some((items, next_cursor)) = prefetched {
-            check()?;
-            decoder.push_page(items, next_cursor, manifest)?;
-        }
-        decoders.push(decoder);
+    /// Folds the decoded bytes `group` holds (catch-ups at their projection)
+    /// into this thread's [`WAVE_PEAKS`].
+    #[cfg(test)]
+    fn record_peak(
+        &self,
+        group: &[GroupLeg],
+        dimension: usize,
+        fold: impl FnOnce(&mut (usize, usize), usize),
+    ) {
+        let held = group
+            .iter()
+            .map(|leg| match leg {
+                GroupLeg::Scan(decoder) => decoder.footprint().held,
+                GroupLeg::CatchUp { scan, .. } => internal_body_bytes(&scan.header, dimension),
+            })
+            .sum();
+        WAVE_PEAKS.with(|cell| {
+            let mut peaks = cell.get();
+            fold(&mut peaks, held);
+            cell.set(peaks);
+        });
     }
-    scan_lockstep(reader, manifest, &mut decoders, limits, round_bytes, check).await?;
-    decoders.into_iter().map(BodyDecoder::finish).collect()
 }
 
 /// Net membership change folded from one contiguous `ChildDelta` epoch window.
@@ -775,84 +915,25 @@ fn apply_cached_internal_delta(
     }
 }
 
-/// Loads the bodies of exact-epoch cache misses in request order.
-///
-/// A scan carrying an older cached internal body within `CHILD_DELTA_WINDOW`
-/// at the same level catches up in one batched `ChildDelta` wave; every other
-/// scan reads its complete body in lockstep `batch_scan_raw_validated` rounds
-/// whose legs page under `limits` while sharing `round_bytes` raw bytes per
-/// round ([`leg_scan_limits`]; `usize::MAX` keeps full `limits` pages). Every
-/// body is validated against its snapshot Header before any is returned.
-/// Loaded bodies are batch-installed into `cache` when given; callers whose
-/// reads may observe uncommitted writes pass `None` (ADR 0023).
+/// Loads the bodies of exact-epoch cache misses in request order as one
+/// uncapped [`BodyWave`] group: every scan pages full `limits` pages, and every
+/// body is validated against its snapshot Header before any is returned or
+/// batch-installed into `cache` (when given; callers whose reads may observe
+/// uncommitted writes pass `None`, ADR 0023).
 pub(crate) async fn load_bodies_lockstep<R: LogicalReader>(
     reader: &mut R,
     manifest: &IndexManifest,
     scans: Vec<BodyScan>,
     cache: Option<&PartitionCache>,
     limits: ScanLimits,
-    round_bytes: usize,
     check: &(impl Fn() -> Result<()> + Sync),
 ) -> Result<Vec<Arc<CachedBody>>> {
-    if scans.is_empty() {
-        return Ok(Vec::new());
+    let mut wave = BodyWave::new(scans, limits, usize::MAX);
+    let mut bodies = Vec::new();
+    while !wave.is_empty() {
+        bodies.extend(wave.next_group(reader, manifest, cache, check).await?);
     }
-    let total = scans.len();
-    let mut results: Vec<Option<Arc<CachedBody>>> = vec![None; total];
-    let mut to_install: Vec<(CacheKey, Arc<CachedBody>)> = Vec::with_capacity(total);
-    let mut stale_scans: Vec<(usize, BodyScan)> = Vec::new();
-    let mut stale_bodies: Vec<Arc<CachedBody>> = Vec::new();
-    let mut cold_indices: Vec<usize> = Vec::new();
-    let mut cold_scans: Vec<BodyScan> = Vec::new();
-
-    for (idx, mut scan) in scans.into_iter().enumerate() {
-        match scan.stale.take() {
-            Some(cached) if cached.can_catch_up_internal(scan.header) => {
-                stale_bodies.push(cached);
-                stale_scans.push((idx, scan));
-            }
-            _ => {
-                cold_indices.push(idx);
-                cold_scans.push(scan);
-            }
-        }
-    }
-
-    if !stale_scans.is_empty() {
-        let items: Vec<CatchUp> = stale_scans
-            .iter()
-            .zip(stale_bodies)
-            .map(|((_, scan), cached)| CatchUp {
-                tree_id: scan.key.tree_id(),
-                partition: scan.key.partition(),
-                header: scan.header,
-                cached,
-            })
-            .collect();
-        let updated = catch_up_bodies(reader, manifest, &items, check).await?;
-        drop(items);
-        for ((idx, scan), body) in stale_scans.into_iter().zip(updated) {
-            results[idx] = Some(Arc::clone(&body));
-            to_install.push((scan.key, body));
-        }
-    }
-
-    if !cold_scans.is_empty() {
-        let completed =
-            scan_bodies_lockstep(reader, manifest, cold_scans, limits, round_bytes, check).await?;
-        for (idx, (key, body)) in cold_indices.into_iter().zip(completed) {
-            results[idx] = Some(Arc::clone(&body));
-            to_install.push((key, body));
-        }
-    }
-
-    if let Some(cache) = cache {
-        cache.install_batch(to_install);
-    }
-    results
-        .into_iter()
-        .map(|slot| slot.ok_or_else(|| Error::new(ErrorKind::Backend)))
-        .collect()
+    Ok(bodies)
 }
 
 /// Resolves the current bodies of internal partitions `bodies` of one tree in
@@ -876,17 +957,13 @@ async fn resolve_internal_bodies<R: LogicalReader>(
     let cache = cache.filter(|cache| cache.capacity_bytes() > 0);
     let index = manifest.logical_index_id();
     let cached = match cache {
-        Some(cache) => cache
-            .lookup_batch(bodies.len(), |i| {
-                let (partition, header) = bodies[i];
-                (
-                    CacheKeyRef::new(index, tree_id, partition, PartitionKind::Internal),
-                    header.cache_epoch(),
-                )
-            })
-            .into_iter()
-            .map(|lookup| lookup.body)
-            .collect(),
+        Some(cache) => cache.lookup_batch(bodies.len(), |i| {
+            let (partition, header) = bodies[i];
+            (
+                CacheKeyRef::new(index, tree_id, partition, PartitionKind::Internal),
+                header.cache_epoch(),
+            )
+        }),
         None => vec![None; bodies.len()],
     };
     let mut resolved = Vec::with_capacity(bodies.len());
@@ -905,11 +982,9 @@ async fn resolve_internal_bodies<R: LogicalReader>(
             }
         }
     }
-    // Maintenance loads keep full pages per leg; only search waves share a cap.
-    let mut loaded =
-        load_bodies_lockstep(reader, manifest, scans, cache, limits, usize::MAX, check)
-            .await?
-            .into_iter();
+    let mut loaded = load_bodies_lockstep(reader, manifest, scans, cache, limits, check)
+        .await?
+        .into_iter();
     resolved
         .into_iter()
         .map(|hit| {

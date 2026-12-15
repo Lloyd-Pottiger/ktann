@@ -12,6 +12,7 @@
 //! bounds vectorize across the block.
 
 use crate::api::{Error, ErrorKind, MAX_DIMENSION, Result};
+use crate::search::footprint::{Footprint, grow_within};
 
 use super::sign::{self, SIGN_FACTOR_BYTES, SignFactors};
 
@@ -162,6 +163,32 @@ impl SignBlocksBuilder {
     /// Number of entries pushed so far.
     pub(crate) const fn len(&self) -> usize {
         self.len
+    }
+
+    /// Makes room for the blocks `additional` more entries need, growing
+    /// geometrically but never past the blocks of `limit` entries
+    /// ([`grow_within`]).
+    pub(crate) fn reserve(&mut self, additional: usize, limit: usize) -> Result<()> {
+        let blocks = self
+            .len
+            .checked_add(additional)
+            .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?
+            .div_ceil(BLOCK)
+            .saturating_sub(self.factors.len());
+        let block_bytes = usize::from(self.bits) * self.row_bytes * BLOCK;
+        let limit_blocks = limit.div_ceil(BLOCK);
+        let bytes = |blocks: usize| {
+            blocks
+                .checked_mul(block_bytes)
+                .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))
+        };
+        grow_within(&mut self.codes, bytes(blocks)?, bytes(limit_blocks)?)?;
+        grow_within(&mut self.factors, blocks, limit_blocks)
+    }
+
+    /// The bytes the layout holds and fills.
+    pub(crate) fn footprint(&self) -> Footprint {
+        Footprint::of(&self.codes) + Footprint::of(&self.factors)
     }
 
     /// Validates one persistent Leaf Entry code and appends it; corruption

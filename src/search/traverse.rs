@@ -31,10 +31,9 @@ use crate::storage::{
 
 use super::CoopBudget;
 use super::cache::{
-    BODY_PREFETCH_BATCH, BODY_PREFETCH_MAX_BYTES, BODY_SCAN_LIMITS, BodyEntries, BodyLookup,
-    BodyRequest, BodyScan, CacheKeyRef, CachedBody, LeafSizeObserver, PartitionCache,
-    PartitionKind, first_page_entry_bytes, leaf_body_estimate, leg_scan_limits,
-    load_bodies_lockstep,
+    BODY_PREFETCH_BATCH, BODY_PREFETCH_MAX_BYTES, BODY_SCAN_LIMITS, BodyEntries, BodyRequest,
+    BodyScan, BodyWave, CacheKeyRef, CachedBody, PartitionCache, PartitionKind, leg_scan_limits,
+    max_round_legs,
 };
 #[cfg(test)]
 use super::candidates::LeafCandidate;
@@ -53,36 +52,14 @@ use partition::PreparedVisit;
 /// Bounds metadata prefetch; adapters independently chunk point reads.
 const PARTITION_METADATA_BATCH: usize = 1_024;
 
-/// Accumulated cache hits and batched miss scans awaiting lockstep execution.
+/// Staged visits in deterministic order (each with its cache hit, or `None`
+/// for the next queued miss) and up to [`BODY_PREFETCH_BATCH`] miss scans
+/// awaiting one [`BodyWave`]. Admission is by count alone: the wave bounds the
+/// misses' actual bytes while loading them.
+#[derive(Default)]
 struct PendingWave {
     entries: Vec<(usize, Option<Arc<CachedBody>>)>,
     misses: Vec<BodyScan>,
-    miss_bytes: usize,
-    byte_limit: usize,
-}
-
-impl PendingWave {
-    /// Bounds queued estimated miss bytes ([`LeafSizeObserver`]) by
-    /// `byte_limit` ([`VisitContext::prefetch_byte_cap`]), which also caps each
-    /// lockstep round's raw page bytes at twice it ([`leg_scan_limits`]).
-    fn new(byte_limit: usize) -> Self {
-        Self {
-            entries: Vec::new(),
-            misses: Vec::new(),
-            miss_bytes: 0,
-            byte_limit,
-        }
-    }
-
-    fn needs_flush_before(&self, estimated_bytes: usize) -> bool {
-        !self.misses.is_empty()
-            && (self.misses.len() >= BODY_PREFETCH_BATCH
-                || self.miss_bytes.saturating_add(estimated_bytes) > self.byte_limit)
-    }
-
-    fn is_full(&self) -> bool {
-        self.misses.len() >= BODY_PREFETCH_BATCH || self.miss_bytes >= self.byte_limit
-    }
 }
 
 /// Queued effective-leaf credit for one `EffectiveLeaves` sub-batch, shared
@@ -167,12 +144,7 @@ async fn fetch_metadata_wave<T: ReadOps>(
             spec_ranges.iter().map(|(_, range)| (range, None)).collect();
         // The speculative legs share one round under the wave cap, whatever their
         // bodies' size.
-        let limits = leg_scan_limits(
-            BODY_SCAN_LIMITS,
-            context.prefetch_byte_cap(),
-            legs.len(),
-            context.manifest,
-        );
+        let limits = leg_scan_limits(BODY_SCAN_LIMITS, context.prefetch_byte_cap(), legs.len());
         let (values, pages) = txn
             .batch_get_and_scan_raw(&primary_keys, &legs, limits)
             .await?;
@@ -415,8 +387,8 @@ impl<'a> VisitContext<'a> {
 
     /// Byte cap shared by one body-prefetch wave (speculative cold-leaf scans or
     /// lockstep miss loads): `BODY_PREFETCH_MAX_BYTES` within routing working
-    /// memory. It bounds the wave's estimated body bytes at admission, and each
-    /// lockstep round's raw page bytes at twice it.
+    /// memory. It bounds the decoded bytes a [`BodyWave`] group holds entering
+    /// each lockstep round, and each round's raw page bytes at twice it.
     fn prefetch_byte_cap(&self) -> usize {
         BODY_PREFETCH_MAX_BYTES.min(self.working_byte_limit)
     }
@@ -444,8 +416,6 @@ struct Traversal<'obs> {
     /// Eligibility bitmap of the leaf being scanned (bit `i % 64` of word
     /// `i / 64` marks entry `i`).
     eligible_scratch: Vec<u64>,
-    /// Leaf Entry sizes seen so far, sizing body-prefetch admission.
-    leaf_sizes: LeafSizeObserver,
     _on_leaf: LeafObserver<'obs>,
 }
 
@@ -465,7 +435,6 @@ impl Traversal<'_> {
             visited_leaf_entries: 0,
             prefetched_root_header,
             eligible_scratch: Vec::new(),
-            leaf_sizes: LeafSizeObserver::default(),
             _on_leaf: Default::default(),
         })
     }
@@ -519,8 +488,12 @@ impl Traversal<'_> {
         Ok(())
     }
 
-    /// Loads queued miss scans in lockstep and visits every staged item in exact
-    /// deterministic order.
+    /// Loads the staged misses through one [`BodyWave`] and visits every staged
+    /// item in exact deterministic order.
+    ///
+    /// A miss with no loaded body left loads the wave's next request-order
+    /// group, so each group's bodies are visited (and released) before the next
+    /// is read; visit order, budgets, and results never depend on grouping.
     async fn flush_wave<'a, T: ReadOps>(
         &mut self,
         txn: &mut ReadLogicalTxn<'_, T>,
@@ -529,30 +502,27 @@ impl Traversal<'_> {
         wave: &mut PendingWave,
         coop: &mut CoopBudget,
     ) -> Result<()> {
-        if wave.entries.is_empty() {
-            return Ok(());
-        }
-        let loaded = load_bodies_lockstep(
-            txn,
-            context.manifest,
+        let mut misses = BodyWave::new(
             std::mem::take(&mut wave.misses),
-            Some(context.cache),
             BODY_SCAN_LIMITS,
-            wave.byte_limit,
-            &|| context.checkpoint(),
-        )
-        .await?;
-        for body in &loaded {
-            self.leaf_sizes.observe_body(body);
-        }
-        let mut loaded = loaded.into_iter();
-        wave.miss_bytes = 0;
+            context.prefetch_byte_cap(),
+        );
+        let mut group = Vec::new().into_iter();
         for (pos, hit) in wave.entries.drain(..) {
             let body = match hit {
                 Some(body) => body,
-                None => loaded
-                    .next()
-                    .ok_or_else(|| Error::new(ErrorKind::Backend))?,
+                None => match group.next() {
+                    Some(body) => body,
+                    None => {
+                        group = misses
+                            .next_group(txn, context.manifest, Some(context.cache), &|| {
+                                context.checkpoint()
+                            })
+                            .await?
+                            .into_iter();
+                        group.next().ok_or_else(|| Error::new(ErrorKind::Backend))?
+                    }
+                },
             };
             self.visit_body(context, &prepared[pos], &body, coop)
                 .await?;
@@ -561,13 +531,11 @@ impl Traversal<'_> {
     }
 
     /// Visits a cache hit immediately when no misses are queued, or stages the
-    /// item into `wave` and flushes whenever batch count or byte limits fill.
+    /// item into `wave` and flushes once [`BODY_PREFETCH_BATCH`] misses queue.
     ///
     /// `cached` is the item's `PartitionCache::lookup_batch` result: a body at
     /// the request's `cache_epoch` is a hit, and an older internal body rides
-    /// along with the miss for `ChildDelta` catch-up. A leaf miss's own
-    /// per-entry size evidence ([`LeafSizeObserver`]) is its speculative first
-    /// page's, else its stale cached body's.
+    /// along with the miss for `ChildDelta` catch-up.
     #[expect(
         clippy::too_many_arguments,
         reason = "wave staging binds txn, context, prepared slice, wave state, position, cache lookup, optional prefetched page, body request, and coop budget"
@@ -579,12 +547,12 @@ impl Traversal<'_> {
         prepared: &[PreparedVisit<'a>],
         wave: &mut PendingWave,
         pos: usize,
-        cached: BodyLookup,
+        cached: Option<Arc<CachedBody>>,
         prefetched_page: Option<RawScanPage>,
         request: BodyRequest<'_>,
         coop: &mut CoopBudget,
     ) -> Result<()> {
-        let stale = match cached.body {
+        let stale = match cached {
             Some(body) if body.epoch() == request.header.cache_epoch() => {
                 if wave.entries.is_empty() {
                     self.visit_body(context, &prepared[pos], &body, coop)
@@ -596,25 +564,11 @@ impl Traversal<'_> {
             }
             stale => stale,
         };
-        let own_entry_bytes = prefetched_page
-            .as_ref()
-            .and_then(first_page_entry_bytes)
-            .or(cached.stale_leaf_entry_bytes);
-        if let Some(entry_bytes) = own_entry_bytes {
-            self.leaf_sizes.observe(entry_bytes);
-        }
-        let estimated =
-            self.leaf_sizes
-                .body_bytes(request.header, context.manifest, own_entry_bytes);
         let scan =
             BodyScan::new(context.manifest, &request, stale)?.with_prefetched_page(prefetched_page);
-        if wave.needs_flush_before(estimated) {
-            self.flush_wave(txn, context, prepared, wave, coop).await?;
-        }
         wave.misses.push(scan);
-        wave.miss_bytes = wave.miss_bytes.saturating_add(estimated);
         wave.entries.push((pos, None));
-        if wave.is_full() {
+        if wave.misses.len() >= BODY_PREFETCH_BATCH {
             self.flush_wave(txn, context, prepared, wave, coop).await?;
         }
         Ok(())
@@ -655,7 +609,7 @@ impl Traversal<'_> {
             .cache
             .lookup_batch(lookup_keys.len(), |i| lookup_keys[i])
             .into_iter();
-        let mut wave = PendingWave::new(context.prefetch_byte_cap());
+        let mut wave = PendingWave::default();
 
         for pos in 0..prepared.len() {
             let prefetched_page = prefetched.get_mut(pos).and_then(Option::take);
@@ -672,7 +626,7 @@ impl Traversal<'_> {
                 &prepared,
                 &mut wave,
                 pos,
-                cached.next().unwrap_or_default(),
+                cached.next().flatten(),
                 prefetched_page,
                 request,
                 coop,
@@ -685,8 +639,10 @@ impl Traversal<'_> {
 
     /// Selects cold level-1 leaf slots in `entries` eligible for speculative
     /// 1-RTT `LeafCenter..LeafEntries` scans alongside RTT-1 `LeafCounter`
-    /// reads, respecting `BODY_PREFETCH_BATCH`, working-memory byte caps, and
-    /// (when `allow_early_stop`) the first sub-batch's credit ceiling.
+    /// reads, respecting `BODY_PREFETCH_BATCH`, the wave cap's
+    /// [`max_round_legs`], and (when `allow_early_stop`) the first sub-batch's
+    /// credit ceiling. Their pages share the wave cap whatever their bodies'
+    /// size ([`leg_scan_limits`]).
     fn select_speculative_cold_leaves(
         &self,
         context: &VisitContext<'_>,
@@ -729,38 +685,21 @@ impl Traversal<'_> {
                 (context.request.trees[entry.tree as usize], entry.partition)
             })
             .collect();
-        // Resident bodies (at any epoch, so possibly stale and reloaded later,
-        // sized by their stale lookup) skip speculation.
+        // Resident bodies (at any epoch, so possibly stale and reloaded later)
+        // skip speculation.
         let resident = context.cache.probe_leaf_batch(index, &probe_reqs);
-
-        // Speculative legs are counted at the static max-capacity estimate, not
-        // at sizes seen in this search: `leg_scan_limits` caps their pages at
-        // twice the wave cap whatever their bodies' size, and each page then
-        // gives its leaf its own evidence. Counting at a heavy figure seen
-        // earlier would leave later light leaves without evidence, admitted at
-        // that heavy figure over many lockstep waves.
-        let leaf_est = leaf_body_estimate(
-            context.manifest,
-            context.manifest.config().max_leaf_partition_entries() as usize,
-            0,
-        );
-        let byte_cap = context.prefetch_byte_cap();
-        let mut spec_bytes = 0_usize;
+        let max_legs = BODY_PREFETCH_BATCH.min(max_round_legs(context.prefetch_byte_cap()));
         let mut spec_ranges = Vec::new();
         for (slot, resident) in candidate_slots.into_iter().zip(resident) {
             if resident {
                 continue;
             }
-            if !spec_ranges.is_empty()
-                && (spec_ranges.len() >= BODY_PREFETCH_BATCH
-                    || spec_bytes.saturating_add(leaf_est) > byte_cap)
-            {
+            if spec_ranges.len() >= max_legs {
                 break;
             }
             let entry = entries[slot];
             let tree_id = context.request.trees[entry.tree as usize];
             let range = LogicalRange::leaf_body(context.manifest, tree_id, entry.partition)?;
-            spec_bytes = spec_bytes.saturating_add(leaf_est);
             spec_ranges.push((slot, range));
         }
         Ok(spec_ranges)

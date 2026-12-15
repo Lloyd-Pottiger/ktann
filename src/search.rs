@@ -6,6 +6,7 @@
 
 pub(crate) mod cache;
 pub(crate) mod candidates;
+pub(crate) mod footprint;
 pub(crate) mod numeric;
 pub(crate) mod plan;
 pub(crate) mod predicate;
