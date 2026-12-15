@@ -180,8 +180,10 @@ pub(super) fn encode_opaque_payload_bytes(encoder: &mut Encoder, payload: &[u8])
 }
 
 pub(super) fn decode_opaque_payload(decoder: &mut Decoder) -> Result<OpaquePayload> {
-    // The sized decode already enforces the bound, so construction cannot fail.
-    Ok(OpaquePayload(decoder.sized_bytes(MAX_PAYLOAD_BYTES)?))
+    // Copy out of the decoder buffer so callers retaining a returned payload
+    // cannot pin a larger backend batch slab; `sized_bytes` enforces the bound.
+    let bytes = decoder.sized_bytes(MAX_PAYLOAD_BYTES)?;
+    Ok(OpaquePayload(Bytes::copy_from_slice(&bytes)))
 }
 
 pub(super) fn encode_record_location(encoder: &mut Encoder, location: RecordLocation) {

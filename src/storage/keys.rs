@@ -596,10 +596,11 @@ pub fn record_key(index: LogicalIndexId, id: &Bytes) -> Result<Vec<u8>> {
 
 /// Encodes a batch of Vector Record keys into one contiguous `BytesMut` slab,
 /// returning one zero-copy `Bytes` slice per input ID in input order.
-pub(crate) fn encode_record_keys<'a>(
-    index: LogicalIndexId,
-    ids: impl ExactSizeIterator<Item = &'a Bytes> + Clone,
-) -> Result<Vec<Bytes>> {
+pub(crate) fn encode_record_keys<I>(index: LogicalIndexId, ids: I) -> Result<Vec<Bytes>>
+where
+    I: ExactSizeIterator + Clone,
+    I::Item: AsRef<[u8]>,
+{
     let count = ids.len();
     let mut encoded = Vec::new();
     encoded
@@ -610,6 +611,7 @@ pub(crate) fn encode_record_keys<'a>(
     }
     let mut slab_bytes = 0_usize;
     for id in ids.clone() {
+        let id = id.as_ref();
         check_record_id(id)?;
         let zeros = id.iter().filter(|&&byte| byte == 0x00).count();
         let key_len = INDEX_PREFIX_BYTES + 1 + id.len() + zeros + 2 + 1;
@@ -623,11 +625,12 @@ pub(crate) fn encode_record_keys<'a>(
     prefix[1..1 + LOGICAL_INDEX_ID_BYTES].copy_from_slice(&index.get().to_be_bytes());
     prefix[INDEX_PREFIX_BYTES] = KIND_RECORD_GROUP;
     for id in ids {
+        let id = id.as_ref();
         slab.extend_from_slice(&prefix);
         if !id.contains(&0x00) {
             slab.extend_from_slice(id);
         } else {
-            for &byte in id.iter() {
+            for &byte in id {
                 if byte == 0x00 {
                     slab.extend_from_slice(&[0x00, 0xFF]);
                 } else {

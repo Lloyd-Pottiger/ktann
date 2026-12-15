@@ -43,7 +43,7 @@ use crate::observe::metrics;
 use crate::search::CoopBudget;
 use crate::search::cache::PartitionCache;
 #[cfg(feature = "benchmark")]
-use crate::search::candidates::LeafCandidate;
+use crate::search::candidates::SelectedCandidates;
 use crate::search::candidates::exact_rerank_capacity;
 use crate::search::numeric::{MetricKernel, VectorKernel};
 use crate::search::plan::{
@@ -82,7 +82,7 @@ pub(crate) trait SearchObserver: Send {
     fn on_leaf(&mut self, _partition: PartitionKey) {}
 
     /// Called with the ordered candidates sent to exact reranking.
-    fn on_rerank_candidates(&mut self, _candidates: &[LeafCandidate]) {}
+    fn on_rerank_candidates(&mut self, _candidates: &SelectedCandidates) {}
 }
 
 /// A validated search request prepared for snapshot execution.

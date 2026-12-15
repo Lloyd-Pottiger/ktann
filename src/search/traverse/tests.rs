@@ -2231,7 +2231,7 @@ async fn speculative_cold_leaf_fetch_pipelines_in_one_rtt_and_matches_warm_cache
     assert_eq!(warm.visited_leaf_entries(), cold.visited_leaf_entries());
 
     // 3. Stale warm leaf: bump leaf 2's cache_epoch while cache holds old epoch.
-    //    `probe_leaf_batch` reports it resident, so RTT 1 reads LeafCounter only, then
+    //    `peek_leaf_batch` reports it resident, so RTT 1 reads LeafCounter only, then
     //    RTT 2 cleanly falls back to `batch_scan` for the single stale miss.
     let stale_counter = crate::storage::values::LeafCounter::new(1, 99);
     f.items.push((
@@ -2295,14 +2295,8 @@ async fn traversal_tags_leaf_provenance_in_every_leaf_state() {
     let out = f.query(&[tree], 16, LEAF_BEAM).ok().await;
     let selected = out.into_candidates().select().unwrap().0;
     assert_eq!(selected.len(), 2);
-    let m1 = selected
-        .iter()
-        .find(|c| c.record_id().as_ref() == b"m1")
-        .unwrap();
-    let m2 = selected
-        .iter()
-        .find(|c| c.record_id().as_ref() == b"m2")
-        .unwrap();
+    let m1 = selected.iter().find(|c| c.record_id() == b"m1").unwrap();
+    let m2 = selected.iter().find(|c| c.record_id() == b"m2").unwrap();
     // Every membership change advances the leaf epoch, so a `DrainingSplit`
     // leaf's records share the epoch-validated record cache like a `Ready` leaf's.
     assert_eq!(

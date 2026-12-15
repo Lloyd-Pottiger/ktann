@@ -1017,8 +1017,11 @@ pub(super) fn decode_tree_reverse(
     manifest: &IndexManifest,
 ) -> Result<TreeReverse> {
     let bytes = decoder.sized_bytes(MAX_TREE_KEY_BYTES)?;
+    // Copy out of the decoder buffer so cached `TreeKey` bindings never pin a
+    // larger backend batch or scan slab.
+    let detached = bytes::Bytes::copy_from_slice(&bytes);
     let (types, type_count) = manifest.tree_key_types();
-    let tree_key = TreeKey::from_encoded(&types[..type_count], bytes)?;
+    let tree_key = TreeKey::from_encoded(&types[..type_count], detached)?;
     Ok(TreeReverse::new(tree_key))
 }
 
