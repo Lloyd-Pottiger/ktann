@@ -5,8 +5,9 @@
 //! which binds the `LogicalIndexId` and `TreeKeySchema` (or bootstrap scope)
 //! so scans and cursors stay inside authorized index bounds.
 //!
-//! Includes raw slab batch point reads (`batch_get_raw`,
-//! `batch_get_raw_records`), validated multi-range scans
+//! Includes raw slab metadata reads pipelined with body scans
+//! (`batch_get_and_scan_raw`), raw record batch reads
+//! (`batch_get_raw_records`), validated multi-range scans
 //! (`batch_scan_raw_validated`), `MutationBuilder` with `affected_bytes`
 //! tracking, and `apply_sorted_blind_puts` for pre-encoded Bulk Build serving
 //! KV batches.
@@ -932,42 +933,10 @@ impl<T: ReadOps> ReadLogicalTxn<'_, T> {
     }
 
     /// Reads raw partition-metadata values (`Header` or `LeafCounter`) in input
-    /// order from this transaction's snapshot without allocating `LogicalKey`
-    /// or `PersistentValue` wrappers.
-    ///
-    /// Dispatches 0 keys as a no-op, 1 key to point `get`, and 2+ keys packed
-    /// into one contiguous `BytesMut` slab to `batch_get`.
-    pub(crate) async fn batch_get_raw(
-        &mut self,
-        meta_keys: &[keys::PartitionMetaKey],
-    ) -> Result<Vec<Option<Bytes>>> {
-        let manifest = match self.binding.manifest {
-            Some(manifest) => manifest,
-            None => return Err(Error::invalid_argument()),
-        };
-        match meta_keys {
-            [] => Ok(Vec::new()),
-            &[single] => {
-                if !manifest.allows_tree_id(single.tree_id) {
-                    return Err(Error::invalid_argument());
-                }
-                let encoded = keys::encode_partition_meta_key(manifest.logical_index_id(), single);
-                Ok(vec![self.raw.get(encoded).await?])
-            }
-            many => {
-                let encoded = self.encode_meta_keys_slab(manifest, many)?;
-                let expected_len = encoded.len();
-                let values = self.raw.batch_get(encoded).await?;
-                if values.len() != expected_len {
-                    return Err(Error::new(ErrorKind::Backend));
-                }
-                Ok(values)
-            }
-        }
-    }
-
-    /// Reads raw partition-metadata values and scans one bounded raw page per
-    /// `(range, cursor)` leg in a single pipelined backend round trip.
+    /// order and scans one bounded raw page per `(range, cursor)` leg in a
+    /// single pipelined backend round trip, without allocating `LogicalKey` or
+    /// `PersistentValue` wrappers. Keys are packed into one contiguous slab; an
+    /// empty request issues no backend call.
     pub(crate) async fn batch_get_and_scan_raw(
         &mut self,
         meta_keys: &[keys::PartitionMetaKey],
@@ -978,6 +947,9 @@ impl<T: ReadOps> ReadLogicalTxn<'_, T> {
             Some(manifest) => manifest,
             None => return Err(Error::invalid_argument()),
         };
+        if meta_keys.is_empty() && legs.is_empty() {
+            return Ok((Vec::new(), Vec::new()));
+        }
         let encoded_keys = if meta_keys.is_empty() {
             Vec::new()
         } else {

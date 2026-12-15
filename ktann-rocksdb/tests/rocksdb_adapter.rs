@@ -6,13 +6,14 @@
 //! distinct Backend Namespace, and every test writes a bounded number of small
 //! keys and values.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
 use ktann::api::{ErrorKind, IndexConfig, LogicalIndexId, Metric};
 use ktann::storage::WriteLogicalTxn;
-use ktann::storage::backend::{Backend, Mutation, ReadOps, ScanLimits, WriteTxn};
+use ktann::storage::backend::{Backend, Mutation, ReadOps, ScanLimits, WriteTxn, fold_adds};
 use ktann::storage::keys::{self, KeyRange};
 use ktann::storage::values::{IndexLifecycle, IndexManifest};
 use ktann_rocksdb::{BackendNamespace, RocksDbBackend, RocksDbConfig};
@@ -966,6 +967,59 @@ async fn batch_scan_matches_single_scan_oracle_across_edge_cases() {
         .put(key(b"p5/mid"), key(b"staged-mid"))
         .await
         .expect("stage mid key");
+
+    // `scan` and `batch_scan` share one merge engine, so also check the merged
+    // stream against a model (committed rows with the staged mutations
+    // applied), paginated under every limit.
+    let everything = range(b"p0/", b"p6/");
+    let mut model_read = backend.begin_read().await.expect("begin model read");
+    let committed = model_read
+        .scan(
+            &everything,
+            ScanLimits {
+                item_limit: 1_000,
+                byte_limit: 1 << 20,
+            },
+        )
+        .await
+        .expect("committed rows");
+    assert!(committed.is_terminal());
+    drop(model_read);
+    let mut model: BTreeMap<Bytes, Bytes> = committed
+        .items()
+        .iter()
+        .map(|item| (item.key().clone(), item.value().clone()))
+        .collect();
+    model.insert(key(b"p0/2"), key(b"overwritten"));
+    model.remove(&key(b"p0/3"));
+    model.retain(|k, _| !(b"p1/1".as_slice()..b"p1/4".as_slice()).contains(&k.as_ref()));
+    model.insert(key(b"p1/2"), key(b"revived"));
+    let added = fold_adds(
+        model.get(&key(b"p2/1")).map(|value| value.as_ref()),
+        &[Bytes::copy_from_slice(&1_u64.to_le_bytes())],
+    );
+    model.insert(key(b"p2/1"), added);
+    model.insert(key(b"p3/1"), key(b"staged-gap"));
+    model.insert(key(b"p5/mid"), key(b"staged-mid"));
+    let model: Vec<(Bytes, Bytes)> = model.into_iter().collect();
+    for limits in limit_cases {
+        let mut cursor = everything.clone();
+        let mut merged = Vec::new();
+        loop {
+            let page = write.scan(&cursor, limits).await.expect("merged page");
+            merged.extend(
+                page.items()
+                    .iter()
+                    .map(|item| (item.key().clone(), item.value().clone())),
+            );
+            let Some(next_start) = page.next_start() else {
+                break;
+            };
+            cursor = KeyRange::new(next_start.to_vec(), everything.end().to_vec());
+        }
+        assert_eq!(merged, model, "merged write scan under limits {limits:?}");
+    }
+
     for limits in [limit_cases[0], limit_cases[2], limit_cases[4]] {
         let batched = write
             .batch_scan(&ranges, limits)

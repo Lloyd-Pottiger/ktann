@@ -184,9 +184,12 @@ cut into primitives, artifacts, and units.
        `(tree_id, partition_key)` order. Every shard outputs per-bucket final
        `(Record ID, Tree ID, Leaf Partition Key, record fingerprint)` locations
        in `ShardLocations`, where the record fingerprint is the `xxh3_64` of the
-       routed row's canonical little-endian vector bits, its canonical leaf
-       field bytes, a payload-presence byte, and its raw `OpaquePayload` bytes,
-       carried from Scatter because the coded vector is rotated.
+       source record's length-prefixed encoded `OpaquePayload` value (empty
+       without a payload) followed by its encoded `VectorRecord` value, carried
+       from Scatter because the coded vector is rotated. Leaf emission writes
+       each row's Scatter-encoded leaf field bytes into its `LeafEntry` value
+       without re-encoding them; rows read from `ScatterRows` artifacts or spill
+       scratch have those bytes validated as they are decoded.
      - `EmitShard` runs before Record IDs are known to be unique; duplicate IDs
        compare equal in tie-breaks and are rejected by `EmitRecords`.
    - *Wave 1 — `EmitTreeTop(h)`* (one unit per multi-shard heavy tree): reads
@@ -202,9 +205,10 @@ cut into primitives, artifacts, and units.
      duplicate across splits or Tree Keys with `RecordAlreadyExists` before
      sending any of the bucket's KVs. It then joins the sorted locations in
      lockstep against the bucket's `Record` stream (each record must match its
-     location's Record ID and record fingerprint, which covers its Tree Key,
-     vector, leaf fields, and payload, else `InvalidArgument` before its KVs are
-     sent; since the locations strictly ascend, so must the stream), bounding
+     location's Record ID and record fingerprint, which covers its vector,
+     fields (so its Tree Key and leaf fields), and payload, else
+     `InvalidArgument` before its KVs are sent; since the locations strictly
+     ascend, so must the stream), bounding
      buffered sub-batches by `memory_bytes / 2` (minimum `1` record, so a
      memory share smaller than one record still progresses), and emits
      `VectorRecord`, `RecordLocation`, and `OpaquePayload` in ascending
@@ -357,7 +361,7 @@ write the backend. Internally each receipt carries:
 | `records`, `leaf_entries`, `kvs` | Vector Records, Leaf Entries, and total serving KVs written |
 | `partitions` | Closed Partition Key spans `(TreeId, first, last)` written; `ROOT` is the span `[1, 1]` |
 | `tree_manifests` | `(TreeKey, TreeId, root)` of every `TreeManifest` + `TreeReverse` pair written |
-| `location_digest`, `entry_digest` | Multiset digests of `RecordLocation` and `LeafEntry` membership `(tree_id, pk, id, fields)`; each record's Tree Key, vector, leaf fields, and payload are bound to the routed row its Leaf Entry was coded from (a leaf holds rows of one Tree Key) by the per-location record fingerprint `EmitRecords` checks |
+| `location_digest`, `entry_digest` | Multiset digests of `RecordLocation` and `LeafEntry` membership `(tree_id, pk, id, fields)`; each record's vector, fields (so its Tree Key and leaf fields), and payload are bound to the routed row its Leaf Entry was coded from (a leaf holds rows of one Tree Key) by the per-location record fingerprint `EmitRecords` checks |
 | `partition_digest`, `child_digest` | Multiset digests of non-root partition centroids `(tree_id, pk, centroid)` and of Child Entries `(tree_id, child_pk, centroid)` |
 
 Digests are the shared 128-bit
@@ -434,7 +438,7 @@ emitting `loc` and `upper`), runs Wave 1a (`EmitTreeTop`), buckets Pass 3
 `source()` into `rec` (after `vec` is freed), runs Wave 1b (`EmitRecords`), and
 publishes its receipts. A restart repeats everything in a new epoch. A source
 that changes between passes fails in both modes: a different record count, or a
-Record ID (including one repeated only in Pass 3), Tree Key, vector, leaf field,
+Record ID (including one repeated only in Pass 3), Tree Key, vector, field,
 or payload that disagrees with Wave 0's `ShardLocations`, with `InvalidArgument`
 before or during Wave 1b and before the changed record is written; a Record ID
 repeated in Pass 2 fails as `RecordAlreadyExists`. Publication conservation
@@ -467,9 +471,16 @@ non-Tree-Key filter fields and `OpaquePayload`):
   writes unchecksummed scratch there under `ScratchQuota` (`scratch_bytes`),
   without temporary renames, `fsync`, or per-frame/per-file `xxh3_64` hashing
   because no other attempt reads it and `publish` verifies end-to-end
-  conservation. All-to-all shuffles (`vec`, `loc`, `rec`) flow through a 2-level
-  bounded-FD layout (`<= 64` direct per-partition files, `65..=4,096` one split
-  pass, strictly `<= 64` simultaneous open FDs across every phase); `rec` is
+  conservation. `rec` frames hold each record's serving bytes (`VectorRecord`
+  and `OpaquePayload` values, plus leaf field bytes when a Tree Key splits
+  them from the record's fields), which `EmitRecords` validates in place and
+  writes without re-encoding. Malformed frames fail as `Corruption`; a changed
+  record or payload fails the record fingerprint (`InvalidArgument`), and a
+  changed leaf-field copy, which feeds only the location digest, fails
+  `publish` conservation (`Corruption`). All-to-all shuffles (`vec`,
+  `loc`, `rec`) flow through a 2-level bounded-FD layout (`<= 64` direct
+  per-partition files, `65..=4,096` one split pass, strictly `<= 64`
+  simultaneous open FDs across every phase); `rec` is
   indexed by Record ID and streamed in sorted sub-batches bounded by
   `memory_bytes / 2`; compact `upper-*` files unlink when `EmitTreeTop` consumes
   them; and `ScratchDir` removes the directory when the attempt ends, including
@@ -535,7 +546,8 @@ widen that spread.
   `ScratchQuota` enforcement and release).
 - `src/storage/values/source.rs` `record_fingerprint_matches_serving_parts`:
   Scatter and `EmitRecords` (direct and spill-frame) fingerprints agree and
-  change with the Tree Key, vector, leaf fields, or payload presence or bytes.
+  change with the vector, a Tree Key or leaf field, or payload presence or
+  bytes, and malformed spill frames fail as `Corruption`.
 - `tests/bulk_build/distributed.rs` with the reference external engine in
   `tests/support/bulk_driver.rs` (concurrent workers with separate Runtimes
   over one backend exchanging only artifact, grant, and receipt bytes over

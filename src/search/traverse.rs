@@ -31,8 +31,8 @@ use crate::storage::{
 
 use super::CoopBudget;
 use super::cache::{
-    BODY_PREFETCH_BATCH, BODY_PREFETCH_MAX_BYTES, BODY_SCAN_LIMITS, BodyEntries, BodyRequest,
-    BodyScan, BodyWave, CacheKey, CachedBody, PartitionCache, PartitionKind, leg_scan_limits,
+    BODY_PREFETCH_BATCH, BODY_PREFETCH_MAX_BYTES, BODY_SCAN_LIMITS, BodyEntries, BodyKind,
+    BodyRequest, BodyScan, BodyWave, CacheKey, CachedBody, PartitionCache, leg_scan_limits,
     max_round_legs,
 };
 #[cfg(test)]
@@ -138,23 +138,22 @@ async fn fetch_metadata_wave<T: ReadOps>(
         }
     }
 
-    let (raw_values, prefetched_pages) = if spec_ranges.is_empty() {
-        (txn.batch_get_raw(&primary_keys).await?, Vec::new())
-    } else {
-        let legs: Vec<(&LogicalRange, Option<&LogicalScanCursor>)> =
-            spec_ranges.iter().map(|(_, range)| (range, None)).collect();
-        // The speculative legs share one round under the wave cap, whatever their
-        // bodies' size.
-        let limits = leg_scan_limits(BODY_SCAN_LIMITS, context.prefetch_byte_cap(), legs.len());
-        let (values, pages) = txn
-            .batch_get_and_scan_raw(&primary_keys, &legs, limits)
-            .await?;
-        let mut by_slot: Vec<Option<RawScanPage>> = (0..entries.len()).map(|_| None).collect();
+    let legs: Vec<(&LogicalRange, Option<&LogicalScanCursor>)> =
+        spec_ranges.iter().map(|(_, range)| (range, None)).collect();
+    // The speculative legs share one round under the wave cap, whatever their
+    // bodies' size.
+    let limits = leg_scan_limits(BODY_SCAN_LIMITS, context.prefetch_byte_cap(), legs.len());
+    let (raw_values, pages) = txn
+        .batch_get_and_scan_raw(&primary_keys, &legs, limits)
+        .await?;
+    // Only a wave with speculative legs carries per-slot pages.
+    let mut prefetched_pages: Vec<Option<RawScanPage>> = Vec::new();
+    if !pages.is_empty() {
+        prefetched_pages.resize_with(entries.len(), || None);
         for (&(slot, _), page) in spec_ranges.iter().zip(pages) {
-            by_slot[slot] = Some(page);
+            prefetched_pages[slot] = Some(page);
         }
-        (values, by_slot)
-    };
+    }
 
     let mut raw_values = raw_values.into_iter();
     let mut headers = Vec::with_capacity(entries.len());
@@ -600,7 +599,7 @@ impl Traversal<'_> {
                         index,
                         context.request.trees[visit.entry.tree as usize],
                         visit.entry.partition,
-                        PartitionKind::from_level(visit.header.level()),
+                        BodyKind::from_level(visit.header.level()),
                     ),
                     visit.header.cache_epoch(),
                 )

@@ -12,15 +12,14 @@ use crate::api::{
 use crate::storage::keys::TreeKey;
 
 use super::data::{
-    decode_fields, encode_fields, encode_typed_value, encode_vector, validate_fields,
-    validate_vector, visit_typed_value_bytes,
+    encode_fields, encode_typed_value, encode_vector, validate_fields, validate_vector,
+    visit_typed_value_bytes,
 };
 use super::record::{
-    OPAQUE_PAYLOAD_HEADER_LEN, OpaquePayload, decode_record_id, encode_opaque_payload,
-    encode_opaque_payload_bytes, encode_record_id,
+    OPAQUE_PAYLOAD_HEADER_LEN, decode_record_id, encode_opaque_payload_bytes, encode_record_id,
 };
 use super::wire::{Decoder, Encoder};
-use super::{IndexManifest, TAG_VECTOR_RECORD, ValueKind, corrupt};
+use super::{IndexManifest, TAG_OPAQUE_PAYLOAD, TAG_VECTOR_RECORD, ValueKind, corrupt};
 
 /// Projects the canonical `TreeKey` from positional `fields` using checked indexing.
 pub(crate) fn project_tree_key(manifest: &IndexManifest, fields: &[Value]) -> Result<TreeKey> {
@@ -65,26 +64,151 @@ pub(crate) fn estimated_record_bytes(config: &IndexConfig, record: &Record) -> R
         .saturating_add(pay_len))
 }
 
-// Spill source frame layout:
-// `[sized16<u8 record_id>][TAG_VECTOR_RECORD][vector][fields][has_payload][optional payload]`
-// Placing `record_id` ahead of `[TAG_VECTOR_RECORD][vector][fields]` allows both
-// `peek_record_id` during sorted spill indexing and zero-copy `split_serving_bytes`
-// slicing of the serving `LogicalKey::Record` value body directly from the spill buffer.
-pub(crate) fn encode(config: &IndexConfig, record: &mut Record) -> Result<Vec<u8>> {
-    record.validate(config.dimension(), config.fields())?;
-    let mut encoder = Encoder::raw();
-    encode_record_id(&mut encoder, record.id())?;
-    encoder.u8(TAG_VECTOR_RECORD);
-    encode_vector(&mut encoder, config.dimension(), record.vector())?;
-    encode_fields(&mut encoder, config.fields(), record.fields())?;
-    encoder.bool(record.payload().is_some());
-    if let Some(payload) = record.payload() {
-        encoder.sized_bytes(payload, MAX_PAYLOAD_BYTES)?;
+/// A validated record's canonical serving bytes, as `EmitRecords` writes them.
+pub(crate) struct ServingParts {
+    /// Canonical leaf field bytes (the `LeafEntry` fields slice: [`encode_leaf_row_fields`]
+    /// without its tag, empty without non-Tree-Key fields) for the membership digest.
+    pub leaf_fields: Bytes,
+    /// Encoded `VectorRecord` value.
+    pub record: Bytes,
+    /// Encoded `OpaquePayload` value, present iff the record has a payload.
+    pub payload: Option<Bytes>,
+}
+
+impl ServingParts {
+    /// [`record_fingerprint`] of the record these parts encode, computed from the bytes
+    /// `EmitRecords` writes.
+    pub(crate) fn fingerprint(&self) -> u64 {
+        let mut hasher = Xxh3::new();
+        let payload = self.payload.as_deref().unwrap_or_default();
+        hasher.update(&(payload.len() as u64).to_le_bytes());
+        hasher.update(payload);
+        hasher.update(&self.record);
+        hasher.digest()
     }
+}
+
+/// Validates one `Record` and encodes its [`ServingParts`].
+pub(crate) fn encode_serving_parts(
+    manifest: &IndexManifest,
+    record: &mut Record,
+) -> Result<ServingParts> {
+    let config = manifest.config();
+    record.validate(config.dimension(), config.fields())?;
+
+    let mut rec_enc = Encoder::raw();
+    rec_enc.u8(TAG_VECTOR_RECORD);
+    encode_vector(&mut rec_enc, config.dimension(), record.vector())?;
+    let fields_start = rec_enc.len();
+    encode_fields(&mut rec_enc, config.fields(), record.fields())?;
+    let rec_vec = rec_enc.finish()?;
+
+    // Match `LeafEntry::encoded_fields_slice`: canonical non-Tree-Key typed values
+    // without a count prefix (0 bytes on pure-vector / Tree-Key-only indexes).
+    let leaf_fields = if manifest.leaf_field_schemas().is_empty() {
+        Bytes::new()
+    } else if config.tree_key_fields().is_empty() {
+        Bytes::copy_from_slice(&rec_vec[fields_start..])
+    } else {
+        Bytes::from(encode_leaf_row_fields(manifest, record.fields())?).slice(1..)
+    };
+
+    let payload = if let Some(raw_payload) = record.payload() {
+        let mut enc = Encoder::new(ValueKind::OpaquePayload);
+        encode_opaque_payload_bytes(&mut enc, raw_payload)?;
+        Some(Bytes::from(enc.finish()?))
+    } else {
+        None
+    };
+
+    Ok(ServingParts {
+        leaf_fields,
+        record: Bytes::from(rec_vec),
+        payload,
+    })
+}
+
+// Spill `rec` frame layout:
+// `[sized16<u8 record_id>][VectorRecord value][leaf fields][OpaquePayload value]`.
+// The leaf fields appear only when they are not already the `VectorRecord` value's field
+// suffix (Tree-Key schemas with non-Tree-Key fields), and the payload value only when present.
+// Every section after the Record ID is self-delimiting under the index schema, so
+// `decode_spill_frame` validates and slices it in place, and the leading `record_id` serves
+// `peek_record_id` during sorted spill indexing.
+
+/// Whether a spill frame stores leaf fields separately from its `VectorRecord` value.
+fn spill_stores_leaf_fields(manifest: &IndexManifest) -> bool {
+    !manifest.leaf_field_schemas().is_empty() && !manifest.config().tree_key_fields().is_empty()
+}
+
+/// Encodes one record's spill frame from its Record ID and [`encode_serving_parts`] output.
+pub(crate) fn encode_spill_frame(
+    manifest: &IndexManifest,
+    id: &[u8],
+    parts: &ServingParts,
+) -> Result<Vec<u8>> {
+    let leaf_fields: &[u8] = if spill_stores_leaf_fields(manifest) {
+        &parts.leaf_fields
+    } else {
+        &[]
+    };
+    let payload = parts.payload.as_deref().unwrap_or_default();
+    let mut encoder = Encoder::raw();
+    encoder.reserve(2 + id.len() + parts.record.len() + leaf_fields.len() + payload.len());
+    encode_record_id(&mut encoder, id)?;
+    encoder.bytes(&parts.record);
+    encoder.bytes(leaf_fields);
+    encoder.bytes(payload);
     encoder.finish()
 }
 
-/// Reads only the leading `[u16 len][record_id]` prefix from a canonical spill frame.
+/// Validates one spill frame in place and slices out its Record ID and [`ServingParts`]
+/// without copying. Malformed bytes fail as `Corruption`; a well-formed frame whose
+/// content differs from the routed record fails the caller's fingerprint check instead.
+pub(crate) fn decode_spill_frame(
+    manifest: &IndexManifest,
+    frame: Bytes,
+) -> Result<(Bytes, ServingParts)> {
+    let config = manifest.config();
+    let mut decoder = Decoder::raw(frame.clone())?;
+    let id = decode_record_id(&mut decoder)?;
+    validate_id(&id).map_err(|_| corrupt())?;
+    let record_start = decoder.position();
+    if decoder.u8()? != TAG_VECTOR_RECORD {
+        return Err(corrupt());
+    }
+    validate_vector(&mut decoder, config.dimension())?;
+    let fields_start = decoder.position();
+    validate_fields(&mut decoder, config.fields())?;
+    let record_end = decoder.position();
+    let leaf_fields = if spill_stores_leaf_fields(manifest) {
+        validate_fields(&mut decoder, manifest.leaf_field_schemas())?;
+        frame.slice(record_end..decoder.position())
+    } else if manifest.leaf_field_schemas().is_empty() {
+        Bytes::new()
+    } else {
+        frame.slice(fields_start..record_end)
+    };
+    let payload_start = decoder.position();
+    let payload = if payload_start == frame.len() {
+        None
+    } else {
+        if decoder.u8()? != TAG_OPAQUE_PAYLOAD {
+            return Err(corrupt());
+        }
+        decoder.sized_slice(MAX_PAYLOAD_BYTES)?;
+        Some(frame.slice(payload_start..decoder.position()))
+    };
+    decoder.finish()?;
+    let parts = ServingParts {
+        leaf_fields,
+        record: frame.slice(record_start..record_end),
+        payload,
+    };
+    Ok((id, parts))
+}
+
+/// Reads only the leading `[u16 len][record_id]` prefix from a spill frame.
 pub(crate) fn peek_record_id(reader: &mut impl Read) -> Result<Bytes> {
     let mut len_buf = [0_u8; 2];
     reader
@@ -103,75 +227,41 @@ pub(crate) fn peek_record_id(reader: &mut impl Read) -> Result<Bytes> {
     Ok(id)
 }
 
-/// Validates one `Record` and encodes its canonical serving components directly
-/// (`(TreeKey, leaf_fields_bytes, VectorRecord value, optional OpaquePayload value)`)
-/// without an intermediate spill frame.
-pub(crate) fn encode_serving_parts(
-    manifest: &IndexManifest,
-    record: &mut Record,
-) -> Result<(TreeKey, Bytes, Bytes, Option<Bytes>)> {
-    let config = manifest.config();
-    record.validate(config.dimension(), config.fields())?;
-    let tree_key = project_tree_key(manifest, record.fields())?;
-
-    let mut rec_enc = Encoder::raw();
-    rec_enc.u8(TAG_VECTOR_RECORD);
-    encode_vector(&mut rec_enc, config.dimension(), record.vector())?;
-    let fields_start = rec_enc.len();
-    encode_fields(&mut rec_enc, config.fields(), record.fields())?;
-    let rec_vec = rec_enc.finish()?;
-
-    // Match `LeafEntry::encoded_fields_slice`: canonical non-Tree-Key typed values
-    // without a count prefix (0 bytes on pure-vector / Tree-Key-only indexes).
-    let fields_bytes = if manifest.leaf_field_schemas().is_empty() {
-        Bytes::new()
-    } else if config.tree_key_fields().is_empty() {
-        Bytes::copy_from_slice(&rec_vec[fields_start..])
-    } else {
-        let encoded = encode_leaf_row_fields(manifest, record.fields())?;
-        Bytes::copy_from_slice(&encoded[1..])
-    };
-    let record_bytes = Bytes::from(rec_vec);
-
-    let payload_bytes = if let Some(raw_payload) = record.payload() {
-        let mut enc = Encoder::new(ValueKind::OpaquePayload);
-        encode_opaque_payload_bytes(&mut enc, raw_payload)?;
-        Some(Bytes::from(enc.finish()?))
-    } else {
-        None
-    };
-
-    Ok((tree_key, fields_bytes, record_bytes, payload_bytes))
-}
-
 /// Fingerprints the source record a Bulk Build Leaf Entry is coded from: `xxh3_64` over
-/// a validated (finite) record's canonical `TreeKey` bytes preceded by their length (as a
-/// little-endian `u64`), its canonical persistent vector bits (little-endian `f32`, `-0.0`
-/// stored as `+0.0`), its canonical leaf field bytes (the `LeafEntry` fields slice:
-/// [`encode_leaf_row_fields`] without its tag, empty without non-Tree-Key fields), one
-/// `has_payload` byte, and the raw Opaque Payload bytes when present. The length prefix
-/// delimits the Tree Key, the index dimension fixes the vector length, and the leaf field
-/// encoding is self-delimiting under the schema, so the concatenation is unambiguous.
-/// Equals [`serving_record_fingerprint`] of the same record's serving parts.
+/// the length (little-endian `u64`) and bytes of the record's encoded `OpaquePayload` value
+/// (empty without a payload; a present one is never empty), then its encoded `VectorRecord`
+/// value. The length prefix delimits the payload, so the concatenation is unambiguous.
+/// Scatter computes it from the validated `record` without encoding it; `EmitRecords`
+/// computes the same value from the bytes it writes ([`ServingParts::fingerprint`]).
 ///
 /// Scatter carries it in each routed row to Wave 0's `ShardLocations`, and `EmitRecords`
-/// compares it per record, so a Tree Key, vector, leaf field, or payload that changed
-/// between the pass coding the Leaf Entry and the pass writing the `VectorRecord` fails as
-/// `InvalidArgument` before that record's KVs are sent. A row's leaf is built from rows of
-/// its Tree Key only, so a matching fingerprint also binds the record to its leaf's tree.
-/// Covering the payload makes every attempt that writes a record write the same
+/// compares it per record, so a vector, field, or payload that changed between the pass
+/// coding the Leaf Entry and the pass writing the `VectorRecord` fails as `InvalidArgument`
+/// before that record's KVs are sent. The Tree Key and leaf fields are projections of the
+/// fields, and a row's leaf is built from rows of its Tree Key only, so a matching
+/// fingerprint also binds the record to its leaf's tree and Leaf Entry fields. Because it
+/// covers every written record byte, a spilled record that changed on scratch also fails;
+/// a spilled leaf-field copy feeds only the location digest, which `publish`
+/// conservation checks. Covering the payload makes every attempt that writes a record write the same
 /// `OpaquePayload` presence and bytes, which `EmitRecords`' blind puts (it never deletes)
 /// rely on.
-pub(crate) fn record_fingerprint(
-    tree_key: &TreeKey,
-    vector: &[f32],
-    leaf_fields: &[u8],
-    payload: Option<&[u8]>,
-) -> u64 {
+pub(crate) fn record_fingerprint(config: &IndexConfig, record: &Record) -> Result<u64> {
     let mut hasher = Xxh3::new();
-    hash_tree_key(&mut hasher, tree_key);
+    match record.payload() {
+        Some(payload) => {
+            let len = u32::try_from(payload.len()).map_err(|_| Error::invalid_argument())?;
+            let value_len = u64::from(len) + OPAQUE_PAYLOAD_HEADER_LEN as u64;
+            hasher.update(&value_len.to_le_bytes());
+            hasher.update(&[TAG_OPAQUE_PAYLOAD]);
+            hasher.update(&len.to_be_bytes());
+            hasher.update(payload);
+        }
+        None => hasher.update(&0_u64.to_le_bytes()),
+    }
+    hasher.update(&[TAG_VECTOR_RECORD]);
+    // Canonical persistent vector bits: little-endian `f32`, `-0.0` stored as `+0.0`.
     let mut buf = [0_u8; 256];
-    for chunk in vector.chunks(buf.len() / 4) {
+    for chunk in record.vector().chunks(buf.len() / 4) {
         for (dst, &component) in buf.as_chunks_mut::<4>().0.iter_mut().zip(chunk) {
             let bits = if component == 0.0 {
                 0
@@ -182,108 +272,12 @@ pub(crate) fn record_fingerprint(
         }
         hasher.update(&buf[..chunk.len() * 4]);
     }
-    hasher.update(leaf_fields);
-    hash_payload(&mut hasher, payload);
-    hasher.digest()
-}
-
-/// Appends the length-prefixed Tree Key bytes of [`record_fingerprint`].
-fn hash_tree_key(hasher: &mut Xxh3, tree_key: &TreeKey) {
-    let bytes = tree_key.as_bytes();
-    hasher.update(&(bytes.len() as u64).to_le_bytes());
-    hasher.update(bytes);
-}
-
-/// Appends the `has_payload` byte and the raw payload bytes of [`record_fingerprint`].
-fn hash_payload(hasher: &mut Xxh3, payload: Option<&[u8]>) {
-    hasher.update(&[u8::from(payload.is_some())]);
-    if let Some(payload) = payload {
-        hasher.update(payload);
+    for (schema, value) in config.fields().iter().zip(record.fields()) {
+        visit_typed_value_bytes(schema.data_type(), schema.is_nullable(), value, |bytes| {
+            hasher.update(bytes);
+        })?;
     }
-}
-
-/// [`record_fingerprint`] of a record from its serving parts: its `tree_key`, the encoded
-/// `VectorRecord` value `record_bytes`, leaf `fields_bytes`, and encoded `OpaquePayload`
-/// value `payload_value` of [`encode_serving_parts`] or [`split_serving_bytes`].
-pub(crate) fn serving_record_fingerprint(
-    dimension: usize,
-    tree_key: &TreeKey,
-    record_bytes: &[u8],
-    fields_bytes: &[u8],
-    payload_value: Option<&[u8]>,
-) -> Result<u64> {
-    let end = dimension
-        .checked_mul(4)
-        .and_then(|len| len.checked_add(1))
-        .ok_or_else(corrupt)?;
-    let payload = payload_value
-        .map(|value| value.get(OPAQUE_PAYLOAD_HEADER_LEN..).ok_or_else(corrupt))
-        .transpose()?;
-    let mut hasher = Xxh3::new();
-    hash_tree_key(&mut hasher, tree_key);
-    hasher.update(record_bytes.get(1..end).ok_or_else(corrupt)?);
-    hasher.update(fields_bytes);
-    hash_payload(&mut hasher, payload);
     Ok(hasher.digest())
-}
-
-/// Validates a canonical source spill frame in place, extracts its canonical `TreeKey` and
-/// field-projection bytes, and slices out the persistent `VectorRecord` wire body (plus optional
-/// encoded `OpaquePayload`) without pinning large payload tails.
-pub(crate) fn split_serving_bytes(
-    manifest: &IndexManifest,
-    bytes: Bytes,
-) -> Result<(Bytes, TreeKey, Bytes, Bytes, Option<Bytes>)> {
-    let config = manifest.config();
-    let mut decoder = Decoder::raw(bytes.clone())?;
-    let id_view = decode_record_id(&mut decoder)?;
-    validate_id(&id_view).map_err(|_| corrupt())?;
-    let id = Bytes::copy_from_slice(&id_view);
-    let vec_record_start = decoder.position();
-    if decoder.u8()? != TAG_VECTOR_RECORD {
-        return Err(corrupt());
-    }
-    validate_vector(&mut decoder, config.dimension())?;
-    let fields_start = decoder.position();
-    let (tree_key, decoded_fields) = if config.tree_key_fields().is_empty() {
-        validate_fields(&mut decoder, config.fields())?;
-        (TreeKey::encode(&[], &[]).map_err(|_| corrupt())?, None)
-    } else {
-        let fields = decode_fields(&mut decoder, config.fields())?;
-        let tk = project_tree_key(manifest, &fields).map_err(|_| corrupt())?;
-        (tk, Some(fields))
-    };
-    let vec_record_end = decoder.position();
-    let fields_bytes = if manifest.leaf_field_schemas().is_empty() {
-        Bytes::new()
-    } else if let Some(fields) = decoded_fields {
-        let leaf_fields = manifest
-            .project_leaf_fields(&fields)
-            .map_err(|_| corrupt())?;
-        let mut enc = Encoder::new(ValueKind::LeafEntry);
-        encode_fields(&mut enc, manifest.leaf_field_schemas(), &leaf_fields)
-            .map_err(|_| corrupt())?;
-        let encoded = enc.finish().map_err(|_| corrupt())?;
-        Bytes::copy_from_slice(&encoded[1..])
-    } else {
-        Bytes::copy_from_slice(&bytes[fields_start..vec_record_end])
-    };
-    let record_bytes = if bytes.len().saturating_sub(vec_record_end) > 64 {
-        Bytes::copy_from_slice(&bytes[vec_record_start..vec_record_end])
-    } else {
-        bytes.slice(vec_record_start..vec_record_end)
-    };
-    let payload_bytes = if decoder.bool()? {
-        let raw_payload = decoder.sized_bytes(MAX_PAYLOAD_BYTES)?;
-        let payload = OpaquePayload::new(raw_payload).map_err(|_| corrupt())?;
-        let mut enc = Encoder::new(ValueKind::OpaquePayload);
-        encode_opaque_payload(&mut enc, &payload)?;
-        Some(Bytes::from(enc.finish()?))
-    } else {
-        None
-    };
-    decoder.finish()?;
-    Ok((id, tree_key, fields_bytes, record_bytes, payload_bytes))
 }
 
 /// Encodes a record's non-Tree-Key fields for Bulk Build scratch rows.
@@ -335,27 +329,37 @@ pub(crate) fn encoded_leaf_row_fields_len(
     Ok(len)
 }
 
-/// Decodes the typed leaf fields written by [`encode_leaf_row_fields`].
-pub(crate) fn decode_leaf_row_fields(
-    manifest: &IndexManifest,
-    bytes: Bytes,
-) -> Result<Box<[Value]>> {
+/// Validates untrusted scratch bytes as [`encode_leaf_row_fields`] output, failing closed
+/// with `Corruption`, so leaf emission can copy them into `LeafEntry` values undecoded.
+pub(crate) fn validate_leaf_row_fields(manifest: &IndexManifest, bytes: &[u8]) -> Result<()> {
     let mut decoder = Decoder::framed(ValueKind::LeafEntry, bytes)?;
-    let fields = decode_fields(&mut decoder, manifest.leaf_field_schemas())?;
-    decoder.finish()?;
-    Ok(fields)
+    validate_fields(&mut decoder, manifest.leaf_field_schemas())?;
+    decoder.finish()
+}
+
+/// Builds a canonical `LeafEntry` value from a routed row's validated
+/// [`encode_leaf_row_fields`] bytes (empty without non-Tree-Key fields), which already are
+/// the value's `[tag][fields]` prefix, and its RaBitQ code bytes.
+pub(crate) fn leaf_entry_value(row_fields: &[u8], rabitq: &[u8]) -> Result<Bytes> {
+    let fields = row_fields.get(1..).unwrap_or_default();
+    let mut encoder = Encoder::new(ValueKind::LeafEntry);
+    encoder.reserve(fields.len() + rabitq.len());
+    encoder.bytes(fields);
+    encoder.bytes(rabitq);
+    Ok(Bytes::from(encoder.finish()?))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::{DataType, FieldId, FieldSchema, IndexConfig, Metric};
+    use crate::api::{DataType, FieldId, FieldSchema, Metric};
     use crate::storage::test_support::test_manifest;
 
-    /// The Scatter-side record fingerprint equals the record-pass fingerprint of the
-    /// same record's serving parts, from both the direct and the spill-frame path (with and
-    /// without a Tree Key, including `-0.0` canonicalization), and differs once the Tree
-    /// Key, a vector component, a leaf field, or payload presence or bytes change.
+    /// The Scatter-side record fingerprint equals the fingerprint of the same record's
+    /// serving parts, directly and after a spill-frame round trip (with and without a Tree
+    /// Key and leaf fields, including `-0.0` canonicalization), and differs once a vector
+    /// component, a Tree Key or leaf field, or payload presence or bytes change. The serving
+    /// leaf fields equal the routed row's, and malformed spill frames fail as `Corruption`.
     #[test]
     fn record_fingerprint_matches_serving_parts() {
         let dim = 130;
@@ -371,80 +375,84 @@ mod tests {
             .clone()
             .with_tree_key_fields(vec![FieldId(0)])
             .unwrap();
-        for config in [plain, keyed] {
+        let vector_only = IndexConfig::new(dim, Metric::L2).unwrap();
+        for config in [plain, keyed, vector_only] {
             let manifest = test_manifest(1, config.clone(), [0; 32]);
+            let field_values = |k: i64, tag: &str| {
+                if config.fields().is_empty() {
+                    Vec::new()
+                } else {
+                    vec![Value::I64(k), Value::string(tag).unwrap()]
+                }
+            };
+            let record = |vector: &[f32], values: Vec<Value>, payload: Option<&[u8]>| {
+                let record =
+                    Record::new(Bytes::from_static(b"id"), vector.to_vec(), values).unwrap();
+                match payload {
+                    Some(payload) => record
+                        .with_payload(Bytes::copy_from_slice(payload))
+                        .unwrap(),
+                    None => record,
+                }
+            };
             for payload in [None, Some(&b""[..]), Some(&b"payload"[..])] {
                 let mut vector: Vec<f32> = (0..dim).map(|i| i as f32 * 0.25 - 3.0).collect();
                 vector[7] = -0.0;
-                let values = vec![Value::I64(4), Value::string("a").unwrap()];
-                let scatter_fp = |vector: &[f32], values: &[Value], payload: Option<&[u8]>| {
-                    let tree_key = project_tree_key(&manifest, values).unwrap();
-                    let packed = encode_leaf_row_fields(&manifest, values).unwrap();
-                    record_fingerprint(&tree_key, vector, &packed[1..], payload)
+                let values = field_values(4, "a");
+                let scatter_fp = |vector: &[f32], values: Vec<Value>, payload: Option<&[u8]>| {
+                    record_fingerprint(&config, &record(vector, values, payload)).unwrap()
                 };
-                let mut record =
-                    Record::new(Bytes::from_static(b"id"), vector.clone(), values.clone()).unwrap();
-                if let Some(payload) = payload {
-                    record = record
-                        .with_payload(Bytes::copy_from_slice(payload))
+                let parts =
+                    encode_serving_parts(&manifest, &mut record(&vector, values.clone(), payload))
                         .unwrap();
+                let fingerprint = parts.fingerprint();
+                assert_eq!(scatter_fp(&vector, values.clone(), payload), fingerprint);
+                if !manifest.leaf_field_schemas().is_empty() {
+                    let packed = encode_leaf_row_fields(&manifest, &values).unwrap();
+                    assert_eq!(parts.leaf_fields, packed[1..]);
                 }
-                let frame = Bytes::from(encode(&config, &mut record.clone()).unwrap());
-                let (_, spill_tree_key, spill_fields, spill_record, spill_payload) =
-                    split_serving_bytes(&manifest, frame).unwrap();
-                let (tree_key, fields_bytes, record_bytes, payload_bytes) =
-                    encode_serving_parts(&manifest, &mut record).unwrap();
-                let fingerprint = serving_record_fingerprint(
-                    dim,
-                    &tree_key,
-                    &record_bytes,
-                    &fields_bytes,
-                    payload_bytes.as_deref(),
-                )
-                .unwrap();
-                let spill_fingerprint = serving_record_fingerprint(
-                    dim,
-                    &spill_tree_key,
-                    &spill_record,
-                    &spill_fields,
-                    spill_payload.as_deref(),
-                )
-                .unwrap();
-                assert_eq!(spill_fingerprint, fingerprint);
-                assert_eq!(scatter_fp(&vector, &values, payload), fingerprint);
+
+                let frame = encode_spill_frame(&manifest, b"id", &parts).unwrap();
+                let (id, spilled) =
+                    decode_spill_frame(&manifest, Bytes::from(frame.clone())).unwrap();
+                assert_eq!(id, &b"id"[..]);
+                assert_eq!(spilled.leaf_fields, parts.leaf_fields);
+                assert_eq!(spilled.record, parts.record);
+                assert_eq!(spilled.payload, parts.payload);
+                assert_eq!(spilled.fingerprint(), fingerprint);
+                // `[u16 id length][id][VectorRecord tag]` precede the first vector component.
+                let vector_start = 2 + b"id".len() + 1;
+                let mut nan_vector = frame.clone();
+                nan_vector[vector_start..vector_start + 4].copy_from_slice(&f32::NAN.to_le_bytes());
+                for bad in [
+                    frame[..frame.len() - 1].to_vec(),
+                    [&frame[..], &[0xff_u8][..]].concat(),
+                    nan_vector,
+                ] {
+                    assert_eq!(
+                        decode_spill_frame(&manifest, Bytes::from(bad))
+                            .err()
+                            .unwrap()
+                            .kind(),
+                        ErrorKind::Corruption
+                    );
+                }
+
                 vector[7] = 0.0;
-                assert_eq!(scatter_fp(&vector, &values, payload), fingerprint);
+                assert_eq!(scatter_fp(&vector, values.clone(), payload), fingerprint);
                 for other in [None, Some(&b""[..]), Some(&b"payloae"[..])] {
                     if other != payload {
-                        assert_ne!(scatter_fp(&vector, &values, other), fingerprint);
+                        assert_ne!(scatter_fp(&vector, values.clone(), other), fingerprint);
                     }
                 }
-                let changed_field = [Value::I64(4), Value::string("b").unwrap()];
-                assert_ne!(scatter_fp(&vector, &changed_field, payload), fingerprint);
-                let other_tree_key = TreeKey::encode(&[DataType::I64], &[Value::I64(5)]).unwrap();
-                let packed = encode_leaf_row_fields(&manifest, &values).unwrap();
-                assert_ne!(
-                    record_fingerprint(&other_tree_key, &vector, &packed[1..], payload),
-                    fingerprint
-                );
+                if !config.fields().is_empty() {
+                    for changed in [field_values(4, "b"), field_values(5, "a")] {
+                        assert_ne!(scatter_fp(&vector, changed, payload), fingerprint);
+                    }
+                }
                 vector[dim - 1] += 1.0;
-                assert_ne!(scatter_fp(&vector, &values, payload), fingerprint);
+                assert_ne!(scatter_fp(&vector, values, payload), fingerprint);
             }
-        }
-        let empty_tree_key = TreeKey::encode(&[], &[]).unwrap();
-        let short_record = [0_u8; 8];
-        let full_record = vec![0_u8; 1 + dim * 4];
-        let short_payload = [0_u8; OPAQUE_PAYLOAD_HEADER_LEN - 1];
-        for (record_bytes, payload) in [
-            (&short_record[..], None),
-            (&full_record[..], Some(&short_payload[..])),
-        ] {
-            assert_eq!(
-                serving_record_fingerprint(dim, &empty_tree_key, record_bytes, &[], payload)
-                    .unwrap_err()
-                    .kind(),
-                ErrorKind::Corruption
-            );
         }
     }
 }

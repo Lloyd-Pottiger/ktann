@@ -759,7 +759,7 @@ mod tests {
 
     use super::*;
     use crate::api::{IndexConfig, Metric};
-    use crate::search::cache::{CacheKey, CachedBody, InternalBody, PartitionKind};
+    use crate::search::cache::{BodyKind, CacheKey, CachedBody, InternalBody};
     use crate::storage::keys;
     use crate::storage::test_support::{MockReadTxn, id, pk};
     use crate::storage::values::{
@@ -1255,7 +1255,7 @@ mod tests {
         .unwrap();
         let cache = PartitionCache::new(1 << 20);
         cache.install(
-            CacheKey::new(index, tree, pk(1), PartitionKind::Internal),
+            CacheKey::new(index, tree, pk(1), BodyKind::Internal),
             std::sync::Arc::new(CachedBody::from_internal_body(7, 2, body)),
         );
 
@@ -1336,7 +1336,7 @@ mod tests {
         .unwrap();
         let cache = PartitionCache::new(4 * 1024 * 1024);
         cache.install(
-            CacheKey::new(index, tree, pk(1), PartitionKind::Internal),
+            CacheKey::new(index, tree, pk(1), BodyKind::Internal),
             std::sync::Arc::new(CachedBody::from_internal_body(3, 2, body)),
         );
 

@@ -855,8 +855,8 @@ impl UnitContext<'_> {
 }
 
 /// Strictly ascending record input for [`emit_records_body`]: either caller-streamed
-/// [`Record`]s (external `emit_records` and local `InMemory`) or spilled canonical source
-/// frames (local `Spilled`).
+/// [`Record`]s (external `emit_records` and local `InMemory`) or spilled record frames
+/// holding their serving bytes (local `Spilled`).
 pub(crate) enum SortedRecordSource<'a> {
     Records(Box<dyn Iterator<Item = Result<Record>> + 'a>),
     Spilled(SortedSpillRecords),
@@ -867,10 +867,10 @@ pub(crate) enum SortedRecordSource<'a> {
 /// `RecordLocation` in strictly ascending Record-ID order under `memory_share`.
 ///
 /// Records that disagree with `locs` (a missing, extra, repeated, or reordered Record ID,
-/// or a Tree Key, vector, leaf field, or payload whose record fingerprint differs from the
-/// routed row's) mean the caller's source changed since Scatter and fail before that
-/// record's KVs are sent, with `InvalidArgument` in both record forms; spilled frames are
-/// a copy of that source, so only undecodable spill bytes are `Corruption`. The joined
+/// or a vector, field, or payload whose record fingerprint differs from the routed row's)
+/// mean the caller's source changed since Scatter and fail before that record's KVs are
+/// sent, with `InvalidArgument` in both record forms; spilled frames are a copy of that
+/// source, so only undecodable spill bytes are `Corruption`. The joined
 /// locations are strictly ascending, so matching each record's ID in lockstep also proves
 /// the stream strictly ascending. Because every record KV is a blind put, the
 /// fingerprint's payload coverage is what keeps an earlier failed attempt from leaving an
@@ -904,7 +904,6 @@ pub(crate) fn emit_records_body(
         ..UnitTally::default()
     };
     let batch_byte_limit = (memory_share / 2).max(1);
-    let dimension = manifest.config().dimension();
     let mut batch: Vec<RecordGroupEntry> = Vec::new();
     let mut batch_bytes = 0_usize;
 
@@ -912,7 +911,7 @@ pub(crate) fn emit_records_body(
         if idx.is_multiple_of(256) {
             check()?;
         }
-        let (tree_key, fields_bytes, record_bytes, payload_bytes) = match &mut records {
+        let parts = match &mut records {
             SortedRecordSource::Records(iter) => {
                 let mut rec = iter.next().ok_or_else(Error::invalid_argument)??;
                 if rec.id() != &expected_id {
@@ -921,41 +920,31 @@ pub(crate) fn emit_records_body(
                 source::encode_serving_parts(manifest, &mut rec)?
             }
             SortedRecordSource::Spilled(spilled) => {
-                let (actual_id, raw) = spilled.next_frame()?.ok_or_else(Error::invalid_argument)?;
+                let frame = spilled.next_frame()?.ok_or_else(Error::invalid_argument)?;
+                let (actual_id, parts) = source::decode_spill_frame(manifest, frame)?;
                 if actual_id != expected_id {
                     return Err(Error::invalid_argument());
                 }
-                let (decoded_id, tree_key, fields_bytes, record_bytes, payload_bytes) =
-                    source::split_serving_bytes(manifest, raw)?;
-                if decoded_id != actual_id {
-                    return Err(corrupt());
-                }
-                (tree_key, fields_bytes, record_bytes, payload_bytes)
+                parts
             }
         };
 
-        if source::serving_record_fingerprint(
-            dimension,
-            &tree_key,
-            &record_bytes,
-            &fields_bytes,
-            payload_bytes.as_deref(),
-        )? != expected_fp
-        {
+        if parts.fingerprint() != expected_fp {
             return Err(Error::invalid_argument());
         }
-        let entry_bytes = record_bytes
+        let entry_bytes = parts
+            .record
             .len()
-            .saturating_add(payload_bytes.as_ref().map_or(0, Bytes::len))
+            .saturating_add(parts.payload.as_ref().map_or(0, Bytes::len))
             .saturating_add(128);
         batch_bytes = batch_bytes.saturating_add(entry_bytes);
         batch.push(RecordGroupEntry {
             id: expected_id,
             tree_id,
             leaf,
-            fields_bytes,
-            record_bytes,
-            payload_bytes,
+            fields_bytes: parts.leaf_fields,
+            record_bytes: parts.record,
+            payload_bytes: parts.payload,
         });
 
         if batch.len() >= MAX_RECORDS_PER_BATCH || batch_bytes >= batch_byte_limit {

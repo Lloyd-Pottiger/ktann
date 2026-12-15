@@ -799,14 +799,6 @@ impl PartitionMetaKey {
     }
 }
 
-/// Encodes one partition metadata key without constructing a [`LogicalKey`].
-pub(crate) fn encode_partition_meta_key(index: LogicalIndexId, key: PartitionMetaKey) -> Bytes {
-    Bytes::from(match key.kind.subkind_byte() {
-        Some(subkind) => partition_subkind_key(index, key.tree_id, key.partition, subkind),
-        None => leaf_counter_key(index, key.tree_id, key.partition),
-    })
-}
-
 /// Packs `meta_keys` into one contiguous `BytesMut` slab and splits out zero-copy
 /// `Bytes` keys in input order without per-key heap allocations.
 pub(crate) fn encode_partition_meta_keys_slab(

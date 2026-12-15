@@ -41,7 +41,7 @@ use ktann::storage::backend::{
 };
 use ktann::storage::keys::KeyRange;
 use rocksdb::{
-    ColumnFamily, ColumnFamilyDescriptor, DB, DBAccess, DBRawIteratorWithThreadMode,
+    ColumnFamily, ColumnFamilyDescriptor, DB, DBRawIteratorWithThreadMode,
     DEFAULT_COLUMN_FAMILY_NAME, Error as RocksError, ErrorKind as RocksErrorKind, Options,
     ReadOptions, ReadTier, SnapshotWithThreadMode, WriteBatch, WriteOptions,
 };
@@ -164,6 +164,31 @@ enum StagedWrite {
     /// Commutative adds on a key not shadowed by an earlier `Put`, `Delete`,
     /// or `ClearRange` in the same transaction.
     Add(Vec<Bytes>),
+}
+
+/// A write transaction's staged state that scans merge over the snapshot.
+///
+/// Read transactions scan with [`Overlay::empty`], whose merge degenerates to
+/// the plain snapshot scan.
+#[derive(Clone, Copy)]
+struct Overlay<'a> {
+    /// Staged point mutations keyed by physical key.
+    writes: &'a BTreeMap<Bytes, StagedWrite>,
+    /// Coalesced, sorted, disjoint physical cleared ranges.
+    clears: &'a [KeyRange],
+}
+
+/// The staged writes of [`Overlay::empty`].
+static NO_WRITES: BTreeMap<Bytes, StagedWrite> = BTreeMap::new();
+
+impl Overlay<'_> {
+    /// Returns the overlay of a transaction that staged nothing.
+    fn empty() -> Self {
+        Overlay {
+            writes: &NO_WRITES,
+            clears: &[],
+        }
+    }
 }
 
 /// One write transaction's ordered mutations handed to group-commit publication.
@@ -445,13 +470,7 @@ impl ReadOps for RocksDbReadTxn<'_> {
     }
 
     async fn scan(&mut self, range: &KeyRange, limits: ScanLimits) -> Result<ScanPage> {
-        limits.validate()?;
-        let range = self.prefix.encode_range(range)?;
-        if range.start.as_ref() >= range.end.as_ref() {
-            return empty_scan_page(limits);
-        }
-        let permit = self.blocking.acquire().await?;
-        permit.run(|| scan(&self.snapshot, self.prefix, &range, limits))
+        self.scan_overlay(Overlay::empty(), range, limits).await
     }
 
     async fn batch_scan(
@@ -459,12 +478,8 @@ impl ReadOps for RocksDbReadTxn<'_> {
         ranges: &[KeyRange],
         limits: ScanLimits,
     ) -> Result<Vec<ScanPage>> {
-        let physical_ranges = match prepare_batch_scan_ranges(self.prefix, ranges, limits)? {
-            PreparedBatchScan::Immediate(pages) => return Ok(pages),
-            PreparedBatchScan::Execute(ranges) => ranges,
-        };
-        let permit = self.blocking.acquire().await?;
-        permit.run(|| batch_scan(&self.snapshot, self.prefix, &physical_ranges, limits))
+        self.batch_scan_overlay(Overlay::empty(), ranges, limits)
+            .await
     }
 
     async fn batch_get_and_scan(
@@ -494,7 +509,13 @@ impl ReadOps for RocksDbReadTxn<'_> {
                     } else {
                         batch_get(&self.snapshot, db_cf, self.prefix, &keys)?
                     };
-                    let pages = batch_scan(&self.snapshot, self.prefix, &physical_ranges, limits)?;
+                    let pages = batch_scan(
+                        &self.snapshot,
+                        self.prefix,
+                        Overlay::empty(),
+                        &physical_ranges,
+                        limits,
+                    )?;
                     Ok((values, pages))
                 })
             }
@@ -546,11 +567,55 @@ impl RocksDbReadTxn<'_> {
         values.extend(permit.run(|| batch_get(&self.snapshot, db_cf, self.prefix, rest))?);
         Ok(values)
     }
+
+    /// Scans one logical `range` merged with `overlay` as a one-range batch.
+    async fn scan_overlay(
+        &self,
+        overlay: Overlay<'_>,
+        range: &KeyRange,
+        limits: ScanLimits,
+    ) -> Result<ScanPage> {
+        let mut pages = self
+            .batch_scan_overlay(overlay, std::slice::from_ref(range), limits)
+            .await?;
+        pages.pop().ok_or_else(|| Error::new(ErrorKind::Backend))
+    }
+
+    /// Scans logical `ranges` merged with `overlay` under one blocking permit;
+    /// a batch of only empty ranges returns without touching RocksDB.
+    async fn batch_scan_overlay(
+        &self,
+        overlay: Overlay<'_>,
+        ranges: &[KeyRange],
+        limits: ScanLimits,
+    ) -> Result<Vec<ScanPage>> {
+        let physical_ranges = match prepare_batch_scan_ranges(self.prefix, ranges, limits)? {
+            PreparedBatchScan::Immediate(pages) => return Ok(pages),
+            PreparedBatchScan::Execute(ranges) => ranges,
+        };
+        let permit = self.blocking.acquire().await?;
+        permit.run(|| {
+            batch_scan(
+                &self.snapshot,
+                self.prefix,
+                overlay,
+                &physical_ranges,
+                limits,
+            )
+        })
+    }
 }
 
 impl RocksDbWriteTxn<'_> {
     fn has_overlay(&self) -> bool {
         !self.writes.is_empty() || !self.clears.is_empty()
+    }
+
+    fn overlay(&self) -> Overlay<'_> {
+        Overlay {
+            writes: &self.writes,
+            clears: &self.clears,
+        }
     }
 
     fn prepare(&self, mutation: Mutation) -> Result<PreparedMutation> {
@@ -672,25 +737,7 @@ impl ReadOps for RocksDbWriteTxn<'_> {
     }
 
     async fn scan(&mut self, range: &KeyRange, limits: ScanLimits) -> Result<ScanPage> {
-        if !self.has_overlay() {
-            return self.view.scan(range, limits).await;
-        }
-        limits.validate()?;
-        let range = self.view.prefix.encode_range(range)?;
-        if range.start.as_ref() >= range.end.as_ref() {
-            return empty_scan_page(limits);
-        }
-        let permit = self.view.blocking.acquire().await?;
-        permit.run(|| {
-            scan_with_overlay(
-                &self.view.snapshot,
-                self.view.prefix,
-                &self.writes,
-                &self.clears,
-                &range,
-                limits,
-            )
-        })
+        self.view.scan_overlay(self.overlay(), range, limits).await
     }
 
     async fn batch_scan(
@@ -698,24 +745,9 @@ impl ReadOps for RocksDbWriteTxn<'_> {
         ranges: &[KeyRange],
         limits: ScanLimits,
     ) -> Result<Vec<ScanPage>> {
-        if !self.has_overlay() {
-            return self.view.batch_scan(ranges, limits).await;
-        }
-        let physical_ranges = match prepare_batch_scan_ranges(self.view.prefix, ranges, limits)? {
-            PreparedBatchScan::Immediate(pages) => return Ok(pages),
-            PreparedBatchScan::Execute(ranges) => ranges,
-        };
-        let permit = self.view.blocking.acquire().await?;
-        permit.run(|| {
-            batch_scan_with_overlay(
-                &self.view.snapshot,
-                self.view.prefix,
-                &self.writes,
-                &self.clears,
-                &physical_ranges,
-                limits,
-            )
-        })
+        self.view
+            .batch_scan_overlay(self.overlay(), ranges, limits)
+            .await
     }
 
     async fn batch_get_and_scan(
@@ -965,7 +997,7 @@ fn default_column_family(database: &DB) -> Result<&ColumnFamily> {
         .ok_or_else(|| Error::new(ErrorKind::InvalidArgument))
 }
 
-fn get<D: DBAccess>(snapshot: &SnapshotWithThreadMode<'_, D>, key: &[u8]) -> Result<Option<Bytes>> {
+fn get(snapshot: &SnapshotWithThreadMode<'_, DB>, key: &[u8]) -> Result<Option<Bytes>> {
     snapshot
         .get_pinned(key)
         .map(|value| value.map(|slice| Bytes::copy_from_slice(&slice)))
@@ -1129,28 +1161,39 @@ fn empty_scan_page(limits: ScanLimits) -> Result<ScanPage> {
     .terminal())
 }
 
-/// Scans one non-empty physical range; callers have validated `limits`.
-fn scan<D: DBAccess>(
-    snapshot: &SnapshotWithThreadMode<'_, D>,
-    prefix: &PhysicalPrefix,
-    range: &PhysicalRange,
-    limits: ScanLimits,
-) -> Result<ScanPage> {
-    let byte_limit = limits.byte_limit.min(MAX_SCAN_PAGE_BYTES);
-    let mut read_options = ReadOptions::default();
-    read_options.set_iterate_lower_bound(range.start.to_vec());
-    read_options.set_iterate_upper_bound(range.end.to_vec());
-    read_options.set_total_order_seek(true);
-    let mut iterator = snapshot.raw_iterator_opt(read_options);
-    let mut spans = Vec::new();
-    scan_range_with_iterator(&mut iterator, prefix, range, limits, byte_limit, &mut spans)
+/// Returns the end of the range in sorted, disjoint `clears` that contains
+/// `key`, if any.
+fn cleared_until<'c>(clears: &'c [KeyRange], key: &[u8]) -> Option<&'c [u8]> {
+    let index = clears.partition_point(|range| range.end() <= key);
+    clears
+        .get(index)
+        .filter(|range| range.start() <= key)
+        .map(KeyRange::end)
 }
 
-/// Scans one non-empty half-open physical range using an already-open RocksDB
-/// iterator whose bounds cover `[range.start, range.end)`.
-fn scan_range_with_iterator<D: DBAccess>(
-    iterator: &mut DBRawIteratorWithThreadMode<'_, D>,
+/// Returns the value `write` leaves at its key over the committed `base`
+/// value, or `None` when it deletes the key.
+fn staged_value(write: &StagedWrite, base: Option<&[u8]>) -> Option<Bytes> {
+    match write {
+        StagedWrite::Put(value) => Some(value.clone()),
+        StagedWrite::Delete => None,
+        StagedWrite::Add(operands) => Some(fold_adds(base, operands)),
+    }
+}
+
+/// Scans one non-empty physical range from `iterator`, whose bounds cover
+/// `[range.start, range.end)`, merging the committed rows with `overlay`:
+/// committed rows inside cleared ranges are skipped, and a staged write
+/// replaces the committed row at its key, folding staged adds onto it.
+///
+/// Staged keys split the committed rows into runs that end at `stop`, the next
+/// staged key or the range end, and each committed row is read with one
+/// `item()` call. With the empty overlay this is the plain iterator scan plus
+/// one predicted `clears` emptiness branch per row.
+fn scan_range(
+    iterator: &mut DBRawIteratorWithThreadMode<'_, DB>,
     prefix: &PhysicalPrefix,
+    overlay: Overlay<'_>,
     range: &PhysicalRange,
     limits: ScanLimits,
     byte_limit: usize,
@@ -1162,214 +1205,101 @@ fn scan_range_with_iterator<D: DBAccess>(
     })?;
     spans.clear();
     iterator.seek(&range.start);
+    let end = range.end.as_ref();
+    let mut staged_writes = overlay
+        .writes
+        .range::<[u8], _>((Included(range.start.as_ref()), Excluded(end)));
+    let mut staged = staged_writes.next();
+    // Whether no live committed row remains in the range.
+    let mut committed_done = false;
 
     // Pack all admitted key/value pairs for this page into one contiguous
     // BytesMut slab while uniquely owned, then freeze and split zero-copy.
     let mut slab = BytesMut::new();
     let mut total_bytes = 0_usize;
     let mut continued = false;
-    while let Some((physical_key, value)) = iterator.item() {
-        if physical_key >= range.end.as_ref() {
-            break;
-        }
-        if !admit_scan_item(
-            prefix,
-            physical_key,
-            value,
-            limits,
-            byte_limit,
-            &mut slab,
-            spans,
-            &mut total_bytes,
-        )? {
-            continued = true;
-            break;
-        }
-        iterator.next();
-    }
-    iterator.status().map_err(map_operation_error)?;
-    finish_scan_page(page, slab, spans, continued, prefix.max_logical_key_bytes())
-}
-
-/// Advances `iterator` past any sorted disjoint cleared range inside `[_, range_end)`.
-/// Returns `true` when the iterator has no remaining live snapshot keys before `range_end`.
-fn skip_cleared<D: DBAccess>(
-    iterator: &mut DBRawIteratorWithThreadMode<'_, D>,
-    clears: &[KeyRange],
-    range_end: &[u8],
-) -> bool {
-    if clears.is_empty() {
-        return iterator.item().is_none_or(|(key, _)| key >= range_end);
-    }
-    loop {
-        let Some((key, _)) = iterator.item() else {
-            return true;
-        };
-        if key >= range_end {
-            return true;
-        }
-        let index = clears.partition_point(|range| range.end() <= key);
-        if index < clears.len() && clears[index].start() <= key {
-            let clear_end = clears[index].end();
-            if clear_end >= range_end {
-                return true;
-            }
-            iterator.seek(clear_end);
-        } else {
-            return false;
-        }
-    }
-}
-
-/// Scans one non-empty physical range merging the RocksDB snapshot iterator with
-/// a write transaction's in-memory overlay (`writes` and `clears`).
-fn scan_with_overlay(
-    snapshot: &SnapshotWithThreadMode<'_, DB>,
-    prefix: &PhysicalPrefix,
-    writes: &BTreeMap<Bytes, StagedWrite>,
-    clears: &[KeyRange],
-    range: &PhysicalRange,
-    limits: ScanLimits,
-) -> Result<ScanPage> {
-    let byte_limit = limits.byte_limit.min(MAX_SCAN_PAGE_BYTES);
-    let mut read_options = ReadOptions::default();
-    read_options.set_iterate_lower_bound(range.start.to_vec());
-    read_options.set_iterate_upper_bound(range.end.to_vec());
-    read_options.set_total_order_seek(true);
-    let mut iterator = snapshot.raw_iterator_opt(read_options);
-    let mut spans = Vec::new();
-    scan_range_with_overlay(
-        &mut iterator,
-        prefix,
-        writes,
-        clears,
-        range,
-        limits,
-        byte_limit,
-        &mut spans,
-    )
-}
-
-/// Merge-joins one range from `iterator` (skipping `clears`) and `writes`.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal helper sharing one iterator and scratch buffer across batch_scan legs"
-)]
-fn scan_range_with_overlay(
-    iterator: &mut DBRawIteratorWithThreadMode<'_, DB>,
-    prefix: &PhysicalPrefix,
-    writes: &BTreeMap<Bytes, StagedWrite>,
-    clears: &[KeyRange],
-    range: &PhysicalRange,
-    limits: ScanLimits,
-    byte_limit: usize,
-    spans: &mut Vec<(usize, usize)>,
-) -> Result<ScanPage> {
-    let page = ScanPageBuilder::new(ScanLimits {
-        byte_limit,
-        ..limits
-    })?;
-    spans.clear();
-    iterator.seek(&range.start);
-    let mut iter_done = skip_cleared(iterator, clears, range.end.as_ref());
-    let mut overlay = writes
-        .range::<[u8], _>((Included(range.start.as_ref()), Excluded(range.end.as_ref())))
-        .peekable();
-
-    let mut slab = BytesMut::new();
-    let mut total_bytes = 0_usize;
-    let mut continued = false;
-
-    loop {
-        let db_key = if iter_done {
-            None
-        } else {
-            iterator.item().map(|(k, _)| k)
-        };
-        let ov_key = overlay.peek().map(|(k, _)| k.as_ref());
-
-        // Resolve the next live (physical_key, value) pair in ascending order.
-        let (physical_key, owned_value, borrowed_value): (&[u8], Option<Bytes>, Option<&[u8]>) =
-            match (db_key, ov_key) {
-                (None, None) => break,
-                // The next committed key precedes any staged write.
-                (Some(dk), ok) if ok.is_none_or(|ok| dk < ok) => {
-                    let (dk, dv) = iterator.item().expect("checked above");
-                    if !admit_scan_item(
-                        prefix,
-                        dk,
-                        dv,
-                        limits,
-                        byte_limit,
-                        &mut slab,
-                        spans,
-                        &mut total_bytes,
-                    )? {
-                        continued = true;
+    'merge: loop {
+        let stop = staged.map_or(end, |(key, _)| key.as_ref());
+        // The staged write's value when it shadows the committed row at its
+        // key; the iterator then still points at that row.
+        let mut shadowing = None;
+        if !committed_done {
+            loop {
+                let Some((key, value)) = iterator.item() else {
+                    committed_done = true;
+                    break;
+                };
+                if !overlay.clears.is_empty()
+                    && let Some(clear_end) = cleared_until(overlay.clears, key)
+                {
+                    if clear_end >= end {
+                        committed_done = true;
                         break;
                     }
-                    iterator.next();
-                    iter_done = skip_cleared(iterator, clears, range.end.as_ref());
+                    iterator.seek(clear_end);
                     continue;
                 }
-                (Some(dk), Some(ok)) if dk == ok => {
-                    let (_, dv) = iterator.item().expect("checked above");
-                    let (ov_k, op) = overlay.next().expect("peeked above");
-                    let resolved = match op {
-                        StagedWrite::Put(v) => Some((ov_k.as_ref(), None, Some(v.as_ref()))),
-                        StagedWrite::Delete => None,
-                        StagedWrite::Add(ops) => {
-                            let summed = fold_adds(Some(dv), ops);
-                            Some((ov_k.as_ref(), Some(summed), None))
+                if key >= stop {
+                    match staged {
+                        Some((staged_key, write)) if key == staged_key.as_ref() => {
+                            shadowing = Some(staged_value(write, Some(value)));
                         }
-                    };
-                    iterator.next();
-                    iter_done = skip_cleared(iterator, clears, range.end.as_ref());
-                    match resolved {
-                        Some(item) => item,
-                        None => continue,
+                        _ => committed_done = key >= end,
                     }
+                    break;
                 }
-                // A staged write precedes any committed key.
-                _ => {
-                    let (ov_k, op) = overlay.next().expect("peeked above");
-                    match op {
-                        StagedWrite::Put(v) => (ov_k.as_ref(), None, Some(v.as_ref())),
-                        StagedWrite::Delete => continue,
-                        StagedWrite::Add(ops) => {
-                            let summed = fold_adds(None, ops);
-                            (ov_k.as_ref(), Some(summed), None)
-                        }
-                    }
+                if !admit_scan_item(
+                    prefix,
+                    key,
+                    value,
+                    limits,
+                    byte_limit,
+                    &mut slab,
+                    spans,
+                    &mut total_bytes,
+                )? {
+                    continued = true;
+                    break 'merge;
                 }
-            };
-
-        let value_slice = owned_value
-            .as_deref()
-            .or(borrowed_value)
-            .expect("resolved live item has value");
-        if !admit_scan_item(
-            prefix,
-            physical_key,
-            value_slice,
-            limits,
-            byte_limit,
-            &mut slab,
-            spans,
-            &mut total_bytes,
-        )? {
+                iterator.next();
+            }
+        }
+        let Some((staged_key, write)) = staged else {
+            break;
+        };
+        staged = staged_writes.next();
+        let value = match shadowing {
+            Some(value) => {
+                iterator.next();
+                value
+            }
+            None => staged_value(write, None),
+        };
+        if let Some(value) = value
+            && !admit_scan_item(
+                prefix,
+                staged_key,
+                &value,
+                limits,
+                byte_limit,
+                &mut slab,
+                spans,
+                &mut total_bytes,
+            )?
+        {
             continued = true;
             break;
         }
     }
-
     iterator.status().map_err(map_operation_error)?;
     finish_scan_page(page, slab, spans, continued, prefix.max_logical_key_bytes())
 }
 
+/// Appends one live row to the page slab, returning `false` when the item or
+/// byte limit leaves it for the next page.
 #[expect(
     clippy::too_many_arguments,
-    reason = "internal slab packing helper shared by overlay scan branches"
+    reason = "internal slab packing helper shared by committed and staged rows of one scan"
 )]
 fn admit_scan_item(
     prefix: &PhysicalPrefix,
@@ -1423,55 +1353,15 @@ fn finish_scan_page(
     }
 }
 
-/// Serves every range of one batched scan in sorted physical-key order using
-/// one snapshot-bound RocksDB raw iterator, deduplicating identical ranges.
-fn batch_scan<D: DBAccess>(
-    snapshot: &SnapshotWithThreadMode<'_, D>,
-    prefix: &PhysicalPrefix,
-    ranges: &[PhysicalRange],
-    limits: ScanLimits,
-) -> Result<Vec<ScanPage>> {
-    batch_scan_with(
-        snapshot,
-        ranges,
-        limits,
-        |iterator, range, byte_limit, spans| {
-            scan_range_with_iterator(iterator, prefix, range, limits, byte_limit, spans)
-        },
-    )
-}
-
-/// Serves one batched scan with read-your-writes overlay merging over one shared iterator.
-fn batch_scan_with_overlay(
+/// Serves every range of one batched scan, merged with `overlay`, in sorted
+/// physical-key order using one snapshot-bound RocksDB raw iterator,
+/// deduplicating identical ranges.
+fn batch_scan(
     snapshot: &SnapshotWithThreadMode<'_, DB>,
     prefix: &PhysicalPrefix,
-    writes: &BTreeMap<Bytes, StagedWrite>,
-    clears: &[KeyRange],
+    overlay: Overlay<'_>,
     ranges: &[PhysicalRange],
     limits: ScanLimits,
-) -> Result<Vec<ScanPage>> {
-    batch_scan_with(
-        snapshot,
-        ranges,
-        limits,
-        |iterator, range, byte_limit, spans| {
-            scan_range_with_overlay(
-                iterator, prefix, writes, clears, range, limits, byte_limit, spans,
-            )
-        },
-    )
-}
-
-fn batch_scan_with<D: DBAccess>(
-    snapshot: &SnapshotWithThreadMode<'_, D>,
-    ranges: &[PhysicalRange],
-    limits: ScanLimits,
-    mut scan_one: impl FnMut(
-        &mut DBRawIteratorWithThreadMode<'_, D>,
-        &PhysicalRange,
-        usize,
-        &mut Vec<(usize, usize)>,
-    ) -> Result<ScanPage>,
 ) -> Result<Vec<ScanPage>> {
     let byte_limit = limits.byte_limit.min(MAX_SCAN_PAGE_BYTES);
     let mut pages: Vec<Option<ScanPage>> = vec![None; ranges.len()];
@@ -1523,7 +1413,15 @@ fn batch_scan_with<D: DBAccess>(
                 }
             }
 
-            let page = scan_one(&mut iterator, range, byte_limit, &mut spans)?;
+            let page = scan_range(
+                &mut iterator,
+                prefix,
+                overlay,
+                range,
+                limits,
+                byte_limit,
+                &mut spans,
+            )?;
             if let Some((&last, duplicates)) = non_empty[group_start..group_end].split_last() {
                 for &duplicate_index in duplicates {
                     pages[duplicate_index] = Some(page.clone());

@@ -1661,7 +1661,9 @@ async fn stale_heavy_leaves_in_later_filtered_sub_batches_reload_within_the_cap(
         .await;
     assert_eq!(outcome.unwrap().visited_partitions(), 2 + leaves);
     assert!(
-        raw.batch_get_and_scan_sizes.is_empty(),
+        raw.batch_get_and_scan_sizes
+            .iter()
+            .all(|&(_, spec)| spec == 0),
         "resident leaves are not speculated"
     );
     assert!(
@@ -1757,13 +1759,14 @@ async fn early_heavy_leaf_does_not_throttle_later_cold_speculation() {
         2 + light_leaves as u32
     );
     // Rounds: the roots batch's, the speculated half of the beam, and one
-    // lockstep round for the other half.
+    // lockstep round for the other half. The roots' metadata wave carries no
+    // speculative legs.
     let max_legs = max_round_legs(cap);
     assert_eq!(max_legs as u64, light_leaves / 2);
     assert_eq!(raw.batch_scan_sizes, vec![2, max_legs, max_legs]);
     assert_eq!(
         raw.batch_get_and_scan_sizes,
-        vec![(light_leaves as usize, max_legs)]
+        vec![(4, 0), (light_leaves as usize, max_legs)]
     );
 }
 
@@ -2179,10 +2182,11 @@ async fn filtered_leaf_scan_handles_nullable_64_row_chunk_boundaries() {
         ])
     );
     assert_eq!(out.visited_leaf_entries(), 71);
-    // Single cold leaf pipelines its LeafCounter and LeafCenter..LeafEntries scan
-    // in one `batch_get_and_scan` round trip (zero standalone point get).
+    // After the two roots' view wave, the single cold leaf pipelines its
+    // LeafCounter and LeafCenter..LeafEntries scan in one `batch_get_and_scan`
+    // round trip (zero standalone point get).
     assert_eq!(raw.gets, 0);
-    assert_eq!(raw.batch_get_and_scan_sizes, vec![(1, 1)]);
+    assert_eq!(raw.batch_get_and_scan_sizes, vec![(4, 0), (1, 1)]);
 }
 
 #[tokio::test]
@@ -2199,11 +2203,12 @@ async fn speculative_cold_leaf_fetch_pipelines_in_one_rtt_and_matches_warm_cache
     f.header(&tree, 5, 1, 0, PartitionState::DrainingSplit);
     let trees = [tree];
 
-    // 1. Cold pass: all 4 leaves pipeline LeafCounter + body scan in 1 RTT.
+    // 1. Cold pass: after the root view wave, all 4 leaves pipeline
+    //    LeafCounter + body scan in 1 RTT.
     let cache = PartitionCache::new(DEFAULT_CACHE_BYTES);
     let (cold, cold_raw) = f.query(&trees, 16, 4).cache(&cache).run().await;
     let cold = cold.expect("cold traversal");
-    assert_eq!(cold_raw.batch_get_and_scan_sizes, vec![(4, 4)]);
+    assert_eq!(cold_raw.batch_get_and_scan_sizes, vec![(2, 0), (4, 4)]);
     assert_eq!(cold_raw.batch_scan_sizes, vec![4]);
     assert_eq!(cold.visited_partitions(), 5);
     assert_eq!(cold.visited_leaf_entries(), 3);
@@ -2217,7 +2222,7 @@ async fn speculative_cold_leaf_fetch_pipelines_in_one_rtt_and_matches_warm_cache
     //    warm leaves issue zero body scans.
     let (warm, warm_raw) = f.query(&trees, 16, 4).cache(&cache).run().await;
     let warm = warm.expect("warm traversal");
-    assert_eq!(warm_raw.batch_get_and_scan_sizes, vec![(4, 1)]);
+    assert_eq!(warm_raw.batch_get_and_scan_sizes, vec![(2, 0), (4, 1)]);
     assert_eq!(warm_raw.scans, 1);
     assert_eq!(candidate_ids(&warm), candidate_ids(&cold));
     assert_eq!(warm.visited_partitions(), cold.visited_partitions());
@@ -2237,7 +2242,7 @@ async fn speculative_cold_leaf_fetch_pipelines_in_one_rtt_and_matches_warm_cache
     ));
     let (stale, stale_raw) = f.query(&trees, 16, 4).cache(&cache).run().await;
     let stale = stale.expect("stale-warm fallback");
-    assert_eq!(stale_raw.batch_get_and_scan_sizes, vec![(4, 1)]);
+    assert_eq!(stale_raw.batch_get_and_scan_sizes, vec![(2, 0), (4, 1)]);
     assert_eq!(
         stale_raw.scans, 2,
         "1 speculative empty leaf + 1 stale miss"
@@ -2255,7 +2260,7 @@ async fn speculative_cold_leaf_fetch_pipelines_in_one_rtt_and_matches_warm_cache
         .run()
         .await;
     let cold_f = cold_f.expect("cold filtered");
-    assert_eq!(cold_f_raw.batch_get_and_scan_sizes, vec![(4, 4)]);
+    assert_eq!(cold_f_raw.batch_get_and_scan_sizes, vec![(2, 0), (4, 4)]);
     let (warm_f, _) = f.query(&trees, 16, 4).pred(&pred).cache(&cache).run().await;
     let warm_f = warm_f.expect("warm filtered");
     assert_eq!(candidate_ids(&cold_f), candidate_ids(&warm_f));
@@ -2394,7 +2399,7 @@ async fn speculative_cold_leaf_wave_completes_512_leaves_in_one_rtt_and_respects
     let out = out.expect("512 cold leaves succeed in one wave");
     assert_eq!(out.visited_partitions(), leaves + 1);
     assert_eq!(out.visited_leaf_entries(), u64::from(leaves));
-    assert_eq!(raw.batch_get_and_scan_sizes, vec![(512, 512)]);
+    assert_eq!(raw.batch_get_and_scan_sizes, vec![(2, 0), (512, 512)]);
     assert_eq!(raw.batch_scan_sizes, vec![512]);
     assert_eq!(raw.scans, 1 + 512, "1 root internal scan + 512 leaf scans");
 
@@ -2414,6 +2419,6 @@ async fn speculative_cold_leaf_wave_completes_512_leaves_in_one_rtt_and_respects
     assert_eq!(tight_out.visited_partitions(), leaves + 1);
     assert_eq!(tight_out.visited_leaf_entries(), u64::from(leaves));
     assert_eq!(candidate_ids(&tight_out), candidate_ids(&out));
-    assert_eq!(tight_raw.batch_get_and_scan_sizes, vec![(512, 256)]);
+    assert_eq!(tight_raw.batch_get_and_scan_sizes, vec![(2, 0), (512, 256)]);
     assert_eq!(tight_raw.batch_scan_sizes, vec![256, 256]);
 }

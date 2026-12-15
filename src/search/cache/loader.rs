@@ -20,7 +20,7 @@ use crate::storage::{LogicalRange, LogicalReader, LogicalScanCursor, RawScanPage
 
 use super::internal::{BodyEntries, CachedBody, InternalBody, InternalBodyBuilder, SoaBuffers};
 use super::leaf::LeafBodyBuilder;
-use super::store::{CacheKey, PartitionCache, PartitionKind};
+use super::store::{BodyKind, CacheKey, PartitionCache};
 
 /// One bounded page of a complete body scan.
 ///
@@ -131,8 +131,8 @@ impl BodyScan {
         stale: Option<Arc<CachedBody>>,
     ) -> Result<Self> {
         let header = *request.header;
-        let kind = PartitionKind::from_level(header.level());
-        let range = if kind == PartitionKind::Leaf {
+        let kind = BodyKind::from_level(header.level());
+        let range = if kind == BodyKind::Leaf {
             LogicalRange::leaf_body(manifest, request.tree_id, request.partition)?
         } else {
             LogicalRange::child_entries(manifest, request.tree_id, request.partition)?
@@ -164,7 +164,7 @@ impl BodyScan {
     /// else the leaf's count times its carried per-entry figure, else `0`
     /// (unknown until its first page is decoded).
     fn projected_bytes(&self, dimension: usize) -> usize {
-        if self.key.kind() == PartitionKind::Internal {
+        if self.key.kind() == BodyKind::Internal {
             return internal_body_bytes(&self.header, dimension);
         }
         self.entry_bytes.map_or(0, |bytes| {
@@ -248,7 +248,7 @@ impl BodyDecoder {
     /// requests an allocation and a decoder holds only what it decoded.
     fn new(mut scan: BodyScan, manifest: &IndexManifest) -> Result<Self> {
         let prefetched = scan.prefetched_page.take();
-        let body = if scan.key.kind() == PartitionKind::Leaf {
+        let body = if scan.key.kind() == BodyKind::Leaf {
             DecoderBody::Leaf(LeafBodyBuilder::new(manifest))
         } else {
             DecoderBody::Internal(InternalBodyBuilder::new(manifest.config().dimension(), 0))
@@ -960,7 +960,7 @@ async fn resolve_internal_bodies<R: LogicalReader>(
         Some(cache) => cache.lookup_batch(bodies.len(), |i| {
             let (partition, header) = bodies[i];
             (
-                CacheKey::new(index, tree_id, partition, PartitionKind::Internal),
+                CacheKey::new(index, tree_id, partition, BodyKind::Internal),
                 header.cache_epoch(),
             )
         }),

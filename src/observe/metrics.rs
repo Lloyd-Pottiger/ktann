@@ -957,7 +957,7 @@ mod tests {
                     kind: VerifyIssueKind::Membership,
                     logical_index_id: crate::api::LogicalIndexId::new(7).expect("nonzero id"),
                     tree_key_hash: [7_u8; 32],
-                    partition_key: crate::api::PartitionKey::new(1).expect("nonzero key"),
+                    partition_key: Some(crate::api::PartitionKey::new(1).expect("nonzero key")),
                     record_id: None,
                 }],
                 objects: VerifyObjectCounts::default(),
