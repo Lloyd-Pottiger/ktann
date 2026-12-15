@@ -35,9 +35,7 @@ use crate::storage::values::{
 };
 use crate::storage::{ReadLogicalTxn, WriteLogicalTxn, maintenance_hints, topology, tree_manifest};
 
-use super::drain::{
-    self, DrainBatch, DrainMode, DrainOutcome, FinalizeStep, WarmCandidates, WarmTargets,
-};
+use super::drain::{self, DrainBatch, DrainOutcome, FinalizeStep, WarmCandidates, WarmTargets};
 use super::fixup::{StepContext, StepOutcome, StepResult, StepStatus};
 use super::routing;
 use super::training;
@@ -56,7 +54,7 @@ pub enum TargetExposure {
         right: PartitionKey,
     },
     /// The source is no longer split-eligible (`Ready` at or below maximum,
-    /// `ReceivingSplit`, `Merging`, or already retired).
+    /// `ReceivingSplit`, or already retired).
     SourceAdvanced,
 }
 
@@ -84,8 +82,7 @@ pub enum DrainStep {
 #[non_exhaustive]
 pub enum Advance {
     /// Nothing to do: the partition is `Ready` at or below the split
-    /// threshold, a `ReceivingSplit` target waiting for its source, or
-    /// `Merging` (advanced by [`super::merge`]).
+    /// threshold or a `ReceivingSplit` target waiting for its source.
     Idle,
     /// The partition's targets are exposed and it is now `DrainingSplit`.
     Exposed {
@@ -509,9 +506,7 @@ pub async fn drain_batch<B: Backend>(
         DrainOutcome::Drained {
             moved, remaining, ..
         } => Ok(DrainStep::Drained { moved, remaining }),
-        DrainOutcome::SourceAdvanced | DrainOutcome::NotDraining | DrainOutcome::NoReadyTarget => {
-            Ok(DrainStep::SourceAdvanced)
-        }
+        DrainOutcome::SourceAdvanced => Ok(DrainStep::SourceAdvanced),
     }
 }
 
@@ -592,13 +587,12 @@ async fn drain_observed<B: Backend>(
         PartitionTransition::DrainingSplit { left, right } => (left, right),
         _ => return Ok(DrainOutcome::SourceAdvanced),
     };
-    let Some(scanned) = drain::next_drain_batch(
+    let Some(batch) = drain::next_drain_batch(
         &mut read,
         manifest,
         tree_id,
         source,
         source_header,
-        DrainMode::Split,
         backend.admission_budget(),
     )
     .await?
@@ -618,7 +612,7 @@ async fn drain_observed<B: Backend>(
     let kernel = manifest.vector_kernel()?;
     let dim = manifest.config().dimension();
 
-    let scored_batch = match scanned.kind {
+    let scored_batch = match batch {
         DrainBatch::Leaf(ids) => {
             let (left_center, right_center) =
                 load_split_leaf_centers(&mut read, manifest, tree_id, left, right, ctx.cache())
@@ -1051,10 +1045,10 @@ async fn advance_ctx<B: Backend>(
             right,
             parent,
         },
-        // A split never begins a merge or stalls on a missing merge target.
+        // A split never stalls or defers for merge contention.
         StepStatus::Idle
-        | StepStatus::Began
         | StepStatus::Stalled
+        | StepStatus::Contended
         | StepStatus::TopologyCompleted { split: None } => Advance::Idle,
     })
 }
@@ -1177,9 +1171,7 @@ pub(crate) async fn advance_observed<B: Backend>(
             )
             .await
         }
-        PartitionTransition::ReceivingSplit { .. } | PartitionTransition::Merging => {
-            Ok(StepOutcome::status(StepStatus::Idle))
-        }
+        PartitionTransition::ReceivingSplit { .. } => Ok(StepOutcome::status(StepStatus::Idle)),
     }
 }
 

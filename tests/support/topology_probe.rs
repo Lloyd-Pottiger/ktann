@@ -326,9 +326,9 @@ pub async fn leaf_member_ids(
 
 /// The set of leaves a traversal can reach, with exact-count validation.
 ///
-/// Descent follows Child Entries from `TreeManifest.root`; both split targets
-/// and `Merging` partitions remain reachable via their parent's Child Entries
-/// until transition completion (ADR 0006). Every internal body's scanned Child
+/// Descent follows Child Entries from `TreeManifest.root`; split targets
+/// remain reachable via their parent's Child Entries until completion
+/// (ADR 0006). Every internal body's scanned Child
 /// Entry count must equal its exact Header count, and no partition may be
 /// discovered twice.
 pub async fn reachable_leaves(
@@ -494,7 +494,10 @@ pub async fn drive_merge_to_completion(
             .await
             .expect("advance");
         match outcome {
-            merge::Advance::Idle | merge::Advance::Completed | merge::Advance::Stalled => {
+            merge::Advance::Idle
+            | merge::Advance::Completed
+            | merge::Advance::Stalled
+            | merge::Advance::Contended => {
                 outcomes.push(outcome);
                 return outcomes;
             }
@@ -604,9 +607,10 @@ pub enum Work {
     Merge,
 }
 
-/// Orders maintenance candidates deterministically: in-flight splits, in-flight
-/// merges, over-full Ready partitions, then under-full Ready non-roots.
-/// Histories and concurrent drivers share this policy so replay ordering agrees.
+/// Orders maintenance candidates deterministically: in-flight splits,
+/// over-full Ready partitions, single-child internal roots, then under-full
+/// Ready non-roots. Histories and concurrent drivers share this policy so
+/// replay ordering agrees.
 pub fn collect_candidates(
     listing: &[(TreeKey, PartitionKey, PartitionHeader)],
     config: &IndexConfig,
@@ -624,22 +628,11 @@ pub fn collect_candidates(
             .map(|(tree_key, partition, _)| (tree_key.clone(), *partition, Work::Split)),
     );
 
-    let mut in_flight_merges: Vec<_> = listing
-        .iter()
-        .filter(|(_, _, header)| header.state() == PartitionState::Merging)
-        .collect();
-    in_flight_merges.sort_by_key(|(tree_key, partition, _)| (tree_key.clone(), *partition));
-    candidates.extend(
-        in_flight_merges
-            .into_iter()
-            .map(|(tree_key, partition, _)| (tree_key.clone(), *partition, Work::Merge)),
-    );
-
-    let maximum = config.max_leaf_partition_entries();
     let mut over_full: Vec<_> = listing
         .iter()
         .filter(|(_, _, header)| {
-            header.state() == PartitionState::Ready && header.entry_count() > maximum
+            header.state() == PartitionState::Ready
+                && header.entry_count() > config.max_partition_entries(header.level())
         })
         .collect();
     over_full.sort_by(|left, right| {
@@ -655,13 +648,28 @@ pub fn collect_candidates(
             .map(|(tree_key, partition, _)| (tree_key.clone(), *partition, Work::Split)),
     );
 
-    let minimum = config.min_leaf_partition_entries();
+    let mut collapsible_roots: Vec<_> = listing
+        .iter()
+        .filter(|(_, _, header)| {
+            header.is_root()
+                && header.level() > 1
+                && header.state() == PartitionState::Ready
+                && header.entry_count() == 1
+        })
+        .collect();
+    collapsible_roots.sort_by_key(|(tree_key, partition, _)| (tree_key.clone(), *partition));
+    candidates.extend(
+        collapsible_roots
+            .into_iter()
+            .map(|(tree_key, partition, _)| (tree_key.clone(), *partition, Work::Merge)),
+    );
+
     let mut under_full: Vec<_> = listing
         .iter()
         .filter(|(_, _, header)| {
             !header.is_root()
                 && header.state() == PartitionState::Ready
-                && header.entry_count() < minimum
+                && header.entry_count() < config.min_partition_entries(header.level())
         })
         .collect();
     under_full.sort_by(|left, right| {

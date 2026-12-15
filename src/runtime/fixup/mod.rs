@@ -60,6 +60,7 @@ pub(crate) struct FixupStats {
     saturated: u64,
     settled: u64,
     stalled: u64,
+    contended: u64,
     yielded: u64,
     retired: u64,
     deferred: u64,
@@ -70,6 +71,7 @@ impl FixupStats {
         let counter = match execution {
             FixupExecution::Settled => &mut self.settled,
             FixupExecution::Stalled => &mut self.stalled,
+            FixupExecution::Contended => &mut self.contended,
             FixupExecution::Yielded => &mut self.yielded,
             FixupExecution::Retired => &mut self.retired,
         };
@@ -257,7 +259,7 @@ impl FixupQueue {
         match execution {
             Some(FixupExecution::Yielded) => true,
             Some(FixupExecution::Settled | FixupExecution::Stalled) => self.rerun.remove(key),
-            Some(FixupExecution::Retired) | None => false,
+            Some(FixupExecution::Contended | FixupExecution::Retired) | None => false,
         }
     }
 
@@ -315,8 +317,8 @@ pub(crate) struct FixupMaintenance {
     work_available: Notify,
     control: Mutex<ScannerControl>,
     scanner_notify: Notify,
-    /// Count of externally rediscovered `DrainingSplit` / `Merging` partitions
-    /// deferred by `HintScanner`'s clock-free progress probe.
+    /// Count of externally rediscovered `DrainingSplit` partitions deferred by
+    /// `HintScanner`'s clock-free progress probe or merge cooldowns.
     scanner_deferred: AtomicU64,
 }
 

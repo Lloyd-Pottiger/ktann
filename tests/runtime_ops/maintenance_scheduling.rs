@@ -533,9 +533,14 @@ async fn deletes_drive_merges_to_completion() {
         "merges shrank the forest: {partitions_before} -> {partitions_after}"
     );
 
-    // The lone leaf's hint stays marked, yet turns go quiet once any pending
-    // confirmation scan (1 s) has passed.
-    assert!(maintenance_hint_count(&backend, index.logical_index_id()).await > 0);
+    // The single-child internal root collapses cleanly onto the lone remaining
+    // leaf, leaving a 1-partition level-1 root with zero hints and quiet turns.
+    assert_eq!(partitions_after, 1, "tree collapsed back to level-1 root");
+    assert_eq!(
+        maintenance_hint_count(&backend, index.logical_index_id()).await,
+        0,
+        "collapsed level-1 root leaves zero stale or stalled hints"
+    );
     assert_turns_go_quiet(&runtime, Duration::from_millis(2_500)).await;
     runtime.shutdown().await.expect("shutdown");
 }
@@ -644,7 +649,9 @@ impl ScanGate {
         use std::sync::atomic::Ordering;
         if self.armed.load(Ordering::SeqCst) && range.start().starts_with(&self.prefix) {
             self.arrivals.fetch_add(1, Ordering::SeqCst);
-            drop(self.open.acquire().await);
+            if let Ok(permit) = self.open.acquire().await {
+                permit.forget();
+            }
         }
     }
 
@@ -770,17 +777,16 @@ async fn bucket_leaves(
         .collect()
 }
 
-/// A stalled merge beside a draining split in bucket `1`'s tree of index
-/// `name`, seeded with maintenance off: leaf `a` (the low values, two records
-/// left, returned as `a_ids`) is `Merging` and leaf `b` (the high values) is
-/// `DrainingSplit`, so `a` has no `Ready` merge target until `b`'s split
-/// completes.
+/// A stalled underfull `Ready` merge candidate beside a draining split in
+/// bucket `1`'s tree of index `name`, seeded with maintenance off: leaf `a`
+/// (the low values, two records left, returned as `a_ids`) is `Ready` below
+/// `min_leaf` and leaf `b` (the high values) is `DrainingSplit`, so `a` has
+/// no `Ready` merge target until `b`'s split completes.
 struct StalledMerge {
     backend: MemoryBackend,
     index_id: LogicalIndexId,
     tid: ktann::api::TreeId,
     a: PartitionKey,
-    a_ids: Vec<Bytes>,
     b: PartitionKey,
 }
 
@@ -814,8 +820,8 @@ async fn stalled_merge_beside_draining_split(name: &str) -> StalledMerge {
             break;
         }
     }
-    // `a` holds the low values and becomes the stalled merge source; `b` holds
-    // the high values and becomes a draining split source.
+    // `a` holds the low values and becomes the stalled underfull Ready source;
+    // `b` holds the high values and becomes a draining split source.
     let mut leaves = Vec::new();
     for (pk, _, _) in bucket_leaves(&backend, index_id, bucket).await {
         let ids = leaf_record_ids(&backend, index_id, bucket, pk).await;
@@ -829,9 +835,6 @@ async fn stalled_merge_beside_draining_split(name: &str) -> StalledMerge {
     for id in &a_ids[2..] {
         assert!(index.delete(id.clone()).await.expect("delete"));
     }
-    merge::begin_merge(&backend, &manifest, tid, a, &retry)
-        .await
-        .expect("begin merge");
     for i in 0..6_u16 {
         index
             .insert(record_in_bucket(
@@ -851,7 +854,7 @@ async fn stalled_merge_beside_draining_split(name: &str) -> StalledMerge {
         .filter(|(pk, _, _)| [a, b].contains(pk))
         .map(|(_, state, count)| (state, count))
         .collect();
-    assert!(states.contains(&(PartitionState::Merging, 2)), "{states:?}");
+    assert!(states.contains(&(PartitionState::Ready, 2)), "{states:?}");
     assert!(
         states
             .iter()
@@ -865,7 +868,6 @@ async fn stalled_merge_beside_draining_split(name: &str) -> StalledMerge {
         index_id,
         tid,
         a,
-        a_ids: a_ids.clone(),
         b,
     }
 }
@@ -929,10 +931,10 @@ async fn wait_for_leaf_retired(
     }
 }
 
-/// A stalled `Merging` source resumes once a split in its tree completes in
-/// the same Runtime, without periodic sweeps or foreground writes: the
+/// A stalled underfull `Ready` leaf resumes once a split in its tree completes
+/// in the same Runtime, without periodic sweeps or foreground writes: the
 /// completing turn committed, so its index's confirmation scan re-admits the
-/// parked source, which then merges into a newly `Ready` split target.
+/// parked source, which then merges atomically into a newly `Ready` target.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stalled_merge_resumes_after_a_same_tree_split_completes() {
     let stalled = stalled_merge_beside_draining_split("resume").await;
@@ -950,71 +952,112 @@ async fn stalled_merge_resumes_after_a_same_tree_split_completes() {
         &backend,
         index_id,
         a,
-        "the stalled Merging source never resumed after the split completed",
+        "the stalled Ready merge candidate never resumed after the split completed",
     )
     .await;
     runtime.shutdown().await.expect("shutdown");
 }
 
-/// A stalled `Merging` source whose last records are deleted while its stalled
-/// turn holds an older snapshot still completes, without periodic sweeps and
-/// while its only peer stays `DrainingSplit`: the confirmation scan that the
-/// deletes request re-offers the running key, so its stalled turn runs again.
+/// A hot underfull `Ready` leaf whose `cache_epoch` changes during atomic merge
+/// planning backs off under per-partition cooldown (`contended`) without
+/// triggering index-wide error rescans, and converges cleanly once churn pauses.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn emptied_merging_source_completes_after_a_coinciding_stalled_turn() {
-    let stalled = stalled_merge_beside_draining_split("stall").await;
+async fn hot_underfull_leaf_backs_off_without_spinning_and_converges_after_churn() {
+    let stalled = stalled_merge_beside_draining_split("hot-cooldown").await;
     let (backend, index_id, a, b) = (
         stalled.backend.clone(),
         stalled.index_id,
         stalled.a,
         stalled.b,
     );
-    let a_ids = stalled.a_ids.clone();
-    // `b`'s drain stays blocked, so `a` never gains a `Ready` merge target.
-    let (runtime, index, gates) =
-        open_gated(&backend, &stalled, "stall", [(b, true), (a, false)]).await;
+    // First finish `b`'s split with maintenance off so `a` has Ready targets.
+    let seed_cfg = runtime_config(0, 4, 8);
+    let retry = RetryPolicy::for_fixup(&seed_cfg);
+    let manifest = crate::support::read_manifest(&backend, index_id).await;
+    for _ in 0..16 {
+        fixup::advance_partition(&backend, &manifest, stalled.tid, b, &retry)
+            .await
+            .expect("finish split");
+        if !bucket_leaves(&backend, index_id, 1)
+            .await
+            .iter()
+            .any(|(pk, _, _)| *pk == b)
+        {
+            break;
+        }
+    }
 
-    // A delete's confirmation scan admits `a` again; hold that turn after its
-    // snapshot, then delete `a`'s last record so the next confirmation scan
-    // finds the key running.
-    // Each scan coalesces one duplicate for `b`, whose turn stays held: the
-    // first delete's scan admits `a` afresh, so three duplicates in all mean
-    // the second delete's scan has found `a`'s held turn running.
-    let duplicates = fixup_stat(&runtime, "duplicate");
-    gates[1]
-        .armed
-        .store(true, std::sync::atomic::Ordering::SeqCst);
-    assert!(index.delete(a_ids[0].clone()).await.expect("delete"));
+    // Hold `a`'s read scan so we can mutate `a` in place (advancing its
+    // `cache_epoch` while keeping count = 2 < min_leaf = 3) before `a`'s write
+    // transaction runs, forcing `EpochChanged` -> `Contended` + cooldown.
+    let mut prefix = keys::leaf_center_key(index_id, stalled.tid, a);
+    prefix.pop();
+    let gates = Arc::new(vec![ScanGate::new(prefix, true)]);
+    let gated = ScanGated {
+        inner: backend.clone(),
+        gates: Arc::clone(&gates),
+    };
+    let config = runtime_config(1, 16, 8)
+        .with_background_hint_sweep(None)
+        .expect("valid runtime config")
+        .with_recovery_probe_interval(Duration::ZERO);
+    let runtime = Runtime::new(gated, config).expect("runtime");
+    let index = runtime
+        .open_index("hot-cooldown")
+        .await
+        .expect("open index");
+
+    let a_ids = leaf_record_ids(&backend, index_id, 1, a).await;
+    let target_id = a_ids[0].clone();
+    // Wait until the worker hits the scan gate (attempt 0), mutate `a`, let it
+    // proceed to hit `EpochChanged` and enter its 1 fresh retry (attempt 1),
+    // mutate `a` once more so the turn returns `Contended` and arms cooldown.
     let deadline = Instant::now() + Duration::from_secs(5);
-    while gates[1].arrivals.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+    while gates[0].arrivals.load(std::sync::atomic::Ordering::SeqCst) == 0 {
         assert!(Instant::now() < deadline, "{runtime:?}");
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    assert!(index.delete(a_ids[1].clone()).await.expect("delete"));
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while fixup_stat(&runtime, "duplicate") < duplicates + 3 {
+    index
+        .upsert(record_in_bucket(target_id.clone(), 0.25, 1))
+        .await
+        .expect("churn 1");
+    gates[0].open.add_permits(1);
+    while gates[0].arrivals.load(std::sync::atomic::Ordering::SeqCst) < 2 {
         assert!(Instant::now() < deadline, "{runtime:?}");
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    gates[1].release();
+    index
+        .upsert(record_in_bucket(target_id, 0.5, 1))
+        .await
+        .expect("churn 2");
+    gates[0].release();
 
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while fixup_stat(&runtime, "contended") == 0 {
+        assert!(Instant::now() < deadline, "{runtime:?}");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(
+        fixup_stat(&runtime, "retired"),
+        0,
+        "contended atomic merge must not surface as a retired error: {runtime:?}"
+    );
+    // Once churn stops, the armed cooldown wakeup re-admits `a` without any
+    // periodic sweep and retires it cleanly.
     wait_for_leaf_retired(
         &backend,
         index_id,
         a,
-        "the emptied Merging source never completed",
+        "hot underfull leaf never converged after churn paused",
     )
     .await;
-    gates[0].release();
     runtime.shutdown().await.expect("shutdown");
 }
 
-/// Several `Merging` sources stalled without a `Ready` target, rediscovered under
-/// remote-progress deferral and without periodic sweeps, settle after their
-/// takeovers: re-sighting one unchanged source admits it without deferring
-/// again, so none keeps arming another's deferred rescan.
+/// Several stalled underfull `Ready` leaves rediscovered beside a draining split
+/// without periodic sweeps go quiet after stalling (no probe-deferral ping-pong).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn stalled_merging_sources_under_probe_deferral_go_quiet() {
+async fn stalled_ready_merges_beside_draining_split_go_quiet() {
     let backend = backend();
     let seed_config = runtime_config(0, 4, 8);
     let retry = RetryPolicy::for_fixup(&seed_config);
@@ -1035,7 +1078,6 @@ async fn stalled_merging_sources_under_probe_deferral_go_quiet() {
         }
         crate::support::builders::tree_id_of(&backend, &manifest, &tree_key_for(bucket)).await
     };
-    // Splits every oversized leaf manually until all leaves are `Ready`.
     let split_all = async || {
         for _ in 0..32 {
             let leaves = bucket_leaves(&backend, index_id, bucket).await;
@@ -1069,54 +1111,67 @@ async fn stalled_merging_sources_under_probe_deferral_go_quiet() {
     let leaves = split_all().await;
     assert!(leaves.len() >= 3, "{leaves:?}");
 
-    // Shrink every leaf but the last, `c`, below the minimum and begin merging
-    // each: every begin still finds a `Ready` target, at least `c`.
-    let (sources, c) = (
-        leaves[..leaves.len() - 1]
-            .iter()
-            .map(|&(pk, _, _)| pk)
-            .collect::<Vec<_>>(),
-        leaves[leaves.len() - 1].0,
-    );
-    for &pk in &sources {
-        let ids = leaf_record_ids(&backend, index_id, bucket, pk).await;
-        for id in &ids[2..] {
-            assert!(index.delete(id.clone()).await.expect("delete"));
-        }
-        merge::begin_merge(&backend, &manifest, tid, pk, &retry)
-            .await
-            .expect("begin merge");
+    // Shrink `source` below min and expose every other leaf as `DrainingSplit`
+    // so `source` is the sole `Ready` leaf and has zero `Ready` targets.
+    let source = leaves[0].0;
+    let peers: Vec<_> = leaves[1..].iter().map(|&(pk, _, _)| pk).collect();
+    let ids = leaf_record_ids(&backend, index_id, bucket, source).await;
+    for id in &ids[2..] {
+        assert!(index.delete(id.clone()).await.expect("delete"));
     }
-    // New records all route to `c`, the only `Ready` leaf, until it splits.
-    for i in 0..7_u16 {
-        index
-            .insert(record_in_bucket(
-                rid_u16(200 + i),
-                500.0 + f32::from(i),
-                bucket,
-            ))
-            .await
-            .expect("insert");
-    }
-    split::expose_targets(&backend, &manifest, tid, c, &retry)
+    let root =
+        crate::support::topology_probe::root_of(&backend, &manifest, &tree_key_for(bucket)).await;
+    for (idx, &peer) in peers.iter().enumerate() {
+        let centroid = crate::support::topology_probe::edge_of(
+            &backend,
+            &manifest,
+            &tree_key_for(bucket),
+            root,
+            peer,
+        )
         .await
-        .expect("expose split");
-    let mut states: Vec<_> = bucket_leaves(&backend, index_id, bucket)
+        .expect("peer edge")
+        .centroid()[0];
+        for i in 0..7_u16 {
+            index
+                .insert(record_in_bucket(
+                    rid_u16(200 + (idx as u16) * 20 + i),
+                    centroid + f32::from(i) * 0.001,
+                    bucket,
+                ))
+                .await
+                .expect("insert");
+        }
+        let exposed = split::expose_targets(&backend, &manifest, tid, peer, &retry)
+            .await
+            .expect("expose split");
+        assert!(
+            matches!(exposed, split::TargetExposure::Exposed { .. }),
+            "expected peer {peer:?} to expose split, got {exposed:?}"
+        );
+    }
+    let remaining_ready: Vec<_> = bucket_leaves(&backend, index_id, bucket)
         .await
         .into_iter()
-        .filter(|(pk, _, _)| *pk == c || sources.contains(pk))
-        .map(|(_, state, _)| state)
+        .filter(|(_, state, _)| *state == PartitionState::Ready)
         .collect();
-    states.sort_by_key(|&state| state == PartitionState::DrainingSplit);
-    let mut expected = vec![PartitionState::Merging; sources.len()];
-    expected.push(PartitionState::DrainingSplit);
-    assert_eq!(states, expected);
+    assert_eq!(
+        remaining_ready,
+        vec![(source, PartitionState::Ready, 2)],
+        "only `source` should remain Ready"
+    );
     seed.shutdown().await.expect("shutdown seed");
 
-    // `c`'s drain stays blocked, so neither source gains a `Ready` target.
-    let mut prefix = keys::leaf_center_key(index_id, tid, c);
-    prefix.pop();
-    let gates = Arc::new(vec![ScanGate::new(prefix, true)]);
+    let gates = Arc::new(
+        peers
+            .iter()
+            .map(|&peer| {
+                let mut prefix = keys::leaf_center_key(index_id, tid, peer);
+                prefix.pop();
+                ScanGate::new(prefix, true)
+            })
+            .collect::<Vec<_>>(),
+    );
     let gated = ScanGated {
         inner: backend.clone(),
         gates: Arc::clone(&gates),
@@ -1128,14 +1183,16 @@ async fn stalled_merging_sources_under_probe_deferral_go_quiet() {
     let runtime = Runtime::new(gated, config).expect("runtime");
     let _index = runtime.open_index("pingpong").await.expect("open index");
     let deadline = Instant::now() + Duration::from_secs(5);
-    while fixup_stat(&runtime, "stalled") < sources.len() as u64 {
+    while fixup_stat(&runtime, "stalled") == 0 {
         assert!(Instant::now() < deadline, "{runtime:?}");
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     // Probe deferrals (at most 125 ms each) resolve within a few intervals;
     // afterwards no scan or turn runs.
     assert_turns_go_quiet(&runtime, Duration::from_millis(1_500)).await;
-    gates[0].release();
+    for gate in gates.iter() {
+        gate.release();
+    }
     runtime.shutdown().await.expect("shutdown");
 }
 
@@ -1567,9 +1624,10 @@ async fn crash_restart_recovers_all_actionable_and_intermediate_states_without_s
         }
     }
 
-    // Bucket 4: place the undersized leaf into durable Merging state.
+    // Bucket 4: complete the leaf merge so its level-2 root is left with a
+    // single child awaiting collapse after crash recovery.
     let tid_4 = crate::support::builders::tree_id_of(&backend, &manifest, &tree_key_for(4)).await;
-    merge::begin_merge(
+    merge::advance(
         &backend,
         &manifest,
         tid_4,
@@ -1577,7 +1635,7 @@ async fn crash_restart_recovers_all_actionable_and_intermediate_states_without_s
         &retry,
     )
     .await
-    .expect("begin merge bucket 4");
+    .expect("merge bucket 4 leaf");
 
     // Confirm all expected states exist before dropping the seeding Runtime.
     let before = audit::list_partitions(&backend, index_id)
@@ -1587,8 +1645,14 @@ async fn crash_restart_recovers_all_actionable_and_intermediate_states_without_s
     assert!(has_state(PartitionState::Ready));
     assert!(has_state(PartitionState::DrainingSplit));
     assert!(has_state(PartitionState::ReceivingSplit));
-    assert!(has_state(PartitionState::Merging));
-    assert_eq!(maintenance_hint_count(&backend, index_id).await, 4);
+    assert!(
+        before.iter().any(|(tk, _, h)| *tk == tree_key_for(4)
+            && h.is_root()
+            && h.level() == 2
+            && h.entry_count() == 1),
+        "bucket 4 root should await collapse"
+    );
+    assert!(maintenance_hint_count(&backend, index_id).await >= 4);
 
     // Simulate process crash / full Runtime drop (all in-memory state lost).
     seed_runtime.shutdown().await.expect("shutdown seed");

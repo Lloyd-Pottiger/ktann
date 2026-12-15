@@ -76,7 +76,7 @@ pending key coalesces; a duplicate offer of a running key, whether direct or
 admitted from a `HintScanner` page, also coalesces but requeues the key when
 its turn ends settled, stalled, or yielded, because that turn may have read its
 snapshot before the offering commit and settled or stalled on stale state. A
-turn stalls when a merge (a `Merging` source or a `Ready` merge candidate) has
+turn stalls when an undersized `Ready` merge candidate has
 no legal same-level `Ready` target. Without such an offer a stalled key stays
 parked, out of the queue with its hint still marked, until a hint scan
 re-admits it: a same-tree topology completion in this Runtime commits, so its
@@ -84,9 +84,16 @@ index's confirmation scan (below) re-admits the source about `1 s` later, or
 marks it for rerun if its stalled turn is still running; a completion in
 another Runtime releases it through the periodic sweep or that peer's own
 confirmation scan, which admits the source to the peer's queue. A stalled turn
-commits nothing and arms no scan, so stalled keys go quiet. A failed turn is
-not requeued but retried under jittered error backoff. Queue full or
-worker loss is observable without affecting correctness.
+commits nothing and arms no scan, so stalled keys go quiet. A turn whose atomic
+merge hits concurrent epoch or target contention returns
+`FixupExecution::Contended`: it is not immediately requeued and does not advance
+index-wide error backoff, but instead arms a bounded per-partition half-jittered
+exponential cooldown (`500 ms -> 30 s`) in `ScannerControl` that suppresses
+re-admission of that merge until it expires (clearing and bypassing immediately
+if the partition grows above its split threshold or settles) and schedules a
+scanner wakeup so convergence holds even with `background_hint_sweep = None`. A
+failed turn is not requeued but retried under jittered error backoff. Queue
+full or worker loss is observable without affecting correctness.
 
 Every actionable partition carries an advisory zero-value `MaintenanceHint` key
 (`0x08`, hash-sharded by a `u16` `xxh3_64(tree_id_be || pk_be)` bucket prefix):
@@ -148,8 +155,8 @@ maintenance-state allocation; topology still remains searchable.
 Persistent headers carry no wall-clock timestamps and recovery never depends on
 synchronized clocks across hosts. Instead, `HintScanner` privately maintains a
 bounded `last_seen` map (capped at `fixup_queue_capacity`) storing observed
-`(state, entry_count)` snapshots for externally rediscovered `DrainingSplit` or
-`Merging` partitions that are not already admitted in `FixupQueue`, plus a
+`(state, entry_count)` snapshots for externally rediscovered `DrainingSplit`
+partitions that are not already admitted in `FixupQueue`, plus a
 bounded `retry_owned` set for keys whose local worker hit a transient error.
 When `last_seen` is full, a new observation evicts only the least recently
 touched stale entry (`now >= ready_at + interval`, or already taken over) and
@@ -166,8 +173,7 @@ is otherwise dropped so fresh observations deterministically reach takeover:
   update the snapshot and re-defer; if unchanged after the full interval, the
   remote writer stalled or crashed — admit to `FixupQueue` immediately, keeping
   the observation (evictable at once) so later sightings with the same `state`
-  and `entry_count` admit without another deferral. Stalled `Merging` sources
-  therefore do not re-arm each other's deferred rescans.
+  and `entry_count` admit without another deferral.
 - **No self-deferral & zero-interval override**: foreground offers, follow-ups,
   and yielded continuations enter `FixupQueue` directly without passing through
   `HintScanner`, already-admitted partitions are skipped by the probe, and

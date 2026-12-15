@@ -232,17 +232,15 @@ pub enum PartitionState {
     ReceivingSplit,
     /// The source is draining into two published targets.
     DrainingSplit,
-    /// The source is draining into reselected Ready targets.
-    Merging,
 }
 
 impl PartitionState {
     /// Whether a leaf in this state accepts foreground writes and structural
     /// move-ins.
     ///
-    /// A `DrainingSplit` or `Merging` source accepts move-outs only: its
-    /// entries are leaving, and its exact zero count is the completion proof
-    /// that no insert may race.
+    /// A `DrainingSplit` source accepts move-outs only: its entries are
+    /// leaving, and its exact zero count is the completion proof that no
+    /// insert may race.
     pub(crate) const fn accepts_writes(self) -> bool {
         matches!(self, Self::Ready | Self::ReceivingSplit)
     }
@@ -407,7 +405,7 @@ impl PartitionHeader {
             };
         }
         match self.transition {
-            PartitionTransition::Ready | PartitionTransition::Merging => {}
+            PartitionTransition::Ready => {}
             PartitionTransition::ReceivingSplit { source } => {
                 if source == partition {
                     return Err(corrupt());
@@ -866,8 +864,6 @@ pub enum PartitionTransition {
         /// The right target.
         right: PartitionKey,
     },
-    /// A source is draining into targets reselected per batch.
-    Merging,
 }
 
 impl PartitionTransition {
@@ -878,7 +874,6 @@ impl PartitionTransition {
             Self::Ready => PartitionState::Ready,
             Self::ReceivingSplit { .. } => PartitionState::ReceivingSplit,
             Self::DrainingSplit { .. } => PartitionState::DrainingSplit,
-            Self::Merging => PartitionState::Merging,
         }
     }
 }
@@ -1047,7 +1042,7 @@ pub(super) fn encode_partition_header(encoder: &mut Encoder, header: StoredHeade
     encoder.u64(header.parent_hint().map_or(0, PartitionKey::get));
     encoder.u8(encode_state_kind(transition.state()));
     match transition {
-        PartitionTransition::Ready | PartitionTransition::Merging => {}
+        PartitionTransition::Ready => {}
         PartitionTransition::ReceivingSplit { source } => encoder.u64(source.get()),
         PartitionTransition::DrainingSplit { left, right } => {
             encoder.u64(left.get());
@@ -1080,7 +1075,6 @@ pub(super) fn decode_partition_header(decoder: &mut Decoder) -> Result<StoredHea
             left: decoder.partition_key()?,
             right: decoder.partition_key()?,
         },
-        PartitionState::Merging => PartitionTransition::Merging,
     };
     validate_transition(transition).map_err(|_| corrupt())?;
     match level {
@@ -1159,7 +1153,6 @@ const fn encode_state_kind(kind: PartitionState) -> u8 {
         PartitionState::Ready => 0,
         PartitionState::ReceivingSplit => 1,
         PartitionState::DrainingSplit => 2,
-        PartitionState::Merging => 3,
     }
 }
 
@@ -1168,7 +1161,6 @@ fn decode_state_kind(tag: u8) -> Result<PartitionState> {
         0 => Ok(PartitionState::Ready),
         1 => Ok(PartitionState::ReceivingSplit),
         2 => Ok(PartitionState::DrainingSplit),
-        3 => Ok(PartitionState::Merging),
         _ => Err(corrupt()),
     }
 }

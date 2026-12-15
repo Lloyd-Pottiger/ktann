@@ -1,9 +1,10 @@
 //! Persistent lightweight Structure Maintenance hints.
 //!
 //! An actionable partition — an oversized `Ready` partition, an undersized
-//! non-root `Ready` partition, or a `DrainingSplit` or `Merging` source —
-//! carries a zero-value [`LogicalKey::MaintenanceHint`] under the owning
-//! Logical Index's hash-sharded hint prefix (`0x07`). Topology transactions update hints
+//! non-root `Ready` partition, a single-child internal root, or a
+//! `DrainingSplit` source — carries a zero-value [`LogicalKey::MaintenanceHint`]
+//! under the owning Logical Index's hash-sharded hint prefix (`0x08`). Topology
+//! transactions update hints
 //! atomically with the Header transitions they commit. Writers never see a
 //! leaf's exact count, so concurrent writers can jointly push a leaf across a
 //! threshold without any of them observing it: every leaf count change and
@@ -32,10 +33,11 @@ use crate::storage::{
 /// Classifies one committed Header into its actionable Structure Maintenance
 /// state machine without reading any additional persistent state.
 ///
-/// Roots (`header.is_root()`) never merge. Intermediate split/merge source
-/// states remain actionable regardless of count, while `ReceivingSplit` targets
-/// cannot advance independently (their `DrainingSplit` source owns the hint
-/// until completion promotes both targets to `Ready`).
+/// Level-1 roots never merge; internal roots (`level > 1`) with a single
+/// remaining child collapse atomically onto that child via the merge driver.
+/// `DrainingSplit` sources remain actionable regardless of count, while
+/// `ReceivingSplit` targets cannot advance independently (their `DrainingSplit`
+/// source owns the hint until completion promotes both targets to `Ready`).
 #[must_use]
 pub(crate) fn classify(config: &IndexConfig, header: PartitionHeader) -> Option<FixupKind> {
     match header.state() {
@@ -45,13 +47,17 @@ pub(crate) fn classify(config: &IndexConfig, header: PartitionHeader) -> Option<
             Some(FixupKind::Split)
         }
         PartitionState::Ready
+            if header.is_root() && header.level() > 1 && header.entry_count() == 1 =>
+        {
+            Some(FixupKind::Merge)
+        }
+        PartitionState::Ready
             if !header.is_root()
                 && header.entry_count() < config.min_partition_entries(header.level()) =>
         {
             Some(FixupKind::Merge)
         }
         PartitionState::DrainingSplit => Some(FixupKind::Split),
-        PartitionState::Merging => Some(FixupKind::Merge),
         PartitionState::Ready | PartitionState::ReceivingSplit => None,
     }
 }
@@ -358,21 +364,28 @@ mod tests {
                 );
             }
         }
+        // Level-1 roots never merge; internal roots with 1 child collapse.
+        for level in [2, 4] {
+            let single_child_root =
+                PartitionHeader::new(level, 1, 0, None, PartitionTransition::Ready).unwrap();
+            assert_eq!(classify(&config, single_child_root), Some(FixupKind::Merge));
+            let two_child_root =
+                PartitionHeader::new(level, 2, 0, None, PartitionTransition::Ready).unwrap();
+            assert_eq!(classify(&config, two_child_root), None);
+        }
+        let leaf_root = PartitionHeader::new(1, 1, 0, None, PartitionTransition::Ready).unwrap();
+        assert_eq!(classify(&config, leaf_root), None);
     }
 
     #[test]
     fn eligibility_keeps_source_states() {
         let config = config();
         let child = PartitionKey::new(2).expect("child");
-        for transition in [
-            PartitionTransition::DrainingSplit {
-                left: PartitionKey::new(3).unwrap(),
-                right: PartitionKey::new(4).unwrap(),
-            },
-            PartitionTransition::Merging,
-        ] {
-            assert!(is_actionable(&config, header(child, 4, transition)));
-        }
+        let draining = PartitionTransition::DrainingSplit {
+            left: PartitionKey::new(3).unwrap(),
+            right: PartitionKey::new(4).unwrap(),
+        };
+        assert!(is_actionable(&config, header(child, 4, draining)));
     }
 
     #[test]

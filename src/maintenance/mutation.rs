@@ -21,12 +21,13 @@
 //!   read `TreeManifest` for the authoritative root; every visited internal
 //!   partition is read once per attempt, and all descent authority reads stay
 //!   plain (`Snapshot`) regardless of `write_beam_size` so unchosen siblings
-//!   and `DrainingSplit` / `Merging` sources are never protected; only the
+//!   and `DrainingSplit` sources are never protected; only the
 //!   final chosen target leaves' structural `Header`s are protected after the
-//!   combined prefetch. A descent that meets a `Merging` partition reselects a current
-//!   same-level `Ready` target via bounded O(log N) descent (ADR 0008); when
-//!   no `Ready` target exists the attempt rolls back and retries under the
-//!   shared [`RetryPolicy`], surfacing `ContentionExhausted` on exhaustion.
+//!   combined prefetch. A descent that meets an empty non-root internal
+//!   partition reselects a populated same-level `Ready` peer via bounded
+//!   O(log N) descent; when none exists the attempt rolls back and retries
+//!   under the shared [`RetryPolicy`], surfacing `ContentionExhausted` on
+//!   exhaustion.
 //! - **Writes.** Immutable `VectorRecord` and `OpaquePayload` bytes are
 //!   pre-encoded once per operation in `PreparedRecord` (each `LeafEntry` is
 //!   encoded per attempt against its routed target's `LeafCenter`) and queued
@@ -364,8 +365,8 @@ enum RouteAll {
     /// Lazy multi-tree creation needs `usize` pre-reserved `TreeId`s from
     /// [`KeyPool`] outside this foreground attempt.
     NeedsTreeIds(usize),
-    /// A `Merging` leaf blocked routing and no `Ready` same-level target
-    /// exists.
+    /// An empty non-root internal partition blocked routing and no populated
+    /// `Ready` same-level peer exists.
     NoReadyMergeTarget,
 }
 

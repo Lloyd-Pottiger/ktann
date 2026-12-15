@@ -392,7 +392,6 @@ impl<'m> Context<'m> {
                     PartitionState::Ready => &mut states.ready,
                     PartitionState::ReceivingSplit => &mut states.receiving_split,
                     PartitionState::DrainingSplit => &mut states.draining_split,
-                    PartitionState::Merging => &mut states.merging,
                 };
                 *count = count.saturating_add(1);
             }

@@ -80,7 +80,7 @@ immutable read snapshots and optimistic write transactions. Each
 `MemoryBackend::new()` creates an isolated Backend Namespace; clones share it.
 Commits validate protected point reads (including absent-key ABA changes), cap
 conflict history at 100,000 key references / 8 MiB of key bytes, enforce 10,000-byte
-keys, 100,000-byte values, and 10,000 mutations / 1 MiB mutation budgets, and
+keys, 100,000-byte values, and 10,000 mutations / 9,000,000-byte mutation budgets, and
 support transactional `clear_range`. See the
 [Memory adapter guide](../../ktann-memory/README.md) and
 [ADR 0024](../adr/0024-production-memory-adapter.md).
@@ -232,7 +232,7 @@ encodings return `Corruption`.
 | `0x04` | `VectorRecord` | `[f32 LE; dim]`, `[TypedValue; schema.fields().len()]` (Record ID is in the key; field count comes from `IndexManifest`) |
 | `0x05` | `OpaquePayload` | `sized32` raw bytes |
 | `0x06` | `RecordLocation` | `u64 BE` `TreeId`, `u64 BE` leaf `PartitionKey` (17B fixed total) |
-| `0x07` | `PartitionHeader` | Structure (13B + transition): `u32` level (immutable), `u64` advisory `parent_hint` (`0` iff current tree root, which must be `Ready`), `u8` state (`0=Ready` +0B, `1=ReceivingSplit` +`u64 source`, `2=DrainingSplit` +`u64 left, right`, `3=Merging` +0B); internal (`level > 1`): +28B (`u32` count, `u64` `cache_epoch`, 16B big-endian homomorphic `child_digest`) |
+| `0x07` | `PartitionHeader` | Structure (13B + transition): `u32` level (immutable), `u64` advisory `parent_hint` (`0` iff current tree root, which must be `Ready`), `u8` state (`0=Ready` +0B, `1=ReceivingSplit` +`u64 source`, `2=DrainingSplit` +`u64 left, right`; unassigned tags including `3` fail closed); internal (`level > 1`): +28B (`u32` count, `u64` `cache_epoch`, 16B big-endian homomorphic `child_digest`) |
 | `0x09` | `ChildEntry` | `[u8; 8 + dim]` absolute `i8` centroid code ([Search](search.md#1-vector-and-distance-semantics)), `f64 BE` dispersion in `[0, 1]` (`-0.0` rejected; child `PartitionKey` is in the key) |
 | `0x0a` | `LeafEntry` | `[TypedValue; non_tree_key_fields]` (no count prefix; 0B on pure-vector/TK-only), `[u8; 20 + B * 8 * ceil(dim / 64)]` center-relative RaBitQ code (`B = 2` for `dim <= 256`, `B = 1` for `dim > 256`; [Search](search.md#22-leaf-entry-code); Record ID is in the key) |
 | `0x0c` | `LeafCenter` | `[u8; 8 + dim]` absolute `i8` RaBitQ code of the leaf's encoding center ([Search](search.md#21-leaf-encoding-center)) |
@@ -251,10 +251,10 @@ Key structural invariants on serving values:
   and the key provide them.
   `level == 0` is rejected fail-closed, `parent_hint == 0` iff the partition is
   the tree's current `Ready` root named by `TreeManifest` (any non-zero
-  `PartitionKey` may be root; a root in `DrainingSplit`, `ReceivingSplit`, or
-  `Merging` is rejected fail-closed), and non-root `parent_hint` is an advisory
+  `PartitionKey` may be root; a root in `DrainingSplit` or `ReceivingSplit`
+  is rejected fail-closed), and non-root `parent_hint` is an advisory
   hint set on partition creation, root demotion, or Bulk Build, refreshed
-  when a split or merge start rewrites the partition's own `Header`, and never
+  when split exposure rewrites the partition's own `Header`, and never
   rewritten when an ancestor splits or merges.
 - **Structure and Leaf Counter**: `Header` holds partition structure and is
   written only by Structure Maintenance, Bulk Build, and tree creation. A

@@ -21,7 +21,8 @@ use std::time::{Duration, Instant};
 
 use xxhash_rust::xxh3::xxh3_64;
 
-use crate::api::{Error, ErrorKind, LogicalIndexId, RuntimeConfig};
+use crate::api::{Error, ErrorKind, IndexConfig, LogicalIndexId, RuntimeConfig};
+use crate::observe::labels::{FixupExecution, FixupKind};
 use crate::observe::{metrics, trace};
 use crate::storage::backend::{Backend, ScanLimits};
 use crate::storage::maintenance_hints::HintedPartitions;
@@ -41,6 +42,10 @@ const MAX_TRACKED_INDEXES: usize = 1_024;
 /// `ktann-bench`'s settlement stall window (`HINT_CONFIRMATION_WINDOW` in
 /// `benchmarks/src/runner/construction.rs`) must exceed it.
 const HINT_CONFIRMATION_DELAY: Duration = Duration::from_secs(1);
+/// Initial per-partition exponential cooldown after a contended atomic merge
+/// (`500 ms -> 1 s -> ... -> 30 s`, half-jittered) so hot underfull leaves do
+/// not spin maintenance workers during continuous churn.
+const MERGE_COOLDOWN_BASE: Duration = Duration::from_millis(500);
 const HINT_SCAN_PAGE_ITEMS: usize = 64;
 const HINT_SCAN_PAGE_BYTES: usize = 64 * 1024;
 const RESCAN_MAX_BACKOFF: Duration = Duration::from_secs(30);
@@ -208,6 +213,13 @@ impl TrackedIndex {
     }
 }
 
+/// Per-partition exponential cooldown after a contended atomic merge.
+#[derive(Clone, Copy, Debug)]
+struct MergeCooldown {
+    until: Instant,
+    attempts: u32,
+}
+
 /// Bounded scan-control state shared under its own mutex (strictly disjoint
 /// from `FixupQueue` and never held across `.await`).
 pub(super) struct ScannerControl {
@@ -222,6 +234,9 @@ pub(super) struct ScannerControl {
     /// transient error and must bypass remote-progress deferral on rescan.
     /// Any later turn of the key, or a scan page naming it, removes it.
     retry_owned: HashSet<FixupKey>,
+    /// Bounded (`<= capacity`) per-partition exponential cooldown for hot
+    /// underfull partitions whose atomic merge deferred on contention.
+    merge_cooldown: HashMap<FixupKey, MergeCooldown>,
     pruned_indexes: Vec<LogicalIndexId>,
     capacity: usize,
     touch_seq: u64,
@@ -237,6 +252,7 @@ impl ScannerControl {
             next_sweep_at: None,
             armed_deadline: None,
             retry_owned: HashSet::new(),
+            merge_cooldown: HashMap::new(),
             pruned_indexes: Vec::new(),
             capacity,
             touch_seq: 0,
@@ -273,6 +289,7 @@ impl ScannerControl {
     pub(super) fn unregister_index(&mut self, index: LogicalIndexId) {
         self.tracked_indexes.remove(&index);
         self.retry_owned.retain(|key| key.index != index);
+        self.merge_cooldown.retain(|key, _| key.index != index);
         if self.pruned_indexes.len() < MAX_TRACKED_INDEXES {
             self.pruned_indexes.push(index);
         }
@@ -340,6 +357,20 @@ impl ScannerControl {
         // Only a transient failure (re-inserted below) keeps the key exempt
         // from remote-progress deferral.
         self.retry_owned.remove(&offer.key);
+        if out.execution == FixupExecution::Contended {
+            let until = self.record_merge_cooldown(offer.key, now);
+            if !self.tracked_indexes.contains_key(&index) {
+                self.ensure_tracked(Arc::clone(&offer.manifest), false);
+            }
+            if let Some(entry) = self.tracked_indexes.get_mut(&index)
+                && entry.schedule_at(until)
+                && self.needs_wake_for(until)
+            {
+                eff.wake_scanner = true;
+            }
+        } else {
+            self.merge_cooldown.remove(&offer.key);
+        }
         // Only a turn that may have committed can have left hints elsewhere
         // or unblocked a stalled merge (a topology completion gives same-tree
         // sources a `Ready` target); the scan re-admits stalled sources, whose
@@ -374,46 +405,92 @@ impl ScannerControl {
         eff
     }
 
-    /// Consumes the retry ownership of every partition `page` names, returning
-    /// the keys of its in-flight (`DrainingSplit` or `Merging`) partitions
-    /// that a transient failure left owned. Dropping ownership for every other
-    /// named key, actionable or stale, keeps keys whose partitions moved on
-    /// from occupying the bounded set.
-    pub(super) fn take_retry_owned(
+    /// Advances the bounded per-partition exponential merge cooldown for `key`
+    /// (`500 ms -> 1 s -> ... -> 30 s`, half-jittered) and returns its wakeup
+    /// deadline. Evicts the oldest expired entry (or earliest deadline) when at
+    /// capacity so cooldown state stays `O(capacity)`.
+    fn record_merge_cooldown(&mut self, key: FixupKey, now: Instant) -> Instant {
+        let prev_attempts = self.merge_cooldown.get(&key).map_or(0, |c| c.attempts);
+        let interval = backoff_interval(MERGE_COOLDOWN_BASE, RESCAN_MAX_BACKOFF, prev_attempts);
+        let until = now + half_jitter(interval);
+        let next = MergeCooldown {
+            until,
+            attempts: prev_attempts.saturating_add(1),
+        };
+        if let Some(existing) = self.merge_cooldown.get_mut(&key) {
+            *existing = next;
+        } else if self.capacity > 0 {
+            if self.merge_cooldown.len() >= self.capacity {
+                let victim = self
+                    .merge_cooldown
+                    .iter()
+                    .filter(|(_, c)| c.until <= now)
+                    .min_by_key(|(_, c)| c.until)
+                    .or_else(|| self.merge_cooldown.iter().min_by_key(|(_, c)| c.until))
+                    .map(|(k, _)| *k);
+                if let Some(victim) = victim {
+                    self.merge_cooldown.remove(&victim);
+                }
+            }
+            self.merge_cooldown.insert(key, next);
+        }
+        until
+    }
+
+    /// Consumes retry ownership and evaluates active per-partition merge
+    /// cooldowns for one scanned hint page under one `ScannerControl` lock.
+    ///
+    /// Returns `(retry_owned, cooled_down)` where `retry_owned` names in-flight
+    /// `DrainingSplit` partitions exempt from remote-progress deferral and
+    /// `cooled_down` maps merge-actionable keys whose cooldown has not yet
+    /// elapsed to their wakeup deadlines. Keys that grew into splits or became
+    /// stale clear their cooldown immediately.
+    pub(super) fn take_scan_control(
         &mut self,
         index: LogicalIndexId,
+        config: &IndexConfig,
         page: &HintedPartitions,
-    ) -> HashSet<FixupKey> {
+        now: Instant,
+    ) -> (HashSet<FixupKey>, HashMap<FixupKey, Instant>) {
         let mut owned = HashSet::new();
-        if self.retry_owned.is_empty() {
-            return owned;
+        let mut cooled_down = HashMap::new();
+        if self.retry_owned.is_empty() && self.merge_cooldown.is_empty() {
+            return (owned, cooled_down);
         }
-        let key = |tree_id, partition| FixupKey {
+        let make_key = |tree_id, partition| FixupKey {
             index,
             tree_id,
             partition,
         };
         for &(tree_id, partition, header) in &page.actionable {
-            let key = key(tree_id, partition);
-            if self.retry_owned.remove(&key)
-                && matches!(
-                    header.state(),
-                    PartitionState::DrainingSplit | PartitionState::Merging
-                )
-            {
+            let key = make_key(tree_id, partition);
+            if self.retry_owned.remove(&key) && header.state() == PartitionState::DrainingSplit {
                 owned.insert(key);
+            }
+            if let Some(cooldown) = self.merge_cooldown.get(&key).copied() {
+                if maintenance_hints::classify(config, header) == Some(FixupKind::Merge) {
+                    if now < cooldown.until {
+                        cooled_down.insert(key, cooldown.until);
+                    }
+                } else {
+                    // The partition grew past `max` (Split) — never delay a split.
+                    self.merge_cooldown.remove(&key);
+                }
             }
         }
         for &(tree_id, partition) in &page.stale {
-            self.retry_owned.remove(&key(tree_id, partition));
+            let key = make_key(tree_id, partition);
+            self.retry_owned.remove(&key);
+            self.merge_cooldown.remove(&key);
         }
-        owned
+        (owned, cooled_down)
     }
 
     pub(super) fn close_for_shutdown(&mut self) {
         self.closed = true;
         self.tracked_indexes.clear();
         self.retry_owned.clear();
+        self.merge_cooldown.clear();
         self.pruned_indexes.clear();
         self.next_sweep_at = None;
         self.armed_deadline = None;
@@ -578,9 +655,7 @@ impl RemoteProbeTable {
     /// so fresh entries deterministically reach takeover.
     ///
     /// Takeover keeps the observation, made evictable at once: a later sighting
-    /// of the same state and count (no progress since, e.g. a stalled `Merging`
-    /// source) admits again without another deferral, so stalled sources do
-    /// not keep re-arming each other's deferred rescans.
+    /// of the same state and count admits again without another deferral.
     fn probe(
         &mut self,
         key: &FixupKey,
@@ -589,10 +664,7 @@ impl RemoteProbeTable {
         config: &RuntimeConfig,
         now: Instant,
     ) -> Option<Duration> {
-        if !matches!(
-            header.state(),
-            PartitionState::DrainingSplit | PartitionState::Merging
-        ) {
+        if header.state() != PartitionState::DrainingSplit {
             self.last_seen.remove(key);
             return None;
         }
@@ -747,9 +819,11 @@ async fn run_scan_page<B: Backend>(
             shuffle_hints(&mut hinted.actionable);
             let has_more = ring.advance(next_cursor, !hinted.actionable.is_empty());
 
-            // Extract local retry ownership for in-flight items before locking
-            // `FixupQueue` so `control` and `queue` locks stay strictly disjoint.
-            let retry_owned = lock(&maint.control).take_retry_owned(index, &hinted);
+            // Extract local retry ownership and active per-partition merge
+            // cooldowns before locking `FixupQueue` so `control` and `queue`
+            // locks stay strictly disjoint.
+            let (retry_owned, cooled_down) =
+                lock(&maint.control).take_scan_control(index, manifest.config(), &hinted, now);
 
             let mut batch = AdmissionBatch::default();
             let mut delta = 0_isize;
@@ -765,6 +839,11 @@ async fn run_scan_page<B: Backend>(
                             tree_id,
                             partition,
                         };
+                        if let Some(&until) = cooled_down.get(&key) {
+                            deferred += 1;
+                            earliest_defer = Some(earliest_defer.map_or(until, |e| e.min(until)));
+                            continue;
+                        }
                         let admission = queue.admit_hinted(key, &manifest, || {
                             probes.probe(
                                 &key,
@@ -892,7 +971,7 @@ mod tests {
     }
 
     fn header(level: u32, count: u32, transition: PartitionTransition) -> PartitionHeader {
-        let parent = matches!(transition, PartitionTransition::Merging).then(|| pk(1));
+        let parent = (transition != PartitionTransition::Ready).then(|| pk(1));
         PartitionHeader::new(level, count, 0, parent, transition).expect("header")
     }
 
@@ -1094,11 +1173,10 @@ mod tests {
         let now = Instant::now();
         let config = RuntimeConfig::default().with_recovery_probe_interval(Duration::from_secs(60));
         let zero = RuntimeConfig::default().with_recovery_probe_interval(Duration::ZERO);
-        let merging = header(1, 10, PartitionTransition::Merging);
 
         assert!(
             probes
-                .probe(&offer(&m, 1, 99).key, merging, false, &zero, now)
+                .probe(&offer(&m, 1, 99).key, draining(10), false, &zero, now)
                 .is_none()
         );
         assert!(
@@ -1184,13 +1262,77 @@ mod tests {
             ],
             stale: vec![(tid(1), pk(4))],
         };
-        let owned = control.take_retry_owned(index, &page);
+        let (owned, cooled) = control.take_scan_control(index, m.config(), &page, now);
         assert_eq!(owned, HashSet::from([offer(&m, 1, 2).key]));
+        assert!(cooled.is_empty());
         assert!(control.retry_owned.is_empty());
 
         // The freed capacity admits new transient failures again.
         fail(&mut control, 5);
         assert!(control.retry_owned.contains(&offer(&m, 1, 5).key));
+    }
+
+    #[test]
+    fn merge_cooldown_grows_exponentially_bypasses_splits_and_clears_on_settle() {
+        let m = manifest(1);
+        let index = m.logical_index_id();
+        let config = RuntimeConfig::default();
+        let t0 = Instant::now();
+        let mut control = ScannerControl::new(2, None);
+        control.register_index(Arc::clone(&m), false, t0);
+
+        let contended = FixupOutcome {
+            execution: FixupExecution::Contended,
+            error: None,
+            followups: Vec::new(),
+            made_progress: false,
+            may_have_committed: false,
+        };
+        let off = offer(&m, 1, 7);
+        let eff = control.apply_worker_outcome(&off, &contended, false, &config, t0);
+        assert!(eff.wake_scanner);
+        assert_eq!(control.tracked_indexes[&index].consecutive_error_rescans, 0);
+        let first_until = control.merge_cooldown[&off.key].until;
+        assert!(first_until >= t0 + MERGE_COOLDOWN_BASE / 2);
+
+        // Merge-actionable scan before cooldown expires defers it.
+        let underfull = PartitionHeader::new(1, 5, 1, Some(pk(1)), PartitionTransition::Ready)
+            .expect("underfull leaf");
+        let page = HintedPartitions {
+            actionable: vec![(tid(1), pk(7), underfull)],
+            stale: Vec::new(),
+        };
+        let (_, cooled) = control.take_scan_control(index, m.config(), &page, t0);
+        assert_eq!(cooled.get(&off.key), Some(&first_until));
+
+        // Once the leaf grows oversized (Split), cooldown clears immediately.
+        let oversized = PartitionHeader::new(
+            1,
+            m.config().max_leaf_partition_entries() + 1,
+            2,
+            Some(pk(1)),
+            PartitionTransition::Ready,
+        )
+        .expect("oversized leaf");
+        let split_page = HintedPartitions {
+            actionable: vec![(tid(1), pk(7), oversized)],
+            stale: Vec::new(),
+        };
+        let (_, cooled) = control.take_scan_control(index, m.config(), &split_page, t0);
+        assert!(cooled.is_empty());
+        assert!(!control.merge_cooldown.contains_key(&off.key));
+
+        // Repeated Contended turns stay bounded by capacity and grow backoff.
+        control.apply_worker_outcome(&off, &contended, false, &config, t0);
+        control.apply_worker_outcome(&off, &contended, false, &config, t0);
+        assert_eq!(control.merge_cooldown[&off.key].attempts, 2);
+        control.apply_worker_outcome(&offer(&m, 1, 8), &contended, false, &config, t0);
+        control.apply_worker_outcome(&offer(&m, 1, 9), &contended, false, &config, t0);
+        assert_eq!(control.merge_cooldown.len(), 2);
+
+        // Settling clears the key's cooldown.
+        control.apply_worker_outcome(&offer(&m, 1, 9), &outcome(None, true), false, &config, t0);
+        assert!(!control.merge_cooldown.contains_key(&offer(&m, 1, 9).key));
     }
 
     #[test]

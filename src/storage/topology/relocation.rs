@@ -30,10 +30,10 @@ use super::{
 /// The structure-protected source and validated targets of one drain batch,
 /// passed to relocation so it re-reads and re-validates no `Header`.
 ///
-/// Constructed only by [`lock_split_targets`] and [`lock_ready_targets`],
-/// which protect every target's structural `Header` and validate it against
-/// the locked source, or by `read_ready_targets` for an atomic merge that
-/// protects the same `Header`s once admitted; relocation trusts the pairing.
+/// Constructed only by [`lock_split_targets`], which protects every target's
+/// structural `Header` and validates it against the locked source, or by
+/// `read_ready_targets` for an atomic merge that protects the same `Header`s;
+/// relocation trusts the pairing.
 #[derive(Clone, Debug)]
 pub struct LockedTargets {
     source: PartitionKey,
@@ -290,9 +290,9 @@ pub async fn lock_split_targets<T: WriteTxn>(
 /// it, validated as a `Ready` merge target at `source_header`'s level.
 ///
 /// A target that left `Ready`, or vanished through its own completed merge,
-/// returns `Ok(None)` so the caller can reselect targets or fall back; a
-/// level mismatch is Corruption. A caller that commits a relocation protects
-/// every returned target's structural `Header` (see [`lock_ready_targets`]).
+/// returns `Ok(None)` so the caller can reselect targets; a level mismatch is
+/// Corruption. A caller that commits a relocation protects every returned
+/// target's structural `Header`.
 pub(super) async fn read_ready_targets<R: LogicalReader>(
     reader: &mut R,
     manifest: &IndexManifest,
@@ -328,35 +328,6 @@ pub(super) async fn read_ready_targets<R: LogicalReader>(
         role: TargetRole::Merge,
         targets: ready,
     }))
-}
-
-/// Reads the `Ready` merge targets of the `Merging` `source` like
-/// `read_ready_targets`, then protects each returned target's structural
-/// `Header` so a concurrent target transition aborts the relocation.
-/// Internal targets carry their complete authority in that `Header`, which
-/// internal relocation rewrites. A source that is not `Merging` is
-/// Corruption.
-pub async fn lock_ready_targets<T: WriteTxn>(
-    txn: &mut WriteLogicalTxn<'_, T>,
-    tree_id: TreeId,
-    source: PartitionKey,
-    source_header: PartitionHeader,
-    targets: &[PartitionKey],
-) -> Result<Option<LockedTargets>> {
-    if source_header.transition() != PartitionTransition::Merging {
-        return Err(corrupt());
-    }
-    let manifest = txn.require_manifest()?;
-    let Some(ready) =
-        read_ready_targets(txn, manifest, tree_id, source, source_header, targets).await?
-    else {
-        return Ok(None);
-    };
-    let keys: Vec<LogicalKey> = ready
-        .header_keys(manifest.logical_index_id(), tree_id)
-        .collect();
-    txn.protect(&keys)?;
-    Ok(Some(ready))
 }
 
 /// Stages verbatim moves of raw leaf entries from `targets`' source into its
@@ -432,8 +403,8 @@ pub(super) async fn stage_leaf_moves<T: WriteTxn>(
 /// record's `RecordLocation`, its single conflict anchor, is protected. Every
 /// transaction that rewrites or deletes a Leaf Entry also writes its
 /// `RecordLocation`, so a present entry stays exactly as read until the batch
-/// commits, and a drained (`DrainingSplit` or `Merging`) source never gains
-/// entries, so an absent one needs no protection.
+/// commits, and a `DrainingSplit` source never gains entries, so an absent one
+/// needs no protection.
 pub async fn read_raw_leaf_drain_candidates<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
     tree_id: TreeId,
@@ -496,8 +467,7 @@ pub async fn read_raw_leaf_drain_candidates<T: WriteTxn>(
 }
 
 /// Atomically relocates pre-validated raw `LeafEntry` bytes from the locked
-/// level-1 source of `targets` (`DrainingSplit` or `Merging`) into its locked
-/// targets.
+/// level-1 `DrainingSplit` source of `targets` into its locked targets.
 ///
 /// Reads zero `VectorRecord`s and zero target `LeafEntry` absence checks; the
 /// caller already protected every moved entry's `RecordLocation`. Counts move through commutative counter adds (the source
@@ -573,14 +543,123 @@ pub async fn read_child_drain_candidates<T: WriteTxn>(
     Ok(slots)
 }
 
+/// Stages Child Entry moves from `targets`' internal source into its target
+/// partitions, updating each target's `Header`, `ChildDelta`, `child_digest`,
+/// and (for merge targets) `MaintenanceHint`. When `delete_source_entries` is
+/// `true` (split drain), also deletes each moved entry from `source` and
+/// returns `(source_removed_sorted, source_digest_removed)` for the caller to
+/// update `source`'s `Header`; atomic merge passes `false` because it clears
+/// `source`'s whole partition prefix.
+pub(super) fn stage_child_moves(
+    mutations: &mut MutationBuilder<'_>,
+    manifest: &IndexManifest,
+    tree_id: TreeId,
+    targets: &LockedTargets,
+    moves: &[(PartitionKey, ChildEntry, PartitionKey)],
+    delete_source_entries: bool,
+) -> Result<(Vec<PartitionKey>, MultisetDigest, Vec<PartitionKey>)> {
+    let LockedTargets {
+        source,
+        source_header,
+        role,
+        ..
+    } = *targets;
+    if source_header.level() <= 1 {
+        return Err(corrupt());
+    }
+    let index = manifest.logical_index_id();
+
+    let mut seen_children = BTreeSet::new();
+    for &(child, _, target) in moves {
+        if source == target
+            || !targets.targets.contains_key(&target)
+            || !seen_children.insert(child)
+        {
+            return Err(corrupt());
+        }
+    }
+    drop(seen_children);
+
+    let mut source_removed = if delete_source_entries {
+        Vec::with_capacity(moves.len())
+    } else {
+        Vec::new()
+    };
+    let mut source_digest_removed = MultisetDigest::ZERO;
+    let mut target_deltas: BTreeMap<PartitionKey, (Vec<PartitionKey>, MultisetDigest)> =
+        BTreeMap::new();
+    for (child, entry, target) in moves {
+        let child = *child;
+        let target = *target;
+        let entry_digest = child_entry_digest(child, entry.model());
+        if delete_source_entries {
+            source_removed.push(child);
+            source_digest_removed += entry_digest;
+        }
+        let (added, digest_added) = target_deltas.entry(target).or_default();
+        added.push(child);
+        *digest_added += entry_digest;
+        mutations.put(
+            LogicalKey::ChildEntry {
+                index,
+                tree_id,
+                partition: target,
+                child,
+            },
+            PersistentValue::ChildEntry(entry.clone()),
+        )?;
+        if delete_source_entries {
+            mutations.delete(LogicalKey::ChildEntry {
+                index,
+                tree_id,
+                partition: source,
+                child,
+            })?;
+        }
+    }
+
+    let mut followups = Vec::new();
+    for (target, (mut added, digest_added)) in target_deltas {
+        let initial = targets.header(target).ok_or_else(corrupt)?;
+        added.sort_unstable();
+        let added_u32 = u32::try_from(added.len()).map_err(|_| corrupt())?;
+        let updated = initial.apply_internal_membership_commit(
+            added_u32,
+            0,
+            digest_added,
+            MultisetDigest::ZERO,
+        )?;
+        stage_child_delta(
+            mutations,
+            index,
+            tree_id,
+            target,
+            updated.cache_epoch(),
+            added,
+            Vec::new(),
+        )?;
+        stage_header(mutations, index, tree_id, target, updated)?;
+        if role == TargetRole::Merge {
+            let config = manifest.config();
+            maintenance_hints::stage_transition(
+                mutations, config, index, tree_id, target, initial, updated,
+            )?;
+            if maintenance_hints::is_actionable(config, updated) {
+                followups.push(target);
+            }
+        }
+    }
+    source_removed.sort_unstable();
+    Ok((source_removed, source_digest_removed, followups))
+}
+
 /// Atomically moves one batch of verified `(child, entry, target)` Child
-/// Entries from the locked internal source (`level > 1`) of `targets` into
-/// its locked targets.
+/// Entries from the locked internal `DrainingSplit` source (`level > 1`) of
+/// `targets` into its locked targets.
 ///
 /// Performs zero additional reads: `targets` carries every protected
 /// `Header`. Updates exact counts, `ChildDelta`s, and `child_digest`s
-/// atomically, returning `(moved, followups)` where `followups` names any
-/// `Ready` merge target whose post-move Header is actionable.
+/// atomically.
 pub async fn relocate_child_entries<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
     tree_id: TreeId,
@@ -593,58 +672,16 @@ pub async fn relocate_child_entries<T: WriteTxn>(
     let LockedTargets {
         source,
         source_header,
-        role,
         ..
     } = *targets;
-    if source_header.level() <= 1 {
-        return Err(corrupt());
-    }
     let manifest = txn.require_manifest()?;
     let index = manifest.logical_index_id();
-
-    let mut seen_children = BTreeSet::new();
-    for &(child, _, target) in &moves {
-        if source == target
-            || !targets.targets.contains_key(&target)
-            || !seen_children.insert(child)
-        {
-            return Err(corrupt());
-        }
-    }
-    drop(seen_children);
-
     let moved = moves.len();
     let moved_u32 = u32::try_from(moved).map_err(|_| corrupt())?;
     let mut mutations = txn.mutations();
-    let mut source_removed = Vec::with_capacity(moved);
-    let mut source_digest_removed = MultisetDigest::ZERO;
-    let mut target_deltas: BTreeMap<PartitionKey, (Vec<PartitionKey>, MultisetDigest)> =
-        BTreeMap::new();
-    for (child, entry, target) in moves {
-        let entry_digest = child_entry_digest(child, entry.model());
-        source_removed.push(child);
-        source_digest_removed += entry_digest;
-        let (added, digest_added) = target_deltas.entry(target).or_default();
-        added.push(child);
-        *digest_added += entry_digest;
-        mutations.put(
-            LogicalKey::ChildEntry {
-                index,
-                tree_id,
-                partition: target,
-                child,
-            },
-            PersistentValue::ChildEntry(entry),
-        )?;
-        mutations.delete(LogicalKey::ChildEntry {
-            index,
-            tree_id,
-            partition: source,
-            child,
-        })?;
-    }
+    let (source_removed, source_digest_removed, followups) =
+        stage_child_moves(&mut mutations, manifest, tree_id, targets, &moves, true)?;
 
-    source_removed.sort_unstable();
     let source_header = source_header.apply_internal_membership_commit(
         0,
         moved_u32,
@@ -661,45 +698,6 @@ pub async fn relocate_child_entries<T: WriteTxn>(
         source_removed,
     )?;
     stage_header(&mut mutations, index, tree_id, source, source_header)?;
-    let mut followups = Vec::new();
-    for (target, (mut added, digest_added)) in target_deltas {
-        let initial = targets.header(target).ok_or_else(corrupt)?;
-        added.sort_unstable();
-        let added_u32 = u32::try_from(added.len()).map_err(|_| corrupt())?;
-        let updated = initial.apply_internal_membership_commit(
-            added_u32,
-            0,
-            digest_added,
-            MultisetDigest::ZERO,
-        )?;
-        stage_child_delta(
-            &mut mutations,
-            index,
-            tree_id,
-            target,
-            updated.cache_epoch(),
-            added,
-            Vec::new(),
-        )?;
-        stage_header(&mut mutations, index, tree_id, target, updated)?;
-        // A `Ready` merge target keeps its persistent hint exact across the
-        // actionable boundary and is offered when left actionable.
-        if role == TargetRole::Merge {
-            let config = manifest.config();
-            maintenance_hints::stage_transition(
-                &mut mutations,
-                config,
-                index,
-                tree_id,
-                target,
-                initial,
-                updated,
-            )?;
-            if maintenance_hints::is_actionable(config, updated) {
-                followups.push(target);
-            }
-        }
-    }
     txn.apply_final(mutations).await?;
     Ok((moved, followups))
 }
@@ -951,7 +949,7 @@ mod tests {
             // ---- Merge raw relocation (with actionable followup + hint) ----
             let mut merge_raw = RecordingWriteTxn::default();
             let merge_source_header =
-                PartitionHeader::new(1, 1, 1, Some(pk(1)), PartitionTransition::Merging).unwrap();
+                PartitionHeader::new(1, 1, 1, Some(pk(1)), PartitionTransition::Ready).unwrap();
             let merge_target_header =
                 PartitionHeader::new(1, 2, 1, Some(pk(1)), PartitionTransition::Ready).unwrap();
             put_counter(&mut merge_raw, pk(4), 1, 1);

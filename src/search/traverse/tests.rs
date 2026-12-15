@@ -249,7 +249,6 @@ impl Fixture {
                 left: pk(2),
                 right: pk(3),
             },
-            PartitionState::Merging => PartitionTransition::Merging,
         };
         self.header_transition(tree, partition, level, count, epoch, transition);
     }
@@ -1063,8 +1062,11 @@ async fn corrupt_topology_headers_states_and_entries_fail_closed() {
         f.assert_corrupt(&[tree]).await;
     }
 
-    // Illegal root states (ReceivingSplit / Merging) and illegal parent_hint invariants.
-    for state in [PartitionState::ReceivingSplit, PartitionState::Merging] {
+    // Illegal root states (ReceivingSplit / DrainingSplit) and illegal parent_hint invariants.
+    for state in [
+        PartitionState::ReceivingSplit,
+        PartitionState::DrainingSplit,
+    ] {
         let mut f = Fixture::new();
         let tree = f.tree(1);
         f.header(&tree, 1, 1, 0, state);
@@ -2286,7 +2288,7 @@ async fn traversal_tags_leaf_provenance_in_every_leaf_state() {
     let tree = f.tree(1);
     f.header(&tree, 1, 2, 2, PartitionState::Ready);
     f.child(&tree, 1, 2, [1.0, 0.0]);
-    f.header(&tree, 2, 1, 1, PartitionState::Merging);
+    f.header(&tree, 2, 1, 1, PartitionState::DrainingSplit);
     f.entry(&tree, 2, "m1", 1, [1.0, 0.0]);
     f.child_leaf(&tree, 1, 3, "m2", 1, 2.0);
 
@@ -2301,8 +2303,8 @@ async fn traversal_tags_leaf_provenance_in_every_leaf_state() {
         .iter()
         .find(|c| c.record_id().as_ref() == b"m2")
         .unwrap();
-    // Every membership change advances the leaf epoch, so a `Merging` leaf's
-    // records share the epoch-validated record cache like a `Ready` leaf's.
+    // Every membership change advances the leaf epoch, so a `DrainingSplit`
+    // leaf's records share the epoch-validated record cache like a `Ready` leaf's.
     assert_eq!(
         m1.leaf_ref(),
         LeafRef {

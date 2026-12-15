@@ -28,7 +28,6 @@ use ktann::runtime::Runtime;
 use ktann::storage::LogicalRange;
 use ktann::storage::backend::HardLimits;
 use ktann::storage::keys::TreeKey;
-use ktann::storage::topology::MergeStart;
 use ktann::storage::values::PartitionState;
 
 #[path = "../support/mod.rs"]
@@ -950,33 +949,10 @@ impl Harness {
     }
 
     async fn merge_step(&mut self, directive: &Directive) -> String {
-        directive.validate_args(&["tree", "partition"], &["begin"], &[]);
+        directive.validate_args(&["tree", "partition"], &[], &[]);
         let Some((tree_key, source)) = self.maintenance_source(directive, Work::Merge).await else {
             return "idle: nothing to merge\n".to_string();
         };
-        if directive.flag("begin") {
-            let backend = self.backend();
-            let manifest = support::read_manifest(backend, self.index().logical_index_id()).await;
-            let tree_id = support::builders::tree_id_of(backend, &manifest, &tree_key).await;
-            return match merge::begin_merge(
-                backend,
-                &manifest,
-                tree_id,
-                source,
-                &topology_probe::retry(),
-            )
-            .await
-            {
-                Ok(MergeStart::Started | MergeStart::AlreadyMerging) => {
-                    format!("pk={}: began\n", source.get())
-                }
-                Ok(MergeStart::NotEligible | MergeStart::NoReadyTarget) => {
-                    format!("pk={}: idle\n", source.get())
-                }
-                Ok(other) => panic!("unexpected merge start {other:?}"),
-                Err(error) => format!("pk={}: error {:?}\n", source.get(), error.kind()),
-            };
-        }
         match self.advance_merge_once(&tree_key, source).await {
             Ok(outcome) => format!("pk={}: {}\n", source.get(), describe_merge(&outcome)),
             Err(error) => format!("pk={}: error {:?}\n", source.get(), error.kind()),
@@ -1644,11 +1620,8 @@ fn describe_split(outcome: &SplitAdvance) -> String {
 fn describe_merge(outcome: &MergeAdvance) -> String {
     match outcome {
         MergeAdvance::Idle => "idle".to_string(),
-        MergeAdvance::Began => "began".to_string(),
-        MergeAdvance::Drained { moved, remaining } => {
-            format!("drained moved={moved} remaining={remaining}")
-        }
         MergeAdvance::Stalled => "stalled".to_string(),
+        MergeAdvance::Contended => "contended".to_string(),
         MergeAdvance::Completed => "completed".to_string(),
         other => panic!("unexpected merge outcome {other:?}"),
     }

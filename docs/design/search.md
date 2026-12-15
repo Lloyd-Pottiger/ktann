@@ -482,8 +482,8 @@ among the rank `M = min(max(16, k + ceil(k / 4)), 65_536)` nearest:
 ### 6.4 Intermediate topology
 
 Traversal is completely state-blind: every tree's root named by `TreeManifest`
-is `Ready`, and every non-root partition (including any `DrainingSplit` source,
-`ReceivingSplit` target, or `Merging` partition) is visited uniformly through
+is `Ready`, and every non-root partition (including any `DrainingSplit` source
+or `ReceivingSplit` target) is visited uniformly through
 its single incoming `ChildEntry`. Physical bodies deduplicate by
 `(TreeId, PartitionKey)` and charge once; two distinct incoming Child Entries
 for one non-root partition are `Corruption`.

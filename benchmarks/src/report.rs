@@ -360,16 +360,12 @@ pub struct PartitionStateCounts {
     pub receiving_split: u64,
     /// Draining split source partitions.
     pub draining_split: u64,
-    /// Merging source partitions.
-    pub merging: u64,
 }
 
 impl PartitionStateCounts {
     /// Returns the number of partitions outside the Ready state.
     pub const fn transitional(self) -> u64 {
-        self.receiving_split
-            .saturating_add(self.draining_split)
-            .saturating_add(self.merging)
+        self.receiving_split.saturating_add(self.draining_split)
     }
 }
 

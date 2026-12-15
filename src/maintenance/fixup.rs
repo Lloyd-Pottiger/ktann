@@ -49,8 +49,6 @@ pub(crate) enum Preflight<'m, T> {
 pub(crate) enum StepStatus {
     /// No work was needed or the partition became ineligible.
     Idle,
-    /// A durable merge transition began (`Ready -> Merging`).
-    Began,
     /// Both split targets are exposed (`Ready -> DrainingSplit`).
     Exposed {
         left: PartitionKey,
@@ -60,17 +58,20 @@ pub(crate) enum StepStatus {
     /// source was already empty) and left `remaining` in the source; a
     /// finalization that did not follow keeps this status.
     Drained { moved: usize, remaining: u32 },
-    /// A durable split or merge completed and updated tree topology.
+    /// A split, atomic merge, or single-child root collapse completed and
+    /// updated tree topology.
     TopologyCompleted {
         /// For a split: its promoted `(left, right)` targets and the parent
         /// it updated (or root it installed), `None` when a competing worker
-        /// completed it. `None` for a merge.
+        /// completed it. `None` for a merge or root collapse.
         split: Option<(PartitionKey, PartitionKey, Option<PartitionKey>)>,
     },
-    /// A merge cannot advance until a same-level `Ready` target exists: a
-    /// `Ready` source could not begin, or a `Merging` source could not drain.
-    /// Nothing was committed.
+    /// A `Ready` merge candidate currently has no legal same-level `Ready`
+    /// target. Nothing was committed.
     Stalled,
+    /// An atomic merge backed off on concurrent epoch or target contention
+    /// without committing and awaits its per-partition cooldown.
+    Contended,
 }
 
 /// Flat outcome returned by one directly dispatched Fixup step.

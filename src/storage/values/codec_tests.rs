@@ -657,10 +657,9 @@ fn key_identity_and_parent_hint_invariants_fail_closed() {
         &self_parent_bytes,
     ));
 
-    // Root (parent_hint == None) cannot be DrainingSplit, Merging, or ReceivingSplit,
+    // Root (parent_hint == None) cannot be DrainingSplit or ReceivingSplit,
     // and no transition may reference itself.
     for (partition, parent_hint, transition) in [
-        (pk(1), None, PartitionTransition::Merging),
         (
             pk(1),
             None,
@@ -961,7 +960,6 @@ fn every_transition_variant_round_trips() {
             left: pk(5),
             right: pk(6),
         },
-        PartitionTransition::Merging,
     ];
     for transition in transitions {
         let header = PartitionHeader::new(1, 3, 7, Some(pk(1)), transition).expect("valid Header");
@@ -971,6 +969,25 @@ fn every_transition_variant_round_trips() {
             &PersistentValue::PartitionHeader(StoredHeader::from(header)),
         );
     }
+    // Removed PartitionState::Merging wire tag (3) must fail closed as Corruption.
+    let mut removed_merging_bytes = codec
+        .encode(&PersistentValue::PartitionHeader(StoredHeader::from(
+            PartitionHeader::new(1, 0, 0, Some(pk(1)), PartitionTransition::Ready)
+                .expect("valid Header"),
+        )))
+        .expect("encode Ready Header");
+    // Layout: [tag 1B][level 4B][parent_hint 8B][state 1B].
+    assert_eq!(removed_merging_bytes[13], 0);
+    removed_merging_bytes[13] = 3;
+    assert_corrupt(decode(
+        codec,
+        &LogicalKey::Header {
+            index: id(1),
+            tree_id: TreeId::INITIAL,
+            partition: pk(2),
+        },
+        &removed_merging_bytes,
+    ));
 }
 
 #[test]

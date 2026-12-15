@@ -40,15 +40,13 @@ pub(crate) use discovery::{
 #[cfg(any(test, feature = "test-support"))]
 pub use relocation::{LockedTargets, leaf_entry_for, read_routing_vector};
 pub use relocation::{
-    RawLeafDrainEntry, lock_ready_targets, lock_split_targets, read_child_drain_candidates,
+    RawLeafDrainEntry, lock_split_targets, read_child_drain_candidates,
     read_raw_leaf_drain_candidates, relocate_child_entries, relocate_raw_leaf_entries,
 };
-#[cfg(any(test, feature = "test-support"))]
-pub use transitions::begin_merge;
 pub use transitions::{
-    AtomicLeafMergePlan, AtomicLeafSplitPlan, ExposeOutcome, FinalizeMergeOutcome, FinalizeOutcome,
-    MergeOrBegin, MergeStart, ReservedSplitKeys, SplitStart, finalize_merge, finalize_split,
-    merge_or_begin, split_or_expose,
+    AtomicLeafSplitPlan, AtomicMergeOutcome, AtomicMergePlan, CollapseRootOutcome, ExposeOutcome,
+    FinalizeOutcome, ReservedSplitKeys, SplitStart, atomic_merge, collapse_root, finalize_split,
+    split_or_expose,
 };
 
 use crate::api::{Error, ErrorKind, LogicalIndexId, PartitionKey, Result, TreeId};
