@@ -250,61 +250,44 @@ async fn check_native_transaction_limit(cluster_file: Option<&str>) {
     assert_eq!(error.kind(), ErrorKind::TransactionTooLarge);
 }
 
+/// Opens a write transaction protecting `protected` and staging an unrelated
+/// output key so committing it reports whether `protected` conflicted.
+async fn begin_conflict_probe<'a>(
+    backend: &'a FoundationDbBackend,
+    protected: Bytes,
+    output: &'static [u8],
+) -> ktann_foundationdb::FoundationDbWriteTxn<'a> {
+    let mut probe = backend.begin_write().await.expect("begin conflict probe");
+    probe
+        .protect(std::slice::from_ref(&protected))
+        .expect("protect probe key");
+    probe
+        .put(key(output), key(b"1"))
+        .await
+        .expect("stage probe write");
+    probe
+}
+
 /// Proves that `put_sorted_run` records one covering write-conflict range
 /// `[first, keyAfter(last))`, does not leak `NextWriteNoWriteConflictRange` to
-/// later mutations, handles max-length keys, and shrinks native commit size.
+/// later mutations, handles single-key and max-length runs, validates limits
+/// atomically, and shrinks native commit size.
 async fn check_sorted_run_conflict_range(
     backend: &FoundationDbBackend,
     cluster_file: Option<&str>,
 ) {
-    // Readers open before the run commits:
-    // - `inside_unwritten` protects a key inside `[first, last]` that the run does not write.
-    // - `before`, `after`, and `extension` protect keys outside `[first, keyAfter(last))`.
-    // - `trailing` protects a key written by a normal `put` after `put_sorted_run`.
-    let mut inside_unwritten = backend.begin_write().await.expect("begin inside");
-    inside_unwritten
-        .protect(&[key(b"run/b")])
-        .expect("protect inside unwritten");
-    inside_unwritten
-        .put(key(b"run-out/inside"), key(b"1"))
-        .await
-        .expect("stage inside write");
-
-    let mut outside_before = backend.begin_write().await.expect("begin before");
-    outside_before
-        .protect(&[key(b"run/9")])
-        .expect("protect before");
-    outside_before
-        .put(key(b"run-out/before"), key(b"1"))
-        .await
-        .expect("stage before write");
-
-    let mut outside_extension = backend.begin_write().await.expect("begin extension");
-    outside_extension
-        .protect(&[key(b"run/c\x00")])
-        .expect("protect extension of last key");
-    outside_extension
-        .put(key(b"run-out/extension"), key(b"1"))
-        .await
-        .expect("stage extension write");
-
-    let mut outside_after = backend.begin_write().await.expect("begin after");
-    outside_after
-        .protect(&[key(b"run/d")])
-        .expect("protect after");
-    outside_after
-        .put(key(b"run-out/after"), key(b"1"))
-        .await
-        .expect("stage after write");
-
-    let mut trailing_put_reader = backend.begin_write().await.expect("begin trailing reader");
-    trailing_put_reader
-        .protect(&[key(b"run-trailing/k")])
-        .expect("protect trailing put key");
-    trailing_put_reader
-        .put(key(b"run-out/trailing"), key(b"1"))
-        .await
-        .expect("stage trailing write");
+    // Probes opened before `[run/a, run/c]` + trailing `put(run-trailing/k)`:
+    // inclusive endpoints (`run/a`, `run/c`), interior unwritten (`run/b`),
+    // outside keys (`run/9`, `run/c\x00`, `run/d`), and trailing normal `put`.
+    let at_first = begin_conflict_probe(backend, key(b"run/a"), b"run-out/first").await;
+    let inside_unwritten = begin_conflict_probe(backend, key(b"run/b"), b"run-out/inside").await;
+    let at_last = begin_conflict_probe(backend, key(b"run/c"), b"run-out/last").await;
+    let outside_before = begin_conflict_probe(backend, key(b"run/9"), b"run-out/before").await;
+    let outside_extension =
+        begin_conflict_probe(backend, key(b"run/c\x00"), b"run-out/extension").await;
+    let outside_after = begin_conflict_probe(backend, key(b"run/d"), b"run-out/after").await;
+    let trailing_put_reader =
+        begin_conflict_probe(backend, key(b"run-trailing/k"), b"run-out/trailing").await;
 
     let mut writer = backend.begin_write().await.expect("begin run writer");
     writer
@@ -320,14 +303,21 @@ async fn check_sorted_run_conflict_range(
         .expect("stage trailing put after run");
     writer.commit().await.expect("commit run writer");
 
-    assert_eq!(
-        inside_unwritten
-            .commit()
-            .await
-            .expect_err("unwritten key inside covering range must conflict")
-            .kind(),
-        ErrorKind::RetryableAbort,
-    );
+    for (label, probe) in [
+        ("inclusive first key", at_first),
+        ("unwritten interior key", inside_unwritten),
+        ("inclusive last key", at_last),
+        ("normal put after put_sorted_run", trailing_put_reader),
+    ] {
+        assert_eq!(
+            probe
+                .commit()
+                .await
+                .expect_err(&format!("{label} must conflict"))
+                .kind(),
+            ErrorKind::RetryableAbort,
+        );
+    }
     outside_before
         .commit()
         .await
@@ -340,34 +330,47 @@ async fn check_sorted_run_conflict_range(
         .commit()
         .await
         .expect("key after run must not conflict");
+
+    // Single-key run: `[k, keyAfter(k))` must conflict on `k` and not on `k || 0x00`.
+    let single_at = begin_conflict_probe(backend, key(b"run-single/k"), b"run-out/single-at").await;
+    let single_ext =
+        begin_conflict_probe(backend, key(b"run-single/k\x00"), b"run-out/single-ext").await;
+    let mut single_writer = backend.begin_write().await.expect("begin single-key run");
+    single_writer
+        .put_sorted_run(vec![(key(b"run-single/k"), key(b"v"))])
+        .await
+        .expect("stage single-key run");
+    single_writer.commit().await.expect("commit single-key run");
     assert_eq!(
-        trailing_put_reader
+        single_at
             .commit()
             .await
-            .expect_err("normal put after put_sorted_run must still conflict")
+            .expect_err("single-key run must conflict on its key")
             .kind(),
         ErrorKind::RetryableAbort,
     );
+    single_ext
+        .commit()
+        .await
+        .expect("single-key run must not conflict on keyAfter(k)");
 
     // Boundary check: a run ending at `max_logical_key_bytes` produces a
     // `keyAfter(last)` physical end key of `FDB_MAX_KEY_BYTES + 1` (10,001B).
+    // Protecting `last_max` directly proves the 10,001B upper bound covers it.
     let max_len = backend.hard_limits().max_key_bytes;
     let first_max = Bytes::from(vec![b'x'; max_len]);
-    let mut last_max_vec = vec![b'x'; max_len];
-    *last_max_vec.last_mut().unwrap() = b'z';
-    let last_max = Bytes::from(last_max_vec);
     let mut mid_max_vec = vec![b'x'; max_len];
     *mid_max_vec.last_mut().unwrap() = b'y';
     let mid_max = Bytes::from(mid_max_vec);
+    let mut last_max_vec = vec![b'x'; max_len];
+    *last_max_vec.last_mut().unwrap() = b'z';
+    let last_max = Bytes::from(last_max_vec);
 
-    let mut max_reader = backend.begin_write().await.expect("begin max-key reader");
-    max_reader
-        .protect(std::slice::from_ref(&mid_max))
-        .expect("protect max-length key");
-    max_reader
-        .put(key(b"run-out/max"), key(b"1"))
-        .await
-        .expect("stage max write");
+    let max_first_reader =
+        begin_conflict_probe(backend, first_max.clone(), b"run-out/max-first").await;
+    let max_mid_reader = begin_conflict_probe(backend, mid_max, b"run-out/max-mid").await;
+    let max_last_reader =
+        begin_conflict_probe(backend, last_max.clone(), b"run-out/max-last").await;
 
     let mut max_writer = backend.begin_write().await.expect("begin max-key run");
     max_writer
@@ -376,14 +379,103 @@ async fn check_sorted_run_conflict_range(
         .expect("stage max-key run");
     max_writer.commit().await.expect("commit max-key run");
 
+    for (label, probe) in [
+        ("max-length first key", max_first_reader),
+        ("max-length interior key", max_mid_reader),
+        (
+            "max-length last key (10,001B keyAfter bound)",
+            max_last_reader,
+        ),
+    ] {
+        assert_eq!(
+            probe
+                .commit()
+                .await
+                .expect_err(&format!("{label} must conflict"))
+                .kind(),
+            ErrorKind::RetryableAbort,
+        );
+    }
+
+    // Negative validation: limit and admission-budget rejections must fail before
+    // staging any write, conflict range, or size charge.
+    let max_val = backend.hard_limits().max_value_bytes;
+    let budget = backend.admission_budget();
+    let reject_probe =
+        begin_conflict_probe(backend, key(b"run-reject/a"), b"run-out/reject-probe").await;
+    let mut reject_txn = backend.begin_write().await.expect("begin reject txn");
     assert_eq!(
-        max_reader
-            .commit()
+        reject_txn
+            .put_sorted_run(vec![
+                (key(b"run-reject/a"), key(b"ok")),
+                (Bytes::from(vec![b'z'; max_len + 1]), key(b"ok")),
+            ])
             .await
-            .expect_err("max-length key inside run must conflict")
+            .expect_err("oversized key in sorted run")
             .kind(),
-        ErrorKind::RetryableAbort,
+        ErrorKind::LimitExceeded,
     );
+    assert_eq!(
+        reject_txn
+            .put_sorted_run(vec![
+                (key(b"run-reject/a"), key(b"ok")),
+                (key(b"run-reject/b"), Bytes::from(vec![0_u8; max_val + 1])),
+            ])
+            .await
+            .expect_err("oversized value in sorted run")
+            .kind(),
+        ErrorKind::LimitExceeded,
+    );
+    let too_many: Vec<(Bytes, Bytes)> = (0..=budget.max_mutations)
+        .map(|i| (Bytes::from(format!("run-reject/m/{i:06}")), key(b"v")))
+        .collect();
+    assert_eq!(
+        reject_txn
+            .put_sorted_run(too_many)
+            .await
+            .expect_err("mutation count over admission budget")
+            .kind(),
+        ErrorKind::LimitExceeded,
+    );
+    let large_val = Bytes::from(vec![1_u8; max_val]);
+    let over_bytes_count = budget.max_mutation_bytes / max_val + 1;
+    let too_large: Vec<(Bytes, Bytes)> = (0..over_bytes_count)
+        .map(|i| {
+            (
+                Bytes::from(format!("run-reject/b/{i:06}")),
+                large_val.clone(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        reject_txn
+            .put_sorted_run(too_large)
+            .await
+            .expect_err("mutation bytes over admission budget")
+            .kind(),
+        ErrorKind::LimitExceeded,
+    );
+    reject_txn
+        .put(key(b"run-reject/after-error"), key(b"ok"))
+        .await
+        .expect("rejected sorted runs leave transaction size and state intact");
+    reject_txn
+        .commit()
+        .await
+        .expect("commit after rejected sorted runs");
+    reject_probe
+        .commit()
+        .await
+        .expect("rejected sorted runs must not add write-conflict ranges");
+    let mut check = backend.begin_read().await.expect("begin reject verify");
+    assert_eq!(
+        check
+            .batch_get(vec![key(b"run-reject/a"), key(b"run-reject/after-error")])
+            .await
+            .expect("read reject keys"),
+        vec![None, Some(key(b"ok"))],
+    );
+    drop(check);
 
     // Native transaction-size savings: 500 keys of 100B each carry ~65 KiB of
     // mutations plus ~125 KiB of per-key write-conflict ranges in `batch_mutate`,
