@@ -7,6 +7,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 
 use crate::api::{Error, ErrorKind, PartitionKey, Result};
+use crate::search::footprint::{Footprint, grow_within};
 use crate::search::rabitq::CodeRef;
 use crate::storage::digest::MultisetDigest;
 #[cfg(test)]
@@ -332,8 +333,8 @@ impl InternalBody {
     }
 
     /// Conservative upper-bound heap footprint in bytes for `count` SoA entries
-    /// of `dimension` (including worst-case dispersion storage), projecting a
-    /// `ChildDelta` catch-up in a search body wave.
+    /// of `dimension` (including worst-case dispersion storage), projecting
+    /// internal bodies in a search body wave.
     pub(crate) fn checked_bytes(count: usize, dimension: usize) -> Option<usize> {
         let per_entry = size_of::<PartitionKey>()
             .checked_add(size_of::<f64>())?
@@ -396,38 +397,23 @@ impl InternalBodyBuilder {
         self.buffers.keys.len()
     }
 
-    /// Heap bytes this builder holds, counted by allocated capacity.
-    pub(crate) fn heap_bytes(&self) -> usize {
+    /// The bytes this builder holds and fills.
+    pub(crate) fn footprint(&self) -> Footprint {
         let buffers = &self.buffers;
-        size_of::<InternalBody>()
-            .saturating_add(
-                buffers
-                    .keys
-                    .capacity()
-                    .saturating_mul(size_of::<PartitionKey>()),
-            )
-            .saturating_add(buffers.codes.capacity())
-            .saturating_add(buffers.scales.capacity().saturating_mul(size_of::<f32>()))
-            .saturating_add(
-                buffers
-                    .code_norms
-                    .capacity()
-                    .saturating_mul(size_of::<u32>()),
-            )
-            .saturating_add(
-                buffers
-                    .dispersions
-                    .capacity()
-                    .saturating_mul(size_of::<f64>()),
-            )
+        Footprint::fixed(size_of::<InternalBody>())
+            + Footprint::of(&buffers.keys)
+            + Footprint::of(&buffers.codes)
+            + Footprint::of(&buffers.scales)
+            + Footprint::of(&buffers.code_norms)
+            + Footprint::of(&buffers.dispersions)
     }
 
     /// Decodes one raw page of Child Entries.
     ///
-    /// Buffers grow by exact reservations for the page's entries (never for
-    /// the unchecked Header count), and the lazily backfilled dispersions are
-    /// trimmed after the page, so between pages [`heap_bytes`](Self::heap_bytes)
-    /// is exactly the decoded entries' footprint.
+    /// Buffers grow for the page's entries ([`grow_within`]): a single-page
+    /// body is allocated exactly, multi-page growth is geometric, and no
+    /// buffer grows past the Header's `expected_count` children, which never
+    /// sizes an allocation by itself.
     pub(crate) fn push_raw_page(
         &mut self,
         prefix: &[u8],
@@ -439,12 +425,17 @@ impl InternalBodyBuilder {
         let rows = items
             .len()
             .min(expected_count.saturating_sub(buffers.keys.len()));
-        buffers.keys.reserve_exact(rows);
-        buffers
-            .codes
-            .reserve_exact(rows.saturating_mul(self.dimension));
-        buffers.scales.reserve_exact(rows);
-        buffers.code_norms.reserve_exact(rows);
+        grow_within(&mut buffers.keys, rows, expected_count)?;
+        grow_within(
+            &mut buffers.codes,
+            rows.saturating_mul(self.dimension),
+            expected_count.saturating_mul(self.dimension),
+        )?;
+        grow_within(&mut buffers.scales, rows, expected_count)?;
+        grow_within(&mut buffers.code_norms, rows, expected_count)?;
+        if !buffers.dispersions.is_empty() {
+            grow_within(&mut buffers.dispersions, rows, expected_count)?;
+        }
         for (raw_key, raw_value) in items {
             if buffers.keys.len() >= expected_count {
                 return Err(Error::new(ErrorKind::Corruption));
@@ -461,7 +452,6 @@ impl InternalBodyBuilder {
             buffers.scales.push(scale);
             buffers.code_norms.push(code_norm);
         }
-        buffers.dispersions.shrink_to_fit();
         Ok(())
     }
 

@@ -12,6 +12,7 @@
 //! bounds vectorize across the block.
 
 use crate::api::{Error, ErrorKind, MAX_DIMENSION, Result};
+use crate::search::footprint::{Footprint, grow_within};
 
 use super::sign::{self, SIGN_FACTOR_BYTES, SignFactors};
 
@@ -164,31 +165,30 @@ impl SignBlocksBuilder {
         self.len
     }
 
-    /// Reserves exactly the blocks `additional` more entries need, so one page
-    /// of entries grows the layout at most once and leaves no growth slack.
-    pub(crate) fn reserve(&mut self, additional: usize) -> Result<()> {
-        let limit = |error| Error::with_source(ErrorKind::LimitExceeded, error);
+    /// Makes room for the blocks `additional` more entries need, growing
+    /// geometrically but never past the blocks of `limit` entries
+    /// ([`grow_within`]).
+    pub(crate) fn reserve(&mut self, additional: usize, limit: usize) -> Result<()> {
         let blocks = self
             .len
             .checked_add(additional)
             .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?
             .div_ceil(BLOCK)
             .saturating_sub(self.factors.len());
-        let code_bytes = blocks
-            .checked_mul(usize::from(self.bits) * self.row_bytes * BLOCK)
-            .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
-        self.codes.try_reserve_exact(code_bytes).map_err(limit)?;
-        self.factors.try_reserve_exact(blocks).map_err(limit)?;
-        Ok(())
+        let block_bytes = usize::from(self.bits) * self.row_bytes * BLOCK;
+        let limit_blocks = limit.div_ceil(BLOCK);
+        let bytes = |blocks: usize| {
+            blocks
+                .checked_mul(block_bytes)
+                .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))
+        };
+        grow_within(&mut self.codes, bytes(blocks)?, bytes(limit_blocks)?)?;
+        grow_within(&mut self.factors, blocks, limit_blocks)
     }
 
-    /// Heap bytes the builder holds, counted by allocated capacity.
-    pub(crate) fn heap_bytes(&self) -> usize {
-        self.codes.capacity().saturating_add(
-            self.factors
-                .capacity()
-                .saturating_mul(size_of::<BlockFactors>()),
-        )
+    /// The bytes the layout holds and fills.
+    pub(crate) fn footprint(&self) -> Footprint {
+        Footprint::of(&self.codes) + Footprint::of(&self.factors)
     }
 
     /// Validates one persistent Leaf Entry code and appends it; corruption

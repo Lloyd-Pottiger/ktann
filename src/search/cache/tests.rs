@@ -1453,11 +1453,16 @@ async fn load_wave(
     (bodies, txn.into_raw(), groups)
 }
 
-/// Asserts every lockstep round of `raw` read at most
-/// `max(2 * cap, legs * MIN_LEG_PAGE_BYTES)` plus one `max_item` per leg.
+/// Asserts every lockstep round of `raw` started at most `max_round_legs`
+/// legs and read at most `max(2 * cap, MIN_LEG_PAGE_BYTES)` plus one
+/// `max_item` per leg.
 fn assert_rounds_within_cap(raw: &MockReadTxn, cap: usize, max_item: usize) {
     for (&legs, &bytes) in raw.batch_scan_sizes.iter().zip(&raw.batch_scan_bytes) {
-        let bound = (2 * cap).max(legs * MIN_LEG_PAGE_BYTES) + legs * max_item;
+        assert!(
+            legs <= super::max_round_legs(cap),
+            "{legs} legs in one round"
+        );
+        let bound = (2 * cap).max(MIN_LEG_PAGE_BYTES) + legs * max_item;
         assert!(bytes <= bound, "{legs} legs read {bytes} > {bound}");
     }
 }
@@ -1708,6 +1713,220 @@ async fn wave_groups_count_decoded_null_columns_against_the_cap() {
         "a group entered a round holding {entering}"
     );
     assert!(raw.scans <= 2 * leaves as usize, "{} scans", raw.scans);
+}
+
+/// Cold 768D internal partitions are projected at their exact bound from the
+/// Header child count before any is read, so a capped wave of them groups by
+/// that bound up front: each body is read exactly once, nothing is discarded,
+/// and every group fits the cap.
+#[tokio::test]
+async fn cold_internal_misses_group_by_their_header_bound_without_discards() {
+    let manifest = test_manifest(
+        7,
+        IndexConfig::new(768, Metric::L2).expect("768D config"),
+        [7; 32],
+    );
+    let codec = ValueCodec::for_index(&manifest);
+    let centroid = PartitionCentroid::new(&vec![0.25_f32; 768]).expect("centroid");
+    let raw_value = codec
+        .encode(&PersistentValue::ChildEntry(ChildEntry::from_centroid(
+            centroid.clone(),
+        )))
+        .expect("encode child entry");
+    let (internals, children) = (8_u64, 600_u32);
+    let mut data = BTreeMap::new();
+    let mut scans = Vec::new();
+    for partition in 1..=internals {
+        let mut digest = MultisetDigest::ZERO;
+        for idx in 0..u64::from(children) {
+            let child = pk(1_000 * partition + idx);
+            let key = keys::child_entry_key(index(), tree_id(), pk(partition), child);
+            data.insert(key, raw_value.clone());
+            digest += crate::storage::values::child_code_digest(
+                child,
+                centroid.code().code_ref(),
+                centroid.dispersion(),
+            );
+        }
+        let header = PartitionHeader::new_internal(
+            2,
+            children,
+            1,
+            None,
+            PartitionTransition::Ready,
+            digest.to_be_bytes(),
+        )
+        .expect("internal header");
+        let request = BodyRequest {
+            tree_id: tree_id(),
+            partition: pk(partition),
+            header: &header,
+        };
+        scans.push(BodyScan::new(&manifest, &request, None).expect("body scan"));
+    }
+    let total: usize = data.iter().map(|(k, v)| k.len() + v.len()).sum();
+    let bound = InternalBody::checked_bytes(children as usize, 768).unwrap();
+    let cap = 1 << 20;
+    assert_eq!(cap / bound, 2, "two internal bodies fit each group");
+    take_wave_peaks();
+    let (bodies, raw, groups) = load_wave(&manifest, data, scans, cap).await;
+    let (held, _) = take_wave_peaks();
+    assert_eq!(bodies.len(), internals as usize);
+    assert_eq!(groups, vec![2; internals as usize / 2]);
+    assert_eq!(raw.scans, internals as usize, "every body is read once");
+    assert_eq!(raw.batch_scan_bytes.iter().sum::<usize>(), total);
+    assert!(held <= cap, "a group held {held}");
+}
+
+/// Pins the one-round cliff of a 512-leg 3,072-D wave: the per-leg share is
+/// `2 * cap / 512`, and leaves about 5% larger than it are all unfinished
+/// after round one, holding about twice the cap. The re-check then keeps the
+/// prefix fitting the cap and discards the rest's first pages, so the wave
+/// takes four rounds and reads about 1.5 times its bodies. The cap is scaled
+/// to 16 MiB (share = `MIN_LEG_PAGE_BYTES`) so the fixture stays small; the
+/// geometry is the same as 64 MiB with 257 KB leaves.
+#[tokio::test]
+async fn wave_of_512_leaves_just_over_their_share_pins_the_one_round_cliff() {
+    let dimension = 3_072;
+    let manifest = test_manifest(
+        7,
+        IndexConfig::new(dimension, Metric::L2).expect("config"),
+        [7; 32],
+    );
+    let vector: Vec<f32> = (0..dimension).map(|d| (d % 7) as f32 - 3.0).collect();
+    let code = ValidatedRaBitQ::encode_origin(&vector)
+        .map(ValidatedRaBitQ::into_bytes)
+        .expect("code");
+    let value = encode(
+        &manifest,
+        &PersistentValue::LeafEntry(LeafEntry::new(Vec::new(), code)),
+    );
+    let (cap, legs) = (16 << 20, super::BODY_PREFETCH_BATCH);
+    let share = super::leg_scan_limits(BODY_SCAN_LIMITS, cap, legs).byte_limit;
+    assert_eq!(
+        (share, super::max_round_legs(cap)),
+        (MIN_LEG_PAGE_BYTES, legs)
+    );
+    let center = center_item(&manifest, 1);
+    let entry_raw = 27 + 64 + value.len();
+    let entries = ((share * 105 / 100 - center.0.len() - center.1.len()) / entry_raw) as u32;
+    let mut data = BTreeMap::new();
+    for partition in 1..=legs as u64 {
+        let (key, center) = center_item(&manifest, partition);
+        data.insert(key, center);
+        for i in 0..entries {
+            let mut id = vec![b'r'; 64];
+            id[..4].copy_from_slice(&i.to_be_bytes());
+            let key = keys::leaf_entry_key(index(), tree_id(), pk(partition), &Bytes::from(id))
+                .expect("leaf entry key");
+            data.insert(key, value.clone());
+        }
+    }
+    let total: usize = data.iter().map(|(k, v)| k.len() + v.len()).sum();
+    let leaf_raw = total / legs;
+    assert!(
+        (share * 104 / 100..share * 106 / 100).contains(&leaf_raw),
+        "leaf {leaf_raw} vs share {share}"
+    );
+    let counts = vec![entries; legs];
+    take_wave_peaks();
+    let (bodies, raw, groups) =
+        load_wave(&manifest, data, leaf_scans(&manifest, &counts, 3), cap).await;
+    let (held, entering) = take_wave_peaks();
+    assert_eq!(bodies.len(), legs);
+    let read: usize = raw.batch_scan_bytes.iter().sum();
+    assert_eq!(
+        raw.batch_scan_sizes.len(),
+        4,
+        "rounds {:?}",
+        raw.batch_scan_sizes
+    );
+    assert!(
+        (total * 14 / 10..total * 16 / 10).contains(&read),
+        "read {read} of {total}"
+    );
+    assert_eq!(groups.len(), 3, "groups {groups:?}");
+    assert!(held > 2 * cap - cap / 8, "round one held {held}");
+    assert!(
+        entering <= cap,
+        "a group entered a round holding {entering}"
+    );
+}
+
+/// Entry sizes that grow along Record ID order (here the last quarter of each
+/// leaf's entries carry 4 KiB of strings, the rest none) make a leaf's first
+/// pages underestimate it, so a carried figure can undercount and a leg can be
+/// discarded again. The real bound still holds: only a group's first leg is
+/// never discarded and every group completes it, so each leaf is read at most
+/// once more than the leaves ahead of it, every group enters its rounds within
+/// the cap, and the bodies match their entries.
+#[tokio::test]
+async fn growing_entry_sizes_bound_rereads_by_the_legs_ahead() {
+    let fields = (0..4)
+        .map(|i| FieldSchema::new(format!("blob{i}"), DataType::String))
+        .collect::<Result<Vec<_>>>()
+        .expect("fields");
+    let config = IndexConfig::new(1, Metric::L2)
+        .and_then(|config| config.with_fields(fields))
+        .expect("field config");
+    let manifest = test_manifest(7, config, [7; 32]);
+    let code = ValidatedRaBitQ::encode_origin(&[1.0])
+        .map(ValidatedRaBitQ::into_bytes)
+        .expect("code");
+    let (leaves, entries) = (16_u64, 256_u32);
+    let mut data = BTreeMap::new();
+    for partition in 1..=leaves {
+        let (key, value) = center_item(&manifest, partition);
+        data.insert(key, value);
+        for id in 0..entries {
+            let blob = Value::String("x".repeat(if id < 3 * entries / 4 { 0 } else { 1_024 }));
+            let entry = LeafEntry::new(vec![blob; 4], code.clone());
+            let key = keys::leaf_entry_key(
+                index(),
+                tree_id(),
+                pk(partition),
+                &Bytes::copy_from_slice(&id.to_be_bytes()),
+            )
+            .expect("leaf entry key");
+            data.insert(key, encode(&manifest, &PersistentValue::LeafEntry(entry)));
+        }
+    }
+    let counts = vec![entries; leaves as usize];
+    let cap = 512 << 10;
+    let mut txn = ReadLogicalTxn::for_index(mock_txn(data).with_key_recording(), &manifest);
+    let mut wave = BodyWave::new(leaf_scans(&manifest, &counts, 3), BODY_SCAN_LIMITS, cap);
+    take_wave_peaks();
+    let mut bodies = Vec::new();
+    while !wave.is_empty() {
+        bodies.extend(
+            wave.next_group(&mut txn, &manifest, None, &|| Ok(()))
+                .await
+                .expect("wave group"),
+        );
+    }
+    let (_, entering) = take_wave_peaks();
+    let raw = txn.into_raw();
+    assert!(
+        bodies
+            .iter()
+            .all(|body| leaf_ids(body).len() == entries as usize)
+    );
+    assert!(
+        entering <= cap,
+        "a group entered a round holding {entering}"
+    );
+    let attempts: Vec<usize> = (1..=leaves)
+        .map(|partition| {
+            raw.scan_count_with_prefix(&keys::leaf_center_key(index(), tree_id(), pk(partition)))
+        })
+        .collect();
+    for (ahead, &reads) in attempts.iter().enumerate() {
+        assert!((1..=ahead + 1).contains(&reads), "attempts {attempts:?}");
+    }
+    assert!(
+        attempts.iter().any(|&reads| reads > 2),
+        "some leaf is discarded more than once: {attempts:?}"
+    );
 }
 
 /// A cold 768D `InternalBody` exceeding both 2 MiB wire bytes and 2,048 items

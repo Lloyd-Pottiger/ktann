@@ -315,17 +315,18 @@ trip:
   `PartitionCache::probe_leaf_batch` over the wave's leaf candidates (under
   `EffectiveLeaves`, only the first sub-batch, bounded by `BODY_PREFETCH_BATCH`
   and its credit ceiling): leaves with a cached body at any epoch read
-  `LeafCounter` only, while up to `BODY_PREFETCH_BATCH` leading cold leaves,
-  whatever their size (their pages share the wave byte cap below), pipeline
-  `LeafCounter` point gets and first-page `LeafCenter..LeafEntries` scans
-  concurrently in one round trip via `ReadLogicalTxn::batch_get_and_scan_raw`.
-  `LeafCounter` validation and `prepare_visit` still execute first in exact
-  deterministic frontier order so fail-closed ordering and `SearchBudgetUsage`
-  remain bit-identical to serialized loading; stale resident misses and
-  multi-page leaves finish through the wave's lockstep rounds below. Roots,
-  whose level is unknown before reading, read the `(Header, LeafCounter)` pair
-  in the same batch (reusing the startup-prefetched root header on single-tree
-  queries); entries proven internal read `Header` only.
+  `LeafCounter` only, while up to `BODY_PREFETCH_BATCH` (and `max_round_legs`)
+  leading cold leaves, whatever their size (their pages share the wave byte cap
+  below), pipeline `LeafCounter` point gets and first-page
+  `LeafCenter..LeafEntries` scans concurrently in one round trip via
+  `ReadLogicalTxn::batch_get_and_scan_raw`. `LeafCounter` validation and
+  `prepare_visit` still execute first in exact deterministic frontier order so
+  fail-closed ordering and `SearchBudgetUsage` remain bit-identical to
+  serialized loading; stale resident misses and multi-page leaves finish through
+  the wave's lockstep rounds below. Roots, whose level is unknown before
+  reading, read the `(Header, LeafCounter)` pair in the same batch (reusing the
+  startup-prefetched root header on single-tree queries); entries proven
+  internal read `Header` only.
 
 Because every tree root named by `TreeManifest` is always `Ready` and every
 non-root partition is reached via its parent `ChildEntry`, traversal is
@@ -338,57 +339,73 @@ admitted by count alone. A wave reads its complete bodies in lockstep
 cap `C = min(BODY_PREFETCH_MAX_BYTES = 64 MiB, working_byte_limit)`, which
 bounds bytes actually read and decoded rather than any estimate:
 
-- **Raw bytes per round.** In every round, including the speculative first
-  pages, each active leg pages an even share of `2C`, at least
-  `MIN_LEG_PAGE_BYTES = 64 KiB` and at most `BODY_SCAN_LIMITS` (8,192 items / 4
-  MiB). A round therefore reads at most `max(2C, legs × 64 KiB)` plus one
+- **Raw bytes per round.** A round, and a batch of speculative first pages,
+  starts at most `max_round_legs = max(1, 2C / MIN_LEG_PAGE_BYTES)` legs
+  (`MIN_LEG_PAGE_BYTES = 64 KiB`; 2,048 under the default cap, above
+  `BODY_PREFETCH_BATCH`); later legs stay unstarted. Each active leg pages an
+  even share of `2C`, at least 64 KiB and at most `BODY_SCAN_LIMITS` (8,192
+  items / 4 MiB), so a round reads at most `R = max(2C, 64 KiB)` plus one
   oversized first item per leg, and legs left unfinished get a larger share in
-  the next round. The floor keeps a tiny `routing_working_bytes` paging many
-  entries per round.
-- **Decoded bytes per wave.** Leaf and internal body builders grow by exact
-  per-page reservations (never sized from the Header count; `String` bytes are
-  trimmed after each page) and report the bytes they hold. The wave loads its
-  misses in request-order groups. A group is the longest request-order prefix of
-  the queued misses whose projected decoded bytes fit `C`, always at least one.
-  After the speculative pages are decoded and after every round, while any leg
-  is unfinished, the group is re-checked: a leg's projection is the decoded
-  bytes it holds plus its remaining snapshot Header entry count times its own
-  decoded bytes per entry (else a figure carried from an earlier attempt, else
-  the largest figure measured in the wave for its body kind), a completed leg
-  counts the bytes it holds, and an internal `ChildDelta` catch-up counts the
-  size bound of its Header count. Legs past the longest fitting prefix are
-  discarded, freeing their decoded state, and re-queued without their
-  speculative page but with their measured figure, so their later group is sized
-  without re-reading them. Each leg is normally re-read at most once, wasting
-  only the pages it read before the check. A wave thus holds at most `max(C, one
-  partition)` decoded bytes entering any round and at most that plus one round's
-  decoded growth after it. That growth is the decoded form of the round's raw
-  pages: about their size for vector-only entries, more for NULL numeric fields
-  (one raw byte decodes to eight plus a null bit) and a leaf's partial final
-  FastScan block.
+  the next round.
+- **Decoded bytes per wave.** Leaf and internal body builders report the bytes
+  they hold (by capacity) and fill (by length). They grow per page: a body read
+  in one page is allocated exactly, multi-page growth is geometric (so each
+  entry is copied O(1) times), and per-entry buffers never grow past the
+  snapshot Header's entry count, which never sizes an allocation by itself. The
+  wave loads its misses in request-order groups. A group is the longest
+  request-order prefix of the queued misses, at most `max_round_legs`, whose
+  projected decoded bytes fit `C`, always at least one. An internal body, cold
+  or `ChildDelta` catch-up, is projected at its bound from its Header child
+  count (exact but for worst-case dispersion storage). A leaf is projected at its filled bytes plus its remaining Header
+  entry count times its filled bytes per decoded entry (or the figure carried
+  from an earlier attempt, if larger), never below the bytes it holds; an
+  unread leaf without a carried figure counts nothing until its first page is
+  decoded. After the speculative pages are decoded and after every round, while
+  any leg is unfinished, the group is re-checked against these projections.
+  Legs past the longest fitting prefix are discarded, freeing their decoded
+  state, and re-queued ahead of the rest, without their speculative page but
+  with their figure, so their later group is sized without re-reading them. A
+  wave thus holds at most `max(C, one partition)` decoded bytes entering any
+  round and at most that plus one round's decoded growth `G` after it. `G` is
+  the decoded form of the round's raw pages (about their size for vector-only
+  entries; more for NULL numeric fields, whose one raw byte decodes to eight
+  plus a null bit, and a leaf's partial final FastScan block) plus the
+  geometric growth slack of the buffers it extends.
+
+Only a group's first leg is never discarded and every group completes it, so a
+discarded leg moves strictly forward in the queue and is read at most once
+more than the legs ahead of it in its wave. With entry sizes uniform within
+each leaf the carried figure is accurate and a leg is re-read at most once,
+wasting only the pages it read before the check; entries that grow along
+Record ID order can make a leaf's first pages underestimate it, and such a leg
+can be discarded again.
 
 Each group's completed bodies are validated against their snapshot Headers,
 batch-installed into `PartitionCache`, and visited, interleaved with the wave's
 cache hits, strictly in staged order before the next group is read. Grouping
-changes only when bodies are read: visit order, budgets, results, and truncation
-are identical to an uncapped load and to a warm cache. Projections exceed `C`
-only for genuinely heavy bodies, so common waves load as one group without
-discarding anything. Under the 64 MiB cap a full default-capacity (512-entry)
-leaf with Record IDs up to 64 bytes and no fields (about 107, 157, or 257 KB raw
-at 768, 1,536, or 3,072 dimensions) fits a leg's share even in a 512-leg wave
-(256 KiB; about 669 KiB at the default 196-leaf beam), so such waves load in one
-round. A 196-leg wave of them holds at most 48 MB decoded; a 512-leg
-3,072-dimensional wave holds about 126 MB, completing in that one round without
-a re-check.
+changes only when bodies are read: visit order, budgets, results, and
+truncation are identical to an uncapped load and to a warm cache.
 
-One search's transient body-loading bytes therefore peak at the sum of the
-speculative first pages not yet consumed by their waves (`2C`), one round's raw
-pages (`2C`), and the current wave's decoded bodies (`max(C, one partition)`
-plus one round's decoded growth, about `2C` for vector-only entries), with one
-first item per leg on each raw term: about seven times the cap for vector-only
-entries, 448 MiB under the defaults, and typically far less. These transient
-bytes are not charged to `routing_working_bytes`, which bounds retained
-traversal state (§8).
+The share's factor 2 lets a wave whose bodies total up to about `2C` complete in
+one round without a re-check, at the price of one round's decoded growth above
+`C`. Under the 64 MiB cap a full default-capacity (512-entry) leaf with Record
+IDs up to 64 bytes and no fields (about 107, 157, or 257 KB raw at 768, 1,536,
+or 3,072 dimensions) fits a leg's share at the default 196-leaf beam (about 669
+KiB) and even in a 512-leg wave (256 KiB), so such waves load in one round. A
+196-leg wave of them holds at most 48 MB decoded; a 512-leg 3,072-dimensional
+wave holds about 126 MB. That last shape sits about 2% under a cliff: leaves a
+few percent over the 512-leg share are all unfinished after round one with about
+`2C` held, so the re-check keeps the prefix fitting `C` (about half the legs)
+and discards the rest's first pages, and the wave takes four rounds and reads
+about 1.5 times its bodies.
+
+One search's transient body-loading bytes therefore peak at most at the sum of
+the speculative first pages not yet consumed by their waves (`R`), one round's
+raw pages (`R`), each plus one first item per leg, and the current wave's
+decoded bodies (`max(C, one partition) + G`): `2R + max(C, one partition) + G`.
+Under the defaults, for vector-only entries, that is about seven times the cap
+(448 MiB), and typically far less. These transient bytes are not charged to
+`routing_working_bytes`, which bounds retained traversal state (§8).
 
 CPU work scheduling (`CoopBudget` yielding) is governed by
 [Runtime ownership](runtime-operations.md#1-runtime-ownership).

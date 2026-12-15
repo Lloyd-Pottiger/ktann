@@ -16,6 +16,7 @@ use bytes::Bytes;
 #[cfg(test)]
 use crate::api::Value;
 use crate::api::{DataType, Error, ErrorKind, FieldSchema, Result};
+use crate::search::footprint::{Footprint, grow_within};
 use crate::search::rabitq::{LeafCenter, SignBlocks, SignBlocksBuilder};
 #[cfg(test)]
 use crate::storage::values::LeafEntry;
@@ -98,17 +99,15 @@ impl PackedBytesBuilder {
         self.offsets.push(self.bytes.len() as u32);
     }
 
-    /// Reserves exactly `rows` more offsets and `bytes` more value bytes.
-    fn reserve(&mut self, rows: usize, bytes: usize) {
-        self.offsets.reserve_exact(rows);
-        self.bytes.reserve_exact(bytes);
+    /// Makes room for `rows` more offsets, growing within `row_limit` rows
+    /// ([`grow_within`]), and `bytes` more value bytes, growing geometrically.
+    fn reserve(&mut self, rows: usize, row_limit: usize, bytes: usize) -> Result<()> {
+        grow_within(&mut self.offsets, rows, row_limit.saturating_add(1))?;
+        grow_within(&mut self.bytes, bytes, usize::MAX)
     }
 
-    /// Heap bytes held, counted by allocated capacity.
-    fn heap_bytes(&self) -> usize {
-        self.bytes
-            .capacity()
-            .saturating_add(self.offsets.capacity().saturating_mul(size_of::<u32>()))
+    fn footprint(&self) -> Footprint {
+        Footprint::of(&self.bytes) + Footprint::of(&self.offsets)
     }
 
     fn finish(self, row_count: usize) -> (Box<[u8]>, Box<[u32]>) {
@@ -238,34 +237,25 @@ impl LeafColumnBuilder {
         }
     }
 
-    /// Reserves exactly `rows` more fixed-width values (or `String` offsets).
-    fn reserve(&mut self, rows: usize) {
+    /// Makes room for `rows` more fixed-width values (or `String` offsets),
+    /// growing within `limit` rows ([`grow_within`]).
+    fn reserve(&mut self, rows: usize, limit: usize) -> Result<()> {
         match &mut self.data {
-            ColumnDataBuilder::Bool(values) => values.reserve_exact(rows),
-            ColumnDataBuilder::I64(values) => values.reserve_exact(rows),
-            ColumnDataBuilder::F64(values) => values.reserve_exact(rows),
-            ColumnDataBuilder::String(packed) => packed.reserve(rows, 0),
+            ColumnDataBuilder::Bool(values) => grow_within(values, rows, limit),
+            ColumnDataBuilder::I64(values) => grow_within(values, rows, limit),
+            ColumnDataBuilder::F64(values) => grow_within(values, rows, limit),
+            ColumnDataBuilder::String(packed) => packed.reserve(rows, limit, 0),
         }
     }
 
-    /// Drops the growth slack of `String` bytes and null words, whose sizes
-    /// are known only after decoding.
-    fn trim(&mut self) {
-        if let ColumnDataBuilder::String(packed) = &mut self.data {
-            packed.bytes.shrink_to_fit();
-        }
-        self.nulls.shrink_to_fit();
-    }
-
-    /// Heap bytes held, counted by allocated capacity.
-    fn heap_bytes(&self) -> usize {
+    fn footprint(&self) -> Footprint {
         let data = match &self.data {
-            ColumnDataBuilder::Bool(values) => values.capacity().saturating_mul(size_of::<bool>()),
-            ColumnDataBuilder::I64(values) => values.capacity().saturating_mul(size_of::<i64>()),
-            ColumnDataBuilder::F64(values) => values.capacity().saturating_mul(size_of::<f64>()),
-            ColumnDataBuilder::String(packed) => packed.heap_bytes(),
+            ColumnDataBuilder::Bool(values) => Footprint::of(values),
+            ColumnDataBuilder::I64(values) => Footprint::of(values),
+            ColumnDataBuilder::F64(values) => Footprint::of(values),
+            ColumnDataBuilder::String(packed) => packed.footprint(),
         };
-        data.saturating_add(self.nulls.capacity().saturating_mul(size_of::<u64>()))
+        data + Footprint::of(&self.nulls)
     }
 
     fn finish(mut self, row_count: usize) -> LeafColumn {
@@ -332,28 +322,20 @@ impl LeafColumnsBuilder {
         Self { columns }
     }
 
-    /// Reserves exactly `rows` more rows in every column.
-    fn reserve(&mut self, rows: usize) {
-        for column in &mut self.columns {
-            column.reserve(rows);
-        }
+    /// Makes room for `rows` more rows in every column, growing within
+    /// `limit` rows.
+    fn reserve(&mut self, rows: usize, limit: usize) -> Result<()> {
+        self.columns
+            .iter_mut()
+            .try_for_each(|column| column.reserve(rows, limit))
     }
 
-    /// Drops every column's post-decode growth slack ([`LeafColumnBuilder::trim`]).
-    fn trim(&mut self) {
-        for column in &mut self.columns {
-            column.trim();
-        }
-    }
-
-    /// Heap bytes held, counted by allocated capacity.
-    fn heap_bytes(&self) -> usize {
-        self.columns.iter().fold(
-            self.columns
-                .capacity()
-                .saturating_mul(size_of::<LeafColumnBuilder>()),
-            |bytes, column| bytes.saturating_add(column.heap_bytes()),
-        )
+    fn footprint(&self) -> Footprint {
+        self.columns
+            .iter()
+            .fold(Footprint::of(&self.columns), |sum, column| {
+                sum + column.footprint()
+            })
     }
 
     /// Appends a `NULL` value to column `col` at ordinal `row`.
@@ -566,23 +548,23 @@ impl LeafBodyBuilder {
         self.codes.len()
     }
 
-    /// Heap bytes this builder holds, counted by allocated capacity; O(fields).
-    pub(super) fn heap_bytes(&self) -> usize {
-        size_of::<LeafBody>()
-            .saturating_add(self.ids.heap_bytes())
-            .saturating_add(self.center.as_ref().map_or(0, LeafCenter::heap_bytes))
-            .saturating_add(self.codes.heap_bytes())
-            .saturating_add(self.columns.heap_bytes())
+    /// The bytes this builder holds and fills; O(fields).
+    pub(super) fn footprint(&self) -> Footprint {
+        let center = self.center.as_ref().map_or(0, LeafCenter::heap_bytes);
+        Footprint::fixed(size_of::<LeafBody>().saturating_add(center))
+            + self.ids.footprint()
+            + self.codes.footprint()
+            + self.columns.footprint()
     }
 
     /// Decodes one raw page of a leaf-body range, which starts at the leaf's
     /// exact `LeafCenter` key (`center_key`); Leaf Entry keys replace its
     /// final subkind byte with `LeafEntry`.
     ///
-    /// Buffers grow by exact reservations for the page's entries (never for
-    /// the unchecked Header count), and `String` bytes and null words are
-    /// trimmed after the page, so between pages [`heap_bytes`](Self::heap_bytes)
-    /// is exactly the decoded entries' footprint.
+    /// Buffers grow for the page's entries ([`grow_within`]): a single-page
+    /// body is allocated exactly, multi-page growth is geometric, and
+    /// per-entry buffers never grow past the Header's `expected_count`, which
+    /// never sizes an allocation by itself.
     pub(super) fn push_raw_page(
         &mut self,
         center_key: &[u8],
@@ -603,9 +585,9 @@ impl LeafBodyBuilder {
             .fold(0_usize, |bytes, (key, _)| {
                 bytes.saturating_add(key.len().saturating_sub(center_key.len()))
             });
-        self.ids.reserve(rows, id_bytes);
-        self.codes.reserve(rows)?;
-        self.columns.reserve(rows);
+        self.ids.reserve(rows, expected_count, id_bytes)?;
+        self.codes.reserve(rows, expected_count)?;
+        self.columns.reserve(rows, expected_count)?;
         for (raw_key, raw_value) in items {
             if self.center.is_none() {
                 if raw_key.as_ref() != center_key {
@@ -626,7 +608,6 @@ impl LeafBodyBuilder {
                 .push(parse_raw_leaf_entry_key(center_key, &raw_key)?)?;
             codec.decode_leaf_entry_into(raw_value, row, &mut self.columns, &mut self.codes)?;
         }
-        self.columns.trim();
         Ok(())
     }
 

@@ -33,6 +33,7 @@ use super::CoopBudget;
 use super::cache::{
     BODY_PREFETCH_BATCH, BODY_PREFETCH_MAX_BYTES, BODY_SCAN_LIMITS, BodyEntries, BodyRequest,
     BodyScan, BodyWave, CacheKeyRef, CachedBody, PartitionCache, PartitionKind, leg_scan_limits,
+    max_round_legs,
 };
 #[cfg(test)]
 use super::candidates::LeafCandidate;
@@ -638,9 +639,10 @@ impl Traversal<'_> {
 
     /// Selects cold level-1 leaf slots in `entries` eligible for speculative
     /// 1-RTT `LeafCenter..LeafEntries` scans alongside RTT-1 `LeafCounter`
-    /// reads, respecting `BODY_PREFETCH_BATCH` and (when `allow_early_stop`)
-    /// the first sub-batch's credit ceiling. Their pages share the wave cap
-    /// whatever their bodies' size ([`leg_scan_limits`]).
+    /// reads, respecting `BODY_PREFETCH_BATCH`, the wave cap's
+    /// [`max_round_legs`], and (when `allow_early_stop`) the first sub-batch's
+    /// credit ceiling. Their pages share the wave cap whatever their bodies'
+    /// size ([`leg_scan_limits`]).
     fn select_speculative_cold_leaves(
         &self,
         context: &VisitContext<'_>,
@@ -686,12 +688,13 @@ impl Traversal<'_> {
         // Resident bodies (at any epoch, so possibly stale and reloaded later)
         // skip speculation.
         let resident = context.cache.probe_leaf_batch(index, &probe_reqs);
+        let max_legs = BODY_PREFETCH_BATCH.min(max_round_legs(context.prefetch_byte_cap()));
         let mut spec_ranges = Vec::new();
         for (slot, resident) in candidate_slots.into_iter().zip(resident) {
             if resident {
                 continue;
             }
-            if spec_ranges.len() >= BODY_PREFETCH_BATCH {
+            if spec_ranges.len() >= max_legs {
                 break;
             }
             let entry = entries[slot];

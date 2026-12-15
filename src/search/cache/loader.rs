@@ -7,6 +7,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 
 use crate::api::{Error, ErrorKind, PartitionKey, Result, TreeId};
+use crate::search::footprint::Footprint;
 use crate::search::rabitq::CodeRef;
 use crate::storage::backend::ScanLimits;
 use crate::storage::digest::MultisetDigest;
@@ -42,11 +43,12 @@ pub(crate) const BODY_PREFETCH_BATCH: usize = 512;
 /// working bytes when those are smaller.
 ///
 /// Waves and speculative cold-leaf scans admit misses by count alone
-/// ([`BODY_PREFETCH_BATCH`]); the cap bounds the bytes they actually move:
+/// ([`BODY_PREFETCH_BATCH`], and at most [`max_round_legs`] legs per round or
+/// speculative batch); the cap bounds the bytes they actually move:
 ///
 /// - Every lockstep round, and the speculative first pages, read at most
-///   `max(2 * cap, legs * MIN_LEG_PAGE_BYTES)` raw bytes plus one oversized
-///   first item per leg ([`leg_scan_limits`]).
+///   `max(2 * cap, MIN_LEG_PAGE_BYTES)` raw bytes plus one oversized first item
+///   per leg ([`leg_scan_limits`]).
 /// - A wave holds at most `max(cap, one partition)` decoded bytes entering any
 ///   lockstep round, so at most that plus one round's decoded growth, through
 ///   [`BodyWave`]'s request-order groups.
@@ -59,16 +61,27 @@ pub(crate) const BODY_PREFETCH_MAX_BYTES: usize = 64 * 1024 * 1024;
 /// pages many Leaf Entries per round instead of one.
 pub(crate) const MIN_LEG_PAGE_BYTES: usize = 64 * 1024;
 
+/// Most legs one lockstep round or speculative batch of a wave capped at `cap`
+/// starts, `max(1, 2 * cap / MIN_LEG_PAGE_BYTES)`, so their
+/// [`MIN_LEG_PAGE_BYTES`] floors together stay within `2 * cap`; later legs
+/// stay unstarted rather than being read and discarded. Under the default cap
+/// this exceeds [`BODY_PREFETCH_BATCH`].
+pub(crate) fn max_round_legs(cap: usize) -> usize {
+    (cap.saturating_mul(2) / MIN_LEG_PAGE_BYTES).max(1)
+}
+
 /// Page limits for each of `legs` scans issued together in one lockstep round
 /// of a wave capped at `cap`: an even share of `2 * cap`, at least
 /// [`MIN_LEG_PAGE_BYTES`], and at most `page.byte_limit`, so an uncapped wave
 /// (`usize::MAX`) keeps full `page` limits.
 ///
-/// A round thus reads at most `max(2 * cap, legs * MIN_LEG_PAGE_BYTES)` raw
-/// bytes plus at most one oversized first item per leg, which every page admits
-/// so a scan always advances; unfinished legs get a larger share in the next
-/// round. The factor 2 lets a body up to twice the wave's mean share complete
-/// in its first page.
+/// With at most [`max_round_legs`] legs, a round reads at most
+/// `max(2 * cap, MIN_LEG_PAGE_BYTES)` raw bytes plus at most one oversized
+/// first item per leg, which every page admits so a scan always advances;
+/// unfinished legs get a larger share in the next round. The factor 2 lets a
+/// wave whose bodies total up to about twice the cap complete in one round
+/// without a re-check discarding any read, at the price of one round's decoded
+/// growth above the cap.
 pub(crate) fn leg_scan_limits(page: ScanLimits, cap: usize, legs: usize) -> ScanLimits {
     ScanLimits {
         item_limit: page.item_limit,
@@ -146,21 +159,24 @@ impl BodyScan {
         self
     }
 
-    /// Projected decoded bytes of this body before any of it is read: a
-    /// catch-up's exact size from its Header count, else the count times this
-    /// scan's carried per-entry figure or `fallback`, else `0` (unknown).
-    fn projected_bytes(&self, fallback: Option<usize>, dimension: usize) -> usize {
-        if self.stale.is_some() {
-            return caught_up_bytes(&self.header, dimension);
+    /// Projected decoded bytes of this body before any of it is read: an
+    /// internal body's bound from its Header count ([`internal_body_bytes`]),
+    /// else the leaf's count times its carried per-entry figure, else `0`
+    /// (unknown until its first page is decoded).
+    fn projected_bytes(&self, dimension: usize) -> usize {
+        if self.key.kind() == PartitionKind::Internal {
+            return internal_body_bytes(&self.header, dimension);
         }
-        self.entry_bytes.or(fallback).map_or(0, |bytes| {
+        self.entry_bytes.map_or(0, |bytes| {
             bytes.saturating_mul(self.header.entry_count() as usize)
         })
     }
 }
 
-/// Upper bound on the decoded bytes of an internal body caught up to `header`.
-fn caught_up_bytes(header: &PartitionHeader, dimension: usize) -> usize {
+/// Upper bound on the decoded bytes of the internal body `header` describes,
+/// from its child count (exact but for worst-case dispersion storage). A
+/// corrupt huge count only makes its leg load alone.
+fn internal_body_bytes(header: &PartitionHeader, dimension: usize) -> usize {
     InternalBody::checked_bytes(header.entry_count() as usize, dimension).unwrap_or(usize::MAX)
 }
 
@@ -260,42 +276,48 @@ impl BodyDecoder {
         }
     }
 
-    /// Decoded bytes held, by allocated capacity.
-    fn held_bytes(&self) -> usize {
+    /// The decoded bytes held (by capacity) and filled (by length).
+    fn footprint(&self) -> Footprint {
         match &self.body {
-            DecoderBody::Leaf(builder) => builder.heap_bytes(),
-            DecoderBody::Internal(builder) => builder.heap_bytes(),
+            DecoderBody::Leaf(builder) => builder.footprint(),
+            DecoderBody::Internal(builder) => builder.footprint(),
         }
     }
 
-    /// Held bytes per decoded entry, rounded up; `None` before any entry.
-    fn measured_entry_bytes(&self) -> Option<usize> {
+    /// Filled bytes per decoded entry, rounded up, at least the carried
+    /// figure; `None` before any figure exists. Filled rather than held bytes
+    /// keep growth slack out of the figure.
+    fn entry_figure(&self) -> Option<usize> {
         let decoded = self.decoded();
-        (decoded > 0).then(|| self.held_bytes().div_ceil(decoded))
+        let measured = (decoded > 0).then(|| self.footprint().used.div_ceil(decoded));
+        measured.max(self.entry_bytes)
     }
 
-    /// Projected decoded bytes of the completed body: the bytes held plus the
-    /// remaining Header entry count times this attempt's measured per-entry
-    /// figure, else the carried one, else `fallback`; just the bytes held when
-    /// no figure is known.
-    fn projected_bytes(&self, fallback: Option<usize>) -> usize {
-        let held = self.held_bytes();
-        let remaining = (self.header.entry_count() as usize).saturating_sub(self.decoded());
-        match self
-            .measured_entry_bytes()
-            .or(self.entry_bytes)
-            .or(fallback)
-        {
-            Some(bytes) => held.saturating_add(bytes.saturating_mul(remaining)),
-            None => held,
-        }
+    /// Projected decoded bytes of the completed body, never below the bytes
+    /// held: an internal body's bound from its Header count, or a leaf's
+    /// filled bytes plus its remaining Header entry count times its
+    /// [`entry_figure`](Self::entry_figure) (just the bytes held without one).
+    fn projected_bytes(&self, dimension: usize) -> usize {
+        let footprint = self.footprint();
+        let projected = match &self.body {
+            DecoderBody::Internal(_) => internal_body_bytes(&self.header, dimension),
+            DecoderBody::Leaf(builder) => {
+                let remaining = (self.header.entry_count() as usize).saturating_sub(builder.len());
+                self.entry_figure().map_or(0, |bytes| {
+                    footprint
+                        .used
+                        .saturating_add(bytes.saturating_mul(remaining))
+                })
+            }
+        };
+        projected.max(footprint.held)
     }
 
     /// Discards the decoded state, freeing it, and returns the scan to re-read
     /// from its start, carrying the per-entry figure measured so far.
     fn into_scan(self) -> BodyScan {
         BodyScan {
-            entry_bytes: self.measured_entry_bytes().or(self.entry_bytes),
+            entry_bytes: self.entry_figure(),
             key: self.key,
             header: self.header,
             range: self.range,
@@ -406,20 +428,20 @@ pub(crate) fn take_wave_peaks() -> (usize, usize) {
 /// groups whose actual decoded bytes stay within `cap`.
 ///
 /// A group is the longest request-order prefix of the queued scans whose
-/// projected decoded bytes fit `cap`, always at least one scan. After its
-/// speculative first pages are decoded and after every lockstep round, while
-/// any of its scans is unfinished, the group is re-checked against actual
-/// bytes: a scan's projection is the decoded bytes it holds plus its remaining
-/// Header entry count times its own measured bytes per decoded entry (else a
-/// figure carried from an earlier attempt, else the largest figure measured for
-/// its body kind in this wave), a completed scan's is the bytes it holds, and a
-/// catch-up's is its exact size. Legs past the longest fitting prefix are
-/// dropped, freeing their decoded state, and re-queued ahead of the rest,
-/// unchanged except that they carry their measured figure and lose any
-/// speculative page; the figure sizes their next group without re-reading, so
-/// a leg is normally re-read at most once and only its pages read before the
-/// check are wasted. Projections only exceed the cap when bodies really are
-/// heavy, so common waves load as one group without discarding anything.
+/// projected decoded bytes fit `cap`, always at least one scan and at most
+/// [`max_round_legs`]. After its speculative first pages are decoded and after
+/// every lockstep round, while any of its scans is unfinished, the group is
+/// re-checked against actual bytes ([`BodyDecoder::projected_bytes`]; an
+/// internal body or catch-up counts its bound from its Header count). Legs past
+/// the longest fitting prefix are dropped, freeing their decoded state, and
+/// re-queued ahead of the rest, without any speculative page but carrying
+/// their per-entry figure, which sizes their next group without re-reading.
+///
+/// Only a group's first leg is never dropped, and every group completes it, so
+/// a dropped leg moves strictly forward in the queue: it is read at most once
+/// more than the legs ahead of it in its wave. With entry sizes uniform within
+/// each leaf the carried figures are accurate and a leg is re-read at most
+/// once; entries that grow along Record ID order can be dropped again.
 ///
 /// Grouping decides only when bodies are read, never which bodies a caller
 /// receives or their order, so visiting each group in order observes the same
@@ -428,9 +450,6 @@ pub(crate) struct BodyWave {
     queue: VecDeque<BodyScan>,
     limits: ScanLimits,
     cap: usize,
-    /// The largest per-entry figure measured in this wave, per
-    /// [`PartitionKind::index`], projecting scans without their own.
-    max_entry_bytes: [Option<usize>; PartitionKind::ALL.len()],
 }
 
 impl BodyWave {
@@ -441,7 +460,6 @@ impl BodyWave {
             queue: scans.into(),
             limits,
             cap,
-            max_entry_bytes: [None; PartitionKind::ALL.len()],
         }
     }
 
@@ -466,24 +484,10 @@ impl BodyWave {
         len
     }
 
-    fn leg_projection(&self, leg: &GroupLeg, dimension: usize) -> usize {
+    fn leg_projection(leg: &GroupLeg, dimension: usize) -> usize {
         match leg {
-            GroupLeg::Scan(decoder) => {
-                decoder.projected_bytes(self.max_entry_bytes[decoder.key.kind().index()])
-            }
-            GroupLeg::CatchUp { scan, .. } => caught_up_bytes(&scan.header, dimension),
-        }
-    }
-
-    /// Records the per-entry figures the group's scans measured.
-    fn observe(&mut self, group: &[GroupLeg]) {
-        for leg in group {
-            if let GroupLeg::Scan(decoder) = leg
-                && let Some(bytes) = decoder.measured_entry_bytes()
-            {
-                let max = &mut self.max_entry_bytes[decoder.key.kind().index()];
-                *max = Some(max.map_or(bytes, |max| max.max(bytes)));
-            }
+            GroupLeg::Scan(decoder) => decoder.projected_bytes(dimension),
+            GroupLeg::CatchUp { scan, .. } => internal_body_bytes(&scan.header, dimension),
         }
     }
 
@@ -501,9 +505,13 @@ impl BodyWave {
         check: &(impl Fn() -> Result<()> + Sync),
     ) -> Result<Vec<Arc<CachedBody>>> {
         let dimension = manifest.config().dimension();
-        let take = self.fitting_prefix(self.queue.iter().map(|scan| {
-            scan.projected_bytes(self.max_entry_bytes[scan.key.kind().index()], dimension)
-        }));
+        let take = self
+            .fitting_prefix(
+                self.queue
+                    .iter()
+                    .map(|scan| scan.projected_bytes(dimension)),
+            )
+            .min(max_round_legs(self.cap));
         let mut group = Vec::with_capacity(take);
         for mut scan in self.queue.drain(..take) {
             group.push(match scan.stale.take() {
@@ -517,14 +525,13 @@ impl BodyWave {
             });
         }
         loop {
-            self.observe(&group);
             #[cfg(test)]
             self.record_peak(&group, dimension, |peaks, held| peaks.0 = peaks.0.max(held));
             if !group.iter().any(GroupLeg::is_unfinished) {
                 break;
             }
             let keep =
-                self.fitting_prefix(group.iter().map(|leg| self.leg_projection(leg, dimension)));
+                self.fitting_prefix(group.iter().map(|leg| Self::leg_projection(leg, dimension)));
             for leg in group.drain(keep..).rev() {
                 self.queue.push_front(leg.into_scan());
             }
@@ -628,8 +635,8 @@ impl BodyWave {
         let held = group
             .iter()
             .map(|leg| match leg {
-                GroupLeg::Scan(decoder) => decoder.held_bytes(),
-                GroupLeg::CatchUp { scan, .. } => caught_up_bytes(&scan.header, dimension),
+                GroupLeg::Scan(decoder) => decoder.footprint().held,
+                GroupLeg::CatchUp { scan, .. } => internal_body_bytes(&scan.header, dimension),
             })
             .sum();
         WAVE_PEAKS.with(|cell| {
