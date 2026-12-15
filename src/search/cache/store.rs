@@ -190,7 +190,8 @@ const DOORKEEPER_MAX_BITS: usize = 4_194_304;
 const DOORKEEPER_BYTES_PER_BIT: u64 = 128;
 const DOORKEEPER_FILL_DIVISOR: usize = 8;
 
-/// Cached entry kind derived from Header level or metadata role.
+/// Cache tier of one entry, indexing per-tier accounting and metric labels;
+/// body keys name only the [`BodyKind`] subset.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 #[repr(u8)]
 pub(crate) enum PartitionKind {
@@ -206,6 +207,24 @@ impl PartitionKind {
     /// All [`PartitionKind`] variants in discriminant order.
     pub(crate) const ALL: [Self; 3] = [Self::Leaf, Self::Internal, Self::Record];
 
+    /// Returns the dense ordinal of this variant in [`Self::ALL`].
+    #[inline]
+    pub(crate) const fn index(self) -> usize {
+        self as usize
+    }
+}
+
+/// Tier of one cached partition body: the body subset of [`PartitionKind`],
+/// so a [`CacheKey`] can never name a record vector.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum BodyKind {
+    /// A level-one body of Leaf Entries.
+    Leaf,
+    /// A body of Child Entries above level one.
+    Internal,
+}
+
+impl BodyKind {
     /// Derives the body kind from the snapshot Header level; leaves are level one.
     #[must_use]
     pub(crate) const fn from_level(level: u32) -> Self {
@@ -216,10 +235,13 @@ impl PartitionKind {
         }
     }
 
-    /// Returns the dense ordinal of this variant in [`Self::ALL`].
+    /// Returns the matching [`PartitionKind`] metric label tier.
     #[inline]
-    pub(crate) const fn index(self) -> usize {
-        self as usize
+    pub(crate) const fn partition_kind(self) -> PartitionKind {
+        match self {
+            Self::Leaf => PartitionKind::Leaf,
+            Self::Internal => PartitionKind::Internal,
+        }
     }
 }
 
@@ -230,7 +252,7 @@ pub(crate) struct CacheKey {
     index: LogicalIndexId,
     tree_id: TreeId,
     partition: PartitionKey,
-    kind: PartitionKind,
+    kind: BodyKind,
 }
 
 impl CacheKey {
@@ -240,7 +262,7 @@ impl CacheKey {
         index: LogicalIndexId,
         tree_id: TreeId,
         partition: PartitionKey,
-        kind: PartitionKind,
+        kind: BodyKind,
     ) -> Self {
         Self {
             index,
@@ -256,7 +278,7 @@ impl CacheKey {
     }
 
     #[inline]
-    pub(super) const fn kind(&self) -> PartitionKind {
+    pub(super) const fn kind(&self) -> BodyKind {
         self.kind
     }
 
@@ -820,7 +842,7 @@ impl PartitionCache {
         if self.capacity_bytes == 0 {
             let mut misses = [0_u64; PartitionKind::ALL.len()];
             for i in 0..len {
-                misses[req_at(i).0.kind.index()] += 1;
+                misses[req_at(i).0.kind.partition_kind().index()] += 1;
             }
             for kind in PartitionKind::ALL {
                 metrics::cache_lookup_batch(kind, CacheLookupResult::Miss, misses[kind.index()]);
@@ -829,24 +851,19 @@ impl PartitionCache {
         }
 
         let mut counts = [[0_u64; CacheLookupResult::ALL.len()]; PartitionKind::ALL.len()];
-        if (0..len).all(|i| req_at(i).0.kind == PartitionKind::Internal) {
+        if (0..len).all(|i| req_at(i).0.kind == BodyKind::Internal) {
             self.lookup_internal_indices(0..len, &req_at, &mut out, &mut counts);
         } else {
             let mut internal_indices = Vec::new();
             for_each_shard_group::<NUM_SHARDS, _>(
                 len,
                 &mut (&mut internal_indices, &mut counts),
-                |(internal_indices, counts), i| {
+                |(internal_indices, _), i| {
                     let (key, _) = req_at(i);
                     match key.kind {
-                        PartitionKind::Leaf => Some(BodyKey::hash_ref(key.as_body_key())),
-                        PartitionKind::Internal => {
+                        BodyKind::Leaf => Some(BodyKey::hash_ref(key.as_body_key())),
+                        BodyKind::Internal => {
                             internal_indices.push(i);
-                            None
-                        }
-                        PartitionKind::Record => {
-                            counts[PartitionKind::Record.index()]
-                                [CacheLookupResult::Miss.index()] += 1;
                             None
                         }
                     }
@@ -894,14 +911,15 @@ impl PartitionCache {
     /// Publishes one decoded `Leaf` or `Internal` body without batch-buffer
     /// heap allocation.
     pub(crate) fn install(&self, key: CacheKey, body: Arc<CachedBody>) {
-        if self.capacity_bytes == 0 {
-            metrics::cache_install_batch(key.kind, CacheInstallResult::SkippedOversized, 1);
-            return;
-        }
         let epoch = body.epoch();
         let bytes = body_entry_bytes(body.bytes());
+        // Every entry is nonzero bytes, so this also skips a disabled cache.
         if bytes > self.capacity_bytes {
-            metrics::cache_install_batch(key.kind, CacheInstallResult::SkippedOversized, 1);
+            metrics::cache_install_batch(
+                key.kind.partition_kind(),
+                CacheInstallResult::SkippedOversized,
+                1,
+            );
             return;
         }
         let bkey = BodyKey::from_parts(key.index, key.tree_id, key.partition);
@@ -912,15 +930,8 @@ impl PartitionCache {
             value: body,
         })];
         match key.kind {
-            PartitionKind::Leaf => self.install_body_slices(&mut single, &mut [], [0; 3]),
-            PartitionKind::Internal => self.install_body_slices(&mut [], &mut single, [0; 3]),
-            PartitionKind::Record => {
-                metrics::cache_install_batch(
-                    PartitionKind::Record,
-                    CacheInstallResult::SkippedStale,
-                    1,
-                );
-            }
+            BodyKind::Leaf => self.install_body_slices(&mut single, &mut [], [0; 3]),
+            BodyKind::Internal => self.install_body_slices(&mut [], &mut single, [0; 3]),
         }
     }
 
@@ -942,7 +953,7 @@ impl PartitionCache {
             _ => {}
         }
         if self.capacity_bytes == 0 {
-            emit_oversized_metrics(items.map(|(key, _)| key.kind));
+            emit_oversized_metrics(items.map(|(key, _)| key.kind.partition_kind()));
             return;
         }
 
@@ -953,7 +964,7 @@ impl PartitionCache {
             let epoch = body.epoch();
             let bytes = body_entry_bytes(body.bytes());
             if bytes > self.capacity_bytes {
-                oversized[key.kind.index()] += 1;
+                oversized[key.kind.partition_kind().index()] += 1;
                 continue;
             }
             let bkey = BodyKey::from_parts(key.index, key.tree_id, key.partition);
@@ -964,15 +975,8 @@ impl PartitionCache {
                 value: body,
             });
             match key.kind {
-                PartitionKind::Leaf => leaf_items.push(item),
-                PartitionKind::Internal => internal_items.push(item),
-                PartitionKind::Record => {
-                    metrics::cache_install_batch(
-                        PartitionKind::Record,
-                        CacheInstallResult::SkippedStale,
-                        1,
-                    );
-                }
+                BodyKind::Leaf => leaf_items.push(item),
+                BodyKind::Internal => internal_items.push(item),
             }
         }
         self.install_body_slices(&mut leaf_items, &mut internal_items, oversized);

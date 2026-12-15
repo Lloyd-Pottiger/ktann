@@ -1753,7 +1753,7 @@ mod tests {
         TreeId,
     };
     use crate::search::cache::{
-        CacheKey, CachedBody, InternalBody, PartitionCache, PartitionKind, visit_internal_bodies,
+        BodyKind, CacheKey, CachedBody, InternalBody, PartitionCache, visit_internal_bodies,
     };
     use crate::storage::ReadLogicalTxn;
     use crate::storage::keys::{self, LogicalKey, TreeKey};
@@ -1800,7 +1800,7 @@ mod tests {
         )
         .expect("header");
         cache.install(
-            CacheKey::new(index, tree_id, pk(1), PartitionKind::Internal),
+            CacheKey::new(index, tree_id, pk(1), BodyKind::Internal),
             Arc::new(CachedBody::from_internal_body(5, 2, body)),
         );
 
@@ -1836,7 +1836,7 @@ mod tests {
         let empty_header =
             PartitionHeader::new(2, 0, 1, Some(pk(1)), PartitionTransition::Ready).expect("header");
         cache.install(
-            CacheKey::new(index, tree_id, pk(99), PartitionKind::Internal),
+            CacheKey::new(index, tree_id, pk(99), BodyKind::Internal),
             Arc::new(CachedBody::from_internal_body(
                 1,
                 2,
@@ -1988,7 +1988,7 @@ mod tests {
         }
         let cache = PartitionCache::new(1 << 20);
         cache.install(
-            CacheKey::new(index, tree_id, pk(1), PartitionKind::Internal),
+            CacheKey::new(index, tree_id, pk(1), BodyKind::Internal),
             Arc::new(CachedBody::from_internal_body(4, 2, root_body)),
         );
 
@@ -2204,7 +2204,7 @@ mod tests {
             .collect();
         let cache = PartitionCache::new(1 << 20);
         cache.install(
-            CacheKey::new(index, tree_id, pk(1), PartitionKind::Internal),
+            CacheKey::new(index, tree_id, pk(1), BodyKind::Internal),
             Arc::new(CachedBody::from_internal_body(4, 3, root_body)),
         );
         let write = || {

@@ -567,7 +567,10 @@ stages, artifacts, the Shard Map, receipts, failure recovery, and publication.
 
 `Index::verify`, `Index::verify_tree`, and `Index::verify_partition` return a
 bounded `VerifyReport` with `complete`, coarse issue kinds, safe redacted
-identifiers, decoded logical-object counts, and topology counts. Scoped
+identifiers, decoded logical-object counts, and topology counts. Each issue
+names its Logical Index ID and a Tree Key hash (all zero when no Tree Key is
+known); its Partition Key and Record ID are `None` when the issue is not
+attributable to one partition or Vector Record. Scoped
 `verify_tree` and `verify_partition` accept `tree_key: &[Value]` (matching
 `config.tree_key_fields()`, `&[]` for zero-Tree-Key indexes) and validate it
 before touching storage.

@@ -870,9 +870,9 @@ impl SpillBatch {
         Ok(())
     }
 
-    /// Indexes spilled canonical source records for `partition` by Record ID without loading
-    /// record bodies into memory and yields raw source frames in ascending Record-ID order
-    /// while unlinking files on drop. A repeated Record ID is left to `EmitRecords`' lockstep
+    /// Indexes spilled record frames for `partition` by Record ID without loading record
+    /// bodies into memory and yields raw frames in ascending Record-ID order while unlinking
+    /// files on drop. A repeated Record ID is left to `EmitRecords`' lockstep
     /// join against the bucket's strictly ascending locations.
     fn open_sorted_records(
         &self,
@@ -923,8 +923,9 @@ impl SpillBatch {
     }
 }
 
-/// Streams spilled source records for one Record-ID bucket in ascending ID order
-/// with bounded memory (`O(batch)` body bytes) and unlinks the bucket's spill files on drop.
+/// Streams spilled record frames ([`source::encode_spill_frame`]) for one Record-ID bucket
+/// in ascending ID order with bounded memory (`O(batch)` body bytes) and unlinks the bucket's
+/// spill files on drop.
 pub(crate) struct SortedSpillRecords {
     paths: Vec<PathBuf>,
     files: Vec<TrackedReader>,
@@ -934,16 +935,16 @@ pub(crate) struct SortedSpillRecords {
 }
 
 impl SortedSpillRecords {
-    /// Reads the next raw canonical source frame in strict ascending Record-ID order.
-    pub(crate) fn next_frame(&mut self) -> Result<Option<(Bytes, Bytes)>> {
-        let Some((id, file_idx, offset, len)) = self.entries.get(self.pos) else {
+    /// Reads the next raw record frame in ascending Record-ID order; the caller decodes
+    /// and checks the Record ID it carries.
+    pub(crate) fn next_frame(&mut self) -> Result<Option<Bytes>> {
+        let Some(&(_, file_idx, offset, len)) = self.entries.get(self.pos) else {
             return Ok(None);
         };
-        let mut buf = vec![0_u8; *len];
-        read_at_exact(&self.files[*file_idx].file, &mut buf, *offset)?;
-        let id = id.clone();
+        let mut buf = vec![0_u8; len];
+        read_at_exact(&self.files[file_idx].file, &mut buf, offset)?;
         self.pos += 1;
-        Ok(Some((id, Bytes::from(buf))))
+        Ok(Some(Bytes::from(buf)))
     }
 }
 
@@ -1306,7 +1307,6 @@ impl ShuffleStore {
     ) -> Result<u64> {
         let id_buckets = map.id_buckets();
         let bucket_ids = map.bucket_ids();
-        let config = manifest.config();
         let mut count = 0_u64;
         match &self.backend {
             ShuffleBackend::InMemory { rec_buckets, .. } => {
@@ -1348,9 +1348,10 @@ impl ShuffleStore {
                         check()?;
                     }
                     let mut record = item?;
-                    let encoded = source::encode(config, &mut record)?;
+                    let parts = source::encode_serving_parts(manifest, &mut record)?;
+                    let frame = source::encode_spill_frame(manifest, record.id(), &parts)?;
                     let b = map.id_bucket(record.id());
-                    shuffle.append(b, &encoded, check)?;
+                    shuffle.append(b, &frame, check)?;
                     count = count
                         .checked_add(1)
                         .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
@@ -1593,6 +1594,7 @@ impl RecordShuffleCursor {
 mod tests {
     use super::*;
     use crate::api::{IndexConfig, Metric};
+    use crate::storage::test_support::test_manifest;
 
     #[test]
     fn spilled_shuffle_covers_empty_direct_two_level_remap_and_fd_bounds() {
@@ -1714,7 +1716,7 @@ mod tests {
     #[test]
     fn sorted_spill_records_yield_ascending_ids_and_release_quota() {
         let ok = || Ok(());
-        let cfg = IndexConfig::new(2, Metric::L2).unwrap();
+        let manifest = test_manifest(1, IndexConfig::new(2, Metric::L2).unwrap(), [0; 32]);
         let dir = tempfile::tempdir().unwrap();
         let quota = Arc::new(ScratchQuota::new(4 * 1024 * 1024));
         let shuffle = SpilledShuffle::new(
@@ -1731,8 +1733,9 @@ mod tests {
                 .unwrap()
                 .with_payload(Bytes::from_static(b"payload"))
                 .unwrap();
-            let encoded = source::encode(&cfg, &mut rec).unwrap();
-            shuffle.append(1, &encoded, &ok).unwrap();
+            let parts = source::encode_serving_parts(&manifest, &mut rec).unwrap();
+            let frame = source::encode_spill_frame(&manifest, rec.id(), &parts).unwrap();
+            shuffle.append(1, &frame, &ok).unwrap();
         }
 
         let mut iter = shuffle.into_batches(None, &ok).unwrap();
@@ -1742,8 +1745,8 @@ mod tests {
                 .open_sorted_records(1, Arc::clone(&quota), &ok)
                 .unwrap();
             let mut ids = Vec::new();
-            while let Some((id, _)) = sorted.next_frame().unwrap() {
-                ids.push(id);
+            while let Some(frame) = sorted.next_frame().unwrap() {
+                ids.push(source::decode_spill_frame(&manifest, frame).unwrap().0);
             }
             assert_eq!(
                 ids,

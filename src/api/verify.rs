@@ -148,8 +148,9 @@ pub struct VerifyIssue {
     pub logical_index_id: LogicalIndexId,
     /// Stable hash of the Tree Key, never the raw Tree Key.
     pub tree_key_hash: [u8; 32],
-    /// Partition Key containing or referencing the issue.
-    pub partition_key: PartitionKey,
+    /// Partition Key containing or referencing the issue; `None` when the
+    /// issue is not attributable to one partition.
+    pub partition_key: Option<PartitionKey>,
     /// Optional opaque Record ID for programmatic correlation.
     pub record_id: Option<Bytes>,
 }

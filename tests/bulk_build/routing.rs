@@ -445,9 +445,16 @@ async fn warm_public_routing_reuses_bodies_without_changing_logical_work() {
         cold_reads.scan + cold_reads.batch_scan + cold_reads.batch_get_and_scan
             > warm_reads.scan + warm_reads.batch_scan + warm_reads.batch_get_and_scan
     );
+    // Every metadata wave below the startup-prefetched root is one
+    // `batch_get_and_scan` RTT, cold or warm; only the cold leaf wave carries
+    // pipelined body scan legs.
     assert_eq!(
-        cold_reads.batch_get_and_scan, 1,
-        "cold leaf wave pipelines LeafCounter + body scans in 1 RTT: {cold_reads:?}"
+        cold_reads.batch_get_and_scan, warm_reads.batch_get_and_scan,
+        "{cold_reads:?} vs {warm_reads:?}"
+    );
+    assert!(
+        cold_reads.batch_scan_ranges > 0,
+        "cold leaf wave pipelines LeafCounter + body scans: {cold_reads:?}"
     );
     assert_eq!(
         cold_reads.batch_get + cold_reads.batch_get_and_scan,
@@ -456,8 +463,9 @@ async fn warm_public_routing_reuses_bodies_without_changing_logical_work() {
     );
     assert_eq!(cold_reads.get, warm_reads.get);
     assert_eq!(
-        warm_reads.scan + warm_reads.batch_scan + warm_reads.batch_get_and_scan,
-        0
+        warm_reads.scan + warm_reads.batch_scan + warm_reads.batch_scan_ranges,
+        0,
+        "warm search scans no range: {warm_reads:?}"
     );
     runtime.shutdown().await.unwrap();
     builder.shutdown().await.unwrap();
@@ -550,7 +558,7 @@ async fn verify_detects_unvisited_multi_parent_dag_edge() {
             .issues
             .iter()
             .any(|issue| issue.kind == VerifyIssueKind::Membership
-                && issue.partition_key == borrowed_pk),
+                && issue.partition_key == Some(borrowed_pk)),
         "expected Membership issue for multi-parent DAG child {borrowed_pk:?}: {report:?}"
     );
     runtime.shutdown().await.unwrap();

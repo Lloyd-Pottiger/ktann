@@ -303,10 +303,11 @@ audits belong to `Index::verify`.
 
 ### 6.2 Bounded IO and prefetching
 
-Traversal batches snapshot metadata reads via `ReadLogicalTxn::batch_get_raw`
-(zero intermediate key/value allocations) for up to `PARTITION_METADATA_BATCH = 1_024`
-partitions, coalescing roots, leaves, and non-root internals into a single round
-trip:
+Traversal batches snapshot metadata reads via
+`ReadLogicalTxn::batch_get_and_scan_raw` (zero intermediate key/value
+allocations) for up to `PARTITION_METADATA_BATCH = 1_024` partitions, coalescing
+roots, leaves, non-root internals, and any speculative leaf body legs (below)
+into a single round trip:
 
 - A leaf proven by its referencing edge reads only its `LeafCounter`: its
   structure never affects a visit, and one point read per leaf in the dense
@@ -317,9 +318,8 @@ trip:
   and its credit ceiling): leaves with a cached body at any epoch read
   `LeafCounter` only, while up to `BODY_PREFETCH_BATCH` (and `max_round_legs`)
   leading cold leaves, whatever their size (their pages share the wave byte cap
-  below), pipeline `LeafCounter` point gets and first-page
-  `LeafCenter..LeafEntries` scans concurrently in one round trip via
-  `ReadLogicalTxn::batch_get_and_scan_raw`. `LeafCounter` validation and
+  below), add first-page `LeafCenter..LeafEntries` scan legs to the same
+  round trip as their `LeafCounter` reads. `LeafCounter` validation and
   `prepare_visit` still execute first in exact deterministic frontier order so
   fail-closed ordering and `SearchBudgetUsage` remain bit-identical to
   serialized loading; stale resident misses and multi-page leaves finish through

@@ -848,11 +848,10 @@ impl Harness {
         }
         line.push('\n');
         for issue in &report.issues {
-            line.push_str(&format!(
-                "issue: kind={:?} pk={}\n",
-                issue.kind,
-                issue.partition_key.get()
-            ));
+            let pk = issue
+                .partition_key
+                .map_or_else(|| "-".to_owned(), |pk| pk.get().to_string());
+            line.push_str(&format!("issue: kind={:?} pk={pk}\n", issue.kind));
         }
         line
     }

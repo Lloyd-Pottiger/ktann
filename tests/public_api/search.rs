@@ -1402,9 +1402,12 @@ async fn pure_tree_key_filters_use_point_reads() {
     let in_counts = backend.operation_counts();
     assert_eq!(in_counts.scan, 0, "IN Tree Keys must not scan directory");
     // RTT 1 coalesces Manifest + TreeManifests; RTT 2 fetches both funded root
-    // Headers (0 standalone `get`, 0 warm rerank batch_gets).
+    // views in one metadata wave without scan legs (0 standalone `get`, 0 warm
+    // rerank batch_gets).
     assert_eq!(in_counts.get, 0);
-    assert_eq!(in_counts.batch_get, 2);
+    assert_eq!(in_counts.batch_get, 1);
+    assert_eq!(in_counts.batch_get_and_scan, 1);
+    assert_eq!(in_counts.batch_scan_ranges, 0);
 
     runtime.shutdown().await.expect("shutdown");
 }
@@ -1535,8 +1538,8 @@ async fn cross_field_tree_key_disjunction_and_negated_or_match_oracle() {
         "directory scan coalesced via batch_get_and_scan: {neg_counts:?}"
     );
     assert_eq!(
-        neg_counts.batch_get_and_scan, 1,
-        "Manifest + single directory range execute in 1 pipelined RTT: {neg_counts:?}"
+        neg_counts.batch_get_and_scan, 2,
+        "Manifest + single directory range execute in 1 pipelined RTT, then the root view wave: {neg_counts:?}"
     );
     assert_eq!(
         neg_counts.batch_scan_ranges, 1,
@@ -1694,7 +1697,9 @@ async fn leaf_body_preserves_non_tree_key_fields_across_cold_and_warm_cache() {
     // Run both cold (first search populates SoA LeafBody cache) and warm (second
     // search hits cached LeafBody with 0 leaf scans) on predicates targeting every
     // non-Tree-Key column plus nullable checks.
-    // Tuple: (predicate, expected IDs, expected warm TreeKey-directory scans).
+    // Tuple: (predicate, expected IDs, expected warm `batch_get_and_scan` calls:
+    // the coalesced directory scan plus the root view wave, or none for a single
+    // exact Tree Key whose root view arrives with startup).
     let predicates: Vec<(Predicate, &[&[u8]], usize)> = vec![
         (
             Predicate::And(vec![
@@ -1717,7 +1722,7 @@ async fn leaf_body_preserves_non_tree_key_fields_across_cold_and_warm_cache() {
             &[b"r1"],
             0,
         ),
-        (Predicate::IsNull(FieldId(1)), &[b"r3"], 1),
+        (Predicate::IsNull(FieldId(1)), &[b"r3"], 2),
         (
             Predicate::And(vec![
                 Predicate::Compare {
@@ -1732,11 +1737,11 @@ async fn leaf_body_preserves_non_tree_key_fields_across_cold_and_warm_cache() {
                 },
             ]),
             &[b"r2"],
-            1,
+            2,
         ),
     ];
 
-    for (predicate, expected, expected_warm_scans) in &predicates {
+    for (predicate, expected, expected_warm_calls) in &predicates {
         // Cold / first pass.
         let first = index
             .search(
@@ -1771,8 +1776,8 @@ async fn leaf_body_preserves_non_tree_key_fields_across_cold_and_warm_cache() {
             "warm leaf filter must not batch-scan LeafEntry range: {warm_counts:?}"
         );
         assert_eq!(
-            warm_counts.batch_get_and_scan, *expected_warm_scans,
-            "only directory range scans use coalesced batch_get_and_scan on warm passes: {warm_counts:?}"
+            warm_counts.batch_get_and_scan, *expected_warm_calls,
+            "only the directory range and root metadata use batch_get_and_scan on warm passes: {warm_counts:?}"
         );
     }
 
@@ -2142,13 +2147,15 @@ async fn split_transition_leaves_serve_reranking_from_the_record_cache() {
     let second = index.search(req()).await.expect("second search");
     assert_eq!(hit_parts(&second), brute_force(&rows, 0.0, 3, |_| true));
     // Startup [Manifest, TreeManifest, root Header, root Leaf Counter]
-    // (1 batch_get) + targets' Leaf Counter batch (1 batch_get); every rerank
-    // vector is a record cache hit.
+    // (1 batch_get) + the leaves' Leaf Counter wave (1 batch_get_and_scan
+    // without scan legs); every rerank vector is a record cache hit.
+    let counts = backend.operation_counts();
     assert_eq!(
-        backend.operation_counts().batch_get,
-        2,
+        counts.batch_get, 1,
         "transition-state leaves serve reranking from the record cache"
     );
+    assert_eq!(counts.batch_get_and_scan, 1, "{counts:?}");
+    assert_eq!(counts.batch_scan_ranges, 0, "{counts:?}");
 
     runtime.shutdown().await.expect("shutdown");
 }
@@ -2511,17 +2518,19 @@ async fn stale_root_hint_recovers_on_reads_and_writes_and_returns_to_steady_stat
     assert_eq!(recovered.hits.len(), 3);
 
     // 2. Runtime A's next steady-state search hits warm pk(2) directly in RTT 1
-    //    (Manifest + Header(pk(2)) + LeafCounter(pk(2)), 0 TreeManifest reads) + leaf batch.
+    //    (Manifest + Header(pk(2)) + LeafCounter(pk(2)), 0 TreeManifest reads)
+    //    + the leaf metadata wave.
     backend.reset_operation_counts();
     let warm = idx_a
         .search(tree_req())
         .await
         .expect("warm post-split search");
     assert_eq!(warm.hits.len(), 3);
+    let warm_counts = backend.operation_counts();
     assert_eq!(
-        backend.operation_counts().batch_get,
-        2,
-        "steady-state search after root split must not pay an extra root-discovery RTT"
+        (warm_counts.batch_get, warm_counts.batch_get_and_scan),
+        (1, 1),
+        "steady-state search after root split must not pay an extra root-discovery RTT: {warm_counts:?}"
     );
 
     // 3. Open a third runtime whose root hint cache is cold (no TreeId/root hint
@@ -2737,8 +2746,9 @@ async fn cold_leaf_search_pipelines_counter_and_body_in_one_rtt_with_warm_parity
     }
 
     // Open a cold runtime (empty PartitionCache) and search: RTT 1 = startup
-    // batch_get, RTT 2 = root scan, RTT 3 = leaf batch_get_and_scan (0
-    // serialized `batch_scan` follow-up wave), RTT 4 = rerank batch_get.
+    // batch_get, RTT 2 = root scan, then one leg-free `batch_get_and_scan` for
+    // the root metadata wave and one leaf `batch_get_and_scan` (0 serialized
+    // `batch_scan` follow-up wave), and finally the rerank batch_get.
     let cold_rt = make_runtime(backend.clone());
     let cold_idx = cold_rt.open_index("cold-leaf-1rtt").await.expect("open");
     backend.reset_operation_counts();
@@ -2748,22 +2758,25 @@ async fn cold_leaf_search_pipelines_counter_and_body_in_one_rtt_with_warm_parity
         .expect("cold search");
     let cold_counts = backend.operation_counts();
     assert_eq!(
-        cold_counts.batch_get_and_scan, 1,
+        cold_counts.batch_get_and_scan, 2,
         "cold leaf wave must pipeline LeafCounter + body scans in 1 RTT: {cold_counts:?}"
     );
+    assert_eq!(cold_counts.batch_scan_ranges, 2, "{cold_counts:?}");
     assert_eq!(
         cold_counts.batch_scan, 0,
         "no serialized second-RTT leaf body batch_scan on cold leaves: {cold_counts:?}"
     );
 
-    // Warm search must match cold search bit-for-bit with 0 scans and 0 pipelined scans.
+    // Warm search must match cold search bit-for-bit with 0 scans: its leaf
+    // metadata wave is one `batch_get_and_scan` without scan legs.
     backend.reset_operation_counts();
     let warm_out = cold_idx
         .search(SearchRequest::new([15.0_f32, 0.0], 4).unwrap())
         .await
         .expect("warm search");
     let warm_counts = backend.operation_counts();
-    assert_eq!(warm_counts.batch_get_and_scan, 0, "{warm_counts:?}");
+    assert_eq!(warm_counts.batch_get_and_scan, 1, "{warm_counts:?}");
+    assert_eq!(warm_counts.batch_scan_ranges, 0, "{warm_counts:?}");
     assert_eq!(warm_counts.batch_scan, 0, "{warm_counts:?}");
     assert_eq!(warm_counts.scan, 0, "{warm_counts:?}");
     assert_eq!(cold_out.usage, warm_out.usage);

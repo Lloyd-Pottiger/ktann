@@ -114,11 +114,12 @@ where
 ///
 /// `fields` holds only the row's non-Tree-Key fields as canonical
 /// [`source::encode_leaf_row_fields`] bytes (empty iff the schema has no non-Tree-Key fields),
-/// deferring typed `Value` decoding until leaf emission; the Record ID and Tree Key are never
-/// repeated inside it. `record_fp` is the [`source::record_fingerprint`] of the raw source
-/// vector (which the stored rotated vector no longer reveals), leaf fields, and payload; Wave 0
-/// copies it into the row's `ShardLocations` entry so `EmitRecords` can reject a record
-/// that differs from the one its Leaf Entry was coded from.
+/// validated where rows enter from scratch or artifacts, so leaf emission copies them into
+/// `LeafEntry` values undecoded; the Record ID and Tree Key are never repeated inside it.
+/// `record_fp` is the [`source::record_fingerprint`] of the source record (whose raw vector
+/// the stored rotated vector no longer reveals); Wave 0 copies it into the row's
+/// `ShardLocations` entry so `EmitRecords` can reject a record that differs from the one its
+/// Leaf Entry was coded from.
 #[derive(Clone)]
 pub(crate) struct CompactMeta {
     pub tree_key: TreeKey,
@@ -301,12 +302,7 @@ pub(crate) fn ingest_records(
         let vec_start = batch_vecs.len();
         batch_vecs.resize(vec_start + dim, 0.0);
         kernel.preprocess_into(record.vector(), &mut batch_vecs[vec_start..vec_start + dim])?;
-        let record_fp = source::record_fingerprint(
-            &tree_key,
-            record.vector(),
-            packed_fields.get(1..).unwrap_or_default(),
-            record.payload().map(Bytes::as_ref),
-        );
+        let record_fp = source::record_fingerprint(config, &record)?;
         batch_meta.push((
             CompactMeta {
                 tree_key,
@@ -2298,15 +2294,20 @@ impl<'a> ScratchCursor<'a> {
 
     fn compact_row(
         &mut self,
-        has_leaf_fields: bool,
+        manifest: &IndexManifest,
         tree_types: &[DataType],
         vec_buf: &mut [f32],
     ) -> Result<CompactMeta> {
         let tree_key = self.tree_key(tree_types)?;
         let id = self.bytes(1, MAX_RECORD_ID_BYTES)?;
         let fields = self.bytes(0, MAX_VALUE_BYTES)?;
-        if has_leaf_fields == fields.is_empty() {
-            return Err(corrupt());
+        // Leaf emission copies these bytes into `LeafEntry` values without decoding them.
+        if manifest.leaf_field_schemas().is_empty() {
+            if !fields.is_empty() {
+                return Err(corrupt());
+            }
+        } else {
+            source::validate_leaf_row_fields(manifest, &fields)?;
         }
         let record_fp = self.u64()?;
         self.f32s_into(vec_buf)?;
@@ -2327,14 +2328,13 @@ impl<'a> ScratchCursor<'a> {
     }
 }
 
-fn row_codec_params(manifest: &IndexManifest, extra_bytes: usize) -> Result<(bool, usize, usize)> {
-    let config = manifest.config();
-    let dim = config.dimension();
+fn row_codec_params(manifest: &IndexManifest, extra_bytes: usize) -> Result<(usize, usize)> {
+    let dim = manifest.config().dimension();
     let min_bytes = dim
         .checked_mul(4)
         .and_then(|b| b.checked_add(extra_bytes))
         .ok_or_else(corrupt)?;
-    Ok((!manifest.leaf_field_schemas().is_empty(), dim, min_bytes))
+    Ok((dim, min_bytes))
 }
 
 /// Writes one shard's rows as a `vec` slice body (nothing for an empty shard).
@@ -2364,14 +2364,14 @@ fn decode_rows_from_cursor(
         return Ok(());
     }
     // Three `u32` length prefixes plus the `u64` record fingerprint.
-    let (has_leaf_fields, dim, min_row_bytes) = row_codec_params(manifest, 20)?;
+    let (dim, min_row_bytes) = row_codec_params(manifest, 20)?;
     let (types, type_count) = manifest.tree_key_types();
     r.check_min_items(rows, min_row_bytes)?;
     dst.rows.reserve(rows.min(65_536));
     dst.vectors.reserve(rows.min(65_536).saturating_mul(dim));
     let mut vec_f32 = vec![0.0_f32; dim];
     for _ in 0..rows {
-        let meta = r.compact_row(has_leaf_fields, &types[..type_count], &mut vec_f32)?;
+        let meta = r.compact_row(manifest, &types[..type_count], &mut vec_f32)?;
         dst.push_packed(meta, &vec_f32);
     }
     Ok(())
@@ -2603,12 +2603,11 @@ mod tests {
             let raw: Vec<f32> = (0..8)
                 .map(|d| ((i * 17 + d * 31) % 97) as f32 / 10.0)
                 .collect();
-            let record_fp = source::record_fingerprint(&tk, &raw, &packed[1..], None);
             let meta = CompactMeta {
                 tree_key: tk.clone(),
                 id,
                 fields: packed,
-                record_fp,
+                record_fp: 0,
             };
             rows.push_packed(meta, &kernel.preprocess(&raw).unwrap());
         }
@@ -2654,35 +2653,31 @@ mod tests {
         }
         let seq = last_seq.unwrap();
 
-        let single = seq.leaves.len() == 1;
-        let assignments: Vec<LeafAssignment> = (0..seq.leaves.len() as u64)
-            .map(|i| LeafAssignment {
-                tree_id: TreeId::INITIAL,
-                partition_key: PartitionKey::new(if single { 1 } else { i + 2 }).unwrap(),
-                parent_hint: (!single).then_some(PartitionKey::INITIAL_ROOT),
-                is_single_leaf_root: single,
-            })
-            .collect();
-        let mut bad = seq;
-        bad.rows.rows[0].fields = Bytes::from_static(b"\x04bad");
-        let limits = HardLimits {
-            max_key_bytes: 10_000,
-            max_value_bytes: 100_000,
-        };
-        assert_eq!(
-            encode_leaf_slice(
-                &manifest,
-                &bad.rows,
-                &bad.leaves,
-                &assignments,
-                limits,
-                &|| Ok(())
-            )
-            .err()
-            .unwrap()
-            .kind(),
-            ErrorKind::Corruption
-        );
+        // Row fields are validated where rows are decoded, since leaf emission copies them
+        // into `LeafEntry` values undecoded.
+        let mut slice = ScratchWriter::new();
+        write_shard_rows(&mut slice, &manifest, &seq.rows).unwrap();
+        let mut decoded = ShardRows::new(8);
+        decode_shard_slice(slice.as_bytes(), &manifest, &mut decoded).unwrap();
+        assert_eq!(decoded.rows.len(), n);
+        // Truncated, mistyped, mistagged, and trailing-byte leaf fields.
+        for bad_fields in [
+            &b"\x0a\x04"[..],
+            &b"\x0a\x02"[..],
+            &b"\x04\x04\x00\x00\x00\x00"[..],
+            &b"\x0a\x04\x00\x00\x00\x00\xff"[..],
+        ] {
+            let mut bad = seq.rows.clone();
+            bad.rows[0].fields = Bytes::from_static(bad_fields);
+            let mut w = ScratchWriter::new();
+            write_shard_rows(&mut w, &manifest, &bad).unwrap();
+            assert_eq!(
+                decode_shard_slice(w.as_bytes(), &manifest, &mut ShardRows::new(8))
+                    .unwrap_err()
+                    .kind(),
+                ErrorKind::Corruption
+            );
+        }
 
         let items: Vec<usize> = (0..100).collect();
         let mapped: Vec<usize> = parallel_chunks(&items, 4, |base, c| {

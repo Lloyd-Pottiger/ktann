@@ -33,10 +33,10 @@ use crate::storage::values::{
 
 use super::super::rabitq::{LeafCenter, ValidatedRaBitQ};
 use super::{
-    BODY_SCAN_LIMITS, BodyEntries, BodyRequest, BodyScan, BodyWave, CacheKey, CachedBody,
+    BODY_SCAN_LIMITS, BodyEntries, BodyKind, BodyRequest, BodyScan, BodyWave, CacheKey, CachedBody,
     CachedRecordInstall, InternalBody, InternalBodyBuilder, LeafBody, MIN_LEG_PAGE_BYTES,
-    NUM_SHARDS, PartitionCache, PartitionKind, body_entry_bytes, load_bodies_lockstep,
-    record_entry_bytes, take_wave_peaks,
+    NUM_SHARDS, PartitionCache, body_entry_bytes, load_bodies_lockstep, record_entry_bytes,
+    take_wave_peaks,
 };
 
 fn index() -> LogicalIndexId {
@@ -60,7 +60,7 @@ fn tree_id() -> TreeId {
     TreeId::INITIAL
 }
 
-fn key(partition: u64, kind: PartitionKind) -> CacheKey {
+fn key(partition: u64, kind: BodyKind) -> CacheKey {
     CacheKey::new(index(), tree_id(), pk(partition), kind)
 }
 
@@ -304,9 +304,9 @@ fn single_large_entry_exceeding_per_shard_share_is_cached() {
 
     let cache = PartitionCache::new(capacity);
     for p in 1..=64 {
-        cache.install(key(p, PartitionKind::Leaf), Arc::clone(&small));
+        cache.install(key(p, BodyKind::Leaf), Arc::clone(&small));
     }
-    let big_key = key(9_999, PartitionKind::Internal);
+    let big_key = key(9_999, BodyKind::Internal);
     cache.install(big_key, Arc::clone(&large));
 
     assert!(lookup(&cache, big_key, 1).is_some());
@@ -317,9 +317,9 @@ fn single_large_entry_exceeding_per_shard_share_is_cached() {
 #[test]
 fn batched_lookup_and_install_preserve_order_and_metrics() {
     let cache = PartitionCache::new(1 << 20);
-    let k1 = key(1, PartitionKind::Leaf);
-    let k2 = key(2, PartitionKind::Leaf);
-    let k3 = key(3, PartitionKind::Internal);
+    let k1 = key(1, BodyKind::Leaf);
+    let k2 = key(2, BodyKind::Leaf);
+    let k3 = key(3, BodyKind::Internal);
     cache.install_batch(vec![
         (k1, cached_leaf_body(5, &[b"a"])),
         (k3, cached_internal_body(7, &[10, 11])),
@@ -357,8 +357,8 @@ fn batched_lookup_and_install_preserve_order_and_metrics() {
 #[test]
 fn epoch_validation_kind_isolation_and_zero_capacity() {
     let cache = PartitionCache::new(1 << 20);
-    let leaf = key(1, PartitionKind::Leaf);
-    let internal = key(1, PartitionKind::Internal);
+    let leaf = key(1, BodyKind::Leaf);
+    let internal = key(1, BodyKind::Internal);
 
     // Equal epoch hits.
     cache.install(leaf, cached_leaf_body(5, &[b"a"]));
@@ -366,7 +366,7 @@ fn epoch_validation_kind_isolation_and_zero_capacity() {
     assert_eq!(hit.epoch(), 5);
     assert_eq!(leaf_ids(&hit), vec![Bytes::from_static(b"a")]);
 
-    let tenant = CacheKey::new(index(), tid(42), pk(4), PartitionKind::Leaf);
+    let tenant = CacheKey::new(index(), tid(42), pk(4), BodyKind::Leaf);
     cache.install(tenant, cached_leaf_body(9, &[b"t"]));
     assert_eq!(lookup(&cache, tenant, 9).expect("tenant hit").epoch(), 9);
     assert!(lookup(&cache, tenant, 8).is_none());
@@ -437,7 +437,7 @@ fn total_bytes_and_intrusive_links_stay_valid_under_churn() {
         let partition = rng.next_u32() % 64 + 1;
         let epoch = round + 1;
         let id = [(rng.next_u32() % 26) as u8 + b'a'];
-        let key = key(u64::from(partition), PartitionKind::Leaf);
+        let key = key(u64::from(partition), BodyKind::Leaf);
         cache.install(key, cached_leaf_body(epoch, &[&id]));
         assert!(cache.total_bytes() <= cache.capacity_bytes());
         cache.assert_invariants();
@@ -463,7 +463,7 @@ fn concurrent_fills_never_serve_a_stale_epoch() {
                 state ^= state << 5;
                 let partition = u64::from(state % 4 + 1);
                 let epoch = u64::from(state % 8 + 1);
-                let key = key(partition, PartitionKind::Leaf);
+                let key = key(partition, BodyKind::Leaf);
                 if state.is_multiple_of(2) {
                     if let Some(hit) = lookup(&cache, key, epoch) {
                         assert_eq!(hit.epoch(), epoch);
@@ -481,7 +481,7 @@ fn concurrent_fills_never_serve_a_stale_epoch() {
     // Every remaining entry still validates against its own epoch.
     for partition in 1..=4_u64 {
         for epoch in 1..=8_u64 {
-            let key = key(partition, PartitionKind::Leaf);
+            let key = key(partition, BodyKind::Leaf);
             if let Some(hit) = lookup(&cache, key, epoch) {
                 assert_eq!(hit.epoch(), epoch);
             }
@@ -587,7 +587,7 @@ async fn load(
         txn.get(counter_key).await?,
     )?
     .ok_or_else(|| Error::new(ErrorKind::Corruption))?;
-    let kind = PartitionKind::from_level(header.level());
+    let kind = BodyKind::from_level(header.level());
     let cache_key = CacheKey::new(manifest.logical_index_id(), tree, pk(partition), kind);
     let body = match lookup(cache, cache_key, header.cache_epoch()) {
         Some(hit) if hit.epoch() == header.cache_epoch() => hit,
@@ -696,7 +696,7 @@ async fn body_load_caches_reloads_on_epoch_bump_and_handles_empty_or_oversized()
     assert_eq!(mock.scans, 2);
     assert_eq!(reloaded.epoch(), 12);
     assert_eq!(leaf_ids(&reloaded), vec![Bytes::from_static(b"c")]);
-    assert!(lookup(&cache, key(1, PartitionKind::Leaf), 11).is_none());
+    assert!(lookup(&cache, key(1, BodyKind::Leaf), 11).is_none());
     assert_eq!(cache.len(), 1);
 
     // Empty body caches normally.
@@ -1038,7 +1038,7 @@ fn record_cache_keys_do_not_collide_across_trees_partitions_or_kinds() {
     let cache = PartitionCache::new(1 << 20);
     // Install a LeafBody at the same (index, tree_a, pk(1), epoch=3).
     cache.install(
-        CacheKey::new(index(), tree_a, pk(1), PartitionKind::Leaf),
+        CacheKey::new(index(), tree_a, pk(1), BodyKind::Leaf),
         cached_leaf_body(3, &[b"c"]),
     );
     cache.install_record_batch(vec![
@@ -1061,7 +1061,7 @@ fn record_cache_keys_do_not_collide_across_trees_partitions_or_kinds() {
     assert!(
         lookup(
             &cache,
-            CacheKey::new(index(), tree_a, pk(1), PartitionKind::Leaf),
+            CacheKey::new(index(), tree_a, pk(1), BodyKind::Leaf),
             3
         )
         .is_some()
@@ -1140,7 +1140,7 @@ fn internal_full_eviction_acquires_at_most_one_shard_pass() {
 
     // Fill every byte of capacity with `Internal` entries spread across shards.
     for p in 1..=64_u64 {
-        cache.install(key(p, PartitionKind::Internal), Arc::clone(&body));
+        cache.install(key(p, BodyKind::Internal), Arc::clone(&body));
     }
     assert_eq!(cache.total_bytes(), capacity);
     cache.assert_invariants();
@@ -1148,7 +1148,7 @@ fn internal_full_eviction_acquires_at_most_one_shard_pass() {
     // 1. Installing another `Internal` entry into a full-Internal cache must
     //    evict directly from `Internal` without two 16-shard non-internal passes.
     cache.reset_write_lock_acquisitions();
-    cache.install(key(10_001, PartitionKind::Internal), Arc::clone(&body));
+    cache.install(key(10_001, BodyKind::Internal), Arc::clone(&body));
     let internal_locks = cache.write_lock_acquisitions();
     assert!(
         internal_locks <= NUM_SHARDS,
@@ -1163,7 +1163,7 @@ fn internal_full_eviction_acquires_at_most_one_shard_pass() {
     //    `Internal` (<= 16 shard locks, not 32+).
     let leaf = cached_leaf_body(1, &[b"a", b"b", b"c"]);
     cache.reset_write_lock_acquisitions();
-    cache.install(key(20_001, PartitionKind::Leaf), leaf);
+    cache.install(key(20_001, BodyKind::Leaf), leaf);
     let leaf_locks = cache.write_lock_acquisitions();
     assert!(
         leaf_locks <= NUM_SHARDS,
@@ -1177,14 +1177,14 @@ fn internal_full_eviction_acquires_at_most_one_shard_pass() {
     //    without any wasted non-internal pass.
     let cache_hot = PartitionCache::new(entry_bytes * 32);
     for p in 1..=32_u64 {
-        let k = key(p, PartitionKind::Internal);
+        let k = key(p, BodyKind::Internal);
         cache_hot.install(k, Arc::clone(&body));
         // Bump frequency once so `evict_local_shard` demotes and falls through
         // to `evict_global_excess`.
         assert!(lookup(&cache_hot, k, 1).is_some());
     }
     cache_hot.reset_write_lock_acquisitions();
-    cache_hot.install(key(30_001, PartitionKind::Internal), Arc::clone(&body));
+    cache_hot.install(key(30_001, BodyKind::Internal), Arc::clone(&body));
     let hot_locks = cache_hot.write_lock_acquisitions();
     assert!(
         hot_locks <= NUM_SHARDS * 2,
@@ -1208,7 +1208,7 @@ fn one_hit_record_churn_preserves_leaves_avoids_write_locks_and_bounds_metadata(
     let cache = PartitionCache::new(capacity);
 
     for p in 1..=leaf_count {
-        let k = key(p, PartitionKind::Leaf);
+        let k = key(p, BodyKind::Leaf);
         cache.install(k, Arc::clone(&leaf));
     }
     // Fill residual capacity with initial records so the cache reaches full.
@@ -1242,7 +1242,7 @@ fn one_hit_record_churn_preserves_leaves_avoids_write_locks_and_bounds_metadata(
     // Every single Leaf must still be a 100% cache hit despite 2,000 record installs.
     for p in 1..=leaf_count {
         assert!(
-            lookup(&cache, key(p, PartitionKind::Leaf), 1).is_some(),
+            lookup(&cache, key(p, BodyKind::Leaf), 1).is_some(),
             "Leaf {p} was displaced by Record churn"
         );
     }
@@ -1267,7 +1267,7 @@ fn one_hit_record_churn_preserves_leaves_avoids_write_locks_and_bounds_metadata(
     let tight_cap = leaf_bytes * 16;
     let tight = PartitionCache::new(tight_cap);
     for p in 1..=16_u64 {
-        tight.install(key(p, PartitionKind::Leaf), Arc::clone(&leaf));
+        tight.install(key(p, BodyKind::Leaf), Arc::clone(&leaf));
     }
     tight.reset_write_lock_acquisitions();
     for round in 0..4_u64 {
@@ -1285,7 +1285,7 @@ fn one_hit_record_churn_preserves_leaves_avoids_write_locks_and_bounds_metadata(
         "Record installs must take zero shard write locks when Leaves fill capacity"
     );
     for p in 1..=16_u64 {
-        assert!(lookup(&tight, key(p, PartitionKind::Leaf), 1).is_some());
+        assert!(lookup(&tight, key(p, BodyKind::Leaf), 1).is_some());
     }
     tight.assert_invariants();
 }
@@ -1295,11 +1295,8 @@ fn probe_leaf_batch_reports_residency_without_metrics_or_cross_tier_leakage() {
     let tree = tree_id();
     let cache = PartitionCache::new(1 << 20);
     let vec_data: Arc<[f32]> = Arc::from([1.0_f32; 8]);
-    cache.install(key(1, PartitionKind::Leaf), cached_leaf_body(5, &[b"a"]));
-    cache.install(
-        key(2, PartitionKind::Internal),
-        cached_internal_body(5, &[10]),
-    );
+    cache.install(key(1, BodyKind::Leaf), cached_leaf_body(5, &[b"a"]));
+    cache.install(key(2, BodyKind::Internal), cached_internal_body(5, &[10]));
     cache.install_record_batch(vec![record_install(tree, 3, b"r1", 5, &vec_data)]);
 
     let recorder = DebuggingRecorder::new();
@@ -1338,9 +1335,9 @@ fn internal_growth_evicts_records_then_leaves_before_internal() {
     // Capacity holds 1 Internal + 2 Leaves + 4 Records.
     let capacity = internal_bytes + leaf_bytes * 2 + rec_bytes * 4;
     let cache = PartitionCache::new(capacity);
-    cache.install(key(1, PartitionKind::Internal), Arc::clone(&internal));
-    cache.install(key(10, PartitionKind::Leaf), Arc::clone(&leaf));
-    cache.install(key(11, PartitionKind::Leaf), Arc::clone(&leaf));
+    cache.install(key(1, BodyKind::Internal), Arc::clone(&internal));
+    cache.install(key(10, BodyKind::Leaf), Arc::clone(&leaf));
+    cache.install(key(11, BodyKind::Leaf), Arc::clone(&leaf));
     for i in 0..4_u8 {
         cache.install_record_batch(vec![record_install(tree, 10, &[b'r', i], 1, &vec_data)]);
     }
@@ -1348,9 +1345,9 @@ fn internal_growth_evicts_records_then_leaves_before_internal() {
 
     // Installing a second Internal body must reclaim Records and Leaves first,
     // preserving the existing Internal body.
-    cache.install(key(2, PartitionKind::Internal), Arc::clone(&internal));
-    assert!(lookup(&cache, key(1, PartitionKind::Internal), 1).is_some());
-    assert!(lookup(&cache, key(2, PartitionKind::Internal), 1).is_some());
+    cache.install(key(2, BodyKind::Internal), Arc::clone(&internal));
+    assert!(lookup(&cache, key(1, BodyKind::Internal), 1).is_some());
+    assert!(lookup(&cache, key(2, BodyKind::Internal), 1).is_some());
     assert!(cache.total_bytes() <= capacity);
     cache.assert_invariants();
 }
@@ -1374,7 +1371,7 @@ fn leaf_center_cache_serves_hits_falls_back_to_leaf_bodies_respects_bounds_and_e
     // any dedicated center entry is installed.
     let cache = PartitionCache::new(1 << 20);
     let leaf_body = cached_leaf_body(5, &[b"a"]);
-    cache.install(key(10, PartitionKind::Leaf), Arc::clone(&leaf_body));
+    cache.install(key(10, BodyKind::Leaf), Arc::clone(&leaf_body));
     let from_body = cache
         .lookup_leaf_center(index(), tree, pk(10))
         .expect("fallback to LeafBody center");

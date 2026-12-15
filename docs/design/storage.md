@@ -375,8 +375,8 @@ typed operations via `ReadLogicalTxn` and `WriteLogicalTxn` for:
   `memcmp` on hot reads) and tree directory pages;
 - reserving persistent IDs;
 - reading records, locations, single-key headers, and entries (including
-  raw slab batched reads `batch_get_raw` / `batch_get_raw_records` and validated
-  multi-range scans `batch_scan_raw_validated`);
+  raw slab batched reads `batch_get_and_scan_raw` / `batch_get_raw_records`
+  and validated multi-range scans `batch_scan_raw_validated`);
 - atomically changing record membership with commutative `LeafCounter` adds and
   their `MaintenanceHint` marks;
 - installing and advancing split/merge states, `ChildDelta` epoch logs, and

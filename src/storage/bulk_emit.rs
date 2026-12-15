@@ -7,16 +7,15 @@
 
 use bytes::Bytes;
 
-use crate::api::{Error, ErrorKind, PartitionKey, Record, Result, TreeId, Value};
+use crate::api::{Error, ErrorKind, PartitionKey, Record, Result, TreeId};
 use crate::search::rabitq::{CodeRef, ValidatedRaBitQ};
 use crate::storage::backend::HardLimits;
 use crate::storage::digest::{Domain, MultisetDigest};
 use crate::storage::keys::{self, LogicalKey, TreeKey};
 use crate::storage::values::{
-    ChildEntry, IndexManifest, LeafCenterValue, LeafCounter, LeafEntry, LeafHeader,
-    OPAQUE_PAYLOAD_HEADER_LEN, PartitionCentroid, PartitionHeader, PartitionTransition,
-    PersistentValue, RecordLocation, StoredHeader, TreeManifest, TreeReverse, ValueCodec,
-    child_entries_digest, source,
+    ChildEntry, IndexManifest, LeafCenterValue, LeafCounter, LeafHeader, OPAQUE_PAYLOAD_HEADER_LEN,
+    PartitionCentroid, PartitionHeader, PartitionTransition, PersistentValue, RecordLocation,
+    StoredHeader, TreeManifest, TreeReverse, ValueCodec, child_entries_digest, source,
 };
 
 /// Ordered serving KV output buffer with hard-limit-checked push helpers.
@@ -257,7 +256,6 @@ pub(crate) struct LeafBatchEmitter<'a> {
     manifest: &'a IndexManifest,
     codec: ValueCodec<'a>,
     hard_limits: HardLimits,
-    has_leaf_fields: bool,
     records: u64,
     counters: KvAccumulator,
     bodies: KvAccumulator,
@@ -272,7 +270,6 @@ impl<'a> LeafBatchEmitter<'a> {
             manifest,
             codec: ValueCodec::for_index(manifest),
             hard_limits,
-            has_leaf_fields: !manifest.leaf_field_schemas().is_empty(),
             records: 0,
             counters: KvAccumulator::default(),
             bodies: KvAccumulator::default(),
@@ -284,8 +281,10 @@ impl<'a> LeafBatchEmitter<'a> {
     /// Encodes one Leaf Partition (`Header`, `LeafCounter`, `LeafCenter`, and `LeafEntry` KVs).
     ///
     /// Leaves must be pushed in strict ascending `(tree_id, partition)` order, and `entries`
-    /// must yield `(id, rotated_vector, raw_leaf_fields)` in ascending Record-ID order; a
-    /// repeated Record ID fails with `RecordAlreadyExists`.
+    /// must yield `(id, rotated_vector, row_fields)` in ascending Record-ID order, where
+    /// `row_fields` are validated [`source::encode_leaf_row_fields`] bytes (empty without
+    /// non-Tree-Key fields) copied into the `LeafEntry` value undecoded; a repeated Record ID
+    /// fails with `RecordAlreadyExists`.
     pub(crate) fn push_leaf<'r>(
         &mut self,
         tree_id: TreeId,
@@ -301,9 +300,11 @@ impl<'a> LeafBatchEmitter<'a> {
         self.records += u64::from(count);
 
         let center = centroid.code();
-        let mut leaf_entry_kvs = Vec::with_capacity(entries.len());
+        let mut leaf_entries = KvAccumulator {
+            kvs: Vec::with_capacity(entries.len()),
+        };
         let mut previous_id: Option<&Bytes> = None;
-        for (id, vector, raw_fields) in entries {
+        for (id, vector, row_fields) in entries {
             // Staged input may repeat a Record ID; a repeat inside one leaf is
             // rejected here, and repeats across leaves by the Records units.
             match previous_id.map(|previous| previous.cmp(id)) {
@@ -313,29 +314,14 @@ impl<'a> LeafBatchEmitter<'a> {
                 Some(std::cmp::Ordering::Greater) => return Err(Error::new(ErrorKind::Corruption)),
                 _ => previous_id = Some(id),
             }
-            let leaf_fields = if self.has_leaf_fields {
-                source::decode_leaf_row_fields(self.manifest, raw_fields.clone())?
-            } else if raw_fields.is_empty() {
-                Box::<[Value]>::default()
-            } else {
-                return Err(Error::new(ErrorKind::Corruption));
-            };
             let rabitq = ValidatedRaBitQ::encode(vector, center)?;
-            let rabitq_len = rabitq.as_bytes().len();
-            let kv = encode_kv(
-                self.codec,
+            leaf_entries.push_raw_checked(
                 self.hard_limits,
-                LogicalKey::LeafEntry {
-                    index: index_id,
-                    tree_id,
-                    partition,
-                    id: id.clone(),
-                },
-                PersistentValue::LeafEntry(LeafEntry::new_validated(leaf_fields, rabitq)),
+                keys::leaf_entry_key(index_id, tree_id, partition, id)?,
+                source::leaf_entry_value(row_fields, rabitq.as_bytes())?,
             )?;
-            let fields_bytes = LeafEntry::encoded_fields_slice(&kv.1, rabitq_len)?;
+            let fields_bytes = row_fields.get(1..).unwrap_or_default();
             self.membership_digest += membership_digest(tree_id, partition, id, fields_bytes);
-            leaf_entry_kvs.push(kv);
         }
 
         self.bodies.push_encoded(
@@ -377,9 +363,7 @@ impl<'a> LeafBatchEmitter<'a> {
                 edge_digest(tree_id, partition, center.code_ref(), centroid.dispersion());
         }
 
-        for kv in leaf_entry_kvs {
-            self.bodies.push(kv);
-        }
+        self.bodies.kvs.append(&mut leaf_entries.kvs);
         Ok(())
     }
 

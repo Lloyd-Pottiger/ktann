@@ -390,14 +390,14 @@ async fn malformed_leaf_entry_is_reported_and_the_audit_continues() {
         ]
     );
     let issue = &report.issues[0];
-    assert_eq!(issue.partition_key, pk(1));
+    assert_eq!(issue.partition_key, Some(pk(1)));
     assert_eq!(issue.record_id, Some(rid(0)));
     assert_ne!(issue.tree_key_hash, [0; 32]);
     runtime.shutdown().await.expect("shutdown");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn malformed_key_is_reported_with_sentinel_context() {
+async fn malformed_key_is_reported_without_context() {
     let (backend, runtime, index, _manifest) = two_record_setup().await;
     let mut key = keys::manifest_key(index.logical_index_id());
     key.push(0x00); // a Manifest key with trailing bytes never decodes
@@ -409,10 +409,10 @@ async fn malformed_key_is_reported_with_sentinel_context() {
     assert!(report.complete);
     assert_eq!(kinds(&report), vec![VerifyIssueKind::InvalidEncoding]);
     // An undecodable key carries no Tree Key, partition, or Record ID
-    // context: the zero hash and Partition Key 1 sentinels stand in.
+    // context: the zero hash stands in for the Tree Key hash.
     let issue = &report.issues[0];
     assert_eq!(issue.tree_key_hash, [0; 32]);
-    assert_eq!(issue.partition_key, pk(1));
+    assert_eq!(issue.partition_key, None);
     assert_eq!(issue.record_id, None);
     runtime.shutdown().await.expect("shutdown");
 }
@@ -436,7 +436,8 @@ async fn dangling_location_and_orphan_entry_are_membership() {
         vec![VerifyIssueKind::Membership, VerifyIssueKind::Membership]
     );
     // Group validation pinpoints the dangling Location; cross-range
-    // conservation detects the unmatched Leaf Entry with sentinel context.
+    // conservation detects the unmatched Leaf Entry without tree or partition
+    // context.
     assert_eq!(report.issues[0].record_id, Some(rid(0)));
     assert_eq!(report.issues[1].record_id, None);
     // Scoped partition verification pinpoints the orphan Leaf Entry directly.
@@ -468,7 +469,7 @@ async fn record_without_location_is_membership() {
     );
     // Group validation reports the Record without a Location (pinpointing
     // `rid(0)` without partition context); cross-range conservation reports the
-    // unmatched Leaf Entry with sentinel context.
+    // unmatched Leaf Entry without tree or partition context.
     assert_eq!(report.issues[0].tree_key_hash, [0; 32]);
     assert_eq!(report.issues[0].record_id, Some(rid(0)));
     assert_eq!(report.issues[1].tree_key_hash, [0; 32]);
@@ -527,7 +528,7 @@ async fn divergent_location_is_membership_on_both_sides() {
         .expect("verify partition");
     assert!(part.complete);
     assert_eq!(kinds(&part), vec![VerifyIssueKind::Membership]);
-    assert_eq!(part.issues[0].partition_key, pk(1));
+    assert_eq!(part.issues[0].partition_key, Some(pk(1)));
     assert_eq!(part.issues[0].record_id, Some(rid(0)));
     runtime.shutdown().await.expect("shutdown");
 }
@@ -549,7 +550,7 @@ async fn wrong_header_count_is_count_mismatch() {
         .await
         .expect("verify");
     assert_eq!(kinds(&report), vec![VerifyIssueKind::CountMismatch]);
-    assert_eq!(report.issues[0].partition_key, pk(1));
+    assert_eq!(report.issues[0].partition_key, Some(pk(1)));
     runtime.shutdown().await.expect("shutdown");
 }
 
@@ -600,7 +601,7 @@ async fn invalid_parent_hint_and_unknown_subkind_are_verified() {
         .expect("verify");
     assert!(
         report.issues.iter().any(|issue| {
-            issue.kind == VerifyIssueKind::Membership && issue.partition_key == pk(1)
+            issue.kind == VerifyIssueKind::Membership && issue.partition_key == Some(pk(1))
         }),
         "expected Membership on root with non-zero parent_hint, got {:?}",
         report.issues
@@ -628,7 +629,7 @@ async fn invalid_parent_hint_and_unknown_subkind_are_verified() {
         .expect("verify");
     assert!(
         report.issues.iter().any(|issue| {
-            issue.kind == VerifyIssueKind::InvalidEncoding && issue.partition_key == pk(1)
+            issue.kind == VerifyIssueKind::InvalidEncoding && issue.partition_key == Some(pk(1))
         }),
         "expected InvalidEncoding on ROOT in Merging, got {:?}",
         report.issues
@@ -821,7 +822,7 @@ async fn duplicate_incoming_child_reference_is_membership() {
         .expect("verify");
     assert!(report.complete);
     assert_eq!(kinds(&report), vec![VerifyIssueKind::Membership]);
-    assert_eq!(report.issues[0].partition_key, leaf_a);
+    assert_eq!(report.issues[0].partition_key, Some(leaf_a));
     runtime.shutdown().await.expect("shutdown");
 }
 
@@ -888,7 +889,8 @@ async fn allocator_below_index_is_count_mismatch() {
         .await
         .expect("verify");
     assert_eq!(kinds(&report), vec![VerifyIssueKind::CountMismatch]);
-    // The allocator is namespace state: sentinel context.
+    // The allocator is namespace state: no tree or partition context.
+    assert_eq!(report.issues[0].partition_key, None);
     assert_eq!(report.issues[0].tree_key_hash, [0; 32]);
     runtime.shutdown().await.expect("shutdown");
 }
@@ -1173,7 +1175,7 @@ async fn leaf_counter_and_receiving_split_invariants_are_verified() {
         report
             .issues
             .iter()
-            .all(|issue| issue.partition_key == pk(9))
+            .all(|issue| issue.partition_key == Some(pk(9)))
     );
     runtime.shutdown().await.expect("shutdown");
 
@@ -1226,7 +1228,7 @@ async fn leaf_counter_and_receiving_split_invariants_are_verified() {
         .expect("verify");
     assert!(
         missing_center.issues.iter().any(|issue| {
-            issue.kind == VerifyIssueKind::Reachability && issue.partition_key == target
+            issue.kind == VerifyIssueKind::Reachability && issue.partition_key == Some(target)
         }),
         "expected Reachability on missing LeafCenter, got {:?}",
         missing_center.issues
@@ -1607,7 +1609,7 @@ async fn maintenance_hints_verify_clean_and_reject_corrupt_framing() {
         .expect("verify corrupt hint value");
     assert!(report.complete);
     assert_eq!(kinds(&report), vec![VerifyIssueKind::InvalidEncoding]);
-    assert_eq!(report.issues[0].partition_key, pk(99));
+    assert_eq!(report.issues[0].partition_key, Some(pk(99)));
     raw_delete(&backend, stale_key).await;
 
     // Truncated / trailing-byte MaintenanceHint keys fail closed as InvalidEncoding.
@@ -1706,7 +1708,7 @@ async fn verify_partition_detects_single_flipped_rabitq_sign_bit_beyond_index_8(
         kinds(&report),
         vec![VerifyIssueKind::RecordProjectionMismatch]
     );
-    assert_eq!(report.issues[0].partition_key, pk(1));
+    assert_eq!(report.issues[0].partition_key, Some(pk(1)));
     assert_eq!(report.issues[0].record_id, Some(rid(0)));
 
     // Nonexistent partition returns an empty complete report.
@@ -1810,7 +1812,7 @@ async fn verify_tree_audits_single_tree_without_touching_others_or_records() {
         .expect("verify tree 2");
     assert!(tree2.complete);
     assert_eq!(kinds(&tree2), vec![VerifyIssueKind::CountMismatch]);
-    assert_eq!(tree2.issues[0].partition_key, tree2_leaf);
+    assert_eq!(tree2.issues[0].partition_key, Some(tree2_leaf));
 
     // Nonexistent tree returns a clean empty report.
     let absent = index

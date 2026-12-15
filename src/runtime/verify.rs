@@ -352,7 +352,7 @@ impl<'m> Context<'m> {
             kind,
             logical_index_id: self.index(),
             tree_key_hash,
-            partition_key: partition.unwrap_or(PartitionKey::INITIAL_ROOT),
+            partition_key: partition,
             record_id,
         });
     }
