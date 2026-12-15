@@ -27,19 +27,28 @@ pub(super) const MAX_INTERNAL_PARTITION_HEADER_ENCODED_LEN: usize =
 /// (`1 tag + 8 entry_count LE + 8 cache_epoch LE`).
 pub(super) const LEAF_COUNTER_ENCODED_LEN: usize = 1 + 8 + 8;
 
-/// The encoded length of an empty `ChildDelta` (`1 tag + 4 added_len +
-/// 4 removed_len`).
-pub(super) const EMPTY_CHILD_DELTA_ENCODED_LEN: usize = 1 + 4 + 4;
+/// The encoded length of an empty key-only `ChildDelta`
+/// (`1 tag + 1 mode + 4 added_len + 4 removed_len`).
+pub(super) const EMPTY_CHILD_DELTA_ENCODED_LEN: usize = 1 + 1 + 4 + 4;
 
-/// The encoded length each listed child adds to a `ChildDelta`.
+/// The encoded length each listed child adds to a key-only `ChildDelta`.
 pub(super) const CHILD_DELTA_CHILD_ENCODED_LEN: usize = 8;
 
-/// Rolling window of retained key-only `ChildDelta` epochs per internal partition.
+/// Maximum encoded byte length of an inline-payload `ChildDelta` (`64 KiB`).
+///
+/// Membership commits whose inline `ChildDelta` exceeds this cap (or the
+/// backend's `max_value_bytes`) fall back to key-only `ChildDelta` encoding.
+pub(crate) const CHILD_DELTA_INLINE_MAX_BYTES: usize = 64 * 1024;
+
+const CHILD_DELTA_MODE_KEY_ONLY: u8 = 0x00;
+const CHILD_DELTA_MODE_INLINE_ADDED: u8 = 0x01;
+
+/// Rolling window of retained `ChildDelta` epochs per internal partition.
 ///
 /// Every internal membership commit writes `ChildDelta(new_cache_epoch)` and
 /// stages an exact point delete for `new_cache_epoch.checked_sub(CHILD_DELTA_WINDOW)`
 /// when `> 0` in the same `MutationBuilder`.
-pub const CHILD_DELTA_WINDOW: u64 = 256;
+pub const CHILD_DELTA_WINDOW: u64 = 1_024;
 
 /// Hashes one `ChildEntry` (`child` Partition Key, canonical centroid code
 /// bytes, and canonical dispersion) for the persistent homomorphic
@@ -878,13 +887,24 @@ impl PartitionTransition {
     }
 }
 
-/// Key-only internal partition membership delta persisted per `cache_epoch`.
+/// Owned fields of a decoded [`ChildDelta`], separating added keys, optional
+/// inline routing projections, and removed keys.
+pub(crate) struct ChildDeltaParts {
+    pub(crate) added: Box<[PartitionKey]>,
+    pub(crate) added_centroids: Option<Box<[PartitionCentroid]>>,
+    pub(crate) removed: Box<[PartitionKey]>,
+}
+
+/// Internal partition membership delta persisted per `cache_epoch`.
 ///
 /// Both `added` and `removed` are strictly ascending, pairwise disjoint, and
-/// at least one list is non-empty.
-#[derive(Clone, Debug, Eq, PartialEq)]
+/// at least one list is non-empty. When `added_centroids` is `Some`, it is
+/// non-empty, aligns 1-to-1 with `added`, and lets warm readers catch up in
+/// one RTT without fetching added `ChildEntry` rows.
+#[derive(Clone, PartialEq)]
 pub struct ChildDelta {
     added: Box<[PartitionKey]>,
+    added_centroids: Option<Box<[PartitionCentroid]>>,
     removed: Box<[PartitionKey]>,
 }
 
@@ -897,7 +917,96 @@ impl ChildDelta {
         let added = added.into();
         let removed = removed.into();
         validate_child_delta_slices(&added, &removed)?;
-        Ok(Self { added, removed })
+        Ok(Self {
+            added,
+            added_centroids: None,
+            removed,
+        })
+    }
+
+    /// Validates and creates a canonical `ChildDelta` carrying inline routing
+    /// projections for every added child.
+    ///
+    /// Rejects empty `added`, mixed centroid dimensions, unsorted or
+    /// overlapping keys, or payloads exceeding `MAX_VALUE_BYTES`.
+    pub fn new_inline(
+        added: impl IntoIterator<Item = (PartitionKey, PartitionCentroid)>,
+        removed: impl Into<Box<[PartitionKey]>>,
+    ) -> Result<Self> {
+        let iter = added.into_iter();
+        let (lower, _) = iter.size_hint();
+        let mut keys = Vec::with_capacity(lower);
+        let mut centroids = Vec::with_capacity(lower);
+        let mut expected_dim = None;
+        for (key, centroid) in iter {
+            match expected_dim {
+                Some(dim) if centroid.dimension() != dim => {
+                    return Err(Error::invalid_argument());
+                }
+                None => expected_dim = Some(centroid.dimension()),
+                Some(_) => {}
+            }
+            keys.push(key);
+            centroids.push(centroid);
+        }
+        let Some(dimension) = expected_dim else {
+            return Err(Error::invalid_argument());
+        };
+        let added = keys.into_boxed_slice();
+        let added_centroids = centroids.into_boxed_slice();
+        let removed = removed.into();
+        validate_child_delta_slices(&added, &removed)?;
+        let encoded_len = Self::inline_encoded_len(added.len(), removed.len(), dimension)
+            .ok_or_else(Error::invalid_argument)?;
+        if encoded_len > super::MAX_VALUE_BYTES {
+            return Err(Error::invalid_argument());
+        }
+        Ok(Self {
+            added,
+            added_centroids: Some(added_centroids),
+            removed,
+        })
+    }
+
+    /// Computes the exact framed encoded length of an inline-added `ChildDelta`
+    /// for `added_len` added children, `removed_len` removed children, and
+    /// `dimension`.
+    #[must_use]
+    pub(crate) fn inline_encoded_len(
+        added_len: usize,
+        removed_len: usize,
+        dimension: usize,
+    ) -> Option<usize> {
+        let centroid_len = rabitq::center_encoded_len(dimension).ok()?.checked_add(8)?;
+        let added_entry_len = CHILD_DELTA_CHILD_ENCODED_LEN.checked_add(centroid_len)?;
+        EMPTY_CHILD_DELTA_ENCODED_LEN
+            .checked_add(added_len.checked_mul(added_entry_len)?)?
+            .checked_add(removed_len.checked_mul(CHILD_DELTA_CHILD_ENCODED_LEN)?)
+    }
+
+    /// Builds a canonical `ChildDelta` from `(child, centroid)` additions and
+    /// `removed` keys, inlining the added projections when non-empty and
+    /// fitting within `max_inline_bytes`, else falling back to key-only.
+    pub(crate) fn from_entries_with_cap(
+        added: &[(PartitionKey, &PartitionCentroid)],
+        removed: Vec<PartitionKey>,
+        dimension: usize,
+        max_inline_bytes: usize,
+    ) -> Result<Self> {
+        let mut sorted: Vec<_> = added.to_vec();
+        sorted.sort_unstable_by_key(|(child, _)| *child);
+        if !sorted.is_empty()
+            && Self::inline_encoded_len(sorted.len(), removed.len(), dimension)
+                .is_some_and(|len| len <= max_inline_bytes)
+        {
+            Self::new_inline(
+                sorted.into_iter().map(|(child, c)| (child, c.clone())),
+                removed,
+            )
+        } else {
+            let keys: Vec<PartitionKey> = sorted.into_iter().map(|(child, _)| child).collect();
+            Self::new(keys, removed)
+        }
     }
 
     /// Returns the strictly ascending child Partition Keys added in this commit.
@@ -906,19 +1015,53 @@ impl ChildDelta {
         &self.added
     }
 
+    /// Returns the inline routing projections aligned with [`Self::added`], or
+    /// `None` for a key-only delta.
+    #[must_use]
+    pub fn added_centroids(&self) -> Option<&[PartitionCentroid]> {
+        self.added_centroids.as_deref()
+    }
+
+    /// Returns whether this delta carries inline routing projections for its
+    /// added children.
+    #[must_use]
+    pub const fn is_inline(&self) -> bool {
+        self.added_centroids.is_some()
+    }
+
     /// Returns the strictly ascending child Partition Keys removed in this commit.
     #[must_use]
     pub fn removed(&self) -> &[PartitionKey] {
         &self.removed
     }
 
+    /// Consumes the delta into its owned [`ChildDeltaParts`].
+    pub(crate) fn into_parts(self) -> ChildDeltaParts {
+        ChildDeltaParts {
+            added: self.added,
+            added_centroids: self.added_centroids,
+            removed: self.removed,
+        }
+    }
+
     /// Decodes a canonical framed `ChildDelta` directly from raw KV bytes
     /// without constructing `LogicalKey` or `PersistentValue` wrappers.
-    pub(crate) fn decode_raw(bytes: &[u8]) -> Result<Self> {
+    pub(crate) fn decode_raw(bytes: &[u8], manifest: &IndexManifest) -> Result<Self> {
         let mut decoder = Decoder::framed(ValueKind::ChildDelta, bytes)?;
-        let delta = decode_child_delta(&mut decoder)?;
+        let delta = decode_child_delta(&mut decoder, manifest)?;
         decoder.finish()?;
         Ok(delta)
+    }
+}
+
+impl fmt::Debug for ChildDelta {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ChildDelta")
+            .field("added", &self.added)
+            .field("inline", &self.is_inline())
+            .field("removed", &self.removed)
+            .finish()
     }
 }
 
@@ -930,9 +1073,9 @@ fn validate_child_delta_slices(added: &[PartitionKey], removed: &[PartitionKey])
         .len()
         .checked_add(removed.len())
         .ok_or_else(Error::invalid_argument)?;
-    let encoded_len = 1_usize
-        .checked_add(4 + 4)
-        .and_then(|n| n.checked_add(total_keys.checked_mul(8)?))
+    let encoded_len = total_keys
+        .checked_mul(CHILD_DELTA_CHILD_ENCODED_LEN)
+        .and_then(|n| EMPTY_CHILD_DELTA_ENCODED_LEN.checked_add(n))
         .ok_or_else(Error::invalid_argument)?;
     if encoded_len > super::MAX_VALUE_BYTES {
         return Err(Error::invalid_argument());
@@ -952,14 +1095,44 @@ fn validate_child_delta_slices(added: &[PartitionKey], removed: &[PartitionKey])
     Ok(())
 }
 
-pub(super) fn encode_child_delta(encoder: &mut Encoder, delta: &ChildDelta) -> Result<()> {
+pub(super) fn encode_child_delta(
+    encoder: &mut Encoder,
+    manifest: &IndexManifest,
+    delta: &ChildDelta,
+) -> Result<()> {
     validate_child_delta_slices(&delta.added, &delta.removed)?;
     let added_len = u32::try_from(delta.added.len()).map_err(|_| Error::invalid_argument())?;
     let removed_len = u32::try_from(delta.removed.len()).map_err(|_| Error::invalid_argument())?;
-    encoder.reserve(8 + (delta.added.len() + delta.removed.len()) * 8);
-    encoder.u32(added_len);
-    for &child in &delta.added {
-        encoder.u64(child.get());
+    match &delta.added_centroids {
+        None => {
+            encoder.reserve(1 + 8 + (delta.added.len() + delta.removed.len()) * 8);
+            encoder.u8(CHILD_DELTA_MODE_KEY_ONLY);
+            encoder.u32(added_len);
+            for &child in &delta.added {
+                encoder.u64(child.get());
+            }
+        }
+        Some(centroids) => {
+            if delta.added.is_empty() || centroids.len() != delta.added.len() {
+                return Err(Error::invalid_argument());
+            }
+            let encoded_len = ChildDelta::inline_encoded_len(
+                delta.added.len(),
+                delta.removed.len(),
+                manifest.config().dimension(),
+            )
+            .ok_or_else(Error::invalid_argument)?;
+            if encoded_len > super::MAX_VALUE_BYTES {
+                return Err(Error::invalid_argument());
+            }
+            encoder.reserve(encoded_len.saturating_sub(1));
+            encoder.u8(CHILD_DELTA_MODE_INLINE_ADDED);
+            encoder.u32(added_len);
+            for (&child, centroid) in delta.added.iter().zip(centroids.iter()) {
+                encoder.u64(child.get());
+                encode_partition_centroid(encoder, manifest, centroid)?;
+            }
+        }
     }
     encoder.u32(removed_len);
     for &child in &delta.removed {
@@ -968,10 +1141,42 @@ pub(super) fn encode_child_delta(encoder: &mut Encoder, delta: &ChildDelta) -> R
     Ok(())
 }
 
-pub(super) fn decode_child_delta<B: AsRef<[u8]>>(decoder: &mut Decoder<B>) -> Result<ChildDelta> {
-    let added = decode_partition_key_list(decoder)?;
-    let removed = decode_partition_key_list(decoder)?;
-    ChildDelta::new(added, removed).map_err(|_| corrupt())
+pub(super) fn decode_child_delta<B: AsRef<[u8]>>(
+    decoder: &mut Decoder<B>,
+    manifest: &IndexManifest,
+) -> Result<ChildDelta> {
+    match decoder.u8()? {
+        CHILD_DELTA_MODE_KEY_ONLY => {
+            let added = decode_partition_key_list(decoder)?;
+            let removed = decode_partition_key_list(decoder)?;
+            ChildDelta::new(added, removed).map_err(|_| corrupt())
+        }
+        CHILD_DELTA_MODE_INLINE_ADDED => {
+            let count = usize::try_from(decoder.u32()?).map_err(|_| corrupt())?;
+            if count == 0 {
+                return Err(corrupt());
+            }
+            let dimension = manifest.config().dimension();
+            let entry_len = rabitq::center_encoded_len(dimension)
+                .ok()
+                .and_then(|n| n.checked_add(8))
+                .and_then(|n| n.checked_add(CHILD_DELTA_CHILD_ENCODED_LEN))
+                .ok_or_else(corrupt)?;
+            let byte_len = count.checked_mul(entry_len).ok_or_else(corrupt)?;
+            if byte_len > decoder.remaining() {
+                return Err(corrupt());
+            }
+            let mut added = Vec::with_capacity(count);
+            for _ in 0..count {
+                let child = decoder.partition_key()?;
+                let centroid = decode_partition_centroid(decoder, manifest)?;
+                added.push((child, centroid));
+            }
+            let removed = decode_partition_key_list(decoder)?;
+            ChildDelta::new_inline(added, removed).map_err(|_| corrupt())
+        }
+        _ => Err(corrupt()),
+    }
 }
 
 fn decode_partition_key_list<B: AsRef<[u8]>>(
@@ -1128,8 +1333,8 @@ pub(super) fn encode_partition_centroid(
     Ok(())
 }
 
-pub(super) fn decode_partition_centroid(
-    decoder: &mut Decoder,
+pub(super) fn decode_partition_centroid<B: AsRef<[u8]>>(
+    decoder: &mut Decoder<B>,
     manifest: &IndexManifest,
 ) -> Result<PartitionCentroid> {
     let dimension = manifest.config().dimension();

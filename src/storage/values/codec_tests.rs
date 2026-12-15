@@ -6,10 +6,11 @@ use crate::api::{
 };
 use crate::storage::keys::{LogicalKey, TreeKey};
 use crate::storage::values::{
-    ChildEntry, IndexIdAllocator, IndexLifecycle, IndexManifest, IndexNameEntry, KeyAllocator,
-    LeafCounter, LeafCounterDelta, LeafEntry, OpaquePayload, PartitionCentroid, PartitionHeader,
-    PartitionTransition, PersistentValue, RecordLocation, StoredHeader, TreeManifest, TreeReverse,
-    ValueCodec, VectorRecord,
+    CHILD_DELTA_INLINE_MAX_BYTES, CHILD_DELTA_WINDOW, ChildDelta, ChildEntry, IndexIdAllocator,
+    IndexLifecycle, IndexManifest, IndexNameEntry, KeyAllocator, LeafCounter, LeafCounterDelta,
+    LeafEntry, OpaquePayload, PartitionCentroid, PartitionHeader, PartitionTransition,
+    PersistentValue, RecordLocation, StoredHeader, TreeManifest, TreeReverse, ValueCodec,
+    VectorRecord,
 };
 use bytes::Bytes;
 
@@ -1310,3 +1311,232 @@ fn child_entry_digest_golden_and_raw_payload_path_agree() {
 const CHILD_ENTRY_DIGEST_GOLDEN: [u8; 16] = [
     0x14, 0x10, 0x43, 0xc6, 0xd7, 0x0d, 0x43, 0x41, 0x71, 0xa7, 0xa8, 0xd6, 0x5b, 0x9f, 0x50, 0x62,
 ];
+
+#[test]
+fn child_delta_key_only_and_inline_goldens_roundtrip_and_reject_malformed() {
+    let manifest = IndexManifest::new(
+        IndexLifecycle::Active,
+        id(1),
+        IndexConfig::new(2, Metric::L2).expect("valid config"),
+        [0; 32],
+    )
+    .expect("valid manifest");
+    let codec = index_codec(&manifest);
+    let key = LogicalKey::ChildDelta {
+        index: id(1),
+        tree_id: TreeId::INITIAL,
+        partition: pk(1),
+        epoch: 5,
+    };
+
+    // Key-only ChildDelta golden: tag 0x15, mode 0x00, added=[pk(10)], removed=[pk(2)].
+    let key_only = ChildDelta::new(vec![pk(10)], vec![pk(2)]).expect("key-only delta");
+    assert!(!key_only.is_inline());
+    assert!(key_only.added_centroids().is_none());
+    let encoded_key_only = codec
+        .encode(&PersistentValue::ChildDelta(key_only.clone()))
+        .expect("encode key-only delta");
+    let expected_key_only: [u8; 26] = [
+        0x15, // TAG_CHILD_DELTA
+        0x00, // mode = KeyOnly
+        0, 0, 0, 1, // added_len = 1
+        0, 0, 0, 0, 0, 0, 0, 10, // pk(10)
+        0, 0, 0, 1, // removed_len = 1
+        0, 0, 0, 0, 0, 0, 0, 2, // pk(2)
+    ];
+    assert_eq!(encoded_key_only, expected_key_only);
+    assert_eq!(
+        decode(codec, &key, &encoded_key_only).expect("decode key-only"),
+        PersistentValue::ChildDelta(key_only.clone())
+    );
+    assert_eq!(
+        ChildDelta::decode_raw(&encoded_key_only, &manifest).expect("decode_raw key-only"),
+        key_only
+    );
+
+    // Inline-added ChildDelta golden: tag 0x15, mode 0x01, added=[(pk(10), c1), (pk(11), c2)], removed=[pk(2)].
+    let c1 = PartitionCentroid::with_dispersion(&[1.0_f32, 2.0], 0.25).expect("c1");
+    let c2 = PartitionCentroid::with_dispersion(&[-3.0_f32, 0.5], 0.0).expect("c2");
+    let inline = ChildDelta::new_inline(
+        vec![(pk(10), c1.clone()), (pk(11), c2.clone())],
+        vec![pk(2)],
+    )
+    .expect("inline delta");
+    assert!(inline.is_inline());
+    assert_eq!(inline.added(), &[pk(10), pk(11)]);
+    assert_eq!(inline.removed(), &[pk(2)]);
+    assert_eq!(
+        inline.added_centroids().expect("inline centroids"),
+        &[c1.clone(), c2.clone()]
+    );
+    // Debug formatting must never expose centroid values.
+    let debug = format!("{inline:?}");
+    assert!(debug.contains("inline: true"), "got {debug}");
+    assert!(!debug.contains("0.25"), "centroid leaked in debug: {debug}");
+
+    let encoded_inline = codec
+        .encode(&PersistentValue::ChildDelta(inline.clone()))
+        .expect("encode inline delta");
+    assert_eq!(
+        Some(encoded_inline.len()),
+        ChildDelta::inline_encoded_len(2, 1, 2)
+    );
+    assert_eq!(encoded_inline[0], 0x15);
+    assert_eq!(encoded_inline[1], 0x01);
+    // Inline centroid bytes match standalone ChildEntry body bytes (after 0x09 tag).
+    let raw_c1 = codec
+        .encode(&PersistentValue::ChildEntry(ChildEntry::from_centroid(
+            c1.clone(),
+        )))
+        .expect("c1 entry");
+    let raw_c2 = codec
+        .encode(&PersistentValue::ChildEntry(ChildEntry::from_centroid(
+            c2.clone(),
+        )))
+        .expect("c2 entry");
+    let mut expected_inline = Vec::new();
+    expected_inline.extend_from_slice(&[0x15, 0x01, 0, 0, 0, 2]);
+    expected_inline.extend_from_slice(&10_u64.to_be_bytes());
+    expected_inline.extend_from_slice(&raw_c1[1..]);
+    expected_inline.extend_from_slice(&11_u64.to_be_bytes());
+    expected_inline.extend_from_slice(&raw_c2[1..]);
+    expected_inline.extend_from_slice(&1_u32.to_be_bytes());
+    expected_inline.extend_from_slice(&2_u64.to_be_bytes());
+    assert_eq!(encoded_inline, expected_inline);
+    assert_eq!(
+        decode(codec, &key, &encoded_inline).expect("decode inline"),
+        PersistentValue::ChildDelta(inline.clone())
+    );
+    assert_eq!(
+        ChildDelta::decode_raw(&encoded_inline, &manifest).expect("decode_raw inline"),
+        inline
+    );
+
+    // Constructor validation: empty inline, mixed dimensions, unsorted/overlapping keys.
+    assert_eq!(
+        ChildDelta::new_inline(Vec::new(), vec![pk(2)])
+            .expect_err("empty inline rejected")
+            .kind(),
+        ErrorKind::InvalidArgument
+    );
+    let c_1d = PartitionCentroid::new(&[1.0_f32]).expect("1d");
+    assert_eq!(
+        ChildDelta::new_inline(
+            vec![(pk(10), c1.clone()), (pk(11), c_1d.clone())],
+            Vec::new()
+        )
+        .expect_err("mixed dimensions rejected")
+        .kind(),
+        ErrorKind::InvalidArgument
+    );
+    // Encoding a 1D inline delta under a 2D manifest rejects with InvalidArgument.
+    let delta_1d = ChildDelta::new_inline(vec![(pk(10), c_1d)], Vec::new()).expect("1d delta");
+    assert_eq!(
+        codec
+            .encode(&PersistentValue::ChildDelta(delta_1d))
+            .expect_err("dimension mismatch on encode")
+            .kind(),
+        ErrorKind::InvalidArgument
+    );
+
+    // Malformed wire inputs fail closed as Corruption.
+    let mut bad_mode = encoded_key_only.clone();
+    bad_mode[1] = 0x02;
+    assert_corrupt(decode(codec, &key, &bad_mode));
+
+    // Noncanonical mode 0x01 with added_len == 0 fails closed.
+    let empty_inline_wire: [u8; 18] = [0x15, 0x01, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 2];
+    assert_corrupt(decode(codec, &key, &empty_inline_wire));
+    assert_eq!(
+        ChildDelta::decode_raw(&empty_inline_wire, &manifest)
+            .expect_err("empty inline raw decode fails closed")
+            .kind(),
+        ErrorKind::Corruption
+    );
+
+    // Forged huge added_len fails closed without attempting huge allocation.
+    let forged_count: [u8; 10] = [0x15, 0x01, 0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0];
+    assert_corrupt(decode(codec, &key, &forged_count));
+
+    // Truncated inline payload and trailing byte fail closed.
+    assert_corrupt(decode(
+        codec,
+        &key,
+        &encoded_inline[..encoded_inline.len() - 1],
+    ));
+    let mut trailing = encoded_inline.clone();
+    trailing.push(0);
+    assert_corrupt(decode(codec, &key, &trailing));
+
+    // Noncanonical -0.0 dispersion inside inline centroid fails closed.
+    let mut neg_zero = encoded_inline.clone();
+    let disp_offset = 6 + 8 + (raw_c1.len() - 1) - 8;
+    neg_zero[disp_offset..disp_offset + 8].copy_from_slice(&(-0.0_f64).to_bits().to_be_bytes());
+    assert_corrupt(decode(codec, &key, &neg_zero));
+
+    // Unsorted added keys in inline payload fail closed.
+    let mut swapped_keys = encoded_inline.clone();
+    swapped_keys[6..14].copy_from_slice(&11_u64.to_be_bytes());
+    let second_key_offset = 6 + 8 + (raw_c1.len() - 1);
+    swapped_keys[second_key_offset..second_key_offset + 8].copy_from_slice(&10_u64.to_be_bytes());
+    assert_corrupt(decode(codec, &key, &swapped_keys));
+}
+
+#[test]
+fn child_delta_inline_cap_boundary_falls_back_to_key_only() {
+    assert_eq!(CHILD_DELTA_WINDOW, 1_024);
+    assert_eq!(CHILD_DELTA_INLINE_MAX_BYTES, 64 * 1024);
+
+    // Choose dimension so `inline_encoded_len` lands exactly on 64 KiB and 64 KiB + 1.
+    // Inline len = 10 + N * (24 + dim) + 8 * M. With N = 2, M = 1, 18 + 2 * (24 + dim) = 66 + 2 * dim.
+    // Pick N = 8, M = 1: 18 + 8 * (24 + dim) = 210 + 8 * dim; use dim = 768 => 24 + 768 = 792 B/child.
+    let dim = 768;
+    let centroid = PartitionCentroid::new(&vec![0.5_f32; dim]).expect("768d centroid");
+    // Normal leaf split (+2/-1) at 768D fits well under 64 KiB.
+    let split_entries = [(pk(11), &centroid), (pk(10), &centroid)];
+    let split_delta = ChildDelta::from_entries_with_cap(
+        &split_entries,
+        vec![pk(2)],
+        dim,
+        CHILD_DELTA_INLINE_MAX_BYTES,
+    )
+    .expect("split delta");
+    assert!(split_delta.is_inline());
+    assert_eq!(split_delta.added(), &[pk(10), pk(11)]);
+
+    // Find the exact count where inline bytes cross 64 KiB.
+    let max_children_inline = (CHILD_DELTA_INLINE_MAX_BYTES - 10) / (24 + dim);
+    let exact_len = ChildDelta::inline_encoded_len(max_children_inline, 0, dim).expect("len");
+    assert!(exact_len <= CHILD_DELTA_INLINE_MAX_BYTES);
+    let over_len = ChildDelta::inline_encoded_len(max_children_inline + 1, 0, dim).expect("len");
+    assert!(over_len > CHILD_DELTA_INLINE_MAX_BYTES);
+
+    // Exact boundary (cap == exact_len) inlines; cap == exact_len - 1 falls back to key-only.
+    let at_cap_entries: Vec<_> = (1..=max_children_inline as u64)
+        .map(|k| (pk(k), &centroid))
+        .collect();
+    let inline_at_cap =
+        ChildDelta::from_entries_with_cap(&at_cap_entries, Vec::new(), dim, exact_len)
+            .expect("at exact cap");
+    assert!(inline_at_cap.is_inline());
+
+    let fallback_below_cap =
+        ChildDelta::from_entries_with_cap(&at_cap_entries, Vec::new(), dim, exact_len - 1)
+            .expect("below cap falls back");
+    assert!(!fallback_below_cap.is_inline());
+    assert_eq!(fallback_below_cap.added().len(), max_children_inline);
+
+    // One more entry exceeds the 64 KiB cap and falls back to key-only.
+    let over_entries: Vec<_> = (1..=(max_children_inline as u64 + 1))
+        .map(|k| (pk(k), &centroid))
+        .collect();
+    let fallback_over = ChildDelta::from_entries_with_cap(
+        &over_entries,
+        Vec::new(),
+        dim,
+        CHILD_DELTA_INLINE_MAX_BYTES,
+    )
+    .expect("over 64 KiB falls back");
+    assert!(!fallback_over.is_inline());
+    assert_eq!(fallback_over.added().len(), max_children_inline + 1);
+}

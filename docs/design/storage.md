@@ -185,7 +185,7 @@ without a second escaping pass.
 | `0x01 / 0x05` `Partition` | `0x03` `LeafCenter` | `[tree_id: u64 BE][pk: u64 BE][0x03]` | Immutable leaf encoding center (exists **iff** `level == 1`); sorts directly before the leaf's entries so one range read returns a whole leaf body |
 | `0x01 / 0x05` `Partition` | `0x04` `LeafEntry` | `[tree_id: u64 BE][pk: u64 BE][0x04][raw id: terminal, 1..=MAX_RECORD_ID_BYTES]` | Searchable leaf entry (non-Tree-Key fields + center-relative RaBitQ code; ID in key) |
 | `0x01 / 0x05` `Partition` | `0x05` `ChildEntry` | `[tree_id: u64 BE][pk: u64 BE][0x05][child_pk: u64 BE]` | Child centroid & dispersion (`child_pk` in key) |
-| `0x01 / 0x05` `Partition` | `0x0A` `ChildDelta` | `[tree_id: u64 BE][pk: u64 BE][0x0A][epoch: u64 BE]` | Internal membership commit delta (`added`/`removed` keys, rolling window `256`) |
+| `0x01 / 0x05` `Partition` | `0x0A` `ChildDelta` | `[tree_id: u64 BE][pk: u64 BE][0x0A][epoch: u64 BE]` | Internal membership commit delta (inline added `ChildEntry` projections up to `64 KiB` or key-only fallback, rolling window `1,024`) |
 | `0x01 / 0x06` `BuildState` | — | `—` | Authoritative Bulk Build request identity, epoch, writer fence, Shard Map binding |
 | `0x01 / 0x07` `KeyAllocator` | — | `—` | Index-wide monotonic `u64` allocator high-water mark shared by never-reused `TreeId`s and `PartitionKey`s (reserved in chunks of `65,536`) |
 | `0x01 / 0x08` `MaintenanceHint` | — | `[bucket: u16 BE][tree_id: u64 BE][pk: u64 BE]` | Hash-sharded advisory zero-value key (`bucket = xxh3_64(tree_id_be \|\| pk_be) as u16`; mismatched bucket is `Corruption`) |
@@ -237,7 +237,7 @@ encodings return `Corruption`.
 | `0x0a` | `LeafEntry` | `[TypedValue; non_tree_key_fields]` (no count prefix; 0B on pure-vector/TK-only), `[u8; 20 + B * 8 * ceil(dim / 64)]` center-relative RaBitQ code (`B = 2` for `dim <= 256`, `B = 1` for `dim > 256`; [Search](search.md#22-leaf-entry-code); Record ID is in the key) |
 | `0x0c` | `LeafCenter` | `[u8; 8 + dim]` absolute `i8` RaBitQ code of the leaf's encoding center ([Search](search.md#21-leaf-encoding-center)) |
 | `0x0d` | `BuildState` | Fixed 84B body: 32B `request_id`, `u64 BE` `expected_items`, `u64 BE` `epoch` (`0` = unclaimed), 32B Shard Map digest, `u32 BE` unit count (digest and count are zero when `epoch == 0`; digest is non-zero when `epoch >= 1`) |
-| `0x15` | `ChildDelta` | `sized32<u64 BE>` `added`, `sized32<u64 BE>` `removed` (strictly ascending, disjoint, non-empty) |
+| `0x15` | `ChildDelta` | `u8` mode (`0x00` key-only: `sized32<u64 BE>` `added`; `0x01` inline-added: non-empty `sized32<(u64 BE child_pk, [u8; 8 + dim] centroid_code, f64 BE dispersion)>` `added`), `sized32<u64 BE>` `removed` (strictly ascending, disjoint, non-empty) |
 | `0x16` | `LeafCounter` | `u64 LE` entry count, `u64 LE` `cache_epoch` (17B with tag) |
 | `0x17` | `KeyAllocator` | `u64 BE` index-wide high-water mark (9B total; initialized to `1` on `create_index` and to `max(max_tree_id, max_partition_key)` on Bulk Build publication) |
 | `0x18` | `TreeReverse` | `sized32` canonical encoded `TreeKey` bytes (validated against `IndexManifest` `TreeKeySchema`; immutable once installed) |
@@ -282,9 +282,11 @@ Key structural invariants on serving values:
   `ChildEntry` elements `(child_pk, centroid_code_bytes, dispersion)`, so O(delta)
   catch-up proves the same membership as a full `ChildEntry` scan. Every internal membership commit stages one `ChildDelta` (`0x0A` / `0x15`)
   at `new_cache_epoch` and one point delete at
-  `new_cache_epoch.checked_sub(CHILD_DELTA_WINDOW)` (`CHILD_DELTA_WINDOW = 256`,
-  when `> 0`) in the same `MutationBuilder`. Leaves (`level == 1`) never write
-  `ChildDelta` keys.
+  `new_cache_epoch.checked_sub(CHILD_DELTA_WINDOW)` (`CHILD_DELTA_WINDOW = 1,024`,
+  when `> 0`) in the same `MutationBuilder`. Parent membership edits inline added
+  `ChildEntry` projections when the framed delta fits `min(64 KiB, max_value_bytes)`
+  and fall back to key-only otherwise (bulk internal drains always write key-only
+  deltas). Leaves (`level == 1`) never write `ChildDelta` keys.
 
 ### 6.2 Deterministic persistent algorithms
 

@@ -31,13 +31,16 @@ mod manifest;
 mod record;
 pub(crate) mod source;
 pub(crate) mod wire;
+pub(crate) use authority::{
+    CHILD_DELTA_INLINE_MAX_BYTES, ChildDeltaParts, child_code_digest, child_entries_digest,
+    child_entry_digest_from_raw,
+};
 #[doc(inline)]
 pub use authority::{
     CHILD_DELTA_WINDOW, ChildDelta, KeyAllocator, LeafCounter, LeafCounterDelta, LeafHeader,
     PartitionCentroid, PartitionHeader, PartitionState, PartitionTransition, StoredHeader,
     TreeManifest, TreeReverse, child_entry_digest,
 };
-pub(crate) use authority::{child_code_digest, child_entries_digest, child_entry_digest_from_raw};
 #[doc(inline)]
 pub use build::{BuildRequest, BuildState};
 pub(crate) use data::TypedScalarRef;
@@ -328,8 +331,7 @@ impl<'a> ValueCodec<'a> {
                 entry::encode_child_entry(&mut encoder, self.require_manifest()?, value)?;
             }
             PersistentValue::ChildDelta(value) => {
-                self.require_manifest()?;
-                authority::encode_child_delta(&mut encoder, value)?;
+                authority::encode_child_delta(&mut encoder, self.require_manifest()?, value)?;
             }
             PersistentValue::LeafEntry(value) => {
                 entry::encode_leaf_entry(&mut encoder, self.require_manifest()?, value)?;
@@ -470,10 +472,10 @@ impl<'a> ValueCodec<'a> {
                 &mut decoder,
                 self.require_manifest()?,
             )?),
-            ValueKind::ChildDelta => {
-                self.require_manifest()?;
-                PersistentValue::ChildDelta(authority::decode_child_delta(&mut decoder)?)
-            }
+            ValueKind::ChildDelta => PersistentValue::ChildDelta(authority::decode_child_delta(
+                &mut decoder,
+                self.require_manifest()?,
+            )?),
             ValueKind::LeafEntry => PersistentValue::LeafEntry(entry::decode_leaf_entry(
                 &mut decoder,
                 self.require_manifest()?,

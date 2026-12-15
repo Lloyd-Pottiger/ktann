@@ -2867,3 +2867,153 @@ async fn hit_record_projection_reads_the_search_snapshot_only_on_request() {
     }
     runtime.shutdown().await.expect("shutdown");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn warm_remote_reader_catches_up_after_online_leaf_split_in_one_delta_rtt() {
+    let backend = MemoryBackend::new();
+    let cfg = crate::support::manual_maintenance_config()
+        .with_partition_cache_bytes(16 << 20)
+        .expect("cache cap");
+    let writer_rt = Runtime::new(backend.clone(), cfg.clone()).expect("writer runtime");
+    let reader_rt = Runtime::new(backend.clone(), cfg).expect("reader runtime");
+
+    let index_cfg = IndexConfig::new(2, Metric::L2)
+        .expect("2d config")
+        .with_leaf_partition_entries(2, 4)
+        .expect("leaf limits")
+        .with_internal_partition_entries(2, 16)
+        .expect("internal limits");
+    let writer = writer_rt
+        .create_index("remote-inline-delta", index_cfg)
+        .await
+        .expect("create index");
+    let reader = reader_rt
+        .open_index("remote-inline-delta")
+        .await
+        .expect("open reader");
+
+    // Seed two well-separated clusters: near (0, 0) and far (100, 0).
+    for i in 0..4_u32 {
+        writer
+            .insert(
+                Record::new(
+                    Bytes::from(format!("near-{i}")),
+                    vec![i as f32 * 0.1, 0.0],
+                    Vec::new(),
+                )
+                .expect("near record"),
+            )
+            .await
+            .expect("insert near");
+    }
+    for i in 0..4_u32 {
+        writer
+            .insert(
+                Record::new(
+                    Bytes::from(format!("far-{i}")),
+                    vec![100.0 + i as f32 * 0.1, 0.0],
+                    Vec::new(),
+                )
+                .expect("far record"),
+            )
+            .await
+            .expect("insert far");
+    }
+    let manifest = crate::support::read_manifest(&backend, writer.logical_index_id()).await;
+    let retry =
+        ktann::runtime::RetryPolicy::for_fixup(&crate::support::manual_maintenance_config());
+    // Split initial root leaf -> 2-level tree with 2 leaves under a new root.
+    let initial_tree = ktann::api::TreeId::new(1).expect("initial tree");
+    ktann::maintenance::fixup::advance_partition(&backend, &manifest, initial_tree, pk(1), &retry)
+        .await
+        .expect("split root leaf");
+
+    // Warm the remote reader's PartitionCache on the near cluster (root + near leaf + records).
+    let req = SearchRequest::new([0.0_f32, 0.0], 2)
+        .expect("request")
+        .with_options(
+            SearchOptions::default()
+                .with_leaf_beam_size(1)
+                .expect("beam"),
+        );
+    let warm_before = reader.search(req.clone()).await.expect("warm reader");
+    assert_eq!(warm_before.hits.len(), 2);
+
+    // Trigger a real online leaf split on the far cluster (advances root epoch +1
+    // with an inline +2/-1 ChildDelta while leaving the near leaf untouched).
+    for i in 4..8_u32 {
+        writer
+            .insert(
+                Record::new(
+                    Bytes::from(format!("far-{i}")),
+                    vec![100.0 + i as f32 * 0.1, 0.0],
+                    Vec::new(),
+                )
+                .expect("far record"),
+            )
+            .await
+            .expect("insert far");
+    }
+    // Locate the overfull far leaf via `RecordLocation` and drive its split to completion.
+    let far_leaf = {
+        let mut read = ktann::storage::ReadLogicalTxn::for_index(
+            backend.begin_read().await.expect("read"),
+            &manifest,
+        );
+        match read
+            .get(LogicalKey::Location {
+                index: writer.logical_index_id(),
+                id: Bytes::from_static(b"far-7"),
+            })
+            .await
+            .expect("get loc")
+        {
+            Some(PersistentValue::RecordLocation(loc)) => loc.leaf(),
+            other => panic!("missing far-7 location: {other:?}"),
+        }
+    };
+    for _ in 0..8 {
+        ktann::maintenance::fixup::advance_partition(
+            &backend,
+            &manifest,
+            initial_tree,
+            far_leaf,
+            &retry,
+        )
+        .await
+        .expect("advance far leaf split");
+    }
+
+    // Remote reader catches up on the updated root via inline ChildDelta:
+    // exactly 1 scan RTT and ZERO extra get/batch_get calls vs steady-state warm hit.
+    backend.reset_operation_counts();
+    let caught_up = reader.search(req.clone()).await.expect("catch-up search");
+    let catchup_counts = backend.operation_counts();
+
+    backend.reset_operation_counts();
+    let steady = reader.search(req).await.expect("steady warm search");
+    let steady_counts = backend.operation_counts();
+
+    assert_eq!(hit_parts(&caught_up), hit_parts(&steady));
+    assert_eq!(hit_parts(&caught_up), hit_parts(&warm_before));
+    assert_eq!(
+        catchup_counts.scan,
+        steady_counts.scan + 1,
+        "catch-up adds exactly 1 ChildDelta scan: catchup={catchup_counts:?} steady={steady_counts:?}"
+    );
+    assert_eq!(
+        catchup_counts.get, steady_counts.get,
+        "inline ChildDelta adds zero point gets: catchup={catchup_counts:?} steady={steady_counts:?}"
+    );
+    assert_eq!(
+        catchup_counts.batch_get, steady_counts.batch_get,
+        "inline ChildDelta adds zero fetch_added batch_gets: catchup={catchup_counts:?} steady={steady_counts:?}"
+    );
+    assert_eq!(
+        catchup_counts.batch_scan, steady_counts.batch_scan,
+        "inline ChildDelta adds zero extra batch_scans: catchup={catchup_counts:?} steady={steady_counts:?}"
+    );
+
+    reader_rt.shutdown().await.expect("shutdown reader");
+    writer_rt.shutdown().await.expect("shutdown writer");
+}

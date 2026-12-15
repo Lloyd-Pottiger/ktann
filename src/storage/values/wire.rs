@@ -186,7 +186,7 @@ impl<B: AsRef<[u8]>> Decoder<B> {
     }
 
     pub(crate) fn remaining(&self) -> usize {
-        self.bytes.as_ref().len() - self.position
+        self.bytes.as_ref().len().saturating_sub(self.position)
     }
 
     fn take_range(&mut self, length: usize) -> Result<(usize, usize)> {

@@ -16,7 +16,7 @@ use crate::storage::digest::MultisetDigest;
 use crate::storage::keys::LogicalKey;
 use crate::storage::maintenance_hints;
 use crate::storage::values::{
-    ChildEntry, IndexManifest, LeafCounterDelta, PartitionHeader, PartitionState,
+    ChildDelta, ChildEntry, IndexManifest, LeafCounterDelta, PartitionHeader, PartitionState,
     PartitionTransition, PersistentValue, RecordLocation, ValueCodec, child_entry_digest,
     expect_child_entry, expect_leaf_center,
 };
@@ -629,14 +629,14 @@ pub(super) fn stage_child_moves(
             digest_added,
             MultisetDigest::ZERO,
         )?;
+        let target_delta = ChildDelta::new(added, Vec::new()).map_err(|_| corrupt())?;
         stage_child_delta(
             mutations,
             index,
             tree_id,
             target,
             updated.cache_epoch(),
-            added,
-            Vec::new(),
+            target_delta,
         )?;
         stage_header(mutations, index, tree_id, target, updated)?;
         if role == TargetRole::Merge {
@@ -688,14 +688,14 @@ pub async fn relocate_child_entries<T: WriteTxn>(
         MultisetDigest::ZERO,
         source_digest_removed,
     )?;
+    let source_delta = ChildDelta::new(Vec::new(), source_removed).map_err(|_| corrupt())?;
     stage_child_delta(
         &mut mutations,
         index,
         tree_id,
         source,
         source_header.cache_epoch(),
-        Vec::new(),
-        source_removed,
+        source_delta,
     )?;
     stage_header(&mut mutations, index, tree_id, source, source_header)?;
     txn.apply_final(mutations).await?;

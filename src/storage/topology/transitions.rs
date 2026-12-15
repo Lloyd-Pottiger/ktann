@@ -10,9 +10,9 @@ use crate::storage::digest::MultisetDigest;
 use crate::storage::keys::{LogicalKey, TreeKey};
 use crate::storage::maintenance_hints;
 use crate::storage::values::{
-    ChildEntry, IndexManifest, LeafCenterValue, PartitionCentroid, PartitionHeader, PartitionState,
-    PartitionTransition, PersistentValue, TreeManifest, child_entries_digest, child_entry_digest,
-    expect_tree_manifest,
+    CHILD_DELTA_INLINE_MAX_BYTES, ChildDelta, ChildEntry, IndexManifest, LeafCenterValue,
+    PartitionCentroid, PartitionHeader, PartitionState, PartitionTransition, PersistentValue,
+    TreeManifest, child_entries_digest, child_entry_digest, expect_tree_manifest,
 };
 use crate::storage::{LogicalRange, MutationBuilder, WriteLogicalTxn, tree_manifest};
 
@@ -428,8 +428,9 @@ impl SplitTargets<'_> {
 
 /// Stages one atomic internal membership edit of `parent` whose Header moves
 /// from `before` to `after`: installs the `added` Child Entries, deletes the
-/// `removed` one, records the matching key-only `ChildDelta` at `after`'s
-/// epoch, writes `after`, and keeps `parent`'s `MaintenanceHint` exact.
+/// `removed` one, records the matching `ChildDelta` (inlining added projections
+/// up to `CHILD_DELTA_INLINE_MAX_BYTES` / backend `max_value_bytes`) at
+/// `after`'s epoch, writes `after`, and keeps `parent`'s `MaintenanceHint` exact.
 #[expect(
     clippy::too_many_arguments,
     reason = "one parent membership edit: identity, Header transition, and edge changes"
@@ -464,16 +465,21 @@ fn stage_membership_edit(
             child,
         })?;
     }
-    let mut added_keys: Vec<PartitionKey> = added.iter().map(|(child, _)| *child).collect();
-    added_keys.sort_unstable();
+    let max_inline = CHILD_DELTA_INLINE_MAX_BYTES.min(mutations.hard_limits().max_value_bytes);
+    let delta = ChildDelta::from_entries_with_cap(
+        added,
+        removed.into_iter().collect(),
+        manifest.config().dimension(),
+        max_inline,
+    )
+    .map_err(|_| corrupt())?;
     stage_child_delta(
         mutations,
         index,
         tree_id,
         parent,
         after.cache_epoch(),
-        added_keys,
-        removed.into_iter().collect(),
+        delta,
     )?;
     stage_header(mutations, index, tree_id, parent, after)?;
     maintenance_hints::stage_transition(
@@ -1870,8 +1876,16 @@ mod tests {
             else {
                 panic!("expected ChildDelta");
             };
+            assert!(
+                delta.is_inline(),
+                "leaf split +2/-1 ChildDelta must inline added ChildEntry projections"
+            );
             assert_eq!(delta.added(), &[pk(10), pk(11)]);
             assert_eq!(delta.removed(), &[pk(2)]);
+            assert_eq!(
+                delta.added_centroids().expect("inline centroids"),
+                &[left_c.clone(), right_c.clone()]
+            );
         }
     }
 
@@ -2148,6 +2162,7 @@ mod tests {
             else {
                 panic!("expected ChildDelta");
             };
+            assert!(!delta.is_inline());
             assert!(delta.added().is_empty());
             assert_eq!(delta.removed(), &[pk(2)]);
 
