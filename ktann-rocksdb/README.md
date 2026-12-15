@@ -108,8 +108,8 @@ The database must use a comparator whose ordering and equality exactly match
 lexicographic byte ordering. A comparator with different semantics is
 unsupported: it can make distinct physical namespaces compare equal or break
 the ordered ranges required by KTANN scans. Prefix extractors and hash-based
-memtables are supported; the adapter forces total-order seeks for every
-contractual range scan.
+memtables are supported; the adapter forces total-order seeks for both
+contractual range scans and sorted resident point-read probes.
 
 Do not configure a RocksDB row cache (`rocksdb::Options::set_row_cache`):
 RocksDB rejects `WriteBatch::delete_range_cf` with `NotSupported` whenever a
@@ -129,18 +129,20 @@ supported natively via `WriteBatch::delete_range_cf` in the same synced WAL
 write as puts and deletes.
 
 The adapter requires a Tokio runtime; both multi-thread and current-thread
-runtimes are supported. Point reads of small batches (`get`, `batch_get`, and
+runtimes are supported. Point reads (`get`, `batch_get`, and
 the point half of a `batch_get_and_scan` whose ranges are all empty or that
 runs in a write transaction with staged writes, where points and scans are read
-separately) first read each key from the snapshot with a single-key `Get` at RocksDB's memory-only
-`ReadTier::BlockCache`, inline on the async worker: such a read is served from
-the memtable or block cache and never issues storage IO, so it needs no permit
-or worker hand-off. Batched `MultiGet` is not used for this probe because it
-does not honor that tier (it still reads uncached first data blocks). The probe
-stops at the first key it cannot serve; that key and the rest (or a whole
-larger batch, whose per-key probe would cost more CPU than `MultiGet` without
-yielding) are read from the same snapshot under a blocking permit, so results
-are unchanged. The batch-size cap and fallback read sizes are specified in the
+separately) up to 1,024 keys first run inline on the async worker at RocksDB's
+memory-only `ReadTier::BlockCache` (per-key `Get`s for tiny batches, and a
+1-key cold cutoff plus sorted `DBRawIterator` chunks of at most 256 keys with
+cooperative yields between chunks for larger batches): such reads are served
+from the memtable or block cache and never issue storage IO, so they need no
+permit or worker hand-off. Batched `MultiGet` is not used for this probe
+because it does not honor that tier (it still reads uncached first data
+blocks). The probe stops at the first key it cannot serve; unresolved keys (or
+a whole batch exceeding 1,024 keys) are read from the same snapshot under a
+blocking permit, so results are unchanged. The batch-size cap and fallback
+read sizes are specified in the
 [storage design](../docs/design/storage.md#33-rocksdb). With
 `allow_mmap_reads`, a probe of a memory-mapped SST may still page-fault, so
 leave mmap reads off when async workers must not block on storage.

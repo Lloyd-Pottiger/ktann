@@ -112,9 +112,16 @@ impl TypedLiteral {
             }
             (LeafColumn::String { bytes, offsets, .. }, Self::String(r)) => {
                 let target = r.as_bytes();
-                eval_active_bits(non_null, |i| {
-                    apply_op(col_str(bytes, offsets, start + i).cmp(target), op)
-                })
+                let row_offsets = &offsets[start..=start + len];
+                match op {
+                    CompareOp::Eq => eval_string_eq_mask(bytes, row_offsets, target, non_null),
+                    CompareOp::NotEq => {
+                        non_null & !eval_string_eq_mask(bytes, row_offsets, target, non_null)
+                    }
+                    _ => eval_active_bits(non_null, |i| {
+                        apply_op(col_str(bytes, offsets, start + i).cmp(target), op)
+                    }),
+                }
             }
             _ => unreachable!("validate_leaf_columns guarantees matching column types"),
         }
@@ -974,11 +981,95 @@ fn column_null_mask(column: &LeafColumn, start: usize, len: usize) -> u64 {
 
 #[inline]
 fn eval_slice_mask<T>(slice: &[T], pred: impl Fn(&T) -> bool) -> u64 {
+    let (chunks, tail) = slice.as_chunks::<8>();
     let mut mask = 0_u64;
-    for (i, val) in slice.iter().enumerate() {
-        mask |= u64::from(pred(val)) << i;
+    for (chunk_idx, chunk) in chunks.iter().enumerate() {
+        let byte = u8::from(pred(&chunk[0]))
+            | (u8::from(pred(&chunk[1])) << 1)
+            | (u8::from(pred(&chunk[2])) << 2)
+            | (u8::from(pred(&chunk[3])) << 3)
+            | (u8::from(pred(&chunk[4])) << 4)
+            | (u8::from(pred(&chunk[5])) << 5)
+            | (u8::from(pred(&chunk[6])) << 6)
+            | (u8::from(pred(&chunk[7])) << 7);
+        mask |= u64::from(byte) << (chunk_idx * 8);
+    }
+    let base = chunks.len() * 8;
+    for (i, val) in tail.iter().enumerate() {
+        mask |= u64::from(pred(val)) << (base + i);
     }
     mask
+}
+
+/// Evaluates `bytes[row_offsets[i]..row_offsets[i + 1]] == target` over one
+/// `<= 64`-row slice, returning a bitmask already constrained to `non_null`.
+///
+/// Specializes common target lengths (`0`, `1`, `4`, `8`) to inline word
+/// comparisons without libc `memcmp` calls, checks length + endpoints first
+/// for general lengths, and walks dense chunks linearly to avoid serial
+/// `trailing_zeros` dependency chains.
+#[inline]
+fn eval_string_eq_mask(bytes: &[u8], row_offsets: &[u32], target: &[u8], non_null: u64) -> u64 {
+    let dense = non_null.count_ones() >= 16;
+    match target {
+        [] => eval_string_rows(row_offsets, non_null, dense, |start, end| start == end),
+        [b0] => {
+            let b0 = *b0;
+            eval_string_rows(row_offsets, non_null, dense, |start, end| {
+                end - start == 1 && bytes[start] == b0
+            })
+        }
+        [a0, a1, a2, a3] => {
+            let word = u32::from_ne_bytes([*a0, *a1, *a2, *a3]);
+            eval_string_rows(row_offsets, non_null, dense, |start, end| {
+                end - start == 4
+                    && <[u8; 4]>::try_from(&bytes[start..end])
+                        .is_ok_and(|raw| u32::from_ne_bytes(raw) == word)
+            })
+        }
+        [a0, a1, a2, a3, a4, a5, a6, a7] => {
+            let word = u64::from_ne_bytes([*a0, *a1, *a2, *a3, *a4, *a5, *a6, *a7]);
+            eval_string_rows(row_offsets, non_null, dense, |start, end| {
+                end - start == 8
+                    && <[u8; 8]>::try_from(&bytes[start..end])
+                        .is_ok_and(|raw| u64::from_ne_bytes(raw) == word)
+            })
+        }
+        _ => {
+            let tlen = target.len();
+            let first = target[0];
+            let last = target[tlen - 1];
+            eval_string_rows(row_offsets, non_null, dense, |start, end| {
+                end - start == tlen
+                    && bytes[start] == first
+                    && bytes[end - 1] == last
+                    && &bytes[start..end] == target
+            })
+        }
+    }
+}
+
+#[inline]
+fn eval_string_rows(
+    row_offsets: &[u32],
+    non_null: u64,
+    dense: bool,
+    mut pred: impl FnMut(usize, usize) -> bool,
+) -> u64 {
+    if dense {
+        let mut prev = row_offsets[0] as usize;
+        let mut mask = 0_u64;
+        for (i, &end_u32) in row_offsets[1..].iter().enumerate() {
+            let end = end_u32 as usize;
+            mask |= u64::from(pred(prev, end)) << i;
+            prev = end;
+        }
+        mask & non_null
+    } else {
+        eval_active_bits(non_null, |i| {
+            pred(row_offsets[i] as usize, row_offsets[i + 1] as usize)
+        })
+    }
 }
 
 #[inline]
@@ -2260,6 +2351,175 @@ mod tests {
     impl OracleTruth {
         const fn from_bool(value: bool) -> Self {
             if value { Self::True } else { Self::False }
+        }
+    }
+
+    #[test]
+    fn columnar_fast_paths_match_sql_3vl_oracle_across_string_lengths_and_chunk_boundaries() {
+        // Exercise dense & sparse chunks, NULLs, partial (<64) tails, and every
+        // specialized string target length (0, 1, 2, 4, 8, 9, 16, 64 bytes) plus
+        // I64/F64/Bool boundary comparisons.
+        let fields = vec![
+            FieldSchema::new("flag", DataType::Bool).unwrap().nullable(),
+            FieldSchema::new("num", DataType::I64).unwrap().nullable(),
+            FieldSchema::new("score", DataType::F64).unwrap().nullable(),
+            FieldSchema::new("label", DataType::String)
+                .unwrap()
+                .nullable(),
+        ];
+        let config = IndexConfig::new(2, crate::api::Metric::L2)
+            .unwrap()
+            .with_fields(fields)
+            .unwrap();
+        let manifest = crate::storage::test_support::test_manifest(1, config, [5; 32]);
+
+        let long_a = "a".repeat(64);
+        let long_b = format!("{}b", "a".repeat(63));
+        let strings: [&str; 12] = [
+            "",
+            "x",
+            "y",
+            "ab",
+            "abcd",
+            "abce",
+            "label_00",
+            "label_01",
+            "label_00!",
+            "0123456789abcdef",
+            &long_a,
+            &long_b,
+        ];
+
+        // 137 rows = 2 full 64-row chunks + 9-row partial tail (tests 8-chunk + 1-tail).
+        let row_count = 137_usize;
+        let mut rows: Vec<Vec<Value>> = Vec::with_capacity(row_count);
+        let mut builder = LeafColumnsBuilder::new(manifest.leaf_field_schemas(), row_count);
+        for row in 0..row_count {
+            let flag = if row % 7 == 0 {
+                builder.push_null(0, row);
+                Value::Null
+            } else {
+                let v = row % 2 == 0;
+                builder.push_bool(0, v).unwrap();
+                Value::Bool(v)
+            };
+            let num = if row % 9 == 0 {
+                builder.push_null(1, row);
+                Value::Null
+            } else {
+                let v = (row as i64) - 50;
+                builder.push_i64(1, v).unwrap();
+                Value::I64(v)
+            };
+            let score = if row % 11 == 0 {
+                builder.push_null(2, row);
+                Value::Null
+            } else {
+                let v = canonical_f64(((row as f64) - 40.0) * 0.25);
+                builder.push_f64(2, v).unwrap();
+                Value::F64(v)
+            };
+            let label = if row % 5 == 0 {
+                builder.push_null(3, row);
+                Value::Null
+            } else {
+                let s = strings[row % strings.len()];
+                builder.push_str_bytes(3, s.as_bytes()).unwrap();
+                Value::String(s.to_owned())
+            };
+            rows.push(vec![flag, num, score, label]);
+        }
+        let columns = builder.finish(row_count);
+
+        let mut preds: Vec<Predicate> = Vec::new();
+        for op in [
+            CompareOp::Eq,
+            CompareOp::NotEq,
+            CompareOp::Lt,
+            CompareOp::LessOrEqual,
+            CompareOp::Gt,
+            CompareOp::GreaterOrEqual,
+        ] {
+            preds.push(Predicate::Compare {
+                field: FieldId(0),
+                op,
+                value: Value::Bool(true),
+            });
+            preds.push(Predicate::Compare {
+                field: FieldId(1),
+                op,
+                value: Value::I64(13),
+            });
+            preds.push(Predicate::Compare {
+                field: FieldId(2),
+                op,
+                value: Value::F64(0.0),
+            });
+            for target in [
+                "",
+                "x",
+                "ab",
+                "abcd",
+                "label_00",
+                "label_00!",
+                "0123456789abcdef",
+                &long_a,
+            ] {
+                preds.push(Predicate::Compare {
+                    field: FieldId(3),
+                    op,
+                    value: Value::String(target.to_owned()),
+                });
+            }
+        }
+        // Sparse conjunction (< 16 active bits entering string comparison).
+        preds.push(Predicate::And(vec![
+            Predicate::Compare {
+                field: FieldId(1),
+                op: CompareOp::GreaterOrEqual,
+                value: Value::I64(75),
+            },
+            Predicate::Compare {
+                field: FieldId(3),
+                op: CompareOp::Eq,
+                value: Value::String("label_00".to_owned()),
+            },
+        ]));
+        preds.push(Predicate::And(vec![
+            Predicate::Compare {
+                field: FieldId(1),
+                op: CompareOp::GreaterOrEqual,
+                value: Value::I64(75),
+            },
+            Predicate::Compare {
+                field: FieldId(3),
+                op: CompareOp::NotEq,
+                value: Value::String("".to_owned()),
+            },
+        ]));
+
+        for pred in preds {
+            let compiled = match CompiledFilter::compile(pred.clone(), &manifest).unwrap() {
+                CompiledFilter::Expr(expr) => expr,
+                _ => continue,
+            };
+            compiled.validate_leaf_columns(&columns).unwrap();
+            let mut offset = 0;
+            while offset < row_count {
+                let len = (row_count - offset).min(64);
+                let got = compiled.eval_chunk_mask(&columns, offset, len);
+                let mut want = 0_u64;
+                for i in 0..len {
+                    if oracle_evaluate(&pred, &rows[offset + i]) == OracleTruth::True {
+                        want |= 1_u64 << i;
+                    }
+                }
+                assert_eq!(
+                    got, want,
+                    "mismatch at offset={offset} len={len} pred={pred:?}"
+                );
+                offset += len;
+            }
         }
     }
 }
