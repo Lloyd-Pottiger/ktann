@@ -391,8 +391,11 @@ async fn leaf_layout_fingerprint_from_backend<B: Backend>(
                                 return Err(corrupt());
                             }
                             if is_level2 {
-                                let centroid =
-                                    ChildEntry::encoded_centroid_slice(item.value(), dimension)?;
+                                let centroid = ChildEntry::encoded_centroid_slice_for_level(
+                                    item.value(),
+                                    dimension,
+                                    2,
+                                )?;
                                 leaf_centroids.insert(child, centroid.to_vec());
                             }
                             next_frontier.push(child);

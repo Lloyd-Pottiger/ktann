@@ -8,7 +8,7 @@ use bytes::Bytes;
 
 use crate::api::{Error, ErrorKind, PartitionKey, Result};
 use crate::search::footprint::{Footprint, grow_within};
-use crate::search::rabitq::CodeRef;
+use crate::search::rabitq::{CentroidFormat, CodeData, CodeRef};
 use crate::storage::digest::MultisetDigest;
 #[cfg(test)]
 use crate::storage::values::ChildEntry;
@@ -19,19 +19,148 @@ use crate::storage::values::{
 use super::leaf::LeafBody;
 use super::loader::parse_raw_child_key;
 
+/// Contiguous packed centroid codes owned by an [`InternalBody`], matching the
+/// partition's canonical [`CentroidFormat`].
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum InternalCodes {
+    /// Tightly packed signed `i8` codes (`keys.len() * dimension`).
+    I8(Box<[i8]>),
+    /// Tightly packed canonical 4-bit nibble bytes (`keys.len() * ceil(dimension / 2)`).
+    U4(Box<[u8]>),
+}
+
+impl InternalCodes {
+    /// Returns the persistent format of these codes.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn format(&self) -> CentroidFormat {
+        match self {
+            Self::I8(_) => CentroidFormat::I8,
+            Self::U4(_) => CentroidFormat::U4,
+        }
+    }
+
+    /// Returns the packed code storage byte length.
+    #[inline]
+    #[must_use]
+    pub(crate) fn byte_len(&self) -> usize {
+        match self {
+            Self::I8(codes) => codes.len(),
+            Self::U4(packed) => packed.len(),
+        }
+    }
+}
+
+/// Growable contiguous code buffer owned by [`SoaBuffers`].
+enum SoaCodes {
+    I8(Vec<i8>),
+    U4(Vec<u8>),
+}
+
+impl SoaCodes {
+    const fn new(format: CentroidFormat) -> Self {
+        match format {
+            CentroidFormat::I8 => Self::I8(Vec::new()),
+            CentroidFormat::U4 => Self::U4(Vec::new()),
+        }
+    }
+
+    fn with_capacity(format: CentroidFormat, items: usize, dimension: usize) -> Self {
+        let cap = items.saturating_mul(format.code_bytes(dimension));
+        match format {
+            CentroidFormat::I8 => Self::I8(Vec::with_capacity(cap)),
+            CentroidFormat::U4 => Self::U4(Vec::with_capacity(cap)),
+        }
+    }
+
+    const fn format(&self) -> CentroidFormat {
+        match self {
+            Self::I8(_) => CentroidFormat::I8,
+            Self::U4(_) => CentroidFormat::U4,
+        }
+    }
+
+    fn byte_len(&self) -> usize {
+        match self {
+            Self::I8(codes) => codes.len(),
+            Self::U4(packed) => packed.len(),
+        }
+    }
+
+    fn try_reserve_exact(&mut self, count: usize, dimension: usize) -> Result<()> {
+        let limit = |_| Error::new(ErrorKind::LimitExceeded);
+        let code_len = count
+            .checked_mul(self.format().code_bytes(dimension))
+            .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
+        match self {
+            Self::I8(codes) => codes.try_reserve_exact(code_len).map_err(limit),
+            Self::U4(packed) => packed.try_reserve_exact(code_len).map_err(limit),
+        }
+    }
+
+    fn grow_within(&mut self, rows: usize, expected_count: usize, dimension: usize) -> Result<()> {
+        let stride = self.format().code_bytes(dimension);
+        let add = rows.saturating_mul(stride);
+        let max = expected_count.saturating_mul(stride);
+        match self {
+            Self::I8(codes) => grow_within(codes, add, max),
+            Self::U4(packed) => grow_within(packed, add, max),
+        }
+    }
+
+    fn footprint(&self) -> Footprint {
+        match self {
+            Self::I8(codes) => Footprint::of(codes),
+            Self::U4(packed) => Footprint::of(packed),
+        }
+    }
+
+    fn push(&mut self, code: CodeRef<'_>) -> Result<()> {
+        match (self, code.data) {
+            (Self::I8(dst), CodeData::I8(src)) => {
+                dst.extend_from_slice(src);
+                Ok(())
+            }
+            (Self::U4(dst), CodeData::U4(src)) => {
+                dst.extend_from_slice(src);
+                Ok(())
+            }
+            _ => Err(Error::new(ErrorKind::Corruption)),
+        }
+    }
+
+    fn decode_child_entry(
+        &mut self,
+        codec: ValueCodec<'_>,
+        raw_value: &[u8],
+    ) -> Result<(f32, u32, f64)> {
+        match self {
+            Self::I8(codes) => codec.decode_child_entry_i8_into(raw_value, codes),
+            Self::U4(packed) => codec.decode_child_entry_u4_into(raw_value, packed),
+        }
+    }
+
+    fn into_internal(self) -> InternalCodes {
+        match self {
+            Self::I8(codes) => InternalCodes::I8(codes.into_boxed_slice()),
+            Self::U4(packed) => InternalCodes::U4(packed.into_boxed_slice()),
+        }
+    }
+}
+
 /// Contiguous Structure-of-Arrays representation of one internal partition's
 /// validated Child Entries.
 ///
-/// Stores child Partition Keys, tightly packed `i8` centroid codes
-/// (`keys.len() * dimension`) with per-child scale and exact integer squared
-/// norm, and optional exact `f64` training-time cosine dispersions in
-/// contiguous allocations instead of per-child heap allocations. When every
-/// child's dispersion is `0.0`, `dispersions` is empty (0 heap bytes).
+/// Stores child Partition Keys, tightly packed `i8` or 4-bit (`u4`) centroid
+/// codes with per-child scale and exact integer squared norm, and optional
+/// exact `f64` training-time cosine dispersions in contiguous allocations
+/// instead of per-child heap allocations. When every child's dispersion is
+/// `0.0`, `dispersions` is empty (0 heap bytes).
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct InternalBody {
     dimension: usize,
     keys: Box<[PartitionKey]>,
-    codes: Box<[i8]>,
+    codes: InternalCodes,
     scales: Box<[f32]>,
     code_norms: Box<[u32]>,
     dispersions: Box<[f64]>,
@@ -41,44 +170,56 @@ pub(crate) struct InternalBody {
 /// Growable SoA buffers of [`InternalBody`] under construction.
 pub(super) struct SoaBuffers {
     keys: Vec<PartitionKey>,
-    codes: Vec<i8>,
+    codes: SoaCodes,
     scales: Vec<f32>,
     code_norms: Vec<u32>,
     dispersions: Vec<f64>,
 }
 
 impl SoaBuffers {
-    /// Reserves exact buffers for `count` children of `dimension`, failing
-    /// closed with `LimitExceeded` on overflow or allocation failure.
-    pub(super) fn try_with_capacity(count: usize, dimension: usize) -> Result<Self> {
+    /// Reserves exact buffers for `count` children of `dimension` in `format`,
+    /// failing closed with `LimitExceeded` on overflow or allocation failure.
+    pub(super) fn try_with_capacity(
+        count: usize,
+        dimension: usize,
+        format: CentroidFormat,
+    ) -> Result<Self> {
         let limit = |_| Error::new(ErrorKind::LimitExceeded);
-        let code_len = count
-            .checked_mul(dimension)
-            .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
         let mut buffers = Self {
             keys: Vec::new(),
-            codes: Vec::new(),
+            codes: SoaCodes::new(format),
             scales: Vec::new(),
             code_norms: Vec::new(),
             dispersions: Vec::new(),
         };
         buffers.keys.try_reserve_exact(count).map_err(limit)?;
-        buffers.codes.try_reserve_exact(code_len).map_err(limit)?;
+        buffers.codes.try_reserve_exact(count, dimension)?;
         buffers.scales.try_reserve_exact(count).map_err(limit)?;
         buffers.code_norms.try_reserve_exact(count).map_err(limit)?;
         Ok(buffers)
     }
 
-    pub(super) fn push(&mut self, key: PartitionKey, code: CodeRef<'_>, dispersion: f64) {
+    pub(super) fn push(
+        &mut self,
+        key: PartitionKey,
+        code: CodeRef<'_>,
+        dispersion: f64,
+    ) -> Result<()> {
+        self.codes.push(code)?;
         push_lazy_dispersion(&mut self.dispersions, self.keys.len(), dispersion);
         self.keys.push(key);
-        self.codes.extend_from_slice(code.codes);
         self.scales.push(code.scale);
         self.code_norms.push(code.code_norm_squared);
+        Ok(())
     }
 
     pub(super) fn finish(self, dimension: usize, child_digest: [u8; 16]) -> InternalBody {
-        debug_assert_eq!(self.keys.len().saturating_mul(dimension), self.codes.len());
+        debug_assert_eq!(
+            self.keys
+                .len()
+                .saturating_mul(self.codes.format().code_bytes(dimension)),
+            self.codes.byte_len()
+        );
         debug_assert!(
             self.keys.windows(2).all(|pair| pair[0] < pair[1]),
             "InternalBody keys must be strictly ascending"
@@ -91,7 +232,7 @@ impl SoaBuffers {
         InternalBody {
             dimension,
             keys: self.keys.into_boxed_slice(),
-            codes: self.codes.into_boxed_slice(),
+            codes: self.codes.into_internal(),
             scales: self.scales.into_boxed_slice(),
             code_norms: self.code_norms.into_boxed_slice(),
             dispersions,
@@ -101,8 +242,9 @@ impl SoaBuffers {
 }
 
 impl InternalBody {
-    /// Validates dimension and strictly ascending child Partition Keys,
-    /// converting `(child, ChildEntry)` pairs into contiguous SoA storage.
+    /// Validates dimension, uniform centroid format, and strictly ascending
+    /// child Partition Keys, converting `(child, ChildEntry)` pairs into
+    /// contiguous SoA storage.
     #[cfg(test)]
     pub(crate) fn try_from_child_entries(
         entries: &[(PartitionKey, ChildEntry)],
@@ -110,7 +252,10 @@ impl InternalBody {
         check: &dyn Fn() -> Result<()>,
     ) -> Result<Self> {
         check()?;
-        let mut buffers = SoaBuffers::try_with_capacity(entries.len(), dimension)?;
+        let format = entries
+            .first()
+            .map_or(CentroidFormat::I8, |(_, entry)| entry.model().format());
+        let mut buffers = SoaBuffers::try_with_capacity(entries.len(), dimension, format)?;
         let mut digest = MultisetDigest::ZERO;
         for (index, (child, entry)) in entries.iter().enumerate() {
             let model = entry.model();
@@ -119,12 +264,13 @@ impl InternalBody {
             }
             if buffers.keys.last().is_some_and(|&prev| prev >= *child)
                 || model.dimension() != dimension
+                || model.format() != format
             {
                 return Err(Error::invalid_argument());
             }
             let code = model.code().code_ref();
             digest += child_code_digest(*child, code, model.dispersion());
-            buffers.push(*child, code, model.dispersion());
+            buffers.push(*child, code, model.dispersion())?;
         }
         Ok(buffers.finish(dimension, digest.to_be_bytes()))
     }
@@ -136,9 +282,17 @@ impl InternalBody {
         self.child_digest
     }
 
+    /// Returns the persistent centroid format stored in this internal body.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn format(&self) -> CentroidFormat {
+        self.codes.format()
+    }
+
     /// Applies strictly ascending, disjoint `(net_removed, fetched_added)`
-    /// delta sets, failing closed with `Corruption` on count, membership, or
-    /// digest disagreement with the expected snapshot membership.
+    /// delta sets, failing closed with `Corruption` on count, format,
+    /// membership, or digest disagreement with the expected snapshot
+    /// membership.
     ///
     /// Returns `Arc::clone(self)` without allocating when the delta is empty.
     pub(crate) fn apply_delta(
@@ -148,12 +302,16 @@ impl InternalBody {
         expected_count: usize,
         expected_digest: [u8; 16],
     ) -> Result<Arc<Self>> {
+        if fetched_added.format() != self.format() {
+            return Err(Error::new(ErrorKind::Corruption));
+        }
         if net_removed.is_empty() && fetched_added.is_empty() {
             self.check_membership(expected_count, expected_digest)?;
             return Ok(Arc::clone(self));
         }
         let merged = Self::merge_delta(
             self.dimension,
+            self.format(),
             self.iter(),
             self.len(),
             self.child_digest,
@@ -174,32 +332,36 @@ impl InternalBody {
     /// (`live_digest - sum(removed) + added.child_digest()`), so surviving
     /// children are never rehashed. Fails closed with `Corruption` when a
     /// removed key is not live, an added key collides with a live key, or the
-    /// dimension or count disagrees; callers compare the result against the
-    /// snapshot Header.
+    /// dimension, format, or count disagrees; callers compare the result
+    /// against the snapshot Header.
     pub(crate) fn merge_delta<'a>(
         dimension: usize,
+        format: CentroidFormat,
         live: impl IntoIterator<Item = (PartitionKey, CodeRef<'a>, f64)>,
         live_len: usize,
         live_digest: [u8; 16],
         removed: &[PartitionKey],
         added: &Self,
     ) -> Result<Self> {
-        if added.dimension != dimension {
+        if added.dimension != dimension || added.format() != format {
             return Err(Error::new(ErrorKind::Corruption));
         }
         let out_len = live_len
             .checked_sub(removed.len())
             .and_then(|n| n.checked_add(added.len()))
             .ok_or_else(|| Error::new(ErrorKind::Corruption))?;
-        let mut out = SoaBuffers::try_with_capacity(out_len, dimension)?;
+        let mut out = SoaBuffers::try_with_capacity(out_len, dimension, format)?;
         let mut digest = MultisetDigest::from_be_bytes(live_digest)
             + MultisetDigest::from_be_bytes(added.child_digest);
         let mut removed = removed.iter().copied().peekable();
         let add_keys = added.keys();
         let mut ai = 0_usize;
         for (key, code, dispersion) in live {
+            if code.format() != format {
+                return Err(Error::new(ErrorKind::Corruption));
+            }
             while ai < add_keys.len() && add_keys[ai] < key {
-                out.push(add_keys[ai], added.centroid(ai), added.dispersion(ai));
+                out.push(add_keys[ai], added.centroid(ai), added.dispersion(ai))?;
                 ai += 1;
             }
             if add_keys.get(ai) == Some(&key) {
@@ -208,11 +370,11 @@ impl InternalBody {
             if removed.next_if_eq(&key).is_some() {
                 digest -= child_code_digest(key, code, dispersion);
             } else {
-                out.push(key, code, dispersion);
+                out.push(key, code, dispersion)?;
             }
         }
         for (idx, &key) in add_keys.iter().enumerate().skip(ai) {
-            out.push(key, added.centroid(idx), added.dispersion(idx));
+            out.push(key, added.centroid(idx), added.dispersion(idx))?;
         }
         if removed.next().is_some() || out.keys.len() != out_len {
             return Err(Error::new(ErrorKind::Corruption));
@@ -268,10 +430,10 @@ impl InternalBody {
         &self.keys
     }
 
-    /// Returns the contiguous packed `i8` centroid codes (`len() * dimension()`).
+    /// Returns the contiguous packed centroid codes (`I8` or `U4`).
     #[inline]
     #[must_use]
-    pub(crate) fn codes(&self) -> &[i8] {
+    pub(crate) const fn codes(&self) -> &InternalCodes {
         &self.codes
     }
 
@@ -293,11 +455,22 @@ impl InternalBody {
     #[inline]
     #[must_use]
     pub(crate) fn centroid(&self, index: usize) -> CodeRef<'_> {
-        let start = index * self.dimension;
+        let data = match &self.codes {
+            InternalCodes::I8(codes) => {
+                let start = index * self.dimension;
+                CodeData::I8(&codes[start..start + self.dimension])
+            }
+            InternalCodes::U4(packed) => {
+                let stride = self.dimension.div_ceil(2);
+                let start = index * stride;
+                CodeData::U4(&packed[start..start + stride])
+            }
+        };
         CodeRef {
             scale: self.scales[index],
             code_norm_squared: self.code_norms[index],
-            codes: &self.codes[start..start + self.dimension],
+            dimension: self.dimension,
+            data,
         }
     }
 
@@ -305,7 +478,11 @@ impl InternalBody {
     /// canonical ascending child Partition Key order) to `out`, for training
     /// over persisted children.
     pub(crate) fn dequantize_into(&self, out: &mut Vec<f32>) -> Result<()> {
-        out.try_reserve(self.codes.len())
+        let floats = self
+            .len()
+            .checked_mul(self.dimension)
+            .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
+        out.try_reserve(floats)
             .map_err(|_| Error::new(ErrorKind::LimitExceeded))?;
         for index in 0..self.len() {
             self.centroid(index).dequantize_into(out);
@@ -333,13 +510,14 @@ impl InternalBody {
     }
 
     /// Conservative upper-bound heap footprint in bytes for `count` SoA entries
-    /// of `dimension` (including worst-case dispersion storage), projecting
-    /// internal bodies in a search body wave.
-    pub(crate) fn checked_bytes(count: usize, dimension: usize) -> Option<usize> {
+    /// of `dimension` at internal `level` (including worst-case dispersion
+    /// storage), projecting internal bodies in a search body wave.
+    pub(crate) fn checked_bytes(count: usize, dimension: usize, level: u32) -> Option<usize> {
+        let code_bytes = CentroidFormat::for_child_level(dimension, level).code_bytes(dimension);
         let per_entry = size_of::<PartitionKey>()
             .checked_add(size_of::<f64>())?
             .checked_add(size_of::<f32>() + size_of::<u32>())?
-            .checked_add(dimension)?;
+            .checked_add(code_bytes)?;
         count.checked_mul(per_entry)?.checked_add(size_of::<Self>())
     }
 
@@ -348,7 +526,7 @@ impl InternalBody {
     pub(crate) fn heap_bytes(&self) -> usize {
         size_of::<Self>()
             .saturating_add(self.keys.len().saturating_mul(size_of::<PartitionKey>()))
-            .saturating_add(self.codes.len())
+            .saturating_add(self.codes.byte_len())
             .saturating_add(self.scales.len().saturating_mul(size_of::<f32>()))
             .saturating_add(self.code_norms.len().saturating_mul(size_of::<u32>()))
             .saturating_add(self.dispersions.len().saturating_mul(size_of::<f64>()))
@@ -378,12 +556,13 @@ pub(crate) struct InternalBodyBuilder {
 }
 
 impl InternalBodyBuilder {
-    pub(crate) fn new(dimension: usize, initial_items: usize) -> Self {
+    pub(crate) fn new(dimension: usize, level: u32, initial_items: usize) -> Self {
+        let format = CentroidFormat::for_child_level(dimension, level);
         Self {
             dimension,
             buffers: SoaBuffers {
                 keys: Vec::with_capacity(initial_items),
-                codes: Vec::with_capacity(initial_items.saturating_mul(dimension)),
+                codes: SoaCodes::with_capacity(format, initial_items, dimension),
                 scales: Vec::with_capacity(initial_items),
                 code_norms: Vec::with_capacity(initial_items),
                 dispersions: Vec::new(),
@@ -402,7 +581,7 @@ impl InternalBodyBuilder {
         let buffers = &self.buffers;
         Footprint::fixed(size_of::<InternalBody>())
             + Footprint::of(&buffers.keys)
-            + Footprint::of(&buffers.codes)
+            + buffers.codes.footprint()
             + Footprint::of(&buffers.scales)
             + Footprint::of(&buffers.code_norms)
             + Footprint::of(&buffers.dispersions)
@@ -426,11 +605,9 @@ impl InternalBodyBuilder {
             .len()
             .min(expected_count.saturating_sub(buffers.keys.len()));
         grow_within(&mut buffers.keys, rows, expected_count)?;
-        grow_within(
-            &mut buffers.codes,
-            rows.saturating_mul(self.dimension),
-            expected_count.saturating_mul(self.dimension),
-        )?;
+        buffers
+            .codes
+            .grow_within(rows, expected_count, self.dimension)?;
         grow_within(&mut buffers.scales, rows, expected_count)?;
         grow_within(&mut buffers.code_norms, rows, expected_count)?;
         if !buffers.dispersions.is_empty() {
@@ -445,7 +622,7 @@ impl InternalBodyBuilder {
                 return Err(Error::new(ErrorKind::Corruption));
             }
             let (scale, code_norm, dispersion) =
-                codec.decode_child_entry_into(&raw_value, &mut buffers.codes)?;
+                buffers.codes.decode_child_entry(codec, &raw_value)?;
             self.digest_sum += child_entry_digest_from_raw(child, &raw_value);
             push_lazy_dispersion(&mut buffers.dispersions, buffers.keys.len(), dispersion);
             buffers.keys.push(child);
@@ -592,7 +769,13 @@ impl CachedBody {
             return Err(Error::new(ErrorKind::Corruption));
         }
         match &self.entries {
-            BodyEntries::Internal { body, .. } if body.dimension() == dimension => Ok(body),
+            BodyEntries::Internal { body, .. }
+                if body.dimension() == dimension
+                    && body.format()
+                        == CentroidFormat::for_child_level(dimension, header.level()) =>
+            {
+                Ok(body)
+            }
             BodyEntries::Internal { .. } | BodyEntries::Leaf { .. } => {
                 Err(Error::new(ErrorKind::Corruption))
             }

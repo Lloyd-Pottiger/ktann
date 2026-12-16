@@ -8,7 +8,7 @@ use bytes::Bytes;
 
 use crate::api::{Error, ErrorKind, PartitionKey, Result, TreeId};
 use crate::search::footprint::Footprint;
-use crate::search::rabitq::CodeRef;
+use crate::search::rabitq::{CentroidFormat, CodeRef};
 use crate::storage::backend::ScanLimits;
 use crate::storage::digest::MultisetDigest;
 use crate::storage::keys::{self, LogicalKey, MAX_RECORD_ID_BYTES};
@@ -190,7 +190,8 @@ impl BodyScan {
 /// from its child count (exact but for worst-case dispersion storage). A
 /// corrupt huge count only makes its leg load alone.
 fn internal_body_bytes(header: &PartitionHeader, dimension: usize) -> usize {
-    InternalBody::checked_bytes(header.entry_count() as usize, dimension).unwrap_or(usize::MAX)
+    InternalBody::checked_bytes(header.entry_count() as usize, dimension, header.level())
+        .unwrap_or(usize::MAX)
 }
 
 /// Validates one raw Leaf Entry key of a leaf-body range starting at the
@@ -264,7 +265,11 @@ impl BodyDecoder {
         let body = if scan.key.kind() == BodyKind::Leaf {
             DecoderBody::Leaf(LeafBodyBuilder::new(manifest))
         } else {
-            DecoderBody::Internal(InternalBodyBuilder::new(manifest.config().dimension(), 0))
+            DecoderBody::Internal(InternalBodyBuilder::new(
+                manifest.config().dimension(),
+                scan.header.level(),
+                0,
+            ))
         };
         let mut decoder = Self {
             key: scan.key,
@@ -910,6 +915,7 @@ type FoldedAdded = BTreeMap<PartitionKey, Option<PartitionCentroid>>;
 struct ChildDeltaFold {
     next_epoch: u64,
     end_epoch: u64,
+    expected_format: CentroidFormat,
     added: FoldedAdded,
     removed: BTreeSet<PartitionKey>,
     cancelled: BTreeSet<PartitionKey>,
@@ -925,15 +931,18 @@ impl ChildDeltaFold {
         from_epoch: u64,
         end_epoch: u64,
         dimension: usize,
+        level: u32,
         max_inline_bytes: usize,
     ) -> Self {
+        let expected_format = CentroidFormat::for_child_level(dimension, level);
         Self {
             next_epoch: from_epoch,
             end_epoch,
+            expected_format,
             added: BTreeMap::new(),
             removed: BTreeSet::new(),
             cancelled: BTreeSet::new(),
-            per_centroid_bytes: dimension.saturating_add(16),
+            per_centroid_bytes: expected_format.code_bytes(dimension).saturating_add(16),
             inline_bytes: 0,
             max_inline_bytes,
         }
@@ -956,7 +965,8 @@ impl ChildDeltaFold {
         match added_centroids {
             Some(centroids) => {
                 for (child, centroid) in added.into_iter().zip(centroids) {
-                    if self.removed.contains(&child)
+                    if centroid.format() != self.expected_format
+                        || self.removed.contains(&child)
                         || self.cancelled.contains(&child)
                         || self.added.contains_key(&child)
                     {
@@ -1089,7 +1099,13 @@ async fn fetch_child_deltas_batch<R: LogicalReader>(
             )?,
             prefix: keys::child_delta_prefix(index, item.tree_id, item.partition),
             cursor: None,
-            fold: ChildDeltaFold::new(from_epoch, snap_epoch, dim, max_inline_bytes),
+            fold: ChildDeltaFold::new(
+                from_epoch,
+                snap_epoch,
+                dim,
+                item.header.level(),
+                max_inline_bytes,
+            ),
         });
     }
 
@@ -1164,7 +1180,8 @@ async fn fetch_child_deltas_batch<R: LogicalReader>(
             let entry =
                 expect_child_entry(value)?.ok_or_else(|| Error::new(ErrorKind::Corruption))?;
             let model = entry.into_model();
-            if model.dimension() != dim {
+            let expected_format = CentroidFormat::for_child_level(dim, items[*idx].header.level());
+            if model.dimension() != dim || model.format() != expected_format {
                 return Err(Error::new(ErrorKind::Corruption));
             }
             net_added_maps[*idx].insert(*child, Some(model));
@@ -1172,14 +1189,15 @@ async fn fetch_child_deltas_batch<R: LogicalReader>(
     }
 
     let mut replayed = Vec::with_capacity(net_added_maps.len());
-    for (added_map, net_removed) in net_added_maps.into_iter().zip(net_removed) {
-        let mut builder = AddedChildren::new(added_map.len(), dim)?;
+    for ((item, added_map), net_removed) in items.iter().zip(net_added_maps).zip(net_removed) {
+        let expected_format = CentroidFormat::for_child_level(dim, item.header.level());
+        let mut builder = AddedChildren::new(added_map.len(), dim, expected_format)?;
         for (child, model) in added_map {
             let model = model.ok_or_else(|| Error::new(ErrorKind::Corruption))?;
-            if model.dimension() != dim {
+            if model.dimension() != dim || model.format() != expected_format {
                 return Err(Error::new(ErrorKind::Corruption));
             }
-            builder.push(child, model.code().code_ref(), model.dispersion());
+            builder.push(child, model.code().code_ref(), model.dispersion())?;
         }
         replayed.push(ReplayedDelta {
             net_removed,
@@ -1196,16 +1214,17 @@ struct AddedChildren {
 }
 
 impl AddedChildren {
-    fn new(count: usize, dimension: usize) -> Result<Self> {
+    fn new(count: usize, dimension: usize, format: CentroidFormat) -> Result<Self> {
         Ok(Self {
-            buffers: SoaBuffers::try_with_capacity(count, dimension)?,
+            buffers: SoaBuffers::try_with_capacity(count, dimension, format)?,
             digest: MultisetDigest::ZERO,
         })
     }
 
-    fn push(&mut self, child: PartitionKey, code: CodeRef<'_>, dispersion: f64) {
-        self.buffers.push(child, code, dispersion);
+    fn push(&mut self, child: PartitionKey, code: CodeRef<'_>, dispersion: f64) -> Result<()> {
+        self.buffers.push(child, code, dispersion)?;
         self.digest += child_code_digest(child, code, dispersion);
+        Ok(())
     }
 
     fn finish(self, dimension: usize) -> InternalBody {

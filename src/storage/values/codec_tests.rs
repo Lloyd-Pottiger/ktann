@@ -1379,7 +1379,7 @@ fn child_delta_key_only_and_inline_goldens_roundtrip_and_reject_malformed() {
         .expect("encode inline delta");
     assert_eq!(
         Some(encoded_inline.len()),
-        ChildDelta::inline_encoded_len(2, 1, 2)
+        ChildDelta::inline_encoded_len(2, 1, 2, crate::search::rabitq::CentroidFormat::I8)
     );
     assert_eq!(encoded_inline[0], 0x15);
     assert_eq!(encoded_inline[1], 0x01);
@@ -1439,10 +1439,13 @@ fn child_delta_key_only_and_inline_goldens_roundtrip_and_reject_malformed() {
         ErrorKind::InvalidArgument
     );
 
-    // Malformed wire inputs fail closed as Corruption.
-    let mut bad_mode = encoded_key_only.clone();
-    bad_mode[1] = 0x02;
-    assert_corrupt(decode(codec, &key, &bad_mode));
+    // Malformed wire inputs fail closed as Corruption (both U4 mode at D <= 256
+    // and unknown modes).
+    for mode in [0x02, 0x03] {
+        let mut bad_mode = encoded_key_only.clone();
+        bad_mode[1] = mode;
+        assert_corrupt(decode(codec, &key, &bad_mode));
+    }
 
     // Noncanonical mode 0x01 with added_len == 0 fails closed.
     let empty_inline_wire: [u8; 18] = [0x15, 0x01, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 2];
@@ -1500,13 +1503,15 @@ fn child_delta_inline_cap_boundary_falls_back_to_key_only() {
     assert_eq!(split_delta.added(), &[pk(10), pk(11)]);
 
     // Find the exact count where inline bytes cross CHILD_DELTA_INLINE_MAX_BYTES.
-    let entry_len = ChildDelta::inline_encoded_len(1, 0, dim).expect("1-entry len")
+    let fmt = crate::search::rabitq::CentroidFormat::I8;
+    let entry_len = ChildDelta::inline_encoded_len(1, 0, dim, fmt).expect("1-entry len")
         - EMPTY_CHILD_DELTA_ENCODED_LEN;
     let max_children_inline =
         (CHILD_DELTA_INLINE_MAX_BYTES - EMPTY_CHILD_DELTA_ENCODED_LEN) / entry_len;
-    let exact_len = ChildDelta::inline_encoded_len(max_children_inline, 0, dim).expect("len");
+    let exact_len = ChildDelta::inline_encoded_len(max_children_inline, 0, dim, fmt).expect("len");
     assert!(exact_len <= CHILD_DELTA_INLINE_MAX_BYTES);
-    let over_len = ChildDelta::inline_encoded_len(max_children_inline + 1, 0, dim).expect("len");
+    let over_len =
+        ChildDelta::inline_encoded_len(max_children_inline + 1, 0, dim, fmt).expect("len");
     assert!(over_len > CHILD_DELTA_INLINE_MAX_BYTES);
 
     // Exact boundary (cap == exact_len) inlines; cap == exact_len - 1 falls back to key-only.
@@ -1617,4 +1622,111 @@ fn child_delta_new_inline_guards_untrusted_size_hint_and_unbounded_iterators() {
     .expect("short iterator with bogus size_hint must succeed");
     assert!(delta.is_inline());
     assert_eq!(delta.added(), &[pk(1)]);
+}
+
+#[test]
+fn child_entry_and_child_delta_u4_roundtrip_and_fail_closed() {
+    use crate::search::rabitq::CentroidFormat;
+    use crate::storage::test_support::test_manifest;
+
+    for dim in [257_usize, 768] {
+        let manifest = test_manifest(1, IndexConfig::new(dim, Metric::Cosine).unwrap(), [1; 32]);
+        let codec = ValueCodec::for_index(&manifest);
+        let vec_a: Vec<f32> = (0..dim).map(|i| ((i % 29) as f32 - 14.0) / 20.0).collect();
+        let vec_b: Vec<f32> = (0..dim).map(|i| ((i % 19) as f32 - 9.0) / 15.0).collect();
+
+        let u4_a = PartitionCentroid::with_dispersion_for_level(&vec_a, 0.25, 2).expect("u4 a");
+        let u4_b = PartitionCentroid::with_dispersion_for_level(&vec_b, 0.0, 2).expect("u4 b");
+        let i8_a = PartitionCentroid::with_dispersion_for_level(&vec_a, 0.0, 3).expect("i8 a");
+        assert_eq!(u4_a.format(), CentroidFormat::U4);
+        assert_eq!(i8_a.format(), CentroidFormat::I8);
+
+        // ChildEntry roundtrips unambiguously by length for both U4 and I8.
+        let child_key = LogicalKey::ChildEntry {
+            index: id(1),
+            tree_id: TreeId::INITIAL,
+            partition: pk(1),
+            child: pk(2),
+        };
+        let raw_u4 = codec
+            .encode(&PersistentValue::ChildEntry(ChildEntry::from_centroid(
+                u4_a.clone(),
+            )))
+            .expect("encode u4 child");
+        let raw_i8 = codec
+            .encode(&PersistentValue::ChildEntry(ChildEntry::from_centroid(
+                i8_a.clone(),
+            )))
+            .expect("encode i8 child");
+        assert_eq!(raw_u4.len(), 1 + 8 + dim.div_ceil(2) + 8);
+        assert_eq!(raw_i8.len(), 1 + 8 + dim + 8);
+        assert_eq!(
+            decode(codec, &child_key, &raw_u4).expect("decode u4 child"),
+            PersistentValue::ChildEntry(ChildEntry::from_centroid(u4_a.clone()))
+        );
+        assert_eq!(
+            decode(codec, &child_key, &raw_i8).expect("decode i8 child"),
+            PersistentValue::ChildEntry(ChildEntry::from_centroid(i8_a.clone()))
+        );
+
+        // ChildDelta inline mode 0x02 roundtrips U4 and rejects mixed I8/U4 formats.
+        let delta_key = LogicalKey::ChildDelta {
+            index: id(1),
+            tree_id: TreeId::INITIAL,
+            partition: pk(1),
+            epoch: 2,
+        };
+        let u4_delta = ChildDelta::new_inline(
+            vec![(pk(10), u4_a.clone()), (pk(11), u4_b.clone())],
+            vec![pk(2)],
+        )
+        .expect("u4 delta");
+        assert_eq!(u4_delta.added_format(), Some(CentroidFormat::U4));
+        let encoded = codec
+            .encode(&PersistentValue::ChildDelta(u4_delta.clone()))
+            .expect("encode u4 delta");
+        assert_eq!(encoded[0], 0x15);
+        assert_eq!(encoded[1], 0x02);
+        assert_eq!(
+            Some(encoded.len()),
+            ChildDelta::inline_encoded_len(2, 1, dim, CentroidFormat::U4)
+        );
+        assert_eq!(
+            decode(codec, &delta_key, &encoded).expect("decode u4 delta"),
+            PersistentValue::ChildDelta(u4_delta.clone())
+        );
+        assert_eq!(
+            ChildDelta::decode_raw(&encoded, &manifest).expect("decode_raw u4 delta"),
+            u4_delta
+        );
+
+        // Mixed I8 + U4 in one ChildDelta fails closed as InvalidArgument.
+        assert_eq!(
+            ChildDelta::new_inline(vec![(pk(10), u4_a.clone()), (pk(11), i8_a)], Vec::new())
+                .expect_err("mixed format rejected")
+                .kind(),
+            ErrorKind::InvalidArgument
+        );
+    }
+
+    // At D = 256 (threshold boundary), U4 ChildDelta mode 0x02 fails closed as Corruption.
+    let manifest_256 = test_manifest(1, IndexConfig::new(256, Metric::L2).unwrap(), [1; 32]);
+    let codec_256 = ValueCodec::for_index(&manifest_256);
+    let delta_key_256 = LogicalKey::ChildDelta {
+        index: id(1),
+        tree_id: TreeId::INITIAL,
+        partition: pk(1),
+        epoch: 2,
+    };
+    let wire_u4_256: [u8; 18] = [0x15, 0x02, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 2];
+    assert_corrupt(decode(codec_256, &delta_key_256, &wire_u4_256));
+
+    // At 768D, U4 inline ChildDelta fits roughly 2x more children under CHILD_DELTA_INLINE_MAX_BYTES.
+    let i8_entry = ChildDelta::inline_encoded_len(1, 0, 768, CentroidFormat::I8).unwrap()
+        - EMPTY_CHILD_DELTA_ENCODED_LEN;
+    let u4_entry = ChildDelta::inline_encoded_len(1, 0, 768, CentroidFormat::U4).unwrap()
+        - EMPTY_CHILD_DELTA_ENCODED_LEN;
+    assert_eq!(i8_entry, 8 + 8 + 768 + 8);
+    assert_eq!(u4_entry, 8 + 8 + 384 + 8);
+    assert!(u4_entry * 2 < i8_entry + 64);
 }

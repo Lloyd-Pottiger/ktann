@@ -431,7 +431,7 @@ async fn discovery_visits_every_edge_once_across_uneven_pages_and_waves() {
     }
     let mut read = ReadLogicalTxn::for_index(MockReadTxn::new(items), &manifest);
     let mut found = Vec::new();
-    super::scan_child_keys_raw(&mut read, &manifest, tree_id, &bodies, &mut found)
+    super::scan_child_keys_raw(&mut read, &manifest, tree_id, 2, &bodies, &mut found)
         .await
         .expect("raw child key discovery");
     for child in found {
@@ -850,7 +850,7 @@ fn persisted_header(
 #[tokio::test]
 async fn split_exposure_refreshes_a_stale_source_hint() {
     use crate::storage::topology::{ExposeOutcome, ReservedSplitKeys, SplitStart, split_or_expose};
-    use crate::storage::values::PartitionCentroid;
+    use crate::storage::values::{LeafCenterValue, PartitionCentroid};
 
     let (manifest, _, tree_id, mut rows) = fixture();
     let index = manifest.logical_index_id();
@@ -886,6 +886,8 @@ async fn split_exposure_refreshes_a_stale_source_hint() {
     let mut write = proof_write(&manifest, raw(&manifest, &with_source(over_max)));
     let left = PartitionCentroid::new(&[0.0, 0.0]).unwrap();
     let right = PartitionCentroid::new(&[1.0, 0.0]).unwrap();
+    let left_lc = LeafCenterValue::quantize(&[0.0, 0.0]).unwrap();
+    let right_lc = LeafCenterValue::quantize(&[1.0, 0.0]).unwrap();
     let exposed = split_or_expose(
         &mut write,
         tree_id,
@@ -893,6 +895,7 @@ async fn split_exposure_refreshes_a_stale_source_hint() {
         ReservedSplitKeys::non_root(pk(40), pk(41)),
         [&left, &right],
         None,
+        Some([&left_lc, &right_lc]),
         None,
         &[],
     )

@@ -6,7 +6,7 @@ engine-sized exact-rerank candidate pool (`SearchBudgetUsage::exact_rerank_candi
 is observational), and uncapped per-admitted-leaf entry counts. Unfiltered
 searches use level-scaled top-B beams, while searches with a residual leaf
 predicate use `EffectiveLeaves` targeting, scoring internal partitions directly
-over quantized `i8` child centroids. Both beams span every enumerated Tree Key
+over quantized `i8`/`u4` child centroids. Both beams span every enumerated Tree Key
 as one forest, so leaf work is independent of how many Tree Keys a filter
 selects.
 

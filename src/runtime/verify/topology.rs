@@ -39,7 +39,7 @@
 use bytes::Bytes;
 
 use crate::api::{PartitionKey, TreeId, VerifyIssueKind};
-use crate::search::rabitq::LeafCenter;
+use crate::search::rabitq::{CentroidFormat, LeafCenter};
 use crate::storage::digest::{Domain, MultisetDigest};
 use crate::storage::keys::{TreeKey, tree_key_hash};
 use crate::storage::values::{
@@ -154,6 +154,7 @@ impl PartitionFacts {
         cx: &mut Context<'_>,
         tree_key_hash: [u8; 32],
         child: PartitionKey,
+        format: CentroidFormat,
         raw_value: &[u8],
     ) -> Option<u32> {
         self.child_entries = self.child_entries.saturating_add(1);
@@ -170,10 +171,27 @@ impl PartitionFacts {
         }
         // `Header` (`0x00`) sorts before `ChildEntry` (`0x05`), so `None` here
         // means the Header is absent (reported when this partition closes).
-        self.header.map(|header| header.level() - 1)
+        let header = self.header?;
+        if format
+            != CentroidFormat::for_child_level(cx.manifest.config().dimension(), header.level())
+        {
+            cx.issue_with_hash(
+                VerifyIssueKind::InvalidEncoding,
+                tree_key_hash,
+                Some(self.partition),
+                None,
+            );
+        }
+        Some(header.level() - 1)
     }
 
-    pub(super) fn absorb_child_delta(&mut self, epoch: u64) {
+    pub(super) fn absorb_child_delta(
+        &mut self,
+        cx: &mut Context<'_>,
+        tree_key_hash: [u8; 32],
+        epoch: u64,
+        added_format: Option<CentroidFormat>,
+    ) {
         if let Some(prev) = self.child_delta_last
             && prev.checked_add(1) != Some(epoch)
         {
@@ -184,6 +202,19 @@ impl PartitionFacts {
         }
         self.child_delta_last = Some(epoch);
         self.child_delta_count = self.child_delta_count.saturating_add(1);
+        if let Some(format) = added_format
+            && let Some(header) = self.header
+            && header.level() > 1
+            && format
+                != CentroidFormat::for_child_level(cx.manifest.config().dimension(), header.level())
+        {
+            cx.issue_with_hash(
+                VerifyIssueKind::InvalidEncoding,
+                tree_key_hash,
+                Some(self.partition),
+                None,
+            );
+        }
     }
 
     /// Validates partition-local invariants (authoritative Header, Leaf Counter
@@ -647,13 +678,15 @@ impl TopologyLedger {
     }
 
     /// Notes one decoded Child Entry: validates its partition-local digest and
-    /// folds its incoming edge into the streaming edge conservation sum.
+    /// level-specific centroid format, and folds its incoming edge into the
+    /// streaming edge conservation sum.
     pub(super) fn absorb_child_entry(
         &mut self,
         cx: &mut Context<'_>,
         tree_id: TreeId,
         partition: PartitionKey,
         child: PartitionKey,
+        format: CentroidFormat,
         raw_value: &[u8],
     ) {
         self.open_partition(cx, tree_id, partition);
@@ -665,27 +698,30 @@ impl TopologyLedger {
         let Some(facts) = self.current.as_mut() else {
             return;
         };
-        if let Some(child_level) = facts.absorb_child_entry(cx, hash, child, raw_value) {
+        if let Some(child_level) = facts.absorb_child_entry(cx, hash, child, format, raw_value) {
             self.conservation.incoming_edge_count =
                 self.conservation.incoming_edge_count.saturating_add(1);
             self.conservation.incoming_edge_sum += edge_hash(tree_id, child, child_level);
         }
     }
 
-    /// Notes one decoded `ChildDelta` epoch under `partition`.
+    /// Notes one decoded `ChildDelta` epoch and optional inline centroid format
+    /// under `partition`.
     pub(super) fn absorb_child_delta(
         &mut self,
         cx: &mut Context<'_>,
         tree_id: TreeId,
         partition: PartitionKey,
         epoch: u64,
+        added_format: Option<CentroidFormat>,
     ) {
         self.open_partition(cx, tree_id, partition);
         if cx.truncated() {
             return;
         }
+        let hash = self.tree_key_hash_for(tree_id);
         if let Some(facts) = self.current.as_mut() {
-            facts.absorb_child_delta(epoch);
+            facts.absorb_child_delta(cx, hash, epoch, added_format);
         }
     }
 

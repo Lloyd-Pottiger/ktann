@@ -5,7 +5,7 @@ use std::fmt;
 use bytes::Bytes;
 
 use crate::api::{Error, Result, Value};
-use crate::search::rabitq::{self, LeafCenter, ValidatedRaBitQ};
+use crate::search::rabitq::{self, CentroidFormat, LeafCenter, ValidatedRaBitQ};
 
 use super::authority::{PartitionCentroid, decode_partition_centroid, encode_partition_centroid};
 use super::corrupt;
@@ -60,11 +60,16 @@ impl ChildEntry {
     }
 
     /// Returns the unframed `PartitionCentroid` payload slice inside a
-    /// `ValueCodec`-encoded `ChildEntry`, checking tag and exact payload byte
-    /// length (`1 + (8 + dimension) + 8`) fail-closed as `Corruption`.
-    pub(crate) fn encoded_centroid_slice(encoded: &[u8], dimension: usize) -> Result<&[u8]> {
-        // Layout: `[tag: 1B][centroid code: 8 + dimension][dispersion: u64]`.
-        let expected_centroid_len = rabitq::center_encoded_len(dimension)
+    /// `ValueCodec`-encoded `ChildEntry`, enforcing the exact format required
+    /// for a parent internal partition at `parent_level` fail-closed as
+    /// `Corruption`.
+    pub(crate) fn encoded_centroid_slice_for_level(
+        encoded: &[u8],
+        dimension: usize,
+        parent_level: u32,
+    ) -> Result<&[u8]> {
+        let format = CentroidFormat::for_child_level(dimension, parent_level);
+        let expected_centroid_len = rabitq::centroid_encoded_len(dimension, format)
             .ok()
             .and_then(|n| n.checked_add(8))
             .ok_or_else(corrupt)?;
@@ -209,6 +214,11 @@ impl LeafCenterValue {
     #[cfg(any(test, feature = "test-support"))]
     pub fn quantize(vector: &[f32]) -> Result<Self> {
         LeafCenter::quantize(vector).map(Self::new)
+    }
+
+    /// Borrows the underlying immutable `i8` leaf encoding center.
+    pub(crate) const fn center(&self) -> &LeafCenter {
+        &self.center
     }
 
     /// Consumes the value and returns the decoded center.
@@ -385,21 +395,21 @@ mod tests {
             .encode(&PersistentValue::ChildEntry(ChildEntry::from_centroid(c)))
             .unwrap();
         assert_eq!(
-            ChildEntry::encoded_centroid_slice(&enc_child, 4).unwrap(),
+            ChildEntry::encoded_centroid_slice_for_level(&enc_child, 4, 2).unwrap(),
             &enc_child[1..]
         );
         // Wrong tag byte fails closed as Corruption.
         let mut wrong_tag = enc_child.clone();
         wrong_tag[0] = 0x08;
         assert_eq!(
-            ChildEntry::encoded_centroid_slice(&wrong_tag, 4)
+            ChildEntry::encoded_centroid_slice_for_level(&wrong_tag, 4, 2)
                 .unwrap_err()
                 .kind(),
             ErrorKind::Corruption
         );
         // Truncated or trailing-byte ChildEntry payloads must fail closed.
         assert_eq!(
-            ChildEntry::encoded_centroid_slice(&enc_child[..enc_child.len() - 1], 4)
+            ChildEntry::encoded_centroid_slice_for_level(&enc_child[..enc_child.len() - 1], 4, 2)
                 .unwrap_err()
                 .kind(),
             ErrorKind::Corruption
@@ -407,7 +417,49 @@ mod tests {
         let mut with_trailing = enc_child.clone();
         with_trailing.push(0);
         assert_eq!(
-            ChildEntry::encoded_centroid_slice(&with_trailing, 4)
+            ChildEntry::encoded_centroid_slice_for_level(&with_trailing, 4, 2)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Corruption
+        );
+
+        // At D > 256, level-2 expects U4 and level-3 expects I8; cross-level bytes fail closed.
+        let manifest_hi = IndexManifest::new(
+            IndexLifecycle::Active,
+            LogicalIndexId::new(2).unwrap(),
+            IndexConfig::new(257, Metric::L2).unwrap(),
+            [4; 32],
+        )
+        .unwrap();
+        let codec_hi = ValueCodec::for_index(&manifest_hi);
+        let c_l2 = PartitionCentroid::new_for_level(&vec![0.5_f32; 257], 2).unwrap();
+        let c_l3 = PartitionCentroid::new_for_level(&vec![0.5_f32; 257], 3).unwrap();
+        let enc_l2 = codec_hi
+            .encode(&PersistentValue::ChildEntry(ChildEntry::from_centroid(
+                c_l2,
+            )))
+            .unwrap();
+        let enc_l3 = codec_hi
+            .encode(&PersistentValue::ChildEntry(ChildEntry::from_centroid(
+                c_l3,
+            )))
+            .unwrap();
+        assert_eq!(
+            ChildEntry::encoded_centroid_slice_for_level(&enc_l2, 257, 2).unwrap(),
+            &enc_l2[1..]
+        );
+        assert_eq!(
+            ChildEntry::encoded_centroid_slice_for_level(&enc_l3, 257, 3).unwrap(),
+            &enc_l3[1..]
+        );
+        assert_eq!(
+            ChildEntry::encoded_centroid_slice_for_level(&enc_l2, 257, 3)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Corruption
+        );
+        assert_eq!(
+            ChildEntry::encoded_centroid_slice_for_level(&enc_l3, 257, 2)
                 .unwrap_err()
                 .kind(),
             ErrorKind::Corruption

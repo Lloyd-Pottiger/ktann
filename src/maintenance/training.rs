@@ -56,7 +56,9 @@ use crate::search::numeric::{
 };
 use crate::search::rabitq::CentroidQuery;
 use crate::storage::backend::{ReadOps, ScanLimits};
-use crate::storage::values::{IndexManifest, PartitionCentroid, PartitionHeader, ValueCodec};
+use crate::storage::values::{
+    IndexManifest, LeafCenterValue, PartitionCentroid, PartitionHeader, ValueCodec,
+};
 use crate::storage::{LogicalRange, ReadLogicalTxn};
 
 use super::drain;
@@ -102,12 +104,15 @@ const RECORD_LOAD_BATCH: usize = 128;
 /// entries; the right centroid leads the remainder. Cosine centroids are
 /// normalized after training because the arithmetic mean of unit vectors is
 /// not generally unit-norm. The split state machine persists them on the
-/// exposed targets in creation order.
+/// exposed targets in creation order. For level-1 leaf splits, `leaf_centers`
+/// carries the targets' immutable `i8` leaf encoding centers quantized
+/// directly from the trained `f32` centroids.
 #[derive(Clone, PartialEq)]
 pub struct SplitCentroids {
     left: PartitionCentroid,
     right: PartitionCentroid,
     source: PartitionCentroid,
+    leaf_centers: Option<[LeafCenterValue; 2]>,
 }
 
 impl SplitCentroids {
@@ -128,6 +133,15 @@ impl SplitCentroids {
     #[must_use]
     pub const fn source(&self) -> &PartitionCentroid {
         &self.source
+    }
+
+    /// Returns the two targets' immutable `i8` leaf encoding centers for a
+    /// level-1 leaf split (`None` for internal splits).
+    #[must_use]
+    pub fn leaf_centers(&self) -> Option<[&LeafCenterValue; 2]> {
+        self.leaf_centers
+            .as_ref()
+            .map(|[left, right]| [left, right])
     }
 }
 
@@ -312,13 +326,16 @@ fn train_and_partition_leaf(
         train_flat_sorted_prepared(kernel, 1, flat, cancel)?
     };
     check_cancel(cancel)?;
-    let centroids = trained.quantize()?;
+    let centroids = trained.quantize(1)?;
     let total = u32::try_from(flat.len() / kernel.dimension())
         .map_err(|_| Error::new(ErrorKind::Corruption))?;
     let mut balance = super::split::SplitBalance::new(total, 0, 0, min_leaf);
+    let [left_center, right_center] = centroids
+        .leaf_centers()
+        .ok_or_else(|| Error::new(ErrorKind::Corruption))?;
     let (left, right) = (
-        centroids.left.code().code_ref(),
-        centroids.right.code().code_ref(),
+        left_center.center().code_ref(),
+        right_center.center().code_ref(),
     );
     let assign_left = flat
         .chunks_exact(kernel.dimension())
@@ -375,7 +392,7 @@ async fn train_vectors(
     } else {
         train_flat_sorted(&kernel, level, vectors, cancel)?
     };
-    trained.quantize()
+    trained.quantize(level)
 }
 
 #[inline]
@@ -533,12 +550,25 @@ struct TrainedSplit {
 
 impl TrainedSplit {
     /// Quantizes both trained target centroids and the source mean centroid
-    /// into their persisted routing models.
-    fn quantize(&self) -> Result<SplitCentroids> {
+    /// into their persisted routing models for a split at `source_level`, plus
+    /// exact `i8` leaf encoding centers when `source_level == 1`.
+    fn quantize(&self, source_level: u32) -> Result<SplitCentroids> {
+        let parent_level = source_level
+            .checked_add(1)
+            .ok_or_else(|| Error::new(ErrorKind::Corruption))?;
+        let leaf_centers = if source_level == 1 {
+            Some([
+                LeafCenterValue::new(self.left.quantize_leaf_center()?),
+                LeafCenterValue::new(self.right.quantize_leaf_center()?),
+            ])
+        } else {
+            None
+        };
         Ok(SplitCentroids {
-            left: self.left.quantize()?,
-            right: self.right.quantize()?,
-            source: self.source.quantize()?,
+            left: self.left.quantize_for_parent_level(parent_level)?,
+            right: self.right.quantize_for_parent_level(parent_level)?,
+            source: self.source.quantize_for_parent_level(parent_level)?,
+            leaf_centers,
         })
     }
 }
@@ -1350,7 +1380,7 @@ mod tests {
         let actual = train_internal_split_centroids(read, tree, pk(1), header, Some(&cache), None)
             .await
             .expect("offloaded training succeeds");
-        assert!(actual == expected.quantize().expect("quantize reference"));
+        assert!(actual == expected.quantize(2).expect("quantize reference"));
         // Pre-cancelled token exits immediately with Cancelled.
         let cancel = CancellationToken::new();
         cancel.cancel();
@@ -1541,7 +1571,7 @@ mod tests {
         .expect("reference routing vectors");
         let expected = train_flat_sorted(kernel, 1, TrainingVectors::Owned(flat), None)
             .expect("reference training")
-            .quantize()
+            .quantize(1)
             .expect("quantize");
         assert!(first.centroids == expected);
 

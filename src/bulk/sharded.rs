@@ -1716,12 +1716,13 @@ pub(crate) fn stream_leaf_slice(
     }
     for (leaf, &assign) in leaves.iter().zip(assignments) {
         check()?;
-        let routing = leaf.centroid.quantize()?;
+        let center = leaf.centroid.quantize_leaf_center()?;
+        let routing = leaf.centroid.quantize_for_parent_level(2)?;
         let entries = leaf.members.iter().map(|&row_idx| {
             let row = &rows.rows[row_idx];
             (&row.id, rows.vector(row_idx), &row.fields)
         });
-        emitter.push_leaf(assign, &routing, entries, check, flush)?;
+        emitter.push_leaf(assign, &center, &routing, entries, check, flush)?;
     }
     Ok(())
 }
@@ -2020,11 +2021,17 @@ pub(crate) fn encode_upper_tree_nodes(
             for node in chunk {
                 check()?;
                 let pk = node.partition;
-                let centroid = node.centroid.quantize()?;
+                let parent_level = node.level.checked_add(1).ok_or_else(corrupt)?;
+                let centroid = node.centroid.quantize_for_parent_level(parent_level)?;
                 let children = node
                     .children
                     .iter()
-                    .map(|(child_pk, child_centroid)| Ok((*child_pk, child_centroid.quantize()?)))
+                    .map(|(child_pk, child_centroid)| {
+                        Ok((
+                            *child_pk,
+                            child_centroid.quantize_for_parent_level(node.level)?,
+                        ))
+                    })
                     .collect::<Result<Vec<_>>>()?;
                 let enc = encode_internal_partition(
                     manifest,

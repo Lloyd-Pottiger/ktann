@@ -4,7 +4,7 @@
 use bytes::Bytes;
 
 use crate::api::{Error, ErrorKind, PartitionKey, Result, TreeId};
-use crate::search::rabitq::LeafCenter;
+use crate::search::rabitq::{CentroidFormat, LeafCenter};
 use crate::storage::backend::{ScanLimits, WriteTxn};
 use crate::storage::digest::MultisetDigest;
 use crate::storage::keys::{LogicalKey, TreeKey};
@@ -210,7 +210,7 @@ pub struct AtomicLeafSplitPlan<'a> {
 /// nearest parents from its cached descent, otherwise an empty slice.
 #[expect(
     clippy::too_many_arguments,
-    reason = "one split start: source identity, reserved keys, trained models, optional atomic plan, and advisory parent candidates"
+    reason = "one split start: source identity, reserved keys, trained models, optional leaf centers and atomic plan, and advisory parent candidates"
 )]
 pub async fn split_or_expose<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
@@ -219,6 +219,7 @@ pub async fn split_or_expose<T: WriteTxn>(
     reserved: ReservedSplitKeys,
     centroids: [&PartitionCentroid; 2],
     source_centroid: Option<&PartitionCentroid>,
+    leaf_centers: Option<[&LeafCenterValue; 2]>,
     atomic_plan: Option<&AtomicLeafSplitPlan<'_>>,
     parent_candidates: &[PartitionKey],
 ) -> Result<SplitStart> {
@@ -229,6 +230,7 @@ pub async fn split_or_expose<T: WriteTxn>(
         reserved,
         centroids,
         source_centroid,
+        leaf_centers,
         parent_candidates,
     )
     .await?
@@ -286,6 +288,10 @@ impl SplitParent {
 /// `TreeManifest` for a root source) against its `reserved` keys, writing nothing.
 ///
 /// Returns `Err(outcome)` when the source cannot start a split now.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "revalidates and locks split source, parent, centroids, and leaf centers"
+)]
 async fn lock_split_source<'c, T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
     tree_id: TreeId,
@@ -293,6 +299,7 @@ async fn lock_split_source<'c, T: WriteTxn>(
     reserved: ReservedSplitKeys,
     centroids: [&'c PartitionCentroid; 2],
     source_centroid: Option<&'c PartitionCentroid>,
+    leaf_centers: Option<[&'c LeafCenterValue; 2]>,
     parent_candidates: &[PartitionKey],
 ) -> Result<std::result::Result<SplitTargets<'c>, ExposeOutcome>> {
     let ReservedSplitKeys {
@@ -356,6 +363,27 @@ async fn lock_split_source<'c, T: WriteTxn>(
         return Ok(Err(ExposeOutcome::NotEligible));
     }
 
+    let dim = manifest.config().dimension();
+    let parent_level = source_header.level().checked_add(1).ok_or_else(corrupt)?;
+    let expected_format = CentroidFormat::for_child_level(dim, parent_level);
+    if centroids
+        .iter()
+        .chain(source_centroid.iter())
+        .any(|c| c.dimension() != dim || c.format() != expected_format)
+    {
+        return Err(Error::invalid_argument());
+    }
+    if source_header.level() == 1 {
+        let Some([left_lc, right_lc]) = leaf_centers else {
+            return Err(Error::invalid_argument());
+        };
+        if left_lc.center().dimension() != dim || right_lc.center().dimension() != dim {
+            return Err(Error::invalid_argument());
+        }
+    } else if leaf_centers.is_some() {
+        return Err(Error::invalid_argument());
+    }
+
     let parent = if source_header.is_root() {
         let new_root = new_root.ok_or_else(Error::invalid_argument)?;
         let tree_key = if zero_tree_key {
@@ -397,6 +425,7 @@ async fn lock_split_source<'c, T: WriteTxn>(
         targets: (left, right),
         centroids,
         source_centroid,
+        leaf_centers,
     }))
 }
 
@@ -409,13 +438,14 @@ struct SplitTargets<'a> {
     targets: (PartitionKey, PartitionKey),
     centroids: [&'a PartitionCentroid; 2],
     source_centroid: Option<&'a PartitionCentroid>,
+    leaf_centers: Option<[&'a LeafCenterValue; 2]>,
 }
 
 impl SplitTargets<'_> {
-    /// The `LeafCenter`s of leaf targets: their quantized trained centroids.
+    /// The immutable `i8` `LeafCenter`s of level-1 leaf split targets.
     fn leaf_centers(&self) -> Result<[LeafCenter; 2]> {
-        let [left, right] = self.centroids;
-        Ok([left.code().clone(), right.code().clone()])
+        let [left, right] = self.leaf_centers.ok_or_else(corrupt)?;
+        Ok([left.center().clone(), right.center().clone()])
     }
 
     /// `[(left, left_centroid), (right, right_centroid)]`.
@@ -450,7 +480,12 @@ fn stage_membership_edit<T: WriteTxn>(
     clear_range: Option<&LogicalRange>,
 ) -> Result<()> {
     let index = manifest.logical_index_id();
+    let dim = manifest.config().dimension();
+    let expected_format = CentroidFormat::for_child_level(dim, after.level());
     for (child, centroid) in added {
+        if centroid.dimension() != dim || centroid.format() != expected_format {
+            return Err(Error::invalid_argument());
+        }
         mutations.put(
             LogicalKey::ChildEntry {
                 index,
@@ -530,6 +565,14 @@ fn stage_new_root(
     children: &[(PartitionKey, &PartitionCentroid)],
 ) -> Result<PartitionHeader> {
     let index = manifest.logical_index_id();
+    let dim = manifest.config().dimension();
+    let expected_format = CentroidFormat::for_child_level(dim, new_level);
+    if children
+        .iter()
+        .any(|&(_, c)| c.dimension() != dim || c.format() != expected_format)
+    {
+        return Err(Error::invalid_argument());
+    }
     let count = u32::try_from(children.len()).map_err(|_| corrupt())?;
     let digest = child_entries_digest(children.iter().copied()).to_be_bytes();
     let header = PartitionHeader::new_internal(
@@ -1276,6 +1319,7 @@ pub async fn collapse_root<T: WriteTxn>(
     let child = parse_raw_child_key(
         child_range.prefix(),
         manifest.config().dimension(),
+        header.level(),
         raw_child_key,
         raw_child_val,
     )?;
@@ -1488,16 +1532,16 @@ mod tests {
     use bytes::Bytes;
 
     use crate::api::{DataType, ErrorKind, FieldSchema, IndexConfig, Metric, TreeId, Value};
-    use crate::search::rabitq::ValidatedRaBitQ;
+    use crate::search::rabitq::{CentroidFormat, ValidatedRaBitQ};
     use crate::storage::WriteLogicalTxn;
     use crate::storage::backend::{AdmissionBudget, HardLimits};
     use crate::storage::digest::MultisetDigest;
     use crate::storage::keys::{self, LogicalKey, TreeKey};
     use crate::storage::test_support::{RecordingWriteTxn, empty_tree_key, id, pk};
     use crate::storage::values::{
-        ChildEntry, IndexLifecycle, IndexManifest, LeafEntry, PartitionCentroid, PartitionHeader,
-        PartitionTransition, PersistentValue, RecordLocation, TreeReverse, ValueCodec,
-        child_entry_digest,
+        ChildEntry, IndexLifecycle, IndexManifest, LeafCenterValue, LeafEntry, PartitionCentroid,
+        PartitionHeader, PartitionTransition, PersistentValue, RecordLocation, TreeReverse,
+        ValueCodec, child_entry_digest,
     };
 
     use super::{
@@ -1606,6 +1650,8 @@ mod tests {
         let left_c = PartitionCentroid::new(&[0.0_f32, 0.0]).unwrap();
         let right_c = PartitionCentroid::new(&[1.0_f32, 1.0]).unwrap();
         let source_c = PartitionCentroid::new(&[0.5_f32, 0.5]).unwrap();
+        let left_lc = LeafCenterValue::quantize(&[0.0_f32, 0.0]).unwrap();
+        let right_lc = LeafCenterValue::quantize(&[1.0_f32, 1.0]).unwrap();
         let mut txn = WriteLogicalTxn::for_index(raw, &manifest, limits, budget);
 
         // Invalid reserved target sets fail closed with InvalidArgument.
@@ -1625,6 +1671,7 @@ mod tests {
                     bad_targets,
                     [&left_c, &right_c],
                     Some(&source_c),
+                    Some([&left_lc, &right_lc]),
                     None,
                     &[],
                 )
@@ -1645,6 +1692,7 @@ mod tests {
             ReservedSplitKeys::root(pk(9), pk(10), pk(11)),
             [&left_c, &right_c],
             Some(&source_c),
+            Some([&left_lc, &right_lc]),
             None,
             &[],
         )
@@ -1686,6 +1734,7 @@ mod tests {
                 ReservedSplitKeys::root(pk(19), pk(20), pk(21)),
                 [&left_c, &right_c],
                 Some(&source_c),
+                Some([&left_lc, &right_lc]),
                 None,
                 &[],
             )
@@ -1706,6 +1755,7 @@ mod tests {
                 ReservedSplitKeys::non_root(pk(20), pk(21)),
                 [&left_c, &right_c],
                 None,
+                Some([&left_lc, &right_lc]),
                 None,
                 &[],
             )
@@ -1738,6 +1788,8 @@ mod tests {
         };
         let left_c = PartitionCentroid::new(&[0.0_f32, 0.0]).unwrap();
         let right_c = PartitionCentroid::new(&[10.0_f32, 10.0]).unwrap();
+        let left_lc = LeafCenterValue::quantize(&[0.0_f32, 0.0]).unwrap();
+        let right_lc = LeafCenterValue::quantize(&[10.0_f32, 10.0]).unwrap();
         let source_edge =
             ChildEntry::from_centroid(PartitionCentroid::new(&[5.0_f32, 5.0]).unwrap());
         let peer_edge =
@@ -1853,6 +1905,7 @@ mod tests {
                 ReservedSplitKeys::non_root(pk(10), pk(11)),
                 [&left_c, &right_c],
                 None,
+                Some([&left_lc, &right_lc]),
                 Some(&plan),
                 &[],
             )
@@ -1932,8 +1985,13 @@ mod tests {
             // ChildDelta (34 B) but not the inline delta, the atomic leaf split
             // must fall back to key-only rather than failing with LimitExceeded.
             {
-                let inline_len =
-                    crate::storage::values::ChildDelta::inline_encoded_len(2, 1, 2).unwrap();
+                let inline_len = crate::storage::values::ChildDelta::inline_encoded_len(
+                    2,
+                    1,
+                    2,
+                    CentroidFormat::I8,
+                )
+                .unwrap();
                 let key_only_len = crate::storage::values::EMPTY_CHILD_DELTA_ENCODED_LEN
                     + 3 * crate::storage::values::CHILD_DELTA_CHILD_ENCODED_LEN;
                 let tight_budget = AdmissionBudget {
@@ -1950,6 +2008,7 @@ mod tests {
                     ReservedSplitKeys::non_root(pk(10), pk(11)),
                     [&left_c, &right_c],
                     None,
+                    Some([&left_lc, &right_lc]),
                     Some(&plan),
                     &[],
                 )

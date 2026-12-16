@@ -24,6 +24,7 @@ use crate::observe::labels::Operation;
 use crate::runtime::RetryPolicy;
 use crate::runtime::{reads, writes};
 use crate::search::numeric::{add_to_centroid_sum, finish_centroid_mean_raw};
+use crate::search::rabitq::CentroidFormat;
 use crate::storage::backend::{Backend, ReadOps, ScanLimits};
 use crate::storage::maintenance_hints;
 use crate::storage::topology::TargetUse;
@@ -569,6 +570,7 @@ async fn load_internal_source<T: ReadOps>(
     let range = LogicalRange::child_entries(manifest, tree_id, source)?;
     let prefix = range.prefix();
     let codec = ValueCodec::for_index(manifest);
+    let expected_format = CentroidFormat::for_child_level(dim, header.level());
     let mut children = Vec::with_capacity(expected);
     let mut flat_centroids = Vec::with_capacity(expected.saturating_mul(dim));
     let mut cursor = None;
@@ -593,6 +595,9 @@ async fn load_internal_source<T: ReadOps>(
             };
             let entry = expect_child_entry(Some(codec.decode(&key, raw_value)?))?
                 .ok_or_else(|| Error::new(ErrorKind::Corruption))?;
+            if entry.model().format() != expected_format {
+                return Err(Error::new(ErrorKind::Corruption));
+            }
             entry
                 .model()
                 .code()

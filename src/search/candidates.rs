@@ -473,7 +473,7 @@ impl GlobalCandidatePool {
             return Err(Error::new(ErrorKind::Corruption));
         }
         let codes = leaf.codes();
-        let probe = query.probe(leaf.center().code_ref());
+        let probe = query.probe(leaf.center().i8_ref());
         let block_work = BLOCK * (64 + query.dimension() / 8);
         let mut bounds = BlockBounds::default();
         let mut uncharged = 0;
@@ -1174,7 +1174,7 @@ mod tests {
                         })
                         .await
                         .unwrap();
-                    let probe = query.probe(leaf.center().code_ref());
+                    let probe = query.probe(leaf.center().i8_ref());
                     let mut bounds = BlockBounds::default();
                     for &row in &rows {
                         query.block_bounds(probe, leaf.codes().block(row / BLOCK), &mut bounds);

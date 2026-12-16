@@ -9,7 +9,7 @@
 
 use std::fmt;
 
-use super::CodeRef;
+use super::I8CodeRef;
 use super::blocks::{BLOCK, BlockFactors, SignBlock};
 use super::dot::DotKernel;
 
@@ -137,7 +137,7 @@ impl RaBitQQuery {
     }
 
     /// Computes the per-leaf terms once before scanning the leaf's entries.
-    pub(crate) fn probe(&self, center: CodeRef<'_>) -> LeafProbe {
+    pub(crate) fn probe(&self, center: I8CodeRef<'_>) -> LeafProbe {
         debug_assert_eq!(center.codes.len(), self.query.len());
         self.kernel.probe(self, center)
     }
@@ -167,7 +167,7 @@ impl fmt::Debug for RaBitQQuery {
 /// Eight independent `f64` lanes let the loop vectorize; the reduction order
 /// is fixed, so the result is deterministic.
 #[inline(always)]
-pub(super) fn probe(query: &RaBitQQuery, center: CodeRef<'_>) -> LeafProbe {
+pub(super) fn probe(query: &RaBitQQuery, center: I8CodeRef<'_>) -> LeafProbe {
     let (query_blocks, query_tail) = query.query.as_chunks::<8>();
     let (code_blocks, code_tail) = center.codes.as_chunks::<8>();
     let mut lanes = [0.0_f64; 8];

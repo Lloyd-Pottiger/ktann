@@ -4,7 +4,7 @@ use std::fmt;
 use std::num::NonZeroU64;
 
 use crate::api::{Error, PartitionKey, Result, TreeId};
-use crate::search::rabitq::{self, CentroidCode, CodeRef};
+use crate::search::rabitq::{self, CentroidCode, CentroidFormat, CodeRef};
 use crate::storage::digest::{Domain, MultisetDigest};
 use crate::storage::keys::{MAX_TREE_KEY_BYTES, TreeKey};
 
@@ -41,7 +41,8 @@ pub(super) const CHILD_DELTA_CHILD_ENCODED_LEN: usize = 8;
 pub(crate) const CHILD_DELTA_INLINE_MAX_BYTES: usize = 64 * 1024;
 
 const CHILD_DELTA_MODE_KEY_ONLY: u8 = 0x00;
-const CHILD_DELTA_MODE_INLINE_ADDED: u8 = 0x01;
+const CHILD_DELTA_MODE_INLINE_ADDED_I8: u8 = 0x01;
+const CHILD_DELTA_MODE_INLINE_ADDED_U4: u8 = 0x02;
 
 /// Rolling window of retained `ChildDelta` epochs per internal partition.
 ///
@@ -789,11 +790,13 @@ impl LeafCounterDelta {
     }
 }
 
-/// An immutable routing model: an absolute `i8` centroid code and the
+/// An immutable routing model: a canonical `i8` or `u4` centroid code and the
 /// training-time leaf dispersion.
 ///
-/// Persisted in the parent's [`ChildEntry`](super::ChildEntry). A split
-/// target's leaf encoding center uses the same `i8` code.
+/// Persisted in the parent's [`ChildEntry`](super::ChildEntry). Level-2
+/// internal partitions at `dimension > 256` store `U4` centroids; lower
+/// dimensions and upper internal levels (`level >= 3`) store `I8` centroids.
+/// A leaf's own immutable encoding center (`LeafCenter`) is always `I8`.
 #[derive(Clone, PartialEq)]
 pub struct PartitionCentroid {
     code: CentroidCode,
@@ -801,17 +804,40 @@ pub struct PartitionCentroid {
 }
 
 impl PartitionCentroid {
-    /// Quantizes a finite routing-space centroid into an uncorrected routing
-    /// model, used for internal partitions and untrained fixtures.
+    /// Quantizes a finite routing-space centroid into an uncorrected `i8`
+    /// routing model, used for upper internal partitions and untrained
+    /// fixtures.
     pub fn new(components: &[f32]) -> Result<Self> {
         Self::with_dispersion(components, 0.0)
     }
 
-    /// Quantizes a finite routing-space centroid into a cosine leaf model
-    /// with a training snapshot's dispersion. The statistic is immutable
-    /// after partition creation, not a live membership aggregate.
+    /// Quantizes a finite routing-space centroid into an `i8` model with a
+    /// training snapshot's dispersion. The statistic is immutable after
+    /// partition creation, not a live membership aggregate.
     pub fn with_dispersion(components: &[f32], dispersion: f64) -> Result<Self> {
-        Self::from_code(CentroidCode::quantize(components)?, dispersion)
+        Self::from_code(CentroidCode::quantize_i8(components)?, dispersion)
+    }
+
+    /// Quantizes a finite routing-space centroid into an uncorrected routing
+    /// model using the canonical format for a `ChildEntry` under
+    /// `parent_level`.
+    #[cfg(test)]
+    pub(crate) fn new_for_level(components: &[f32], parent_level: u32) -> Result<Self> {
+        Self::with_dispersion_for_level(components, 0.0, parent_level)
+    }
+
+    /// Quantizes a finite routing-space centroid with a training snapshot's
+    /// dispersion using the canonical format for a `ChildEntry` under
+    /// `parent_level`.
+    pub(crate) fn with_dispersion_for_level(
+        components: &[f32],
+        dispersion: f64,
+        parent_level: u32,
+    ) -> Result<Self> {
+        Self::from_code(
+            CentroidCode::quantize_for_parent_level(components, parent_level)?,
+            dispersion,
+        )
     }
 
     /// Pairs an already-quantized code with a dispersion in `[0, 1]`.
@@ -834,6 +860,11 @@ impl PartitionCentroid {
     /// Returns the centroid code.
     pub(crate) const fn code(&self) -> &CentroidCode {
         &self.code
+    }
+
+    /// Returns the centroid code's persistent format (`I8` or `U4`).
+    pub(crate) const fn format(&self) -> CentroidFormat {
+        self.code.format()
     }
 
     /// Returns the centroid dimension.
@@ -927,8 +958,9 @@ impl ChildDelta {
     /// Validates and creates a canonical `ChildDelta` carrying inline routing
     /// projections for every added child.
     ///
-    /// Rejects empty `added`, mixed centroid dimensions, unsorted or
-    /// overlapping keys, or payloads exceeding `MAX_VALUE_BYTES`.
+    /// Rejects empty `added`, mixed centroid dimensions or formats, `U4`
+    /// centroids at `dimension <= 256`, unsorted or overlapping keys, or
+    /// payloads exceeding `MAX_VALUE_BYTES`.
     pub fn new_inline(
         added: impl IntoIterator<Item = (PartitionKey, PartitionCentroid)>,
         removed: impl Into<Box<[PartitionKey]>>,
@@ -939,8 +971,13 @@ impl ChildDelta {
             return Err(Error::invalid_argument());
         };
         let dimension = first_centroid.dimension();
-        let entry_len = inline_added_entry_len(dimension).ok_or_else(Error::invalid_argument)?;
-        let base_len = Self::inline_encoded_len(0, removed.len(), dimension)
+        let format = first_centroid.format();
+        if !format.is_valid_for_dimension(dimension) {
+            return Err(Error::invalid_argument());
+        }
+        let entry_len =
+            inline_added_entry_len(dimension, format).ok_or_else(Error::invalid_argument)?;
+        let base_len = Self::inline_encoded_len(0, removed.len(), dimension, format)
             .ok_or_else(Error::invalid_argument)?;
         let max_added = super::MAX_VALUE_BYTES
             .checked_sub(base_len)
@@ -958,7 +995,10 @@ impl ChildDelta {
         keys.push(first_key);
         centroids.push(first_centroid);
         for (key, centroid) in iter {
-            if centroid.dimension() != dimension || keys.len() >= max_added {
+            if centroid.dimension() != dimension
+                || centroid.format() != format
+                || keys.len() >= max_added
+            {
                 return Err(Error::invalid_argument());
             }
             keys.push(key);
@@ -986,15 +1026,16 @@ impl ChildDelta {
     }
 
     /// Computes the exact framed encoded length of an inline-added `ChildDelta`
-    /// for `added_len` added children, `removed_len` removed children, and
-    /// `dimension`.
+    /// for `added_len` added children, `removed_len` removed children,
+    /// `dimension`, and `format`.
     #[must_use]
     pub(crate) fn inline_encoded_len(
         added_len: usize,
         removed_len: usize,
         dimension: usize,
+        format: CentroidFormat,
     ) -> Option<usize> {
-        let added_entry_len = inline_added_entry_len(dimension)?;
+        let added_entry_len = inline_added_entry_len(dimension, format)?;
         EMPTY_CHILD_DELTA_ENCODED_LEN
             .checked_add(added_len.checked_mul(added_entry_len)?)?
             .checked_add(removed_len.checked_mul(CHILD_DELTA_CHILD_ENCODED_LEN)?)
@@ -1013,18 +1054,26 @@ impl ChildDelta {
         let mut sorted: Vec<_> = added.to_vec();
         sorted.sort_unstable_by_key(|(child, _)| *child);
         let inline_cap = max_inline_bytes.min(super::MAX_VALUE_BYTES);
-        if !sorted.is_empty()
-            && Self::inline_encoded_len(sorted.len(), removed.len(), dimension)
+        if let Some((_, first)) = sorted.first() {
+            let format = first.format();
+            if !format.is_valid_for_dimension(dimension)
+                || sorted
+                    .iter()
+                    .any(|(_, c)| c.dimension() != dimension || c.format() != format)
+            {
+                return Err(Error::invalid_argument());
+            }
+            if Self::inline_encoded_len(sorted.len(), removed.len(), dimension, format)
                 .is_some_and(|len| len <= inline_cap)
-        {
-            Self::new_inline(
-                sorted.into_iter().map(|(child, c)| (child, c.clone())),
-                removed,
-            )
-        } else {
-            let keys: Vec<PartitionKey> = sorted.into_iter().map(|(child, _)| child).collect();
-            Self::new(keys, removed)
+            {
+                return Self::new_inline(
+                    sorted.into_iter().map(|(child, c)| (child, c.clone())),
+                    removed,
+                );
+            }
         }
+        let keys: Vec<PartitionKey> = sorted.into_iter().map(|(child, _)| child).collect();
+        Self::new(keys, removed)
     }
 
     /// Returns the strictly ascending child Partition Keys added in this commit.
@@ -1038,6 +1087,15 @@ impl ChildDelta {
     #[must_use]
     pub fn added_centroids(&self) -> Option<&[PartitionCentroid]> {
         self.added_centroids.as_deref()
+    }
+
+    /// Returns the uniform [`CentroidFormat`] carried by inline added
+    /// projections, or `None` for a key-only delta.
+    pub(crate) fn added_format(&self) -> Option<CentroidFormat> {
+        self.added_centroids
+            .as_deref()
+            .and_then(|centroids| centroids.first())
+            .map(PartitionCentroid::format)
     }
 
     /// Returns whether this delta carries inline routing projections for its
@@ -1131,16 +1189,29 @@ pub(super) fn encode_child_delta(
         }
         Some(centroids) => {
             debug_assert!(!delta.added.is_empty() && centroids.len() == delta.added.len());
+            let format = centroids[0].format();
+            let dimension = manifest.config().dimension();
+            if !format.is_valid_for_dimension(dimension) {
+                return Err(Error::invalid_argument());
+            }
             let encoded_len = ChildDelta::inline_encoded_len(
                 delta.added.len(),
                 delta.removed.len(),
-                manifest.config().dimension(),
+                dimension,
+                format,
             )
             .ok_or_else(Error::invalid_argument)?;
+            let mode = match format {
+                CentroidFormat::I8 => CHILD_DELTA_MODE_INLINE_ADDED_I8,
+                CentroidFormat::U4 => CHILD_DELTA_MODE_INLINE_ADDED_U4,
+            };
             encoder.reserve(encoded_len.saturating_sub(1));
-            encoder.u8(CHILD_DELTA_MODE_INLINE_ADDED);
+            encoder.u8(mode);
             encoder.u32(added_len);
             for (&child, centroid) in delta.added.iter().zip(centroids.iter()) {
+                if centroid.format() != format {
+                    return Err(Error::invalid_argument());
+                }
                 encoder.u64(child.get());
                 encode_partition_centroid(encoder, manifest, centroid)?;
             }
@@ -1153,8 +1224,8 @@ pub(super) fn encode_child_delta(
     Ok(())
 }
 
-fn inline_added_entry_len(dimension: usize) -> Option<usize> {
-    rabitq::center_encoded_len(dimension)
+fn inline_added_entry_len(dimension: usize, format: CentroidFormat) -> Option<usize> {
+    rabitq::centroid_encoded_len(dimension, format)
         .ok()?
         .checked_add(8)?
         .checked_add(CHILD_DELTA_CHILD_ENCODED_LEN)
@@ -1170,29 +1241,43 @@ pub(super) fn decode_child_delta<B: AsRef<[u8]>>(
             let removed = decode_partition_key_list(decoder)?;
             ChildDelta::new(added, removed).map_err(|_| corrupt())
         }
-        CHILD_DELTA_MODE_INLINE_ADDED => {
-            let entry_len =
-                inline_added_entry_len(manifest.config().dimension()).ok_or_else(corrupt)?;
-            let count = decoder.count(entry_len)?;
-            if count == 0 {
-                return Err(corrupt());
-            }
-            let mut keys = Vec::with_capacity(count);
-            let mut centroids = Vec::with_capacity(count);
-            for _ in 0..count {
-                keys.push(decoder.partition_key()?);
-                centroids.push(decode_partition_centroid(decoder, manifest)?);
-            }
-            let removed = decode_partition_key_list(decoder)?;
-            ChildDelta::from_validated_inline(
-                keys.into_boxed_slice(),
-                centroids.into_boxed_slice(),
-                removed,
-            )
-            .map_err(|_| corrupt())
+        CHILD_DELTA_MODE_INLINE_ADDED_I8 => {
+            decode_inline_child_delta(decoder, manifest, CentroidFormat::I8)
+        }
+        CHILD_DELTA_MODE_INLINE_ADDED_U4 => {
+            decode_inline_child_delta(decoder, manifest, CentroidFormat::U4)
         }
         _ => Err(corrupt()),
     }
+}
+
+fn decode_inline_child_delta<B: AsRef<[u8]>>(
+    decoder: &mut Decoder<B>,
+    manifest: &IndexManifest,
+    format: CentroidFormat,
+) -> Result<ChildDelta> {
+    let dimension = manifest.config().dimension();
+    if !format.is_valid_for_dimension(dimension) {
+        return Err(corrupt());
+    }
+    let entry_len = inline_added_entry_len(dimension, format).ok_or_else(corrupt)?;
+    let count = decoder.count(entry_len)?;
+    if count == 0 {
+        return Err(corrupt());
+    }
+    let mut keys = Vec::with_capacity(count);
+    let mut centroids = Vec::with_capacity(count);
+    for _ in 0..count {
+        keys.push(decoder.partition_key()?);
+        centroids.push(decode_partition_centroid_format(decoder, manifest, format)?);
+    }
+    let removed = decode_partition_key_list(decoder)?;
+    ChildDelta::from_validated_inline(
+        keys.into_boxed_slice(),
+        centroids.into_boxed_slice(),
+        removed,
+    )
+    .map_err(|_| corrupt())
 }
 
 fn decode_partition_key_list<B: AsRef<[u8]>>(
@@ -1340,7 +1425,8 @@ pub(super) fn encode_partition_centroid(
     manifest: &IndexManifest,
     centroid: &PartitionCentroid,
 ) -> Result<()> {
-    if centroid.dimension() != manifest.config().dimension() {
+    let dimension = manifest.config().dimension();
+    if centroid.dimension() != dimension || !centroid.format().is_valid_for_dimension(dimension) {
         return Err(Error::invalid_argument());
     }
     centroid
@@ -1351,13 +1437,53 @@ pub(super) fn encode_partition_centroid(
     Ok(())
 }
 
+/// Decodes one `PartitionCentroid` occupying the remainder of a framed
+/// `ChildEntry` buffer, selecting `I8` vs `U4` unambiguously by exact byte
+/// length (`D > ceil(D / 2)` for every `D >= 257`; `D <= 256` accepts `I8`
+/// only).
 pub(super) fn decode_partition_centroid<B: AsRef<[u8]>>(
     decoder: &mut Decoder<B>,
     manifest: &IndexManifest,
 ) -> Result<PartitionCentroid> {
     let dimension = manifest.config().dimension();
-    let expected = rabitq::center_encoded_len(dimension).map_err(|_| corrupt())?;
-    let code = CentroidCode::decode(decoder.take(expected)?, dimension).map_err(|_| corrupt())?;
+    let i8_len = rabitq::centroid_encoded_len(dimension, CentroidFormat::I8)
+        .map_err(|_| corrupt())?
+        .checked_add(8)
+        .ok_or_else(corrupt)?;
+    let remaining = decoder.remaining();
+    let format = if remaining == i8_len {
+        CentroidFormat::I8
+    } else if CentroidFormat::U4.is_valid_for_dimension(dimension) {
+        let u4_len = rabitq::centroid_encoded_len(dimension, CentroidFormat::U4)
+            .map_err(|_| corrupt())?
+            .checked_add(8)
+            .ok_or_else(corrupt)?;
+        if remaining == u4_len {
+            CentroidFormat::U4
+        } else {
+            return Err(corrupt());
+        }
+    } else {
+        return Err(corrupt());
+    };
+    decode_partition_centroid_format(decoder, manifest, format)
+}
+
+/// Decodes one `PartitionCentroid` under an explicit [`CentroidFormat`],
+/// rejecting `U4` at `dimension <= 256` and any noncanonical bytes as
+/// `Corruption`.
+pub(super) fn decode_partition_centroid_format<B: AsRef<[u8]>>(
+    decoder: &mut Decoder<B>,
+    manifest: &IndexManifest,
+    format: CentroidFormat,
+) -> Result<PartitionCentroid> {
+    let dimension = manifest.config().dimension();
+    if !format.is_valid_for_dimension(dimension) {
+        return Err(corrupt());
+    }
+    let expected = rabitq::centroid_encoded_len(dimension, format).map_err(|_| corrupt())?;
+    let code = CentroidCode::decode_format(decoder.take(expected)?, dimension, format)
+        .map_err(|_| corrupt())?;
     let dispersion = decoder.canonical_f64()?;
     PartitionCentroid::from_code(code, dispersion).map_err(|_| corrupt())
 }

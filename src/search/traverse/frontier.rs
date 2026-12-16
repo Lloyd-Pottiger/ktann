@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, BinaryHeap, HashSet};
 use std::num::NonZeroU32;
 
 use crate::api::{Error, ErrorKind, PartitionKey, Result, TreeId};
-use crate::search::cache::CachedBody;
+use crate::search::cache::{CachedBody, InternalCodes};
 use crate::search::numeric::compare_finite;
 use crate::search::{CoopBudget, beam_width};
 use crate::storage::values::PartitionHeader;
@@ -292,8 +292,8 @@ impl Frontier {
         Ok(())
     }
 
-    /// Exact routing over contiguous SoA Child Entries using tiled `i8` SIMD
-    /// centroid dot products.
+    /// Exact routing over contiguous SoA Child Entries using tiled `i8` / `u4`
+    /// SIMD centroid dot products.
     pub(super) async fn visit_internal(
         &mut self,
         context: &VisitContext<'_>,
@@ -340,7 +340,19 @@ impl Frontier {
                 }
                 let end = (start + DOT_TILE).min(n);
                 let count = end - start;
-                query.dot_batch(&codes[start * dim..end * dim], &mut dots[..count]);
+                match codes {
+                    InternalCodes::I8(i8_codes) => {
+                        query.dot_batch_i8(&i8_codes[start * dim..end * dim], &mut dots[..count]);
+                    }
+                    InternalCodes::U4(packed) => {
+                        let stride = dim.div_ceil(2);
+                        query.dot_batch_u4(
+                            &packed[start * stride..end * stride],
+                            &norms[start..end],
+                            &mut dots[..count],
+                        );
+                    }
+                }
                 for (j, &dot) in dots[..count].iter().enumerate() {
                     let idx = start + j;
                     let distance =

@@ -544,12 +544,12 @@ impl<'a> ValueCodec<'a> {
         f(&bytes[vec_start..vec_end])
     }
 
-    /// Decodes a canonical `ChildEntry` from a borrowed slice by appending its
-    /// validated centroid codes directly into `codes_out`, validating its
-    /// frame, canonical code, canonical dispersion, and exact byte
-    /// exhaustion. Returns `(scale, code_norm_squared, dispersion)` and
-    /// leaves `codes_out` unchanged on error.
-    pub(crate) fn decode_child_entry_into(
+    /// Decodes a canonical `I8` `ChildEntry` from a borrowed slice by appending
+    /// its validated signed centroid codes directly into `codes_out`, validating
+    /// its frame, canonical code, canonical dispersion, and exact byte
+    /// exhaustion. Returns `(scale, code_norm_squared, dispersion)` and leaves
+    /// `codes_out` unchanged on error.
+    pub(crate) fn decode_child_entry_i8_into(
         self,
         bytes: impl AsRef<[u8]>,
         codes_out: &mut Vec<i8>,
@@ -559,9 +559,13 @@ impl<'a> ValueCodec<'a> {
         let start = codes_out.len();
         let mut decoder = Decoder::framed(ValueKind::ChildEntry, bytes.as_ref())?;
         let result = (|| {
-            let code_len = crate::search::rabitq::center_encoded_len(dim).map_err(|_| corrupt())?;
+            let code_len = crate::search::rabitq::centroid_encoded_len(
+                dim,
+                crate::search::rabitq::CentroidFormat::I8,
+            )
+            .map_err(|_| corrupt())?;
             let (scale, norm) =
-                crate::search::rabitq::decode_code_into(decoder.take(code_len)?, dim, codes_out)
+                crate::search::rabitq::decode_i8_code_into(decoder.take(code_len)?, dim, codes_out)
                     .map_err(|_| corrupt())?;
             let dispersion = decoder.canonical_f64()?;
             if !(0.0..=1.0).contains(&dispersion) {
@@ -572,6 +576,49 @@ impl<'a> ValueCodec<'a> {
         })();
         if result.is_err() {
             codes_out.truncate(start);
+        }
+        result
+    }
+
+    /// Decodes a canonical `U4` `ChildEntry` from a borrowed slice by appending
+    /// its validated packed nibble bytes directly into `packed_out`, validating
+    /// dimension eligibility (`D > 256`), frame, canonical code, canonical
+    /// dispersion, and exact byte exhaustion. Returns
+    /// `(scale, code_norm_squared, dispersion)` and leaves `packed_out`
+    /// unchanged on error.
+    pub(crate) fn decode_child_entry_u4_into(
+        self,
+        bytes: impl AsRef<[u8]>,
+        packed_out: &mut Vec<u8>,
+    ) -> Result<(f32, u32, f64)> {
+        let manifest = self.require_manifest()?;
+        let dim = manifest.config().dimension();
+        if !crate::search::rabitq::CentroidFormat::U4.is_valid_for_dimension(dim) {
+            return Err(corrupt());
+        }
+        let start = packed_out.len();
+        let mut decoder = Decoder::framed(ValueKind::ChildEntry, bytes.as_ref())?;
+        let result = (|| {
+            let code_len = crate::search::rabitq::centroid_encoded_len(
+                dim,
+                crate::search::rabitq::CentroidFormat::U4,
+            )
+            .map_err(|_| corrupt())?;
+            let (scale, norm) = crate::search::rabitq::decode_u4_code_into(
+                decoder.take(code_len)?,
+                dim,
+                packed_out,
+            )
+            .map_err(|_| corrupt())?;
+            let dispersion = decoder.canonical_f64()?;
+            if !(0.0..=1.0).contains(&dispersion) {
+                return Err(corrupt());
+            }
+            decoder.finish()?;
+            Ok((scale, norm, dispersion))
+        })();
+        if result.is_err() {
+            packed_out.truncate(start);
         }
         result
     }
@@ -747,7 +794,7 @@ mod tests {
         let encoded_child = codec.encode(&PersistentValue::ChildEntry(child)).unwrap();
         let mut centroid_out = Vec::with_capacity(2);
         let (scale, code_norm, dispersion) = codec
-            .decode_child_entry_into(encoded_child.as_slice(), &mut centroid_out)
+            .decode_child_entry_i8_into(encoded_child.as_slice(), &mut centroid_out)
             .unwrap();
         assert_eq!(centroid_out, [42_i8, 127]);
         assert_eq!(code_norm, 42 * 42 + 127 * 127);
@@ -757,7 +804,7 @@ mod tests {
         let mut bad_child = encoded_child.clone();
         bad_child.push(0);
         let err = codec
-            .decode_child_entry_into(bad_child.as_slice(), &mut centroid_out)
+            .decode_child_entry_i8_into(bad_child.as_slice(), &mut centroid_out)
             .unwrap_err();
         assert_eq!(err.kind(), crate::api::ErrorKind::Corruption);
         assert_eq!(centroid_out, [42_i8, 127]);

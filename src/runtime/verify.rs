@@ -984,11 +984,17 @@ async fn audit_partition<B: Backend, T: ReadOps>(
                     leaf_entries_charged = leaf_entries_charged.saturating_add(entry_bytes);
                     leaf_entries.push((id.clone(), item.value().clone()));
                 }
-                (LogicalKey::ChildEntry { child, .. }, PersistentValue::ChildEntry(_)) => {
-                    let _ = facts.absorb_child_entry(cx, tk_hash, *child, item.value());
+                (LogicalKey::ChildEntry { child, .. }, PersistentValue::ChildEntry(entry)) => {
+                    let _ = facts.absorb_child_entry(
+                        cx,
+                        tk_hash,
+                        *child,
+                        entry.model().format(),
+                        item.value(),
+                    );
                 }
-                (LogicalKey::ChildDelta { epoch, .. }, PersistentValue::ChildDelta(_)) => {
-                    facts.absorb_child_delta(*epoch);
+                (LogicalKey::ChildDelta { epoch, .. }, PersistentValue::ChildDelta(delta)) => {
+                    facts.absorb_child_delta(cx, tk_hash, *epoch, delta.added_format());
                 }
                 _ => {
                     let (_, record_id) = key_context(&key);
@@ -1370,10 +1376,16 @@ impl Ledgers<'_> {
                     child,
                     ..
                 },
-                PersistentValue::ChildEntry(_),
+                PersistentValue::ChildEntry(entry),
             ) => {
-                self.topology
-                    .absorb_child_entry(cx, *tree_id, *partition, *child, item.value());
+                self.topology.absorb_child_entry(
+                    cx,
+                    *tree_id,
+                    *partition,
+                    *child,
+                    entry.model().format(),
+                    item.value(),
+                );
             }
             (
                 LogicalKey::ChildDelta {
@@ -1382,10 +1394,15 @@ impl Ledgers<'_> {
                     epoch,
                     ..
                 },
-                PersistentValue::ChildDelta(_),
+                PersistentValue::ChildDelta(delta),
             ) => {
-                self.topology
-                    .absorb_child_delta(cx, *tree_id, *partition, *epoch);
+                self.topology.absorb_child_delta(
+                    cx,
+                    *tree_id,
+                    *partition,
+                    *epoch,
+                    delta.added_format(),
+                );
             }
             // Persistent Structure Maintenance hints are advisory scheduling
             // pointers; their key framing (`TreeId` + nonzero `PartitionKey`) and

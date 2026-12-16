@@ -1582,7 +1582,7 @@ async fn resolve_merge_fallback<R: LogicalReader>(
         return Ok(None);
     };
     let fallback_code = fallback.centroid().code().code_ref();
-    if fallback_code.codes.len() != kernel.dimension() {
+    if fallback_code.dimension != kernel.dimension() {
         return Err(Error::new(ErrorKind::Corruption));
     }
     for (member, slot) in selected.iter_mut().enumerate() {

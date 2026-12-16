@@ -320,7 +320,9 @@ async fn split_leaf_start<B: Backend>(
     .await?;
     // Install newly committed immutable target `LeafCenter`s into the cache
     // when this call persisted `trained.centroids`.
-    if let Some(cache) = ctx.cache() {
+    if let Some(cache) = ctx.cache()
+        && let Some([left_center, right_center]) = trained.centroids.leaf_centers()
+    {
         match &outcome {
             topology::SplitStart::CompletedAtomic { left, right, .. }
             | topology::SplitStart::Exposure(topology::ExposeOutcome::Exposed {
@@ -331,16 +333,8 @@ async fn split_leaf_start<B: Backend>(
                 cache.install_leaf_centers(
                     manifest.logical_index_id(),
                     [
-                        (
-                            tree_id,
-                            *left,
-                            Arc::new(trained.centroids.left().code().clone()),
-                        ),
-                        (
-                            tree_id,
-                            *right,
-                            Arc::new(trained.centroids.right().code().clone()),
-                        ),
+                        (tree_id, *left, Arc::new(left_center.center().clone())),
+                        (tree_id, *right, Arc::new(right_center.center().clone())),
                     ],
                 );
             }
@@ -407,6 +401,7 @@ async fn start_split_txn<B: Backend>(
                     reserved,
                     target_centroids,
                     source_centroid,
+                    centroids.leaf_centers(),
                     atomic_plan,
                     &parent_candidates,
                 )

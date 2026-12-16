@@ -696,6 +696,7 @@ async fn exposure_recovers_from_every_commit_outcome() {
             reserved,
             [trained.left(), trained.right()],
             Some(trained.source()),
+            trained.leaf_centers(),
             None,
             &[],
         )
@@ -720,6 +721,7 @@ async fn exposure_recovers_from_every_commit_outcome() {
             reserved,
             [trained.left(), trained.right()],
             Some(trained.source()),
+            trained.leaf_centers(),
             None,
             &[],
         )
@@ -913,6 +915,7 @@ async fn a_concurrent_source_write_commits_alongside_exposure() {
         reserved,
         [trained.left(), trained.right()],
         Some(trained.source()),
+        trained.leaf_centers(),
         None,
         &[],
     )
@@ -973,6 +976,7 @@ async fn a_concurrent_exposure_aborts_the_losing_attempt() {
         ReservedSplitKeys::root(pk(2), pk(3), pk(4)),
         [trained.left(), trained.right()],
         Some(trained.source()),
+        trained.leaf_centers(),
         None,
         &[],
     )
@@ -1012,6 +1016,7 @@ async fn a_concurrent_exposure_aborts_the_losing_attempt() {
         ReservedSplitKeys::root(pk(2), pk(3), pk(4)),
         [trained.left(), trained.right()],
         Some(trained.source()),
+        trained.leaf_centers(),
         None,
         &[],
     )
@@ -1054,6 +1059,7 @@ async fn a_stale_worker_cannot_recreate_a_target_after_completion() {
             ReservedSplitKeys::root(pk(10), pk(11), pk(12)),
             [trained.left(), trained.right()],
             Some(trained.source()),
+            trained.leaf_centers(),
             None,
             &[],
         )
@@ -1856,6 +1862,7 @@ async fn batched_exposure_and_leaf_relocation_bound_backend_calls() {
             ReservedSplitKeys::root(pk(2), pk(3), pk(4)),
             [trained.left(), trained.right()],
             Some(trained.source()),
+            trained.leaf_centers(),
             None,
             &[],
         )
