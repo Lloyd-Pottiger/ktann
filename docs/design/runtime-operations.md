@@ -221,73 +221,115 @@ Metric names and span nesting are internal observability details, not public API
 
 ## 6. Verification
 
-`Index::verify`, `Index::verify_tree`, and `Index::verify_partition` provide
-bounded, strictly read-only persistent audits (`src/runtime/verify/`). Every
-visited object, reported issue, and resident buffer byte charges
+`Index::verify`, `Index::verify_tree`, `Index::verify_partition`,
+`Index::plan_verify_shards`, `Index::verify_shard`, and `merge_verify_shards`
+provide bounded, strictly read-only persistent audits (`src/runtime/verify/`).
+Every visited object, reported issue, and resident buffer byte charges
 `VerifyOptions` limits ([Public API](api.md#73-verification)):
 
-- **`Index::verify` (`O(1)`-RAM streaming full audit)**: scans the ordered
-  index keyspace (`RecordGroup` `0x01` -> `TreeManifest` `0x03` ->
-  `TreeReverse` `0x04` -> `Partition` `0x05` subkeys `Header`, `LeafCenter`,
-  `LeafEntry`, `ChildEntry`, `ChildDelta`, merged with the separate
-  `LeafCounter` family `0x02`):
+- **`Index::verify` (strictly `O(1)`-RAM streaming full audit)**: scans the
+  ordered index keyspace (`RecordGroup` `0x01` -> `TreeManifest` `0x03` ->
+  `Partition` `0x05` subkeys `Header`, `LeafCenter`, `LeafEntry`, `ChildEntry`,
+  `ChildDelta`, with `LeafCounter` `0x02` and `TreeReverse` `0x04` merged ahead
+  of each partition and tree via lazy cursors, plus `BuildState` `0x06`,
+  `KeyAllocator` `0x07`, `MaintenanceHint` `0x08`, and unassigned families):
   - canonical decodability of all keys and values (including `MaintenanceHint`
     bucket hash consistency, `parent_hint == 0` iff root, structural RaBitQ
     validation, and absent leftover `BuildState` keys on `Active` indexes);
   - `O(1)`-RAM adjacent `RecordGroup` (`0x01`) validation of exact
     `VectorRecord` + `RecordLocation` pairing and no orphan `OpaquePayload`;
-  - `O(1)`-RAM cross-range conservation between `RecordGroup` (`0x01`) and
-    `LeafEntry` (`0x05`) via commutative 128-bit wrapping sums
-    (`membership_sum` over `(tree_id, leaf, record_id)` and `projection_sum`
-    over `(tree_id, leaf, record_id, leaf_fields_fingerprint, tree_key_hash)`,
-    where the record side hashes the projected Tree Key and the leaf side the
-    holding tree's `TreeManifest` Tree Key) plus exact counts, proving 1-to-1
-    `(Record, Location, LeafEntry)` membership, exact non-Tree-Key field
-    projection equality, and cross-tree `VectorRecord`/`RecordLocation`
-    agreement without buffering per-record state;
-  - per-tree `TreeManifest` (`0x03`) <-> `TreeReverse` (`0x04`) bijection
-    verification (detecting duplicate `TreeId`s, mismatched `TreeReverse`
-    values, missing `TreeReverse`s, and orphan `TreeReverse`s independently), root
-    reachability (including zero-Tree-Key `TreeManifest` presence and
-    `KeyAllocator` high-water mark covering both `TreeId`s and `PartitionKey`s,
-    skipped on search startup per
-    [ADR 0019](../adr/0019-fail-closed-and-verify-offline.md)), unique incoming
-    child edges, exact counts (`LeafCounter` presence **iff** level 1),
-    `LeafCenter` presence **iff** level 1, and legal inline transition state
-    references;
-  - internal `Header::child_digest` exact agreement with folded `ChildEntry`
-    digests, contiguous bounded `ChildDelta` epoch windows
-    (`<= CHILD_DELTA_WINDOW`), and absence of `ChildDelta` keys on leaves.
+  - `O(1)`-RAM cross-range conservation via commutative 128-bit
+    [`MultisetDigest`](storage.md#homomorphic-multiset-digest) sums plus exact
+    counts, with zero per-record, per-tree, or per-partition in-memory maps:
+    - **Record–Location–Leaf membership & projection** (`VerifyMembership`,
+      `VerifyProjection`): proves 1-to-1 `(Record, Location, LeafEntry)`
+      membership, exact non-Tree-Key field projection equality, and cross-tree
+      `VectorRecord`/`RecordLocation` agreement;
+    - **Directory bijection** (`VerifyTreeBinding`): hashes `(tree_id,
+      tree_key_hash)` across `TreeManifest` (`0x03`, unique by `TreeKey`) and
+      `TreeReverse` (`0x04`, unique by `TreeId`), detecting duplicate `TreeId`s,
+      mismatched values, missing reverses, and orphan reverses without
+      buffering `TreeManifest` entries;
+    - **Root & tree-edge conservation** (`VerifyTreeRoot`, `VerifyEdge`):
+      matches `TreeManifest.root` against `is_root() == true` Headers on
+      `(tree_id, root)`, and matches every non-root Header `(tree_id, pk,
+      level)` against every `ChildEntry(parent, child)` as `(tree_id, child,
+      parent.level - 1)`. Because every edge strictly decreases a positive
+      integer `level`, equal counts and digests prove an acyclic rooted tree
+      with unique incoming edges, exact level spacing, and full root-down
+      reachability (including zero-Tree-Key `TreeManifest` presence, skipped on
+      search startup per
+      [ADR 0019](../adr/0019-fail-closed-and-verify-offline.md));
+    - **Split-transition pairing** (`VerifySplitPair`): every `DrainingSplit
+      { left, right }` contributes two directed pairs `(tree_id, source,
+      target, level)` and every `ReceivingSplit { source }` contributes one
+      directed pair `(tree_id, source, self, level)`, proving exact same-level
+      1-to-2 pairing and excluding root targets;
+  - partition-local exact counts (`LeafCounter` presence **iff** level 1),
+    `LeafCenter` presence **iff** level 1, internal `Header::child_digest`
+    agreement with folded `ChildEntry` digests, contiguous bounded `ChildDelta`
+    epoch windows (`<= CHILD_DELTA_WINDOW`), absence of `ChildDelta` keys on
+    leaves, and `KeyAllocator` high-water marks covering every `TreeId`,
+    `PartitionKey`, and transition target.
 - **`Index::verify_tree`**: audits one Tree Key's `TreeManifest`,
   `TreeReverse`, `LeafCounter`s, partition bodies, topology, counts, digests,
-  and deltas without scanning unrelated trees or `RecordGroup` (and on a
-  zero-Tree-Key index still audits `TreeId(1)` even if `TreeManifest` is
-  missing or corrupt).
+  and deltas in `O(1)` RAM without scanning unrelated trees or `RecordGroup`
+  (and on a zero-Tree-Key index still audits `TreeId(1)` even if `TreeManifest`
+  is missing or corrupt).
 - **`Index::verify_partition`**: audits one partition in a single short
   snapshot (`TreeManifest`, `TreeReverse`, Header, root-flag agreement with
-  `TreeManifest.root`, `LeafCounter`, `LeafCenter`,
-  counts, digests, and deltas; on a zero-Tree-Key index still audits `TreeId(1)`
-  even if `TreeManifest` is missing or corrupt) and, for a Leaf Partition,
-  performs batched
-  `batch_get` reads of every entry's `VectorRecord` and `RecordLocation` to
-  prove bidirectional `RecordLocation == (tree_id, partition)` agreement, exact
-  Tree Key and non-Tree-Key field projection equality, and **100% bit-exact
-  RaBitQ code bytes** re-encoded against `LeafCenter`.
+  `TreeManifest.root`, `LeafCounter`, `LeafCenter`, counts, digests, and
+  deltas; on a zero-Tree-Key index still audits `TreeId(1)` even if
+  `TreeManifest` is missing or corrupt) and, for a Leaf Partition, performs
+  batched `batch_get` reads of every entry's `VectorRecord` and
+  `RecordLocation` to prove bidirectional `RecordLocation == (tree_id,
+  partition)` agreement, exact Tree Key and non-Tree-Key field projection
+  equality, and **100% bit-exact RaBitQ code bytes** re-encoded against
+  `LeafCenter`. This is the documented live-sampling mechanism for continuous
+  production monitoring.
+- **Distributed range-sharded verification (`plan_verify_shards`,
+  `verify_shard`, `merge_verify_shards`)**: decomposes the exact `O(1)`-RAM
+  full audit across parallel workers for 1B–10B clusters (35–100 TB):
+  - `VerifyShardRange` partitions the entire index keyspace without gaps or
+    overlaps into three slice kinds: one `Metadata` shard (`IndexIdAllocator`,
+    `0x00` Manifest range, `0x03` `TreeManifest`, `0x04` `TreeReverse`, `0x06`
+    `BuildState`, `0x07` `KeyAllocator`, `0x08` `MaintenanceHint`, and
+    unassigned families `0x09..`), `Records { start, end }` slices over
+    `RecordGroup` (`0x01`, aligned on escaped Record ID bounds so a Record
+    Group never splits across shards), and `Partitions { start, end }` slices
+    over `Partition` (`0x05`) merged with aligned `LeafCounter` (`0x02`) and a
+    read-only `TreeReverse` (`0x04`) lookup cursor for `tree_key_hash`.
+  - `Index::plan_verify_shards(record_splits, partition_shards)` inspects
+    `KeyAllocator` and one bounded `TreeReverse` probe (1–2 RTTs, read-only) to
+    emit a complete, disjoint, gapless `Vec<VerifyShardRange>`.
+  - Each worker calls `Index::verify_shard(range, options)` and ships its
+    compact, checksummed `VerifyShardSummary` (`to_bytes`/`from_bytes`) to a
+    stateless driver running `merge_verify_shards(shards) -> Result<VerifyReport>`,
+    which rejects cross-index, cross-manifest, missing-family, gapped, or
+    overlapping shard sets (`InvalidArgument`), suppresses finalization if any
+    shard truncated (`complete: false`), and evaluates all six global
+    conservation equations plus global `max_observed_id <= KeyAllocator` in
+    `O(shards)` RAM.
 
-Under the default `VerifyMode::SingleSnapshot`, `verify` and `verify_tree` pin
-one consistent backend snapshot and fail closed on snapshot expiry, deadline,
-or cancellation without returning a cross-snapshot conclusion. Under
-`VerifyMode::Quiescent`, the scan proactively renews its `ReadTxn` snapshot at
-scan-page boundaries (re-validating the Active `IndexManifest` on each renewal)
-so large audits complete on short-snapshot backends like FoundationDB when
-writes are paused or against a read-only/restored cluster; concurrent writes or
-maintenance may produce transient false positives in `Quiescent` mode.
-`verify_partition` always runs in one single snapshot.
+Under the default `VerifyMode::SingleSnapshot`, `verify`, `verify_tree`, and
+`verify_shard` pin one consistent backend snapshot and fail closed on snapshot
+expiry, deadline, or cancellation without returning a cross-snapshot
+conclusion. Under `VerifyMode::Quiescent`, scans proactively renew their
+`ReadTxn` snapshot at scan-page boundaries (re-validating the Active
+`IndexManifest` on each renewal) so large single-worker and multi-worker audits
+complete on short-snapshot backends like FoundationDB when writes are paused or
+against a read-only/restored backup cluster; concurrent writes or maintenance
+may produce transient false positives in `Quiescent` mode. `verify_partition`
+always runs in one single snapshot.
 
 `VerifyReport` includes `complete`, coarse issue kinds (`InvalidEncoding`,
 `Reachability`, `Membership`, `CountMismatch`, `RecordProjectionMismatch`) with
-safe identifiers, and topology/actionable counts. Exhausting object/issue/memory
-caps stops the audit with `complete: false`.
+safe identifiers, and topology/actionable counts. Because `verify` and
+`merge_verify_shards` do not retain per-record, per-tree, or per-partition maps
+in memory, cross-partition and cross-range conservation mismatches report
+`partition_key: None` / `record_id: None`; use scoped `verify_tree` and
+`verify_partition` to pinpoint individual trees, partitions, or records.
+Exhausting object/issue/memory caps stops the audit with `complete: false`.
 
 ## 7. Operational limitations
 
@@ -296,8 +338,10 @@ caps stops the audit with `complete: false`.
   `BlockingPool::wait_for_idle`); dropping a final handle without `shutdown`
   detaches native cleanup.
 - Verification has no repair mode; full-index `VerifyMode::Quiescent` audits
-  assume writes are paused (or target a read-only/restored cluster), while live
-  FoundationDB audits use scoped `verify_partition` and `verify_tree`.
+  (single-worker or range-sharded across parallel workers at 1B–10B scale)
+  assume writes are paused or target a read-only/restored backup cluster, while
+  live FoundationDB monitoring uses scoped `verify_partition` sampling (and
+  `verify_tree` for small trees).
 - Search quality depends on budgets and distribution; KTANN publishes measured
   baselines rather than an unsupported SLA.
 - Rollback means switching externally to a separate Logical Index; persistent

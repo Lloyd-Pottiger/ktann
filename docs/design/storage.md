@@ -342,6 +342,9 @@ Bulk Build stage artifacts and tokens use `storage::FORMAT_VERSION = 1`:
   entries.
 - **Unit Receipt digests**: [multiset digests](#homomorphic-multiset-digest)
   carried inside opaque Unit Receipts and never persisted in the backend.
+- **Distributed verify frames (`KTANNVF`)**: `VerifyShardRange` (kind `1`) and
+  `VerifyShardSummary` (kind `2`) use `KTANNVF`, big-endian `FORMAT_VERSION`,
+  kind byte, canonical big-endian body, and trailing 8-byte `xxh3_64` checksum.
 
 #### Homomorphic multiset digest
 
@@ -362,6 +365,10 @@ width the index dimension fixes), and canonical `f64` bits (`-0.0` folded into
 | `3` | `BulkMembership` | `(tree_id, leaf_pk, record_id, leaf fields)` |
 | `4` | `VerifyMembership` | `(tree_id, leaf_pk, record_id)` |
 | `5` | `VerifyProjection` | `(tree_id, leaf_pk, record_id, 16-byte fields fingerprint, 32-byte Tree Key hash)` |
+| `6` | `VerifyTreeBinding` | `(tree_id, 32-byte Tree Key hash)` (`TreeManifest` <-> `TreeReverse` bijection) |
+| `7` | `VerifyTreeRoot` | `(tree_id, root_pk)` (`TreeManifest.root` <-> `is_root` `PartitionHeader`) |
+| `8` | `VerifyEdge` | `(tree_id, pk, level)` (non-root `PartitionHeader` <-> incoming `ChildEntry`) |
+| `9` | `VerifySplitPair` | `(tree_id, source_pk, target_pk, level)` (`DrainingSplit` <-> `ReceivingSplit`) |
 
 Golden tests pin the `ChildEntry` and Bulk Build element hashes. Digests detect
 bugs and corruption, not adversarial writers.

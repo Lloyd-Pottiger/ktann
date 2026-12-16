@@ -13,9 +13,10 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use ktann::api::{
-    CompareOp, DataType, ErrorKind, FieldId, FieldSchema, Index, IndexConfig, Metric, Mutation,
-    OperationOptions, PartitionKey, Predicate, Record, RuntimeConfig, SearchRequest, Value,
-    VerifyIssueKind, VerifyMode, VerifyOptions, VerifyReport,
+    BulkBuildOptions, BulkWorkerOptions, CompareOp, DataType, ErrorKind, FieldId, FieldSchema,
+    Index, IndexConfig, Metric, Mutation, OperationOptions, PartitionKey, Predicate, Record,
+    RuntimeConfig, SearchRequest, TreeId, Value, VerifyIssueKind, VerifyMode, VerifyOptions,
+    VerifyReport, VerifyShardRange, VerifyShardSummary, merge_verify_shards,
 };
 use ktann::maintenance::merge;
 use ktann::maintenance::split::{self, Advance};
@@ -600,11 +601,23 @@ async fn invalid_parent_hint_and_unknown_subkind_are_verified() {
         .await
         .expect("verify");
     assert!(
-        report.issues.iter().any(|issue| {
-            issue.kind == VerifyIssueKind::Membership && issue.partition_key == Some(pk(1))
-        }),
+        report
+            .issues
+            .iter()
+            .any(|issue| issue.kind == VerifyIssueKind::Membership),
         "expected Membership on root with non-zero parent_hint, got {:?}",
         report.issues
+    );
+    let scoped_root = index
+        .verify_tree(&[Value::I64(1)], VerifyOptions::default())
+        .await
+        .expect("verify_tree bad root");
+    assert!(
+        scoped_root.issues.iter().any(|issue| {
+            issue.kind == VerifyIssueKind::Membership && issue.partition_key == Some(pk(1))
+        }),
+        "expected scoped verify_tree to pinpoint Membership on root pk(1), got {:?}",
+        scoped_root.issues
     );
 
     // Removed PartitionState::Merging wire tag (3) on root fails closed as InvalidEncoding.
@@ -823,7 +836,14 @@ async fn duplicate_incoming_child_reference_is_membership() {
         .expect("verify");
     assert!(report.complete);
     assert_eq!(kinds(&report), vec![VerifyIssueKind::Membership]);
-    assert_eq!(report.issues[0].partition_key, Some(leaf_a));
+    assert_eq!(report.issues[0].partition_key, None);
+    let tree_report = index
+        .verify_tree(&[Value::I64(1)], VerifyOptions::default())
+        .await
+        .expect("verify_tree");
+    assert!(tree_report.complete);
+    assert_eq!(kinds(&tree_report), vec![VerifyIssueKind::Membership]);
+    assert_ne!(tree_report.issues[0].tree_key_hash, [0; 32]);
     runtime.shutdown().await.expect("shutdown");
 }
 
@@ -2279,11 +2299,21 @@ async fn tree_id_bijection_and_cross_tree_binding_invariants_are_verified() {
     let compound_kinds = kinds(&compound);
     assert!(
         compound_kinds.contains(&VerifyIssueKind::Reachability)
-            && compound_kinds.contains(&VerifyIssueKind::Membership)
             && compound_kinds.contains(&VerifyIssueKind::RecordProjectionMismatch),
-        "compound corruption must report Reachability, Membership, and RecordProjectionMismatch without masking, got {:?}",
+        "compound corruption must report Reachability and RecordProjectionMismatch without masking, got {:?}",
         compound.issues
     );
+    // Scoped verify_tree pinpoints each tree's exact reverse defect independently.
+    let scoped_t1 = index
+        .verify_tree(&[Value::I64(1)], VerifyOptions::default())
+        .await
+        .expect("verify_tree tid1");
+    assert!(scoped_t1.complete && kinds(&scoped_t1).contains(&VerifyIssueKind::Reachability));
+    let scoped_t2 = index
+        .verify_tree(&[Value::I64(2)], VerifyOptions::default())
+        .await
+        .expect("verify_tree tid2");
+    assert!(scoped_t2.complete && kinds(&scoped_t2).contains(&VerifyIssueKind::Membership));
     // Restore clean state.
     typed_put(
         &backend,
@@ -2463,6 +2493,1023 @@ async fn zero_tree_key_missing_tree_manifest_is_caught_by_scoped_verify() {
         "verify_partition must still audit TreeId(1) when zero-TK TreeManifest is missing: {:?}",
         scoped_part.issues
     );
+
+    runtime.shutdown().await.expect("shutdown");
+}
+
+/// Executes a full shard schedule through `to_bytes`/`from_bytes` wire
+/// round-trips and reduces summaries in reversed order to prove determinism.
+async fn run_sharded_verify(
+    index: &Index<MemoryBackend>,
+    plan: Vec<VerifyShardRange>,
+    options: VerifyOptions,
+) -> VerifyReport {
+    let mut summaries = Vec::with_capacity(plan.len());
+    for range in plan {
+        let encoded_range = range.to_bytes().expect("encode range");
+        let decoded_range = VerifyShardRange::from_bytes(&encoded_range).expect("decode range");
+        assert_eq!(decoded_range, range);
+        let summary = index
+            .verify_shard(decoded_range, options.clone())
+            .await
+            .expect("verify_shard");
+        let encoded_summary = summary.to_bytes().expect("encode summary");
+        let decoded_summary =
+            VerifyShardSummary::from_bytes(&encoded_summary).expect("decode summary");
+        assert_eq!(decoded_summary, summary);
+        summaries.push(decoded_summary);
+    }
+    // Reverse order to prove reducer output is independent of worker arrival order.
+    summaries.reverse();
+    merge_verify_shards(summaries).expect("merge_verify_shards")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn o1_streaming_topology_catches_every_corruption_class() {
+    use ktann::storage::values::{
+        ChildDelta, KeyAllocator, LeafCenterValue, PartitionCentroid, StoredHeader, TreeManifest,
+        child_entry_digest,
+    };
+
+    let build_split_tree = || async {
+        let (backend, runtime, index) = setup(config_with(1, Some((1, 2)))).await;
+        insert_all(
+            &index,
+            (0..4_u32).map(|id| record(id, id as f32, 1)).collect(),
+        )
+        .await;
+        let manifest = crate::support::read_manifest(&backend, index.logical_index_id()).await;
+        let tid = tree_id_of(&backend, &manifest, &tree_key(1)).await;
+        let retry = RetryPolicy::for_fixup(&RuntimeConfig::default());
+        for _ in 0..16 {
+            let outcome = split::advance(&backend, &manifest, tid, pk(1), &retry)
+                .await
+                .expect("advance root split");
+            if matches!(outcome, Advance::Idle | Advance::Completed { .. }) {
+                break;
+            }
+        }
+        (backend, runtime, index, manifest, tid)
+    };
+
+    async fn assert_all_modes_detect(
+        index: &Index<MemoryBackend>,
+        expected: VerifyIssueKind,
+        label: &str,
+    ) {
+        let full = index
+            .verify(VerifyOptions::default())
+            .await
+            .expect("full verify");
+        assert!(
+            full.complete && kinds(&full).contains(&expected),
+            "{label}: full verify expected {expected:?}, got {:?}",
+            full.issues
+        );
+        let tree = index
+            .verify_tree(&[Value::I64(1)], VerifyOptions::default())
+            .await
+            .expect("verify_tree");
+        assert!(
+            tree.complete && kinds(&tree).contains(&expected),
+            "{label}: verify_tree expected {expected:?}, got {:?}",
+            tree.issues
+        );
+        let plan = index
+            .plan_verify_shards(&[rid(2)], 4)
+            .await
+            .expect("plan shards");
+        let sharded = run_sharded_verify(index, plan, VerifyOptions::default()).await;
+        assert!(
+            sharded.complete && kinds(&sharded).contains(&expected),
+            "{label}: sharded verify expected {expected:?}, got {:?}",
+            sharded.issues
+        );
+        assert_eq!(sharded.objects, full.objects, "{label}: objects parity");
+        assert_eq!(sharded.topology, full.topology, "{label}: topology parity");
+    }
+
+    // 1. Orphan non-root partition (no incoming ChildEntry from parent).
+    {
+        let (backend, runtime, index, manifest, tid) = build_split_tree().await;
+        let id = index.logical_index_id();
+        let listed = audit::list_partitions(&backend, id).await.expect("list");
+        let root_pk = listed
+            .iter()
+            .find(|(_, _, h)| h.level() == 2)
+            .map(|(_, p, _)| *p)
+            .expect("root");
+        let orphan = pk(root_pk.get() + 50);
+        typed_put(
+            &backend,
+            &manifest,
+            LogicalKey::KeyAllocator(id),
+            PersistentValue::KeyAllocator(KeyAllocator::new(orphan.get()).expect("hw")),
+        )
+        .await;
+        for (k, v) in header_entries(
+            id,
+            tid,
+            orphan,
+            PartitionHeader::new(1, 0, 1, Some(root_pk), PartitionTransition::Ready).expect("hdr"),
+        ) {
+            typed_put(&backend, &manifest, k, v).await;
+        }
+        typed_put(
+            &backend,
+            &manifest,
+            LogicalKey::LeafCenter {
+                index: id,
+                tree_id: tid,
+                partition: orphan,
+            },
+            PersistentValue::LeafCenter(LeafCenterValue::quantize(&[0.0]).expect("center")),
+        )
+        .await;
+        assert_all_modes_detect(&index, VerifyIssueKind::Reachability, "orphan partition").await;
+        runtime.shutdown().await.expect("shutdown");
+    }
+
+    // 2. Dangling ChildEntry (parent points to nonexistent child with matching
+    //    entry_count and child_digest).
+    {
+        let (backend, runtime, index, manifest, tid) = build_split_tree().await;
+        let id = index.logical_index_id();
+        let listed = audit::list_partitions(&backend, id).await.expect("list");
+        let (root_pk, root_hdr) = listed
+            .iter()
+            .find(|(_, _, h)| h.level() == 2)
+            .map(|(_, p, h)| (*p, *h))
+            .expect("root");
+        let ghost = pk(root_pk.get() + 50);
+        let centroid = PartitionCentroid::new(&[9.0]).expect("centroid");
+        let new_digest = (MultisetDigest::from_be_bytes(root_hdr.child_digest())
+            + child_entry_digest(ghost, &centroid))
+        .to_be_bytes();
+        typed_put(
+            &backend,
+            &manifest,
+            LogicalKey::KeyAllocator(id),
+            PersistentValue::KeyAllocator(KeyAllocator::new(ghost.get()).expect("hw")),
+        )
+        .await;
+        typed_put(
+            &backend,
+            &manifest,
+            LogicalKey::Header {
+                index: id,
+                tree_id: tid,
+                partition: root_pk,
+            },
+            PersistentValue::PartitionHeader(StoredHeader::from(
+                PartitionHeader::new_internal(
+                    2,
+                    root_hdr.entry_count() + 1,
+                    root_hdr.cache_epoch(),
+                    None,
+                    PartitionTransition::Ready,
+                    new_digest,
+                )
+                .expect("hdr"),
+            )),
+        )
+        .await;
+        typed_put(
+            &backend,
+            &manifest,
+            LogicalKey::ChildEntry {
+                index: id,
+                tree_id: tid,
+                partition: root_pk,
+                child: ghost,
+            },
+            PersistentValue::ChildEntry(ChildEntry::from_centroid(centroid)),
+        )
+        .await;
+        assert_all_modes_detect(&index, VerifyIssueKind::Membership, "dangling child edge").await;
+        runtime.shutdown().await.expect("shutdown");
+    }
+
+    // 3. Level mismatch (level-3 root holds ChildEntry directly to level-1 leaves).
+    {
+        let (backend, runtime, index, manifest, tid) = build_split_tree().await;
+        let id = index.logical_index_id();
+        let listed = audit::list_partitions(&backend, id).await.expect("list");
+        let (root_pk, root_hdr) = listed
+            .iter()
+            .find(|(_, _, h)| h.level() == 2)
+            .map(|(_, p, h)| (*p, *h))
+            .expect("root");
+        typed_put(
+            &backend,
+            &manifest,
+            LogicalKey::Header {
+                index: id,
+                tree_id: tid,
+                partition: root_pk,
+            },
+            PersistentValue::PartitionHeader(StoredHeader::from(
+                PartitionHeader::new_internal(
+                    3,
+                    root_hdr.entry_count(),
+                    root_hdr.cache_epoch(),
+                    None,
+                    PartitionTransition::Ready,
+                    root_hdr.child_digest(),
+                )
+                .expect("level-3 root"),
+            )),
+        )
+        .await;
+        assert_all_modes_detect(&index, VerifyIssueKind::Membership, "level mismatch").await;
+        runtime.shutdown().await.expect("shutdown");
+    }
+
+    // 4. TreeManifest.root mismatch (points to a nonexistent partition).
+    {
+        let (backend, runtime, index, manifest, tid) = build_split_tree().await;
+        let id = index.logical_index_id();
+        let listed = audit::list_partitions(&backend, id).await.expect("list");
+        let max_pk = listed.iter().map(|(_, p, _)| p.get()).max().expect("max");
+        let bogus_root = pk(max_pk + 10);
+        typed_put(
+            &backend,
+            &manifest,
+            LogicalKey::KeyAllocator(id),
+            PersistentValue::KeyAllocator(KeyAllocator::new(bogus_root.get()).expect("hw")),
+        )
+        .await;
+        typed_put(
+            &backend,
+            &manifest,
+            LogicalKey::TreeManifest {
+                index: id,
+                tree_key: tree_key(1),
+            },
+            PersistentValue::TreeManifest(TreeManifest::new(tid, bogus_root)),
+        )
+        .await;
+        assert_all_modes_detect(
+            &index,
+            VerifyIssueKind::Membership,
+            "manifest root mismatch",
+        )
+        .await;
+        runtime.shutdown().await.expect("shutdown");
+    }
+
+    // 5. child_digest mismatch and noncontiguous ChildDelta window.
+    {
+        let (backend, runtime, index, manifest, tid) = build_split_tree().await;
+        let id = index.logical_index_id();
+        let listed = audit::list_partitions(&backend, id).await.expect("list");
+        let (root_pk, root_hdr) = listed
+            .iter()
+            .find(|(_, _, h)| h.level() == 2)
+            .map(|(_, p, h)| (*p, *h))
+            .expect("root");
+        let mut bad_digest = root_hdr.child_digest();
+        bad_digest[0] ^= 0xFF;
+        typed_put(
+            &backend,
+            &manifest,
+            LogicalKey::Header {
+                index: id,
+                tree_id: tid,
+                partition: root_pk,
+            },
+            PersistentValue::PartitionHeader(StoredHeader::from(
+                PartitionHeader::new_internal(
+                    2,
+                    root_hdr.entry_count(),
+                    root_hdr.cache_epoch(),
+                    None,
+                    PartitionTransition::Ready,
+                    bad_digest,
+                )
+                .expect("hdr"),
+            )),
+        )
+        .await;
+        assert_all_modes_detect(&index, VerifyIssueKind::Membership, "child_digest mismatch").await;
+
+        // Restore digest and inject a noncontiguous ChildDelta epoch.
+        typed_put(
+            &backend,
+            &manifest,
+            LogicalKey::Header {
+                index: id,
+                tree_id: tid,
+                partition: root_pk,
+            },
+            PersistentValue::PartitionHeader(StoredHeader::from(root_hdr)),
+        )
+        .await;
+        typed_put(
+            &backend,
+            &manifest,
+            LogicalKey::ChildDelta {
+                index: id,
+                tree_id: tid,
+                partition: root_pk,
+                epoch: root_hdr.cache_epoch() + 5,
+            },
+            PersistentValue::ChildDelta(ChildDelta::new(vec![pk(1)], vec![]).expect("delta")),
+        )
+        .await;
+        assert_all_modes_detect(
+            &index,
+            VerifyIssueKind::Membership,
+            "noncontiguous ChildDelta",
+        )
+        .await;
+        runtime.shutdown().await.expect("shutdown");
+    }
+
+    // 6. Broken DrainingSplit / ReceivingSplit pairs (missing back-link,
+    //    orphan ReceivingSplit, level mismatch, and root target).
+    {
+        let (backend, runtime, index) = setup(config_with(1, Some((1, 2)))).await;
+        insert_all(
+            &index,
+            (0..4_u32).map(|id| record(id, id as f32, 1)).collect(),
+        )
+        .await;
+        let id = index.logical_index_id();
+        let manifest = crate::support::read_manifest(&backend, id).await;
+        let tid = tree_id_of(&backend, &manifest, &tree_key(1)).await;
+        let retry = RetryPolicy::for_fixup(&RuntimeConfig::default());
+        split::expose_targets(&backend, &manifest, tid, pk(1), &retry)
+            .await
+            .expect("expose targets");
+
+        let listed = audit::list_partitions(&backend, id).await.expect("list");
+        let (source_pk, source_hdr) = listed
+            .iter()
+            .find(|(_, _, h)| h.state() == PartitionState::DrainingSplit)
+            .map(|(_, p, h)| (*p, *h))
+            .expect("draining source");
+        let (target_pk, target_hdr) = listed
+            .iter()
+            .find(|(_, _, h)| h.state() == PartitionState::ReceivingSplit)
+            .map(|(_, p, h)| (*p, *h))
+            .expect("receiving target");
+        let root_pk = listed
+            .iter()
+            .find(|(_, _, h)| h.is_root())
+            .map(|(_, p, _)| *p)
+            .expect("root");
+
+        // 6a. Target flipped to Ready breaks DrainingSplit pairing.
+        typed_put(
+            &backend,
+            &manifest,
+            LogicalKey::Header {
+                index: id,
+                tree_id: tid,
+                partition: target_pk,
+            },
+            PersistentValue::PartitionHeader(StoredHeader::from(
+                target_hdr
+                    .with_transition(PartitionTransition::Ready)
+                    .expect("ready target"),
+            )),
+        )
+        .await;
+        assert_all_modes_detect(
+            &index,
+            VerifyIssueKind::Reachability,
+            "DrainingSplit missing target ReceivingSplit",
+        )
+        .await;
+
+        // 6b. Restore target and flip source to Ready -> orphan ReceivingSplit.
+        typed_put(
+            &backend,
+            &manifest,
+            LogicalKey::Header {
+                index: id,
+                tree_id: tid,
+                partition: target_pk,
+            },
+            PersistentValue::PartitionHeader(StoredHeader::from(target_hdr)),
+        )
+        .await;
+        typed_put(
+            &backend,
+            &manifest,
+            LogicalKey::Header {
+                index: id,
+                tree_id: tid,
+                partition: source_pk,
+            },
+            PersistentValue::PartitionHeader(StoredHeader::from(
+                source_hdr
+                    .with_transition(PartitionTransition::Ready)
+                    .expect("ready source"),
+            )),
+        )
+        .await;
+        assert_all_modes_detect(
+            &index,
+            VerifyIssueKind::Reachability,
+            "orphan ReceivingSplit",
+        )
+        .await;
+
+        // 6c. DrainingSplit naming root as one target is rejected.
+        let PartitionTransition::DrainingSplit { right, .. } = source_hdr.transition() else {
+            panic!("expected DrainingSplit");
+        };
+        typed_put(
+            &backend,
+            &manifest,
+            LogicalKey::Header {
+                index: id,
+                tree_id: tid,
+                partition: source_pk,
+            },
+            PersistentValue::PartitionHeader(StoredHeader::from(
+                source_hdr
+                    .with_transition(PartitionTransition::DrainingSplit {
+                        left: root_pk,
+                        right,
+                    })
+                    .expect("draining to root"),
+            )),
+        )
+        .await;
+        assert_all_modes_detect(
+            &index,
+            VerifyIssueKind::Reachability,
+            "DrainingSplit targeting root",
+        )
+        .await;
+
+        runtime.shutdown().await.expect("shutdown");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn o1_streaming_topology_completes_under_tight_memory_on_large_forests() {
+    // 1. Multi-thousand-partition single tree: Bulk Build 3,000 records with
+    //    leaf max=2 / internal max=4 produces >1,500 partitions across >=5
+    //    levels. Old BTreeMap<PK, PartitionSummary> + Vec<(PK, PK)> + transient
+    //    maps required >300 KiB; O(1)-RAM streaming completes under 128 KiB.
+    {
+        let backend = MemoryBackend::with_test_config(TestConfig::default());
+        let runtime =
+            Runtime::new(backend, crate::support::manual_maintenance_config()).expect("runtime");
+        let cfg = IndexConfig::new(1, Metric::L2)
+            .expect("cfg")
+            .with_leaf_partition_entries(1, 2)
+            .expect("leaf")
+            .with_internal_partition_entries(2, 4)
+            .expect("internal");
+        let total = 3_000_u32;
+        let records: Arc<Vec<Record>> = Arc::new(
+            (0..total)
+                .map(|i| {
+                    Record::new(
+                        Bytes::from(format!("r{i:06}")),
+                        Arc::from([i as f32]),
+                        vec![],
+                    )
+                    .expect("record")
+                })
+                .collect(),
+        );
+        let job = runtime
+            .start_bulk_build("large-tree", cfg, u64::from(total), [0x11; 32])
+            .await
+            .expect("start bulk build");
+        let records_src = Arc::clone(&records);
+        let index = job
+            .complete(
+                move || (*records_src).clone().into_iter().map(Ok),
+                BulkBuildOptions::default(),
+                BulkWorkerOptions::new(),
+            )
+            .await
+            .expect("complete bulk build");
+
+        let tight = VerifyOptions::default()
+            .with_memory_limit_bytes(128 * 1024)
+            .expect("mem limit");
+        let full = index.verify(tight.clone()).await.expect("full verify");
+        assert!(full.complete && full.issues.is_empty(), "{:?}", full.issues);
+        assert!(
+            full.topology.partitions >= 1_500,
+            "expected multi-thousand-partition tree, got {}",
+            full.topology.partitions
+        );
+        assert!(full.topology.max_level.unwrap_or(0) >= 4);
+
+        let tree = index
+            .verify_tree(&[], tight)
+            .await
+            .expect("verify_tree tight");
+        assert!(tree.complete && tree.issues.is_empty(), "{:?}", tree.issues);
+        assert_eq!(tree.topology.partitions, full.topology.partitions);
+        runtime.shutdown().await.expect("shutdown");
+    }
+
+    // 2. Multi-thousand-tree Sharded Forest: 1,500 distinct Tree Keys would
+    //    require >168 KiB for TopologyLedger's old BTreeMap<TreeId, ManifestEntry>
+    //    alone; O(1)-RAM directory conservation completes cleanly under 128 KiB.
+    {
+        let (_backend, runtime, index) = setup(config()).await;
+        let trees = 1_500_u32;
+        insert_all(
+            &index,
+            (0..trees)
+                .map(|i| record(i, i as f32, i64::from(i)))
+                .collect(),
+        )
+        .await;
+        let tight = VerifyOptions::default()
+            .with_memory_limit_bytes(128 * 1024)
+            .expect("mem limit");
+        let full = index.verify(tight).await.expect("multi-tree verify");
+        assert!(full.complete && full.issues.is_empty(), "{:?}", full.issues);
+        assert_eq!(full.topology.trees, u64::from(trees));
+        assert_eq!(full.topology.partitions, u64::from(trees));
+        runtime.shutdown().await.expect("shutdown");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn distributed_sharded_verify_matches_full_verify_on_clean_and_corrupted_indexes() {
+    // Keyed multi-tree index with embedded 0x00 Record IDs, OpaquePayloads,
+    // multi-level trees, and an active in-flight split.
+    let (backend, runtime, index) = setup(config_with(1, Some((1, 2)))).await;
+    let mut records = Vec::new();
+    for i in 0..24_u32 {
+        let id = if i % 4 == 0 {
+            Bytes::from(vec![b'a', 0x00, i as u8, 0x00])
+        } else {
+            Bytes::from(format!("rec-{i:03}"))
+        };
+        let mut rec = Record::new(
+            id,
+            Arc::from([i as f32]),
+            vec![Value::I64(i64::from(i % 3)), Value::I64(i64::from(i))],
+        )
+        .expect("record");
+        if i % 3 == 0 {
+            rec = rec
+                .with_payload(Bytes::from(format!("payload-{i}")))
+                .expect("payload");
+        }
+        records.push(rec);
+    }
+    insert_all(&index, records).await;
+
+    let id = index.logical_index_id();
+    let manifest = crate::support::read_manifest(&backend, id).await;
+    let tid0 = tree_id_of(&backend, &manifest, &tree_key(0)).await;
+    let tid1 = tree_id_of(&backend, &manifest, &tree_key(1)).await;
+    let retry = RetryPolicy::for_fixup(&RuntimeConfig::default());
+    // Split tree 0 to convergence (multi-level) and leave tree 1 mid-drain
+    // (DrainingSplit + ReceivingSplit) so split pairs span separate partition shards.
+    for _ in 0..32 {
+        let outcome = split::advance(&backend, &manifest, tid0, pk(1), &retry)
+            .await
+            .expect("split tid0");
+        if matches!(outcome, Advance::Idle | Advance::Completed { .. }) {
+            break;
+        }
+    }
+    split::expose_targets(&backend, &manifest, tid1, pk(1), &retry)
+        .await
+        .expect("expose tid1");
+    split::drain_batch(&backend, &manifest, tid1, pk(1), &retry)
+        .await
+        .expect("drain tid1");
+
+    let full = index
+        .verify(VerifyOptions::default())
+        .await
+        .expect("full verify");
+    assert!(full.complete && full.issues.is_empty(), "{:?}", full.issues);
+    assert!(full.topology.partition_states.draining_split > 0);
+    assert!(full.topology.partition_states.receiving_split > 0);
+
+    // Split Records right on 0x00-containing boundaries and split Partitions
+    // across many shards (including inside the mid-drain split family).
+    let record_splits = vec![
+        Bytes::from_static(b"a\x00\x04"),
+        Bytes::from_static(b"rec-005"),
+        Bytes::from_static(b"rec-015"),
+    ];
+    for mode in [VerifyMode::SingleSnapshot, VerifyMode::Quiescent] {
+        for partition_shards in [1, 3, 8, 16] {
+            let plan = index
+                .plan_verify_shards(&record_splits, partition_shards)
+                .await
+                .expect("plan shards");
+            let sharded =
+                run_sharded_verify(&index, plan, VerifyOptions::default().with_mode(mode)).await;
+            assert!(
+                sharded.complete && sharded.issues.is_empty(),
+                "mode={mode:?} partition_shards={partition_shards} issues={:?}",
+                sharded.issues
+            );
+            assert_eq!(sharded.objects, full.objects);
+            assert_eq!(sharded.topology, full.topology);
+        }
+    }
+
+    // Cross-shard KeyAllocator regression is caught identically to Index::verify.
+    typed_put(
+        &backend,
+        &manifest,
+        LogicalKey::KeyAllocator(id),
+        PersistentValue::KeyAllocator(
+            ktann::storage::values::KeyAllocator::new(1).expect("low hw"),
+        ),
+    )
+    .await;
+    let plan = index
+        .plan_verify_shards(&record_splits, 4)
+        .await
+        .expect("plan with low hw");
+    let full_low_hw = index
+        .verify(VerifyOptions::default())
+        .await
+        .expect("full low hw");
+    let sharded_low_hw = run_sharded_verify(&index, plan, VerifyOptions::default()).await;
+    assert!(full_low_hw.complete && kinds(&full_low_hw).contains(&VerifyIssueKind::CountMismatch));
+    assert!(
+        sharded_low_hw.complete && kinds(&sharded_low_hw).contains(&VerifyIssueKind::CountMismatch)
+    );
+    assert_eq!(sharded_low_hw.objects, full_low_hw.objects);
+
+    // Also verify zero-Tree-Key multi-level index planning and sharded parity.
+    let zero_cfg = IndexConfig::new(1, Metric::L2)
+        .expect("zero cfg")
+        .with_leaf_partition_entries(1, 2)
+        .expect("leaf")
+        .with_internal_partition_entries(2, 4)
+        .expect("internal");
+    let zero_index = runtime
+        .create_index("zero-tk-sharded", zero_cfg)
+        .await
+        .expect("create zero-tk");
+    for i in 0..10_u32 {
+        zero_index
+            .insert(Record::new(rid(i), Arc::from([i as f32]), vec![]).expect("rec"))
+            .await
+            .expect("insert");
+    }
+    let zero_manifest =
+        crate::support::read_manifest(&backend, zero_index.logical_index_id()).await;
+    for _ in 0..16 {
+        let outcome = split::advance(
+            &backend,
+            &zero_manifest,
+            TreeId::new(1).expect("t1"),
+            pk(1),
+            &retry,
+        )
+        .await
+        .expect("split zero-tk");
+        if matches!(outcome, Advance::Idle | Advance::Completed { .. }) {
+            break;
+        }
+    }
+    let zero_full = zero_index
+        .verify(VerifyOptions::default())
+        .await
+        .expect("zero full");
+    let zero_plan = zero_index
+        .plan_verify_shards(&[rid(5)], 6)
+        .await
+        .expect("zero plan");
+    let zero_sharded = run_sharded_verify(&zero_index, zero_plan, VerifyOptions::default()).await;
+    assert!(zero_sharded.complete && zero_sharded.issues.is_empty());
+    assert_eq!(zero_sharded.objects, zero_full.objects);
+    assert_eq!(zero_sharded.topology, zero_full.topology);
+
+    // Keyed forest with more trees than `partition_shards` splits on real TreeIds
+    // so every planned partition shard receives work even with KeyPool overshoot.
+    let many_trees = runtime
+        .create_index("many-trees-sharded", config())
+        .await
+        .expect("create many trees");
+    insert_all(
+        &many_trees,
+        (0..12_u32)
+            .map(|i| record(i, i as f32, i64::from(i)))
+            .collect(),
+    )
+    .await;
+    let mt_plan = many_trees
+        .plan_verify_shards(&[], 4)
+        .await
+        .expect("many trees plan");
+    let mut non_empty_part_shards = 0_usize;
+    let mut mt_summaries = Vec::with_capacity(mt_plan.len());
+    for range in mt_plan {
+        let summary = many_trees
+            .verify_shard(range, VerifyOptions::default())
+            .await
+            .expect("verify shard");
+        if matches!(summary.range(), VerifyShardRange::Partitions { .. })
+            && summary.topology().partitions > 0
+        {
+            non_empty_part_shards += 1;
+        }
+        mt_summaries.push(summary);
+    }
+    assert_eq!(
+        non_empty_part_shards, 4,
+        "every planned partition shard should receive trees"
+    );
+    let mt_report = merge_verify_shards(mt_summaries).expect("merge many trees");
+    assert!(mt_report.complete && mt_report.issues.is_empty());
+    assert_eq!(mt_report.topology.trees, 12);
+
+    runtime.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn merge_verify_shards_planner_and_wire_codecs_fail_closed() {
+    let (backend, runtime, index, _manifest) = two_record_setup().await;
+    let other_index = runtime
+        .create_index("other", config())
+        .await
+        .expect("other index");
+
+    // 1. VerifyShardRange validation rejects empty, oversized, and inverted bounds.
+    let bad_ranges = [
+        VerifyShardRange::Records {
+            start: Some(Bytes::new()),
+            end: None,
+        },
+        VerifyShardRange::Records {
+            start: None,
+            end: Some(Bytes::from(vec![b'x'; 1_025])),
+        },
+        VerifyShardRange::Records {
+            start: Some(Bytes::from_static(b"b")),
+            end: Some(Bytes::from_static(b"a")),
+        },
+        VerifyShardRange::Records {
+            start: Some(Bytes::from_static(b"a")),
+            end: Some(Bytes::from_static(b"a")),
+        },
+        VerifyShardRange::Partitions {
+            start: Some((TreeId::new(2).unwrap(), pk(1))),
+            end: Some((TreeId::new(1).unwrap(), pk(9))),
+        },
+        VerifyShardRange::Partitions {
+            start: Some((TreeId::new(1).unwrap(), pk(5))),
+            end: Some((TreeId::new(1).unwrap(), pk(5))),
+        },
+    ];
+    for bad in bad_ranges {
+        assert_eq!(
+            bad.validate().unwrap_err().kind(),
+            ErrorKind::InvalidArgument
+        );
+        assert_eq!(
+            bad.to_bytes().unwrap_err().kind(),
+            ErrorKind::InvalidArgument
+        );
+        assert_eq!(
+            index
+                .verify_shard(bad, VerifyOptions::default())
+                .await
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidArgument
+        );
+    }
+
+    // 2. plan_verify_shards input validation.
+    for (splits, part_shards) in [
+        (vec![], 0_usize),
+        (vec![], 65_537_usize),
+        (vec![Bytes::new()], 1),
+        (vec![Bytes::from_static(b"b"), Bytes::from_static(b"a")], 1),
+        (vec![Bytes::from_static(b"a"), Bytes::from_static(b"a")], 1),
+    ] {
+        assert_eq!(
+            index
+                .plan_verify_shards(&splits, part_shards)
+                .await
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidArgument
+        );
+    }
+
+    // 3. Collect valid baseline shards for coverage rejection checks.
+    let meta = index
+        .verify_shard(VerifyShardRange::Metadata, VerifyOptions::default())
+        .await
+        .expect("meta");
+    let rec_all = index
+        .verify_shard(
+            VerifyShardRange::Records {
+                start: None,
+                end: None,
+            },
+            VerifyOptions::default(),
+        )
+        .await
+        .expect("rec all");
+    let rec_lo = index
+        .verify_shard(
+            VerifyShardRange::Records {
+                start: None,
+                end: Some(Bytes::from_static(b"r1")),
+            },
+            VerifyOptions::default(),
+        )
+        .await
+        .expect("rec lo");
+    let rec_hi_gap = index
+        .verify_shard(
+            VerifyShardRange::Records {
+                start: Some(Bytes::from_static(b"r2")),
+                end: None,
+            },
+            VerifyOptions::default(),
+        )
+        .await
+        .expect("rec hi gap");
+    let rec_hi_overlap = index
+        .verify_shard(
+            VerifyShardRange::Records {
+                start: Some(Bytes::from_static(b"r0")),
+                end: None,
+            },
+            VerifyOptions::default(),
+        )
+        .await
+        .expect("rec hi overlap");
+    let part_all = index
+        .verify_shard(
+            VerifyShardRange::Partitions {
+                start: None,
+                end: None,
+            },
+            VerifyOptions::default(),
+        )
+        .await
+        .expect("part all");
+    let t1 = TreeId::new(1).unwrap();
+    let part_lo = index
+        .verify_shard(
+            VerifyShardRange::Partitions {
+                start: None,
+                end: Some((t1, pk(5))),
+            },
+            VerifyOptions::default(),
+        )
+        .await
+        .expect("part lo");
+    let part_hi_gap = index
+        .verify_shard(
+            VerifyShardRange::Partitions {
+                start: Some((t1, pk(6))),
+                end: None,
+            },
+            VerifyOptions::default(),
+        )
+        .await
+        .expect("part hi gap");
+    let part_hi_overlap = index
+        .verify_shard(
+            VerifyShardRange::Partitions {
+                start: Some((t1, pk(4))),
+                end: None,
+            },
+            VerifyOptions::default(),
+        )
+        .await
+        .expect("part hi overlap");
+    let other_meta = other_index
+        .verify_shard(VerifyShardRange::Metadata, VerifyOptions::default())
+        .await
+        .expect("other meta");
+
+    // Empty, missing family, duplicate Metadata, cross-index, gapped, and overlapping sets all fail.
+    let invalid_sets: Vec<Vec<VerifyShardSummary>> = vec![
+        vec![],
+        vec![rec_all.clone(), part_all.clone()], // missing Metadata
+        vec![
+            meta.clone(),
+            meta.clone(),
+            rec_all.clone(),
+            part_all.clone(),
+        ], // dup Metadata
+        vec![meta.clone(), part_all.clone()],    // missing Records
+        vec![meta.clone(), rec_all.clone()],     // missing Partitions
+        vec![other_meta, rec_all.clone(), part_all.clone()], // cross-index
+        vec![meta.clone(), rec_lo.clone(), part_all.clone()], // trailing Record gap
+        vec![meta.clone(), rec_hi_gap.clone(), part_all.clone()], // leading Record gap
+        vec![meta.clone(), rec_lo.clone(), rec_hi_gap, part_all.clone()], // middle Record gap
+        vec![meta.clone(), rec_lo, rec_hi_overlap, part_all.clone()], // overlapping Records
+        vec![
+            meta.clone(),
+            rec_all.clone(),
+            rec_all.clone(),
+            part_all.clone(),
+        ], // duplicate unbounded Records
+        vec![meta.clone(), rec_all.clone(), part_lo.clone(), part_hi_gap], // Partition gap
+        vec![meta.clone(), rec_all.clone(), part_lo, part_hi_overlap], // Partition overlap
+    ];
+    for set in invalid_sets {
+        assert_eq!(
+            merge_verify_shards(set).unwrap_err().kind(),
+            ErrorKind::InvalidArgument
+        );
+    }
+
+    // 4. Truncated shard stops global finalization without inventing false conservation issues.
+    let truncated_rec = index
+        .verify_shard(
+            VerifyShardRange::Records {
+                start: None,
+                end: None,
+            },
+            VerifyOptions::default()
+                .with_object_limit(1)
+                .expect("limit"),
+        )
+        .await
+        .expect("truncated rec");
+    assert!(!truncated_rec.complete());
+    let truncated_report =
+        merge_verify_shards([meta.clone(), truncated_rec, part_all.clone()]).expect("merge");
+    assert!(!truncated_report.complete);
+    assert!(
+        truncated_report.issues.is_empty(),
+        "truncated merge must not invent cross-shard conservation findings: {:?}",
+        truncated_report.issues
+    );
+
+    // 5. Wire codec fail-closed checks (magic, version, checksum, truncation, trailing bytes).
+    let encoded_range = VerifyShardRange::Records {
+        start: Some(Bytes::from_static(b"a")),
+        end: Some(Bytes::from_static(b"z")),
+    }
+    .to_bytes()
+    .expect("encode range");
+    let encoded_summary = meta.to_bytes().expect("encode summary");
+    for encoded in [&encoded_range, &encoded_summary] {
+        // Bad magic -> Corruption
+        let mut bad_magic = encoded.to_vec();
+        bad_magic[0] ^= 0xFF;
+        assert_eq!(
+            VerifyShardRange::from_bytes(&bad_magic)
+                .or_else(|_| VerifyShardSummary::from_bytes(&bad_magic)
+                    .map(|_| VerifyShardRange::Metadata))
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Corruption
+        );
+        // Wrong format version -> UnsupportedFormat
+        let mut bad_ver = encoded.to_vec();
+        bad_ver[8] ^= 0x01;
+        let ver_err = if std::ptr::eq(encoded, &encoded_range) {
+            VerifyShardRange::from_bytes(&bad_ver).unwrap_err()
+        } else {
+            VerifyShardSummary::from_bytes(&bad_ver).unwrap_err()
+        };
+        assert_eq!(ver_err.kind(), ErrorKind::UnsupportedFormat);
+        // Flipped checksum bit -> Corruption
+        let mut bad_crc = encoded.to_vec();
+        *bad_crc.last_mut().unwrap() ^= 0x01;
+        let crc_err = if std::ptr::eq(encoded, &encoded_range) {
+            VerifyShardRange::from_bytes(&bad_crc).unwrap_err()
+        } else {
+            VerifyShardSummary::from_bytes(&bad_crc).unwrap_err()
+        };
+        assert_eq!(crc_err.kind(), ErrorKind::Corruption);
+        // Trailing byte -> Corruption
+        let mut trailing = encoded.to_vec();
+        trailing.push(0x00);
+        let tr_err = if std::ptr::eq(encoded, &encoded_range) {
+            VerifyShardRange::from_bytes(&trailing).unwrap_err()
+        } else {
+            VerifyShardSummary::from_bytes(&trailing).unwrap_err()
+        };
+        assert_eq!(tr_err.kind(), ErrorKind::Corruption);
+    }
+
+    // 6. Missing KeyAllocator: planner still succeeds (falling back to 1 partition
+    //    shard) so sharded verify can diagnose and report Reachability.
+    raw_delete(&backend, keys::key_allocator_key(index.logical_index_id())).await;
+    let fallback_plan = index
+        .plan_verify_shards(&[], 4)
+        .await
+        .expect("planner fallback on missing allocator");
+    let diag = run_sharded_verify(&index, fallback_plan, VerifyOptions::default()).await;
+    assert!(diag.complete && kinds(&diag).contains(&VerifyIssueKind::Reachability));
 
     runtime.shutdown().await.expect("shutdown");
 }

@@ -52,7 +52,21 @@ impl<B: Backend> Index<B> {
         partition: PartitionKey,
         options: VerifyOptions,
     ) -> Result<VerifyReport>;
+    pub async fn verify_shard(
+        &self,
+        range: VerifyShardRange,
+        options: VerifyOptions,
+    ) -> Result<VerifyShardSummary>;
+    pub async fn plan_verify_shards(
+        &self,
+        record_splits: &[Bytes],
+        partition_shards: usize,
+    ) -> Result<Vec<VerifyShardRange>>;
 }
+
+pub fn merge_verify_shards(
+    shards: impl IntoIterator<Item = VerifyShardSummary>,
+) -> Result<VerifyReport>;
 ```
 
 Deadline and cancellation are handle-scoped: `Runtime`, `Index`, and
@@ -575,6 +589,17 @@ attributable to one partition or Vector Record. Scoped
 `verify_tree` and `verify_partition` accept `tree_key: &[Value]` (matching
 `config.tree_key_fields()`, `&[]` for zero-Tree-Key indexes) and validate it
 before touching storage.
+
+For parallel multi-worker verification of 1B–10B clusters,
+`Index::plan_verify_shards` builds a complete, disjoint, gapless schedule of
+`VerifyShardRange` (`Metadata`, `Records { start, end }`, and
+`Partitions { start, end }` keyed by `(TreeId, PartitionKey)`),
+`Index::verify_shard` audits one range in `O(1)` RAM and returns a compact
+`VerifyShardSummary`, and the pure reducer `merge_verify_shards` validates
+coverage and evaluates all global conservation equations into a `VerifyReport`.
+Both `VerifyShardRange` and `VerifyShardSummary` expose canonical versioned,
+checksummed `to_bytes`/`from_bytes` wire codecs and redact Record IDs in
+`Debug`.
 
 `VerifyOptions` bounds issues, visited logical objects, and resident memory,
 and selects the snapshot mode (`VerifyMode::SingleSnapshot` default or

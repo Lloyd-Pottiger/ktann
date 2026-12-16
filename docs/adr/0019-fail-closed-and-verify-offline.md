@@ -34,9 +34,15 @@ naturally encountered malformed encoding or invariant mismatch fails closed as
     Tree Key — until the index is repaired.
 
 Verification is therefore a separate, bounded, strictly read-only audit rather
-than a hot-path cost. It must fit FoundationDB's ~5-second MVCC window and
-`O(1)` record-ledger RAM, so a streaming full-index audit is complemented by
-scoped single-tree and single-partition audits for live operations; every
-audit stops with `complete = false` at its issue, object, or memory bound and
-never writes or repairs persistent data. The audit contracts live in
+than a hot-path cost. Both full-index and single-tree audits stream directory,
+topology, split-transition, and record conservation in `O(1)` resident RAM
+(independent of tree, partition, or record count) and never write or repair
+persistent data, stopping with `complete = false` at any issue, object, or
+memory bound. To stay operationally viable from live clusters up to 1B–10B
+FoundationDB deployments (35–100 TB), KTANN pairs single-snapshot
+`verify_partition` sampling for continuous live monitoring with stateless,
+range-sharded `plan_verify_shards` / `verify_shard` / `merge_verify_shards`
+audits (typically in `VerifyMode::Quiescent` against a paused cluster or
+restored backup clone) so many workers audit the full keyspace in parallel.
+The audit contracts live in
 [Runtime verification](../design/runtime-operations.md#6-verification).

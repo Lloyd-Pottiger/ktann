@@ -16,8 +16,8 @@ use crate::storage::values::{IndexLifecycle, IndexManifest};
 use super::{
     Error, ErrorKind, GetOptions, IndexConfig, IndexName, LogicalIndexId, Mutation,
     MutationOutcome, OperationOptions, PartitionKey, Record, Result, SearchOutcome, SearchRequest,
-    StoredRecord, UpsertResult, Value, VerifyOptions, VerifyReport, validate_id, validate_ids,
-    validate_mutations,
+    StoredRecord, UpsertResult, Value, VerifyOptions, VerifyReport, VerifyShardRange,
+    VerifyShardSummary, validate_id, validate_ids, validate_mutations,
 };
 
 /// A cheap cloneable handle to one Active Logical Index.
@@ -377,6 +377,61 @@ impl<B: Backend> Index<B> {
                 options,
             )
             .await
+        })
+        .await
+    }
+
+    /// Runs one stateless, `O(1)`-RAM read-only audit over `range` for
+    /// distributed multi-worker verification.
+    ///
+    /// Workers execute disjoint shards from [`Self::plan_verify_shards`] (or
+    /// caller-chosen ranges) in parallel — typically in
+    /// [`VerifyMode::Quiescent`](super::VerifyMode::Quiescent) against a
+    /// paused cluster or restored backup clone — and pass every
+    /// [`VerifyShardSummary`] to [`super::merge_verify_shards`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::InvalidArgument`] when `range` or `options` fails
+    /// validation, or surfaces backend, lifecycle, deadline, or cancellation
+    /// errors fail-closed.
+    pub async fn verify_shard(
+        &self,
+        range: VerifyShardRange,
+        options: VerifyOptions,
+    ) -> Result<VerifyShardSummary> {
+        range.validate()?;
+        options.validate()?;
+        self.run_context_read_inline(Operation::Verify, async |context| {
+            verify::verify_shard(context, &self.manifest, range, options).await
+        })
+        .await
+    }
+
+    /// Plans a complete, disjoint, gapless shard schedule for distributed
+    /// verification with [`Self::verify_shard`] and
+    /// [`super::merge_verify_shards`].
+    ///
+    /// `record_splits` supplies strictly ascending Record ID split boundaries
+    /// (empty yields one full `Records` shard); `partition_shards` sets the
+    /// target count (`1..=65_536`) of balanced `Partitions` ranges derived
+    /// read-only from `KeyAllocator` and a bounded `TreeReverse` probe.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ErrorKind::InvalidArgument`] when `partition_shards` is zero
+    /// or exceeds `65_536`, or when `record_splits` contains an empty,
+    /// oversized, duplicate, or unsorted Record ID; surfaces backend,
+    /// lifecycle, deadline, or cancellation errors fail-closed.
+    pub async fn plan_verify_shards(
+        &self,
+        record_splits: &[Bytes],
+        partition_shards: usize,
+    ) -> Result<Vec<VerifyShardRange>> {
+        verify::shard::validate_plan_inputs(record_splits, partition_shards)?;
+        self.run_context_read_inline(Operation::Verify, async |context| {
+            verify::plan_verify_shards(context, &self.manifest, record_splits, partition_shards)
+                .await
         })
         .await
     }

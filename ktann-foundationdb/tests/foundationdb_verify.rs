@@ -10,7 +10,7 @@ use bytes::Bytes;
 use foundationdb::Database;
 use ktann::api::{
     DataType, ErrorKind, FieldId, FieldSchema, IndexConfig, Metric, Mutation, PartitionKey, Record,
-    RuntimeConfig, Value, VerifyMode, VerifyOptions,
+    RuntimeConfig, Value, VerifyMode, VerifyOptions, merge_verify_shards,
 };
 use ktann::runtime::Runtime;
 use ktann_foundationdb::{BackendNamespace, FoundationDbBackend};
@@ -121,6 +121,37 @@ async fn foundationdb_verify_completes_within_one_snapshot() {
         quiescent.issues
     );
     assert_eq!(quiescent.objects, report.objects);
+
+    // Distributed range-sharded verification matches full verify end-to-end.
+    let plan = index
+        .plan_verify_shards(&[Bytes::from_static(b"r\x06")], 4)
+        .await
+        .expect("plan verify shards");
+    let mut summaries = Vec::with_capacity(plan.len());
+    for range in plan {
+        let encoded_range = range.to_bytes().expect("encode range");
+        let decoded_range =
+            ktann::api::VerifyShardRange::from_bytes(&encoded_range).expect("decode range");
+        let summary = index
+            .verify_shard(
+                decoded_range,
+                VerifyOptions::default().with_mode(VerifyMode::Quiescent),
+            )
+            .await
+            .expect("verify shard");
+        let encoded_summary = summary.to_bytes().expect("encode summary");
+        summaries.push(
+            ktann::api::VerifyShardSummary::from_bytes(&encoded_summary).expect("decode summary"),
+        );
+    }
+    let sharded = merge_verify_shards(summaries).expect("merge verify shards");
+    assert!(
+        sharded.complete && sharded.issues.is_empty(),
+        "sharded issues: {:?}",
+        sharded.issues
+    );
+    assert_eq!(sharded.objects, report.objects);
+    assert_eq!(sharded.topology, report.topology);
 
     // A dropped index fails closed rather than auditing a missing Manifest.
     runtime.drop_index("verify").await.expect("drop index");
