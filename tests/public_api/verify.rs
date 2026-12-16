@@ -3513,3 +3513,81 @@ async fn merge_verify_shards_planner_and_wire_codecs_fail_closed() {
 
     runtime.shutdown().await.expect("shutdown");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tree_transition_preserves_closing_hash_and_bare_index_prefix_does_not_drain_cursors() {
+    let (backend, runtime, index) = setup(config()).await;
+    insert_all(&index, vec![record(0, 0.0, 1), record(1, 1.0, 2)]).await;
+    let id = index.logical_index_id();
+    let manifest = crate::support::read_manifest(&backend, id).await;
+    let tid1 = tree_id_of(&backend, &manifest, &tree_key(1)).await;
+
+    // 1. Corrupt Tree 1's last (and only) partition LeafCounter while Tree 2
+    //    follows immediately in `(tree_id, pk)` order. Advancing `TreeReverse`
+    //    to Tree 2 before closing Tree 1's last partition must preserve Tree 1's
+    //    non-zero `tree_key_hash` in both full `verify` and sharded `verify`.
+    typed_put(
+        &backend,
+        &manifest,
+        LogicalKey::LeafCounter {
+            index: id,
+            tree_id: tid1,
+            partition: pk(1),
+        },
+        PersistentValue::LeafCounter(LeafCounter::new(99, 1)),
+    )
+    .await;
+    let full = index
+        .verify(VerifyOptions::default())
+        .await
+        .expect("full verify");
+    assert!(full.complete);
+    assert_eq!(kinds(&full), vec![VerifyIssueKind::CountMismatch]);
+    assert_eq!(full.issues[0].partition_key, Some(pk(1)));
+    assert_ne!(
+        full.issues[0].tree_key_hash, [0; 32],
+        "closing Tree 1's last partition before Tree 2 must keep Tree 1's tree_key_hash"
+    );
+    let plan = index
+        .plan_verify_shards(&[], 1)
+        .await
+        .expect("plan single partition shard");
+    let sharded = run_sharded_verify(&index, plan, VerifyOptions::default()).await;
+    assert_eq!(sharded.issues, full.issues);
+
+    // Restore LeafCounter and inject a corrupt bare 9-byte `index_prefix` key
+    // (missing kind byte), which sorts before `0x00 Manifest`. Neither full
+    // verify nor sharded verify may drain `LeafCounter`/`TreeReverse` early.
+    typed_put(
+        &backend,
+        &manifest,
+        LogicalKey::LeafCounter {
+            index: id,
+            tree_id: tid1,
+            partition: pk(1),
+        },
+        PersistentValue::LeafCounter(LeafCounter::new(1, 1)),
+    )
+    .await;
+    let bare_prefix = keys::index_range(id).start().to_vec();
+    assert_eq!(bare_prefix.len(), 9);
+    raw_put(&backend, bare_prefix, Bytes::from_static(b"corrupt")).await;
+
+    let full_bare = index
+        .verify(VerifyOptions::default())
+        .await
+        .expect("full verify bare prefix");
+    assert!(full_bare.complete);
+    assert_eq!(kinds(&full_bare), vec![VerifyIssueKind::InvalidEncoding]);
+    let plan_bare = index
+        .plan_verify_shards(&[], 2)
+        .await
+        .expect("plan bare prefix");
+    let sharded_bare = run_sharded_verify(&index, plan_bare, VerifyOptions::default()).await;
+    assert!(sharded_bare.complete);
+    assert_eq!(sharded_bare.issues, full_bare.issues);
+    assert_eq!(sharded_bare.objects, full_bare.objects);
+    assert_eq!(sharded_bare.topology, full_bare.topology);
+
+    runtime.shutdown().await.expect("shutdown");
+}

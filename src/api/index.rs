@@ -420,9 +420,10 @@ impl<B: Backend> Index<B> {
     /// # Errors
     ///
     /// Returns [`ErrorKind::InvalidArgument`] when `partition_shards` is zero
-    /// or exceeds `65_536`, or when `record_splits` contains an empty,
-    /// oversized, duplicate, or unsorted Record ID; surfaces backend,
-    /// lifecycle, deadline, or cancellation errors fail-closed.
+    /// or exceeds `65_536`, when `record_splits.len()` is at least `65_536`, or
+    /// when `record_splits` contains an empty, oversized, duplicate, or
+    /// unsorted Record ID; surfaces backend, lifecycle, deadline, or
+    /// cancellation errors fail-closed.
     pub async fn plan_verify_shards(
         &self,
         record_splits: &[Bytes],

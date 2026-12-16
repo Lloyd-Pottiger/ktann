@@ -760,11 +760,13 @@ pub(crate) fn tree_leaf_counter_range(index: LogicalIndexId, tree_id: TreeId) ->
 /// Keys sorting before the partition family (including `TreeReverse` at `0x04`)
 /// never follow a counter; keys after it follow every one.
 pub(crate) fn leaf_counter_precedes(counter: &[u8], key: &[u8]) -> bool {
-    let (Some(counter_suffix), Some(&kind)) = (
-        counter.get(INDEX_PREFIX_BYTES + 1..),
-        key.get(INDEX_PREFIX_BYTES),
-    ) else {
-        return true;
+    let Some(&kind) = key.get(INDEX_PREFIX_BYTES) else {
+        // A bare 9-byte `index_prefix` key lacks a kind byte and sorts before
+        // `0x00` (`Manifest`), strictly before `KIND_PARTITION`.
+        return false;
+    };
+    let Some(counter_suffix) = counter.get(INDEX_PREFIX_BYTES + 1..) else {
+        return kind >= KIND_PARTITION;
     };
     match kind.cmp(&KIND_PARTITION) {
         std::cmp::Ordering::Less => false,
@@ -781,14 +783,15 @@ pub(crate) fn leaf_counter_precedes(counter: &[u8], key: &[u8]) -> bool {
 /// kind byte, so a `TreeReverse` key precedes every key of its own tree and all
 /// later trees exactly when its suffix is byte-wise `<=` the target key's
 /// suffix. Keys sorting before `Partition` other than `LeafCounter` (`0x00`,
-/// `0x01`, `0x03`, `0x04`) never follow a merged `TreeReverse`; keys after
-/// `Partition` (`0x06..`) follow every remaining `TreeReverse`.
+/// `0x01`, `0x03`, `0x04`, or a bare `index_prefix` missing a kind byte) never
+/// follow a merged `TreeReverse`; keys after `Partition` (`0x06..`) follow
+/// every remaining `TreeReverse`.
 pub(crate) fn tree_reverse_precedes(reverse: &[u8], key: &[u8]) -> bool {
-    let (Some(reverse_suffix), Some(&kind)) = (
-        reverse.get(INDEX_PREFIX_BYTES + 1..),
-        key.get(INDEX_PREFIX_BYTES),
-    ) else {
-        return true;
+    let Some(&kind) = key.get(INDEX_PREFIX_BYTES) else {
+        return false;
+    };
+    let Some(reverse_suffix) = reverse.get(INDEX_PREFIX_BYTES + 1..) else {
+        return matches!(kind, KIND_LEAF_COUNTER) || kind >= KIND_PARTITION;
     };
     match kind {
         KIND_LEAF_COUNTER | KIND_PARTITION => reverse_suffix <= &key[INDEX_PREFIX_BYTES + 1..],
@@ -802,7 +805,7 @@ pub(crate) fn tree_reverse_precedes(reverse: &[u8], key: &[u8]) -> bool {
 /// start advancing rather than buffering pages during earlier families.
 pub(crate) fn key_reaches_partition(key: &[u8]) -> bool {
     key.get(INDEX_PREFIX_BYTES)
-        .is_none_or(|&kind| kind >= KIND_PARTITION)
+        .is_some_and(|&kind| kind >= KIND_PARTITION)
 }
 
 /// Terminal subkind of a partition metadata key read via zero-wrapper raw reads.
@@ -1784,5 +1787,12 @@ mod tests {
         assert!(!tree_reverse_precedes(&rev2, &cnt1));
         assert!(!tree_reverse_precedes(&rev2, &hdr1));
         assert!(tree_reverse_precedes(&rev2, &alloc));
+
+        // A bare 9-byte `index_prefix` key (missing kind byte) sorts before
+        // `0x00 Manifest` and must never drain partition cursors early.
+        let bare = index_prefix(index);
+        assert!(!key_reaches_partition(&bare));
+        assert!(!leaf_counter_precedes(&cnt1, &bare));
+        assert!(!tree_reverse_precedes(&rev1, &bare));
     }
 }

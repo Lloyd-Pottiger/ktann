@@ -465,8 +465,10 @@ pub(super) struct TopologyLedger {
     /// Most recent `TreeReverse` delivered ahead of `Partition` keys by the
     /// merged `0x04` cursor (at most one active tree at a time).
     active_reverse: Option<(TreeId, [u8; 32])>,
-    /// Tree ID currently open in `0x05` / `0x02` (`None` before any partition).
-    active_tree: Option<TreeId>,
+    /// Tree currently open in `0x05` / `0x02` along with the redacted
+    /// `TreeKey` hash captured when it opened, so advancing `active_reverse`
+    /// to the next tree never zeroes the prior tree's closing hash.
+    active_tree: Option<(TreeId, [u8; 32])>,
     /// Partition currently streaming in `0x05` / `0x02`.
     current: Option<PartitionFacts>,
 }
@@ -510,6 +512,11 @@ impl TopologyLedger {
     /// Resolves the best known redacted `TreeKey` hash for `tree_id` to
     /// populate issue hashes on decode errors across `0x04` and `0x05`.
     pub(super) fn tree_key_hash_for(&self, tree_id: TreeId) -> [u8; 32] {
+        if let Some((active_tid, hash)) = self.active_tree
+            && active_tid == tree_id
+        {
+            return hash;
+        }
         if let Some((rev_tid, hash)) = self.active_reverse
             && rev_tid == tree_id
         {
@@ -729,7 +736,9 @@ impl TopologyLedger {
     /// Ensures the active partition accumulator targets `(tree_id, partition)`,
     /// closing the previous partition at its key-order boundary.
     fn open_partition(&mut self, cx: &mut Context<'_>, tree_id: TreeId, partition: PartitionKey) {
-        if self.active_tree == Some(tree_id)
+        if self
+            .active_tree
+            .is_some_and(|(active_tid, _)| active_tid == tree_id)
             && self
                 .current
                 .as_ref()
@@ -738,12 +747,24 @@ impl TopologyLedger {
             return;
         }
         self.close_partition(cx);
-        let new_tree = self.active_tree != Some(tree_id);
-        self.active_tree = Some(tree_id);
+        let new_tree = self
+            .active_tree
+            .is_none_or(|(active_tid, _)| active_tid != tree_id);
+        let hash = if new_tree {
+            let captured = self
+                .active_reverse
+                .filter(|&(rev_tid, _)| rev_tid == tree_id)
+                .map(|(_, hash)| hash)
+                .or_else(|| self.scoped.as_ref().map(|scoped| scoped.tree_key_hash))
+                .unwrap_or([0; 32]);
+            self.active_tree = Some((tree_id, captured));
+            captured
+        } else {
+            self.active_tree.map_or([0; 32], |(_, captured)| captured)
+        };
         self.conservation.note_id(tree_id.get());
         self.conservation.note_id(partition.get());
 
-        let hash = self.tree_key_hash_for(tree_id);
         if let Some(hw) = self.high_water {
             if new_tree
                 && tree_id.get() > hw
@@ -766,11 +787,10 @@ impl TopologyLedger {
     /// Validates and closes the active partition, folding its Header and inline
     /// transition into the `O(1)` conservation accumulators.
     fn close_partition(&mut self, cx: &mut Context<'_>) {
-        let (Some(tree_id), Some(facts)) = (self.active_tree, self.current.take()) else {
+        let (Some((tree_id, hash)), Some(facts)) = (self.active_tree, self.current.take()) else {
             return;
         };
         let partition = facts.partition;
-        let hash = self.tree_key_hash_for(tree_id);
         let (outcome, _center) = facts.finish_and_validate(cx, hash);
         let Some(header) = outcome.header else {
             return;

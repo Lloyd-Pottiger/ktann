@@ -186,7 +186,7 @@ pub(crate) async fn plan_verify_shards<B: Backend>(
     let txn = open_validated_read(context.backend_ref(), manifest).await?;
     let mut raw = txn.into_raw();
 
-    let mut plan = Vec::with_capacity(1 + record_splits.len() + 1 + partition_shards);
+    let mut plan = Vec::with_capacity(1 + record_splits.len() + 2);
     plan.push(VerifyShardRange::Metadata);
     push_record_ranges(&mut plan, record_splits);
 
@@ -266,6 +266,7 @@ fn push_record_ranges(plan: &mut Vec<VerifyShardRange>, splits: &[Bytes]) {
 }
 
 fn push_partition_ranges(plan: &mut Vec<VerifyShardRange>, boundaries: &[(TreeId, PartitionKey)]) {
+    plan.reserve(boundaries.len() + 1);
     let mut prev: Option<(TreeId, PartitionKey)> = None;
     for &bound in boundaries {
         plan.push(VerifyShardRange::Partitions {
@@ -395,22 +396,24 @@ async fn plan_keyed_partition_boundaries<T: ReadOps>(
 /// coverage of `Metadata`, `Records`, and `Partitions`, and evaluates all six
 /// global conservation equations plus the global `KeyAllocator` high-water
 /// bound when every shard completed without truncation.
+struct BoundedShard<B> {
+    start: Option<B>,
+    end: Option<B>,
+    summary: VerifyShardSummary,
+}
+
 pub(crate) fn merge_verify_shards(
     shards: impl IntoIterator<Item = VerifyShardSummary>,
 ) -> Result<VerifyReport> {
-    let shards: Vec<VerifyShardSummary> = shards.into_iter().collect();
-    let Some(first) = shards.first() else {
-        return Err(Error::invalid_argument());
-    };
-    let index_id = first.logical_index_id();
-    let expected_digest = first.manifest_digest();
-
+    let mut binding: Option<(LogicalIndexId, [u8; 32])> = None;
     let mut metadata: Option<VerifyShardSummary> = None;
-    let mut records: Vec<VerifyShardSummary> = Vec::new();
-    let mut partitions: Vec<VerifyShardSummary> = Vec::new();
+    let mut records: Vec<BoundedShard<Bytes>> = Vec::new();
+    let mut partitions: Vec<BoundedShard<(TreeId, PartitionKey)>> = Vec::new();
 
     for shard in shards {
         shard.range().validate()?;
+        let (index_id, expected_digest) =
+            *binding.get_or_insert_with(|| (shard.logical_index_id(), shard.manifest_digest()));
         if shard.logical_index_id() != index_id || shard.manifest_digest() != expected_digest {
             return Err(Error::invalid_argument());
         }
@@ -421,16 +424,30 @@ pub(crate) fn merge_verify_shards(
                 }
                 metadata = Some(shard);
             }
-            VerifyShardRange::Records { .. } => records.push(shard),
-            VerifyShardRange::Partitions { .. } => partitions.push(shard),
+            VerifyShardRange::Records { start, end } => {
+                let (start, end) = (start.clone(), end.clone());
+                records.push(BoundedShard {
+                    start,
+                    end,
+                    summary: shard,
+                });
+            }
+            VerifyShardRange::Partitions { start, end } => {
+                let (start, end) = (*start, *end);
+                partitions.push(BoundedShard {
+                    start,
+                    end,
+                    summary: shard,
+                });
+            }
         }
     }
 
-    let Some(metadata) = metadata else {
+    let (Some((index_id, _)), Some(metadata)) = (binding, metadata) else {
         return Err(Error::invalid_argument());
     };
-    validate_and_sort_records(&mut records)?;
-    validate_and_sort_partitions(&mut partitions)?;
+    validate_and_sort_range_shards(&mut records)?;
+    validate_and_sort_range_shards(&mut partitions)?;
 
     let mut complete = true;
     let mut issues: Vec<VerifyIssue> = Vec::new();
@@ -440,7 +457,9 @@ pub(crate) fn merge_verify_shards(
     let mut topo_cons = TopologyConservation::default();
     let key_allocator_high_water = metadata.key_allocator_high_water();
 
-    let ordered = std::iter::once(metadata).chain(records).chain(partitions);
+    let ordered = std::iter::once(metadata)
+        .chain(records.into_iter().map(|entry| entry.summary))
+        .chain(partitions.into_iter().map(|entry| entry.summary));
     for shard in ordered {
         complete &= shard.complete();
         merge_counts(&mut objects, shard.objects());
@@ -493,73 +512,32 @@ pub(crate) fn merge_verify_shards(
     Ok(report)
 }
 
-fn validate_and_sort_records(shards: &mut [VerifyShardSummary]) -> Result<()> {
+/// Sorts one family's half-open `[start, end)` shards by `start` and proves
+/// exact disjoint, contiguous coverage from `None` to `None`.
+fn validate_and_sort_range_shards<B: Ord>(shards: &mut [BoundedShard<B>]) -> Result<()> {
     if shards.is_empty() {
         return Err(Error::invalid_argument());
     }
-    shards.sort_by(|a, b| {
-        let VerifyShardRange::Records { start: sa, .. } = a.range() else {
-            unreachable!("records vec contains only Records shards");
-        };
-        let VerifyShardRange::Records { start: sb, .. } = b.range() else {
-            unreachable!("records vec contains only Records shards");
-        };
-        sa.cmp(sb)
-    });
-    let mut expected_start: Option<&Bytes> = None;
-    for shard in shards.iter() {
-        let VerifyShardRange::Records { start, end } = shard.range() else {
-            unreachable!("records vec contains only Records shards");
-        };
-        if start.as_ref() != expected_start {
+    shards.sort_by(|a, b| a.start.cmp(&b.start));
+    let last_idx = shards.len() - 1;
+    let mut expected_start: Option<&B> = None;
+    for (idx, entry) in shards.iter().enumerate() {
+        if entry.start.as_ref() != expected_start {
             return Err(Error::invalid_argument());
         }
-        match end {
+        match &entry.end {
             Some(next) => expected_start = Some(next),
             None => {
-                // Only the final shard may have an unbounded end.
-                if !std::ptr::eq(shard, shards.last().expect("non-empty")) {
-                    return Err(Error::invalid_argument());
-                }
-                return Ok(());
+                // Only the final shard may reach the unbounded family end.
+                return if idx == last_idx {
+                    Ok(())
+                } else {
+                    Err(Error::invalid_argument())
+                };
             }
         }
     }
-    // The last shard ended with `Some(_)`, leaving a trailing gap.
-    Err(Error::invalid_argument())
-}
-
-fn validate_and_sort_partitions(shards: &mut [VerifyShardSummary]) -> Result<()> {
-    if shards.is_empty() {
-        return Err(Error::invalid_argument());
-    }
-    shards.sort_by(|a, b| {
-        let VerifyShardRange::Partitions { start: sa, .. } = a.range() else {
-            unreachable!("partitions vec contains only Partitions shards");
-        };
-        let VerifyShardRange::Partitions { start: sb, .. } = b.range() else {
-            unreachable!("partitions vec contains only Partitions shards");
-        };
-        sa.cmp(sb)
-    });
-    let mut expected_start: Option<(TreeId, PartitionKey)> = None;
-    for shard in shards.iter() {
-        let VerifyShardRange::Partitions { start, end } = shard.range() else {
-            unreachable!("partitions vec contains only Partitions shards");
-        };
-        if *start != expected_start {
-            return Err(Error::invalid_argument());
-        }
-        match *end {
-            Some(next) => expected_start = Some(next),
-            None => {
-                if !std::ptr::eq(shard, shards.last().expect("non-empty")) {
-                    return Err(Error::invalid_argument());
-                }
-                return Ok(());
-            }
-        }
-    }
+    // The final shard ended with `Some(_)`, leaving a trailing gap.
     Err(Error::invalid_argument())
 }
 
