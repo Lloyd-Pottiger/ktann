@@ -2867,3 +2867,135 @@ async fn hit_record_projection_reads_the_search_snapshot_only_on_request() {
     }
     runtime.shutdown().await.expect("shutdown");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn warm_remote_reader_catches_up_after_online_leaf_split_in_one_delta_rtt() {
+    // Cap scan pages at 2 items so a 3-child `ChildEntry` fallback takes >= 2
+    // scans while a 1-epoch inline `ChildDelta` catch-up takes exactly 1 scan.
+    let backend = MemoryBackend::with_test_config(TestConfig {
+        max_scan_page_items: 2,
+        ..TestConfig::default()
+    });
+    let cfg = crate::support::manual_maintenance_config()
+        .with_partition_cache_bytes(16 << 20)
+        .expect("cache cap");
+    let writer_rt = Runtime::new(backend.clone(), cfg.clone()).expect("writer runtime");
+    let reader_rt = Runtime::new(backend.clone(), cfg).expect("reader runtime");
+
+    let index_cfg = IndexConfig::new(2, Metric::L2)
+        .expect("2d config")
+        .with_leaf_partition_entries(2, 4)
+        .expect("leaf limits")
+        .with_internal_partition_entries(2, 16)
+        .expect("internal limits");
+    let writer = writer_rt
+        .create_index("remote-inline-delta", index_cfg)
+        .await
+        .expect("create index");
+    let reader = reader_rt
+        .open_index("remote-inline-delta")
+        .await
+        .expect("open reader");
+
+    let insert_cluster = |prefix: &'static str, base: f32, range: std::ops::Range<u32>| {
+        let writer = &writer;
+        async move {
+            for i in range {
+                writer
+                    .insert(
+                        Record::new(
+                            Bytes::from(format!("{prefix}-{i}")),
+                            vec![base + i as f32 * 0.1, 0.0],
+                            Vec::new(),
+                        )
+                        .expect("record"),
+                    )
+                    .await
+                    .expect("insert");
+            }
+        }
+    };
+    insert_cluster("near", 0.0, 0..4).await;
+    insert_cluster("far", 100.0, 0..4).await;
+
+    let manifest = crate::support::read_manifest(&backend, writer.logical_index_id()).await;
+    let empty_tree_key = TreeKey::encode(&[], &[]).expect("empty tree key");
+    let initial_tree = ktann::api::TreeId::new(1).expect("initial tree");
+    let (_, _, new_root) = crate::support::topology_probe::complete_split_via_advance(
+        &backend,
+        &manifest,
+        &empty_tree_key,
+        pk(1),
+    )
+    .await;
+    let root = new_root.expect("root split creates level-2 root");
+
+    // Warm the remote reader on the near cluster (root epoch 1 + near leaf + records).
+    let req = SearchRequest::new([0.0_f32, 0.0], 2)
+        .expect("request")
+        .with_options(
+            SearchOptions::default()
+                .with_leaf_beam_size(1)
+                .expect("beam"),
+        );
+    let warm_before = reader.search(req.clone()).await.expect("warm reader");
+    assert_eq!(warm_before.hits.len(), 2);
+
+    // Split the far leaf -> root moves to epoch 2 (3 children) with an inline +2/-1 ChildDelta.
+    insert_cluster("far", 100.0, 4..8).await;
+    let far_leaf = crate::support::topology_probe::location_of(
+        &backend,
+        &manifest,
+        &Bytes::from_static(b"far-7"),
+    )
+    .await
+    .expect("far-7 location")
+    .leaf();
+    crate::support::topology_probe::complete_split_via_advance(
+        &backend,
+        &manifest,
+        &empty_tree_key,
+        far_leaf,
+    )
+    .await;
+
+    {
+        let mut read =
+            ReadLogicalTxn::for_index(backend.begin_read().await.expect("read"), &manifest);
+        let Some(PersistentValue::ChildDelta(delta)) = read
+            .get(LogicalKey::ChildDelta {
+                index: writer.logical_index_id(),
+                tree_id: initial_tree,
+                partition: root,
+                epoch: 2,
+            })
+            .await
+            .expect("child delta")
+        else {
+            panic!("missing persisted ChildDelta at epoch 2");
+        };
+        assert!(delta.is_inline());
+        assert_eq!(delta.added().len(), 2);
+        assert_eq!(delta.removed(), &[far_leaf]);
+    }
+
+    // Remote reader catches up via 1 inline ChildDelta scan (a 3-child full scan
+    // would need >= 2 pages under max_scan_page_items == 2) and 0 point/batch gets.
+    backend.reset_operation_counts();
+    let caught_up = reader.search(req.clone()).await.expect("catch-up search");
+    let catchup_counts = backend.operation_counts();
+
+    backend.reset_operation_counts();
+    let steady = reader.search(req).await.expect("steady warm search");
+    let steady_counts = backend.operation_counts();
+
+    assert_eq!(hit_parts(&caught_up), hit_parts(&steady));
+    assert_eq!(hit_parts(&caught_up), hit_parts(&warm_before));
+    assert_eq!(catchup_counts.scan, steady_counts.scan + 1);
+    assert_eq!(catchup_counts.get, steady_counts.get);
+    assert_eq!(catchup_counts.batch_get, steady_counts.batch_get);
+    assert_eq!(catchup_counts.batch_scan, steady_counts.batch_scan);
+
+    reader_rt.shutdown().await.expect("shutdown reader");
+    writer_rt.shutdown().await.expect("shutdown writer");
+}

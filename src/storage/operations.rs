@@ -1138,6 +1138,12 @@ impl<'manifest> MutationBuilder<'manifest> {
         self.size
     }
 
+    /// Returns the backend hard limits bound to this builder.
+    #[must_use]
+    pub(crate) const fn hard_limits(&self) -> HardLimits {
+        self.hard_limits
+    }
+
     /// Conservative affected-data cost of these point writes, including physical
     /// key prefixes, write-conflict endpoints and per-mutation framing. Protected
     /// reads are charged separately by the operation that owns them.
@@ -1259,7 +1265,7 @@ impl<'manifest> MutationBuilder<'manifest> {
         Ok(())
     }
 
-    fn into_backend_mutations(self) -> Vec<Mutation> {
+    pub(super) fn into_backend_mutations(self) -> Vec<Mutation> {
         self.entries
             .into_iter()
             .map(|(key, write)| match write {

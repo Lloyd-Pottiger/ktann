@@ -1,7 +1,7 @@
 //! Lockstep KV body scanning and `ChildDelta` catch-up for cache misses and
 //! maintenance internal-body reads.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -13,14 +13,15 @@ use crate::storage::backend::ScanLimits;
 use crate::storage::digest::MultisetDigest;
 use crate::storage::keys::{self, LogicalKey, MAX_RECORD_ID_BYTES};
 use crate::storage::values::{
-    CHILD_DELTA_WINDOW, ChildDelta, IndexManifest, PartitionHeader, ValueCodec, child_code_digest,
-    expect_child_entry,
+    CHILD_DELTA_INLINE_MAX_BYTES, CHILD_DELTA_WINDOW, ChildDelta, IndexManifest, PartitionCentroid,
+    PartitionHeader, ValueCodec, child_code_digest, expect_child_entry,
 };
 use crate::storage::{LogicalRange, LogicalReader, LogicalScanCursor, RawScanPage};
 
+use super::flight::{FlightFollower, FlightLeader};
 use super::internal::{BodyEntries, CachedBody, InternalBody, InternalBodyBuilder, SoaBuffers};
 use super::leaf::LeafBodyBuilder;
-use super::store::{BodyKind, CacheKey, PartitionCache};
+use super::store::{BodyKind, CacheKey, InternalFlightClaim, PartitionCache};
 
 /// One bounded page of a complete body scan.
 ///
@@ -91,9 +92,21 @@ pub(crate) fn leg_scan_limits(page: ScanLimits, cap: usize, legs: usize) -> Scan
     }
 }
 
-/// Per-page byte bound for `ChildDelta` window scans; one window holds at most
-/// `CHILD_DELTA_WINDOW` key-only deltas.
-const CHILD_DELTA_SCAN_BYTES: usize = 1 << 20;
+/// Per-page byte bound for `ChildDelta` window scans (`4 MiB`), matching
+/// [`BODY_SCAN_LIMITS`] so a full window of inline `+2/-1` deltas completes in
+/// one round trip.
+const CHILD_DELTA_SCAN_BYTES: usize = BODY_SCAN_LIMITS.byte_limit;
+
+/// Maximum coalesced singleflight passes (initial load + one takeover after a
+/// dropped leader) before falling back directly to the caller's own reader.
+const MAX_COALESCED_PASSES: u8 = 2;
+
+const fn child_delta_page_limits() -> ScanLimits {
+    ScanLimits {
+        item_limit: CHILD_DELTA_WINDOW as usize + 1,
+        byte_limit: CHILD_DELTA_SCAN_BYTES,
+    }
+}
 
 /// The snapshot authority for a body read.
 pub(crate) struct BodyRequest<'a> {
@@ -381,21 +394,50 @@ async fn await_observing_readiness<F: std::future::Future>(future: F) -> (F::Out
     .await
 }
 
-/// One leg of a [`BodyWave`] group.
+/// One leg of an active [`BodyWave`] group.
 enum GroupLeg {
-    /// A body scanned page by page.
+    /// Cold or delta-expired scan advancing in lockstep pages.
     Scan(BodyDecoder),
-    /// A stale internal body (`cached`, taken from the scan) advanced through
-    /// `ChildDelta` once the group's scans complete.
+    /// Stale cached internal body advancing via one `ChildDelta` window scan.
     CatchUp {
         scan: BodyScan,
         cached: Arc<CachedBody>,
+    },
+    /// Internal miss following a concurrent singleflight leader.
+    Follow {
+        scan: BodyScan,
+        follower: FlightFollower,
+    },
+    /// Internal miss resolved from cache while claiming singleflight.
+    Resolved {
+        scan: BodyScan,
+        body: Arc<CachedBody>,
     },
 }
 
 impl GroupLeg {
     fn is_unfinished(&self) -> bool {
         matches!(self, Self::Scan(decoder) if !decoder.done)
+    }
+
+    fn projection(&self, dimension: usize) -> usize {
+        match self {
+            Self::Scan(decoder) => decoder.projected_bytes(dimension),
+            Self::CatchUp { scan, .. }
+            | Self::Follow { scan, .. }
+            | Self::Resolved { scan, .. } => internal_body_bytes(&scan.header, dimension),
+        }
+    }
+
+    #[cfg(test)]
+    fn held_bytes(&self, dimension: usize) -> usize {
+        match self {
+            Self::Scan(decoder) => decoder.footprint().held,
+            Self::CatchUp { scan, .. } | Self::Resolved { scan, .. } => {
+                internal_body_bytes(&scan.header, dimension)
+            }
+            Self::Follow { .. } => 0,
+        }
     }
 
     fn into_scan(self) -> BodyScan {
@@ -405,8 +447,87 @@ impl GroupLeg {
                 scan.stale = Some(cached);
                 scan
             }
+            Self::Follow { scan, .. } | Self::Resolved { scan, .. } => scan,
         }
     }
+}
+
+/// One planned leg of a [`BodyWave`] group, pairing its output slot, execution
+/// state, and optional singleflight leader guard so dropping a re-queued leg
+/// automatically releases its flight.
+struct PlannedLeg<'c> {
+    slot: usize,
+    leg: GroupLeg,
+    leader: Option<FlightLeader<'c>>,
+}
+
+/// Returns whether a caller paging with `(limits, cap)` may lead a cold
+/// internal scan without stalling concurrent full-speed search readers.
+///
+/// Callers with smaller page limits (such as 256-item write routing or tight
+/// `working_byte_limit` searches) still follow an active leader, and only lead
+/// when the partition fits in one page of their own limits.
+fn can_lead_internal_scan(
+    header: &PartitionHeader,
+    dimension: usize,
+    limits: ScanLimits,
+    cap: usize,
+) -> bool {
+    let effective = leg_scan_limits(limits, cap, 1);
+    let full_speed = effective.item_limit >= BODY_SCAN_LIMITS.item_limit
+        && effective.byte_limit >= BODY_SCAN_LIMITS.byte_limit;
+    let fits_single_page = (header.entry_count() as usize) <= effective.item_limit
+        && internal_body_bytes(header, dimension) <= effective.byte_limit;
+    full_speed || fits_single_page
+}
+
+/// Plans one `BodyScan` into a [`PlannedLeg`] bound to output position `slot`.
+fn plan_leg<'c>(
+    slot: usize,
+    mut scan: BodyScan,
+    manifest: &IndexManifest,
+    sf_cache: Option<&'c PartitionCache>,
+    limits: ScanLimits,
+    cap: usize,
+    check: &(impl Fn() -> Result<()> + Sync),
+) -> Result<PlannedLeg<'c>> {
+    let dimension = manifest.config().dimension();
+    let leader = if scan.key.kind() == BodyKind::Internal
+        && let Some(sf) = sf_cache
+    {
+        let allow_lead =
+            scan.stale.is_some() || can_lead_internal_scan(&scan.header, dimension, limits, cap);
+        match sf.claim_internal(scan.key, scan.header, allow_lead) {
+            InternalFlightClaim::Resolved(body) => {
+                return Ok(PlannedLeg {
+                    slot,
+                    leg: GroupLeg::Resolved { scan, body },
+                    leader: None,
+                });
+            }
+            InternalFlightClaim::Follower(follower) => {
+                return Ok(PlannedLeg {
+                    slot,
+                    leg: GroupLeg::Follow { scan, follower },
+                    leader: None,
+                });
+            }
+            InternalFlightClaim::Leader(leader) => Some(leader),
+            InternalFlightClaim::Private => None,
+        }
+    } else {
+        None
+    };
+    let leg = match scan.stale.take() {
+        Some(cached) => GroupLeg::CatchUp { scan, cached },
+        None => {
+            if scan.prefetched_page.is_some() {
+                check()?;
+            }
+            GroupLeg::Scan(BodyDecoder::new(scan, manifest)?)
+        }
+    };
+    Ok(PlannedLeg { slot, leg, leader })
 }
 
 #[cfg(test)]
@@ -429,19 +550,15 @@ pub(crate) fn take_wave_peaks() -> (usize, usize) {
 ///
 /// A group is the longest request-order prefix of the queued scans whose
 /// projected decoded bytes fit `cap`, always at least one scan and at most
-/// [`max_round_legs`]. After its speculative first pages are decoded and after
-/// every lockstep round, while any of its scans is unfinished, the group is
-/// re-checked against actual bytes ([`BodyDecoder::projected_bytes`]; an
-/// internal body or catch-up counts its bound from its Header count). Legs past
-/// the longest fitting prefix are dropped, freeing their decoded state, and
-/// re-queued ahead of the rest, without any speculative page but carrying
-/// their per-entry figure, which sizes their next group without re-reading.
+/// [`max_round_legs`]. After speculative first pages are decoded and after
+/// every lockstep round, while any scan is unfinished, legs past the longest
+/// fitting prefix are dropped (releasing any requeued internal singleflight
+/// leader) and re-queued ahead of the rest carrying their per-entry figure.
 ///
-/// Only a group's first leg is never dropped, and every group completes it, so
-/// a dropped leg moves strictly forward in the queue: it is read at most once
-/// more than the legs ahead of it in its wave. With entry sizes uniform within
-/// each leaf the carried figures are accurate and a leg is re-read at most
-/// once; entries that grow along Record ID order can be dropped again.
+/// Committed `InternalBody` misses coalesce per `(index, tree_id, partition,
+/// epoch)` via drop-safe singleflight when caching is enabled, completing and
+/// releasing every owned leader before awaiting any follower (wait-for depth
+/// `<= 1`). `Leaf` scans never singleflight.
 ///
 /// Grouping decides only when bodies are read, never which bodies a caller
 /// receives or their order, so visiting each group in order observes the same
@@ -484,13 +601,6 @@ impl BodyWave {
         len
     }
 
-    fn leg_projection(leg: &GroupLeg, dimension: usize) -> usize {
-        match leg {
-            GroupLeg::Scan(decoder) => decoder.projected_bytes(dimension),
-            GroupLeg::CatchUp { scan, .. } => internal_body_bytes(&scan.header, dimension),
-        }
-    }
-
     /// Loads the next group of queued scans and returns its bodies in request
     /// order; empty once every scan was returned.
     ///
@@ -512,74 +622,215 @@ impl BodyWave {
                     .map(|scan| scan.projected_bytes(dimension)),
             )
             .min(max_round_legs(self.cap));
-        let mut group = Vec::with_capacity(take);
-        for mut scan in self.queue.drain(..take) {
-            group.push(match scan.stale.take() {
-                Some(cached) => GroupLeg::CatchUp { scan, cached },
-                None => {
-                    if scan.prefetched_page.is_some() {
-                        check()?;
-                    }
-                    GroupLeg::Scan(BodyDecoder::new(scan, manifest)?)
-                }
-            });
+        if take == 0 {
+            return Ok(Vec::new());
         }
-        loop {
-            #[cfg(test)]
-            self.record_peak(&group, dimension, |peaks, held| peaks.0 = peaks.0.max(held));
-            if !group.iter().any(GroupLeg::is_unfinished) {
-                break;
-            }
-            let keep =
-                self.fitting_prefix(group.iter().map(|leg| Self::leg_projection(leg, dimension)));
-            for leg in group.drain(keep..).rev() {
-                self.queue.push_front(leg.into_scan());
-            }
-            #[cfg(test)]
-            self.record_peak(&group, dimension, |peaks, held| peaks.1 = peaks.1.max(held));
-            self.scan_round(reader, manifest, &mut group, check).await?;
+        let sf_cache = cache.filter(|c| c.capacity_bytes() > 0);
+        let mut legs = Vec::with_capacity(take);
+        for (slot, scan) in self.queue.drain(..take).enumerate() {
+            legs.push(plan_leg(
+                slot,
+                scan,
+                manifest,
+                sf_cache,
+                self.limits,
+                self.cap,
+                check,
+            )?);
         }
 
-        let catch_ups: Vec<CatchUp> = group
+        self.run_scans(reader, manifest, &mut legs, true, check)
+            .await?;
+
+        let mut bodies = vec![None; legs.len()];
+        let followers = self
+            .finish_and_publish(reader, manifest, cache, legs, &mut bodies, check)
+            .await?;
+        if !followers.is_empty() {
+            self.resolve_followers(reader, manifest, cache, &mut bodies, followers, check)
+                .await?;
+        }
+        bodies
+            .into_iter()
+            .map(|body| body.ok_or_else(|| Error::new(ErrorKind::Backend)))
+            .collect()
+    }
+
+    /// Advances every unfinished [`GroupLeg::Scan`] in lockstep rounds. When
+    /// `requeue` is `true`, drops and re-queues legs past `self.cap` before
+    /// each round (releasing any dropped singleflight leader via RAII).
+    async fn run_scans<R: LogicalReader>(
+        &mut self,
+        reader: &mut R,
+        manifest: &IndexManifest,
+        legs: &mut Vec<PlannedLeg<'_>>,
+        requeue: bool,
+        check: &(impl Fn() -> Result<()> + Sync),
+    ) -> Result<()> {
+        let dimension = manifest.config().dimension();
+        loop {
+            #[cfg(test)]
+            self.record_peak(legs, dimension, |peaks, held| peaks.0 = peaks.0.max(held));
+            if !legs.iter().any(|p| p.leg.is_unfinished()) {
+                return Ok(());
+            }
+            if requeue {
+                let keep = self.fitting_prefix(legs.iter().map(|p| p.leg.projection(dimension)));
+                for planned in legs.drain(keep..).rev() {
+                    self.queue.push_front(planned.leg.into_scan());
+                }
+                if !legs.iter().any(|p| p.leg.is_unfinished()) {
+                    return Ok(());
+                }
+            }
+            #[cfg(test)]
+            self.record_peak(legs, dimension, |peaks, held| peaks.1 = peaks.1.max(held));
+            self.scan_round(reader, manifest, legs, check).await?;
+        }
+    }
+
+    /// Runs `ChildDelta` catch-ups for `legs`, finishes every owned `Scan` and
+    /// `CatchUp`, installs validated bodies into `cache`, completes every owned
+    /// [`FlightLeader`], and returns any `Follow` legs to await safely at
+    /// wait-for depth `<= 1`.
+    async fn finish_and_publish<R: LogicalReader>(
+        &self,
+        reader: &mut R,
+        manifest: &IndexManifest,
+        cache: Option<&PartitionCache>,
+        legs: Vec<PlannedLeg<'_>>,
+        bodies: &mut [Option<Arc<CachedBody>>],
+        check: &(impl Fn() -> Result<()> + Sync),
+    ) -> Result<Vec<(usize, BodyScan, FlightFollower)>> {
+        let catch_ups: Vec<CatchUp> = legs
             .iter()
-            .filter_map(|leg| match leg {
+            .filter_map(|p| match &p.leg {
                 GroupLeg::CatchUp { scan, cached } => Some(CatchUp {
                     tree_id: scan.key.tree_id(),
                     partition: scan.key.partition(),
                     header: scan.header,
                     cached: Arc::clone(cached),
                 }),
-                GroupLeg::Scan(_) => None,
+                GroupLeg::Scan(_) | GroupLeg::Follow { .. } | GroupLeg::Resolved { .. } => None,
             })
             .collect();
         let mut caught_up = if catch_ups.is_empty() {
             Vec::new()
         } else {
-            catch_up_bodies(reader, manifest, &catch_ups, check).await?
+            catch_up_bodies(reader, manifest, &catch_ups, self.cap, check).await?
         }
         .into_iter();
         drop(catch_ups);
-        let mut installs = Vec::with_capacity(group.len());
-        for leg in group {
-            installs.push(match leg {
-                GroupLeg::Scan(decoder) => decoder.finish()?,
-                GroupLeg::CatchUp { scan, .. } => (
-                    scan.key,
-                    caught_up
+
+        let mut installs = Vec::new();
+        let mut completed_leaders = Vec::new();
+        let mut followers = Vec::new();
+        for PlannedLeg { slot, leg, leader } in legs {
+            match leg {
+                GroupLeg::Scan(decoder) => {
+                    let (key, body) = decoder.finish()?;
+                    if cache.is_some() {
+                        installs.push((key, Arc::clone(&body)));
+                    }
+                    if let Some(leader) = leader {
+                        completed_leaders.push((leader, Arc::clone(&body)));
+                    }
+                    bodies[slot] = Some(body);
+                }
+                GroupLeg::CatchUp { scan, .. } => {
+                    let body = caught_up
                         .next()
-                        .ok_or_else(|| Error::new(ErrorKind::Backend))?,
-                ),
-            });
+                        .ok_or_else(|| Error::new(ErrorKind::Backend))?;
+                    if cache.is_some() {
+                        installs.push((scan.key, Arc::clone(&body)));
+                    }
+                    if let Some(leader) = leader {
+                        completed_leaders.push((leader, Arc::clone(&body)));
+                    }
+                    bodies[slot] = Some(body);
+                }
+                GroupLeg::Resolved { body, .. } => {
+                    bodies[slot] = Some(body);
+                }
+                GroupLeg::Follow { scan, follower } => {
+                    followers.push((slot, scan, follower));
+                }
+            }
         }
-        let bodies = installs.iter().map(|(_, body)| Arc::clone(body)).collect();
-        if let Some(cache) = cache {
+        if let Some(cache) = cache
+            && !installs.is_empty()
+        {
             cache.install_batch(installs);
         }
-        Ok(bodies)
+        for (leader, body) in completed_leaders {
+            leader.complete(body);
+        }
+        Ok(followers)
+    }
+
+    /// Awaits singleflight followers after all owned leaders are released,
+    /// coalescing at most one takeover pass on dropped leaders before falling
+    /// back directly to the caller's own reader.
+    async fn resolve_followers<R: LogicalReader>(
+        &mut self,
+        reader: &mut R,
+        manifest: &IndexManifest,
+        cache: Option<&PartitionCache>,
+        bodies: &mut [Option<Arc<CachedBody>>],
+        mut followers: Vec<(usize, BodyScan, FlightFollower)>,
+        check: &(impl Fn() -> Result<()> + Sync),
+    ) -> Result<()> {
+        let sf_cache = cache.filter(|c| c.capacity_bytes() > 0);
+        let mut pass = 1_u8;
+        while !followers.is_empty() {
+            let mut retry = Vec::new();
+            let mut any_mismatch = false;
+            for (slot, scan, follower) in followers {
+                check()?;
+                match follower.wait().await {
+                    Some(body) if body.matches_internal_header(scan.header) => {
+                        bodies[slot] = Some(body);
+                    }
+                    Some(_) => {
+                        any_mismatch = true;
+                        retry.push((slot, scan));
+                    }
+                    None => retry.push((slot, scan)),
+                }
+                check()?;
+            }
+            if retry.is_empty() {
+                return Ok(());
+            }
+            if any_mismatch {
+                pass = MAX_COALESCED_PASSES;
+            }
+            let use_sf = pass < MAX_COALESCED_PASSES;
+            pass = pass.saturating_add(1);
+
+            let mut legs = Vec::with_capacity(retry.len());
+            for (slot, scan) in retry {
+                legs.push(plan_leg(
+                    slot,
+                    scan,
+                    manifest,
+                    sf_cache.filter(|_| use_sf),
+                    self.limits,
+                    self.cap,
+                    check,
+                )?);
+            }
+            self.run_scans(reader, manifest, &mut legs, false, check)
+                .await?;
+            followers = self
+                .finish_and_publish(reader, manifest, cache, legs, bodies, check)
+                .await?;
+        }
+        Ok(())
     }
 
     /// Issues one `batch_scan_raw_validated` round over the unfinished scans of
-    /// `group`, each paging its [`leg_scan_limits`] share of the cap.
+    /// `legs`, each paging its [`leg_scan_limits`] share of the cap.
     ///
     /// Real async I/O yields naturally on `Poll::Pending`, so a cooperative
     /// yield is inserted only when a round resolves synchronously on ready-only
@@ -588,26 +839,26 @@ impl BodyWave {
         &self,
         reader: &mut R,
         manifest: &IndexManifest,
-        group: &mut [GroupLeg],
+        legs: &mut [PlannedLeg<'_>],
         check: &(impl Fn() -> Result<()> + Sync),
     ) -> Result<()> {
-        let mut active: Vec<&mut BodyDecoder> = group
+        let mut active: Vec<&mut BodyDecoder> = legs
             .iter_mut()
-            .filter_map(|leg| match leg {
+            .filter_map(|p| match &mut p.leg {
                 GroupLeg::Scan(decoder) if !decoder.done => Some(decoder),
                 _ => None,
             })
             .collect();
         check()?;
-        let legs: Vec<_> = active
+        let ranges: Vec<_> = active
             .iter()
             .map(|decoder| (&decoder.range, decoder.cursor.as_ref()))
             .collect();
-        let limits = leg_scan_limits(self.limits, self.cap, legs.len());
+        let limits = leg_scan_limits(self.limits, self.cap, ranges.len());
         let (pages, resolved_immediately) =
-            await_observing_readiness(reader.batch_scan_raw_validated(&legs, limits)).await;
+            await_observing_readiness(reader.batch_scan_raw_validated(&ranges, limits)).await;
+        drop(ranges);
         let pages = pages?;
-        drop(legs);
         if pages.len() != active.len() {
             return Err(Error::new(ErrorKind::Backend));
         }
@@ -623,22 +874,16 @@ impl BodyWave {
         Ok(())
     }
 
-    /// Folds the decoded bytes `group` holds (catch-ups at their projection)
+    /// Folds the decoded bytes `legs` holds (catch-ups at their projection)
     /// into this thread's [`WAVE_PEAKS`].
     #[cfg(test)]
     fn record_peak(
         &self,
-        group: &[GroupLeg],
+        legs: &[PlannedLeg<'_>],
         dimension: usize,
         fold: impl FnOnce(&mut (usize, usize), usize),
     ) {
-        let held = group
-            .iter()
-            .map(|leg| match leg {
-                GroupLeg::Scan(decoder) => decoder.footprint().held,
-                GroupLeg::CatchUp { scan, .. } => internal_body_bytes(&scan.header, dimension),
-            })
-            .sum();
+        let held = legs.iter().map(|p| p.leg.held_bytes(dimension)).sum();
         WAVE_PEAKS.with(|cell| {
             let mut peaks = cell.get();
             fold(&mut peaks, held);
@@ -647,47 +892,104 @@ impl BodyWave {
     }
 }
 
+/// Net-added children folded from a contiguous `ChildDelta` window, carrying
+/// inline routing projections when present or `None` for key-only entries.
+type FoldedAdded = BTreeMap<PartitionKey, Option<PartitionCentroid>>;
+
 /// Net membership change folded from one contiguous `ChildDelta` epoch window.
 ///
 /// Owns the replay rules for internal `ChildDelta` catch-up:
 /// epochs are folded contiguously from the window start through its end,
 /// Partition Keys are never reused (a key is added at most once, removed at
-/// most once, and never re-added after removal), and a key added then removed
-/// inside the window cancels out. Every violation is `Corruption`.
+/// most once, and never re-added or re-removed after cancelling inside the
+/// window), and a key added then removed inside the window cancels out. Inline
+/// added projections survive folding so net-added children carrying inline
+/// centroids need no follow-up `ChildEntry` `batch_get`, while buffered inline
+/// centroid bytes are bounded fail-closed against corrupt storage. Every
+/// violation is `Corruption`.
 struct ChildDeltaFold {
     next_epoch: u64,
     end_epoch: u64,
-    added: BTreeSet<PartitionKey>,
+    added: FoldedAdded,
     removed: BTreeSet<PartitionKey>,
+    cancelled: BTreeSet<PartitionKey>,
+    per_centroid_bytes: usize,
+    inline_bytes: usize,
+    max_inline_bytes: usize,
 }
 
 impl ChildDeltaFold {
-    /// Starts a fold over `ChildDelta(from_epoch..=end_epoch)`.
-    const fn new(from_epoch: u64, end_epoch: u64) -> Self {
+    /// Starts a fold over `ChildDelta(from_epoch..=end_epoch)` with a fail-closed
+    /// ceiling `max_inline_bytes` on retained inline centroid memory.
+    const fn new(
+        from_epoch: u64,
+        end_epoch: u64,
+        dimension: usize,
+        max_inline_bytes: usize,
+    ) -> Self {
         Self {
             next_epoch: from_epoch,
             end_epoch,
-            added: BTreeSet::new(),
+            added: BTreeMap::new(),
             removed: BTreeSet::new(),
+            cancelled: BTreeSet::new(),
+            per_centroid_bytes: dimension.saturating_add(16),
+            inline_bytes: 0,
+            max_inline_bytes,
         }
     }
 
     /// Folds the delta committed at `epoch`, which must be the next epoch of
     /// the window.
-    fn push(&mut self, epoch: u64, delta: &ChildDelta) -> Result<()> {
+    fn push(&mut self, epoch: u64, delta: ChildDelta) -> Result<()> {
         if epoch != self.next_epoch || epoch > self.end_epoch {
             return Err(Error::new(ErrorKind::Corruption));
         }
         self.next_epoch = epoch
             .checked_add(1)
             .ok_or_else(|| Error::new(ErrorKind::Corruption))?;
-        for &child in delta.added() {
-            if self.removed.contains(&child) || !self.added.insert(child) {
-                return Err(Error::new(ErrorKind::Corruption));
+        let crate::storage::values::ChildDeltaParts {
+            added,
+            added_centroids,
+            removed,
+        } = delta.into_parts();
+        match added_centroids {
+            Some(centroids) => {
+                for (child, centroid) in added.into_iter().zip(centroids) {
+                    if self.removed.contains(&child)
+                        || self.cancelled.contains(&child)
+                        || self.added.contains_key(&child)
+                    {
+                        return Err(Error::new(ErrorKind::Corruption));
+                    }
+                    self.inline_bytes = self.inline_bytes.saturating_add(self.per_centroid_bytes);
+                    if self.inline_bytes > self.max_inline_bytes {
+                        return Err(Error::new(ErrorKind::Corruption));
+                    }
+                    self.added.insert(child, Some(centroid));
+                }
+            }
+            None => {
+                for child in added {
+                    if self.removed.contains(&child)
+                        || self.cancelled.contains(&child)
+                        || self.added.insert(child, None).is_some()
+                    {
+                        return Err(Error::new(ErrorKind::Corruption));
+                    }
+                }
             }
         }
-        for &child in delta.removed() {
-            if !self.added.remove(&child) && !self.removed.insert(child) {
+        for child in removed {
+            if self.cancelled.contains(&child) {
+                return Err(Error::new(ErrorKind::Corruption));
+            }
+            if let Some(prev) = self.added.remove(&child) {
+                if prev.is_some() {
+                    self.inline_bytes = self.inline_bytes.saturating_sub(self.per_centroid_bytes);
+                }
+                self.cancelled.insert(child);
+            } else if !self.removed.insert(child) {
                 return Err(Error::new(ErrorKind::Corruption));
             }
         }
@@ -695,8 +997,8 @@ impl ChildDeltaFold {
     }
 
     /// Verifies every epoch through the window end was folded and returns the
-    /// disjoint `(net_added, net_removed)` key sets.
-    fn finish(self) -> Result<(BTreeSet<PartitionKey>, BTreeSet<PartitionKey>)> {
+    /// disjoint `(net_added, net_removed)` sets.
+    fn finish(self) -> Result<(FoldedAdded, BTreeSet<PartitionKey>)> {
         if self.end_epoch.checked_add(1) != Some(self.next_epoch) {
             return Err(Error::new(ErrorKind::Corruption));
         }
@@ -714,7 +1016,8 @@ struct CatchUp {
 }
 
 /// Net strictly-ascending, pairwise-disjoint changes replayed from a contiguous
-/// `ChildDelta` epoch window together with fetched added `ChildEntry` projections.
+/// `ChildDelta` epoch window together with inline or point-fetched added
+/// `ChildEntry` projections.
 struct ReplayedDelta {
     net_removed: Vec<PartitionKey>,
     fetched_added: InternalBody,
@@ -729,9 +1032,10 @@ async fn catch_up_bodies<R: LogicalReader>(
     reader: &mut R,
     manifest: &IndexManifest,
     items: &[CatchUp],
+    cap: usize,
     check: &(impl Fn() -> Result<()> + Sync + ?Sized),
 ) -> Result<Vec<Arc<CachedBody>>> {
-    let deltas = fetch_child_deltas_batch(reader, manifest, items, check).await?;
+    let deltas = fetch_child_deltas_batch(reader, manifest, items, cap, check).await?;
     items
         .iter()
         .zip(deltas)
@@ -740,12 +1044,14 @@ async fn catch_up_bodies<R: LogicalReader>(
 }
 
 /// Scans `ChildDelta(cached_epoch + 1 ..= snap_epoch)` across `items` in
-/// lockstep raw scan waves, folds each window with [`ChildDeltaFold`], and
-/// fetches all net-added `ChildEntry`s in bounded batched point reads.
+/// lockstep raw scan waves bounded by `cap`, folds each window with
+/// [`ChildDeltaFold`], reuses inline added projections directly, and fetches
+/// only key-only net-added `ChildEntry`s in bounded batched point reads.
 async fn fetch_child_deltas_batch<R: LogicalReader>(
     reader: &mut R,
     manifest: &IndexManifest,
     items: &[CatchUp],
+    cap: usize,
     check: &(impl Fn() -> Result<()> + Sync + ?Sized),
 ) -> Result<Vec<ReplayedDelta>> {
     if items.is_empty() {
@@ -753,10 +1059,7 @@ async fn fetch_child_deltas_batch<R: LogicalReader>(
     }
     let index = manifest.logical_index_id();
     let dim = manifest.config().dimension();
-    let limits = ScanLimits {
-        item_limit: CHILD_DELTA_WINDOW as usize + 1,
-        byte_limit: CHILD_DELTA_SCAN_BYTES,
-    };
+    let page_limits = child_delta_page_limits();
 
     struct DeltaLeg {
         range: LogicalRange,
@@ -773,6 +1076,9 @@ async fn fetch_child_deltas_batch<R: LogicalReader>(
             return Err(Error::new(ErrorKind::Corruption));
         }
         let from_epoch = cached_epoch + 1;
+        let max_inline_bytes = internal_body_bytes(&item.header, dim)
+            .saturating_mul(2)
+            .saturating_add(CHILD_DELTA_INLINE_MAX_BYTES.saturating_mul(2));
         legs.push(DeltaLeg {
             range: LogicalRange::child_deltas_window(
                 manifest,
@@ -783,7 +1089,7 @@ async fn fetch_child_deltas_batch<R: LogicalReader>(
             )?,
             prefix: keys::child_delta_prefix(index, item.tree_id, item.partition),
             cursor: None,
-            fold: ChildDeltaFold::new(from_epoch, snap_epoch),
+            fold: ChildDeltaFold::new(from_epoch, snap_epoch, dim, max_inline_bytes),
         });
     }
 
@@ -795,6 +1101,7 @@ async fn fetch_child_deltas_batch<R: LogicalReader>(
             .iter()
             .map(|&idx| (&legs[idx].range, legs[idx].cursor.as_ref()))
             .collect();
+        let limits = leg_scan_limits(page_limits, cap, active.len());
         let (pages, resolved_immediately) =
             await_observing_readiness(reader.batch_scan_raw_validated(&scan_legs, limits)).await;
         let pages = pages?;
@@ -806,7 +1113,8 @@ async fn fetch_child_deltas_batch<R: LogicalReader>(
             let leg = &mut legs[idx];
             for (raw_key, raw_value) in page {
                 let epoch = keys::parse_raw_child_delta_key(&leg.prefix, &raw_key)?;
-                leg.fold.push(epoch, &ChildDelta::decode_raw(&raw_value)?)?;
+                let delta = ChildDelta::decode_raw(&raw_value, manifest)?;
+                leg.fold.push(epoch, delta)?;
             }
             leg.cursor = next_cursor;
             if leg.cursor.is_some() {
@@ -819,25 +1127,28 @@ async fn fetch_child_deltas_batch<R: LogicalReader>(
         }
     }
 
-    // Collect every net-added ChildEntry key to fetch in one batched wave.
+    // Collect only key-only net-added ChildEntry keys that still need point reads;
+    // inline deltas skip `batch_get` completely (1 RTT catch-up).
+    let mut net_added_maps = Vec::with_capacity(legs.len());
     let mut net_removed = Vec::with_capacity(legs.len());
     let mut flat_keys: Vec<(usize, PartitionKey, LogicalKey)> = Vec::new();
-    let mut builders = Vec::with_capacity(legs.len());
     for (idx, leg) in legs.into_iter().enumerate() {
         let (added, removed) = leg.fold.finish()?;
-        builders.push(AddedChildren::new(added.len(), dim)?);
-        for child in added {
-            flat_keys.push((
-                idx,
-                child,
-                LogicalKey::ChildEntry {
-                    index,
-                    tree_id: items[idx].tree_id,
-                    partition: items[idx].partition,
+        for (&child, inline) in &added {
+            if inline.is_none() {
+                flat_keys.push((
+                    idx,
                     child,
-                },
-            ));
+                    LogicalKey::ChildEntry {
+                        index,
+                        tree_id: items[idx].tree_id,
+                        partition: items[idx].partition,
+                        child,
+                    },
+                ));
+            }
         }
+        net_added_maps.push(added);
         net_removed.push(removed.into_iter().collect::<Vec<_>>());
     }
 
@@ -846,25 +1157,36 @@ async fn fetch_child_deltas_batch<R: LogicalReader>(
         check()?;
         let keys: Vec<LogicalKey> = chunk.iter().map(|(_, _, k)| k.clone()).collect();
         let values = reader.batch_get(keys).await?;
+        if values.len() != chunk.len() {
+            return Err(Error::new(ErrorKind::Backend));
+        }
         for ((idx, child, _), value) in chunk.iter().zip(values) {
             let entry =
                 expect_child_entry(value)?.ok_or_else(|| Error::new(ErrorKind::Corruption))?;
-            let model = entry.model();
+            let model = entry.into_model();
             if model.dimension() != dim {
                 return Err(Error::new(ErrorKind::Corruption));
             }
-            builders[*idx].push(*child, model.code().code_ref(), model.dispersion());
+            net_added_maps[*idx].insert(*child, Some(model));
         }
     }
 
-    Ok(net_removed
-        .into_iter()
-        .zip(builders)
-        .map(|(net_removed, added)| ReplayedDelta {
+    let mut replayed = Vec::with_capacity(net_added_maps.len());
+    for (added_map, net_removed) in net_added_maps.into_iter().zip(net_removed) {
+        let mut builder = AddedChildren::new(added_map.len(), dim)?;
+        for (child, model) in added_map {
+            let model = model.ok_or_else(|| Error::new(ErrorKind::Corruption))?;
+            if model.dimension() != dim {
+                return Err(Error::new(ErrorKind::Corruption));
+            }
+            builder.push(child, model.code().code_ref(), model.dispersion());
+        }
+        replayed.push(ReplayedDelta {
             net_removed,
-            fetched_added: added.finish(dim),
-        })
-        .collect())
+            fetched_added: builder.finish(dim),
+        });
+    }
+    Ok(replayed)
 }
 
 /// Ascending SoA accumulator for one window's fetched net-added children.

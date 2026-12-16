@@ -15,12 +15,15 @@
 //! validate complete bodies in the same transaction. Corrupt bodies are never
 //! cached; oversized entries are served without installation.
 //!
-//! Concurrent misses may load independently. Cache warmth does not change
+//! Concurrent misses for `Leaf` bodies load independently, while committed
+//! `InternalBody` misses coalesce per `(index, tree_id, partition, epoch)` via
+//! drop-safe singleflight when caching is enabled. Cache warmth does not change
 //! logical budget accounting. Foreground preparation may reuse committed
 //! internal bodies; write transactions must never publish read-your-writes
 //! bodies (ADR 0023).
 
 mod clock;
+mod flight;
 mod internal;
 mod leaf;
 mod loader;

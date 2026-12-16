@@ -47,6 +47,12 @@ impl ChildEntry {
         &self.model
     }
 
+    /// Consumes this Child Entry and returns its routing model without cloning.
+    #[must_use]
+    pub(crate) fn into_model(self) -> PartitionCentroid {
+        self.model
+    }
+
     /// Returns the dequantized child centroid projection.
     #[must_use]
     pub fn centroid(&self) -> Box<[f32]> {

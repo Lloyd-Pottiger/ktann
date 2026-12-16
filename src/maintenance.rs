@@ -42,3 +42,22 @@ pub(crate) mod split;
 pub mod training;
 #[cfg(not(feature = "test-support"))]
 pub(crate) mod training;
+
+/// Awaits `future`, returning [`crate::api::ErrorKind::Cancelled`] immediately
+/// if `cancel` is already or becomes triggered.
+async fn cancellable<T>(
+    cancel: Option<&tokio_util::sync::CancellationToken>,
+    future: impl std::future::Future<Output = crate::api::Result<T>>,
+) -> crate::api::Result<T> {
+    let Some(token) = cancel else {
+        return future.await;
+    };
+    if token.is_cancelled() {
+        return Err(crate::api::Error::new(crate::api::ErrorKind::Cancelled));
+    }
+    tokio::select! {
+        biased;
+        () = token.cancelled() => Err(crate::api::Error::new(crate::api::ErrorKind::Cancelled)),
+        result = future => result,
+    }
+}

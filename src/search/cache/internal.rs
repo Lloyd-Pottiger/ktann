@@ -558,12 +558,18 @@ impl CachedBody {
     }
 
     /// Returns whether this cached internal body can catch up to `header` via
-    /// the bounded `ChildDelta` window (`0 < snap_epoch - cached_epoch <= CHILD_DELTA_WINDOW`
-    /// at the same tree level).
+    /// the bounded `ChildDelta` window (`0 < snap_epoch - cached_epoch <= CHILD_DELTA_WINDOW`,
+    /// at most half as many epochs as live children so inline delta scans never
+    /// transfer more entries than a 1-RTT full body scan, and at the same tree
+    /// level).
     #[must_use]
     pub(crate) fn can_catch_up_internal(&self, header: PartitionHeader) -> bool {
-        self.epoch < header.cache_epoch()
-            && header.cache_epoch() - self.epoch <= CHILD_DELTA_WINDOW
+        let Some(delta_epochs) = header.cache_epoch().checked_sub(self.epoch) else {
+            return false;
+        };
+        delta_epochs > 0
+            && delta_epochs <= CHILD_DELTA_WINDOW
+            && delta_epochs.saturating_mul(2) <= u64::from(header.entry_count())
             && self.internal_level() == Some(header.level())
     }
 

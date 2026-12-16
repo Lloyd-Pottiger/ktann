@@ -1,9 +1,10 @@
 //! Byte-bounded tiered partition cache for [`super::PartitionCache`].
 //!
-//! Three independent typed [`ShardedClock`] tiers share one `capacity_bytes`
-//! budget under strict eviction priority (`Internal` > `Leaf` > `Record`), plus
-//! a bounded immutable `LeafCenter` tier sized proportionally to
-//! `capacity_bytes` for foreground mutations and split drains:
+//! Three independent typed [`ShardedClock`] body/record tiers plus an
+//! immutable `LeafCenter` tier share one `capacity_bytes` budget under strict
+//! eviction priority (`Internal` > `Leaf` > `LeafCenter` (capped at
+//! `(capacity_bytes / 16).clamp(16 KiB, 16 MiB).min(capacity_bytes)`) >
+//! `Record`):
 //! - **Internal tier** (`N = 1`): internal routing bodies. A single shard
 //!   eliminates per-shard bin skew and oversized rejection for multi-MiB
 //!   roots/L2 nodes and returns older cached epochs on `StaleMiss` for
@@ -12,9 +13,9 @@
 //!   peeks (`peek_leaf_batch`) for cold-leaf pipelining and single-lookup
 //!   warm-wave reuse (`resolve_batch_with_peeked`).
 //! - **Record tier** (`N = 16` + [`RecordDoorkeeper`]): validated canonical
-//!   `f32` rerank vectors using only residual capacity left after `Internal`
-//!   and `Leaf`, gated lock-free before decoding so 1-hit rerank misses avoid
-//!   heap allocations and shard write locks.
+//!   `f32` rerank vectors using only residual capacity left after `Internal`,
+//!   `Leaf`, and `LeafCenter`, gated lock-free before decoding so 1-hit rerank
+//!   misses avoid heap allocations and shard write locks.
 //! - **LeafCenter tier** (`N = 16`): immutable per-leaf encoding centers
 //!   installed on post-commit write misses and split starts/drains.
 //! - **Root hint tier** (`N = 16`): advisory `(LogicalIndexId, TreeKey) ->
@@ -39,8 +40,12 @@ use crate::observe::labels::{CacheInstallResult, CacheLookupResult};
 use crate::observe::metrics;
 use crate::search::rabitq::LeafCenter;
 use crate::storage::keys::TreeKey;
+use crate::storage::values::PartitionHeader;
 
-use super::clock::{ClockSlot, ShardedClock, SlotItem, SlotKey, for_each_shard_group, shard_index};
+use super::clock::{
+    ClockSlot, InstallSummary, ShardedClock, SlotItem, SlotKey, for_each_shard_group, shard_index,
+};
+use super::flight::{Claim, FlightFollower, FlightKey, FlightLeader, InternalSingleflight};
 use super::internal::{BodyEntries, CachedBody};
 
 /// Number of cache-line-aligned shards for `Leaf`, `Record`, and `LeafCenter` tiers.
@@ -133,6 +138,25 @@ impl SlotKey for TreeIdKey {
     }
 }
 
+/// Trims `tier` back under `capacity` against `total`, evicting entries outside
+/// `summary.protected` first and lifting protection only if needed.
+fn trim_tier_protected<K: SlotKey, V: Clone, const N: usize>(
+    tier: &ShardedClock<K, V, N>,
+    capacity: u64,
+    total: &impl Fn() -> u64,
+    summary: &InstallSummary,
+    evicted: &mut Vec<V>,
+) {
+    if total() <= capacity {
+        return;
+    }
+    let defer = (summary.touched_shards == 1).then_some(summary.last_shard);
+    if tier.used_bytes() > summary.installed_bytes {
+        tier.trim_excess(capacity, total, defer, Some(&summary.protected), evicted);
+    }
+    tier.trim_excess(capacity, total, None, None, evicted);
+}
+
 /// Installs `slots` into `tier`, skipping any larger than `capacity`, then
 /// trims the tier back under `capacity`, evicting other entries before the
 /// batch's own. `reject_same_epoch` decides whether a resident entry at the
@@ -158,18 +182,8 @@ fn install_latest<K: SlotKey, V: Clone, const N: usize>(
         reject_same_epoch,
         &mut evicted,
     );
-    if summary.installed > 0 && total() > capacity {
-        let defer = (summary.touched_shards == 1).then_some(summary.last_shard);
-        if tier.used_bytes() > summary.installed_bytes {
-            tier.trim_excess(
-                capacity,
-                &total,
-                defer,
-                Some(&summary.protected),
-                &mut evicted,
-            );
-        }
-        tier.trim_excess(capacity, &total, None, None, &mut evicted);
+    if summary.installed > 0 {
+        trim_tier_protected(tier, capacity, &total, &summary, &mut evicted);
     }
     drop(evicted);
 }
@@ -275,6 +289,11 @@ impl CacheKey {
     #[inline]
     const fn as_body_key(self) -> BodyKeyRef {
         (self.index, self.tree_id, self.partition)
+    }
+
+    #[inline]
+    pub(super) const fn index(&self) -> LogicalIndexId {
+        self.index
     }
 
     #[inline]
@@ -557,7 +576,7 @@ const fn tree_key_entry_bytes(tree_key_len: usize) -> u64 {
 
 /// Accounted byte footprint of one cached immutable `LeafCenter` entry.
 #[inline]
-const fn leaf_center_entry_bytes(center_heap_bytes: usize) -> u64 {
+pub(super) const fn leaf_center_entry_bytes(center_heap_bytes: usize) -> u64 {
     (size_of::<ClockSlot<BodyKey, Arc<LeafCenter>>>() as u64)
         .saturating_add(size_of::<LeafCenter>() as u64)
         .saturating_add(center_heap_bytes as u64)
@@ -679,12 +698,25 @@ fn emit_oversized_metrics(kinds: impl IntoIterator<Item = PartitionKind>) {
     }
 }
 
+/// Outcome of claiming committed `InternalBody` singleflight on [`PartitionCache`].
+pub(super) enum InternalFlightClaim<'a> {
+    /// Another leader already installed the exact validated body in cache.
+    Resolved(Arc<CachedBody>),
+    /// This caller owns loading and publishing the body.
+    Leader(FlightLeader<'a>),
+    /// Another task is already loading the exact same `(index, tree, partition, epoch)`.
+    Follower(FlightFollower),
+    /// Caller opted out of leading (`allow_lead == false`) and no leader is active.
+    Private,
+}
+
 type BodySlotItem = Option<SlotItem<BodyKey, Arc<CachedBody>>>;
 
-/// Byte-bounded, runtime-owned shared cache of decoded partition search bodies
-/// and canonical record vectors split into independent `Internal` (1-shard),
-/// `Leaf` (16-shard), and `Record` (16-shard + doorkeeper) tiers sharing one
-/// dynamic `capacity_bytes` budget.
+/// Byte-bounded, runtime-owned shared cache of decoded partition search bodies,
+/// canonical record vectors, and immutable `LeafCenter`s split into independent
+/// `Internal` (1-shard), `Leaf` (16-shard), `LeafCenter` (16-shard), and
+/// `Record` (16-shard + doorkeeper) tiers sharing one dynamic `capacity_bytes`
+/// budget (`Internal + Leaf + Record + LeafCenter <= capacity_bytes`).
 pub(crate) struct PartitionCache {
     capacity_bytes: u64,
     leaf_center_capacity_bytes: u64,
@@ -697,6 +729,7 @@ pub(crate) struct PartitionCache {
     tree_key_capacity_bytes: u64,
     tree_keys: ShardedClock<TreeIdKey, TreeKey, NUM_SHARDS>,
     doorkeeper: RecordDoorkeeper,
+    internal_flights: InternalSingleflight,
 }
 
 impl PartitionCache {
@@ -735,7 +768,69 @@ impl PartitionCache {
             ),
             tree_keys: ShardedClock::new(),
             doorkeeper: RecordDoorkeeper::new(capacity_bytes),
+            internal_flights: InternalSingleflight::new(),
         }
+    }
+
+    /// Claims singleflight participation for one committed `InternalBody` miss
+    /// without double-probing the `Internal` shard lock on uncontended misses.
+    ///
+    /// When `allow_lead` is `true`, claims leadership or attaches as a follower
+    /// in one flight-map lookup and performs a single post-claim cache probe on
+    /// leadership to close the install-then-remove window. When `allow_lead` is
+    /// `false` (callers with smaller scan page limits), attaches to an existing
+    /// leader if present, else checks the cache once and returns `Private`.
+    pub(super) fn claim_internal(
+        &self,
+        key: CacheKey,
+        header: PartitionHeader,
+        allow_lead: bool,
+    ) -> InternalFlightClaim<'_> {
+        debug_assert_eq!(key.kind(), BodyKind::Internal);
+        if self.capacity_bytes == 0 {
+            return InternalFlightClaim::Private;
+        }
+        let flight_key = FlightKey::new(key, header.cache_epoch());
+        if !allow_lead {
+            if let Some(follower) = self.internal_flights.follow(flight_key) {
+                return InternalFlightClaim::Follower(follower);
+            }
+            if let Some(body) = self.probe_internal_exact(key, header) {
+                return InternalFlightClaim::Resolved(body);
+            }
+            return InternalFlightClaim::Private;
+        }
+        match self.internal_flights.claim(flight_key) {
+            Claim::Follower(follower) => InternalFlightClaim::Follower(follower),
+            Claim::Leader(leader) => {
+                if let Some(body) = self.probe_internal_exact(key, header) {
+                    leader.complete(Arc::clone(&body));
+                    return InternalFlightClaim::Resolved(body);
+                }
+                InternalFlightClaim::Leader(leader)
+            }
+        }
+    }
+
+    /// Silently probes whether `Internal` already caches an exact validated
+    /// body matching `header`, without emitting lookup metrics (each visit
+    /// records its lookup once in [`Self::lookup_batch`]).
+    pub(super) fn probe_internal_exact(
+        &self,
+        key: CacheKey,
+        header: PartitionHeader,
+    ) -> Option<Arc<CachedBody>> {
+        debug_assert_eq!(key.kind(), BodyKind::Internal);
+        if self.capacity_bytes == 0 || self.internal.used_bytes() == 0 {
+            return None;
+        }
+        let bkey = key.as_body_key();
+        let hash = BodyKey::hash_ref(bkey);
+        let (body, _) = self
+            .internal
+            .read_shard(0)
+            .lookup(hash, bkey, header.cache_epoch(), false);
+        body.filter(|cached| cached.matches_internal_header(header))
     }
 
     /// Returns the configured global byte capacity.
@@ -748,6 +843,7 @@ impl PartitionCache {
         self.internal
             .used_bytes()
             .saturating_add(self.leaves.used_bytes())
+            .saturating_add(self.leaf_centers.used_bytes())
     }
 
     #[inline]
@@ -813,7 +909,8 @@ impl PartitionCache {
     }
 
     /// Publishes committed immutable `LeafCenter`s into the bounded center
-    /// cache, locking each touched shard at most once.
+    /// tier accounted inside `capacity_bytes`, locking each touched shard at
+    /// most once.
     ///
     /// Callers must pass only centers read from or committed to durable storage
     /// (never uncommitted speculative writes from an in-flight transaction).
@@ -825,31 +922,96 @@ impl PartitionCache {
         if self.leaf_center_capacity_bytes == 0 {
             return;
         }
+        let internal_bytes = self.internal.used_bytes();
+        let batch_budget = self
+            .leaf_center_capacity_bytes
+            .min(self.capacity_bytes.saturating_sub(internal_bytes));
+        if batch_budget == 0 {
+            return;
+        }
+        let mut batch_bytes = 0_u64;
         let mut slots: Vec<_> = items
             .into_iter()
-            .map(|(tree_id, partition, center)| {
-                latest_slot(
+            .filter_map(|(tree_id, partition, center)| {
+                let bytes = leaf_center_entry_bytes(center.heap_bytes());
+                let next_batch = batch_bytes.saturating_add(bytes);
+                if next_batch > batch_budget {
+                    return None;
+                }
+                batch_bytes = next_batch;
+                Some(latest_slot(
                     BodyKey::from_parts(index, tree_id, partition),
-                    leaf_center_entry_bytes(center.heap_bytes()),
+                    bytes,
                     center,
-                )
+                ))
             })
             .collect();
+        if slots.is_empty() {
+            return;
+        }
+
+        let mut evicted_centers = Vec::new();
+        let mut evicted_records = Vec::new();
+        let mut evicted_bodies = Vec::new();
+        let center_cap = self.leaf_center_capacity_bytes;
+        let cap = self.capacity_bytes;
+        let center_total = || self.leaf_centers.used_bytes();
+        let total = || self.current_total_bytes();
         // Centers are immutable, so a resident center is kept.
-        install_latest(
-            &self.leaf_centers,
-            self.leaf_center_capacity_bytes,
+        let s = self.leaf_centers.install_slots(
             &mut slots,
+            center_cap,
+            &center_total,
+            &|| self.records.used_bytes() == 0,
             |_, _| true,
+            &mut evicted_centers,
         );
+        if s.installed > 0 {
+            trim_tier_protected(
+                &self.leaf_centers,
+                center_cap,
+                &center_total,
+                &s,
+                &mut evicted_centers,
+            );
+            if total() > cap {
+                // Evict Record -> unprotected LeafCenter -> Leaf -> protected
+                // LeafCenter without ever displacing Internal.
+                let defer = (s.touched_shards == 1).then_some(s.last_shard);
+                self.records
+                    .trim_excess(cap, &total, None, None, &mut evicted_records);
+                if total() > cap && self.leaf_centers.used_bytes() > s.installed_bytes {
+                    self.leaf_centers.trim_excess(
+                        cap,
+                        &total,
+                        defer,
+                        Some(&s.protected),
+                        &mut evicted_centers,
+                    );
+                }
+                self.leaves
+                    .trim_excess(cap, &total, None, None, &mut evicted_bodies);
+                self.leaf_centers
+                    .trim_excess(cap, &total, None, None, &mut evicted_centers);
+            }
+        }
+        drop(evicted_records);
+        drop(evicted_bodies);
+        drop(evicted_centers);
+        if s.installed > 0 {
+            metrics::cache_bytes(self.current_total_bytes());
+        }
     }
 
     /// Evicts cached `LeafCenter`s, root hints, and Tree Key bindings
     /// belonging to a dropped Logical Index.
     pub(crate) fn evict_index(&self, index: LogicalIndexId) {
-        self.leaf_centers.remove_matching(|key| key.index == index);
+        let freed_centers = self.leaf_centers.remove_matching(|key| key.index == index);
         self.root_hints.remove_matching(|key| key.index == index);
         self.tree_keys.remove_matching(|key| key.index == index);
+        if freed_centers > 0 {
+            metrics::cache_bytes(self.current_total_bytes());
+        }
     }
 
     /// Returns the hinted `(TreeId, root)` of `(index, tree_key)`.
@@ -1177,6 +1339,7 @@ impl PartitionCache {
         }
         let mut evicted_bodies = Vec::new();
         let mut evicted_records = Vec::new();
+        let mut evicted_centers = Vec::new();
         let mut any_installed = false;
         let cap = self.capacity_bytes;
         let total = || self.current_total_bytes();
@@ -1186,7 +1349,7 @@ impl PartitionCache {
                 leaf_items,
                 cap,
                 &total,
-                &|| self.records.used_bytes() == 0,
+                &|| self.records.used_bytes() == 0 && self.leaf_centers.used_bytes() == 0,
                 |_, _| false,
                 &mut evicted_bodies,
             );
@@ -1196,9 +1359,11 @@ impl PartitionCache {
                 s.skipped_stale;
             if s.installed > 0 {
                 any_installed = true;
-                // Strict priority: Record -> unprotected Leaf -> Internal -> protected Leaf.
+                // Strict priority: Record -> LeafCenter -> unprotected Leaf -> Internal -> protected Leaf.
                 self.records
                     .trim_excess(cap, &total, None, None, &mut evicted_records);
+                self.leaf_centers
+                    .trim_excess(cap, &total, None, None, &mut evicted_centers);
                 if total() > cap && self.leaves.used_bytes() > s.installed_bytes {
                     let defer = (s.touched_shards == 1).then_some(s.last_shard);
                     self.leaves.trim_excess(
@@ -1221,7 +1386,11 @@ impl PartitionCache {
                 internal_items,
                 cap,
                 &total,
-                &|| self.records.used_bytes() == 0 && self.leaves.used_bytes() == 0,
+                &|| {
+                    self.records.used_bytes() == 0
+                        && self.leaf_centers.used_bytes() == 0
+                        && self.leaves.used_bytes() == 0
+                },
                 |_, _| false,
                 &mut evicted_bodies,
             );
@@ -1231,27 +1400,20 @@ impl PartitionCache {
                 s.skipped_stale;
             if s.installed > 0 {
                 any_installed = true;
-                // Strict priority: Record -> Leaf -> unprotected Internal -> protected Internal.
+                // Strict priority: Record -> LeafCenter -> Leaf -> unprotected Internal -> protected Internal.
                 self.records
                     .trim_excess(cap, &total, None, None, &mut evicted_records);
+                self.leaf_centers
+                    .trim_excess(cap, &total, None, None, &mut evicted_centers);
                 self.leaves
                     .trim_excess(cap, &total, None, None, &mut evicted_bodies);
-                if total() > cap && self.internal.used_bytes() > s.installed_bytes {
-                    self.internal.trim_excess(
-                        cap,
-                        &total,
-                        None,
-                        Some(&s.protected),
-                        &mut evicted_bodies,
-                    );
-                }
-                self.internal
-                    .trim_excess(cap, &total, None, None, &mut evicted_bodies);
+                trim_tier_protected(&self.internal, cap, &total, &s, &mut evicted_bodies);
             }
         }
 
         // Drop evicted payloads outside every lock.
         drop(evicted_records);
+        drop(evicted_centers);
         drop(evicted_bodies);
 
         for kind in PartitionKind::ALL {
@@ -1323,9 +1485,9 @@ impl PartitionCache {
 
     /// Lock-free pre-decode admission gate for one `PartitionKind::Record` miss.
     ///
-    /// Rejects immediately when `Internal` + `Leaf` leave no residual capacity;
-    /// otherwise admits on 1st touch while free space remains and requires a
-    /// 2nd doorkeeper touch once full.
+    /// Rejects immediately when `Internal`, `Leaf`, and `LeafCenter` leave no
+    /// residual capacity; otherwise admits on 1st touch while free space
+    /// remains and requires a 2nd doorkeeper touch once full.
     #[inline]
     pub(crate) fn should_admit_record(
         &self,
@@ -1392,15 +1554,9 @@ impl PartitionCache {
             |_, _| false,
             &mut evicted,
         );
-        if s.installed > 0 && total() > cap {
-            let defer = (s.touched_shards == 1).then_some(s.last_shard);
-            if self.records.used_bytes() > s.installed_bytes {
-                self.records
-                    .trim_excess(cap, &total, defer, Some(&s.protected), &mut evicted);
-            }
+        if s.installed > 0 {
             // Lift protection rather than ever evicting higher-priority tiers.
-            self.records
-                .trim_excess(cap, &total, None, None, &mut evicted);
+            trim_tier_protected(&self.records, cap, &total, &s, &mut evicted);
         }
         drop(evicted);
 
@@ -1523,8 +1679,16 @@ impl PartitionCache {
         self.leaves.assert_invariants();
         self.records.assert_invariants();
         self.leaf_centers.assert_invariants();
+        assert_eq!(
+            self.current_total_bytes(),
+            self.internal.used_bytes()
+                + self.leaves.used_bytes()
+                + self.records.used_bytes()
+                + self.leaf_centers.used_bytes()
+        );
         assert!(self.current_total_bytes() <= self.capacity_bytes);
         assert!(self.leaf_centers.used_bytes() <= self.leaf_center_capacity_bytes);
+        assert_eq!(self.internal_flights.active_len(), 0);
     }
 }
 

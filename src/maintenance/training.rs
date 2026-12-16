@@ -502,15 +502,18 @@ async fn load_internal_source<T: ReadOps>(
     cache: Option<&PartitionCache>,
     cancel: Option<&CancellationToken>,
 ) -> Result<TrainingVectors> {
-    let body = crate::search::cache::load_internal_body(
-        txn,
-        manifest,
-        tree_id,
-        source,
-        header,
-        cache,
-        ENTRY_SCAN_LIMITS,
-        &|| check_cancel(cancel),
+    let body = super::cancellable(
+        cancel,
+        crate::search::cache::load_internal_body(
+            txn,
+            manifest,
+            tree_id,
+            source,
+            header,
+            cache,
+            ENTRY_SCAN_LIMITS,
+            &|| check_cancel(cancel),
+        ),
     )
     .await?;
     Ok(TrainingVectors::Cached(body))

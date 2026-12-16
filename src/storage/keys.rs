@@ -196,7 +196,7 @@ pub enum LogicalKey {
         /// The child Partition Key.
         child: PartitionKey,
     },
-    /// One key-only internal partition membership delta at a committed epoch.
+    /// One internal partition membership delta at a committed epoch.
     ChildDelta {
         /// The owning Logical Index ID.
         index: LogicalIndexId,
@@ -905,7 +905,7 @@ pub fn child_entry_key(
     bytes
 }
 
-/// One internal partition's key-only membership delta key at `epoch` (`>= 1`).
+/// One internal partition's membership delta key at `epoch` (`>= 1`).
 #[must_use]
 pub fn child_delta_key(
     index: LogicalIndexId,

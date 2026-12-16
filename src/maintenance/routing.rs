@@ -1193,35 +1193,38 @@ async fn score_wave_bodies<R: LogicalReader>(
             Ok(())
         }
     };
-    visit_internal_bodies(
-        reader,
-        manifest,
-        tree_id,
-        bodies,
-        cache,
-        child_scan_limits(manifest.config().dimension())?,
-        &check,
-        &mut |index, child, centroid| {
-            let (body, _) = bodies[index];
-            if child == root || child == body {
-                return Err(Error::new(ErrorKind::Corruption));
-            }
-            if !skip_owners
-                && incoming_owners
-                    .insert(child, body)
-                    .is_some_and(|owner| owner != body)
-            {
-                return Err(Error::new(ErrorKind::Corruption));
-            }
-            if exclude_child == Some(child) {
-                return Ok(());
-            }
-            for &member in &body_members[index] {
-                let distance = kernel.placement_distance_code(&queries[member], centroid);
-                nearest[member].consider(distance, child);
-            }
-            Ok(())
-        },
+    super::cancellable(
+        cancel,
+        visit_internal_bodies(
+            reader,
+            manifest,
+            tree_id,
+            bodies,
+            cache,
+            child_scan_limits(manifest.config().dimension())?,
+            &check,
+            &mut |index, child, centroid| {
+                let (body, _) = bodies[index];
+                if child == root || child == body {
+                    return Err(Error::new(ErrorKind::Corruption));
+                }
+                if !skip_owners
+                    && incoming_owners
+                        .insert(child, body)
+                        .is_some_and(|owner| owner != body)
+                {
+                    return Err(Error::new(ErrorKind::Corruption));
+                }
+                if exclude_child == Some(child) {
+                    return Ok(());
+                }
+                for &member in &body_members[index] {
+                    let distance = kernel.placement_distance_code(&queries[member], centroid);
+                    nearest[member].consider(distance, child);
+                }
+                Ok(())
+            },
+        ),
     )
     .await
 }

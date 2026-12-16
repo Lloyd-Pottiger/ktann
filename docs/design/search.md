@@ -517,18 +517,18 @@ deterministic selection.
 
 ## 8. Partition cache
 
-`Runtime` owns a byte-bounded `PartitionCache` split into three independent
-typed 2-bit Clock tiers sharing one global `capacity_bytes` budget (zero
-disables all caching) — 1-shard `Internal`, 16-shard cache-line-aligned `Leaf`,
-and 16-shard `Record` gated by a lock-free two-generation Bloom doorkeeper —
-plus a bounded 16-shard immutable `LeafCenter` cache (`(capacity_bytes / 16).clamp(16 KiB, 16 MiB).min(capacity_bytes)`,
-disabled when `capacity_bytes == 0`, evicted on index drop) that also falls
-back to resident `LeafBody` centers so foreground writes and split drains reuse
-immutable `LeafCenter`s without KV reads or disturbing `Internal > Leaf > Record`
-eviction accounting. Two more 16-shard Clock tiers hold tree directory
-metadata with their own budgets, which keep their minimum even when
-`capacity_bytes == 0` because without them every keyed operation pays an extra
-round trip; both are evicted on index drop:
+`Runtime` owns a byte-bounded `PartitionCache` split into independent typed
+2-bit Clock tiers sharing one global `capacity_bytes` budget (`Internal + Leaf
++ Record + LeafCenter <= capacity_bytes`; zero disables all four tiers) —
+1-shard `Internal`, 16-shard cache-line-aligned `Leaf`, 16-shard `Record` gated
+by a lock-free two-generation Bloom doorkeeper, and 16-shard immutable
+`LeafCenter` (per-tier ceiling `(capacity_bytes / 16).clamp(16 KiB, 16 MiB).min(capacity_bytes)`,
+evicted on index drop) that also falls back to resident `LeafBody` centers so
+foreground writes and split drains reuse immutable `LeafCenter`s without KV
+reads while staying strictly within `partition_cache_bytes`. Two more 16-shard
+Clock tiers hold tree directory metadata with their own budgets, which keep
+their minimum even when `capacity_bytes == 0` because without them every keyed
+operation pays an extra round trip; both are evicted on index drop:
 
 - **Root hints**: advisory `(LogicalIndexId, TreeKey) -> (TreeId, root)`
   (`(capacity_bytes / 16).clamp(1 MiB, 64 MiB)`; about 80 bytes plus the Tree
@@ -546,12 +546,15 @@ round trip; both are evicted on index drop:
 | `Record` | `"record"` | Validated `CachedRecord` (`Arc<[f32]>` canonical vector of `dim` floats plus exact Cosine `f64` norm; no payload/fields) | Keyed by `(index_id, tree_id, pk, record_id)` (`<= 16 B` IDs stored inline without a heap allocation) + the leaf's `LeafCounter` `cache_epoch` |
 
 Entries are immutable and never pinned. Eviction strictly prioritizes
-`Record` -> `Leaf` -> `Internal`, reclaiming lower tiers directly via per-tier
-atomic byte counters so full-`Internal` installs evict inside the single
-`Internal` lock without scanning `Leaf` or `Record` shards, and single large
-`Internal` bodies fit up to full `capacity_bytes` without per-shard cap skew.
-`Record` entries use only residual capacity remaining after `Internal` and
-`Leaf`, bypass shard read locks when zero records are resident, and require a
+`Record` -> `LeafCenter` -> `Leaf` -> `Internal` (`LeafCenter` stays within its
+per-tier ceiling, reclaims `Record` and cold `LeafCenter`s before touching
+`Leaf`, and never displaces `Internal`), reclaiming lower tiers
+directly via per-tier atomic byte counters so full-`Internal` installs evict
+inside the single `Internal` lock without scanning `Leaf`, `LeafCenter`, or
+`Record` shards, and single large `Internal` bodies fit up to full
+`capacity_bytes` without per-shard cap skew.
+`Record` entries use only residual capacity remaining after `Internal`, `Leaf`,
+and `LeafCenter`, bypass shard read locks when zero records are resident, and require a
 second doorkeeper touch once capacity is full so 1-hit rerank churn never
 displaces leaves or triggers 16-shard write-lock storms. `peek_leaf_batch`
 peeks cached leaf bodies at any epoch without emitting lookup metrics (eagerly
@@ -567,7 +570,13 @@ snapshots). A `StaleMiss` on an internal body also returns that body for
 exactly one lookup. Batch APIs
 lock each touched shard once per batch, drop evicted payloads outside locks,
 and emit `ktann.cache.lookup` / `ktann.cache.install` outside locks. Concurrent
-misses may race to install; items exceeding capacity are served without
+`Leaf` misses load independently; committed `InternalBody` misses (cold,
+delta-expired, or `ChildDelta` catch-up) coalesce per
+`(index, tree_id, partition, epoch)` via drop-safe singleflight when caching is
+enabled (`capacity_bytes > 0` and `cache.is_some()`), completing all owned
+leader flights before awaiting any follower (wait-for depth `<= 1`), transferring
+leadership cleanly if a leader is cancelled or dropped, and never caching or
+cross-propagating errors; items exceeding capacity are served without
 installation; corruption is never cached.
 
 ### Internal bodies and `ChildDelta` catch-up
@@ -579,17 +588,19 @@ loading:
 - **Exact cache hit (`cached.cache_epoch == snap.cache_epoch`)**:
   Skips `ChildDelta` and `ChildEntry` reads
   ([ADR 0019](../adr/0019-fail-closed-and-verify-offline.md)).
-- **Warm remote-reader `ChildDelta` catch-up (`cached.cache_epoch < snap.cache_epoch` and `snap.cache_epoch - cached.cache_epoch <= CHILD_DELTA_WINDOW`)**:
+- **Warm `ChildDelta` catch-up (`0 < snap_epoch - cached_epoch <= CHILD_DELTA_WINDOW` (see [Storage](storage.md#61-manifests-and-serving-values)) and `2 * (snap_epoch - cached_epoch) <= header.entry_count()`)**:
   The visit's single `PartitionCache` lookup (`resolve_batch_with_peeked` in
   search, `lookup_batch` in maintenance) returns the cached
   `Arc<InternalBody>` whenever its epoch is at or below the snapshot epoch. The
-  reader scans `ChildDelta(P, cached_epoch + 1 ..= snap_epoch)`, verifies exact
-  contiguous epochs fail-closed, replays into net `(added, removed)` canceling
-  add-then-delete pairs, `batch_get`s `ChildEntry(P, net_added)`, updates the
-  homomorphic `child_digest`, and asserts `== header.child_digest` fail-closed
-  (`Corruption` on mismatch), installing the updated `Arc<InternalBody>` at
-  `snap_epoch`.
-- **Cold load (or delta gap `> CHILD_DELTA_WINDOW`)**:
+  reader scans `ChildDelta(P, cached_epoch + 1 ..= snap_epoch)` (bounded by the
+  wave cap up to `4 MiB` per page), verifies exact contiguous epochs
+  fail-closed, replays into net `(added, removed)` canceling add-then-delete
+  pairs, consumes inline added `ChildEntry` projections directly in **1 RTT**
+  (issuing `ChildEntry` `batch_get` only for net-added children carried by
+  key-only fallback deltas), updates the homomorphic `child_digest`, and asserts
+  `== header.child_digest` fail-closed (`Corruption` on mismatch), installing
+  the updated `Arc<InternalBody>` at `snap_epoch`.
+- **Cold load (or delta gap exceeding the catch-up window or half the live child count)**:
   Scans `ChildEntry`s in lockstep across the active wave, asserting exact count
   and `child_digest == header.child_digest` fail-closed.
 
