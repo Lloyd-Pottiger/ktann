@@ -56,10 +56,13 @@ zero centroid remains zero. Distance ties resolve to the smaller Partition Key.
 Exact reranking uses a separate `ExactQuery` kernel over the unrotated original
 vector, accumulates strictly in fixed eight-chain `f64` (fusing canonical
 little-endian `f32` validation directly over raw `VectorRecord` bytes or
-cached `Arc<[f32]>` vectors), and defines the rankings below. On `x86_64` the
-same code is compiled under AVX2 when the CPU supports it; with no FMA
-contraction and the fixed reduction order, rankings are bit-identical to the
-portable path:
+scoring `CachedRecord` entries reusing validated `Arc<[f32]>` vectors and
+precomputed exact Cosine `f64` norms), and defines the rankings below. On
+`x86_64`, single-accumulator paths compile safe Rust under AVX2 and
+dual-accumulator paths (paired cached scoring and cold Cosine `(dot, norm_sq)`)
+use explicit 4-wide non-FMA AVX2 `f64` intrinsics when the CPU supports AVX2;
+with no FMA contraction and the fixed reduction order, rankings are
+bit-identical to the portable path:
 
 - **L2**: squared distance `sum((q_i - x_i)^2)`, with `SearchHit::distance`
   returning its Euclidean square root;
@@ -312,8 +315,8 @@ into a single round trip:
 - A leaf proven by its referencing edge reads only its `LeafCounter`: its
   structure never affects a visit, and one point read per leaf in the dense
   counter family keeps metadata reads as cheap as a single-key header. Before
-  issuing a leaf metadata wave, traversal probes
-  `PartitionCache::probe_leaf_batch` over the wave's leaf candidates (under
+  issuing a leaf metadata wave, traversal peeks
+  `PartitionCache::peek_leaf_batch` over the wave's leaf candidates (under
   `EffectiveLeaves`, only the first sub-batch, bounded by `BODY_PREFETCH_BATCH`
   and its credit ceiling): leaves with a cached body at any epoch read
   `LeafCounter` only, while up to `BODY_PREFETCH_BATCH` (and `max_round_legs`)
@@ -425,12 +428,15 @@ among the rank `M = min(max(16, k + ceil(k / 4)), 65_536)` nearest:
 - **Certification**: the threshold `T` is the `M`-th smallest pessimistic bound
   seen so far (`+inf` before `M` finite ones); an entry is retained iff its
   optimistic bound is `<= T`, appending its Record ID to one per-search byte
-  arena only then (no per-entry allocation). `T` only decreases, so retained
-  entries are re-filtered, and the arena rewritten to the survivors, whenever
-  the buffer reaches `1.25 * cap` and once more after the scan; survivors leave
-  the pool as zero-copy arena slices, and only cache keys and the `<= k`
-  returned hits copy their IDs out. Ties with `T` stay certified, so
-  exact reranking breaks them by Record ID.
+  arena and storing a compact 16-byte entry indexing its leaf's provenance
+  table (no per-entry allocation). `T` only decreases, so retained entries are
+  re-filtered, and the arena and leaf table rewritten to the survivors,
+  whenever the buffer reaches `1.25 * cap`; finalization re-filters and trims
+  in place without rewriting the arena, hands survivors directly to exact
+  reranking inside `SelectedCandidates`, copies only admitted record-cache
+  keys out, and packs the `<= k` returned hit IDs into one contiguous `BytesMut`
+  slab. Ties with `T` stay certified, so exact reranking breaks them by Record
+  ID.
 - **Cap and truncation**: at most `cap = min(M + 15 M scale, max(65_536, M))`
   candidates survive, where `scale = clamp(ceil(768 / D), 1, 8)` admits more
   candidates for low dimensions, whose statistical bounds scale as
@@ -438,10 +444,12 @@ among the rank `M = min(max(16, k + ceil(k / 4)), 65_536)` nearest:
   cap keeps the smallest `(optimistic bound, Record ID)` and sets
   `SearchBudgetExhaustion::exact_rerank_candidates` when a trimmed bound still
   reaches the final threshold. Working memory charges `1.25 * cap` pending
-  entries with twice their maximum-length Record IDs (the arena during a
-  compaction rewrite) plus `cap` selected candidates.
+  entries with their leaf-table entries and twice their maximum-length Record
+  IDs (the arena during a compaction rewrite) plus the larger of compaction's
+  leaf-remap scratch and any heap uniqueness table.
 - **Uniqueness**: duplicate Record IDs among the surviving candidates fail
-  closed as `Corruption`; dropped IDs are not retained for whole-scan auditing
+  closed as `Corruption` via an O(N) open-addressed hash check; dropped IDs are
+  not retained for whole-scan auditing
   ([ADR 0019](../adr/0019-fail-closed-and-verify-offline.md)).
 - **Early-stopping exact reranking**: certified candidates are reranked in
   ascending `(optimistic bound, Record ID)` order and reranking stops at the
@@ -450,22 +458,28 @@ among the rank `M = min(max(16, k + ceil(k / 4)), 65_536)` nearest:
   on bounds and exact rankings, never on cache state. Chunks of that order
   (the first `min(record_load_batch, max(5 * k, 32))`, later ones starting at
   `max(2 * k, 32)` and doubling up to `record_load_batch`) batch cache probes
-  and backend reads: cached vectors are scored as the order reaches them,
-  prefetching the cached vector two candidates ahead, and a chunk's first
-  cache miss reads, in one Record-ID-ordered batch, every remaining miss whose
-  bound the current `k`-th ranking does not already exclude (that ranking only
-  shrinks, so no other miss can be evaluated), so stopping never adds a round
-  trip. `exact_rerank_candidates` counts the evaluated candidates.
+  and backend reads: cached vectors are scored as the order reaches them
+  (pairing consecutive cached hits in a two-way interleaved exact `f64` kernel
+  whenever evaluating the first cannot lower the running `k`-th threshold past
+  the second's optimistic bound, and prefetching only the leading 4 cache lines
+  two candidates ahead), and a chunk's first cache miss reads, in one
+  Record-ID-ordered batch, every remaining miss whose bound the current `k`-th
+  ranking does not already exclude (that ranking only shrinks, so no other miss
+  can be evaluated), so stopping never adds a round trip.
+  `exact_rerank_candidates` counts the evaluated candidates.
 - **Provenance & exact reranking (`exact_rerank_validated`)**: Certified
-  `LeafCandidate`s retain only Record ID, optimistic bound, and their leaf's
-  `(tree_index, partition_key, cache_epoch)` provenance (`LeafRef`), never
-  pinning leaf bodies or reading `RecordLocation`:
-  1. Candidates batch-probe `PartitionCache::lookup_record_batch` by
+  candidates in `SelectedCandidates` retain only Record ID, optimistic bound,
+  and an index into their leaf's `(tree_index, partition_key, cache_epoch)`
+  provenance (`LeafRef`), never pinning leaf bodies or reading `RecordLocation`:
+  1. Candidates batch-probe `PartitionCache::lookup_record_batch_into` by
      `(index_id, tree_id, partition_key, record_id)` validated against the
-     leaf's `cache_epoch`; hits score via `ExactQuery::distance_validated` over
-     cached `Arc<[f32]>` with zero KV read. Every membership change, including
-     a drain move or an in-place replacement, advances the leaf's epoch, so
-     leaves in every state share the record cache.
+     leaf's `cache_epoch` (storing Record IDs `<= 16` bytes inline inside
+     `RecordKey` with zero heap allocation or pointer chase); hits score via
+     `ExactQuery::distance_cached` / `distance_pair_cached` over cached
+     `CachedRecord` (`Arc<[f32]>` + precomputed exact eight-chain `f64` Cosine
+     norm) with zero KV read. Every membership change, including a drain move or
+     an in-place replacement, advances the leaf's epoch, so leaves in every
+     state share the record cache.
   2. Cache misses batch-read `LogicalKey::Record` from the same
      snapshot via `batch_get_raw_records` (`record_load_batch`: `32..=1_024`
      records targeting `4 MiB`), running full fail-closed
@@ -476,8 +490,9 @@ among the rank `M = min(max(16, k + ceil(k / 4)), 65_536)` nearest:
      `PartitionCache::should_admit_record` (a lock-free residual-capacity and
      two-generation doorkeeper gate), taking the zero-allocation
      `distance_le_bytes` path for gated 1-hit misses and batch-installing
-     admitted validated `Arc<[f32]>` vectors (`dim` floats; no payload or
-     filter fields) via `install_admitted_record_batch`.
+     admitted validated `CachedRecord` entries (`dim` floats + exact Cosine `f64`
+     norm computed in the same single pass; no payload or filter fields) via
+     `install_admitted_record_batch`.
 
 ### 6.4 Intermediate topology
 
@@ -528,7 +543,7 @@ operation pays an extra round trip; both are evicted on index drop:
 | --- | --- | --- | --- |
 | `Leaf` | `"leaf"` | Columnar SoA `LeafBody` (packed IDs, decoded `LeafCenter`, sign codes and factor columns in 16-entry FastScan blocks, columnar `LeafColumns`), read in one range from the `LeafCenter` key through every Leaf Entry | Validated against the snapshot `LeafCounter` `cache_epoch`; body counts verified before install |
 | `Internal` | `"internal"` | Shared `Arc<InternalBody>` (child keys, quantized `i8` centroids, optional dispersions) | Validated against snapshot `(Header::cache_epoch, Header::child_digest)`; supports O(delta) `ChildDelta` catch-up from the stale body a lookup returns and sharing with write routing and maintenance ([ADR 0023](../adr/0023-committed-internal-routing-cache.md)) |
-| `Record` | `"record"` | Validated `Arc<[f32]>` canonical vector (`dim` floats; no payload/fields) | Keyed by `(index_id, tree_id, pk, record_id)` + the leaf's `LeafCounter` `cache_epoch` |
+| `Record` | `"record"` | Validated `CachedRecord` (`Arc<[f32]>` canonical vector of `dim` floats plus exact Cosine `f64` norm; no payload/fields) | Keyed by `(index_id, tree_id, pk, record_id)` (`<= 16 B` IDs stored inline without a heap allocation) + the leaf's `LeafCounter` `cache_epoch` |
 
 Entries are immutable and never pinned. Eviction strictly prioritizes
 `Record` -> `LeafCenter` -> `Leaf` -> `Internal` (`LeafCenter` stays within its
@@ -541,9 +556,13 @@ inside the single `Internal` lock without scanning `Leaf`, `LeafCenter`, or
 `Record` entries use only residual capacity remaining after `Internal`, `Leaf`,
 and `LeafCenter`, bypass shard read locks when zero records are resident, and require a
 second doorkeeper touch once capacity is full so 1-hit rerank churn never
-displaces leaves or triggers 16-shard write-lock storms. `probe_leaf_batch`
-reports which leaves have a cached body at any epoch without mutating frequency
-counters or emitting lookup metrics. Lookups take only shard read locks with saturating
+displaces leaves or triggers 16-shard write-lock storms. `peek_leaf_batch`
+peeks cached leaf bodies at any epoch without emitting lookup metrics (eagerly
+bumping resident 2-bit Clock frequencies) so cold-leaf pipelining skips
+speculative scans for resident leaves and `resolve_batch_with_peeked` reuses
+epoch-matching peeked leaf bodies directly after metadata loading without a
+second shard lookup (falling back to shard lookups on misses, epoch mismatches,
+and `Internal` bodies while emitting exact `ktann.cache.lookup` metrics). Lookups take only shard read locks with saturating
 2-bit atomic frequency counters (reporting older epochs lazily as `StaleMiss`
 without a write lock, while newer epochs remain `Miss` for historical
 snapshots). A `StaleMiss` on an internal body also returns that body for
@@ -570,7 +589,8 @@ loading:
   Skips `ChildDelta` and `ChildEntry` reads
   ([ADR 0019](../adr/0019-fail-closed-and-verify-offline.md)).
 - **Warm `ChildDelta` catch-up (`0 < snap_epoch - cached_epoch <= CHILD_DELTA_WINDOW` (see [Storage](storage.md#61-manifests-and-serving-values)) and `2 * (snap_epoch - cached_epoch) <= header.entry_count()`)**:
-  The visit's single `PartitionCache::lookup_batch` probe returns the cached
+  The visit's single `PartitionCache` lookup (`resolve_batch_with_peeked` in
+  search, `lookup_batch` in maintenance) returns the cached
   `Arc<InternalBody>` whenever its epoch is at or below the snapshot epoch. The
   reader scans `ChildDelta(P, cached_epoch + 1 ..= snap_epoch)` (bounded by the
   wave cap up to `4 MiB` per page), verifies exact contiguous epochs

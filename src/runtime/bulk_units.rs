@@ -21,10 +21,10 @@ use crate::api::{
 };
 use crate::bulk::receipt::{PartitionSpan, UnitReceipt};
 use crate::bulk::sharded::{
-    BucketLocations, EncodedUpperTree, InternalNodePlan, LeafAssignment, ShardRows,
-    UpperTreeParams, build_shard_leaves_with_parallelism, encode_leaf_slice,
-    encode_upper_tree_nodes, plan_self_contained_tree, plan_shard_level2, plan_tree_top,
-    shard_locations_by_bucket, verify_bucket_locations,
+    BucketLocations, EncodedUpperTree, InternalNodePlan, ShardRows, UpperTreeParams,
+    build_shard_leaves_with_parallelism, encode_upper_tree_nodes, plan_self_contained_tree,
+    plan_shard_level2, plan_tree_top, shard_locations_by_bucket, stream_leaf_slice,
+    verify_bucket_locations,
 };
 use crate::bulk::spill::SortedSpillRecords;
 use crate::bulk::stage::{
@@ -35,7 +35,10 @@ use crate::observe::labels::Operation;
 use crate::search::numeric::{TrainedCentroid, VectorKernel};
 use crate::storage::WriteLogicalTxn;
 use crate::storage::backend::{AdmissionBudget, Backend, HardLimits};
-use crate::storage::bulk_emit::{EncodedLeafBatch, RecordGroupEntry, encode_record_group};
+use crate::storage::bulk_emit::{
+    ChunkBuffer, LeafAssignment, LeafBatchEmitter, LeafBatchSummary, RecordGroupEntry,
+    encode_record_group, stream_sorted_kvs,
+};
 use crate::storage::digest::MultisetDigest;
 use crate::storage::keys::TreeKey;
 use crate::storage::values::{IndexManifest, source};
@@ -45,12 +48,12 @@ use super::{
     commit_raw_prepared, corrupt, effective_budget, retry_raw_write,
 };
 
-/// Internal nodes encoded per streamed upper-tree KV batch.
+/// Maximum internal nodes encoded together in one upper-tree batch.
 const UPPER_NODE_BATCH: usize = 64;
 
-/// Flush threshold (in KV entries) for batching multiple small light trees inside a
-/// `SelfContained` shard into fewer backend transactions.
-const SELF_CONTAINED_FLUSH_KVS: usize = 1_024;
+/// Maximum child entries encoded together in one upper-tree batch, bounding peak
+/// intermediate KV memory even when internal partitions are full.
+const UPPER_BATCH_CHILDREN: usize = 4_096;
 
 // ============================================================================
 // Fenced commit lanes
@@ -189,6 +192,11 @@ fn lane_failed() -> Error {
 }
 
 impl ChunkCommitSender {
+    /// Transaction budget enforced on every committed chunk.
+    const fn budget(&self) -> AdmissionBudget {
+        self.budget
+    }
+
     /// Fails with a stand-in error once a commit lane has failed, so producers stop
     /// computing output that can no longer commit. Unit bodies fold this into their
     /// cancellation `check`.
@@ -199,20 +207,33 @@ impl ChunkCommitSender {
         Ok(())
     }
 
-    /// Queues `kvs` for commit, failing like [`Self::ensure_open`] once a commit lane
-    /// has failed.
-    fn send_kvs_blocking(&self, kvs: Vec<(Bytes, Bytes)>) -> Result<()> {
+    /// Queues one pre-sized strictly ascending chunk for commit, returning its KV count.
+    fn send_chunk_blocking(&self, chunk: Vec<(Bytes, Bytes)>) -> Result<u64> {
+        self.ensure_open()?;
+        if chunk.is_empty() {
+            return Ok(0);
+        }
+        let count = chunk.len() as u64;
+        // The receiver closes only after a lane failed (or every lane died), so
+        // `finish` has the real error to report.
+        self.tx.blocking_send(chunk).map_err(|_| lane_failed())?;
+        Ok(count)
+    }
+
+    /// Streams `kvs` in transaction-budget chunks for commit, returning the total KV count
+    /// queued.
+    fn send_kvs_blocking(&self, kvs: Vec<(Bytes, Bytes)>) -> Result<u64> {
         self.ensure_open()?;
         if kvs.is_empty() {
-            return Ok(());
+            return Ok(0);
         }
-        for chunk in super::split_into_chunks(kvs, self.budget)? {
-            self.ensure_open()?;
-            // The receiver closes only after a lane failed (or every lane died), so
-            // `finish` has the real error to report.
-            self.tx.blocking_send(chunk).map_err(|_| lane_failed())?;
-        }
-        Ok(())
+        let mut total = 0_u64;
+        stream_sorted_kvs(kvs, self.budget, &mut |chunk| {
+            let n = self.send_chunk_blocking(chunk)?;
+            total = total.checked_add(n).ok_or_else(corrupt)?;
+            Ok(())
+        })?;
+        Ok(total)
     }
 }
 
@@ -398,21 +419,28 @@ impl UnitTally {
             .push((Bytes::copy_from_slice(tree_key.as_bytes()), tree_id, root));
     }
 
-    /// Accounts encoded Leaf Partitions: their Leaf Entries, KVs, membership, and
-    /// partition definitions.
-    fn add_leaves(&mut self, enc: &EncodedLeafBatch) {
-        self.leaf_entries += enc.records;
-        self.kvs += enc.kvs.len() as u64;
+    /// Accounts streamed Leaf Partitions: their Leaf Entries, membership, and
+    /// partition definitions. Serving KV counts are tracked at chunk dispatch.
+    fn add_leaves(&mut self, enc: &LeafBatchSummary) -> Result<()> {
+        self.leaf_entries = self
+            .leaf_entries
+            .checked_add(enc.records)
+            .ok_or_else(corrupt)?;
         self.entry += enc.membership_digest;
         self.partition += enc.edge_def_digest;
+        Ok(())
     }
 
-    /// Accounts encoded internal partitions: their KVs, partition definitions, and Child
-    /// Entries.
+    /// Accounts encoded internal partitions: their partition definitions and Child Entries.
+    /// Serving KV counts are tracked at chunk dispatch.
     fn add_upper(&mut self, enc: &EncodedUpperTree) {
-        self.kvs += enc.kvs.len() as u64;
         self.partition += enc.edge_def_digest;
         self.child += enc.edge_ref_digest;
+    }
+
+    fn add_kvs(&mut self, count: u64) -> Result<()> {
+        self.kvs = self.kvs.checked_add(count).ok_or_else(corrupt)?;
+        Ok(())
     }
 
     /// Seals the tally into a receipt in canonical list order.
@@ -494,27 +522,38 @@ impl UnitContext<'_> {
         Ok((tree_key, tree_id))
     }
 
-    /// Streams `nodes` in sorted batches of [`UPPER_NODE_BATCH`] partitions.
-    fn send_nodes(
+    /// Streams `nodes` in child-bounded sorted batches into `emit`, capping intermediate
+    /// KV allocations even when internal nodes approach `max_internal`.
+    fn emit_nodes(
         &self,
         tree_id: TreeId,
         nodes: &[InternalNodePlan],
-        threads: usize,
         tally: &mut UnitTally,
-        sender: &ChunkCommitSender,
         check: Check<'_>,
+        mut emit: impl FnMut(Vec<(Bytes, Bytes)>) -> Result<()>,
     ) -> Result<()> {
-        for batch in nodes.chunks(UPPER_NODE_BATCH) {
+        let mut start = 0;
+        while start < nodes.len() {
+            let mut end = start + 1;
+            let mut children = nodes[start].children.len();
+            while end < nodes.len()
+                && end - start < UPPER_NODE_BATCH
+                && children.saturating_add(nodes[end].children.len()) <= UPPER_BATCH_CHILDREN
+            {
+                children = children.saturating_add(nodes[end].children.len());
+                end += 1;
+            }
             let enc = encode_upper_tree_nodes(
                 self.manifest,
                 tree_id,
-                batch,
+                &nodes[start..end],
                 self.hard_limits,
-                threads,
+                self.parallelism,
                 check,
             )?;
             tally.add_upper(&enc);
-            sender.send_kvs_blocking(enc.kvs)?;
+            emit(enc.kvs)?;
+            start = end;
         }
         Ok(())
     }
@@ -558,10 +597,22 @@ impl UnitContext<'_> {
         let mut tally = UnitTally::default();
         let mut leaf_locs = Vec::with_capacity(built.leaves.len());
 
+        let mut emitted_kvs = 0_u64;
+        let mut flush = |chunk: Vec<(Bytes, Bytes)>| -> Result<()> {
+            let n = sender.send_chunk_blocking(chunk)?;
+            emitted_kvs = emitted_kvs.checked_add(n).ok_or_else(corrupt)?;
+            Ok(())
+        };
+        let budget = sender.budget();
         let role = self.map.shard_role(shard)?;
         match role {
             ShardRole::SelfContained => {
-                let mut kvs = Vec::new();
+                // `built.leaves` groups trees in strictly ascending `tree_key` order, so
+                // `TreeManifest` (`0x03`), `TreeReverse` (`0x04`), `LeafCounter` (`0x02`),
+                // and partition bodies (`0x05`: root `1`, leaves `2..=1+L`, upper `2+L..`)
+                // each stream strictly ascending per key family with no extra sort pass, and
+                // small tails coalesce at completion in `0x02 < 0x03 < 0x04 < 0x05` order.
+                let mut emitter = LeafBatchEmitter::new(self.manifest, self.hard_limits, budget)?;
                 let mut start = 0;
                 let mut local_tree_idx = 0_u64;
                 while start < built.leaves.len() {
@@ -601,8 +652,15 @@ impl UnitContext<'_> {
                             self.hard_limits,
                             check,
                         )?;
-                        let enc_leaf = encode_leaf_slice(
-                            self.manifest,
+                        tally.add_manifest(tree_key, tree_id, pk);
+                        tally.add_span(tree_id, pk, pk);
+                        emitter.push_tree_directory(
+                            planned.tree_manifest_kv,
+                            planned.tree_reverse_kv,
+                            &mut flush,
+                        )?;
+                        stream_leaf_slice(
+                            &mut emitter,
                             &built.rows,
                             run,
                             &[LeafAssignment {
@@ -611,16 +669,9 @@ impl UnitContext<'_> {
                                 parent_hint: None,
                                 is_single_leaf_root: true,
                             }],
-                            self.hard_limits,
                             check,
+                            &mut flush,
                         )?;
-                        tally.add_manifest(tree_key, tree_id, pk);
-                        tally.add_span(tree_id, pk, pk);
-                        tally.kvs += 2;
-                        tally.add_leaves(&enc_leaf);
-                        kvs.push(planned.tree_manifest_kv);
-                        kvs.push(planned.tree_reverse_kv);
-                        kvs.extend(enc_leaf.kvs);
                     } else {
                         let mut children = Vec::with_capacity(run.len());
                         for (i, leaf) in run.iter().enumerate() {
@@ -650,25 +701,23 @@ impl UnitContext<'_> {
                         let max_pk = PartitionKey::new((1 + count).max(max_internal))
                             .map_err(|_| corrupt())?;
 
-                        // Accumulate this tree's TreeManifest, TreeReverse, LeafCounters, and
-                        // Partition KVs; the batch sorts strictly by raw key before flushing to
-                        // `apply_sorted_blind_puts`.
                         tally.add_manifest(tree_key, tree_id, PartitionKey::INITIAL_ROOT);
                         tally.add_span(tree_id, PartitionKey::INITIAL_ROOT, max_pk);
-                        tally.kvs += 2;
-                        kvs.push(planned.tree_manifest_kv);
-                        kvs.push(planned.tree_reverse_kv);
-
-                        let enc_upper = encode_upper_tree_nodes(
-                            self.manifest,
-                            tree_id,
-                            &planned.internal_nodes,
-                            self.hard_limits,
-                            self.parallelism,
-                            check,
+                        emitter.push_tree_directory(
+                            planned.tree_manifest_kv,
+                            planned.tree_reverse_kv,
+                            &mut flush,
                         )?;
-                        tally.add_upper(&enc_upper);
-                        kvs.extend(enc_upper.kvs);
+
+                        // Emit `INITIAL_ROOT` (pk = 1) ahead of leaves (`2..=1+count`),
+                        // followed by any non-root internal levels (`2+count..`).
+                        self.emit_nodes(
+                            tree_id,
+                            &planned.internal_nodes[..1],
+                            &mut tally,
+                            check,
+                            |kvs| emitter.push_body_kvs(kvs, &mut flush),
+                        )?;
 
                         let mut assignments = Vec::with_capacity(run.len());
                         for i in 0..run.len() {
@@ -681,27 +730,27 @@ impl UnitContext<'_> {
                                 is_single_leaf_root: false,
                             });
                         }
-                        let enc_leaves = encode_leaf_slice(
-                            self.manifest,
+                        stream_leaf_slice(
+                            &mut emitter,
                             &built.rows,
                             run,
                             &assignments,
-                            self.hard_limits,
                             check,
+                            &mut flush,
                         )?;
-                        tally.add_leaves(&enc_leaves);
-                        kvs.extend(enc_leaves.kvs);
-                    }
 
-                    if kvs.len() >= SELF_CONTAINED_FLUSH_KVS {
-                        let mut batch = std::mem::take(&mut kvs);
-                        batch.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-                        sender.send_kvs_blocking(batch)?;
+                        self.emit_nodes(
+                            tree_id,
+                            &planned.internal_nodes[1..],
+                            &mut tally,
+                            check,
+                            |kvs| emitter.push_body_kvs(kvs, &mut flush),
+                        )?;
                     }
                     start = end;
                 }
-                kvs.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-                sender.send_kvs_blocking(kvs)?;
+                let leaf_summary = emitter.finish(&mut flush)?;
+                tally.add_leaves(&leaf_summary)?;
             }
             ShardRole::HeavyTwoLevel { tree } | ShardRole::HeavyThreeLevel { tree } => {
                 let three_level = matches!(role, ShardRole::HeavyThreeLevel { .. });
@@ -762,33 +811,30 @@ impl UnitContext<'_> {
                         is_single_leaf_root: false,
                     });
                 }
-                let enc_leaves = encode_leaf_slice(
-                    self.manifest,
+                let mut emitter = LeafBatchEmitter::new(self.manifest, self.hard_limits, budget)?;
+                stream_leaf_slice(
+                    &mut emitter,
                     &built.rows,
                     &built.leaves,
                     &assignments,
-                    self.hard_limits,
                     check,
+                    &mut flush,
                 )?;
-                tally.add_leaves(&enc_leaves);
+                self.emit_nodes(tree_id, &l2_nodes, &mut tally, check, |kvs| {
+                    emitter.push_body_kvs(kvs, &mut flush)
+                })?;
+                let leaf_summary = emitter.finish(&mut flush)?;
+                tally.add_leaves(&leaf_summary)?;
                 tally.add_span(
                     tree_id,
                     PartitionKey::new(base).map_err(|_| corrupt())?,
                     PartitionKey::new(high_water).map_err(|_| corrupt())?,
                 );
-                sender.send_kvs_blocking(enc_leaves.kvs)?;
-                self.send_nodes(
-                    tree_id,
-                    &l2_nodes,
-                    self.parallelism,
-                    &mut tally,
-                    sender,
-                    check,
-                )?;
                 upper_entries.extend(l2_nodes.into_iter().map(|n| (n.partition, n.centroid)));
                 sink.put_shard_upper(tree, shard, upper_entries)?;
             }
         }
+        tally.add_kvs(emitted_kvs)?;
 
         let by_bucket = shard_locations_by_bucket(self.map, &built, &leaf_locs)?;
         sink.put_shard_locations(shard, by_bucket)?;
@@ -809,7 +855,9 @@ impl UnitContext<'_> {
         let mut children = Vec::new();
         for &s in &entry.active_shards {
             check()?;
-            children.extend(source.take_shard_upper(tree, s)?);
+            let shard_entries = source.take_shard_upper(tree, s)?;
+            validate_shard_upper(s, &shard_entries)?;
+            children.extend(shard_entries);
         }
         if children.is_empty() {
             return Err(corrupt());
@@ -837,21 +885,56 @@ impl UnitContext<'_> {
                 .map(|n| n.partition.get())
                 .collect(),
         )?;
-        tally.kvs += 2;
-        // `TreeManifest` (`0x03/...`) sorts strictly before `TreeReverse` (`0x04/[tid]`).
-        let meta_kvs = vec![planned.tree_manifest_kv, planned.tree_reverse_kv];
-        debug_assert!(meta_kvs[0].0 < meta_kvs[1].0);
-        sender.send_kvs_blocking(meta_kvs)?;
-        self.send_nodes(
-            tree_id,
-            &planned.internal_nodes,
-            self.parallelism,
-            &mut tally,
-            sender,
-            check,
+        // `TreeManifest` (`0x03`) < `TreeReverse` (`0x04`) < upper partitions (`0x05`)
+        // stream through one budget-sized chunk buffer so small tree tops commit in one txn.
+        let mut emitted_kvs = 0_u64;
+        let mut flush = |chunk: Vec<(Bytes, Bytes)>| -> Result<()> {
+            let n = sender.send_chunk_blocking(chunk)?;
+            emitted_kvs = emitted_kvs.checked_add(n).ok_or_else(corrupt)?;
+            Ok(())
+        };
+        let mut out = ChunkBuffer::unbounded_family(sender.budget())?;
+        out.push(
+            planned.tree_manifest_kv.0,
+            planned.tree_manifest_kv.1,
+            &mut flush,
         )?;
+        out.push(
+            planned.tree_reverse_kv.0,
+            planned.tree_reverse_kv.1,
+            &mut flush,
+        )?;
+        self.emit_nodes(tree_id, &planned.internal_nodes, &mut tally, check, |kvs| {
+            for (k, v) in kvs {
+                out.push(k, v, &mut flush)?;
+            }
+            Ok(())
+        })?;
+        out.finish(&mut flush)?;
+        tally.add_kvs(emitted_kvs)?;
         Ok(tally)
     }
+}
+
+/// Validates that one active heavy shard's `ShardUpper` entries are non-empty, strictly
+/// ascending, and strictly within that shard's bit-partitioned Partition Key slice.
+fn validate_shard_upper(shard: u32, entries: &[(PartitionKey, TrainedCentroid)]) -> Result<()> {
+    if entries.is_empty() {
+        return Err(corrupt());
+    }
+    let slice_start = shard_key_base(shard);
+    let slice_end = slice_start
+        .checked_add(SHARD_KEY_STRIDE)
+        .ok_or_else(corrupt)?;
+    let mut prev_pk: Option<u64> = None;
+    for &(pk, _) in entries {
+        let raw = pk.get();
+        if raw < slice_start || raw >= slice_end || prev_pk.is_some_and(|prev| prev >= raw) {
+            return Err(corrupt());
+        }
+        prev_pk = Some(raw);
+    }
+    Ok(())
 }
 
 /// Strictly ascending record input for [`emit_records_body`]: either caller-streamed
@@ -951,9 +1034,9 @@ pub(crate) fn emit_records_body(
             let (kvs, loc_lt) =
                 encode_record_group(manifest, hard_limits, std::mem::take(&mut batch), check)?;
             batch_bytes = 0;
-            tally.kvs += kvs.len() as u64;
             tally.location += loc_lt;
-            sender.send_kvs_blocking(kvs)?;
+            let sent = sender.send_kvs_blocking(kvs)?;
+            tally.add_kvs(sent)?;
         }
     }
 
@@ -973,9 +1056,9 @@ pub(crate) fn emit_records_body(
     }
     if !batch.is_empty() {
         let (kvs, loc_lt) = encode_record_group(manifest, hard_limits, batch, check)?;
-        tally.kvs += kvs.len() as u64;
         tally.location += loc_lt;
-        sender.send_kvs_blocking(kvs)?;
+        let sent = sender.send_kvs_blocking(kvs)?;
+        tally.add_kvs(sent)?;
     }
     Ok(tally)
 }
@@ -1035,6 +1118,42 @@ mod tests {
         assert_eq!(
             pipeline.finish(body).await.unwrap_err().kind(),
             ErrorKind::Backend
+        );
+    }
+
+    #[test]
+    fn validate_shard_upper_rejects_empty_out_of_slice_and_duplicate_keys() {
+        let centroid = TrainedCentroid::new(vec![1.0, 0.0], 0.0).unwrap();
+        let entry = |pk: u64| (PartitionKey::new(pk).unwrap(), centroid.clone());
+        let base = shard_key_base(3);
+        let end = base + SHARD_KEY_STRIDE;
+
+        validate_shard_upper(3, &[entry(base), entry(base + 1), entry(end - 1)]).unwrap();
+        assert_eq!(
+            validate_shard_upper(3, &[]).unwrap_err().kind(),
+            ErrorKind::Corruption
+        );
+        assert_eq!(
+            validate_shard_upper(3, &[entry(base - 1)])
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Corruption
+        );
+        assert_eq!(
+            validate_shard_upper(3, &[entry(end)]).unwrap_err().kind(),
+            ErrorKind::Corruption
+        );
+        assert_eq!(
+            validate_shard_upper(3, &[entry(base + 2), entry(base + 2)])
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Corruption
+        );
+        assert_eq!(
+            validate_shard_upper(3, &[entry(base + 2), entry(base + 1)])
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Corruption
         );
     }
 }

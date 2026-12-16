@@ -61,13 +61,20 @@ const NS_INDEX_NAME_DIRECTORY: u8 = 0x01;
 
 const KIND_MANIFEST: u8 = 0x00;
 const KIND_RECORD_GROUP: u8 = 0x01;
-const KIND_LEAF_COUNTER: u8 = 0x02;
-const KIND_TREE_MANIFEST: u8 = 0x03;
-const KIND_TREE_REVERSE: u8 = 0x04;
-const KIND_PARTITION: u8 = 0x05;
+pub(super) const KIND_LEAF_COUNTER: u8 = 0x02;
+pub(super) const KIND_TREE_MANIFEST: u8 = 0x03;
+pub(super) const KIND_TREE_REVERSE: u8 = 0x04;
+pub(super) const KIND_PARTITION: u8 = 0x05;
 const KIND_BUILD_STATE: u8 = 0x06;
 const KIND_KEY_ALLOCATOR: u8 = 0x07;
 const KIND_MAINTENANCE_HINT: u8 = 0x08;
+
+/// Returns the logical family tag byte of an encoded index-scoped key, if present.
+pub(super) fn index_key_family(key: &[u8]) -> Option<u8> {
+    (key.first() == Some(&SCOPE_INDEX))
+        .then(|| key.get(1 + LOGICAL_INDEX_ID_BYTES).copied())
+        .flatten()
+}
 
 const RECORD_VALUE: u8 = 0x00;
 const RECORD_LOCATION: u8 = 0x01;
@@ -589,10 +596,11 @@ pub fn record_key(index: LogicalIndexId, id: &Bytes) -> Result<Vec<u8>> {
 
 /// Encodes a batch of Vector Record keys into one contiguous `BytesMut` slab,
 /// returning one zero-copy `Bytes` slice per input ID in input order.
-pub(crate) fn encode_record_keys<'a>(
-    index: LogicalIndexId,
-    ids: impl ExactSizeIterator<Item = &'a Bytes> + Clone,
-) -> Result<Vec<Bytes>> {
+pub(crate) fn encode_record_keys<I>(index: LogicalIndexId, ids: I) -> Result<Vec<Bytes>>
+where
+    I: ExactSizeIterator + Clone,
+    I::Item: AsRef<[u8]>,
+{
     let count = ids.len();
     let mut encoded = Vec::new();
     encoded
@@ -603,6 +611,7 @@ pub(crate) fn encode_record_keys<'a>(
     }
     let mut slab_bytes = 0_usize;
     for id in ids.clone() {
+        let id = id.as_ref();
         check_record_id(id)?;
         let zeros = id.iter().filter(|&&byte| byte == 0x00).count();
         let key_len = INDEX_PREFIX_BYTES + 1 + id.len() + zeros + 2 + 1;
@@ -616,11 +625,12 @@ pub(crate) fn encode_record_keys<'a>(
     prefix[1..1 + LOGICAL_INDEX_ID_BYTES].copy_from_slice(&index.get().to_be_bytes());
     prefix[INDEX_PREFIX_BYTES] = KIND_RECORD_GROUP;
     for id in ids {
+        let id = id.as_ref();
         slab.extend_from_slice(&prefix);
         if !id.contains(&0x00) {
             slab.extend_from_slice(id);
         } else {
-            for &byte in id.iter() {
+            for &byte in id {
                 if byte == 0x00 {
                     slab.extend_from_slice(&[0x00, 0xFF]);
                 } else {

@@ -52,6 +52,15 @@ use partition::PreparedVisit;
 /// Bounds metadata prefetch; adapters independently chunk point reads.
 const PARTITION_METADATA_BATCH: usize = 1_024;
 
+/// Result of peeking resident leaves before a metadata wave: speculative body
+/// scan ranges for cold leaves plus peeked `Leaf` bodies aligned 1:1 with the
+/// wave's entries (or empty when the wave holds no leaves).
+#[derive(Default)]
+struct SpeculativeLeafPlan {
+    ranges: Vec<(usize, LogicalRange)>,
+    peeked: Vec<Option<Arc<CachedBody>>>,
+}
+
 /// Staged visits in deterministic order (each with its cache hit, or `None`
 /// for the next queued miss) and up to [`BODY_PREFETCH_BATCH`] miss scans
 /// awaiting one [`BodyWave`]. Admission is by count alone: the wave bounds the
@@ -533,9 +542,9 @@ impl Traversal<'_> {
     /// Visits a cache hit immediately when no misses are queued, or stages the
     /// item into `wave` and flushes once [`BODY_PREFETCH_BATCH`] misses queue.
     ///
-    /// `cached` is the item's `PartitionCache::lookup_batch` result: a body at
-    /// the request's `cache_epoch` is a hit, and an older internal body rides
-    /// along with the miss for `ChildDelta` catch-up.
+    /// `cached` is the item's `PartitionCache::resolve_batch_with_peeked`
+    /// result: a body at the request's `cache_epoch` is a hit, and an older
+    /// internal body rides along with the miss for `ChildDelta` catch-up.
     #[expect(
         clippy::too_many_arguments,
         reason = "wave staging binds txn, context, prepared slice, wave state, position, cache lookup, optional prefetched page, body request, and coop budget"
@@ -574,41 +583,40 @@ impl Traversal<'_> {
         Ok(())
     }
 
-    /// Executes a batch of metadata-validated visits through batched
-    /// `PartitionCache` lookups, coalescing misses into lockstep `batch_scan`
-    /// waves while preserving exact deterministic frontier order.
+    /// Executes a batch of metadata-validated visits through `PartitionCache`,
+    /// reusing pre-peeked leaf bodies whose epoch already matches the snapshot
+    /// header and coalescing misses into lockstep `batch_scan` waves while
+    /// preserving exact deterministic frontier order.
     ///
-    /// `prefetched[i]` holds visit `i`'s speculative first page, if any.
+    /// `prefetched[i]` holds visit `i`'s speculative first page, if any, and
+    /// `peeked[i]` holds any pre-peeked leaf body from before metadata loading.
     async fn execute_prepared_wave<'a, T: ReadOps>(
         &mut self,
         txn: &mut ReadLogicalTxn<'_, T>,
         context: &VisitContext<'a>,
         prepared: Vec<PreparedVisit<'a>>,
         mut prefetched: Vec<Option<RawScanPage>>,
+        mut peeked: Vec<Option<Arc<CachedBody>>>,
         coop: &mut CoopBudget,
     ) -> Result<()> {
         if prepared.is_empty() {
             return Ok(());
         }
+        debug_assert_eq!(peeked.len(), prepared.len());
         let index = context.manifest.logical_index_id();
-        let lookup_keys: Vec<_> = prepared
-            .iter()
-            .map(|visit| {
-                (
-                    CacheKey::new(
-                        index,
-                        context.request.trees[visit.entry.tree as usize],
-                        visit.entry.partition,
-                        BodyKind::from_level(visit.header.level()),
-                    ),
-                    visit.header.cache_epoch(),
-                )
-            })
-            .collect();
-        let mut cached = context
-            .cache
-            .lookup_batch(lookup_keys.len(), |i| lookup_keys[i])
-            .into_iter();
+        context.cache.resolve_batch_with_peeked(&mut peeked, |i| {
+            let visit = &prepared[i];
+            (
+                CacheKey::new(
+                    index,
+                    context.request.trees[visit.entry.tree as usize],
+                    visit.entry.partition,
+                    BodyKind::from_level(visit.header.level()),
+                ),
+                visit.header.cache_epoch(),
+            )
+        });
+        let mut cached = peeked.into_iter();
         let mut wave = PendingWave::default();
 
         for pos in 0..prepared.len() {
@@ -637,18 +645,50 @@ impl Traversal<'_> {
             .await
     }
 
-    /// Selects cold level-1 leaf slots in `entries` eligible for speculative
-    /// 1-RTT `LeafCenter..LeafEntries` scans alongside RTT-1 `LeafCounter`
-    /// reads, respecting `BODY_PREFETCH_BATCH`, the wave cap's
-    /// [`max_round_legs`], and (when `allow_early_stop`) the first sub-batch's
-    /// credit ceiling. Their pages share the wave cap whatever their bodies'
-    /// size ([`leg_scan_limits`]).
+    /// Peeks resident level-1 leaves and selects cold leaves in `entries`
+    /// eligible for speculative 1-RTT `LeafCenter..LeafEntries` scans alongside
+    /// RTT-1 `LeafCounter` reads, respecting `BODY_PREFETCH_BATCH`, the wave
+    /// cap's [`max_round_legs`], and (when `allow_early_stop`) the first
+    /// sub-batch's credit ceiling.
+    ///
+    /// Returned peeked bodies are aligned 1:1 with `entries` (or empty when
+    /// `entries` contains no leaves) so warm waves validate epochs and reuse
+    /// them without a second `PartitionCache` lookup.
     fn select_speculative_cold_leaves(
         &self,
         context: &VisitContext<'_>,
         entries: &[FrontierEntry],
         allow_early_stop: bool,
-    ) -> Result<Vec<(usize, LogicalRange)>> {
+    ) -> Result<SpeculativeLeafPlan> {
+        let index = context.manifest.logical_index_id();
+        let max_legs = BODY_PREFETCH_BATCH.min(max_round_legs(context.prefetch_byte_cap()));
+
+        // Fast path for all-leaf non-early-stop waves (every unfiltered leaf
+        // wave): peek directly over `entries` without allocating a slot list.
+        if !allow_early_stop && entries.iter().all(|entry| entry.is_leaf()) {
+            if entries.is_empty() {
+                return Ok(SpeculativeLeafPlan::default());
+            }
+            let peeked = context.cache.peek_leaf_batch(index, entries.len(), |slot| {
+                let entry = entries[slot];
+                (context.request.trees[entry.tree as usize], entry.partition)
+            });
+            let mut ranges = Vec::new();
+            for (slot, body) in peeked.iter().enumerate() {
+                if body.is_some() {
+                    continue;
+                }
+                if ranges.len() >= max_legs {
+                    break;
+                }
+                let entry = entries[slot];
+                let tree_id = context.request.trees[entry.tree as usize];
+                let range = LogicalRange::leaf_body(context.manifest, tree_id, entry.partition)?;
+                ranges.push((slot, range));
+            }
+            return Ok(SpeculativeLeafPlan { ranges, peeked });
+        }
+
         let mut candidate_slots = Vec::new();
         if allow_early_stop {
             let mut sub_batch = SubBatchCredit::default();
@@ -674,35 +714,32 @@ impl Traversal<'_> {
             }
         }
         if candidate_slots.is_empty() {
-            return Ok(Vec::new());
+            return Ok(SpeculativeLeafPlan::default());
         }
 
-        let index = context.manifest.logical_index_id();
-        let probe_reqs: Vec<(TreeId, PartitionKey)> = candidate_slots
-            .iter()
-            .map(|&slot| {
-                let entry = entries[slot];
-                (context.request.trees[entry.tree as usize], entry.partition)
-            })
-            .collect();
         // Resident bodies (at any epoch, so possibly stale and reloaded later)
         // skip speculation.
-        let resident = context.cache.probe_leaf_batch(index, &probe_reqs);
-        let max_legs = BODY_PREFETCH_BATCH.min(max_round_legs(context.prefetch_byte_cap()));
-        let mut spec_ranges = Vec::new();
-        for (slot, resident) in candidate_slots.into_iter().zip(resident) {
-            if resident {
+        let peeked_candidates = context
+            .cache
+            .peek_leaf_batch(index, candidate_slots.len(), |i| {
+                let entry = entries[candidate_slots[i]];
+                (context.request.trees[entry.tree as usize], entry.partition)
+            });
+        let mut ranges = Vec::new();
+        let mut peeked = vec![None; entries.len()];
+        for (slot, body) in candidate_slots.into_iter().zip(peeked_candidates) {
+            if body.is_some() {
+                peeked[slot] = body;
                 continue;
             }
-            if spec_ranges.len() >= max_legs {
-                break;
+            if ranges.len() < max_legs {
+                let entry = entries[slot];
+                let tree_id = context.request.trees[entry.tree as usize];
+                let range = LogicalRange::leaf_body(context.manifest, tree_id, entry.partition)?;
+                ranges.push((slot, range));
             }
-            let entry = entries[slot];
-            let tree_id = context.request.trees[entry.tree as usize];
-            let range = LogicalRange::leaf_body(context.manifest, tree_id, entry.partition)?;
-            spec_ranges.push((slot, range));
         }
-        Ok(spec_ranges)
+        Ok(SpeculativeLeafPlan { ranges, peeked })
     }
 
     /// Loads and visits a funded slice (1 or more root or non-root entries)
@@ -715,8 +752,10 @@ impl Traversal<'_> {
         allow_early_stop: bool,
         coop: &mut CoopBudget,
     ) -> Result<()> {
-        let spec_ranges =
-            self.select_speculative_cold_leaves(context, entries, allow_early_stop)?;
+        let SpeculativeLeafPlan {
+            ranges: spec_ranges,
+            peeked: mut peeked_bodies,
+        } = self.select_speculative_cold_leaves(context, entries, allow_early_stop)?;
         let (headers, mut prefetched_pages) = fetch_metadata_wave(
             txn,
             context,
@@ -741,6 +780,7 @@ impl Traversal<'_> {
             }
             let mut prepared = Vec::new();
             let mut prepared_prefetched = Vec::new();
+            let mut prepared_peeked = Vec::new();
             let mut sub_batch = SubBatchCredit::default();
             while let Some(&(slot, _)) = metadata.peek() {
                 let entry = entries[slot];
@@ -773,12 +813,20 @@ impl Traversal<'_> {
                         sub_batch.add(est);
                     }
                     prepared_prefetched.push(prefetched_pages.get_mut(slot).and_then(Option::take));
+                    prepared_peeked.push(peeked_bodies.get_mut(slot).and_then(Option::take));
                     prepared.push(visit);
                 }
             }
             if !prepared.is_empty() {
-                self.execute_prepared_wave(txn, context, prepared, prepared_prefetched, coop)
-                    .await?;
+                self.execute_prepared_wave(
+                    txn,
+                    context,
+                    prepared,
+                    prepared_prefetched,
+                    prepared_peeked,
+                    coop,
+                )
+                .await?;
             }
         }
         Ok(())

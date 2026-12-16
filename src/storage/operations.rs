@@ -896,10 +896,11 @@ impl<T: ReadOps> ReadLogicalTxn<'_, T> {
     /// duplicates. Rejects bootstrap bindings and invalid Record IDs with
     /// `InvalidArgument`, and rejects a mismatched backend batch length with
     /// `Backend`.
-    pub(crate) async fn batch_get_raw_records<'a>(
-        &mut self,
-        ids: impl ExactSizeIterator<Item = &'a Bytes> + Clone,
-    ) -> Result<Vec<Option<Bytes>>> {
+    pub(crate) async fn batch_get_raw_records<I>(&mut self, ids: I) -> Result<Vec<Option<Bytes>>>
+    where
+        I: ExactSizeIterator + Clone,
+        I::Item: AsRef<[u8]>,
+    {
         let index = match self.binding.manifest {
             Some(manifest) => manifest.logical_index_id(),
             None => return Err(Error::invalid_argument()),

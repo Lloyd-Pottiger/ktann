@@ -9,8 +9,9 @@
 //!   eliminates per-shard bin skew and oversized rejection for multi-MiB
 //!   roots/L2 nodes and returns older cached epochs on `StaleMiss` for
 //!   `ChildDelta` catch-up.
-//! - **Leaf tier** (`N = 16`): decoded `LeafBody` entries with read-only
-//!   any-epoch residency probes (`probe_leaf_batch`) for cold-leaf pipelining.
+//! - **Leaf tier** (`N = 16`): decoded `LeafBody` entries with any-epoch
+//!   peeks (`peek_leaf_batch`) for cold-leaf pipelining and single-lookup
+//!   warm-wave reuse (`resolve_batch_with_peeked`).
 //! - **Record tier** (`N = 16` + [`RecordDoorkeeper`]): validated canonical
 //!   `f32` rerank vectors using only residual capacity left after `Internal`,
 //!   `Leaf`, and `LeafCenter`, gated lock-free before decoding so 1-hit rerank
@@ -32,7 +33,6 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
-use bytes::Bytes;
 use xxhash_rust::xxh3::{Xxh3, xxh3_64, xxh3_64_with_seed};
 
 use crate::api::{LogicalIndexId, PartitionKey, TreeId};
@@ -312,15 +312,102 @@ impl CacheKey {
     }
 }
 
+/// Maximum Record ID length stored inline inside [`RecordKey`] without a
+/// separate heap allocation (covers 8-byte integer IDs and 16-byte UUIDs).
+pub(crate) const INLINE_RECORD_ID_MAX: usize = 16;
+
+/// Compact owned Record ID stored inline for short IDs (`<= 16` bytes) and
+/// heap-boxed for longer IDs.
+pub(crate) enum RecordIdKey {
+    Inline {
+        len: u8,
+        bytes: [u8; INLINE_RECORD_ID_MAX],
+    },
+    Heap(Box<[u8]>),
+}
+
+impl RecordIdKey {
+    /// Copies `id` inline when `id.len() <= INLINE_RECORD_ID_MAX` (zero heap
+    /// allocation) and boxes longer IDs.
+    #[inline]
+    pub(crate) fn from_slice(id: &[u8]) -> Self {
+        if id.len() <= INLINE_RECORD_ID_MAX {
+            let mut bytes = [0_u8; INLINE_RECORD_ID_MAX];
+            bytes[..id.len()].copy_from_slice(id);
+            Self::Inline {
+                len: id.len() as u8,
+                bytes,
+            }
+        } else {
+            Self::Heap(Box::from(id))
+        }
+    }
+
+    #[inline]
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Inline { len, bytes } => &bytes[..usize::from(*len)],
+            Self::Heap(boxed) => boxed,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Self::Inline { len, .. } => usize::from(*len),
+            Self::Heap(boxed) => boxed.len(),
+        }
+    }
+}
+
+/// Snapshot-validated canonical `f32` vector cached under
+/// [`PartitionKind::Record`], paired with its exact fixed eight-chain `f64`
+/// Euclidean norm (`squared_norm_8(&vector).sqrt()`) for Cosine indexes (`0.0`
+/// for non-Cosine indexes).
+#[derive(Clone)]
+#[cfg_attr(test, derive(Debug, PartialEq))]
+pub(crate) struct CachedRecord {
+    vector: Arc<[f32]>,
+    norm: f64,
+}
+
+impl CachedRecord {
+    /// Wraps a validated canonical vector and its exact `f64` norm (`0.0` when
+    /// not precomputed, e.g. for non-Cosine indexes).
+    #[inline]
+    pub(crate) fn new(vector: Arc<[f32]>, norm: f64) -> Self {
+        Self { vector, norm }
+    }
+
+    /// Returns the validated canonical `f32` vector components.
+    #[inline]
+    pub(crate) fn vector(&self) -> &[f32] {
+        &self.vector
+    }
+
+    /// Returns the cached exact eight-chain `f64` Euclidean norm (`> 0.0` for
+    /// Cosine entries admitted by exact reranking; `0.0` otherwise).
+    #[inline]
+    pub(crate) const fn norm(&self) -> f64 {
+        self.norm
+    }
+
+    /// Returns the cached vector length.
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.vector.len()
+    }
+}
+
 /// One snapshot-validated canonical `f32` vector from a leaf, ready for batch
 /// installation into [`PartitionCache`].
 pub(crate) struct CachedRecordInstall {
     pub(crate) index: LogicalIndexId,
     pub(crate) tree_id: TreeId,
     pub(crate) partition: PartitionKey,
-    pub(crate) record_id: Bytes,
+    pub(crate) record_id: RecordIdKey,
     pub(crate) epoch: u64,
-    pub(crate) vector: Arc<[f32]>,
+    pub(crate) record: CachedRecord,
 }
 
 type BodyKeyRef = (LogicalIndexId, TreeId, PartitionKey);
@@ -366,12 +453,13 @@ impl SlotKey for BodyKey {
     }
 }
 
-/// Compact owned record-vector key storing fixed tree/partition IDs plus `record_id`.
+/// Compact owned record-vector key storing fixed tree/partition IDs plus an
+/// inline-optimized `record_id` (`<= 16` bytes inline with zero heap chase).
 struct RecordKey {
     index: LogicalIndexId,
     tree_id: TreeId,
     partition: PartitionKey,
-    record_id: Box<[u8]>,
+    record_id: RecordIdKey,
 }
 
 impl RecordKey {
@@ -379,17 +467,13 @@ impl RecordKey {
         index: LogicalIndexId,
         tree_id: TreeId,
         partition: PartitionKey,
-        record_id: &[u8],
+        record_id: RecordIdKey,
     ) -> Self {
         Self {
             index,
             tree_id,
             partition,
-            record_id: if record_id.is_empty() {
-                Box::default()
-            } else {
-                Box::from(record_id)
-            },
+            record_id,
         }
     }
 }
@@ -404,7 +488,12 @@ impl SlotKey for RecordKey {
 
     #[inline]
     fn as_ref(&self) -> Self::Ref<'_> {
-        (self.index, self.tree_id, self.partition, &self.record_id)
+        (
+            self.index,
+            self.tree_id,
+            self.partition,
+            self.record_id.as_slice(),
+        )
     }
 
     #[inline]
@@ -412,14 +501,16 @@ impl SlotKey for RecordKey {
         self.partition == partition
             && self.tree_id == tree_id
             && self.index == index
-            && self.record_id.as_ref() == record_id
+            && self.record_id.as_slice() == record_id
     }
 }
 
 const _: () = {
     assert!(size_of::<BodyKey>() == 24);
+    assert!(size_of::<RecordIdKey>() <= 24);
+    assert!(size_of::<CachedRecord>() <= 24);
     assert!(size_of::<ClockSlot<BodyKey, Arc<CachedBody>>>() <= 72);
-    assert!(size_of::<ClockSlot<RecordKey, Arc<[f32]>>>() <= 88);
+    assert!(size_of::<ClockSlot<RecordKey, CachedRecord>>() <= 104);
 };
 
 /// Fast stack-buffered XXH3-64 hash over fixed-size cache key components plus
@@ -457,10 +548,18 @@ pub(crate) const fn body_entry_bytes(body_bytes: u64) -> u64 {
 }
 
 /// Accounted byte footprint of one cached canonical `f32` record vector entry.
+///
+/// Short Record IDs (`<= INLINE_RECORD_ID_MAX`) live inline inside
+/// [`RecordKey`]; only longer IDs allocate an external `Box<[u8]>`.
 #[must_use]
 pub(crate) const fn record_entry_bytes(record_id_bytes: usize, dimension: usize) -> u64 {
-    (size_of::<ClockSlot<RecordKey, Arc<[f32]>>>() as u64)
-        .saturating_add(record_id_bytes as u64)
+    let heap_id_bytes = if record_id_bytes <= INLINE_RECORD_ID_MAX {
+        0
+    } else {
+        record_id_bytes as u64
+    };
+    (size_of::<ClockSlot<RecordKey, CachedRecord>>() as u64)
+        .saturating_add(heap_id_bytes)
         .saturating_add(16)
         .saturating_add((dimension as u64).saturating_mul(size_of::<f32>() as u64))
 }
@@ -623,7 +722,7 @@ pub(crate) struct PartitionCache {
     leaf_center_capacity_bytes: u64,
     internal: ShardedClock<BodyKey, Arc<CachedBody>, 1>,
     leaves: ShardedClock<BodyKey, Arc<CachedBody>, NUM_SHARDS>,
-    records: ShardedClock<RecordKey, Arc<[f32]>, NUM_SHARDS>,
+    records: ShardedClock<RecordKey, CachedRecord, NUM_SHARDS>,
     leaf_centers: ShardedClock<BodyKey, Arc<LeafCenter>, NUM_SHARDS>,
     root_hint_capacity_bytes: u64,
     root_hints: ShardedClock<RootHintKey, RootHint, NUM_SHARDS>,
@@ -753,20 +852,25 @@ impl PartitionCache {
             .saturating_add(self.records.used_bytes())
     }
 
-    /// Reports whether each `(tree_id, partition)` pair has a cached `Leaf`
-    /// body at any epoch, without mutating frequency counters or emitting
-    /// metrics.
+    /// Peeks each `(tree_id, partition)` pair for a resident `Leaf` body at any
+    /// epoch without emitting `ktann.cache.lookup` metrics, eagerly bumping the
+    /// 2-bit Clock frequency of resident slots so warm hits avoid a second
+    /// shard lock in [`Self::resolve_batch_with_peeked`].
+    ///
+    /// Callers may reuse returned bodies only after validating
+    /// `body.epoch() == header.cache_epoch()` via [`Self::resolve_batch_with_peeked`].
     #[must_use]
-    pub(crate) fn probe_leaf_batch(
+    pub(crate) fn peek_leaf_batch(
         &self,
         index: LogicalIndexId,
-        requests: &[(TreeId, PartitionKey)],
-    ) -> Vec<bool> {
-        if requests.is_empty() || self.capacity_bytes == 0 {
-            return vec![false; requests.len()];
+        len: usize,
+        req_at: impl Fn(usize) -> (TreeId, PartitionKey),
+    ) -> Vec<Option<Arc<CachedBody>>> {
+        if len == 0 || self.capacity_bytes == 0 {
+            return vec![None; len];
         }
-        self.leaves.probe_batch(requests.len(), |i| {
-            let (tree_id, partition) = requests[i];
+        self.leaves.peek_batch(len, |i| {
+            let (tree_id, partition) = req_at(i);
             (index, tree_id, partition)
         })
     }
@@ -983,6 +1087,84 @@ impl PartitionCache {
             // The binding is immutable, so a resident copy is kept.
             |_, _| true,
         );
+    }
+
+    /// Resolves a batch of `Leaf` and/or `Internal` body lookups in place,
+    /// reusing any pre-peeked `Leaf` bodies in `bodies` whose cached epoch
+    /// matches the snapshot header and falling back to shard lookups only for
+    /// misses, epoch mismatches, and `Internal` bodies.
+    ///
+    /// Emits exact batched `ktann.cache.lookup` metrics outside locks.
+    pub(crate) fn resolve_batch_with_peeked(
+        &self,
+        bodies: &mut [Option<Arc<CachedBody>>],
+        req_at: impl Fn(usize) -> (CacheKey, u64),
+    ) {
+        let len = bodies.len();
+        if len == 0 {
+            return;
+        }
+        if self.capacity_bytes == 0 {
+            let mut misses = [0_u64; PartitionKind::ALL.len()];
+            for (i, slot) in bodies.iter_mut().enumerate() {
+                *slot = None;
+                misses[req_at(i).0.kind.partition_kind().index()] += 1;
+            }
+            for kind in PartitionKind::ALL {
+                metrics::cache_lookup_batch(kind, CacheLookupResult::Miss, misses[kind.index()]);
+            }
+            return;
+        }
+
+        let mut counts = [[0_u64; CacheLookupResult::ALL.len()]; PartitionKind::ALL.len()];
+        let mut leaf_fallback = Vec::new();
+        let mut internal_fallback = Vec::new();
+        for (i, slot) in bodies.iter_mut().enumerate() {
+            let (key, epoch) = req_at(i);
+            if key.kind == BodyKind::Leaf
+                && let Some(body) = slot.as_ref()
+                && body.epoch() == epoch
+                && matches!(body.entries(), BodyEntries::Leaf { .. })
+            {
+                counts[PartitionKind::Leaf.index()][CacheLookupResult::Hit.index()] += 1;
+                continue;
+            }
+            *slot = None;
+            match key.kind {
+                BodyKind::Leaf => leaf_fallback.push(i),
+                BodyKind::Internal => internal_fallback.push(i),
+            }
+        }
+
+        if !leaf_fallback.is_empty() {
+            for_each_shard_group::<NUM_SHARDS, _>(
+                leaf_fallback.len(),
+                &mut (&mut *bodies, &mut counts),
+                |_, j| {
+                    let (key, _) = req_at(leaf_fallback[j]);
+                    Some(BodyKey::hash_ref(key.as_body_key()))
+                },
+                |(bodies, counts), s, group| {
+                    let shard = self.leaves.read_shard(s);
+                    for (j, hash) in group {
+                        let idx = leaf_fallback[j];
+                        let (key, epoch) = req_at(idx);
+                        let (val, result) = shard.lookup(hash, key.as_body_key(), epoch, false);
+                        bodies[idx] = val;
+                        counts[PartitionKind::Leaf.index()][result.index()] += 1;
+                    }
+                },
+            );
+        }
+        if !internal_fallback.is_empty() {
+            self.lookup_internal_indices(internal_fallback, &req_at, bodies, &mut counts);
+        }
+
+        for kind in PartitionKind::ALL {
+            for &result in CacheLookupResult::ALL {
+                metrics::cache_lookup_batch(kind, result, counts[kind.index()][result.index()]);
+            }
+        }
     }
 
     /// Looks up a batch of `Leaf` and/or `Internal` bodies, locking each
@@ -1244,39 +1426,39 @@ impl PartitionCache {
         }
     }
 
-    /// Looks up a batch of epoch-validated canonical `f32` `VectorRecord`
-    /// vectors, bypassing hashing and shard locks when no records are resident.
-    #[must_use]
-    pub(crate) fn lookup_record_batch(
+    /// Looks up `len` epoch-validated canonical `f32` `VectorRecord` entries
+    /// into caller-reused `out`, bypassing hashing and shard locks when no
+    /// records are resident and avoiding per-chunk request/result allocations.
+    pub(crate) fn lookup_record_batch_into<'a>(
         &self,
         index: LogicalIndexId,
-        requests: &[(TreeId, PartitionKey, &[u8], u64)],
-    ) -> Vec<Option<Arc<[f32]>>> {
-        if requests.is_empty() {
-            return Vec::new();
+        len: usize,
+        key_at: impl Fn(usize) -> (TreeId, PartitionKey, &'a [u8], u64),
+        out: &mut Vec<Option<CachedRecord>>,
+    ) {
+        out.clear();
+        if len == 0 {
+            return;
         }
+        out.resize(len, None);
         if self.capacity_bytes == 0 || self.records.used_bytes() == 0 {
-            metrics::cache_lookup_batch(
-                PartitionKind::Record,
-                CacheLookupResult::Miss,
-                requests.len() as u64,
-            );
-            return vec![None; requests.len()];
+            metrics::cache_lookup_batch(PartitionKind::Record, CacheLookupResult::Miss, len as u64);
+            return;
         }
-        let mut out: Vec<Option<Arc<[f32]>>> = vec![None; requests.len()];
         let mut counts = [0_u64; CacheLookupResult::ALL.len()];
-        let key_at = |i: usize| {
-            let (tree_id, partition, record_id, _) = requests[i];
-            (index, tree_id, partition, record_id)
-        };
         for_each_shard_group::<NUM_SHARDS, _>(
-            requests.len(),
+            len,
             &mut counts,
-            |_, i| Some(RecordKey::hash_ref(key_at(i))),
+            |_, i| {
+                let (tree_id, partition, record_id, _) = key_at(i);
+                Some(RecordKey::hash_ref((index, tree_id, partition, record_id)))
+            },
             |counts, s, group| {
                 let shard = self.records.read_shard(s);
                 for (idx, hash) in group {
-                    let (val, result) = shard.lookup(hash, key_at(idx), requests[idx].3, false);
+                    let (tree_id, partition, record_id, epoch) = key_at(idx);
+                    let (val, result) =
+                        shard.lookup(hash, (index, tree_id, partition, record_id), epoch, false);
                     out[idx] = val;
                     counts[result.index()] += 1;
                 }
@@ -1285,6 +1467,19 @@ impl PartitionCache {
         for &result in CacheLookupResult::ALL {
             metrics::cache_lookup_batch(PartitionKind::Record, result, counts[result.index()]);
         }
+    }
+
+    /// Looks up a batch of epoch-validated canonical `f32` `VectorRecord`
+    /// entries, for unit tests.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn lookup_record_batch(
+        &self,
+        index: LogicalIndexId,
+        requests: &[(TreeId, PartitionKey, &[u8], u64)],
+    ) -> Vec<Option<CachedRecord>> {
+        let mut out = Vec::with_capacity(requests.len());
+        self.lookup_record_batch_into(index, requests.len(), |i| requests[i], &mut out);
         out
     }
 
@@ -1330,7 +1525,7 @@ impl PartitionCache {
         let non_record = self.non_record_bytes();
         let mut slots = Vec::with_capacity(items.len());
         for item in items {
-            let bytes = record_entry_bytes(item.record_id.len(), item.vector.len());
+            let bytes = record_entry_bytes(item.record_id.len(), item.record.len());
             if bytes > self.capacity_bytes {
                 oversized += 1;
                 continue;
@@ -1338,17 +1533,13 @@ impl PartitionCache {
             if non_record.saturating_add(bytes) > self.capacity_bytes {
                 continue;
             }
-            let key = RecordKey::from_parts(
-                item.index,
-                item.tree_id,
-                item.partition,
-                item.record_id.as_ref(),
-            );
+            let key =
+                RecordKey::from_parts(item.index, item.tree_id, item.partition, item.record_id);
             slots.push(Some(SlotItem {
                 key,
                 epoch: item.epoch,
                 bytes,
-                value: item.vector,
+                value: item.record,
             }));
         }
 
@@ -1403,7 +1594,7 @@ impl PartitionCache {
         let mut admitted = Vec::with_capacity(items.len());
         let mut oversized = 0_u64;
         for item in items {
-            let bytes = record_entry_bytes(item.record_id.len(), item.vector.len());
+            let bytes = record_entry_bytes(item.record_id.len(), item.record.len());
             if bytes > self.capacity_bytes {
                 oversized += 1;
                 continue;
@@ -1412,7 +1603,7 @@ impl PartitionCache {
                 item.index,
                 item.tree_id,
                 item.partition,
-                item.record_id.as_ref(),
+                item.record_id.as_slice(),
             );
             if self.should_admit_record(key, bytes, pending_bytes) {
                 pending_bytes = pending_bytes.saturating_add(bytes);
@@ -1429,6 +1620,15 @@ impl PartitionCache {
         if !admitted.is_empty() {
             self.install_admitted_record_batch(admitted);
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn leaf_shard(
+        index: LogicalIndexId,
+        tree_id: TreeId,
+        partition: PartitionKey,
+    ) -> usize {
+        shard_index::<NUM_SHARDS>(BodyKey::hash_ref((index, tree_id, partition)))
     }
 
     #[cfg(test)]

@@ -14,7 +14,7 @@ use crate::api::{
 };
 use crate::observe::labels::Operation;
 use crate::runtime::search::{SearchObserver, search_with_observer};
-use crate::search::candidates::LeafCandidate;
+use crate::search::candidates::SelectedCandidates;
 use crate::storage::backend::{Backend, ReadOps, ScanLimits};
 use crate::storage::keys::{self, KeyRange, LogicalKey, TreeKey};
 use crate::storage::values::{
@@ -62,7 +62,7 @@ impl SearchObserver for DiagnosticObserver {
         self.leaves.push(partition);
     }
 
-    fn on_rerank_candidates(&mut self, candidates: &[LeafCandidate]) {
+    fn on_rerank_candidates(&mut self, candidates: &SelectedCandidates) {
         self.neighbors_reranked = candidates
             .iter()
             .filter(|candidate| self.truth.contains(candidate.record_id()))

@@ -112,13 +112,15 @@ across `.await`. Point reads (`get`, `batch_get`, and the point half of a
 `batch_get_and_scan` whose ranges are all empty or that runs in a `WriteTxn`
 with staged writes, where points and scans are read separately; otherwise a
 call with a non-empty range reads its points and scans under one permit) of
-at most 256 keys first run inline as per-key `Get`s at RocksDB's memory-only
+at most 1,024 keys first run inline at RocksDB's memory-only
 `ReadTier::BlockCache` (memtable and block cache, never storage IO; batched
-`MultiGet` does not honor that tier), stopping at the first key that needs
-storage IO. The remaining keys (or a whole larger batch) are read from the
-same snapshot under a short-lived `BlockingPermit` (`block_in_place` on
-multi-thread runtimes, inline on `current_thread`): one `get` for a single
-key, otherwise `MultiGet` calls of at most 1,024 keys each.
+`MultiGet` does not honor that tier): per-key `Get`s for `< 8` keys, and a
+1-key cold cutoff followed by sorted `DBRawIterator` chunks of at most 256
+keys (yielding cooperatively between chunks) for `8..=1,024` keys, stopping at
+the first key that needs storage IO. The remaining keys (or a whole larger
+batch) are read from the same snapshot under a short-lived `BlockingPermit`
+(`block_in_place` on multi-thread runtimes, inline on `current_thread`): one
+`get` for a single key, otherwise `MultiGet` calls of at most 1,024 keys each.
 Scans and the active group commit also hold a permit. `WriteTxn` stages puts, deletes, adds, and
 range clears in an in-memory read-your-writes overlay; commit validates
 protected keys (against committed writes, cleared ranges, and the covering

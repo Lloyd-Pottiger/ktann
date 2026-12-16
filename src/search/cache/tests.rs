@@ -35,9 +35,9 @@ use crate::storage::values::{
 use super::super::rabitq::{LeafCenter, ValidatedRaBitQ};
 use super::{
     BODY_SCAN_LIMITS, BodyEntries, BodyKind, BodyRequest, BodyScan, BodyWave, CacheKey, CachedBody,
-    CachedRecordInstall, InternalBody, InternalBodyBuilder, LeafBody, MIN_LEG_PAGE_BYTES,
-    NUM_SHARDS, PartitionCache, body_entry_bytes, load_bodies_lockstep, record_entry_bytes,
-    take_wave_peaks,
+    CachedRecord, CachedRecordInstall, InternalBody, InternalBodyBuilder, LeafBody,
+    MIN_LEG_PAGE_BYTES, NUM_SHARDS, PartitionCache, RecordIdKey, body_entry_bytes,
+    load_bodies_lockstep, record_entry_bytes, take_wave_peaks,
 };
 
 fn index() -> LogicalIndexId {
@@ -125,9 +125,9 @@ fn record_install(
         index: index(),
         tree_id: tree,
         partition: pk(partition),
-        record_id: Bytes::copy_from_slice(id),
+        record_id: RecordIdKey::from_slice(id),
         epoch,
-        vector: Arc::clone(vector),
+        record: CachedRecord::new(Arc::clone(vector), 0.0),
     }
 }
 
@@ -993,7 +993,10 @@ fn record_cache_validates_ready_epochs_emits_metrics_and_shares_capacity() {
         // Install epoch 5 -> hit on epoch 5.
         cache.install_record_batch(vec![record_install(tree, 1, b"r1", 5, &vec_v1)]);
         let hit = cache.lookup_record_batch(index(), &[(tree, pk(1), b"r1", 5)]);
-        assert_eq!(hit[0].as_deref(), Some(vec_v1.as_ref()));
+        assert_eq!(
+            hit[0].as_ref().map(CachedRecord::vector),
+            Some(vec_v1.as_ref())
+        );
 
         // Newer epoch 6 observes StaleMiss and replaces epoch 5 on install.
         assert!(cache.lookup_record_batch(index(), &[(tree, pk(1), b"r1", 6)])[0].is_none());
@@ -1003,7 +1006,10 @@ fn record_cache_validates_ready_epochs_emits_metrics_and_shares_capacity() {
         assert!(cache.lookup_record_batch(index(), &[(tree, pk(1), b"r1", 5)])[0].is_none());
         cache.install_record_batch(vec![record_install(tree, 1, b"r1", 5, &vec_v1)]);
         let kept = cache.lookup_record_batch(index(), &[(tree, pk(1), b"r1", 6)]);
-        assert_eq!(kept[0].as_deref(), Some(vec_v2.as_ref()));
+        assert_eq!(
+            kept[0].as_ref().map(CachedRecord::vector),
+            Some(vec_v2.as_ref())
+        );
     });
 
     cache.assert_invariants();
@@ -1056,9 +1062,18 @@ fn record_cache_keys_do_not_collide_across_trees_partitions_or_kinds() {
             (tree_a, pk(2), b"c", 3),
         ],
     );
-    assert_eq!(hits[0].as_deref(), Some(vec_a.as_ref()));
-    assert_eq!(hits[1].as_deref(), Some(vec_b.as_ref()));
-    assert_eq!(hits[2].as_deref(), Some(vec_c.as_ref()));
+    assert_eq!(
+        hits[0].as_ref().map(CachedRecord::vector),
+        Some(vec_a.as_ref())
+    );
+    assert_eq!(
+        hits[1].as_ref().map(CachedRecord::vector),
+        Some(vec_b.as_ref())
+    );
+    assert_eq!(
+        hits[2].as_ref().map(CachedRecord::vector),
+        Some(vec_c.as_ref())
+    );
     assert!(
         lookup(
             &cache,
@@ -1253,7 +1268,10 @@ fn one_hit_record_churn_preserves_leaves_avoids_write_locks_and_bounds_metadata(
     cache.install_record_batch(vec![record_install(tree, 1, &hot_id, 1, &vec_data)]);
     cache.install_record_batch(vec![record_install(tree, 1, &hot_id, 1, &vec_data)]);
     let hit = cache.lookup_record_batch(index(), &[(tree, pk(1), &hot_id, 1)]);
-    assert_eq!(hit[0].as_deref(), Some(vec_data.as_ref()));
+    assert_eq!(
+        hit[0].as_ref().map(CachedRecord::vector),
+        Some(vec_data.as_ref())
+    );
 
     // Dense slot tables keep spare capacity strictly bounded under Record churn.
     let (live, slot_cap) = cache.slot_capacity_stats();
@@ -1292,7 +1310,7 @@ fn one_hit_record_churn_preserves_leaves_avoids_write_locks_and_bounds_metadata(
 }
 
 #[test]
-fn probe_leaf_batch_reports_residency_without_metrics_or_cross_tier_leakage() {
+fn peek_leaf_batch_reports_residency_without_metrics_or_cross_tier_leakage() {
     let tree = tree_id();
     let cache = PartitionCache::new(1 << 20);
     let vec_data: Arc<[f32]> = Arc::from([1.0_f32; 8]);
@@ -1300,26 +1318,192 @@ fn probe_leaf_batch_reports_residency_without_metrics_or_cross_tier_leakage() {
     cache.install(key(2, BodyKind::Internal), cached_internal_body(5, &[10]));
     cache.install_record_batch(vec![record_install(tree, 3, b"r1", 5, &vec_data)]);
 
+    let reqs = [(tree, pk(1)), (tree, pk(2)), (tree, pk(3)), (tree, pk(4))];
     let recorder = DebuggingRecorder::new();
     let snapshotter = recorder.snapshotter();
-    let present = metrics::with_local_recorder(&recorder, || {
-        cache.probe_leaf_batch(
-            index(),
-            &[(tree, pk(1)), (tree, pk(2)), (tree, pk(3)), (tree, pk(4))],
-        )
+    let peeked = metrics::with_local_recorder(&recorder, || {
+        cache.peek_leaf_batch(index(), reqs.len(), |i| reqs[i])
     });
+    let present: Vec<bool> = peeked.iter().map(Option::is_some).collect();
     assert_eq!(present, vec![true, false, false, false]);
+    assert_eq!(peeked[0].as_ref().map(|b| b.epoch()), Some(5));
     assert_eq!(
         counter_sum(&snapshot_counters(&snapshotter), "ktann.cache.lookup", &[]),
         0,
-        "probe_leaf_batch must not emit cache lookup metrics"
+        "peek_leaf_batch must not emit cache lookup metrics"
     );
 
     let disabled = PartitionCache::new(0);
-    assert_eq!(
-        disabled.probe_leaf_batch(index(), &[(tree, pk(1)), (tree, pk(2))]),
-        vec![false, false]
+    let disabled_reqs = [(tree, pk(1)), (tree, pk(2))];
+    assert!(
+        disabled
+            .peek_leaf_batch(index(), disabled_reqs.len(), |i| disabled_reqs[i])
+            .into_iter()
+            .all(|entry| entry.is_none())
     );
+    cache.assert_invariants();
+}
+
+#[test]
+fn resolve_batch_with_peeked_validates_epochs_falls_back_and_emits_exact_metrics() {
+    let tree = tree_id();
+    let cache = PartitionCache::new(1 << 20);
+    cache.install(key(1, BodyKind::Leaf), cached_leaf_body(5, &[b"a"]));
+    cache.install(key(2, BodyKind::Leaf), cached_leaf_body(5, &[b"b"]));
+    cache.install(key(3, BodyKind::Leaf), cached_leaf_body(7, &[b"c"]));
+    cache.install(key(4, BodyKind::Leaf), cached_leaf_body(5, &[b"d"]));
+    cache.install(key(10, BodyKind::Internal), cached_internal_body(2, &[1]));
+
+    let leaf_reqs = [
+        (tree, pk(1)),
+        (tree, pk(2)),
+        (tree, pk(3)),
+        (tree, pk(4)),
+        (tree, pk(5)),
+    ];
+    let mut peeked = cache.peek_leaf_batch(index(), leaf_reqs.len(), |i| leaf_reqs[i]);
+    // Concurrently refresh leaf 4 to epoch 6 after peeking epoch 5.
+    cache.install(key(4, BodyKind::Leaf), cached_leaf_body(6, &[b"d2"]));
+    // Append an internal lookup slot.
+    peeked.push(None);
+
+    let requests = [
+        (key(1, BodyKind::Leaf), 5),      // peeked hit
+        (key(2, BodyKind::Leaf), 6),      // stale miss (5 < 6)
+        (key(3, BodyKind::Leaf), 6),      // newer cached epoch -> miss (7 > 6)
+        (key(4, BodyKind::Leaf), 6),      // stale peek -> concurrent refresh hit
+        (key(5, BodyKind::Leaf), 1),      // cold miss
+        (key(10, BodyKind::Internal), 3), // internal stale miss returns stale body
+    ];
+    let recorder = DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    metrics::with_local_recorder(&recorder, || {
+        cache.resolve_batch_with_peeked(&mut peeked, |i| requests[i]);
+    });
+
+    assert_eq!(peeked[0].as_ref().map(|b| b.epoch()), Some(5));
+    assert!(peeked[1].is_none());
+    assert!(peeked[2].is_none());
+    assert_eq!(peeked[3].as_ref().map(|b| b.epoch()), Some(6));
+    assert!(peeked[4].is_none());
+    assert_eq!(peeked[5].as_ref().map(|b| b.epoch()), Some(2));
+
+    let counters = snapshot_counters(&snapshotter);
+    assert_eq!(
+        counter_sum(
+            &counters,
+            "ktann.cache.lookup",
+            &[("level", "leaf"), ("result", "hit")]
+        ),
+        2
+    );
+    assert_eq!(
+        counter_sum(
+            &counters,
+            "ktann.cache.lookup",
+            &[("level", "leaf"), ("result", "stale_miss")]
+        ),
+        1
+    );
+    assert_eq!(
+        counter_sum(
+            &counters,
+            "ktann.cache.lookup",
+            &[("level", "leaf"), ("result", "miss")]
+        ),
+        2
+    );
+    assert_eq!(
+        counter_sum(
+            &counters,
+            "ktann.cache.lookup",
+            &[("level", "internal"), ("result", "stale_miss")]
+        ),
+        1
+    );
+
+    // Disabled cache clears any pre-populated slots and emits exact misses.
+    let disabled = PartitionCache::new(0);
+    let mut disabled_slots = vec![Some(cached_leaf_body(5, &[b"x"])), None];
+    let disabled_reqs = [
+        (key(1, BodyKind::Leaf), 5),
+        (key(10, BodyKind::Internal), 1),
+    ];
+    let recorder = DebuggingRecorder::new();
+    let snapshotter = recorder.snapshotter();
+    metrics::with_local_recorder(&recorder, || {
+        disabled.resolve_batch_with_peeked(&mut disabled_slots, |i| disabled_reqs[i]);
+    });
+    assert!(disabled_slots.iter().all(Option::is_none));
+    let counters = snapshot_counters(&snapshotter);
+    assert_eq!(
+        counter_sum(
+            &counters,
+            "ktann.cache.lookup",
+            &[("level", "leaf"), ("result", "miss")]
+        ),
+        1
+    );
+    assert_eq!(
+        counter_sum(
+            &counters,
+            "ktann.cache.lookup",
+            &[("level", "internal"), ("result", "miss")]
+        ),
+        1
+    );
+
+    // Warm leaf hits via peek_leaf_batch + resolve_batch_with_peeked keep hot
+    // leaves protected under 2-bit Clock eviction pressure.
+    let hot = cached_leaf_body(1, &[b"hot"]);
+    let cold = cached_leaf_body(1, &[b"cld"]);
+    let third = cached_leaf_body(1, &[b"new"]);
+    let two_leaves = 2 * body_entry_bytes(hot.bytes());
+    let tight = PartitionCache::new(two_leaves);
+    // Pick two keys on shard 0 so local eviction compares their Clock counters.
+    let mut shard0 = Vec::new();
+    let mut p = 1_u64;
+    while shard0.len() < 3 {
+        if PartitionCache::leaf_shard(index(), tree, pk(p)) == 0 {
+            shard0.push(pk(p));
+        }
+        p += 1;
+    }
+    tight.install(CacheKey::new(index(), tree, shard0[0], BodyKind::Leaf), hot);
+    tight.install(
+        CacheKey::new(index(), tree, shard0[1], BodyKind::Leaf),
+        cold,
+    );
+    let mut peeked = tight.peek_leaf_batch(index(), 1, |_| (tree, shard0[0]));
+    tight.resolve_batch_with_peeked(&mut peeked, |_| {
+        (CacheKey::new(index(), tree, shard0[0], BodyKind::Leaf), 1)
+    });
+    assert!(peeked[0].is_some());
+    // Installing a third entry on shard 0 must evict the untouched `shard0[1]`
+    // while keeping the peek-warmed `shard0[0]`.
+    tight.install(
+        CacheKey::new(index(), tree, shard0[2], BodyKind::Leaf),
+        third,
+    );
+    assert!(
+        lookup(
+            &tight,
+            CacheKey::new(index(), tree, shard0[0], BodyKind::Leaf),
+            1
+        )
+        .is_some(),
+        "peek-warmed leaf must survive 2-bit Clock eviction"
+    );
+    assert!(
+        lookup(
+            &tight,
+            CacheKey::new(index(), tree, shard0[1], BodyKind::Leaf),
+            1
+        )
+        .is_none(),
+        "cold leaf must be evicted before peek-warmed leaf"
+    );
+    tight.assert_invariants();
     cache.assert_invariants();
 }
 
@@ -3168,4 +3352,97 @@ async fn mixed_internal_and_leaf_wave_preserves_order_without_coupling_groups() 
     assert_eq!(bodies.len(), 2);
     assert!(bodies[0].matches_internal_header(int_header));
     cache.assert_invariants();
+}
+
+#[test]
+fn record_id_key_inline_heap_accounting_and_lookup_into_reuse() {
+    use super::store::INLINE_RECORD_ID_MAX;
+
+    let tree = tree_id();
+    let cache = PartitionCache::new(1 << 20);
+    let vec_a: Arc<[f32]> = Arc::from([1.5_f32, -2.5, 3.0, 4.0]);
+    let norm_a = 5.431_390_245_600_108_f64;
+
+    // Inline sizes (0..=16) charge zero heap ID bytes; >16 charges exact heap length.
+    let inline_0 = record_entry_bytes(0, 4);
+    let inline_8 = record_entry_bytes(8, 4);
+    let inline_16 = record_entry_bytes(INLINE_RECORD_ID_MAX, 4);
+    let heap_17 = record_entry_bytes(INLINE_RECORD_ID_MAX + 1, 4);
+    let heap_64 = record_entry_bytes(64, 4);
+    assert_eq!(inline_0, inline_8);
+    assert_eq!(inline_8, inline_16);
+    assert_eq!(heap_17 - inline_16, (INLINE_RECORD_ID_MAX + 1) as u64);
+    assert_eq!(heap_64 - inline_16, 64);
+
+    let ids: [Vec<u8>; 5] = [
+        vec![],
+        b"short-08".to_vec(),
+        vec![b'x'; INLINE_RECORD_ID_MAX],
+        vec![b'y'; INLINE_RECORD_ID_MAX + 1],
+        vec![b'z'; 64],
+    ];
+    for (idx, id) in ids.iter().enumerate() {
+        let key = RecordIdKey::from_slice(id);
+        assert_eq!(key.as_slice(), id.as_slice());
+        assert_eq!(key.len(), id.len());
+        if id.len() <= INLINE_RECORD_ID_MAX {
+            assert!(matches!(key, RecordIdKey::Inline { .. }));
+        } else {
+            assert!(matches!(key, RecordIdKey::Heap(_)));
+        }
+        cache.install_record_batch(vec![CachedRecordInstall {
+            index: index(),
+            tree_id: tree,
+            partition: pk(1),
+            record_id: key,
+            epoch: 9,
+            record: CachedRecord::new(Arc::clone(&vec_a), norm_a + idx as f64),
+        }]);
+    }
+
+    let expected_bytes: u64 = ids.iter().map(|id| record_entry_bytes(id.len(), 4)).sum();
+    assert_eq!(cache.total_bytes(), expected_bytes);
+    cache.assert_invariants();
+
+    // `lookup_record_batch_into` reuses caller buffer allocation and preserves norm + vector.
+    let mut out = Vec::with_capacity(16);
+    let ptr_before = out.as_ptr();
+    cache.lookup_record_batch_into(
+        index(),
+        ids.len() + 1,
+        |i| {
+            if i < ids.len() {
+                (tree, pk(1), ids[i].as_slice(), 9)
+            } else {
+                (tree, pk(1), b"missing".as_slice(), 9)
+            }
+        },
+        &mut out,
+    );
+    assert_eq!(out.as_ptr(), ptr_before, "caller buffer must be reused");
+    assert_eq!(out.len(), ids.len() + 1);
+    for (idx, hit) in out[..ids.len()].iter().enumerate() {
+        let rec = hit.as_ref().expect("expected cached hit");
+        assert_eq!(rec.vector(), vec_a.as_ref());
+        assert_eq!(rec.norm().to_bits(), (norm_a + idx as f64).to_bits());
+    }
+    assert!(out[ids.len()].is_none());
+
+    // Subsequent shorter lookup overwrites stale slots without shrinking capacity.
+    cache.lookup_record_batch_into(
+        index(),
+        2,
+        |i| (tree, pk(1), ids[i + 2].as_slice(), 9),
+        &mut out,
+    );
+    assert_eq!(out.as_ptr(), ptr_before);
+    assert_eq!(out.len(), 2);
+    assert_eq!(
+        out[0].as_ref().unwrap().norm().to_bits(),
+        (norm_a + 2.0).to_bits()
+    );
+    assert_eq!(
+        out[1].as_ref().unwrap().norm().to_bits(),
+        (norm_a + 3.0).to_bits()
+    );
 }

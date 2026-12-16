@@ -41,7 +41,8 @@ pub(crate) use loader::{
 #[cfg(test)]
 pub(crate) use loader::{MIN_LEG_PAGE_BYTES, load_bodies_lockstep, take_wave_peaks};
 pub(crate) use store::{
-    BodyKind, CacheKey, CachedRecordInstall, PartitionCache, PartitionKind, record_entry_bytes,
+    BodyKind, CacheKey, CachedRecord, CachedRecordInstall, PartitionCache, PartitionKind,
+    RecordIdKey, record_entry_bytes,
 };
 
 #[cfg(test)]

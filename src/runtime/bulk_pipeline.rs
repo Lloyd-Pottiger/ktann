@@ -27,7 +27,8 @@ use crate::bulk::spill::{
 use crate::bulk::stage::{BuildPlan, ShardMap, ShardMapData, UnitKind};
 use crate::bulk::{ShardPlan, UnitReceipt, lock_mutex};
 use crate::search::numeric::{TrainedCentroid, VectorKernel};
-use crate::storage::backend::{Backend, HardLimits};
+use crate::search::rabitq;
+use crate::storage::backend::{AdmissionBudget, Backend, HardLimits};
 use crate::storage::keys::TreeKey;
 use crate::storage::values::{BuildRequest, IndexManifest};
 
@@ -97,6 +98,9 @@ struct ConcurrencyLimits {
     record_fixed_bytes: u64,
     min_leaf: u32,
     refinement_rounds: u8,
+    /// Resident bytes of one full transaction-sized streaming KV chunk (key/value bytes
+    /// plus `Vec<(Bytes, Bytes)>` slot overhead).
+    chunk_buffer_bytes: u64,
     effective_mem: usize,
     parallelism: usize,
     /// Whether the build runs in `InMemory` mode; see [`Self::fits_in_memory`].
@@ -113,7 +117,11 @@ impl ConcurrencyLimits {
         plan_footprint: usize,
         build_options: BulkBuildOptions,
         options: &BulkWorkerOptions,
+        budget: AdmissionBudget,
     ) -> Self {
+        let slot_bytes = (budget.max_mutations as u64)
+            .saturating_mul(size_of::<(bytes::Bytes, bytes::Bytes)>() as u64);
+        let chunk_buffer_bytes = (budget.max_mutation_bytes as u64).saturating_add(slot_bytes);
         let mut limits = Self {
             dim: config.dimension(),
             mean_id_bytes: shard.sampled_mean_id_bytes,
@@ -122,6 +130,7 @@ impl ConcurrencyLimits {
             record_fixed_bytes: record_fixed_bytes(config),
             min_leaf: config.min_leaf_partition_entries(),
             refinement_rounds: build_options.refinement_rounds,
+            chunk_buffer_bytes,
             effective_mem: options.memory_bytes,
             parallelism: options.parallelism.max(1),
             in_memory: false,
@@ -232,15 +241,19 @@ impl ConcurrencyLimits {
         } else {
             0
         };
-        let kv_per_row = ((self.dim as u64).div_ceil(8))
+        let kv_per_row = (rabitq::encoded_len(self.dim).unwrap_or(self.dim.div_ceil(8)) as u64)
             .saturating_add(self.mean_meta_bytes)
             .saturating_add(96);
-        // Each row holds its routed row and, once built, its `ShardLocation`.
+        // Each row holds its routed row and, once built, its `ShardLocation`; encoded KVs
+        // stream through up to four transaction-budget `ChunkBuffer`s (`0x02..=0x05`) per
+        // shard instead of buffering the entire shard's encoded KVs in memory.
         let per_row = vec_bytes
             .saturating_add(self.mean_meta_bytes)
             .saturating_add(ROW_META_BYTES + LOCATION_ROW_BYTES)
-            .saturating_add(refine_per_row)
-            .saturating_add(kv_per_row);
+            .saturating_add(refine_per_row);
+        let kv_buffer_bytes = max_shard_rows
+            .saturating_mul(kv_per_row)
+            .min(self.chunk_buffer_bytes.saturating_mul(4));
         let est_leaves = max_shard_rows
             .div_ceil(u64::from(self.min_leaf).max(1))
             .max(1);
@@ -248,6 +261,7 @@ impl ConcurrencyLimits {
         let shard_bytes = max_shard_rows
             .saturating_mul(per_row)
             .saturating_add(leaf_bytes)
+            .saturating_add(kv_buffer_bytes)
             .max(1);
         usize::try_from((self.effective_mem as u64) / shard_bytes)
             .unwrap_or(usize::MAX)
@@ -888,7 +902,7 @@ where
     F: Fn() -> I + Send + Sync + 'static,
     I: Iterator<Item = Result<Record>>,
 {
-    effective_budget(
+    let budget = effective_budget(
         bulk.backend().admission_budget(),
         options.max_txn_mutations,
         options.max_txn_bytes,
@@ -939,6 +953,7 @@ where
         plan_footprint,
         build_options,
         options,
+        budget,
     );
     let scratch = if limits.in_memory {
         None
@@ -1192,12 +1207,31 @@ mod tests {
             record_fixed_bytes: 160,
             min_leaf: 64,
             refinement_rounds: 4,
+            chunk_buffer_bytes: 4 * mib as u64 + 5_000 * 64,
             effective_mem: 512 * mib,
             parallelism: 8,
             in_memory: false,
         };
         assert_eq!(tight.emit_shards(152_588, 4_096), 1);
         assert!(tight.records_emit(600_000) <= 2);
+        // Streaming KV buffers are capped at `4 * chunk_buffer_bytes` instead of scaling
+        // linearly with `max_shard_rows`: at 300k wide-metadata rows (`~338 MiB` rows +
+        // `~326 MiB` total encoded KVs), a `4 MiB` chunk budget fits two concurrent shards in
+        // `768 MiB` (`~354 MiB`/shard), whereas a `64 MiB` budget (or linear KV buffering) fits one.
+        let wide_chunk = ConcurrencyLimits {
+            dim: 4,
+            mean_meta_bytes: 1_024,
+            refinement_rounds: 0,
+            chunk_buffer_bytes: 64 * mib as u64,
+            effective_mem: 768 * mib,
+            ..tight
+        };
+        let narrow_chunk = ConcurrencyLimits {
+            chunk_buffer_bytes: 4 * mib as u64,
+            ..wide_chunk
+        };
+        assert_eq!(wide_chunk.emit_shards(300_000, 4_096), 1);
+        assert_eq!(narrow_chunk.emit_shards(300_000, 4_096), 2);
 
         let ample = ConcurrencyLimits {
             effective_mem: 16 * 1024 * mib,

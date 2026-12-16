@@ -467,14 +467,15 @@ impl<K: SlotKey, V: Clone, const N: usize> ShardedClock<K, V, N> {
             .unwrap_or_else(|p| p.into_inner())
     }
 
-    /// Reports whether each key is resident at any epoch without bumping
-    /// frequencies, grouped by shard.
-    pub(super) fn probe_batch<'a>(
+    /// Looks up each key at any epoch without emitting metrics, eagerly bumping
+    /// the 2-bit Clock frequency of any resident slot and locking each touched
+    /// shard at most once.
+    pub(super) fn peek_batch<'a>(
         &self,
         len: usize,
         key_at: impl Fn(usize) -> K::Ref<'a>,
-    ) -> Vec<bool> {
-        let mut out = vec![false; len];
+    ) -> Vec<Option<V>> {
+        let mut out = vec![None; len];
         if len == 0 || self.used_bytes() == 0 {
             return out;
         }
@@ -485,7 +486,7 @@ impl<K: SlotKey, V: Clone, const N: usize> ShardedClock<K, V, N> {
             |_, s, group| {
                 let shard = self.read_shard(s);
                 for (idx, hash) in group {
-                    out[idx] = shard.find_slot(hash, key_at(idx)).is_some();
+                    out[idx] = shard.lookup_any_epoch(hash, key_at(idx));
                 }
             },
         );
