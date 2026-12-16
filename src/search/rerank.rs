@@ -13,9 +13,10 @@
 //! square roots run only on the final `<= k` winners.
 
 use std::collections::BinaryHeap;
+use std::ops::Range;
 use std::sync::Arc;
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 
 use crate::api::{Error, ErrorKind, LogicalIndexId, Result, SearchHit, TreeId};
 use crate::storage::ReadLogicalTxn;
@@ -24,7 +25,7 @@ use crate::storage::values::ValueCodec;
 
 use super::CoopBudget;
 use super::cache::{CachedRecordInstall, PartitionCache, record_entry_bytes};
-use super::candidates::{LeafCandidate, LeafRef};
+use super::candidates::{LeafRef, SelectedCandidates};
 use super::numeric::{ExactQuery, compare_finite, decode_canonical_le_f32s};
 
 /// Target raw-record payload budget per backend rerank batch (4 MiB).
@@ -109,12 +110,12 @@ pub(crate) async fn exact_rerank_validated<T: ReadOps>(
     cache: &PartitionCache,
     trees: &[TreeId],
     exact_query: ExactQuery<'_>,
-    mut candidates: Vec<LeafCandidate>,
+    mut candidates: SelectedCandidates,
     k: usize,
     coop: &mut CoopBudget,
     check: &(impl Fn() -> Result<()> + Sync),
 ) -> Result<ExactRerankOutcome> {
-    let mut scored: Vec<(Bytes, f64)> = Vec::with_capacity(candidates.len().min(4 * k));
+    let mut scored: Vec<(u32, f64)> = Vec::with_capacity(candidates.len().min(4 * k));
     // Max-heap of the `k` smallest exact rankings so far; its top is the
     // current `k`-th exact ranking once full.
     let mut kth: BinaryHeap<Ranking> = BinaryHeap::with_capacity(k);
@@ -148,25 +149,33 @@ pub(crate) async fn exact_rerank_validated<T: ReadOps>(
             if start > 0 {
                 // Skip probing and reading candidates the current `k`-th
                 // exact ranking already excludes.
-                let remaining =
-                    candidates[start..].partition_point(|c| !beyond_kth(&kth, k, c.optimistic()));
+                let remaining = candidates
+                    .partition_point_in(start..candidates.len(), |opt| !beyond_kth(&kth, k, opt));
                 if remaining == 0 {
                     break;
                 }
                 candidates.truncate(start + remaining);
                 coop.yield_now(check).await?;
             }
-            let end = (start + chunk_size).min(candidates.len());
+            let batch_start = start;
+            let batch_end = (start + chunk_size).min(candidates.len());
+            let batch_len = batch_end - batch_start;
             chunk_size = next_chunk;
             next_chunk = batch_size.min(next_chunk.saturating_mul(2));
-            let batch = &mut candidates[start..end];
-            start = end;
+            start = batch_end;
 
             if cache_enabled {
-                probe_batch_cache(cache, index, trees, batch, &mut cached);
+                probe_batch_cache(
+                    cache,
+                    index,
+                    trees,
+                    &candidates,
+                    batch_start..batch_end,
+                    &mut cached,
+                );
             } else {
                 cached.clear();
-                cached.resize(batch.len(), None);
+                cached.resize(batch_len, None);
             }
             // Score the chunk in bound order until the stop rule fires.
             let mut stopped = false;
@@ -174,8 +183,9 @@ pub(crate) async fn exact_rerank_validated<T: ReadOps>(
             let mut uncharged = 0_usize;
             let mut to_install = Vec::new();
             let mut pending_install_bytes = 0_u64;
-            for slot in 0..batch.len() {
-                if beyond_kth(&kth, k, batch[slot].optimistic()) {
+            for slot in 0..batch_len {
+                let cand_idx = batch_start + slot;
+                if beyond_kth(&kth, k, candidates.optimistic(cand_idx)) {
                     stopped = true;
                     break;
                 }
@@ -190,13 +200,7 @@ pub(crate) async fn exact_rerank_validated<T: ReadOps>(
                         exact_query.prefetch(ahead);
                     }
                     let ranking = exact_query.distance_validated(&vector)?;
-                    push_scored(
-                        &mut scored,
-                        &mut kth,
-                        k,
-                        batch[slot].take_record_id(),
-                        ranking,
-                    );
+                    push_scored(&mut scored, &mut kth, k, cand_idx as u32, ranking);
                     uncharged += 1;
                     continue;
                 }
@@ -209,31 +213,38 @@ pub(crate) async fn exact_rerank_validated<T: ReadOps>(
                     // set never depends on cache state.
                     fetched = true;
                     let reachable = slot
-                        + batch[slot..].partition_point(|c| !beyond_kth(&kth, k, c.optimistic()));
+                        + candidates.partition_point_in(cand_idx..batch_end, |opt| {
+                            !beyond_kth(&kth, k, opt)
+                        });
                     miss_indices.clear();
                     miss_indices.extend((slot..reachable).filter(|&i| cached[i].is_none()));
                     miss_indices.sort_unstable_by(|&left, &right| {
-                        batch[left].record_id().cmp(batch[right].record_id())
+                        candidates
+                            .record_id(batch_start + left)
+                            .cmp(candidates.record_id(batch_start + right))
                     });
-                    let raw =
-                        fetch_raw_records(txn, miss_indices.iter().map(|&i| batch[i].record_id()))
-                            .await?;
+                    let raw = fetch_raw_records(
+                        txn,
+                        miss_indices
+                            .iter()
+                            .map(|&i| candidates.record_id(batch_start + i)),
+                    )
+                    .await?;
                     raw_by_slot.clear();
-                    raw_by_slot.resize(batch.len(), None);
+                    raw_by_slot.resize(batch_len, None);
                     for (&miss, value) in miss_indices.iter().zip(raw) {
                         raw_by_slot[miss] = value;
                     }
                 }
-                let candidate = &mut batch[slot];
                 let raw = raw_by_slot[slot]
                     .take()
                     .ok_or_else(|| Error::new(ErrorKind::Corruption))?;
                 // Gate record caching before decoding an `Arc<[f32]>` so 1-hit
                 // misses under full/constrained caches take the zero-allocation
                 // `distance_le_bytes` path and skip all shard write locks.
+                let id_bytes = candidates.record_id(cand_idx);
                 let ready_to_cache = if cache_enabled {
-                    let (tree_id, ready) = provenance(candidate, trees);
-                    let id_bytes = candidate.record_id().as_ref();
+                    let (tree_id, ready) = provenance(candidates.leaf_ref(cand_idx), trees);
                     let entry_bytes = record_entry_bytes(id_bytes.len(), dimension);
                     let key = (index, tree_id, ready.partition, id_bytes);
                     cache
@@ -255,7 +266,6 @@ pub(crate) async fn exact_rerank_validated<T: ReadOps>(
                         Ok((ranking, None))
                     }
                 })?;
-                let id = candidate.take_record_id();
                 if let Some(((tree_id, ready, entry_bytes), vector)) =
                     ready_to_cache.zip(cached_vec)
                 {
@@ -266,12 +276,12 @@ pub(crate) async fn exact_rerank_validated<T: ReadOps>(
                         partition: ready.partition,
                         // Own the key: candidate IDs share the per-search
                         // arena, which a cache entry must not pin.
-                        record_id: Bytes::copy_from_slice(&id),
+                        record_id: Bytes::copy_from_slice(id_bytes),
                         epoch: ready.epoch,
                         vector,
                     });
                 }
-                push_scored(&mut scored, &mut kth, k, id, ranking);
+                push_scored(&mut scored, &mut kth, k, cand_idx as u32, ranking);
                 uncharged += 1;
             }
             if uncharged > 0 {
@@ -287,8 +297,12 @@ pub(crate) async fn exact_rerank_validated<T: ReadOps>(
     }
 
     let evaluated = scored.len();
-    let cmp_scored = |left: &(Bytes, f64), right: &(Bytes, f64)| {
-        compare_finite(left.1, right.1).then_with(|| left.0.cmp(&right.0))
+    let cmp_scored = |left: &(u32, f64), right: &(u32, f64)| {
+        compare_finite(left.1, right.1).then_with(|| {
+            candidates
+                .record_id(left.0 as usize)
+                .cmp(candidates.record_id(right.0 as usize))
+        })
     };
     if scored.len() > k {
         scored.select_nth_unstable_by(k - 1, cmp_scored);
@@ -296,11 +310,18 @@ pub(crate) async fn exact_rerank_validated<T: ReadOps>(
     }
     scored.sort_unstable_by(cmp_scored);
 
+    // Pack the `<= k` returned IDs into one contiguous slab so finalizing hits
+    // detaches from the candidate arena in one allocation instead of `k`.
+    let total_id_bytes: usize = scored
+        .iter()
+        .map(|&(idx, _)| candidates.record_id(idx as usize).len())
+        .sum();
+    let mut id_slab = BytesMut::with_capacity(total_id_bytes);
     let mut hits = Vec::with_capacity(scored.len());
-    for (id, ranking) in scored {
-        // Detach the `<= k` returned IDs from the per-search candidate arena.
+    for (idx, ranking) in scored {
+        id_slab.extend_from_slice(candidates.record_id(idx as usize));
         hits.push(SearchHit::from_validated(
-            Bytes::copy_from_slice(&id),
+            id_slab.split().freeze(),
             exact_query.public_distance(ranking),
         ));
     }
@@ -330,10 +351,10 @@ fn beyond_kth(kth: &BinaryHeap<Ranking>, k: usize, optimistic: f64) -> bool {
 
 /// Records one exact ranking and keeps `kth` at the `k` smallest rankings.
 fn push_scored(
-    scored: &mut Vec<(Bytes, f64)>,
+    scored: &mut Vec<(u32, f64)>,
     kth: &mut BinaryHeap<Ranking>,
     k: usize,
-    id: Bytes,
+    cand_idx: u32,
     ranking: f64,
 ) {
     if kth.len() < k {
@@ -343,7 +364,7 @@ fn push_scored(
     {
         *top = Ranking(ranking);
     }
-    scored.push((id, ranking));
+    scored.push((cand_idx, ranking));
 }
 
 /// Candidates scored ahead of the vector being prefetched.
@@ -369,8 +390,8 @@ impl PartialOrd for Ranking {
 
 /// Resolves a candidate's leaf provenance against `trees`. Traversal assigns
 /// every candidate's tree ordinal from this same `trees` slice.
-fn provenance(candidate: &LeafCandidate, trees: &[TreeId]) -> (TreeId, LeafRef) {
-    let leaf = candidate.leaf_ref();
+#[inline]
+fn provenance(leaf: LeafRef, trees: &[TreeId]) -> (TreeId, LeafRef) {
     (trees[leaf.tree as usize], leaf)
 }
 
@@ -380,17 +401,17 @@ fn probe_batch_cache(
     cache: &PartitionCache,
     index: LogicalIndexId,
     trees: &[TreeId],
-    batch: &[LeafCandidate],
+    candidates: &SelectedCandidates,
+    batch: Range<usize>,
     cached: &mut Vec<Option<Arc<[f32]>>>,
 ) {
     let lookup_reqs: Vec<_> = batch
-        .iter()
-        .map(|candidate| {
-            let (tree_id, leaf) = provenance(candidate, trees);
+        .map(|cand_idx| {
+            let (tree_id, leaf) = provenance(candidates.leaf_ref(cand_idx), trees);
             (
                 tree_id,
                 leaf.partition,
-                candidate.record_id().as_ref(),
+                candidates.record_id(cand_idx),
                 leaf.epoch,
             )
         })
@@ -400,7 +421,7 @@ fn probe_batch_cache(
 
 async fn fetch_raw_records<'a, T: ReadOps>(
     txn: &mut ReadLogicalTxn<'_, T>,
-    ids: impl ExactSizeIterator<Item = &'a Bytes> + Clone,
+    ids: impl ExactSizeIterator<Item = &'a [u8]> + Clone,
 ) -> Result<std::vec::IntoIter<Option<Bytes>>> {
     if ids.len() == 0 {
         return Ok(Vec::new().into_iter());
@@ -428,10 +449,10 @@ mod tests {
 
     use super::super::CoopBudget;
     use super::super::cache::PartitionCache;
-    use super::super::candidates::LeafRef;
+    use super::super::candidates::{LeafCandidate, LeafRef, SelectedCandidates};
     use super::super::numeric::MetricKernel;
     use super::super::test_support::exact_query;
-    use super::{ExactRerankOutcome, LeafCandidate, exact_rerank_validated};
+    use super::{ExactRerankOutcome, exact_rerank_validated};
 
     const DIMENSION: usize = 3;
     const SEED: [u8; 32] = [7; 32];
@@ -579,7 +600,7 @@ mod tests {
             &PartitionCache::new(0),
             &[],
             exact_query(kernel, &QUERY),
-            candidates,
+            SelectedCandidates::from_test(candidates),
             k,
             &mut coop,
             &|| Ok(()),
@@ -679,7 +700,7 @@ mod tests {
             &PartitionCache::new(0),
             &[],
             exact_query(kernel, &QUERY),
-            candidates(&records),
+            SelectedCandidates::from_test(candidates(&records)),
             3,
             &mut coop,
             &|| Ok(()),
@@ -772,11 +793,13 @@ mod tests {
             })
             .collect();
         bounded.sort_by(|left, right| left.0.total_cmp(&right.0));
-        let ordered = || -> Vec<LeafCandidate> {
-            bounded
-                .iter()
-                .map(|&(exact, record)| candidate(record, exact * 0.999))
-                .collect()
+        let ordered = || -> SelectedCandidates {
+            SelectedCandidates::from_test(
+                bounded
+                    .iter()
+                    .map(|&(exact, record)| candidate(record, exact * 0.999))
+                    .collect(),
+            )
         };
         let k = 5;
         let trees = [tree_id(0)];
@@ -874,7 +897,7 @@ mod tests {
                 cache,
                 &trees,
                 exact_query(kernel, &QUERY),
-                candidates,
+                SelectedCandidates::from_test(candidates),
                 k,
                 &mut CoopBudget::new(),
                 &|| Ok(()),
@@ -936,7 +959,7 @@ mod tests {
             &PartitionCache::new(0),
             &[],
             exact_query(kernel, &QUERY),
-            monotone_candidates(&records),
+            SelectedCandidates::from_test(monotone_candidates(&records)),
             5,
             &mut CoopBudget::new(),
             &|| Ok(()),
@@ -1002,7 +1025,7 @@ mod tests {
                 &PartitionCache::new(0),
                 &[],
                 exact_query(kernel, &QUERY),
-                tight,
+                SelectedCandidates::from_test(tight),
                 k,
                 &mut coop,
                 &|| Ok(()),
@@ -1071,21 +1094,23 @@ mod tests {
     }
 
     /// Unscreenable candidates of one leaf, which reranking always evaluates.
-    fn ready_candidates(records: &[TestRecord], partition: u64, epoch: u64) -> Vec<LeafCandidate> {
-        records
-            .iter()
-            .map(|record| {
-                LeafCandidate::from_test(
-                    Bytes::copy_from_slice(record.id.as_bytes()),
-                    f64::NEG_INFINITY,
-                    LeafRef {
-                        tree: 0,
-                        partition: leaf(partition),
-                        epoch,
-                    },
-                )
-            })
-            .collect()
+    fn ready_candidates(records: &[TestRecord], partition: u64, epoch: u64) -> SelectedCandidates {
+        SelectedCandidates::from_test(
+            records
+                .iter()
+                .map(|record| {
+                    LeafCandidate::from_test(
+                        Bytes::copy_from_slice(record.id.as_bytes()),
+                        f64::NEG_INFINITY,
+                        LeafRef {
+                            tree: 0,
+                            partition: leaf(partition),
+                            epoch,
+                        },
+                    )
+                })
+                .collect(),
+        )
     }
 
     #[tokio::test]
@@ -1361,7 +1386,7 @@ mod tests {
             &PartitionCache::new(0),
             &[],
             exact_query(kernel, &QUERY),
-            candidates,
+            SelectedCandidates::from_test(candidates),
             k,
             &mut coop,
             &|| Ok(()),

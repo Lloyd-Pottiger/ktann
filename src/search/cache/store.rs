@@ -8,8 +8,9 @@
 //!   eliminates per-shard bin skew and oversized rejection for multi-MiB
 //!   roots/L2 nodes and returns older cached epochs on `StaleMiss` for
 //!   `ChildDelta` catch-up.
-//! - **Leaf tier** (`N = 16`): decoded `LeafBody` entries with read-only
-//!   any-epoch residency probes (`probe_leaf_batch`) for cold-leaf pipelining.
+//! - **Leaf tier** (`N = 16`): decoded `LeafBody` entries with any-epoch
+//!   peeks (`peek_leaf_batch`) for cold-leaf pipelining and single-lookup
+//!   warm-wave reuse (`resolve_batch_with_peeked`).
 //! - **Record tier** (`N = 16` + [`RecordDoorkeeper`]): validated canonical
 //!   `f32` rerank vectors using only residual capacity left after `Internal`
 //!   and `Leaf`, gated lock-free before decoding so 1-hit rerank misses avoid
@@ -657,20 +658,25 @@ impl PartitionCache {
             .saturating_add(self.records.used_bytes())
     }
 
-    /// Reports whether each `(tree_id, partition)` pair has a cached `Leaf`
-    /// body at any epoch, without mutating frequency counters or emitting
-    /// metrics.
+    /// Peeks each `(tree_id, partition)` pair for a resident `Leaf` body at any
+    /// epoch without emitting `ktann.cache.lookup` metrics, eagerly bumping the
+    /// 2-bit Clock frequency of resident slots so warm hits avoid a second
+    /// shard lock in [`Self::resolve_batch_with_peeked`].
+    ///
+    /// Callers may reuse returned bodies only after validating
+    /// `body.epoch() == header.cache_epoch()` via [`Self::resolve_batch_with_peeked`].
     #[must_use]
-    pub(crate) fn probe_leaf_batch(
+    pub(crate) fn peek_leaf_batch(
         &self,
         index: LogicalIndexId,
-        requests: &[(TreeId, PartitionKey)],
-    ) -> Vec<bool> {
-        if requests.is_empty() || self.capacity_bytes == 0 {
-            return vec![false; requests.len()];
+        len: usize,
+        req_at: impl Fn(usize) -> (TreeId, PartitionKey),
+    ) -> Vec<Option<Arc<CachedBody>>> {
+        if len == 0 || self.capacity_bytes == 0 {
+            return vec![None; len];
         }
-        self.leaves.probe_batch(requests.len(), |i| {
-            let (tree_id, partition) = requests[i];
+        self.leaves.peek_batch(len, |i| {
+            let (tree_id, partition) = req_at(i);
             (index, tree_id, partition)
         })
     }
@@ -821,6 +827,84 @@ impl PartitionCache {
             // The binding is immutable, so a resident copy is kept.
             |_, _| true,
         );
+    }
+
+    /// Resolves a batch of `Leaf` and/or `Internal` body lookups in place,
+    /// reusing any pre-peeked `Leaf` bodies in `bodies` whose cached epoch
+    /// matches the snapshot header and falling back to shard lookups only for
+    /// misses, epoch mismatches, and `Internal` bodies.
+    ///
+    /// Emits exact batched `ktann.cache.lookup` metrics outside locks.
+    pub(crate) fn resolve_batch_with_peeked(
+        &self,
+        bodies: &mut [Option<Arc<CachedBody>>],
+        req_at: impl Fn(usize) -> (CacheKey, u64),
+    ) {
+        let len = bodies.len();
+        if len == 0 {
+            return;
+        }
+        if self.capacity_bytes == 0 {
+            let mut misses = [0_u64; PartitionKind::ALL.len()];
+            for (i, slot) in bodies.iter_mut().enumerate() {
+                *slot = None;
+                misses[req_at(i).0.kind.partition_kind().index()] += 1;
+            }
+            for kind in PartitionKind::ALL {
+                metrics::cache_lookup_batch(kind, CacheLookupResult::Miss, misses[kind.index()]);
+            }
+            return;
+        }
+
+        let mut counts = [[0_u64; CacheLookupResult::ALL.len()]; PartitionKind::ALL.len()];
+        let mut leaf_fallback = Vec::new();
+        let mut internal_fallback = Vec::new();
+        for (i, slot) in bodies.iter_mut().enumerate() {
+            let (key, epoch) = req_at(i);
+            if key.kind == BodyKind::Leaf
+                && let Some(body) = slot.as_ref()
+                && body.epoch() == epoch
+                && matches!(body.entries(), BodyEntries::Leaf { .. })
+            {
+                counts[PartitionKind::Leaf.index()][CacheLookupResult::Hit.index()] += 1;
+                continue;
+            }
+            *slot = None;
+            match key.kind {
+                BodyKind::Leaf => leaf_fallback.push(i),
+                BodyKind::Internal => internal_fallback.push(i),
+            }
+        }
+
+        if !leaf_fallback.is_empty() {
+            for_each_shard_group::<NUM_SHARDS, _>(
+                leaf_fallback.len(),
+                &mut (&mut *bodies, &mut counts),
+                |_, j| {
+                    let (key, _) = req_at(leaf_fallback[j]);
+                    Some(BodyKey::hash_ref(key.as_body_key()))
+                },
+                |(bodies, counts), s, group| {
+                    let shard = self.leaves.read_shard(s);
+                    for (j, hash) in group {
+                        let idx = leaf_fallback[j];
+                        let (key, epoch) = req_at(idx);
+                        let (val, result) = shard.lookup(hash, key.as_body_key(), epoch, false);
+                        bodies[idx] = val;
+                        counts[PartitionKind::Leaf.index()][result.index()] += 1;
+                    }
+                },
+            );
+        }
+        if !internal_fallback.is_empty() {
+            self.lookup_internal_indices(internal_fallback, &req_at, bodies, &mut counts);
+        }
+
+        for kind in PartitionKind::ALL {
+            for &result in CacheLookupResult::ALL {
+                metrics::cache_lookup_batch(kind, result, counts[kind.index()][result.index()]);
+            }
+        }
     }
 
     /// Looks up a batch of `Leaf` and/or `Internal` bodies, locking each
@@ -1273,6 +1357,15 @@ impl PartitionCache {
         if !admitted.is_empty() {
             self.install_admitted_record_batch(admitted);
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn leaf_shard(
+        index: LogicalIndexId,
+        tree_id: TreeId,
+        partition: PartitionKey,
+    ) -> usize {
+        shard_index::<NUM_SHARDS>(BodyKey::hash_ref((index, tree_id, partition)))
     }
 
     #[cfg(test)]

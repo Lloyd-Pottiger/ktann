@@ -35,7 +35,7 @@ pub use operation::{
 pub(crate) use operation::{validate_id, validate_ids};
 pub use record::{PayloadProjection, Record, StoredRecord};
 pub use schema::{CompareOp, DataType, FieldSchema, Metric, Predicate, Value};
-pub(crate) use search::MAX_K;
+pub(crate) use search::{MAX_K, MAX_VISITED_PARTITIONS};
 pub use search::{
     SearchBudgetExhaustion, SearchBudgetUsage, SearchBudgets, SearchHit, SearchOptions,
     SearchOutcome, SearchRequest,

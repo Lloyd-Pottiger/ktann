@@ -1034,23 +1034,61 @@ fn resident_read_options(snapshot: &SnapshotWithThreadMode<'_, DB>) -> ReadOptio
 /// values of the longest prefix resident in the memtable or block cache. The
 /// first key that would need storage IO ends the probe, so a mostly
 /// non-resident batch costs one probe before the blocking fallback reads it.
+///
+/// Present values are packed into one contiguous `BytesMut` slab (allocated
+/// lazily on the first resident value so cold probes allocate nothing) and
+/// sliced zero-copy on return so warm metadata waves avoid per-key allocations.
 fn batch_get_resident(
     snapshot: &SnapshotWithThreadMode<'_, DB>,
-    db_cf: (&DB, &ColumnFamily),
+    (database, cf): (&DB, &ColumnFamily),
     prefix: &PhysicalPrefix,
     keys: &[Bytes],
 ) -> Result<Vec<Option<Bytes>>> {
+    if keys.is_empty() {
+        return Ok(Vec::new());
+    }
     let read_options = resident_read_options(snapshot);
-    let mut physical = Vec::with_capacity(prefix.bytes.len() + 64);
-    let mut values = Vec::with_capacity(keys.len());
+    let prefix_len = prefix.bytes.len();
+    let mut physical = Vec::with_capacity(prefix_len + 64);
+    physical.extend_from_slice(&prefix.bytes);
+    let mut slab = BytesMut::new();
+    let mut spans: Vec<Option<(usize, usize)>> = Vec::new();
     for key in keys {
-        physical.clear();
-        physical.extend_from_slice(&prefix.bytes);
+        physical.truncate(prefix_len);
         physical.extend_from_slice(key);
-        match get_resident(db_cf, &read_options, &physical)? {
-            Some(value) => values.push(value),
-            None => break,
+        match database.get_pinned_cf_opt(cf, &physical, &read_options) {
+            Ok(Some(slice)) => {
+                if spans.is_empty() {
+                    spans.reserve(keys.len());
+                }
+                if slab.capacity() == 0 && !slice.is_empty() {
+                    let initial = keys
+                        .len()
+                        .saturating_mul(slice.len().max(24))
+                        .min(4 * 1024 * 1024);
+                    slab.reserve(initial.max(slice.len()));
+                }
+                let start = slab.len();
+                slab.extend_from_slice(&slice);
+                spans.push(Some((start, slab.len())));
+            }
+            Ok(None) => {
+                if spans.is_empty() {
+                    spans.reserve(keys.len());
+                }
+                spans.push(None);
+            }
+            Err(error) if error.kind() == RocksErrorKind::Incomplete => break,
+            Err(error) => return Err(map_operation_error(error)),
         }
+    }
+    if spans.is_empty() {
+        return Ok(Vec::new());
+    }
+    let frozen = slab.freeze();
+    let mut values = Vec::with_capacity(spans.len());
+    for span in spans {
+        values.push(span.map(|(start, end)| frozen.slice(start..end)));
     }
     Ok(values)
 }
@@ -1062,18 +1100,31 @@ fn batch_get_resident(
 /// inline probe exists for.
 const MAX_RESIDENT_PROBE_KEYS: usize = 256;
 
-/// Scatters deduplicated native multi-get results back to caller positions.
-fn scatter_batch_values<V>(
+/// Scatters deduplicated native multi-get results back to caller positions,
+/// packing all present values for the chunk into one contiguous `BytesMut` slab.
+fn scatter_batch_values<V: AsRef<[u8]>>(
     values: &mut [Option<Bytes>],
     order: &[usize],
     groups: &[(usize, usize)],
-    results: impl IntoIterator<Item = std::result::Result<Option<V>, RocksError>>,
-    mut into_bytes: impl FnMut(V) -> Bytes,
+    results: Vec<std::result::Result<Option<V>, RocksError>>,
 ) -> Result<()> {
-    for (&(group_start, group_end), result) in groups.iter().zip(results) {
-        let value = result
-            .map(|value| value.map(&mut into_bytes))
-            .map_err(map_operation_error)?;
+    let mut resolved: Vec<Option<V>> = Vec::with_capacity(results.len());
+    let mut total_bytes = 0_usize;
+    for result in results {
+        let value = result.map_err(map_operation_error)?;
+        if let Some(slice) = value.as_ref() {
+            total_bytes = total_bytes
+                .checked_add(slice.as_ref().len())
+                .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
+        }
+        resolved.push(value);
+    }
+    let mut slab = BytesMut::with_capacity(total_bytes);
+    for (&(group_start, group_end), resolved) in groups.iter().zip(resolved) {
+        let value = resolved.map(|slice| {
+            slab.extend_from_slice(slice.as_ref());
+            slab.split().freeze()
+        });
         if let Some((&last, duplicates)) = order[group_start..group_end].split_last() {
             for &index in duplicates {
                 values[index] = value.clone();
@@ -1146,7 +1197,6 @@ fn batch_get(
             &order,
             &groups,
             database.batched_multi_get_cf_opt(cf, key_slices, true, &read_options),
-            |slice| Bytes::copy_from_slice(&slice),
         )?;
     }
     Ok(values)
