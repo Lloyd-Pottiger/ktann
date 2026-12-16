@@ -853,19 +853,11 @@ impl PartitionCache {
         let cap = self.capacity_bytes;
         let center_total = || self.leaf_centers.used_bytes();
         let total = || self.current_total_bytes();
-        // Track the larger of tier excess and global excess so local in-lock
-        // eviction reclaims cold `LeafCenter`s under either ceiling when no
-        // lower-priority `Record`s exist.
-        let effective_excess = || {
-            center_total()
-                .saturating_sub(center_cap)
-                .max(total().saturating_sub(cap))
-        };
         // Centers are immutable, so a resident center is kept.
         let s = self.leaf_centers.install_slots(
             &mut slots,
-            0,
-            &effective_excess,
+            center_cap,
+            &center_total,
             &|| self.records.used_bytes() == 0,
             |_, _| true,
             &mut evicted_centers,

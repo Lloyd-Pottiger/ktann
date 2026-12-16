@@ -3037,13 +3037,17 @@ async fn warm_remote_reader_catches_up_after_online_leaf_split_in_one_delta_rtt(
             .expect("insert far");
     }
     let manifest = crate::support::read_manifest(&backend, writer.logical_index_id()).await;
-    let retry =
-        ktann::runtime::RetryPolicy::for_fixup(&crate::support::manual_maintenance_config());
-    // Split initial root leaf -> 2-level tree with 2 leaves under a new root.
+    let empty_tree_key = ktann::storage::keys::TreeKey::encode(&[], &[]).expect("empty tree key");
     let initial_tree = ktann::api::TreeId::new(1).expect("initial tree");
-    ktann::maintenance::fixup::advance_partition(&backend, &manifest, initial_tree, pk(1), &retry)
-        .await
-        .expect("split root leaf");
+    // Split initial root leaf -> 2-level tree with 2 leaves under a new root.
+    let (_, _, new_root) = crate::support::topology_probe::complete_split_via_advance(
+        &backend,
+        &manifest,
+        &empty_tree_key,
+        pk(1),
+    )
+    .await;
+    let root_before = new_root.expect("root split creates level-2 root");
 
     // Warm the remote reader's PartitionCache on the near cluster (root + near leaf + records).
     let req = SearchRequest::new([0.0_f32, 0.0], 2)
@@ -3071,47 +3075,21 @@ async fn warm_remote_reader_catches_up_after_online_leaf_split_in_one_delta_rtt(
             .await
             .expect("insert far");
     }
-    // Locate the overfull far leaf via `RecordLocation` and drive its split to completion.
-    let (root_before, far_leaf) = {
-        let mut read = ktann::storage::ReadLogicalTxn::for_index(
-            backend.begin_read().await.expect("read"),
-            &manifest,
-        );
-        let root_key = match read
-            .get(LogicalKey::TreeManifest {
-                index: writer.logical_index_id(),
-                tree_key: ktann::storage::keys::TreeKey::encode(&[], &[]).expect("empty tree key"),
-            })
-            .await
-            .expect("get tree manifest")
-        {
-            Some(PersistentValue::TreeManifest(tm)) => tm.root(),
-            other => panic!("missing tree manifest: {other:?}"),
-        };
-        let far_leaf = match read
-            .get(LogicalKey::Location {
-                index: writer.logical_index_id(),
-                id: Bytes::from_static(b"far-7"),
-            })
-            .await
-            .expect("get loc")
-        {
-            Some(PersistentValue::RecordLocation(loc)) => loc.leaf(),
-            other => panic!("missing far-7 location: {other:?}"),
-        };
-        (root_key, far_leaf)
-    };
-    for _ in 0..8 {
-        ktann::maintenance::fixup::advance_partition(
-            &backend,
-            &manifest,
-            initial_tree,
-            far_leaf,
-            &retry,
-        )
-        .await
-        .expect("advance far leaf split");
-    }
+    let far_leaf = crate::support::topology_probe::location_of(
+        &backend,
+        &manifest,
+        &Bytes::from_static(b"far-7"),
+    )
+    .await
+    .expect("far-7 location")
+    .leaf();
+    crate::support::topology_probe::complete_split_via_advance(
+        &backend,
+        &manifest,
+        &empty_tree_key,
+        far_leaf,
+    )
+    .await;
 
     // Confirm the online split persisted an inline +2/-1 ChildDelta at the new root epoch.
     {

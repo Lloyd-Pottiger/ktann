@@ -1850,57 +1850,6 @@ impl<T: WriteTxn> WriteLogicalTxn<'_, T> {
         Ok(Some((next, next_affected)))
     }
 
-    /// Returns the maximum value byte length of one additional point put with
-    /// encoded key length `key_len` that still fits this transaction's
-    /// remaining `max_mutation_bytes` and `MAX_TXN_AFFECTED_BYTES` budgets
-    /// alongside `builder` and optional `clear_range`.
-    pub(crate) fn remaining_point_value_bytes(
-        &self,
-        builder: &MutationBuilder<'_>,
-        clear_range: Option<&LogicalRange>,
-        key_len: usize,
-    ) -> usize {
-        let clear_phys = clear_range.map_or(0, |range| {
-            range
-                .raw
-                .start()
-                .len()
-                .saturating_add(range.raw.end().len())
-        });
-        let rem_phys = self
-            .budget
-            .max_mutation_bytes
-            .saturating_sub(self.size.bytes)
-            .saturating_sub(builder.size.bytes)
-            .saturating_sub(clear_phys)
-            .saturating_sub(key_len);
-        let Ok(builder_affected) = builder.affected_bytes() else {
-            return 0;
-        };
-        let clear_affected = match clear_range {
-            Some(range) => match clear_range_affected_bytes(
-                range.raw.start().len(),
-                range.raw.end().len(),
-                self.budget.mutation_key_overhead_bytes,
-            ) {
-                Ok(bytes) => bytes,
-                Err(_) => return 0,
-            },
-            None => 0,
-        };
-        let Ok(fixed_key_affected) =
-            mutation_affected_bytes(key_len, 0, self.budget.mutation_key_overhead_bytes)
-        else {
-            return 0;
-        };
-        let rem_affected = MAX_TXN_AFFECTED_BYTES
-            .saturating_sub(self.affected_bytes)
-            .saturating_sub(builder_affected)
-            .saturating_sub(clear_affected)
-            .saturating_sub(fixed_key_affected);
-        rem_phys.min(rem_affected)
-    }
-
     /// Applies a validated builder in canonical encoded-key order.
     pub async fn apply(&mut self, builder: MutationBuilder<'_>) -> Result<()> {
         let Some((next, next_affected)) = self.prepare_apply(&builder)? else {

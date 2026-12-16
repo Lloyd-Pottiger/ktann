@@ -511,7 +511,6 @@ async fn load_internal_source<T: ReadOps>(
         cache,
         ENTRY_SCAN_LIMITS,
         cancel,
-        &|| check_cancel(cancel),
     )
     .await?;
     Ok(TrainingVectors::Cached(body))

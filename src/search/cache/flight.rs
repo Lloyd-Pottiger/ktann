@@ -2,24 +2,17 @@
 //! committed `InternalBody` loads.
 //!
 //! Coalesces concurrent cold, delta-expired, and `ChildDelta` catch-up misses
-//! for the exact same internal partition and snapshot epoch so one leader scans
-//! storage (or replays `ChildDelta`) while concurrent readers await the shared
-//! `Arc<CachedBody>`.
+//! for the exact same internal partition and snapshot epoch so one leader loads
+//! from storage while concurrent readers await the shared `Arc<CachedBody>`.
 //!
 //! Safety and isolation invariants:
 //! - Never applied to `Leaf` scans, disabled caches (`capacity_bytes == 0`),
 //!   or uncommitted write-transaction reads (`cache == None`, ADR 0023).
-//! - Drop-safe: [`FlightLeader`] removes its map entry and closes its watch
-//!   channel on drop without sending a value, broadcasting
-//!   [`WaitOutcome::Abandoned`] so cancelling, timing out, or hitting a
-//!   caller-local transient error transfers leadership cleanly to one waking
-//!   follower instead of stalling or stampeding storage.
-//! - Fail-closed and error-isolated: corruption and storage errors are never
-//!   cached or cross-propagated to other snapshots. [`FlightLeader::fail`]
-//!   signals [`WaitOutcome::Failed`] only for a leg proven corrupt so followers
-//!   fall back directly to their own readers, and every follower validates a
-//!   shared body against its own snapshot Header (`matches_internal_header`)
-//!   before using it.
+//! - Drop-safe and error-isolated: dropping [`FlightLeader`] removes its map
+//!   entry and closes its watch channel without publishing a body, waking
+//!   waiting followers with `None` so one healthy follower takes over (bounded
+//!   by caller retry limit) and errors or corrupt bodies are never cached or
+//!   cross-propagated.
 //! - Deadlock-free: callers complete and release every owned [`FlightLeader`]
 //!   before awaiting any [`FlightFollower`], bounding wait-for depth to one.
 
@@ -56,43 +49,9 @@ impl FlightKey {
     }
 }
 
-/// Terminal outcome explicitly published by a leader before closing the channel.
-///
-/// Dropping the sender while the channel still holds `None` closes the channel
-/// and translates directly to [`WaitOutcome::Abandoned`] without an extra send.
-#[derive(Clone)]
-enum Published {
-    Ready(Arc<CachedBody>),
-    Failed,
-}
-
-struct ActiveFlight {
-    id: u64,
-    tx: watch::Sender<Option<Published>>,
-}
-
-struct FlightTable {
-    next_id: u64,
-    active: HashMap<FlightKey, ActiveFlight>,
-}
-
-/// Outcome observed by a [`FlightFollower`] when its leader finishes.
-pub(super) enum WaitOutcome {
-    /// Leader published a validated `InternalBody`; the caller must still check
-    /// `matches_internal_header` against its own snapshot Header.
-    Ready(Arc<CachedBody>),
-    /// Leader dropped, was cancelled, or hit a caller-local error before
-    /// finishing; callers should re-claim (up to a bounded cap) so one follower
-    /// takes over leadership.
-    Abandoned,
-    /// Leader proved this specific leg corrupt; callers should fall back
-    /// directly to their own reader without propagating the leader's error.
-    Failed,
-}
-
 /// Result of claiming one [`FlightKey`] on [`InternalSingleflight`].
 pub(super) enum Claim<'a> {
-    /// This caller owns loading `key` and must complete, fail, or drop the guard.
+    /// This caller owns loading `key` and must complete or drop the guard.
     Leader(FlightLeader<'a>),
     /// Another caller is already loading `key`.
     Follower(FlightFollower),
@@ -102,76 +61,66 @@ pub(super) enum Claim<'a> {
 ///
 /// The mutex is held only for O(1) map operations and never across `.await`.
 pub(super) struct InternalSingleflight {
-    table: Mutex<FlightTable>,
+    active: Mutex<HashMap<FlightKey, watch::Sender<Option<Arc<CachedBody>>>>>,
 }
 
 impl InternalSingleflight {
     /// Creates an empty singleflight registry.
     pub(super) fn new() -> Self {
         Self {
-            table: Mutex::new(FlightTable {
-                next_id: 1,
-                active: HashMap::new(),
-            }),
+            active: Mutex::new(HashMap::new()),
         }
     }
 
     /// Subscribes to an already-active load of `key`, or returns `None` without
-    /// registering leadership (used by callers with smaller scan page limits so
-    /// they coalesce behind fast leaders without stalling full-speed searches).
+    /// registering leadership.
     pub(super) fn follow(&self, key: FlightKey) -> Option<FlightFollower> {
-        let table = self.table.lock().unwrap_or_else(|p| p.into_inner());
-        table.active.get(&key).map(|flight| FlightFollower {
-            rx: flight.tx.subscribe(),
-        })
+        let active = self.active.lock().unwrap_or_else(|p| p.into_inner());
+        active
+            .get(&key)
+            .map(|tx| FlightFollower { rx: tx.subscribe() })
     }
 
     /// Claims leadership of `key` or subscribes as a follower if another task
     /// is already loading the exact same `(index, tree_id, partition, epoch)`.
     pub(super) fn claim(&self, key: FlightKey) -> Claim<'_> {
-        let mut table = self.table.lock().unwrap_or_else(|p| p.into_inner());
-        let id = table.next_id;
-        match table.active.entry(key) {
+        let mut active = self.active.lock().unwrap_or_else(|p| p.into_inner());
+        match active.entry(key) {
             Entry::Occupied(entry) => Claim::Follower(FlightFollower {
-                rx: entry.get().tx.subscribe(),
+                rx: entry.get().subscribe(),
             }),
             Entry::Vacant(entry) => {
                 let (tx, _rx) = watch::channel(None);
-                entry.insert(ActiveFlight { id, tx });
-                table.next_id = id.wrapping_add(1);
+                entry.insert(tx);
                 Claim::Leader(FlightLeader {
                     flights: self,
                     key,
-                    id,
                     finished: false,
                 })
             }
         }
     }
 
-    fn take_if_current(&self, key: FlightKey, id: u64) -> Option<watch::Sender<Option<Published>>> {
-        let mut table = self.table.lock().unwrap_or_else(|p| p.into_inner());
-        match table.active.entry(key) {
-            Entry::Occupied(entry) if entry.get().id == id => Some(entry.remove().tx),
-            Entry::Occupied(_) | Entry::Vacant(_) => None,
-        }
+    fn remove(&self, key: &FlightKey) -> Option<watch::Sender<Option<Arc<CachedBody>>>> {
+        self.active
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(key)
     }
 
     #[cfg(test)]
     pub(super) fn active_len(&self) -> usize {
-        self.table
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .active
-            .len()
+        self.active.lock().unwrap_or_else(|p| p.into_inner()).len()
     }
 }
 
 /// Drop-safe RAII leadership guard for one active `InternalBody` load.
+///
+/// Holds exclusive ownership of `flights.active[key]` until [`Self::complete`]
+/// or [`Drop`] removes it.
 pub(super) struct FlightLeader<'a> {
     flights: &'a InternalSingleflight,
     key: FlightKey,
-    id: u64,
     finished: bool,
 }
 
@@ -183,21 +132,10 @@ impl FlightLeader<'_> {
     /// entry immediately.
     pub(super) fn complete(mut self, body: Arc<CachedBody>) {
         self.finished = true;
-        if let Some(tx) = self.flights.take_if_current(self.key, self.id)
+        if let Some(tx) = self.flights.remove(&self.key)
             && tx.receiver_count() > 0
         {
-            tx.send_replace(Some(Published::Ready(body)));
-        }
-    }
-
-    /// Removes the active entry and signals waiting followers to fall back
-    /// directly to their own readers.
-    pub(super) fn fail(mut self) {
-        self.finished = true;
-        if let Some(tx) = self.flights.take_if_current(self.key, self.id)
-            && tx.receiver_count() > 0
-        {
-            tx.send_replace(Some(Published::Failed));
+            tx.send_replace(Some(body));
         }
     }
 }
@@ -205,31 +143,26 @@ impl FlightLeader<'_> {
 impl Drop for FlightLeader<'_> {
     fn drop(&mut self) {
         if !self.finished {
-            // Taking and dropping `tx` while the watch value is still `None`
-            // closes the channel, waking every follower with `Abandoned`.
-            drop(self.flights.take_if_current(self.key, self.id));
+            // Dropping `tx` while the watch holds `None` closes the channel and
+            // wakes every follower with `None`.
+            drop(self.flights.remove(&self.key));
         }
     }
 }
 
 /// Follower handle subscribed to an in-flight `InternalBody` load.
 pub(super) struct FlightFollower {
-    rx: watch::Receiver<Option<Published>>,
+    rx: watch::Receiver<Option<Arc<CachedBody>>>,
 }
 
 impl FlightFollower {
-    /// Awaits the leader's terminal outcome.
-    ///
-    /// Dropping this future cancels the wait immediately without affecting the
-    /// leader or sibling followers.
-    pub(super) async fn wait(mut self) -> WaitOutcome {
-        match self.rx.wait_for(Option::is_some).await {
-            Ok(state) => match &*state {
-                Some(Published::Ready(body)) => WaitOutcome::Ready(Arc::clone(body)),
-                Some(Published::Failed) => WaitOutcome::Failed,
-                None => WaitOutcome::Abandoned,
-            },
-            Err(_) => WaitOutcome::Abandoned,
-        }
+    /// Awaits the leader's validated `InternalBody`, or returns `None` if the
+    /// leader dropped, was cancelled, or failed before publishing.
+    pub(super) async fn wait(mut self) -> Option<Arc<CachedBody>> {
+        self.rx
+            .wait_for(Option::is_some)
+            .await
+            .ok()
+            .and_then(|state| state.as_ref().map(Arc::clone))
     }
 }

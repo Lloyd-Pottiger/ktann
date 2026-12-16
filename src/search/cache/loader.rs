@@ -3,9 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::future::Future;
-use std::pin::Pin;
 use std::sync::Arc;
-use std::task::Poll;
 
 use bytes::Bytes;
 use tokio_util::sync::CancellationToken;
@@ -22,7 +20,7 @@ use crate::storage::values::{
 };
 use crate::storage::{LogicalRange, LogicalReader, LogicalScanCursor, RawScanPage};
 
-use super::flight::{FlightFollower, FlightLeader, WaitOutcome};
+use super::flight::{FlightFollower, FlightLeader};
 use super::internal::{BodyEntries, CachedBody, InternalBody, InternalBodyBuilder, SoaBuffers};
 use super::leaf::LeafBodyBuilder;
 use super::store::{BodyKind, CacheKey, InternalFlightClaim, PartitionCache};
@@ -101,10 +99,9 @@ pub(crate) fn leg_scan_limits(page: ScanLimits, cap: usize, legs: usize) -> Scan
 /// one round trip.
 const CHILD_DELTA_SCAN_BYTES: usize = BODY_SCAN_LIMITS.byte_limit;
 
-/// Maximum `WaitOutcome::Abandoned` coalesced re-attempts per follower leg
-/// before falling back directly to the caller's own reader, bounding retry
-/// loops under repeated short-deadline leader cancellations.
-const MAX_ABANDONED_COALESCED_RETRIES: u8 = 2;
+/// Maximum coalesced singleflight passes (initial load + one takeover after a
+/// dropped leader) before falling back directly to the caller's own reader.
+const MAX_COALESCED_PASSES: u8 = 2;
 
 const fn child_delta_page_limits() -> ScanLimits {
     ScanLimits {
@@ -399,88 +396,66 @@ async fn await_observing_readiness<F: std::future::Future>(future: F) -> (F::Out
     .await
 }
 
-/// One leg of a [`BodyWave`] group.
-#[expect(
-    clippy::large_enum_variant,
-    reason = "Scan is the dominant hot-path variant in BodyWave groups; boxing BodyDecoder would add a heap allocation per leaf scan"
-)]
-enum GroupLeg<'a> {
-    /// A body scanned page by page, with an optional singleflight leader guard
-    /// for committed `InternalBody` loads.
-    Scan {
-        decoder: BodyDecoder,
-        leader: Option<FlightLeader<'a>>,
-    },
-    /// A stale internal body (`cached`, taken from the scan) advanced through
-    /// `ChildDelta` once the group's scans complete; singleflight leadership is
-    /// claimed only right before `catch_up_bodies` runs so sibling multi-page
-    /// scans never head-of-line block catch-up followers.
+/// One leg of an active [`BodyWave`] group.
+enum GroupLeg {
+    /// Cold or delta-expired scan advancing in lockstep pages.
+    Scan(BodyDecoder),
+    /// Stale cached internal body advancing via one `ChildDelta` window scan.
     CatchUp {
         scan: BodyScan,
         cached: Arc<CachedBody>,
-        coalesce: bool,
     },
-    /// An internal miss coalesced behind another task's active flight.
+    /// Internal miss following a concurrent singleflight leader.
     Follow {
         scan: BodyScan,
         follower: FlightFollower,
     },
-    /// An internal miss already resolved (either by a post-claim cache hit or
-    /// by completing its `Internal` scan before sibling `Leaf` rounds ended).
+    /// Internal miss resolved from cache while claiming singleflight.
     Resolved {
         scan: BodyScan,
         body: Arc<CachedBody>,
     },
 }
 
-impl GroupLeg<'_> {
+impl GroupLeg {
     fn is_unfinished(&self) -> bool {
-        matches!(self, Self::Scan { decoder, .. } if !decoder.done)
+        matches!(self, Self::Scan(decoder) if !decoder.done)
     }
 
-    fn is_done_internal_scan(&self) -> bool {
-        matches!(
-            self,
-            Self::Scan { decoder, .. }
-                if decoder.key.kind() == BodyKind::Internal && decoder.done
-        )
+    fn projection(&self, dimension: usize) -> usize {
+        match self {
+            Self::Scan(decoder) => decoder.projected_bytes(dimension),
+            Self::CatchUp { scan, .. }
+            | Self::Follow { scan, .. }
+            | Self::Resolved { scan, .. } => internal_body_bytes(&scan.header, dimension),
+        }
     }
 
-    fn is_pending_internal(&self) -> bool {
-        matches!(self, Self::CatchUp { .. } | Self::Follow { .. })
+    #[cfg(test)]
+    fn held_bytes(&self, dimension: usize) -> usize {
+        match self {
+            Self::Scan(decoder) => decoder.footprint().held,
+            Self::CatchUp { scan, .. } | Self::Resolved { scan, .. } => {
+                internal_body_bytes(&scan.header, dimension)
+            }
+            Self::Follow { .. } => 0,
+        }
     }
 
     fn into_scan(self) -> BodyScan {
         match self {
-            // Dropping `leader` broadcasts `Abandoned` so waiting followers
-            // take over cleanly instead of stalling.
-            Self::Scan { decoder, leader: _ } => decoder.into_scan(),
-            Self::CatchUp {
-                mut scan, cached, ..
-            } => {
+            Self::Scan(decoder) => decoder.into_scan(),
+            Self::CatchUp { mut scan, cached } => {
                 scan.stale = Some(cached);
                 scan
             }
-            Self::Follow { scan, follower: _ } | Self::Resolved { scan, body: _ } => scan,
+            Self::Follow { scan, .. } | Self::Resolved { scan, .. } => scan,
         }
     }
 }
 
-/// Signals `WaitOutcome::Failed` only on a singleflight leader whose *own* leg
-/// failed with `Corruption`. All caller-local or sibling errors simply drop the
-/// guard, broadcasting `Abandoned` so one healthy follower takes over without
-/// stampeding storage.
-fn fail_leader_if_corrupt(leader: Option<FlightLeader<'_>>, err: &Error) {
-    if err.kind() == ErrorKind::Corruption
-        && let Some(leader) = leader
-    {
-        leader.fail();
-    }
-}
-
-/// Returns whether a caller paging with `(limits, cap)` may claim singleflight
-/// leadership for a cold internal scan without stalling concurrent full-speed
-/// search readers.
+/// Returns whether a caller paging with `(limits, cap)` may lead a cold
+/// internal scan without stalling concurrent full-speed search readers.
 ///
 /// Callers with smaller page limits (such as 256-item write routing or tight
 /// `working_byte_limit` searches) still follow an active leader, and only lead
@@ -497,146 +472,6 @@ fn can_lead_internal_scan(
     let fits_single_page = (header.entry_count() as usize) <= effective.item_limit
         && internal_body_bytes(header, dimension) <= effective.byte_limit;
     full_speed || fits_single_page
-}
-
-/// Returns whether a caller capped at `cap` may claim singleflight leadership
-/// for a `ChildDelta` catch-up without stalling full-speed catch-up readers.
-fn can_lead_internal_catch_up(
-    header: &PartitionHeader,
-    cached_epoch: u64,
-    dimension: usize,
-    cap: usize,
-) -> bool {
-    let effective_bytes = leg_scan_limits(child_delta_page_limits(), cap, 1).byte_limit;
-    if effective_bytes >= CHILD_DELTA_SCAN_BYTES {
-        return true;
-    }
-    let delta_epochs =
-        usize::try_from(header.cache_epoch().saturating_sub(cached_epoch)).unwrap_or(usize::MAX);
-    let est_bytes = delta_epochs
-        .saturating_mul(2)
-        .saturating_mul(dimension.saturating_add(32));
-    est_bytes <= effective_bytes
-}
-
-/// Classifies one [`BodyScan`] into a [`GroupLeg`], applying per-`(index, tree,
-/// partition, epoch)` singleflight only to committed `InternalBody` misses when
-/// `sf_cache` is `Some` (never to `Leaf` scans, disabled caches, or `None`).
-fn classify_leg<'a>(
-    mut scan: BodyScan,
-    manifest: &IndexManifest,
-    sf_cache: Option<&'a PartitionCache>,
-    limits: ScanLimits,
-    pass_cap: usize,
-    check: &(impl Fn() -> Result<()> + Sync),
-) -> Result<GroupLeg<'a>> {
-    if let Some(cached) = scan.stale.take() {
-        return Ok(GroupLeg::CatchUp {
-            scan,
-            cached,
-            coalesce: sf_cache.is_some(),
-        });
-    }
-
-    let leader = if scan.key.kind() == BodyKind::Internal
-        && let Some(cache) = sf_cache
-    {
-        let allow_lead = can_lead_internal_scan(
-            &scan.header,
-            manifest.config().dimension(),
-            limits,
-            pass_cap,
-        );
-        match cache.claim_internal(scan.key, scan.header, allow_lead) {
-            InternalFlightClaim::Resolved(body) => {
-                scan.stale = None;
-                return Ok(GroupLeg::Resolved { scan, body });
-            }
-            InternalFlightClaim::Follower(follower) => {
-                return Ok(GroupLeg::Follow { scan, follower });
-            }
-            InternalFlightClaim::Leader(leader) => Some(leader),
-            InternalFlightClaim::Private => None,
-        }
-    } else {
-        None
-    };
-
-    if scan.prefetched_page.is_some() {
-        check()?;
-    }
-    match BodyDecoder::new(scan, manifest) {
-        Ok(decoder) => Ok(GroupLeg::Scan { decoder, leader }),
-        Err(err) => {
-            fail_leader_if_corrupt(leader, &err);
-            Err(err)
-        }
-    }
-}
-
-/// Validates, installs, and publishes any `Internal` `Scan` legs in `group`
-/// whose pages are already complete so waiting followers wake immediately
-/// instead of stalling behind sibling multi-page `Leaf` scans.
-fn publish_finished_internal_scans<'a>(
-    group: &mut Vec<GroupLeg<'a>>,
-    cache: Option<&PartitionCache>,
-) -> Result<()> {
-    if !group.iter().any(GroupLeg::is_done_internal_scan) {
-        return Ok(());
-    }
-    let old = std::mem::take(group);
-    let mut updated = Vec::with_capacity(old.len());
-    let mut installs: Vec<(CacheKey, Arc<CachedBody>)> = Vec::new();
-    let mut leaders_to_complete: Vec<(FlightLeader<'a>, Arc<CachedBody>)> = Vec::new();
-    for leg in old {
-        if leg.is_done_internal_scan()
-            && let GroupLeg::Scan { decoder, leader } = leg
-        {
-            let scan = BodyScan {
-                key: decoder.key,
-                header: decoder.header,
-                range: decoder.range.clone(),
-                stale: None,
-                prefetched_page: None,
-                entry_bytes: None,
-            };
-            match decoder.finish() {
-                Ok((key, body)) => {
-                    if cache.is_some() {
-                        installs.push((key, Arc::clone(&body)));
-                    }
-                    if let Some(leader) = leader {
-                        leaders_to_complete.push((leader, Arc::clone(&body)));
-                    }
-                    updated.push(GroupLeg::Resolved { scan, body });
-                }
-                Err(err) => {
-                    if let Some(cache) = cache
-                        && !installs.is_empty()
-                    {
-                        cache.install_batch(installs);
-                    }
-                    for (done_leader, done_body) in leaders_to_complete {
-                        done_leader.complete(done_body);
-                    }
-                    fail_leader_if_corrupt(leader, &err);
-                    return Err(err);
-                }
-            }
-        } else {
-            updated.push(leg);
-        }
-    }
-    if let Some(cache) = cache
-        && !installs.is_empty()
-    {
-        cache.install_batch(installs);
-    }
-    for (leader, body) in leaders_to_complete {
-        leader.complete(body);
-    }
-    *group = updated;
-    Ok(())
 }
 
 /// Awaits `future`, returning `Cancelled` promptly when `cancel` is triggered.
@@ -657,91 +492,45 @@ async fn await_with_cancel<T>(
     }
 }
 
-enum FollowerWait {
-    Fresh(FlightFollower),
-    Pinned(Pin<Box<dyn Future<Output = WaitOutcome> + Send>>),
-}
-
-struct PendingFollower {
-    idx: usize,
-    scan: BodyScan,
-    abandoned_retries: u8,
-    wait: FollowerWait,
-}
-
-impl PendingFollower {
-    const fn new(
-        idx: usize,
-        scan: BodyScan,
-        abandoned_retries: u8,
-        follower: FlightFollower,
-    ) -> Self {
-        Self {
-            idx,
-            scan,
-            abandoned_retries,
-            wait: FollowerWait::Fresh(follower),
-        }
-    }
-
-    fn ensure_pinned(&mut self) -> &mut Pin<Box<dyn Future<Output = WaitOutcome> + Send>> {
-        if matches!(self.wait, FollowerWait::Fresh(_)) {
-            let placeholder = FollowerWait::Pinned(Box::pin(std::future::pending()));
-            if let FollowerWait::Fresh(follower) = std::mem::replace(&mut self.wait, placeholder) {
-                self.wait = FollowerWait::Pinned(Box::pin(follower.wait()));
+/// Plans one `BodyScan` into a [`GroupLeg`] and optional singleflight leader
+/// handle.
+fn plan_leg<'c>(
+    mut scan: BodyScan,
+    manifest: &IndexManifest,
+    sf_cache: Option<&'c PartitionCache>,
+    limits: ScanLimits,
+    cap: usize,
+    check: &(impl Fn() -> Result<()> + Sync),
+) -> Result<(GroupLeg, Option<FlightLeader<'c>>)> {
+    let dimension = manifest.config().dimension();
+    let leader = if scan.key.kind() == BodyKind::Internal
+        && let Some(sf) = sf_cache
+    {
+        let allow_lead =
+            scan.stale.is_some() || can_lead_internal_scan(&scan.header, dimension, limits, cap);
+        match sf.claim_internal(scan.key, scan.header, allow_lead) {
+            InternalFlightClaim::Resolved(body) => {
+                return Ok((GroupLeg::Resolved { scan, body }, None));
             }
-        }
-        match &mut self.wait {
-            FollowerWait::Pinned(fut) => fut,
-            FollowerWait::Fresh(_) => unreachable!("FollowerWait::Fresh converted above"),
-        }
-    }
-}
-
-/// Awaits `pending` concurrently and drains every follower that becomes ready
-/// on the waking poll, avoiding head-of-line stalls between sibling followers
-/// and waking immediately on `cancel`.
-async fn poll_ready_followers(
-    pending: &mut Vec<PendingFollower>,
-    cancel: Option<&CancellationToken>,
-) -> Result<Vec<(usize, BodyScan, u8, WaitOutcome)>> {
-    if pending.len() == 1 {
-        let item = pending.remove(0);
-        let outcome = match item.wait {
-            FollowerWait::Fresh(follower) => await_with_cancel(follower.wait(), cancel).await?,
-            FollowerWait::Pinned(fut) => await_with_cancel(fut, cancel).await?,
-        };
-        return Ok(vec![(item.idx, item.scan, item.abandoned_retries, outcome)]);
-    }
-
-    for item in pending.iter_mut() {
-        item.ensure_pinned();
-    }
-    let ready_slots = await_with_cancel(
-        std::future::poll_fn(|cx| {
-            let mut ready = Vec::new();
-            for (pos, item) in pending.iter_mut().enumerate() {
-                if let Poll::Ready(outcome) = item.ensure_pinned().as_mut().poll(cx) {
-                    ready.push((pos, outcome));
-                }
+            InternalFlightClaim::Follower(follower) => {
+                return Ok((GroupLeg::Follow { scan, follower }, None));
             }
-            if ready.is_empty() {
-                Poll::Pending
-            } else {
-                Poll::Ready(ready)
+            InternalFlightClaim::Leader(leader) => Some(leader),
+            InternalFlightClaim::Private => None,
+        }
+    } else {
+        None
+    };
+    let leg = match scan.stale.take() {
+        Some(cached) => GroupLeg::CatchUp { scan, cached },
+        None => {
+            if scan.prefetched_page.is_some() {
+                check()?;
             }
-        }),
-        cancel,
-    )
-    .await?;
-
-    let mut drained = Vec::with_capacity(ready_slots.len());
-    for (pos, outcome) in ready_slots.into_iter().rev() {
-        let item = pending.remove(pos);
-        drained.push((item.idx, item.scan, item.abandoned_retries, outcome));
-    }
-    drained.reverse();
-    Ok(drained)
+            GroupLeg::Scan(BodyDecoder::new(scan, manifest)?)
+        }
+    };
+    Ok((leg, leader))
 }
 
 #[cfg(test)]
@@ -764,19 +553,15 @@ pub(crate) fn take_wave_peaks() -> (usize, usize) {
 ///
 /// A group is the longest request-order prefix of the queued scans whose
 /// projected decoded bytes fit `cap`, always at least one scan and at most
-/// [`max_round_legs`]. After its speculative first pages are decoded and after
-/// every lockstep round, while any of its scans is unfinished, the group is
-/// re-checked against actual bytes ([`BodyDecoder::projected_bytes`]; an
-/// internal body or catch-up counts its bound from its Header count). Legs past
-/// the longest fitting prefix are dropped, freeing their decoded state, and
-/// re-queued ahead of the rest, without any speculative page but carrying
-/// their per-entry figure, which sizes their next group without re-reading.
+/// [`max_round_legs`]. After speculative first pages are decoded and after
+/// every lockstep round, while any scan is unfinished, legs past the longest
+/// fitting prefix are dropped (releasing any requeued internal singleflight
+/// leader) and re-queued ahead of the rest carrying their per-entry figure.
 ///
-/// Only a group's first leg is never dropped, and every group completes it, so
-/// a dropped leg moves strictly forward in the queue: it is read at most once
-/// more than the legs ahead of it in its wave. With entry sizes uniform within
-/// each leaf the carried figures are accurate and a leg is re-read at most
-/// once; entries that grow along Record ID order can be dropped again.
+/// Committed `InternalBody` misses coalesce per `(index, tree_id, partition,
+/// epoch)` via drop-safe singleflight when caching is enabled, completing and
+/// releasing every owned leader before awaiting any follower (wait-for depth
+/// `<= 1`). `Leaf` scans never singleflight.
 ///
 /// Grouping decides only when bodies are read, never which bodies a caller
 /// receives or their order, so visiting each group in order observes the same
@@ -819,25 +604,14 @@ impl BodyWave {
         len
     }
 
-    fn leg_projection(leg: &GroupLeg<'_>, dimension: usize) -> usize {
-        match leg {
-            GroupLeg::Scan { decoder, .. } => decoder.projected_bytes(dimension),
-            GroupLeg::CatchUp { scan, .. }
-            | GroupLeg::Follow { scan, .. }
-            | GroupLeg::Resolved { scan, .. } => internal_body_bytes(&scan.header, dimension),
-        }
-    }
-
     /// Loads the next group of queued scans and returns its bodies in request
     /// order; empty once every scan was returned.
     ///
     /// Every body is validated against its snapshot Header before any is
     /// returned, then batch-installed into `cache` when given; callers whose
-    /// reads may observe uncommitted writes pass `None` (ADR 0023). Committed
-    /// `InternalBody` misses coalesce via drop-safe singleflight when caching
-    /// is enabled, completing all owned leader flights before awaiting any
-    /// follower so wait-for depth stays at most one. When `cancel` is provided,
-    /// follower waits wake promptly on cancellation.
+    /// reads may observe uncommitted writes pass `None` (ADR 0023). When
+    /// `cancel` is provided, internal singleflight follower waits wake promptly
+    /// on cancellation.
     pub(crate) async fn next_group<R: LogicalReader>(
         &mut self,
         reader: &mut R,
@@ -847,7 +621,6 @@ impl BodyWave {
         check: &(impl Fn() -> Result<()> + Sync),
     ) -> Result<Vec<Arc<CachedBody>>> {
         let dimension = manifest.config().dimension();
-        let sf_cache = cache.filter(|c| c.capacity_bytes() > 0);
         let take = self
             .fitting_prefix(
                 self.queue
@@ -855,313 +628,253 @@ impl BodyWave {
                     .map(|scan| scan.projected_bytes(dimension)),
             )
             .min(max_round_legs(self.cap));
+        if take == 0 {
+            return Ok(Vec::new());
+        }
+        let sf_cache = cache.filter(|c| c.capacity_bytes() > 0);
         let mut group = Vec::with_capacity(take);
+        let mut leaders = Vec::with_capacity(take);
         for scan in self.queue.drain(..take) {
-            group.push(classify_leg(
-                scan,
-                manifest,
-                sf_cache,
-                self.limits,
-                self.cap,
-                check,
-            )?);
+            let (leg, leader) = plan_leg(scan, manifest, sf_cache, self.limits, self.cap, check)?;
+            group.push(leg);
+            leaders.push(leader);
         }
 
-        let (mut results, initial_followers) = self
-            .run_group_pass(
-                reader, manifest, cache, sf_cache, group, self.cap, true, check,
+        self.run_scans(reader, manifest, &mut group, Some(&mut leaders), check)
+            .await?;
+
+        let mut bodies = vec![None; group.len()];
+        let followers = self
+            .finish_and_publish(
+                reader,
+                manifest,
+                cache,
+                group,
+                leaders,
+                None,
+                &mut bodies,
+                check,
             )
             .await?;
-        let mut followers: Vec<PendingFollower> = initial_followers
-            .into_iter()
-            .map(|(idx, scan, follower)| PendingFollower::new(idx, scan, 0, follower))
-            .collect();
-
-        while !followers.is_empty() {
-            check()?;
-            let ready = poll_ready_followers(&mut followers, cancel).await?;
-            check()?;
-
-            let mut retry: Vec<(usize, BodyScan, u8, bool)> = Vec::new();
-            for (idx, scan, abandoned_retries, outcome) in ready {
-                match outcome {
-                    WaitOutcome::Ready(body) if body.matches_internal_header(scan.header) => {
-                        results[idx] = Some(body);
-                    }
-                    WaitOutcome::Ready(_) | WaitOutcome::Failed => {
-                        retry.push((idx, scan, abandoned_retries, false));
-                    }
-                    WaitOutcome::Abandoned => {
-                        let next_retries = abandoned_retries.saturating_add(1);
-                        let use_sf = abandoned_retries < MAX_ABANDONED_COALESCED_RETRIES;
-                        retry.push((idx, scan, next_retries, use_sf));
-                    }
-                }
-            }
-
-            if !retry.is_empty() {
-                let retry_meta: Vec<(usize, u8)> = retry
-                    .iter()
-                    .map(|(idx, _, retries, _)| (*idx, *retries))
-                    .collect();
-                let pinned_bytes: usize = results
-                    .iter()
-                    .flatten()
-                    .map(|b| usize::try_from(b.bytes()).unwrap_or(usize::MAX))
-                    .fold(0, usize::saturating_add);
-                let pass_cap = self.cap.saturating_sub(pinned_bytes);
-                let mut retry_group = Vec::with_capacity(retry.len());
-                for (_, scan, _, use_sf) in retry {
-                    let leg_sf = if use_sf { sf_cache } else { None };
-                    retry_group.push(classify_leg(
-                        scan,
-                        manifest,
-                        leg_sf,
-                        self.limits,
-                        pass_cap,
-                        check,
-                    )?);
-                }
-                let (retry_bodies, next_followers) = self
-                    .run_group_pass(
-                        reader,
-                        manifest,
-                        cache,
-                        sf_cache,
-                        retry_group,
-                        pass_cap,
-                        false,
-                        check,
-                    )
-                    .await?;
-                for ((orig_idx, _), body) in retry_meta.iter().copied().zip(retry_bodies) {
-                    if body.is_some() {
-                        results[orig_idx] = body;
-                    }
-                }
-                for (local_idx, scan, follower) in next_followers {
-                    let (orig_idx, retry_count) = retry_meta[local_idx];
-                    followers.push(PendingFollower::new(orig_idx, scan, retry_count, follower));
-                }
-            }
+        if !followers.is_empty() {
+            self.resolve_followers(
+                reader,
+                manifest,
+                cache,
+                cancel,
+                check,
+                &mut bodies,
+                followers,
+            )
+            .await?;
         }
-
-        results
+        bodies
             .into_iter()
             .map(|body| body.ok_or_else(|| Error::new(ErrorKind::Backend)))
             .collect()
     }
 
-    /// Executes all `Scan` and `CatchUp` legs in `group`, validates and
-    /// installs them into `cache`, and completes every owned singleflight
-    /// leader guard before returning `(resolved_slots, followers)`.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "single wave pass binds reader, manifest, optional cache/singleflight, legs, byte cap, requeue policy, and control check"
-    )]
-    async fn run_group_pass<'a, R: LogicalReader>(
+    /// Advances every unfinished [`GroupLeg::Scan`] in lockstep rounds. When
+    /// `requeue_leaders` is `Some`, drops and re-queues legs past `self.cap`
+    /// before each round and releases any dropped singleflight leaders.
+    async fn run_scans<R: LogicalReader>(
         &mut self,
         reader: &mut R,
         manifest: &IndexManifest,
-        cache: Option<&PartitionCache>,
-        sf_cache: Option<&'a PartitionCache>,
-        mut group: Vec<GroupLeg<'a>>,
-        pass_cap: usize,
-        allow_requeue: bool,
+        group: &mut Vec<GroupLeg>,
+        mut requeue_leaders: Option<&mut Vec<Option<FlightLeader<'_>>>>,
         check: &(impl Fn() -> Result<()> + Sync),
-    ) -> Result<(
-        Vec<Option<Arc<CachedBody>>>,
-        Vec<(usize, BodyScan, FlightFollower)>,
-    )> {
+    ) -> Result<()> {
         let dimension = manifest.config().dimension();
-        publish_finished_internal_scans(&mut group, cache)?;
         loop {
             #[cfg(test)]
-            self.record_peak(&group, dimension, |peaks, held| peaks.0 = peaks.0.max(held));
+            self.record_peak(group, dimension, |peaks, held| peaks.0 = peaks.0.max(held));
             if !group.iter().any(GroupLeg::is_unfinished) {
-                break;
+                return Ok(());
             }
-            if allow_requeue {
-                let keep = self
-                    .fitting_prefix(group.iter().map(|leg| Self::leg_projection(leg, dimension)));
+            if let Some(leaders) = requeue_leaders.as_deref_mut() {
+                let keep = self.fitting_prefix(group.iter().map(|leg| leg.projection(dimension)));
+                leaders.truncate(keep);
                 for leg in group.drain(keep..).rev() {
                     self.queue.push_front(leg.into_scan());
                 }
                 if !group.iter().any(GroupLeg::is_unfinished) {
-                    break;
+                    return Ok(());
                 }
             }
             #[cfg(test)]
-            self.record_peak(&group, dimension, |peaks, held| peaks.1 = peaks.1.max(held));
-            self.scan_round(reader, manifest, &mut group, pass_cap, check)
-                .await?;
-            publish_finished_internal_scans(&mut group, cache)?;
+            self.record_peak(group, dimension, |peaks, held| peaks.1 = peaks.1.max(held));
+            self.scan_round(reader, manifest, group, check).await?;
         }
+    }
 
-        // If speculative/1-page Scan legs finished alongside pending internal
-        // CatchUp/Follow legs and actual decoded bytes now exceed `self.cap`,
-        // requeue from the first pending internal leg past `cap` before
-        // running CatchUp or awaiting Follow.
-        if allow_requeue
-            && let Some(first_pending) = group.iter().position(GroupLeg::is_pending_internal)
-        {
-            let keep =
-                self.fitting_prefix(group.iter().map(|leg| Self::leg_projection(leg, dimension)));
-            let drain_from = keep.max(first_pending);
-            if drain_from < group.len() {
-                for leg in group.drain(drain_from..).rev() {
-                    self.queue.push_front(leg.into_scan());
-                }
-            }
-        }
-
-        // Claim singleflight for remaining `CatchUp` legs right before issuing
-        // `catch_up_bodies` so sibling multi-page scans never block catch-up
-        // followers.
-        let mut catch_ups: Vec<CatchUp> = Vec::new();
-        let mut catch_up_leaders: Vec<Option<FlightLeader<'a>>> = Vec::new();
-        let mut catch_up_group_slots: Vec<usize> = Vec::new();
-        let mut resolved_from_catch_up: Vec<(usize, Arc<CachedBody>)> = Vec::new();
-        let mut followers: Vec<(usize, BodyScan, FlightFollower)> = Vec::new();
-
-        for (idx, leg) in group.iter_mut().enumerate() {
-            let GroupLeg::CatchUp {
-                scan,
-                cached,
-                coalesce,
-            } = leg
-            else {
-                continue;
-            };
-            let leader = if *coalesce && let Some(sf) = sf_cache {
-                let allow_lead =
-                    can_lead_internal_catch_up(&scan.header, cached.epoch(), dimension, pass_cap);
-                match sf.claim_internal(scan.key, scan.header, allow_lead) {
-                    InternalFlightClaim::Resolved(body) => {
-                        resolved_from_catch_up.push((idx, body));
-                        continue;
-                    }
-                    InternalFlightClaim::Follower(follower) => {
-                        let follow_scan = BodyScan {
-                            key: scan.key,
-                            header: scan.header,
-                            range: scan.range.clone(),
-                            stale: Some(Arc::clone(cached)),
-                            prefetched_page: None,
-                            entry_bytes: None,
-                        };
-                        followers.push((idx, follow_scan, follower));
-                        continue;
-                    }
-                    InternalFlightClaim::Leader(leader) => Some(leader),
-                    InternalFlightClaim::Private => None,
-                }
-            } else {
-                None
-            };
-            catch_ups.push(CatchUp {
-                tree_id: scan.key.tree_id(),
-                partition: scan.key.partition(),
-                header: scan.header,
-                cached: Arc::clone(cached),
-            });
-            catch_up_leaders.push(leader);
-            catch_up_group_slots.push(idx);
-        }
-
-        let caught_up = if catch_ups.is_empty() {
+    /// Runs `ChildDelta` catch-ups for `group`, finishes every owned `Scan` and
+    /// `CatchUp`, installs validated bodies into `cache`, completes every owned
+    /// [`FlightLeader`], and returns any `Follow` legs to await safely at
+    /// wait-for depth `<= 1`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "group completion binds reader, manifest, optional cache, legs, leader guards, optional output indices, output buffer, and checkpoint"
+    )]
+    async fn finish_and_publish<R: LogicalReader>(
+        &self,
+        reader: &mut R,
+        manifest: &IndexManifest,
+        cache: Option<&PartitionCache>,
+        group: Vec<GroupLeg>,
+        leaders: Vec<Option<FlightLeader<'_>>>,
+        indices: Option<&[usize]>,
+        bodies: &mut [Option<Arc<CachedBody>>],
+        check: &(impl Fn() -> Result<()> + Sync),
+    ) -> Result<Vec<(usize, BodyScan, FlightFollower)>> {
+        let catch_ups: Vec<CatchUp> = group
+            .iter()
+            .filter_map(|leg| match leg {
+                GroupLeg::CatchUp { scan, cached } => Some(CatchUp {
+                    tree_id: scan.key.tree_id(),
+                    partition: scan.key.partition(),
+                    header: scan.header,
+                    cached: Arc::clone(cached),
+                }),
+                GroupLeg::Scan(_) | GroupLeg::Follow { .. } | GroupLeg::Resolved { .. } => None,
+            })
+            .collect();
+        let mut caught_up = if catch_ups.is_empty() {
             Vec::new()
         } else {
-            match catch_up_bodies(reader, manifest, &catch_ups, pass_cap, check).await {
-                Ok(bodies) => bodies,
-                Err((culprit, err)) => {
-                    if let Some(k) = culprit {
-                        fail_leader_if_corrupt(catch_up_leaders[k].take(), &err);
-                    }
-                    return Err(err);
-                }
-            }
-        };
+            catch_up_bodies(reader, manifest, &catch_ups, self.cap, check).await?
+        }
+        .into_iter();
         drop(catch_ups);
 
-        let mut results: Vec<Option<Arc<CachedBody>>> = vec![None; group.len()];
-        let mut installs: Vec<(CacheKey, Arc<CachedBody>)> = if cache.is_some() {
-            Vec::with_capacity(group.len())
-        } else {
-            Vec::new()
-        };
-        let mut leaders_to_complete: Vec<(FlightLeader<'a>, Arc<CachedBody>)> = Vec::new();
-
-        for (idx, body) in resolved_from_catch_up {
-            results[idx] = Some(body);
-        }
-        for ((idx, body), leader) in catch_up_group_slots
-            .into_iter()
-            .zip(caught_up)
-            .zip(catch_up_leaders)
-        {
-            if cache.is_some() {
-                let GroupLeg::CatchUp { scan, .. } = &group[idx] else {
-                    return Err(Error::new(ErrorKind::Backend));
-                };
-                installs.push((scan.key, Arc::clone(&body)));
-            }
-            if let Some(leader) = leader {
-                leaders_to_complete.push((leader, Arc::clone(&body)));
-            }
-            results[idx] = Some(body);
-        }
-
-        for (idx, leg) in group.into_iter().enumerate() {
+        let mut installs = Vec::new();
+        let mut completed_leaders = Vec::new();
+        let mut followers = Vec::new();
+        for (pos, (leg, leader)) in group.into_iter().zip(leaders).enumerate() {
+            let slot = indices.map_or(pos, |map| map[pos]);
             match leg {
-                GroupLeg::Scan { decoder, leader } => match decoder.finish() {
-                    Ok((key, body)) => {
-                        if cache.is_some() {
-                            installs.push((key, Arc::clone(&body)));
-                        }
-                        if let Some(leader) = leader {
-                            leaders_to_complete.push((leader, Arc::clone(&body)));
-                        }
-                        results[idx] = Some(body);
+                GroupLeg::Scan(decoder) => {
+                    let (key, body) = decoder.finish()?;
+                    if cache.is_some() {
+                        installs.push((key, Arc::clone(&body)));
                     }
-                    Err(err) => {
-                        if let Some(cache) = cache
-                            && !installs.is_empty()
-                        {
-                            cache.install_batch(installs);
-                        }
-                        for (done_leader, done_body) in leaders_to_complete {
-                            done_leader.complete(done_body);
-                        }
-                        fail_leader_if_corrupt(leader, &err);
-                        return Err(err);
+                    if let Some(leader) = leader {
+                        completed_leaders.push((leader, Arc::clone(&body)));
                     }
-                },
-                GroupLeg::CatchUp { .. } => {}
-                GroupLeg::Follow { scan, follower } => {
-                    followers.push((idx, scan, follower));
+                    bodies[slot] = Some(body);
+                }
+                GroupLeg::CatchUp { scan, .. } => {
+                    let body = caught_up
+                        .next()
+                        .ok_or_else(|| Error::new(ErrorKind::Backend))?;
+                    if cache.is_some() {
+                        installs.push((scan.key, Arc::clone(&body)));
+                    }
+                    if let Some(leader) = leader {
+                        completed_leaders.push((leader, Arc::clone(&body)));
+                    }
+                    bodies[slot] = Some(body);
                 }
                 GroupLeg::Resolved { body, .. } => {
-                    results[idx] = Some(body);
+                    bodies[slot] = Some(body);
+                }
+                GroupLeg::Follow { scan, follower } => {
+                    followers.push((slot, scan, follower));
                 }
             }
         }
-
-        // Publish into PartitionCache before removing active flights so any new
-        // arrival that misses the flight map observes the cached entry.
         if let Some(cache) = cache
             && !installs.is_empty()
         {
             cache.install_batch(installs);
         }
-        for (leader, body) in leaders_to_complete {
+        for (leader, body) in completed_leaders {
             leader.complete(body);
         }
-        Ok((results, followers))
+        Ok(followers)
+    }
+
+    /// Awaits singleflight followers after all owned leaders are released,
+    /// coalescing at most one takeover pass on dropped leaders before falling
+    /// back directly to the caller's own reader.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "follower retry loop binds reader, manifest, optional cache, cancellation token, checkpoint, output buffer, and pending followers"
+    )]
+    async fn resolve_followers<R: LogicalReader>(
+        &mut self,
+        reader: &mut R,
+        manifest: &IndexManifest,
+        cache: Option<&PartitionCache>,
+        cancel: Option<&CancellationToken>,
+        check: &(impl Fn() -> Result<()> + Sync),
+        bodies: &mut [Option<Arc<CachedBody>>],
+        mut followers: Vec<(usize, BodyScan, FlightFollower)>,
+    ) -> Result<()> {
+        let sf_cache = cache.filter(|c| c.capacity_bytes() > 0);
+        let mut pass = 1_u8;
+        while !followers.is_empty() {
+            let mut retry = Vec::new();
+            let mut any_mismatch = false;
+            for (slot, scan, follower) in followers {
+                check()?;
+                match await_with_cancel(follower.wait(), cancel).await? {
+                    Some(body) if body.matches_internal_header(scan.header) => {
+                        bodies[slot] = Some(body);
+                    }
+                    Some(_) => {
+                        any_mismatch = true;
+                        retry.push((slot, scan));
+                    }
+                    None => retry.push((slot, scan)),
+                }
+                check()?;
+            }
+            if retry.is_empty() {
+                return Ok(());
+            }
+            if any_mismatch {
+                pass = MAX_COALESCED_PASSES;
+            }
+            let use_sf = pass < MAX_COALESCED_PASSES;
+            pass = pass.saturating_add(1);
+
+            let mut indices = Vec::with_capacity(retry.len());
+            let mut group = Vec::with_capacity(retry.len());
+            let mut leaders = Vec::with_capacity(retry.len());
+            for (slot, scan) in retry {
+                let (leg, leader) = plan_leg(
+                    scan,
+                    manifest,
+                    sf_cache.filter(|_| use_sf),
+                    self.limits,
+                    self.cap,
+                    check,
+                )?;
+                indices.push(slot);
+                group.push(leg);
+                leaders.push(leader);
+            }
+            self.run_scans(reader, manifest, &mut group, None, check)
+                .await?;
+            followers = self
+                .finish_and_publish(
+                    reader,
+                    manifest,
+                    cache,
+                    group,
+                    leaders,
+                    Some(&indices),
+                    bodies,
+                    check,
+                )
+                .await?;
+        }
+        Ok(())
     }
 
     /// Issues one `batch_scan_raw_validated` round over the unfinished scans of
-    /// `group`, each paging its [`leg_scan_limits`] share of `pass_cap`.
+    /// `group`, each paging its [`leg_scan_limits`] share of the cap.
     ///
     /// Real async I/O yields naturally on `Poll::Pending`, so a cooperative
     /// yield is inserted only when a round resolves synchronously on ready-only
@@ -1170,58 +883,33 @@ impl BodyWave {
         &self,
         reader: &mut R,
         manifest: &IndexManifest,
-        group: &mut [GroupLeg<'_>],
-        pass_cap: usize,
+        group: &mut [GroupLeg],
         check: &(impl Fn() -> Result<()> + Sync),
     ) -> Result<()> {
-        let active_indices: Vec<usize> = group
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, leg)| match leg {
-                GroupLeg::Scan { decoder, .. } if !decoder.done => Some(idx),
+        let mut active: Vec<&mut BodyDecoder> = group
+            .iter_mut()
+            .filter_map(|leg| match leg {
+                GroupLeg::Scan(decoder) if !decoder.done => Some(decoder),
                 _ => None,
             })
             .collect();
-        if active_indices.is_empty() {
-            return Ok(());
-        }
         check()?;
-        let legs: Vec<_> = active_indices
+        let legs: Vec<_> = active
             .iter()
-            .filter_map(|&idx| match &group[idx] {
-                GroupLeg::Scan { decoder, .. } => Some((&decoder.range, decoder.cursor.as_ref())),
-                _ => None,
-            })
+            .map(|decoder| (&decoder.range, decoder.cursor.as_ref()))
             .collect();
-        let limits = leg_scan_limits(self.limits, pass_cap, legs.len());
+        let limits = leg_scan_limits(self.limits, self.cap, legs.len());
         let (pages, resolved_immediately) =
             await_observing_readiness(reader.batch_scan_raw_validated(&legs, limits)).await;
         drop(legs);
-        let pages = match pages {
-            Ok(pages) => pages,
-            Err(err) => {
-                // Only signal `Failed` when a single active leg is proven corrupt;
-                // transport/snapshot/multi-leg errors drop leaders cleanly as `Abandoned`.
-                if active_indices.len() == 1
-                    && let GroupLeg::Scan { leader, .. } = &mut group[active_indices[0]]
-                {
-                    fail_leader_if_corrupt(leader.take(), &err);
-                }
-                return Err(err);
-            }
-        };
-        if pages.len() != active_indices.len() {
+        let pages = pages?;
+        if pages.len() != active.len() {
             return Err(Error::new(ErrorKind::Backend));
         }
         let mut any_remaining = false;
-        for (idx, (items, next_cursor)) in active_indices.into_iter().zip(pages) {
+        for (decoder, (items, next_cursor)) in active.iter_mut().zip(pages) {
             any_remaining |= next_cursor.is_some();
-            if let GroupLeg::Scan { decoder, leader } = &mut group[idx]
-                && let Err(err) = decoder.push_page(items, next_cursor, manifest)
-            {
-                fail_leader_if_corrupt(leader.take(), &err);
-                return Err(err);
-            }
+            decoder.push_page(items, next_cursor, manifest)?;
         }
         if resolved_immediately && any_remaining {
             tokio::task::yield_now().await;
@@ -1235,19 +923,11 @@ impl BodyWave {
     #[cfg(test)]
     fn record_peak(
         &self,
-        group: &[GroupLeg<'_>],
+        group: &[GroupLeg],
         dimension: usize,
         fold: impl FnOnce(&mut (usize, usize), usize),
     ) {
-        let held = group
-            .iter()
-            .map(|leg| match leg {
-                GroupLeg::Scan { decoder, .. } => decoder.footprint().held,
-                GroupLeg::CatchUp { scan, .. }
-                | GroupLeg::Follow { scan, .. }
-                | GroupLeg::Resolved { scan, .. } => internal_body_bytes(&scan.header, dimension),
-            })
-            .sum();
+        let held = group.iter().map(|leg| leg.held_bytes(dimension)).sum();
         WAVE_PEAKS.with(|cell| {
             let mut peaks = cell.get();
             fold(&mut peaks, held);
@@ -1388,8 +1068,7 @@ struct ReplayedDelta {
 }
 
 /// Advances every stale cached body in `items` to its snapshot Header in one
-/// batched `ChildDelta` wave, returning the advanced bodies in request order
-/// or `(culprit_item_index, error)` when a specific item fails validation.
+/// batched `ChildDelta` wave, returning the advanced bodies in request order.
 ///
 /// Callers own cache installation, which differs between search waves and
 /// maintenance loads.
@@ -1399,16 +1078,12 @@ async fn catch_up_bodies<R: LogicalReader>(
     items: &[CatchUp],
     cap: usize,
     check: &(impl Fn() -> Result<()> + Sync + ?Sized),
-) -> std::result::Result<Vec<Arc<CachedBody>>, (Option<usize>, Error)> {
+) -> Result<Vec<Arc<CachedBody>>> {
     let deltas = fetch_child_deltas_batch(reader, manifest, items, cap, check).await?;
     items
         .iter()
         .zip(deltas)
-        .enumerate()
-        .map(|(idx, (item, delta))| {
-            apply_cached_internal_delta(&item.cached, &delta, item.header)
-                .map_err(|err| (Some(idx), err))
-        })
+        .map(|(item, delta)| apply_cached_internal_delta(&item.cached, &delta, item.header))
         .collect()
 }
 
@@ -1422,7 +1097,7 @@ async fn fetch_child_deltas_batch<R: LogicalReader>(
     items: &[CatchUp],
     cap: usize,
     check: &(impl Fn() -> Result<()> + Sync + ?Sized),
-) -> std::result::Result<Vec<ReplayedDelta>, (Option<usize>, Error)> {
+) -> Result<Vec<ReplayedDelta>> {
     if items.is_empty() {
         return Ok(Vec::new());
     }
@@ -1438,26 +1113,24 @@ async fn fetch_child_deltas_batch<R: LogicalReader>(
     }
 
     let mut legs = Vec::with_capacity(items.len());
-    for (idx, item) in items.iter().enumerate() {
+    for item in items {
         let cached_epoch = item.cached.epoch();
         let snap_epoch = item.header.cache_epoch();
         if cached_epoch >= snap_epoch || snap_epoch - cached_epoch > CHILD_DELTA_WINDOW {
-            return Err((Some(idx), Error::new(ErrorKind::Corruption)));
+            return Err(Error::new(ErrorKind::Corruption));
         }
         let from_epoch = cached_epoch + 1;
         let max_inline_bytes = internal_body_bytes(&item.header, dim)
             .saturating_mul(2)
             .saturating_add(CHILD_DELTA_INLINE_MAX_BYTES.saturating_mul(2));
-        let range = LogicalRange::child_deltas_window(
-            manifest,
-            item.tree_id,
-            item.partition,
-            from_epoch,
-            snap_epoch,
-        )
-        .map_err(|err| (Some(idx), err))?;
         legs.push(DeltaLeg {
-            range,
+            range: LogicalRange::child_deltas_window(
+                manifest,
+                item.tree_id,
+                item.partition,
+                from_epoch,
+                snap_epoch,
+            )?,
             prefix: keys::child_delta_prefix(index, item.tree_id, item.partition),
             cursor: None,
             fold: ChildDeltaFold::new(from_epoch, snap_epoch, dim, max_inline_bytes),
@@ -1467,7 +1140,7 @@ async fn fetch_child_deltas_batch<R: LogicalReader>(
     let mut active: Vec<usize> = (0..legs.len()).collect();
     let mut next_active = Vec::new();
     while !active.is_empty() {
-        check().map_err(|err| (None, err))?;
+        check()?;
         let scan_legs: Vec<_> = active
             .iter()
             .map(|&idx| (&legs[idx].range, legs[idx].cursor.as_ref()))
@@ -1475,24 +1148,17 @@ async fn fetch_child_deltas_batch<R: LogicalReader>(
         let limits = leg_scan_limits(page_limits, cap, active.len());
         let (pages, resolved_immediately) =
             await_observing_readiness(reader.batch_scan_raw_validated(&scan_legs, limits)).await;
-        let pages = pages.map_err(|err| {
-            let culprit = (active.len() == 1).then_some(active[0]);
-            (culprit, err)
-        })?;
+        let pages = pages?;
         if pages.len() != active.len() {
-            return Err((None, Error::new(ErrorKind::Backend)));
+            return Err(Error::new(ErrorKind::Backend));
         }
         next_active.clear();
         for (&idx, (page, next_cursor)) in active.iter().zip(pages) {
             let leg = &mut legs[idx];
             for (raw_key, raw_value) in page {
-                let epoch = keys::parse_raw_child_delta_key(&leg.prefix, &raw_key)
-                    .map_err(|err| (Some(idx), err))?;
-                let delta =
-                    ChildDelta::decode_raw(&raw_value, manifest).map_err(|err| (Some(idx), err))?;
-                leg.fold
-                    .push(epoch, delta)
-                    .map_err(|err| (Some(idx), err))?;
+                let epoch = keys::parse_raw_child_delta_key(&leg.prefix, &raw_key)?;
+                let delta = ChildDelta::decode_raw(&raw_value, manifest)?;
+                leg.fold.push(epoch, delta)?;
             }
             leg.cursor = next_cursor;
             if leg.cursor.is_some() {
@@ -1501,9 +1167,7 @@ async fn fetch_child_deltas_batch<R: LogicalReader>(
         }
         std::mem::swap(&mut active, &mut next_active);
         if resolved_immediately && !active.is_empty() {
-            crate::search::cooperate(check)
-                .await
-                .map_err(|err| (None, err))?;
+            crate::search::cooperate(check).await?;
         }
     }
 
@@ -1513,7 +1177,7 @@ async fn fetch_child_deltas_batch<R: LogicalReader>(
     let mut net_removed = Vec::with_capacity(legs.len());
     let mut flat_keys: Vec<(usize, PartitionKey, LogicalKey)> = Vec::new();
     for (idx, leg) in legs.into_iter().enumerate() {
-        let (added, removed) = leg.fold.finish().map_err(|err| (Some(idx), err))?;
+        let (added, removed) = leg.fold.finish()?;
         for (&child, inline) in &added {
             if inline.is_none() {
                 flat_keys.push((
@@ -1534,32 +1198,30 @@ async fn fetch_child_deltas_batch<R: LogicalReader>(
 
     const FETCH_CHUNK: usize = 256;
     for chunk in flat_keys.chunks(FETCH_CHUNK) {
-        check().map_err(|err| (None, err))?;
+        check()?;
         let keys: Vec<LogicalKey> = chunk.iter().map(|(_, _, k)| k.clone()).collect();
-        let values = reader.batch_get(keys).await.map_err(|err| (None, err))?;
+        let values = reader.batch_get(keys).await?;
         if values.len() != chunk.len() {
-            return Err((None, Error::new(ErrorKind::Backend)));
+            return Err(Error::new(ErrorKind::Backend));
         }
         for ((idx, child, _), value) in chunk.iter().zip(values) {
-            let entry = expect_child_entry(value)
-                .map_err(|err| (Some(*idx), err))?
-                .ok_or_else(|| (Some(*idx), Error::new(ErrorKind::Corruption)))?;
+            let entry =
+                expect_child_entry(value)?.ok_or_else(|| Error::new(ErrorKind::Corruption))?;
             let model = entry.into_model();
             if model.dimension() != dim {
-                return Err((Some(*idx), Error::new(ErrorKind::Corruption)));
+                return Err(Error::new(ErrorKind::Corruption));
             }
             net_added_maps[*idx].insert(*child, Some(model));
         }
     }
 
     let mut replayed = Vec::with_capacity(net_added_maps.len());
-    for (idx, (added_map, net_removed)) in net_added_maps.into_iter().zip(net_removed).enumerate() {
-        let mut builder =
-            AddedChildren::new(added_map.len(), dim).map_err(|err| (Some(idx), err))?;
+    for (added_map, net_removed) in net_added_maps.into_iter().zip(net_removed) {
+        let mut builder = AddedChildren::new(added_map.len(), dim)?;
         for (child, model) in added_map {
-            let model = model.ok_or_else(|| (Some(idx), Error::new(ErrorKind::Corruption)))?;
+            let model = model.ok_or_else(|| Error::new(ErrorKind::Corruption))?;
             if model.dimension() != dim {
-                return Err((Some(idx), Error::new(ErrorKind::Corruption)));
+                return Err(Error::new(ErrorKind::Corruption));
             }
             builder.push(child, model.code().code_ref(), model.dispersion());
         }
@@ -1722,11 +1384,17 @@ pub(crate) async fn load_internal_body<R: LogicalReader>(
     cache: Option<&PartitionCache>,
     limits: ScanLimits,
     cancel: Option<&CancellationToken>,
-    check: &(impl Fn() -> Result<()> + Sync),
 ) -> Result<Arc<InternalBody>> {
+    let check = || {
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            Err(Error::new(ErrorKind::Cancelled))
+        } else {
+            Ok(())
+        }
+    };
     let bodies = [(partition, header)];
     resolve_internal_bodies(
-        reader, manifest, tree_id, &bodies, cache, limits, cancel, check,
+        reader, manifest, tree_id, &bodies, cache, limits, cancel, &check,
     )
     .await?
     .pop()

@@ -7,7 +7,7 @@ use crate::api::{Error, ErrorKind, PartitionKey, Result, TreeId};
 use crate::search::rabitq::LeafCenter;
 use crate::storage::backend::{ScanLimits, WriteTxn};
 use crate::storage::digest::MultisetDigest;
-use crate::storage::keys::{LogicalKey, PARTITION_CHILD_KEY_LEN, TreeKey};
+use crate::storage::keys::{LogicalKey, TreeKey};
 use crate::storage::maintenance_hints;
 use crate::storage::values::{
     CHILD_DELTA_INLINE_MAX_BYTES, ChildDelta, ChildEntry, IndexManifest, LeafCenterValue,
@@ -24,7 +24,7 @@ use super::relocation::{
     RawLeafDrainEntry, read_ready_targets, stage_child_moves, stage_leaf_moves, stage_raw_leaf_move,
 };
 use super::{
-    Fence, corrupt, header_for_update, header_keys, leaf_counter_key, stage_child_delta_expiry,
+    Fence, corrupt, header_for_update, header_keys, leaf_counter_key, stage_child_delta,
     stage_created_header, stage_header,
 };
 
@@ -428,15 +428,13 @@ impl SplitTargets<'_> {
 
 /// Stages one atomic internal membership edit of `parent` whose Header moves
 /// from `before` to `after`: installs the `added` Child Entries, deletes the
-/// `removed` one, writes `after`, keeps `parent`'s `MaintenanceHint` exact,
-/// expires the rolling-window `ChildDelta`, and finally records the matching
-/// `ChildDelta` at `after`'s epoch (inlining added projections up to
-/// `min(CHILD_DELTA_INLINE_MAX_BYTES, max_value_bytes, inline_budget(mutations))`
-/// and falling back to key-only when the remaining transaction byte budget is
-/// tighter).
+/// `removed` one, records the matching `ChildDelta` at `after`'s epoch
+/// (inlining added projections up to `CHILD_DELTA_INLINE_MAX_BYTES`, backend
+/// `max_value_bytes`, and the transaction byte budget), writes `after`, and
+/// keeps `parent`'s `MaintenanceHint` exact.
 #[expect(
     clippy::too_many_arguments,
-    reason = "one parent membership edit: identity, Header transition, edge changes, and remaining inline delta budget"
+    reason = "one parent membership edit: identity, Header transition, and edge changes"
 )]
 fn stage_membership_edit(
     mutations: &mut MutationBuilder<'_>,
@@ -447,7 +445,6 @@ fn stage_membership_edit(
     after: PartitionHeader,
     added: &[(PartitionKey, &PartitionCentroid)],
     removed: Option<PartitionKey>,
-    inline_budget: impl FnOnce(&MutationBuilder<'_>) -> usize,
 ) -> Result<()> {
     let index = manifest.logical_index_id();
     for (child, centroid) in added {
@@ -479,10 +476,7 @@ fn stage_membership_edit(
         before,
         after,
     )?;
-    stage_child_delta_expiry(mutations, index, tree_id, parent, after.cache_epoch())?;
-    let max_inline = CHILD_DELTA_INLINE_MAX_BYTES
-        .min(mutations.hard_limits().max_value_bytes)
-        .min(inline_budget(mutations));
+    let max_inline = CHILD_DELTA_INLINE_MAX_BYTES.min(mutations.hard_limits().max_value_bytes);
     let delta = ChildDelta::from_entries_with_cap(
         added,
         removed.into_iter().collect(),
@@ -490,14 +484,13 @@ fn stage_membership_edit(
         max_inline,
     )
     .map_err(|_| corrupt())?;
-    mutations.put(
-        LogicalKey::ChildDelta {
-            index,
-            tree_id,
-            partition: parent,
-            epoch: after.cache_epoch(),
-        },
-        PersistentValue::ChildDelta(delta),
+    stage_child_delta(
+        mutations,
+        index,
+        tree_id,
+        parent,
+        after.cache_epoch(),
+        delta,
     )?;
     Ok(())
 }
@@ -651,7 +644,7 @@ fn stage_atomic_leaf_split<'manifest, T: WriteTxn>(
     }
 
     // Stage source retirement before the parent membership edit so `ChildDelta`
-    // inlining measures the exact remaining transaction byte budget.
+    // is the last point write staged into `mutations`.
     let clear_range = Some(stage_source_retirement(
         &mut mutations,
         manifest,
@@ -681,13 +674,6 @@ fn stage_atomic_leaf_split<'manifest, T: WriteTxn>(
                 after,
                 &added,
                 Some(source),
-                |m| {
-                    txn.remaining_point_value_bytes(
-                        m,
-                        clear_range.as_ref(),
-                        PARTITION_CHILD_KEY_LEN,
-                    )
-                },
             )?;
             (None, Some((*parent, *before, after)))
         }
@@ -704,6 +690,25 @@ fn stage_atomic_leaf_split<'manifest, T: WriteTxn>(
             (Some((*new_root, tree_key.clone())), None)
         }
     };
+    // If an inline `ChildDelta` pushed the complete split past the transaction
+    // admission budget (including `clear_range` and key framing), downgrade
+    // that delta to key-only in place before falling back to split exposure.
+    if let Some((parent, _, after)) = updated_parent
+        && !txn.can_apply_with_clear(&mutations, clear_range.as_ref())
+    {
+        let mut added_keys = vec![left, right];
+        added_keys.sort_unstable();
+        let key_only = ChildDelta::new(added_keys, vec![source]).map_err(|_| corrupt())?;
+        mutations.put(
+            LogicalKey::ChildDelta {
+                index,
+                tree_id,
+                partition: parent,
+                epoch: after.cache_epoch(),
+            },
+            PersistentValue::ChildDelta(key_only),
+        )?;
+    }
 
     let outcome = SplitStart::CompletedAtomic {
         left,
@@ -774,31 +779,7 @@ async fn apply_expose_split_locked<T: WriteTxn>(
             )?;
         }
     }
-    // Stage the source transition before the parent membership edit so
-    // `ChildDelta` inlining sees the exact remaining transaction byte budget.
-    let updated_source_header = source_header
-        .with_parent_hint_and_transition(
-            Some(parent_key),
-            PartitionTransition::DrainingSplit { left, right },
-        )
-        .map_err(|_| corrupt())?;
-    stage_header(
-        &mut mutations,
-        index,
-        tree_id,
-        source,
-        updated_source_header,
-    )?;
-    maintenance_hints::stage_transition(
-        &mut mutations,
-        manifest.config(),
-        index,
-        tree_id,
-        source,
-        source_header,
-        updated_source_header,
-    )?;
-    let (new_root, updated_parent) = match &split.parent {
+    let (new_root, updated_parent, updated_source_header) = match &split.parent {
         SplitParent::Existing {
             parent,
             header: before,
@@ -820,9 +801,16 @@ async fn apply_expose_split_locked<T: WriteTxn>(
                 after,
                 &added,
                 None,
-                |m| txn.remaining_point_value_bytes(m, None, PARTITION_CHILD_KEY_LEN),
             )?;
-            (None, Some((*parent, *before, after)))
+            // Refresh the advisory hint while rewriting the source anyway, so
+            // the drain and completion resolve the parent in O(1).
+            let updated_source = source_header
+                .with_parent_hint_and_transition(
+                    Some(*parent),
+                    PartitionTransition::DrainingSplit { left, right },
+                )
+                .map_err(|_| corrupt())?;
+            (None, Some((*parent, *before, after)), updated_source)
         }
         SplitParent::NewRoot { new_root, tree_key } => {
             let source_centroid = split.source_centroid.ok_or_else(Error::invalid_argument)?;
@@ -838,10 +826,36 @@ async fn apply_expose_split_locked<T: WriteTxn>(
                 new_level,
                 &children,
             )?;
-            (Some((*new_root, root_header, tree_key.clone())), None)
+            let updated_source = source_header
+                .with_parent_hint_and_transition(
+                    Some(*new_root),
+                    PartitionTransition::DrainingSplit { left, right },
+                )
+                .map_err(|_| corrupt())?;
+            (
+                Some((*new_root, root_header, tree_key.clone())),
+                None,
+                updated_source,
+            )
         }
     };
 
+    stage_header(
+        &mut mutations,
+        index,
+        tree_id,
+        source,
+        updated_source_header,
+    )?;
+    maintenance_hints::stage_transition(
+        &mut mutations,
+        manifest.config(),
+        index,
+        tree_id,
+        source,
+        source_header,
+        updated_source_header,
+    )?;
     txn.apply_final(mutations).await?;
     Ok(ExposeOutcome::Exposed {
         left,
@@ -1415,7 +1429,6 @@ fn stage_remove_incoming_edge(
         after,
         &[],
         Some(source),
-        |_| 0,
     )?;
     Ok((parent, before, after))
 }
@@ -1730,83 +1743,86 @@ mod tests {
         let assign_left = [true, true, true, false, false];
 
         {
-            let mut raw = RecordingWriteTxn::default();
-            let put_kv =
-                |raw: &mut RecordingWriteTxn, key: &LogicalKey, value: &PersistentValue| {
-                    raw.insert(
-                        Bytes::from(keys::encode_key(key).unwrap()),
-                        Bytes::from(codec.encode(value).unwrap()),
-                    );
-                };
-            let parent_digest = (child_entry_digest(pk(2), source_edge.model())
-                + child_entry_digest(pk(3), peer_edge.model()))
-            .to_be_bytes();
-            let parent_before = PartitionHeader::new_internal(
-                2,
-                2,
-                4,
-                None,
-                PartitionTransition::Ready,
-                parent_digest,
-            )
-            .unwrap();
-            for (key, value) in
-                crate::storage::topology::header_entries(id(1), tree_id, pk(1), parent_before)
-            {
-                put_kv(&mut raw, &key, &value);
-            }
-            put_kv(
-                &mut raw,
-                &LogicalKey::ChildEntry {
-                    index: id(1),
-                    tree_id,
-                    partition: pk(1),
-                    child: pk(2),
-                },
-                &PersistentValue::ChildEntry(source_edge.clone()),
-            );
-            put_kv(
-                &mut raw,
-                &LogicalKey::ChildEntry {
-                    index: id(1),
-                    tree_id,
-                    partition: pk(1),
-                    child: pk(3),
-                },
-                &PersistentValue::ChildEntry(peer_edge.clone()),
-            );
-            for (key, value) in crate::storage::topology::header_entries(
-                id(1),
-                tree_id,
-                pk(2),
-                PartitionHeader::new(1, 5, 7, Some(pk(1)), PartitionTransition::Ready).unwrap(),
-            ) {
-                put_kv(&mut raw, &key, &value);
-            }
-            seed_origin_centers(&mut raw, &manifest, tree_id, &[pk(2)]);
-            put_kv(
-                &mut raw,
-                &LogicalKey::MaintenanceHint {
-                    index: id(1),
-                    tree_id,
-                    partition: pk(2),
-                },
-                &PersistentValue::MaintenanceHint,
-            );
-            for (rec_id, raw_entry) in &entries {
-                raw.insert(
-                    Bytes::from(keys::leaf_entry_key(id(1), tree_id, pk(2), rec_id).unwrap()),
-                    raw_entry.clone(),
+            let build_raw = || {
+                let mut raw = RecordingWriteTxn::default();
+                let put_kv =
+                    |raw: &mut RecordingWriteTxn, key: &LogicalKey, value: &PersistentValue| {
+                        raw.insert(
+                            Bytes::from(keys::encode_key(key).unwrap()),
+                            Bytes::from(codec.encode(value).unwrap()),
+                        );
+                    };
+                let parent_digest = (child_entry_digest(pk(2), source_edge.model())
+                    + child_entry_digest(pk(3), peer_edge.model()))
+                .to_be_bytes();
+                let parent_before = PartitionHeader::new_internal(
+                    2,
+                    2,
+                    4,
+                    None,
+                    PartitionTransition::Ready,
+                    parent_digest,
+                )
+                .unwrap();
+                for (key, value) in
+                    crate::storage::topology::header_entries(id(1), tree_id, pk(1), parent_before)
+                {
+                    put_kv(&mut raw, &key, &value);
+                }
+                put_kv(
+                    &mut raw,
+                    &LogicalKey::ChildEntry {
+                        index: id(1),
+                        tree_id,
+                        partition: pk(1),
+                        child: pk(2),
+                    },
+                    &PersistentValue::ChildEntry(source_edge.clone()),
                 );
                 put_kv(
                     &mut raw,
-                    &LogicalKey::Location {
+                    &LogicalKey::ChildEntry {
                         index: id(1),
-                        id: rec_id.clone(),
+                        tree_id,
+                        partition: pk(1),
+                        child: pk(3),
                     },
-                    &PersistentValue::RecordLocation(RecordLocation::new(tree_id, pk(2))),
+                    &PersistentValue::ChildEntry(peer_edge.clone()),
                 );
-            }
+                for (key, value) in crate::storage::topology::header_entries(
+                    id(1),
+                    tree_id,
+                    pk(2),
+                    PartitionHeader::new(1, 5, 7, Some(pk(1)), PartitionTransition::Ready).unwrap(),
+                ) {
+                    put_kv(&mut raw, &key, &value);
+                }
+                seed_origin_centers(&mut raw, &manifest, tree_id, &[pk(2)]);
+                put_kv(
+                    &mut raw,
+                    &LogicalKey::MaintenanceHint {
+                        index: id(1),
+                        tree_id,
+                        partition: pk(2),
+                    },
+                    &PersistentValue::MaintenanceHint,
+                );
+                for (rec_id, raw_entry) in &entries {
+                    raw.insert(
+                        Bytes::from(keys::leaf_entry_key(id(1), tree_id, pk(2), rec_id).unwrap()),
+                        raw_entry.clone(),
+                    );
+                    put_kv(
+                        &mut raw,
+                        &LogicalKey::Location {
+                            index: id(1),
+                            id: rec_id.clone(),
+                        },
+                        &PersistentValue::RecordLocation(RecordLocation::new(tree_id, pk(2))),
+                    );
+                }
+                raw
+            };
 
             let routings = vec![0.5_f32; entries.len() * 2];
             let plan = AtomicLeafSplitPlan {
@@ -1815,7 +1831,7 @@ mod tests {
                 assign_left: &assign_left,
                 routings: &routings,
             };
-            let mut txn = WriteLogicalTxn::for_index(raw, &manifest, limits, budget);
+            let mut txn = WriteLogicalTxn::for_index(build_raw(), &manifest, limits, budget);
             let outcome = split_or_expose(
                 &mut txn,
                 tree_id,
@@ -1911,66 +1927,8 @@ mod tests {
                     max_mutation_bytes: exact_with_inline - (inline_len - key_only_len),
                     mutation_key_overhead_bytes: 0,
                 };
-                let mut raw2 = RecordingWriteTxn::default();
-                for (key, value) in
-                    crate::storage::topology::header_entries(id(1), tree_id, pk(1), parent_before)
-                {
-                    put_kv(&mut raw2, &key, &value);
-                }
-                put_kv(
-                    &mut raw2,
-                    &LogicalKey::ChildEntry {
-                        index: id(1),
-                        tree_id,
-                        partition: pk(1),
-                        child: pk(2),
-                    },
-                    &PersistentValue::ChildEntry(source_edge.clone()),
-                );
-                put_kv(
-                    &mut raw2,
-                    &LogicalKey::ChildEntry {
-                        index: id(1),
-                        tree_id,
-                        partition: pk(1),
-                        child: pk(3),
-                    },
-                    &PersistentValue::ChildEntry(peer_edge.clone()),
-                );
-                for (key, value) in crate::storage::topology::header_entries(
-                    id(1),
-                    tree_id,
-                    pk(2),
-                    PartitionHeader::new(1, 5, 7, Some(pk(1)), PartitionTransition::Ready).unwrap(),
-                ) {
-                    put_kv(&mut raw2, &key, &value);
-                }
-                seed_origin_centers(&mut raw2, &manifest, tree_id, &[pk(2)]);
-                put_kv(
-                    &mut raw2,
-                    &LogicalKey::MaintenanceHint {
-                        index: id(1),
-                        tree_id,
-                        partition: pk(2),
-                    },
-                    &PersistentValue::MaintenanceHint,
-                );
-                for (rec_id, raw_entry) in &entries {
-                    raw2.insert(
-                        Bytes::from(keys::leaf_entry_key(id(1), tree_id, pk(2), rec_id).unwrap()),
-                        raw_entry.clone(),
-                    );
-                    put_kv(
-                        &mut raw2,
-                        &LogicalKey::Location {
-                            index: id(1),
-                            id: rec_id.clone(),
-                        },
-                        &PersistentValue::RecordLocation(RecordLocation::new(tree_id, pk(2))),
-                    );
-                }
                 let mut tight_txn =
-                    WriteLogicalTxn::for_index(raw2, &manifest, limits, tight_budget);
+                    WriteLogicalTxn::for_index(build_raw(), &manifest, limits, tight_budget);
                 let tight_outcome = split_or_expose(
                     &mut tight_txn,
                     tree_id,
