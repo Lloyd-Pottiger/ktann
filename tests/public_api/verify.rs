@@ -3591,3 +3591,317 @@ async fn tree_transition_preserves_closing_hash_and_bare_index_prefix_does_not_d
 
     runtime.shutdown().await.expect("shutdown");
 }
+
+/// Verifies a 3-level high-dimension (`D = 260 > 256`) index across both Bulk
+/// Build and online maintenance:
+/// - Level-2 `ChildEntry` rows encode as `U4` (`1 + 8 + ceil(260/2) + 8 = 147 B`),
+/// - Level-3+ `ChildEntry` rows encode as `I8` (`1 + 8 + 260 + 8 = 277 B`),
+/// - `LeafCenter` rows stay `I8` (`1 + 8 + 260 = 269 B`),
+/// - Search and `Index::verify` pass cleanly, and injecting an `I8` `ChildEntry`
+///   into a level-2 partition (even with matching `child_digest`) fails closed
+///   in both `Index::verify` (`InvalidEncoding`) and `Index::search` (`Corruption`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn high_dimension_three_level_tree_enforces_u4_at_level2_and_i8_at_level3() {
+    use ktann::api::{BulkBuildOptions, BulkWorkerOptions, LogicalIndexId, TreeId};
+    use ktann::storage::values::{PartitionCentroid, StoredHeader, child_entry_digest};
+
+    const DIM: usize = 260;
+    const EXPECTED_U4_CHILD_LEN: usize = 1 + 8 + DIM.div_ceil(2) + 8;
+    const EXPECTED_I8_CHILD_LEN: usize = 1 + 8 + DIM + 8;
+    const EXPECTED_LEAF_CENTER_LEN: usize = 1 + 8 + DIM;
+
+    let make_vec = |seed: usize| -> Vec<f32> {
+        (0..DIM)
+            .map(|d| {
+                let x = ((seed * 37 + d * 17 + 11) % 101) as f32 - 50.0;
+                x / 50.0
+            })
+            .collect()
+    };
+
+    let cfg = IndexConfig::new(DIM, Metric::Cosine)
+        .unwrap()
+        .with_leaf_partition_entries(2, 4)
+        .and_then(|c| c.with_internal_partition_entries(1, 2))
+        .unwrap();
+
+    // 1. Bulk Build produces a 3-level tree with U4 at level 2 and I8 at level 3+.
+    let records: Arc<Vec<Record>> = Arc::new(
+        (0..24_usize)
+            .map(|i| Record::new(rid(i as u32), make_vec(i), vec![]).unwrap())
+            .collect(),
+    );
+    let backend = MemoryBackend::new();
+    let runtime = Runtime::new(backend.clone(), RuntimeConfig::default()).unwrap();
+    let job = runtime
+        .start_bulk_build("bulk_hi_dim", cfg.clone(), records.len() as u64, [1; 32])
+        .await
+        .expect("start bulk build");
+    let stream_records = Arc::clone(&records);
+    let handle = job
+        .complete(
+            move || {
+                let recs = Arc::clone(&stream_records);
+                Box::new((0..recs.len()).map(move |i| Ok(recs[i].clone())))
+            },
+            BulkBuildOptions::new().with_sample_items(8).unwrap(),
+            BulkWorkerOptions::new(),
+        )
+        .await
+        .expect("bulk build 3-level D=260");
+    let bulk_report = handle
+        .verify(VerifyOptions::default())
+        .await
+        .expect("verify bulk");
+    assert!(
+        bulk_report.complete && bulk_report.issues.is_empty(),
+        "bulk issues: {:?}",
+        bulk_report.issues
+    );
+
+    // Check raw ChildEntry & LeafCenter wire lengths by partition level.
+    let inspect_wire_formats = |backend: &MemoryBackend, index_id: LogicalIndexId| {
+        let backend = backend.clone();
+        async move {
+            let parts = audit::list_partitions(&backend, index_id)
+                .await
+                .expect("list partitions");
+            let mut levels = std::collections::BTreeMap::new();
+            for (_, pk, h) in &parts {
+                levels.insert(*pk, h.level());
+            }
+            let max_level = levels.values().copied().max().unwrap_or(0);
+            assert!(max_level >= 3, "expected >= 3 levels, got {max_level}");
+
+            let mut txn = backend.begin_read().await.expect("read");
+            let page = txn
+                .scan(
+                    &keys::index_range(index_id),
+                    ScanLimits {
+                        item_limit: 10_000,
+                        byte_limit: 16 << 20,
+                    },
+                )
+                .await
+                .expect("scan");
+            assert!(page.next_start().is_none(), "fixture fits in one scan page");
+            let mut seen_l2 = 0_usize;
+            let mut seen_l3 = 0_usize;
+            let mut seen_centers = 0_usize;
+            let mut first_l2_edge = None;
+            for item in page.items() {
+                match keys::decode_key(&[], item.key()).expect("decode key") {
+                    LogicalKey::ChildEntry {
+                        partition, child, ..
+                    } => {
+                        let lvl = levels[&partition];
+                        if lvl == 2 {
+                            assert_eq!(
+                                item.value().len(),
+                                EXPECTED_U4_CHILD_LEN,
+                                "level-2 ChildEntry must be U4"
+                            );
+                            seen_l2 += 1;
+                            if first_l2_edge.is_none() {
+                                first_l2_edge = Some((partition, child));
+                            }
+                        } else {
+                            assert_eq!(
+                                item.value().len(),
+                                EXPECTED_I8_CHILD_LEN,
+                                "level-{lvl} ChildEntry must be I8"
+                            );
+                            seen_l3 += 1;
+                        }
+                    }
+                    LogicalKey::LeafCenter { .. } => {
+                        assert_eq!(
+                            item.value().len(),
+                            EXPECTED_LEAF_CENTER_LEN,
+                            "LeafCenter must stay I8"
+                        );
+                        seen_centers += 1;
+                    }
+                    _ => {}
+                }
+            }
+            assert!(seen_l2 > 0 && seen_l3 > 0 && seen_centers > 0);
+            first_l2_edge.expect("at least one level-2 edge")
+        }
+    };
+
+    let _ = inspect_wire_formats(&backend, handle.logical_index_id()).await;
+    // Both cold and warm search find the exact nearest record.
+    for _ in 0..2 {
+        let res = handle
+            .search(SearchRequest::new(make_vec(7), 5).unwrap())
+            .await
+            .expect("search bulk");
+        assert_eq!(res.hits[0].id().as_ref(), rid(7).as_ref());
+    }
+    runtime.shutdown().await.expect("shutdown bulk runtime");
+
+    // 2. Online inserts + splits + deletes + merges produce a clean 3-level tree,
+    //    and corrupting a level-2 ChildEntry to I8 (even with updated digest) fails closed.
+    let backend = MemoryBackend::new();
+    let runtime = Runtime::new(backend.clone(), RuntimeConfig::default()).unwrap();
+    let index = runtime
+        .create_index("online_hi_dim", cfg)
+        .await
+        .expect("create online index");
+    for rec in records.iter().cloned() {
+        index.insert(rec).await.expect("online insert");
+    }
+    // Wait for background splits to settle into a 3-level tree.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let parts = audit::list_partitions(&backend, index.logical_index_id())
+            .await
+            .expect("list");
+        let max_level = parts.iter().map(|(_, _, h)| h.level()).max().unwrap_or(0);
+        let all_ready = parts.iter().all(|(_, _, h)| {
+            h.state() == PartitionState::Ready
+                && h.entry_count() <= if h.level() == 1 { 4 } else { 2 }
+        });
+        if max_level >= 3 && all_ready {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for 3-level online tree settlement"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // Exercise deletes + merges too.
+    for i in 0..4_u32 {
+        index.delete(rid(i)).await.expect("delete");
+    }
+    let clean = index
+        .verify(VerifyOptions::default())
+        .await
+        .expect("verify online");
+    assert!(
+        clean.complete && clean.issues.is_empty(),
+        "online issues: {:?}",
+        clean.issues
+    );
+    let (l2_parent, l2_child) = inspect_wire_formats(&backend, index.logical_index_id()).await;
+
+    // Warm search succeeds on the clean tree.
+    let hit = index
+        .search(SearchRequest::new(make_vec(12), 5).unwrap())
+        .await
+        .expect("online search");
+    assert_eq!(hit.hits[0].id().as_ref(), rid(12).as_ref());
+
+    // Rewrite one level-2 ChildEntry to valid I8 AND update the parent's child_digest
+    // so only level-format validation detects the corruption.
+    let index_id = index.logical_index_id();
+    let tid = TreeId::new(1).unwrap();
+    let manifest = crate::support::read_manifest(&backend, index_id).await;
+    let codec = ValueCodec::for_index(&manifest);
+    let bad_i8 = PartitionCentroid::new(&make_vec(0)).unwrap();
+    let bad_entry = ChildEntry::from_centroid(bad_i8.clone());
+    let edge_key = LogicalKey::ChildEntry {
+        index: index_id,
+        tree_id: tid,
+        partition: l2_parent,
+        child: l2_child,
+    };
+    let header_key = LogicalKey::Header {
+        index: index_id,
+        tree_id: tid,
+        partition: l2_parent,
+    };
+    let raw_edge_key = keys::child_entry_key(index_id, tid, l2_parent, l2_child);
+    let raw_header_key = keys::header_key(index_id, tid, l2_parent);
+    let (old_raw, header_raw) = {
+        let mut r = backend.begin_read().await.expect("read");
+        let e = r
+            .get(Bytes::from(raw_edge_key.clone()))
+            .await
+            .unwrap()
+            .expect("existing edge");
+        let h = r
+            .get(Bytes::from(raw_header_key.clone()))
+            .await
+            .unwrap()
+            .expect("parent header");
+        (e, h)
+    };
+    let PersistentValue::ChildEntry(old_entry) = codec.decode(&edge_key, old_raw).unwrap() else {
+        panic!("expected ChildEntry");
+    };
+    let PersistentValue::PartitionHeader(StoredHeader::Internal(header)) =
+        codec.decode(&header_key, header_raw).unwrap()
+    else {
+        panic!("expected internal header");
+    };
+    let mut digest_val = u128::from_be_bytes(header.child_digest());
+    let old_d = u128::from_be_bytes(child_entry_digest(l2_child, old_entry.model()).to_be_bytes());
+    let new_d = u128::from_be_bytes(child_entry_digest(l2_child, &bad_i8).to_be_bytes());
+    digest_val = digest_val.wrapping_sub(old_d).wrapping_add(new_d);
+    let updated_header = PartitionHeader::new_internal(
+        header.level(),
+        header.entry_count(),
+        header.cache_epoch() + 1,
+        header.parent_hint(),
+        PartitionTransition::Ready,
+        digest_val.to_be_bytes(),
+    )
+    .unwrap();
+    raw_put(
+        &backend,
+        raw_edge_key,
+        Bytes::from(
+            codec
+                .encode(&PersistentValue::ChildEntry(bad_entry))
+                .unwrap(),
+        ),
+    )
+    .await;
+    raw_put(
+        &backend,
+        raw_header_key,
+        Bytes::from(
+            codec
+                .encode(&PersistentValue::PartitionHeader(StoredHeader::Internal(
+                    updated_header,
+                )))
+                .unwrap(),
+        ),
+    )
+    .await;
+
+    let corrupt_verify = index
+        .verify(VerifyOptions::default())
+        .await
+        .expect("verify corrupt");
+    assert!(
+        corrupt_verify.issues.iter().any(|issue| {
+            issue.kind == VerifyIssueKind::InvalidEncoding && issue.partition_key == Some(l2_parent)
+        }),
+        "expected InvalidEncoding on level-2 I8 ChildEntry, got {:?}",
+        corrupt_verify.issues
+    );
+
+    // Search with cold cache (fresh runtime) must fail closed with Corruption.
+    runtime.shutdown().await.expect("shutdown");
+    let cold_runtime = Runtime::new(
+        backend,
+        RuntimeConfig::default()
+            .with_partition_cache_bytes(0)
+            .unwrap(),
+    )
+    .unwrap();
+    let cold_index = cold_runtime
+        .open_index("online_hi_dim")
+        .await
+        .expect("reopen");
+    let err = cold_index
+        .search(SearchRequest::new(make_vec(12), 5).unwrap())
+        .await
+        .expect_err("search must fail closed on wrong-format level-2 ChildEntry");
+    assert_eq!(err.kind(), ErrorKind::Corruption);
+    cold_runtime.shutdown().await.expect("shutdown cold");
+}

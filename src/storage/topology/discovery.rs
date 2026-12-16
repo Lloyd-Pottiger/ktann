@@ -11,6 +11,7 @@
 use bytes::Bytes;
 
 use crate::api::{Error, ErrorKind, LogicalIndexId, PartitionKey, Result, TreeId};
+use crate::search::rabitq::CentroidFormat;
 use crate::storage::backend::{ScanLimits, WriteTxn};
 use crate::storage::keys::LogicalKey;
 use crate::storage::values::{
@@ -52,18 +53,19 @@ const MERGE_PEER_SCAN_LIMITS: ScanLimits = ScanLimits {
 
 /// Parses a child Partition Key from one raw `ChildEntry` key/value pair under
 /// `prefix` without decoding or allocating centroid floats, enforcing exact
-/// `ChildEntry` payload byte length fail-closed.
+/// `ChildEntry` payload byte length for `parent_level` fail-closed.
 pub(super) fn parse_raw_child_key(
     prefix: &[u8],
     dimension: usize,
+    parent_level: u32,
     raw_key: &[u8],
     raw_value: &[u8],
 ) -> Result<PartitionKey> {
     let suffix = raw_key.strip_prefix(prefix).ok_or_else(corrupt)?;
     let bytes: [u8; 8] = suffix.try_into().map_err(|_| corrupt())?;
     let child = PartitionKey::new(u64::from_be_bytes(bytes)).map_err(|_| corrupt())?;
-    // O(1) framing and exact payload byte length check.
-    let _ = ChildEntry::encoded_centroid_slice(raw_value, dimension)?;
+    // O(1) framing and exact level-specific payload byte length check.
+    let _ = ChildEntry::encoded_centroid_slice_for_level(raw_value, dimension, parent_level)?;
     Ok(child)
 }
 
@@ -107,7 +109,10 @@ async fn probe_parents<R: LogicalReader>(
         let header = expect_stored_header(header)?
             .ok_or_else(corrupt)?
             .with_counter(None)?;
-        if header.level() != parent_level {
+        if header.level() != parent_level
+            || edge.model().format()
+                != CentroidFormat::for_child_level(edge.model().dimension(), parent_level)
+        {
             return Err(corrupt());
         }
         return Ok(Some((parent, header, edge)));
@@ -176,8 +181,10 @@ pub(crate) async fn read_split_target_centroids<R: LogicalReader>(
     };
     let mut left_entry = expect_child_entry(left_raw)?;
     let mut right_entry = expect_child_entry(right_raw)?;
+    let parent_level = source_header.level().checked_add(1).ok_or_else(corrupt)?;
+    let expected_format =
+        CentroidFormat::for_child_level(manifest.config().dimension(), parent_level);
     if left_entry.is_none() || right_entry.is_none() {
-        let parent_level = source_header.level().checked_add(1).ok_or_else(corrupt)?;
         let parent_bodies = level_bodies(reader, manifest, tree_id, parent_level).await?;
         for (target, entry) in [(left, &mut left_entry), (right, &mut right_entry)] {
             if entry.is_none() {
@@ -194,8 +201,11 @@ pub(crate) async fn read_split_target_centroids<R: LogicalReader>(
             }
         }
     }
-    let left_centroid = left_entry.ok_or_else(corrupt)?.model().clone();
-    let right_centroid = right_entry.ok_or_else(corrupt)?.model().clone();
+    let left_centroid = left_entry.ok_or_else(corrupt)?.into_model();
+    let right_centroid = right_entry.ok_or_else(corrupt)?.into_model();
+    if left_centroid.format() != expected_format || right_centroid.format() != expected_format {
+        return Err(corrupt());
+    }
     Ok([left_centroid, right_centroid])
 }
 
@@ -423,8 +433,9 @@ async fn find_first_ready_peer_in_body<R: LogicalReader>(
             return Err(Error::new(ErrorKind::Backend));
         };
         siblings.clear();
+        let parent_level = level.checked_add(1).ok_or_else(corrupt)?;
         for (raw_key, raw_value) in items {
-            let child = parse_raw_child_key(prefix, dimension, &raw_key, &raw_value)?;
+            let child = parse_raw_child_key(prefix, dimension, parent_level, &raw_key, &raw_value)?;
             if child != source {
                 siblings.push((child, raw_value));
             }
@@ -456,6 +467,7 @@ async fn scan_child_keys_raw<R: LogicalReader>(
     reader: &mut R,
     manifest: &IndexManifest,
     tree_id: TreeId,
+    parent_level: u32,
     bodies: &[PartitionKey],
     out: &mut Vec<PartitionKey>,
 ) -> Result<()> {
@@ -477,7 +489,11 @@ async fn scan_child_keys_raw<R: LogicalReader>(
                 let prefix = range.prefix();
                 for (raw_key, raw_value) in items {
                     out.push(parse_raw_child_key(
-                        prefix, dimension, &raw_key, &raw_value,
+                        prefix,
+                        dimension,
+                        parent_level,
+                        &raw_key,
+                        &raw_value,
                     )?);
                 }
                 *cursor = next_cursor;
@@ -542,7 +558,7 @@ async fn level_bodies<R: LogicalReader>(
                     }
                 }
             }
-            scan_child_keys_raw(reader, manifest, tree_id, chunk, &mut next).await?;
+            scan_child_keys_raw(reader, manifest, tree_id, current_level, chunk, &mut next).await?;
         }
         if next.is_empty() {
             // A level above one that cannot be reached contradicts the
@@ -621,6 +637,11 @@ pub(crate) async fn find_first_ready_peer<R: LogicalReader>(
             };
             let entry =
                 expect_child_entry(Some(codec.decode(&key, raw_value)?))?.ok_or_else(corrupt)?;
+            if entry.model().format()
+                != CentroidFormat::for_child_level(manifest.config().dimension(), parent_level)
+            {
+                return Err(corrupt());
+            }
             return Ok(Some(LevelCandidate {
                 partition: child,
                 entry,

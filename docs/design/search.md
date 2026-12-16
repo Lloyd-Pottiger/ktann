@@ -18,17 +18,35 @@ dimension. Routing preprocessing validates the vector, normalizes cosine in
 then applies the persisted ChaCha8 dyadic FWHT rotation
 ([Storage](storage.md#62-deterministic-persistent-algorithms)).
 
-Internal centroids persist as absolute `i8` centroid codes `ĉ = t * c`
-(the [§2.1](#21-leaf-encoding-center) codec, `8 + D` bytes) of the trained
-`f32` centroid. A routing vector `x` is quantized the same way once
-(`x̂ = s * a`), and routing ranks Child Entries by the squared Euclidean
-distance `max(0, ||x||^2 - 2 <x̂, ĉ> + ||ĉ||^2)` for L2 and the negated dot
-product `-<x̂, ĉ>` for inner product and cosine, where
-`<x̂, ĉ> = s * t * sum(a_i c_i)` is an exact integer dot (AVX-512 VNNI, AVX2,
-ARM64 NEON `sdot`, or portable kernel) and `||ĉ||^2 = t^2 * sum(c_i^2)` is exact.
+Internal routing centroids (`ChildEntry`) persist as level- and
+dimension-adaptive quantized codes `ĉ = t * g` of the trained `f32` centroid:
+
+- **`i8`** (`D <= 256` at all levels, and upper internal levels `level >= 3` at
+  all dimensions): the [§2.1](#21-leaf-encoding-center) codec (`8 + D` bytes,
+  signed codes `c_i ∈ -127..=127`).
+- **`u4`** (`level == 2 && D > 256`): `8 + ceil(D / 2)` bytes — little-endian
+  `scale: f32` (finite, non-negative, `+0.0` canonical) and
+  `code_norm_squared: u32`, followed by `D` unsigned 4-bit nibbles
+  `u_i ∈ 0..=15` mapping to 16 symmetric odd levels
+  `g_i = 2 u_i - 15 ∈ {-15, -13, ..., -1, +1, ..., +15}`. Quantization searches
+  a deterministic 17-step RMS+`max_abs` clipping grid in `f64` to minimize
+  reconstruction MSE with exact least-squares `scale = max(0, sum(v_i * g_i) / sum(g_i^2))`
+  and packs nibbles in SIMD-native block-128 / 64 / 32 / sequential-pair order
+  (low nibbles first half, high nibbles second half within each block; zero
+  upper padding nibble when `D` is odd). The all-zero vector encodes as all
+  zeros (`scale = +0.0`, `code_norm_squared = 0`, zero payload bytes).
+
+A routing vector `x` is quantized once to `i8` (`x̂ = s * a`), and routing ranks
+Child Entries by the squared Euclidean distance
+`max(0, ||x||^2 - 2 <x̂, ĉ> + ||ĉ||^2)` for L2 and the negated dot product
+`-<x̂, ĉ>` for inner product and cosine, where
+`<x̂, ĉ> = s * t * sum(a_i g_i)` is an exact integer dot (`AVX-512 VNNI`,
+`AVX2`, `ARM64 NEON`, or portable kernel; for `u4`,
+`sum(a_i (2 u_i - 15)) = 2 * sum(a_i u_i) - 15 * sum(a_i)`, returning `0` when
+`code_norm_squared == 0`) and `||ĉ||^2 = t^2 * code_norm_squared` is exact.
 Results are bit-identical across ISAs. Search routing quantizes the preprocessed
-query once per search and scores internal partitions in 64-child tiled `i8`
-batches; foreground write routing, split drain placement, and merge target
+query once per search and scores internal partitions in 64-child tiled `i8` or
+`u4` batches; foreground write routing, split drain placement, and merge target
 selection quantize each routing vector and use the clustering metric below.
 Training (Bulk Build clustering and split training) runs on `f32` centroids with
 the bit-deterministic fixed eight-chain non-FMA `f32` kernel and `f64` fallback of
@@ -95,9 +113,11 @@ as all zeros. The center is `ĉ_i = f64(scale) * c_i`, so
 `||ĉ||^2 = scale^2 * code_norm_squared` is exact.
 
 A center only needs to lie near its leaf's vectors: estimates stay valid for
-any center, and a distant one only widens bounds. Bulk Build and splits use the
-quantized (trained) leaf centroid, which is byte-identical to the leaf's Child
-Entry code, and a new root leaf uses the first vector routed into its tree. Every relocation (split or merge) keeps a Leaf Entry's
+any center, and a distant one only widens bounds. Bulk Build and splits always
+quantize each leaf's `LeafCenter` directly in `i8` from its trained `f32` leaf
+centroid so center-relative RaBitQ residuals never inflate (even when the
+leaf's level-2 `ChildEntry` uses `u4` at `D > 256`), and a new root leaf uses
+the first vector routed into its tree. Every relocation (split or merge) keeps a Leaf Entry's
 field bytes and re-encodes its code against the target's center from the
 planning snapshot's routing vector ([Maintenance](maintenance.md)).
 
@@ -237,7 +257,7 @@ End-to-end search critical path (`src/runtime/search.rs` -> `src/search/plan.rs`
 4. **Bounded Frontier Traversal**: Traverse eligible trees as one forest in
    deterministic order under the global `visited_partitions` budget
    (`DEFAULT_VISITED_PARTITIONS = 4_096`), scoring every visited internal
-   partition directly via 64-child tiled `i8` SIMD over its `InternalBody`.
+   partition directly via 64-child tiled `i8`/`u4` SIMD over its `InternalBody`.
    Every enumerated root is visited first (roots carry no routing distance and
    are mandatory); afterwards each level keeps **one pending bucket shared by
    all trees**, ordered by `(distance, Tree Key ordinal, Partition Key)`, and
@@ -542,7 +562,7 @@ operation pays an extra round trip; both are evicted on index drop:
 | `PartitionKind` | `level` label | Cached payload | Epoch validation / scope |
 | --- | --- | --- | --- |
 | `Leaf` | `"leaf"` | Columnar SoA `LeafBody` (packed IDs, decoded `LeafCenter`, sign codes and factor columns in 16-entry FastScan blocks, columnar `LeafColumns`), read in one range from the `LeafCenter` key through every Leaf Entry | Validated against the snapshot `LeafCounter` `cache_epoch`; body counts verified before install |
-| `Internal` | `"internal"` | Shared `Arc<InternalBody>` (child keys, quantized `i8` centroids, optional dispersions) | Validated against snapshot `(Header::cache_epoch, Header::child_digest)`; supports O(delta) `ChildDelta` catch-up from the stale body a lookup returns and sharing with write routing and maintenance ([ADR 0023](../adr/0023-committed-internal-routing-cache.md)) |
+| `Internal` | `"internal"` | Shared `Arc<InternalBody>` (child keys, quantized `i8`/`u4` centroids, optional dispersions) | Validated against snapshot `(Header::cache_epoch, Header::child_digest)` and level-specific centroid format; supports O(delta) `ChildDelta` catch-up from the stale body a lookup returns and sharing with write routing and maintenance ([ADR 0023](../adr/0023-committed-internal-routing-cache.md)) |
 | `Record` | `"record"` | Validated `CachedRecord` (`Arc<[f32]>` canonical vector of `dim` floats plus exact Cosine `f64` norm; no payload/fields) | Keyed by `(index_id, tree_id, pk, record_id)` (`<= 16 B` IDs stored inline without a heap allocation) + the leaf's `LeafCounter` `cache_epoch` |
 
 Entries are immutable and never pinned. Eviction strictly prioritizes
@@ -612,7 +632,8 @@ Exceeding it returns `LimitExceeded`.
 
 ## 9. Validation
 
-- Property and golden tests cover `i8` leaf centers, sign-code canonicality,
+- Property and golden tests cover `i8` leaf centers, `i8`/`u4` routing
+  centroids and cross-level format enforcement, sign-code canonicality,
   unscreenable markers, FastScan bit-sum and block-bound kernel parity, bound coverage across metrics
   and extreme magnitudes, malformed inputs, ADR 0031
   routing bit-determinism, and exact `f64` rerank distances.

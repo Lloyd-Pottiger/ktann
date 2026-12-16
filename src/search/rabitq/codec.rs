@@ -1,18 +1,88 @@
-//! Canonical absolute contiguous `i8` RaBitQ encoding of routing centroids
-//! and leaf encoding centers.
+//! Canonical absolute `i8` and 4-bit (`u4`) centroid codes for routing
+//! centroids (`ChildEntry`) and leaf encoding centers (`LeafCenter`).
 //!
-//! Layout:
-//! - bytes `0..4`: `scale` (`f32` little-endian, finite, non-negative, `+0.0` canonical)
-//! - bytes `4..8`: `code_norm_squared` (`u32` little-endian, exact `sum(c_i^2)`)
-//! - bytes `8..8 + dimension`: contiguous two's-complement `i8` codes in `[-127, 127]`
-//!
-//! Raw code byte `0x80` (`i8::MIN = -128`) is rejected fail-closed on decode,
-//! preserving symmetric signed magnitudes `0..=127` and overflow-free `i32`
-//! dot accumulation up to [`MAX_DIMENSION`].
+//! Two wire formats exist, selected deterministically by `(dimension, parent_level)`:
+//! - **`I8`** (`LeafCenter`, `D <= 256` Child Entries, and `level >= 3` Child
+//!   Entries): `8 + D` bytes — little-endian `scale: f32` (finite, non-negative,
+//!   `+0.0` canonical), `code_norm_squared: u32`, followed by `D` signed `i8`
+//!   codes in `[-127, 127]` (`-128` / `0x80` rejected fail-closed).
+//! - **`U4`** (`level == 2` Child Entries when `D > 256`): `8 + ceil(D / 2)`
+//!   bytes — little-endian `scale: f32`, `code_norm_squared: u32`, followed by
+//!   `D` unsigned 4-bit nibbles `u_i ∈ 0..=15` mapping to 16 symmetric odd
+//!   levels `g_i = 2 u_i - 15 ∈ {-15, -13, ..., -1, +1, ..., +15}`, packed in
+//!   SIMD-native block-128 / 64 / 32 / sequential-pair layout with zero upper
+//!   padding nibble when `D` is odd. The all-zero vector stores
+//!   `scale = 0.0`, `code_norm_squared = 0`, and all-zero packed bytes.
 
 use crate::api::{Error, ErrorKind, MAX_DIMENSION, Result};
 
-/// Numeric header of one `i8` code.
+use super::sign::TWO_BIT_MAX_DIMENSION;
+
+/// Minimum vector dimension whose level-2 `ChildEntry` routing centroids use
+/// compact 4-bit (`U4`) quantization (`D > 256`, matching `LeafEntry`'s 1-bit
+/// vs 2-bit dimension boundary).
+pub(crate) const FOUR_BIT_CENTROID_MIN_DIMENSION: usize = TWO_BIT_MAX_DIMENSION + 1;
+
+/// Persistent encoding format of one routing centroid code.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum CentroidFormat {
+    /// Absolute signed `i8` codes (`[-127, 127]`, `8 + D` bytes).
+    I8,
+    /// Optimal-clipped 16-level symmetric odd 4-bit codes (`g_i = 2 u_i - 15`,
+    /// `8 + ceil(D / 2)` bytes).
+    U4,
+}
+
+impl CentroidFormat {
+    /// Selects the canonical `ChildEntry` centroid format for `dimension`
+    /// under a parent internal partition at `parent_level`.
+    ///
+    /// Level-2 internal partitions (`parent_level == 2`, whose children are
+    /// leaves) hold ~99.97% of internal routing entries at 10B scale and use
+    /// compact 4-bit codes when `dimension > 256`; upper internal levels
+    /// (`parent_level >= 3`) and low dimensions (`dimension <= 256`) retain
+    /// `I8` to eliminate multi-level error compounding and low-D variance.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn for_child_level(dimension: usize, parent_level: u32) -> Self {
+        if parent_level == 2 && dimension >= FOUR_BIT_CENTROID_MIN_DIMENSION {
+            Self::U4
+        } else {
+            Self::I8
+        }
+    }
+
+    /// Returns whether this format is legal for any `ChildEntry` at `dimension`.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn is_valid_for_dimension(self, dimension: usize) -> bool {
+        match self {
+            Self::I8 => true,
+            Self::U4 => dimension >= FOUR_BIT_CENTROID_MIN_DIMENSION,
+        }
+    }
+
+    /// Returns the packed code payload byte length (excluding the 8-byte header).
+    #[inline]
+    pub(crate) const fn code_bytes(self, dimension: usize) -> usize {
+        match self {
+            Self::I8 => dimension,
+            Self::U4 => dimension.div_ceil(2),
+        }
+    }
+
+    /// Returns the full canonical wire byte length (`8 + code_bytes`) for `dimension`.
+    pub(crate) fn encoded_len(self, dimension: usize) -> Result<usize> {
+        if !(1..=MAX_DIMENSION).contains(&dimension) {
+            return Err(Error::invalid_argument());
+        }
+        HEADER_BYTES
+            .checked_add(self.code_bytes(dimension))
+            .ok_or_else(Error::invalid_argument)
+    }
+}
+
+/// Numeric header of one centroid code (`I8` or `U4`).
 #[derive(Clone, Copy, Debug)]
 pub(super) struct CodeHeader {
     pub(super) scale: f32,
@@ -20,18 +90,36 @@ pub(super) struct CodeHeader {
 }
 
 const HEADER_BYTES: usize = 8;
-const MAX_MAGNITUDE: u8 = 127;
-const FORBIDDEN_CODE_BYTE: u8 = i8::MIN as u8;
+const MAX_I8_MAGNITUDE: u8 = 127;
+const FORBIDDEN_I8_BYTE: u8 = i8::MIN as u8;
 
-// Exact integer squared norm fits in both i32 and u32 up to MAX_DIMENSION = 16,384:
-// 127^2 * 16,384 = 264,257,536 < i32::MAX.
+/// Squared odd-level values `(2 * u - 15)^2` indexed by `u ∈ 0..=15`.
+const U4_ODD_SQUARED: [u32; 16] = [
+    225, 169, 121, 81, 49, 25, 9, 1, 1, 9, 25, 49, 81, 121, 169, 225,
+];
+
+/// Number of deterministic RMS clipping multipliers evaluated during `U4`
+/// quantization (spanning `[1.80, 3.60]` in steps of `0.12`, plus unclipped
+/// `max_abs / 7.5`).
+const U4_CLIP_GRID_STEPS: usize = 16;
+const U4_CLIP_ALPHA_START: f64 = 1.80;
+const U4_CLIP_ALPHA_STEP: f64 = 0.12;
+
+// Exact integer squared norms fit in both i32 and u32 up to MAX_DIMENSION = 16,384:
+// - I8: 127^2 * 16,384 = 264,257,536 < i32::MAX.
+// - U4: 15^2 * 16,384 = 3,686,400 < i32::MAX, and 2 * 15 * 127 * 16,384 < i32::MAX.
 const _: () = assert!(127_u64 * 127 * MAX_DIMENSION as u64 <= i32::MAX as u64);
+const _: () = assert!(15_u64 * 15 * MAX_DIMENSION as u64 <= i32::MAX as u64);
+const _: () = assert!(2_u64 * 15 * 127 * MAX_DIMENSION as u64 <= i32::MAX as u64);
+// For every D >= FOUR_BIT_CENTROID_MIN_DIMENSION, I8 and U4 encoded lengths are
+// strictly distinct (`D > ceil(D / 2)`), so ChildEntry payloads are unambiguous.
+const _: () =
+    assert!(FOUR_BIT_CENTROID_MIN_DIMENSION > FOUR_BIT_CENTROID_MIN_DIMENSION.div_ceil(2));
 
-/// Quantizes a finite vector into canonical contiguous `i8` RaBitQ codes with
-/// least-squares scale and exact integer squared norm. The result satisfies
-/// every [`validate`] rule by construction.
-pub(super) fn quantize(vector: &[f32]) -> Result<(CodeHeader, Box<[i8]>)> {
-    encoded_len(vector.len())?;
+/// Quantizes a finite vector into canonical contiguous `i8` codes with
+/// least-squares scale and exact integer squared norm.
+pub(super) fn quantize_i8(vector: &[f32]) -> Result<(CodeHeader, Box<[i8]>)> {
+    CentroidFormat::I8.encoded_len(vector.len())?;
 
     let mut max_abs = 0.0_f32;
     for &component in vector {
@@ -53,13 +141,13 @@ pub(super) fn quantize(vector: &[f32]) -> Result<(CodeHeader, Box<[i8]>)> {
         return Ok((zero, codes.into_boxed_slice()));
     }
 
-    let step = f64::from(max_abs) / f64::from(MAX_MAGNITUDE);
+    let step = f64::from(max_abs) / f64::from(MAX_I8_MAGNITUDE);
     let mut code_norm_squared = 0_u32;
     let mut numerator = 0.0_f64;
     for &component in vector {
         let magnitude = (f64::from(component.abs()) / step)
             .round()
-            .clamp(0.0, f64::from(MAX_MAGNITUDE)) as u8;
+            .clamp(0.0, f64::from(MAX_I8_MAGNITUDE)) as u8;
         let code = if component.is_sign_negative() {
             -(magnitude as i8)
         } else {
@@ -90,18 +178,14 @@ pub(super) fn quantize(vector: &[f32]) -> Result<(CodeHeader, Box<[i8]>)> {
     ))
 }
 
-/// Validates a persistent contiguous `i8` RaBitQ payload and appends its
-/// signed `i8` codes directly into `codes_out`.
-///
-/// Validation completes via [`validate`] before `codes_out` is extended, so a
-/// corrupt payload leaves `codes_out` untouched without zero-filling or
-/// rollback truncation.
-pub(super) fn decode_into(
+/// Validates a persistent contiguous `i8` payload and appends its signed `i8`
+/// codes directly into `codes_out`, leaving `codes_out` untouched on error.
+pub(super) fn decode_i8_into(
     encoded: &[u8],
     dimension: usize,
     codes_out: &mut Vec<i8>,
 ) -> Result<CodeHeader> {
-    let header = validate(encoded, dimension)?;
+    let header = validate_i8(encoded, dimension)?;
     let codes = &encoded[HEADER_BYTES..];
     codes_out
         .try_reserve(codes.len())
@@ -110,10 +194,11 @@ pub(super) fn decode_into(
     Ok(header)
 }
 
-/// Validates the complete contiguous `i8` RaBitQ encoding using flat
-/// SIMD-friendly scans and returns its decoded [`CodeHeader`].
-pub(super) fn validate(encoded: &[u8], dimension: usize) -> Result<CodeHeader> {
-    let expected_len = encoded_len(dimension).map_err(|_| corrupt())?;
+/// Validates a persistent contiguous `i8` payload and returns its header.
+pub(super) fn validate_i8(encoded: &[u8], dimension: usize) -> Result<CodeHeader> {
+    let expected_len = CentroidFormat::I8
+        .encoded_len(dimension)
+        .map_err(|_| corrupt())?;
     if encoded.len() != expected_len {
         return Err(corrupt());
     }
@@ -133,7 +218,7 @@ pub(super) fn validate(encoded: &[u8], dimension: usize) -> Result<CodeHeader> {
     // Reject -128 (0x80) via flat `memchr`-lowered scan, then verify the exact
     // squared norm with a flat signed `i32` sum (auto-vectorizes to NEON `sdot.4s`
     // and avoids outer-loop vectorization into strided scalar gathers).
-    if codes.contains(&FORBIDDEN_CODE_BYTE) {
+    if codes.contains(&FORBIDDEN_I8_BYTE) {
         return Err(corrupt());
     }
     let actual_norm: i32 = codes
@@ -147,6 +232,314 @@ pub(super) fn validate(encoded: &[u8], dimension: usize) -> Result<CodeHeader> {
         return Err(corrupt());
     }
 
+    Ok(header)
+}
+
+/// Quantizes a finite vector into optimal-clipped 16-level symmetric odd 4-bit
+/// codes (`g_i = 2 u_i - 15`, `u_i ∈ 0..=15`) packed in canonical SIMD-native
+/// block-128 / 64 / 32 / sequential-pair layout.
+///
+/// Deterministic across x86 and ARM: evaluates 17 fixed `f64` candidate
+/// clipping steps (16 RMS multipliers in `[1.80, 3.60]` plus unclipped
+/// `max_abs / 7.5`) in strict coordinate order, picks the step maximizing
+/// `<v, g>^2 / ||g||^2`, and fits the least-squares scale `max(0, <v, g> / ||g||^2)`.
+pub(super) fn quantize_u4(vector: &[f32]) -> Result<(CodeHeader, Box<[u8]>)> {
+    let dim = vector.len();
+    CentroidFormat::U4.encoded_len(dim)?;
+    let row_bytes = CentroidFormat::U4.code_bytes(dim);
+
+    let mut max_abs = 0.0_f32;
+    let mut sum_sq = 0.0_f64;
+    for &component in vector {
+        if !component.is_finite() {
+            return Err(Error::invalid_argument());
+        }
+        max_abs = max_abs.max(component.abs());
+        let x = f64::from(component);
+        sum_sq += x * x;
+    }
+
+    let mut packed = Vec::new();
+    packed
+        .try_reserve_exact(row_bytes)
+        .map_err(|error| Error::with_source(ErrorKind::LimitExceeded, error))?;
+    let zero = CodeHeader {
+        scale: 0.0,
+        code_norm_squared: 0,
+    };
+    if max_abs == 0.0 {
+        packed.resize(row_bytes, 0);
+        return Ok((zero, packed.into_boxed_slice()));
+    }
+
+    let rms = (sum_sq / (dim as f64)).sqrt();
+    let mut best_step = 0.0_f64;
+    let mut best_obj_sq = -1.0_f64;
+
+    for idx in 0..=U4_CLIP_GRID_STEPS {
+        let step = if idx < U4_CLIP_GRID_STEPS {
+            rms * (U4_CLIP_ALPHA_START + U4_CLIP_ALPHA_STEP * (idx as f64)) / 7.5
+        } else {
+            f64::from(max_abs) / 7.5
+        };
+        if !(step > 0.0 && step.is_finite()) {
+            continue;
+        }
+        let mut dot = 0.0_f64;
+        let mut norm_sq = 0_u32;
+        for &component in vector {
+            let u = ((f64::from(component) / step) + 8.0)
+                .floor()
+                .clamp(0.0, 15.0) as usize;
+            let g = 2 * (u as i32) - 15;
+            dot += f64::from(component) * f64::from(g);
+            norm_sq += U4_ODD_SQUARED[u];
+        }
+        if dot > 0.0 && norm_sq > 0 {
+            let obj_sq = (dot * dot) / f64::from(norm_sq);
+            if obj_sq > best_obj_sq {
+                best_obj_sq = obj_sq;
+                best_step = step;
+            }
+        }
+    }
+
+    if best_step <= 0.0 || !best_step.is_finite() {
+        packed.resize(row_bytes, 0);
+        return Ok((zero, packed.into_boxed_slice()));
+    }
+
+    let mut nibbles = Vec::new();
+    nibbles
+        .try_reserve_exact(dim)
+        .map_err(|error| Error::with_source(ErrorKind::LimitExceeded, error))?;
+    let mut numerator = 0.0_f64;
+    let mut code_norm_squared = 0_u32;
+    for &component in vector {
+        let u = ((f64::from(component) / best_step) + 8.0)
+            .floor()
+            .clamp(0.0, 15.0) as u8;
+        let g = 2 * i32::from(u) - 15;
+        nibbles.push(u);
+        numerator += f64::from(component) * f64::from(g);
+        code_norm_squared += U4_ODD_SQUARED[usize::from(u)];
+    }
+
+    let exact_scale = (numerator / f64::from(code_norm_squared)).max(0.0);
+    let raw_scale = exact_scale as f32;
+    if !raw_scale.is_finite() || raw_scale.is_sign_negative() {
+        return Err(Error::invalid_argument());
+    }
+    if raw_scale == 0.0 {
+        packed.resize(row_bytes, 0);
+        return Ok((zero, packed.into_boxed_slice()));
+    }
+
+    pack_u4(&nibbles, &mut packed);
+    debug_assert_eq!(packed.len(), row_bytes);
+    Ok((
+        CodeHeader {
+            scale: raw_scale,
+            code_norm_squared,
+        },
+        packed.into_boxed_slice(),
+    ))
+}
+
+/// Packs `u_i ∈ 0..=15` into canonical SIMD-native block-128 / 64 / 32 /
+/// sequential-pair bytes (`dim.div_ceil(2)` bytes total, zero upper padding
+/// nibble on odd `dim`).
+pub(super) fn pack_u4(nibbles: &[u8], out: &mut Vec<u8>) {
+    let dim = nibbles.len();
+    let mut d = 0_usize;
+    while d + 128 <= dim {
+        for j in 0..64 {
+            out.push((nibbles[d + j] & 0x0f) | ((nibbles[d + 64 + j] & 0x0f) << 4));
+        }
+        d += 128;
+    }
+    if d + 64 <= dim {
+        for j in 0..32 {
+            out.push((nibbles[d + j] & 0x0f) | ((nibbles[d + 32 + j] & 0x0f) << 4));
+        }
+        d += 64;
+    }
+    if d + 32 <= dim {
+        for j in 0..16 {
+            out.push((nibbles[d + j] & 0x0f) | ((nibbles[d + 16 + j] & 0x0f) << 4));
+        }
+        d += 32;
+    }
+    while d + 2 <= dim {
+        out.push((nibbles[d] & 0x0f) | ((nibbles[d + 1] & 0x0f) << 4));
+        d += 2;
+    }
+    if d < dim {
+        out.push(nibbles[d] & 0x0f);
+    }
+}
+
+/// Unpacks one nibble `u_i ∈ 0..=15` at logical coordinate `i < dimension` from
+/// canonical block-128 / 64 / 32 / sequential-pair packed bytes.
+#[cfg(test)]
+#[inline]
+pub(super) fn unpack_u4_nibble(packed: &[u8], dimension: usize, i: usize) -> u8 {
+    debug_assert!(i < dimension);
+    let full_128 = (dimension / 128) * 128;
+    if i < full_128 {
+        let block = i / 128;
+        let rem = i % 128;
+        let byte = packed[block * 64 + (rem & 63)];
+        return if rem < 64 { byte & 0x0f } else { byte >> 4 };
+    }
+    let mut d = full_128;
+    let mut b = (full_128 / 128) * 64;
+    if d + 64 <= dimension {
+        if i < d + 64 {
+            let rem = i - d;
+            let byte = packed[b + (rem & 31)];
+            return if rem < 32 { byte & 0x0f } else { byte >> 4 };
+        }
+        d += 64;
+        b += 32;
+    }
+    if d + 32 <= dimension {
+        if i < d + 32 {
+            let rem = i - d;
+            let byte = packed[b + (rem & 15)];
+            return if rem < 16 { byte & 0x0f } else { byte >> 4 };
+        }
+        d += 32;
+        b += 16;
+    }
+    let rem = i - d;
+    let byte = packed[b + (rem / 2)];
+    if rem & 1 == 0 { byte & 0x0f } else { byte >> 4 }
+}
+
+/// Appends the `dimension` dequantized `f32` components of a canonical `U4`
+/// centroid code to `out` in logical coordinate order `0..dimension`.
+pub(super) fn dequantize_u4_into(
+    scale: f32,
+    code_norm_squared: u32,
+    packed: &[u8],
+    dimension: usize,
+    out: &mut Vec<f32>,
+) {
+    let base = out.len();
+    out.resize(base + dimension, 0.0_f32);
+    if code_norm_squared == 0 {
+        return;
+    }
+    let dst = &mut out[base..base + dimension];
+    let scale = f64::from(scale);
+    let mut lut = [0.0_f32; 16];
+    for (u, slot) in lut.iter_mut().enumerate() {
+        *slot = (scale * f64::from(2 * (u as i32) - 15)) as f32;
+    }
+
+    let mut d = 0_usize;
+    let mut b = 0_usize;
+    while d + 128 <= dimension {
+        for j in 0..64 {
+            let byte = packed[b + j];
+            dst[d + j] = lut[usize::from(byte & 0x0f)];
+            dst[d + 64 + j] = lut[usize::from(byte >> 4)];
+        }
+        d += 128;
+        b += 64;
+    }
+    if d + 64 <= dimension {
+        for j in 0..32 {
+            let byte = packed[b + j];
+            dst[d + j] = lut[usize::from(byte & 0x0f)];
+            dst[d + 32 + j] = lut[usize::from(byte >> 4)];
+        }
+        d += 64;
+        b += 32;
+    }
+    if d + 32 <= dimension {
+        for j in 0..16 {
+            let byte = packed[b + j];
+            dst[d + j] = lut[usize::from(byte & 0x0f)];
+            dst[d + 16 + j] = lut[usize::from(byte >> 4)];
+        }
+        d += 32;
+        b += 16;
+    }
+    while d + 2 <= dimension {
+        let byte = packed[b];
+        dst[d] = lut[usize::from(byte & 0x0f)];
+        dst[d + 1] = lut[usize::from(byte >> 4)];
+        d += 2;
+        b += 1;
+    }
+    if d < dimension {
+        dst[d] = lut[usize::from(packed[b] & 0x0f)];
+    }
+}
+
+/// Validates a persistent `U4` centroid payload and appends its canonical
+/// packed nibble bytes directly into `packed_out`, leaving `packed_out`
+/// untouched on error.
+pub(super) fn decode_u4_into(
+    encoded: &[u8],
+    dimension: usize,
+    packed_out: &mut Vec<u8>,
+) -> Result<CodeHeader> {
+    let header = validate_u4(encoded, dimension)?;
+    let packed = &encoded[HEADER_BYTES..];
+    packed_out
+        .try_reserve(packed.len())
+        .map_err(|error| Error::with_source(ErrorKind::LimitExceeded, error))?;
+    packed_out.extend_from_slice(packed);
+    Ok(header)
+}
+
+/// Validates a persistent canonical `U4` centroid payload and returns its header.
+pub(super) fn validate_u4(encoded: &[u8], dimension: usize) -> Result<CodeHeader> {
+    let expected_len = CentroidFormat::U4
+        .encoded_len(dimension)
+        .map_err(|_| corrupt())?;
+    if encoded.len() != expected_len {
+        return Err(corrupt());
+    }
+
+    let header = CodeHeader {
+        scale: f32::from_bits(read_u32_le(encoded, 0)),
+        code_norm_squared: read_u32_le(encoded, 4),
+    };
+    if !canonical_nonnegative(header.scale) {
+        return Err(corrupt());
+    }
+
+    let packed = &encoded[HEADER_BYTES..];
+    if header.code_norm_squared == 0 {
+        if header.scale.to_bits() != 0 || packed.iter().any(|&b| b != 0) {
+            return Err(corrupt());
+        }
+        return Ok(header);
+    }
+    if header.scale.to_bits() == 0 {
+        return Err(corrupt());
+    }
+
+    let full_bytes = dimension / 2;
+    let mut actual_norm = 0_u32;
+    for &byte in &packed[..full_bytes] {
+        actual_norm += U4_ODD_SQUARED[usize::from(byte & 0x0f)];
+        actual_norm += U4_ODD_SQUARED[usize::from(byte >> 4)];
+    }
+    if dimension & 1 == 1 {
+        let last = packed[full_bytes];
+        if last >> 4 != 0 {
+            return Err(corrupt());
+        }
+        actual_norm += U4_ODD_SQUARED[usize::from(last & 0x0f)];
+    }
+    if actual_norm != header.code_norm_squared {
+        return Err(corrupt());
+    }
     Ok(header)
 }
 
@@ -164,12 +557,7 @@ fn read_u32_le(bytes: &[u8], offset: usize) -> u32 {
 }
 
 pub(super) fn encoded_len(dimension: usize) -> Result<usize> {
-    if !(1..=MAX_DIMENSION).contains(&dimension) {
-        return Err(Error::invalid_argument());
-    }
-    HEADER_BYTES
-        .checked_add(dimension)
-        .ok_or_else(Error::invalid_argument)
+    CentroidFormat::I8.encoded_len(dimension)
 }
 
 const fn corrupt() -> Error {

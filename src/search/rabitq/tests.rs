@@ -4,8 +4,8 @@ use crate::api::{ErrorKind, MAX_DIMENSION, Metric};
 
 use super::dot::DotKernel;
 use super::{
-    BLOCK, BlockBounds, CentroidCode, LeafCenter, RaBitQQuery, SignBlocks, SignFactors,
-    ValidatedRaBitQ, sign,
+    BLOCK, BlockBounds, CentroidCode, CentroidFormat, FOUR_BIT_CENTROID_MIN_DIMENSION, LeafCenter,
+    RaBitQQuery, SignBlocks, SignFactors, ValidatedRaBitQ, sign,
 };
 
 // ---------------------------------------------------------------------------
@@ -42,6 +42,118 @@ fn malformed_centers_fail_closed() {
     assert_corruption(LeafCenter::decode(&forbidden, 3));
     assert_kind(
         LeafCenter::quantize(&[f32::NAN]),
+        ErrorKind::InvalidArgument,
+    );
+}
+
+#[test]
+fn u4_centroid_codec_boundary_roundtrip_canonical_zero_and_corruption() {
+    assert_eq!(FOUR_BIT_CENTROID_MIN_DIMENSION, 257);
+    assert_eq!(CentroidFormat::for_child_level(256, 2), CentroidFormat::I8);
+    assert_eq!(CentroidFormat::for_child_level(257, 2), CentroidFormat::U4);
+    assert_eq!(CentroidFormat::for_child_level(768, 2), CentroidFormat::U4);
+    assert_eq!(CentroidFormat::for_child_level(768, 3), CentroidFormat::I8);
+    assert_eq!(CentroidFormat::for_child_level(768, 4), CentroidFormat::I8);
+    assert!(!CentroidFormat::U4.is_valid_for_dimension(256));
+    assert!(CentroidFormat::U4.is_valid_for_dimension(257));
+
+    // All-zero U4 centroid encodes canonically as all-zero bytes and decodes to exact zeros.
+    let zero_u4 = CentroidCode::quantize_u4(&vec![0.0_f32; 257]).expect("zero u4");
+    let mut zero_wire = Vec::new();
+    zero_u4
+        .code_ref()
+        .for_each_wire_chunk(|chunk| zero_wire.extend_from_slice(chunk));
+    assert_eq!(zero_wire.len(), 8 + 129);
+    assert!(zero_wire.iter().all(|&b| b == 0));
+    let decoded_zero =
+        CentroidCode::decode_format(&zero_wire, 257, CentroidFormat::U4).expect("decode zero u4");
+    assert_eq!(decoded_zero, zero_u4);
+    assert!(decoded_zero.dequantize().iter().all(|&v| v == 0.0));
+
+    // Odd and block-aligned dimensions roundtrip deterministically and fail closed on corruption.
+    for dim in [257_usize, 301, 384, 768, 1_536] {
+        let vec: Vec<f32> = (0..dim)
+            .map(|i| (((i * 37 + 13) % 97) as f32 - 48.0) / 48.0)
+            .collect();
+        let code = CentroidCode::quantize_for_parent_level(&vec, 2).expect("quantize u4");
+        assert_eq!(code.format(), CentroidFormat::U4);
+        let mut raw = Vec::new();
+        code.code_ref()
+            .for_each_wire_chunk(|chunk| raw.extend_from_slice(chunk));
+        assert_eq!(raw.len(), 8 + dim.div_ceil(2));
+        let decoded =
+            CentroidCode::decode_format(&raw, dim, CentroidFormat::U4).expect("decode u4");
+        assert_eq!(decoded, code);
+
+        // Truncated or trailing byte fails closed.
+        assert_corruption(CentroidCode::decode_format(
+            &raw[..raw.len() - 1],
+            dim,
+            CentroidFormat::U4,
+        ));
+        let mut trailing = raw.clone();
+        trailing.push(0);
+        assert_corruption(CentroidCode::decode_format(
+            &trailing,
+            dim,
+            CentroidFormat::U4,
+        ));
+
+        // Wrong code_norm_squared fails closed.
+        let mut wrong_norm = raw.clone();
+        wrong_norm[4..8].copy_from_slice(&0_u32.to_le_bytes());
+        assert_corruption(CentroidCode::decode_format(
+            &wrong_norm,
+            dim,
+            CentroidFormat::U4,
+        ));
+
+        // Zero scale with nonzero norm fails closed.
+        let mut zero_scale = raw.clone();
+        zero_scale[0..4].copy_from_slice(&0.0_f32.to_le_bytes());
+        assert_corruption(CentroidCode::decode_format(
+            &zero_scale,
+            dim,
+            CentroidFormat::U4,
+        ));
+
+        // Negative or non-finite scale fails closed.
+        for bad_scale in [-1.0_f32, -0.0_f32, f32::NAN, f32::INFINITY] {
+            let mut bad = raw.clone();
+            bad[0..4].copy_from_slice(&bad_scale.to_bits().to_le_bytes());
+            assert_corruption(CentroidCode::decode_format(&bad, dim, CentroidFormat::U4));
+        }
+
+        // For odd dimensions, any nonzero upper padding nibble in the last byte fails closed.
+        if dim % 2 == 1 {
+            let mut bad_pad = raw.clone();
+            *bad_pad.last_mut().unwrap() |= 0x10;
+            assert_corruption(CentroidCode::decode_format(
+                &bad_pad,
+                dim,
+                CentroidFormat::U4,
+            ));
+        }
+    }
+
+    // All-zero norm with nonzero payload byte or `-0.0` scale fails closed.
+    let mut noncanonical_zero = zero_wire.clone();
+    noncanonical_zero[8] = 0x01;
+    assert_corruption(CentroidCode::decode_format(
+        &noncanonical_zero,
+        257,
+        CentroidFormat::U4,
+    ));
+    let mut neg_zero_scale = zero_wire;
+    neg_zero_scale[0..4].copy_from_slice(&(-0.0_f32).to_bits().to_le_bytes());
+    assert_corruption(CentroidCode::decode_format(
+        &neg_zero_scale,
+        257,
+        CentroidFormat::U4,
+    ));
+
+    assert_kind(
+        CentroidCode::quantize_u4(&[f32::NAN; 257]),
         ErrorKind::InvalidArgument,
     );
 }
@@ -217,13 +329,15 @@ fn encoding_rejects_non_finite_inputs_and_dimension_mismatch() {
 #[test]
 fn debug_output_redacts_codes_centers_and_queries() {
     let center = LeafCenter::quantize(&[1.0, -2.0]).unwrap();
+    let centroid = CentroidCode::quantize_i8(&[1.0, -2.0]).unwrap();
     let code = ValidatedRaBitQ::encode(&[3.0, -4.0], &center).unwrap();
     let query = RaBitQQuery::new(&[3.0, -4.0], Metric::L2).unwrap();
     assert_eq!(
         format!("{code:?}"),
         "ValidatedRaBitQ { dimension: 2, bytes: \"[REDACTED]\" }"
     );
-    assert_eq!(format!("{center:?}"), "CentroidCode([REDACTED])");
+    assert_eq!(format!("{center:?}"), "LeafCenter([REDACTED])");
+    assert_eq!(format!("{centroid:?}"), "CentroidCode([REDACTED])");
     assert_eq!(format!("{query:?}"), "RaBitQQuery([REDACTED])");
 }
 
@@ -538,8 +652,8 @@ fn seeded_leaf(
     (vectors, LeafCenter::quantize(&mean).expect("finite mean"))
 }
 
-/// Canonical persistent bytes of a centroid code.
-fn wire(code: &CentroidCode) -> Vec<u8> {
+/// Canonical persistent bytes of a leaf encoding center.
+fn wire(code: &LeafCenter) -> Vec<u8> {
     let mut bytes = Vec::new();
     code.code_ref()
         .for_each_wire_chunk(|chunk| bytes.extend_from_slice(chunk));
@@ -581,7 +695,7 @@ fn rows_bounds(
     for (entry, row) in rows.iter().enumerate() {
         assert_eq!(&blocks.row(entry), row);
     }
-    let probe = query.probe(center.code_ref());
+    let probe = query.probe(center.i8_ref());
     let mut out = BlockBounds::default();
     let mut bounds = Vec::new();
     for block in 0..blocks.block_count() {
@@ -635,7 +749,7 @@ fn scalar_bounds(
     }
     let max_level = (1_i32 << planes) - 1;
     // `<q, ĉ>` in the probe's fixed eight-lane order.
-    let view = center.code_ref();
+    let view = center.i8_ref();
     let mut lanes = [0.0_f64; 8];
     let blocks = q.len() / 8 * 8;
     for i in 0..blocks {

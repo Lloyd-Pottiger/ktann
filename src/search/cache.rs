@@ -32,7 +32,7 @@ mod store;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use internal::{BodyEntries, CachedBody, InternalBody};
+pub(crate) use internal::{BodyEntries, CachedBody, InternalBody, InternalCodes};
 pub(crate) use leaf::{LeafBody, LeafColumn, LeafColumns, LeafColumnsBuilder};
 pub(crate) use loader::{
     BODY_PREFETCH_BATCH, BODY_PREFETCH_MAX_BYTES, BODY_SCAN_LIMITS, BodyRequest, BodyScan,

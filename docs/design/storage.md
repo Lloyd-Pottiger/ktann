@@ -235,11 +235,11 @@ encodings return `Corruption`.
 | `0x05` | `OpaquePayload` | `sized32` raw bytes |
 | `0x06` | `RecordLocation` | `u64 BE` `TreeId`, `u64 BE` leaf `PartitionKey` (17B fixed total) |
 | `0x07` | `PartitionHeader` | Structure (13B + transition): `u32` level (immutable), `u64` advisory `parent_hint` (`0` iff current tree root, which must be `Ready`), `u8` state (`0=Ready` +0B, `1=ReceivingSplit` +`u64 source`, `2=DrainingSplit` +`u64 left, right`; unassigned tags including `3` fail closed); internal (`level > 1`): +28B (`u32` count, `u64` `cache_epoch`, 16B big-endian homomorphic `child_digest`) |
-| `0x09` | `ChildEntry` | `[u8; 8 + dim]` absolute `i8` centroid code ([Search](search.md#1-vector-and-distance-semantics)), `f64 BE` dispersion in `[0, 1]` (`-0.0` rejected; child `PartitionKey` is in the key) |
+| `0x09` | `ChildEntry` | `[u8; 8 + code_bytes]` level- and dimension-adaptive routing centroid code (`u4` with `ceil(dim / 2)` bytes for `level == 2 && dim > 256`; `i8` with `dim` bytes for `dim <= 256` and `level >= 3`; [Search](search.md#1-vector-and-distance-semantics)), `f64 BE` dispersion in `[0, 1]` (`-0.0` rejected; child `PartitionKey` is in the key; cross-level format mismatches fail closed as `Corruption`) |
 | `0x0a` | `LeafEntry` | `[TypedValue; non_tree_key_fields]` (no count prefix; 0B on pure-vector/TK-only), `[u8; 20 + B * 8 * ceil(dim / 64)]` center-relative RaBitQ code (`B = 2` for `dim <= 256`, `B = 1` for `dim > 256`; [Search](search.md#22-leaf-entry-code); Record ID is in the key) |
 | `0x0c` | `LeafCenter` | `[u8; 8 + dim]` absolute `i8` RaBitQ code of the leaf's encoding center ([Search](search.md#21-leaf-encoding-center)) |
 | `0x0d` | `BuildState` | Fixed 84B body: 32B `request_id`, `u64 BE` `expected_items`, `u64 BE` `epoch` (`0` = unclaimed), 32B Shard Map digest, `u32 BE` unit count (digest and count are zero when `epoch == 0`; digest is non-zero when `epoch >= 1`) |
-| `0x15` | `ChildDelta` | `u8` mode (`0x00` key-only: `sized32<u64 BE>` `added`; `0x01` inline-added: non-empty `sized32<(u64 BE child_pk, [u8; 8 + dim] centroid_code, f64 BE dispersion)>` `added`), `sized32<u64 BE>` `removed` (strictly ascending, disjoint, non-empty) |
+| `0x15` | `ChildDelta` | `u8` mode (`0x00` key-only: `sized32<u64 BE>` `added`; `0x01` inline-added `i8`: non-empty `sized32<(u64 BE child_pk, [u8; 8 + dim] centroid_code, f64 BE dispersion)>` `added`; `0x02` inline-added `u4`, rejected at `dim <= 256`: non-empty `sized32<(u64 BE child_pk, [u8; 8 + ceil(dim / 2)] centroid_code, f64 BE dispersion)>` `added`), `sized32<u64 BE>` `removed` (strictly ascending, disjoint, non-empty; inline format must match parent level) |
 | `0x16` | `LeafCounter` | `u64 LE` entry count, `u64 LE` `cache_epoch` (17B with tag) |
 | `0x17` | `KeyAllocator` | `u64 BE` index-wide high-water mark (9B total; initialized to `1` on `create_index` and to `max(max_tree_id, max_partition_key)` on Bulk Build publication) |
 | `0x18` | `TreeReverse` | `sized32` canonical encoded `TreeKey` bytes (validated against `IndexManifest` `TreeKeySchema`; immutable once installed) |
@@ -315,7 +315,9 @@ Persistent Format:
   rounds and right-to-left from `d` in odd round `1`). All arithmetic rounds as
   non-FMA IEEE-754 `f32`.
 - **RaBitQ**: Leaf Entries use the center-relative dimension-adaptive 1/2-bit
-  code and leaf centers the absolute `i8` layout defined in
+  code, leaf centers use the absolute `i8` layout, and `ChildEntry` routing
+  centroids use the level- and dimension-adaptive `i8`/`u4` layouts defined in
+  [Search](search.md#1-vector-and-distance-semantics) and
   [Search](search.md#2-leaf-codes).
 
 Codec golden vectors fix these constants and steps. Processes and restarts must

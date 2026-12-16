@@ -8,7 +8,7 @@
 use bytes::Bytes;
 
 use crate::api::{Error, ErrorKind, PartitionKey, Record, Result, TreeId};
-use crate::search::rabitq::{CodeRef, ValidatedRaBitQ};
+use crate::search::rabitq::{CentroidFormat, CodeRef, LeafCenter, ValidatedRaBitQ};
 use crate::storage::backend::{AdmissionBudget, HardLimits};
 use crate::storage::digest::{Domain, MultisetDigest};
 use crate::storage::keys::{self, LogicalKey, TreeKey};
@@ -577,13 +577,20 @@ impl<'a> LeafBatchEmitter<'a> {
     pub(crate) fn push_leaf<'r>(
         &mut self,
         target: LeafAssignment,
-        centroid: &PartitionCentroid,
+        center: &LeafCenter,
+        routing_centroid: &PartitionCentroid,
         entries: impl IntoIterator<Item = (&'r Bytes, &'r [f32], &'r Bytes)>,
         check: &(dyn Fn() -> Result<()> + Sync),
         flush: &mut impl FnMut(Vec<(Bytes, Bytes)>) -> Result<()>,
     ) -> Result<()> {
         let index_id = self.manifest.logical_index_id();
-        let center = centroid.code();
+        let dim = self.manifest.config().dimension();
+        if center.dimension() != dim
+            || routing_centroid.dimension() != dim
+            || routing_centroid.format() != CentroidFormat::for_child_level(dim, 2)
+        {
+            return Err(Error::invalid_argument());
+        }
 
         let (header_k, header_v) = encode_kv(
             self.codec,
@@ -663,8 +670,8 @@ impl<'a> LeafBatchEmitter<'a> {
             self.edge_def_digest += edge_digest(
                 target.tree_id,
                 target.partition_key,
-                center.code_ref(),
-                centroid.dispersion(),
+                routing_centroid.code().code_ref(),
+                routing_centroid.dispersion(),
             );
         }
         Ok(())
@@ -728,6 +735,17 @@ pub(crate) fn encode_internal_partition(
     hard_limits: HardLimits,
 ) -> Result<EncodedInternalPartition> {
     let index_id = manifest.logical_index_id();
+    let dim = manifest.config().dimension();
+    let expected_self_format = CentroidFormat::for_child_level(dim, level.saturating_add(1));
+    let expected_child_format = CentroidFormat::for_child_level(dim, level);
+    if centroid.dimension() != dim
+        || centroid.format() != expected_self_format
+        || children
+            .iter()
+            .any(|(_, c)| c.dimension() != dim || c.format() != expected_child_format)
+    {
+        return Err(Error::invalid_argument());
+    }
     let codec = ValueCodec::for_index(manifest);
     let count = u32::try_from(children.len()).map_err(|_| Error::new(ErrorKind::LimitExceeded))?;
     let child_digest =
@@ -819,7 +837,7 @@ mod tests {
     /// Pins the element hashes of the Bulk Build conservation domains.
     #[test]
     fn bulk_digest_golden_values() {
-        let code = CentroidCode::quantize(&[1.0, 2.0]).unwrap();
+        let code = CentroidCode::quantize_i8(&[1.0, 2.0]).unwrap();
         let (t, pk) = (TreeId::new(3).unwrap(), PartitionKey::new(4).unwrap());
         let got = [
             membership_digest(t, pk, b"id", b"f").to_be_bytes(),
@@ -853,8 +871,8 @@ mod tests {
         assert_ne!(m1, membership_digest(t1, pk1, b"id2", b"fields-a"));
         assert_ne!(m1, membership_digest(t1, pk1, b"id1", b"fields-x"));
 
-        let c1 = CentroidCode::quantize(&[1.0, 2.0, 3.0, 4.0]).unwrap();
-        let c2 = CentroidCode::quantize(&[1.0, 2.0, 3.0, 5.0]).unwrap();
+        let c1 = CentroidCode::quantize_i8(&[1.0, 2.0, 3.0, 4.0]).unwrap();
+        let c2 = CentroidCode::quantize_i8(&[1.0, 2.0, 3.0, 5.0]).unwrap();
         let e1 = edge_digest(t1, pk1, c1.code_ref(), 0.25);
         assert_ne!(e1, edge_digest(t2, pk1, c1.code_ref(), 0.25));
         assert_ne!(e1, edge_digest(t1, pk1, c2.code_ref(), 0.25));
@@ -879,6 +897,7 @@ mod tests {
         // Tight budget forces multiple mid-stream body flushes AND a mid-stream counter flush.
         let budget = test_budget(25, 16 * 1024);
         let tree_id = TreeId::new(1).unwrap();
+        let center = LeafCenter::quantize(&[1.0, 0.0, 0.0, 0.0]).unwrap();
         let centroid = PartitionCentroid::with_dispersion(&[1.0, 0.0, 0.0, 0.0], 0.25).unwrap();
         let vec = [1.0_f32, 0.25, -0.5, 0.75];
         let empty_fields = Bytes::new();
@@ -942,6 +961,7 @@ mod tests {
                         parent_hint: Some(PartitionKey::INITIAL_ROOT),
                         is_single_leaf_root: false,
                     },
+                    &center,
                     &centroid,
                     ids.iter().map(|id| (id, vec.as_slice(), &empty_fields)),
                     &check,
@@ -1012,6 +1032,7 @@ mod tests {
                         parent_hint: Some(PartitionKey::INITIAL_ROOT),
                         is_single_leaf_root: false,
                     },
+                    &center,
                     &centroid,
                     ids.iter().map(|id| (id, vec.as_slice(), &empty_fields)),
                     &check,
@@ -1056,6 +1077,7 @@ mod tests {
         let manifest = test_manifest(8, multi_tree_config, [2; 32]);
         let limits = test_hard_limits();
         let budget = test_budget(5_000, 4 * 1024 * 1024);
+        let center = LeafCenter::quantize(&[1.0, 0.0, 0.0, 0.0]).unwrap();
         let centroid = PartitionCentroid::new(&[1.0, 0.0, 0.0, 0.0]).unwrap();
         let vec = [1.0_f32, 0.25, -0.5, 0.75];
         let empty_fields = Bytes::new();
@@ -1092,6 +1114,7 @@ mod tests {
                         parent_hint: None,
                         is_single_leaf_root: true,
                     },
+                    &center,
                     &centroid,
                     std::iter::once((&one_id, vec.as_slice(), &empty_fields)),
                     &check,
@@ -1305,6 +1328,7 @@ mod tests {
         empty_after_err.finish(&mut |_| Ok(())).unwrap();
 
         // `HardLimits` violation on `LeafEntry` and duplicate Record ID inside one leaf fail closed.
+        let center = LeafCenter::quantize(&[1.0, 0.0, 0.0, 0.0]).unwrap();
         let centroid = PartitionCentroid::new(&[1.0, 0.0, 0.0, 0.0]).unwrap();
         let vec = [1.0_f32, 0.25, -0.5, 0.75];
         let empty_fields = Bytes::new();
@@ -1323,6 +1347,7 @@ mod tests {
                     parent_hint: None,
                     is_single_leaf_root: true,
                 },
+                &center,
                 &centroid,
                 std::iter::once((&long_id, vec.as_slice(), &empty_fields)),
                 &|| Ok(()),
@@ -1342,6 +1367,7 @@ mod tests {
                     parent_hint: None,
                     is_single_leaf_root: true,
                 },
+                &center,
                 &centroid,
                 dup_ids.iter().map(|id| (id, vec.as_slice(), &empty_fields)),
                 &|| Ok(()),

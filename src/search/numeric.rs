@@ -1,8 +1,8 @@
 //! Search vector validation, distance, normalization, and centroid math.
 //!
-//! Search and write routing over persisted `i8` centroid codes uses exact
-//! integer SIMD dot products ([`CentroidQuery`]). Split training and Bulk Build
-//! clustering over `f32` centroids use ADR 0031's bit-deterministic fixed
+//! Search and write routing over persisted `i8` / `u4` centroid codes uses
+//! exact integer SIMD dot products ([`CentroidQuery`]). Split training and Bulk
+//! Build clustering over `f32` centroids use ADR 0031's bit-deterministic fixed
 //! eight-chain non-FMA `f32` reduction (structured as two contiguous `[f32; 4]`
 //! vectors so LLVM emits full 4-lane SIMD without scalar splitting), falling
 //! back fail-closed to the fixed eight-chain `f64` reduction on overflow or
@@ -17,7 +17,7 @@ use crate::api::{Error, ErrorKind, MAX_DIMENSION, Metric, Result};
 use crate::storage::values::PartitionCentroid;
 
 use super::cache::CachedRecord;
-use super::rabitq::{CentroidQuery, CodeRef};
+use super::rabitq::{CentroidQuery, CodeRef, LeafCenter};
 use super::rotation::Rotation;
 
 // Prove the simultaneous preprocessing vector and compact index metadata fit usize.
@@ -89,10 +89,10 @@ impl MetricKernel {
         validate_vector(vector, self.dimension, VectorSource::Caller)
     }
 
-    /// Converts one exact integer dot from [`CentroidQuery::dot_batch`] into
-    /// the routing distance under the routing metric (squared Euclidean for
-    /// `L2`, negated dot product otherwise). Exact integer arithmetic makes it
-    /// bit-identical across ISAs.
+    /// Converts one exact integer dot from [`CentroidQuery::dot_batch_i8`] or
+    /// [`CentroidQuery::dot_batch_u4`] into the routing distance under the
+    /// routing metric (squared Euclidean for `L2`, negated dot product
+    /// otherwise). Exact integer arithmetic makes it bit-identical across ISAs.
     #[inline(always)]
     pub(crate) fn routing_distance_from_dot(
         self,
@@ -178,9 +178,19 @@ impl TrainedCentroid {
         self.dispersion
     }
 
-    /// Quantizes this model into its persistent routing projection.
-    pub(crate) fn quantize(&self) -> Result<PartitionCentroid> {
-        PartitionCentroid::with_dispersion(&self.components, self.dispersion)
+    /// Quantizes this model into its persistent `i8` leaf encoding center.
+    pub(crate) fn quantize_leaf_center(&self) -> Result<LeafCenter> {
+        LeafCenter::quantize(&self.components)
+    }
+
+    /// Quantizes this model into a persistent routing projection for a
+    /// `ChildEntry` stored inside an internal partition at `parent_level`.
+    pub(crate) fn quantize_for_parent_level(&self, parent_level: u32) -> Result<PartitionCentroid> {
+        PartitionCentroid::with_dispersion_for_level(
+            &self.components,
+            self.dispersion,
+            parent_level,
+        )
     }
 }
 
@@ -358,9 +368,10 @@ impl VectorKernel {
         distance_validated_f64(self.clustering_metric(), routing, centroid)
     }
 
-    /// Scores one quantized query against a persisted `i8` centroid code under
-    /// [`Self::clustering_metric`], for write routing and placement (matching
-    /// [`MetricKernel::routing_distance_from_dot`] on integer dot conversion).
+    /// Scores one quantized query against a persisted `i8` or `u4` centroid
+    /// code under [`Self::clustering_metric`], for write routing and placement
+    /// (matching [`MetricKernel::routing_distance_from_dot`] on integer dot
+    /// conversion).
     #[inline]
     pub(crate) fn placement_distance_code(&self, query: &CentroidQuery, code: CodeRef<'_>) -> f64 {
         query.distance(matches!(self.clustering_metric(), Metric::L2), code)

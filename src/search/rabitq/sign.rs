@@ -39,7 +39,7 @@
 
 use bytes::Bytes;
 
-use super::CodeRef;
+use super::I8CodeRef;
 use crate::api::{Error, ErrorKind, MAX_DIMENSION, Result};
 
 /// Bytes of the five `f32` factors preceding the bit-plane words.
@@ -85,7 +85,7 @@ pub(crate) fn encoded_len(dimension: usize) -> Result<usize> {
 }
 
 /// Encodes a finite preprocessed rotated `vector` against `center`.
-pub(crate) fn encode(vector: &[f32], center: CodeRef<'_>) -> Result<Bytes> {
+pub(crate) fn encode(vector: &[f32], center: I8CodeRef<'_>) -> Result<Bytes> {
     let dimension = vector.len();
     let len = encoded_len(dimension)?;
     if center.codes.len() != dimension || vector.iter().any(|v| !v.is_finite()) {
@@ -99,7 +99,7 @@ pub(crate) fn encode(vector: &[f32], center: CodeRef<'_>) -> Result<Bytes> {
 }
 
 /// Encodes a 1-bit sign code (`g_i ∈ {-1, +1}`) for `D > 256`.
-fn encode_1bit(vector: &[f32], center: CodeRef<'_>, len: usize) -> Result<Bytes> {
+fn encode_1bit(vector: &[f32], center: I8CodeRef<'_>, len: usize) -> Result<Bytes> {
     let dimension = vector.len();
     let words = dimension.div_ceil(64);
     let mut bits = vec![0_u64; words];
@@ -149,7 +149,7 @@ fn encode_1bit(vector: &[f32], center: CodeRef<'_>, len: usize) -> Result<Bytes>
 /// magnitude assignments `|g_i| ∈ {1, 3}` in `O(D log D)` by sorting
 /// coordinates by descending `|r_i| / ||r||` (breaking ties by ascending
 /// coordinate index for cross-process determinism).
-fn encode_2bit(vector: &[f32], center: CodeRef<'_>, len: usize) -> Result<Bytes> {
+fn encode_2bit(vector: &[f32], center: I8CodeRef<'_>, len: usize) -> Result<Bytes> {
     let dimension = vector.len();
     let words = dimension.div_ceil(64);
     let mut planes = vec![0_u64; 2 * words];

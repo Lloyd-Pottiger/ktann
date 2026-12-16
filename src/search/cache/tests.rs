@@ -1,8 +1,8 @@
 /// Asserts a centroid code dequantizes to `expected` within `f32` rounding.
 fn assert_close(code: crate::search::rabitq::CodeRef<'_>, expected: &[f32]) {
-    assert_eq!(code.codes.len(), expected.len());
-    for (&c, &e) in code.codes.iter().zip(expected) {
-        let got = f64::from(code.scale) * f64::from(c);
+    assert_eq!(code.dimension, expected.len());
+    for (i, &e) in expected.iter().enumerate() {
+        let got = code.component(i);
         assert!(
             (got - f64::from(e)).abs() <= 1e-6 * f64::from(e).abs().max(1.0),
             "{got} != {e}"
@@ -1093,7 +1093,7 @@ fn internal_body_builder_exact_capacity_preserves_values() {
         crate::storage::LogicalRange::child_entries(&manifest, tree, pk(1)).expect("child range");
     let codec = ValueCodec::for_index(&manifest);
     let n = 300_usize;
-    let mut builder = InternalBodyBuilder::new(1, n);
+    let mut builder = InternalBodyBuilder::new(1, 2, n);
 
     let items: Vec<_> = (2..2 + n as u64)
         .map(|child| {
@@ -1132,13 +1132,13 @@ fn internal_body_builder_rejects_duplicate_and_unsorted_child_keys() {
     let (e2, e3) = (pair(2), pair(3));
 
     // Duplicate child key fails closed as Corruption.
-    let err = InternalBodyBuilder::new(1, 2)
+    let err = InternalBodyBuilder::new(1, 2, 2)
         .push_raw_page(range.prefix(), codec, 2, vec![e2.clone(), e2.clone()])
         .expect_err("duplicate child key must fail closed");
     assert_eq!(err.kind(), ErrorKind::Corruption);
 
     // Descending child key across or within a page fails closed as Corruption.
-    let mut desc = InternalBodyBuilder::new(1, 2);
+    let mut desc = InternalBodyBuilder::new(1, 2, 2);
     desc.push_raw_page(range.prefix(), codec, 2, vec![e3])
         .expect("first page");
     let err = desc
@@ -1906,19 +1906,19 @@ async fn cold_internal_misses_group_by_their_header_bound_without_discards() {
         [7; 32],
     );
     let codec = ValueCodec::for_index(&manifest);
-    let centroid = PartitionCentroid::new(&vec![0.25_f32; 768]).expect("centroid");
+    let centroid = PartitionCentroid::new_for_level(&vec![0.25_f32; 768], 2).expect("centroid");
     let raw_value = codec
         .encode(&PersistentValue::ChildEntry(ChildEntry::from_centroid(
             centroid.clone(),
         )))
         .expect("encode child entry");
-    let (internals, children) = (8_u64, 600_u32);
+    let (internals, children) = (8_u64, 1_200_u32);
     let mut data = BTreeMap::new();
     let mut scans = Vec::new();
     for partition in 1..=internals {
         let mut digest = MultisetDigest::ZERO;
         for idx in 0..u64::from(children) {
-            let child = pk(1_000 * partition + idx);
+            let child = pk(10_000 * partition + idx);
             let key = keys::child_entry_key(index(), tree_id(), pk(partition), child);
             data.insert(key, raw_value.clone());
             digest += crate::storage::values::child_code_digest(
@@ -1944,7 +1944,7 @@ async fn cold_internal_misses_group_by_their_header_bound_without_discards() {
         scans.push(BodyScan::new(&manifest, &request, None).expect("body scan"));
     }
     let total: usize = data.iter().map(|(k, v)| k.len() + v.len()).sum();
-    let bound = InternalBody::checked_bytes(children as usize, 768).unwrap();
+    let bound = InternalBody::checked_bytes(children as usize, 768, 2).unwrap();
     let cap = 1 << 20;
     assert_eq!(cap / bound, 2, "two internal bodies fit each group");
     take_wave_peaks();
@@ -2147,7 +2147,7 @@ async fn large_cold_internal_body_loads_in_one_scan_page() {
     );
 
     let header = PartitionHeader::new_internal(
-        2,
+        3,
         count as u32,
         1,
         None,
@@ -3444,5 +3444,159 @@ fn record_id_key_inline_heap_accounting_and_lookup_into_reuse() {
     assert_eq!(
         out[1].as_ref().unwrap().norm().to_bits(),
         (norm_a + 3.0).to_bits()
+    );
+}
+
+#[tokio::test]
+async fn internal_body_u4_level2_halves_footprint_catches_up_and_rejects_level_format_mismatch() {
+    use crate::search::rabitq::CentroidFormat;
+
+    let dim = 768;
+    let manifest = test_manifest(
+        7,
+        IndexConfig::new(dim, Metric::Cosine).expect("768D config"),
+        [7; 32],
+    );
+    let codec = ValueCodec::for_index(&manifest);
+    let tree = tree_id();
+    let v1: Vec<f32> = (0..dim).map(|i| ((i % 31) as f32 - 15.0) / 20.0).collect();
+    let v2: Vec<f32> = (0..dim).map(|i| ((i % 17) as f32 - 8.0) / 12.0).collect();
+    let u4_c1 = PartitionCentroid::with_dispersion_for_level(&v1, 0.2, 2).expect("u4 c1");
+    let u4_c2 = PartitionCentroid::with_dispersion_for_level(&v2, 0.1, 2).expect("u4 c2");
+    let i8_c1 = PartitionCentroid::with_dispersion_for_level(&v1, 0.0, 3).expect("i8 c1");
+    assert_eq!(u4_c1.format(), CentroidFormat::U4);
+    assert_eq!(i8_c1.format(), CentroidFormat::I8);
+
+    // 1. Level-2 U4 InternalBody heap footprint is ~48.5% smaller than Level-3 I8.
+    let entries_u4: Vec<_> = (2..102_u64)
+        .map(|k| (pk(k), ChildEntry::from_centroid(u4_c1.clone())))
+        .collect();
+    let entries_i8: Vec<_> = (2..102_u64)
+        .map(|k| (pk(k), ChildEntry::from_centroid(i8_c1.clone())))
+        .collect();
+    let body_u4 = InternalBody::try_from_child_entries(&entries_u4, dim, &|| Ok(())).unwrap();
+    let body_i8 = InternalBody::try_from_child_entries(&entries_i8, dim, &|| Ok(())).unwrap();
+    assert_eq!(body_u4.format(), CentroidFormat::U4);
+    assert_eq!(body_i8.format(), CentroidFormat::I8);
+    assert!(
+        body_u4.heap_bytes() * 100 < body_i8.heap_bytes() * 56,
+        "expected U4 body ({}) << I8 body ({})",
+        body_u4.heap_bytes(),
+        body_i8.heap_bytes()
+    );
+    assert!(
+        InternalBody::checked_bytes(100, dim, 2).unwrap()
+            < InternalBody::checked_bytes(100, dim, 3).unwrap()
+    );
+
+    // 2. Inline U4 ChildDelta catch-up advances a cached level-2 body cleanly.
+    let cached_entries = vec![(pk(2), ChildEntry::from_centroid(u4_c1.clone()))];
+    let base_body = InternalBody::try_from_child_entries(&cached_entries, dim, &|| Ok(())).unwrap();
+    let cached = Arc::new(CachedBody::from_internal_body(1, 2, base_body));
+    let delta = ChildDelta::new_inline(vec![(pk(3), u4_c2.clone())], Vec::new()).unwrap();
+    let mut data = BTreeMap::new();
+    data.insert(
+        keys::child_delta_key(index(), tree, pk(1), 2),
+        codec
+            .encode(&PersistentValue::ChildDelta(delta))
+            .expect("encode u4 delta"),
+    );
+    let next_digest = (crate::storage::values::child_entry_digest(pk(2), &u4_c1)
+        + crate::storage::values::child_entry_digest(pk(3), &u4_c2))
+    .to_be_bytes();
+    let next_header =
+        PartitionHeader::new_internal(2, 2, 2, None, PartitionTransition::Ready, next_digest)
+            .unwrap();
+    let scan = BodyScan::new(
+        &manifest,
+        &BodyRequest {
+            tree_id: tree,
+            partition: pk(1),
+            header: &next_header,
+        },
+        Some(Arc::clone(&cached)),
+    )
+    .unwrap();
+    let mut txn = ReadLogicalTxn::for_index(mock_txn(data), &manifest);
+    let loaded = load_bodies_lockstep(
+        &mut txn,
+        &manifest,
+        vec![scan],
+        None,
+        BODY_SCAN_LIMITS,
+        &|| Ok(()),
+    )
+    .await
+    .expect("u4 inline catch-up succeeds");
+    let flat = loaded[0].internal_body(next_header, dim).unwrap();
+    assert_eq!(flat.format(), CentroidFormat::U4);
+    assert_eq!(flat.keys(), &[pk(2), pk(3)]);
+
+    // 3. Cross-level format mismatch fails closed as Corruption on both scan and ChildDelta.
+    let range = crate::storage::LogicalRange::child_entries(&manifest, tree, pk(1)).unwrap();
+    let raw_i8 = Bytes::from(
+        codec
+            .encode(&PersistentValue::ChildEntry(ChildEntry::from_centroid(
+                i8_c1.clone(),
+            )))
+            .unwrap(),
+    );
+    let raw_u4 = Bytes::from(
+        codec
+            .encode(&PersistentValue::ChildEntry(ChildEntry::from_centroid(
+                u4_c1.clone(),
+            )))
+            .unwrap(),
+    );
+    let child_key = Bytes::from(keys::child_entry_key(index(), tree, pk(1), pk(2)));
+    assert_eq!(
+        InternalBodyBuilder::new(dim, 2, 1)
+            .push_raw_page(range.prefix(), codec, 1, vec![(child_key.clone(), raw_i8)])
+            .unwrap_err()
+            .kind(),
+        ErrorKind::Corruption
+    );
+    assert_eq!(
+        InternalBodyBuilder::new(dim, 3, 1)
+            .push_raw_page(range.prefix(), codec, 1, vec![(child_key, raw_u4)])
+            .unwrap_err()
+            .kind(),
+        ErrorKind::Corruption
+    );
+
+    // Inline I8 ChildDelta under a level-2 768D parent fails closed as Corruption.
+    let wrong_delta = ChildDelta::new_inline(vec![(pk(3), i8_c1)], Vec::new()).unwrap();
+    let mut bad_data = BTreeMap::new();
+    bad_data.insert(
+        keys::child_delta_key(index(), tree, pk(1), 2),
+        codec
+            .encode(&PersistentValue::ChildDelta(wrong_delta))
+            .unwrap(),
+    );
+    let bad_scan = BodyScan::new(
+        &manifest,
+        &BodyRequest {
+            tree_id: tree,
+            partition: pk(1),
+            header: &next_header,
+        },
+        Some(cached),
+    )
+    .unwrap();
+    let mut bad_txn = ReadLogicalTxn::for_index(mock_txn(bad_data), &manifest);
+    assert_eq!(
+        load_bodies_lockstep(
+            &mut bad_txn,
+            &manifest,
+            vec![bad_scan],
+            None,
+            BODY_SCAN_LIMITS,
+            &|| Ok(()),
+        )
+        .await
+        .err()
+        .expect("wrong-format inline delta must fail closed")
+        .kind(),
+        ErrorKind::Corruption
     );
 }

@@ -18,7 +18,7 @@ use bytes::Bytes;
 
 use crate::api::{Error, ErrorKind, PartitionKey, Result, TreeId};
 use crate::search::numeric::decode_canonical_le_f32s_into;
-use crate::search::rabitq::CodeRef;
+use crate::search::rabitq::{CentroidFormat, CodeData, CodeRef};
 use crate::storage::backend::{AdmissionBudget, ReadOps, ScanLimits, WriteTxn};
 use crate::storage::keys::{self, LogicalKey};
 use crate::storage::values::{
@@ -275,12 +275,14 @@ fn extract_raw_leaf_id(prefix: &[u8], raw_key: Bytes) -> Result<Bytes> {
 
 /// Validates and extracts one child Partition Key and appends its dequantized
 /// centroid components into `flat_centroids` from a raw scanned `ChildEntry`
-/// pair.
+/// pair, enforcing the parent level's canonical [`CentroidFormat`].
 fn parse_raw_child_entry(
     prefix: &[u8],
     raw_key: &[u8],
     raw_value: &[u8],
     codec: ValueCodec<'_>,
+    dimension: usize,
+    parent_level: u32,
     flat_centroids: &mut Vec<f32>,
 ) -> Result<PartitionKey> {
     let suffix = raw_key
@@ -291,14 +293,32 @@ fn parse_raw_child_entry(
         .map_err(|_| Error::new(ErrorKind::Corruption))?;
     let child = PartitionKey::new(u64::from_be_bytes(bytes))
         .map_err(|_| Error::new(ErrorKind::Corruption))?;
-    let mut codes = Vec::new();
-    let (scale, code_norm_squared, _) = codec.decode_child_entry_into(raw_value, &mut codes)?;
-    CodeRef {
-        scale,
-        code_norm_squared,
-        codes: &codes,
+    match CentroidFormat::for_child_level(dimension, parent_level) {
+        CentroidFormat::I8 => {
+            let mut codes = Vec::new();
+            let (scale, code_norm_squared, _) =
+                codec.decode_child_entry_i8_into(raw_value, &mut codes)?;
+            CodeRef {
+                scale,
+                code_norm_squared,
+                dimension,
+                data: CodeData::I8(&codes),
+            }
+            .dequantize_into(flat_centroids);
+        }
+        CentroidFormat::U4 => {
+            let mut packed = Vec::new();
+            let (scale, code_norm_squared, _) =
+                codec.decode_child_entry_u4_into(raw_value, &mut packed)?;
+            CodeRef {
+                scale,
+                code_norm_squared,
+                dimension,
+                data: CodeData::U4(&packed),
+            }
+            .dequantize_into(flat_centroids);
+        }
     }
-    .dequantize_into(flat_centroids);
     Ok(child)
 }
 
@@ -436,6 +456,8 @@ pub(super) async fn next_drain_batch<T: ReadOps>(
                     &raw_key,
                     &raw_value,
                     codec,
+                    manifest.config().dimension(),
+                    header.level(),
                     &mut flat_centroids,
                 )?;
                 running = running

@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use bytes::Bytes;
 
 use crate::api::{Error, ErrorKind, LogicalIndexId, PartitionKey, Result, TreeId};
-use crate::search::rabitq::{self, LeafCenter, ValidatedRaBitQ};
+use crate::search::rabitq::{self, CentroidFormat, LeafCenter, ValidatedRaBitQ};
 use crate::storage::backend::WriteTxn;
 use crate::storage::digest::MultisetDigest;
 use crate::storage::keys::LogicalKey;
@@ -574,12 +574,18 @@ pub(super) fn stage_child_moves(
         return Err(corrupt());
     }
     let index = manifest.logical_index_id();
+    let dim = manifest.config().dimension();
+    let expected_format = CentroidFormat::for_child_level(dim, source_header.level());
 
     let mut seen_children = BTreeSet::new();
-    for &(child, _, target) in moves {
+    for (child, entry, target) in moves {
+        let child = *child;
+        let target = *target;
         if source == target
             || !targets.targets.contains_key(&target)
             || !seen_children.insert(child)
+            || entry.model().dimension() != dim
+            || entry.model().format() != expected_format
         {
             return Err(corrupt());
         }

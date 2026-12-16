@@ -1,12 +1,12 @@
 //! RaBitQ codes: center-relative dimension-adaptive 1/2-bit Leaf Entry codes,
-//! absolute `i8` centroid codes (routing centroids and leaf encoding centers),
-//! and their query-side distances and bounds.
+//! absolute `i8` leaf encoding centers, level- and dimension-adaptive `i8`/`u4`
+//! routing centroids, and their query-side distances and bounds.
 //!
-//! This module is the single seam for both persistent formats. Every Leaf
-//! Entry code ([`ValidatedRaBitQ`]) is relative to its leaf's immutable
-//! [`LeafCenter`]; routing compares preprocessed vectors with centroid codes
-//! through [`CentroidQuery`]. Callers do not need to know either wire layout
-//! or the query quantization details.
+//! This module is the single seam for all persistent code formats. Every Leaf
+//! Entry code ([`ValidatedRaBitQ`]) is relative to its leaf's immutable `i8`
+//! [`LeafCenter`]; routing compares preprocessed vectors with [`CentroidCode`]
+//! projections (`U4` for level-2 Child Entries when `D > 256`, `I8` otherwise)
+//! through [`CentroidQuery`].
 
 mod blocks;
 mod centroid;
@@ -32,7 +32,10 @@ use bytes::Bytes;
 use crate::api::{Error, ErrorKind, MAX_DIMENSION, Result};
 
 pub(crate) use blocks::{BLOCK, SignBlocks, SignBlocksBuilder};
-pub(crate) use centroid::{CentroidQuery, CodeRef};
+pub(crate) use centroid::{CentroidQuery, CodeData, CodeRef, I8CodeRef};
+pub(crate) use codec::CentroidFormat;
+#[cfg(test)]
+pub(crate) use codec::FOUR_BIT_CENTROID_MIN_DIMENSION;
 pub(crate) use score::{BlockBounds, DistanceBounds, RaBitQQuery};
 pub(crate) use sign::SignFactors;
 
@@ -58,7 +61,7 @@ impl ValidatedRaBitQ {
         if vector.len() != center.dimension() {
             return Err(Error::invalid_argument());
         }
-        let bytes = sign::encode(vector, center.code_ref())?;
+        let bytes = sign::encode(vector, center.i8_ref())?;
         let dimension = u16::try_from(vector.len()).map_err(|_| Error::invalid_argument())?;
         Ok(Self { dimension, bytes })
     }
@@ -108,27 +111,22 @@ impl fmt::Debug for ValidatedRaBitQ {
     }
 }
 
-/// An absolute `i8` RaBitQ code `ĉ_i = scale * code_i` of one routing-space
-/// point: a persisted routing centroid or a leaf's encoding center.
+/// A leaf's persistent immutable encoding center: an absolute `i8` RaBitQ code
+/// `ĉ_i = scale * code_i` anchoring every Leaf Entry code of the leaf.
 ///
-/// A leaf's encoding center anchors every Leaf Entry code of the leaf. It
-/// only has to lie near the leaf's vectors: estimates stay valid for any
-/// center, and a distant one merely widens the bounds.
+/// Kept strictly in `i8` across all dimensions so center-relative RaBitQ
+/// residuals never inflate.
 #[derive(Clone, PartialEq)]
-pub(crate) struct CentroidCode {
+pub(crate) struct LeafCenter {
     scale: f32,
     code_norm_squared: u32,
     codes: Box<[i8]>,
 }
 
-/// A leaf's immutable encoding center.
-pub(crate) type LeafCenter = CentroidCode;
-
-impl CentroidCode {
-    /// Quantizes a finite preprocessed rotated vector (a centroid or the
-    /// first vector of a new leaf).
+impl LeafCenter {
+    /// Quantizes a finite preprocessed rotated vector into an `i8` leaf center.
     pub(crate) fn quantize(vector: &[f32]) -> Result<Self> {
-        let (header, codes) = codec::quantize(vector)?;
+        let (header, codes) = codec::quantize_i8(vector)?;
         Ok(Self {
             scale: header.scale,
             code_norm_squared: header.code_norm_squared,
@@ -142,10 +140,10 @@ impl CentroidCode {
         Self::quantize(&vec![0.0; dimension])
     }
 
-    /// Validates and decodes persistent code bytes for `dimension`.
+    /// Validates and decodes persistent `i8` `LeafCenter` bytes for `dimension`.
     pub(crate) fn decode(bytes: &[u8], dimension: usize) -> Result<Self> {
         let mut codes = Vec::new();
-        let header = codec::decode_into(bytes, dimension, &mut codes)?;
+        let header = codec::decode_i8_into(bytes, dimension, &mut codes)?;
         Ok(Self {
             scale: header.scale,
             code_norm_squared: header.code_norm_squared,
@@ -158,18 +156,24 @@ impl CentroidCode {
         self.codes.len()
     }
 
-    /// Borrows the code for routing distances, leaf probes, and encoding;
-    /// [`CodeRef::for_each_wire_chunk`] yields its canonical persistent bytes.
-    pub(crate) fn code_ref(&self) -> CodeRef<'_> {
-        CodeRef {
+    /// Borrows the typed `i8` code for leaf RaBitQ encoding and probing.
+    #[inline]
+    pub(crate) fn i8_ref(&self) -> I8CodeRef<'_> {
+        I8CodeRef {
             scale: self.scale,
             code_norm_squared: self.code_norm_squared,
             codes: &self.codes,
         }
     }
 
-    /// Dequantized components `scale * code_i` as `f32`, for training over
-    /// persisted centroids.
+    /// Borrows the generic code view for draining-leaf write routing and wire
+    /// encoding.
+    #[inline]
+    pub(crate) fn code_ref(&self) -> CodeRef<'_> {
+        self.i8_ref().as_code_ref()
+    }
+
+    /// Dequantized components `scale * code_i` as `f32`.
     pub(crate) fn dequantize(&self) -> Box<[f32]> {
         let mut out = Vec::with_capacity(self.codes.len());
         self.code_ref().dequantize_into(&mut out);
@@ -179,6 +183,144 @@ impl CentroidCode {
     /// Heap bytes owned by this decoded center.
     pub(crate) fn heap_bytes(&self) -> usize {
         self.codes.len()
+    }
+}
+
+impl fmt::Debug for LeafCenter {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("LeafCenter([REDACTED])")
+    }
+}
+
+/// Owned code payload of one persisted [`CentroidCode`].
+#[derive(Clone, PartialEq)]
+enum CentroidPayload {
+    I8(Box<[i8]>),
+    U4(Box<[u8]>),
+}
+
+/// An absolute routing centroid code persisted in `ChildEntry` and inline
+/// `ChildDelta` payloads: `U4` for level-2 children when `D > 256`, `I8`
+/// otherwise.
+#[derive(Clone, PartialEq)]
+pub(crate) struct CentroidCode {
+    scale: f32,
+    code_norm_squared: u32,
+    dimension: u16,
+    payload: CentroidPayload,
+}
+
+impl CentroidCode {
+    /// Quantizes a finite preprocessed rotated vector into an `I8` centroid code.
+    pub(crate) fn quantize_i8(vector: &[f32]) -> Result<Self> {
+        let (header, codes) = codec::quantize_i8(vector)?;
+        let dimension = u16::try_from(vector.len()).map_err(|_| Error::invalid_argument())?;
+        Ok(Self {
+            scale: header.scale,
+            code_norm_squared: header.code_norm_squared,
+            dimension,
+            payload: CentroidPayload::I8(codes),
+        })
+    }
+
+    /// Quantizes a finite preprocessed rotated vector into an optimal-clipped
+    /// 16-level symmetric odd `U4` centroid code.
+    pub(crate) fn quantize_u4(vector: &[f32]) -> Result<Self> {
+        let (header, packed) = codec::quantize_u4(vector)?;
+        let dimension = u16::try_from(vector.len()).map_err(|_| Error::invalid_argument())?;
+        Ok(Self {
+            scale: header.scale,
+            code_norm_squared: header.code_norm_squared,
+            dimension,
+            payload: CentroidPayload::U4(packed),
+        })
+    }
+
+    /// Quantizes a finite preprocessed rotated vector in the canonical format
+    /// required by `format`.
+    pub(crate) fn quantize_with_format(vector: &[f32], format: CentroidFormat) -> Result<Self> {
+        match format {
+            CentroidFormat::I8 => Self::quantize_i8(vector),
+            CentroidFormat::U4 => Self::quantize_u4(vector),
+        }
+    }
+
+    /// Quantizes a finite preprocessed rotated vector for a `ChildEntry` stored
+    /// inside an internal partition at `parent_level`.
+    pub(crate) fn quantize_for_parent_level(vector: &[f32], parent_level: u32) -> Result<Self> {
+        Self::quantize_with_format(
+            vector,
+            CentroidFormat::for_child_level(vector.len(), parent_level),
+        )
+    }
+
+    /// Validates and decodes persistent centroid bytes under an explicit
+    /// `format`.
+    pub(crate) fn decode_format(
+        bytes: &[u8],
+        dimension: usize,
+        format: CentroidFormat,
+    ) -> Result<Self> {
+        let dim = u16::try_from(dimension).map_err(|_| Error::new(ErrorKind::Corruption))?;
+        match format {
+            CentroidFormat::I8 => {
+                let mut codes = Vec::new();
+                let header = codec::decode_i8_into(bytes, dimension, &mut codes)?;
+                Ok(Self {
+                    scale: header.scale,
+                    code_norm_squared: header.code_norm_squared,
+                    dimension: dim,
+                    payload: CentroidPayload::I8(codes.into_boxed_slice()),
+                })
+            }
+            CentroidFormat::U4 => {
+                let mut packed = Vec::new();
+                let header = codec::decode_u4_into(bytes, dimension, &mut packed)?;
+                Ok(Self {
+                    scale: header.scale,
+                    code_norm_squared: header.code_norm_squared,
+                    dimension: dim,
+                    payload: CentroidPayload::U4(packed.into_boxed_slice()),
+                })
+            }
+        }
+    }
+
+    /// Returns this code's persistent format (`I8` or `U4`).
+    #[inline]
+    pub(crate) const fn format(&self) -> CentroidFormat {
+        match self.payload {
+            CentroidPayload::I8(_) => CentroidFormat::I8,
+            CentroidPayload::U4(_) => CentroidFormat::U4,
+        }
+    }
+
+    /// Returns the centroid dimension.
+    #[inline]
+    pub(crate) const fn dimension(&self) -> usize {
+        self.dimension as usize
+    }
+
+    /// Borrows the code for routing distances, digests, and wire encoding.
+    #[inline]
+    pub(crate) fn code_ref(&self) -> CodeRef<'_> {
+        let data = match &self.payload {
+            CentroidPayload::I8(codes) => CodeData::I8(codes),
+            CentroidPayload::U4(packed) => CodeData::U4(packed),
+        };
+        CodeRef {
+            scale: self.scale,
+            code_norm_squared: self.code_norm_squared,
+            dimension: self.dimension as usize,
+            data,
+        }
+    }
+
+    /// Dequantized components as `f32`, for training over persisted centroids.
+    pub(crate) fn dequantize(&self) -> Box<[f32]> {
+        let mut out = Vec::with_capacity(self.dimension());
+        self.code_ref().dequantize_into(&mut out);
+        out.into_boxed_slice()
     }
 }
 
@@ -193,9 +335,14 @@ pub(crate) fn encoded_len(dimension: usize) -> Result<usize> {
     sign::encoded_len(dimension)
 }
 
-/// Returns the exact [`CentroidCode`] payload length for a dimension.
+/// Returns the exact `i8` [`LeafCenter`] payload length (`8 + dimension`).
 pub(crate) fn center_encoded_len(dimension: usize) -> Result<usize> {
     codec::encoded_len(dimension)
+}
+
+/// Returns the exact [`CentroidCode`] payload length for `format` and `dimension`.
+pub(crate) fn centroid_encoded_len(dimension: usize, format: CentroidFormat) -> Result<usize> {
+    format.encoded_len(dimension)
 }
 
 /// Validates a persistent Leaf Entry code without allocating and returns
@@ -204,14 +351,26 @@ pub(crate) fn validate(encoded: &[u8], dimension: usize) -> Result<SignFactors> 
     sign::validate(encoded, dimension)
 }
 
-/// Validates a persistent [`CentroidCode`] payload and appends its codes to
-/// `codes_out`, returning its `(scale, code_norm_squared)`. `codes_out` is
-/// untouched on corruption.
-pub(crate) fn decode_code_into(
+/// Validates a persistent `I8` [`CentroidCode`] payload and appends its signed
+/// codes to `codes_out`, returning `(scale, code_norm_squared)`. Leaves
+/// `codes_out` untouched on corruption.
+pub(crate) fn decode_i8_code_into(
     encoded: &[u8],
     dimension: usize,
     codes_out: &mut Vec<i8>,
 ) -> Result<(f32, u32)> {
-    let header = codec::decode_into(encoded, dimension, codes_out)?;
+    let header = codec::decode_i8_into(encoded, dimension, codes_out)?;
+    Ok((header.scale, header.code_norm_squared))
+}
+
+/// Validates a persistent `U4` [`CentroidCode`] payload and appends its packed
+/// nibble bytes to `packed_out`, returning `(scale, code_norm_squared)`. Leaves
+/// `packed_out` untouched on corruption.
+pub(crate) fn decode_u4_code_into(
+    encoded: &[u8],
+    dimension: usize,
+    packed_out: &mut Vec<u8>,
+) -> Result<(f32, u32)> {
+    let header = codec::decode_u4_into(encoded, dimension, packed_out)?;
     Ok((header.scale, header.code_norm_squared))
 }
