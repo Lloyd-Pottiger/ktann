@@ -4,13 +4,15 @@
 //! prefix `00 "ktann-rocksdb" <len: u8> <namespace> <logical-key>` on plain
 //! [`rocksdb::DB`]. Both [`RocksDbReadTxn`] and [`RocksDbWriteTxn`] capture an
 //! immutable native snapshot directly without pinning a worker thread or
-//! blocking permit across `.await` points. Point reads of at most 256 keys
+//! blocking permit across `.await` points. Point reads of at most 1,024 keys
 //! (including the point half of a `batch_get_and_scan` that reads points
-//! separately from scans) first run inline as per-key memory-only
-//! `ReadTier::BlockCache` reads up to the first miss (batched `MultiGet` does
-//! not honor that tier); the remaining keys, larger batches, scans, and group
-//! commits acquire a [`BlockingPermit`] across one short synchronous native
-//! call.
+//! separately from scans) first run inline at RocksDB's memory-only
+//! `ReadTier::BlockCache` up to the first miss — per-key `Get`s for `< 8`
+//! keys, and a 1-key cold cutoff followed by sorted `DBRawIterator` chunks of
+//! at most 256 keys (yielding between chunks) for `8..=1,024` keys (batched
+//! `MultiGet` does not honor `ReadTier::BlockCache`); the remaining keys,
+//! larger batches, scans, and group commits acquire a [`BlockingPermit`]
+//! across one short synchronous native call.
 //!
 //! [`RocksDbWriteTxn`] stages puts, deletes, adds, and range clears in an
 //! in-memory read-your-writes overlay. Commit validates protected keys against
@@ -546,25 +548,93 @@ impl RocksDbReadTxn<'_> {
         permit.run(|| get(&self.snapshot, key))
     }
 
-    /// Reads nonempty, length-checked logical `keys`: a batch of at most
-    /// `MAX_RESIDENT_PROBE_KEYS` keys is first probed inline with per-key
-    /// memory-only reads (see [`Self::get_physical`]) until the first key that
-    /// needs storage IO; every key not served by the probe is read with
-    /// `MultiGet` under one blocking permit. Results are in caller order.
+    /// Reads nonempty, length-checked logical `keys`: batches of at most
+    /// `MAX_RESIDENT_PROBE_KEYS` keys are first probed inline with memory-only
+    /// `ReadTier::BlockCache` reads (per-key `Get`s for `< RESIDENT_ITER_MIN_KEYS`
+    /// keys, or a 1-key cold cutoff plus sorted `DBRawIterator` chunks of at
+    /// most `RESIDENT_PROBE_CHUNK_KEYS` keys with cooperative yields between
+    /// chunks) until the first key that needs storage IO; every unresolved key
+    /// is read with `MultiGet` under one blocking permit. Results are in caller
+    /// order.
     async fn batch_get_checked(&self, keys: &[Bytes]) -> Result<Vec<Option<Bytes>>> {
         let db_cf = (self.database, self.default_cf);
-        let mut values = if keys.len() <= MAX_RESIDENT_PROBE_KEYS {
-            self.blocking
-                .run_resident(|| batch_get_resident(&self.snapshot, db_cf, self.prefix, keys))?
-        } else {
-            Vec::new()
-        };
-        if values.len() == keys.len() {
+        if keys.len() > MAX_RESIDENT_PROBE_KEYS {
+            let permit = self.blocking.acquire().await?;
+            return permit.run(|| batch_get(&self.snapshot, db_cf, self.prefix, keys));
+        }
+        if keys.len() < RESIDENT_ITER_MIN_KEYS {
+            let mut values = self
+                .blocking
+                .run_resident(|| batch_get_resident(&self.snapshot, db_cf, self.prefix, keys))?;
+            if values.len() == keys.len() {
+                return Ok(values);
+            }
+            let rest = &keys[values.len()..];
+            let permit = self.blocking.acquire().await?;
+            values.extend(permit.run(|| batch_get(&self.snapshot, db_cf, self.prefix, rest))?);
             return Ok(values);
         }
-        let rest = &keys[values.len()..];
-        let permit = self.blocking.acquire().await?;
-        values.extend(permit.run(|| batch_get(&self.snapshot, db_cf, self.prefix, rest))?);
+
+        // Fast 1-key cold cutoff before sorting or opening a DBRawIterator so
+        // cold/uncached batches pay one memory-only probe before `MultiGet`.
+        let first_resident = self.blocking.run_resident(|| {
+            let read_options = resident_read_options(&self.snapshot);
+            let mut physical = Vec::with_capacity(self.prefix.bytes.len() + keys[0].len());
+            physical.extend_from_slice(&self.prefix.bytes);
+            physical.extend_from_slice(&keys[0]);
+            get_resident(db_cf, &read_options, &physical)
+        })?;
+        let Some(first_value) = first_resident else {
+            let permit = self.blocking.acquire().await?;
+            return permit.run(|| batch_get(&self.snapshot, db_cf, self.prefix, keys));
+        };
+
+        let mut values = vec![None; keys.len()];
+        values[0] = first_value;
+        let mut order: Vec<usize> = Vec::with_capacity(keys.len() - 1);
+        for (idx, key) in keys.iter().enumerate().skip(1) {
+            if *key == keys[0] {
+                values[idx] = values[0].clone();
+            } else {
+                order.push(idx);
+            }
+        }
+        if order.is_empty() {
+            return Ok(values);
+        }
+        order.sort_unstable_by(|&left, &right| keys[left].cmp(&keys[right]));
+
+        let mut chunk_start = 0;
+        while chunk_start < order.len() {
+            if chunk_start > 0 {
+                tokio::task::yield_now().await;
+            }
+            let chunk_end = (chunk_start + RESIDENT_PROBE_CHUNK_KEYS).min(order.len());
+            let chunk = &order[chunk_start..chunk_end];
+            let resolved = self.blocking.run_resident(|| {
+                batch_get_resident_sorted_chunk(
+                    &self.snapshot,
+                    db_cf,
+                    self.prefix,
+                    keys,
+                    chunk,
+                    &mut values,
+                )
+            })?;
+            if resolved < chunk.len() {
+                let remaining = &order[chunk_start + resolved..];
+                let missing_keys: Vec<Bytes> =
+                    remaining.iter().map(|&idx| keys[idx].clone()).collect();
+                let permit = self.blocking.acquire().await?;
+                let fetched =
+                    permit.run(|| batch_get(&self.snapshot, db_cf, self.prefix, &missing_keys))?;
+                for (&idx, value) in remaining.iter().zip(fetched) {
+                    values[idx] = value;
+                }
+                return Ok(values);
+            }
+            chunk_start = chunk_end;
+        }
         Ok(values)
     }
 
@@ -1008,8 +1078,9 @@ fn get(snapshot: &SnapshotWithThreadMode<'_, DB>, key: &[u8]) -> Result<Option<B
 /// through `read_options` (which carry it and the snapshot); `Ok(None)` means
 /// the read would need storage IO.
 ///
-/// Only single-key reads honor this tier: in the pinned RocksDB, batched
-/// `MultiGet` still reads uncached first data blocks from storage.
+/// Only single-key `Get` and `DBRawIterator` honor this tier: in the pinned
+/// RocksDB, batched `MultiGet` still reads uncached first data blocks from
+/// storage.
 fn get_resident(
     (database, cf): (&DB, &ColumnFamily),
     read_options: &ReadOptions,
@@ -1093,12 +1164,170 @@ fn batch_get_resident(
     Ok(values)
 }
 
-/// Largest batch probed inline. Per-key memory-only reads cost about 1.5x the
-/// CPU of one `MultiGet` and run without yielding on an async worker, so
-/// larger batches go straight to the blocking `MultiGet`. The cap still covers
-/// a default-beam metadata wave (about 200 `LeafCounter` keys), the batch the
-/// inline probe exists for.
-const MAX_RESIDENT_PROBE_KEYS: usize = 256;
+/// Minimum batch size where sorted `DBRawIterator` resident probing amortizes
+/// iterator setup over per-key `get_pinned_cf_opt` probes.
+const RESIDENT_ITER_MIN_KEYS: usize = 8;
+
+/// Maximum keys probed synchronously in one `run_resident` slice before
+/// yielding cooperatively back to the Tokio executor.
+const RESIDENT_PROBE_CHUNK_KEYS: usize = 256;
+
+/// Largest batch probed inline across cooperative chunks (covers both default
+/// leaf metadata waves and full `PARTITION_METADATA_BATCH` filtered waves).
+const MAX_RESIDENT_PROBE_KEYS: usize = MAX_BATCH_POINT_READS;
+
+/// Maximum forward `iter.next()` steps attempted before falling back to
+/// `iter.seek()` during sorted resident probing.
+const RESIDENT_ITER_MAX_NEXT_STEPS: usize = 6;
+
+/// Initial and maximum key cooldown before re-attempting `iter.next()` after
+/// falling back to `iter.seek()` on sparse key distributions.
+const RESIDENT_ITER_INITIAL_COOLDOWN: u8 = 16;
+const RESIDENT_ITER_MAX_COOLDOWN: u8 = 64;
+
+/// Probes a sorted chunk of caller indices `order` against `snapshot` using one
+/// memory-only `DBRawIterator` (`ReadTier::BlockCache`), storing resolved
+/// values into `values[idx]` (packing present values into one `BytesMut` slab)
+/// and returning how many entries of `order` were resolved before the first
+/// `Incomplete` miss.
+///
+/// Adjacent keys in `order` are deduplicated, and dense runs adaptively step
+/// forward with bounded `iter.next()` inside the already-pinned SST data block
+/// while sparser batches back off exponentially to `iter.seek()`.
+fn batch_get_resident_sorted_chunk(
+    snapshot: &SnapshotWithThreadMode<'_, DB>,
+    (database, cf): (&DB, &ColumnFamily),
+    prefix: &PhysicalPrefix,
+    keys: &[Bytes],
+    order: &[usize],
+    values: &mut [Option<Bytes>],
+) -> Result<usize> {
+    if order.is_empty() {
+        return Ok(0);
+    }
+    let mut read_options = resident_read_options(snapshot);
+    // Support caller-configured prefix extractors and hash-based memtables.
+    read_options.set_total_order_seek(true);
+    // Bound the iterator to the exclusive successor of the chunk's max physical
+    // key so absent keys past this chunk never step into colder key families or
+    // sibling `BackendNamespace`s sharing the same `DB`.
+    let last_key = &keys[order[order.len() - 1]];
+    let mut upper_bound = Vec::with_capacity(prefix.bytes.len() + last_key.len() + 1);
+    upper_bound.extend_from_slice(&prefix.bytes);
+    upper_bound.extend_from_slice(last_key);
+    upper_bound.push(0);
+    read_options.set_iterate_upper_bound(upper_bound);
+    let mut iter = database.raw_iterator_cf_opt(cf, read_options);
+    let prefix_len = prefix.bytes.len();
+    let mut physical = Vec::with_capacity(prefix_len + 64);
+    physical.extend_from_slice(&prefix.bytes);
+
+    let mut slab = BytesMut::new();
+    let mut present: Vec<(usize, usize, usize)> = Vec::new();
+    let mut positioned = false;
+    let mut next_cooldown = 0_u8;
+    let mut next_backoff = RESIDENT_ITER_INITIAL_COOLDOWN;
+    let mut pos = 0_usize;
+
+    while pos < order.len() {
+        let first_idx = order[pos];
+        let key = &keys[first_idx];
+        let mut group_end = pos + 1;
+        while group_end < order.len() && keys[order[group_end]] == *key {
+            group_end += 1;
+        }
+
+        physical.truncate(prefix_len);
+        physical.extend_from_slice(key);
+
+        if positioned && iter.key().is_some_and(|cur| cur >= physical.as_slice()) {
+            // Iterator is already at or past `physical` from an earlier lookup.
+        } else if positioned && next_cooldown == 0 {
+            let mut steps = 0_usize;
+            while steps < RESIDENT_ITER_MAX_NEXT_STEPS
+                && iter.key().is_some_and(|cur| cur < physical.as_slice())
+            {
+                iter.next();
+                steps += 1;
+            }
+            match iter.key() {
+                Some(cur) if cur >= physical.as_slice() => {
+                    next_backoff = RESIDENT_ITER_INITIAL_COOLDOWN;
+                }
+                Some(_) => {
+                    next_cooldown = next_backoff;
+                    next_backoff = next_backoff
+                        .saturating_mul(2)
+                        .min(RESIDENT_ITER_MAX_COOLDOWN);
+                    iter.seek(&physical);
+                }
+                None => match iter.status() {
+                    Ok(()) => {
+                        // Clean EOF: every remaining sorted key is absent.
+                        pos = order.len();
+                        break;
+                    }
+                    Err(error) if error.kind() == RocksErrorKind::Incomplete => {
+                        // Stepping forward crossed into an uncached intermediate
+                        // block; seek directly to `physical` so an unrequested
+                        // skipped block never aborts a resident target key.
+                        next_cooldown = next_backoff;
+                        next_backoff = next_backoff
+                            .saturating_mul(2)
+                            .min(RESIDENT_ITER_MAX_COOLDOWN);
+                        iter.seek(&physical);
+                    }
+                    Err(error) => return Err(map_operation_error(error)),
+                },
+            }
+        } else {
+            next_cooldown = next_cooldown.saturating_sub(1);
+            iter.seek(&physical);
+            positioned = true;
+        }
+
+        match iter.item() {
+            Some((found_key, found_val)) => {
+                if found_key == physical.as_slice() {
+                    if present.is_empty() {
+                        present.reserve(order.len());
+                    }
+                    if slab.capacity() == 0 && !found_val.is_empty() {
+                        let initial = order
+                            .len()
+                            .saturating_mul(found_val.len().max(24))
+                            .min(4 * 1024 * 1024);
+                        slab.reserve(initial.max(found_val.len()));
+                    }
+                    let start = slab.len();
+                    slab.extend_from_slice(found_val);
+                    let end = slab.len();
+                    for &idx in &order[pos..group_end] {
+                        present.push((idx, start, end));
+                    }
+                }
+                pos = group_end;
+            }
+            None => match iter.status() {
+                Ok(()) => {
+                    // Clean EOF: every remaining sorted key is absent.
+                    pos = order.len();
+                    break;
+                }
+                Err(error) if error.kind() == RocksErrorKind::Incomplete => break,
+                Err(error) => return Err(map_operation_error(error)),
+            },
+        }
+    }
+
+    if !present.is_empty() {
+        let frozen = slab.freeze();
+        for (idx, start, end) in present {
+            values[idx] = Some(frozen.slice(start..end));
+        }
+    }
+    Ok(pos)
+}
 
 /// Scatters deduplicated native multi-get results back to caller positions,
 /// packing all present values for the chunk into one contiguous `BytesMut` slab.
@@ -1955,6 +2184,301 @@ mod tests {
             None
         );
         drop(reader);
+        backend.shutdown().await;
+    }
+
+    /// Sorted `DBRawIterator` resident probing serves batches of 8..=1,024
+    /// resident keys (including >256-key multi-chunk batches, unsorted order,
+    /// duplicates, and absent keys) with zero storage block reads, and falls
+    /// back cleanly to `MultiGet` without losing snapshot consistency when
+    /// blocks are uncached.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sorted_resident_probe_handles_large_batches_duplicates_and_cold_fallback() {
+        use rocksdb::perf::{PerfContext, PerfMetric, PerfStatsLevel, set_perf_stats};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let make_options = || {
+            let mut options = Options::default();
+            options.create_if_missing(true);
+            options.set_compression_type(rocksdb::DBCompressionType::None);
+            let mut table = rocksdb::BlockBasedOptions::default();
+            // Fresh block cache per open so reopen tests start genuinely cold.
+            table.set_block_cache(&rocksdb::Cache::new_lru_cache(16 << 20));
+            table.set_block_size(1024);
+            options.set_block_based_table_factory(&table);
+            options
+        };
+        let value_for = |i: u32| Bytes::from(format!("val-{i:05}-{}", "x".repeat(120)));
+
+        let db = Arc::new(open_database(&make_options(), dir.path()).expect("open rocksdb"));
+        let backend = RocksDbBackend::new(
+            Arc::clone(&db),
+            BackendNamespace::new("sorted-probe").expect("namespace"),
+        )
+        .expect("backend");
+
+        // Write 700 keys (spanning >90 1 KiB SST data blocks) plus an empty value, then flush + compact.
+        let mut writer = backend.begin_write().await.expect("begin seed");
+        let total = 700_u32;
+        for i in 0..total {
+            writer
+                .put(Bytes::from(format!("lc/{i:05}")), value_for(i))
+                .await
+                .expect("put");
+        }
+        writer
+            .put(Bytes::from_static(b"lc/00255e"), Bytes::new())
+            .await
+            .expect("put empty val");
+        writer.commit().await.expect("commit");
+        db.flush().expect("flush");
+        db.compact_range(None::<&[u8]>, None::<&[u8]>);
+        drop(backend);
+        drop(db);
+
+        // Reopen with a brand-new cold block cache.
+        let db = Arc::new(open_database(&make_options(), dir.path()).expect("reopen"));
+        let backend = RocksDbBackend::new(
+            Arc::clone(&db),
+            BackendNamespace::new("sorted-probe").expect("namespace"),
+        )
+        .expect("backend");
+
+        // Build an unsorted 606-key batch (> 256 chunk size) with duplicates
+        // (including duplicates of keys[0] and duplicates straddling the
+        // 256-key chunk boundary), an empty value, absent keys (including past
+        // EOF), and verify exact results across cold/warm/partial paths.
+        let mut keys = Vec::new();
+        let mut expected = Vec::new();
+        for step in (0..600_u32).rev() {
+            keys.push(Bytes::from(format!("lc/{step:05}")));
+            expected.push(Some(value_for(step)));
+        }
+        // Duplicate of keys[0], duplicate straddling the 256-key chunk boundary
+        // (index 255 & 256 in sorted order), empty value, absent in-range, absent past EOF.
+        keys.push(keys[0].clone());
+        expected.push(expected[0].clone());
+        keys.push(Bytes::from_static(b"lc/00255"));
+        expected.push(Some(value_for(255)));
+        keys.push(Bytes::from_static(b"lc/00255"));
+        expected.push(Some(value_for(255)));
+        keys.push(Bytes::from_static(b"lc/00255e"));
+        expected.push(Some(Bytes::new()));
+        keys.push(Bytes::from_static(b"lc/00042a"));
+        expected.push(None);
+        keys.push(Bytes::from_static(b"zz/past-eof"));
+        expected.push(None);
+        assert!(keys.len() > RESIDENT_PROBE_CHUNK_KEYS);
+        assert!(keys.len() <= MAX_RESIDENT_PROBE_KEYS);
+
+        // 1. Cold read falls back cleanly to MultiGet and populates the block cache.
+        let mut cold = backend.begin_read().await.expect("begin cold");
+        assert_eq!(
+            cold.batch_get(keys.clone()).await.expect("cold batch"),
+            expected
+        );
+        drop(cold);
+
+        // 2. Direct sorted-chunk resident probe on the warm cache performs zero block reads.
+        let prefix = PhysicalPrefix::new(&BackendNamespace::new("sorted-probe").expect("ns"));
+        let cf = default_column_family(&db).expect("cf");
+        let snap = db.snapshot();
+        let mut order: Vec<usize> = (0..keys.len()).collect();
+        order.sort_unstable_by(|&a, &b| keys[a].cmp(&keys[b]));
+        let mut probed = vec![None; keys.len()];
+        set_perf_stats(PerfStatsLevel::EnableCount);
+        let mut perf = PerfContext::default();
+        perf.reset();
+        let resolved =
+            batch_get_resident_sorted_chunk(&snap, (&db, cf), &prefix, &keys, &order, &mut probed)
+                .expect("warm sorted probe");
+        let block_reads = perf.metric(PerfMetric::BlockReadCount);
+        set_perf_stats(PerfStatsLevel::Disable);
+        assert_eq!(resolved, order.len());
+        assert_eq!(
+            block_reads, 0,
+            "warm sorted probe must perform zero block reads"
+        );
+        assert_eq!(probed, expected);
+
+        // 3. Warm `batch_get` across multiple cooperative chunks, all-equal-to-key[0]
+        //    (`order.is_empty()`), and > MAX_RESIDENT_PROBE_KEYS (1,025 keys).
+        let mut warm = backend.begin_read().await.expect("begin warm");
+        assert_eq!(
+            warm.batch_get(keys.clone()).await.expect("warm batch"),
+            expected
+        );
+        let all_same = vec![Bytes::from_static(b"lc/00010"); 12];
+        assert_eq!(
+            warm.batch_get(all_same).await.expect("all same"),
+            vec![Some(value_for(10)); 12]
+        );
+        let over_cap: Vec<Bytes> = (0..1_025_u32)
+            .map(|i| Bytes::from(format!("lc/{:05}", i % total)))
+            .collect();
+        let over_expected: Vec<Option<Bytes>> =
+            (0..1_025_u32).map(|i| Some(value_for(i % total))).collect();
+        assert_eq!(
+            warm.batch_get(over_cap).await.expect("over cap"),
+            over_expected
+        );
+        drop(warm);
+        drop(snap);
+        drop(backend);
+        drop(db);
+
+        // 4. Partial-chunk and mid-multi-chunk fallback: reopen with a fresh cold
+        //    block cache, warm ONLY early SST data blocks (`lc/00000..00299`),
+        //    leaving later SST blocks (`lc/00660..00699`) strictly uncached.
+        let db = Arc::new(open_database(&make_options(), dir.path()).expect("reopen partial"));
+        let backend = RocksDbBackend::new(
+            Arc::clone(&db),
+            BackendNamespace::new("sorted-probe").expect("namespace"),
+        )
+        .expect("backend");
+        let mut warm_head = backend.begin_read().await.expect("warm head");
+        for i in 0..300_u32 {
+            assert_eq!(
+                warm_head
+                    .get(Bytes::from(format!("lc/{i:05}")))
+                    .await
+                    .expect("warm key"),
+                Some(value_for(i))
+            );
+        }
+        drop(warm_head);
+        let cf_p = default_column_family(&db).expect("cf_p");
+        let snap_p = db.snapshot();
+        let partial_keys: Vec<Bytes> = [0_u32, 1, 2, 3, 4, 5, 695, 696, 697, 698, 699]
+            .into_iter()
+            .map(|i| Bytes::from(format!("lc/{i:05}")))
+            .collect();
+        let partial_ord: Vec<usize> = (0..partial_keys.len()).collect();
+        let mut partial_out = vec![None; partial_keys.len()];
+        set_perf_stats(PerfStatsLevel::EnableCount);
+        let mut perf_p = PerfContext::default();
+        perf_p.reset();
+        let partial_resolved = batch_get_resident_sorted_chunk(
+            &snap_p,
+            (&db, cf_p),
+            &prefix,
+            &partial_keys,
+            &partial_ord,
+            &mut partial_out,
+        )
+        .expect("partial chunk probe");
+        let partial_reads = perf_p.metric(PerfMetric::BlockReadCount);
+        set_perf_stats(PerfStatsLevel::Disable);
+        assert_eq!(
+            partial_reads, 0,
+            "partial probe must perform zero block reads"
+        );
+        assert!(
+            partial_resolved > 0 && partial_resolved < partial_ord.len(),
+            "expected partial resolution (got {partial_resolved}/{})",
+            partial_ord.len()
+        );
+        // Multi-chunk batch (320 keys: chunk 0 = 256 warm keys, chunk 1 hits cold keys 660..699).
+        let mut multi_keys: Vec<Bytes> = (0..280_u32)
+            .map(|i| Bytes::from(format!("lc/{i:05}")))
+            .collect();
+        let mut multi_expected: Vec<Option<Bytes>> =
+            (0..280_u32).map(|i| Some(value_for(i))).collect();
+        for i in 660..700_u32 {
+            multi_keys.push(Bytes::from(format!("lc/{i:05}")));
+            multi_expected.push(Some(value_for(i)));
+        }
+        let mut r_partial = backend.begin_read().await.expect("r_partial");
+        assert_eq!(
+            r_partial
+                .batch_get(multi_keys)
+                .await
+                .expect("mid-multi-chunk fallback"),
+            multi_expected
+        );
+        drop(r_partial);
+        drop(snap_p);
+
+        // 5. With cache disabled, sorted resident probe stops with zero block reads
+        //    and `batch_get` still returns exact values via fallback.
+        let dir2 = tempfile::tempdir().expect("tempdir2");
+        let mut no_cache_opts = Options::default();
+        no_cache_opts.create_if_missing(true);
+        let mut no_cache_table = rocksdb::BlockBasedOptions::default();
+        no_cache_table.disable_cache();
+        no_cache_opts.set_block_based_table_factory(&no_cache_table);
+        {
+            let db2 = open_database(&no_cache_opts, dir2.path()).expect("open2");
+            let be2 = RocksDbBackend::new(
+                Arc::new(db2),
+                BackendNamespace::new("sorted-probe").expect("ns"),
+            )
+            .expect("be2");
+            let mut w = be2.begin_write().await.expect("w");
+            for i in 0..20_u32 {
+                w.put(
+                    Bytes::from(format!("k{i:02}")),
+                    Bytes::from(format!("v{i:02}")),
+                )
+                .await
+                .expect("put");
+            }
+            w.commit().await.expect("commit");
+            be2.shutdown().await;
+        }
+        let db2 = Arc::new(open_database(&no_cache_opts, dir2.path()).expect("reopen2"));
+        db2.flush().expect("flush2");
+        let be2 = RocksDbBackend::new(
+            Arc::clone(&db2),
+            BackendNamespace::new("sorted-probe").expect("ns"),
+        )
+        .expect("be2");
+        // Put one memtable key so keys[0] passes the 1-key pre-probe, forcing the
+        // sorted iterator to encounter uncached flushed SST blocks.
+        let mut w = be2.begin_write().await.expect("w mem");
+        w.put(Bytes::from_static(b"a_mem"), Bytes::from_static(b"m"))
+            .await
+            .expect("put mem");
+        w.commit().await.expect("commit mem");
+
+        let mut mixed_keys = vec![Bytes::from_static(b"a_mem")];
+        let mut mixed_expected = vec![Some(Bytes::from_static(b"m"))];
+        for i in 0..12_u32 {
+            mixed_keys.push(Bytes::from(format!("k{i:02}")));
+            mixed_expected.push(Some(Bytes::from(format!("v{i:02}"))));
+        }
+        let cf2 = default_column_family(&db2).expect("cf2");
+        let snap2 = db2.snapshot();
+        let ord2: Vec<usize> = (0..mixed_keys.len()).collect();
+        let mut out2 = vec![None; mixed_keys.len()];
+        set_perf_stats(PerfStatsLevel::EnableCount);
+        let mut perf2 = PerfContext::default();
+        perf2.reset();
+        let res2 = batch_get_resident_sorted_chunk(
+            &snap2,
+            (&db2, cf2),
+            &prefix,
+            &mixed_keys,
+            &ord2,
+            &mut out2,
+        )
+        .expect("no-cache probe");
+        let reads2 = perf2.metric(PerfMetric::BlockReadCount);
+        set_perf_stats(PerfStatsLevel::Disable);
+        assert_eq!(reads2, 0, "cold sorted probe must perform zero block reads");
+        assert!(
+            res2 < ord2.len(),
+            "cold flushed keys must stop the resident probe"
+        );
+
+        let mut r2 = be2.begin_read().await.expect("r2");
+        assert_eq!(
+            r2.batch_get(mixed_keys).await.expect("mixed fallback"),
+            mixed_expected
+        );
+        drop(r2);
+        drop(snap2);
+        be2.shutdown().await;
         backend.shutdown().await;
     }
 }

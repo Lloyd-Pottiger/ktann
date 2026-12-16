@@ -714,6 +714,99 @@ async fn scan_uses_total_order_with_a_hash_memtable() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn batch_get_uses_total_order_with_prefix_extractor_and_hash_memtable() {
+    let directory = tempfile::tempdir().expect("temporary database directory");
+    let namespace = BackendNamespace::new([]).expect("namespace");
+    let physical_prefix_bytes = b"\0ktann-rocksdb".len() + 1;
+    let mut options = Options::default();
+    options.create_if_missing(true);
+    options.set_prefix_extractor(SliceTransform::create_fixed_prefix(
+        physical_prefix_bytes + 1,
+    ));
+    options.set_allow_concurrent_memtable_write(false);
+    options.set_memtable_factory(MemtableFactory::HashSkipList {
+        bucket_count: 1_000,
+        height: 4,
+        branching_factor: 4,
+    });
+    let mut table = rocksdb::BlockBasedOptions::default();
+    table.set_bloom_filter(10.0, false);
+    table.set_whole_key_filtering(false);
+    options.set_block_based_table_factory(&table);
+    let database = Arc::new(open_database_with(directory.path(), &options));
+    let backend = RocksDbBackend::new(Arc::clone(&database), namespace).expect("backend");
+
+    // Seed 10 keys across distinct 1-byte prefixes so `batch_get` exercises the
+    // sorted `DBRawIterator` resident probe (`>= 8` keys) across prefix buckets.
+    let mut seed = backend.begin_write().await.expect("begin seed");
+    for prefix_byte in b'a'..=b'j' {
+        let k = Bytes::from(vec![prefix_byte, b'/', b'1']);
+        let v = Bytes::from(vec![prefix_byte]);
+        seed.put(k, v).await.expect("put");
+    }
+    seed.commit().await.expect("commit seed");
+
+    // Mix present prefixes, absent prefixes (`0/`, `e2`->`m/`, `z/`), unsorted order.
+    let query = vec![
+        key(b"j/1"),
+        key(b"0/absent"),
+        key(b"a/1"),
+        key(b"m/absent"),
+        key(b"c/1"),
+        key(b"e/1"),
+        key(b"g/1"),
+        key(b"b/1"),
+        key(b"d/1"),
+        key(b"f/1"),
+        key(b"h/1"),
+        key(b"i/1"),
+        key(b"z/absent"),
+    ];
+    let expected = vec![
+        Some(key(b"j")),
+        None,
+        Some(key(b"a")),
+        None,
+        Some(key(b"c")),
+        Some(key(b"e")),
+        Some(key(b"g")),
+        Some(key(b"b")),
+        Some(key(b"d")),
+        Some(key(b"f")),
+        Some(key(b"h")),
+        Some(key(b"i")),
+        None,
+    ];
+
+    // 1. Memtable-resident (HashSkipList + prefix_extractor).
+    let mut read_mem = backend.begin_read().await.expect("begin read mem");
+    assert_eq!(
+        read_mem.batch_get(query.clone()).await.expect("mem batch"),
+        expected
+    );
+    drop(read_mem);
+
+    // 2. Flushed SST with prefix bloom filter (warmed in block cache).
+    database.flush().expect("flush");
+    let mut read_cold = backend.begin_read().await.expect("begin read cold");
+    assert_eq!(
+        read_cold
+            .batch_get(query.clone())
+            .await
+            .expect("cold sst batch"),
+        expected
+    );
+    drop(read_cold);
+    let mut read_warm = backend.begin_read().await.expect("begin read warm");
+    assert_eq!(
+        read_warm.batch_get(query).await.expect("warm sst batch"),
+        expected
+    );
+    drop(read_warm);
+    backend.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn batch_scan_matches_single_scan_oracle_across_edge_cases() {
     let directory = tempfile::tempdir().expect("temporary database directory");
     let namespace = BackendNamespace::new("ktann-batch-scan-oracle").expect("namespace");
