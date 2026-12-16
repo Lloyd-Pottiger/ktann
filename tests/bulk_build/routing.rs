@@ -550,7 +550,9 @@ async fn verify_detects_unvisited_multi_parent_dag_edge() {
     write.put(dup_key, dup_val).await.unwrap();
     write.commit().await.unwrap();
 
-    // Index::verify audits every edge offline and reports Membership on the multi-parent child.
+    // Index::verify audits every edge offline via O(1) edge conservation and
+    // reports an aggregate Membership issue for the multi-parent DAG edge
+    // (in addition to `dst_parent`'s local count/child_digest mismatches).
     let report = index.verify(VerifyOptions::default()).await.unwrap();
     assert!(report.complete);
     assert!(
@@ -558,8 +560,8 @@ async fn verify_detects_unvisited_multi_parent_dag_edge() {
             .issues
             .iter()
             .any(|issue| issue.kind == VerifyIssueKind::Membership
-                && issue.partition_key == Some(borrowed_pk)),
-        "expected Membership issue for multi-parent DAG child {borrowed_pk:?}: {report:?}"
+                && issue.partition_key.is_none()),
+        "expected aggregate edge-conservation Membership issue for multi-parent DAG child {borrowed_pk:?}: {report:?}"
     );
     runtime.shutdown().await.unwrap();
 }

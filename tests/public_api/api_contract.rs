@@ -7,8 +7,9 @@ use std::sync::Arc;
 use bytes::Bytes;
 use ktann::api::{
     CompareOp, DataType, Error, ErrorKind, FieldId, FieldSchema, IndexConfig, IndexName, Metric,
-    Mutation, PayloadProjection, Predicate, Record, RuntimeConfig, SearchBudgets, SearchOptions,
-    SearchRequest, Value, VerifyMode, VerifyOptions, validate_mutations,
+    Mutation, PartitionKey, PayloadProjection, Predicate, Record, RuntimeConfig, SearchBudgets,
+    SearchOptions, SearchRequest, TreeId, Value, VerifyMode, VerifyOptions, VerifyShardRange,
+    VerifyShardSummary, validate_mutations,
 };
 
 fn assert_invalid<T>(result: ktann::api::Result<T>) {
@@ -445,6 +446,13 @@ fn sensitive_public_values_have_redacted_debug() -> ktann::api::Result<()> {
         )
         .contains("secret-payload")
     );
+    let shard_range = VerifyShardRange::Records {
+        start: Some(Bytes::from_static(b"secret-start")),
+        end: Some(Bytes::from_static(b"secret-end")),
+    };
+    let range_debug = format!("{shard_range:?}");
+    assert!(!range_debug.contains("secret-start"));
+    assert!(!range_debug.contains("secret-end"));
     Ok(())
 }
 
@@ -455,8 +463,12 @@ fn owned_public_values_are_send_and_sync() {
     assert_send_sync::<Record>();
     assert_send_sync::<SearchRequest>();
     assert_send_sync::<RuntimeConfig>();
+    assert_send_sync::<TreeId>();
+    assert_send_sync::<PartitionKey>();
     assert_send_sync::<VerifyMode>();
     assert_send_sync::<VerifyOptions>();
+    assert_send_sync::<VerifyShardRange>();
+    assert_send_sync::<VerifyShardSummary>();
     assert_send_sync::<Error>();
 }
 

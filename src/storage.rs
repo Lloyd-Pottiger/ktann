@@ -92,10 +92,12 @@ pub mod keys {
         LEAF_COUNTER_KEY_LEN, MANIFEST_KEY_LEN, PARTITION_CHILD_KEY_LEN,
         PARTITION_METADATA_KEY_LEN, PartitionMetaKey, PartitionMetaKind, TREE_REVERSE_KEY_LEN,
         child_delta_epoch_range, child_delta_prefix, child_entry_range, encode_key,
-        encode_partition_meta_keys_slab, encode_record_keys, leaf_body_range,
-        leaf_counter_precedes, leaf_entry_range, location_key_len, parse_raw_child_delta_key,
-        serving_data_range, successor, tree_key_hash, tree_leaf_counter_range,
-        tree_manifest_key_len, tree_manifest_plan_range, tree_partition_range,
+        encode_partition_meta_keys_slab, encode_record_keys, key_reaches_partition,
+        leaf_body_range, leaf_counter_precedes, leaf_entry_range, location_key_len,
+        parse_raw_child_delta_key, partition_slice_ranges, record_group_slice, serving_data_range,
+        successor, tree_key_hash, tree_leaf_counter_range, tree_manifest_key_len,
+        tree_manifest_plan_range, tree_partition_range, tree_reverse_precedes, tree_reverse_range,
+        verify_full_segments, verify_metadata_segments,
     };
 }
 

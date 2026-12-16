@@ -22,12 +22,7 @@ pub use bulk::{
 pub(crate) use config::MAX_DIMENSION;
 pub use config::{IndexConfig, RuntimeConfig};
 pub use error::{Error, ErrorKind, Result};
-#[cfg(feature = "test-support")]
-#[doc(hidden)]
-pub use identifiers::TreeId;
-#[cfg(not(feature = "test-support"))]
-pub(crate) use identifiers::TreeId;
-pub use identifiers::{FieldId, IndexName, LogicalIndexId, PartitionKey};
+pub use identifiers::{FieldId, IndexName, LogicalIndexId, PartitionKey, TreeId};
 pub use index::Index;
 pub use operation::{
     GetOptions, Mutation, MutationOutcome, OperationOptions, UpsertResult, validate_mutations,
@@ -40,9 +35,11 @@ pub use search::{
     SearchBudgetExhaustion, SearchBudgetUsage, SearchBudgets, SearchHit, SearchOptions,
     SearchOutcome, SearchRequest,
 };
+pub(crate) use verify::MAX_ISSUES as MAX_VERIFY_ISSUES;
 pub use verify::{
     VerifyIssue, VerifyIssueKind, VerifyMode, VerifyObjectCounts, VerifyOptions,
-    VerifyPartitionStateCounts, VerifyReport, VerifyTopology,
+    VerifyPartitionStateCounts, VerifyReport, VerifyShardRange, VerifyShardSummary, VerifyTopology,
+    merge_verify_shards,
 };
 
 pub(crate) use record::{MAX_PAYLOAD_BYTES, MAX_RECORD_ID_BYTES};

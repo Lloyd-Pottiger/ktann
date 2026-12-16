@@ -62,20 +62,69 @@ impl CurrentGroup {
     }
 }
 
+/// Commutative `O(1)`-RAM Record–Location–Leaf conservation accumulators,
+/// shared by single-process `Index::verify` and distributed shard reduction.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct RecordConservation {
+    pub(crate) record_count: u64,
+    pub(crate) leaf_count: u64,
+    pub(crate) record_membership_sum: MultisetDigest,
+    pub(crate) leaf_membership_sum: MultisetDigest,
+    pub(crate) record_projection_sum: MultisetDigest,
+    pub(crate) leaf_projection_sum: MultisetDigest,
+    /// Disabled only if a stored `VectorRecord` failed re-projection (already
+    /// reported as `RecordProjectionMismatch`), avoiding duplicate cascades.
+    pub(crate) projection_check_valid: bool,
+}
+
+impl Default for RecordConservation {
+    fn default() -> Self {
+        Self {
+            record_count: 0,
+            leaf_count: 0,
+            record_membership_sum: MultisetDigest::ZERO,
+            leaf_membership_sum: MultisetDigest::ZERO,
+            record_projection_sum: MultisetDigest::ZERO,
+            leaf_projection_sum: MultisetDigest::ZERO,
+            projection_check_valid: true,
+        }
+    }
+}
+
+impl RecordConservation {
+    /// Folds another disjoint shard's record/leaf conservation accumulators
+    /// into `self`.
+    pub(crate) fn merge(&mut self, other: &Self) {
+        self.record_count = self.record_count.saturating_add(other.record_count);
+        self.leaf_count = self.leaf_count.saturating_add(other.leaf_count);
+        self.record_membership_sum += other.record_membership_sum;
+        self.leaf_membership_sum += other.leaf_membership_sum;
+        self.record_projection_sum += other.record_projection_sum;
+        self.leaf_projection_sum += other.leaf_projection_sum;
+        self.projection_check_valid &= other.projection_check_valid;
+    }
+
+    /// Evaluates exact cross-range conservation between `RecordGroup` and
+    /// `LeafEntry`, invoking `emit` for any aggregate mismatch.
+    pub(crate) fn check(&self, mut emit: impl FnMut(VerifyIssueKind)) {
+        if self.record_count != self.leaf_count
+            || self.record_membership_sum != self.leaf_membership_sum
+        {
+            emit(VerifyIssueKind::Membership);
+        } else if self.projection_check_valid
+            && self.record_projection_sum != self.leaf_projection_sum
+        {
+            emit(VerifyIssueKind::RecordProjectionMismatch);
+        }
+    }
+}
+
 /// `O(1)`-RAM streaming Record–Location–Leaf conservation ledger.
 pub(super) struct RecordLedger {
     rabitq_len: usize,
     current: Option<CurrentGroup>,
     groups_finalized: bool,
-    record_count: u64,
-    leaf_count: u64,
-    record_membership_sum: MultisetDigest,
-    leaf_membership_sum: MultisetDigest,
-    record_projection_sum: MultisetDigest,
-    leaf_projection_sum: MultisetDigest,
-    /// Disabled only if a stored `VectorRecord` failed re-projection (already
-    /// reported as `RecordProjectionMismatch`), avoiding duplicate cascades.
-    projection_check_valid: bool,
+    conservation: RecordConservation,
 }
 
 impl RecordLedger {
@@ -88,13 +137,7 @@ impl RecordLedger {
             rabitq_len,
             current: None,
             groups_finalized: false,
-            record_count: 0,
-            leaf_count: 0,
-            record_membership_sum: MultisetDigest::ZERO,
-            leaf_membership_sum: MultisetDigest::ZERO,
-            record_projection_sum: MultisetDigest::ZERO,
-            leaf_projection_sum: MultisetDigest::ZERO,
-            projection_check_valid: true,
+            conservation: RecordConservation::default(),
         })
     }
 
@@ -158,10 +201,16 @@ impl RecordLedger {
             return;
         };
         let fields_fp = entry_fingerprint(fields);
-        self.leaf_count = self.leaf_count.saturating_add(1);
-        self.leaf_membership_sum += membership_hash(tree_id, partition, id);
-        self.leaf_projection_sum +=
+        self.conservation.leaf_count = self.conservation.leaf_count.saturating_add(1);
+        self.conservation.leaf_membership_sum += membership_hash(tree_id, partition, id);
+        self.conservation.leaf_projection_sum +=
             projection_hash(tree_id, partition, id, fields_fp, tree_key_hash);
+    }
+
+    /// Consumes this ledger and returns its commutative conservation
+    /// accumulators for distributed shard reduction.
+    pub(super) fn into_conservation(self) -> RecordConservation {
+        self.conservation
     }
 
     /// Verifies exact cross-range conservation between `RecordGroup` and
@@ -170,15 +219,8 @@ impl RecordLedger {
         if cx.truncated() {
             return;
         }
-        if self.record_count != self.leaf_count
-            || self.record_membership_sum != self.leaf_membership_sum
-        {
-            cx.issue(VerifyIssueKind::Membership, None, None, None);
-        } else if self.projection_check_valid
-            && self.record_projection_sum != self.leaf_projection_sum
-        {
-            cx.issue(VerifyIssueKind::RecordProjectionMismatch, None, None, None);
-        }
+        self.conservation
+            .check(|kind| cx.issue(kind, None, None, None));
     }
 
     /// Ensures `self.current` tracks `id`, flushing the previous adjacent group
@@ -218,11 +260,12 @@ impl RecordLedger {
             cx.issue(VerifyIssueKind::Membership, None, None, Some(group.id));
             return;
         };
-        self.record_count = self.record_count.saturating_add(1);
-        self.record_membership_sum += membership_hash(loc_tree_id, loc_leaf, &group.id);
+        self.conservation.record_count = self.conservation.record_count.saturating_add(1);
+        self.conservation.record_membership_sum +=
+            membership_hash(loc_tree_id, loc_leaf, &group.id);
         match group.projection {
             Some((rec_tree_key_hash, fields_fp)) => {
-                self.record_projection_sum += projection_hash(
+                self.conservation.record_projection_sum += projection_hash(
                     loc_tree_id,
                     loc_leaf,
                     &group.id,
@@ -231,7 +274,7 @@ impl RecordLedger {
                 );
             }
             None => {
-                self.projection_check_valid = false;
+                self.conservation.projection_check_valid = false;
             }
         }
     }

@@ -200,12 +200,14 @@ Drop atomically range-clears the Logical Index's entire owned keyspace
 Retries recover from persistent lifecycle state without affecting a same-name
 replacement.
 
-Verify provides bounded, read-only audits (`verify`, `verify_tree`, and
-`verify_partition`) and never repairs data. Full-index `verify` streams
-record-to-leaf conservation in `O(1)` record memory and supports both
-single-snapshot live audits and `Quiescent` page-boundary snapshot renewal for
-paused or read-only large clusters; `verify_partition` verifies 100% bit-exact
-RaBitQ codes per leaf within one short snapshot.
+Verify provides bounded, read-only audits (`verify`, `verify_tree`,
+`verify_partition`, and distributed `plan_verify_shards` / `verify_shard` /
+`merge_verify_shards`) and never repairs data. Full-index and single-tree
+audits stream directory, topology, transition, and record conservation in
+`O(1)` resident RAM and support both single-snapshot live audits and
+`Quiescent` page-boundary snapshot renewal for paused or read-only large
+clusters; `verify_partition` verifies 100% bit-exact RaBitQ codes per leaf
+within one short snapshot for live sampling.
 
 ### 6.7 Bulk Build
 

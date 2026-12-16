@@ -1,34 +1,42 @@
-//! Bounded read-only verification of a Logical Index, one tree, or one partition.
+//! Bounded read-only verification of a Logical Index, one tree, one partition,
+//! or one distributed keyspace shard.
 //!
-//! [`verify`], [`verify_tree`], and [`verify_partition`] implement the
-//! verification contracts of ADR 0019 and `docs/design/runtime-operations.md` §6:
+//! [`verify`], [`verify_tree`], [`verify_partition`], and [`verify_shard`]
+//! implement the verification contracts of ADR 0019 and
+//! `docs/design/runtime-operations.md` §6:
 //!
-//! - [`verify`] streams the full index-owned keyspace in `O(1)` record-ledger
-//!   memory: adjacent `RecordGroup` entries validate exact `Record`+`Location`
-//!   pairing and orphan `Payload` absence immediately, while two commutative
-//!   128-bit wrapping sums (`membership_sum` and `projection_sum`) plus exact
-//!   counts prove 1-to-1 `(Record, Location, LeafEntry)` membership,
-//!   non-Tree-Key field projection equality, and
-//!   `VectorRecord -> TreeKey <-> RecordLocation.tree_id` agreement across
-//!   `RecordGroup` and `Partition`. `TreeManifest` (`0x03`)
-//!   and `TreeReverse` (`0x04 / [tree_id]`) bijection, tree topology, exact
-//!   counts, `ChildEntry` digests, `ChildDelta` windows, and `KeyAllocator`
-//!   high-water marks are audited in the same ordered pass. Under
-//!   [`VerifyMode::SingleSnapshot`], one backend read transaction pins the whole
-//!   audit; under [`VerifyMode::Quiescent`], [`SnapshotReader`] proactively
-//!   renews the read snapshot at scan-page boundaries (re-validating the Active
-//!   `IndexManifest` each time) so large audits complete on short-snapshot
-//!   backends such as FoundationDB when writes are paused.
+//! - [`verify`] streams the full index-owned keyspace in strictly `O(1)`
+//!   record-ledger and topology-ledger memory: adjacent `RecordGroup` entries
+//!   validate exact `Record`+`Location` pairing and orphan `Payload` absence
+//!   immediately, while commutative 128-bit wrapping [`MultisetDigest`] sums
+//!   plus exact counts prove 1-to-1 `(Record, Location, LeafEntry)` membership,
+//!   non-Tree-Key field projection equality, `VectorRecord -> TreeKey <->
+//!   RecordLocation.tree_id` agreement, `TreeManifest` (`0x03`) <->
+//!   `TreeReverse` (`0x04`) bijection, root conservation, unique incoming
+//!   level-decreasing child edges (spanning reachability), and
+//!   `DrainingSplit`/`ReceivingSplit` pairing without buffering per-record,
+//!   per-tree, or per-partition maps. Exact per-partition counts, `ChildEntry`
+//!   digests, `ChildDelta` windows, and `KeyAllocator` high-water marks are
+//!   audited in the same ordered pass. Under [`VerifyMode::SingleSnapshot`],
+//!   one backend read transaction pins the whole audit; under
+//!   [`VerifyMode::Quiescent`], [`SnapshotReader`] proactively renews the read
+//!   snapshot at scan-page boundaries (re-validating the Active `IndexManifest`
+//!   each time) so large audits complete on short-snapshot backends such as
+//!   FoundationDB when writes are paused.
 //! - [`verify_tree`] resolves a single Tree Key's `TreeManifest` to its
 //!   `TreeId` and audits its `TreeReverse`, `LeafCounter`s, partition bodies,
-//!   topology, and counts without scanning unrelated trees or the `RecordGroup`
-//!   family.
+//!   topology, and counts in `O(1)` RAM without scanning unrelated trees or
+//!   the `RecordGroup` family.
 //! - [`verify_partition`] resolves the Tree Key's `TreeManifest` and
 //!   `TreeReverse`, audits one partition in a single short read snapshot, and,
 //!   for a Leaf Partition, performs a batched read of every entry's
 //!   `VectorRecord` and `RecordLocation` to verify bidirectional location
 //!   agreement, exact Tree Key and non-Tree-Key field projections, and 100%
 //!   bit-exact RaBitQ code bytes against the leaf's `LeafCenter`.
+//! - [`verify_shard`], [`plan_verify_shards`], and [`merge_verify_shards`]
+//!   decompose the same `O(1)`-RAM conservation audit across disjoint
+//!   `Metadata`, `Records`, and `Partitions` ranges for parallel multi-worker
+//!   verification at 1B–10B scale.
 //!
 //! Reaching the issue, object, or memory limit stops the audit and returns the
 //! collected issues with `complete: false`; finalization never runs on a
@@ -59,8 +67,11 @@ use super::reads::open_validated_read;
 use super::{OperationContext, check_control};
 
 mod limits;
-mod records;
-mod topology;
+pub(crate) mod records;
+pub(crate) mod shard;
+pub(crate) mod topology;
+
+pub(crate) use shard::{plan_verify_shards, verify_shard};
 
 use limits::Limits;
 use records::RecordLedger;
@@ -249,9 +260,9 @@ impl<'b, 'm, B: Backend> SnapshotReader<'b, 'm, B> {
 
 /// The shared per-audit state: resource limits, the issue sink, and the
 /// decoded-object counters every ledger reports through.
-pub(super) struct Context<'m> {
+struct Context<'m> {
     /// The opened handle's validated Manifest.
-    pub(super) manifest: &'m IndexManifest,
+    manifest: &'m IndexManifest,
     /// The canonical value decoder bound to the Manifest.
     codec: ValueCodec<'m>,
     /// The ordered Tree Key field types required by key decoding.
@@ -424,14 +435,21 @@ impl<'m> Context<'m> {
         }
     }
 
+    /// Consumes this context and returns its raw report parts without emitting
+    /// global verification metrics (used by [`verify_shard`]).
+    fn into_parts(self) -> (bool, Vec<VerifyIssue>, VerifyObjectCounts, VerifyTopology) {
+        (!self.truncated, self.issues, self.counts, self.topology)
+    }
+
     /// Builds the final report and records its verification metrics; every
     /// audit that returns a report calls this exactly once.
     fn finish(self) -> VerifyReport {
+        let (complete, issues, objects, topology) = self.into_parts();
         let report = VerifyReport {
-            complete: !self.truncated,
-            issues: self.issues,
-            objects: self.counts,
-            topology: self.topology,
+            complete,
+            issues,
+            objects,
+            topology,
         };
         metrics::verify_report(&report);
         report
@@ -680,19 +698,26 @@ async fn scan_index<B: Backend>(
     key_high_water: Option<u64>,
 ) -> Result<()> {
     let mut records = RecordLedger::new(cx.manifest)?;
-    let mut topology = TopologyLedger::new(key_high_water, None);
-    let index = keys::index_range(cx.index());
+    let mut topology = TopologyLedger::new(key_high_water);
     let counter_range = keys::leaf_counter_range(cx.index());
-    // The main walk skips the counter family, which `scan_segments` merges in.
-    let segments = [
-        KeyRange::new(index.start().to_vec(), counter_range.start().to_vec()),
-        KeyRange::new(counter_range.end().to_vec(), index.end().to_vec()),
-    ];
+    let reverse_range = keys::tree_reverse_range(cx.index());
+    // The main walk skips `LeafCounter` (`0x02`) and `TreeReverse` (`0x04`),
+    // which streaming cursors merge in ahead of `Partition` (`0x05`).
+    let segments = keys::verify_full_segments(cx.index());
     let mut ledgers = Ledgers {
         records: Some(&mut records),
         topology: &mut topology,
     };
-    scan_segments(cx, context, reader, &mut ledgers, &counter_range, &segments).await?;
+    scan_segments(
+        cx,
+        context,
+        reader,
+        &mut ledgers,
+        Some(&counter_range),
+        Some((&reverse_range, false)),
+        &segments,
+    )
+    .await?;
     // A truncated pass stops where it is: finalizing partial accumulators
     // would report findings the unvisited remainder could contradict.
     if cx.truncated() {
@@ -718,7 +743,7 @@ async fn scan_tree<B: Backend>(
     key_high_water: Option<u64>,
     tree_manifest: Option<TreeManifest>,
 ) -> Result<()> {
-    let mut topology = TopologyLedger::new(key_high_water, Some(tree_key));
+    let mut topology = TopologyLedger::for_tree(key_high_water, tree_key, tree_id, tree_manifest);
     if let Some(tree_manifest) = tree_manifest {
         topology.note_tree_manifest(cx, tree_key, tree_manifest);
     }
@@ -735,7 +760,16 @@ async fn scan_tree<B: Backend>(
         records: None,
         topology: &mut topology,
     };
-    scan_segments(cx, context, reader, &mut ledgers, &counter_range, &segments).await?;
+    scan_segments(
+        cx,
+        context,
+        reader,
+        &mut ledgers,
+        Some(&counter_range),
+        None,
+        &segments,
+    )
+    .await?;
     if cx.truncated() {
         return Ok(());
     }
@@ -743,20 +777,32 @@ async fn scan_tree<B: Backend>(
     Ok(())
 }
 
-/// Pages through `segments` in key order, merging every `LeafCounter` in
-/// `counter_range` ahead of its owning partition, and dispatches each visited
-/// object to `ledgers` until the segments are exhausted or a limit stops the
-/// audit.
+/// Pages through `segments` in key order, optionally merging `LeafCounter`
+/// (`0x02`) and `TreeReverse` (`0x04`) cursors ahead of `Partition` (`0x05`)
+/// keys, and dispatches each visited object to `ledgers` until the segments
+/// are exhausted or a limit stops the audit.
+///
+/// When `reverse_cursor` is `Some((range, true))`, `TreeReverse` entries act
+/// strictly as read-only `TreeId -> TreeKey` hash lookups for `Partitions`
+/// shards without charging object counts or duplicating `Metadata` checks.
 async fn scan_segments<B: Backend>(
     cx: &mut Context<'_>,
     context: &OperationContext<B>,
     reader: &mut SnapshotReader<'_, '_, B>,
     ledgers: &mut Ledgers<'_>,
-    counter_range: &KeyRange,
+    counter_range: Option<&KeyRange>,
+    reverse_cursor: Option<(&KeyRange, bool)>,
     segments: &[KeyRange],
 ) -> Result<()> {
-    let mut counters = CounterCursor::new(counter_range);
+    let mut counters = counter_range.map(PagedCursor::new);
+    let (mut reverses, reverse_lookup_only) = match reverse_cursor {
+        Some((range, lookup_only)) => (Some(PagedCursor::new(range)), lookup_only),
+        None => (None, false),
+    };
     for segment in segments {
+        if segment.start() >= segment.end() {
+            continue;
+        }
         let mut start = segment.start().to_vec();
         while !cx.truncated() {
             context.checkpoint()?;
@@ -766,9 +812,29 @@ async fn scan_segments<B: Backend>(
             let page_bytes = page.items().iter().map(page_item_bytes).sum();
             cx.charge_memory(page_bytes);
             for item in page.items() {
-                counters
-                    .merge_before(cx, context, reader, ledgers, Some(item.key()))
+                if keys::key_reaches_partition(item.key()) {
+                    advance_counters(
+                        cx,
+                        context,
+                        reader,
+                        ledgers,
+                        counters.as_mut(),
+                        reverses.as_mut(),
+                        reverse_lookup_only,
+                        Some(item.key()),
+                    )
                     .await?;
+                    advance_reverses(
+                        cx,
+                        context,
+                        reader,
+                        ledgers,
+                        reverses.as_mut(),
+                        reverse_lookup_only,
+                        Some(item.key()),
+                    )
+                    .await?;
+                }
                 cx.charge_object();
                 if cx.truncated() {
                     break;
@@ -782,10 +848,26 @@ async fn scan_segments<B: Backend>(
             }
         }
     }
-    counters
-        .merge_before(cx, context, reader, ledgers, None)
-        .await?;
-    counters.release(cx);
+    advance_counters(
+        cx,
+        context,
+        reader,
+        ledgers,
+        counters.as_mut(),
+        reverses.as_mut(),
+        reverse_lookup_only,
+        None,
+    )
+    .await?;
+    if !reverse_lookup_only {
+        advance_reverses(cx, context, reader, ledgers, reverses.as_mut(), false, None).await?;
+    }
+    if let Some(counters) = counters.as_mut() {
+        counters.release(cx);
+    }
+    if let Some(reverses) = reverses.as_mut() {
+        reverses.release(cx);
+    }
     Ok(())
 }
 
@@ -1165,7 +1247,7 @@ async fn verify_leaf_entries<B: Backend, T: ReadOps>(
 }
 
 /// The per-scan join state every decoded object is dispatched to; only the
-/// full-index scan carries the record ledger.
+/// full-index scan and Record/Partition shards carry a record ledger.
 struct Ledgers<'a> {
     records: Option<&'a mut RecordLedger>,
     topology: &'a mut TopologyLedger,
@@ -1337,42 +1419,40 @@ impl Ledgers<'_> {
     }
 }
 
-/// A paged cursor over the `LeafCounter` family that feeds each counter into
-/// the main walk just before the first key of its owning partition (or of a
-/// later partition, leaving a stray counter to its own empty partition).
-struct CounterCursor {
+/// A lazily opened paged cursor over one auxiliary key family (`LeafCounter` or
+/// `TreeReverse`) merged in key order ahead of `Partition` bodies.
+struct PagedCursor {
     page: VecDeque<ScanItem>,
     page_bytes: u64,
     next_start: Option<Vec<u8>>,
     end: Vec<u8>,
 }
 
-impl CounterCursor {
+impl PagedCursor {
     fn new(range: &KeyRange) -> Self {
+        let next_start = (range.start() < range.end()).then(|| range.start().to_vec());
         Self {
             page: VecDeque::new(),
             page_bytes: 0,
-            next_start: Some(range.start().to_vec()),
+            next_start,
             end: range.end().to_vec(),
         }
     }
 
-    /// Processes every remaining counter that sorts at or before `bound` in the
-    /// merged walk ([`keys::leaf_counter_precedes`]), or all when `bound` is
-    /// `None`.
-    async fn merge_before<B: Backend>(
+    /// Pops the next item whose key satisfies `predicate`, paging lazily from
+    /// `reader` while the audit is not truncated.
+    async fn pop_if<B: Backend>(
         &mut self,
         cx: &mut Context<'_>,
         context: &OperationContext<B>,
         reader: &mut SnapshotReader<'_, '_, B>,
-        ledgers: &mut Ledgers<'_>,
-        bound: Option<&Bytes>,
-    ) -> Result<()> {
+        predicate: impl Fn(&Bytes) -> bool,
+    ) -> Result<Option<ScanItem>> {
         while !cx.truncated() {
             if self.page.is_empty() {
                 self.release(cx);
                 let Some(start) = self.next_start.take() else {
-                    return Ok(());
+                    return Ok(None);
                 };
                 context.checkpoint()?;
                 let page = reader
@@ -1381,21 +1461,15 @@ impl CounterCursor {
                 self.next_start = page.next_start().map(|next| next.to_vec());
                 self.page_bytes = page.items().iter().map(page_item_bytes).sum();
                 cx.charge_memory(self.page_bytes);
+                if cx.truncated() {
+                    return Ok(None);
+                }
                 self.page = page.items().iter().cloned().collect();
                 continue;
             }
-            let Some(item) = self.page.pop_front_if(|item| {
-                bound.is_none_or(|b| keys::leaf_counter_precedes(item.key(), b))
-            }) else {
-                return Ok(());
-            };
-            cx.charge_object();
-            if cx.truncated() {
-                return Ok(());
-            }
-            ledgers.process(cx, &item);
+            return Ok(self.page.pop_front_if(|item| predicate(item.key())));
         }
-        Ok(())
+        Ok(None)
     }
 
     /// Releases the buffered page's memory charge.
@@ -1403,6 +1477,92 @@ impl CounterCursor {
         cx.release_memory(std::mem::take(&mut self.page_bytes));
         self.page.clear();
     }
+}
+
+/// Drains every `LeafCounter` key sorting at or before `bound` (or all when
+/// `bound` is `None`), advancing `reverses` ahead of each counter so orphan
+/// counters inherit their tree's redacted `TreeKey` hash.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "merged cursor drain coordinates context, snapshot reader, ledgers, and both auxiliary cursors"
+)]
+async fn advance_counters<B: Backend>(
+    cx: &mut Context<'_>,
+    context: &OperationContext<B>,
+    reader: &mut SnapshotReader<'_, '_, B>,
+    ledgers: &mut Ledgers<'_>,
+    counters: Option<&mut PagedCursor>,
+    mut reverses: Option<&mut PagedCursor>,
+    reverse_lookup_only: bool,
+    bound: Option<&Bytes>,
+) -> Result<()> {
+    let Some(counters) = counters else {
+        return Ok(());
+    };
+    while let Some(item) = counters
+        .pop_if(cx, context, reader, |key| {
+            bound.is_none_or(|b| keys::leaf_counter_precedes(key, b))
+        })
+        .await?
+    {
+        advance_reverses(
+            cx,
+            context,
+            reader,
+            ledgers,
+            reverses.as_deref_mut(),
+            reverse_lookup_only,
+            Some(item.key()),
+        )
+        .await?;
+        cx.charge_object();
+        if cx.truncated() {
+            return Ok(());
+        }
+        ledgers.process(cx, &item);
+    }
+    Ok(())
+}
+
+/// Drains every `TreeReverse` key sorting at or before `bound` (or all when
+/// `bound` is `None`).
+async fn advance_reverses<B: Backend>(
+    cx: &mut Context<'_>,
+    context: &OperationContext<B>,
+    reader: &mut SnapshotReader<'_, '_, B>,
+    ledgers: &mut Ledgers<'_>,
+    reverses: Option<&mut PagedCursor>,
+    lookup_only: bool,
+    bound: Option<&Bytes>,
+) -> Result<()> {
+    let Some(reverses) = reverses else {
+        return Ok(());
+    };
+    while let Some(item) = reverses
+        .pop_if(cx, context, reader, |key| {
+            bound.is_none_or(|b| keys::tree_reverse_precedes(key, b))
+        })
+        .await?
+    {
+        if lookup_only {
+            if let Ok(key @ LogicalKey::TreeReverse { tree_id, .. }) =
+                keys::decode_key(cx.tree_key_types(), item.key())
+                && let Ok(PersistentValue::TreeReverse(reverse)) =
+                    cx.codec.decode(&key, item.value().clone())
+            {
+                ledgers
+                    .topology
+                    .set_lookup_reverse(tree_id, reverse.tree_key());
+            }
+        } else {
+            cx.charge_object();
+            if cx.truncated() {
+                return Ok(());
+            }
+            ledgers.process(cx, &item);
+        }
+    }
+    Ok(())
 }
 
 /// Extracts the safe partition and Record ID context of a decoded key.

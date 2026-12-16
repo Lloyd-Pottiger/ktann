@@ -760,17 +760,52 @@ pub(crate) fn tree_leaf_counter_range(index: LogicalIndexId, tree_id: TreeId) ->
 /// Keys sorting before the partition family (including `TreeReverse` at `0x04`)
 /// never follow a counter; keys after it follow every one.
 pub(crate) fn leaf_counter_precedes(counter: &[u8], key: &[u8]) -> bool {
-    let (Some(counter_suffix), Some(&kind)) = (
-        counter.get(INDEX_PREFIX_BYTES + 1..),
-        key.get(INDEX_PREFIX_BYTES),
-    ) else {
-        return true;
+    let Some(&kind) = key.get(INDEX_PREFIX_BYTES) else {
+        // A bare 9-byte `index_prefix` key lacks a kind byte and sorts before
+        // `0x00` (`Manifest`), strictly before `KIND_PARTITION`.
+        return false;
+    };
+    let Some(counter_suffix) = counter.get(INDEX_PREFIX_BYTES + 1..) else {
+        return kind >= KIND_PARTITION;
     };
     match kind.cmp(&KIND_PARTITION) {
         std::cmp::Ordering::Less => false,
         std::cmp::Ordering::Greater => true,
         std::cmp::Ordering::Equal => counter_suffix <= &key[INDEX_PREFIX_BYTES + 1..],
     }
+}
+
+/// Whether the scanned `TreeReverse` (`0x04`) key `reverse` belongs at or
+/// before `key` when merging `TreeReverse` ahead of `LeafCounter` (`0x02`) and
+/// `Partition` (`0x05`) keys by `TreeId`.
+///
+/// Both `LeafCounter` and `Partition` embed `[ tree id ]` directly after their
+/// kind byte, so a `TreeReverse` key precedes every key of its own tree and all
+/// later trees exactly when its suffix is byte-wise `<=` the target key's
+/// suffix. Keys sorting before `Partition` other than `LeafCounter` (`0x00`,
+/// `0x01`, `0x03`, `0x04`, or a bare `index_prefix` missing a kind byte) never
+/// follow a merged `TreeReverse`; keys after `Partition` (`0x06..`) follow
+/// every remaining `TreeReverse`.
+pub(crate) fn tree_reverse_precedes(reverse: &[u8], key: &[u8]) -> bool {
+    let Some(&kind) = key.get(INDEX_PREFIX_BYTES) else {
+        return false;
+    };
+    let Some(reverse_suffix) = reverse.get(INDEX_PREFIX_BYTES + 1..) else {
+        return matches!(kind, KIND_LEAF_COUNTER) || kind >= KIND_PARTITION;
+    };
+    match kind {
+        KIND_LEAF_COUNTER | KIND_PARTITION => reverse_suffix <= &key[INDEX_PREFIX_BYTES + 1..],
+        k if k < KIND_PARTITION => false,
+        _ => true,
+    }
+}
+
+/// Returns `true` when `key` has reached or passed the `Partition` (`0x05`)
+/// family, so merged partition cursors (`LeafCounter` / `TreeReverse`) should
+/// start advancing rather than buffering pages during earlier families.
+pub(crate) fn key_reaches_partition(key: &[u8]) -> bool {
+    key.get(INDEX_PREFIX_BYTES)
+        .is_some_and(|&kind| kind >= KIND_PARTITION)
 }
 
 /// Terminal subkind of a partition metadata key read via zero-wrapper raw reads.
@@ -1229,6 +1264,150 @@ pub fn tree_manifest_range(index: LogicalIndexId) -> KeyRange {
     KeyRange::for_prefix(start)
 }
 
+/// The contiguous range of every `TreeReverse` (`0x04`) key in one index.
+pub(crate) fn tree_reverse_range(index: LogicalIndexId) -> KeyRange {
+    let mut start = index_prefix_with_extra(index, 1);
+    start.push(KIND_TREE_REVERSE);
+    KeyRange::for_prefix(start)
+}
+
+/// Builds `[index prefix][kind]` for one index-scoped key family.
+fn index_family_prefix(index: LogicalIndexId, kind: u8) -> Vec<u8> {
+    let mut bytes = index_prefix_with_extra(index, 1);
+    bytes.push(kind);
+    bytes
+}
+
+/// Encodes an order-preserving Record Group shard boundary `[0x01][idx][0x01][escaped(id)]`
+/// without the `0x00 0x00` terminator.
+///
+/// Every key for `id` (`Record`, `Location`, `Payload`) sorts `>=` this bound,
+/// while every key for any Record ID strictly less than `id` sorts `<` this
+/// bound, so slicing `RecordGroup` at these boundaries never splits a Record
+/// Group across shards.
+pub(crate) fn record_group_bound(index: LogicalIndexId, id: &Bytes) -> Result<Vec<u8>> {
+    check_record_id(id)?;
+    let zeros = id.iter().filter(|&&byte| byte == 0x00).count();
+    let mut bytes = index_prefix_with_extra(index, 1 + id.len() + zeros);
+    bytes.push(KIND_RECORD_GROUP);
+    for &byte in id.as_ref() {
+        if byte == 0x00 {
+            bytes.extend_from_slice(&[0x00, 0xFF]);
+        } else {
+            bytes.push(byte);
+        }
+    }
+    Ok(bytes)
+}
+
+/// The half-open `RecordGroup` (`0x01`) byte range for Record IDs in
+/// `[start, end)`, where `None` reaches the exact family boundary.
+pub(crate) fn record_group_slice(
+    index: LogicalIndexId,
+    start: Option<&Bytes>,
+    end: Option<&Bytes>,
+) -> Result<KeyRange> {
+    let start_bytes = match start {
+        Some(id) => record_group_bound(index, id)?,
+        None => index_family_prefix(index, KIND_RECORD_GROUP),
+    };
+    let end_bytes = match end {
+        Some(id) => record_group_bound(index, id)?,
+        None => successor_in_place(index_family_prefix(index, KIND_RECORD_GROUP)),
+    };
+    Ok(KeyRange::new(start_bytes, end_bytes))
+}
+
+/// The aligned `Partition` (`0x05`), `LeafCounter` (`0x02`), and read-only
+/// `TreeReverse` (`0x04`) lookup ranges for a `(TreeId, PartitionKey)` slice
+/// `[start, end)`.
+pub(crate) fn partition_slice_ranges(
+    index: LogicalIndexId,
+    start: Option<(TreeId, PartitionKey)>,
+    end: Option<(TreeId, PartitionKey)>,
+) -> (KeyRange, KeyRange, KeyRange) {
+    let bound_for = |kind: u8, bound: Option<(TreeId, PartitionKey)>, is_end: bool| match bound {
+        Some((tree_id, partition)) => {
+            let mut bytes = index_prefix_with_extra(index, 1 + TREE_ID_BYTES + PARTITION_KEY_BYTES);
+            bytes.push(kind);
+            bytes.extend_from_slice(&tree_id.get().to_be_bytes());
+            bytes.extend_from_slice(&partition.get().to_be_bytes());
+            bytes
+        }
+        None if is_end => successor_in_place(index_family_prefix(index, kind)),
+        None => index_family_prefix(index, kind),
+    };
+    let partitions = KeyRange::new(
+        bound_for(KIND_PARTITION, start, false),
+        bound_for(KIND_PARTITION, end, true),
+    );
+    let counters = KeyRange::new(
+        bound_for(KIND_LEAF_COUNTER, start, false),
+        bound_for(KIND_LEAF_COUNTER, end, true),
+    );
+    let reverse_start = match start {
+        Some((tree_id, _)) => tree_reverse_key(index, tree_id),
+        None => index_family_prefix(index, KIND_TREE_REVERSE),
+    };
+    let reverse_end = match end {
+        Some((tree_id, partition)) if partition == PartitionKey::INITIAL_ROOT => {
+            tree_reverse_key(index, tree_id)
+        }
+        Some((tree_id, _)) => successor_in_place(tree_reverse_key(index, tree_id)),
+        None => successor_in_place(index_family_prefix(index, KIND_TREE_REVERSE)),
+    };
+    (
+        partitions,
+        counters,
+        KeyRange::new(reverse_start, reverse_end),
+    )
+}
+
+/// The three disjoint index segments owned by a `VerifyShardRange::Metadata`
+/// audit: `[index_prefix, 0x01)`, `[0x03, 0x05)`, and `[0x06, index_end)`.
+///
+/// Together with the full `RecordGroup` (`0x01`) range and the full
+/// `LeafCounter` (`0x02`) + `Partition` (`0x05`) ranges, these segments
+/// partition `index_range(index)` with zero gaps and zero overlaps.
+pub(crate) fn verify_metadata_segments(index: LogicalIndexId) -> [KeyRange; 3] {
+    let full = index_range(index);
+    [
+        KeyRange::new(
+            full.start().to_vec(),
+            index_family_prefix(index, KIND_RECORD_GROUP),
+        ),
+        KeyRange::new(
+            index_family_prefix(index, KIND_TREE_MANIFEST),
+            index_family_prefix(index, KIND_PARTITION),
+        ),
+        KeyRange::new(
+            index_family_prefix(index, KIND_BUILD_STATE),
+            full.end().to_vec(),
+        ),
+    ]
+}
+
+/// The three disjoint main-scan segments of a full single-process
+/// `Index::verify`: skips `LeafCounter` (`0x02`) and `TreeReverse` (`0x04`),
+/// which streaming cursors merge in ahead of `Partition` (`0x05`).
+pub(crate) fn verify_full_segments(index: LogicalIndexId) -> [KeyRange; 3] {
+    let full = index_range(index);
+    [
+        KeyRange::new(
+            full.start().to_vec(),
+            index_family_prefix(index, KIND_LEAF_COUNTER),
+        ),
+        KeyRange::new(
+            index_family_prefix(index, KIND_TREE_MANIFEST),
+            index_family_prefix(index, KIND_TREE_REVERSE),
+        ),
+        KeyRange::new(
+            index_family_prefix(index, KIND_PARTITION),
+            full.end().to_vec(),
+        ),
+    ]
+}
+
 /// The contiguous range of every persistent Structure Maintenance hint in one index.
 #[must_use]
 pub fn maintenance_hint_range(index: LogicalIndexId) -> KeyRange {
@@ -1537,5 +1716,83 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn record_group_bounds_preserve_order_and_never_split_a_group() {
+        let index = LogicalIndexId::new(7).expect("nonzero");
+        let ids: Vec<Bytes> = [
+            &b"\x00"[..],
+            b"\x00\x00",
+            b"\x00\x01",
+            b"a",
+            b"a\x00",
+            b"a\x00\x00",
+            b"a\x00\x01",
+            b"aa",
+            b"b",
+            b"\xff",
+        ]
+        .into_iter()
+        .map(Bytes::copy_from_slice)
+        .collect();
+        let bounds: Vec<Vec<u8>> = ids
+            .iter()
+            .map(|id| record_group_bound(index, id).expect("bound"))
+            .collect();
+        assert!(bounds.windows(2).all(|w| w[0] < w[1]));
+        for (i, id) in ids.iter().enumerate() {
+            let rec = record_key(index, id).expect("rec");
+            let loc = location_key(index, id).expect("loc");
+            let pay = payload_key(index, id).expect("pay");
+            assert!(bounds[i] <= rec && rec < loc && loc < pay);
+            if let Some(next_bound) = bounds.get(i + 1) {
+                assert!(pay < *next_bound);
+            }
+        }
+    }
+
+    #[test]
+    fn verify_shard_segments_partition_index_range_without_gaps_or_overlaps() {
+        let index = LogicalIndexId::new(9).expect("nonzero");
+        let full = index_range(index);
+        let [m0, m1, m2] = verify_metadata_segments(index);
+        let rec = record_group_slice(index, None, None).expect("rec");
+        let (part, cnt, _) = partition_slice_ranges(index, None, None);
+        // Contiguous chain across all six keyspace slices covers index_range exactly.
+        let ordered = [&m0, &rec, &cnt, &m1, &part, &m2];
+        assert_eq!(ordered[0].start(), full.start());
+        assert_eq!(ordered[ordered.len() - 1].end(), full.end());
+        for w in ordered.windows(2) {
+            assert_eq!(w[0].end(), w[1].start());
+        }
+    }
+
+    #[test]
+    fn tree_reverse_precedes_orders_ahead_of_counters_and_partitions() {
+        let index = LogicalIndexId::new(3).expect("nonzero");
+        let t1 = TreeId::new(1).expect("t1");
+        let t2 = TreeId::new(2).expect("t2");
+        let p1 = PartitionKey::new(1).expect("p1");
+        let rev1 = tree_reverse_key(index, t1);
+        let rev2 = tree_reverse_key(index, t2);
+        let hdr1 = header_key(index, t1, p1);
+        let cnt1 = leaf_counter_key(index, t1, p1);
+        let rec = record_key(index, &Bytes::from_static(b"a")).expect("rec");
+        let alloc = key_allocator_key(index);
+
+        assert!(!tree_reverse_precedes(&rev1, &rec));
+        assert!(tree_reverse_precedes(&rev1, &cnt1));
+        assert!(tree_reverse_precedes(&rev1, &hdr1));
+        assert!(!tree_reverse_precedes(&rev2, &cnt1));
+        assert!(!tree_reverse_precedes(&rev2, &hdr1));
+        assert!(tree_reverse_precedes(&rev2, &alloc));
+
+        // A bare 9-byte `index_prefix` key (missing kind byte) sorts before
+        // `0x00 Manifest` and must never drain partition cursors early.
+        let bare = index_prefix(index);
+        assert!(!key_reaches_partition(&bare));
+        assert!(!leaf_counter_precedes(&cnt1, &bare));
+        assert!(!tree_reverse_precedes(&rev1, &bare));
     }
 }

@@ -40,6 +40,18 @@ pub enum Domain {
     /// `(Tree ID, leaf Partition Key, Record ID, fields fingerprint, Tree Key
     /// hash)` verify field projection and record-to-tree binding.
     VerifyProjection = 5,
+    /// `(Tree ID, 32-byte Tree Key hash)` verify `TreeManifest` (`0x03`) <->
+    /// `TreeReverse` (`0x04`) bijection.
+    VerifyTreeBinding = 6,
+    /// `(Tree ID, root Partition Key)` verify `TreeManifest.root` <->
+    /// root `PartitionHeader` (`is_root() == true`) conservation.
+    VerifyTreeRoot = 7,
+    /// `(Tree ID, Partition Key, level)` verify non-root `PartitionHeader` <->
+    /// incoming `ChildEntry` edge conservation.
+    VerifyEdge = 8,
+    /// `(Tree ID, source Partition Key, target Partition Key, level)` verify
+    /// `DrainingSplit` <-> `ReceivingSplit` pairing conservation.
+    VerifySplitPair = 9,
 }
 
 /// A commutative 128-bit multiset digest under wrapping `u128` addition.
