@@ -47,20 +47,6 @@ pub(crate) enum StepControl<O> {
     Retry,
 }
 
-/// Opens one write transaction bound to the Logical Index, update-protecting
-/// and validating the persisted Active Manifest of the opened handle first.
-///
-/// The Manifest conflict aborts the transaction if a concurrent drop
-/// transition commits. Fast-path validation compares canonical bytes via
-/// `memcmp` with zero allocations and falls back to full bootstrap decoding
-/// only on mismatch so lifecycle and corruption errors classify identically.
-pub(crate) async fn open_validated_write<'b, 'm, B: Backend>(
-    backend: &'b B,
-    handle_manifest: &'m IndexManifest,
-) -> Result<WriteLogicalTxn<'m, B::WriteTxn<'b>>> {
-    open_validated_write_with_prefetch(backend, handle_manifest, Vec::new()).await
-}
-
 /// Opens one write transaction bound to the Logical Index, coalescing Active
 /// Manifest validation with optional initial snapshot keys (`prefetch_keys`)
 /// into RTT 1.
@@ -69,7 +55,7 @@ pub(crate) async fn open_validated_write<'b, 'm, B: Backend>(
 /// full decode on mismatch) and protects it before seeding any prefetched keys
 /// into [`WriteLogicalTxn`]'s read cache; prefetched keys are not protected
 /// until the caller's checked paths read or protect them.
-async fn open_validated_write_with_prefetch<'b, 'm, B: Backend>(
+pub(crate) async fn open_validated_write_with_prefetch<'b, 'm, B: Backend>(
     backend: &'b B,
     handle_manifest: &'m IndexManifest,
     mut prefetch_keys: Vec<Bytes>,
@@ -748,7 +734,7 @@ mod tests {
         assert_eq!(backend.active_txns(), 0);
 
         // Happy path commits cleanly.
-        let txn = open_validated_write(&backend, &manifest)
+        let txn = open_validated_write_with_prefetch(&backend, &manifest, Vec::new())
             .await
             .expect("active manifest validates");
         txn.rollback().await;
@@ -757,7 +743,7 @@ mod tests {
         // Backend GetForUpdate abort rolls back raw transaction without leaking.
         backend.push_get_for_update_fault(ErrorKind::RetryableAbort);
         assert_eq!(
-            open_validated_write(&backend, &manifest)
+            open_validated_write_with_prefetch(&backend, &manifest, Vec::new())
                 .await
                 .expect_err("abort")
                 .kind(),
@@ -782,7 +768,7 @@ mod tests {
         boot.commit().await.expect("commit building");
 
         assert_eq!(
-            open_validated_write(&backend, &manifest)
+            open_validated_write_with_prefetch(&backend, &manifest, Vec::new())
                 .await
                 .expect_err("building")
                 .kind(),

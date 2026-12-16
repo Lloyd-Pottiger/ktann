@@ -604,16 +604,21 @@ where
                     Ok(StepOutcome {
                         status: completed.status,
                         followups,
+                        confirm_hints: completed.confirm_hints,
                     })
                 }
                 Ok(FinalizeStep::NotDrained) => Ok(StepOutcome {
                     status: drained,
                     followups,
+                    confirm_hints: Vec::new(),
                 }),
-                Err(_) if moved > 0 => Ok(StepOutcome {
-                    status: drained,
-                    followups,
-                }),
+                Err(error) if moved > 0 && error.kind() != ErrorKind::CommitOutcomeUnknown => {
+                    Ok(StepOutcome {
+                        status: drained,
+                        followups,
+                        confirm_hints: Vec::new(),
+                    })
+                }
                 Err(error) => Err(error),
             }
         }
@@ -624,6 +629,7 @@ where
         } => Ok(StepOutcome {
             status: StepStatus::Drained { moved, remaining },
             followups,
+            confirm_hints: Vec::new(),
         }),
         DrainOutcome::SourceAdvanced => Ok(on_source_advanced()),
     }
@@ -667,6 +673,17 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(error.kind(), ErrorKind::ContentionExhausted);
+
+        // `CommitOutcomeUnknown` from finalize must propagate even when `moved > 0`,
+        // because finalize may have committed and retired the source without
+        // returning promoted targets or waking same-tree stalled merges.
+        let unknown = || async {
+            Err::<FinalizeStep, _>(crate::api::Error::new(ErrorKind::CommitOutcomeUnknown))
+        };
+        let error = finish_drain_step(drained(3), advanced, unknown)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::CommitOutcomeUnknown);
     }
 
     fn fdb_budget() -> AdmissionBudget {

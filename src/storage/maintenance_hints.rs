@@ -23,11 +23,14 @@
 
 use crate::api::{Error, ErrorKind, IndexConfig, LogicalIndexId, PartitionKey, Result, TreeId};
 use crate::observe::labels::FixupKind;
-use crate::storage::backend::{ReadOps, ScanLimits, WriteTxn};
-use crate::storage::keys::LogicalKey;
-use crate::storage::values::{IndexManifest, PartitionHeader, PartitionState, PersistentValue};
+use crate::storage::backend::{ReadOps, ScanPage, WriteTxn};
+use crate::storage::keys::{self, KeyRange, LogicalKey};
+use crate::storage::values::{
+    IndexManifest, PartitionHeader, PartitionState, PersistentValue, ValueCodec,
+};
 use crate::storage::{
     LogicalRange, LogicalScanCursor, MutationBuilder, ReadLogicalTxn, WriteLogicalTxn, topology,
+    validate_raw_scan_page,
 };
 
 /// Classifies one committed Header into its actionable Structure Maintenance
@@ -185,23 +188,30 @@ pub(crate) fn decode_raw_present(
     }
 }
 
-/// Scans one bounded page of persistent maintenance hints within `range`.
+/// One decoded page of persistent `MaintenanceHint` identities and its
+/// optional continuation cursor.
+pub(crate) type HintScanPage = (Vec<(TreeId, PartitionKey)>, Option<LogicalScanCursor>);
+
+/// Decodes one validated raw scan page of persistent `MaintenanceHint` keys
+/// within `range`.
 ///
-/// Used both by full-prefix scans and by the randomized 2-phase wraparound ring
-/// scan over `u16` hash buckets. Any unexpected key or noncanonical value
-/// fails closed with [`ErrorKind::Corruption`].
-pub(crate) async fn scan_range_page<T: ReadOps>(
-    txn: &mut ReadLogicalTxn<'_, T>,
+/// Used by the randomized 2-phase wraparound ring scan over `u16` hash
+/// buckets after coalescing Manifest validation with the scan leg via
+/// `batch_get_and_scan`. Any unexpected key or noncanonical value fails closed
+/// with [`ErrorKind::Corruption`].
+pub(crate) fn decode_raw_hint_page(
     manifest: &IndexManifest,
     range: &LogicalRange,
-    cursor: Option<&LogicalScanCursor>,
-    limits: ScanLimits,
-) -> Result<(Vec<(TreeId, PartitionKey)>, Option<LogicalScanCursor>)> {
-    let page = txn.scan(range, cursor, limits).await?;
-    let (items, next_cursor) = page.into_parts();
-    let mut hints = Vec::with_capacity(items.len());
-    for item in items {
-        match (item.key(), item.value()) {
+    raw_range: &KeyRange,
+    raw_page: ScanPage,
+) -> Result<HintScanPage> {
+    let (raw_items, next_cursor) = validate_raw_scan_page(range, raw_range, raw_page)?;
+    let codec = ValueCodec::for_index(manifest);
+    let mut hints = Vec::with_capacity(raw_items.len());
+    for (key_bytes, value_bytes) in raw_items {
+        let key = keys::decode_key(&[], &key_bytes)?;
+        let value = codec.decode(&key, value_bytes)?;
+        match (key, value) {
             (
                 LogicalKey::MaintenanceHint {
                     index,
@@ -209,13 +219,31 @@ pub(crate) async fn scan_range_page<T: ReadOps>(
                     partition,
                 },
                 PersistentValue::MaintenanceHint,
-            ) if *index == manifest.logical_index_id() => {
-                hints.push((*tree_id, *partition));
+            ) if index == manifest.logical_index_id() => {
+                hints.push((tree_id, partition));
             }
             _ => return Err(Error::new(ErrorKind::Corruption)),
         }
     }
     Ok((hints, next_cursor))
+}
+
+/// One non-actionable or absent partition paired with the snapshot view that
+/// classified its `MaintenanceHint` as stale.
+pub(crate) type StaleHint = (TreeId, PartitionKey, Option<PartitionHeader>);
+
+/// Returns whether deleting a stale hint for `view` must protect the
+/// partition's `LeafCounter` in addition to its structural `Header`.
+///
+/// Only a non-actionable `Ready` leaf can cross an actionable threshold via
+/// unprotected commutative `LeafCounter` adds (ADR 0032). Absent partitions
+/// (never-reused Partition Keys, ADR 0013), internal partitions (whose exact
+/// count lives inside `Header`), and `ReceivingSplit` targets (non-actionable
+/// until `finalize_split` rewrites `Header` and marks their hint) need only
+/// their structural `Header` protected.
+#[must_use]
+pub(crate) fn needs_counter_fence(view: Option<PartitionHeader>) -> bool {
+    view.is_some_and(|header| header.level() == 1 && header.state() == PartitionState::Ready)
 }
 
 /// Splits one scanned page of hinted partitions by their views in `txn`'s
@@ -233,57 +261,121 @@ pub(crate) async fn partition_hinted<T: ReadOps>(
     }
     let views =
         topology::read_views(txn, manifest.logical_index_id(), hinted.iter().copied()).await?;
-    for (hint, view) in hinted.into_iter().zip(views) {
+    for ((tree_id, partition), view) in hinted.into_iter().zip(views) {
         if let Some(view) = view
             && is_actionable(manifest.config(), view)
         {
-            partitioned.actionable.push((hint.0, hint.1, view));
+            partitioned.actionable.push((tree_id, partition, view));
         } else {
-            partitioned.stale.push(hint);
+            partitioned.stale.push((tree_id, partition, view));
         }
     }
     Ok(partitioned)
 }
 
-/// One scanned hint page split by snapshot actionability.
+/// One scanned or confirmed hint batch split by snapshot actionability.
 #[derive(Debug, Default)]
 pub(crate) struct HintedPartitions {
     /// Partitions whose snapshot view is actionable, paired with that view.
     pub(crate) actionable: Vec<(TreeId, PartitionKey, PartitionHeader)>,
-    /// Absent or non-actionable partitions, candidates for hint cleanup.
-    pub(crate) stale: Vec<(TreeId, PartitionKey)>,
+    /// Absent or non-actionable partitions with their observed views,
+    /// candidates for hint cleanup.
+    pub(crate) stale: Vec<StaleHint>,
 }
 
-/// Deletes the hints of every candidate whose exact view in `txn` is absent
-/// or non-actionable, after protecting all candidate views.
+/// Outcome of staging stale-hint deletions inside one write transaction.
+#[derive(Debug)]
+pub(crate) struct StaleDeleteBatch {
+    /// Candidates whose hints were staged for deletion, paired with the exact
+    /// snapshot views read in this transaction (empty when nothing was staged).
+    pub(crate) staged: Vec<StaleHint>,
+    /// Remaining candidates split off by bisection when a retry after
+    /// `RetryableAbort` saw no candidate view change.
+    pub(crate) split_off: Vec<(TreeId, PartitionKey)>,
+}
+
+/// Deletes the hints of non-actionable candidates in `txn`, reading views
+/// first and protecting only the exact keys required for the hints deleted.
 ///
-/// Protection makes the cleanup abort when any concurrent membership change
-/// or transition touches a candidate, because that commit may have made it
-/// actionable (and re-marked its hint). Returns whether a delete was staged.
+/// Each non-actionable `Ready` leaf protects `[Header, LeafCounter]` so a
+/// concurrent membership change or transition that makes it actionable aborts
+/// the cleanup instead of losing the new hint (ADR 0032). Absent, internal,
+/// and `ReceivingSplit` candidates protect only `Header`, avoiding spurious
+/// `LeafCounter` aborts. Now-actionable candidates are neither deleted nor
+/// protected.
+///
+/// When `previous` is provided (a retry after `RetryableAbort`), candidates
+/// whose snapshot view changed since the aborted transaction are dropped as
+/// actively contended so one hot leaf does not starve cold neighbors; if no
+/// candidate changed and multiple candidates remain, the batch bisects in
+/// place and returns the second half in [`StaleDeleteBatch::split_off`].
 pub(crate) async fn delete_stale_batch<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
     candidates: &[(TreeId, PartitionKey)],
-) -> Result<bool> {
+    previous: Option<&[StaleHint]>,
+) -> Result<StaleDeleteBatch> {
+    if candidates.is_empty() {
+        return Ok(StaleDeleteBatch {
+            staged: Vec::new(),
+            split_off: Vec::new(),
+        });
+    }
     let manifest = txn.require_manifest()?;
     let index = manifest.logical_index_id();
-    let keys: Vec<LogicalKey> = candidates
-        .iter()
-        .flat_map(|&(tree_id, partition)| topology::header_keys(index, tree_id, partition))
-        .collect();
-    txn.protect(&keys)?;
     let views = topology::read_views(txn, index, candidates.iter().copied()).await?;
-    let mut mutations = txn.mutations();
-    let mut staged = false;
-    for (&(tree_id, partition), view) in candidates.iter().zip(views) {
-        if !view.is_some_and(|view| is_actionable(manifest.config(), view)) {
-            stage_delete(&mut mutations, index, tree_id, partition)?;
-            staged = true;
+
+    let mut eligible: Vec<StaleHint> = Vec::with_capacity(candidates.len());
+    let mut dropped_any = false;
+    for (idx, (&(tree_id, partition), view)) in candidates.iter().zip(views).enumerate() {
+        if view.is_some_and(|header| is_actionable(manifest.config(), header)) {
+            dropped_any = true;
+            continue;
         }
+        if let Some(prev) = previous
+            && prev
+                .get(idx)
+                .is_some_and(|&(pt, pp, pv)| pt == tree_id && pp == partition && pv != view)
+        {
+            dropped_any = true;
+            continue;
+        }
+        eligible.push((tree_id, partition, view));
     }
-    if staged {
-        txn.apply_final(mutations).await?;
+
+    let split_off = if previous.is_some() && !dropped_any && eligible.len() > 1 {
+        let mid = eligible.len() / 2;
+        eligible
+            .split_off(mid)
+            .into_iter()
+            .map(|(tree_id, partition, _)| (tree_id, partition))
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    if eligible.is_empty() {
+        return Ok(StaleDeleteBatch {
+            staged: Vec::new(),
+            split_off,
+        });
     }
-    Ok(staged)
+
+    let mut protect_keys = Vec::with_capacity(eligible.len() * 2);
+    let mut mutations = txn.mutations();
+    for &(tree_id, partition, view) in &eligible {
+        let [header_key, counter_key] = topology::header_keys(index, tree_id, partition);
+        protect_keys.push(header_key);
+        if needs_counter_fence(view) {
+            protect_keys.push(counter_key);
+        }
+        stage_delete(&mut mutations, index, tree_id, partition)?;
+    }
+    txn.protect(&protect_keys)?;
+    txn.apply_final(mutations).await?;
+    Ok(StaleDeleteBatch {
+        staged: eligible,
+        split_off,
+    })
 }
 
 #[cfg(test)]
@@ -404,5 +496,140 @@ mod tests {
         assert!(crossed_actionable(&config, internal(2), internal(1)));
         // Already undersized does not re-offer.
         assert!(!crossed_actionable(&config, internal(1), internal(0)));
+    }
+
+    #[tokio::test]
+    async fn delete_stale_batch_protects_only_required_keys_and_drops_or_bisects_on_retry() {
+        use std::collections::BTreeSet;
+
+        use bytes::Bytes;
+
+        use crate::storage::backend::{AdmissionBudget, HardLimits};
+        use crate::storage::test_support::{
+            MockReadTxn, RecordingWriteTxn, id, pk, test_manifest, tid,
+        };
+
+        let manifest = test_manifest(1, config(), [0; 32]);
+        let limits = HardLimits {
+            max_key_bytes: 1_024,
+            max_value_bytes: 4_096,
+        };
+        let budget = AdmissionBudget {
+            max_mutations: 64,
+            max_mutation_bytes: 1 << 20,
+            mutation_key_overhead_bytes: 0,
+        };
+        let tree = tid(1);
+        let codec = ValueCodec::for_index(&manifest);
+
+        let seed =
+            |raw: &mut RecordingWriteTxn, partition: PartitionKey, hdr: Option<PartitionHeader>| {
+                raw.insert(keys::maintenance_hint_key(id(1), tree, partition), []);
+                if let Some(hdr) = hdr {
+                    for (k, v) in topology::header_entries(id(1), tree, partition, hdr) {
+                        let ek = keys::encode_key(&k).unwrap();
+                        let ev = codec.encode(&v).unwrap();
+                        raw.insert(ek, ev);
+                    }
+                }
+            };
+
+        let ready_leaf =
+            PartitionHeader::new(1, 4, 1, Some(pk(1)), PartitionTransition::Ready).unwrap();
+        let receiving_leaf = PartitionHeader::new(
+            1,
+            4,
+            1,
+            Some(pk(1)),
+            PartitionTransition::ReceivingSplit { source: pk(10) },
+        )
+        .unwrap();
+        let internal_ok = PartitionHeader::new(2, 4, 1, None, PartitionTransition::Ready).unwrap();
+        let oversized_leaf =
+            PartitionHeader::new(1, 9, 1, Some(pk(1)), PartitionTransition::Ready).unwrap();
+
+        let mut raw = RecordingWriteTxn::new(MockReadTxn::default());
+        seed(&mut raw, pk(2), Some(ready_leaf));
+        seed(&mut raw, pk(3), Some(receiving_leaf));
+        seed(&mut raw, pk(4), Some(internal_ok));
+        seed(&mut raw, pk(5), None); // absent/retired
+        seed(&mut raw, pk(6), Some(oversized_leaf)); // actionable -> skip & do not protect
+
+        let candidates = [
+            (tree, pk(2)),
+            (tree, pk(3)),
+            (tree, pk(4)),
+            (tree, pk(5)),
+            (tree, pk(6)),
+        ];
+        let mut txn = WriteLogicalTxn::for_index(raw, &manifest, limits, budget);
+        let res = delete_stale_batch(&mut txn, &candidates, None)
+            .await
+            .expect("delete stale");
+        assert!(res.split_off.is_empty());
+        assert_eq!(
+            res.staged.iter().map(|&(_, p, _)| p).collect::<Vec<_>>(),
+            vec![pk(2), pk(3), pk(4), pk(5)]
+        );
+        let after = txn.into_raw();
+        let actual_protected: BTreeSet<Bytes> = after.protected.iter().cloned().collect();
+        let expected_protected: BTreeSet<Bytes> = [
+            // Ready leaf: Header + LeafCounter
+            Bytes::from(keys::header_key(id(1), tree, pk(2))),
+            Bytes::from(keys::leaf_counter_key(id(1), tree, pk(2))),
+            // ReceivingSplit leaf: Header only (no LeafCounter)
+            Bytes::from(keys::header_key(id(1), tree, pk(3))),
+            // Internal partition: Header only
+            Bytes::from(keys::header_key(id(1), tree, pk(4))),
+            // Absent partition: Header only
+            Bytes::from(keys::header_key(id(1), tree, pk(5))),
+            // Actionable pk(6): neither key protected!
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(actual_protected, expected_protected);
+        assert!(after.contains(&keys::maintenance_hint_key(id(1), tree, pk(6))));
+        for p in [pk(2), pk(3), pk(4), pk(5)] {
+            assert!(!after.contains(&keys::maintenance_hint_key(id(1), tree, p)));
+        }
+
+        // Retry with epoch change on pk(2): pk(2) is dropped, unchanged pk(3) proceeds.
+        let mut raw2 = RecordingWriteTxn::new(MockReadTxn::default());
+        let hot_leaf =
+            PartitionHeader::new(1, 5, 2, Some(pk(1)), PartitionTransition::Ready).unwrap();
+        seed(&mut raw2, pk(2), Some(hot_leaf));
+        seed(&mut raw2, pk(3), Some(ready_leaf));
+        let prev = vec![
+            (tree, pk(2), Some(ready_leaf)),
+            (tree, pk(3), Some(ready_leaf)),
+        ];
+        let mut txn2 = WriteLogicalTxn::for_index(raw2, &manifest, limits, budget);
+        let res2 = delete_stale_batch(&mut txn2, &[(tree, pk(2)), (tree, pk(3))], Some(&prev))
+            .await
+            .expect("epoch-diff retry");
+        assert!(res2.split_off.is_empty());
+        assert_eq!(res2.staged, vec![(tree, pk(3), Some(ready_leaf))]);
+        let after2 = txn2.into_raw();
+        assert!(after2.contains(&keys::maintenance_hint_key(id(1), tree, pk(2))));
+        assert!(!after2.contains(&keys::maintenance_hint_key(id(1), tree, pk(3))));
+
+        // Retry with NO view change on 4 candidates: bisects into 2 + 2.
+        let mut raw3 = RecordingWriteTxn::new(MockReadTxn::default());
+        let mut four = Vec::new();
+        let mut prev4 = Vec::new();
+        for p in [pk(2), pk(3), pk(4), pk(5)] {
+            seed(&mut raw3, p, Some(ready_leaf));
+            four.push((tree, p));
+            prev4.push((tree, p, Some(ready_leaf)));
+        }
+        let mut txn3 = WriteLogicalTxn::for_index(raw3, &manifest, limits, budget);
+        let res3 = delete_stale_batch(&mut txn3, &four, Some(&prev4))
+            .await
+            .expect("bisect retry");
+        assert_eq!(
+            res3.staged.iter().map(|&(_, p, _)| p).collect::<Vec<_>>(),
+            vec![pk(2), pk(3)]
+        );
+        assert_eq!(res3.split_off, vec![(tree, pk(4)), (tree, pk(5))]);
     }
 }

@@ -25,14 +25,16 @@ use crate::api::{
     Error, ErrorKind, OperationOptions, PartitionKey, PayloadProjection, Result, StoredRecord,
     TreeId,
 };
-use crate::storage::backend::{Backend, ReadOps};
+use crate::storage::backend::{Backend, ReadOps, ScanLimits};
 use crate::storage::keys::{self, LogicalKey};
+use crate::storage::maintenance_hints::{self, HintedPartitions};
 use crate::storage::values::{
     IndexLifecycle, IndexManifest, LeafCounter, PartitionHeader, PersistentValue, StoredHeader,
     ValueCodec,
 };
 use crate::storage::{
-    ReadLogicalTxn, RecordGroupRead, decode_record_groups, encode_record_group_keys,
+    LogicalRange, LogicalScanCursor, ReadLogicalTxn, RecordGroupRead, decode_record_groups,
+    encode_record_group_keys,
 };
 
 use super::lifecycle::RetryPolicy;
@@ -269,16 +271,126 @@ async fn open_authority_read_inner<'b, 'm, B: Backend>(
         None
     };
 
-    let counter = raw_counter.map(LeafCounter::decode_raw).transpose()?;
-    let header = match raw_header {
-        Some(bytes) => {
-            Some(StoredHeader::decode_raw_for_partition(partition, bytes)?.with_counter(counter)?)
-        }
-        None if counter.is_none() => None,
-        None => return Err(Error::new(ErrorKind::Corruption)),
-    };
+    let header = decode_partition_view(partition, raw_header, raw_counter)?;
     let txn = ReadLogicalTxn::for_index(raw, handle_manifest);
     Ok((header.map(|header| PartitionRead { txn, header }), raw_hint))
+}
+
+/// Decodes raw `(Header, LeafCounter)` bytes for `partition` into its complete
+/// [`PartitionHeader`] view, failing closed on missing-pair or noncanonical
+/// bytes.
+fn decode_partition_view(
+    partition: PartitionKey,
+    raw_header: Option<Bytes>,
+    raw_counter: Option<Bytes>,
+) -> Result<Option<PartitionHeader>> {
+    let counter = raw_counter.map(LeafCounter::decode_raw).transpose()?;
+    match raw_header {
+        Some(bytes) => Ok(Some(
+            StoredHeader::decode_raw_for_partition(partition, bytes)?.with_counter(counter)?,
+        )),
+        None if counter.is_none() => Ok(None),
+        None => Err(Error::new(ErrorKind::Corruption)),
+    }
+}
+
+/// Opens one validated snapshot and scans one bounded `MaintenanceHint` range
+/// page in a single pipelined `batch_get_and_scan` round trip.
+///
+/// Validates the persisted Active Manifest before decoding any hint key so a
+/// dropped index reports `IndexNotFound` instead of `Corruption`.
+pub(crate) async fn open_validated_hint_scan_page<'b, 'm, B: Backend>(
+    backend: &'b B,
+    handle_manifest: &'m IndexManifest,
+    range: &LogicalRange,
+    cursor: Option<&LogicalScanCursor>,
+    limits: ScanLimits,
+) -> Result<(
+    ReadLogicalTxn<'m, B::ReadTxn<'b>>,
+    Vec<(TreeId, PartitionKey)>,
+    Option<LogicalScanCursor>,
+)> {
+    let raw_range = range.raw_with_cursor_for(handle_manifest, cursor)?;
+    let mut raw = backend.begin_read().await?;
+    let (mut manifest_values, mut raw_pages) = raw
+        .batch_get_and_scan(
+            vec![handle_manifest.manifest_key()],
+            std::slice::from_ref(&raw_range),
+            limits,
+        )
+        .await?;
+    if manifest_values.len() != 1 || raw_pages.len() != 1 {
+        return Err(Error::new(ErrorKind::Backend));
+    }
+    validate_raw_active_manifest(manifest_values.remove(0), handle_manifest)?;
+    let (hints, next_cursor) = maintenance_hints::decode_raw_hint_page(
+        handle_manifest,
+        range,
+        &raw_range,
+        raw_pages.remove(0),
+    )?;
+    Ok((
+        ReadLogicalTxn::for_index(raw, handle_manifest),
+        hints,
+        next_cursor,
+    ))
+}
+
+/// Confirms a bounded batch of locally marked partitions in one coalesced
+/// `batch_get` round trip (`Manifest` plus `[Header, LeafCounter,
+/// MaintenanceHint]` per candidate), with zero hint-prefix range scans.
+///
+/// Partitions whose snapshot view is actionable go into
+/// [`HintedPartitions::actionable`]; non-actionable or absent partitions enter
+/// [`HintedPartitions::stale`] only when their persistent `MaintenanceHint` is
+/// still present, avoiding redundant cleanup writes when a peer or worker
+/// already cleared the hint.
+pub(crate) async fn confirm_hint_batch<B: Backend>(
+    backend: &B,
+    handle_manifest: &IndexManifest,
+    candidates: &[(TreeId, PartitionKey)],
+) -> Result<HintedPartitions> {
+    let mut partitioned = HintedPartitions::default();
+    if candidates.is_empty() {
+        return Ok(partitioned);
+    }
+    let index = handle_manifest.logical_index_id();
+    let mut batch = Vec::with_capacity(1 + candidates.len() * 3);
+    batch.push(handle_manifest.manifest_key());
+    for &(tree_id, partition) in candidates {
+        if !handle_manifest.allows_tree_id(tree_id) {
+            return Err(Error::invalid_argument());
+        }
+        batch.push(keys::header_key(index, tree_id, partition).into());
+        batch.push(keys::leaf_counter_key(index, tree_id, partition).into());
+        batch.push(keys::maintenance_hint_key(index, tree_id, partition).into());
+    }
+    let expected = batch.len();
+
+    let mut raw = backend.begin_read().await?;
+    let values = raw.batch_get(batch).await?;
+    if values.len() != expected {
+        return Err(Error::new(ErrorKind::Backend));
+    }
+    let mut values = values.into_iter();
+    validate_raw_active_manifest(values.next().flatten(), handle_manifest)?;
+
+    for &(tree_id, partition) in candidates {
+        let raw_header = values.next().flatten();
+        let raw_counter = values.next().flatten();
+        let raw_hint = values.next().flatten();
+        let view = decode_partition_view(partition, raw_header, raw_counter)?;
+        let hint_present =
+            maintenance_hints::decode_raw_present(handle_manifest, tree_id, partition, raw_hint)?;
+        if let Some(view) = view
+            && maintenance_hints::is_actionable(handle_manifest.config(), view)
+        {
+            partitioned.actionable.push((tree_id, partition, view));
+        } else if hint_present {
+            partitioned.stale.push((tree_id, partition, view));
+        }
+    }
+    Ok(partitioned)
 }
 
 /// Classifies the persisted Manifest of the opened handle in one snapshot.

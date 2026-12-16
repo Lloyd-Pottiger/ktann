@@ -336,7 +336,9 @@ pub(super) async fn read_ready_targets<R: LogicalReader>(
 /// target's counter add (hint-marked for merge targets). The source counter
 /// and every protection are the caller's responsibility.
 ///
-/// Returns the touched merge targets whose post-move view is actionable.
+/// Returns `(followups, confirm_hints)` for merge targets: actionable targets
+/// for immediate Fixup admission, and non-actionable marked leaf targets for
+/// delayed local hint confirmation. Both are empty for split drains.
 pub(super) async fn stage_leaf_moves<T: WriteTxn>(
     txn: &mut WriteLogicalTxn<'_, T>,
     mutations: &mut MutationBuilder<'_>,
@@ -344,7 +346,7 @@ pub(super) async fn stage_leaf_moves<T: WriteTxn>(
     targets: &LockedTargets,
     moves: &[RawLeafDrainEntry<'_>],
     delete_source_entries: bool,
-) -> Result<Vec<PartitionKey>> {
+) -> Result<(Vec<PartitionKey>, Vec<PartitionKey>)> {
     let manifest = txn.require_manifest()?;
     let index = manifest.logical_index_id();
     let source = targets.source;
@@ -371,6 +373,7 @@ pub(super) async fn stage_leaf_moves<T: WriteTxn>(
     }
 
     let mut followups = Vec::new();
+    let mut confirm_hints = Vec::new();
     for (target, count) in moved {
         let delta = LeafCounterDelta::membership(count, 0, 0);
         match targets.role {
@@ -383,11 +386,13 @@ pub(super) async fn stage_leaf_moves<T: WriteTxn>(
                     .with_leaf_delta(delta)?;
                 if maintenance_hints::is_actionable(manifest.config(), after) {
                     followups.push(target);
+                } else {
+                    confirm_hints.push(target);
                 }
             }
         }
     }
-    Ok(followups)
+    Ok((followups, confirm_hints))
 }
 
 /// Re-reads one batch of leaf drain Record IDs inside the drain write
@@ -507,7 +512,8 @@ pub async fn relocate_raw_leaf_entries<T: WriteTxn>(
         targets.source,
         LeafCounterDelta::membership(0, moved_count, 0),
     )?;
-    let followups = stage_leaf_moves(txn, &mut mutations, tree_id, targets, moves, true).await?;
+    let (followups, _) =
+        stage_leaf_moves(txn, &mut mutations, tree_id, targets, moves, true).await?;
     txn.apply_final(mutations).await?;
     Ok((moved, followups))
 }

@@ -53,6 +53,18 @@ pub struct PreparedWrite<'a> {
     pub encoded_entry: &'a Bytes,
 }
 
+/// Partitions whose `LeafCounter` changed in one foreground mutation batch.
+#[derive(Debug, Default, Eq, PartialEq)]
+pub struct FlushedLeaves {
+    /// Target leaves that crossed an actionable boundary or periodic oversize
+    /// multiple, ready for immediate Fixup admission.
+    pub actionable: Vec<(TreeId, PartitionKey)>,
+    /// Marked leaves whose `MaintenanceHint` was staged without crossing an
+    /// observed actionable boundary (healthy targets and unread delete/move-out
+    /// sources), queued for delayed local hint confirmation.
+    pub marked: Vec<(TreeId, PartitionKey)>,
+}
+
 /// Per-leaf counter write state for one mutation batch.
 ///
 /// Items accumulate one [`LeafCounterDelta`] per leaf, which
@@ -147,8 +159,8 @@ impl LeafAccumulator {
     }
 
     /// Queues every accumulated counter add (marking its leaf's Maintenance
-    /// Hint when it changes the count), returning the `(TreeId, PartitionKey)`
-    /// pairs to offer to demand-driven maintenance.
+    /// Hint when it changes the count), returning both immediately actionable
+    /// target leaves and marked leaves awaiting delayed local confirmation.
     ///
     /// Offers are a best-effort fast path judged from a target's snapshot view
     /// plus this batch's own delta; the hint covers changes no writer observed,
@@ -157,35 +169,42 @@ impl LeafAccumulator {
     /// (`false -> true`) or when an already-oversized `Ready` leaf grows
     /// across a multiple of its configured split threshold
     /// (`entry_count > max && entry_count / max > initial.entry_count / max`).
-    /// A target count driven negative is [`ErrorKind::Corruption`].
+    /// Leaves whose count changed without triggering an immediate offer are
+    /// returned in [`FlushedLeaves::marked`] so this Runtime confirms only the
+    /// leaves it touched instead of scanning the full hint ring. A target count
+    /// driven negative is [`ErrorKind::Corruption`].
     pub fn flush_actionable<T>(
         self,
         txn: &WriteLogicalTxn<'_, T>,
         deferred: &mut MutationBuilder<'_>,
-    ) -> Result<Vec<(TreeId, PartitionKey)>> {
+    ) -> Result<FlushedLeaves> {
         let manifest = txn.require_manifest()?;
         let index = manifest.logical_index_id();
         let config = manifest.config();
-        let mut actionable = Vec::new();
+        let mut flushed = FlushedLeaves::default();
         for ((tree_id, partition), update) in self.leaves {
             if update.delta.is_empty() {
                 continue;
             }
             topology::stage_marked_leaf_delta(deferred, index, tree_id, partition, update.delta)?;
-            let Some(before) = update.snapshot else {
-                continue;
+            let offer = if let Some(before) = update.snapshot {
+                let after = before.with_leaf_delta(update.delta)?;
+                let max = config.max_partition_entries(after.level());
+                let periodic_nudge = after.state() == PartitionState::Ready
+                    && after.entry_count() > max
+                    && max > 0
+                    && after.entry_count() / max > before.entry_count() / max;
+                periodic_nudge || maintenance_hints::crossed_actionable(config, before, after)
+            } else {
+                false
             };
-            let after = before.with_leaf_delta(update.delta)?;
-            let max = config.max_partition_entries(after.level());
-            let periodic_nudge = after.state() == PartitionState::Ready
-                && after.entry_count() > max
-                && max > 0
-                && after.entry_count() / max > before.entry_count() / max;
-            if periodic_nudge || maintenance_hints::crossed_actionable(config, before, after) {
-                actionable.push((tree_id, partition));
+            if offer {
+                flushed.actionable.push((tree_id, partition));
+            } else if update.delta.changes_count() {
+                flushed.marked.push((tree_id, partition));
             }
         }
-        Ok(actionable)
+        Ok(flushed)
     }
 }
 
@@ -469,10 +488,24 @@ mod tests {
         );
 
         let mut deferred = txn.mutations();
-        let actionable = leaves.flush_actionable(&txn, &mut deferred).unwrap();
+        let flushed = leaves.flush_actionable(&txn, &mut deferred).unwrap();
         assert_eq!(
-            actionable,
+            flushed.actionable,
             vec![(tid, pk(2)), (tid, pk(4)), (tid, pk(5)), (tid, pk(8))]
+        );
+        // Healthy targets, non-nudged oversized/ReceivingSplit/shrink targets,
+        // and unread delete sources with non-zero count deltas queue for local
+        // confirmation; same-leaf in-place upsert (pk(10)) writes no hint and
+        // queues nothing.
+        assert_eq!(
+            flushed.marked,
+            vec![
+                (tid, pk(1)),
+                (tid, pk(3)),
+                (tid, pk(7)),
+                (tid, pk(9)),
+                (tid, pk(11)),
+            ]
         );
     }
 }

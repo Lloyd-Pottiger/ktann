@@ -177,6 +177,7 @@ async fn collapse_root_step<B: Backend>(
             Ok(StepOutcome {
                 status: MERGED,
                 followups,
+                confirm_hints: Vec::new(),
             })
         }
         topology::CollapseRootOutcome::NotEligible => Ok(StepOutcome::status(StepStatus::Idle)),
@@ -298,10 +299,12 @@ async fn merge_partition_step<'b, B: Backend>(
             writes::AttemptOutcome::Done(topology::AtomicMergeOutcome::Completed {
                 updated_parent,
                 target_followups,
+                target_confirm_hints,
             }) => {
                 return Ok(StepOutcome {
                     status: MERGED,
                     followups: merge_followups(manifest, updated_parent, target_followups),
+                    confirm_hints: target_confirm_hints,
                 });
             }
             writes::AttemptOutcome::Done(topology::AtomicMergeOutcome::NotEligible) => {

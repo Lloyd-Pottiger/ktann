@@ -145,10 +145,13 @@ Foreground writes execute along a single atomic pipeline across
    (`entry_count / max > initial / max`) are offered best-effort to the
    Runtime's `FixupQueue`; the hint marks cover crossings that concurrent
    writers made without observing them and every source leaf, which the
-   write never read. Every committed mutation, and every foreground mutation
-   that returns `CommitOutcomeUnknown` (it may have landed), requests a hint
-   confirmation scan, so an undersized source starts its merge about one
-   second later.
+   write never read. Marked leaves that were not offered directly enter the
+   Runtime's bounded local confirmation set (`1 s` coalesced point-read
+   confirmation, avoiding full hint-ring scans on ordinary writes; in-place
+   replacements and absent deletes write no hint and schedule no confirmation),
+   while a foreground mutation returning `CommitOutcomeUnknown` (it may have
+   landed on unknown leaves) arms a `1 s` full-ring confirmation scan, so an
+   undersized source starts its merge about one second later.
 
 ## 2. Tree shape
 
@@ -520,12 +523,14 @@ its count may be stale, and a stale-hint cleanup may delete the hint between
 the transition's read and its commit. Only split drains skip the marks: the source is hinted for
 its whole transition, and `finalize_split` protects the source count that every
 drain batch changes, so promotion always sees the targets' drained counts;
-foreground writes to a `ReceivingSplit` target still mark it. Hint scans
+foreground writes to a `ReceivingSplit` target still mark it. Hint scans and
+local confirmation batches
 ([Runtime operations](runtime-operations.md#31-queue-and-worker-lifecycle))
 confirm marked partitions against their exact views in batches; stale-hint
-cleanup deletes a hint only with its `Header` and `LeafCounter` protected, so a
-concurrent change that makes the partition actionable again aborts the
-cleanup.
+cleanup revalidates views first and protects `[Header, LeafCounter]` for
+non-actionable `Ready` leaves (and `Header` alone for absent, internal, and
+`ReceivingSplit` partitions), so any concurrent change that makes a partition
+actionable again aborts its cleanup without spurious `LeafCounter` aborts.
 Natural invariant violations fail closed as `Corruption` without automatic
 repair.
 

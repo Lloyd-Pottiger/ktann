@@ -2208,3 +2208,399 @@ async fn overgrown_leaf_splits_from_a_bounded_sample_and_verifies() {
     assert_eq!(report.objects.vector_records, u64::from(RECORDS));
     runtime_b.shutdown().await.expect("shutdown");
 }
+
+/// Foreground mutations confirm only their locally marked leaves via coalesced
+/// point reads with zero `0x08` hint-ring scans, skip confirmation entirely on
+/// in-place upserts and absent deletes, and isolate symmetric peer Runtimes
+/// from scanning each other's unrelated persistent hints.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_hint_confirmation_avoids_ring_scans_and_isolates_peers() {
+    let backend = backend();
+    let cfg = runtime_config(1, 16, 8)
+        .with_background_hint_sweep(None)
+        .expect("no sweep");
+    let runtime_a = Runtime::new(backend.clone(), cfg.clone()).expect("runtime a");
+    let index_a = runtime_a
+        .create_index("local-confirm", index_config(1, 8))
+        .await
+        .expect("create index");
+    let index_id = index_a.logical_index_id();
+
+    // Plant an unrelated orphaned hint on a retired partition key in tree 99.
+    let orphan_hint = keys::maintenance_hint_key(
+        index_id,
+        ktann::api::TreeId::new(99).expect("tid"),
+        PartitionKey::new(77).expect("pk"),
+    );
+    raw_put(&backend, orphan_hint.clone(), Bytes::new()).await;
+
+    // Healthy insert in Runtime A writes a hint and confirms it ~1 s later via
+    // point reads with ZERO hint-ring scans, leaving the unrelated orphan hint untouched.
+    backend.reset_operation_counts();
+    index_a
+        .insert(record_in_bucket(rid(1), 1.0, 1))
+        .await
+        .expect("insert bucket 1");
+    let mut test_scans = 1_usize;
+    assert_eq!(maintenance_hint_count(&backend, index_id).await, 2);
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        test_scans += 1;
+        if maintenance_hint_count(&backend, index_id).await <= 1 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "bucket 1 hint never cleared");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let ops = backend.operation_counts();
+    assert_eq!(
+        (
+            ops.scan - test_scans,
+            ops.batch_scan,
+            ops.batch_get_and_scan
+        ),
+        (0, 0, 0),
+        "local hint confirmation must not scan the 0x08 ring: {ops:?}"
+    );
+    // The unrelated orphan hint was never scanned or cleaned by Runtime A's write.
+    let remaining_hints = scan_raw_range(&backend, keys::maintenance_hint_range(index_id)).await;
+    assert_eq!(remaining_hints.len(), 1);
+    assert_eq!(remaining_hints[0].0.as_ref(), orphan_hint.as_slice());
+
+    // In-place upsert (`changes_count() == false`) and absent delete write zero
+    // hints and schedule zero background confirmation reads or writes.
+    index_a
+        .upsert(record_in_bucket(rid(1), 1.5, 1))
+        .await
+        .expect("in-place upsert");
+    assert!(!index_a.delete(rid(250)).await.expect("absent delete"));
+    backend.reset_operation_counts();
+    tokio::time::sleep(Duration::from_millis(1_300)).await;
+    let quiet_ops = backend.operation_counts();
+    assert_eq!(
+        (
+            quiet_ops.get,
+            quiet_ops.batch_get,
+            quiet_ops.begin_write,
+            quiet_ops.scan,
+            quiet_ops.batch_get_and_scan,
+        ),
+        (0, 0, 0, 0, 0),
+        "in-place upsert and absent delete must schedule zero background confirmation: {quiet_ops:?}"
+    );
+
+    // A second symmetric Runtime B opening the index runs its startup ring scan
+    // (clearing the orphan hint), after which writes on A and B confirm locally
+    // with zero ring scans.
+    let runtime_b = Runtime::new(backend.clone(), cfg).expect("runtime b");
+    let index_b = runtime_b
+        .open_index("local-confirm")
+        .await
+        .expect("open index b");
+    wait_for_no_hints(&backend, index_id, "startup ring scan clears orphan hint").await;
+
+    backend.reset_operation_counts();
+    index_a
+        .insert(record_in_bucket(rid(2), 2.0, 1))
+        .await
+        .expect("insert on A");
+    index_b
+        .insert(record_in_bucket(rid(3), 3.0, 2))
+        .await
+        .expect("insert on B");
+    let mut peer_test_scans = 0_usize;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        peer_test_scans += 1;
+        if maintenance_hint_count(&backend, index_id).await == 0 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "both peers clear their own hints"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let peer_ops = backend.operation_counts();
+    assert_eq!(
+        (
+            peer_ops.scan - peer_test_scans,
+            peer_ops.batch_scan,
+            peer_ops.batch_get_and_scan,
+        ),
+        (0, 0, 0),
+        "symmetric peer writes must confirm without ring scans: {peer_ops:?}"
+    );
+
+    runtime_a.shutdown().await.expect("shutdown a");
+    runtime_b.shutdown().await.expect("shutdown b");
+}
+
+/// Injects deterministic `LeafCounter` epoch bumps right before a write
+/// transaction commits:
+/// - when `hot_counter` is protected, forces a genuine `RetryableAbort` on the
+///   hot leaf while leaving cold neighbors untouched;
+/// - when `receiving_header` is protected, bumps `receiving_counter` to prove
+///   `ReceivingSplit` stale-hint cleanup protects only `Header` (never aborts).
+#[derive(Clone)]
+struct StaleCleanupHookBackend {
+    inner: MemoryBackend,
+    hot_counter: Bytes,
+    hot_bumps_left: Arc<std::sync::atomic::AtomicUsize>,
+    hot_aborts_injected: Arc<std::sync::atomic::AtomicUsize>,
+    receiving_header: Bytes,
+    receiving_counter: Bytes,
+    receiving_bumps: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+struct StaleCleanupHookWriteTxn<'a> {
+    inner: <MemoryBackend as Backend>::WriteTxn<'a>,
+    backend: StaleCleanupHookBackend,
+    protected_hot: bool,
+    protected_receiving: bool,
+}
+
+impl ReadOps for StaleCleanupHookWriteTxn<'_> {
+    async fn get(&mut self, key: Bytes) -> ktann::api::Result<Option<Bytes>> {
+        self.inner.get(key).await
+    }
+
+    async fn batch_get(&mut self, keys: Vec<Bytes>) -> ktann::api::Result<Vec<Option<Bytes>>> {
+        self.inner.batch_get(keys).await
+    }
+
+    async fn scan(
+        &mut self,
+        range: &KeyRange,
+        limits: ScanLimits,
+    ) -> ktann::api::Result<ktann::storage::backend::ScanPage> {
+        self.inner.scan(range, limits).await
+    }
+
+    async fn batch_scan(
+        &mut self,
+        ranges: &[KeyRange],
+        limits: ScanLimits,
+    ) -> ktann::api::Result<Vec<ktann::storage::backend::ScanPage>> {
+        self.inner.batch_scan(ranges, limits).await
+    }
+}
+
+impl ktann::storage::backend::WriteTxn for StaleCleanupHookWriteTxn<'_> {
+    fn protect(&mut self, keys: &[Bytes]) -> ktann::api::Result<()> {
+        if keys.iter().any(|k| k == &self.backend.hot_counter) {
+            self.protected_hot = true;
+        }
+        if keys.iter().any(|k| k == &self.backend.receiving_header) {
+            self.protected_receiving = true;
+        }
+        self.inner.protect(keys)
+    }
+
+    async fn batch_mutate(
+        &mut self,
+        mutations: Vec<ktann::storage::backend::Mutation>,
+    ) -> ktann::api::Result<()> {
+        self.inner.batch_mutate(mutations).await
+    }
+
+    async fn clear_range(&mut self, range: &KeyRange) -> ktann::api::Result<()> {
+        self.inner.clear_range(range).await
+    }
+
+    async fn commit_with(
+        self,
+        start: ktann::storage::backend::CommitStart,
+    ) -> ktann::api::Result<()> {
+        use std::sync::atomic::Ordering;
+        // Canonical 17-byte LeafCounter add operand: tag 0 + (Δcount = 0, Δepoch = 1).
+        let mut epoch_bump = Vec::with_capacity(17);
+        epoch_bump.push(0);
+        epoch_bump.extend_from_slice(&(1_u128 << 64).to_le_bytes());
+        let epoch_bump = Bytes::from(epoch_bump);
+        if self.protected_hot
+            && self
+                .backend
+                .hot_bumps_left
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .is_ok()
+        {
+            let mut bump = self.backend.inner.begin_write().await?;
+            bump.batch_mutate(vec![ktann::storage::backend::Mutation::Add {
+                key: self.backend.hot_counter.clone(),
+                operand: epoch_bump.clone(),
+            }])
+            .await?;
+            bump.commit().await?;
+            self.backend
+                .hot_aborts_injected
+                .fetch_add(1, Ordering::SeqCst);
+        }
+        if self.protected_receiving {
+            let mut bump = self.backend.inner.begin_write().await?;
+            bump.batch_mutate(vec![ktann::storage::backend::Mutation::Add {
+                key: self.backend.receiving_counter.clone(),
+                operand: epoch_bump,
+            }])
+            .await?;
+            bump.commit().await?;
+            self.backend.receiving_bumps.fetch_add(1, Ordering::SeqCst);
+        }
+        self.inner.commit_with(start).await
+    }
+
+    async fn rollback(self) {
+        self.inner.rollback().await;
+    }
+}
+
+impl Backend for StaleCleanupHookBackend {
+    type ReadTxn<'a> = <MemoryBackend as Backend>::ReadTxn<'a>;
+    type WriteTxn<'a> = StaleCleanupHookWriteTxn<'a>;
+
+    fn hard_limits(&self) -> HardLimits {
+        self.inner.hard_limits()
+    }
+
+    fn admission_budget(&self) -> AdmissionBudget {
+        self.inner.admission_budget()
+    }
+
+    async fn sync_commits(&self) -> ktann::api::Result<()> {
+        self.inner.sync_commits().await
+    }
+
+    async fn begin_read(&self) -> ktann::api::Result<Self::ReadTxn<'_>> {
+        self.inner.begin_read().await
+    }
+
+    async fn begin_write(&self) -> ktann::api::Result<Self::WriteTxn<'_>> {
+        Ok(StaleCleanupHookWriteTxn {
+            inner: self.inner.begin_write().await?,
+            backend: self.clone(),
+            protected_hot: false,
+            protected_receiving: false,
+        })
+    }
+}
+
+/// Under continuous write contention on one hot `Ready` leaf, stale-hint
+/// cleanup drops the mutated hot leaf on retry and deletes every uncontended
+/// cold neighbor in the same scan page; meanwhile a `ReceivingSplit` leaf's
+/// stale hint clears without aborting on concurrent `LeafCounter` writes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stale_hint_cleanup_isolates_contended_hot_leaf_without_starving_cold_neighbors() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let backend = backend();
+    let seed_cfg = runtime_config(0, 4, 8);
+    let retry = RetryPolicy::for_fixup(&seed_cfg);
+    let seed = Runtime::new(backend.clone(), seed_cfg).expect("seed");
+    let seed_index = seed
+        .create_index("stale-contend", index_config(1, 4))
+        .await
+        .expect("create");
+    let index_id = seed_index.logical_index_id();
+
+    // Seed 20 healthy `Ready` leaves (buckets 0..20, > STALE_LEAF_CLEANUP_BATCH=16),
+    // all leaving persisted stale hints because seed has 0 workers.
+    for bucket in 0..20_i64 {
+        seed_index
+            .insert(record_in_bucket(rid_u16(bucket as u16), 1.0, bucket))
+            .await
+            .expect("seed healthy leaf");
+    }
+    // Seed bucket 100 with an exposed split so we have a `ReceivingSplit` leaf
+    // carrying a stale hint alongside its `DrainingSplit` source (which will be
+    // deferred by a 24h probe interval so it stays `ReceivingSplit` during cleanup).
+    for offset in 0..5_u16 {
+        seed_index
+            .insert(record_in_bucket(
+                rid_u16(1000 + offset),
+                f32::from(offset) * 10.0,
+                100,
+            ))
+            .await
+            .expect("seed split bucket");
+    }
+    let manifest = crate::support::read_manifest(&backend, index_id).await;
+    let tid_hot = crate::support::builders::tree_id_of(&backend, &manifest, &tree_key_for(0)).await;
+    let tid_split =
+        crate::support::builders::tree_id_of(&backend, &manifest, &tree_key_for(100)).await;
+    let root = PartitionKey::new(1).expect("root");
+    let split::TargetExposure::Exposed { left, .. } =
+        split::expose_targets(&backend, &manifest, tid_split, root, &retry)
+            .await
+            .expect("expose")
+    else {
+        panic!("expected exposed split");
+    };
+    // Plant a stale hint on the `ReceivingSplit` target `left`.
+    let receiving_hint = keys::maintenance_hint_key(index_id, tid_split, left);
+    raw_put(&backend, receiving_hint.clone(), Bytes::new()).await;
+    seed.shutdown().await.expect("shutdown seed");
+
+    // 20 healthy Ready leaves + 1 DrainingSplit source + 1 ReceivingSplit target = 22 hints.
+    assert_eq!(maintenance_hint_count(&backend, index_id).await, 22);
+
+    let hook = StaleCleanupHookBackend {
+        inner: backend.clone(),
+        hot_counter: Bytes::from(keys::leaf_counter_key(index_id, tid_hot, root)),
+        hot_bumps_left: Arc::new(AtomicUsize::new(1)),
+        hot_aborts_injected: Arc::new(AtomicUsize::new(0)),
+        receiving_header: Bytes::from(keys::header_key(index_id, tid_split, left)),
+        receiving_counter: Bytes::from(keys::leaf_counter_key(index_id, tid_split, left)),
+        receiving_bumps: Arc::new(AtomicUsize::new(0)),
+    };
+    let cfg = runtime_config(1, 64, 8)
+        .with_background_hint_sweep(None)
+        .expect("no sweep")
+        .with_recovery_probe_interval(Duration::from_secs(86_400));
+    let runtime = Runtime::new(hook.clone(), cfg).expect("runtime");
+    let _index = runtime.open_index("stale-contend").await.expect("open");
+
+    // Wait for the startup ring scan to finish: every cold healthy leaf (19) and
+    // the ReceivingSplit target must have their hints deleted, leaving ONLY the
+    // contended hot leaf (bucket 0) and the deferred DrainingSplit source (bucket 100).
+    let hot_hint = keys::maintenance_hint_key(index_id, tid_hot, root);
+    let draining_hint = keys::maintenance_hint_key(index_id, tid_split, root);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let hints = scan_raw_range(&backend, keys::maintenance_hint_range(index_id)).await;
+        if hints.len() == 2 {
+            let keys_left: Vec<Vec<u8>> = hints.into_iter().map(|(k, _)| k.to_vec()).collect();
+            assert!(
+                keys_left.contains(&hot_hint),
+                "hot hint kept: {keys_left:?}"
+            );
+            assert!(
+                keys_left.contains(&draining_hint),
+                "draining hint kept: {keys_left:?}"
+            );
+            assert!(
+                !keys_left.contains(&receiving_hint),
+                "ReceivingSplit hint cleaned"
+            );
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "cold stale hints starved behind contended hot leaf: {} remaining",
+            hints.len()
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    assert_eq!(
+        hook.hot_aborts_injected.load(Ordering::SeqCst),
+        1,
+        "hot leaf must have triggered a real RetryableAbort before being dropped"
+    );
+    assert_eq!(
+        hook.receiving_bumps.load(Ordering::SeqCst),
+        1,
+        "ReceivingSplit cleanup must have succeeded despite concurrent LeafCounter bump"
+    );
+    runtime.shutdown().await.expect("shutdown");
+}

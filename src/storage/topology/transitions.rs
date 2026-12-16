@@ -1028,6 +1028,9 @@ pub enum AtomicMergeOutcome {
         /// Actionable `Ready` targets whose post-move view requires
         /// maintenance (for example, after crossing `max_*_partition_entries`).
         target_followups: Vec<PartitionKey>,
+        /// Non-actionable leaf targets whose `MaintenanceHint` was marked with
+        /// their commutative counter add, queued for delayed local confirmation.
+        target_confirm_hints: Vec<PartitionKey>,
     },
     /// The source is absent, a root, non-`Ready`, or at/above its level minimum.
     NotEligible,
@@ -1138,7 +1141,7 @@ pub async fn atomic_merge<T: WriteTxn>(
     };
 
     let mut mutations = txn.mutations();
-    let target_followups = match plan {
+    let (target_followups, target_confirm_hints) = match plan {
         AtomicMergePlan::Leaf { moves, .. } => {
             stage_leaf_moves(txn, &mut mutations, tree_id, &ready_targets, moves, false).await?
         }
@@ -1151,7 +1154,7 @@ pub async fn atomic_merge<T: WriteTxn>(
                 moves,
                 false,
             )?;
-            followups
+            (followups, Vec::new())
         }
     };
     let updated_parent =
@@ -1165,6 +1168,7 @@ pub async fn atomic_merge<T: WriteTxn>(
     Ok(AtomicMergeOutcome::Completed {
         updated_parent,
         target_followups,
+        target_confirm_hints,
     })
 }
 
@@ -2158,6 +2162,7 @@ mod tests {
             let AtomicMergeOutcome::Completed {
                 updated_parent: (parent, before, after_parent),
                 target_followups,
+                target_confirm_hints,
             } = outcome
             else {
                 panic!("expected Completed, got {outcome:?}");
@@ -2168,6 +2173,7 @@ mod tests {
             assert_eq!(after_parent.cache_epoch(), 5);
             assert_eq!(after_parent.child_digest(), peer_digest.to_be_bytes());
             assert_eq!(target_followups, vec![pk(3)]);
+            assert!(target_confirm_hints.is_empty());
 
             let after = txn.into_raw();
             assert_eq!(after.cleared.len(), 1);
@@ -2270,6 +2276,7 @@ mod tests {
             let AtomicMergeOutcome::Completed {
                 updated_parent: (parent, _, after_parent),
                 target_followups,
+                target_confirm_hints,
             } = outcome_empty
             else {
                 panic!("expected empty Completed, got {outcome_empty:?}");
@@ -2277,6 +2284,7 @@ mod tests {
             assert_eq!(parent, pk(1));
             assert_eq!(after_parent.entry_count(), 1);
             assert!(target_followups.is_empty());
+            assert!(target_confirm_hints.is_empty());
             let after_empty = txn_empty.into_raw();
             assert!(
                 after_empty
@@ -2521,6 +2529,7 @@ mod tests {
         let AtomicMergeOutcome::Completed {
             updated_parent: (parent, _, after_root),
             target_followups,
+            target_confirm_hints,
         } = atomic_merge(
             &mut txn,
             tree_id,
@@ -2538,6 +2547,7 @@ mod tests {
         };
         assert_eq!((parent, after_root.entry_count()), (pk(1), 1));
         assert!(target_followups.is_empty());
+        assert!(target_confirm_hints.is_empty());
         let after_merge = txn.into_raw();
         assert!(after_merge.contains(&keys::child_entry_key(id(1), tree_id, pk(3), pk(4))));
         assert!(after_merge.contains(&keys::maintenance_hint_key(id(1), tree_id, pk(1))));

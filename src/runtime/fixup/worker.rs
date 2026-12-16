@@ -6,6 +6,7 @@
 //! to [`super::scanner::ScannerControl`]. Workers never run hint scans, own
 //! sleep timers, or evaluate remote-progress probes.
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -16,7 +17,8 @@ use crate::maintenance::fixup::{self as maintenance_fixup, StepStatus};
 use crate::observe::labels::{FixupExecution, FixupKind, FixupStepResult};
 use crate::observe::{metrics, trace};
 use crate::storage::backend::Backend;
-use crate::storage::maintenance_hints;
+use crate::storage::keys;
+use crate::storage::maintenance_hints::{self, StaleHint};
 use crate::storage::values::IndexManifest;
 
 use super::super::lifecycle::RetryPolicy;
@@ -27,31 +29,56 @@ use super::{AdmissionBatch, FixupOffer, WorkerGuard, backlog_delta, lock};
 /// partition per turn before yielding the partition back to the FIFO queue.
 const MAX_STEPS_PER_TURN: usize = 8;
 
+/// Maximum `Ready`-leaf stale hints deleted in one write transaction.
+///
+/// Absent, internal, and `ReceivingSplit` stale hints protect no `LeafCounter`
+/// and run in one page-sized batch; `Ready` leaves protect their `LeafCounter`
+/// and chunk tightly so concurrent foreground writes do not amplify aborts
+/// across unrelated cold leaves.
+const STALE_LEAF_CLEANUP_BATCH: usize = 16;
+
+/// Maximum write transaction attempts per stale-hint cleanup chunk across
+/// epoch-diff drops and bisection after `RetryableAbort`.
+const MAX_STALE_CHUNK_ATTEMPTS: usize = 6;
+
 /// Result of one bounded Fixup execution turn.
 pub(super) struct FixupOutcome {
     pub(super) execution: FixupExecution,
     /// The error that ended the turn, if any, for `HintScanner`'s recovery.
     pub(super) error: Option<ErrorKind>,
     pub(super) followups: Vec<PartitionKey>,
+    /// Non-actionable leaf targets whose `MaintenanceHint` was marked without
+    /// protecting their `LeafCounter` (split target promotion or atomic leaf
+    /// merge targets), queued for delayed local confirmation.
+    pub(super) confirm_hints: Vec<PartitionKey>,
+    /// Monotonic start time of this turn (captured before its first snapshot),
+    /// used to detect topology completions that committed while a stalled turn
+    /// was in flight.
+    pub(super) started_at: Instant,
     /// Some step of the turn committed. Conservative: a step that found its
     /// transition already applied by a peer (`AlreadyExposed`) or a drain with
     /// nothing to move also counts, which at most resets the index's
-    /// error-rescan backoff or arms one extra confirmation scan.
+    /// error-rescan backoff.
     pub(super) made_progress: bool,
-    /// `made_progress`, or some step ended with an unknown commit outcome, so
-    /// the turn may have left hints, or unblocked stalled same-tree merges,
-    /// for its index's confirmation scan.
-    pub(super) may_have_committed: bool,
+    /// Some step completed a split, merge, or root collapse, potentially
+    /// unblocking a stalled same-tree merge.
+    pub(super) topology_completed: bool,
+    /// Some step ended with an unknown commit outcome, so the turn may have
+    /// left unrecorded hints or unblocked a stalled merge.
+    pub(super) unknown_outcome: bool,
 }
 
 impl FixupOutcome {
-    const fn new() -> Self {
+    fn new(started_at: Instant) -> Self {
         Self {
             execution: FixupExecution::Retired,
             error: None,
             followups: Vec::new(),
+            confirm_hints: Vec::new(),
+            started_at,
             made_progress: false,
-            may_have_committed: false,
+            topology_completed: false,
+            unknown_outcome: false,
         }
     }
 
@@ -127,9 +154,10 @@ impl<B: Backend> Drop for RunningFixup<'_, B> {
             let open = accepting && !queue.closed;
             // A yielded turn, or a settled or stalled one whose key was offered
             // again while it ran (its snapshot may predate that offer), goes
-            // back in line; otherwise stalled turns stay parked until a
-            // committed turn's confirmation scan re-admits them, and failed
-            // turns keep the scanner's backoff.
+            // back in line; otherwise stalled turns stay parked in
+            // `ScannerControl::stalled_merges` until a same-tree
+            // `topology_completed` moves them into local confirmation, and
+            // failed turns keep the scanner's backoff.
             let yield_back = open
                 && queue.requeue_after(&self.offer.key, outcome.as_ref().map(|out| out.execution));
             let slot_woke = if yield_back {
@@ -200,7 +228,7 @@ impl<B: Backend> Drop for RunningFixup<'_, B> {
 
 /// Drives one offered partition through at most [`MAX_STEPS_PER_TURN`] steps.
 async fn drive<B: Backend>(inner: &Arc<RuntimeInner<B>>, offer: &FixupOffer) -> FixupOutcome {
-    let mut out = FixupOutcome::new();
+    let mut out = FixupOutcome::new(Instant::now());
     let Some(backend) = inner.accepting_backend() else {
         return out;
     };
@@ -219,12 +247,12 @@ async fn drive<B: Backend>(inner: &Arc<RuntimeInner<B>>, offer: &FixupOffer) -> 
         )
         .await
         {
-            Ok(maintenance_fixup::Preflight::Stale { hint_present }) => {
+            Ok(maintenance_fixup::Preflight::Stale { hint_present, view }) => {
                 if hint_present && !inner.maintenance_cancel.is_cancelled() {
                     clear_stale_hints(
                         &*backend,
                         &offer.manifest,
-                        &[(key.tree_id, key.partition)],
+                        &[(key.tree_id, key.partition, view)],
                         &inner.maintenance_cancel,
                     )
                     .await;
@@ -253,26 +281,26 @@ async fn drive<B: Backend>(inner: &Arc<RuntimeInner<B>>, offer: &FixupOffer) -> 
         let outcome = match step {
             Ok(outcome) => outcome,
             Err(error) => {
-                out.may_have_committed |= error.kind() == ErrorKind::CommitOutcomeUnknown;
+                out.unknown_outcome |= error.kind() == ErrorKind::CommitOutcomeUnknown;
                 return out.finish(FixupExecution::Retired, Some(error.kind()));
             }
         };
         out.followups.extend(outcome.followups);
+        out.confirm_hints.extend(outcome.confirm_hints);
         match outcome.status {
             StepStatus::Idle => return out.finish(FixupExecution::Settled, None),
             // Waits for a same-tree topology completion to provide a `Ready`
-            // merge target; that completion's confirmation scan re-admits it.
+            // merge target; `ScannerControl` re-admits it via local confirmation.
             StepStatus::Stalled => return out.finish(FixupExecution::Stalled, None),
             // Hot underfull leaf or contended merge: park behind per-partition
             // exponential cooldown without triggering index-wide error backoff.
             StepStatus::Contended => return out.finish(FixupExecution::Contended, None),
             StepStatus::Exposed { .. } | StepStatus::Drained { .. } => {
                 out.made_progress = true;
-                out.may_have_committed = true;
             }
             StepStatus::TopologyCompleted { .. } => {
                 out.made_progress = true;
-                out.may_have_committed = true;
+                out.topology_completed = true;
                 return out.finish(FixupExecution::Settled, None);
             }
         }
@@ -280,26 +308,144 @@ async fn drive<B: Backend>(inner: &Arc<RuntimeInner<B>>, offer: &FixupOffer) -> 
     out.finish(FixupExecution::Yielded, None)
 }
 
-/// Best-effort deletion of stale `MaintenanceHint`s after protecting and
-/// confirming their partitions' exact views (ADR 0032).
+/// Best-effort deletion of stale `MaintenanceHint`s after protecting only the
+/// exact keys required for each deleted hint (ADR 0032).
+///
+/// Structure-only candidates (absent, internal, or `ReceivingSplit`, which
+/// protect only `Header`) run together in one batch; `Ready`-leaf candidates
+/// (which protect `[Header, LeafCounter]`) chunk to
+/// [`STALE_LEAF_CLEANUP_BATCH`] so concurrent writes do not amplify aborts
+/// across unrelated cold leaves. Each write transaction coalesces `Manifest`
+/// with candidate views in one read round trip and drops changed hot leaves
+/// (or bisects unchanged batches) on `RetryableAbort`.
 pub(super) async fn clear_stale_hints<B: Backend>(
     backend: &B,
     manifest: &IndexManifest,
-    candidates: &[(TreeId, PartitionKey)],
+    candidates: &[StaleHint],
     cancel: &tokio_util::sync::CancellationToken,
 ) {
-    if cancel.is_cancelled() {
+    if candidates.is_empty() || cancel.is_cancelled() {
         return;
     }
-    let Ok(mut txn) = writes::open_validated_write(backend, manifest).await else {
-        return;
-    };
-    match maintenance_hints::delete_stale_batch(&mut txn, candidates).await {
-        Ok(true) if !cancel.is_cancelled() => {
-            let _ = txn.commit().await;
+    let mut structure_only = Vec::new();
+    let mut ready_leaves = Vec::new();
+    for &(tree_id, partition, view) in candidates {
+        if maintenance_hints::needs_counter_fence(view) {
+            ready_leaves.push((tree_id, partition));
+        } else {
+            structure_only.push((tree_id, partition));
         }
-        Ok(_) | Err(_) => txn.rollback().await,
     }
+    let max_mutations = backend.admission_budget().max_mutations.max(1);
+    for chunk in structure_only.chunks(max_mutations) {
+        if !clear_stale_chunk(backend, manifest, chunk.to_vec(), cancel).await {
+            return;
+        }
+    }
+    let ready_batch = STALE_LEAF_CLEANUP_BATCH.min(max_mutations);
+    for chunk in ready_leaves.chunks(ready_batch) {
+        if !clear_stale_chunk(backend, manifest, chunk.to_vec(), cancel).await {
+            return;
+        }
+    }
+}
+
+/// One queued write attempt inside [`clear_stale_chunk`].
+struct StaleCleanupBatch {
+    candidates: Vec<(TreeId, PartitionKey)>,
+    previous: Option<Vec<StaleHint>>,
+}
+
+/// Cleans one chunk of stale hints with coalesced prefetch, epoch-diff hot-leaf
+/// filtering, and bounded bisection on `RetryableAbort`.
+///
+/// Returns `false` when the index disappeared or maintenance was cancelled so
+/// the caller skips remaining chunks.
+async fn clear_stale_chunk<B: Backend>(
+    backend: &B,
+    manifest: &IndexManifest,
+    initial: Vec<(TreeId, PartitionKey)>,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> bool {
+    let index = manifest.logical_index_id();
+    let mut work = VecDeque::from([StaleCleanupBatch {
+        candidates: initial,
+        previous: None,
+    }]);
+    let mut attempts_left = MAX_STALE_CHUNK_ATTEMPTS;
+
+    while let Some(StaleCleanupBatch {
+        candidates: batch,
+        previous,
+    }) = work.pop_front()
+    {
+        if cancel.is_cancelled() {
+            return false;
+        }
+        if batch.is_empty() || attempts_left == 0 {
+            continue;
+        }
+        attempts_left -= 1;
+
+        let mut prefetch = Vec::with_capacity(batch.len() * 2);
+        for &(tree_id, partition) in &batch {
+            prefetch.push(keys::header_key(index, tree_id, partition).into());
+            prefetch.push(keys::leaf_counter_key(index, tree_id, partition).into());
+        }
+        let mut txn =
+            match writes::open_validated_write_with_prefetch(backend, manifest, prefetch).await {
+                Ok(txn) => txn,
+                Err(error) if error.kind() == ErrorKind::IndexNotFound => return false,
+                Err(_) => return true,
+            };
+        let staged = match maintenance_hints::delete_stale_batch(
+            &mut txn,
+            &batch,
+            previous.as_deref(),
+        )
+        .await
+        {
+            Ok(staged) => staged,
+            Err(error) => {
+                txn.rollback().await;
+                return error.kind() != ErrorKind::IndexNotFound;
+            }
+        };
+        if !staged.split_off.is_empty() && attempts_left > 0 {
+            work.push_back(StaleCleanupBatch {
+                candidates: staged.split_off,
+                previous: None,
+            });
+        }
+        if staged.staged.is_empty() || cancel.is_cancelled() {
+            txn.rollback().await;
+            if cancel.is_cancelled() {
+                return false;
+            }
+            continue;
+        }
+        match txn.commit().await {
+            Ok(()) => {}
+            Err(error) if error.kind() == ErrorKind::RetryableAbort => {
+                // Avoid retrying one unchanged candidate repeatedly under churn.
+                let single_repeat = previous.is_some() && staged.staged.len() == 1;
+                if !single_repeat && attempts_left > 0 {
+                    let retry_keys: Vec<(TreeId, PartitionKey)> = staged
+                        .staged
+                        .iter()
+                        .map(|&(tree_id, partition, _)| (tree_id, partition))
+                        .collect();
+                    work.push_front(StaleCleanupBatch {
+                        candidates: retry_keys,
+                        previous: Some(staged.staged),
+                    });
+                }
+            }
+            Err(error) if error.kind() == ErrorKind::IndexNotFound => return false,
+            Err(_) => {}
+        }
+    }
+    true
 }
 
 fn observe_step(kind: FixupKind, step: &maintenance_fixup::StepResult) {

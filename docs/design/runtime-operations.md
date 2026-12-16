@@ -78,22 +78,24 @@ its turn ends settled, stalled, or yielded, because that turn may have read its
 snapshot before the offering commit and settled or stalled on stale state. A
 turn stalls when an undersized `Ready` merge candidate has
 no legal same-level `Ready` target. Without such an offer a stalled key stays
-parked, out of the queue with its hint still marked, until a hint scan
-re-admits it: a same-tree topology completion in this Runtime commits, so its
-index's confirmation scan (below) re-admits the source about `1 s` later, or
-marks it for rerun if its stalled turn is still running; a completion in
-another Runtime releases it through the periodic sweep or that peer's own
-confirmation scan, which admits the source to the peer's queue. A stalled turn
-commits nothing and arms no scan, so stalled keys go quiet. A turn whose atomic
-merge hits concurrent epoch or target contention returns
+parked in `ScannerControl`'s bounded per-index `stalled_merges` set (falling
+back to a ring-scan flag on overflow), out of the queue with its hint still
+marked, until re-admitted: a same-tree topology completion in this Runtime
+moves matching stalled keys into the local confirmation batch (re-checking them
+about `1 s` later without scanning the full ring, and catching turns whose
+snapshot predated a concurrent completion via monotonic start timestamps); a
+completion in another Runtime releases it through the periodic sweep. A stalled
+turn commits nothing and arms no scan, so stalled keys go quiet. A turn whose
+atomic merge hits concurrent epoch or target contention returns
 `FixupExecution::Contended`: it is not immediately requeued and does not advance
 index-wide error backoff, but instead arms a bounded per-partition half-jittered
 exponential cooldown (`500 ms -> 30 s`) in `ScannerControl` that suppresses
 re-admission of that merge until it expires (clearing and bypassing immediately
 if the partition grows above its split threshold or settles) and schedules a
-scanner wakeup so convergence holds even with `background_hint_sweep = None`. A
-failed turn is not requeued but retried under jittered error backoff. Queue
-full or worker loss is observable without affecting correctness.
+local confirmation wakeup for that partition so convergence holds even with
+`background_hint_sweep = None`. A failed turn is not requeued but retried under
+jittered error backoff. Queue full or worker loss is observable without
+affecting correctness.
 
 Every actionable partition carries an advisory zero-value `MaintenanceHint` key
 (`0x08`, hash-sharded by a `u16` `xxh3_64(tree_id_be || pk_be)` bucket prefix):
@@ -123,18 +125,32 @@ low-frequency jittered background hint sweep
 (`RuntimeConfig::with_background_hint_sweep`, default `Some(30 s)` with
 `[interval / 2, interval]` jitter; `None` disables periodic sweeps so settled
 workers and `HintScanner` sleep indefinitely with zero polling) recovers
-orphaned hints left by crashed peer writers without reopening indexes. Each
-foreground write that committed or whose commit outcome is unknown, and each
-maintenance turn with a step that committed or whose commit outcome is
-unknown, arms a coalesced `1 s` confirmation scan of its index, re-tracking an
-index evicted from the bounded registry (waking `HintScanner` only when the new
-deadline precedes both the index's schedule and the scanner's armed sleep
-deadline). A scan page reads the views of its hinted partitions in its own
-snapshot, evaluates remote-progress probes directly against those views, admits
-ready or taken-over partitions to `FixupQueue`, and deletes stale hints in one
-cancellation-aware write attempt that protects every candidate's `Header` and
-`LeafCounter`, revalidates them, and drops on conflict, leaving hints for
-deferred or stalled intermediate states.
+orphaned hints left by crashed peer writers without reopening indexes. Committed
+foreground mutations and maintenance turns that mark leaf hints without an
+immediate offer (healthy targets, unread delete/move-out sources,
+non-actionable promoted `finalize_split` leaves, and non-actionable
+`atomic_merge` leaf targets) queue
+only their marked `(TreeId, PartitionKey)` pairs into `ScannerControl`'s
+bounded deduplicating local confirmation set (`4,096` keys globally across
+tracked indexes, coalesced behind a `1 s` delay and falling back to a full-ring
+scan only on overflow), avoiding N-way `0x08` ring-scan stampedes across
+symmetric writer processes; `CommitOutcomeUnknown` (where exact marked leaves
+are unknown) and stalled-merge overflow still arm a `1 s` full-ring scan. Each
+ring-scan page coalesces Manifest validation with the `0x08` range scan via
+`batch_get_and_scan`, then reads the views of its hinted partitions; each local
+confirmation batch reads `Manifest` plus `[Header, LeafCounter,
+MaintenanceHint]` for its queued partitions in one coalesced `batch_get` (with
+zero range scans, skipping cleanup when the hint is already absent). Both paths
+evaluate remote-progress probes and merge cooldowns directly against the
+observed views, admit ready or taken-over partitions to `FixupQueue` (re-queuing
+deferred partitions locally for their wakeup deadline), and delete stale hints
+through `clear_stale_hints`: structure-only stale hints (absent, internal, and
+`ReceivingSplit`, which protect `Header` alone) run together in one batch, while
+`Ready`-leaf stale hints (which protect `[Header, LeafCounter]`) chunk to at
+most `16` keys per coalesced write transaction (`Manifest` + candidate views in
+RTT 1) and, on `RetryableAbort`, drop candidates whose snapshot view changed
+(actively contended hot leaves) or bisect unchanged batches under a bounded
+attempt cap so one hot leaf cannot starve cold neighbors.
 
 Stateless `FixupWorker` tasks pop from `FixupQueue`, read one single-key
 `PartitionHeader`, classify it via `maintenance_hints::classify`, dispatch to

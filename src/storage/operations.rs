@@ -213,6 +213,33 @@ impl LogicalRange {
         Self::bind_tree(manifest, tree_id, raw)
     }
 
+    /// Returns the effective raw range for scanning this logical range against
+    /// `manifest`, rejecting unbound or mismatched-index ranges and mismatched
+    /// cursors.
+    pub(crate) fn raw_with_cursor_for(
+        &self,
+        manifest: &IndexManifest,
+        cursor: Option<&LogicalScanCursor>,
+    ) -> Result<KeyRange> {
+        if self.index != Some(manifest.logical_index_id()) {
+            return Err(Error::invalid_argument());
+        }
+        self.raw_with_cursor(cursor)
+    }
+
+    /// Returns the effective raw range for scanning this logical range,
+    /// resuming from `cursor` when provided and rejecting mismatched cursors.
+    pub(crate) fn raw_with_cursor(&self, cursor: Option<&LogicalScanCursor>) -> Result<KeyRange> {
+        match cursor {
+            Some(cursor) if cursor.range == *self => Ok(KeyRange::new(
+                cursor.next_start.to_vec(),
+                self.raw.end().to_vec(),
+            )),
+            Some(_) => Err(Error::invalid_argument()),
+            None => Ok(self.raw.clone()),
+        }
+    }
+
     /// Binds one raw range to the Manifest's Logical Index ID and Tree Key
     /// schema.
     fn bind(manifest: &IndexManifest, raw: KeyRange) -> Self {
@@ -511,14 +538,7 @@ fn scan_raw_range(
     cursor: Option<&LogicalScanCursor>,
 ) -> Result<KeyRange> {
     binding.validate_range(range)?;
-    match cursor {
-        Some(cursor) if cursor.range == *range => Ok(KeyRange::new(
-            cursor.next_start.to_vec(),
-            range.raw.end().to_vec(),
-        )),
-        Some(_) => Err(Error::invalid_argument()),
-        None => Ok(range.raw.clone()),
-    }
+    range.raw_with_cursor(cursor)
 }
 
 /// One validated raw key/value scan page and optional continuation cursor.
