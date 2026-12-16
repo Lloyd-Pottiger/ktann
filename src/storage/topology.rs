@@ -327,10 +327,6 @@ pub(crate) fn stage_marked_leaf_delta(
 
 /// Stages one internal partition's `ChildDelta` at `epoch` (`>= 1`) together
 /// with its rolling-window expiry point delete when `epoch > CHILD_DELTA_WINDOW`.
-///
-/// If an inline-payload delta exceeds the transaction's remaining mutation byte
-/// budget (`LimitExceeded`), falls back automatically to the canonical key-only
-/// encoding without disturbing any previously staged mutations.
 pub(super) fn stage_child_delta(
     mutations: &mut MutationBuilder<'_>,
     index: LogicalIndexId,
@@ -349,26 +345,15 @@ pub(super) fn stage_child_delta(
             epoch: expired,
         })?;
     }
-    let key = LogicalKey::ChildDelta {
-        index,
-        tree_id,
-        partition,
-        epoch,
-    };
-    if !delta.is_inline() {
-        return mutations.put(key, PersistentValue::ChildDelta(delta));
-    }
-    let fallback_added = delta.added().to_vec();
-    let fallback_removed = delta.removed().to_vec();
-    match mutations.put(key.clone(), PersistentValue::ChildDelta(delta)) {
-        Ok(()) => Ok(()),
-        Err(err) if err.kind() == ErrorKind::LimitExceeded => {
-            let key_only =
-                ChildDelta::new(fallback_added, fallback_removed).map_err(|_| corrupt())?;
-            mutations.put(key, PersistentValue::ChildDelta(key_only))
-        }
-        Err(err) => Err(err),
-    }
+    mutations.put(
+        LogicalKey::ChildDelta {
+            index,
+            tree_id,
+            partition,
+            epoch,
+        },
+        PersistentValue::ChildDelta(delta),
+    )
 }
 
 fn corrupt() -> Error {

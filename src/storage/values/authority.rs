@@ -934,30 +934,24 @@ impl ChildDelta {
         removed: impl Into<Box<[PartitionKey]>>,
     ) -> Result<Self> {
         let removed: Box<[PartitionKey]> = removed.into();
-        let base_len = removed
-            .len()
-            .checked_mul(CHILD_DELTA_CHILD_ENCODED_LEN)
-            .and_then(|n| EMPTY_CHILD_DELTA_ENCODED_LEN.checked_add(n))
-            .ok_or_else(Error::invalid_argument)?;
-        if base_len > super::MAX_VALUE_BYTES {
-            return Err(Error::invalid_argument());
-        }
-        let remaining_bytes = super::MAX_VALUE_BYTES - base_len;
-
         let mut iter = added.into_iter();
         let Some((first_key, first_centroid)) = iter.next() else {
             return Err(Error::invalid_argument());
         };
         let dimension = first_centroid.dimension();
         let entry_len = inline_added_entry_len(dimension).ok_or_else(Error::invalid_argument)?;
-        let max_added = remaining_bytes / entry_len;
+        let base_len = Self::inline_encoded_len(0, removed.len(), dimension)
+            .ok_or_else(Error::invalid_argument)?;
+        let max_added = super::MAX_VALUE_BYTES
+            .checked_sub(base_len)
+            .map_or(0, |rem| rem / entry_len);
         if max_added == 0 {
             return Err(Error::invalid_argument());
         }
 
         let (lower, _) = iter.size_hint();
-        // Bound pre-allocation strictly by both the wire payload limit and a
-        // small constant so an untrusted `size_hint` can never panic or OOM.
+        // Bound pre-allocation by both the wire limit and a small constant so
+        // an untrusted `size_hint` can never panic or OOM.
         let initial_cap = lower.saturating_add(1).min(max_added).min(1_024);
         let mut keys = Vec::with_capacity(initial_cap);
         let mut centroids = Vec::with_capacity(initial_cap);
@@ -982,18 +976,8 @@ impl ChildDelta {
         added_centroids: Box<[PartitionCentroid]>,
         removed: Box<[PartitionKey]>,
     ) -> Result<Self> {
-        let Some(first) = added_centroids.first() else {
-            return Err(Error::invalid_argument());
-        };
-        if added.len() != added_centroids.len() {
-            return Err(Error::invalid_argument());
-        }
+        debug_assert!(!added.is_empty() && added.len() == added_centroids.len());
         validate_child_delta_slices(&added, &removed)?;
-        let encoded_len = Self::inline_encoded_len(added.len(), removed.len(), first.dimension())
-            .ok_or_else(Error::invalid_argument)?;
-        if encoded_len > super::MAX_VALUE_BYTES {
-            return Err(Error::invalid_argument());
-        }
         Ok(Self {
             added,
             added_centroids: Some(added_centroids),
@@ -1134,7 +1118,6 @@ pub(super) fn encode_child_delta(
     manifest: &IndexManifest,
     delta: &ChildDelta,
 ) -> Result<()> {
-    validate_child_delta_slices(&delta.added, &delta.removed)?;
     let added_len = u32::try_from(delta.added.len()).map_err(|_| Error::invalid_argument())?;
     let removed_len = u32::try_from(delta.removed.len()).map_err(|_| Error::invalid_argument())?;
     match &delta.added_centroids {
@@ -1147,18 +1130,13 @@ pub(super) fn encode_child_delta(
             }
         }
         Some(centroids) => {
-            if delta.added.is_empty() || centroids.len() != delta.added.len() {
-                return Err(Error::invalid_argument());
-            }
+            debug_assert!(!delta.added.is_empty() && centroids.len() == delta.added.len());
             let encoded_len = ChildDelta::inline_encoded_len(
                 delta.added.len(),
                 delta.removed.len(),
                 manifest.config().dimension(),
             )
             .ok_or_else(Error::invalid_argument)?;
-            if encoded_len > super::MAX_VALUE_BYTES {
-                return Err(Error::invalid_argument());
-            }
             encoder.reserve(encoded_len.saturating_sub(1));
             encoder.u8(CHILD_DELTA_MODE_INLINE_ADDED);
             encoder.u32(added_len);

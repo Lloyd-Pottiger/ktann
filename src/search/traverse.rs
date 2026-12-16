@@ -515,7 +515,7 @@ impl Traversal<'_> {
                     Some(body) => body,
                     None => {
                         group = misses
-                            .next_group(txn, context.manifest, Some(context.cache), None, &|| {
+                            .next_group(txn, context.manifest, Some(context.cache), &|| {
                                 context.checkpoint()
                             })
                             .await?

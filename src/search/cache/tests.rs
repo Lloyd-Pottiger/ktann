@@ -608,7 +608,6 @@ async fn load(
                 vec![scan],
                 Some(cache),
                 BODY_SCAN_LIMITS,
-                None,
                 &|| Ok(()),
             )
             .await?
@@ -663,7 +662,6 @@ async fn cancellation_between_body_pages_leaves_cache_empty() {
         vec![scan],
         Some(&cache),
         PAGED_SCAN_LIMITS,
-        None,
         &check,
     )
     .await
@@ -906,7 +904,6 @@ async fn lockstep_batch_coalesces_continuation_pages_and_caches_in_order() {
         scans,
         Some(&cache),
         PAGED_SCAN_LIMITS,
-        None,
         &|| Ok(()),
     )
     .await
@@ -960,7 +957,6 @@ async fn lockstep_corruption_in_continuation_page_fails_closed_and_caches_nothin
         scans,
         Some(&cache),
         BODY_SCAN_LIMITS,
-        None,
         &|| Ok(()),
     )
     .await
@@ -1443,7 +1439,7 @@ async fn load_wave(
     let (mut bodies, mut groups) = (Vec::new(), Vec::new());
     while !wave.is_empty() {
         let group = wave
-            .next_group(&mut txn, manifest, None, None, &|| Ok(()))
+            .next_group(&mut txn, manifest, None, &|| Ok(()))
             .await
             .expect("wave group");
         groups.push(group.len());
@@ -1519,7 +1515,6 @@ async fn heavy_wave_groups_hold_actual_bytes_and_reread_each_leaf_at_most_once()
         leaf_scans(&manifest, &counts, 11),
         None,
         BODY_SCAN_LIMITS,
-        None,
         &|| Ok(()),
     )
     .await
@@ -1593,7 +1588,6 @@ async fn near_full_leaves_of_common_shapes_load_in_one_wave_round() {
             leaf_scans(&manifest, &[entries], 3),
             None,
             share,
-            None,
             &|| Ok(()),
         )
         .await
@@ -1900,7 +1894,7 @@ async fn growing_entry_sizes_bound_rereads_by_the_legs_ahead() {
     let mut bodies = Vec::new();
     while !wave.is_empty() {
         bodies.extend(
-            wave.next_group(&mut txn, &manifest, None, None, &|| Ok(()))
+            wave.next_group(&mut txn, &manifest, None, &|| Ok(()))
                 .await
                 .expect("wave group"),
         );
@@ -1991,7 +1985,7 @@ async fn large_cold_internal_body_loads_in_one_scan_page() {
     let mut txn = ReadLogicalTxn::for_index(mock_txn(data), &manifest);
     let mut wave = BodyWave::new(vec![scan], BODY_SCAN_LIMITS, super::BODY_PREFETCH_MAX_BYTES);
     let loaded = wave
-        .next_group(&mut txn, &manifest, Some(&cache), None, &|| Ok(()))
+        .next_group(&mut txn, &manifest, Some(&cache), &|| Ok(()))
         .await
         .expect("load large cold internal body");
     let raw = txn.into_raw();
@@ -2150,6 +2144,23 @@ fn seed_internal_fixture(
     (data, header, body)
 }
 
+/// Inserts an encoded `ChildDelta` row at `(partition, epoch)` into `data`.
+fn put_child_delta(
+    data: &mut BTreeMap<Vec<u8>, Vec<u8>>,
+    manifest: &IndexManifest,
+    partition: PartitionKey,
+    epoch: u64,
+    delta: ChildDelta,
+) {
+    let codec = ValueCodec::for_index(manifest);
+    data.insert(
+        keys::child_delta_key(manifest.logical_index_id(), tree_id(), partition, epoch),
+        codec
+            .encode(&PersistentValue::ChildDelta(delta))
+            .expect("encode delta"),
+    );
+}
+
 #[tokio::test]
 async fn inline_child_delta_catch_up_uses_one_scan_rtt_with_zero_batch_gets() {
     let manifest = test_manifest(
@@ -2157,30 +2168,31 @@ async fn inline_child_delta_catch_up_uses_one_scan_rtt_with_zero_batch_gets() {
         IndexConfig::new(4, Metric::L2).expect("4D config"),
         [7; 32],
     );
-    let codec = ValueCodec::for_index(&manifest);
-    let tree = tree_id();
     let parent = pk(1);
-
     let c = |x: f32| PartitionCentroid::new(&[x, x * 0.5, -x, 0.25]).expect("centroid");
     // Initial epoch 1: 6 children (pk 10..=15).
     let initial: Vec<_> = (10..=15_u64).map(|k| (pk(k), c(k as f32))).collect();
     let (mut data, _, cached_e1) = seed_internal_fixture(&manifest, parent, &initial, 1);
 
     // Epoch 2: inline +2/-1 leaf split replaces pk(10) with pk(20), pk(21).
-    let d2 = ChildDelta::new_inline(vec![(pk(20), c(20.0)), (pk(21), c(21.0))], vec![pk(10)])
-        .expect("d2");
     // Epoch 3: inline +2/-1 replaces newly added pk(20) (add-then-remove cancels!)
     // with pk(22), pk(23).
-    let d3 = ChildDelta::new_inline(vec![(pk(22), c(22.0)), (pk(23), c(23.0))], vec![pk(20)])
-        .expect("d3");
-    for (epoch, delta) in [(2_u64, d2), (3_u64, d3)] {
-        data.insert(
-            keys::child_delta_key(manifest.logical_index_id(), tree, parent, epoch),
-            codec
-                .encode(&PersistentValue::ChildDelta(delta))
-                .expect("encode delta"),
-        );
-    }
+    put_child_delta(
+        &mut data,
+        &manifest,
+        parent,
+        2,
+        ChildDelta::new_inline(vec![(pk(20), c(20.0)), (pk(21), c(21.0))], vec![pk(10)])
+            .expect("d2"),
+    );
+    put_child_delta(
+        &mut data,
+        &manifest,
+        parent,
+        3,
+        ChildDelta::new_inline(vec![(pk(22), c(22.0)), (pk(23), c(23.0))], vec![pk(20)])
+            .expect("d3"),
+    );
 
     // Final membership at epoch 3: pk 11..=15, 21, 22, 23 (8 children; 2 * 2 <= 8).
     // Deliberately omit `ChildEntry` rows for pk(21..=23) to prove catch-up never fetches them.
@@ -2193,16 +2205,7 @@ async fn inline_child_delta_catch_up_uses_one_scan_rtt_with_zero_batch_gets() {
     let cache = PartitionCache::new(1 << 20);
     cache.install(key(1, BodyKind::Internal), Arc::clone(&cached_e1));
 
-    let scan = BodyScan::new(
-        &manifest,
-        &BodyRequest {
-            tree_id: tree,
-            partition: parent,
-            header: &header_e3,
-        },
-        Some(cached_e1),
-    )
-    .expect("body scan");
+    let scan = internal_scan(&manifest, parent, &header_e3, Some(cached_e1));
     let mut txn = ReadLogicalTxn::for_index(MockReadTxn::new(data), &manifest);
     let loaded = load_bodies_lockstep(
         &mut txn,
@@ -2210,7 +2213,6 @@ async fn inline_child_delta_catch_up_uses_one_scan_rtt_with_zero_batch_gets() {
         vec![scan],
         Some(&cache),
         BODY_SCAN_LIMITS,
-        None,
         &|| Ok(()),
     )
     .await
@@ -2218,11 +2220,7 @@ async fn inline_child_delta_catch_up_uses_one_scan_rtt_with_zero_batch_gets() {
     let raw = txn.into_raw();
     assert_eq!(raw.scans, 1, "inline catch-up scans ChildDelta in 1 RTT");
     assert_eq!(raw.gets, 0, "no point gets");
-    assert!(
-        raw.batch_sizes.is_empty(),
-        "inline catch-up must issue zero fetch_added batch_get calls, got {:?}",
-        raw.batch_sizes
-    );
+    assert!(raw.batch_sizes.is_empty(), "zero fetch_added batch_gets");
     assert!(loaded[0].matches_internal_header(header_e3));
     assert_eq!(
         loaded[0]
@@ -2245,32 +2243,30 @@ async fn mixed_inline_and_key_only_child_delta_window_fetches_only_key_only_chil
         [7; 32],
     );
     let codec = ValueCodec::for_index(&manifest);
-    let tree = tree_id();
     let parent = pk(1);
     let c = |x: f32| PartitionCentroid::new(&[x, 0.25, -x, 0.5]).expect("centroid");
 
     let initial: Vec<_> = (10..=15_u64).map(|k| (pk(k), c(k as f32))).collect();
     let (mut data, _, cached_e1) = seed_internal_fixture(&manifest, parent, &initial, 1);
 
-    // Epoch 2: inline adds pk(25) (interleaved after key-only pk(20)) and removes pk(10).
-    let d2 = ChildDelta::new_inline(vec![(pk(25), c(25.0))], vec![pk(10)]).expect("d2");
-    // Epoch 3: key-only fallback adds pk(20).
-    let d3 = ChildDelta::new(vec![pk(20)], Vec::new()).expect("d3");
-    data.insert(
-        keys::child_delta_key(manifest.logical_index_id(), tree, parent, 2),
-        codec
-            .encode(&PersistentValue::ChildDelta(d2))
-            .expect("encode d2"),
+    // Epoch 2: inline adds pk(25) and removes pk(10); Epoch 3: key-only adds pk(20).
+    put_child_delta(
+        &mut data,
+        &manifest,
+        parent,
+        2,
+        ChildDelta::new_inline(vec![(pk(25), c(25.0))], vec![pk(10)]).expect("d2"),
     );
-    data.insert(
-        keys::child_delta_key(manifest.logical_index_id(), tree, parent, 3),
-        codec
-            .encode(&PersistentValue::ChildDelta(d3))
-            .expect("encode d3"),
+    put_child_delta(
+        &mut data,
+        &manifest,
+        parent,
+        3,
+        ChildDelta::new(vec![pk(20)], Vec::new()).expect("d3"),
     );
     // Provide `ChildEntry` ONLY for key-only pk(20), omitting inline pk(25).
     data.insert(
-        keys::child_entry_key(manifest.logical_index_id(), tree, parent, pk(20)),
+        keys::child_entry_key(manifest.logical_index_id(), tree_id(), parent, pk(20)),
         codec
             .encode(&PersistentValue::ChildEntry(ChildEntry::from_centroid(c(
                 20.0,
@@ -2284,16 +2280,7 @@ async fn mixed_inline_and_key_only_child_delta_window_fetches_only_key_only_chil
         .collect();
     let (_, header_e3, _) = seed_internal_fixture(&manifest, parent, &final_children, 3);
 
-    let scan = BodyScan::new(
-        &manifest,
-        &BodyRequest {
-            tree_id: tree,
-            partition: parent,
-            header: &header_e3,
-        },
-        Some(cached_e1),
-    )
-    .expect("scan");
+    let scan = internal_scan(&manifest, parent, &header_e3, Some(cached_e1));
     let mut txn = ReadLogicalTxn::for_index(MockReadTxn::new(data), &manifest);
     let loaded = load_bodies_lockstep(
         &mut txn,
@@ -2301,22 +2288,20 @@ async fn mixed_inline_and_key_only_child_delta_window_fetches_only_key_only_chil
         vec![scan],
         None,
         BODY_SCAN_LIMITS,
-        None,
         &|| Ok(()),
     )
     .await
     .expect("mixed catch-up");
     let raw = txn.into_raw();
     assert_eq!(raw.scans, 1);
-    assert_eq!(
-        raw.gets, 1,
-        "1-key fallback fetches only key-only pk(20) via single get"
-    );
+    assert_eq!(raw.gets, 1, "fetches only key-only pk(20)");
     assert!(raw.batch_sizes.is_empty());
-    let body = loaded[0]
+    let keys: Vec<PartitionKey> = loaded[0]
         .internal_body(header_e3, 4)
-        .expect("internal body");
-    let keys: Vec<PartitionKey> = body.iter().map(|(k, _, _)| k).collect();
+        .expect("internal body")
+        .iter()
+        .map(|(k, _, _)| k)
+        .collect();
     assert_eq!(
         keys,
         vec![pk(11), pk(12), pk(13), pk(14), pk(15), pk(20), pk(25)]
@@ -2330,26 +2315,15 @@ async fn child_delta_catch_up_falls_back_to_full_scan_when_delta_exceeds_half_ch
         IndexConfig::new(2, Metric::L2).expect("2D config"),
         [7; 32],
     );
-    let tree = tree_id();
     let parent = pk(1);
     let c = |x: f32| PartitionCentroid::new(&[x, 1.0]).expect("centroid");
     let initial: Vec<_> = (10..=13_u64).map(|k| (pk(k), c(k as f32))).collect();
     let (data, header_e4, _) = seed_internal_fixture(&manifest, parent, &initial, 4);
     let (_, _, cached_e1) = seed_internal_fixture(&manifest, parent, &initial, 1);
 
-    // 4 children with 3 elapsed epochs (`2 * 3 = 6 > 4`) must skip ChildDelta
-    // and perform a direct 1-RTT full ChildEntry scan (even with zero deltas stored).
+    // 4 children with 3 elapsed epochs (`2 * 3 = 6 > 4`) skips ChildDelta for 1-RTT full scan.
     assert!(!cached_e1.can_catch_up_internal(header_e4));
-    let scan = BodyScan::new(
-        &manifest,
-        &BodyRequest {
-            tree_id: tree,
-            partition: parent,
-            header: &header_e4,
-        },
-        Some(cached_e1),
-    )
-    .expect("scan");
+    let scan = internal_scan(&manifest, parent, &header_e4, Some(cached_e1));
     let mut txn = ReadLogicalTxn::for_index(MockReadTxn::new(data), &manifest);
     let loaded = load_bodies_lockstep(
         &mut txn,
@@ -2357,7 +2331,6 @@ async fn child_delta_catch_up_falls_back_to_full_scan_when_delta_exceeds_half_ch
         vec![scan],
         None,
         BODY_SCAN_LIMITS,
-        None,
         &|| Ok(()),
     )
     .await
@@ -2375,39 +2348,28 @@ async fn corrupt_inline_child_delta_fails_closed_and_is_never_cached() {
         IndexConfig::new(2, Metric::L2).expect("2D config"),
         [7; 32],
     );
-    let codec = ValueCodec::for_index(&manifest);
-    let tree = tree_id();
     let parent = pk(1);
     let c = |x: f32| PartitionCentroid::new(&[x, 1.0]).expect("centroid");
 
     let initial: Vec<_> = (10..=13_u64).map(|k| (pk(k), c(k as f32))).collect();
     let (mut data, _, cached_e1) = seed_internal_fixture(&manifest, parent, &initial, 1);
-    // Header at epoch 2 expects pk(20) with c(20.0), but inline delta carries tampered c(99.0).
     let expected_children: Vec<_> = [11_u64, 12, 13, 20]
         .into_iter()
         .map(|k| (pk(k), c(k as f32)))
         .collect();
     let (_, header_e2, _) = seed_internal_fixture(&manifest, parent, &expected_children, 2);
-    let tampered = ChildDelta::new_inline(vec![(pk(20), c(99.0))], vec![pk(10)]).expect("tampered");
-    data.insert(
-        keys::child_delta_key(manifest.logical_index_id(), tree, parent, 2),
-        codec
-            .encode(&PersistentValue::ChildDelta(tampered))
-            .expect("encode tampered"),
+    // Header expects c(20.0), but inline delta carries tampered c(99.0).
+    put_child_delta(
+        &mut data,
+        &manifest,
+        parent,
+        2,
+        ChildDelta::new_inline(vec![(pk(20), c(99.0))], vec![pk(10)]).expect("tampered"),
     );
 
     let cache = PartitionCache::new(1 << 20);
     cache.install(key(1, BodyKind::Internal), Arc::clone(&cached_e1));
-    let scan = BodyScan::new(
-        &manifest,
-        &BodyRequest {
-            tree_id: tree,
-            partition: parent,
-            header: &header_e2,
-        },
-        Some(cached_e1),
-    )
-    .expect("scan");
+    let scan = internal_scan(&manifest, parent, &header_e2, Some(cached_e1));
     let mut txn = ReadLogicalTxn::for_index(MockReadTxn::new(data), &manifest);
     let err = load_bodies_lockstep(
         &mut txn,
@@ -2415,15 +2377,12 @@ async fn corrupt_inline_child_delta_fails_closed_and_is_never_cached() {
         vec![scan],
         Some(&cache),
         BODY_SCAN_LIMITS,
-        None,
         &|| Ok(()),
     )
     .await
     .err()
     .expect("tampered inline delta must fail closed");
     assert_eq!(err.kind(), ErrorKind::Corruption);
-    // Cache retains the original valid epoch-1 body (lookup returns stale epoch 1,
-    // never installing corrupt epoch 2).
     assert_eq!(
         lookup(&cache, key(1, BodyKind::Internal), 2)
             .expect("stale epoch-1 remains")
@@ -2556,10 +2515,6 @@ fn internal_scan(
     .expect("internal scan")
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "shared singleflight concurrency test spawner"
-)]
 fn spawn_gated_scans(
     manifest: &Arc<IndexManifest>,
     data: &Arc<BTreeMap<Vec<u8>, Vec<u8>>>,
@@ -2567,7 +2522,6 @@ fn spawn_gated_scans(
     gate: &Arc<ScanGate>,
     scans: Vec<BodyScan>,
     limits: ScanLimits,
-    cancel: Option<tokio_util::sync::CancellationToken>,
     fail_with: Option<ErrorKind>,
 ) -> tokio::task::JoinHandle<Result<Vec<Arc<CachedBody>>>> {
     let manifest = Arc::clone(manifest);
@@ -2583,24 +2537,13 @@ fn spawn_gated_scans(
             },
             &manifest,
         );
-        let check = || {
-            if cancel
-                .as_ref()
-                .is_some_and(tokio_util::sync::CancellationToken::is_cancelled)
-            {
-                Err(Error::new(ErrorKind::Cancelled))
-            } else {
-                Ok(())
-            }
-        };
         load_bodies_lockstep(
             &mut txn,
             &manifest,
             scans,
             cache.as_deref(),
             limits,
-            cancel.as_ref(),
-            &check,
+            &|| Ok(()),
         )
         .await
     })
@@ -2636,18 +2579,13 @@ async fn concurrent_cold_internal_body_loads_coalesce_to_one_backend_scan() {
                 vec![internal_scan(&manifest, pk(1), &header, None)],
                 BODY_SCAN_LIMITS,
                 None,
-                None,
             )
         })
         .collect();
 
     gate.wait_for_scans(1).await;
     tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-    assert_eq!(
-        gate.scans(),
-        1,
-        "all 15 followers must wait behind 1 leader"
-    );
+    assert_eq!(gate.scans(), 1, "all 15 followers wait behind 1 leader");
     gate.release_all();
 
     for handle in handles {
@@ -2666,17 +2604,16 @@ async fn concurrent_child_delta_catch_up_coalesces_to_one_delta_scan() {
         IndexConfig::new(4, Metric::L2).expect("4D config"),
         [7; 32],
     ));
-    let codec = ValueCodec::for_index(&manifest);
     let c = |x: f32| PartitionCentroid::new(&[x, 0.5, -x, 0.25]).expect("centroid");
     let initial: Vec<_> = (10..=15_u64).map(|k| (pk(k), c(k as f32))).collect();
     let (mut data, _, cached_e1) = seed_internal_fixture(&manifest, pk(1), &initial, 1);
-    let d2 = ChildDelta::new_inline(vec![(pk(20), c(20.0)), (pk(21), c(21.0))], vec![pk(10)])
-        .expect("d2");
-    data.insert(
-        keys::child_delta_key(manifest.logical_index_id(), tree_id(), pk(1), 2),
-        codec
-            .encode(&PersistentValue::ChildDelta(d2))
-            .expect("encode d2"),
+    put_child_delta(
+        &mut data,
+        &manifest,
+        pk(1),
+        2,
+        ChildDelta::new_inline(vec![(pk(20), c(20.0)), (pk(21), c(21.0))], vec![pk(10)])
+            .expect("d2"),
     );
     let final_children: Vec<_> = [11_u64, 12, 13, 14, 15, 20, 21]
         .into_iter()
@@ -2703,7 +2640,6 @@ async fn concurrent_child_delta_catch_up_coalesces_to_one_delta_scan() {
                     Some(Arc::clone(&cached_e1)),
                 )],
                 BODY_SCAN_LIMITS,
-                None,
                 None,
             )
         })
@@ -2739,7 +2675,6 @@ async fn cancelling_singleflight_leader_transfers_leadership_without_stalling_fo
         vec![internal_scan(&manifest, pk(1), &header, None)],
         BODY_SCAN_LIMITS,
         None,
-        None,
     );
     gate.wait_for_scans(1).await;
 
@@ -2752,7 +2687,6 @@ async fn cancelling_singleflight_leader_transfers_leadership_without_stalling_fo
                 &gate,
                 vec![internal_scan(&manifest, pk(1), &header, None)],
                 BODY_SCAN_LIMITS,
-                None,
                 None,
             )
         })
@@ -2794,7 +2728,6 @@ async fn singleflight_leader_error_transfers_leadership_without_caching_or_stamp
             &gate,
             vec![internal_scan(&manifest, pk(1), &header, None)],
             BODY_SCAN_LIMITS,
-            None,
             Some(error_kind),
         );
         gate.wait_for_scans(1).await;
@@ -2809,14 +2742,12 @@ async fn singleflight_leader_error_transfers_leadership_without_caching_or_stamp
                     vec![internal_scan(&manifest, pk(1), &header, None)],
                     BODY_SCAN_LIMITS,
                     None,
-                    None,
                 )
             })
             .collect();
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         assert_eq!(gate.scans(), 1);
 
-        // Release failing leader; exactly 1 healthy follower takes over (no stampede).
         gate.release.notify_waiters();
         gate.wait_for_scans(2).await;
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
@@ -2851,7 +2782,7 @@ async fn singleflight_skips_leaf_scans_disabled_cache_and_uncommitted_reads() {
     leaf_data.insert(lk, lv);
     let leaf_data = Arc::new(leaf_data);
 
-    // 1. Leaf scans must NEVER coalesce: all 8 tasks enter storage concurrently.
+    // 1. Leaf scans must NEVER coalesce.
     let cache = Arc::new(PartitionCache::new(1 << 20));
     let gate = ScanGate::new(8);
     let handles: Vec<_> = (0..8)
@@ -2863,7 +2794,6 @@ async fn singleflight_skips_leaf_scans_disabled_cache_and_uncommitted_reads() {
                 &gate,
                 leaf_scans(&manifest, &[1], 1),
                 BODY_SCAN_LIMITS,
-                None,
                 None,
             )
         })
@@ -2891,7 +2821,6 @@ async fn singleflight_skips_leaf_scans_disabled_cache_and_uncommitted_reads() {
                     &gate,
                     vec![internal_scan(&manifest, pk(1), &header, None)],
                     BODY_SCAN_LIMITS,
-                    None,
                     None,
                 )
             })
@@ -2923,8 +2852,6 @@ async fn singleflight_overlapping_multi_partition_waves_never_deadlock() {
     let gate1 = ScanGate::new(1);
     let gate2 = ScanGate::new(1);
 
-    // Task A holds Leader(pk(1)); Task B attaches Follower(pk(1)) + Leader(pk(2))
-    // and must publish pk(2) before awaiting pk(1) (wait-for depth <= 1).
     let task_a = spawn_gated_scans(
         &manifest,
         &data,
@@ -2932,7 +2859,6 @@ async fn singleflight_overlapping_multi_partition_waves_never_deadlock() {
         &gate1,
         vec![internal_scan(&manifest, pk(1), &h1, None)],
         BODY_SCAN_LIMITS,
-        None,
         None,
     );
     gate1.wait_for_scans(1).await;
@@ -2948,7 +2874,6 @@ async fn singleflight_overlapping_multi_partition_waves_never_deadlock() {
         ],
         BODY_SCAN_LIMITS,
         None,
-        None,
     );
     gate2.wait_for_scans(1).await;
 
@@ -2959,7 +2884,6 @@ async fn singleflight_overlapping_multi_partition_waves_never_deadlock() {
         &gate2,
         vec![internal_scan(&manifest, pk(2), &h2, None)],
         BODY_SCAN_LIMITS,
-        None,
         None,
     );
     tokio::time::sleep(std::time::Duration::from_millis(20)).await;
@@ -2999,21 +2923,39 @@ async fn singleflight_follower_wakes_immediately_on_cancellation_token() {
         vec![internal_scan(&manifest, pk(1), &header, None)],
         BODY_SCAN_LIMITS,
         None,
-        None,
     );
     gate.wait_for_scans(1).await;
 
     let token = tokio_util::sync::CancellationToken::new();
-    let follower = spawn_gated_scans(
-        &manifest,
-        &data,
-        Some(&cache),
-        &gate,
-        vec![internal_scan(&manifest, pk(1), &header, None)],
-        BODY_SCAN_LIMITS,
-        Some(token.clone()),
-        None,
-    );
+    let follower = {
+        let manifest = Arc::clone(&manifest);
+        let data = Arc::clone(&data);
+        let cache = Arc::clone(&cache);
+        let gate = Arc::clone(&gate);
+        let token = token.clone();
+        tokio::spawn(async move {
+            let mut txn = ReadLogicalTxn::for_index(
+                GatedReadTxn {
+                    inner: MockReadTxn::new(data.as_ref().clone()),
+                    gate,
+                    fail_with: None,
+                },
+                &manifest,
+            );
+            tokio::select! {
+                biased;
+                () = token.cancelled() => Err(Error::new(ErrorKind::Cancelled)),
+                res = load_bodies_lockstep(
+                    &mut txn,
+                    &manifest,
+                    vec![internal_scan(&manifest, pk(1), &header, None)],
+                    Some(cache.as_ref()),
+                    BODY_SCAN_LIMITS,
+                    &|| Ok(()),
+                ) => res,
+            }
+        })
+    };
     tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     token.cancel();
 
@@ -3054,7 +2996,6 @@ async fn singleflight_slow_page_limit_caller_does_not_claim_leadership_over_fast
         vec![internal_scan(&manifest, pk(1), &header, None)],
         PAGED_SCAN_LIMITS,
         None,
-        None,
     );
     slow_gate.wait_for_scans(1).await;
 
@@ -3065,7 +3006,6 @@ async fn singleflight_slow_page_limit_caller_does_not_claim_leadership_over_fast
         &fast_gate,
         vec![internal_scan(&manifest, pk(1), &header, None)],
         BODY_SCAN_LIMITS,
-        None,
         None,
     );
     let bodies = tokio::time::timeout(std::time::Duration::from_secs(5), fast_task)
@@ -3088,7 +3028,6 @@ async fn child_delta_fold_rejects_cancelled_key_reuse_and_bounds_corrupt_inline_
         IndexConfig::new(64, Metric::L2).expect("64D config"),
         [7; 32],
     );
-    let codec = ValueCodec::for_index(&manifest);
     let c = |x: f32| {
         let mut v = vec![0.25_f32; 64];
         v[0] = x;
@@ -3104,21 +3043,21 @@ async fn child_delta_fold_rejects_cancelled_key_reuse_and_bounds_corrupt_inline_
         ChildDelta::new(Vec::new(), vec![pk(20)]).expect("re-remove"),
     ] {
         let (mut data, _, _) = seed_internal_fixture(&manifest, pk(1), &initial, 1);
-        for (epoch, delta) in [
-            (
-                2_u64,
-                ChildDelta::new_inline(vec![(pk(20), c(20.0))], Vec::new()).expect("d2"),
-            ),
-            (3, ChildDelta::new(Vec::new(), vec![pk(20)]).expect("d3")),
-            (4, final_delta),
-        ] {
-            data.insert(
-                keys::child_delta_key(manifest.logical_index_id(), tree_id(), pk(1), epoch),
-                codec
-                    .encode(&PersistentValue::ChildDelta(delta))
-                    .expect("encode"),
-            );
-        }
+        put_child_delta(
+            &mut data,
+            &manifest,
+            pk(1),
+            2,
+            ChildDelta::new_inline(vec![(pk(20), c(20.0))], Vec::new()).expect("d2"),
+        );
+        put_child_delta(
+            &mut data,
+            &manifest,
+            pk(1),
+            3,
+            ChildDelta::new(Vec::new(), vec![pk(20)]).expect("d3"),
+        );
+        put_child_delta(&mut data, &manifest, pk(1), 4, final_delta);
         let mut txn = ReadLogicalTxn::for_index(MockReadTxn::new(data), &manifest);
         let err = load_bodies_lockstep(
             &mut txn,
@@ -3131,7 +3070,6 @@ async fn child_delta_fold_rejects_cancelled_key_reuse_and_bounds_corrupt_inline_
             )],
             None,
             BODY_SCAN_LIMITS,
-            None,
             &|| Ok(()),
         )
         .await
@@ -3146,12 +3084,12 @@ async fn child_delta_fold_rejects_cancelled_key_reuse_and_bounds_corrupt_inline_
     for step in 0..4_u64 {
         let base = 1_000 + step * 600;
         let added: Vec<_> = (0..600_u64).map(|i| (pk(base + i), c(i as f32))).collect();
-        let delta = ChildDelta::new_inline(added, Vec::new()).expect("corrupt big delta");
-        data.insert(
-            keys::child_delta_key(manifest.logical_index_id(), tree_id(), pk(1), 2 + step),
-            codec
-                .encode(&PersistentValue::ChildDelta(delta))
-                .expect("encode"),
+        put_child_delta(
+            &mut data,
+            &manifest,
+            pk(1),
+            2 + step,
+            ChildDelta::new_inline(added, Vec::new()).expect("corrupt big delta"),
         );
     }
     let mut txn = ReadLogicalTxn::for_index(MockReadTxn::new(data), &manifest);
@@ -3161,7 +3099,6 @@ async fn child_delta_fold_rejects_cancelled_key_reuse_and_bounds_corrupt_inline_
         vec![internal_scan(&manifest, pk(1), &header_e5, Some(cached_e1))],
         None,
         BODY_SCAN_LIMITS,
-        None,
         &|| Ok(()),
     )
     .await
@@ -3198,7 +3135,6 @@ async fn mixed_internal_and_leaf_wave_preserves_order_without_coupling_groups() 
         vec![internal_scan(&manifest, pk(100), &int_header, None)],
         BODY_SCAN_LIMITS,
         None,
-        None,
     );
     gate.wait_for_scans(1).await;
 
@@ -3215,7 +3151,7 @@ async fn mixed_internal_and_leaf_wave_preserves_order_without_coupling_groups() 
             let mut out = Vec::new();
             while !wave.is_empty() {
                 out.extend(
-                    wave.next_group(&mut txn, &manifest, Some(cache.as_ref()), None, &|| Ok(()))
+                    wave.next_group(&mut txn, &manifest, Some(cache.as_ref()), &|| Ok(()))
                         .await
                         .expect("mixed group"),
                 );

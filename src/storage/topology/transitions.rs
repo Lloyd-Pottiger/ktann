@@ -428,15 +428,17 @@ impl SplitTargets<'_> {
 
 /// Stages one atomic internal membership edit of `parent` whose Header moves
 /// from `before` to `after`: installs the `added` Child Entries, deletes the
-/// `removed` one, records the matching `ChildDelta` at `after`'s epoch
-/// (inlining added projections up to `CHILD_DELTA_INLINE_MAX_BYTES`, backend
-/// `max_value_bytes`, and the transaction byte budget), writes `after`, and
-/// keeps `parent`'s `MaintenanceHint` exact.
+/// `removed` one, writes `after`, keeps `parent`'s `MaintenanceHint` exact,
+/// and records the matching `ChildDelta` at `after`'s epoch — inlining added
+/// projections up to `CHILD_DELTA_INLINE_MAX_BYTES`, `max_value_bytes`, and
+/// `txn.can_apply_with_clear(mutations, clear_range)`, falling back to key-only
+/// in one place when the inline payload would exceed the transaction budget.
 #[expect(
     clippy::too_many_arguments,
-    reason = "one parent membership edit: identity, Header transition, and edge changes"
+    reason = "one parent membership edit: txn budget authority, identity, Header transition, and edge changes"
 )]
-fn stage_membership_edit(
+fn stage_membership_edit<T: WriteTxn>(
+    txn: &WriteLogicalTxn<'_, T>,
     mutations: &mut MutationBuilder<'_>,
     manifest: &IndexManifest,
     tree_id: TreeId,
@@ -445,6 +447,7 @@ fn stage_membership_edit(
     after: PartitionHeader,
     added: &[(PartitionKey, &PartitionCentroid)],
     removed: Option<PartitionKey>,
+    clear_range: Option<&LogicalRange>,
 ) -> Result<()> {
     let index = manifest.logical_index_id();
     for (child, centroid) in added {
@@ -484,14 +487,33 @@ fn stage_membership_edit(
         max_inline,
     )
     .map_err(|_| corrupt())?;
-    stage_child_delta(
+    let is_inline = delta.is_inline();
+    let fallback = is_inline.then(|| (delta.added().to_vec(), delta.removed().to_vec()));
+    let admitted = match stage_child_delta(
         mutations,
         index,
         tree_id,
         parent,
         after.cache_epoch(),
         delta,
-    )?;
+    ) {
+        Ok(()) => !is_inline || txn.can_apply_with_clear(mutations, clear_range),
+        Err(err) if is_inline && err.kind() == ErrorKind::LimitExceeded => false,
+        Err(err) => return Err(err),
+    };
+    if !admitted {
+        let (added_keys, removed_keys) = fallback.ok_or_else(corrupt)?;
+        let key_only = ChildDelta::new(added_keys, removed_keys).map_err(|_| corrupt())?;
+        mutations.put(
+            LogicalKey::ChildDelta {
+                index,
+                tree_id,
+                partition: parent,
+                epoch: after.cache_epoch(),
+            },
+            PersistentValue::ChildDelta(key_only),
+        )?;
+    }
     Ok(())
 }
 
@@ -666,6 +688,7 @@ fn stage_atomic_leaf_split<'manifest, T: WriteTxn>(
             let after =
                 before.apply_internal_membership_commit(2, 1, digest_added, digest_removed)?;
             stage_membership_edit(
+                txn,
                 &mut mutations,
                 manifest,
                 tree_id,
@@ -674,6 +697,7 @@ fn stage_atomic_leaf_split<'manifest, T: WriteTxn>(
                 after,
                 &added,
                 Some(source),
+                clear_range.as_ref(),
             )?;
             (None, Some((*parent, *before, after)))
         }
@@ -690,25 +714,6 @@ fn stage_atomic_leaf_split<'manifest, T: WriteTxn>(
             (Some((*new_root, tree_key.clone())), None)
         }
     };
-    // If an inline `ChildDelta` pushed the complete split past the transaction
-    // admission budget (including `clear_range` and key framing), downgrade
-    // that delta to key-only in place before falling back to split exposure.
-    if let Some((parent, _, after)) = updated_parent
-        && !txn.can_apply_with_clear(&mutations, clear_range.as_ref())
-    {
-        let mut added_keys = vec![left, right];
-        added_keys.sort_unstable();
-        let key_only = ChildDelta::new(added_keys, vec![source]).map_err(|_| corrupt())?;
-        mutations.put(
-            LogicalKey::ChildDelta {
-                index,
-                tree_id,
-                partition: parent,
-                epoch: after.cache_epoch(),
-            },
-            PersistentValue::ChildDelta(key_only),
-        )?;
-    }
 
     let outcome = SplitStart::CompletedAtomic {
         left,
@@ -793,6 +798,7 @@ async fn apply_expose_split_locked<T: WriteTxn>(
                 MultisetDigest::ZERO,
             )?;
             stage_membership_edit(
+                txn,
                 &mut mutations,
                 manifest,
                 tree_id,
@@ -800,6 +806,7 @@ async fn apply_expose_split_locked<T: WriteTxn>(
                 *before,
                 after,
                 &added,
+                None,
                 None,
             )?;
             // Refresh the advisory hint while rewriting the source anyway, so
@@ -944,7 +951,7 @@ pub async fn finalize_split<T: WriteTxn>(
     // `DrainingSplit` partition is non-root (Invariant 3).
     let incoming = resolve_and_lock_parent(txn, tree_id, source, header, &[]).await?;
     let (parent, parent_before, parent_after) =
-        stage_remove_incoming_edge(&mut mutations, manifest, tree_id, source, incoming)?;
+        stage_remove_incoming_edge(txn, &mut mutations, manifest, tree_id, source, incoming)?;
     apply_remove_source_prefix(txn, mutations, manifest, tree_id, source, header).await?;
     Ok(FinalizeOutcome::Finalized {
         targets: promoted_targets,
@@ -1148,7 +1155,7 @@ pub async fn atomic_merge<T: WriteTxn>(
         }
     };
     let updated_parent =
-        stage_remove_incoming_edge(&mut mutations, manifest, tree_id, source, incoming)?;
+        stage_remove_incoming_edge(txn, &mut mutations, manifest, tree_id, source, incoming)?;
     let clear_range = stage_source_retirement(&mut mutations, manifest, tree_id, source, header)?;
     if !txn.can_apply_with_clear(&mutations, Some(&clear_range)) {
         return Err(Error::new(ErrorKind::LimitExceeded));
@@ -1410,7 +1417,8 @@ const ENTRY_PROBE_BYTES: usize = 4 * 1024;
 /// Child Entry `(parent, parent_header, edge)` and decrements the parent's
 /// exact count into `mutations`, returning `(parent, parent_before,
 /// parent_after)`. Protecting the edge is the caller's responsibility.
-fn stage_remove_incoming_edge(
+fn stage_remove_incoming_edge<T: WriteTxn>(
+    txn: &WriteLogicalTxn<'_, T>,
     mutations: &mut MutationBuilder<'_>,
     manifest: &IndexManifest,
     tree_id: TreeId,
@@ -1421,6 +1429,7 @@ fn stage_remove_incoming_edge(
     let after =
         before.apply_internal_membership_commit(0, 1, MultisetDigest::ZERO, digest_removed)?;
     stage_membership_edit(
+        txn,
         mutations,
         manifest,
         tree_id,
@@ -1429,6 +1438,7 @@ fn stage_remove_incoming_edge(
         after,
         &[],
         Some(source),
+        None,
     )?;
     Ok((parent, before, after))
 }
