@@ -61,13 +61,20 @@ const NS_INDEX_NAME_DIRECTORY: u8 = 0x01;
 
 const KIND_MANIFEST: u8 = 0x00;
 const KIND_RECORD_GROUP: u8 = 0x01;
-const KIND_LEAF_COUNTER: u8 = 0x02;
-const KIND_TREE_MANIFEST: u8 = 0x03;
-const KIND_TREE_REVERSE: u8 = 0x04;
-const KIND_PARTITION: u8 = 0x05;
+pub(super) const KIND_LEAF_COUNTER: u8 = 0x02;
+pub(super) const KIND_TREE_MANIFEST: u8 = 0x03;
+pub(super) const KIND_TREE_REVERSE: u8 = 0x04;
+pub(super) const KIND_PARTITION: u8 = 0x05;
 const KIND_BUILD_STATE: u8 = 0x06;
 const KIND_KEY_ALLOCATOR: u8 = 0x07;
 const KIND_MAINTENANCE_HINT: u8 = 0x08;
+
+/// Returns the logical family tag byte of an encoded index-scoped key, if present.
+pub(super) fn index_key_family(key: &[u8]) -> Option<u8> {
+    (key.first() == Some(&SCOPE_INDEX))
+        .then(|| key.get(1 + LOGICAL_INDEX_ID_BYTES).copied())
+        .flatten()
+}
 
 const RECORD_VALUE: u8 = 0x00;
 const RECORD_LOCATION: u8 = 0x01;

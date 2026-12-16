@@ -16,7 +16,7 @@ use crate::api::{
 use crate::search::numeric::{TrainedCentroid, VectorKernel, compare_finite};
 use crate::storage::backend::HardLimits;
 use crate::storage::bulk_emit::{
-    EncodedLeafBatch, LeafBatchEmitter, encode_internal_partition, encode_tree_manifest,
+    LeafAssignment, LeafBatchEmitter, encode_internal_partition, encode_tree_manifest,
     encode_tree_reverse, validate_record_limits,
 };
 use crate::storage::keys::{MAX_TREE_KEY_BYTES, TreeKey};
@@ -1690,16 +1690,6 @@ fn refine_tree_leaves_flat(
     Ok(())
 }
 
-/// Final `TreeId`, Partition Key, and advisory `parent_hint` assignment for one leaf
-/// emitted in Wave 0 (`EmitShard`).
-#[derive(Clone, Copy)]
-pub(crate) struct LeafAssignment {
-    pub tree_id: TreeId,
-    pub partition_key: PartitionKey,
-    pub parent_hint: Option<PartitionKey>,
-    pub is_single_leaf_root: bool,
-}
-
 /// One planned internal partition node with its exact advisory `parent_hint`.
 pub(crate) struct InternalNodePlan {
     pub partition: PartitionKey,
@@ -1711,19 +1701,19 @@ pub(crate) struct InternalNodePlan {
 
 type EncodedNodeBatch = (Vec<(Bytes, Bytes)>, MultisetDigest, MultisetDigest);
 
-/// Encodes a slice of Leaf Partitions into canonical KV bytes via [`LeafBatchEmitter`].
-pub(crate) fn encode_leaf_slice(
-    manifest: &IndexManifest,
+/// Streams a slice of Leaf Partitions in ascending `(tree_id, partition_key)` order
+/// into `emitter`, flushing budget-sized sorted KV chunks to `flush`.
+pub(crate) fn stream_leaf_slice(
+    emitter: &mut LeafBatchEmitter<'_>,
     rows: &ShardRows,
     leaves: &[ShardLeaf],
     assignments: &[LeafAssignment],
-    hard_limits: HardLimits,
     check: &(dyn Fn() -> Result<()> + Sync),
-) -> Result<EncodedLeafBatch> {
+    flush: &mut impl FnMut(Vec<(Bytes, Bytes)>) -> Result<()>,
+) -> Result<()> {
     if leaves.len() != assignments.len() {
         return Err(corrupt());
     }
-    let mut emitter = LeafBatchEmitter::new(manifest, hard_limits);
     for (leaf, &assign) in leaves.iter().zip(assignments) {
         check()?;
         let routing = leaf.centroid.quantize()?;
@@ -1731,16 +1721,9 @@ pub(crate) fn encode_leaf_slice(
             let row = &rows.rows[row_idx];
             (&row.id, rows.vector(row_idx), &row.fields)
         });
-        emitter.push_leaf(
-            assign.tree_id,
-            assign.partition_key,
-            assign.parent_hint,
-            assign.is_single_leaf_root,
-            &routing,
-            entries,
-        )?;
+        emitter.push_leaf(assign, &routing, entries, check, flush)?;
     }
-    Ok(emitter.finish())
+    Ok(())
 }
 
 /// Encoded upper-tree output (`TreeManifest` + internal partitions).
