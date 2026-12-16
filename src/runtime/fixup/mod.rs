@@ -413,14 +413,33 @@ impl<B: Backend> RuntimeInner<B> {
         }
     }
 
-    /// Schedules a coalesced hint confirmation scan for recently marked Leaf
-    /// Counter hints.
-    pub(crate) fn request_hint_confirmation(&self, manifest: &Arc<IndexManifest>) {
+    /// Queues locally marked `(TreeId, PartitionKey)` leaves for coalesced
+    /// point-read confirmation without triggering a full hint-ring scan
+    /// (falling back to a ring scan only if the bounded pending set overflows).
+    pub(crate) fn request_confirm_hints(
+        &self,
+        manifest: &Arc<IndexManifest>,
+        hints: &[(TreeId, PartitionKey)],
+    ) {
+        let Some(maint) = &self.fixups else {
+            return;
+        };
+        if !hints.is_empty()
+            && self.is_accepting()
+            && lock(&maint.control).request_confirm_hints(manifest, hints, Instant::now())
+        {
+            maint.scanner_notify.notify_one();
+        }
+    }
+
+    /// Schedules a coalesced full-ring confirmation scan when the exact marked
+    /// leaves are unknown (for example after `CommitOutcomeUnknown`).
+    pub(crate) fn request_full_hint_confirmation(&self, manifest: &Arc<IndexManifest>) {
         let Some(maint) = &self.fixups else {
             return;
         };
         if self.is_accepting()
-            && lock(&maint.control).request_confirmation_for(manifest, Instant::now())
+            && lock(&maint.control).request_ring_confirmation(manifest, Instant::now())
         {
             maint.scanner_notify.notify_one();
         }

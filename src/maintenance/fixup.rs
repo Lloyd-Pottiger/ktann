@@ -27,8 +27,12 @@ pub(crate) use super::split::SplitDrainCache;
 /// actionable partition snapshot ready for progress probing or execution.
 pub(crate) enum Preflight<'m, T> {
     /// The partition is absent or no longer actionable; `hint_present` reports
-    /// whether a stale persistent hint exists in the read snapshot.
-    Stale { hint_present: bool },
+    /// whether a stale persistent hint exists in the read snapshot and `view`
+    /// carries the observed partition header (or `None` when absent).
+    Stale {
+        hint_present: bool,
+        view: Option<PartitionHeader>,
+    },
     /// The partition is actionable in the validated read snapshot.
     Ready {
         authority: reads::PartitionRead<'m, T>,
@@ -81,14 +85,18 @@ pub(crate) struct StepOutcome {
     pub(crate) status: StepStatus,
     /// Newly actionable follow-up partitions (targets and/or parent) to admit.
     pub(crate) followups: Vec<PartitionKey>,
+    /// Non-actionable leaf targets whose `MaintenanceHint` was marked without
+    /// protecting their `LeafCounter`, queued for delayed local confirmation.
+    pub(crate) confirm_hints: Vec<PartitionKey>,
 }
 
 impl StepOutcome {
-    /// An outcome without follow-up partitions.
+    /// An outcome without follow-up partitions or confirmation hints.
     pub(crate) const fn status(status: StepStatus) -> Self {
         Self {
             status,
             followups: Vec::new(),
+            confirm_hints: Vec::new(),
         }
     }
 }
@@ -126,6 +134,27 @@ pub(super) fn split_followups(
         && maintenance_hints::crossed_actionable(config, parent_before, parent_after)
     {
         out.push(parent);
+    }
+    out
+}
+
+/// Returns non-actionable promoted leaf targets whose `MaintenanceHint` was
+/// marked unconditionally by `finalize_split` (ADR 0032), for delayed local
+/// confirmation.
+pub(super) fn split_confirm_hints(
+    config: &IndexConfig,
+    left: PartitionKey,
+    right: PartitionKey,
+    finalized: Option<FinalizedSplitHeaders>,
+) -> Vec<PartitionKey> {
+    let Some(([left_header, right_header], _)) = finalized else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (partition, header) in [(left, left_header), (right, right_header)] {
+        if header.level() == 1 && !maintenance_hints::is_actionable(config, header) {
+            out.push(partition);
+        }
     }
     out
 }
@@ -187,12 +216,18 @@ pub(crate) async fn preflight<'b, 'm, B: Backend>(
     let Some(authority) = authority else {
         let hint_present =
             maintenance_hints::decode_raw_present(manifest, tree_id, partition, raw_hint)?;
-        return Ok(Preflight::Stale { hint_present });
+        return Ok(Preflight::Stale {
+            hint_present,
+            view: None,
+        });
     };
     let Some(action) = maintenance_hints::classify(manifest.config(), authority.header) else {
         let hint_present =
             maintenance_hints::decode_raw_present(manifest, tree_id, partition, raw_hint)?;
-        return Ok(Preflight::Stale { hint_present });
+        return Ok(Preflight::Stale {
+            hint_present,
+            view: Some(authority.header),
+        });
     };
     Ok(Preflight::Ready { authority, action })
 }

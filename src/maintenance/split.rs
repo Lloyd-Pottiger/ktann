@@ -1099,6 +1099,7 @@ pub(crate) async fn advance_observed<B: Backend>(
                         right,
                         Some((targets, updated_parent)),
                     ),
+                    confirm_hints: Vec::new(),
                 },
                 Some(topology::SplitStart::Exposure(topology::ExposeOutcome::Exposed {
                     left,
@@ -1120,6 +1121,7 @@ pub(crate) async fn advance_observed<B: Backend>(
                     StepOutcome {
                         status: StepStatus::Exposed { left, right },
                         followups,
+                        confirm_hints: Vec::new(),
                     }
                 }
                 Some(topology::SplitStart::Exposure(topology::ExposeOutcome::AlreadyExposed {
@@ -1148,6 +1150,12 @@ pub(crate) async fn advance_observed<B: Backend>(
                     split: Some((left, right, parent)),
                 },
                 followups: super::fixup::split_followups(manifest.config(), left, right, finalized),
+                confirm_hints: super::fixup::split_confirm_hints(
+                    manifest.config(),
+                    left,
+                    right,
+                    finalized,
+                ),
             };
             drain::finish_drain_step(
                 drain,

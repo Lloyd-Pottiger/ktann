@@ -70,14 +70,18 @@ use crate::storage::{WriteLogicalTxn, membership, topology};
 
 use super::routing;
 
-/// The result of one committed mutation batch: per-item outcomes and the
-/// newly actionable partitions to offer to demand-driven maintenance.
+/// The result of one committed mutation batch: per-item outcomes, newly
+/// actionable partitions for immediate Fixup admission, and marked leaves
+/// awaiting delayed local hint confirmation.
 pub(crate) struct MutationReport {
     /// Per-item outcomes aligned to the validated input batch.
     pub(crate) outcomes: Vec<MutationOutcome>,
     /// Actionable `(TreeId, PartitionKey)` maintenance candidates emitted by
     /// `LeafAccumulator::flush_actionable`.
     pub(crate) maintenance: Vec<(TreeId, PartitionKey)>,
+    /// Marked `(TreeId, PartitionKey)` leaves whose `MaintenanceHint` was
+    /// staged without an immediate Fixup offer.
+    pub(crate) confirm_hints: Vec<(TreeId, PartitionKey)>,
 }
 
 /// Process-local cache updates gathered during one write attempt and published
@@ -332,12 +336,13 @@ async fn apply_all<T: WriteTxn>(
         .map_err(|error| error.at_position(position))?;
         outcomes.push(outcome);
     }
-    let maintenance = leaves.flush_actionable(txn, &mut deferred)?;
+    let flushed = leaves.flush_actionable(txn, &mut deferred)?;
     txn.apply_final(deferred).await?;
     Ok(writes::StepControl::Commit(ApplyOutcome::Done(
         MutationReport {
             outcomes,
-            maintenance,
+            maintenance: flushed.actionable,
+            confirm_hints: flushed.marked,
         },
         PostCommitUpdates {
             loaded_centers,

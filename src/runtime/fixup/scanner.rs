@@ -13,7 +13,7 @@
 //! `.await`), waking `HintScanner` only when an immediate scan or an earlier
 //! deadline is scheduled.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Bound;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -21,7 +21,9 @@ use std::time::{Duration, Instant};
 
 use xxhash_rust::xxh3::xxh3_64;
 
-use crate::api::{Error, ErrorKind, IndexConfig, LogicalIndexId, RuntimeConfig};
+use crate::api::{
+    Error, ErrorKind, IndexConfig, LogicalIndexId, PartitionKey, RuntimeConfig, TreeId,
+};
 use crate::observe::labels::{FixupExecution, FixupKind};
 use crate::observe::{metrics, trace};
 use crate::storage::backend::{Backend, ScanLimits};
@@ -38,6 +40,9 @@ use super::{
 };
 
 const MAX_TRACKED_INDEXES: usize = 1_024;
+/// Global cap across all tracked indexes on locally queued `(TreeId,
+/// PartitionKey)` hint confirmations before falling back to a full ring scan.
+const MAX_CONFIRM_PENDING: usize = 4_096;
 /// Delay between a write's commit and the hint confirmation scan it arms.
 /// `ktann-bench`'s settlement stall window (`HINT_CONFIRMATION_WINDOW` in
 /// `benchmarks/src/runner/construction.rs`) must exceed it.
@@ -131,13 +136,37 @@ impl RingScanState {
     }
 }
 
-/// Per-index persistent `MaintenanceHint` recovery scan state.
+/// One unit of work popped from [`ScannerControl`] for `HintScanner`.
+enum ScannerWork {
+    /// One page of a 2-phase wraparound ring scan over `0x08` buckets.
+    RingPage(RingScanState),
+    /// One bounded batch of locally marked or deferred partitions to confirm
+    /// via a single coalesced `batch_get` without scanning `0x08`.
+    ConfirmBatch(Vec<(TreeId, PartitionKey)>),
+}
+
+/// Per-index persistent `MaintenanceHint` recovery and local confirmation state.
 struct TrackedIndex {
     manifest: Arc<IndexManifest>,
     ring_scan: Option<RingScanState>,
     scan_need: ScanNeed,
     error_rescan_pending: bool,
     consecutive_error_rescans: u32,
+    /// Per-partition local confirmation deadlines (`confirm_due` and
+    /// `confirm_order` stay in exact 1-to-1 bijection so only partitions with
+    /// `due <= now` pop and heterogeneous cooldown / probe wakeups never spin
+    /// or trigger early re-probes).
+    confirm_due: HashMap<(TreeId, PartitionKey), Instant>,
+    confirm_order: BTreeSet<(Instant, TreeId, PartitionKey)>,
+    /// Bounded (`<= capacity`) underfull `Ready` merges that stalled with no
+    /// legal same-level `Ready` target; woken on same-tree `TopologyCompleted`.
+    stalled_merges: HashSet<(TreeId, PartitionKey)>,
+    /// Set if `stalled_merges` overflowed capacity; a full ring scan clears it.
+    stalled_overflow: bool,
+    /// Most recent local `TopologyCompleted` timestamp on this index, catching
+    /// a merge whose turn started before a completion and returned `Stalled`
+    /// after it.
+    last_topology_completed: Option<Instant>,
     last_touched: u64,
 }
 
@@ -153,16 +182,52 @@ impl TrackedIndex {
             },
             error_rescan_pending: false,
             consecutive_error_rescans: 0,
+            confirm_due: HashMap::new(),
+            confirm_order: BTreeSet::new(),
+            stalled_merges: HashSet::new(),
+            stalled_overflow: false,
+            last_topology_completed: None,
             last_touched,
         }
     }
 
+    fn earliest_confirm_due(&self) -> Option<Instant> {
+        self.confirm_order.first().map(|&(at, _, _)| at)
+    }
+
     fn is_idle(&self) -> bool {
-        self.ring_scan.is_none() && matches!(self.scan_need, ScanNeed::None)
+        self.ring_scan.is_none()
+            && matches!(self.scan_need, ScanNeed::None)
+            && self.confirm_due.is_empty()
     }
 
     fn is_due(&self, now: Instant) -> bool {
-        self.ring_scan.is_some() || self.scan_need.is_due(now)
+        self.ring_scan.is_some()
+            || self.scan_need.is_due(now)
+            || self.earliest_confirm_due().is_some_and(|at| at <= now)
+    }
+
+    fn clear_confirm(&mut self) -> usize {
+        let cleared = self.confirm_due.len();
+        self.confirm_due.clear();
+        self.confirm_order.clear();
+        cleared
+    }
+
+    /// Drops pending local confirmations at or after `cutoff` once a full-ring
+    /// scan is scheduled to run at or before `cutoff`, returning the count
+    /// freed.
+    fn prune_confirm_at_or_after(&mut self, cutoff: Instant) -> usize {
+        let mut removed = 0_usize;
+        while let Some(&(at, tree_id, partition)) = self.confirm_order.last() {
+            if at < cutoff {
+                break;
+            }
+            self.confirm_order.pop_last();
+            self.confirm_due.remove(&(tree_id, partition));
+            removed += 1;
+        }
+        removed
     }
 
     fn request_immediate(&mut self) {
@@ -237,6 +302,9 @@ pub(super) struct ScannerControl {
     /// Bounded (`<= capacity`) per-partition exponential cooldown for hot
     /// underfull partitions whose atomic merge deferred on contention.
     merge_cooldown: HashMap<FixupKey, MergeCooldown>,
+    /// Total queued entries across every tracked index's `confirm_due`
+    /// (`<= MAX_CONFIRM_PENDING`).
+    confirm_pending_total: usize,
     pruned_indexes: Vec<LogicalIndexId>,
     capacity: usize,
     touch_seq: u64,
@@ -253,10 +321,19 @@ impl ScannerControl {
             armed_deadline: None,
             retry_owned: HashSet::new(),
             merge_cooldown: HashMap::new(),
+            confirm_pending_total: 0,
             pruned_indexes: Vec::new(),
             capacity,
             touch_seq: 0,
             closed: false,
+        }
+    }
+
+    fn remove_tracked(&mut self, index: LogicalIndexId) {
+        if let Some(removed) = self.tracked_indexes.remove(&index) {
+            self.confirm_pending_total = self
+                .confirm_pending_total
+                .saturating_sub(removed.confirm_due.len());
         }
     }
 
@@ -287,7 +364,7 @@ impl ScannerControl {
     }
 
     pub(super) fn unregister_index(&mut self, index: LogicalIndexId) {
-        self.tracked_indexes.remove(&index);
+        self.remove_tracked(index);
         self.retry_owned.retain(|key| key.index != index);
         self.merge_cooldown.retain(|key, _| key.index != index);
         if self.pruned_indexes.len() < MAX_TRACKED_INDEXES {
@@ -306,12 +383,107 @@ impl ScannerControl {
         true
     }
 
-    /// Re-tracks `manifest`'s index if it was evicted, then schedules its
-    /// confirmation scan. Foreground mutations and committed maintenance turns
-    /// call this because the hints they mark on partitions they do not offer
-    /// (delete and move-out sources, and stalled merges that a topology
-    /// completion may now unblock) reach maintenance only through that scan.
-    pub(super) fn request_confirmation_for(
+    /// Queues locally marked `(TreeId, PartitionKey)` leaves for coalesced
+    /// point-read confirmation after [`HINT_CONFIRMATION_DELAY`], falling back
+    /// to a full ring scan only if the bounded pending set overflows.
+    pub(super) fn request_confirm_hints(
+        &mut self,
+        manifest: &Arc<IndexManifest>,
+        hints: &[(TreeId, PartitionKey)],
+        now: Instant,
+    ) -> bool {
+        self.request_confirm_at(manifest, hints, now + HINT_CONFIRMATION_DELAY)
+    }
+
+    /// Queues `(TreeId, PartitionKey)` partitions for local point-read
+    /// confirmation at `target`, falling back to a full ring scan on overflow.
+    fn request_confirm_at(
+        &mut self,
+        manifest: &Arc<IndexManifest>,
+        hints: &[(TreeId, PartitionKey)],
+        target: Instant,
+    ) -> bool {
+        if self.closed || hints.is_empty() {
+            return false;
+        }
+        self.ensure_tracked(Arc::clone(manifest), false);
+        self.queue_confirm_entries(
+            manifest.logical_index_id(),
+            hints
+                .iter()
+                .map(|&(tree_id, partition)| (tree_id, partition, target)),
+        )
+    }
+
+    /// Inserts `(tree_id, partition, target)` entries into an already-tracked
+    /// index's per-key confirmation schedule without resurrecting an
+    /// unregistered index, returning whether `HintScanner` must wake for an
+    /// earlier deadline. Falls back to scheduling a full ring scan on global
+    /// `MAX_CONFIRM_PENDING` overflow and prunes entries subsumed by that scan
+    /// so global headroom is reclaimed immediately.
+    fn queue_confirm_entries(
+        &mut self,
+        index: LogicalIndexId,
+        entries: impl IntoIterator<Item = (TreeId, PartitionKey, Instant)>,
+    ) -> bool {
+        if self.closed {
+            return false;
+        }
+        let Some(entry) = self.tracked_indexes.get_mut(&index) else {
+            return false;
+        };
+        let mut earliest_armed: Option<Instant> = None;
+        let mut overflow_at: Option<Instant> = None;
+        for (tree_id, partition, target) in entries {
+            // A full-ring scan not yet started and due at or before `target`
+            // will visit every hint committed before it starts.
+            let covered_by_ring = entry.ring_scan.is_none()
+                && match entry.scan_need {
+                    ScanNeed::Now => true,
+                    ScanNeed::At(at) => at <= target,
+                    ScanNeed::None => false,
+                };
+            if covered_by_ring {
+                continue;
+            }
+            let part = (tree_id, partition);
+            if let Some(&existing) = entry.confirm_due.get(&part) {
+                if target < existing {
+                    entry.confirm_order.remove(&(existing, tree_id, partition));
+                    entry.confirm_due.insert(part, target);
+                    entry.confirm_order.insert((target, tree_id, partition));
+                    earliest_armed = Some(earliest_armed.map_or(target, |e| e.min(target)));
+                }
+                continue;
+            }
+            if self.confirm_pending_total >= MAX_CONFIRM_PENDING {
+                overflow_at = Some(overflow_at.map_or(target, |e| e.min(target)));
+                continue;
+            }
+            let prev_earliest = entry.earliest_confirm_due();
+            entry.confirm_due.insert(part, target);
+            entry.confirm_order.insert((target, tree_id, partition));
+            self.confirm_pending_total += 1;
+            if prev_earliest.is_none_or(|prev| target < prev) {
+                earliest_armed = Some(earliest_armed.map_or(target, |e| e.min(target)));
+            }
+        }
+        if let Some(target) = overflow_at {
+            if entry.schedule_at(target) {
+                earliest_armed = Some(earliest_armed.map_or(target, |e| e.min(target)));
+            }
+            if entry.ring_scan.is_none() {
+                let pruned = entry.prune_confirm_at_or_after(target);
+                self.confirm_pending_total = self.confirm_pending_total.saturating_sub(pruned);
+            }
+        }
+        earliest_armed.is_some_and(|at| self.needs_wake_for(at))
+    }
+
+    /// Schedules a coalesced full-ring confirmation scan when the exact marked
+    /// leaves are unknown (for example after `CommitOutcomeUnknown` or stalled
+    /// merge overflow).
+    pub(super) fn request_ring_confirmation(
         &mut self,
         manifest: &Arc<IndexManifest>,
         now: Instant,
@@ -320,16 +492,9 @@ impl ScannerControl {
             return false;
         }
         self.ensure_tracked(Arc::clone(manifest), false);
-        self.request_confirmation(manifest.logical_index_id(), now)
-    }
-
-    pub(super) fn request_confirmation(&mut self, index: LogicalIndexId, now: Instant) -> bool {
-        if self.closed {
-            return false;
-        }
         let target = now + HINT_CONFIRMATION_DELAY;
         self.tracked_indexes
-            .get_mut(&index)
+            .get_mut(&manifest.logical_index_id())
             .is_some_and(|entry| entry.schedule_at(target))
             && self.needs_wake_for(target)
     }
@@ -349,6 +514,7 @@ impl ScannerControl {
             return eff;
         }
         let index = offer.key.index;
+        let part = (offer.key.tree_id, offer.key.partition);
         if out.error == Some(ErrorKind::IndexNotFound) {
             self.unregister_index(index);
             eff.evict_index = true;
@@ -359,25 +525,68 @@ impl ScannerControl {
         self.retry_owned.remove(&offer.key);
         if out.execution == FixupExecution::Contended {
             let until = self.record_merge_cooldown(offer.key, now);
-            if !self.tracked_indexes.contains_key(&index) {
-                self.ensure_tracked(Arc::clone(&offer.manifest), false);
-            }
-            if let Some(entry) = self.tracked_indexes.get_mut(&index)
-                && entry.schedule_at(until)
-                && self.needs_wake_for(until)
-            {
-                eff.wake_scanner = true;
-            }
+            eff.wake_scanner |= self.request_confirm_at(&offer.manifest, &[part], until);
         } else {
             self.merge_cooldown.remove(&offer.key);
         }
-        // Only a turn that may have committed can have left hints elsewhere
-        // or unblocked a stalled merge (a topology completion gives same-tree
-        // sources a `Ready` target); the scan re-admits stalled sources, whose
-        // hints stay marked. Re-scanning after a turn that committed nothing
-        // would re-admit a stalled partition forever.
-        if out.may_have_committed && self.request_confirmation_for(&offer.manifest, now) {
-            eff.wake_scanner = true;
+        if out.execution == FixupExecution::Stalled {
+            self.ensure_tracked(Arc::clone(&offer.manifest), false);
+            let completed_during_turn = self
+                .tracked_indexes
+                .get(&index)
+                .and_then(|entry| entry.last_topology_completed)
+                .is_some_and(|at| at >= out.started_at);
+            if completed_during_turn {
+                // A topology completion landed after this turn opened its
+                // snapshot; re-check the stalled source once via local
+                // confirmation without scanning the full ring.
+                eff.wake_scanner |= self.request_confirm_hints(&offer.manifest, &[part], now);
+            } else if let Some(entry) = self.tracked_indexes.get_mut(&index) {
+                if entry.stalled_merges.len() < self.capacity {
+                    entry.stalled_merges.insert(part);
+                } else if !entry.stalled_merges.contains(&part) {
+                    entry.stalled_overflow = true;
+                }
+            }
+        } else if let Some(entry) = self.tracked_indexes.get_mut(&index) {
+            entry.stalled_merges.remove(&part);
+        }
+        if !out.confirm_hints.is_empty() {
+            let hints: Vec<(TreeId, PartitionKey)> = out
+                .confirm_hints
+                .iter()
+                .map(|&partition| (offer.key.tree_id, partition))
+                .collect();
+            eff.wake_scanner |= self.request_confirm_hints(&offer.manifest, &hints, now);
+        }
+        if out.topology_completed {
+            self.ensure_tracked(Arc::clone(&offer.manifest), false);
+            let (woken_stalled, overflow) =
+                if let Some(entry) = self.tracked_indexes.get_mut(&index) {
+                    entry.last_topology_completed = Some(now);
+                    let mut woken = Vec::new();
+                    entry.stalled_merges.retain(|&(tree_id, partition)| {
+                        if tree_id == offer.key.tree_id {
+                            woken.push((tree_id, partition));
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                    (woken, entry.stalled_overflow)
+                } else {
+                    (Vec::new(), false)
+                };
+            if !woken_stalled.is_empty() {
+                eff.wake_scanner |=
+                    self.request_confirm_hints(&offer.manifest, &woken_stalled, now);
+            }
+            if overflow {
+                eff.wake_scanner |= self.request_ring_confirmation(&offer.manifest, now);
+            }
+        }
+        if out.unknown_outcome {
+            eff.wake_scanner |= self.request_ring_confirmation(&offer.manifest, now);
         }
         if out.made_progress
             && let Some(entry) = self.tracked_indexes.get_mut(&index)
@@ -454,7 +663,11 @@ impl ScannerControl {
     ) -> (HashSet<FixupKey>, HashMap<FixupKey, Instant>) {
         let mut owned = HashSet::new();
         let mut cooled_down = HashMap::new();
-        if self.retry_owned.is_empty() && self.merge_cooldown.is_empty() {
+        let has_stalled = self
+            .tracked_indexes
+            .get(&index)
+            .is_some_and(|entry| !entry.stalled_merges.is_empty());
+        if self.retry_owned.is_empty() && self.merge_cooldown.is_empty() && !has_stalled {
             return (owned, cooled_down);
         }
         let make_key = |tree_id, partition| FixupKey {
@@ -462,13 +675,21 @@ impl ScannerControl {
             tree_id,
             partition,
         };
+        let mut stalled = self
+            .tracked_indexes
+            .get_mut(&index)
+            .map(|entry| &mut entry.stalled_merges);
         for &(tree_id, partition, header) in &page.actionable {
             let key = make_key(tree_id, partition);
             if self.retry_owned.remove(&key) && header.state() == PartitionState::DrainingSplit {
                 owned.insert(key);
             }
+            let is_merge = maintenance_hints::classify(config, header) == Some(FixupKind::Merge);
+            if !is_merge && let Some(stalled_set) = stalled.as_deref_mut() {
+                stalled_set.remove(&(tree_id, partition));
+            }
             if let Some(cooldown) = self.merge_cooldown.get(&key).copied() {
-                if maintenance_hints::classify(config, header) == Some(FixupKind::Merge) {
+                if is_merge {
                     if now < cooldown.until {
                         cooled_down.insert(key, cooldown.until);
                     }
@@ -478,10 +699,13 @@ impl ScannerControl {
                 }
             }
         }
-        for &(tree_id, partition) in &page.stale {
+        for &(tree_id, partition, _) in &page.stale {
             let key = make_key(tree_id, partition);
             self.retry_owned.remove(&key);
             self.merge_cooldown.remove(&key);
+            if let Some(stalled_set) = stalled.as_deref_mut() {
+                stalled_set.remove(&(tree_id, partition));
+            }
         }
         (owned, cooled_down)
     }
@@ -491,6 +715,7 @@ impl ScannerControl {
         self.tracked_indexes.clear();
         self.retry_owned.clear();
         self.merge_cooldown.clear();
+        self.confirm_pending_total = 0;
         self.pruned_indexes.clear();
         self.next_sweep_at = None;
         self.armed_deadline = None;
@@ -521,7 +746,7 @@ impl ScannerControl {
                 })
                 .map(|(&id, _)| id);
             if let Some(id) = victim {
-                self.tracked_indexes.remove(&id);
+                self.remove_tracked(id);
             }
         }
         self.tracked_indexes
@@ -554,45 +779,63 @@ impl ScannerControl {
         if self.closed {
             return None;
         }
-        let mut earliest = self
-            .tracked_indexes
-            .values()
-            .filter_map(|e| match (e.ring_scan.is_none(), e.scan_need) {
-                (true, ScanNeed::At(at)) if at > now => Some(at),
-                _ => None,
-            })
-            .min();
+        let mut earliest: Option<Instant> = None;
+        let mut consider = |at: Instant| {
+            if at > now {
+                earliest = Some(earliest.map_or(at, |e| e.min(at)));
+            }
+        };
+        for entry in self.tracked_indexes.values() {
+            if entry.ring_scan.is_none()
+                && let ScanNeed::At(at) = entry.scan_need
+            {
+                consider(at);
+            }
+            if let Some(at) = entry.earliest_confirm_due() {
+                consider(at);
+            }
+        }
         if !self.tracked_indexes.is_empty()
             && let Some(sweep_at) = self.next_sweep_at
-            && sweep_at > now
         {
-            earliest = Some(earliest.map_or(sweep_at, |e| e.min(sweep_at)));
+            consider(sweep_at);
         }
         earliest
     }
 
-    fn pick_next_scan(
+    fn pick_next_work(
         &mut self,
         now: Instant,
-    ) -> Option<(LogicalIndexId, Arc<IndexManifest>, RingScanState)> {
+        max_items: usize,
+    ) -> Option<(LogicalIndexId, Arc<IndexManifest>, ScannerWork)> {
         if self.closed {
             return None;
         }
+        let max_items = max_items.max(1);
         let picked = if let Some(after) = self.scan_after {
             Self::pick_from(
                 self.tracked_indexes
                     .range_mut((Bound::Excluded(after), Bound::Unbounded)),
+                &mut self.confirm_pending_total,
                 now,
+                max_items,
             )
             .or_else(|| {
                 Self::pick_from(
                     self.tracked_indexes
                         .range_mut((Bound::Unbounded, Bound::Included(after))),
+                    &mut self.confirm_pending_total,
                     now,
+                    max_items,
                 )
             })
         } else {
-            Self::pick_from(self.tracked_indexes.iter_mut(), now)
+            Self::pick_from(
+                self.tracked_indexes.iter_mut(),
+                &mut self.confirm_pending_total,
+                now,
+                max_items,
+            )
         };
         if let Some((index, _, _)) = &picked {
             self.scan_after = Some(*index);
@@ -602,22 +845,56 @@ impl ScannerControl {
 
     fn pick_from<'a>(
         iter: impl Iterator<Item = (&'a LogicalIndexId, &'a mut TrackedIndex)>,
+        confirm_pending_total: &mut usize,
         now: Instant,
-    ) -> Option<(LogicalIndexId, Arc<IndexManifest>, RingScanState)> {
+        max_items: usize,
+    ) -> Option<(LogicalIndexId, Arc<IndexManifest>, ScannerWork)> {
         for (&index, entry) in iter {
             if let Some(ring) = entry.ring_scan.take() {
-                return Some((index, Arc::clone(&entry.manifest), ring));
+                return Some((
+                    index,
+                    Arc::clone(&entry.manifest),
+                    ScannerWork::RingPage(ring),
+                ));
             }
             if entry.scan_need.is_due(now) {
                 entry.scan_need = ScanNeed::None;
                 entry.error_rescan_pending = false;
+                entry.stalled_overflow = false;
+                let cleared = entry.clear_confirm();
+                *confirm_pending_total = confirm_pending_total.saturating_sub(cleared);
                 let ring = RingScanState {
                     start_bucket: next_jitter_word() as u16,
                     wrapped: false,
                     cursor: None,
                     saw_any_hint: false,
                 };
-                return Some((index, Arc::clone(&entry.manifest), ring));
+                return Some((
+                    index,
+                    Arc::clone(&entry.manifest),
+                    ScannerWork::RingPage(ring),
+                ));
+            }
+            if entry.earliest_confirm_due().is_some_and(|at| at <= now) {
+                let mut batch = Vec::with_capacity(entry.confirm_order.len().min(max_items));
+                while batch.len() < max_items {
+                    let Some(&(at, _, _)) = entry.confirm_order.first() else {
+                        break;
+                    };
+                    if at > now {
+                        break;
+                    }
+                    if let Some((_, tree_id, partition)) = entry.confirm_order.pop_first() {
+                        entry.confirm_due.remove(&(tree_id, partition));
+                        batch.push((tree_id, partition));
+                    }
+                }
+                *confirm_pending_total = confirm_pending_total.saturating_sub(batch.len());
+                return Some((
+                    index,
+                    Arc::clone(&entry.manifest),
+                    ScannerWork::ConfirmBatch(batch),
+                ));
             }
         }
         None
@@ -749,9 +1026,10 @@ pub(super) async fn run_hint_scanner<B: Backend>(guard: WorkerGuard<B>) {
         if has_due {
             let budget = lock(&maint.queue).take_scan_budget(HINT_SCAN_PAGE_ITEMS);
             if budget > 0 {
-                let next = lock(&maint.control).pick_next_scan(now);
-                if let Some((index, manifest, ring)) = next {
-                    run_scan_page(inner, maint, &mut probes, index, manifest, ring, budget).await;
+                let next = lock(&maint.control).pick_next_work(now, budget);
+                if let Some((index, manifest, work)) = next {
+                    run_scanner_work(inner, maint, &mut probes, index, manifest, work, budget)
+                        .await;
                     continue;
                 }
             }
@@ -778,13 +1056,13 @@ pub(super) async fn run_hint_scanner<B: Backend>(guard: WorkerGuard<B>) {
     }
 }
 
-async fn run_scan_page<B: Backend>(
+async fn run_scanner_work<B: Backend>(
     inner: &RuntimeInner<B>,
     maint: &FixupMaintenance,
     probes: &mut RemoteProbeTable,
     index: LogicalIndexId,
     manifest: Arc<IndexManifest>,
-    mut ring: RingScanState,
+    work: ScannerWork,
     item_limit: usize,
 ) {
     if inner.maintenance_cancel.is_cancelled() {
@@ -793,31 +1071,46 @@ async fn run_scan_page<B: Backend>(
     let Some(backend) = inner.accepting_backend() else {
         return;
     };
-    let limits = ScanLimits {
-        item_limit: item_limit.max(1),
-        byte_limit: HINT_SCAN_PAGE_BYTES,
+
+    let (result, mut ring_state) = match work {
+        ScannerWork::RingPage(ring) => {
+            let limits = ScanLimits {
+                item_limit: item_limit.max(1),
+                byte_limit: HINT_SCAN_PAGE_BYTES,
+            };
+            let range = ring.range(&manifest);
+            let scanned = async {
+                let (mut txn, hints, next_cursor) = reads::open_validated_hint_scan_page(
+                    backend.as_ref(),
+                    &manifest,
+                    &range,
+                    ring.cursor.as_ref(),
+                    limits,
+                )
+                .await?;
+                let hinted =
+                    maintenance_hints::partition_hinted(&mut txn, &manifest, hints).await?;
+                Ok::<_, Error>((hinted, next_cursor))
+            }
+            .await;
+            (scanned, Some(ring))
+        }
+        ScannerWork::ConfirmBatch(candidates) => {
+            let confirmed = reads::confirm_hint_batch(backend.as_ref(), &manifest, &candidates)
+                .await
+                .map(|hinted| (hinted, None));
+            (confirmed, None)
+        }
     };
-    let range = ring.range(&manifest);
-    let scanned = async {
-        let mut txn = reads::open_validated_read(backend.as_ref(), &manifest).await?;
-        let (hints, next_cursor) = maintenance_hints::scan_range_page(
-            &mut txn,
-            &manifest,
-            &range,
-            ring.cursor.as_ref(),
-            limits,
-        )
-        .await?;
-        let hinted = maintenance_hints::partition_hinted(&mut txn, &manifest, hints).await?;
-        Ok::<_, Error>((hinted, next_cursor))
-    }
-    .await;
 
     let now = Instant::now();
-    match scanned {
+    match result {
         Ok((mut hinted, next_cursor)) => {
             shuffle_hints(&mut hinted.actionable);
-            let has_more = ring.advance(next_cursor, !hinted.actionable.is_empty());
+            let ring_update = ring_state.take().map(|mut ring| {
+                let has_more = ring.advance(next_cursor, !hinted.actionable.is_empty());
+                (ring, has_more)
+            });
 
             // Extract local retry ownership and active per-partition merge
             // cooldowns before locking `FixupQueue` so `control` and `queue`
@@ -827,8 +1120,7 @@ async fn run_scan_page<B: Backend>(
 
             let mut batch = AdmissionBatch::default();
             let mut delta = 0_isize;
-            let mut deferred = 0_u64;
-            let mut earliest_defer: Option<Instant> = None;
+            let mut deferred_entries: Vec<(TreeId, PartitionKey, Instant)> = Vec::new();
             if inner.is_accepting() && !inner.maintenance_cancel.is_cancelled() {
                 let mut queue = lock(&maint.queue);
                 let before = queue.backlog();
@@ -840,8 +1132,7 @@ async fn run_scan_page<B: Backend>(
                             partition,
                         };
                         if let Some(&until) = cooled_down.get(&key) {
-                            deferred += 1;
-                            earliest_defer = Some(earliest_defer.map_or(until, |e| e.min(until)));
+                            deferred_entries.push((tree_id, partition, until));
                             continue;
                         }
                         let admission = queue.admit_hinted(key, &manifest, || {
@@ -856,9 +1147,7 @@ async fn run_scan_page<B: Backend>(
                         match admission {
                             HintAdmission::Admission(admission) => batch.record(admission),
                             HintAdmission::Deferred(wait) => {
-                                deferred += 1;
-                                let wake = now + wait;
-                                earliest_defer = Some(earliest_defer.map_or(wake, |e| e.min(wake)));
+                                deferred_entries.push((tree_id, partition, now + wait));
                             }
                         }
                     }
@@ -866,27 +1155,34 @@ async fn run_scan_page<B: Backend>(
                 delta = backlog_delta(before, queue.backlog());
             }
 
-            if let Some(entry) = lock(&maint.control).tracked_indexes.get_mut(&index) {
-                if has_more {
-                    entry.ring_scan = Some(ring);
-                } else {
-                    entry.ring_scan = None;
-                    if !ring.saw_any_hint {
-                        entry.consecutive_error_rescans = 0;
+            {
+                let mut control = lock(&maint.control);
+                if let Some((ring, has_more)) = ring_update
+                    && let Some(entry) = control.tracked_indexes.get_mut(&index)
+                {
+                    if has_more {
+                        entry.ring_scan = Some(ring);
+                    } else {
+                        entry.ring_scan = None;
+                        if !ring.saw_any_hint {
+                            entry.consecutive_error_rescans = 0;
+                        }
                     }
                 }
-                if let Some(wake) = earliest_defer {
-                    entry.schedule_at(wake);
+                if !deferred_entries.is_empty() {
+                    let _ = control.queue_confirm_entries(index, deferred_entries.iter().copied());
                 }
-                if batch.saturated > 0 {
+                if batch.saturated > 0
+                    && let Some(entry) = control.tracked_indexes.get_mut(&index)
+                {
                     entry.request_immediate();
                 }
             }
 
-            if deferred > 0 {
+            if !deferred_entries.is_empty() {
                 maint
                     .scanner_deferred
-                    .fetch_add(deferred, Ordering::Relaxed);
+                    .fetch_add(deferred_entries.len() as u64, Ordering::Relaxed);
             }
             batch.report();
             if batch.enqueued > 0 {
@@ -913,7 +1209,9 @@ async fn run_scan_page<B: Backend>(
                 let mut control = lock(&maint.control);
                 let closed = control.closed;
                 control.tracked_indexes.get_mut(&index).and_then(|entry| {
-                    entry.ring_scan = None;
+                    if ring_state.is_some() {
+                        entry.ring_scan = None;
+                    }
                     (is_transient_fixup_error(error.kind())
                         && !closed
                         && !inner.maintenance_cancel.is_cancelled())
@@ -991,8 +1289,11 @@ mod tests {
             execution: FixupExecution::Settled,
             error,
             followups: Vec::new(),
+            confirm_hints: Vec::new(),
+            started_at: Instant::now(),
             made_progress,
-            may_have_committed: false,
+            topology_completed: false,
+            unknown_outcome: false,
         }
     }
 
@@ -1024,7 +1325,7 @@ mod tests {
         let mut saw_saturated = 0_u32;
         for wave in 1..=15_u32 {
             t += Duration::from_secs(60);
-            let (idx, _, _) = control.pick_next_scan(t).expect("scheduled forever");
+            let (idx, _, _) = control.pick_next_work(t, 64).expect("scheduled forever");
             assert_eq!(idx, m.logical_index_id());
             let eff = control.apply_worker_outcome(
                 &offer(&m, 1, 1),
@@ -1068,7 +1369,7 @@ mod tests {
 
         let mut picked = Vec::new();
         for _ in 0..4 {
-            let (idx, _, _) = control.pick_next_scan(now).expect("due scan");
+            let (idx, _, _) = control.pick_next_work(now, 64).expect("due scan");
             picked.push(idx.get());
             control
                 .tracked_indexes
@@ -1090,13 +1391,23 @@ mod tests {
         assert_eq!(control.earliest_future_deadline(now), Some(later));
         assert!(control.tracked_indexes.values().any(|e| e.is_due(later)));
 
-        // Confirmation wakes once, then coalesces later writes while armed.
+        // Local confirmation wakes once, then coalesces later writes while armed.
         control.armed_deadline = Some(later);
-        assert!(control.request_confirmation(m2.logical_index_id(), now));
+        assert!(control.request_confirm_hints(&m2, &[(tid(1), pk(1))], now));
         control.armed_deadline = control.earliest_future_deadline(now);
-        assert!(
-            !control.request_confirmation(m2.logical_index_id(), now + Duration::from_millis(50))
-        );
+        assert!(!control.request_confirm_hints(
+            &m2,
+            &[(tid(1), pk(2))],
+            now + Duration::from_millis(50)
+        ));
+        let due = now + HINT_CONFIRMATION_DELAY + Duration::from_millis(50);
+        let (idx, _, work) = control.pick_next_work(due, 64).expect("confirm batch");
+        assert_eq!(idx, m2.logical_index_id());
+        assert!(matches!(
+            work,
+            ScannerWork::ConfirmBatch(batch) if batch == vec![(tid(1), pk(1)), (tid(1), pk(2))]
+        ));
+        assert_eq!(control.confirm_pending_total, 0);
     }
 
     #[test]
@@ -1119,7 +1430,7 @@ mod tests {
             .schedule_at(far);
 
         control.promote_due_sweep(sweep_at);
-        let (idx, _, _) = control.pick_next_scan(sweep_at).expect("idle index 1");
+        let (idx, _, _) = control.pick_next_work(sweep_at, 64).expect("idle index 1");
         assert_eq!(idx, m1.logical_index_id());
         let e2 = control.tracked_indexes.get(&m2.logical_index_id()).unwrap();
         assert!(matches!(e2.scan_need, ScanNeed::At(at) if at == far));
@@ -1260,7 +1571,7 @@ mod tests {
                 (tid(1), pk(2), draining(5)),
                 (tid(1), pk(3), header(1, 10, PartitionTransition::Ready)),
             ],
-            stale: vec![(tid(1), pk(4))],
+            stale: vec![(tid(1), pk(4), None)],
         };
         let (owned, cooled) = control.take_scan_control(index, m.config(), &page, now);
         assert_eq!(owned, HashSet::from([offer(&m, 1, 2).key]));
@@ -1285,8 +1596,11 @@ mod tests {
             execution: FixupExecution::Contended,
             error: None,
             followups: Vec::new(),
+            confirm_hints: Vec::new(),
+            started_at: t0,
             made_progress: false,
-            may_have_committed: false,
+            topology_completed: false,
+            unknown_outcome: false,
         };
         let off = offer(&m, 1, 7);
         let eff = control.apply_worker_outcome(&off, &contended, false, &config, t0);
@@ -1372,5 +1686,156 @@ mod tests {
                 assert!(!ring.advance(None, false));
             }
         }
+    }
+
+    #[test]
+    fn confirm_pending_deduplicates_falls_back_on_overflow_and_clears_on_ring_start() {
+        let m1 = manifest(1);
+        let m2 = manifest(2);
+        let now = Instant::now();
+        let mut control = ScannerControl::new(16, None);
+        control.register_index(Arc::clone(&m1), false, now);
+        control.register_index(Arc::clone(&m2), false, now);
+
+        // Fill the global pending cap with index 1; duplicate offers do not overflow.
+        let batch: Vec<_> = (1..=MAX_CONFIRM_PENDING as u64)
+            .map(|p| (tid(1), pk(p)))
+            .collect();
+        assert!(control.request_confirm_hints(&m1, &batch, now));
+        assert_eq!(control.confirm_pending_total, MAX_CONFIRM_PENDING);
+        assert!(matches!(
+            control.tracked_indexes[&m1.logical_index_id()].scan_need,
+            ScanNeed::None
+        ));
+        assert!(!control.request_confirm_hints(&m1, &[(tid(1), pk(1))], now));
+        assert!(matches!(
+            control.tracked_indexes[&m1.logical_index_id()].scan_need,
+            ScanNeed::None
+        ));
+
+        // One more distinct hint overflows onto a full-ring scan on index 2.
+        assert!(control.request_confirm_hints(&m2, &[(tid(1), pk(1))], now));
+        assert!(matches!(
+            control.tracked_indexes[&m2.logical_index_id()].scan_need,
+            ScanNeed::At(_)
+        ));
+        assert_eq!(control.confirm_pending_total, MAX_CONFIRM_PENDING);
+
+        // Starting a fresh full-ring scan on index 1 subsumes and clears its pending queue.
+        control
+            .tracked_indexes
+            .get_mut(&m1.logical_index_id())
+            .unwrap()
+            .request_immediate();
+        let (idx, _, work) = control.pick_next_work(now, 64).expect("ring scan");
+        assert_eq!(idx, m1.logical_index_id());
+        assert!(matches!(work, ScannerWork::RingPage(_)));
+        assert_eq!(control.confirm_pending_total, 0);
+    }
+
+    #[test]
+    fn stalled_merges_wake_on_same_tree_completion_and_inflight_race_without_ring_scan() {
+        let m = manifest(1);
+        let config = RuntimeConfig::default();
+        let t0 = Instant::now();
+        let mut control = ScannerControl::new(16, None);
+        control.register_index(Arc::clone(&m), false, t0);
+
+        let stalled_at = |started_at: Instant| FixupOutcome {
+            execution: FixupExecution::Stalled,
+            error: None,
+            followups: Vec::new(),
+            confirm_hints: Vec::new(),
+            started_at,
+            made_progress: false,
+            topology_completed: false,
+            unknown_outcome: false,
+        };
+        let completed = |started_at: Instant| FixupOutcome {
+            execution: FixupExecution::Settled,
+            error: None,
+            followups: Vec::new(),
+            confirm_hints: Vec::new(),
+            started_at,
+            made_progress: true,
+            topology_completed: true,
+            unknown_outcome: false,
+        };
+
+        // Order 1: tree-1 merge stalls before completion -> parked silently.
+        let eff =
+            control.apply_worker_outcome(&offer(&m, 1, 10), &stalled_at(t0), false, &config, t0);
+        assert!(!eff.wake_scanner);
+        assert!(control.earliest_future_deadline(t0).is_none());
+
+        // Completion in tree 2 does NOT wake tree 1's stalled merge.
+        let t1 = t0 + Duration::from_millis(10);
+        let eff =
+            control.apply_worker_outcome(&offer(&m, 2, 20), &completed(t0), false, &config, t1);
+        assert!(!eff.wake_scanner);
+        assert!(control.earliest_future_deadline(t1).is_none());
+
+        // Completion in tree 1 wakes tree 1's stalled merge via local confirmation (no ring scan).
+        let t2 = t1 + Duration::from_millis(10);
+        let eff =
+            control.apply_worker_outcome(&offer(&m, 1, 11), &completed(t1), false, &config, t2);
+        assert!(eff.wake_scanner);
+        assert!(matches!(
+            control.tracked_indexes[&m.logical_index_id()].scan_need,
+            ScanNeed::None
+        ));
+        let (_, _, work) = control
+            .pick_next_work(t2 + HINT_CONFIRMATION_DELAY, 64)
+            .expect("woken stalled merge");
+        assert!(matches!(work, ScannerWork::ConfirmBatch(b) if b == vec![(tid(1), pk(10))]));
+
+        // Order 2: merge started before t2's completion returns Stalled after t2 -> re-checked once.
+        let t3 = t2 + Duration::from_millis(5);
+        let eff =
+            control.apply_worker_outcome(&offer(&m, 1, 12), &stalled_at(t1), false, &config, t3);
+        assert!(eff.wake_scanner);
+        let (_, _, work) = control
+            .pick_next_work(t3 + HINT_CONFIRMATION_DELAY, 64)
+            .expect("raced stalled merge");
+        assert!(matches!(work, ScannerWork::ConfirmBatch(b) if b == vec![(tid(1), pk(12))]));
+    }
+
+    #[test]
+    fn per_key_confirm_deadlines_never_spin_under_small_budget_and_isolate_heterogeneous_wakeups() {
+        let m = manifest(1);
+        let index = m.logical_index_id();
+        let t0 = Instant::now();
+        let mut control = ScannerControl::new(16, None);
+        control.register_index(Arc::clone(&m), false, t0);
+
+        // Two keys due now, budget = 1: popping and re-deferring each to `t0 + 200ms`
+        // must stop once both move into the future instead of spinning on `confirm_due <= now`.
+        let wake = t0 + Duration::from_millis(200);
+        control.queue_confirm_entries(index, [(tid(1), pk(1), t0), (tid(1), pk(2), t0)]);
+        for expected in [pk(1), pk(2)] {
+            let (_, _, work) = control.pick_next_work(t0, 1).expect("due key");
+            assert!(matches!(work, ScannerWork::ConfirmBatch(b) if b == vec![(tid(1), expected)]));
+            control.queue_confirm_entries(index, [(tid(1), expected, wake)]);
+        }
+        assert!(
+            !control.tracked_indexes[&index].is_due(t0),
+            "re-deferred keys must not stay due at t0"
+        );
+        assert!(control.pick_next_work(t0, 1).is_none());
+        assert_eq!(control.earliest_future_deadline(t0), Some(wake));
+
+        // Heterogeneous deadlines: a 30s cooldown key stays asleep when a 1s
+        // foreground write confirms at t0 + 1s.
+        let far = t0 + Duration::from_secs(30);
+        control.queue_confirm_entries(index, [(tid(1), pk(3), far)]);
+        control.request_confirm_hints(&m, &[(tid(1), pk(4))], t0);
+        let t1 = t0 + HINT_CONFIRMATION_DELAY;
+        let (_, _, work) = control.pick_next_work(t1, 64).expect("due keys at t1");
+        assert!(matches!(
+            work,
+            ScannerWork::ConfirmBatch(b) if b == vec![(tid(1), pk(1)), (tid(1), pk(2)), (tid(1), pk(4))]
+        ));
+        assert!(!control.tracked_indexes[&index].is_due(t1));
+        assert_eq!(control.earliest_future_deadline(t1), Some(far));
     }
 }

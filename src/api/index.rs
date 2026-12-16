@@ -413,9 +413,12 @@ impl<B: Backend> Index<B> {
     /// offers only its committed maintenance. Losing maintenance discoveries
     /// does not affect correctness.
     ///
-    /// Every committed batch, and every batch whose commit outcome is unknown
-    /// (it may have landed), requests a hint confirmation scan: source leaves a
-    /// delete or move-out left undersized reach maintenance only through it.
+    /// Committed batches queue any marked leaves that were not offered directly
+    /// (healthy targets and unread delete/move-out sources) into the Runtime's
+    /// bounded local confirmation set; in-place replacements and absent deletes
+    /// mark no hint and schedule no confirmation. A batch returning
+    /// `CommitOutcomeUnknown` (it may have landed on unknown leaves) arms a
+    /// full-ring confirmation scan instead.
     async fn run_mutations(
         &self,
         operation: Operation,
@@ -440,7 +443,9 @@ impl<B: Backend> Index<B> {
             .await
             .inspect_err(|error| {
                 if error.kind() == ErrorKind::CommitOutcomeUnknown {
-                    self.runtime.inner.request_hint_confirmation(&self.manifest);
+                    self.runtime
+                        .inner
+                        .request_full_hint_confirmation(&self.manifest);
                 }
             })?;
         if !report.maintenance.is_empty() {
@@ -448,7 +453,11 @@ impl<B: Backend> Index<B> {
                 .inner
                 .offer_fixups(&self.manifest, report.maintenance);
         }
-        self.runtime.inner.request_hint_confirmation(&self.manifest);
+        if !report.confirm_hints.is_empty() {
+            self.runtime
+                .inner
+                .request_confirm_hints(&self.manifest, &report.confirm_hints);
+        }
         Ok(report.outcomes)
     }
 
