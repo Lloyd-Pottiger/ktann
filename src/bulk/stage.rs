@@ -22,12 +22,15 @@ use sha2::{Digest, Sha256};
 
 use crate::api::{BulkBuildOptions, Error, ErrorKind, IndexConfig, Result, TreeId};
 use crate::search::numeric::VectorKernel;
+use crate::search::rabitq::{self, CentroidFormat};
 use crate::storage::keys::{MAX_RECORD_ID_BYTES, MAX_TREE_KEY_BYTES, TreeKey};
 use crate::storage::values::IndexManifest;
 use crate::storage::values::wire::{Decoder, Encoder};
 
 use super::artifact::{ArtifactKey, StageArtifact};
-use super::plan::{HeavyTreePlan, LightPool, LightShardBounds, MAX_TOTAL_SHARDS, ShardPlan};
+use super::plan::{
+    HeavyTreePlan, LightPool, LightShardBounds, MAX_TOTAL_SHARDS, PackedI8Centers, ShardPlan,
+};
 use super::sharded::compute_shard_remap;
 
 /// Maximum scatter units in one [`BuildPlan`] (bounds `ScatterSummary` bitset memory).
@@ -312,10 +315,16 @@ impl fmt::Debug for BuildPlan {
     }
 }
 
-/// Writes length-prefixed canonical little-endian `f32` values.
-fn write_f32s(w: &mut Encoder, values: &[f32]) -> Result<()> {
-    w.len_u32(values.len())?;
-    w.f32s_le(values).map_err(|_| corrupt())
+/// Writes length-prefixed canonical `CentroidFormat::I8` centroid codes (`8 + D` bytes each).
+fn write_i8_centers(w: &mut Encoder, centers: &PackedI8Centers) -> Result<()> {
+    w.len_u32(centers.len())?;
+    for i in 0..centers.len() {
+        centers
+            .code_ref(i)
+            .as_code_ref()
+            .for_each_wire_chunk(|chunk| w.bytes(chunk));
+    }
+    Ok(())
 }
 
 fn write_u32s(w: &mut Encoder, values: &[u32]) -> Result<()> {
@@ -326,14 +335,49 @@ fn write_u32s(w: &mut Encoder, values: &[u32]) -> Result<()> {
     Ok(())
 }
 
-fn read_f32s<B: AsRef<[u8]>>(r: &mut Decoder<B>) -> Result<Vec<f32>> {
-    let n = r.count(4)?;
-    Ok(r.canonical_f32s(n)?.into_vec())
+/// Decodes and validates length-prefixed canonical `CentroidFormat::I8` centroid codes
+/// directly into a contiguous [`PackedI8Centers`] SoA buffer, enforcing `min_count..=max_count`
+/// before reserving.
+fn read_i8_centers<B: AsRef<[u8]>>(
+    r: &mut Decoder<B>,
+    dim: usize,
+    min_count: usize,
+    max_count: usize,
+) -> Result<PackedI8Centers> {
+    let entry_len = CentroidFormat::I8.encoded_len(dim).map_err(|_| corrupt())?;
+    let count = r.count(entry_len)?;
+    if count < min_count || count > max_count {
+        return Err(corrupt());
+    }
+    let total_codes = count.checked_mul(dim).ok_or_else(corrupt)?;
+    let limit = |error| Error::with_source(ErrorKind::LimitExceeded, error);
+    let mut scales = Vec::new();
+    let mut code_norms = Vec::new();
+    let mut codes = Vec::new();
+    scales.try_reserve_exact(count).map_err(limit)?;
+    code_norms.try_reserve_exact(count).map_err(limit)?;
+    codes.try_reserve_exact(total_codes).map_err(limit)?;
+    for _ in 0..count {
+        let raw = r.take(entry_len)?;
+        let (scale, norm) = rabitq::decode_i8_code_into(raw, dim, &mut codes)?;
+        scales.push(scale);
+        code_norms.push(norm);
+    }
+    PackedI8Centers::from_validated_parts(dim, scales, code_norms, codes)
 }
 
-fn read_u32s<B: AsRef<[u8]>>(r: &mut Decoder<B>) -> Result<Vec<u32>> {
+fn read_u32s<B: AsRef<[u8]>>(
+    r: &mut Decoder<B>,
+    min_len: usize,
+    max_len: usize,
+) -> Result<Vec<u32>> {
     let n = r.count(4)?;
-    let mut out = Vec::with_capacity(n);
+    if n < min_len || n > max_len {
+        return Err(corrupt());
+    }
+    let mut out = Vec::new();
+    out.try_reserve_exact(n)
+        .map_err(|error| Error::with_source(ErrorKind::LimitExceeded, error))?;
     for _ in 0..n {
         out.push(r.u32()?);
     }
@@ -414,8 +458,8 @@ fn encode_shard_plan_body(w: &mut Encoder, plan: &ShardPlan) -> Result<()> {
         w.sized_u32_bytes(h.tree_key.as_bytes())?;
         w.u32(h.shard_start);
         w.u32(h.shard_count);
-        write_f32s(w, &h.centers)?;
-        write_f32s(w, &h.super_centers)?;
+        write_i8_centers(w, &h.centers)?;
+        write_i8_centers(w, &h.super_centers)?;
         w.len_u32(h.super_children.len())?;
         for children in &h.super_children {
             write_u32s(w, children)?;
@@ -438,46 +482,57 @@ fn decode_shard_plan_body(
     id_bounds: Vec<Bytes>,
 ) -> Result<ShardPlan> {
     let dim = manifest.config().dimension();
-    let n = r.count(16)?;
-    let mut heavy_trees: Vec<HeavyTreePlan> = Vec::with_capacity(n);
+    let entry_len = CentroidFormat::I8.encoded_len(dim).map_err(|_| corrupt())?;
+    // Minimum wire bytes for one HeavyTreePlan with `shard_count >= 1`:
+    // 4 (tree_key len) + 4 (shard_start) + 4 (shard_count) + 4 (centers len)
+    // + entry_len (1 center) + 4 (super_centers len) + 4 (super_children len).
+    let min_heavy_bytes = 24_usize.saturating_add(entry_len);
+    let n = r.count(min_heavy_bytes)?;
+    if n > MAX_TOTAL_SHARDS {
+        return Err(corrupt());
+    }
+    let limit = |error| Error::with_source(ErrorKind::LimitExceeded, error);
+    let mut heavy_trees: Vec<HeavyTreePlan> = Vec::new();
+    heavy_trees.try_reserve_exact(n).map_err(limit)?;
     let mut next_shard = 0_u32;
     for _ in 0..n {
         let tree_key = read_tree_key(r, manifest)?;
         let (shard_start, shard_count) = (r.u32()?, r.u32()?);
-        let centers = read_f32s(r)?;
-        let super_centers = read_f32s(r)?;
-        let m = r.count(4)?;
-        let mut super_children = Vec::with_capacity(m);
-        for _ in 0..m {
-            let children = read_u32s(r)?;
-            if children.iter().any(|&c| c >= shard_count) {
-                return Err(corrupt());
-            }
-            super_children.push(children);
-        }
-        let expected_centers = usize::try_from(shard_count)
-            .ok()
-            .and_then(|c| c.checked_mul(dim));
-        let expected_super = super_children.len().checked_mul(dim);
+        let next_end = next_shard.checked_add(shard_count).ok_or_else(corrupt)?;
         if shard_start != next_shard
             || shard_count == 0
-            || Some(centers.len()) != expected_centers
-            || Some(super_centers.len()) != expected_super
+            || (next_end as usize) > MAX_TOTAL_SHARDS
             || heavy_trees
                 .last()
                 .is_some_and(|prev| prev.tree_key.as_bytes() >= tree_key.as_bytes())
         {
             return Err(corrupt());
         }
-        next_shard = next_shard.checked_add(shard_count).ok_or_else(corrupt)?;
+        let shard_count_usize = shard_count as usize;
+        let centers = read_i8_centers(r, dim, shard_count_usize, shard_count_usize)?;
+        let super_centers = read_i8_centers(r, dim, 0, shard_count_usize)?;
+        // Each non-empty `super_children` list occupies at least `4 + 4 = 8` wire bytes.
+        let m = r.count(8)?;
+        if m != super_centers.len() {
+            return Err(corrupt());
+        }
+        let mut super_children = Vec::new();
+        super_children.try_reserve_exact(m).map_err(limit)?;
+        for _ in 0..m {
+            let children = read_u32s(r, 1, shard_count_usize)?;
+            if children.iter().any(|&c| c >= shard_count)
+                || children.windows(2).any(|w| w[0] >= w[1])
+            {
+                return Err(corrupt());
+            }
+            super_children.push(children);
+        }
+        next_shard = next_end;
         heavy_trees.push(HeavyTreePlan {
             tree_key,
             shard_start,
             shard_count,
-            dim,
-            centers_max_abs: super::clustering::max_abs_finite(&centers),
             centers,
-            super_centers_max_abs: super::clustering::max_abs_finite(&super_centers),
             super_centers,
             super_children,
         });
@@ -1148,7 +1203,7 @@ impl ShardMapData {
         }
         let light_splitters =
             decode_sorted_bounds(&mut r, 1, MAX_TREE_KEY_BYTES, MAX_TOTAL_SHARDS - 1)?;
-        let remap = read_u32s(&mut r)?;
+        let remap = read_u32s(&mut r, 0, MAX_TOTAL_SHARDS)?;
         if remap.len() > MAX_TOTAL_SHARDS || (heavy_end as usize) > remap.len() {
             return Err(corrupt());
         }
@@ -1571,11 +1626,8 @@ mod tests {
             tree_key,
             shard_start: 0,
             shard_count: 2,
-            dim: 2,
-            centers: vec![0.0, 0.0, 1.0, 0.0],
-            centers_max_abs: 1.0,
-            super_centers: Vec::new(),
-            super_centers_max_abs: 0.0,
+            centers: PackedI8Centers::from_flat_f32(2, &[0.0, 0.0, 1.0, 0.0]).unwrap(),
+            super_centers: PackedI8Centers::empty(2),
             super_children: Vec::new(),
         };
         let heavy_key =
@@ -1639,5 +1691,176 @@ mod tests {
             valid_plan.bind(&multi_manifest, 10).err().unwrap().kind(),
             ErrorKind::InvalidArgument
         );
+    }
+
+    #[test]
+    fn build_plan_i8_centers_compact_wire_and_fail_closed_validation() {
+        use crate::api::Metric;
+        use crate::storage::test_support::test_manifest;
+
+        let dim = 768_usize;
+        let k = 64_usize;
+        let manifest = test_manifest(1, IndexConfig::new(dim, Metric::Cosine).unwrap(), [11; 32]);
+        let flat: Vec<f32> = (0..k * dim)
+            .map(|i| (((i * 17) % 101) as f32 - 50.0) / 50.0)
+            .collect();
+        let centers = PackedI8Centers::from_flat_f32(dim, &flat).unwrap();
+        let super_centers = PackedI8Centers::from_flat_f32(dim, &flat[..2 * dim]).unwrap();
+        let shard = ShardPlan {
+            heavy_trees: vec![HeavyTreePlan {
+                tree_key: TreeKey::encode(&[], &[]).unwrap(),
+                shard_start: 0,
+                shard_count: k as u32,
+                centers,
+                super_centers,
+                super_children: vec![(0..32_u32).collect(), (32..64_u32).collect()],
+            }],
+            total_shards: k as u32,
+            ..ShardPlan::default()
+        };
+        let plan = BuildPlan::new(
+            &manifest,
+            1_000_000,
+            BulkBuildOptions::new(),
+            64 << 20,
+            1,
+            shard,
+        )
+        .unwrap();
+        let wire_bytes = plan.to_artifact().as_bytes().len();
+        let f32_center_bytes = (k + 2) * dim * 4;
+        assert!(
+            wire_bytes * 3 < f32_center_bytes,
+            "expected ~4x smaller i8 plan: wire={wire_bytes} vs f32={f32_center_bytes}"
+        );
+
+        // Fresh decode round-trips and validates identically.
+        let decoded = BuildPlan::from_artifact(plan.to_artifact())
+            .unwrap()
+            .bind(&manifest, 1_000_000)
+            .unwrap();
+        assert_eq!(decoded.heavy_trees.len(), 1);
+        assert_eq!(decoded.heavy_trees[0].centers.len(), k);
+        assert_eq!(decoded.heavy_trees[0].super_centers.len(), 2);
+
+        // Reject unsorted, duplicate, or empty `super_children` lists as `Corruption`.
+        for bad_children in [
+            vec![vec![1, 0], vec![2]],
+            vec![vec![0, 0], vec![2]],
+            vec![vec![], vec![0]],
+        ] {
+            let bad_shard = ShardPlan {
+                heavy_trees: vec![HeavyTreePlan {
+                    tree_key: TreeKey::encode(&[], &[]).unwrap(),
+                    shard_start: 0,
+                    shard_count: 3,
+                    centers: PackedI8Centers::from_flat_f32(dim, &flat[..3 * dim]).unwrap(),
+                    super_centers: PackedI8Centers::from_flat_f32(dim, &flat[..2 * dim]).unwrap(),
+                    super_children: bad_children,
+                }],
+                total_shards: 3,
+                ..ShardPlan::default()
+            };
+            let art = StageArtifact::build([0; 32], ArtifactKey::BuildPlan, |w| {
+                w.u64(manifest.logical_index_id().get());
+                w.u64(10);
+                encode_build_options(w, BulkBuildOptions::new());
+                w.u64(1 << 20);
+                w.u32(1);
+                encode_sorted_bounds(w, &bad_shard.id_bounds)?;
+                encode_shard_plan_body(w, &bad_shard)
+            })
+            .unwrap();
+            assert_eq!(
+                BuildPlan::from_artifact(art)
+                    .unwrap()
+                    .bind(&manifest, 10)
+                    .err()
+                    .unwrap()
+                    .kind(),
+                ErrorKind::Corruption
+            );
+        }
+
+        // Reject corrupt `i8` center bytes (-128 code, norm mismatch, noncanonical scale)
+        // and mismatched `centers.len()` / `super_children.len()` fail-closed as `Corruption`.
+        let small_manifest = test_manifest(1, IndexConfig::new(4, Metric::L2).unwrap(), [12; 32]);
+        let good_center = PackedI8Centers::from_flat_f32(4, &[1.0, 2.0, -3.0, 4.0]).unwrap();
+        let mut raw_center = Vec::new();
+        good_center
+            .code_ref(0)
+            .as_code_ref()
+            .for_each_wire_chunk(|chunk| raw_center.extend_from_slice(chunk));
+        let make_raw_plan = |shard_count: u32,
+                             center_count: u32,
+                             center_bytes: &[u8],
+                             super_count: u32,
+                             super_children_count: u32| {
+            let art = StageArtifact::build([0; 32], ArtifactKey::BuildPlan, |w| {
+                w.u64(small_manifest.logical_index_id().get());
+                w.u64(10);
+                encode_build_options(w, BulkBuildOptions::new());
+                w.u64(1 << 20);
+                w.u32(1);
+                encode_sorted_bounds(w, &[])?;
+                w.u32(1); // 1 heavy tree
+                w.sized_u32_bytes(&[])?; // empty zero-Tree-Key
+                w.u32(0); // shard_start
+                w.u32(shard_count);
+                w.u32(center_count);
+                w.bytes(center_bytes);
+                w.u32(super_count);
+                for _ in 0..super_count {
+                    w.bytes(&raw_center);
+                }
+                w.u32(super_children_count);
+                for _ in 0..super_children_count {
+                    write_u32s(w, &[0])?;
+                }
+                w.bool(false); // no light pool
+                Ok(())
+            })
+            .unwrap();
+            BuildPlan::from_artifact(art).unwrap()
+        };
+
+        let mut forbidden_i8 = raw_center.clone();
+        forbidden_i8[8] = i8::MIN as u8; // 0x80 (-128)
+        let mut wrong_norm = raw_center.clone();
+        wrong_norm[4] ^= 1;
+        let mut neg_zero_scale = raw_center.clone();
+        neg_zero_scale[0..4].copy_from_slice(&(-0.0_f32).to_bits().to_le_bytes());
+        let mut neg_scale = raw_center.clone();
+        neg_scale[0..4].copy_from_slice(&(-1.0_f32).to_bits().to_le_bytes());
+        let mut nan_scale = raw_center.clone();
+        nan_scale[0..4].copy_from_slice(&f32::NAN.to_bits().to_le_bytes());
+
+        for bad_bytes in [
+            forbidden_i8,
+            wrong_norm,
+            neg_zero_scale,
+            neg_scale,
+            nan_scale,
+        ] {
+            assert_eq!(
+                make_raw_plan(1, 1, &bad_bytes, 0, 0)
+                    .bind(&small_manifest, 10)
+                    .err()
+                    .unwrap()
+                    .kind(),
+                ErrorKind::Corruption
+            );
+        }
+        // `centers.len() != shard_count` and `super_centers.len() != super_children.len()`
+        for bad_plan in [
+            make_raw_plan(2, 1, &raw_center, 0, 0),
+            make_raw_plan(1, 1, &raw_center, 1, 0),
+            make_raw_plan(1, 1, &raw_center, 0, 1),
+        ] {
+            assert_eq!(
+                bad_plan.bind(&small_manifest, 10).err().unwrap().kind(),
+                ErrorKind::Corruption
+            );
+        }
     }
 }

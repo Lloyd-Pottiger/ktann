@@ -2,10 +2,11 @@
 //!
 //! Samples record streams deterministically ([`SHARD_PLAN_SAMPLES_PER_SHARD`] rows per
 //! desired Coarse Shard, bounded only by `memory_bytes / 2`) to build quantile Record-ID
-//! buckets and up to [`MAX_TOTAL_SHARDS`] Coarse Shards (`HeavyTreePlan` via deterministic
-//! uniform seeding + fixed-order eight-chain `f32` Lloyd with donor-split revival of
-//! empty/starved clusters and optional two-level `super_index` when
-//! `k >= SUPER_INDEX_MIN_CENTERS`, plus contiguous quantile light Tree Key bounds).
+//! buckets and up to [`MAX_TOTAL_SHARDS`] Coarse Shards (`HeavyTreePlan` trained via
+//! deterministic uniform seeding + fixed-order eight-chain `f32` Lloyd with donor-split
+//! revival of empty/starved clusters, then quantized to `i8` [`PackedI8Centers`] with an
+//! optional two-level `super_index` when `k >= SUPER_INDEX_MIN_CENTERS`, plus contiguous
+//! quantile light Tree Key bounds).
 
 use std::collections::{BTreeMap, BinaryHeap};
 use std::fmt;
@@ -13,8 +14,9 @@ use std::fmt;
 use bytes::Bytes;
 use xxhash_rust::xxh3::{xxh3_64, xxh3_128_with_seed};
 
-use crate::api::{Error, ErrorKind, IndexConfig, Record, Result};
+use crate::api::{Error, ErrorKind, IndexConfig, Metric, Record, Result};
 use crate::search::numeric::{VectorKernel, add_to_centroid_sum, compare_finite};
+use crate::search::rabitq::{self, CentroidDot, CentroidFormat, CentroidQueryBuf, I8CodeRef};
 use crate::storage::keys::{MAX_TREE_KEY_BYTES, TreeKey};
 use crate::storage::values::{IndexManifest, source};
 
@@ -49,7 +51,171 @@ const UNIFORM_SEED_DOMAIN: u64 = 0x756e_6966_6f72_6d73;
 const STARVED_CLUSTER_DIVISOR: usize = 5;
 
 type TreeSampleMap = BTreeMap<Bytes, (TreeKey, Vec<(Bytes, Box<[f32]>)>)>;
-type SuperIndex = (Vec<f32>, Vec<Vec<u32>>);
+type SuperIndex = (PackedI8Centers, Vec<Vec<u32>>);
+
+/// Contiguous Structure-of-Arrays `i8` centroid codes (`CentroidFormat::I8`)
+/// owned by a [`HeavyTreePlan`] for coarse shard routing, super-index lookup,
+/// and underfull-shard remapping.
+///
+/// Invariant: `scales.len() == code_norms.len() == norm_sqs.len()`,
+/// `codes.len() == scales.len() * dim`, and every code lies in `[-127, 127]`.
+#[derive(Clone, Default)]
+pub(crate) struct PackedI8Centers {
+    dim: usize,
+    scales: Vec<f32>,
+    code_norms: Vec<u32>,
+    /// Precomputed exact `f64::from(scale)^2 * f64::from(code_norm_squared)` per center.
+    norm_sqs: Vec<f64>,
+    /// Contiguous row-major signed `i8` codes (`len() * dim`).
+    codes: Vec<i8>,
+}
+
+impl PackedI8Centers {
+    /// Creates an empty center table for `dim`.
+    #[must_use]
+    pub(crate) const fn empty(dim: usize) -> Self {
+        Self {
+            dim,
+            scales: Vec::new(),
+            code_norms: Vec::new(),
+            norm_sqs: Vec::new(),
+            codes: Vec::new(),
+        }
+    }
+
+    /// Quantizes flat row-major `f32` centroids (`count * dim`) directly into a
+    /// contiguous `PackedI8Centers` table without per-center allocations.
+    pub(crate) fn from_flat_f32(dim: usize, flat_f32: &[f32]) -> Result<Self> {
+        CentroidFormat::I8.encoded_len(dim)?;
+        if !flat_f32.len().is_multiple_of(dim) {
+            return Err(Error::invalid_argument());
+        }
+        let count = flat_f32.len() / dim;
+        let limit = |error| Error::with_source(ErrorKind::LimitExceeded, error);
+        let mut scales = Vec::new();
+        let mut code_norms = Vec::new();
+        let mut norm_sqs = Vec::new();
+        let mut codes = Vec::new();
+        scales.try_reserve_exact(count).map_err(limit)?;
+        code_norms.try_reserve_exact(count).map_err(limit)?;
+        norm_sqs.try_reserve_exact(count).map_err(limit)?;
+        codes.try_reserve_exact(flat_f32.len()).map_err(limit)?;
+        codes.resize(flat_f32.len(), 0);
+
+        for (i, row) in flat_f32.chunks_exact(dim).enumerate() {
+            let dst = &mut codes[i * dim..(i + 1) * dim];
+            let (scale, norm) = rabitq::quantize_i8_code_into(row, dst)?;
+            let s = f64::from(scale);
+            scales.push(scale);
+            code_norms.push(norm);
+            norm_sqs.push(s * s * f64::from(norm));
+        }
+
+        Ok(Self {
+            dim,
+            scales,
+            code_norms,
+            norm_sqs,
+            codes,
+        })
+    }
+
+    /// Wraps pre-validated SoA components decoded from canonical wire bytes.
+    pub(crate) fn from_validated_parts(
+        dim: usize,
+        scales: Vec<f32>,
+        code_norms: Vec<u32>,
+        codes: Vec<i8>,
+    ) -> Result<Self> {
+        let count = scales.len();
+        if code_norms.len() != count || Some(codes.len()) != count.checked_mul(dim) {
+            return Err(corrupt());
+        }
+        let mut norm_sqs = Vec::new();
+        norm_sqs
+            .try_reserve_exact(count)
+            .map_err(|error| Error::with_source(ErrorKind::LimitExceeded, error))?;
+        for (&scale, &norm) in scales.iter().zip(&code_norms) {
+            let s = f64::from(scale);
+            norm_sqs.push(s * s * f64::from(norm));
+        }
+        Ok(Self {
+            dim,
+            scales,
+            code_norms,
+            norm_sqs,
+            codes,
+        })
+    }
+
+    #[must_use]
+    pub(crate) fn len(&self) -> usize {
+        self.scales.len()
+    }
+
+    #[must_use]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.scales.is_empty()
+    }
+
+    #[must_use]
+    pub(crate) fn codes(&self) -> &[i8] {
+        &self.codes
+    }
+
+    #[must_use]
+    pub(crate) fn scales(&self) -> &[f32] {
+        &self.scales
+    }
+
+    #[must_use]
+    pub(crate) fn norm_sqs(&self) -> &[f64] {
+        &self.norm_sqs
+    }
+
+    /// Borrows the canonical `i8` code view for center `index`.
+    #[inline]
+    #[must_use]
+    pub(crate) fn code_ref(&self, index: usize) -> I8CodeRef<'_> {
+        let start = index * self.dim;
+        I8CodeRef {
+            scale: self.scales[index],
+            code_norm_squared: self.code_norms[index],
+            codes: &self.codes[start..start + self.dim],
+        }
+    }
+
+    /// Resident heap bytes held by packed `i8` codes and per-center metadata.
+    #[must_use]
+    pub(crate) fn memory_footprint_bytes(&self) -> usize {
+        let per_center =
+            std::mem::size_of::<f32>() + std::mem::size_of::<u32>() + std::mem::size_of::<f64>();
+        self.codes
+            .len()
+            .saturating_add(self.scales.len().saturating_mul(per_center))
+    }
+}
+
+/// Reusable zero-allocation scratch buffers for batched heavy-tree routing.
+pub(crate) struct RouteScratch {
+    query: CentroidQueryBuf,
+    dots: Vec<i32>,
+    super_dots: Vec<i32>,
+    candidates: Vec<u32>,
+}
+
+impl RouteScratch {
+    /// Allocates reusable scatter-routing buffers for `dim` and detects the
+    /// integer SIMD kernel once.
+    pub(crate) fn new(dim: usize) -> Result<Self> {
+        Ok(Self {
+            query: CentroidQueryBuf::new(dim)?,
+            dots: Vec::new(),
+            super_dots: Vec::new(),
+            candidates: Vec::new(),
+        })
+    }
+}
 
 /// Coarse routing centroids owned by one large Tree Key.
 #[derive(Clone)]
@@ -57,26 +223,14 @@ pub(crate) struct HeavyTreePlan {
     pub tree_key: TreeKey,
     pub shard_start: u32,
     pub shard_count: u32,
-    /// Vector dimension (length of each flat centroid row).
-    pub dim: usize,
-    /// Flat row-major coarse centroids (`shard_count * dim` floats).
-    pub centers: Vec<f32>,
-    /// Precomputed `max_abs_finite(&centers)` for fail-closed `f32` SIMD dispatch.
-    pub centers_max_abs: f32,
-    /// Optional flat first-stage coarse centroids when `shard_count >= SUPER_INDEX_MIN_CENTERS`.
-    pub super_centers: Vec<f32>,
-    /// Precomputed `max_abs_finite(&super_centers)` for fail-closed `f32` SIMD dispatch.
-    pub super_centers_max_abs: f32,
+    /// Quantized `i8` coarse routing centroids (`centers.len() == shard_count`).
+    pub centers: PackedI8Centers,
+    /// Optional first-stage quantized `i8` coarse centroids when
+    /// `shard_count >= SUPER_INDEX_MIN_CENTERS`.
+    pub super_centers: PackedI8Centers,
+    /// Strictly ascending coarse center indices owned by each super-center
+    /// (`super_children.len() == super_centers.len()`).
     pub super_children: Vec<Vec<u32>>,
-}
-
-impl HeavyTreePlan {
-    /// Returns the coarse routing centroid slice for `local` shard ordinal.
-    #[must_use]
-    pub(crate) fn center(&self, local: usize) -> &[f32] {
-        let start = local * self.dim;
-        &self.centers[start..start + self.dim]
-    }
 }
 
 /// Half-open `[lo, hi)` Tree Key byte interval owned by one light shard
@@ -514,7 +668,7 @@ impl ShardPlan {
             for (_, vec) in cand.samples.into_iter().step_by(stride).take(train_cap) {
                 flat_train.extend_from_slice(&vec);
             }
-            let centers = train_centers_hierarchical_flat(
+            let centers_f32 = train_centers_hierarchical_flat(
                 kernel,
                 &flat_train,
                 k,
@@ -522,12 +676,11 @@ impl ShardPlan {
                 plan_parallelism,
                 check,
             )?;
+            let centers = PackedI8Centers::from_flat_f32(dim, &centers_f32)?;
             let (super_centers, super_children) =
-                build_super_index(kernel, &centers, plan_parallelism, check)?;
-            let centers_max_abs = max_abs_finite(&centers);
-            let super_centers_max_abs = max_abs_finite(&super_centers);
-            let shard_count = u32::try_from(centers.len() / dim)
-                .map_err(|_| Error::new(ErrorKind::LimitExceeded))?;
+                build_super_index(kernel, &centers, &centers_f32, plan_parallelism, check)?;
+            let shard_count =
+                u32::try_from(centers.len()).map_err(|_| Error::new(ErrorKind::LimitExceeded))?;
             let shard_start = next_shard;
             next_shard = next_shard
                 .checked_add(shard_count)
@@ -536,11 +689,8 @@ impl ShardPlan {
                 tree_key: cand.tree_key,
                 shard_start,
                 shard_count,
-                dim,
                 centers,
-                centers_max_abs,
                 super_centers,
-                super_centers_max_abs,
                 super_children,
             });
         }
@@ -604,9 +754,8 @@ impl ShardPlan {
             });
             acc.saturating_add(
                 h.centers
-                    .len()
-                    .saturating_add(h.super_centers.len())
-                    .saturating_mul(std::mem::size_of::<f32>())
+                    .memory_footprint_bytes()
+                    .saturating_add(h.super_centers.memory_footprint_bytes())
                     .saturating_add(children),
             )
         });
@@ -645,80 +794,114 @@ impl ShardPlan {
     }
 
     /// Routes a flat batch of preprocessed vectors belonging to `heavy_idx` into their
-    /// global coarse shard IDs using eight-chain `f32` (with fail-closed `f64` fallback).
+    /// global coarse shard IDs using exact integer `i8` centroid dot kernels under
+    /// [`VectorKernel::clustering_metric`].
     ///
     /// For `shard_count < SUPER_INDEX_MIN_CENTERS (256)` this scores all coarse centers
-    /// directly; for `shard_count >= 256` it probes the top two nearest super-centers.
+    /// directly; for `shard_count >= 256` it probes the top two nearest super-centers,
+    /// merge-deduplicates their sorted candidate lists, and scores the candidates with
+    /// the 4-way indexed `i8` dot kernel.
     pub(crate) fn route_heavy_batch(
         &self,
         kernel: &VectorKernel,
         heavy_idx: usize,
         vecs: &[f32],
         out_shards: &mut [u32],
-    ) {
+        scratch: &mut RouteScratch,
+    ) -> Result<()> {
         let heavy = &self.heavy_trees[heavy_idx];
         let n = out_shards.len();
         if n == 0 {
-            return;
+            return Ok(());
         }
         let dim = kernel.dimension();
         debug_assert_eq!(vecs.len(), n * dim);
-        let vecs_max_abs = max_abs_finite(vecs);
+        let l2 = matches!(kernel.clustering_metric(), Metric::L2);
 
-        const CHUNK: usize = 64;
         if heavy.super_centers.is_empty() {
-            let use_f32 =
-                clustering::safe_for_f32_pair(kernel, vecs_max_abs, heavy.centers_max_abs);
-            let mut local = [0_usize; CHUNK];
-            for base in (0..n).step_by(CHUNK) {
-                let len = (n - base).min(CHUNK);
-                clustering::nearest_centers_flat(
-                    kernel,
-                    &vecs[base * dim..(base + len) * dim],
-                    &heavy.centers,
-                    use_f32,
-                    &mut local[..len],
-                );
-                for i in 0..len {
-                    out_shards[base + i] = heavy.shard_start + local[i] as u32;
+            let k = heavy.centers.len();
+            scratch.dots.resize(k, 0);
+            let codes = heavy.centers.codes();
+            let scales = heavy.centers.scales();
+            let norm_sqs = heavy.centers.norm_sqs();
+            for i in 0..n {
+                scratch.query.load(&vecs[i * dim..(i + 1) * dim])?;
+                scratch.query.dot_batch_i8(codes, &mut scratch.dots);
+                let mut best_d = f64::INFINITY;
+                let mut best_c = 0_usize;
+                for (c, &dot) in scratch.dots.iter().enumerate() {
+                    let d = scratch.query.argmin_score(l2, scales[c], norm_sqs[c], dot);
+                    if compare_finite(d, best_d).is_lt() {
+                        best_d = d;
+                        best_c = c;
+                    }
                 }
+                out_shards[i] = heavy.shard_start + best_c as u32;
             }
         } else {
-            let use_f32_super =
-                clustering::safe_for_f32_pair(kernel, vecs_max_abs, heavy.super_centers_max_abs);
-            let use_f32_centers =
-                clustering::safe_for_f32_pair(kernel, vecs_max_abs, heavy.centers_max_abs);
-            let mut top2 = [[0_usize; 2]; CHUNK];
-            for base in (0..n).step_by(CHUNK) {
-                let len = (n - base).min(CHUNK);
-                let chunk_vecs = &vecs[base * dim..(base + len) * dim];
-                clustering::top2_centers_flat(
-                    kernel,
-                    chunk_vecs,
-                    &heavy.super_centers,
-                    use_f32_super,
-                    &mut top2[..len],
-                );
-                for i in 0..len {
-                    let [sc0, sc1] = top2[i];
-                    let list0 = &heavy.super_children[sc0];
-                    let list1: &[u32] = if sc1 < heavy.super_children.len() && sc1 != sc0 {
-                        &heavy.super_children[sc1]
-                    } else {
-                        &[]
-                    };
-                    let local = clustering::nearest_center_from_two_lists(
-                        kernel,
-                        &chunk_vecs[i * dim..(i + 1) * dim],
-                        &heavy.centers,
-                        list0,
-                        list1,
-                        use_f32_centers,
-                    );
-                    out_shards[base + i] = heavy.shard_start + local;
+            let super_k = heavy.super_centers.len();
+            scratch.super_dots.resize(super_k, 0);
+            let super_codes = heavy.super_centers.codes();
+            let super_scales = heavy.super_centers.scales();
+            let super_norm_sqs = heavy.super_centers.norm_sqs();
+            let center_codes = heavy.centers.codes();
+            let center_scales = heavy.centers.scales();
+            let center_norm_sqs = heavy.centers.norm_sqs();
+            for i in 0..n {
+                scratch.query.load(&vecs[i * dim..(i + 1) * dim])?;
+                scratch
+                    .query
+                    .dot_batch_i8(super_codes, &mut scratch.super_dots);
+                let (mut b1d, mut b1i) = (f64::INFINITY, usize::MAX);
+                let (mut b2d, mut b2i) = (f64::INFINITY, usize::MAX);
+                for (sc, &dot) in scratch.super_dots.iter().enumerate() {
+                    let d =
+                        scratch
+                            .query
+                            .argmin_score(l2, super_scales[sc], super_norm_sqs[sc], dot);
+                    if compare_finite(d, b1d).is_lt() {
+                        b2d = b1d;
+                        b2i = b1i;
+                        b1d = d;
+                        b1i = sc;
+                    } else if compare_finite(d, b2d).is_lt() {
+                        b2d = d;
+                        b2i = sc;
+                    }
                 }
+                let list0 = &heavy.super_children[b1i];
+                let list1: &[u32] = if b2i < heavy.super_children.len() && b2i != b1i {
+                    &heavy.super_children[b2i]
+                } else {
+                    &[]
+                };
+                let cands: &[u32] = if list1.is_empty() {
+                    list0
+                } else {
+                    merge_sorted_dedup(list0, list1, &mut scratch.candidates);
+                    &scratch.candidates
+                };
+                scratch.dots.resize(cands.len(), 0);
+                scratch
+                    .query
+                    .dot_batch_i8_indexed(center_codes, cands, &mut scratch.dots);
+                let mut best_d = f64::INFINITY;
+                let mut best_c = 0_u32;
+                for (&c, &dot) in cands.iter().zip(&scratch.dots) {
+                    let cu = c as usize;
+                    let d =
+                        scratch
+                            .query
+                            .argmin_score(l2, center_scales[cu], center_norm_sqs[cu], dot);
+                    if compare_finite(d, best_d).is_lt() {
+                        best_d = d;
+                        best_c = c;
+                    }
+                }
+                out_shards[i] = heavy.shard_start + best_c;
             }
         }
+        Ok(())
     }
 
     #[cfg(test)]
@@ -726,7 +909,9 @@ impl ShardPlan {
     fn route_shard(&self, kernel: &VectorKernel, tree_key: &TreeKey, rot_vec: &[f32]) -> u32 {
         if let Some(idx) = self.heavy_tree_index(tree_key) {
             let mut shard = [0_u32; 1];
-            self.route_heavy_batch(kernel, idx, rot_vec, &mut shard);
+            let mut scratch = RouteScratch::new(kernel.dimension()).unwrap();
+            self.route_heavy_batch(kernel, idx, rot_vec, &mut shard, &mut scratch)
+                .unwrap();
             return shard[0];
         }
         self.route_light_shard(tree_key).unwrap()
@@ -1644,28 +1829,50 @@ fn assign_super_lloyd_slice_with<const PROBE_BUCKETS: usize, S: DistScalar>(
     Ok(())
 }
 
+/// Merges two strictly ascending candidate index slices into `out`,
+/// eliminating overlap while keeping strictly ascending order.
+fn merge_sorted_dedup(a: &[u32], b: &[u32], out: &mut Vec<u32>) {
+    out.clear();
+    out.reserve(a.len() + b.len());
+    let (mut i, mut j) = (0_usize, 0_usize);
+    while i < a.len() && j < b.len() {
+        match a[i].cmp(&b[j]) {
+            std::cmp::Ordering::Less => {
+                out.push(a[i]);
+                i += 1;
+            }
+            std::cmp::Ordering::Greater => {
+                out.push(b[j]);
+                j += 1;
+            }
+            std::cmp::Ordering::Equal => {
+                out.push(a[i]);
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    out.extend_from_slice(&a[i..]);
+    out.extend_from_slice(&b[j..]);
+}
+
 fn build_super_index(
     kernel: &VectorKernel,
-    centers: &[f32],
+    centers: &PackedI8Centers,
+    centers_f32: &[f32],
     parallelism: usize,
     check: &(dyn Fn() -> Result<()> + Sync),
 ) -> Result<SuperIndex> {
     let dim = kernel.dimension();
-    let k = centers.len() / dim;
+    let k = centers.len();
     if k < SUPER_INDEX_MIN_CENTERS {
-        return Ok((Vec::new(), Vec::new()));
+        return Ok((PackedI8Centers::empty(dim), Vec::new()));
     }
     let super_k = (k as f64).sqrt().ceil() as usize;
-    let super_centers =
-        train_centers_hierarchical_flat(kernel, centers, super_k, 8, parallelism, check)?;
-    let use_f32 = clustering::safe_for_f32_pair(
-        kernel,
-        max_abs_finite(centers),
-        max_abs_finite(&super_centers),
-    );
-    let mut super_children = dispatch_clustering_metric!(kernel, use_f32, |dist| {
-        assign_super_children_with(dim, centers, &super_centers, check, dist)?
-    });
+    let super_centers_f32 =
+        train_centers_hierarchical_flat(kernel, centers_f32, super_k, 8, parallelism, check)?;
+    let super_centers = PackedI8Centers::from_flat_f32(dim, &super_centers_f32)?;
+    let mut super_children = assign_super_children(kernel, centers, &super_centers, check)?;
     for list in &mut super_children {
         if list.is_empty() {
             list.push(0);
@@ -1674,28 +1881,45 @@ fn build_super_index(
     Ok((super_centers, super_children))
 }
 
-fn assign_super_children_with<S: DistScalar>(
-    dim: usize,
-    centers: &[f32],
-    super_centers: &[f32],
+/// Assigns each quantized coarse center to its 3 nearest quantized super-centers
+/// under [`VectorKernel::clustering_metric`], emitting strictly ascending lists.
+fn assign_super_children(
+    kernel: &VectorKernel,
+    centers: &PackedI8Centers,
+    super_centers: &PackedI8Centers,
     check: &(dyn Fn() -> Result<()> + Sync),
-    dist: impl Fn(&[f32], &[f32]) -> S,
 ) -> Result<Vec<Vec<u32>>> {
-    let k = centers.len() / dim;
-    let actual_super_k = super_centers.len() / dim;
+    let k = centers.len();
+    let actual_super_k = super_centers.len();
     let mut super_children = vec![Vec::new(); actual_super_k];
+    if k == 0 || actual_super_k == 0 {
+        return Ok(super_children);
+    }
+    let l2 = matches!(kernel.clustering_metric(), Metric::L2);
+    let dot_kernel = CentroidDot::detect();
+    let mut dots = vec![0_i32; actual_super_k];
+    let super_codes = super_centers.codes();
+    let super_scales = super_centers.scales();
+    let super_norm_sqs = super_centers.norm_sqs();
+
     for idx in 0..k {
         if idx.is_multiple_of(256) {
             check()?;
         }
-        let c = &centers[idx * dim..(idx + 1) * dim];
+        let left = centers.code_ref(idx);
+        dot_kernel.dot_i8_ref_batch(left, super_codes, &mut dots);
         // Assign each coarse center to its 3 nearest super-centers to mitigate Voronoi boundary loss.
-        let mut best = [(S::INFINITY, usize::MAX); 3];
-        for sc_idx in 0..actual_super_k {
-            let sc = &super_centers[sc_idx * dim..(sc_idx + 1) * dim];
-            let d = dist(c, sc);
-            if d.cmp_finite(best[2].0).is_lt() {
-                let pos = best.partition_point(|&(bd, _)| bd.cmp_finite(d).is_le());
+        let mut best = [(f64::INFINITY, usize::MAX); 3];
+        for (sc_idx, &dot) in dots.iter().enumerate() {
+            let d = CentroidDot::argmin_score_with_scales(
+                l2,
+                left.scale,
+                super_scales[sc_idx],
+                super_norm_sqs[sc_idx],
+                dot,
+            );
+            if compare_finite(d, best[2].0).is_lt() {
+                let pos = best.partition_point(|&(bd, _)| compare_finite(bd, d).is_le());
                 if pos < 3 {
                     best.copy_within(pos..2, pos + 1);
                     best[pos] = (d, sc_idx);
@@ -2085,25 +2309,19 @@ mod tests {
     }
 
     fn heavy_plan(
-        dim: usize,
-        centers: Vec<f32>,
-        super_centers: Vec<f32>,
+        centers: PackedI8Centers,
+        super_centers: PackedI8Centers,
         super_children: Vec<Vec<u32>>,
     ) -> ShardPlan {
-        let n = (centers.len() / dim) as u32;
-        let centers_max_abs = max_abs_finite(&centers);
-        let super_centers_max_abs = max_abs_finite(&super_centers);
+        let n = centers.len() as u32;
         ShardPlan {
             id_bounds: vec![Bytes::from_static(b"m")],
             heavy_trees: vec![HeavyTreePlan {
                 tree_key: TreeKey::encode(&[], &[]).unwrap(),
                 shard_start: 0,
                 shard_count: n,
-                dim,
                 centers,
-                centers_max_abs,
                 super_centers,
-                super_centers_max_abs,
                 super_children,
             }],
             light_pool: None,
@@ -2181,31 +2399,41 @@ mod tests {
         let manifest4 = test_manifest(4, Metric::L2, 5);
         let kernel = manifest4.vector_kernel().unwrap();
         let below_count = SUPER_INDEX_MIN_CENTERS - 1;
-        let below_centers: Vec<f32> = (0..below_count)
+        let below_f32: Vec<f32> = (0..below_count)
             .flat_map(|i| [i as f32, (i * 3 % 11) as f32, (i % 5) as f32, 1.0])
             .collect();
+        let below_centers = PackedI8Centers::from_flat_f32(4, &below_f32).unwrap();
         let (below_sc, below_ch) =
-            build_super_index(kernel, &below_centers, 2, &|| Ok(())).unwrap();
+            build_super_index(kernel, &below_centers, &below_f32, 2, &|| Ok(())).unwrap();
         assert!(below_sc.is_empty() && below_ch.is_empty());
 
         let n_super_centers = SUPER_INDEX_MIN_CENTERS + 8;
-        let centers: Vec<f32> = (0..n_super_centers)
+        let centers_f32: Vec<f32> = (0..n_super_centers)
             .flat_map(|i| [i as f32, (i * 3 % 11) as f32, (i % 5) as f32, 1.0])
             .collect();
-        let (sc, children) = build_super_index(kernel, &centers, 2, &|| Ok(())).unwrap();
-        assert!(!sc.is_empty() && sc.len() / 4 == children.len());
+        let centers = PackedI8Centers::from_flat_f32(4, &centers_f32).unwrap();
+        let (sc, children) =
+            build_super_index(kernel, &centers, &centers_f32, 2, &|| Ok(())).unwrap();
+        assert!(!sc.is_empty() && sc.len() == children.len());
+        assert!(
+            children
+                .iter()
+                .all(|list| !list.is_empty() && list.windows(2).all(|w| w[0] < w[1]))
+        );
 
         // Batched routing matches single-row routing for both direct and super-indexed plans.
         let tk = TreeKey::encode(&[], &[]).unwrap();
         let queries: Vec<f32> = (0..70_usize)
             .flat_map(|i| [(i * 5) as f32, (i % 7) as f32, (i % 3) as f32, 1.0])
             .collect();
+        let mut scratch = RouteScratch::new(4).unwrap();
         for p in [
-            heavy_plan(4, below_centers, Vec::new(), Vec::new()),
-            heavy_plan(4, centers, sc, children),
+            heavy_plan(below_centers, PackedI8Centers::empty(4), Vec::new()),
+            heavy_plan(centers, sc, children),
         ] {
             let mut batch_out = vec![0_u32; 70];
-            p.route_heavy_batch(kernel, 0, &queries, &mut batch_out);
+            p.route_heavy_batch(kernel, 0, &queries, &mut batch_out, &mut scratch)
+                .unwrap();
             for i in 0..70 {
                 assert_eq!(
                     batch_out[i],
@@ -2728,14 +2956,22 @@ mod tests {
                 .all(|(a, b)| a.to_bits() == b.to_bits())
         );
 
-        // Verify `assign_super_children_with` directly on the exact `f64` path too.
+        // Verify `assign_super_children` and `route_heavy_batch` handle `1e19` magnitudes
+        // natively in `i8` + `f64` without overflow.
+        let packed_centers = PackedI8Centers::from_flat_f32(dim, &flat_centers).unwrap();
+        let packed_super = PackedI8Centers::from_flat_f32(dim, &super_centers).unwrap();
         let children =
-            assign_super_children_with(dim, &flat_centers, &super_centers, &|| Ok(()), |a, b| {
-                kernel.placement_distance_f64(a, b)
-            })
-            .unwrap();
+            assign_super_children(&kernel, &packed_centers, &packed_super, &|| Ok(())).unwrap();
         assert_eq!(children.len(), 2);
         assert!(children.iter().all(|list| list.len() == 4));
+        let plan = heavy_plan(packed_centers, packed_super, children);
+        let mut scratch = RouteScratch::new(dim).unwrap();
+        let mut routed = vec![u32::MAX; flat_vecs.len() / dim];
+        plan.route_heavy_batch(&kernel, 0, &flat_vecs, &mut routed, &mut scratch)
+            .unwrap();
+        for (i, &shard) in routed.iter().enumerate() {
+            assert_eq!(shard, (i / 9) as u32);
+        }
     }
 
     #[test]
@@ -3048,5 +3284,82 @@ mod tests {
                 ErrorKind::Corruption
             );
         }
+    }
+
+    #[test]
+    fn route_heavy_batch_respects_clustering_metric_tie_breaks_and_super_dedup() {
+        // 1. InnerProduct must route by L2 clustering geometry (norm shells), NOT `-dot`.
+        //    Center 0 = [1, 0, 0, 0], Center 1 = [10, 0, 0, 0]. A query at [1.1, 0, 0, 0]
+        //    has a larger inner product with Center 1, but is closer in L2 to Center 0.
+        let ip_manifest = test_manifest(4, Metric::InnerProduct, 13);
+        let ip_kernel = ip_manifest.vector_kernel().unwrap();
+        let ip_centers =
+            PackedI8Centers::from_flat_f32(4, &[1.0, 0.0, 0.0, 0.0, 10.0, 0.0, 0.0, 0.0]).unwrap();
+        let ip_plan = heavy_plan(ip_centers, PackedI8Centers::empty(4), Vec::new());
+        let mut scratch = RouteScratch::new(4).unwrap();
+        let mut out = [u32::MAX; 3];
+        ip_plan
+            .route_heavy_batch(
+                ip_kernel,
+                0,
+                &[1.1, 0.0, 0.0, 0.0, 9.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                &mut out,
+                &mut scratch,
+            )
+            .unwrap();
+        assert_eq!(out, [0, 1, 0]);
+
+        // 2. Cosine routes by `-dot`, and duplicate centers tie-break to lowest shard index.
+        let cos_manifest = test_manifest(4, Metric::Cosine, 17);
+        let cos_kernel = cos_manifest.vector_kernel().unwrap();
+        let cos_centers = PackedI8Centers::from_flat_f32(
+            4,
+            &[1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+        )
+        .unwrap();
+        let cos_plan = heavy_plan(cos_centers, PackedI8Centers::empty(4), Vec::new());
+        let mut cos_out = [u32::MAX; 2];
+        cos_plan
+            .route_heavy_batch(
+                cos_kernel,
+                0,
+                &[1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+                &mut cos_out,
+                &mut scratch,
+            )
+            .unwrap();
+        assert_eq!(cos_out, [0, 2]);
+
+        // 3. Super-index routing with overlapping sorted candidate lists matches exhaustive
+        //    scoring over their union and breaks ties by lowest center index.
+        let l2_manifest = test_manifest(4, Metric::L2, 19);
+        let l2_kernel = l2_manifest.vector_kernel().unwrap();
+        let centers_f32 = vec![
+            0.0, 0.0, 0.0, 0.0, // 0
+            1.0, 0.0, 0.0, 0.0, // 1
+            1.0, 0.0, 0.0, 0.0, // 2 (duplicate of 1)
+            10.0, 0.0, 0.0, 0.0, // 3
+        ];
+        let centers = PackedI8Centers::from_flat_f32(4, &centers_f32).unwrap();
+        let super_centers =
+            PackedI8Centers::from_flat_f32(4, &[0.5, 0.0, 0.0, 0.0, 9.0, 0.0, 0.0, 0.0]).unwrap();
+        let super_children = vec![vec![0, 1, 2], vec![1, 2, 3]];
+        let super_plan = heavy_plan(centers, super_centers, super_children);
+        let mut super_out = [u32::MAX; 3];
+        super_plan
+            .route_heavy_batch(
+                l2_kernel,
+                0,
+                &[0.1, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 9.8, 0.0, 0.0, 0.0],
+                &mut super_out,
+                &mut scratch,
+            )
+            .unwrap();
+        assert_eq!(super_out, [0, 1, 3]);
+
+        // 4. `merge_sorted_dedup` produces a strictly ascending union.
+        let mut merged = Vec::new();
+        merge_sorted_dedup(&[0, 2, 5, 8], &[1, 2, 5, 9], &mut merged);
+        assert_eq!(merged, vec![0, 1, 2, 5, 8, 9]);
     }
 }

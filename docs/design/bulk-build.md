@@ -117,9 +117,17 @@ that holds the full sample.
     super-bucket so revived centers stay reachable by bucket-probing
     assignment. The final Lloyd round never revives, so every non-empty
     returned centroid is an exact `f64` mean.
-  - Scatter scores `k < 256` directly in 64-row batches; for `k >= 256`, a
-    two-level `super_index` (`ceil(sqrt(k))` super-centers with 3-nearest
-    candidate lists, probing top 2) keeps routing at $O(\sqrt{k} \cdot D)$.
+  - Trained heavy-tree coarse centers and optional `super_index` centers are
+    quantized into canonical `i8` codes (`CentroidFormat::I8`, `8 + D` bytes per
+    center, ~4x smaller than `f32`) in `BuildPlan`. Scatter scores `k < 256`
+    directly in 64-row batches with the shared `i8` centroid SIMD dot kernel
+    (`AVX-512 VNNI` / `AVX2` / `ARM64 NEON sdot` / portable) under
+    `clustering_metric` (zero-allocation per-row query quantization); for
+    `k >= 256`, a two-level `super_index` (`ceil(sqrt(k))` quantized
+    super-centers with strictly ascending 3-nearest candidate lists, probing top
+    2, merge-deduplicating their lists, and scoring via the 4-way indexed `i8`
+    dot kernel) keeps routing at $O(\sqrt{k} \cdot D)$ with exact cross-ISA
+    integer dots.
   - *Light Tree Keys* partition across shared contiguous light Coarse Shards
     via row-weighted quantile light Tree Key splitters over the sampled light
     trees (including any heavy candidates demoted by shard-budget allocation),
@@ -147,12 +155,12 @@ cut into primitives, artifacts, and units.
 3. **Shard map** (barrier): from merged per-shard row counts and per-bucket ID
    counts, deterministically classifies each heavy tree against the 3-level row
    threshold `max_internal * max(max_leaf / 2, min_leaf)`, remaps underfull
-   heavy-tree shards into their nearest sibling center (in `f64` under
-   `clustering_metric`) using floor `min_internal * max_leaf` for 3+-level heavy
-   trees (guaranteeing `>= min_internal` leaves per surviving shard so
-   shard-local level-2 nodes never underflow) and `min_leaf` otherwise, copies
-   `BulkBuildOptions` from `BuildPlan`, and fixes the two-wave Build Unit
-   schedule (§3.2).
+   heavy-tree shards into their nearest sibling center (over the plan's
+   quantized `i8` centers under `clustering_metric`) using floor
+   `min_internal * max_leaf` for 3+-level heavy trees (guaranteeing
+   `>= min_internal` leaves per surviving shard so shard-local level-2 nodes
+   never underflow) and `min_leaf` otherwise, copies `BulkBuildOptions` from
+   `BuildPlan`, and fixes the two-wave Build Unit schedule (§3.2).
 4. **Emission** (two Build Unit waves, §3.3) streams strictly key-sorted
    serving KV batches:
    - *Wave 0 — `EmitShard(d)`* (one unit per non-empty destination Coarse
@@ -645,8 +653,9 @@ metadata:
 | `EmitRecords` | One Record-ID bucket's `ShardLocations` (`<= memory_bytes / 4` in expectation) plus one transaction-budget streaming KV chunk buffer (`<= min(max_mutation_bytes, 8 MiB)`) |
 | `publish` | One O(1)-size receipt per unit (`O(units)` RAM, independent of tree count) |
 
-The Build Plan holds up to `65,536` coarse centers (up to `192 MiB` at `768`
-dimensions) and is broadcast to scatter workers, then dropped before Wave 0. At
+The Build Plan holds up to `65,536` quantized `i8` coarse centers (about
+`48.5 MiB` at `768` dimensions, plus `~1 MiB` for super-centers and candidate
+lists) and is broadcast to scatter workers, then dropped before Wave 0. At
 `10^10` `768`-dimensional records with the default `64..512`-entry leaves (about
 `3 x 10^7` leaves), every Coarse Shard builds its leaves and shard-local level-2
 nodes in one pass without spilling shard state to disk, and `EmitTreeTop` holds

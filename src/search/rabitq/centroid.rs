@@ -13,6 +13,8 @@
 
 use std::fmt;
 
+use crate::api::{Error, ErrorKind, Result};
+
 use super::LeafCenter;
 use super::codec::{self, CentroidFormat};
 use super::dot::CodeDot;
@@ -174,9 +176,8 @@ pub(crate) struct CentroidQuery {
 
 impl CentroidQuery {
     /// Quantizes a finite preprocessed vector.
-    pub(crate) fn new(vector: &[f32]) -> crate::api::Result<Self> {
-        let code = LeafCenter::quantize(vector)?;
-        let code_sum = code.i8_ref().codes.iter().map(|&c| i32::from(c)).sum();
+    pub(crate) fn new(vector: &[f32]) -> Result<Self> {
+        let (code, code_sum) = LeafCenter::quantize_with_sum(vector)?;
         let norm_sq = vector.iter().map(|&v| f64::from(v) * f64::from(v)).sum();
         Ok(Self {
             code,
@@ -264,6 +265,132 @@ impl CentroidQuery {
 impl fmt::Debug for CentroidQuery {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str("CentroidQuery([REDACTED])")
+    }
+}
+
+/// Zero-allocation handle to the runtime-detected exact `i8` centroid dot
+/// kernel for code-to-code batch scoring (`assign_super_children`,
+/// `compute_shard_remap`).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CentroidDot(CodeDot);
+
+impl CentroidDot {
+    /// Detects the fastest supported exact `i8` dot kernel once.
+    #[inline]
+    pub(crate) fn detect() -> Self {
+        Self(CodeDot::detect())
+    }
+
+    /// Computes exact integer dots of an already-quantized [`I8CodeRef`]
+    /// against `out.len()` contiguous `I8` centroid codes without allocating.
+    #[inline]
+    pub(crate) fn dot_i8_ref_batch(self, left: I8CodeRef<'_>, codes: &[i8], out: &mut [i32]) {
+        let left_sum: i32 = left.codes.iter().map(|&c| i32::from(c)).sum();
+        self.0.dot_batch(left.codes, left_sum, codes, out);
+    }
+
+    /// Converts one exact integer dot between a left code of scale `left_scale`
+    /// and a right code of `(right_scale, right_norm_sq)` into its argmin
+    /// ranking score (`||ĉ||^2 - 2 <x̂, ĉ>` when `l2`, else `-<x̂, ĉ>`).
+    #[inline(always)]
+    pub(crate) fn argmin_score_with_scales(
+        l2: bool,
+        left_scale: f32,
+        right_scale: f32,
+        right_norm_sq: f64,
+        dot: i32,
+    ) -> f64 {
+        let scaled = f64::from(left_scale) * f64::from(right_scale) * f64::from(dot);
+        if l2 {
+            right_norm_sq - 2.0 * scaled
+        } else {
+            -scaled
+        }
+    }
+}
+
+/// Reusable zero-allocation `i8` routing query buffer for batch argmin/top-k
+/// placement (Bulk Build scatter routing).
+///
+/// Reuses one owned `i8` code buffer and one detected [`CodeDot`] kernel across
+/// vectors. Ranks `L2` / `InnerProduct` placement by `||ĉ||^2 - 2 <x̂, ĉ>`
+/// (dropping the query-constant `||x||^2` term and `.max(0.0)` clamping so
+/// nearby centers cannot spuriously tie at zero) and `Cosine` by `-<x̂, ĉ>`.
+#[derive(Clone)]
+pub(crate) struct CentroidQueryBuf {
+    scale: f32,
+    code_sum: i32,
+    codes: Box<[i8]>,
+    kernel: CodeDot,
+}
+
+impl CentroidQueryBuf {
+    /// Allocates one reusable query buffer for `dimension` and detects the
+    /// fastest supported [`CodeDot`] kernel once.
+    pub(crate) fn new(dimension: usize) -> Result<Self> {
+        CentroidFormat::I8.encoded_len(dimension)?;
+        let mut codes = Vec::new();
+        codes
+            .try_reserve_exact(dimension)
+            .map_err(|error| Error::with_source(ErrorKind::LimitExceeded, error))?;
+        codes.resize(dimension, 0);
+        Ok(Self {
+            scale: 0.0,
+            code_sum: 0,
+            codes: codes.into_boxed_slice(),
+            kernel: CodeDot::detect(),
+        })
+    }
+
+    /// Replaces the detected kernel, for cross-kernel parity tests.
+    #[cfg(test)]
+    pub(super) fn with_kernel(mut self, kernel: CodeDot) -> Self {
+        self.kernel = kernel;
+        self
+    }
+
+    /// Quantizes one finite preprocessed vector into this buffer in place.
+    #[inline]
+    pub(crate) fn load(&mut self, vector: &[f32]) -> Result<()> {
+        let (header, code_sum) = codec::quantize_i8_into(vector, &mut self.codes)?;
+        self.scale = header.scale;
+        self.code_sum = code_sum;
+        Ok(())
+    }
+
+    /// Computes exact integer dots of the currently loaded vector against
+    /// `out.len()` contiguous `I8` centroid codes (`codes.len() == out.len() * dim`).
+    #[inline]
+    pub(crate) fn dot_batch_i8(&self, codes: &[i8], out: &mut [i32]) {
+        self.kernel
+            .dot_batch(&self.codes, self.code_sum, codes, out);
+    }
+
+    /// Computes exact integer dots of the currently loaded vector against
+    /// `indices.len()` indexed rows in contiguous `I8` `codes`.
+    #[inline]
+    pub(crate) fn dot_batch_i8_indexed(&self, codes: &[i8], indices: &[u32], out: &mut [i32]) {
+        self.kernel
+            .dot_batch_indexed(&self.codes, self.code_sum, codes, indices, out);
+    }
+
+    /// Converts one exact integer dot for the currently loaded query into its
+    /// argmin ranking score (`||ĉ||^2 - 2 <x̂, ĉ>` when `l2`, else `-<x̂, ĉ>`).
+    #[inline(always)]
+    pub(crate) fn argmin_score(
+        &self,
+        l2: bool,
+        right_scale: f32,
+        right_norm_sq: f64,
+        dot: i32,
+    ) -> f64 {
+        CentroidDot::argmin_score_with_scales(l2, self.scale, right_scale, right_norm_sq, dot)
+    }
+}
+
+impl fmt::Debug for CentroidQueryBuf {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("CentroidQueryBuf([REDACTED])")
     }
 }
 
@@ -596,6 +723,124 @@ mod tests {
                 CentroidCode::decode_format(&bytes, dimension, CentroidFormat::U4).unwrap(),
                 u4_code
             );
+        }
+    }
+
+    #[test]
+    fn indexed_i8_batch_and_query_buf_match_single_across_every_kernel() {
+        for dimension in [
+            1,
+            3,
+            15,
+            16,
+            17,
+            31,
+            32,
+            33,
+            63,
+            64,
+            65,
+            128,
+            768,
+            MAX_DIMENSION,
+        ] {
+            let query_vec = vector(77 + dimension as u64, dimension);
+            let reference = CentroidQuery::new(&query_vec).unwrap();
+            let q_codes = reference.code.i8_ref().codes;
+            let row_count = if dimension == MAX_DIMENSION { 6 } else { 19 };
+            let mut packed = Vec::with_capacity(row_count * dimension);
+            let mut scales = Vec::with_capacity(row_count);
+            let mut norm_sqs = Vec::with_capacity(row_count);
+            let mut expected_all = Vec::with_capacity(row_count);
+            for r in 0..row_count {
+                let code = match r {
+                    0 => LeafCenter::quantize(&vec![127.0_f32; dimension]).unwrap(),
+                    1 => LeafCenter::quantize(&vec![-127.0_f32; dimension]).unwrap(),
+                    _ => LeafCenter::quantize(&vector(300 + r as u64, dimension)).unwrap(),
+                };
+                let cr = code.i8_ref();
+                packed.extend_from_slice(cr.codes);
+                scales.push(cr.scale);
+                norm_sqs.push(cr.norm_sq());
+                let dot: i32 = q_codes
+                    .iter()
+                    .zip(cr.codes)
+                    .map(|(&a, &b)| i32::from(a) * i32::from(b))
+                    .sum();
+                expected_all.push(dot);
+            }
+
+            let index_sets: Vec<Vec<u32>> = if dimension == MAX_DIMENSION {
+                vec![vec![], vec![5], vec![5, 0, 3, 1], vec![4, 2, 4, 0, 5]]
+            } else {
+                vec![
+                    vec![],
+                    vec![0],
+                    vec![18, 3],
+                    vec![7, 1, 14],
+                    vec![18, 0, 9, 4],
+                    vec![15, 2, 15, 0, 11],
+                    (0..65_u32).map(|i| (i * 7) % row_count as u32).collect(),
+                ]
+            };
+
+            for kernel in CodeDot::supported() {
+                let mut buf = CentroidQueryBuf::new(dimension)
+                    .unwrap()
+                    .with_kernel(kernel);
+                buf.load(&query_vec).unwrap();
+                let mut full_dots = vec![i32::MIN; row_count];
+                buf.dot_batch_i8(&packed, &mut full_dots);
+                assert_eq!(full_dots, expected_all, "{kernel:?} dim={dimension}");
+
+                for idxs in &index_sets {
+                    let mut got = vec![i32::MIN; idxs.len()];
+                    buf.dot_batch_i8_indexed(&packed, idxs, &mut got);
+                    let want: Vec<i32> =
+                        idxs.iter().map(|&idx| expected_all[idx as usize]).collect();
+                    assert_eq!(got, want, "{kernel:?} dim={dimension} idxs={idxs:?}");
+                    for (&idx, &dot) in idxs.iter().zip(&got) {
+                        let r = idx as usize;
+                        assert_eq!(
+                            buf.argmin_score(false, scales[r], norm_sqs[r], dot)
+                                .to_bits(),
+                            reference
+                                .distance_from_dot(false, scales[r], 0, dot)
+                                .to_bits()
+                        );
+                        let expected_l2 = norm_sqs[r]
+                            - 2.0 * f64::from(buf.scale) * f64::from(scales[r]) * f64::from(dot);
+                        assert_eq!(
+                            buf.argmin_score(true, scales[r], norm_sqs[r], dot)
+                                .to_bits(),
+                            expected_l2.to_bits()
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn inline_i8_rounding_matches_f64_round_at_every_half_boundary() {
+        for n in 0..=127_u32 {
+            let half = f64::from(n) + 0.5;
+            for x in [
+                half.next_down().next_down(),
+                half.next_down(),
+                half,
+                half.next_up(),
+                f64::from(n),
+            ] {
+                if (0.0..=127.0 + 1e-12).contains(&x) {
+                    let want = x.round().clamp(0.0, 127.0) as u8;
+                    let got = ((x + codec::HALF_DOWN) as u8).min(127);
+                    assert_eq!(got, want, "mismatch at n={n} x={x:?} ({:#x})", x.to_bits());
+                }
+            }
+        }
+        for x in [127.0_f64.next_up(), 127.0 + 1e-12] {
+            assert_eq!(((x + codec::HALF_DOWN) as u8).min(127), 127);
         }
     }
 }

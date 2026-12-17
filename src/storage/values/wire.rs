@@ -199,7 +199,7 @@ impl<B: AsRef<[u8]>> Decoder<B> {
         Ok((start, end))
     }
 
-    pub(super) fn take(&mut self, length: usize) -> Result<&[u8]> {
+    pub(crate) fn take(&mut self, length: usize) -> Result<&[u8]> {
         let (start, end) = self.take_range(length)?;
         Ok(&self.bytes.as_ref()[start..end])
     }

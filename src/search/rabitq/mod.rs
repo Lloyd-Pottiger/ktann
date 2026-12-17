@@ -32,7 +32,9 @@ use bytes::Bytes;
 use crate::api::{Error, ErrorKind, MAX_DIMENSION, Result};
 
 pub(crate) use blocks::{BLOCK, SignBlocks, SignBlocksBuilder};
-pub(crate) use centroid::{CentroidQuery, CodeData, CodeRef, I8CodeRef};
+pub(crate) use centroid::{
+    CentroidDot, CentroidQuery, CentroidQueryBuf, CodeData, CodeRef, I8CodeRef,
+};
 pub(crate) use codec::CentroidFormat;
 #[cfg(test)]
 pub(crate) use codec::FOUR_BIT_CENTROID_MIN_DIMENSION;
@@ -132,6 +134,20 @@ impl LeafCenter {
             code_norm_squared: header.code_norm_squared,
             codes,
         })
+    }
+
+    /// Quantizes `vector` and returns both the center and its exact `sum(code_i)`
+    /// in a single pass.
+    pub(super) fn quantize_with_sum(vector: &[f32]) -> Result<(Self, i32)> {
+        let (header, codes, code_sum) = codec::quantize_i8_with_sum(vector)?;
+        Ok((
+            Self {
+                scale: header.scale,
+                code_norm_squared: header.code_norm_squared,
+                codes,
+            },
+            code_sum,
+        ))
     }
 
     /// The all-zero center at the origin, for fixtures.
@@ -349,6 +365,13 @@ pub(crate) fn centroid_encoded_len(dimension: usize, format: CentroidFormat) -> 
 /// its factors.
 pub(crate) fn validate(encoded: &[u8], dimension: usize) -> Result<SignFactors> {
     sign::validate(encoded, dimension)
+}
+
+/// Quantizes a finite vector directly into `codes_out` (`codes_out.len() == vector.len()`)
+/// without allocating, returning `(scale, code_norm_squared)`.
+pub(crate) fn quantize_i8_code_into(vector: &[f32], codes_out: &mut [i8]) -> Result<(f32, u32)> {
+    let (header, _) = codec::quantize_i8_into(vector, codes_out)?;
+    Ok((header.scale, header.code_norm_squared))
 }
 
 /// Validates a persistent `I8` [`CentroidCode`] payload and appends its signed

@@ -11,10 +11,11 @@ use bytes::Bytes;
 use xxhash_rust::xxh3::xxh3_128_with_seed;
 
 use crate::api::{
-    BulkBuildOptions, DataType, Error, ErrorKind, MAX_RECORD_ID_BYTES, PartitionKey, Record,
-    Result, TreeId,
+    BulkBuildOptions, DataType, Error, ErrorKind, MAX_RECORD_ID_BYTES, Metric, PartitionKey,
+    Record, Result, TreeId,
 };
 use crate::search::numeric::{TrainedCentroid, VectorKernel, compare_finite};
+use crate::search::rabitq::CentroidDot;
 use crate::storage::backend::HardLimits;
 use crate::storage::bulk_emit::{
     EncodedPartitionBatch, LeafTarget, TreeBatchEmitter, encode_internal_partition,
@@ -27,7 +28,7 @@ use crate::storage::values::{IndexManifest, MAX_VALUE_BYTES, source};
 use super::clustering::{self, DistScalar, dispatch_clustering_metric, max_abs_finite};
 use super::lock_mutex;
 use super::plan::{
-    ClusteringProfile, LightShardBounds, SAMPLE_SEED, ShardPlan, train_centers_flat,
+    ClusteringProfile, LightShardBounds, RouteScratch, SAMPLE_SEED, ShardPlan, train_centers_flat,
     train_centers_flat_with_profile,
 };
 use super::spill::corrupt;
@@ -213,6 +214,7 @@ pub(crate) fn ingest_records(
     let mut sub_vecs: Vec<f32> = Vec::new();
     let mut sub_pos: Vec<usize> = Vec::new();
     let mut sub_shards: Vec<u32> = Vec::new();
+    let mut route_scratch = RouteScratch::new(dim)?;
 
     let flush_batch = |batch_meta: &mut Vec<(CompactMeta, Option<usize>)>,
                        batch_vecs: &mut Vec<f32>,
@@ -220,6 +222,7 @@ pub(crate) fn ingest_records(
                        sub_vecs: &mut Vec<f32>,
                        sub_pos: &mut Vec<usize>,
                        sub_shards: &mut Vec<u32>,
+                       route_scratch: &mut RouteScratch,
                        rows_by_shard: &mut [ShardRows]|
      -> Result<()> {
         let n = batch_meta.len();
@@ -229,7 +232,13 @@ pub(crate) fn ingest_records(
         let first_heavy = batch_meta[0].1;
         if batch_meta.iter().all(|m| m.1 == first_heavy) {
             if let Some(h_idx) = first_heavy {
-                plan.route_heavy_batch(kernel, h_idx, batch_vecs, &mut batch_shards[..n]);
+                plan.route_heavy_batch(
+                    kernel,
+                    h_idx,
+                    batch_vecs,
+                    &mut batch_shards[..n],
+                    route_scratch,
+                )?;
             } else {
                 for (i, (meta, _)) in batch_meta.iter().enumerate() {
                     batch_shards[i] = plan.route_light_shard(&meta.tree_key)?;
@@ -260,7 +269,7 @@ pub(crate) fn ingest_records(
                     }
                 }
                 sub_shards.resize(sub_pos.len(), 0);
-                plan.route_heavy_batch(kernel, h_idx, sub_vecs, sub_shards);
+                plan.route_heavy_batch(kernel, h_idx, sub_vecs, sub_shards, route_scratch)?;
                 for (&pos, &s) in sub_pos.iter().zip(sub_shards.iter()) {
                     batch_shards[pos] = s;
                 }
@@ -325,6 +334,7 @@ pub(crate) fn ingest_records(
                 &mut sub_vecs,
                 &mut sub_pos,
                 &mut sub_shards,
+                &mut route_scratch,
                 &mut rows_by_shard,
             )?;
         }
@@ -339,6 +349,7 @@ pub(crate) fn ingest_records(
         &mut sub_vecs,
         &mut sub_pos,
         &mut sub_shards,
+        &mut route_scratch,
         &mut rows_by_shard,
     )?;
     Ok(ScatterIngest {
@@ -386,6 +397,9 @@ pub(crate) fn compute_shard_remap(
     three_level_threshold: u64,
 ) -> Vec<u32> {
     let mut remap: Vec<u32> = (0..plan.total_shards).collect();
+    let l2 = matches!(kernel.clustering_metric(), Metric::L2);
+    let dot_kernel = CentroidDot::detect();
+    let mut dots = Vec::new();
     for heavy in &plan.heavy_trees {
         let start = heavy.shard_start as usize;
         let end = start + heavy.shard_count as usize;
@@ -406,15 +420,31 @@ pub(crate) fn compute_shard_remap(
         } else {
             min_leaf
         };
+        let codes = heavy.centers.codes();
+        let scales = heavy.centers.scales();
+        let norm_sqs = heavy.centers.norm_sqs();
         while let Some(under) = active.iter().position(|&c| c > 0 && c < floor) {
-            let origin = heavy.center(under);
-            let best_target = (0..active.len())
-                .filter(|&other| other != under && active[other] > 0)
-                .min_by(|&a, &b| {
-                    let da = kernel.placement_distance_f64(heavy.center(a), origin);
-                    let db = kernel.placement_distance_f64(heavy.center(b), origin);
-                    compare_finite(da, db).then_with(|| a.cmp(&b))
-                });
+            dots.resize(heavy.centers.len(), 0);
+            let origin = heavy.centers.code_ref(under);
+            dot_kernel.dot_i8_ref_batch(origin, codes, &mut dots);
+            let mut best_target = None;
+            let mut best_d = f64::INFINITY;
+            for (other, &count) in active.iter().enumerate() {
+                if other == under || count == 0 {
+                    continue;
+                }
+                let d = CentroidDot::argmin_score_with_scales(
+                    l2,
+                    origin.scale,
+                    scales[other],
+                    norm_sqs[other],
+                    dots[other],
+                );
+                if best_target.is_none() || compare_finite(d, best_d).is_lt() {
+                    best_d = d;
+                    best_target = Some(other);
+                }
+            }
             let Some(target) = best_target else {
                 break;
             };
