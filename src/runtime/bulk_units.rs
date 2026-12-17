@@ -1368,7 +1368,7 @@ mod tests {
     fn emit_shard_rejects_misrouted_tree_keys_before_emitting_any_kv() {
         use crate::api::{BulkBuildOptions, DataType, FieldId, FieldSchema, Value};
         use crate::bulk::ShardPlan;
-        use crate::bulk::plan::{HeavyTreePlan, LightPool};
+        use crate::bulk::plan::{HeavyTreePlan, LightPool, PackedI8Centers};
         use crate::bulk::sharded::CompactMeta;
         use crate::bulk::stage::{BuildPlan, ShardMapData};
 
@@ -1391,11 +1391,8 @@ mod tests {
                 tree_key: heavy_tk.clone(),
                 shard_start: 0,
                 shard_count: 2,
-                dim: 2,
-                centers: vec![0.0, 0.0, 10.0, 0.0],
-                centers_max_abs: 10.0,
-                super_centers: Vec::new(),
-                super_centers_max_abs: 0.0,
+                centers: PackedI8Centers::from_flat_f32(2, &[0.0, 0.0, 10.0, 0.0]).unwrap(),
+                super_centers: PackedI8Centers::empty(2),
                 super_children: Vec::new(),
             }],
             light_pool: Some(LightPool::new(2, vec![split_tk.to_bytes()]).unwrap()),

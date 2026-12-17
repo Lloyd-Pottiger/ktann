@@ -31,8 +31,11 @@ index does not account for.
    (`plan_from_sample`, `scatter_records`, `merge_summaries`, `shard_map`)
    exchange opaque Stage Artifacts that carry a format version, plan binding,
    and checksum and are rejected on mismatch; their layouts are not a public
-   contract. External engines (Spark, Ray, Kubernetes jobs) schedule and shuffle
-   them and repartition/sort source records natively by `ShardMap::id_bucket`.
+   contract. `BuildPlan` stores coarse centers and optional super-centers as
+   canonical `i8` centroid codes (~4x smaller than `f32`) and routes scatter
+   batches with the shared exact-integer SIMD centroid dot kernel. External
+   engines (Spark, Ray, Kubernetes jobs) schedule and shuffle Stage Artifacts
+   and repartition/sort source records natively by `ShardMap::id_bucket`.
    KTANN keeps no scheduler, lease protocol, or shared-filesystem workspace.
 3. **Fix work with a deterministic Shard Map and bit-partitioned keys.**
    Record-ID buckets, Coarse Shards, `BulkBuildOptions`, contiguous quantile

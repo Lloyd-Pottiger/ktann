@@ -92,6 +92,12 @@ pub(super) struct CodeHeader {
 const HEADER_BYTES: usize = 8;
 const MAX_I8_MAGNITUDE: u8 = 127;
 const FORBIDDEN_I8_BYTE: u8 = i8::MIN as u8;
+/// Largest `f64` strictly below `0.5` (`0.5 - 2^-54`).
+///
+/// For every finite `x >= 0.0` in `[0.0, 127.0 + 1e-12]`,
+/// `((x + HALF_DOWN) as u8).min(127)` is bit-identical to
+/// `x.round().clamp(0.0, 127.0) as u8` without calling `libm::round`.
+pub(super) const HALF_DOWN: f64 = f64::from_bits(0x3fdf_ffff_ffff_ffff);
 
 /// Squared odd-level values `(2 * u - 15)^2` indexed by `u ∈ 0..=15`.
 const U4_ODD_SQUARED: [u32; 16] = [
@@ -116,11 +122,9 @@ const _: () = assert!(2_u64 * 15 * 127 * MAX_DIMENSION as u64 <= i32::MAX as u64
 const _: () =
     assert!(FOUR_BIT_CENTROID_MIN_DIMENSION > FOUR_BIT_CENTROID_MIN_DIMENSION.div_ceil(2));
 
-/// Quantizes a finite vector into canonical contiguous `i8` codes with
-/// least-squares scale and exact integer squared norm.
-pub(super) fn quantize_i8(vector: &[f32]) -> Result<(CodeHeader, Box<[i8]>)> {
-    CentroidFormat::I8.encoded_len(vector.len())?;
-
+/// Validates every component of `vector` is finite and returns its maximum
+/// absolute magnitude.
+fn validate_finite_max_abs(vector: &[f32]) -> Result<f32> {
     let mut max_abs = 0.0_f32;
     for &component in vector {
         if !component.is_finite() {
@@ -128,39 +132,47 @@ pub(super) fn quantize_i8(vector: &[f32]) -> Result<(CodeHeader, Box<[i8]>)> {
         }
         max_abs = max_abs.max(component.abs());
     }
-    let mut codes = Vec::new();
-    codes
-        .try_reserve_exact(vector.len())
-        .map_err(|error| Error::with_source(ErrorKind::LimitExceeded, error))?;
+    Ok(max_abs)
+}
+
+/// Core `i8` quantization into pre-allocated `codes_out` after dimension and
+/// finiteness have already been validated.
+fn quantize_i8_validated(
+    vector: &[f32],
+    max_abs: f32,
+    codes_out: &mut [i8],
+) -> Result<(CodeHeader, i32)> {
+    debug_assert_eq!(vector.len(), codes_out.len());
     let zero = CodeHeader {
         scale: 0.0,
         code_norm_squared: 0,
     };
     if max_abs == 0.0 {
-        codes.resize(vector.len(), 0);
-        return Ok((zero, codes.into_boxed_slice()));
+        codes_out.fill(0);
+        return Ok((zero, 0));
     }
 
     let step = f64::from(max_abs) / f64::from(MAX_I8_MAGNITUDE);
     let mut code_norm_squared = 0_u32;
     let mut numerator = 0.0_f64;
-    for &component in vector {
-        let magnitude = (f64::from(component.abs()) / step)
-            .round()
-            .clamp(0.0, f64::from(MAX_I8_MAGNITUDE)) as u8;
+    let mut code_sum = 0_i32;
+    for (&component, slot) in vector.iter().zip(codes_out.iter_mut()) {
+        let magnitude =
+            ((f64::from(component.abs()) / step + HALF_DOWN) as u8).min(MAX_I8_MAGNITUDE);
         let code = if component.is_sign_negative() {
             -(magnitude as i8)
         } else {
             magnitude as i8
         };
-        codes.push(code);
+        *slot = code;
+        code_sum += i32::from(code);
         numerator += f64::from(component) * f64::from(code);
         let mag = u32::from(magnitude);
         code_norm_squared += mag * mag;
     }
 
     if code_norm_squared == 0 {
-        return Ok((zero, codes.into_boxed_slice()));
+        return Ok((zero, 0));
     }
 
     let exact_scale = (numerator / f64::from(code_norm_squared)).max(0.0);
@@ -174,8 +186,42 @@ pub(super) fn quantize_i8(vector: &[f32]) -> Result<(CodeHeader, Box<[i8]>)> {
             scale,
             code_norm_squared,
         },
-        codes.into_boxed_slice(),
+        code_sum,
     ))
+}
+
+/// Quantizes a finite vector directly into caller-owned `codes_out`
+/// (`codes_out.len() == vector.len()`) without allocating, returning its
+/// canonical header and exact `sum(code_i)`.
+pub(super) fn quantize_i8_into(vector: &[f32], codes_out: &mut [i8]) -> Result<(CodeHeader, i32)> {
+    CentroidFormat::I8.encoded_len(vector.len())?;
+    if codes_out.len() != vector.len() {
+        return Err(Error::invalid_argument());
+    }
+    let max_abs = validate_finite_max_abs(vector)?;
+    quantize_i8_validated(vector, max_abs, codes_out)
+}
+
+/// Quantizes a finite vector into canonical contiguous `i8` codes with
+/// least-squares scale, exact integer squared norm, and exact `sum(code_i)`,
+/// validating finiteness before allocating.
+pub(super) fn quantize_i8_with_sum(vector: &[f32]) -> Result<(CodeHeader, Box<[i8]>, i32)> {
+    CentroidFormat::I8.encoded_len(vector.len())?;
+    let max_abs = validate_finite_max_abs(vector)?;
+    let mut codes = Vec::new();
+    codes
+        .try_reserve_exact(vector.len())
+        .map_err(|error| Error::with_source(ErrorKind::LimitExceeded, error))?;
+    codes.resize(vector.len(), 0);
+    let (header, code_sum) = quantize_i8_validated(vector, max_abs, &mut codes)?;
+    Ok((header, codes.into_boxed_slice(), code_sum))
+}
+
+/// Quantizes a finite vector into canonical contiguous `i8` codes with
+/// least-squares scale and exact integer squared norm.
+pub(super) fn quantize_i8(vector: &[f32]) -> Result<(CodeHeader, Box<[i8]>)> {
+    let (header, codes, _) = quantize_i8_with_sum(vector)?;
+    Ok((header, codes))
 }
 
 /// Validates a persistent contiguous `i8` payload and appends its signed `i8`

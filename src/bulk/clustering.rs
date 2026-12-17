@@ -256,121 +256,6 @@ fn nearest_centers_flat_with<S: DistScalar>(
     }
 }
 
-/// Finds the top two nearest center indices for each row in flat `vecs` (`n * dim`)
-/// under [`VectorKernel::clustering_metric`], breaking ties by lowest center index.
-/// Unused second slots hold `usize::MAX`.
-pub(super) fn top2_centers_flat(
-    kernel: &VectorKernel,
-    vecs: &[f32],
-    centers: &[f32],
-    use_f32: bool,
-    out_top2: &mut [[usize; 2]],
-) {
-    let dim = kernel.dimension();
-    let n = out_top2.len();
-    let k = centers.len() / dim;
-    debug_assert_eq!(vecs.len(), n * dim);
-    debug_assert_eq!(centers.len(), k * dim);
-    if n == 0 {
-        return;
-    }
-    if k == 0 {
-        out_top2.fill([usize::MAX, usize::MAX]);
-        return;
-    }
-    if k == 1 {
-        out_top2.fill([0, usize::MAX]);
-        return;
-    }
-    dispatch_clustering_metric!(kernel, use_f32, |dist| {
-        top2_centers_flat_with(dim, vecs, centers, out_top2, dist)
-    });
-}
-
-fn top2_centers_flat_with<S: DistScalar>(
-    dim: usize,
-    vecs: &[f32],
-    centers: &[f32],
-    out_top2: &mut [[usize; 2]],
-    dist: impl Fn(&[f32], &[f32]) -> S,
-) {
-    const ROW_TILE: usize = 32;
-    const COL_TILE: usize = 32;
-    let n = out_top2.len();
-    let k = centers.len() / dim;
-
-    for r_start in (0..n).step_by(ROW_TILE) {
-        let r_end = (r_start + ROW_TILE).min(n);
-        let strip = r_end - r_start;
-        let mut b1d = [S::INFINITY; ROW_TILE];
-        let mut b1i = [usize::MAX; ROW_TILE];
-        let mut b2d = [S::INFINITY; ROW_TILE];
-        let mut b2i = [usize::MAX; ROW_TILE];
-
-        for c_start in (0..k).step_by(COL_TILE) {
-            let c_end = (c_start + COL_TILE).min(k);
-            let col_centers = &centers[c_start * dim..c_end * dim];
-            for local_r in 0..strip {
-                let row = &vecs[(r_start + local_r) * dim..(r_start + local_r + 1) * dim];
-                let (mut d1, mut i1) = (b1d[local_r], b1i[local_r]);
-                let (mut d2, mut i2) = (b2d[local_r], b2i[local_r]);
-                for (offset, center) in col_centers.chunks_exact(dim).enumerate() {
-                    let d = dist(row, center);
-                    push_top2(d, c_start + offset, &mut d1, &mut i1, &mut d2, &mut i2);
-                }
-                b1d[local_r] = d1;
-                b1i[local_r] = i1;
-                b2d[local_r] = d2;
-                b2i[local_r] = i2;
-            }
-        }
-        for local_r in 0..strip {
-            out_top2[r_start + local_r] = [b1i[local_r], b2i[local_r]];
-        }
-    }
-}
-
-/// Finds the nearest center index among the union of two candidate index lists
-/// under [`VectorKernel::clustering_metric`], breaking exact distance ties by
-/// lowest center index.
-pub(super) fn nearest_center_from_two_lists(
-    kernel: &VectorKernel,
-    vec: &[f32],
-    centers: &[f32],
-    list0: &[u32],
-    list1: &[u32],
-    use_f32: bool,
-) -> u32 {
-    let dim = kernel.dimension();
-    dispatch_clustering_metric!(kernel, use_f32, |dist| {
-        nearest_center_from_two_lists_with(dim, vec, centers, list0, list1, dist)
-    })
-}
-
-fn nearest_center_from_two_lists_with<S: DistScalar>(
-    dim: usize,
-    vec: &[f32],
-    centers: &[f32],
-    list0: &[u32],
-    list1: &[u32],
-    dist: impl Fn(&[f32], &[f32]) -> S,
-) -> u32 {
-    let mut best_d = S::INFINITY;
-    let mut best_idx = u32::MAX;
-    for list in [list0, list1] {
-        for &i0 in list {
-            let c0 = &centers[i0 as usize * dim..(i0 as usize + 1) * dim];
-            let d = dist(vec, c0);
-            let ord = d.cmp_finite(best_d);
-            if ord.is_lt() || (ord.is_eq() && i0 < best_idx) {
-                best_d = d;
-                best_idx = i0;
-            }
-        }
-    }
-    if best_idx == u32::MAX { 0 } else { best_idx }
-}
-
 /// Computes clustering/placement distances from every row in flat `vecs` (`n * dim`)
 /// to one `center` under [`VectorKernel::clustering_metric`].
 pub(super) fn distances_to_center_flat(
@@ -396,26 +281,6 @@ fn distances_to_center_flat_with<S: DistScalar>(
 ) {
     for (row, dst) in vecs.chunks_exact(dim).zip(out_dists.iter_mut()) {
         *dst = dist(row, center).to_f64();
-    }
-}
-
-#[inline(always)]
-fn push_top2<S: DistScalar>(
-    d: S,
-    c: usize,
-    b1d: &mut S,
-    b1i: &mut usize,
-    b2d: &mut S,
-    b2i: &mut usize,
-) {
-    if d.cmp_finite(*b1d).is_lt() {
-        *b2d = *b1d;
-        *b2i = *b1i;
-        *b1d = d;
-        *b1i = c;
-    } else if d.cmp_finite(*b2d).is_lt() {
-        *b2d = d;
-        *b2i = c;
     }
 }
 
@@ -515,9 +380,7 @@ mod tests {
 
             for use_f32 in [true, false] {
                 let mut labels = vec![usize::MAX; n];
-                let mut top2 = vec![[usize::MAX; 2]; n];
                 nearest_centers_flat(&kernel, &vecs, &centers, use_f32, &mut labels);
-                top2_centers_flat(&kernel, &vecs, &centers, use_f32, &mut top2);
 
                 for r in 0..n {
                     let row = &vecs[r * dim..(r + 1) * dim];
@@ -534,41 +397,10 @@ mod tests {
                         .collect();
                     scored.sort_by(|x, y| compare_finite(x.0, y.0).then_with(|| x.1.cmp(&y.1)));
                     assert_eq!(labels[r], scored[0].1);
-                    assert_eq!(top2[r], [scored[0].1, scored[1].1]);
                     assert_eq!(
                         nearest_center_flat(&kernel, row, &centers, use_f32),
                         scored[0].1
                     );
-                }
-
-                let list0 = [3_u32, 7, 15, 29];
-                let list1 = [0_u32, 7, 12];
-                let row = &vecs[3 * dim..4 * dim];
-                let got =
-                    nearest_center_from_two_lists(&kernel, row, &centers, &list0, &list1, use_f32);
-                let expected = list0
-                    .iter()
-                    .chain(&list1)
-                    .copied()
-                    .min_by(|&a, &b| {
-                        let ca = &centers[a as usize * dim..(a as usize + 1) * dim];
-                        let cb = &centers[b as usize * dim..(b as usize + 1) * dim];
-                        let da = if use_f32 {
-                            f64::from(placement_distance_f32(&kernel, row, ca))
-                        } else {
-                            kernel.placement_distance_f64(ca, row)
-                        };
-                        let db = if use_f32 {
-                            f64::from(placement_distance_f32(&kernel, row, cb))
-                        } else {
-                            kernel.placement_distance_f64(cb, row)
-                        };
-                        compare_finite(da, db).then_with(|| a.cmp(&b))
-                    })
-                    .unwrap();
-                assert_eq!(got, expected);
-                if matches!(metric, Metric::L2 | Metric::InnerProduct) {
-                    assert_eq!(got, 0);
                 }
             }
         }
