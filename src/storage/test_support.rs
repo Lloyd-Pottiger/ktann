@@ -324,6 +324,8 @@ impl ReadOps for RecordingWriteTxn {
 }
 
 impl WriteTxn for RecordingWriteTxn {
+    type BulkRun = super::backend::NoBulkRun;
+
     fn protect(&mut self, keys: &[Bytes]) -> Result<()> {
         self.protected.extend(keys.iter().cloned());
         Ok(())
@@ -367,6 +369,10 @@ impl WriteTxn for RecordingWriteTxn {
         Ok(())
     }
 
+    async fn ingest_bulk_run(&mut self, run: &Self::BulkRun) -> Result<()> {
+        match *run {}
+    }
+
     async fn clear_range(&mut self, range: &KeyRange) -> Result<()> {
         self.cleared.push(range.clone());
         self.read
@@ -391,6 +397,10 @@ impl Backend for FailingBackend {
 
     type WriteTxn<'backend> = FailingTxn;
 
+    type BulkRun = super::backend::NoBulkRun;
+
+    type BulkRunWriter<'backend> = super::backend::NoBulkRun;
+
     fn hard_limits(&self) -> HardLimits {
         HardLimits {
             max_key_bytes: usize::MAX,
@@ -408,6 +418,10 @@ impl Backend for FailingBackend {
 
     async fn sync_commits(&self) -> crate::api::Result<()> {
         Ok(())
+    }
+
+    fn begin_bulk_run(&self) -> Result<Option<Self::BulkRunWriter<'_>>> {
+        Ok(None)
     }
 
     async fn shutdown(&self) {}
@@ -451,6 +465,8 @@ impl ReadOps for FailingTxn {
 impl ReadTxn for FailingTxn {}
 
 impl WriteTxn for FailingTxn {
+    type BulkRun = super::backend::NoBulkRun;
+
     fn protect(&mut self, _keys: &[Bytes]) -> Result<()> {
         Err(Error::new(ErrorKind::Backend))
     }
@@ -469,6 +485,10 @@ impl WriteTxn for FailingTxn {
 
     async fn batch_mutate(&mut self, _mutations: Vec<Mutation>) -> Result<()> {
         Err(Error::new(ErrorKind::Backend))
+    }
+
+    async fn ingest_bulk_run(&mut self, run: &Self::BulkRun) -> Result<()> {
+        match *run {}
     }
 
     async fn clear_range(&mut self, _range: &KeyRange) -> Result<()> {

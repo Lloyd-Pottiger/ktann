@@ -106,6 +106,8 @@ impl ReadTxn for ScanCountingReadTxn {}
 impl Backend for ScanCountingBackend {
     type ReadTxn<'a> = ScanCountingReadTxn;
     type WriteTxn<'a> = MemoryWriteTxn<'a>;
+    type BulkRun = <MemoryBackend as Backend>::BulkRun;
+    type BulkRunWriter<'a> = <MemoryBackend as Backend>::BulkRunWriter<'a>;
 
     fn hard_limits(&self) -> HardLimits {
         self.inner.hard_limits()
@@ -117,6 +119,10 @@ impl Backend for ScanCountingBackend {
 
     async fn sync_commits(&self) -> ktann::api::Result<()> {
         self.inner.sync_commits().await
+    }
+
+    fn begin_bulk_run(&self) -> Result<Option<Self::BulkRunWriter<'_>>> {
+        self.inner.begin_bulk_run()
     }
 
     async fn begin_read(&self) -> Result<ScanCountingReadTxn> {

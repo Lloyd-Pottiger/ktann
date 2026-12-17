@@ -11,14 +11,20 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use ktann::api::{ErrorKind, IndexConfig, LogicalIndexId, Metric};
+use ktann::api::{
+    BulkBuildOptions, BulkWorkerOptions, ErrorKind, IndexConfig, LogicalIndexId, Metric, Record,
+    RuntimeConfig, VerifyOptions,
+};
+use ktann::runtime::Runtime;
 use ktann::storage::WriteLogicalTxn;
-use ktann::storage::backend::{Backend, Mutation, ReadOps, ScanLimits, WriteTxn, fold_adds};
+use ktann::storage::backend::{
+    Backend, BulkRun, BulkRunWriter, Mutation, ReadOps, ScanLimits, WriteTxn, fold_adds,
+};
 use ktann::storage::keys::{self, KeyRange};
 use ktann::storage::values::{IndexLifecycle, IndexManifest};
 use ktann_rocksdb::{BackendNamespace, RocksDbBackend, RocksDbConfig};
 use rocksdb::statistics::Ticker;
-use rocksdb::{DB, MemtableFactory, Options, SliceTransform};
+use rocksdb::{MemtableFactory, Options, SliceTransform};
 
 #[path = "../../tests/support/backend_contract.rs"]
 mod shared_backend_contract;
@@ -74,15 +80,13 @@ async fn rocksdb_adapter_preserves_the_backend_contract() {
         BackendNamespace::new("ktann-issue-34-contract-isolated").expect("namespace");
 
     {
-        let database = Arc::new(open_database(&database_path));
+        let database = open_database(&database_path);
         let config = RocksDbConfig::default()
             .with_blocking_resource_limit(64)
             .expect("blocking limit");
         let primary =
-            RocksDbBackend::with_config(Arc::clone(&database), primary_namespace.clone(), config)
-                .expect("backend");
-        let isolated = RocksDbBackend::new(Arc::clone(&database), isolated_namespace.clone())
-            .expect("backend");
+            RocksDbBackend::with_config(database.clone(), primary_namespace.clone(), config);
+        let isolated = RocksDbBackend::new(database.clone(), isolated_namespace.clone());
 
         // Adapter-declared facts are asserted here; the shared suite checks the
         // rest of the common contract.
@@ -226,8 +230,7 @@ async fn rocksdb_adapter_preserves_the_backend_contract() {
     }
 
     // Adapter-specific: committed data and range clears survive a real reopen at the same path.
-    let reopened =
-        RocksDbBackend::new(open_database(&database_path), primary_namespace).expect("backend");
+    let reopened = RocksDbBackend::new(open_database(&database_path), primary_namespace);
     let mut durable = reopened.begin_read().await.expect("begin durable read");
     assert_eq!(
         durable.get(key(b"shared")).await.expect("durable get"),
@@ -257,8 +260,7 @@ async fn rocksdb_adapter_preserves_the_backend_contract() {
     drop(durable);
     reopened.shutdown().await;
 
-    let isolated =
-        RocksDbBackend::new(open_database(&database_path), isolated_namespace).expect("backend");
+    let isolated = RocksDbBackend::new(open_database(&database_path), isolated_namespace);
     let mut isolated_durable = isolated
         .begin_read()
         .await
@@ -278,7 +280,7 @@ async fn rocksdb_adapter_preserves_the_backend_contract() {
 async fn concurrent_protected_create_conflicts_instead_of_overwriting() {
     let directory = tempfile::tempdir().expect("temporary database directory");
     let namespace = BackendNamespace::new("ktann-issue-34-insert-conflict").expect("namespace");
-    let backend = RocksDbBackend::new(open_database(directory.path()), namespace).expect("backend");
+    let backend = RocksDbBackend::new(open_database(directory.path()), namespace);
 
     let mut first = backend.begin_write().await.expect("begin first");
     let mut second = backend.begin_write().await.expect("begin second");
@@ -324,7 +326,7 @@ async fn concurrent_protected_create_conflicts_instead_of_overwriting() {
 async fn open_snapshot_paginates_consistently_across_concurrent_commits() {
     let directory = tempfile::tempdir().expect("temporary database directory");
     let namespace = BackendNamespace::new("ktann-issue-34-snapshot-pages").expect("namespace");
-    let backend = RocksDbBackend::new(open_database(directory.path()), namespace).expect("backend");
+    let backend = RocksDbBackend::new(open_database(directory.path()), namespace);
 
     {
         let mut seed = backend.begin_write().await.expect("begin seed");
@@ -402,8 +404,7 @@ async fn write_snapshots_do_not_pin_blocking_slots_across_awaits() {
     let config = RocksDbConfig::default()
         .with_blocking_resource_limit(1)
         .expect("blocking limit");
-    let backend = RocksDbBackend::with_config(open_database(directory.path()), namespace, config)
-        .expect("backend");
+    let backend = RocksDbBackend::with_config(open_database(directory.path()), namespace, config);
 
     {
         let mut seed = backend.begin_write().await.expect("begin seed");
@@ -450,8 +451,7 @@ async fn read_snapshots_do_not_pin_blocking_slots_across_awaits() {
     let config = RocksDbConfig::default()
         .with_blocking_resource_limit(1)
         .expect("blocking limit");
-    let backend = RocksDbBackend::with_config(open_database(directory.path()), namespace, config)
-        .expect("backend");
+    let backend = RocksDbBackend::with_config(open_database(directory.path()), namespace, config);
 
     {
         let mut seed = backend.begin_write().await.expect("begin seed");
@@ -501,7 +501,7 @@ async fn read_snapshots_do_not_pin_blocking_slots_across_awaits() {
 async fn current_thread_runtime_supports_reads_and_writes_without_panicking() {
     let directory = tempfile::tempdir().expect("temporary database directory");
     let namespace = BackendNamespace::new("ktann-current-thread").expect("namespace");
-    let backend = RocksDbBackend::new(open_database(directory.path()), namespace).expect("backend");
+    let backend = RocksDbBackend::new(open_database(directory.path()), namespace);
 
     let mut write = backend.begin_write().await.expect("begin write");
     write.put(key(b"ct/a"), key(b"1")).await.expect("put a");
@@ -545,25 +545,11 @@ async fn current_thread_runtime_supports_reads_and_writes_without_panicking() {
     backend.shutdown().await;
 }
 
-/// Snapshot batch reads and range deletes require the default column family
-/// handle, which `DB::open` leaves unpopulated; construction must reject such
-/// a database rather than serve reads through a slower path.
-#[test]
-fn construction_rejects_a_database_without_the_default_column_family_handle() {
-    let directory = tempfile::tempdir().expect("temporary database directory");
-    let mut options = Options::default();
-    options.create_if_missing(true);
-    let database = DB::open(&options, directory.path()).expect("open RocksDB");
-    let namespace = BackendNamespace::new("ktann-default-cf").expect("namespace");
-    let error = RocksDbBackend::new(database, namespace).expect_err("missing default handle");
-    assert_eq!(error.kind(), ErrorKind::InvalidArgument);
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn batch_get_preserves_unsorted_order_duplicates_missing_and_chunks() {
     let directory = tempfile::tempdir().expect("temporary database directory");
     let namespace = BackendNamespace::new("ktann-sorted-batch-get").expect("namespace");
-    let backend = RocksDbBackend::new(open_database(directory.path()), namespace).expect("backend");
+    let backend = RocksDbBackend::new(open_database(directory.path()), namespace);
 
     const COUNT: usize = 1_100;
     {
@@ -667,7 +653,7 @@ async fn scan_uses_total_order_with_a_hash_memtable() {
         branching_factor: 4,
     });
     let database = open_database_with(directory.path(), &options);
-    let backend = RocksDbBackend::new(database, namespace).expect("backend");
+    let backend = RocksDbBackend::new(database, namespace);
 
     let mut seed = backend.begin_write().await.expect("begin seed");
     seed.put(key(b"a/item"), key(b"a")).await.expect("put a");
@@ -733,8 +719,8 @@ async fn batch_get_uses_total_order_with_prefix_extractor_and_hash_memtable() {
     table.set_bloom_filter(10.0, false);
     table.set_whole_key_filtering(false);
     options.set_block_based_table_factory(&table);
-    let database = Arc::new(open_database_with(directory.path(), &options));
-    let backend = RocksDbBackend::new(Arc::clone(&database), namespace).expect("backend");
+    let database = open_database_with(directory.path(), &options);
+    let backend = RocksDbBackend::new(database.clone(), namespace);
 
     // Seed 10 keys across distinct 1-byte prefixes so `batch_get` exercises the
     // sorted `DBRawIterator` resident probe (`>= 8` keys) across prefix buckets.
@@ -810,7 +796,7 @@ async fn batch_get_uses_total_order_with_prefix_extractor_and_hash_memtable() {
 async fn batch_scan_matches_single_scan_oracle_across_edge_cases() {
     let directory = tempfile::tempdir().expect("temporary database directory");
     let namespace = BackendNamespace::new("ktann-batch-scan-oracle").expect("namespace");
-    let backend = RocksDbBackend::new(open_database(directory.path()), namespace).expect("backend");
+    let backend = RocksDbBackend::new(open_database(directory.path()), namespace);
 
     {
         let mut seed = backend.begin_write().await.expect("begin seed");
@@ -1163,7 +1149,7 @@ async fn batch_scan_matches_single_scan_oracle_across_edge_cases() {
 async fn batch_get_for_update_rejects_oversized_key_without_registering_earlier_locks() {
     let directory = tempfile::tempdir().expect("temporary database directory");
     let namespace = BackendNamespace::new("ktann-bgfu-prevalidate").expect("namespace");
-    let backend = RocksDbBackend::new(open_database(directory.path()), namespace).expect("backend");
+    let backend = RocksDbBackend::new(open_database(directory.path()), namespace);
 
     {
         let mut seed = backend.begin_write().await.expect("begin seed");
@@ -1220,10 +1206,11 @@ async fn concurrent_group_commits_preserve_protected_put_and_blind_add_order() {
     let config = RocksDbConfig::default()
         .with_blocking_resource_limit(16)
         .expect("blocking limit");
-    let backend = Arc::new(
-        RocksDbBackend::with_config(open_database(directory.path()), namespace, config)
-            .expect("backend"),
-    );
+    let backend = Arc::new(RocksDbBackend::with_config(
+        open_database(directory.path()),
+        namespace,
+        config,
+    ));
 
     let counter_key = key(b"counter");
     {
@@ -1328,7 +1315,7 @@ async fn concurrent_group_commits_preserve_protected_put_and_blind_add_order() {
 async fn sorted_bulk_runs_do_not_abort_writers_of_other_indexes() {
     let directory = tempfile::tempdir().expect("temporary database directory");
     let namespace = BackendNamespace::new("ktann-sorted-bulk-runs").expect("namespace");
-    let backend = RocksDbBackend::new(open_database(directory.path()), namespace).expect("backend");
+    let backend = RocksDbBackend::new(open_database(directory.path()), namespace);
     let building = LogicalIndexId::new(1).expect("index id");
     let active = LogicalIndexId::new(2).expect("index id");
     let manifest = IndexManifest::new(
@@ -1401,8 +1388,7 @@ async fn only_sorted_run_commits_defer_their_wal_sync() {
     let backend = RocksDbBackend::new(
         open_database_with(directory.path(), &options),
         BackendNamespace::new("ktann-deferred-wal-sync").expect("namespace"),
-    )
-    .expect("backend");
+    );
     let synced = || options.get_ticker_count(Ticker::WalFileSynced);
 
     let before = synced();
@@ -1457,4 +1443,480 @@ async fn only_sorted_run_commits_defer_their_wal_sync() {
         assert!(now > last, "a run plus a {point} inside its range syncs");
         last = now;
     }
+}
+
+/// Staged SST bulk runs bypass the WAL and memtable, land directly in the
+/// bottommost LSM level (`level == 6`), respect concurrent snapshots, enforce
+/// protected-key fencing with intact retryability on `RetryableAbort`, and
+/// record range conflict evidence without aborting unrelated writers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bulk_run_sst_ingest_bypasses_wal_lands_in_bottommost_level_and_preserves_fencing() {
+    let directory = tempfile::tempdir().expect("temporary database directory");
+    let mut options = Options::default();
+    options.create_if_missing(true);
+    options.enable_statistics();
+    let database = open_database_with(directory.path(), &options);
+    let backend = RocksDbBackend::new(
+        database.clone(),
+        BackendNamespace::new("ktann-sst-ingest").expect("namespace"),
+    );
+
+    // Seed an unrelated fence and another index key in the memtable; neither
+    // overlaps the SST range, so ingestion must not flush the memtable.
+    {
+        let mut seed = backend.begin_write().await.expect("begin seed");
+        seed.put(key(b"fence"), key(b"v1"))
+            .await
+            .expect("put fence");
+        seed.put(key(b"other/1"), key(b"keep"))
+            .await
+            .expect("put other");
+        seed.commit().await.expect("commit seed");
+    }
+
+    // Build an SST run outside any transaction.
+    let mut writer = backend
+        .begin_bulk_run()
+        .expect("begin bulk run")
+        .expect("RocksDB supports bulk runs");
+    for i in 0..64_u32 {
+        let k = format!("bulk/{i:04}");
+        let v = format!("val-{i:04}");
+        assert!(
+            writer
+                .push(k.as_bytes(), v.as_bytes())
+                .expect("push kv")
+                .is_none()
+        );
+    }
+    let run = writer
+        .finish()
+        .expect("finish bulk run")
+        .expect("non-empty run");
+    assert_eq!(run.len(), 64);
+
+    // A snapshot taken before ingestion must not see the ingested keys.
+    let mut before_snap = backend.begin_read().await.expect("begin read before");
+
+    // A writer protecting `fence` must abort with `RetryableAbort` when a
+    // concurrent commit updates `fence`, leaving `run` intact for retry.
+    let mut fenced = backend.begin_write().await.expect("begin fenced");
+    assert_eq!(
+        fenced
+            .get_for_update(key(b"fence"))
+            .await
+            .expect("read fence"),
+        Some(key(b"v1"))
+    );
+    fenced.ingest_bulk_run(&run).await.expect("stage sst");
+
+    let mut bumper = backend.begin_write().await.expect("begin bumper");
+    bumper
+        .put(key(b"fence"), key(b"v2"))
+        .await
+        .expect("bump fence");
+    bumper.commit().await.expect("commit bumper");
+
+    assert_eq!(
+        fenced.commit().await.unwrap_err().kind(),
+        ErrorKind::RetryableAbort
+    );
+    assert_eq!(
+        before_snap.get(key(b"bulk/0000")).await.expect("get"),
+        None,
+        "aborted ingest must leave no keys visible"
+    );
+
+    // Open an unrelated writer and a writer overlapping the SST range before retrying.
+    let mut unrelated = backend.begin_write().await.expect("begin unrelated");
+    unrelated
+        .get_for_update(key(b"other/1"))
+        .await
+        .expect("protect other");
+    unrelated
+        .put(key(b"other/1"), key(b"updated"))
+        .await
+        .expect("stage other");
+
+    let mut overlapping = backend.begin_write().await.expect("begin overlapping");
+    overlapping
+        .get_for_update(key(b"bulk/0032"))
+        .await
+        .expect("protect inside sst");
+    overlapping
+        .put(key(b"other/2"), key(b"x"))
+        .await
+        .expect("stage overlapping");
+
+    // Retry the exact same staged `run` on a fresh snapshot; it must succeed
+    // without WAL writes or memtable flushes and land at the bottommost level.
+    let wal_before = options.get_ticker_count(Ticker::WalFileBytes);
+    let flush_before = options.get_ticker_count(Ticker::FlushWriteBytes);
+    let mut retry = backend.begin_write().await.expect("begin retry");
+    assert_eq!(
+        retry
+            .get_for_update(key(b"fence"))
+            .await
+            .expect("read fence"),
+        Some(key(b"v2"))
+    );
+    retry.ingest_bulk_run(&run).await.expect("stage retry sst");
+    retry.commit().await.expect("commit retry sst");
+
+    assert_eq!(
+        options.get_ticker_count(Ticker::WalFileBytes),
+        wal_before,
+        "SST ingestion must write zero WAL bytes"
+    );
+    assert_eq!(
+        options.get_ticker_count(Ticker::FlushWriteBytes),
+        flush_before,
+        "disjoint SST ingestion must not flush the memtable"
+    );
+    let live = database.live_files().expect("live files");
+    assert!(
+        live.iter().any(|file| file.level == 6),
+        "disjoint SST should ingest straight into L6, got levels: {:?}",
+        live.iter().map(|f| f.level).collect::<Vec<_>>()
+    );
+
+    // Pre-ingest snapshot still sees nothing; fresh snapshot sees all 64 keys.
+    assert_eq!(
+        before_snap.get(key(b"bulk/0000")).await.expect("pre snap"),
+        None
+    );
+    drop(before_snap);
+    let mut after_snap = backend.begin_read().await.expect("post snap");
+    for i in 0..64_u32 {
+        assert_eq!(
+            after_snap
+                .get(Bytes::from(format!("bulk/{i:04}")))
+                .await
+                .expect("get ingested"),
+            Some(Bytes::from(format!("val-{i:04}")))
+        );
+    }
+    drop(after_snap);
+
+    // Range conflict evidence aborts the overlapping writer while letting the
+    // unrelated writer commit.
+    unrelated
+        .commit()
+        .await
+        .expect("unrelated writer must commit");
+    assert_eq!(
+        overlapping.commit().await.unwrap_err().kind(),
+        ErrorKind::RetryableAbort
+    );
+
+    // Re-ingesting an already-consumed run fails closed with `InvalidArgument`.
+    let mut dup = backend.begin_write().await.expect("begin dup");
+    assert_eq!(
+        dup.ingest_bulk_run(&run).await.unwrap_err().kind(),
+        ErrorKind::InvalidArgument
+    );
+    drop(dup);
+
+    // Even when zero external snapshots exist in RocksDB (`db_snapshots_` is
+    // empty), ingesting a disjoint SST must still advance `latest_sequence_number`
+    // via a short-lived snapshot guard (without flushing the memtable or writing
+    // WAL bytes) so concurrent readers opening snapshots during `LogAndApply`
+    // cannot observe torn visibility.
+    let mut writer2 = backend
+        .begin_bulk_run()
+        .expect("begin bulk run 2")
+        .expect("rocksdb supports bulk runs");
+    assert!(
+        writer2
+            .push(b"bulk2/0000", b"val-0")
+            .expect("push 2")
+            .is_none()
+    );
+    let run2 = writer2.finish().expect("finish 2").expect("final run 2");
+    let seq_before = database.latest_sequence_number();
+    let wal_before2 = options.get_ticker_count(Ticker::WalFileBytes);
+    let flush_before2 = options.get_ticker_count(Ticker::FlushWriteBytes);
+    let mut ingest2 = backend.begin_write().await.expect("begin ingest 2");
+    ingest2.ingest_bulk_run(&run2).await.expect("stage sst 2");
+    ingest2.commit().await.expect("commit sst 2");
+    assert!(
+        database.latest_sequence_number() > seq_before,
+        "disjoint SST ingest must still allocate a global seqno when db_snapshots_ is empty"
+    );
+    assert_eq!(options.get_ticker_count(Ticker::WalFileBytes), wal_before2);
+    assert_eq!(
+        options.get_ticker_count(Ticker::FlushWriteBytes),
+        flush_before2
+    );
+
+    backend.shutdown().await;
+}
+
+/// Retrying a unit clears its slice with `clear_range` (`DeleteRange`) and then
+/// ingests a fresh SST over the same key range; RocksDB flushes the tombstone
+/// and assigns a higher global sequence number so the new SST cleanly shadows
+/// both the deleted old keys and the range tombstone across flush/compaction
+/// and reopen. Mixing bulk ingest with point writes, reads, or another backend
+/// fails closed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bulk_run_sst_ingest_shadows_retry_clear_and_rejects_invalid_mixing() {
+    let directory = tempfile::tempdir().expect("temporary database directory");
+    let database = open_database(directory.path());
+    let backend = RocksDbBackend::new(
+        database.clone(),
+        BackendNamespace::new("ktann-sst-retry").expect("namespace"),
+    );
+    let other_backend = RocksDbBackend::new(
+        database.clone(),
+        BackendNamespace::new("ktann-sst-other").expect("namespace"),
+    );
+
+    let build_run = |b: &RocksDbBackend, prefix: &str, value: &str| {
+        let mut w = b.begin_bulk_run().expect("begin").expect("writer");
+        for i in 0..16_u32 {
+            let k = format!("{prefix}/{i:04}");
+            w.push(k.as_bytes(), value.as_bytes()).expect("push");
+        }
+        w.finish().expect("finish").expect("run")
+    };
+
+    // Attempt 1 ingests old values.
+    let run1 = build_run(&backend, "slice", "old");
+    let mut t1 = backend.begin_write().await.expect("t1");
+    t1.ingest_bulk_run(&run1).await.expect("stage run1");
+    // Cannot read or mix mutations after staging a bulk run.
+    assert_eq!(
+        t1.get(key(b"slice/0000")).await.unwrap_err().kind(),
+        ErrorKind::InvalidArgument
+    );
+    assert_eq!(
+        t1.put(key(b"x"), key(b"y")).await.unwrap_err().kind(),
+        ErrorKind::InvalidArgument
+    );
+    assert_eq!(
+        t1.clear_range(&range(b"a", b"b")).await.unwrap_err().kind(),
+        ErrorKind::InvalidArgument
+    );
+    t1.commit().await.expect("commit run1");
+
+    // Cross-backend run and mixing after point writes fail closed.
+    let foreign_run = build_run(&other_backend, "slice", "foreign");
+    let mut mixed = backend.begin_write().await.expect("mixed");
+    assert_eq!(
+        mixed
+            .ingest_bulk_run(&foreign_run)
+            .await
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidArgument
+    );
+    mixed.put(key(b"z"), key(b"1")).await.expect("put");
+    let run2 = build_run(&backend, "slice", "new");
+    assert_eq!(
+        mixed.ingest_bulk_run(&run2).await.unwrap_err().kind(),
+        ErrorKind::InvalidArgument
+    );
+    mixed.rollback().await;
+    drop(foreign_run);
+
+    // Retry attempt clears `[slice/, slice0)` with `DeleteRange` in the memtable
+    // and ingests `run2` over the same range.
+    let mut clear = backend.begin_write().await.expect("clear");
+    clear
+        .clear_range(&range(b"slice/", b"slice0"))
+        .await
+        .expect("clear_range");
+    clear.commit().await.expect("commit clear");
+
+    let mut t2 = backend.begin_write().await.expect("t2");
+    t2.ingest_bulk_run(&run2).await.expect("stage run2");
+    t2.commit().await.expect("commit run2");
+
+    // Force flush + compaction and reopen to verify `run2` permanently shadows
+    // both `run1` and the `DeleteRange` tombstone.
+    database.flush().expect("flush");
+    database.compact_range(None::<&[u8]>, None::<&[u8]>);
+    backend.shutdown().await;
+    other_backend.shutdown().await;
+    drop(database);
+
+    let reopened = RocksDbBackend::new(
+        open_database(directory.path()),
+        BackendNamespace::new("ktann-sst-retry").expect("namespace"),
+    );
+    let mut read = reopened.begin_read().await.expect("read reopened");
+    for i in 0..16_u32 {
+        assert_eq!(
+            read.get(Bytes::from(format!("slice/{i:04}")))
+                .await
+                .expect("get"),
+            Some(key(b"new"))
+        );
+    }
+    drop(read);
+    reopened.shutdown().await;
+}
+
+/// Opening a database with [`ktann_rocksdb::open_database`] sweeps orphaned
+/// staging SST files left behind by a crashed process.
+#[test]
+fn open_database_sweeps_orphaned_sst_staging_files() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    {
+        let _db = open_database(directory.path());
+    }
+    let staging = directory.path().join(".ktann-sst-staging");
+    std::fs::create_dir_all(&staging).expect("create staging dir");
+    let orphan = staging.join("sst-999-1.sst");
+    std::fs::write(&orphan, b"partial-sst-bytes").expect("write orphan");
+    assert!(orphan.exists());
+
+    let _reopened = open_database(directory.path());
+    assert!(
+        !staging.exists(),
+        "open_database must sweep orphaned SST staging directory after acquiring DB lock"
+    );
+}
+
+/// End-to-end Bulk Build on RocksDB promotes overflowing serving families into
+/// L6 SSTs, leaves zero staging files behind, passes `Index::verify` before and
+/// after reopen, and supports subsequent foreground mutations cleanly.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rocksdb_bulk_build_ingests_ssts_and_verifies_across_reopen() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let db_path = directory.path().join("database");
+    let namespace = BackendNamespace::new("ktann-e2e-sst-bulk").expect("namespace");
+    let count = 600_u64;
+    let dim = 16_usize;
+    let records: Arc<Vec<Record>> = Arc::new(
+        (0..count)
+            .map(|id| {
+                let vector = (0..dim)
+                    .map(|axis| (((id * 29 + axis as u64 * 13) % 97) as f32) / 10.0)
+                    .collect::<Vec<_>>();
+                Record::new(
+                    Bytes::copy_from_slice(&id.to_be_bytes()),
+                    vector,
+                    Vec::new(),
+                )
+                .expect("record")
+            })
+            .collect(),
+    );
+
+    {
+        let mut options = Options::default();
+        options.create_if_missing(true);
+        let mut table = rocksdb::BlockBasedOptions::default();
+        table.set_bloom_filter(10.0, false);
+        options.set_block_based_table_factory(&table);
+        let db = open_database_with(&db_path, &options);
+        let backend = RocksDbBackend::new(db.clone(), namespace.clone());
+        let runtime = Runtime::new(
+            backend,
+            RuntimeConfig::default()
+                .with_maintenance(0, 1)
+                .expect("maintenance"),
+        )
+        .expect("runtime");
+
+        let config = IndexConfig::new(dim, Metric::L2)
+            .and_then(|c| c.with_leaf_partition_entries(4, 16))
+            .expect("config");
+        let job = runtime
+            .start_bulk_build("sst-index", config)
+            .await
+            .expect("start bulk build");
+        let worker = BulkWorkerOptions::new()
+            .with_txn_limits(64, 16 * 1024)
+            .expect("worker");
+        let source = Arc::clone(&records);
+        let index = job
+            .complete(
+                move || {
+                    let s = Arc::clone(&source);
+                    (0..s.len()).map(move |i| Ok(s[i].clone()))
+                },
+                BulkBuildOptions::new(),
+                worker,
+            )
+            .await
+            .expect("complete bulk build");
+
+        let live = db.live_files().expect("live files");
+        assert!(
+            live.iter().any(|f| f.level == 6),
+            "Bulk Build on RocksDB must ingest SSTs into L6"
+        );
+        let staging = db_path.join(".ktann-sst-staging");
+        if staging.exists() {
+            assert_eq!(
+                std::fs::read_dir(&staging).expect("read staging").count(),
+                0,
+                "no staging SST files may remain after completion"
+            );
+        }
+
+        let report = index
+            .verify(VerifyOptions::default())
+            .await
+            .expect("verify before reopen");
+        assert!(
+            report.complete && report.issues.is_empty(),
+            "{:?}",
+            report.issues
+        );
+        assert_eq!(report.objects.vector_records, count);
+
+        // Foreground mutation after SST bulk build must cleanly shadow L6 keys.
+        let extra = Record::new(Bytes::from_static(b"fg-extra"), vec![1.0; dim], Vec::new())
+            .expect("extra record");
+        index.insert(extra).await.expect("insert after bulk build");
+        index
+            .delete(Bytes::copy_from_slice(&0_u64.to_be_bytes()))
+            .await
+            .expect("delete ingested record");
+
+        runtime.shutdown().await.expect("shutdown");
+    }
+
+    // Reopen and verify all records and foreground updates persisted.
+    let db = open_database(&db_path);
+    let backend = RocksDbBackend::new(db, namespace);
+    let runtime = Runtime::new(
+        backend,
+        RuntimeConfig::default()
+            .with_maintenance(0, 1)
+            .expect("maintenance"),
+    )
+    .expect("runtime");
+    let index = runtime.open_index("sst-index").await.expect("open index");
+    let report = index
+        .verify(VerifyOptions::default())
+        .await
+        .expect("verify after reopen");
+    assert!(
+        report.complete && report.issues.is_empty(),
+        "{:?}",
+        report.issues
+    );
+    assert_eq!(report.objects.vector_records, count);
+    assert!(
+        index
+            .get(Bytes::from_static(b"fg-extra"), Default::default())
+            .await
+            .expect("get extra")
+            .is_some()
+    );
+    assert!(
+        index
+            .get(
+                Bytes::copy_from_slice(&0_u64.to_be_bytes()),
+                Default::default()
+            )
+            .await
+            .expect("get deleted")
+            .is_none()
+    );
+    runtime.shutdown().await.expect("shutdown");
 }

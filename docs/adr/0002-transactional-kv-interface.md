@@ -33,12 +33,16 @@ and WAL-synced commits (sorted-run-only Bulk Build commits are synced later by
 `Backend::sync_commits`) rather than `OptimisticTransactionDB` or private worker
 threads: write transactions stage changes in an in-memory read-your-writes
 overlay, validate protected keys and protected key ranges (including cleared
-ranges) against the adapter's bounded in-process conflict history, and publish
-validated batches
+ranges and ingested bulk-run bounds) against the adapter's bounded in-process
+conflict history, and publish validated batches
 through an async leader-follower group commit via
-`DB::write_opt(WriteBatch, write_options)`. Because that single leader is the
-only writer of its namespace, it folds commutative adds into plain puts instead
-of storing merge operands, which would add read amplification on hot counters.
+`DB::write_opt(WriteBatch, write_options)`. Large Bulk Build runs may bypass
+the WAL and memtable by staging external SST files out of band via
+`Backend::begin_bulk_run` and publishing each file as a solo, conflict-validated
+`WriteTxn::ingest_bulk_run` commit (`DB::ingest_external_file_cf_opts`). Because
+that single publication leader is the only writer of its namespace, it folds
+commutative adds into plain puts instead of storing merge operands, which would
+add read amplification on hot counters.
 Synchronous FFI calls that may block on storage acquire a short-lived blocking
 permit only around each native call (`block_in_place` on multi-thread Tokio
 runtimes, inline on `current_thread`) without pinning a permit or OS thread

@@ -20,8 +20,9 @@ use imbl::OrdMap;
 use ktann::api::{Error, ErrorKind, Result};
 use ktann::storage::TransactionSize;
 use ktann::storage::backend::{
-    AdmissionBudget, Backend, CommitStart, ConflictHistory, HardLimits, Mutation, ReadOps, ReadTxn,
-    ScanLimits, ScanPage, ScanPageBuilder, WriteTxn, add_le, coalesce_range, fold_adds,
+    AdmissionBudget, Backend, CommitStart, ConflictHistory, HardLimits, Mutation, NoBulkRun,
+    ReadOps, ReadTxn, ScanLimits, ScanPage, ScanPageBuilder, WriteTxn, add_le, coalesce_range,
+    fold_adds,
 };
 use ktann::storage::keys::KeyRange;
 
@@ -90,6 +91,10 @@ impl Backend for MemoryBackend {
 
     type WriteTxn<'a> = MemoryWriteTxn<'a>;
 
+    type BulkRun = NoBulkRun;
+
+    type BulkRunWriter<'a> = NoBulkRun;
+
     fn hard_limits(&self) -> HardLimits {
         #[cfg(feature = "test-support")]
         {
@@ -115,6 +120,10 @@ impl Backend for MemoryBackend {
     /// Every commit is visible (the only durability Memory offers) when acknowledged.
     async fn sync_commits(&self) -> Result<()> {
         Ok(())
+    }
+
+    fn begin_bulk_run(&self) -> Result<Option<Self::BulkRunWriter<'_>>> {
+        Ok(None)
     }
 
     async fn begin_read(&self) -> Result<MemoryReadTxn> {
@@ -450,6 +459,8 @@ impl MemoryWriteTxn<'_> {
 }
 
 impl WriteTxn for MemoryWriteTxn<'_> {
+    type BulkRun = NoBulkRun;
+
     fn protect(&mut self, keys: &[Bytes]) -> Result<()> {
         #[cfg(feature = "test-support")]
         {
@@ -521,6 +532,10 @@ impl WriteTxn for MemoryWriteTxn<'_> {
             }
         }
         Ok(())
+    }
+
+    async fn ingest_bulk_run(&mut self, run: &NoBulkRun) -> Result<()> {
+        match *run {}
     }
 
     async fn clear_range(&mut self, range: &KeyRange) -> Result<()> {

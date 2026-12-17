@@ -1428,6 +1428,10 @@ mod tests {
 
         type WriteTxn<'backend> = FailingTxn;
 
+        type BulkRun = crate::storage::backend::NoBulkRun;
+
+        type BulkRunWriter<'backend> = crate::storage::backend::NoBulkRun;
+
         fn hard_limits(&self) -> HardLimits {
             HardLimits {
                 max_key_bytes: usize::MAX,
@@ -1445,6 +1449,10 @@ mod tests {
 
         async fn sync_commits(&self) -> crate::api::Result<()> {
             Ok(())
+        }
+
+        fn begin_bulk_run(&self) -> crate::api::Result<Option<Self::BulkRunWriter<'_>>> {
+            Ok(None)
         }
 
         async fn shutdown(&self) {

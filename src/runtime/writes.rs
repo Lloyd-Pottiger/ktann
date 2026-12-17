@@ -585,6 +585,8 @@ pub(super) mod test_backend {
     }
 
     impl WriteTxn for MiniWriteTxn {
+        type BulkRun = crate::storage::backend::NoBulkRun;
+
         fn protect(&mut self, _keys: &[Bytes]) -> Result<()> {
             Ok(())
         }
@@ -608,6 +610,10 @@ pub(super) mod test_backend {
             self.staged
                 .extend(mutations.into_iter().map(StagedOp::from));
             Ok(())
+        }
+
+        async fn ingest_bulk_run(&mut self, run: &Self::BulkRun) -> Result<()> {
+            match *run {}
         }
 
         async fn clear_range(&mut self, range: &KeyRange) -> Result<()> {
@@ -641,6 +647,8 @@ pub(super) mod test_backend {
     impl Backend for MiniBackend {
         type ReadTxn<'backend> = MiniReadTxn;
         type WriteTxn<'backend> = MiniWriteTxn;
+        type BulkRun = crate::storage::backend::NoBulkRun;
+        type BulkRunWriter<'backend> = crate::storage::backend::NoBulkRun;
 
         fn hard_limits(&self) -> HardLimits {
             HardLimits {
@@ -659,6 +667,10 @@ pub(super) mod test_backend {
 
         async fn sync_commits(&self) -> crate::api::Result<()> {
             Ok(())
+        }
+
+        fn begin_bulk_run(&self) -> crate::api::Result<Option<Self::BulkRunWriter<'_>>> {
+            Ok(None)
         }
 
         async fn shutdown(&self) {}

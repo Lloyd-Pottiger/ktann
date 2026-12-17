@@ -232,11 +232,28 @@ where
     }
 }
 
-/// Executes a non-context write transaction step with bounded retries.
+/// Executes a non-context write transaction step with bounded retries, retrying
+/// unknown commit outcomes (for idempotent writes under a fixed attempt).
 pub(crate) async fn retry_raw_write<T, F, Fut>(
     control: &OperationOptions,
     op: Operation,
     retry: RetryPolicy,
+    step: F,
+) -> Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = CommitStep<T>>,
+{
+    retry_raw_write_with(control, op, retry, UnknownCommit::Retry, step).await
+}
+
+/// Executes a non-context write transaction step with bounded retries and explicit
+/// [`UnknownCommit`] handling.
+pub(crate) async fn retry_raw_write_with<T, F, Fut>(
+    control: &OperationOptions,
+    op: Operation,
+    retry: RetryPolicy,
+    unknown: UnknownCommit,
     mut step: F,
 ) -> Result<T>
 where
@@ -247,10 +264,7 @@ where
     loop {
         super::check_control(control)?;
         let outcome = step().await;
-        if let Some(done) = outcome
-            .resolve(op, retry, &mut attempts, UnknownCommit::Retry)
-            .await?
-        {
+        if let Some(done) = outcome.resolve(op, retry, &mut attempts, unknown).await? {
             return Ok(done);
         }
     }

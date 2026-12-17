@@ -14,8 +14,6 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use bytes::Bytes;
-
 use crate::api::{
     BulkWorkerOptions, Error, ErrorKind, OperationOptions, PartitionKey, Record, Result, TreeId,
 };
@@ -32,8 +30,8 @@ use crate::bulk::stage::{
 };
 use crate::observe::labels::Operation;
 use crate::search::numeric::{TrainedCentroid, VectorKernel};
-use crate::storage::backend::{AdmissionBudget, Backend, HardLimits, WriteTxn};
-use crate::storage::bulk_emit::{RecordBatchEmitter, TreeBatchEmitter};
+use crate::storage::backend::{AdmissionBudget, Backend, BulkRun, HardLimits, WriteTxn};
+use crate::storage::bulk_emit::{EmittedBatch, RecordBatchEmitter, TreeBatchEmitter};
 use crate::storage::keys::{LogicalKey, TreeKey};
 use crate::storage::values::{
     IndexManifest, PersistentValue, UnitAttempt, expect_unit_attempt, source,
@@ -41,8 +39,9 @@ use crate::storage::values::{
 use crate::storage::{LogicalRange, WriteLogicalTxn};
 
 use super::{
-    BulkContext, CpuAdmission, MAX_WRITER_LANES, RetryPolicy, WriteFence, check_txn_fence,
-    commit_raw_prepared, corrupt, effective_budget, retry_raw_write,
+    BulkContext, CpuAdmission, MAX_WRITER_LANES, RetryPolicy, UnknownCommit, WriteFence,
+    check_txn_fence, commit_raw_prepared, corrupt, effective_budget, retry_raw_write,
+    retry_raw_write_with,
 };
 
 /// Maximum internal nodes encoded together in one upper-tree batch.
@@ -157,26 +156,53 @@ impl<B: Backend> StageEnv<B> {
         Ok(txn)
     }
 
-    /// Commits one sorted chunk of blind puts fenced on `(Manifest, BuildState, UnitAttempt)`.
-    /// An unknown outcome retries the same puts, which is idempotent for a fixed attempt.
-    async fn commit_chunk(&self, chunk: CommitChunk) -> Result<()> {
-        let chunk_ref = chunk.kvs.as_slice();
-        let (unit, attempt) = (chunk.unit, chunk.attempt);
-        retry_raw_write(
-            &self.control,
-            Operation::RunBulkBuild,
-            self.retry,
-            || async {
-                let prepared = async {
-                    let mut txn = self.begin_fenced_txn(unit, attempt).await?;
-                    txn.apply_sorted_blind_puts(chunk_ref).await?;
-                    Ok((Some(txn), ()))
-                }
-                .await;
-                commit_raw_prepared(prepared).await
-            },
-        )
-        .await
+    /// Commits one sorted batch (either a bounded `put_sorted_run` chunk or a
+    /// backend-staged [`Backend::BulkRun`]) fenced on `(Manifest, BuildState, UnitAttempt)`.
+    ///
+    /// Chunk commits retry unknown outcomes (idempotent under a fixed attempt);
+    /// staged bulk runs propagate `CommitOutcomeUnknown` because native file
+    /// ingestion may already have moved/consumed the staged file.
+    async fn commit_item(&self, item: CommitItem<B::BulkRun>) -> Result<()> {
+        let (unit, attempt) = (item.unit, item.attempt);
+        match item.payload {
+            EmittedBatch::Chunk(kvs) => {
+                let chunk_ref = kvs.as_slice();
+                retry_raw_write(
+                    &self.control,
+                    Operation::RunBulkBuild,
+                    self.retry,
+                    || async {
+                        let prepared = async {
+                            let mut txn = self.begin_fenced_txn(unit, attempt).await?;
+                            txn.apply_sorted_blind_puts(chunk_ref).await?;
+                            Ok((Some(txn), ()))
+                        }
+                        .await;
+                        commit_raw_prepared(prepared).await
+                    },
+                )
+                .await
+            }
+            EmittedBatch::BulkRun(run) => {
+                let run_ref = &run;
+                retry_raw_write_with(
+                    &self.control,
+                    Operation::RunBulkBuild,
+                    self.retry,
+                    UnknownCommit::Propagate,
+                    || async {
+                        let prepared = async {
+                            let mut txn = self.begin_fenced_txn(unit, attempt).await?;
+                            txn.ingest_bulk_run(run_ref).await?;
+                            Ok((Some(txn), ()))
+                        }
+                        .await;
+                        commit_raw_prepared(prepared).await
+                    },
+                )
+                .await
+            }
+        }
     }
 
     /// Fails fast when the writer grant's `(Manifest, BuildState)` fence no longer holds,
@@ -464,27 +490,48 @@ fn unit_clear_ops(
     }
 }
 
-/// One pre-sorted KV batch carrying the `(unit, attempt)` fence its commit lane enforces.
-struct CommitChunk {
+/// One pre-sorted serving batch carrying the `(unit, attempt)` fence its commit lane enforces.
+struct CommitItem<R> {
     unit: u32,
     attempt: u64,
-    kvs: Vec<(Bytes, Bytes)>,
+    payload: EmittedBatch<R>,
 }
 
-/// Bounded producer handle pushing pre-sorted KV chunks into a [`ChunkCommitPipeline`].
-#[derive(Clone)]
-pub(crate) struct ChunkCommitSender {
-    tx: tokio::sync::mpsc::Sender<CommitChunk>,
+/// Bounded producer handle pushing pre-sorted KV chunks or staged bulk runs into
+/// a [`ChunkCommitPipeline`].
+pub(crate) struct ChunkCommitSender<B: Backend> {
+    tx: tokio::sync::mpsc::Sender<CommitItem<B::BulkRun>>,
+    backend: Arc<B>,
     budget: AdmissionBudget,
     failed: Arc<AtomicBool>,
 }
 
+impl<B: Backend> Clone for ChunkCommitSender<B> {
+    fn clone(&self) -> Self {
+        Self {
+            tx: self.tx.clone(),
+            backend: Arc::clone(&self.backend),
+            budget: self.budget,
+            failed: Arc::clone(&self.failed),
+        }
+    }
+}
+
 /// Unit- and attempt-bound producer handle for one Build Unit attempt.
-#[derive(Clone)]
-pub(crate) struct UnitChunkSender {
-    sender: ChunkCommitSender,
+pub(crate) struct UnitChunkSender<B: Backend> {
+    sender: ChunkCommitSender<B>,
     unit: u32,
     attempt: u64,
+}
+
+impl<B: Backend> Clone for UnitChunkSender<B> {
+    fn clone(&self) -> Self {
+        Self {
+            sender: self.sender.clone(),
+            unit: self.unit,
+            attempt: self.attempt,
+        }
+    }
 }
 
 /// Stand-in error a producer returns once a commit lane failed; the lane's own error
@@ -493,9 +540,9 @@ fn lane_failed() -> Error {
     Error::new(ErrorKind::Other)
 }
 
-impl ChunkCommitSender {
+impl<B: Backend> ChunkCommitSender<B> {
     /// Binds this pipeline handle to one claimed `(unit, attempt)` pair.
-    pub(crate) fn for_unit(&self, unit: u32, attempt: u64) -> UnitChunkSender {
+    pub(crate) fn for_unit(&self, unit: u32, attempt: u64) -> UnitChunkSender<B> {
         UnitChunkSender {
             sender: self.clone(),
             unit,
@@ -514,7 +561,12 @@ impl ChunkCommitSender {
     }
 }
 
-impl UnitChunkSender {
+impl<B: Backend> UnitChunkSender<B> {
+    /// Backend handle used to open optional out-of-band bulk-run writers.
+    fn backend(&self) -> &B {
+        &self.sender.backend
+    }
+
     /// Transaction budget enforced on every committed chunk.
     const fn budget(&self) -> AdmissionBudget {
         self.sender.budget
@@ -525,20 +577,25 @@ impl UnitChunkSender {
         self.sender.ensure_open()
     }
 
-    /// Queues one pre-sized strictly ascending chunk for commit under `(unit, attempt)`.
-    fn send_chunk_blocking(&self, kvs: Vec<(Bytes, Bytes)>) -> Result<()> {
+    /// Queues one pre-sized strictly ascending chunk or staged bulk run for
+    /// commit under `(unit, attempt)`.
+    fn send_batch_blocking(&self, batch: EmittedBatch<B::BulkRun>) -> Result<()> {
         self.ensure_open()?;
-        if kvs.is_empty() {
+        let is_empty = match &batch {
+            EmittedBatch::Chunk(kvs) => kvs.is_empty(),
+            EmittedBatch::BulkRun(run) => run.is_empty(),
+        };
+        if is_empty {
             return Ok(());
         }
         // The receiver closes only after a lane failed (or every lane died), so
         // `finish` has the real error to report.
         self.sender
             .tx
-            .blocking_send(CommitChunk {
+            .blocking_send(CommitItem {
                 unit: self.unit,
                 attempt: self.attempt,
-                kvs,
+                payload: batch,
             })
             .map_err(|_| lane_failed())
     }
@@ -557,9 +614,10 @@ pub(crate) struct ChunkCommitPipeline<B: Backend> {
 
 impl<B: Backend> ChunkCommitPipeline<B> {
     /// Starts the epoch's writer lanes, returning the pipeline and its producer handle.
-    pub(crate) fn new(env: &StageEnv<B>) -> (Self, ChunkCommitSender) {
+    pub(crate) fn new(env: &StageEnv<B>) -> (Self, ChunkCommitSender<B>) {
         let lanes = env.writer_lanes;
-        let (tx, rx) = tokio::sync::mpsc::channel::<CommitChunk>(lanes.saturating_mul(2).max(2));
+        let (tx, rx) =
+            tokio::sync::mpsc::channel::<CommitItem<B::BulkRun>>(lanes.saturating_mul(2).max(2));
         let rx = Arc::new(tokio::sync::Mutex::new(rx));
         let failed = Arc::new(AtomicBool::new(false));
         let mut workers = tokio::task::JoinSet::<Result<()>>::new();
@@ -569,10 +627,10 @@ impl<B: Backend> ChunkCommitPipeline<B> {
                 while !failed_c.load(Ordering::Acquire) {
                     let res = async {
                         crate::runtime::check_control(&env_c.control)?;
-                        let Some(chunk) = rx_c.lock().await.recv().await else {
+                        let Some(item) = rx_c.lock().await.recv().await else {
                             return Ok(false);
                         };
-                        env_c.commit_chunk(chunk).await?;
+                        env_c.commit_item(item).await?;
                         Ok(true)
                     }
                     .await;
@@ -591,6 +649,7 @@ impl<B: Backend> ChunkCommitPipeline<B> {
         }
         let sender = ChunkCommitSender {
             tx,
+            backend: Arc::clone(&env.backend),
             budget: env.budget,
             failed: Arc::clone(&failed),
         };
@@ -726,11 +785,11 @@ pub(crate) fn prepare_unit_body(
 ///
 /// `check` also fails once a commit lane of `sender` failed, so the body stops computing
 /// promptly; [`ChunkCommitPipeline::finish`] then reports the lane's error.
-pub(crate) fn emit_prepared_unit(
+pub(crate) fn emit_prepared_unit<B: Backend>(
     ctx: &UnitContext<'_>,
     prepared: PreparedUnit,
     sink: &dyn UnitSink,
-    sender: &UnitChunkSender,
+    sender: &UnitChunkSender<B>,
     check: Check<'_>,
 ) -> Result<UnitTally> {
     let check: Check<'_> = &|| {
@@ -771,13 +830,13 @@ impl UnitContext<'_> {
 
     /// Streams `nodes` in child-bounded sorted batches into `emitter`, capping intermediate
     /// KV allocations even when internal nodes approach `max_internal`.
-    fn emit_nodes(
+    fn emit_nodes<B: Backend>(
         &self,
-        emitter: &mut TreeBatchEmitter<'_>,
+        emitter: &mut TreeBatchEmitter<'_, '_, B>,
         tree_id: TreeId,
         nodes: &[InternalNodePlan],
         check: Check<'_>,
-        flush: &mut impl FnMut(Vec<(Bytes, Bytes)>) -> Result<()>,
+        flush: &mut impl FnMut(EmittedBatch<B::BulkRun>) -> Result<()>,
     ) -> Result<()> {
         let mut start = 0;
         while start < nodes.len() {
@@ -810,16 +869,16 @@ impl UnitContext<'_> {
         clippy::too_many_arguments,
         reason = "emits one complete self-contained tree into the shard's emitter and records leaf locations"
     )]
-    fn emit_complete_tree(
+    fn emit_complete_tree<B: Backend>(
         &self,
-        emitter: &mut TreeBatchEmitter<'_>,
+        emitter: &mut TreeBatchEmitter<'_, '_, B>,
         built: &BuiltShard,
         run: &[ShardLeaf],
         tree_key: &TreeKey,
         tree_id: TreeId,
         leaf_locs: &mut Vec<(TreeId, PartitionKey)>,
         check: Check<'_>,
-        flush: &mut impl FnMut(Vec<(Bytes, Bytes)>) -> Result<()>,
+        flush: &mut impl FnMut(EmittedBatch<B::BulkRun>) -> Result<()>,
     ) -> Result<()> {
         emitter.push_tree_directory(tree_key, tree_id, PartitionKey::INITIAL_ROOT, flush)?;
         if run.len() == 1 {
@@ -877,16 +936,16 @@ impl UnitContext<'_> {
         clippy::too_many_arguments,
         reason = "emits one multi-shard heavy slice into the shard's emitter and leaf locations"
     )]
-    fn emit_multi_shard_heavy(
+    fn emit_multi_shard_heavy<B: Backend>(
         &self,
-        emitter: &mut TreeBatchEmitter<'_>,
+        emitter: &mut TreeBatchEmitter<'_, '_, B>,
         shard: u32,
         tree_id: TreeId,
         three_level: bool,
         built: &BuiltShard,
         leaf_locs: &mut Vec<(TreeId, PartitionKey)>,
         check: Check<'_>,
-        flush: &mut impl FnMut(Vec<(Bytes, Bytes)>) -> Result<()>,
+        flush: &mut impl FnMut(EmittedBatch<B::BulkRun>) -> Result<()>,
     ) -> Result<Vec<(PartitionKey, TrainedCentroid)>> {
         // Leaves take the first keys of the shard's slice; a 3-level shard's level-2
         // nodes take the keys after them, so its leaves leave at least one spare.
@@ -991,18 +1050,23 @@ impl UnitContext<'_> {
 
     /// Wave 0 emit: streams prepared leaves/partitions into `shard`'s disjoint slice and
     /// writes `ShardUpper` / `ShardLocations` after flushing tails.
-    fn emit_shard(
+    fn emit_shard<B: Backend>(
         &self,
         shard: u32,
         role: ShardRole,
         built: BuiltShard,
         sink: &dyn UnitSink,
-        sender: &UnitChunkSender,
+        sender: &UnitChunkSender<B>,
         check: Check<'_>,
     ) -> Result<UnitTally> {
         let mut leaf_locs = Vec::with_capacity(built.leaves.len());
-        let mut flush = |chunk| sender.send_chunk_blocking(chunk);
-        let mut emitter = TreeBatchEmitter::new(self.manifest, self.hard_limits, sender.budget())?;
+        let mut flush = |batch| sender.send_batch_blocking(batch);
+        let mut emitter = TreeBatchEmitter::new(
+            self.manifest,
+            self.hard_limits,
+            sender.budget(),
+            Some(sender.backend()),
+        )?;
 
         let (tally, upper_out) = match role {
             ShardRole::HeavySingleShard { tree } => {
@@ -1123,16 +1187,21 @@ impl UnitContext<'_> {
 
     /// Wave 1 emit: streams `TreeManifest`, `TreeReverse`, `ROOT`, and upper internal
     /// partitions of one prepared multi-shard heavy tree.
-    fn emit_tree_top(
+    ///
+    /// Keeps emission on inline `put_sorted_run` chunks (disabling SST promotion)
+    /// because tree tops are compact and their `INITIAL_ROOT` (`pk = 1`) plus
+    /// `TREE_TOP_KEY_BASE..` keys bracket every heavy shard slice.
+    fn emit_tree_top<B: Backend>(
         &self,
         tree: u32,
         internal_nodes: &[InternalNodePlan],
-        sender: &UnitChunkSender,
+        sender: &UnitChunkSender<B>,
         check: Check<'_>,
     ) -> Result<UnitTally> {
         let (tree_key, tree_id) = self.heavy_tree(tree)?;
-        let mut flush = |chunk| sender.send_chunk_blocking(chunk);
-        let mut emitter = TreeBatchEmitter::new(self.manifest, self.hard_limits, sender.budget())?;
+        let mut flush = |batch| sender.send_batch_blocking(batch);
+        let mut emitter =
+            TreeBatchEmitter::new(self.manifest, self.hard_limits, sender.budget(), None::<&B>)?;
         emitter.push_tree_directory(tree_key, tree_id, PartitionKey::INITIAL_ROOT, &mut flush)?;
         self.emit_nodes(&mut emitter, tree_id, internal_nodes, check, &mut flush)?;
         let summary = emitter.finish(&mut flush)?;
@@ -1205,12 +1274,12 @@ pub(crate) enum SortedRecordSource<'a> {
 /// sent, with `InvalidArgument` in both record forms; spilled frames are a copy of that
 /// source, so only undecodable spill bytes are `Corruption`. Like [`emit_prepared_unit`],
 /// `check` also fails once a commit lane of `sender` failed.
-pub(crate) fn emit_records_verified(
+pub(crate) fn emit_records_verified<B: Backend>(
     manifest: &IndexManifest,
     hard_limits: HardLimits,
     locs: BucketLocations,
     mut records: SortedRecordSource<'_>,
-    sender: &UnitChunkSender,
+    sender: &UnitChunkSender<B>,
     check: Check<'_>,
 ) -> Result<UnitTally> {
     let check: Check<'_> = &|| {
@@ -1218,8 +1287,13 @@ pub(crate) fn emit_records_verified(
         sender.ensure_open()
     };
 
-    let mut flush = |chunk| sender.send_chunk_blocking(chunk);
-    let mut emitter = RecordBatchEmitter::new(manifest, hard_limits, sender.budget())?;
+    let mut flush = |batch| sender.send_batch_blocking(batch);
+    let mut emitter = RecordBatchEmitter::new(
+        manifest,
+        hard_limits,
+        sender.budget(),
+        Some(sender.backend()),
+    )?;
 
     for (idx, (expected_id, tree_id, leaf, expected_fp)) in locs.into_iter().enumerate() {
         if idx.is_multiple_of(256) {
@@ -1271,6 +1345,8 @@ pub(crate) fn emit_records_verified(
 mod tests {
     use std::time::{Duration, Instant};
 
+    use bytes::Bytes;
+
     use super::*;
     use crate::api::{IndexConfig, Metric, RuntimeConfig};
     use crate::storage::test_support::{FailingBackend, test_manifest};
@@ -1299,8 +1375,10 @@ mod tests {
         drop(sender);
         let body = tokio::task::spawn_blocking(move || -> Result<()> {
             // Every chunk commit fails (`Backend`) when its lane reads the fence.
-            unit_sender
-                .send_chunk_blocking(vec![(Bytes::from_static(b"k"), Bytes::from_static(b"v"))])?;
+            unit_sender.send_batch_blocking(EmittedBatch::Chunk(vec![(
+                Bytes::from_static(b"k"),
+                Bytes::from_static(b"v"),
+            )]))?;
             // A unit keeps computing while its check passes; the lane failure stops it.
             let deadline = Instant::now() + Duration::from_secs(10);
             while unit_sender.ensure_open().is_ok() {
@@ -1314,7 +1392,10 @@ mod tests {
             assert_eq!(stopped.kind(), lane_failed().kind());
             assert_eq!(
                 unit_sender
-                    .send_chunk_blocking(vec![(Bytes::from_static(b"k2"), Bytes::new())])
+                    .send_batch_blocking(EmittedBatch::Chunk(vec![(
+                        Bytes::from_static(b"k2"),
+                        Bytes::new()
+                    )]))
                     .unwrap_err()
                     .kind(),
                 stopped.kind()

@@ -13,8 +13,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use bytes::Bytes;
 use ktann::api::{ErrorKind, Result};
 use ktann::storage::backend::{
-    AdmissionBudget, Backend, CommitStart, HardLimits, Mutation, ReadOps, ReadTxn, ScanLimits,
-    ScanPage, WriteTxn,
+    AdmissionBudget, Backend, BulkRun, CommitStart, HardLimits, Mutation, ReadOps, ReadTxn,
+    ScanLimits, ScanPage, WriteTxn,
 };
 use ktann::storage::keys::KeyRange;
 
@@ -289,6 +289,8 @@ impl<T: ReadOps> ReadOps for MeasuredTxn<T> {
 impl<T: ReadTxn> ReadTxn for MeasuredTxn<T> {}
 
 impl<T: WriteTxn> WriteTxn for MeasuredTxn<T> {
+    type BulkRun = T::BulkRun;
+
     fn protect(&mut self, keys: &[Bytes]) -> Result<()> {
         self.inner.protect(keys)
     }
@@ -354,6 +356,12 @@ impl<T: WriteTxn> WriteTxn for MeasuredTxn<T> {
         self.inner.put_sorted_run(kvs)
     }
 
+    fn ingest_bulk_run(&mut self, run: &Self::BulkRun) -> impl Future<Output = Result<()>> + Send {
+        add(&self.counters.mutation_operations, run.len());
+        add(&self.counters.mutation_bytes, run.logical_bytes());
+        self.inner.ingest_bulk_run(run)
+    }
+
     fn clear_range(&mut self, range: &KeyRange) -> impl Future<Output = Result<()>> + Send {
         add(&self.counters.range_clears, 1);
         self.inner.clear_range(range)
@@ -385,6 +393,13 @@ impl<B: Backend> Backend for MeasuredBackend<B> {
     where
         Self: 'backend;
 
+    type BulkRun = B::BulkRun;
+
+    type BulkRunWriter<'backend>
+        = B::BulkRunWriter<'backend>
+    where
+        Self: 'backend;
+
     fn hard_limits(&self) -> HardLimits {
         self.inner.hard_limits()
     }
@@ -399,6 +414,10 @@ impl<B: Backend> Backend for MeasuredBackend<B> {
 
     fn sync_commits(&self) -> impl Future<Output = Result<()>> + Send + '_ {
         self.inner.sync_commits()
+    }
+
+    fn begin_bulk_run(&self) -> Result<Option<Self::BulkRunWriter<'_>>> {
+        self.inner.begin_bulk_run()
     }
 
     async fn begin_read(&self) -> Result<Self::ReadTxn<'_>> {

@@ -21,8 +21,8 @@ use bytes::Bytes;
 use crate::api::{DataType, Error, ErrorKind, LogicalIndexId, MAX_FIELDS, Result, TreeId};
 
 use super::backend::{
-    AdmissionBudget, CommitStart, HardLimits, Mutation, ReadOps, ScanItem, ScanLimits, ScanPage,
-    TransactionSize, WriteTxn, add_le,
+    AdmissionBudget, BulkRun, CommitStart, HardLimits, Mutation, ReadOps, ScanItem, ScanLimits,
+    ScanPage, TransactionSize, WriteTxn, add_le,
 };
 use super::keys::{self, KeyRange, LogicalKey, TreeKey};
 use super::values::{
@@ -2162,6 +2162,33 @@ impl<T: WriteTxn> WriteLogicalTxn<'_, T> {
         Ok(())
     }
 
+    /// Stages a backend-built [`BulkRun`] for atomic, conflict-validated
+    /// ingestion at commit time.
+    ///
+    /// Enforces the same `serving_data_range` boundary as
+    /// [`apply_sorted_blind_puts`](Self::apply_sorted_blind_puts): the run's
+    /// covering bounds must lie strictly inside the bound index's serving-data
+    /// range so its conflict evidence never covers `Manifest`, `BuildState`, or
+    /// `UnitAttempt` fence keys.
+    pub async fn ingest_bulk_run(&mut self, run: &T::BulkRun) -> Result<()> {
+        let Some((first, last)) = run.key_bounds() else {
+            return Ok(());
+        };
+        let Some(manifest) = self.binding.manifest else {
+            return Err(Error::invalid_argument());
+        };
+        let serving = keys::serving_data_range(manifest.logical_index_id());
+        if first > last || first < serving.start() || last >= serving.end() {
+            return Err(Error::invalid_argument());
+        }
+        self.raw.ingest_bulk_run(run).await?;
+        // Clear the entire read cache so any subsequent logical read hits
+        // `self.raw` and fails closed with `InvalidArgument` per the
+        // `WriteTxn::ingest_bulk_run` contract.
+        self.read_cache.clear();
+        Ok(())
+    }
+
     /// Records this transaction's own put or delete in the read cache, so a
     /// later read observes exactly these bytes (read-your-writes) without
     /// another backend call; an add drops the entry so a later read observes
@@ -2366,6 +2393,8 @@ mod tests {
     }
 
     impl WriteTxn for StubTxn {
+        type BulkRun = crate::storage::backend::NoBulkRun;
+
         fn protect(&mut self, keys: &[Bytes]) -> Result<()> {
             self.protected += keys.len();
             Ok(())
@@ -2397,6 +2426,10 @@ mod tests {
                 }
             }
             Ok(())
+        }
+
+        async fn ingest_bulk_run(&mut self, run: &Self::BulkRun) -> Result<()> {
+            match *run {}
         }
 
         async fn clear_range(&mut self, range: &KeyRange) -> Result<()> {
@@ -2839,6 +2872,163 @@ mod tests {
         assert_eq!(
             bootstrap
                 .batch_get_raw_records([id_a].iter())
+                .await
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidArgument
+        );
+    }
+
+    #[tokio::test]
+    async fn ingest_bulk_run_validates_bounds_and_clears_read_cache() {
+        use crate::api::{IndexConfig, Metric};
+        use crate::storage::backend::{
+            AdmissionBudget, BulkRun, CommitStart, HardLimits, Mutation, ReadOps, ScanLimits,
+            ScanPage, WriteTxn,
+        };
+        use crate::storage::test_support::id;
+
+        #[derive(Debug)]
+        struct TestRun(Bytes, Bytes);
+
+        impl BulkRun for TestRun {
+            fn len(&self) -> usize {
+                1
+            }
+
+            fn logical_bytes(&self) -> usize {
+                self.0.len() + self.1.len()
+            }
+
+            fn key_bounds(&self) -> Option<(&[u8], &[u8])> {
+                Some((&self.0, &self.1))
+            }
+        }
+
+        struct StrictBulkTxn {
+            ingested: bool,
+            manifest_key: Bytes,
+            manifest_val: Bytes,
+        }
+
+        impl ReadOps for StrictBulkTxn {
+            async fn get(&mut self, key: Bytes) -> Result<Option<Bytes>> {
+                if self.ingested {
+                    return Err(Error::invalid_argument());
+                }
+                if key == self.manifest_key {
+                    return Ok(Some(self.manifest_val.clone()));
+                }
+                Ok(None)
+            }
+
+            async fn batch_get(&mut self, keys: Vec<Bytes>) -> Result<Vec<Option<Bytes>>> {
+                if self.ingested {
+                    return Err(Error::invalid_argument());
+                }
+                let mut out = Vec::with_capacity(keys.len());
+                for key in keys {
+                    out.push(self.get(key).await?);
+                }
+                Ok(out)
+            }
+
+            async fn scan(&mut self, _: &KeyRange, _: ScanLimits) -> Result<ScanPage> {
+                Err(Error::invalid_argument())
+            }
+
+            async fn batch_scan(&mut self, _: &[KeyRange], _: ScanLimits) -> Result<Vec<ScanPage>> {
+                Err(Error::invalid_argument())
+            }
+        }
+
+        impl WriteTxn for StrictBulkTxn {
+            type BulkRun = TestRun;
+
+            fn protect(&mut self, _: &[Bytes]) -> Result<()> {
+                Ok(())
+            }
+
+            fn protect_range(&mut self, _: &KeyRange) -> Result<()> {
+                Ok(())
+            }
+
+            async fn batch_mutate(&mut self, _: Vec<Mutation>) -> Result<()> {
+                Err(Error::invalid_argument())
+            }
+
+            async fn ingest_bulk_run(&mut self, _: &TestRun) -> Result<()> {
+                self.ingested = true;
+                Ok(())
+            }
+
+            async fn clear_range(&mut self, _: &KeyRange) -> Result<()> {
+                Err(Error::invalid_argument())
+            }
+
+            async fn commit_with(self, start: CommitStart) -> Result<()> {
+                start.begin()
+            }
+
+            async fn rollback(self) {}
+        }
+
+        let config = IndexConfig::new(2, Metric::L2).expect("config");
+        let manifest =
+            IndexManifest::new(IndexLifecycle::Building, id(1), config, [3; 32]).unwrap();
+        let manifest_key = Bytes::from(keys::encode_key(&LogicalKey::Manifest(id(1))).unwrap());
+        let manifest_val = Bytes::from(
+            ValueCodec::bootstrap()
+                .encode(&PersistentValue::IndexManifest(Box::new(manifest.clone())))
+                .unwrap(),
+        );
+        let limits = HardLimits {
+            max_key_bytes: 10_000,
+            max_value_bytes: 100_000,
+        };
+        let budget = AdmissionBudget {
+            max_mutations: 100,
+            max_mutation_bytes: 1_000_000,
+            mutation_key_overhead_bytes: 0,
+        };
+
+        let raw = StrictBulkTxn {
+            ingested: false,
+            manifest_key: manifest_key.clone(),
+            manifest_val,
+        };
+        let mut txn = WriteLogicalTxn::for_index(raw, &manifest, limits, budget);
+        // Warm `Manifest` into `read_cache`.
+        let loaded = txn
+            .get_for_update(LogicalKey::Manifest(id(1)))
+            .await
+            .unwrap();
+        assert!(loaded.is_some());
+
+        let k1 = Bytes::from(keys::record_key(id(1), &Bytes::from_static(b"a")).unwrap());
+        let k2 = Bytes::from(keys::record_key(id(1), &Bytes::from_static(b"b")).unwrap());
+        // Inverted bounds must fail closed.
+        assert_eq!(
+            txn.ingest_bulk_run(&TestRun(k2.clone(), k1.clone()))
+                .await
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidArgument
+        );
+        // Out-of-serving-range bounds (e.g. manifest key) must fail closed.
+        assert_eq!(
+            txn.ingest_bulk_run(&TestRun(manifest_key.clone(), manifest_key))
+                .await
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidArgument
+        );
+
+        // Valid serving-range run succeeds and clears `read_cache`, so reading
+        // the previously cached manifest hits `self.raw` and fails closed.
+        txn.ingest_bulk_run(&TestRun(k1, k2)).await.unwrap();
+        assert_eq!(
+            txn.get(LogicalKey::Manifest(id(1)))
                 .await
                 .unwrap_err()
                 .kind(),

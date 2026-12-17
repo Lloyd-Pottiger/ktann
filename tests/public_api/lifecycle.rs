@@ -767,6 +767,8 @@ struct DropGate {
 impl Backend for DropGate {
     type ReadTxn<'a> = crate::support::MemoryReadTxn;
     type WriteTxn<'a> = crate::support::MemoryWriteTxn<'a>;
+    type BulkRun = <crate::support::MemoryBackend as Backend>::BulkRun;
+    type BulkRunWriter<'a> = <crate::support::MemoryBackend as Backend>::BulkRunWriter<'a>;
 
     fn hard_limits(&self) -> ktann::storage::backend::HardLimits {
         self.memory.hard_limits()
@@ -778,6 +780,10 @@ impl Backend for DropGate {
 
     async fn sync_commits(&self) -> ktann::api::Result<()> {
         self.memory.sync_commits().await
+    }
+
+    fn begin_bulk_run(&self) -> ktann::api::Result<Option<Self::BulkRunWriter<'_>>> {
+        self.memory.begin_bulk_run()
     }
 
     async fn begin_read(&self) -> ktann::api::Result<Self::ReadTxn<'_>> {

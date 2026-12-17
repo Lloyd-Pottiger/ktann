@@ -4,7 +4,7 @@
 //! the `metrics` facade under the `ktann.*` namespace with only the bounded
 //! `backend` and `outcome` labels (design `runtime-operations.md` section 5).
 
-use std::sync::{Arc, OnceLock};
+use std::sync::OnceLock;
 
 use bytes::Bytes;
 use ktann::storage::backend::{Backend, ReadOps, WriteTxn};
@@ -47,12 +47,11 @@ fn series(snapshotter: &Snapshotter) -> Vec<(String, Vec<(String, String)>)> {
 async fn rocksdb_adapter_emits_bounded_backend_metrics() {
     let snapshotter = snapshotter();
     let directory = tempfile::tempdir().expect("temporary database directory");
-    let database = Arc::new(open_database(&directory.path().join("database")));
+    let database = open_database(&directory.path().join("database"));
     let backend = RocksDbBackend::new(
         database,
         BackendNamespace::new("ktann-observability").expect("namespace"),
-    )
-    .expect("backend");
+    );
 
     let mut write = backend.begin_write().await.expect("begin write");
     write

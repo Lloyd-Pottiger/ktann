@@ -157,9 +157,8 @@ async fn leaf_layout_fingerprint_supports_sparse_bit_partitioned_keys_and_single
     let dir = tempfile::tempdir().unwrap();
     let mut options = rocksdb::Options::default();
     options.create_if_missing(true);
-    let database = Arc::new(ktann_rocksdb::open_database(&options, dir.path().join("db")).unwrap());
-    let backend =
-        RocksDbBackend::new(database, BackendNamespace::new("fingerprint").unwrap()).unwrap();
+    let database = ktann_rocksdb::open_database(&options, dir.path().join("db")).unwrap();
+    let backend = RocksDbBackend::new(database, BackendNamespace::new("fingerprint").unwrap());
     let runtime = Runtime::new(
         backend,
         RuntimeConfig::default().with_maintenance(0, 1).unwrap(),

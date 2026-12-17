@@ -797,7 +797,7 @@ impl<B: Backend> EmitContext<B> {
         ids: Vec<u32>,
         concurrency: usize,
         unit_parallelism: usize,
-        sender: &ChunkCommitSender,
+        sender: &ChunkCommitSender<B>,
         vec_batch: Option<Arc<VecShuffleBatch>>,
     ) -> Result<Vec<(u32, u64, UnitTally)>> {
         if ids.is_empty() {
@@ -880,7 +880,7 @@ impl<B: Backend> EmitContext<B> {
         env: &StageEnv<B>,
         items: Vec<(u32, u32)>,
         concurrency: usize,
-        sender: &ChunkCommitSender,
+        sender: &ChunkCommitSender<B>,
         batch: Arc<RecordShuffleBatch>,
     ) -> Result<Vec<(u32, u64, UnitTally)>> {
         if items.is_empty() {
