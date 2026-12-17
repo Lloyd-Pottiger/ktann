@@ -85,13 +85,151 @@ impl LogicalRange {
 
     /// Selects serving data (`RecordGroup`, `LeafCounter`, `TreeManifest`,
     /// `TreeReverse`, and `Partition` keys `[0x01..0x06)`) owned by one Logical
-    /// Index, excluding `Manifest` (`0x00`) and `BuildState` (`0x06`).
+    /// Index, excluding `Manifest` (`0x00`), `BuildState` (`0x06`), and
+    /// `UnitAttempt` (`0x09`).
     #[must_use]
     pub(crate) fn serving_data(manifest: &IndexManifest) -> Self {
         Self::bind(
             manifest,
             keys::serving_data_range(manifest.logical_index_id()),
         )
+    }
+
+    /// Selects every per-unit Bulk Build attempt key (`0x09`) owned by one
+    /// Logical Index.
+    #[must_use]
+    pub(crate) fn unit_attempts(manifest: &IndexManifest) -> Self {
+        Self::bind(
+            manifest,
+            keys::unit_attempts_range(manifest.logical_index_id()),
+        )
+    }
+
+    /// Selects the half-open `RecordGroup` (`0x01`) range for Record IDs in
+    /// `[start, end)`.
+    pub(crate) fn record_group_slice(
+        manifest: &IndexManifest,
+        start: Option<&Bytes>,
+        end: Option<&Bytes>,
+    ) -> Result<Self> {
+        let raw = keys::record_group_slice(manifest.logical_index_id(), start, end)?;
+        Ok(Self::bind(manifest, raw))
+    }
+
+    /// Selects every `LeafCounter` (`0x02`) owned by one tree.
+    pub(crate) fn tree_leaf_counters(manifest: &IndexManifest, tree_id: TreeId) -> Result<Self> {
+        Self::bind_tree(
+            manifest,
+            tree_id,
+            keys::tree_leaf_counter_range(manifest.logical_index_id(), tree_id),
+        )
+    }
+
+    /// Selects every `Partition` (`0x05`) key owned by one tree.
+    pub(crate) fn tree_partitions(manifest: &IndexManifest, tree_id: TreeId) -> Result<Self> {
+        Self::bind_tree(
+            manifest,
+            tree_id,
+            keys::tree_partition_range(manifest.logical_index_id(), tree_id),
+        )
+    }
+
+    /// Selects the half-open `[start_pk, end_pk)` `LeafCounter` (`0x02`) slice
+    /// of one tree.
+    pub(crate) fn leaf_counter_pk_slice(
+        manifest: &IndexManifest,
+        tree_id: TreeId,
+        start_pk: u64,
+        end_pk: Option<u64>,
+    ) -> Result<Self> {
+        Self::bind_tree(
+            manifest,
+            tree_id,
+            keys::leaf_counter_pk_slice_range(
+                manifest.logical_index_id(),
+                tree_id,
+                start_pk,
+                end_pk,
+            ),
+        )
+    }
+
+    /// Selects the half-open `[start_pk, end_pk)` `Partition` (`0x05`) slice
+    /// of one tree.
+    pub(crate) fn partition_pk_slice(
+        manifest: &IndexManifest,
+        tree_id: TreeId,
+        start_pk: u64,
+        end_pk: Option<u64>,
+    ) -> Result<Self> {
+        Self::bind_tree(
+            manifest,
+            tree_id,
+            keys::partition_pk_slice_range(manifest.logical_index_id(), tree_id, start_pk, end_pk),
+        )
+    }
+
+    /// Selects the half-open `[start_tid, end_tid)` `LeafCounter` (`0x02`) slice
+    /// across a contiguous range of `TreeId`s on a keyed index.
+    pub(crate) fn tree_id_leaf_counters(
+        manifest: &IndexManifest,
+        start_tid: u64,
+        end_tid: u64,
+    ) -> Result<Self> {
+        if manifest.is_zero_tree_key() || start_tid >= end_tid {
+            return Err(Error::invalid_argument());
+        }
+        Ok(Self::bind(
+            manifest,
+            keys::tree_id_leaf_counter_range(manifest.logical_index_id(), start_tid, end_tid),
+        ))
+    }
+
+    /// Selects the half-open `[start_tid, end_tid)` `TreeReverse` (`0x04`) slice
+    /// across a contiguous range of `TreeId`s on a keyed index.
+    pub(crate) fn tree_id_reverses(
+        manifest: &IndexManifest,
+        start_tid: u64,
+        end_tid: u64,
+    ) -> Result<Self> {
+        if manifest.is_zero_tree_key() || start_tid >= end_tid {
+            return Err(Error::invalid_argument());
+        }
+        Ok(Self::bind(
+            manifest,
+            keys::tree_id_reverse_range(manifest.logical_index_id(), start_tid, end_tid),
+        ))
+    }
+
+    /// Selects the half-open `[start_tid, end_tid)` `Partition` (`0x05`) slice
+    /// across a contiguous range of `TreeId`s on a keyed index.
+    pub(crate) fn tree_id_partitions(
+        manifest: &IndexManifest,
+        start_tid: u64,
+        end_tid: u64,
+    ) -> Result<Self> {
+        if manifest.is_zero_tree_key() || start_tid >= end_tid {
+            return Err(Error::invalid_argument());
+        }
+        Ok(Self::bind(
+            manifest,
+            keys::tree_id_partition_range(manifest.logical_index_id(), start_tid, end_tid),
+        ))
+    }
+
+    /// Selects the `TreeManifest` (`0x03`) sub-ranges covering `[lo, hi)` while
+    /// excluding every strictly ascending canonical Tree Key in `excluded`.
+    #[must_use]
+    pub(crate) fn tree_manifest_excluded(
+        manifest: &IndexManifest,
+        lo: Option<&[u8]>,
+        hi: Option<&[u8]>,
+        excluded: &[&[u8]],
+    ) -> Vec<Self> {
+        keys::tree_manifest_excluded_ranges(manifest.logical_index_id(), lo, hi, excluded)
+            .into_iter()
+            .map(|raw| Self::bind(manifest, raw))
+            .collect()
     }
 
     /// Selects every Tree Manifest in one Logical Index.
@@ -441,7 +579,10 @@ impl<'manifest> LogicalBinding<'manifest> {
             (None, None) => true,
             (None, Some(_)) => matches!(
                 key,
-                LogicalKey::Manifest(_) | LogicalKey::BuildState(_) | LogicalKey::KeyAllocator(_)
+                LogicalKey::Manifest(_)
+                    | LogicalKey::BuildState(_)
+                    | LogicalKey::KeyAllocator(_)
+                    | LogicalKey::UnitAttempt { .. }
             ),
             (Some(manifest), Some(index)) => {
                 index == manifest.logical_index_id()
@@ -1498,12 +1639,8 @@ impl<'manifest, T> WriteLogicalTxn<'manifest, T> {
         self.bound_manifest().ok_or_else(Error::invalid_argument)
     }
 
-    /// Unwraps the raw transaction so a lifecycle transition can rebind it.
-    ///
-    /// The raw transaction retains its snapshot, update-protected read set,
-    /// and any pending mutations. Lifecycle drop uses this only before any
-    /// mutation is queued, so the replacement typed binding starts with an
-    /// exact zero mutation charge.
+    /// Unwraps the raw transaction for white-box unit-test inspection.
+    #[cfg(test)]
     pub(crate) fn into_raw(self) -> T {
         self.raw
     }
@@ -1687,6 +1824,28 @@ impl<T: WriteTxn> WriteLogicalTxn<'_, T> {
         self.protect_encoded(encoded)
     }
 
+    /// Protects every key in `range` without reading it: this transaction's
+    /// commit aborts if another transaction committed a write or range clear
+    /// overlapping `range` after its snapshot.
+    pub(crate) fn protect_range(&mut self, range: &LogicalRange) -> Result<()> {
+        self.binding.validate_range(range)?;
+        if range.raw.start() >= range.raw.end() {
+            return Ok(());
+        }
+        let range_affected = range
+            .raw
+            .start()
+            .len()
+            .checked_add(range.raw.end().len())
+            .and_then(|n| n.checked_add(self.budget.mutation_key_overhead_bytes.checked_mul(2)?))
+            .and_then(|n| n.checked_add(64))
+            .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
+        let next_affected = self.add_affected(range_affected)?;
+        self.raw.protect_range(&range.raw)?;
+        self.affected_bytes = next_affected;
+        Ok(())
+    }
+
     /// Protects not-yet-protected encoded keys, charging their conflict
     /// ranges to the affected-data budget before touching the backend.
     fn protect_encoded(&mut self, keys: Vec<Bytes>) -> Result<()> {
@@ -1838,6 +1997,38 @@ impl<T: WriteTxn> WriteLogicalTxn<'_, T> {
         let mut mutations = self.mutations();
         mutations.delete(key)?;
         self.apply(mutations).await
+    }
+
+    /// Checks whether staging one point `delete(key)` fits within this
+    /// transaction's remaining mutation, byte, hard-limit, and affected-data
+    /// budgets without mutating transaction state.
+    pub(crate) fn can_delete(&self, key: &LogicalKey) -> bool {
+        let mut mutations = self.mutations();
+        mutations.delete(key.clone()).is_ok() && self.prepare_apply(&mutations).is_ok()
+    }
+
+    /// Checks whether staging `clear_range(range)` fits within this
+    /// transaction's remaining mutation, byte, and affected-data budgets
+    /// without mutating transaction state.
+    pub(crate) fn can_clear_range(&self, range: &LogicalRange) -> bool {
+        let check = || -> Result<()> {
+            self.binding.validate_range(range)?;
+            let bytes = range
+                .raw
+                .start()
+                .len()
+                .checked_add(range.raw.end().len())
+                .ok_or_else(|| Error::new(ErrorKind::LimitExceeded))?;
+            let _ = self.size.with_charge(1, bytes, self.budget)?;
+            let range_affected = clear_range_affected_bytes(
+                range.raw.start().len(),
+                range.raw.end().len(),
+                self.budget.mutation_key_overhead_bytes,
+            )?;
+            let _ = self.add_affected(range_affected)?;
+            Ok(())
+        };
+        check().is_ok()
     }
 
     /// Validates `builder` against this transaction's binding, hard limits,
@@ -2177,6 +2368,13 @@ mod tests {
     impl WriteTxn for StubTxn {
         fn protect(&mut self, keys: &[Bytes]) -> Result<()> {
             self.protected += keys.len();
+            Ok(())
+        }
+
+        fn protect_range(&mut self, range: &KeyRange) -> Result<()> {
+            if range.start() < range.end() {
+                self.protected += 1;
+            }
             Ok(())
         }
 

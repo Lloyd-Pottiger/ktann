@@ -243,7 +243,7 @@ async fn in_memory_and_disk_modes_match_each_other_and_online_leaf_values() {
                 });
                 assert_eq!(actual.payload(), &payload);
             }
-            // Activation deletes the transient `BuildState` atomically.
+            // Activation deletes the transient `BuildState` and `UnitAttempt` rows atomically.
             let lid = idx.logical_index_id();
             let mut rtxn = ReadLogicalTxn::bootstrap(backend.begin_read().await.unwrap());
             assert!(
@@ -251,6 +251,15 @@ async fn in_memory_and_disk_modes_match_each_other_and_online_leaf_values() {
                     .await
                     .unwrap()
                     .is_none()
+            );
+            assert!(
+                rtxn.get(LogicalKey::UnitAttempt {
+                    index: lid,
+                    unit: 0
+                })
+                .await
+                .unwrap()
+                .is_none()
             );
         }
 

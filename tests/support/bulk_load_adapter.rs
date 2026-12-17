@@ -147,21 +147,44 @@ async fn exercise_mode<B: Backend>(
         runtime.open_index("bulk-loader").await.unwrap_err().kind(),
         ErrorKind::IndexBuilding
     );
-    // The durable grant lets a recovered driver re-run units idempotently.
+    // Re-claiming the same Shard Map after reopen fences the old grant while preserving
+    // `map_epoch`, existing serving KVs, and `UnitAttempt` rows so only re-run units
+    // advance their attempt counters and untouched units remain publishable.
+    let reclaimed = reopened.claim(&prepared.map).await.unwrap();
+    assert!(reclaimed.epoch() > grant.epoch());
+    assert_eq!(reclaimed.map_epoch(), grant.map_epoch());
     let engine = bulk_driver::Engine {
         workers: vec![reopened.clone()],
         ..engine
     };
-    for spec in prepared.map.units() {
+    assert_eq!(
+        engine
+            .run_unit(&prepared, &grant, 0, 0)
+            .await
+            .unwrap_err()
+            .kind(),
+        ErrorKind::BulkBuildSuperseded
+    );
+    let mut mixed_receipts = receipts.clone();
+    for spec in prepared.map.units().iter().step_by(2) {
         let rerun = engine
-            .run_unit(&prepared, &grant, spec.id, 0)
+            .run_unit(&prepared, &reclaimed, spec.id, 0)
             .await
             .unwrap();
-        assert!(receipts.contains(&rerun.receipt));
+        assert_eq!(rerun.receipt.map_epoch(), grant.map_epoch());
+        assert_eq!(rerun.receipt.attempt(), 2);
+        mixed_receipts.push(rerun.receipt);
     }
+    // Stale pre-retry receipts fail with `BulkBuildSuperseded`; passing the mixed set
+    // (including superseded attempt-1 receipts alongside attempt-2 retries and untouched
+    // attempt-1 units) publishes cleanly.
+    assert_eq!(
+        reopened.publish(receipts).await.unwrap_err().kind(),
+        ErrorKind::BulkBuildSuperseded
+    );
 
     let raw = backend();
-    reopened.publish(receipts).await.unwrap();
+    reopened.publish(mixed_receipts).await.unwrap();
     let recs = Arc::clone(&records);
     let index = reopened
         .complete(

@@ -668,8 +668,12 @@ impl<B: Backend> BulkBuildJob<B> {
         .await
     }
 
-    /// Claims a fresh epoch bound to `shard_map`, fencing every earlier writer and clearing
-    /// serving data an earlier epoch may have committed.
+    /// Claims a fresh epoch bound to `shard_map`, fencing every earlier writer.
+    ///
+    /// Re-claiming the same `ShardMap` preserves `map_epoch` and already-committed units
+    /// so a recovered driver only needs to run remaining units. Switching to a different
+    /// `ShardMap` bumps `map_epoch` and atomically clears prior serving data and
+    /// `UnitAttempt` keys inside the claim transaction.
     ///
     /// # Errors
     /// `InvalidArgument` if `shard_map` belongs to another Logical Index or its planned row
@@ -700,10 +704,11 @@ impl<B: Backend> BulkBuildJob<B> {
     /// Runs one `EmitShard` (Wave 0) or `EmitTreeTop` (Wave 1) Build Unit under `grant` and
     /// returns its receipt and derived artifacts.
     ///
-    /// Every attempt of one unit under one epoch writes identical bytes and returns an
-    /// identical receipt, so retries and speculative duplicates are safe. Missing, foreign,
+    /// Each attempt claims a monotonic per-unit `UnitAttempt` counter before emitting; a
+    /// retry (`attempt > 1`) clears any partial KVs in the unit's disjoint key slice and
+    /// fences out any older concurrent attempt (`BulkBuildSuperseded`). Missing, foreign,
     /// or misrouted inputs (or passing an `EmitRecords` unit; use [`emit_records`](Self::emit_records))
-    /// fail with `InvalidArgument` before any write.
+    /// fail with `InvalidArgument` or `Corruption` before bumping `UnitAttempt` or writing.
     pub async fn run_unit(
         &self,
         grant: &WriterGrant,
@@ -749,8 +754,8 @@ impl<B: Backend> BulkBuildJob<B> {
     ///   sent.
     ///
     /// Earlier chunks of the unit may already be committed when a stream error surfaces;
-    /// they are a subset of the unit's output, so re-running the unit in the same epoch
-    /// with the correct stream completes it.
+    /// re-running the unit claims the next `UnitAttempt`, clears the bucket's Record Group
+    /// slice, and re-emits the unit cleanly.
     pub async fn emit_records<I>(
         &self,
         grant: &WriterGrant,
@@ -780,13 +785,20 @@ impl<B: Backend> BulkBuildJob<B> {
         .await
     }
 
-    /// Verifies the claimed epoch's complete receipt set and atomically publishes the index.
+    /// Verifies the active `map_epoch`'s complete receipt set and atomically publishes the index.
+    ///
+    /// When multiple receipts are provided for the same unit, publication selects the
+    /// highest `attempt` (rejecting conflicting receipts at the same `(unit, attempt)`),
+    /// range-protects and verifies exact agreement with stored `UnitAttempt` rows, clears
+    /// transient build metadata, and transitions the index to `Active`.
     ///
     /// # Errors
-    /// `InvalidArgument` for receipts of another epoch or Shard Map, a missing unit, or two
-    /// different receipts for one unit; `Corruption` for overlapping Record-ID intervals or
-    /// Tree Key bounds, invalid identifier bounds, or a count or conservation digest mismatch.
-    /// Neither is persisted; the build stays `Building`.
+    /// `InvalidArgument` for receipts of another `map_epoch` or Shard Map, a missing unit,
+    /// two different receipts for one `(unit, attempt)`, or a missing/lower stored
+    /// `UnitAttempt`; `BulkBuildSuperseded` if a newer attempt superseded a supplied
+    /// receipt or the `map_epoch` changed; `Corruption` for overlapping Record-ID intervals
+    /// or Tree Key bounds, invalid identifier bounds, or a count or conservation digest
+    /// mismatch. Neither is persisted; the build stays `Building`.
     pub async fn publish(&self, receipts: Vec<UnitReceipt>) -> Result<super::Index<B>> {
         let (control, _drop_guard) = crate::runtime::compute::drop_guarded_options(&self.operation);
         let (manifest, request, retry) = (self.manifest.clone(), self.request, self.retry_policy());

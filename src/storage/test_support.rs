@@ -329,6 +329,10 @@ impl WriteTxn for RecordingWriteTxn {
         Ok(())
     }
 
+    fn protect_range(&mut self, _range: &KeyRange) -> Result<()> {
+        Ok(())
+    }
+
     async fn get_for_update(&mut self, key: Bytes) -> Result<Option<Bytes>> {
         self.protected.push(key.clone());
         self.read.get(key).await
@@ -448,6 +452,10 @@ impl ReadTxn for FailingTxn {}
 
 impl WriteTxn for FailingTxn {
     fn protect(&mut self, _keys: &[Bytes]) -> Result<()> {
+        Err(Error::new(ErrorKind::Backend))
+    }
+
+    fn protect_range(&mut self, _range: &KeyRange) -> Result<()> {
         Err(Error::new(ErrorKind::Backend))
     }
 

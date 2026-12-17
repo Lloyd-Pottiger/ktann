@@ -1,9 +1,12 @@
 //! Bulk Build epoch claims, writer fencing, and local-driver retry coordination.
 //!
-//! A driver claims a fresh monotonic epoch bound to one Shard Map under `get_for_update`,
-//! and every later write transaction conflict-protects `(IndexManifest, BuildState)` against
-//! that epoch and map digest, so a newer claim, an abort, or publication fences out any
-//! stale writer.
+//! A driver claims a fresh monotonic epoch bound to one Shard Map under `get_for_update`.
+//! Re-claiming the same Shard Map preserves `map_epoch` and existing serving/attempt state
+//! while fencing older writers; switching Shard Maps bumps `map_epoch = epoch` and
+//! atomically clears serving data and `UnitAttempt` keys in the claim transaction. Every
+//! later write transaction conflict-protects `(IndexManifest, BuildState)` (and
+//! `UnitAttempt(unit)` for per-unit chunk and clear writes) against that grant, so a
+//! newer claim, concurrent unit attempt, abort, or publication fences out stale writers.
 
 use std::future::Future;
 use std::sync::Arc;
@@ -31,10 +34,12 @@ pub(crate) mod bulk_units;
 
 pub(super) const MAX_WRITER_LANES: usize = 64;
 
-/// One claimed build epoch and its bound Shard Map; every serving write re-checks both.
+/// One claimed build epoch, its Shard Map generation, and bound Shard Map digest;
+/// every serving write re-checks all three.
 #[derive(Clone, Copy)]
 pub(crate) struct WriteFence {
     pub epoch: u64,
+    pub map_epoch: u64,
     pub shard_map: [u8; 32],
 }
 
@@ -42,6 +47,7 @@ impl From<crate::bulk::WriterGrant> for WriteFence {
     fn from(grant: crate::bulk::WriterGrant) -> Self {
         Self {
             epoch: grant.epoch,
+            map_epoch: grant.map_epoch,
             shard_map: grant.shard_map,
         }
     }
@@ -51,6 +57,7 @@ impl From<WriteFence> for crate::bulk::WriterGrant {
     fn from(fence: WriteFence) -> Self {
         Self {
             epoch: fence.epoch,
+            map_epoch: fence.map_epoch,
             shard_map: fence.shard_map,
         }
     }
@@ -187,10 +194,11 @@ pub(crate) async fn commit_raw_prepared<W: WriteTxn, T>(
     }
 }
 
-/// Executes a context-managed bootstrap write transaction with bounded retries.
+/// Executes a context-managed index-bound write transaction with bounded retries.
 pub(crate) async fn retry_ctx_write<'b, B, T, F, Fut>(
     bulk: &mut BulkContext<'_, B>,
     backend: &'b B,
+    manifest: &'b IndexManifest,
     budget: AdmissionBudget,
     op: Operation,
     unknown: UnknownCommit,
@@ -208,8 +216,9 @@ where
             bulk.checkpoint()?;
             let prepared = match backend.begin_write().await {
                 Ok(raw) => {
-                    prepare(WriteLogicalTxn::bootstrap(
+                    prepare(WriteLogicalTxn::for_index(
                         raw,
+                        manifest,
                         backend.hard_limits(),
                         budget,
                     ))
@@ -429,8 +438,13 @@ where
     }
 }
 
-/// Claims a fresh monotonic epoch bound to `shard_map`, fencing out every earlier writer,
-/// then clears serving data an earlier epoch may have committed.
+/// Claims a fresh monotonic epoch bound to `shard_map`, fencing out every earlier writer.
+///
+/// Re-claiming the same `ShardMap` preserves `map_epoch`, existing serving data, and
+/// `UnitAttempt` rows so already-completed units remain publishable under the new grant.
+/// Switching to a different `ShardMap` bumps `map_epoch = epoch` and atomically clears
+/// `LogicalRange::serving_data` and `LogicalRange::unit_attempts` inside the claim
+/// transaction, preventing stale data or `M -> M' -> M` receipt reuse.
 ///
 /// The claim is not idempotent, so an unknown commit outcome is returned rather than
 /// retried; a caller that claims again simply fences the uncertain claim.
@@ -453,30 +467,52 @@ pub(crate) async fn claim_epoch<B: Backend>(
         shard_map.digest(),
         u32::try_from(shard_map.units().len()).map_err(|_| Error::new(ErrorKind::LimitExceeded))?,
     );
-    let fence = retry_ctx_write(
+    let serving_range = LogicalRange::serving_data(index);
+    let attempts_range = LogicalRange::unit_attempts(index);
+    let (serving_ref, attempts_ref) = (&serving_range, &attempts_range);
+    retry_ctx_write(
         bulk,
         backend.as_ref(),
+        index,
         budget,
         Operation::RunBulkBuild,
         UnknownCommit::Propagate,
         |mut txn| async move {
+            txn.warm_for_update(vec![LogicalKey::Manifest(id), LogicalKey::BuildState(id)])
+                .await?;
             building_in_flight(&mut txn, index).await?;
             let existing = match txn.get_for_update(LogicalKey::BuildState(id)).await? {
                 Some(PersistentValue::BuildState(s)) if s.request == request => *s,
                 _ => return Err(corrupt()),
             };
+            let next_epoch = existing
+                .epoch
+                .checked_add(1)
+                .ok_or_else(|| Error::new(ErrorKind::IdExhausted))?;
+            let same_map = existing.epoch > 0 && existing.shard_map == digest;
+            if same_map && existing.units != units {
+                return Err(corrupt());
+            }
+            let map_epoch = if same_map {
+                existing.map_epoch
+            } else {
+                next_epoch
+            };
+            if existing.epoch > 0 && !same_map {
+                txn.clear_range(serving_ref).await?;
+                txn.clear_range(attempts_ref).await?;
+            }
             let fence = WriteFence {
-                epoch: existing
-                    .epoch
-                    .checked_add(1)
-                    .ok_or_else(|| Error::new(ErrorKind::IdExhausted))?,
+                epoch: next_epoch,
+                map_epoch,
                 shard_map: digest,
             };
             let state = BuildState {
-                epoch: fence.epoch,
+                request: existing.request,
+                epoch: next_epoch,
+                map_epoch,
                 shard_map: digest,
                 units,
-                ..BuildState::reserved(existing.request)
             };
             txn.put(
                 LogicalKey::BuildState(id),
@@ -486,12 +522,7 @@ pub(crate) async fn claim_epoch<B: Backend>(
             Ok((Some(txn), fence))
         },
     )
-    .await?;
-    // An earlier epoch may have committed units of another plan.
-    if fence.epoch > 1 {
-        clear_stale_serving_data(bulk, index, fence).await?;
-    }
-    Ok(fence)
+    .await
 }
 
 pub(crate) fn effective_budget(
@@ -507,38 +538,11 @@ pub(crate) fn effective_budget(
     Ok(budget)
 }
 
-/// Atomically clears serving KV keys (`LogicalRange::serving_data`) left by an earlier epoch before rewriting.
-async fn clear_stale_serving_data<B: Backend>(
-    bulk: &mut BulkContext<'_, B>,
-    index: &IndexManifest,
-    fence: WriteFence,
-) -> Result<()> {
-    let backend = bulk.backend();
-    let hard_limits = backend.hard_limits();
-    let txn_budget = backend.admission_budget();
-    let range = LogicalRange::serving_data(index);
-    let range_ref = &range;
-    retry_ctx_write(
-        bulk,
-        backend.as_ref(),
-        txn_budget,
-        Operation::RunBulkBuild,
-        UnknownCommit::Retry,
-        |raw_boot| async move {
-            let mut txn =
-                WriteLogicalTxn::for_index(raw_boot.into_raw(), index, hard_limits, txn_budget);
-            check_txn_fence(&mut txn, index, fence).await?;
-            txn.clear_range(range_ref).await?;
-            Ok((Some(txn), ()))
-        },
-    )
-    .await
-}
-
 /// Authoritative in-flight fence check operating on `(IndexManifest, BuildState)`.
 ///
 /// Validates that `manifest_val` matches `expected` in `Building` lifecycle, `state_val`
-/// is a valid `BuildState`, and its epoch and bound Shard Map still match `fence`.
+/// is a valid `BuildState`, and its epoch, `map_epoch`, and bound Shard Map still match
+/// `fence`.
 fn check_in_flight_fence<'a>(
     manifest_val: Option<&PersistentValue>,
     state_val: Option<&'a PersistentValue>,
@@ -551,7 +555,10 @@ fn check_in_flight_fence<'a>(
         None => return Err(Error::new(ErrorKind::BulkBuildSuperseded)),
         _ => return Err(corrupt()),
     };
-    if state.epoch != fence.epoch || state.shard_map != fence.shard_map {
+    if state.epoch != fence.epoch
+        || state.map_epoch != fence.map_epoch
+        || state.shard_map != fence.shard_map
+    {
         return Err(Error::new(ErrorKind::BulkBuildSuperseded));
     }
     Ok(state)

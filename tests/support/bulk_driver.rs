@@ -10,12 +10,12 @@
     reason = "each suite drives a different subset of the engine"
 )]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use ktann::api::{BulkBuildJob, BulkBuildOptions, BulkWorkerOptions, Record, Result};
+use ktann::api::{BulkBuildJob, BulkBuildOptions, BulkWorkerOptions, ErrorKind, Record, Result};
 use ktann::bulk::{
     ArtifactKey, BuildPlan, ShardMap, StageArtifact, UnitKind, UnitReceipt, WriterGrant,
 };
@@ -275,7 +275,7 @@ impl<B: Backend> Engine<B> {
                     let interrupt = faults.interrupt;
                     let spec = *spec;
                     tasks.spawn(async move {
-                        match spec.kind {
+                        let res: Result<DriverUnitOutput> = match spec.kind {
                             UnitKind::EmitRecords { bucket } => {
                                 let bucket_recs = Self::bucket_records(&records, &map, bucket);
                                 if interrupt {
@@ -292,17 +292,16 @@ impl<B: Backend> Engine<B> {
                                     )
                                     .await;
                                 }
-                                let receipt = job
-                                    .emit_records(
-                                        &grant,
-                                        &map,
-                                        spec.id,
-                                        inputs,
-                                        bucket_recs.into_iter().map(Ok).collect::<Vec<_>>(),
-                                        &options,
-                                    )
-                                    .await?;
-                                Ok(DriverUnitOutput {
+                                job.emit_records(
+                                    &grant,
+                                    &map,
+                                    spec.id,
+                                    inputs,
+                                    bucket_recs.into_iter().map(Ok).collect::<Vec<_>>(),
+                                    &options,
+                                )
+                                .await
+                                .map(|receipt| DriverUnitOutput {
                                     receipt,
                                     artifacts: Vec::new(),
                                 })
@@ -321,23 +320,43 @@ impl<B: Backend> Engine<B> {
                                     )
                                     .await;
                                 }
-                                let out = job
-                                    .run_unit(&grant, &map, spec.id, inputs, &options)
-                                    .await?;
-                                Ok(DriverUnitOutput {
-                                    receipt: out.receipt,
-                                    artifacts: out.artifacts,
-                                })
+                                job.run_unit(&grant, &map, spec.id, inputs, &options)
+                                    .await
+                                    .map(|out| DriverUnitOutput {
+                                        receipt: out.receipt,
+                                        artifacts: out.artifacts,
+                                    })
                             }
-                        }
+                        };
+                        (spec.id, res)
                     });
                 }
             }
-            for out in tasks.join_all().await {
-                let out = out?;
-                receipts.push(UnitReceipt::from_bytes(&out.receipt.to_bytes().unwrap()).unwrap());
-                for artifact in out.artifacts {
-                    p.store.put(ship(artifact.as_bytes()));
+            let mut succeeded = BTreeSet::new();
+            for (unit_id, out) in tasks.join_all().await {
+                match out {
+                    Ok(out) => {
+                        succeeded.insert(unit_id);
+                        receipts.push(
+                            UnitReceipt::from_bytes(&out.receipt.to_bytes().unwrap()).unwrap(),
+                        );
+                        for artifact in out.artifacts {
+                            p.store.put(ship(artifact.as_bytes()));
+                        }
+                    }
+                    // Speculative duplicates race on `UnitAttempt(unit_id)`, so the losing
+                    // copy is legitimately fenced with `BulkBuildSuperseded`.
+                    Err(e) if faults.duplicate && e.kind() == ErrorKind::BulkBuildSuperseded => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            for spec in &specs {
+                if !succeeded.contains(&spec.id) {
+                    let out = self.run_unit(p, grant, spec.id, spec.id as usize).await?;
+                    receipts.push(out.receipt);
+                    for artifact in out.artifacts {
+                        p.store.put(ship(artifact.as_bytes()));
+                    }
                 }
             }
         }

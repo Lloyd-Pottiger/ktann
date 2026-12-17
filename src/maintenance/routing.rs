@@ -2299,6 +2299,10 @@ mod tests {
                 Ok(())
             }
 
+            fn protect_range(&mut self, _range: &KeyRange) -> Result<()> {
+                Ok(())
+            }
+
             async fn get_for_update(&mut self, key: Bytes) -> Result<Option<Bytes>> {
                 self.locked_reads.lock().unwrap().push(key.clone());
                 self.inner.get(key).await

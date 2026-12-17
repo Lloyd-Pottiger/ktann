@@ -589,6 +589,10 @@ pub(super) mod test_backend {
             Ok(())
         }
 
+        fn protect_range(&mut self, _range: &KeyRange) -> Result<()> {
+            Ok(())
+        }
+
         async fn get_for_update(&mut self, key: Bytes) -> Result<Option<Bytes>> {
             if let Some(kind) = self.state.lock().unwrap().get_for_update_faults.pop_front() {
                 return Err(Error::new(kind));

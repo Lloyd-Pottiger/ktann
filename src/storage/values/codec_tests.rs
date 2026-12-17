@@ -1041,6 +1041,7 @@ fn building_manifest_and_reserved_build_state_have_canonical_bytes() {
     expected.extend_from_slice(&[7_u8; 32]); // request_id
     expected.extend_from_slice(&42_u64.to_be_bytes()); // expected_items
     expected.extend_from_slice(&0_u64.to_be_bytes()); // epoch = 0 (reserved)
+    expected.extend_from_slice(&0_u64.to_be_bytes()); // map_epoch = 0 (reserved)
     expected.extend_from_slice(&[0_u8; 32]); // shard_map = zero
     expected.extend_from_slice(&0_u32.to_be_bytes()); // units = 0
     assert_eq!(bytes.as_slice(), expected.as_slice());
@@ -1051,9 +1052,10 @@ fn building_manifest_and_reserved_build_state_have_canonical_bytes() {
     let mut trailing = bytes.to_vec();
     trailing.push(0);
     assert_corrupt(decode(codec, &key, &trailing));
-    // Reserved state (epoch = 0) keeps a zero Shard Map digest and unit count.
-    let plan_offset = 1 + 32 + 8 + 8;
-    for offset in [plan_offset, plan_offset + 32 + 3] {
+    // Reserved state (epoch = 0) keeps zero map_epoch, Shard Map digest, and unit count.
+    let map_epoch_offset = 1 + 32 + 8 + 8;
+    let plan_offset = map_epoch_offset + 8;
+    for offset in [map_epoch_offset + 7, plan_offset, plan_offset + 32 + 3] {
         let mut reserved_claimed = bytes.to_vec();
         reserved_claimed[offset] = 1;
         assert_corrupt(decode(codec, &key, &reserved_claimed));
@@ -1061,14 +1063,18 @@ fn building_manifest_and_reserved_build_state_have_canonical_bytes() {
 }
 
 #[test]
-fn claimed_build_state_golden_and_malformed_values() {
+fn claimed_build_state_and_unit_attempt_golden_and_malformed_values() {
+    use crate::storage::values::UnitAttempt;
+
     let codec = ValueCodec::bootstrap();
     let skey = LogicalKey::BuildState(id(1));
     let mut s_golden = vec![0x0d];
     s_golden.extend_from_slice(&[9_u8; 32]); // request_id
     s_golden.extend_from_slice(&1_000_u64.to_be_bytes()); // expected_items
     let epoch_offset = s_golden.len();
-    s_golden.extend_from_slice(&1_u64.to_be_bytes()); // epoch
+    s_golden.extend_from_slice(&3_u64.to_be_bytes()); // epoch
+    let map_epoch_offset = s_golden.len();
+    s_golden.extend_from_slice(&2_u64.to_be_bytes()); // map_epoch (1 <= map_epoch <= epoch)
     let plan_offset = s_golden.len();
     s_golden.extend_from_slice(&[3_u8; 32]); // shard_map
     s_golden.extend_from_slice(&19_u32.to_be_bytes()); // units
@@ -1083,16 +1089,46 @@ fn claimed_build_state_golden_and_malformed_values() {
     }
     let mut zero_epoch_claimed = s_golden.clone();
     zero_epoch_claimed[epoch_offset..epoch_offset + 8].fill(0);
-    assert!(
-        codec
-            .decode(&skey, Bytes::from(zero_epoch_claimed))
-            .is_err()
-    );
+    assert_corrupt(codec.decode(&skey, Bytes::from(zero_epoch_claimed)));
+    let mut zero_map_epoch = s_golden.clone();
+    zero_map_epoch[map_epoch_offset..map_epoch_offset + 8].fill(0);
+    assert_corrupt(codec.decode(&skey, Bytes::from(zero_map_epoch)));
+    let mut inverted_map_epoch = s_golden.clone();
+    inverted_map_epoch[map_epoch_offset..map_epoch_offset + 8]
+        .copy_from_slice(&4_u64.to_be_bytes());
+    assert_corrupt(codec.decode(&skey, Bytes::from(inverted_map_epoch)));
     let mut zero_plan_claimed = s_golden.clone();
     zero_plan_claimed[plan_offset..plan_offset + 32].fill(0);
-    assert!(codec.decode(&skey, Bytes::from(zero_plan_claimed)).is_err());
+    assert_corrupt(codec.decode(&skey, Bytes::from(zero_plan_claimed)));
     s_golden.push(0);
-    assert!(codec.decode(&skey, Bytes::from(s_golden)).is_err());
+    assert_corrupt(codec.decode(&skey, Bytes::from(s_golden)));
+
+    // UnitAttempt: tag 0x19 + 8B nonzero attempt counter.
+    let ukey = LogicalKey::UnitAttempt {
+        index: id(1),
+        unit: 5,
+    };
+    let uval = PersistentValue::UnitAttempt(UnitAttempt::new(7).unwrap());
+    let u_golden = b"\x19\x00\x00\x00\x00\x00\x00\x00\x07";
+    assert_eq!(codec.encode(&uval).unwrap(), u_golden);
+    assert_eq!(
+        codec.decode(&ukey, Bytes::from_static(u_golden)).unwrap(),
+        uval
+    );
+    assert_eq!(
+        UnitAttempt::new(0).unwrap_err().kind(),
+        ErrorKind::InvalidArgument
+    );
+    assert_corrupt(codec.decode(
+        &ukey,
+        Bytes::from_static(b"\x19\x00\x00\x00\x00\x00\x00\x00\x00"),
+    ));
+    for cut in 0..u_golden.len() {
+        assert_corrupt(codec.decode(&ukey, Bytes::copy_from_slice(&u_golden[..cut])));
+    }
+    let mut trailing = u_golden.to_vec();
+    trailing.push(0);
+    assert_corrupt(codec.decode(&ukey, Bytes::from(trailing)));
 }
 
 #[test]

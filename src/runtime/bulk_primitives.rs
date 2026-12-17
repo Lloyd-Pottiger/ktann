@@ -14,7 +14,8 @@ use crate::api::{BulkBuildOptions, BulkWorkerOptions, Error, PartitionKey, Recor
 use crate::bulk::artifact::{ArtifactKey, StageArtifact};
 use crate::bulk::sharded::{
     BucketLocations, ShardRows, decode_shard_locations, decode_shard_slice, decode_shard_upper,
-    ingest_records, write_shard_locations, write_shard_rows, write_shard_upper,
+    ingest_records, verify_bucket_locations, write_shard_locations, write_shard_rows,
+    write_shard_upper,
 };
 use crate::bulk::stage::{BuildPlan, ScatterSummary, ShardMap, ShardMapData, UnitKind};
 use crate::bulk::{ShardPlan, UnitReceipt, WriterGrant, lock_mutex};
@@ -25,7 +26,7 @@ use crate::storage::values::wire::Encoder;
 
 use super::bulk_units::{
     ChunkCommitPipeline, SortedRecordSource, StageEnv, UnitContext, UnitSink, UnitSource,
-    emit_records_body, run_unit_body,
+    emit_prepared_unit, emit_records_verified, prepare_unit_body,
 };
 use super::{BulkContext, WriteFence, corrupt};
 
@@ -343,19 +344,41 @@ pub(crate) async fn run_unit<B: Backend>(
     let env = StageEnv::new(bulk, index, fence, options)?;
     env.check_fence().await?;
 
+    let parallelism = options.parallelism;
+    let (manifest, map_c, heavy_c, inputs_c) = (
+        index.clone(),
+        map.clone(),
+        Arc::clone(&heavy_trees),
+        Arc::clone(&inputs),
+    );
+    let prepared = env
+        .spawn_cpu(move |ctrl| {
+            let kernel: Arc<VectorKernel> = manifest.vector_kernel_arc()?;
+            let ctx = UnitContext {
+                manifest: &manifest,
+                kernel: &kernel,
+                map: &map_c,
+                heavy_trees: &heavy_c,
+                hard_limits,
+                parallelism,
+            };
+            prepare_unit_body(&ctx, spec.kind, inputs_c.as_ref(), &|| {
+                crate::runtime::check_control(ctrl)
+            })
+        })
+        .await?;
+
+    let attempt = env.begin_unit_attempt(&map, &heavy_trees, unit).await?;
+
     let outputs = Arc::new(ArtifactOutputs {
         plan: map.plan_digest(),
         dim: index.config().dimension(),
         out: Mutex::new(Vec::new()),
     });
     let (pipeline, sender) = ChunkCommitPipeline::new(&env);
-    let (manifest, map_c, outputs_c, inputs_c) = (
-        index.clone(),
-        map.clone(),
-        Arc::clone(&outputs),
-        Arc::clone(&inputs),
-    );
-    let parallelism = options.parallelism;
+    let unit_sender = sender.for_unit(unit, attempt);
+    drop(sender);
+    let (manifest, map_c, outputs_c) = (index.clone(), map.clone(), Arc::clone(&outputs));
     let body = env
         .spawn_cpu(move |ctrl| {
             let kernel: Arc<VectorKernel> = manifest.vector_kernel_arc()?;
@@ -367,19 +390,14 @@ pub(crate) async fn run_unit<B: Backend>(
                 hard_limits,
                 parallelism,
             };
-            run_unit_body(
-                &ctx,
-                spec.kind,
-                inputs_c.as_ref(),
-                outputs_c.as_ref(),
-                &sender,
-                &|| crate::runtime::check_control(ctrl),
-            )
+            emit_prepared_unit(&ctx, prepared, outputs_c.as_ref(), &unit_sender, &|| {
+                crate::runtime::check_control(ctrl)
+            })
         })
         .await;
     let tally = pipeline.finish(body).await?;
     let artifacts = std::mem::take(&mut *lock_mutex(&outputs.out));
-    Ok((tally.into_receipt(grant, unit), artifacts))
+    Ok((tally.into_receipt(grant, unit, attempt), artifacts))
 }
 
 /// Runs one Wave 1 `EmitRecords` Build Unit under `grant`, joining `locations`
@@ -411,34 +429,37 @@ where
     };
     let hard_limits = bulk.backend().hard_limits();
     let (manifest, map_c) = (index.clone(), map.clone());
-    let locs = bulk
+    let (heavy_trees, locs) = bulk
         .compute(move |_| {
-            map_c.bind(&manifest)?;
-            decode_record_locations(&manifest, &map_c, unit, bucket, locations)
+            let heavy_trees = map_c.bind(&manifest)?;
+            let mut locs = decode_record_locations(&manifest, &map_c, unit, bucket, locations)?;
+            // Global Record-ID uniqueness is verified per bucket before claiming `UnitAttempt`.
+            verify_bucket_locations(bucket, &map_c, &mut locs)?;
+            Ok((heavy_trees, locs))
         })
         .await?;
 
     let fence = WriteFence::from(grant);
     let env = StageEnv::new(bulk, index, fence, options)?;
-    env.check_fence().await?;
+    let attempt = env.begin_unit_attempt(&map, &heavy_trees, unit).await?;
 
     let (pipeline, sender) = ChunkCommitPipeline::new(&env);
-    let (manifest, map_c) = (index.clone(), map.clone());
+    let unit_sender = sender.for_unit(unit, attempt);
+    drop(sender);
+    let manifest = index.clone();
     let body = env
         .spawn_cpu(move |ctrl| {
             let check = || crate::runtime::check_control(ctrl);
-            emit_records_body(
+            emit_records_verified(
                 &manifest,
-                &map_c,
-                bucket,
                 hard_limits,
                 locs,
                 SortedRecordSource::Records(Box::new(records.into_iter())),
-                &sender,
+                &unit_sender,
                 &check,
             )
         })
         .await;
     let tally = pipeline.finish(body).await?;
-    Ok(tally.into_receipt(grant, unit))
+    Ok(tally.into_receipt(grant, unit, attempt))
 }

@@ -43,19 +43,29 @@ index does not account for.
    inputs and the plan's pinned memory budget. Multi-shard heavy trees above the
    3-level threshold emit shard-local level-2 partitions directly inside
    `EmitShard`, keeping level-2 construction single-pass without persisting
-   intermediate shard state across waves. Every attempt of a Build Unit writes the same key set with the same
-   bytes. A claimed monotonic epoch binds the Shard Map digest under
-   `get_for_update`, and every write conflict-protects `(IndexManifest, BuildState)`
-   against that epoch and map digest, so stale writers cannot commit.
+   intermediate shard state across waves. A claimed monotonic epoch binds the
+   Shard Map digest and `map_epoch` under `get_for_update` (re-claiming the
+   same map preserves `map_epoch` and existing units while fencing older
+   writers; switching maps bumps `map_epoch = epoch` and atomically clears
+   serving data and `UnitAttempt` keys inside the claim transaction). Each unit
+   attempt claims a monotonic per-unit `UnitAttempt` (`0x09`) counter before
+   emitting, clears its disjoint key slice on retries (`attempt > 1`), and
+   conflict-protects `(IndexManifest, BuildState, UnitAttempt(unit))` on every
+   chunk and clear transaction, so stale writers and losing speculative copies
+   cannot commit and partial retries leave no orphans.
 4. **Publish from O(1)-size opaque Unit Receipts.** Emitters verify unit-local
    root binding before flushing final tails, self-contained units verify tree
    edge closure when building their receipt tally, and each unit returns an
-   opaque canonical O(1)-size role-tagged receipt. Publication checks the complete
-   epoch receipt set in O(units) memory per the
-   [publication equations](../design/bulk-build.md#35-unit-receipts-and-publication),
-   initializes the index-wide `KeyAllocator`, and flips `Building -> Active`
-   atomically. Receipts carry no MAC: a caller that could forge one can already
-   write the backend; the checks catch driver and builder errors.
+   opaque canonical O(1)-size role-tagged receipt bound to `(map_epoch,
+   shard_map, unit, attempt)`. Publication checks the complete receipt set in
+   O(units) memory per the
+   [publication equations](../design/bulk-build.md#35-unit-receipts-and-publication)
+   (selecting the highest attempt per unit), range-protects and verifies exact
+   `0..units` agreement against stored `UnitAttempt` rows, initializes the
+   index-wide `KeyAllocator`, clears `BuildState` and `UnitAttempt`, and flips
+   `Building -> Active` atomically. Receipts carry no MAC: a caller that could
+   forge one can already write the backend; the checks catch driver and builder
+   errors.
 5. **Run the single-machine build as a local driver over the same
    primitives.** `complete` passes typed values directly when resident, but
    shares stage code, unit planning, fencing, receipts, and publication
@@ -63,10 +73,13 @@ index does not account for.
 
 ## Consequences
 
-- Byte determinism of every stage under any parallelism and machine is a
-  correctness invariant, not an optimization, and is tested directly.
-- Pure-stage outputs survive a failed epoch, so an engine re-runs only
-  emission; a driver holding its grant re-runs only units without receipts.
+- Per-unit `UnitAttempt` fencing, per-unit retry slice clearing, and
+  publication-time `protect_range` verification eliminate orphan KVs from
+  interrupted, speculative, or retried attempts without scanning serving data
+  or depending on cross-attempt byte determinism.
+- Pure-stage outputs survive a failed epoch, and re-claiming the same Shard Map
+  preserves already-completed units while fencing stale writers, so a recovered
+  driver runs only units without current receipts.
 - Bit-partitioned per-shard `PartitionKey` and `Light` `TreeId` slices plus
   contiguous quantile light Tree Key splitters
   ([§3.2](../design/bulk-build.md#32-deterministic-shard-map-and-bit-partitioned-keys))

@@ -248,10 +248,12 @@ Every visited object, reported issue, and resident buffer byte charges
   `Partition` `0x05` subkeys `Header`, `LeafCenter`, `LeafEntry`, `ChildEntry`,
   `ChildDelta`, with `LeafCounter` `0x02` and `TreeReverse` `0x04` merged ahead
   of each partition and tree via lazy cursors, plus `BuildState` `0x06`,
-  `KeyAllocator` `0x07`, `MaintenanceHint` `0x08`, and unassigned families):
+  `KeyAllocator` `0x07`, `MaintenanceHint` `0x08`, `UnitAttempt` `0x09`, and
+  unassigned families):
   - canonical decodability of all keys and values (including `MaintenanceHint`
     bucket hash consistency, `parent_hint == 0` iff root, structural RaBitQ
-    validation, and absent leftover `BuildState` keys on `Active` indexes);
+    validation, and absent leftover `BuildState` / `UnitAttempt` keys on
+    `Active` indexes);
   - `O(1)`-RAM adjacent `RecordGroup` (`0x01`) validation of exact
     `VectorRecord` + `RecordLocation` pairing and no orphan `OpaquePayload`;
   - `O(1)`-RAM cross-range conservation via commutative 128-bit
@@ -309,8 +311,8 @@ Every visited object, reported issue, and resident buffer byte charges
   - `VerifyShardRange` partitions the entire index keyspace without gaps or
     overlaps into three slice kinds: one `Metadata` shard (`IndexIdAllocator`,
     `0x00` Manifest range, `0x03` `TreeManifest`, `0x04` `TreeReverse`, `0x06`
-    `BuildState`, `0x07` `KeyAllocator`, `0x08` `MaintenanceHint`, and
-    unassigned families `0x09..`), `Records { start, end }` slices over
+    `BuildState`, `0x07` `KeyAllocator`, `0x08` `MaintenanceHint`, `0x09`
+    `UnitAttempt`, and unassigned families `0x0A..`), `Records { start, end }` slices over
     `RecordGroup` (`0x01`, aligned on escaped Record ID bounds so a Record
     Group never splits across shards), and `Partitions { start, end }` slices
     over `Partition` (`0x05`) merged with aligned `LeafCounter` (`0x02`) and a

@@ -9,8 +9,9 @@
 //! retaining its pinned snapshot, and may coalesce adjacent equal-length
 //! `batch_get` keys (such as `Record` and `Location`) into one bounded range
 //! read. [`FoundationDbWriteTxn`] retains read-your-writes, reads at the
-//! snapshot, establishes conflicts only through explicit point read-conflict
-//! ranges ([`WriteTxn::protect`]), collapses each [`WriteTxn::put_sorted_run`]
+//! snapshot, establishes conflicts only through explicit read-conflict
+//! ranges ([`WriteTxn::protect`] and [`WriteTxn::protect_range`]), collapses
+//! each [`WriteTxn::put_sorted_run`]
 //! into one covering write-conflict range `[first, keyAfter(last))`, applies
 //! adds with the native `ADD` atomic operation, and surfaces native error
 //! `1007` (`transaction_too_old`) as `ErrorKind::Backend` and `2101`
@@ -324,6 +325,19 @@ impl WriteTxn for FoundationDbWriteTxn<'_> {
                 .map_err(map_operation_error)?;
         }
         Ok(())
+    }
+
+    /// Adds one native half-open read-conflict range `[encode(start), encode(end))`
+    /// at the pinned read version.
+    fn protect_range(&mut self, range: &KeyRange) -> Result<()> {
+        if range.start() >= range.end() {
+            return Ok(());
+        }
+        let start = self.prefix.encode_key(range.start())?;
+        let end = self.prefix.encode_key(range.end())?;
+        self.transaction
+            .add_conflict_range(&start, &end, ConflictRangeType::Read)
+            .map_err(map_operation_error)
     }
 
     async fn batch_mutate(&mut self, mutations: Vec<Mutation>) -> Result<()> {

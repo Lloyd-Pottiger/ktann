@@ -24,8 +24,8 @@ const MAX_HISTORY_BYTES: usize = 8 << 20;
 /// exactly once. Each published commit is [recorded](Self::record) at a fresh
 /// revision with its written keys and ranges (cleared ranges or sorted put
 /// runs, every key of which counts as written). A writer conflicts when a
-/// commit after its revision wrote one of its protected keys or covered one
-/// with a range.
+/// commit after its revision wrote or covered one of its protected keys, or
+/// wrote a key or range overlapping one of its protected ranges.
 ///
 /// Evidence is retained only while a live writer could still conflict with
 /// it, and at most 100,000 key and range-endpoint references or 8 MiB of their
@@ -126,25 +126,42 @@ impl ConflictHistory {
     }
 
     /// Returns true when a commit after `revision` wrote or covered a key in
-    /// `protected`, or that evidence may have been evicted.
+    /// `protected`, or wrote a key or range overlapping any sorted, disjoint
+    /// non-empty range in `protected_ranges`, or that evidence may have been
+    /// evicted.
     #[must_use]
-    pub fn has_conflict(&self, revision: u64, protected: &BTreeSet<Bytes>) -> bool {
-        !protected.is_empty()
-            && (revision < self.floor
-                || protected.iter().any(|key| {
-                    self.modified
-                        .get(key)
-                        .is_some_and(|&written| written > revision)
-                })
-                || {
-                    // Commits are in revision order; only those after the snapshot matter.
-                    let after = self
-                        .commits
-                        .partition_point(|commit| commit.revision <= revision);
-                    self.commits
-                        .range(after..)
-                        .any(|commit| ranges_cover_any(&commit.ranges, protected))
-                })
+    pub fn has_conflict(
+        &self,
+        revision: u64,
+        protected: &BTreeSet<Bytes>,
+        protected_ranges: &[KeyRange],
+    ) -> bool {
+        if protected.is_empty() && protected_ranges.is_empty() {
+            return false;
+        }
+        if revision < self.floor {
+            return true;
+        }
+        if protected.iter().any(|key| {
+            self.modified
+                .get(key)
+                .is_some_and(|&written| written > revision)
+        }) {
+            return true;
+        }
+        // Commits are in revision order; only those after the snapshot matter.
+        let after = self
+            .commits
+            .partition_point(|commit| commit.revision <= revision);
+        self.commits.range(after..).any(|commit| {
+            (!protected.is_empty() && ranges_cover_any(&commit.ranges, protected))
+                || (!protected_ranges.is_empty()
+                    && (ranges_overlap_any(&commit.ranges, protected_ranges)
+                        || commit
+                            .keys
+                            .iter()
+                            .any(|key| sorted_ranges_contain(protected_ranges, key))))
+        })
     }
 
     /// Records one (possibly) published commit at a fresh revision after
@@ -214,6 +231,22 @@ pub fn ranges_cover_any(ranges: &[KeyRange], keys: &BTreeSet<Bytes>) -> bool {
     })
 }
 
+/// Returns true when any non-empty range in `ranges` overlaps any of the
+/// sorted, disjoint, non-empty `sorted_targets`.
+#[must_use]
+pub fn ranges_overlap_any(ranges: &[KeyRange], sorted_targets: &[KeyRange]) -> bool {
+    if sorted_targets.is_empty() {
+        return false;
+    }
+    ranges.iter().any(|range| {
+        if range.start() >= range.end() {
+            return false;
+        }
+        let index = sorted_targets.partition_point(|target| target.end() <= range.start());
+        index < sorted_targets.len() && sorted_targets[index].start() < range.end()
+    })
+}
+
 /// Adds `added` to sorted, disjoint `ranges`, coalescing overlapping or
 /// touching ranges, and returns the new inventory.
 #[must_use]
@@ -270,14 +303,40 @@ mod tests {
         let mut history = ConflictHistory::default();
         let writer = history.register();
         history.record(vec![Bytes::from_static(b"a")], vec![range(b"p/", b"p0")]);
-        assert!(history.has_conflict(writer, &keys(&[b"a"])));
-        assert!(history.has_conflict(writer, &keys(&[b"p/mid"])));
-        assert!(!history.has_conflict(writer, &keys(&[b"b", b"p0"])));
-        assert!(!history.has_conflict(writer, &BTreeSet::new()));
+        assert!(history.has_conflict(writer, &keys(&[b"a"]), &[]));
+        assert!(history.has_conflict(writer, &keys(&[b"p/mid"]), &[]));
+        assert!(!history.has_conflict(writer, &keys(&[b"b", b"p0"]), &[]));
+        assert!(!history.has_conflict(writer, &BTreeSet::new(), &[]));
         let later = history.register();
-        assert!(!history.has_conflict(later, &keys(&[b"a", b"p/mid"])));
+        assert!(!history.has_conflict(later, &keys(&[b"a", b"p/mid"]), &[]));
         history.release(writer);
         assert!(!history.is_idle());
+        history.release(later);
+        assert!(history.is_idle());
+    }
+
+    #[test]
+    fn protected_ranges_conflict_with_overlapping_point_and_range_writes() {
+        let mut history = ConflictHistory::default();
+        let writer = history.register();
+        history.record(vec![Bytes::from_static(b"k5")], vec![range(b"r2", b"r6")]);
+
+        // Point write inside protected range conflicts; exclusive end does not.
+        assert!(history.has_conflict(writer, &BTreeSet::new(), &[range(b"k0", b"k9")]));
+        assert!(history.has_conflict(writer, &BTreeSet::new(), &[range(b"k5", b"k6")]));
+        assert!(!history.has_conflict(writer, &BTreeSet::new(), &[range(b"k0", b"k5")]));
+        assert!(!history.has_conflict(writer, &BTreeSet::new(), &[range(b"k6", b"k9")]));
+
+        // Overlapping range write conflicts; touching endpoints do not.
+        assert!(history.has_conflict(writer, &BTreeSet::new(), &[range(b"r0", b"r3")]));
+        assert!(history.has_conflict(writer, &BTreeSet::new(), &[range(b"r5", b"r9")]));
+        assert!(history.has_conflict(writer, &BTreeSet::new(), &[range(b"r3", b"r4")]));
+        assert!(!history.has_conflict(writer, &BTreeSet::new(), &[range(b"r0", b"r2")]));
+        assert!(!history.has_conflict(writer, &BTreeSet::new(), &[range(b"r6", b"r9")]));
+
+        let later = history.register();
+        assert!(!history.has_conflict(later, &BTreeSet::new(), &[range(b"k0", b"z")]));
+        history.release(writer);
         history.release(later);
         assert!(history.is_idle());
     }
@@ -289,9 +348,11 @@ mod tests {
         for key in [b"a", b"b", b"c"] {
             history.record(vec![Bytes::copy_from_slice(key)], Vec::new());
         }
-        assert!(history.has_conflict(old, &keys(&[b"unrelated"])));
+        assert!(history.has_conflict(old, &keys(&[b"unrelated"]), &[]));
+        assert!(history.has_conflict(old, &BTreeSet::new(), &[range(b"x", b"z")]));
         let fresh = history.register();
-        assert!(!history.has_conflict(fresh, &keys(&[b"a"])));
+        assert!(!history.has_conflict(fresh, &keys(&[b"a"]), &[]));
+        assert!(!history.has_conflict(fresh, &BTreeSet::new(), &[range(b"a", b"z")]));
     }
 
     #[test]
@@ -306,9 +367,9 @@ mod tests {
                 .collect();
             history.record(written, Vec::new());
         }
-        assert!(history.has_conflict(old, &keys(&[b"unrelated"])));
+        assert!(history.has_conflict(old, &keys(&[b"unrelated"]), &[]));
         let fresh = history.register();
-        assert!(!history.has_conflict(fresh, &keys(&[b"unrelated"])));
+        assert!(!history.has_conflict(fresh, &keys(&[b"unrelated"]), &[]));
     }
 
     #[test]
@@ -318,6 +379,14 @@ mod tests {
         assert!(ranges_cover_any(
             &[range(b"n", b"b"), range(b"l", b"n")],
             &protected
+        ));
+        assert!(!ranges_overlap_any(
+            &[range(b"n", b"b")],
+            &[range(b"a", b"z")]
+        ));
+        assert!(ranges_overlap_any(
+            &[range(b"n", b"b"), range(b"l", b"n")],
+            &[range(b"a", b"m")]
         ));
     }
 

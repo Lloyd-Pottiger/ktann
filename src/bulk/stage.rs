@@ -889,6 +889,10 @@ impl ShardMap {
         &self.0.bucket_ids
     }
 
+    pub(crate) fn id_bounds(&self) -> &[Bytes] {
+        &self.0.id_bounds
+    }
+
     pub(crate) fn remap(&self) -> &[u32] {
         &self.0.remap
     }
